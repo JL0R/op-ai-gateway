@@ -915,7 +915,7 @@ export function ChatStoreProvider({
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [chatsLoading, setChatsLoading] = useState(true);
 
-  const { showError, showInfo } = useToast();
+  const { showError, showInfo, dismiss: dismissToast } = useToast();
 
   // A model is offered when the chat can send it something the gateway will
   // serve: a text request (chat completions, the openai flavor) or an image
@@ -1291,6 +1291,17 @@ export function ChatStoreProvider({
   showErrorRef.current = showError;
   const showInfoRef = useRef(showInfo);
   showInfoRef.current = showInfo;
+  const dismissToastRef = useRef(dismissToast);
+  dismissToastRef.current = dismissToast;
+  // The open "waiting for your approval" notice of each chat (chat id → toast id): one per chat,
+  // replaced by the next round's, and dismissed once the chat no longer waits.
+  const approvalToastsRef = useRef(new Map<string, number>());
+  const dismissApprovalToast = useCallback((chatId: string) => {
+    const toastId = approvalToastsRef.current.get(chatId);
+    if (toastId === undefined) return;
+    approvalToastsRef.current.delete(chatId);
+    dismissToastRef.current(toastId);
+  }, []);
   // Mirror the derived availability so the stable send/edit/regenerate callbacks
   // (which read via refs, not props) can gate on the latest value.
   const modelAvailableRef = useRef(modelAvailable);
@@ -1556,13 +1567,17 @@ export function ChatStoreProvider({
   // A run that ends on tool calls waiting for the user: the chat list's badge and, with the page
   // open, a notification naming the chat. The badge is cleared again when the calls are answered
   // or a new message denies them (the list's own flag then follows the server's on its next load).
-  const setChatApprovalPending = useCallback((chatId: string, pending: boolean) => {
-    setChats((prev) =>
-      prev.some((chat) => chat.id === chatId && (chat.pending_approval ?? false) !== pending)
-        ? prev.map((chat) => (chat.id === chatId ? { ...chat, pending_approval: pending } : chat))
-        : prev,
-    );
-  }, []);
+  const setChatApprovalPending = useCallback(
+    (chatId: string, pending: boolean) => {
+      if (!pending) dismissApprovalToast(chatId);
+      setChats((prev) =>
+        prev.some((chat) => chat.id === chatId && (chat.pending_approval ?? false) !== pending)
+          ? prev.map((chat) => (chat.id === chatId ? { ...chat, pending_approval: pending } : chat))
+          : prev,
+      );
+    },
+    [dismissApprovalToast],
+  );
   // The always-allow is the gateway's (an approval answer may have set it from another tab):
   // the active chat follows the stored value unless this tab's user has just set it, so a later
   // autosave does not write a stale one back.
@@ -1575,8 +1590,25 @@ export function ChatStoreProvider({
   onAwaitingApproval((chatId) => {
     setChatApprovalPending(chatId, true);
     const title = chatsRef.current.find((chat) => chat.id === chatId)?.title.trim();
-    showInfoRef.current(tRef.current.chatApprovalNotification(title || tRef.current.chatUntitled));
+    dismissApprovalToast(chatId);
+    approvalToastsRef.current.set(
+      chatId,
+      showInfoRef.current(
+        tRef.current.chatApprovalNotification(title || tRef.current.chatUntitled),
+      ),
+    );
   });
+  // The notice also goes once the chat leaves the waiting state some other way: a run of the chat
+  // is live again (an answer or a message from another tab), the chat list says it no longer
+  // waits, or the chat is gone.
+  useEffect(() => {
+    for (const chatId of [...approvalToastsRef.current.keys()]) {
+      const chat = chats.find((c) => c.id === chatId);
+      if (!chat || chat.pending_approval === false || runningChatIds.has(chatId)) {
+        dismissApprovalToast(chatId);
+      }
+    }
+  }, [chats, runningChatIds, dismissApprovalToast]);
 
   useEffect(() => {
     messagesRef.current = messages;

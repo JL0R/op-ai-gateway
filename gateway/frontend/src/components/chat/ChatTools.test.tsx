@@ -401,11 +401,18 @@ describe('chat tools', () => {
       }),
     );
     cleanup();
-    setup([{ id: 'c', title: 'T', content: toolDoc() }]);
+    const api2 = setup([{ id: 'c', title: 'T', content: toolDoc() }]);
     group = await screen.findByTestId('tool-approval');
     fireEvent.click(within(group).getByRole('checkbox', { name: t.chatToolsAlwaysAllow }));
     expect(group).toHaveTextContent(t.chatApprovalHintAlways);
     fireEvent.click(within(group).getByRole('button', { name: t.chatApprovalSubmit }));
+    // The undecided call is allowed, and the answer turns the chat's always allow on.
+    await waitFor(() =>
+      expect(api2.postApprovals).toHaveBeenCalledWith('c', {
+        decisions: [{ call_id: 'c1', allow: true }],
+        always_allow_chat: true,
+      }),
+    );
     await waitFor(() => expect(screen.queryByTestId('tool-approval')).toBeNull());
   });
 
@@ -431,5 +438,58 @@ describe('chat tools', () => {
     FakeEventSource.instances[0].emit('done', { status: 'awaiting_approval' });
     const notice = await screen.findByText(t.chatApprovalNotification('Cats'));
     expect(notice.closest('[role="alert"]')).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByText(t.chatApprovalNotification('Cats'))).toBeInTheDocument();
+  });
+
+  it('dismisses the approval notice when the approval is answered', async () => {
+    const api = setup([{ id: 'c', title: 'Cats', content: toolDoc() }], {
+      active: [{ chat_id: 'c', run_id: 'run_1' }],
+    });
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+    FakeEventSource.instances[0].emit('done', { status: 'awaiting_approval' });
+    expect(await screen.findByText(t.chatApprovalNotification('Cats'))).toBeInTheDocument();
+    const group = await screen.findByTestId('tool-approval');
+    fireEvent.click(within(group).getByRole('button', { name: t.chatApprovalAllow }));
+    fireEvent.click(within(group).getByRole('button', { name: t.chatApprovalSubmit }));
+    await waitFor(() => expect(api.postApprovals).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(screen.queryByText(t.chatApprovalNotification('Cats'))).not.toBeInTheDocument(),
+    );
+  });
+
+  it('keeps one approval notice per chat across approval rounds', async () => {
+    setup([{ id: 'c', title: 'Cats', content: toolDoc() }], {
+      active: [{ chat_id: 'c', run_id: 'run_1' }],
+    });
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+    FakeEventSource.instances[0].emit('done', { status: 'awaiting_approval' });
+    expect(await screen.findByText(t.chatApprovalNotification('Cats'))).toBeInTheDocument();
+    // The next round: the user answers, the continuation runs and stops at a new approval.
+    const group = await screen.findByTestId('tool-approval');
+    fireEvent.click(within(group).getByRole('button', { name: t.chatApprovalAllow }));
+    fireEvent.click(within(group).getByRole('button', { name: t.chatApprovalSubmit }));
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(1));
+    FakeEventSource.instances.at(-1)!.emit('done', { status: 'awaiting_approval' });
+    await waitFor(() =>
+      expect(screen.getAllByText(t.chatApprovalNotification('Cats'))).toHaveLength(1),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getAllByText(t.chatApprovalNotification('Cats'))).toHaveLength(1);
+  });
+
+  it('dismisses the approval notice when a new message is sent', async () => {
+    const api = setup([{ id: 'c', title: 'Cats', content: toolDoc() }], {
+      active: [{ chat_id: 'c', run_id: 'run_1' }],
+    });
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+    FakeEventSource.instances[0].emit('done', { status: 'awaiting_approval' });
+    expect(await screen.findByText(t.chatApprovalNotification('Cats'))).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(t.messageLabel), { target: { value: 'no, other' } });
+    fireEvent.click(screen.getByRole('button', { name: t.send }));
+    await waitFor(() => expect(api.startChatRun).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(screen.queryByText(t.chatApprovalNotification('Cats'))).not.toBeInTheDocument(),
+    );
   });
 });
