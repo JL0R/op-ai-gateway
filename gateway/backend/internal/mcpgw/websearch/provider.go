@@ -12,6 +12,7 @@ import (
 	"errors"
 	"html"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"op-ai-gateway/internal/mcpconf"
@@ -20,15 +21,12 @@ import (
 	"time"
 )
 
-// Query is one provider search. Count is the number of hits asked for,
-// Freshness is "", "day", "week", "month" or "year", and Sites are the
-// allowlisted domains the query text was narrowed with (for the log of the
-// caller, not read by providers).
+// Query is one provider search. Count is the number of hits asked for and
+// Freshness is "", "day", "week", "month" or "year".
 type Query struct {
 	Text      string
 	Count     int
 	Freshness string
-	Sites     []string
 }
 
 // Hit is one search result.
@@ -54,12 +52,13 @@ var (
 )
 
 const (
-	// providerTimeout bounds one provider request.
-	providerTimeout = 15 * time.Second
+	// ProviderTimeout bounds one provider request.
+	ProviderTimeout = 15 * time.Second
 	// maxProviderBody caps what is read of a provider answer.
 	maxProviderBody = 4 << 20
-	// defaultVersion stands in for the gateway version where none is given.
-	defaultVersion = "dev"
+	// DefaultVersion stands in for the gateway version (the gateway carries no
+	// build version yet) in the User-Agent of the DuckDuckGo provider.
+	DefaultVersion = "dev"
 )
 
 // endpoints are the fixed production URLs of the keyed or keyless public
@@ -99,7 +98,7 @@ func providerClient(c *http.Client) *http.Client {
 		out = *c
 	}
 	if out.Timeout == 0 {
-		out.Timeout = providerTimeout
+		out.Timeout = ProviderTimeout
 	}
 	out.Jar = nil
 	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -113,7 +112,11 @@ func providerClient(c *http.Client) *http.Client {
 
 // do sends req and returns the (capped) body of a 2xx answer. Any other status
 // is mapped to a provider error; nothing of the body is kept for it.
-func do(client *http.Client, req *http.Request) ([]byte, error) {
+//
+// A 401 or 403 is provider_auth_failed, except where forbiddenIsOther is set (a
+// SearXNG answers 403 when its JSON output is disabled): then a 403 is
+// provider_unavailable.
+func do(client *http.Client, req *http.Request, forbiddenIsOther bool) ([]byte, error) {
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, ErrProviderUnavailable
@@ -121,6 +124,9 @@ func do(client *http.Client, req *http.Request) ([]byte, error) {
 	defer func() { _ = resp.Body.Close() }()
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+	case resp.StatusCode == http.StatusForbidden && forbiddenIsOther:
+		slog.Warn("mcp web search: the provider answered 403; for SearXNG this usually means its JSON output format is disabled")
+		return nil, ErrProviderUnavailable
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return nil, ErrProviderAuthFailed
 	case resp.StatusCode == http.StatusTooManyRequests:
@@ -158,7 +164,7 @@ func newProvider(client *http.Client, set mcpconf.WebSearchSettings, ep endpoint
 		return &brave{client: c, endpoint: ep.brave, key: set.BraveAPIKey}, nil
 	case mcpconf.ProviderDuckDuckGo:
 		if version == "" {
-			version = defaultVersion
+			version = DefaultVersion
 		}
 		return &duckDuckGo{client: c, endpoint: ep.ddg, userAgent: UserAgent(version), gate: gate}, nil
 	}
@@ -169,12 +175,13 @@ func newProvider(client *http.Client, set mcpconf.WebSearchSettings, ep endpoint
 // send.
 func UserAgent(version string) string { return "op-ai-gateway-web-fetch/" + version }
 
-// Test runs one search against the provider of set, with the settings as given
+// Test runs one search against the provider of set (the DuckDuckGo provider
+// sends version in its User-Agent), with the settings as given
 // (opened secrets, the unsaved form values merged in). It checks reachability
 // and credentials: a provider that answers with no hit passes. The error is a
 // provider error.
-func Test(ctx context.Context, client *http.Client, set mcpconf.WebSearchSettings) error {
-	p, err := newProvider(client, set, productionEndpoints, defaultVersion, defaultGate)
+func Test(ctx context.Context, client *http.Client, version string, set mcpconf.WebSearchSettings) error {
+	p, err := newProvider(client, set, productionEndpoints, version, defaultGate)
 	if err != nil {
 		return err
 	}

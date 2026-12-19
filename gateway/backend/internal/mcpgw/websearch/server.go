@@ -11,7 +11,6 @@ import (
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/routing"
-	"time"
 )
 
 // Options configure a Server. ProviderClient is the plain client the provider
@@ -23,7 +22,6 @@ type Options struct {
 	ProviderClient *http.Client
 	Open           func(string) (string, error)
 	Version        string
-	Now            func() time.Time
 }
 
 // Server is the built-in web search server; it implements mcpgw.Builtin.
@@ -38,13 +36,10 @@ var _ mcpgw.Builtin = (*Server)(nil)
 // New builds the server. A nil ProviderClient gets a client with a 15 s timeout.
 func New(o Options) *Server {
 	if o.ProviderClient == nil {
-		o.ProviderClient = &http.Client{Timeout: providerTimeout}
-	}
-	if o.Now == nil {
-		o.Now = time.Now
+		o.ProviderClient = &http.Client{Timeout: ProviderTimeout}
 	}
 	if o.Version == "" {
-		o.Version = defaultVersion
+		o.Version = DefaultVersion
 	}
 	return &Server{opts: o, ep: productionEndpoints, gate: defaultGate}
 }

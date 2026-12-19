@@ -36,7 +36,7 @@ func (s *searxng) Search(ctx context.Context, q Query) ([]Hit, error) {
 	if s.authHeader != "" {
 		req.Header.Set("Authorization", s.authHeader)
 	}
-	body, err := do(s.client, req)
+	body, err := do(s.client, req, true)
 	if err != nil {
 		return nil, err
 	}

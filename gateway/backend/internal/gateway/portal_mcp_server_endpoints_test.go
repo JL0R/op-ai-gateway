@@ -384,3 +384,11 @@ func TestPortalMcpServerTestRoute(t *testing.T) {
 		t.Fatalf("module off = %d %q", code, ec)
 	}
 }
+
+func TestMcpTestUnavailableIsMapped(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeMcpError(rec, errMcpTestUnavailable)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "mcp.test_unavailable") {
+		t.Fatalf("got %d %s", rec.Code, rec.Body.String())
+	}
+}

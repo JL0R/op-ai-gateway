@@ -44,6 +44,7 @@ func writeMcpError(w http.ResponseWriter, err error) {
 	writeMappedError(w, err, []errRow{
 		{err: portal.ErrResourceGroupNotFound, status: http.StatusNotFound, code: portal.CodeResourceGroupNotFound, msg: msgResourceGroupNotFound},
 		{err: capture.ErrKeyRequired, status: http.StatusBadRequest, code: "mcp.secret_key_required", msg: "an encryption key is required to store a secret setting on a disk-backed store"},
+		{err: errMcpTestUnavailable, status: http.StatusServiceUnavailable, code: "mcp.test_unavailable", msg: "the web search test is not available"},
 	}, http.StatusInternalServerError, codeMcpRequestFailed, msgMcpRequestFailed)
 }
 

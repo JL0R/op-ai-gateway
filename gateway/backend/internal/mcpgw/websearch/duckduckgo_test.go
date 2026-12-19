@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -112,14 +113,18 @@ func TestDuckDuckGoRequestAndBlockHandling(t *testing.T) {
 	status := http.StatusOK
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		ua, cookie = r.UserAgent(), r.Header.Get("Cookie")
+		ua = r.UserAgent()
+		if c := r.Header.Get("Cookie"); c != "" {
+			cookie = c
+		}
 		http.SetCookie(w, &http.Cookie{Name: "kl", Value: "x"})
 		w.WriteHeader(status)
 		_, _ = w.Write(page)
 	}))
 	defer ts.Close()
+	jar, _ := cookiejar.New(nil) // the provider client must not use it
 	g, _ := testGate()
-	s := New(Options{Version: "1.2.3", ProviderClient: &http.Client{Jar: nil}})
+	s := New(Options{Version: "1.2.3", ProviderClient: &http.Client{Jar: jar}})
 	s.ep.ddg, s.gate = ts.URL, g
 	srv := serverFor(t, map[string]any{"provider": "duckduckgo", "filter_mode": "blocklist"})
 

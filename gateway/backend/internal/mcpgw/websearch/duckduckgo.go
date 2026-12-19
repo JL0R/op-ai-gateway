@@ -169,7 +169,7 @@ func resolveDuckLink(href string, base *url.URL) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	if target := u.Query().Get("uddg"); target != "" && strings.HasSuffix(u.Hostname(), "duckduckgo.com") && strings.HasPrefix(u.Path, "/l/") {
+	if target := u.Query().Get("uddg"); target != "" && (u.Hostname() == "duckduckgo.com" || strings.HasSuffix(u.Hostname(), ".duckduckgo.com")) && strings.HasPrefix(u.Path, "/l/") {
 		u, err = url.Parse(target)
 		if err != nil {
 			return "", false

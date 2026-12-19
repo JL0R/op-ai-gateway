@@ -92,12 +92,7 @@ func (s *Server) Search(ctx context.Context, srv routing.McpServer, query string
 	}
 	q := Query{Text: query, Count: min(count*2, maxAsked), Freshness: freshness}
 	if filter.Mode == mcpconf.FilterAllowlist && len(filter.Domains) <= maxSiteDomains {
-		sites := make([]string, len(filter.Domains))
-		for i, d := range filter.Domains {
-			sites[i] = d.String()
-		}
-		q.Sites = sites
-		q.Text = narrow(query, sites)
+		q.Text = narrow(query, filter.Domains)
 	}
 	raw, err := p.Search(ctx, q)
 	if err != nil {
@@ -106,7 +101,7 @@ func (s *Server) Search(ctx context.Context, srv routing.McpServer, query string
 	hits := make([]Hit, 0, min(len(raw), count))
 	for _, h := range raw {
 		u, perr := url.Parse(h.URL)
-		if perr != nil || !mcpconf.AllowsAll(u, filters...) {
+		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || !mcpconf.AllowsAll(u, filters...) {
 			continue
 		}
 		hits = append(hits, h)
@@ -118,10 +113,16 @@ func (s *Server) Search(ctx context.Context, srv routing.McpServer, query string
 }
 
 // narrow appends " (site:a OR site:b)" to the query text.
-func narrow(query string, sites []string) string {
-	parts := make([]string, len(sites))
-	for i, d := range sites {
-		parts[i] = "site:" + d
+// Only the host goes into the operator (a provider may not take a path in
+// site:); the post-filter enforces the path prefix. Hosts are listed once.
+func narrow(query string, domains []mcpconf.Domain) string {
+	var parts []string
+	seen := map[string]bool{}
+	for _, d := range domains {
+		if !seen[d.Host] {
+			seen[d.Host] = true
+			parts = append(parts, "site:"+d.Host)
+		}
 	}
 	return query + " (" + strings.Join(parts, " OR ") + ")"
 }

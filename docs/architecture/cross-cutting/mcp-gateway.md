@@ -217,7 +217,7 @@ work. The package imports only `mcpgw`, `mcpconf` and `routing`.
 - **Freshness** (`day`, `week`, `month`, `year`) maps to SearXNG `time_range` (`day`, `week`,
   `month`, `year`), Brave `freshness` (`pd`, `pw`, `pm`, `py`) and DuckDuckGo `df` (`d`, `w`, `m`,
   `y`). Titles and snippets are stripped of markup.
-- **Errors.** `401` and `403` are `provider_auth_failed`, `429` is `provider_rate_limited`, any other
+- **Errors.** `401` and, for Brave, `403` are `provider_auth_failed`; a SearXNG `403` is `provider_unavailable` (it usually means the instance's JSON output format is disabled, and the gateway logs that hint); `429` is `provider_rate_limited`, any other
   failure (other status, network error, timeout, unreadable answer) is `provider_unavailable`; DuckDuckGo
   adds `provider_blocked`. They become a tool error carrying the code and nothing else: the provider
   body is neither returned nor logged, and no secret is ever logged.
@@ -231,9 +231,9 @@ work. The package imports only `mcpgw`, `mcpconf` and `routing`.
   `invalid_arguments`.
 - **The provider is asked for up to twice the count** (at most 20), because filtering drops hits.
 - **Narrowing.** In allowlist mode with 1 to 10 domains the query gets ` (site:a.com OR site:b.com)`
-  appended; with more than 10 it is left unchanged, and a blocklist never changes it. An empty
+  appended (the host only, listed once, even for an entry with a path prefix: the post-filter enforces the path); with more than 10 it is left unchanged, and a blocklist never changes it. An empty
   allowlist reaches nothing, so no provider call is made.
-- **Post-filtering is the guarantee.** Every hit is checked against the instance's filter and against
+- **Post-filtering is the guarantee.** Every hit whose scheme is not `http` or `https` is dropped, and every other hit is checked against the instance's filter and against
   `mcpconf.ExtraFilters(ctx)` (the client's extra narrowing, which can only add restrictions) through
   `mcpconf.AllowsAll`, in both modes, whatever the provider did with `site:`.
 - **Host matching is robust, path prefixes are best effort.** A URL with userinfo is dropped; the host
@@ -250,7 +250,7 @@ work. The package imports only `mcpgw`, `mcpconf` and `routing`.
 `POST /api/portal/mcp-servers/{id}/test` (admin) runs one search against the instance's provider with
 the stored settings or, when the body `{"settings": {…}}` carries the unsaved form values, with those (a
 secret key absent from the body keeps the stored value, `""` clears it). It answers `200 {"ok":true}`
-or `200 {"ok":false,"error_code":"provider_…"}`; a failed test does not block saving. The merged settings
+or `200 {"ok":false,"error_code":"provider_…"}` (`503 mcp.test_unavailable` if the test is not wired, which a running gateway never is); a failed test does not block saving. The merged settings
 exist in memory for the call only and nothing of them is stored or logged. A test of a DuckDuckGo
 instance counts against the self-throttle below.
 

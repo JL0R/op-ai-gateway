@@ -37,7 +37,7 @@ func (b *brave) Search(ctx context.Context, q Query) ([]Hit, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Subscription-Token", b.key)
-	body, err := do(b.client, req)
+	body, err := do(b.client, req, false)
 	if err != nil {
 		return nil, err
 	}

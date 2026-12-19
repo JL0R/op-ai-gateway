@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWebSearchArgs(t *testing.T) {
@@ -158,7 +159,7 @@ func TestFormatHits(t *testing.T) {
 }
 
 func TestProviderErrorsBecomeToolErrors(t *testing.T) {
-	for status, code := range map[int]string{401: "provider_auth_failed", 403: "provider_auth_failed", 429: "provider_rate_limited", 500: "provider_unavailable", 503: "provider_unavailable"} {
+	for status, code := range map[int]string{401: "provider_auth_failed", 403: "provider_unavailable", 429: "provider_rate_limited", 500: "provider_unavailable", 503: "provider_unavailable"} {
 		sx := newSearx(t)
 		sx.status = status
 		res := call(t, New(Options{}), serverFor(t, searxSettings(sx.srv.URL, nil)), `{"query":"q"}`)
@@ -178,7 +179,7 @@ func TestProviderErrorsBecomeToolErrors(t *testing.T) {
 	}
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
 	defer slow.Close()
-	s := New(Options{ProviderClient: &http.Client{Timeout: 50e6}})
+	s := New(Options{ProviderClient: &http.Client{Timeout: 50 * time.Millisecond}})
 	res = call(t, s, serverFor(t, searxSettings(slow.URL, nil)), `{"query":"q"}`)
 	if res.ErrorCode != "provider_unavailable" {
 		t.Errorf("timeout: %+v", res)
@@ -365,11 +366,56 @@ func TestBraveFixture(t *testing.T) {
 
 func TestTestFunction(t *testing.T) {
 	sx := newSearx(t)
-	if err := Test(context.Background(), nil, mcpconfSearx(sx.srv.URL)); err != nil {
+	if err := Test(context.Background(), nil, DefaultVersion, mcpconfSearx(sx.srv.URL)); err != nil {
 		t.Errorf("reachable provider: %v", err)
 	}
 	sx.status = 401
-	if err := Test(context.Background(), nil, mcpconfSearx(sx.srv.URL)); err != ErrProviderAuthFailed {
+	if err := Test(context.Background(), nil, DefaultVersion, mcpconfSearx(sx.srv.URL)); err != ErrProviderAuthFailed {
 		t.Errorf("got %v", err)
+	}
+}
+
+func TestBraveForbiddenIsAuthFailed(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusForbidden) }))
+	defer ts.Close()
+	s := New(Options{})
+	s.ep.brave = ts.URL
+	srv := serverFor(t, map[string]any{"provider": "brave", "brave_api_key": "k", "filter_mode": "blocklist"})
+	if res := call(t, s, srv, `{"query":"q"}`); res.ErrorCode != "provider_auth_failed" {
+		t.Errorf("got %+v", res)
+	}
+}
+
+func TestWebSearchDropsNonHTTPHits(t *testing.T) {
+	sx := newSearx(t, hit("javascript://allowed.com/%0aalert(1)"), hit("ftp://allowed.com/f"), hit("//allowed.com/x"), hit("https://allowed.com/ok"), hit("http://allowed.com/ok2"))
+	s := New(Options{})
+	for _, mode := range []map[string]any{
+		{"filter_mode": "blocklist"},
+		{"filter_mode": "allowlist", "domains": []string{"allowed.com"}},
+	} {
+		srv := serverFor(t, searxSettings(sx.srv.URL, mode))
+		got, err := s.Search(context.Background(), srv, "q", 10, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"https://allowed.com/ok", "http://allowed.com/ok2"}; !reflect.DeepEqual(urls(got), want) {
+			t.Errorf("%v: got %v, want %v", mode["filter_mode"], urls(got), want)
+		}
+	}
+}
+
+func TestWebSearchSiteNarrowingUsesHostOnly(t *testing.T) {
+	sx := newSearx(t, hit("https://a.com/docs/x"), hit("https://a.com/other"))
+	s := New(Options{})
+	srv := serverFor(t, searxSettings(sx.srv.URL, map[string]any{"filter_mode": "allowlist", "domains": []string{"a.com/docs", "a.com/blog", "b.com"}}))
+	got, err := s.Search(context.Background(), srv, "go", 5, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q := sx.lastQuery(); q != "go (site:a.com OR site:b.com)" {
+		t.Errorf("query %q", q)
+	}
+	if want := []string{"https://a.com/docs/x"}; !reflect.DeepEqual(urls(got), want) {
+		t.Errorf("the path prefix must still be enforced: %v", urls(got))
 	}
 }

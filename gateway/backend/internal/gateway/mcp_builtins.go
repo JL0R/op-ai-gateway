@@ -10,19 +10,11 @@ import (
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/mcpgw/websearch"
-	"time"
 )
 
-// mcpProviderTimeout bounds one request to a search provider. The provider URL
-// is operator-set and exempt from the public-address rule, so this is a plain
-// client.
-const mcpProviderTimeout = 15 * time.Second
-
-// mcpBuiltinVersion stands in for the gateway version in the User-Agent of the
-// built-ins' outbound requests; the gateway carries no build version yet.
-const mcpBuiltinVersion = "dev"
-
-func newMCPProviderClient() *http.Client { return &http.Client{Timeout: mcpProviderTimeout} }
+// newMCPProviderClient is the plain client of the search providers: the
+// provider URL is operator-set and exempt from the public-address rule.
+func newMCPProviderClient() *http.Client { return &http.Client{Timeout: websearch.ProviderTimeout} }
 
 // newMCPBuiltins is the in-process server of every built-in kind, keyed by kind.
 // cipher opens the sealed secret settings.
@@ -31,8 +23,7 @@ func newMCPBuiltins(cipher *capture.Cipher, client *http.Client) map[string]mcpg
 		mcpconf.KindWebSearch: websearch.New(websearch.Options{
 			ProviderClient: client,
 			Open:           func(v string) (string, error) { return capture.OpenSecret(cipher, v) },
-			Version:        mcpBuiltinVersion,
-			Now:            time.Now,
+			Version:        websearch.DefaultVersion,
 		}),
 	}
 }
@@ -40,6 +31,6 @@ func newMCPBuiltins(cipher *capture.Cipher, client *http.Client) map[string]mcpg
 // mcpSearchTester runs the test search of a web search instance with client.
 func mcpSearchTester(client *http.Client) func(context.Context, mcpconf.WebSearchSettings) error {
 	return func(ctx context.Context, set mcpconf.WebSearchSettings) error {
-		return websearch.Test(ctx, client, set)
+		return websearch.Test(ctx, client, websearch.DefaultVersion, set)
 	}
 }
