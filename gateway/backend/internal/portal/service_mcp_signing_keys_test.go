@@ -296,6 +296,56 @@ func TestManualRotationRevokesAtOnce(t *testing.T) {
 	})
 }
 
+// failMarkOnceStore fails the first mark of a replaced key, the step after the
+// successor is stored.
+type failMarkOnceStore struct {
+	routing.Store
+	failed *atomic.Bool
+}
+
+func (f failMarkOnceStore) MarkMcpSigningKeyRotated(ctx context.Context, kid string, at time.Time) error {
+	if f.failed.CompareAndSwap(false, true) {
+		return errors.New("mark down")
+	}
+	return f.Store.MarkMcpSigningKeyRotated(ctx, kid, at)
+}
+
+// TestScheduledCheckRepairsAFailedMark: a scheduled rotation whose mark of
+// the old key failed left it unreplaced, so it would stay in the JWKS and the
+// store forever. The next daily check marks it replaced at the successor's
+// switch, and it leaves the JWKS and the store 7 days after that.
+func TestScheduledCheckRepairsAFailedMark(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	setClock(x, now)
+	old, _ := x.s.CurrentMcpSigningKey(x.ctx)
+	real := x.s.routes
+	x.s.routes = failMarkOnceStore{Store: real, failed: &atomic.Bool{}}
+	due := now.Add(90 * 24 * time.Hour)
+	if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, due); err == nil {
+		t.Fatal("the failed mark was swallowed")
+	}
+	x.s.routes = real
+	if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, due.Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	switchAt := due.Add(24 * time.Hour)
+	rows, _ := real.McpSigningKeys(x.ctx)
+	for _, k := range rows {
+		if k.KID == old.KID && (k.RotatedAt == nil || !k.RotatedAt.Equal(switchAt)) {
+			t.Fatalf("old key after the repair: rotated_at %v, want %v", k.RotatedAt, switchAt)
+		}
+	}
+	end := switchAt.Add(7*24*time.Hour + time.Minute)
+	setClock(x, end)
+	if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, end); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := real.McpSigningKeys(x.ctx); len(rows) != 1 || rows[0].KID == old.KID {
+		t.Fatalf("keys after the overlap = %+v, want only the successor", rows)
+	}
+}
+
 func TestRotationDueAt90Days(t *testing.T) {
 	x := newMcpContainerFixture(t)
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)

@@ -791,7 +791,10 @@ The client's own credential (API token or OAuth token) never reaches the contain
   `OP_GATEWAY_JWKS` rejects the new tokens, and still accepts the old key's, until the announced document
   recreates it. The new key is stored before the old ones are marked and deleted, a signing key exists at
   every moment, and the document change is announced whenever a key was stored, even if a later step (the
-  mark, the delete, a container read) fails; the failure is returned (retry "rotate now").
+  mark, the delete, a container read) fails; the failure is returned (retry "rotate now"). The daily check
+  also repairs a rotation whose mark failed after the successor was stored: every other key not yet
+  replaced is marked replaced at the newest key's switch, so it leaves the JWKS and the store on the normal
+  schedule.
 - **Revocation latency after "rotate now".** The gateway's JWKS and every newly minted token change at
   once. A container that reads **`OP_GATEWAY_JWKS`** trusts the old key until the agent has applied the
   pushed workload document (the `workload_config` frame, at once for a connected agent; an agent that is

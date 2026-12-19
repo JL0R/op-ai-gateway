@@ -18062,7 +18062,9 @@ container, and the container may or may not be able to reach the gateway to fetc
   key it replaces (the signing key, a pending successor, a key still in its overlap) is deleted at once, sealed
   private half included, so it leaves the JWKS and its tokens stop verifying. Containers that rely on the
   injected JWKS reject the new tokens, and still accept the old key's, until the announced document recreates
-  them (seconds to minutes), which is accepted for a key that may be compromised.
+  them (seconds to minutes), which is accepted for a key that may be compromised. The daily check also repairs a
+  rotation whose mark of the old key failed after the successor was stored: every other key not yet replaced is
+  marked replaced at the newest key's switch.
 - **Published and injected.** The JWKS is served unauthenticated at `GET /.well-known/jwks.json` (cached 300 s),
   and every `jwt` container gets `OP_GATEWAY_ISSUER`, `OP_GATEWAY_AUDIENCE`, `OP_GATEWAY_JWKS_URL` and
   `OP_GATEWAY_JWKS` as environment. The environment is part of the container's spec hash, so a rotation recreates

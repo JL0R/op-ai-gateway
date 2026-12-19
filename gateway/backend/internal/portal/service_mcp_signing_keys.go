@@ -315,7 +315,20 @@ func (s *Service) rotateIfDueLocked(ctx context.Context, now time.Time) (bool, e
 	}
 	changed := false
 	var firstErr error
-	if newest, ok := newestUnreplacedMcpKey(keys); ok && now.Sub(newest.ActivateAt) >= mcpSigningKeyLifetime {
+	newest, ok := newestUnreplacedMcpKey(keys)
+	if ok {
+		// Repair a rotation whose mark failed after its successor was stored:
+		// every other key not yet replaced is replaced at the newest key's
+		// switch, so it leaves the JWKS and the store on the normal schedule.
+		for _, k := range keys {
+			if k.RotatedAt == nil && k.KID != newest.KID {
+				if err := s.routes.MarkMcpSigningKeyRotated(ctx, k.KID, newest.ActivateAt); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+	}
+	if ok && now.Sub(newest.ActivateAt) >= mcpSigningKeyLifetime {
 		stored, err := s.rotateMcpSigningKeyLocked(ctx, now, now.Add(mcpSigningKeyPrePublish))
 		changed = stored
 		if err != nil {
