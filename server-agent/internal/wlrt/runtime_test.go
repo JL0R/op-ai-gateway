@@ -133,6 +133,7 @@ type fakeDocker struct {
 	listGate     chan struct{} // when set, ListLabelled waits for it
 	pullGate     chan struct{} // when set, Pull waits for it (or ctx)
 	startGate    chan struct{} // when set, Start waits for it (or ctx)
+	stopGate     chan struct{} // when set, Stop records the call, then waits for it (or ctx)
 	// onCreateErr runs (under mu) when createErr is returned: it lets a test
 	// leave a half-created container behind, as a failed cleanup does.
 	onCreateErr func(name string, cfg docker.CreateConfig)
@@ -258,10 +259,20 @@ func (f *fakeDocker) Start(ctx context.Context, id string) error {
 	return nil
 }
 
-func (f *fakeDocker) Stop(_ context.Context, id string, _ time.Duration) error {
+func (f *fakeDocker) Stop(ctx context.Context, id string, _ time.Duration) error {
+	f.mu.Lock()
+	f.record("stop " + id)
+	gate := f.stopGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record("stop " + id)
 	c := f.ctrs[id]
 	if c == nil {
 		return &docker.Error{Reason: docker.ReasonNotFound}

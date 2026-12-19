@@ -61,6 +61,12 @@ type AgentWorkloadContainerDTO struct {
 	Transport    string `json:"transport"`
 	PerUser      bool   `json:"per_user"`
 	MaxInstances int    `json:"max_instances"`
+	// credentialEnvs is a per_user server's credential declarations as sorted
+	// "name=env" pairs. It is not sent (the agent learns the values from the
+	// request that creates an instance) but is part of SpecHash: a field
+	// added, removed or moved to another env name changes every instance's
+	// environment, so the agent drops the running instances.
+	credentialEnvs []string
 }
 
 // AgentWorkloadDocumentDTO is the desired state of one server's workload
@@ -348,13 +354,24 @@ func workloadSpecHash(c AgentWorkloadContainerDTO) string {
 		CPUMillis *int              `json:"cpu_millis"`
 		// The MCP fields count only for an mcp container, so every generic
 		// container keeps the hash it had before they existed.
-		WorkloadType string `json:"workload_type,omitempty"`
-		Transport    string `json:"transport,omitempty"`
-		PerUser      bool   `json:"per_user,omitempty"`
-		MaxInstances int    `json:"max_instances,omitempty"`
-	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, mcpOnly(c.WorkloadType, c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances)})
+		WorkloadType   string   `json:"workload_type,omitempty"`
+		Transport      string   `json:"transport,omitempty"`
+		PerUser        bool     `json:"per_user,omitempty"`
+		MaxInstances   int      `json:"max_instances,omitempty"`
+		CredentialEnvs []string `json:"credential_envs,omitempty"`
+	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, mcpOnly(c.WorkloadType, c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances), perUserCredentialEnvs(c)})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// perUserCredentialEnvs is c's credential declarations for the spec hash:
+// only for a per_user mcp container, nil otherwise (no hash moves for the
+// containers that have none).
+func perUserCredentialEnvs(c AgentWorkloadContainerDTO) []string {
+	if !c.PerUser || c.WorkloadType != routing.WorkloadTypeMcp || len(c.credentialEnvs) == 0 {
+		return nil
+	}
+	return c.credentialEnvs
 }
 
 // agentWorkloadContainer builds one container's document entry, decrypting
@@ -407,6 +424,10 @@ func (s *Service) applyMcpFields(ctx context.Context, c routing.WorkloadContaine
 		entry.Transport = cs.Transport
 		if cs.Identity == mcpconf.IdentityPerUser {
 			entry.PerUser, entry.MaxInstances = true, cs.MaxInstances
+			for _, f := range cs.UserCredentials {
+				entry.credentialEnvs = append(entry.credentialEnvs, f.Name+"="+f.Env)
+			}
+			slices.Sort(entry.credentialEnvs)
 		}
 		if cs.Identity == mcpconf.IdentityJWT {
 			// Fail closed: a jwt container without its OP_GATEWAY_* environment

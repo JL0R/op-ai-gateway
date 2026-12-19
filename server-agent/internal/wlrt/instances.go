@@ -105,7 +105,7 @@ func (r *Runtime) EnsureInstance(ctx context.Context, id, key string, env map[st
 func (r *Runtime) ensureInstance(id, key string, env map[string]string, w *waiter) {
 	iid := InstanceID(id, key)
 	if c := r.ctrs[iid]; c != nil {
-		if c.removed {
+		if c.instanceStopping() {
 			w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonInstanceStopping}}
 			return
 		}
@@ -142,6 +142,15 @@ func (r *Runtime) ensureInstance(id, key string, env map[string]string, w *waite
 	r.ctrs[iid] = c
 	r.logs.configure(iid, spec.Secrets, spec.RegistryAuth)
 	r.ensure(iid, w)
+}
+
+// instanceStopping reports whether instance c is on its way out: removed, or
+// in a stop pipeline (idle stop, exit or crash, a failed start). Every stop
+// of an instance ends in its removal (stopDone), so a request meeting one is
+// answered instance_stopping at once rather than queued: a queued waiter
+// would only learn, once the stop ends, that the instance is gone.
+func (c *ctr) instanceStopping() bool {
+	return c.removed || c.busy && (c.state == StateStopping || c.state == StateCrashed)
 }
 
 // instanceSpec derives an instance's spec from its definition: on_demand,
@@ -225,9 +234,16 @@ func (r *Runtime) dropStaleInstances() {
 			continue
 		}
 		p := r.ctrs[c.parent]
-		if p == nil || p.removed || !p.spec.PerUser || p.spec.SpecHash != c.spec.SpecHash {
+		gone := p == nil || p.removed || !p.spec.PerUser
+		if gone || p.spec.SpecHash != c.spec.SpecHash {
 			c.removed = true
-			r.failWaiters(c, ErrNotFound)
+			// A changed definition still serves: its waiters retry and get
+			// a fresh instance of the new spec.
+			var err error = ErrUnavailable{Reason: ReasonInstanceStopping}
+			if gone {
+				err = ErrNotFound
+			}
+			r.failWaiters(c, err)
 		}
 	}
 }

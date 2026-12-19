@@ -6190,8 +6190,9 @@ paths:
       summary: Rotate the MCP signing key now
       description: >
         Stores a new key that signs at once (the emergency path; scheduled
-        rotations pre-publish for 24 hours) and replaces the old one, which stays
-        in the JWKS for 7 days. Every server that hosts a jwt container gets a
+        rotations pre-publish for 24 hours) and revokes every key it replaces:
+        they are deleted and leave the JWKS at once, with no 7-day overlap
+        (scheduled rotations keep it). Every server that hosts a jwt container gets a
         workload document change (its OP_GATEWAY_JWKS environment changes, so the
         container is recreated). 204. Admin scope only; 409 mcp.module_disabled
         while the module is off.

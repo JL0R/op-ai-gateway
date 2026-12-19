@@ -533,7 +533,10 @@ reach the port.
 
 A container definition carries `workload_type` (`generic`, the default, or `mcp`), and for `mcp` also
 `transport`, `per_user` and `max_instances`; all four are part of `spec_hash`
-([MCP Gateway §16](mcp-gateway.md)). The router treats an `mcp` container differently in three ways:
+([MCP Gateway §16](mcp-gateway.md)). For a `per_user` definition the hash also covers its server's
+credential declarations (each field's `name` and `env`, not its label or `required` flag), which are
+not sent: a field added, removed or moved to another env name changes every instance's environment,
+so the running instances are dropped. The router treats an `mcp` container differently in three ways:
 
 - **The moved JWT.** Request header **`X-OP-MCP-Authorization`** is moved into `Authorization` for the
   container (the router token itself is still removed). For every other container the header is deleted
@@ -553,8 +556,11 @@ A container definition carries `workload_type` (`generic`, the default, or `mcp`
 - **The instance environment.** An instance is created only by a request that carries
   **`X-OP-Instance-Env`**, base64 of a JSON object `{name: value}` (names `[A-Za-z_][A-Za-z0-9_]*`, at
   most 128 characters; a value may hold no NUL or other control character except tab, newline and
-  carriage return; the decoded document is at most 64 KiB, but the router's 64 KiB budget for **all**
-  headers together binds first, so in practice about 48 KiB; otherwise `400 router.bad_instance_env`).
+  carriage return; the decoded document is at most 128 KiB; otherwise `400 router.bad_instance_env`).
+  That holds the largest environment bounded credentials produce (ten values of 4096 bytes, about
+  82 KiB even if every byte is escaped) beside the identity variables, and the router's 256 KiB budget
+  for **all** headers together fits its base64 with room to spare: a header set over that budget is
+  answered `431` by the HTTP server itself, without the router's marker.
   A request for an instance that does not exist and carries no header is answered `409
   instance_env_required`; the gateway then retries once with the header. An existing instance ignores
   the header entirely: a malformed one is refused only when the instance has to be created. The values
@@ -567,7 +573,9 @@ A container definition carries `workload_type` (`generic`, the default, or `mcp`
   (running, no in-flight request, no open connection, nobody waiting) is stopped to make room; with
   none idle the request is `503 container.unavailable` / `instance_limit`. An evicted instance counts
   toward `max_instances` until its container is removed, so the request that evicted it is answered
-  `503` / `instance_stopping` too (retry), as is any request for an instance that is being stopped. A
+  `503` / `instance_stopping` too (retry), as is any request for an instance that is being stopped
+  (an idle stop, an exit or crash, a failed start: answered at once, never queued behind the stop) and
+  any request waiting on an instance whose definition's `spec_hash` changed. A
   definition under `force_stopped` (or `manual` without `force_running`) stops its running instances
   and refuses new ones with that reason; a document container whose id is shaped like an instance
   name (`<x>-u-<24 hex>`) is ignored. An instance that idles out, crashes or fails to

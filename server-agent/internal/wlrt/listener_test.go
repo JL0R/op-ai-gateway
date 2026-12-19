@@ -5,10 +5,13 @@ package wlrt
 
 import (
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -204,5 +207,53 @@ func TestDeadRouterServeIsClearedAndRebound(t *testing.T) {
 		t.Fatalf("rebound router not reachable: %v", err)
 	} else {
 		_ = c.Close()
+	}
+}
+
+// worstCaseInstanceEnv is the largest environment the gateway can send for
+// bounded credentials: ten fields of 4096 bytes, every byte JSON-escaped to
+// two (a quote), plus the identity variables with a generous group list.
+func worstCaseInstanceEnv() string {
+	env := map[string]string{
+		"OP_USER_ID": "usr_0123456789", "OP_USER_EMAIL": strings.Repeat("e", 254),
+		"OP_USER_NAME": strings.Repeat("n", 256), "OP_USER_GROUPS": strings.Repeat("g", 20<<10),
+	}
+	for i := range 10 {
+		env["CREDENTIAL_"+strconv.Itoa(i)+strings.Repeat("_", 100)] = strings.Repeat(`"`, 4096)
+	}
+	raw, _ := json.Marshal(env)
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+// TestRouterHeaderBudgetFitsTheWorstCaseInstanceEnv: the router's header
+// budget and the env cap leave room for the largest environment bounded
+// credentials can produce, so such a request reaches the router (here: an
+// unknown id, 404) instead of an unmarked 431 from the HTTP server.
+func TestRouterHeaderBudgetFitsTheWorstCaseInstanceEnv(t *testing.T) {
+	h := worstCaseInstanceEnv()
+	if env, ok := parseInstanceEnv(h); !ok || len(env) != 14 {
+		t.Fatalf("worst-case environment refused by the parser (%d bytes base64)", len(h))
+	}
+	rt := New(Options{GOOS: "linux"})
+	defer rt.Close()
+	rt.Apply(Document{RouterToken: "tok"})
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	port := l.Addr().(*net.TCPAddr).Port
+	_ = l.Close()
+	if err := rt.StartRouter("127.0.0.1", port, nil); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://"+rt.routerAddr()+"/c/nope/u/"+strings.Repeat("a", 24)+"/mcp", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set(HeaderInstanceEnv, h)
+	req.Header.Set(HeaderMCPAuthorization, "Bearer "+strings.Repeat("j", 2048))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status %d for a %d-byte instance env header, want 404 from the router", resp.StatusCode, len(h))
 	}
 }

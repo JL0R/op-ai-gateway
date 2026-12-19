@@ -489,6 +489,20 @@ func TestDocumentCarriesMcpFields(t *testing.T) {
 	// per_user flip, and a max_instances change under per_user.
 	step("per_user/20", `{"identity":"per_user"}`, "http", true, 20)
 	step("per_user/5", `{"identity":"per_user","max_instances":5}`, "http", true, 5)
+	// The credential declarations shape every instance's environment: a new
+	// field, or a field moved to another env name, drops the running
+	// instances (they would keep the old names until they idle out).
+	step("per_user/5 FOO", `{"identity":"per_user","max_instances":5,"user_credentials":[{"name":"key","env":"FOO"}]}`, "http", true, 5)
+	step("per_user/5 BAR", `{"identity":"per_user","max_instances":5,"user_credentials":[{"name":"key","env":"BAR"}]}`, "http", true, 5)
+	step("per_user/5 BAR+BAZ", `{"identity":"per_user","max_instances":5,"user_credentials":[{"name":"key","env":"BAR"},{"name":"other","env":"BAZ"}]}`, "http", true, 5)
+	before := mustDocEntry(t, x, c.ID).SpecHash
+	// A label, the required flag or the order changes no instance's env.
+	if _, err := x.s.UpdateMcpServer(x.ctx, x.wlCM, srv.ID, McpServerRequest{Settings: json.RawMessage(`{"identity":"per_user","max_instances":5,"user_credentials":[{"name":"other","env":"BAZ","label":"Other"},{"name":"key","env":"BAR","required":true}]}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if after := mustDocEntry(t, x, c.ID).SpecHash; after != before {
+		t.Error("a label, required or order change moved the spec hash")
+	}
 	// A transport change needs a definition without a port.
 	req := validContainerRequest(x.wl.ID)
 	req.Slug, req.WorkloadType, req.Port, req.Mode = c.Slug, routing.WorkloadTypeMcp, nil, routing.WorkloadModeManual

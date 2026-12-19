@@ -200,13 +200,14 @@ func TestMcpSigningKeyRoutes(t *testing.T) {
 		t.Fatalf("list = %d %s", rec.Code, rec.Body.String())
 	}
 	doGroupReq(t, env.srv, env.owner, http.MethodGet, list, nil, http.StatusOK, &got)
-	if len(got.Data) != 2 || !got.Data[0].Active || got.Data[1].Active || !got.Data[1].Published {
+	// A manual rotation revokes the key it replaces: only the newest is left.
+	if len(got.Data) != 1 || !got.Data[0].Active || !got.Data[0].Published {
 		t.Fatalf("after two rotations = %+v", got.Data)
 	}
-	// The public document now lists both.
+	// The public document lists only that key.
 	pub := httptest.NewRecorder()
 	env.srv.ServeHTTP(pub, httptest.NewRequest(http.MethodGet, "/.well-known/jwks.json", nil))
-	if n := strings.Count(pub.Body.String(), `"kid"`); n != 2 {
+	if n := strings.Count(pub.Body.String(), `"kid"`); n != 1 || !strings.Contains(pub.Body.String(), got.Data[0].KID) {
 		t.Fatalf("jwks lists %d keys: %s", n, pub.Body.String())
 	}
 }

@@ -809,14 +809,28 @@ The client's own credential (API token or OAuth token) never reaches the contain
   switch time). The JWKS therefore changes when the successor appears and not at the switch, so the
   containers are recreated once, before any token carries the new `kid`. The old key leaves the JWKS 7 days
   after the switch and the daily check then deletes it. **Manual rotation**
-  (`POST /api/portal/mcp-signing-keys/rotate`, admin) is the emergency path: the new key signs at once, and
-  a container that relies on `OP_GATEWAY_JWKS` rejects the new tokens until the announced document
-  recreates it. The new key is stored before the old one is marked, a signing key exists at every moment,
-  and the document change is announced whenever a key was stored, even if a later step (the delete, a
-  container read) fails; the failure is returned and the daily check retries.
+  (`POST /api/portal/mcp-signing-keys/rotate`, admin) is the emergency path for a key that may be
+  compromised and **revokes**: the new key signs at once, and every key it replaces (the signing key, a
+  pending successor, a key still in its overlap) is deleted at once, sealed private half included, so it
+  leaves the JWKS and its tokens stop verifying; there is no overlap. A container that relies on
+  `OP_GATEWAY_JWKS` rejects the new tokens, and still accepts the old key's, until the announced document
+  recreates it. The new key is stored before the old ones are marked and deleted, a signing key exists at
+  every moment, and the document change is announced whenever a key was stored, even if a later step (the
+  mark, the delete, a container read) fails; the failure is returned (retry "rotate now"). The daily check
+  also repairs a rotation whose mark failed after the successor was stored: every other key not yet
+  replaced is marked replaced at the newest key's switch, so it leaves the JWKS and the store on the normal
+  schedule.
+- **Revocation latency after "rotate now".** The gateway's JWKS and every newly minted token change at
+  once. A container that reads **`OP_GATEWAY_JWKS`** trusts the old key until the agent has applied the
+  pushed workload document (the `workload_config` frame, at once for a connected agent; an agent that is
+  not connected keeps its containers on the old environment until it reconnects) and recreated it (a stop
+  with up to 10 s grace; an `on_demand` container starts again on the next call). A container that
+  fetches **`OP_GATEWAY_JWKS_URL`** trusts it until its own JWKS cache expires: the endpoint sends
+  `Cache-Control: max-age=300`, and a library may keep its copy longer, which the gateway cannot shorten.
 - **JWKS.** `GET /.well-known/jwks.json` on the public listener, unauthenticated, `Cache-Control:
   max-age=300` (and cached in the process for 5 s, dropped on every key change): the keys not yet replaced
-  (the signing key and a pending successor) and those replaced less than 7 days ago, in a fixed order. The edge
+  (the signing key and a pending successor) and those a scheduled rotation replaced less than 7 days ago, in
+  a fixed order. The edge
   configurations carry an exact `location = /.well-known/jwks.json` for it
   (`deploy/nginx/locations.conf`, the ConfigMap and the Certificates-page generator).
   `GET /api/portal/mcp-signing-keys` (admin) lists kid, created, rotated, `active` and `published`,
@@ -831,7 +845,7 @@ The client's own credential (API token or OAuth token) never reaches the contain
   `OP_GATEWAY_JWKS_URL` and `OP_GATEWAY_JWKS` (the JWKS JSON, for containers that cannot reach the
   gateway) in its workload document entry. The environment is part of `spec_hash`, so a rotation (and
   the end of an overlap) changes the hash and the agent recreates the container; the 7-day overlap
-  keeps tokens signed before the switch valid. A rotation pushes the document for every server that
+  keeps tokens signed before a scheduled switch valid. A rotation pushes the document for every server that
   hosts a `jwt` container. The `OP_` namespace is reserved: an `mcp` definition may declare no env or
   secret name starting with `OP_` (`400 container.env_invalid`), because the agent lets a secret win
   over env.
@@ -851,7 +865,9 @@ set, naming, rate limit, approval and the call record.
   definition (`not_found`; a definition not of type `mcp` is an internal error) and runs
   `portal.ContainerRoute`, the container URL's runnable checks and router resolution
   ([Workload Containers §5](workload-containers.md#5-the-container-url)); an `mcp` definition without a
-  port passes the port check, since a stdio server has none. The target is
+  port passes the port check, since a stdio server has none, and one whose agent no longer declares
+  `workload_mcp` (downgraded after the server was set up) is refused as `agent_unsupported`, because
+  that router would neither move the JWT nor know `/u/` or `/stdio`. The target is
   `<router>/c/<container id>` with the router token, over the container router transport (the agent's
   leaf verified, plaintext only to a mesh or loopback address, HTTP/1.1 only).
 - **Every request** carries `Authorization: Bearer <router token>`; for `identity = jwt` also
@@ -902,7 +918,8 @@ set, naming, rate limit, approval and the call record.
   cache, never from a `tools/list` on every request. A successful list is shown for 10 minutes and not
   refreshed meanwhile, so a router that fails in that time does not empty it. A stale or missing list is
   refreshed by the next request at most once per 10 minutes per `on_demand` server (a list can
-  cold-start it); a `pinned` or force-running container keeps only a 30 s floor between attempts. A
+  cold-start it); a `pinned` or force-running container keeps only a 30 s floor between attempts,
+  except a `per_user` one, which runs only on-demand instances (a list can cold-start the lister's). A
   request never waits for the refresh of a server that has a last known list: that list is served,
   also while the refresh runs in the background, and a failed refresh leaves the server without tools
   until a later one succeeds. A server never reached contributes nothing; only the list calls

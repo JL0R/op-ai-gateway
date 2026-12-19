@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -24,8 +25,8 @@ import (
 // portal allows it, HTTP/1.1 only, which the stdio relay's upgrade needs).
 // The workload module must be on, and the definition must be of type mcp. The
 // header budget is the container URL's (startup timeout + 600 s), and a
-// pinned or force-running container is always on, so listing it cannot
-// cold-start it.
+// pinned or force-running container that is not per_user is always on, so
+// listing it cannot cold-start it.
 type mcpRouterAccess struct{ s *Server }
 
 func (a mcpRouterAccess) Route(ctx context.Context, containerID string) (mcpgw.RouterTarget, error) {
@@ -70,8 +71,34 @@ func (a mcpRouterAccess) Route(ctx context.Context, containerID string) (mcpgw.R
 		Token:       route.Token,
 		Client:      &http.Client{Transport: tr},
 		StartBudget: s.containerHeaderBudget(c),
-		AlwaysOn:    c.Mode == routing.WorkloadModePinned || c.AdminState == routing.WorkloadAdminForceRunning,
+		AlwaysOn:    a.alwaysOn(ctx, c),
 	}, nil
+}
+
+// alwaysOn mirrors the agent's protected(): a pinned or force-running
+// definition runs regardless of requests, except a per_user one, which runs
+// no container of its own (only instances, each on demand). A per_user
+// server cannot be pinned (the server and the definition writes both refuse
+// it), so only force_running needs the server's settings; when they cannot
+// be read the answer is false, the on-demand cadence, which costs at most a
+// slower list refresh.
+func (a mcpRouterAccess) alwaysOn(ctx context.Context, c routing.WorkloadContainer) bool {
+	if c.Mode == routing.WorkloadModePinned {
+		return true
+	}
+	if c.AdminState != routing.WorkloadAdminForceRunning {
+		return false
+	}
+	srv, err := a.s.Routes.McpServerByContainer(ctx, c.ID)
+	if err != nil {
+		return false
+	}
+	parsed, err := mcpconf.ParseSettings(mcpconf.KindContainer, srv.Settings)
+	if err != nil {
+		return false
+	}
+	cs, ok := parsed.(mcpconf.ContainerSettings)
+	return ok && cs.Identity != mcpconf.IdentityPerUser
 }
 
 // mcpInstanceEnv is the MCP core's mcpgw.InstanceEnv over the portal: the

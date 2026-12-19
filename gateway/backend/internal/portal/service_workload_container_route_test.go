@@ -57,9 +57,14 @@ func TestContainerRouteRunnableChecks(t *testing.T) {
 		wantName   string
 	}{
 		{name: "no port", container: func(c *routing.WorkloadContainer) { c.Port = nil }, wantReason: "no_port"},
-		{name: "a portless mcp definition passes (stdio relay)", container: func(c *routing.WorkloadContainer) {
+		{name: "a portless mcp definition passes (stdio relay)", edit: func(s *setup) {
+			s.features = []string{AgentFeatureWorkloadDocker, AgentFeatureWorkloadMcp}
+		}, container: func(c *routing.WorkloadContainer) {
 			c.Port, c.WorkloadType = nil, routing.WorkloadTypeMcp
 		}, wantURL: "http://100.64.1.2:8790"},
+		{name: "an mcp definition on an agent without workload_mcp", container: func(c *routing.WorkloadContainer) {
+			c.WorkloadType = routing.WorkloadTypeMcp
+		}, wantReason: "agent_unsupported"},
 		{name: "server missing role", edit: func(s *setup) { s.roles = []string{routing.ServerRoleAI} }, wantReason: "docker_not_usable"},
 		{name: "docker not enabled", edit: func(s *setup) { s.docker = false }, wantReason: "docker_not_usable"},
 		{name: "agent offline", edit: func(s *setup) { s.online = false }, wantReason: "agent_offline"},

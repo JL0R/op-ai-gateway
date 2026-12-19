@@ -36,8 +36,12 @@ const (
 	HeaderInstanceEnv      = "X-OP-Instance-Env"
 )
 
-// maxInstanceEnvBytes bounds the decoded X-OP-Instance-Env document.
-const maxInstanceEnvBytes = 64 << 10
+// maxInstanceEnvBytes bounds the decoded X-OP-Instance-Env document. It
+// holds the largest environment bounded credentials can produce (ten values
+// of 4096 bytes, each byte JSON-escaped to at most two, about 82 KiB) plus
+// the identity variables; its base64 (about 171 KiB) fits the listener's
+// header budget (routerMaxHeaderBytes) with room for the other headers.
+const maxInstanceEnvBytes = 128 << 10
 
 const codeInstanceEnvRequired = "instance_env_required"
 
