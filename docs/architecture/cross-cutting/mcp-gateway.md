@@ -797,7 +797,8 @@ value, and a decode error of the request is not echoed.
   service principal has no credential store and gets an empty list.
 - `PUT /api/portal/me/mcp-connections/{server_id}` with `{"values": {name: string|null}}`: `null`
   keeps the stored value, `""` clears it, anything else is sealed. A name the server does not declare
-  or a value over 4096 bytes or with a line break is `400 mcp.credentials_invalid`; a server that is
+  or a value over 4096 bytes or with a control character other than tab (line breaks, NUL, escape,
+  DEL; the agent refuses them in an instance environment) is `400 mcp.credentials_invalid`; a server that is
   not granted, not `per_user`, or has no fields is `404 mcp.server_not_found`; a service is `403`. The
   stored `version` grows by one on every change (also when the last value is cleared) and not on a
   write that changes nothing. The write is a compare-and-set on that version, redone on what is stored
@@ -907,7 +908,8 @@ set, naming, rate limit, approval and the call record.
   as outcome `refused`, the router is not asked);
   a missing required credential is the tool error `credentials_missing`, which names "My MCP
   connections". The environment is computed per call but sent only when the router answers `409
-  instance_env_required`: the request is retried once with `X-OP-Instance-Env` (base64 JSON) and a
+  instance_env_required`: the request is retried once with `X-OP-Instance-Env` (base64 of the JSON,
+  encoded without HTML escaping) and a
   second `409` ends the call as `container_unavailable: instance_env_required`. Instances do not survive
   an agent restart, so the `409` can meet a user whose instance existed before.
 - **Router answers** (marked `X-OP-Router-Error`; the container's own answers pass to the SDK
@@ -918,6 +920,7 @@ set, naming, rate limit, approval and the call record.
 | `503 container.unavailable` / `instance_stopping` | retried three times after 1, 2 and 4 s (a stop outlasts a single pause), then `container_unavailable: instance_stopping` |
 | `503 container.unavailable` / any other reason | `container_unavailable: <reason>` (a reason that is not a plain identifier is dropped) |
 | `404 container.not_found` | `container_unavailable: not_found` |
+| a per-user environment over the agent's 128 KiB limit (refused before it is sent), or a `431` without the router marker (the agent's HTTP server refused the headers) | `container_unavailable: instance_env_too_large` |
 | `401 router.unauthorized` | `container_unavailable: agent_offline`, and a Warn (the agent has not applied the current router token) |
 | a route refusal of the gateway (agent offline, no router token, force stopped, …) or a router that accepts no connection | `container_unavailable: <reason>` / `agent_offline` |
 | `400 router.bad_instance_env`, `router.stdio_only`, `router.upgrade_required`, `505 router.http1_required`, anything else | `upstream_error` (logged with the code) |

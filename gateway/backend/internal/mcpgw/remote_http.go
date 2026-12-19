@@ -4,6 +4,7 @@
 package mcpgw
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -20,6 +21,11 @@ import (
 
 // maxRouterErrorBody bounds the router's own JSON answer.
 const maxRouterErrorBody = 4 << 10
+
+// maxInstanceEnvBytes is the largest decoded instance environment (JSON) the
+// agent's router accepts (server-agent wlrt maxInstanceEnvBytes); a larger one
+// is refused before it is sent.
+const maxInstanceEnvBytes = 128 << 10
 
 // routerError is an answer the router wrote itself (marked with
 // routerErrorHeader): its status, code and reason.
@@ -41,7 +47,9 @@ func (e *routerError) Error() string {
 // adds the call's JWT, and handles two of the router's answers itself: 409
 // instance_env_required is answered once with the instance environment, and
 // 503 instance_stopping (an eviction in progress, a container stop) is retried
-// up to stoppingRetries times with doubling pauses. Any other router answer
+// up to stoppingRetries times with doubling pauses. An environment over the
+// agent's limit, or a 431 the agent's HTTP server answered for it, ends as
+// instance_env_too_large. Any other router answer
 // becomes a *routerError; the container's own answers pass through untouched.
 // headerBudget bounds the wait for each answer's headers (a cold start
 // included), like the container URL's header budget; a miss is the router's
@@ -81,6 +89,12 @@ func (t *routerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		res, err := t.send(out)
 		if err != nil {
 			return nil, err
+		}
+		if res.StatusCode == http.StatusRequestHeaderFieldsTooLarge && withEnv && res.Header.Get(routerErrorHeader) == "" {
+			// net/http refused the headers itself before the router saw them:
+			// the environment made them too large.
+			_ = res.Body.Close()
+			return nil, errInstanceEnvTooLarge()
 		}
 		if res.StatusCode == http.StatusSwitchingProtocols || res.Header.Get(routerErrorHeader) == "" {
 			return res, nil
@@ -171,13 +185,27 @@ func (t *routerTransport) prepare(req *http.Request, auth *requestAuth, withEnv,
 		out.Header.Set(mcpAuthHeader, "Bearer "+auth.jwt)
 	}
 	if withEnv {
-		raw, err := json.Marshal(auth.env)
-		if err != nil {
+		// Without HTML escaping <, > and & stay one byte instead of six.
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(auth.env); err != nil {
 			return nil, errors.New("mcpgw: encoding the instance environment failed")
+		}
+		raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+		if len(raw) > maxInstanceEnvBytes {
+			return nil, errInstanceEnvTooLarge()
 		}
 		out.Header.Set(instanceEnvHeader, base64.StdEncoding.EncodeToString(raw))
 	}
 	return out, nil
+}
+
+// errInstanceEnvTooLarge is an instance environment the router cannot take:
+// over maxInstanceEnvBytes before sending, or refused with 431. It ends as the
+// tool error container_unavailable: instance_env_too_large.
+func errInstanceEnvTooLarge() *routerError {
+	return &routerError{status: http.StatusRequestHeaderFieldsTooLarge, code: routerCodeUnavailable, reason: reasonInstanceEnvTooLarge}
 }
 
 // readRouterError reads and closes a router answer.

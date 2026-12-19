@@ -57,6 +57,9 @@ const (
 	reasonInstanceStopping  = "instance_stopping"
 	reasonAgentOffline      = "agent_offline"
 	reasonNotFound          = "not_found"
+	// reasonInstanceEnvTooLarge: the instance environment exceeds what the
+	// router accepts.
+	reasonInstanceEnvTooLarge = "instance_env_too_large"
 )
 
 const (
