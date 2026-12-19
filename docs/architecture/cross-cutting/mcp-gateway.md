@@ -976,7 +976,8 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   turned into an `image_url` part first). An image the blob store would refuse (a type outside the
   allow-list such as SVG, an empty media type, bad base64, over the per-blob cap, a foreign blob
   reference, any other url) is replaced by a text note before storing, so a tool result can never fail
-  a checkpoint or the final commit. A textual embedded resource becomes text, a binary one a note.
+  a checkpoint or the final commit. The live round applies the same rule (`ToolRoundsHistory`), so such
+  an image never reaches the model either. A textual embedded resource becomes text, a binary one a note.
 - **Compaction.** When the stored messages exceed 80 % of `MaxChatContentBytes` (settings included),
   the oldest tool results are cut to 2 000 characters each, oldest first, until the document fits, in
   the commit that writes the answer. If that is not enough they are cut further, oldest first, to the
