@@ -287,6 +287,9 @@ export function UsersView({
       value: (u) => String(u.oauth_grant_count ?? 0),
       numeric: true,
       searchable: false,
+      // Hidden until shown from the column menu: it reads 0 for everyone on a gateway that does
+      // not use MCP.
+      defaultHidden: true,
     },
   ];
 
