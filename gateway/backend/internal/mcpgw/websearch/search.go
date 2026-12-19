@@ -16,8 +16,11 @@ import (
 	"unicode/utf8"
 )
 
+// MaxQueryChars is the longest web_search query in characters; hosted search
+// tells a too-long query apart from other invalid arguments with it.
+const MaxQueryChars = 400
+
 const (
-	maxQueryChars  = 400
 	maxAsked       = 20
 	maxSiteDomains = 10
 	snippetChars   = 300
@@ -41,7 +44,7 @@ func (s *Server) callSearch(ctx context.Context, srv routing.McpServer, raw json
 	if len(raw) > 0 && json.Unmarshal(raw, &a) != nil {
 		return mcpgw.ToolError(codeInvalidArg, "the arguments are malformed"), nil
 	}
-	if n := utf8.RuneCountInString(a.Query); n < 1 || n > maxQueryChars {
+	if n := utf8.RuneCountInString(a.Query); n < 1 || n > MaxQueryChars {
 		return mcpgw.ToolError(codeInvalidArg, "query must be 1 to 400 characters"), nil
 	}
 	if !validFreshness(a.Freshness) {

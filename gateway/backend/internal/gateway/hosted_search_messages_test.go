@@ -199,7 +199,7 @@ func TestMessagesSearchFailureIsAToolResultError(t *testing.T) {
 	stub := &hostedStub{script: scripted(provider.Response{ToolCalls: []inference.ToolCall{{ID: "c1", Name: hostedToolSearch, Arguments: `{}`}}, Usage: usageOf(1)})}
 	e := newHostedEnv(t, stub, nil, messagesHits...)
 	rec := e.postMessages(t, hostedSecret, messagesBody(false, "9"), nil)
-	if !strings.Contains(rec.Body.String(), `"web_search_tool_result_error"`) || !strings.Contains(rec.Body.String(), `"unavailable"`) {
+	if !strings.Contains(rec.Body.String(), `"web_search_tool_result_error"`) || !strings.Contains(rec.Body.String(), `"invalid_tool_input"`) {
 		t.Fatalf("body %s; want a web_search_tool_result_error", rec.Body.String())
 	}
 }
@@ -455,6 +455,54 @@ func TestMessagesStopReasonAfterWithdrawal(t *testing.T) {
 		}
 		if !strings.Contains(body, `"stop_reason":"end_turn"`) || strings.Contains(body, `"stop_reason":"tool_use"`) {
 			t.Fatalf("stream=%v: body %s; want stop_reason end_turn", stream, body)
+		}
+	}
+}
+
+// TestMessagesSearchErrorCodes: a failed search carries the Anthropic error
+// code of its cause, and a call past the cap is a max_uses_exceeded result
+// (as the vendor answers it) without running, streamed and buffered.
+func TestMessagesSearchErrorCodes(t *testing.T) {
+	long := `{"query":"` + strings.Repeat("x", 401) + `"}`
+	for _, c := range []struct {
+		name, args string
+		status     int
+		want       string
+	}{
+		{"invalid input", `{"query":""}`, 0, "invalid_tool_input"},
+		{"query too long", long, 0, "query_too_long"},
+		{"provider rate limit", `{"query":"q"}`, http.StatusTooManyRequests, "too_many_requests"},
+		{"provider failure", `{"query":"q"}`, http.StatusInternalServerError, "unavailable"},
+	} {
+		for _, stream := range []bool{false, true} {
+			stub := &hostedStub{script: scripted(
+				provider.Response{ToolCalls: []inference.ToolCall{{ID: "c1", Name: hostedToolSearch, Arguments: c.args}}, Usage: usageOf(1)},
+				provider.Response{Text: "ok", Usage: usageOf(1)},
+			)}
+			e := newHostedEnv(t, stub, nil, messagesHits...)
+			e.searx.status = c.status
+			body := e.postMessages(t, hostedSecret, messagesBody(stream, "9"), nil).Body.String()
+			if !strings.Contains(body, `"error_code":"`+c.want+`"`) {
+				t.Errorf("%s stream=%v: body %s; want error_code %s", c.name, stream, body, c.want)
+			}
+		}
+	}
+	for _, stream := range []bool{false, true} {
+		stub := &hostedStub{script: scripted(
+			provider.Response{ToolCalls: []inference.ToolCall{searchCall("c1", "first"), searchCall("c2", "second")}, Usage: usageOf(1)},
+			provider.Response{Text: "ok", Usage: usageOf(1)},
+		)}
+		e := newHostedEnv(t, stub, nil, messagesHits...)
+		body := e.postMessages(t, hostedSecret, messagesBody(stream, "1"), nil).Body.String()
+		if e.searx.count() != 1 {
+			t.Fatalf("stream=%v: %d searches ran; want 1", stream, e.searx.count())
+		}
+		if strings.Count(body, `"type":"server_tool_use"`) != 2 || !strings.Contains(body, `"query":"second"`) ||
+			!strings.Contains(body, `"error_code":"max_uses_exceeded"`) {
+			t.Errorf("stream=%v: body %s; want the second call as a max_uses_exceeded result", stream, body)
+		}
+		if !strings.Contains(body, `"web_search_requests":1`) {
+			t.Errorf("stream=%v: body %s; want one counted search", stream, body)
 		}
 	}
 }

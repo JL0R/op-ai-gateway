@@ -773,6 +773,23 @@ func TestNativeHostedStopsOneRoundAfterWithdrawal(t *testing.T) {
 	if text.String() != hostedLimitAnswer || stop != "end_turn" {
 		t.Fatalf("answer %q, stop %v; want the limit answer and end_turn", text.String(), stop)
 	}
+	// the second round's call past the cap is a max_uses_exceeded result
+	uses, refused := 0, 0
+	for _, ev := range events {
+		cb, _ := ev.Data["content_block"].(map[string]any)
+		switch {
+		case cb == nil:
+		case cb["type"] == "server_tool_use":
+			uses++
+		case cb["type"] == "web_search_tool_result":
+			if c, _ := cb["content"].(map[string]any); c != nil && c["error_code"] == "max_uses_exceeded" {
+				refused++
+			}
+		}
+	}
+	if uses != 2 || refused != 1 {
+		t.Fatalf("%d server_tool_use blocks, %d max_uses_exceeded results; want 2 and 1", uses, refused)
+	}
 }
 
 // TestNativeHostedWatchdogSpansRounds: the idle watchdog is held while a

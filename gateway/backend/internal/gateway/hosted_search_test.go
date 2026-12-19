@@ -127,6 +127,8 @@ type hostedSearx struct {
 	delay   time.Duration
 	// onQuery, when set, runs as each query arrives.
 	onQuery func()
+	// status, when set, is the HTTP status of every answer (no body).
+	status int
 }
 
 func newHostedSearx(t *testing.T, hits ...websearch.Hit) *hostedSearx {
@@ -135,12 +137,16 @@ func newHostedSearx(t *testing.T, hits ...websearch.Hit) *hostedSearx {
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.queries = append(s.queries, r.URL.Query().Get("q"))
-		delay, onQuery := s.delay, s.onQuery
+		delay, onQuery, status := s.delay, s.onQuery, s.status
 		s.mu.Unlock()
 		if onQuery != nil {
 			onQuery()
 		}
 		time.Sleep(delay)
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
 		rows := []map[string]string{}
 		for _, h := range s.hits {
 			rows = append(rows, map[string]string{"url": h.URL, "title": h.Title, "content": h.Snippet, "publishedDate": h.PageAge})
@@ -530,6 +536,7 @@ func (nopSink) roundEnd(provider.Response)  {}
 func (nopSink) searchStarted(hostedOutcome) {}
 func (nopSink) searchDone(hostedOutcome)    {}
 func (nopSink) answerText(string)           {}
+func (nopSink) searchRefused(hostedOutcome) {}
 
 // assertTranscript checks that every tool call of every assistant message is
 // answered by a tool message right after it.

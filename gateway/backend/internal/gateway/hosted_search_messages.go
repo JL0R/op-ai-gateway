@@ -14,6 +14,7 @@ import (
 	"op-ai-gateway/internal/mcpgw/websearch"
 	"op-ai-gateway/internal/provider"
 	"strconv"
+	"unicode/utf8"
 )
 
 // What Claude Code sees of a hosted web search (spec §15.4): every executed
@@ -81,13 +82,31 @@ func (s *Server) replayedSearchTexts(token auth.Token, replays []compat.Replayed
 	return texts
 }
 
+// anthropicSearchErrorCode is the error_code of the web_search_tool_result_error
+// of a failed search: the vendor's code for the instance's tool error, so the
+// client can show the real reason (Claude Code prints it).
+func anthropicSearchErrorCode(out hostedOutcome) string {
+	switch out.ErrorCode {
+	case hostedLimitReachedCode:
+		return "max_uses_exceeded"
+	case "rate_limited", "provider_rate_limited": // the instance's rate limit, the provider's
+		return "too_many_requests"
+	case "invalid_arguments":
+		if utf8.RuneCountInString(out.Query) > websearch.MaxQueryChars {
+			return "query_too_long"
+		}
+		return "invalid_tool_input"
+	}
+	return "unavailable"
+}
+
 // searchResultBlocks is the server_tool_use block and the web_search_tool_result
 // block of one executed search.
 func (s *Server) searchResultBlocks(p mcpgw.Principal, id string, out hostedOutcome) (use, result map[string]any) {
 	use = map[string]any{"type": "server_tool_use", "id": id, "name": hostedToolSearch, "input": map[string]any{"query": out.Query}}
 	var content any
 	if out.IsError {
-		content = map[string]any{"type": "web_search_tool_result_error", "error_code": "unavailable"}
+		content = map[string]any{"type": "web_search_tool_result_error", "error_code": anthropicSearchErrorCode(out)}
 	} else {
 		results := make([]any, 0, len(out.Hits))
 		for _, h := range out.Hits {
@@ -145,6 +164,11 @@ func (k *messagesBufferedSink) searchStarted(hostedOutcome) {
 func (k *messagesBufferedSink) searchDone(out hostedOutcome) {
 	use, result := k.s.searchResultBlocks(k.hs.principal, k.started, out)
 	k.itemList = append(k.itemList, use, result)
+}
+
+func (k *messagesBufferedSink) searchRefused(out hostedOutcome) {
+	k.searchStarted(out)
+	k.searchDone(out)
 }
 
 // answerText is a no-op: the buffered answer renders the loop's final text.
@@ -223,6 +247,11 @@ func (k *messagesStreamSink) searchDone(out hostedOutcome) {
 	k.b.next++
 	_ = k.b.emit("content_block_start", map[string]any{"index": idx, "content_block": result})
 	_ = k.b.emit("content_block_stop", map[string]any{"index": idx})
+}
+
+func (k *messagesStreamSink) searchRefused(out hostedOutcome) {
+	k.searchStarted(out)
+	k.searchDone(out)
 }
 
 // answerText streams the limit answer into the message's text block.

@@ -388,6 +388,9 @@ func (t *responsesNativeFlavor) searchStarted(out hostedOutcome) {
 	t.emit("response.web_search_call.searching", map[string]any{"output_index": t.openIdx, "item_id": t.openID})
 }
 
+// searchRefused shows nothing: a call past the cap produces no item.
+func (t *responsesNativeFlavor) searchRefused(hostedOutcome) {}
+
 func (t *responsesNativeFlavor) searchDone(out hostedOutcome) {
 	t.emit("response.web_search_call.completed", map[string]any{"output_index": t.openIdx, "item_id": t.openID})
 	done := webSearchCallItem(t.openID, "completed", out)
@@ -658,6 +661,11 @@ func (t *messagesNativeFlavor) searchDone(out hostedOutcome) {
 	t.emit("content_block_start", map[string]any{"index": idx, "content_block": result})
 	t.emit("content_block_stop", map[string]any{"index": idx})
 	t.content = append(t.content, use, result)
+}
+
+func (t *messagesNativeFlavor) searchRefused(out hostedOutcome) {
+	t.searchStarted(out)
+	t.searchDone(out)
 }
 
 // answerText adds a whole text block (the limit answer of a round that

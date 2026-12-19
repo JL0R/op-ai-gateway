@@ -589,7 +589,11 @@ with the Anthropic vendor as the native class. The call record endpoint is `host
 - **What Claude Code sees.** Each executed search is a `server_tool_use` block (`id` `srvtoolu_<request>_<n>`,
   `name: "web_search"`, `input: {query}`; streamed with the query on the start and on an `input_json_delta`), followed by
   a `web_search_tool_result` block of `web_search_result` entries (`url`, `title`, `page_age` when known,
-  `encrypted_content`). A failed search is a `web_search_tool_result_error` (`unavailable`). A searching round closes its
+  `encrypted_content`). A failed search is a `web_search_tool_result_error` with the vendor's code for the cause
+  (`anthropicSearchErrorCode`): a rate limit (the instance's or the provider's) is `too_many_requests`, invalid
+  arguments are `invalid_tool_input` (`query_too_long` for a query over 400 characters), anything else is `unavailable`.
+  A call past the cap does not run and is a `server_tool_use` block with a `max_uses_exceeded` result, as the vendor
+  answers it (it is not counted in `web_search_requests`). A searching round closes its
   thinking and text blocks first; block indexes rise strictly across rounds; the final `message_delta` carries
   `usage.server_tool_use.web_search_requests`, and its `stop_reason` is `end_turn` when the loop ended on calls of the
   withdrawn tool alone (no `tool_use` block is left). A non-streaming body has the same blocks in `content`, ahead of the
