@@ -416,7 +416,9 @@ func (s *Service) BeginOAuthAuthorization(ctx context.Context, q OAuthAuthorizeQ
 }
 
 // evictOAuthPending makes room for one request: the expired ones go first,
-// then the ones expiring soonest.
+// then the ones expiring soonest, those no user has opened yet before any a
+// user has opened (it sits on the consent page), so a flood of requests nobody
+// opens cannot push a real login out.
 func evictOAuthPending(pending map[string]*oauthPending, now time.Time) {
 	for id, p := range pending {
 		if !now.Before(p.expires) {
@@ -430,7 +432,13 @@ func evictOAuthPending(pending map[string]*oauthPending, now time.Time) {
 	for id := range pending {
 		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool { return pending[ids[i]].expires.Before(pending[ids[j]].expires) })
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := pending[ids[i]], pending[ids[j]]
+		if (a.userID == "") != (b.userID == "") {
+			return a.userID == ""
+		}
+		return a.expires.Before(b.expires)
+	})
 	for _, id := range ids[:len(pending)-oauthPendingMax+1] {
 		delete(pending, id)
 	}

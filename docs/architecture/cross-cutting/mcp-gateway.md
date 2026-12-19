@@ -1224,11 +1224,13 @@ token once (a second rotation reports reuse). Expired codes and tokens are swept
    `response_type=code` (`unsupported_response_type`), a non-empty `state` of at most 1024 bytes,
    `code_challenge_method=S256` with a 43-character base64url `code_challenge` (plain or missing PKCE:
    `invalid_request`), `scope` only `mcp` (absent means `mcp`; anything else `invalid_scope`), and
-   `resource` exactly `<base>/mcp` or `<base>/mcp/<slug>` of an existing server (anything else,
+   `resource` exactly `<base>/mcp` or `<base>/mcp/<slug>` of an existing server (an unknown slug
+   is told apart here, but only after a matching client and within the per-IP limit; anything else,
    absent included: `invalid_target`).
 
-A valid request is held in memory for **10 minutes** (at most 10 000; the oldest go first) under a
-random id, and the browser is sent (`302`) to the portal's consent route
+A valid request is held in memory for **10 minutes** (at most 10 000; when full, the expired go
+first, then those expiring soonest, a request no user has opened yet before one a user has opened, so
+a flood of unopened requests cannot push out a real login) under a random id, and the browser is sent (`302`) to the portal's consent route
 `/portal/oauth/consent?request=<id>`. The portal shows its normal login (password plus TOTP when
 enrolled) in place on any route while there is no session and stays on the route afterwards, so this
 one redirect is the login with return.

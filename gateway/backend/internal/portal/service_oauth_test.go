@@ -904,6 +904,27 @@ func TestPendingRequestEviction(t *testing.T) {
 		t.Fatalf("after evicting the soonest = %d entries, r00000 kept=%v", len(m), ok)
 	}
 
+	// A request a user has opened on the consent page goes after every
+	// unopened one, so a flood of requests nobody opens cannot evict it.
+	m = fill(0)
+	m["r00000"].userID = "usr_1"
+	evictOAuthPending(m, now)
+	if _, ok := m["r00000"]; !ok || len(m) != oauthPendingMax-1 {
+		t.Fatalf("opened request evicted (%d entries)", len(m))
+	}
+	if _, ok := m["r00001"]; ok {
+		t.Fatal("the soonest unopened request r00001 kept")
+	}
+	// Only when every request is opened does the soonest of them go.
+	m = fill(0)
+	for _, p := range m {
+		p.userID = "usr_1"
+	}
+	evictOAuthPending(m, now)
+	if _, ok := m["r00000"]; ok || len(m) != oauthPendingMax-1 {
+		t.Fatalf("all opened: %d entries, r00000 kept=%v", len(m), ok)
+	}
+
 	// Through the authorization request: a full table still takes a new one.
 	e := newOAuthFlowEnv(t)
 	e.s.oauthFlow.pending = fill(0)
