@@ -155,6 +155,15 @@ type blocked struct {
 }
 
 func (r *Runtime) block(c *ctr) *blocked {
+	if c.parent != "" {
+		// An instance is held to its definition's admin state, which is not
+		// part of the spec hash and so never recreates it.
+		if p := r.ctrs[c.parent]; p != nil {
+			if b := r.block(p); b != nil {
+				return b
+			}
+		}
+	}
 	if r.o.GOOS == "windows" {
 		return &blocked{StateNotPermitted, ReasonUnsupportedOS, ReasonNotPermitted}
 	}

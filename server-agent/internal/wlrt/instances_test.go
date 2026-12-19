@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -157,7 +159,17 @@ func TestInstanceLimitLRU(t *testing.T) {
 	h.adv(time.Second)
 	b.release()
 	h.adv(time.Second)
-	c := h.mustInstance("m", ikey(3), env)
+	// Eviction is asked for, not instant: the evicted instance still counts
+	// until its container is gone, so the caller is told to retry.
+	r = h.ensureInstance("m", ikey(3), env)
+	if !errors.As(r.err, &u) || u.Reason != ReasonInstanceStopping {
+		t.Fatalf("third at the limit with an idle instance: %v, want instance_stopping", r.err)
+	}
+	var c instRes
+	h.waitFor("third created once the evicted instance is gone", func() bool {
+		c = h.ensureInstance("m", ikey(3), env)
+		return c.err == nil
+	})
 	c.release()
 	h.waitFor("instance 1 stopped", func() bool { return fd.byName("op-wl-m-u-"+ikey(1)) == nil })
 	if fd.byName("op-wl-m-u-"+ikey(2)) == nil || fd.byName("op-wl-m-u-"+ikey(3)) == nil {
@@ -370,4 +382,85 @@ func (h *harness) logText(id string) string {
 		b.WriteString(e.Text)
 	}
 	return b.String()
+}
+
+func TestForceStoppedDefinitionStopsItsInstances(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	s := mcpSpec("m", 0)
+	h.r.Apply(docOf(s))
+	k := ikey(1)
+	h.mustInstance("m", k, map[string]string{}).release()
+	if fd.byName("op-wl-m-u-"+k) == nil {
+		t.Fatal("instance not running")
+	}
+	s.AdminState = "force_stopped" // not part of the spec hash: the instance is not recreated
+	h.r.Apply(docOf(s))
+	h.waitFor("instance stopped by force_stopped", func() bool { return fd.byName("op-wl-m-u-"+k) == nil })
+	for _, key := range []string{k, ikey(2)} {
+		r := h.ensureInstance("m", key, map[string]string{})
+		var u ErrUnavailable
+		if !errors.As(r.err, &u) || u.Reason != ReasonForceStopped {
+			t.Errorf("instance %s on a force_stopped definition: %v, want force_stopped", key, r.err)
+		}
+	}
+	if n := len(fd.callsWith("start ")); n != 1 {
+		t.Errorf("starts = %d, want 1", n)
+	}
+}
+
+func TestDocumentIdsShapedLikeInstancesAreIgnored(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(mcpSpec("m", 0)))
+	k := ikey(1)
+	h.mustInstance("m", k, map[string]string{}).release()
+	h.r.Apply(docOf(mcpSpec("m", 0), wspec("m-u-"+k, "pinned")))
+	h.settled()
+	if _, ok := h.status("m-u-" + k); ok {
+		t.Error("a document container took an instance's name")
+	}
+	if c := fd.byName("op-wl-m-u-" + k); c == nil || !c.running {
+		t.Error("the instance was disturbed")
+	}
+}
+
+// The instance environment never reaches the document cache: the source's
+// cache file holds the document alone. The marker in a document secret shows
+// the scan can see what is written there (plaintext, no key).
+func TestInstanceEnvIsNotWrittenToTheDocumentCache(t *testing.T) {
+	const envSecret, docSecret = "INSTANCE-ENV-SECRET-9", "DOC-SECRET-CONTROL-9"
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	cache := filepath.Join(t.TempDir(), "wl.cache.json")
+	src := NewGatewaySource("http://127.0.0.1:1", "tok", nil, cache, nil)
+
+	spec := mcpSpec("m", 0)
+	spec.Secrets = map[string]string{"DOC": docSecret}
+	doc := docOf(spec)
+	doc.RouterToken = "rt"
+	raw, _ := marshalDocument(doc)
+	if _, _, err := src.ApplyPushed(raw); err != nil {
+		t.Fatal(err)
+	}
+	h.r.Apply(doc)
+	h.mustInstance("m", ikey(1), map[string]string{"API_KEY": envSecret}).release()
+	doc.ETag = "e2" // a new document after the instance exists: persisted again
+	raw, _ = marshalDocument(doc)
+	if _, _, err := src.ApplyPushed(raw); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), docSecret) {
+		t.Fatal("control failed: the cache scan cannot see a document secret")
+	}
+	if strings.Contains(string(b), envSecret) {
+		t.Errorf("the instance environment reached the cache: %s", b)
+	}
+	if c := fd.byName("op-wl-m-u-" + ikey(1)); c == nil || !strings.Contains(strings.Join(c.env, " "), "API_KEY="+envSecret) {
+		t.Error("the instance did not get its environment")
+	}
 }

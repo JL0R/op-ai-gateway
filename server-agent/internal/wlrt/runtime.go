@@ -494,8 +494,8 @@ func (r *Runtime) apply(doc Document) {
 	now := r.clk.Now()
 	seen := make(map[string]bool, len(doc.Containers))
 	for _, s := range doc.Containers {
-		if s.ID == "" || seen[s.ID] {
-			continue
+		if s.ID == "" || seen[s.ID] || instanceNameRe.MatchString(s.ID) {
+			continue // ids shaped like an instance name are reserved
 		}
 		seen[s.ID] = true
 		c := r.ctrs[s.ID]

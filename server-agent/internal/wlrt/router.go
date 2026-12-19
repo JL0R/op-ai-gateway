@@ -24,6 +24,7 @@ type ensurer interface {
 	Open(id string) func()
 	EnsureInstance(ctx context.Context, id, key string, env map[string]string) (string, func(), error)
 	WorkloadType(id string) string
+	PerUser(id string) bool
 }
 
 // Request headers the router handles itself: the JWT the gateway sends for an
@@ -164,16 +165,17 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	var addr string
 	var release func()
 	var err error
-	if key, instRest, isInst := splitInstance(rest); isInst && mcp {
+	badEnv := false
+	if key, instRest, isInst := splitInstance(rest); isInst && mcp && rt.rt.PerUser(id) {
 		if !ValidInstanceKey(key) {
 			writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
 			return
 		}
-		env, ok := parseInstanceEnv(req.Header.Get(HeaderInstanceEnv))
-		if !ok {
-			writeCode(w, http.StatusBadRequest, "router.bad_instance_env", "")
-			return
-		}
+		// A malformed header matters only when it is needed: an existing
+		// instance ignores the header, so it is refused only if the runtime
+		// finds the instance missing.
+		env, envOK := parseInstanceEnv(req.Header.Get(HeaderInstanceEnv))
+		badEnv = !envOK
 		if path, ok = unescapePath(instRest); !ok {
 			writeCode(w, http.StatusBadRequest, "router.bad_path", "")
 			return
@@ -184,6 +186,10 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		addr, release, err = rt.rt.Ensure(req.Context(), id)
 	}
 	if err != nil {
+		if badEnv && errors.Is(err, ErrInstanceEnvRequired) {
+			writeCode(w, http.StatusBadRequest, "router.bad_instance_env", "")
+			return
+		}
 		rt.ensureError(w, req, err)
 		return
 	}
@@ -308,8 +314,8 @@ func parseInstanceEnv(h string) (map[string]string, bool) {
 	if env == nil {
 		env = map[string]string{}
 	}
-	for name := range env {
-		if !ValidInstanceEnvName(name) {
+	for name, value := range env {
+		if !ValidInstanceEnvName(name) || !ValidInstanceEnvValue(value) {
 			return nil, false
 		}
 	}

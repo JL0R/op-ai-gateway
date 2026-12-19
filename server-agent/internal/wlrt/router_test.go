@@ -14,8 +14,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,7 +33,9 @@ type fakeEnsurer struct {
 	block    chan struct{} // when set, Ensure waits for it to close
 
 	wtype    string // WorkloadType answer
-	instErr  error  // EnsureInstance error
+	shared   bool   // an mcp container that is not per_user
+	openedID atomic.Value
+	instErr  error // EnsureInstance error
 	instMu   sync.Mutex
 	instKeys []string
 	instEnvs []map[string]string // one per EnsureInstance call (nil = no header)
@@ -54,6 +54,8 @@ func (f *fakeEnsurer) Ensure(_ context.Context, id string) (string, func(), erro
 
 func (f *fakeEnsurer) WorkloadType(string) string { return f.wtype }
 
+func (f *fakeEnsurer) PerUser(string) bool { return f.wtype == "mcp" && !f.shared }
+
 func (f *fakeEnsurer) EnsureInstance(_ context.Context, id, key string, env map[string]string) (string, func(), error) {
 	f.gotID.Store(id)
 	f.instMu.Lock()
@@ -66,7 +68,8 @@ func (f *fakeEnsurer) EnsureInstance(_ context.Context, id, key string, env map[
 	return f.addr, func() { f.released.Add(1) }, nil
 }
 
-func (f *fakeEnsurer) Open(string) func() {
+func (f *fakeEnsurer) Open(id string) func() {
+	f.openedID.Store(id)
 	f.opened.Add(1)
 	return func() { f.openRel.Add(1) }
 }
@@ -576,7 +579,6 @@ func TestRouterInstanceEnvRequired(t *testing.T) {
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	cache := t.TempDir()
 
 	fe.instErr = nil
 	hdr := encodeEnv(t, map[string]string{"OP_USER_ID": "u1", "API_KEY": secret})
@@ -601,34 +603,92 @@ func TestRouterInstanceEnvRequired(t *testing.T) {
 	if strings.Contains(logs.String(), secret) || strings.Contains(logs.String(), hdr) {
 		t.Errorf("the environment was logged: %s", logs.String())
 	}
-	entries, _ := os.ReadDir(cache)
-	for _, e := range entries {
-		b, _ := os.ReadFile(filepath.Join(cache, e.Name()))
-		if bytes.Contains(b, []byte(secret)) {
-			t.Errorf("the environment reached the cache file %s", e.Name())
-		}
-	}
 }
 
 func TestRouterRejectsMalformedInstanceEnv(t *testing.T) {
-	fe := &fakeEnsurer{addr: "127.0.0.1:1", wtype: "mcp"}
+	// The runtime finds the instance missing, so the header is needed.
+	fe := &fakeEnsurer{addr: "127.0.0.1:1", wtype: "mcp", instErr: ErrInstanceEnvRequired}
 	srv := routerServer(t, fe)
 	for name, hdr := range map[string]string{
-		"not base64":  "%%%",
-		"not json":    base64.StdEncoding.EncodeToString([]byte("nope")),
-		"not strings": base64.StdEncoding.EncodeToString([]byte(`{"A":1}`)),
-		"bad name":    encodeEnv(t, map[string]string{"A=B": "x"}),
-		"empty name":  encodeEnv(t, map[string]string{"": "x"}),
-		"digit start": encodeEnv(t, map[string]string{"1A": "x"}),
+		"NUL in value":     encodeEnv(t, map[string]string{"A": "a\x00b"}),
+		"control in value": encodeEnv(t, map[string]string{"A": "a\x1bb"}),
+		"not base64":       "%%%",
+		"not json":         base64.StdEncoding.EncodeToString([]byte("nope")),
+		"not strings":      base64.StdEncoding.EncodeToString([]byte(`{"A":1}`)),
+		"bad name":         encodeEnv(t, map[string]string{"A=B": "x"}),
+		"empty name":       encodeEnv(t, map[string]string{"": "x"}),
+		"digit start":      encodeEnv(t, map[string]string{"1A": "x"}),
 	} {
 		resp := authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey+"/mcp", map[string]string{HeaderInstanceEnv: hdr})
 		if resp.StatusCode != 400 {
 			t.Errorf("%s: status %d", name, resp.StatusCode)
 		}
 	}
-	if len(fe.instKeys) != 0 {
-		t.Errorf("EnsureInstance ran for a bad header: %v", fe.instKeys)
+	// An existing instance ignores the header, malformed or not.
+	fe.instErr = nil
+	up := newRecordingUpstream(t)
+	fe.addr = hostOf(up.Server)
+	resp := authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey+"/mcp", map[string]string{HeaderInstanceEnv: "%%%"})
+	if resp.StatusCode != 200 {
+		t.Errorf("existing instance with a malformed header: status %d", resp.StatusCode)
 	}
+	// Tab, newline and carriage return stay legal in a value.
+	if _, ok := parseInstanceEnv(encodeEnv(t, map[string]string{"KEY": "-----BEGIN-----\r\n\tx\n"})); !ok {
+		t.Error("a multi-line value was refused")
+	}
+}
+
+func TestRouterUPathOfSharedMcpContainerIsAnOrdinaryPath(t *testing.T) {
+	up := newRecordingUpstream(t)
+	fe := &fakeEnsurer{addr: hostOf(up.Server), wtype: "mcp", shared: true}
+	srv := routerServer(t, fe)
+	authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey+"/x", nil)
+	if up.last().URL.Path != "/u/"+testInstanceKey+"/x" || len(fe.instKeys) != 0 {
+		t.Errorf("path %q, instance calls %v", up.last().URL.Path, fe.instKeys)
+	}
+}
+
+func TestRouterStripsInstanceEnvHeaderOnEveryRequest(t *testing.T) {
+	for _, wtype := range []string{"generic", "mcp"} {
+		up := newRecordingUpstream(t)
+		fe := &fakeEnsurer{addr: hostOf(up.Server), wtype: wtype}
+		srv := routerServer(t, fe)
+		hdr := encodeEnv(t, map[string]string{"API_KEY": "plain-secret"})
+		authedGet(t, srv.URL+"/c/abc/mcp", map[string]string{HeaderInstanceEnv: hdr})
+		if got := up.last().Header.Get(HeaderInstanceEnv); got != "" {
+			t.Errorf("%s: X-OP-Instance-Env reached the container on a non-instance request", wtype)
+		}
+		if len(fe.instKeys) != 0 {
+			t.Errorf("%s: a non-instance request created an instance", wtype)
+		}
+	}
+}
+
+func TestRouterUpgradeOnInstancePathPinsTheInstance(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		_, _, _ = c.Read(r.Context())
+	}))
+	defer up.Close()
+	fe := &fakeEnsurer{addr: hostOf(up), wtype: "mcp"}
+	srv := routerServer(t, fe)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/c/abc/u/"+testInstanceKey+"/stdio", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testToken}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fe.opened.Load() != 1 || fe.openedID.Load() != InstanceID("abc", testInstanceKey) {
+		t.Errorf("opened %d id %v, want the instance id", fe.opened.Load(), fe.openedID.Load())
+	}
+	_ = c.Close(websocket.StatusNormalClosure, "")
+	waitFor(t, func() bool { return fe.openRel.Load() == 1 }, "pin release")
 }
 
 func TestRouterInstanceLimitAnswers503(t *testing.T) {

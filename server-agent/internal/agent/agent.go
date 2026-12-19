@@ -683,6 +683,14 @@ import (
 // the docker kind probe); a workload router port equal to the configured
 // storage listener's port no longer binds or retries, it logs a rate-limited
 // warning instead. No agent.Features entry is added.
+//
+// 0.36.1 -> 0.37.0 is the single bump for the MCP containers branch. MINOR:
+// agent.Features gains workload_mcp -- the workload router moves
+// X-OP-MCP-Authorization into Authorization for mcp containers and serves
+// per-user instances at /c/<id>/u/<key>/ created on demand from
+// X-OP-Instance-Env; the document's container entries gain workload_type,
+// transport, per_user and max_instances and the sample's container entries
+// gain instances.
 const Version = "0.37.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged

@@ -527,17 +527,20 @@ A container definition carries `workload_type` (`generic`, the default, or `mcp`
   on every request, so the answer follows the applied document.
 - **Per-user instances.** A `per_user` definition runs no container of its own; each user gets an
   instance addressed `/c/<id>/u/<key>/<path…>`, with `<key>` 24 lower-case hex digits (any other key is
-  `404 container.not_found`; the `/u/` form is recognised only for an `mcp` container, so a generic
-  container keeps every path). The instance is an ordinary runtime entry named `<id>-u-<key>`: its
+  `404 container.not_found`; the `/u/` form is recognised only for a **`per_user` `mcp`** container, so a
+  generic container and a shared (`jwt` or `none`) MCP container keep every path, a `/u/…` one included). The instance is an ordinary runtime entry named `<id>-u-<key>`: its
   Docker container and network are `op-wl-<id>-u-<key>`, it is `on_demand` (never pinned, never
   `force_running`), it uses the definition's image, limits and timeouts per instance, and admission
   counts it like any container ([§3.5](#35-admission)). A request to the bare definition id of a
   `per_user` container is `404`.
 - **The instance environment.** An instance is created only by a request that carries
   **`X-OP-Instance-Env`**, base64 of a JSON object `{name: value}` (names `[A-Za-z_][A-Za-z0-9_]*`, at
-  most 128 characters, decoded size at most 64 KiB; otherwise `400 router.bad_instance_env`). A request
-  for an instance that does not exist and carries no header is answered `409 instance_env_required`;
-  the gateway then retries once with the header. An existing instance ignores the header. The values
+  most 128 characters; a value may hold no NUL or other control character except tab, newline and
+  carriage return; the decoded document is at most 64 KiB, but the router's 64 KiB budget for **all**
+  headers together binds first, so in practice about 48 KiB; otherwise `400 router.bad_instance_env`).
+  A request for an instance that does not exist and carries no header is answered `409
+  instance_env_required`; the gateway then retries once with the header. An existing instance ignores
+  the header entirely: a malformed one is refused only when the instance has to be created. The values
   become the instance's secrets: masked in its logs, never printed, **never forwarded to the container
   as a header, never logged, never written to the agent's disk cache** (they live in the runtime's
   memory only, and the instance table forgets them when the instance stops). A name the definition
@@ -545,8 +548,12 @@ A container definition carries `workload_type` (`generic`, the default, or `mcp`
   Concurrent first requests for one key create one instance.
 - **Limit and lifecycle.** At `max_instances` (default 20) the least recently used **idle** instance
   (running, no in-flight request, no open connection, nobody waiting) is stopped to make room; with
-  none idle the request is `503 container.unavailable` / `instance_limit`. A request for an instance
-  that is being stopped is `503` / `instance_stopping`. An instance that idles out, crashes or fails to
+  none idle the request is `503 container.unavailable` / `instance_limit`. An evicted instance counts
+  toward `max_instances` until its container is removed, so the request that evicted it is answered
+  `503` / `instance_stopping` too (retry), as is any request for an instance that is being stopped. A
+  definition under `force_stopped` (or `manual` without `force_running`) stops its running instances
+  and refuses new ones with that reason; a document container whose id is shaped like an instance
+  name (`<x>-u-<24 hex>`) is ignored. An instance that idles out, crashes or fails to
   start disappears; the next request meets "no instance" and brings the environment again. A change
   of the definition's `spec_hash`, or its removal, removes its instances. After an agent restart the
   adoption sweep removes leftover instance containers (they are not in the document).

@@ -44,6 +44,10 @@ var ErrInstanceEnvRequired = errors.New("workload instance environment required"
 // instanceKeyRe is the shape of an instance key: 24 lower-case hex digits.
 var instanceKeyRe = regexp.MustCompile(`^[0-9a-f]{24}$`)
 
+// instanceNameRe is the shape of an instance's runtime id (<id>-u-<key>); a
+// document container may not use it.
+var instanceNameRe = regexp.MustCompile(`-u-[0-9a-f]{24}$`)
+
 // envNameRe is what an environment variable of an instance may be called.
 var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
@@ -53,8 +57,31 @@ func ValidInstanceKey(key string) bool { return instanceKeyRe.MatchString(key) }
 // ValidInstanceEnvName reports whether name may be an instance variable.
 func ValidInstanceEnvName(name string) bool { return envNameRe.MatchString(name) }
 
+// ValidInstanceEnvValue reports whether value may be an instance variable's
+// value: no NUL or other control character except tab, newline and carriage
+// return (Docker refuses a NUL, and a multi-line key is legitimate).
+func ValidInstanceEnvValue(value string) bool {
+	for _, c := range value {
+		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // InstanceID is the id of the instance key of container id.
 func InstanceID(id, key string) string { return id + "-u-" + key }
+
+// PerUser reports whether container id is a per_user definition.
+func (r *Runtime) PerUser(id string) bool {
+	v := false
+	r.call(func() {
+		if c := r.ctrs[id]; c != nil && !c.removed && c.parent == "" {
+			v = c.spec.PerUser
+		}
+	})
+	return v
+}
 
 // WorkloadType is the workload_type of container id ("" for an unknown id).
 func (r *Runtime) WorkloadType(id string) string {
@@ -108,8 +135,8 @@ func (r *Runtime) ensureInstance(id, key string, env map[string]string, w *waite
 		w.reply <- ensureResult{release: noop, err: ErrInstanceEnvRequired}
 		return
 	}
-	if !r.makeRoom(p) {
-		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonInstanceLimit}}
+	if err := r.makeRoom(p); err != nil {
+		w.reply <- ensureResult{release: noop, err: err}
 		return
 	}
 	spec := instanceSpec(p.spec, key, env)
@@ -148,30 +175,27 @@ func instanceSpec(def ContainerSpec, key string, env map[string]string) Containe
 	return s
 }
 
-// instancesOf lists the live (not removed) instances of container id.
-func (r *Runtime) instancesOf(id string) []*ctr {
-	var out []*ctr
-	for _, c := range r.ctrs {
-		if c.parent == id && !c.removed {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
-// makeRoom reports whether a new instance of p fits under max_instances,
-// stopping the least recently used idle instance when p is at the limit.
-func (r *Runtime) makeRoom(p *ctr) bool {
+// makeRoom is nil when a new instance of p fits under max_instances. Every
+// instance counts until its container is gone, an evicted one included. At the
+// limit the least recently used idle instance is stopped and the caller gets
+// instance_stopping (retry once it is down); with none idle it gets
+// instance_limit.
+func (r *Runtime) makeRoom(p *ctr) error {
 	limit := p.spec.MaxInstances
 	if limit <= 0 {
 		limit = defaultMaxInstances
 	}
-	live := r.instancesOf(p.id)
-	if len(live) < limit {
-		return true
-	}
+	total, stopping := 0, false
 	var idle *ctr
-	for _, c := range live {
+	for _, c := range r.ctrs {
+		if c.parent != p.id {
+			continue
+		}
+		total++
+		if c.removed {
+			stopping = true
+			continue
+		}
 		if c.state != StateRunning || c.busy || c.pins > 0 || len(c.waiters) > 0 {
 			continue
 		}
@@ -179,12 +203,18 @@ func (r *Runtime) makeRoom(p *ctr) bool {
 			idle = c
 		}
 	}
+	if total < limit {
+		return nil
+	}
+	if stopping {
+		return ErrUnavailable{Reason: ReasonInstanceStopping}
+	}
 	if idle == nil {
-		return false
+		return ErrUnavailable{Reason: ReasonInstanceLimit}
 	}
 	idle.removed = true
-	r.reconcile(idle) // stops it; the new instance waits in admission until it is down
-	return true
+	r.reconcile(idle)
+	return ErrUnavailable{Reason: ReasonInstanceStopping}
 }
 
 // dropStaleInstances removes the instances whose definition is gone, changed
