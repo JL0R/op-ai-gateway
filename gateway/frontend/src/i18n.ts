@@ -6281,7 +6281,7 @@ const de = {
     'Nur Container-Definitionen vom Typ „MCP“ stehen zur Auswahl. Der Container lässt sich nach dem Anlegen nicht mehr ändern.',
   mcpContainerPlaceholder: 'Container wählen',
   mcpContainerNoneAvailable:
-    'Keine Container-Definition vom Typ „MCP“ verfügbar. Lege zuerst eine an (Container, Typ „MCP“).',
+    'Keine Container-Definition vom Typ „MCP“ verfügbar. Legen Sie zuerst eine an (Container, Typ „MCP“).',
   mcpContainerFixedHelp: 'Der Container ist nach dem Anlegen festgelegt.',
   mcpTransportLabel: 'Transport',
   mcpTransportHttp: 'HTTP (Streamable HTTP am Port der Definition)',
@@ -6330,7 +6330,7 @@ const de = {
   mcpConnections: 'Meine MCP-Verbindungen',
   mcpConnectionsIntro:
     'Zugangsdaten für MCP-Server, die je Benutzer eine eigene Instanz starten. Gespeicherte Werte werden nie angezeigt.',
-  mcpConnectionsEmpty: 'Keine MCP-Server mit Zugangsdaten für dich freigegeben.',
+  mcpConnectionsEmpty: 'Keine MCP-Server mit Zugangsdaten für Sie freigegeben.',
   mcpConnectionSave: 'Speichern',
   mcpConnectionSaved: 'Verbindung gespeichert.',
   mcpConnectionComplete: 'Vollständig',
@@ -6345,7 +6345,7 @@ const de = {
   errorMcpCredentialsInvalid:
     'Die Zugangsdatenfelder sind ungültig: höchstens 10, Schlüssel a-z, Umgebungsvariable A-Z, eindeutig, keine OP_-Namen, keine Kollision mit der Umgebung der Definition, und nur mit Identität „Pro Benutzer“.',
   errorMcpPublicUrlRequired:
-    'Setze OP_AI_GATEWAY_PUBLIC_URL auf die öffentliche Adresse des Gateways, bevor du JWT-Identität oder OAuth nutzt.',
+    'Setzen Sie OP_AI_GATEWAY_PUBLIC_URL auf die öffentliche Adresse des Gateways, bevor Sie JWT-Identität oder OAuth nutzen.',
   oauthConsentTitle: 'Anwendung verbinden',
   oauthConsentIntro: (client: string) =>
     `${client} möchte über OAuth auf deine MCP-Werkzeuge zugreifen.`,
@@ -6370,7 +6370,7 @@ const de = {
     'Diese Anfrage ist unbekannt, abgelaufen oder bereits entschieden. Starte die Verbindung in deiner Anwendung neu.',
   oauthAppsHeading: 'Verbundene Anwendungen',
   oauthAppsIntro:
-    'Anwendungen, die du per OAuth mit dem MCP-Endpunkt verbunden hast. Sie erben die Rechte des jeweiligen Tokens.',
+    'Anwendungen, die Sie per OAuth mit dem MCP-Endpunkt verbunden haben. Jede erbt die Rechte ihres Tokens.',
   oauthAppsEmpty: 'Noch keine Anwendung verbunden.',
   oauthAppsColApp: 'Anwendung',
   oauthAppsColResource: 'Ressource',
@@ -6382,7 +6382,7 @@ const de = {
   oauthAppsDisconnectBody: 'Die Anwendung verliert den Zugriff sofort und muss sich neu anmelden.',
   oauthTokenConnectionsHeading: 'Verbundene Anwendungen',
   oauthTokenConnectionsNote:
-    'Diese OAuth-Verbindungen erben live von diesem Token. Löschst oder deaktivierst du das Token, enden sie.',
+    'Diese OAuth-Verbindungen erben live von diesem Token. Wenn Sie das Token löschen oder deaktivieren, enden sie.',
   oauthTokenConnectionsEmpty: 'Keine Anwendung erbt von diesem Token.',
   tableOAuthGrants: 'MCP-Verbindungen',
   errorOauthRequestNotFound: 'Die Anfrage ist unbekannt, abgelaufen oder bereits entschieden.',
