@@ -26,11 +26,14 @@
 - Migrations are appended to `BE/store/migrate.go` from **147** upward, one per task that needs schema (147, 148, 149, 150, 151, 152, in task order). Before the final push, **merge** origin/main (never rebase or force-push) and renumber if `main` gained migrations. ADRs are appended to `docs/architecture/09-architecture-decisions.md` from **ADR-164** upward, in task order. Check the highest number on origin/main before finalizing.
 - `docs/superpowers/**` and `docs/implementation-status.md` never reach `main`. Task 30 folds durable content into `docs/architecture/` and deletes them.
 - Spec-wide values: SDK `github.com/modelcontextprotocol/go-sdk` v1.9.x, pinned to an exact version in `go.mod`. `mcp_access` defaults to `none` for every token, existing ones included. `mcp_enabled` defaults to off. `/mcp*` is bearer-only (no cookie, no `x-api-key`). Server info name is `op-ai-gateway-mcp`.
+- `mcp_enabled = off` disables every MCP use: the `/mcp*` endpoint, the in-process `ListTools`/`CallTool`/`CallServerTool` (chat tools) and hosted web search (decision D1). Pinned by tests in Task 5 and Task 13.
+- Every new error sentinel gets a row in `BE/gateway/error_map.go` (or the endpoint's own error table) in the task that introduces it.
+- `safefetch` reaches loopback only through the test-only package `safefetchtest` (Task 1). No production package imports it (archtest).
 
 ## Review Focus
 
 1. **URL edge forms in the filter and fetch:** userinfo URLs (`https://allowed.example@evil.example/`), a trailing-dot host (`EXAMPLE.com.`), mixed-case or punycode/Unicode hosts, `%2e%2e` path segments against a path-prefix entry, and a port on an allowlisted host. A reasonable person expects these to be normalised before matching: userinfo is refused (`invalid_url`), a trailing dot is stripped, the case is folded, the host is matched in IDNA form, and the path is matched after cleaning. Pinned in Task 1 (`TestSafefetchRefusesUserinfo`) and Task 7 (`TestFilterEdgeForms`).
-2. **Revocation while a stream is open:** a token is disabled, its `mcp_access` is set to `none`, its grant is unlinked, or `mcp_enabled` is switched off while a 2026-07-28 `subscriptions/listen` stream or a long SSE response is open. The stream should end within one re-check interval. Pinned in Task 6 (`TestMCPStreamEndsOnRevocation`, four sub-cases).
+2. **Revocation while a stream is open:** a token is disabled, its `mcp_access` is set to `none`, its grant is unlinked, or `mcp_enabled` is switched off while a 2026-07-28 `subscriptions/listen` stream or a long SSE response is open. The stream should end within one re-check interval. Pinned in Task 6 (`TestMCPStreamEndsOnRevocation`, five sub-cases).
 3. **Concurrent first use of a per-user instance:** two parallel tool calls by the same user to a `per_user` server whose instance does not exist yet. Both should succeed, the agent should create exactly one instance, and the gateway should retry only once on `409 instance_env_required`. Pinned in Task 16 (`TestRouterConcurrentInstanceCreateOnce`) and Task 20 (`TestPerUserRetryOnceOnEnvRequired`).
 4. **A misbehaving model in the hosted-search loop:** the local model calls `web_search` with empty or invalid JSON arguments, repeats the same query, or the client disconnects mid-loop. The model should get the tool error back as the tool result. The loop stays bounded by the 5-search cap. Exactly one usage row is written, with the summed tokens, and the status is `canceled` on disconnect. Pinned in Task 13 (`TestHostedSearchBadArgumentsAndDisconnect`).
 5. **Racing chat mutations around approvals:** approvals are posted twice (a double click), a new user message is sent while an approval is pending, or the chat is deleted while a tool round runs. Exactly one continuation run should start (the second POST gets `409 chat.no_pending_approval`). Pending calls are stored as `denied_by_user`. A deleted chat ends the run without a resurrected document. Pinned in Task 25 (`TestApprovalRaces`).
@@ -63,19 +66,20 @@ Spec: §4.2 (SDK), §5.4, §10. ADR-164.
 
 **Files:**
 - Modify: `gateway/backend/go.mod`, `gateway/backend/go.sum`, `THIRD-PARTY-NOTICES.md` (regenerate only)
-- Create: `BE/safefetch/safefetch.go`, `BE/safefetch/addr.go`, `BE/safefetch/safefetch_test.go`, `BE/safefetch/addr_test.go`
+- Create: `BE/safefetch/safefetch.go`, `BE/safefetch/addr.go`, `BE/safefetch/safefetch_test.go`, `BE/safefetch/addr_test.go`, `BE/safefetch/safefetchtest/safefetchtest.go`
 - Modify: `BE/archtest/arch_test.go` (`allowedDeps` L49, `TestForbiddenEdges` L238)
 - Docs: `docs/architecture/cross-cutting/licensing.md` §3 (name the SDK under Permissive, MIT→Apache-2.0), `docs/architecture/cross-cutting/architecture-tests.md` (SDK confinement row, `safefetch` leaf row), `docs/architecture/09-architecture-decisions.md` (ADR-164 "Web fetch and image URL inputs reach only public addresses, pinned against rebinding")
 
 **Interfaces:**
 - Produces (`package safefetch`):
   - `type Resolver interface { LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) }` (`net.DefaultResolver` satisfies it)
-  - `type Options struct { Resolver Resolver; DenyAddrs []netip.Addr; Timeout time.Duration; MaxRedirects int; MaxBytes int64; UserAgent string; CheckURL func(*url.URL) error }`
-  - `func NewClient(o Options) *http.Client`: no cookie jar, no proxy (`Proxy: nil`), a custom `DialContext` that dials only checked addresses, and `CheckRedirect` that re-runs scheme + `CheckURL` + the address rule on each hop.
+  - `type Options struct { Resolver Resolver; DenyAddrs []netip.Addr; Timeout time.Duration; MaxRedirects int; MaxBytes int64; UserAgent string; CheckURL func(*url.URL) error; RootCAs *x509.CertPool }`. `MaxBytes > 0` wraps the response body in `LimitBody` (reads fail with `ErrTooLarge`); `0` means no cap (callers that want truncation, such as `web_fetch`, read with their own `io.LimitReader`). `RootCAs` replaces the system roots for the TLS handshake (nil in production; the CIMD test needs it).
+  - `func NewClient(o Options) *http.Client`: no cookie jar, no proxy (`Proxy: nil`), a custom `DialContext` that dials only checked addresses, and a `RoundTripper` wrapper that runs the scheme, userinfo and `CheckURL` checks on every request, including the first hop. `CheckRedirect` only enforces the hop count (`MaxRedirects`); the address rule runs in the dialer on each hop.
   - `func CheckAddr(a netip.Addr, deny []netip.Addr) error`
   - `func OwnAddrs(listenAddrs []string) []netip.Addr`: unspecified binds expand via `net.InterfaceAddrs()`.
   - `func LimitBody(r io.Reader, max int64) io.Reader` returns `ErrTooLarge` past `max`.
   - Errors: `ErrAddressNotPublic` (`"address_not_public"`), `ErrTooManyRedirects` (`"too_many_redirects"`), `ErrSchemeNotAllowed` (`"invalid_url"`), `ErrInvalidURL` (`"invalid_url"`), `ErrTooLarge` (`"too_large"`). `CheckURL` errors are wrapped (`%w`) so the caller can match them with `errors.Is`.
+  - `package safefetchtest` (test-only seam): `func LoopbackOptions(o safefetch.Options, rootCAs *x509.CertPool) safefetch.Options` returns `o` with the address rule relaxed to loopback and `RootCAs` set, through an exported but documented-internal hook in `safefetch`. Production callers never see it; spec §5.4 ("connects to exactly the checked address") holds for every production caller. Websearch, images and CIMD tests use it.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -85,7 +89,7 @@ func TestCheckAddrRefusesEveryNonPublicClass(t *testing.T) {
 		"224.0.0.1", "ff02::1", "255.255.255.255", "10.1.2.3", "172.16.0.1", "192.168.1.1",
 		"fc00::1", "fd12::1", "100.64.0.1", "100.127.255.254", "192.0.2.1", "198.51.100.1",
 		"203.0.113.1", "2001:db8::1", "198.18.0.1", "::ffff:10.0.0.1", "::ffff:127.0.0.1",
-		"64:ff9b::a00:1" /* NAT64 → 10.0.0.1 */, "64:ff9b::7f00:1"} {
+		"64:ff9b::a00:1" /* NAT64 → 10.0.0.1 */, "64:ff9b::7f00:1", "2001:2::1" /* IPv6 benchmarking */, "3fff::1" /* IPv6 documentation, RFC 9637 */} {
 		if !errors.Is(CheckAddr(netip.MustParseAddr(s), nil), ErrAddressNotPublic) { t.Errorf("%s allowed", s) }
 	}
 	if CheckAddr(netip.MustParseAddr("93.184.216.34"), nil) != nil { t.Fatal("public refused") }
@@ -95,14 +99,16 @@ func TestCheckAddrRefusesEveryNonPublicClass(t *testing.T) {
 func TestSafefetchDialsExactlyTheCheckedAddress(t *testing.T) // stub resolver answers public then (2nd call) 127.0.0.1; assert resolver called once per hop and the dialed IP == the first answer (rebinding defeated); Host header and TLS SNI == original host
 func TestSafefetchRefusesIfAnyAddressIsPrivate(t *testing.T) // resolver returns [public, 10.0.0.1] → ErrAddressNotPublic
 func TestSafefetchRedirectHopsAreChecked(t *testing.T) // hop 2 → http://127.0.0.1/ → ErrAddressNotPublic; 6 redirects with MaxRedirects 5 → ErrTooManyRedirects; ftp:// → ErrSchemeNotAllowed; CheckURL error is errors.Is-matchable
-func TestSafefetchRefusesUserinfo(t *testing.T) // https://a.example@b.example/ → ErrInvalidURL on the first hop and on a redirect hop
+func TestSafefetchRefusesUserinfo(t *testing.T) // https://a.example@b.example/ → ErrInvalidURL on the first hop (RoundTripper wrapper) and on a redirect hop
 func TestSafefetchSendsNoCookiesOrProxyHeaders(t *testing.T) // server asserts no Cookie, no Forwarded/X-Forwarded-*, UA == Options.UserAgent
+func TestSafefetchMaxBytes(t *testing.T) // MaxBytes 10 and an 11-byte body → reading the body yields ErrTooLarge; MaxBytes 0 → no cap
+func TestSafefetchtestLoopbackAndRootCAs(t *testing.T) // an httptest TLS server on loopback is reachable only through safefetchtest.LoopbackOptions(o, pool) (with RootCAs the handshake succeeds); the same Options without it → ErrAddressNotPublic
 ```
 
-The tests talk to an `httptest.Server` on loopback, which the address rule would refuse. Give `Options` an unexported field `allowLoopback bool` that only a `_test.go` helper `newTestClient` sets; its stub resolver maps test host names to the loopback server. No exported path can set it.
+The tests talk to an `httptest.Server` on loopback, which the address rule would refuse. They build their client through `safefetchtest.LoopbackOptions` (stub resolver maps test host names to the loopback server). Production code has no way to relax the rule: the hook is reachable only through `safefetchtest`, and archtest forbids any production import of it (Step 4).
 
 - [ ] **Step 2: Run and see them fail.** Run `cd gateway/backend && go test ./internal/safefetch/`. Expected: FAIL (package missing).
-- [ ] **Step 3: Implement `safefetch`.** Deny prefixes: `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/4`, `240.0.0.0/4` (covers broadcast), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `192.0.0.0/24`, `192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `::/128`, `::1/128`, `fe80::/10`, `ff00::/8`, `fc00::/7`, `2001:db8::/32`. For `::ffff:0:0/96`, unmap and re-check. For `64:ff9b::/96` and `64:ff9b:1::/48`, re-check the embedded IPv4. The dialer resolves once per hop, checks all answers, then dials the first checked IP. TLS keeps `ServerName` = URL host. Add `net.Dialer.Control` as a second line that re-checks the connected IP.
+- [ ] **Step 3: Implement `safefetch`.** Deny prefixes: `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/4`, `240.0.0.0/4` (covers broadcast), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `192.0.0.0/24`, `192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `::/128`, `::1/128`, `fe80::/10`, `ff00::/8`, `fc00::/7`, `2001:db8::/32`, `2001:2::/48`, `3fff::/20`. For `::ffff:0:0/96`, unmap and re-check. For `64:ff9b::/96` and `64:ff9b:1::/48`, re-check the embedded IPv4. The dialer resolves once per hop, checks all answers, then dials the first checked IP. TLS keeps `ServerName` = URL host. Add `net.Dialer.Control` as a second line that re-checks the connected IP. The `RoundTripper` wrapper checks scheme (`ErrSchemeNotAllowed`), userinfo (`ErrInvalidURL`) and `CheckURL` before each request.
 - [ ] **Step 4: Add the SDK and confine it.** Run `go get github.com/modelcontextprotocol/go-sdk@v1.9.<latest patch>`, pinned exactly, then `go mod tidy`. Add an archtest subtest in `TestForbiddenEdges`:
 
 ```go
@@ -117,7 +123,7 @@ t.Run("the MCP SDK is imported only by internal/mcpgw", func(t *testing.T) {
 })
 ```
 
-Add `"internal/safefetch": {}` to `allowedDeps`. Add `allowOnlyAmongInternal(t, "internal/safefetch", nil, "public-address dialer is a leaf")`. Without an importer, `go mod tidy` would drop the SDK again. So create `internal/mcpgw/doc.go` (`package mcpgw` plus a package comment and `import _ "github.com/modelcontextprotocol/go-sdk/mcp"`) and register `"internal/mcpgw": {}`. Task 5 replaces the blank import with real use.
+Add `"internal/safefetch": {}` and `"internal/safefetch/safefetchtest": {"internal/safefetch"}` to `allowedDeps`, and a `TestForbiddenEdges` subtest: no production package imports `internal/safefetch/safefetchtest`. Add `allowOnlyAmongInternal(t, "internal/safefetch", nil, "public-address dialer is a leaf")`. Without an importer, `go mod tidy` would drop the SDK again. So create `internal/mcpgw/doc.go` (`package mcpgw` plus a package comment and `import _ "github.com/modelcontextprotocol/go-sdk/mcp"`) and register `"internal/mcpgw": {}`. Task 5 replaces the blank import with real use.
 - [ ] **Step 5: Regenerate notices and verify.** Run `scripts/gen-third-party-notices.sh` and check that `THIRD-PARTY-NOTICES.md` lists the SDK. Run `go test ./internal/safefetch/ ./internal/archtest/` (PASS) and the Go gates.
 - [ ] **Step 6: Write the docs and ADR-164.**
 - [ ] **Step 7: Commit.** Run `git add gateway/backend/go.mod gateway/backend/go.sum gateway/backend/internal/safefetch gateway/backend/internal/mcpgw/doc.go gateway/backend/internal/archtest THIRD-PARTY-NOTICES.md docs/architecture` and `git commit -m "feat(mcp): add the MCP Go SDK and a public-address fetch client"`.
@@ -130,7 +136,7 @@ Spec: §3.1, §3.2, §3.3, §4.4, §6.5, §9. Migration **147**.
 - Modify: `BE/store/migrate.go` (append `{version: 147, name: "mcp_gateway_core", up: migration147Up}` after L182; function after `migration146Up` L6296)
 - Create: `BE/store/migration147_mcp_gateway_core_test.go`, `BE/routing/mcp_servers.go`, `BE/store/sqlite_mcp_servers.go`, `BE/store/sqlite_mcp_calls.go`, `BE/routing/memory_store_mcp_servers.go`, `BE/store/mcp_servers_conformance_test.go`
 - Modify: `BE/routing/store.go` (embed `McpServerStore` in `type Store interface` ~L3996), `BE/routing/memory_store.go` (maps, RG-delete cleanup), `BE/store/schema_column_coverage_test.go` (add `TestMcpSchemaColumnsAllCovered`), `BE/store/models.go` (`TokenRecord.McpAccess` ~L225), `BE/store/sqlite_token.go` (insert L56, select L126, update L238, `scanToken` L481, `resolveBearer` literal ~L407), `BE/auth/token_store.go` (`Token.McpAccess`), `BE/portal/service.go` (`TokenRepository` L428 + `AuthorizeRunAsToken` literal L6572), `BE/portal/memory_directory.go`, `BE/tracing/routingstore_gen.go` (regenerated)
-- Docs: `docs/architecture/reference/data-model.md` (migration 147, five tables, `api_tokens.mcp_access`), `docs/architecture/cross-cutting/persistence.md` (new tables and their cascades)
+- Docs: `docs/architecture/reference/data-model.md` (migration 147, five tables, `api_tokens.mcp_access`, the decided corrections incl. `mcp_images.blob` vs spec `bytes`), `docs/architecture/cross-cutting/persistence.md` (new tables and their cascades)
 
 **Interfaces:**
 - Produces (`package routing`):
@@ -145,7 +151,7 @@ Spec: §3.1, §3.2, §3.3, §4.4, §6.5, §9. Migration **147**.
     - `InsertMcpToolCall(ctx, McpToolCall) error`, `McpToolCallsByServer(ctx, serverID string, limit int) ([]McpToolCall, error)`, `McpToolCallsByToken(ctx, tokenID string, limit int) ([]McpToolCall, error)`, `PruneMcpToolCalls(ctx, before time.Time) (int64, error)`
     - `InsertMcpImage(ctx, McpImage, maxPerPrincipal int) error` (evicts the principal's oldest beyond the max in the same transaction), `McpImage(ctx, id string) (McpImage, error)`, `PruneExpiredMcpImages(ctx, now time.Time) (int64, error)`
   - Errors: `storeerr.ErrNotFound`, and `storeerr.ErrConflict` for a duplicate slug.
-- Produces (`package portal`, `TokenRepository`): `TokenMcpServers(ctx, tokenID string) ([]string, error)`, `ReplaceTokenMcpServers(ctx, tokenID string, serverIDs []string) error`.
+- Produces (`package portal`, `TokenRepository`): `TokenMcpServers(ctx, tokenID string) ([]string, error)`, `ReplaceTokenMcpServers(ctx, tokenID string, serverIDs []string) error`, `RemoveMcpServerFromTokens(ctx, serverID string) error` (a no-op on the SQL repository, where the FK cascades; `MemoryDirectory` removes the id from every token selection).
 - Produces (`package auth`): `Token.McpAccess string`; consts `McpAccessNone = "none"`, `McpAccessAll = "all"`, `McpAccessSelected = "selected"`. An empty value is read as `none` (`func (t Token) EffectiveMcpAccess() string`).
 
 - [ ] **Step 1: Write the failing migration and conformance tests**
@@ -154,7 +160,7 @@ Spec: §3.1, §3.2, §3.3, §4.4, §6.5, §9. Migration **147**.
 func TestMigration147McpGatewayCore(t *testing.T) {
 	forEachDialectMigratedTo(t, 146, func(t *testing.T, s *SQLStore) {
 		// seed one api_tokens row (plain insert, as migration146's test seeds its rows) — an existing token before 147
-		if err := s.Migrate(ctx); err != nil { t.Fatal(err) }
+		if err := s.migrateTo(ctx, 147); err != nil { t.Fatal(err) } // exactly 147, not the latest: "exactly these columns" describes migration 147 (Task 18 adds mcp_servers.container_id later)
 		// existing token reads mcp_access = 'none'
 		// tables exist with exactly these columns:
 		// mcp_servers{id,slug,name,description,kind,enabled,settings,created_at,updated_at}
@@ -180,8 +186,8 @@ func TestMcpServerStoreConformance(t *testing.T) { forEachRoutingStore(t, func(t
 Add `TestMcpSchemaColumnsAllCovered` (map every new table, plus `api_tokens.mcp_access`, to `columnCoverage`).
 
 - [ ] **Step 2: Run and see them fail.** Run `cd gateway/backend && go test ./internal/store/ -run 'Migration147|McpServerStore|McpSchema'`. Expected: FAIL.
-- [ ] **Step 3: Write `migration147Up(ctx, tx *sql.Tx, dl dialect) error`.** Use `create table if not exists` and `create index if not exists`. Use `dl.timestampType()`, and `dl.blobType()` for `mcp_images.blob`. `enabled integer not null default 0`. `settings text not null default '{}'`. Slug is `unique`. `resource_group_mcp_servers` and `token_mcp_servers` have composite unique keys and FKs `on delete cascade` on both sides. `mcp_images.server_id` references `mcp_servers(id)` `on delete cascade`. `mcp_tool_calls` has no FKs (records outlive servers and tokens) and gets indexes `(server_id, at)`, `(token_id, at)`, `(at)`. Add the column with `addColumnIfMissing(ctx, tx, dl, "api_tokens", "mcp_access text not null default 'none'")`. No `system_settings` rows: an absent `mcp_enabled` means off, and an absent `mcp_call_retention_days` means 90. Corrections to spec §6.5/§9, decided here: `mcp_images` gains `server_id` (needed for "deleting an instance removes its live image ids", §7) and `key_version`. `mcp_tool_calls` gains `oauth_client_id` now (§18.5), so Task 27 needs no second migration for it.
-- [ ] **Step 4: Implement the SQL store, MemoryStore and token wiring.** The SQL store goes in `sqlite_mcp_servers.go` and `sqlite_mcp_calls.go`, following `sqlite_workload_containers.go` (`isForeignKeyViolation`→`ErrNotFound`, `isUniqueViolation`→`ErrConflict`). The MemoryStore copies `memory_store_workload_containers.go`. A server delete cascades links and images, and an RG delete cascades links. Carry `McpAccess` through `TokenRecord`, all token SQL and every `auth.Token` literal (`resolveBearer`, `AuthorizeRunAsToken`, `MemoryDirectory`). Then run `go generate ./internal/tracing/...`.
+- [ ] **Step 3: Write `migration147Up(ctx, tx *sql.Tx, dl dialect) error`.** Use `create table if not exists` and `create index if not exists`. Use `dl.timestampType()`, and `dl.blobType()` for `mcp_images.blob`. `enabled integer not null default 0`. `settings text not null default '{}'`. Slug is `unique`. `resource_group_mcp_servers` and `token_mcp_servers` have composite unique keys and FKs `on delete cascade` on both sides. `mcp_images.server_id` references `mcp_servers(id)` `on delete cascade`. `mcp_tool_calls` has no FKs (records outlive servers and tokens) and gets indexes `(server_id, at)`, `(token_id, at)`, `(at)`. Add the column with `addColumnIfMissing(ctx, tx, dl, "api_tokens", "mcp_access text not null default 'none'")`. No `system_settings` rows: an absent `mcp_enabled` means off, and an absent `mcp_call_retention_days` means 90. Corrections to spec §6.5/§9, decided here: `mcp_images` gains `server_id` (needed for "deleting an instance removes its live image ids", §7) and `key_version`. `mcp_tool_calls` gains `oauth_client_id` now (§18.5), so Task 27 needs no second migration for it. `mcp_images` names its payload column `blob` (spec §6.5 says `bytes`): the blob→bytes naming correction is decided here and recorded in the data-model doc.
+- [ ] **Step 4: Implement the SQL store, MemoryStore and token wiring.** The SQL store goes in `sqlite_mcp_servers.go` and `sqlite_mcp_calls.go`, following `sqlite_workload_containers.go` (`isForeignKeyViolation`→`ErrNotFound`, `isUniqueViolation`→`ErrConflict`). The MemoryStore copies `memory_store_workload_containers.go`. A server delete cascades links and images, and an RG delete cascades links. Token selections in memory mode live in `portal.MemoryDirectory`, not in `routing.MemoryStore`, so `MemoryStore` cannot cascade them: `portal.DeleteMcpServer` (Task 3) calls `RemoveMcpServerFromTokens`, which keeps spec §7 true in all three stores. Carry `McpAccess` through `TokenRecord`, all token SQL and every `auth.Token` literal (`resolveBearer`, `AuthorizeRunAsToken`, `MemoryDirectory`). Then run `go generate ./internal/tracing/...`.
 - [ ] **Step 5: Run the tests and gates, including postgres and archtest.** Expected: PASS, and a second `go generate` shows no diff.
 - [ ] **Step 6: Write the docs.**
 - [ ] **Step 7: Commit.** Run `git add gateway/backend/internal/{store,routing,auth,portal,tracing} docs/architecture` and `git commit -m "feat(mcp): store MCP servers, grants, token access, call records and image ids"`.
@@ -195,7 +201,7 @@ Spec: §3.1, §3.2, §4.1 (module switch), §5.1, §6.1, §7, §8.
 - Create: `BE/portal/service_mcp_servers.go`, `BE/portal/service_mcp_access.go` (grant resolution, RG links, candidates), `BE/portal/service_mcp_module.go`, `BE/portal/service_mcp_servers_test.go`
 - Create: `BE/gateway/portal_mcp_server_endpoints.go`, `BE/gateway/portal_mcp_server_endpoints_test.go`
 - Modify: `BE/portal/api.go` (methods), `BE/portal/api_tracing_gen.go` (regen), `BE/portal/service.go` (sentinels ~L227, `mcpModule ttlcache` field next to `workloadModule` L1132), `BE/portal/service_resource_groups.go` (`ResourceGroupDTO.McpServerIDs` near L148, filled in `resourceGroupDTO` L216), `BE/gateway/resource_group_endpoints.go` (sub-routes `mcp-servers`, `mcp-server-candidates` next to L126), `BE/gateway/error_map.go`, `BE/gateway/server.go` (`routes()` L1858), `BE/archtest/arch_test.go`
-- Docs: `docs/architecture/reference/api-surface.md`, `docs/architecture/reference/openapi.yaml` (spec §8 routes except `/test`, `/calls` and token calls)
+- Docs: `docs/architecture/reference/api-surface.md`, `docs/architecture/reference/openapi.yaml` (every route this task ships, including `/mcp-servers/{id}/calls`, `/me/mcp-servers` and `/mcp/enabled`; `/test` is documented in Task 7, token calls in Task 4)
 
 **Interfaces:**
 - Produces (`package mcpconf`, a leaf with stdlib + `golang.org/x/net/idna` only):
@@ -205,7 +211,8 @@ Spec: §3.1, §3.2, §4.1 (module switch), §5.1, §6.1, §7, §8.
   - `func ParseSettings(kind string, raw json.RawMessage) (any, error)` applies defaults and validates ranges.
   - Defaults and ranges: `max_results` 8 (1..20); `fetch_max_bytes` 5 MiB (64 KiB..20 MiB); `calls_per_minute` 30 (1..600); `domains` ≤ 200; `provider` ∈ {searxng, brave, duckduckgo}; `filter_mode` ∈ {allowlist, blocklist}; `approval` defaults `auto` for built-ins and `required` for containers. `searxng_url` must be an http(s) URL when `provider = searxng`. `default_model` must be in `models` when `models` is set.
   - `type Domain struct { Host, PathPrefix string }`; `func NormalizeDomain(raw string) (Domain, error)` (lower-case, IDNA `idna.Lookup.ToASCII`, strip a trailing dot, refuse scheme/port/`*`/userinfo/query; the path prefix is cleaned with `path.Clean`); `func (d Domain) String() string`
-  - `type Filter struct { Mode string; Domains []Domain }`; `func (f Filter) Allows(u *url.URL) bool`; `func AllowsAll(u *url.URL, fs ...Filter) bool`
+  - `type Filter struct { Mode string; Domains []Domain }`; `func (f Filter) Allows(u *url.URL) bool`; `func AllowsAll(u *url.URL, fs ...Filter) bool`. `Allows` normalises the URL side before matching: userinfo → false, trailing dot stripped, case folded, host in IDNA form, path matched after `path.Clean` of the decoded path (`%2e%2e` resolved), port ignored.
+  - `func WithExtraFilters(ctx context.Context, fs ...Filter) context.Context` and `func ExtraFilters(ctx context.Context) []Filter`: the client's domain narrowing (hosted search) travels in the context to `web_search`/`web_fetch`, which pass it to `AllowsAll`.
   - `func SecretFields(kind string) []string` returns `searxng_auth_header`, `brave_api_key` for web search.
   - `func MergeSecrets(kind string, current, req json.RawMessage, seal func(string) (string, error)) (json.RawMessage, error)`: a secret key absent in the request keeps its value, `""` clears it, and any other value is sealed.
   - `func MaskSecrets(kind string, stored json.RawMessage) json.RawMessage` removes the secret keys and adds `<key>_set: bool`.
@@ -232,7 +239,8 @@ func TestNormalizeDomain(t *testing.T) {
 	bad := []string{"https://example.com", "example.com:8443", "*.example.com", "u@example.com", "", "exa mple.com", "example.com?q=1"}
 	// ok → String() equals value; bad → errors.Is(err, ErrDomainInvalid)
 }
-func TestFilterAllows(t *testing.T) // allowlist [example.com/docs]: docs.example.com/x false, example.com/docs/a true, sub.example.com/docs true, example.com/doc false; empty allowlist allows nothing; empty blocklist allows all; blocklist [evil.com] blocks a.evil.com
+func TestFilterAllows(t *testing.T) // allowlist [example.com/docs]: docs.example.com/x false, example.com/docs/a true, sub.example.com/docs true, example.com/doc false; empty allowlist allows nothing; empty blocklist allows all; blocklist [evil.com] blocks a.evil.com; URL-side forms: `https://example.com@evil.com/` and any userinfo URL → false in both modes; `https://EXAMPLE.com./x` matches allowlist example.com; `https://example.com/docs/%2e%2e/admin` is not under example.com/docs; `https://example.com:8443/docs/a` matches example.com/docs (port ignored); `https://bücher.de/` matches allowlist `bücher.de` and `xn--bcher-kva.de`
+func TestExtraFiltersContext(t *testing.T) // WithExtraFilters/ExtraFilters round-trip; no filters → nil; AllowsAll(u, instance, extra...) requires every filter to allow
 func TestParseSettingsDefaultsAndRanges(t *testing.T) // max_results 0→8, 21→ErrSettingsInvalid; fetch_max_bytes 65535→invalid; calls_per_minute 601→invalid; 201 domains→invalid; images default_model not in models→invalid; approval default auto
 func TestMergeAndMaskSecrets(t *testing.T) // absent=keep, ""=clear, value=sealed "enc:"; Mask output has brave_api_key_set:true and no brave_api_key key
 func TestMcpServerCRUDNeedsAdminScope(t *testing.T) // non-admin → ErrForbidden; module off → ErrMcpModuleDisabled
@@ -240,12 +248,13 @@ func TestMcpServerSlugRules(t *testing.T) // "a"→slug_invalid, "has_underscore
 func TestMcpGrantedServersNoSystemBypass(t *testing.T) // system-scope user not provisioned → empty; user via group → granted; service only direct; disabled server excluded
 func TestMcpResourceGroupLinksBothSides(t *testing.T) // full replace from each side, adds then removes; group side needs group right + admin; change hook fired with the server ids
 func TestMcpServerDTOMasksSecrets(t *testing.T) // stored "enc:..." never appears in DTO JSON
+func TestDeleteMcpServerRemovesTokenSelections(t *testing.T) // run on MemoryDirectory and SQL: delete a server selected by two tokens → TokenMcpServers no longer lists it (RemoveMcpServerFromTokens called)
 ```
 
 Add an HTTP test, `TestPortalMcpServerRoutes`: status codes per sentinel, the probe's JSON, and a decode error that does not echo the body.
 
 - [ ] **Step 2: Run and see them fail.** Run `go test ./internal/mcpconf/ ./internal/portal/ -run Mcp ./internal/gateway/ -run PortalMcp`.
-- [ ] **Step 3: Implement `mcpconf`, the portal service and the HTTP handlers.** Use `idSetDelta` and `trimmedUniqueIDs` (`service_resource_groups.go` L982/L962) for the replaces, following `service_workload_container_access.go` L24–L99. A delete relies on the store cascade and fires the change hook. Add archtest edges: `internal/mcpconf` (leaf), and `internal/portal` → `internal/mcpconf`.
+- [ ] **Step 3: Implement `mcpconf`, the portal service and the HTTP handlers.** Use `idSetDelta` and `trimmedUniqueIDs` (`service_resource_groups.go` L982/L962) for the replaces, following `service_workload_container_access.go` L24–L99. A delete relies on the store cascade, calls `TokenRepository.RemoveMcpServerFromTokens` (memory-mode token selections), and fires the change hook. Add archtest edges: `internal/mcpconf` (leaf), `internal/portal` → `internal/mcpconf`, and `internal/gateway` → `internal/mcpconf` (introduced by `error_map.go` mapping `ErrDomainInvalid`/`ErrSettingsInvalid`).
 - [ ] **Step 4: Regenerate the tracing wrappers, then run the tests and Go gates.** Expected: PASS.
 - [ ] **Step 5: Write the docs.**
 - [ ] **Step 6: Commit.** Run `git commit -m "feat(mcp): manage MCP server instances and their resource-group grants"` (stage the files listed).
@@ -258,7 +267,7 @@ Spec: §3.3, §8 (token DTO, token calls). ADR-165.
 - Modify: `BE/portal/service.go` (`TokenDTO` L1411, `CreateTokenRequest` ~L1556, `UpdateTokenRequest` ~L1600, `CreateToken` L2289, `UpdateToken` L2385, `tokenDTO` L6603, sentinels), `BE/portal/service_services.go` (`ServiceTokenDTO` ~L166, requests ~L209/~L253, `CreateServiceToken` L772, `UpdateServiceToken` L938, `serviceTokenDTO` L1329)
 - Create: `BE/portal/service_mcp_effective.go`, `BE/portal/service_mcp_effective_test.go`
 - Modify: `BE/gateway/portal_token_endpoints.go` (`portalTokenErrRows` ~L225 and the route `GET /api/portal/tokens/{id}/mcp-calls`), service-token error mapping, plus the route `GET /api/portal/services/{id}/mcp-servers` (granted to that service, for the service-token picker)
-- Docs: `docs/architecture/cross-cutting/security-auth-rbac.md` §4 (MCP access per token), api-surface, openapi, ADR-165 "Per-token MCP access defaults to none; the effective set is evaluated live"
+- Docs: `docs/architecture/cross-cutting/security-auth-rbac.md` §4 (MCP access per token), api-surface and openapi (document `GET /api/portal/tokens/{id}/mcp-calls` and `GET /api/portal/services/{id}/mcp-servers`), ADR-165 "Per-token MCP access defaults to none; the effective set is evaluated live"
 
 **Interfaces:**
 - Consumes: `TokenRepository.TokenMcpServers/ReplaceTokenMcpServers` (Task 2), `McpGrantedServers` (Task 3).
@@ -304,13 +313,15 @@ Spec: §4.2, §4.3, §4.4, §10, §11. ADR-166. Creates the chapter.
   - `func WithPrincipal(ctx context.Context, p Principal) context.Context`; `func PrincipalFrom(ctx context.Context) (Principal, bool)`
   - `type Tool struct { Name, Title, Description string; InputSchema json.RawMessage; ReadOnly bool }`
   - `type Content struct { Type string /* "text"|"image"|"resource" */; Text string; Data []byte; MimeType, URI string }`
-  - `type Result struct { Content []Content; IsError bool; ErrorCode string }`; `func ToolError(code, detail string) Result` (text block `"<code>"` or `"<code>: <detail>"`)
+  - `type Result struct { Content []Content; IsError bool; ErrorCode string; Structured any /* non-wire: built-ins may fill it, web search puts []Hit there; the SDK adapter never serialises it, so there is no structuredContent (spec §5.2) */ }`; `func ToolError(code, detail string) Result` (text block `"<code>"` or `"<code>: <detail>"`)
   - `type Builtin interface { Tools(ctx context.Context, p Principal, srv routing.McpServer) ([]Tool, error); Call(ctx context.Context, p Principal, srv routing.McpServer, tool string, args json.RawMessage) (Result, error) }`. A returned `error` is an upstream failure: outcome `upstream_error`, tool error `upstream_error`.
   - `type Directory interface { McpEffectiveServers(ctx context.Context, principal auth.Token, fullGrant bool) ([]routing.McpServer, error); McpModuleEnabled(ctx context.Context) bool }` (`*portal.Service` satisfies it)
   - `type CallStore interface { InsertMcpToolCall(ctx context.Context, c routing.McpToolCall) error }`
   - `type Options struct { Directory Directory; Calls CallStore; Builtins map[string]Builtin; Version string; MaxRequestBodyBytes int64; Now func() time.Time; Settings func(routing.McpServer) (callsPerMinute int, approval string) }`
   - `func New(o Options) (*Gateway, error)`; `func (g *Gateway) Handler() http.Handler`. It serves `/mcp` and `/mcp/<slug>`, expects a principal in the context, and answers 500 on a Directory error and 404 `mcp.not_found` for an unknown, disabled or ungranted slug (one body for all three).
-  - In-process: `type NamedTool struct { Name string /* prefixed */; ServerID, ServerSlug, Approval string; Tool Tool }`; `func (g *Gateway) ListTools(ctx context.Context, p Principal, serverIDs []string) ([]NamedTool, error)` (∩ effective set; nil = all); `func (g *Gateway) CallTool(ctx context.Context, p Principal, endpoint, name string, args json.RawMessage) (Result, error)`
+  - In-process: `type NamedTool struct { Name string /* prefixed */; ServerID, ServerSlug, Approval string; Tool Tool }`; `func (g *Gateway) ListTools(ctx context.Context, p Principal, serverIDs []string) ([]NamedTool, error)` (∩ effective set; nil or empty = no tools; a slice containing the sentinel `AllServers` = every effective server); `func (g *Gateway) CallTool(ctx context.Context, p Principal, endpoint, name string, args json.RawMessage) (Result, error)`
+  - `const AllServers = "*"` (pass `[]string{AllServers}` to `ListTools` for everything)
+  - Module switch (D1): when `Directory.McpModuleEnabled(ctx)` is false, `ListTools` returns an empty list and `CallTool` and `CallServerTool` (Task 13) return `OutcomeRefused` with the unknown-tool result.
   - `type Change struct { ServerIDs, TokenIDs []string; All bool }`; `func (g *Gateway) NotifyChanged(c Change)`
   - Consts: `EndpointAggregate = "aggregate"`, `EndpointServer = "server"`, `EndpointHostedResponses = "hosted_responses"`, `EndpointHostedMessages = "hosted_messages"`, `EndpointChat = "chat"`; `OutcomeOK = "ok"`, `OutcomeToolError = "tool_error"`, `OutcomeRefused = "refused"`, `OutcomeRateLimited = "rate_limited"`, `OutcomeUpstreamError = "upstream_error"`; `ServerName = "op-ai-gateway-mcp"`
   - `func PrefixName(slug, tool string) (string, bool)` (false when the result exceeds 128 characters or leaves `[A-Za-z0-9_.-]`); `func SplitName(name string) (slug, tool string, ok bool)` splits at the first `_`.
@@ -332,6 +343,8 @@ func TestDirectoryErrorIs500(t *testing.T)
 func TestListChangedReachesOnlyAffectedListenStreams(t *testing.T) // two 2026-07-28 listen streams (tokens A,B); NotifyChanged{TokenIDs:[A]} → only A gets notifications/tools/list_changed; NotifyChanged{ServerIDs:[s]} → streams whose effective set contains s
 func TestToolNameTooLongIsSkippedAndLogged(t *testing.T) // log line contains "mcp.tool_name_too_long"
 func TestInProcessCallUsesCurrentEffectiveSet(t *testing.T) // CallTool after the server left the set → OutcomeRefused, unknown-tool result
+func TestListToolsNilMeansNone(t *testing.T) // nil and []string{} → empty; []string{AllServers} → every effective server; [a] → a's tools only
+func TestInProcessModuleOffDisablesEverything(t *testing.T) // D1: fake Directory with McpModuleEnabled false → ListTools empty, CallTool and CallServerTool OutcomeRefused (record written); module on again → works
 ```
 
 - [ ] **Step 2: Run and see them fail.** Run `go test ./internal/mcpgw/`.
@@ -366,16 +379,18 @@ func TestMCPBearerOnly(t *testing.T) {
 }
 func TestMCPUnknownDisabledUngrantedSlugSame404(t *testing.T) // bodies byte-identical
 func TestMCPWriteDeadlineLifted(t *testing.T)       // a 2026-07-28 listen stream outlives the 30 s main write deadline (test server with 50 ms deadline)
-func TestMCPStreamEndsOnRevocation(t *testing.T) {  // recheck interval 20 ms; four sub-cases each end the open stream within 100 ms:
-	// token disabled; mcp_access → none; module switched off; RecheckBearer resolves a different token id
+func TestMCPStreamEndsOnRevocation(t *testing.T) {  // recheck interval 20 ms; five sub-cases each end the open stream within 100 ms; module state comes from a fake `Directory` (the `mcpgw.Directory` field `handleMCP` reads) that the test flips, so no 5 s cache wait; production keeps the 5 s cache (spec §11):
+	// token disabled; mcp_access → none; grant unlinked (the effective set loses the server); module switched off; RecheckBearer resolves a different token id
 }
 func TestMCPMarkerHeaderStrippedWithoutSecret(t *testing.T) // inbound X-OP-MCP-Source without X-OP-Internal-Auth is removed before handlers
+func TestMCPRecheckEffectiveSet(t *testing.T) // /mcp/<slug> stream ends when the slug leaves the effective set; /mcp stream ends only when the effective set becomes empty, and receives notifications/tools/list_changed when it merely changes
+func TestMCPAcceptsImageEditSizedBody(t *testing.T) // a 5 MiB tools/call body is accepted (MaxRequestBodyBytes = imageEditBodyLimit), not 413
 ```
 
 In `nginx-config.test.sh`, assert the following for `location = /mcp` and `location /mcp/`: `proxy_buffering off`, `proxy_request_buffering off`, `proxy_http_version 1.1`, `client_max_body_size 0`, 86400s read/send timeouts, and blanking of every internal `X-OP-*` header including `X-OP-MCP-Source`. Do this in both `locations.conf` and the configmap.
 
 - [ ] **Step 2: Run and see them fail.** Run `go test ./internal/gateway/ -run MCP` and `bash gateway/deploy/nginx-config.test.sh`.
-- [ ] **Step 3: Implement `handleMCP`.** Order of checks: the module (404), then `s.Tokens.LookupBearer(r.Header.Get("Authorization"))`, which never reads cookies or `x-api-key` (401 + realm). Then the scope check `hasAnyScope(token, containerProxyScopes)` (403). Then `token.EffectiveMcpAccess() == none` (403 `mcp.access_none`). Then `liftInferenceDeadlines(w)` and a deadline-extending writer (idle `mcpStreamIdleTimeout`). Start a re-check goroutine, shaped like `containerBearerRecheck` (`container_proxy.go` ~L502), that cancels the request context on refusal or when the module is off. Finally hand over to `mcpgw.Handler()` with `WithPrincipal(ctx, Principal{Token: token, Bearer: header})`. The nginx locations repeat the server-level blanking because they set their own `proxy_set_header`.
+- [ ] **Step 3: Implement `handleMCP`.** Order of checks: the module (404), then `s.Tokens.LookupBearer(r.Header.Get("Authorization"))`, which never reads cookies or `x-api-key` (401 + realm). Then the scope check `hasAnyScope(token, containerProxyScopes)` (403). Then `token.EffectiveMcpAccess() == none` (403 `mcp.access_none`). Then `liftInferenceDeadlines(w)` and a deadline-extending writer (idle `mcpStreamIdleTimeout`). Start a re-check goroutine, shaped like `containerBearerRecheck` (`container_proxy.go` ~L502), that cancels the request context on refusal or when the module is off, and also re-evaluates the effective set through `McpEffectiveServers` (spec §4.1: token and grant): `/mcp/<slug>` ends when the slug is no longer effective; `/mcp` ends when the effective set is empty and otherwise gets `list_changed`. `handleMCP` reads module state and the effective set through the `mcpgw.Directory` field (production: `*portal.Service`). Build `mcpgw.New` with `MaxRequestBodyBytes: s.imageEditBodyLimit()` (spec §4.2), `Calls: store` and `Settings` backed by `mcpconf.ParseSettings` (calls_per_minute, approval). Finally hand over to `mcpgw.Handler()` with `WithPrincipal(ctx, Principal{Token: token, Bearer: header})`. The nginx locations repeat the server-level blanking because they set their own `proxy_set_header`.
 - [ ] **Step 4: Run the tests, archtest, gates and the nginx test.** Expected: PASS.
 - [ ] **Step 5: Write the docs.**
 - [ ] **Step 6: Commit.** Run `git commit -m "feat(mcp): serve /mcp bearer-only on the public listener"`.
@@ -396,8 +411,8 @@ Spec: §5.1, §5.2, §5.5, §7 (test button).
   - `type Query struct { Text string; Count int; Freshness string; Sites []string }`; `type Hit struct { Title, URL, Snippet, PageAge string }`
   - `type Provider interface { Search(ctx context.Context, q Query) ([]Hit, error) }`
   - Errors: `ErrProviderUnavailable` (`provider_unavailable`), `ErrProviderAuthFailed` (`provider_auth_failed`), `ErrProviderRateLimited` (`provider_rate_limited`), `ErrProviderBlocked` (`provider_blocked`)
-  - `type Options struct { ProviderClient *http.Client /* 15 s timeout */; Open func(string) (string, error); Version string; Now func() time.Time; Fetch FetchOptions /* Task 8 */ }`; `func New(o Options) *Server` (implements `mcpgw.Builtin`)
-  - `func (s *Server) Search(ctx context.Context, srv routing.McpServer, query string, count int, freshness string, extra ...mcpconf.Filter) ([]Hit, error)` (Task 13 uses it for structured hits)
+  - `type Options struct { ProviderClient *http.Client /* 15 s timeout */; Open func(string) (string, error); Version string; Now func() time.Time }` (Task 8 adds `Fetch FetchOptions` together with its type); `func New(o Options) *Server` (implements `mcpgw.Builtin`)
+  - `func (s *Server) Search(ctx context.Context, srv routing.McpServer, query string, count int, freshness string, extra ...mcpconf.Filter) ([]Hit, error)` (used by the `/test` route only; the `web_search` tool fills `Result.Structured` with `[]Hit` and applies `mcpconf.ExtraFilters(ctx)` through `AllowsAll`, so Task 13 goes through `CallServerTool`)
   - `func FormatHits(hits []Hit) string`
   - `func Test(ctx context.Context, client *http.Client, set mcpconf.WebSearchSettings) error`
   - `func DuckDuckGoLastBlock() time.Time`
@@ -414,12 +429,13 @@ func TestProviderErrorsBecomeToolErrors(t *testing.T) // 401→provider_auth_fai
 func TestFreshnessMapping(t *testing.T) // searxng time_range=day|week|month|year; brave freshness=pd|pw|pm|py; ddg df=d|w|m|y
 func TestDuckDuckGoParser(t *testing.T) // ddg_results.html → ≥5 hits with absolute URLs (uddg redirect unwrapped); ddg_challenge.html → ErrProviderBlocked; ddg_no_container.html → ErrProviderUnavailable (never empty success)
 func TestDuckDuckGoGate(t *testing.T) // fake clock: 2nd search within 2 s waits; 21st within a minute queues; wait > 10 s → ErrProviderRateLimited; after a block, calls fail fast with ErrProviderBlocked for 10 min; UA "op-ai-gateway-web-fetch/<version>", no cookie jar
-func TestFilterEdgeForms(t *testing.T) // Review Focus 1: hits with URL userinfo dropped; "EXAMPLE.com." matches allowlist example.com; "https://example.com/docs/%2e%2e/admin" not under example.com/docs
+func TestFilterEdgeForms(t *testing.T) // Review Focus 1: hits with URL userinfo dropped; "EXAMPLE.com." matches allowlist example.com; "https://example.com/docs/%2e%2e/admin" not under example.com/docs; port form `example.com:8443/docs/x` matches example.com/docs; Unicode host `https://bücher.de/` matches allowlist `bücher.de`. End-to-end check on provider hits: the normalisation itself lives in `mcpconf.Filter.Allows` (Task 3, `TestFilterAllows`)
+func TestWebSearchAppliesExtraFiltersFromContext(t *testing.T) // ctx with mcpconf.WithExtraFilters(allowlist [a.com]) → hits outside a.com dropped; Result.Structured holds the surviving []Hit
 func TestSecretsNeverLogged(t *testing.T) // capture slog output during a brave call with key "sk-test": no "sk-test"
 ```
 
 - [ ] **Step 2: Run and see them fail.** Run `go test ./internal/mcpgw/websearch/`.
-- [ ] **Step 3: Implement the providers and the tool.** SearXNG: `GET <searxng_url>/search?q=…&format=json`, plus an optional `Authorization: <searxng_auth_header>` (opened). Brave: `GET https://api.search.brave.com/res/v1/web/search?q=…&count=…`, header `X-Subscription-Token`. DuckDuckGo: `GET https://html.duckduckgo.com/html/?q=…`. The provider client is a plain `http.Client{Timeout: 15 * time.Second}`, exempt from §5.4. The tool's input schema keeps spec names, ranges and enums. Wire the builtin and the `/test` route; a failed test answers `200 {"ok":false,"error_code":…}`, which does not block saving. Inject `DuckDuckGoLastBlock` into portal via `SetMcpProviderBlockedAt`. Add archtest edges `internal/mcpgw/websearch` → {`internal/mcpgw`, `internal/mcpconf`, `internal/routing`}, and `internal/gateway` → `internal/mcpgw/websearch`, `internal/mcpconf`.
+- [ ] **Step 3: Implement the providers and the tool.** SearXNG: `GET <searxng_url>/search?q=…&format=json`, plus an optional `Authorization: <searxng_auth_header>` (opened). Brave: `GET https://api.search.brave.com/res/v1/web/search?q=…&count=…`, header `X-Subscription-Token`. DuckDuckGo: `GET https://html.duckduckgo.com/html/?q=…`. The provider client is a plain `http.Client{Timeout: 15 * time.Second}`, exempt from §5.4. The tool's input schema keeps spec names, ranges and enums. Wire the builtin and the `/test` route; a failed test answers `200 {"ok":false,"error_code":…}`, which does not block saving. Inject `DuckDuckGoLastBlock` into portal via `SetMcpProviderBlockedAt`. Add archtest edges `internal/mcpgw/websearch` → {`internal/mcpgw`, `internal/mcpconf`, `internal/routing`}, and `internal/gateway` → `internal/mcpgw/websearch` (`internal/gateway` → `internal/mcpconf` was added in Task 3).
 - [ ] **Step 4: Run the tests and gates.** Expected: PASS.
 - [ ] **Step 5: Write the docs.**
 - [ ] **Step 6: Commit.** Run `git commit -m "feat(mcp): built-in web search with SearXNG, Brave and DuckDuckGo"`.
@@ -430,12 +446,12 @@ Spec: §5.3, §5.4.
 
 **Files:**
 - Create: `BE/mcpgw/websearch/fetch.go`, `markdown.go`, `fetch_test.go`, `markdown_test.go`, `testdata/article.html` + `article.md`, `testdata/table.html` + `table.md`, `testdata/latin1.html` (served with `charset=iso-8859-1`) + `latin1.md`, `testdata/meta_charset.html`, `testdata/nav_heavy.html` + `nav_heavy.md`
-- Modify: `BE/mcpgw/websearch/server.go`, `BE/archtest/arch_test.go` (websearch → `internal/safefetch`), `BE/gateway/mcp_builtins.go` (passes `safefetch.OwnAddrs(listenAddrs)`)
+- Modify: `BE/mcpgw/websearch/server.go` (adds `Options.Fetch FetchOptions`), `BE/archtest/arch_test.go` (`internal/mcpgw/websearch` → `internal/safefetch`, and `internal/gateway` → `internal/safefetch`), `BE/gateway/mcp_builtins.go` (passes `safefetch.OwnAddrs(listenAddrs)`), `BE/gateway/server.go` and `BE/cmd/gateway/main.go` (carry the listen addresses `config.Addr`/`AgentAddr` into `ServerDeps` as strings)
 - Docs: chapter §web_fetch (content rules, paging, no robots.txt (designer's call), untrusted content)
 
 **Interfaces:**
 - Consumes: `safefetch.NewClient`, `Options`, errors (Task 1).
-- Produces: `type FetchOptions struct { Resolver safefetch.Resolver; DenyAddrs []netip.Addr }`; `func HTMLToMarkdown(r io.Reader, contentType string, base *url.URL) (title, markdown string, err error)`; `func pageText(text string, start, max int) (page string, next int, more bool)`
+- Produces: `type FetchOptions struct { Resolver safefetch.Resolver; DenyAddrs []netip.Addr; Transform func(safefetch.Options) safefetch.Options /* test seam, nil in production; tests pass safefetchtest.LoopbackOptions */ }` (the field `Options.Fetch FetchOptions` is added to `websearch.Options` here); `func HTMLToMarkdown(r io.Reader, contentType string, base *url.URL) (title, markdown string, err error)`; `func pageText(text string, start, max int) (page string, next int, more bool)`
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -446,12 +462,12 @@ func TestWebFetchArgs(t *testing.T) // url "file:///x"/"ftp://x"/2049 chars → 
 func TestWebFetchRefusals(t *testing.T) // filter refuses → "blocked_by_filter"; resolver → 10.0.0.1 → "address_not_public"; redirect to a blocklisted host → blocked_by_filter; 6 redirects → too_many_redirects; result text never contains the resolved IP
 func TestWebFetchContentTypes(t *testing.T) // text/plain, text/markdown, application/json passed through; application/pdf → unsupported_content_type
 func TestWebFetchPaging(t *testing.T) // 25000-char page, max_length 10000 → ends "\n\n[content truncated: call web_fetch again with start_index=10000 to continue]"; start_index 20000 → last 5000 chars, no trailer
-func TestWebFetchCapAndHeaders(t *testing.T) // body > fetch_max_bytes → truncated at cap (no error, marked); UA "op-ai-gateway-web-fetch/<version>"; no Cookie/Authorization; 20 s timeout set
+func TestWebFetchCapAndHeaders(t *testing.T) // body > fetch_max_bytes → truncated at cap by web_fetch's own `io.LimitReader` (no error, marked; safefetch `MaxBytes` stays 0); UA "op-ai-gateway-web-fetch/<version>"; no Cookie/Authorization; 20 s timeout set
 func TestWebFetchResultHead(t *testing.T) // text starts "URL: <final url>\nTitle: <title>\n\n"
 ```
 
 - [ ] **Step 2: Run and see them fail.** Run `go test ./internal/mcpgw/websearch/ -run 'Fetch|Markdown|Charset'`.
-- [ ] **Step 3: Implement.** Build `safefetch.NewClient(Options{Timeout: 20 * time.Second, MaxRedirects: 5, MaxBytes: fetch_max_bytes, UserAgent: "op-ai-gateway-web-fetch/" + version, CheckURL: filter, …})`. Decode the charset with `charset.NewReader(body, contentType)`. The main-content extraction prefers `<main>`/`<article>` and otherwise the body minus `nav, header, footer, aside, form, script, style, noscript`. Paging counts runes.
+- [ ] **Step 3: Implement.** Build `safefetch.NewClient(Options{Timeout: 20 * time.Second, MaxRedirects: 5, UserAgent: "op-ai-gateway-web-fetch/" + version, CheckURL: filter, …})`. Read the body with `io.LimitReader(body, fetch_max_bytes)` and mark truncation (spec §5.3: download capped, not refused). Apply `FetchOptions.Transform` when set (tests use loopback `httptest` servers through it) and `mcpconf.ExtraFilters(ctx)` together with the instance filter. Decode the charset with `charset.NewReader(body, contentType)`. The main-content extraction prefers `<main>`/`<article>` and otherwise the body minus `nav, header, footer, aside, form, script, style, noscript`. Paging counts runes.
 - [ ] **Step 4: Run the tests, archtest and gates.** Expected: PASS.
 - [ ] **Step 5: Write the docs.**
 - [ ] **Step 6: Commit.** Run `git commit -m "feat(mcp): web_fetch with a public-address guard and HTML to Markdown"`.
@@ -465,6 +481,7 @@ Spec: §6.1–§6.5, §2 anti-goals (image RBAC). ADR-167.
 - Modify: `BE/gateway/chat_runs_images.go` (delete `imagePartsFrom` L779, `imageMediaType` L813, `upstreamErrorCode` L344, `imagesResponse` and the part types L64–L91; callers use `imagewire`), and every other caller (`grep -rn "imagePartsFrom\|imageMediaType\|upstreamErrorCode\|imagesResponse" BE/gateway`)
 - Create: `BE/mcpgw/images/server.go`, `ids.go`, `multipart.go`, `sources.go`, `*_test.go`
 - Create: `BE/gateway/mcp_image_relay.go`, `BE/gateway/mcp_image_relay_test.go`
+- Modify: `BE/gateway/mcp_builtins.go` (registers `images.New(...)` with `ImageModels`, the relay, the store and the sealer)
 - Modify: `BE/gateway/session_extract.go` (L61–L80: `Source = "mcp"` when `X-OP-MCP-Source` is present and `X-OP-Internal-Auth` is present; checked before the `chat` rule), `BE/portal/service_chats_blobs.go` (exported `SealMcpBlob`/`OpenMcpBlob` next to `sealChatBlob` L395), `BE/archtest/arch_test.go`, `FE/api/usage.ts` (source filter value `mcp`), the activity filter options component, `FE/i18n.ts` (`activitySourceMcp`)
 - Docs: chapter §images, `docs/architecture/cross-cutting/telemetry-usage-observability.md` (`session_source = "mcp"`, session id `mcp:<slug>`), `docs/architecture/cross-cutting/compatibility-and-inference.md` (images via MCP), ADR-167 "Built-in image tools run as the caller's image request"
 
@@ -509,7 +526,7 @@ Spec: §4.4 (retention), §6.5 (expiry), §7 (switch).
 **Files:**
 - Modify: `BE/portal/service_system_settings.go` (DTO ~L1011, request ~L1222, read ~L1786, validate+write ~L1979, `defer s.invalidateMcpModule()` next to L1909), `BE/portal/service_system_settings_touches_test.go` (`nonReconcileFields` L29 += `"McpEnabled"`, `"McpCallRetentionDays"`), `BE/portal/service_system_settings_test.go`
 - Modify: `BE/cmd/gateway/prune.go`, `BE/cmd/gateway/main.go` (~L1316), `BE/cmd/gateway/prune_test.go`
-- Modify: `FE/api/system.ts`, `FE/components/SystemSettings.tsx` (MCP panel next to the workload panel L639), `FE/components/SystemSettings.test.tsx`, `FE/i18n.ts`
+- Modify: `FE/api/system.ts`, `FE/components/SystemSettings.tsx` (MCP panel next to the workload panel L639), `FE/components/SystemSettings.test.tsx`, `FE/i18n.ts`, `FE/components/shared/format.ts` (`errorLabelByCode` entry)
 - Docs: `docs/architecture/reference/config-env.md` (rows `mcp_enabled` default off, `mcp_call_retention_days` 90, range 1–3650, near L260), chapter §retention
 
 **Interfaces:**
@@ -587,13 +604,13 @@ Spec: §15.2. Migration **148**.
 
 **Files:**
 - Modify: `BE/store/migrate.go` (`{version: 148, name: "token_hosted_web_search", up: migration148Up}`), create `BE/store/migration148_token_hosted_web_search_test.go`, modify `schema_column_coverage_test.go`, `models.go`, `sqlite_token.go`, `auth/token_store.go`, `portal/service.go`, `portal/service_services.go`, `portal/memory_directory.go`, `gateway/portal_token_endpoints.go`
-- Modify: `FE/api/tokens.ts`, `FE/api/services.ts`, `FE/components/TokenList.tsx`, `FE/components/ServiceTokensSection.tsx`, `FE/i18n.ts`, and the related tests
+- Modify: `FE/api/tokens.ts`, `FE/api/services.ts`, `FE/components/TokenList.tsx`, `FE/components/ServiceTokensSection.tsx`, `FE/i18n.ts`, `FE/components/shared/format.ts` (label for `token.hosted_web_search_kind_invalid`), and the related tests
 - Docs: data-model (migration 148), security-auth-rbac §4, chapter §hosted web search (token setting)
 
 **Interfaces:**
 - Produces: `auth.Token.HostedWebSearchServerID string`; `TokenRecord.HostedWebSearchServerID`. DTOs gain `HostedWebSearchServerID string `json:"hosted_web_search_server_id"`` and `HostedWebSearchActive bool `json:"hosted_web_search_active"`` (false when set but lapsed). Requests gain `*string`. New sentinel `ErrTokenHostedWebSearchKindInvalid = errors.New("token.hosted_web_search_kind_invalid")`, which maps to 400. `portal.Service.McpGrantedServer(ctx, principal auth.Token, serverID string) (routing.McpServer, error)` returns the server when it is enabled and granted, and `ErrMcpServerNotFound` otherwise.
 
-- [ ] **Step 1: Write the failing tests.** `TestMigration148` (the column `hosted_web_search_server_id text not null default ''`, no FK, idempotent). `TestTokenHostedWebSearchValidation`: an ungranted id → `token.mcp_server_not_granted`; an images instance → `token.hosted_web_search_kind_invalid`; `""` clears. `TestTokenHostedWebSearchIndependentOfMcpAccess`: `mcp_access none` + setting → accepted. `TestHostedWebSearchActiveFlag`: the server is disabled after saving → DTO `hosted_web_search_active false`, and the id is kept. Frontend test: the token dialog shows "Web search for local models" with a picker of granted `builtin_web_search` servers, and a lapsed setting is marked.
+- [ ] **Step 1: Write the failing tests.** `TestMigration148` (the column `hosted_web_search_server_id text not null default ''`, no FK, idempotent). `TestTokenHostedWebSearchValidation`: an ungranted id → `token.mcp_server_not_granted`; an images instance → `token.hosted_web_search_kind_invalid`; `""` clears. `TestTokenHostedWebSearchIndependentOfMcpAccess`: `mcp_access none` + setting → accepted. `TestHostedWebSearchActiveFlag`: the server is disabled after saving → DTO `hosted_web_search_active false`, and the id is kept. Frontend test: the token dialog shows "Web search for local models" with a picker of granted `builtin_web_search` servers, and a lapsed setting is marked; `token.hosted_web_search_kind_invalid` resolves to its label.
 - [ ] **Step 2: Run and see them fail**, including the postgres leg.
 - [ ] **Step 3: Implement** end to end, following the `DecisionsEmulation` precedent (migration120Up, recon §3).
 - [ ] **Step 4: Run the Go gates incl. postgres, archtest, regeneration and the frontend gates.**
@@ -610,15 +627,15 @@ Spec: §15.1, §15.3, §15.4 (Codex), §15.5 (Codex). ADR-168.
 - Docs: chapter §hosted web search (loop, limits, what Codex sees), glossary (hosted web search), `compatibility-and-inference.md` (`web_search` emulation for non-OpenAI targets), ADR-168 "The gateway executes clients' hosted web search for non-vendor targets, switched per token" (the spec lists no ADR for 1b; added because it changes the compat contract)
 
 **Interfaces:**
-- Consumes: `mcpgw.Gateway`, `websearch.Server.Search` (Task 7), the `web_fetch` builtin (Task 8), `auth.Token.HostedWebSearchServerID` and `portal.McpGrantedServer` (Task 12).
+- Consumes: `mcpgw.Gateway.CallServerTool` (rate limit and call record apply, spec §15.3.2; hits come back in `Result.Structured`; `websearch.Server.Search` is not used here), `mcpconf.WithExtraFilters` (Task 3), the `web_fetch` builtin (Task 8), `auth.Token.HostedWebSearchServerID` and `portal.McpGrantedServer` (Task 12).
 - Produces (`package compat`): `type HostedWebSearch struct { Present bool; AllowedDomains, BlockedDomains []string; MaxUses int }`; `func ResponsesHostedWebSearch(raw []byte) HostedWebSearch` (`tools[].type == "web_search"` or `"web_search_preview"`; `filters.allowed_domains`)
-- Produces (`package mcpgw`): `func (g *Gateway) CallServerTool(ctx context.Context, p Principal, endpoint, serverID, tool string, args json.RawMessage) (Result, error)` (rate limit and call record as on `/mcp`; the grant is checked by the caller)
+- Produces (`package mcpgw`): `func (g *Gateway) CallServerTool(ctx context.Context, p Principal, endpoint, serverID, tool string, args json.RawMessage) (Result, error)` (rate limit and call record as on `/mcp`; the grant is checked by the caller; refused when the MCP module is off, D1)
 - Produces (`package gateway`):
-  - `type hostedSearch struct { server routing.McpServer; spec compat.HostedWebSearch; maxSearches int; used int; extra mcpconf.Filter; flavor string }`
-  - `func (s *Server) hostedSearchFor(ctx context.Context, token auth.Token, target routing.Target, flavor string, spec compat.HostedWebSearch) (*hostedSearch, bool)`. It is active only when all hold: the token setting is set, `McpGrantedServer` succeeds and the kind is `builtin_web_search`, `spec.Present`, and the target is not the native vendor (Responses: `switchTargetClassOf(t) != switchClassOpenAIVendor`; Messages: `!= switchClassAnthropicVendor`). A lapsed setting logs `hosted_web_search.inactive` (reason) and returns false.
+  - `type hostedSearch struct { server routing.McpServer; spec compat.HostedWebSearch; maxSearches int; used int; extra mcpconf.Filter /* client domain narrowing, put on the call context with mcpconf.WithExtraFilters */; flavor string }`
+  - `func (s *Server) hostedSearchFor(ctx context.Context, token auth.Token, target routing.Target, flavor string, spec compat.HostedWebSearch) (*hostedSearch, bool)`. It is active only when all hold: the MCP module is on (`mcp_enabled`, D1), the token setting is set, `McpGrantedServer` succeeds and the kind is `builtin_web_search`, `spec.Present`, and the target is not the native vendor (Responses: `switchTargetClassOf(t) != switchClassOpenAIVendor`; Messages: `!= switchClassAnthropicVendor`). A lapsed setting logs `hosted_web_search.inactive` (reason) and returns false.
   - `func (h *hostedSearch) injectTools(req *inference.Request)`: `web_search(query)` and, for Responses only, `open_page(url)`. A name already used by a client function tool is skipped, with the log `hosted_web_search.name_collision`.
-  - `func (h *hostedSearch) execute(ctx context.Context, s *Server, p mcpgw.Principal, call inference.ToolCall) (hostedOutcome, error)`; `type hostedOutcome struct { Query, URL string; Hits []websearch.Hit; Text string; IsError bool }`
-  - Consts: `hostedMaxSearches = 5`; tool names `hostedToolSearch = "web_search"`, `hostedToolOpenPage = "open_page"`
+  - `func (h *hostedSearch) execute(ctx context.Context, s *Server, p mcpgw.Principal, call inference.ToolCall) (hostedOutcome, error)`; `type hostedOutcome struct { Query, URL string; Hits []websearch.Hit; Text string; IsError bool }`. `execute` calls `CallServerTool` only (never `websearch.Server.Search`) and takes `Hits` from `Result.Structured`.
+  - Consts: `hostedMaxSearches = 5`; `hostedLimitReachedCode = "search_limit_reached"`; tool names `hostedToolSearch = "web_search"`, `hostedToolOpenPage = "open_page"`
 
 Loop algorithm (shared by the translate and native paths; the signatures do not determine it):
 
@@ -627,9 +644,13 @@ rounds: for {
   resp := upstream(req)                         // ordinary upstream call; usage += resp.Usage
   injected, client := split(resp.ToolCalls)     // by injected tool names
   if len(injected) == 0 { emit final; break }
-  for c in injected { emit progress(c); out := execute(c); used++; append call+result to req.Messages }
+  cap := min(5, spec.MaxUses>0 ? spec.MaxUses : 5)   // web_search and open_page both count (the cap bounds outbound fetches too)
+  for c in injected {
+    if used >= cap { append call + tool result "search_limit_reached" (not executed, no progress item); continue }
+    emit progress(c); out := execute(c); used++; append call+result to req.Messages
+  }
   if len(client) > 0 { emit resp with client calls only; break }   // client calls stay intact
-  if used >= min(5, spec.MaxUses>0 ? spec.MaxUses : 5) { remove injected tools from req }
+  if used >= cap { remove injected tools from req }   // withdrawn for the next round (spec §15.3.3)
 }
 record ONE usage row with the summed usage (and energy) for the client request
 ```
@@ -637,8 +658,11 @@ record ONE usage row with the summed usage (and energy) for the client request
 - [ ] **Step 1: Write the failing tests**
 
 ```go
-func TestHostedSearchActivation(t *testing.T) // setting off → inactive and body/tools exactly as before (golden compare with today's translate output); OpenAI vendor target → inactive; local target + granted instance → active; lapsed grant → inactive + log "hosted_web_search.inactive"
+func TestHostedSearchActivation(t *testing.T) // setting off → inactive and body/tools exactly as before (golden compare with today's translate output); OpenAI vendor target → inactive; local target + granted instance → active; lapsed grant → inactive + log "hosted_web_search.inactive"; module off → inactive
 func TestHostedSearchRoundLimit(t *testing.T) // stub model always calls web_search → exactly 5 executions, 6th round has no injected tools; MaxUses 2 → 2
+func TestHostedSearchOverBudgetCallsNotExecuted(t *testing.T) // one round with 7 web_search calls → 5 executed, calls 6 and 7 get tool result search_limit_reached and no search runs; transcript stays valid (every call has a result); injected tools withdrawn next round
+func TestHostedSearchOpenPageCountsTowardCap(t *testing.T) // 3 web_search + 3 open_page in one round → 5 executed, the 6th gets search_limit_reached
+func TestHostedSearchInactiveWhenMcpModuleOff(t *testing.T) // D1: token setting set and granted instance, mcp_enabled off → hostedSearchFor inactive (request untouched, golden); switching it on activates; an in-flight CallServerTool after switch-off is refused
 func TestHostedSearchClientCallMixing(t *testing.T) // round with web_search + client "shell" → search executed first, response to client contains only the shell call, no injected call leaks
 func TestHostedSearchNarrowsWithClientDomains(t *testing.T) // instance blocklist [] + client filters.allowed_domains [a.com] → hits outside a.com dropped; client list cannot re-allow an instance-blocked domain
 func TestHostedSearchUsageSummed(t *testing.T) // 3 rounds with usage 10/20/30 input → one usage row input_tokens 60; call records endpoint "hosted_responses"
@@ -665,14 +689,14 @@ func TestHostedSearchBadArgumentsAndDisconnect(t *testing.T) // Review Focus 4: 
 Spec: §15.1, §15.3, §15.4 (Claude Code), §15.5 (Claude Code).
 
 **Files:**
-- Modify: `BE/compat/hosted_search.go` (+ test), `BE/compat/anthropic.go` (L164: a `web_search_20250305` tool is no longer forwarded as a schema-less function; it is skipped when inactive and replaced when active)
+- Modify: `BE/compat/hosted_search.go` (+ test), `BE/compat/anthropic.go` (L164: a `web_search_20250305` tool is no longer forwarded as a schema-less function; `compat` always drops it and reports it through `AnthropicHostedWebSearch`; the gateway's `injectTools` adds the `web_search` function when active)
 - Create: `BE/gateway/hosted_search_messages.go`, `BE/gateway/hosted_search_messages_test.go`, `BE/gateway/hosted_search_seal.go` (+ test)
 - Modify: `BE/gateway/inference_handlers.go` (`handleAnthropicMessages` L161), `BE/gateway/inference_complete.go` (`completeStreamAnthropic` L553)
 - Docs: chapter §hosted web search (Claude Code blocks, sealing), security chapter (sealed `encrypted_content` bound to the principal)
 
 **Interfaces:**
 - Produces (`package compat`): `func AnthropicHostedWebSearch(raw []byte) HostedWebSearch` (`tools[].type == "web_search_20250305"`; `allowed_domains`, `blocked_domains`, `max_uses`); `type ReplayedSearch struct { ToolUseID, Query string; Sealed []string }`; `func AnthropicReplayedSearches(raw []byte) []ReplayedSearch`
-- Produces (`package gateway`): `func (s *Server) sealSearchResults(p mcpgw.Principal, hits []websearch.Hit) (string, error)` and `func (s *Server) openSearchResults(p mcpgw.Principal, sealed string) ([]websearch.Hit, bool)`. The format is base64 of `SealMcpBlob(json{principal, hits})`; a wrong principal or a bad seal returns `(nil, false)`.
+- Produces (`package gateway`): `func (s *Server) sealSearchResult(p mcpgw.Principal, hit websearch.Hit) (string, error)` and `func (s *Server) openSearchResult(p mcpgw.Principal, encrypted string) (websearch.Hit, bool)`. Sealing is per result: each `web_search_result` entry carries its own `encrypted_content` (spec §15.4) and `ReplayedSearch.Sealed []string` holds one string per result. `encrypted_content` = base64url of `{"v": keyVersion, "s": base64(sealed)}` where `keyVersion, sealed = SealMcpBlob(json{principal, hit})`; `OpenMcpBlob(v, s)` reads it back. A wrong principal, a bad seal or a malformed envelope returns `(Hit{}, false)`.
 
 Behaviour change, stated: with the setting off, a `web_search_20250305` tool is **dropped** (no longer forwarded as a schema-less function). This fixes the broken state described in spec §15.1. Spec §15.6 "behave exactly as before" therefore holds for Codex. For Claude Code, the only difference is that the broken forward is removed; the ADR-168 consequence notes this.
 
@@ -685,7 +709,8 @@ func TestMessagesStreamServerToolBlocks(t *testing.T) {
 	// final message_delta usage.server_tool_use.web_search_requests == number of searches
 	// only web_search injected (no open_page); block indexes strictly increasing across rounds
 }
-func TestSealedResultsBoundToPrincipal(t *testing.T) // seal as user A, open as A → hits; open as B → (nil,false); tampered → (nil,false)
+func TestSealedResultsBoundToPrincipal(t *testing.T) // seal one hit as user A, open as A → the hit; open as B → (Hit{},false); tampered or key version stripped → (Hit{},false); the encoded form decodes to {v,s}
+func TestAnthropicCompatAlwaysDropsHostedTool(t *testing.T) // compat output never contains a web_search_20250305 function, active or not; with the gateway active the upstream request carries exactly one injected web_search function (from injectTools)
 func TestMessagesReplayUnsealsEarlierSearches(t *testing.T) // history with server_tool_use + web_search_tool_result → local model sees assistant tool call web_search{query} + tool result text (FormatHits); foreign principal → empty result text
 func TestAnthropicMaxUsesLowersNeverRaises(t *testing.T) // max_uses 2 → 2; max_uses 9 → 5
 func TestAnthropicHostedToolDroppedWhenInactive(t *testing.T) // setting off → upstream request has no "web_search" function tool
@@ -707,7 +732,7 @@ Spec: §15.3 applies to every non-vendor target. The spec names only the compat 
 
 **Interfaces:**
 - Consumes: `hostedSearch` (Task 13), the emitters of Tasks 13 and 14, `parsePassthroughUsage`/`mergePassthroughUsage` (`native_passthrough.go` L2104/L2125).
-- Produces: `func (s *Server) relayHostedNative(w http.ResponseWriter, r *http.Request, pr passthroughRequest, target routing.Target, h *hostedSearch)`; `func rewriteHostedTools(raw []byte, flavor string, h *hostedSearch) ([]byte, error)`, which replaces the hosted tool in the raw `tools` array with function tools, keeps every other field byte-for-byte, and removes them when the cap is reached; `func appendHostedTurn(raw []byte, flavor string, calls []inference.ToolCall, outs []hostedOutcome) ([]byte, error)`. For Responses it appends `function_call` + `function_call_output` items to `input`. For Messages it appends an assistant `tool_use` message and a user `tool_result` message.
+- Produces: `func (s *Server) relayHostedNative(w http.ResponseWriter, r *http.Request, pr passthroughRequest, target routing.Target, h *hostedSearch) bool`, with the same meaning as `relayPassthroughTarget` (true = handled, false = fail over to the next target when the first round fails); `func rewriteHostedTools(raw []byte, flavor string, h *hostedSearch) ([]byte, error)`, which replaces the hosted tool in the raw `tools` array with function tools, keeps every other field byte-for-byte, and removes them when the cap is reached; `func appendHostedTurn(raw []byte, flavor string, calls []inference.ToolCall, outs []hostedOutcome) ([]byte, error)`. For Responses it appends `function_call` + `function_call_output` items to `input`. For Messages it appends an assistant `tool_use` message and a user `tool_result` message.
 
 Each round is sent upstream streaming. Text and reasoning deltas are forwarded live. Injected `function_call` items / `tool_use` blocks are held back. The upstream's terminal event (`response.completed` / `message_stop`) is held until the round's decision. Output indexes are renumbered across rounds. The client sees exactly one created and one completed event.
 
@@ -764,15 +789,15 @@ func TestFeatureRegistryHasWorkloadMCP(t *testing.T) // existing guard test pass
 Spec: §16.3. ADR-170.
 
 **Files:**
-- Modify: `AG/wlrt/docker/client.go` (`CreateConfig` L115 gains `OpenStdin`, `AttachStdin`, `AttachStdout`, `AttachStderr`, `StdinOnce`, `Tty`; new `Attach`, `Restart`), `AG/wlrt/router.go`, `AG/wlrt/lifecycle.go` (stdio containers get no published port)
+- Modify: `AG/wlrt/docker/client.go` (`Logs` follower gets a stdout switch; `CreateConfig` L115 gains `OpenStdin`, `AttachStdin`, `AttachStdout`, `AttachStderr`, `StdinOnce`, `Tty`; new `Attach`, `Restart`), `AG/wlrt/router.go`, `AG/wlrt/lifecycle.go` (stdio containers get no published port)
 - Create: `AG/wlrt/stdio_relay.go`, `AG/wlrt/stdio_relay_test.go`, `AG/wlrt/docker/attach_test.go`
 - Docs: `workload-containers.md` (stdio relay), ADR-170 "The agent bridges stdio MCP servers as a raw message relay, one relay per instance"
 
 **Interfaces:**
-- Produces: `type AttachedStream struct { Stdin io.WriteCloser; Stdout io.Reader; Close func() error }`; `func (c *Client) Attach(ctx context.Context, id string) (*AttachedStream, error)` (hijacked `POST /containers/{id}/attach?stream=1&stdin=1&stdout=1&stderr=1`; 8-byte frame demux: type 1 → `Stdout`, type 2 → log hub); `func (c *Client) Restart(ctx context.Context, id string, grace time.Duration) error`
+- Produces: `type AttachedStream struct { Stdin io.WriteCloser; Stdout io.Reader; Close func() error }`; `func (c *Client) Attach(ctx context.Context, id string) (*AttachedStream, error)` (hijacked `POST /containers/{id}/attach?stream=1&stdin=1&stdout=1&stderr=0`, spec §16.3: stdout only; the frame demux reuses `docker.Demux` (`client.go:713`) instead of a second 8-byte parser). For stdio containers the log follower requests `stdout=0`, so the JSON-RPC stream (tool arguments, results, per-user credentials) never reaches the log hub (spec §4.4); stderr still goes to the log hub as today.; `func (c *Client) Restart(ctx context.Context, id string, grace time.Duration) error`
 - Router: `GET /c/<id>[/u/<key>]/stdio` with `Connection: Upgrade`, `Upgrade: op-mcp-stdio` → `101 Switching Protocols`, then newline-delimited bytes both ways. Without the upgrade it answers `400 router.upgrade_required`. An HTTP path on a stdio container answers `400 router.stdio_only`.
 
-- [ ] **Step 1: Write the failing tests.** `TestAttachDemux` (frames type 1 and 2 split correctly across chunk boundaries). `TestStdioRelayRoundTrip` (a fake attach echoes a JSON-RPC line). `TestNewRelayClosesOldAndRestarts` (a second relay → the first conn is closed and `Restart` is called once before the bridge). `TestStdioRelayNeedsUpgrade`. `TestStdioExitEndsInstance` (the process exits → the instance is removed and the next request starts a new one). `TestStdioCreateConfig` (`OpenStdin`, `AttachStdin`, `AttachStdout` true, `StdinOnce` false, no `PortBindings`).
+- [ ] **Step 1: Write the failing tests.** `TestAttachDemux` (uses `docker.Demux`; stdout frames split across chunk boundaries arrive on `Stdout`; the attach request has `stdout=1` and `stderr=0`). `TestStdioLogFollowerSkipsStdout` (the follower of a stdio container requests `stdout=0`, so stdout bytes never reach the log hub; a generic container still follows both). `TestStdioRelayRoundTrip` (a fake attach echoes a JSON-RPC line). `TestNewRelayClosesOldAndRestarts` (a second relay → the first conn is closed and `Restart` is called once before the bridge). `TestStdioRelayNeedsUpgrade`. `TestStdioExitEndsInstance` (the process exits → the instance is removed and the next request starts a new one). `TestStdioCreateConfig` (`OpenStdin`, `AttachStdin`, `AttachStdout` true, `StdinOnce` false, `Tty` false (the demux depends on it), no `PortBindings`).
 - [ ] **Step 2: Run and see them fail.**
 - [ ] **Step 3: Implement.** The relay holds `rt.Open(id)` for its lifetime, as upgrade requests already do (L154).
 - [ ] **Step 4: Run the agent gates**, including the linux-tagged tests in the container.
@@ -786,6 +811,7 @@ Spec: §16.1, §16.2 (document), §16.6. Migration **149**.
 - Modify: `BE/store/migrate.go` (`{version: 149, name: "mcp_container_servers", up: migration149Up}`), create `BE/store/migration149_mcp_container_servers_test.go`, modify `schema_column_coverage_test.go`, `routing/workload_containers.go` (`WorkloadContainer.WorkloadType` L32), `store/sqlite_workload_containers.go`, `routing/memory_store_workload_containers.go`, `routing/mcp_servers.go` (+ credentials store methods), `store/sqlite_mcp_servers.go`, `routing/memory_store_mcp_servers.go`
 - Modify: `BE/mcpconf/settings.go` (`ContainerSettings`), `BE/portal/service_mcp_servers.go` (container kind), `BE/portal/service_workload_containers.go` (DTO/request `workload_type`), `BE/portal/service_workload_container_access.go` (L24/L60: refuse `mcp`), `BE/portal/service_workload_document.go` (`AgentWorkloadContainerDTO` L37 + `agentWorkloadContainer` L334 + `workloadSpecHash` L316)
 - Create: `BE/portal/service_mcp_credentials.go` (+ test), `BE/gateway/portal_mcp_connection_endpoints.go` (+ test)
+- Modify: `BE/gateway/error_map.go` (rows for every new sentinel below)
 - Docs: data-model (migration 149, `mcp_user_credentials`), `workload-containers.md` (`workload_type`), chapter §container servers, api-surface, openapi
 
 **Interfaces:**
@@ -793,21 +819,24 @@ Spec: §16.1, §16.2 (document), §16.6. Migration **149**.
   - `routing.WorkloadContainer.WorkloadType string` (`"generic"`|`"mcp"`)
   - `routing.McpUserCredentials{UserID, ServerID string; Values json.RawMessage /* every value enc: */; Version int; UpdatedAt time.Time}`; store methods `McpUserCredentials(ctx, userID, serverID string) (McpUserCredentials, error)`, `PutMcpUserCredentials(ctx, c McpUserCredentials) (McpUserCredentials, error)` (version incremented), `DeleteMcpUserCredentials(ctx, userID, serverID string) error`
   - `mcpconf.ContainerSettings{Transport, McpPath, Identity string; UserCredentials []CredentialField; MaxInstances, CallsPerMinute int; Approval string}`; `CredentialField{Name, Label, Env string; Required bool}`. Defaults: `mcp_path` `/mcp`, `max_instances` 20 (1..200), `approval` `required`, at most 10 fields. `env` matches `^[A-Z][A-Z0-9_]{0,63}$`, does not collide with the definition env, and is not `OP_*`.
-  - Portal sentinels: `ErrContainerMcpNotLinkable` (`container.mcp_not_linkable`, 400), `ErrMcpAgentUnsupported` (`mcp.agent_unsupported`, 400), `ErrMcpContainerNotMcp` (`mcp.container_not_mcp`, 400), `ErrMcpIdentityTransportInvalid` (`mcp.identity_transport_invalid`, 400), `ErrMcpPerUserNotPinnable` (`mcp.per_user_not_pinnable`, 400), `ErrMcpCredentialsInvalid` (`mcp.credentials_invalid`, 400)
+  - Portal sentinels: `ErrContainerMcpNotLinkable` (`container.mcp_not_linkable`, 400), `ErrMcpAgentUnsupported` (`mcp.agent_unsupported`, 400), `ErrMcpContainerNotMcp` (`mcp.container_not_mcp`, 400), `ErrMcpIdentityTransportInvalid` (`mcp.identity_transport_invalid`, 400), `ErrMcpPerUserNotPinnable` (`mcp.per_user_not_pinnable`, 400), `ErrMcpCredentialsInvalid` (`mcp.credentials_invalid`, 400), `ErrMcpContainerInUse` (`mcp.container_in_use`, 400: one container definition is one MCP server)
+  - `McpServerRequest` gains `ContainerID *string `json:"container_id"``; `McpServerDTO` gains `ContainerID string `json:"container_id,omitempty"``. It is set on create and immutable afterwards, like the slug (`ErrMcpContainerImmutable`, `mcp.container_immutable`, 400).
   - `AgentWorkloadContainerDTO` gains `WorkloadType`, `Transport`, `PerUser`, `MaxInstances` (JSON as in Task 16)
-  - `type McpConnectionDTO struct { ServerID, Slug, Name string; Fields []McpCredentialFieldDTO }`; `McpCredentialFieldDTO{Name, Label string; Required, Set bool}`; `MyMcpConnections(ctx, p auth.Token) ([]McpConnectionDTO, error)`; `SetMyMcpCredentials(ctx, p auth.Token, serverID string, values map[string]*string) (McpConnectionDTO, error)` (nil keeps, `""` clears, a value seals)
+  - `type McpConnectionDTO struct { ServerID string `json:"server_id"`; Slug, Name string; Fields []McpCredentialFieldDTO `json:"fields"` }` (snake_case tags throughout); `McpCredentialFieldDTO{Name, Label string; Required, Set bool}`; `MyMcpConnections(ctx, p auth.Token) ([]McpConnectionDTO, error)`; `SetMyMcpCredentials(ctx, p auth.Token, serverID string, values map[string]*string) (McpConnectionDTO, error)` (nil keeps, `""` clears, a value seals)
   - Instance environment for Task 20: `McpInstanceEnv(ctx, user auth.Token, srv routing.McpServer) (env map[string]string, credVersion int, identityHash string, err error)`. It returns `OP_USER_ID`, `OP_USER_EMAIL`, `OP_USER_NAME`, `OP_USER_GROUPS` (comma-separated names) plus the opened credentials. A missing required field gives `ErrMcpCredentialsMissing` (`credentials_missing`). `identityHash = hex(sha256(email + "\n" + name + "\n" + strings.Join(sortedGroups, ",")))`.
   - HTTP: `GET /api/portal/me/mcp-connections`, `PUT /api/portal/me/mcp-connections/{server_id}` `{values: {name: string|null}}`
 
 - [ ] **Step 1: Write the failing tests.**
-  - `TestMigration149`: `workload_containers.workload_type text not null default 'generic'` and existing rows read `generic`; `mcp_servers.container_id` nullable, references `workload_containers(id)` on delete cascade; `mcp_user_credentials(user_id fk users cascade, server_id fk mcp_servers cascade, credential_values text, version integer, updated_at, primary key(user_id, server_id))`. The column is named `credential_values` because `values` is an SQL keyword (spec §16.6 says `values`).
-  - `TestContainerMcpServerCreateRules`: the workload right on the container's server is needed, admin alone is not enough; an agent without `workload_mcp` → `mcp.agent_unsupported`; a generic container → `mcp.container_not_mcp`; `jwt` + `stdio` → `identity_transport_invalid`; `per_user` + pinned → `per_user_not_pinnable`; a duplicate env → `credentials_invalid`; workload module off → `workload.module_disabled`.
+  - `TestMigration149`: `workload_containers.workload_type text not null default 'generic'` and existing rows read `generic`; `mcp_servers.container_id` nullable with a unique index (nullable unique: one container, at most one MCP server), references `workload_containers(id)` on delete cascade; `mcp_user_credentials(user_id fk users cascade, server_id fk mcp_servers cascade, credential_values text, version integer, updated_at, primary key(user_id, server_id))`. The column is named `credential_values` because `values` is an SQL keyword (spec §16.6 says `values`).
+  - `TestContainerMcpServerCreateRules`: the workload right on the container's server is needed, admin alone is not enough; an agent without `workload_mcp` → `mcp.agent_unsupported`; a generic container → `mcp.container_not_mcp`; `jwt` + `stdio` → `identity_transport_invalid`; `per_user` + pinned → `per_user_not_pinnable`; a duplicate env → `credentials_invalid`; workload module off → `workload.module_disabled`; a container already behind another MCP server → `mcp.container_in_use`.
   - `TestMcpContainerNotLinkable` (both RG link sides → `container.mcp_not_linkable`).
+  - `TestMcpContainerIDImmutable` (PATCH with another `container_id` → `mcp.container_immutable`; DTO carries `container_id`).
+  - `TestMcpServerListVisibility` (admin sees built-ins and container servers; a non-admin holding the workload right on a container's server sees only that container server in `ListMcpServers`/`GetMcpServer`; a user without the right sees none).
   - `TestDocumentCarriesMcpFields` (spec hash changes when `transport` changes).
   - `TestMyMcpConnections` (lists only granted `per_user` servers with fields; values write-only; `version` increments on change).
   - `TestMcpInstanceEnv` (the exact variable names; a missing required → `ErrMcpCredentialsMissing`).
 - [ ] **Step 2: Run and see them fail**, including postgres.
-- [ ] **Step 3: Implement.** Container-kind management authorises with `authorizeWorkloadServer(container.ServerID)`; built-ins keep the admin scope.
+- [ ] **Step 3: Implement.** Container-kind management authorises with `authorizeWorkloadServer(container.ServerID)`; built-ins keep the admin scope. `ListMcpServers`/`GetMcpServer` return built-ins to admins and container servers to holders of the workload right on the container's server (spec §3.2). Register every new sentinel in `gateway/error_map.go`.
 - [ ] **Step 4: Run the gates incl. postgres, regeneration and archtest.**
 - [ ] **Step 5: Write the docs and commit.** Run `git commit -m "feat(mcp): container-backed MCP servers and per-user credentials"`.
 
@@ -820,7 +849,7 @@ Spec: §16.4. Migration **150**. ADR-171.
 - Modify: `BE/mcpconf/settings.go` (`PublicBaseURL`)
 - Modify: `BE/store/migrate.go` (`{version: 150, name: "mcp_signing_keys", up: migration150Up}`), create `BE/store/migration150_mcp_signing_keys_test.go`, plus store methods in `routing/mcp_servers.go`, `store/sqlite_mcp_servers.go` and memory
 - Create: `BE/portal/service_mcp_signing_keys.go` (+ test), `BE/gateway/mcp_jwt.go` (+ test; minter + cache + JWKS route + admin routes)
-- Modify: `BE/portal/service_mcp_servers.go` (jwt create → `mcp.public_url_required`), `BE/portal/service_workload_document.go` (`OP_GATEWAY_*` env for `jwt` containers), `BE/cmd/gateway/prune.go` (daily rotation check), `gateway/deploy/nginx/locations.conf` + configmap + test (`location = /.well-known/jwks.json`), `BE/archtest/arch_test.go`
+- Modify: `BE/portal/service_mcp_servers.go` (jwt create → `mcp.public_url_required`), `BE/portal/service_workload_document.go` (`OP_GATEWAY_*` env for `jwt` containers), `BE/cmd/gateway/prune.go` (daily rotation check), `gateway/deploy/nginx/locations.conf` + configmap + test (`location = /.well-known/jwks.json`), `BE/gateway/error_map.go` (`ErrMcpPublicURLRequired` → 409), `BE/archtest/arch_test.go`
 - Docs: chapter §JWT, `docs/architecture/cross-cutting/security-auth-rbac.md` §13 (sealed signing key), config-env (`OP_AI_GATEWAY_PUBLIC_URL` now required for jwt servers and OAuth), ADR-171 "ES256 per-server JWTs with a published JWKS and env-injected keys"
 
 **Interfaces:**
@@ -828,7 +857,7 @@ Spec: §16.4. Migration **150**. ADR-171.
 - Produces (`package mcpconf`): `func PublicBaseURL(raw string) (string, bool)` returns the origin of `raw`, and false when it is empty, unparsable or equals `http://localhost:8080` (the existing "not configured" default, `gateway/connect_binaries.go:34`).
 - Store: `routing.McpSigningKey{KID, PrivateKey /* enc: */, PublicJWK string; CreatedAt time.Time; RotatedAt *time.Time}`; `McpSigningKeys(ctx) ([]McpSigningKey, error)`, `InsertMcpSigningKey(ctx, k) error`, `MarkMcpSigningKeyRotated(ctx, kid string, at time.Time) error`, `DeleteMcpSigningKeysRotatedBefore(ctx, t time.Time) (int64, error)`
 - Produces (`package portal`): `CurrentMcpSigningKey(ctx) (mcpjwt.Key, error)` (creates one when none exists), `RotateMcpSigningKey(ctx, p auth.Token) error` (admin; triggers `workloadDocumentChanged` for every server hosting a `jwt` container), `McpJWKS(ctx) ([]byte, error)` (active key + keys rotated less than 7 days ago), `RotateMcpSigningKeyIfDue(ctx, now time.Time) error` (age ≥ 90 days), `SetMcpPublicURL(raw string)`, `ErrMcpPublicURLRequired = errors.New("mcp.public_url_required")` (409)
-- Produces (`package gateway`): `type mcpMinter struct` with the method below. Task 20 declares `mcpgw.TokenMinter` with exactly this signature and passes the minter in. `MintMcpJWT(ctx context.Context, p mcpgw.Principal, srv routing.McpServer) (string, error)`. It caches per `(p.Key(), srv.ID)` until 60 s before `exp`; `exp = iat + 300`. HTTP: `GET /.well-known/jwks.json` (public, unauthenticated, `Cache-Control: max-age=300`), `GET /api/portal/mcp-signing-keys`, `POST /api/portal/mcp-signing-keys/rotate` (admin)
+- Produces (`package gateway`): `type mcpMinter struct` with the method below. Task 20 declares `mcpgw.TokenMinter` with exactly this signature and passes the minter in. `MintMcpJWT(ctx context.Context, p mcpgw.Principal, srv routing.McpServer) (string, error)`. It caches per `(p.Key(), p.Token.ID, p.OAuthClientID, srv.ID)` (every input that changes a claim except `iat/exp/jti`, spec §16.4) until 60 s before `exp`; `exp = iat + 300`. HTTP: `GET /.well-known/jwks.json` (public, unauthenticated, `Cache-Control: max-age=300`), `GET /api/portal/mcp-signing-keys`, `POST /api/portal/mcp-signing-keys/rotate` (admin)
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -837,6 +866,7 @@ func TestSignVerifyRoundTrip(t *testing.T) // ES256 header alg/kid; Verify with 
 func TestPublicBaseURL(t *testing.T) // "" / "http://localhost:8080" / "http://localhost:8080/portal" → false; "https://gw.example/portal" → "https://gw.example"
 func TestMintClaims(t *testing.T) // iss = base; aud = base+"/mcp/<slug>"; sub = user id or "service:<id>"; email/name/groups only for users; project; token_id; client_id when OAuth; exp-iat == 300; jti unique
 func TestMintCacheUntil60sBeforeExpiry(t *testing.T) // same token at t+200 s; new token at t+241 s
+func TestMintCacheKeyedByTokenAndClient(t *testing.T) // two tokens of one user get different token_id claims; the same token via OAuth client X and client Y gets different client_id claims
 func TestJWKSOverlapSevenDays(t *testing.T) // after rotation both kids for 7 days, then old gone
 func TestRotationDueAt90Days(t *testing.T)
 func TestJwtCreateNeedsPublicURL(t *testing.T) // default public URL → 409 mcp.public_url_required
@@ -904,7 +934,7 @@ Spec: §16.5, §4.3 (capabilities).
 **Interfaces:**
 - Produces: `func PrefixResourceURI(slug, uri string) string` = `"mcp+gw://" + slug + "/" + url.PathEscape(uri)`; `func SplitResourceURI(u string) (slug, uri string, ok bool)`. Prompts are named `PrefixName(slug, prompt)`.
 
-- [ ] **Step 1: Write the failing tests.** `TestPromptsAggregated` (`/mcp` lists `slug_prompt` sorted; `prompts/get slug_prompt` reaches the server with the bare name; `/mcp/slug` is unprefixed). `TestResourcesURIRewrite` (`file:///a b` ↔ `mcp+gw://slug/file%3A%2F%2F%2Fa%20b`; `resources/read` maps back; single-server URIs unchanged; templates rewritten the same way). `TestCompletionRoutesByPrefixedRef`. `TestNoSubscribeCapability` (`resources.subscribe` false/absent). `TestCapabilitiesAdvertiseOnlyWhenPresent` (built-ins only → no prompts/resources capability; with a container server that has prompts → `prompts` present).
+- [ ] **Step 1: Write the failing tests.** `TestPromptsAggregated` (`/mcp` lists `slug_prompt` sorted; `prompts/get slug_prompt` reaches the server with the bare name; `/mcp/slug` is unprefixed). `TestResourcesURIRewrite` (`file:///a b` ↔ `mcp+gw://slug/file:%2F%2F%2Fa%20b` (`url.PathEscape` leaves `:` unescaped); `resources/read` maps back; single-server URIs unchanged; templates rewritten the same way). `TestCompletionRoutesByPrefixedRef`. `TestNoSubscribeCapability` (`resources.subscribe` false/absent). `TestCapabilitiesAdvertiseOnlyWhenPresent` (built-ins only → no prompts/resources capability; with a container server that has prompts → `prompts` present).
 - [ ] **Step 2: Run and see them fail.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run the tests and gates.**
@@ -921,6 +951,7 @@ Spec: §16.1, §16.4 (hint, rotate), §16.6.
 
 **Interfaces:**
 - Consumes: the HTTP API of Tasks 18 and 19.
+- TS `McpServer` (Task 11) gains `container_id?: string` (sent on create, read-only afterwards). The `mcpServers` view gate widens to `ctx.mcpEnabled && (ctx.isAdmin || ctx.hasWorkloadRight)` in `views.tsx` (add `hasWorkloadRight` to `ViewGateCtx` if absent), so workload-right holders reach their container servers; built-in forms stay admin-only.
 - Produces (TS): `type McpConnection = { server_id: string; slug: string; name: string; fields: { name: string; label: string; required: boolean; set: boolean }[] }`; `myMcpConnections()`, `setMyMcpCredentials(serverId: string, values: Record<string, string | null>)`, `mcpSigningKeys()`, `rotateMcpSigningKey()`
 
 - [ ] **Step 1: Write the failing tests.**
@@ -928,7 +959,9 @@ Spec: §16.1, §16.4 (hint, rotate), §16.6.
   - The per_user + pinned combination shows the mapped error.
   - The connections view never shows values, sends `null` for unchanged and `''` for clear, and shows required-missing state.
   - The rotate button calls the API after confirm.
-  - Error labels for `container.mcp_not_linkable`, `mcp.agent_unsupported`, `mcp.container_not_mcp`, `mcp.identity_transport_invalid`, `mcp.per_user_not_pinnable`, `mcp.credentials_invalid`, `mcp.public_url_required`.
+  - A non-admin with the workload right sees the `mcpServers` view with container servers only; a user with neither does not.
+  - The editor shows the container picker read-only after create and sends `container_id` only on create.
+  - Error labels for `container.mcp_not_linkable`, `mcp.agent_unsupported`, `mcp.container_not_mcp`, `mcp.identity_transport_invalid`, `mcp.per_user_not_pinnable`, `mcp.credentials_invalid`, `mcp.public_url_required`, `mcp.container_in_use`, `mcp.container_immutable`.
   - i18n parity.
 - [ ] **Step 2: Run and see them fail.**
 - [ ] **Step 3: Implement.**
@@ -967,7 +1000,7 @@ Spec: §17.2 (document format, storage and replay, tool results to the model).
 
 **Interfaces:**
 - Produces (`package portal`):
-  - `ChatAPIMessage` gains `ToolCalls []ChatAPIToolCall `json:"tool_calls,omitempty"`` and `ToolCallID string `json:"tool_call_id,omitempty"``; `type ChatAPIToolCall struct { ID string `json:"id"`; Type string `json:"type"` /* "function" */; Function struct{ Name, Arguments string } `json:"function"` }`
+  - `ChatAPIMessage` gains `ToolCalls []ChatAPIToolCall `json:"tool_calls,omitempty"`` and `ToolCallID string `json:"tool_call_id,omitempty"``; `type ChatAPIToolCall struct { ID string `json:"id"`; Type string `json:"type"` /* "function" */; Function ChatAPIToolFunction `json:"function"` }`; `type ChatAPIToolFunction struct { Name string `json:"name"`; Arguments string `json:"arguments"` }`
   - Stored shapes: `type StoredToolCall struct { ID string `json:"id"`; ServerSlug string `json:"server_slug"`; Tool string `json:"tool"`; Arguments json.RawMessage `json:"arguments"` }`; `type StoredToolResult struct { ToolCallID string `json:"tool_call_id"`; Content json.RawMessage `json:"content"`; Outcome string `json:"outcome"` }`
   - `AssistantTurn` gains `ToolCalls []StoredToolCall`, `ToolResults []StoredToolResult`, `PendingApproval []string`
   - Consts: `ToolResultLiveMaxChars = 100_000`, `ToolResultStoredMaxChars = 20_000`, `ToolResultCompactedChars = 2_000`, `ToolResultCompactAt = 0.8` (of `MaxChatContentBytes`); the cut marker is `"\n[truncated: %d characters omitted]"`
@@ -979,7 +1012,7 @@ Spec: §17.2 (document format, storage and replay, tool results to the model).
 
 ```go
 func TestWriteAssistantWritesToolMessages(t *testing.T) // doc after write: assistant{tool_calls:[…], pending_approval:[…]} followed by one {role:"tool",tool_call_id,content,outcome} per result, order preserved
-func TestBuildAPIHistoryReplaysToolCalls(t *testing.T) // assistant → tool_calls with function.name "<server_slug>_<tool>", arguments as JSON string; tool → role "tool" + tool_call_id
+func TestBuildAPIHistoryReplaysToolCalls(t *testing.T) // assistant → tool_calls with function.name "<server_slug>_<tool>", arguments as JSON string; tool → role "tool" + tool_call_id; the marshalled JSON has the keys `name` and `arguments` (not `Name`/`Arguments`)
 func TestStoredResultCut(t *testing.T) // 30 000-char text stored as 20 000 + marker "[truncated: 10000 characters omitted]"
 func TestCompactionKeepsAnswer(t *testing.T) // doc near 80 % of MaxChatContentBytes → oldest results cut to 2 000 first; write never fails with portal.chat_too_large because of tool results
 func TestToolImagesStoredAsBlobs(t *testing.T) // image content in a result → chat blob ref, not inline base64
@@ -1001,7 +1034,7 @@ Spec: §17.1, §17.2 (loop, limits), §17.3, §17.4 (run events). Migration **15
 - Modify: `BE/store/migrate.go` (`{version: 151, name: "chat_pending_approval", up: migration151Up}`), create `BE/store/migration151_chat_pending_approval_test.go`, modify `store/sqlite_chats.go` and `memory_chats.go`, `schema_column_coverage_test.go`
 - Modify: `BE/portal/service_chats.go` (`ChatRunSettings` L386: `McpServerIDs []string `json:"mcp_server_ids,omitempty"``, `ToolsAlwaysAllow bool `json:"tools_always_allow,omitempty"``; `ChatSummaryDTO.PendingApproval bool `json:"pending_approval"``; `PrepareChatRun` denies pending calls on a new user message)
 - Create: `BE/gateway/chat_runs_tools.go`, `BE/gateway/chat_runs_tools_test.go`, `BE/gateway/chat_approval_endpoints.go` (+ test)
-- Modify: `BE/gateway/chat_runs.go` (`PrepareRunResult` L841 gains `Tools []mcpgw.NamedTool`; `executeRun` L910 dispatches to `executeToolRun` when tools are present; `parseChatSSELine` L62 accumulates `delta.tool_calls`; the run status `awaiting_approval` persists as message status `awaiting_approval`, next to L1357), `BE/gateway/chat_run_endpoints.go`, `BE/gateway/portal_chat_endpoints.go` (route `POST /api/portal/chats/{id}/approvals`)
+- Modify: `BE/gateway/chat_runs.go` (`PrepareRunResult` L841 gains `Tools []mcpgw.NamedTool`; `executeRun` L910 dispatches to `executeToolRun` when tools are present; `parseChatSSELine` L62 accumulates `delta.tool_calls`; the run status `awaiting_approval` persists as message status `awaiting_approval`, next to L1357), `BE/gateway/chat_run_endpoints.go`, `BE/gateway/portal_chat_endpoints.go` (routes `POST /api/portal/chats/{id}/approvals` and `GET /api/portal/chats/{id}/mcp-servers`), `BE/gateway/error_map.go` (`chat.no_pending_approval` → 409)
 - Docs: chapter §chat tool calling (loop, limits, approval), api-surface, openapi, ADR-172 "Chat tool approval is set per server with a per-chat override; waiting is not a run"
 
 **Interfaces:**
@@ -1013,6 +1046,8 @@ Spec: §17.1, §17.2 (loop, limits), §17.3, §17.4 (run events). Migration **15
   - `func needsApproval(t mcpgw.NamedTool, alwaysAllow bool) bool` (`t.Approval == "required" && !alwaysAllow`)
   - Run events on the existing run stream: `{"type":"tool_call","call":{id,server_slug,tool,arguments}}` and `{"type":"tool_result","call_id","outcome","content"}` (content cut to 2 000 characters for the event)
   - HTTP: `POST /api/portal/chats/{id}/approvals` body `{decisions:[{call_id, allow}], always_allow_chat?: bool}` → `201 {run_id}`. Errors: `409 chat.no_pending_approval`, `409 portal.chat_run_active`, `429` per-user cap (existing rows).
+  - `GET /api/portal/chats/{id}/mcp-servers` → `[]McpServerRefDTO` via `portal.ChatMcpServers(ctx, owner, chatID)`: the run-as token's effective set (`McpEffectiveServers(runAs, false)`) when the chat has a run-as token, otherwise the owner's full grant (spec §17.1). The chat picker uses it.
+  - Selection rule: an empty or absent `McpServerIDs` means no tools (spec §17.1 default). `executeToolRun` returns to a plain run without calling `ListTools`; a non-empty selection is passed as an explicit id list, never nil.
   - Sentinel `portal.ErrChatNoPendingApproval = errors.New("chat.no_pending_approval")`. Tool error text for a denied call: `denied_by_user`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1021,6 +1056,8 @@ Spec: §17.1, §17.2 (loop, limits), §17.3, §17.4 (run events). Migration **15
 func TestChatToolLoopRunsInProcess(t *testing.T) // stub model asks ws_web_search then answers; mcpgw called in-process (no HTTP); call record endpoint "chat"; each round checkpointed to the doc; one usage row per round
 func TestChatToolLimits(t *testing.T) // model always calls tools → stops after 20 rounds or 50 calls, final round without tools
 func TestChatEffectiveSet(t *testing.T) // mcp_server_ids [a,b], user granted only a → only a's tools sent; run-as token with mcp_access none → no tools
+func TestChatEmptySelectionMeansNoTools(t *testing.T) // settings without mcp_server_ids (nil after JSON round-trip) → plain run, no tools in the upstream request, ListTools not called with nil; explicit [a] → only a
+func TestChatMcpServersFollowsRunAsToken(t *testing.T) // chat with run-as token (mcp_access selected [ws]) → [ws]; run-as mcp_access none → []; no run-as token → full grant
 func TestChatApprovalEndsRun(t *testing.T) // round with auto call + required call: auto executed, doc has pending_approval [required id], run status awaiting_approval, run slot released (per-user count back), chats.pending_approval = 1
 func TestChatApprovalContinuation(t *testing.T) // POST approvals allow → continuation run executes call, loop continues; deny → tool result denied_by_user; always_allow_chat true → settings.tools_always_allow persisted
 func TestNewMessageDeniesPending(t *testing.T) // new user turn → pending ids stored as denied_by_user before the new turn
@@ -1038,14 +1075,14 @@ func TestMigration151(t *testing.T) // chats.pending_approval integer not null d
 Spec: §17.1 (picker, default), §17.3 (badge, notification), §17.4.
 
 **Files:**
-- Modify: `FE/components/Chat.tsx` (toolbar picker, always-allow toggle), `FE/components/ChatMessage.tsx` (collapsible tool blocks, images inline, approval controls), `FE/components/chat/ChatSidebar.tsx` (badge from `pending_approval`), `FE/components/chat/useChatRuns.ts` (tool events; the `awaiting_approval` end), `FE/api/chat.ts` (`ChatRunStatus` += `'awaiting_approval'`, `postApprovals`), `FE/components/chat/chatDoc.ts` (settings `mcp_server_ids`, `tools_always_allow`), `FE/i18n.ts`, `format.ts`, and the related tests
+- Modify: `FE/components/Chat.tsx` (toolbar picker, always-allow toggle), `FE/components/ChatMessage.tsx` (collapsible tool blocks, images inline, approval controls), `FE/components/chat/ChatSidebar.tsx` (badge from `pending_approval`), `FE/components/chat/useChatRuns.ts` (tool events; the `awaiting_approval` end), `FE/api/chat.ts` (`ChatRunStatus` += `'awaiting_approval'`, `postApprovals`, `chatMcpServers(chatId)`), `FE/components/chat/chatDoc.ts` (settings `mcp_server_ids`, `tools_always_allow`), `FE/i18n.ts`, `format.ts`, and the related tests
 - New chats seed `mcp_server_ids` from the UI preference `mcp_default_server_ids` (existing `SetUserPreference` API). A "set as default" action in the picker writes it.
 
 **Interfaces:**
-- Consumes: `myMcpServers()` (Task 11), run events and approvals (Task 25), `ModelDTO.tools` (Task 23).
+- Consumes: `myMcpServers()` (Task 11; for a chat not yet saved), `chatMcpServers(chatId)` (Task 25), run events and approvals (Task 25), `ModelDTO.tools` (Task 23).
 
 - [ ] **Step 1: Write the failing tests.**
-  - The picker lists granted servers, is disabled with the hint for a `tools: false` model, and silently drops ungranted ids.
+  - The picker lists the servers returned by `chatMcpServers(chatId)` (the run-as token's effective set when one is set, else the full grant), is disabled with the hint for a `tools: false` model, and silently drops ungranted ids.
   - Tool blocks render server, tool and arguments, and the result is collapsed by default.
   - `awaiting_approval` shows Allow/Deny per call plus "always allow in this chat", and posts the decisions.
   - The sidebar badge shows for `pending_approval: true`.
@@ -1069,12 +1106,12 @@ Spec: §18.1, §18.2, §18.5 (tables). Migration **152**.
 **Files:**
 - Modify: `BE/store/migrate.go` (`{version: 152, name: "mcp_oauth", up: migration152Up}`), create `BE/store/migration152_mcp_oauth_test.go`, `BE/routing/oauth.go` (types + `OAuthStore`, embedded in `Store`), `BE/store/sqlite_oauth.go`, `BE/routing/memory_store_oauth.go`, `schema_column_coverage_test.go`
 - Create: `BE/portal/service_oauth_clients.go` (+ test), `BE/gateway/oauth_metadata_endpoints.go` (+ test)
-- Modify: `BE/gateway/server.go` (routes), nginx `locations.conf` + configmap + test (`location /.well-known/oauth-`, `location /oauth/`), `BE/archtest/arch_test.go` (`internal/portal` → `internal/safefetch`), `BE/cmd/gateway/prune.go` (sweep DCR clients unused for 30 days, daily)
+- Modify: `BE/gateway/server.go` (routes), `BE/gateway/error_map.go` (`ErrOAuthRateLimited` → 429), nginx `locations.conf` + configmap + test (`location /.well-known/oauth-`, `location /oauth/`), `BE/archtest/arch_test.go` (`internal/portal` → `internal/safefetch`), `BE/cmd/gateway/prune.go` (daily `PruneOAuthClients(now-30d)` sweeps DCR clients unused for 30 days)
 - Docs: data-model (migration 152), chapter §OAuth (metadata, clients), security chapter §16 renamed "OAuth authorization server (MCP only)"
 
 **Interfaces:**
-- Produces (`package routing`): `OAuthClient{ID, ClientID, Kind /* "dcr"|"cimd" */, ClientName string; RedirectURIs []string; CreatedAt, LastUsedAt, FetchedAt time.Time}`, `OAuthGrant{ID, UserID, ParentTokenID, ClientID, ClientName, Resource string; CreatedAt, LastUsedAt time.Time}`, `OAuthCode{CodeHash, UserID, ParentTokenID, ClientID, ClientName, RedirectURI, Resource, CodeChallenge string; ExpiresAt time.Time; Used bool}`, `OAuthToken{TokenHash, Kind /* "access"|"refresh" */, GrantID, FamilyID, ClientID, Resource string; ExpiresAt time.Time; RotatedAt *time.Time; Revoked bool}`, and `OAuthStore` CRUD covering these (Task 28 relies on: `CreateOAuthGrant`, `OAuthGrant(id)`, `OAuthGrantsByUser`, `OAuthGrantsByParentToken`, `DeleteOAuthGrant`, `InsertOAuthCode`, `ConsumeOAuthCode(hash) (OAuthCode, error)` (atomic single use), `InsertOAuthToken`, `OAuthTokenByHash`, `RotateOAuthToken(hash, at)`, `RevokeOAuthFamily(familyID)`, `PruneOAuth(now) (int64, error)`). FKs: grants → users and api_tokens on delete cascade; codes/tokens → grants on delete cascade.
-- Produces (`package portal`): `RegisterOAuthClient(ctx, req OAuthRegisterRequest, ip string) (OAuthClientDTO, error)` (20 per hour per IP → `ErrOAuthRateLimited`); `ResolveOAuthClient(ctx, clientID string) (routing.OAuthClient, error)`. An https `client_id` is fetched through `safefetch` (5 s, 64 KiB), cached for 1 h, and validated: `client_id` equals the URL, `redirect_uris` are present, `client_name` is used for display. `func RedirectURIAllowed(registered []string, presented string) bool`. `func ValidRedirectURI(u string) bool` accepts https, loopback `http://127.0.0.1:*`, `http://[::1]:*` and `http://localhost:*` (port ignored when matching), and private-use schemes with a reverse-domain form or the known schemes `vscode`, `cursor`. Everything else must match exactly.
+- Produces (`package routing`): `OAuthClient{ID, ClientID, Kind /* "dcr"|"cimd" */, ClientName string; RedirectURIs []string; CreatedAt, LastUsedAt, FetchedAt time.Time}`, `OAuthGrant{ID, UserID, ParentTokenID, ClientID, ClientName, Resource string; CreatedAt, LastUsedAt time.Time}`, `OAuthCode{CodeHash, UserID, ParentTokenID, ClientID, ClientName, RedirectURI, Resource, CodeChallenge string; ExpiresAt time.Time; Used bool}`, `OAuthToken{TokenHash, Kind /* "access"|"refresh" */, GrantID, FamilyID, ClientID, Resource string; ExpiresAt time.Time; RotatedAt *time.Time; Revoked bool}`, and `OAuthStore` CRUD covering these (Task 28 relies on: `CreateOAuthGrant`, `OAuthGrant(id)`, `OAuthGrantsByUser`, `OAuthGrantsByParentToken`, `DeleteOAuthGrant`, `InsertOAuthCode`, `ConsumeOAuthCode(hash) (OAuthCode, error)` (atomic single use), `InsertOAuthToken`, `OAuthTokenByHash`, `RotateOAuthToken(hash, at)`, `RevokeOAuthFamily(familyID)`, `PruneOAuth(now) (int64, error)`, `PruneOAuthClients(ctx, unusedBefore time.Time) (int64, error)`, `TouchOAuthClient(ctx, clientID string, at time.Time) error`, `TouchOAuthGrant(ctx, id string, at time.Time) error`). FKs: grants → users and api_tokens on delete cascade; codes/tokens → grants on delete cascade.
+- Produces (`package portal`): `RegisterOAuthClient(ctx, req OAuthRegisterRequest, ip string) (OAuthClientDTO, error)` (20 per hour per IP → `ErrOAuthRateLimited`); `ResolveOAuthClient(ctx, clientID string) (routing.OAuthClient, error)`. An https `client_id` is fetched through `safefetch` (`Options{Timeout: 5 * time.Second, MaxBytes: 64 << 10}`: an oversize document is refused with `ErrTooLarge`, spec §18.2), cached for 1 h, with a test seam `SetOAuthFetchOptions(func(safefetch.Options) safefetch.Options)` (nil in production; tests pass `safefetchtest.LoopbackOptions` with `RootCAs`), and validated: `client_id` equals the URL, `redirect_uris` are present, `client_name` is used for display. `func RedirectURIAllowed(registered []string, presented string) bool`. `func ValidRedirectURI(u string) bool` accepts https, loopback `http://127.0.0.1:*`, `http://[::1]:*` and `http://localhost:*` (port ignored when matching), and private-use schemes with a reverse-domain form or the known schemes `vscode`, `cursor`. Everything else must match exactly.
 - HTTP: `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp/{slug}` (404 for an unknown slug), `GET /.well-known/oauth-authorization-server`, `POST /oauth/register`. All of them answer `409 mcp.public_url_required` without a public base URL.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1083,7 +1120,7 @@ Spec: §18.1, §18.2, §18.5 (tables). Migration **152**.
 func TestProtectedResourceMetadata(t *testing.T) // {resource: base+"/mcp", authorization_servers:[base], scopes_supported:["mcp"], bearer_methods_supported:["header"]}; per-slug resource base+"/mcp/<slug>"
 func TestAuthorizationServerMetadata(t *testing.T) // exact fields of spec §18.1 incl. code_challenge_methods_supported ["S256"], token_endpoint_auth_methods_supported ["none"], client_id_metadata_document_supported true, authorization_response_iss_parameter_supported true
 func TestDCR(t *testing.T) // public client, token_endpoint_auth_method none; invalid redirect → invalid_redirect_uri; 21st from one IP within an hour → 429
-func TestCIMD(t *testing.T) // valid doc accepted and cached 1 h (second resolve no fetch); client_id mismatch → invalid_client; private address → refused via safefetch; >64 KiB → refused; 5 s timeout
+func TestCIMD(t *testing.T) // valid doc accepted and cached 1 h (second resolve no fetch); client_id mismatch → invalid_client; private address → refused via safefetch; >64 KiB → refused with ErrTooLarge (not truncated); 5 s timeout; the positive cases run against a loopback TLS server through safefetchtest.LoopbackOptions with its RootCAs
 func TestRedirectURIMatching(t *testing.T) // registered http://127.0.0.1:1234/cb matches http://127.0.0.1:5555/cb; does NOT match http://localhost:5555/cb or http://127.0.0.1:5555/other; http://[::1]:1/cb matches http://[::1]:9/cb; https exact only; vscode://x/cb exact; http://example.com/cb refused at registration
 func TestMigration152(t *testing.T) // four tables, cascades from users and api_tokens
 func TestPublicURLRequiredForOAuth(t *testing.T)
@@ -1102,8 +1139,8 @@ Spec: §18.1 (401), §18.3, §18.4, §18.5 (portal data). ADR-173.
 
 **Files:**
 - Create: `BE/portal/service_oauth.go` (+ test), `BE/gateway/oauth_endpoints.go` (+ test), `BE/gateway/portal_oauth_endpoints.go` (+ test)
-- Modify: `BE/gateway/mcp_endpoints.go` (resolve OAuth tokens on `/mcp*` only; the 401 header), `BE/mcpgw/record.go` (`OAuthClientID` into the call record), `BE/gateway/mcp_jwt.go` (`client_id` claim), `BE/portal/admin_users*` (`oauth_grant_count` in the admin user DTO), `BE/cmd/gateway/prune.go` (hourly `PruneOAuth`)
-- Docs: chapter §OAuth (authorization, tokens, locking), security chapter §16, api-surface, openapi, glossary (OAuth grant, parent token), ADR-173 "OAuth grants inherit live from a parent API token and are valid only on /mcp*"
+- Modify: `BE/gateway/mcp_endpoints.go` and `BE/gateway/mcp_endpoints_test.go` (resolve OAuth tokens on `/mcp*` only; the 401 header; update `TestMCPBearerOnly`), `BE/mcpgw/record.go` (`OAuthClientID` into the call record), `BE/gateway/mcp_jwt.go` (`client_id` claim), the service method behind `GET /api/admin/users` and `handleAdminUsers` (`gateway/server.go:1977`) for `oauth_grant_count` in the admin user DTO, `BE/cmd/gateway/prune.go` (hourly `PruneOAuth`), `BE/config/config.go` and `BE/cmd/gateway/main.go` (TTL env knobs)
+- Docs: chapter §OAuth (authorization, tokens, locking), security chapter §16, api-surface, openapi, glossary (OAuth grant, parent token), `reference/config-env.md` (`OP_AI_GATEWAY_OAUTH_ACCESS_TTL`, `OP_AI_GATEWAY_OAUTH_REFRESH_TTL`), ADR-173 "OAuth grants inherit live from a parent API token and are valid only on /mcp*"
 
 **Interfaces:**
 - Produces (`package portal`):
@@ -1114,9 +1151,9 @@ Spec: §18.1 (401), §18.3, §18.4, §18.5 (portal data). ADR-173.
   - `RevokeOAuthToken(ctx, token, hint string) error` (RFC 7009; always 200)
   - `ResolveOAuthAccessToken(ctx, raw, requestResource string) (auth.Token, OAuthContext, error)`. The parent token is read live; a disabled or expired parent → `auth.ErrBearerRefused`. A `/mcp/<slug>` token is valid only there; a `/mcp` token is valid on both. `type OAuthContext struct { ClientID, GrantID string }`.
   - `MyOAuthGrants(ctx, user) ([]OAuthGrantDTO, error)`, `DeleteMyOAuthGrant(ctx, user, id) error`, `TokenOAuthGrants(ctx, p, tokenID) ([]OAuthGrantDTO, error)`
-  - Token formats: `"opmcp_at_" + 43 base64url chars` and `"opmcp_rt_" + 43`, stored as SHA-256 hashes. Test configs shorten the lifetimes via the deps fields `OAuthAccessTTL`/`OAuthRefreshTTL`.
+  - Token formats: `"opmcp_at_" + 43 base64url chars` and `"opmcp_rt_" + 43`, stored as SHA-256 hashes. The lifetimes are configurable through the env knobs `OP_AI_GATEWAY_OAUTH_ACCESS_TTL` (Go duration, default 1h, bounds 30s..24h) and `OP_AI_GATEWAY_OAUTH_REFRESH_TTL` (default 720h, bounds 1h..2160h), out-of-range values are rejected at startup; they feed the deps fields `OAuthAccessTTL`/`OAuthRefreshTTL`. Last-used (spec §18.5): code exchange, refresh and `/mcp` use call `TouchOAuthGrant`/`TouchOAuthClient`, throttled to once per grant per 10 min.
 - HTTP: `GET /oauth/authorize` (no session → 302 to the portal login with return, then to `/portal/oauth/consent?request=<id>`), `POST /oauth/token` (form-encoded; OAuth error JSON `{error, error_description}`), `POST /oauth/revoke`, `GET /api/portal/oauth/requests/{id}`, `POST /api/portal/oauth/requests/{id}/decision` (session + CSRF header `X-OP-CSRF`), `GET /api/portal/me/oauth-grants`, `DELETE /api/portal/me/oauth-grants/{id}`, `GET /api/portal/tokens/{id}/oauth-grants`
-- `/mcp` 401 now carries `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource[/mcp/<slug>]", scope="mcp"`.
+- `/mcp` 401 now carries `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource[/mcp/<slug>]", scope="mcp"` when a public base URL is configured. Without one it keeps the Task 6 `Bearer realm="op-ai-gateway"` form, because the OAuth endpoints answer 409 then (spec §16.4) and a `resource_metadata` URL would point at nothing.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1129,7 +1166,10 @@ func TestParentTokenLocking(t *testing.T) // parent disabled → /mcp 401; paren
 func TestOAuthTokenOnlyOnMcp(t *testing.T) // access token on /v1/chat/completions, /v1/responses, /v1/messages, /api/portal/me → 401; on /mcp → ok
 func TestResourceBinding(t *testing.T) // token for /mcp/ws works on /mcp/ws, 401 on /mcp and /mcp/img; token for /mcp works on /mcp and /mcp/ws
 func TestOAuthInheritsParentSettings(t *testing.T) // parent mcp_access selected [ws] → OAuth tools/list shows only ws; call record oauth_client_id set; JWT client_id claim set (Task 19 minter)
-func TestMcp401CarriesResourceMetadata(t *testing.T)
+func TestMcp401CarriesResourceMetadata(t *testing.T) // with a public base URL; updates TestMCPBearerOnly accordingly
+func TestMcp401KeepsRealmWithoutPublicURL(t *testing.T) // default public URL → the Task 6 realm form, no resource_metadata
+func TestOAuthLastUsedTouched(t *testing.T) // exchange, refresh and an /mcp call set grant and client last_used_at; a second call within 10 min does not write again
+func TestOAuthTTLEnvBounds(t *testing.T) // OP_AI_GATEWAY_OAUTH_ACCESS_TTL=60s accepted; 10s and 48h rejected at config load; defaults 1h / 720h
 func TestRevoke(t *testing.T) // revoke access → 401; unknown token → 200
 ```
 
@@ -1191,7 +1231,7 @@ Through the portal API: enable `mcp_enabled`; create web search `ws` (searxng or
 
 - [ ] **Step 1: Claude Code on 2026-07-28 (or the newest era it speaks).** Run `env -i HOME=/tmp/mcp-verify/home PATH=$PATH CLAUDE_CONFIG_DIR=/tmp/mcp-verify/claude claude mcp add --transport http op-gateway http://127.0.0.1:8080/mcp --header "Authorization: Bearer $TOKEN"`, then `claude -p "use the op-gateway web search to find X" --output-format stream-json --verbose --max-turns 3 < /dev/null`. Expected:
   - the frames show `mcp__op-gateway__ws_web_search` in the tool list and a successful tool result;
-  - `/api/portal/tokens/{id}/mcp-calls` shows an `ok` row with `client_name` set.
+  - `/api/portal/tokens/{id}/mcp-calls` shows an `ok` row. `client_name` is set only if the client negotiated 2026-07-28 and is empty for an initialize-era client (spec §4.2); record which era this client used.
 
   Refused call: unlink `ws` and rerun. Expected: an unknown-tool error and a `refused` row.
 - [ ] **Step 2: Codex CLI.** Use an isolated `CODEX_HOME` with `[mcp_servers.op-gateway] url = "http://127.0.0.1:8080/mcp"`, `bearer_token_env_var = "OP_GATEWAY_TOKEN"`, `check_for_update_on_startup = false`, `[analytics] enabled = false`, and the project trusted. Run the TUI in tmux (`tmux new -d -s cx 'env -i HOME=… CODEX_HOME=… OP_GATEWAY_TOKEN=… codex'`) and read it with `tmux capture-pane -p`. Expected:
@@ -1208,7 +1248,7 @@ Through the portal API: enable `mcp_enabled`; create web search `ws` (searxng or
   - a chat with `ws` selected answers with a tool block;
   - with a `required` container server, an approval appears, the run ends, the sidebar badge shows, and Allow continues;
   - closing the tab mid-loop does not stop the run (reopen and see the finished answer).
-- [ ] **Step 7: OAuth (§18.6).** Run `claude mcp add --transport http op-oauth http://127.0.0.1:8080/mcp` with no header. Expected: discovery, browser login, consent with a parent token, then list and call work. Restart the gateway with `OAuthAccessTTL=60s` in the test config and wait 70 s. Expected: the client refreshes and continues. VS Code with an isolated `--user-data-dir`: add the server by URL only and go through the same flow. Expected: the same result. Disable the parent token. Expected: both clients get 401 and prompt for login again.
+- [ ] **Step 7: OAuth (§18.6).** Run `claude mcp add --transport http op-oauth http://127.0.0.1:8080/mcp` with no header. Expected: discovery, browser login, consent with a parent token, then list and call work. Restart the gateway with `OP_AI_GATEWAY_OAUTH_ACCESS_TTL=60s` and wait 70 s. Expected: the client refreshes and continues. VS Code with an isolated `--user-data-dir`: add the server by URL only and go through the same flow. Expected: the same result. Disable the parent token. Expected: both clients get 401 and prompt for login again.
 - [ ] **Step 8: Fix what the steps found.** Each fix gets a failing test first, in the owning package. Rerun the affected step.
 - [ ] **Step 9: Run the full gates.**
   - `make lint`, `make test-go`, the postgres leg for `./internal/store/... ./internal/portal/...`, archtest in both modules, and `go generate ./internal/tracing/... ./internal/portal/...` with no diff.
@@ -1218,5 +1258,5 @@ Through the portal API: enable `mcp_enabled`; create web search `ws` (searxng or
   - Fold anything durable from the spec and plan into `docs/architecture/` (the chapter, ADRs and references already carry the content; check that the spec's "designer's call" decisions appear in the chapter).
   - Run `git rm -r docs/superpowers` (and `docs/implementation-status.md` if present).
   - `git diff --name-only origin/main...HEAD | grep -E 'docs/superpowers|implementation-status'` must print nothing.
-  - Rebase onto origin/main; renumber migrations and ADRs if `main` moved; then rerun Step 9.
+  - Merge origin/main (never rebase or force-push); renumber migrations and ADRs if `main` moved; then rerun Step 9.
 - [ ] **Step 11: Commit.** Run `git commit -m "test(mcp): verify against real clients and fold working notes into the architecture docs"`.
