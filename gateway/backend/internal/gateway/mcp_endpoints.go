@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/websearch"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"slices"
@@ -38,7 +39,10 @@ const (
 
 // newMCPGateway builds the MCP core over the portal and the routing store,
 // with container servers when remote is set. It is nil without a portal, which
-// leaves /mcp answering 404.
+// leaves /mcp answering 404. The server info (and the client info towards
+// container servers) carries websearch.DefaultVersion, the stand-in the
+// gateway uses wherever it names its own version, since it carries no build
+// version.
 func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[string]mcpgw.Builtin, bodyLimit int64, now func() time.Time, remote *mcpgw.RemoteOptions) *mcpgw.Gateway {
 	if dir == nil || calls == nil {
 		return nil
@@ -47,6 +51,7 @@ func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[stri
 		Directory:           dir,
 		Calls:               calls,
 		Builtins:            builtins,
+		Version:             websearch.DefaultVersion,
 		MaxRequestBodyBytes: bodyLimit,
 		Now:                 now,
 		Settings:            mcpServerSettings,

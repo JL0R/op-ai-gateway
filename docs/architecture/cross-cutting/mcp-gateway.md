@@ -115,7 +115,8 @@ of the SDK ([ADR-166](../09-architecture-decisions.md#adr-166--the-mcp-endpoint-
 - The old two-endpoint HTTP+SSE transport of 2024-11-05 is not offered; it was superseded in March
   2025 and current harnesses speak Streamable HTTP.
 - `initialize` and `server/discover` report the server info `op-ai-gateway-mcp` with the gateway's
-  version and the capability `tools` with `listChanged: true`. Prompts, resources and completions
+  version (`dev` while the gateway carries no build version) and the capability `tools` with
+  `listChanged: true`. Prompts, resources and completions
   are added only where a container server offers them ([§14.6](#146-prompts-resources-and-completions)),
   never subscriptions; there is no logging.
 - For 2026-07-28 the SDK checks that the mirrored headers (`Mcp-Method`, `Mcp-Name`) match the body

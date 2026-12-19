@@ -57,7 +57,8 @@ const (
 	// maxProviderBody caps what is read of a provider answer.
 	maxProviderBody = 4 << 20
 	// DefaultVersion stands in for the gateway version (the gateway carries no
-	// build version yet) in the User-Agent of the DuckDuckGo provider.
+	// build version yet): in the User-Agents of the providers and web_fetch,
+	// and in the MCP server and client info the gateway reports.
 	DefaultVersion = "dev"
 )
 

@@ -526,3 +526,41 @@ func TestMCPBuiltinsDenyOwnListenAddrsInWebFetch(t *testing.T) {
 		t.Errorf("result = %+v, want address_not_public", res)
 	}
 }
+
+// TestMCPServerInfoCarriesAVersion pins the production constructor: the server
+// info of initialize (and server/discover) names the gateway with a version, as
+// the spec and the MCP schema ask. A real client (the Go SDK) showed an empty
+// version because newMCPGateway never set one.
+func TestMCPServerInfoCarriesAVersion(t *testing.T) {
+	e := newMCPEnv(t, nil)
+	e.srv.mcp = newMCPGateway(e.dir, routing.NewMemoryStore(), map[string]mcpgw.Builtin{mcpTestKind: fakeMCPBuiltin{}}, e.srv.imageEditBodyLimit(), nil, nil)
+	if e.srv.mcp == nil {
+		t.Fatal("newMCPGateway returned nil")
+	}
+	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"raw","version":"1"}}}`
+	resp, raw := e.do(t, http.MethodPost, "/mcp", "user-secret", func(r *http.Request) {
+		r.Body = io.NopCloser(strings.NewReader(body))
+		r.ContentLength = int64(len(body))
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize = %d %.300s", resp.StatusCode, raw)
+	}
+	data := raw
+	if i := strings.Index(raw, "data: "); i >= 0 {
+		data = strings.TrimSpace(strings.SplitN(raw[i+len("data: "):], "\n", 2)[0])
+	}
+	var msg struct {
+		Result struct {
+			ServerInfo struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(data), &msg); err != nil {
+		t.Fatalf("initialize answer %.300s: %v", raw, err)
+	}
+	if msg.Result.ServerInfo.Name != mcpgw.ServerName || msg.Result.ServerInfo.Version == "" {
+		t.Fatalf("serverInfo = %+v; want name %q with a non-empty version", msg.Result.ServerInfo, mcpgw.ServerName)
+	}
+}
