@@ -5,6 +5,7 @@ package mcpgw
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"op-ai-gateway/internal/auth"
 )
@@ -41,6 +42,22 @@ func (p Principal) LogValue() slog.Value {
 		slog.Bool("full_grant", p.FullGrant),
 		slog.String("oauth_client_id", p.OAuthClientID),
 	)
+}
+
+// redactedBearer replaces a set bearer when a Principal is formatted.
+const redactedBearer = "[redacted]"
+
+// principalFields is Principal without its methods, so Format can hand a
+// masked copy to fmt without recursing.
+type principalFields Principal
+
+// Format prints the principal for every fmt verb (%v, %+v, %#v, %s) with a
+// set Bearer replaced by "[redacted]".
+func (p Principal) Format(f fmt.State, verb rune) {
+	if p.Bearer != "" {
+		p.Bearer = redactedBearer
+	}
+	_, _ = fmt.Fprintf(f, fmt.FormatString(f, verb), principalFields(p))
 }
 
 type principalKey struct{}

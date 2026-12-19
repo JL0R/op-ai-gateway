@@ -66,10 +66,18 @@ func (g *Gateway) finishCall(ctx context.Context, c *toolCall) {
 	if duration < 0 {
 		duration = 0
 	}
+	if c.outcome == "" {
+		// No path leaves a call unclassified today; should one appear, the
+		// call counts as a failed implementation rather than an empty outcome.
+		g.logger().ErrorContext(ctx, "mcp: tool call ended without an outcome", "server_id", c.serverID)
+		c.outcome, c.errorCode = OutcomeUpstreamError, codeUpstreamError
+	}
+	slug := truncateUTF8(c.slug, maxRecordedNameBytes)
+	tool := truncateUTF8(c.tool, maxRecordedNameBytes)
 	if c.span != nil {
 		c.span.SetAttributes(
-			attribute.String("mcp.server_slug", c.slug),
-			attribute.String("mcp.tool", c.tool),
+			attribute.String("mcp.server_slug", slug),
+			attribute.String("mcp.tool", tool),
 			attribute.String("mcp.outcome", c.outcome),
 		)
 		c.span.End()
@@ -78,8 +86,8 @@ func (g *Gateway) finishCall(ctx context.Context, c *toolCall) {
 		ID:            newCallID(),
 		At:            c.start.UTC(),
 		ServerID:      c.serverID,
-		ServerSlug:    truncateUTF8(c.slug, maxRecordedNameBytes),
-		Tool:          truncateUTF8(c.tool, maxRecordedNameBytes),
+		ServerSlug:    slug,
+		Tool:          tool,
 		TokenID:       c.principal.Token.ID,
 		ProjectID:     c.principal.Token.ProjectID,
 		Endpoint:      c.endpoint,

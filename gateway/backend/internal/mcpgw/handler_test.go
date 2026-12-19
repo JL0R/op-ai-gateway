@@ -335,8 +335,26 @@ func TestHandlerBothEras(t *testing.T) {
 
 	t.Run("2026-07-28", func(t *testing.T) {
 		cs := e.connect(t, "tokA", "/mcp", protoModern, nil, nil)
-		if got := cs.InitializeResult().ProtocolVersion; got != protoModern {
-			t.Fatalf("negotiated %q; want %q", got, protoModern)
+		init := cs.InitializeResult()
+		if init.ProtocolVersion != protoModern {
+			t.Fatalf("negotiated %q; want %q", init.ProtocolVersion, protoModern)
+		}
+		// The 2026-07-28 server/discover result reports what initialize does.
+		if init.ServerInfo == nil || init.ServerInfo.Name != ServerName || init.ServerInfo.Version != "1.2.3" {
+			t.Fatalf("discover serverInfo = %+v; want %s 1.2.3", init.ServerInfo, ServerName)
+		}
+		caps := init.Capabilities
+		if caps == nil || caps.Tools == nil || !caps.Tools.ListChanged {
+			t.Fatalf("discover capabilities = %+v; want tools.listChanged", caps)
+		}
+		// Read the wire keys: the SDK's Logging field is deprecated.
+		rawCaps, _ := json.Marshal(caps)
+		var capKeys map[string]any
+		_ = json.Unmarshal(rawCaps, &capKeys)
+		for _, absent := range []string{"prompts", "resources", "logging"} {
+			if _, ok := capKeys[absent]; ok {
+				t.Fatalf("discover capabilities = %s; want no %s", rawCaps, absent)
+			}
 		}
 		if got := listNames(t, cs); !slices.Equal(got, want) {
 			t.Fatalf("tools/list = %v; want %v", got, want)
@@ -742,6 +760,8 @@ func TestResultAdapterNeverSendsStructured(t *testing.T) {
 					{Type: "text", Text: "done"},
 					{Type: "image", Data: []byte{0x89, 'P', 'N', 'G'}, MimeType: "image/png"},
 					{Type: "resource", URI: "op://images/img_1", MimeType: "image/png", Data: []byte{1, 2}},
+					{Type: "resource", URI: "op://notes/n_1", MimeType: "text/plain", Text: "a note"},
+					{Type: "resource", URI: "op://images/img_2", MimeType: "image/png", Data: []byte{3}, Text: "caption"},
 				},
 				Structured: map[string]string{"hidden": "yes"},
 			}, nil
@@ -755,8 +775,8 @@ func TestResultAdapterNeverSendsStructured(t *testing.T) {
 	if res.StructuredContent != nil {
 		t.Fatalf("structuredContent = %v; want none", res.StructuredContent)
 	}
-	if len(res.Content) != 3 {
-		t.Fatalf("content = %+v; want 3 blocks", res.Content)
+	if len(res.Content) != 6 {
+		t.Fatalf("content = %+v; want 6 blocks", res.Content)
 	}
 	if tc, ok := res.Content[0].(*mcp.TextContent); !ok || tc.Text != "done" {
 		t.Fatalf("block 0 = %#v; want text done", res.Content[0])
@@ -766,5 +786,35 @@ func TestResultAdapterNeverSendsStructured(t *testing.T) {
 	}
 	if er, ok := res.Content[2].(*mcp.EmbeddedResource); !ok || er.Resource.URI != "op://images/img_1" || len(er.Resource.Blob) != 2 {
 		t.Fatalf("block 2 = %#v; want the embedded resource", res.Content[2])
+	}
+	if er, ok := res.Content[3].(*mcp.EmbeddedResource); !ok || er.Resource.Text != "a note" || er.Resource.Blob != nil {
+		t.Fatalf("block 3 = %#v; want the text resource", res.Content[3])
+	}
+	// Text and Data on one resource: Data is the resource, Text follows as
+	// its own block, nothing is dropped.
+	if er, ok := res.Content[4].(*mcp.EmbeddedResource); !ok || er.Resource.URI != "op://images/img_2" || string(er.Resource.Blob) != "\x03" {
+		t.Fatalf("block 4 = %#v; want the blob resource", res.Content[4])
+	}
+	if tc, ok := res.Content[5].(*mcp.TextContent); !ok || tc.Text != "caption" {
+		t.Fatalf("block 5 = %#v; want the resource's text as its own block", res.Content[5])
+	}
+}
+
+func TestReadOnlyAnnotationOnlyWhenSet(t *testing.T) {
+	e := newTestEnv(t, nil)
+	ro := tool("ro")
+	ro.ReadOnly = true
+	e.builtin.tools = map[string][]Tool{"": {ro, tool("rw")}}
+	e.dir.set("tokA", server("srv_ws", "ws"))
+	cs := e.connect(t, "tokA", "/mcp", protoModern, nil, nil)
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil || len(res.Tools) != 2 {
+		t.Fatalf("tools/list = %+v, %v; want 2 tools", res, err)
+	}
+	if a := res.Tools[0].Annotations; res.Tools[0].Name != "ws_ro" || a == nil || !a.ReadOnlyHint {
+		t.Fatalf("ws_ro annotations = %+v; want readOnlyHint", a)
+	}
+	if a := res.Tools[1].Annotations; res.Tools[1].Name != "ws_rw" || a != nil {
+		t.Fatalf("ws_rw annotations = %+v; want none", a)
 	}
 }

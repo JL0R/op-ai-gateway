@@ -54,7 +54,10 @@ type Tool struct {
 }
 
 // Content is one block of a tool result. Type is "text", "image" or
-// "resource"; Data is raw bytes (the SDK base64-encodes it on the wire).
+// "resource"; Data is raw bytes (the SDK base64-encodes it on the wire). A
+// "resource" carries Text or Data, not both: the wire form of a resource holds
+// one of them, so with both set Data becomes the resource and Text a separate
+// text block after it.
 type Content struct {
 	Type     string
 	Text     string

@@ -144,7 +144,7 @@ the next request, and to open listen streams through a list change.
   | `tool_error` | the tool answered with a tool error | the tool's code |
   | `refused` | unknown name, slug outside the set, module off | `unknown_tool` (with an empty `server_id`) |
   | `rate_limited` | over `calls_per_minute` | `rate_limited` |
-  | `upstream_error` | the server implementation failed | `upstream_error` |
+  | `upstream_error` | the server implementation failed (and, defensively, a call that ended without an outcome, which no path produces today) | `upstream_error` |
 
   Client name and version come from each request's `_meta` on 2026-07-28; an initialize-era client
   names itself only in `initialize`, so its call records carry them empty.

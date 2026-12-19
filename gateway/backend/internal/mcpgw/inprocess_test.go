@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"op-ai-gateway/internal/routing"
 	"strings"
 	"testing"
@@ -83,6 +84,9 @@ func TestInProcessRateLimitAndUpstreamError(t *testing.T) {
 		t.Fatalf("call on another server = %+v; want its own window", res)
 	}
 	rows := e.calls.all()
+	if len(rows) != 3 {
+		t.Fatalf("%d records %+v; want 3", len(rows), rows)
+	}
 	outcomes := []string{rows[0].Outcome, rows[1].Outcome, rows[2].Outcome}
 	if outcomes[0] != OutcomeUpstreamError || outcomes[1] != OutcomeRateLimited || outcomes[2] != OutcomeOK {
 		t.Fatalf("outcomes %v; want upstream_error, rate_limited, ok", outcomes)
@@ -195,6 +199,18 @@ func TestPrincipalKeyAndContext(t *testing.T) {
 	}
 	if v := u.LogValue().String(); v == "" || strings.Contains(v, "secret") {
 		t.Fatalf("LogValue %q; want no bearer", v)
+	}
+	nested := struct{ P Principal }{P: u}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		for _, v := range []any{u, &u, nested} {
+			out := fmt.Sprintf(verb, v)
+			if strings.Contains(out, "secret") || !strings.Contains(out, "[redacted]") {
+				t.Fatalf("fmt %s of %T = %q; want the bearer redacted", verb, v, out)
+			}
+		}
+	}
+	if out := fmt.Sprintf("%+v", Principal{Token: userToken("t2", "u2")}); !strings.Contains(out, "Bearer:") || strings.Contains(out, "[redacted]") {
+		t.Fatalf("fmt of a principal without bearer = %q; want an empty Bearer field", out)
 	}
 }
 

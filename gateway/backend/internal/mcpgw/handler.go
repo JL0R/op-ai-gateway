@@ -130,13 +130,16 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 	byName := make(map[string]entry, len(entries))
 	for _, e := range entries {
 		byName[e.name] = e
-		srv.AddTool(&mcp.Tool{
+		t := &mcp.Tool{
 			Name:        e.name,
 			Title:       e.tool.Title,
 			Description: e.tool.Description,
 			InputSchema: e.schema,
-			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: e.tool.ReadOnly},
-		}, g.toolHandler(scope, e))
+		}
+		if e.tool.ReadOnly {
+			t.Annotations = &mcp.ToolAnnotations{ReadOnlyHint: true}
+		}
+		srv.AddTool(t, g.toolHandler(scope, e))
 	}
 	srv.AddReceivingMiddleware(g.callMiddleware(scope, byName), g.listenMiddleware(scope))
 	return srv
@@ -203,13 +206,12 @@ func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) m
 				c.outcome, c.errorCode = OutcomeRateLimited, codeRateLimited
 				return toSDKResult(limited), nil
 			}
-			res, err := next(context.WithValue(ctx, callStateKey{}, &callState{call: c}), method, req)
-			if err != nil && c.outcome == "" {
-				// The SDK refused the call before the handler ran (for example
-				// a header that does not mirror the body).
-				c.outcome, c.errorCode = OutcomeRefused, "invalid_request"
-			}
-			return res, err
+			// At SDK v1.9.1 nothing between this middleware and the tool
+			// handler can fail for a registered tool (raw AddTool tools get no
+			// argument validation, and header mismatches are refused before
+			// dispatch), so the handler always classifies the call; finishCall
+			// still guards an unclassified one.
+			return next(context.WithValue(ctx, callStateKey{}, &callState{call: c}), method, req)
 		}
 	}
 }
@@ -222,9 +224,21 @@ func toSDKResult(r Result) *mcp.CallToolResult {
 		case "image":
 			out.Content = append(out.Content, &mcp.ImageContent{Data: c.Data, MIMEType: c.MimeType})
 		case "resource":
+			// A resource carries Text or Data. The SDK marshals only the blob
+			// when both are set, so a built-in that sets both gets its Data as
+			// the resource and its Text as a text block right after it.
+			if len(c.Data) == 0 {
+				out.Content = append(out.Content, &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{
+					URI: c.URI, MIMEType: c.MimeType, Text: c.Text,
+				}})
+				continue
+			}
 			out.Content = append(out.Content, &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{
-				URI: c.URI, MIMEType: c.MimeType, Text: c.Text, Blob: c.Data,
+				URI: c.URI, MIMEType: c.MimeType, Blob: c.Data,
 			}})
+			if c.Text != "" {
+				out.Content = append(out.Content, &mcp.TextContent{Text: c.Text})
+			}
 		default:
 			out.Content = append(out.Content, &mcp.TextContent{Text: c.Text})
 		}
