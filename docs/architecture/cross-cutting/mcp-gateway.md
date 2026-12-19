@@ -1,11 +1,13 @@
-# MCP Gateway: Endpoint, Protocol Eras, Aggregation and the Call Record
+# MCP Gateway: Endpoint, Built-in and Container Servers, Portal Chat Tools and OAuth
 
 The gateway is the single place through which tools reach AI. It offers **MCP servers** to
 external harnesses (Claude Code, Codex, VS Code, Cursor), to the portal chat and to hosted web
 search, under the gateway's own identities, rights and accounting. This chapter describes the
 core every MCP use goes through: the endpoint, the two protocol eras it speaks, the aggregation
 of several servers behind one endpoint, how rights decide what a caller sees, the call record,
-and the behaviour on failure.
+and the behaviour on failure; then the servers and callers built on it: the built-in web search and
+image servers, hosted web search, container servers, tool calling in the portal chat and the OAuth
+browser login for MCP clients.
 
 Decision records:
 [ADR-164](../09-architecture-decisions.md#adr-164--web-fetch-and-image-url-inputs-reach-only-public-addresses-pinned-against-rebinding)
@@ -15,9 +17,19 @@ Decision records:
 [ADR-166](../09-architecture-decisions.md#adr-166--the-mcp-endpoint-is-protocol-terminating-on-the-official-sdk-aggregating-with-slug-prefixed-tool-names)
 (the protocol-terminating endpoint on the official SDK) and
 [ADR-167](../09-architecture-decisions.md#adr-167--built-in-image-tools-run-as-the-callers-image-request)
-(the built-in image tools run as the caller's image request) and
+(the built-in image tools run as the caller's image request),
 [ADR-168](../09-architecture-decisions.md#adr-168--the-gateway-executes-clients-hosted-web-search-for-non-vendor-targets-switched-per-token)
-(hosted web search for non-vendor targets).
+(hosted web search for non-vendor targets),
+[ADR-169](../09-architecture-decisions.md#adr-169--container-mcp-servers-are-reached-through-the-router-with-a-moved-jwt-header-per-user-instances-are-keyed-by-credentials-version)
+(container servers through the router, per-user instance keys),
+[ADR-170](../09-architecture-decisions.md#adr-170--the-agent-bridges-stdio-mcp-servers-as-a-raw-message-relay-one-relay-per-instance)
+(the stdio relay),
+[ADR-171](../09-architecture-decisions.md#adr-171--es256-per-server-jwts-with-a-published-jwks-and-env-injected-keys)
+(per-server JWTs),
+[ADR-172](../09-architecture-decisions.md#adr-172--chat-tool-approval-is-set-per-server-with-a-per-chat-override-waiting-is-not-a-run)
+(chat tool approval) and
+[ADR-173](../09-architecture-decisions.md#adr-173--oauth-grants-inherit-live-from-a-parent-api-token-and-are-valid-only-on-mcp)
+(OAuth grants inheriting from a parent token).
 
 ## 1. Intent
 
@@ -173,6 +185,30 @@ call from the portal (`McpEffectiveServers`;
 
 There is no cache: disabling a server, unlinking a group or changing a token's selection applies to
 the next request, and to open listen streams through a list change.
+
+### Server instances and who manages them
+
+These are deliberate design decisions; keep them when simplifying.
+
+- **Server entries** (`mcp_servers`, [Data Model](../reference/data-model.md#mcp-gateway)): `id`,
+  `slug`, `name`, `description`, `kind` (`builtin_web_search`, `builtin_images`, `container`),
+  `enabled`, `settings` (a JSON document per kind whose secret values are stored in the `enc:` scheme
+  and shown only as `<key>_set`) and timestamps. The **slug** is 2 to 32 characters of `[a-z0-9-]`
+  (`400 mcp.slug_invalid`), unique (`409 mcp.slug_taken`) and **immutable** after creation
+  (`400 mcp.slug_immutable`). It has no underscore, so a prefixed name `<slug>_<tool>` splits
+  unambiguously at the first `_` ([§4](#4-aggregation-and-naming)). The kind cannot change either.
+- **Several instances per kind** are supported on purpose: for example "Web search (intranet)" in
+  allowlist mode linked to one group and "Web search (open)" in blocklist mode linked to another. Each
+  instance has its own settings, rate limit, approval default and resource-group links; nothing in the
+  code assumes one instance per kind.
+- **Managing built-in instances** (create, edit, delete, enable or disable, link into resource
+  groups) needs the **admin scope** (`requireMcpAdmin`; `403 portal.principal_forbidden`). Container
+  servers are managed with the workload right on their workload server, as container definitions are
+  ([§14.2](#142-who-manages-and-who-sees)). Calling is never a management right: it comes only from
+  resource-group links (above), with no bypass for system scope.
+- **The module switch `mcp_enabled` is independent of `workload_enabled`** (default off). The built-in
+  servers run inside the gateway process and work on an installation without any workload server, so
+  MCP must not depend on the workload module; only container servers need both switches on.
 
 ## 6. Rate limit and call record
 
@@ -373,7 +409,7 @@ the MCP SDK). It serves two tools, `generate_image` and `edit_image`. The packag
 |---|---|
 | `models` | the image models the instance may use; empty means every image model the caller may use |
 | `default_model` | used when a call names no model; must be in `models` when that is set |
-| `calls_per_minute`, `approval` | as for every instance ([§6](#6-rate-limit-and-call-record)) |
+| `calls_per_minute`, `approval` | as for every instance: the rate limit in [§6](#6-rate-limit-and-call-record), the approval default (built-ins `auto`, containers `required`) in [§16.3](#163-approval) |
 
 ### 9.2 A tool call is the caller's own image request
 
@@ -1148,7 +1184,7 @@ sends the user through a browser login. A client connected this way **inherits l
 the user picks at consent** (its settings, limits, budgets, project and MCP access; a disabled parent
 locks the connection). It covers the discovery documents, the two ways a client is identified
 (migration 152), the authorization request and consent, the tokens, their resolution on `/mcp*` and
-the portal view ([ADR-173](../09-architecture-decisions.md)).
+the portal view ([ADR-173](../09-architecture-decisions.md#adr-173--oauth-grants-inherit-live-from-a-parent-api-token-and-are-valid-only-on-mcp)).
 
 ### 17.1 Metadata
 
@@ -1338,5 +1374,3 @@ open stream ends at its next re-check.
   caller's own tokens (`404` for any other).
 - `GET /api/admin/users` carries `oauth_grant_count` per user. No admin reads another user's grants
   or tokens.
-
-The consent page and these views in the frontend are the next task.

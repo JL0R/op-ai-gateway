@@ -549,8 +549,8 @@ flowchart TD
 
     D -- "/mcp, /mcp/&lt;slug&gt;" --> MA{"MCP module on?"}
     MA -- no --> X4["404 mcp.not_found<br/>(before authentication)"]
-    MA -- yes --> MB["Bearer ONLY<br/>(LookupBearer; no cookie, no x-api-key)"]
-    MB -- no/invalid bearer --> X5["401 + WWW-Authenticate<br/>Bearer realm"]
+    MA -- yes --> MB["Bearer ONLY: opmcp_at_ via ResolveOAuthAccessToken,<br/>any other via LookupBearer (no cookie, no x-api-key)"]
+    MB -- no/invalid bearer --> X5["401 + WWW-Authenticate<br/>resource_metadata + scope=mcp<br/>(Bearer realm without a public URL)"]
     MB -- found --> MC{"gateway:use OR llm:invoke,<br/>and mcp_access not none?"}
     MC -- no --> X3
     MC -- yes --> L
@@ -560,9 +560,12 @@ flowchart TD
 ```
 
 `/mcp` and `/mcp/<slug>` ([MCP Gateway](mcp-gateway.md)) are bearer-only like the container URL: the
-module switch answers first (`404`, so an off module reveals nothing), then the bearer through
-`LookupBearer`, then the scope (`gateway:use` or `llm:invoke`) and `mcp_access`; an open stream
-re-checks all of it every 60 s. The `X-OP-MCP-Source` marker is honoured only with the internal
+module switch answers first (`404`, so an off module reveals nothing), then the bearer: an OAuth
+access token (`opmcp_at_`, [§16](#16-oauth-authorization-server-mcp-only)) through
+`ResolveOAuthAccessToken` for the request's resource, any other through `LookupBearer`. A miss is
+`401` whose `WWW-Authenticate` names the protected-resource metadata (`resource_metadata`) and
+`scope="mcp"` when a public URL is configured, and the plain `Bearer realm` without one. Then the
+scope (`gateway:use` or `llm:invoke`) and `mcp_access`; an open stream re-checks all of it every 60 s. The `X-OP-MCP-Source` marker is honoured only with the internal
 secret and is removed from every other request (and blanked by nginx).
 
 Note that `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/speech`,

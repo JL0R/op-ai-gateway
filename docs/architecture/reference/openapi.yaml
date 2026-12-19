@@ -8144,6 +8144,18 @@ paths:
       responses:
         '200': { description: 'resource, authorization_servers, scopes_supported, bearer_methods_supported' }
         '409': { description: mcp.public_url_required }
+  /.well-known/oauth-protected-resource/mcp:
+    get:
+      tags: [health]
+      summary: OAuth protected-resource metadata of /mcp, path-inserted (RFC 9728)
+      description: >
+        The same document as /.well-known/oauth-protected-resource, at the
+        path-inserted location RFC 9728 derives from the resource <base>/mcp.
+        Public, unauthenticated, CORS-open.
+      security: []
+      responses:
+        '200': { description: 'resource, authorization_servers, scopes_supported, bearer_methods_supported' }
+        '409': { description: mcp.public_url_required }
   /.well-known/oauth-protected-resource/mcp/{slug}:
     get:
       tags: [health]
