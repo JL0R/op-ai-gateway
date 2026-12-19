@@ -266,4 +266,48 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
       },
     });
   });
+
+  it('sends only the selected provider settings', async () => {
+    const api = renderView([
+      makeServer({
+        settings: {
+          ...makeServer().settings,
+          provider: 'searxng',
+          searxng_url: 'https://s.example',
+        },
+      }),
+    ]);
+    await clickRowAction(t.mcpServerEdit);
+    fireEvent.change(field(`${t.mcpSearxngAuthHeaderLabel} (${t.mcpSecretNotSet})`), {
+      target: { value: 'Bearer x' },
+    });
+    await choose(t.mcpProviderLabel, t.mcpProviderBrave);
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateMcpServer).toHaveBeenCalledTimes(1));
+    const settings = api.updateMcpServer.mock.calls[0][1].settings as Record<string, unknown>;
+    expect(settings.provider).toBe('brave');
+    expect(settings.searxng_url).toBe('');
+    expect(settings).not.toHaveProperty('searxng_auth_header');
+  });
+
+  it('labels the clear button Undo while cleared', async () => {
+    renderView([makeServer()]);
+    await clickRowAction(t.mcpServerEdit);
+    fireEvent.click(screen.getByRole('button', { name: t.mcpSecretClear }));
+    expect(screen.getByRole('button', { name: t.mcpSecretUndoClear })).toBeInTheDocument();
+  });
+
+  it('flags a DuckDuckGo instance and its block time in the list row', async () => {
+    renderView([
+      makeServer({
+        settings: { provider: 'duckduckgo', calls_per_minute: 30 },
+        provider_blocked_at: '2026-12-19T10:00:00Z',
+      }),
+      makeServer({ id: 'm2', slug: 'other', name: 'Other' }),
+    ]);
+    const note = await screen.findByTestId('mcp-ddg-note-m1');
+    expect(note).toHaveTextContent(t.mcpDuckDuckGoListNote);
+    expect(note.textContent).toContain(t.mcpProviderBlockedAt('').slice(0, 8));
+    expect(screen.queryByTestId('mcp-ddg-note-m2')).not.toBeInTheDocument();
+  });
 });

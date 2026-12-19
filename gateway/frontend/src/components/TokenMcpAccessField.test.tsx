@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useState } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { McpServerRef } from '../api';
 import { messages } from '../i18n';
@@ -162,5 +162,65 @@ describe.each(['de', 'en'] as const)('TokenMcpAccessField [%s]', (locale) => {
     fireEvent.click(screen.getByRole('button', { name: t.tokenMcpCallsShow }));
     await waitFor(() => expect(loadCalls).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(t.mcpCallsEmpty)).toBeInTheDocument();
+  });
+
+  it('loads the granted list only once the selected mode is chosen', async () => {
+    const loadGranted = vi.fn(async () => [ref('m1', 'web', 'Web')]);
+    render(
+      <Harness
+        initial={{ access: 'all', serverIds: [] }}
+        loadGranted={loadGranted}
+        onDraft={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(loadGranted).not.toHaveBeenCalled();
+    fireEvent.mouseDown(screen.getByLabelText(t.tokenMcpAccessLabel));
+    fireEvent.click(await screen.findByRole('option', { name: t.tokenMcpAccessSelected }));
+    await waitFor(() => expect(loadGranted).toHaveBeenCalledTimes(1));
+  });
+
+  it('offers the client snippets built from the token effective servers', async () => {
+    const connectApi = {
+      connectBinaries: vi.fn(async () => ({
+        version: '',
+        go_version: '',
+        built_at: '',
+        binaries: [],
+        gateway_url: 'https://gw.example',
+      })),
+    };
+    render(
+      <ToastProvider>
+        <TokenMcpAccessField
+          t={t}
+          idPrefix="tok"
+          value={{ access: 'all', serverIds: [] }}
+          onChange={vi.fn()}
+          loadGranted={async () => []}
+          grantedKey="me"
+          token={{
+            id: 't1',
+            mcp_access: 'all',
+            mcp_effective_servers: [ref('m1', 'web', 'Web')],
+          }}
+          connectApi={connectApi}
+        />
+      </ToastProvider>,
+    );
+    expect(screen.queryByTestId('mcp-connect-claude-cli')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: t.mcpConnectShow }));
+    await waitFor(() =>
+      expect(screen.getByTestId('mcp-connect-claude-cli')).toHaveTextContent(
+        'https://gw.example/mcp',
+      ),
+    );
+    fireEvent.mouseDown(screen.getByLabelText(t.mcpConnectEndpointLabel));
+    fireEvent.click(await screen.findByRole('option', { name: /Web \(web\)/ }));
+    await waitFor(() =>
+      expect(screen.getByTestId('mcp-connect-claude-cli')).toHaveTextContent('/mcp/web'),
+    );
   });
 });

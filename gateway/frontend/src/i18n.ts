@@ -6244,6 +6244,7 @@ const de = {
   mcpServerKindLabel: 'Art',
   mcpServerEnabledLabel: 'Aktiviert',
   mcpServerGroupsLabel: 'Ressourcengruppen',
+  mcpServerNotesLabel: 'Hinweise',
   mcpKindWebSearch: 'Websuche',
   mcpKindImages: 'Bilder',
   mcpKindContainer: 'Container',
@@ -6341,7 +6342,6 @@ const de = {
   tokenMcpEffectiveEmpty: 'Derzeit kein Server nutzbar.',
   tokenMcpCallsShow: 'Letzte MCP-Aufrufe anzeigen',
   tokenMcpCallsHide: 'Letzte MCP-Aufrufe ausblenden',
-  tokenMcpCallsTitle: 'Letzte MCP-Aufrufe',
   mcpConnectTitle: 'MCP-Client verbinden',
   mcpConnectIntro:
     'Fertige Konfigurationen zum Kopieren. Der Token selbst steht nie darin: Sie lesen ihn aus der Umgebungsvariable OP_GATEWAY_TOKEN (VS Code fragt ihn ab).',
@@ -6370,6 +6370,17 @@ const de = {
   errorTokenMcpServerNotGranted:
     'Ein ausgewählter MCP-Server ist dem Inhaber des Tokens nicht erlaubt.',
   errorTokenMcpAccessInvalid: 'Ungültiger MCP-Zugriff.',
+  errorMcpRequestFailed: 'Die MCP-Anfrage ist fehlgeschlagen.',
+  errorMcpModuleCheckFailed: 'Der Zustand des MCP-Moduls konnte nicht gelesen werden.',
+  errorMcpLimitInvalid: 'Das Limit muss eine positive ganze Zahl sein.',
+  errorMcpTokenCallsFailed: 'Die MCP-Aufrufe des Tokens konnten nicht gelesen werden.',
+  errorServiceMcpServersFailed: 'Die MCP-Server des Dienstes konnten nicht gelesen werden.',
+  errorResourceGroupMcpServerCandidatesFailed:
+    'Die MCP-Server-Kandidaten der Gruppe konnten nicht gelesen werden.',
+  mcpSecretUndoClear: 'Löschen rückgängig machen',
+  mcpConnectShow: 'Client-Konfiguration anzeigen',
+  mcpConnectHide: 'Client-Konfiguration ausblenden',
+  mcpDuckDuckGoListNote: 'DuckDuckGo: keine Garantie, kann jederzeit ausfallen',
 } satisfies Record<string, PortalMessageValue>;
 
 export type PortalMessages = typeof de;
@@ -12035,6 +12046,7 @@ const en: PortalMessages = {
   mcpServerKindLabel: 'Kind',
   mcpServerEnabledLabel: 'Enabled',
   mcpServerGroupsLabel: 'Resource groups',
+  mcpServerNotesLabel: 'Notes',
   mcpKindWebSearch: 'Web search',
   mcpKindImages: 'Images',
   mcpKindContainer: 'Container',
@@ -12129,7 +12141,6 @@ const en: PortalMessages = {
   tokenMcpEffectiveEmpty: 'No server is usable right now.',
   tokenMcpCallsShow: 'Show recent MCP calls',
   tokenMcpCallsHide: 'Hide recent MCP calls',
-  tokenMcpCallsTitle: 'Recent MCP calls',
   mcpConnectTitle: 'Connect an MCP client',
   mcpConnectIntro:
     'Ready-made configurations to copy. They never contain the token itself: they read it from the OP_GATEWAY_TOKEN environment variable (VS Code prompts for it).',
@@ -12156,6 +12167,17 @@ const en: PortalMessages = {
   errorMcpTestUnavailable: 'The web search test is not available.',
   errorTokenMcpServerNotGranted: 'A selected MCP server is not granted to the token owner.',
   errorTokenMcpAccessInvalid: 'Invalid MCP access.',
+  errorMcpRequestFailed: 'The MCP request failed.',
+  errorMcpModuleCheckFailed: 'The state of the MCP module could not be read.',
+  errorMcpLimitInvalid: 'The limit must be a positive whole number.',
+  errorMcpTokenCallsFailed: 'The MCP calls of the token could not be read.',
+  errorServiceMcpServersFailed: 'The MCP servers of the service could not be read.',
+  errorResourceGroupMcpServerCandidatesFailed:
+    'The MCP server candidates of the group could not be read.',
+  mcpSecretUndoClear: 'Undo clearing',
+  mcpConnectShow: 'Show client configuration',
+  mcpConnectHide: 'Hide client configuration',
+  mcpDuckDuckGoListNote: 'DuckDuckGo: no guarantee, may stop working at any time',
 };
 
 export const messages: Record<Locale, PortalMessages> = { de, en };

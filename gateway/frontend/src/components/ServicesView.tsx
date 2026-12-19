@@ -83,7 +83,7 @@ export function ServicesView({
     | 'updateServiceToken'
     | 'usableVendorAccounts'
   > &
-    Partial<Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls'>>;
+    Partial<Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls' | 'connectBinaries'>>;
   models: ModelOption[];
   role: string;
   userId: string;

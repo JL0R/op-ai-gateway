@@ -5094,6 +5094,12 @@ describe('MCP i18n keys', () => {
       'mcp.test_unavailable',
       'token.mcp_server_not_granted',
       'token.mcp_access_invalid',
+      'mcp.request_failed',
+      'mcp.module_check_failed',
+      'mcp.limit_invalid',
+      'mcp.token_calls_failed',
+      'service.mcp_servers_failed',
+      'resource_group.mcp_server_candidates_failed',
       'system.mcp_call_retention_days_invalid',
     ]) {
       const err = new PortalApiError(400, code, 'raw backend text');

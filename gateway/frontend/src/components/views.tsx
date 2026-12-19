@@ -51,7 +51,6 @@ import { MirrorView } from './MirrorView';
 import { WorkloadContainersView } from './WorkloadContainersView';
 import { WorkloadContainerLogs } from './WorkloadContainerLogs';
 import { McpServersView } from './McpServersView';
-import { McpConnectPanel } from './McpConnectPanel';
 import { ResourceGroupsView } from './ResourceGroupsView';
 import { ServicesView } from './ServicesView';
 import { VendorAccountsView } from './VendorAccountsView';
@@ -192,7 +191,6 @@ export const viewRegistry: Record<View, ViewEntry> = {
           loading={ctx.loading}
         />
         <ConnectAppsSection t={ctx.t} api={ctx.api} />
-        {ctx.mcpEnabled && <McpConnectPanel t={ctx.t} api={ctx.api} />}
       </>
     ),
   },

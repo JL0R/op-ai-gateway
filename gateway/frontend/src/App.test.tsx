@@ -272,11 +272,11 @@ let netbirdRawCheckboxMock: boolean | null = null;
 // saved vendor_accounts_enabled in the System-settings PUT below flips it, like
 // the NetBird checkbox, so the shell's post-save re-fetch sees the new value.
 let vendorAccountsEnabledMock = false;
+// Drives GET /api/portal/mcp/enabled (the MCP module switch). null = the probe fails.
+let mcpEnabledMock: boolean | null = false;
 // Drives GET /api/portal/storage/enabled (the storage module probe; mirror_enabled
 // is the EFFECTIVE value). null = the probe fails. A saved storage_enabled /
 // mirror_enabled in the System-settings PUT below flips it.
-// Drives GET /api/portal/mcp/enabled (the MCP module switch). null = the probe fails.
-let mcpEnabledMock: boolean | null = false;
 let storageProbeMock: { storage_enabled: boolean; mirror_enabled: boolean } | null = {
   storage_enabled: false,
   mirror_enabled: false,

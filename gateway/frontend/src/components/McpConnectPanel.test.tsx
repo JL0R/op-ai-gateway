@@ -25,11 +25,11 @@ describe.each(['de', 'en'] as const)('McpConnectPanel [%s]', (locale) => {
         if (gatewayUrl === null) throw new Error('down');
         return manifest(gatewayUrl);
       }),
-      myMcpServers: vi.fn(async () => [
-        { id: 'm1', slug: 'websearch', name: 'Web', kind: 'builtin_web_search', approval: 'auto' },
-      ]),
     };
-    render(<McpConnectPanel t={t} api={api} />);
+    const servers = [
+      { id: 'm1', slug: 'websearch', name: 'Web', kind: 'builtin_web_search', approval: 'auto' },
+    ];
+    render(<McpConnectPanel t={t} api={api} servers={servers} />);
     return api;
   }
 
@@ -55,13 +55,13 @@ describe.each(['de', 'en'] as const)('McpConnectPanel [%s]', (locale) => {
 
   it('falls back to the page origin when the manifest fails', async () => {
     const api = setup(null);
-    await waitFor(() => expect(api.myMcpServers).toHaveBeenCalled());
+    await waitFor(() => expect(api.connectBinaries).toHaveBeenCalled());
     expect(screen.getByTestId('mcp-connect-claude-cli')).toHaveTextContent(
       `${window.location.origin}/mcp`,
     );
   });
 
-  it('switches every URL to a single server through the endpoint dropdown', async () => {
+  it('switches every URL to one of the effective servers through the endpoint dropdown', async () => {
     setup('https://gw.example');
     fireEvent.mouseDown(await screen.findByLabelText(t.mcpConnectEndpointLabel));
     fireEvent.click(await screen.findByRole('option', { name: /Web \(websearch\)/ }));

@@ -134,7 +134,7 @@ export function ServiceTokensSection({
     | 'updateServiceToken'
     | 'usableVendorAccounts'
   > &
-    Partial<Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls'>>;
+    Partial<Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls' | 'connectBinaries'>>;
   service: PortalService;
   models: ModelOption[];
   // The vendor-accounts MASTER flag (see TokenList): off hides the vendor-access
@@ -797,6 +797,9 @@ export function ServiceTokensSection({
                 grantedKey={service.id}
                 token={editingToken ?? undefined}
                 loadCalls={tokenMcpCalls}
+                connectApi={
+                  api.connectBinaries ? { connectBinaries: api.connectBinaries } : undefined
+                }
               />
             )}
           </DialogContent>

@@ -4,11 +4,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Box, Button, Chip, FormHelperText, Typography } from '@mui/material';
 import type { McpAccess, McpCall, McpServerRef } from '../api';
-import type { Translation } from './shared/types';
+import type { PortalApi, Translation } from './shared/types';
 import { mcpServerOptionLabel } from './shared/mcpLabels';
 import { MultiSelectField } from './shared/MultiSelectField';
 import { SelectField } from './shared/SelectField';
 import { McpCallsTable } from './McpCallsTable';
+import { McpConnectPanel } from './McpConnectPanel';
 
 // The MCP access state of a token form.
 export type McpAccessDraft = { access: McpAccess; serverIds: string[] };
@@ -49,6 +50,7 @@ export function TokenMcpAccessField({
   grantedKey,
   token,
   loadCalls,
+  connectApi,
 }: Readonly<{
   t: Translation;
   idPrefix: string;
@@ -67,11 +69,17 @@ export function TokenMcpAccessField({
   };
   // The recent calls of the token being edited.
   loadCalls?: (tokenId: string) => Promise<McpCall[]>;
+  // Offers the client snippets of the token (built from its effective servers).
+  connectApi?: Pick<PortalApi, 'connectBinaries'>;
 }>) {
   const [granted, setGranted] = useState<McpServerRef[] | null>(null);
   const loadRef = useRef(loadGranted);
   loadRef.current = loadGranted;
+  // The granted list feeds only the picker, so it loads once the selected mode is
+  // (or has been) chosen.
+  const needsGranted = value.access === 'selected';
   useEffect(() => {
+    if (!needsGranted) return;
     let live = true;
     setGranted(null);
     loadRef.current().then(
@@ -86,9 +94,10 @@ export function TokenMcpAccessField({
     return () => {
       live = false;
     };
-  }, [grantedKey]);
+  }, [grantedKey, needsGranted]);
 
   const [showCalls, setShowCalls] = useState(false);
+  const [showConnect, setShowConnect] = useState(false);
   const callsRef = useRef(loadCalls);
   callsRef.current = loadCalls;
   const tokenId = token?.id ?? '';
@@ -160,6 +169,28 @@ export function TokenMcpAccessField({
                 <Chip key={s.id} size="small" label={mcpServerOptionLabel(s)} />
               ))}
             </Box>
+          )}
+          {connectApi && effective.length > 0 && (
+            <>
+              <Box>
+                <Button
+                  type="button"
+                  size="small"
+                  variant="text"
+                  onClick={() => setShowConnect((v) => !v)}
+                >
+                  {showConnect ? t.mcpConnectHide : t.mcpConnectShow}
+                </Button>
+              </Box>
+              {showConnect && (
+                <McpConnectPanel
+                  t={t}
+                  api={connectApi}
+                  servers={effective}
+                  idPrefix={`${idPrefix}-mcp-connect`}
+                />
+              )}
+            </>
           )}
           {loadCalls && (
             <>

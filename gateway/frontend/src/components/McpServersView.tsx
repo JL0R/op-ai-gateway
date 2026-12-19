@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useCallback, useEffect, useState } from 'react';
-import { Box, Button } from '@mui/material';
+import { Box, Button, Typography } from '@mui/material';
 import AddIcon from '@mui/icons-material/Add';
 import DeleteIcon from '@mui/icons-material/Delete';
 import EditIcon from '@mui/icons-material/Edit';
@@ -10,7 +10,7 @@ import FactCheckIcon from '@mui/icons-material/FactCheck';
 import type { McpServer } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { ConfirmDialog } from './shared/ConfirmDialog';
-import { formatPortalError } from './shared/format';
+import { formatDate, formatPortalError } from './shared/format';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
 import { mcpKindLabel, mcpTestErrorLabel } from './shared/mcpLabels';
 import { PageTitle } from './shared/PageTitle';
@@ -114,6 +114,27 @@ export function McpServersView({
           label={r.enabled ? t.statusActive : t.statusDisabled}
         />
       ),
+    },
+    {
+      id: 'notes',
+      label: t.mcpServerNotesLabel,
+      value: (r) =>
+        r.kind === 'builtin_web_search' && r.settings.provider === 'duckduckgo'
+          ? t.mcpDuckDuckGoListNote
+          : '',
+      render: (r) =>
+        r.kind === 'builtin_web_search' && r.settings.provider === 'duckduckgo' ? (
+          <Box data-testid={`mcp-ddg-note-${r.id}`}>
+            <Typography variant="caption" color="warning.main" sx={{ display: 'block' }}>
+              {t.mcpDuckDuckGoListNote}
+            </Typography>
+            {r.provider_blocked_at && (
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                {t.mcpProviderBlockedAt(formatDate(r.provider_blocked_at, r.provider_blocked_at))}
+              </Typography>
+            )}
+          </Box>
+        ) : null,
     },
     {
       id: 'groups',

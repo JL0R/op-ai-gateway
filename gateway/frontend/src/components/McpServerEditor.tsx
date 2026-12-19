@@ -91,7 +91,7 @@ function McpSecretField({
             color="secondary"
             onClick={() => onChange({ value: '', cleared: !state.cleared })}
           >
-            {t.mcpSecretClear}
+            {state.cleared ? t.mcpSecretUndoClear : t.mcpSecretClear}
           </Button>
         </Box>
       )}
@@ -178,7 +178,9 @@ export function McpServerEditor({
     out.approval = approval;
     if (isWebSearch) {
       out.provider = provider;
-      out.searxng_url = searxngUrl.trim();
+      // Only the selected provider's settings are sent, so a hidden field cannot
+      // block the save. An empty URL / no secret key keeps nothing stale.
+      out.searxng_url = provider === 'searxng' ? searxngUrl.trim() : '';
       out.filter_mode = filterMode;
       out.domains = domainList;
       out.max_results = Number(maxResults);
@@ -186,9 +188,9 @@ export function McpServerEditor({
         fetchKib === initialFetchKib && initialFetchBytes
           ? initialFetchBytes
           : Number(fetchKib) * 1024;
-      const auth = secretValue(searxngAuth);
+      const auth = provider === 'searxng' ? secretValue(searxngAuth) : undefined;
       if (auth !== undefined) out.searxng_auth_header = auth;
-      const key = secretValue(braveKey);
+      const key = provider === 'brave' ? secretValue(braveKey) : undefined;
       if (key !== undefined) out.brave_api_key = key;
     } else {
       out.models = lines(models);

@@ -117,7 +117,7 @@ export function TokenList({
     | 'usableVendorAccounts'
     | 'vendorAccountGroups'
   > &
-    Partial<Pick<PortalApi, 'myMcpServers' | 'tokenMcpCalls'>>;
+    Partial<Pick<PortalApi, 'myMcpServers' | 'tokenMcpCalls' | 'connectBinaries'>>;
   tokens: PortalToken[];
   setTokens: Dispatch<SetStateAction<PortalToken[]>>;
   role: string;
@@ -944,6 +944,9 @@ export function TokenList({
                 grantedKey="me"
                 token={editing ? mode.edit : undefined}
                 loadCalls={tokenMcpCalls}
+                connectApi={
+                  api.connectBinaries ? { connectBinaries: api.connectBinaries } : undefined
+                }
               />
             )}
             <SearchableSelect
