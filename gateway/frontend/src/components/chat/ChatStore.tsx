@@ -16,6 +16,7 @@ import {
 import {
   NO_SPEECH_LANGUAGE,
   NO_SPEECH_STREAMING,
+  PortalApiError,
   type ActiveChatRun,
   type Chat,
   type ChatSummary,
@@ -906,7 +907,7 @@ export function ChatStoreProvider({
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [chatsLoading, setChatsLoading] = useState(true);
 
-  const { showError, showSuccess } = useToast();
+  const { showError, showInfo } = useToast();
 
   // A model is offered when the chat can send it something the gateway will
   // serve: a text request (chat completions, the openai flavor) or an image
@@ -1271,8 +1272,8 @@ export function ChatStoreProvider({
   localeRef.current = locale;
   const showErrorRef = useRef(showError);
   showErrorRef.current = showError;
-  const showSuccessRef = useRef(showSuccess);
-  showSuccessRef.current = showSuccess;
+  const showInfoRef = useRef(showInfo);
+  showInfoRef.current = showInfo;
   // Mirror the derived availability so the stable send/edit/regenerate callbacks
   // (which read via refs, not props) can gate on the latest value.
   const modelAvailableRef = useRef(modelAvailable);
@@ -1418,6 +1419,7 @@ export function ChatStoreProvider({
     refreshTranscript,
     onTerminal,
     onAwaitingApproval,
+    onAdoptedSettings,
     onTranscriptStale,
   } = runs;
 
@@ -1544,12 +1546,19 @@ export function ChatStoreProvider({
         : prev,
     );
   }, []);
+  // The always-allow is the gateway's (an approval answer may have set it from another tab):
+  // the active chat follows the stored value unless this tab's user has just set it, so a later
+  // autosave does not write a stale one back.
+  onAdoptedSettings((chatId, settings) => {
+    if (chatId !== activeChatIdRef.current || toolsAlwaysAllowTouchedRef.current) return;
+    setToolsAlwaysAllowState(
+      (settings as { tools_always_allow?: boolean }).tools_always_allow === true,
+    );
+  });
   onAwaitingApproval((chatId) => {
     setChatApprovalPending(chatId, true);
     const title = chatsRef.current.find((chat) => chat.id === chatId)?.title.trim();
-    showSuccessRef.current(
-      tRef.current.chatApprovalNotification(title || tRef.current.chatUntitled),
-    );
+    showInfoRef.current(tRef.current.chatApprovalNotification(title || tRef.current.chatUntitled));
   });
 
   useEffect(() => {
@@ -1804,9 +1813,15 @@ export function ChatStoreProvider({
         subscribeRun(chatId, res.run_id);
       } catch (err) {
         showErrorRef.current(formatPortalError(err, tRef.current));
+        // Nothing waits any more (answered in another tab, or denied by a newer message): bring
+        // the stored transcript in, which clears the stale controls.
+        if (err instanceof PortalApiError && err.code === 'chat.no_pending_approval') {
+          setChatApprovalPending(chatId, false);
+          void refreshTranscript(chatId);
+        }
       }
     },
-    [isRunning, chatBuffers, setChatApprovalPending, subscribeRun],
+    [isRunning, chatBuffers, setChatApprovalPending, subscribeRun, refreshTranscript],
   );
 
   // buildDoc/flushSave, the debounced-save effect, and the pagehide keepalive

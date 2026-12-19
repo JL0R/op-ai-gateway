@@ -13,9 +13,14 @@ import {
 } from 'react';
 import type { ReactNode } from 'react';
 
-type ToastSeverity = 'success' | 'error';
+type ToastSeverity = 'success' | 'error' | 'info';
 type ToastItem = { id: number; severity: ToastSeverity; message: string };
-type ToastApi = { showSuccess: (message: string) => void; showError: (message: string) => void };
+type ToastApi = {
+  showSuccess: (message: string) => void;
+  showError: (message: string) => void;
+  // A notice that needs the user's action (like a chat waiting for approval): stays until closed.
+  showInfo: (message: string) => void;
+};
 
 const ToastContext = createContext<ToastApi | null>(null);
 
@@ -68,6 +73,7 @@ export function ToastProvider({ children }: Readonly<{ children: ReactNode }>) {
     () => ({
       showSuccess: (message) => push('success', message),
       showError: (message) => push('error', message),
+      showInfo: (message) => push('info', message),
     }),
     [push],
   );

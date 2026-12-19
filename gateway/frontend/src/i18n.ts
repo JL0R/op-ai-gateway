@@ -337,6 +337,8 @@ const de = {
   chatApprovalTitle: 'Freigabe erforderlich',
   chatApprovalHint:
     'Das Modell möchte diese Werkzeuge aufrufen. Nicht beantwortete Aufrufe gelten als abgelehnt.',
+  chatApprovalHintAlways:
+    'Nicht beantwortete Aufrufe werden erlaubt, und alle weiteren Aufrufe in diesem Chat laufen ohne Rückfrage.',
   chatApprovalAllow: 'Erlauben',
   chatApprovalDeny: 'Ablehnen',
   chatApprovalSubmit: 'Entscheidungen senden',
@@ -6696,6 +6698,8 @@ const en: PortalMessages = {
   chatApprovalTitle: 'Approval required',
   chatApprovalHint:
     'The model wants to call these tools. Calls you leave unanswered count as denied.',
+  chatApprovalHintAlways:
+    'Calls you leave unanswered are allowed, and every further call in this chat runs without asking.',
   chatApprovalAllow: 'Allow',
   chatApprovalDeny: 'Deny',
   chatApprovalSubmit: 'Send decisions',

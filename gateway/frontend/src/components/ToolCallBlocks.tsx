@@ -179,7 +179,9 @@ function ApprovalControls({
       }}
     >
       <Typography sx={{ fontWeight: 700, fontSize: 13 }}>{t.chatApprovalTitle}</Typography>
-      <Typography sx={{ color: 'var(--muted)', fontSize: 12 }}>{t.chatApprovalHint}</Typography>
+      <Typography sx={{ color: 'var(--muted)', fontSize: 12 }}>
+        {always ? t.chatApprovalHintAlways : t.chatApprovalHint}
+      </Typography>
       {calls.map((call) => (
         <Stack
           key={call.id}

@@ -135,9 +135,8 @@ function isOpenAssistant(m: ChatUiMessage | undefined): m is ChatUiMessage {
 }
 
 // A run that ended on tool calls waiting for approval: the last round's assistant message (the
-// last one with tool calls) takes the ids among its calls that no tool message answers, and the
-// status `awaiting_approval` -- what the gateway has stored too, which the canonical refetch then
-// adopts. A trailing empty bubble (the stream's pending placeholder) is dropped.
+// last one with tool calls) takes the status `awaiting_approval`, which the gateway has stored
+// too, and the canonical refetch then adopts the document with its pending ids. A trailing empty bubble (the stream's pending placeholder) is dropped.
 function withPendingApproval(list: ChatUiMessage[]): ChatUiMessage[] {
   let next = list;
   const tail = next.at(-1);
@@ -152,15 +151,10 @@ function withPendingApproval(list: ChatUiMessage[]): ChatUiMessage[] {
     }
   }
   if (at < 0) return next;
-  const answered = new Set(
-    next
-      .slice(at + 1)
-      .filter((m) => m.role === 'tool')
-      .map((m) => m.toolCallId),
-  );
-  const pending = (next[at].toolCalls ?? []).map((c) => c.id).filter((id) => !answered.has(id));
+  // Which calls wait is the gateway's to say (a call that needs no approval ran, and its result
+  // event may have been missed), so the ids come with the canonical refetch that follows.
   const copy = next.slice();
-  copy[at] = { ...next[at], pendingApproval: pending, status: 'awaiting_approval' };
+  copy[at] = { ...next[at], status: 'awaiting_approval' };
   return copy;
 }
 
@@ -173,6 +167,10 @@ export type RunTerminalHandler = (chatId: string) => void;
 // Invoked when a chat's run ends `awaiting_approval`: it stopped at tool calls that need the user's
 // answer. The provider wires the page's notification and the chat list's badge through it.
 export type AwaitingApprovalHandler = (chatId: string) => void;
+
+// Invoked with the settings of the stored document each time the canonical transcript is adopted,
+// so state the gateway owns (the chat's always-allow) follows it.
+export type AdoptedSettingsHandler = (chatId: string, settings: unknown) => void;
 
 // Invoked around the post-terminal canonical refetch (adoptCanonicalTranscript)
 // with whether this chat's local transcript is KNOWN to match the server's
@@ -256,6 +254,8 @@ export type ChatRunsApi = {
   onTerminal: (cb: RunTerminalHandler) => void;
   // Register the awaiting-approval callback (exactly one, same shape as onTerminal).
   onAwaitingApproval: (cb: AwaitingApprovalHandler) => void;
+  // Register the adopted-settings callback (exactly one).
+  onAdoptedSettings: (cb: AdoptedSettingsHandler) => void;
   // Register the transcript-staleness callback (exactly one, same shape as
   // onTerminal above), wiring persistence's save suppression to the
   // post-terminal canonical refetch. See TranscriptStaleHandler.
@@ -292,6 +292,7 @@ export function useChatRuns(
   const [audioMutedChatIds, setAudioMutedChatIds] = useState<Set<string>>(new Set());
   const onTerminalRef = useRef<RunTerminalHandler | null>(null);
   const onAwaitingApprovalRef = useRef<AwaitingApprovalHandler | null>(null);
+  const onAdoptedSettingsRef = useRef<AdoptedSettingsHandler | null>(null);
   const onTranscriptStaleRef = useRef<TranscriptStaleHandler | null>(null);
 
   // Add/remove a chat from the running set (source of truth is runsRef; this
@@ -516,7 +517,9 @@ export function useChatRuns(
         return;
       }
       if (!owns()) return;
-      const canonical = normalizeDoc(full.content).messages;
+      const adopted = normalizeDoc(full.content);
+      const canonical = adopted.messages;
+      onAdoptedSettingsRef.current?.(chatId, adopted.settings);
       if (canonical.length > 0) {
         chatBuffersRef.current.set(chatId, canonical);
         if (chatId === activeChatIdRef.current) {
@@ -711,16 +714,20 @@ export function useChatRuns(
           if (!callId) return;
           updateChatMessages(chatId, (prev) => {
             if (prev.some((m) => m.role === 'tool' && m.toolCallId === callId)) return prev;
-            return [
-              ...prev,
-              {
-                id: nextId(),
-                role: 'tool',
-                content: r.content ?? '',
-                toolCallId: callId,
-                outcome: r.outcome,
-              },
-            ];
+            const toolMessage: ChatUiMessage = {
+              id: nextId(),
+              role: 'tool',
+              content: r.content ?? '',
+              toolCallId: callId,
+              outcome: r.outcome,
+            };
+            // A continuation run's first snapshot opens an empty bubble before the approved
+            // calls' results arrive: the results belong before it, with their round.
+            const tail = prev.at(-1);
+            if (isOpenAssistant(tail) && tail.content.length === 0 && !tail.reasoning) {
+              return [...prev.slice(0, -1), toolMessage, tail];
+            }
+            return [...prev, toolMessage];
           });
         });
         // A streaming speech run's audio, one chunk per event. Played as it arrives and
@@ -893,6 +900,10 @@ export function useChatRuns(
     onTerminalRef.current = cb;
   }, []);
 
+  const onAdoptedSettings = useCallback((cb: AdoptedSettingsHandler) => {
+    onAdoptedSettingsRef.current = cb;
+  }, []);
+
   const onAwaitingApproval = useCallback((cb: AwaitingApprovalHandler) => {
     onAwaitingApprovalRef.current = cb;
   }, []);
@@ -920,6 +931,7 @@ export function useChatRuns(
     refreshTranscript,
     onTerminal,
     onAwaitingApproval,
+    onAdoptedSettings,
     onTranscriptStale,
   };
 }
