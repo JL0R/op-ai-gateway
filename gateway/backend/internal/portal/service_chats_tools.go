@@ -546,3 +546,28 @@ func canonicalCallKeys(raw json.RawMessage) json.RawMessage {
 	}
 	return out
 }
+
+// StoredBlobRounds swaps, in place, the inline image urls of the rounds' tool
+// results for the gateway urls a write stored them under (urls, from
+// CheckpointToolAssistant). The loop keeps the reference from then on, so a
+// later write finds the blob already stored instead of storing the bytes again.
+// A url the map does not name is left as it is.
+func StoredBlobRounds(rounds []ToolRound, urls map[string]string) {
+	if len(urls) == 0 {
+		return
+	}
+	swap := func(_ blobPartKind, url string) (string, json.RawMessage, error) {
+		if ref, ok := urls[url]; ok {
+			return ref, nil, nil
+		}
+		return url, nil, nil
+	}
+	for i := range rounds {
+		for j := range rounds[i].ToolResults {
+			res := &rounds[i].ToolResults[j]
+			if out, changed, err := rewriteBlobParts(res.Content, imagePartKind, swap); err == nil && changed {
+				res.Content = out
+			}
+		}
+	}
+}

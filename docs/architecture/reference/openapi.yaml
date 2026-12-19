@@ -2125,8 +2125,9 @@ paths:
       document's settings.audio (a speech thread) is a ChatAudioSettings
       (below), including the retention keep_last_audio of the audio answer
       lifecycle (ADR-071); settings.mcp_server_ids (the chat's MCP server
-      selection, empty means no tools) and settings.tools_always_allow drive the
-      backend tool loop (ADR-172), and the listing reports pending_approval
+      selection, empty means no tools) and settings.tools_always_allow
+      (server-owned: a run start that omits it keeps the stored value) drive
+      the backend tool loop (ADR-172), and the listing reports pending_approval
       for a chat whose last tool round waits for an answer; PUT is refused with 409 portal.chat_run_active while
       a run is active for the chat. The audio of a stored answer is removed
       through the two audio sub-paths below, never by writing the document.
@@ -2233,6 +2234,9 @@ paths:
         stored with pending_approval); a waiting call without a decision counts
         as denied, and a denied call is answered with the tool error
         denied_by_user. always_allow_chat sets the chat's tools_always_allow.
+        The continuation runs as the answering caller: a bearer token allows
+        only calls on servers in its own MCP set (an allowed call outside it
+        is refused unknown_tool).
         The answer claims the waiting calls in one document write (under a
         per-chat lock, with the run reserved first) and starts a continuation
         run under the normal run limits: 201 {run_id, chat_id, status, elapsed_ms}
@@ -2275,10 +2279,13 @@ paths:
       summary: MCP servers a chat may use
       description: >
         {data: [{id, slug, name, kind, approval}]}: the servers the chat's tool
-        loop may offer, the effective set of the chat's run-as token when one is
-        set (an unusable token yields an empty list) or else the owner's granted
-        servers. An empty list while the MCP module is off. 404
-        portal.chat_not_found for a missing chat or another owner's.
+        loop may offer to the caller asking. A session caller gets the
+        effective set of the chat's run-as token when one is set, or else the
+        owner's granted servers; a bearer-token caller gets its own token's
+        effective MCP set, intersected with the run-as set when one is set
+        (mcp_access none yields an empty list). An unusable run-as token or the
+        MCP module being off yields an empty list. 404 portal.chat_not_found
+        for a missing chat or another owner's.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

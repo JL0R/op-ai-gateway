@@ -486,16 +486,39 @@ type ChatRunSettings struct {
 	VoiceChat json.RawMessage `json:"voice_chat,omitempty"`
 	// McpServerIDs are the MCP servers whose tools a text run offers the model
 	// (the chat's picker). Empty or absent means no tools. The run narrows them
-	// to the run principal's effective set (the owner's full grant, or the
-	// run-as token's MCP access) on every round, so an id that stopped being
+	// to the servers the run's caller may use (a session caller: the owner's
+	// full grant or the run-as token's set; a bearer caller: its own token's
+	// set, within the run-as set) on every round, so an id that stopped being
 	// usable just drops out. Declared after VoiceChat and omitted when empty, so
 	// a chat without tools keeps its serialized bytes.
 	McpServerIDs []string `json:"mcp_server_ids,omitempty"`
 	// ToolsAlwaysAllow is the chat's "always allow": every tool call runs
 	// without asking, also on servers whose approval is required. Off by
-	// default; the user toggles it in the chat or with always_allow_chat on an
-	// approval answer.
-	ToolsAlwaysAllow bool `json:"tools_always_allow,omitempty"`
+	// default. It is server-owned: a send whose settings omit it (nil) keeps the
+	// stored value, and only an explicit value in the settings or an approval
+	// answer's always_allow_chat changes it. Stored only when on.
+	ToolsAlwaysAllow *bool `json:"tools_always_allow,omitempty"`
+}
+
+// AlwaysAllowsTools reports whether the chat runs every tool call without
+// asking (ToolsAlwaysAllow set and true).
+func (c ChatRunSettings) AlwaysAllowsTools() bool {
+	return c.ToolsAlwaysAllow != nil && *c.ToolsAlwaysAllow
+}
+
+// storedToolsAlwaysAllow is the ToolsAlwaysAllow a send stores: the submitted
+// value when the settings name one, the stored one otherwise; nil (omitted)
+// for off, so a chat that never turned it on keeps its bytes.
+func storedToolsAlwaysAllow(submitted, stored *bool) *bool {
+	v := stored
+	if submitted != nil {
+		v = submitted
+	}
+	if v == nil || !*v {
+		return nil
+	}
+	on := true
+	return &on
 }
 
 // ChatImageSettings are the image-generation knobs a portal "image" thread
@@ -846,8 +869,9 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 	// same reason, and unconditionally: they are the stored document's (see
 	// ChatRunSettings.VoiceChat), never the run body's.
 	var stored struct {
-		Kind      string          `json:"kind"`
-		VoiceChat json.RawMessage `json:"voice_chat"`
+		Kind             string          `json:"kind"`
+		VoiceChat        json.RawMessage `json:"voice_chat"`
+		ToolsAlwaysAllow *bool           `json:"tools_always_allow"`
 	}
 	if len(doc.Settings) > 0 {
 		_ = json.Unmarshal(doc.Settings, &stored) // best-effort: a malformed blob leaves the kind unpinned, which is the pre-feature behaviour
@@ -856,6 +880,8 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 		req.Settings.Kind = stored.Kind
 	}
 	req.Settings.VoiceChat = liftedVoiceChat(stored.VoiceChat)
+	// The chat's always-allow is server-owned in the same way: omitted keeps it.
+	req.Settings.ToolsAlwaysAllow = storedToolsAlwaysAllow(req.Settings.ToolsAlwaysAllow, stored.ToolsAlwaysAllow)
 	// Image settings belong to an image thread only. Clearing them for any other
 	// kind keeps a text thread's persisted settings byte-identical even against a
 	// raw API client that submits them (ChatRunSettings is the POST body
@@ -1268,27 +1294,38 @@ type SpokenSection struct {
 }
 
 func (s *Service) CheckpointAssistant(ctx context.Context, owner auth.Token, chatID string, turn AssistantTurn) error {
+	_, err := s.writeAssistant(ctx, owner, chatID, turn, "pending")
+	return err
+}
+
+// CheckpointToolAssistant is CheckpointAssistant for the tool loop: it also
+// returns the gateway url each inline image of the turn was stored under (data
+// url -> gateway url), so the loop can hold the reference instead of the bytes
+// (StoredBlobRounds) and the next write reuses the blob rather than storing it
+// again. The map is empty when nothing was stored and nil on an error.
+func (s *Service) CheckpointToolAssistant(ctx context.Context, owner auth.Token, chatID string, turn AssistantTurn) (map[string]string, error) {
 	return s.writeAssistant(ctx, owner, chatID, turn, "pending")
 }
 
 func (s *Service) CommitAssistant(ctx context.Context, owner auth.Token, chatID string, turn AssistantTurn, status string) error {
-	return s.writeAssistant(ctx, owner, chatID, turn, status)
+	_, err := s.writeAssistant(ctx, owner, chatID, turn, status)
+	return err
 }
 
 // writeAssistant upserts the trailing assistant message: if the last message is
 // already an assistant turn it is replaced; otherwise one is appended. Preserves
 // the message id across checkpoints.
-func (s *Service) writeAssistant(ctx context.Context, owner auth.Token, chatID string, turn AssistantTurn, status string) error {
+func (s *Service) writeAssistant(ctx context.Context, owner auth.Token, chatID string, turn AssistantTurn, status string) (map[string]string, error) {
 	row, err := s.chats.ChatByID(ctx, chatID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if row.UserID != owner.UserID {
-		return ErrChatNotFound
+		return nil, ErrChatNotFound
 	}
 	content, err := s.openChat(row)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	doc := parseChatDoc(content)
 
@@ -1319,7 +1356,7 @@ func (s *Service) writeAssistant(ctx context.Context, owner auth.Token, chatID s
 		}
 		msgs, err := s.buildRoundMessages(ctx, chatID, roundMessageID(id, k), roundStatus, round)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		doc.Messages = append(doc.Messages, msgs...)
 	}
@@ -1330,7 +1367,7 @@ func (s *Service) writeAssistant(ctx context.Context, owner auth.Token, chatID s
 		}
 		raw, err := buildAssistantMessage(finalID, status, turn)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		doc.Messages = append(doc.Messages, raw)
 	}
@@ -1467,19 +1504,19 @@ func buildAssistantMessage(id, status string, turn AssistantTurn) (json.RawMessa
 // keep_last_audio are rewritten to the not-stored marker and their blobs deleted in
 // the very save that writes the document. A thread with no retention set (every
 // legacy one, and a voice thread) prunes nothing.
-func (s *Service) commitTurnWithRetention(ctx context.Context, chatID string, row store.ChatRow, doc chatDoc, turn AssistantTurn, status string, newTurnFrom int) error {
+func (s *Service) commitTurnWithRetention(ctx context.Context, chatID string, row store.ChatRow, doc chatDoc, turn AssistantTurn, status string, newTurnFrom int) (map[string]string, error) {
 	keep, keepSet := storedKeepLastAudio(doc.Settings)
 	storeNone := keepSet && keep == 0
 	aborted := turn.AudioAnswer && status == "canceled"
 	dropStreamed := turn.AudioAnswer && status == "complete" && storeNone && turn.AudioStreamed
 	if aborted || dropStreamed {
 		if err := markNewestAnswerNotStored(&doc); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	blobs, err := s.extractChatBlobs(ctx, chatID, &doc, newTurnFrom)
+	blobs, urls, err := s.extractChatBlobURLs(ctx, chatID, &doc, newTurnFrom)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var deleteBlobIDs []string
 	if turn.AudioAnswer && status == "complete" && storeNone && !turn.AudioStreamed {
@@ -1488,7 +1525,7 @@ func (s *Service) commitTurnWithRetention(ctx context.Context, chatID string, ro
 		deleteBlobIDs, err = pruneForRetention(&doc)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Tool results are the first thing to give when the document nears its cap
 	// (see the chat tool calling chapter): the answer must not fail with portal.chat_too_large because of
@@ -1496,7 +1533,10 @@ func (s *Service) commitTurnWithRetention(ctx context.Context, chatID string, ro
 	capBytes := float64(MaxChatContentBytes)
 	budget := int(ToolResultCompactAt*capBytes) - len(doc.Settings) - 64
 	doc.Messages = compactOldToolResults(doc.Messages, budget)
-	return s.commitChatRun(ctx, row, row.Title, doc, blobs, deleteBlobIDs)
+	if err := s.commitChatRun(ctx, row, row.Title, doc, blobs, deleteBlobIDs); err != nil {
+		return nil, err
+	}
+	return urls, nil
 }
 
 // defaultVoiceSystemPrompt is the built-in voice system prompt: the voice half of the one system
@@ -1797,7 +1837,8 @@ func (s *Service) CommitVoiceTurn(ctx context.Context, owner auth.Token, chatID,
 		return err
 	}
 	doc.Messages = append(doc.Messages, userMsg, assistantMsg)
-	return s.commitTurnWithRetention(ctx, chatID, row, doc, turn, status, newTurnFrom)
+	_, err = s.commitTurnWithRetention(ctx, chatID, row, doc, turn, status, newTurnFrom)
+	return err
 }
 
 // healReasoningEffort returns the settings' reasoning level when the model the

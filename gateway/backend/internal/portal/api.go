@@ -129,6 +129,7 @@ type API interface {
 	ChatModelSupport(context.Context, auth.Token, ChatRunSettings) (bool, bool)
 	ChatPendingApproval(context.Context, auth.Token, string) ([]string, error)
 	CheckpointAssistant(context.Context, auth.Token, string, AssistantTurn) error
+	CheckpointToolAssistant(context.Context, auth.Token, string, AssistantTurn) (map[string]string, error)
 	ClaudeAliasTarget(context.Context, auth.Token, string) (string, bool)
 	SetVendorAccountGroupMembers(context.Context, auth.Token, string, []string) (VendorAccountGroupDTO, error)
 	UpdateVendorAccountGroup(context.Context, auth.Token, string, UpdateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)

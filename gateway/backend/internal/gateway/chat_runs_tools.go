@@ -50,6 +50,9 @@ const (
 	toolErrInvalidArguments = "invalid_arguments"
 	toolErrUnknownTool      = "unknown_tool"
 	toolErrUpstream         = "upstream_error"
+	// toolCanceled is the error text and the stored outcome of a call the run's
+	// cancel (the user's Stop, a chat delete) cut short or never reached.
+	toolCanceled = "canceled"
 )
 
 // runToolCall is the call of a tool_call event.
@@ -66,18 +69,37 @@ func needsApproval(t mcpgw.NamedTool, alwaysAllow bool) bool {
 	return t.Approval == mcpconf.ApprovalRequired && !alwaysAllow
 }
 
-// chatPrincipal is the MCP principal of a chat run: the run-as token when the
-// chat has one (its own MCP access applies), otherwise the owner with the full
-// grant. A run-as token that is no longer usable is an error.
-func (s *Server) chatPrincipal(ctx context.Context, owner auth.Token, settings portal.ChatRunSettings) (mcpgw.Principal, error) {
-	if id := strings.TrimSpace(settings.RunAsTokenID); id != "" {
-		runAs, err := s.Portal.AuthorizeRunAsToken(ctx, owner, id)
-		if err != nil {
-			return mcpgw.Principal{}, err
-		}
-		return mcpgw.Principal{Token: runAs}, nil
+// chatPrincipal is the MCP principal of a chat run, and a bound on the servers
+// it may use. The caller is who started the run (or answered its approvals).
+// The full grant belongs to an interactive session caller only (no token id):
+// a bearer-token caller acts as its own token, so its mcp_access and selection
+// apply as on /mcp. A chat's run-as token is the principal when one is set; a
+// bearer caller then also bounds it by the caller's own effective set (bound
+// non-nil, possibly empty), so a run never reaches a server the calling token
+// could not. bound nil means no bound beyond the principal's own. A run-as
+// token that is no longer usable is an error.
+func (s *Server) chatPrincipal(ctx context.Context, caller auth.Token, settings portal.ChatRunSettings) (p mcpgw.Principal, bound []string, err error) {
+	session := caller.ID == ""
+	id := strings.TrimSpace(settings.RunAsTokenID)
+	if id == "" {
+		return mcpgw.Principal{Token: caller, FullGrant: session}, nil, nil
 	}
-	return mcpgw.Principal{Token: owner, FullGrant: true}, nil
+	runAs, err := s.Portal.AuthorizeRunAsToken(ctx, caller, id)
+	if err != nil {
+		return mcpgw.Principal{}, nil, err
+	}
+	if session {
+		return mcpgw.Principal{Token: runAs}, nil, nil
+	}
+	own, err := s.mcpDirectory.McpEffectiveServers(ctx, caller, false)
+	if err != nil {
+		return mcpgw.Principal{}, nil, err
+	}
+	bound = make([]string, 0, len(own))
+	for _, srv := range own {
+		bound = append(bound, srv.ID)
+	}
+	return mcpgw.Principal{Token: runAs}, bound, nil
 }
 
 // chatSelection is a chat's server selection as ListTools takes it: trimmed,
@@ -95,17 +117,24 @@ func chatSelection(ids []string) []string {
 }
 
 // chatRunTools is the principal of a chat run and the tools of its selection
-// that principal may call now. Without the MCP core, a selection, or a usable
-// principal, or when listing fails, there are no tools.
-func (s *Server) chatRunTools(ctx context.Context, owner auth.Token, settings portal.ChatRunSettings) (mcpgw.Principal, []mcpgw.NamedTool) {
+// that principal may call now (within the caller's bound, see chatPrincipal).
+// Without the MCP core, a selection, or a usable principal, or when listing
+// fails, there are no tools.
+func (s *Server) chatRunTools(ctx context.Context, caller auth.Token, settings portal.ChatRunSettings) (mcpgw.Principal, []mcpgw.NamedTool) {
 	ids := chatSelection(settings.McpServerIDs)
-	if s.mcp == nil || len(ids) == 0 {
+	if s.mcp == nil || s.mcpDirectory == nil || len(ids) == 0 {
 		return mcpgw.Principal{}, nil
 	}
-	p, err := s.chatPrincipal(ctx, owner, settings)
+	p, bound, err := s.chatPrincipal(ctx, caller, settings)
 	if err != nil {
-		slog.WarnContext(ctx, "chat run: the run-as token cannot use tools", "error", err)
+		slog.WarnContext(ctx, "chat run: the run's principal cannot use tools", "error", err)
 		return mcpgw.Principal{}, nil
+	}
+	if bound != nil {
+		ids = slices.DeleteFunc(ids, func(id string) bool { return !slices.Contains(bound, id) })
+		if len(ids) == 0 {
+			return p, nil
+		}
 	}
 	tools, err := s.mcp.ListTools(ctx, p, ids)
 	if err != nil {
@@ -147,7 +176,7 @@ type toolLoop struct {
 	vision      bool
 	alwaysAllow bool
 	history     []portal.ChatAPIMessage
-	calls       int // calls run (or answered at the limit) in this answer
+	calls       int // calls answered in this answer (run or answered locally)
 
 	mu     sync.Mutex // guards rounds against the checkpoint goroutine
 	rounds []portal.ToolRound
@@ -167,7 +196,7 @@ func (s *Server) executeToolRun(ctx context.Context, owner auth.Token, run *Chat
 		s.executeTextRun(ctx, owner, run, prep)
 		return
 	}
-	l := &toolLoop{s: s, owner: owner, run: run, prep: prep, alwaysAllow: prep.Settings.ToolsAlwaysAllow, byName: map[string]mcpgw.NamedTool{}}
+	l := &toolLoop{s: s, owner: owner, run: run, prep: prep, alwaysAllow: prep.Settings.AlwaysAllowsTools(), byName: map[string]mcpgw.NamedTool{}}
 	var tools []mcpgw.NamedTool
 	l.principal, tools = s.chatRunTools(ctx, owner, prep.Settings)
 	for _, t := range tools {
@@ -187,13 +216,20 @@ func (s *Server) executeToolRun(ctx context.Context, owner auth.Token, run *Chat
 		return
 	}
 	l.history = slices.Clone(prep.History)
-	l.stop = l.startCheckpoints()
-	if cont != nil {
+	var pending []string
+	if cont != nil && len(cont.Rounds) > 0 {
+		// The claim took the waiting ids off the document; the loop holds them
+		// here, so no checkpoint writes them back while they are answered.
 		l.rounds = cloneRounds(cont.Rounds)
+		last := &l.rounds[len(l.rounds)-1]
+		pending, last.PendingApproval = last.PendingApproval, nil
 		for _, r := range l.rounds {
 			l.calls += len(r.ToolResults)
 		}
-		if !l.resolvePending(ctx, cont.Allowed) {
+	}
+	l.stop = l.startCheckpoints()
+	if cont != nil {
+		if !l.resolvePending(ctx, pending, cont.Allowed) {
 			l.finishCtx(ctx)
 			return
 		}
@@ -383,10 +419,12 @@ func toolArguments(raw string) (json.RawMessage, bool) {
 	return b, false
 }
 
-// executeRound answers the last round's calls in order: auto calls run (up to
-// chatMaxToolCalls in the answer), calls needing approval are returned as
-// pending, unknown names and bad arguments get a tool error. It stops at a
-// cancelled context, leaving the rest unanswered.
+// executeRound answers the last round's calls in order: unknown names and bad
+// arguments get a tool error (and a call record), a call over chatMaxToolCalls
+// is answered tool_call_limit, calls needing approval are returned as pending
+// (each holds its place in the budget, so an approval is never asked for a
+// call that could only be refused), and auto calls run. It stops at a
+// cancelled context, leaving the rest to finishCtx.
 func (l *toolLoop) executeRound(ctx context.Context, names []string) (pending []string) {
 	l.mu.Lock()
 	calls := slices.Clone(l.rounds[len(l.rounds)-1].ToolCalls)
@@ -400,9 +438,12 @@ func (l *toolLoop) executeRound(ctx context.Context, names []string) (pending []
 		var res portal.StoredToolResult
 		switch {
 		case !known:
-			res = toolErrorResult(call.ID, toolErrUnknownTool, names[i], mcpgw.OutcomeRefused)
+			res = l.refuseLocal(ctx, call.ID, names[i])
 		case !validArgs:
+			l.recordLocal(ctx, names[i], mcpgw.OutcomeToolError, toolErrInvalidArguments)
 			res = toolErrorResult(call.ID, toolErrInvalidArguments, "the arguments must be a JSON object", mcpgw.OutcomeToolError)
+		case l.calls+len(pending) >= chatMaxToolCalls:
+			res = toolErrorResult(call.ID, toolErrCallLimit, "", mcpgw.OutcomeToolError)
 		case needsApproval(t, l.alwaysAllow):
 			pending = append(pending, call.ID)
 			continue
@@ -414,15 +455,38 @@ func (l *toolLoop) executeRound(ctx context.Context, names []string) (pending []
 	return pending
 }
 
-// resolvePending answers the calls the last round waits for, as the user
-// decided: allowed ones run, denied ones get the tool error denied_by_user.
-// It returns false when the run was cancelled meanwhile.
-func (l *toolLoop) resolvePending(ctx context.Context, allowed map[string]bool) bool {
+// refuseLocal answers a call of a tool the run cannot offer (a name the model
+// made up, or one outside the caller's set) as /mcp refuses it: the
+// unknown-tool error, with a refused call record.
+func (l *toolLoop) refuseLocal(ctx context.Context, id, name string) portal.StoredToolResult {
+	l.recordLocal(ctx, name, mcpgw.OutcomeRefused, toolErrUnknownTool)
+	return toolErrorResult(id, toolErrUnknownTool, name, mcpgw.OutcomeRefused)
+}
+
+// recordLocal leaves the call record of a call the loop answered itself. A run
+// without a principal (its run-as token stopped authorizing) has no one to
+// record it for.
+func (l *toolLoop) recordLocal(ctx context.Context, name, outcome, code string) {
+	if l.principal.Token.UserID == "" && !l.principal.Token.IsService() {
+		return
+	}
+	l.s.mcp.RecordLocalCall(ctx, l.principal, mcpgw.EndpointChat, name, outcome, code)
+}
+
+// resolvePending answers the calls the last round waited for, as the user
+// decided: allowed ones run (their place in the call budget was held when
+// they were parked), denied ones get the tool error denied_by_user, and a call
+// the answering caller cannot reach is refused. It returns false when the run
+// was cancelled meanwhile; finishCtx answers what is left.
+func (l *toolLoop) resolvePending(ctx context.Context, pending []string, allowed map[string]bool) bool {
+	if len(l.rounds) == 0 {
+		return ctx.Err() == nil
+	}
 	l.mu.Lock()
-	last := l.rounds[len(l.rounds)-1]
+	calls := slices.Clone(l.rounds[len(l.rounds)-1].ToolCalls)
 	l.mu.Unlock()
-	for _, call := range last.ToolCalls {
-		if !slices.Contains(last.PendingApproval, call.ID) {
+	for _, call := range calls {
+		if !slices.Contains(pending, call.ID) {
 			continue
 		}
 		if ctx.Err() != nil {
@@ -435,26 +499,23 @@ func (l *toolLoop) resolvePending(ctx context.Context, allowed map[string]bool) 
 		case !allowed[call.ID]:
 			res = toolErrorResult(call.ID, portal.ToolDeniedByUser, "", mcpgw.OutcomeToolError)
 		case !known:
-			res = toolErrorResult(call.ID, toolErrUnknownTool, name, mcpgw.OutcomeRefused)
+			res = l.refuseLocal(ctx, call.ID, name)
 		default:
 			res = l.callTool(ctx, call.ID, name, call.Arguments)
 		}
 		l.addResult(res)
 	}
-	l.mu.Lock()
-	l.rounds[len(l.rounds)-1].PendingApproval = nil
-	l.mu.Unlock()
 	l.checkpoint()
 	return ctx.Err() == nil
 }
 
-// callTool runs one call in-process, within the answer's call limit.
+// callTool runs one call in-process. A call the run's cancel cut short is
+// answered canceled, not as a failure of the server.
 func (l *toolLoop) callTool(ctx context.Context, id, name string, args json.RawMessage) portal.StoredToolResult {
-	if l.calls >= chatMaxToolCalls {
-		return toolErrorResult(id, toolErrCallLimit, "", mcpgw.OutcomeToolError)
-	}
-	l.calls++
 	res, err := l.s.mcp.CallTool(ctx, l.principal, mcpgw.EndpointChat, name, args)
+	if ctx.Err() != nil && (err != nil || res.IsError) {
+		return toolErrorResult(id, toolCanceled, "", toolCanceled)
+	}
 	if err != nil {
 		slog.WarnContext(ctx, "chat run: a tool call failed", "tool", name, "error", err)
 		return toolErrorResult(id, toolErrUpstream, "", mcpgw.OutcomeUpstreamError)
@@ -462,11 +523,13 @@ func (l *toolLoop) callTool(ctx context.Context, id, name string, args json.RawM
 	return storedToolResult(id, res)
 }
 
-// addResult appends a result to the last round and announces it.
+// addResult appends a result to the last round, counts it against the call
+// budget and announces it.
 func (l *toolLoop) addResult(res portal.StoredToolResult) {
 	l.mu.Lock()
 	r := &l.rounds[len(l.rounds)-1]
 	r.ToolResults = append(r.ToolResults, res)
+	l.calls++
 	l.mu.Unlock()
 	l.run.publishEvent(runEvent{
 		Event: "tool_result", Type: "tool_result", CallID: res.ToolCallID, Outcome: res.Outcome,
@@ -589,11 +652,18 @@ func (l *toolLoop) checkpoint() {
 	m := l.run.currentMetrics()
 	ctx, cancel := context.WithTimeout(context.Background(), chatRunCommitTimeout)
 	defer cancel()
-	_ = l.s.Portal.CheckpointAssistant(ctx, l.owner, l.run.ChatID, portal.AssistantTurn{
+	urls, err := l.s.Portal.CheckpointToolAssistant(ctx, l.owner, l.run.ChatID, portal.AssistantTurn{
 		Reasoning: reasoning, Content: content, TTFTMs: m.TTFTMs, ReasoningMs: m.ReasoningMs,
 		CharsPerSecond: m.CharsPerSecond, TokensPerSecond: m.TokensPerSecond,
 		Rounds: l.roundsSnapshot(),
 	})
+	if err == nil && len(urls) > 0 {
+		// Hold the stored references from now on: the next write (a tick, the
+		// next round, the commit) reuses each blob instead of storing it again.
+		l.mu.Lock()
+		portal.StoredBlobRounds(l.rounds, urls)
+		l.mu.Unlock()
+	}
 }
 
 // startCheckpoints writes a checkpoint every runCheckpointInterval until the
@@ -632,11 +702,36 @@ func (l *toolLoop) finish(status, errMsg string) {
 }
 
 // finishCtx finishes a run whose context ended: its deadline is a timeout,
-// anything else the user's (or a delete's) cancel.
+// anything else the user's (or a delete's) cancel. Every call of the last
+// round still without a result (not reached, or claimed by an approval and not
+// yet run) is answered canceled first, so nothing is silently lost and the
+// stored answer replays as it reads.
 func (l *toolLoop) finishCtx(ctx context.Context) {
+	l.answerUnanswered()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		l.finish("error", runTimedOutMessage)
 		return
 	}
 	l.finish("canceled", "")
+}
+
+// answerUnanswered gives every call of the last round that has no result (and
+// does not wait for approval) the canceled tool error.
+func (l *toolLoop) answerUnanswered() {
+	l.mu.Lock()
+	if len(l.rounds) == 0 {
+		l.mu.Unlock()
+		return
+	}
+	last := l.rounds[len(l.rounds)-1]
+	l.mu.Unlock()
+	answered := map[string]bool{}
+	for _, res := range last.ToolResults {
+		answered[res.ToolCallID] = true
+	}
+	for _, call := range last.ToolCalls {
+		if !answered[call.ID] && !slices.Contains(last.PendingApproval, call.ID) {
+			l.addResult(toolErrorResult(call.ID, toolCanceled, "", toolCanceled))
+		}
+	}
 }

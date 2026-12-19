@@ -157,13 +157,21 @@ func (k blobPartKind) accepts(mediaType string) bool {
 // refused turn stores nothing. The caller seals the rewritten document and
 // persists it with the returned blobs in one SaveChatWithBlobs.
 func (s *Service) extractChatBlobs(ctx context.Context, chatID string, doc *chatDoc, verifyFrom int) ([]store.ChatBlob, error) {
-	x := &blobExtraction{s: s, ctx: ctx, chatID: chatID, now: s.clock().UTC(), verified: map[string]struct{}{}}
+	blobs, _, err := s.extractChatBlobURLs(ctx, chatID, doc, verifyFrom)
+	return blobs, err
+}
+
+// extractChatBlobURLs is extractChatBlobs that also returns which gateway url
+// each extracted data url became (data url -> gateway url). The same data url
+// appearing twice in one document is stored once.
+func (s *Service) extractChatBlobURLs(ctx context.Context, chatID string, doc *chatDoc, verifyFrom int) ([]store.ChatBlob, map[string]string, error) {
+	x := &blobExtraction{s: s, ctx: ctx, chatID: chatID, now: s.clock().UTC(), verified: map[string]struct{}{}, stored: map[string]string{}}
 	var rewritten []json.RawMessage
 	for i, msg := range doc.Messages {
 		x.verify = i >= verifyFrom
 		out, changed, err := x.message(msg)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !changed {
 			continue
@@ -176,7 +184,7 @@ func (s *Service) extractChatBlobs(ctx context.Context, chatID string, doc *chat
 	if rewritten != nil {
 		doc.Messages = rewritten
 	}
-	return x.blobs, nil
+	return x.blobs, x.stored, nil
 }
 
 // blobExtraction is one extractChatBlobs call's state.
@@ -192,6 +200,8 @@ type blobExtraction struct {
 	// history that references one image several times asks the store once.
 	verified map[string]struct{}
 	blobs    []store.ChatBlob
+	// stored maps each data url already extracted to its gateway url.
+	stored map[string]string
 }
 
 // message rewrites the image and audio parts of one message. The object is rebuilt only
@@ -255,6 +265,9 @@ func (x *blobExtraction) url(kind blobPartKind, url string) (string, error) {
 // store decodes one data url of a part of the given kind into a new chat_blobs
 // entry and returns the gateway url that replaces it.
 func (x *blobExtraction) store(kind blobPartKind, url string) (string, error) {
+	if ref, ok := x.stored[url]; ok {
+		return ref, nil
+	}
 	mediaType, raw, err := x.s.decodeInlineBlob(url, kind)
 	if err != nil {
 		return "", err
@@ -274,6 +287,7 @@ func (x *blobExtraction) store(kind blobPartKind, url string) (string, error) {
 		ByteLen:     int64(len(raw)),
 		CreatedAt:   x.now,
 	})
+	x.stored[url] = chatBlobURLPrefix + id
 	return chatBlobURLPrefix + id, nil
 }
 

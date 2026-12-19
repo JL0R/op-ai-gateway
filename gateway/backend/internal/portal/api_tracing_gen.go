@@ -510,6 +510,18 @@ func (_d *APIWithTracing) CheckpointAssistant(ctx context.Context, t1 auth.Token
 	return _d.API.CheckpointAssistant(ctx, t1, s1, a1)
 }
 
+func (_d *APIWithTracing) CheckpointToolAssistant(ctx context.Context, t1 auth.Token, s1 string, a1 AssistantTurn) (m1 map[string]string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CheckpointToolAssistant")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CheckpointToolAssistant(ctx, t1, s1, a1)
+}
+
 func (_d *APIWithTracing) ClaudeAliasTarget(ctx context.Context, t1 auth.Token, s1 string) (s2 string, b1 bool) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ClaudeAliasTarget")
 	defer span.End()

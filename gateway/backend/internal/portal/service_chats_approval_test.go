@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/store"
 	"slices"
 	"strings"
@@ -136,7 +137,7 @@ func TestPrepareChatApprovalRun(t *testing.T) {
 	if len(run.Rounds) != 1 || len(run.Rounds[0].ToolResults) != 1 || !slices.Equal(run.Rounds[0].PendingApproval, []string{"c2"}) || run.Rounds[0].Content != "looking" {
 		t.Fatalf("rounds = %+v", run.Rounds)
 	}
-	if !run.Allowed["c2"] || !run.Settings.ToolsAlwaysAllow || !slices.Equal(run.Settings.McpServerIDs, []string{"srv_a"}) {
+	if !run.Allowed["c2"] || !run.Settings.AlwaysAllowsTools() || !slices.Equal(run.Settings.McpServerIDs, []string{"srv_a"}) {
 		t.Fatalf("allowed = %v, settings = %+v", run.Allowed, run.Settings)
 	}
 	if len(run.History) != 1 || run.History[0].Role != "user" {
@@ -222,6 +223,58 @@ func TestChatMcpServersFollowsRunAsToken(t *testing.T) {
 	}
 }
 
+// A bearer-token caller is bound by its own token's MCP access (as on /mcp),
+// intersected with the run-as token's set; only a session caller holds the
+// owner's full grant.
+func TestChatMcpServersBoundByBearer(t *testing.T) {
+	m := newMcpFixture(t)
+	a, b := m.grantTwo(t)
+	m.s.chats = store.NewMemoryChatStore(0)
+	session := token("usr_pdirect")
+	newChat := func(runAs string) string {
+		t.Helper()
+		settings, _ := json.Marshal(map[string]any{"model": "m", "run_as_token_id": runAs})
+		dto, err := m.s.CreateChat(m.ctx, session, CreateChatRequest{Content: json.RawMessage(`{"settings":` + string(settings) + `,"messages":[]}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dto.ID
+	}
+	bearer := func(dto TokenDTO, access string) auth.Token {
+		tok := token("usr_pdirect")
+		tok.ID, tok.McpAccess = dto.ID, access
+		return tok
+	}
+	selA := m.newUserToken(t, CreateTokenRequest{Name: "sel-a", McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)})
+	selB := m.newUserToken(t, CreateTokenRequest{Name: "sel-b", McpAccess: sp("selected"), McpServerIDs: ssp(b.ID)})
+	none := m.newUserToken(t, CreateTokenRequest{Name: "none", McpAccess: sp("none")})
+	all := m.newUserToken(t, CreateTokenRequest{Name: "all", McpAccess: sp("all")})
+	plain, withRunAs := newChat(""), newChat(selA.ID)
+	for _, tc := range []struct {
+		name   string
+		caller auth.Token
+		chat   string
+		want   []string
+	}{
+		{"session", session, plain, []string{a.Slug, b.Slug}},
+		{"bearer none", bearer(none, "none"), plain, nil},
+		{"bearer selected", bearer(selB, "selected"), plain, []string{b.Slug}},
+		{"bearer all", bearer(all, "all"), plain, []string{a.Slug, b.Slug}},
+		{"session with run-as", session, withRunAs, []string{a.Slug}},
+		{"bearer selected with run-as", bearer(selB, "selected"), withRunAs, nil},
+		{"bearer all with run-as", bearer(all, "all"), withRunAs, []string{a.Slug}},
+		{"bearer none with run-as", bearer(none, "none"), withRunAs, nil},
+	} {
+		got, err := m.s.ChatMcpServers(m.ctx, tc.caller, tc.chat)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if slugs := refSlugs(got); !slices.Equal(slugs, tc.want) && (len(slugs) != 0 || len(tc.want) != 0) {
+			t.Fatalf("%s = %v, want %v", tc.name, slugs, tc.want)
+		}
+	}
+}
+
 func TestVoiceTurnDeniesPending(t *testing.T) {
 	e := newBlobTestEnv(t, false, 0)
 	chatID := e.newChat(t, pendingDoc)
@@ -235,5 +288,44 @@ func TestVoiceTurnDeniesPending(t *testing.T) {
 	}
 	if !slices.Equal(roles, []string{"user", "assistant", "tool", "tool", "user", "assistant"}) || !strings.Contains(string(d.Messages[3]["content"]), "denied_by_user") {
 		t.Fatalf("roles = %v", roles)
+	}
+}
+
+// The chat's always-allow is server-owned: a send whose settings omit it keeps
+// the stored value, an explicit value replaces it.
+func TestToolsAlwaysAllowIsKeptAcrossSends(t *testing.T) {
+	ctx := context.Background()
+	e := newBlobTestEnv(t, false, 0)
+	chatID := e.newChat(t, `{"settings":{"model":"m","tools_always_allow":true},"messages":[{"id":"u","role":"user","content":"hi"},{"id":"a","role":"assistant","content":"ok","status":"complete"}]}`)
+	settingsOf := func() map[string]json.RawMessage {
+		t.Helper()
+		var d struct {
+			Settings map[string]json.RawMessage `json:"settings"`
+		}
+		if err := json.Unmarshal(e.stored(t, chatID), &d); err != nil {
+			t.Fatal(err)
+		}
+		return d.Settings
+	}
+	send := func(settings ChatRunSettings) ChatRunSettings {
+		t.Helper()
+		_, applied, err := e.svc.PrepareChatRun(ctx, e.owner, chatID, PrepareRunRequest{UserMessage: json.RawMessage(`"more"`), Settings: settings})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return applied
+	}
+	off, on := false, true
+	if applied := send(ChatRunSettings{Model: "m"}); !applied.AlwaysAllowsTools() || string(settingsOf()["tools_always_allow"]) != "true" {
+		t.Fatalf("omitted reset it: applied %v, stored %s", applied.ToolsAlwaysAllow, settingsOf()["tools_always_allow"])
+	}
+	if applied := send(ChatRunSettings{Model: "m", ToolsAlwaysAllow: &off}); applied.AlwaysAllowsTools() || settingsOf()["tools_always_allow"] != nil {
+		t.Fatalf("explicit false kept it: stored %s", settingsOf()["tools_always_allow"])
+	}
+	if send(ChatRunSettings{Model: "m"}); settingsOf()["tools_always_allow"] != nil {
+		t.Fatal("omitted turned it on")
+	}
+	if applied := send(ChatRunSettings{Model: "m", ToolsAlwaysAllow: &on}); !applied.AlwaysAllowsTools() || string(settingsOf()["tools_always_allow"]) != "true" {
+		t.Fatalf("explicit true: stored %s", settingsOf()["tools_always_allow"])
 	}
 }

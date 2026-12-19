@@ -142,3 +142,21 @@ func serverIDs(servers []routing.McpServer) []string {
 	}
 	return ids
 }
+
+// RecordLocalCall records a call an in-process caller answered itself without
+// reaching a server, so its audit trail matches /mcp: a name it cannot offer
+// (outcome refused, code unknown_tool) or arguments it cannot pass (outcome
+// tool_error with the caller's code). name is "<slug>_<tool>" when it splits.
+func (g *Gateway) RecordLocalCall(ctx context.Context, p Principal, endpoint, name, outcome, errorCode string) {
+	c := &toolCall{
+		principal: p, endpoint: endpoint, clientName: p.ClientName, clientVersion: p.ClientVersion,
+		outcome: outcome, errorCode: errorCode,
+	}
+	if s, t, ok := SplitName(name); ok {
+		c.slug, c.tool = s, t
+	} else {
+		c.tool = name
+	}
+	ctx = g.beginCall(ctx, nil, c)
+	g.finishCall(ctx, c)
+}

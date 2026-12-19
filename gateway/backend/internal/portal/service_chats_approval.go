@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"slices"
 	"strings"
@@ -283,7 +284,7 @@ func (s *Service) PrepareChatApprovalRun(ctx context.Context, owner auth.Token, 
 		_ = json.Unmarshal(doc.Settings, &settings) // tolerant, like PrepareChatRun's stored kind
 	}
 	if req.AlwaysAllowChat != nil {
-		settings.ToolsAlwaysAllow = *req.AlwaysAllowChat
+		settings.ToolsAlwaysAllow = storedToolsAlwaysAllow(req.AlwaysAllowChat, nil)
 		if doc.Settings, err = withSettingsKey(doc.Settings, "tools_always_allow", *req.AlwaysAllowChat); err != nil {
 			return ChatApprovalRun{}, err
 		}
@@ -391,10 +392,14 @@ func (s *Service) ChatModelSupport(ctx context.Context, owner auth.Token, settin
 }
 
 // ChatMcpServers is the set of MCP servers a chat may offer tools from (the
-// chat's server picker): the effective set of the chat's run-as token when the
-// stored settings name one, otherwise the owner's full grant. It is empty, not
-// an error, while the MCP module is off or the run-as token is no longer
-// usable, since a run would then offer no tools either. Owner-scoped.
+// chat's server picker), for the caller asking. An interactive session caller
+// (no token id) gets the effective set of the chat's run-as token when the
+// stored settings name one, otherwise the owner's full grant. A bearer-token
+// caller is bound by its own token's effective set (its mcp_access, as on
+// /mcp), intersected with the run-as token's set when one is set; a token with
+// mcp_access none gets nothing. It is empty, not an error, while the MCP module
+// is off or the run-as token is no longer usable, since a run would then offer
+// no tools either. Owner-scoped.
 func (s *Service) ChatMcpServers(ctx context.Context, owner auth.Token, chatID string) ([]McpServerRefDTO, error) {
 	rd, err := s.ownedChatDoc(ctx, owner, chatID)
 	if err != nil {
@@ -412,17 +417,26 @@ func (s *Service) ChatMcpServers(ctx context.Context, owner auth.Token, chatID s
 		RunAsTokenID string `json:"run_as_token_id"`
 	}
 	_ = json.Unmarshal(rd.doc.Settings, &settings)
-	principal, fullGrant := owner, true
+	session := owner.ID == ""
+	servers, err := s.McpEffectiveServers(ctx, owner, session)
+	if err != nil {
+		return nil, err
+	}
 	if id := strings.TrimSpace(settings.RunAsTokenID); id != "" {
 		runAs, err := s.AuthorizeRunAsToken(ctx, owner, id)
 		if err != nil {
 			return out, nil
 		}
-		principal, fullGrant = runAs, false
-	}
-	servers, err := s.McpEffectiveServers(ctx, principal, fullGrant)
-	if err != nil {
-		return nil, err
+		runAsServers, err := s.McpEffectiveServers(ctx, runAs, false)
+		if err != nil {
+			return nil, err
+		}
+		if !session {
+			runAsServers = slices.DeleteFunc(runAsServers, func(srv routing.McpServer) bool {
+				return !slices.ContainsFunc(servers, func(own routing.McpServer) bool { return own.ID == srv.ID })
+			})
+		}
+		servers = runAsServers
 	}
 	for _, srv := range servers {
 		out = append(out, mcpServerRef(srv))

@@ -445,7 +445,7 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 
 ## 10. Hosted web search: the token setting
 
-Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-150-migrations)):
+Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-151-migrations)):
 the id of one built-in web search server, empty = off. It is stored without a foreign key and is independent of the
 token's `mcp_access`. Saving a changed value requires an enabled, granted server of kind `builtin_web_search`
 (`token.mcp_server_not_granted` / `token.hosted_web_search_kind_invalid`, both 400, on create and update of user and
@@ -768,7 +768,7 @@ The client's own credential (API token or OAuth token) never reaches the contain
   stays editable, and the workload document fails to derive rather than emit its container without
   the `OP_GATEWAY_*` environment.
 - **Keys.** ES256 (P-256) keys in `mcp_signing_keys` ([migration
-  150](../reference/data-model.md#4-migration-history-150-migrations)); the PKCS#8 PEM is sealed
+  150](../reference/data-model.md#4-migration-history-151-migrations)); the PKCS#8 PEM is sealed
   (`enc:`, [Security §13](security-auth-rbac.md#13-secrets-at-rest)), the public half is stored as JWK
   JSON, and the key id is the RFC 7638 thumbprint. `activate_at` is when a key starts signing; the first
   key is created when a `jwt` server first needs one. **Scheduled rotation** (a daily check,
@@ -1011,14 +1011,25 @@ model.
 - `settings.mcp_server_ids` is the chat's selection; empty or absent means **no tools**, and the run is
   the plain text run (`ListTools` is not even asked). `settings.tools_always_allow` is the chat's
   "always allow" (off by default). Both are omitted when unset, so a chat without tools keeps its bytes.
-- The run's principal (`chatPrincipal`) is the chat's run-as token when it has one (its `mcp_access`
-  applies: `none` offers nothing, `selected` its selection) and otherwise the owner with the full grant.
-  The selection is narrowed to that principal's effective set on every round
-  (`mcpgw.ListTools(principal, ids)`; the wildcard `*` is never passed), so a server that stopped being
-  granted drops out silently. A run-as token that no longer authorizes offers no tools.
-- `GET /api/portal/chats/{id}/mcp-servers` lists what the chat's picker may offer: the stored run-as
-  token's effective set, or the owner's full grant (`portal.ChatMcpServers`). It is empty, not an
-  error, while the module is off or the run-as token is unusable.
+  The always-allow is **server-owned**: a send whose settings omit it keeps the stored value, and only
+  an explicit value in the settings or an approval answer's `always_allow_chat` changes it.
+- **The token says which servers a caller may use.** The run's principal (`chatPrincipal`) depends on
+  who started the run (or answered its approvals):
+
+  | Caller | Run-as token | Principal | Servers it may use |
+  |---|---|---|---|
+  | interactive session (no token id) | none | the owner, full grant | the owner's granted servers |
+  | interactive session | set | the run-as token | the run-as token's effective set |
+  | bearer token | none | the bearer token | its own effective set (`mcp_access`, as on `/mcp`) |
+  | bearer token | set | the run-as token | the run-as set intersected with the bearer's own set |
+
+  A token with `mcp_access: none` therefore gets no tools through the chat either, as on `/mcp`. The
+  selection is narrowed to these servers on every round (`mcpgw.ListTools(principal, ids)`, after the
+  bearer bound; the wildcard `*` is never passed), so a server that stopped being usable drops out
+  silently. A run-as token that no longer authorizes offers no tools.
+- `GET /api/portal/chats/{id}/mcp-servers` lists what the chat's picker may offer to the caller asking,
+  by the same table (`portal.ChatMcpServers`). It is empty, not an error, while the module is off or the
+  run-as token is unusable.
 - **Models without tool support.** When the run model's listing reports `tools: false`
   (`portal.ChatModelSupport`, run-as aware; a model the listing does not carry counts as capable), a
   selection is kept but ignored: the run is the plain text run and offers nothing. The picker is meant
@@ -1033,18 +1044,29 @@ model.
 - Calls get ids of the gateway's own (`call_<hex>`; an upstream's ids repeat across rounds) and run
   **in process** through `mcpgw.CallTool` with endpoint `chat`: the `/mcp` grant checks against the
   current effective set, the per-server rate limit and a call record. A name outside the offered set is
-  answered `unknown_tool` (outcome `refused`) without a call, arguments that are not a JSON object
-  `invalid_arguments`.
+  answered `unknown_tool` (outcome `refused`), arguments that are not a JSON object
+  `invalid_arguments` (outcome `tool_error`); neither reaches a server, and both leave a call record
+  (`mcpgw.RecordLocalCall`) as `/mcp` would.
 - Results go back to the model as described in section 15 (text capped at 100 000 characters in the
   live round, images by the model's vision), and the loop asks again until an answer has no calls.
-- **Limits:** at most 20 tool rounds and 50 tool calls per assistant answer. A call over the call limit
-  is answered `tool_call_limit`; at either limit the tools are withdrawn for a final round.
+- **Limits:** at most 20 tool rounds and 50 tool calls per assistant answer. Every answered call counts
+  towards the 50, whether it ran or was answered by the loop itself (refused, invalid arguments,
+  denied), in a fresh run and in a continuation alike. A call over the limit is answered
+  `tool_call_limit`, also one that would need approval: a waiting call holds its place in the budget,
+  so the user is never asked to approve a call that could only be refused. At either limit the tools
+  are withdrawn for a final round.
 - **Persistence:** every round is checkpointed into the chat document right after its calls are
   answered, and the periodic checkpoint writes the rounds plus the text of the round in progress
-  (writes are serialized, so an older one never lands after a newer one). Runs stay in memory and
+  (writes are serialized, so an older one never lands after a newer one). An image a tool returned is
+  stored as a `chat_blobs` row by the first write that carries it; the loop then holds the reference
+  (`CheckpointToolAssistant` returns the stored urls, `portal.StoredBlobRounds` swaps them in), so later
+  checkpoints and the commit reuse the row instead of storing the image again. Runs stay in memory and
   nothing resumes after a restart: a pending last turn with no active run shows as interrupted.
-- **Cancel and delete:** the tool calls run on the run's context. Stop or a chat delete cancels it,
-  the loop ends `canceled`, and a deleted chat is not written back.
+- **Cancel and delete:** the tool calls run on the run's context. Stop or a chat delete cancels it and
+  the loop ends `canceled`. Every call of the last round still without a result (the one in flight,
+  the ones not reached, or calls a continuation claimed and did not run yet) is answered with the tool
+  error `canceled` (outcome `canceled`), so nothing is silently lost and the answer replays as it
+  reads. A deleted chat is not written back.
 
 ### 16.3 Approval
 
@@ -1065,7 +1087,9 @@ model.
   gets `201 {run_id, chat_id, status}`, the other 409 `chat.no_pending_approval`.
 - The **continuation run** runs the allowed calls, answers the denied ones with the tool error
   `denied_by_user` (outcome `tool_error`), and continues the loop with the answer's earlier calls
-  counting towards the limits. Pending approvals do not expire.
+  counting towards the limits. It runs as the caller that answered (16.1): a bearer token's answer
+  allows only calls on servers in its own set, and an allowed call outside it is refused
+  `unknown_tool` with a call record. Pending approvals do not expire.
 - A **new user message** (typed, edited history, or a spoken voice turn) answers every waiting call
   `denied_by_user`, stored before the new turn.
 

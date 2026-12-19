@@ -73,10 +73,12 @@ type chatToolCallRec struct {
 }
 
 // chatToolBuiltin serves "web_search" on ws and "run" on every other server.
+// With image set, the first call answers that PNG next to its text.
 type chatToolBuiltin struct {
 	mu     sync.Mutex
 	calls  []chatToolCallRec
 	onCall func(ctx context.Context, slug, tool string)
+	image  []byte
 }
 
 func (b *chatToolBuiltin) Tools(_ context.Context, _ mcpgw.Principal, srv routing.McpServer) ([]mcpgw.Tool, error) {
@@ -90,11 +92,22 @@ func (b *chatToolBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routi
 	b.mu.Lock()
 	b.calls = append(b.calls, chatToolCallRec{slug: srv.Slug, tool: tool, args: string(args), principal: p})
 	onCall := b.onCall
+	var image []byte
+	if len(b.calls) == 1 {
+		image = b.image
+	}
 	b.mu.Unlock()
 	if onCall != nil {
 		onCall(ctx, srv.Slug, tool)
 	}
-	return mcpgw.Result{Content: []mcpgw.Content{{Type: "text", Text: srv.Slug + "/" + tool + " result"}}}, nil
+	if err := ctx.Err(); err != nil {
+		return mcpgw.Result{}, err // a cancelled call fails as an upstream call would
+	}
+	content := []mcpgw.Content{{Type: "text", Text: srv.Slug + "/" + tool + " result"}}
+	if image != nil {
+		content = append(content, mcpgw.Content{Type: "image", MimeType: "image/png", Data: image})
+	}
+	return mcpgw.Result{Content: content}, nil
 }
 
 func (b *chatToolBuiltin) recorded() []chatToolCallRec {
@@ -131,8 +144,15 @@ type chatToolEnv struct {
 
 func newChatToolEnv(t *testing.T, script func(n int, req inference.Request) provider.Response) *chatToolEnv {
 	t.Helper()
+	return newChatToolEnvWithChats(t, script, nil)
+}
+
+// newChatToolEnvWithChats is newChatToolEnv over the given chat store (nil:
+// the ordinary in-memory one).
+func newChatToolEnvWithChats(t *testing.T, script func(n int, req inference.Request) provider.Response, chats portal.ChatStore) *chatToolEnv {
+	t.Helper()
 	e := &chatToolEnv{stub: &hostedStub{script: script}, builtin: &chatToolBuiltin{}, calls: &hostedCalls{}}
-	e.srv, e.owner, e.chatID = newRunTestServerWithProvider(t, e.stub)
+	e.srv, e.owner, e.chatID = newRunTestServerWithChats(t, e.stub, chats)
 	e.ws = routing.McpServer{ID: "srv_ws", Slug: "ws", Name: "ws", Kind: chatToolKind, Enabled: true}
 	e.box = routing.McpServer{ID: "srv_box", Slug: "box", Name: "box", Kind: chatToolKind, Enabled: true}
 	e.dir = &chatToolDir{granted: map[string][]routing.McpServer{"usr_dev": {e.box, e.ws}}, selected: map[string][]string{}}
@@ -151,8 +171,17 @@ func newChatToolEnv(t *testing.T, script func(n int, req inference.Request) prov
 		t.Fatal(err)
 	}
 	e.srv.mcp, e.srv.mcpDirectory = g, e.dir
+	// tok_tools is the bearer the approval tests answer with: a token whose
+	// mcp_access is all, so a bearer answer reaches the user's whole grant.
+	e.srv.Tokens.(*auth.TokenStore).AddPlainToken(auth.Token{
+		ID: "tok_tools", UserID: "usr_dev", Name: "Tools", Active: true,
+		Scopes: []string{"gateway:use"}, McpAccess: auth.McpAccessAll,
+	}, toolsSecret)
 	return e
 }
+
+// toolsSecret is the bearer secret of tok_tools (mcp_access all).
+const toolsSecret = "tools-secret"
 
 func toolCallsOf(names ...string) []inference.ToolCall {
 	out := make([]inference.ToolCall, 0, len(names))
@@ -174,21 +203,28 @@ func toolRunPrep(ids ...string) PrepareRunResult {
 // published.
 func (e *chatToolEnv) runCollecting(t *testing.T, prep PrepareRunResult) (*ChatRun, []runEvent) {
 	t.Helper()
+	return e.runCollectingAs(t, e.owner, prep)
+}
+
+// runCollectingAs is runCollecting for the given caller (e.owner is the
+// session caller; a token with an id is a bearer caller).
+func (e *chatToolEnv) runCollectingAs(t *testing.T, caller auth.Token, prep PrepareRunResult) (*ChatRun, []runEvent) {
+	t.Helper()
 	settings, err := json.Marshal(prep.Settings)
 	if err != nil {
 		t.Fatal(err)
 	}
 	content := json.RawMessage(`{"settings":` + string(settings) + `,"messages":[{"id":"u","role":"user","content":"hi"}]}`)
-	if _, err := e.srv.Portal.SaveChat(context.Background(), e.owner, e.chatID, portal.UpdateChatRequest{Content: &content}); err != nil {
+	if _, err := e.srv.Portal.SaveChat(context.Background(), caller, e.chatID, portal.UpdateChatRequest{Content: &content}); err != nil {
 		t.Fatal(err)
 	}
-	run, ctx, err := e.srv.reserveRun(e.owner, e.chatID)
+	run, ctx, err := e.srv.reserveRun(caller, e.chatID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, ch, unsub := run.subscribe()
 	defer unsub()
-	e.srv.launchRun(ctx, e.owner, run, prep)
+	e.srv.launchRun(ctx, caller, run, prep)
 	var events []runEvent
 	timeout := time.After(10 * time.Second)
 	for {
@@ -522,5 +558,219 @@ func TestParseChatSSELineToolCalls(t *testing.T) {
 	// A plain content delta carries no calls.
 	if ev, _ := parseChatSSELine(`data: {"choices":[{"delta":{"content":"hi"}}]}`); ev.ToolCalls != nil {
 		t.Fatalf("content delta: %+v", ev)
+	}
+}
+
+// blobCountingChats counts the chat_blobs rows a chat store holds: every blob a
+// save adds, less the ones it deletes.
+type blobCountingChats struct {
+	portal.ChatStore
+	mu  sync.Mutex
+	ids map[string]bool
+}
+
+func (c *blobCountingChats) SaveChatWithBlobs(ctx context.Context, chat store.Chat, blobs []store.ChatBlob, deleteBlobIDs []string) error {
+	if err := c.ChatStore.SaveChatWithBlobs(ctx, chat, blobs, deleteBlobIDs); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, b := range blobs {
+		c.ids[b.ID] = true
+	}
+	for _, id := range deleteBlobIDs {
+		delete(c.ids, id)
+	}
+	return nil
+}
+
+func (c *blobCountingChats) blobIDs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.ids))
+	for id := range c.ids {
+		out = append(out, id)
+	}
+	return out
+}
+
+// An image a tool returned is stored once: every checkpoint after the first,
+// and the terminal commit, reuse the blob instead of minting a new row.
+func TestChatToolImageResultStoredOnce(t *testing.T) {
+	chats := &blobCountingChats{ChatStore: store.NewMemoryChatStore(0), ids: map[string]bool{}}
+	e := newChatToolEnvWithChats(t, func(n int, _ inference.Request) provider.Response {
+		if n < 3 {
+			return provider.Response{ToolCalls: toolCallsOf("ws_web_search")}
+		}
+		return provider.Response{Text: "done"}
+	}, chats)
+	e.builtin.image = append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 64)...)
+	run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID))
+	if run.statusValue() != "completed" {
+		t.Fatalf("status = %q (%q)", run.statusValue(), runError(t, run))
+	}
+	ids := chats.blobIDs()
+	if len(ids) != 1 {
+		t.Fatalf("blob rows = %d (%v), want 1 across 3 round checkpoints and the commit", len(ids), ids)
+	}
+	_, msgs := e.doc(t, e.chatID)
+	if len(msgs) < 3 || !strings.Contains(string(msgs[2]["content"]), "/api/portal/chat-blobs/"+ids[0]) {
+		t.Fatalf("stored result = %s, want a reference to %s", msgs[2]["content"], ids[0])
+	}
+}
+
+// The full grant belongs to the interactive session caller only: a bearer
+// caller is bound by its own token's MCP access, and with a run-as token by
+// both sets.
+func TestChatToolPrincipalSessionVsBearer(t *testing.T) {
+	e := newChatToolEnv(t, func(int, inference.Request) provider.Response { return provider.Response{Text: "ok"} })
+	dir := e.srv.users.(*portal.MemoryDirectory)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	if err := dir.CreatePlainToken(context.Background(), store.TokenRecord{
+		ID: "tok_runas", UserID: "usr_dev", Name: "runas", Status: store.TokenStatusActive, Scopes: `["gateway:use"]`,
+		McpAccess: auth.McpAccessAll, CreatedAt: now, UpdatedAt: now,
+	}, "runas-secret"); err != nil {
+		t.Fatal(err)
+	}
+	e.dir.selected["tok_wsonly"] = []string{e.ws.ID}
+	bearer := func(id, access string) auth.Token {
+		return auth.Token{ID: id, UserID: "usr_dev", Active: true, Scopes: []string{"gateway:use"}, McpAccess: access}
+	}
+	for _, tc := range []struct {
+		name      string
+		caller    auth.Token
+		runAs     string
+		tools     []string
+		fullGrant bool
+	}{
+		{"session", e.owner, "", []string{"box_run", "ws_web_search"}, true},
+		{"bearer none", bearer("tok_dev", auth.McpAccessNone), "", nil, false},
+		{"bearer selected", bearer("tok_wsonly", auth.McpAccessSelected), "", []string{"ws_web_search"}, false},
+		{"session with run-as", e.owner, "tok_runas", []string{"box_run", "ws_web_search"}, false},
+		{"bearer selected with run-as", bearer("tok_wsonly", auth.McpAccessSelected), "tok_runas", []string{"ws_web_search"}, false},
+		{"bearer none with run-as", bearer("tok_dev", auth.McpAccessNone), "tok_runas", nil, false},
+	} {
+		e.stub.reset()
+		prep := toolRunPrep(e.ws.ID, e.box.ID)
+		prep.Settings.RunAsTokenID = tc.runAs
+		run, _ := e.runCollectingAs(t, tc.caller, prep)
+		if run.statusValue() != "completed" {
+			t.Fatalf("%s: status %q (%q)", tc.name, run.statusValue(), runError(t, run))
+		}
+		got := toolNames(e.stub.requests()[0])
+		if !slices.Equal(got, tc.tools) && (len(got) != 0 || len(tc.tools) != 0) {
+			t.Fatalf("%s: tools %v, want %v", tc.name, got, tc.tools)
+		}
+		if len(tc.tools) == 0 {
+			continue
+		}
+		p, _ := e.srv.chatRunTools(context.Background(), tc.caller, prep.Settings)
+		if p.FullGrant != tc.fullGrant {
+			t.Fatalf("%s: full grant %v, want %v", tc.name, p.FullGrant, tc.fullGrant)
+		}
+	}
+}
+
+// A call the user's Stop cuts short is stored canceled, not as a failure of
+// the server.
+func TestChatToolCanceledCall(t *testing.T) {
+	e := newChatToolEnv(t, func(int, inference.Request) provider.Response {
+		return provider.Response{ToolCalls: toolCallsOf("ws_web_search", "ws_web_search")}
+	})
+	e.builtin.onCall = func(ctx context.Context, _, _ string) {
+		e.srv.ChatRuns.Get("usr_dev", e.chatID).cancelContext()
+		<-ctx.Done()
+	}
+	run, events := e.runCollecting(t, toolRunPrep(e.ws.ID))
+	if run.statusValue() != "canceled" {
+		t.Fatalf("status = %q (%q)", run.statusValue(), runError(t, run))
+	}
+	_, msgs := e.doc(t, e.chatID)
+	if !slices.Equal(roles(msgs), []string{"user", "assistant", "tool", "tool", "assistant"}) || msgs[4].str("status") != "canceled" {
+		t.Fatalf("stored = %v", roles(msgs))
+	}
+	// The call in flight and the one never reached are both answered canceled.
+	for _, m := range msgs[2:4] {
+		if m.str("outcome") != "canceled" || !strings.Contains(string(m["content"]), "canceled") {
+			t.Fatalf("tool message = %v", m)
+		}
+	}
+	var results int
+	for _, ev := range events {
+		if ev.Type == "tool_result" && ev.Outcome == "canceled" {
+			results++
+		}
+	}
+	if results != 2 || e.builtin.callsTo("ws") != 1 {
+		t.Fatalf("canceled events = %d, calls = %d", results, e.builtin.callsTo("ws"))
+	}
+}
+
+// Calls the loop answers itself leave the same call record /mcp would.
+func TestChatToolLocalRefusalsRecorded(t *testing.T) {
+	e := newChatToolEnv(t, func(n int, _ inference.Request) provider.Response {
+		if n == 0 {
+			return provider.Response{ToolCalls: []inference.ToolCall{
+				{Name: "ws_nope", Arguments: `{}`},
+				{Name: "ws_web_search", Arguments: `[1]`},
+			}}
+		}
+		return provider.Response{Text: "done"}
+	})
+	run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID))
+	if run.statusValue() != "completed" {
+		t.Fatalf("status = %q (%q)", run.statusValue(), runError(t, run))
+	}
+	rows := e.calls.all()
+	if len(rows) != 2 || e.builtin.callsTo("ws") != 0 {
+		t.Fatalf("records = %+v, calls %d", rows, e.builtin.callsTo("ws"))
+	}
+	if r := rows[0]; r.Endpoint != mcpgw.EndpointChat || r.Outcome != mcpgw.OutcomeRefused || r.ErrorCode != "unknown_tool" || r.Tool != "nope" {
+		t.Fatalf("unknown tool record = %+v", r)
+	}
+	if r := rows[1]; r.Outcome != mcpgw.OutcomeToolError || r.ErrorCode != "invalid_arguments" || r.Tool != "web_search" {
+		t.Fatalf("invalid arguments record = %+v", r)
+	}
+}
+
+// Once the call budget is spent, a call needing approval is answered
+// tool_call_limit at once: the user is never asked to approve a call that
+// could only be refused.
+func TestChatToolLimitBeforeApproval(t *testing.T) {
+	e := newChatToolEnv(t, func(n int, req inference.Request) provider.Response {
+		switch {
+		case len(req.Tools) == 0:
+			return provider.Response{Text: "final"}
+		case n < 16:
+			return provider.Response{ToolCalls: toolCallsOf("ws_web_search", "ws_web_search", "ws_web_search")}
+		}
+		return provider.Response{ToolCalls: toolCallsOf("ws_web_search", "ws_web_search", "box_run")}
+	})
+	run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID, e.box.ID))
+	if run.statusValue() != "completed" {
+		t.Fatalf("status = %q (%q), want completed (nothing to approve)", run.statusValue(), runError(t, run))
+	}
+	_, msgs := e.doc(t, e.chatID)
+	if ids := pendingIDs(t, msgs); len(ids) != 0 {
+		t.Fatalf("pending = %v", ids)
+	}
+	last := msgs[len(msgs)-2]
+	if last.str("role") != "tool" || !strings.Contains(string(last["content"]), "tool_call_limit") {
+		t.Fatalf("the box call = %v", last)
+	}
+}
+
+// A run that ends waiting announces it on its done event.
+func TestChatAwaitingApprovalDoneEvent(t *testing.T) {
+	e := newChatToolEnv(t, func(int, inference.Request) provider.Response {
+		return provider.Response{ToolCalls: toolCallsOf("box_run")}
+	})
+	_, events := e.runCollecting(t, toolRunPrep(e.box.ID))
+	if len(events) == 0 {
+		t.Fatal("no events")
+	}
+	done := events[len(events)-1]
+	if done.Event != "done" || done.Status != runStatusAwaitingApproval || done.Err != "" {
+		t.Fatalf("last event = %+v", done)
 	}
 }

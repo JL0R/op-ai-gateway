@@ -83,8 +83,9 @@ func (s *Server) handleChatApprovals(w http.ResponseWriter, r *http.Request, cha
 
 // handleChatMcpServers backs GET /api/portal/chats/{id}/mcp-servers: the MCP
 // servers the chat may offer tools from (the chat's server picker), as
-// references under data. It follows the chat's run-as token when it has one
-// and the owner's full grant otherwise (portal.ChatMcpServers).
+// references under data, for the caller asking: a session caller follows the
+// chat's run-as token or the owner's full grant, a bearer caller is bound by
+// its own token's MCP set (portal.ChatMcpServers).
 func (s *Server) handleChatMcpServers(w http.ResponseWriter, r *http.Request, chatID string) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
