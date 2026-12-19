@@ -7,7 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 )
@@ -483,5 +486,51 @@ func TestToolFreeDocumentStaysByteIdentical(t *testing.T) {
 	h, _ := json.Marshal(buildAPIHistory("", msgs, false))
 	if string(h) != `[{"role":"user","content":"hi"},{"role":"assistant","content":"earlier"}]` {
 		t.Fatalf("history = %s", h)
+	}
+}
+
+// capCountingRoutes counts the model listings (each reads the capabilities of
+// the listed mappings once).
+type capCountingRoutes struct {
+	*routing.MemoryStore
+	listings atomic.Int32
+}
+
+func (r *capCountingRoutes) MappingCapabilitiesForMappings(ctx context.Context, ids []string) (map[string][]routing.CapabilityRow, error) {
+	r.listings.Add(1)
+	return r.MemoryStore.MappingCapabilitiesForMappings(ctx, ids)
+}
+
+// A send reads the model listing for the vision flag only when the history
+// holds a tool result (the only place the flag matters): a plain chat sends
+// without one.
+func TestPrepareChatRunListsModelsOnlyForToolHistory(t *testing.T) {
+	routes := &capCountingRoutes{MemoryStore: routing.NewMemoryStore()}
+	svc := NewService(ServiceDeps{Chats: store.NewMemoryChatStore(0), Routes: routes})
+	owner := chatToken("usr_a")
+	ctx := context.Background()
+	send := func(content string) int32 {
+		t.Helper()
+		created, err := svc.CreateChat(ctx, owner, CreateChatRequest{Content: json.RawMessage(content)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := routes.listings.Load()
+		if _, _, err := svc.PrepareChatRun(ctx, owner, created.ID, PrepareRunRequest{
+			UserMessage: json.RawMessage(`"next"`), Settings: ChatRunSettings{Model: "m"},
+		}); err != nil {
+			t.Fatalf("PrepareChatRun: %v", err)
+		}
+		return routes.listings.Load() - before
+	}
+	if n := send(`{"settings":{},"messages":[{"id":"u1","role":"user","content":"hi"},{"id":"a1","role":"assistant","content":"hello"}]}`); n != 0 {
+		t.Fatalf("plain chat: %d model listings, want 0", n)
+	}
+	withTool := `{"settings":{},"messages":[{"id":"u1","role":"user","content":"hi"},` +
+		`{"id":"a1","role":"assistant","content":"","tool_calls":[{"id":"c1","server_slug":"ws","tool":"web_search","arguments":"{}"}]},` +
+		`{"id":"t1","role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"r"}],"outcome":"ok"},` +
+		`{"id":"a2","role":"assistant","content":"done"}]}`
+	if n := send(withTool); n == 0 {
+		t.Fatal("chat with a tool result: no model listing, want the vision flag read")
 	}
 }

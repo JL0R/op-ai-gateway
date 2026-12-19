@@ -997,7 +997,8 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   text `[images returned by <server_slug>_<tool>]` and the `image_url` parts), and a result that is
   only images reads `[image returned: see the next message]`. The same rule applies live and on replay.
   `PrepareChatRun` takes the flag from the model listing (`ModelDTO.Vision`, through the run-as token
-  when one is set; a model not listed counts as without vision). Stored image references are inlined by
+  when one is set; a model not listed counts as without vision), read only when the history holds a
+  tool result. Stored image references are inlined by
   the existing blob resolution step.
 - **UI.** `ChatUiMessage` reads the snake_case keys as `toolCalls` (`serverSlug`), `pendingApproval`
   and `toolCallId` and writes them back at the document boundary (`toUiMessage`, `toStoredMessage`,
