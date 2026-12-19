@@ -72,8 +72,7 @@ const webFetchSchema = `{
     "max_length": {"type": "integer", "minimum": 500, "maximum": 50000, "description": "How many characters to return (default 10000)."},
     "start_index": {"type": "integer", "minimum": 0, "description": "Character offset to start at, to continue a truncated page (default 0)."}
   },
-  "required": ["url"],
-  "additionalProperties": false
+  "required": ["url"]
 }`
 
 const webFetchDescription = "Fetch a web page and return its main content as Markdown (plain text, Markdown and JSON are returned as they are). " +

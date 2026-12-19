@@ -48,6 +48,9 @@ func New(o Options) *Server {
 
 const toolWebSearch = "web_search"
 
+// webSearchSchema, like webFetchSchema and the image tools' schemas, leaves
+// additionalProperties unset: unknown fields are ignored, because hosted
+// search and the portal chat pass a model's arguments on as they are.
 const webSearchSchema = `{
   "type": "object",
   "properties": {
@@ -55,8 +58,7 @@ const webSearchSchema = `{
     "count": {"type": "integer", "minimum": 1, "description": "How many results to return; capped at the server's maximum."},
     "freshness": {"type": "string", "enum": ["day", "week", "month", "year"], "description": "Only results from this period."}
   },
-  "required": ["query"],
-  "additionalProperties": false
+  "required": ["query"]
 }`
 
 // Tools lists web_search and web_fetch.

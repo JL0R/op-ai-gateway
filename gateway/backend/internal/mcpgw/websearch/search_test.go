@@ -419,3 +419,25 @@ func TestWebSearchSiteNarrowingUsesHostOnly(t *testing.T) {
 		t.Errorf("the path prefix must still be enforced: %v", urls(got))
 	}
 }
+
+// The tools ignore unknown argument fields (hosted search and the portal chat
+// pass a model's arguments on as they are), so their schemas must not claim
+// that extra fields are refused.
+func TestToolSchemasAdmitUnknownFields(t *testing.T) {
+	tools, err := New(Options{}).Tools(context.Background(), mcpgwPrincipal(), serverFor(t, searxSettings("http://127.0.0.1:9", nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range tools {
+		if bytes.Contains(tool.InputSchema, []byte("additionalProperties")) {
+			t.Errorf("%s schema claims additionalProperties: %s", tool.Name, tool.InputSchema)
+		}
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer ts.Close()
+	if res := call(t, New(Options{}), serverFor(t, searxSettings(ts.URL, nil)), `{"query":"a","extra":true}`); res.IsError {
+		t.Errorf("an unknown field failed the search: %+v", res)
+	}
+}

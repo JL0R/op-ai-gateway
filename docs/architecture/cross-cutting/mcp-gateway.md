@@ -249,8 +249,10 @@ imports the MCP SDK). It serves two tools: `web_search` ([§8.2](#82-web_search-
 ### 8.2 `web_search` and the domain filter
 
 - **Arguments:** `query` (1 to 400 characters), `count` (at least 1, capped at the instance's
-  `max_results`, which is also the default), `freshness`. Anything else is the tool error
-  `invalid_arguments`.
+  `max_results`, which is also the default), `freshness`. A value out of range or malformed
+  arguments are the tool error `invalid_arguments`. An unknown field is ignored, and no built-in
+  tool's schema sets `additionalProperties`: hosted search and the portal chat pass a model's
+  arguments on as they are, and a stray field must not fail the call.
 - **The provider is asked for up to twice the count** (at most 20), because filtering drops hits.
 - **Narrowing.** In allowlist mode with 1 to 10 domains the query gets ` (site:a.com OR site:b.com)`
   appended (the host only, listed once, even for an entry with a path prefix: the post-filter enforces the path); with more than 10 it is left unchanged, and a blocklist never changes it. An empty

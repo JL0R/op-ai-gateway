@@ -147,7 +147,7 @@ func schemaOf(edit bool, models []string) json.RawMessage {
 		props["output_format"] = map[string]any{"type": "string", "enum": []string{"png", "jpeg", "webp"}, "description": "The output format (default png)."}
 	}
 	raw, _ := json.Marshal(map[string]any{
-		"type": "object", "properties": props, "required": required, "additionalProperties": false,
+		"type": "object", "properties": props, "required": required,
 	})
 	return raw
 }
