@@ -45,6 +45,23 @@ describe.each(['de', 'en'] as const)('McpConnectionsView [%s]', (locale) => {
   const keyLabel = (set: boolean) =>
     `${t.mcpConnectionRequiredMark ? `API key (${t.mcpConnectionRequiredMark})` : 'API key'} (${set ? t.mcpSecretSet : t.mcpSecretNotSet})`;
 
+  it('shows a loading line until the list has arrived', async () => {
+    let release: (list: McpConnection[]) => void = () => {};
+    const api = {
+      myMcpConnections: vi.fn(() => new Promise<McpConnection[]>((resolve) => (release = resolve))),
+      setMyMcpCredentials: vi.fn(),
+    };
+    render(
+      <ToastProvider>
+        <McpConnectionsView t={t} api={api as never} />
+      </ToastProvider>,
+    );
+    expect(screen.getByRole('status')).toHaveTextContent(t.loading);
+    release([]);
+    expect(await screen.findByText(t.mcpConnectionsEmpty)).toBeInTheDocument();
+    expect(screen.queryByText(t.loading)).not.toBeInTheDocument();
+  });
+
   it('shows the required-missing state and never a stored value', async () => {
     renderView([connection]);
     expect(await screen.findByTestId('mcp-connection-state-s1')).toHaveTextContent(
