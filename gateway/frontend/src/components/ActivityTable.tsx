@@ -22,7 +22,7 @@ import {
 import SearchIcon from '@mui/icons-material/Search';
 import ViewColumnIcon from '@mui/icons-material/ViewColumn';
 import { Eye, Lock } from 'lucide-react';
-import type { CompareModel, UsageEvent } from '../api';
+import { SESSION_SOURCE_MCP, type CompareModel, type UsageEvent } from '../api';
 import type { CurrencyUnit } from '../currency';
 import { formatCombinedCost, vendorCostTooltip } from '../vendorCost';
 import { formatMetric } from './shared/format';
@@ -152,7 +152,7 @@ function renderCell(row: UsageEvent, id: ColumnId, t: Translation): ReactNode {
     case 'session':
       return row.session_id ? (
         <span title={row.session_id}>
-          <Chip size="small" variant="outlined" label={row.session_source || '?'} />{' '}
+          <Chip size="small" variant="outlined" label={sessionSourceLabel(row.session_source, t)} />{' '}
           {row.session_id.length > 12 ? row.session_id.slice(0, 12) + '…' : row.session_id}
         </span>
       ) : (
@@ -165,6 +165,13 @@ function renderCell(row: UsageEvent, id: ColumnId, t: Translation): ReactNode {
     default:
       return null;
   }
+}
+
+// The session chip's label: the wire value, except for the one source that has a
+// name of its own.
+function sessionSourceLabel(source: string | undefined, t: Translation): string {
+  if (source === SESSION_SOURCE_MCP) return t.activitySourceMcp;
+  return source || '?';
 }
 
 export function ActivityTable({

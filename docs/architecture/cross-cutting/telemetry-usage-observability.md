@@ -3616,6 +3616,15 @@ as a title on a small model out of the conversation, and `COALESCE` covers rows 
 migration 61, which have no requested model. The other session sources (the fallbacks of
 `session_extract.go`) can join interleaved conversations, so their rows are no chain.
 
+**The `mcp` session source.** An image the built-in MCP image tools made as the caller
+([MCP Gateway §9](mcp-gateway.md#9-the-built-in-image-server)) is an ordinary image row of the
+caller (`billing_unit = image`, the caller's own token or service) with `session_source = "mcp"`
+and session id `mcp:<server slug>`. `session_extract.go` assigns it when the explicit session
+header comes with the `X-OP-MCP-Source` marker and the internal secret, ahead of the `chat` rule;
+without the secret the gateway removes the marker, so a client cannot claim the source. The
+activity view's session chip reads "MCP". Image rows are no chain, so the source does not
+change the compare logic.
+
 For the chained row n:
 
 - With no predecessor: `read = 0`.

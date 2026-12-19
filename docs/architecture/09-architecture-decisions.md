@@ -17865,3 +17865,41 @@ a `Server`, needs one `Server` per session for targeted changes; offering the 20
 (superseded in March 2025, unused by current harnesses); and a transparent proxy that forwards MCP traffic (it could
 neither filter the tool list per token nor record calls without parsing the protocol anyway).
 → [MCP Gateway](cross-cutting/mcp-gateway.md).
+
+## ADR-167 — Built-in image tools run as the caller's image request
+
+**Context:** The built-in MCP image server must produce images without opening a second path around the gateway's
+image controls: the caller's model rights, routing and provisioning, usage, budgets, limits and energy accounting
+all live on the image endpoints. Image results must also be reusable (generate, then edit) without moving bytes
+through the harness, and the usage must be told apart from the portal chat's and from external clients'.
+
+**Decision:** `generate_image` and `edit_image` send an ordinary loopback request to the gateway's own
+`/v1/images/generations` or `/v1/images/edits` **as the calling principal**, and do nothing else with the model:
+
+- **Authentication by principal kind.** A user principal (an API token on `/mcp`, an OAuth grant, a portal chat run)
+  uses the existing trusted loopback pair naming the user plus `X-OP-Run-As-Token` naming the effective token
+  (`AuthorizeRunAsToken` already accepts any active token of that user); the full grant of the chat sends no run-as
+  header. A service principal forwards its own bearer together with the internal secret. The loopback pair is not
+  widened: it still names only users, and no credential leaves the gateway.
+- **Attribution.** Every request carries the session id `mcp:<slug>` and the marker `X-OP-MCP-Source`. The gateway
+  drops the marker from any request without the internal secret and sets `session_source = "mcp"` only for a request
+  that has both, ahead of the `chat` rule. The activity view shows the source as "MCP".
+- **Shared helpers in a leaf.** The three stateless helpers around the image endpoints (`PartsFrom`, `MediaType`,
+  `UpstreamErrorCode`) and the response type move to `internal/imagewire`, imported by `gateway` and by
+  `mcpgw/images`; the chat's `generateImageTurn` stays bound to chat runs. `mcpgw/images` receives a `Relay`,
+  a `Models` listing, a `Store` and a `Sealer` as narrow interfaces and never imports `gateway` or `portal`.
+- **Image ids.** Results are kept as sealed blobs for 24 hours under `img_<24 hex>`, usable only by the same
+  principal (another principal gets the error of an unknown id), at most 200 per principal with the oldest evicted
+  first, so a harness can chain generate and edit without moving bytes. Edit sources may also be `data:` URLs or
+  `https` URLs fetched under the public-address rule of ADR-164.
+
+**Consequence:** An image made through MCP is accounted, rationed and permitted exactly like the caller's own image
+request, with no MCP-specific copy of any rule; the price is one loopback round trip per call and that the image
+endpoints stay the one place such rules live. A failed backend shows the chat's own wording. Because the requests are
+real image requests, a caller without access to an image model is refused by the same gate (`model_not_allowed`).
+**Rejected:** calling the provider or the routing layer from the MCP package (a second path that would have to
+re-implement RBAC, budgets, usage and energy), widening the loopback auth to name service principals (the pair names
+only users), and serving the images from a gateway-hosted URL (it needs an authenticated blob URL for external
+clients).
+→ [MCP Gateway §9](cross-cutting/mcp-gateway.md#9-the-built-in-image-server).
+

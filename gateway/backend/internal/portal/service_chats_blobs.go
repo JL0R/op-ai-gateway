@@ -401,6 +401,19 @@ func (s *Service) sealChatBlob(raw []byte) (int, []byte) {
 	return 0, raw
 }
 
+// SealMcpBlob seals the bytes of an MCP image id exactly as a chat blob is
+// sealed (sealChatBlob): the capture cipher when one is configured, else the
+// plain bytes with key version 0, which only the volatile RAM store holds.
+func (s *Service) SealMcpBlob(raw []byte) (keyVersion int, sealed []byte) {
+	return s.sealChatBlob(raw)
+}
+
+// OpenMcpBlob reverses SealMcpBlob (openChatBlob's rule: key version 0 is the
+// plain RAM fallback, anything else needs the cipher).
+func (s *Service) OpenMcpBlob(keyVersion int, sealed []byte) ([]byte, error) {
+	return s.openChatBlob(store.ChatBlob{KeyVersion: keyVersion, Blob: sealed})
+}
+
 // ChatBlobBytes returns the bytes and media type of the stored chat image id for
 // owner, or ErrChatBlobNotFound.
 //

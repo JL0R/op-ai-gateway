@@ -460,6 +460,16 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         expect(span.textContent).toContain('thread_x');
       });
 
+      it('names the mcp source and keeps the full mcp session id in the title', () => {
+        renderTable({
+          columns: sessionColumns,
+          rows: [makeRow({ session_id: 'mcp:images', session_source: 'mcp' })],
+        });
+        const span = screen.getByTitle('mcp:images');
+        expect(span.textContent).toContain('MCP');
+        expect(span.textContent).toContain('mcp:images');
+      });
+
       it('truncates a long session id in the cell but keeps the full id in the title', () => {
         const longId = 'thread_abcdefghijklmnop';
         renderTable({

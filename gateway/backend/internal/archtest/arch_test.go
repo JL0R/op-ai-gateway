@@ -100,11 +100,13 @@ var allowedDeps = map[string][]string{
 		"internal/certissue",
 		"internal/compat",
 		"internal/gateway/visionassets",
+		"internal/imagewire",
 		"internal/inference",
 		"internal/logbuffer",
 		"internal/mail",
 		"internal/mcpconf",
 		"internal/mcpgw",
+		"internal/mcpgw/images",
 		"internal/mcpgw/websearch",
 		"internal/netbird",
 		"internal/ping",
@@ -120,6 +122,11 @@ var allowedDeps = map[string][]string{
 		"internal/vendorauth",
 	},
 	"internal/gateway/visionassets": {},
+	// imagewire is the stateless image-endpoint helpers shared by the chat image
+	// runs and the MCP image tools; a leaf apart from the error envelope type.
+	"internal/imagewire": {
+		"internal/apierror",
+	},
 	"internal/geminiwire": {
 		"internal/inference",
 	},
@@ -132,6 +139,17 @@ var allowedDeps = map[string][]string{
 	"internal/mcpgw": {
 		"internal/auth",
 		"internal/routing",
+	},
+	// images is the built-in image server; it implements mcpgw.Builtin, runs its
+	// requests through a Relay the gateway provides, and never imports the MCP SDK.
+	"internal/mcpgw/images": {
+		"internal/auth",
+		"internal/imagewire",
+		"internal/mcpconf",
+		"internal/mcpgw",
+		"internal/routing",
+		"internal/safefetch",
+		"internal/storeerr",
 	},
 	// websearch is the built-in web search server; it implements mcpgw.Builtin
 	// and, like every package but mcpgw, never imports the MCP SDK.
@@ -431,7 +449,7 @@ func TestForbiddenEdges(t *testing.T) {
 		// interfaces (Directory, CallStore, Builtin); *portal.Service satisfies
 		// Directory without mcpgw naming it. An edge back would make the SDK
 		// package depend on the whole serving path.
-		forbid(t, []string{"internal/mcpgw", "internal/mcpgw/websearch"},
+		forbid(t, []string{"internal/mcpgw", "internal/mcpgw/websearch", "internal/mcpgw/images"},
 			[]string{"internal/gateway", "internal/portal"},
 			"internal/mcpgw receives narrow interfaces from gateway and portal; it must not import them")
 	})

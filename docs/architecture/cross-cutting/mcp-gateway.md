@@ -13,7 +13,9 @@ Decision records:
 [ADR-165](../09-architecture-decisions.md#adr-165--per-token-mcp-access-defaults-to-none-the-effective-set-is-evaluated-live)
 (per-token MCP access, the live effective set) and
 [ADR-166](../09-architecture-decisions.md#adr-166--the-mcp-endpoint-is-protocol-terminating-on-the-official-sdk-aggregating-with-slug-prefixed-tool-names)
-(the protocol-terminating endpoint on the official SDK).
+(the protocol-terminating endpoint on the official SDK) and
+[ADR-167](../09-architecture-decisions.md#adr-167--built-in-image-tools-run-as-the-callers-image-request)
+(the built-in image tools run as the caller's image request).
 
 ## 1. Intent
 
@@ -326,3 +328,102 @@ Fetches one page and returns its main content as text.
 - **Wiring.** `websearch.Options.Fetch` (`FetchOptions`) carries the resolver and the denied
   addresses; the gateway passes `safefetch.OwnAddrs` of the configured public and agent listen
   addresses (`ServerDeps.ListenAddrs`). `FetchOptions.Transform` is a test seam, nil in production.
+
+## 9. The built-in image server
+
+Kind `builtin_images`, in `internal/mcpgw/images` (it implements `mcpgw.Builtin` and never imports
+the MCP SDK). It serves two tools, `generate_image` and `edit_image`. The package imports `auth`,
+`mcpgw`, `mcpconf`, `routing`, `storeerr`, `safefetch` and `imagewire`, and nothing of `gateway` or
+`portal`: the gateway hands it a `Relay`, a `Models` listing, a `Store` and a `Sealer`
+([ADR-167](../09-architecture-decisions.md#adr-167--built-in-image-tools-run-as-the-callers-image-request)).
+
+### 9.1 Settings
+
+| Setting | Values |
+|---|---|
+| `models` | the image models the instance may use; empty means every image model the caller may use |
+| `default_model` | used when a call names no model; must be in `models` when that is set |
+| `calls_per_minute`, `approval` | as for every instance ([§6](#6-rate-limit-and-call-record)) |
+
+### 9.2 A tool call is the caller's own image request
+
+The server generates nothing. It sends an ordinary request to the gateway's own
+`/v1/images/generations` or `/v1/images/edits` over the loopback (`mcpImageRelay`,
+`internal/gateway/mcp_image_relay.go`), **as the calling principal**, so the model RBAC, routing,
+provisioning, usage (`billing_unit = image`), budgets, limits and energy accounting of the caller
+apply unchanged. Nothing about an image is decided in the MCP layer.
+
+| Principal | Headers of the loopback request |
+|---|---|
+| user (an API token, an OAuth grant, a portal chat run) | the trusted loopback pair (`X-OP-Internal-Auth` secret, `X-OP-Internal-User` the user id) and `X-OP-Run-As-Token` naming the effective token, so that token's settings apply; the full grant of the portal chat has no token record and sends no run-as header |
+| service (an API token on `/mcp`) | the caller's original `Authorization` bearer and the internal secret, and no user header: the same credential presented to the same gateway, never to a third party |
+| every request | `X-OP-AI-Gateway-Session-ID: mcp:<slug>` and the marker `X-OP-MCP-Source: 1` |
+
+- **Attribution.** `session_extract.go` sets the session source `mcp` when the explicit session
+  header comes with the marker **and** the internal secret (checked before the `chat` rule). The
+  gateway removes the marker from every request without the secret, so a client cannot claim it. The
+  usage row therefore carries `session_source = "mcp"` and session id `mcp:<slug>`, and the activity
+  view names the source "MCP".
+- **No widening of the loopback.** The pair still names only users; a service principal
+  authenticates by its own bearer. The relay refuses a request it cannot sign (no self address, no
+  secret, a service principal without a bearer).
+- **Models.** `Models.ImageModels` is the caller's own model listing (`Portal.Models`) filtered by the
+  `Image` or `ImageEdit` flag, so the `model` enum of a tool lists only what this caller may use,
+  intersected with the instance's `models`. A caller with no usable model still sees the tools and
+  gets the tool error `model_not_allowed` when calling one. Without a `model` argument the instance
+  default is used when the caller may use it, else the first usable model.
+- **The helpers.** The stateless helpers around the image endpoints (`Response`, `PartsFrom`,
+  `MediaType`, `UpstreamErrorCode`) live in the leaf `internal/imagewire`, shared by the chat's image
+  runs and this server. `generateImageTurn` stays bound to chat runs.
+
+### 9.3 `generate_image`
+
+- **Arguments:** `prompt` (1 to 4000 characters), `model`, `size` (passed through, at most 32
+  characters), `n` (1 to 4) and `output_format` (`png`, `jpeg` or `webp`). The request carries
+  `response_format: "b64_json"` and only the fields that were set. Unknown arguments are ignored, like
+  those of the other built-ins; a bad value is `invalid_arguments`.
+- **Result:** one text block `model: …`, `count: N`, `image ids: img_…, img_…`, then one `image`
+  block per image (`mimeType` from the upstream's reported `output_format`, as the chat relay does).
+  There is no `structuredContent`, because Codex drops `content` when it is present.
+- **Failures** use the chat's wording: a non-2xx answer is a tool error whose text is the error code
+  of the endpoint's envelope, else `upstream status <status line>` (`imagewire.UpstreamErrorCode`); a
+  2xx without an image or with an unusable `output_format` carries the codes of `imagewire`. A relay
+  that cannot reach the gateway is an upstream failure (`upstream_error`, the cause logged).
+
+### 9.4 `edit_image`
+
+- **Arguments:** `prompt`, `image`, `mask` (optional), `model`, `size`, `output_format` (`png` or
+  `jpeg`; the edit endpoint has no `webp`). The request is built locally as **multipart** (`model`,
+  `prompt`, `response_format=b64_json`, optional `size` and `output_format`, the `image` and `mask`
+  file parts), the only form `/v1/images/edits` accepts.
+- **`image` and `mask`** are an **image id** of this principal, a `data:` URL (base64 png, jpeg or
+  webp) or an `https` URL. The bytes of every source are sniffed: the type must be png, jpeg or webp
+  and a `data:` URL must hold the type it names. A source above the gateway's image upload limit
+  (`imageEditBodyLimit`) is `invalid_arguments`. File paths, `file:` and plain `http` URLs are
+  `invalid_arguments`.
+- **The `https` fetch** uses `internal/safefetch` under the public-address rule of
+  [ADR-164](../09-architecture-decisions.md#adr-164--web-fetch-and-image-url-inputs-reach-only-public-addresses-pinned-against-rebinding):
+  checked on every hop and pinned against rebinding, never a private, loopback or mesh address or one
+  of the gateway's own listeners (`safefetch.OwnAddrs`), 20 s, at most 5 redirects, the download capped
+  at the upload limit. A refused hop is the tool error `address_not_public` (or `too_many_redirects`,
+  `invalid_url`) without the address; any other failure is `fetch_failed` with a short cause.
+- **Models without edit support** (`ImageEdit` false) give `edit_not_supported`; a model the caller
+  may not use at all is `model_not_allowed`.
+- The result has the shape of `generate_image`.
+
+### 9.5 Image ids
+
+- Each result image is kept for **24 hours** as a sealed blob in `mcp_images`, sealed like a chat blob
+  (`SealMcpBlob`/`OpenMcpBlob` of the portal service: the capture cipher, key version 1; the plain
+  bytes with key version 0 only on the volatile RAM store). An id is `img_` and 24 lowercase hex
+  digits.
+- An id is usable only by the **same principal** (`user:<id>` or `service:<id>`, any of its tokens).
+  Another principal's id, an expired id and an unknown or malformed `img_…` all give the same tool
+  error `image_not_found`.
+- At most **200** live ids per principal; storing one more evicts the oldest (done by the store). A
+  sweeper deletes expired rows (`PruneExpiredMcpImages`); expiry is also checked on every read.
+- If keeping an id fails after the image was made (and billed), the images are still returned and the
+  text says `image ids: none (the images could not be kept)`; the cause is logged.
+- Linking out to a gateway-hosted image URL (`resource_link`) is not offered: it would need an
+  authenticated blob URL for external clients. Inline images and ids serve both the harnesses and the
+  portal chat.

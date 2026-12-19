@@ -2254,6 +2254,10 @@ func (_d *APIWithTracing) NotifyMirrorDependents(ctx context.Context, s1 string)
 	return
 }
 
+func (_d *APIWithTracing) OpenMcpBlob(i1 int, ba1 []byte) (ba2 []byte, err error) {
+	return _d.API.OpenMcpBlob(i1, ba1)
+}
+
 func (_d *APIWithTracing) PollVendorAccountDeviceConnect(ctx context.Context, t1 auth.Token, s1 string) (b1 bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PollVendorAccountDeviceConnect")
 	defer span.End()
@@ -3097,6 +3101,10 @@ func (_d *APIWithTracing) SaveChat(ctx context.Context, t1 auth.Token, s1 string
 		}
 	}()
 	return _d.API.SaveChat(ctx, t1, s1, u1)
+}
+
+func (_d *APIWithTracing) SealMcpBlob(ba1 []byte) (i1 int, ba2 []byte) {
+	return _d.API.SealMcpBlob(ba1)
 }
 
 func (_d *APIWithTracing) ServerAdminGroupCandidates(ctx context.Context, t1 auth.Token, sa1 []string) (aa1 []AdminGroupCandidateDTO, err error) {

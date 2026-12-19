@@ -9,6 +9,7 @@ import (
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/images"
 	"op-ai-gateway/internal/mcpgw/websearch"
 	"op-ai-gateway/internal/safefetch"
 )
@@ -19,9 +20,14 @@ func newMCPProviderClient() *http.Client { return &http.Client{Timeout: websearc
 
 // newMCPBuiltins is the in-process server of every built-in kind, keyed by kind.
 // cipher opens the sealed secret settings; listenAddrs are the gateway's own
-// listen addresses, which web_fetch refuses even though they are public.
-func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []string) map[string]mcpgw.Builtin {
+// listen addresses, which web_fetch and the https source of edit_image refuse
+// even though they are public. img carries the image server's relay, model
+// listing, store and sealer; its address guard and upload limit are filled in
+// here.
+func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []string, img images.Options) map[string]mcpgw.Builtin {
+	img.Fetch.DenyAddrs = safefetch.OwnAddrs(listenAddrs)
 	return map[string]mcpgw.Builtin{
+		mcpconf.KindImages: images.New(img),
 		mcpconf.KindWebSearch: websearch.New(websearch.Options{
 			ProviderClient: client,
 			Open:           func(v string) (string, error) { return capture.OpenSecret(cipher, v) },

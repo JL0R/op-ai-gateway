@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/imagewire"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/store"
 	"strings"
@@ -1005,12 +1006,12 @@ func (s *Server) executeRun(ctx context.Context, owner auth.Token, run *ChatRun,
 		// Bounded the same way relayImagesUpstreamError bounds an error body
 		// (images_handler.go): an error body has no reason to exceed it, and
 		// this is a non-200 -- not the ordinary streamed 200 consumeRunStream
-		// reads unbounded. upstreamErrorCode (chat_runs_images.go) pulls
+		// reads unbounded. imagewire.UpstreamErrorCode pulls
 		// error.code out of the gateway's own envelope; every code either
 		// endpoint was built to return was previously discarded here in favor
 		// of the flat "upstream status ..." string.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, int64(s.captureMaxBytes)))
-		s.finishRun(ctx, owner, run, "error", upstreamErrorCode(body, resp.Status))
+		s.finishRun(ctx, owner, run, "error", imagewire.UpstreamErrorCode(body, resp.Status))
 		return
 	}
 

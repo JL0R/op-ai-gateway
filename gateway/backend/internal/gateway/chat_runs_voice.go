@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/imagewire"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"strings"
@@ -877,7 +878,7 @@ func (s *Server) dispatchVoiceLLM(ctx context.Context, owner auth.Token, run *Ch
 		// gateway's own error code is pulled out of its envelope.
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, int64(s.captureMaxBytes)))
 		resp.Body.Close()
-		return nil, "error", upstreamErrorCode(b, resp.Status)
+		return nil, "error", imagewire.UpstreamErrorCode(b, resp.Status)
 	}
 	prep.Voice.sticky.observe(resp, voiceLegLLM)
 	return resp, "completed", ""

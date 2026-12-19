@@ -4,6 +4,15 @@
 import { type Fetcher, buildQueryString, request, subscribeSSE } from './transport';
 import type { PortalRoute } from './models';
 
+/**
+ * The session sources the gateway labels a usage row with, as the activity
+ * view's `session_source` filter and the session chip see them. "mcp" marks an
+ * image the built-in MCP image tools made as the caller (session id
+ * `mcp:<server slug>`); the others are described by where the session id came
+ * from (header, chat, codex, claude-code, ...).
+ */
+export const SESSION_SOURCE_MCP = 'mcp';
+
 export type UsageEvent = {
   id: string;
   user_id: string;

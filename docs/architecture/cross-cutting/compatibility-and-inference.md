@@ -775,6 +775,16 @@ as bytes by capture — the envelope holds a JSON summary of the form with the
 text fields and each file part `redacted`
 ([Security §14](security-auth-rbac.md#14-capture-redaction-of-sensitive-headers)).
 
+**Images through MCP.** A third loopback client of both image endpoints is the built-in MCP image
+server (`generate_image`, `edit_image`;
+[MCP Gateway §9](mcp-gateway.md#9-the-built-in-image-server),
+[ADR-167](../09-architecture-decisions.md#adr-167--built-in-image-tools-run-as-the-callers-image-request)).
+It is no new relay: the request is the caller's own, signed as the trusted loopback pair plus the
+run-as token of a user principal, or with a service principal's own bearer, so the flavor gate, the
+capability gate, routing and metering above apply unchanged. The edit request is built as multipart
+by `internal/mcpgw/images`; the response helpers it shares with the chat's image runs live in
+`internal/imagewire`. The usage row carries `session_source = "mcp"` and session id `mcp:<slug>`.
+
 ### 3.6 OpenAI audio speech
 
 `POST /v1/audio/speech` (`handleOpenAISpeech`, `internal/gateway/speech_handler.go`)

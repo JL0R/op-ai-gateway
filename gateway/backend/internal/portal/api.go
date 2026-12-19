@@ -410,8 +410,10 @@ type API interface {
 	McpServerCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)
 	McpWebSearchSettingsForTest(context.Context, auth.Token, string, json.RawMessage) (mcpconf.WebSearchSettings, error)
 	MyMcpServers(context.Context, auth.Token) ([]McpServerRefDTO, error)
+	OpenMcpBlob(int, []byte) ([]byte, error)
 	RequireMcpModule(context.Context) error
 	ResourceGroupMcpServerCandidates(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
+	SealMcpBlob([]byte) (int, []byte)
 	ServiceMcpServers(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
 	SetMcpChangedHook(func(McpChange))
 	SetMcpProviderBlockedAt(func() time.Time)
