@@ -392,3 +392,69 @@ func TestMcpTestUnavailableIsMapped(t *testing.T) {
 		t.Fatalf("got %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// TestTokenHostedWebSearchHTTP pins the wire codes of the per-token hosted web
+// search setting on the user-token create ladder AND the PATCH mapper: an
+// ungranted id is token.mcp_server_not_granted, a granted non-web-search server
+// is token.hosted_web_search_kind_invalid (both 400), a granted web search
+// server round-trips, and "" clears it.
+func TestTokenHostedWebSearchHTTP(t *testing.T) {
+	env := newMcpEndpointEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	var ws, img portal.McpServerDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, "/api/portal/mcp-servers", map[string]any{"slug": "hws-web", "kind": "builtin_web_search", "settings": map[string]any{"provider": "duckduckgo"}}, http.StatusCreated, &ws)
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, "/api/portal/mcp-servers", map[string]any{"slug": "hws-img", "kind": "builtin_images"}, http.StatusCreated, &img)
+	var granted, ungranted portal.McpServerDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, "/api/portal/mcp-servers", map[string]any{"slug": "hws-ungranted", "kind": "builtin_web_search", "settings": map[string]any{"provider": "duckduckgo"}}, http.StatusCreated, &ungranted)
+	granted = ws
+	if err := env.srv.Routes.CreateResourceGroup(ctx, routing.ResourceGroup{ID: "rgrp_hws", Name: "hws", Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{granted.ID, img.ID} {
+		if err := env.srv.Routes.SetResourceGroupMcpServer(ctx, "rgrp_hws", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := env.srv.Routes.SetResourceGroupProvision(ctx, "rgrp_hws", routing.ProvisionKindUser, "usr_owner"); err != nil {
+		t.Fatal(err)
+	}
+	post := func(id string) *httptest.ResponseRecorder {
+		return doJSON(t, env.srv, env.owner, http.MethodPost, "/api/portal/tokens", `{"name":"n-`+id+`","scopes":["gateway:use"],"hosted_web_search_server_id":"`+id+`"}`)
+	}
+	for id, want := range map[string]string{ungranted.ID: "token.mcp_server_not_granted", img.ID: "token.hosted_web_search_kind_invalid"} {
+		if rec := post(id); rec.Code != http.StatusBadRequest || errorCode(t, rec) != want {
+			t.Fatalf("create %s = %d %s, want 400 %s", id, rec.Code, rec.Body.String(), want)
+		}
+	}
+	var created portal.CreateTokenResponse
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, "/api/portal/tokens", map[string]any{"name": "hws-ok", "scopes": []string{"gateway:use"}, "hosted_web_search_server_id": granted.ID}, http.StatusCreated, &created)
+	if created.Token.HostedWebSearchServerID != granted.ID || !created.Token.HostedWebSearchActive {
+		t.Fatalf("created = %+v", created.Token)
+	}
+	patch := "/api/portal/tokens/" + created.Token.ID
+	for id, want := range map[string]string{ungranted.ID: "token.mcp_server_not_granted", img.ID: "token.hosted_web_search_kind_invalid"} {
+		if rec := doJSON(t, env.srv, env.owner, http.MethodPatch, patch, `{"hosted_web_search_server_id":"`+id+`"}`); rec.Code != http.StatusBadRequest || errorCode(t, rec) != want {
+			t.Fatalf("patch %s = %d %s, want 400 %s", id, rec.Code, rec.Body.String(), want)
+		}
+	}
+	var cleared portal.TokenDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPatch, patch, map[string]any{"hosted_web_search_server_id": ""}, http.StatusOK, &cleared)
+	if cleared.HostedWebSearchServerID != "" || cleared.HostedWebSearchActive {
+		t.Fatalf("cleared = %+v", cleared)
+	}
+}
+
+// The service-token mapper carries the same new sentinel as a 400.
+func TestServiceErrorMapperHostedWebSearchKind(t *testing.T) {
+	for name, write := range map[string]func(http.ResponseWriter, error){
+		"service": func(w http.ResponseWriter, err error) { writePortalServiceError(w, err, "service.token_update_failed") },
+		"token":   writePortalTokenError,
+	} {
+		rec := httptest.NewRecorder()
+		write(rec, portal.ErrTokenHostedWebSearchKindInvalid)
+		if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "token.hosted_web_search_kind_invalid" {
+			t.Fatalf("%s mapper = %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+}

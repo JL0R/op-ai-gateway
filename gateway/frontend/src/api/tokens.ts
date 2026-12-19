@@ -138,6 +138,11 @@ export type PortalToken = {
   mcp_access?: McpAccess;
   mcp_server_ids?: string[];
   mcp_effective_servers?: McpServerRef[];
+  // Hosted web search for local models: the web search server the gateway runs
+  // (empty = off), kept as stored; _active is false while it is set but the
+  // server is disabled, gone, not granted or not a web search server.
+  hosted_web_search_server_id?: string;
+  hosted_web_search_active?: boolean;
 };
 
 export type CreateTokenRequest = {
@@ -181,6 +186,8 @@ export type CreateTokenRequest = {
   // MCP access; omitted = none / no selection.
   mcp_access?: McpAccess;
   mcp_server_ids?: string[];
+  // Hosted web search server id; omitted or "" = off.
+  hosted_web_search_server_id?: string;
 };
 
 export type CreateTokenResponse = {
@@ -227,6 +234,8 @@ export type UpdateTokenRequest = {
   // Omitted = keep the stored value.
   mcp_access?: McpAccess;
   mcp_server_ids?: string[];
+  // Omitted = keep the stored value; "" clears it.
+  hosted_web_search_server_id?: string;
 };
 
 export function tokensApi(fetcher: Fetcher) {

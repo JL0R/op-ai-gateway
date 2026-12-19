@@ -269,5 +269,8 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		if !slices.Contains(tableColumns(context.Background(), t, s, "api_tokens"), "mcp_access") {
 			t.Error("api_tokens.mcp_access missing")
 		}
+		if !slices.Contains(tableColumns(context.Background(), t, s, "api_tokens"), "hosted_web_search_server_id") {
+			t.Error("api_tokens.hosted_web_search_server_id missing (round-tripped by TestMigration148TokenHostedWebSearch)")
+		}
 	})
 }

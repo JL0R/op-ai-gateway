@@ -66,6 +66,10 @@ import {
   mcpAccessRequest,
   type McpAccessDraft,
 } from './TokenMcpAccessField';
+import {
+  TokenHostedWebSearchField,
+  hostedWebSearchDraftFromToken,
+} from './TokenHostedWebSearchField';
 
 const serviceTokenStatusLabelByKey: Record<string, MessageKey> = {
   active: 'statusActive',
@@ -196,6 +200,7 @@ export function ServiceTokensSection({
   const [tokenLogCommunication, setTokenLogCommunication] = useState(false);
   const [tokenSecretFlag, setTokenSecretFlag] = useState(false);
   const [tokenMcpDraft, setTokenMcpDraft] = useState<McpAccessDraft>(emptyMcpAccessDraft);
+  const [tokenHostedWebSearch, setTokenHostedWebSearch] = useState('');
   const [tokenBusy, setTokenBusy] = useState(false);
   const tokenOverrideRowsInvalid = overrideRowsInvalid(tokenOverrideRows);
   // Vendor access (flag-gated, see vendorAccountsEnabled): the explicit per-account
@@ -252,6 +257,7 @@ export function ServiceTokensSection({
     setTokenLogCommunication(false);
     setTokenSecretFlag(false);
     setTokenMcpDraft(emptyMcpAccessDraft);
+    setTokenHostedWebSearch('');
     setTokenVaEntries([]);
     setVendorAccounts(null);
     setEditingToken(null);
@@ -284,6 +290,7 @@ export function ServiceTokensSection({
     setTokenLogCommunication(row.log_communication);
     setTokenSecretFlag(row.secret);
     setTokenMcpDraft(mcpAccessDraftFromToken(row));
+    setTokenHostedWebSearch(hostedWebSearchDraftFromToken(row));
     // A token without vendor_access (the strict default) reads as no access.
     setTokenVaEntries((row.vendor_access?.accounts ?? []).map(vendorAccessEntryState));
     setVendorAccounts(null);
@@ -333,7 +340,12 @@ export function ServiceTokensSection({
       codex_model_switch_prompt: tokenSendUsageLimits && tokenCodexSwitchPrompt,
       log_communication: tokenLogCommunication,
       secret: tokenSecretFlag,
-      ...(mcpEnabled ? mcpAccessRequest(tokenMcpDraft) : {}),
+      ...(mcpEnabled
+        ? {
+            ...mcpAccessRequest(tokenMcpDraft),
+            hosted_web_search_server_id: tokenHostedWebSearch,
+          }
+        : {}),
     };
     const vendorAccess = buildVendorAccessUpdate(row);
     if (vendorAccess) body.vendor_access = vendorAccess;
@@ -380,6 +392,9 @@ export function ServiceTokensSection({
         secret: tokenSecretFlag,
         vendor_access: buildVendorAccess(),
         ...(mcpEnabled ? mcpAccessRequest(tokenMcpDraft) : {}),
+        ...(mcpEnabled && tokenHostedWebSearch
+          ? { hosted_web_search_server_id: tokenHostedWebSearch }
+          : {}),
       });
       setTokens((current) => [resp.token, ...current]);
       onTokenCountChanged?.(1);
@@ -800,6 +815,17 @@ export function ServiceTokensSection({
                 connectApi={
                   api.connectBinaries ? { connectBinaries: api.connectBinaries } : undefined
                 }
+              />
+            )}
+            {mcpEnabled && serviceMcpServers && (
+              <TokenHostedWebSearchField
+                t={t}
+                idPrefix="service-token"
+                value={tokenHostedWebSearch}
+                onChange={setTokenHostedWebSearch}
+                loadGranted={() => serviceMcpServers(service.id)}
+                grantedKey={service.id}
+                token={editingToken ?? undefined}
               />
             )}
           </DialogContent>

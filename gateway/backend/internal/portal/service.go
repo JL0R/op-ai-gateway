@@ -1449,16 +1449,22 @@ type TokenDTO struct {
 	McpAccess           string            `json:"mcp_access"`
 	McpServerIDs        []string          `json:"mcp_server_ids"`
 	McpEffectiveServers []McpServerRefDTO `json:"mcp_effective_servers"`
-	ID                  string            `json:"id"`
-	Name                string            `json:"name"`
-	SecretPrefix        string            `json:"secret_prefix"`
-	SecretHash          string            `json:"-"`
-	Status              string            `json:"status"`
-	Scopes              []string          `json:"scopes"`
-	ExpiresAt           *time.Time        `json:"expires_at"`
-	LastUsedAt          *time.Time        `json:"last_used_at"`
-	CreatedAt           time.Time         `json:"created_at"`
-	ModelOverride       string            `json:"model_override"`
+	// HostedWebSearchServerID is the web search server the gateway runs for the
+	// token's local-model requests (empty = off), kept as stored;
+	// HostedWebSearchActive is false when it is set but the server is disabled,
+	// gone, not granted or not a web search server.
+	HostedWebSearchServerID string     `json:"hosted_web_search_server_id"`
+	HostedWebSearchActive   bool       `json:"hosted_web_search_active"`
+	ID                      string     `json:"id"`
+	Name                    string     `json:"name"`
+	SecretPrefix            string     `json:"secret_prefix"`
+	SecretHash              string     `json:"-"`
+	Status                  string     `json:"status"`
+	Scopes                  []string   `json:"scopes"`
+	ExpiresAt               *time.Time `json:"expires_at"`
+	LastUsedAt              *time.Time `json:"last_used_at"`
+	CreatedAt               time.Time  `json:"created_at"`
+	ModelOverride           string     `json:"model_override"`
 	// ModelOverrideMap maps a requested model name -> the rule for it (takes
 	// precedence over ModelOverride, which is the catch-all). Empty = none. The
 	// wire shape of a row is the object {"to","offer","hide_target"}: the two
@@ -1584,15 +1590,17 @@ type TokenListResponse struct {
 
 type CreateTokenRequest struct {
 	// McpAccess (none, all or selected) and McpServerIDs; absent keeps the default none.
-	McpAccess        *string                            `json:"mcp_access"`
-	McpServerIDs     *[]string                          `json:"mcp_server_ids"`
-	Name             string                             `json:"name"`
-	Scopes           []string                           `json:"scopes"`
-	ExpiresAt        *time.Time                         `json:"expires_at"`
-	ModelOverride    string                             `json:"model_override"`
-	ModelOverrideMap map[string]store.ModelOverrideRule `json:"model_override_map"`
-	LogCommunication bool                               `json:"log_communication"`
-	Secret           bool                               `json:"secret"`
+	McpAccess    *string   `json:"mcp_access"`
+	McpServerIDs *[]string `json:"mcp_server_ids"`
+	// HostedWebSearchServerID: absent or "" = off; otherwise a granted web search server.
+	HostedWebSearchServerID *string                            `json:"hosted_web_search_server_id"`
+	Name                    string                             `json:"name"`
+	Scopes                  []string                           `json:"scopes"`
+	ExpiresAt               *time.Time                         `json:"expires_at"`
+	ModelOverride           string                             `json:"model_override"`
+	ModelOverrideMap        map[string]store.ModelOverrideRule `json:"model_override_map"`
+	LogCommunication        bool                               `json:"log_communication"`
+	Secret                  bool                               `json:"secret"`
 	// ProjectID optionally attributes the token to a project the owner is a
 	// member of ("" = none). Enforced by CreateToken via isProjectMember.
 	ProjectID string `json:"project_id"`
@@ -1653,15 +1661,17 @@ type CreateTokenResponse struct {
 
 type UpdateTokenRequest struct {
 	// McpAccess and McpServerIDs: nil keeps the stored value.
-	McpAccess        *string                             `json:"mcp_access"`
-	McpServerIDs     *[]string                           `json:"mcp_server_ids"`
-	Name             *string                             `json:"name,omitempty"`
-	Scopes           *[]string                           `json:"scopes,omitempty"`
-	Status           *string                             `json:"status,omitempty"`
-	ModelOverride    *string                             `json:"model_override,omitempty"`
-	ModelOverrideMap *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
-	LogCommunication *bool                               `json:"log_communication,omitempty"`
-	Secret           *bool                               `json:"secret,omitempty"`
+	McpAccess    *string   `json:"mcp_access"`
+	McpServerIDs *[]string `json:"mcp_server_ids"`
+	// HostedWebSearchServerID: nil keeps the stored value, "" clears it.
+	HostedWebSearchServerID *string                             `json:"hosted_web_search_server_id,omitempty"`
+	Name                    *string                             `json:"name,omitempty"`
+	Scopes                  *[]string                           `json:"scopes,omitempty"`
+	Status                  *string                             `json:"status,omitempty"`
+	ModelOverride           *string                             `json:"model_override,omitempty"`
+	ModelOverrideMap        *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
+	LogCommunication        *bool                               `json:"log_communication,omitempty"`
+	Secret                  *bool                               `json:"secret,omitempty"`
 	// ProjectID: nil = keep the current project attribution, "" = clear it
 	// (always allowed), a non-empty id = re-attribute (membership-checked via
 	// isProjectMember, like CreateToken).
@@ -2391,6 +2401,10 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 	if err != nil {
 		return CreateTokenResponse{}, err
 	}
+	hostedWS, err := s.prepareHostedWebSearch(ctx, store.TokenRecord{UserID: owner.UserID}, req.HostedWebSearchServerID)
+	if err != nil {
+		return CreateTokenResponse{}, err
+	}
 	now := s.clock().UTC()
 	secret, err := s.secretGenerator()
 	if err != nil {
@@ -2430,6 +2444,7 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 		SendUsageLimits:              req.SendUsageLimits,
 		CodexModelSwitchPrompt:       req.CodexModelSwitchPrompt,
 		McpAccess:                    mcpUpd.access,
+		HostedWebSearchServerID:      hostedWS,
 	}
 	if req.ClaudeCodeUsageDisplay {
 		secret = claudeCodeTokenSecret(secret)
@@ -2629,6 +2644,11 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 		return TokenDTO{}, err
 	}
 	record.McpAccess = mcpUpd.access
+	hostedWS, err := s.prepareHostedWebSearch(ctx, record, req.HostedWebSearchServerID)
+	if err != nil {
+		return TokenDTO{}, err
+	}
+	record.HostedWebSearchServerID = hostedWS
 	record.UpdatedAt = s.clock().UTC()
 	if err := s.tokens.UpdateTokenMetadata(ctx, record); err != nil {
 		return TokenDTO{}, err
@@ -6673,6 +6693,7 @@ func (s *Service) AuthorizeRunAsToken(ctx context.Context, principal auth.Token,
 		CodexModelSwitchPrompt:         record.CodexModelSwitchPrompt,
 		DecisionsEmulation:             record.DecisionsEmulation,
 		McpAccess:                      record.McpAccess,
+		HostedWebSearchServerID:        record.HostedWebSearchServerID,
 	}
 	if !hasGatewayUse(runAs) {
 		return auth.Token{}, ErrTokenForbidden
@@ -6688,7 +6709,13 @@ func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) (Token
 	if err != nil {
 		return TokenDTO{}, err
 	}
+	hostedActive, err := s.hostedWebSearchActive(ctx, record)
+	if err != nil {
+		return TokenDTO{}, err
+	}
 	return TokenDTO{
+		HostedWebSearchServerID:        record.HostedWebSearchServerID,
+		HostedWebSearchActive:          hostedActive,
 		McpAccess:                      mcpAccess,
 		McpServerIDs:                   mcpIDs,
 		McpEffectiveServers:            mcpEffective,

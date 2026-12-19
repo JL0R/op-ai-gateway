@@ -377,6 +377,15 @@ does not reject an unknown id. A store error while evaluating fails closed (neve
 the selection notifies the session layer for that token. The call records of one token are readable by whoever may see
 the token (`GET /api/portal/tokens/{id}/mcp-calls`, a foreign token is `404`).
 
+The token setting `hosted_web_search_server_id` (user and service tokens, empty = off) names the web search server the
+gateway runs for the token's local-model requests. It is independent of `mcp_access` (a token with `none` may still
+use it) but is bound by the same grant: a **changed** value must be an enabled server in the principal's granted set
+(`400 token.mcp_server_not_granted`) and of kind `builtin_web_search`
+(`400 token.hosted_web_search_kind_invalid`); writing the stored value back unchanged is always accepted, so a plain
+rename never fails on a lapsed setting. The DTO returns the id as stored plus `hosted_web_search_active`, false while
+the server is disabled, deleted, no longer granted or not a web search server. `Service.McpGrantedServer` is the
+single check (`ErrMcpServerNotFound` for unknown, disabled and ungranted alike).
+
 ## 5. Run-as token (`X-OP-Run-As-Token`)
 
 Portal chat runs as the logged-in **session** principal, but the operator may

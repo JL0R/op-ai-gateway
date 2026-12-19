@@ -275,6 +275,16 @@ func TestSQLTokenMcpAccessAndServers(t *testing.T) {
 		if got, _ = s.TokenByID(ctx, "tok_mcp"); got.McpAccess != "none" {
 			t.Fatalf("an unset value stored %q, want none", got.McpAccess)
 		}
+		got.HostedWebSearchServerID = "mcp_ws"
+		if err := s.UpdateTokenMetadata(ctx, got); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ = s.TokenByID(ctx, "tok_mcp"); got.HostedWebSearchServerID != "mcp_ws" {
+			t.Fatalf("hosted web search id = %q, want mcp_ws", got.HostedWebSearchServerID)
+		}
+		if tok, ok := s.LookupBearer("Bearer secret-mcp-1"); !ok || tok.HostedWebSearchServerID != "mcp_ws" {
+			t.Fatalf("bearer lookup HostedWebSearchServerID = %q, %v; want mcp_ws", tok.HostedWebSearchServerID, ok)
+		}
 
 		for _, id := range []string{"mcp_a", "mcp_b", "mcp_c"} {
 			if _, err := s.CreateMcpServer(ctx, mcpServerFixture(id, "s-"+id[4:], now)); err != nil {

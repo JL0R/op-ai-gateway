@@ -181,6 +181,7 @@ var migrations = []migration{
 	{version: 145, name: "workload_servers_foundation", up: migration145Up},
 	{version: 146, name: "workload_docker_runtime", up: migration146Up},
 	{version: 147, name: "mcp_gateway_core", up: migration147Up},
+	{version: 148, name: "token_hosted_web_search", up: migration148Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6454,4 +6455,14 @@ func migration147Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration148Up adds api_tokens.hosted_web_search_server_id: the id of the
+// built-in web search MCP server the gateway runs for this token's local-model
+// requests, empty = off. It is deliberately NOT a foreign key: a deleted or
+// no-longer-granted server leaves the id in place and the setting just lapses
+// (the token DTO reports hosted_web_search_active false), like a stored MCP
+// selection. addColumnIfMissing keeps the migration re-runnable.
+func migration148Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "api_tokens", "hosted_web_search_server_id text not null default ''")
 }

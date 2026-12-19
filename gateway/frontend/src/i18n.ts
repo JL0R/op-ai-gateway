@@ -6338,6 +6338,13 @@ const de = {
   tokenMcpServersLabel: 'MCP-Server',
   tokenMcpNoLongerGranted: 'nicht mehr erlaubt',
   tokenMcpNoneGranted: 'Dem Inhaber ist derzeit kein MCP-Server erlaubt.',
+  tokenHostedWebSearchLabel: 'Websuche für lokale Modelle',
+  tokenHostedWebSearchNote:
+    'Der Websuche-Server, den das Gateway für Anfragen dieses Tokens an lokale Modelle selbst ausführt. Unabhängig vom MCP-Zugriff.',
+  tokenHostedWebSearchOff: 'Aus',
+  tokenHostedWebSearchLapsed: 'nicht aktiv',
+  tokenHostedWebSearchLapsedNote:
+    'Der gespeicherte Server ist deaktiviert, gelöscht oder nicht mehr erlaubt; die Websuche ist derzeit aus.',
   tokenMcpEffectiveTitle: 'Derzeit nutzbar',
   tokenMcpEffectiveEmpty: 'Derzeit kein Server nutzbar.',
   tokenMcpCallsShow: 'Letzte MCP-Aufrufe anzeigen',
@@ -6370,6 +6377,8 @@ const de = {
   errorTokenMcpServerNotGranted:
     'Ein ausgewählter MCP-Server ist dem Inhaber des Tokens nicht erlaubt.',
   errorTokenMcpAccessInvalid: 'Ungültiger MCP-Zugriff.',
+  errorTokenHostedWebSearchKindInvalid:
+    'Für die Websuche lokaler Modelle ist nur ein Websuche-Server zulässig.',
   errorMcpRequestFailed: 'Die MCP-Anfrage ist fehlgeschlagen.',
   errorMcpModuleCheckFailed: 'Der Zustand des MCP-Moduls konnte nicht gelesen werden.',
   errorMcpLimitInvalid: 'Das Limit muss eine positive ganze Zahl sein.',
@@ -12137,6 +12146,13 @@ const en: PortalMessages = {
   tokenMcpServersLabel: 'MCP servers',
   tokenMcpNoLongerGranted: 'no longer granted',
   tokenMcpNoneGranted: 'The owner is currently granted no MCP server.',
+  tokenHostedWebSearchLabel: 'Web search for local models',
+  tokenHostedWebSearchNote:
+    "The web search server the gateway runs itself for this token's requests to local models. Independent of MCP access.",
+  tokenHostedWebSearchOff: 'Off',
+  tokenHostedWebSearchLapsed: 'not active',
+  tokenHostedWebSearchLapsedNote:
+    'The stored server is disabled, deleted or no longer granted; web search is currently off.',
   tokenMcpEffectiveTitle: 'Currently usable',
   tokenMcpEffectiveEmpty: 'No server is usable right now.',
   tokenMcpCallsShow: 'Show recent MCP calls',
@@ -12167,6 +12183,8 @@ const en: PortalMessages = {
   errorMcpTestUnavailable: 'The web search test is not available.',
   errorTokenMcpServerNotGranted: 'A selected MCP server is not granted to the token owner.',
   errorTokenMcpAccessInvalid: 'Invalid MCP access.',
+  errorTokenHostedWebSearchKindInvalid:
+    'Only a web search server can be used for web search of local models.',
   errorMcpRequestFailed: 'The MCP request failed.',
   errorMcpModuleCheckFailed: 'The state of the MCP module could not be read.',
   errorMcpLimitInvalid: 'The limit must be a positive whole number.',

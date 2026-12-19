@@ -98,6 +98,10 @@ type Token struct {
 	// McpAccess mirrors the token record's MCP access setting (none, all or
 	// selected) — see store.TokenRecord. Read it through EffectiveMcpAccess.
 	McpAccess string
+	// HostedWebSearchServerID mirrors the token record's hosted web search
+	// setting: the web search MCP server the gateway runs for local-model
+	// requests; empty = off. Granted-ness is checked when it is used.
+	HostedWebSearchServerID string
 }
 
 // The values of Token.McpAccess.

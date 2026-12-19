@@ -168,6 +168,7 @@ func (m *MemoryDirectory) CreatePlainToken(ctx context.Context, token store.Toke
 		CodexModelSwitchPrompt:         token.CodexModelSwitchPrompt,
 		DecisionsEmulation:             token.DecisionsEmulation,
 		McpAccess:                      token.McpAccess,
+		HostedWebSearchServerID:        token.HostedWebSearchServerID,
 	}, secret)
 	return nil
 }
@@ -232,6 +233,7 @@ func (m *MemoryDirectory) SetServiceTokensState(ctx context.Context, serviceID s
 			CodexModelSwitchPrompt:         token.CodexModelSwitchPrompt,
 			DecisionsEmulation:             token.DecisionsEmulation,
 			McpAccess:                      token.McpAccess,
+			HostedWebSearchServerID:        token.HostedWebSearchServerID,
 		})
 	}
 	return nil
@@ -327,6 +329,7 @@ func (m *MemoryDirectory) UpdateTokenMetadata(ctx context.Context, token store.T
 	existing.CodexModelSwitchPrompt = token.CodexModelSwitchPrompt
 	existing.DecisionsEmulation = token.DecisionsEmulation
 	existing.McpAccess = token.McpAccess
+	existing.HostedWebSearchServerID = token.HostedWebSearchServerID
 	m.tokens[token.ID] = existing
 	bearer := auth.Token{
 		ID:                 existing.ID,
@@ -362,6 +365,7 @@ func (m *MemoryDirectory) UpdateTokenMetadata(ctx context.Context, token store.T
 		CodexModelSwitchPrompt:         existing.CodexModelSwitchPrompt,
 		DecisionsEmulation:             existing.DecisionsEmulation,
 		McpAccess:                      existing.McpAccess,
+		HostedWebSearchServerID:        existing.HostedWebSearchServerID,
 	}
 	// A service token's bearer also carries its service's disabled state and
 	// allowlist (SetServiceTokensState); an edit must not reset them, so it goes

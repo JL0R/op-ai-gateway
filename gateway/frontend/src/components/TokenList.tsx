@@ -56,6 +56,10 @@ import {
   mcpAccessRequest,
   type McpAccessDraft,
 } from './TokenMcpAccessField';
+import {
+  TokenHostedWebSearchField,
+  hostedWebSearchDraftFromToken,
+} from './TokenHostedWebSearchField';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
 import type { RowAction } from './shared/RowActionsMenu';
@@ -195,6 +199,7 @@ export function TokenList({
   const [secret, setSecret] = useState(false);
   // MCP access (flag-gated, see mcpEnabled).
   const [mcpDraft, setMcpDraft] = useState<McpAccessDraft>(emptyMcpAccessDraft);
+  const [hostedWebSearch, setHostedWebSearch] = useState('');
   // Project attribution (spec: 2026-08-08-projects-design.md §6): "" = no project.
   // The picker's options are the caller's own eligible projects (api.myProjects()),
   // loaded lazily each time the form opens (create/edit) with a latest-wins guard
@@ -332,6 +337,7 @@ export function TokenList({
     setLogCommunication(false);
     setSecret(false);
     setMcpDraft(emptyMcpAccessDraft);
+    setHostedWebSearch('');
     setProjectId('');
     setVaDraft(emptyVendorAccessDraft());
     setVendorAccounts(null);
@@ -373,6 +379,7 @@ export function TokenList({
     setLogCommunication(row.log_communication);
     setSecret(row.secret);
     setMcpDraft(mcpAccessDraftFromToken(row));
+    setHostedWebSearch(hostedWebSearchDraftFromToken(row));
     setProjectId(row.project_id ?? '');
     // A token without vendor_access (the strict default) reads as no access.
     setVaDraft(vendorAccessDraftFromDTO(row.vendor_access));
@@ -416,6 +423,7 @@ export function TokenList({
         project_id: projectId,
         vendor_access: buildVendorAccess(),
         ...(mcpEnabled ? mcpAccessRequest(mcpDraft) : {}),
+        ...(mcpEnabled && hostedWebSearch ? { hosted_web_search_server_id: hostedWebSearch } : {}),
       });
       setTokens((current) => [response.token, ...current]);
       setCreatedSecret(response.secret);
@@ -452,7 +460,10 @@ export function TokenList({
       body.log_communication = logCommunication;
       body.secret = secret;
       body.project_id = projectId;
-      if (mcpEnabled) Object.assign(body, mcpAccessRequest(mcpDraft));
+      if (mcpEnabled) {
+        Object.assign(body, mcpAccessRequest(mcpDraft));
+        body.hosted_web_search_server_id = hostedWebSearch;
+      }
       // Compare the unfiltered drafts: a rename or unrelated setting must preserve
       // stored provider rights even when some accounts are temporarily unavailable.
       const vendorAccessUnchanged =
@@ -947,6 +958,17 @@ export function TokenList({
                 connectApi={
                   api.connectBinaries ? { connectBinaries: api.connectBinaries } : undefined
                 }
+              />
+            )}
+            {mcpEnabled && api.myMcpServers && (
+              <TokenHostedWebSearchField
+                t={t}
+                idPrefix="token"
+                value={hostedWebSearch}
+                onChange={setHostedWebSearch}
+                loadGranted={api.myMcpServers}
+                grantedKey="me"
+                token={editing ? mode.edit : undefined}
               />
             )}
             <SearchableSelect

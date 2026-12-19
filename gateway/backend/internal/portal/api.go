@@ -406,6 +406,7 @@ type API interface {
 	ListMcpServers(context.Context, auth.Token) ([]McpServerDTO, error)
 	McpEffectiveServers(context.Context, auth.Token, bool) ([]routing.McpServer, error)
 	McpGrantedServers(context.Context, auth.Token) ([]routing.McpServer, error)
+	McpGrantedServer(context.Context, auth.Token, string) (routing.McpServer, error)
 	McpModuleEnabled(context.Context) (bool, error)
 	McpServerCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)
 	McpWebSearchSettingsForTest(context.Context, auth.Token, string, json.RawMessage) (mcpconf.WebSearchSettings, error)

@@ -5094,6 +5094,7 @@ describe('MCP i18n keys', () => {
       'mcp.test_unavailable',
       'token.mcp_server_not_granted',
       'token.mcp_access_invalid',
+      'token.hosted_web_search_kind_invalid',
       'mcp.request_failed',
       'mcp.module_check_failed',
       'mcp.limit_invalid',

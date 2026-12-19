@@ -80,6 +80,10 @@ func (s *Server) handlePortalTokens(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("token.mcp_server_not_granted", "a selected MCP server is not granted to the token owner", ""))
 				return
 			}
+			if errors.Is(err, portal.ErrTokenHostedWebSearchKindInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("token.hosted_web_search_kind_invalid", "the hosted web search server must be a web search server", ""))
+				return
+			}
 			if errors.Is(err, portal.ErrTokenMcpAccessInvalid) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("token.mcp_access_invalid", "mcp_access must be none, all or selected", ""))
 				return
@@ -252,6 +256,7 @@ var portalTokenErrRows = []errRow{
 	{err: portal.ErrTokenClaudeCodeUsageDisplayRequiresRotation, status: http.StatusBadRequest, code: "portal.token_claude_code_usage_display_requires_rotation", msg: "claude_code_usage_display changes only through token rotation"},
 	{err: portal.ErrTokenMcpServerNotGranted, status: http.StatusBadRequest, code: "token.mcp_server_not_granted", msg: "a selected MCP server is not granted to the token owner"},
 	{err: portal.ErrTokenMcpAccessInvalid, status: http.StatusBadRequest, code: "token.mcp_access_invalid", msg: "mcp_access must be none, all or selected"},
+	{err: portal.ErrTokenHostedWebSearchKindInvalid, status: http.StatusBadRequest, code: "token.hosted_web_search_kind_invalid", msg: "the hosted web search server must be a web search server"},
 	{err: portal.ErrTokenNotDeletable, status: http.StatusBadRequest, code: "token.not_deletable", msg: "token cannot be modified or deleted"},
 	{err: portal.ErrTokenNotFound, status: http.StatusNotFound, code: portal.CodeTokenNotFound, msg: msgTokenNotFound},
 	{err: store.ErrNotFound, status: http.StatusNotFound, code: portal.CodeTokenNotFound, msg: msgTokenNotFound},

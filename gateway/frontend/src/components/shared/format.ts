@@ -108,6 +108,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'mcp.test_unavailable': 'errorMcpTestUnavailable',
   'token.mcp_server_not_granted': 'errorTokenMcpServerNotGranted',
   'token.mcp_access_invalid': 'errorTokenMcpAccessInvalid',
+  'token.hosted_web_search_kind_invalid': 'errorTokenHostedWebSearchKindInvalid',
   'mirror.module_disabled': 'errorMirrorModuleDisabled',
   'mirror.module_in_use': 'errorMirrorModuleInUse',
   'storage.manage_forbidden': 'errorStorageManageForbidden',

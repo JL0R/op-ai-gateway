@@ -86,6 +86,20 @@ describe.each(['de', 'en'] as const)('ServiceTokensSection MCP access [%s]', (lo
     });
   });
 
+  it('sets the hosted web search server from the service grant and sends it', async () => {
+    const api = setup(true);
+    await screen.findByText('Svc token');
+    fireEvent.click(screen.getByRole('button', { name: t.tokenActionEdit }));
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.mouseDown(await dialog.findByLabelText(t.tokenHostedWebSearchLabel));
+    fireEvent.click(await screen.findByRole('option', { name: 'Images (img)' }));
+    fireEvent.click(dialog.getByRole('button', { name: t.tokenActionSave }));
+    await waitFor(() => expect(api.updateServiceToken).toHaveBeenCalledTimes(1));
+    expect(api.updateServiceToken.mock.calls[0][2]).toMatchObject({
+      hosted_web_search_server_id: 'm2',
+    });
+  });
+
   it('shows no field and sends no MCP fields while the module is off', async () => {
     const api = setup(false);
     await screen.findByText('Svc token');

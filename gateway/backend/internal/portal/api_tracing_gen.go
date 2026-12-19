@@ -1903,6 +1903,18 @@ func (_d *APIWithTracing) McpEffectiveServers(ctx context.Context, t1 auth.Token
 	return _d.API.McpEffectiveServers(ctx, t1, b1)
 }
 
+func (_d *APIWithTracing) McpGrantedServer(ctx context.Context, t1 auth.Token, s1 string) (m1 routing.McpServer, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpGrantedServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.McpGrantedServer(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) McpGrantedServers(ctx context.Context, t1 auth.Token) (ma1 []routing.McpServer, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpGrantedServers")
 	defer span.End()

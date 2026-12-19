@@ -437,3 +437,15 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 - Linking out to a gateway-hosted image URL (`resource_link`) is not offered: it would need an
   authenticated blob URL for external clients. Inline images and ids serve both the harnesses and the
   portal chat.
+
+## 10. Hosted web search: the token setting
+
+Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-148-migrations)):
+the id of one built-in web search server, empty = off. It is stored without a foreign key and is independent of the
+token's `mcp_access`. Saving a changed value requires an enabled, granted server of kind `builtin_web_search`
+(`token.mcp_server_not_granted` / `token.hosted_web_search_kind_invalid`, both 400, on create and update of user and
+service tokens); the stored value written back unchanged is accepted. The token DTO carries
+`hosted_web_search_server_id` and `hosted_web_search_active` (false while the server is disabled, gone, ungranted or
+not a web search server); the token dialog offers it as "Web search for local models" with a picker of the principal's
+granted web search servers and marks a lapsed one. The loop that uses the setting is described with the hosted
+responses path. The rule is in [Security, Authentication & Authorization](security-auth-rbac.md#mcp-access-per-token).

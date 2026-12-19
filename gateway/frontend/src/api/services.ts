@@ -131,6 +131,9 @@ export type ServiceTokenDTO = {
   mcp_access?: McpAccess;
   mcp_server_ids?: string[];
   mcp_effective_servers?: McpServerRef[];
+  // Hosted web search for local models, identical in meaning to PortalToken's.
+  hosted_web_search_server_id?: string;
+  hosted_web_search_active?: boolean;
 };
 
 export type CreateServiceTokenRequest = {
@@ -168,6 +171,9 @@ export type CreateServiceTokenRequest = {
   // be granted to the service itself (400 token.mcp_server_not_granted).
   mcp_access?: McpAccess;
   mcp_server_ids?: string[];
+  // Hosted web search server (see PortalToken): must be a web search server
+  // granted to the service; "" = off (on an update: clears it).
+  hosted_web_search_server_id?: string;
 };
 
 // The field-level update of a service token (#421, PATCH): every field is
