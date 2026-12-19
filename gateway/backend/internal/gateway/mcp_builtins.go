@@ -10,6 +10,7 @@ import (
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/mcpgw/websearch"
+	"op-ai-gateway/internal/safefetch"
 )
 
 // newMCPProviderClient is the plain client of the search providers: the
@@ -17,13 +18,15 @@ import (
 func newMCPProviderClient() *http.Client { return &http.Client{Timeout: websearch.ProviderTimeout} }
 
 // newMCPBuiltins is the in-process server of every built-in kind, keyed by kind.
-// cipher opens the sealed secret settings.
-func newMCPBuiltins(cipher *capture.Cipher, client *http.Client) map[string]mcpgw.Builtin {
+// cipher opens the sealed secret settings; listenAddrs are the gateway's own
+// listen addresses, which web_fetch refuses even though they are public.
+func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []string) map[string]mcpgw.Builtin {
 	return map[string]mcpgw.Builtin{
 		mcpconf.KindWebSearch: websearch.New(websearch.Options{
 			ProviderClient: client,
 			Open:           func(v string) (string, error) { return capture.OpenSecret(cipher, v) },
 			Version:        websearch.DefaultVersion,
+			Fetch:          websearch.FetchOptions{DenyAddrs: safefetch.OwnAddrs(listenAddrs)},
 		}),
 	}
 }

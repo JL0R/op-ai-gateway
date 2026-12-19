@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Field Notes on Caching</title>
+<style>body { color: red }</style>
+<script>window.track = function () {};</script>
+</head>
+<body>
+<header><a href="/">Home</a> <nav><a href="/a">A</a></nav></header>
+<main>
+<article>
+<h1>Field   Notes
+  on Caching</h1>
+<p>A <strong>cache</strong> keeps <em>recent</em> results.
+It is used in <a href="/docs/cache?x=1">the docs</a> and on <a href="https://example.org/ext">an external site</a>.
+Jump to <a href="#top">the top</a> or <a href="javascript:void(0)">act</a>.</p>
+<h2>Steps</h2>
+<ul>
+<li>Measure the hit rate</li>
+<li>Pick a size
+<ul><li>small</li><li>large</li></ul>
+</li>
+</ul>
+<ol><li>First</li><li>Second</li></ol>
+<p>Use <code>cache.Get(k)</code> first.<br>Then fall back.</p>
+<pre><code class="language-go">func main() {
+	fmt.Println("hi")
+}
+</code></pre>
+<blockquote><p>Cache invalidation is hard.</p></blockquote>
+<script>alert(1)</script>
+<form action="/subscribe"><input name="email"><button>Subscribe</button></form>
+<img src="/x.png" alt="chart">
+<hr>
+<p>The end.</p>
+</article>
+</main>
+<footer>Copyright</footer>
+</body>
+</html>

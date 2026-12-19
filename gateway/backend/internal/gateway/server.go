@@ -78,6 +78,9 @@ type userLookup interface {
 }
 
 type ServerDeps struct {
+	// ListenAddrs are the host:port strings the gateway listens on (public and
+	// agent listeners). web_fetch refuses them as destinations.
+	ListenAddrs []string
 	Tokens      auth.BearerStore
 	Usage       usage.Store
 	UsageEvents *usage.Broker
@@ -1498,7 +1501,7 @@ func New(deps ServerDeps) *Server {
 			deps.SetMcpProviderBlockedAt(websearch.DuckDuckGoLastBlock)
 		}
 		if deps.Routes != nil {
-			s.mcp = newMCPGateway(deps.Portal, deps.Routes, newMCPBuiltins(deps.Cipher, client), s.imageEditBodyLimit(), time.Now)
+			s.mcp = newMCPGateway(deps.Portal, deps.Routes, newMCPBuiltins(deps.Cipher, client, deps.ListenAddrs), s.imageEditBodyLimit(), time.Now)
 		}
 	}
 	return s

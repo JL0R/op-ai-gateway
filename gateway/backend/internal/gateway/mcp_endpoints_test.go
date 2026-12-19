@@ -476,12 +476,12 @@ func TestMCPAcceptsImageEditSizedBody(t *testing.T) {
 func portalMcpChangeAll() portal.McpChange { return portal.McpChange{All: true} }
 
 func TestMCPBuiltinsRegisterWebSearch(t *testing.T) {
-	b := newMCPBuiltins(nil, newMCPProviderClient())
+	b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"127.0.0.1:8080"})
 	if _, ok := b[mcpconf.KindWebSearch]; !ok {
 		t.Fatalf("builtins = %v, want the web search kind registered", b)
 	}
 	tools, err := b[mcpconf.KindWebSearch].Tools(context.Background(), mcpgw.Principal{}, routing.McpServer{Kind: mcpconf.KindWebSearch})
-	if err != nil || len(tools) != 1 || tools[0].Name != "web_search" {
+	if err != nil || len(tools) != 2 || tools[0].Name != "web_search" || tools[1].Name != "web_fetch" {
 		t.Fatalf("tools = %+v, %v", tools, err)
 	}
 }

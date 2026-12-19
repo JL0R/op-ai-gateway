@@ -1159,6 +1159,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 	}
 	captureFlagsHook := newCaptureFlagsHook(b.SystemSettings, time.Now)
 	return gateway.ServerDeps{
+		ListenAddrs:         listenAddrs(cfg),
 		Tokens:              b.ServerTokens,
 		LastUsedModelWriter: b.SetTokenLastUsedModel,
 		Usage:               b.Usage,
@@ -1825,4 +1826,16 @@ func newHTTPServer(baseCtx context.Context, addr string, handler http.Handler) *
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
+}
+
+// listenAddrs are the configured listen addresses of the public and the agent
+// listeners, for the web_fetch address guard.
+func listenAddrs(cfg config.Config) []string {
+	var out []string
+	for _, a := range []string{cfg.Addr, cfg.AgentAddr, cfg.AgentTLSAddr} {
+		if a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
 }

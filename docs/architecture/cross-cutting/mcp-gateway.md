@@ -199,8 +199,9 @@ the next request, and to open listen streams through a list change.
 ## 8. The built-in web search server
 
 Kind `builtin_web_search`, in `internal/mcpgw/websearch` (it implements `mcpgw.Builtin` and never
-imports the MCP SDK). The tool `web_search` is described here; `web_fetch` follows with the fetch
-work. The package imports only `mcpgw`, `mcpconf` and `routing`.
+imports the MCP SDK). It serves two tools: `web_search` ([§8.2](#82-web_search-and-the-domain-filter)) and
+`web_fetch` ([§8.5](#85-web_fetch)). The package imports only `mcpgw`, `mcpconf`, `routing` and
+`safefetch`.
 
 ### 8.1 Providers
 
@@ -271,3 +272,50 @@ for the operator to judge.
 - **The parser** is covered by recorded fixture pages (results, challenge, no container). A page with
   no result container at all is `provider_unavailable`, not "no results", so a layout change stays
   visible; a container with no result is an honest empty list.
+
+### 8.5 `web_fetch`
+
+Fetches one page and returns its main content as text.
+
+- **Arguments:** `url` (`http` or `https`, no userinfo, at most 2048 characters; anything else is
+  `invalid_url`), `max_length` (characters returned, 500 to 50000, default 10000) and `start_index`
+  (default 0, not negative); a value out of range is `invalid_arguments`.
+- **Checks before every hop** (the first request and each of at most 5 redirects): the scheme, the
+  instance's filter together with `mcpconf.ExtraFilters(ctx)`, and the public-address rule of
+  ADR-164 (`internal/safefetch`: the dialer resolves once, refuses the hop if any answer is not
+  public and connects to exactly the checked address; the gateway's own listen addresses are
+  refused too). A refused hop is a tool error with the code `blocked_by_filter`,
+  `address_not_public` or `too_many_redirects` and a fixed sentence; the resolved address never
+  appears in the result or the log. Any other failure (an HTTP status outside 2xx, a network error,
+  a timeout) is `fetch_failed`. Any port is allowed on a public address.
+- **Request:** `GET` with the User-Agent `op-ai-gateway-web-fetch/<version>`, a 20 s timeout for
+  the whole call, no cookies, no `Authorization`, no proxy and no forwarded headers.
+- **Download cap.** The body is read through `io.LimitReader` at the instance's `fetch_max_bytes`
+  (64 KiB to 20 MiB, default 5 MiB). A larger body is cut there, not refused, and the text ends
+  with `[download truncated at the size limit]`. safefetch's own `MaxBytes` stays 0.
+- **Content.** `text/html` and `application/xhtml+xml` are converted to Markdown; `text/plain`,
+  `text/markdown` and JSON (`application/json`, `+json`) pass through; a response without a
+  Content-Type is sniffed. Anything else (PDF, images, binaries) is `unsupported_content_type`. The
+  charset comes from the `Content-Type` header, else a `<meta>` tag, else sniffing
+  (`golang.org/x/net/html/charset`); invalid UTF-8 becomes U+FFFD.
+- **HTML to Markdown** (`HTMLToMarkdown`, in-house on `golang.org/x/net/html`). The main content is
+  the first `<main>`, else the first `<article>`, else the `<body>` without `header`, `footer` and
+  `aside`. `script`, `style`, `noscript`, `template`, `svg`, `iframe`, `nav`, `form`, `aside`,
+  buttons, inputs and `hidden` elements are always dropped. Headings become `#`, lists `- ` or
+  `1. ` (nested by indentation), links `[text](absolute-url)` (only `http` and `https`; fragment,
+  `mailto:` and `javascript:` links keep their text), `strong` and `em` `**` and `*`, inline code
+  backticks, `pre` a fenced block (with the `language-` class as info string), a table a pipe table
+  (first row as header, `|` escaped), a `<br>` a line break; images contribute nothing.
+- **Paging** counts characters (runes) of the converted text. When more follows, the result ends
+  with `[content truncated: call web_fetch again with start_index=N to continue]`. A `start_index`
+  beyond the end returns an empty page. Pages are not cached: each call fetches again.
+- **Result:** one text block `URL: <final url>`, `Title: <title>`, a blank line, then the page. The
+  title is the `<title>` of an HTML page and empty otherwise.
+- **No `robots.txt`.** The fetch is user-initiated, so `robots.txt` is not consulted (the designer's
+  call, as with the reference fetch server's default for tool calls).
+- **Untrusted content.** The tool description says that fetched text is untrusted third-party
+  content; the gateway interprets no part of it. Prompt injection through a fetched page is a risk
+  for the client's model, which the gateway cannot remove.
+- **Wiring.** `websearch.Options.Fetch` (`FetchOptions`) carries the resolver and the denied
+  addresses; the gateway passes `safefetch.OwnAddrs` of the configured public and agent listen
+  addresses (`ServerDeps.ListenAddrs`). `FetchOptions.Transform` is a test seam, nil in production.

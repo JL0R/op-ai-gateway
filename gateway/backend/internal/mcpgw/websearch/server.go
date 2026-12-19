@@ -22,6 +22,8 @@ type Options struct {
 	ProviderClient *http.Client
 	Open           func(string) (string, error)
 	Version        string
+	// Fetch configures the address guard of web_fetch.
+	Fetch FetchOptions
 }
 
 // Server is the built-in web search server; it implements mcpgw.Builtin.
@@ -57,13 +59,19 @@ const webSearchSchema = `{
   "additionalProperties": false
 }`
 
-// Tools lists web_search.
+// Tools lists web_search and web_fetch.
 func (s *Server) Tools(_ context.Context, _ mcpgw.Principal, _ routing.McpServer) ([]mcpgw.Tool, error) {
 	return []mcpgw.Tool{{
 		Name:        toolWebSearch,
 		Title:       "Web search",
 		Description: "Search the web and return a numbered list of results with title, URL and a short snippet.",
 		InputSchema: json.RawMessage(webSearchSchema),
+		ReadOnly:    true,
+	}, {
+		Name:        toolWebFetch,
+		Title:       "Web fetch",
+		Description: webFetchDescription,
+		InputSchema: json.RawMessage(webFetchSchema),
 		ReadOnly:    true,
 	}}, nil
 }
@@ -72,10 +80,13 @@ func (s *Server) Tools(_ context.Context, _ mcpgw.Principal, _ routing.McpServer
 // any other failure (a secret that cannot be opened, a cancelled call) is
 // returned as an upstream failure.
 func (s *Server) Call(ctx context.Context, _ mcpgw.Principal, srv routing.McpServer, tool string, args json.RawMessage) (mcpgw.Result, error) {
-	if tool != toolWebSearch {
-		return mcpgw.ToolError("unknown_tool", ""), nil
+	switch tool {
+	case toolWebSearch:
+		return s.callSearch(ctx, srv, args)
+	case toolWebFetch:
+		return s.callFetch(ctx, srv, args)
 	}
-	return s.callSearch(ctx, srv, args)
+	return mcpgw.ToolError("unknown_tool", ""), nil
 }
 
 // settingsOf opens the secrets of srv and parses its settings.
