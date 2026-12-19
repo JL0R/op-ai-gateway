@@ -75,7 +75,7 @@ func (s *Server) completeOn(w http.ResponseWriter, r *http.Request, token auth.T
 	// orig is the client's request: a re-selection or failover starts over from
 	// it, and hosted web search activates again on the new target.
 	orig := req
-	hs := s.activateHostedSearch(r, token, target, raw, &req)
+	hs := s.activateHostedSearch(r, token, target, &req)
 	providerReq := s.upstreamRequest(r.Context(), target, req)
 	provCtx, sink := s.completeCaptureContext(r.Context(), capturing, target, providerReq)
 	var resp provider.Response
@@ -358,7 +358,7 @@ func (s *Server) completeStreamResponses(w http.ResponseWriter, r *http.Request,
 	var toolCalls []inference.ToolCall
 	var streamErr error
 	roundReq := ss.req
-	if hs := s.activateHostedSearch(r, ss.token, ss.target, raw, &roundReq); hs != nil {
+	if hs := s.activateHostedSearch(r, ss.token, ss.target, &roundReq); hs != nil {
 		// Hosted web search (spec §15): the rounds stream into this one response.
 		var final provider.Response
 		final, streamErr = s.streamHostedResponses(ss, rw, hs, roundReq)

@@ -126,7 +126,18 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	req, err := compat.ParseOpenAIResponses(raw)
+	// A token with hosted web search switched on reads the hosted tool and the
+	// noted history from the same decode (ParseOpenAIResponsesHosted); every
+	// other request takes the plain parse.
+	var hosted compat.ResponsesHosted
+	var req inference.Request
+	var err error
+	if token.HostedWebSearchServerID != "" {
+		hosted, err = compat.ParseOpenAIResponsesHosted(raw)
+		req = hosted.Request
+	} else {
+		req, err = compat.ParseOpenAIResponses(raw)
+	}
 	if err != nil {
 		// This request was NOT handled by native passthrough (see tryProxyNative
 		// above) and the translate path can't represent a rich Codex body. The
@@ -153,11 +164,8 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	// instance and the body carries the hosted tool; the translate path decides
 	// on the resolved target whether it runs. Without a candidate the request
 	// takes exactly the path it took before.
-	var hr *hostedRequest
-	if token.HostedWebSearchServerID != "" {
-		hr = hostedRequestFor(token, inference.APIFlavorOpenAIResponses, compat.ResponsesHostedWebSearch(raw))
-		r = withHostedRequest(r, hr)
-	}
+	hr := hostedRequestFor(token, inference.APIFlavorOpenAIResponses, hosted.Search, hosted.NotedMessages)
+	r = withHostedRequest(r, hr)
 	if req.Stream {
 		s.completeStreamResponses(w, r, token, req, raw)
 		return

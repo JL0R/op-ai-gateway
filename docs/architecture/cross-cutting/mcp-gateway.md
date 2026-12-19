@@ -463,7 +463,7 @@ follow.
 
 ### 11.1 When it runs
 
-The handler reads the hosted tool (`compat.ResponsesHostedWebSearch`: `tools[].type` `web_search` or
+The handler reads the hosted tool (`compat.ParseOpenAIResponsesHosted`, in the same decode as the request: `tools[].type` `web_search` or
 `web_search_preview`, with `filters.allowed_domains`) only for a token whose setting is set. After the translate path
 resolved its target, `hostedSearchFor` decides; it runs only when **all** hold:
 
@@ -487,7 +487,8 @@ pins this). On a target served by native passthrough the request is passed throu
    injected and client calls:
    - injected calls run in order through `mcpgw.Gateway.CallServerTool` on the instance: `web_search` runs the
      instance's `web_search`, `open_page` its `web_fetch`, with the same provider, filter, public-address rule, rate
-     limit and call record as on `/mcp` (endpoint `hosted_responses`). The model's arguments are passed on as they
+     limit and call record as on `/mcp` (endpoint `hosted_responses`; client name and version from the product
+     token of the request's User-Agent, or the detected session source without one). The model's arguments are passed on as they
      are, so malformed ones come back as the instance's tool error. The call and its result are appended to the
      conversation and the model is asked again;
    - a round with client calls too runs its injected calls first, then goes to the client with only the client calls;
@@ -496,7 +497,11 @@ pins this). On a target served by native passthrough the request is passed throu
    bounds outbound fetches, and so do calls with malformed arguments. A call past the cap is not executed: it gets
    the tool result `search_limit_reached`, so every call in the transcript keeps a result. Once the cap is reached
    the injected tools are withdrawn for the next round, so the model must answer. A model that keeps calling them
-   gets one more round of `search_limit_reached`; after that the loop answers without the calls.
+   anyway gets exactly **one** more round, counted from the withdrawal, whose calls are answered
+   `search_limit_reached`; the round after that ends the loop and answers without the calls (never passed to the
+   client). When that last round produced no text, the answer is the short text "The web search limit for this
+   request was reached." instead of an empty message. So a request makes at most the cap's executing rounds plus
+   one post-withdrawal round plus the ending round of upstream calls.
 4. **Client domain lists narrow.** `filters.allowed_domains` becomes an extra allowlist put on the call context
    (`mcpconf.WithExtraFilters`), applied **in addition to** the instance's filter: it can drop results and refuse
    pages, never re-allow what the instance blocks. An entry may carry an `http(s)://` prefix or a trailing slash; an
@@ -512,10 +517,12 @@ pins this). On a target served by native passthrough the request is passed throu
 re-selection or vendor failover inside a round keeps the loop's request. The idle watchdog is held while the gateway
 executes calls (they have their own timeouts: 15 s provider, 20 s fetch) and armed afresh at the start of every round,
 so each round gets the whole first-byte budget and a slow search does not end the stream; the progress events below
-re-arm the write deadline. A client that goes away cancels the loop; the row is recorded once as
-`provider.client_disconnected` with the tokens of the rounds so far. **Buffered** requests run their rounds within the
-path's existing bounds (each round has the application's timeout, the loop is capped, a client disconnect cancels);
-a lost instance or a vendor group limit re-selects only while the first round failed, before anything ran.
+re-arm the write deadline. A client that goes away cancels the loop: the round's remaining calls are not executed, and
+the row is recorded once (status `error`, code `provider.client_disconnected`) with the tokens of the rounds so far.
+**Buffered** requests get no total deadline of their own (the Responses handler lifts the connection deadlines, as for
+every inference request): each round has the application's timeout, each call the instance's, the loop is bounded by
+the cap plus the one post-withdrawal round, and a client disconnect cancels. A lost instance or a vendor group limit
+re-selects only while the first round failed, before anything ran.
 
 ### 11.3 What Codex sees
 
@@ -530,13 +537,14 @@ a lost instance or a vendor group limit re-selects only while the first round fa
 - The answer text streams as usual. Every result URL the text cites (the URL, or the URL without a trailing slash,
   found verbatim) gets a `url_citation` annotation (`url`, `title`, `start_index`, `end_index` in characters),
   announced with `response.output_text.annotation.added` and carried on the closed text part.
-- A non-streaming response has the same items in `output`: a searching round's text as its own message, the
-  `web_search_call` items, then the final round's reasoning, message and function calls.
+- A non-streaming response has the same items in `output`: a searching round's reasoning and text as its own
+  `reasoning` and `message` items, the `web_search_call` items, then the final round's reasoning, message and
+  function calls. The top-level `output_text` is the final round's text.
 
 ### 11.4 Earlier searches in the history
 
 Codex replays earlier `web_search_call` items without their results. While the loop is active on a local target they
 become short assistant notes for the model (`searched for: <query>`, `opened page: <url>`;
-`compat.ParseOpenAIResponsesWith` with `WebSearchNotes`); the old searches are not re-run. With the setting off, or
+`compat.ParseOpenAIResponsesHosted`, which reads them in the same decode as the request and the hosted tool); the old searches are not re-run. With the setting off, or
 when the loop does not run, they are dropped as before ([Compatibility §6](compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough)).
 

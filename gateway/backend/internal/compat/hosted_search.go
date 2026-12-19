@@ -4,7 +4,9 @@
 package compat
 
 import (
+	"bytes"
 	"encoding/json"
+	"op-ai-gateway/internal/inference"
 	"strings"
 )
 
@@ -36,21 +38,68 @@ func ResponsesHostedWebSearch(raw []byte) HostedWebSearch {
 	}
 	for _, t := range body.Tools {
 		var tool struct {
-			Type    string `json:"type"`
-			Filters *struct {
-				AllowedDomains []string `json:"allowed_domains"`
-			} `json:"filters"`
+			Type    string          `json:"type"`
+			Filters json.RawMessage `json:"filters"`
 		}
-		if json.Unmarshal(t, &tool) != nil || !responsesHostedSearchTypes[tool.Type] {
+		if json.Unmarshal(t, &tool) != nil {
 			continue
 		}
-		out := HostedWebSearch{Present: true}
-		if tool.Filters != nil {
-			out.AllowedDomains = trimmedNonEmpty(tool.Filters.AllowedDomains)
+		if out, ok := hostedSearchOfTool(tool.Type, tool.Filters); ok {
+			return out
 		}
-		return out
 	}
 	return HostedWebSearch{}
+}
+
+// hostedSearchOfTool reads one Responses tool entry as a hosted web search
+// tool; ok is false for any other type. A filters value that does not parse
+// counts as none.
+func hostedSearchOfTool(typ string, filters json.RawMessage) (HostedWebSearch, bool) {
+	if !responsesHostedSearchTypes[typ] {
+		return HostedWebSearch{}, false
+	}
+	out := HostedWebSearch{Present: true}
+	var f struct {
+		AllowedDomains []string `json:"allowed_domains"`
+	}
+	if len(filters) > 0 && json.Unmarshal(filters, &f) == nil {
+		out.AllowedDomains = trimmedNonEmpty(f.AllowedDomains)
+	}
+	return out, true
+}
+
+// ResponsesHosted is a Responses body read once for hosted web search: the
+// request (exactly ParseOpenAIResponses'), the hosted search tool, and the
+// messages with each replayed web_search_call as a note (nil when the body
+// has no hosted tool or no such item). The gateway uses NotedMessages only
+// once it knows the search runs.
+type ResponsesHosted struct {
+	Request       inference.Request
+	Search        HostedWebSearch
+	NotedMessages []inference.Message
+}
+
+// ParseOpenAIResponsesHosted is ParseOpenAIResponses that also reads the
+// hosted web search tool and the noted messages from the same decode; its
+// error is ParseOpenAIResponses' error.
+func ParseOpenAIResponsesHosted(raw []byte) (ResponsesHosted, error) {
+	req, body, err := parseOpenAIResponses(raw)
+	if err != nil {
+		return ResponsesHosted{}, err
+	}
+	out := ResponsesHosted{Request: req}
+	for _, t := range body.Tools {
+		if s, ok := hostedSearchOfTool(t.Type, t.Filters); ok {
+			out.Search = s
+			break
+		}
+	}
+	if out.Search.Present && bytes.Contains(raw, []byte(`"web_search_call"`)) {
+		if msgs, err := parseOpenAIResponsesInput(body.Input, responsesParseOptions{webSearchNotes: true}); err == nil {
+			out.NotedMessages = withInstructions(msgs, body.Instructions)
+		}
+	}
+	return out, nil
 }
 
 // trimmedNonEmpty is in with each entry trimmed and empty entries left out; nil

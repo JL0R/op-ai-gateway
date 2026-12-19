@@ -7,7 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -125,6 +125,8 @@ type hostedSearx struct {
 	queries []string
 	hits    []websearch.Hit
 	delay   time.Duration
+	// onQuery, when set, runs as each query arrives.
+	onQuery func()
 }
 
 func newHostedSearx(t *testing.T, hits ...websearch.Hit) *hostedSearx {
@@ -133,8 +135,11 @@ func newHostedSearx(t *testing.T, hits ...websearch.Hit) *hostedSearx {
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.queries = append(s.queries, r.URL.Query().Get("q"))
-		delay := s.delay
+		delay, onQuery := s.delay, s.onQuery
 		s.mu.Unlock()
+		if onQuery != nil {
+			onQuery()
+		}
 		time.Sleep(delay)
 		rows := []map[string]string{}
 		for _, h := range s.hits {
@@ -207,7 +212,15 @@ func newHostedEnv(t *testing.T, stub *hostedStub, settings map[string]any, hits 
 
 func (e *hostedEnv) post(t *testing.T, secret, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return e.postWith(t, secret, body, nil)
+}
+
+func (e *hostedEnv) postWith(t *testing.T, secret, body string, header http.Header) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+	for k, v := range header {
+		req.Header[k] = v
+	}
 	req.Header.Set("Authorization", "Bearer "+secret)
 	rec := httptest.NewRecorder()
 	e.srv.ServeHTTP(rec, req)
@@ -322,7 +335,7 @@ func firstDiff(a, b string) string {
 			return "got:  ..." + a[lo:min(len(a), i+200)] + "\nwant: ..." + b[lo:min(len(b), i+200)]
 		}
 	}
-	return "lengths differ: " + io.EOF.Error()
+	return fmt.Sprintf("one is a prefix of the other: got %d bytes, want %d bytes", len(a), len(b))
 }
 
 func hasTool(req inference.Request, name string) bool {
@@ -493,7 +506,7 @@ func TestHostedSearchRoundLimit(t *testing.T) {
 		t.Fatal("inactive")
 	}
 	req := inference.Request{Model: "qwen-coder", Messages: []inference.Message{{Role: inference.RoleUser, Content: []inference.ContentPart{{Type: inference.ContentText, Text: "q"}}}}}
-	hs.injectTools(&req)
+	hs.injectTools(context.Background(), &req)
 	rounds := 0
 	resp, err := hs.run(context.Background(), e.srv, req, func(rq *inference.Request) (provider.Response, error) {
 		rounds++
@@ -509,6 +522,7 @@ type nopSink struct{}
 func (nopSink) roundEnd(provider.Response)  {}
 func (nopSink) searchStarted(hostedOutcome) {}
 func (nopSink) searchDone(hostedOutcome)    {}
+func (nopSink) answerText(string)           {}
 
 // assertTranscript checks that every tool call of every assistant message is
 // answered by a tool message right after it.
@@ -704,8 +718,10 @@ func TestHostedSearchBadArgumentsAndDisconnect(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+hostedSecret)
 	e.srv.ServeHTTP(httptest.NewRecorder(), req)
 	rows := e.recorder.All()
-	if len(rows) != 1 || rows[0].ErrorCode != errCodeClientDisconnected || rows[0].InputTokens != 5 {
-		t.Fatalf("usage rows %+v; want one client_disconnected row with the first round's tokens", rows)
+	// A cancelled request is the row status "error" with the code
+	// provider.client_disconnected (usage rows know success and error only).
+	if len(rows) != 1 || rows[0].Status != "error" || rows[0].ErrorCode != errCodeClientDisconnected || rows[0].InputTokens != 5 {
+		t.Fatalf("usage rows %+v; want one error/client_disconnected row with the first round's tokens", rows)
 	}
 }
 
@@ -723,5 +739,76 @@ func TestHostedSearchStreamWatchdogSpansRounds(t *testing.T) {
 	}
 	if rows := e.recorder.All(); len(rows) != 1 || rows[0].Status != "success" {
 		t.Fatalf("usage rows %+v; want one success row", rows)
+	}
+}
+
+// TestHostedSearchStopsOneRoundAfterWithdrawal: a model that keeps calling the
+// withdrawn tools gets exactly one more round (answered search_limit_reached);
+// the round after ends the loop, with a short answer since it produced no text.
+func TestHostedSearchStopsOneRoundAfterWithdrawal(t *testing.T) {
+	stubborn := func(n int, _ inference.Request) provider.Response {
+		calls := []inference.ToolCall{searchCall("r"+string(rune('a'+n)), "q")}
+		if n == 0 {
+			calls = nil
+			for i := range 7 {
+				calls = append(calls, searchCall("c"+string(rune('1'+i)), "q"))
+			}
+		}
+		return provider.Response{ToolCalls: calls, Usage: usageOf(1)}
+	}
+	for _, stream := range []bool{false, true} {
+		e := newHostedEnv(t, &hostedStub{script: stubborn}, nil)
+		rec := e.post(t, hostedSecret, simpleBody(stream))
+		reqs := e.stub.requests()
+		if len(reqs) != 3 || e.searx.count() != hostedMaxSearches {
+			t.Fatalf("stream=%v: %d rounds, %d searches; want 3 rounds and 5 searches", stream, len(reqs), e.searx.count())
+		}
+		if hasTool(reqs[1], hostedToolSearch) || hasTool(reqs[2], hostedToolSearch) {
+			t.Fatalf("stream=%v: the injected tools came back after the withdrawal", stream)
+		}
+		assertTranscript(t, reqs[2].Messages)
+		if res := toolResults(reqs[2].Messages); len(res) != 8 || res[7] != hostedLimitReachedCode {
+			t.Fatalf("stream=%v: third round tool results %q; want round 2's call answered search_limit_reached", stream, res)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, hostedLimitAnswer) || strings.Contains(body, `"name":"web_search"`) {
+			t.Fatalf("stream=%v: answer %s; want the limit answer and no injected call", stream, body)
+		}
+	}
+}
+
+// TestHostedSearchCancelStopsTheRound: once the client is gone, the round's
+// remaining calls are not executed.
+func TestHostedSearchCancelStopsTheRound(t *testing.T) {
+	round := provider.Response{ToolCalls: []inference.ToolCall{searchCall("c1", "a"), searchCall("c2", "b"), searchCall("c3", "c")}, Usage: usageOf(1)}
+	e := newHostedEnv(t, &hostedStub{script: scripted(round)}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.searx.onQuery = cancel
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(simpleBody(true))).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+hostedSecret)
+	e.srv.ServeHTTP(httptest.NewRecorder(), req)
+	if e.searx.count() != 1 || len(e.calls.all()) != 1 || len(e.stub.requests()) != 1 {
+		t.Fatalf("%d searches, %d records, %d rounds; want the first call only and no further round", e.searx.count(), len(e.calls.all()), len(e.stub.requests()))
+	}
+	if rows := e.recorder.All(); len(rows) != 1 || rows[0].ErrorCode != errCodeClientDisconnected {
+		t.Fatalf("usage rows %+v; want one client_disconnected row", rows)
+	}
+}
+
+// TestHostedSearchCallRecordClient: the call records name the client from the
+// request's User-Agent.
+func TestHostedSearchCallRecordClient(t *testing.T) {
+	round := provider.Response{ToolCalls: []inference.ToolCall{searchCall("c1", "q")}, Usage: usageOf(1)}
+	e := newHostedEnv(t, &hostedStub{script: scripted(round)}, nil)
+	e.postWith(t, hostedSecret, simpleBody(false), http.Header{"User-Agent": {"codex_cli_rs/0.47.0 (Mac OS 15.0; arm64) iTerm"}})
+	rows := e.calls.all()
+	if len(rows) != 1 || rows[0].ClientName != "codex_cli_rs" || rows[0].ClientVersion != "0.47.0" {
+		t.Fatalf("records %+v; want client codex_cli_rs 0.47.0", rows)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r.Header.Del("User-Agent")
+	if n, v := hostedClientInfo(r, "codex"); n != "codex" || v != "" {
+		t.Fatalf("without a User-Agent = %q %q; want the session source", n, v)
 	}
 }

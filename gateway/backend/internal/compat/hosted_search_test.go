@@ -33,8 +33,8 @@ func TestResponsesHostedWebSearch(t *testing.T) {
 	}
 }
 
-func TestParseOpenAIResponsesSearchNotes(t *testing.T) {
-	raw := []byte(`{"model":"m","input":[
+func TestParseOpenAIResponsesHosted(t *testing.T) {
+	raw := []byte(`{"model":"m","instructions":"sys","tools":[{"type":"function","name":"shell"},{"type":"web_search","filters":{"allowed_domains":["a.com"]}}],"input":[
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"find x"}]},
 		{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"x"}},
 		{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"open_page","url":"https://a.com/p"}},
@@ -46,22 +46,40 @@ func TestParseOpenAIResponsesSearchNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := roles(plain.Messages); !reflect.DeepEqual(got, []string{"user: find x", "assistant: x is y"}) {
-		t.Fatalf("without notes = %v; want the web_search_call items dropped", got)
+	if got := roles(plain.Messages); !reflect.DeepEqual(got, []string{"system: sys", "user: find x", "assistant: x is y"}) {
+		t.Fatalf("plain parse = %v; want the web_search_call items dropped", got)
 	}
 
-	noted, err := ParseOpenAIResponsesWith(raw, ResponsesParseOptions{WebSearchNotes: true})
+	hosted, err := ParseOpenAIResponsesHosted(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"user: find x", "assistant: searched for: x", "assistant: opened page: https://a.com/p", "assistant: x is y"}
-	if got := roles(noted.Messages); !reflect.DeepEqual(got, want) {
-		t.Fatalf("with notes = %v; want %v", got, want)
+	if !reflect.DeepEqual(hosted.Request, plain) {
+		t.Fatalf("hosted parse request %+v differs from the plain parse %+v", hosted.Request, plain)
 	}
-	// Everything but the messages is the same parse.
-	noted.Messages, plain.Messages = nil, nil
-	if !reflect.DeepEqual(noted, plain) {
-		t.Fatalf("with notes the rest of the request differs: %+v vs %+v", noted, plain)
+	if !reflect.DeepEqual(hosted.Search, HostedWebSearch{Present: true, AllowedDomains: []string{"a.com"}}) {
+		t.Fatalf("hosted search = %+v", hosted.Search)
+	}
+	want := []string{"system: sys", "user: find x", "assistant: searched for: x", "assistant: opened page: https://a.com/p", "assistant: x is y"}
+	if got := roles(hosted.NotedMessages); !reflect.DeepEqual(got, want) {
+		t.Fatalf("noted messages = %v; want %v", got, want)
+	}
+
+	// No hosted tool: no notes; an odd filters value never fails the parse.
+	for _, body := range []string{
+		`{"model":"m","input":[{"type":"web_search_call","action":{"query":"x"}},{"type":"message","role":"user","content":"hi"}]}`,
+		`{"model":"m","tools":[{"type":"function","name":"f","filters":7}],"input":"hi"}`,
+	} {
+		h, err := ParseOpenAIResponsesHosted([]byte(body))
+		if err != nil || h.Search.Present || h.NotedMessages != nil {
+			t.Fatalf("%s: %+v, %v; want no hosted tool and no notes", body, h, err)
+		}
+		if _, err := ParseOpenAIResponses([]byte(body)); err != nil {
+			t.Fatalf("%s: plain parse failed: %v", body, err)
+		}
+	}
+	if _, err := ParseOpenAIResponsesHosted([]byte(`{"model":"m"}`)); err == nil {
+		t.Fatal("a body without input parsed; want the plain parse's error")
 	}
 }
 

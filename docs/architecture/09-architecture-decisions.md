@@ -17922,8 +17922,9 @@ natively. Otherwise the request is exactly today's (byte-identical, pinned by a 
   `CallServerTool` looks the instance up in the principal's granted set (not the `mcp_access` selection: the
   setting is independent of it) and refuses while the module is off or unreadable.
 - **Bounded.** At most 5 executed calls per client request, both tools counting; calls past the cap get
-  `search_limit_reached` and do not run, and the injected tools are withdrawn so the model must answer. Client
-  domain lists narrow the instance's filter, never widen it.
+  `search_limit_reached` and do not run, and the injected tools are withdrawn so the model must answer; a model
+  that keeps calling them gets one more round, then the loop ends without them. Client domain lists narrow the
+  instance's filter, never widen it.
 - **The client sees its own protocol.** Each executed call is a `web_search_call` item with the action taken;
   results stay in the gateway; cited result URLs get `url_citation` annotations. Replayed `web_search_call` items
   become short notes for the model instead of being dropped.

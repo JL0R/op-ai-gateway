@@ -135,13 +135,16 @@ func TestResponsesNonStreamingContainsItems(t *testing.T) {
 		types = append(types, it["type"].(string))
 	}
 	// The web_search_call items come before the final message.
-	if strings.Join(types, ",") != "message,web_search_call,web_search_call,reasoning,message" {
+	if strings.Join(types, ",") != "reasoning,message,web_search_call,web_search_call,reasoning,message" {
 		t.Fatalf("output types %v", types)
 	}
-	if a := body.Output[1]["action"].(map[string]any); a["type"] != "search" || a["query"] != "go news" || body.Output[1]["status"] != "completed" {
-		t.Fatalf("first web_search_call %v", body.Output[1])
+	if a := body.Output[2]["action"].(map[string]any); a["type"] != "search" || a["query"] != "go news" || body.Output[2]["status"] != "completed" {
+		t.Fatalf("first web_search_call %v", body.Output[2])
 	}
-	final := body.Output[4]["content"].([]any)[0].(map[string]any)
+	if r := body.Output[0]["content"].([]any)[0].(map[string]any); r["text"] != "plan" {
+		t.Fatalf("searching round's reasoning %v; want it kept", body.Output[0])
+	}
+	final := body.Output[5]["content"].([]any)[0].(map[string]any)
 	anns := final["annotations"].([]any)
 	if len(anns) != 1 || anns[0].(map[string]any)["url"] != "https://a.com/1" {
 		t.Fatalf("final message %v; want a url_citation for the cited hit", final)

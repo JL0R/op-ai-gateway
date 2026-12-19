@@ -76,6 +76,13 @@ func (k *responsesStreamSink) searchStarted(out hostedOutcome) {
 	_ = k.rw.event("response.web_search_call.searching", map[string]any{"output_index": k.openIdx, "item_id": k.openID})
 }
 
+// answerText streams text into the round's message item, as a delta.
+func (k *responsesStreamSink) answerText(text string) {
+	k.rw.openMessage()
+	k.rw.text.WriteString(text)
+	_ = k.rw.event("response.output_text.delta", map[string]any{"item_id": k.rw.msgID, "output_index": k.rw.msgIdx, "content_index": 0, "delta": text})
+}
+
 func (k *responsesStreamSink) searchDone(out hostedOutcome) {
 	_ = k.rw.event("response.web_search_call.completed", map[string]any{"output_index": k.openIdx, "item_id": k.openID})
 	done := webSearchCallItem(k.openID, "completed", out)
@@ -83,9 +90,11 @@ func (k *responsesStreamSink) searchDone(out hostedOutcome) {
 	k.rw.output = append(k.rw.output, done)
 }
 
-// responsesBufferedSink collects the items of a non-streaming answer: the text
-// of a round that went on to search (as its own message item) and the
-// web_search_call items, in order, ahead of the final round's output.
+// responsesBufferedSink collects the items of a non-streaming answer: the
+// reasoning and text of a round that went on to search (as its own reasoning
+// and message items, as the stream shows them) and the web_search_call items,
+// in order, ahead of the final round's output. The body's top-level
+// output_text stays the final round's text.
 type responsesBufferedSink struct {
 	reqID string
 	hs    *hostedSearch
@@ -94,6 +103,14 @@ type responsesBufferedSink struct {
 }
 
 func (k *responsesBufferedSink) roundEnd(resp provider.Response) {
+	if resp.Reasoning != "" {
+		k.items = append(k.items, compat.OpenAIResponsesReasoning{
+			Type:    "reasoning",
+			ID:      "rs_" + k.reqID + "_" + strconv.Itoa(k.hs.rounds),
+			Summary: []any{},
+			Content: []compat.OpenAIResponsesReasoningText{{Type: "reasoning_text", Text: resp.Reasoning}},
+		})
+	}
 	if resp.Text == "" {
 		return
 	}
@@ -107,6 +124,9 @@ func (k *responsesBufferedSink) roundEnd(resp provider.Response) {
 }
 
 func (k *responsesBufferedSink) searchStarted(hostedOutcome) {}
+
+// answerText is a no-op: the buffered answer renders the loop's final text.
+func (k *responsesBufferedSink) answerText(string) {}
 
 func (k *responsesBufferedSink) searchDone(out hostedOutcome) {
 	k.n++

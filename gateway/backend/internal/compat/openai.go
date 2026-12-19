@@ -183,36 +183,46 @@ type openAIResponsesTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	Parameters  map[string]any `json:"parameters"`
+	// Filters is a hosted web search tool's domain filter, kept raw so an odd
+	// value never fails the parse (it is read tolerantly, hostedSearchOfTool).
+	Filters json.RawMessage `json:"filters"`
 }
 
 func ParseOpenAIResponses(raw []byte) (inference.Request, error) {
-	return ParseOpenAIResponsesWith(raw, ResponsesParseOptions{})
+	req, _, err := parseOpenAIResponses(raw)
+	return req, err
 }
 
-// ResponsesParseOptions change how ParseOpenAIResponsesWith reads a body.
-// WebSearchNotes turns each replayed web_search_call item into an assistant
-// note ("searched for: <query>") instead of dropping it; the gateway sets it
-// while it runs the client's hosted web search for a local model.
-type ResponsesParseOptions struct {
-	WebSearchNotes bool
+// responsesParseOptions change how the Responses input is read. webSearchNotes
+// turns each replayed web_search_call item into an assistant note ("searched
+// for: <query>") instead of dropping it; the gateway uses it while it runs the
+// client's hosted web search for a local model.
+type responsesParseOptions struct {
+	webSearchNotes bool
 }
 
-// ParseOpenAIResponsesWith is ParseOpenAIResponses with options.
-func ParseOpenAIResponsesWith(raw []byte, o ResponsesParseOptions) (inference.Request, error) {
+// withInstructions prepends `instructions`, the Responses system prompt, as a
+// system message.
+func withInstructions(messages []inference.Message, instructions string) []inference.Message {
+	if strings.TrimSpace(instructions) == "" {
+		return messages
+	}
+	return append([]inference.Message{{
+		Role:    inference.RoleSystem,
+		Content: []inference.ContentPart{{Type: inference.ContentText, Text: instructions}},
+	}}, messages...)
+}
+
+// parseOpenAIResponses decodes raw once and returns the request together with
+// the decoded body, for callers that read more from it.
+func parseOpenAIResponses(raw []byte) (inference.Request, openAIResponsesRequest, error) {
 	var input openAIResponsesRequest
 	if err := json.Unmarshal(raw, &input); err != nil {
-		return inference.Request{}, err
+		return inference.Request{}, input, err
 	}
-	messages, err := parseOpenAIResponsesInput(input.Input, o)
+	messages, err := parseOpenAIResponsesInput(input.Input, responsesParseOptions{})
 	if err != nil {
-		return inference.Request{}, err
-	}
-	// `instructions` is the Responses system prompt: prepend it as a system message.
-	if strings.TrimSpace(input.Instructions) != "" {
-		messages = append([]inference.Message{{
-			Role:    inference.RoleSystem,
-			Content: []inference.ContentPart{{Type: inference.ContentText, Text: input.Instructions}},
-		}}, messages...)
+		return inference.Request{}, input, err
 	}
 	req := inference.Request{
 		APIFlavor:   inference.APIFlavorOpenAIResponses,
@@ -220,7 +230,7 @@ func ParseOpenAIResponsesWith(raw []byte, o ResponsesParseOptions) (inference.Re
 		Stream:      input.Stream,
 		Temperature: input.Temperature,
 		MaxTokens:   input.MaxOutputTokens,
-		Messages:    messages,
+		Messages:    withInstructions(messages, input.Instructions),
 		ToolChoice:  input.ToolChoice,
 	}
 	if input.Reasoning != nil {
@@ -242,12 +252,12 @@ func ParseOpenAIResponsesWith(raw []byte, o ResponsesParseOptions) (inference.Re
 		})
 	}
 	if vErr := req.Validate(); vErr != nil {
-		return inference.Request{}, vErr
+		return inference.Request{}, input, vErr
 	}
-	return req, nil
+	return req, input, nil
 }
 
-func parseOpenAIResponsesInput(value any, o ResponsesParseOptions) ([]inference.Message, error) {
+func parseOpenAIResponsesInput(value any, o responsesParseOptions) ([]inference.Message, error) {
 	switch typed := value.(type) {
 	case string:
 		text, err := requireContent(typed, codeOpenAIInputRequired, msgOpenAIResponsesInputRequired)
@@ -270,7 +280,7 @@ func parseOpenAIResponsesInput(value any, o ResponsesParseOptions) ([]inference.
 // custom_tool_call / custom_tool_call_output counterparts — and is deliberately
 // TOLERANT of item types it does not model (reasoning, built-in tool items, …):
 // those are skipped rather than rejected, so an evolving client is never blocked.
-func parseOpenAIResponsesInputArray(items []any, o ResponsesParseOptions) ([]inference.Message, error) {
+func parseOpenAIResponsesInputArray(items []any, o responsesParseOptions) ([]inference.Message, error) {
 	messages := make([]inference.Message, 0, len(items))
 	flatParts := make([]string, 0, len(items))
 
@@ -368,7 +378,7 @@ func parseOpenAIResponsesInputArray(items []any, o ResponsesParseOptions) ([]inf
 			// An earlier hosted search. It carries no results; with the hosted
 			// search emulation on it becomes a short assistant note, otherwise it
 			// is skipped like any other unmodeled item.
-			if note, ok := webSearchCallNote(part); ok && o.WebSearchNotes {
+			if note, ok := webSearchCallNote(part); ok && o.webSearchNotes {
 				appendFlatParts()
 				appendMessage(inference.RoleAssistant, note, takeReasoning())
 			}

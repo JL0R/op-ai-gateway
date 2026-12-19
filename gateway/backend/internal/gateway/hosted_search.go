@@ -4,7 +4,6 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,9 +33,15 @@ const (
 	// hostedMaxSearches caps the searches (web_search and open_page alike: the
 	// cap bounds the outbound fetches too) of one client request.
 	hostedMaxSearches = 5
-	// hostedExtraRounds is how many rounds a model that keeps calling the
-	// withdrawn tools after the cap gets before the loop ends without them.
+	// hostedExtraRounds is how many upstream rounds a model gets after the
+	// injected tools were withdrawn (the cap is reached) while it keeps calling
+	// them: those calls are answered search_limit_reached; in the round after,
+	// the loop ends and answers without them. So the loop is bounded by the cap
+	// plus this one post-withdrawal round.
 	hostedExtraRounds = 1
+	// hostedLimitAnswer is the answer text when the loop ends that way on a
+	// round that produced no text, so the client never gets an empty answer.
+	hostedLimitAnswer = "The web search limit for this request was reached."
 	// hostedLimitReachedCode is the tool result of a call past the cap; such a
 	// call is not executed.
 	hostedLimitReachedCode = "search_limit_reached"
@@ -92,8 +97,11 @@ type hostedSearch struct {
 	principal mcpgw.Principal
 	injected  map[string]bool
 	rounds    int
-	seq       int
-	outcomes  []hostedOutcome
+	// withdrawnAt is the round after which the injected tools were withdrawn
+	// (0 = not withdrawn).
+	withdrawnAt int
+	seq         int
+	outcomes    []hostedOutcome
 }
 
 // hostedOutcome is one executed injected call: the injected tool (Action), what
@@ -113,6 +121,9 @@ type hostedOutcome struct {
 type hostedRequest struct {
 	spec   compat.HostedWebSearch
 	flavor string
+	// notes is the request's messages with replayed web_search_call items as
+	// notes, from the handler's one parse (nil when there are none).
+	notes  []inference.Message
 	search *hostedSearch
 	items  []any
 }
@@ -136,11 +147,11 @@ func hostedRequestFrom(ctx context.Context) *hostedRequest {
 // hostedRequestFor is the hosted web search candidate of a Responses request:
 // nil unless the token names an instance and the body carries a hosted search
 // tool, so a request without either takes exactly today's path.
-func hostedRequestFor(token auth.Token, flavor string, spec compat.HostedWebSearch) *hostedRequest {
+func hostedRequestFor(token auth.Token, flavor string, spec compat.HostedWebSearch, notes []inference.Message) *hostedRequest {
 	if token.HostedWebSearchServerID == "" || !spec.Present {
 		return nil
 	}
-	return &hostedRequest{spec: spec, flavor: flavor}
+	return &hostedRequest{spec: spec, flavor: flavor, notes: notes}
 }
 
 // hostedSearchFor decides whether the gateway runs the client's hosted search
@@ -253,7 +264,7 @@ func hostedDomains(raw []string) []mcpconf.Domain {
 // replayed web_search_call items become notes (spec §15.5) and the function
 // tools are injected. Without a candidate, or when inactive, req is untouched
 // and the result is nil.
-func (s *Server) activateHostedSearch(r *http.Request, token auth.Token, target routing.Target, raw []byte, req *inference.Request) *hostedSearch {
+func (s *Server) activateHostedSearch(r *http.Request, token auth.Token, target routing.Target, req *inference.Request) *hostedSearch {
 	hr := hostedRequestFrom(r.Context())
 	if hr == nil {
 		return nil
@@ -263,27 +274,40 @@ func (s *Server) activateHostedSearch(r *http.Request, token auth.Token, target 
 	if !ok {
 		return nil
 	}
-	if hr.flavor == inference.APIFlavorOpenAIResponses && bytes.Contains(raw, []byte(`"web_search_call"`)) {
-		if noted, err := compat.ParseOpenAIResponsesWith(raw, compat.ResponsesParseOptions{WebSearchNotes: true}); err == nil {
-			req.Messages = noted.Messages
-		}
+	if hr.notes != nil {
+		req.Messages = hr.notes
 	}
-	hs.injectTools(req)
+	hs.principal.ClientName, hs.principal.ClientVersion = hostedClientInfo(r, req.SessionSource)
+	hs.injectTools(r.Context(), req)
 	hr.search = hs
 	return hs
+}
+
+// hostedClientInfo is the client name and version the call records carry: the
+// product token of the User-Agent ("codex_cli_rs/0.47.0 (…)" gives
+// "codex_cli_rs" and "0.47.0"), or, without a User-Agent, the session source
+// the gateway detected (codex, claude-code, …) and no version. The record
+// truncates both to 64 bytes.
+func hostedClientInfo(r *http.Request, sessionSource string) (name, version string) {
+	product, _, _ := strings.Cut(strings.TrimSpace(r.UserAgent()), " ")
+	if product == "" {
+		return sessionSource, ""
+	}
+	name, version, _ = strings.Cut(product, "/")
+	return name, version
 }
 
 // injectTools adds web_search and, for Responses, open_page to req. A name a
 // client function tool already uses keeps the client's tool and logs
 // hosted_web_search.name_collision.
-func (h *hostedSearch) injectTools(req *inference.Request) {
+func (h *hostedSearch) injectTools(ctx context.Context, req *inference.Request) {
 	tools := []inference.Tool{{Name: hostedToolSearch, Description: hostedSearchDescription, Parameters: hostedSearchSchema}}
 	if h.flavor == inference.APIFlavorOpenAIResponses {
 		tools = append(tools, inference.Tool{Name: hostedToolOpenPage, Description: hostedOpenPageDescription, Parameters: hostedOpenPageSchema})
 	}
 	for _, t := range tools {
 		if slices.ContainsFunc(req.Tools, func(c inference.Tool) bool { return c.Name == t.Name }) {
-			slog.Info("hosted web search: a client tool has the name of an injected tool; the client's tool is kept", "code", hostedCollisionCode, "tool", t.Name, "token_id", h.principal.Token.ID)
+			slog.InfoContext(ctx, "hosted web search: a client tool has the name of an injected tool; the client's tool is kept", "code", hostedCollisionCode, "tool", t.Name, "token_id", h.principal.Token.ID)
 			continue
 		}
 		req.Tools = append(req.Tools, t)
@@ -291,9 +315,19 @@ func (h *hostedSearch) injectTools(req *inference.Request) {
 	}
 }
 
-// withdrawTools removes the injected tools from req (the cap is reached).
+// withdrawTools removes the injected tools from req (the cap is reached) and
+// notes the round it happened in, from which the post-withdrawal rounds count.
 func (h *hostedSearch) withdrawTools(req *inference.Request) {
 	req.Tools = slices.DeleteFunc(slices.Clone(req.Tools), func(t inference.Tool) bool { return h.injected[t.Name] })
+	if h.withdrawnAt == 0 {
+		h.withdrawnAt = h.rounds
+	}
+}
+
+// pastWithdrawal reports whether the loop has used up its rounds after the
+// withdrawal: hostedExtraRounds rounds may still call the withdrawn tools.
+func (h *hostedSearch) pastWithdrawal() bool {
+	return h.withdrawnAt > 0 && h.rounds > h.withdrawnAt+hostedExtraRounds
 }
 
 // split separates the injected calls from the client's, each in order. An
@@ -381,6 +415,9 @@ type hostedSink interface {
 	// searchStarted and searchDone frame one executed call.
 	searchStarted(out hostedOutcome)
 	searchDone(out hostedOutcome)
+	// answerText adds text to the final answer the loop ends with (the limit
+	// answer of a round that produced none).
+	answerText(text string)
 }
 
 // run is the loop of one client request (spec §15.3). Each round is an
@@ -403,9 +440,13 @@ func (h *hostedSearch) run(ctx context.Context, s *Server, req inference.Request
 			return resp, err
 		}
 		injected, client := h.split(resp.ToolCalls)
-		if len(injected) == 0 || h.rounds > h.maxSearches+hostedExtraRounds {
+		if len(injected) == 0 || h.pastWithdrawal() {
 			if len(injected) > 0 {
 				slog.WarnContext(ctx, "hosted web search: the model kept calling the withdrawn tools; answering without them", "rounds", h.rounds, "token_id", h.principal.Token.ID)
+				if len(client) == 0 && strings.TrimSpace(resp.Text) == "" {
+					resp.Text = hostedLimitAnswer
+					sink.answerText(hostedLimitAnswer)
+				}
 			}
 			resp.ToolCalls = client
 			return resp, nil
@@ -413,6 +454,10 @@ func (h *hostedSearch) run(ctx context.Context, s *Server, req inference.Request
 		sink.roundEnd(resp)
 		results := make([]inference.Message, 0, len(injected))
 		for _, c := range injected {
+			if ctx.Err() != nil {
+				// The client went away: nothing more runs.
+				break
+			}
 			if h.used >= h.maxSearches {
 				results = append(results, hostedToolResult(c.ID, hostedLimitReachedCode))
 				continue
