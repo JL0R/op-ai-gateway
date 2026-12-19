@@ -189,7 +189,8 @@ func (s *SQLStore) TokenMcpServers(ctx context.Context, tokenID string) ([]strin
 
 // ReplaceTokenMcpServers makes serverIDs the token's whole selection in one
 // transaction (duplicates collapse). An unknown token or server is ErrNotFound
-// (FK) and leaves the old selection untouched.
+// (FK) and leaves the old selection untouched. Concurrent replaces of one
+// token serialize, so the last writer's set wins, never their union.
 func (s *SQLStore) ReplaceTokenMcpServers(ctx context.Context, tokenID string, serverIDs []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -197,13 +198,20 @@ func (s *SQLStore) ReplaceTokenMcpServers(ctx context.Context, tokenID string, s
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var found string
-	err = tx.QueryRowContext(ctx, s.dl.rebind(`select id from api_tokens where id = ?`), tokenID).Scan(&found)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
+	// The existence check is a no-op write of the token row, which serializes
+	// concurrent replaces of one token: postgres (READ COMMITTED) row-locks it,
+	// so the second delete runs after the first commit and sees its rows
+	// (a plain select let both deletes see only committed rows and both
+	// inserts survive, a union); SQLite takes its write lock here, before any
+	// read, so the second writer waits instead of failing a lock upgrade.
+	res, err := tx.ExecContext(ctx, s.dl.rebind(`update api_tokens set id = id where id = ?`), tokenID)
 	if err != nil {
-		return fmt.Errorf("check token: %w", err)
+		return fmt.Errorf("lock token: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("lock token: %w", err)
+	} else if n == 0 {
+		return ErrNotFound
 	}
 	if _, err := tx.ExecContext(ctx, s.dl.rebind(`delete from token_mcp_servers where token_id = ?`), tokenID); err != nil {
 		return fmt.Errorf("clear token mcp servers: %w", err)
