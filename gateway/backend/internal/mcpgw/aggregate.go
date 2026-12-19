@@ -42,20 +42,32 @@ type remoteFeatures struct {
 	// completions says a server offers completions (or may, if never listed).
 	completions bool
 	maybe       bool
+	// promptsOffered and resourcesOffered: a per_user or jwt server whose
+	// lists for this principal are not known yet advertised the feature.
+	promptsOffered   bool
+	resourcesOffered bool
 }
 
-func (f remoteFeatures) hasPrompts() bool   { return len(f.prompts) > 0 || f.maybe }
-func (f remoteFeatures) hasResources() bool { return len(f.resources)+len(f.templates) > 0 || f.maybe }
+func (f remoteFeatures) hasPrompts() bool { return len(f.prompts) > 0 || f.maybe || f.promptsOffered }
+
+func (f remoteFeatures) hasResources() bool {
+	return len(f.resources)+len(f.templates) > 0 || f.maybe || f.resourcesOffered
+}
 
 // features reads the cached prompts, resources and templates of the container
-// servers among servers that p can use.
+// servers among servers that p can use: the server's own lists, or p's own
+// lists of a per_user or jwt server (featureKey). Before p's own lists are
+// known, the capabilities the template instance advertised stand in for
+// them.
 func (g *Gateway) features(p Principal, servers []routing.McpServer) remoteFeatures {
 	var f remoteFeatures
 	if g.remote == nil {
 		return f
 	}
+	now, ttl := g.now(), g.remote.o.ListTTL
 	for _, srv := range servers {
-		if _, ok := g.remote.usable(p, srv); !ok {
+		cs, ok := g.remote.usable(p, srv)
+		if !ok {
 			continue
 		}
 		if !g.remote.lists.known(srv.ID) {
@@ -66,7 +78,20 @@ func (g *Gateway) features(p Principal, servers []routing.McpServer) remoteFeatu
 			}
 			continue
 		}
-		l := g.remote.lists.lists(srv.ID, g.now(), g.remote.o.ListTTL)
+		shared := g.remote.lists.lists(srv.ID, now, ttl)
+		if shared.completions {
+			f.completions = true
+		}
+		key := featureKey(p, srv, cs)
+		if key != srv.ID && !g.remote.lists.known(key) {
+			f.promptsOffered = f.promptsOffered || shared.offersPrompts
+			f.resourcesOffered = f.resourcesOffered || shared.offersResources
+			continue
+		}
+		l := shared
+		if key != srv.ID {
+			l = g.remote.lists.lists(key, now, ttl)
+		}
 		for _, it := range l.prompts {
 			f.prompts = append(f.prompts, featureItem[mcp.Prompt]{srv.Slug, it})
 		}
@@ -75,9 +100,6 @@ func (g *Gateway) features(p Principal, servers []routing.McpServer) remoteFeatu
 		}
 		for _, it := range l.templates {
 			f.templates = append(f.templates, featureItem[mcp.ResourceTemplate]{srv.Slug, it})
-		}
-		if l.completions {
-			f.completions = true
 		}
 	}
 	return f

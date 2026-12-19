@@ -137,7 +137,7 @@ type entry struct {
 // out. Each omission is logged.
 func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.McpServer, prefixed bool, wait listWait) []entry {
 	if g.remote != nil {
-		g.remote.awaitFirstLists(ctx, p, servers, wait.wants)
+		g.remote.awaitFirstLists(ctx, p, servers, wait)
 	}
 	var out []entry
 	for _, srv := range servers {
@@ -181,9 +181,13 @@ func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.Mc
 // listWait says for which container servers without any list yet a request
 // waits (once, bounded) before its catalog is built: every server for a
 // tools/list, the called server for a tools/call (slug), none otherwise.
+// features says the request wants prompts, resources or templates, so the
+// principal's own lists of a per_user or jwt server are refreshed and waited
+// for as well.
 type listWait struct {
-	all  bool
-	slug string
+	all      bool
+	slug     string
+	features bool
 }
 
 // waitAll is the wait of a tools/list.

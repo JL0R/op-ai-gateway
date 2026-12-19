@@ -100,7 +100,9 @@ const maxPeekBytes = 64 << 10
 // server for tools/call, prompts/get, resources/read and completion/complete
 // (prompts/list, resources/list and resources/templates/list wait like
 // tools/list), none for anything else (initialize, ping,
-// notifications, other calls). A batch waits for the union of its members.
+// notifications, other calls). The prompt and resource methods also want the
+// principal's own lists of per_user and jwt servers (listWait.features). A
+// batch waits for the union of its members.
 func peekListWait(r *http.Request, endpoint, slug string) listWait {
 	if r.Method != http.MethodPost || r.Body == nil || r.Body == http.NoBody {
 		return listWait{}
@@ -137,14 +139,16 @@ func peekListWait(r *http.Request, endpoint, slug string) listWait {
 	var w listWait
 	for _, m := range msgs {
 		switch m.Method {
-		case "tools/list", "prompts/list", "resources/list", "resources/templates/list":
+		case "tools/list":
 			w.all = true
+		case "prompts/list", "resources/list", "resources/templates/list":
+			w.all, w.features = true, true
 		case "prompts/get":
-			w.slug = peekSlug(endpoint, slug, m.Params.Name, "")
+			w.slug, w.features = peekSlug(endpoint, slug, m.Params.Name, ""), true
 		case "resources/read":
-			w.slug = peekSlug(endpoint, slug, "", m.Params.URI)
+			w.slug, w.features = peekSlug(endpoint, slug, "", m.Params.URI), true
 		case "completion/complete":
-			w.slug = peekSlug(endpoint, slug, m.Params.Ref.Name, m.Params.Ref.URI)
+			w.slug, w.features = peekSlug(endpoint, slug, m.Params.Ref.Name, m.Params.Ref.URI), true
 		case "tools/call":
 			switch {
 			case endpoint == EndpointServer:

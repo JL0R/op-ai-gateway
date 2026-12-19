@@ -889,7 +889,8 @@ set, naming, rate limit, approval and the call record.
   one refresh due regardless of the throttle; for a server with `identity = none` the gateway lists it
   at once, one that needs a principal is listed by the next request. A `per_user` server lists from the
   instance of the first user whose request finds the list due (the template instance) and every user
-  sees that list; a service never starts it. A changed list is announced on the open listen streams.
+  sees that tool list; a service never starts it. Only the tool list is shared that way (see
+  [§14.6](#146-prompts-resources-and-completions) for the per-principal prompt and resource lists). A changed list is announced on the open listen streams.
   Remote tools pass the naming rule and the object-schema check of [§4](#4-aggregation-and-naming) like
   built-in ones (an omission is logged), and at most 1000 are taken from one server.
 
@@ -906,6 +907,14 @@ offer none.
   first lists exactly like `tools/list`; `prompts/get`, `resources/read` and `completion/complete` wait for
   the first list of the server they address (the same peek of the request body as for `tools/call`). A
   request never lists a container for itself.
+- **Per principal for `per_user` and `jwt`.** A `per_user` instance holds the user's own credentials
+  and a `jwt` server knows who asks, so their prompts, resources and templates can be the principal's
+  own data (repositories, mails, files). They are therefore cached per server **and principal**, never
+  shared like the tool list: a refresh as a principal fills that principal's entry along with the tools,
+  and a prompt or resource request (a list, or a get, read or complete on the server) refreshes and
+  waits for the caller's own entry when it is due, under the same TTL and throttle. Until the caller's
+  own lists are known, the capabilities the template instance advertised stand in for them and the lists
+  are empty. A server with `identity = none` keeps one shared entry for everything.
 - **Names and URIs.** On `/mcp` a prompt is `<slug>_<prompt>` (`PrefixName`; one that cannot be named is
   left out and logged). A resource URI becomes `mcp+gw://<slug>/<url.PathEscape(original)>`
   (`PrefixResourceURI`, inverted by `SplitResourceURI`): `file:///a b` is
@@ -937,7 +946,8 @@ offer none.
   is `upstream_error` (logged).
 - **Capabilities.** `prompts` and `resources` (without `subscribe`, and without `listChanged`: the
   gateway does not signal prompt or resource list changes) and `completions` are advertised when a
-  usable container server in the request's scope has cached prompts or resources (completions: when the
+  usable container server in the request's scope has cached prompts or resources, or, for a `per_user`
+  or `jwt` server whose lists for the caller are not known yet, advertised them (completions: when the
   container advertised them). Capabilities are decided at `initialize`, which never waits for a list, so
   a usable server that was **never listed** counts as possibly offering them, but only until its first
   refresh has reached the router: a connection made before that advertises them, and the first

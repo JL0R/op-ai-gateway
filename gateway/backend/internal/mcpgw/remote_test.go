@@ -56,6 +56,10 @@ type fakeRouter struct {
 	slowGate    chan struct{}
 	// onComplete answers completion/complete (nil: no values).
 	onComplete func(*mcp.CompleteParams) []string
+	// pick, when set, chooses the MCP handler of a request from the request
+	// and the environment of its per-user instance (nil for the shared
+	// instance), so instances or JWT subjects can offer different lists.
+	pick func(r *http.Request, env map[string]string) http.Handler
 }
 
 func (f *fakeRouter) completion(_ context.Context, req *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
@@ -234,11 +238,13 @@ func (f *fakeRouter) serve(w http.ResponseWriter, r *http.Request, rpc string) i
 		routerAnswer(w, http.StatusNotFound, "container.not_found", "")
 		return http.StatusNotFound
 	}
+	var instEnv map[string]string
 	if p, isInst := strings.CutPrefix(rest, "/u/"); isInst {
 		key, tail, _ := strings.Cut(p, "/")
 		f.mu.Lock()
-		_, exists := f.envs[key]
+		stored, exists := f.envs[key]
 		f.mu.Unlock()
+		instEnv = stored
 		if !exists {
 			h := r.Header.Get(instanceEnvHeader)
 			if h == "" {
@@ -251,6 +257,7 @@ func (f *fakeRouter) serve(w http.ResponseWriter, r *http.Request, rpc string) i
 			f.mu.Lock()
 			f.envs[key] = env
 			f.mu.Unlock()
+			instEnv = env
 		}
 		rest = "/" + tail
 	}
@@ -259,8 +266,11 @@ func (f *fakeRouter) serve(w http.ResponseWriter, r *http.Request, rpc string) i
 		return http.StatusNotFound
 	}
 	f.mu.Lock()
-	h := f.mcp
+	h, pick := f.mcp, f.pick
 	f.mu.Unlock()
+	if pick != nil {
+		h = pick(r, instEnv)
+	}
 	h.ServeHTTP(w, r)
 	return 0
 }
