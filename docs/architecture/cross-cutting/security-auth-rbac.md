@@ -522,9 +522,23 @@ flowchart TD
     V -- "loopback + optional<br/>X-OP-Run-As-Token" --> O
     V -- pass --> L
 
+    D -- "/mcp, /mcp/&lt;slug&gt;" --> MA{"MCP module on?"}
+    MA -- no --> X4["404 mcp.not_found<br/>(before authentication)"]
+    MA -- yes --> MB["Bearer ONLY<br/>(LookupBearer; no cookie, no x-api-key)"]
+    MB -- no/invalid bearer --> X5["401 + WWW-Authenticate<br/>Bearer realm"]
+    MB -- found --> MC{"gateway:use OR llm:invoke,<br/>and mcp_access not none?"}
+    MC -- no --> X3
+    MC -- yes --> L
+
     D -- "/api/agent/v1/*" --> Q["Agent bearer secret<br/>vs agent_tokens<br/>(separate token universe)"]
     Q -- pass --> L
 ```
+
+`/mcp` and `/mcp/<slug>` ([MCP Gateway](mcp-gateway.md)) are bearer-only like the container URL: the
+module switch answers first (`404`, so an off module reveals nothing), then the bearer through
+`LookupBearer`, then the scope (`gateway:use` or `llm:invoke`) and `mcp_access`; an open stream
+re-checks all of it every 60 s. The `X-OP-MCP-Source` marker is honoured only with the internal
+secret and is removed from every other request (and blanked by nginx).
 
 Note that `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/speech`,
 `/v1/audio/transcriptions`, `/v1/audio/transcriptions/live` and `/v1/audio/voices` resolve their principal through `authenticateInternalOrBearer` (`auth_internal_or_bearer.go`)

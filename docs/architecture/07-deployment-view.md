@@ -153,6 +153,11 @@ has a dedicated location for it (upgrades, unbuffered both ways, no body cap, 24
 keep running across agent restarts and are adopted by the next agent
 ([Workload Containers](cross-cutting/workload-containers.md)).
 
+The MCP endpoint (`/mcp` and `/mcp/<slug>`, [MCP Gateway](cross-cutting/mcp-gateway.md)) has two nginx
+locations of its own in the compose and Kubernetes configurations: HTTP/1.1, unbuffered both ways,
+no body cap, 24 h timeouts (SSE and `subscriptions/listen` streams stay open for hours), and every
+internal `X-OP-*` header blanked, `X-OP-MCP-Source` included. `nginx-config.test.sh` pins them.
+
 **Optional host service for Proxmox VE.** On a hypervisor host the same binary
 can run as a systemd service in `server-agent hostpower` mode. It reads the
 host's RAPL package energy, `/proc/stat` and the QEMU VM cgroups, and writes a

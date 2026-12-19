@@ -53,9 +53,39 @@ record, one `Builtin` per server kind).
   answers the same `404 mcp.not_found` body, so the endpoint never reveals whether a server exists.
 - **The effective set is resolved before the SDK** on every request: a store error answers `500`
   and never falls back to "allow" ([§5](#5-rights-the-effective-set)).
+- **Mounting** (`internal/gateway/mcp_endpoints.go`): `/mcp` and `/mcp/` are registered on the public
+  mux only (the agent listener has no route), and `handleMCP` hands `mcpgw.Handler` the full path.
+  Order of checks: the module switch (`404 mcp.not_found`, answered **before** authentication, so a
+  switched-off module reveals nothing; `500` when unreadable), then `Tokens.LookupBearer` on the
+  `Authorization` header alone (no session cookie, no `x-api-key`; a miss is `401` with
+  `WWW-Authenticate: Bearer realm="op-ai-gateway"` and no `resource_metadata`), then a scope check
+  (`gateway:use` for users, `llm:invoke` for services, as for container URLs; `403
+  auth.insufficient_scope`), then `mcp_access = none` (`403 mcp.access_none`).
+- **Deadlines.** The main listener's 30 s read and write deadlines are lifted for these routes and
+  every write (and flush) re-arms a write deadline of `mcpStreamIdleTimeout` (5 min), so a stalled
+  reader ends a stream while an idle but healthy one is not cut.
 - The SDK runs with `DisableLocalhostProtection` (the gateway sits behind a loopback reverse proxy,
   whose `Host` header would otherwise be refused) and a request-body limit the gateway sets to the
   image-edit upload limit, since `edit_image` accepts `data:` inputs above the SDK's 4 MiB default.
+
+### Re-check of open streams
+
+An open request (an SSE response, a `subscriptions/listen` stream) re-checks every
+`mcpRecheckEvery` (60 s), the same shape as a container session. It ends, by cancelling the request
+context, when the bearer no longer resolves to the admitted token (`RecheckBearer`, side-effect
+free, with a failed read treated as a refusal), when the token lost its scope or has `mcp_access =
+none`, when the module is off or unreadable, or when the effective set no longer holds: a
+`/mcp/<slug>` stream ends when the slug left the set, an aggregate `/mcp` stream ends when the set
+is empty. A merely changed, non-empty set keeps the aggregate stream and is signalled as
+`tools/list_changed` through `NotifyChanged`, so a missed in-process change hook is repaired within
+a minute. The module switch itself is read through the portal's 5 s cache.
+
+The portal's change hook (`SetMcpChangedHook`) is wired by `cmd/gateway` to `Server.NotifyMcpChanged`,
+which forwards to `mcpgw.NotifyChanged`.
+
+**Marker header.** `X-OP-MCP-Source` marks a request an in-process caller sends on the loopback.
+`serveWith` removes it from every request that does not carry the internal secret, and nginx blanks
+it like the other internal `X-OP-*` headers.
 
 ## 3. Protocol eras
 
@@ -162,4 +192,5 @@ the next request, and to open listen streams through a list change.
 | a server implementation fails (provider down) | the tool error `upstream_error`; the MCP request itself succeeds, as the spec intends for tool failures; the cause is logged, not sent |
 | a server's tool listing fails | that server offers no tools on this request; logged (`mcp.tools_unavailable`) |
 | a server is disabled, deleted or unlinked between list and call | the next call is unknown-tool (`refused`); open listen streams get a list change |
+| the module is switched off, a token is disabled or loses MCP access, the grant is unlinked, or a read fails while a stream is open | the 60 s re-check ends the stream; the client reconnects and meets the normal refusal |
 | gateway restart | no MCP session state exists, so clients of every revision continue; only open `subscriptions/listen` streams drop, and clients reopen them |

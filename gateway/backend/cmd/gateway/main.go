@@ -439,6 +439,11 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetWorkloadDocumentChangedHook != nil {
 		deps.SetWorkloadDocumentChangedHook(srv.PushWorkloadDocument)
 	}
+	// MCP list changes reach the open listen streams through the Server's
+	// notifier, wired here for the same reason.
+	if deps.SetMcpChangedHook != nil {
+		deps.SetMcpChangedHook(srv.NotifyMcpChanged)
+	}
 	// The same conduit, for the same reason, in the other direction: the
 	// portal's launch-spec write refuses while a benchmark run holds that
 	// server's reservation, and the BenchmarkRegistry that knows only exists
@@ -1170,6 +1175,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetRuntimeConfigChangedHook:     portalService.SetRuntimeConfigChangedHook,
 		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
+		SetMcpChangedHook:               portalService.SetMcpChangedHook,
 		SetBenchmarkReservationHook:     portalService.SetBenchmarkReservationHook,
 		SetVendorTokenRefresher:         portalService.SetVendorTokenRefresher,
 		SetVendorLimitCooldowns:         portalService.SetVendorLimitCooldowns,

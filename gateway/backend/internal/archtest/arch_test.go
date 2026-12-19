@@ -104,6 +104,7 @@ var allowedDeps = map[string][]string{
 		"internal/logbuffer",
 		"internal/mail",
 		"internal/mcpconf",
+		"internal/mcpgw",
 		"internal/netbird",
 		"internal/ping",
 		"internal/portal",

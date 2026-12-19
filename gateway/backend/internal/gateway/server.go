@@ -19,6 +19,7 @@ import (
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/logbuffer"
 	"op-ai-gateway/internal/mail"
+	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
@@ -309,6 +310,10 @@ type ServerDeps struct {
 	// document: portal.Service.SetWorkloadContainerDocumentChangedHook, called
 	// once by cmd/gateway with the Server's PushWorkloadDocument.
 	SetWorkloadDocumentChangedHook func(func(serverID string))
+	// SetMcpChangedHook is the same conduit for MCP list changes:
+	// portal.Service.SetMcpChangedHook, called once by cmd/gateway with the
+	// Server's NotifyMcpChanged.
+	SetMcpChangedHook func(func(portal.McpChange))
 	// SetBenchmarkReservationHook is the same wiring conduit for the other
 	// direction of the same construction-order gap: it is
 	// portal.Service.SetBenchmarkReservationHook itself, called ONCE by
@@ -491,11 +496,19 @@ type Server struct {
 	Cipher                   *capture.Cipher
 	captureMaxBytes          int
 	maxImageEditBodyBytes    int64 // multipart read cap of POST /v1/images/edits, defaulted in New; a bare &Server{} leaves it 0, which imageEditBodyLimit reads as the default
-	CaptureEnabled           func() bool
-	CaptureOverride          func() bool
-	Active                   *activeRegistry
-	AppHealth                *AppHealthRegistry
-	AppImageOptions          *AppImageOptionsRegistry
+	// mcp is the MCP gateway core behind /mcp and /mcp/<slug>, nil without a
+	// portal (the routes then answer 404). mcpDirectory is the module switch and
+	// effective-set source handleMCP and its re-check read (the portal; a test
+	// swaps a fake together with mcp). mcpRecheckInterval replaces
+	// mcpRecheckEvery when > 0 (tests).
+	mcp                *mcpgw.Gateway
+	mcpDirectory       mcpgw.Directory
+	mcpRecheckInterval time.Duration
+	CaptureEnabled     func() bool
+	CaptureOverride    func() bool
+	Active             *activeRegistry
+	AppHealth          *AppHealthRegistry
+	AppImageOptions    *AppImageOptionsRegistry
 	// maxAudioTranscriptionBodyBytes is the multipart read cap of POST
 	// /v1/audio/transcriptions and of its /details twin, defaulted in New; a bare
 	// &Server{} leaves it 0, which transcriptionBodyLimit reads as the default.
@@ -1469,6 +1482,12 @@ func New(deps ServerDeps) *Server {
 		}, defaultClusterTimings())
 	}
 	s.routes()
+	if deps.Portal != nil {
+		s.mcpDirectory = deps.Portal
+		if deps.Routes != nil {
+			s.mcp = newMCPGateway(deps.Portal, deps.Routes, s.imageEditBodyLimit(), time.Now)
+		}
+	}
 	return s
 }
 
@@ -1679,6 +1698,11 @@ func (s *Server) serveWith(w http.ResponseWriter, r *http.Request, mux http.Hand
 		// auth) but applied at dispatch, like the mesh gate above, so a refusal
 		// still gets a span and an access-log line.
 		sourceRefuse = s.agentSourceRefused(r)
+	}
+	// The MCP source marker is the gateway's own: only a request carrying the
+	// internal secret keeps it.
+	if !s.presentsInternalSecret(r) {
+		r.Header.Del(mcpSourceHeaderName)
 	}
 	start := time.Now()
 
@@ -1942,6 +1966,10 @@ func (s *Server) routes() {
 	// Public requests reach the container proxy straight from serveWith,
 	// before ServeMux would clean (301) a path with "//", "." or "..".
 	s.mux.HandleFunc(containerPathPrefix, s.handleContainerProxy)
+	// The MCP gateway: bearer-only, on the public mux alone (the agent mux has
+	// no route for it). handleMCP lifts the write deadlines itself.
+	s.mux.HandleFunc("/mcp", s.handleMCP)
+	s.mux.HandleFunc("/mcp/", s.handleMCP)
 	s.mux.HandleFunc("/api/portal/storage-servers", s.handlePortalStorageServers)
 	s.mux.HandleFunc("/api/portal/workload-servers", s.handlePortalWorkloadServers)
 	s.mux.HandleFunc(pathPortalWorkloadContainers, s.handlePortalWorkloadContainers)

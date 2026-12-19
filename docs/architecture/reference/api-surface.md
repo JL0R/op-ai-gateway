@@ -2373,6 +2373,10 @@ from a key. The portal shows it in parentheses after the code's label.
 | 429 | `mirror.cache_list_limit` | Too many cache listings pending for the server, or no room among the cached listings |
 | 500 | `mirror.request_failed` | Anything else |
 
+### The MCP endpoint
+
+`POST`/`GET`/`DELETE /mcp` (every effective server, tool names `<slug>_<tool>`) and `/mcp/<slug>` (one server, unprefixed names) on the public listener serve the MCP Streamable HTTP protocol ([MCP Gateway](../cross-cutting/mcp-gateway.md)). Answer order: the module switch (`404 mcp.not_found` for every method and before authentication; `500 mcp.internal_error` if unreadable), then **bearer only** (`Authorization: Bearer`; no session cookie, no `x-api-key`; `401 auth.invalid_token` with `WWW-Authenticate: Bearer realm="op-ai-gateway"`), then the scope (`gateway:use` for users, `llm:invoke` for services; `403 auth.insufficient_scope`), then the token setting (`403 mcp.access_none`), then the slug (`404 mcp.not_found`, one body for an unknown, disabled and ungranted slug). The request body limit is the image-edit upload limit. Write deadlines are lifted; open streams re-check the token, module and effective set every 60 s and end on failure.
+
 ### MCP servers
 
 Every route needs `gateway:use` (session plus `X-OP-CSRF`, or a bearer) and the MCP module (`409 mcp.module_disabled`, answered before any lookup), except the two noted below. Managing instances needs the **`admin` scope** (`403 portal.principal_forbidden` otherwise); calling a server is granted only through resource-group links (no system bypass, `resource_provisioning_enforce` not read). A secret setting never appears in a response: the settings document carries `<key>_set: true|false` instead (`brave_api_key_set`, `searxng_auth_header_set`).

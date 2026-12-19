@@ -54,6 +54,8 @@ tags:
     description: Liveness and public infrastructure endpoints
   - name: containers
     description: Workload container proxy (/containers/<slug>/..., API-token bearer)
+  - name: mcp
+    description: MCP gateway endpoint (/mcp, /mcp/<slug>, API-token bearer)
 
 security: []
 
@@ -140,6 +142,42 @@ paths:
         '409': { $ref: '#/components/responses/OpaqueJSON' }
         '502': { $ref: '#/components/responses/OpaqueJSON' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /mcp:
+    post:
+      tags: [mcp]
+      summary: MCP endpoint, every effective server (Streamable HTTP)
+      description: >
+        The MCP Streamable HTTP endpoint (POST shown; GET and DELETE are
+        served as the protocol defines). Tool names are slug_tool. Bearer only:
+        an API token with gateway:use or llm:invoke whose mcp_access is not
+        none; no session cookie, no x-api-key. 404 mcp.not_found while the MCP
+        module is off (before authentication); 401 carries WWW-Authenticate
+        Bearer realm="op-ai-gateway". Open streams end when the token, the
+        module or the effective set stops holding.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: The MCP response, JSON or a server-sent event stream }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/OpaqueJSON' }
+  /mcp/{slug}:
+    parameters:
+      - { name: slug, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [mcp]
+      summary: MCP endpoint, one server (Streamable HTTP)
+      description: >
+        As /mcp for the one server, with the server's own unprefixed tool
+        names. An unknown, disabled or ungranted slug answers the same 404
+        mcp.not_found.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: The MCP response, JSON or a server-sent event stream }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/OpaqueJSON' }
   /v1/responses:
     post:
       tags: [inference]

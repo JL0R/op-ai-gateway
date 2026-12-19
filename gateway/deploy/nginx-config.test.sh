@@ -12,18 +12,20 @@
 #
 #  PART 1 (always): the header boundary. nginx DISCARDS the inherited proxy_set_header
 #  set as soon as a block sets any header, so every block that sets one must set ALL
-#  SIX X-OP-* directives: FIVE blankings -- the four internal auth / server-override
+#  SEVEN X-OP-* directives: SIX blankings -- the four internal auth / server-override
 #  headers (which stop a client injecting them through the proxy) plus
+#  X-OP-MCP-Source (the in-process MCP caller's marker) and
 #  X-OP-Edge-Self-Probe (a client-set marker SUPPRESSES an https observation, so it
 #  could keep an armed plaintext gate extinguished against the attacker) -- and
-#  X-OP-Edge-Scheme. The sixth is SET from $scheme and never blanked -- it is the
+#  X-OP-Edge-Scheme. The seventh is SET from $scheme and never blanked -- it is the
 #  gateway's only unforgeable statement about the last hop, and a "" would make it
-#  useless. Twenty-four blocks: server-80, server-443 and the six WebSocket locations (the
+#  useless. Thirty blocks: server-80, server-443, the /mcp and /mcp/ locations and the six WebSocket locations (the
 #  agent stream, the live-transcription stream, the voice-chat stream, the two realtime
 #  locations, /v1/realtime and its /openai/ alias, and the /containers/ proxy), in each of
 #  the three deployable configurations (the two compose variants share locations.conf, so
-#  the twenty-four live in eighteen physical text blocks: six server blocks, plus the six
-#  WebSocket locations in each of locations.conf and the ConfigMap).
+#  the thirty live in twenty-four physical text blocks: six server blocks, plus the six
+#  WebSocket locations and the two /mcp locations in each of locations.conf and the
+#  ConfigMap).
 #  It also pins the structural invariants: `listen 80` and the ACME challenge location
 #  survive, `listen 443 ssl` exists, and the shared include is NOT a *.conf under
 #  conf.d/ (nginx auto-includes those at HTTP level, where `location` is illegal).
@@ -42,7 +44,7 @@ cd "$(dirname "$0")"
 
 NGINX_IMAGE=nginx:1.30-alpine
 CONFIGMAP=k8s/nginx-configmap.yaml
-REQUIRED_HEADERS="X-OP-Internal-Auth X-OP-Internal-User X-OP-Server-Override X-OP-Server-Override-Force X-OP-Edge-Self-Probe X-OP-Edge-Scheme"
+REQUIRED_HEADERS="X-OP-Internal-Auth X-OP-Internal-User X-OP-Server-Override X-OP-Server-Override-Force X-OP-Edge-Self-Probe X-OP-MCP-Source X-OP-Edge-Scheme"
 
 fail=0
 note() { echo "  $*"; }
@@ -152,7 +154,7 @@ blank_violations() {
   ' "$1"
 }
 
-echo "== part 1: six X-OP-* header directives per header-setting block =="
+echo "== part 1: seven X-OP-* header directives per header-setting block =="
 total_blocks=0
 old_ifs=$IFS
 IFS='
@@ -178,16 +180,16 @@ for entry in $CONFIGURATIONS; do
         || bad "$name ($f): block '$label' blanks X-OP-Edge-Scheme -- it must be SET from \$scheme"
     done < "$work/hb.txt"
   done
-  note "$name: $blocks header-setting block(s), all six directives present"
-  [ "$blocks" -eq 8 ] \
-    || bad "$name: expected 8 header-setting blocks (server-80, server-443, the agent, live-transcription, voice-chat, the two realtime and the /containers/ WebSocket locations), found $blocks"
+  note "$name: $blocks header-setting block(s), all seven directives present"
+  [ "$blocks" -eq 10 ] \
+    || bad "$name: expected 10 header-setting blocks (server-80, server-443, /mcp, /mcp/, the agent, live-transcription, voice-chat, the two realtime and the /containers/ WebSocket locations), found $blocks"
   total_blocks=$((total_blocks + blocks))
   IFS='
 '
 done
 IFS=$old_ifs
-note "total across the three configurations: $total_blocks (expected 24)"
-[ "$total_blocks" -eq 24 ] || bad "expected 24 header-setting blocks in total, found $total_blocks"
+note "total across the three configurations: $total_blocks (expected 30)"
+[ "$total_blocks" -eq 30 ] || bad "expected 30 header-setting blocks in total, found $total_blocks"
 
 # A blanked X-OP-Edge-Scheme anywhere is fatal, however it is written.
 for f in nginx/default.conf nginx/default.no-netbird.conf nginx/locations.conf "$CONFIGMAP"; do
@@ -195,8 +197,8 @@ for f in nginx/default.conf nginx/default.no-netbird.conf nginx/locations.conf "
     || bad "$f: X-OP-Edge-Scheme is blanked, it must be \$scheme"
 done
 
-# ...and conversely, each of the five blanked headers must be set to literally "".
-echo "== part 1b: the five blanked headers are BLANKED (\"\"), not passed through =="
+# ...and conversely, each of the six blanked headers must be set to literally "".
+echo "== part 1b: the six blanked headers are BLANKED (\"\"), not passed through =="
 for f in nginx/default.conf nginx/default.no-netbird.conf nginx/locations.conf \
          "$work/k8s-default.conf" "$work/k8s-locations.conf"; do
   viol=$(blank_violations "$f")
@@ -332,6 +334,51 @@ for f in nginx/locations.conf "$work/k8s-locations.conf"; do
     bad "$f: the /containers/ location is incomplete:"
     sed 's/^/      /' "$work/ct.txt"
   fi
+  # The MCP endpoint (/mcp exact, /mcp/<slug> prefix) streams SSE and subscriptions/listen
+  # for hours and takes tools/call bodies of any size: HTTP/1.1, unbuffered both ways, no
+  # body cap, day-long idle limits, and every internal X-OP-* header blanked (the block
+  # sets its own headers, so the server-level blanking is not inherited), the in-process
+  # MCP caller's marker X-OP-MCP-Source included.
+  for mloc in 'location = /mcp {' 'location /mcp/ {'; do
+    grep -q "^[[:space:]]*$mloc" "$f" \
+      || bad "$f: the '$mloc' MCP location is gone -- the MCP gateway depends on it"
+    awk -v want="$mloc" '
+         { line = $0; sub(/#.*/, "", line); gsub(/^[ \t]+|[ \t]+$/, "", line) }
+         line == want { inb = 1; next }
+         inb && line ~ /^proxy_http_version[ \t]+1\.1;$/ { v11 = 1 }
+         inb && line ~ /^proxy_buffering[ \t]+off;$/ { buf = 1 }
+         inb && line ~ /^proxy_request_buffering[ \t]+off;$/ { rbuf = 1 }
+         inb && line ~ /^client_max_body_size[ \t]+0;$/ { cap = 1 }
+         inb && line ~ /^client_body_timeout[ \t]+86400s;$/ { cb = 1 }
+         inb && line ~ /^proxy_read_timeout[ \t]+86400s;$/ { rd = 1 }
+         inb && line ~ /^proxy_send_timeout[ \t]+86400s;$/ { sd = 1 }
+         inb && line ~ /^proxy_set_header[ \t]+X-OP-Internal-Auth[ \t]+"";$/ { ia = 1 }
+         inb && line ~ /^proxy_set_header[ \t]+X-OP-Internal-User[ \t]+"";$/ { iu = 1 }
+         inb && line ~ /^proxy_set_header[ \t]+X-OP-Server-Override[ \t]+"";$/ { so = 1 }
+         inb && line ~ /^proxy_set_header[ \t]+X-OP-Server-Override-Force[ \t]+"";$/ { sf = 1 }
+         inb && line ~ /^proxy_set_header[ \t]+X-OP-Edge-Self-Probe[ \t]+"";$/ { ep = 1 }
+         inb && line ~ /^proxy_set_header[ \t]+X-OP-MCP-Source[ \t]+"";$/ { ms = 1 }
+         inb && line == "}" { inb = 0 }
+         END {
+           if (!v11) print "proxy_http_version 1.1 missing"
+           if (!buf) print "proxy_buffering off missing"
+           if (!rbuf) print "proxy_request_buffering off missing"
+           if (!cap) print "client_max_body_size 0 missing"
+           if (!cb) print "client_body_timeout 86400s missing"
+           if (!rd) print "proxy_read_timeout 86400s missing"
+           if (!sd) print "proxy_send_timeout 86400s missing"
+           if (!ia) print "X-OP-Internal-Auth not blanked"
+           if (!iu) print "X-OP-Internal-User not blanked"
+           if (!so) print "X-OP-Server-Override not blanked"
+           if (!sf) print "X-OP-Server-Override-Force not blanked"
+           if (!ep) print "X-OP-Edge-Self-Probe not blanked"
+           if (!ms) print "X-OP-MCP-Source not blanked"
+         }' "$f" > "$work/mcp.txt"
+    if [ -s "$work/mcp.txt" ]; then
+      bad "$f: the '$mloc' MCP location is incomplete:"
+      sed 's/^/      /' "$work/mcp.txt"
+    fi
+  done
   # The bearer live endpoint is a chunked FULL-DUPLEX POST: without an unbuffered request
   # body nginx holds the PCM until the speaker stops and no transcript ever comes back.
   awk '/^[ \t]*location[ \t]+~[ \t]+\^\/\(\?:openai\/\)\?v1\/audio\/transcriptions\/live\$/ { inb = 1 }
