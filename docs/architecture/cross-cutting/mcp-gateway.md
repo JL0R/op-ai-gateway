@@ -332,7 +332,14 @@ Fetches one page and returns its main content as text.
   `1. ` (nested by indentation), links `[text](absolute-url)` (only `http` and `https`; fragment,
   `mailto:` and `javascript:` links keep their text), `strong` and `em` `**` and `*`, inline code
   backticks, `pre` a fenced block (with the `language-` class as info string), a table a pipe table
-  (first row as header, `|` escaped), a `<br>` a line break; images contribute nothing.
+  (first row as header, padded to the widest row; at most 64 cells per row; `|` escaped), a `<br>` a line break; images contribute nothing.
+- **Bounded conversion.** One conversion costs bounded work whatever the page: at most 2 MiB of
+  decoded HTML reach the parser, the Markdown stops at 1 MiB, and either cut ends the text with
+  `[page truncated at the conversion size limit]` (paging then works on the cut text). Quote and
+  list prefixes are passed down and each line is written once, so deep nesting costs its prefixes
+  only; links, code and emphasis are marked up to 16 levels deep, deeper ones keep their text. A page
+  on which the parser would clone more than about a million reopened formatting elements (a closed
+  paragraph around hundreds of open `<b>`, repeated) is converted to its tag-stripped text instead.
 - **Paging** counts characters (runes) of the converted text. When more follows, the result ends
   with `[content truncated: call web_fetch again with start_index=N to continue]`. A `start_index`
   beyond the end returns an empty page with the line `[no content at start_index=N; the text has M
