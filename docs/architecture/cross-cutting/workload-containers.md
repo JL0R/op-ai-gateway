@@ -533,7 +533,10 @@ reach the port.
 
 A container definition carries `workload_type` (`generic`, the default, or `mcp`), and for `mcp` also
 `transport`, `per_user` and `max_instances`; all four are part of `spec_hash`
-([MCP Gateway §16](mcp-gateway.md)). The router treats an `mcp` container differently in three ways:
+([MCP Gateway §16](mcp-gateway.md)). For a `per_user` definition the hash also covers its server's
+credential declarations (each field's `name` and `env`, not its label or `required` flag), which are
+not sent: a field added, removed or moved to another env name changes every instance's environment,
+so the running instances are dropped. The router treats an `mcp` container differently in three ways:
 
 - **The moved JWT.** Request header **`X-OP-MCP-Authorization`** is moved into `Authorization` for the
   container (the router token itself is still removed). For every other container the header is deleted
