@@ -238,6 +238,10 @@ const (
 	ContainerUnavailableDockerNotUsable = "docker_not_usable"
 	ContainerUnavailableForceStopped    = "force_stopped"
 	ContainerUnavailableNotPermitted    = "not_permitted"
+	// ContainerUnavailableAgentUnsupported: an mcp definition on an agent
+	// that does not declare workload_mcp (downgraded since the server was
+	// set up): its router would not move the JWT nor know /u/ or /stdio.
+	ContainerUnavailableAgentUnsupported = "agent_unsupported"
 )
 
 // ContainerUnavailableError says why a granted container cannot be proxied
@@ -277,6 +281,9 @@ type ContainerRouterTarget struct {
 //     agent reports docker as not usable;
 //   - agent_offline: the agent is not reporting, has no router token yet, or
 //     the gateway has no secure path to the router (below);
+//   - agent_unsupported: an mcp definition whose agent does not declare
+//     workload_mcp (management writes refuse that, but an agent can be
+//     downgraded later);
 //   - not_permitted: the agent refused the container (its policy);
 //   - force_stopped: an administrator stopped it.
 //
@@ -310,6 +317,9 @@ func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContaine
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentOffline)
 	default: // server_missing_role, docker_not_enabled, agent_unsupported, docker_not_usable
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableDockerNotUsable)
+	}
+	if routing.NormalizeWorkloadType(c.WorkloadType) == routing.WorkloadTypeMcp && !s.mcpAgentSupported(srv.ID) {
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentUnsupported)
 	}
 	if caps := s.workloadCapsOf(srv.ID); caps != nil {
 		for _, st := range caps.Containers {

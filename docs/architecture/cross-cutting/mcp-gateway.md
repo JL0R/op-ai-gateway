@@ -826,7 +826,9 @@ set, naming, rate limit, approval and the call record.
   definition (`not_found`; a definition not of type `mcp` is an internal error) and runs
   `portal.ContainerRoute`, the container URL's runnable checks and router resolution
   ([Workload Containers §5](workload-containers.md#5-the-container-url)); an `mcp` definition without a
-  port passes the port check, since a stdio server has none. The target is
+  port passes the port check, since a stdio server has none, and one whose agent no longer declares
+  `workload_mcp` (downgraded after the server was set up) is refused as `agent_unsupported`, because
+  that router would neither move the JWT nor know `/u/` or `/stdio`. The target is
   `<router>/c/<container id>` with the router token, over the container router transport (the agent's
   leaf verified, plaintext only to a mesh or loopback address, HTTP/1.1 only).
 - **Every request** carries `Authorization: Bearer <router token>`; for `identity = jwt` also
