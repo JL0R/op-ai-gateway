@@ -106,6 +106,7 @@ export function ToastProvider({ children }: Readonly<{ children: ReactNode }>) {
             key={item.id}
             severity={item.severity}
             variant="filled"
+            sx={{ whiteSpace: 'pre-line' }}
             onClose={() => dismiss(item.id)}
           >
             {item.message}

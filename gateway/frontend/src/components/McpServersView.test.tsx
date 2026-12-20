@@ -312,6 +312,10 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
       await waitFor(() => expect(api.updateMcpServer).toHaveBeenCalledTimes(1));
       const toast = await screen.findByText(new RegExp(t.mcpImageWarningsSaved(1)));
       expect(toast).toHaveTextContent('typo');
+      // The lines stay separate: newline in the text and pre-line rendering.
+      expect(toast.textContent).toContain(`${t.mcpImageWarningsSaved(1)}\ntypo: `);
+      const alert = toast.closest('[role="alert"]') as HTMLElement;
+      expect(getComputedStyle(alert).whiteSpace).toBe('pre-line');
       expect(toast).toHaveTextContent(t.mcpImageWarningUnknown);
     });
 
