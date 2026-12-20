@@ -880,6 +880,10 @@ The client's own credential (API token or OAuth token) never reaches the contain
   with up to 10 s grace; an `on_demand` container starts again on the next call). A container that
   fetches **`OP_GATEWAY_JWKS_URL`** trusts it until its own JWKS cache expires: the endpoint sends
   `Cache-Control: max-age=300`, and a library may keep its copy longer, which the gateway cannot shorten.
+  The per-server token cache is dropped only in the gateway process that handled the rotation; this
+  relies on one gateway process per store ([Configuration §3](configuration.md#3-database-driver-selection)),
+  and a second process on the same store would keep sending old-key tokens until they expire (at most
+  about 4 minutes).
 - **JWKS.** `GET /.well-known/jwks.json` on the public listener, unauthenticated, `Cache-Control:
   max-age=300` (and cached in the process for 5 s, dropped on every key change): the keys not yet replaced
   (the signing key and a pending successor) and those a scheduled rotation replaced less than 7 days ago, in
