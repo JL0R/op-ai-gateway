@@ -5304,3 +5304,13 @@ func TestPerfPointFromSampleCarriesTemp(t *testing.T) {
 		t.Fatalf("cpu_temp_c should marshal to 58.5; got %s", raw2)
 	}
 }
+
+// TestEffectiveTrustedProxyHops pins the hop count clientIP reads
+// X-Forwarded-For with: below 1 reads as the bundled nginx alone.
+func TestEffectiveTrustedProxyHops(t *testing.T) {
+	for in, want := range map[int]int{-1: 1, 0: 1, 1: 1, 2: 2, 5: 5} {
+		if got := EffectiveTrustedProxyHops(in); got != want {
+			t.Errorf("EffectiveTrustedProxyHops(%d) = %d, want %d", in, got, want)
+		}
+	}
+}

@@ -857,6 +857,9 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
 	}
+	if err := requireMcpWidenRight(principal, mcpUpd, "", req.HostedWebSearchServerID); err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
 	hostedWS, err := s.prepareHostedWebSearch(ctx, store.TokenRecord{Kind: store.TokenKindService, ServiceID: svc.ID}, req.HostedWebSearchServerID)
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
@@ -1015,6 +1018,9 @@ func (s *Service) UpdateServiceToken(ctx context.Context, principal auth.Token, 
 	applyServiceTokenFlags(&record, req)
 	mcpUpd, err := s.prepareTokenMcp(ctx, record, req.McpAccess, req.McpServerIDs)
 	if err != nil {
+		return ServiceTokenDTO{}, err
+	}
+	if err := requireMcpWidenRight(principal, mcpUpd, record.HostedWebSearchServerID, req.HostedWebSearchServerID); err != nil {
 		return ServiceTokenDTO{}, err
 	}
 	record.McpAccess = mcpUpd.access
@@ -1384,20 +1390,16 @@ func (s *Service) serviceDTO(ctx context.Context, svc routing.Service) (ServiceD
 // serviceTokenDTO maps a store.TokenRecord (kind="service") onto its DTO —
 // NEVER carries the secret value, only SecretPrefix.
 func (s *Service) serviceTokenDTO(ctx context.Context, record store.TokenRecord) (ServiceTokenDTO, error) {
-	mcpAccess, mcpIDs, mcpEffective, err := s.tokenMcpView(ctx, record)
-	if err != nil {
-		return ServiceTokenDTO{}, err
-	}
-	hostedActive, err := s.hostedWebSearchActive(ctx, record)
+	mcp, err := s.tokenMcpView(ctx, record)
 	if err != nil {
 		return ServiceTokenDTO{}, err
 	}
 	return ServiceTokenDTO{
 		HostedWebSearchServerID:      record.HostedWebSearchServerID,
-		HostedWebSearchActive:        hostedActive,
-		McpAccess:                    mcpAccess,
-		McpServerIDs:                 mcpIDs,
-		McpEffectiveServers:          mcpEffective,
+		HostedWebSearchActive:        mcp.hostedActive,
+		McpAccess:                    mcp.access,
+		McpServerIDs:                 mcp.ids,
+		McpEffectiveServers:          mcp.effective,
 		ID:                           record.ID,
 		ServiceID:                    record.ServiceID,
 		Name:                         record.Name,

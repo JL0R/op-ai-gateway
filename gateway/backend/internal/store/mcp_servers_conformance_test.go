@@ -11,6 +11,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -338,6 +339,56 @@ func TestSQLTokenMcpAccessAndServers(t *testing.T) {
 		var n int
 		if err := s.db.QueryRowContext(ctx, `select count(*) from token_mcp_servers`).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("selections after the token delete = %d, %v; want 0", n, err)
+		}
+	})
+}
+
+// TestSQLReplaceTokenMcpServersConcurrentLastWriterWins: two concurrent saves
+// of one token's selection (two browser tabs) end with one of the two sets,
+// never their union. Postgres runs READ COMMITTED, so without a row lock each
+// delete sees only committed rows and both inserts survive.
+func TestSQLReplaceTokenMcpServersConcurrentLastWriterWins(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		if err := s.CreateUser(ctx, newTestUser("u_race", "race@example.test", now)); err != nil {
+			t.Fatal(err)
+		}
+		rec := testTokenRecord(now)
+		rec.ID, rec.UserID = "tok_race", "u_race"
+		if err := s.CreatePlainToken(ctx, rec, "secret-race-1"); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"mcp_x", "mcp_y"} {
+			if _, err := s.CreateMcpServer(ctx, mcpServerFixture(id, "s-"+id[4:], now)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for round := range 40 {
+			if err := s.ReplaceTokenMcpServers(ctx, "tok_race", nil); err != nil {
+				t.Fatal(err)
+			}
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for _, set := range [][]string{{"mcp_x"}, {"mcp_y"}} {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					if err := s.ReplaceTokenMcpServers(ctx, "tok_race", set); err != nil {
+						t.Errorf("replace %v: %v", set, err)
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+			ids, err := s.TokenMcpServers(ctx, "tok_race")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ids) != 1 {
+				t.Fatalf("round %d: selection = %v; want exactly one writer's set", round, ids)
+			}
 		}
 	})
 }

@@ -205,7 +205,8 @@ func matchResourceTemplate(tail, tmpl string) (string, bool) {
 // resolveResource maps a requested URI to the container server it belongs to
 // (usable by the principal, in the request's set) and the container's own URI.
 // On /mcp the tail after the slug is matched against the server's cached
-// resources (exactly) and resource templates (their literals unescaped, the
+// resources (exactly) and resource templates, the principal's own for a
+// per_user or jwt server (their literals unescaped, the
 // expanded values kept as sent); a tail the cache does not explain (a cold
 // cache) is unescaped as a whole.
 func (g *Gateway) resolveResource(scope *requestScope, uri string) (srv routing.McpServer, cs mcpconf.ContainerSettings, orig string, ok bool) {
@@ -225,7 +226,7 @@ func (g *Gateway) resolveResource(scope *requestScope, uri string) (srv routing.
 	if !ok {
 		return srv, cs, "", false
 	}
-	l := g.remote.lists.lists(srv.ID, g.now(), g.remote.o.ListTTL)
+	l := g.remote.lists.lists(featureKey(scope.principal, srv, cs), g.now(), g.remote.o.ListTTL)
 	for _, r := range l.resources {
 		if url.PathEscape(r.URI) == tail {
 			return srv, cs, r.URI, true

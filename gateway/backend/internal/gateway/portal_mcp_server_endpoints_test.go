@@ -470,3 +470,13 @@ func TestServiceErrorMapperHostedWebSearchKind(t *testing.T) {
 		}
 	}
 }
+
+// A credentials write still contended after its retries is a retryable 409,
+// not the generic 500.
+func TestWriteMcpErrorMapsCredentialsConflict(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeMcpError(rec, portal.ErrMcpCredentialsConflict)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"mcp.credentials_conflict"`) {
+		t.Fatalf("answer = %d %s; want 409 mcp.credentials_conflict", rec.Code, rec.Body.String())
+	}
+}

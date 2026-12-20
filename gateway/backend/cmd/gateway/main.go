@@ -67,6 +67,7 @@ func main() {
 
 	fmt.Printf("OP AI Gateway listening on %s\n", cfg.Addr)
 	log.Printf("background chat runs call back over loopback base %s", loopbackSelfBase())
+	logTrustedProxyHops(slog.Default(), cfg.TrustedProxyHops)
 
 	// The server shutdown context: agent WebSocket handlers derive each open
 	// connection's lifetime from it (via gateway.Server.baseCtx). Cancelling it on
@@ -807,6 +808,11 @@ func memoryDeps(cfg config.Config) (gateway.ServerDeps, func() error, error) {
 	// persistent-vs-fallback branch to resolve, unlike sqlDeps.
 	captures := store.NewMemoryCaptureStore(cfg.CaptureMemoryMaxBytes)
 	chats := store.NewMemoryChatStore(cfg.CaptureMemoryMaxBytes)
+	// The MCP sweepers run here too: the memory store keeps tool calls, image
+	// ids and OAuth codes and tokens in RAM, which would otherwise grow for the
+	// life of the process. The retention setting comes from the in-memory
+	// system settings.
+	cancelMcpPrune := startMcpPruneLoops(memoryMcpPruner{MemoryStore: routeStore, settings: systemSettings})
 
 	return buildRuntime(cfg, depsBackend{
 		Users:                 directory,
@@ -823,8 +829,22 @@ func memoryDeps(cfg config.Config) (gateway.ServerDeps, func() error, error) {
 		Chats:                 chats,
 		SettingsVolatile:      true,
 		Account:               account.NewAPIWithTracing(acct),
-		Cleanup:               func() error { return nil },
+		Cleanup: func() error {
+			cancelMcpPrune()
+			return nil
+		},
 	})
+}
+
+// memoryMcpPruner is the memory driver's mcpPruner: the route store's prune
+// methods and the in-memory system settings.
+type memoryMcpPruner struct {
+	*routing.MemoryStore
+	settings *portal.MemorySystemSettings
+}
+
+func (p memoryMcpPruner) SystemSettings(ctx context.Context) (map[string]string, error) {
+	return p.settings.SystemSettings(ctx)
 }
 
 // captureBackend is any store usable as both the write side (gateway) and the
@@ -1337,9 +1357,10 @@ func sqlDeps(cfg config.Config, sqlStore *store.SQLStore, driverCleanup func() e
 			return baseCleanup()
 		}
 	}
-	// MCP sweepers (tool-call retention daily, expired image ids hourly): SQL
-	// only, run regardless of the module switch so rows from an earlier enabled
-	// period still age out.
+	// MCP sweepers (tool-call retention daily, expired image ids hourly, OAuth
+	// codes, tokens and clients): run regardless of the module switch so rows
+	// from an earlier enabled period still age out (memoryDeps starts the same
+	// loops over the memory store).
 	cancelMcpPrune := startMcpPruneLoops(sqlStore)
 	baseCleanupForMcp := cleanup
 	cleanup = func() error {
@@ -1848,6 +1869,17 @@ func newHTTPServer(baseCtx context.Context, addr string, handler http.Handler) *
 
 // listenAddrs are the configured listen addresses of the public and the agent
 // listeners, for the web_fetch address guard.
+// logTrustedProxyHops logs, once at startup, how many reverse proxies client IPs
+// are read through (OP_AI_GATEWAY_TRUSTED_PROXY_HOPS, as the gateway applies
+// it). The per-IP limits of OAuth client registration and metadata fetches
+// key on that address, so a wrong count is otherwise invisible: too low puts
+// every client behind the proxy into one bucket, too high lets a client pick
+// its own.
+func logTrustedProxyHops(logger *slog.Logger, configured int) {
+	logger.Info("client IPs are read through trusted reverse proxy hops",
+		"trusted_proxy_hops", gateway.EffectiveTrustedProxyHops(configured))
+}
+
 func listenAddrs(cfg config.Config) []string {
 	var out []string
 	for _, a := range []string{cfg.Addr, cfg.AgentAddr, cfg.AgentTLSAddr} {

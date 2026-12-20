@@ -156,7 +156,7 @@ func (s *Service) SetMyMcpCredentials(ctx context.Context, principal auth.Token,
 		if !declared[name] {
 			return McpConnectionDTO{}, ErrMcpCredentialsInvalid
 		}
-		if v != nil && (len(*v) > maxMcpCredentialValueLen || strings.ContainsAny(*v, "\r\n")) {
+		if v != nil && (len(*v) > maxMcpCredentialValueLen || strings.ContainsFunc(*v, isCredentialControlChar)) {
 			return McpConnectionDTO{}, ErrMcpCredentialsInvalid
 		}
 	}
@@ -207,8 +207,11 @@ func (s *Service) SetMyMcpCredentials(ctx context.Context, principal auth.Token,
 		if errors.Is(err, storeerr.ErrNotFound) {
 			return McpConnectionDTO{}, ErrMcpServerNotFound
 		}
-		if !errors.Is(err, storeerr.ErrConflict) || attempt >= maxMcpCredentialWriteTries {
+		if !errors.Is(err, storeerr.ErrConflict) {
 			return McpConnectionDTO{}, err
+		}
+		if attempt >= maxMcpCredentialWriteTries {
+			return McpConnectionDTO{}, ErrMcpCredentialsConflict
 		}
 	}
 	return mcpConnectionDTO(srv, cs, next), nil
@@ -286,4 +289,12 @@ func (s *Service) userGroupNames(ctx context.Context, userID string) ([]string, 
 	}
 	slices.Sort(names)
 	return slices.Compact(names), nil
+}
+
+// isCredentialControlChar reports a character a credential value may not
+// hold: every control character except tab (line breaks included). The
+// agent's router refuses them in an instance environment value, so such a
+// value would be accepted here and then fail every call.
+func isCredentialControlChar(c rune) bool {
+	return c < 0x20 && c != '\t' || c == 0x7f
 }

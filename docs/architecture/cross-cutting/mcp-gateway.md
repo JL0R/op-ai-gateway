@@ -1,11 +1,13 @@
-# MCP Gateway: Endpoint, Protocol Eras, Aggregation and the Call Record
+# MCP Gateway: Endpoint, Built-in and Container Servers, Portal Chat Tools and OAuth
 
 The gateway is the single place through which tools reach AI. It offers **MCP servers** to
 external harnesses (Claude Code, Codex, VS Code, Cursor), to the portal chat and to hosted web
 search, under the gateway's own identities, rights and accounting. This chapter describes the
 core every MCP use goes through: the endpoint, the two protocol eras it speaks, the aggregation
 of several servers behind one endpoint, how rights decide what a caller sees, the call record,
-and the behaviour on failure.
+and the behaviour on failure; then the servers and callers built on it: the built-in web search and
+image servers, hosted web search, container servers, tool calling in the portal chat and the OAuth
+browser login for MCP clients.
 
 Decision records:
 [ADR-164](../09-architecture-decisions.md#adr-164--web-fetch-and-image-url-inputs-reach-only-public-addresses-pinned-against-rebinding)
@@ -15,9 +17,19 @@ Decision records:
 [ADR-166](../09-architecture-decisions.md#adr-166--the-mcp-endpoint-is-protocol-terminating-on-the-official-sdk-aggregating-with-slug-prefixed-tool-names)
 (the protocol-terminating endpoint on the official SDK) and
 [ADR-167](../09-architecture-decisions.md#adr-167--built-in-image-tools-run-as-the-callers-image-request)
-(the built-in image tools run as the caller's image request) and
+(the built-in image tools run as the caller's image request),
 [ADR-168](../09-architecture-decisions.md#adr-168--the-gateway-executes-clients-hosted-web-search-for-non-vendor-targets-switched-per-token)
-(hosted web search for non-vendor targets).
+(hosted web search for non-vendor targets),
+[ADR-169](../09-architecture-decisions.md#adr-169--container-mcp-servers-are-reached-through-the-router-with-a-moved-jwt-header-per-user-instances-are-keyed-by-credentials-version)
+(container servers through the router, per-user instance keys),
+[ADR-170](../09-architecture-decisions.md#adr-170--the-agent-bridges-stdio-mcp-servers-as-a-raw-message-relay-one-relay-per-instance)
+(the stdio relay),
+[ADR-171](../09-architecture-decisions.md#adr-171--es256-per-server-jwts-with-a-published-jwks-and-env-injected-keys)
+(per-server JWTs),
+[ADR-172](../09-architecture-decisions.md#adr-172--chat-tool-approval-is-set-per-server-with-a-per-chat-override-waiting-is-not-a-run)
+(chat tool approval) and
+[ADR-173](../09-architecture-decisions.md#adr-173--oauth-grants-inherit-live-from-a-parent-api-token-and-are-valid-only-on-mcp)
+(OAuth grants inheriting from a parent token).
 
 ## 1. Intent
 
@@ -87,8 +99,10 @@ free, or the OAuth resolution with its live parent-token read; a failed read is 
 refusal), when the token lost its scope or has `mcp_access =
 none`, when the module is off or unreadable, or when the effective set no longer holds: a
 `/mcp/<slug>` stream ends when the slug left the set, an aggregate `/mcp` stream ends when the set
-is empty. A merely changed, non-empty set keeps the aggregate stream and is signalled as
-`tools/list_changed` through `NotifyChanged`. This backstops a missed in-process change hook within
+became empty. A merely changed, non-empty set keeps the aggregate stream and is signalled as
+`tools/list_changed` through `NotifyChanged`; so is an aggregate stream whose set was empty from the
+start (`mcp_access: all` before the first grant), which stays open and hears the change when its first
+server is linked instead of being closed and reopened every minute. This backstops a missed in-process change hook within
 a minute; after a hooked change it can add one duplicate notification, which only costs the client a
 re-list. The module switch itself is read through the portal's 5 s cache.
 
@@ -162,7 +176,9 @@ call from the portal (`McpEffectiveServers`;
 - a server is **granted** to a principal through a resource group linked to the server that the
   principal is provisioned into; system scope has no bypass;
 - the token's `mcp_access` narrows the grant: `none` (the default) is empty, `all` is the granted
-  set, `selected` is the granted set intersected with the token's stored selection;
+  set, `selected` is the granted set intersected with the token's stored selection; widening it (or
+  adding to the selection) needs a portal session or an admin-scope bearer, never an inference-only
+  bearer (`403 portal.principal_forbidden`);
 - the portal chat session holds no token record and gets the full granted set
   (`Principal.FullGrant`);
 - only enabled servers count (`mcpgw` drops a disabled one again, defensively).
@@ -170,14 +186,42 @@ call from the portal (`McpEffectiveServers`;
 There is no cache: disabling a server, unlinking a group or changing a token's selection applies to
 the next request, and to open listen streams through a list change.
 
+### Server instances and who manages them
+
+These are deliberate design decisions; keep them when simplifying.
+
+- **Server entries** (`mcp_servers`, [Data Model](../reference/data-model.md#mcp-gateway)): `id`,
+  `slug`, `name`, `description`, `kind` (`builtin_web_search`, `builtin_images`, `container`),
+  `enabled`, `settings` (a JSON document per kind whose secret values are stored in the `enc:` scheme
+  and shown only as `<key>_set`) and timestamps. The **slug** is 2 to 32 characters of `[a-z0-9-]`
+  (`400 mcp.slug_invalid`), unique (`409 mcp.slug_taken`) and **immutable** after creation
+  (`400 mcp.slug_immutable`). It has no underscore, so a prefixed name `<slug>_<tool>` splits
+  unambiguously at the first `_` ([§4](#4-aggregation-and-naming)). The kind cannot change either.
+- **Several instances per kind** are supported on purpose: for example "Web search (intranet)" in
+  allowlist mode linked to one group and "Web search (open)" in blocklist mode linked to another. Each
+  instance has its own settings, rate limit, approval default and resource-group links; nothing in the
+  code assumes one instance per kind.
+- **Managing built-in instances** (create, edit, delete, enable or disable, link into resource
+  groups) needs the **admin scope** (`requireMcpAdmin`; `403 portal.principal_forbidden`). Container
+  servers are managed with the workload right on their workload server, as container definitions are
+  ([§14.2](#142-who-manages-and-who-sees)). Calling is never a management right: it comes only from
+  resource-group links (above), with no bypass for system scope.
+- **The module switch `mcp_enabled` is independent of `workload_enabled`** (default off). The built-in
+  servers run inside the gateway process and work on an installation without any workload server, so
+  MCP must not depend on the workload module; only container servers need both switches on.
+
 ## 6. Rate limit and call record
 
 - **Rate limit.** Each call is limited per server instance and per principal (`user:<id>` or
   `service:<id>`) over a sliding 60-second window. The limit is the instance setting
   `calls_per_minute` (default 30, range 1 to 600). Over the limit the call is answered with the tool
-  error `rate_limited: retry after <n> s` and does not reach the server.
-- **Call record.** Every `tools/call`, on the endpoint or in-process, writes one `mcp_tool_calls`
-  row ([Data Model](../reference/data-model.md#mcp-gateway)): `server_id`, `server_slug`, `tool`,
+  error `rate_limited: retry after <n> s` and does not reach the server. Calls refused as unknown
+  tool (no server) count per principal against a limit of their own (30 a minute, under the pseudo
+  server id `""`, endpoint and in-process together); over it they get the same `rate_limited` tool
+  error and **no call record and no log line**, so a caller looping random names cannot write
+  unbounded rows.
+- **Call record.** Every `tools/call` the gateway dispatches or refuses itself, on the endpoint or
+  in-process, writes one `mcp_tool_calls` row ([Data Model](../reference/data-model.md#mcp-gateway)): `server_id`, `server_slug`, `tool`,
   the principal (`user_id` or `service_id`, `token_id`, `project_id`, the OAuth client), `endpoint`
   (`aggregate`, `server`, `chat`, `hosted_responses`, `hosted_messages`), `duration_ms`, `outcome`
   and `error_code`, and the client's name and version (cut to 64 bytes).
@@ -191,12 +235,15 @@ the next request, and to open listen streams through a list change.
   | `upstream_error` | the server implementation failed (and, defensively, a call that ended without an outcome, which no path produces today) | `upstream_error` |
 
   Client name and version come from each request's `_meta` on 2026-07-28; an initialize-era client
-  names itself only in `initialize`, so its call records carry them empty.
+  names itself only in `initialize`, so its call records carry them empty. A `tools/call` the SDK
+  refuses before dispatch (a `-32020` header mismatch, [§3](#3-protocol-eras), or a malformed
+  request) never reaches the gateway's middleware, so it writes no call record; neither does an
+  unknown-tool call over its limit (above).
 - **No arguments and no results** are stored or logged (queries can be sensitive).
 - Each call also produces an OTel span `mcp.tools/call` (attributes `mcp.server_slug`, `mcp.tool`,
   `mcp.outcome`) and the structured log line `mcp tool call`, both without arguments.
 - A failure to store the record is logged and never fails the call.
-- **Retention.** A sweeper in the gateway process (SQL stores only) deletes `mcp_tool_calls` rows
+- **Retention.** A sweeper in the gateway process (every store driver, the RAM dev store included) deletes `mcp_tool_calls` rows
   older than the system setting `mcp_call_retention_days` (default 90, range 1 to 3650; a write
   outside the range is `400 system.mcp_call_retention_days_invalid`, an unset or invalid stored value
   reads the default). It runs once a day, re-reads the setting on every pass, so a change applies at
@@ -373,7 +420,7 @@ the MCP SDK). It serves two tools, `generate_image` and `edit_image`. The packag
 |---|---|
 | `models` | the image models the instance may use; empty means every image model the caller may use |
 | `default_model` | used when a call names no model; must be in `models` when that is set |
-| `calls_per_minute`, `approval` | as for every instance ([§6](#6-rate-limit-and-call-record)) |
+| `calls_per_minute`, `approval` | as for every instance: the rate limit in [§6](#6-rate-limit-and-call-record), the approval default (built-ins `auto`, containers `required`) in [§16.3](#163-approval) |
 
 ### 9.2 A tool call is the caller's own image request
 
@@ -452,7 +499,7 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
   Another principal's id, an expired id and an unknown or malformed `img_…` all give the same tool
   error `image_not_found`.
 - At most **200** live ids per principal; storing one more evicts the oldest (done by the store). A
-  sweeper (hourly, SQL stores only) deletes expired rows (`PruneExpiredMcpImages`); expiry is also checked on every read.
+  sweeper (hourly, every store driver) deletes expired rows (`PruneExpiredMcpImages`); expiry is also checked on every read.
 - If keeping an id fails after the image was made (and billed), the images are still returned. The
   ids stored before the failure are all listed, so no stored row goes unreported; the text then says
   `(N of M images could not be kept)`, or `image ids: none (the images could not be kept)`; the cause
@@ -777,10 +824,13 @@ value, and a decode error of the request is not echoed.
   service principal has no credential store and gets an empty list.
 - `PUT /api/portal/me/mcp-connections/{server_id}` with `{"values": {name: string|null}}`: `null`
   keeps the stored value, `""` clears it, anything else is sealed. A name the server does not declare
-  or a value over 4096 bytes or with a line break is `400 mcp.credentials_invalid`; a server that is
+  or a value over 4096 bytes or with a control character other than tab (line breaks, NUL, escape,
+  DEL; the agent refuses them in an instance environment) is `400 mcp.credentials_invalid`; a server that is
   not granted, not `per_user`, or has no fields is `404 mcp.server_not_found`; a service is `403`. The
   stored `version` grows by one on every change (also when the last value is cleared) and not on a
-  write that changes nothing.
+  write that changes nothing. The write is a compare-and-set on that version, redone on what is stored
+  after a concurrent write; one still contended after five retries is `409 mcp.credentials_conflict`
+  (retryable).
 - `McpInstanceEnv(user, server)` builds what the gateway sends when the router asks for an
   instance's environment: `OP_USER_ID`, `OP_USER_EMAIL`, `OP_USER_NAME`, `OP_USER_GROUPS` (the
   sorted names of the user's user-tier and admin-tier groups, comma-separated) and the opened
@@ -901,7 +951,8 @@ set, naming, rate limit, approval and the call record.
   as outcome `refused`, the router is not asked);
   a missing required credential is the tool error `credentials_missing`, which names "My MCP
   connections". The environment is computed per call but sent only when the router answers `409
-  instance_env_required`: the request is retried once with `X-OP-Instance-Env` (base64 JSON) and a
+  instance_env_required`: the request is retried once with `X-OP-Instance-Env` (base64 of the JSON,
+  encoded without HTML escaping) and a
   second `409` ends the call as `container_unavailable: instance_env_required`. Instances do not survive
   an agent restart, so the `409` can meet a user whose instance existed before.
 - **Router answers** (marked `X-OP-Router-Error`; the container's own answers pass to the SDK
@@ -912,6 +963,7 @@ set, naming, rate limit, approval and the call record.
 | `503 container.unavailable` / `instance_stopping` | retried three times after 1, 2 and 4 s (a stop outlasts a single pause), then `container_unavailable: instance_stopping` |
 | `503 container.unavailable` / any other reason | `container_unavailable: <reason>` (a reason that is not a plain identifier is dropped) |
 | `404 container.not_found` | `container_unavailable: not_found` |
+| a per-user environment over the agent's 128 KiB limit (refused before it is sent), or a `431` without the router marker (the agent's HTTP server refused the headers) | `container_unavailable: instance_env_too_large` |
 | `401 router.unauthorized` | `container_unavailable: agent_offline`, and a Warn (the agent has not applied the current router token) |
 | a route refusal of the gateway (agent offline, no router token, force stopped, …) or a router that accepts no connection | `container_unavailable: <reason>` / `agent_offline` |
 | `400 router.bad_instance_env`, `router.stdio_only`, `router.upgrade_required`, `505 router.http1_required`, anything else | `upstream_error` (logged with the code) |
@@ -929,11 +981,13 @@ set, naming, rate limit, approval and the call record.
   server (`tools/call`, `prompts/get`, `resources/read`, `completion/complete`) wait for such first lists, once for all of them with one overall 10 s
   deadline while their refreshes run concurrently. `initialize`, `ping` and calls to other servers
   never wait for a list, in-process callers neither. A refresh that never reached the router (missing
-  credentials, a refusal) does not count against the throttle and keeps a due refresh due. A change of the server (`NotifyChanged`, e.g. enabling it) makes
-  one refresh due regardless of the throttle; for a server with `identity = none` the gateway lists it
+  credentials, a refusal) does not count against the throttle and keeps a due refresh due. A change of the server (`NotifyChanged`: enabling it, or changing a
+  container server's settings such as `identity`, `transport` or `mcp_path`) makes one refresh due
+  regardless of the throttle; for a server with `identity = none` the gateway lists it
   at once, one that needs a principal is listed by the next request. A `per_user` server lists from the
   instance of the first user whose request finds the list due (the template instance) and every user
-  sees that list; a service never starts it. A changed list is announced on the open listen streams.
+  sees that tool list; a service never starts it. Only the tool list is shared that way (see
+  [§14.6](#146-prompts-resources-and-completions) for the per-principal prompt and resource lists). A changed list is announced on the open listen streams.
   Remote tools pass the naming rule and the object-schema check of [§4](#4-aggregation-and-naming) like
   built-in ones (an omission is logged), and at most 1000 are taken from one server.
 
@@ -950,6 +1004,14 @@ offer none.
   first lists exactly like `tools/list`; `prompts/get`, `resources/read` and `completion/complete` wait for
   the first list of the server they address (the same peek of the request body as for `tools/call`). A
   request never lists a container for itself.
+- **Per principal for `per_user` and `jwt`.** A `per_user` instance holds the user's own credentials
+  and a `jwt` server knows who asks, so their prompts, resources and templates can be the principal's
+  own data (repositories, mails, files). They are therefore cached per server **and principal**, never
+  shared like the tool list: a refresh as a principal fills that principal's entry along with the tools,
+  and a prompt or resource request (a list, or a get, read or complete on the server) refreshes and
+  waits for the caller's own entry when it is due, under the same TTL and throttle. Until the caller's
+  own lists are known, the capabilities the template instance advertised stand in for them and the lists
+  are empty. A server with `identity = none` keeps one shared entry for everything.
 - **Names and URIs.** On `/mcp` a prompt is `<slug>_<prompt>` (`PrefixName`; one that cannot be named is
   left out and logged). A resource URI becomes `mcp+gw://<slug>/<url.PathEscape(original)>`
   (`PrefixResourceURI`, inverted by `SplitResourceURI`): `file:///a b` is
@@ -981,7 +1043,8 @@ offer none.
   is `upstream_error` (logged).
 - **Capabilities.** `prompts` and `resources` (without `subscribe`, and without `listChanged`: the
   gateway does not signal prompt or resource list changes) and `completions` are advertised when a
-  usable container server in the request's scope has cached prompts or resources (completions: when the
+  usable container server in the request's scope has cached prompts or resources, or, for a `per_user`
+  or `jwt` server whose lists for the caller are not known yet, advertised them (completions: when the
   container advertised them). Capabilities are decided at `initialize`, which never waits for a list, so
   a usable server that was **never listed** counts as possibly offering them, but only until its first
   refresh has reached the router: a connection made before that advertises them, and the first
@@ -1186,7 +1249,7 @@ sends the user through a browser login. A client connected this way **inherits l
 the user picks at consent** (its settings, limits, budgets, project and MCP access; a disabled parent
 locks the connection). It covers the discovery documents, the two ways a client is identified
 (migration 152), the authorization request and consent, the tokens, their resolution on `/mcp*` and
-the portal view ([ADR-173](../09-architecture-decisions.md)).
+the portal view ([ADR-173](../09-architecture-decisions.md#adr-173--oauth-grants-inherit-live-from-a-parent-api-token-and-are-valid-only-on-mcp)).
 
 **The module switch.** The authorization server belongs to the MCP module and reads the same cached
 switch as `/mcp` (`Server.oauthModuleOn` in `internal/gateway/oauth_metadata_endpoints.go`). While

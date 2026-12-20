@@ -5,6 +5,7 @@ package mcpgw
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"op-ai-gateway/internal/routing"
@@ -597,5 +598,87 @@ func TestFeatureCapabilitiesAndStaleSubLists(t *testing.T) {
 	waitIdle(t, e.g)
 	if res, err := cs.ListPrompts(ctx, nil); err != nil || len(res.Prompts) != 2 {
 		t.Fatalf("prompts after a failed sub-list = %+v, %v", res, err)
+	}
+}
+
+// featureServer is a container MCP server whose tools are the same for
+// everyone and whose prompt, resource and template are named after who, as a
+// server that lists each user's own data would.
+func featureServer(who string) http.Handler {
+	s := mcp.NewServer(&mcp.Implementation{Name: "fake-container", Version: "1"}, nil)
+	s.AddTool(&mcp.Tool{Name: "echo", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+		})
+	s.AddPrompt(&mcp.Prompt{Name: "notes-" + who}, func(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return &mcp.GetPromptResult{}, nil
+	})
+	read := func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: who}}}, nil
+	}
+	s.AddResource(&mcp.Resource{URI: "repo://" + who + "/secret", Name: "secret-" + who}, read)
+	s.AddResourceTemplate(&mcp.ResourceTemplate{URITemplate: "repo://" + who + "/{name}", Name: "repo-" + who}, read)
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s },
+		&mcp.StreamableHTTPOptions{Stateless: true, DisableLocalhostProtection: true})
+}
+
+// TestPerPrincipalFeatureListsStayPrivate: the prompts, resources and resource
+// templates of a per_user or jwt server are listed per principal. The tool
+// list stays shared (the template instance), but no user ever sees another
+// user's prompt, resource or template.
+func TestPerPrincipalFeatureListsStayPrivate(t *testing.T) {
+	for _, tc := range []struct{ name, settings string }{
+		{"per_user", `{"identity":"per_user"}`},
+		{"jwt", `{"identity":"jwt"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRemoteEnv(t, tc.settings, nil, "echo")
+			byUser := map[string]http.Handler{"u1": featureServer("u1"), "u2": featureServer("u2")}
+			e.router.mu.Lock()
+			e.router.pick = func(r *http.Request, env map[string]string) http.Handler {
+				if env != nil {
+					return byUser[env["OP_USER_ID"]]
+				}
+				for user, h := range byUser {
+					if strings.Contains(r.Header.Get(mcpAuthHeader), "user:"+user+".") {
+						return h
+					}
+				}
+				return featureServer("nobody")
+			}
+			e.router.mu.Unlock()
+			ctx := context.Background()
+			check := func(token, own, other string) {
+				t.Helper()
+				cs := e.connect(t, token, "/mcp", protoOld, nil, nil)
+				if got := listNames(t, cs); !slices.Equal(got, []string{"files_echo"}) {
+					t.Fatalf("%s tools = %v", token, got)
+				}
+				prompts, err := cs.ListPrompts(ctx, nil)
+				if err != nil || len(prompts.Prompts) != 1 || prompts.Prompts[0].Name != "files_notes-"+own {
+					t.Fatalf("%s prompts = %+v, %v", token, prompts, err)
+				}
+				res, err := cs.ListResources(ctx, nil)
+				if err != nil || len(res.Resources) != 1 || res.Resources[0].Name != "secret-"+own {
+					t.Fatalf("%s resources = %+v, %v", token, res, err)
+				}
+				tpl, err := cs.ListResourceTemplates(ctx, nil)
+				if err != nil || len(tpl.ResourceTemplates) != 1 || tpl.ResourceTemplates[0].Name != "repo-"+own {
+					t.Fatalf("%s templates = %+v, %v", token, tpl, err)
+				}
+				for _, r := range res.Resources {
+					if strings.Contains(r.URI, other) {
+						t.Fatalf("%s sees %s's resource %q", token, other, r.URI)
+					}
+				}
+				read, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: PrefixResourceURI("files", "repo://"+own+"/x")})
+				if err != nil || len(read.Contents) != 1 || read.Contents[0].Text != own {
+					t.Fatalf("%s read = %+v, %v", token, read, err)
+				}
+			}
+			check("tokA", "u1", "u2")
+			check("tokB", "u2", "u1")
+			check("tokA", "u1", "u2")
+		})
 	}
 }

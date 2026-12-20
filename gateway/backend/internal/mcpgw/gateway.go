@@ -24,6 +24,7 @@ import (
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -36,6 +37,9 @@ type Gateway struct {
 	remote *remote
 	// log overrides slog.Default when set (tests).
 	log *slog.Logger
+	// handler is Handler's answer, built once.
+	handlerOnce sync.Once
+	handler     *gatewayHandler
 }
 
 // Close ends the container client (its idle sweep and open sessions); the
@@ -137,7 +141,7 @@ type entry struct {
 // out. Each omission is logged.
 func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.McpServer, prefixed bool, wait listWait) []entry {
 	if g.remote != nil {
-		g.remote.awaitFirstLists(ctx, p, servers, wait.wants)
+		g.remote.awaitFirstLists(ctx, p, servers, wait)
 	}
 	var out []entry
 	for _, srv := range servers {
@@ -181,9 +185,13 @@ func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.Mc
 // listWait says for which container servers without any list yet a request
 // waits (once, bounded) before its catalog is built: every server for a
 // tools/list, the called server for a tools/call (slug), none otherwise.
+// features says the request wants prompts, resources or templates, so the
+// principal's own lists of a per_user or jwt server are refreshed and waited
+// for as well.
 type listWait struct {
-	all  bool
-	slug string
+	all      bool
+	slug     string
+	features bool
 }
 
 // waitAll is the wait of a tools/list.
@@ -210,7 +218,25 @@ func objectSchema(raw json.RawMessage) (json.RawMessage, bool) {
 // rate_limited tool error with a retry hint.
 func (g *Gateway) admit(e entry, p Principal) (Result, bool) {
 	limit, _ := g.settings(e.srv)
-	ok, retry := g.limiter.allow(e.srv.ID, p.Key(), limit)
+	return g.allow(e.srv.ID, p, limit)
+}
+
+// unknownToolServer is the pseudo server id the rate limit counts refused
+// unknown-tool calls under (no server has an empty id).
+const unknownToolServer = ""
+
+// admitUnknown applies defaultCallsPerMinute per principal to calls refused
+// as unknown_tool, before they are recorded: a caller looping names outside
+// its set writes at most that many call records a minute. Over it the call is
+// answered with the rate_limited tool error and not recorded.
+func (g *Gateway) admitUnknown(p Principal) (Result, bool) {
+	return g.allow(unknownToolServer, p, defaultCallsPerMinute)
+}
+
+// allow counts one call of p against serverID's per-minute limit, or returns
+// the rate_limited tool error with a retry hint.
+func (g *Gateway) allow(serverID string, p Principal, limit int) (Result, bool) {
+	ok, retry := g.limiter.allow(serverID, p.Key(), limit)
 	if ok {
 		return Result{}, true
 	}

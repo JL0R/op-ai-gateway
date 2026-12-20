@@ -420,3 +420,189 @@ func TestTokenMcpCallsStoreErrorIsNotNotFound(t *testing.T) {
 		t.Fatalf("calls read failure = %v", err)
 	}
 }
+
+// TestInferenceBearerCannotWidenMcpAccess: MCP access decides which servers
+// (per-user ones included, acting with the user's stored credentials) a token
+// reaches, so widening it is a management action. An inference-only bearer
+// can neither widen its own token, nor a sibling, nor mint a wider one, nor
+// set a hosted web search server; narrowing stays open to it. A portal
+// session (no token id) and an admin-scope bearer may widen.
+func TestInferenceBearerCannotWidenMcpAccess(t *testing.T) {
+	m := newMcpFixture(t)
+	a, b := m.grantTwo(t)
+	ws := m.create(t, "web", mcpconf.KindWebSearch, webSettings(""))
+	if err := m.s.routes.SetResourceGroupMcpServer(m.ctx, m.rgLinked.ID, ws.ID); err != nil {
+		t.Fatal(err)
+	}
+	session := token("usr_pdirect")
+	self := m.newUserToken(t, CreateTokenRequest{Name: "self"})
+	sibling := m.newUserToken(t, CreateTokenRequest{Name: "sibling", McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)})
+	bearer := auth.Token{ID: self.ID, UserID: "usr_pdirect", Scopes: []string{"gateway:use"}}
+
+	widen := []struct {
+		name string
+		id   string
+		req  UpdateTokenRequest
+	}{
+		{"self none to all", self.ID, UpdateTokenRequest{McpAccess: sp("all")}},
+		{"self none to selected", self.ID, UpdateTokenRequest{McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)}},
+		{"self adds ids", self.ID, UpdateTokenRequest{McpServerIDs: ssp(a.ID)}},
+		{"self hosted web search", self.ID, UpdateTokenRequest{HostedWebSearchServerID: sp(ws.ID)}},
+		{"sibling selected to all", sibling.ID, UpdateTokenRequest{McpAccess: sp("all")}},
+		{"sibling adds an id", sibling.ID, UpdateTokenRequest{McpServerIDs: ssp(a.ID, b.ID)}},
+	}
+	for _, tc := range widen {
+		if _, err := m.s.UpdateToken(m.ctx, bearer, tc.id, tc.req); !errors.Is(err, ErrPrincipalForbidden) {
+			t.Errorf("%s: err = %v, want ErrPrincipalForbidden", tc.name, err)
+		}
+	}
+	for _, id := range []string{self.ID, sibling.ID} {
+		rec, _ := m.s.tokens.TokenByID(m.ctx, id)
+		want := map[string]string{self.ID: "", sibling.ID: "selected"}[id]
+		if rec.McpAccess != want && !(want == "" && rec.McpAccess == "none") || rec.HostedWebSearchServerID != "" {
+			t.Fatalf("a refused widening persisted on %s: %+v", id, rec)
+		}
+		if ids, _ := m.s.tokens.TokenMcpServers(m.ctx, id); id == sibling.ID && !slices.Equal(ids, []string{a.ID}) {
+			t.Fatalf("sibling selection = %v", ids)
+		}
+	}
+	for _, req := range []CreateTokenRequest{
+		{Name: "minted-all", Scopes: []string{"gateway:use"}, McpAccess: sp("all")},
+		{Name: "minted-sel", Scopes: []string{"gateway:use"}, McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)},
+		{Name: "minted-ws", Scopes: []string{"gateway:use"}, HostedWebSearchServerID: sp(ws.ID)},
+	} {
+		if _, err := m.s.CreateToken(m.ctx, bearer, req); !errors.Is(err, ErrPrincipalForbidden) {
+			t.Errorf("create %s: err = %v, want ErrPrincipalForbidden", req.Name, err)
+		}
+	}
+	// Writing the DTO back unchanged, narrowing and a plain create stay open.
+	if _, err := m.s.UpdateToken(m.ctx, bearer, sibling.ID, UpdateTokenRequest{McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)}); err != nil {
+		t.Fatalf("unchanged write-back: %v", err)
+	}
+	if _, err := m.s.UpdateToken(m.ctx, bearer, sibling.ID, UpdateTokenRequest{McpServerIDs: ssp()}); err != nil {
+		t.Fatalf("narrowing the selection: %v", err)
+	}
+	if _, err := m.s.UpdateToken(m.ctx, bearer, sibling.ID, UpdateTokenRequest{McpAccess: sp("none")}); err != nil {
+		t.Fatalf("narrowing to none: %v", err)
+	}
+	if _, err := m.s.CreateToken(m.ctx, bearer, CreateTokenRequest{Name: "plain", Scopes: []string{"gateway:use"}, McpAccess: sp("none")}); err != nil {
+		t.Fatalf("plain create: %v", err)
+	}
+	// A session and an admin-scope bearer may widen.
+	if _, err := m.s.UpdateToken(m.ctx, session, self.ID, UpdateTokenRequest{McpAccess: sp("all"), HostedWebSearchServerID: sp(ws.ID)}); err != nil {
+		t.Fatalf("session widening: %v", err)
+	}
+	admin := auth.Token{ID: sibling.ID, UserID: "usr_pdirect", Scopes: []string{"gateway:use", "admin"}}
+	if _, err := m.s.UpdateToken(m.ctx, admin, sibling.ID, UpdateTokenRequest{McpAccess: sp("all")}); err != nil {
+		t.Fatalf("admin bearer widening: %v", err)
+	}
+	// An all token narrowed to selected stays open (selected is a subset).
+	if _, err := m.s.UpdateToken(m.ctx, bearer, self.ID, UpdateTokenRequest{McpAccess: sp("selected"), HostedWebSearchServerID: sp("")}); err != nil {
+		t.Fatalf("all to selected: %v", err)
+	}
+}
+
+// TestInferenceBearerCannotWidenServiceTokenMcpAccess: the same rule for
+// service tokens.
+func TestInferenceBearerCannotWidenServiceTokenMcpAccess(t *testing.T) {
+	m := newMcpFixture(t)
+	a, _ := m.grantTwo(t)
+	m.ensureService(t)
+	sys := m.f.system
+	resp, err := m.s.CreateServiceToken(m.ctx, sys, "svc_linked", CreateServiceTokenRequest{Name: "st"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bearer := sys
+	bearer.ID = "tok_sys_bearer"
+	bearer.Scopes = []string{"gateway:use", "system"}
+	if _, err := m.s.UpdateServiceToken(m.ctx, bearer, "svc_linked", resp.Token.ID, UpdateServiceTokenRequest{McpAccess: sp("all")}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("update widening = %v, want ErrPrincipalForbidden", err)
+	}
+	if _, err := m.s.UpdateServiceToken(m.ctx, bearer, "svc_linked", resp.Token.ID, UpdateServiceTokenRequest{McpServerIDs: ssp(a.ID)}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("update adding ids = %v, want ErrPrincipalForbidden", err)
+	}
+	if _, err := m.s.CreateServiceToken(m.ctx, bearer, "svc_linked", CreateServiceTokenRequest{Name: "st2", McpAccess: sp("all")}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("create widening = %v, want ErrPrincipalForbidden", err)
+	}
+	if _, err := m.s.UpdateServiceToken(m.ctx, sys, "svc_linked", resp.Token.ID, UpdateServiceTokenRequest{McpAccess: sp("all")}); err != nil {
+		t.Fatalf("session widening: %v", err)
+	}
+	if _, err := m.s.UpdateServiceToken(m.ctx, bearer, "svc_linked", resp.Token.ID, UpdateServiceTokenRequest{McpAccess: sp("none")}); err != nil {
+		t.Fatalf("narrowing: %v", err)
+	}
+}
+
+// TestTokenDTOSkipsMcpReadsWhileModuleOff: with the MCP module off nothing is
+// reachable, so the token DTO shows an empty effective set and an inactive
+// hosted web search without reading the grant, and a failing grant read
+// cannot fail the token list. The stored selection is still read and shown,
+// so a client writing the DTO back keeps it.
+func TestTokenDTOSkipsMcpReadsWhileModuleOff(t *testing.T) {
+	m := newMcpFixture(t)
+	a, _ := m.grantTwo(t)
+	ws := m.create(t, "web", mcpconf.KindWebSearch, webSettings(""))
+	if err := m.s.routes.SetResourceGroupMcpServer(m.ctx, m.rgLinked.ID, ws.ID); err != nil {
+		t.Fatal(err)
+	}
+	dto := m.newUserToken(t, CreateTokenRequest{McpAccess: sp("selected"), McpServerIDs: ssp(a.ID), HostedWebSearchServerID: sp(ws.ID)})
+	if len(dto.McpEffectiveServers) != 1 || !dto.HostedWebSearchActive {
+		t.Fatalf("module on: %+v", dto)
+	}
+	setMcpModule(t, m.s, false)
+	m.s.invalidateMcpModule()
+	list, err := m.s.ListTokens(m.ctx, token("usr_pdirect"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(list.Data, func(d TokenDTO) bool { return d.ID == dto.ID })
+	if i < 0 {
+		t.Fatalf("token missing from %+v", list.Data)
+	}
+	got := list.Data[i]
+	if got.McpAccess != "selected" || !slices.Equal(got.McpServerIDs, []string{a.ID}) || got.McpEffectiveServers == nil ||
+		len(got.McpEffectiveServers) != 0 || got.HostedWebSearchActive || got.HostedWebSearchServerID != ws.ID {
+		t.Fatalf("module off: access %q ids %v effective %v hosted %v/%q", got.McpAccess, got.McpServerIDs, got.McpEffectiveServers, got.HostedWebSearchActive, got.HostedWebSearchServerID)
+	}
+}
+
+// countingMcpReads counts the per-id and the list reads of MCP servers.
+type countingMcpReads struct {
+	routing.Store
+	byID, lists int
+}
+
+func (c *countingMcpReads) McpServer(ctx context.Context, id string) (routing.McpServer, error) {
+	c.byID++
+	return c.Store.McpServer(ctx, id)
+}
+
+func (c *countingMcpReads) McpServers(ctx context.Context) ([]routing.McpServer, error) {
+	c.lists++
+	return c.Store.McpServers(ctx)
+}
+
+// TestMcpGrantedServersReadsServersOnce: the granted set (on the hot path of
+// every /mcp request and re-check) reads the server rows in one list read,
+// not one read per linked server; disabled and unlinked servers stay out.
+func TestMcpGrantedServersReadsServersOnce(t *testing.T) {
+	m := newMcpFixture(t)
+	m.grantTwo(t)
+	off := m.create(t, "srv-off", mcpconf.KindImages, nil)
+	if err := m.s.routes.SetResourceGroupMcpServer(m.ctx, m.rgLinked.ID, off.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.s.UpdateMcpServer(m.ctx, m.f.system, off.ID, McpServerRequest{Enabled: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	m.create(t, "srv-unlinked", mcpconf.KindImages, nil)
+	reads := &countingMcpReads{Store: m.s.routes}
+	m.s.routes = reads
+	got, err := m.s.McpGrantedServers(m.ctx, token("usr_pdirect"))
+	if err != nil || !slices.Equal(slugsOf(got), []string{"srv-a", "srv-b"}) {
+		t.Fatalf("granted = %v, %v", slugsOf(got), err)
+	}
+	if reads.byID != 0 || reads.lists != 1 {
+		t.Fatalf("reads: %d by id, %d lists; want one list read", reads.byID, reads.lists)
+	}
+}

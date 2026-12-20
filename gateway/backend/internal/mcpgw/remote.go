@@ -57,6 +57,9 @@ const (
 	reasonInstanceStopping  = "instance_stopping"
 	reasonAgentOffline      = "agent_offline"
 	reasonNotFound          = "not_found"
+	// reasonInstanceEnvTooLarge: the instance environment exceeds what the
+	// router accepts.
+	reasonInstanceEnvTooLarge = "instance_env_too_large"
 )
 
 const (
@@ -444,16 +447,17 @@ func (r *remote) Tools(ctx context.Context, p Principal, srv routing.McpServer) 
 	if !usableBy(p, cs) {
 		return nil, nil
 	}
-	r.maybeRefresh(ctx, p, srv, cs)
+	r.maybeRefresh(ctx, p, srv, cs, false)
 	return r.lists.tools(srv.ID, r.g.now(), r.o.ListTTL), nil
 }
 
 // awaitFirstLists starts the due refreshes of every container server among
 // servers at once and then waits, with one overall deadline (listWait), for
-// those that want selects and that have no list yet. A server with a last
-// known list is never waited for: its list is served and refreshed in the
-// background.
-func (r *remote) awaitFirstLists(ctx context.Context, p Principal, servers []routing.McpServer, want func(routing.McpServer) bool) {
+// those that wait selects and that have no list yet: their tool list, and,
+// when the request wants prompts, resources or templates, the principal's own
+// lists of a per_user or jwt server. A server with a last known list is never
+// waited for: its list is served and refreshed in the background.
+func (r *remote) awaitFirstLists(ctx context.Context, p Principal, servers []routing.McpServer, wait listWait) {
 	var waits []chan struct{}
 	for _, srv := range servers {
 		if srv.Kind != mcpconf.KindContainer {
@@ -463,8 +467,21 @@ func (r *remote) awaitFirstLists(ctx context.Context, p Principal, servers []rou
 		if err != nil || !usableBy(p, cs) {
 			continue
 		}
-		if ch := r.maybeRefresh(ctx, p, srv, cs); ch != nil && want(srv) && !r.lists.known(srv.ID) {
-			waits = append(waits, ch)
+		want := wait.wants(srv)
+		features := want && wait.features
+		r.maybeRefresh(ctx, p, srv, cs, features)
+		if !want {
+			continue
+		}
+		if !r.lists.known(srv.ID) {
+			if ch := r.lists.pending(srv.ID); ch != nil {
+				waits = append(waits, ch)
+			}
+		}
+		if key := featureKey(p, srv, cs); features && key != srv.ID && !r.lists.known(key) {
+			if ch := r.lists.pending(key); ch != nil {
+				waits = append(waits, ch)
+			}
 		}
 	}
 	if len(waits) == 0 {
@@ -503,6 +520,8 @@ func (r *remote) list(ctx context.Context, p Principal, srv routing.McpServer, c
 		lists = remoteLists{}
 		caps := serverCaps(s)
 		lists.completions = caps == nil || caps.Completions != nil
+		lists.offersPrompts = caps == nil || caps.Prompts != nil
+		lists.offersResources = caps == nil || caps.Resources != nil
 		if caps == nil || caps.Tools != nil {
 			for t, err := range s.Tools(ctx, nil) {
 				if err != nil {

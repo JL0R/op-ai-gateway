@@ -38,15 +38,28 @@ type scopeKey struct{}
 // Streamable HTTP handler: initialize-era clients get initialize answered
 // without a session id and 405 on GET and DELETE; 2026-07-28 clients get the
 // stateless protocol including subscriptions/listen.
+//
+// The handler is built once per Gateway and shared by every request.
 func (g *Gateway) Handler() http.Handler {
-	sdk := mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{
-		Stateless:                  true,
-		DisableLocalhostProtection: true,
-		MaxRequestBodyBytes:        g.o.MaxRequestBodyBytes,
+	g.handlerOnce.Do(func() {
+		g.handler = &gatewayHandler{g: g, sdk: mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{
+			Stateless:                  true,
+			DisableLocalhostProtection: true,
+			MaxRequestBodyBytes:        g.o.MaxRequestBodyBytes,
+		})}
 	})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		g.serveHTTP(w, r, sdk)
-	})
+	return g.handler
+}
+
+// gatewayHandler is the Gateway's HTTP handler around the SDK's stateless
+// Streamable HTTP handler.
+type gatewayHandler struct {
+	g   *Gateway
+	sdk http.Handler
+}
+
+func (h *gatewayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.g.serveHTTP(w, r, h.sdk)
 }
 
 func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request, sdk http.Handler) {
@@ -100,7 +113,9 @@ const maxPeekBytes = 64 << 10
 // server for tools/call, prompts/get, resources/read and completion/complete
 // (prompts/list, resources/list and resources/templates/list wait like
 // tools/list), none for anything else (initialize, ping,
-// notifications, other calls). A batch waits for the union of its members.
+// notifications, other calls). The prompt and resource methods also want the
+// principal's own lists of per_user and jwt servers (listWait.features). A
+// batch waits for the union of its members.
 func peekListWait(r *http.Request, endpoint, slug string) listWait {
 	if r.Method != http.MethodPost || r.Body == nil || r.Body == http.NoBody {
 		return listWait{}
@@ -137,14 +152,16 @@ func peekListWait(r *http.Request, endpoint, slug string) listWait {
 	var w listWait
 	for _, m := range msgs {
 		switch m.Method {
-		case "tools/list", "prompts/list", "resources/list", "resources/templates/list":
+		case "tools/list":
 			w.all = true
+		case "prompts/list", "resources/list", "resources/templates/list":
+			w.all, w.features = true, true
 		case "prompts/get":
-			w.slug = peekSlug(endpoint, slug, m.Params.Name, "")
+			w.slug, w.features = peekSlug(endpoint, slug, m.Params.Name, ""), true
 		case "resources/read":
-			w.slug = peekSlug(endpoint, slug, "", m.Params.URI)
+			w.slug, w.features = peekSlug(endpoint, slug, "", m.Params.URI), true
 		case "completion/complete":
-			w.slug = peekSlug(endpoint, slug, m.Params.Ref.Name, m.Params.Ref.URI)
+			w.slug, w.features = peekSlug(endpoint, slug, m.Params.Ref.Name, m.Params.Ref.URI), true
 		case "tools/call":
 			switch {
 			case endpoint == EndpointServer:
@@ -261,7 +278,9 @@ func (g *Gateway) toolHandler(scope *requestScope, e entry) mcp.ToolHandler {
 // mirrored Mcp-Method/Mcp-Name headers), applies the rate limit, opens the
 // span, and writes the log line and the call record. A name outside the
 // request's tools passes to the SDK for its unknown-tool error and is recorded
-// as refused/unknown_tool with no server id.
+// as refused/unknown_tool with no server id, within the per-principal
+// unknown-tool limit (admitUnknown); over it the call gets the rate_limited
+// tool error and no record.
 func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -285,6 +304,11 @@ func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) m
 					} else {
 						c.slug = ""
 					}
+				}
+			}
+			if !known {
+				if limited, ok := g.admitUnknown(scope.principal); !ok {
+					return toSDKResult(limited), nil
 				}
 			}
 			ctx = g.beginCall(ctx, scope.ctx, c)

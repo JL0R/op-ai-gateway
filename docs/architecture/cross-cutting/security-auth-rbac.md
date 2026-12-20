@@ -365,16 +365,23 @@ token format and `send_usage_limits`; Codex needs only the switch. Migration 112
 
 Every user and service token carries `mcp_access`: `none` (the default, also for every token that existed before the
 column), `all` or `selected`, plus a stored selection of MCP server ids (`mcp_server_ids`). A token reaches no MCP
-server until its owner opts in ([ADR-165](../09-architecture-decisions.md#adr-165--per-token-mcp-access-defaults-to-none-the-effective-set-is-evaluated-live)).
+server until a management principal opts it in ([ADR-165](../09-architecture-decisions.md#adr-165--per-token-mcp-access-defaults-to-none-the-effective-set-is-evaluated-live)).
 What a token may call is the **effective set**, evaluated live on every call with no cache: `none` is empty, `all` is
 the principal's granted set, `selected` is the granted set intersected with the selection. The granted set is the
 enabled servers linked into a resource group the principal is provisioned into (a user directly or through a group, a
 service only directly); system scope has no bypass. The token DTO returns the three fields `mcp_access`,
 `mcp_server_ids` and `mcp_effective_servers`; the selection is kept even while a server stops being granted, it simply
-stops counting. Saving a selection validates every id that is not already in the stored selection against the owner's (or the service's) granted set
+stops counting. While the MCP module is off the DTO shows an empty effective set and an inactive hosted web search
+without reading the grant (the stored selection is still read, so a write-back keeps it). Saving a selection validates every id that is not already in the stored selection against the owner's (or the service's) granted set
 (`400 token.mcp_server_not_granted`; an unknown `mcp_access` is `400 token.mcp_access_invalid`), because the store
 does not reject an unknown id. A store error while evaluating fails closed (never an allow). A change to the access or
-the selection notifies the session layer for that token. The call records of one token are readable by whoever may see
+the selection notifies the session layer for that token. **Widening is a management action**, like
+`claude_effort_compatibility` (`principalMayManageTokenSetting`): `none` to `selected` or `all`, `selected` to `all`,
+adding a server to the selection, or setting a new `hosted_web_search_server_id` is refused with `403
+portal.principal_forbidden` unless the caller is a portal session (or the loopback) or an admin-scope bearer, on create and
+update of user and service tokens. Otherwise an inference-only bearer handed to a harness with `none` could PATCH
+itself, a sibling or a token it mints to `all` and reach every granted server, per-user ones acting with the user's
+stored credentials included. Narrowing and writing the token back unchanged stay open to every editor. The call records of one token are readable by whoever may see
 the token (`GET /api/portal/tokens/{id}/mcp-calls`, a foreign token is `404`).
 
 The token setting `hosted_web_search_server_id` (user and service tokens, empty = off) names the web search server the
@@ -542,8 +549,8 @@ flowchart TD
 
     D -- "/mcp, /mcp/&lt;slug&gt;" --> MA{"MCP module on?"}
     MA -- no --> X4["404 mcp.not_found<br/>(before authentication)"]
-    MA -- yes --> MB["Bearer ONLY<br/>(LookupBearer; no cookie, no x-api-key)"]
-    MB -- no/invalid bearer --> X5["401 + WWW-Authenticate<br/>Bearer realm"]
+    MA -- yes --> MB["Bearer ONLY: opmcp_at_ via ResolveOAuthAccessToken,<br/>any other via LookupBearer (no cookie, no x-api-key)"]
+    MB -- no/invalid bearer --> X5["401 + WWW-Authenticate<br/>resource_metadata + scope=mcp<br/>(Bearer realm without a public URL)"]
     MB -- found --> MC{"gateway:use OR llm:invoke,<br/>and mcp_access not none?"}
     MC -- no --> X3
     MC -- yes --> L
@@ -553,9 +560,12 @@ flowchart TD
 ```
 
 `/mcp` and `/mcp/<slug>` ([MCP Gateway](mcp-gateway.md)) are bearer-only like the container URL: the
-module switch answers first (`404`, so an off module reveals nothing), then the bearer through
-`LookupBearer`, then the scope (`gateway:use` or `llm:invoke`) and `mcp_access`; an open stream
-re-checks all of it every 60 s. The `X-OP-MCP-Source` marker is honoured only with the internal
+module switch answers first (`404`, so an off module reveals nothing), then the bearer: an OAuth
+access token (`opmcp_at_`, [§16](#16-oauth-authorization-server-mcp-only)) through
+`ResolveOAuthAccessToken` for the request's resource, any other through `LookupBearer`. A miss is
+`401` whose `WWW-Authenticate` names the protected-resource metadata (`resource_metadata`) and
+`scope="mcp"` when a public URL is configured, and the plain `Bearer realm` without one. Then the
+scope (`gateway:use` or `llm:invoke`) and `mcp_access`; an open stream re-checks all of it every 60 s. The `X-OP-MCP-Source` marker is honoured only with the internal
 secret and is removed from every other request (and blanked by nginx).
 
 Note that `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/speech`,

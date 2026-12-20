@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/storeerr"
 	"strings"
 	"testing"
 )
@@ -146,11 +147,19 @@ func TestMyMcpConnections(t *testing.T) {
 		"undeclared name": {"nope": ptr("x")},
 		"line break":      {"api_key": ptr("a\nb")},
 		"too long":        {"api_key": ptr(strings.Repeat("x", 4097))},
+		// The agent refuses every control character but tab in an instance
+		// environment value, so such a value would fail every call.
+		"NUL":    {"api_key": ptr("a\x00b")},
+		"escape": {"api_key": ptr("a\x1bb")},
+		"DEL":    {"api_key": ptr("a\x7fb")},
 	}
 	for name, vals := range bad {
 		if _, err := x.s.SetMyMcpCredentials(x.ctx, user, srv.ID, vals); !errors.Is(err, ErrMcpCredentialsInvalid) {
 			t.Errorf("%s = %v, want ErrMcpCredentialsInvalid", name, err)
 		}
+	}
+	if _, err := x.s.SetMyMcpCredentials(x.ctx, user, srv.ID, map[string]*string{"region": ptr("eu\twest")}); err != nil {
+		t.Errorf("a tab is allowed: %v", err)
 	}
 	for name, id := range map[string]string{"shared server": sharedSrv.ID, "built-in": builtin.ID, "no fields": noFieldsSrv.ID, "unknown": "mcp_ghost"} {
 		if _, err := x.s.SetMyMcpCredentials(x.ctx, user, id, map[string]*string{"api_key": ptr("x")}); !errors.Is(err, ErrMcpServerNotFound) {
@@ -293,5 +302,34 @@ func TestSetMyMcpCredentialsKeepsConcurrentWrite(t *testing.T) {
 	_ = json.Unmarshal(row.Values, &stored)
 	if stored["api_key"] == "" || stored["region"] == "" || row.Version != 2 {
 		t.Fatalf("stored = %v version %d; want both values and version 2", stored, row.Version)
+	}
+}
+
+// alwaysConflicting refuses every compare-and-set, as a write contended on
+// every attempt would.
+type alwaysConflicting struct {
+	routing.Store
+	tries int
+}
+
+func (a *alwaysConflicting) PutMcpUserCredentialsIf(context.Context, routing.McpUserCredentials, int) (routing.McpUserCredentials, error) {
+	a.tries++
+	return routing.McpUserCredentials{}, storeerr.ErrConflict
+}
+
+// TestSetMyMcpCredentialsContendedIsConflict: a write still contended after
+// every retry is the retryable ErrMcpCredentialsConflict (409), not the raw
+// store conflict that ends as a 500.
+func TestSetMyMcpCredentialsContendedIsConflict(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	srv := x.perUserServer(t)
+	busy := &alwaysConflicting{Store: x.s.routes}
+	x.s.routes = busy
+	_, err := x.s.SetMyMcpCredentials(x.ctx, token("usr_pdirect"), srv.ID, map[string]*string{"api_key": ptr("sk-1")})
+	if !errors.Is(err, ErrMcpCredentialsConflict) {
+		t.Fatalf("err = %v, want ErrMcpCredentialsConflict", err)
+	}
+	if busy.tries != maxMcpCredentialWriteTries+1 {
+		t.Fatalf("tries = %d, want %d", busy.tries, maxMcpCredentialWriteTries+1)
 	}
 }

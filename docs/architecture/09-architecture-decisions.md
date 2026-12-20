@@ -17818,7 +17818,10 @@ set, `selected` -> granted intersected with the selection, computed live on ever
 `Service.McpEffectiveServers`: no cache, so disabling a server, unlinking a group or changing the selection applies to
 the next call. A selection is validated against the granted set when saved (the store cannot reject an unknown id),
 but a stored entry that later stops being granted stays listed and simply does not count. Any store error returns an
-error and a nil set, never an allow. The portal chat session is the one full-grant caller.
+error and a nil set, never an allow. The portal chat session is the one full-grant caller. Widening a token's
+reach (`none` to `selected` or `all`, `selected` to `all`, a server added to the selection, a new hosted web search
+server) is a management action, as for `claude_effort_compatibility`: an inference-only bearer may narrow its token
+but never widen it, a sibling's or one it mints.
 
 **Consequence:** A token can never exceed its principal's grant, and revocation takes effect immediately without a
 cache to invalidate. The price is a few store reads per evaluation; a change hook (`McpChange{TokenIDs}`) lets

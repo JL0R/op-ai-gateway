@@ -263,6 +263,9 @@ var (
 	// ErrMcpCredentialsMissing is a required credential the user has not set for
 	// a per_user server (the tool error credentials_missing).
 	ErrMcpCredentialsMissing = errors.New("credentials_missing")
+	// ErrMcpCredentialsConflict is a credentials write still contended by
+	// concurrent writes of the same row after every retry (409, retryable).
+	ErrMcpCredentialsConflict = errors.New("mcp.credentials_conflict")
 
 	// Workload container definitions (service_workload_containers.go). The first
 	// group is validation (400); ErrContainerNotFound is the 404 for an unknown
@@ -1928,7 +1931,7 @@ type ModelDTO struct {
 	SpeechClone bool `json:"speech_clone"`
 	// Tools is false only when every known mapping of the model (or, for a
 	// group, every offerable member) reports no tool-calling support; unknown,
-	// missing or mixed counts as capable (#507, spec 17.1). The chat's MCP
+	// missing or mixed counts as capable (#507, MCP Gateway §16.1). The chat's MCP
 	// server picker is disabled for a false model. It is toolsFlagsByName's
 	// result and gates NO route.
 	Tools bool `json:"tools"`
@@ -2456,6 +2459,9 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 	if err != nil {
 		return CreateTokenResponse{}, err
 	}
+	if err := requireMcpWidenRight(owner, mcpUpd, "", req.HostedWebSearchServerID); err != nil {
+		return CreateTokenResponse{}, err
+	}
 	hostedWS, err := s.prepareHostedWebSearch(ctx, store.TokenRecord{UserID: owner.UserID}, req.HostedWebSearchServerID)
 	if err != nil {
 		return CreateTokenResponse{}, err
@@ -2696,6 +2702,9 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 	}
 	mcpUpd, err := s.prepareTokenMcp(ctx, record, req.McpAccess, req.McpServerIDs)
 	if err != nil {
+		return TokenDTO{}, err
+	}
+	if err := requireMcpWidenRight(owner, mcpUpd, record.HostedWebSearchServerID, req.HostedWebSearchServerID); err != nil {
 		return TokenDTO{}, err
 	}
 	record.McpAccess = mcpUpd.access
@@ -6782,20 +6791,16 @@ func (s *Service) authTokenFromRecord(ctx context.Context, record store.TokenRec
 // resolveProjectName — mirrors how ServiceName is resolved for a service
 // token at bearer-lookup time.
 func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) (TokenDTO, error) {
-	mcpAccess, mcpIDs, mcpEffective, err := s.tokenMcpView(ctx, record)
-	if err != nil {
-		return TokenDTO{}, err
-	}
-	hostedActive, err := s.hostedWebSearchActive(ctx, record)
+	mcp, err := s.tokenMcpView(ctx, record)
 	if err != nil {
 		return TokenDTO{}, err
 	}
 	return TokenDTO{
 		HostedWebSearchServerID:        record.HostedWebSearchServerID,
-		HostedWebSearchActive:          hostedActive,
-		McpAccess:                      mcpAccess,
-		McpServerIDs:                   mcpIDs,
-		McpEffectiveServers:            mcpEffective,
+		HostedWebSearchActive:          mcp.hostedActive,
+		McpAccess:                      mcp.access,
+		McpServerIDs:                   mcp.ids,
+		McpEffectiveServers:            mcp.effective,
 		ID:                             record.ID,
 		Name:                           record.Name,
 		SecretPrefix:                   record.SecretPrefix,

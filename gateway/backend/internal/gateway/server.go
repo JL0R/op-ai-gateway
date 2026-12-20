@@ -1087,6 +1087,16 @@ func (e portalVendorAccountEnumerator) VendorAccountsForRouting(ctx context.Cont
 	return e.api.VendorAccountsForRouting(ctx, p)
 }
 
+// EffectiveTrustedProxyHops is the hop count clientIP reads X-Forwarded-For
+// with for a configured OP_AI_GATEWAY_TRUSTED_PROXY_HOPS of n: a value below 1
+// reads as defaultTrustedProxyHops, the bundled nginx alone.
+func EffectiveTrustedProxyHops(n int) int {
+	if n < 1 {
+		return defaultTrustedProxyHops
+	}
+	return n
+}
+
 func New(deps ServerDeps) *Server {
 	providerClient := deps.Provider
 	if providerClient == nil {
