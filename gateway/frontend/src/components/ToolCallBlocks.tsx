@@ -2,10 +2,23 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useState } from 'react';
-import { Box, Button, Checkbox, FormControlLabel, Stack, Typography } from '@mui/material';
+import {
+  Box,
+  Button,
+  Checkbox,
+  FormControlLabel,
+  IconButton,
+  Stack,
+  Tooltip,
+  Typography,
+} from '@mui/material';
+import DownloadIcon from '@mui/icons-material/Download';
 import type { ChatContent } from './shared/chatContent';
 import { imageUrlsOf } from './shared/chatContent';
+import { downloadText } from './shared/download';
+import { downloadBinary } from './shared/downloadBinary';
 import { mcpOutcomeLabel } from './shared/mcpLabels';
+import { toolDownloadName, toolResultFile } from './shared/toolResultFile';
 import type { Translation } from './shared/types';
 import type { ChatToolCall, ChatUiMessage } from './chat/ChatStore';
 
@@ -57,6 +70,80 @@ const preSx = {
   fontSize: 12,
 } as const;
 
+// The images of a tool result, each with a download button. A failed download is shown inline
+// next to the images (it cannot be a toast: this block renders without that provider in its
+// standalone tests, like ImageTurn).
+function ToolResultImages({
+  t,
+  call,
+  images,
+}: Readonly<{ t: Translation; call: ChatToolCall; images: string[] }>) {
+  // The index of the image whose download failed most recently; cleared by the next success.
+  const [failedIndex, setFailedIndex] = useState<number | null>(null);
+  if (images.length === 0) return null;
+  const save = (url: string, index: number) => {
+    const name = (extension: string) =>
+      toolDownloadName(call.serverSlug, call.tool, call.id, index, extension);
+    void downloadBinary(name, url)
+      .then((ok) => setFailedIndex(ok ? null : index))
+      .catch(() => setFailedIndex(index));
+  };
+  return (
+    <Box data-testid="tool-result-images" sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mt: 1 }}>
+      {images.map((url, index) => (
+        <Box key={url} sx={{ display: 'inline-flex', flexDirection: 'column', gap: 0.5 }}>
+          <Box
+            component="img"
+            src={url}
+            alt={t.chatToolCallImageAlt}
+            sx={{ maxWidth: '100%', maxHeight: 320, borderRadius: '8px' }}
+          />
+          <Box sx={{ alignSelf: 'flex-end' }}>
+            <Tooltip title={t.chatDownloadImage}>
+              <IconButton
+                size="small"
+                aria-label={t.chatDownloadImage}
+                onClick={() => save(url, index)}
+              >
+                <DownloadIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+          </Box>
+          {failedIndex === index && (
+            <Typography role="alert" color="error" sx={{ fontSize: 12 }}>
+              {t.chatImageDownloadError}
+            </Typography>
+          )}
+        </Box>
+      ))}
+    </Box>
+  );
+}
+
+function ToolResultTextDownload({
+  t,
+  call,
+  text,
+}: Readonly<{ t: Translation; call: ChatToolCall; text: string }>) {
+  const save = () => {
+    const { extension, mime } = toolResultFile(text);
+    downloadText(
+      toolDownloadName(call.serverSlug, call.tool, call.id, null, extension),
+      text,
+      mime,
+    );
+  };
+  return (
+    <Box sx={{ display: 'flex', justifyContent: 'flex-end', px: '8px' }}>
+      <Tooltip title={t.chatDownloadToolResult}>
+        <IconButton size="small" aria-label={t.chatDownloadToolResult} onClick={save}>
+          <DownloadIcon fontSize="small" />
+        </IconButton>
+      </Tooltip>
+    </Box>
+  );
+}
+
 // One tool call as a collapsible block: server, tool and arguments in the summary's body, and the
 // result in a block of its own that is collapsed by default. A result's images (from
 // `generate_image`, say) are shown inline right below the block, outside it, so they are seen
@@ -106,9 +193,12 @@ function ToolCallBlock({
           >
             <summary>{t.chatToolCallResult}</summary>
             {resultText !== '' ? (
-              <Box component="pre" sx={preSx}>
-                {resultText}
-              </Box>
+              <>
+                <ToolResultTextDownload t={t} call={call} text={resultText} />
+                <Box component="pre" sx={preSx}>
+                  {resultText}
+                </Box>
+              </>
             ) : (
               images.length === 0 && (
                 <Typography sx={{ p: '4px 12px', color: 'var(--muted)', fontSize: 12 }}>
@@ -119,22 +209,7 @@ function ToolCallBlock({
           </Box>
         )}
       </Box>
-      {images.length > 0 && (
-        <Box
-          data-testid="tool-result-images"
-          sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mt: 1 }}
-        >
-          {images.map((url) => (
-            <Box
-              component="img"
-              key={url}
-              src={url}
-              alt={t.chatToolCallImageAlt}
-              sx={{ maxWidth: '100%', maxHeight: 320, borderRadius: '8px' }}
-            />
-          ))}
-        </Box>
-      )}
+      <ToolResultImages t={t} call={call} images={images} />
     </>
   );
 }
