@@ -39,6 +39,7 @@ type API interface {
 	ReconcileWorkloadRouterPolicy(string)
 	SetServerWorkloadRouterPort(context.Context, auth.Token, string, int) (ServerDTO, error)
 	RotateServerWorkloadRouterToken(context.Context, auth.Token, string) error
+	SetServerUserAgentsAllowed(context.Context, auth.Token, string, bool) (ServerDTO, error)
 	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
 	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
@@ -396,6 +397,9 @@ type API interface {
 	RequireStorageModule(context.Context) error
 	WorkloadModuleEnabled(context.Context) (bool, error)
 	RequireWorkloadModule(context.Context) error
+	AgentsEnabled(context.Context) bool
+	RequireAgentsModule(context.Context) error
+	CanCreateOwnAgents(context.Context, string) (bool, error)
 	RequireMirrorModule(context.Context) error
 	VendorAccountsEnabled(context.Context) bool
 	VendorAccountsForRouting(context.Context, auth.Token) ([]routing.VendorAccount, error)

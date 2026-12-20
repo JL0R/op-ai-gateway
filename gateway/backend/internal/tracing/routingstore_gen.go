@@ -52,6 +52,18 @@ func (_d *RoutingStoreWithTracing) AIServers(ctx context.Context) (aa1 []_source
 	return _d.Store.AIServers(ctx)
 }
 
+func (_d *RoutingStoreWithTracing) ActiveAgentSessions(ctx context.Context) (aa1 []_sourceRouting.AgentSession, err error) {
+	ctx, span := Start(ctx, "routing.Store.ActiveAgentSessions")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ActiveAgentSessions(ctx)
+}
+
 func (_d *RoutingStoreWithTracing) ActiveMappingsForModel(ctx context.Context, gatewayModel string, apiFlavor string) (ma1 []_sourceRouting.MappingCandidate, err error) {
 	ctx, span := Start(ctx, "routing.Store.ActiveMappingsForModel")
 	defer span.End()
@@ -136,6 +148,114 @@ func (_d *RoutingStoreWithTracing) Affinity(ctx context.Context, key _sourceRout
 	return _d.Store.Affinity(ctx, key)
 }
 
+func (_d *RoutingStoreWithTracing) AgentRunTokenByHash(ctx context.Context, hash string) (a1 _sourceRouting.AgentRunToken, err error) {
+	ctx, span := Start(ctx, "routing.Store.AgentRunTokenByHash")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AgentRunTokenByHash(ctx, hash)
+}
+
+func (_d *RoutingStoreWithTracing) AgentRunTokenBySession(ctx context.Context, sessionID string) (a1 _sourceRouting.AgentRunToken, err error) {
+	ctx, span := Start(ctx, "routing.Store.AgentRunTokenBySession")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AgentRunTokenBySession(ctx, sessionID)
+}
+
+func (_d *RoutingStoreWithTracing) AgentSessionByID(ctx context.Context, id string) (a1 _sourceRouting.AgentSession, err error) {
+	ctx, span := Start(ctx, "routing.Store.AgentSessionByID")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AgentSessionByID(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) AgentSessionsByParentToken(ctx context.Context, tokenID string, templateID string) (aa1 []_sourceRouting.AgentSession, err error) {
+	ctx, span := Start(ctx, "routing.Store.AgentSessionsByParentToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AgentSessionsByParentToken(ctx, tokenID, templateID)
+}
+
+func (_d *RoutingStoreWithTracing) AgentSessionsByUser(ctx context.Context, userID string) (aa1 []_sourceRouting.AgentSession, err error) {
+	ctx, span := Start(ctx, "routing.Store.AgentSessionsByUser")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AgentSessionsByUser(ctx, userID)
+}
+
+func (_d *RoutingStoreWithTracing) AgentTemplateByID(ctx context.Context, id string) (a1 _sourceRouting.AgentTemplate, err error) {
+	ctx, span := Start(ctx, "routing.Store.AgentTemplateByID")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AgentTemplateByID(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) AgentTemplateBySlug(ctx context.Context, slug string) (a1 _sourceRouting.AgentTemplate, err error) {
+	ctx, span := Start(ctx, "routing.Store.AgentTemplateBySlug")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AgentTemplateBySlug(ctx, slug)
+}
+
+func (_d *RoutingStoreWithTracing) AgentTemplateIDsInResourceGroups(ctx context.Context, rgIDs []string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.AgentTemplateIDsInResourceGroups")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AgentTemplateIDsInResourceGroups(ctx, rgIDs)
+}
+
+func (_d *RoutingStoreWithTracing) AgentTemplates(ctx context.Context) (aa1 []_sourceRouting.AgentTemplate, err error) {
+	ctx, span := Start(ctx, "routing.Store.AgentTemplates")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AgentTemplates(ctx)
+}
+
 func (_d *RoutingStoreWithTracing) AgentTokenByServer(ctx context.Context, serverID string) (a1 _sourceRouting.AgentToken, b1 bool, err error) {
 	ctx, span := Start(ctx, "routing.Store.AgentTokenByServer")
 	defer span.End()
@@ -146,6 +266,18 @@ func (_d *RoutingStoreWithTracing) AgentTokenByServer(ctx context.Context, serve
 		}
 	}()
 	return _d.Store.AgentTokenByServer(ctx, serverID)
+}
+
+func (_d *RoutingStoreWithTracing) AppendVaultAccess(ctx context.Context, a _sourceRouting.VaultAccess) (err error) {
+	ctx, span := Start(ctx, "routing.Store.AppendVaultAccess")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AppendVaultAccess(ctx, a)
 }
 
 func (_d *RoutingStoreWithTracing) AppendVendorCreditReading(ctx context.Context, r _sourceRouting.VendorCreditReading) (err error) {
@@ -400,6 +532,30 @@ func (_d *RoutingStoreWithTracing) CreateAIServer(ctx context.Context, host _sou
 	return _d.Store.CreateAIServer(ctx, host)
 }
 
+func (_d *RoutingStoreWithTracing) CreateAgentSession(ctx context.Context, s _sourceRouting.AgentSession) (a1 _sourceRouting.AgentSession, err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateAgentSession")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateAgentSession(ctx, s)
+}
+
+func (_d *RoutingStoreWithTracing) CreateAgentTemplate(ctx context.Context, t _sourceRouting.AgentTemplate) (a1 _sourceRouting.AgentTemplate, err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateAgentTemplate")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateAgentTemplate(ctx, t)
+}
+
 func (_d *RoutingStoreWithTracing) CreateApplication(ctx context.Context, app _sourceRouting.Application) (err error) {
 	ctx, span := Start(ctx, "routing.Store.CreateApplication")
 	defer span.End()
@@ -568,6 +724,18 @@ func (_d *RoutingStoreWithTracing) CreateStoragePackage(ctx context.Context, pkg
 	return _d.Store.CreateStoragePackage(ctx, pkg)
 }
 
+func (_d *RoutingStoreWithTracing) CreateVaultEntry(ctx context.Context, e _sourceRouting.VaultEntry) (v1 _sourceRouting.VaultEntry, err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateVaultEntry")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateVaultEntry(ctx, e)
+}
+
 func (_d *RoutingStoreWithTracing) CreateVendorAccount(ctx context.Context, acc _sourceRouting.VendorAccount) (err error) {
 	ctx, span := Start(ctx, "routing.Store.CreateVendorAccount")
 	defer span.End()
@@ -626,6 +794,18 @@ func (_d *RoutingStoreWithTracing) DeleteAffinity(ctx context.Context, key _sour
 		}
 	}()
 	return _d.Store.DeleteAffinity(ctx, key)
+}
+
+func (_d *RoutingStoreWithTracing) DeleteAgentTemplate(ctx context.Context, id string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteAgentTemplate")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteAgentTemplate(ctx, id)
 }
 
 func (_d *RoutingStoreWithTracing) DeleteAgentTokenByServer(ctx context.Context, serverID string) (err error) {
@@ -914,6 +1094,18 @@ func (_d *RoutingStoreWithTracing) DeleteStoragePackage(ctx context.Context, id 
 		}
 	}()
 	return _d.Store.DeleteStoragePackage(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) DeleteVaultEntry(ctx context.Context, id string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteVaultEntry")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteVaultEntry(ctx, id)
 }
 
 func (_d *RoutingStoreWithTracing) DeleteVendorAccount(ctx context.Context, id string) (err error) {
@@ -1792,6 +1984,18 @@ func (_d *RoutingStoreWithTracing) PruneVendorCreditReadings(ctx context.Context
 	return _d.Store.PruneVendorCreditReadings(ctx, before)
 }
 
+func (_d *RoutingStoreWithTracing) PutAgentRunToken(ctx context.Context, t _sourceRouting.AgentRunToken) (err error) {
+	ctx, span := Start(ctx, "routing.Store.PutAgentRunToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PutAgentRunToken(ctx, t)
+}
+
 func (_d *RoutingStoreWithTracing) PutMcpUserCredentials(ctx context.Context, c _sourceRouting.McpUserCredentials) (m1 _sourceRouting.McpUserCredentials, err error) {
 	ctx, span := Start(ctx, "routing.Store.PutMcpUserCredentials")
 	defer span.End()
@@ -2284,6 +2488,18 @@ func (_d *RoutingStoreWithTracing) ResourceGroupsByVendorAccount(ctx context.Con
 	return _d.Store.ResourceGroupsByVendorAccount(ctx, accountID)
 }
 
+func (_d *RoutingStoreWithTracing) RevokeAgentRunToken(ctx context.Context, sessionID string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.RevokeAgentRunToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.RevokeAgentRunToken(ctx, sessionID)
+}
+
 func (_d *RoutingStoreWithTracing) RevokeOAuthFamily(ctx context.Context, familyID string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.RevokeOAuthFamily")
 	defer span.End()
@@ -2548,6 +2764,18 @@ func (_d *RoutingStoreWithTracing) ServicesByDelegate(ctx context.Context, userI
 	return _d.Store.ServicesByDelegate(ctx, userID)
 }
 
+func (_d *RoutingStoreWithTracing) SetAgentTemplateResourceGroups(ctx context.Context, id string, rgIDs []string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetAgentTemplateResourceGroups")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetAgentTemplateResourceGroups(ctx, id, rgIDs)
+}
+
 func (_d *RoutingStoreWithTracing) SetClusterMembers(ctx context.Context, headSpecID string, members []_sourceRouting.ClusterMember, gpus []_sourceRouting.ClusterMemberGPU) (err error) {
 	ctx, span := Start(ctx, "routing.Store.SetClusterMembers")
 	defer span.End()
@@ -2800,6 +3028,18 @@ func (_d *RoutingStoreWithTracing) SetServerOwners(ctx context.Context, serverID
 	return _d.Store.SetServerOwners(ctx, serverID, userIDs)
 }
 
+func (_d *RoutingStoreWithTracing) SetServerUserAgentsAllowed(ctx context.Context, serverID string, allowed bool) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetServerUserAgentsAllowed")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetServerUserAgentsAllowed(ctx, serverID, allowed)
+}
+
 func (_d *RoutingStoreWithTracing) SetServerWorkloadRouter(ctx context.Context, serverID string, port int, sealedToken string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.SetServerWorkloadRouter")
 	defer span.End()
@@ -2906,6 +3146,54 @@ func (_d *RoutingStoreWithTracing) SetStoragePackageState(ctx context.Context, i
 		}
 	}()
 	return _d.Store.SetStoragePackageState(ctx, id, state, errMsg)
+}
+
+func (_d *RoutingStoreWithTracing) SetTokenAgents(ctx context.Context, tokenID string, templateIDs []string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetTokenAgents")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetTokenAgents(ctx, tokenID, templateIDs)
+}
+
+func (_d *RoutingStoreWithTracing) SetTokenVaultEntries(ctx context.Context, tokenID string, entryIDs []string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetTokenVaultEntries")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetTokenVaultEntries(ctx, tokenID, entryIDs)
+}
+
+func (_d *RoutingStoreWithTracing) SetVaultEntryAgents(ctx context.Context, entryID string, templateIDs []string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetVaultEntryAgents")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetVaultEntryAgents(ctx, entryID, templateIDs)
+}
+
+func (_d *RoutingStoreWithTracing) SetVaultEntryResourceGroups(ctx context.Context, entryID string, rgIDs []string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetVaultEntryResourceGroups")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetVaultEntryResourceGroups(ctx, entryID, rgIDs)
 }
 
 func (_d *RoutingStoreWithTracing) SetVendorAccountAdminGroup(ctx context.Context, accountID string, groupID string) (err error) {
@@ -3160,6 +3448,30 @@ func (_d *RoutingStoreWithTracing) TelemetrySamples(ctx context.Context, serverI
 	return _d.Store.TelemetrySamples(ctx, serverID, from, to, limit)
 }
 
+func (_d *RoutingStoreWithTracing) TokenAgents(ctx context.Context, tokenID string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.TokenAgents")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.TokenAgents(ctx, tokenID)
+}
+
+func (_d *RoutingStoreWithTracing) TokenVaultEntries(ctx context.Context, tokenID string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.TokenVaultEntries")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.TokenVaultEntries(ctx, tokenID)
+}
+
 func (_d *RoutingStoreWithTracing) TouchOAuthClient(ctx context.Context, clientID string, at time.Time) (err error) {
 	ctx, span := Start(ctx, "routing.Store.TouchOAuthClient")
 	defer span.End()
@@ -3230,6 +3542,30 @@ func (_d *RoutingStoreWithTracing) UpdateAIServer(ctx context.Context, host _sou
 		}
 	}()
 	return _d.Store.UpdateAIServer(ctx, host)
+}
+
+func (_d *RoutingStoreWithTracing) UpdateAgentSession(ctx context.Context, s _sourceRouting.AgentSession) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateAgentSession")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateAgentSession(ctx, s)
+}
+
+func (_d *RoutingStoreWithTracing) UpdateAgentTemplate(ctx context.Context, t _sourceRouting.AgentTemplate) (a1 _sourceRouting.AgentTemplate, err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateAgentTemplate")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateAgentTemplate(ctx, t)
 }
 
 func (_d *RoutingStoreWithTracing) UpdateApplication(ctx context.Context, app _sourceRouting.Application) (err error) {
@@ -3688,6 +4024,18 @@ func (_d *RoutingStoreWithTracing) UpdateServiceSystemGroup(ctx context.Context,
 	return _d.Store.UpdateServiceSystemGroup(ctx, serviceID, systemGroupID)
 }
 
+func (_d *RoutingStoreWithTracing) UpdateVaultEntry(ctx context.Context, e _sourceRouting.VaultEntry) (v1 _sourceRouting.VaultEntry, err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateVaultEntry")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateVaultEntry(ctx, e)
+}
+
 func (_d *RoutingStoreWithTracing) UpdateVendorAccount(ctx context.Context, acc _sourceRouting.VendorAccount) (err error) {
 	ctx, span := Start(ctx, "routing.Store.UpdateVendorAccount")
 	defer span.End()
@@ -3998,6 +4346,66 @@ func (_d *RoutingStoreWithTracing) UsageAggregateSince(ctx context.Context, prin
 		}
 	}()
 	return _d.Store.UsageAggregateSince(ctx, principalType, principalID, since)
+}
+
+func (_d *RoutingStoreWithTracing) VaultAccessByEntry(ctx context.Context, entryID string, limit int) (va1 []_sourceRouting.VaultAccess, err error) {
+	ctx, span := Start(ctx, "routing.Store.VaultAccessByEntry")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.VaultAccessByEntry(ctx, entryID, limit)
+}
+
+func (_d *RoutingStoreWithTracing) VaultEntriesByOwner(ctx context.Context, ownerUserID *string) (va1 []_sourceRouting.VaultEntry, err error) {
+	ctx, span := Start(ctx, "routing.Store.VaultEntriesByOwner")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.VaultEntriesByOwner(ctx, ownerUserID)
+}
+
+func (_d *RoutingStoreWithTracing) VaultEntryAgents(ctx context.Context, entryID string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.VaultEntryAgents")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.VaultEntryAgents(ctx, entryID)
+}
+
+func (_d *RoutingStoreWithTracing) VaultEntryByID(ctx context.Context, id string) (v1 _sourceRouting.VaultEntry, err error) {
+	ctx, span := Start(ctx, "routing.Store.VaultEntryByID")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.VaultEntryByID(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) VaultEntryIDsInResourceGroups(ctx context.Context, rgIDs []string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.VaultEntryIDsInResourceGroups")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.VaultEntryIDsInResourceGroups(ctx, rgIDs)
 }
 
 func (_d *RoutingStoreWithTracing) VendorAccountAdminGroups(ctx context.Context, accountID string) (sa1 []string, err error) {

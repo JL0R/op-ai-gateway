@@ -1039,6 +1039,9 @@ type SystemSettingsDTO struct {
 	// McpCallRetentionDays the tool-call record retention (default 90).
 	McpEnabled           bool `json:"mcp_enabled"`
 	McpCallRetentionDays int  `json:"mcp_call_retention_days"`
+	// AgentsEnabled is the agents_enabled module switch as stored (default
+	// false); it only takes effect while WorkloadEnabled is on.
+	AgentsEnabled bool `json:"agents_enabled"`
 	// VendorSubscriptionSharingEnabled is the vendor_subscription_sharing_enabled
 	// switch for whether SUBSCRIPTION-type vendor accounts may be shared (the
 	// subscription path is ToS-restricted); default false (opt-in, fail-closed).
@@ -1253,6 +1256,8 @@ type UpdateSystemSettingsRequest struct {
 	// McpEnabled / McpCallRetentionDays: nil = keep the stored value.
 	McpEnabled           *bool `json:"mcp_enabled"`
 	McpCallRetentionDays *int  `json:"mcp_call_retention_days"`
+	// AgentsEnabled: nil = keep the stored value (a plain boolean).
+	AgentsEnabled *bool `json:"agents_enabled"`
 	// VendorSubscriptionSharingEnabled: nil = keep the stored value (a plain boolean).
 	VendorSubscriptionSharingEnabled *bool `json:"vendor_subscription_sharing_enabled"`
 	// AnthropicPromptCachingEnabled: nil = keep the stored value.
@@ -1818,6 +1823,7 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 			dto.StorageEnabled, dto.MirrorEnabled = storageFlags.Storage, storageFlags.Mirror
 			dto.WorkloadEnabled = parseModuleBool(values, workloadEnabledKey)
 			dto.McpEnabled = parseModuleBool(values, mcpEnabledKey)
+			dto.AgentsEnabled = parseModuleBool(values, agentsEnabledKey)
 			dto.McpCallRetentionDays = McpCallRetentionDays(values)
 			dto.WorkloadContainerIdleTimeoutSeconds = WorkloadContainerIdleTimeoutSeconds(values)
 			dto.VendorSubscriptionSharingEnabled = VendorSubscriptionSharingEnabled(values)
@@ -1944,6 +1950,7 @@ func (s *Service) persistSystemSettings(ctx context.Context, writes []settingWri
 	defer s.invalidateStorageModuleFlags()
 	defer s.invalidateWorkloadModule()
 	defer s.invalidateMcpModule()
+	defer s.invalidateAgentsModule()
 	now := s.clock()
 	if batch, ok := s.settings.(atomicSystemSettingsStore); ok {
 		values := make(map[string]string, len(writes))
@@ -2017,6 +2024,9 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 	}
 	if req.McpEnabled != nil {
 		writes = append(writes, settingWrite{mcpEnabledKey, strconv.FormatBool(*req.McpEnabled)})
+	}
+	if req.AgentsEnabled != nil {
+		writes = append(writes, settingWrite{agentsEnabledKey, strconv.FormatBool(*req.AgentsEnabled)})
 	}
 	if v := req.McpCallRetentionDays; v != nil {
 		if *v < MinMcpCallRetentionDays || *v > MaxMcpCallRetentionDays {

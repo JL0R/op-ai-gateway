@@ -89,7 +89,8 @@ type ManagePermFlag =
   | 'can_manage_resources'
   | 'can_manage_vendor_accounts'
   | 'can_manage_storage_servers'
-  | 'can_manage_workload_servers';
+  | 'can_manage_workload_servers'
+  | 'can_create_own_agents';
 
 type ManagePermPatch = Partial<{
   canManageUsers: boolean;
@@ -100,6 +101,7 @@ type ManagePermPatch = Partial<{
   canManageVendorAccounts: boolean;
   canManageStorageServers: boolean;
   canManageWorkloadServers: boolean;
+  canCreateOwnAgents: boolean;
 }>;
 
 function managePermChecked(member: GroupMember, flag: ManagePermFlag): boolean {
@@ -120,6 +122,8 @@ function managePermChecked(member: GroupMember, flag: ManagePermFlag): boolean {
       return member.can_manage_storage_servers;
     case 'can_manage_workload_servers':
       return member.can_manage_workload_servers;
+    case 'can_create_own_agents':
+      return member.can_create_own_agents;
   }
 }
 
@@ -141,6 +145,8 @@ function managePermLabel(flag: ManagePermFlag, t: Translation): string {
       return t.groupsPermStorageServers;
     case 'can_manage_workload_servers':
       return t.groupsPermWorkloadServers;
+    case 'can_create_own_agents':
+      return t.groupsPermOwnAgents;
   }
 }
 
@@ -162,6 +168,8 @@ function managePermPatch(flag: ManagePermFlag, checked: boolean): ManagePermPatc
       return { canManageStorageServers: checked };
     case 'can_manage_workload_servers':
       return { canManageWorkloadServers: checked };
+    case 'can_create_own_agents':
+      return { canCreateOwnAgents: checked };
   }
 }
 
@@ -192,6 +200,7 @@ export function GroupsView({
   vendorAccountSharingEnabled,
   storageEnabled,
   workloadEnabled,
+  agentsEnabled = false,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -236,6 +245,9 @@ export function GroupsView({
   /** The workload module switch: while off the "manage workload servers"
       permission column is hidden; the stored flag is untouched. */
   workloadEnabled: boolean;
+  /** The effective agents switch: while off the "create own agents" permission
+      column is hidden; the stored flag is untouched. */
+  agentsEnabled?: boolean;
 }>) {
   const { showError } = useToast();
   const {
@@ -521,6 +533,7 @@ export function GroupsView({
         canManageStorageServers: patch.canManageStorageServers ?? member.can_manage_storage_servers,
         canManageWorkloadServers:
           patch.canManageWorkloadServers ?? member.can_manage_workload_servers,
+        canCreateOwnAgents: patch.canCreateOwnAgents ?? member.can_create_own_agents,
       });
       await afterGroupChanged(group.id);
     } catch (err) {
@@ -1048,6 +1061,18 @@ export function GroupsView({
                       m.is_manager ? String(m.can_manage_workload_servers) : '',
                     searchable: false,
                     render: (m: GroupMember) => memberPermCell(m, 'can_manage_workload_servers'),
+                  },
+                ]
+              : []),
+            ...(agentsEnabled
+              ? [
+                  {
+                    id: 'perm-own-agents',
+                    label: t.groupsPermOwnAgents,
+                    value: (m: GroupMember) =>
+                      m.is_manager ? String(m.can_create_own_agents) : '',
+                    searchable: false,
+                    render: (m: GroupMember) => memberPermCell(m, 'can_create_own_agents'),
                   },
                 ]
               : []),

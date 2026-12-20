@@ -5077,6 +5077,18 @@ const de = {
   systemWorkloadEnabledLabel: 'Workloads aktivieren',
   systemWorkloadEnabledNote:
     'Workload-Server und die Auswahl ihrer Workload-Arten (nativ, Docker, virtuelle Maschine). Ausschalten pausiert die Funktion; gespeicherte Einstellungen bleiben erhalten.',
+  systemAgentsTitle: 'Agenten',
+  systemAgentsEnabledLabel: 'Agenten aktivieren',
+  systemAgentsEnabledNote:
+    'Agenten-Vorlagen, Sitzungen und der Zugangsdaten-Tresor. Ausschalten beendet laufende Sitzungen; Vorlagen und Einstellungen bleiben erhalten.',
+  systemAgentsNeedsWorkloadHint:
+    'Agenten laufen auf Workload-Servern und brauchen das aktivierte Workload-Modul.',
+  errorAgentsModuleDisabled: 'Agenten sind in den Systemeinstellungen ausgeschaltet.',
+  groupsPermOwnAgents: 'Eigene Agenten anlegen',
+  serverUserAgentsLabel: 'Eigene Agenten der Benutzer erlauben',
+  serverUserAgentsHelp:
+    'Benutzer mit dem Recht „Eigene Agenten anlegen“ dürfen auf diesem Server persönliche Agenten-Vorlagen anlegen. Standardmäßig aus.',
+  serverUserAgentsSaved: 'Einstellung gespeichert.',
   systemMcpTitle: 'MCP-Gateway',
   systemMcpEnabledLabel: 'MCP aktivieren',
   systemMcpEnabledNote:
@@ -11114,6 +11126,18 @@ const en: PortalMessages = {
   systemWorkloadEnabledLabel: 'Enable workloads',
   systemWorkloadEnabledNote:
     'Workload servers and the selection of their workload kinds (native, Docker, virtual machine). Switching off pauses the feature; stored settings are kept.',
+  systemAgentsTitle: 'Agents',
+  systemAgentsEnabledLabel: 'Enable agents',
+  systemAgentsEnabledNote:
+    'Agent templates, sessions and the credential vault. Switching off ends running sessions; templates and settings are kept.',
+  systemAgentsNeedsWorkloadHint:
+    'Agents run on workload servers and need the workload module to be enabled.',
+  errorAgentsModuleDisabled: 'Agents are switched off in the system settings.',
+  groupsPermOwnAgents: 'Create own agents',
+  serverUserAgentsLabel: 'Allow users to run their own agents',
+  serverUserAgentsHelp:
+    'Users holding the "Create own agents" right may create personal agent templates on this server. Off by default.',
+  serverUserAgentsSaved: 'Setting saved.',
   systemMcpTitle: 'MCP gateway',
   systemMcpEnabledLabel: 'Enable MCP',
   systemMcpEnabledNote:

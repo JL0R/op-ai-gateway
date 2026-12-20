@@ -87,6 +87,10 @@ type UserGroupManagerPerm struct {
 	// linked to the group's admin tier (migration 145). Defaults to false,
 	// like CanManageStorageServers.
 	CanManageWorkloadServers bool
+	// CanCreateOwnAgents lets the user create personal agent templates on
+	// workload servers that allow it (migration 158). Defaults to false and
+	// is never implied by another flag or by ownership.
+	CanCreateOwnAgents bool
 }
 
 // Project groups work across people; users + user-groups are assigned to it,

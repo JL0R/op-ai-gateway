@@ -219,6 +219,12 @@ func (_d *APIWithTracing) AgentWorkloadDocument(ctx context.Context, s1 string) 
 	return _d.API.AgentWorkloadDocument(ctx, s1)
 }
 
+func (_d *APIWithTracing) AgentsEnabled(ctx context.Context) (b1 bool) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentsEnabled")
+	defer span.End()
+	return _d.API.AgentsEnabled(ctx)
+}
+
 func (_d *APIWithTracing) AllowedServerIDs(ctx context.Context, t1 auth.Token, sa1 []string) (m1 map[string]bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AllowedServerIDs")
 	defer span.End()
@@ -372,6 +378,18 @@ func (_d *APIWithTracing) BenchmarkOverrideLeases(ctx context.Context) (m1 map[s
 		}
 	}()
 	return _d.API.BenchmarkOverrideLeases(ctx)
+}
+
+func (_d *APIWithTracing) CanCreateOwnAgents(ctx context.Context, s1 string) (b1 bool, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CanCreateOwnAgents")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CanCreateOwnAgents(ctx, s1)
 }
 
 func (_d *APIWithTracing) CanManageMcpServers(ctx context.Context, t1 auth.Token) (b1 bool, err error) {
@@ -3062,6 +3080,18 @@ func (_d *APIWithTracing) RequestVendorUsagePull(s1 string) {
 	return
 }
 
+func (_d *APIWithTracing) RequireAgentsModule(ctx context.Context) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequireAgentsModule")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RequireAgentsModule(ctx)
+}
+
 func (_d *APIWithTracing) RequireMcpModule(ctx context.Context) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequireMcpModule")
 	defer span.End()
@@ -3930,6 +3960,18 @@ func (_d *APIWithTracing) SetServerRoles(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.SetServerRoles(ctx, t1, s1, sa1)
+}
+
+func (_d *APIWithTracing) SetServerUserAgentsAllowed(ctx context.Context, t1 auth.Token, s1 string, b1 bool) (s2 ServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetServerUserAgentsAllowed")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetServerUserAgentsAllowed(ctx, t1, s1, b1)
 }
 
 func (_d *APIWithTracing) SetServerWorkloadRouterPort(ctx context.Context, t1 auth.Token, s1 string, i1 int) (s2 ServerDTO, err error) {

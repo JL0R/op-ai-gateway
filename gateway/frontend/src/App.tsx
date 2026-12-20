@@ -101,6 +101,9 @@ export default function App() {
   // MCP module switch (mcp_enabled): off until the probe answers, a failing probe
   // leaves it off.
   const [mcpEnabled, setMcpEnabled] = useState(false);
+  // Agents module, the EFFECTIVE switch (agents_enabled AND workload_enabled): off
+  // until the probe answers, a failing probe leaves it off.
+  const [agentsEnabled, setAgentsEnabled] = useState(false);
   // A non-admin holder of the workload right on a workload server reaches the MCP
   // servers page for their container servers: the server reports it with the module
   // switch (can_manage_mcp_servers).
@@ -385,6 +388,15 @@ export default function App() {
     if (authState === 'authenticated') refreshWorkloadModule();
   }, [authState, refreshWorkloadModule]);
 
+  // Agents module probe: same pattern as the workload probe; the helper reads a
+  // failure as off.
+  const refreshAgentsModule = useCallback(() => {
+    api.agentsModuleEnabled().then(setAgentsEnabled);
+  }, [api]);
+  useEffect(() => {
+    if (authState === 'authenticated') refreshAgentsModule();
+  }, [authState, refreshAgentsModule]);
+
   // MCP module probe: same pattern as the workload probe (any authenticated user;
   // the helper reads a failure as off).
   const refreshMcpModule = useCallback(() => {
@@ -536,6 +548,7 @@ export default function App() {
     vendorSubscriptionsEnabled,
     vendorAccountSharingEnabled,
     vendorSubscriptionSharingEnabled,
+    agentsEnabled,
     t,
     api,
     locale,
@@ -561,6 +574,7 @@ export default function App() {
       refreshStorageModule();
       refreshWorkloadModule();
       refreshMcpModule();
+      refreshAgentsModule();
     },
     onSelectLocale: selectLocale,
   };

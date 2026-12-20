@@ -111,6 +111,10 @@ export type ViewRenderCtx = ViewGateCtx & {
   // flag and the sharing master flag, off by default. Render-only: the providers page
   // offers the raise to Shared of a subscription account only while it is on.
   vendorSubscriptionSharingEnabled: boolean;
+  // The EFFECTIVE agents switch (agents_enabled AND workload_enabled). Render-only:
+  // the group editor and the workload server editor offer the agent settings only
+  // while it is on.
+  agentsEnabled: boolean;
   t: Translation;
   api: PortalApi;
   locale: Locale;
@@ -325,6 +329,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
         section="workload"
         storageEnabled={ctx.storageEnabled}
         workloadEnabled={ctx.workloadEnabled}
+        agentsEnabled={ctx.agentsEnabled}
         mirrorEnabled={ctx.mirrorEnabled}
       />
     ),
@@ -475,6 +480,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
         vendorAccountSharingEnabled={ctx.vendorAccountSharingEnabled}
         storageEnabled={ctx.storageEnabled}
         workloadEnabled={ctx.workloadEnabled}
+        agentsEnabled={ctx.agentsEnabled}
       />
     ),
   },

@@ -77,7 +77,7 @@ export type PortalServer = {
   // The kind rows of a workload-role server and the effective port of its agent's
   // container router (the default 8790 while none is configured); absent for any
   // other server. router_port is optional so the suite's fixtures compile.
-  workload?: { kinds: WorkloadKind[]; router_port?: number };
+  workload?: { kinds: WorkloadKind[]; router_port?: number; user_agents_allowed?: boolean };
   name: string;
   domain: string;
   // Optional path suffix appended to the server URL (empty = none).

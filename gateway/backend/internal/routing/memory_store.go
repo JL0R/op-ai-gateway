@@ -421,6 +421,7 @@ func (m *MemoryStore) UpdateAIServer(_ context.Context, host AIServer) error {
 	updated.Roles = append([]string(nil), stored.Roles...)
 	updated.GPULegacyVendor, updated.GPUVendorNote = stored.GPULegacyVendor, stored.GPUVendorNote
 	updated.WorkloadRouterPort, updated.WorkloadRouterToken = stored.WorkloadRouterPort, stored.WorkloadRouterToken
+	updated.UserAgentsAllowed = stored.UserAgentsAllowed
 	m.servers[host.ID] = updated
 	return nil
 }

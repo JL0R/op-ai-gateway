@@ -30,7 +30,7 @@ const aiServerParityRows = 4
 // aiServerParityBools is the bit-pattern table, one row per bool column in
 // SELECT-LIST order (netbird_enabled, netbird_connected, netbird_peer_managed,
 // netbird_allow_ping, netbird_ping_exclude, managed_runtime_only, lan_bind_only,
-// rpc_member_enabled, gpu_vendor_note) and one
+// rpc_member_enabled, gpu_vendor_note, user_agents_allowed) and one
 // column per seeded server.
 //
 // Two properties are load-bearing and both are asserted by
@@ -38,12 +38,12 @@ const aiServerParityRows = 4
 // table cannot silently degrade:
 //
 //   - every PAIR of rows differs in at least one column, so a swap of any two
-//     of the nine bool columns changes an observable value in at least one
+//     of the ten bool columns changes an observable value in at least one
 //     seeded server;
 //   - every row is true in at least one column, so a column dropped from a
 //     reader's select list (coming back as the false zero value) still shows
 //     up as a mismatch somewhere.
-var aiServerParityBools = [9][aiServerParityRows]bool{
+var aiServerParityBools = [10][aiServerParityRows]bool{
 	{true, true, false, false},  // netbird_enabled
 	{true, false, true, false},  // netbird_connected
 	{true, false, false, false}, // netbird_peer_managed
@@ -53,6 +53,7 @@ var aiServerParityBools = [9][aiServerParityRows]bool{
 	{false, false, false, true}, // lan_bind_only
 	{true, true, true, true},    // rpc_member_enabled
 	{false, true, false, true},  // gpu_vendor_note
+	{true, false, false, true},  // user_agents_allowed
 }
 
 // aiServerParityOverrides is the same table for the three 3-state override
@@ -87,7 +88,7 @@ var aiServerParityLegacyVendors = [aiServerParityRows]string{
 var aiServerParityBoolNames = []string{
 	"netbird_enabled", "netbird_connected", "netbird_peer_managed",
 	"netbird_allow_ping", "netbird_ping_exclude", "managed_runtime_only",
-	"lan_bind_only", "rpc_member_enabled", "gpu_vendor_note",
+	"lan_bind_only", "rpc_member_enabled", "gpu_vendor_note", "user_agents_allowed",
 }
 
 // TestConformanceAIServerReadersAgreeOnEveryColumn closes a PRE-EXISTING
@@ -121,7 +122,7 @@ var aiServerParityBoolNames = []string{
 //
 // So: the fields that CAN hold a distinct value per row (strings, ints,
 // floats, times) do, and each is varied per row as well, so a reader that
-// returns the wrong ROW is caught too. The nine bools and three override
+// returns the wrong ROW is caught too. The ten bools and three override
 // strings carry the bit-pattern tables above, sized so that every pair of
 // same-typed columns differs in at least one of the seeded servers.
 // Together that makes a swapped pair in any one reader's list observable
@@ -177,7 +178,8 @@ func TestConformanceAIServerReadersAgreeOnEveryColumn(t *testing.T) {
 				LANBindOnly: aiServerParityBools[6][i], RPCMemberEnabled: aiServerParityBools[7][i],
 				RPCAllowedHeadGroups: `["ugrp_head_` + idx + `"]`,
 				GPULegacyVendor:      aiServerParityLegacyVendors[i], GPUVendorNote: aiServerParityBools[8][i],
-				LANSource: aiServerParityLANSources[i], LANInterfaceID: "lan-if-" + idx,
+				UserAgentsAllowed: aiServerParityBools[9][i],
+				LANSource:         aiServerParityLANSources[i], LANInterfaceID: "lan-if-" + idx,
 				LANInterfaces:      `[{"id":"lan-if-` + idx + `","name":"eth` + idx + `","ipv4":["192.0.2.` + strconv.Itoa(30+i) + `"]}]`,
 				Roles:              []string{routing.ServerRoleAI, routing.ServerRoleStorage},
 				WorkloadRouterPort: 8790 + i, WorkloadRouterToken: "enc:router-token-" + idx,
@@ -346,9 +348,6 @@ func TestAIServersSchemaColumnsAllCovered(t *testing.T) {
 				"netbird_ip", "netbird_peer_id", "netbird_policy_override", "netbird_setup_key_id", "price_per_kwh",
 				"price_unit", "provider", "pue", "roles", "rpc_allowed_head_groups", "runtime_max_processes", "server_path_suffix",
 				"status", "system_group_id", "updated_at", "workload_router_port", "workload_router_token",
-			},
-			ignored: map[string]string{
-				"user_agents_allowed": "migration 156 adds the column ahead of its reader: the server setting is wired into routing.AIServer by the agent-workloads server-settings task, which moves it to bools",
 			},
 		})
 	})

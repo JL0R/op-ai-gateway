@@ -6,9 +6,11 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/storeerr"
 	"regexp"
 	"slices"
 	"sync"
@@ -368,6 +370,9 @@ type ServerWorkloadDTO struct {
 	// RouterPort is the port of the agent's container router (the default
 	// while none is configured).
 	RouterPort int `json:"router_port"`
+	// UserAgentsAllowed lets users with the own-agents right create personal
+	// agent templates on this server (default false).
+	UserAgentsAllowed bool `json:"user_agents_allowed"`
 }
 
 // serverWorkloadDTO builds the workload block; nil for a server without the
@@ -384,6 +389,8 @@ func (s *Service) serverWorkloadDTO(ctx context.Context, server routing.AIServer
 	return &ServerWorkloadDTO{
 		Kinds:      workloadKindStates(enabled, s.workloadCapsOf(server.ID), online, featuresKnown, hasFeature),
 		RouterPort: server.EffectiveWorkloadRouterPort(),
+
+		UserAgentsAllowed: server.UserAgentsAllowed,
 	}, nil
 }
 
@@ -437,5 +444,27 @@ func (s *Service) SetWorkloadKinds(ctx context.Context, principal auth.Token, id
 	// router port is open in the access policy only then.
 	s.workloadDocumentChanged(server.ID)
 	s.reconcilePolicyAsync(server.ID)
+	return s.serverDTO(ctx, principal, server)
+}
+
+// SetServerUserAgentsAllowed switches the server's user_agents_allowed opt-in
+// (personal agent templates) with the workload right on the server. The module
+// guard answers first; an unknown, role-less or unmanaged server is
+// ErrServerNotFound.
+func (s *Service) SetServerUserAgentsAllowed(ctx context.Context, principal auth.Token, id string, allowed bool) (ServerDTO, error) {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return ServerDTO{}, err
+	}
+	server, err := s.authorizeWorkloadServer(ctx, principal, id)
+	if err != nil {
+		return ServerDTO{}, err
+	}
+	if err := s.routes.SetServerUserAgentsAllowed(ctx, server.ID, allowed); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return ServerDTO{}, ErrServerNotFound
+		}
+		return ServerDTO{}, err
+	}
+	server.UserAgentsAllowed = allowed
 	return s.serverDTO(ctx, principal, server)
 }

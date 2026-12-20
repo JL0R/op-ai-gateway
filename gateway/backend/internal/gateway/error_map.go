@@ -68,6 +68,7 @@ type errRow struct {
 var sharedErrorMap = []errRow{
 	{err: portal.ErrStorageModuleDisabled, status: http.StatusConflict, code: codeStorageModuleDisabled, msg: msgStorageModuleDisabled},
 	{err: portal.ErrWorkloadModuleDisabled, status: http.StatusConflict, code: codeWorkloadModuleDisabled, msg: msgWorkloadModuleDisabled},
+	{err: portal.ErrAgentsModuleDisabled, status: http.StatusConflict, code: codeAgentsModuleDisabled, msg: msgAgentsModuleDisabled},
 	{err: portal.ErrMcpModuleDisabled, status: http.StatusConflict, code: codeMcpModuleDisabled, msg: msgMcpModuleDisabled},
 	{err: portal.ErrMcpServerNotFound, status: http.StatusNotFound, code: "mcp.server_not_found", msg: "MCP server not found"},
 	{err: portal.ErrMcpSlugInvalid, status: http.StatusBadRequest, code: "mcp.slug_invalid", msg: "the slug must be 2 to 32 lowercase letters, digits or hyphens"},

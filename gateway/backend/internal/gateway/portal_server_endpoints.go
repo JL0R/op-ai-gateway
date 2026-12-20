@@ -157,6 +157,37 @@ func (s *Server) handlePortalServerWorkloadRouter(w http.ResponseWriter, r *http
 	writeJSON(w, http.StatusOK, dto)
 }
 
+// handlePortalServerUserAgents backs PUT /api/portal/servers/{id}/user-agents
+// with {"allowed":bool}: it switches the server's user_agents_allowed opt-in
+// (personal agent templates) with the workload right on the server
+// (Portal.SetServerUserAgentsAllowed). A caller without that right gets the
+// 404 of an unknown server.
+func (s *Server) handlePortalServerUserAgents(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !s.requireWorkloadModule(w, r) {
+		return
+	}
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Allowed bool `json:"allowed"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+		return
+	}
+	dto, err := s.Portal.SetServerUserAgentsAllowed(r.Context(), token, serverID, req.Allowed)
+	if err != nil {
+		writePortalServerError(w, err, codeServerUpdateFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
 // handlePortalServerWorkloadRouterRotate backs POST
 // /api/portal/servers/{id}/workload-router/rotate: it replaces the router's
 // bearer token (Portal.RotateServerWorkloadRouterToken).
@@ -216,6 +247,10 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 	}
 	if len(parts) == 2 && parts[1] == "workload-kinds" && parts[0] != "" {
 		s.handlePortalServerWorkloadKinds(w, r, token, parts[0])
+		return
+	}
+	if len(parts) == 2 && parts[1] == "user-agents" && parts[0] != "" {
+		s.handlePortalServerUserAgents(w, r, token, parts[0])
 		return
 	}
 	if len(parts) == 2 && parts[1] == "workload-router" && parts[0] != "" {

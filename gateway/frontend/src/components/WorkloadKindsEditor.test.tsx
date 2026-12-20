@@ -14,12 +14,16 @@ afterEach(cleanup);
 describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
   const t = messages[locale];
 
-  function serverWith(kinds: WorkloadKind[], routerPort?: number): PortalServer {
+  function serverWith(
+    kinds: WorkloadKind[],
+    routerPort?: number,
+    userAgentsAllowed = false,
+  ): PortalServer {
     return {
       id: 'srv1',
       name: 'S',
       roles: ['workload'],
-      workload: { kinds, router_port: routerPort },
+      workload: { kinds, router_port: routerPort, user_agents_allowed: userAgentsAllowed },
     } as PortalServer;
   }
 
@@ -32,22 +36,31 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
 
   function renderEditor(
     kinds: WorkloadKind[],
-    opts: { routerPort?: number; router?: ReturnType<typeof routerApi> } = {},
+    opts: {
+      routerPort?: number;
+      router?: ReturnType<typeof routerApi>;
+      agentsEnabled?: boolean;
+      userAgentsAllowed?: boolean;
+    } = {},
   ) {
     const setWorkloadKinds = vi.fn(async (_id: string, _k: unknown) => serverWith(kinds));
+    const setServerUserAgentsAllowed = vi.fn(async (_id: string, allowed: boolean) =>
+      serverWith(kinds, opts.routerPort, allowed),
+    );
     const router = opts.router ?? routerApi();
     const onSaved = vi.fn();
     render(
       <ToastProvider>
         <WorkloadKindsEditor
           t={t}
-          api={{ setWorkloadKinds, ...router }}
-          server={serverWith(kinds, opts.routerPort)}
+          api={{ setWorkloadKinds, setServerUserAgentsAllowed, ...router }}
+          server={serverWith(kinds, opts.routerPort, opts.userAgentsAllowed ?? false)}
+          agentsEnabled={opts.agentsEnabled}
           onSaved={onSaved}
         />
       </ToastProvider>,
     );
-    return { setWorkloadKinds, onSaved, ...router };
+    return { setWorkloadKinds, setServerUserAgentsAllowed, onSaved, ...router };
   }
 
   const baseKinds: WorkloadKind[] = [
@@ -64,6 +77,37 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
       expect(setWorkloadKinds).toHaveBeenCalledWith('srv1', [{ kind: 'vm', hypervisor: 'qemu' }]),
     );
     await waitFor(() => expect(onSaved).toHaveBeenCalled());
+  });
+
+  it('shows no user-agents switch while the agents module is off', () => {
+    renderEditor(baseKinds, { agentsEnabled: false });
+    expect(
+      screen.queryByRole('checkbox', { name: t.serverUserAgentsLabel }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('switches the user-agents opt-in with its own call and reports the updated server', async () => {
+    const { setServerUserAgentsAllowed, setWorkloadKinds, onSaved } = renderEditor(baseKinds, {
+      agentsEnabled: true,
+    });
+    const box = screen.getByRole('checkbox', { name: t.serverUserAgentsLabel });
+    expect(box).not.toBeChecked();
+    expect(screen.getByText(t.serverUserAgentsHelp)).toBeInTheDocument();
+    fireEvent.click(box);
+    await waitFor(() => expect(setServerUserAgentsAllowed).toHaveBeenCalledWith('srv1', true));
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    expect(setWorkloadKinds).not.toHaveBeenCalled();
+  });
+
+  it('shows the stored opt-in as checked and turns it off', async () => {
+    const { setServerUserAgentsAllowed } = renderEditor(baseKinds, {
+      agentsEnabled: true,
+      userAgentsAllowed: true,
+    });
+    const box = screen.getByRole('checkbox', { name: t.serverUserAgentsLabel });
+    expect(box).toBeChecked();
+    fireEvent.click(box);
+    await waitFor(() => expect(setServerUserAgentsAllowed).toHaveBeenCalledWith('srv1', false));
   });
 
   it('offers QEMU as the only hypervisor', () => {
@@ -241,7 +285,7 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
       <ToastProvider>
         <WorkloadKindsEditor
           t={t}
-          api={{ setWorkloadKinds: vi.fn(), ...routerApi() }}
+          api={{ setWorkloadKinds: vi.fn(), setServerUserAgentsAllowed: vi.fn(), ...routerApi() }}
           server={serverWith(kinds)}
           onSaved={vi.fn()}
         />

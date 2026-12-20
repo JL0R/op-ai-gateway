@@ -293,6 +293,11 @@ type AIServer struct {
 	// UpdateAIServer. Routing never reads them.
 	WorkloadRouterPort  int
 	WorkloadRouterToken string
+	// UserAgentsAllowed (migration 156) lets users with the own-agents right
+	// create personal agent templates on this server. Default false. Written
+	// by CreateAIServer and afterwards only by SetServerUserAgentsAllowed,
+	// never by UpdateAIServer. Routing never reads it.
+	UserAgentsAllowed bool
 	// RPCMemberEnabled offers the server as an automatic llama.cpp RPC
 	// cluster member (migration 103).
 	RPCMemberEnabled bool

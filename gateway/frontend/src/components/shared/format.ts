@@ -62,6 +62,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'storage.module_disabled': 'errorStorageModuleDisabled',
   'storage.module_in_use': 'errorStorageModuleInUse',
   'workload.module_disabled': 'errorWorkloadModuleDisabled',
+  'agents.module_disabled': 'errorAgentsModuleDisabled',
   'workload.kind_unknown': 'errorWorkloadKindUnknown',
   'workload.hypervisor_unknown': 'errorWorkloadHypervisorUnknown',
   'workload.hypervisor_required': 'errorWorkloadHypervisorRequired',

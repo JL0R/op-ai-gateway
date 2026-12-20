@@ -37,6 +37,7 @@ import { storageModuleApi } from './api/storageModule';
 import { workloadModuleApi } from './api/workloadModule';
 import { workloadContainersApi } from './api/workloadContainers';
 import { mcpModuleApi } from './api/mcpModule';
+import { agentsModuleApi } from './api/agentsModule';
 import { mcpServersApi } from './api/mcpServers';
 import { oauthApi } from './api/oauth';
 
@@ -70,6 +71,7 @@ export * from './api/workloadContainers';
 export * from './api/mcpServers';
 export * from './api/oauth';
 export { mcpModuleEnabled, mcpModuleState } from './api/mcpModule';
+export { agentsModuleEnabled } from './api/agentsModule';
 
 export function createPortalApi(fetcher: Fetcher = fetch) {
   return {
@@ -98,6 +100,7 @@ export function createPortalApi(fetcher: Fetcher = fetch) {
     ...workloadModuleApi(fetcher),
     ...workloadContainersApi(fetcher),
     ...mcpModuleApi(fetcher),
+    ...agentsModuleApi(fetcher),
     ...mcpServersApi(fetcher),
     ...oauthApi(fetcher),
   };

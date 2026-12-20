@@ -191,6 +191,7 @@ var migrations = []migration{
 	{version: 155, name: "vault", up: migration155Up},
 	{version: 156, name: "agent_token_and_server_settings", up: migration156Up},
 	{version: 157, name: "agent_usage_attribution", up: migration157Up},
+	{version: 158, name: "user_group_managers_can_create_own_agents", up: migration158Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6909,4 +6910,12 @@ func migration157Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration158Up adds the user right behind personal agent templates.
+// user_group_managers.can_create_own_agents is granted through a group like
+// can_manage_workload_servers and defaults to 0 (a new right is granted
+// explicitly, to admins as well). Re-runnable.
+func migration158Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "user_group_managers", "can_create_own_agents integer not null default 0")
 }

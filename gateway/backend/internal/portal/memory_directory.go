@@ -860,6 +860,7 @@ type userGroupManagerEntry struct {
 	canManageVendorAccounts  bool
 	canManageStorageServers  bool // defaults to false (migration 126)
 	canManageWorkloadServers bool // defaults to false (migration 145)
+	canCreateOwnAgents       bool // defaults to false (migration 158)
 	createdAt                time.Time
 }
 
@@ -932,6 +933,7 @@ func (m *MemoryDirectory) UserGroupManagerPerms(ctx context.Context, groupID str
 				CanManageVendorAccounts:  e.canManageVendorAccounts,
 				CanManageStorageServers:  e.canManageStorageServers,
 				CanManageWorkloadServers: e.canManageWorkloadServers,
+				CanCreateOwnAgents:       e.canCreateOwnAgents,
 			},
 			createdAt: e.createdAt,
 		})
@@ -973,6 +975,7 @@ func (m *MemoryDirectory) SetUserGroupManagerPermissions(ctx context.Context, gr
 	e.canManageVendorAccounts = perm.CanManageVendorAccounts
 	e.canManageStorageServers = perm.CanManageStorageServers
 	e.canManageWorkloadServers = perm.CanManageWorkloadServers
+	e.canCreateOwnAgents = perm.CanCreateOwnAgents
 	group[perm.UserID] = e
 	return nil
 }

@@ -122,6 +122,10 @@ type WorkloadContainerStore interface {
 	// token on the server row (the only writer of both). An unknown server is
 	// ErrNotFound.
 	SetServerWorkloadRouter(ctx context.Context, serverID string, port int, sealedToken string) error
+	// SetServerUserAgentsAllowed writes the server's user_agents_allowed
+	// opt-in (the only writer besides CreateAIServer). An unknown server is
+	// ErrNotFound.
+	SetServerUserAgentsAllowed(ctx context.Context, serverID string, allowed bool) error
 }
 
 // DefaultWorkloadRouterPort is the port of the agent's container router when

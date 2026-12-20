@@ -456,6 +456,7 @@ function baseServerListApi(): ServerListApi {
     listWorkloadServers: vi.fn(async () => ({ data: [] })),
     setWorkloadKinds: vi.fn(),
     setServerWorkloadRouterPort: vi.fn(),
+    setServerUserAgentsAllowed: vi.fn(),
     rotateServerWorkloadRouterToken: vi.fn(),
     setServerRoles: vi.fn(),
     setServerAdminGroups: vi.fn(async () => makeServer('srv_1', 'healthy')),

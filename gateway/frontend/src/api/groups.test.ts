@@ -15,7 +15,7 @@ function jsonResponse(body: unknown, status = 200) {
 // the snake_case keys must match the gateway's groupManagerRequest JSON tags
 // exactly, including the sixth flag can_manage_vendor_accounts.
 describe('groupsApi manager permission bodies', () => {
-  it('promoteManager POSTs all eight flags, defaulting every one but the storage and workload servers to true', async () => {
+  it('promoteManager POSTs all nine flags, defaulting every one but the storage and workload servers to true', async () => {
     const fetcher = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
     const api = createPortalApi(fetcher);
 
@@ -35,6 +35,7 @@ describe('groupsApi manager permission bodies', () => {
       // A new write right is granted explicitly: off unless asked for.
       can_manage_storage_servers: false,
       can_manage_workload_servers: false,
+      can_create_own_agents: false,
     });
   });
 
@@ -51,6 +52,7 @@ describe('groupsApi manager permission bodies', () => {
       canManageVendorAccounts: false,
       canManageStorageServers: true,
       canManageWorkloadServers: true,
+      canCreateOwnAgents: true,
     });
 
     expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({
@@ -63,10 +65,11 @@ describe('groupsApi manager permission bodies', () => {
       can_manage_vendor_accounts: false,
       can_manage_storage_servers: true,
       can_manage_workload_servers: true,
+      can_create_own_agents: true,
     });
   });
 
-  it('setManagerPermissions PATCHes all eight flags, mapping canManageVendorAccounts to can_manage_vendor_accounts', async () => {
+  it('setManagerPermissions PATCHes all nine flags, mapping canManageVendorAccounts to can_manage_vendor_accounts', async () => {
     const fetcher = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
     const api = createPortalApi(fetcher);
 
@@ -79,6 +82,7 @@ describe('groupsApi manager permission bodies', () => {
       canManageVendorAccounts: true,
       canManageStorageServers: true,
       canManageWorkloadServers: true,
+      canCreateOwnAgents: true,
     });
 
     const [url, init] = fetcher.mock.calls[0];
@@ -93,6 +97,7 @@ describe('groupsApi manager permission bodies', () => {
       can_manage_vendor_accounts: true,
       can_manage_storage_servers: true,
       can_manage_workload_servers: true,
+      can_create_own_agents: true,
     });
   });
 });

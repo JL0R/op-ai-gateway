@@ -101,6 +101,7 @@ export function SystemSettings({
   const [pendingStorageEnabled, setPendingStorageEnabled] = useState<boolean | null>(null);
   const [pendingWorkloadEnabled, setPendingWorkloadEnabled] = useState<boolean | null>(null);
   const [pendingMcpEnabled, setPendingMcpEnabled] = useState<boolean | null>(null);
+  const [pendingAgentsEnabled, setPendingAgentsEnabled] = useState<boolean | null>(null);
   // MCP tool-call retention (days). Null = untouched.
   const [pendingMcpRetention, setPendingMcpRetention] = useState<string | null>(null);
   // The container path's idle timeout (seconds). Null = untouched.
@@ -218,6 +219,8 @@ export function SystemSettings({
     workloadIdleTimeoutNum >= 60 &&
     workloadIdleTimeoutNum <= 86400;
   const mcpEnabled = pendingMcpEnabled ?? settings?.mcp_enabled ?? false;
+  // The RAW stored flag: kept and saved while workload is off, where it has no effect.
+  const agentsEnabled = pendingAgentsEnabled ?? settings?.agents_enabled ?? false;
   const mcpRetentionValue = pendingMcpRetention ?? String(settings?.mcp_call_retention_days ?? 90);
   const mcpRetentionNum = Number(mcpRetentionValue);
   const mcpRetentionValid =
@@ -331,6 +334,7 @@ export function SystemSettings({
         mirror_enabled: mirrorEnabled,
         workload_enabled: workloadEnabled,
         mcp_enabled: mcpEnabled,
+        agents_enabled: agentsEnabled,
         // Only when edited, like the idle timeout: the loaded value is the effective one.
         ...(pendingMcpRetention !== null ? { mcp_call_retention_days: mcpRetentionNum } : {}),
         // Only when edited, like the version strings below: re-sending the loaded
@@ -386,6 +390,7 @@ export function SystemSettings({
       setPendingWorkloadEnabled(null);
       setPendingWorkloadIdleTimeout(null);
       setPendingMcpEnabled(null);
+      setPendingAgentsEnabled(null);
       setPendingMcpRetention(null);
       setPendingVendorRoutingMode(null);
       setPendingAnthropicPromptCaching(null);
@@ -678,6 +683,25 @@ export function SystemSettings({
             inputProps={{ min: 60, max: 86400, step: 1 }}
             sx={{ mt: 2 }}
           />
+        </Panel>
+
+        {/* Agents MODULE: the switch; effective only while workloads are on. */}
+        <Panel titleId="system-agents-heading" title={t.systemAgentsTitle}>
+          <Box>
+            <FormControlLabel
+              control={
+                <Checkbox
+                  checked={agentsEnabled}
+                  disabled={!workloadEnabled}
+                  onChange={(e) => setPendingAgentsEnabled(e.target.checked)}
+                />
+              }
+              label={t.systemAgentsEnabledLabel}
+            />
+            <FormHelperText sx={{ ml: 0, mt: 0.25 }}>
+              {workloadEnabled ? t.systemAgentsEnabledNote : t.systemAgentsNeedsWorkloadHint}
+            </FormHelperText>
+          </Box>
         </Panel>
 
         {/* MCP gateway MODULE: the switch and the tool-call record retention. */}

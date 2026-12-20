@@ -228,6 +228,12 @@ var (
 	// service_workload_module.go.
 	ErrWorkloadModuleDisabled = errors.New("workload.module_disabled")
 
+	// ErrAgentsModuleDisabled is the 409 guard for the agent portal routes while
+	// the agents module is not effectively on (system setting agents_enabled,
+	// off by default, and only effective with the workload module). See
+	// service_agents_module.go.
+	ErrAgentsModuleDisabled = errors.New("agents.module_disabled")
+
 	// MCP gateway (service_mcp_*.go). ErrMcpModuleDisabled is the 409 guard while
 	// the system setting mcp_enabled (off by default) is off; ErrMcpServerNotFound
 	// is the 404 for an unknown server id; the slug and kind sentinels are the
@@ -1196,6 +1202,9 @@ type Service struct {
 	// mcpModule is the 5 s, invalidatable cache of the MCP module switch (see
 	// service_mcp_module.go). Zero value ready.
 	mcpModule ttlcache.Cache[mcpModuleResult]
+	// agentsModule is the 5 s, invalidatable cache of the effective agents
+	// switch (see service_agents_module.go). Zero value ready.
+	agentsModule ttlcache.Cache[agentsModuleResult]
 	// mcpChanged is the hook run after a change that alters which servers a
 	// session may use (service_mcp_servers.go); mcpProviderBlockedAt reports when
 	// the DuckDuckGo provider was last blocked. Both are set after construction.
