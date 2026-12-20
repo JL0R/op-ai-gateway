@@ -43,8 +43,12 @@ type McpServerDTO struct {
 	// ContainerID is the workload definition a container server runs in.
 	ContainerID       string     `json:"container_id,omitempty"`
 	ProviderBlockedAt *time.Time `json:"provider_blocked_at,omitempty"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
+	// Warnings are set on the create and update answers of a builtin_images
+	// server only: model ids that are unknown or cannot serve it. They never
+	// block the save.
+	Warnings  []McpServerWarning `json:"warnings,omitempty"`
+	CreatedAt time.Time          `json:"created_at"`
+	UpdatedAt time.Time          `json:"updated_at"`
 }
 
 // McpServerRequest is the create/update body. On update a nil pointer keeps the
@@ -318,7 +322,11 @@ func (s *Service) CreateMcpServer(ctx context.Context, principal auth.Token, req
 	if isContainer {
 		s.workloadDocumentChanged(container.ServerID)
 	}
-	return s.mcpServerDTO(ctx, created)
+	dto, err := s.mcpServerDTO(ctx, created)
+	if err != nil {
+		return dto, err
+	}
+	return s.withImageWarnings(ctx, principal, created, dto), nil
 }
 
 // authorizeMcpCreate checks the caller and the kind of a create: a container
@@ -433,7 +441,11 @@ func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id 
 		// transport, per_user and max_instances are part of the workload document.
 		s.containerDocumentChanged(ctx, updated.ContainerID)
 	}
-	return s.mcpServerDTO(ctx, updated)
+	dto, err := s.mcpServerDTO(ctx, updated)
+	if err != nil {
+		return dto, err
+	}
+	return s.withImageWarnings(ctx, principal, updated, dto), nil
 }
 
 // checkMcpImmutable refuses a PATCH that changes the container, the slug or

@@ -6063,7 +6063,7 @@ paths:
         mcp.kind_invalid, mcp.name_invalid (name over 120 bytes),
         mcp.description_invalid (over 2000 bytes), mcp.domain_invalid,
         mcp.settings_invalid, mcp.secret_key_required (a secret on a
-        disk-backed store without an encryption key); 409 mcp.slug_taken. Answers 201 with the DTO.
+        disk-backed store without an encryption key); 409 mcp.slug_taken. Answers 201 with the DTO. The DTO of a builtin_images server carries warnings [{code, model}] (omitted when empty; create and update answers only, never GET or the list): mcp.image_model_unknown, mcp.image_model_not_image, mcp.default_model_no_edit. They never block the save.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -6096,7 +6096,7 @@ paths:
         change (400 mcp.slug_immutable, mcp.kind_invalid,
         mcp.container_immutable). A container server is written with the
         workload right on its definition's server. Enabling or disabling takes
-        effect on the next request.
+        effect on the next request. The DTO of a builtin_images server carries warnings [{code, model}] (omitted when empty; create and update answers only, never GET or the list): mcp.image_model_unknown, mcp.image_model_not_image, mcp.default_model_no_edit. They never block the save.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
