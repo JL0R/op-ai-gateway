@@ -50,7 +50,7 @@
 
 **Prefixes, defaults and modes**
 - ID prefixes: templates `agt_`, sessions `ags_`, vault entries `vlt_` (each + 32 lowercase hex). Run token `opagt_` + 43 base64url chars.
-- Template defaults: `max_sessions` 10 (1–200), `idle_timeout_seconds` 1800, `max_session_seconds` 86400, `approval` `agent`, `initial_mode` `agent`, `repo_user_editable` true, `bind_run_token_address` true, `task_permission_wait_seconds` 600.
+- Template defaults: `max_sessions` 10 (1–200), `idle_timeout_seconds` 1800, `max_session_seconds` 86400, `approval` `agent`, `initial_mode` `agent`, `repo_user_editable` true, `bind_run_token_address` true, `task_permission_wait_seconds` 600, `approval_wait_seconds` 3300 (60–3500).
 - Module switch `agents_enabled` (default false, effective only with `workload_enabled`). User right `can_create_own_agents` (default false). Server setting `user_agents_allowed` (default false).
 - Token setting `agent_access` ∈ `none` (default) | `all` | `selected`.
 
@@ -585,7 +585,9 @@
     - canceled or session ended → `canceled`;
     - template `auto_reject` → `denied_by_user` at once.
   - Calls without a run token are unchanged.
-  - The instance env gains `CODEX_CONFIG={"mcp_servers":{"gateway":{"tool_timeout_sec":3600}}}`. The implementer verifies the exact codex-acp/Codex key against the pinned version and records it in the agent-workloads doc.
+  - The instance env gains `CODEX_CONFIG={"mcp_servers":{"gateway":{"tool_timeout_sec":3600}}}` (Codex's default is 60 s). The implementer verifies against the pinned codex-acp version that the key applies to a server passed in ACP `session/new`, uses the equivalent if not, and records the result in the agent-workloads doc.
+  - The wait is capped by the template's `approval_wait_seconds` (default 3300, valid 60–3500; add the field, column and validation `agents.timeout_invalid` to Tasks 1 and 6 if they are already done, otherwise in this task). On expiry the call ends with the MCP tool error `approval_timeout`, and the hub withdraws the request in every frontend with `agent_permission_resolved`. The `/mcp` response has no write deadline while it waits.
+  - If the agent drops the HTTP request while it waits (request context done), the hub withdraws the request the same way.
 
 - [ ] **Step 1: Write failing tests**
   - `TestRunTokenToolCallWaitsForApproval`: a call blocks until `AnswerPermission(allow_once)` → the tool runs; `reject_once` → `denied_by_user`.
@@ -593,6 +595,8 @@
   - `TestAutoApprovalServerUnaffected`.
   - `TestNonRunTokenUnaffected`.
   - `TestSessionEndCancelsPendingApproval` → `canceled`.
+  - `TestApprovalWaitTimesOut` (fake clock): no answer within `approval_wait_seconds` → tool error `approval_timeout`; both frontends get `agent_permission_resolved`.
+  - `TestClientDisconnectWithdrawsApproval`: the request context is cancelled → the card is withdrawn and no tool runs.
 - [ ] **Step 2: Run** `go test ./internal/gateway/ ./internal/acphub/ -run 'RunTokenToolCall|AllowAlways|AutoApprovalServer|NonRunToken|SessionEndCancels'`. Expected: FAIL.
 - [ ] **Step 3: Implement**.
 - [ ] **Step 4: Run** the same command. Expected: PASS.

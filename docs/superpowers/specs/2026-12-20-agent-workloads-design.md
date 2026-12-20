@@ -175,6 +175,7 @@ An agent template is a container definition with `workload_type` **`agent`** plu
 | `max_session_seconds` | hard cap per session, default 86400 |
 | `approval` | `agent` (default: pass the agent's permission requests and the gateway's MCP approvals to the user) or `auto_reject` (both refused without asking) |
 | `bind_run_token_address` | bool, default true (§5.2) |
+| `approval_wait_seconds` | how long a gateway MCP approval waits before `approval_timeout`, 60–3500, default 3300 (§5.1) |
 | `initial_mode` | passed as `INITIAL_AGENT_MODE` for codex-acp, default `agent` |
 | `default_model` | optional gateway model name passed as session config option `model` |
 
@@ -362,10 +363,19 @@ The portal chat enforces a server's `approval: required` in its own tool loop; a
   session → `canceled`. Template `approval: auto_reject` → `denied_by_user` without asking. Task
   runs with no frontend attached → `denied_by_user` after `task_permission_wait_seconds`.
 - Servers with `approval: auto` and calls outside agent sessions are unchanged.
-- The agent's MCP client must not time out while a person decides: the hub sets the tool timeout
-  of the `gateway` MCP server high (for Codex through `CODEX_CONFIG`, for example
-  `mcp_servers.gateway.tool_timeout_sec`; the builder verifies the exact key). If the agent still
-  times out, the gateway drops the pending request and the card disappears.
+- **Timeouts.** A waiting approval holds the agent's MCP `tools/call` open, and Codex gives up on
+  a tool after `tool_timeout_sec` (default **60 s**). So:
+  - the hub raises the tool timeout of the `gateway` MCP server to **3600 s** (for Codex through
+    `CODEX_CONFIG`, `mcp_servers.gateway.tool_timeout_sec`; the builder verifies that the key also
+    applies to a server passed in ACP `session/new`, and otherwise finds the equivalent);
+  - the gateway answers **before** the agent would give up: after the template's
+    `approval_wait_seconds` (default **3300**, must stay below the tool timeout) the call ends with
+    the MCP tool error `approval_timeout` ("no decision in time; ask again"), and the card is
+    withdrawn in every frontend (resolved notice). The agent sees a clear tool error instead of a
+    client timeout and can try again;
+  - the `/mcp` response is held open by the gateway with no write deadline while it waits (nginx
+    already allows long `/mcp` reads); if the agent still drops the request, the gateway withdraws
+    the card the same way.
 
 ### 5.2 Address binding
 
