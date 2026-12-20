@@ -12,6 +12,11 @@ import { messages } from '../../i18n';
 import type { McpServerRef, ModelOption } from '../../api';
 import { PortalApiError } from '../../api/transport';
 import { formatPortalError } from '../shared/format';
+import { downloadBinary } from '../shared/downloadBinary';
+import { downloadText } from '../shared/download';
+
+vi.mock('../shared/downloadBinary', () => ({ downloadBinary: vi.fn(async () => true) }));
+vi.mock('../shared/download', () => ({ downloadText: vi.fn() }));
 
 const t = messages.en;
 
@@ -262,6 +267,71 @@ describe('chat tools', () => {
     for (let el = img.parentElement; el; el = el.parentElement) {
       if (el instanceof HTMLDetailsElement) expect(el.open).toBe(true);
     }
+  });
+
+  describe('tool result downloads', () => {
+    const resultDoc = (content: unknown) => {
+      const doc = toolDoc({}, null);
+      doc.messages[2] = {
+        id: 'tm2',
+        role: 'tool',
+        tool_call_id: 'c2',
+        content,
+        outcome: 'ok',
+      } as never;
+      return doc;
+    };
+    const withImage = (text: string) => [
+      { type: 'text', text },
+      { type: 'image_url', image_url: { url: '/api/portal/chat-blobs/cat' } },
+    ];
+
+    beforeEach(() => {
+      vi.mocked(downloadBinary).mockClear();
+      vi.mocked(downloadBinary).mockResolvedValue(true);
+      vi.mocked(downloadText).mockClear();
+    });
+
+    it('saves the text and the image of a result under tool names', async () => {
+      setup([{ id: 'c', title: 'T', content: resultDoc(withImage('made one')) }]);
+      fireEvent.click(await screen.findByRole('button', { name: t.chatDownloadToolResult }));
+      expect(downloadText).toHaveBeenCalledWith(
+        'tool-images-generate_image-c2.txt',
+        'made one',
+        'text/plain',
+      );
+      fireEvent.click(screen.getByRole('button', { name: t.chatDownloadImage }));
+      expect(downloadBinary).toHaveBeenCalledTimes(1);
+      const [name, url] = vi.mocked(downloadBinary).mock.calls[0];
+      expect(url).toBe('/api/portal/chat-blobs/cat');
+      expect(typeof name === 'function' && name('png')).toBe('tool-images-generate_image-c2-1.png');
+    });
+
+    it('saves a JSON result as a json file', async () => {
+      setup([{ id: 'c', title: 'T', content: resultDoc('{"a":1}') }]);
+      fireEvent.click(await screen.findByRole('button', { name: t.chatDownloadToolResult }));
+      expect(downloadText).toHaveBeenCalledWith(
+        'tool-images-generate_image-c2.json',
+        '{"a":1}',
+        'application/json',
+      );
+    });
+
+    it('shows an error when an image download fails', async () => {
+      vi.mocked(downloadBinary).mockResolvedValue(false);
+      setup([{ id: 'c', title: 'T', content: resultDoc(withImage('made one')) }]);
+      fireEvent.click(await screen.findByRole('button', { name: t.chatDownloadImage }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(t.chatImageDownloadError);
+    });
+
+    it('offers no download for a call without a result', async () => {
+      const doc = toolDoc({}, null);
+      doc.messages.pop();
+      setup([{ id: 'c', title: 'T', content: doc }]);
+      await screen.findAllByTestId('tool-call');
+      expect(screen.queryByRole('button', { name: t.chatDownloadToolResult })).toBeNull();
+      expect(screen.queryByRole('button', { name: t.chatDownloadImage })).toBeNull();
+    });
   });
 
   it('renders approval controls from a reloaded document and posts the decisions', async () => {
