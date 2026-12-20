@@ -40,6 +40,6 @@ func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []s
 // mcpSearchTester runs the test search of a web search instance with client.
 func mcpSearchTester(client *http.Client) func(context.Context, mcpconf.WebSearchSettings) error {
 	return func(ctx context.Context, set mcpconf.WebSearchSettings) error {
-		return websearch.Test(ctx, client, websearch.DefaultVersion, set)
+		return websearch.Test(ctx, client, set)
 	}
 }

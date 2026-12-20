@@ -16,8 +16,7 @@ import (
 // Options configure a Server. ProviderClient is the plain client the provider
 // requests go through (15 s timeout; the provider URL is operator-set and so
 // exempt from the public-address rule). Open opens a stored secret (nil keeps
-// values as they are). Version goes into the User-Agent of the DuckDuckGo
-// provider.
+// values as they are). Version goes into the User-Agent of web_fetch.
 type Options struct {
 	ProviderClient *http.Client
 	Open           func(string) (string, error)

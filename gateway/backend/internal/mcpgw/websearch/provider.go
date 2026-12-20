@@ -57,7 +57,7 @@ const (
 	// maxProviderBody caps what is read of a provider answer.
 	maxProviderBody = 4 << 20
 	// DefaultVersion stands in for the gateway version (the gateway carries no
-	// build version yet): in the User-Agents of the providers and web_fetch,
+	// build version yet): in the User-Agent of web_fetch,
 	// and in the MCP server and client info the gateway reports.
 	DefaultVersion = "dev"
 )
@@ -66,12 +66,20 @@ const (
 // providers; tests point them at a local server.
 type endpoints struct {
 	brave string
-	ddg   string
+	// ddg is DuckDuckGo's HTML-only result page (the fallback path).
+	ddg string
+	// ddgMain is DuckDuckGo's regular result page (the primary path).
+	ddgMain string
+	// ddgScripts is the only origin a DuckDuckGo results script is fetched
+	// from.
+	ddgScripts string
 }
 
 var productionEndpoints = endpoints{
-	brave: "https://api.search.brave.com/res/v1/web/search",
-	ddg:   "https://html.duckduckgo.com/html/",
+	brave:      "https://api.search.brave.com/res/v1/web/search",
+	ddg:        "https://html.duckduckgo.com/html/",
+	ddgMain:    "https://duckduckgo.com/",
+	ddgScripts: "https://links.duckduckgo.com",
 }
 
 // freshnessParam maps the tool's freshness to a provider's value; "" for none.
@@ -154,7 +162,7 @@ func plainText(s string) string {
 }
 
 // newProvider builds the provider the settings name.
-func newProvider(client *http.Client, set mcpconf.WebSearchSettings, ep endpoints, version string, gate *ddgGate) (Provider, error) {
+func newProvider(client *http.Client, set mcpconf.WebSearchSettings, ep endpoints, gate *ddgGate) (Provider, error) {
 	c := providerClient(client)
 	switch set.Provider {
 	case mcpconf.ProviderSearxng:
@@ -166,25 +174,24 @@ func newProvider(client *http.Client, set mcpconf.WebSearchSettings, ep endpoint
 	case mcpconf.ProviderBrave:
 		return &brave{client: c, endpoint: ep.brave, key: set.BraveAPIKey}, nil
 	case mcpconf.ProviderDuckDuckGo:
-		if version == "" {
-			version = DefaultVersion
+		origin, err := url.Parse(ep.ddgScripts)
+		if err != nil || origin.Host == "" {
+			return nil, ErrProviderUnavailable
 		}
-		return &duckDuckGo{client: c, endpoint: ep.ddg, userAgent: UserAgent(version), gate: gate}, nil
+		return &duckDuckGo{client: c, mainEndpoint: ep.ddgMain, scriptOrigin: origin, htmlEndpoint: ep.ddg, gate: gate}, nil
 	}
 	return nil, ErrProviderUnavailable
 }
 
-// UserAgent is the fixed User-Agent the DuckDuckGo provider (and web_fetch)
-// send.
+// UserAgent is the fixed User-Agent web_fetch sends.
 func UserAgent(version string) string { return "op-ai-gateway-web-fetch/" + version }
 
-// Test runs one search against the provider of set (the DuckDuckGo provider
-// sends version in its User-Agent), with the settings as given
+// Test runs one search against the provider of set, with the settings as given
 // (opened secrets, the unsaved form values merged in). It checks reachability
 // and credentials: a provider that answers with no hit passes. The error is a
 // provider error.
-func Test(ctx context.Context, client *http.Client, version string, set mcpconf.WebSearchSettings) error {
-	p, err := newProvider(client, set, productionEndpoints, version, defaultGate)
+func Test(ctx context.Context, client *http.Client, set mcpconf.WebSearchSettings) error {
+	p, err := newProvider(client, set, productionEndpoints, defaultGate)
 	if err != nil {
 		return err
 	}

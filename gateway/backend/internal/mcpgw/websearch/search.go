@@ -89,7 +89,7 @@ func (s *Server) Search(ctx context.Context, srv routing.McpServer, query string
 	if filter.Mode == mcpconf.FilterAllowlist && len(filter.Domains) == 0 {
 		return []Hit{}, nil // an empty allowlist reaches nothing
 	}
-	p, err := newProvider(s.opts.ProviderClient, set, s.ep, s.opts.Version, s.gate)
+	p, err := newProvider(s.opts.ProviderClient, set, s.ep, s.gate)
 	if err != nil {
 		return nil, err
 	}
