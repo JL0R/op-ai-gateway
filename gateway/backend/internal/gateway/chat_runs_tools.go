@@ -217,30 +217,47 @@ func (s *Server) executeToolRun(ctx context.Context, owner auth.Token, run *Chat
 	}
 	l.history = slices.Clone(prep.History)
 	var pending []string
-	if cont != nil && len(cont.Rounds) > 0 {
-		// The claim took the waiting ids off the document; the loop holds them
-		// here, so no checkpoint writes them back while they are answered.
-		l.rounds = cloneRounds(cont.Rounds)
-		last := &l.rounds[len(l.rounds)-1]
-		pending, last.PendingApproval = last.PendingApproval, nil
-		for _, r := range l.rounds {
-			l.calls += len(r.ToolResults)
-		}
+	if cont != nil {
+		pending = l.restoreRounds(cont.Rounds)
 	}
 	l.stop = l.startCheckpoints()
-	if cont != nil {
-		if !l.resolvePending(ctx, pending, cont.Allowed) {
-			l.finishCtx(ctx)
-			return
-		}
-		rh, err := s.Portal.ToolRoundsHistory(ctx, run.ChatID, l.roundsSnapshot(), l.vision)
-		if err != nil {
-			l.finish("error", err.Error())
-			return
-		}
-		l.history = append(l.history, rh...)
+	if cont != nil && !l.resume(ctx, pending, cont.Allowed) {
+		return
 	}
 	l.loop(ctx)
+}
+
+// restoreRounds takes over a continuation's rounds and returns the ids its
+// last round waited on. The claim took the waiting ids off the document; the
+// loop holds them here, so no checkpoint writes them back while they are
+// answered.
+func (l *toolLoop) restoreRounds(rounds []portal.ToolRound) (pending []string) {
+	if len(rounds) == 0 {
+		return nil
+	}
+	l.rounds = cloneRounds(rounds)
+	last := &l.rounds[len(l.rounds)-1]
+	pending, last.PendingApproval = last.PendingApproval, nil
+	for _, r := range l.rounds {
+		l.calls += len(r.ToolResults)
+	}
+	return pending
+}
+
+// resume answers a continuation's pending calls and appends the restored
+// rounds to the history. It reports false when the run already finished.
+func (l *toolLoop) resume(ctx context.Context, pending []string, allowed map[string]bool) bool {
+	if !l.resolvePending(ctx, pending, allowed) {
+		l.finishCtx(ctx)
+		return false
+	}
+	rh, err := l.s.Portal.ToolRoundsHistory(ctx, l.run.ChatID, l.roundsSnapshot(), l.vision)
+	if err != nil {
+		l.finish("error", err.Error())
+		return false
+	}
+	l.history = append(l.history, rh...)
+	return true
 }
 
 // loop asks the model round after round until it answers without calls, a
@@ -297,6 +314,17 @@ type streamedCall struct {
 // plain run, tool_calls deltas are assembled by index. status is "completed"
 // or the run's terminal status.
 func (l *toolLoop) stream(ctx context.Context, withTools bool) (calls []*streamedCall, status, errMsg string) {
+	resp, status, errMsg := l.openRoundStream(ctx, withTools)
+	if resp == nil {
+		return nil, status, errMsg
+	}
+	defer resp.Body.Close()
+	return l.readRoundStream(ctx, resp.Body)
+}
+
+// openRoundStream sends one round's request. It returns the response of a
+// 200 answer, or a nil response with the run's terminal status and message.
+func (l *toolLoop) openRoundStream(ctx context.Context, withTools bool) (resp *http.Response, status, errMsg string) {
 	prep := l.prep
 	prep.History = l.history
 	prep.Tools = nil
@@ -312,45 +340,38 @@ func (l *toolLoop) stream(ctx context.Context, withTools bool) (calls []*streame
 		return nil, "error", err.Error()
 	}
 	l.s.setRunLoopbackHeaders(req, l.owner, l.run, prep)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		status, errMsg = runStreamReadFailure(ctx, err)
 		return nil, status, errMsg
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, int64(l.s.captureMaxBytes)))
 		return nil, "error", imagewire.UpstreamErrorCode(b, resp.Status)
 	}
+	return resp, "completed", ""
+}
+
+// readRoundStream reads a round's SSE body: text and reasoning fill the run's
+// buffers, tool_calls deltas are assembled by index, and the calls come back
+// in index order.
+func (l *toolLoop) readRoundStream(ctx context.Context, body io.Reader) (calls []*streamedCall, status, errMsg string) {
 	timings := runStreamTimings{start: time.Now()}
-	byIndex := map[int]*streamedCall{}
-	scanner := bufio.NewScanner(resp.Body)
+	assembled := callAssembler{}
+	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	status = "completed"
-read:
-	for scanner.Scan() {
+	done := false
+	for !done && scanner.Scan() {
 		ev, kind := parseChatSSELine(scanner.Text())
 		switch kind {
 		case sseDone:
-			break read
+			done = true
 		case sseError:
-			status, errMsg = "error", ev.ErrMsg
-			break read
+			status, errMsg, done = "error", ev.ErrMsg, true
 		case sseDelta:
-			for _, d := range ev.ToolCalls {
-				c := byIndex[d.Index]
-				if c == nil {
-					c = &streamedCall{}
-					byIndex[d.Index] = c
-				}
-				if d.ID != "" {
-					c.id = d.ID
-				}
-				if d.Name != "" {
-					c.name = d.Name
-				}
-				c.args.WriteString(d.Arguments)
-			}
+			assembled.add(ev.ToolCalls)
 			if ev.Content != "" || ev.Reasoning != "" {
 				timings.observeDelta(l.run, ev)
 			}
@@ -364,15 +385,43 @@ read:
 		}
 	}
 	timings.recordFinalRates(l.run)
-	indexes := make([]int, 0, len(byIndex))
-	for i := range byIndex {
+	return assembled.ordered(), status, errMsg
+}
+
+// callAssembler assembles a stream's tool_calls deltas by index: the opening
+// delta carries the id and the name, later ones append argument text.
+type callAssembler map[int]*streamedCall
+
+// add folds one chunk's deltas into their calls.
+func (a callAssembler) add(deltas []sseToolCallDelta) {
+	for _, d := range deltas {
+		c := a[d.Index]
+		if c == nil {
+			c = &streamedCall{}
+			a[d.Index] = c
+		}
+		if d.ID != "" {
+			c.id = d.ID
+		}
+		if d.Name != "" {
+			c.name = d.Name
+		}
+		c.args.WriteString(d.Arguments)
+	}
+}
+
+// ordered returns the assembled calls in index order (nil for none).
+func (a callAssembler) ordered() []*streamedCall {
+	indexes := make([]int, 0, len(a))
+	for i := range a {
 		indexes = append(indexes, i)
 	}
 	sort.Ints(indexes)
+	var calls []*streamedCall
 	for _, i := range indexes {
-		calls = append(calls, byIndex[i])
+		calls = append(calls, a[i])
 	}
-	return calls, status, errMsg
+	return calls
 }
 
 // beginRound turns the streamed calls into a new round: the round takes the
@@ -698,7 +747,7 @@ func (l *toolLoop) startCheckpoints() func() {
 // finish stops the checkpoints and commits the answer with its rounds.
 func (l *toolLoop) finish(status, errMsg string) {
 	l.stop()
-	l.s.finishRunTurn(context.Background(), l.owner, l.run, status, errMsg, nil, false, l.roundsSnapshot())
+	l.s.finishRunTurn(context.Background(), l.owner, l.run, runTurnOutcome{status: status, errMsg: errMsg, rounds: l.roundsSnapshot()})
 }
 
 // finishCtx finishes a run whose context ended: its deadline is a timeout,

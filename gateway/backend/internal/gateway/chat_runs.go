@@ -1415,14 +1415,25 @@ func (s *Server) finishRun(ctx context.Context, owner auth.Token, run *ChatRun, 
 // run's pinned kind), where the audio answer lifecycle (#281) reads it -- see
 // portal.AssistantTurn.AudioStreamed.
 func (s *Server) finishRunWithParts(ctx context.Context, owner auth.Token, run *ChatRun, status, errMsg string, parts json.RawMessage, audioStreamed bool) {
-	s.finishRunTurn(ctx, owner, run, status, errMsg, parts, audioStreamed, nil)
+	s.finishRunTurn(ctx, owner, run, runTurnOutcome{status: status, errMsg: errMsg, parts: parts, audioStreamed: audioStreamed})
+}
+
+// runTurnOutcome is what a run ends with: its terminal status and message,
+// the content parts and audioStreamed of finishRunWithParts, and the tool
+// rounds that preceded the final answer.
+type runTurnOutcome struct {
+	status, errMsg string
+	parts          json.RawMessage
+	audioStreamed  bool
+	rounds         []portal.ToolRound
 }
 
 // finishRunTurn is finishRunWithParts with the tool rounds that preceded the
 // final answer (nil for every run but a tool run, which is byte for byte the
 // commit without them). A tool run that ends waiting for approval passes the
 // status awaiting_approval, which is also the stored message status.
-func (s *Server) finishRunTurn(ctx context.Context, owner auth.Token, run *ChatRun, status, errMsg string, parts json.RawMessage, audioStreamed bool, rounds []portal.ToolRound) {
+func (s *Server) finishRunTurn(ctx context.Context, owner auth.Token, run *ChatRun, out runTurnOutcome) {
+	status, errMsg, parts, audioStreamed, rounds := out.status, out.errMsg, out.parts, out.audioStreamed, out.rounds
 	// The commit must outlive the deadline that ended the run: this is called
 	// with the run's OWN ctx on every failing path (the two
 	// request-construction failures, the Do failure and the non-200 on the
