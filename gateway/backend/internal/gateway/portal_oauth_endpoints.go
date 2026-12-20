@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"strings"
 )
@@ -55,39 +56,49 @@ func (s *Server) handlePortalOAuthRequest(w http.ResponseWriter, r *http.Request
 	id := parts[0]
 	switch {
 	case len(parts) == 1 && id != "":
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		dto, err := s.Portal.OAuthConsentRequest(r.Context(), token, id)
-		if err != nil {
-			writePortalOAuthError(w, err)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, dto)
+		s.handlePortalOAuthConsentRequest(w, r, token, id)
 	case len(parts) == 2 && id != "" && parts[1] == "decision":
-		if !requireMethod(w, r, http.MethodPost) {
-			return
-		}
-		raw, ok := readRawJSON(w, r)
-		if !ok {
-			return
-		}
-		var req oauthDecisionRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "the body must be {\"allow\": bool, \"parent_token_id\": string}", ""))
-			return
-		}
-		redirect, err := s.Portal.DecideOAuthConsent(r.Context(), token, id, req.Allow, req.ParentTokenID)
-		if err != nil {
-			writePortalOAuthError(w, err)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, map[string]string{"redirect_url": redirect})
+		s.handlePortalOAuthDecision(w, r, token, id)
 	default:
 		writeJSON(w, http.StatusNotFound, apierror.Response("oauth.request_not_found", "the authorization request is unknown, expired or already decided", ""))
 	}
+}
+
+// handlePortalOAuthConsentRequest backs GET /api/portal/oauth/requests/{id}.
+func (s *Server) handlePortalOAuthConsentRequest(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	dto, err := s.Portal.OAuthConsentRequest(r.Context(), token, id)
+	if err != nil {
+		writePortalOAuthError(w, err)
+		return
+	}
+	w.Header().Set(headerCacheControl, cacheControlNoStore)
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handlePortalOAuthDecision backs POST /api/portal/oauth/requests/{id}/decision.
+func (s *Server) handlePortalOAuthDecision(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var req oauthDecisionRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "the body must be {\"allow\": bool, \"parent_token_id\": string}", ""))
+		return
+	}
+	redirect, err := s.Portal.DecideOAuthConsent(r.Context(), token, id, req.Allow, req.ParentTokenID)
+	if err != nil {
+		writePortalOAuthError(w, err)
+		return
+	}
+	w.Header().Set(headerCacheControl, cacheControlNoStore)
+	writeJSON(w, http.StatusOK, map[string]string{"redirect_url": redirect})
 }
 
 // handlePortalMyOAuthGrants backs GET /api/portal/me/oauth-grants (the

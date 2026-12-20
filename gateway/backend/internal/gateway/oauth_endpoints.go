@@ -49,7 +49,7 @@ var oauthTokenParams = []string{"grant_type", "code", "redirect_uri", "client_id
 func writeOAuthPage(w http.ResponseWriter, status int, message, returnURL string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Cache-Control", "no-store")
+	h.Set(headerCacheControl, cacheControlNoStore)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 	h.Set("Referrer-Policy", "no-referrer")
@@ -108,7 +108,7 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	var oe *portal.OAuthError
 	switch {
 	case err == nil:
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set(headerCacheControl, cacheControlNoStore)
 		http.Redirect(w, r, pathOAuthConsent+"?"+url.Values{"request": {id}}.Encode(), http.StatusFound)
 	case errors.As(err, &oe):
 		// A refused request is shown, not redirected; when the redirect URI is
@@ -213,7 +213,7 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOAuthCORS(w)
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(headerCacheControl, cacheControlNoStore)
 	w.Header().Set("Pragma", "no-cache")
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -241,6 +241,6 @@ func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOAuthCORS(w)
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(headerCacheControl, cacheControlNoStore)
 	w.WriteHeader(http.StatusOK)
 }

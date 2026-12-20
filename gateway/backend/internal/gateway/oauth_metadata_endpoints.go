@@ -26,6 +26,9 @@ const (
 	pathOAuthRegister              = "/oauth/register"
 	oauthRegisterMaxBody           = 64 << 10
 	oauthMetadataCacheControl      = "max-age=60"
+	oauthMetadataMethods           = "GET, HEAD, OPTIONS"
+	headerCacheControl             = "Cache-Control"
+	cacheControlNoStore            = "no-store"
 	messageOAuthInvalidRegisterReq = "the registration request is not valid JSON client metadata"
 )
 
@@ -117,34 +120,57 @@ func (s *Server) oauthModuleOn(w http.ResponseWriter, r *http.Request, style oau
 	if err != nil {
 		slog.ErrorContext(r.Context(), "oauth: reading the MCP module switch failed", "error", err)
 	}
+	writeOAuthGateClosed(w, style, err != nil)
+	return false
+}
+
+// writeOAuthGateClosed answers a request the module gate stopped, in the
+// route's own error style: failed is a failed read of the switch (500), else
+// the module is off.
+func writeOAuthGateClosed(w http.ResponseWriter, style oauthGateStyle, failed bool) {
 	switch style {
 	case oauthGatePage:
-		if err != nil {
-			writeOAuthPage(w, http.StatusInternalServerError, "The authorization request could not be handled.", "")
-		} else {
-			writeOAuthPage(w, http.StatusNotFound, "OAuth is not available.", "")
-		}
+		writeOAuthPageGateClosed(w, failed)
 	case oauthGateRFC:
-		if err != nil {
-			writeOAuthError(w, http.StatusInternalServerError, "server_error", "the request could not be handled")
-		} else {
-			writeOAuthError(w, http.StatusNotFound, "mcp.not_found", "not found")
-		}
+		writeOAuthRFCGateClosed(w, failed)
 	case oauthGatePortal:
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, apierror.Response("mcp.internal_error", "internal error", ""))
-		} else {
-			writeJSON(w, http.StatusConflict, apierror.Response(codeMcpModuleDisabled, msgMcpModuleDisabled, ""))
-		}
+		writeOAuthPortalGateClosed(w, failed)
 	default:
-		writeOAuthCORS(w)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, apierror.Response("mcp.internal_error", "internal error", ""))
-		} else {
-			writeMCPNotFound(w)
-		}
+		writeOAuthMetadataGateClosed(w, failed)
 	}
-	return false
+}
+
+func writeOAuthPageGateClosed(w http.ResponseWriter, failed bool) {
+	if failed {
+		writeOAuthPage(w, http.StatusInternalServerError, "The authorization request could not be handled.", "")
+		return
+	}
+	writeOAuthPage(w, http.StatusNotFound, "OAuth is not available.", "")
+}
+
+func writeOAuthRFCGateClosed(w http.ResponseWriter, failed bool) {
+	if failed {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "the request could not be handled")
+		return
+	}
+	writeOAuthError(w, http.StatusNotFound, "mcp.not_found", "not found")
+}
+
+func writeOAuthPortalGateClosed(w http.ResponseWriter, failed bool) {
+	if failed {
+		writeJSON(w, http.StatusInternalServerError, apierror.Response("mcp.internal_error", "internal error", ""))
+		return
+	}
+	writeJSON(w, http.StatusConflict, apierror.Response(codeMcpModuleDisabled, msgMcpModuleDisabled, ""))
+}
+
+func writeOAuthMetadataGateClosed(w http.ResponseWriter, failed bool) {
+	writeOAuthCORS(w)
+	if failed {
+		writeJSON(w, http.StatusInternalServerError, apierror.Response("mcp.internal_error", "internal error", ""))
+		return
+	}
+	writeMCPNotFound(w)
 }
 
 // oauthPreflight answers a CORS preflight; it reports whether it did.
@@ -167,7 +193,7 @@ func writeOAuthMetadataError(w http.ResponseWriter, err error) {
 
 func (s *Server) writeOAuthMetadata(w http.ResponseWriter, doc any) {
 	writeOAuthCORS(w)
-	w.Header().Set("Cache-Control", oauthMetadataCacheControl)
+	w.Header().Set(headerCacheControl, oauthMetadataCacheControl)
 	writeJSON(w, http.StatusOK, doc)
 }
 
@@ -177,11 +203,11 @@ func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Req
 	if !s.oauthModuleOn(w, r, oauthGateMetadata) {
 		return
 	}
-	if oauthPreflight(w, r, "GET, HEAD, OPTIONS") {
+	if oauthPreflight(w, r, oauthMetadataMethods) {
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		w.Header().Set("Allow", oauthMetadataMethods)
 		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
 		return
 	}
@@ -208,11 +234,11 @@ func (s *Server) handleOAuthAuthorizationServer(w http.ResponseWriter, r *http.R
 	if !s.oauthModuleOn(w, r, oauthGateMetadata) {
 		return
 	}
-	if oauthPreflight(w, r, "GET, HEAD, OPTIONS") {
+	if oauthPreflight(w, r, oauthMetadataMethods) {
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		w.Header().Set("Allow", oauthMetadataMethods)
 		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
 		return
 	}
@@ -227,7 +253,7 @@ func (s *Server) handleOAuthAuthorizationServer(w http.ResponseWriter, r *http.R
 // writeOAuthError is the RFC 6749 / 7591 error body.
 func writeOAuthError(w http.ResponseWriter, status int, code, description string) {
 	writeOAuthCORS(w)
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(headerCacheControl, cacheControlNoStore)
 	writeJSON(w, status, map[string]string{"error": code, "error_description": description})
 }
 
@@ -264,7 +290,7 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == nil:
 		writeOAuthCORS(w)
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set(headerCacheControl, cacheControlNoStore)
 		writeJSON(w, http.StatusCreated, dto)
 	case errors.Is(err, portal.ErrOAuthInvalidRedirectURI):
 		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "a redirect URI must be https, a loopback http address or a private-use scheme, at most 20 of them")
