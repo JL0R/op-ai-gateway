@@ -78,6 +78,9 @@ var allowedDeps = map[string][]string{
 		"internal/store",
 		"internal/totp",
 	},
+	// acp is the Agent Client Protocol wire layer (JSON-RPC over newline-delimited
+	// streams and the ACP v1 message types): a leaf of the standard library alone.
+	"internal/acp":      {},
 	"internal/apierror": {},
 	"internal/archtest": {},
 	"internal/auth":     {},
