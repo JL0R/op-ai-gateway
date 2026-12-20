@@ -44,32 +44,42 @@ func MergeSecrets(kind string, current, req json.RawMessage, seal func(string) (
 		return nil, err
 	}
 	for _, key := range SecretFields(kind) {
-		v, present := out[key]
-		if !present {
-			if old, ok := cur[key]; ok {
-				out[key] = old
-			}
-			continue
-		}
-		var plain string
-		if json.Unmarshal(v, &plain) != nil {
-			return nil, ErrSettingsInvalid
-		}
-		if plain == "" {
-			delete(out, key)
-			continue
-		}
-		if len(plain) > maxSecretLen || strings.ContainsAny(plain, "\r\n") {
-			return nil, ErrSettingsInvalid
-		}
-		sealed, err := seal(plain)
-		if err != nil {
+		if err := mergeSecret(out, cur, key, seal); err != nil {
 			return nil, err
 		}
-		enc, _ := json.Marshal(sealed)
-		out[key] = enc
 	}
 	return json.Marshal(out)
+}
+
+// mergeSecret applies the MergeSecrets rule for one secret key to out: absent
+// keeps the value from cur, "" removes it, anything else is validated and
+// sealed.
+func mergeSecret(out, cur map[string]json.RawMessage, key string, seal func(string) (string, error)) error {
+	v, present := out[key]
+	if !present {
+		if old, ok := cur[key]; ok {
+			out[key] = old
+		}
+		return nil
+	}
+	var plain string
+	if json.Unmarshal(v, &plain) != nil {
+		return ErrSettingsInvalid
+	}
+	if plain == "" {
+		delete(out, key)
+		return nil
+	}
+	if len(plain) > maxSecretLen || strings.ContainsAny(plain, "\r\n") {
+		return ErrSettingsInvalid
+	}
+	sealed, err := seal(plain)
+	if err != nil {
+		return err
+	}
+	enc, _ := json.Marshal(sealed)
+	out[key] = enc
+	return nil
 }
 
 // MaskSecrets is the document the API returns: the secret keys are removed and

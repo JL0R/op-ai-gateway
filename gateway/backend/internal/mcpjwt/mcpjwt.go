@@ -221,21 +221,9 @@ func Verify(token string, jwksDoc []byte, iss, aud string, now time.Time) (Claim
 	if err := json.Unmarshal(hb, &h); err != nil || h.Alg != Algorithm {
 		return Claims{}, errors.New("mcpjwt: unsupported algorithm")
 	}
-	var set jwks
-	if err := json.Unmarshal(jwksDoc, &set); err != nil {
-		return Claims{}, fmt.Errorf("parse jwks: %w", err)
-	}
-	var pub *ecdsa.PublicKey
-	for _, j := range set.Keys {
-		if j.Kid == h.Kid {
-			if pub, err = j.public(); err != nil {
-				return Claims{}, err
-			}
-			break
-		}
-	}
-	if pub == nil {
-		return Claims{}, errors.New("mcpjwt: unknown key id")
+	pub, err := lookupKey(jwksDoc, h.Kid)
+	if err != nil {
+		return Claims{}, err
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(sig) != 2*coordLen {
@@ -253,22 +241,42 @@ func Verify(token string, jwksDoc []byte, iss, aud string, now time.Time) (Claim
 	if err := json.Unmarshal(cb, &c); err != nil {
 		return Claims{}, errors.New("mcpjwt: malformed claims")
 	}
-	if c.Iss != iss {
-		return Claims{}, errors.New("mcpjwt: wrong issuer")
-	}
-	if c.Aud != aud {
-		return Claims{}, errors.New("mcpjwt: wrong audience")
-	}
-	if now.Unix() >= c.Exp {
-		return Claims{}, errors.New("mcpjwt: token expired")
-	}
-	if c.Iat > now.Add(maxIatSkew).Unix() {
-		return Claims{}, errors.New("mcpjwt: token issued in the future")
-	}
-	if c.Exp <= c.Iat || c.Exp-c.Iat > int64(maxLifetime/time.Second) {
-		return Claims{}, errors.New("mcpjwt: implausible token lifetime")
+	if err := checkClaims(c, iss, aud, now); err != nil {
+		return Claims{}, err
 	}
 	return c, nil
+}
+
+// lookupKey is the public key with kid in the JWKS document jwksDoc.
+func lookupKey(jwksDoc []byte, kid string) (*ecdsa.PublicKey, error) {
+	var set jwks
+	if err := json.Unmarshal(jwksDoc, &set); err != nil {
+		return nil, fmt.Errorf("parse jwks: %w", err)
+	}
+	for _, j := range set.Keys {
+		if j.Kid == kid {
+			return j.public()
+		}
+	}
+	return nil, errors.New("mcpjwt: unknown key id")
+}
+
+// checkClaims checks the issuer, the audience, the expiry, the issue time (at
+// most 60 s ahead) and the lifetime (at most one hour) of c at now.
+func checkClaims(c Claims, iss, aud string, now time.Time) error {
+	switch {
+	case c.Iss != iss:
+		return errors.New("mcpjwt: wrong issuer")
+	case c.Aud != aud:
+		return errors.New("mcpjwt: wrong audience")
+	case now.Unix() >= c.Exp:
+		return errors.New("mcpjwt: token expired")
+	case c.Iat > now.Add(maxIatSkew).Unix():
+		return errors.New("mcpjwt: token issued in the future")
+	case c.Exp <= c.Iat || c.Exp-c.Iat > int64(maxLifetime/time.Second):
+		return errors.New("mcpjwt: implausible token lifetime")
+	}
+	return nil
 }
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }

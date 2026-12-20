@@ -10,6 +10,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -66,43 +67,52 @@ func (g *Gateway) features(p Principal, servers []routing.McpServer) remoteFeatu
 	}
 	now, ttl := g.now(), g.remote.o.ListTTL
 	for _, srv := range servers {
-		cs, ok := g.remote.usable(p, srv)
-		if !ok {
-			continue
-		}
-		if !g.remote.lists.known(srv.ID) {
-			// Never listed: it may offer them until a refresh has reached the
-			// router; after a failed one it offers nothing until a list works.
-			if !g.remote.lists.settled(srv.ID) {
-				f.maybe, f.completions = true, true
-			}
-			continue
-		}
-		shared := g.remote.lists.lists(srv.ID, now, ttl)
-		if shared.completions {
-			f.completions = true
-		}
-		key := featureKey(p, srv, cs)
-		if key != srv.ID && !g.remote.lists.known(key) {
-			f.promptsOffered = f.promptsOffered || shared.offersPrompts
-			f.resourcesOffered = f.resourcesOffered || shared.offersResources
-			continue
-		}
-		l := shared
-		if key != srv.ID {
-			l = g.remote.lists.lists(key, now, ttl)
-		}
-		for _, it := range l.prompts {
-			f.prompts = append(f.prompts, featureItem[mcp.Prompt]{srv.Slug, it})
-		}
-		for _, it := range l.resources {
-			f.resources = append(f.resources, featureItem[mcp.Resource]{srv.Slug, it})
-		}
-		for _, it := range l.templates {
-			f.templates = append(f.templates, featureItem[mcp.ResourceTemplate]{srv.Slug, it})
+		if cs, ok := g.remote.usable(p, srv); ok {
+			g.addServerFeatures(&f, p, srv, cs, now, ttl)
 		}
 	}
 	return f
+}
+
+// addServerFeatures adds to f what the usable container server srv offers p.
+func (g *Gateway) addServerFeatures(f *remoteFeatures, p Principal, srv routing.McpServer, cs mcpconf.ContainerSettings, now time.Time, ttl time.Duration) {
+	lists := g.remote.lists
+	if !lists.known(srv.ID) {
+		// Never listed: it may offer them until a refresh has reached the
+		// router; after a failed one it offers nothing until a list works.
+		if !lists.settled(srv.ID) {
+			f.maybe, f.completions = true, true
+		}
+		return
+	}
+	shared := lists.lists(srv.ID, now, ttl)
+	if shared.completions {
+		f.completions = true
+	}
+	key := featureKey(p, srv, cs)
+	if key == srv.ID {
+		f.add(srv.Slug, shared)
+		return
+	}
+	if !lists.known(key) {
+		f.promptsOffered = f.promptsOffered || shared.offersPrompts
+		f.resourcesOffered = f.resourcesOffered || shared.offersResources
+		return
+	}
+	f.add(srv.Slug, lists.lists(key, now, ttl))
+}
+
+// add appends the prompts, resources and templates of l, tagged with slug.
+func (f *remoteFeatures) add(slug string, l remoteLists) {
+	for _, it := range l.prompts {
+		f.prompts = append(f.prompts, featureItem[mcp.Prompt]{slug, it})
+	}
+	for _, it := range l.resources {
+		f.resources = append(f.resources, featureItem[mcp.Resource]{slug, it})
+	}
+	for _, it := range l.templates {
+		f.templates = append(f.templates, featureItem[mcp.ResourceTemplate]{slug, it})
+	}
 }
 
 // capabilities is the server's capabilities: tools with listChanged, and
@@ -164,23 +174,35 @@ func (s *requestScope) containerServer(g *Gateway, slug string) (routing.McpServ
 func (g *Gateway) aggregateMiddleware(scope *requestScope) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			switch r := req.(type) {
-			case *mcp.GetPromptRequest:
-				if method == "prompts/get" && r.Params != nil {
-					return g.getPrompt(ctx, scope, r)
-				}
-			case *mcp.ReadResourceRequest:
-				if method == "resources/read" && r.Params != nil {
-					return g.readResource(ctx, scope, r)
-				}
-			case *mcp.CompleteRequest:
-				if method == "completion/complete" && r.Params != nil {
-					return g.complete(ctx, scope, r)
-				}
+			if res, handled, err := g.routeFeature(ctx, scope, method, req); handled {
+				return res, err
 			}
 			return next(ctx, method, req)
 		}
 	}
+}
+
+// routeFeature answers req when it is a prompts/get, resources/read or
+// completion/complete with params; handled is false for anything else.
+func (g *Gateway) routeFeature(ctx context.Context, scope *requestScope, method string, req mcp.Request) (res mcp.Result, handled bool, err error) {
+	switch r := req.(type) {
+	case *mcp.GetPromptRequest:
+		if method == "prompts/get" && r.Params != nil {
+			res, err = g.getPrompt(ctx, scope, r)
+			return res, true, err
+		}
+	case *mcp.ReadResourceRequest:
+		if method == "resources/read" && r.Params != nil {
+			res, err = g.readResource(ctx, scope, r)
+			return res, true, err
+		}
+	case *mcp.CompleteRequest:
+		if method == "completion/complete" && r.Params != nil {
+			res, err = g.complete(ctx, scope, r)
+			return res, true, err
+		}
+	}
+	return nil, false, nil
 }
 
 // complete routes completion/complete by the prefixed prompt or resource

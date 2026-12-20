@@ -218,13 +218,9 @@ func (s *Service) ListMcpServers(ctx context.Context, principal auth.Token) ([]M
 	sortMcpServers(list)
 	out := make([]McpServerDTO, 0, len(list))
 	for _, srv := range list {
-		visible := admin
-		if !visible && srv.Kind == mcpconf.KindContainer && srv.ContainerID != "" {
-			c, cerr := s.routes.WorkloadContainer(ctx, srv.ContainerID)
-			if cerr != nil && !errors.Is(cerr, storeerr.ErrNotFound) {
-				return nil, cerr
-			}
-			visible = cerr == nil && managed[c.ServerID]
+		visible, err := s.mcpServerVisible(ctx, srv, admin, managed)
+		if err != nil {
+			return nil, err
 		}
 		if !visible {
 			continue
@@ -236,6 +232,26 @@ func (s *Service) ListMcpServers(ctx context.Context, principal auth.Token) ([]M
 		out = append(out, dto)
 	}
 	return out, nil
+}
+
+// mcpServerVisible says whether srv is in the list of a caller who is admin or
+// holds the workload right on the servers in managed: an admin sees every
+// instance, anyone else the container servers on a managed server.
+func (s *Service) mcpServerVisible(ctx context.Context, srv routing.McpServer, admin bool, managed map[string]bool) (bool, error) {
+	if admin {
+		return true, nil
+	}
+	if srv.Kind != mcpconf.KindContainer || srv.ContainerID == "" {
+		return false, nil
+	}
+	c, err := s.routes.WorkloadContainer(ctx, srv.ContainerID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return managed[c.ServerID], nil
 }
 
 // GetMcpServer returns one instance the caller may see (ListMcpServers).
@@ -277,49 +293,17 @@ func validateMcpText(name, description string) error {
 // alone is not enough). The slug is validated and immutable afterwards, as is
 // the container.
 func (s *Service) CreateMcpServer(ctx context.Context, principal auth.Token, req McpServerRequest) (McpServerDTO, error) {
-	var container routing.WorkloadContainer
-	var settings json.RawMessage
 	isContainer := req.Kind == mcpconf.KindContainer
-	if isContainer {
-		if err := s.RequireMcpModule(ctx); err != nil {
-			return McpServerDTO{}, err
-		}
-	} else {
-		if err := s.requireMcpAdmin(ctx, principal); err != nil {
-			return McpServerDTO{}, err
-		}
-		if !mcpconf.BuiltinKind(req.Kind) || (req.ContainerID != nil && strings.TrimSpace(*req.ContainerID) != "") {
-			return McpServerDTO{}, ErrMcpKindInvalid
-		}
-	}
-	slug := ""
-	if req.Slug != nil {
-		slug = strings.TrimSpace(*req.Slug)
-	}
-	if !mcpSlugPattern.MatchString(slug) {
-		return McpServerDTO{}, ErrMcpSlugInvalid
-	}
-	name, description := slug, ""
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		name = strings.TrimSpace(*req.Name)
-	}
-	if req.Description != nil {
-		description = strings.TrimSpace(*req.Description)
-	}
-	if err := validateMcpText(name, description); err != nil {
+	if err := s.authorizeMcpCreate(ctx, principal, req); err != nil {
 		return McpServerDTO{}, err
 	}
-	if isContainer {
-		c, stored, err := s.createContainerMcpServer(ctx, principal, req)
-		if err != nil {
-			return McpServerDTO{}, err
-		}
-		container, settings = c, json.RawMessage(stored)
-	} else {
-		var err error
-		if settings, err = s.storedMcpSettings(req.Kind, nil, req.Settings); err != nil {
-			return McpServerDTO{}, err
-		}
+	slug, name, description, err := mcpCreateText(req)
+	if err != nil {
+		return McpServerDTO{}, err
+	}
+	container, settings, err := s.createMcpSettings(ctx, principal, req)
+	if err != nil {
+		return McpServerDTO{}, err
 	}
 	now := s.clock().UTC()
 	srv := routing.McpServer{
@@ -328,24 +312,83 @@ func (s *Service) CreateMcpServer(ctx context.Context, principal auth.Token, req
 		Enabled: req.Enabled == nil || *req.Enabled, Settings: settings, CreatedAt: now, UpdatedAt: now,
 	}
 	created, err := s.routes.CreateMcpServer(ctx, srv)
-	if errors.Is(err, storeerr.ErrConflict) {
-		if isContainer {
-			if _, found, ferr := s.mcpServerForContainer(ctx, container.ID); ferr == nil && found {
-				return McpServerDTO{}, ErrMcpContainerInUse
-			}
-		}
-		return McpServerDTO{}, ErrMcpSlugTaken
-	}
-	if errors.Is(err, storeerr.ErrNotFound) && isContainer {
-		return McpServerDTO{}, ErrContainerNotFound
-	}
 	if err != nil {
-		return McpServerDTO{}, err
+		return McpServerDTO{}, s.mcpCreateError(ctx, err, isContainer, container.ID)
 	}
 	if isContainer {
 		s.workloadDocumentChanged(container.ServerID)
 	}
 	return s.mcpServerDTO(ctx, created)
+}
+
+// authorizeMcpCreate checks the caller and the kind of a create: a container
+// server needs the module on (the workload right is checked with its
+// definition), a built-in kind the admin scope and no container.
+func (s *Service) authorizeMcpCreate(ctx context.Context, principal auth.Token, req McpServerRequest) error {
+	if req.Kind == mcpconf.KindContainer {
+		return s.RequireMcpModule(ctx)
+	}
+	if err := s.requireMcpAdmin(ctx, principal); err != nil {
+		return err
+	}
+	if !mcpconf.BuiltinKind(req.Kind) || (req.ContainerID != nil && strings.TrimSpace(*req.ContainerID) != "") {
+		return ErrMcpKindInvalid
+	}
+	return nil
+}
+
+// mcpCreateText is the validated slug, name (the slug when none is given) and
+// description of a create.
+func mcpCreateText(req McpServerRequest) (slug, name, description string, err error) {
+	if req.Slug != nil {
+		slug = strings.TrimSpace(*req.Slug)
+	}
+	if !mcpSlugPattern.MatchString(slug) {
+		return "", "", "", ErrMcpSlugInvalid
+	}
+	name = slug
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		name = strings.TrimSpace(*req.Name)
+	}
+	if req.Description != nil {
+		description = strings.TrimSpace(*req.Description)
+	}
+	if err := validateMcpText(name, description); err != nil {
+		return "", "", "", err
+	}
+	return slug, name, description, nil
+}
+
+// createMcpSettings is the stored settings of a create and, for a container
+// server, its container.
+func (s *Service) createMcpSettings(ctx context.Context, principal auth.Token, req McpServerRequest) (routing.WorkloadContainer, json.RawMessage, error) {
+	if req.Kind != mcpconf.KindContainer {
+		settings, err := s.storedMcpSettings(req.Kind, nil, req.Settings)
+		return routing.WorkloadContainer{}, settings, err
+	}
+	c, stored, err := s.createContainerMcpServer(ctx, principal, req)
+	if err != nil {
+		return routing.WorkloadContainer{}, nil, err
+	}
+	return c, json.RawMessage(stored), nil
+}
+
+// mcpCreateError maps a store error of a create: a conflict is the container
+// already in use (when another server holds it) or the slug taken, a missing
+// container is ErrContainerNotFound.
+func (s *Service) mcpCreateError(ctx context.Context, err error, isContainer bool, containerID string) error {
+	if errors.Is(err, storeerr.ErrConflict) {
+		if isContainer {
+			if _, found, ferr := s.mcpServerForContainer(ctx, containerID); ferr == nil && found {
+				return ErrMcpContainerInUse
+			}
+		}
+		return ErrMcpSlugTaken
+	}
+	if errors.Is(err, storeerr.ErrNotFound) && isContainer {
+		return ErrContainerNotFound
+	}
+	return err
 }
 
 // UpdateMcpServer applies a PATCH (admin). The slug and the kind cannot change.
@@ -356,46 +399,20 @@ func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id 
 	if err != nil {
 		return McpServerDTO{}, err
 	}
-	if req.ContainerID != nil && strings.TrimSpace(*req.ContainerID) != cur.ContainerID {
-		return McpServerDTO{}, ErrMcpContainerImmutable
-	}
-	if req.Slug != nil && strings.TrimSpace(*req.Slug) != cur.Slug {
-		return McpServerDTO{}, ErrMcpSlugImmutable
-	}
-	if req.Kind != "" && req.Kind != cur.Kind {
-		return McpServerDTO{}, ErrMcpKindInvalid
+	if err := checkMcpImmutable(cur, req); err != nil {
+		return McpServerDTO{}, err
 	}
 	wasEnabled := cur.Enabled
-	if req.Name != nil {
-		if cur.Name = strings.TrimSpace(*req.Name); cur.Name == "" {
-			cur.Name = cur.Slug
-		}
-	}
-	if req.Description != nil {
-		cur.Description = strings.TrimSpace(*req.Description)
-	}
-	if err := validateMcpText(cur.Name, cur.Description); err != nil {
+	if err := applyMcpText(&cur, req); err != nil {
 		return McpServerDTO{}, err
 	}
 	if req.Enabled != nil {
 		cur.Enabled = *req.Enabled
 	}
-	settingsChanged := false
 	previousSettings := cur.Settings
-	if raw := strings.TrimSpace(string(req.Settings)); raw != "" && raw != "null" {
-		if cur.Kind == mcpconf.KindContainer {
-			c, cerr := s.routes.WorkloadContainer(ctx, cur.ContainerID)
-			if cerr != nil {
-				return McpServerDTO{}, cerr
-			}
-			stored, serr := s.storedContainerMcpSettings(ctx, c, cur.Settings, req.Settings)
-			if serr != nil {
-				return McpServerDTO{}, serr
-			}
-			cur.Settings, settingsChanged = stored, true
-		} else if cur.Settings, err = s.storedMcpSettings(cur.Kind, cur.Settings, req.Settings); err != nil {
-			return McpServerDTO{}, err
-		}
+	settingsChanged, err := s.applyMcpSettings(ctx, &cur, req.Settings)
+	if err != nil {
+		return McpServerDTO{}, err
 	}
 	cur.UpdatedAt = s.clock().UTC()
 	updated, err := s.routes.UpdateMcpServer(ctx, cur)
@@ -414,11 +431,72 @@ func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id 
 	}
 	if settingsChanged {
 		// transport, per_user and max_instances are part of the workload document.
-		if c, cerr := s.routes.WorkloadContainer(ctx, updated.ContainerID); cerr == nil {
-			s.workloadDocumentChanged(c.ServerID)
-		}
+		s.containerDocumentChanged(ctx, updated.ContainerID)
 	}
 	return s.mcpServerDTO(ctx, updated)
+}
+
+// checkMcpImmutable refuses a PATCH that changes the container, the slug or
+// the kind.
+func checkMcpImmutable(cur routing.McpServer, req McpServerRequest) error {
+	switch {
+	case req.ContainerID != nil && strings.TrimSpace(*req.ContainerID) != cur.ContainerID:
+		return ErrMcpContainerImmutable
+	case req.Slug != nil && strings.TrimSpace(*req.Slug) != cur.Slug:
+		return ErrMcpSlugImmutable
+	case req.Kind != "" && req.Kind != cur.Kind:
+		return ErrMcpKindInvalid
+	}
+	return nil
+}
+
+// applyMcpText applies a PATCH's name (empty: the slug) and description to cur
+// and validates them.
+func applyMcpText(cur *routing.McpServer, req McpServerRequest) error {
+	if req.Name != nil {
+		if cur.Name = strings.TrimSpace(*req.Name); cur.Name == "" {
+			cur.Name = cur.Slug
+		}
+	}
+	if req.Description != nil {
+		cur.Description = strings.TrimSpace(*req.Description)
+	}
+	return validateMcpText(cur.Name, cur.Description)
+}
+
+// applyMcpSettings stores a PATCH's settings (absent or null: kept) in cur.
+// containerChanged says a container server's settings were written.
+func (s *Service) applyMcpSettings(ctx context.Context, cur *routing.McpServer, req json.RawMessage) (containerChanged bool, err error) {
+	if raw := strings.TrimSpace(string(req)); raw == "" || raw == "null" {
+		return false, nil
+	}
+	if cur.Kind != mcpconf.KindContainer {
+		settings, err := s.storedMcpSettings(cur.Kind, cur.Settings, req)
+		if err != nil {
+			return false, err
+		}
+		cur.Settings = settings
+		return false, nil
+	}
+	c, err := s.routes.WorkloadContainer(ctx, cur.ContainerID)
+	if err != nil {
+		return false, err
+	}
+	stored, err := s.storedContainerMcpSettings(ctx, c, cur.Settings, req)
+	if err != nil {
+		return false, err
+	}
+	cur.Settings = stored
+	return true, nil
+}
+
+// containerDocumentChanged tells the workload layer that the document of the
+// server running containerID changed; a container that cannot be read is
+// skipped.
+func (s *Service) containerDocumentChanged(ctx context.Context, containerID string) {
+	if c, err := s.routes.WorkloadContainer(ctx, containerID); err == nil {
+		s.workloadDocumentChanged(c.ServerID)
+	}
 }
 
 // DeleteMcpServer removes an instance (admin). The store cascade drops its
@@ -444,9 +522,7 @@ func (s *Service) DeleteMcpServer(ctx context.Context, principal auth.Token, id 
 	}
 	s.mcpChange(McpChange{ServerIDs: []string{id}})
 	if srv.Kind == mcpconf.KindContainer {
-		if c, cerr := s.routes.WorkloadContainer(ctx, srv.ContainerID); cerr == nil {
-			s.workloadDocumentChanged(c.ServerID)
-		}
+		s.containerDocumentChanged(ctx, srv.ContainerID)
 	}
 	return nil
 }

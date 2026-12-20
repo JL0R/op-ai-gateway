@@ -153,69 +153,124 @@ func (s *Service) SetMyMcpCredentials(ctx context.Context, principal auth.Token,
 	for _, f := range cs.UserCredentials {
 		declared[f.Name] = true
 	}
-	for name, v := range values {
-		if !declared[name] {
-			return McpConnectionDTO{}, ErrMcpCredentialsInvalid
-		}
-		if v != nil && (len(*v) > maxMcpCredentialValueLen || strings.ContainsFunc(*v, isCredentialControlChar)) {
-			return McpConnectionDTO{}, ErrMcpCredentialsInvalid
-		}
+	if err := validateCredentialValues(declared, values); err != nil {
+		return McpConnectionDTO{}, err
 	}
-	// Read, merge and compare-and-set the version; a concurrent write of the same
-	// row makes the set conflict and the merge is redone on what is stored now.
-	var next map[string]string
-	for attempt := 0; ; attempt++ {
-		current, version, err := s.storedCredentialValues(ctx, principal.UserID, srv.ID)
-		if err != nil {
-			return McpConnectionDTO{}, err
-		}
-		next = make(map[string]string, len(current))
-		for name, sealed := range current {
-			if declared[name] { // a field dropped from the declaration loses its value
-				next[name] = sealed
-			}
-		}
-		changed := len(next) != len(current)
-		for name, v := range values {
-			switch {
-			case v == nil:
-			case *v == "":
-				if _, had := next[name]; had {
-					delete(next, name)
-					changed = true
-				}
-			default:
-				sealed, err := capture.SealSecret(s.cipher, s.settingsVolatile, *v)
-				if err != nil {
-					return McpConnectionDTO{}, err
-				}
-				next[name], changed = sealed, true
-			}
-		}
-		if !changed {
-			break
-		}
-		raw, err := json.Marshal(next)
-		if err != nil {
-			return McpConnectionDTO{}, err
-		}
-		_, err = s.routes.PutMcpUserCredentialsIf(ctx, routing.McpUserCredentials{
-			UserID: principal.UserID, ServerID: srv.ID, Values: raw, UpdatedAt: s.clock().UTC(),
-		}, version)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return McpConnectionDTO{}, ErrMcpServerNotFound
-		}
-		if !errors.Is(err, storeerr.ErrConflict) {
-			return McpConnectionDTO{}, err
-		}
-		if attempt >= maxMcpCredentialWriteTries {
-			return McpConnectionDTO{}, ErrMcpCredentialsConflict
-		}
+	next, err := s.writeMcpCredentials(ctx, principal.UserID, srv.ID, declared, values)
+	if err != nil {
+		return McpConnectionDTO{}, err
 	}
 	return mcpConnectionDTO(srv, cs, next), nil
+}
+
+// validateCredentialValues refuses a name the server does not declare and a
+// value over 4096 bytes or with a control character other than tab.
+func validateCredentialValues(declared map[string]bool, values map[string]*string) error {
+	for name, v := range values {
+		if !declared[name] {
+			return ErrMcpCredentialsInvalid
+		}
+		if v != nil && (len(*v) > maxMcpCredentialValueLen || strings.ContainsFunc(*v, isCredentialControlChar)) {
+			return ErrMcpCredentialsInvalid
+		}
+	}
+	return nil
+}
+
+// writeMcpCredentials reads, merges and compare-and-sets the user's stored
+// values; a concurrent write of the same row makes the set conflict and the
+// merge is redone on what is stored now, up to maxMcpCredentialWriteTries
+// retries (then ErrMcpCredentialsConflict). Nothing is written when the merge
+// changes nothing. It returns the values now stored.
+func (s *Service) writeMcpCredentials(ctx context.Context, userID, serverID string, declared map[string]bool, values map[string]*string) (map[string]string, error) {
+	for attempt := 0; attempt <= maxMcpCredentialWriteTries; attempt++ {
+		current, version, err := s.storedCredentialValues(ctx, userID, serverID)
+		if err != nil {
+			return nil, err
+		}
+		next, changed, err := s.mergeCredentialValues(current, declared, values)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return next, nil
+		}
+		stored, err := s.putMcpCredentialsIf(ctx, userID, serverID, next, version)
+		if err != nil {
+			return nil, err
+		}
+		if stored {
+			return next, nil
+		}
+	}
+	return nil, ErrMcpCredentialsConflict
+}
+
+// mergeCredentialValues is current with values applied (see
+// SetMyMcpCredentials); a field dropped from the declaration loses its value.
+// changed says the result differs from current.
+func (s *Service) mergeCredentialValues(current map[string]string, declared map[string]bool, values map[string]*string) (next map[string]string, changed bool, err error) {
+	next = make(map[string]string, len(current))
+	for name, sealed := range current {
+		if declared[name] {
+			next[name] = sealed
+		}
+	}
+	changed = len(next) != len(current)
+	for name, v := range values {
+		c, err := s.applyCredentialValue(next, name, v)
+		if err != nil {
+			return nil, false, err
+		}
+		if c {
+			changed = true
+		}
+	}
+	return next, changed, nil
+}
+
+// applyCredentialValue applies one written value to next: nil keeps the
+// stored value, "" clears it, anything else is sealed and replaces it. It
+// reports whether next changed.
+func (s *Service) applyCredentialValue(next map[string]string, name string, v *string) (bool, error) {
+	switch {
+	case v == nil:
+		return false, nil
+	case *v == "":
+		_, had := next[name]
+		delete(next, name)
+		return had, nil
+	default:
+		sealed, err := capture.SealSecret(s.cipher, s.settingsVolatile, *v)
+		if err != nil {
+			return false, err
+		}
+		next[name] = sealed
+		return true, nil
+	}
+}
+
+// putMcpCredentialsIf stores values if the row is still at version: stored is
+// false when a concurrent write got there first. A server that is gone is
+// ErrMcpServerNotFound.
+func (s *Service) putMcpCredentialsIf(ctx context.Context, userID, serverID string, values map[string]string, version int) (stored bool, err error) {
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return false, err
+	}
+	_, err = s.routes.PutMcpUserCredentialsIf(ctx, routing.McpUserCredentials{
+		UserID: userID, ServerID: serverID, Values: raw, UpdatedAt: s.clock().UTC(),
+	}, version)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, storeerr.ErrNotFound):
+		return false, ErrMcpServerNotFound
+	case errors.Is(err, storeerr.ErrConflict):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // McpInstanceEnv is the environment a per_user instance of srv is created with
@@ -253,23 +308,39 @@ func (s *Service) McpInstanceEnv(ctx context.Context, user auth.Token, srv routi
 	env = map[string]string{
 		"OP_USER_ID": u.ID, "OP_USER_EMAIL": u.Email, "OP_USER_NAME": u.DisplayName, "OP_USER_GROUPS": joined,
 	}
-	for _, f := range cs.UserCredentials {
-		plain := ""
-		if sealed[f.Name] != "" {
-			if plain, err = capture.OpenSecret(s.cipher, sealed[f.Name]); err != nil {
-				return nil, 0, "", err
-			}
-		}
-		if plain == "" {
-			if f.Required {
-				return nil, 0, "", ErrMcpCredentialsMissing
-			}
-			continue
-		}
-		env[f.Env] = plain
+	if err := s.openCredentialEnv(env, cs, sealed); err != nil {
+		return nil, 0, "", err
 	}
 	sum := sha256.Sum256([]byte(u.Email + "\n" + u.DisplayName + "\n" + joined))
 	return env, credVersion, hex.EncodeToString(sum[:]), nil
+}
+
+// openCredentialEnv adds the opened credential values to env under their
+// declared env names. A required field without a value is
+// ErrMcpCredentialsMissing.
+func (s *Service) openCredentialEnv(env map[string]string, cs mcpconf.ContainerSettings, sealed map[string]string) error {
+	for _, f := range cs.UserCredentials {
+		plain, err := s.openCredential(sealed[f.Name])
+		if err != nil {
+			return err
+		}
+		if plain != "" {
+			env[f.Env] = plain
+			continue
+		}
+		if f.Required {
+			return ErrMcpCredentialsMissing
+		}
+	}
+	return nil
+}
+
+// openCredential opens one sealed value; an empty one stays empty.
+func (s *Service) openCredential(sealed string) (string, error) {
+	if sealed == "" {
+		return "", nil
+	}
+	return capture.OpenSecret(s.cipher, sealed)
 }
 
 // userGroupNames is the sorted, de-duplicated names of the user and admin

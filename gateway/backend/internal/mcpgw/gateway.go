@@ -145,33 +145,7 @@ func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.Mc
 	}
 	var out []entry
 	for _, srv := range servers {
-		b := g.implementation(srv.Kind)
-		if b == nil {
-			g.logger().WarnContext(ctx, "mcp: no implementation for the server kind", "code", "mcp.server_kind_unavailable", "server_id", srv.ID, "kind", srv.Kind)
-			continue
-		}
-		tools, err := b.Tools(ctx, p, srv)
-		if err != nil {
-			g.logger().WarnContext(ctx, "mcp: listing a server's tools failed", "code", "mcp.tools_unavailable", "server_id", srv.ID, "error", err)
-			continue
-		}
-		for _, t := range tools {
-			name := t.Name
-			ok := validToolName(name)
-			if ok && prefixed {
-				name, ok = PrefixName(srv.Slug, t.Name)
-			}
-			if !ok {
-				g.logger().WarnContext(ctx, "mcp: tool left out, its name is too long or invalid", "code", "mcp.tool_name_too_long", "server_id", srv.ID, "server_slug", srv.Slug, "tool", truncateUTF8(t.Name, maxRecordedNameBytes))
-				continue
-			}
-			schema, ok := objectSchema(t.InputSchema)
-			if !ok {
-				g.logger().WarnContext(ctx, "mcp: tool left out, its input schema is not an object schema", "code", "mcp.tool_schema_invalid", "server_id", srv.ID, "tool", t.Name)
-				continue
-			}
-			out = append(out, entry{name: name, srv: srv, builtin: b, tool: t, schema: schema})
-		}
+		out = append(out, g.serverEntries(ctx, p, srv, prefixed)...)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].srv.Slug != out[j].srv.Slug {
@@ -180,6 +154,49 @@ func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.Mc
 		return out[i].tool.Name < out[j].tool.Name
 	})
 	return out
+}
+
+// serverEntries is srv's part of the catalog: nothing when its kind has no
+// implementation or its tools fail to list, and each tool that passes
+// toolEntry otherwise.
+func (g *Gateway) serverEntries(ctx context.Context, p Principal, srv routing.McpServer, prefixed bool) []entry {
+	b := g.implementation(srv.Kind)
+	if b == nil {
+		g.logger().WarnContext(ctx, "mcp: no implementation for the server kind", "code", "mcp.server_kind_unavailable", "server_id", srv.ID, "kind", srv.Kind)
+		return nil
+	}
+	tools, err := b.Tools(ctx, p, srv)
+	if err != nil {
+		g.logger().WarnContext(ctx, "mcp: listing a server's tools failed", "code", "mcp.tools_unavailable", "server_id", srv.ID, "error", err)
+		return nil
+	}
+	var out []entry
+	for _, t := range tools {
+		if e, ok := g.toolEntry(ctx, srv, b, t, prefixed); ok {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// toolEntry is the catalog entry of t, or false (logged) when its name breaks
+// the spec's rule or its input schema is not an object schema.
+func (g *Gateway) toolEntry(ctx context.Context, srv routing.McpServer, b Builtin, t Tool, prefixed bool) (entry, bool) {
+	name := t.Name
+	ok := validToolName(name)
+	if ok && prefixed {
+		name, ok = PrefixName(srv.Slug, t.Name)
+	}
+	if !ok {
+		g.logger().WarnContext(ctx, "mcp: tool left out, its name is too long or invalid", "code", "mcp.tool_name_too_long", "server_id", srv.ID, "server_slug", srv.Slug, "tool", truncateUTF8(t.Name, maxRecordedNameBytes))
+		return entry{}, false
+	}
+	schema, ok := objectSchema(t.InputSchema)
+	if !ok {
+		g.logger().WarnContext(ctx, "mcp: tool left out, its input schema is not an object schema", "code", "mcp.tool_schema_invalid", "server_id", srv.ID, "tool", t.Name)
+		return entry{}, false
+	}
+	return entry{name: name, srv: srv, builtin: b, tool: t, schema: schema}, true
 }
 
 // listWait says for which container servers without any list yet a request

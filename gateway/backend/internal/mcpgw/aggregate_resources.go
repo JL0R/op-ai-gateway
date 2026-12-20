@@ -169,37 +169,46 @@ func matchResourceTemplate(tail, tmpl string) (string, bool) {
 			out.WriteString(p.text)
 			continue
 		}
-		// An expression runs up to the next literal (the rest of the URI when
-		// none follows; a literal that ends the template must end the URI).
-		next := -1
-		for j := i + 1; j < len(parts); j++ {
-			if !parts[j].expr {
-				next = j
-				break
-			}
-		}
-		if next < 0 {
-			out.WriteString(tail[pos:])
-			pos = len(tail)
-			continue
-		}
-		esc := url.PathEscape(parts[next].text)
-		var idx int
-		if next == len(parts)-1 {
-			if !strings.HasSuffix(tail[pos:], esc) {
-				return "", false
-			}
-			idx = len(tail[pos:]) - len(esc)
-		} else if idx = strings.Index(tail[pos:], esc); idx < 0 {
+		n, ok := expressionLen(tail[pos:], parts, i)
+		if !ok {
 			return "", false
 		}
-		out.WriteString(tail[pos : pos+idx])
-		pos += idx
+		out.WriteString(tail[pos : pos+n])
+		pos += n
 	}
 	if pos != len(tail) {
 		return "", false
 	}
 	return out.String(), true
+}
+
+// expressionLen is how much of rest the expression parts[i] spans: up to the
+// next literal (all of rest when none follows; a literal that ends the
+// template must end the URI). It reports false when that literal is missing.
+func expressionLen(rest string, parts []templatePart, i int) (int, bool) {
+	next := nextLiteral(parts, i+1)
+	if next < 0 {
+		return len(rest), true
+	}
+	esc := url.PathEscape(parts[next].text)
+	if next == len(parts)-1 {
+		if !strings.HasSuffix(rest, esc) {
+			return 0, false
+		}
+		return len(rest) - len(esc), true
+	}
+	idx := strings.Index(rest, esc)
+	return idx, idx >= 0
+}
+
+// nextLiteral is the index of the first literal part at or after from, or -1.
+func nextLiteral(parts []templatePart, from int) int {
+	for j := from; j < len(parts); j++ {
+		if !parts[j].expr {
+			return j
+		}
+	}
+	return -1
 }
 
 // resolveResource maps a requested URI to the container server it belongs to

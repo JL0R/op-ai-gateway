@@ -192,24 +192,7 @@ func (r *Runtime) makeRoom(p *ctr) error {
 	if limit <= 0 {
 		limit = defaultMaxInstances
 	}
-	total, stopping := 0, false
-	var idle *ctr
-	for _, c := range r.ctrs {
-		if c.parent != p.id {
-			continue
-		}
-		total++
-		if c.removed {
-			stopping = true
-			continue
-		}
-		if c.state != StateRunning || c.busy || c.pins > 0 || len(c.waiters) > 0 {
-			continue
-		}
-		if idle == nil || c.lastUsed.Before(idle.lastUsed) || (c.lastUsed.Equal(idle.lastUsed) && c.id < idle.id) {
-			idle = c
-		}
-	}
+	total, stopping, idle := r.instanceCensus(p)
 	if total < limit {
 		return nil
 	}
@@ -222,6 +205,39 @@ func (r *Runtime) makeRoom(p *ctr) error {
 	idle.removed = true
 	r.reconcile(idle)
 	return ErrUnavailable{Reason: ReasonInstanceStopping}
+}
+
+// instanceCensus counts the instances of p (an evicted one included), says
+// whether one is stopping, and picks the least recently used idle one (ties:
+// the lowest id), nil when none is idle.
+func (r *Runtime) instanceCensus(p *ctr) (total int, stopping bool, idle *ctr) {
+	for _, c := range r.ctrs {
+		if c.parent != p.id {
+			continue
+		}
+		total++
+		if c.removed {
+			stopping = true
+			continue
+		}
+		if !c.idleInstance() {
+			continue
+		}
+		if idle == nil || c.usedBefore(idle) {
+			idle = c
+		}
+	}
+	return total, stopping, idle
+}
+
+// idleInstance reports a running instance with no call, pin or waiter.
+func (c *ctr) idleInstance() bool {
+	return c.state == StateRunning && !c.busy && c.pins == 0 && len(c.waiters) == 0
+}
+
+// usedBefore orders instances by last use, then by id.
+func (c *ctr) usedBefore(o *ctr) bool {
+	return c.lastUsed.Before(o.lastUsed) || (c.lastUsed.Equal(o.lastUsed) && c.id < o.id)
 }
 
 // dropStaleInstances removes the instances whose definition is gone, changed
