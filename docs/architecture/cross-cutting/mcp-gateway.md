@@ -342,26 +342,31 @@ open-websearch project does (`duckduckgo.go`, `duckduckgo_script.go`):
   URL on `https://links.duckduckgo.com` with the path `/d.js` and no userinfo is followed, so the page
   can never send the gateway elsewhere. The script answers JSONP
   (`DDG.pageLayout.load('d', [...])`); each entry's `t`, `u` and `a` become title, URL and snippet
-  (markup stripped), the "next page" entry (`n`) and entries without an absolute `http(s)` URL are
-  skipped. A second page (offset `s`) is read when the first did not bring the requested count, never
-  more than two.
+  (markup stripped), the "next page" entry (`n`) is skipped and an entry without an absolute
+  `http(s)` URL is no hit. A second page is read when the first did not bring the requested count,
+  never more than two; its offset `s` counts the first page's entries, as DuckDuckGo does.
 - **Fallback: the HTML page.** When the primary path fails or brings no hit, the query is posted as a
   form to `https://html.duckduckgo.com/html/`, as that page's own search form does, with the
   User-Agent `Apifox/1.0.0 (https://apifox.com)` that open-websearch sends there, and the result list
   is parsed.
 - **No cookies, no solving.** No cookie is kept between requests, no proxy is rotated and no challenge
-  is ever answered: a challenge on both paths is a block.
+  is ever answered.
+- **One time budget.** After its throttle slot a search has 15 s in total (the provider timeout), of
+  which the primary path may use half, so a hanging result page still leaves the fallback time. A
+  search makes at most three requests: the result page and one or two script pages, or the result
+  page, one script page and the fallback.
 - **Self-throttling**, shared by all instances in the process: at most one search per 2 s and 20 per
   minute. A search waits for its slot for up to 10 s, then fails with `provider_rate_limited`.
 - **Blocks.** A challenge page (the `anomaly-modal` markup) or an HTTP `202`, `403` or `429` on the
-  fallback is `provider_blocked`, never an empty result. After one, the provider backs off for 10 minutes and every
+  fallback is `provider_blocked`, never an empty result. A `202`, `403` or `429` on the primary path
+  is a block too when the fallback then fails in any way; when the fallback brings hits, it is not. After one, the provider backs off for 10 minutes and every
   call fails fast with `provider_blocked` and without a request. The time of the last block is shown
   on the instance (`provider_blocked_at`, read through `websearch.DuckDuckGoLastBlock`).
 - **The parsers** are covered by recorded fixture pages (results, challenge, no container) and by a
   local stand-in for the result page, the results script and the HTML page. A fallback page with no
   result container at all is `provider_unavailable`, not "no results", so a layout change stays
-  visible; a container with no result is an honest empty list. A search costs up to four requests
-  (result page, two script pages, fallback) but one slot of the self-throttle.
+  visible; a container with no result is an honest empty list. A search takes one slot of the
+  self-throttle, whatever the number of its requests.
 
 ### 8.5 `web_fetch`
 

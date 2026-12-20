@@ -39,7 +39,10 @@ var errNoScript = errors.New("duckduckgo: no results script")
 
 var (
 	ddgScriptURLPattern = regexp.MustCompile(`https://links\.duckduckgo\.com/d\.js\?[^"'\s<>]+`)
-	ddgJSONPPattern     = regexp.MustCompile(`(?s)DDG\.pageLayout\.load\('d',\s*(\[.*?\])\s*\);`)
+	// ddgPayloadStart marks where the results array of the JSONP answer
+	// begins; the array itself is read by a JSON decoder, so a "]);" inside
+	// a string cannot cut it short.
+	ddgPayloadStart = regexp.MustCompile(`DDG\.pageLayout\.load\('d',\s*`)
 )
 
 // ddgItem is one entry of the results script's payload. An entry with n set is
@@ -158,9 +161,13 @@ func findResultsScript(page []byte, origin *url.URL) (*url.URL, bool) {
 		}
 		return true
 	})
-	candidates = append(candidates, ddgScriptURLPattern.FindAllString(string(page), -1)...)
+	// The parser has decoded the attributes already; a URL found in the raw
+	// markup still carries its entities.
+	for _, raw := range ddgScriptURLPattern.FindAllString(string(page), -1) {
+		candidates = append(candidates, html.UnescapeString(raw))
+	}
 	for _, c := range candidates {
-		if u, ok := trustedScriptURL(html.UnescapeString(c), origin); ok {
+		if u, ok := trustedScriptURL(c, origin); ok {
 			return u, true
 		}
 	}
@@ -195,24 +202,25 @@ func effectivePort(u *url.URL) string {
 }
 
 // readScriptPages reads up to ddgMaxScriptPages pages of the results script,
-// moving the offset (s) on by the hits of each page, until want hits are in
-// hand or a page brings none.
+// moving the offset (s) on by the entries of each page (hit or not, as
+// DuckDuckGo counts them), until want hits are in hand or a page brings no
+// entry.
 func (d *duckDuckGo) readScriptPages(ctx context.Context, script *url.URL, want int) ([]Hit, error) {
 	var hits []Hit
 	offset := 0
 	for page := 0; page < ddgMaxScriptPages; page++ {
-		got, err := d.readScriptPage(ctx, script, offset)
+		got, entries, err := d.readScriptPage(ctx, script, offset)
 		if err != nil {
 			if len(hits) > 0 {
 				break
 			}
 			return nil, err
 		}
-		if len(got) == 0 {
+		if entries == 0 {
 			break
 		}
 		hits = append(hits, got...)
-		offset += len(got)
+		offset += entries
 		if want > 0 && len(hits) >= want {
 			break
 		}
@@ -220,15 +228,16 @@ func (d *duckDuckGo) readScriptPages(ctx context.Context, script *url.URL, want 
 	return hits, nil
 }
 
-// readScriptPage fetches one page of the results script at offset.
-func (d *duckDuckGo) readScriptPage(ctx context.Context, script *url.URL, offset int) ([]Hit, error) {
+// readScriptPage fetches one page of the results script at offset and
+// returns its hits and its number of entries.
+func (d *duckDuckGo) readScriptPage(ctx context.Context, script *url.URL, offset int) ([]Hit, int, error) {
 	u := *script
 	vals := u.Query()
 	vals.Set("s", strconv.Itoa(offset))
 	u.RawQuery = vals.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, ErrProviderUnavailable
+		return nil, 0, ErrProviderUnavailable
 	}
 	setBrowserHeaders(req, "*/*")
 	req.Header.Set("Sec-Fetch-Site", "same-site")
@@ -236,37 +245,39 @@ func (d *duckDuckGo) readScriptPage(ctx context.Context, script *url.URL, offset
 	req.Header.Set("Sec-Fetch-Dest", "script")
 	body, err := d.fetchOK(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	return parseResultsScript(body)
 }
 
-// parseResultsScript reads the hits of a results-script answer. A body without
-// the JSONP payload is ErrProviderUnavailable; the "next page" marker and
-// entries without a title or an absolute http(s) URL are skipped. Markup in
-// titles and abstracts is stripped.
-func parseResultsScript(body []byte) ([]Hit, error) {
-	m := ddgJSONPPattern.FindSubmatch(body)
-	if m == nil {
-		return nil, ErrProviderUnavailable
+// parseResultsScript reads a results-script answer: its hits and its number of
+// entries (the "next page" marker not counted). A body without the JSONP
+// payload is ErrProviderUnavailable; entries without a title or an absolute
+// http(s) URL are no hit. Markup in titles and abstracts is stripped.
+func parseResultsScript(body []byte) ([]Hit, int, error) {
+	loc := ddgPayloadStart.FindIndex(body)
+	if loc == nil {
+		return nil, 0, ErrProviderUnavailable
 	}
 	var items []ddgItem
-	if err := json.Unmarshal(m[1], &items); err != nil {
-		return nil, ErrProviderUnavailable
+	if err := json.NewDecoder(bytes.NewReader(body[loc[1]:])).Decode(&items); err != nil {
+		return nil, 0, ErrProviderUnavailable
 	}
 	hits := make([]Hit, 0, len(items))
+	entries := 0
 	for _, it := range items {
+		if it.Next != "" {
+			continue
+		}
+		entries++
 		if h, ok := scriptHit(it); ok {
 			hits = append(hits, h)
 		}
 	}
-	return hits, nil
+	return hits, entries, nil
 }
 
 func scriptHit(it ddgItem) (Hit, bool) {
-	if it.Next != "" {
-		return Hit{}, false
-	}
 	title := plainText(it.Title)
 	u, err := url.Parse(it.URL)
 	if title == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"golang.org/x/net/html"
 )
@@ -17,28 +18,40 @@ import (
 // duckDuckGo searches DuckDuckGo the way open-websearch does: first the
 // results script of the regular result page, requested with browser headers
 // (duckduckgo_script.go); when that yields nothing, the HTML-only result page by
-// form POST. It keeps no cookies and never solves a challenge; a challenge on
-// both paths is a block.
+// form POST. It keeps no cookies and never solves a challenge.
 type duckDuckGo struct {
 	client       *http.Client
 	mainEndpoint string   // the regular result page
 	scriptOrigin *url.URL // the only origin a results script is fetched from
 	htmlEndpoint string   // the HTML-only result page (fallback)
 	gate         *ddgGate
+	// searchBudget bounds a whole search after its throttle slot, and
+	// primaryBudget the primary path within it, so the fallback keeps time.
+	searchBudget, primaryBudget time.Duration
 }
 
-// ddgHTMLUserAgent is the User-Agent of the HTML fallback, as open-websearch
-// sends it.
-const ddgHTMLUserAgent = "Apifox/1.0.0 (https://apifox.com)"
+const (
+	// ddgHTMLUserAgent is the User-Agent of the HTML fallback, as
+	// open-websearch sends it.
+	ddgHTMLUserAgent = "Apifox/1.0.0 (https://apifox.com)"
+	// ddgSearchBudget and ddgPrimaryBudget are the production budgets: a
+	// search takes no longer than one provider request did before.
+	ddgSearchBudget  = ProviderTimeout
+	ddgPrimaryBudget = ProviderTimeout / 2
+)
 
 func (d *duckDuckGo) Search(ctx context.Context, q Query) ([]Hit, error) {
 	if err := d.gate.wait(ctx); err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, d.searchBudget)
+	defer cancel()
 	df := freshnessParam(q.Freshness, "d", "w", "m", "y")
-	hits, err := d.searchScript(ctx, q, df)
+	hits, err := d.searchPrimary(ctx, q, df)
 	if err != nil || len(hits) == 0 {
-		hits, err = d.searchHTML(ctx, q, df)
+		var fallbackErr error
+		hits, fallbackErr = d.searchHTML(ctx, q, df)
+		err = ddgOutcome(err, fallbackErr)
 	}
 	if errors.Is(err, ErrProviderBlocked) {
 		d.gate.blocked()
@@ -50,6 +63,23 @@ func (d *duckDuckGo) Search(ctx context.Context, q Query) ([]Hit, error) {
 		hits = hits[:q.Count]
 	}
 	return hits, nil
+}
+
+// searchPrimary runs the primary path within its share of the budget.
+func (d *duckDuckGo) searchPrimary(ctx context.Context, q Query, df string) ([]Hit, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.primaryBudget)
+	defer cancel()
+	return d.searchScript(ctx, q, df)
+}
+
+// ddgOutcome is the error of a search that needed the fallback: the
+// fallback's, except that a block on the primary path stands when the
+// fallback failed too, so the back-off starts.
+func ddgOutcome(primary, fallback error) error {
+	if fallback != nil && errors.Is(primary, ErrProviderBlocked) {
+		return ErrProviderBlocked
+	}
+	return fallback
 }
 
 // searchHTML posts the query to the HTML-only result page, as its own search

@@ -178,7 +178,10 @@ func newProvider(client *http.Client, set mcpconf.WebSearchSettings, ep endpoint
 		if err != nil || origin.Host == "" {
 			return nil, ErrProviderUnavailable
 		}
-		return &duckDuckGo{client: c, mainEndpoint: ep.ddgMain, scriptOrigin: origin, htmlEndpoint: ep.ddg, gate: gate}, nil
+		return &duckDuckGo{
+			client: c, mainEndpoint: ep.ddgMain, scriptOrigin: origin, htmlEndpoint: ep.ddg, gate: gate,
+			searchBudget: ddgSearchBudget, primaryBudget: ddgPrimaryBudget,
+		}, nil
 	}
 	return nil, ErrProviderUnavailable
 }

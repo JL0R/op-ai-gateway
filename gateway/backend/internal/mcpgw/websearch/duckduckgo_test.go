@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"op-ai-gateway/internal/mcpconf"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -116,8 +115,11 @@ type ddgStub struct {
 
 	mu          sync.Mutex
 	mainStatus  int
-	mainPage    string // "{origin}" is replaced by the stub's URL
-	scriptPages []string
+	mainPage    string // "{origin}" is the stub's URL, "{alias}" the same server as localhost
+	mainDelay   time.Duration
+	scriptPages []string // served in request order
+	scriptCalls int
+	htmlDelay   time.Duration
 	htmlStatus  int
 	htmlPage    []byte
 	reqs        []*http.Request
@@ -135,6 +137,16 @@ func newDDGStub(t *testing.T) *ddgStub {
 func (st *ddgStub) serve(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	st.mu.Lock()
+	delay := map[string]time.Duration{"/": st.mainDelay, "/html/": st.htmlDelay}[r.URL.Path]
+	st.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(delay):
+		}
+	}
+	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.reqs = append(st.reqs, r)
 	st.forms = append(st.forms, r.Form)
@@ -142,21 +154,15 @@ func (st *ddgStub) serve(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/":
 		w.WriteHeader(st.mainStatus)
-		_, _ = w.Write([]byte(strings.ReplaceAll(st.mainPage, "{origin}", st.srv.URL)))
+		page := strings.ReplaceAll(st.mainPage, "{origin}", st.srv.URL)
+		page = strings.ReplaceAll(page, "{alias}", strings.Replace(st.srv.URL, "127.0.0.1", "localhost", 1))
+		_, _ = w.Write([]byte(page))
 	case "/d.js":
-		off, _ := strconv.Atoi(r.URL.Query().Get("s"))
-		page := len(st.scriptPages) // past the last page: an empty payload
-		for i, n := 0, 0; i < len(st.scriptPages); i++ {
-			if n == off {
-				page = i
-				break
-			}
-			n += strings.Count(st.scriptPages[i], `"u":`)
+		body := `if (DDG.pageLayout) DDG.pageLayout.load('d',[]);` // past the last page
+		if st.scriptCalls < len(st.scriptPages) {
+			body = st.scriptPages[st.scriptCalls]
 		}
-		body := `if (DDG.pageLayout) DDG.pageLayout.load('d',[]);`
-		if page < len(st.scriptPages) {
-			body = st.scriptPages[page]
-		}
+		st.scriptCalls++
 		_, _ = w.Write([]byte(body))
 	case "/html/":
 		w.WriteHeader(st.htmlStatus)
@@ -215,17 +221,19 @@ const ddgMainWithPreload = `<html><head><link rel="preload" href="{origin}/d.js?
 func TestDuckDuckGoScriptPath(t *testing.T) {
 	st := newDDGStub(t)
 	st.mainPage = ddgMainWithPreload
-	st.scriptPages = []string{ddgScript(ddgEntry(1), ddgEntry(2), `{"t":"skip","u":"javascript:alert(1)"}`, `{"n":"/d.js?s=2"}`)}
+	st.scriptPages = []string{ddgScript(ddgEntry(1), ddgEntry(2), `{"t":"skip","u":"javascript:alert(1)"}`,
+		`{"t":"Brackets ]); inside","u":"https://example.org/b","a":"x"}`, `{"n":"/d.js?s=2"}`)}
 	jar, _ := cookiejar.New(nil) // the provider client must not use it
 	p, _ := st.provider(t, &http.Client{Jar: jar})
 
-	hits, err := p.Search(context.Background(), Query{Text: "go", Count: 5})
+	hits, err := p.Search(context.Background(), Query{Text: "go", Count: 5, Freshness: "day"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []Hit{
 		{Title: "Result 1 & more", URL: "https://example.org/1", Snippet: "About result 1."},
 		{Title: "Result 2 & more", URL: "https://example.org/2", Snippet: "About result 2."},
+		{Title: "Brackets ]); inside", URL: "https://example.org/b", Snippet: "x"},
 	}
 	if fmt.Sprint(hits) != fmt.Sprint(want) {
 		t.Fatalf("hits %+v, want %+v", hits, want)
@@ -236,7 +244,7 @@ func TestDuckDuckGoScriptPath(t *testing.T) {
 
 	main := st.requests("/")[0]
 	q := main.URL.Query()
-	if main.Method != http.MethodGet || q.Get("q") != "go" || q.Get("t") != "h_" || q.Get("ia") != "web" {
+	if main.Method != http.MethodGet || q.Get("q") != "go" || q.Get("t") != "h_" || q.Get("ia") != "web" || q.Get("df") != "d" {
 		t.Errorf("result page request %s %s", main.Method, main.URL)
 	}
 	for k, v := range map[string]string{
@@ -264,16 +272,25 @@ func TestDuckDuckGoScriptPath(t *testing.T) {
 func TestDuckDuckGoScriptPages(t *testing.T) {
 	st := newDDGStub(t)
 	st.mainPage = ddgMainWithPreload
-	st.scriptPages = []string{ddgScript(ddgEntry(1), ddgEntry(2), ddgEntry(3)), ddgScript(ddgEntry(4), ddgEntry(5), ddgEntry(6)), ddgScript(ddgEntry(7))}
+	// The first page has three entries but two hits: the next offset counts
+	// entries, as DuckDuckGo does.
+	st.scriptPages = []string{
+		ddgScript(ddgEntry(1), ddgEntry(2), `{"t":"No address","u":""}`, `{"n":"/d.js?s=3"}`),
+		ddgScript(ddgEntry(4), ddgEntry(5), ddgEntry(6)),
+		ddgScript(ddgEntry(7)),
+	}
 	p, _ := st.provider(t, nil)
 
 	hits, err := p.Search(context.Background(), Query{Text: "go", Count: 5})
-	if err != nil || len(hits) != 5 || hits[4].URL != "https://example.org/5" {
+	if err != nil || len(hits) != 5 || hits[4].URL != "https://example.org/6" {
 		t.Fatalf("hits %+v (%v)", hits, err)
 	}
 	reqs := st.requests("/d.js")
-	if len(reqs) != 2 || reqs[1].URL.Query().Get("s") != "3" {
-		t.Fatalf("script pages: %d, second offset %q", len(reqs), reqs[len(reqs)-1].URL.Query().Get("s"))
+	if len(reqs) != 2 {
+		t.Fatalf("%d script pages, want 2", len(reqs))
+	}
+	if got := reqs[1].URL.Query().Get("s"); got != "3" {
+		t.Fatalf("second offset %q, want 3", got)
 	}
 
 	// Never more than ddgMaxScriptPages pages, however many hits are wanted.
@@ -281,7 +298,7 @@ func TestDuckDuckGoScriptPages(t *testing.T) {
 	st2.mainPage = ddgMainWithPreload
 	st2.scriptPages = st.scriptPages
 	p2, _ := st2.provider(t, nil)
-	if hits, err := p2.Search(context.Background(), Query{Text: "go", Count: 20}); err != nil || len(hits) != 6 {
+	if hits, err := p2.Search(context.Background(), Query{Text: "go", Count: 20}); err != nil || len(hits) != 5 {
 		t.Fatalf("capped pages: %d hits (%v)", len(hits), err)
 	}
 	if n := len(st2.requests("/d.js")); n != ddgMaxScriptPages {
@@ -301,6 +318,11 @@ func TestDuckDuckGoFindsTheScriptThreeWays(t *testing.T) {
 		if !ok || u.Query().Get("vqd") != "1" || u.Query().Get("q") != "a" {
 			t.Errorf("%s: %v %v", name, u, ok)
 		}
+	}
+	// An attribute is decoded once: "&amp;amp;" stays "&amp;".
+	u, ok := findResultsScript([]byte(`<link rel="preload" href="https://links.duckduckgo.com/d.js?q=a&amp;amp;b=1">`), origin)
+	if !ok || u.RawQuery != "q=a&amp;b=1" {
+		t.Errorf("decoded twice: %v %v", u, ok)
 	}
 }
 
@@ -337,9 +359,14 @@ func TestDuckDuckGoFallsBackToTheHTMLPage(t *testing.T) {
 			st.mainPage = string(fixture(t, "ddg_challenge.html"))
 		},
 		"no script on the result page": func(st *ddgStub) { st.mainPage = `<html><body>no preload</body></html>` },
-		"foreign script":               func(st *ddgStub) { st.mainPage = `<link rel="preload" href="https://evil.test/d.js?q=a">` },
-		"unreadable script":            func(st *ddgStub) { st.mainPage = ddgMainWithPreload; st.scriptPages = []string{"garbage"} },
-		"script without hits":          func(st *ddgStub) { st.mainPage = ddgMainWithPreload },
+		"foreign script": func(st *ddgStub) {
+			// The same server under another host name, serving hits: only the
+			// trust check keeps the provider from fetching it.
+			st.mainPage = `<link rel="preload" href="{alias}/d.js?q=a">`
+			st.scriptPages = []string{ddgScript(ddgEntry(1))}
+		},
+		"unreadable script":   func(st *ddgStub) { st.mainPage = ddgMainWithPreload; st.scriptPages = []string{"garbage"} },
+		"script without hits": func(st *ddgStub) { st.mainPage = ddgMainWithPreload },
 	}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -357,6 +384,9 @@ func TestDuckDuckGoFallsBackToTheHTMLPage(t *testing.T) {
 			reqs := st.requests("/html/")
 			if len(reqs) != 1 {
 				t.Fatalf("%d HTML requests", len(reqs))
+			}
+			if name == "foreign script" && len(st.requests("/d.js")) != 0 {
+				t.Error("a script on another host was fetched")
 			}
 			r, form := reqs[0], st.lastForm()
 			if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" ||
@@ -415,5 +445,49 @@ func TestDuckDuckGoThroughTheServer(t *testing.T) {
 	hits, err := s.Search(context.Background(), srv, "go", 3, "")
 	if err != nil || len(hits) != 2 {
 		t.Fatalf("hits %+v (%v)", hits, err)
+	}
+}
+
+func TestDuckDuckGoPrimaryBlockStandsWhenTheFallbackFails(t *testing.T) {
+	st := newDDGStub(t)
+	st.mainStatus = http.StatusAccepted
+	st.mainPage = string(fixture(t, "ddg_challenge.html"))
+	st.htmlStatus = http.StatusInternalServerError
+	p, g := st.provider(t, nil)
+	if _, err := p.Search(context.Background(), Query{Text: "go", Count: 3}); !errors.Is(err, ErrProviderBlocked) {
+		t.Fatalf("challenged result page, failing fallback: %v", err)
+	}
+	if g.lastBlocked().IsZero() {
+		t.Error("the back-off must start")
+	}
+}
+
+func TestDuckDuckGoSearchBudget(t *testing.T) {
+	// A result page that hangs costs the primary path's share only; the
+	// fallback still answers.
+	st := newDDGStub(t)
+	st.mainDelay = 5 * time.Second
+	st.mainPage = ddgMainWithPreload
+	st.htmlPage = fixture(t, "ddg_results.html")
+	p, _ := st.provider(t, nil)
+	p.searchBudget, p.primaryBudget = 3*time.Second, 100*time.Millisecond
+	start := time.Now()
+	hits, err := p.Search(context.Background(), Query{Text: "go", Count: 3})
+	if err != nil || len(hits) != 3 {
+		t.Fatalf("hits %+v (%v)", hits, err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("took %v: the primary path overran its share", d)
+	}
+
+	// Both paths hanging end at the search budget, as provider_unavailable.
+	st.htmlDelay = 5 * time.Second
+	p.searchBudget = 300 * time.Millisecond
+	start = time.Now()
+	if _, err := p.Search(context.Background(), Query{Text: "go", Count: 3}); !errors.Is(err, ErrProviderUnavailable) {
+		t.Errorf("both hanging: %v", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("took %v, want about the 300 ms budget", d)
 	}
 }
