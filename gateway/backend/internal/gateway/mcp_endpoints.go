@@ -164,13 +164,7 @@ func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, head
 	if every <= 0 {
 		every = mcpRecheckEvery
 	}
-	var known []mcpEntry
-	haveKnown := false
-	if slug == "" {
-		if set, err := s.mcpEffectiveSet(ctx, admitted); err == nil {
-			known, haveKnown = set, true
-		}
-	}
+	known, haveKnown := s.initialMCPSet(ctx, admitted, slug)
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
@@ -179,16 +173,7 @@ func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, head
 			return
 		case <-ticker.C:
 		}
-		token, reason := s.mcpRefusal(ctx, admitted, header, slug)
-		var set []mcpEntry
-		if reason == "" {
-			var err error
-			if set, err = s.mcpEffectiveSet(ctx, token); err != nil {
-				reason = "grant_check_failed"
-			} else {
-				reason = mcpSetRefusal(slug, set, haveKnown && len(known) > 0)
-			}
-		}
+		token, set, reason := s.mcpStreamCheck(ctx, admitted, header, slug, haveKnown && len(known) > 0)
 		if ctx.Err() != nil {
 			return
 		}
@@ -198,11 +183,46 @@ func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, head
 			return
 		}
 		if slug == "" {
-			if haveKnown && !slices.Equal(known, set) {
-				s.mcp.NotifyChanged(mcpgw.Change{TokenIDs: []string{token.ID}})
-			}
+			s.notifyMCPSetChanged(token, known, haveKnown, set)
 			known, haveKnown = set, true
 		}
+	}
+}
+
+// initialMCPSet is the effective set an /mcp stream starts from (have is false
+// when it cannot be read); a /mcp/<slug> stream tracks no set.
+func (s *Server) initialMCPSet(ctx context.Context, admitted auth.Token, slug string) (set []mcpEntry, have bool) {
+	if slug != "" {
+		return nil, false
+	}
+	set, err := s.mcpEffectiveSet(ctx, admitted)
+	if err != nil {
+		return nil, false
+	}
+	return set, true
+}
+
+// mcpStreamCheck is one re-check of an open /mcp request: the freshly resolved
+// token, its effective set, and the reason the request must end ("" while it
+// may stay open). wasNonEmpty says the /mcp stream's last known set had
+// servers.
+func (s *Server) mcpStreamCheck(ctx context.Context, admitted auth.Token, header, slug string, wasNonEmpty bool) (auth.Token, []mcpEntry, string) {
+	token, reason := s.mcpRefusal(ctx, admitted, header, slug)
+	if reason != "" {
+		return token, nil, reason
+	}
+	set, err := s.mcpEffectiveSet(ctx, token)
+	if err != nil {
+		return token, nil, "grant_check_failed"
+	}
+	return token, set, mcpSetRefusal(slug, set, wasNonEmpty)
+}
+
+// notifyMCPSetChanged tells an /mcp stream tools/list_changed when its
+// effective set differs from the last known one.
+func (s *Server) notifyMCPSetChanged(token auth.Token, known []mcpEntry, haveKnown bool, set []mcpEntry) {
+	if haveKnown && !slices.Equal(known, set) {
+		s.mcp.NotifyChanged(mcpgw.Change{TokenIDs: []string{token.ID}})
 	}
 }
 
