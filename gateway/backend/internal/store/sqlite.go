@@ -51,11 +51,23 @@ func OpenSQLite(path string) (*SQLStore, error) {
 	return &SQLStore{db: db, dl: sqliteDialect{}}, nil
 }
 
+// sqliteDSN is the connection string of every pooled connection.
+//
+// busy_timeout lets a statement wait up to 5 s for another connection's lock.
+// _txlock=immediate makes every transaction not begun ReadOnly start with
+// BEGIN IMMEDIATE, so it takes the write lock up front, where that wait
+// applies. A DEFERRED transaction holds only a read lock after its first read,
+// and when its first write then finds the write lock taken, SQLite returns
+// SQLITE_BUSY at once without calling the busy handler, because waiting while
+// holding a read lock could deadlock. Most write transactions here read first
+// (an existence check, a compare-and-set), so under any concurrent writer they
+// failed outright instead of waiting.
 func sqliteDSN(path string) string {
 	u := url.URL{Scheme: "file", Path: path}
 	q := u.Query()
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_txlock", "immediate")
 	u.RawQuery = q.Encode()
 	return u.String()
 }

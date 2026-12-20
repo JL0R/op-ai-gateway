@@ -56,7 +56,12 @@ whether it is talking to memory, SQLite, or PostgreSQL.
   default profile.
 - **`sqlite`** — a single file opened via `store.OpenSQLite` (driver
   `modernc.org/sqlite`, pure Go, no cgo), with `foreign_keys(1)` and
-  `busy_timeout(5000)` pragmas set on the DSN.
+  `busy_timeout(5000)` pragmas and `_txlock=immediate` set on the DSN. The
+  last makes every transaction not begun `ReadOnly` start with
+  `BEGIN IMMEDIATE`: a deferred transaction that reads before it writes gets
+  `SQLITE_BUSY` at once when another connection holds the write lock (SQLite
+  skips the busy handler there to avoid a deadlock), while one that takes the
+  write lock at `BEGIN` waits it out under the busy timeout.
 - **`postgres`** — opened via `store.OpenPostgres` (driver
   `github.com/jackc/pgx/v5/stdlib`), a bounded pool (20 max open, 4 max idle,
   5-minute idle timeout) and a bounded ping-retry loop so the gateway
