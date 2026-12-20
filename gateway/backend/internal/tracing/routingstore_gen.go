@@ -1732,6 +1732,18 @@ func (_d *RoutingStoreWithTracing) PruneOAuthClients(ctx context.Context, unused
 	return _d.Store.PruneOAuthClients(ctx, unusedBefore)
 }
 
+func (_d *RoutingStoreWithTracing) PruneOAuthGrants(ctx context.Context, now time.Time, createdBefore time.Time) (i1 int64, err error) {
+	ctx, span := Start(ctx, "routing.Store.PruneOAuthGrants")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PruneOAuthGrants(ctx, now, createdBefore)
+}
+
 func (_d *RoutingStoreWithTracing) PruneRPCSessions(ctx context.Context, before time.Time) (err error) {
 	ctx, span := Start(ctx, "routing.Store.PruneRPCSessions")
 	defer span.End()

@@ -174,6 +174,32 @@ func (m *MemoryStore) DeleteOAuthGrant(_ context.Context, id string) error {
 	return nil
 }
 
+// PruneOAuthGrants deletes the grants created before createdBefore that have no
+// token unexpired at now, and their tokens.
+func (m *MemoryStore) PruneOAuthGrants(_ context.Context, now, createdBefore time.Time) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	live := map[string]bool{}
+	for _, t := range m.oauthTokens {
+		if t.ExpiresAt.After(now) {
+			live[t.GrantID] = true
+		}
+	}
+	swept := map[string]bool{}
+	for id, g := range m.oauthGrants {
+		if g.CreatedAt.Before(createdBefore) && !live[id] {
+			delete(m.oauthGrants, id)
+			swept[id] = true
+		}
+	}
+	for h, t := range m.oauthTokens {
+		if swept[t.GrantID] {
+			delete(m.oauthTokens, h)
+		}
+	}
+	return int64(len(swept)), nil
+}
+
 // InsertOAuthCode mirrors the SQL insert: a duplicate hash is ErrConflict.
 func (m *MemoryStore) InsertOAuthCode(_ context.Context, c OAuthCode) error {
 	m.mu.Lock()

@@ -81,6 +81,18 @@ func (s *SQLStore) PruneOAuthClients(ctx context.Context, unusedBefore time.Time
 	return res.RowsAffected()
 }
 
+// PruneOAuthGrants deletes the grants created before createdBefore that have no
+// token unexpired at now; their tokens go with them (the foreign key cascades).
+func (s *SQLStore) PruneOAuthGrants(ctx context.Context, now, createdBefore time.Time) (int64, error) {
+	res, err := s.exec(ctx, `delete from oauth_grants where created_at < ?
+		and not exists (select 1 from oauth_tokens t where t.grant_id = oauth_grants.id and t.expires_at > ?)`,
+		createdBefore.UTC(), now.UTC())
+	if err != nil {
+		return 0, fmt.Errorf("prune oauth grants: %w", err)
+	}
+	return res.RowsAffected()
+}
+
 // CreateOAuthGrant stores the grant. A duplicate id is ErrConflict; an unknown
 // user or parent token is ErrNotFound.
 func (s *SQLStore) CreateOAuthGrant(ctx context.Context, g routing.OAuthGrant) (routing.OAuthGrant, error) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/config"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -363,6 +364,8 @@ type fakeMcpPruner struct {
 	imageNows  []time.Time
 	oauthNows  []time.Time
 	clientCuts []time.Time
+	grantCalls [][2]time.Time // now, createdBefore
+	order      []string
 }
 
 func (f *fakeMcpPruner) PruneOAuth(_ context.Context, now time.Time) (int64, error) {
@@ -376,7 +379,16 @@ func (f *fakeMcpPruner) PruneOAuthClients(_ context.Context, before time.Time) (
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.clientCuts = append(f.clientCuts, before)
+	f.order = append(f.order, "clients")
 	return 1, f.pruneErr
+}
+
+func (f *fakeMcpPruner) PruneOAuthGrants(_ context.Context, now, createdBefore time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.grantCalls = append(f.grantCalls, [2]time.Time{now, createdBefore})
+	f.order = append(f.order, "grants")
+	return 2, f.pruneErr
 }
 
 func TestPruneOAuthSweeps(t *testing.T) {
@@ -390,12 +402,20 @@ func TestPruneOAuthSweeps(t *testing.T) {
 	if len(p.clientCuts) != 1 || !p.clientCuts[0].Equal(now.Add(-30*24*time.Hour)) {
 		t.Fatalf("client cutoff = %v, want [now-30d]", p.clientCuts)
 	}
+	// The daily pass sweeps dead grants (created over an hour ago) first, so a
+	// client they kept alive can go in the same pass.
+	if len(p.grantCalls) != 1 || !p.grantCalls[0][0].Equal(now) || !p.grantCalls[0][1].Equal(now.Add(-time.Hour)) {
+		t.Fatalf("grant prune = %v, want [now, now-1h]", p.grantCalls)
+	}
+	if !reflect.DeepEqual(p.order, []string{"grants", "clients"}) {
+		t.Fatalf("daily order = %v, want grants then clients", p.order)
+	}
 	// Errors are logged and swallowed.
 	e := &fakeMcpPruner{pruneErr: errors.New("db down")}
 	pruneOAuthOnce(context.Background(), e, now)
 	pruneOAuthClientsOnce(context.Background(), e, now)
-	if len(e.oauthNows) != 1 || len(e.clientCuts) != 1 {
-		t.Fatalf("store not called: %d %d", len(e.oauthNows), len(e.clientCuts))
+	if len(e.oauthNows) != 1 || len(e.clientCuts) != 1 || len(e.grantCalls) != 1 {
+		t.Fatalf("store not called: %d %d %d", len(e.oauthNows), len(e.clientCuts), len(e.grantCalls))
 	}
 }
 

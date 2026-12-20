@@ -500,6 +500,36 @@ func TestRefreshRotationAndReuseDetection(t *testing.T) {
 	}
 }
 
+// TestDeadGrantIsSwept ties the daily dead-grant sweep to the service: a grant
+// whose refresh token expired cannot be revived (the refresh is invalid_grant),
+// so the sweep's rule, no token unexpired at now, removes it from the
+// connected applications, while a grant refreshed meanwhile stays.
+func TestDeadGrantIsSwept(t *testing.T) {
+	e := newOAuthFlowEnv(t)
+	ctx := context.Background()
+	resource := oauthTestBase + "/mcp"
+	dead := e.connect(t, resource)
+	e.now = e.now.Add(700 * time.Hour)
+	kept := e.connect(t, resource)
+	e.now = e.now.Add(21 * time.Hour) // dead's refresh token is now past its 30 days
+	if _, err := e.refresh(dead.RefreshToken); oauthCode(err) != "invalid_grant" {
+		t.Fatalf("refresh of the expired token = %v, want invalid_grant", err)
+	}
+	if grants, _ := e.s.MyOAuthGrants(ctx, oauthUser1); len(grants) != 2 {
+		t.Fatalf("grants before the sweep = %d, want 2", len(grants))
+	}
+	if n, err := e.routes.PruneOAuthGrants(ctx, e.now, e.now.Add(-time.Hour)); err != nil || n != 1 {
+		t.Fatalf("sweep = %d, %v; want 1", n, err)
+	}
+	grants, err := e.s.MyOAuthGrants(ctx, oauthUser1)
+	if err != nil || len(grants) != 1 {
+		t.Fatalf("grants after the sweep = %+v, %v; want the live one", grants, err)
+	}
+	if _, err := e.refresh(kept.RefreshToken); err != nil {
+		t.Fatalf("the live grant's refresh after the sweep = %v", err)
+	}
+}
+
 func TestOAuthTTLsConfigurable(t *testing.T) {
 	e := newOAuthFlowEnv(t)
 	e.s = NewService(ServiceDeps{Users: e.dir, Tokens: e.dir, Routes: e.routes, Clock: func() time.Time { return e.now }, OAuthAccessTTL: 90 * time.Second, OAuthRefreshTTL: 2 * time.Hour})

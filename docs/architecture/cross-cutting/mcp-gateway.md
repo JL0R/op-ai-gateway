@@ -1314,7 +1314,8 @@ registration remains for clients that still use it.
   (`error: mcp.public_url_required`). Every attempt counts toward **20 per hour per client IP**
   (IPv6 per /64), and valid registrations from all addresses together toward **200 per hour**, so
   many networks cannot grow the table without bound; metadata-document clients do not register and
-  are unaffected. Clients unused for 30 days are swept daily unless they still have a grant.
+  are unaffected. Clients unused for 30 days are swept daily unless they still have a grant (dead
+  grants go first in the same pass, [§17.3](#173-tables)).
 - **Client IP.** A public peer is the client. When the peer is loopback or private (the bundled
   nginx), the client is the `X-Forwarded-For` entry `OP_AI_GATEWAY_TRUSTED_PROXY_HOPS` positions
   from the right (default 1; fewer entries than hops: the leftmost; no usable entry: the peer). Count
@@ -1335,7 +1336,12 @@ registration remains for clients that still use it.
 Codes and tokens are stored as hashes only; a code cascades from the user and the parent token (it
 exists before its grant), a token from its grant, a grant from the user and the parent token. The
 store consumes a code with one conditional update, so exactly one caller wins, and rotates a refresh
-token once (a second rotation reports reuse). Expired codes and tokens are swept hourly.
+token once (a second rotation reports reuse). Expired codes and tokens are swept hourly. Once a
+day, before the unused clients, the gateway deletes every grant that was created over an hour ago
+and has no access or refresh token left unexpired: such a grant can neither call `/mcp` nor be
+refreshed (an expired refresh token is `invalid_grant`, [§17.5](#175-tokens)), so the dead
+connection leaves the connected applications and stops holding its client. The hour spares a grant
+whose code exchange is still storing its tokens.
 
 ### 17.4 Authorization and consent
 

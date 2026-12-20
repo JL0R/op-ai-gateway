@@ -112,6 +112,10 @@ type OAuthStore interface {
 	TouchOAuthGrant(ctx context.Context, id string, at time.Time) error
 	// DeleteOAuthGrant deletes the grant and its tokens; an unknown id is ErrNotFound.
 	DeleteOAuthGrant(ctx context.Context, id string) error
+	// PruneOAuthGrants deletes, with their tokens, the grants created before
+	// createdBefore that have no token (access or refresh) unexpired at now, and
+	// returns how many. Such a grant can neither call /mcp nor be refreshed.
+	PruneOAuthGrants(ctx context.Context, now, createdBefore time.Time) (int64, error)
 
 	// InsertOAuthCode stores a code; a duplicate hash is ErrConflict, an unknown
 	// user or parent token ErrNotFound.

@@ -238,3 +238,81 @@ func TestOAuthStoreConformance(t *testing.T) {
 		}
 	})
 }
+
+// TestOAuthGrantSweepConformance pins, on the memory store and both SQL
+// dialects, the daily sweep of dead grants: a grant created before the cutoff
+// with no token unexpired at now (access or refresh, so neither /mcp nor a
+// refresh can use it again) is deleted with its tokens; an unexpired token of
+// either kind keeps it, and so does a recent grant without tokens (an exchange
+// stores the grant before its tokens).
+func TestOAuthGrantSweepConformance(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	old, recent := now.Add(-48*time.Hour), now.Add(-10*time.Minute)
+	createdBefore := now.Add(-time.Hour)
+	seed := func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		if err := s.CreateUser(ctx, newTestUser("u_s", "s@example.test", now)); err != nil {
+			t.Fatal(err)
+		}
+		rec := testTokenRecord(now)
+		rec.ID, rec.UserID = "tok_s", "u_s"
+		if err := s.CreatePlainToken(ctx, rec, "secret-s"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forEachRoutingStoreSeeded(t, seed, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		grant := func(id string, created time.Time) {
+			t.Helper()
+			g := routing.OAuthGrant{ID: id, UserID: "u_s", ParentTokenID: "tok_s", ClientID: "cid-" + id, ClientName: "C", Resource: "https://x/mcp", CreatedAt: created, LastUsedAt: created}
+			if _, err := s.CreateOAuthGrant(ctx, g); err != nil {
+				t.Fatal(err)
+			}
+		}
+		token := func(hash, grantID, kind string, expires time.Time) {
+			t.Helper()
+			tk := routing.OAuthToken{TokenHash: hash, Kind: kind, GrantID: grantID, FamilyID: "f-" + grantID, ClientID: "cid-" + grantID, Resource: "https://x/mcp", ExpiresAt: expires}
+			if err := s.InsertOAuthToken(ctx, tk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Kept: the refresh token is still valid, the access token is not.
+		grant("g_refresh", old)
+		token("a_refresh", "g_refresh", routing.OAuthTokenAccess, now.Add(-47*time.Hour))
+		token("r_refresh", "g_refresh", routing.OAuthTokenRefresh, now.Add(time.Hour))
+		// Kept: only the access token is still valid.
+		grant("g_access", old)
+		token("a_access", "g_access", routing.OAuthTokenAccess, now.Add(time.Minute))
+		token("r_access", "g_access", routing.OAuthTokenRefresh, now.Add(-time.Minute))
+		// Swept: both tokens expired, one exactly at now.
+		grant("g_dead", old)
+		token("a_dead", "g_dead", routing.OAuthTokenAccess, now.Add(-47*time.Hour))
+		token("r_dead", "g_dead", routing.OAuthTokenRefresh, now)
+		// Swept: no token left (the hourly sweep already removed them).
+		grant("g_bare", old)
+		// Kept: created after the cutoff, its exchange may still be storing tokens.
+		grant("g_fresh", recent)
+
+		if n, err := s.PruneOAuthGrants(ctx, now, createdBefore); err != nil || n != 2 {
+			t.Fatalf("prune grants = %d, %v; want 2", n, err)
+		}
+		for _, id := range []string{"g_dead", "g_bare"} {
+			if _, err := s.OAuthGrant(ctx, id); !errors.Is(err, ErrNotFound) {
+				t.Errorf("dead grant %s = %v, want ErrNotFound", id, err)
+			}
+		}
+		for _, h := range []string{"a_dead", "r_dead"} {
+			if _, err := s.OAuthTokenByHash(ctx, h); !errors.Is(err, ErrNotFound) {
+				t.Errorf("token %s of a swept grant = %v, want ErrNotFound", h, err)
+			}
+		}
+		for _, id := range []string{"g_refresh", "g_access", "g_fresh"} {
+			if _, err := s.OAuthGrant(ctx, id); err != nil {
+				t.Errorf("live grant %s swept: %v", id, err)
+			}
+		}
+		if n, err := s.PruneOAuthGrants(ctx, now, createdBefore); err != nil || n != 0 {
+			t.Fatalf("second prune = %d, %v; want 0", n, err)
+		}
+	})
+}

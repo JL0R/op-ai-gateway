@@ -145,14 +145,20 @@ type mcpPruner interface {
 	PruneExpiredMcpImages(ctx context.Context, now time.Time) (int64, error)
 	PruneOAuth(ctx context.Context, now time.Time) (int64, error)
 	PruneOAuthClients(ctx context.Context, unusedBefore time.Time) (int64, error)
+	PruneOAuthGrants(ctx context.Context, now, createdBefore time.Time) (int64, error)
 }
 
 // oauthClientUnusedFor is how long a registered OAuth client may sit unused
-// before the daily sweep deletes it (spec 18.2).
+// before the daily sweep deletes it (MCP Gateway §17.2).
 const oauthClientUnusedFor = 30 * 24 * time.Hour
 
+// oauthGrantSweepGrace spares a grant younger than this from the dead-grant
+// sweep: the code exchange stores the grant before its tokens, so a fresh grant
+// without tokens may be one whose exchange is still running.
+const oauthGrantSweepGrace = time.Hour
+
 // The OAuth sweeper cadences: expired codes and tokens hourly (their lifetimes
-// are minutes to days), unused clients daily.
+// are minutes to days), dead grants and unused clients daily.
 const (
 	oauthTokenPruneInterval  = time.Hour
 	oauthClientPruneInterval = 24 * time.Hour
@@ -177,7 +183,8 @@ var startMcpPruneLoops = func(p mcpPruner) context.CancelFunc {
 			Pass:      func(ctx context.Context) { pruneMcpImagesOnce(ctx, p, time.Now().UTC()) },
 		})
 	})
-	// Expired authorization codes and tokens hourly, unused clients daily.
+	// Expired authorization codes and tokens hourly, dead grants and unused
+	// clients daily.
 	cancelOAuth := startCancellable(func(ctx context.Context) {
 		runLoop(ctx, loopOpts{
 			Immediate: true,
@@ -213,9 +220,19 @@ func pruneOAuthOnce(ctx context.Context, p mcpPruner, now time.Time) {
 	}
 }
 
-// pruneOAuthClientsOnce deletes the OAuth clients unused for 30 days. Errors are
-// logged and swallowed.
+// pruneOAuthClientsOnce is the daily OAuth pass: it first deletes the dead
+// grants (no access or refresh token unexpired, so the client can neither call
+// /mcp nor refresh), then the clients unused for 30 days, so a client only a
+// dead grant kept goes in the same pass. Errors are logged and swallowed; a
+// failed grant sweep does not stop the client sweep.
 func pruneOAuthClientsOnce(ctx context.Context, p mcpPruner, now time.Time) {
+	grants, err := p.PruneOAuthGrants(ctx, now, now.Add(-oauthGrantSweepGrace))
+	switch {
+	case err != nil:
+		log.Printf("oauth grant prune: %v", err)
+	case grants > 0:
+		log.Printf("oauth grant prune: removed %d grants without a live token", grants)
+	}
 	deleted, err := p.PruneOAuthClients(ctx, now.Add(-oauthClientUnusedFor))
 	if err != nil {
 		log.Printf("oauth client prune: %v", err)
