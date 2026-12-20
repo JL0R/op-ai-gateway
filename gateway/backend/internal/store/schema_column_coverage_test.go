@@ -123,7 +123,8 @@ func TestUsageEventsSchemaColumnsAllCovered(t *testing.T) {
 				"user_id", "vendor_cost_usd", "vendor_group_id", "vendor_window_minutes", "vendor_window_pct", "vendor_window_reset_at",
 			},
 			ignored: map[string]string{
-				"request_id": "written by Record's INSERT but never selected back by any reader (id already identifies the row; usageEventColumns, ByUser and All all omit it)",
+				"agent_session_id": "migration 157 adds the column ahead of its writer and readers: the agent-workloads usage attribution task wires it (round-tripped then)",
+				"request_id":       "written by Record's INSERT but never selected back by any reader (id already identifies the row; usageEventColumns, ByUser and All all omit it)",
 			},
 		})
 	})
@@ -224,6 +225,9 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 				"bucket_start", "container_id", "container_name", "cpu_seconds", "energy_marginal_wh", "energy_source",
 				"energy_wh", "host_busy_seconds", "server_id", "server_name",
 			},
+			ignored: map[string]string{
+				"instance_key": "migration 157 adds the column ahead of the per-session energy writer; every bucket written until then carries the empty key (pinned by TestMigration154To157)",
+			},
 		},
 	}
 	forEachDialect(t, func(t *testing.T, s *SQLStore) {
@@ -278,6 +282,9 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 				"at", "client_name", "client_version", "duration_ms", "endpoint", "error_code", "id", "oauth_client_id",
 				"outcome", "project_id", "server_id", "server_slug", "service_id", "token_id", "tool", "user_id",
 			},
+			ignored: map[string]string{
+				"agent_session_id": "migration 157 adds the column ahead of its writer and readers: the agent-workloads usage attribution task wires it (round-tripped then)",
+			},
 		},
 		"mcp_images": {
 			seeded: []string{"blob", "created_at", "expires_at", "id", "key_version", "mime_type", "principal", "server_id", "token_id"},
@@ -297,6 +304,73 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		// chats is shared with the chat feature; only the tool-approval flag is pinned here.
 		if !slices.Contains(tableColumns(context.Background(), t, s, "chats"), "pending_approval") {
 			t.Error("chats.pending_approval missing (round-tripped by TestMigration151)")
+		}
+	})
+}
+
+// TestAgentSchemaColumnsAllCovered is the #84 guard applied to the agent and
+// vault tables (migrations 154-156). agent_templates, agent_sessions,
+// agent_run_tokens, vault_entries and vault_access_log round-trip every column
+// through TestAgentStoreConformance and TestVaultStoreConformance (distinct
+// non-zero values, DeepEqual on the read-back, on all three backends); the link
+// tables through the same tests' Set/read pairs. api_tokens.agent_access and
+// ai_servers.user_agents_allowed are columns of shared tables: their defaults
+// are pinned by TestMigration154To157 and their readers arrive with the token
+// and server settings tasks.
+func TestAgentSchemaColumnsAllCovered(t *testing.T) {
+	tables := map[string]columnCoverage{
+		"agent_templates": {
+			bools: []string{"bind_run_token_address", "repo_user_editable"},
+			seeded: []string{
+				"approval", "approval_wait_seconds", "container_id", "created_at", "default_model", "description", "id",
+				"idle_timeout_seconds", "initial_mode", "max_session_seconds", "max_sessions", "name", "owner_user_id",
+				"repo_hosts", "repo_ref", "repo_url", "slug", "task_permission_wait_seconds", "updated_at",
+			},
+		},
+		"resource_group_agents": {
+			seeded: []string{"created_at", "resource_group_id", "template_id"},
+		},
+		"agent_sessions": {
+			seeded: []string{
+				"acp_session_id", "chat_id", "created_at", "end_reason", "ended_at", "id", "instance_key", "last_activity_at",
+				"origin", "parent_token_id", "repo_ref", "repo_url", "started_at", "state", "template_id", "user_id", "vault_entry_ids",
+			},
+		},
+		"agent_run_tokens": {
+			bools:  []string{"revoked"},
+			seeded: []string{"created_at", "expires_at", "parent_token_id", "session_id", "token_hash", "token_sealed"},
+		},
+		"vault_entries": {
+			bools: []string{"allow_private_address", "allow_push", "release_allowed"},
+			seeded: []string{
+				"base_url", "created_at", "header_name", "header_prefix", "host", "id", "kind", "name", "owner_user_id",
+				"path_prefix", "release_env", "updated_at", "username", "value", "version",
+			},
+		},
+		"vault_entry_agents": {
+			seeded: []string{"entry_id", "template_id"},
+		},
+		"resource_group_vault_entries": {
+			seeded: []string{"created_at", "entry_id", "resource_group_id"},
+		},
+		"vault_access_log": {
+			seeded: []string{"agent_session_id", "at", "bytes", "entry_id", "entry_name", "id", "kind", "outcome", "user_id"},
+		},
+		"token_agents": {
+			seeded: []string{"template_id", "token_id"},
+		},
+		"token_vault_entries": {
+			seeded: []string{"entry_id", "token_id"},
+		},
+	}
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		for table, cov := range tables {
+			assertColumnCoverage(context.Background(), t, s, table, cov)
+		}
+		for table, col := range map[string]string{"api_tokens": "agent_access", "ai_servers": "user_agents_allowed"} {
+			if !slices.Contains(tableColumns(context.Background(), t, s, table), col) {
+				t.Errorf("%s.%s missing", table, col)
+			}
 		}
 	})
 }

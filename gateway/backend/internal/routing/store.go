@@ -4025,6 +4025,8 @@ type Store interface {
 	WorkloadKindsStore
 	WorkloadContainerStore
 	McpServerStore
+	AgentStore
+	VaultStore
 	OAuthStore
 	WorkloadEnergyStore
 	StorageCatalogStore

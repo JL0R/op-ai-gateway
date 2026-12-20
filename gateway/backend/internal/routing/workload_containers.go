@@ -27,10 +27,12 @@ const (
 )
 
 // Workload types of a container definition: generic is the default, mcp marks
-// a container that runs an MCP server (reached only through /mcp).
+// a container that runs an MCP server (reached only through /mcp), agent marks
+// a container that runs an ACP coding agent, one instance per session.
 const (
 	WorkloadTypeGeneric = "generic"
 	WorkloadTypeMcp     = "mcp"
+	WorkloadTypeAgent   = "agent"
 )
 
 // NormalizeWorkloadType is the stored workload type: an unset one is generic.

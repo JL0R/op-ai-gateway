@@ -21,7 +21,7 @@ const workloadEnergyColumns = `container_id, container_name, server_id, server_n
 func (s *SQLStore) AddWorkloadEnergyCPU(ctx context.Context, b routing.WorkloadEnergyBucket) error {
 	_, err := s.exec(ctx, `insert into workload_container_energy (`+workloadEnergyColumns+`)
 		values (?, ?, ?, ?, ?, ?, ?, 0, 0, '')
-		on conflict (container_id, bucket_start) do update set
+		on conflict (container_id, instance_key, bucket_start) do update set
 			cpu_seconds = workload_container_energy.cpu_seconds + excluded.cpu_seconds,
 			host_busy_seconds = workload_container_energy.host_busy_seconds + excluded.host_busy_seconds,
 			container_name = coalesce(workload_container_energy.container_name, excluded.container_name),

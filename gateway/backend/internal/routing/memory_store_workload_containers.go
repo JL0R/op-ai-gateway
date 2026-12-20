@@ -91,6 +91,11 @@ func (m *MemoryStore) deleteWorkloadContainerLocked(id string) {
 			m.deleteMcpServerLocked(sid)
 		}
 	}
+	for tid, t := range m.agentTemplates {
+		if t.ContainerID == id {
+			m.deleteAgentTemplateLocked(tid)
+		}
+	}
 	for _, containers := range m.resourceGroupContainers {
 		delete(containers, id)
 	}

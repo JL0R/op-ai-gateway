@@ -347,6 +347,9 @@ func TestAIServersSchemaColumnsAllCovered(t *testing.T) {
 				"price_unit", "provider", "pue", "roles", "rpc_allowed_head_groups", "runtime_max_processes", "server_path_suffix",
 				"status", "system_group_id", "updated_at", "workload_router_port", "workload_router_token",
 			},
+			ignored: map[string]string{
+				"user_agents_allowed": "migration 156 adds the column ahead of its reader: the server setting is wired into routing.AIServer by the agent-workloads server-settings task, which moves it to bools",
+			},
 		})
 	})
 }

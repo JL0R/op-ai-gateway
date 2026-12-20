@@ -46,7 +46,7 @@ func TestMigration146WorkloadDockerRuntime(t *testing.T) {
 			"resource_group_containers":  {"container_id", "created_at", "resource_group_id"},
 			"workload_container_energy": {
 				"bucket_start", "container_id", "container_name", "cpu_seconds", "energy_marginal_wh",
-				"energy_source", "energy_wh", "host_busy_seconds", "server_id", "server_name",
+				"energy_source", "energy_wh", "host_busy_seconds", "instance_key", "server_id", "server_name",
 			},
 		}
 		for table, want := range wantColumns {

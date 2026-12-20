@@ -131,6 +131,23 @@ type MemoryStore struct {
 	// table it has no user foreign key: a put does not check that the user exists
 	// and a user delete does not cascade (users live in portal.MemoryDirectory).
 	mcpUserCredentials map[mcpCredentialKey]McpUserCredentials
+	// agentTemplates, agentSessions, agentRunTokens (keyed by session id),
+	// resourceGroupAgents (resourceGroupID -> templateID), tokenAgents,
+	// tokenVaultEntries (tokenID -> ids), vaultEntries, vaultEntryAgents
+	// (entryID -> templateID), resourceGroupVaultEntries (resourceGroupID ->
+	// entryID) and vaultAccess mirror the agent and vault tables (migrations
+	// 154-156). Like mcpUserCredentials they have no user, chat or token
+	// foreign keys: those rows live in portal.MemoryDirectory.
+	agentTemplates            map[string]AgentTemplate
+	agentSessions             map[string]AgentSession
+	agentRunTokens            map[string]AgentRunToken
+	resourceGroupAgents       map[string]map[string]struct{}
+	tokenAgents               map[string]map[string]struct{}
+	tokenVaultEntries         map[string]map[string]struct{}
+	vaultEntries              map[string]VaultEntry
+	vaultEntryAgents          map[string]map[string]struct{}
+	resourceGroupVaultEntries map[string]map[string]struct{}
+	vaultAccess               []VaultAccess
 	// mcpSigningKeys mirrors mcp_signing_keys (migration 150), keyed by kid.
 	mcpSigningKeys map[string]McpSigningKey
 	// oauthClients (by client_id), oauthGrants, oauthCodes and oauthTokens mirror
@@ -324,6 +341,15 @@ func NewMemoryStore() *MemoryStore {
 		mcpImages:                      map[string]McpImage{},
 		mcpUserCredentials:             map[mcpCredentialKey]McpUserCredentials{},
 		mcpSigningKeys:                 map[string]McpSigningKey{},
+		agentTemplates:                 map[string]AgentTemplate{},
+		agentSessions:                  map[string]AgentSession{},
+		agentRunTokens:                 map[string]AgentRunToken{},
+		resourceGroupAgents:            map[string]map[string]struct{}{},
+		tokenAgents:                    map[string]map[string]struct{}{},
+		tokenVaultEntries:              map[string]map[string]struct{}{},
+		vaultEntries:                   map[string]VaultEntry{},
+		vaultEntryAgents:               map[string]map[string]struct{}{},
+		resourceGroupVaultEntries:      map[string]map[string]struct{}{},
 		oauthClients:                   map[string]OAuthClient{},
 		oauthGrants:                    map[string]OAuthGrant{},
 		oauthCodes:                     map[string]OAuthCode{},
@@ -2366,6 +2392,8 @@ func (m *MemoryStore) DeleteResourceGroup(_ context.Context, id string) error {
 	delete(m.resourceGroupVendorAccounts, id) // cascade (FK on delete cascade)
 	delete(m.resourceGroupContainers, id)     // cascade (FK on delete cascade)
 	delete(m.resourceGroupMcpServers, id)     // cascade (FK on delete cascade)
+	delete(m.resourceGroupAgents, id)         // cascade (FK on delete cascade)
+	delete(m.resourceGroupVaultEntries, id)   // cascade (FK on delete cascade)
 	return nil
 }
 
