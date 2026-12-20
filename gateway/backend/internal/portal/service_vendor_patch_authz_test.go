@@ -751,6 +751,10 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		// A GPU vendor (nvidia/amd/apple), not a vendor account: the server's
 		// legacy-vendor review note, touching no account.
 		"DismissServerGPUVendorNote": "gpu_vendor",
+		// A user's own credentials for a per_user MCP server (service_mcp_credentials.go,
+		// pinned by service_mcp_credentials_test.go): not a vendor account; the caller
+		// can only write their own row of a server granted to them.
+		"SetMyMcpCredentials": "mcp_user",
 	}
 
 	typ := reflect.TypeFor[*Service]()

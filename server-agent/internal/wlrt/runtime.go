@@ -116,7 +116,10 @@ type dockerAPI interface {
 	Remove(ctx context.Context, id string) error
 	Inspect(ctx context.Context, id string) (docker.ContainerInfo, error)
 	ListLabelled(ctx context.Context, label string) ([]docker.ContainerSummary, error)
-	Logs(ctx context.Context, id string, since time.Time) (io.ReadCloser, error)
+	Logs(ctx context.Context, id string, since time.Time, stdout bool) (io.ReadCloser, error)
+	Attach(ctx context.Context, id string) (*docker.AttachedStream, error)
+	AttachStderr(ctx context.Context, id string) (io.ReadCloser, error)
+	Restart(ctx context.Context, id string, grace time.Duration) error
 	Stats(ctx context.Context, id string) (docker.Stats, error)
 	RemoveImage(ctx context.Context, ref string) error
 }
@@ -279,10 +282,13 @@ func (r *Runtime) post(f func()) {
 	}
 }
 
-// call runs f on the owner and waits for it (false once closed).
+// call runs f on the owner and waits for it (false once closed). The status
+// snapshot is published before the ack, so a caller that reads Status right
+// after (Apply, then Status) sees what f did; run's own publish after it then
+// finds nothing changed.
 func (r *Runtime) call(f func()) bool {
 	ack := make(chan struct{})
-	r.post(func() { f(); close(ack) })
+	r.post(func() { f(); r.publish(); close(ack) })
 	select {
 	case <-ack:
 		return true
@@ -374,8 +380,14 @@ func noop() { /* nothing to release */ }
 // caller must call release; until then the container is pinned against the
 // idle stop.
 func (r *Runtime) Ensure(ctx context.Context, id string) (string, func(), error) {
+	return r.await(ctx, id, func(w *waiter) { r.ensure(id, w) })
+}
+
+// await runs start (on the owner) for a new waiter on container id and waits
+// for its answer, as Ensure documents.
+func (r *Runtime) await(ctx context.Context, id string, start func(w *waiter)) (string, func(), error) {
 	w := &waiter{reply: make(chan ensureResult, 1)}
-	r.post(func() { r.ensure(id, w) })
+	r.post(func() { start(w) })
 	select {
 	case res := <-w.reply:
 		return res.addr, res.release, res.err
@@ -488,8 +500,8 @@ func (r *Runtime) apply(doc Document) {
 	now := r.clk.Now()
 	seen := make(map[string]bool, len(doc.Containers))
 	for _, s := range doc.Containers {
-		if s.ID == "" || seen[s.ID] {
-			continue
+		if s.ID == "" || seen[s.ID] || instanceNameRe.MatchString(s.ID) {
+			continue // ids shaped like an instance name are reserved
 		}
 		seen[s.ID] = true
 		c := r.ctrs[s.ID]
@@ -504,12 +516,16 @@ func (r *Runtime) apply(doc Document) {
 		r.logs.configure(s.ID, s.Secrets, s.RegistryAuth)
 	}
 	for id, c := range r.ctrs {
+		if c.parent != "" {
+			continue // instances follow their definition (dropStaleInstances)
+		}
 		if !seen[id] {
 			c.removed = true
 			// Answer now, not after the stop: the id is gone.
 			r.failWaiters(c, ErrNotFound)
 		}
 	}
+	r.dropStaleInstances()
 	if !r.applied {
 		r.applied = true
 		r.armPeriodic()
@@ -568,7 +584,8 @@ func (r *Runtime) armPeriodic() {
 // ensure is Ensure on the owner.
 func (r *Runtime) ensure(id string, w *waiter) {
 	c := r.ctrs[id]
-	if c == nil || c.removed {
+	if c == nil || c.removed || c.spec.PerUser {
+		// A per_user definition is reached only through its instances.
 		w.reply <- ensureResult{release: noop, err: ErrNotFound}
 		return
 	}
@@ -576,7 +593,9 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: b.unavailable}}
 		return
 	}
-	if c.spec.Port == nil || *c.spec.Port <= 0 {
+	stdio := isStdio(c.spec)
+	if !stdio && (c.spec.Port == nil || *c.spec.Port <= 0) {
+		// A stdio container serves no port: the router relays its stdio.
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonNoPort}}
 		return
 	}
@@ -584,7 +603,7 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonDockerNotUsable}}
 		return
 	}
-	if c.state == StateRunning && c.hostPort > 0 && !c.busy {
+	if c.state == StateRunning && (c.hostPort > 0 || stdio) && !c.busy {
 		w.reply <- ensureResult{addr: c.addr(), release: r.pin(c)}
 		return
 	}

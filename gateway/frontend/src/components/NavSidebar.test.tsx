@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   MessageSquare,
   Network,
+  Plug,
   ScrollText,
   SlidersHorizontal,
   Warehouse,
@@ -36,6 +37,7 @@ const navItems: NavItem[] = [
     href: '/workload-containers',
     icon: Warehouse,
   },
+  { id: 'mcpServers', labelKey: 'mcpServers', href: '/mcp-servers', icon: Plug },
   { id: 'mirror', labelKey: 'mirrorNav', href: '/mirror', icon: Warehouse },
   { id: 'tools', labelKey: 'tools', href: '/tools', icon: Wrench },
   { id: 'system', labelKey: 'system', href: '/system', icon: SlidersHorizontal },
@@ -225,6 +227,29 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       cleanup();
       renderNav(true);
       expect(screen.getByRole('link', { name: t.workloadContainers })).toBeInTheDocument();
+    });
+
+    it('shows the MCP servers item only to an admin while the MCP module is on', () => {
+      const renderNav = (mcpEnabled: boolean, role: string) =>
+        render(
+          <NavSidebar
+            navItems={navItems}
+            view="dashboard"
+            onSelect={vi.fn()}
+            currentUser={asUser(role)}
+            expanded
+            mcpEnabled={mcpEnabled}
+            t={t}
+          />,
+        );
+      renderNav(false, 'admin');
+      expect(screen.queryByRole('link', { name: t.mcpServers })).not.toBeInTheDocument();
+      cleanup();
+      renderNav(true, 'user');
+      expect(screen.queryByRole('link', { name: t.mcpServers })).not.toBeInTheDocument();
+      cleanup();
+      renderNav(true, 'admin');
+      expect(screen.getByRole('link', { name: t.mcpServers })).toBeInTheDocument();
     });
 
     it('hides the Mirror item from an elevated system admin while the mirror is off', () => {

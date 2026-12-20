@@ -25,7 +25,11 @@ import {
   audioSettingsFrom,
   audioTurnContent,
   bareAudioMediaType,
+  deriveTitleFromMessages,
   deriveTitleFromTranscript,
+  lastUserText,
+  pruneEmptyAssistantTail,
+  toStoredMessage,
   historyHasImage,
   holdsStoredAudio,
   imageSetting,
@@ -42,6 +46,8 @@ import {
   maskPart,
   metricsOf,
   normalizeDoc,
+  toolSettings,
+  historyBeforeAnswer,
   optionsOr,
   parseAudioPassthrough,
   parseTranscriptionPassthrough,
@@ -2172,5 +2178,136 @@ describe('the persisted Voice Chat model picks mirror the backend omitempty', ()
 
   it('carries no voice_chat key on the defaults a fresh chat is created with', () => {
     expect('voice_chat' in DEFAULTS).toBe(false);
+  });
+});
+
+describe('tool calling in the document', () => {
+  const stored = {
+    settings: {},
+    messages: [
+      { id: 'u1', role: 'user', content: 'search it' },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: '',
+        status: 'awaiting_approval',
+        tool_calls: [
+          { id: 'c1', server_slug: 'web', tool: 'search', arguments: { q: 'x' } },
+          { id: 'c2', server_slug: 'web', tool: 'fetch', arguments: {} },
+        ],
+        pending_approval: ['c2'],
+      },
+      {
+        id: 'msg_tool_c1',
+        role: 'tool',
+        tool_call_id: 'c1',
+        content: [{ type: 'text', text: 'found' }],
+        outcome: 'ok',
+      },
+    ],
+  };
+
+  it('reads tool calls, pending approvals and tool messages and writes them back unchanged', () => {
+    const { messages } = normalizeDoc(stored);
+    expect(messages[1].toolCalls).toEqual([
+      { id: 'c1', serverSlug: 'web', tool: 'search', arguments: { q: 'x' } },
+      { id: 'c2', serverSlug: 'web', tool: 'fetch', arguments: {} },
+    ]);
+    expect(messages[1].pendingApproval).toEqual(['c2']);
+    expect(messages[1].status).toBe('awaiting_approval');
+    expect(messages[2]).toMatchObject({ role: 'tool', toolCallId: 'c1', outcome: 'ok' });
+    expect(messages.map(toStoredMessage)).toEqual(stored.messages);
+  });
+
+  it('leaves a message without tool keys as the same object', () => {
+    const plain = { id: 'u', role: 'user', content: 'hi' };
+    const { messages } = normalizeDoc({ messages: [plain] });
+    expect(messages[0]).toBe(plain);
+    expect(toStoredMessage(messages[0])).toBe(plain);
+  });
+
+  it('ignores tool messages for the title, the last user text and the empty-tail check', () => {
+    const { messages } = normalizeDoc(stored);
+    expect(deriveTitleFromMessages(messages)).toBe('search it');
+    expect(lastUserText(messages)).toBe('search it');
+    // an assistant turn that made calls is not an empty placeholder, nor is a tool tail
+    expect(pruneEmptyAssistantTail(messages)).toBe(messages);
+    expect(pruneEmptyAssistantTail(messages.slice(0, 2))).toHaveLength(2);
+    const empty = [{ id: 'a', role: 'assistant' as const, content: '' }];
+    expect(pruneEmptyAssistantTail(empty)).toHaveLength(0);
+  });
+
+  it('does not count an image inside a tool result as an attachment', () => {
+    const image = {
+      type: 'image_url' as const,
+      image_url: { url: '/api/portal/chat-blobs/blob_x' },
+    };
+    expect(
+      historyHasImage([
+        { id: 't', role: 'tool', content: [image], toolCallId: 'c1' },
+        { id: 'a', role: 'assistant', content: 'done' },
+      ]),
+    ).toBe(false);
+    expect(historyHasImage([{ id: 'u', role: 'user', content: [image] }])).toBe(true);
+  });
+
+  it('keeps the rounds of an answer in order through a read and write', () => {
+    const doc = {
+      messages: [
+        { id: 'u', role: 'user', content: 'go' },
+        {
+          id: 'a',
+          role: 'assistant',
+          content: 'one',
+          tool_calls: [{ id: 'c1', server_slug: 's', tool: 't', arguments: {} }],
+        },
+        { id: 't1', role: 'tool', tool_call_id: 'c1', content: [], outcome: 'ok' },
+        {
+          id: 'a_r1',
+          role: 'assistant',
+          content: 'two',
+          tool_calls: [{ id: 'c2', server_slug: 's', tool: 't', arguments: {} }],
+        },
+        { id: 't2', role: 'tool', tool_call_id: 'c2', content: [], outcome: 'ok' },
+        { id: 'a_final', role: 'assistant', content: 'answer' },
+      ],
+    };
+    const { messages } = normalizeDoc(doc);
+    expect(messages.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'assistant',
+      'tool',
+      'assistant',
+    ]);
+    expect(messages.map(toStoredMessage)).toEqual(doc.messages);
+  });
+});
+
+describe('tool settings and answer chains', () => {
+  it('writes the tool settings only when set and round-trips them through normalizeDoc', () => {
+    expect(toolSettings([], false)).toEqual({});
+    expect(toolSettings(['a'], true)).toEqual({ mcp_server_ids: ['a'], tools_always_allow: true });
+    const doc = normalizeDoc({
+      settings: { mcp_server_ids: ['a', 3], tools_always_allow: true },
+      messages: [],
+    });
+    expect(doc.settings.mcp_server_ids).toEqual(['a']);
+    expect(doc.settings.tools_always_allow).toBe(true);
+    expect(normalizeDoc({ settings: {}, messages: [] }).settings).not.toHaveProperty(
+      'mcp_server_ids',
+    );
+  });
+
+  it('regenerates a tool answer as a whole chain back to its user turn', () => {
+    const m = (id: string, role: 'user' | 'assistant' | 'tool'): ChatUiMessage => ({
+      id,
+      role,
+      content: '',
+    });
+    const list = [m('u', 'user'), m('a1', 'assistant'), m('t1', 'tool'), m('a2', 'assistant')];
+    expect(historyBeforeAnswer(list, 3).map((x) => x.id)).toEqual(['u']);
+    expect(historyBeforeAnswer(list, 1).map((x) => x.id)).toEqual(['u']);
   });
 });

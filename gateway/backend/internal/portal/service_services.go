@@ -128,16 +128,23 @@ type UpdateServiceRequest struct {
 // TokenDTO but carries ServiceID instead of a user id, and NEVER the secret
 // value (only SecretPrefix; guarded by TestServiceTokenDTOJSONNeverLeaksSecret).
 type ServiceTokenDTO struct {
-	ID            string     `json:"id"`
-	ServiceID     string     `json:"service_id"`
-	Name          string     `json:"name"`
-	SecretPrefix  string     `json:"secret_prefix"`
-	Status        string     `json:"status"`
-	Scopes        []string   `json:"scopes"`
-	ExpiresAt     *time.Time `json:"expires_at"`
-	LastUsedAt    *time.Time `json:"last_used_at"`
-	CreatedAt     time.Time  `json:"created_at"`
-	ModelOverride string     `json:"model_override"`
+	// The token's MCP access, as on TokenDTO.
+	McpAccess           string            `json:"mcp_access"`
+	McpServerIDs        []string          `json:"mcp_server_ids"`
+	McpEffectiveServers []McpServerRefDTO `json:"mcp_effective_servers"`
+	// The hosted web search setting, as on TokenDTO.
+	HostedWebSearchServerID string     `json:"hosted_web_search_server_id"`
+	HostedWebSearchActive   bool       `json:"hosted_web_search_active"`
+	ID                      string     `json:"id"`
+	ServiceID               string     `json:"service_id"`
+	Name                    string     `json:"name"`
+	SecretPrefix            string     `json:"secret_prefix"`
+	Status                  string     `json:"status"`
+	Scopes                  []string   `json:"scopes"`
+	ExpiresAt               *time.Time `json:"expires_at"`
+	LastUsedAt              *time.Time `json:"last_used_at"`
+	CreatedAt               time.Time  `json:"created_at"`
+	ModelOverride           string     `json:"model_override"`
 	// ModelOverrideMap rows carry the same object shape as TokenDTO's — see
 	// there; a client that reads and writes a token back keeps both switches.
 	ModelOverrideMap map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
@@ -184,12 +191,17 @@ type ServiceTokenDTO struct {
 // NEVER accepted from the caller — they are always the fixed
 // [serviceLLMInvokeScope].
 type CreateServiceTokenRequest struct {
-	Name             string                             `json:"name"`
-	ExpiresAt        *time.Time                         `json:"expires_at"`
-	ModelOverride    string                             `json:"model_override"`
-	ModelOverrideMap map[string]store.ModelOverrideRule `json:"model_override_map"`
-	LogCommunication bool                               `json:"log_communication"`
-	Secret           bool                               `json:"secret"`
+	// McpAccess and McpServerIDs, as on CreateTokenRequest (the grant is the service's).
+	McpAccess    *string   `json:"mcp_access"`
+	McpServerIDs *[]string `json:"mcp_server_ids"`
+	// HostedWebSearchServerID: absent or "" = off; otherwise a web search server granted to the service.
+	HostedWebSearchServerID *string                            `json:"hosted_web_search_server_id"`
+	Name                    string                             `json:"name"`
+	ExpiresAt               *time.Time                         `json:"expires_at"`
+	ModelOverride           string                             `json:"model_override"`
+	ModelOverrideMap        map[string]store.ModelOverrideRule `json:"model_override_map"`
+	LogCommunication        bool                               `json:"log_communication"`
+	Secret                  bool                               `json:"secret"`
 	// The unknown-model redirect settings — see ServiceTokenDTO. There is
 	// deliberately no last_used_model: the marker is written by the inference
 	// path only. Both sub-settings are ignored whenever UnknownModelRedirect is
@@ -231,11 +243,16 @@ type CreateServiceTokenRequest struct {
 // project / server override (not service-token concepts). Unknown JSON keys are
 // ignored, so a client writing a read DTO back cannot set any of them.
 type UpdateServiceTokenRequest struct {
-	Name             *string                             `json:"name,omitempty"`
-	ModelOverride    *string                             `json:"model_override,omitempty"`
-	ModelOverrideMap *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
-	LogCommunication *bool                               `json:"log_communication,omitempty"`
-	Secret           *bool                               `json:"secret,omitempty"`
+	// McpAccess and McpServerIDs: nil keeps the stored value.
+	McpAccess    *string   `json:"mcp_access"`
+	McpServerIDs *[]string `json:"mcp_server_ids"`
+	// HostedWebSearchServerID: nil keeps the stored value, "" clears it.
+	HostedWebSearchServerID *string                             `json:"hosted_web_search_server_id,omitempty"`
+	Name                    *string                             `json:"name,omitempty"`
+	ModelOverride           *string                             `json:"model_override,omitempty"`
+	ModelOverrideMap        *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
+	LogCommunication        *bool                               `json:"log_communication,omitempty"`
+	Secret                  *bool                               `json:"secret,omitempty"`
 	// The unknown-model redirect trio is validated as ONE unit whenever any of
 	// the three is present, against the values the update leaves — see
 	// UpdateServiceToken.
@@ -836,6 +853,17 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 	if err := s.validateVendorAccess(ctx, serviceTokenPrincipal(svc.ID), req.VendorAccess); err != nil {
 		return CreateServiceTokenResponse{}, err
 	}
+	mcpUpd, err := s.prepareTokenMcp(ctx, store.TokenRecord{Kind: store.TokenKindService, ServiceID: svc.ID}, req.McpAccess, req.McpServerIDs)
+	if err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
+	if err := requireMcpWidenRight(principal, mcpUpd, "", req.HostedWebSearchServerID); err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
+	hostedWS, err := s.prepareHostedWebSearch(ctx, store.TokenRecord{Kind: store.TokenKindService, ServiceID: svc.ID}, req.HostedWebSearchServerID)
+	if err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
 	now := s.clock().UTC()
 	secret, err := s.secretGenerator()
 	if err != nil {
@@ -871,8 +899,14 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 		DecisionsEmulation:           req.DecisionsEmulation,
 		SendUsageLimits:              req.SendUsageLimits,
 		CodexModelSwitchPrompt:       req.CodexModelSwitchPrompt,
+		McpAccess:                    mcpUpd.access,
+		HostedWebSearchServerID:      hostedWS,
 	}
 	if err := s.tokens.CreatePlainToken(ctx, record, secret); err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
+	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
+		s.discardUnfinishedToken(ctx, record.ID)
 		return CreateServiceTokenResponse{}, err
 	}
 	record.SecretPrefix = secretPrefix(secret)
@@ -880,7 +914,12 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 	// onto the freshly-minted token's memory-driver bearer cache (a no-op for
 	// SQLite/Postgres — see mirrorServiceTokenState).
 	s.mirrorServiceTokenState(ctx, svc.ID, svc.Status)
-	return CreateServiceTokenResponse{Token: serviceTokenDTO(record), Secret: secret}, nil
+	dto, err := s.serviceTokenDTO(ctx, record)
+	if err != nil {
+		s.discardUnfinishedToken(ctx, record.ID)
+		return CreateServiceTokenResponse{}, err
+	}
+	return CreateServiceTokenResponse{Token: dto, Secret: secret}, nil
 }
 
 // ListServiceTokens is the *Tokens* object-gate's read side.
@@ -894,7 +933,11 @@ func (s *Service) ListServiceTokens(ctx context.Context, principal auth.Token, s
 	}
 	out := make([]ServiceTokenDTO, 0, len(records))
 	for _, record := range records {
-		out = append(out, serviceTokenDTO(record))
+		dto, err := s.serviceTokenDTO(ctx, record)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, dto)
 	}
 	return out, nil
 }
@@ -916,6 +959,11 @@ func (s *Service) RotateServiceToken(ctx context.Context, principal auth.Token, 
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
 	}
+	// Built before the rotation so a failed MCP read cannot swallow the new secret.
+	dto, err := s.serviceTokenDTO(ctx, record)
+	if err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
 	secret, err := s.secretGenerator()
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
@@ -924,9 +972,8 @@ func (s *Service) RotateServiceToken(ctx context.Context, principal auth.Token, 
 	if err := s.tokens.RotateTokenSecret(ctx, record.ID, auth.HashSecret(secret), secretPrefix(secret), now); err != nil {
 		return CreateServiceTokenResponse{}, err
 	}
-	record.SecretPrefix = secretPrefix(secret)
-	record.UpdatedAt = now
-	return CreateServiceTokenResponse{Token: serviceTokenDTO(record), Secret: secret}, nil
+	dto.SecretPrefix = secretPrefix(secret)
+	return CreateServiceTokenResponse{Token: dto, Secret: secret}, nil
 }
 
 // UpdateServiceToken edits tokenID's per-token options in place (#421) — same
@@ -969,8 +1016,24 @@ func (s *Service) UpdateServiceToken(ctx context.Context, principal auth.Token, 
 		record.VendorProviderAccess = encodeVendorAccessDTO(req.VendorAccess)
 	}
 	applyServiceTokenFlags(&record, req)
+	mcpUpd, err := s.prepareTokenMcp(ctx, record, req.McpAccess, req.McpServerIDs)
+	if err != nil {
+		return ServiceTokenDTO{}, err
+	}
+	if err := requireMcpWidenRight(principal, mcpUpd, record.HostedWebSearchServerID, req.HostedWebSearchServerID); err != nil {
+		return ServiceTokenDTO{}, err
+	}
+	record.McpAccess = mcpUpd.access
+	hostedWS, err := s.prepareHostedWebSearch(ctx, record, req.HostedWebSearchServerID)
+	if err != nil {
+		return ServiceTokenDTO{}, err
+	}
+	record.HostedWebSearchServerID = hostedWS
 	record.UpdatedAt = s.clock().UTC()
 	if err := s.tokens.UpdateTokenMetadata(ctx, record); err != nil {
+		return ServiceTokenDTO{}, err
+	}
+	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
 		return ServiceTokenDTO{}, err
 	}
 	// Re-push the service's live state onto the memory driver's cached bearer
@@ -980,7 +1043,7 @@ func (s *Service) UpdateServiceToken(ctx context.Context, principal auth.Token, 
 	// a service state that changed since. A no-op for SQL drivers, which join
 	// the service state per request.
 	s.mirrorServiceTokenState(ctx, svc.ID, svc.Status)
-	return serviceTokenDTO(record), nil
+	return s.serviceTokenDTO(ctx, record)
 }
 
 // applyServiceTokenModelSettings validates and applies UpdateServiceToken's
@@ -1326,8 +1389,17 @@ func (s *Service) serviceDTO(ctx context.Context, svc routing.Service) (ServiceD
 
 // serviceTokenDTO maps a store.TokenRecord (kind="service") onto its DTO —
 // NEVER carries the secret value, only SecretPrefix.
-func serviceTokenDTO(record store.TokenRecord) ServiceTokenDTO {
+func (s *Service) serviceTokenDTO(ctx context.Context, record store.TokenRecord) (ServiceTokenDTO, error) {
+	mcp, err := s.tokenMcpView(ctx, record)
+	if err != nil {
+		return ServiceTokenDTO{}, err
+	}
 	return ServiceTokenDTO{
+		HostedWebSearchServerID:      record.HostedWebSearchServerID,
+		HostedWebSearchActive:        mcp.hostedActive,
+		McpAccess:                    mcp.access,
+		McpServerIDs:                 mcp.ids,
+		McpEffectiveServers:          mcp.effective,
 		ID:                           record.ID,
 		ServiceID:                    record.ServiceID,
 		Name:                         record.Name,
@@ -1352,7 +1424,7 @@ func serviceTokenDTO(record store.TokenRecord) ServiceTokenDTO {
 		DecisionsEmulation:           record.DecisionsEmulation,
 		SendUsageLimits:              record.SendUsageLimits,
 		CodexModelSwitchPrompt:       record.CodexModelSwitchPrompt,
-	}
+	}, nil
 }
 
 // serviceTokenMirror is implemented ONLY by *MemoryDirectory. SQLite/Postgres

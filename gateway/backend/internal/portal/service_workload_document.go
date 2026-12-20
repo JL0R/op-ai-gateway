@@ -15,6 +15,7 @@ import (
 	"maps"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
@@ -52,6 +53,20 @@ type AgentWorkloadContainerDTO struct {
 	IdleTimeoutSeconds    int               `json:"idle_timeout_seconds"`
 	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
 	SpecHash              string            `json:"spec_hash"`
+	// The MCP fields (MCP Gateway §14.1): WorkloadType is generic or mcp; for
+	// an mcp container Transport is http or stdio, PerUser says the agent
+	// creates one instance per user on demand, and MaxInstances (per_user only,
+	// else 0) bounds them. All four are part of SpecHash for an mcp container.
+	WorkloadType string `json:"workload_type"`
+	Transport    string `json:"transport"`
+	PerUser      bool   `json:"per_user"`
+	MaxInstances int    `json:"max_instances"`
+	// credentialEnvs is a per_user server's credential declarations as sorted
+	// "name=env" pairs. It is not sent (the agent learns the values from the
+	// request that creates an instance) but is part of SpecHash: a field
+	// added, removed or moved to another env name changes every instance's
+	// environment, so the agent drops the running instances.
+	credentialEnvs []string
 }
 
 // AgentWorkloadDocumentDTO is the desired state of one server's workload
@@ -310,6 +325,20 @@ func (s *Service) storeNewWorkloadRouterToken(ctx context.Context, srv routing.A
 	return tok, nil
 }
 
+func mcpOnly(workloadType, v string) string {
+	if workloadType == routing.WorkloadTypeMcp {
+		return v
+	}
+	return ""
+}
+
+func intIfMcp(workloadType string, v int) int {
+	if workloadType == routing.WorkloadTypeMcp {
+		return v
+	}
+	return 0
+}
+
 // workloadSpecHash hashes the fields a container's Docker config is built
 // from, secret values included. Mode, admin state, timeouts, names and the
 // registry credential do not recreate a container.
@@ -323,9 +352,26 @@ func workloadSpecHash(c AgentWorkloadContainerDTO) string {
 		Secrets   map[string]string `json:"secrets"`
 		MemoryMB  int               `json:"memory_mb"`
 		CPUMillis *int              `json:"cpu_millis"`
-	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis})
+		// The MCP fields count only for an mcp container, so every generic
+		// container keeps the hash it had before they existed.
+		WorkloadType   string   `json:"workload_type,omitempty"`
+		Transport      string   `json:"transport,omitempty"`
+		PerUser        bool     `json:"per_user,omitempty"`
+		MaxInstances   int      `json:"max_instances,omitempty"`
+		CredentialEnvs []string `json:"credential_envs,omitempty"`
+	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, mcpOnly(c.WorkloadType, c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances), perUserCredentialEnvs(c)})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// perUserCredentialEnvs is c's credential declarations for the spec hash:
+// only for a per_user mcp container, nil otherwise (no hash moves for the
+// containers that have none).
+func perUserCredentialEnvs(c AgentWorkloadContainerDTO) []string {
+	if !c.PerUser || c.WorkloadType != routing.WorkloadTypeMcp || len(c.credentialEnvs) == 0 {
+		return nil
+	}
+	return c.credentialEnvs
 }
 
 // agentWorkloadContainer builds one container's document entry, decrypting
@@ -348,7 +394,54 @@ func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.Workload
 	if err != nil {
 		return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: open registry credential: %w", c.ID, err)
 	}
-	return workloadContainerEntry(c, secrets, registry), nil
+	entry := workloadContainerEntry(c, secrets, registry)
+	if c.WorkloadType == routing.WorkloadTypeMcp {
+		if err := s.applyMcpFields(ctx, c, &entry); err != nil {
+			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: mcp settings: %w", c.ID, err)
+		}
+	}
+	return entry, nil
+}
+
+// applyMcpFields fills the MCP fields of an mcp container's entry from the MCP
+// server running in it and recomputes the spec hash. Only "no server yet" falls
+// back to transport http and no per-user instances (a port-less http entry is
+// answered no_port by the agent's router and runs nothing, so it is harmless);
+// a read or parse error is returned, because a default the stored server does
+// not have would change the hash and make the agent recreate the container in
+// the wrong mode.
+func (s *Service) applyMcpFields(ctx context.Context, c routing.WorkloadContainer, entry *AgentWorkloadContainerDTO) error {
+	entry.WorkloadType, entry.Transport = routing.WorkloadTypeMcp, mcpconf.TransportHTTP
+	srv, found, err := s.mcpServerForContainer(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	if found {
+		cs, err := containerSettingsOf(srv)
+		if err != nil {
+			return err
+		}
+		entry.Transport = cs.Transport
+		if cs.Identity == mcpconf.IdentityPerUser {
+			entry.PerUser, entry.MaxInstances = true, cs.MaxInstances
+			for _, f := range cs.UserCredentials {
+				entry.credentialEnvs = append(entry.credentialEnvs, f.Name+"="+f.Env)
+			}
+			slices.Sort(entry.credentialEnvs)
+		}
+		if cs.Identity == mcpconf.IdentityJWT {
+			// Fail closed: a jwt container without its OP_GATEWAY_* environment
+			// would run unable to verify a token, so an unreadable key or a
+			// missing public URL fails the document instead.
+			jwtEnv, err := s.mcpJWTEnv(ctx, srv)
+			if err != nil {
+				return err
+			}
+			maps.Copy(entry.Env, jwtEnv)
+		}
+	}
+	entry.SpecHash = workloadSpecHash(*entry)
+	return nil
 }
 
 // workloadContainerEntry is c's document entry with the given plaintext
@@ -359,6 +452,7 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 		Args: append([]string{}, c.Args...), Env: map[string]string{}, Secrets: secrets, RegistryAuth: registry,
 		MemoryMB: c.MemoryMB, CPUMillis: c.CPUMillis, Mode: c.Mode, AdminState: c.AdminState,
 		IdleTimeoutSeconds: c.IdleTimeoutSeconds, StartupTimeoutSeconds: c.StartupTimeoutSeconds,
+		WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType),
 	}
 	maps.Copy(dto.Env, c.Env)
 	dto.SpecHash = workloadSpecHash(dto)

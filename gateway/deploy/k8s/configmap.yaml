@@ -38,6 +38,12 @@ data:
   # for a plain-HTTP test env, or login breaks — the session cookie must not be Secure
   # over plain HTTP.)
   OP_AI_GATEWAY_SESSION_COOKIE_SECURE: "true"
+  # Reverse proxies that append to X-Forwarded-For in front of the backend: the
+  # Ingress controller (ingress.yaml) and op-gateway-web's nginx, so 2. The client
+  # address for the per-IP OAuth limits is that many entries from the right; with 1
+  # every client would read as the Ingress pod and share one rate bucket. Add one per
+  # further proxy in front of the Ingress (a load balancer that sets the header).
+  OP_AI_GATEWAY_TRUSTED_PROXY_HOPS: "2"
 
   # Streaming / routing / benchmark / capacity / instance-scaling / capture /
   # telemetry tuning knobs (mirror .env.example defaults).

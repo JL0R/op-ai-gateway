@@ -90,6 +90,9 @@ type instanceAgentRouter struct {
 	onArrive    func(model string)
 	chatAnswer  string
 	chatBodies  []map[string]any // every chat completion body, in arrival order
+	// responsesStream, when set, answers a streamed /v1/responses request for
+	// an address with this SSE body (a buffered response object otherwise).
+	responsesStream func(model string, body []byte) string
 }
 
 // chatBodiesSeen returns every chat completion body the router received.
@@ -228,11 +231,21 @@ func (a *instanceAgentRouter) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"choices":[{"index":0,"message":{"role":"assistant","content":"served by %s"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`, body.Model)
 	case r.URL.Path == "/v1/responses":
+		raw, _ := io.ReadAll(r.Body)
 		var body struct {
-			Model string `json:"model"`
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.Unmarshal(raw, &body)
 		if a.arrive(w, body.Model) {
+			return
+		}
+		a.mu.Lock()
+		stream := a.responsesStream
+		a.mu.Unlock()
+		if stream != nil && body.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, stream(body.Model, raw))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

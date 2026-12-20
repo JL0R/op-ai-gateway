@@ -529,6 +529,52 @@ func capabilityFlagsByName(capability, requestFlavor string, views []mappingView
 	}
 }
 
+// toolsFlagsByName is the per-name tool-support fold behind ModelDTO.Tools. It
+// is fail-OPEN, the inverse of the serve folds: a name is false only when EVERY
+// known mapping of it has a routing.CapabilityTools row with verdict no. An
+// unknown or missing row, a yes row, or a mix of no and anything else counts as
+// capable, because only the llama.cpp and Ollama probes report tool support and
+// vendor models report nothing.
+func toolsFlagsByName(views []mappingView, capsByMapping map[string][]routing.CapabilityRow) map[string]bool {
+	rows := capabilityRowsFor(capsByMapping, routing.CapabilityTools)
+	out := make(map[string]bool)
+	for _, view := range views {
+		name := view.mapping.GatewayModelName
+		no := rows[view.mapping.ID].Verdict == routing.CapabilityNo
+		if prev, seen := out[name]; seen {
+			out[name] = prev || !no
+		} else {
+			out[name] = !no
+		}
+	}
+	return out
+}
+
+// groupToolsFlags is the group half of toolsFlagsByName: a group follows its
+// offerable members by the same rule, so it is false only when it has members
+// and every one of them is false. A member with no entry in flags is unknown,
+// hence capable, and a group without an offerable member is unknown too. It is
+// groupCapabilityFlagsOr over the flags with unknown members filled in true.
+func groupToolsFlags(entries []groupOverlayEntry, flags map[string]bool) map[string]bool {
+	filled := make(map[string]bool, len(flags))
+	for name, flag := range flags {
+		filled[name] = flag
+	}
+	for _, e := range entries {
+		for _, member := range e.OrderedOfferableMembers {
+			if _, known := filled[member]; !known {
+				filled[member] = true
+			}
+		}
+	}
+	anyCapable := groupCapabilityFlagsOr(entries, filled)
+	out := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		out[e.Name] = len(e.OrderedOfferableMembers) == 0 || anyCapable[e.Name]
+	}
+	return out
+}
+
 // emptyModelOffering is the ALL-OR-NOTHING store-error result: every set empty,
 // never a half-built answer. See ModelOfferingFor for why the failure direction
 // is the opposite of the listing's fail-open.

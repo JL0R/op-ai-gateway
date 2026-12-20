@@ -23,6 +23,7 @@ import SearchIcon from '@mui/icons-material/Search';
 import ViewColumnIcon from '@mui/icons-material/ViewColumn';
 import { Eye, Lock } from 'lucide-react';
 import type { CompareModel, UsageEvent } from '../api';
+import { sessionSourceLabel } from './sessionSource';
 import type { CurrencyUnit } from '../currency';
 import { formatCombinedCost, vendorCostTooltip } from '../vendorCost';
 import { formatMetric } from './shared/format';
@@ -152,7 +153,7 @@ function renderCell(row: UsageEvent, id: ColumnId, t: Translation): ReactNode {
     case 'session':
       return row.session_id ? (
         <span title={row.session_id}>
-          <Chip size="small" variant="outlined" label={row.session_source || '?'} />{' '}
+          <Chip size="small" variant="outlined" label={sessionSourceLabel(row.session_source, t)} />{' '}
           {row.session_id.length > 12 ? row.session_id.slice(0, 12) + '…' : row.session_id}
         </span>
       ) : (

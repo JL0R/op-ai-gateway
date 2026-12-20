@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"op-ai-gateway/internal/account"
 	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/portal"
 )
 
@@ -67,6 +68,28 @@ type errRow struct {
 var sharedErrorMap = []errRow{
 	{err: portal.ErrStorageModuleDisabled, status: http.StatusConflict, code: codeStorageModuleDisabled, msg: msgStorageModuleDisabled},
 	{err: portal.ErrWorkloadModuleDisabled, status: http.StatusConflict, code: codeWorkloadModuleDisabled, msg: msgWorkloadModuleDisabled},
+	{err: portal.ErrMcpModuleDisabled, status: http.StatusConflict, code: codeMcpModuleDisabled, msg: msgMcpModuleDisabled},
+	{err: portal.ErrMcpServerNotFound, status: http.StatusNotFound, code: "mcp.server_not_found", msg: "MCP server not found"},
+	{err: portal.ErrMcpSlugInvalid, status: http.StatusBadRequest, code: "mcp.slug_invalid", msg: "the slug must be 2 to 32 lowercase letters, digits or hyphens"},
+	{err: portal.ErrMcpSlugTaken, status: http.StatusConflict, code: "mcp.slug_taken", msg: "an MCP server with this slug already exists"},
+	{err: portal.ErrMcpSlugImmutable, status: http.StatusBadRequest, code: "mcp.slug_immutable", msg: "the slug of an MCP server cannot be changed"},
+	{err: portal.ErrMcpKindInvalid, status: http.StatusBadRequest, code: "mcp.kind_invalid", msg: "kind must be builtin_web_search, builtin_images or container and cannot be changed"},
+	{err: portal.ErrMcpNameInvalid, status: http.StatusBadRequest, code: "mcp.name_invalid", msg: "the name must be at most 120 bytes"},
+	{err: portal.ErrMcpDescriptionInvalid, status: http.StatusBadRequest, code: "mcp.description_invalid", msg: "the description must be at most 2000 bytes"},
+	{err: mcpconf.ErrDomainInvalid, status: http.StatusBadRequest, code: "mcp.domain_invalid", msg: "a domain must be a bare host with an optional path prefix (no scheme, port, wildcard or credentials)"},
+	{err: mcpconf.ErrSettingsInvalid, status: http.StatusBadRequest, code: "mcp.settings_invalid", msg: "the settings are malformed or a value is out of range"},
+	{err: portal.ErrContainerMcpNotLinkable, status: http.StatusBadRequest, code: "container.mcp_not_linkable", msg: "a container of workload type mcp is reached only through /mcp and cannot be linked into a resource group"},
+	{err: portal.ErrContainerWorkloadTypeInvalid, status: http.StatusBadRequest, code: "container.workload_type_invalid", msg: "workload_type must be generic or mcp"},
+	{err: portal.ErrMcpAgentUnsupported, status: http.StatusBadRequest, code: "mcp.agent_unsupported", msg: "the server's agent does not support MCP servers in containers; update the agent"},
+	{err: portal.ErrMcpContainerNotMcp, status: http.StatusBadRequest, code: "mcp.container_not_mcp", msg: "the container definition must have workload type mcp"},
+	{err: portal.ErrMcpContainerInUse, status: http.StatusBadRequest, code: "mcp.container_in_use", msg: "this container definition already runs another MCP server (one definition is one MCP server)"},
+	{err: portal.ErrMcpContainerImmutable, status: http.StatusBadRequest, code: "mcp.container_immutable", msg: "the container of an MCP server cannot be changed"},
+	{err: portal.ErrMcpIdentityTransportInvalid, status: http.StatusBadRequest, code: "mcp.identity_transport_invalid", msg: "identity jwt needs the http transport"},
+	{err: portal.ErrMcpPublicURLRequired, status: http.StatusConflict, code: "mcp.public_url_required", msg: "set OP_AI_GATEWAY_PUBLIC_URL to the gateway's public address before using JWT identity or OAuth"},
+	{err: portal.ErrOAuthRateLimited, status: http.StatusTooManyRequests, code: "oauth.rate_limited", msg: "too many client registrations from this address; try again later"},
+	{err: portal.ErrMcpPerUserNotPinnable, status: http.StatusBadRequest, code: "mcp.per_user_not_pinnable", msg: "a per_user server cannot run on a pinned container definition"},
+	{err: portal.ErrMcpCredentialsInvalid, status: http.StatusBadRequest, code: "mcp.credentials_invalid", msg: "a credential field or value is invalid (at most 10 fields; names a-z, 0-9, underscore; env names [A-Z][A-Z0-9_]*, not OP_*, unique and not in the container's env or secrets; a value at most 4096 bytes without control characters other than tab)"},
+	{err: portal.ErrMcpCredentialsMissing, status: http.StatusBadRequest, code: "credentials_missing", msg: "a required credential is not set; enter it under My MCP connections"},
 	{err: portal.ErrMirrorModuleDisabled, status: http.StatusConflict, code: codeMirrorModuleDisabled, msg: msgMirrorModuleDisabled},
 	{err: portal.ErrApplicationNotFound, status: http.StatusNotFound, code: portal.CodeApplicationNotFound, msg: msgApplicationNotFound},
 	{err: portal.ErrServerNotFound, status: http.StatusNotFound, code: portal.CodeServerNotFound, msg: msgServerNotFound},
@@ -97,6 +120,10 @@ var sharedErrorMap = []errRow{
 	// already-active run identically -- 409 portal.chat_run_active -- so this
 	// is the row's single definition rather than one per mapper.
 	{err: ErrRunAlreadyActive, status: http.StatusConflict, code: "portal.chat_run_active", msg: "a run is already active for this chat"},
+	// An approval answer (POST /chats/{id}/approvals) for calls the chat's last
+	// answer is not waiting for: none waits, a named call does not, or another
+	// answer claimed them first.
+	{err: portal.ErrChatNoPendingApproval, status: http.StatusConflict, code: "chat.no_pending_approval", msg: "the chat is not waiting for an approval of these tool calls"},
 	{err: account.ErrUserNotFound, status: http.StatusNotFound, code: "admin.user_not_found", msg: "user not found"},
 	{err: portal.ErrLimitValidation, status: http.StatusBadRequest, code: "limit.validation_failed", msg: "limit configuration is invalid"},
 	// A rejected vendor cost limit: the vendor budget of a user or service and the

@@ -12,7 +12,7 @@ import { useToast } from './shared/ToastProvider';
 
 // The workload containers linked into a resource group, edited from the group
 // side (the container side has its own editor). Offered for adding: the
-// containers the viewer can list. A linked container the viewer cannot list
+// containers the viewer can list, except MCP-type ones. A linked container the viewer cannot list
 // stays in the selection by its id, so a save never drops it. Adding needs the
 // workload right on the container's server and dropping only the group right;
 // the backend decides and a rejection is shown as a toast.
@@ -56,9 +56,12 @@ export function ResourceGroupContainersPanel({
     };
   }, [list]);
 
-  const known = new Set(visible.map((c) => c.id));
+  // An MCP-type container cannot be linked (container.mcp_not_linkable), so it is
+  // not offered; a linked one (there should be none) would still show by id.
+  const linkable = visible.filter((c) => c.workload_type !== 'mcp');
+  const known = new Set(linkable.map((c) => c.id));
   const options = [
-    ...visible.map((c) => ({ value: c.id, label: `${c.name} (${c.slug})` })),
+    ...linkable.map((c) => ({ value: c.id, label: `${c.name} (${c.slug})` })),
     ...selected.filter((id) => !known.has(id)).map((id) => ({ value: id, label: id })),
   ];
 

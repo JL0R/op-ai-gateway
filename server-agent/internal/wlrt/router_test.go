@@ -5,13 +5,17 @@ package wlrt
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +31,20 @@ type fakeEnsurer struct {
 	openRel  atomic.Int32
 	gotID    atomic.Value
 	block    chan struct{} // when set, Ensure waits for it to close
+
+	wtype    string // WorkloadType answer
+	shared   bool   // an mcp container that is not per_user
+	openedID atomic.Value
+	instErr  error // EnsureInstance error
+	instMu   sync.Mutex
+	instKeys []string
+	instEnvs []map[string]string // one per EnsureInstance call (nil = no header)
+
+	transport string // Transport answer
+}
+
+func (f *fakeEnsurer) OpenStdio(context.Context, string) (*stdioRelay, error) {
+	return nil, ErrUnavailable{Reason: ReasonUpstreamUnreachable}
 }
 
 func (f *fakeEnsurer) Ensure(_ context.Context, id string) (string, func(), error) {
@@ -40,7 +58,24 @@ func (f *fakeEnsurer) Ensure(_ context.Context, id string) (string, func(), erro
 	return f.addr, func() { f.released.Add(1) }, nil
 }
 
-func (f *fakeEnsurer) Open(string) func() {
+func (f *fakeEnsurer) Route(string) RouteInfo {
+	return RouteInfo{WorkloadType: f.wtype, Transport: f.transport, PerUser: f.wtype == "mcp" && !f.shared}
+}
+
+func (f *fakeEnsurer) EnsureInstance(_ context.Context, id, key string, env map[string]string) (string, func(), error) {
+	f.gotID.Store(id)
+	f.instMu.Lock()
+	f.instKeys = append(f.instKeys, key)
+	f.instEnvs = append(f.instEnvs, env)
+	f.instMu.Unlock()
+	if f.instErr != nil {
+		return "", noop, f.instErr
+	}
+	return f.addr, func() { f.released.Add(1) }, nil
+}
+
+func (f *fakeEnsurer) Open(id string) func() {
+	f.openedID.Store(id)
 	f.opened.Add(1)
 	return func() { f.openRel.Add(1) }
 }
@@ -409,5 +444,282 @@ func TestRouterStripsContainerOPHeaders(t *testing.T) {
 		if strings.HasPrefix(strings.ToLower(name), "x-op-") {
 			t.Fatalf("%s reached the gateway", name)
 		}
+	}
+}
+
+const testInstanceKey = "0123456789abcdef01234567"
+
+// recordingUpstream answers 200 and keeps the last request it saw.
+type recordingUpstream struct {
+	*httptest.Server
+	mu  sync.Mutex
+	got *http.Request
+}
+
+func newRecordingUpstream(t *testing.T) *recordingUpstream {
+	t.Helper()
+	u := &recordingUpstream{}
+	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u.mu.Lock()
+		u.got = r.Clone(context.Background())
+		u.mu.Unlock()
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(u.Close)
+	return u
+}
+
+func (u *recordingUpstream) last() *http.Request {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.got
+}
+
+func TestRouterMovesMcpAuthorizationOnlyForMcp(t *testing.T) {
+	for _, tc := range []struct{ wtype, wantAuth string }{
+		{"mcp", "Bearer per-server-jwt"},
+		{"generic", ""},
+		{"", ""},
+	} {
+		t.Run("type "+tc.wtype, func(t *testing.T) {
+			up := newRecordingUpstream(t)
+			fe := &fakeEnsurer{addr: hostOf(up.Server), wtype: tc.wtype}
+			srv := routerServer(t, fe)
+			resp := authedGet(t, srv.URL+"/c/abc/mcp", map[string]string{HeaderMCPAuthorization: "Bearer per-server-jwt"})
+			if resp.StatusCode != 200 {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+			got := up.last()
+			if a := got.Header.Get("Authorization"); a != tc.wantAuth {
+				t.Errorf("upstream Authorization = %q, want %q", a, tc.wantAuth)
+			}
+			if got.Header.Get(HeaderMCPAuthorization) != "" {
+				t.Error("X-OP-MCP-Authorization reached the container")
+			}
+			if strings.Contains(got.Header.Get("Authorization"), testToken) {
+				t.Error("the router token reached the container")
+			}
+		})
+	}
+}
+
+func TestRouterMcpWithoutJwtForwardsNoAuthorization(t *testing.T) {
+	up := newRecordingUpstream(t)
+	srv := routerServer(t, &fakeEnsurer{addr: hostOf(up.Server), wtype: "mcp"})
+	authedGet(t, srv.URL+"/c/abc/mcp", nil)
+	if a := up.last().Header.Get("Authorization"); a != "" {
+		t.Errorf("upstream Authorization = %q, want none (the router token must not leak)", a)
+	}
+}
+
+func encodeEnv(t *testing.T, env map[string]string) string {
+	t.Helper()
+	b, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func TestRouterPerUserInstancePath(t *testing.T) {
+	up := newRecordingUpstream(t)
+	fe := &fakeEnsurer{addr: hostOf(up.Server), wtype: "mcp"}
+	srv := routerServer(t, fe)
+	resp := authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey+"/mcp?x=1", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if got := up.last(); got.URL.Path != "/mcp" || got.URL.RawQuery != "x=1" {
+		t.Errorf("upstream target %s ? %s", got.URL.Path, got.URL.RawQuery)
+	}
+	if fe.gotID.Load() != "abc" || len(fe.instKeys) != 1 || fe.instKeys[0] != testInstanceKey {
+		t.Errorf("id %v keys %v", fe.gotID.Load(), fe.instKeys)
+	}
+	// No key part and a bare key both address the instance root.
+	authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey, nil)
+	if up.last().URL.Path != "/" {
+		t.Errorf("bare key path %q", up.last().URL.Path)
+	}
+
+	for _, bad := range []string{"short", "0123456789ABCDEF01234567", "0123456789abcdef0123456x", testInstanceKey + "0", ""} {
+		resp := authedGet(t, srv.URL+"/c/abc/u/"+bad+"/mcp", nil)
+		var body map[string]string
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		if resp.StatusCode != 404 || body["code"] != "container.not_found" {
+			t.Errorf("key %q: status %d body %v", bad, resp.StatusCode, body)
+		}
+	}
+	if len(fe.instKeys) != 2 {
+		t.Errorf("EnsureInstance ran for a bad key: %v", fe.instKeys)
+	}
+}
+
+func TestRouterUPathOfNonMcpContainerIsAnOrdinaryPath(t *testing.T) {
+	up := newRecordingUpstream(t)
+	fe := &fakeEnsurer{addr: hostOf(up.Server), wtype: "generic"}
+	srv := routerServer(t, fe)
+	authedGet(t, srv.URL+"/c/abc/u/whatever/x", nil)
+	if up.last().URL.Path != "/u/whatever/x" || len(fe.instKeys) != 0 {
+		t.Errorf("path %q, instance calls %v", up.last().URL.Path, fe.instKeys)
+	}
+}
+
+func TestRouterInstanceEnvRequired(t *testing.T) {
+	up := newRecordingUpstream(t)
+	fe := &fakeEnsurer{addr: hostOf(up.Server), wtype: "mcp", instErr: ErrInstanceEnvRequired}
+	srv := routerServer(t, fe)
+	resp := authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey+"/mcp", nil)
+	var body map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	if resp.StatusCode != 409 || body["code"] != "instance_env_required" || resp.Header.Get(RouterErrorHeader) != "1" {
+		t.Fatalf("status %d body %v header %q", resp.StatusCode, body, resp.Header.Get(RouterErrorHeader))
+	}
+	if up.last() != nil {
+		t.Error("the request reached the container")
+	}
+
+	// With the header the instance is created: the router hands the decoded
+	// environment to EnsureInstance and never forwards or logs the header.
+	const secret = "hunter2-very-secret"
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	fe.instErr = nil
+	hdr := encodeEnv(t, map[string]string{"OP_USER_ID": "u1", "API_KEY": secret})
+	resp = authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey+"/mcp", map[string]string{HeaderInstanceEnv: hdr})
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	got := up.last()
+	for name, vs := range got.Header {
+		for _, v := range vs {
+			if strings.Contains(v, secret) || strings.Contains(v, hdr) {
+				t.Errorf("header %s forwarded the environment", name)
+			}
+		}
+	}
+	if got.Header.Get(HeaderInstanceEnv) != "" {
+		t.Error("X-OP-Instance-Env reached the container")
+	}
+	if env := fe.instEnvs[len(fe.instEnvs)-1]; env["API_KEY"] != secret || env["OP_USER_ID"] != "u1" {
+		t.Errorf("environment handed on: %v", env)
+	}
+	if strings.Contains(logs.String(), secret) || strings.Contains(logs.String(), hdr) {
+		t.Errorf("the environment was logged: %s", logs.String())
+	}
+}
+
+func TestRouterRejectsMalformedInstanceEnv(t *testing.T) {
+	// The runtime finds the instance missing, so the header is needed.
+	fe := &fakeEnsurer{addr: "127.0.0.1:1", wtype: "mcp", instErr: ErrInstanceEnvRequired}
+	srv := routerServer(t, fe)
+	for name, hdr := range map[string]string{
+		"NUL in value":     encodeEnv(t, map[string]string{"A": "a\x00b"}),
+		"control in value": encodeEnv(t, map[string]string{"A": "a\x1bb"}),
+		"not base64":       "%%%",
+		"not json":         base64.StdEncoding.EncodeToString([]byte("nope")),
+		"not strings":      base64.StdEncoding.EncodeToString([]byte(`{"A":1}`)),
+		"bad name":         encodeEnv(t, map[string]string{"A=B": "x"}),
+		"empty name":       encodeEnv(t, map[string]string{"": "x"}),
+		"digit start":      encodeEnv(t, map[string]string{"1A": "x"}),
+	} {
+		resp := authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey+"/mcp", map[string]string{HeaderInstanceEnv: hdr})
+		if resp.StatusCode != 400 {
+			t.Errorf("%s: status %d", name, resp.StatusCode)
+		}
+	}
+	// An existing instance ignores the header, malformed or not.
+	fe.instErr = nil
+	up := newRecordingUpstream(t)
+	fe.addr = hostOf(up.Server)
+	resp := authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey+"/mcp", map[string]string{HeaderInstanceEnv: "%%%"})
+	if resp.StatusCode != 200 {
+		t.Errorf("existing instance with a malformed header: status %d", resp.StatusCode)
+	}
+	// Tab, newline and carriage return stay legal in a value.
+	if _, ok := parseInstanceEnv(encodeEnv(t, map[string]string{"KEY": "-----BEGIN-----\r\n\tx\n"})); !ok {
+		t.Error("a multi-line value was refused")
+	}
+}
+
+func TestRouterUPathOfSharedMcpContainerIsAnOrdinaryPath(t *testing.T) {
+	up := newRecordingUpstream(t)
+	fe := &fakeEnsurer{addr: hostOf(up.Server), wtype: "mcp", shared: true}
+	srv := routerServer(t, fe)
+	authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey+"/x", nil)
+	if up.last().URL.Path != "/u/"+testInstanceKey+"/x" || len(fe.instKeys) != 0 {
+		t.Errorf("path %q, instance calls %v", up.last().URL.Path, fe.instKeys)
+	}
+}
+
+func TestRouterStripsInstanceEnvHeaderOnEveryRequest(t *testing.T) {
+	for _, wtype := range []string{"generic", "mcp"} {
+		up := newRecordingUpstream(t)
+		fe := &fakeEnsurer{addr: hostOf(up.Server), wtype: wtype}
+		srv := routerServer(t, fe)
+		hdr := encodeEnv(t, map[string]string{"API_KEY": "plain-secret"})
+		authedGet(t, srv.URL+"/c/abc/mcp", map[string]string{HeaderInstanceEnv: hdr})
+		if got := up.last().Header.Get(HeaderInstanceEnv); got != "" {
+			t.Errorf("%s: X-OP-Instance-Env reached the container on a non-instance request", wtype)
+		}
+		if len(fe.instKeys) != 0 {
+			t.Errorf("%s: a non-instance request created an instance", wtype)
+		}
+	}
+}
+
+func TestRouterUpgradeOnInstancePathPinsTheInstance(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		_, _, _ = c.Read(r.Context())
+	}))
+	defer up.Close()
+	fe := &fakeEnsurer{addr: hostOf(up), wtype: "mcp"}
+	srv := routerServer(t, fe)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/c/abc/u/"+testInstanceKey+"/stdio", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testToken}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fe.opened.Load() != 1 || fe.openedID.Load() != InstanceID("abc", testInstanceKey) {
+		t.Errorf("opened %d id %v, want the instance id", fe.opened.Load(), fe.openedID.Load())
+	}
+	_ = c.Close(websocket.StatusNormalClosure, "")
+	waitFor(t, func() bool { return fe.openRel.Load() == 1 }, "pin release")
+}
+
+func TestRouterInstanceLimitAnswers503(t *testing.T) {
+	fe := &fakeEnsurer{addr: "127.0.0.1:1", wtype: "mcp", instErr: ErrUnavailable{Reason: ReasonInstanceLimit}}
+	srv := routerServer(t, fe)
+	resp := authedGet(t, srv.URL+"/c/abc/u/"+testInstanceKey+"/mcp", nil)
+	var body map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	if resp.StatusCode != 503 || body["code"] != "container.unavailable" || body["reason"] != "instance_limit" {
+		t.Errorf("status %d body %v", resp.StatusCode, body)
+	}
+}
+
+func TestParseInstanceEnvBounds(t *testing.T) {
+	big := base64.StdEncoding.EncodeToString([]byte(`{"A":"` + strings.Repeat("x", maxInstanceEnvBytes) + `"}`))
+	if _, ok := parseInstanceEnv(big); ok {
+		t.Error("an environment over the cap was accepted")
+	}
+	if env, ok := parseInstanceEnv(""); !ok || env != nil {
+		t.Errorf("absent header = %v, %v; want nil, true", env, ok)
+	}
+	if env, ok := parseInstanceEnv(base64.StdEncoding.EncodeToString([]byte("{}"))); !ok || env == nil || len(env) != 0 {
+		t.Errorf("empty object = %v, %v; want empty non-nil, true", env, ok)
+	}
+	if env, ok := parseInstanceEnv(base64.StdEncoding.EncodeToString([]byte("null"))); !ok || env == nil {
+		t.Errorf("null = %v, %v; want empty non-nil, true (a header was sent)", env, ok)
 	}
 }

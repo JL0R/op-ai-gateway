@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"op-ai-server-agent/internal/wlrt/docker"
 	"sort"
@@ -594,16 +595,30 @@ const maxLastLine = 4 << 10
 // but delivered after it is missed, and a line straddling it may repeat. The
 // last complete line of each stream is remembered and dropped from the start
 // of the replay when it repeats exactly, which covers the common case.
-func (h *logHub) follow(ctx context.Context, d dockerAPI, id, dockerID string, now func() time.Time, sm *streamMask) {
-	f := &logFollowState{h: h, d: d, id: id, dockerID: dockerID, now: now, sm: sm}
+//
+// A stdio container (src.stdout false) runs with the log driver "none", so
+// there is no log to read or replay: its stderr comes from a stderr-only
+// attach (src.first, made before the start, then fresh ones). An attach
+// stream ends when the process stops; one that lasted at least the backoff
+// floor is re-attached at once, so the stderr of a restarted process (a
+// relay restart) is caught from its start (an attach to a stopped container
+// waits for the start).
+func (h *logHub) follow(ctx context.Context, src logSource, sm *streamMask) {
+	f := &logFollowState{h: h, logSource: src, sm: sm}
+	defer f.closeFirst()
 	backoff := logBackoffFloor
 	for ctx.Err() == nil {
+		began := time.Now()
 		got, err := f.attach(ctx)
 		if got {
 			backoff = logBackoffFloor
 		}
 		if ctx.Err() != nil || (err != nil && docker.ReasonOf(err) == docker.ReasonNotFound) {
 			return
+		}
+		if !f.stdout && err == nil && time.Since(began) >= logBackoffFloor {
+			backoff = logBackoffFloor
+			continue // the process stopped: wait for the next one at once
 		}
 		select {
 		case <-ctx.Done():
@@ -619,23 +634,56 @@ func (h *logHub) follow(ctx context.Context, d dockerAPI, id, dockerID string, n
 // whether the next chunk may repeat it. It is used by the follow goroutine
 // alone.
 type logFollowState struct {
-	h        *logHub
-	d        dockerAPI
-	id       string
-	dockerID string
-	now      func() time.Time
-	sm       *streamMask
+	h *logHub
+	logSource
+	sm *streamMask
 
 	since  time.Time
 	last   [2][]byte // last complete line per stream
 	dedupe [2]bool   // the next chunk per stream may repeat last
 }
 
+// logSource is where a follower reads: Docker container dockerID of
+// container id, through GET /logs (stdout and stderr) or, when stdout is
+// false (a stdio container: its stdout is the JSON-RPC stream with tool
+// arguments, results and per-user credentials, never log output), through
+// stderr-only attaches, the first of them first when set.
+type logSource struct {
+	d        dockerAPI
+	id       string
+	dockerID string
+	now      func() time.Time
+	stdout   bool
+	first    io.ReadCloser
+}
+
+// closeFirst releases a first attach that was never read.
+func (f *logFollowState) closeFirst() {
+	if f.first != nil {
+		_ = f.first.Close()
+		f.first = nil
+	}
+}
+
+// open opens the next stream to read.
+func (f *logFollowState) open(ctx context.Context) (io.ReadCloser, error) {
+	switch {
+	case f.first != nil:
+		rc := f.first
+		f.first = nil
+		return rc, nil
+	case !f.stdout:
+		return f.d.AttachStderr(ctx, f.dockerID)
+	default:
+		return f.d.Logs(ctx, f.dockerID, f.since, true)
+	}
+}
+
 // attach reads the container's log since the last chunk received until the
 // stream ends, breaks or ctx ends, then releases what the masker holds back.
 // got reports whether any output arrived; err is the open or read error.
 func (f *logFollowState) attach(ctx context.Context) (got bool, err error) {
-	rc, err := f.d.Logs(ctx, f.dockerID, f.since)
+	rc, err := f.open(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -650,7 +698,9 @@ func (f *logFollowState) attach(ctx context.Context) (got bool, err error) {
 	_ = rc.Close()
 	f.h.flush(f.id, streamStdout, f.sm)
 	f.h.flush(f.id, streamStderr, f.sm)
-	f.dedupe = [2]bool{true, true}
+	// Only GET /logs replays (since); an attach never repeats a line, and a
+	// restarted process may print the same line again legitimately.
+	f.dedupe = [2]bool{f.stdout, f.stdout}
 	return got, err
 }
 
@@ -658,6 +708,9 @@ func (f *logFollowState) attach(ctx context.Context) (got bool, err error) {
 // the start of a re-attach is dropped, and the chunk's last complete line is
 // remembered. It reports whether anything was left to write.
 func (f *logFollowState) chunk(stream string, b []byte) bool {
+	if stream == streamStdout && !f.stdout {
+		return false // requested without stdout: a daemon sending it anyway is ignored
+	}
 	i := streamIdx(stream)
 	if f.dedupe[i] {
 		f.dedupe[i] = false
@@ -685,13 +738,18 @@ type logFollower struct {
 	done   chan struct{}
 }
 
-// followLogs starts reading c's Docker container (owner only). An earlier
-// follower of the same container is superseded.
-func (r *Runtime) followLogs(c *ctr) {
+// followLogs starts reading c's Docker container (owner only); first is a
+// stderr attach made before the start (stdio containers; nil otherwise),
+// which the follower reads first or closes. An earlier follower of the same
+// container is superseded.
+func (r *Runtime) followLogs(c *ctr, first io.ReadCloser) {
 	r.stopFollow(c, nil)
 	prev := c.prevTail
 	c.prevTail = nil
 	if c.dockerID == "" || r.o.Docker == nil {
+		if first != nil {
+			_ = first.Close()
+		}
 		r.logs.event(c.id, eventStarted, nil)
 		return
 	}
@@ -699,7 +757,8 @@ func (r *Runtime) followLogs(c *ctr) {
 	ctx, cancel := context.WithCancel(r.ctx)
 	f := &logFollower{cancel: cancel, done: make(chan struct{})}
 	c.follower = f
-	id, dockerID, d, now := c.id, c.dockerID, r.o.Docker, r.o.Now
+	id := c.id
+	src := logSource{d: r.o.Docker, id: id, dockerID: c.dockerID, now: r.o.Now, stdout: !c.runningStdio, first: first}
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
@@ -710,11 +769,14 @@ func (r *Runtime) followLogs(c *ctr) {
 			select {
 			case <-prev:
 			case <-ctx.Done():
+				if src.first != nil {
+					_ = src.first.Close()
+				}
 				return
 			}
 		}
 		r.logs.event(id, eventStarted, nil)
-		r.logs.follow(ctx, d, id, dockerID, now, sm)
+		r.logs.follow(ctx, src, sm)
 	}()
 }
 

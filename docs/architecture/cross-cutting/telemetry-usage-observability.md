@@ -1930,7 +1930,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-146-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-152-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2434,7 +2434,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-146-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-152-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open
@@ -3615,6 +3615,15 @@ a request finished), with the event id as the tie-break. The model term keeps si
 as a title on a small model out of the conversation, and `COALESCE` covers rows from before
 migration 61, which have no requested model. The other session sources (the fallbacks of
 `session_extract.go`) can join interleaved conversations, so their rows are no chain.
+
+**The `mcp` session source.** An image the built-in MCP image tools made as the caller
+([MCP Gateway §9](mcp-gateway.md#9-the-built-in-image-server)) is an ordinary image row of the
+caller (`billing_unit = image`, the caller's own token or service) with `session_source = "mcp"`
+and session id `mcp:<server slug>`. `session_extract.go` assigns it when the explicit session
+header comes with the `X-OP-MCP-Source` marker and the internal secret, ahead of the `chat` rule;
+without the secret the gateway removes the marker, so a client cannot claim the source. The
+activity view's session chip reads "MCP". Image rows are no chain, so the source does not
+change the compare logic.
 
 For the chained row n:
 

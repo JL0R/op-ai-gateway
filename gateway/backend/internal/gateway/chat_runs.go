@@ -15,6 +15,8 @@ import (
 	"log"
 	"net/http"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/imagewire"
+	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/store"
 	"strings"
@@ -56,6 +58,19 @@ type sseDeltaEvent struct {
 	// chunk (kind sseUsage). Requested via stream_options.include_usage on the
 	// loopback body; the exact figure the real tokens/sec is computed from.
 	OutputTokens int
+	// ToolCalls are the chunk's tool_calls deltas (a tool run accumulates them
+	// by index; see chat_runs_tools.go). A chunk with only these is an sseDelta.
+	ToolCalls []sseToolCallDelta
+}
+
+// sseToolCallDelta is one tool_calls delta of a chat.completion.chunk: the
+// opening one carries the id and the name, later ones carry argument text to
+// append, all keyed by index.
+type sseToolCallDelta struct {
+	Index     int
+	ID        string
+	Name      string
+	Arguments string
 }
 
 // parseChatSSELine mirrors portal-ui/src/components/shared/chatStream.ts:parseLine.
@@ -78,6 +93,14 @@ func parseChatSSELine(line string) (sseDeltaEvent, sseKind) {
 				Content          string `json:"content"`
 				Reasoning        string `json:"reasoning"`
 				ReasoningContent string `json:"reasoning_content"`
+				ToolCalls        []struct {
+					Index    int    `json:"index"`
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
 			} `json:"delta"`
 		} `json:"choices"`
 		Usage *struct {
@@ -98,8 +121,11 @@ func parseChatSSELine(line string) (sseDeltaEvent, sseKind) {
 		if ev.Reasoning == "" {
 			ev.Reasoning = d.Reasoning
 		}
+		for _, tc := range d.ToolCalls {
+			ev.ToolCalls = append(ev.ToolCalls, sseToolCallDelta{Index: tc.Index, ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments})
+		}
 	}
-	if ev.Content == "" && ev.Reasoning == "" {
+	if ev.Content == "" && ev.Reasoning == "" && len(ev.ToolCalls) == 0 {
 		// The terminal usage chunk (stream_options.include_usage) carries no
 		// delta content but the exact completion-token count -- surface it as
 		// sseUsage rather than dropping it as an empty delta (issue #56).
@@ -181,6 +207,17 @@ type runEvent struct {
 	// late subscriber is served the terminal turn's WAV (ContentParts) instead. See
 	// runAudio.
 	Audio *runAudio `json:"audio,omitempty"`
+	// Type, Call, CallID and Outcome are the tool events of a tool run (events
+	// tool_call and tool_result, chat_runs_tools.go): {"type":"tool_call","call":
+	// {...}} and {"type":"tool_result","call_id","outcome","content"}, where
+	// content is the result's text cut for the event. Like Audio they are not
+	// part of any buffer, so a snapshot cannot replay them: the chat document,
+	// checkpointed after every round, holds the calls and results. Every other
+	// event leaves them empty, so its bytes are unchanged.
+	Type    string       `json:"type,omitempty"`
+	Call    *runToolCall `json:"call,omitempty"`
+	CallID  string       `json:"call_id,omitempty"`
+	Outcome string       `json:"outcome,omitempty"`
 }
 
 type runMetrics struct {
@@ -225,7 +262,7 @@ type ChatRun struct {
 	// unless it is synchronized. startedAt needs no such guard because it is
 	// written by the constructor, before any reference escapes.
 	kind      string
-	status    string // running | completed | error | canceled
+	status    string // running | completed | error | canceled | awaiting_approval (a tool run)
 	reasoning strings.Builder
 	content   strings.Builder
 	// contentParts is the structured content the terminal commit ACTUALLY
@@ -420,6 +457,27 @@ func (r *ChatRun) publish(d sseDeltaEvent) {
 	r.content.WriteString(d.Content)
 	ev := runEvent{Event: "delta", Reasoning: d.Reasoning, Content: d.Content}
 	r.fanoutLocked(ev)
+}
+
+// publishEvent fans out an event that is not part of the run's buffers (a
+// tool event) to the current subscribers, while the run is running.
+func (r *ChatRun) publishEvent(ev runEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.status != "running" {
+		return
+	}
+	r.fanoutLocked(ev)
+}
+
+// resetBuffers empties the run's reasoning and content buffers: a tool run
+// starts every round with empty buffers, so they always hold the text of the
+// round in progress (and, at the end, of the final answer alone).
+func (r *ChatRun) resetBuffers() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reasoning.Reset()
+	r.content.Reset()
 }
 
 func (r *ChatRun) setMetrics(m runMetrics) {
@@ -846,6 +904,15 @@ type PrepareRunResult struct {
 	// and voice/language settings. nil for every non-voice run, so no other path is
 	// affected. See chat_runs_voice.go.
 	Voice *voiceRunParams
+	// Tools are the function tools a tool run's request offers the model in
+	// the current round (set by executeToolRun from the chat's selection; nil
+	// for every other request, and for a tool run's final round). See
+	// chat_runs_tools.go.
+	Tools []mcpgw.NamedTool
+	// Continuation is set for the run an approval answer starts: the waiting
+	// answer's rounds and the user's decisions (portal.PrepareChatApprovalRun).
+	// nil for every other run.
+	Continuation *portal.ChatApprovalRun
 }
 
 func (r *ChatRun) statusValue() string {
@@ -971,7 +1038,19 @@ func (s *Server) executeRun(ctx context.Context, owner auth.Token, run *ChatRun,
 		s.executeVoiceRun(ctx, owner, run, prep)
 		return
 	}
+	// A text run with a server selection, or an approval's continuation, runs
+	// the tool loop (chat_runs_tools.go). An empty selection never gets there:
+	// it is the plain text run below, byte for byte.
+	if prep.Continuation != nil || len(prep.Settings.McpServerIDs) > 0 {
+		s.executeToolRun(ctx, owner, run, prep)
+		return
+	}
+	s.executeTextRun(ctx, owner, run, prep)
+}
 
+// executeTextRun is the plain text run: one streamed chat completion whose
+// deltas fill the run's buffer and whose end commits the turn.
+func (s *Server) executeTextRun(ctx context.Context, owner auth.Token, run *ChatRun, prep PrepareRunResult) {
 	body, err := buildChatCompletionsBody(prep)
 	if err != nil {
 		s.finishRun(ctx, owner, run, "error", err.Error())
@@ -1005,12 +1084,12 @@ func (s *Server) executeRun(ctx context.Context, owner auth.Token, run *ChatRun,
 		// Bounded the same way relayImagesUpstreamError bounds an error body
 		// (images_handler.go): an error body has no reason to exceed it, and
 		// this is a non-200 -- not the ordinary streamed 200 consumeRunStream
-		// reads unbounded. upstreamErrorCode (chat_runs_images.go) pulls
+		// reads unbounded. imagewire.UpstreamErrorCode pulls
 		// error.code out of the gateway's own envelope; every code either
 		// endpoint was built to return was previously discarded here in favor
 		// of the flat "upstream status ..." string.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, int64(s.captureMaxBytes)))
-		s.finishRun(ctx, owner, run, "error", upstreamErrorCode(body, resp.Status))
+		s.finishRun(ctx, owner, run, "error", imagewire.UpstreamErrorCode(body, resp.Status))
 		return
 	}
 
@@ -1275,6 +1354,9 @@ func (s *Server) consumeRunStream(ctx context.Context, owner auth.Token, run *Ch
 			status, errMsg = "error", ev.ErrMsg
 			goto finish
 		case sseDelta:
+			if ev.Content == "" && ev.Reasoning == "" {
+				continue // tool_calls only: a plain run offered no tools
+			}
 			timings.observeDelta(run, ev)
 		case sseUsage:
 			// The terminal usage chunk's exact completion-token count, used for
@@ -1333,6 +1415,25 @@ func (s *Server) finishRun(ctx context.Context, owner auth.Token, run *ChatRun, 
 // run's pinned kind), where the audio answer lifecycle (#281) reads it -- see
 // portal.AssistantTurn.AudioStreamed.
 func (s *Server) finishRunWithParts(ctx context.Context, owner auth.Token, run *ChatRun, status, errMsg string, parts json.RawMessage, audioStreamed bool) {
+	s.finishRunTurn(ctx, owner, run, runTurnOutcome{status: status, errMsg: errMsg, parts: parts, audioStreamed: audioStreamed})
+}
+
+// runTurnOutcome is what a run ends with: its terminal status and message,
+// the content parts and audioStreamed of finishRunWithParts, and the tool
+// rounds that preceded the final answer.
+type runTurnOutcome struct {
+	status, errMsg string
+	parts          json.RawMessage
+	audioStreamed  bool
+	rounds         []portal.ToolRound
+}
+
+// finishRunTurn is finishRunWithParts with the tool rounds that preceded the
+// final answer (nil for every run but a tool run, which is byte for byte the
+// commit without them). A tool run that ends waiting for approval passes the
+// status awaiting_approval, which is also the stored message status.
+func (s *Server) finishRunTurn(ctx context.Context, owner auth.Token, run *ChatRun, out runTurnOutcome) {
+	status, errMsg, parts, audioStreamed, rounds := out.status, out.errMsg, out.parts, out.audioStreamed, out.rounds
 	// The commit must outlive the deadline that ended the run: this is called
 	// with the run's OWN ctx on every failing path (the two
 	// request-construction failures, the Do failure and the non-200 on the
@@ -1354,7 +1455,7 @@ func (s *Server) finishRunWithParts(ctx context.Context, owner auth.Token, run *
 	defer cancelCommit()
 	reasoning, content := run.buffered()
 	m := run.currentMetrics()
-	persistStatus := map[string]string{"completed": "complete", "error": "error", "canceled": "canceled"}[status]
+	persistStatus := map[string]string{"completed": "complete", "error": "error", "canceled": "canceled", runStatusAwaitingApproval: runStatusAwaitingApproval}[status]
 	if persistStatus == "" {
 		persistStatus = "complete"
 	}
@@ -1401,6 +1502,7 @@ func (s *Server) finishRunWithParts(ctx context.Context, owner auth.Token, run *
 		ContentParts:  parts,
 		AudioAnswer:   audioAnswer,
 		AudioStreamed: audioStreamed,
+		Rounds:        rounds,
 	}, persistStatus); err != nil {
 		log.Printf("chat run %s: commit assistant turn failed: %v", run.ID, err)
 		committed = nil
@@ -1434,6 +1536,9 @@ func buildChatCompletionsBody(prep PrepareRunResult) ([]byte, error) {
 	}
 	if prep.Settings.ReasoningEffort != "" {
 		payload["reasoning_effort"] = prep.Settings.ReasoningEffort
+	}
+	if len(prep.Tools) > 0 {
+		payload["tools"] = chatCompletionsTools(prep.Tools)
 	}
 	return json.Marshal(payload)
 }

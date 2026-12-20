@@ -6,6 +6,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -1377,5 +1378,44 @@ func TestLoadRealtimeMaxSession(t *testing.T) {
 		if got := mustLoad(t).RealtimeMaxSession; got != tc.want {
 			t.Fatalf("value %q: got %v, want %v", tc.value, got, tc.want)
 		}
+	}
+}
+
+func TestTrustedProxyHops(t *testing.T) {
+	for raw, want := range map[string]int{"": 1, "1": 1, "2": 2, "0": 1, "-3": 1, "junk": 1} {
+		t.Setenv("OP_AI_GATEWAY_TRUSTED_PROXY_HOPS", raw)
+		if got := mustLoad(t).TrustedProxyHops; got != want {
+			t.Errorf("OP_AI_GATEWAY_TRUSTED_PROXY_HOPS=%q: TrustedProxyHops = %d, want %d", raw, got, want)
+		}
+	}
+}
+
+func TestOAuthTTLEnvBounds(t *testing.T) {
+	cfg := mustLoad(t)
+	if cfg.OAuthAccessTTL != time.Hour || cfg.OAuthRefreshTTL != 720*time.Hour {
+		t.Fatalf("defaults = %v / %v; want 1h / 720h", cfg.OAuthAccessTTL, cfg.OAuthRefreshTTL)
+	}
+	t.Setenv("OP_AI_GATEWAY_OAUTH_ACCESS_TTL", "60s")
+	t.Setenv("OP_AI_GATEWAY_OAUTH_REFRESH_TTL", "2h")
+	if cfg := mustLoad(t); cfg.OAuthAccessTTL != time.Minute || cfg.OAuthRefreshTTL != 2*time.Hour {
+		t.Fatalf("set = %v / %v", cfg.OAuthAccessTTL, cfg.OAuthRefreshTTL)
+	}
+	for key, values := range map[string][]string{
+		"OP_AI_GATEWAY_OAUTH_ACCESS_TTL":  {"10s", "48h", "junk", "0", "-1h"},
+		"OP_AI_GATEWAY_OAUTH_REFRESH_TTL": {"59m", "2161h", "junk"},
+	} {
+		for _, v := range values {
+			t.Setenv("OP_AI_GATEWAY_OAUTH_ACCESS_TTL", "1h")
+			t.Setenv("OP_AI_GATEWAY_OAUTH_REFRESH_TTL", "720h")
+			t.Setenv(key, v)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("%s=%q: Load error = %v; want a refusal naming the key", key, v, err)
+			}
+		}
+	}
+	t.Setenv("OP_AI_GATEWAY_OAUTH_ACCESS_TTL", "24h")
+	t.Setenv("OP_AI_GATEWAY_OAUTH_REFRESH_TTL", "2160h")
+	if _, err := Load(); err != nil {
+		t.Fatalf("upper bounds = %v", err)
 	}
 }

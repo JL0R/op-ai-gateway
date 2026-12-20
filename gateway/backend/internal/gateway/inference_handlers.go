@@ -126,7 +126,18 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	req, err := compat.ParseOpenAIResponses(raw)
+	// A token with hosted web search switched on reads the hosted tool and the
+	// noted history from the same decode (ParseOpenAIResponsesHosted); every
+	// other request takes the plain parse.
+	var hosted compat.ResponsesHosted
+	var req inference.Request
+	var err error
+	if token.HostedWebSearchServerID != "" {
+		hosted, err = compat.ParseOpenAIResponsesHosted(raw)
+		req = hosted.Request
+	} else {
+		req, err = compat.ParseOpenAIResponses(raw)
+	}
 	if err != nil {
 		// This request was NOT handled by native passthrough (see tryProxyNative
 		// above) and the translate path can't represent a rich Codex body. The
@@ -149,12 +160,18 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	req = pf.mergeInto(req)
 	s.logInferenceRequest(r, token, req)
+	// Hosted web search (MCP Gateway §11): a candidate only when the token names an
+	// instance and the body carries the hosted tool; the translate path decides
+	// on the resolved target whether it runs. Without a candidate the request
+	// takes exactly the path it took before.
+	hr := hostedRequestFor(token, inference.APIFlavorOpenAIResponses, hosted.Search, hosted.NotedMessages)
+	r = withHostedRequest(r, hr)
 	if req.Stream {
 		s.completeStreamResponses(w, r, token, req, raw)
 		return
 	}
 	s.complete(w, r, token, req, raw, func(resp provider.Response) any {
-		return compat.OpenAIResponsesResponse("resp_mock", req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.Usage)
+		return hr.responsesBody(compat.OpenAIResponsesResponse("resp_mock", req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.Usage))
 	})
 }
 
@@ -206,12 +223,18 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	req = pf.mergeInto(req)
 	s.logInferenceRequest(r, token, req)
+	// Hosted web search (MCP Gateway §12): a candidate only when the token names an
+	// instance and the body carries the web_search_20250305 tool; the translate
+	// path decides on the resolved target whether it runs. compat drops the tool
+	// from req either way.
+	hr := s.messagesHostedRequest(token, raw)
+	r = withHostedRequest(r, hr)
 	if req.Stream {
 		s.completeStreamAnthropic(w, r, token, req, raw)
 		return
 	}
 	s.complete(w, r, token, req, raw, func(resp provider.Response) any {
-		return compat.AnthropicMessageResponse("msg_mock", req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.FinishReason, resp.Usage)
+		return hr.messagesBody(compat.AnthropicMessageResponse("msg_mock", req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.FinishReason, resp.Usage))
 	})
 }
 

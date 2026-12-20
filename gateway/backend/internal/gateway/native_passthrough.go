@@ -515,20 +515,12 @@ func (s *Server) relayPassthroughTarget(w http.ResponseWriter, r *http.Request, 
 			s.failPassthrough(w, r, pr, start, target, errMediaPathUnsupported)
 			return true
 		}
-		s.proxyNative(w, r, nativeRelay{
-			token:    *token,
-			target:   target,
-			path:     path,
-			raw:      raw,
-			pfReq:    req,
-			endpoint: pr.endpoint,
-			reselect: func(lost routing.Target, gone error) {
-				s.reselectPassthrough(w, r, pr, lost, gone)
-			},
-			vendorFailover: func(lost routing.Target, h http.Header, retryAfter time.Duration, release func()) bool {
-				return s.failoverPassthrough(w, r, pr, lost, h, retryAfter, release)
-			},
-		})
+		// Hosted web search (MCP Gateway §13): with the token's search in force on this
+		// target, the loop runs its rounds in the client's own flavor.
+		if hs, ok := s.hostedSearchFor(r.Context(), *token, target, apiFlavor, hostedSpecOf(*token, apiFlavor, raw)); ok && s.relayHostedNative(w, r, pr, target, hs) {
+			return true
+		}
+		s.proxyNative(w, r, s.passthroughRelay(w, r, pr, target, path))
 		return true
 	case routing.EndpointModeDisabled:
 		// The resolved application (or, for a server_agent app, the resolved runtime
@@ -560,6 +552,27 @@ func (s *Server) relayPassthroughTarget(w http.ResponseWriter, r *http.Request, 
 			"server", s.serverName(target.ServerID), "mode", string(mode),
 			"responses_mode", string(target.ResponsesMode), "messages_mode", string(target.MessagesMode))
 		return false
+	}
+}
+
+// passthroughRelay is the relay of pr's request to target on path, as
+// relayPassthroughTarget hands it to proxyNative: a gone instance re-selects
+// through reselectPassthrough, a vendor group limit fails over through
+// failoverPassthrough.
+func (s *Server) passthroughRelay(w http.ResponseWriter, r *http.Request, pr passthroughRequest, target routing.Target, path string) nativeRelay {
+	return nativeRelay{
+		token:    *pr.token,
+		target:   target,
+		path:     path,
+		raw:      pr.raw,
+		pfReq:    pr.pf.Req,
+		endpoint: pr.endpoint,
+		reselect: func(lost routing.Target, gone error) {
+			s.reselectPassthrough(w, r, pr, lost, gone)
+		},
+		vendorFailover: func(lost routing.Target, h http.Header, retryAfter time.Duration, release func()) bool {
+			return s.failoverPassthrough(w, r, pr, lost, h, retryAfter, release)
+		},
 	}
 }
 
@@ -871,7 +884,7 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	var switchKey rejectedBlobKey
 	if switchApplies {
 		var dropped, stripped, converted int
-		upstreamBody, dropped, stripped, converted = sanitizeSwitchHistory(upstreamBody, switchFlavor, switchClass)
+		upstreamBody, dropped, stripped, converted = sanitizeSwitchHistoryFor(upstreamBody, switchFlavor, switchClass, rel.hosted.history())
 		if dropped+stripped+converted > 0 {
 			slog.Debug("native passthrough: edited replayed history for the target", "api_flavor", switchFlavor, "target_class", switchClass, "dropped", dropped, "stripped", stripped, "converted", converted)
 		}
@@ -1211,6 +1224,14 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	if contentType == "" {
 		contentType = jsonContentType
 	}
+	// A hosted web search relay that the upstream answered 2xx runs its round
+	// loop in the copier's place (hostedNativeRun). Its rounds stream upstream
+	// even for a buffered request, which is answered with one assembled JSON
+	// body, its status written by the loop.
+	hostedRun := rel.hosted != nil && resp.StatusCode >= 200 && resp.StatusCode < 300
+	if hostedRun && !rel.pfReq.Stream {
+		contentType = jsonContentType
+	}
 	// The speech scan exists only for a speech request that asked for a stream AND was
 	// answered with one (newSpeechStreamScan reads the answer's Content-Type): a stream
 	// request answered with a plain audio/wav is no stream, and is relayed and billed like
@@ -1353,7 +1374,9 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 			attachCodexPrincipalLimitStanding(r.Context(), w.Header(), now, rel.token.CodexModelSwitchPrompt)
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
+	if !hostedRun || rel.pfReq.Stream {
+		w.WriteHeader(resp.StatusCode)
+	}
 
 	flusher, _ := w.(http.Flusher)
 	rc := http.NewResponseController(w)
@@ -1412,18 +1435,45 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	copier := &nativeCopier{w: w, rc: rc, flusher: flusher, watchdog: watchdog, idle: idle, respBuf: teeBuf, capBytes: s.captureMaxBytes, scanner: scanner, imgCounter: imgCounter, transcript: transcriptScan, speech: speechScan, speechWav: speechTally, agentErrors: agentErrors, copilot: copilotFilter}
 	// relayBody is resp.Body for every relay but the pcm strip, which already consumed the
 	// WAV header above and hands the copier only the data chunk (io.LimitReader).
-	copyErr := copier.run(relayBody)
+	var copyErr error
+	var hosted *hostedNativeRun
+	var hostedUsage inference.Usage
+	// hostedCode is the error code of a hosted round that failed (a later round's
+	// refusal, an upstream failure event, a cut stream): not a copy error.
+	var hostedCode string
+	if hostedRun {
+		// Every round has its own usage scanner and filters (hostedNativeRun.readRound);
+		// the copier only writes the client's bytes.
+		hosted = newHostedNativeRun(s, hostedNativeRunParams{
+			ctx: ctx, r: r, rel: rel, proxy: proxyClient, body: upstreamBody, id: id,
+			copier: copier, watchdog: watchdog, idle: idle, progress: progress,
+		})
+		hostedUsage, copyErr = hosted.relay(resp, relayBody, upstreamSentAt)
+		hostedCode, copyErr = hosted.outcome(copyErr)
+	} else {
+		copyErr = copier.run(relayBody)
+	}
 
 	status, errorCode := s.nativeTerminalStatus(r, resp.StatusCode, rel.pfReq, serverName, idledOut.Load(), copyErr, start)
 	// The agent ended an otherwise clean stream with its terminal error frame: the
 	// request failed, under the agent's own code, though the wire status stays the
 	// 200 the agent had already committed.
-	if failure := agentErrors.recordedFailure(); failure != nil && status == "success" {
+	failure := agentErrors.recordedFailure()
+	if hosted != nil {
+		failure = hosted.failure
+	}
+	switch {
+	case failure != nil && status == "success":
 		status, errorCode = "error", failure.code
 		slog.Warn("inference native passthrough agent stream failure", "path", r.URL.Path, "api_flavor", rel.pfReq.APIFlavor, "model", rel.pfReq.Model, "server", serverName, "code", failure.code, "message", failure.message)
+	case hostedCode != "" && status == "success":
+		status, errorCode = "error", hostedCode
 	}
 
 	usg := scanner.usage()
+	if hosted != nil {
+		usg = hostedUsage
+	}
 	// Copilot's stated usage joins the wire's own here, where the scan's merge
 	// ends: the cost always, tokens only where the wire reported none and the
 	// row is token-metered (applyCopilotStatedUsage).
@@ -1433,6 +1483,9 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		}
 	}
 	meta := usageMeta{ReqPath: r.URL.Path, HTTPStatus: resp.StatusCode, ContentType: contentType, BillingUnit: billingUnitFor(rel.pfReq.APIFlavor), Endpoint: rel.endpoint}
+	if hosted != nil && hosted.status != 0 {
+		meta.HTTPStatus = hosted.status
+	}
 	// The images measure, for an images request that finished cleanly and for
 	// nothing else -- see setImagesBillingQuantity (images_handler.go) for why
 	// the count comes off the RESPONSE and why a counted zero is logged rather
@@ -1619,6 +1672,12 @@ type nativeRelay struct {
 	// whose upstreamBody is the history without the opaque blobs, so a second
 	// refusal is relayed rather than retried again.
 	foreignRetried bool
+	// hosted is the hosted web search running on this relay (relayHostedNative):
+	// its upstreamBody carries the injected tools, the replayed history gets the
+	// hosted edit (sanitizeSwitchHistoryFor), and a 2xx answer is handed to the
+	// round loop (hostedNativeRun) instead of the copier. Nil on every other
+	// relay, which is then exactly as before.
+	hosted *hostedNative
 }
 
 // failNativeExchange answers a relay that ends before any upstream answer reached the

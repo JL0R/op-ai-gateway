@@ -99,6 +99,7 @@ func (m *MemoryChatStore) overwriteChat(rec, chat Chat) {
 	rec.KeyVersion = chat.KeyVersion
 	rec.Blob = chat.Blob
 	rec.UpdatedAt = chat.UpdatedAt
+	rec.PendingApproval = chat.PendingApproval
 	m.records[chat.ID] = rec
 	m.bytes += len(rec.Blob)
 }
@@ -200,10 +201,11 @@ func (m *MemoryChatStore) ChatsByUser(ctx context.Context, userID string) ([]Cha
 			continue
 		}
 		out = append(out, ChatSummary{
-			ID:        rec.ID,
-			Title:     rec.Title,
-			CreatedAt: rec.CreatedAt,
-			UpdatedAt: rec.UpdatedAt,
+			ID:              rec.ID,
+			Title:           rec.Title,
+			CreatedAt:       rec.CreatedAt,
+			UpdatedAt:       rec.UpdatedAt,
+			PendingApproval: rec.PendingApproval,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {

@@ -269,6 +269,39 @@ func (ss *streamSession) stream(handler func(inference.StreamEvent) error) error
 	return err
 }
 
+// streamRound streams one upstream round of a multi-round request (hosted web
+// search) on the session's resolved target: req becomes the session's request
+// and upstream request, and the idle watchdog gets a fresh window, so each
+// round has the whole first-byte budget (the time the gateway spent between
+// rounds, with the watchdog held, is not the stream going idle). It returns the
+// round's usage. A re-selection or failover inside the round edits the
+// session's request; the caller reads it back from ss.req.
+func (ss *streamSession) streamRound(req inference.Request, handler func(inference.StreamEvent) error) (inference.Usage, error) {
+	ss.req = req
+	ss.providerReq = ss.s.upstreamRequest(ss.r.Context(), ss.target, req)
+	ss.ctx = ss.s.upstreamAuthCtx(copilotInitiatorCtx(ss.baseCtx, ss.target, ss.providerReq), ss.target)
+	if ss.watchdog != nil && !ss.idledOut.Load() {
+		ss.watchdog.Reset(ss.idle)
+	}
+	var usage inference.Usage
+	err := ss.stream(func(ev inference.StreamEvent) error {
+		if ev.Type == inference.StreamEventCompleted && ev.Usage != nil {
+			usage = *ev.Usage
+		}
+		return handler(ev)
+	})
+	return usage, err
+}
+
+// holdWatchdog stops the idle watchdog while the gateway itself works between
+// two rounds (the hosted search runs under its own timeouts); streamRound arms
+// it again.
+func (ss *streamSession) holdWatchdog() {
+	if ss.watchdog != nil {
+		ss.watchdog.Stop()
+	}
+}
+
 // readyClusterHead reports whether the session's head, refused with err as not
 // ready, is to be asked once more because its cluster formed again, and
 // otherwise the error the stream ends with (Server.readyClusterHead). The idle

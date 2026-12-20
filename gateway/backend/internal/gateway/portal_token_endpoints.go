@@ -11,6 +11,7 @@ import (
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/store"
+	"strconv"
 	"strings"
 )
 
@@ -75,6 +76,18 @@ func (s *Server) handlePortalTokens(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("portal.token_vendor_access_invalid", "token vendor access is invalid", ""))
 				return
 			}
+			if errors.Is(err, portal.ErrTokenMcpServerNotGranted) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("token.mcp_server_not_granted", "a selected MCP server is not granted to the token owner", ""))
+				return
+			}
+			if errors.Is(err, portal.ErrTokenHostedWebSearchKindInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("token.hosted_web_search_kind_invalid", "the hosted web search server must be a web search server", ""))
+				return
+			}
+			if errors.Is(err, portal.ErrTokenMcpAccessInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("token.mcp_access_invalid", "mcp_access must be none, all or selected", ""))
+				return
+			}
 			if errors.Is(err, portal.ErrTokenVendorAccessConflict) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("portal.token_vendor_access_conflict", "token vendor access names collide", ""))
 				return
@@ -132,6 +145,10 @@ func (s *Server) handlePortalTokenItem(w http.ResponseWriter, r *http.Request) {
 		s.handlePortalTokenSingle(w, r, id)
 	case len(parts) == 2 && parts[1] == "rotate": // /{id}/rotate
 		s.handlePortalTokenRotate(w, r, id)
+	case len(parts) == 2 && parts[1] == "mcp-calls": // /{id}/mcp-calls
+		s.handlePortalTokenMcpCalls(w, r, id)
+	case len(parts) == 2 && parts[1] == "oauth-grants": // /{id}/oauth-grants
+		s.handlePortalTokenOAuthGrants(w, r, id)
 	default:
 		writeJSON(w, http.StatusNotFound, apierror.Response(portal.CodeTokenNotFound, msgTokenNotFound, ""))
 	}
@@ -239,6 +256,9 @@ var portalTokenErrRows = []errRow{
 	{err: portal.ErrTokenVendorAccessInvalid, status: http.StatusBadRequest, code: "portal.token_vendor_access_invalid", msg: "token vendor access is invalid"},
 	{err: portal.ErrTokenVendorAccessConflict, status: http.StatusBadRequest, code: "portal.token_vendor_access_conflict", msg: "token vendor access names collide"},
 	{err: portal.ErrTokenClaudeCodeUsageDisplayRequiresRotation, status: http.StatusBadRequest, code: "portal.token_claude_code_usage_display_requires_rotation", msg: "claude_code_usage_display changes only through token rotation"},
+	{err: portal.ErrTokenMcpServerNotGranted, status: http.StatusBadRequest, code: "token.mcp_server_not_granted", msg: "a selected MCP server is not granted to the token owner"},
+	{err: portal.ErrTokenMcpAccessInvalid, status: http.StatusBadRequest, code: "token.mcp_access_invalid", msg: "mcp_access must be none, all or selected"},
+	{err: portal.ErrTokenHostedWebSearchKindInvalid, status: http.StatusBadRequest, code: "token.hosted_web_search_kind_invalid", msg: "the hosted web search server must be a web search server"},
 	{err: portal.ErrTokenNotDeletable, status: http.StatusBadRequest, code: "token.not_deletable", msg: "token cannot be modified or deleted"},
 	{err: portal.ErrTokenNotFound, status: http.StatusNotFound, code: portal.CodeTokenNotFound, msg: msgTokenNotFound},
 	{err: store.ErrNotFound, status: http.StatusNotFound, code: portal.CodeTokenNotFound, msg: msgTokenNotFound},
@@ -249,4 +269,29 @@ var portalTokenErrRows = []errRow{
 
 func writePortalTokenError(w http.ResponseWriter, err error) {
 	writeMappedError(w, err, portalTokenErrRows, http.StatusInternalServerError, "portal.token_update_failed", "token update failed")
+}
+
+// handlePortalTokenMcpCalls backs GET /api/portal/tokens/{id}/mcp-calls?limit=:
+// the newest MCP calls made with the token (default 50, at most 200). A token
+// of another user, and an unknown id, are the same 404.
+func (s *Server) handlePortalTokenMcpCalls(w http.ResponseWriter, r *http.Request, id string) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok || !requireMethod(w, r, http.MethodGet) || !s.requireMcpModule(w, r) {
+		return
+	}
+	limit := 0
+	if q := r.URL.Query(); q.Has("limit") {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n < 1 {
+			writeJSON(w, http.StatusBadRequest, apierror.Response(codeMcpLimitInvalid, "limit must be a positive whole number", ""))
+			return
+		}
+		limit = n
+	}
+	calls, err := s.Portal.TokenMcpCalls(r.Context(), token, id, limit)
+	if err != nil {
+		writeMappedError(w, err, portalTokenErrRows, http.StatusInternalServerError, "mcp.token_calls_failed", "token calls could not be read")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": calls})
 }

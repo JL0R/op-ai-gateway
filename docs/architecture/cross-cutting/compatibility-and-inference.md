@@ -277,6 +277,21 @@ order: a `reasoning` output item (if the model reasoned), then a `message`
 item (if there is text, or always when there are no tool calls), then one
 `function_call` item per tool call.
 
+**`web_search` for non-OpenAI targets.** The translate path drops the hosted
+`web_search` tool. For a token with hosted web search switched on (and the MCP
+module on, the instance granted), a target that is not an OpenAI vendor gets the
+search emulated instead: the gateway injects the function tools `web_search` and
+`open_page`, executes the model's calls of them through the token's web search
+instance between upstream rounds, and streams `web_search_call` items, the answer
+with `url_citation` annotations and one summed usage row; replayed
+`web_search_call` items become short notes for the model. With the setting off
+the request is unchanged. A native passthrough target runs the same loop with raw
+rounds in the client's flavor
+([MCP Gateway §13](mcp-gateway.md#13-hosted-web-search-native-passthrough-rounds)).
+Details in
+[MCP Gateway §11](mcp-gateway.md#11-hosted-web-search-the-loop-codex)
+([ADR-168](../09-architecture-decisions.md#adr-168--the-gateway-executes-clients-hosted-web-search-for-non-vendor-targets-switched-per-token)).
+
 ### 3.3 Anthropic Messages — Claude Code thinking, stop_reason, cache
 
 `compat.ParseAnthropicMessages` (`internal/compat/anthropic.go`) handles
@@ -774,6 +789,16 @@ the usage row's path is the edits path; and a multipart **request** is not store
 as bytes by capture — the envelope holds a JSON summary of the form with the
 text fields and each file part `redacted`
 ([Security §14](security-auth-rbac.md#14-capture-redaction-of-sensitive-headers)).
+
+**Images through MCP.** A third loopback client of both image endpoints is the built-in MCP image
+server (`generate_image`, `edit_image`;
+[MCP Gateway §9](mcp-gateway.md#9-the-built-in-image-server),
+[ADR-167](../09-architecture-decisions.md#adr-167--built-in-image-tools-run-as-the-callers-image-request)).
+It is no new relay: the request is the caller's own, signed as the trusted loopback pair plus the
+run-as token of a user principal, or with a service principal's own bearer, so the flavor gate, the
+capability gate, routing and metering above apply unchanged. The edit request is built as multipart
+by `internal/mcpgw/images`; the response helpers it shares with the chat's image runs live in
+`internal/imagewire`. The usage row carries `session_source = "mcp"` and session id `mcp:<slug>`.
 
 ### 3.6 OpenAI audio speech
 
@@ -3006,7 +3031,9 @@ dispatch-time decision:
      value-lossless but not byte-identical JSON — and, for the two coding-agent
      flavors, the replayed reasoning the target cannot read removed, see
      *Provider-switch history sanitizing* below) and `tryProxyNative` returns
-     `true` (handled).
+     `true` (handled). With the token's hosted web search in force on the
+     target, `relayHostedNative` relays it with the search loop instead
+     ([MCP Gateway §13](mcp-gateway.md#13-hosted-web-search-native-passthrough-rounds)).
    - `disabled` → reject immediately: a stable error code + HTTP 404
      (`responses.endpoint_disabled` / `messages.endpoint_disabled`, written
      inline like `model.not_allowed` — see §13) and return `true`. This never
@@ -3101,7 +3128,13 @@ unparsed and unchanged, because every parse is gated by a byte scan.
    record of its tool use, whereas foreign reasoning is unusable. The local class
    is every non-vendor provider, so a LiteLLM or vLLM-SR target that fronts a
    vendor gets the same edits. The translate path maps the two freeform items
-   the same way (it skipped them before).
+   the same way (it skipped them before). While the gateway runs the client's
+   hosted web search on the target, a `web_search_call` is converted to a short
+   assistant note instead of dropped, and Claude Code's earlier
+   `server_tool_use` / `web_search_tool_result` blocks become a `tool_use` and
+   its `tool_result` (`sanitizeSwitchHistoryFor`,
+   [MCP Gateway §13](mcp-gateway.md#13-hosted-web-search-native-passthrough-rounds));
+   with the search off the edits are exactly the above.
 2. **One optimistic retry on a recognised refusal.** What step 1 cannot see (a
    well-formed `encrypted_content` or `signature` that belongs to another
    account) is sent unchanged. If the upstream answers **before any byte reached

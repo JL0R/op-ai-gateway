@@ -512,7 +512,14 @@ func TestPrefillWheelFetchFailed(t *testing.T) {
 // logBuffer captures a runner's log output at debug level.
 func logBuffer(r *Runner) *bytes.Buffer {
 	var buf bytes.Buffer
-	r.log = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	// No timestamp: path checks look for t.TempDir's last element, a counter
+	// like "001" that a millisecond timestamp can contain by chance.
+	r.log = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+		if len(groups) == 0 && a.Key == slog.TimeKey {
+			return slog.Attr{}
+		}
+		return a
+	}}))
 	return &buf
 }
 

@@ -9,6 +9,7 @@ import type {
   WorkloadContainer,
   WorkloadContainerMode,
   WorkloadContainerRequest,
+  WorkloadContainerType,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { Field } from './shared/Field';
@@ -103,6 +104,9 @@ export function WorkloadContainerEditor({
   );
   const [memory, setMemory] = useState(String(container?.memory_mb ?? DEFAULT_MEMORY_MB));
   const [cpu, setCpu] = useState(container?.cpu_millis == null ? '' : String(container.cpu_millis));
+  const [workloadType, setWorkloadType] = useState<WorkloadContainerType>(
+    container?.workload_type ?? 'generic',
+  );
   const [mode, setMode] = useState<WorkloadContainerMode>(container?.mode ?? 'on_demand');
   const [idle, setIdle] = useState(String(container?.idle_timeout_seconds ?? DEFAULT_IDLE_SECONDS));
   const [startup, setStartup] = useState(
@@ -167,6 +171,7 @@ export function WorkloadContainerEditor({
       memory_mb: Number(memory),
       cpu_millis: optionalNumber(cpu),
       mode,
+      workload_type: workloadType,
       idle_timeout_seconds: Number(idle),
       startup_timeout_seconds: Number(startup),
     };
@@ -266,6 +271,20 @@ export function WorkloadContainerEditor({
         required
       />
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
+        <SelectField
+          id="workload-container-type"
+          label={t.workloadContainerTypeLabel}
+          value={workloadType}
+          onChange={(e) => setWorkloadType(e.target.value === 'mcp' ? 'mcp' : 'generic')}
+          helperText={
+            container?.workload_type === 'mcp'
+              ? `${t.workloadContainerTypeHelp} ${t.workloadContainerTypeLockedHelp}`
+              : t.workloadContainerTypeHelp
+          }
+        >
+          <option value="generic">{t.workloadContainerTypeGeneric}</option>
+          <option value="mcp">{t.workloadContainerTypeMcp}</option>
+        </SelectField>
         <Field
           id="workload-container-port"
           type="number"

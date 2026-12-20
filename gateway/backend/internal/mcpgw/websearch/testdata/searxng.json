@@ -1,0 +1,12 @@
+{
+  "query": "go",
+  "number_of_results": 0,
+  "results": [
+    {"url": "https://go.dev/", "title": "The Go Programming Language", "content": "Go is an <em>open source</em> programming language.", "engine": "duckduckgo", "publishedDate": null},
+    {"url": "https://blocked.example/page", "title": "Blocked page", "content": "Should be dropped by the filter.", "engine": "brave", "publishedDate": "2026-01-02T00:00:00"},
+    {"url": "https://github.com/golang/go", "title": "golang/go", "content": "The Go programming language.", "engine": "github"},
+    {"url": "", "title": "No URL", "content": "Skipped."}
+  ],
+  "answers": [],
+  "suggestions": []
+}

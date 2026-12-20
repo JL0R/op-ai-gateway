@@ -36,7 +36,9 @@ func (l *lockedBuffer) String() string {
 func TestCacheWriteFailureLogNamesNoPath(t *testing.T) {
 	buf := &lockedBuffer{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	// No timestamp: t.TempDir's last element is a counter like "001", which a
+	// millisecond timestamp can contain by chance.
+	slog.SetDefault(slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: dropTime})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	dir := t.TempDir()
@@ -67,4 +69,13 @@ func TestCacheWriteFailureLogNamesNoPath(t *testing.T) {
 			t.Fatalf("the log names %q:\n%s", bad, buf.String())
 		}
 	}
+}
+
+// dropTime removes the record's timestamp so a path check cannot match digits
+// in it.
+func dropTime(groups []string, a slog.Attr) slog.Attr {
+	if len(groups) == 0 && a.Key == slog.TimeKey {
+		return slog.Attr{}
+	}
+	return a
 }

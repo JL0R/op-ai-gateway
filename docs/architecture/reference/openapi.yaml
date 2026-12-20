@@ -54,6 +54,8 @@ tags:
     description: Liveness and public infrastructure endpoints
   - name: containers
     description: Workload container proxy (/containers/<slug>/..., API-token bearer)
+  - name: mcp
+    description: MCP gateway endpoint (/mcp, /mcp/<slug>, API-token bearer)
 
 security: []
 
@@ -140,6 +142,42 @@ paths:
         '409': { $ref: '#/components/responses/OpaqueJSON' }
         '502': { $ref: '#/components/responses/OpaqueJSON' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /mcp:
+    post:
+      tags: [mcp]
+      summary: MCP endpoint, every effective server (Streamable HTTP)
+      description: >
+        The MCP Streamable HTTP endpoint (POST shown; GET and DELETE are
+        served as the protocol defines). Tool names are slug_tool. Bearer only:
+        an API token with gateway:use or llm:invoke whose mcp_access is not
+        none; no session cookie, no x-api-key. 404 mcp.not_found while the MCP
+        module is off (before authentication); 401 carries WWW-Authenticate
+        Bearer realm="op-ai-gateway". Open streams end when the token, the
+        module or the effective set stops holding.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: The MCP response, JSON or a server-sent event stream }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/OpaqueJSON' }
+  /mcp/{slug}:
+    parameters:
+      - { name: slug, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [mcp]
+      summary: MCP endpoint, one server (Streamable HTTP)
+      description: >
+        As /mcp for the one server, with the server's own unprefixed tool
+        names. An unknown, disabled or ungranted slug answers the same 404
+        mcp.not_found.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: The MCP response, JSON or a server-sent event stream }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/OpaqueJSON' }
   /v1/responses:
     post:
       tags: [inference]
@@ -1832,7 +1870,15 @@ paths:
       flags (default false, always present on a read, not gated, no
       rotation): without send_usage_limits no usage-limit header reaches the
       client; codex_model_switch_prompt lets Codex offer the gpt-5.4-mini
-      switch and counts only together with send_usage_limits.
+      switch and counts only together with send_usage_limits. A token also
+      carries its MCP access: mcp_access (none by default, all or selected)
+      and mcp_server_ids, writable on create and update (absent keeps), and
+      read back with mcp_effective_servers ([{id, slug, name, kind,
+      approval}], the servers the token may call right now, evaluated live as
+      the granted set narrowed by mcp_access and the selection). Ids not yet
+      selected must be granted to the owner (400 token.mcp_server_not_granted);
+      a stored id that lapsed stays listed and may be written back; an unknown
+      mcp_access is 400 token.mcp_access_invalid.
     get:
       tags: [portal]
       summary: List own API tokens (each row carries vendor_access when the token has any)
@@ -2078,7 +2124,11 @@ paths:
       under /api/portal/chats/{id}/runs… — see api-surface.md. The chat
       document's settings.audio (a speech thread) is a ChatAudioSettings
       (below), including the retention keep_last_audio of the audio answer
-      lifecycle (ADR-071); PUT is refused with 409 portal.chat_run_active while
+      lifecycle (ADR-071); settings.mcp_server_ids (the chat's MCP server
+      selection, empty means no tools) and settings.tools_always_allow
+      (server-owned: a run start that omits it keeps the stored value) drive
+      the backend tool loop (ADR-172), and the listing reports pending_approval
+      for a chat whose last tool round waits for an answer; PUT is refused with 409 portal.chat_run_active while
       a run is active for the chat. The audio of a stored answer is removed
       through the two audio sub-paths below, never by writing the document.
     parameters:
@@ -2172,6 +2222,74 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '405': { description: 'Any method other than POST (Allow: POST).' }
         '409': { $ref: '#/components/responses/ChatRunActive' }
+  /api/portal/chats/{id}/approvals:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: 'Chat id, "chat_" + hex.' }
+    post:
+      tags: [portal]
+      summary: Answer a chat's waiting tool calls and start the continuation run
+      description: >
+        Body {decisions: [{call_id, allow}], always_allow_chat?: bool}. Every
+        call_id must be one of the chat's waiting tool calls (the last round
+        stored with pending_approval); a waiting call without a decision counts
+        as denied, and a denied call is answered with the tool error
+        denied_by_user. always_allow_chat sets the chat's tools_always_allow.
+        The continuation runs as the answering caller: a bearer token allows
+        only calls on servers in its own MCP set (an allowed call outside it
+        is refused unknown_tool).
+        The answer claims the waiting calls in one document write (under a
+        per-chat lock, with the run reserved first) and starts a continuation
+        run under the normal run limits: 201 {run_id, chat_id, status, elapsed_ms}
+        like a run start, whose events stream from the run's SSE sub-path
+        (ADR-172). 409 chat.no_pending_approval when nothing is waiting or a
+        call_id is not waiting (also the loser of two concurrent answers); 409
+        portal.chat_run_active while a run is active for the chat; 429
+        portal.chat_run_limit at the per-user run cap; 404 portal.chat_not_found
+        for a missing chat or another owner's. See api-surface.md.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decisions]
+              properties:
+                decisions:
+                  type: array
+                  items:
+                    type: object
+                    required: [call_id, allow]
+                    properties:
+                      call_id: { type: string }
+                      allow: { type: boolean }
+                always_allow_chat: { type: boolean }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+        '429': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/chats/{id}/mcp-servers:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: 'Chat id, "chat_" + hex.' }
+    get:
+      tags: [portal]
+      summary: MCP servers a chat may use
+      description: >
+        {data: [{id, slug, name, kind, approval}]}: the servers the chat's tool
+        loop may offer to the caller asking. A session caller gets the
+        effective set of the chat's run-as token when one is set, or else the
+        owner's granted servers; a bearer-token caller gets its own token's
+        effective MCP set, intersected with the run-as set when one is set
+        (mcp_access none yields an empty list). An unusable run-as token or the
+        MCP module being off yields an empty list. 404 portal.chat_not_found
+        for a missing chat or another owner's.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/portal/chat-blobs/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string }, description: 'Blob id, "blob_" + 32 hex digits, as it appears in an image_url.url or audio_url.url of a stored chat transcript.' }
@@ -5421,6 +5539,43 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/resource-groups/{id}/mcp-servers:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the MCP servers linked into a resource group
+      description: >
+        Body {"mcp_server_ids": [...]}. The group right gates the call (404
+        resource_group.not_found); adding a server also needs the admin scope
+        (403 portal.principal_forbidden), dropping a link needs only the group.
+        An unknown server is 404 mcp.server_not_found. Every check runs before the first write. Answers
+        the group DTO, whose mcp_server_ids lists the links (empty while the
+        module is off). 409 mcp.module_disabled while the module is off.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/resource-groups/{id}/mcp-server-candidates:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: MCP servers the caller may link into a resource group
+      description: >
+        {data: [{id, slug, name, kind, approval}]}: every instance, enabled or
+        not, sorted by name then id. Needs the admin scope and the group right
+        (404 resource_group.not_found); 409 mcp.module_disabled while the
+        module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/resource-groups/{id}/vendor-account-candidates:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -5738,6 +5893,374 @@ paths:
         '204': { description: Rotated (empty body) }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/mcp/enabled:
+    get:
+      tags: [portal]
+      summary: MCP module switch
+      description: >
+        {enabled, can_manage_mcp_servers}. Any gateway:use caller; it answers
+        while the module is off, and a read error answers false (fail closed).
+        can_manage_mcp_servers is true for an admin or a holder of the workload
+        right on at least one workload server (the callers the MCP server list
+        answers with 200), false otherwise and while the module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/mcp-connections:
+    get:
+      tags: [portal]
+      summary: My MCP connections
+      description: >
+        {data: [{server_id, slug, name, fields: [{name, label, required,
+        set}]}]}: the per_user container servers granted to the caller that
+        declare credential fields. Values are write-only; only the set flags
+        appear. A service principal gets an empty list. 409 mcp.module_disabled
+        while the module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/mcp-connections/{server_id}:
+    parameters:
+      - { name: server_id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Set my credentials for a per_user MCP server
+      description: >
+        Body {"values": {name: string|null}}: null keeps the stored value, an
+        empty string clears it, any other string is sealed (enc:). Answers the
+        connection (set flags only). 400 mcp.credentials_invalid (a name the
+        server does not declare, a value over 4096 bytes or with a control
+        character other than tab);
+        404 mcp.server_not_found (not granted, not per_user, no fields); 403 for
+        a service; 409 mcp.module_disabled, or 409 mcp.credentials_conflict when
+        concurrent writes of the same credentials outlast every retry (retry the
+        request). A decode error never echoes the body.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/mcp-servers:
+    get:
+      tags: [portal]
+      summary: MCP servers the caller is granted
+      description: >
+        {data: [{id, slug, name, kind, approval}]}: the enabled instances linked
+        into a resource group the caller is provisioned into (a user directly
+        or through a group, a service only directly), sorted by slug. System
+        scope gets no bypass. 409 mcp.module_disabled while the module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/oauth-grants:
+    get:
+      tags: [portal]
+      summary: The caller's connected MCP OAuth applications
+      description: >
+        {data: [{id, client_id, client_name, redirect_host, resource,
+        parent_token_id, parent_token_name, created_at, last_used_at}]},
+        newest first.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/oauth-grants/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      tags: [portal]
+      summary: Disconnect a connected application
+      description: >
+        Deletes the grant and its tokens. Another user's or an unknown grant
+        is 404 oauth.grant_not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '204': { description: Disconnected }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/oauth/requests/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: A pending MCP OAuth authorization request (consent page data)
+      description: >
+        {request_id, client_id, client_name, redirect_host, resource,
+        server_slug, server_name, parent_tokens, expires_at}. Portal session
+        only (an API token is 403); the first user who opens it owns it; 404
+        oauth.request_not_found for an unknown, expired, decided or foreign
+        request. 409 mcp.module_disabled while the MCP module is off (500
+        mcp.internal_error while its switch cannot be read).
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: mcp.module_disabled }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
+  /api/portal/oauth/requests/{id}/decision:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Allow or deny a pending MCP OAuth authorization request
+      description: >
+        Body {"allow": bool, "parent_token_id": string}; answers
+        {"redirect_url"} carrying code, state and iss (allow) or
+        error=access_denied, state and iss (deny). 400
+        oauth.parent_token_invalid, 404 oauth.request_not_found, 409
+        mcp.module_disabled while the MCP module is off (500
+        mcp.internal_error while its switch cannot be read).
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: mcp.module_disabled }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
+  /api/portal/mcp-servers:
+    get:
+      tags: [portal]
+      summary: MCP server instances
+      description: >
+        An admin sees every server; a holder of the workload right sees the
+        container servers on the servers they manage; anyone else gets 403.
+        McpServerDTO {id, slug, name, description, kind, enabled, settings,
+        container_id, resource_group_ids, provider_blocked_at, created_at,
+        updated_at}, ordered by name then id. Secret settings never appear: the
+        settings document carries brave_api_key_set and searxng_auth_header_set
+        instead. 403 portal.principal_forbidden; 409 mcp.module_disabled while
+        the module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    post:
+      tags: [portal]
+      summary: Create an MCP server instance
+      description: >
+        Body {slug, name, description, kind, enabled, settings, container_id}.
+        kind is builtin_web_search or builtin_images (admin scope) or
+        container (the workload right on the definition's server; admin alone
+        is not enough): then container_id names a definition of workload_type
+        mcp, and settings are transport, mcp_path, identity, user_credentials,
+        max_instances, calls_per_minute and approval. Slug 2 to 32 of [a-z0-9-],
+        unique, immutable. 400 mcp.agent_unsupported, mcp.container_not_mcp,
+        mcp.container_in_use, mcp.identity_transport_invalid,
+        mcp.per_user_not_pinnable, mcp.credentials_invalid; 404
+        container.not_found; 409 workload.module_disabled. Secret settings (searxng_auth_header,
+        brave_api_key) are sealed on write. 400 mcp.slug_invalid,
+        mcp.kind_invalid, mcp.name_invalid (name over 120 bytes),
+        mcp.description_invalid (over 2000 bytes), mcp.domain_invalid,
+        mcp.settings_invalid, mcp.secret_key_required (a secret on a
+        disk-backed store without an encryption key); 409 mcp.slug_taken. Answers 201 with the DTO.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/mcp-servers/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Read an MCP server instance
+      description: >
+        The DTO (as the list); 404 mcp.server_not_found for an unknown id
+        (403 for a non-admin, so existence does not leak).
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    patch:
+      tags: [portal]
+      summary: Update an MCP server instance
+      description: >
+        A nil field (and settings null) keeps its value. settings replaces the whole document,
+        except that an absent secret key keeps its stored value and an empty
+        string clears it. The slug, the kind and the container_id cannot
+        change (400 mcp.slug_immutable, mcp.kind_invalid,
+        mcp.container_immutable). A container server is written with the
+        workload right on its definition's server. Enabling or disabling takes
+        effect on the next request.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    delete:
+      tags: [portal]
+      summary: Delete an MCP server instance
+      description: >
+        Removes the instance with its resource-group links, its token
+        selections and its image ids; the call records keep the slug.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Deleted (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/mcp-servers/{id}/resource-groups:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the resource groups an MCP server is linked into
+      description: >
+        Body {"resource_group_ids": [...]}. Needs the admin scope; an unknown
+        group is 404 resource_group.not_found and every check runs before the
+        first write. Answers the DTO.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/mcp-servers/{id}/test:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Test the provider of a web search MCP server
+      description: >
+        Runs one search against the provider of a builtin_web_search instance.
+        The optional body {"settings": {...}} carries the unsaved form values
+        (a secret key absent from it keeps the stored value, "" clears it);
+        without it the stored settings run. Answers 200 {"ok": true} or 200
+        {"ok": false, "error_code": "provider_unavailable" |
+        "provider_auth_failed" | "provider_rate_limited" | "provider_blocked"};
+        a failed test does not block saving and carries no provider body. Needs
+        the admin scope; another kind is 400 mcp.kind_invalid, a bad override
+        400 mcp.settings_invalid or mcp.domain_invalid, an unknown id 404
+        mcp.server_not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/mcp-servers/{id}/calls:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    get:
+      tags: [portal]
+      summary: Recent calls of an MCP server
+      description: >
+        {data: [{id, at, server_id, server_slug, tool, user_id, service_id,
+        token_id, project_id, endpoint, duration_ms, outcome, error_code,
+        client_name, client_version, oauth_client_id}]}, newest first. A limit
+        above 200 is capped; anything but a positive whole number is 400
+        mcp.limit_invalid. Arguments and results are never stored.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/mcp-signing-keys:
+    get:
+      tags: [portal]
+      summary: MCP signing keys
+      description: >
+        {data: [{kid, created_at, activate_at, rotated_at, active, published}]}, newest
+        first. The ES256 keys the gateway signs the per-server JWTs of its
+        container MCP servers with; never any key material. Admin scope only
+        (403 portal.principal_forbidden); 409 mcp.module_disabled while the
+        module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/mcp-signing-keys/rotate:
+    post:
+      tags: [portal]
+      summary: Rotate the MCP signing key now
+      description: >
+        Stores a new key that signs at once (the emergency path; scheduled
+        rotations pre-publish for 24 hours) and revokes every key it replaces:
+        they are deleted and leave the JWKS at once, with no 7-day overlap
+        (scheduled rotations keep it). Every server that hosts a jwt container gets a
+        workload document change (its OP_GATEWAY_JWKS environment changes, so the
+        container is recreated). 204. Admin scope only; 409 mcp.module_disabled
+        while the module is off.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Rotated }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/tokens/{id}/oauth-grants:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: MCP OAuth connections inheriting from one of the caller's tokens
+      description: >
+        {data: [...]} of the same items as /api/portal/me/oauth-grants; any
+        token but the caller's own is 404 portal.token_not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/tokens/{id}/mcp-calls:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    get:
+      tags: [portal]
+      summary: Recent MCP calls made with a token
+      description: >
+        {data: [...]} of the same call records as GET
+        /api/portal/mcp-servers/{id}/calls, filtered to the token, newest
+        first. The owner of a user token (or whoever may read the service's
+        tokens for a service token) may read it; a foreign or unknown token is
+        404 portal.token_not_found. 400 mcp.limit_invalid for a limit that is
+        not a positive whole number; 409 mcp.module_disabled while the module is
+        off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/services/{id}/mcp-servers:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: MCP servers granted to a service
+      description: >
+        {data: [{id, slug, name, kind, approval}]}: the enabled instances linked
+        into a resource group the service is provisioned into, sorted by slug
+        (the service-token picker). Gated like the service's tokens
+        (404 service.not_found); 409 mcp.module_disabled while the module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/workload-containers:
     get:
       tags: [portal]
@@ -5747,8 +6270,8 @@ paths:
         (system: all), as WorkloadContainerDTO {id, slug, name, server_id,
         server_name, image, port, health_path, args, env, secret_names,
         registry_auth_set, memory_mb, cpu_millis, mode, admin_state,
-        idle_timeout_seconds, startup_timeout_seconds, url_path, state, reason,
-        since, restarts, exit_code, memory_bytes, resource_group_ids,
+        idle_timeout_seconds, startup_timeout_seconds, workload_type, url_path,
+        state, reason, since, restarts, exit_code, memory_bytes, resource_group_ids,
         created_at, updated_at}. state is computed: server_missing_role,
         docker_not_enabled, agent_offline, agent_unsupported, docker_not_usable,
         the agent's state, or unknown. 409 workload.module_disabled on every
@@ -5763,7 +6286,10 @@ paths:
       description: >
         Body {slug, name, server_id, image, port, health_path, args, env,
         memory_mb, cpu_millis, mode, idle_timeout_seconds,
-        startup_timeout_seconds, registry_auth}. Needs the workload right on
+        startup_timeout_seconds, registry_auth, workload_type}. workload_type is
+        generic (default) or mcp (400 container.workload_type_invalid; an mcp
+        container is reached only through /mcp, needs no port for on_demand).
+        Needs the workload right on
         server_id (404 server.not_found otherwise). image must be pinned by
         @sha256 digest; slug 2 to 63 of [a-z0-9-], unique; mode on_demand,
         pinned or manual (on_demand needs a port); memory_mb at least 16;
@@ -7605,6 +8131,154 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Healthz' }
+  /.well-known/jwks.json:
+    get:
+      tags: [health]
+      summary: The gateway's JWKS (per-server MCP JWT verification keys)
+      description: >
+        The public ES256 keys (the active one and those rotated less than 7 days
+        ago) container MCP servers verify the gateway-signed JWTs with. Public
+        mux only, unauthenticated, Cache-Control max-age=300.
+      security: []
+      responses:
+        '200': { description: 'A JWKS document {"keys": [...]}' }
+  /.well-known/oauth-protected-resource:
+    get:
+      tags: [health]
+      summary: OAuth protected-resource metadata of /mcp (RFC 9728)
+      description: >
+        Public, unauthenticated, CORS-open. 409 mcp.public_url_required while
+        OP_AI_GATEWAY_PUBLIC_URL is unset or the default. 404 mcp.not_found
+        while the MCP module is off, as for every OAuth route except
+        /oauth/revoke (500 mcp.internal_error while the switch cannot be
+        read).
+      security: []
+      responses:
+        '200': { description: 'resource, authorization_servers, scopes_supported, bearer_methods_supported' }
+        '404': { description: mcp.not_found while the MCP module is off }
+        '409': { description: mcp.public_url_required }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
+  /.well-known/oauth-protected-resource/mcp:
+    get:
+      tags: [health]
+      summary: OAuth protected-resource metadata of /mcp, path-inserted (RFC 9728)
+      description: >
+        The same document as /.well-known/oauth-protected-resource, at the
+        path-inserted location RFC 9728 derives from the resource <base>/mcp.
+        Public, unauthenticated, CORS-open.
+      security: []
+      responses:
+        '200': { description: 'resource, authorization_servers, scopes_supported, bearer_methods_supported' }
+        '404': { description: mcp.not_found while the MCP module is off }
+        '409': { description: mcp.public_url_required }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
+  /.well-known/oauth-protected-resource/mcp/{slug}:
+    get:
+      tags: [health]
+      summary: OAuth protected-resource metadata of one MCP server (RFC 9728)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      security: []
+      responses:
+        '200': { description: The metadata with resource <base>/mcp/<slug> }
+        '404': { description: mcp.server_not_found for a malformed slug; mcp.not_found while the MCP module is off }
+        '409': { description: mcp.public_url_required }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
+  /.well-known/oauth-authorization-server:
+    get:
+      tags: [health]
+      summary: OAuth authorization-server metadata (RFC 8414)
+      security: []
+      responses:
+        '200': { description: The authorization-server metadata }
+        '404': { description: mcp.not_found while the MCP module is off }
+        '409': { description: mcp.public_url_required }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
+  /oauth/register:
+    post:
+      tags: [health]
+      summary: Dynamic OAuth client registration (RFC 7591)
+      description: >
+        Registers a public client (token_endpoint_auth_method none). At most 20
+        registrations per hour per client IP, and 200 valid registrations per
+        hour from all addresses together. Every error is in the RFC 7591 body
+        {error, error_description}; with the MCP module off it is 404
+        (error mcp.not_found).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201': { description: The registered client metadata }
+        '400': { description: invalid_redirect_uri or invalid_client_metadata }
+        '404': { description: mcp.not_found while the MCP module is off }
+        '409': { description: mcp.public_url_required }
+        '429': { description: oauth.rate_limited }
+        '500': { description: server_error (the module switch cannot be read) }
+  /oauth/authorize:
+    get:
+      tags: [health]
+      summary: OAuth authorization request (MCP clients)
+      description: >
+        PKCE S256, scope mcp, resource <base>/mcp or <base>/mcp/<slug>. 302 to
+        /portal/oauth/consent?request=<id> (the portal shows its login first
+        without a session). A refusal is a static 400 page, never a redirect;
+        once the client and redirect_uri match it links back to the client
+        with error, state and iss for the user to click (RFC 9700 4.11.2).
+        GET only: HEAD (and every other method) is 405 with Allow GET, since
+        the request holds a pending request, counts the limit and may fetch a
+        client document. With the MCP module off it is a static 404 page.
+      security: []
+      responses:
+        '302': { description: To the consent page }
+        '400': { description: Static error page (with a link back to the client once the redirect_uri matched) }
+        '404': { description: Static page while the MCP module is off }
+        '405': { description: 'request.method_not_allowed for HEAD and every method but GET (Allow: GET)' }
+        '409': { description: mcp.public_url_required }
+        '429': { description: Too many authorization requests from this address }
+        '500': { description: Static error page (also while the module switch cannot be read) }
+  /oauth/token:
+    post:
+      tags: [health]
+      summary: OAuth token endpoint (authorization_code, refresh_token)
+      description: >
+        Form-encoded. Public clients only. Answers access_token (opmcp_at_...,
+        1 h), refresh_token (opmcp_rt_..., 30 days, rotated on every use),
+        token_type Bearer, expires_in, scope mcp; errors as
+        {error, error_description}, invalid_target when resource names
+        another resource than the grant's. Never cached. With the MCP module
+        off both grants are refused with 404 (error mcp.not_found).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: { type: object }
+      responses:
+        '200': { description: The token response }
+        '400': { description: invalid_request, invalid_grant, invalid_target, invalid_scope or unsupported_grant_type }
+        '404': { description: mcp.not_found while the MCP module is off }
+        '409': { description: mcp.public_url_required }
+        '500': { description: server_error (also while the module switch cannot be read) }
+  /oauth/revoke:
+    post:
+      tags: [health]
+      summary: OAuth token revocation (RFC 7009)
+      description: >
+        Form field token (and client_id, token_type_hint). Always 200; a known
+        token's grant is disconnected unless client_id names another client.
+        400 invalid_request without token.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: { type: object }
+      responses:
+        '200': { description: Revoked or unknown }
+        '400': { description: invalid_request }
   /.well-known/acme-challenge/{token}:
     get:
       tags: [health]
@@ -8826,6 +9500,12 @@ components:
         fields the update touches are modeled here; see api-surface.md.
       additionalProperties: true
       properties:
+        mcp_access: { type: string, enum: [none, all, selected], description: Default none. }
+        mcp_server_ids: { type: array, items: { type: string }, description: The stored selection, kept while a server lapses. }
+        mcp_effective_servers:
+          type: array
+          description: The servers the token may call now (live; granted set narrowed by mcp_access and the selection).
+          items: { type: object, additionalProperties: true }
         id: { type: string }
         service_id: { type: string }
         name: { type: string }
@@ -8923,8 +9603,14 @@ components:
         A model-valued setting sent back unchanged (model_override,
         model_override_map, the unknown_model_* trio as one unit) is not
         validated again; a changed one is validated as on create.
+        mcp_access (none, all, selected) and mcp_server_ids follow the user
+        token's rules, validated against the service's granted servers (see
+        GET /api/portal/services/{id}/mcp-servers); both are also create
+        fields.
       additionalProperties: true
       properties:
+        mcp_access: { type: string, enum: [none, all, selected] }
+        mcp_server_ids: { type: array, items: { type: string } }
         name: { type: string, description: Trimmed; blank is a 400 service.validation_failed. }
         model_override: { type: string }
         model_override_map: { type: object, additionalProperties: true }

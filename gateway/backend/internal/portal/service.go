@@ -16,10 +16,12 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/certissue"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/theme"
 	"op-ai-gateway/internal/ttlcache"
@@ -225,6 +227,45 @@ var (
 	// (system setting workload_enabled, off by default) is off. See
 	// service_workload_module.go.
 	ErrWorkloadModuleDisabled = errors.New("workload.module_disabled")
+
+	// MCP gateway (service_mcp_*.go). ErrMcpModuleDisabled is the 409 guard while
+	// the system setting mcp_enabled (off by default) is off; ErrMcpServerNotFound
+	// is the 404 for an unknown server id; the slug and kind sentinels are the
+	// create/update validation (400, the slug being taken is a 409).
+	ErrMcpModuleDisabled = errors.New("mcp.module_disabled")
+	ErrMcpServerNotFound = errors.New("mcp.server_not_found")
+	ErrMcpSlugInvalid    = errors.New("mcp.slug_invalid")
+	ErrMcpSlugTaken      = errors.New("mcp.slug_taken")
+	ErrMcpSlugImmutable  = errors.New("mcp.slug_immutable")
+	ErrMcpKindInvalid    = errors.New("mcp.kind_invalid")
+	// ErrMcpNameInvalid and ErrMcpDescriptionInvalid refuse a name over 120 or a
+	// description over 2000 bytes (400).
+	ErrMcpNameInvalid        = errors.New("mcp.name_invalid")
+	ErrMcpDescriptionInvalid = errors.New("mcp.description_invalid")
+
+	// Container-backed MCP servers (service_mcp_servers.go, step 2). All 400.
+	// ErrContainerMcpNotLinkable refuses the container-URL grant of a
+	// workload_type mcp definition; ErrMcpAgentUnsupported is an agent without
+	// workload_mcp; ErrMcpContainerNotMcp a definition that is not of type mcp;
+	// ErrMcpContainerInUse a definition already behind another MCP server;
+	// ErrMcpContainerImmutable a changed container_id; ErrMcpPerUserNotPinnable
+	// a per_user server on a pinned definition. The identity/transport and
+	// credential-declaration errors are the mcpconf ones.
+	ErrContainerMcpNotLinkable      = errors.New("container.mcp_not_linkable")
+	ErrContainerWorkloadTypeInvalid = errors.New("container.workload_type_invalid")
+	ErrMcpAgentUnsupported          = errors.New("mcp.agent_unsupported")
+	ErrMcpContainerNotMcp           = errors.New("mcp.container_not_mcp")
+	ErrMcpContainerInUse            = errors.New("mcp.container_in_use")
+	ErrMcpContainerImmutable        = errors.New("mcp.container_immutable")
+	ErrMcpPerUserNotPinnable        = errors.New("mcp.per_user_not_pinnable")
+	ErrMcpIdentityTransportInvalid  = mcpconf.ErrIdentityTransportInvalid
+	ErrMcpCredentialsInvalid        = mcpconf.ErrCredentialsInvalid
+	// ErrMcpCredentialsMissing is a required credential the user has not set for
+	// a per_user server (the tool error credentials_missing).
+	ErrMcpCredentialsMissing = errors.New("credentials_missing")
+	// ErrMcpCredentialsConflict is a credentials write still contended by
+	// concurrent writes of the same row after every retry (409, retryable).
+	ErrMcpCredentialsConflict = errors.New("mcp.credentials_conflict")
 
 	// Workload container definitions (service_workload_containers.go). The first
 	// group is validation (400); ErrContainerNotFound is the 404 for an unknown
@@ -452,6 +493,17 @@ type TokenRepository interface {
 	// conformance suite exercises it across drivers, not only at the two live
 	// call sites (issue #97).
 	SetTokenLastUsedModel(ctx context.Context, tokenID, model string) error
+	// TokenMcpServers lists the MCP server ids the token selected (the
+	// token_mcp_servers rows), sorted; never nil. An unknown token is
+	// store.ErrNotFound.
+	TokenMcpServers(ctx context.Context, tokenID string) ([]string, error)
+	// ReplaceTokenMcpServers makes serverIDs the token's whole selection in one
+	// transaction. An unknown token or server is store.ErrNotFound.
+	ReplaceTokenMcpServers(ctx context.Context, tokenID string, serverIDs []string) error
+	// RemoveMcpServerFromTokens drops a deleted MCP server from every token's
+	// selection. A no-op on the SQL repository, where the foreign key
+	// cascades; MemoryDirectory removes the id from every selection.
+	RemoveMcpServerFromTokens(ctx context.Context, serverID string) error
 }
 
 // SystemSettingsStore persists portal-wide system settings as key/value pairs.
@@ -875,9 +927,14 @@ type ServiceDeps struct {
 	// password fallback: a disk store without a cipher refuses to store a
 	// password (ErrSMTPKeyRequired) rather than write plaintext to disk.
 	SettingsVolatile bool
-	Clock            func() time.Time
-	SecretGenerator  func() (string, error)
-	IDGenerator      func() string
+	// OAuthAccessTTL and OAuthRefreshTTL are the lifetimes of the MCP OAuth
+	// access and refresh tokens (OP_AI_GATEWAY_OAUTH_ACCESS_TTL /
+	// OP_AI_GATEWAY_OAUTH_REFRESH_TTL); zero is the default, 1 h and 720 h.
+	OAuthAccessTTL  time.Duration
+	OAuthRefreshTTL time.Duration
+	Clock           func() time.Time
+	SecretGenerator func() (string, error)
+	IDGenerator     func() string
 	// Themes is the registry of externally supplied, deployable theme
 	// definitions loaded at startup from config.Config.ThemesDir (see
 	// theme.Load, called by cmd/gateway). nil (an omitted test/deps literal,
@@ -1132,6 +1189,34 @@ type Service struct {
 	// workloadModule is the 5 s, invalidatable cache of the workload module switch
 	// (see service_workload_module.go). Zero value ready.
 	workloadModule ttlcache.Cache[workloadModuleResult]
+	// mcpModule is the 5 s, invalidatable cache of the MCP module switch (see
+	// service_mcp_module.go). Zero value ready.
+	mcpModule ttlcache.Cache[mcpModuleResult]
+	// mcpChanged is the hook run after a change that alters which servers a
+	// session may use (service_mcp_servers.go); mcpProviderBlockedAt reports when
+	// the DuckDuckGo provider was last blocked. Both are set after construction.
+	mcpChanged           func(McpChange)
+	mcpProviderBlockedAt func() time.Time
+	// mcpPublicURL is OP_AI_GATEWAY_PUBLIC_URL (SetMcpPublicURL); mcpKeysMu
+	// serializes the creation and rotation of the MCP signing keys
+	// (service_mcp_signing_keys.go).
+	mcpPublicURL string
+	mcpKeysMu    sync.Mutex
+	// mcpJWKS caches the public JWKS document for a few seconds.
+	mcpJWKS ttlcache.Cache[mcpJWKSResult]
+	// oauthRegs counts the dynamic client registrations per IP (oauthRegMu);
+	// oauthFetchOptions is the test seam of the client metadata fetch
+	// (service_oauth_clients.go).
+	oauthRegMu        sync.Mutex
+	oauthRegs         map[string][]time.Time
+	oauthRegSwept     time.Time
+	oauthDocMu        sync.Mutex
+	oauthDocs         map[string]oauthDocEntry
+	oauthFlights      map[string]*oauthFlight
+	oauthFetchOptions func(safefetch.Options) safefetch.Options
+	// oauthFlow holds the pending authorization requests, the last-used write
+	// throttle and the token lifetimes of the OAuth flow (service_oauth.go).
+	oauthFlow oauthFlowState
 	// vendorModelWrites serializes the two writers of an account's model rows (a
 	// discovery's replace and a prefix re-label) per account, so they cannot undo
 	// each other (see accountLocks).
@@ -1296,6 +1381,7 @@ func NewService(deps ServiceDeps) *Service {
 		instanceIdleFactor:          instanceIdleFactor,
 		instanceIdleFloorSeconds:    instanceIdleFloor,
 		settingsVolatile:            deps.SettingsVolatile,
+		oauthFlow:                   oauthFlowState{accessTTL: deps.OAuthAccessTTL, refreshTTL: deps.OAuthRefreshTTL},
 		runtimeChanged:              deps.OnRuntimeConfigChanged,
 		clock:                       clock,
 		monotonicMarks:              monotonicMarks,
@@ -1409,16 +1495,28 @@ func NewCurrentUser(user store.User, totpMode string, elevated bool, elevatedUnt
 }
 
 type TokenDTO struct {
-	ID            string     `json:"id"`
-	Name          string     `json:"name"`
-	SecretPrefix  string     `json:"secret_prefix"`
-	SecretHash    string     `json:"-"`
-	Status        string     `json:"status"`
-	Scopes        []string   `json:"scopes"`
-	ExpiresAt     *time.Time `json:"expires_at"`
-	LastUsedAt    *time.Time `json:"last_used_at"`
-	CreatedAt     time.Time  `json:"created_at"`
-	ModelOverride string     `json:"model_override"`
+	// McpAccess, McpServerIDs and McpEffectiveServers are the token's MCP access:
+	// none (default), all or selected; the stored selection (kept even while it
+	// is not granted); and the servers the token may call right now.
+	McpAccess           string            `json:"mcp_access"`
+	McpServerIDs        []string          `json:"mcp_server_ids"`
+	McpEffectiveServers []McpServerRefDTO `json:"mcp_effective_servers"`
+	// HostedWebSearchServerID is the web search server the gateway runs for the
+	// token's local-model requests (empty = off), kept as stored;
+	// HostedWebSearchActive is false when it is set but the server is disabled,
+	// gone, not granted or not a web search server.
+	HostedWebSearchServerID string     `json:"hosted_web_search_server_id"`
+	HostedWebSearchActive   bool       `json:"hosted_web_search_active"`
+	ID                      string     `json:"id"`
+	Name                    string     `json:"name"`
+	SecretPrefix            string     `json:"secret_prefix"`
+	SecretHash              string     `json:"-"`
+	Status                  string     `json:"status"`
+	Scopes                  []string   `json:"scopes"`
+	ExpiresAt               *time.Time `json:"expires_at"`
+	LastUsedAt              *time.Time `json:"last_used_at"`
+	CreatedAt               time.Time  `json:"created_at"`
+	ModelOverride           string     `json:"model_override"`
 	// ModelOverrideMap maps a requested model name -> the rule for it (takes
 	// precedence over ModelOverride, which is the catch-all). Empty = none. The
 	// wire shape of a row is the object {"to","offer","hide_target"}: the two
@@ -1543,13 +1641,18 @@ type TokenListResponse struct {
 }
 
 type CreateTokenRequest struct {
-	Name             string                             `json:"name"`
-	Scopes           []string                           `json:"scopes"`
-	ExpiresAt        *time.Time                         `json:"expires_at"`
-	ModelOverride    string                             `json:"model_override"`
-	ModelOverrideMap map[string]store.ModelOverrideRule `json:"model_override_map"`
-	LogCommunication bool                               `json:"log_communication"`
-	Secret           bool                               `json:"secret"`
+	// McpAccess (none, all or selected) and McpServerIDs; absent keeps the default none.
+	McpAccess    *string   `json:"mcp_access"`
+	McpServerIDs *[]string `json:"mcp_server_ids"`
+	// HostedWebSearchServerID: absent or "" = off; otherwise a granted web search server.
+	HostedWebSearchServerID *string                            `json:"hosted_web_search_server_id"`
+	Name                    string                             `json:"name"`
+	Scopes                  []string                           `json:"scopes"`
+	ExpiresAt               *time.Time                         `json:"expires_at"`
+	ModelOverride           string                             `json:"model_override"`
+	ModelOverrideMap        map[string]store.ModelOverrideRule `json:"model_override_map"`
+	LogCommunication        bool                               `json:"log_communication"`
+	Secret                  bool                               `json:"secret"`
 	// ProjectID optionally attributes the token to a project the owner is a
 	// member of ("" = none). Enforced by CreateToken via isProjectMember.
 	ProjectID string `json:"project_id"`
@@ -1609,13 +1712,18 @@ type CreateTokenResponse struct {
 }
 
 type UpdateTokenRequest struct {
-	Name             *string                             `json:"name,omitempty"`
-	Scopes           *[]string                           `json:"scopes,omitempty"`
-	Status           *string                             `json:"status,omitempty"`
-	ModelOverride    *string                             `json:"model_override,omitempty"`
-	ModelOverrideMap *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
-	LogCommunication *bool                               `json:"log_communication,omitempty"`
-	Secret           *bool                               `json:"secret,omitempty"`
+	// McpAccess and McpServerIDs: nil keeps the stored value.
+	McpAccess    *string   `json:"mcp_access"`
+	McpServerIDs *[]string `json:"mcp_server_ids"`
+	// HostedWebSearchServerID: nil keeps the stored value, "" clears it.
+	HostedWebSearchServerID *string                             `json:"hosted_web_search_server_id,omitempty"`
+	Name                    *string                             `json:"name,omitempty"`
+	Scopes                  *[]string                           `json:"scopes,omitempty"`
+	Status                  *string                             `json:"status,omitempty"`
+	ModelOverride           *string                             `json:"model_override,omitempty"`
+	ModelOverrideMap        *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
+	LogCommunication        *bool                               `json:"log_communication,omitempty"`
+	Secret                  *bool                               `json:"secret,omitempty"`
 	// ProjectID: nil = keep the current project attribution, "" = clear it
 	// (always allowed), a non-empty id = re-attribute (membership-checked via
 	// isProjectMember, like CreateToken).
@@ -1821,6 +1929,12 @@ type ModelDTO struct {
 	// ever requires it. Independent of Transcription (one audio.cpp task decides
 	// both speech and transcription, so a clone model is transcription:false).
 	SpeechClone bool `json:"speech_clone"`
+	// Tools is false only when every known mapping of the model (or, for a
+	// group, every offerable member) reports no tool-calling support; unknown,
+	// missing or mixed counts as capable (#507, MCP Gateway §16.1). The chat's MCP
+	// server picker is disabled for a false model. It is toolsFlagsByName's
+	// result and gates NO route.
+	Tools bool `json:"tools"`
 	// SpeechCloneVoices marks a clone speech model that is CONFIGURED for the chat
 	// picker: every one of the name's clone mappings has preset voices cached, so
 	// a text-only composer can drive it without supplying a reference voice. The
@@ -2277,11 +2391,19 @@ func (s *Service) tokensForUser(ctx context.Context, userID string) (TokenListRe
 		VendorAccess:     chatVendorAccess,
 		IsChatSession:    true,
 		Deletable:        false,
+
+		McpAccess:           auth.McpAccessNone,
+		McpServerIDs:        []string{},
+		McpEffectiveServers: []McpServerRefDTO{},
 	}
 	out := make([]TokenDTO, 0, len(records)+1)
 	out = append(out, chat)
 	for _, record := range records {
-		out = append(out, s.tokenDTO(ctx, record))
+		dto, err := s.tokenDTO(ctx, record)
+		if err != nil {
+			return TokenListResponse{}, err
+		}
+		out = append(out, dto)
 	}
 	return TokenListResponse{Data: out}, nil
 }
@@ -2333,6 +2455,17 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 	}
 	serverOverride := s.validateServerOverride(ctx, owner, req.ServerOverride)
 	serverOverrideForce := req.ServerOverrideForceUnreachable && serverOverride != ""
+	mcpUpd, err := s.prepareTokenMcp(ctx, store.TokenRecord{UserID: owner.UserID}, req.McpAccess, req.McpServerIDs)
+	if err != nil {
+		return CreateTokenResponse{}, err
+	}
+	if err := requireMcpWidenRight(owner, mcpUpd, "", req.HostedWebSearchServerID); err != nil {
+		return CreateTokenResponse{}, err
+	}
+	hostedWS, err := s.prepareHostedWebSearch(ctx, store.TokenRecord{UserID: owner.UserID}, req.HostedWebSearchServerID)
+	if err != nil {
+		return CreateTokenResponse{}, err
+	}
 	now := s.clock().UTC()
 	secret, err := s.secretGenerator()
 	if err != nil {
@@ -2371,6 +2504,8 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 		ClaudeCodeUsageDisplay:       req.ClaudeCodeUsageDisplay,
 		SendUsageLimits:              req.SendUsageLimits,
 		CodexModelSwitchPrompt:       req.CodexModelSwitchPrompt,
+		McpAccess:                    mcpUpd.access,
+		HostedWebSearchServerID:      hostedWS,
 	}
 	if req.ClaudeCodeUsageDisplay {
 		secret = claudeCodeTokenSecret(secret)
@@ -2378,8 +2513,17 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 	if err := s.tokens.CreatePlainToken(ctx, record, secret); err != nil {
 		return CreateTokenResponse{}, err
 	}
+	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
+		s.discardUnfinishedToken(ctx, record.ID)
+		return CreateTokenResponse{}, err
+	}
 	record.SecretPrefix = secretPrefix(secret)
-	return CreateTokenResponse{Token: s.tokenDTO(ctx, record), Secret: secret}, nil
+	dto, err := s.tokenDTO(ctx, record)
+	if err != nil {
+		s.discardUnfinishedToken(ctx, record.ID)
+		return CreateTokenResponse{}, err
+	}
+	return CreateTokenResponse{Token: dto, Secret: secret}, nil
 }
 
 func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID string, req UpdateTokenRequest) (TokenDTO, error) {
@@ -2556,11 +2700,27 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 		record.UnknownModelRedirectBlocked = blocked
 		record.UnknownModelFallback = fallback
 	}
+	mcpUpd, err := s.prepareTokenMcp(ctx, record, req.McpAccess, req.McpServerIDs)
+	if err != nil {
+		return TokenDTO{}, err
+	}
+	if err := requireMcpWidenRight(owner, mcpUpd, record.HostedWebSearchServerID, req.HostedWebSearchServerID); err != nil {
+		return TokenDTO{}, err
+	}
+	record.McpAccess = mcpUpd.access
+	hostedWS, err := s.prepareHostedWebSearch(ctx, record, req.HostedWebSearchServerID)
+	if err != nil {
+		return TokenDTO{}, err
+	}
+	record.HostedWebSearchServerID = hostedWS
 	record.UpdatedAt = s.clock().UTC()
 	if err := s.tokens.UpdateTokenMetadata(ctx, record); err != nil {
 		return TokenDTO{}, err
 	}
-	return s.tokenDTO(ctx, record), nil
+	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
+		return TokenDTO{}, err
+	}
+	return s.tokenDTO(ctx, record)
 }
 
 func (s *Service) DeleteToken(ctx context.Context, owner auth.Token, tokenID string) error {
@@ -2575,7 +2735,13 @@ func (s *Service) DeleteToken(ctx context.Context, owner auth.Token, tokenID str
 	if err != nil || record.UserID != owner.UserID {
 		return ErrTokenNotFound
 	}
-	return s.tokens.DeleteToken(ctx, record.ID)
+	if err := s.tokens.DeleteToken(ctx, record.ID); err != nil {
+		return err
+	}
+	// The SQL stores cascade the token's OAuth grants; this also covers a store
+	// without the foreign key (the memory driver).
+	s.deleteOAuthGrantsOfToken(ctx, record.ID)
+	return nil
 }
 
 // RotateToken replaces an existing token's secret in place, keeping its id,
@@ -2599,9 +2765,16 @@ func (s *Service) RotateToken(ctx context.Context, owner auth.Token, id string, 
 	if err != nil {
 		return CreateTokenResponse{}, err
 	}
+	// The DTO (which reads the MCP view and may fail) is built before the
+	// secret is rotated, so a failed read cannot swallow a new secret.
+	dto, err := s.tokenDTO(ctx, record)
+	if err != nil {
+		return CreateTokenResponse{}, err
+	}
 	now := s.clock().UTC()
 	if req.ClaudeCodeUsageDisplay != nil {
 		record.ClaudeCodeUsageDisplay = *req.ClaudeCodeUsageDisplay
+		dto.ClaudeCodeUsageDisplay = *req.ClaudeCodeUsageDisplay
 	}
 	if record.ClaudeCodeUsageDisplay {
 		secret = claudeCodeTokenSecret(secret)
@@ -2609,9 +2782,8 @@ func (s *Service) RotateToken(ctx context.Context, owner auth.Token, id string, 
 	if err := s.tokens.RotateUserTokenSecret(ctx, record.ID, auth.HashSecret(secret), secretPrefix(secret), record.ClaudeCodeUsageDisplay, now); err != nil {
 		return CreateTokenResponse{}, err
 	}
-	record.SecretPrefix = secretPrefix(secret)
-	record.UpdatedAt = now
-	return CreateTokenResponse{Token: s.tokenDTO(ctx, record), Secret: secret}, nil
+	dto.SecretPrefix = secretPrefix(secret)
+	return CreateTokenResponse{Token: dto, Secret: secret}, nil
 }
 
 func (s *Service) tokenNameTaken(ctx context.Context, userID, name, excludeID string) (bool, error) {
@@ -3427,6 +3599,9 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// and runtime-spec index as the folds above. It gates NO route -- Speech
 			// stays the authority for /v1/audio/speech and the redirect -- so it has
 			// no ModelOffering.Capable twin.
+			// tools is toolsFlagsByName: false only when every known mapping of the
+			// name reports no tool support (#507), so unknown counts as capable.
+			toolsOn := toolsFlagsByName(views, capsByMapping)
 			speechCloneRows := capabilityRowsFor(capsByMapping, routing.CapabilitySpeechClone)
 			speechCloneOn := speechCloneFlagsByName(views, speechCloneRows, idx)
 			// speech_clone_voices is speechCloneVoicesByName, speech_clone's
@@ -3619,6 +3794,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				groupDecision := groupCapabilityFlags(entries, decisionOn)
 				groupTranscription := groupCapabilityFlags(entries, transcriptionOn)
 				groupSpeechClone := groupCapabilityFlagsOr(entries, speechCloneOn)
+				groupTools := groupToolsFlags(entries, toolsOn)
 				// speech_clone_voices is the AND again (it OFFERS, so one member
 				// without presets keeps the whole group hidden).
 				groupSpeechCloneVoices := groupCapabilityFlags(entries, speechCloneVoicesOn)
@@ -3684,6 +3860,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					decisionOn[e.Name] = groupDecision[e.Name]
 					transcriptionOn[e.Name] = groupTranscription[e.Name]
 					speechCloneOn[e.Name] = groupSpeechClone[e.Name]
+					toolsOn[e.Name] = groupTools[e.Name]
 					speechCloneVoicesOn[e.Name] = groupSpeechCloneVoices[e.Name]
 					embeddingOn[e.Name] = groupEmbedding[e.Name]
 					rerankOn[e.Name] = groupRerank[e.Name]
@@ -3786,6 +3963,9 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					}
 					if v, ok := speechCloneOn[target]; ok {
 						speechCloneOn[name] = v
+					}
+					if v, ok := toolsOn[target]; ok {
+						toolsOn[name] = v
 					}
 					if v, ok := speechCloneVoicesOn[target]; ok {
 						speechCloneVoicesOn[name] = v
@@ -3897,6 +4077,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				dto.DecisionOpenAI = decisionOpenAIOn[id]
 				dto.Transcription = transcriptionOn[id]
 				dto.SpeechClone = speechCloneOn[id]
+				dto.Tools = toolsOn[id]
 				dto.SpeechCloneVoices = speechCloneVoicesOn[id]
 				dto.Embedding = embeddingOn[id]
 				dto.Rerank = rerankOn[id]
@@ -6568,9 +6749,20 @@ func (s *Service) AuthorizeRunAsToken(ctx context.Context, principal auth.Token,
 	if record.ExpiresAt != nil && !record.ExpiresAt.After(s.clock().UTC()) {
 		return auth.Token{}, ErrTokenForbidden
 	}
-	scopes := parseScopes(record.Scopes)
-	runAs := auth.Token{
-		ID: record.ID, UserID: record.UserID, Name: record.Name, Active: true, Scopes: scopes,
+	runAs := s.authTokenFromRecord(ctx, record)
+	if !hasGatewayUse(runAs) {
+		return auth.Token{}, ErrTokenForbidden
+	}
+	return runAs, nil
+}
+
+// authTokenFromRecord is the auth.Token of an active user token record, as the
+// run-as path and the OAuth resolution (service_oauth.go) build it; the caller
+// checks ownership, status and expiry.
+func (s *Service) authTokenFromRecord(ctx context.Context, record store.TokenRecord) auth.Token {
+	return auth.Token{
+		ID: record.ID, UserID: record.UserID, Name: record.Name, Active: true, Scopes: parseScopes(record.Scopes),
+		ExpiresAt:                      record.ExpiresAt,
 		ModelOverride:                  record.ModelOverride,
 		ModelOverrideRules:             store.AuthModelOverrideRules(store.DecodeModelOverrideRules(record.ModelOverrideMap)),
 		LogCommunication:               record.LogCommunication,
@@ -6590,18 +6782,25 @@ func (s *Service) AuthorizeRunAsToken(ctx context.Context, principal auth.Token,
 		SendUsageLimits:                record.SendUsageLimits,
 		CodexModelSwitchPrompt:         record.CodexModelSwitchPrompt,
 		DecisionsEmulation:             record.DecisionsEmulation,
+		McpAccess:                      record.McpAccess,
+		HostedWebSearchServerID:        record.HostedWebSearchServerID,
 	}
-	if !hasGatewayUse(runAs) {
-		return auth.Token{}, ErrTokenForbidden
-	}
-	return runAs, nil
 }
 
 // tokenDTO renders record, resolving its ProjectName (best-effort) via
 // resolveProjectName — mirrors how ServiceName is resolved for a service
 // token at bearer-lookup time.
-func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) TokenDTO {
+func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) (TokenDTO, error) {
+	mcp, err := s.tokenMcpView(ctx, record)
+	if err != nil {
+		return TokenDTO{}, err
+	}
 	return TokenDTO{
+		HostedWebSearchServerID:        record.HostedWebSearchServerID,
+		HostedWebSearchActive:          mcp.hostedActive,
+		McpAccess:                      mcp.access,
+		McpServerIDs:                   mcp.ids,
+		McpEffectiveServers:            mcp.effective,
 		ID:                             record.ID,
 		Name:                           record.Name,
 		SecretPrefix:                   record.SecretPrefix,
@@ -6632,7 +6831,7 @@ func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) TokenD
 		ClaudeCodeUsageDisplay:         record.ClaudeCodeUsageDisplay,
 		SendUsageLimits:                record.SendUsageLimits,
 		CodexModelSwitchPrompt:         record.CodexModelSwitchPrompt,
-	}
+	}, nil
 }
 
 // encodeVendorAccessDTO serializes the wire policy into the stored

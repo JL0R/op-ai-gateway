@@ -223,6 +223,16 @@ type TokenRecord struct {
 	// (#380). Stored as api_tokens.decisions_emulation; ungated and editable
 	// through UpdateTokenMetadata.
 	DecisionsEmulation bool
+	// McpAccess is the token's MCP access setting (none, all or selected),
+	// stored as api_tokens.mcp_access; an empty value is read as none. The
+	// selected servers live in token_mcp_servers, not on this record.
+	McpAccess string
+	// HostedWebSearchServerID is the id of the web search MCP server the gateway
+	// runs for this token's local-model requests; empty = off. Stored as
+	// api_tokens.hosted_web_search_server_id without a foreign key, so a
+	// deleted or ungranted server lapses instead of being cleared. Independent
+	// of McpAccess.
+	HostedWebSearchServerID string
 }
 
 // UserUIPreference is one per-user UI preference: an opaque JSON value stored

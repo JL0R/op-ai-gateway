@@ -45,6 +45,7 @@ function makeContainer(over: Partial<WorkloadContainer> = {}): WorkloadContainer
     cpu_millis: null,
     mode: 'on_demand',
     admin_state: '',
+    workload_type: 'generic',
     idle_timeout_seconds: 600,
     startup_timeout_seconds: 120,
     url_path: '/containers/web/',
@@ -223,6 +224,7 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
       memory_mb: 256,
       cpu_millis: 500,
       mode: 'on_demand',
+      workload_type: 'generic',
       idle_timeout_seconds: 600,
       startup_timeout_seconds: 120,
     });
@@ -236,6 +238,29 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     );
     // Back on the list, refreshed.
     expect(await screen.findByText('web')).toBeInTheDocument();
+  });
+
+  it('sends the mcp workload type and keeps the port optional', async () => {
+    const api = renderView([]);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    await chooseServer('Docker host');
+    fireEvent.change(field(t.workloadContainerSlugLabel), { target: { value: 'files' } });
+    fireEvent.change(field(t.workloadContainerImageLabel), { target: { value: IMAGE } });
+    fireEvent.mouseDown(screen.getByLabelText(t.workloadContainerTypeLabel));
+    fireEvent.click(await screen.findByRole('option', { name: t.workloadContainerTypeMcp }));
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.createWorkloadContainer).toHaveBeenCalledTimes(1));
+    const body = api.createWorkloadContainer.mock.calls[0][0];
+    expect(body).toMatchObject({ workload_type: 'mcp', port: null });
+  });
+
+  it('explains that an MCP container cannot go back to generic', async () => {
+    renderView([makeContainer({ workload_type: 'mcp' })]);
+    await clickRowAction(t.workloadContainerEdit);
+    expect(
+      await screen.findByText((text) => text.includes(t.workloadContainerTypeLockedHelp)),
+    ).toBeInTheDocument();
   });
 
   it('rejects a tag-only image with the translated error', async () => {

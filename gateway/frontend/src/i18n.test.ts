@@ -5043,3 +5043,88 @@ describe('workload container i18n keys', () => {
     }
   });
 });
+
+describe('MCP i18n keys', () => {
+  // Every MCP-related key: the mcp* family plus the group, token and error keys
+  // that carry the MCP name in the middle.
+  const isMcpKey = (key: string) =>
+    key.startsWith('mcp') ||
+    key.startsWith('resourceGroupMcp') ||
+    key.startsWith('tokenMcp') ||
+    key.startsWith('errorMcp') ||
+    key.startsWith('errorTokenMcp') ||
+    key.startsWith('systemMcp');
+
+  const deKeys = Object.keys(messages.de).filter(isMcpKey);
+  const enKeys = Object.keys(messages.en).filter(isMcpKey);
+
+  it('defines the same MCP keys in de and en', () => {
+    expect(deKeys.length).toBeGreaterThan(100);
+    expect([...deKeys].sort()).toEqual([...enKeys].sort());
+  });
+
+  it('keeps every MCP key non-empty and of the same kind in both languages', () => {
+    for (const key of deKeys) {
+      const de = (messages.de as Record<string, unknown>)[key];
+      const en = (messages.en as Record<string, unknown>)[key];
+      expect(typeof en, key).toBe(typeof de);
+      if (typeof de === 'string') {
+        expect(de.trim(), `de ${key}`).not.toBe('');
+        expect((en as string).trim(), `en ${key}`).not.toBe('');
+      } else {
+        expect((de as (a: string) => string)('x'), `de ${key}`).toContain('x');
+        expect((en as (a: string) => string)('x'), `en ${key}`).toContain('x');
+      }
+    }
+  });
+
+  it('labels every MCP error code', () => {
+    for (const code of [
+      'mcp.domain_invalid',
+      'mcp.slug_invalid',
+      'mcp.slug_taken',
+      'mcp.slug_immutable',
+      'mcp.kind_invalid',
+      'mcp.settings_invalid',
+      'mcp.module_disabled',
+      'mcp.server_not_found',
+      'mcp.name_invalid',
+      'mcp.description_invalid',
+      'mcp.secret_key_required',
+      'mcp.test_unavailable',
+      'container.mcp_not_linkable',
+      'container.workload_type_invalid',
+      'mcp.agent_unsupported',
+      'mcp.container_not_mcp',
+      'mcp.identity_transport_invalid',
+      'mcp.per_user_not_pinnable',
+      'mcp.credentials_invalid',
+      'mcp.credentials_conflict',
+      'mcp.public_url_required',
+      'mcp.container_in_use',
+      'mcp.container_immutable',
+      'token.mcp_server_not_granted',
+      'token.mcp_access_invalid',
+      'token.hosted_web_search_kind_invalid',
+      'mcp.request_failed',
+      'mcp.module_check_failed',
+      'mcp.limit_invalid',
+      'mcp.token_calls_failed',
+      'service.mcp_servers_failed',
+      'resource_group.mcp_server_candidates_failed',
+      'system.mcp_call_retention_days_invalid',
+      'oauth.request_not_found',
+      'oauth.parent_token_invalid',
+      'oauth.grant_not_found',
+      'oauth.rate_limited',
+      'oauth.request_failed',
+    ]) {
+      const err = new PortalApiError(400, code, 'raw backend text');
+      for (const locale of ['de', 'en'] as const) {
+        const text = formatPortalError(err, messages[locale]);
+        expect(text, code).not.toContain('raw backend text');
+        expect(text, code).toContain(code);
+      }
+    }
+  });
+});

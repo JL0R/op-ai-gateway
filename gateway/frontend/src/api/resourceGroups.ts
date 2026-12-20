@@ -45,6 +45,10 @@ export type ResourceGroup = {
   // container_ids is the ids of the workload containers linked into the group
   // (portal.ResourceGroupDTO.ContainerIDs). Always a non-nil slice.
   container_ids: string[];
+  // mcp_server_ids is the ids of the MCP servers linked into the group
+  // (portal.ResourceGroupDTO.McpServerIDs). Always a non-nil slice, empty while
+  // the MCP module is off.
+  mcp_server_ids: string[];
   // vendor_accounts is the resource group's linked shared vendor accounts
   // (id+name, credential-free). Always a non-nil slice. EVERY stored link is
   // listed -- one the manager may not operate and one whose account is no longer
@@ -191,6 +195,18 @@ export function resourceGroupsApi(fetcher: Fetcher) {
         {
           method: 'PUT',
           body: { container_ids: containerIds },
+        },
+      ),
+    // The MCP servers linked into the group (group side; the server side is
+    // setMcpServerResourceGroups). Adding a server needs the admin scope,
+    // dropping a link only the group right.
+    setResourceGroupMcpServers: (id: string, serverIds: string[]) =>
+      request<ResourceGroup>(
+        fetcher,
+        `/api/portal/resource-groups/${encodeURIComponent(id)}/mcp-servers`,
+        {
+          method: 'PUT',
+          body: { mcp_server_ids: serverIds },
         },
       ),
     // Shared vendor accounts ("Anbieter", #183, spec 2026-10-15 section 9): the

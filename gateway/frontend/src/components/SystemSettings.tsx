@@ -100,6 +100,9 @@ export function SystemSettings({
   // Storage module switch + its mirror sub-switch. Null = untouched.
   const [pendingStorageEnabled, setPendingStorageEnabled] = useState<boolean | null>(null);
   const [pendingWorkloadEnabled, setPendingWorkloadEnabled] = useState<boolean | null>(null);
+  const [pendingMcpEnabled, setPendingMcpEnabled] = useState<boolean | null>(null);
+  // MCP tool-call retention (days). Null = untouched.
+  const [pendingMcpRetention, setPendingMcpRetention] = useState<string | null>(null);
   // The container path's idle timeout (seconds). Null = untouched.
   const [pendingWorkloadIdleTimeout, setPendingWorkloadIdleTimeout] = useState<string | null>(null);
   const [pendingMirrorEnabled, setPendingMirrorEnabled] = useState<boolean | null>(null);
@@ -214,6 +217,11 @@ export function SystemSettings({
     Number.isInteger(workloadIdleTimeoutNum) &&
     workloadIdleTimeoutNum >= 60 &&
     workloadIdleTimeoutNum <= 86400;
+  const mcpEnabled = pendingMcpEnabled ?? settings?.mcp_enabled ?? false;
+  const mcpRetentionValue = pendingMcpRetention ?? String(settings?.mcp_call_retention_days ?? 90);
+  const mcpRetentionNum = Number(mcpRetentionValue);
+  const mcpRetentionValid =
+    Number.isInteger(mcpRetentionNum) && mcpRetentionNum >= 1 && mcpRetentionNum <= 3650;
   const mirrorEnabled = pendingMirrorEnabled ?? settings?.mirror_enabled ?? false;
   const vendorRoutingMode: VendorAccountRoutingMode =
     pendingVendorRoutingMode ?? settings?.vendor_account_routing_mode ?? 'vendor_first';
@@ -322,6 +330,9 @@ export function SystemSettings({
         storage_enabled: storageEnabled,
         mirror_enabled: mirrorEnabled,
         workload_enabled: workloadEnabled,
+        mcp_enabled: mcpEnabled,
+        // Only when edited, like the idle timeout: the loaded value is the effective one.
+        ...(pendingMcpRetention !== null ? { mcp_call_retention_days: mcpRetentionNum } : {}),
         // Only when edited, like the version strings below: re-sending the loaded
         // (effective) value would pin today's default.
         ...(pendingWorkloadIdleTimeout !== null
@@ -374,6 +385,8 @@ export function SystemSettings({
       setPendingMirrorEnabled(null);
       setPendingWorkloadEnabled(null);
       setPendingWorkloadIdleTimeout(null);
+      setPendingMcpEnabled(null);
+      setPendingMcpRetention(null);
       setPendingVendorRoutingMode(null);
       setPendingAnthropicPromptCaching(null);
       setPendingCodexClientVersion(null);
@@ -663,6 +676,35 @@ export function SystemSettings({
                 : t.errorWorkloadContainerIdleTimeoutInvalid
             }
             inputProps={{ min: 60, max: 86400, step: 1 }}
+            sx={{ mt: 2 }}
+          />
+        </Panel>
+
+        {/* MCP gateway MODULE: the switch and the tool-call record retention. */}
+        <Panel titleId="system-mcp-heading" title={t.systemMcpTitle}>
+          <Box>
+            <FormControlLabel
+              control={
+                <Checkbox
+                  checked={mcpEnabled}
+                  onChange={(e) => setPendingMcpEnabled(e.target.checked)}
+                />
+              }
+              label={t.systemMcpEnabledLabel}
+            />
+            <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.systemMcpEnabledNote}</FormHelperText>
+          </Box>
+          <Field
+            id="system-mcp-call-retention"
+            type="number"
+            label={t.systemMcpCallRetentionLabel}
+            value={mcpRetentionValue}
+            onChange={(event) => setPendingMcpRetention(event.target.value)}
+            error={!mcpRetentionValid}
+            helperText={
+              mcpRetentionValid ? t.systemMcpCallRetentionHelp : t.errorMcpCallRetentionDaysInvalid
+            }
+            inputProps={{ min: 1, max: 3650, step: 1 }}
             sx={{ mt: 2 }}
           />
         </Panel>
@@ -1028,6 +1070,7 @@ export function SystemSettings({
               !intervalValid ||
               !agentPresenceTimeoutValid ||
               !workloadIdleTimeoutValid ||
+              !mcpRetentionValid ||
               !currencyFactorValid ||
               !energyPricePerKwhValid ||
               !energyPueValid ||

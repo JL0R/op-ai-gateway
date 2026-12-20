@@ -44,6 +44,8 @@ var nonReconcileFields = []string{
 	"StorageEnabled",
 	"MirrorEnabled",
 	"WorkloadEnabled",
+	"McpEnabled",
+	"McpCallRetentionDays",
 	"VendorSubscriptionSharingEnabled",
 	"VendorAccountRoutingMode",
 	"VendorOpenAICodexClientVersion",

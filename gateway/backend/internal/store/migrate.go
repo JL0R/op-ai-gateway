@@ -180,6 +180,12 @@ var migrations = []migration{
 	{version: 144, name: "storage_github", up: migration144Up},
 	{version: 145, name: "workload_servers_foundation", up: migration145Up},
 	{version: 146, name: "workload_docker_runtime", up: migration146Up},
+	{version: 147, name: "mcp_gateway_core", up: migration147Up},
+	{version: 148, name: "token_hosted_web_search", up: migration148Up},
+	{version: 149, name: "mcp_container_servers", up: migration149Up},
+	{version: 150, name: "mcp_signing_keys", up: migration150Up},
+	{version: 151, name: "chat_pending_approval", up: migration151Up},
+	{version: 152, name: "mcp_oauth", up: migration152Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6359,6 +6365,255 @@ func migration146Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		// container_id) order; the partial index holds only those, so the walk
 		// never scans the priced history.
 		`create index if not exists idx_workload_container_energy_unpriced on workload_container_energy(bucket_start, container_id) where energy_source = ''`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration147Up lays the MCP gateway core. mcp_servers holds every MCP server
+// instance (kind, enabled flag, JSON settings with sealed secrets).
+// resource_group_mcp_servers and token_mcp_servers are link tables with real
+// foreign keys on both sides, all on delete cascade; api_tokens.mcp_access
+// (none, all or selected) defaults to none, existing tokens included.
+// mcp_images keeps the sealed result blobs of the image tools and cascades with
+// its server. mcp_tool_calls has NO foreign keys, so the call record outlives a
+// deleted server or token; the server slug is copied into each row. The system
+// settings mcp_enabled and mcp_call_retention_days need no rows: absent means
+// off and 90 days.
+func migration147Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	if err := addColumnIfMissing(ctx, tx, dl, "api_tokens", "mcp_access text not null default 'none'"); err != nil {
+		return err
+	}
+	stmts := []string{
+		`create table if not exists mcp_servers (
+			id text primary key,
+			slug text not null unique,
+			name text not null,
+			description text not null default '',
+			kind text not null,
+			enabled integer not null default 0,
+			settings text not null default '{}',
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null
+		)`,
+		`create table if not exists resource_group_mcp_servers (
+			resource_group_id text not null,
+			mcp_server_id text not null,
+			created_at ` + ts + ` not null,
+			unique(resource_group_id, mcp_server_id),
+			foreign key(resource_group_id) references resource_groups(id) on delete cascade,
+			foreign key(mcp_server_id) references mcp_servers(id) on delete cascade
+		)`,
+		`create index if not exists idx_resource_group_mcp_servers_server on resource_group_mcp_servers(mcp_server_id)`,
+		`create table if not exists token_mcp_servers (
+			token_id text not null,
+			mcp_server_id text not null,
+			unique(token_id, mcp_server_id),
+			foreign key(token_id) references api_tokens(id) on delete cascade,
+			foreign key(mcp_server_id) references mcp_servers(id) on delete cascade
+		)`,
+		`create index if not exists idx_token_mcp_servers_server on token_mcp_servers(mcp_server_id)`,
+		`create table if not exists mcp_tool_calls (
+			id text primary key,
+			at ` + ts + ` not null,
+			server_id text not null default '',
+			server_slug text not null default '',
+			tool text not null default '',
+			user_id text not null default '',
+			service_id text not null default '',
+			token_id text not null default '',
+			project_id text not null default '',
+			endpoint text not null default '',
+			duration_ms integer not null default 0,
+			outcome text not null default '',
+			error_code text not null default '',
+			client_name text not null default '',
+			client_version text not null default '',
+			oauth_client_id text not null default ''
+		)`,
+		`create index if not exists idx_mcp_tool_calls_server on mcp_tool_calls(server_id, at)`,
+		`create index if not exists idx_mcp_tool_calls_token on mcp_tool_calls(token_id, at)`,
+		`create index if not exists idx_mcp_tool_calls_at on mcp_tool_calls(at)`,
+		`create table if not exists mcp_images (
+			id text primary key,
+			server_id text not null references mcp_servers(id) on delete cascade,
+			principal text not null,
+			token_id text not null default '',
+			created_at ` + ts + ` not null,
+			expires_at ` + ts + ` not null,
+			mime_type text not null,
+			key_version integer not null default 0,
+			blob ` + dl.blobType() + ` not null
+		)`,
+		`create index if not exists idx_mcp_images_principal on mcp_images(principal, created_at)`,
+		`create index if not exists idx_mcp_images_expires on mcp_images(expires_at)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration148Up adds api_tokens.hosted_web_search_server_id: the id of the
+// built-in web search MCP server the gateway runs for this token's local-model
+// requests, empty = off. It is deliberately NOT a foreign key: a deleted or
+// no-longer-granted server leaves the id in place and the setting just lapses
+// (the token DTO reports hosted_web_search_active false), like a stored MCP
+// selection. addColumnIfMissing keeps the migration re-runnable.
+func migration148Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "api_tokens", "hosted_web_search_server_id text not null default ''")
+}
+
+// migration149Up adds container-backed MCP servers. workload_containers gets
+// workload_type (generic or mcp; every existing row is generic).
+// mcp_servers.container_id is nullable and unique (one container definition is
+// at most one MCP server) and cascades with the definition.
+// mcp_user_credentials keeps each user's sealed credential values for a
+// per_user server (credential_values, because values is an SQL keyword), with
+// a version that changes the instance key. Every step is re-runnable.
+func migration149Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	if err := addColumnIfMissing(ctx, tx, dl, "workload_containers", "workload_type text not null default 'generic'"); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(ctx, tx, dl, "mcp_servers", "container_id text references workload_containers(id) on delete cascade"); err != nil {
+		return err
+	}
+	stmts := []string{
+		`create unique index if not exists idx_mcp_servers_container on mcp_servers(container_id)`,
+		`create table if not exists mcp_user_credentials (
+			user_id text not null,
+			server_id text not null,
+			credential_values text not null default '{}',
+			version integer not null default 1,
+			updated_at ` + ts + ` not null,
+			primary key(user_id, server_id),
+			foreign key(user_id) references users(id) on delete cascade,
+			foreign key(server_id) references mcp_servers(id) on delete cascade
+		)`,
+		`create index if not exists idx_mcp_user_credentials_server on mcp_user_credentials(server_id)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration150Up adds mcp_signing_keys, the ES256 keys the gateway signs the
+// per-server JWTs of its container MCP servers with. private_key is the sealed
+// (enc:) PKCS#8 PEM, public_jwk the public half as JWK JSON; rotated_at is null
+// for the active key. activate_at is when the key starts signing (a scheduled
+// rotation publishes the next key a day before it signs); a key published
+// before it signs is "pending". The table starts empty: the first key is created when a
+// jwt server first needs one. Re-runnable.
+func migration150Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	stmts := []string{
+		`create table if not exists mcp_signing_keys (
+			kid text primary key,
+			private_key text not null,
+			public_jwk text not null,
+			created_at ` + ts + ` not null,
+			activate_at ` + ts + ` not null,
+			rotated_at ` + ts + `
+		)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration151Up adds chats.pending_approval: 1 while the chat's last assistant
+// message waits for the user to approve tool calls (the chat list's badge), 0
+// otherwise and for every existing chat. The service derives it from the
+// document on every save, so it never needs the sealed blob to be opened for
+// the list. addColumnIfMissing keeps the migration re-runnable.
+func migration151Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "chats", "pending_approval integer not null default 0")
+}
+
+// migration152Up adds the OAuth authorization-server tables of the MCP gateway
+// (MCP Gateway §17). oauth_clients holds the dynamically registered clients and
+// the cached display data of client ID metadata documents (redirect_uris is
+// JSON text). oauth_grants is one connection of a client to a user, inheriting
+// from the parent API token: both foreign keys cascade, so a deleted user or
+// token takes its grants along; client_id is indexed for the daily client
+// prune, which keeps a client while a grant names it. oauth_codes keeps the
+// single-use authorization codes by hash; a code exists before its grant does,
+// so it cascades from the user and the parent token instead. oauth_tokens keeps
+// access and refresh tokens by hash with their rotation family; it cascades
+// from the grant. Re-runnable.
+func migration152Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	stmts := []string{
+		`create table if not exists oauth_clients (
+			id text primary key,
+			client_id text not null unique,
+			kind text not null,
+			client_name text not null default '',
+			redirect_uris text not null default '[]',
+			created_at ` + ts + ` not null,
+			last_used_at ` + ts + ` not null,
+			fetched_at ` + ts + ` not null
+		)`,
+		`create index if not exists idx_oauth_clients_last_used on oauth_clients(last_used_at)`,
+		`create table if not exists oauth_grants (
+			id text primary key,
+			user_id text not null,
+			parent_token_id text not null,
+			client_id text not null,
+			client_name text not null default '',
+			resource text not null,
+			created_at ` + ts + ` not null,
+			last_used_at ` + ts + ` not null,
+			foreign key(user_id) references users(id) on delete cascade,
+			foreign key(parent_token_id) references api_tokens(id) on delete cascade
+		)`,
+		`create index if not exists idx_oauth_grants_user on oauth_grants(user_id)`,
+		`create index if not exists idx_oauth_grants_parent_token on oauth_grants(parent_token_id)`,
+		`create index if not exists idx_oauth_grants_client on oauth_grants(client_id)`,
+		`create table if not exists oauth_codes (
+			code_hash text primary key,
+			user_id text not null,
+			parent_token_id text not null,
+			client_id text not null,
+			client_name text not null default '',
+			redirect_uri text not null,
+			resource text not null,
+			code_challenge text not null,
+			expires_at ` + ts + ` not null,
+			used integer not null default 0,
+			foreign key(user_id) references users(id) on delete cascade,
+			foreign key(parent_token_id) references api_tokens(id) on delete cascade
+		)`,
+		`create index if not exists idx_oauth_codes_expires on oauth_codes(expires_at)`,
+		`create table if not exists oauth_tokens (
+			token_hash text primary key,
+			kind text not null,
+			grant_id text not null,
+			family_id text not null,
+			client_id text not null,
+			resource text not null,
+			expires_at ` + ts + ` not null,
+			rotated_at ` + ts + `,
+			revoked integer not null default 0,
+			foreign key(grant_id) references oauth_grants(id) on delete cascade
+		)`,
+		`create index if not exists idx_oauth_tokens_grant on oauth_tokens(grant_id)`,
+		`create index if not exists idx_oauth_tokens_family on oauth_tokens(family_id)`,
+		`create index if not exists idx_oauth_tokens_expires on oauth_tokens(expires_at)`,
 	}
 	for _, stmt := range stmts {
 		if err := execTx(ctx, tx, dl, stmt); err != nil {

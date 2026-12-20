@@ -20,6 +20,8 @@ export function NavSidebar({
   vendorAccountsEnabled = false,
   storageEnabled = false,
   workloadEnabled = false,
+  mcpEnabled = false,
+  hasWorkloadRight = false,
   mirrorEnabled = false,
   systemAdminMode = false,
   t,
@@ -44,6 +46,11 @@ export function NavSidebar({
   storageEnabled?: boolean;
   // Gates the "workloadServers" item (the workload module switch).
   workloadEnabled?: boolean;
+  // Gates the "mcpServers" item (the MCP module switch; the registry also needs
+  // the admin role).
+  mcpEnabled?: boolean;
+  // Lets a non-admin holder of the workload right see the "mcpServers" item.
+  hasWorkloadRight?: boolean;
   mirrorEnabled?: boolean;
   // System-admin step-up mode: a system_admin session starts as a plain admin
   // (system scope withheld) until it elevates. The system/netbird/certificates/
@@ -67,6 +74,8 @@ export function NavSidebar({
     vendorAccountsEnabled,
     storageEnabled,
     workloadEnabled,
+    mcpEnabled,
+    hasWorkloadRight,
     mirrorEnabled,
   };
   const visible = navItems.filter((item) => viewRegistry[item.id].gate(gateCtx));

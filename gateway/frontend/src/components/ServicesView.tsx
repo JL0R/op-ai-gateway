@@ -61,6 +61,7 @@ export function ServicesView({
   role,
   userId,
   vendorAccountsEnabled = false,
+  mcpEnabled = false,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -81,7 +82,8 @@ export function ServicesView({
     | 'updateService'
     | 'updateServiceToken'
     | 'usableVendorAccounts'
-  >;
+  > &
+    Partial<Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls' | 'connectBinaries'>>;
   models: ModelOption[];
   role: string;
   userId: string;
@@ -89,6 +91,8 @@ export function ServicesView({
   // handed to the token section's vendor-access picker (see TokenList). Optional so
   // pre-existing renders keep working; defaults to false.
   vendorAccountsEnabled?: boolean;
+  // The MCP module switch: shows the MCP access field of the service tokens.
+  mcpEnabled?: boolean;
 }>) {
   const isAdmin = role === 'admin' || role === 'system_admin';
   const { showError, showSuccess } = useToast();
@@ -687,6 +691,7 @@ export function ServicesView({
           service={svc}
           models={models}
           vendorAccountsEnabled={vendorAccountsEnabled}
+          mcpEnabled={mcpEnabled}
           onTokenCountChanged={(delta) =>
             setServicesData((current) =>
               (current ?? []).map((s) =>

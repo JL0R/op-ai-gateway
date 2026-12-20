@@ -25,6 +25,8 @@ import {
   MessageSquare,
   Network,
   Package,
+  Plug,
+  PlugZap,
   ScrollText,
   Server,
   ShieldCheck,
@@ -42,6 +44,7 @@ import { Dashboard } from './Dashboard';
 import { Chat } from './Chat';
 import { TokenList } from './TokenList';
 import { ConnectAppsSection } from './ConnectAppsSection';
+import { ConnectedAppsSection } from './ConnectedAppsSection';
 import { Activity } from './Activity';
 import { ModelList } from './ModelList';
 import { ModelGroupSection } from './ModelGroupSection';
@@ -49,6 +52,8 @@ import { ServerList } from './ServerList';
 import { MirrorView } from './MirrorView';
 import { WorkloadContainersView } from './WorkloadContainersView';
 import { WorkloadContainerLogs } from './WorkloadContainerLogs';
+import { McpConnectionsView } from './McpConnectionsView';
+import { McpServersView } from './McpServersView';
 import { ResourceGroupsView } from './ResourceGroupsView';
 import { ServicesView } from './ServicesView';
 import { VendorAccountsView } from './VendorAccountsView';
@@ -83,6 +88,12 @@ export type ViewGateCtx = {
   // The workload module switch (system setting workload_enabled); gates the
   // workload-servers view and the workload surfaces inside other views.
   workloadEnabled: boolean;
+  // The MCP module switch (system setting mcp_enabled); gates the MCP servers
+  // view and the MCP surfaces inside other views.
+  mcpEnabled: boolean;
+  // The caller holds the workload right on at least one workload server (the MCP
+  // server list answers them); admins pass this through isAdmin.
+  hasWorkloadRight: boolean;
 };
 
 // Everything a `render` needs to produce a view's content. Extends
@@ -182,9 +193,11 @@ export const viewRegistry: Record<View, ViewEntry> = {
           models={ctx.models}
           servers={ctx.servers}
           vendorAccountsEnabled={ctx.vendorAccountsEnabled}
+          mcpEnabled={ctx.mcpEnabled}
           loading={ctx.loading}
         />
         <ConnectAppsSection t={ctx.t} api={ctx.api} />
+        {ctx.mcpEnabled && <ConnectedAppsSection t={ctx.t} api={ctx.api} />}
       </>
     ),
   },
@@ -334,6 +347,26 @@ export const viewRegistry: Record<View, ViewEntry> = {
       />
     ),
   },
+  // MCP servers (built-in web search and image tools served through the MCP
+  // endpoint): managing instances needs the admin scope, and the whole area the
+  // MCP module switch (the backend answers 409 mcp.module_disabled while it is off).
+  mcpServers: {
+    id: 'mcpServers',
+    labelKey: 'mcpServers',
+    href: '/mcp-servers',
+    icon: Plug,
+    gate: (ctx) => ctx.mcpEnabled && (ctx.isAdmin || ctx.hasWorkloadRight),
+    render: (ctx) => <McpServersView t={ctx.t} api={ctx.api} isAdmin={ctx.isAdmin} />,
+  },
+  // The caller's own credentials for per_user container MCP servers.
+  mcpConnections: {
+    id: 'mcpConnections',
+    labelKey: 'mcpConnections',
+    href: '/mcp-connections',
+    icon: PlugZap,
+    gate: (ctx) => ctx.mcpEnabled,
+    render: (ctx) => <McpConnectionsView t={ctx.t} api={ctx.api} />,
+  },
   // The storage mirror's sources and profiles. Every mirror write needs the
   // system scope (and the reads too, for anyone who manages no storage
   // server), so the area is gated like the other system-admin views: an
@@ -389,6 +422,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
         vendorAccountSharingEnabled={ctx.vendorAccountSharingEnabled}
         storageEnabled={ctx.storageEnabled}
         workloadEnabled={ctx.workloadEnabled}
+        mcpEnabled={ctx.mcpEnabled}
       />
     ),
   },
@@ -406,6 +440,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
         role={ctx.role}
         userId={ctx.userId}
         vendorAccountsEnabled={ctx.vendorAccountsEnabled}
+        mcpEnabled={ctx.mcpEnabled}
       />
     ),
   },

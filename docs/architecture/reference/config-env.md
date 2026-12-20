@@ -26,7 +26,10 @@ All backend variables are read through `internal/config/config.go`'s `Load()` (e
 | Variable | Type | Purpose | Default |
 |---|---|---|---|
 | `OP_AI_GATEWAY_ADDR` | string | Main HTTP listen address (`host:port`) | `127.0.0.1:8080` |
-| `OP_AI_GATEWAY_PUBLIC_URL` | string | External base URL used in generated links (e.g. bootstrap invite email) | `http://localhost:8080` |
+| `OP_AI_GATEWAY_PUBLIC_URL` | string | External base URL used in generated links (e.g. bootstrap invite email). Also the fixed `iss` and audience base of the per-server JWTs of container MCP servers: only its origin counts, and while it is unset or still the default a `jwt` container server (and the OAuth endpoints) is refused with `409 mcp.public_url_required` ([MCP Gateway §14.4](../cross-cutting/mcp-gateway.md#144-the-per-server-jwt)) | `http://localhost:8080` |
+| `OP_AI_GATEWAY_TRUSTED_PROXY_HOPS` | int | How many trusted reverse proxies in front of the gateway append to `X-Forwarded-For`; the client address used for per-IP limits (the OAuth client registration and metadata-document fetch limits) is the entry this many positions from the right when the peer is a loopback or private address, and the peer itself otherwise. Count one per reverse proxy that appends to the header, the bundled nginx included: `1` is the bundled nginx alone (docker-compose as shipped); add one per proxy in front of it, so `2` behind the Certificates-page **edge proxy** (edge proxy, then bundled nginx, then backend) or behind an operator's own Traefik, Caddy or load balancer, and `2` in the shipped Kubernetes manifests, where the Ingress controller sits in front of the `op-gateway-web` nginx (`k8s/configmap.yaml` sets it). Too low collapses every client behind the proxy into one rate bucket; too high lets a client choose its own bucket. An unset, zero, negative or unparsable value reads as 1; the value in force is logged once at startup (`trusted_proxy_hops`) ([MCP Gateway §17.2](../cross-cutting/mcp-gateway.md#172-clients)) | `1` |
+| `OP_AI_GATEWAY_OAUTH_ACCESS_TTL` | duration | Lifetime of an MCP OAuth access token (Go duration). Bounds 30s to 24h; a value outside them or unparsable stops the gateway at startup ([MCP Gateway §17.5](../cross-cutting/mcp-gateway.md#175-tokens)) | `1h` |
+| `OP_AI_GATEWAY_OAUTH_REFRESH_TTL` | duration | Lifetime of an MCP OAuth refresh token, counted from its last rotation (sliding). Bounds 1h to 2160h; a value outside them or unparsable stops the gateway at startup | `720h` |
 | `OP_AI_GATEWAY_CONFIG` | string | Path to the optional JSON config file; unset → `gateway.json` next to the binary | `` (unset) |
 | `OP_AI_GATEWAY_LOG_LEVEL` | string | slog level for the runtime logger + portal Logs view initial level (`debug`/`info`/`warn`/`error`, case-insensitive; unknown → `info`) | `info` |
 | `OP_AI_GATEWAY_LOG_BUFFER_SIZE` | int | Capacity of the in-memory log ring backing the portal Logs view | `5000` |
@@ -259,6 +262,15 @@ The workload servers module ([Workload Servers](../cross-cutting/workload-server
 |---|---|---|---|
 | `workload_enabled` | `bool` | **off** | The module switch (absent, blank or unparseable reads off). When off the workload view and role option are hidden, the workload portal routes answer `409 workload.module_disabled` and the role cannot be added; every stored role, right and kind stays. |
 | `workload_container_idle_timeout_seconds` | integer seconds, 60 to 86400 (a write outside is `400 system.workload_container_idle_timeout_invalid`; an unset or invalid stored value reads the default) | `1800` | How long a proxied container connection (a response after its headers, or a WebSocket session) may go without a byte in either direction before the gateway closes it ([Workload Containers §5.4](../cross-cutting/workload-containers.md#54-timers)). Not the agent's per-container `idle_timeout_seconds`, which stops an unused `on_demand` container. |
+
+### MCP gateway module (system settings, no env-var form)
+
+The MCP gateway ([MCP Gateway](../cross-cutting/mcp-gateway.md)) has a module switch and a retention window.
+
+| System setting | Values | Default | Effect |
+|---|---|---|---|
+| `mcp_enabled` | `bool` | **off** | The MCP gateway module switch (absent, blank or unparseable reads off). When off the MCP endpoint, the server and access routes and the in-process tools refuse (`409 mcp.module_disabled`); instances, grants and stored records stay ([MCP Gateway §7](../cross-cutting/mcp-gateway.md#7-failure-behaviour)). |
+| `mcp_call_retention_days` | integer days, 1 to 3650 (a write outside is `400 system.mcp_call_retention_days_invalid`; an unset or invalid stored value reads the default) | `90` | How long `mcp_tool_calls` rows are kept; a daily sweeper deletes older ones ([MCP Gateway §6](../cross-cutting/mcp-gateway.md#6-rate-limit-and-call-record)). |
 
 ### Anthropic prompt caching (system setting, no env-var form)
 

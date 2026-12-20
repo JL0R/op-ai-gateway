@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   Box,
   Button,
@@ -30,6 +30,7 @@ import type {
 } from '../api';
 import type { MessageKey, Translation, PortalApi } from './shared/types';
 import { formatPortalError, formatDate } from './shared/format';
+import { shareInFlight } from './shared/shareInFlight';
 import { Panel } from './shared/Panel';
 import { Field } from './shared/Field';
 import { CheckboxGroup } from './shared/CheckboxGroup';
@@ -59,6 +60,17 @@ import {
 } from './shared/vendorAccessAccounts';
 import { VendorAccessEntryGroups } from './shared/VendorAccessEntryGroups';
 import { useToast } from './shared/ToastProvider';
+import {
+  TokenMcpAccessField,
+  emptyMcpAccessDraft,
+  mcpAccessDraftFromToken,
+  mcpAccessRequest,
+  type McpAccessDraft,
+} from './TokenMcpAccessField';
+import {
+  TokenHostedWebSearchField,
+  hostedWebSearchDraftFromToken,
+} from './TokenHostedWebSearchField';
 
 const serviceTokenStatusLabelByKey: Record<string, MessageKey> = {
   active: 'statusActive',
@@ -114,6 +126,7 @@ export function ServiceTokensSection({
   service,
   models,
   vendorAccountsEnabled = false,
+  mcpEnabled = false,
   onTokenCountChanged,
 }: Readonly<{
   t: Translation;
@@ -125,7 +138,8 @@ export function ServiceTokensSection({
     | 'serviceTokens'
     | 'updateServiceToken'
     | 'usableVendorAccounts'
-  >;
+  > &
+    Partial<Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls' | 'connectBinaries'>>;
   service: PortalService;
   models: ModelOption[];
   // The vendor-accounts MASTER flag (see TokenList): off hides the vendor-access
@@ -133,9 +147,20 @@ export function ServiceTokensSection({
   // keeps vendor_access out of the create body. Optional so pre-existing renders
   // keep working; defaults to false.
   vendorAccountsEnabled?: boolean;
+  // The MCP module switch (see TokenList): off hides the MCP access field and
+  // keeps mcp_access out of the request bodies.
+  mcpEnabled?: boolean;
   onTokenCountChanged?: (delta: number) => void;
 }>) {
   const { showError } = useToast();
+  const serviceMcpServers = api.serviceMcpServers?.bind(api);
+  const tokenMcpCalls = api.tokenMcpCalls?.bind(api);
+  // The token dialog's MCP access and hosted web search fields both list the service's granted
+  // servers on open: they share one request.
+  const loadServiceMcpServers = useMemo(() => {
+    const load = api.serviceMcpServers?.bind(api);
+    return shareInFlight(() => (load ? load(service.id) : Promise.resolve([])));
+  }, [api, service.id]);
 
   const [tokens, setTokens] = useState<ServiceTokenDTO[]>([]);
   const [tokensLoading, setTokensLoading] = useState(false);
@@ -181,6 +206,8 @@ export function ServiceTokensSection({
   const [tokenCodexSwitchPrompt, setTokenCodexSwitchPrompt] = useState(false);
   const [tokenLogCommunication, setTokenLogCommunication] = useState(false);
   const [tokenSecretFlag, setTokenSecretFlag] = useState(false);
+  const [tokenMcpDraft, setTokenMcpDraft] = useState<McpAccessDraft>(emptyMcpAccessDraft);
+  const [tokenHostedWebSearch, setTokenHostedWebSearch] = useState('');
   const [tokenBusy, setTokenBusy] = useState(false);
   const tokenOverrideRowsInvalid = overrideRowsInvalid(tokenOverrideRows);
   // Vendor access (flag-gated, see vendorAccountsEnabled): the explicit per-account
@@ -236,6 +263,8 @@ export function ServiceTokensSection({
     setTokenCodexSwitchPrompt(false);
     setTokenLogCommunication(false);
     setTokenSecretFlag(false);
+    setTokenMcpDraft(emptyMcpAccessDraft);
+    setTokenHostedWebSearch('');
     setTokenVaEntries([]);
     setVendorAccounts(null);
     setEditingToken(null);
@@ -267,6 +296,8 @@ export function ServiceTokensSection({
     );
     setTokenLogCommunication(row.log_communication);
     setTokenSecretFlag(row.secret);
+    setTokenMcpDraft(mcpAccessDraftFromToken(row));
+    setTokenHostedWebSearch(hostedWebSearchDraftFromToken(row));
     // A token without vendor_access (the strict default) reads as no access.
     setTokenVaEntries((row.vendor_access?.accounts ?? []).map(vendorAccessEntryState));
     setVendorAccounts(null);
@@ -316,6 +347,12 @@ export function ServiceTokensSection({
       codex_model_switch_prompt: tokenSendUsageLimits && tokenCodexSwitchPrompt,
       log_communication: tokenLogCommunication,
       secret: tokenSecretFlag,
+      ...(mcpEnabled
+        ? {
+            ...mcpAccessRequest(tokenMcpDraft),
+            hosted_web_search_server_id: tokenHostedWebSearch,
+          }
+        : {}),
     };
     const vendorAccess = buildVendorAccessUpdate(row);
     if (vendorAccess) body.vendor_access = vendorAccess;
@@ -361,6 +398,10 @@ export function ServiceTokensSection({
         log_communication: tokenLogCommunication,
         secret: tokenSecretFlag,
         vendor_access: buildVendorAccess(),
+        ...(mcpEnabled ? mcpAccessRequest(tokenMcpDraft) : {}),
+        ...(mcpEnabled && tokenHostedWebSearch
+          ? { hosted_web_search_server_id: tokenHostedWebSearch }
+          : {}),
       });
       setTokens((current) => [resp.token, ...current]);
       onTokenCountChanged?.(1);
@@ -768,6 +809,32 @@ export function ServiceTokensSection({
               }
               label={t.tokenSecretLabel}
             />
+            {mcpEnabled && serviceMcpServers && (
+              <TokenMcpAccessField
+                t={t}
+                idPrefix="service-token"
+                value={tokenMcpDraft}
+                onChange={setTokenMcpDraft}
+                loadGranted={loadServiceMcpServers}
+                grantedKey={service.id}
+                token={editingToken ?? undefined}
+                loadCalls={tokenMcpCalls}
+                connectApi={
+                  api.connectBinaries ? { connectBinaries: api.connectBinaries } : undefined
+                }
+              />
+            )}
+            {mcpEnabled && serviceMcpServers && (
+              <TokenHostedWebSearchField
+                t={t}
+                idPrefix="service-token"
+                value={tokenHostedWebSearch}
+                onChange={setTokenHostedWebSearch}
+                loadGranted={loadServiceMcpServers}
+                grantedKey={service.id}
+                token={editingToken ?? undefined}
+              />
+            )}
           </DialogContent>
           <DialogActions>
             <Button type="button" onClick={() => setTokenFormOpen(false)}>

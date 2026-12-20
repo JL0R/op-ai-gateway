@@ -3,6 +3,7 @@
 
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type Dispatch,
@@ -49,6 +50,19 @@ import { Field } from './shared/Field';
 import { CheckboxGroup } from './shared/CheckboxGroup';
 import { SearchableSelect } from './shared/SearchableSelect';
 import { Breadcrumbs } from './shared/Breadcrumbs';
+import { TokenOAuthConnections } from './TokenOAuthConnections';
+import { shareInFlight } from './shared/shareInFlight';
+import {
+  TokenMcpAccessField,
+  emptyMcpAccessDraft,
+  mcpAccessDraftFromToken,
+  mcpAccessRequest,
+  type McpAccessDraft,
+} from './TokenMcpAccessField';
+import {
+  TokenHostedWebSearchField,
+  hostedWebSearchDraftFromToken,
+} from './TokenHostedWebSearchField';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
 import type { RowAction } from './shared/RowActionsMenu';
@@ -94,6 +108,7 @@ export function TokenList({
   models,
   servers = [],
   vendorAccountsEnabled = false,
+  mcpEnabled = false,
   loading = false,
 }: Readonly<{
   t: Translation;
@@ -108,7 +123,10 @@ export function TokenList({
     | 'updateToken'
     | 'usableVendorAccounts'
     | 'vendorAccountGroups'
-  >;
+  > &
+    Partial<
+      Pick<PortalApi, 'myMcpServers' | 'tokenMcpCalls' | 'connectBinaries' | 'tokenOAuthGrants'>
+    >;
   tokens: PortalToken[];
   setTokens: Dispatch<SetStateAction<PortalToken[]>>;
   role: string;
@@ -126,8 +144,19 @@ export function TokenList({
   // policy untouched. Optional so pre-existing renders keep working; defaults to
   // false.
   vendorAccountsEnabled?: boolean;
+  // The MCP module switch (system setting mcp_enabled). Off hides the MCP access
+  // field and keeps mcp_access out of every request body, so an edit leaves the
+  // stored setting untouched.
+  mcpEnabled?: boolean;
   loading?: boolean;
 }>) {
+  const tokenMcpCalls = api.tokenMcpCalls?.bind(api);
+  // The token dialog's MCP access and hosted web search fields both list the granted servers on
+  // open: they share one request.
+  const loadMyMcpServers = useMemo(() => {
+    const load = api.myMcpServers?.bind(api);
+    return load ? shareInFlight(load) : () => Promise.resolve([]);
+  }, [api]);
   const selectableScopes: string[] =
     role === 'admin' || role === 'system_admin' ? [...allTokenScopes] : ['gateway:use'];
   const { showError } = useToast();
@@ -179,6 +208,9 @@ export function TokenList({
   const [codexSwitchPrompt, setCodexSwitchPrompt] = useState(false);
   const [logCommunication, setLogCommunication] = useState(false);
   const [secret, setSecret] = useState(false);
+  // MCP access (flag-gated, see mcpEnabled).
+  const [mcpDraft, setMcpDraft] = useState<McpAccessDraft>(emptyMcpAccessDraft);
+  const [hostedWebSearch, setHostedWebSearch] = useState('');
   // Project attribution (spec: 2026-08-08-projects-design.md §6): "" = no project.
   // The picker's options are the caller's own eligible projects (api.myProjects()),
   // loaded lazily each time the form opens (create/edit) with a latest-wins guard
@@ -315,6 +347,8 @@ export function TokenList({
     setCodexSwitchPrompt(false);
     setLogCommunication(false);
     setSecret(false);
+    setMcpDraft(emptyMcpAccessDraft);
+    setHostedWebSearch('');
     setProjectId('');
     setVaDraft(emptyVendorAccessDraft());
     setVendorAccounts(null);
@@ -355,6 +389,8 @@ export function TokenList({
     setCodexSwitchPrompt(row.send_usage_limits && row.codex_model_switch_prompt);
     setLogCommunication(row.log_communication);
     setSecret(row.secret);
+    setMcpDraft(mcpAccessDraftFromToken(row));
+    setHostedWebSearch(hostedWebSearchDraftFromToken(row));
     setProjectId(row.project_id ?? '');
     // A token without vendor_access (the strict default) reads as no access.
     setVaDraft(vendorAccessDraftFromDTO(row.vendor_access));
@@ -397,6 +433,8 @@ export function TokenList({
         secret,
         project_id: projectId,
         vendor_access: buildVendorAccess(),
+        ...(mcpEnabled ? mcpAccessRequest(mcpDraft) : {}),
+        ...(mcpEnabled && hostedWebSearch ? { hosted_web_search_server_id: hostedWebSearch } : {}),
       });
       setTokens((current) => [response.token, ...current]);
       setCreatedSecret(response.secret);
@@ -433,6 +471,10 @@ export function TokenList({
       body.log_communication = logCommunication;
       body.secret = secret;
       body.project_id = projectId;
+      if (mcpEnabled) {
+        Object.assign(body, mcpAccessRequest(mcpDraft));
+        body.hosted_web_search_server_id = hostedWebSearch;
+      }
       // Compare the unfiltered drafts: a rename or unrelated setting must preserve
       // stored provider rights even when some accounts are temporarily unavailable.
       const vendorAccessUnchanged =
@@ -912,6 +954,39 @@ export function TokenList({
                 t={t}
                 idPrefix="token"
                 labels={{ heading: t.tokenVendorAccessLabel, note: t.tokenVendorAccessNote }}
+              />
+            )}
+            {mcpEnabled && api.myMcpServers && (
+              <TokenMcpAccessField
+                t={t}
+                idPrefix="token"
+                value={mcpDraft}
+                onChange={setMcpDraft}
+                loadGranted={loadMyMcpServers}
+                grantedKey="me"
+                token={editing ? mode.edit : undefined}
+                loadCalls={tokenMcpCalls}
+                connectApi={
+                  api.connectBinaries ? { connectBinaries: api.connectBinaries } : undefined
+                }
+              />
+            )}
+            {mcpEnabled && editing && api.tokenOAuthGrants && (
+              <TokenOAuthConnections
+                t={t}
+                tokenId={mode.edit.id}
+                load={api.tokenOAuthGrants.bind(api)}
+              />
+            )}
+            {mcpEnabled && api.myMcpServers && (
+              <TokenHostedWebSearchField
+                t={t}
+                idPrefix="token"
+                value={hostedWebSearch}
+                onChange={setHostedWebSearch}
+                loadGranted={loadMyMcpServers}
+                grantedKey="me"
+                token={editing ? mode.edit : undefined}
               />
             )}
             <SearchableSelect

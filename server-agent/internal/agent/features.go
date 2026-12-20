@@ -74,6 +74,11 @@ const sinceWorkloadServers = "0.35.0"
 // runtime: the branch's single MINOR bump.
 const sinceWorkloadDocker = "0.36.0"
 
+// sinceWorkloadMCP is the release that shipped the router's MCP support (the
+// moved JWT header, per-user instances and the stdio relay): the branch's
+// single MINOR bump.
+const sinceWorkloadMCP = "0.37.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -682,6 +687,14 @@ var Features = []Feature{
 	//
 	// Since is 0.36.0 (the workload Docker runtime bump).
 	{Name: FeatureWorkloadDocker, Since: sinceWorkloadDocker},
+	// workload_mcp: the agent's workload router moves X-OP-MCP-Authorization
+	// into Authorization for MCP containers and serves per-user instances at
+	// /c/<id>/u/<key>/ (created on demand from X-OP-Instance-Env), and relays
+	// a stdio MCP container's stdin/stdout at /c/<id>[/u/<key>]/stdio
+	// (Upgrade: op-mcp-stdio). Declared unconditionally, like workload_docker.
+	//
+	// Since is 0.37.0 (the MCP containers bump).
+	{Name: FeatureWorkloadMCP, Since: sinceWorkloadMCP},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -798,6 +811,9 @@ const FeatureWorkloadRole = "workload_role"
 // FeatureWorkloadDocker names the workload_docker feature (see its registry
 // entry).
 const FeatureWorkloadDocker = "workload_docker"
+
+// FeatureWorkloadMCP names the workload_mcp feature (see its registry entry).
+const FeatureWorkloadMCP = "workload_mcp"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

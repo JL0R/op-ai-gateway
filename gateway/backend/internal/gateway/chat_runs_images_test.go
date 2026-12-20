@@ -1182,60 +1182,6 @@ func TestImageRunServerOverrideReachesTheImagesHop(t *testing.T) {
 	}
 }
 
-// imageMediaType is the one place an upstream-controlled string is
-// interpolated into a URL the browser loads and the download names a file
-// from, so what it accepts is pinned directly rather than only through the
-// end-to-end cases above.
-func TestImageMediaTypeAcceptsOnlyABareSubtype(t *testing.T) {
-	cases := []struct {
-		name         string
-		outputFormat string
-		want         string
-		wantErr      bool
-	}{
-		{name: "the value sd-server reports", outputFormat: "png", want: "image/png"},
-		{name: "another real value", outputFormat: "jpeg", want: "image/jpeg"},
-		{name: "surrounding space", outputFormat: "  webp  ", want: "image/webp"},
-		{name: "case is normalised, a media type is case-insensitive", outputFormat: "PNG", want: "image/png"},
-		// Absent: the media type is unknown, and image/png would be invented.
-		{name: "absent", outputFormat: "", wantErr: true},
-		// A full media type is refused rather than repaired: accepting one
-		// would let an upstream choose the whole type, and "text/html" in a
-		// data: URL is saved and opened as markup.
-		{name: "a full media type", outputFormat: "image/png", wantErr: true},
-		{name: "a forged type", outputFormat: "text/html", wantErr: true},
-		// Anything that could break out of the data: URL's own grammar.
-		{name: "url punctuation", outputFormat: `png;base64,AAAA`, wantErr: true},
-		{name: "a comma", outputFormat: "png,x", wantErr: true},
-		// The length is bounded (32) independently of the alphabet check: an
-		// upstream-controlled string this long, interpolated into every data:
-		// URL the part produces, has no legitimate reason to exceed a real
-		// media subtype's length -- see imageSubtypePattern's own doc comment.
-		{name: "at the 32-char length cap", outputFormat: strings.Repeat("a", 32), want: "image/" + strings.Repeat("a", 32)},
-		{name: "one character past the cap is refused", outputFormat: strings.Repeat("a", 33), wantErr: true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := imageMediaType(tc.outputFormat)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("imageMediaType(%q) = %q, want an error", tc.outputFormat, got)
-				}
-				if err.Error() != imageRunFormatUnknownMessage {
-					t.Fatalf("error = %q, want %q", err, imageRunFormatUnknownMessage)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("imageMediaType(%q): %v", tc.outputFormat, err)
-			}
-			if got != tc.want {
-				t.Fatalf("imageMediaType(%q) = %q, want %q", tc.outputFormat, got, tc.want)
-			}
-		})
-	}
-}
-
 // A user Stop on an image run stays a CANCEL: status canceled with an EMPTY
 // message, which is what the UI reads as "the user pressed Stop". The image
 // path has its own copy of that branch (its round trip and its body read both

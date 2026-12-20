@@ -72,10 +72,27 @@ func (s *Server) completeOn(w http.ResponseWriter, r *http.Request, token auth.T
 	// above never reaches a server, so it is intentionally not tracked as active.
 	s.Active.Add(ActiveRequest{ID: id, UserID: token.UserID, TokenID: token.ID, TokenName: token.Name, ServiceID: token.ServiceID, ServiceName: token.ServiceName, ServerName: s.serverName(target.ServerID), ServerID: target.ServerID, InstanceKey: target.InstanceKey, Model: req.Model, RequestedModel: req.RequestedModel, APIFlavor: req.APIFlavor, BillingUnit: billingUnitFor(req.APIFlavor), ReqPath: r.URL.Path, ProviderPath: upstreamPath(target, req.APIFlavor, endpointChat), ProviderModel: effectiveProviderModel(target, req.Model), SessionID: req.ClientSessionID, SessionSource: req.SessionSource, AgentID: req.AgentID, Stream: false, StartedAt: start})
 	defer s.Active.Remove(id)
-	providerReq := s.upstreamRequest(r.Context(), target, req)
-	provCtx, sink := s.completeCaptureContext(r.Context(), capturing, target, providerReq)
-	resp, err := s.completeProvider(r.Context(), provCtx, target, providerReq)
-	if err != nil && reselectsLostInstance(target, req, err) {
+	// orig is the client's request: a re-selection or failover starts over from
+	// it, and hosted web search activates again on the new target.
+	orig := req
+	hs := s.activateHostedSearch(r, token, target, &req)
+	var resp provider.Response
+	var err error
+	var sink *provider.CaptureSink
+	if hs != nil {
+		// every round builds its own provider request and context from the
+		// request as it then is; the rounds share the one capture sink
+		sink = s.completeCaptureSink(capturing, target)
+		resp, err = s.completeHostedRounds(r, target, req, sink, hs, id)
+	} else {
+		providerReq := s.upstreamRequest(r.Context(), target, req)
+		var provCtx context.Context
+		provCtx, sink = s.completeCaptureContext(r.Context(), capturing, target, providerReq)
+		resp, err = s.completeProvider(r.Context(), provCtx, target, providerReq)
+	}
+	// Only a first round that failed starts over (nothing ran yet).
+	firstRound := hs == nil || hs.rounds <= 1
+	if err != nil && firstRound && reselectsLostInstance(target, orig, err) {
 		// The instance is gone (see instance_reselect.go): nothing has been written
 		// to the client and nothing recorded. The attempt leaves the instance first --
 		// its active row removed, which frees its count on the instance and its server
@@ -86,16 +103,16 @@ func (s *Server) completeOn(w http.ResponseWriter, r *http.Request, token auth.T
 		// run from being re-selected again.
 		slog.Info("inference: the routed instance is gone; re-selecting once", "path", r.URL.Path, "model", req.Model, "server", s.serverName(target.ServerID), "instance", target.InstanceKey, "err", err)
 		s.Active.Remove(id)
-		s.complete(w, r, token, withLostInstance(req, target), raw, render)
+		s.complete(w, r, token, withLostInstance(orig, target), raw, render)
 		return
 	}
 	s.noteVendorLimitError(target, err)
-	if limit, ok := groupLimitError(target, err); ok {
+	if limit, ok := groupLimitError(target, err); ok && firstRound {
 		// A group member answered a limit (vendor_group_failover.go): nothing has been
 		// written to the client and nothing recorded. The request moves to the next
 		// member as a fresh attempt, which answers and records in this one's place;
 		// with no member left, this attempt's error is the answer below.
-		if next, nextTarget, ok := s.vendorGroupFailover(r.Context(), &token, req, target, limit.Header, limit.RetryAfter, s.translateTargetResolver(r)); ok {
+		if next, nextTarget, ok := s.vendorGroupFailover(r.Context(), &token, orig, target, limit.Header, limit.RetryAfter, s.translateTargetResolver(r)); ok {
 			s.Active.Remove(id)
 			s.completeOn(w, r, token, next, raw, render, completeAttempt{target: nextTarget, start: time.Now(), id: nextRequestID()})
 			return
@@ -129,17 +146,23 @@ func (s *Server) completeOn(w http.ResponseWriter, r *http.Request, token auth.T
 // attached) for a non-vendor, non-capturing request. req is the provider request
 // the call sends: a GitHub Copilot target reads its X-Initiator from it.
 func (s *Server) completeCaptureContext(ctx context.Context, capturing bool, target routing.Target, req inference.Request) (context.Context, *provider.CaptureSink) {
-	var sink *provider.CaptureSink
-	switch {
-	case capturing:
-		sink = provider.NewCaptureSink(s.captureMaxBytes)
-	case target.VendorAccountID != "":
-		sink = provider.NewCaptureSink(0)
-	}
+	sink := s.completeCaptureSink(capturing, target)
 	if sink != nil {
 		ctx = provider.WithCaptureSink(ctx, sink)
 	}
 	return s.upstreamAuthCtx(copilotInitiatorCtx(ctx, target, req), target), sink
+}
+
+// completeCaptureSink is the capture sink of completeCaptureContext: a full one
+// when capturing, a header-only one for a vendor-account target, else nil.
+func (s *Server) completeCaptureSink(capturing bool, target routing.Target) *provider.CaptureSink {
+	switch {
+	case capturing:
+		return provider.NewCaptureSink(s.captureMaxBytes)
+	case target.VendorAccountID != "":
+		return provider.NewCaptureSink(0)
+	}
+	return nil
 }
 
 // completeProvider calls the provider for providerReq on target with provCtx. A head
@@ -330,214 +353,44 @@ func (s *Server) completeStream(w http.ResponseWriter, r *http.Request, token au
 // (or response.failed) and connection close — there is no chat-style `[DONE]`.
 func (s *Server) completeStreamResponses(w http.ResponseWriter, r *http.Request, token auth.Token, req inference.Request, raw []byte) {
 	id := nextRequestID()
+	hr := hostedRequestFrom(r.Context())
 	ss, ok := s.beginStream(w, r, token, req, raw, id, func(resp provider.Response) any {
-		return compat.OpenAIResponsesResponse("resp_"+id, req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.Usage)
+		return hr.responsesBody(compat.OpenAIResponsesResponse("resp_"+id, req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.Usage))
 	})
 	if !ok {
 		return
 	}
 	defer ss.close()
 
-	createdAt := time.Now().Unix()
-	seq := 0
-	emitEvent := func(eventType string, payload map[string]any) error {
-		payload["type"] = eventType
-		payload["sequence_number"] = seq
-		seq++
-		data, _ := json.Marshal(payload)
-		return ss.emit(fmt.Sprintf("event: %s\ndata: %s\n\n", eventType, data))
-	}
+	rw := newResponsesStreamWriter(ss, req.Model, id)
+	rw.begin()
 
-	respID := "resp_" + id
-	msgID := "msg_" + id
-	// responseObject builds the `response` envelope embedded in response.created /
-	// .in_progress / .completed / .failed; output and usage are filled only once known.
-	responseObject := func(status string, output []any, usage *inference.Usage) map[string]any {
-		obj := map[string]any{
-			"id":         respID,
-			"object":     "response",
-			"created_at": createdAt,
-			"status":     status,
-			"model":      req.Model,
-			"output":     output,
-		}
-		if usage != nil {
-			obj["usage"] = map[string]any{
-				"input_tokens":  usage.InputTokens,
-				"output_tokens": usage.OutputTokens,
-				"total_tokens":  usage.TotalTokens,
-			}
-		}
-		return obj
-	}
-	messageItem := func(status string, content []any) map[string]any {
-		return map[string]any{"id": msgID, "type": "message", "status": status, "role": "assistant", "content": content}
-	}
-	outputTextPart := func(text string) map[string]any {
-		return map[string]any{"type": "output_text", "text": text, "annotations": []any{}}
-	}
-	// functionCallItem builds a Responses function_call output item. call_id is the
-	// correlation key the client echoes back in the next function_call_output; the
-	// item id is a distinct "fc_"-prefixed id; arguments is passed verbatim (the
-	// caller uses "" for the added event and the full JSON string when done).
-	functionCallItem := func(status string, tc inference.ToolCall, arguments string) map[string]any {
-		callID := tc.ID
-		if callID == "" {
-			callID = "call_" + tc.Name
-		}
-		return map[string]any{
-			"type":      "function_call",
-			"id":        "fc_" + callID,
-			"call_id":   callID,
-			"name":      tc.Name,
-			"arguments": arguments,
-			"status":    status,
-		}
-	}
-
-	reasoningID := "rs_" + id
-	// reasoningItem builds a Responses `reasoning` output item, matching llama.cpp's
-	// shape: id, empty summary, a reasoning_text content block (empty until known),
-	// empty encrypted_content. Codex records it and replays it next turn.
-	reasoningItem := func(text string) map[string]any {
-		content := []any{}
-		if text != "" {
-			content = append(content, map[string]any{"type": "reasoning_text", "text": text})
-		}
-		return map[string]any{"id": reasoningID, "type": "reasoning", "summary": []any{}, "content": content, "encrypted_content": ""}
-	}
-
-	// Output items are assigned a contiguous output_index in emission order via
-	// nextOut. The reasoning item (if any) opens first (index 0), then the message,
-	// then function_calls — each LAZILY so a turn omits the items it doesn't produce
-	// (a tool-only turn puts its function_call at index 0, matching the wire shape).
-	nextOut := 0
-	reasoningOpened := false
-	reasoningIdx := 0
-	openReasoning := func() {
-		if reasoningOpened {
-			return
-		}
-		reasoningOpened = true
-		reasoningIdx = nextOut
-		nextOut++
-		_ = emitEvent(eventResponseOutputItemAdded, map[string]any{"output_index": reasoningIdx, "item": reasoningItem("")})
-	}
-	messageOpened := false
-	msgIdx := 0
-	openMessage := func() {
-		if messageOpened {
-			return
-		}
-		messageOpened = true
-		msgIdx = nextOut
-		nextOut++
-		_ = emitEvent(eventResponseOutputItemAdded, map[string]any{"output_index": msgIdx, "item": messageItem("in_progress", []any{})})
-		_ = emitEvent("response.content_part.added", map[string]any{"item_id": msgID, "output_index": msgIdx, "content_index": 0, "part": outputTextPart("")})
-	}
-
-	// Opening frames: the response is created + in_progress. The message item is
-	// announced later, on demand (see openMessage).
-	_ = emitEvent("response.created", map[string]any{"response": responseObject("in_progress", []any{}, nil)})
-	_ = emitEvent("response.in_progress", map[string]any{"response": responseObject("in_progress", []any{}, nil)})
-
-	var full strings.Builder
-	var reasoningFull strings.Builder
 	var usage inference.Usage
 	var toolCalls []inference.ToolCall
-	streamErr := ss.stream(func(ev inference.StreamEvent) error {
-		switch ev.Type {
-		case inference.StreamEventTextDelta:
-			// Reasoning (the model's analysis channel) streams as its own Responses
-			// `reasoning` item — emitted BEFORE the answer, matching llama.cpp — so
-			// Codex records the chain-of-thought and replays it next turn.
-			if ev.Reasoning != "" {
-				openReasoning()
-				reasoningFull.WriteString(ev.Reasoning)
-				if err := emitEvent("response.reasoning_text.delta", map[string]any{"item_id": reasoningID, "output_index": reasoningIdx, "content_index": 0, "delta": ev.Reasoning}); err != nil {
-					return err
-				}
-			}
-			if ev.Text != "" {
-				openMessage() // ensure the message item exists before its first delta
-				full.WriteString(ev.Text)
-				if err := emitEvent("response.output_text.delta", map[string]any{"item_id": msgID, "output_index": msgIdx, "content_index": 0, "delta": ev.Text}); err != nil {
-					return err
-				}
-			}
-			return nil
-		case inference.StreamEventToolCall:
-			// Buffer assembled tool calls; they are emitted as function_call items
-			// after the message item closes (Codex reconstructs the call from the
-			// output_item.done item).
-			if ev.ToolCall != nil {
-				toolCalls = append(toolCalls, *ev.ToolCall)
-			}
-			return nil
-		case inference.StreamEventCompleted:
-			if ev.Usage != nil {
-				usage = *ev.Usage
-			}
-			return nil
-		}
-		return nil
-	})
+	var streamErr error
+	roundReq := ss.req
+	if hs := s.activateHostedSearch(r, ss.token, ss.target, &roundReq); hs != nil {
+		// Hosted web search (MCP Gateway §11): the rounds stream into this one response.
+		var final provider.Response
+		final, streamErr = s.streamHostedResponses(ss, rw, hs, roundReq)
+		usage, toolCalls = final.Usage, final.ToolCalls
+	} else {
+		streamErr = ss.stream(rw.handler(&toolCalls, &usage))
+	}
 
 	status, errorCode, _ := ss.terminalStatus(streamErr)
-	text := full.String()
 	switch errorCode {
 	case "":
-		outputItems := []any{}
-		// Close the reasoning item first (lowest index), when the model produced any.
-		if reasoningOpened {
-			rtext := reasoningFull.String()
-			_ = emitEvent("response.reasoning_text.done", map[string]any{"item_id": reasoningID, "output_index": reasoningIdx, "content_index": 0, "text": rtext})
-			reasoningDone := reasoningItem(rtext)
-			_ = emitEvent(eventResponseOutputItemDone, map[string]any{"output_index": reasoningIdx, "item": reasoningDone})
-			outputItems = append(outputItems, reasoningDone)
-		}
-		// Emit the message item when there was text, or when there are no tool calls
-		// at all (a plain — possibly empty — text turn). A tool-only turn omits it so
-		// the function_call takes the message's slot.
-		if messageOpened || len(toolCalls) == 0 {
-			openMessage() // no-op if already opened; opens an empty item for an empty answer
-			_ = emitEvent("response.output_text.done", map[string]any{"item_id": msgID, "output_index": msgIdx, "content_index": 0, "text": text})
-			_ = emitEvent("response.content_part.done", map[string]any{"item_id": msgID, "output_index": msgIdx, "content_index": 0, "part": outputTextPart(text)})
-			completedItem := messageItem("completed", []any{outputTextPart(text)})
-			_ = emitEvent(eventResponseOutputItemDone, map[string]any{"output_index": msgIdx, "item": completedItem})
-			outputItems = append(outputItems, completedItem)
-		}
-		// Then each tool call as a function_call item. Codex reconstructs the call
-		// from output_item.done; the arguments delta/done are emitted for other
-		// Responses clients that accumulate them (added carries empty arguments).
-		for _, tc := range toolCalls {
-			outIdx := nextOut
-			nextOut++
-			args := tc.Arguments
-			if strings.TrimSpace(args) == "" {
-				args = "{}"
-			}
-			added := functionCallItem("in_progress", tc, "")
-			itemID := added["id"]
-			_ = emitEvent(eventResponseOutputItemAdded, map[string]any{"output_index": outIdx, "item": added})
-			_ = emitEvent("response.function_call_arguments.delta", map[string]any{"item_id": itemID, "output_index": outIdx, "delta": args})
-			_ = emitEvent("response.function_call_arguments.done", map[string]any{"item_id": itemID, "output_index": outIdx, "name": tc.Name, "arguments": args})
-			doneItem := functionCallItem("completed", tc, args)
-			_ = emitEvent(eventResponseOutputItemDone, map[string]any{"output_index": outIdx, "item": doneItem})
-			outputItems = append(outputItems, doneItem)
-		}
-		_ = emitEvent("response.completed", map[string]any{"response": responseObject("completed", outputItems, &usage)})
+		rw.closeItems(len(toolCalls) == 0)
+		rw.functionCalls(toolCalls)
+		rw.completed(usage)
 		slog.Debug("inference stream ok", "path", r.URL.Path, "api_flavor", req.APIFlavor, "model", req.Model, "server", s.serverName(ss.target.ServerID), "output_tokens", usage.OutputTokens, "tool_calls", len(toolCalls), "duration_ms", time.Since(ss.start).Milliseconds())
 	case errCodeStreamIdleTimeout:
-		failed := responseObject("failed", []any{}, nil)
-		failed["error"] = map[string]any{"code": errorCode, "message": msgStreamIdleTimeout}
-		_ = emitEvent("response.failed", map[string]any{"response": failed})
+		rw.failed(errorCode, msgStreamIdleTimeout)
 	case errCodeClientDisconnected:
 		// Client disconnected — the socket is gone, so write no frame.
 	default:
-		failed := responseObject("failed", []any{}, nil)
-		failed["error"] = map[string]any{"code": errorCode, "message": msgProviderError}
-		_ = emitEvent("response.failed", map[string]any{"response": failed})
+		rw.failed(errorCode, msgProviderError)
 	}
 	ss.finish(usage, status, errorCode)
 }
@@ -552,8 +405,9 @@ func (s *Server) completeStreamResponses(w http.ResponseWriter, r *http.Request,
 // message_stop. There is NO [DONE] sentinel (Anthropic ends on message_stop).
 func (s *Server) completeStreamAnthropic(w http.ResponseWriter, r *http.Request, token auth.Token, req inference.Request, raw []byte) {
 	id := nextRequestID()
+	hr := hostedRequestFrom(r.Context())
 	ss, ok := s.beginStream(w, r, token, req, raw, id, func(resp provider.Response) any {
-		return compat.AnthropicMessageResponse("msg_"+id, req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.FinishReason, resp.Usage)
+		return hr.messagesBody(compat.AnthropicMessageResponse("msg_"+id, req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.FinishReason, resp.Usage))
 	})
 	if !ok {
 		return
@@ -586,101 +440,39 @@ func (s *Server) completeStreamAnthropic(w http.ResponseWriter, r *http.Request,
 		},
 	})
 
-	// Content blocks are assigned a contiguous index in emission order via nextIndex.
-	// A thinking block (if the model reasoned) opens first (index 0), then the text
-	// block, then tool_use blocks — the Anthropic ordering rule. Each opens LAZILY so
-	// a turn omits the blocks it doesn't produce (a tool-only turn puts its first
-	// tool_use at index 0). Anthropic streams one block at a time, so the thinking
-	// block must be fully STOPPED before the text block starts (see closeThinking).
-	nextIndex := 0
-	thinkingOpened := false
-	thinkingClosed := false
-	thinkingIdx := 0
-	openThinking := func() {
-		if thinkingOpened {
-			return
-		}
-		thinkingOpened = true
-		thinkingIdx = nextIndex
-		nextIndex++
-		_ = emitEvent("content_block_start", map[string]any{"index": thinkingIdx, "content_block": map[string]any{"type": "thinking", "thinking": ""}})
-	}
-	closeThinking := func() {
-		if !thinkingOpened || thinkingClosed {
-			return
-		}
-		thinkingClosed = true
-		// Anthropic thinking blocks carry a signature; on the translate path we mint
-		// none, so emit an empty signature_delta before the stop (mirroring llama.cpp).
-		_ = emitEvent("content_block_delta", map[string]any{"index": thinkingIdx, "delta": map[string]any{"type": "signature_delta", "signature": ""}})
-		_ = emitEvent("content_block_stop", map[string]any{"index": thinkingIdx})
-	}
-	textOpened := false
-	textIdx := 0
-	openText := func() {
-		if textOpened {
-			return
-		}
-		closeThinking() // a thinking block must be fully closed before the text block starts
-		textOpened = true
-		textIdx = nextIndex
-		nextIndex++
-		_ = emitEvent("content_block_start", map[string]any{"index": textIdx, "content_block": map[string]any{"type": "text", "text": ""}})
-	}
+	// Content blocks are assigned a contiguous index in emission order (see
+	// anthropicStreamBlocks): a thinking block (if the model reasoned) opens first,
+	// then the text block, then tool_use blocks — the Anthropic ordering rule.
+	blocks := &anthropicStreamBlocks{emit: emitEvent}
 
 	var usage inference.Usage
 	var finishReason string
 	var toolCalls []inference.ToolCall
-	streamErr := ss.stream(func(ev inference.StreamEvent) error {
-		switch ev.Type {
-		case inference.StreamEventTextDelta:
-			// Reasoning (the model's analysis channel) streams as a thinking block —
-			// emitted BEFORE the answer, mirroring llama.cpp — so Claude Code records
-			// the chain-of-thought and replays it next turn (which threads back as
-			// reasoning_content). The assembled text/reasoning is never re-sent
-			// (Anthropic reconstructs from the deltas), so neither is accumulated.
-			if ev.Reasoning != "" {
-				openThinking() // ensure the thinking block exists before its first delta
-				if err := emitEvent("content_block_delta", map[string]any{"index": thinkingIdx, "delta": map[string]any{"type": "thinking_delta", "thinking": ev.Reasoning}}); err != nil {
-					return err
-				}
-			}
-			if ev.Text != "" {
-				openText() // ensure the text block exists (closing any thinking block first)
-				if err := emitEvent("content_block_delta", map[string]any{"index": textIdx, "delta": map[string]any{"type": "text_delta", "text": ev.Text}}); err != nil {
-					return err
-				}
-			}
-			return nil
-		case inference.StreamEventToolCall:
-			// Buffer assembled tool calls; they are emitted as tool_use content blocks
-			// after the text block closes.
-			if ev.ToolCall != nil {
-				toolCalls = append(toolCalls, *ev.ToolCall)
-			}
-			return nil
-		case inference.StreamEventCompleted:
-			if ev.Usage != nil {
-				usage = *ev.Usage
-			}
-			finishReason = ev.FinishReason
-			return nil
-		}
-		return nil
-	})
+	var hs *hostedSearch
+	var streamErr error
+	roundReq := ss.req
+	if hs = s.activateHostedSearch(r, ss.token, ss.target, &roundReq); hs != nil {
+		// Hosted web search (MCP Gateway §12): the rounds stream into this one message.
+		var final provider.Response
+		final, streamErr = s.streamHostedMessages(ss, blocks, hs, roundReq)
+		usage, toolCalls, finishReason = final.Usage, final.ToolCalls, final.FinishReason
+	} else {
+		streamErr = ss.stream(blocks.handler(&toolCalls, &usage, &finishReason))
+	}
+	nextIndex := &blocks.next
 
 	status, errorCode, _ := ss.terminalStatus(streamErr)
 	switch errorCode {
 	case "":
 		// Close any thinking block first (e.g. a reasoning-only turn that never
 		// produced text closes it here); no-op once the text block already closed it.
-		closeThinking()
+		blocks.closeThinking()
 		// Close the text block when it was opened, or when there are no tool calls at
 		// all (a plain — possibly empty — text turn always carries a text block). A
 		// tool-only turn omits it so the first tool_use takes the next free index.
-		if textOpened || len(toolCalls) == 0 {
-			openText() // no-op if already opened; opens an empty text block for an empty answer
-			_ = emitEvent("content_block_stop", map[string]any{"index": textIdx})
+		if blocks.textOpened || len(toolCalls) == 0 {
+			blocks.openText() // no-op if already opened; opens an empty text block for an empty answer
+			blocks.closeText()
 		}
 		// Each tool call as a tool_use content block: content_block_start carries the
 		// id + name + empty input:{}, then a single input_json_delta with the complete
@@ -688,8 +480,8 @@ func (s *Server) completeStreamAnthropic(w http.ResponseWriter, r *http.Request,
 		// content_block_stop. Anthropic's stream parser accumulates partial_json into
 		// the block's input object. Indices continue contiguously from nextIndex.
 		for _, tc := range toolCalls {
-			idx := nextIndex
-			nextIndex++
+			idx := *nextIndex
+			*nextIndex++
 			args := tc.Arguments
 			if strings.TrimSpace(args) == "" {
 				args = "{}"
@@ -709,6 +501,9 @@ func (s *Server) completeStreamAnthropic(w http.ResponseWriter, r *http.Request,
 		usageOut := map[string]any{"input_tokens": compat.AnthropicInputTokens(usage), "output_tokens": usage.OutputTokens}
 		if usage.CachedTokens > 0 {
 			usageOut["cache_read_input_tokens"] = usage.CachedTokens
+		}
+		if hs != nil && hs.used > 0 {
+			usageOut["server_tool_use"] = map[string]any{"web_search_requests": hs.used}
 		}
 		_ = emitEvent("message_delta", map[string]any{
 			"delta": map[string]any{"stop_reason": compat.AnthropicStopReason(finishReason, len(toolCalls) > 0), "stop_sequence": nil},

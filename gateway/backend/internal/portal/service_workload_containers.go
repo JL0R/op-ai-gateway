@@ -72,6 +72,9 @@ type WorkloadContainerRequest struct {
 	IdleTimeoutSeconds    int               `json:"idle_timeout_seconds"`
 	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
 	RegistryAuth          *string           `json:"registry_auth"`
+	// WorkloadType is generic (the default) or mcp; empty keeps the stored one
+	// on update.
+	WorkloadType string `json:"workload_type"`
 }
 
 // WorkloadContainerDTO is one container definition. Secret values and the
@@ -95,6 +98,7 @@ type WorkloadContainerDTO struct {
 	AdminState            string            `json:"admin_state"`
 	IdleTimeoutSeconds    int               `json:"idle_timeout_seconds"`
 	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
+	WorkloadType          string            `json:"workload_type"`
 	// URLPath is "/containers/<slug>/", empty for a container without a port.
 	URLPath string `json:"url_path"`
 	// State is the gateway-side part of the effective state; Reason refines it.
@@ -134,6 +138,13 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	req.Name = strings.TrimSpace(req.Name)
 	req.Image = strings.TrimSpace(req.Image)
 	req.HealthPath = strings.TrimSpace(req.HealthPath)
+	switch req.WorkloadType {
+	case "":
+		req.WorkloadType = routing.WorkloadTypeGeneric
+	case routing.WorkloadTypeGeneric, routing.WorkloadTypeMcp:
+	default:
+		return ErrContainerWorkloadTypeInvalid
+	}
 	if err := validateContainerRun(req, checkSlug); err != nil {
 		return err
 	}
@@ -172,7 +183,8 @@ func validateContainerRun(req *WorkloadContainerRequest, checkSlug bool) error {
 	if req.Port != nil && (*req.Port < 1 || *req.Port > 65535) {
 		return ErrContainerPortInvalid
 	}
-	if req.Mode == routing.WorkloadModeOnDemand && req.Port == nil {
+	// An MCP container over stdio has no port, so on_demand needs none for it.
+	if req.Mode == routing.WorkloadModeOnDemand && req.Port == nil && req.WorkloadType != routing.WorkloadTypeMcp {
 		return ErrContainerPortRequiredForOnDemand
 	}
 	return nil
@@ -346,7 +358,7 @@ func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadCo
 		SecretNames: names, RegistryAuthSet: c.RegistryAuth != "", MemoryMB: c.MemoryMB, CPUMillis: c.CPUMillis,
 		Mode: c.Mode, AdminState: c.AdminState, IdleTimeoutSeconds: c.IdleTimeoutSeconds,
 		StartupTimeoutSeconds: c.StartupTimeoutSeconds, ResourceGroupIDs: groupIDs,
-		CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
+		WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType), CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
 	}
 	if dto.Env == nil {
 		dto.Env = map[string]string{}
@@ -456,6 +468,9 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 	if err := validateContainerRequest(&req, true); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	if err := checkMcpReservedEnv(req.WorkloadType, req.Env); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
 	sealed, err := s.sealRegistryAuth("", req.RegistryAuth)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
@@ -465,8 +480,11 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		ID: "ctr_" + compactRandomHex(16), Slug: req.Slug, Name: req.Name, ServerID: server.ID, Image: req.Image,
 		Port: req.Port, HealthPath: req.HealthPath, Args: req.Args, Env: req.Env, MemoryMB: req.MemoryMB,
 		CPUMillis: req.CPUMillis, Mode: req.Mode, IdleTimeoutSeconds: req.IdleTimeoutSeconds,
-		StartupTimeoutSeconds: req.StartupTimeoutSeconds, RegistryAuth: sealed,
+		StartupTimeoutSeconds: req.StartupTimeoutSeconds, RegistryAuth: sealed, WorkloadType: req.WorkloadType,
 		CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
+	}
+	if c.WorkloadType == routing.WorkloadTypeMcp && !s.mcpAgentSupported(server.ID) {
+		return WorkloadContainerDTO{}, ErrMcpAgentUnsupported
 	}
 	if err := s.checkWorkloadDocumentBudget(ctx, server.ID, c, map[string]string{}); err != nil {
 		return WorkloadContainerDTO{}, err
@@ -509,11 +527,26 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 		return WorkloadContainerDTO{}, err
 	}
 	req.Slug = cur.Slug // the slug is kept; an empty name falls back to it as on create
+	if req.WorkloadType == "" {
+		req.WorkloadType = cur.WorkloadType
+	}
 	if err := validateContainerRequest(&req, false); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
 	if err := s.checkEnvSecretClash(ctx, id, req.Env); err != nil {
 		return WorkloadContainerDTO{}, err
+	}
+	if err := checkMcpReservedEnv(req.WorkloadType, req.Env); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	if req.WorkloadType == routing.WorkloadTypeMcp {
+		names, err := s.containerSecretNames(ctx, id)
+		if err != nil {
+			return WorkloadContainerDTO{}, err
+		}
+		if slices.ContainsFunc(names, reservedMcpEnvName) {
+			return WorkloadContainerDTO{}, ErrContainerEnvInvalid
+		}
 	}
 	registry, err := s.sealRegistryAuth(cur.RegistryAuth, req.RegistryAuth)
 	if err != nil {
@@ -523,7 +556,12 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	cur.Name, cur.ServerID, cur.Image, cur.Port, cur.HealthPath = req.Name, server.ID, req.Image, req.Port, req.HealthPath
 	cur.Args, cur.Env, cur.MemoryMB, cur.CPUMillis, cur.Mode = req.Args, req.Env, req.MemoryMB, req.CPUMillis, req.Mode
 	cur.IdleTimeoutSeconds, cur.StartupTimeoutSeconds, cur.RegistryAuth = req.IdleTimeoutSeconds, req.StartupTimeoutSeconds, registry
+	previousType := cur.WorkloadType
+	cur.WorkloadType = req.WorkloadType
 	cur.UpdatedAt = s.clock().UTC()
+	if err := s.checkMcpContainerUpdate(ctx, previousType, previousServer, cur); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
 	if err := s.checkWorkloadDocumentBudget(ctx, server.ID, cur, nil); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
@@ -547,6 +585,28 @@ func (s *Service) sealRegistryAuth(cur string, req *string) (string, error) {
 		return cur, nil
 	}
 	return capture.SealSecret(s.cipher, s.settingsVolatile, *req)
+}
+
+// mcpReservedEnvPrefix is the env namespace of an mcp container that the gateway
+// owns: OP_GATEWAY_* for a jwt server and OP_USER_* for a per_user one are
+// injected, and the agent lets a secret win over env, so a definition may not
+// declare any OP_ name (ErrContainerEnvInvalid) in either place.
+const mcpReservedEnvPrefix = "OP_"
+
+// reservedMcpEnvName reports a name of the gateway's injected namespace.
+func reservedMcpEnvName(name string) bool { return strings.HasPrefix(name, mcpReservedEnvPrefix) }
+
+// checkMcpReservedEnv refuses OP_ env names on an mcp definition.
+func checkMcpReservedEnv(workloadType string, env map[string]string) error {
+	if workloadType != routing.WorkloadTypeMcp {
+		return nil
+	}
+	for name := range env {
+		if reservedMcpEnvName(name) {
+			return ErrContainerEnvInvalid
+		}
+	}
+	return nil
 }
 
 // checkEnvSecretClash refuses plain env keys that are also a stored secret
@@ -573,11 +633,20 @@ func (s *Service) DeleteWorkloadContainer(ctx context.Context, principal auth.To
 	if err != nil {
 		return err
 	}
+	// The store cascade removes the MCP server running in the container; its
+	// token selections go first (the memory driver has no foreign keys).
+	mcpServerID, err := s.dropContainerMcpServerRefs(ctx, id)
+	if err != nil {
+		return err
+	}
 	if err := s.routes.DeleteWorkloadContainer(ctx, id); err != nil {
 		if errors.Is(err, storeerr.ErrNotFound) {
 			return ErrContainerNotFound
 		}
 		return err
+	}
+	if mcpServerID != "" {
+		s.mcpChange(McpChange{ServerIDs: []string{mcpServerID}})
 	}
 	s.workloadDocumentChanged(c.ServerID)
 	return nil
@@ -598,6 +667,12 @@ func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal aut
 		return WorkloadContainerDTO{}, err
 	}
 	if err := validateContainerSecrets(set, c.Env); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	if err := checkMcpReservedEnv(c.WorkloadType, mapKeysSet(set)); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	if err := s.checkMcpCredentialEnvClash(ctx, c.ID, slices.Collect(maps.Keys(set))); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
 	if len(set) > 0 {
@@ -793,4 +868,13 @@ func (s *Service) WorkloadContainerEnergy(ctx context.Context, principal auth.To
 		out.Last30dCostEUR += cost(d)
 	}
 	return out, nil
+}
+
+// mapKeysSet is the keys of m as a set-shaped map (for checkMcpReservedEnv).
+func mapKeysSet(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k := range m {
+		out[k] = ""
+	}
+	return out
 }

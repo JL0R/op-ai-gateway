@@ -61,8 +61,9 @@ func (s *Server) handlePortalChats(w http.ResponseWriter, r *http.Request) {
 
 // handlePortalChatItem dispatches everything under /api/portal/chats/: the
 // single-chat CRUD (GET/PUT/DELETE on /{id}), the run sub-paths (start, SSE
-// events, cancel), the active-runs list, and the two audio mutations (delete one
-// answer's audio, retroactive prune). Chat ids are "chat_"+hex so they never
+// events, cancel), the active-runs list, the two audio mutations (delete one
+// answer's audio, retroactive prune), the approval answer and the chat's MCP
+// server list. Chat ids are "chat_"+hex so they never
 // collide with the "runs" path segment.
 func (s *Server) handlePortalChatItem(w http.ResponseWriter, r *http.Request) {
 	suffix := strings.TrimPrefix(r.URL.Path, "/api/portal/chats/")
@@ -86,6 +87,10 @@ func (s *Server) handlePortalChatItem(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleteMessageAudio(w, r, chatID, parts[2])
 	case len(parts) == 3 && parts[1] == "audio" && parts[2] == "prune": // /{id}/audio/prune
 		s.handlePruneChatAudio(w, r, chatID)
+	case len(parts) == 2 && parts[1] == "approvals": // /{id}/approvals
+		s.handleChatApprovals(w, r, chatID)
+	case len(parts) == 2 && parts[1] == "mcp-servers": // /{id}/mcp-servers
+		s.handleChatMcpServers(w, r, chatID)
 	default:
 		writeJSON(w, http.StatusNotFound, apierror.Response("portal.not_found", "not found", ""))
 	}

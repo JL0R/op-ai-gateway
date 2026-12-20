@@ -33,6 +33,7 @@ import { PreferencesProvider } from './components/shared/preferences';
 import { ConnectionProvider } from './components/shared/connection';
 import { Login } from './components/Login';
 import { SetPassword } from './components/SetPassword';
+import { OAuthConsent } from './components/OAuthConsent';
 import { navItems, viewRegistry, type ViewGateCtx, type ViewRenderCtx } from './components/views';
 import { NavSidebar } from './components/NavSidebar';
 import { SystemAdminModeControl } from './components/SystemAdminModeControl';
@@ -97,6 +98,13 @@ export default function App() {
   // Workload module switch (workload_enabled): off until the probe answers, a
   // failing probe leaves it off.
   const [workloadEnabled, setWorkloadEnabled] = useState(false);
+  // MCP module switch (mcp_enabled): off until the probe answers, a failing probe
+  // leaves it off.
+  const [mcpEnabled, setMcpEnabled] = useState(false);
+  // A non-admin holder of the workload right on a workload server reaches the MCP
+  // servers page for their container servers: the server reports it with the module
+  // switch (can_manage_mcp_servers).
+  const [hasWorkloadRight, setHasWorkloadRight] = useState(false);
   // The narrower vendor_subscriptions_enabled switch (on by default), read from
   // the same portal-scoped probe. It does not gate any nav item: the providers
   // page uses it to flag its subscription accounts as unusable while it is off.
@@ -126,6 +134,16 @@ export default function App() {
     window.location.pathname === `${import.meta.env.BASE_URL}set-password`
       ? new URLSearchParams(window.location.search).get('token')
       : null;
+
+  // The OAuth consent page (MCP Gateway §17.4): /oauth/authorize always sends the
+  // browser to <base>oauth/consent?request=<id>. The login shows in place and
+  // the consent renders on this same path once the user is signed in.
+  const onConsentPath =
+    typeof window !== 'undefined' &&
+    window.location.pathname === `${import.meta.env.BASE_URL}oauth/consent`;
+  const consentRequestId = onConsentPath
+    ? (new URLSearchParams(window.location.search).get('request') ?? '')
+    : null;
 
   const loadPortalData = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -367,6 +385,18 @@ export default function App() {
     if (authState === 'authenticated') refreshWorkloadModule();
   }, [authState, refreshWorkloadModule]);
 
+  // MCP module probe: same pattern as the workload probe (any authenticated user;
+  // the helper reads a failure as off).
+  const refreshMcpModule = useCallback(() => {
+    api.mcpModuleState().then((state) => {
+      setMcpEnabled(state.enabled);
+      setHasWorkloadRight(state.canManageServers);
+    });
+  }, [api]);
+  useEffect(() => {
+    if (authState === 'authenticated') refreshMcpModule();
+  }, [authState, refreshMcpModule]);
+
   // System-admin mode auto-drop: while elevated with a known expiry, schedule a
   // session refetch right at that deadline so the UI de-elevates itself (every
   // systemAdminMode-gated nav item/view re-gates) without waiting for the next
@@ -471,6 +501,18 @@ export default function App() {
     );
   }
 
+  if (consentRequestId !== null) {
+    return (
+      <OAuthConsent
+        t={t}
+        api={api}
+        requestId={consentRequestId}
+        locale={locale}
+        onSelectLocale={selectLocale}
+      />
+    );
+  }
+
   const role = currentUser?.role ?? 'user';
   const userId = currentUser?.id ?? '';
   // The one gate every view (nav item + content) is checked against — see
@@ -486,6 +528,8 @@ export default function App() {
     storageEnabled,
     mirrorEnabled,
     workloadEnabled,
+    mcpEnabled,
+    hasWorkloadRight,
   };
   const renderCtx: ViewRenderCtx = {
     ...gateCtx,
@@ -516,6 +560,7 @@ export default function App() {
       refreshVendorAccountsModule();
       refreshStorageModule();
       refreshWorkloadModule();
+      refreshMcpModule();
     },
     onSelectLocale: selectLocale,
   };
@@ -627,6 +672,8 @@ export default function App() {
                 vendorAccountsEnabled={vendorAccountsEnabled}
                 storageEnabled={storageEnabled}
                 workloadEnabled={workloadEnabled}
+                mcpEnabled={mcpEnabled}
+                hasWorkloadRight={hasWorkloadRight}
                 mirrorEnabled={mirrorEnabled}
                 systemAdminMode={systemAdminMode}
                 t={t}

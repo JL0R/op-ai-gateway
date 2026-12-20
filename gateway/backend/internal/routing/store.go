@@ -3999,6 +3999,8 @@ type Store interface {
 	ServerRolesStore
 	WorkloadKindsStore
 	WorkloadContainerStore
+	McpServerStore
+	OAuthStore
 	WorkloadEnergyStore
 	StorageCatalogStore
 	InstalledPackageStore

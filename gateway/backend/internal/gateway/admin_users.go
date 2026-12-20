@@ -30,6 +30,9 @@ type adminUserDTO struct {
 	PreferredLanguage string    `json:"preferred_language"`
 	CreatedAt         time.Time `json:"created_at"`
 	TOTPEnabled       bool      `json:"totp_enabled"`
+	// OAuthGrantCount is how many MCP OAuth connections (grants) the user has;
+	// admins see the count only (mcp-gateway.md §17.7).
+	OAuthGrantCount int `json:"oauth_grant_count"`
 }
 
 func adminUserFromStore(user store.User) adminUserDTO {
@@ -86,9 +89,17 @@ func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 			}
 			users = filtered
 		}
+		counts, err := s.Portal.OAuthGrantCounts(r.Context(), token)
+		if err != nil {
+			slog.ErrorContext(r.Context(), "admin users: counting OAuth grants failed", "error", err)
+			writeJSON(w, http.StatusInternalServerError, apierror.Response(codeAdminUserListFailed, msgAdminUserListFailed, ""))
+			return
+		}
 		out := make([]adminUserDTO, 0, len(users))
 		for _, user := range users {
-			out = append(out, adminUserFromStore(user))
+			dto := adminUserFromStore(user)
+			dto.OAuthGrantCount = counts[user.ID]
+			out = append(out, dto)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"data": out})
 	case http.MethodPost:

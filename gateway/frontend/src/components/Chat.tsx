@@ -28,6 +28,7 @@ import { SearchableSelect, type SearchableOption } from './shared/SearchableSele
 import { reasoningLevelLabel } from './shared/reasoningLevels';
 import { AudioRetentionControl } from './AudioRetentionControl';
 import { ChatMessage } from './ChatMessage';
+import { McpServerPicker } from './McpServerPicker';
 import { SpeechVoiceField } from './SpeechVoiceField';
 import { TranscriptionComposer } from './TranscriptionComposer';
 import { VoiceChatControl } from './VoiceChatControl';
@@ -45,6 +46,7 @@ import {
   parseTranscriptionPassthrough,
   transcriptionPassthroughMessage,
   useChatStore,
+  type ChatUiMessage,
 } from './chat/ChatStore';
 import { ChatSidebar } from './chat/ChatSidebar';
 
@@ -153,6 +155,14 @@ function readSidebarCollapsed(): boolean {
 
 // A generated image's alt text is the prompt that produced it: the text of
 // the user turn immediately preceding the assistant turn that rendered it.
+// The tool messages that answer the calls of the assistant turn at `index`: the run of tool
+// messages right after it.
+function resultsOf(list: ChatUiMessage[], index: number): ChatUiMessage[] {
+  const out: ChatUiMessage[] = [];
+  for (let i = index + 1; i < list.length && list[i].role === 'tool'; i++) out.push(list[i]);
+  return out;
+}
+
 function textOf(content: ChatContent): string | undefined {
   if (typeof content === 'string') return content;
   const textPart = content.find((part) => part.type === 'text');
@@ -218,6 +228,24 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
       }
       return next;
     });
+  }
+
+  // Per-row tool results, kept referentially stable while their messages are unchanged so a token
+  // delta of the live row does not re-render every earlier row of a tool run (ChatMessage is memo).
+  const resultsCache = useRef(new Map<string, ChatUiMessage[]>());
+  function stableResults(id: string, next: ChatUiMessage[]): ChatUiMessage[] {
+    const prev = resultsCache.current.get(id);
+    if (prev?.length === next.length && prev.every((m, i) => m === next[i])) return prev;
+    resultsCache.current.set(id, next);
+    return next;
+  }
+  // The last message that is a row (a tool message is not).
+  let lastShown = -1;
+  for (let i = c.messages.length - 1; i >= 0; i--) {
+    if (c.messages[i].role !== 'tool') {
+      lastShown = i;
+      break;
+    }
   }
 
   function submit(event: SubmitEvent<HTMLFormElement>) {
@@ -435,6 +463,20 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
             <Button variant="outlined" size="small" onClick={() => setShowSettings(toggleOpen)}>
               {t.chatSettings}
             </Button>
+            {isTextThread && (c.mcpServers.length > 0 || c.mcpServerIds.length > 0) && (
+              <McpServerPicker
+                t={t}
+                servers={c.mcpServers}
+                loaded={c.mcpServersLoaded}
+                selected={c.mcpServerIds}
+                onChange={c.setMcpServerIds}
+                toolsCapable={c.toolsCapable}
+                disabled={c.streaming}
+                onSaveDefault={c.saveMcpServersAsDefault}
+                alwaysAllow={c.toolsAlwaysAllow}
+                onAlwaysAllow={c.setToolsAlwaysAllow}
+              />
+            )}
             {c.streaming && (
               <Button variant="outlined" size="small" onClick={c.stop}>
                 {t.chatStop}
@@ -1116,14 +1158,29 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
               </Typography>
             )}
             {c.messages.map((message, index) => {
+              // A tool message is the stored result of a call; it is shown inside the
+              // assistant turn that made the call (tool-call blocks), not as a bubble.
+              if (message.role === 'tool') return null;
               const handlers = c.handlersFor(message.id);
-              const isLast = index === c.messages.length - 1;
+              // The last row shown: tool messages are hidden, so a tool round's own result may
+              // trail the assistant turn that made the call, and that turn is the live row.
+              const isLast = index === lastShown;
               const previous = index > 0 ? c.messages[index - 1] : undefined;
               const promptText =
                 message.role === 'assistant' && previous?.role === 'user'
                   ? textOf(previous.content)
                   : undefined;
               const rowStreaming = c.streaming && isLast && message.role === 'assistant';
+              const toolResults =
+                message.role === 'assistant' && message.toolCalls?.length
+                  ? stableResults(message.id, resultsOf(c.messages, index))
+                  : undefined;
+              // The approval controls belong to the chat's open question: not once a later user
+              // turn has denied it, nor while a run is going.
+              const approvalOpen =
+                message.pendingApproval !== undefined &&
+                !c.streaming &&
+                !c.messages.slice(index + 1).some((m) => m.role === 'user');
               // The audio controls outlive `streaming`: a completed streamed speech answer commits
               // (streaming goes false) while its Web-Audio tail is still playing out, and the Mute/
               // Stop controls must persist until it drains (#281, runAudioLive stays true through
@@ -1188,7 +1245,11 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                   onMuteAudio={rowPlayingOut ? onMuteAudio : undefined}
                   onAbortAudio={onRowAbortAudio}
                   onEdit={message.role === 'user' ? handlers.onEdit : undefined}
-                  onRegenerate={message.role === 'assistant' ? handlers.onRegenerate : undefined}
+                  onRegenerate={
+                    message.role === 'assistant' && !message.toolCalls?.length
+                      ? handlers.onRegenerate
+                      : undefined
+                  }
                   // The refine of a generated image: only where it can run. attachMode
                   // 'edit' is the composer's own gate (an image thread, a model whose
                   // image_edit is served true), so the action is never offered for an
@@ -1207,6 +1268,10 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                   // cache), the same function until the speech model or voice changes, so it does
                   // not defeat ChatMessage's memo. Undefined where no speech model resolves.
                   onResynthSection={message.role === 'assistant' ? c.onResynthSection : undefined}
+                  toolCalls={message.toolCalls}
+                  toolResults={toolResults}
+                  pendingApproval={approvalOpen ? message.pendingApproval : undefined}
+                  onApprove={approvalOpen ? c.answerApprovals : undefined}
                   canRun={c.modelAvailable}
                 />
               );

@@ -5,8 +5,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"op-ai-gateway/internal/config"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -349,5 +351,269 @@ func TestSqliteDepsCleanupStopsPruneJob(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := fake.Calls(); got != settled {
 		t.Fatalf("prune loop kept ticking after cleanup: calls %d -> %d", settled, got)
+	}
+}
+
+// fakeMcpPruner records the cutoffs the MCP sweepers pass to the store.
+type fakeMcpPruner struct {
+	mu         sync.Mutex
+	settings   map[string]string
+	settErr    error
+	pruneErr   error
+	callCuts   []time.Time
+	imageNows  []time.Time
+	oauthNows  []time.Time
+	clientCuts []time.Time
+	grantCalls [][2]time.Time // now, createdBefore
+	order      []string
+}
+
+func (f *fakeMcpPruner) PruneOAuth(_ context.Context, now time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.oauthNows = append(f.oauthNows, now)
+	return 4, f.pruneErr
+}
+
+func (f *fakeMcpPruner) PruneOAuthClients(_ context.Context, before time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clientCuts = append(f.clientCuts, before)
+	f.order = append(f.order, "clients")
+	return 1, f.pruneErr
+}
+
+func (f *fakeMcpPruner) PruneOAuthGrants(_ context.Context, now, createdBefore time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.grantCalls = append(f.grantCalls, [2]time.Time{now, createdBefore})
+	f.order = append(f.order, "grants")
+	return 2, f.pruneErr
+}
+
+func TestPruneOAuthSweeps(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	p := &fakeMcpPruner{}
+	pruneOAuthOnce(context.Background(), p, now)
+	pruneOAuthClientsOnce(context.Background(), p, now)
+	if len(p.oauthNows) != 1 || !p.oauthNows[0].Equal(now) {
+		t.Fatalf("oauth prune now = %v, want [%v]", p.oauthNows, now)
+	}
+	if len(p.clientCuts) != 1 || !p.clientCuts[0].Equal(now.Add(-30*24*time.Hour)) {
+		t.Fatalf("client cutoff = %v, want [now-30d]", p.clientCuts)
+	}
+	// The daily pass sweeps dead grants (created over an hour ago) first, so a
+	// client they kept alive can go in the same pass.
+	if len(p.grantCalls) != 1 || !p.grantCalls[0][0].Equal(now) || !p.grantCalls[0][1].Equal(now.Add(-time.Hour)) {
+		t.Fatalf("grant prune = %v, want [now, now-1h]", p.grantCalls)
+	}
+	if !reflect.DeepEqual(p.order, []string{"grants", "clients"}) {
+		t.Fatalf("daily order = %v, want grants then clients", p.order)
+	}
+	// Errors are logged and swallowed.
+	e := &fakeMcpPruner{pruneErr: errors.New("db down")}
+	pruneOAuthOnce(context.Background(), e, now)
+	pruneOAuthClientsOnce(context.Background(), e, now)
+	if len(e.oauthNows) != 1 || len(e.clientCuts) != 1 || len(e.grantCalls) != 1 {
+		t.Fatalf("store not called: %d %d %d", len(e.oauthNows), len(e.clientCuts), len(e.grantCalls))
+	}
+}
+
+func (f *fakeMcpPruner) SystemSettings(_ context.Context) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.settErr != nil {
+		return nil, f.settErr
+	}
+	out := make(map[string]string, len(f.settings))
+	for k, v := range f.settings {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (f *fakeMcpPruner) PruneMcpToolCalls(_ context.Context, before time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.callCuts = append(f.callCuts, before)
+	return 3, f.pruneErr
+}
+
+func (f *fakeMcpPruner) PruneExpiredMcpImages(_ context.Context, now time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.imageNows = append(f.imageNows, now)
+	return 2, f.pruneErr
+}
+
+func TestPruneMcpCallsUsesCurrentRetention(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	p := &fakeMcpPruner{settings: map[string]string{"mcp_call_retention_days": "7"}}
+	pruneMcpCallsOnce(context.Background(), p, now)
+	if len(p.callCuts) != 1 || !p.callCuts[0].Equal(now.Add(-7*24*time.Hour)) {
+		t.Fatalf("cutoffs = %v, want [now-7d]", p.callCuts)
+	}
+	// A settings change is picked up by the next pass.
+	p.settings["mcp_call_retention_days"] = "30"
+	pruneMcpCallsOnce(context.Background(), p, now)
+	if len(p.callCuts) != 2 || !p.callCuts[1].Equal(now.Add(-30*24*time.Hour)) {
+		t.Fatalf("cutoffs = %v, want second now-30d", p.callCuts)
+	}
+	// Unset falls back to the 90-day default.
+	p.settings = map[string]string{}
+	pruneMcpCallsOnce(context.Background(), p, now)
+	if !p.callCuts[2].Equal(now.Add(-90 * 24 * time.Hour)) {
+		t.Fatalf("default cutoff = %v, want now-90d", p.callCuts[2])
+	}
+}
+
+func TestPruneMcpImagesPassesNow(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	p := &fakeMcpPruner{}
+	pruneMcpImagesOnce(context.Background(), p, now)
+	if len(p.imageNows) != 1 || !p.imageNows[0].Equal(now) {
+		t.Fatalf("image prune now = %v, want [%v]", p.imageNows, now)
+	}
+}
+
+func TestMcpPruneErrorsAreLoggedAndSwallowed(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	p := &fakeMcpPruner{pruneErr: errors.New("db down")}
+	pruneMcpCallsOnce(context.Background(), p, now)
+	pruneMcpImagesOnce(context.Background(), p, now)
+	if len(p.callCuts) != 1 || len(p.imageNows) != 1 {
+		t.Fatalf("store not called: calls=%d images=%d", len(p.callCuts), len(p.imageNows))
+	}
+	// A settings read failure skips the call sweep without touching the store.
+	q := &fakeMcpPruner{settErr: errors.New("settings down")}
+	pruneMcpCallsOnce(context.Background(), q, now)
+	if len(q.callCuts) != 0 {
+		t.Fatalf("calls pruned despite unreadable settings: %v", q.callCuts)
+	}
+}
+
+func TestStartMcpPruneLoopsRunsTheOAuthSweeps(t *testing.T) {
+	if oauthTokenPruneInterval != time.Hour || oauthClientPruneInterval != 24*time.Hour {
+		t.Fatalf("intervals = %v, %v", oauthTokenPruneInterval, oauthClientPruneInterval)
+	}
+	p := &fakeMcpPruner{}
+	cancel := startMcpPruneLoops(p)
+	defer cancel()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p.mu.Lock()
+		done := len(p.oauthNows) > 0 && len(p.clientCuts) > 0
+		p.mu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the immediate OAuth sweeps did not run")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestStartMcpPruneLoopsStops(t *testing.T) {
+	if mcpCallPruneInterval != 24*time.Hour || mcpImagePruneInterval != time.Hour {
+		t.Fatalf("intervals = %v, %v", mcpCallPruneInterval, mcpImagePruneInterval)
+	}
+	cancel := startMcpPruneLoops(&fakeMcpPruner{})
+	cancel()
+}
+
+func TestStartMcpPruneLoopsRunsFirstPassImmediately(t *testing.T) {
+	p := &fakeMcpPruner{}
+	cancel := startMcpPruneLoops(p)
+	defer cancel()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		done := len(p.callCuts) > 0 && len(p.imageNows) > 0
+		p.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("first pass did not run before the interval elapsed")
+}
+
+type fakeMcpKeyRotator struct {
+	mu    sync.Mutex
+	nows  []time.Time
+	fails bool
+}
+
+func (f *fakeMcpKeyRotator) RotateMcpSigningKeyIfDue(_ context.Context, now time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nows = append(f.nows, now)
+	if f.fails {
+		return errors.New("store down")
+	}
+	return nil
+}
+
+func TestMcpKeyRotationLoopRunsFirstPassAndStops(t *testing.T) {
+	if mcpKeyRotationInterval != 24*time.Hour {
+		t.Fatalf("interval = %v", mcpKeyRotationInterval)
+	}
+	r := &fakeMcpKeyRotator{}
+	cancel := startMcpKeyRotationLoop(r)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r.mu.Lock()
+		n := len(r.nows)
+		r.mu.Unlock()
+		if n > 0 {
+			cancel()
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	t.Fatal("the rotation check did not run before the interval elapsed")
+}
+
+func TestRotateMcpKeyOnceSwallowsErrors(t *testing.T) {
+	r := &fakeMcpKeyRotator{fails: true}
+	rotateMcpKeyOnce(context.Background(), r, time.Now())
+	if len(r.nows) != 1 {
+		t.Fatalf("calls = %d", len(r.nows))
+	}
+}
+
+// The memory (dev) driver keeps MCP tool calls, image ids and OAuth codes and
+// tokens in RAM as well, so it starts the same sweepers (the retention read
+// from its in-memory system settings), and its cleanup stops them.
+func TestMemoryDepsStartsTheMcpPruneLoops(t *testing.T) {
+	t.Setenv("OP_AI_GATEWAY_DEV_TOKEN", "")
+	orig := startMcpPruneLoops
+	t.Cleanup(func() { startMcpPruneLoops = orig })
+	var got mcpPruner
+	stopped := false
+	startMcpPruneLoops = func(p mcpPruner) context.CancelFunc {
+		got = p
+		return func() { stopped = true }
+	}
+	_, cleanup, err := memoryDeps(config.Config{Addr: "127.0.0.1:8080", DBDriver: "memory"})
+	if err != nil {
+		t.Fatalf("memoryDeps: %v", err)
+	}
+	if got == nil {
+		t.Fatal("memoryDeps started no MCP prune loops")
+	}
+	if _, err := got.SystemSettings(context.Background()); err != nil {
+		t.Fatalf("the pruner's settings read: %v", err)
+	}
+	if n, err := got.PruneMcpToolCalls(context.Background(), time.Now()); err != nil || n != 0 {
+		t.Fatalf("PruneMcpToolCalls = %d, %v", n, err)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if !stopped {
+		t.Fatal("cleanup did not stop the MCP prune loops")
 	}
 }

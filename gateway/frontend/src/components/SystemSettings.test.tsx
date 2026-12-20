@@ -72,6 +72,8 @@ function makeSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemSetting
     vendor_account_routing_mode: 'vendor_first',
     storage_enabled: true,
     workload_enabled: false,
+    mcp_enabled: false,
+    mcp_call_retention_days: 90,
     mirror_enabled: true,
     vendor_openai_codex_client_version: '26.930.61225',
     vendor_copilot_editor_version: '',
@@ -538,6 +540,42 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.click(screen.getByRole('button', { name: t.save }));
       await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
       expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({ workload_enabled: true });
+    });
+  });
+
+  describe(`SystemSettings MCP module [${locale}]`, () => {
+    it('toggles mcp_enabled, saves the retention and flags an out-of-range value', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ mcp_enabled: false, mcp_call_retention_days: 90 }),
+      );
+      const box = (await screen.findByLabelText(t.systemMcpEnabledLabel)) as HTMLInputElement;
+      expect(box.checked).toBe(false);
+      const field = screen.getByLabelText(t.systemMcpCallRetentionLabel) as HTMLInputElement;
+      expect(field.value).toBe('90');
+      const save = screen.getByRole('button', { name: t.save });
+
+      fireEvent.change(field, { target: { value: '3651' } });
+      expect(screen.getByText(t.errorMcpCallRetentionDaysInvalid)).toBeInTheDocument();
+      expect(save).toBeDisabled();
+      fireEvent.change(field, { target: { value: '0' } });
+      expect(save).toBeDisabled();
+
+      fireEvent.click(box);
+      fireEvent.change(field, { target: { value: '14' } });
+      await waitFor(() => expect(save).not.toBeDisabled());
+      fireEvent.click(save);
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalledTimes(1));
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({
+        mcp_enabled: true,
+        mcp_call_retention_days: 14,
+      });
+    });
+
+    it('translates the backend refusal', () => {
+      const err = new PortalApiError(400, 'system.mcp_call_retention_days_invalid', 'invalid');
+      expect(formatPortalError(err, t)).toBe(
+        `system.mcp_call_retention_days_invalid: ${t.errorMcpCallRetentionDaysInvalid}`,
+      );
     });
   });
 

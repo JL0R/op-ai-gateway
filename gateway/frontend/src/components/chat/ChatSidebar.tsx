@@ -265,6 +265,22 @@ export function ChatSidebar({
                     },
                   }}
                 />
+                {chat.pending_approval === true && (
+                  <Box
+                    component="span"
+                    data-testid={`chat-approval-${chat.id}`}
+                    role="img"
+                    aria-label={t.chatApprovalTitle}
+                    title={t.chatApprovalTitle}
+                    sx={{
+                      flex: '0 0 auto',
+                      width: 10,
+                      height: 10,
+                      borderRadius: '50%',
+                      bgcolor: 'var(--warning, #ed6c02)',
+                    }}
+                  />
+                )}
                 {isRunning && (
                   <Box
                     component="span"

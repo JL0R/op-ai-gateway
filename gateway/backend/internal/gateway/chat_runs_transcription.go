@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/imagewire"
 	"op-ai-gateway/internal/portal"
 	"slices"
 	"strconv"
@@ -542,7 +543,7 @@ func transcriptionPartOutcome(run *ChatRun, part any) (json.RawMessage, string, 
 // way speechPartFrom is split out of generateSpeechTurn.
 func transcriptionTurnFromResponse(run *ChatRun, resp *http.Response, payload []byte, diarized bool) (json.RawMessage, string, string) {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, "error", upstreamErrorCode(payload, resp.Status)
+		return nil, "error", imagewire.UpstreamErrorCode(payload, resp.Status)
 	}
 	if diarized {
 		return transcriptionTurnFromDetails(run, resp, payload)

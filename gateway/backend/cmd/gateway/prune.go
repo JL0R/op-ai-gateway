@@ -129,3 +129,179 @@ func pruneTelemetryOnce(ctx context.Context, pruner telemetryPruner, retention, 
 		}
 	}
 }
+
+// mcpCallPruneInterval and mcpImagePruneInterval are the MCP sweeper cadences:
+// tool-call records daily (the window is days), expired image ids hourly (their
+// lifetime is hours).
+const (
+	mcpCallPruneInterval  = 24 * time.Hour
+	mcpImagePruneInterval = time.Hour
+)
+
+// mcpPruner is the store surface of the two MCP sweepers.
+type mcpPruner interface {
+	SystemSettings(ctx context.Context) (map[string]string, error)
+	PruneMcpToolCalls(ctx context.Context, before time.Time) (int64, error)
+	PruneExpiredMcpImages(ctx context.Context, now time.Time) (int64, error)
+	PruneOAuth(ctx context.Context, now time.Time) (int64, error)
+	PruneOAuthClients(ctx context.Context, unusedBefore time.Time) (int64, error)
+	PruneOAuthGrants(ctx context.Context, now, createdBefore time.Time) (int64, error)
+}
+
+// oauthClientUnusedFor is how long a registered OAuth client may sit unused
+// before the daily sweep deletes it (MCP Gateway §17.2).
+const oauthClientUnusedFor = 30 * 24 * time.Hour
+
+// oauthGrantSweepGrace spares a grant younger than this from the dead-grant
+// sweep: the code exchange stores the grant before its tokens, so a fresh grant
+// without tokens may be one whose exchange is still running.
+const oauthGrantSweepGrace = time.Hour
+
+// The OAuth sweeper cadences: expired codes and tokens hourly (their lifetimes
+// are minutes to days), dead grants and unused clients daily.
+const (
+	oauthTokenPruneInterval  = time.Hour
+	oauthClientPruneInterval = 24 * time.Hour
+)
+
+// startMcpPruneLoops launches the tool-call retention loop and the expired
+// image-id loop and returns one cancel stopping both. A package var so a test can
+// observe the wiring.
+var startMcpPruneLoops = func(p mcpPruner) context.CancelFunc {
+	cancelCalls := startCancellable(func(ctx context.Context) {
+		runLoop(ctx, loopOpts{
+			// Immediate: a gateway restarted more often than daily must still prune.
+			Immediate: true,
+			Interval:  func() time.Duration { return mcpCallPruneInterval },
+			Pass:      func(ctx context.Context) { pruneMcpCallsOnce(ctx, p, time.Now().UTC()) },
+		})
+	})
+	cancelImages := startCancellable(func(ctx context.Context) {
+		runLoop(ctx, loopOpts{
+			Immediate: true,
+			Interval:  func() time.Duration { return mcpImagePruneInterval },
+			Pass:      func(ctx context.Context) { pruneMcpImagesOnce(ctx, p, time.Now().UTC()) },
+		})
+	})
+	// Expired authorization codes and tokens hourly, dead grants and unused
+	// clients daily.
+	cancelOAuth := startCancellable(func(ctx context.Context) {
+		runLoop(ctx, loopOpts{
+			Immediate: true,
+			Interval:  func() time.Duration { return oauthTokenPruneInterval },
+			Pass:      func(ctx context.Context) { pruneOAuthOnce(ctx, p, time.Now().UTC()) },
+		})
+	})
+	cancelOAuthClients := startCancellable(func(ctx context.Context) {
+		runLoop(ctx, loopOpts{
+			Immediate: true,
+			Interval:  func() time.Duration { return oauthClientPruneInterval },
+			Pass:      func(ctx context.Context) { pruneOAuthClientsOnce(ctx, p, time.Now().UTC()) },
+		})
+	})
+	return func() {
+		cancelCalls()
+		cancelImages()
+		cancelOAuth()
+		cancelOAuthClients()
+	}
+}
+
+// pruneOAuthOnce deletes the expired OAuth codes and tokens. Errors are logged
+// and swallowed.
+func pruneOAuthOnce(ctx context.Context, p mcpPruner, now time.Time) {
+	deleted, err := p.PruneOAuth(ctx, now)
+	if err != nil {
+		log.Printf("oauth prune: %v", err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("oauth prune: removed %d expired codes and tokens", deleted)
+	}
+}
+
+// pruneOAuthClientsOnce is the daily OAuth pass: it first deletes the dead
+// grants (no access or refresh token unexpired, so the client can neither call
+// /mcp nor refresh), then the clients unused for 30 days, so a client only a
+// dead grant kept goes in the same pass. Errors are logged and swallowed; a
+// failed grant sweep does not stop the client sweep.
+func pruneOAuthClientsOnce(ctx context.Context, p mcpPruner, now time.Time) {
+	grants, err := p.PruneOAuthGrants(ctx, now, now.Add(-oauthGrantSweepGrace))
+	switch {
+	case err != nil:
+		log.Printf("oauth grant prune: %v", err)
+	case grants > 0:
+		log.Printf("oauth grant prune: removed %d grants without a live token", grants)
+	}
+	deleted, err := p.PruneOAuthClients(ctx, now.Add(-oauthClientUnusedFor))
+	if err != nil {
+		log.Printf("oauth client prune: %v", err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("oauth client prune: removed %d clients unused for 30 days", deleted)
+	}
+}
+
+// pruneMcpCallsOnce deletes MCP tool-call records older than the current
+// mcp_call_retention_days (re-read each pass). Errors are logged and swallowed.
+func pruneMcpCallsOnce(ctx context.Context, p mcpPruner, now time.Time) {
+	values, err := p.SystemSettings(ctx)
+	if err != nil {
+		log.Printf("mcp call prune: read system settings failed: %v", err)
+		return
+	}
+	cutoff := now.Add(-time.Duration(portal.McpCallRetentionDays(values)) * 24 * time.Hour)
+	deleted, err := p.PruneMcpToolCalls(ctx, cutoff)
+	if err != nil {
+		log.Printf("mcp call prune: %v", err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("mcp call prune: removed %d tool-call records older than %s", deleted, cutoff.Format(time.RFC3339))
+	}
+}
+
+// pruneMcpImagesOnce deletes image ids whose lifetime has ended. Errors are
+// logged and swallowed.
+func pruneMcpImagesOnce(ctx context.Context, p mcpPruner, now time.Time) {
+	deleted, err := p.PruneExpiredMcpImages(ctx, now)
+	if err != nil {
+		log.Printf("mcp image prune: %v", err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("mcp image prune: removed %d expired image ids", deleted)
+	}
+}
+
+// mcpKeyRotationInterval is how often the MCP signing key is checked for
+// rotation: daily (the key lives 90 days).
+const mcpKeyRotationInterval = 24 * time.Hour
+
+// mcpKeyRotator is the portal surface of the signing-key rotation loop.
+type mcpKeyRotator interface {
+	RotateMcpSigningKeyIfDue(ctx context.Context, now time.Time) error
+}
+
+// startMcpKeyRotationLoop launches the daily rotation check and returns its
+// cancel. It runs regardless of the module switch, like the MCP sweepers. A
+// package var so a test can observe the wiring.
+var startMcpKeyRotationLoop = func(r mcpKeyRotator) context.CancelFunc {
+	return startCancellable(func(ctx context.Context) {
+		runLoop(ctx, loopOpts{
+			// Immediate: a gateway restarted more often than daily must still check.
+			Immediate: true,
+			Interval:  func() time.Duration { return mcpKeyRotationInterval },
+			Pass:      func(ctx context.Context) { rotateMcpKeyOnce(ctx, r, time.Now().UTC()) },
+		})
+	})
+}
+
+// rotateMcpKeyOnce runs one rotation check; errors are logged and swallowed so
+// the loop keeps running.
+func rotateMcpKeyOnce(ctx context.Context, r mcpKeyRotator, now time.Time) {
+	if err := r.RotateMcpSigningKeyIfDue(ctx, now); err != nil {
+		log.Printf("mcp signing key rotation: %v", err)
+	}
+}

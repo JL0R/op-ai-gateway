@@ -19,6 +19,9 @@ import (
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/logbuffer"
 	"op-ai-gateway/internal/mail"
+	"op-ai-gateway/internal/mcpconf"
+	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/websearch"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
@@ -75,6 +78,9 @@ type userLookup interface {
 }
 
 type ServerDeps struct {
+	// ListenAddrs are the host:port strings the gateway listens on (public and
+	// agent listeners). web_fetch refuses them as destinations.
+	ListenAddrs []string
 	Tokens      auth.BearerStore
 	Usage       usage.Store
 	UsageEvents *usage.Broker
@@ -93,7 +99,11 @@ type ServerDeps struct {
 	CookieSecure        bool
 	SessionMaxAge       time.Duration
 	PublicURL           string
-	StreamIdleTimeout   time.Duration
+	// TrustedProxyHops is the number of trusted reverse proxies in front of the
+	// gateway that append to X-Forwarded-For (OP_AI_GATEWAY_TRUSTED_PROXY_HOPS);
+	// 0 reads as 1, the bundled nginx.
+	TrustedProxyHops  int
+	StreamIdleTimeout time.Duration
 	// VoiceCoLoadTimeout bounds the Voice Chat co-load gate of POST
 	// /api/portal/voice-chat-ticket, which can cold-start three models (config
 	// OP_AI_GATEWAY_VOICE_COLOAD_TIMEOUT). <= 0 defaults in New to
@@ -309,6 +319,14 @@ type ServerDeps struct {
 	// document: portal.Service.SetWorkloadContainerDocumentChangedHook, called
 	// once by cmd/gateway with the Server's PushWorkloadDocument.
 	SetWorkloadDocumentChangedHook func(func(serverID string))
+	// SetMcpChangedHook is the same conduit for MCP list changes:
+	// portal.Service.SetMcpChangedHook, called once by cmd/gateway with the
+	// Server's NotifyMcpChanged.
+	SetMcpChangedHook func(func(portal.McpChange))
+	// SetMcpProviderBlockedAt is the same conduit for the DuckDuckGo block time
+	// the web search provider owns: portal.Service.SetMcpProviderBlockedAt,
+	// called by New with websearch.DuckDuckGoLastBlock.
+	SetMcpProviderBlockedAt func(func() time.Time)
 	// SetBenchmarkReservationHook is the same wiring conduit for the other
 	// direction of the same construction-order gap: it is
 	// portal.Service.SetBenchmarkReservationHook itself, called ONCE by
@@ -473,6 +491,7 @@ type Server struct {
 	CookieSecure        bool
 	SessionMaxAge       time.Duration
 	PublicURL           string
+	trustedProxyHops    int
 	streamIdleTimeout   time.Duration
 	// pushRuntimeConfigTimeout bounds the store read of each push pass
 	// (pushRuntimeConfigPass). A per-instance field, not a package var, so a
@@ -491,11 +510,28 @@ type Server struct {
 	Cipher                   *capture.Cipher
 	captureMaxBytes          int
 	maxImageEditBodyBytes    int64 // multipart read cap of POST /v1/images/edits, defaulted in New; a bare &Server{} leaves it 0, which imageEditBodyLimit reads as the default
-	CaptureEnabled           func() bool
-	CaptureOverride          func() bool
-	Active                   *activeRegistry
-	AppHealth                *AppHealthRegistry
-	AppImageOptions          *AppImageOptionsRegistry
+	// mcp is the MCP gateway core behind /mcp and /mcp/<slug>, nil without a
+	// portal (the routes then answer 404). mcpDirectory is the module switch and
+	// effective-set source handleMCP and its re-check read (the portal; a test
+	// swaps a fake together with mcp). mcpRecheckInterval replaces
+	// mcpRecheckEvery when > 0 (tests).
+	mcp          *mcpgw.Gateway
+	mcpDirectory mcpgw.Directory
+	// mcpMinter mints the per-server JWTs of identity jwt container servers
+	// (built with ServerDeps.PublicURL, the value main also hands the portal's
+	// SetMcpPublicURL).
+	mcpMinter *mcpMinter
+	// mcpSealer seals and opens the encrypted_content of hosted web search
+	// results (the portal, like the MCP image ids; a test swaps a fake).
+	mcpSealer mcpBlobSealer
+	// mcpSearchTest runs the test search of POST /api/portal/mcp-servers/{id}/test.
+	mcpSearchTest      func(context.Context, mcpconf.WebSearchSettings) error
+	mcpRecheckInterval time.Duration
+	CaptureEnabled     func() bool
+	CaptureOverride    func() bool
+	Active             *activeRegistry
+	AppHealth          *AppHealthRegistry
+	AppImageOptions    *AppImageOptionsRegistry
 	// maxAudioTranscriptionBodyBytes is the multipart read cap of POST
 	// /v1/audio/transcriptions and of its /details twin, defaulted in New; a bare
 	// &Server{} leaves it 0, which transcriptionBodyLimit reads as the default.
@@ -1051,6 +1087,16 @@ func (e portalVendorAccountEnumerator) VendorAccountsForRouting(ctx context.Cont
 	return e.api.VendorAccountsForRouting(ctx, p)
 }
 
+// EffectiveTrustedProxyHops is the hop count clientIP reads X-Forwarded-For
+// with for a configured OP_AI_GATEWAY_TRUSTED_PROXY_HOPS of n: a value below 1
+// reads as defaultTrustedProxyHops, the bundled nginx alone.
+func EffectiveTrustedProxyHops(n int) int {
+	if n < 1 {
+		return defaultTrustedProxyHops
+	}
+	return n
+}
+
 func New(deps ServerDeps) *Server {
 	providerClient := deps.Provider
 	if providerClient == nil {
@@ -1309,6 +1355,7 @@ func New(deps ServerDeps) *Server {
 		CookieSecure:                deps.CookieSecure,
 		SessionMaxAge:               deps.SessionMaxAge,
 		PublicURL:                   deps.PublicURL,
+		trustedProxyHops:            deps.TrustedProxyHops,
 		streamIdleTimeout:           deps.StreamIdleTimeout,
 		realtimeMaxSession:          realtimeMaxSession,
 		pushRuntimeConfigTimeout:    defaultPushRuntimeConfigTimeout,
@@ -1469,6 +1516,20 @@ func New(deps ServerDeps) *Server {
 		}, defaultClusterTimings())
 	}
 	s.routes()
+	if deps.Portal != nil {
+		s.mcpDirectory = deps.Portal
+		s.mcpSealer = deps.Portal
+		client := newMCPProviderClient()
+		s.mcpSearchTest = mcpSearchTester(client)
+		if deps.SetMcpProviderBlockedAt != nil {
+			deps.SetMcpProviderBlockedAt(websearch.DuckDuckGoLastBlock)
+		}
+		if deps.Routes != nil {
+			s.mcpMinter = newMcpMinter(deps.Portal, deps.PublicURL, nil)
+			s.mcp = newMCPGateway(deps.Portal, deps.Routes, newMCPBuiltins(deps.Cipher, client, deps.ListenAddrs, s.mcpImageOptions(deps.Routes, deps.Portal)),
+				s.imageEditBodyLimit(), time.Now, s.mcpRemoteOptions(deps.Routes, s.mcpMinter))
+		}
+	}
 	return s
 }
 
@@ -1679,6 +1740,11 @@ func (s *Server) serveWith(w http.ResponseWriter, r *http.Request, mux http.Hand
 		// auth) but applied at dispatch, like the mesh gate above, so a refusal
 		// still gets a span and an access-log line.
 		sourceRefuse = s.agentSourceRefused(r)
+	}
+	// The MCP source marker is the gateway's own: only a request carrying the
+	// internal secret keeps it.
+	if !s.presentsInternalSecret(r) {
+		r.Header.Del(mcpSourceHeaderName)
 	}
 	start := time.Now()
 
@@ -1935,9 +2001,40 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/servers", s.handlePortalServers)
 	s.mux.HandleFunc("/api/portal/storage/enabled", s.handlePortalStorageModuleEnabled)
 	s.mux.HandleFunc("/api/portal/workload/enabled", s.handlePortalWorkloadModuleEnabled)
+	s.mux.HandleFunc("/api/portal/mcp/enabled", s.handlePortalMcpModuleEnabled)
+	s.mux.HandleFunc("/api/portal/mcp-servers", s.handlePortalMcpServers)
+	s.mux.HandleFunc("/api/portal/mcp-servers/", s.handlePortalMcpServerItem)
+	s.mux.HandleFunc("/api/portal/me/mcp-servers", s.handlePortalMyMcpServers)
+	s.mux.HandleFunc(pathPortalMyMcpConnections, s.handlePortalMyMcpConnections)
+	s.mux.HandleFunc(pathPortalMyMcpConnections+"/", s.handlePortalMyMcpConnection)
 	// Public requests reach the container proxy straight from serveWith,
 	// before ServeMux would clean (301) a path with "//", "." or "..".
 	s.mux.HandleFunc(containerPathPrefix, s.handleContainerProxy)
+	// The JWKS the container MCP servers verify their JWTs with: public and
+	// unauthenticated by design (it holds public keys only).
+	s.mux.HandleFunc(pathJWKS, s.handleJWKS)
+	// The OAuth discovery documents and client registration of the MCP
+	// authorization server: public and unauthenticated by design.
+	s.mux.HandleFunc(pathOAuthProtectedResource, s.handleOAuthProtectedResource)
+	s.mux.HandleFunc(pathOAuthProtectedResourceMcp, s.handleOAuthProtectedResource)
+	s.mux.HandleFunc(strings.TrimSuffix(pathOAuthProtectedResourceMcp, "/"), s.handleOAuthProtectedResource)
+	s.mux.HandleFunc(pathOAuthAuthorizationServer, s.handleOAuthAuthorizationServer)
+	s.mux.HandleFunc(pathOAuthRegister, s.handleOAuthRegister)
+	// The authorization, token and revocation endpoints (unauthenticated: the
+	// code, its PKCE verifier or the refresh token authenticate) and the
+	// portal's consent and connected-application routes (session).
+	s.mux.HandleFunc(pathOAuthAuthorize, s.handleOAuthAuthorize)
+	s.mux.HandleFunc(pathOAuthToken, s.handleOAuthToken)
+	s.mux.HandleFunc(pathOAuthRevoke, s.handleOAuthRevoke)
+	s.mux.HandleFunc(pathPortalOAuthRequests, s.handlePortalOAuthRequest)
+	s.mux.HandleFunc(pathPortalMyOAuthGrants, s.handlePortalMyOAuthGrants)
+	s.mux.HandleFunc(pathPortalMyOAuthGrants+"/", s.handlePortalMyOAuthGrants)
+	s.mux.HandleFunc(pathPortalMcpSigningKeys, s.handlePortalMcpSigningKeys)
+	s.mux.HandleFunc(pathPortalMcpSigningKeys+"/rotate", s.handlePortalMcpSigningKeysRotate)
+	// The MCP gateway: bearer-only, on the public mux alone (the agent mux has
+	// no route for it). handleMCP lifts the write deadlines itself.
+	s.mux.HandleFunc("/mcp", s.handleMCP)
+	s.mux.HandleFunc("/mcp/", s.handleMCP)
 	s.mux.HandleFunc("/api/portal/storage-servers", s.handlePortalStorageServers)
 	s.mux.HandleFunc("/api/portal/workload-servers", s.handlePortalWorkloadServers)
 	s.mux.HandleFunc(pathPortalWorkloadContainers, s.handlePortalWorkloadContainers)
@@ -3283,6 +3380,21 @@ func liftInferenceDeadlines(w http.ResponseWriter) {
 
 func readRawJSON(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	return readRawJSONLimit(w, r, maxJSONBodyBytes)
+}
+
+// decodeSecretBearingBody reads a JSON body into out for endpoints whose body
+// may hold a secret (container env, MCP settings); the decode error text is not
+// echoed (it can quote a fragment of the body).
+func decodeSecretBearingBody(w http.ResponseWriter, r *http.Request, out any) bool {
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return false
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "request body is not valid JSON for this endpoint", ""))
+		return false
+	}
+	return true
 }
 
 // readRawJSONUnlimited reads exactly one JSON value with no size cap. Used by the

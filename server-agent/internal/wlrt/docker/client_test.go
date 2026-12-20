@@ -362,7 +362,7 @@ func TestClientLogs(t *testing.T) {
 		}
 		_, _ = w.Write(frame(1, "hello\n"))
 	})
-	rc, err := c.Logs(t.Context(), "a", time.Unix(1700000000, 0))
+	rc, err := c.Logs(t.Context(), "a", time.Unix(1700000000, 0), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestClientLogsOmitsZeroSince(t *testing.T) {
 			t.Errorf("since sent: %v", r.URL.Query())
 		}
 	})
-	rc, err := c.Logs(t.Context(), "a", time.Time{})
+	rc, err := c.Logs(t.Context(), "a", time.Time{}, true)
 	if err != nil {
 		t.Fatal(err)
 	}

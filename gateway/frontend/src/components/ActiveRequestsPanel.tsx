@@ -10,6 +10,7 @@ import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable'
 import { formatMetric } from './shared/format';
 import { formatElapsed } from './shared/elapsed';
 import { isTokenMetered } from './billingUnit';
+import { sessionSourceLabel } from './sessionSource';
 import type { ActivityScope } from './ActivityToolbar';
 
 // A MEASURED rate must never be indistinguishable from a measured zero — that is
@@ -178,7 +179,8 @@ export function ActiveRequestsPanel({
       value: (a) => a.session_id || '',
       filter: 'text',
       defaultHidden: true,
-      render: (a) => (a.session_id ? `${a.session_source || '?'} · ${a.session_id}` : '-'),
+      render: (a) =>
+        a.session_id ? `${sessionSourceLabel(a.session_source, t)} · ${a.session_id}` : '-',
     },
     {
       id: 'agent_id',

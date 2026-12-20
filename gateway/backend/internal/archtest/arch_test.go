@@ -22,7 +22,15 @@
 //     loosened later.
 package archtest
 
-import "testing"
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 // allowedDeps is the checked-in allowlist of op-ai-gateway internal/cmd
 // import edges. Keys are package paths relative to the module root (e.g.
@@ -92,14 +100,21 @@ var allowedDeps = map[string][]string{
 		"internal/certissue",
 		"internal/compat",
 		"internal/gateway/visionassets",
+		"internal/imagewire",
 		"internal/inference",
 		"internal/logbuffer",
 		"internal/mail",
+		"internal/mcpconf",
+		"internal/mcpgw",
+		"internal/mcpgw/images",
+		"internal/mcpgw/websearch",
+		"internal/mcpjwt",
 		"internal/netbird",
 		"internal/ping",
 		"internal/portal",
 		"internal/provider",
 		"internal/routing",
+		"internal/safefetch",
 		"internal/store",
 		"internal/totp",
 		"internal/tracing",
@@ -108,23 +123,58 @@ var allowedDeps = map[string][]string{
 		"internal/vendorauth",
 	},
 	"internal/gateway/visionassets": {},
+	// imagewire is the stateless image-endpoint helpers shared by the chat image
+	// runs and the MCP image tools; a leaf apart from the error envelope type.
+	"internal/imagewire": {
+		"internal/apierror",
+	},
 	"internal/geminiwire": {
 		"internal/inference",
 	},
 	"internal/inference": {},
 	"internal/logbuffer": {},
 	"internal/mail":      {},
-	"internal/netbird":   {},
-	"internal/ping":      {},
-	"internal/pricing":   {},
+	// mcpgw is the MCP gateway core, the only importer of the MCP Go SDK
+	// (TestForbiddenEdges holds the confinement and keeps it below gateway
+	// and portal).
+	"internal/mcpgw": {
+		"internal/auth",
+		"internal/mcpconf",
+		"internal/routing",
+	},
+	// images is the built-in image server; it implements mcpgw.Builtin, runs its
+	// requests through a Relay the gateway provides, and never imports the MCP SDK.
+	"internal/mcpgw/images": {
+		"internal/auth",
+		"internal/imagewire",
+		"internal/mcpconf",
+		"internal/mcpgw",
+		"internal/routing",
+		"internal/safefetch",
+		"internal/storeerr",
+	},
+	// websearch is the built-in web search server; it implements mcpgw.Builtin
+	// and, like every package but mcpgw, never imports the MCP SDK.
+	"internal/mcpgw/websearch": {
+		"internal/mcpconf",
+		"internal/mcpgw",
+		"internal/routing",
+		"internal/safefetch",
+	},
+	"internal/netbird": {},
+	"internal/ping":    {},
+	"internal/pricing": {},
 	"internal/portal": {
 		"internal/auth",
 		"internal/capture",
 		"internal/certissue",
+		"internal/mcpconf",
+		"internal/mcpjwt",
 		"internal/netbird",
 		"internal/pricing",
 		"internal/provider",
 		"internal/routing",
+		"internal/safefetch",
 		"internal/store",
 		"internal/storeerr",
 		"internal/theme",
@@ -137,6 +187,18 @@ var allowedDeps = map[string][]string{
 		"internal/inference",
 		"internal/routing",
 		"internal/tracing",
+	},
+	// mcpconf is the shared vocabulary of MCP server instances (kinds, settings,
+	// domain filter, secret handling); a leaf (stdlib and x/net/idna only).
+	"internal/mcpconf": {},
+	// mcpjwt signs and verifies the ES256 JWTs of container MCP servers and builds
+	// the JWKS; a leaf (stdlib only). portal and gateway import it.
+	"internal/mcpjwt": {},
+	// safefetch is the public-address HTTP client (SSRF defence); a leaf, and
+	// safefetchtest is its test-only loopback seam (no production importer).
+	"internal/safefetch": {},
+	"internal/safefetch/safefetchtest": {
+		"internal/safefetch",
 	},
 	"internal/routing": {
 		"internal/auth",
@@ -236,7 +298,7 @@ func TestAllowlistFrozen(t *testing.T) {
 // allowlist above is edited -- they are the invariants the allowlist is not
 // allowed to erode.
 func TestForbiddenEdges(t *testing.T) {
-	graph := loadInternalGraph(t)
+	graph, fullImports := loadModuleImports(t)
 
 	// forbid fails if any package in from imports any package in to.
 	forbid := func(t *testing.T, from, to []string, reason string) {
@@ -375,6 +437,79 @@ func TestForbiddenEdges(t *testing.T) {
 				t.Errorf("forbidden import internal/benchaudio -> %s: benchaudio may import only the standard library", imp)
 			}
 		}
+	})
+
+	t.Run("the MCP SDK is imported only by internal/mcpgw", func(t *testing.T) {
+		// One package owns the SDK so a major bump or a swap touches one place and
+		// no other package grows a hidden dependency on its types.
+		for pkg, imports := range fullImports {
+			for _, imp := range imports {
+				if strings.HasPrefix(imp, "github.com/modelcontextprotocol/go-sdk") && pkg != "internal/mcpgw" {
+					t.Errorf("forbidden import %s -> %s: only internal/mcpgw may import the MCP SDK", pkg, imp)
+				}
+			}
+		}
+	})
+
+	t.Run("mcpgw does not import gateway or portal", func(t *testing.T) {
+		// internal/gateway mounts the MCP routes and hands mcpgw narrow
+		// interfaces (Directory, CallStore, Builtin); *portal.Service satisfies
+		// Directory without mcpgw naming it. An edge back would make the SDK
+		// package depend on the whole serving path.
+		forbid(t, []string{"internal/mcpgw", "internal/mcpgw/websearch", "internal/mcpgw/images"},
+			[]string{"internal/gateway", "internal/portal"},
+			"internal/mcpgw receives narrow interfaces from gateway and portal; it must not import them")
+	})
+
+	t.Run("safefetchtest has no production importer", func(t *testing.T) {
+		// safefetchtest relaxes the public-address rule to loopback for tests; a
+		// production import would let that relaxation reach a shipped binary.
+		for pkg, edges := range graph {
+			if pkg == "internal/safefetch/safefetchtest" {
+				continue
+			}
+			for _, e := range edges {
+				if e == "internal/safefetch/safefetchtest" {
+					t.Errorf("forbidden import %s -> %s: safefetchtest is test-only", pkg, e)
+				}
+			}
+		}
+	})
+
+	t.Run("nothing outside safefetchtest calls safefetch.RelaxToLoopback", func(t *testing.T) {
+		// RelaxToLoopback is exported so safefetchtest can reach it; a production
+		// reference would relax the public-address rule in a shipped binary.
+		root := filepath.Join("..", "..")
+		for _, top := range []string{"cmd", "internal"} {
+			err := filepath.WalkDir(filepath.Join(root, top), func(path string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+					return err
+				}
+				dir := filepath.ToSlash(filepath.Dir(path))
+				if strings.HasSuffix(dir, "internal/safefetch") || strings.HasSuffix(dir, "internal/safefetch/safefetchtest") {
+					return nil
+				}
+				f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+				if err != nil {
+					return err
+				}
+				ast.Inspect(f, func(n ast.Node) bool {
+					if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "RelaxToLoopback" {
+						t.Errorf("forbidden reference in %s: only safefetchtest may call safefetch.RelaxToLoopback", path)
+					}
+					return true
+				})
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	t.Run("safefetch is a leaf", func(t *testing.T) {
+		allowOnlyAmongInternal(t, "internal/safefetch", nil,
+			"the public-address dialer is a leaf: it imports nothing internal")
 	})
 }
 

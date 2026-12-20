@@ -361,6 +361,47 @@ header on any path, only the status codes, `Retry-After`, `X-Should-Retry`, the 
 `x-codex-promo-message`. `codex_model_switch_prompt` counts only together with `send_usage_limits`. Claude Code needs the
 token format and `send_usage_limits`; Codex needs only the switch. Migration 112 switched `send_usage_limits` on for user tokens that already had the token format.
 
+#### MCP access per token
+
+Every user and service token carries `mcp_access`: `none` (the default, also for every token that existed before the
+column), `all` or `selected`, plus a stored selection of MCP server ids (`mcp_server_ids`). A token reaches no MCP
+server until a management principal opts it in ([ADR-165](../09-architecture-decisions.md#adr-165--per-token-mcp-access-defaults-to-none-the-effective-set-is-evaluated-live)).
+What a token may call is the **effective set**, evaluated live on every call with no cache: `none` is empty, `all` is
+the principal's granted set, `selected` is the granted set intersected with the selection. The granted set is the
+enabled servers linked into a resource group the principal is provisioned into (a user directly or through a group, a
+service only directly); system scope has no bypass. The token DTO returns the three fields `mcp_access`,
+`mcp_server_ids` and `mcp_effective_servers`; the selection is kept even while a server stops being granted, it simply
+stops counting. While the MCP module is off the DTO shows an empty effective set and an inactive hosted web search
+without reading the grant (the stored selection is still read, so a write-back keeps it). Saving a selection validates every id that is not already in the stored selection against the owner's (or the service's) granted set
+(`400 token.mcp_server_not_granted`; an unknown `mcp_access` is `400 token.mcp_access_invalid`), because the store
+does not reject an unknown id. A store error while evaluating fails closed (never an allow). A change to the access or
+the selection notifies the session layer for that token. **Widening is a management action**, like
+`claude_effort_compatibility` (`principalMayManageTokenSetting`): `none` to `selected` or `all`, `selected` to `all`,
+adding a server to the selection, or setting a new `hosted_web_search_server_id` is refused with `403
+portal.principal_forbidden` unless the caller is a portal session (or the loopback) or an admin-scope bearer, on create and
+update of user and service tokens. Otherwise an inference-only bearer handed to a harness with `none` could PATCH
+itself, a sibling or a token it mints to `all` and reach every granted server, per-user ones acting with the user's
+stored credentials included. Narrowing and writing the token back unchanged stay open to every editor. The call records of one token are readable by whoever may see
+the token (`GET /api/portal/tokens/{id}/mcp-calls`, a foreign token is `404`).
+
+The token setting `hosted_web_search_server_id` (user and service tokens, empty = off) names the web search server the
+gateway runs for the token's local-model requests. It is independent of `mcp_access` (a token with `none` may still
+use it) but is bound by the same grant: a **changed** value must be an enabled server in the principal's granted set
+(`400 token.mcp_server_not_granted`) and of kind `builtin_web_search`
+(`400 token.hosted_web_search_kind_invalid`); writing the stored value back unchanged is always accepted, so a plain
+rename never fails on a lapsed setting. The DTO returns the id as stored plus `hosted_web_search_active`, false while
+the server is disabled, deleted, no longer granted or not a web search server. `Service.McpGrantedServer` is the
+single check (`ErrMcpServerNotFound` for unknown, disabled and ungranted alike).
+
+For Claude Code the hosted search results reach the client only as per-result `encrypted_content`, sealed with the chat
+blob key and bound to the principal (user or service key): the gateway returns a result from a replayed history only to
+the principal it was sealed for; another principal's, a tampered or a malformed value is an empty result, never an error
+([MCP Gateway §12](mcp-gateway.md#12-hosted-web-search-claude-code-messages)). The envelope's key version is the client's, so it is not trusted:
+with a cipher configured every value must open with the cipher, and a plain (version 0) envelope is refused, so a client
+cannot forge a result. Only when the portal has no cipher (it then seals with key version 0, the same fallback as chat
+blobs) are plain envelopes accepted; the principal binding then holds against reuse by another principal but a client can
+forge results for itself, which grants it nothing it could not write into its own prompt.
+
 ## 5. Run-as token (`X-OP-Run-As-Token`)
 
 Portal chat runs as the logged-in **session** principal, but the operator may
@@ -506,9 +547,26 @@ flowchart TD
     V -- "loopback + optional<br/>X-OP-Run-As-Token" --> O
     V -- pass --> L
 
+    D -- "/mcp, /mcp/&lt;slug&gt;" --> MA{"MCP module on?"}
+    MA -- no --> X4["404 mcp.not_found<br/>(before authentication)"]
+    MA -- yes --> MB["Bearer ONLY: opmcp_at_ via ResolveOAuthAccessToken,<br/>any other via LookupBearer (no cookie, no x-api-key)"]
+    MB -- no/invalid bearer --> X5["401 + WWW-Authenticate<br/>resource_metadata + scope=mcp<br/>(Bearer realm without a public URL)"]
+    MB -- found --> MC{"gateway:use OR llm:invoke,<br/>and mcp_access not none?"}
+    MC -- no --> X3
+    MC -- yes --> L
+
     D -- "/api/agent/v1/*" --> Q["Agent bearer secret<br/>vs agent_tokens<br/>(separate token universe)"]
     Q -- pass --> L
 ```
+
+`/mcp` and `/mcp/<slug>` ([MCP Gateway](mcp-gateway.md)) are bearer-only like the container URL: the
+module switch answers first (`404`, so an off module reveals nothing), then the bearer: an OAuth
+access token (`opmcp_at_`, [§16](#16-oauth-authorization-server-mcp-only)) through
+`ResolveOAuthAccessToken` for the request's resource, any other through `LookupBearer`. A miss is
+`401` whose `WWW-Authenticate` names the protected-resource metadata (`resource_metadata`) and
+`scope="mcp"` when a public URL is configured, and the plain `Bearer realm` without one. Then the
+scope (`gateway:use` or `llm:invoke`) and `mcp_access`; an open stream re-checks all of it every 60 s. The `X-OP-MCP-Source` marker is honoured only with the internal
+secret and is removed from every other request (and blanked by nginx).
 
 Note that `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/speech`,
 `/v1/audio/transcriptions`, `/v1/audio/transcriptions/live` and `/v1/audio/voices` resolve their principal through `authenticateInternalOrBearer` (`auth_internal_or_bearer.go`)
@@ -1442,6 +1500,13 @@ one-way hashed (`SHA-256` for token/session secrets, bcrypt for passwords),
 never sealed for later retrieval, because the gateway never needs to read
 them back — only to compare a freshly hashed presented value.
 
+**The MCP signing key.** The ES256 private key the gateway signs the per-server JWTs of its
+container MCP servers with is sealed by the same envelope (`mcp_signing_keys.private_key`, capture
+cipher) and rotated every 90 days; the public half is published as a JWKS and the admin list route
+returns no key material ([MCP Gateway §14.4](mcp-gateway.md#144-the-per-server-jwt)). On a disk store
+without the capture key the first key cannot be created (`ErrKeyRequired`), so a `jwt` container is
+not emitted.
+
 ### 13.1 Chat binary payloads: a sealed store, ownership on read, a hardened serving URL
 
 A portal chat's binary payloads (generated and uploaded images, a speech reply's
@@ -1773,18 +1838,68 @@ load, and the error echoes only the HTTP status of a non-2xx response or the tra
 error, never the response body (a 2xx body that is no price list yields the JSON parse
 error, which names at most the offending character) ([External Vendor Accounts §5.6](external-vendor-accounts.md#56-cost-price-table-and-api-equivalent)).
 
-## 16. OIDC readiness
+## 16. OAuth authorization server (MCP only)
 
-The gateway's only implemented authentication method today is local
-email+password (optionally gated by TOTP, [§9](#9-totp-two-factor-authentication)).
-There is no OIDC/SSO integration, interface, or stub anywhere in the current
-codebase — a deployment that needs federated identity must front the gateway
-with its own identity-aware proxy for now. The session and scope model
-(cookie-carried opaque session ID, resolved server-side to an `auth.Token`)
-places no protocol-specific assumption in the request path, which keeps the
-door open for an OIDC login method to be added as an additional way to reach
-`IssueSession` without touching how sessions, CSRF, or scopes work once
-issued.
+The gateway is an OAuth 2.1 authorization server for exactly one purpose: letting an MCP client that
+knows only the `/mcp` URL log a user in through the browser ([MCP Gateway §17](mcp-gateway.md#17-oauth-browser-login-for-mcp-clients)).
+It is not an identity provider and not a general login method.
+
+- **Surface.** Discovery documents (RFC 9728, RFC 8414) and client registration are public and
+  unauthenticated by design; they publish no secrets. With the MCP module off the authorization
+  server answers `404` like `/mcp`, and its consent routes (`/api/portal/oauth/requests/*`) answer
+  `409 mcp.module_disabled`; only revocation, the grant lists (`/api/portal/me/oauth-grants`, a
+  token's `/oauth-grants`) and the portal's Disconnect stay, so a switched-off module exposes no unauthenticated write or fetch. Everything they name is built from the one
+  fixed public base URL (`OP_AI_GATEWAY_PUBLIC_URL`), never from a request header, and they answer
+  `409 mcp.public_url_required` while it is unset.
+- **Clients are public.** No client secret exists. PKCE `S256` is the only method. A client is a
+  client ID metadata document (fetched only through `safefetch`: public addresses, 5 s, 64 KiB, no
+  redirects; at most 30 fetches per client IP per hour, one at a time per URL, and a fetched
+  document costs no row until a consent persists the client; the gateway's own listen addresses are
+  refused as for `web_fetch`) or a dynamic registration (20 per hour per client IP, IPv6 limited per
+  /64, and 200 valid registrations per hour from all addresses together; that ceiling bounds
+  `oauth_clients` at the price of a lockout lever, since a handful of IPv6 /64s can use it up and refuse
+  new dynamic registrations for an hour, but not existing clients, grants or metadata-document clients,
+  and a trip logs the Warn line `oauth: dynamic client registration ceiling reached`). The client IP is the peer address, or, behind the bundled
+  nginx, the `X-Forwarded-For` entry `OP_AI_GATEWAY_TRUSTED_PROXY_HOPS` positions from the right
+  (default 1, one per reverse proxy that appends to the header: 2 behind the Certificates-page edge
+  proxy or any other proxy in front of the bundled nginx, and 2 in the shipped Kubernetes manifests,
+  Ingress then `op-gateway-web`).
+- **Redirect URIs** are https, loopback `http` (127.0.0.1, `[::1]`, `localhost`; the port is ignored
+  when matching, the host literal, path and query are not), or a private-use scheme (`vscode`,
+  `cursor`, or reverse-domain). Everything else matches exactly.
+- **Authorization request.** An unknown client or redirect URI is answered with a static page and
+  never redirected. Every other refusal is a static page too, with a "Return to the application"
+  link carrying `error`, `state` and `iss` (RFC 9207) that the user clicks: anyone can register a
+  client, so before the user has seen the consent page the gateway never navigates to a redirect URI
+  on its own (no open redirector, RFC 9700 4.11.2). Only the consent decision (code or
+  `access_denied`) redirects.
+  A pending request lives 10 minutes in memory (bounded, 120 per client IP per hour), belongs to the
+  first user who opens it, and only a portal session decides it: an API token or a service principal
+  cannot consent. The decision is a state change with the `X-OP-CSRF` header ([§3](#3-portal-sessions-and-csrf)).
+- **Codes and tokens.** A code is single use (consumed atomically) and valid 60 s; access tokens
+  (`opmcp_at_…`, 1 h) and refresh tokens (`opmcp_rt_…`, 30 days sliding, rotated on every use) are
+  256-bit random values. All of them are stored as SHA-256 hashes only and bound to the client, the
+  redirect URI (codes) and the resource. A code presented twice and a spent refresh token presented
+  again (or a refresh that loses the rotation race) revoke every token of the grant and delete it;
+  the code is marked reused, so tokens its first exchange stores afterwards are revoked as well. A
+  refresh stores its new tokens before it spends the old one. Revocation ignores a token presented
+  with another client's `client_id` (RFC 7009).
+- **No new rights.** A connected client inherits live from an API token chosen at consent (the
+  parent token): the parent is read on every exchange, refresh and request, so disabling, expiring
+  or deleting it locks the client at once. The access token is accepted **only on `/mcp*`**: only
+  the `/mcp` handler resolves it, and it is never forwarded upstream or to a container (containers
+  get the per-server JWT, which names the OAuth `client_id`). See [ADR-173](../09-architecture-decisions.md).
+- **Admins** see how many connections a user has, never the connections' tokens.
+
+### Still no OIDC login
+
+The gateway's only authentication method for the portal remains local email and password
+(optionally gated by TOTP, [§9](#9-totp-two-factor-authentication)). There is no OIDC/SSO
+integration; a deployment that needs federated identity must front the gateway with its own
+identity-aware proxy. The session and scope model (cookie-carried opaque session ID, resolved
+server-side to an `auth.Token`) places no protocol-specific assumption in the request path, which
+keeps the door open for an OIDC login method as an additional way to reach `IssueSession`.
+
 
 ---
 

@@ -25,6 +25,7 @@ import {
   metricsOf,
   nextId,
   normalizeDoc,
+  type ChatToolCall,
   type ChatUiMessage,
   type RunMetricsPayload,
 } from './chatDoc';
@@ -97,6 +98,14 @@ type SnapshotPayload = {
   content_parts?: ChatContentPart[];
 };
 type DeltaPayload = { reasoning?: string; content?: string };
+// The tool events of a tool run (the backend's runEvent, chat_runs.go): a call the model made and
+// the outcome of one call, the result's text cut to 2 000 characters for the event. Like `audio`
+// they go to live subscribers only and are no part of any snapshot: after a reload the chat
+// document (checkpointed after every round) is the source of truth.
+type ToolCallPayload = {
+  call?: { id: string; server_slug: string; tool: string; arguments: unknown };
+};
+type ToolResultPayload = { call_id?: string; outcome?: string; content?: string };
 // The `audio` event of a STREAMING speech run (the backend's runAudio): one chunk of the PCM
 // the run is generating, numbered and carrying the sample rate to play it at. It is no part
 // of the transcript or of any snapshot -- the finished clip arrives as the done event's
@@ -119,11 +128,81 @@ function contentOf(payload: SnapshotPayload): ChatContent {
   return payload.content ?? '';
 }
 
+// Whether a message is the in-flight assistant bubble the stream writes into: an assistant turn
+// that has not made tool calls. A round that did (its calls arrived) is closed: its text is the
+// round's own, and the next round's text goes into a new bubble after the tool messages.
+function isOpenAssistant(m: ChatUiMessage | undefined): m is ChatUiMessage {
+  return m?.role === 'assistant' && !m.toolCalls?.length;
+}
+
+// The transcript with a tool call the model made: it closes the round, whose assistant bubble
+// (the round's own text, possibly none) takes the call; the further calls of the same round add
+// to it. A call already there (a replayed event) leaves the transcript as it is.
+function withToolCall(prev: ChatUiMessage[], toolCall: ChatToolCall): ChatUiMessage[] {
+  const last = prev.at(-1);
+  if (last?.role !== 'assistant') {
+    return [
+      ...prev,
+      { id: nextId(), role: 'assistant', content: '', status: 'pending', toolCalls: [toolCall] },
+    ];
+  }
+  if (last.toolCalls?.some((c) => c.id === toolCall.id)) return prev;
+  const copy = prev.slice();
+  copy[copy.length - 1] = { ...last, toolCalls: [...(last.toolCalls ?? []), toolCall] };
+  return copy;
+}
+
+// The transcript with the outcome of one call as a tool message after the round. A result
+// already there (a replayed event) leaves the transcript as it is.
+function withToolResult(prev: ChatUiMessage[], toolMessage: ChatUiMessage): ChatUiMessage[] {
+  const callId = toolMessage.toolCallId;
+  if (prev.some((m) => m.role === 'tool' && m.toolCallId === callId)) return prev;
+  // A continuation run's first snapshot opens an empty bubble before the approved
+  // calls' results arrive: the results belong before it, with their round.
+  const tail = prev.at(-1);
+  if (isOpenAssistant(tail) && tail.content.length === 0 && !tail.reasoning) {
+    return [...prev.slice(0, -1), toolMessage, tail];
+  }
+  return [...prev, toolMessage];
+}
+
+// A run that ended on tool calls waiting for approval: the last round's assistant message (the
+// last one with tool calls) takes the status `awaiting_approval`, which the gateway has stored
+// too, and the canonical refetch then adopts the document with its pending ids. A trailing empty bubble (the stream's pending placeholder) is dropped.
+function withPendingApproval(list: ChatUiMessage[]): ChatUiMessage[] {
+  let next = list;
+  const tail = next.at(-1);
+  if (isOpenAssistant(tail) && tail.content.length === 0 && !tail.reasoning) {
+    next = next.slice(0, -1);
+  }
+  let at = -1;
+  for (let i = next.length - 1; i >= 0; i--) {
+    if (next[i].role === 'assistant' && next[i].toolCalls?.length) {
+      at = i;
+      break;
+    }
+  }
+  if (at < 0) return next;
+  // Which calls wait is the gateway's to say (a call that needs no approval ran, and its result
+  // event may have been missed), so the ids come with the canonical refetch that follows.
+  const copy = next.slice();
+  copy[at] = { ...next[at], status: 'awaiting_approval' };
+  return copy;
+}
+
 // Invoked whenever a chat's run reaches a terminal state (completed / error /
 // canceled / interrupted). The provider wires persistence's dirty-clearing
 // through this — it REPLACES the direct dirtyRef write formerly inline in
 // finishRun, so the run engine never reaches into persistence's bookkeeping.
 export type RunTerminalHandler = (chatId: string) => void;
+
+// Invoked when a chat's run ends `awaiting_approval`: it stopped at tool calls that need the user's
+// answer. The provider wires the page's notification and the chat list's badge through it.
+export type AwaitingApprovalHandler = (chatId: string) => void;
+
+// Invoked with the settings of the stored document each time the canonical transcript is adopted,
+// so state the gateway owns (the chat's always-allow) follows it.
+export type AdoptedSettingsHandler = (chatId: string, settings: unknown) => void;
 
 // Invoked around the post-terminal canonical refetch (adoptCanonicalTranscript)
 // with whether this chat's local transcript is KNOWN to match the server's
@@ -205,6 +284,10 @@ export type ChatRunsApi = {
   // Register the terminal callback (the provider registers exactly one, at
   // render time, wiring persistence's dirty-clearing).
   onTerminal: (cb: RunTerminalHandler) => void;
+  // Register the awaiting-approval callback (exactly one, same shape as onTerminal).
+  onAwaitingApproval: (cb: AwaitingApprovalHandler) => void;
+  // Register the adopted-settings callback (exactly one).
+  onAdoptedSettings: (cb: AdoptedSettingsHandler) => void;
   // Register the transcript-staleness callback (exactly one, same shape as
   // onTerminal above), wiring persistence's save suppression to the
   // post-terminal canonical refetch. See TranscriptStaleHandler.
@@ -240,6 +323,8 @@ export function useChatRuns(
   const [audioLiveChatIds, setAudioLiveChatIds] = useState<Set<string>>(new Set());
   const [audioMutedChatIds, setAudioMutedChatIds] = useState<Set<string>>(new Set());
   const onTerminalRef = useRef<RunTerminalHandler | null>(null);
+  const onAwaitingApprovalRef = useRef<AwaitingApprovalHandler | null>(null);
+  const onAdoptedSettingsRef = useRef<AdoptedSettingsHandler | null>(null);
   const onTranscriptStaleRef = useRef<TranscriptStaleHandler | null>(null);
 
   // Add/remove a chat from the running set (source of truth is runsRef; this
@@ -330,12 +415,11 @@ export function useChatRuns(
   );
 
   // Ensure the chat's trailing message is the in-flight assistant bubble; append
-  // an empty one when the last message is the user turn.
+  // an empty one when the last message is the user turn, a tool message, or a closed round.
   const ensureAssistant = useCallback(
     (chatId: string) => {
       updateChatMessages(chatId, (prev) => {
-        const last = prev.at(-1);
-        if (last?.role === 'assistant') return prev;
+        if (isOpenAssistant(prev.at(-1))) return prev;
         return [...prev, { id: nextId(), role: 'assistant', content: '', status: 'pending' }];
       });
     },
@@ -343,13 +427,13 @@ export function useChatRuns(
   );
 
   // Apply an updater to the chat's trailing assistant message (no-op if the
-  // trailing message is not an assistant).
+  // trailing message is not an open assistant bubble).
   const writeAssistant = useCallback(
     (chatId: string, updater: (m: ChatUiMessage) => ChatUiMessage) => {
       updateChatMessages(chatId, (prev) => {
         if (prev.length === 0) return prev;
         const last = prev.at(-1)!;
-        if (last.role !== 'assistant') return prev;
+        if (!isOpenAssistant(last)) return prev;
         const copy = prev.slice();
         copy[copy.length - 1] = updater(last);
         return copy;
@@ -387,6 +471,7 @@ export function useChatRuns(
       const msgStatus = messageStatusForRun(status);
       updateChatMessages(chatId, (prev) => {
         if (prev.length === 0) return prev;
+        if (status === 'awaiting_approval') return withPendingApproval(prev);
         const last = prev.at(-1)!;
         if (last.role !== 'assistant') return prev;
         // "Empty" means the run wrote nothing into this bubble. Length is the
@@ -395,13 +480,16 @@ export function useChatRuns(
         // not: it called every structured content empty, so an image turn's
         // bubble was deleted the moment it arrived. pruneEmptyAssistantTail
         // (chatDoc.ts) already tests length, and this now agrees with it.
-        const empty = last.content.length === 0 && !last.reasoning;
+        const empty = last.content.length === 0 && !last.reasoning && !last.toolCalls?.length;
         if (empty) return prev.slice(0, -1);
         const copy = prev.slice();
         copy[copy.length - 1] = { ...last, status: msgStatus };
         return copy;
       });
       markRunning(chatId, false);
+      // The run stopped at tool calls that need the user's answer: tell the provider (the page's
+      // notification and the chat list's badge).
+      if (status === 'awaiting_approval') onAwaitingApprovalRef.current?.(chatId);
       // Replaces the formerly-inline `dirtyRef.current = false` write: the
       // provider wires persistence's dirty-clearing through this callback so
       // the canonical adopt (below) can re-dirty via the `messages` state
@@ -461,7 +549,9 @@ export function useChatRuns(
         return;
       }
       if (!owns()) return;
-      const canonical = normalizeDoc(full.content).messages;
+      const adopted = normalizeDoc(full.content);
+      const canonical = adopted.messages;
+      onAdoptedSettingsRef.current?.(chatId, adopted.settings);
       if (canonical.length > 0) {
         chatBuffersRef.current.set(chatId, canonical);
         if (chatId === activeChatIdRef.current) {
@@ -572,13 +662,17 @@ export function useChatRuns(
 
         es.addEventListener('snapshot', (e) => {
           const snap = JSON.parse((e as MessageEvent).data) as SnapshotPayload;
-          ensureAssistant(chatId);
-          writeAssistant(chatId, (m) => ({
-            ...m,
-            reasoning: snap.reasoning ?? '',
-            content: contentOf(snap),
-            ...metricsOf(snap.metrics),
-          }));
+          // A run that ended on tool calls has no text of its own to write: its rounds are in the
+          // transcript already and the empty buffer must not open a bubble after them.
+          if (snap.status !== 'awaiting_approval') {
+            ensureAssistant(chatId);
+            writeAssistant(chatId, (m) => ({
+              ...m,
+              reasoning: snap.reasoning ?? '',
+              content: contentOf(snap),
+              ...metricsOf(snap.metrics),
+            }));
+          }
           // Re-anchor from this snapshot's OWN kind/elapsed_ms before any
           // terminal handling below (finishRun copies the run's CURRENT
           // state verbatim, so it must already be the frozen, final one by
@@ -613,6 +707,35 @@ export function useChatRuns(
             content: (typeof m.content === 'string' ? m.content : '') + (d.content ?? ''),
           }));
         });
+        // A tool call the model made: it closes the round, whose assistant bubble (the round's
+        // own text, possibly none) takes the call; the further calls of the same round add to it.
+        es.addEventListener('tool_call', (e) => {
+          const { call } = JSON.parse((e as MessageEvent).data) as ToolCallPayload;
+          if (!call) return;
+          const toolCall = {
+            id: call.id,
+            serverSlug: call.server_slug,
+            tool: call.tool,
+            arguments: call.arguments,
+          };
+          updateChatMessages(chatId, (prev) => withToolCall(prev, toolCall));
+        });
+        // The outcome of one call, as a tool message after the round. The result's text is cut
+        // for the event; images and the full stored text arrive with the canonical refetch.
+        es.addEventListener('tool_result', (e) => {
+          const r = JSON.parse((e as MessageEvent).data) as ToolResultPayload;
+          const callId = r.call_id;
+          if (!callId) return;
+          updateChatMessages(chatId, (prev) =>
+            withToolResult(prev, {
+              id: nextId(),
+              role: 'tool',
+              content: r.content ?? '',
+              toolCallId: callId,
+              outcome: r.outcome,
+            }),
+          );
+        });
         // A streaming speech run's audio, one chunk per event. Played as it arrives and
         // never written into the transcript: whether the run is playing live is the
         // playback's answer (it plays only an unbroken stream, from its first chunk), and
@@ -624,13 +747,15 @@ export function useChatRuns(
         });
         es.addEventListener('done', (e) => {
           const term = JSON.parse((e as MessageEvent).data) as SnapshotPayload;
-          ensureAssistant(chatId);
-          writeAssistant(chatId, (m) => ({
-            ...m,
-            reasoning: term.reasoning ?? '',
-            content: contentOf(term),
-            ...metricsOf(term.metrics),
-          }));
+          if (term.status !== 'awaiting_approval') {
+            ensureAssistant(chatId);
+            writeAssistant(chatId, (m) => ({
+              ...m,
+              reasoning: term.reasoning ?? '',
+              content: contentOf(term),
+              ...metricsOf(term.metrics),
+            }));
+          }
           // Re-anchor from the terminal event's own kind/elapsed_ms BEFORE
           // finishRun: from here on the age must read as the run's real,
           // frozen duration -- not the running age from the last snapshot.
@@ -699,6 +824,7 @@ export function useChatRuns(
       setMessages,
       ensureAssistant,
       writeAssistant,
+      updateChatMessages,
       finishRun,
       adoptCanonicalTranscript,
       registerRunning,
@@ -780,6 +906,14 @@ export function useChatRuns(
     onTerminalRef.current = cb;
   }, []);
 
+  const onAdoptedSettings = useCallback((cb: AdoptedSettingsHandler) => {
+    onAdoptedSettingsRef.current = cb;
+  }, []);
+
+  const onAwaitingApproval = useCallback((cb: AwaitingApprovalHandler) => {
+    onAwaitingApprovalRef.current = cb;
+  }, []);
+
   const onTranscriptStale = useCallback((cb: TranscriptStaleHandler) => {
     onTranscriptStaleRef.current = cb;
   }, []);
@@ -802,6 +936,8 @@ export function useChatRuns(
     closeAll,
     refreshTranscript,
     onTerminal,
+    onAwaitingApproval,
+    onAdoptedSettings,
     onTranscriptStale,
   };
 }

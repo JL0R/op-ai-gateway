@@ -92,6 +92,7 @@ data:
         # extinguish itself against the attacker. Bounded by the fail-safe (worst case is
         # a denial of ARMING, never a bypass), but free to close at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
+        proxy_set_header X-OP-MCP-Source "";
         # The last hop's real scheme. SET from $scheme, never blanked: this is the
         # gateway's only trustworthy statement about whether the request reached
         # nginx over TLS, so a client-supplied value must be OVERWRITTEN (which
@@ -128,7 +129,7 @@ data:
         ssl_session_cache shared:SSL:10m;
 
         # Identical proxy defaults to the :80 block. Every proxy_set_header block must
-        # carry ALL six X-OP-* directives, because setting any header discards the
+        # carry ALL seven X-OP-* directives, because setting any header discards the
         # inherited set -- see the comments on the :80 block for what each is for.
         proxy_http_version 1.1;
         proxy_set_header Connection "";
@@ -147,6 +148,7 @@ data:
         # extinguish itself against the attacker. Bounded by the fail-safe (worst case is
         # a denial of ARMING, never a bypass), but free to close at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
+        proxy_set_header X-OP-MCP-Source "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -165,6 +167,19 @@ data:
         try_files $uri $uri/ /portal/index.html;
     }
 
+    # The OAuth consent page (MCP OAuth login, mcp-gateway.md §17.4): the user approves here which of
+    # their tokens a client inherits from, so a page that frames it could trick a click
+    # (clickjacking). It refuses every frame, by CSP and by the older header for browsers
+    # that predate it. An exact-match location, and try_files names the file itself rather
+    # than falling back to a URI: a URI fallback is an internal redirect that lands in
+    # `location /portal/` and loses these headers. add_header here replaces any inherited
+    # add_header, so both are set in this block.
+    location = /portal/oauth/consent {
+        add_header Content-Security-Policy "frame-ancestors 'none'" always;
+        add_header X-Frame-Options "DENY" always;
+        try_files /portal/index.html =404;
+    }
+
     location ~* ^/portal/assets/ {
         expires 1y;
         add_header Cache-Control "public, immutable";
@@ -174,7 +189,7 @@ data:
     # WebSocket agent-telemetry stream: needs the Upgrade/Connection headers, which
     # the server-level `proxy_set_header Connection "";` would otherwise clear.
     # Setting ANY proxy_set_header here discards the whole inherited set, so all of
-    # them are re-declared -- including the six X-OP-* directives (the five
+    # them are re-declared -- including the seven X-OP-* directives (the six
     # blankings plus X-OP-Edge-Scheme). See the server blocks for what each one is for.
     location = /api/agent/v1/stream {
         proxy_pass http://op-gateway-backend:8080;
@@ -196,6 +211,7 @@ data:
         # extinguish itself against the attacker. Bounded by the fail-safe (worst case is
         # a denial of ARMING, never a bypass), but free to close at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
+        proxy_set_header X-OP-MCP-Source "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -204,7 +220,7 @@ data:
     # WebSocket live-transcription stream (the portal composer's microphone -> gateway).
     # The same Upgrade shape as the agent stream above, so the same rule applies: ANY
     # proxy_set_header here discards the inherited set, so all of it is re-declared,
-    # including the six X-OP-* directives.
+    # including the seven X-OP-* directives.
     #
     # Host is $http_host here, NOT $host (the one deliberate difference from the agent
     # stream): the gateway guards a browser upgrade -- which cannot carry the CSRF
@@ -232,6 +248,7 @@ data:
         proxy_set_header X-OP-Server-Override-Force "";
         # See the agent stream above for why the self-probe marker is blanked at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
+        proxy_set_header X-OP-MCP-Source "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -240,7 +257,7 @@ data:
     # WebSocket Voice Chat (the portal's hands-free spoken conversation, issue #312). It is
     # the live-transcription stream above again, directive for directive: the same Upgrade
     # shape (ANY proxy_set_header here discards the inherited set, so all of it is
-    # re-declared, including the six X-OP-* directives), the same `Host $http_host` (the
+    # re-declared, including the seven X-OP-* directives), the same `Host $http_host` (the
     # gateway's same-origin check compares the Origin's host AND PORT with the Host it sees;
     # see the live-transcription block for the whole story) and the same 3600 s idle limit
     # (the gateway's own idle watchdog is the intended fuse, nginx must never be the shorter).
@@ -273,6 +290,7 @@ data:
         proxy_set_header X-OP-Server-Override-Force "";
         # See the agent stream above for why the self-probe marker is blanked at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
+        proxy_set_header X-OP-MCP-Source "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -283,7 +301,7 @@ data:
     # `realtime` + `openai-insecure-api-key.<key>` subprotocols, so no same-origin check
     # applies; Host is still forwarded as sent ($http_host), like the other WebSocket
     # locations. Same Upgrade shape as the voice-chat stream above: ANY proxy_set_header here
-    # discards the inherited set, so all of it is re-declared, including the six X-OP-*
+    # discards the inherited set, so all of it is re-declared, including the seven X-OP-*
     # directives. A WebSocket is not a request body, so no client_max_body_size applies.
     #
     # Timeouts: a realtime session is long-lived and silent for stretches (the model thinks,
@@ -304,6 +322,7 @@ data:
         proxy_set_header X-OP-Server-Override-Force "";
         # See the agent stream above for why the self-probe marker is blanked at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
+        proxy_set_header X-OP-MCP-Source "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -325,6 +344,7 @@ data:
         proxy_set_header X-OP-Server-Override-Force "";
         # See the agent stream above for why the self-probe marker is blanked at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
+        proxy_set_header X-OP-MCP-Source "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -386,6 +406,13 @@ data:
     location /openai/    { client_max_body_size 0; proxy_pass http://op-gateway-backend:8080; }
     location /anthropic/ { client_max_body_size 0; proxy_pass http://op-gateway-backend:8080; }
     location /healthz    { proxy_pass http://op-gateway-backend:8080; }
+    # The gateway's JWKS (public keys container MCP servers verify its JWTs with);
+    # public and unauthenticated, the server-level header set is inherited.
+    location = /.well-known/jwks.json { proxy_pass http://op-gateway-backend:8080; }
+    # The MCP OAuth authorization server: discovery documents and /oauth/ endpoints.
+    # Public; the prefix cannot shadow the exact JWKS location or the ACME challenge.
+    location /.well-known/oauth- { proxy_pass http://op-gateway-backend:8080; }
+    location /oauth/ { proxy_pass http://op-gateway-backend:8080; }
     # Workload containers: /containers/<slug>/... is the gateway's proxy to a container's
     # HTTP port (a web UI, an API, its WebSockets and event streams). It is a WebSocket
     # location AND an upload location at once, so on top of the realtime block's upgrade
@@ -410,6 +437,63 @@ data:
         proxy_set_header X-OP-Server-Override-Force "";
         # See the agent stream above for why the self-probe marker is blanked at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
+        proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Edge-Scheme $scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        client_body_timeout 86400s;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+
+    # The MCP gateway: /mcp (every effective server) and /mcp/<slug> (one server) are
+    # the gateway's Streamable HTTP endpoint for AI clients. Responses are SSE and
+    # subscriptions/listen streams that stay open for hours, and a tools/call body can
+    # carry an image, so like the /containers/ proxy above:
+    #   * proxy_buffering off and proxy_request_buffering off -- events and uploads
+    #     stream through instead of being spooled by nginx;
+    #   * no body cap -- the gateway applies its own request limit;
+    #   * day-long idle limits -- the gateway's idle timeout and its 60 s token and
+    #     grant re-check are the intended limits;
+    #   * proxy_http_version 1.1 and an empty Connection header (keep-alive, no
+    #     upgrade: MCP over HTTP has no WebSocket).
+    # The block sets its own proxy_set_header, so the whole X-OP-* set is repeated, with
+    # X-OP-MCP-Source (the in-process caller's marker) blanked like the others.
+    location = /mcp {
+        proxy_pass http://op-gateway-backend:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $op_fwd_proto;
+        proxy_set_header X-OP-Internal-Auth "";
+        proxy_set_header X-OP-Internal-User "";
+        proxy_set_header X-OP-Server-Override "";
+        proxy_set_header X-OP-Server-Override-Force "";
+        proxy_set_header X-OP-Edge-Self-Probe "";
+        proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Edge-Scheme $scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        client_body_timeout 86400s;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+    location /mcp/ {
+        proxy_pass http://op-gateway-backend:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $op_fwd_proto;
+        proxy_set_header X-OP-Internal-Auth "";
+        proxy_set_header X-OP-Internal-User "";
+        proxy_set_header X-OP-Server-Override "";
+        proxy_set_header X-OP-Server-Override-Force "";
+        proxy_set_header X-OP-Edge-Self-Probe "";
+        proxy_set_header X-OP-MCP-Source "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_request_buffering off;

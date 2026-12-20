@@ -70,7 +70,10 @@ func extractClientSession(h http.Header, raw []byte, endpoint sessionEndpoint) s
 	if explicit != "" {
 		info.ClientSession = capSession(explicit)
 		info.Source = "header"
-		if h.Get(internalAuthHeaderName) != "" {
+		switch {
+		case mcpSessionSource(h):
+			info.Source = "mcp"
+		case h.Get(internalAuthHeaderName) != "":
 			info.Source = "chat"
 		}
 		return info

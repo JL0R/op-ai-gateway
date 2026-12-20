@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"testing"
 )
 
@@ -209,7 +210,7 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 			seeded: []string{
 				"admin_state", "args", "cpu_millis", "created_at", "created_by", "env", "health_path", "id",
 				"idle_timeout_seconds", "image", "memory_mb", "mode", "name", "port", "registry_auth",
-				"server_id", "slug", "startup_timeout_seconds", "updated_at",
+				"server_id", "slug", "startup_timeout_seconds", "updated_at", "workload_type",
 			},
 		},
 		"workload_container_secrets": {
@@ -228,6 +229,74 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, s *SQLStore) {
 		for table, cov := range tables {
 			assertColumnCoverage(context.Background(), t, s, table, cov)
+		}
+	})
+}
+
+// TestMcpSchemaColumnsAllCovered is the #84 guard applied to the MCP gateway
+// tables (migration 147) and api_tokens.mcp_access. mcp_servers, the two link
+// tables, mcp_tool_calls and mcp_images round-trip every column through
+// TestMcpServerStoreConformance (distinct non-zero values, DeepEqual on the
+// read-back); token_mcp_servers and api_tokens.mcp_access through
+// TestSQLTokenMcpAccessAndServers. container_id and mcp_user_credentials
+// (migration 149) round-trip through TestMcpContainerServerStoreConformance;
+// mcp_signing_keys (migration 150) through TestMcpSigningKeyStoreConformance;
+// chats.pending_approval (migration 151) through TestMigration151;
+// oauth_clients, oauth_grants, oauth_codes and oauth_tokens (migration 152)
+// through TestOAuthStoreConformance.
+func TestMcpSchemaColumnsAllCovered(t *testing.T) {
+	tables := map[string]columnCoverage{
+		"mcp_servers": {
+			seeded: []string{"container_id", "created_at", "description", "enabled", "id", "kind", "name", "settings", "slug", "updated_at"},
+		},
+		"mcp_user_credentials": {
+			seeded: []string{"credential_values", "server_id", "updated_at", "user_id", "version"},
+		},
+		"mcp_signing_keys": {
+			seeded: []string{"activate_at", "created_at", "kid", "private_key", "public_jwk", "rotated_at"},
+		},
+		"oauth_clients": {
+			seeded: []string{"client_id", "client_name", "created_at", "fetched_at", "id", "kind", "last_used_at", "redirect_uris"},
+		},
+		"oauth_grants": {
+			seeded: []string{"client_id", "client_name", "created_at", "id", "last_used_at", "parent_token_id", "resource", "user_id"},
+		},
+		"oauth_codes": {
+			seeded: []string{"client_id", "client_name", "code_challenge", "code_hash", "expires_at", "parent_token_id", "redirect_uri", "resource", "used", "user_id"},
+		},
+		"oauth_tokens": {
+			seeded: []string{"client_id", "expires_at", "family_id", "grant_id", "kind", "resource", "revoked", "rotated_at", "token_hash"},
+		},
+		"resource_group_mcp_servers": {
+			seeded: []string{"created_at", "mcp_server_id", "resource_group_id"},
+		},
+		"token_mcp_servers": {
+			seeded: []string{"mcp_server_id", "token_id"},
+		},
+		"mcp_tool_calls": {
+			seeded: []string{
+				"at", "client_name", "client_version", "duration_ms", "endpoint", "error_code", "id", "oauth_client_id",
+				"outcome", "project_id", "server_id", "server_slug", "service_id", "token_id", "tool", "user_id",
+			},
+		},
+		"mcp_images": {
+			seeded: []string{"blob", "created_at", "expires_at", "id", "key_version", "mime_type", "principal", "server_id", "token_id"},
+		},
+	}
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		for table, cov := range tables {
+			assertColumnCoverage(context.Background(), t, s, table, cov)
+		}
+		// api_tokens is shared with other features; only the new column is pinned here.
+		if !slices.Contains(tableColumns(context.Background(), t, s, "api_tokens"), "mcp_access") {
+			t.Error("api_tokens.mcp_access missing")
+		}
+		if !slices.Contains(tableColumns(context.Background(), t, s, "api_tokens"), "hosted_web_search_server_id") {
+			t.Error("api_tokens.hosted_web_search_server_id missing (round-tripped by TestMigration148TokenHostedWebSearch)")
+		}
+		// chats is shared with the chat feature; only the tool-approval flag is pinned here.
+		if !slices.Contains(tableColumns(context.Background(), t, s, "chats"), "pending_approval") {
+			t.Error("chats.pending_approval missing (round-tripped by TestMigration151)")
 		}
 	})
 }

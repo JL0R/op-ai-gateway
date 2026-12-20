@@ -57,8 +57,17 @@ type Config struct {
 	// definitions (theme.Load reads one subdirectory per theme id). Empty or
 	// missing is not an error -- external themes are optional. Default
 	// "/themes", matching the bundled-deployment convention of AgentBinaryDir.
-	ThemesDir              string
-	PublicURL              string
+	ThemesDir string
+	PublicURL string
+	// TrustedProxyHops is how many trusted reverse proxies in front of the
+	// gateway append to X-Forwarded-For (default 1: the bundled nginx).
+	TrustedProxyHops int
+	// OAuthAccessTTL and OAuthRefreshTTL are the MCP OAuth token lifetimes
+	// (OP_AI_GATEWAY_OAUTH_ACCESS_TTL, default 1h, 30s..24h;
+	// OP_AI_GATEWAY_OAUTH_REFRESH_TTL, default 720h, 1h..2160h). A value
+	// outside its bounds or unparsable fails Load.
+	OAuthAccessTTL         time.Duration
+	OAuthRefreshTTL        time.Duration
 	DefaultLanguage        string
 	DBDriver               string
 	SQLitePath             string
@@ -249,8 +258,19 @@ func Load() (Config, error) {
 		return fileMap[key]
 	}}
 
+	oauthAccessTTL, err := l.boundedDuration("OP_AI_GATEWAY_OAUTH_ACCESS_TTL", time.Hour, 30*time.Second, 24*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	oauthRefreshTTL, err := l.boundedDuration("OP_AI_GATEWAY_OAUTH_REFRESH_TTL", 720*time.Hour, time.Hour, 2160*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
-		Addr: l.str("OP_AI_GATEWAY_ADDR", "127.0.0.1:8080"),
+		OAuthAccessTTL:  oauthAccessTTL,
+		OAuthRefreshTTL: oauthRefreshTTL,
+		Addr:            l.str("OP_AI_GATEWAY_ADDR", "127.0.0.1:8080"),
 		// Explicit host:port bind for the NetBird-only agent listener. Empty (the
 		// default) means: no dedicated agent listener from an explicit address —
 		// the agent route stays on the main listener (today's behavior). When set,
@@ -278,6 +298,7 @@ func Load() (Config, error) {
 		// See the ThemesDir field doc. Default "/themes".
 		ThemesDir:              l.str("OP_AI_GATEWAY_THEMES_DIR", "/themes"),
 		PublicURL:              l.str("OP_AI_GATEWAY_PUBLIC_URL", "http://localhost:8080"),
+		TrustedProxyHops:       l.integer("OP_AI_GATEWAY_TRUSTED_PROXY_HOPS", 1),
 		DefaultLanguage:        l.str("OP_AI_GATEWAY_DEFAULT_LANGUAGE", "de"),
 		DBDriver:               l.str("OP_AI_GATEWAY_DB_DRIVER", "memory"),
 		SQLitePath:             l.str("OP_AI_GATEWAY_SQLITE_PATH", "./data/op-ai-gateway.db"),
@@ -596,6 +617,22 @@ func (l loader) duration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return parsed
+}
+
+// boundedDuration parses a Go duration that must lie within [lo, hi]; empty is
+// fallback. Unlike duration it refuses a bad value (an error naming key) instead
+// of falling back, because a token lifetime silently reset to its default is a
+// security setting the operator did not get.
+func (l loader) boundedDuration(key string, fallback, lo, hi time.Duration) (time.Duration, error) {
+	value := strings.TrimSpace(l.getenv(key))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed < lo || parsed > hi {
+		return 0, fmt.Errorf("%s=%q: want a Go duration between %s and %s", key, value, lo, hi)
+	}
+	return parsed, nil
 }
 
 // durationAllowZero is like duration but keeps an explicit 0 as a valid value instead of

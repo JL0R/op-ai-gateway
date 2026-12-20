@@ -4862,6 +4862,16 @@ func (f failingTokens) RotateUserTokenSecret(ctx context.Context, id, secretHash
 	return f.err
 }
 
+func (f failingTokens) TokenMcpServers(context.Context, string) ([]string, error) {
+	return nil, f.err
+}
+
+func (f failingTokens) ReplaceTokenMcpServers(context.Context, string, []string) error {
+	return f.err
+}
+
+func (f failingTokens) RemoveMcpServerFromTokens(context.Context, string) error { return f.err }
+
 func (f failingTokens) SetTokenLastUsedModel(ctx context.Context, tokenID, model string) error {
 	return f.err
 }
@@ -5292,5 +5302,15 @@ func TestPerfPointFromSampleCarriesTemp(t *testing.T) {
 	}
 	if !bytes.Contains(raw2, []byte(`"cpu_temp_c":58.5`)) {
 		t.Fatalf("cpu_temp_c should marshal to 58.5; got %s", raw2)
+	}
+}
+
+// TestEffectiveTrustedProxyHops pins the hop count clientIP reads
+// X-Forwarded-For with: below 1 reads as the bundled nginx alone.
+func TestEffectiveTrustedProxyHops(t *testing.T) {
+	for in, want := range map[int]int{-1: 1, 0: 1, 1: 1, 2: 2, 5: 5} {
+		if got := EffectiveTrustedProxyHops(in); got != want {
+			t.Errorf("EffectiveTrustedProxyHops(%d) = %d, want %d", in, got, want)
+		}
 	}
 }

@@ -148,6 +148,9 @@ type ResourceGroupDTO struct {
 	// ContainerIDs is the ids of the workload containers linked into the group,
 	// always non-nil; empty while the workload module is off.
 	ContainerIDs []string `json:"container_ids"`
+	// McpServerIDs is the ids of the MCP servers linked into the group, always
+	// non-nil; empty while the MCP module is off.
+	McpServerIDs []string `json:"mcp_server_ids"`
 }
 
 // ResourceGroupVendorAccountRefDTO is a minimal, credential-free vendor-account
@@ -248,6 +251,10 @@ func (s *Service) resourceGroupDTO(ctx context.Context, rg routing.ResourceGroup
 	if err != nil {
 		return ResourceGroupDTO{}, err
 	}
+	mcpServerIDs, err := s.resourceGroupMcpServerIDs(ctx, rg.ID)
+	if err != nil {
+		return ResourceGroupDTO{}, err
+	}
 	return ResourceGroupDTO{
 		ID:             rg.ID,
 		Name:           rg.Name,
@@ -257,6 +264,7 @@ func (s *Service) resourceGroupDTO(ctx context.Context, rg routing.ResourceGroup
 		Servers:        servers,
 		VendorAccounts: vendorAccounts,
 		ContainerIDs:   containerIDs,
+		McpServerIDs:   mcpServerIDs,
 	}, nil
 }
 

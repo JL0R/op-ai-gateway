@@ -60,7 +60,7 @@ The project bundles third-party code under two allowed categories; anything outs
 
 | Category | Allowed | Rationale |
 |---|---|---|
-| Permissive | MIT, BSD (2/3-Clause), Apache-2.0 | Compatible with (sub-license-able into) AGPL-3.0 in either direction |
+| Permissive | MIT, BSD (2/3-Clause), Apache-2.0 | Compatible with (sub-license-able into) AGPL-3.0 in either direction. Example: `github.com/modelcontextprotocol/go-sdk` (the MCP Go SDK, confined to `internal/mcpgw`) is in a MIT-to-Apache-2.0 relicensing transition: contributions made under MIT stay MIT, new ones are Apache-2.0, and both are permissive |
 | Copyleft | AGPL-3.0, GPL-3.0-or-later, LGPL (any version), MPL-2.0 | One-way or mutually compatible with AGPL-3.0; bundling them keeps the combined work AGPL-3.0-only |
 | **Forbidden** | GPL-2.0-**only** (no "or later" grant), SSPL, BSL / other source-available licenses, proprietary/unlicensed code | GPL-2.0-only has no compatible relicensing path into AGPL-3.0; SSPL and BSL are not OSI-approved open-source licenses and carry redistribution restrictions incompatible with shipping this project freely |
 

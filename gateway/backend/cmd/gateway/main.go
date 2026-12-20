@@ -67,6 +67,7 @@ func main() {
 
 	fmt.Printf("OP AI Gateway listening on %s\n", cfg.Addr)
 	log.Printf("background chat runs call back over loopback base %s", loopbackSelfBase())
+	logTrustedProxyHops(slog.Default(), cfg.TrustedProxyHops)
 
 	// The server shutdown context: agent WebSocket handlers derive each open
 	// connection's lifetime from it (via gateway.Server.baseCtx). Cancelling it on
@@ -439,6 +440,11 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetWorkloadDocumentChangedHook != nil {
 		deps.SetWorkloadDocumentChangedHook(srv.PushWorkloadDocument)
 	}
+	// MCP list changes reach the open listen streams through the Server's
+	// notifier, wired here for the same reason.
+	if deps.SetMcpChangedHook != nil {
+		deps.SetMcpChangedHook(srv.NotifyMcpChanged)
+	}
 	// The same conduit, for the same reason, in the other direction: the
 	// portal's launch-spec write refuses while a benchmark run holds that
 	// server's reservation, and the BenchmarkRegistry that knows only exists
@@ -802,6 +808,11 @@ func memoryDeps(cfg config.Config) (gateway.ServerDeps, func() error, error) {
 	// persistent-vs-fallback branch to resolve, unlike sqlDeps.
 	captures := store.NewMemoryCaptureStore(cfg.CaptureMemoryMaxBytes)
 	chats := store.NewMemoryChatStore(cfg.CaptureMemoryMaxBytes)
+	// The MCP sweepers run here too: the memory store keeps tool calls, image
+	// ids and OAuth codes and tokens in RAM, which would otherwise grow for the
+	// life of the process. The retention setting comes from the in-memory
+	// system settings.
+	cancelMcpPrune := startMcpPruneLoops(memoryMcpPruner{MemoryStore: routeStore, settings: systemSettings})
 
 	return buildRuntime(cfg, depsBackend{
 		Users:                 directory,
@@ -818,8 +829,22 @@ func memoryDeps(cfg config.Config) (gateway.ServerDeps, func() error, error) {
 		Chats:                 chats,
 		SettingsVolatile:      true,
 		Account:               account.NewAPIWithTracing(acct),
-		Cleanup:               func() error { return nil },
+		Cleanup: func() error {
+			cancelMcpPrune()
+			return nil
+		},
 	})
+}
+
+// memoryMcpPruner is the memory driver's mcpPruner: the route store's prune
+// methods and the in-memory system settings.
+type memoryMcpPruner struct {
+	*routing.MemoryStore
+	settings *portal.MemorySystemSettings
+}
+
+func (p memoryMcpPruner) SystemSettings(ctx context.Context) (map[string]string, error) {
+	return p.settings.SystemSettings(ctx)
 }
 
 // captureBackend is any store usable as both the write side (gateway) and the
@@ -1040,6 +1065,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		Users: b.Users, Tokens: b.Tokens, Usage: b.Usage, Routes: tracedRoutes, ModelLister: mux,
 		SystemSettings: b.SystemSettings, UIPrefs: b.UIPrefs, Captures: b.Captures, Chats: b.Chats,
 		Cipher: b.Cipher, CertCipher: b.CertCipher,
+		OAuthAccessTTL: cfg.OAuthAccessTTL, OAuthRefreshTTL: cfg.OAuthRefreshTTL,
 		CertEdgeOutputDir: cfg.CertEdgeOutputDir, CertEdgeProbeTarget: cfg.CertEdgeProbeTarget,
 		Reachability: appHealth, LoadedModels: loadedModels, AgentPresence: agentPresence, AgentClockOffsets: agentPresence, AgentFeatures: agentFeatures,
 		AgentCertReports: agentCertReports, AgentTransport: agentTransport,
@@ -1072,6 +1098,12 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 			}
 		},
 	})
+	// The MCP JWT issuer, audiences and the OAuth metadata need the fixed public
+	// base URL; the portal refuses a jwt container server while it is unset.
+	portalService.SetMcpPublicURL(cfg.PublicURL)
+	// The OAuth client metadata-document fetch must never reach the gateway's
+	// own listen addresses (MCP Gateway §17.2), on top of the public-address rule.
+	portalService.SetOAuthListenAddrs(listenAddrs(cfg))
 	// Prime the outbound-app CA pool with the real internal CA bundle now
 	// that portalService exists (it started system-roots-only -- see
 	// newOutboundAppCAClient). Best-effort/fail-safe, same as the rotation
@@ -1144,9 +1176,13 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 	// on its own cadence (a no-op while the module is disabled, so this costs
 	// nothing until an operator turns it on).
 	cancelCerts := startCertReconcileLoop(portalService, time.Duration(cfg.CertReconcileIntervalSeconds)*time.Second, certReconcileTrigger)
+	// Daily check of the MCP signing key: rotate at 90 days, drop the keys whose
+	// 7-day overlap has ended.
+	cancelMcpKeys := startMcpKeyRotationLoop(portalService)
 	baseCleanup := b.Cleanup
 	cleanup := func() error {
 		cancelHealth()
+		cancelMcpKeys()
 		cancelNetbirdA()
 		cancelNetbirdB()
 		cancelCerts()
@@ -1154,6 +1190,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 	}
 	captureFlagsHook := newCaptureFlagsHook(b.SystemSettings, time.Now)
 	return gateway.ServerDeps{
+		ListenAddrs:         listenAddrs(cfg),
 		Tokens:              b.ServerTokens,
 		LastUsedModelWriter: b.SetTokenLastUsedModel,
 		Usage:               b.Usage,
@@ -1170,6 +1207,8 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetRuntimeConfigChangedHook:     portalService.SetRuntimeConfigChangedHook,
 		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
+		SetMcpChangedHook:               portalService.SetMcpChangedHook,
+		SetMcpProviderBlockedAt:         portalService.SetMcpProviderBlockedAt,
 		SetBenchmarkReservationHook:     portalService.SetBenchmarkReservationHook,
 		SetVendorTokenRefresher:         portalService.SetVendorTokenRefresher,
 		SetVendorLimitCooldowns:         portalService.SetVendorLimitCooldowns,
@@ -1180,6 +1219,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		CookieSecure:                    resolveCookieSecure(cfg),
 		SessionMaxAge:                   cfg.SessionMaxTTL,
 		PublicURL:                       cfg.PublicURL,
+		TrustedProxyHops:                cfg.TrustedProxyHops,
 		StreamIdleTimeout:               cfg.StreamIdleTimeout,
 		VoiceCoLoadTimeout:              cfg.VoiceCoLoadTimeout,
 		VoiceTiming:                     voiceTimingFromConfig(cfg),
@@ -1319,6 +1359,16 @@ func sqlDeps(cfg config.Config, sqlStore *store.SQLStore, driverCleanup func() e
 			cancelPrune()
 			return baseCleanup()
 		}
+	}
+	// MCP sweepers (tool-call retention daily, expired image ids hourly, OAuth
+	// codes, tokens and clients): run regardless of the module switch so rows
+	// from an earlier enabled period still age out (memoryDeps starts the same
+	// loops over the memory store).
+	cancelMcpPrune := startMcpPruneLoops(sqlStore)
+	baseCleanupForMcp := cleanup
+	cleanup = func() error {
+		cancelMcpPrune()
+		return baseCleanupForMcp()
 	}
 	// Telemetry retention prune loop: runs unconditionally on a SQL store
 	// (rich telemetry samples are always persisted, unlike the cipher-gated
@@ -1818,4 +1868,27 @@ func newHTTPServer(baseCtx context.Context, addr string, handler http.Handler) *
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
+}
+
+// logTrustedProxyHops logs, once at startup, how many reverse proxies client IPs
+// are read through (OP_AI_GATEWAY_TRUSTED_PROXY_HOPS, as the gateway applies
+// it). The per-IP limits of OAuth client registration and metadata fetches
+// key on that address, so a wrong count is otherwise invisible: too low puts
+// every client behind the proxy into one bucket, too high lets a client pick
+// its own.
+func logTrustedProxyHops(logger *slog.Logger, configured int) {
+	logger.Info("client IPs are read through trusted reverse proxy hops",
+		"trusted_proxy_hops", gateway.EffectiveTrustedProxyHops(configured))
+}
+
+// listenAddrs are the configured listen addresses of the public and the agent
+// listeners, for the web_fetch address guard.
+func listenAddrs(cfg config.Config) []string {
+	var out []string
+	for _, a := range []string{cfg.Addr, cfg.AgentAddr, cfg.AgentTLSAddr} {
+		if a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
 }

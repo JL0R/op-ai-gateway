@@ -28,7 +28,8 @@ func (s *Service) SetWorkloadContainerResourceGroups(ctx context.Context, princi
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	if _, err := s.authorizeContainer(ctx, principal, id); err != nil {
+	c, err := s.authorizeContainer(ctx, principal, id)
+	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
 	linked, err := s.routes.ResourceGroupsByContainer(ctx, id)
@@ -40,6 +41,10 @@ func (s *Service) SetWorkloadContainerResourceGroups(ctx context.Context, princi
 		current = append(current, g.ID)
 	}
 	add, remove := idSetDelta(current, trimmedUniqueIDs(rgIDs))
+	// An MCP container is reached only through /mcp: no container-URL grant.
+	if c.WorkloadType == routing.WorkloadTypeMcp && len(add) > 0 {
+		return WorkloadContainerDTO{}, ErrContainerMcpNotLinkable
+	}
 	for _, rgID := range slices.Concat(add, remove) {
 		if _, err := s.authorizeResourceGroup(ctx, principal, rgID); err != nil {
 			return WorkloadContainerDTO{}, err
@@ -83,6 +88,9 @@ func (s *Service) SetResourceGroupContainers(ctx context.Context, principal auth
 				return ResourceGroupDTO{}, ErrContainerNotFound
 			}
 			return ResourceGroupDTO{}, err
+		}
+		if c.WorkloadType == routing.WorkloadTypeMcp {
+			return ResourceGroupDTO{}, ErrContainerMcpNotLinkable
 		}
 	}
 	if err := s.writeResourceGroupContainerLinks(ctx, add, remove, func(cid string) (string, string) { return rgID, cid }); err != nil {
@@ -135,7 +143,7 @@ func (s *Service) ResourceGroupContainerCandidates(ctx context.Context, principa
 	}
 	out := make([]WorkloadContainerDTO, 0, len(list))
 	for _, dto := range list {
-		if dto.State != containerStateServerMissingRole {
+		if dto.State != containerStateServerMissingRole && dto.WorkloadType != routing.WorkloadTypeMcp {
 			out = append(out, dto)
 		}
 	}
@@ -187,6 +195,9 @@ func (s *Service) ContainerAccess(ctx context.Context, principal auth.Token, slu
 	if err != nil {
 		return routing.WorkloadContainer{}, err
 	}
+	if c.WorkloadType == routing.WorkloadTypeMcp {
+		return routing.WorkloadContainer{}, ErrContainerNotFound // reached only through /mcp
+	}
 	managed := principal
 	managed.Scopes = slices.DeleteFunc(slices.Clone(principal.Scopes), func(scope string) bool { return scope == "system" })
 	_, err = s.authorizeWorkloadServer(ctx, managed, c.ServerID)
@@ -227,6 +238,10 @@ const (
 	ContainerUnavailableDockerNotUsable = "docker_not_usable"
 	ContainerUnavailableForceStopped    = "force_stopped"
 	ContainerUnavailableNotPermitted    = "not_permitted"
+	// ContainerUnavailableAgentUnsupported: an mcp definition on an agent
+	// that does not declare workload_mcp (downgraded since the server was
+	// set up): its router would not move the JWT nor know /u/ or /stdio.
+	ContainerUnavailableAgentUnsupported = "agent_unsupported"
 )
 
 // ContainerUnavailableError says why a granted container cannot be proxied
@@ -258,12 +273,17 @@ type ContainerRouterTarget struct {
 // granted (ContainerAccess) and resolves its agent router. A check that fails
 // is a *ContainerUnavailableError:
 //
-//   - no_port: the definition publishes no port;
+//   - no_port: the definition publishes no port (an mcp definition need not:
+//     a stdio MCP server is reached over the router's relay, and the container
+//     URL refuses mcp definitions before this check);
 //   - docker_not_usable: the server lost the workload role, docker is not
 //     enabled on it, its agent does not declare workload_docker, or the
 //     agent reports docker as not usable;
 //   - agent_offline: the agent is not reporting, has no router token yet, or
 //     the gateway has no secure path to the router (below);
+//   - agent_unsupported: an mcp definition whose agent does not declare
+//     workload_mcp (management writes refuse that, but an agent can be
+//     downgraded later);
 //   - not_permitted: the agent refused the container (its policy);
 //   - force_stopped: an administrator stopped it.
 //
@@ -279,7 +299,7 @@ type ContainerRouterTarget struct {
 // the router token never crosses a LAN in the clear. Store errors are returned
 // as they are.
 func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContainer) (ContainerRouterTarget, error) {
-	if c.Port == nil {
+	if c.Port == nil && c.WorkloadType != routing.WorkloadTypeMcp {
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableNoPort)
 	}
 	srv, err := s.routes.AIServerByID(ctx, c.ServerID)
@@ -297,6 +317,9 @@ func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContaine
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentOffline)
 	default: // server_missing_role, docker_not_enabled, agent_unsupported, docker_not_usable
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableDockerNotUsable)
+	}
+	if routing.NormalizeWorkloadType(c.WorkloadType) == routing.WorkloadTypeMcp && !s.mcpAgentSupported(srv.ID) {
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentUnsupported)
 	}
 	if caps := s.workloadCapsOf(srv.ID); caps != nil {
 		for _, st := range caps.Containers {

@@ -658,7 +658,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -718,7 +718,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -887,7 +887,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1099,7 +1099,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1314,7 +1314,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-146-migrations),
+[§4](reference/data-model.md#4-migration-history-152-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1540,7 +1540,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-146-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-152-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1687,7 +1687,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-146-migrations),
+[§4](reference/data-model.md#4-migration-history-152-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3663,7 +3663,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-146-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-152-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3903,7 +3903,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-146-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-152-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4935,7 +4935,7 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
@@ -5063,7 +5063,7 @@ decisions with different authority.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
@@ -5216,7 +5216,7 @@ grant, the co-manager reach and the member view never apply to it.
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-146-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-152-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7730,7 +7730,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-146-migrations),
+[Data Model](reference/data-model.md#4-migration-history-152-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7953,7 +7953,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-146-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-152-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8094,7 +8094,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-146-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-152-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8358,7 +8358,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-146-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-152-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12234,7 +12234,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13715,7 +13715,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-146-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-152-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13764,7 +13764,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-146-migrations).
+  [Data model](reference/data-model.md#4-migration-history-152-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14491,7 +14491,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-146-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-152-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14578,7 +14578,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-146-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-152-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14677,7 +14677,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-146-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-152-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14810,7 +14810,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14880,7 +14880,7 @@ share above, a Copilot row without a stated cost included.
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations).
 
 ## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
 
@@ -14998,7 +14998,7 @@ value would refuse on a figure that may itself be off.
 [Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
 and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
 [HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations).
 
 ## ADR-128 — Comparison cost is priced at read time on the server, with the API cache split simulated per conversation chain
 
@@ -15107,7 +15107,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations).
 
 ## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
 
@@ -15139,7 +15139,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels),
-[Data Model](reference/data-model.md#4-migration-history-146-migrations),
+[Data Model](reference/data-model.md#4-migration-history-152-migrations),
 [Building Block View](05-building-block-view.md),
 [Risks & Technical Debt](11-risks-and-technical-debt.md).
 
@@ -15217,7 +15217,7 @@ flag for everything would let an AI-server co-manager reach storage hosts.
 **Decision:**
 
 - **A role list on the server.** `ai_servers.roles` (`text not null default 'ai'`,
-  [migration 126](reference/data-model.md#4-migration-history-146-migrations)) holds
+  [migration 126](reference/data-model.md#4-migration-history-152-migrations)) holds
   a comma-joined subset of `ai`, `storage` in canonical order, at least one. Existing
   rows read as `ai`. Only `CreateAIServer` and the narrow `UpdateServerRoles` write
   it; the full-row `UpdateAIServer` never does, so no other edit can change it.
@@ -15254,7 +15254,7 @@ the server but cannot reconfigure it. Code that needs the role set must read
 
 → [Storage Servers §1-2](cross-cutting/storage-servers.md#1-server-roles),
 [Security, Authentication & Authorization §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-146-migrations),
+[Data Model](reference/data-model.md#4-migration-history-152-migrations),
 [HTTP API Surface](reference/api-surface.md).
 
 ## ADR-132 — Storage-access provisions are a separate set and never grant routing
@@ -16655,7 +16655,7 @@ Enterprise Server and data-residency tenants are out of scope.
 [§5.8](cross-cutting/external-vendor-accounts.md#58-github-copilot-ai-credits-stated-cost-and-overage),
 [§8.1](cross-cutting/external-vendor-accounts.md#81-the-matrix),
 [§10](cross-cutting/external-vendor-accounts.md#10-tos-experimental-status-and-verify-live),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations) (migration 136),
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations) (migration 136),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Configuration](reference/config-env.md#vendor-accounts-system-settings-no-env-var-form).
 
@@ -16730,7 +16730,7 @@ switches (`mirror_client`, `mirror_allow_internet`) are unchanged and independen
 → [Storage Servers §25](cross-cutting/storage-servers.md#25-the-module-switch),
 [Storage Mirror §2](cross-cutting/storage-mirror.md#2-local-hard-switches),
 [Storage Mirror §13](cross-cutting/storage-mirror.md#13-netbird-and-the-trust-model),
-[Data Model §4](reference/data-model.md#4-migration-history-146-migrations) (migration 137),
+[Data Model §4](reference/data-model.md#4-migration-history-152-migrations) (migration 137),
 [API Surface](reference/api-surface.md#storage-catalog-uploads-and-hugging-face-import),
 [Configuration](reference/config-env.md#storage-module-system-settings-no-env-var-form).
 
@@ -17777,3 +17777,422 @@ priced a minute or two later. Only CPU energy is attributed: memory, network and
 (no GPU devices are passed). **Rejected:** no container energy (the host's power would be charged to AI requests that
 did not use it).
 → [Workload Containers §7](cross-cutting/workload-containers.md#7-energy).
+
+## ADR-164 — Web fetch and image URL inputs reach only public addresses, pinned against rebinding
+
+**Context:** The MCP `web_fetch` tool and `edit_image` URL inputs fetch URLs an end user (or a model acting on
+untrusted page content) chooses, and the OAuth client-metadata documents are fetched from a URL a remote client
+names. Left unchecked, each is a server-side request forgery path into the gateway's own listeners, the mesh and the
+cloud metadata address.
+
+**Decision:** One package, `internal/safefetch`, builds every such client:
+
+- **Every address must be public.** The dialer resolves the host once per hop, refuses the hop if *any* answer is
+  loopback, unspecified, link-local, multicast, broadcast, private (RFC 1918, ULA), CGNAT (which covers the
+  NetBird mesh), reserved, documentation or benchmark space, an IPv4-mapped, SIIT, NAT64, 6to4 or Teredo form of any of
+  these, or one of the gateway's own listener addresses; it then dials exactly the first checked IP, keeping the
+  original host for SNI and the Host header. A second check in `net.Dialer.Control` re-checks the connected IP.
+- **Every hop is checked**, redirects included: scheme (http/https), no userinfo, and a caller-supplied `CheckURL`
+  run in a `RoundTripper` wrapper that also covers the first request. No cookie jar, no proxy, no keep-alive
+  (each hop dials), a redirect cap, an optional body cap.
+- **No production relaxation.** The only way to reach loopback is `safefetchtest.LoopbackOptions`, which archtest
+  forbids any production package to import.
+
+**Consequence:** DNS rebinding between check and connect cannot redirect a request; a refused hop reports a
+reason (`address_not_public`, `too_many_redirects`, `invalid_url`, `too_large`), never the resolved address. Any
+port on a public address is allowed. A destination that is meant to be private (an operator's SearXNG on the
+mesh) is configured through its own operator-set client, not through this one.
+**Rejected:** checking the name before the connection with the stock dialer (rebinding), and a global
+"allow private" switch (a production code path that would defeat the rule).
+→ [Architecture tests](cross-cutting/architecture-tests.md).
+
+## ADR-165 — Per-token MCP access defaults to none, the effective set is evaluated live
+
+**Context:** MCP servers are granted to a principal through resource groups, but one principal holds several tokens
+(an editor plugin, a script, a service) and not every token should reach every tool. A token minted before MCP
+existed must not gain tools silently.
+
+**Decision:** Each user and service token has `mcp_access` (`none`, `all`, `selected`; default `none`, including for
+migrated tokens) and a stored server selection. The effective set is `none` -> empty, `all` -> the principal's granted
+set, `selected` -> granted intersected with the selection, computed live on every call by
+`Service.McpEffectiveServers`: no cache, so disabling a server, unlinking a group or changing the selection applies to
+the next call. A selection is validated against the granted set when saved (the store cannot reject an unknown id),
+but a stored entry that later stops being granted stays listed and simply does not count. Any store error returns an
+error and a nil set, never an allow. The portal chat session is the one full-grant caller. Widening a token's
+reach (`none` to `selected` or `all`, `selected` to `all`, a server added to the selection, a new hosted web search
+server) is a management action, as for `claude_effort_compatibility`: an inference-only bearer may narrow its token
+but never widen it, a sibling's or one it mints.
+
+**Consequence:** A token can never exceed its principal's grant, and revocation takes effect immediately without a
+cache to invalidate. The price is a few store reads per evaluation; a change hook (`McpChange{TokenIDs}`) lets
+long-lived sessions refresh.
+**Rejected:** a default of `all` (silent exposure of tools to every pre-existing token), and a cached effective set
+(stale grants after a revocation).
+→ [Security: MCP access per token](cross-cutting/security-auth-rbac.md#mcp-access-per-token).
+
+## ADR-166 — The MCP endpoint is protocol-terminating on the official SDK, aggregating with slug-prefixed tool names
+
+**Context:** The gateway offers MCP servers to clients that speak two incompatible protocol eras: the 2026-07-28
+stateless revision (per-request `_meta`, `subscriptions/listen`) and the initialize/session revisions from 2024-11-05
+to 2025-11-25. It must decide per call, from its own rights model, which servers a caller sees; it must account each
+call; and a caller should need one endpoint, not one per server.
+
+**Decision:** The endpoint terminates MCP on the official SDK and aggregates servers under tool names
+`<slug>_<tool>`:
+
+- **Protocol-terminating, not a proxy.** `internal/mcpgw` terminates MCP with the official Go SDK
+  (`github.com/modelcontextprotocol/go-sdk`, exact version pinned, the only importer by archtest). Authentication, the
+  module switch, the effective server set, the rate limit and the call record happen in the gateway around the SDK;
+  the SDK only speaks the protocol. Calls are dispatched to server implementations behind an interface (`Builtin`),
+  never forwarded as raw MCP traffic.
+- **One stateless handler for both eras.** The SDK accepts 2026-07-28 only with `StreamableHTTPOptions.Stateless`, a
+  per-handler switch. One stateless handler serves every revision: 2026-07-28 natively, initialize-era clients with
+  `initialize` answered without a session id and `405` on `GET`/`DELETE` (optional for a server in those revisions).
+  Each request gets its own `*mcp.Server` holding only its effective tools, so the SDK's own unknown-tool error
+  covers every name outside the set.
+- **Aggregation with `<slug>_<tool>`.** `/mcp` offers every effective server with tool names `<slug>_<tool>`
+  (`[A-Za-z0-9_.-]`, at most 128 characters; a longer one is left out and logged), sorted by slug and tool;
+  `/mcp/<slug>` offers one server unprefixed. A call splits at the first `_` and checks the slug against the current
+  effective set; any name outside it gets the same unknown-tool error.
+- **Targeted list changes on listen streams only.** A receiving middleware registers each `subscriptions/listen`
+  session with its principal and server ids; `NotifyChanged` sends `ServerSession.NotifyToolListChanged` to the
+  streams a change affects.
+
+**Consequence:** Every MCP use, external or in-process (`ListTools`/`CallTool`), passes one rights check, one rate
+limit and one call record. Initialize-era clients get no live `tools/list_changed`; they see a change on their next
+`tools/list`. No MCP session state exists, so a gateway restart costs clients nothing but their open listen streams.
+An SDK upgrade touches one package.
+**Rejected:** two handlers (stateful and stateless) behind a dispatcher, which would buy live list changes for old
+clients but must parse bodies ahead of the SDK and, since the SDK broadcasts old-era list changes to every session of
+a `Server`, needs one `Server` per session for targeted changes; offering the 2024-11-05 HTTP+SSE transport
+(superseded in March 2025, unused by current harnesses); and a transparent proxy that forwards MCP traffic (it could
+neither filter the tool list per token nor record calls without parsing the protocol anyway).
+→ [MCP Gateway](cross-cutting/mcp-gateway.md).
+
+## ADR-167 — Built-in image tools run as the caller's image request
+
+**Context:** The built-in MCP image server must produce images without opening a second path around the gateway's
+image controls: the caller's model rights, routing and provisioning, usage, budgets, limits and energy accounting
+all live on the image endpoints. Image results must also be reusable (generate, then edit) without moving bytes
+through the harness, and the usage must be told apart from the portal chat's and from external clients'.
+
+**Decision:** `generate_image` and `edit_image` send an ordinary loopback request to the gateway's own
+`/v1/images/generations` or `/v1/images/edits` **as the calling principal**, and do nothing else with the model:
+
+- **Authentication by principal kind.** A user principal (an API token on `/mcp`, an OAuth grant, a portal chat run)
+  uses the existing trusted loopback pair naming the user plus `X-OP-Run-As-Token` naming the effective token
+  (`AuthorizeRunAsToken` already accepts any active token of that user); the full grant of the chat sends no run-as
+  header. A service principal forwards its own bearer together with the internal secret. The loopback pair is not
+  widened: it still names only users, and no credential leaves the gateway.
+- **Attribution.** Every request carries the session id `mcp:<slug>` and the marker `X-OP-MCP-Source`. The gateway
+  drops the marker from any request without the internal secret and sets `session_source = "mcp"` only for a request
+  that has both, ahead of the `chat` rule. The activity view shows the source as "MCP".
+- **Shared helpers in a leaf.** The three stateless helpers around the image endpoints (`PartsFrom`, `MediaType`,
+  `UpstreamErrorCode`) and the response type move to `internal/imagewire`, imported by `gateway` and by
+  `mcpgw/images`; the chat's `generateImageTurn` stays bound to chat runs. `mcpgw/images` receives a `Relay`,
+  a `Models` listing, a `Store` and a `Sealer` as narrow interfaces and never imports `gateway` or `portal`.
+- **Image ids.** Results are kept as sealed blobs for 24 hours under `img_<24 hex>`, usable only by the same
+  principal (another principal gets the error of an unknown id), at most 200 per principal with the oldest evicted
+  first, so a harness can chain generate and edit without moving bytes. Edit sources may also be `data:` URLs or
+  `https` URLs fetched under the public-address rule of ADR-164.
+
+**Consequence:** An image made through MCP is accounted, rationed and permitted exactly like the caller's own image
+request, with no MCP-specific copy of any rule; the price is one loopback round trip per call and that the image
+endpoints stay the one place such rules live. A failed backend shows the chat's own wording. Because the requests are
+real image requests, a caller without access to an image model is refused by the same gate (`model_not_allowed`).
+**Rejected:** calling the provider or the routing layer from the MCP package (a second path that would have to
+re-implement RBAC, budgets, usage and energy), widening the loopback auth to name service principals (the pair names
+only users), and serving the images from a gateway-hosted URL (it needs an authenticated blob URL for external
+clients).
+→ [MCP Gateway §9](cross-cutting/mcp-gateway.md#9-the-built-in-image-server).
+
+## ADR-168 — The gateway executes clients' hosted web search for non-vendor targets, switched per token
+
+**Context:** Codex asks its provider to search with the hosted Responses tool `{"type":"web_search"}`. For a local
+model the translate path drops every non-function tool, so the model has no search at all, while the gateway already
+runs a built-in web search server (§8 of the MCP chapter) with a provider, a domain filter, the public-address rule,
+a rate limit and a call record. The compat contract so far was "hosted tools are dropped for non-vendor targets";
+emulating them changes what the client gets back.
+
+**Decision:** The gateway runs the client's hosted search itself when the token names a web search instance
+(`hosted_web_search_server_id`) that is enabled, granted to the token's principal and of kind `builtin_web_search`,
+the MCP module is on, the request carries the hosted tool, and the target is not the vendor that serves the tool
+natively. Otherwise the request is exactly today's (byte-identical, pinned by a golden test).
+
+- **Function tools, a gateway loop.** The hosted tool is replaced by `web_search(query)` and `open_page(url)`; the
+  model's calls of them run between upstream rounds through `mcpgw.Gateway.CallServerTool`, so the instance's
+  provider, filter, public-address rule, rate limit and call record (endpoint `hosted_responses`) apply unchanged.
+  `CallServerTool` looks the instance up in the principal's granted set (not the `mcp_access` selection: the
+  setting is independent of it) and refuses while the module is off or unreadable.
+- **Bounded.** At most 5 executed calls per client request, both tools counting; calls past the cap get
+  `search_limit_reached` and do not run, and the injected tools are withdrawn so the model must answer; a model
+  that keeps calling them gets one more round, then the loop ends without them. Client domain lists narrow the
+  instance's filter, never widen it.
+- **The client sees its own protocol.** Each executed call is a `web_search_call` item with the action taken;
+  results stay in the gateway; cited result URLs get `url_citation` annotations. Replayed `web_search_call` items
+  become short notes for the model instead of being dropped.
+- **One request, one row.** Every round is an ordinary upstream call; their tokens are summed into the one usage row
+  of the client request, so budgets, limits and energy see the real cost.
+
+**Consequence:** A Codex user on a local model gets working search, governed by the same instance, rights and
+accounting as an MCP client's, without the client changing anything. The price is a loop in the translate path
+(rounds, a held idle watchdog between them, one summed usage row) and a compat contract that now depends on a token
+setting. On native passthrough targets the same loop runs with raw rounds in the client's own flavor (the hosted tool
+replaced in the raw body, the injected calls and terminal events held back, indexes renumbered, one created and one
+terminal event, one summed usage row), so passthrough is no longer a relay of the client's bytes alone while the
+search runs.
+
+Claude Code's `web_search_20250305` runs on the same loop (Messages sink, endpoint `hosted_messages`, `server_tool_use` and
+`web_search_tool_result` blocks with per-result `encrypted_content` sealed to the principal). With the setting off the
+tool is dropped instead of forwarded as a schema-less function, the one behaviour change for Claude Code (it was broken
+before: the model's call produced a `tool_use` the client did not own).
+**Rejected:** exposing the search only as an MCP server the harness would have to be configured for (Codex's
+built-in search stays dead for local models), executing with `websearch.Server.Search` directly (it would bypass the
+rate limit and the call record), switching it per model or system-wide (the instance and the grant are per
+principal, and the cost lands on the token), and letting the client's domain list replace the instance's filter.
+→ [MCP Gateway §11](cross-cutting/mcp-gateway.md#11-hosted-web-search-the-loop-codex), [§12](cross-cutting/mcp-gateway.md#12-hosted-web-search-claude-code-messages), [§13](cross-cutting/mcp-gateway.md#13-hosted-web-search-native-passthrough-rounds).
+
+
+## ADR-169 — Container MCP servers are reached through the router with a moved JWT header; per-user instances are keyed by credentials version
+
+**Context:** A container MCP server is a workload container the gateway calls as an MCP client. The agent's router
+already authenticates every request with the router token in `Authorization` and deletes that header before
+forwarding, so the container's own credential (the per-server JWT) needs another way through. Per-user servers need
+one container per user holding that user's credentials as environment, and those credentials must not be stored,
+logged or sent more often than necessary.
+
+**Decision:**
+
+- **A moved header.** The gateway sends the per-server JWT in `X-OP-MCP-Authorization`. For a container of
+  `workload_type` `mcp` the router moves it into `Authorization`; for every other container it deletes the header
+  and forwards no `Authorization`. The router token never reaches a container. The agent declares `workload_mcp`
+  (0.37.0) and the gateway refuses every container MCP server on an agent without it.
+- **Per-user instances in the runtime table.** An instance is a runtime entry `<id>-u-<key>` derived from the
+  definition (on_demand, never pinned), so admission, the idle stop, adoption, logs, stats and limits apply
+  unchanged, per instance. It is addressed `/c/<id>/u/<key>/…`; `<key>` is
+  `hex(sha256(container id | user id | credentials version | identity hash))[:24]`, so changing credentials or
+  identity yields a new instance and the old one idles out.
+- **Credentials only when asked.** An instance that does not exist and a request without `X-OP-Instance-Env` is
+  answered `409 instance_env_required`; the gateway retries once with the header (base64 JSON `{name: value}`). The
+  agent uses the header only to create the instance, keeps the values in memory as the instance's masked secrets,
+  and never logs, caches on disk or forwards them. An instance forgets its environment when it stops. Header names
+  never override the definition's own `env` or `secrets`.
+- **Bounded.** `max_instances` (default 20) per definition: at the limit the least recently used idle instance is
+  stopped, with none idle the call fails `503 instance_limit`. The instance table is owned by the runtime's single
+  owner goroutine, so concurrent first requests for one key create one instance.
+
+**Consequence:** Credentials cross the wire once per instance creation, not per call, and never touch the agent's
+disk; the price is a second request after an idle-out (the `409` round trip) and that an agent restart drops its
+instances (leftovers are swept as unknown containers). The router now consults the runtime for the container's
+`workload_type` on every request.
+
+**Rejected:** sending the credentials with every request (they would reach the agent's logs and traces far more
+often), caching them in the agent's sealed disk cache to survive restarts (a second store of user secrets for a
+convenience), listing instances in the workload document (the gateway would need every user's credentials in the
+document), and a separate JWT header namespace the container would have to read (containers speak plain
+`Authorization: Bearer`).
+→ [Workload Containers §4.5](cross-cutting/workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances).
+
+
+## ADR-170 — The agent bridges stdio MCP servers as a raw message relay, one relay per instance
+
+**Context:** Many off-the-shelf MCP servers speak only stdio: MCP over their process's stdin and stdout, no
+port. The gateway is the MCP client of container MCP servers and reaches them only through the agent's workload
+router. A stdio process accepts exactly one `initialize`, and its stdout carries tool arguments, results and, for a
+per-user instance, data derived from the user's credentials.
+
+**Decision:**
+
+- **A raw relay, not an MCP server.** The gateway opens `GET /c/<id>[/u/<key>]/stdio` with `Connection: Upgrade`
+  and `Upgrade: op-mcp-stdio`; after `101 Switching Protocols` the agent copies bytes between the connection and
+  the process's stdin and stdout, newline-delimited JSON-RPC by the endpoints' convention. The agent parses
+  nothing and uses no MCP library; the gateway runs one SDK client session per instance over a custom transport
+  on the relay. Without the upgrade the router answers `400 router.upgrade_required`, any other path of a stdio
+  container `400 router.stdio_only`, a connection it cannot take over `505 router.http1_required`, all before
+  starting or restarting anything.
+- **Docker attach.** The container is created with `OpenStdin`, `AttachStdin`, `AttachStdout`, `StdinOnce` false,
+  no TTY, no published port and the log driver `none`. The agent attaches with a hijacked `POST /containers/{id}/attach` for stdin and
+  stdout only (`stderr=0`) and demultiplexes with the log follower's frame parser.
+- **One relay per instance.** A new relay closes the old one and, when the process was attached before (an
+  earlier relay, or an adopted container), restarts the container (2 s grace) before attaching, so a fresh
+  `initialize` always meets a fresh process. The relay pins the container for its lifetime. A process whose
+  stdout ends is inspected at once, so an exit ends its instance and the next request starts a new one. A relay
+  restart is not an exit: the monitor ignores readings taken while it holds the process stopped (a restart epoch
+  drops late ones), and the log marks it with `stopped` and `started`.
+- **Stdout reaches neither the log hub nor the disk.** Any log driver would have dockerd copy the process's
+  stdout (tool results, output derived from per-user credentials) to the host's disk for the container's life,
+  whatever the agent's follower asks for, so the driver is `none`. Stderr comes from a separate stderr-only
+  attach (made before the start, renewed at once whenever the process stops, so a restarted process is
+  followed from its start) and is logged and masked as before; a stdout frame that still arrives is dropped.
+
+**Consequence:** Any stdio MCP image works behind the gateway without a wrapper, and the agent stays
+protocol-agnostic: a new MCP revision needs no agent change. The price is a process restart on every relay
+reopen (after a relay break or a gateway restart, usually the full 2 s grace, since stdio images rarely handle
+`SIGTERM`), stdout the process writes before a relay attaches is lost (stdio servers speak only when spoken to),
+stderr written while no agent was attached (an agent restart) is lost, and neither the operator nor `docker logs`
+sees a stdio container's stdout.
+
+**Rejected:** an MCP server in the agent fronting the process (the SDK's server transport cannot serve both
+protocol eras on one connection, and the process accepts one `initialize`), several concurrent relays per
+process (two `initialize`s would meet one process, and replies could not be routed without parsing ids),
+re-attaching a new relay to the running process without a restart (it would meet a process already
+initialized by a session that is gone), following stdout in the log with masking (masking covers only
+known secret values, not tool results), and keeping the default log driver with `GET /logs?stdout=0` (the
+daemon's driver still writes stdout to disk, unrotated with `json-file`).
+→ [Workload Containers §4.6](cross-cutting/workload-containers.md#46-stdio-mcp-containers-the-relay).
+
+## ADR-171 — ES256 per-server JWTs with a published JWKS and env-injected keys
+
+**Context:** A container MCP server that wants to know who is calling must trust the gateway, which is the only
+authorization server it has. The client's own credential (an API token or an OAuth token) must never reach the
+container, and the container may or may not be able to reach the gateway to fetch keys.
+
+**Decision:**
+
+- **A JWT per server.** The gateway mints an ES256 JWT for each call to a `jwt` container server: `iss` the public
+  base URL, `aud` `<base>/mcp/<slug>`, `sub` the user id or `service:<id>`, `email`, `name` and `groups` for
+  users, `project`, `token_id`, `client_id` through OAuth, `iat`, `exp` = `iat` + 300 s and a `jti`. Minting is
+  cached per principal, token, OAuth client and server until 60 s before `exp`, so no two principals or clients
+  share a JWT.
+- **One signing key, sealed, rotated with a pre-publish.** ES256 keys live in `mcp_signing_keys` (migration 150)
+  with the private half sealed (`enc:`); `activate_at` is when a key starts signing. After 90 days of signing, a
+  daily check stores the successor and **publishes it at once** (the JWKS and the injected `OP_GATEWAY_JWKS`
+  change now, and the document push recreates the containers), while the minter keeps signing with the old key
+  for 24 hours and then switches. The JWKS does not change at the switch, so there is no second recreation, and a
+  container that only holds the injected JWKS already knows the new key when the first token carries its `kid`.
+  The old key leaves the JWKS 7 days after the switch, so tokens it signed still verify. An admin's "rotate now"
+  is the emergency path for a key that may be compromised and **revokes**: the new key signs at once (the
+  minter's token cache is dropped with the rotation), and every key it replaces (the signing key, a pending successor, a key still in its overlap) is deleted at once, sealed
+  private half included, so it leaves the JWKS and its tokens stop verifying. Containers that rely on the
+  injected JWKS reject the new tokens, and still accept the old key's, until the announced document recreates
+  them (seconds to minutes), which is accepted for a key that may be compromised. The daily check also repairs a
+  rotation whose mark of the old key failed after the successor was stored: every other key not yet replaced is
+  marked replaced at the newest key's switch.
+- **Published and injected.** The JWKS is served unauthenticated at `GET /.well-known/jwks.json` (cached 300 s),
+  and every `jwt` container gets `OP_GATEWAY_ISSUER`, `OP_GATEWAY_AUDIENCE`, `OP_GATEWAY_JWKS_URL` and
+  `OP_GATEWAY_JWKS` as environment. The environment is part of the container's spec hash, so a rotation recreates
+  the containers.
+- **A fixed public base URL.** `iss` and `aud` need one stable host name: `OP_AI_GATEWAY_PUBLIC_URL`. While it is
+  unset or the default, a `jwt` server cannot be created (`409 mcp.public_url_required`) and the workload document
+  refuses to derive for an existing one instead of emitting a container that cannot verify anything.
+
+**Consequence:** A container verifies callers with any JWT library and no gateway round trip, and a leaked JWT
+is valid for at most five minutes for one server. After "rotate now" a leaked key stops being trusted by a
+container that reads `OP_GATEWAY_JWKS` once the agent has applied the pushed document and recreated it (an agent
+that is not connected applies it when it reconnects), and by one that fetches `OP_GATEWAY_JWKS_URL` once its own
+JWKS cache expires (the endpoint allows 300 s; a library may hold its copy longer). The price is a recreation of every `jwt` container at each
+rotation and at the end of each overlap, a gateway reachable under several names being identified by only one of
+them, and a private key whose loss (the capture key) makes every `jwt` container fail closed until the key is
+restored or a new one is made.
+
+**Rejected:** forwarding the client's token (the anti-goal), HS256 with a shared secret (every container could
+mint tokens), a JWKS only by URL (containers without a route to the gateway), switching the signing key at the
+same moment the new key is published (a container not yet recreated would reject every new token), and removing
+the old key at the switch (tokens it signed in the last five minutes would fail; a manual rotation accepts exactly
+that, because it answers a compromise), and keeping the 7-day overlap for a manual rotation too (the emergency
+path would change who signs but not what is trusted). The injected `OP_`-prefixed
+names are reserved: an `mcp` definition may declare no `OP_` env or secret name (`400 container.env_invalid`),
+because the agent lets a secret win over env and would otherwise replace the gateway's trust anchor.
+
+
+## ADR-172 — Chat tool approval is set per server with a per-chat override; waiting is not a run
+
+**Context:** The portal chat runs MCP tools in the backend, with no browser needed. Some servers (a container
+running arbitrary code) should not act without the user saying yes, others (web search) should just run. The
+user may be away for minutes or days before answering, and runs are in-memory objects that hold a per-chat slot
+and count against a per-user cap. The chat endpoints also accept bearer tokens, and the operator's rule for MCP
+is that the token says which servers a client may use, for external harnesses and the portal chat alike.
+
+**Decision:**
+
+- **Approval per server, override per chat.** A server's `approval` (`auto` or `required`; a container server
+  defaults to `required`, every other kind to `auto`) is the operator's call. A chat's `tools_always_allow` (off by
+  default) lets every call run without asking, required servers included. It is server-owned: a send whose
+  settings omit it keeps the stored value; only an explicit value in the settings or `always_allow_chat` on an
+  approval answer changes it.
+- **The token bounds the servers.** Only an interactive session caller acts with the owner's full grant. A
+  bearer-token caller is bound by its own token's effective MCP set (the rule `/mcp` applies to that token),
+  intersected with the chat's run-as token set when one is configured; `mcp_access: none` gets no tools. This
+  holds for tool runs, continuations, approval answers (a bearer may only allow calls on servers in its set)
+  and the chat's server list.
+- **Waiting ends the run.** A round with calls needing approval runs its `auto` calls, stores the round with
+  `pending_approval` in the chat document and ends the run with the terminal status `awaiting_approval`. No slot
+  is held, the per-user cap is untouched, a restart loses nothing, and `chats.pending_approval` (migration 151)
+  lets the chat list show a badge without opening the document.
+- **The answer is a new run.** `POST /api/portal/chats/{id}/approvals` claims the waiting ids in one document
+  write (under a per-chat lock, with the run reserved first) and starts a continuation run with the normal run
+  limits; denied calls get the tool error `denied_by_user`, a waiting call without a decision counts as denied.
+  A new user message answers every waiting call `denied_by_user`. Approvals do not expire.
+- **Nothing is left unanswered.** A run that is cancelled answers every call of its last round still without a
+  result `canceled` (outcome `canceled`), including calls a continuation claimed and had not run yet.
+
+**Consequence:** Waiting costs nothing and survives restarts, and the chat stays editable while it waits. A
+token never reaches more through the chat than through `/mcp`. A continuation interrupted after the claim does
+not wait again: on Stop or a chat delete its unrun calls read `canceled`; after a gateway restart they have
+neither a result nor `pending_approval`, so replay drops them and the turn shows as interrupted. Either way
+the user asks again with a new message.
+
+**Rejected:** holding the run open while waiting (slots and caps tied up for an unbounded time, and lost on
+restart), approval per tool (a long, changing list for the operator), approval per call only with no chat
+override (unusable for a chat that calls a trusted container many times), expiring approvals (no benefit
+once waiting is free), giving every chat caller the owner's full grant (a token with `mcp_access: none` would
+reach the user's tools through the chat), refusing tool runs to bearer callers outright (the token's own set
+already says what it may use), and putting the unrun calls of a cancelled continuation back to waiting (a
+partly answered round would then wait for calls that already have results).
+
+## ADR-173 — OAuth grants inherit live from a parent API token and are valid only on /mcp*
+
+**Context:** MCP clients such as Claude Code and VS Code can connect with only the server URL: they read the
+`401` challenge, discover the authorization server and send the user through a browser login (OAuth 2.1 with
+PKCE). The gateway already has a complete authorization model in its API tokens: scopes, limits, budgets,
+project, vendor access and the token's MCP access and server selection. A second, parallel set of settings for
+OAuth clients would drift from it, and an OAuth token that works on `/v1/*` or the portal would turn a browser
+login meant for MCP into a general credential.
+
+**Decision:**
+
+- **A grant inherits from a parent token.** At consent the user picks one of their own active user tokens with
+  `gateway:use` and `mcp_access` other than `none` (service principals have no portal login, an API token cannot
+  consent). The grant stores only that token's id. On every exchange, refresh and `/mcp` request the parent is
+  read live; the request acts as the parent token (principal, limits, MCP set, JWT `token_id`) plus the OAuth
+  `client_id` and grant id (call record, JWT `client_id`).
+- **Locking follows the parent.** A disabled or expired parent stops its grants (refused like an unknown
+  token, `401`); re-enabling it brings them back. A deleted parent deletes its grants (foreign key cascade, and
+  the portal deletes them explicitly too).
+- **Valid only on `/mcp*`.** Access tokens are opaque (`opmcp_at_` plus 43 base64url characters, refresh
+  `opmcp_rt_`), stored as SHA-256 hashes, bound to the client, the grant and the resource. Only the gateway's
+  `/mcp` handler resolves them; everywhere else they are an unknown bearer. A token for `<base>/mcp/<slug>` is
+  valid only there, one for `<base>/mcp` on every server.
+- **Short access, rotating refresh.** Access tokens live 1 h, refresh tokens 30 days, sliding, rotated on every
+  use (both configurable within bounds). Reusing a spent refresh token, losing a concurrent refresh of the same
+  token, or presenting an authorization code a second time, revokes every token of the grant and deletes it. A
+  refresh stores the new tokens before it spends the presented one, so a failure in between never leaves the
+  client with only a spent token. A second presentation of a code marks the code reused, and the first exchange
+  checks the mark after storing its tokens, so the revocation also covers tokens issued after it ran.
+- **No automatic redirect before consent.** Anyone can register a client (dynamic registration or a client
+  metadata document), so the redirect URI of a request the user has not yet seen is untrusted. An error found
+  at `/oauth/authorize` is a static page; once the client and redirect URI match, the page carries a "Return to
+  the application" link with `error`, `state` and `iss` that the user clicks (RFC 9700 §4.11.2). After the
+  user's decision on the consent page the gateway redirects as usual, `access_denied` included.
+- **Login is the portal's.** `/oauth/authorize` holds the validated request for 10 minutes and sends the browser
+  to the portal's consent route, where the normal portal login (password plus TOTP) appears first when there is
+  no session. The decision is a session request with the CSRF header.
+- **Part of the MCP module.** With the module off the authorization server answers like `/mcp` (`404`; the
+  consent routes `409 mcp.module_disabled`): no discovery, registration, client document fetch, consent or
+  token issuance, refresh included. Revocation and the portal's Disconnect stay, so a user can still cut a
+  connection; nothing is revoked by the switch, and a grant works again when the module is back on, as long as
+  its refresh token has not expired meanwhile (refreshes are refused while the module is off; a grant left with
+  no live token is removed by the daily sweep, which also runs while the module is off).
+
+**Consequence:** OAuth adds no authorization settings of its own: an admin or user changes what a connected
+client may do by changing its parent token, and disabling the token cuts the client off within one request (an
+open stream within one re-check). A user needs at least one token with MCP access before connecting a client;
+the consent page links to creating one. Admins see a count of grants per user, never the grants' tokens.
+
+**Rejected:** OAuth clients with their own settings (a second permission model to keep in step), grants
+inheriting from the user rather than a token (the full grant of the user, bypassing the token as the unit an
+admin limits), OAuth tokens accepted on `/v1/*` (an MCP login becoming an inference credential), JWT access
+tokens (revocation and live locking need a lookup anyway), long-lived access tokens without rotation, and a
+separate OAuth login page (a second login surface beside the portal's, without its TOTP and session handling),
+and redirecting authorization errors to the client automatically (it would make `/oauth/authorize` an open
+redirector for any self-registered client).

@@ -95,6 +95,29 @@ type Token struct {
 	// DecisionsEmulation mirrors the token record's opt-in for the emulated
 	// decision endpoints (#380) — see store.TokenRecord.
 	DecisionsEmulation bool
+	// McpAccess mirrors the token record's MCP access setting (none, all or
+	// selected) — see store.TokenRecord. Read it through EffectiveMcpAccess.
+	McpAccess string
+	// HostedWebSearchServerID mirrors the token record's hosted web search
+	// setting: the web search MCP server the gateway runs for local-model
+	// requests; empty = off. Granted-ness is checked when it is used.
+	HostedWebSearchServerID string
+}
+
+// The values of Token.McpAccess.
+const (
+	McpAccessNone     = "none"
+	McpAccessAll      = "all"
+	McpAccessSelected = "selected"
+)
+
+// EffectiveMcpAccess is the token's MCP access setting; an empty value is
+// read as none.
+func (t Token) EffectiveMcpAccess() string {
+	if t.McpAccess == "" {
+		return McpAccessNone
+	}
+	return t.McpAccess
 }
 
 // IsService reports whether t is a service token (Kind=="service") — the

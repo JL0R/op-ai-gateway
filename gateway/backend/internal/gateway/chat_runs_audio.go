@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/imagewire"
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
@@ -339,7 +340,7 @@ func (s *Server) bufferedSpeechTurn(ctx context.Context, run *ChatRun, resp *htt
 		return nil, "error", speechRunResponseUnreadableMessage, speechFailureTransient(resp.StatusCode, nil)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, "error", upstreamErrorCode(payload, resp.Status), speechFailureTransient(resp.StatusCode, payload)
+		return nil, "error", imagewire.UpstreamErrorCode(payload, resp.Status), speechFailureTransient(resp.StatusCode, payload)
 	}
 
 	if err := speechPayloadError(resp.Header.Get("Content-Type"), payload); err != nil {

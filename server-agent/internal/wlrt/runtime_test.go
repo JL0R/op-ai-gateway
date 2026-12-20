@@ -103,28 +103,37 @@ type fakeCtr struct {
 	running                  bool
 	exit                     int
 	port                     int
+	env                      []string
 }
 
 type fakeDocker struct {
-	mu          sync.Mutex
-	ctrs        map[string]*fakeCtr
-	nets        map[string]bool
-	images      map[string]bool
-	calls       []string
-	seq         int
-	healthy     bool
-	healthCalls int
-	logStream   io.ReadCloser // handed out by the next Logs call
-	stats       docker.Stats
-	logQueue    []io.ReadCloser // handed out first, one per Logs call
-	logCalls    int
-	statsCalls  []string
-	createErr   error
-	listErr     error
-	exitOnStart bool          // Start runs the container, which exits at once with code 1
-	listGate    chan struct{} // when set, ListLabelled waits for it
-	pullGate    chan struct{} // when set, Pull waits for it (or ctx)
-	startGate   chan struct{} // when set, Start waits for it (or ctx)
+	mu           sync.Mutex
+	ctrs         map[string]*fakeCtr
+	nets         map[string]bool
+	images       map[string]bool
+	calls        []string
+	seq          int
+	healthy      bool
+	healthCalls  int
+	logStream    io.ReadCloser // handed out by the next Logs call
+	stats        docker.Stats
+	logQueue     []io.ReadCloser // handed out first, one per Logs call
+	logCalls     int
+	logStdout    []bool        // the stdout flag of every Logs call
+	attached     []*fakeAttach // every Attach (stdio_relay_test.go)
+	stderrQueue  []*fakeStderr // handed out one per AttachStderr call
+	stderrOf     map[string][]*fakeStderr
+	restartGate  chan struct{} // when set, Restart holds the process stopped until it closes
+	inspectHold  chan struct{} // when set, Inspect answers only once it closes (state read before)
+	inspectsHeld int
+	statsCalls   []string
+	createErr    error
+	listErr      error
+	exitOnStart  bool          // Start runs the container, which exits at once with code 1
+	listGate     chan struct{} // when set, ListLabelled waits for it
+	pullGate     chan struct{} // when set, Pull waits for it (or ctx)
+	startGate    chan struct{} // when set, Start waits for it (or ctx)
+	stopGate     chan struct{} // when set, Stop records the call, then waits for it (or ctx)
 	// onCreateErr runs (under mu) when createErr is returned: it lets a test
 	// leave a half-created container behind, as a failed cleanup does.
 	onCreateErr func(name string, cfg docker.CreateConfig)
@@ -219,7 +228,7 @@ func (f *fakeDocker) Create(_ context.Context, name string, cfg docker.CreateCon
 	}
 	f.seq++
 	id := fmt.Sprintf("d%04d", f.seq)
-	f.ctrs[id] = &fakeCtr{id: id, name: name, image: cfg.Image, network: cfg.HostConfig.NetworkMode, labels: cfg.Labels}
+	f.ctrs[id] = &fakeCtr{id: id, name: name, image: cfg.Image, network: cfg.HostConfig.NetworkMode, labels: cfg.Labels, env: cfg.Env}
 	return id, nil
 }
 
@@ -250,10 +259,20 @@ func (f *fakeDocker) Start(ctx context.Context, id string) error {
 	return nil
 }
 
-func (f *fakeDocker) Stop(_ context.Context, id string, _ time.Duration) error {
+func (f *fakeDocker) Stop(ctx context.Context, id string, _ time.Duration) error {
+	f.mu.Lock()
+	f.record("stop " + id)
+	gate := f.stopGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record("stop " + id)
 	c := f.ctrs[id]
 	if c == nil {
 		return &docker.Error{Reason: docker.ReasonNotFound}
@@ -273,9 +292,24 @@ func (f *fakeDocker) Remove(_ context.Context, id string) error {
 	return nil
 }
 
-func (f *fakeDocker) Inspect(_ context.Context, id string) (docker.ContainerInfo, error) {
+func (f *fakeDocker) Inspect(ctx context.Context, id string) (docker.ContainerInfo, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	info, err := f.inspectLocked(id)
+	hold := f.inspectHold
+	if hold != nil {
+		f.inspectsHeld++
+	}
+	f.mu.Unlock()
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-ctx.Done():
+		}
+	}
+	return info, err
+}
+
+func (f *fakeDocker) inspectLocked(id string) (docker.ContainerInfo, error) {
 	c := f.ctrs[id]
 	if c == nil {
 		return docker.ContainerInfo{}, &docker.Error{Reason: docker.ReasonNotFound}
@@ -330,10 +364,11 @@ func (f *fakeDocker) ListLabelled(ctx context.Context, label string) ([]docker.C
 	return out, nil
 }
 
-func (f *fakeDocker) Logs(context.Context, string, time.Time) (io.ReadCloser, error) {
+func (f *fakeDocker) Logs(_ context.Context, _ string, _ time.Time, stdout bool) (io.ReadCloser, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.logCalls++
+	f.logStdout = append(f.logStdout, stdout)
 	if len(f.logQueue) > 0 {
 		rc := f.logQueue[0]
 		f.logQueue = f.logQueue[1:]
@@ -358,6 +393,12 @@ func (f *fakeDocker) logAttaches() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.logCalls
+}
+
+func (f *fakeDocker) logFlags() []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]bool(nil), f.logStdout...)
 }
 
 func (f *fakeDocker) statsFor() []string {

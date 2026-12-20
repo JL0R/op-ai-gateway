@@ -86,6 +86,7 @@ definition is then stored and reads `docker_not_enabled` ([§1.6](#16-the-effect
 | `startup_timeout_seconds` | How long a start may take to become ready; `0` in a request is stored as the default 120; at most 3600 (`container.timeout_invalid`) |
 | `admin_state` | `""` (follow the mode), `force_running` or `force_stopped`; written only by the start, stop and reset actions ([§1.4](#14-the-admin-actions)) |
 | `registry_auth` | Write-only pull credential ([§1.3](#13-secrets-and-the-registry-credential)) |
+| `workload_type` | `generic` (the default; every earlier definition) or `mcp` (`container.workload_type_invalid`); an update that leaves it out keeps the stored one. An `mcp` definition runs an MCP server and is reached only through `/mcp` ([MCP Gateway §14](mcp-gateway.md#14-container-servers)); it needs no port for `on_demand` (a stdio server has none). It cannot be switched back to `generic` while an MCP server runs in it (`400 mcp.container_in_use`), cannot be switched to `mcp` while it is linked into a resource group (`400 container.mcp_not_linkable`), and a write that would break its MCP server's settings (a pinned `per_user` server, a port that does not fit the transport, an env or secret name that collides with a credential env) is refused with that server's code |
 
 Every validation refusal is a `400` with the code named above; an unknown id, and a definition the
 caller may not manage, are both `404 container.not_found`; any other failure is
@@ -144,6 +145,11 @@ It is edited from both sides, each a full replace:
 | `PUT /api/portal/workload-containers/{id}/resource-groups` `{"resource_group_ids": […]}` | The container right, and the manage right on **every group added or removed** (`404 resource_group.not_found` otherwise). A group already linked is not re-checked when sent again |
 | `PUT /api/portal/resource-groups/{id}/containers` `{"container_ids": […]}` | The group right for the whole call; **adding** a container also needs the workload right on its server (an unknown id and one the caller may not manage are both `404 container.not_found`); dropping a link needs only the group |
 | `GET /api/portal/resource-groups/{id}/container-candidates` | The group right; lists the definitions the caller manages (those whose server still carries the role), sorted by name then id, so the picker never offers one the write would refuse |
+
+A definition of `workload_type = mcp` is **not linkable**: adding it from either side is
+`400 container.mcp_not_linkable` (after the rights checks, so the refusal does not tell a stranger the type),
+the candidates list leaves it out, and the container URL answers `404 container.not_found` for it
+([MCP Gateway §14](mcp-gateway.md#14-container-servers)). Dropping links is always allowed.
 
 Every check runs before the first write, so a refused call changes nothing. The resource-group DTO
 carries `container_ids` (empty, and the store not read, while the module is off). The
@@ -321,6 +327,12 @@ ever fills: `Image`, `Cmd` (the args), `Env` (env and secrets, secrets winning),
 - when a port is set, that port exposed and published **only on `127.0.0.1` with an ephemeral host
   port**.
 
+For a `stdio` MCP container ([§4.6](#46-stdio-mcp-containers-the-relay)) it also sets `OpenStdin`,
+`AttachStdin` and `AttachStdout`, with `StdinOnce` and `Tty` false (stdin stays open across attaches,
+and without a TTY every stream stays multiplexed), sets the log driver to **`none`**
+(`HostConfig.LogConfig {Type: "none"}`: dockerd writes nothing of the process's output to the host's
+disk), and it publishes **no port**, even when the spec carries one.
+
 It **never** sets `Privileged`, `CapAdd`, `Devices`, `DeviceRequests`, host network, PID, IPC or UTS
 namespaces, a `SecurityOpt` relaxation or any bind mount; the struct has no field for them. The client
 refuses a create without a memory and a PIDs limit (`limits_unsupported`) and any network mode that is
@@ -399,7 +411,7 @@ owner goroutine but **leaves the containers running** for the next agent to adop
 
 The sample's `workload` block ([Workload Servers §5.4](workload-servers.md#54-the-sample-block))
 gains `containers`, one entry per container of the applied document — `{id, state, reason, since,
-restarts, exit_code, image_digest, docker_id, memory_bytes, cpu_nanos}` — and
+restarts, exit_code, image_digest, docker_id, memory_bytes, cpu_nanos, instances?}` — and
 `host_cpu_busy_nanos`, the host's cumulative busy CPU time (total minus idle and iowait). The CPU and
 memory of running containers and the host's busy time are read every 10 s. A state change rings an
 immediate sample. The gateway validates every entry on ingest and drops an invalid one alone (at most
@@ -421,13 +433,18 @@ document). It routes
   container's own deadline passes, or the container is refused. It **never commits a response
   early**: no heartbeat, no synthetic `200`, no deadline of its own.
 - The remainder of the path is forwarded byte-exact (escaping and query kept); the `Authorization`
-  header is removed and the gateway's `X-Forwarded-*` headers are passed on untouched. Responses
+  header is removed (for a container of `workload_type` `mcp` the gateway's per-server JWT, sent in
+  `X-OP-MCP-Authorization`, takes its place; [§4.5](#45-mcp-containers-the-moved-jwt-and-per-user-instances))
+  and the gateway's `X-Forwarded-*` headers are passed on untouched. Responses
   stream unbuffered and WebSocket and other `Upgrade` requests pass through; an upgraded connection
   pins the container for its whole life and is closed when the router stops or the token rotates.
 - Its own answers carry the marker header **`X-OP-Router-Error: 1`** and a JSON body `{code,
   reason?}`: `404 container.not_found`, `503 container.unavailable` with `start_timeout`,
   `force_stopped`, `not_permitted`, `no_port`, `docker_not_usable`, `agent_offline` or
-  `upstream_unreachable`, `400 router.bad_path`. It drops **every `X-OP-*` header** of a container
+  `upstream_unreachable`, `400 router.bad_path`, and for per-user instances `409 instance_env_required`,
+  `503 container.unavailable` with `instance_limit` or `instance_stopping`, `400 router.bad_instance_env`,
+  and for a `stdio` MCP container `400 router.upgrade_required`, `400 router.stdio_only` and
+  `505 router.http1_required` ([§4.6](#46-stdio-mcp-containers-the-relay)). It drops **every `X-OP-*` header** of a container
   response, so a container cannot forge the marker.
 - `ReadHeaderTimeout` 10 s, `IdleTimeout` 60 s between kept-alive requests, 64 KiB of headers, no
   read or write timeout.
@@ -511,6 +528,119 @@ server's existing policy already opens (role and docker still required). It neve
 the grace an agent that never declared loses it on the next reconcile, and an agent known to lack
 `workload_docker` loses it at once. Without NetBird the operator's firewall must let the gateway
 reach the port.
+
+### 4.5 MCP containers: the moved JWT and per-user instances
+
+A container definition carries `workload_type` (`generic`, the default, or `mcp`), and for `mcp` also
+`transport`, `per_user` and `max_instances`; all four are part of `spec_hash`
+([MCP Gateway §16](mcp-gateway.md)). For a `per_user` definition the hash also covers its server's
+credential declarations (each field's `name` and `env`, not its label or `required` flag), which are
+not sent: a field added, removed or moved to another env name changes every instance's environment,
+so the running instances are dropped. The router treats an `mcp` container differently in three ways:
+
+- **The moved JWT.** Request header **`X-OP-MCP-Authorization`** is moved into `Authorization` for the
+  container (the router token itself is still removed). For every other container the header is deleted
+  and no `Authorization` is forwarded. The router asks the runtime for the container's `workload_type`
+  on every request, so the answer follows the applied document.
+  The JWT's keys reach a `jwt` container as `OP_GATEWAY_ISSUER`, `OP_GATEWAY_AUDIENCE`,
+  `OP_GATEWAY_JWKS_URL` and `OP_GATEWAY_JWKS` in the entry's `env`, so a key rotation changes `spec_hash`
+  ([MCP Gateway §14.4](mcp-gateway.md#144-the-per-server-jwt)).
+- **Per-user instances.** A `per_user` definition runs no container of its own; each user gets an
+  instance addressed `/c/<id>/u/<key>/<path…>`, with `<key>` 24 lower-case hex digits (any other key is
+  `404 container.not_found`; the `/u/` form is recognised only for a **`per_user` `mcp`** container, so a
+  generic container and a shared (`jwt` or `none`) MCP container keep every path, a `/u/…` one included). The instance is an ordinary runtime entry named `<id>-u-<key>`: its
+  Docker container and network are `op-wl-<id>-u-<key>`, it is `on_demand` (never pinned, never
+  `force_running`), it uses the definition's image, limits and timeouts per instance, and admission
+  counts it like any container ([§3.5](#35-admission)). A request to the bare definition id of a
+  `per_user` container is `404`.
+- **The instance environment.** An instance is created only by a request that carries
+  **`X-OP-Instance-Env`**, base64 of a JSON object `{name: value}` (names `[A-Za-z_][A-Za-z0-9_]*`, at
+  most 128 characters; a value may hold no NUL or other control character except tab, newline and
+  carriage return; the decoded document is at most 128 KiB; otherwise `400 router.bad_instance_env`).
+  That holds the largest environment bounded credentials produce (ten values of 4096 bytes, about
+  82 KiB even if every byte is escaped) beside the identity variables, and the router's 256 KiB budget
+  for **all** headers together fits its base64 with room to spare: a header set over that budget is
+  answered `431` by the HTTP server itself, without the router's marker.
+  A request for an instance that does not exist and carries no header is answered `409
+  instance_env_required`; the gateway then retries once with the header. An existing instance ignores
+  the header entirely: a malformed one is refused only when the instance has to be created. The values
+  become the instance's secrets: masked in its logs, never printed, **never forwarded to the container
+  as a header, never logged, never written to the agent's disk cache** (they live in the runtime's
+  memory only, and the instance table forgets them when the instance stops). A name the definition
+  already sets in `env` or `secrets` keeps the definition's value: the header cannot override it.
+  Concurrent first requests for one key create one instance.
+- **Limit and lifecycle.** At `max_instances` (default 20) the least recently used **idle** instance
+  (running, no in-flight request, no open connection, nobody waiting) is stopped to make room; with
+  none idle the request is `503 container.unavailable` / `instance_limit`. An evicted instance counts
+  toward `max_instances` until its container is removed, so the request that evicted it is answered
+  `503` / `instance_stopping` too (retry), as is any request for an instance that is being stopped
+  (an idle stop, an exit or crash, a failed start: answered at once, never queued behind the stop) and
+  any request waiting on an instance whose definition's `spec_hash` changed. A
+  definition under `force_stopped` (or `manual` without `force_running`) stops its running instances
+  and refuses new ones with that reason; a document container whose id is shaped like an instance
+  name (`<x>-u-<24 hex>`) is ignored. An instance that idles out, crashes or fails to
+  start disappears; the next request meets "no instance" and brings the environment again. A change
+  of the definition's `spec_hash`, or its removal, removes its instances. After an agent restart the
+  adoption sweep removes leftover instance containers (they are not in the document).
+- **Status.** The sample's container entry gains `instances`, `[{key, state, last_used}]` in key
+  order, for a `per_user` container; a last-used time alone does not ring an immediate sample.
+
+### 4.6 Stdio MCP containers: the relay
+
+An `mcp` container with `transport` **`stdio`** speaks MCP over its process's stdin and stdout and
+serves no port ([MCP Gateway §16](mcp-gateway.md),
+[ADR-170](../09-architecture-decisions.md#adr-170--the-agent-bridges-stdio-mcp-servers-as-a-raw-message-relay-one-relay-per-instance)).
+The agent bridges it as a **raw message relay, not an MCP server**: it uses no MCP library and
+parses nothing.
+
+- **Opening.** The gateway sends `GET /c/<id>/stdio` (or `/c/<id>/u/<key>/stdio` for a per-user
+  instance, created as in [§4.5](#45-mcp-containers-the-moved-jwt-and-per-user-instances)) with
+  `Connection: Upgrade` and `Upgrade: op-mcp-stdio`. The router ensures the container (it starts
+  without a port and is `running` as soon as Docker runs it: there is nothing to probe), attaches to
+  it and answers **`101 Switching Protocols`**; from then on the connection carries bytes both ways,
+  newline-delimited JSON-RPC by the endpoints' convention: what the gateway writes goes to stdin,
+  what stdout produces comes back. A failed attach is still an ordinary answer (`503
+  container.unavailable` / `upstream_unreachable`).
+- **Refusals.** The relay path without that upgrade (another method, another or a missing
+  `Upgrade` token, no `upgrade` in `Connection`) is `400 router.upgrade_required`; any other path of
+  a stdio container is `400 router.stdio_only`. A relay request on a connection the router cannot
+  take over (not HTTP/1.1) is `505 router.http1_required`. All three are answered before the
+  container is started or restarted. For every other container `/stdio` is an ordinary path.
+- **Docker.** The agent attaches with a hijacked `POST /containers/{id}/attach?stream=1&stdin=1&stdout=1&stderr=0`
+  and demultiplexes the stdout frames. Closing an attach leaves the process's stdin open
+  (`StdinOnce` false), so a later attach reaches the same process.
+- **One relay per instance.** A new relay to the same container or instance closes the previous
+  relay's connection and, when the process has been attached before (by an earlier relay, or
+  because it was adopted after an agent restart), **restarts the container** (`POST
+  /containers/{id}/restart`, 2 s grace) before it attaches, so a fresh `initialize` always meets a
+  fresh process. The first relay to a freshly started container attaches without a restart. Most
+  stdio images run node or python as PID 1 without a `SIGTERM` handler, so a reopen usually waits the
+  full 2 s before the kill. A relay restart is not a crash: it does not count as a restart in the
+  status, the exit monitor ignores the process's brief stop (including a reading dockerd took during
+  the stop that arrives after the restart), and the container's log marks it with a `stopped` and a
+  `started` event, so two processes' stderr can be told apart.
+- **Lifetime.** A relay pins its container against the idle stop for its whole life, like any
+  upgraded connection, and is closed when the router stops, the router token rotates or the
+  container is stopped (force stop, spec change, removal). When the process's stdout ends on its
+  own, the agent inspects the container at once: a process that **exited ends its instance** (a
+  per-user instance disappears, and the next request brings the environment again and gets a new
+  process; a shared stdio container takes the crash path, so the next request starts it after the
+  backoff).
+- **Logs: never stdout, neither in the log hub nor on disk.** Stdout is the JSON-RPC stream, with
+  tool results and output derived from a per-user instance's credentials. The container runs with
+  the log driver **`none`**, because any other driver (`json-file`, `journald`, …) would copy that
+  stream to the host's disk for the container's life, whatever the agent asks for, and `json-file`
+  does not even rotate by default. With no driver there is no `GET /logs` either, so the agent reads
+  **stderr from its own attach** (`attach?stream=1&stdin=0&stdout=0&stderr=1`), separate from the
+  relay's stdin/stdout attach (Docker allows several at once; the stderr attach neither writes stdin
+  nor reads stdout). The first stderr attach is made between create and start, so nothing the process
+  writes is missed. The attach ends when the process stops; the follower re-attaches at once, and an
+  attach to a stopped container waits for its next start, so a relay restart's new process is
+  followed from its start. A crashed or idled container gets a new container and a new pre-start
+  attach. After an agent restart the adopted container is attached anew: what it wrote while no
+  agent was attached is gone (there is no log to replay). Any stdout frame that still arrives is
+  dropped. Stderr is logged and masked as for any container ([§6](#6-logs)); `docker logs` shows
+  nothing for a stdio container.
 
 ## 5. The container URL
 
@@ -635,7 +765,9 @@ stream (`workload_log_config` `{"container_ids": […], "epochs": {id: n}}`, alw
 the last viewer leaving stops it, and at most 64 containers of one server can be watched at once
 (`503 container.logs_too_many`).
 
-The agent follows each running container's log and keeps a byte-bounded ring of 256 KiB per container
+The agent follows each running container's log (for a `stdio` MCP container stderr only, from an attach,
+because it runs with the log driver `none` so that its stdout, the relayed JSON-RPC stream, never reaches
+the hub or the disk, [§4.6](#46-stdio-mcp-containers-the-relay)) and keeps a byte-bounded ring of 256 KiB per container
 (whether or not anyone watches) and a 64 KiB live queue per watched container, and sends
 `workload_log` frames `{container_id, scrollback, more, entries: [{at, stream, text, event?,
 exit_code?}]}`. `stream` is `stdout`, `stderr` or `event`; events are the closed set `started`,
