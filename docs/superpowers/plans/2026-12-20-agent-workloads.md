@@ -299,6 +299,7 @@
   - Routes: `GET|POST /api/portal/agents`, `GET|PATCH|DELETE /api/portal/agents/{id}`, `PUT /api/portal/agents/{id}/resource-groups`. The usable list for the chat picker is `GET /api/portal/agents?usable=1`.
 
 - [ ] **Step 1: Write failing tests**
+  - `TestApprovalWaitSecondsRange`: 59 and 3501 → `agents.timeout_invalid`; 0 → the default 3300.
   - `TestCreateAgentTemplateCreatesAgentContainer`: the container has `workload_type=agent`, `on_demand`, no port, the copied idle timeout, and the template defaults from Global Constraints.
   - `TestAgentTemplateValidation`: table of each code above.
   - `TestUsableAgentTemplates`:
@@ -586,7 +587,7 @@
     - template `auto_reject` → `denied_by_user` at once.
   - Calls without a run token are unchanged.
   - The instance env gains `CODEX_CONFIG={"mcp_servers":{"gateway":{"tool_timeout_sec":3600}}}` (Codex's default is 60 s). The implementer verifies against the pinned codex-acp version that the key applies to a server passed in ACP `session/new`, uses the equivalent if not, and records the result in the agent-workloads doc.
-  - The wait is capped by the template's `approval_wait_seconds` (default 3300, valid 60–3500; add the field, column and validation `agents.timeout_invalid` to Tasks 1 and 6 if they are already done, otherwise in this task). On expiry the call ends with the MCP tool error `approval_timeout`, and the hub withdraws the request in every frontend with `agent_permission_resolved`. The `/mcp` response has no write deadline while it waits.
+  - The wait is capped by the template's `approval_wait_seconds` (default 3300, valid 60–3500; the column comes from Task 1 and the validation from Task 6). On expiry the call ends with the MCP tool error `approval_timeout`, and the hub withdraws the request in every frontend with `agent_permission_resolved`. The `/mcp` response has no write deadline while it waits.
   - If the agent drops the HTTP request while it waits (request context done), the hub withdraws the request the same way.
 
 - [ ] **Step 1: Write failing tests**
