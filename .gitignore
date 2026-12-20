@@ -25,6 +25,9 @@ gateway/backend/coverage.out
 server-agent/coverage.out
 gateway-connect/coverage.out
 
+# Binary a plain `go build` writes into the gateway module root
+gateway/backend/gateway
+
 # macOS
 .DS_Store
 
