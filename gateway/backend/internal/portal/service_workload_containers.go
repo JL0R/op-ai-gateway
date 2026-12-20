@@ -141,7 +141,7 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	switch req.WorkloadType {
 	case "":
 		req.WorkloadType = routing.WorkloadTypeGeneric
-	case routing.WorkloadTypeGeneric, routing.WorkloadTypeMcp:
+	case routing.WorkloadTypeGeneric, routing.WorkloadTypeMcp, routing.WorkloadTypeAgent:
 	default:
 		return ErrContainerWorkloadTypeInvalid
 	}
@@ -172,6 +172,16 @@ func validateContainerRun(req *WorkloadContainerRequest, checkSlug bool) error {
 	if checkSlug && !containerSlugPattern.MatchString(req.Slug) {
 		return ErrContainerSlugInvalid
 	}
+	if req.WorkloadType == routing.WorkloadTypeAgent {
+		// An agent runs on demand, one instance per session, and publishes no
+		// port; an unset mode is on_demand, any other is refused.
+		if req.Mode == "" {
+			req.Mode = routing.WorkloadModeOnDemand
+		}
+		if req.Mode != routing.WorkloadModeOnDemand || req.Port != nil {
+			return ErrContainerAgentModeInvalid
+		}
+	}
 	if !containerImagePattern.MatchString(req.Image) || strings.ContainsAny(req.Image, " \t\r\n") {
 		return ErrContainerImageDigestRequired
 	}
@@ -184,7 +194,7 @@ func validateContainerRun(req *WorkloadContainerRequest, checkSlug bool) error {
 		return ErrContainerPortInvalid
 	}
 	// An MCP container over stdio has no port, so on_demand needs none for it.
-	if req.Mode == routing.WorkloadModeOnDemand && req.Port == nil && req.WorkloadType != routing.WorkloadTypeMcp {
+	if req.Mode == routing.WorkloadModeOnDemand && req.Port == nil && req.WorkloadType != routing.WorkloadTypeMcp && req.WorkloadType != routing.WorkloadTypeAgent {
 		return ErrContainerPortRequiredForOnDemand
 	}
 	return nil

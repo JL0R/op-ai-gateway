@@ -256,9 +256,11 @@ var (
 	// ErrMcpContainerInUse a definition already behind another MCP server;
 	// ErrMcpContainerImmutable a changed container_id; ErrMcpPerUserNotPinnable
 	// a per_user server on a pinned definition. The identity/transport and
-	// credential-declaration errors are the mcpconf ones.
+	// credential-declaration errors are the mcpconf ones. ErrContainerAgentModeInvalid
+	// is an agent definition that is not on_demand or has a port.
 	ErrContainerMcpNotLinkable      = errors.New("container.mcp_not_linkable")
 	ErrContainerWorkloadTypeInvalid = errors.New("container.workload_type_invalid")
+	ErrContainerAgentModeInvalid    = errors.New("container.agent_mode_invalid")
 	ErrMcpAgentUnsupported          = errors.New("mcp.agent_unsupported")
 	ErrMcpContainerNotMcp           = errors.New("mcp.container_not_mcp")
 	ErrMcpContainerInUse            = errors.New("mcp.container_in_use")

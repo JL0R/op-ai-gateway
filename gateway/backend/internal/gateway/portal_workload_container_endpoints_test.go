@@ -272,7 +272,7 @@ func TestContainerEnergyAPI(t *testing.T) {
 		if err := env.srv.Routes.AddWorkloadEnergyCPU(ctx, routing.WorkloadEnergyBucket{ContainerID: c.ID, ServerID: "srv_wl", BucketStart: start, CPUSeconds: 1, HostBusySeconds: 2}); err != nil {
 			t.Fatal(err)
 		}
-		if err := env.srv.Routes.PriceWorkloadEnergyBucket(ctx, c.ID, start, float64(i+1), 0, routing.WorkloadEnergyMeasured); err != nil {
+		if err := env.srv.Routes.PriceWorkloadEnergyBucket(ctx, c.ID, "", start, float64(i+1), 0, routing.WorkloadEnergyMeasured); err != nil {
 			t.Fatal(err)
 		}
 	}

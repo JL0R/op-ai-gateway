@@ -11,23 +11,23 @@ import (
 	"time"
 )
 
-const workloadEnergyColumns = `container_id, container_name, server_id, server_name, bucket_start,
+const workloadEnergyColumns = `container_id, instance_key, container_name, server_id, server_name, bucket_start,
 	cpu_seconds, host_busy_seconds, energy_wh, energy_marginal_wh, energy_source`
 
-// AddWorkloadEnergyCPU upserts the bucket (container, UTC minute): the CPU and
+// AddWorkloadEnergyCPU upserts the bucket (container, instance key, UTC minute): the CPU and
 // host busy seconds add to what is stored, and the bucket is (re)opened
 // unpriced so it is priced over its new totals. Names already stored win over
 // the new ones (they were copied at the first write).
 func (s *SQLStore) AddWorkloadEnergyCPU(ctx context.Context, b routing.WorkloadEnergyBucket) error {
 	_, err := s.exec(ctx, `insert into workload_container_energy (`+workloadEnergyColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, 0, 0, '')
+		values (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '')
 		on conflict (container_id, instance_key, bucket_start) do update set
 			cpu_seconds = workload_container_energy.cpu_seconds + excluded.cpu_seconds,
 			host_busy_seconds = workload_container_energy.host_busy_seconds + excluded.host_busy_seconds,
 			container_name = coalesce(workload_container_energy.container_name, excluded.container_name),
 			server_name = coalesce(workload_container_energy.server_name, excluded.server_name),
 			energy_wh = 0, energy_marginal_wh = 0, energy_source = ''`,
-		b.ContainerID, nullString(b.ContainerName), b.ServerID, nullString(b.ServerName),
+		b.ContainerID, b.InstanceKey, nullString(b.ContainerName), b.ServerID, nullString(b.ServerName),
 		b.BucketStart.UTC().Truncate(time.Minute), b.CPUSeconds, b.HostBusySeconds)
 	if err != nil {
 		return fmt.Errorf("add workload energy cpu: %w", err)
@@ -36,38 +36,39 @@ func (s *SQLStore) AddWorkloadEnergyCPU(ctx context.Context, b routing.WorkloadE
 }
 
 // UnpricedWorkloadEnergyBuckets returns the buckets with an empty source whose
-// start lies in [notBefore, notAfter], oldest first, then by container id.
+// start lies in [notBefore, notAfter], oldest first, then by container id and
+// instance key.
 func (s *SQLStore) UnpricedWorkloadEnergyBuckets(ctx context.Context, notBefore, notAfter time.Time, limit int) ([]routing.WorkloadEnergyBucket, error) {
 	if limit <= 0 {
 		limit = routing.DefaultWorkloadEnergyBatch
 	}
 	return s.listWorkloadEnergy(ctx, `select `+workloadEnergyColumns+` from workload_container_energy
 		where energy_source = '' and bucket_start >= ? and bucket_start <= ?
-		order by bucket_start, container_id
+		order by bucket_start, container_id, instance_key
 		limit ?`, notBefore, notAfter, limit)
 }
 
 // UnpricedWorkloadEnergyBucketsAfter pages the unpriced buckets by
-// (bucket_start, container_id), strictly after the given pair, up to
-// notAfter.
-func (s *SQLStore) UnpricedWorkloadEnergyBucketsAfter(ctx context.Context, afterStart time.Time, afterContainerID string, notAfter time.Time, limit int) ([]routing.WorkloadEnergyBucket, error) {
+// (bucket_start, container_id, instance_key), strictly after the given triple,
+// up to notAfter.
+func (s *SQLStore) UnpricedWorkloadEnergyBucketsAfter(ctx context.Context, afterStart time.Time, afterContainerID, afterInstanceKey string, notAfter time.Time, limit int) ([]routing.WorkloadEnergyBucket, error) {
 	if limit <= 0 {
 		limit = routing.DefaultWorkloadEnergyBatch
 	}
 	return s.listWorkloadEnergy(ctx, `select `+workloadEnergyColumns+` from workload_container_energy
 		where energy_source = '' and bucket_start >= ? and bucket_start <= ?
-			and (bucket_start > ? or container_id > ?)
-		order by bucket_start, container_id
-		limit ?`, afterStart, notAfter, afterStart, afterContainerID, limit)
+			and (bucket_start > ? or container_id > ? or (container_id = ? and instance_key > ?))
+		order by bucket_start, container_id, instance_key
+		limit ?`, afterStart, notAfter, afterStart, afterContainerID, afterContainerID, afterInstanceKey, limit)
 }
 
 // PriceWorkloadEnergyBucket stamps one bucket's energy and source; an unknown
 // bucket is a no-op.
-func (s *SQLStore) PriceWorkloadEnergyBucket(ctx context.Context, containerID string, bucketStart time.Time, wh, marginalWh float64, source string) error {
+func (s *SQLStore) PriceWorkloadEnergyBucket(ctx context.Context, containerID, instanceKey string, bucketStart time.Time, wh, marginalWh float64, source string) error {
 	_, err := s.exec(ctx, `update workload_container_energy
 		set energy_wh = ?, energy_marginal_wh = ?, energy_source = ?
-		where container_id = ? and bucket_start = ?`,
-		wh, marginalWh, source, containerID, bucketStart.UTC().Truncate(time.Minute))
+		where container_id = ? and instance_key = ? and bucket_start = ?`,
+		wh, marginalWh, source, containerID, instanceKey, bucketStart.UTC().Truncate(time.Minute))
 	if err != nil {
 		return fmt.Errorf("price workload energy bucket: %w", err)
 	}
@@ -78,11 +79,11 @@ func (s *SQLStore) PriceWorkloadEnergyBucket(ctx context.Context, containerID st
 func (s *SQLStore) WorkloadEnergyBuckets(ctx context.Context, serverID string, from, to time.Time) ([]routing.WorkloadEnergyBucket, error) {
 	return s.listWorkloadEnergy(ctx, `select `+workloadEnergyColumns+` from workload_container_energy
 		where server_id = ? and bucket_start >= ? and bucket_start < ?
-		order by bucket_start, container_id`, serverID, from, to)
+		order by bucket_start, container_id, instance_key`, serverID, from, to)
 }
 
 // WorkloadEnergyDaily sums a container's buckets starting in [from, to) per
-// UTC day. The source rank (0 measured .. 3 not priced yet) picks the day's
+// UTC day, the container's own buckets and every instance's together. The source rank (0 measured .. 3 not priced yet) picks the day's
 // weakest source.
 func (s *SQLStore) WorkloadEnergyDaily(ctx context.Context, containerID string, from, to time.Time) ([]routing.WorkloadEnergyBucket, error) {
 	day := s.dl.localDayExpr("bucket_start", 0)
@@ -134,7 +135,7 @@ func (s *SQLStore) listWorkloadEnergy(ctx context.Context, q string, args ...any
 	for rows.Next() {
 		var b routing.WorkloadEnergyBucket
 		var name, serverName sql.NullString
-		if err := rows.Scan(&b.ContainerID, &name, &b.ServerID, &serverName, &b.BucketStart,
+		if err := rows.Scan(&b.ContainerID, &b.InstanceKey, &name, &b.ServerID, &serverName, &b.BucketStart,
 			&b.CPUSeconds, &b.HostBusySeconds, &b.EnergyWh, &b.EnergyMarginalWh, &b.EnergySource); err != nil {
 			return nil, fmt.Errorf("scan workload energy: %w", err)
 		}

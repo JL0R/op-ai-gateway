@@ -41,14 +41,25 @@ const (
 // workloadCPUDelta is CPU time a container used in one UTC minute, with the
 // host's busy CPU time over the same interval.
 type workloadCPUDelta struct {
-	ContainerID     string
+	ContainerID string
+	// InstanceKey is the instance the CPU time belongs to; empty for the
+	// container itself.
+	InstanceKey     string
 	BucketStart     time.Time
 	CPUSeconds      float64
 	HostBusySeconds float64
 }
 
-// workloadCPUReading is a container's last cumulative CPU reading, plus its
-// definition's name once looked up (named) for the current series.
+// workloadReadingKey names one counter series: a container (empty instance
+// key) or one instance of it.
+type workloadReadingKey struct {
+	containerID string
+	instanceKey string
+}
+
+// workloadCPUReading is a container's (or instance's) last cumulative CPU
+// reading, plus its definition's name once looked up (named) for the current
+// series.
 type workloadCPUReading struct {
 	dockerID string
 	cpuNanos uint64
@@ -62,7 +73,7 @@ type workloadCPUReading struct {
 type workloadCPUServer struct {
 	hostBusy   uint64
 	hostAt     time.Time
-	containers map[string]*workloadCPUReading
+	containers map[workloadReadingKey]*workloadCPUReading
 }
 
 // workloadCPUAccumulator turns the agents' cumulative container and host CPU
@@ -81,11 +92,12 @@ type workloadCPUAccumulator struct {
 	warned map[string]time.Time
 }
 
-// workloadPendingKey is one open bucket: a container's UTC minute (Unix
-// seconds) on a server.
+// workloadPendingKey is one open bucket: a container's (or one instance's) UTC
+// minute (Unix seconds) on a server.
 type workloadPendingKey struct {
 	serverID    string
 	containerID string
+	instanceKey string
 	minute      int64
 }
 
@@ -147,18 +159,26 @@ func (a *workloadCPUAccumulator) observe(serverID string, caps *portal.WorkloadC
 	at = at.UTC()
 	host := st.advanceHost(caps.HostCPUBusyNanos, at)
 
-	seen := make(map[string]bool, len(caps.Containers))
+	seen := make(map[workloadReadingKey]bool, len(caps.Containers))
 	var out []workloadCPUDelta
 	for _, c := range caps.Containers {
-		if c.DockerID == "" || c.CPUNanos == 0 {
-			continue // no series without a Docker id and a reading
+		if c.DockerID != "" && c.CPUNanos != 0 { // no series without a Docker id and a reading
+			seen[workloadReadingKey{containerID: c.ID}] = true
+			out = append(out, st.advanceContainer(c, at, host)...)
 		}
-		seen[c.ID] = true
-		out = append(out, st.advanceContainer(c, at, host)...)
+		// An agent or per-user parent runs no container of its own (no
+		// reading); its instances are the series, counted exactly once here.
+		for _, inst := range c.Instances {
+			if inst.CPUNanos == 0 {
+				continue
+			}
+			seen[workloadReadingKey{containerID: c.ID, instanceKey: inst.Key}] = true
+			out = append(out, st.advanceInstance(c.ID, inst, at, host)...)
+		}
 	}
-	for id := range st.containers {
-		if !seen[id] {
-			delete(st.containers, id)
+	for key := range st.containers {
+		if !seen[key] {
+			delete(st.containers, key)
 		}
 	}
 	return out
@@ -171,7 +191,7 @@ func (a *workloadCPUAccumulator) serverLocked(serverID string) *workloadCPUServe
 	}
 	st := a.servers[serverID]
 	if st == nil {
-		st = &workloadCPUServer{containers: map[string]*workloadCPUReading{}}
+		st = &workloadCPUServer{containers: map[workloadReadingKey]*workloadCPUReading{}}
 		a.servers[serverID] = st
 	}
 	return st
@@ -209,37 +229,48 @@ func (st *workloadCPUServer) advanceHost(busyNanos uint64, at time.Time) workloa
 // returns its per-minute deltas since the stored one in the same series
 // (none for a new series, an out-of-order reading or without a host rate).
 func (st *workloadCPUServer) advanceContainer(c portal.WorkloadContainerStatus, at time.Time, host workloadHostRate) []workloadCPUDelta {
-	prev := st.containers[c.ID]
-	if prev != nil && prev.dockerID == c.DockerID && !at.After(prev.at) {
+	return st.advance(workloadReadingKey{containerID: c.ID}, c.DockerID, c.State, c.CPUNanos, at, host)
+}
+
+// advanceInstance is advanceContainer for one instance of container id. An
+// instance has no Docker id of its own in the sample: a restart shows as a
+// counter that went backwards, which starts a new series.
+func (st *workloadCPUServer) advanceInstance(id string, inst portal.WorkloadInstanceStatus, at time.Time, host workloadHostRate) []workloadCPUDelta {
+	return st.advance(workloadReadingKey{containerID: id, instanceKey: inst.Key}, "", inst.State, inst.CPUNanos, at, host)
+}
+
+func (st *workloadCPUServer) advance(key workloadReadingKey, dockerID, state string, cpuNanos uint64, at time.Time, host workloadHostRate) []workloadCPUDelta {
+	prev := st.containers[key]
+	if prev != nil && prev.dockerID == dockerID && !at.After(prev.at) {
 		return nil // out of order: keep the newer reading
 	}
-	cur := &workloadCPUReading{dockerID: c.DockerID, cpuNanos: c.CPUNanos, at: at}
-	st.containers[c.ID] = cur
-	if prev == nil || prev.dockerID != c.DockerID {
+	cur := &workloadCPUReading{dockerID: dockerID, cpuNanos: cpuNanos, at: at}
+	st.containers[key] = cur
+	if prev == nil || prev.dockerID != dockerID {
 		return nil
 	}
 	cur.name, cur.named = prev.name, prev.named
-	cpu, ok := counterDelta(prev.cpuNanos, c.CPUNanos, prev.at, at)
+	cpu, ok := counterDelta(prev.cpuNanos, cpuNanos, prev.at, at)
 	if !ok || !host.ok {
 		return nil
 	}
 	cpuRate := cpu / at.Sub(prev.at).Seconds()
 	from := maxTime(prev.at, host.from) // the span both counters cover
-	return splitWorkloadCPU(c, from, at, cpuRate, host.rate)
+	return splitWorkloadCPU(key, state, from, at, cpuRate, host.rate)
 }
 
 // splitWorkloadCPU splits a container's CPU and the host's busy rate over
 // [from, at) into per-minute pieces by time proportion. A piece without CPU
 // time is kept only for a running container while the host was busy.
-func splitWorkloadCPU(c portal.WorkloadContainerStatus, from, at time.Time, cpuRate, hostRate float64) []workloadCPUDelta {
+func splitWorkloadCPU(key workloadReadingKey, state string, from, at time.Time, cpuRate, hostRate float64) []workloadCPUDelta {
 	var out []workloadCPUDelta
 	for m := from.Truncate(time.Minute); m.Before(at); m = m.Add(time.Minute) {
 		pieceS := overlapSeconds(from, at, m, m.Add(time.Minute))
 		if pieceS <= 0 {
 			continue
 		}
-		d := workloadCPUDelta{ContainerID: c.ID, BucketStart: m, CPUSeconds: cpuRate * pieceS, HostBusySeconds: hostRate * pieceS}
-		if d.CPUSeconds > 0 || (d.HostBusySeconds > 0 && c.State == workloadContainerRunning) {
+		d := workloadCPUDelta{ContainerID: key.containerID, InstanceKey: key.instanceKey, BucketStart: m, CPUSeconds: cpuRate * pieceS, HostBusySeconds: hostRate * pieceS}
+		if d.CPUSeconds > 0 || (d.HostBusySeconds > 0 && state == workloadContainerRunning) {
 			out = append(out, d)
 		}
 	}
@@ -248,11 +279,11 @@ func splitWorkloadCPU(c portal.WorkloadContainerStatus, from, at time.Time, cpuR
 
 // name returns the cached definition name of a container in its current
 // series, if one was looked up.
-func (a *workloadCPUAccumulator) name(serverID, containerID string) (string, bool) {
+func (a *workloadCPUAccumulator) name(serverID string, key workloadReadingKey) (string, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if st := a.servers[serverID]; st != nil {
-		if r := st.containers[containerID]; r != nil && r.named {
+		if r := st.containers[key]; r != nil && r.named {
 			return r.name, true
 		}
 	}
@@ -260,11 +291,11 @@ func (a *workloadCPUAccumulator) name(serverID, containerID string) (string, boo
 }
 
 // rememberName caches a container's definition name for its current series.
-func (a *workloadCPUAccumulator) rememberName(serverID, containerID, name string) {
+func (a *workloadCPUAccumulator) rememberName(serverID string, key workloadReadingKey, name string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if st := a.servers[serverID]; st != nil {
-		if r := st.containers[containerID]; r != nil {
+		if r := st.containers[key]; r != nil {
 			r.name, r.named = name, true
 		}
 	}
@@ -278,7 +309,7 @@ func (a *workloadCPUAccumulator) addPending(b routing.WorkloadEnergyBucket) {
 	if a.pending == nil {
 		a.pending = map[workloadPendingKey]*routing.WorkloadEnergyBucket{}
 	}
-	key := workloadPendingKey{serverID: b.ServerID, containerID: b.ContainerID, minute: b.BucketStart.Unix()}
+	key := workloadPendingKey{serverID: b.ServerID, containerID: b.ContainerID, instanceKey: b.InstanceKey, minute: b.BucketStart.Unix()}
 	cur := a.pending[key]
 	if cur == nil {
 		cp := b
@@ -297,7 +328,7 @@ func (a *workloadCPUAccumulator) addPending(b routing.WorkloadEnergyBucket) {
 
 // takeClosed removes and returns the open buckets whose minute ended at or
 // before until, of serverID or, for "", of every server; ordered by minute,
-// server and container.
+// server, container and instance key.
 func (a *workloadCPUAccumulator) takeClosed(serverID string, until time.Time) []routing.WorkloadEnergyBucket {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -316,7 +347,10 @@ func (a *workloadCPUAccumulator) takeClosed(serverID string, until time.Time) []
 		if out[i].ServerID != out[j].ServerID {
 			return out[i].ServerID < out[j].ServerID
 		}
-		return out[i].ContainerID < out[j].ContainerID
+		if out[i].ContainerID != out[j].ContainerID {
+			return out[i].ContainerID < out[j].ContainerID
+		}
+		return out[i].InstanceKey < out[j].InstanceKey
 	})
 	return out
 }
@@ -332,8 +366,9 @@ func (s *Server) noteWorkloadCPU(ctx context.Context, server routing.AIServer, c
 	}
 	for _, d := range s.workloadCPU.observe(server.ID, caps, at) {
 		s.workloadCPU.addPending(routing.WorkloadEnergyBucket{
-			ContainerID: d.ContainerID, ContainerName: s.workloadContainerName(ctx, server.ID, d.ContainerID),
-			ServerID: server.ID, ServerName: server.Name, BucketStart: d.BucketStart,
+			ContainerID: d.ContainerID, InstanceKey: d.InstanceKey,
+			ContainerName: s.workloadContainerName(ctx, server.ID, workloadReadingKey{containerID: d.ContainerID, instanceKey: d.InstanceKey}),
+			ServerID:      server.ID, ServerName: server.Name, BucketStart: d.BucketStart,
 			CPUSeconds: d.CPUSeconds, HostBusySeconds: d.HostBusySeconds,
 		})
 	}
@@ -441,19 +476,19 @@ func (a *workloadCPUAccumulator) warnDue(serverID string, now time.Time) bool {
 // workloadContainerName is the definition's name, looked up once per series.
 // A deleted definition caches the empty name (the bucket's stored name is
 // kept); a failed lookup is retried with the next delta.
-func (s *Server) workloadContainerName(ctx context.Context, serverID, containerID string) string {
-	if name, ok := s.workloadCPU.name(serverID, containerID); ok {
+func (s *Server) workloadContainerName(ctx context.Context, serverID string, key workloadReadingKey) string {
+	if name, ok := s.workloadCPU.name(serverID, key); ok {
 		return name
 	}
-	c, err := s.Routes.WorkloadContainer(ctx, containerID)
+	c, err := s.Routes.WorkloadContainer(ctx, key.containerID)
 	switch {
 	case err == nil:
-		s.workloadCPU.rememberName(serverID, containerID, c.Name)
+		s.workloadCPU.rememberName(serverID, key, c.Name)
 		return c.Name
 	case errors.Is(err, store.ErrNotFound):
-		s.workloadCPU.rememberName(serverID, containerID, "")
+		s.workloadCPU.rememberName(serverID, key, "")
 	default:
-		slog.Debug("workload energy: container lookup failed", "container_id", containerID, "err", err)
+		slog.Debug("workload energy: container lookup failed", "container_id", key.containerID, "err", err)
 	}
 	return ""
 }
@@ -612,24 +647,26 @@ func priceWorkloadEnergyBucket(b routing.WorkloadEnergyBucket, samples []routing
 }
 
 // workloadEnergyCursor is where the next pass resumes walking the unpriced
-// buckets inside the backfill window: after the bucket (start, containerID).
+// buckets inside the backfill window: after the bucket (start, containerID,
+// instanceKey).
 // The zero value restarts at the window's start.
 type workloadEnergyCursor struct {
 	mu          sync.Mutex
 	start       time.Time
 	containerID string
+	instanceKey string
 }
 
-func (c *workloadEnergyCursor) get() (time.Time, string) {
+func (c *workloadEnergyCursor) get() (time.Time, string, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.start, c.containerID
+	return c.start, c.containerID, c.instanceKey
 }
 
-func (c *workloadEnergyCursor) set(start time.Time, containerID string) {
+func (c *workloadEnergyCursor) set(start time.Time, containerID, instanceKey string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.start, c.containerID = start, containerID
+	c.start, c.containerID, c.instanceKey = start, containerID, instanceKey
 }
 
 // reconcileWorkloadEnergy prices the container buckets whose minute ended at
@@ -660,12 +697,12 @@ func (s *Server) reconcileWorkloadEnergy(ctx context.Context, now time.Time, set
 		p.price(ctx, b, true)
 	}
 
-	after, afterID := s.workloadEnergyCursor.get()
+	after, afterID, afterKey := s.workloadEnergyCursor.get()
 	if after.Before(notBefore) {
-		after, afterID = notBefore, ""
+		after, afterID, afterKey = notBefore, "", ""
 	}
 	for page := 0; page < workloadEnergyPagesPerPass; page++ {
-		rows, err := s.Routes.UnpricedWorkloadEnergyBucketsAfter(ctx, after, afterID, notAfter, workloadEnergyBatchLimit)
+		rows, err := s.Routes.UnpricedWorkloadEnergyBucketsAfter(ctx, after, afterID, afterKey, notAfter, workloadEnergyBatchLimit)
 		if err != nil {
 			slog.Debug("workload energy: list unpriced buckets failed", "err", err)
 			break
@@ -674,13 +711,13 @@ func (s *Server) reconcileWorkloadEnergy(ctx context.Context, now time.Time, set
 			p.price(ctx, b, false)
 		}
 		if len(rows) < workloadEnergyBatchLimit {
-			after, afterID = time.Time{}, ""
+			after, afterID, afterKey = time.Time{}, "", ""
 			break
 		}
 		last := rows[len(rows)-1]
-		after, afterID = last.BucketStart, last.ContainerID
+		after, afterID, afterKey = last.BucketStart, last.ContainerID, last.InstanceKey
 	}
-	s.workloadEnergyCursor.set(after, afterID)
+	s.workloadEnergyCursor.set(after, afterID, afterKey)
 }
 
 type workloadSamplesKey struct {
@@ -753,7 +790,7 @@ func (p *workloadPricer) price(ctx context.Context, b routing.WorkloadEnergyBuck
 			return
 		}
 	}
-	if err := p.s.Routes.PriceWorkloadEnergyBucket(ctx, b.ContainerID, b.BucketStart, wh, marginal, source); err != nil {
-		slog.Debug("workload energy: price bucket failed", "container_id", b.ContainerID, "err", err)
+	if err := p.s.Routes.PriceWorkloadEnergyBucket(ctx, b.ContainerID, b.InstanceKey, b.BucketStart, wh, marginal, source); err != nil {
+		slog.Debug("workload energy: price bucket failed", "container_id", b.ContainerID, "instance_key", b.InstanceKey, "err", err)
 	}
 }

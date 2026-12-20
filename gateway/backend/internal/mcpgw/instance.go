@@ -22,7 +22,18 @@ const instanceKeyLen = 24
 // A credentials or identity change gives a new key, so the old instance idles
 // out instead of serving stale values.
 func InstanceKey(containerID, userID string, credVersion int, identityHash string) string {
-	sum := sha256.Sum256([]byte(containerID + "|" + userID + "|" + strconv.Itoa(credVersion) + "|" + identityHash))
+	return instanceKeyOf(containerID, userID, strconv.Itoa(credVersion), identityHash)
+}
+
+// SessionInstanceKey addresses the instance of one agent session: the same
+// hash with "session:<id>" in the credentials-version position, so a session
+// never shares an instance with a per-user MCP server or another session.
+func SessionInstanceKey(containerID, userID, sessionID string) string {
+	return instanceKeyOf(containerID, userID, "session:"+sessionID, "")
+}
+
+func instanceKeyOf(containerID, userID, version, identityHash string) string {
+	sum := sha256.Sum256([]byte(containerID + "|" + userID + "|" + version + "|" + identityHash))
 	return hex.EncodeToString(sum[:])[:instanceKeyLen]
 }
 

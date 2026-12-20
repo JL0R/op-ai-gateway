@@ -143,7 +143,7 @@ func (s *Service) ResourceGroupContainerCandidates(ctx context.Context, principa
 	}
 	out := make([]WorkloadContainerDTO, 0, len(list))
 	for _, dto := range list {
-		if dto.State != containerStateServerMissingRole && dto.WorkloadType != routing.WorkloadTypeMcp {
+		if dto.State != containerStateServerMissingRole && dto.WorkloadType != routing.WorkloadTypeMcp && dto.WorkloadType != routing.WorkloadTypeAgent {
 			out = append(out, dto)
 		}
 	}
@@ -195,8 +195,8 @@ func (s *Service) ContainerAccess(ctx context.Context, principal auth.Token, slu
 	if err != nil {
 		return routing.WorkloadContainer{}, err
 	}
-	if c.WorkloadType == routing.WorkloadTypeMcp {
-		return routing.WorkloadContainer{}, ErrContainerNotFound // reached only through /mcp
+	if c.WorkloadType == routing.WorkloadTypeMcp || c.WorkloadType == routing.WorkloadTypeAgent {
+		return routing.WorkloadContainer{}, ErrContainerNotFound // reached only through /mcp, or the agent relay
 	}
 	managed := principal
 	managed.Scopes = slices.DeleteFunc(slices.Clone(principal.Scopes), func(scope string) bool { return scope == "system" })
@@ -239,8 +239,9 @@ const (
 	ContainerUnavailableForceStopped    = "force_stopped"
 	ContainerUnavailableNotPermitted    = "not_permitted"
 	// ContainerUnavailableAgentUnsupported: an mcp definition on an agent
-	// that does not declare workload_mcp (downgraded since the server was
-	// set up): its router would not move the JWT nor know /u/ or /stdio.
+	// that does not declare workload_mcp, or an agent definition on one that
+	// does not declare workload_agent (downgraded since the server was set
+	// up): its router would not know /u/ or /stdio.
 	ContainerUnavailableAgentUnsupported = "agent_unsupported"
 )
 
@@ -299,7 +300,7 @@ type ContainerRouterTarget struct {
 // the router token never crosses a LAN in the clear. Store errors are returned
 // as they are.
 func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContainer) (ContainerRouterTarget, error) {
-	if c.Port == nil && c.WorkloadType != routing.WorkloadTypeMcp {
+	if c.Port == nil && c.WorkloadType != routing.WorkloadTypeMcp && c.WorkloadType != routing.WorkloadTypeAgent {
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableNoPort)
 	}
 	srv, err := s.routes.AIServerByID(ctx, c.ServerID)
@@ -319,6 +320,9 @@ func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContaine
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableDockerNotUsable)
 	}
 	if routing.NormalizeWorkloadType(c.WorkloadType) == routing.WorkloadTypeMcp && !s.mcpAgentSupported(srv.ID) {
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentUnsupported)
+	}
+	if routing.NormalizeWorkloadType(c.WorkloadType) == routing.WorkloadTypeAgent && !s.agentWorkloadSupported(srv.ID) {
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentUnsupported)
 	}
 	if caps := s.workloadCapsOf(srv.ID); caps != nil {

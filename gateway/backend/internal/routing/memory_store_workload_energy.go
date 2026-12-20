@@ -13,6 +13,7 @@ import (
 
 type workloadEnergyKey struct {
 	containerID string
+	instanceKey string
 	minute      int64 // UTC minute start, Unix seconds
 }
 
@@ -25,11 +26,11 @@ func (m *MemoryStore) AddWorkloadEnergyCPU(_ context.Context, b WorkloadEnergyBu
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	start := workloadEnergyMinute(b.BucketStart)
-	key := workloadEnergyKey{containerID: b.ContainerID, minute: start.Unix()}
+	key := workloadEnergyKey{containerID: b.ContainerID, instanceKey: b.InstanceKey, minute: start.Unix()}
 	cur, ok := m.workloadEnergy[key]
 	if !ok {
 		cur = WorkloadEnergyBucket{
-			ContainerID: b.ContainerID, ContainerName: b.ContainerName,
+			ContainerID: b.ContainerID, InstanceKey: b.InstanceKey, ContainerName: b.ContainerName,
 			ServerID: b.ServerID, ServerName: b.ServerName, BucketStart: start,
 		}
 	}
@@ -51,7 +52,10 @@ func sortWorkloadEnergy(bs []WorkloadEnergyBucket) {
 		if !bs[i].BucketStart.Equal(bs[j].BucketStart) {
 			return bs[i].BucketStart.Before(bs[j].BucketStart)
 		}
-		return bs[i].ContainerID < bs[j].ContainerID
+		if bs[i].ContainerID != bs[j].ContainerID {
+			return bs[i].ContainerID < bs[j].ContainerID
+		}
+		return bs[i].InstanceKey < bs[j].InstanceKey
 	})
 }
 
@@ -79,7 +83,7 @@ func (m *MemoryStore) UnpricedWorkloadEnergyBuckets(_ context.Context, notBefore
 // UnpricedWorkloadEnergyBucketsAfter mirrors the SQL paging form: unpriced,
 // (start, container id) strictly after the given pair, start at most
 // notAfter, ordered and limited.
-func (m *MemoryStore) UnpricedWorkloadEnergyBucketsAfter(_ context.Context, afterStart time.Time, afterContainerID string, notAfter time.Time, limit int) ([]WorkloadEnergyBucket, error) {
+func (m *MemoryStore) UnpricedWorkloadEnergyBucketsAfter(_ context.Context, afterStart time.Time, afterContainerID, afterInstanceKey string, notAfter time.Time, limit int) ([]WorkloadEnergyBucket, error) {
 	if limit <= 0 {
 		limit = DefaultWorkloadEnergyBatch
 	}
@@ -90,7 +94,7 @@ func (m *MemoryStore) UnpricedWorkloadEnergyBucketsAfter(_ context.Context, afte
 		if b.EnergySource != "" || b.BucketStart.Before(afterStart) || b.BucketStart.After(notAfter) {
 			continue
 		}
-		if b.BucketStart.Equal(afterStart) && b.ContainerID <= afterContainerID {
+		if b.BucketStart.Equal(afterStart) && (b.ContainerID < afterContainerID || (b.ContainerID == afterContainerID && b.InstanceKey <= afterInstanceKey)) {
 			continue
 		}
 		out = append(out, b)
@@ -103,10 +107,10 @@ func (m *MemoryStore) UnpricedWorkloadEnergyBucketsAfter(_ context.Context, afte
 }
 
 // PriceWorkloadEnergyBucket stamps one bucket; an unknown bucket is a no-op.
-func (m *MemoryStore) PriceWorkloadEnergyBucket(_ context.Context, containerID string, bucketStart time.Time, wh, marginalWh float64, source string) error {
+func (m *MemoryStore) PriceWorkloadEnergyBucket(_ context.Context, containerID, instanceKey string, bucketStart time.Time, wh, marginalWh float64, source string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := workloadEnergyKey{containerID: containerID, minute: workloadEnergyMinute(bucketStart).Unix()}
+	key := workloadEnergyKey{containerID: containerID, instanceKey: instanceKey, minute: workloadEnergyMinute(bucketStart).Unix()}
 	cur, ok := m.workloadEnergy[key]
 	if !ok {
 		return nil
@@ -138,6 +142,7 @@ func (m *MemoryStore) WorkloadEnergyDaily(_ context.Context, containerID string,
 	defer m.mu.RUnlock()
 	days := map[int64]*WorkloadEnergyBucket{}
 	for _, b := range m.workloadEnergy {
+		// The container's own bucket and every instance's add up.
 		if b.ContainerID != containerID || b.BucketStart.Before(from) || !b.BucketStart.Before(to) {
 			continue
 		}

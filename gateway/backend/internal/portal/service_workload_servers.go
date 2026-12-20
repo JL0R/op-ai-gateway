@@ -90,6 +90,26 @@ type WorkloadContainerStatus struct {
 	DockerID    string
 	MemoryBytes uint64
 	CPUNanos    uint64
+	// Instances are the per-user or per-session instances of the container,
+	// with their own cumulative CPU and memory readings (0 = no reading).
+	Instances []WorkloadInstanceStatus
+}
+
+// WorkloadInstanceStatus is one instance of a per-user or agent container as
+// the agent reports it: the router's instance key, its agent state and its
+// cumulative readings. Instances feed the per-instance energy buckets.
+type WorkloadInstanceStatus struct {
+	Key         string
+	State       string
+	MemoryBytes uint64
+	CPUNanos    uint64
+}
+
+type workloadInstanceWire struct {
+	Key         string `json:"key"`
+	State       string `json:"state"`
+	MemoryBytes uint64 `json:"memory_bytes"`
+	CPUNanos    uint64 `json:"cpu_nanos"`
 }
 
 type workloadContainerWire struct {
@@ -103,6 +123,36 @@ type workloadContainerWire struct {
 	DockerID    string `json:"docker_id"`
 	MemoryBytes uint64 `json:"memory_bytes"`
 	CPUNanos    uint64 `json:"cpu_nanos"`
+	// Instances is decoded entry by entry (parseWorkloadInstances): one bad
+	// instance is dropped, not the container.
+	Instances json.RawMessage `json:"instances"`
+}
+
+// maxWorkloadInstanceEntries bounds the instances read per container.
+const maxWorkloadInstanceEntries = 512
+
+// parseWorkloadInstances reads a container's instance entries; an entry with
+// no key, an overlong or non-printable key, or an unknown state is dropped,
+// and so is a repeated key. An unparsable list is none.
+func parseWorkloadInstances(raw json.RawMessage) []WorkloadInstanceStatus {
+	var entries []json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	var out []WorkloadInstanceStatus
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		var w workloadInstanceWire
+		if len(out) >= maxWorkloadInstanceEntries || json.Unmarshal(entry, &w) != nil || w.Key == "" ||
+			len(w.Key) > maxWorkloadContainerIDLen || !slices.Contains(workloadAgentStates, w.State) || seen[w.Key] {
+			continue
+		}
+		if !slices.ContainsFunc([]rune(w.Key), func(r rune) bool { return !unicode.IsPrint(r) }) {
+			seen[w.Key] = true
+			out = append(out, WorkloadInstanceStatus(w))
+		}
+	}
+	return out
 }
 
 // parseWorkloadContainer validates one entry; false drops it.
@@ -132,6 +182,7 @@ func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool)
 	return WorkloadContainerStatus{
 		ID: w.ID, State: w.State, Reason: w.Reason, Since: since, Restarts: w.Restarts,
 		ExitCode: w.ExitCode, ImageDigest: w.ImageDigest, DockerID: w.DockerID, MemoryBytes: w.MemoryBytes, CPUNanos: w.CPUNanos,
+		Instances: parseWorkloadInstances(w.Instances),
 	}, true
 }
 
@@ -257,6 +308,7 @@ func cloneWorkloadCaps(c *WorkloadCaps) *WorkloadCaps {
 			code := *st.ExitCode
 			st.ExitCode = &code
 		}
+		st.Instances = slices.Clone(st.Instances)
 		out.Containers[i] = st
 	}
 	if len(c.Containers) == 0 {

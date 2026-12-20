@@ -335,3 +335,30 @@ func TestParseWorkloadCapsWrongTypedBusyKeepsContainers(t *testing.T) {
 		t.Fatalf("bad list: ok=%v caps=%+v", ok, caps)
 	}
 }
+
+// TestParseWorkloadCapsInstances: a container's instance entries carry their
+// key, state and cumulative readings; a bad or repeated entry is dropped on
+// its own and the clone does not share the slice.
+func TestParseWorkloadCapsInstances(t *testing.T) {
+	raw := `{"containers":[{"id":"ctr_agent","state":"stopped","instances":[
+		{"key":"k1","state":"running","last_used":"2026-12-20T10:00:00Z","cpu_nanos":7000000000,"memory_bytes":4096},
+		{"key":"k2","state":"stopped"},
+		{"key":"","state":"running"},
+		{"key":"k3","state":"flying"},
+		{"key":"k1","state":"running","cpu_nanos":1},
+		"junk"]}]}`
+	caps, ok := ParseWorkloadCaps(json.RawMessage(raw))
+	if !ok || len(caps.Containers) != 1 {
+		t.Fatalf("caps = %+v, ok=%v", caps, ok)
+	}
+	got := caps.Containers[0].Instances
+	want := []WorkloadInstanceStatus{{Key: "k1", State: "running", CPUNanos: 7000000000, MemoryBytes: 4096}, {Key: "k2", State: "stopped"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("instances = %+v, want %+v", got, want)
+	}
+	cp := cloneWorkloadCaps(caps)
+	cp.Containers[0].Instances[0].CPUNanos = 1
+	if caps.Containers[0].Instances[0].CPUNanos != 7000000000 {
+		t.Fatal("the clone shares the instance slice")
+	}
+}

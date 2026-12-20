@@ -203,7 +203,8 @@ func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
 // TestConformanceResourceGroupContainers on all three drivers; the container
 // fixture carries a distinct non-zero value in each optional column.
 // workload_container_energy round-trips every column through
-// TestConformanceWorkloadEnergyAddAndUpsert, ...UnpricedAndPrice and ...Daily,
+// TestConformanceWorkloadEnergyAddAndUpsert, ...UnpricedAndPrice, ...Daily and
+// ...PerInstance,
 // whose buckets carry distinct non-zero names, seconds and energy.
 func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
@@ -223,10 +224,7 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 		"workload_container_energy": {
 			seeded: []string{
 				"bucket_start", "container_id", "container_name", "cpu_seconds", "energy_marginal_wh", "energy_source",
-				"energy_wh", "host_busy_seconds", "server_id", "server_name",
-			},
-			ignored: map[string]string{
-				"instance_key": "migration 157 adds the column ahead of the per-session energy writer; every bucket written until then carries the empty key (pinned by TestMigration154To157)",
+				"energy_wh", "host_busy_seconds", "instance_key", "server_id", "server_name",
 			},
 		},
 	}

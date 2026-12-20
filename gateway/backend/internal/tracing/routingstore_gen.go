@@ -1828,7 +1828,7 @@ func (_d *RoutingStoreWithTracing) OpenRPCSessionsByMember(ctx context.Context, 
 	return _d.Store.OpenRPCSessionsByMember(ctx, memberServerID)
 }
 
-func (_d *RoutingStoreWithTracing) PriceWorkloadEnergyBucket(ctx context.Context, containerID string, bucketStart time.Time, wh float64, marginalWh float64, source string) (err error) {
+func (_d *RoutingStoreWithTracing) PriceWorkloadEnergyBucket(ctx context.Context, containerID string, instanceKey string, bucketStart time.Time, wh float64, marginalWh float64, source string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.PriceWorkloadEnergyBucket")
 	defer span.End()
 	defer func() {
@@ -1837,7 +1837,7 @@ func (_d *RoutingStoreWithTracing) PriceWorkloadEnergyBucket(ctx context.Context
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.Store.PriceWorkloadEnergyBucket(ctx, containerID, bucketStart, wh, marginalWh, source)
+	return _d.Store.PriceWorkloadEnergyBucket(ctx, containerID, instanceKey, bucketStart, wh, marginalWh, source)
 }
 
 func (_d *RoutingStoreWithTracing) PrincipalLimits(ctx context.Context, principalType string, principalID string) (l1 _sourceRouting.LimitConfig, b1 bool, err error) {
@@ -3520,7 +3520,7 @@ func (_d *RoutingStoreWithTracing) UnpricedWorkloadEnergyBuckets(ctx context.Con
 	return _d.Store.UnpricedWorkloadEnergyBuckets(ctx, notBefore, notAfter, limit)
 }
 
-func (_d *RoutingStoreWithTracing) UnpricedWorkloadEnergyBucketsAfter(ctx context.Context, afterStart time.Time, afterContainerID string, notAfter time.Time, limit int) (wa1 []_sourceRouting.WorkloadEnergyBucket, err error) {
+func (_d *RoutingStoreWithTracing) UnpricedWorkloadEnergyBucketsAfter(ctx context.Context, afterStart time.Time, afterContainerID string, afterInstanceKey string, notAfter time.Time, limit int) (wa1 []_sourceRouting.WorkloadEnergyBucket, err error) {
 	ctx, span := Start(ctx, "routing.Store.UnpricedWorkloadEnergyBucketsAfter")
 	defer span.End()
 	defer func() {
@@ -3529,7 +3529,7 @@ func (_d *RoutingStoreWithTracing) UnpricedWorkloadEnergyBucketsAfter(ctx contex
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.Store.UnpricedWorkloadEnergyBucketsAfter(ctx, afterStart, afterContainerID, notAfter, limit)
+	return _d.Store.UnpricedWorkloadEnergyBucketsAfter(ctx, afterStart, afterContainerID, afterInstanceKey, notAfter, limit)
 }
 
 func (_d *RoutingStoreWithTracing) UpdateAIServer(ctx context.Context, host _sourceRouting.AIServer) (err error) {

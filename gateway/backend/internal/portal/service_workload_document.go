@@ -53,7 +53,7 @@ type AgentWorkloadContainerDTO struct {
 	IdleTimeoutSeconds    int               `json:"idle_timeout_seconds"`
 	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
 	SpecHash              string            `json:"spec_hash"`
-	// The MCP fields (MCP Gateway §14.1): WorkloadType is generic or mcp; for
+	// The MCP fields (MCP Gateway §14.1): WorkloadType is generic, mcp or agent; for
 	// an mcp container Transport is http or stdio, PerUser says the agent
 	// creates one instance per user on demand, and MaxInstances (per_user only,
 	// else 0) bounds them. All four are part of SpecHash for an mcp container.
@@ -332,6 +332,16 @@ func mcpOnly(workloadType, v string) string {
 	return ""
 }
 
+// typeInHash is the workload type as the spec hash carries it: mcp and agent
+// count (the agent normalizes them differently), generic keeps the hash it had
+// before the types existed.
+func typeInHash(workloadType string) string {
+	if workloadType == routing.WorkloadTypeMcp || workloadType == routing.WorkloadTypeAgent {
+		return workloadType
+	}
+	return ""
+}
+
 func intIfMcp(workloadType string, v int) int {
 	if workloadType == routing.WorkloadTypeMcp {
 		return v
@@ -352,14 +362,15 @@ func workloadSpecHash(c AgentWorkloadContainerDTO) string {
 		Secrets   map[string]string `json:"secrets"`
 		MemoryMB  int               `json:"memory_mb"`
 		CPUMillis *int              `json:"cpu_millis"`
-		// The MCP fields count only for an mcp container, so every generic
-		// container keeps the hash it had before they existed.
+		// The MCP fields count only for an mcp container (the type also for an
+		// agent one), so every generic container keeps the hash it had before
+		// they existed.
 		WorkloadType   string   `json:"workload_type,omitempty"`
 		Transport      string   `json:"transport,omitempty"`
 		PerUser        bool     `json:"per_user,omitempty"`
 		MaxInstances   int      `json:"max_instances,omitempty"`
 		CredentialEnvs []string `json:"credential_envs,omitempty"`
-	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, mcpOnly(c.WorkloadType, c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances), perUserCredentialEnvs(c)})
+	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, typeInHash(c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances), perUserCredentialEnvs(c)})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
