@@ -256,7 +256,12 @@ func TestSyncWorkerOtherPairsContinue(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			b := newSyncPeer(t, entriesN(2)...)
+			bEntries := entriesN(2)
+			b := newSyncPeer(t, bEntries...)
+			// The 200 ms bounds hold peer A's stall short. Under load they
+			// can also end one of B's passes partial after its first entry;
+			// a continuation pass then pulls the rest and ends done with
+			// Pulled 1. So B is judged by what it stored, not by one pass.
 			e := newPuller(t, withSync(func(o *Options) {
 				o.sync.pageDeadline = 200 * time.Millisecond
 				o.sync.passBound = 200 * time.Millisecond
@@ -271,11 +276,16 @@ func TestSyncWorkerOtherPairsContinue(t *testing.T) {
 				res, bOK = syncOf(m, "pypi", "peer-b")
 				return bOK && res.State == stateDone
 			})
-			if res.Pulled != 2 {
-				t.Fatalf("peer B pass %+v", res)
-			}
 			if d := time.Since(start); d > 5*time.Second {
 				t.Fatalf("peer B waited %v", d)
+			}
+			if res.Failed != 0 || res.Code != "" {
+				t.Fatalf("peer B pass %+v", res)
+			}
+			for _, en := range bEntries {
+				if _, ok := e.s.st.Lookup("pypi", en.key); !ok {
+					t.Fatalf("peer B's %s not synced; last pass %+v", en.key, res)
+				}
 			}
 			if !ok || a.State == stateDone && a.Failed == 0 {
 				t.Fatalf("peer A result %+v (%v)", a, ok)
