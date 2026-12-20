@@ -1870,8 +1870,6 @@ func newHTTPServer(baseCtx context.Context, addr string, handler http.Handler) *
 	}
 }
 
-// listenAddrs are the configured listen addresses of the public and the agent
-// listeners, for the web_fetch address guard.
 // logTrustedProxyHops logs, once at startup, how many reverse proxies client IPs
 // are read through (OP_AI_GATEWAY_TRUSTED_PROXY_HOPS, as the gateway applies
 // it). The per-IP limits of OAuth client registration and metadata fetches
@@ -1883,6 +1881,8 @@ func logTrustedProxyHops(logger *slog.Logger, configured int) {
 		"trusted_proxy_hops", gateway.EffectiveTrustedProxyHops(configured))
 }
 
+// listenAddrs are the configured listen addresses of the public and the agent
+// listeners, for the web_fetch address guard.
 func listenAddrs(cfg config.Config) []string {
 	var out []string
 	for _, a := range []string{cfg.Addr, cfg.AgentAddr, cfg.AgentTLSAddr} {
