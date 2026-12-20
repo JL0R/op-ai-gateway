@@ -1494,7 +1494,11 @@ func trailingTurnStart(messages []json.RawMessage) int {
 			return start
 		}
 		start = j - 1
-		if start == 0 || !(messageRole(messages[start-1]) == "tool" || assistantHasToolCalls(messages[start-1])) {
+		if start == 0 {
+			return start
+		}
+		prev := messages[start-1]
+		if messageRole(prev) != "tool" && !assistantHasToolCalls(prev) {
 			return start
 		}
 	}
@@ -1503,12 +1507,15 @@ func trailingTurnStart(messages []json.RawMessage) int {
 // assistantHasToolCalls reports whether raw is an assistant message carrying
 // tool calls, i.e. a tool round's opening message.
 func assistantHasToolCalls(raw json.RawMessage) bool {
-	return len(assistantToolCallIDs(raw)) > 0
+	return len(rawToolCallIDs(raw)) > 0
 }
 
-// assistantToolCallIDs is the tool call ids of an assistant message, nil when
-// it is not an assistant message or has no calls.
-func assistantToolCallIDs(raw json.RawMessage) []string {
+// rawToolCallIDs is the tool call ids of an assistant message (an empty id
+// stays in the list), nil when it is not an assistant message or has no calls.
+func rawToolCallIDs(raw json.RawMessage) []string {
+	if !bytes.Contains(raw, []byte(`"tool_calls"`)) {
+		return nil
+	}
 	var m struct {
 		Role      string `json:"role"`
 		ToolCalls []struct {
@@ -1525,27 +1532,64 @@ func assistantToolCallIDs(raw json.RawMessage) []string {
 	return ids
 }
 
+// assistantToolCallIDs is rawToolCallIDs for the stale-round repair: nil when
+// any call has no id, so such a message is never taken for a copy.
+func assistantToolCallIDs(raw json.RawMessage) []string {
+	ids := rawToolCallIDs(raw)
+	if slices.Contains(ids, "") {
+		return nil
+	}
+	return ids
+}
+
+// toolMessageCallID is the tool_call_id of a tool message, "" for any other
+// message.
+func toolMessageCallID(raw json.RawMessage) string {
+	if !bytes.Contains(raw, []byte(`"tool_call_id"`)) {
+		return ""
+	}
+	var m struct {
+		Role       string `json:"role"`
+		ToolCallID string `json:"tool_call_id"`
+	}
+	if json.Unmarshal(raw, &m) != nil || m.Role != "tool" {
+		return ""
+	}
+	return m.ToolCallID
+}
+
 // dropStaleToolRounds removes the stale copies of a tool round that older
 // versions left behind: an assistant message with tool calls whose call ids all
-// appear again in the tool calls of a later assistant message. Gateway call ids
-// are minted per call, so a repeat can only be such a copy. It returns messages
-// itself, the same slice, when nothing is stale.
+// appear again in the tool calls of a later assistant message, and a tool
+// message whose tool_call_id appears again in a later tool message (the copies
+// of an earlier round carried its results along). Gateway call ids are minted
+// per call, so a repeat can only be such a copy. It returns messages itself,
+// the same slice, when nothing is stale.
 func dropStaleToolRounds(messages []json.RawMessage) []json.RawMessage {
 	stale := make([]bool, len(messages))
 	dropped := 0
-	later := map[string]bool{} // call ids of the assistant messages after i
+	laterCalls := map[string]bool{}   // call ids of the assistant messages after i
+	laterResults := map[string]bool{} // tool_call_ids of the tool messages after i
 	for i := len(messages) - 1; i >= 0; i-- {
+		if id := toolMessageCallID(messages[i]); id != "" {
+			if laterResults[id] {
+				stale[i] = true
+				dropped++
+			}
+			laterResults[id] = true
+			continue
+		}
 		ids := assistantToolCallIDs(messages[i])
 		if len(ids) == 0 {
 			continue
 		}
-		if allIn(ids, later) {
+		if allIn(ids, laterCalls) {
 			stale[i] = true
 			dropped++
 			continue
 		}
 		for _, id := range ids {
-			later[id] = true
+			laterCalls[id] = true
 		}
 	}
 	if dropped == 0 {
