@@ -1101,6 +1101,9 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 	// The MCP JWT issuer, audiences and the OAuth metadata need the fixed public
 	// base URL; the portal refuses a jwt container server while it is unset.
 	portalService.SetMcpPublicURL(cfg.PublicURL)
+	// The OAuth client metadata-document fetch must never reach the gateway's
+	// own listen addresses (MCP Gateway §17.2), on top of the public-address rule.
+	portalService.SetOAuthListenAddrs(listenAddrs(cfg))
 	// Prime the outbound-app CA pool with the real internal CA bundle now
 	// that portalService exists (it started system-roots-only -- see
 	// newOutboundAppCAClient). Best-effort/fail-safe, same as the rotation

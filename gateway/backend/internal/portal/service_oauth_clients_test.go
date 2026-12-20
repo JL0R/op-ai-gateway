@@ -14,6 +14,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/safefetch/safefetchtest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -243,6 +244,23 @@ func TestCIMDDenyAddrs(t *testing.T) {
 	o := e.opts.Load().(safefetch.Options)
 	if len(o.DenyAddrs) != len(own) || o.DenyAddrs[0] != own[0] || o.DenyAddrs[1] != own[1] {
 		t.Fatalf("DenyAddrs = %v, want %v", o.DenyAddrs, own)
+	}
+}
+
+// SetOAuthListenAddrs derives the deny list from the listen addresses the
+// way web_fetch does (safefetch.OwnAddrs), so cmd/gateway needs no safefetch
+// import to wire it.
+func TestCIMDDenyListenAddrs(t *testing.T) {
+	e := newCIMDEnv(t)
+	listen := []string{"192.0.2.7:8080", "[2001:db8::7]:8443"}
+	e.s.SetOAuthListenAddrs(listen)
+	if _, err := e.s.ResolveOAuthClient(context.Background(), e.clients, "203.0.113.2"); err != nil {
+		t.Fatal(err)
+	}
+	want := safefetch.OwnAddrs(listen)
+	o := e.opts.Load().(safefetch.Options)
+	if len(want) == 0 || !slices.Equal(o.DenyAddrs, want) {
+		t.Fatalf("DenyAddrs = %v, want %v", o.DenyAddrs, want)
 	}
 }
 

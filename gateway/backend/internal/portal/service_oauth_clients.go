@@ -130,6 +130,12 @@ func (s *Service) SetOAuthDenyAddrs(addrs []netip.Addr) {
 	s.oauthFlow.denyAddrs = slices.Clone(addrs)
 }
 
+// SetOAuthListenAddrs sets the deny list from the gateway's listen addresses
+// (host:port), resolved by safefetch.OwnAddrs like web_fetch's list.
+func (s *Service) SetOAuthListenAddrs(listenAddrs []string) {
+	s.SetOAuthDenyAddrs(safefetch.OwnAddrs(listenAddrs))
+}
+
 // OAuthProtectedResource answers the protected-resource metadata of /mcp (empty
 // slug) or of /mcp/<slug>. Any well-formed slug is answered without a lookup,
 // so the public metadata cannot tell which servers exist (/mcp/<slug> answers
