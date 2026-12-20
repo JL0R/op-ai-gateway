@@ -1192,6 +1192,13 @@ type ModelMapping struct {
 	MetricsLocked         bool       // metrics are manually pinned (do not auto-overwrite)
 	MetricsUpdatedAt      *time.Time // when the metrics were last set; nil = never
 	MetricsSource         string     // provenance of the metrics (e.g. "manual"); '' = unknown
+	// ImageEditDropFirst is the operator-owned sd-server workaround switch: on
+	// the stable-diffusion.cpp build sd-master-88411ef the first data item of a
+	// /v1/images/edits answer is the poor-quality source image, so the image-edit
+	// relay asks for one extra image and drops the first. Default off. It is plain
+	// operator config like Status/AppModelName: OUTSIDE the metrics_locked group,
+	// never written by a probe or benchmark, and never gated by MetricsLocked.
+	ImageEditDropFirst bool
 	// A CAPABILITY IS NOT A FIELD HERE. There is deliberately no IsMTP,
 	// VisionCapable, LiveProgressSupport or Cap* on this struct: every
 	// per-mapping capability verdict is a CapabilityRow in
@@ -2662,6 +2669,13 @@ type MappingMetricsMask struct {
 	AudioRateX           bool
 	AudioTTFAMS          bool
 	AudioConcurrencyPair bool
+
+	// ImageEditDropFirst is NOT a metric: ModelMapping.ImageEditDropFirst is
+	// operator config. It rides this mask only because UpdateMappingEditable's
+	// "supplied or keep the stored value" contract needs a per-column flag and a
+	// plain bool cannot say "not supplied". Any() and AnyAudio() ignore it, so
+	// supplying it never stamps metrics_source/metrics_updated_at.
+	ImageEditDropFirst bool
 }
 
 // Any reports whether the mask supplies at least one metric column.

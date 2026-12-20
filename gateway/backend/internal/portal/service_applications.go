@@ -2374,8 +2374,11 @@ type ModelMappingDTO struct {
 	Capabilities     []ModelServerCapabilityDTO `json:"capabilities"`
 	EnergyWhPerToken float64                    `json:"energy_wh_per_token"`
 	MetricsLocked    bool                       `json:"metrics_locked"`
-	MetricsSource    string                     `json:"metrics_source"`
-	MetricsUpdatedAt *time.Time                 `json:"metrics_updated_at,omitempty"`
+	// ImageEditDropFirst is the operator-owned sd-server workaround switch (see
+	// routing.ModelMapping.ImageEditDropFirst); not a metric.
+	ImageEditDropFirst bool       `json:"image_edit_drop_first"`
+	MetricsSource      string     `json:"metrics_source"`
+	MetricsUpdatedAt   *time.Time `json:"metrics_updated_at,omitempty"`
 	// The audio metrics (#340; routing.ModelMapping carries their meaning), written
 	// by the audio benchmark and editable through UpdateMappingRequest. 0 and "" are
 	// unknown, except the count beside a limit. AudioMetricsUpdatedAt is when a run
@@ -2456,6 +2459,8 @@ type CreateMappingRequest struct {
 	VisionCapable    bool    `json:"vision_capable"`
 	EnergyWhPerToken float64 `json:"energy_wh_per_token"`
 	MetricsLocked    bool    `json:"metrics_locked"`
+	// ImageEditDropFirst: see ModelMappingDTO; default false.
+	ImageEditDropFirst bool `json:"image_edit_drop_first"`
 	// CapabilityVerdicts states a capability's verdict outright, keyed by
 	// capability name: "yes" or "no" writes a `manual` row, "" writes none
 	// (there is nothing on file to relinquish under an id that did not exist a
@@ -2535,6 +2540,8 @@ type UpdateMappingRequest struct {
 	VisionCapable    *bool    `json:"vision_capable,omitempty"`
 	EnergyWhPerToken *float64 `json:"energy_wh_per_token,omitempty"`
 	MetricsLocked    *bool    `json:"metrics_locked,omitempty"`
+	// ImageEditDropFirst: omitted = unchanged, true/false = set.
+	ImageEditDropFirst *bool `json:"image_edit_drop_first,omitempty"`
 	// CapabilityVerdicts is the AUTHORITATIVE per-capability field, keyed by
 	// capability name, and the only one of the three that can express all
 	// three states a stored capability has:
@@ -2739,6 +2746,7 @@ func (s *Service) CreateMapping(ctx context.Context, principal auth.Token, appID
 		GenTokensPerSecondAtCapacity: req.GenTokensPerSecondAtCapacity,
 		EnergyWhPerToken:             req.EnergyWhPerToken,
 		MetricsLocked:                req.MetricsLocked,
+		ImageEditDropFirst:           req.ImageEditDropFirst,
 		CreatedAt:                    now,
 		UpdatedAt:                    now,
 	}
@@ -2996,6 +3004,9 @@ func (s *Service) UpdateMapping(ctx context.Context, principal auth.Token, mappi
 	if req.MetricsLocked != nil {
 		mapping.MetricsLocked = *req.MetricsLocked
 	}
+	if req.ImageEditDropFirst != nil {
+		mapping.ImageEditDropFirst = *req.ImageEditDropFirst
+	}
 	// A MEASURED-value change stamps provenance; a MetricsLocked-only change (policy,
 	// not a measurement) deliberately does NOT. IsMTP/VisionCapable no longer
 	// participate here: they are no longer mapping columns conceptually (a
@@ -3020,6 +3031,8 @@ func (s *Service) UpdateMapping(ctx context.Context, principal auth.Token, mappi
 		AudioRateX:                   audioMask.AudioRateX,
 		AudioTTFAMS:                  audioMask.AudioTTFAMS,
 		AudioConcurrencyPair:         audioMask.AudioConcurrencyPair,
+		// Operator config riding the mask only as the "supplied" flag (not a metric).
+		ImageEditDropFirst: req.ImageEditDropFirst != nil,
 	}
 	if metricsMask.Any() {
 		now2 := s.clock().UTC()
@@ -3713,6 +3726,7 @@ func mappingDTO(mapping routing.ModelMapping, caps map[string]routing.Capability
 		Capabilities:                 mappingCapabilityDTOs(caps),
 		EnergyWhPerToken:             mapping.EnergyWhPerToken,
 		MetricsLocked:                mapping.MetricsLocked,
+		ImageEditDropFirst:           mapping.ImageEditDropFirst,
 		MetricsSource:                mapping.MetricsSource,
 		MetricsUpdatedAt:             mapping.MetricsUpdatedAt,
 		AudioRateX:                   mapping.AudioRateX,

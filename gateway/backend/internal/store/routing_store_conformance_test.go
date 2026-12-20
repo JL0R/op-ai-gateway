@@ -1199,6 +1199,123 @@ func TestRoutingStoreUpdateMappingEditableAudio(t *testing.T) {
 	})
 }
 
+// TestRoutingStoreMappingImageEditDropFirst pins the operator-owned sd-server
+// workaround switch on every backend: CreateMapping and UpdateMapping persist it,
+// MappingByID / MappingsByApplication / MappingsByServer / ActiveMappingsForModel
+// read it back, and UpdateMappingEditable writes it ONLY when the mask supplies it
+// (an unsupplied edit from a stale struct keeps the stored value) without stamping
+// the metric provenance and regardless of metrics_locked.
+func TestRoutingStoreMappingImageEditDropFirst(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+		if err := s.CreateAIServer(ctx, routing.AIServer{ID: "srv_df", Name: "Df", Domain: "df.example.test", Provider: routing.ProviderStableDiffusionCpp, Endpoint: "http://df.example.test:1234", Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatalf("create server: %v", err)
+		}
+		if err := s.CreateApplication(ctx, routing.Application{ID: "app_df", ServerID: "srv_df", Type: routing.ProviderStableDiffusionCpp, Port: 1234, Scheme: "http", APIFlavors: []string{routing.APIFlavorOpenAI}, Priority: 1, Weight: 1, TimeoutMS: 30000, Status: routing.ServerStatusActive, HealthCheckMode: routing.HealthCheckModeAlwaysReachable, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatalf("create application: %v", err)
+		}
+		read := func(t *testing.T) routing.ModelMapping {
+			t.Helper()
+			got, err := s.MappingByID(ctx, "m_df")
+			if err != nil {
+				t.Fatalf("MappingByID: %v", err)
+			}
+			return got
+		}
+		base := routing.ModelMapping{ID: "m_df", ApplicationID: "app_df", GatewayModelName: "df-img", AppModelName: "up", Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}
+		if err := s.CreateMapping(ctx, base); err != nil {
+			t.Fatalf("create mapping: %v", err)
+		}
+		if read(t).ImageEditDropFirst {
+			t.Fatal("default = true, want false")
+		}
+
+		// Create persists true (a second mapping), read through every read path.
+		on := base
+		on.ID, on.GatewayModelName, on.ImageEditDropFirst = "m_df_on", "df-on", true
+		if err := s.CreateMapping(ctx, on); err != nil {
+			t.Fatalf("create mapping (on): %v", err)
+		}
+		if got, err := s.MappingByID(ctx, "m_df_on"); err != nil || !got.ImageEditDropFirst {
+			t.Fatalf("MappingByID(on) = %v, %v, want true", got.ImageEditDropFirst, err)
+		}
+		byApp, err := s.MappingsByApplication(ctx, "app_df")
+		if err != nil {
+			t.Fatalf("MappingsByApplication: %v", err)
+		}
+		byServer, err := s.MappingsByServer(ctx, "srv_df")
+		if err != nil {
+			t.Fatalf("MappingsByServer: %v", err)
+		}
+		for name, list := range map[string][]routing.ModelMapping{"by application": byApp, "by server": byServer} {
+			flags := map[string]bool{}
+			for _, m := range list {
+				flags[m.ID] = m.ImageEditDropFirst
+			}
+			if len(flags) != 2 || flags["m_df"] || !flags["m_df_on"] {
+				t.Fatalf("%s flags = %v, want m_df false and m_df_on true", name, flags)
+			}
+		}
+		cands, err := s.ActiveMappingsForModel(ctx, "df-on", routing.APIFlavorOpenAI)
+		if err != nil || len(cands) != 1 || !cands[0].Mapping.ImageEditDropFirst {
+			t.Fatalf("ActiveMappingsForModel(on) = %+v, %v, want one candidate with the flag", cands, err)
+		}
+
+		// The full-row UpdateMapping writes the flag both ways.
+		full := read(t)
+		full.ImageEditDropFirst, full.UpdatedAt = true, now.Add(time.Minute)
+		if err := s.UpdateMapping(ctx, full); err != nil {
+			t.Fatalf("UpdateMapping (true): %v", err)
+		}
+		if !read(t).ImageEditDropFirst {
+			t.Fatal("UpdateMapping did not write true")
+		}
+		full.ImageEditDropFirst = false
+		if err := s.UpdateMapping(ctx, full); err != nil {
+			t.Fatalf("UpdateMapping (false): %v", err)
+		}
+		if read(t).ImageEditDropFirst {
+			t.Fatal("UpdateMapping did not write false")
+		}
+
+		// UpdateMappingEditable: supplied sets it (locked or not, no provenance stamp)...
+		set := read(t)
+		set.ImageEditDropFirst, set.MetricsLocked, set.UpdatedAt = true, true, now.Add(2*time.Minute)
+		if err := s.UpdateMappingEditable(ctx, set, routing.MappingMetricsMask{ImageEditDropFirst: true}); err != nil {
+			t.Fatalf("UpdateMappingEditable (supplied true): %v", err)
+		}
+		got := read(t)
+		if !got.ImageEditDropFirst || !got.MetricsLocked {
+			t.Fatalf("supplied = flag %v locked %v, want true/true", got.ImageEditDropFirst, got.MetricsLocked)
+		}
+		if got.MetricsSource != "" || got.MetricsUpdatedAt != nil {
+			t.Fatalf("supplying the flag stamped metric provenance: %q %v", got.MetricsSource, got.MetricsUpdatedAt)
+		}
+
+		// ...an edit that does not supply it keeps the stored value, even from a stale struct...
+		stale := base
+		stale.GatewayModelName, stale.UpdatedAt = "df-img-2", now.Add(3*time.Minute)
+		if err := s.UpdateMappingEditable(ctx, stale, routing.MappingMetricsMask{}); err != nil {
+			t.Fatalf("UpdateMappingEditable (unsupplied): %v", err)
+		}
+		got = read(t)
+		if !got.ImageEditDropFirst || got.GatewayModelName != "df-img-2" {
+			t.Fatalf("unsupplied = flag %v name %q, want the flag kept and the name applied", got.ImageEditDropFirst, got.GatewayModelName)
+		}
+
+		// ...and a supplied false clears it.
+		clear := got
+		clear.ImageEditDropFirst, clear.UpdatedAt = false, now.Add(4*time.Minute)
+		if err := s.UpdateMappingEditable(ctx, clear, routing.MappingMetricsMask{ImageEditDropFirst: true}); err != nil {
+			t.Fatalf("UpdateMappingEditable (supplied false): %v", err)
+		}
+		if read(t).ImageEditDropFirst {
+			t.Fatal("supplied false did not clear the flag")
+		}
+	})
+}
+
 // sameTimePtr reports whether two optional stamps are both absent or the same
 // instant (Equal, not ==: the drivers return different *time.Location values).
 func sameTimePtr(a, b *time.Time) bool {
