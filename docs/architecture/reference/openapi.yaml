@@ -5992,12 +5992,15 @@ paths:
         server_slug, server_name, parent_tokens, expires_at}. Portal session
         only (an API token is 403); the first user who opens it owns it; 404
         oauth.request_not_found for an unknown, expired, decided or foreign
-        request.
+        request. 409 mcp.module_disabled while the MCP module is off (500
+        mcp.internal_error while its switch cannot be read).
       security: [{ sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '403': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: mcp.module_disabled }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
   /api/portal/oauth/requests/{id}/decision:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -6008,7 +6011,9 @@ paths:
         Body {"allow": bool, "parent_token_id": string}; answers
         {"redirect_url"} carrying code, state and iss (allow) or
         error=access_denied, state and iss (deny). 400
-        oauth.parent_token_invalid, 404 oauth.request_not_found.
+        oauth.parent_token_invalid, 404 oauth.request_not_found, 409
+        mcp.module_disabled while the MCP module is off (500
+        mcp.internal_error while its switch cannot be read).
       security: [{ sessionCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -6020,6 +6025,8 @@ paths:
         '400': { $ref: '#/components/responses/OpaqueJSON' }
         '403': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: mcp.module_disabled }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
   /api/portal/mcp-servers:
     get:
       tags: [portal]
@@ -8141,11 +8148,16 @@ paths:
       summary: OAuth protected-resource metadata of /mcp (RFC 9728)
       description: >
         Public, unauthenticated, CORS-open. 409 mcp.public_url_required while
-        OP_AI_GATEWAY_PUBLIC_URL is unset or the default.
+        OP_AI_GATEWAY_PUBLIC_URL is unset or the default. 404 mcp.not_found
+        while the MCP module is off, as for every OAuth route except
+        /oauth/revoke (500 mcp.internal_error while the switch cannot be
+        read).
       security: []
       responses:
         '200': { description: 'resource, authorization_servers, scopes_supported, bearer_methods_supported' }
+        '404': { description: mcp.not_found while the MCP module is off }
         '409': { description: mcp.public_url_required }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
   /.well-known/oauth-protected-resource/mcp:
     get:
       tags: [health]
@@ -8157,7 +8169,9 @@ paths:
       security: []
       responses:
         '200': { description: 'resource, authorization_servers, scopes_supported, bearer_methods_supported' }
+        '404': { description: mcp.not_found while the MCP module is off }
         '409': { description: mcp.public_url_required }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
   /.well-known/oauth-protected-resource/mcp/{slug}:
     get:
       tags: [health]
@@ -8167,8 +8181,9 @@ paths:
       security: []
       responses:
         '200': { description: The metadata with resource <base>/mcp/<slug> }
-        '404': { description: mcp.server_not_found }
+        '404': { description: mcp.server_not_found for a malformed slug; mcp.not_found while the MCP module is off }
         '409': { description: mcp.public_url_required }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
   /.well-known/oauth-authorization-server:
     get:
       tags: [health]
@@ -8176,14 +8191,19 @@ paths:
       security: []
       responses:
         '200': { description: The authorization-server metadata }
+        '404': { description: mcp.not_found while the MCP module is off }
         '409': { description: mcp.public_url_required }
+        '500': { description: mcp.internal_error (the module switch cannot be read) }
   /oauth/register:
     post:
       tags: [health]
       summary: Dynamic OAuth client registration (RFC 7591)
       description: >
         Registers a public client (token_endpoint_auth_method none). At most 20
-        registrations per hour per client IP.
+        registrations per hour per client IP, and 200 valid registrations per
+        hour from all addresses together. Every error is in the RFC 7591 body
+        {error, error_description}; with the MCP module off it is 404
+        (error mcp.not_found).
       security: []
       requestBody:
         required: true
@@ -8193,8 +8213,10 @@ paths:
       responses:
         '201': { description: The registered client metadata }
         '400': { description: invalid_redirect_uri or invalid_client_metadata }
+        '404': { description: mcp.not_found while the MCP module is off }
         '409': { description: mcp.public_url_required }
         '429': { description: oauth.rate_limited }
+        '500': { description: server_error (the module switch cannot be read) }
   /oauth/authorize:
     get:
       tags: [health]
@@ -8205,12 +8227,18 @@ paths:
         without a session). A refusal is a static 400 page, never a redirect;
         once the client and redirect_uri match it links back to the client
         with error, state and iss for the user to click (RFC 9700 4.11.2).
+        GET only: HEAD (and every other method) is 405 with Allow GET, since
+        the request holds a pending request, counts the limit and may fetch a
+        client document. With the MCP module off it is a static 404 page.
       security: []
       responses:
         '302': { description: To the consent page }
         '400': { description: Static error page (with a link back to the client once the redirect_uri matched) }
+        '404': { description: Static page while the MCP module is off }
+        '405': { description: 'request.method_not_allowed for HEAD and every method but GET (Allow: GET)' }
         '409': { description: mcp.public_url_required }
         '429': { description: Too many authorization requests from this address }
+        '500': { description: Static error page (also while the module switch cannot be read) }
   /oauth/token:
     post:
       tags: [health]
@@ -8219,7 +8247,9 @@ paths:
         Form-encoded. Public clients only. Answers access_token (opmcp_at_...,
         1 h), refresh_token (opmcp_rt_..., 30 days, rotated on every use),
         token_type Bearer, expires_in, scope mcp; errors as
-        {error, error_description}. Never cached.
+        {error, error_description}, invalid_target when resource names
+        another resource than the grant's. Never cached. With the MCP module
+        off both grants are refused with 404 (error mcp.not_found).
       security: []
       requestBody:
         required: true
@@ -8228,8 +8258,10 @@ paths:
             schema: { type: object }
       responses:
         '200': { description: The token response }
-        '400': { description: invalid_request, invalid_grant, invalid_scope or unsupported_grant_type }
+        '400': { description: invalid_request, invalid_grant, invalid_target, invalid_scope or unsupported_grant_type }
+        '404': { description: mcp.not_found while the MCP module is off }
         '409': { description: mcp.public_url_required }
+        '500': { description: server_error (also while the module switch cannot be read) }
   /oauth/revoke:
     post:
       tags: [health]
