@@ -1317,7 +1317,12 @@ registration remains for clients that still use it.
   (`error: mcp.public_url_required`). Every attempt counts toward **20 per hour per client IP**
   (IPv6 per /64), and valid registrations from all addresses together toward **200 per hour**, so
   many networks cannot grow the table without bound; metadata-document clients do not register and
-  are unaffected. Clients unused for 30 days are swept daily unless they still have a grant (dead
+  are unaffected. The ceiling is a deliberate trade-off: about ten IPv6 /64s at 20 each use it up and
+  refuse every new dynamic registration for the rest of the hour, repeatably, while existing clients,
+  their grants and metadata-document clients keep working. The bounded table was preferred over an
+  unbounded one. An operator notices a trip from the Warn log line `oauth: dynamic client
+  registration ceiling reached`, logged at the first refusal and again only after a registration was
+  accepted in between; clients see `429 oauth.rate_limited`. Clients unused for 30 days are swept daily unless they still have a grant (dead
   grants go first in the same pass, [§17.3](#173-tables)).
 - **Client IP.** A public peer is the client. When the peer is loopback or private (the bundled
   nginx), the client is the `X-Forwarded-For` entry `OP_AI_GATEWAY_TRUSTED_PROXY_HOPS` positions

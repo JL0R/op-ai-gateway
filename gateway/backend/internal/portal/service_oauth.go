@@ -244,6 +244,9 @@ type oauthFlowState struct {
 	// registered are the times of the dynamic registrations of the last hour,
 	// from all addresses (oauthRegisterGlobalPerHour); at most that many.
 	registered []time.Time
+	// ceilingWarned is set when a refusal by the global ceiling was logged and
+	// cleared when a registration is accepted again, so one trip logs once.
+	ceilingWarned bool
 }
 
 func (s *Service) oauthAccessTTL() time.Duration {

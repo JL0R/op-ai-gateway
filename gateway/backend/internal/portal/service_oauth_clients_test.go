@@ -4,10 +4,12 @@
 package portal
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -155,6 +157,51 @@ func TestDCRGlobalCeiling(t *testing.T) {
 	now = now.Add(time.Hour + time.Second)
 	if _, err := s.RegisterOAuthClient(ctx, req, ip(oauthRegisterGlobalPerHour)); err != nil {
 		t.Fatalf("after the window = %v", err)
+	}
+}
+
+// The ceiling is a lockout lever (a few networks can use it up for everyone),
+// so its first refusal in a run is logged at Warn, once, until a registration
+// is accepted again.
+func TestDCRGlobalCeilingWarnsOnce(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prev)
+	s := newOAuthService(t)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	s.clock = func() time.Time { return now }
+	ctx := context.Background()
+	req := OAuthRegisterRequest{RedirectURIs: []string{"http://127.0.0.1:1/cb"}}
+	ip := func(i int) string { return fmt.Sprintf("2001:db8:%x::1", i) }
+	fill := func(from int) {
+		for i := range oauthRegisterGlobalPerHour {
+			if _, err := s.RegisterOAuthClient(ctx, req, ip(from+i)); err != nil {
+				t.Fatalf("registration %d: %v", i, err)
+			}
+		}
+	}
+	const msg = "dynamic client registration ceiling reached"
+	fill(0)
+	if strings.Contains(buf.String(), msg) {
+		t.Fatalf("warned below the ceiling: %s", buf.String())
+	}
+	for i := range 3 {
+		if _, err := s.RegisterOAuthClient(ctx, req, ip(100000+i)); !errors.Is(err, ErrOAuthRateLimited) {
+			t.Fatalf("over the ceiling = %v", err)
+		}
+	}
+	if n := strings.Count(buf.String(), msg); n != 1 || !strings.Contains(buf.String(), "level=WARN") {
+		t.Fatalf("want one Warn line, got %d: %s", n, buf.String())
+	}
+	// A new window accepts again, and the next trip warns again.
+	now = now.Add(time.Hour + time.Second)
+	fill(200000)
+	if _, err := s.RegisterOAuthClient(ctx, req, ip(300000)); !errors.Is(err, ErrOAuthRateLimited) {
+		t.Fatalf("over the ceiling again = %v", err)
+	}
+	if n := strings.Count(buf.String(), msg); n != 2 {
+		t.Fatalf("want a second Warn line after the refill, got %d", n)
 	}
 }
 

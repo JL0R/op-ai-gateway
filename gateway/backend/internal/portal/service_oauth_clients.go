@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -286,7 +287,11 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequ
 	if name == "" {
 		name = oauthDefaultClientName
 	}
-	if !s.allowOAuthRegistration(now) {
+	if ok, warn := s.allowOAuthRegistration(now); !ok {
+		if warn {
+			slog.WarnContext(ctx, "oauth: dynamic client registration ceiling reached; new registrations from every address are refused until the hourly window frees a slot",
+				"limit", oauthRegisterGlobalPerHour, "window", oauthRegisterWindow.String())
+		}
 		return OAuthClientDTO{}, ErrOAuthRateLimited
 	}
 	c := routing.OAuthClient{
@@ -315,18 +320,23 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequ
 }
 
 // allowOAuthRegistration counts one valid registration against the hourly
-// budget of all addresses together and reports whether it is within it.
-func (s *Service) allowOAuthRegistration(now time.Time) bool {
+// budget of all addresses together and reports whether it is within it. warn
+// is true for the first refusal since a registration was last accepted, so a
+// trip of the ceiling (a possible lockout, mcp-gateway.md §17.2) logs once.
+func (s *Service) allowOAuthRegistration(now time.Time) (ok, warn bool) {
 	f := &s.oauthFlow
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	cutoff := now.Add(-oauthRegisterWindow)
 	f.registered = slices.DeleteFunc(f.registered, func(at time.Time) bool { return !at.After(cutoff) })
 	if len(f.registered) >= oauthRegisterGlobalPerHour {
-		return false
+		warn = !f.ceilingWarned
+		f.ceilingWarned = true
+		return false, warn
 	}
 	f.registered = append(f.registered, now)
-	return true
+	f.ceilingWarned = false
+	return true, false
 }
 
 // cleanOAuthClientName makes a client-supplied name safe to display: control
