@@ -82,24 +82,7 @@ func (b *anthropicStreamBlocks) handler(calls *[]inference.ToolCall, usage *infe
 	return func(ev inference.StreamEvent) error {
 		switch ev.Type {
 		case inference.StreamEventTextDelta:
-			if ev.Reasoning != "" {
-				if b.collect {
-					b.roundReasoning.WriteString(ev.Reasoning)
-				}
-				b.openThinking() // ensure the thinking block exists before its first delta
-				if err := b.emit("content_block_delta", map[string]any{"index": b.thinkingIdx, "delta": map[string]any{"type": "thinking_delta", "thinking": ev.Reasoning}}); err != nil {
-					return err
-				}
-			}
-			if ev.Text != "" {
-				if b.collect {
-					b.roundText.WriteString(ev.Text)
-				}
-				b.openText() // ensure the text block exists (closing any thinking block first)
-				if err := b.emit("content_block_delta", map[string]any{"index": b.textIdx, "delta": map[string]any{"type": "text_delta", "text": ev.Text}}); err != nil {
-					return err
-				}
-			}
+			return b.textDelta(ev)
 		case inference.StreamEventToolCall:
 			// Buffered; emitted as tool_use blocks after the text block closes.
 			if ev.ToolCall != nil {
@@ -113,4 +96,34 @@ func (b *anthropicStreamBlocks) handler(calls *[]inference.ToolCall, usage *infe
 		}
 		return nil
 	}
+}
+
+// textDelta streams one delta's reasoning, then its text.
+func (b *anthropicStreamBlocks) textDelta(ev inference.StreamEvent) error {
+	if err := b.reasoningDelta(ev.Reasoning); err != nil {
+		return err
+	}
+	return b.answerDelta(ev.Text)
+}
+
+func (b *anthropicStreamBlocks) reasoningDelta(reasoning string) error {
+	if reasoning == "" {
+		return nil
+	}
+	if b.collect {
+		b.roundReasoning.WriteString(reasoning)
+	}
+	b.openThinking() // ensure the thinking block exists before its first delta
+	return b.emit("content_block_delta", map[string]any{"index": b.thinkingIdx, "delta": map[string]any{"type": "thinking_delta", "thinking": reasoning}})
+}
+
+func (b *anthropicStreamBlocks) answerDelta(text string) error {
+	if text == "" {
+		return nil
+	}
+	if b.collect {
+		b.roundText.WriteString(text)
+	}
+	b.openText() // ensure the text block exists (closing any thinking block first)
+	return b.emit("content_block_delta", map[string]any{"index": b.textIdx, "delta": map[string]any{"type": "text_delta", "text": text}})
 }

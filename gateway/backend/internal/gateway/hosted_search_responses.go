@@ -84,7 +84,9 @@ func (k *responsesStreamSink) answerText(text string) {
 }
 
 // searchRefused shows nothing: a call past the cap produces no item.
-func (k *responsesStreamSink) searchRefused(hostedOutcome) {}
+func (k *responsesStreamSink) searchRefused(hostedOutcome) {
+	// Responses has no item for a refused call, so there is nothing to stream.
+}
 
 func (k *responsesStreamSink) searchDone(out hostedOutcome) {
 	_ = k.rw.event("response.web_search_call.completed", map[string]any{"output_index": k.openIdx, "item_id": k.openID})
@@ -126,15 +128,21 @@ func (k *responsesBufferedSink) roundEnd(resp provider.Response) {
 	})
 }
 
-func (k *responsesBufferedSink) searchStarted(hostedOutcome) {}
+func (k *responsesBufferedSink) searchStarted(hostedOutcome) {
+	// The buffered answer shows only finished calls; searchDone adds the item.
+}
 
 // searchRefused shows nothing: a call past the cap produces no item.
-func (k *responsesBufferedSink) searchRefused(hostedOutcome) {}
+func (k *responsesBufferedSink) searchRefused(hostedOutcome) {
+	// Responses has no item for a refused call, so there is nothing to collect.
+}
 
 func (k *responsesBufferedSink) items() []any { return k.itemList }
 
 // answerText is a no-op: the buffered answer renders the loop's final text.
-func (k *responsesBufferedSink) answerText(string) {}
+func (k *responsesBufferedSink) answerText(string) {
+	// Nothing to collect: the buffered body carries the loop's final text.
+}
 
 func (k *responsesBufferedSink) searchDone(out hostedOutcome) {
 	k.n++

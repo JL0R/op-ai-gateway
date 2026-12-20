@@ -172,7 +172,9 @@ func (k *messagesBufferedSink) searchRefused(out hostedOutcome) {
 }
 
 // answerText is a no-op: the buffered answer renders the loop's final text.
-func (k *messagesBufferedSink) answerText(string) {}
+func (k *messagesBufferedSink) answerText(string) {
+	// Nothing to collect: the buffered body carries the loop's final text.
+}
 
 // messagesBody puts the hosted search's blocks ahead of a non-streaming
 // Messages body's own content and reports the searches in the usage. Without an

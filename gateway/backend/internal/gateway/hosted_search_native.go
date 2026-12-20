@@ -239,28 +239,9 @@ func rewriteHostedTools(raw []byte, flavor string, h *hostedSearch) ([]byte, err
 // rewriteToolsTop is rewriteHostedTools on a decoded body whose tools entries
 // are entries.
 func rewriteToolsTop(top map[string]json.RawMessage, entries []json.RawMessage, flavor string, h *hostedSearch) error {
-	kept := make([]json.RawMessage, 0, len(entries)+2)
-	for _, t := range entries {
-		var tool struct {
-			Type string `json:"type"`
-			Name string `json:"name"`
-		}
-		if json.Unmarshal(t, &tool) == nil && (isHostedToolType(flavor, tool.Type) || isInjectedToolEntry(flavor, tool.Type, tool.Name, h)) {
-			continue
-		}
-		kept = append(kept, t)
-	}
-	if h.used < h.maxSearches {
-		for _, name := range []string{hostedToolSearch, hostedToolOpenPage} {
-			if !h.injected[name] {
-				continue
-			}
-			def, err := marshalNoEscape(hostedToolDef(flavor, name))
-			if err != nil {
-				return err
-			}
-			kept = append(kept, def)
-		}
+	kept, err := appendInjectedToolDefs(clientToolEntries(entries, flavor, h), flavor, h)
+	if err != nil {
+		return err
 	}
 	if len(kept) == 0 {
 		delete(top, "tools")
@@ -276,6 +257,42 @@ func rewriteToolsTop(top map[string]json.RawMessage, entries []json.RawMessage, 
 		delete(top, "tool_choice")
 	}
 	return nil
+}
+
+// clientToolEntries is the tools entries without the hosted tool and without
+// the injected tools an earlier rewrite put there.
+func clientToolEntries(entries []json.RawMessage, flavor string, h *hostedSearch) []json.RawMessage {
+	kept := make([]json.RawMessage, 0, len(entries)+2)
+	for _, t := range entries {
+		var tool struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(t, &tool) == nil && (isHostedToolType(flavor, tool.Type) || isInjectedToolEntry(flavor, tool.Type, tool.Name, h)) {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return kept
+}
+
+// appendInjectedToolDefs adds h's injected tools' definitions, unless the
+// search cap is reached (the tools are withdrawn then).
+func appendInjectedToolDefs(kept []json.RawMessage, flavor string, h *hostedSearch) ([]json.RawMessage, error) {
+	if h.used >= h.maxSearches {
+		return kept, nil
+	}
+	for _, name := range []string{hostedToolSearch, hostedToolOpenPage} {
+		if !h.injected[name] {
+			continue
+		}
+		def, err := marshalNoEscape(hostedToolDef(flavor, name))
+		if err != nil {
+			return nil, err
+		}
+		kept = append(kept, def)
+	}
+	return kept, nil
 }
 
 // isInjectedToolEntry reports whether a tools[] entry is an injected function
@@ -348,65 +365,74 @@ func decodeTopLevel(raw []byte) (map[string]json.RawMessage, error) {
 // then a tool_use block per call) and a user message with a tool_result block
 // per result. Every other field keeps its value.
 func appendHostedTurn(top map[string]json.RawMessage, flavor string, said []json.RawMessage, calls []inference.ToolCall, outs []hostedOutcome) error {
-	var err error
-	result := func(i int) string {
-		if i < len(outs) {
-			return outs[i].Text
-		}
-		return ""
-	}
 	switch flavor {
 	case inference.APIFlavorOpenAIResponses:
-		items, err := responsesInputItems(top["input"])
-		if err != nil {
-			return err
-		}
-		items = append(items, said...)
-		for _, c := range calls {
-			args := c.Arguments
-			if strings.TrimSpace(args) == "" {
-				args = "{}"
-			}
-			if items, err = appendJSON(items, map[string]any{"type": "function_call", "call_id": c.ID, "name": c.Name, "arguments": args}); err != nil {
-				return err
-			}
-		}
-		for i, c := range calls {
-			if items, err = appendJSON(items, map[string]any{"type": "function_call_output", "call_id": c.ID, "output": result(i)}); err != nil {
-				return err
-			}
-		}
-		if top["input"], err = marshalNoEscape(items); err != nil {
-			return err
-		}
+		return appendResponsesHostedTurn(top, said, calls, outs)
 	case inference.APIFlavorAnthropicMessages:
-		var msgs []json.RawMessage
-		if err := json.Unmarshal(top["messages"], &msgs); err != nil {
-			return fmt.Errorf("messages: %w", err)
-		}
-		content := append([]json.RawMessage{}, said...)
-		results := make([]json.RawMessage, 0, len(calls))
-		for i, c := range calls {
-			if content, err = appendJSON(content, map[string]any{"type": "tool_use", "id": c.ID, "name": c.Name, "input": toolInput(c.Arguments)}); err != nil {
-				return err
-			}
-			if results, err = appendJSON(results, map[string]any{"type": "tool_result", "tool_use_id": c.ID, "content": result(i)}); err != nil {
-				return err
-			}
-		}
-		if msgs, err = appendJSON(msgs, map[string]any{"role": "assistant", "content": content}); err != nil {
-			return err
-		}
-		if msgs, err = appendJSON(msgs, map[string]any{"role": "user", "content": results}); err != nil {
-			return err
-		}
-		if top["messages"], err = marshalNoEscape(msgs); err != nil {
-			return err
-		}
+		return appendMessagesHostedTurn(top, said, calls, outs)
 	default:
 		return fmt.Errorf("hosted web search: no passthrough rounds for flavor %q", flavor)
 	}
-	return nil
+}
+
+// hostedOutcomeText is the result text of call i (empty when it has none).
+func hostedOutcomeText(outs []hostedOutcome, i int) string {
+	if i < len(outs) {
+		return outs[i].Text
+	}
+	return ""
+}
+
+// appendResponsesHostedTurn is appendHostedTurn for Responses.
+func appendResponsesHostedTurn(top map[string]json.RawMessage, said []json.RawMessage, calls []inference.ToolCall, outs []hostedOutcome) error {
+	items, err := responsesInputItems(top["input"])
+	if err != nil {
+		return err
+	}
+	items = append(items, said...)
+	for _, c := range calls {
+		args := c.Arguments
+		if strings.TrimSpace(args) == "" {
+			args = "{}"
+		}
+		if items, err = appendJSON(items, map[string]any{"type": "function_call", "call_id": c.ID, "name": c.Name, "arguments": args}); err != nil {
+			return err
+		}
+	}
+	for i, c := range calls {
+		if items, err = appendJSON(items, map[string]any{"type": "function_call_output", "call_id": c.ID, "output": hostedOutcomeText(outs, i)}); err != nil {
+			return err
+		}
+	}
+	top["input"], err = marshalNoEscape(items)
+	return err
+}
+
+// appendMessagesHostedTurn is appendHostedTurn for Messages.
+func appendMessagesHostedTurn(top map[string]json.RawMessage, said []json.RawMessage, calls []inference.ToolCall, outs []hostedOutcome) error {
+	var msgs []json.RawMessage
+	if err := json.Unmarshal(top["messages"], &msgs); err != nil {
+		return fmt.Errorf("messages: %w", err)
+	}
+	var err error
+	content := append([]json.RawMessage{}, said...)
+	results := make([]json.RawMessage, 0, len(calls))
+	for i, c := range calls {
+		if content, err = appendJSON(content, map[string]any{"type": "tool_use", "id": c.ID, "name": c.Name, "input": toolInput(c.Arguments)}); err != nil {
+			return err
+		}
+		if results, err = appendJSON(results, map[string]any{"type": "tool_result", "tool_use_id": c.ID, "content": hostedOutcomeText(outs, i)}); err != nil {
+			return err
+		}
+	}
+	if msgs, err = appendJSON(msgs, map[string]any{"role": "assistant", "content": content}); err != nil {
+		return err
+	}
+	if msgs, err = appendJSON(msgs, map[string]any{"role": "user", "content": results}); err != nil {
+		return err
+	}
+	top["messages"], err = marshalNoEscape(msgs)
+	return err
 }
 
 // responsesInputItems is a Responses input as its items: a string input is one
@@ -559,12 +585,29 @@ type nativeRound struct {
 	terminal, failed bool
 }
 
+// hostedNativeRunParams is what proxyNative set up for round one and hands to
+// newHostedNativeRun.
+type hostedNativeRunParams struct {
+	// ctx is the relay's upstream context; r is the client request.
+	ctx      context.Context
+	r        *http.Request
+	rel      nativeRelay
+	proxy    provider.NativeProxyClient
+	body     []byte
+	id       string
+	copier   *nativeCopier
+	watchdog *time.Timer
+	idle     time.Duration
+	progress *requestProgress
+}
+
 // newHostedNativeRun builds the run proxyNative starts once round one answered
 // 2xx.
-func newHostedNativeRun(ctx context.Context, s *Server, r *http.Request, rel nativeRelay, proxy provider.NativeProxyClient, body []byte, id string, copier *nativeCopier, watchdog *time.Timer, idle time.Duration, progress *requestProgress) *hostedNativeRun {
+func newHostedNativeRun(s *Server, p hostedNativeRunParams) *hostedNativeRun {
+	rel := p.rel
 	run := &hostedNativeRun{
-		s: s, ctx: ctx, clientCtx: r.Context(), rel: rel, hn: rel.hosted, proxy: proxy, class: switchTargetClassOf(rel.target),
-		id: id, copier: copier, watchdog: watchdog, idle: idle, progress: progress, live: rel.pfReq.Stream, body: body,
+		s: s, ctx: p.ctx, clientCtx: p.r.Context(), rel: rel, hn: rel.hosted, proxy: p.proxy, class: switchTargetClassOf(rel.target),
+		id: p.id, copier: p.copier, watchdog: p.watchdog, idle: p.idle, progress: p.progress, live: rel.pfReq.Stream, body: p.body,
 	}
 	if rel.pfReq.APIFlavor == inference.APIFlavorAnthropicMessages {
 		run.f = &messagesNativeFlavor{run: run}
@@ -728,86 +771,125 @@ func (run *hostedNativeRun) send(body []byte) (*provider.ProxyResponse, time.Tim
 // frames for the flavor. It returns the round's usage.
 func (run *hostedNativeRun) readRound(body io.Reader, header http.Header, sentAt time.Time) (inference.Usage, error) {
 	flavor := run.rel.pfReq.APIFlavor
-	scanner := newUsageScanner(flavor, run.s.captureMaxBytes, run.progress)
-	scanner.setUpstreamSentAt(sentAt)
-	agentErrors := newAgentStreamErrorFilter(run.rel.target, flavor, true, run.id)
-	copilot := newCopilotResponseFilter(run.rel.target.Vendor == routing.VendorGitHubCopilot, flavor, header.Get(contentTypeHeader), http.StatusOK)
-	var parser sseParser
-	handle := func(chunk []byte) error {
-		if len(chunk) == 0 {
-			return nil
-		}
-		scanner.feed(chunk, time.Now())
-		frames, err := parser.push(chunk)
-		if err != nil {
-			return err
-		}
-		for _, f := range frames {
-			if err := run.f.frame(f); err != nil {
-				return err
-			}
-		}
-		return nil
+	rr := &nativeRoundReader{
+		run:         run,
+		flavor:      flavor,
+		scanner:     newUsageScanner(flavor, run.s.captureMaxBytes, run.progress),
+		agentErrors: newAgentStreamErrorFilter(run.rel.target, flavor, true, run.id),
+		copilot:     newCopilotResponseFilter(run.rel.target.Vendor == routing.VendorGitHubCopilot, flavor, header.Get(contentTypeHeader), http.StatusOK),
 	}
-	filter := func(chunk []byte) []byte {
-		if agentErrors != nil {
-			chunk = agentErrors.push(chunk)
-		}
-		if copilot != nil && len(chunk) > 0 {
-			chunk = copilot.push(chunk)
-		}
-		return chunk
-	}
-	finish := func() inference.Usage {
-		scanner.finish(time.Now())
-		u := scanner.usage()
-		if copilot != nil {
-			if stated, ok := copilot.usage(); ok {
-				applyCopilotStatedUsage(&u, stated, flavor)
-			}
-		}
-		if f := agentErrors.recordedFailure(); f != nil {
-			run.failure = f
-		}
-		return u
-	}
+	rr.scanner.setUpstreamSentAt(sentAt)
 	buf := make([]byte, 32*1024)
 	for {
 		n, readErr := body.Read(buf)
-		if n > 0 {
-			if run.watchdog != nil {
-				run.watchdog.Reset(run.idle)
-			}
-			if err := handle(filter(buf[:n])); err != nil {
-				return finish(), err
-			}
+		if err := rr.read(buf[:n]); err != nil {
+			return rr.finish(), err
 		}
 		if readErr == nil {
 			continue
 		}
-		if held := agentErrors.flush(); len(held) > 0 {
-			if copilot != nil {
-				held = copilot.push(held)
-			}
-			if err := handle(held); err != nil {
-				return finish(), err
-			}
-		}
-		if copilot != nil {
-			if err := handle(copilot.flush()); err != nil {
-				return finish(), err
-			}
-		}
-		for _, f := range parser.flush() {
-			if err := run.f.frame(f); err != nil {
-				return finish(), err
-			}
+		if err := rr.drain(); err != nil {
+			return rr.finish(), err
 		}
 		if readErr != io.EOF {
-			return finish(), readErr
+			return rr.finish(), readErr
 		}
-		return finish(), nil
+		return rr.finish(), nil
 	}
+}
+
+// nativeRoundReader is the state readRound keeps while it reads one round:
+// the round's usage scanner, the relay's filters (nil when they do not apply)
+// and the SSE parser.
+type nativeRoundReader struct {
+	run         *hostedNativeRun
+	flavor      string
+	scanner     *usageScanner
+	agentErrors *agentStreamErrorFilter
+	copilot     copilotResponseFilter
+	parser      sseParser
+}
+
+// read handles the bytes of one body read; every non-empty read re-arms the
+// idle watchdog.
+func (rr *nativeRoundReader) read(chunk []byte) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	if rr.run.watchdog != nil {
+		rr.run.watchdog.Reset(rr.run.idle)
+	}
+	return rr.handle(rr.filter(chunk))
+}
+
+// filter passes a chunk through the relay's filters.
+func (rr *nativeRoundReader) filter(chunk []byte) []byte {
+	if rr.agentErrors != nil {
+		chunk = rr.agentErrors.push(chunk)
+	}
+	if rr.copilot != nil && len(chunk) > 0 {
+		chunk = rr.copilot.push(chunk)
+	}
+	return chunk
+}
+
+// handle feeds a filtered chunk to the usage scanner and its frames to the
+// flavor.
+func (rr *nativeRoundReader) handle(chunk []byte) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	rr.scanner.feed(chunk, time.Now())
+	frames, err := rr.parser.push(chunk)
+	if err != nil {
+		return err
+	}
+	return rr.frames(frames)
+}
+
+func (rr *nativeRoundReader) frames(frames []sseFrame) error {
+	for _, f := range frames {
+		if err := rr.run.f.frame(f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// drain handles what the filters and the parser still hold once the body
+// ended.
+func (rr *nativeRoundReader) drain() error {
+	if held := rr.agentErrors.flush(); len(held) > 0 {
+		if rr.copilot != nil {
+			held = rr.copilot.push(held)
+		}
+		if err := rr.handle(held); err != nil {
+			return err
+		}
+	}
+	if rr.copilot != nil {
+		if err := rr.handle(rr.copilot.flush()); err != nil {
+			return err
+		}
+	}
+	return rr.frames(rr.parser.flush())
+}
+
+// finish ends the usage scan and returns the round's usage (a Copilot
+// target's stated usage applied); it records an agent-managed target's
+// terminal error frame on the run.
+func (rr *nativeRoundReader) finish() inference.Usage {
+	rr.scanner.finish(time.Now())
+	u := rr.scanner.usage()
+	if rr.copilot != nil {
+		if stated, ok := rr.copilot.usage(); ok {
+			applyCopilotStatedUsage(&u, stated, rr.flavor)
+		}
+	}
+	if f := rr.agentErrors.recordedFailure(); f != nil {
+		rr.run.failure = f
+	}
+	return u
 }
 
 // hold stops the idle watchdog while the gateway runs the round's calls (they
