@@ -1568,28 +1568,11 @@ func toolMessageCallID(raw json.RawMessage) string {
 func dropStaleToolRounds(messages []json.RawMessage) []json.RawMessage {
 	stale := make([]bool, len(messages))
 	dropped := 0
-	laterCalls := map[string]bool{}   // call ids of the assistant messages after i
-	laterResults := map[string]bool{} // tool_call_ids of the tool messages after i
+	seen := staleRoundTracker{laterCalls: map[string]bool{}, laterResults: map[string]bool{}}
 	for i := len(messages) - 1; i >= 0; i-- {
-		if id := toolMessageCallID(messages[i]); id != "" {
-			if laterResults[id] {
-				stale[i] = true
-				dropped++
-			}
-			laterResults[id] = true
-			continue
-		}
-		ids := assistantToolCallIDs(messages[i])
-		if len(ids) == 0 {
-			continue
-		}
-		if allIn(ids, laterCalls) {
+		if seen.stale(messages[i]) {
 			stale[i] = true
 			dropped++
-			continue
-		}
-		for _, id := range ids {
-			laterCalls[id] = true
 		}
 	}
 	if dropped == 0 {
@@ -1602,6 +1585,35 @@ func dropStaleToolRounds(messages []json.RawMessage) []json.RawMessage {
 		}
 	}
 	return out
+}
+
+// staleRoundTracker walks a chat's messages from the end: laterCalls holds the
+// call ids of the kept assistant messages seen so far, laterResults the
+// tool_call_ids of the tool messages seen so far.
+type staleRoundTracker struct {
+	laterCalls   map[string]bool
+	laterResults map[string]bool
+}
+
+// stale reports whether raw, the message before every one seen so far, is a
+// stale copy, and records its ids for the messages before it.
+func (t staleRoundTracker) stale(raw json.RawMessage) bool {
+	if id := toolMessageCallID(raw); id != "" {
+		repeated := t.laterResults[id]
+		t.laterResults[id] = true
+		return repeated
+	}
+	ids := assistantToolCallIDs(raw)
+	if len(ids) == 0 {
+		return false
+	}
+	if allIn(ids, t.laterCalls) {
+		return true
+	}
+	for _, id := range ids {
+		t.laterCalls[id] = true
+	}
+	return false
 }
 
 func allIn(ids []string, set map[string]bool) bool {
