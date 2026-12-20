@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// The stdio relay (spec: MCP gateway §16.3, ADR-170). An MCP container whose
+// The stdio relay (Workload Containers §4.6, ADR-170). An MCP container whose
 // transport is stdio speaks MCP over its process's stdin and stdout and
 // serves no port. The gateway reaches it with GET /c/<id>[/u/<key>]/stdio,
 // Connection: Upgrade, Upgrade: op-mcp-stdio; after 101 Switching Protocols

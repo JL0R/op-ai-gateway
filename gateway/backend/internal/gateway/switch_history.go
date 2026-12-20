@@ -71,8 +71,8 @@ func sanitizeSwitchHistory(raw []byte, flavor string, class switchTargetClass) (
 }
 
 // hostedHistory is what a native passthrough body's replayed history becomes
-// while the gateway runs the client's hosted web search on the target (spec
-// §15.5, hosted_search_native.go). The zero value is inactive and changes
+// while the gateway runs the client's hosted web search on the target (MCP
+// Gateway §13, hosted_search_native.go). The zero value is inactive and changes
 // nothing, so a request without the search is edited exactly as before.
 type hostedHistory struct {
 	active bool
@@ -524,7 +524,7 @@ func editResponsesItem(it json.RawMessage, class switchTargetClass, hh hostedHis
 	if class == switchClassLocal {
 		if typ == `"web_search_call"` && hh.active {
 			// The hosted search runs: the earlier search becomes the note the
-			// translate path gives the model (spec §15.5); without a query or URL
+			// translate path gives the model (MCP Gateway §11.4); without a query or URL
 			// it is dropped as before.
 			if nb, ok := webSearchCallNoteItem(it); ok {
 				return nb, itemConvert

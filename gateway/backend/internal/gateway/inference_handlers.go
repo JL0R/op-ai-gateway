@@ -160,7 +160,7 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	req = pf.mergeInto(req)
 	s.logInferenceRequest(r, token, req)
-	// Hosted web search (spec §15): a candidate only when the token names an
+	// Hosted web search (MCP Gateway §11): a candidate only when the token names an
 	// instance and the body carries the hosted tool; the translate path decides
 	// on the resolved target whether it runs. Without a candidate the request
 	// takes exactly the path it took before.
@@ -223,7 +223,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	req = pf.mergeInto(req)
 	s.logInferenceRequest(r, token, req)
-	// Hosted web search (spec §15): a candidate only when the token names an
+	// Hosted web search (MCP Gateway §12): a candidate only when the token names an
 	// instance and the body carries the web_search_20250305 tool; the translate
 	// path decides on the resolved target whether it runs. compat drops the tool
 	// from req either way.

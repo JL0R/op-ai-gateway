@@ -53,7 +53,7 @@ type AgentWorkloadContainerDTO struct {
 	IdleTimeoutSeconds    int               `json:"idle_timeout_seconds"`
 	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
 	SpecHash              string            `json:"spec_hash"`
-	// The MCP fields (spec section 16.2): WorkloadType is generic or mcp; for
+	// The MCP fields (MCP Gateway §14.1): WorkloadType is generic or mcp; for
 	// an mcp container Transport is http or stdio, PerUser says the agent
 	// creates one instance per user on demand, and MaxInstances (per_user only,
 	// else 0) bounds them. All four are part of SpecHash for an mcp container.

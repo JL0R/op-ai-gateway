@@ -47,7 +47,7 @@ type mcpJWTCacheEntry struct {
 	exp   time.Time
 }
 
-// mcpMinter mints the per-server ES256 JWTs (spec §16.4) and caches them per
+// mcpMinter mints the per-server ES256 JWTs (MCP Gateway §14.4) and caches them per
 // (principal, token, OAuth client, server): every input that changes a claim
 // except iat, exp and jti, until 60 s before expiry.
 type mcpMinter struct {

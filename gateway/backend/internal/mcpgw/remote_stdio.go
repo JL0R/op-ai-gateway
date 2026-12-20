@@ -13,7 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// The stdio relay (spec §16.3): GET <base>[/u/<key>]/stdio with the
+// The stdio relay (MCP Gateway §14.5, Workload Containers §4.6): GET <base>[/u/<key>]/stdio with the
 // op-mcp-stdio upgrade; after 101 the connection carries newline-delimited
 // JSON-RPC both ways. A new relay to an instance restarts its process, so a
 // reopened session always meets a fresh process and initializes again. The

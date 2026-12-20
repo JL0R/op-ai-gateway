@@ -36,7 +36,7 @@ export function mcpAccessRequest(draft: McpAccessDraft): {
     : { mcp_access: draft.access };
 }
 
-// The token's MCP access (spec 3.3): none, every granted server, or a selection
+// The token's MCP access (MCP Gateway §5): none, every granted server, or a selection
 // from the servers the token's principal is granted. A server selected earlier
 // that the principal is no longer granted is kept in the list (so a plain save
 // sends it back unchanged) and marked "no longer granted". Edit mode also shows

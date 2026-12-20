@@ -14,7 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Resources of container servers on /mcp (spec §16.5). Every URI becomes
+// Resources of container servers on /mcp (MCP Gateway §14.6). Every URI becomes
 // mcp+gw://<slug>/<url-escaped original URI>; resources/read maps it back.
 // The single-server endpoints leave URIs unchanged. Resource subscriptions are
 // not offered.

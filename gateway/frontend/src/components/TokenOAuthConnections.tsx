@@ -8,7 +8,7 @@ import { formatPortalError } from './shared/format';
 import { useLatestFetch } from './shared/useLatestFetch';
 import { OAuthGrantsTable } from './OAuthGrantsTable';
 
-// The OAuth connections inheriting from one token (token detail, spec 18.5).
+// The OAuth connections inheriting from one token (token detail, MCP Gateway §17.7).
 export function TokenOAuthConnections({
   t,
   tokenId,

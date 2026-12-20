@@ -14,7 +14,7 @@ export type AdminUser = {
   preferred_language: string;
   created_at: string;
   totp_enabled: boolean;
-  // How many MCP OAuth connections the user has (the count only, spec 18.5).
+  // How many MCP OAuth connections the user has (the count only, MCP Gateway §17.7).
   // Absent from an older backend.
   oauth_grant_count?: number;
 };

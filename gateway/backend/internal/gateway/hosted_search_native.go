@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-// Hosted web search on native passthrough targets (spec §15.3-§15.5, ADR-168).
+// Hosted web search on native passthrough targets (MCP Gateway §13, ADR-168).
 // Codex and Claude Code reach most local applications through native
 // passthrough (tryProxyNative), where the gateway never parses the request
 // into its neutral model. There the loop of hosted_search.go (hostedSearch.run)

@@ -14,7 +14,7 @@ import { Brand } from '../theme/Brand';
 import { useThemeControls } from '../theme/useThemeControls';
 
 // The page the portal's own login ends on after /oauth/authorize sent the
-// browser here (spec 18.3). It renders only once a session exists (App shows
+// browser here (MCP Gateway §17.4). It renders only once a session exists (App shows
 // the login first and stays on this path), and it never renders inside a frame
 // (the server sends frame-ancestors 'none').
 export function OAuthConsent({

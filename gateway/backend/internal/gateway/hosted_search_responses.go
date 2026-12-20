@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 )
 
-// What Codex sees of a hosted web search (spec §15.4): every executed call is
+// What Codex sees of a hosted web search (MCP Gateway §11.3): every executed call is
 // a web_search_call output item, as OpenAI's own search produces, with the
 // action it took ({type:"search",query} or {type:"open_page",url}). Results
 // are never sent to the client; the answer's text carries url_citation

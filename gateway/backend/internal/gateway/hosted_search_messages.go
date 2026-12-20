@@ -17,7 +17,7 @@ import (
 	"unicode/utf8"
 )
 
-// What Claude Code sees of a hosted web search (spec §15.4): every executed
+// What Claude Code sees of a hosted web search (MCP Gateway §12): every executed
 // search is a server_tool_use block (id srvtoolu_…, name web_search, input
 // {query}) followed by a web_search_tool_result block whose web_search_result
 // entries carry url, title, page_age when known and their own encrypted_content
@@ -25,7 +25,7 @@ import (
 
 // messagesHostedRequest is the hosted web search candidate of a Messages
 // request: nil unless the token names an instance and the body carries the
-// web_search_20250305 tool. Earlier searches of the history (spec §15.5) are
+// web_search_20250305 tool. Earlier searches of the history (MCP Gateway §12) are
 // unsealed for the token's principal and become the noted messages, which the
 // translate path uses only once the search runs.
 func (s *Server) messagesHostedRequest(token auth.Token, raw []byte) *hostedRequest {

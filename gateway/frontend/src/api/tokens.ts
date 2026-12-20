@@ -4,7 +4,7 @@
 import { type Fetcher, request } from './transport';
 import type { McpServerRef } from './mcpServers';
 
-// A token's MCP access (spec 3.3): none (default), every granted server, or the
+// A token's MCP access (MCP Gateway §5): none (default), every granted server, or the
 // intersection of the grant and the token's own list.
 export type McpAccess = 'none' | 'all' | 'selected';
 

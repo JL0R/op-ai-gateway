@@ -20,7 +20,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Container servers (spec §16.2, §16.3, §16.7). The gateway is the MCP client
+// Container servers (MCP Gateway §14.5). The gateway is the MCP client
 // of a container server and reaches it only through the agent's workload
 // router: Streamable HTTP for transport http, the op-mcp-stdio relay for
 // transport stdio. Every request carries the router token as its
@@ -323,7 +323,7 @@ func toolFromSDK(t *mcp.Tool) Tool {
 }
 
 // newClient is the gateway's MCP client toward one container: it advertises
-// no capability (no roots, sampling or elicitation, spec §16.5).
+// no capability (no roots, sampling or elicitation, MCP Gateway §14.6).
 func (r *remote) newClient() *mcp.Client {
 	return mcp.NewClient(&mcp.Implementation{Name: ServerName, Version: r.g.o.Version},
 		&mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}})

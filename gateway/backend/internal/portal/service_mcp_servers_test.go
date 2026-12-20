@@ -666,7 +666,8 @@ type failingMcpTokens struct{ TokenRepository }
 
 func (failingMcpTokens) RemoveMcpServerFromTokens(context.Context, string) error { return errMcpStore }
 
-// TestMcpGroupSideRemovalNeedsOnlyGroupRight pins spec 3.2: on the group side
+// TestMcpGroupSideRemovalNeedsOnlyGroupRight pins the group side of
+// PUT /api/portal/resource-groups/{id}/mcp-servers (API surface): on that side
 // the group right gates the call and the admin scope is needed only to ADD a
 // server, like the container-link twin.
 func TestMcpGroupSideRemovalNeedsOnlyGroupRight(t *testing.T) {

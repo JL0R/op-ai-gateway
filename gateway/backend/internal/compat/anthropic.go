@@ -284,7 +284,7 @@ func parseAnthropicBlockArray(role inference.Role, blocks []any, replay map[stri
 				Content:    []inference.ContentPart{{Type: inference.ContentText, Text: anthropicToolResultText(block["content"])}},
 			})
 		case "server_tool_use":
-			// An earlier hosted search, replayed (spec §15.5) only while the
+			// An earlier hosted search, replayed (MCP Gateway §12) only while the
 			// gateway runs the search: the local model sees a web_search call.
 			if replay == nil || stringField(block, "name") != "web_search" || stringField(block, "id") == "" {
 				continue

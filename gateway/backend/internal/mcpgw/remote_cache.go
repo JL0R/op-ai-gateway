@@ -16,7 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// The list cache (spec §16.7). A container server's tools, prompts, resources
+// The list cache (MCP Gateway §14.5). A container server's tools, prompts, resources
 // and resource templates are listed from the container together, in one
 // refresh, and kept per server under the same rules: a request reads the cache and never lists the
 // server for itself, so a cold start does not empty the list and an idle

@@ -33,7 +33,7 @@ type sealedEnvelope struct {
 }
 
 // sealSearchResult is the encrypted_content of one search result for the
-// Messages client (spec §15.4): the hit and its principal sealed with the
+// Messages client (MCP Gateway §12): the hit and its principal sealed with the
 // chat blob key, as base64url of {"v": key version, "s": base64(sealed)}. The
 // client sends it back untouched on later turns, where openSearchResult reads
 // it only for the same principal.

@@ -22,7 +22,7 @@ import (
 	"strings"
 )
 
-// Hosted web search (spec §15, ADR-168): a client asks its provider to search
+// Hosted web search (MCP Gateway §10 to §13, ADR-168): a client asks its provider to search
 // (Codex's Responses tool {"type":"web_search"}); for a target that is not the
 // vendor serving that tool natively, the gateway runs the search itself through
 // the web search instance the token names (hosted_web_search_server_id). It
@@ -269,7 +269,7 @@ func hostedDomains(raw []string) []mcpconf.Domain {
 
 // activateHostedSearch runs hostedSearchFor for the request's hosted candidate
 // on the resolved target and, when it is active, prepares req for the loop:
-// replayed web_search_call items become notes (spec §15.5) and the function
+// replayed web_search_call items become notes (MCP Gateway §11.4) and the function
 // tools are injected. Without a candidate, or when inactive, req is untouched
 // and the result is nil.
 func (s *Server) activateHostedSearch(r *http.Request, token auth.Token, target routing.Target, req *inference.Request) *hostedSearch {
@@ -451,7 +451,7 @@ type hostedBufferedSink interface {
 	items() []any
 }
 
-// run is the loop of one client request (spec §15.3). Each round is an
+// run is the loop of one client request (MCP Gateway §11.2). Each round is an
 // ordinary upstream call (round); the injected calls it makes are executed
 // (at most maxSearches; calls past the cap get search_limit_reached and do not
 // run), appended with their results, and the model is asked again. A round

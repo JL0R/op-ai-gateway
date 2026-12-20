@@ -17,7 +17,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// Prompts, resources and completions of container servers (spec §16.5). They
+// Prompts, resources and completions of container servers (MCP Gateway §14.6). They
 // are read from the same list cache as the tools (remote_cache.go), so a
 // request never lists a container for itself; get, read and complete go to the
 // container through the same pooled sessions and per-request authentication as

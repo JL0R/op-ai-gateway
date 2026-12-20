@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// The signing key schedule (spec §16.4): the active key is replaced after 90
+// The signing key schedule (MCP Gateway §14.4): the active key is replaced after 90
 // days, and the replaced key stays in the JWKS for 7 days so tokens signed just
 // before the rotation (and containers that have not re-read the JWKS) stay valid.
 // A manual rotation (RotateMcpSigningKey) has no overlap: it revokes.

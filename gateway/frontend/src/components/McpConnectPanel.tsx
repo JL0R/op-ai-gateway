@@ -10,7 +10,7 @@ import { mcpServerOptionLabel } from './shared/mcpLabels';
 import { mcpSnippets } from './shared/mcpSnippets';
 import { SelectField } from './shared/SelectField';
 
-// Copyable client configurations for the gateway's MCP endpoint (spec 4.5) of one
+// Copyable client configurations for the gateway's MCP endpoint of one
 // token: one block per client, for the aggregate endpoint or, picked from the
 // dropdown, one of the token's effective servers. The gateway's public address is
 // the connect manifest's gateway_url, else this page's origin. No snippet carries

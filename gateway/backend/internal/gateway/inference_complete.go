@@ -370,7 +370,7 @@ func (s *Server) completeStreamResponses(w http.ResponseWriter, r *http.Request,
 	var streamErr error
 	roundReq := ss.req
 	if hs := s.activateHostedSearch(r, ss.token, ss.target, &roundReq); hs != nil {
-		// Hosted web search (spec §15): the rounds stream into this one response.
+		// Hosted web search (MCP Gateway §11): the rounds stream into this one response.
 		var final provider.Response
 		final, streamErr = s.streamHostedResponses(ss, rw, hs, roundReq)
 		usage, toolCalls = final.Usage, final.ToolCalls
@@ -452,7 +452,7 @@ func (s *Server) completeStreamAnthropic(w http.ResponseWriter, r *http.Request,
 	var streamErr error
 	roundReq := ss.req
 	if hs = s.activateHostedSearch(r, ss.token, ss.target, &roundReq); hs != nil {
-		// Hosted web search (spec §15): the rounds stream into this one message.
+		// Hosted web search (MCP Gateway §12): the rounds stream into this one message.
 		var final provider.Response
 		final, streamErr = s.streamHostedMessages(ss, blocks, hs, roundReq)
 		usage, toolCalls, finishReason = final.Usage, final.ToolCalls, final.FinishReason

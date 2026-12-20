@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-// Ready-made client configurations for the gateway's MCP endpoint (spec 4.5).
+// Ready-made client configurations for the gateway's MCP endpoint.
 // The snippets never embed a token secret: the portal cannot show one after
 // creation, so they reference an environment variable or an input prompt.
 

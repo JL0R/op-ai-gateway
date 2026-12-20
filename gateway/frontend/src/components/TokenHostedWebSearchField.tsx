@@ -17,7 +17,7 @@ export function hostedWebSearchDraftFromToken(token: {
   return token.hosted_web_search_server_id ?? '';
 }
 
-// The per-token "Web search for local models" setting (spec 15.2): off, or one
+// The per-token "Web search for local models" setting (MCP Gateway §10): off, or one
 // of the web search servers the token's principal is granted. It is independent
 // of the MCP access above it. A stored server that no longer counts (disabled,
 // removed, no longer granted) stays selectable under its id and is marked, so a

@@ -11,7 +11,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Prompts of container servers (spec §16.5): on /mcp a prompt is named
+// Prompts of container servers (MCP Gateway §14.6): on /mcp a prompt is named
 // <slug>_<prompt> (PrefixName), on /mcp/<slug> it keeps its own name.
 
 // promptNameFor is the name a client sees for the container's prompt name,

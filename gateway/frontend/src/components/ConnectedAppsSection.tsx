@@ -12,7 +12,7 @@ import { ConfirmDialog } from './shared/ConfirmDialog';
 import { useToast } from './shared/ToastProvider';
 import { OAuthGrantsTable } from './OAuthGrantsTable';
 
-// The user's connected applications (spec 18.5): the OAuth connections of MCP
+// The user's connected applications (MCP Gateway §17.7): the OAuth connections of MCP
 // clients, each with Disconnect (confirm, then DELETE).
 export function ConnectedAppsSection({
   t,

@@ -515,7 +515,7 @@ func (s *Server) relayPassthroughTarget(w http.ResponseWriter, r *http.Request, 
 			s.failPassthrough(w, r, pr, start, target, errMediaPathUnsupported)
 			return true
 		}
-		// Hosted web search (spec §15): with the token's search in force on this
+		// Hosted web search (MCP Gateway §13): with the token's search in force on this
 		// target, the loop runs its rounds in the client's own flavor.
 		if hs, ok := s.hostedSearchFor(r.Context(), *token, target, apiFlavor, hostedSpecOf(*token, apiFlavor, raw)); ok && s.relayHostedNative(w, r, pr, target, hs) {
 			return true

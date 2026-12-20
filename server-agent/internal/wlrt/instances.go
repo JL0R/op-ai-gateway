@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Per-user instances (spec: MCP gateway §16.2). A per_user MCP container is
+// Per-user instances (Workload Containers §4.5). A per_user MCP container is
 // not run itself: each user gets an instance of its definition, addressed as
 // /c/<id>/u/<key>/…, created on demand and never listed in the document. An
 // instance is an ordinary owner-side ctr under the id <id>-u-<key> (its

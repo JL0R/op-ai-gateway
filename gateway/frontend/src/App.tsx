@@ -135,7 +135,7 @@ export default function App() {
       ? new URLSearchParams(window.location.search).get('token')
       : null;
 
-  // The OAuth consent page (spec 18.3): /oauth/authorize always sends the
+  // The OAuth consent page (MCP Gateway §17.4): /oauth/authorize always sends the
   // browser to <base>oauth/consent?request=<id>. The login shows in place and
   // the consent renders on this same path once the user is signed in.
   const onConsentPath =
