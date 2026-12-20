@@ -186,54 +186,76 @@ func AnthropicReplayedSearches(raw []byte) []ReplayedSearch {
 	if json.Unmarshal(raw, &body) != nil {
 		return nil
 	}
-	var out []ReplayedSearch
-	at := map[string]int{}
+	c := replayedSearchCollector{at: map[string]int{}}
 	for _, m := range body.Messages {
 		var blocks []json.RawMessage
 		if json.Unmarshal(m.Content, &blocks) != nil {
 			continue
 		}
 		for _, b := range blocks {
-			var blk struct {
-				Type      string          `json:"type"`
-				ID        string          `json:"id"`
-				Name      string          `json:"name"`
-				ToolUseID string          `json:"tool_use_id"`
-				Input     json.RawMessage `json:"input"`
-				Content   json.RawMessage `json:"content"`
-			}
-			if json.Unmarshal(b, &blk) != nil {
-				continue
-			}
-			switch blk.Type {
-			case "server_tool_use":
-				if blk.Name != "web_search" || blk.ID == "" {
-					continue
-				}
-				var in struct {
-					Query string `json:"query"`
-				}
-				_ = json.Unmarshal(blk.Input, &in)
-				at[blk.ID] = len(out)
-				out = append(out, ReplayedSearch{ToolUseID: blk.ID, Query: in.Query})
-			case "web_search_tool_result":
-				i, ok := at[blk.ToolUseID]
-				if !ok {
-					continue
-				}
-				var results []struct {
-					Encrypted string `json:"encrypted_content"`
-				}
-				if json.Unmarshal(blk.Content, &results) != nil {
-					continue
-				}
-				for _, r := range results {
-					out[i].Sealed = append(out[i].Sealed, r.Encrypted)
-				}
-			}
+			c.add(b)
 		}
 	}
-	return out
+	return c.out
+}
+
+// replayedSearchBlock is the part of a content block AnthropicReplayedSearches
+// reads.
+type replayedSearchBlock struct {
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	ToolUseID string          `json:"tool_use_id"`
+	Input     json.RawMessage `json:"input"`
+	Content   json.RawMessage `json:"content"`
+}
+
+// replayedSearchCollector gathers the searches for AnthropicReplayedSearches;
+// at maps a server_tool_use id to its index in out.
+type replayedSearchCollector struct {
+	out []ReplayedSearch
+	at  map[string]int
+}
+
+func (c *replayedSearchCollector) add(raw json.RawMessage) {
+	var blk replayedSearchBlock
+	if json.Unmarshal(raw, &blk) != nil {
+		return
+	}
+	switch blk.Type {
+	case "server_tool_use":
+		c.addCall(blk)
+	case "web_search_tool_result":
+		c.addResult(blk)
+	}
+}
+
+func (c *replayedSearchCollector) addCall(blk replayedSearchBlock) {
+	if blk.Name != "web_search" || blk.ID == "" {
+		return
+	}
+	var in struct {
+		Query string `json:"query"`
+	}
+	_ = json.Unmarshal(blk.Input, &in)
+	c.at[blk.ID] = len(c.out)
+	c.out = append(c.out, ReplayedSearch{ToolUseID: blk.ID, Query: in.Query})
+}
+
+func (c *replayedSearchCollector) addResult(blk replayedSearchBlock) {
+	i, ok := c.at[blk.ToolUseID]
+	if !ok {
+		return
+	}
+	var results []struct {
+		Encrypted string `json:"encrypted_content"`
+	}
+	if json.Unmarshal(blk.Content, &results) != nil {
+		return
+	}
+	for _, r := range results {
+		c.out[i].Sealed = append(c.out[i].Sealed, r.Encrypted)
+	}
 }
 
 // ParseAnthropicMessagesReplaying is ParseAnthropicMessages that gives the
