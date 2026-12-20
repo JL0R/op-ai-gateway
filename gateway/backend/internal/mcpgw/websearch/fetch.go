@@ -65,6 +65,26 @@ const maxConcurrentConversions = 2
 
 var convertSlots = make(chan struct{}, maxConcurrentConversions)
 
+// htmlToMarkdown is HTMLToMarkdown, replaceable in tests.
+var htmlToMarkdown = HTMLToMarkdown
+
+// convertHTML converts a fetched HTML page in one of the process-wide
+// conversion slots, waiting for a free one until ctx ends.
+func convertHTML(ctx context.Context, data []byte, ct string, final *url.URL) (title, text string, ferr *fetchError) {
+	select {
+	case convertSlots <- struct{}{}:
+	case <-ctx.Done():
+		return "", "", fetchErrorOf(ctx.Err())
+	}
+	// Released by defer, so a panicking conversion cannot keep its slot.
+	defer func() { <-convertSlots }()
+	title, text, err := htmlToMarkdown(bytes.NewReader(data), ct, final)
+	if err != nil {
+		return "", "", failed("could not convert the page")
+	}
+	return title, text, nil
+}
+
 const webFetchSchema = `{
   "type": "object",
   "properties": {
@@ -205,15 +225,8 @@ func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, targe
 	}
 	switch kind {
 	case docHTML:
-		select {
-		case convertSlots <- struct{}{}:
-		case <-ctx.Done():
-			return "", "", "", fetchErrorOf(ctx.Err())
-		}
-		title, text, err = HTMLToMarkdown(bytes.NewReader(data), ct, final)
-		<-convertSlots
-		if err != nil {
-			return "", "", "", failed("could not convert the page")
+		if title, text, ferr = convertHTML(ctx, data, ct, final); ferr != nil {
+			return "", "", "", ferr
 		}
 	case docJSON:
 		text = strings.ToValidUTF8(string(data), "\uFFFD")

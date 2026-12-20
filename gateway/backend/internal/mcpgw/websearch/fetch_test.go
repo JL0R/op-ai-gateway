@@ -7,9 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/routing"
@@ -461,5 +463,31 @@ func TestWebFetchConversionSlots(t *testing.T) {
 	}
 	if len(convertSlots) != 0 {
 		t.Errorf("a finished conversion kept its slot")
+	}
+}
+
+// A conversion that panics still gives its slot back, so panics cannot wedge
+// every later HTML fetch.
+func TestConvertHTMLReleasesSlotOnPanic(t *testing.T) {
+	prev := htmlToMarkdown
+	htmlToMarkdown = func(io.Reader, string, *url.URL) (string, string, error) { panic("boom") }
+	defer func() { htmlToMarkdown = prev }()
+	for i := range cap(convertSlots) + 1 {
+		func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			defer func() {
+				if recover() == nil {
+					t.Errorf("conversion %d did not panic (it waited for a slot)", i)
+				}
+			}()
+			_, _, _ = convertHTML(ctx, []byte("<p>x</p>"), "text/html", &url.URL{Scheme: "https", Host: "example.test"})
+		}()
+	}
+	if n := len(convertSlots); n != 0 {
+		for len(convertSlots) > 0 {
+			<-convertSlots
+		}
+		t.Fatalf("%d conversion slots leaked after panics", n)
 	}
 }
