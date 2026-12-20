@@ -315,24 +315,14 @@ func (s *Service) rotateIfDueLocked(ctx context.Context, now time.Time) (bool, e
 	}
 	changed := false
 	var firstErr error
-	newest, ok := newestUnreplacedMcpKey(keys)
-	if ok {
-		// Repair a rotation whose mark failed after its successor was stored:
-		// every other key not yet replaced is replaced at the newest key's
-		// switch, so it leaves the JWKS and the store on the normal schedule.
-		for _, k := range keys {
-			if k.RotatedAt == nil && k.KID != newest.KID {
-				if err := s.routes.MarkMcpSigningKeyRotated(ctx, k.KID, newest.ActivateAt); err != nil && firstErr == nil {
-					firstErr = err
-				}
+	if newest, ok := newestUnreplacedMcpKey(keys); ok {
+		firstErr = s.repairUnmarkedMcpKeys(ctx, keys, newest)
+		if now.Sub(newest.ActivateAt) >= mcpSigningKeyLifetime {
+			stored, err := s.rotateMcpSigningKeyLocked(ctx, now, now.Add(mcpSigningKeyPrePublish))
+			changed = stored
+			if err != nil {
+				firstErr = err
 			}
-		}
-	}
-	if ok && now.Sub(newest.ActivateAt) >= mcpSigningKeyLifetime {
-		stored, err := s.rotateMcpSigningKeyLocked(ctx, now, now.Add(mcpSigningKeyPrePublish))
-		changed = stored
-		if err != nil {
-			firstErr = err
 		}
 	}
 	n, err := s.routes.DeleteMcpSigningKeysRotatedBefore(ctx, now.Add(-mcpSigningKeyOverlap))
@@ -340,6 +330,23 @@ func (s *Service) rotateIfDueLocked(ctx context.Context, now time.Time) (bool, e
 		firstErr = err
 	}
 	return changed || n > 0, firstErr
+}
+
+// repairUnmarkedMcpKeys repairs a rotation whose mark failed after its
+// successor was stored: every key other than newest not yet replaced is
+// replaced at newest's switch, so it leaves the JWKS and the store on the
+// normal schedule. It returns the first error and still tries every key.
+func (s *Service) repairUnmarkedMcpKeys(ctx context.Context, keys []routing.McpSigningKey, newest routing.McpSigningKey) error {
+	var firstErr error
+	for _, k := range keys {
+		if k.RotatedAt != nil || k.KID == newest.KID {
+			continue
+		}
+		if err := s.routes.MarkMcpSigningKeyRotated(ctx, k.KID, newest.ActivateAt); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // notifyJwtContainerDocuments announces a workload document change for every

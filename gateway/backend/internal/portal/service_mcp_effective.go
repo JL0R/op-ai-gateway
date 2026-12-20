@@ -165,59 +165,97 @@ func (s *Service) prepareTokenMcp(ctx context.Context, record store.TokenRecord,
 	upd := tokenMcpUpdate{access: tokenMcpPrincipal(record).EffectiveMcpAccess()}
 	before := upd.access
 	if accessReq != nil {
-		v := strings.TrimSpace(*accessReq)
-		if v != auth.McpAccessNone && v != auth.McpAccessAll && v != auth.McpAccessSelected {
-			return tokenMcpUpdate{}, ErrTokenMcpAccessInvalid
+		v, err := parseMcpAccess(*accessReq)
+		if err != nil {
+			return tokenMcpUpdate{}, err
 		}
 		upd.access = v
 	}
 	if idsReq != nil {
-		ids := make([]string, 0, len(*idsReq))
-		for _, id := range *idsReq {
-			id = strings.TrimSpace(id)
-			if id != "" && !slices.Contains(ids, id) {
-				ids = append(ids, id)
-			}
-		}
-		// A server the token already selected is kept even when it stopped being
-		// granted (it just does not count), so only NEW ids need the grant.
-		var stored []string
-		if record.ID != "" {
-			var err error
-			if stored, err = s.tokens.TokenMcpServers(ctx, record.ID); err != nil {
-				return tokenMcpUpdate{}, err
-			}
-		}
-		fresh := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(stored, id) })
-		upd.widens = len(fresh) > 0
-		if len(fresh) > 0 {
-			granted, err := s.McpGrantedServers(ctx, tokenMcpPrincipal(record))
-			if err != nil {
-				return tokenMcpUpdate{}, err
-			}
-			for _, id := range fresh {
-				if !slices.ContainsFunc(granted, func(g routing.McpServer) bool { return g.ID == id }) {
-					return tokenMcpUpdate{}, ErrTokenMcpServerNotGranted
-				}
-			}
-		}
-		sort.Strings(ids)
-		upd.ids, upd.setIDs = ids, true
-	}
-	upd.selChanged = upd.access != before
-	upd.widens = upd.widens || mcpAccessRank(upd.access) > mcpAccessRank(before)
-	if upd.setIDs && record.ID != "" {
-		current, err := s.tokens.TokenMcpServers(ctx, record.ID)
+		ids := normalizeMcpServerIDs(*idsReq)
+		widens, err := s.requireGrantedNewMcpIDs(ctx, record, ids)
 		if err != nil {
 			return tokenMcpUpdate{}, err
 		}
-		if !slices.Equal(current, upd.ids) {
-			upd.selChanged = true
-		}
-	} else if upd.setIDs {
-		upd.selChanged = upd.selChanged || len(upd.ids) > 0
+		sort.Strings(ids)
+		upd.ids, upd.setIDs, upd.widens = ids, true, widens
 	}
+	upd.widens = upd.widens || mcpAccessRank(upd.access) > mcpAccessRank(before)
+	changed, err := s.mcpSelectionChanged(ctx, record.ID, upd, before)
+	if err != nil {
+		return tokenMcpUpdate{}, err
+	}
+	upd.selChanged = changed
 	return upd, nil
+}
+
+// parseMcpAccess is the trimmed access value; anything but none, all or
+// selected is ErrTokenMcpAccessInvalid.
+func parseMcpAccess(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v != auth.McpAccessNone && v != auth.McpAccessAll && v != auth.McpAccessSelected {
+		return "", ErrTokenMcpAccessInvalid
+	}
+	return v, nil
+}
+
+// normalizeMcpServerIDs trims the ids and drops empty and repeated ones,
+// keeping the first occurrence.
+func normalizeMcpServerIDs(raw []string) []string {
+	ids := make([]string, 0, len(raw))
+	for _, id := range raw {
+		id = strings.TrimSpace(id)
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// requireGrantedNewMcpIDs checks the ids of a selection that the token record
+// (zero ID while creating) does not select yet against the set its principal
+// is granted; one outside it is ErrTokenMcpServerNotGranted. A server the
+// token already selected is kept even when it stopped being granted (it just
+// does not count), so only NEW ids need the grant. widens says there are new
+// ids.
+func (s *Service) requireGrantedNewMcpIDs(ctx context.Context, record store.TokenRecord, ids []string) (widens bool, err error) {
+	var stored []string
+	if record.ID != "" {
+		if stored, err = s.tokens.TokenMcpServers(ctx, record.ID); err != nil {
+			return false, err
+		}
+	}
+	fresh := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(stored, id) })
+	if len(fresh) == 0 {
+		return false, nil
+	}
+	granted, err := s.McpGrantedServers(ctx, tokenMcpPrincipal(record))
+	if err != nil {
+		return false, err
+	}
+	for _, id := range fresh {
+		if !slices.ContainsFunc(granted, func(g routing.McpServer) bool { return g.ID == id }) {
+			return false, ErrTokenMcpServerNotGranted
+		}
+	}
+	return true, nil
+}
+
+// mcpSelectionChanged says upd changes the access (from before) or the
+// selection the token record recordID (empty while creating) stores.
+func (s *Service) mcpSelectionChanged(ctx context.Context, recordID string, upd tokenMcpUpdate, before string) (bool, error) {
+	changed := upd.access != before
+	if !upd.setIDs {
+		return changed, nil
+	}
+	if recordID == "" {
+		return changed || len(upd.ids) > 0, nil
+	}
+	current, err := s.tokens.TokenMcpServers(ctx, recordID)
+	if err != nil {
+		return false, err
+	}
+	return changed || !slices.Equal(current, upd.ids), nil
 }
 
 // commitTokenMcpSelection writes the validated selection of a token whose
