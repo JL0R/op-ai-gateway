@@ -109,6 +109,15 @@ func (s *Service) checkMcpContainerUpdate(ctx context.Context, previousType, pre
 			return ErrContainerMcpNotLinkable
 		}
 	}
+	if previousType != routing.WorkloadTypeAgent && next.WorkloadType == routing.WorkloadTypeAgent {
+		linked, err := s.routes.ResourceGroupsByContainer(ctx, next.ID)
+		if err != nil {
+			return err
+		}
+		if len(linked) > 0 {
+			return ErrContainerAgentNotLinkable
+		}
+	}
 	srv, found, err := s.mcpServerForContainer(ctx, next.ID)
 	if err != nil || !found {
 		return err

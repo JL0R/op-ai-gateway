@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"errors"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/storeerr"
+	"slices"
+	"strings"
+)
+
+// agentUsableScope answers "may this principal use this template" for a batch
+// of templates, reading the principal's provisioning and managed servers once.
+type agentUsableScope struct {
+	s           *Service
+	principal   auth.Token
+	provisioned map[string]bool // template ids reachable through a provisioned resource group
+	managed     map[string]bool // server id -> principal manages it on the workload side
+}
+
+func (s *Service) newAgentUsableScope(ctx context.Context, principal auth.Token) (*agentUsableScope, error) {
+	u := &agentUsableScope{s: s, principal: principal, provisioned: map[string]bool{}, managed: map[string]bool{}}
+	rgs, err := s.provisionedRGsForPrincipal(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	if len(rgs) == 0 {
+		return u, nil
+	}
+	ids := make([]string, 0, len(rgs))
+	for id := range rgs {
+		ids = append(ids, id)
+	}
+	templateIDs, err := s.routes.AgentTemplateIDsInResourceGroups(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range templateIDs {
+		u.provisioned[id] = true
+	}
+	return u, nil
+}
+
+// allows is the grant: a personal template belongs to its creator alone; an
+// operator template is usable when provisioned into one of the principal's
+// resource groups, or when the principal manages its server. System scope
+// gets no bypass here (as for container URLs): it is stripped before the
+// server check.
+func (u *agentUsableScope) allows(ctx context.Context, t routing.AgentTemplate, serverID string) (bool, error) {
+	if t.OwnerUserID != nil {
+		return u.principal.UserID != "" && *t.OwnerUserID == u.principal.UserID, nil
+	}
+	if u.provisioned[t.ID] {
+		return true, nil
+	}
+	managed, seen := u.managed[serverID]
+	if !seen {
+		stripped := u.principal
+		stripped.Scopes = slices.DeleteFunc(slices.Clone(u.principal.Scopes), func(scope string) bool { return scope == "system" })
+		_, err := u.s.authorizeWorkloadServer(ctx, stripped, serverID)
+		switch {
+		case err == nil:
+			managed = true
+		case errors.Is(err, ErrServerNotFound):
+		default:
+			return false, err
+		}
+		u.managed[serverID] = managed
+	}
+	return managed, nil
+}
+
+// narrowAgentTemplates is the single place where what a principal may use is
+// narrowed by the token it acts with: a portal session (no token id) keeps the
+// whole usable set; a token principal's agent_access setting filters it here.
+// The token setting itself is not evaluated yet, so the list passes unchanged.
+func (s *Service) narrowAgentTemplates(_ context.Context, principal auth.Token, templates []routing.AgentTemplate) ([]routing.AgentTemplate, error) {
+	return templates, nil
+}
+
+// usableAgentTemplates is the set of templates principal may start, before the
+// DTO is built; the module switch and the principal kind are checked here.
+func (s *Service) usableAgentTemplates(ctx context.Context, principal auth.Token) ([]routing.AgentTemplate, map[string]routing.WorkloadContainer, error) {
+	if !s.AgentsEnabled(ctx) || principal.IsService() {
+		return nil, nil, nil
+	}
+	templates, err := s.routes.AgentTemplates(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	scope, err := s.newAgentUsableScope(ctx, principal)
+	if err != nil {
+		return nil, nil, err
+	}
+	containers := map[string]routing.WorkloadContainer{}
+	var usable []routing.AgentTemplate
+	for _, t := range templates {
+		c, err := s.routes.WorkloadContainer(ctx, t.ContainerID)
+		if errors.Is(err, storeerr.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		ok, err := scope.allows(ctx, t, c.ServerID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok {
+			usable = append(usable, t)
+			containers[t.ID] = c
+		}
+	}
+	usable, err = s.narrowAgentTemplates(ctx, principal, usable)
+	if err != nil {
+		return nil, nil, err
+	}
+	return usable, containers, nil
+}
+
+// UsableAgentTemplates lists the templates principal may start: operator
+// templates provisioned into its resource groups or on servers it manages,
+// plus its own personal templates. A token principal is narrowed by the token
+// (narrowAgentTemplates). While the module is off the list is empty. Sorted by
+// slug, never nil; the DTOs carry no container details.
+func (s *Service) UsableAgentTemplates(ctx context.Context, principal auth.Token) ([]AgentTemplateDTO, error) {
+	usable, containers, err := s.usableAgentTemplates(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	values, settingsOK := s.systemSettingsSnapshot(ctx)
+	out := make([]AgentTemplateDTO, 0, len(usable))
+	for _, t := range usable {
+		dto, err := s.agentTemplateDTO(ctx, t, containers[t.ID], false, nil, values, settingsOK)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, dto)
+	}
+	slices.SortFunc(out, func(a, b AgentTemplateDTO) int { return strings.Compare(a.Slug, b.Slug) })
+	return out, nil
+}
+
+// AgentTemplateUsable returns template templateID when principal may start it;
+// every refusal, unknown ids included, is ErrAgentNotFound. A module that is
+// off is ErrAgentsModuleDisabled.
+func (s *Service) AgentTemplateUsable(ctx context.Context, principal auth.Token, templateID string) (routing.AgentTemplate, error) {
+	if err := s.RequireAgentsModule(ctx); err != nil {
+		return routing.AgentTemplate{}, err
+	}
+	usable, _, err := s.usableAgentTemplates(ctx, principal)
+	if err != nil {
+		return routing.AgentTemplate{}, err
+	}
+	for _, t := range usable {
+		if t.ID == templateID {
+			return t, nil
+		}
+	}
+	return routing.AgentTemplate{}, ErrAgentNotFound
+}

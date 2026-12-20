@@ -261,13 +261,16 @@ var (
 	ErrContainerMcpNotLinkable      = errors.New("container.mcp_not_linkable")
 	ErrContainerWorkloadTypeInvalid = errors.New("container.workload_type_invalid")
 	ErrContainerAgentModeInvalid    = errors.New("container.agent_mode_invalid")
-	ErrMcpAgentUnsupported          = errors.New("mcp.agent_unsupported")
-	ErrMcpContainerNotMcp           = errors.New("mcp.container_not_mcp")
-	ErrMcpContainerInUse            = errors.New("mcp.container_in_use")
-	ErrMcpContainerImmutable        = errors.New("mcp.container_immutable")
-	ErrMcpPerUserNotPinnable        = errors.New("mcp.per_user_not_pinnable")
-	ErrMcpIdentityTransportInvalid  = mcpconf.ErrIdentityTransportInvalid
-	ErrMcpCredentialsInvalid        = mcpconf.ErrCredentialsInvalid
+	// ErrContainerAgentNotLinkable refuses the direct resource-group grant of a
+	// workload_type agent definition: its template is what is provisioned.
+	ErrContainerAgentNotLinkable   = errors.New("container.agent_not_linkable")
+	ErrMcpAgentUnsupported         = errors.New("mcp.agent_unsupported")
+	ErrMcpContainerNotMcp          = errors.New("mcp.container_not_mcp")
+	ErrMcpContainerInUse           = errors.New("mcp.container_in_use")
+	ErrMcpContainerImmutable       = errors.New("mcp.container_immutable")
+	ErrMcpPerUserNotPinnable       = errors.New("mcp.per_user_not_pinnable")
+	ErrMcpIdentityTransportInvalid = mcpconf.ErrIdentityTransportInvalid
+	ErrMcpCredentialsInvalid       = mcpconf.ErrCredentialsInvalid
 	// ErrMcpCredentialsMissing is a required credential the user has not set for
 	// a per_user server (the tool error credentials_missing).
 	ErrMcpCredentialsMissing = errors.New("credentials_missing")

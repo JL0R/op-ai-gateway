@@ -183,6 +183,30 @@ func (_d *APIWithTracing) AgentRuntimeConfig(ctx context.Context, s1 string) (a1
 	return _d.API.AgentRuntimeConfig(ctx, s1)
 }
 
+func (_d *APIWithTracing) AgentTemplateUsable(ctx context.Context, t1 auth.Token, s1 string) (a1 routing.AgentTemplate, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentTemplateUsable")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AgentTemplateUsable(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) AgentTemplatesForManager(ctx context.Context, t1 auth.Token) (aa1 []AgentTemplateDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentTemplatesForManager")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AgentTemplatesForManager(ctx, t1)
+}
+
 func (_d *APIWithTracing) AgentTokenStatus(ctx context.Context, t1 auth.Token, s1 string) (a1 AgentTokenDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentTokenStatus")
 	defer span.End()
@@ -690,6 +714,18 @@ func (_d *APIWithTracing) CopyTargets(ctx context.Context, t1 auth.Token, s1 str
 	return _d.API.CopyTargets(ctx, t1, s1, s2)
 }
 
+func (_d *APIWithTracing) CreateAgentTemplate(ctx context.Context, t1 auth.Token, a1 AgentTemplateInput) (a2 AgentTemplateDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateAgentTemplate")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateAgentTemplate(ctx, t1, a1)
+}
+
 func (_d *APIWithTracing) CreateApplication(ctx context.Context, t1 auth.Token, s1 string, c2 CreateApplicationRequest) (a1 ApplicationDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateApplication")
 	defer span.End()
@@ -1024,6 +1060,18 @@ func (_d *APIWithTracing) DecideOAuthConsent(ctx context.Context, t1 auth.Token,
 		}
 	}()
 	return _d.API.DecideOAuthConsent(ctx, t1, s1, b1, s2)
+}
+
+func (_d *APIWithTracing) DeleteAgentTemplate(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteAgentTemplate")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteAgentTemplate(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) DeleteApplication(ctx context.Context, t1 auth.Token, s1 string) (err error) {
@@ -1512,6 +1560,18 @@ func (_d *APIWithTracing) GenerateAgentToken(ctx context.Context, t1 auth.Token,
 		}
 	}()
 	return _d.API.GenerateAgentToken(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) GetAgentTemplate(ctx context.Context, t1 auth.Token, s1 string) (a1 AgentTemplateDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.GetAgentTemplate")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.GetAgentTemplate(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) GetApplication(ctx context.Context, t1 auth.Token, s1 string) (a1 ApplicationDTO, err error) {
@@ -3648,6 +3708,18 @@ func (_d *APIWithTracing) ServiceResourceGroups(ctx context.Context, t1 auth.Tok
 	return _d.API.ServiceResourceGroups(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) SetAgentTemplateResourceGroups(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (a1 AgentTemplateDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetAgentTemplateResourceGroups")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetAgentTemplateResourceGroups(ctx, t1, s1, sa1)
+}
+
 func (_d *APIWithTracing) SetBenchmarkOverrideLease(ctx context.Context, s1 string, b1 BenchmarkOverrideLease) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetBenchmarkOverrideLease")
 	defer span.End()
@@ -4407,6 +4479,18 @@ func (_d *APIWithTracing) TransferProject(ctx context.Context, t1 auth.Token, s1
 	return _d.API.TransferProject(ctx, t1, s1, s2)
 }
 
+func (_d *APIWithTracing) UpdateAgentTemplate(ctx context.Context, t1 auth.Token, s1 string, a1 AgentTemplateInput) (a2 AgentTemplateDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.UpdateAgentTemplate")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.UpdateAgentTemplate(ctx, t1, s1, a1)
+}
+
 func (_d *APIWithTracing) UpdateApplication(ctx context.Context, t1 auth.Token, s1 string, u1 UpdateApplicationRequest) (a1 ApplicationDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.UpdateApplication")
 	defer span.End()
@@ -4633,6 +4717,18 @@ func (_d *APIWithTracing) UploadPriceList(ctx context.Context, t1 auth.Token, s1
 		}
 	}()
 	return _d.API.UploadPriceList(ctx, t1, s1, r1)
+}
+
+func (_d *APIWithTracing) UsableAgentTemplates(ctx context.Context, t1 auth.Token) (aa1 []AgentTemplateDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.UsableAgentTemplates")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.UsableAgentTemplates(ctx, t1)
 }
 
 func (_d *APIWithTracing) Usage(t1 auth.Token, q1 usage.Query) (p1 usage.Page, err error) {

@@ -81,6 +81,7 @@ var sharedErrorMap = []errRow{
 	{err: mcpconf.ErrSettingsInvalid, status: http.StatusBadRequest, code: "mcp.settings_invalid", msg: "the settings are malformed or a value is out of range"},
 	{err: portal.ErrContainerMcpNotLinkable, status: http.StatusBadRequest, code: "container.mcp_not_linkable", msg: "a container of workload type mcp is reached only through /mcp and cannot be linked into a resource group"},
 	{err: portal.ErrContainerWorkloadTypeInvalid, status: http.StatusBadRequest, code: "container.workload_type_invalid", msg: "workload_type must be generic, mcp or agent"},
+	{err: portal.ErrContainerAgentNotLinkable, status: http.StatusBadRequest, code: "container.agent_not_linkable", msg: "a container of workload type agent is provisioned through its agent template and cannot be linked into a resource group"},
 	{err: portal.ErrContainerAgentModeInvalid, status: http.StatusBadRequest, code: "container.agent_mode_invalid", msg: "an agent container is always on_demand and has no port"},
 	{err: portal.ErrMcpAgentUnsupported, status: http.StatusBadRequest, code: "mcp.agent_unsupported", msg: "the server's agent does not support MCP servers in containers; update the agent"},
 	{err: portal.ErrMcpContainerNotMcp, status: http.StatusBadRequest, code: "mcp.container_not_mcp", msg: "the container definition must have workload type mcp"},

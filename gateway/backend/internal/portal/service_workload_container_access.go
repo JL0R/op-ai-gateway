@@ -45,6 +45,10 @@ func (s *Service) SetWorkloadContainerResourceGroups(ctx context.Context, princi
 	if c.WorkloadType == routing.WorkloadTypeMcp && len(add) > 0 {
 		return WorkloadContainerDTO{}, ErrContainerMcpNotLinkable
 	}
+	// An agent container is reached only through its template: no direct grant.
+	if c.WorkloadType == routing.WorkloadTypeAgent && len(add) > 0 {
+		return WorkloadContainerDTO{}, ErrContainerAgentNotLinkable
+	}
 	for _, rgID := range slices.Concat(add, remove) {
 		if _, err := s.authorizeResourceGroup(ctx, principal, rgID); err != nil {
 			return WorkloadContainerDTO{}, err
@@ -91,6 +95,9 @@ func (s *Service) SetResourceGroupContainers(ctx context.Context, principal auth
 		}
 		if c.WorkloadType == routing.WorkloadTypeMcp {
 			return ResourceGroupDTO{}, ErrContainerMcpNotLinkable
+		}
+		if c.WorkloadType == routing.WorkloadTypeAgent {
+			return ResourceGroupDTO{}, ErrContainerAgentNotLinkable
 		}
 	}
 	if err := s.writeResourceGroupContainerLinks(ctx, add, remove, func(cid string) (string, string) { return rgID, cid }); err != nil {

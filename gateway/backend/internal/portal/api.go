@@ -339,6 +339,14 @@ type API interface {
 	SetVendorAccountAdminGroups(context.Context, auth.Token, string, []string) (VendorAccountDTO, error)
 	SetWorkloadKinds(context.Context, auth.Token, string, []routing.WorkloadKind) (ServerDTO, error)
 	ListWorkloadContainers(context.Context, auth.Token) ([]WorkloadContainerDTO, error)
+	CreateAgentTemplate(context.Context, auth.Token, AgentTemplateInput) (AgentTemplateDTO, error)
+	GetAgentTemplate(context.Context, auth.Token, string) (AgentTemplateDTO, error)
+	AgentTemplatesForManager(context.Context, auth.Token) ([]AgentTemplateDTO, error)
+	UpdateAgentTemplate(context.Context, auth.Token, string, AgentTemplateInput) (AgentTemplateDTO, error)
+	DeleteAgentTemplate(context.Context, auth.Token, string) error
+	SetAgentTemplateResourceGroups(context.Context, auth.Token, string, []string) (AgentTemplateDTO, error)
+	UsableAgentTemplates(context.Context, auth.Token) ([]AgentTemplateDTO, error)
+	AgentTemplateUsable(context.Context, auth.Token, string) (routing.AgentTemplate, error)
 	CreateWorkloadContainer(context.Context, auth.Token, WorkloadContainerRequest) (WorkloadContainerDTO, error)
 	UpdateWorkloadContainer(context.Context, auth.Token, string, WorkloadContainerRequest) (WorkloadContainerDTO, error)
 	DeleteWorkloadContainer(context.Context, auth.Token, string) error
