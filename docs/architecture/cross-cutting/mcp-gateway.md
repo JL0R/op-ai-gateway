@@ -1120,7 +1120,11 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   tool rounds lead up to it, every earlier round back to the user's message. A checkpoint and the
   commit overwrite each other and never duplicate, a continuation after an approval rewrites the whole
   block, and the block keeps its first message id (rounds are `<id>`, `<id>_r1`, ..., the final answer
-  `<id>_final`). The whole new block is vetted for blob references.
+  `<id>_final`). A round whose calls are still running belongs to the block, so a checkpoint
+  replaces it rather than adding a copy; stale copies of a round that older versions left behind (an
+  assistant message whose call ids all recur in a later one, and a tool result whose call id recurs in a
+  later result) are dropped whenever the document is read.
+  The whole new block is vetted for blob references.
 - **Stored cut.** A result's text is stored cut to 20 000 characters in total, marked
   `\n[truncated: N characters omitted]`; text parts after the cut are dropped. Images go through the
   chat blob mechanism at commit and are stored as references, never inline (MCP `image` content is
