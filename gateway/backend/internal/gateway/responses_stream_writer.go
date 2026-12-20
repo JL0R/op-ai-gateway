@@ -178,20 +178,7 @@ func (w *responsesStreamWriter) handler(calls *[]inference.ToolCall, usage *infe
 	return func(ev inference.StreamEvent) error {
 		switch ev.Type {
 		case inference.StreamEventTextDelta:
-			if ev.Reasoning != "" {
-				w.openReasoning()
-				w.reasoning.WriteString(ev.Reasoning)
-				if err := w.event("response.reasoning_text.delta", map[string]any{"item_id": w.reasoningID, "output_index": w.reasoningIdx, "content_index": 0, "delta": ev.Reasoning}); err != nil {
-					return err
-				}
-			}
-			if ev.Text != "" {
-				w.openMessage() // ensure the message item exists before its first delta
-				w.text.WriteString(ev.Text)
-				if err := w.event("response.output_text.delta", map[string]any{"item_id": w.msgID, "output_index": w.msgIdx, "content_index": 0, "delta": ev.Text}); err != nil {
-					return err
-				}
-			}
+			return w.textDelta(ev)
 		case inference.StreamEventToolCall:
 			if ev.ToolCall != nil {
 				*calls = append(*calls, *ev.ToolCall)
@@ -203,6 +190,32 @@ func (w *responsesStreamWriter) handler(calls *[]inference.ToolCall, usage *infe
 		}
 		return nil
 	}
+}
+
+// textDelta streams one delta's reasoning, then its text.
+func (w *responsesStreamWriter) textDelta(ev inference.StreamEvent) error {
+	if err := w.reasoningDelta(ev.Reasoning); err != nil {
+		return err
+	}
+	return w.answerDelta(ev.Text)
+}
+
+func (w *responsesStreamWriter) reasoningDelta(reasoning string) error {
+	if reasoning == "" {
+		return nil
+	}
+	w.openReasoning()
+	w.reasoning.WriteString(reasoning)
+	return w.event("response.reasoning_text.delta", map[string]any{"item_id": w.reasoningID, "output_index": w.reasoningIdx, "content_index": 0, "delta": reasoning})
+}
+
+func (w *responsesStreamWriter) answerDelta(text string) error {
+	if text == "" {
+		return nil
+	}
+	w.openMessage() // ensure the message item exists before its first delta
+	w.text.WriteString(text)
+	return w.event("response.output_text.delta", map[string]any{"item_id": w.msgID, "output_index": w.msgIdx, "content_index": 0, "delta": text})
 }
 
 // closeItems closes the round's reasoning item (lowest index) when the model
@@ -275,5 +288,5 @@ func (w *responsesStreamWriter) completed(usage inference.Usage) {
 func (w *responsesStreamWriter) failed(code, message string) {
 	failed := w.responseObject("failed", []any{}, nil)
 	failed["error"] = map[string]any{"code": code, "message": message}
-	_ = w.event("response.failed", map[string]any{"response": failed})
+	_ = w.event(eventResponseFailed, map[string]any{"response": failed})
 }

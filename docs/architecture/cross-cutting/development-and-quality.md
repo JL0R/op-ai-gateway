@@ -625,7 +625,12 @@ Semantics and policy:
   `setProcGroup`, a documented Windows no-op. File scope is the finest
   granularity Sonar's exclusion mechanism offers, so those last two hide the
   rule for their whole file; why each is a false positive is written out next
-  to the entry, to be re-checked rather than trusted. Deliberately accepted
+  to the entry, to be re-checked rather than trusted. HTML fixtures under
+  `testdata/` are not pages anyone opens, so the web rules they trip are
+  ignored there too: missing `lang` and `<title>` in captured upstream index
+  pages, and missing doctype, unlabelled input and empty CSS block in the
+  deliberately minimal HTML-to-Markdown converter fixtures of
+  `mcpgw/websearch/testdata/`. Deliberately accepted
   production findings are the structures documented in
   [§11.4 Deliberate design acceptances](../11-risks-and-technical-debt.md).
 - Coverage import: `sonar.go.coverage.reportPaths` (both Go modules) +

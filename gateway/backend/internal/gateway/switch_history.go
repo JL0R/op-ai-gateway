@@ -90,49 +90,61 @@ type hostedHistory struct {
 // server_tool_use / web_search_tool_result blocks become a web_search tool_use
 // and its tool_result (convertReplayedSearches). Both count as converted.
 func sanitizeSwitchHistoryFor(raw []byte, flavor string, class switchTargetClass, hh hostedHistory) (out []byte, dropped, stripped, converted int) {
+	responsesEdit := func(items []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
+		return sanitizeResponsesItems(items, class, hh)
+	}
 	switch {
 	case flavor == inference.APIFlavorOpenAIResponses && class == switchClassOpenAIVendor:
-		// Ungated gap, accepted: a reasoning item that lacks encrypted_content
-		// entirely and has no reasoning_text is not found by this gate.
-		if !bytes.Contains(raw, []byte(`"reasoning_text"`)) &&
-			!hasKeyWithValue(raw, `"encrypted_content"`, `""`, `null`) {
-			return raw, 0, 0, 0
-		}
-		return rewriteHistory(raw, "input", func(items []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
-			return sanitizeResponsesItems(items, class, hh)
-		})
+		return gatedRewrite(raw, openAIVendorResponsesNeedsEdit(raw), "input", responsesEdit)
 	case flavor == inference.APIFlavorOpenAIResponses && class == switchClassLocal:
-		// Only a non-empty encrypted_content blob is a trigger: llama.cpp emits
-		// "encrypted_content":"" (vLLM likely null) on its own reasoning items,
-		// so an unswitched local session must not be parsed. The bare word
-		// "reasoning" is no trigger either (every Codex body carries it).
-		// The other trigger is an item type only OpenAI understands (a Codex
-		// session that ran on an OpenAI model before switching here); matching
-		// the quoted value after a "type" key keeps top-level tool types
-		// (custom, namespace, web_search) from tripping the gate.
-		if !hasNonEmptyStringValue(raw, `"encrypted_content"`) &&
-			!hasKeyWithValue(raw, `"type"`, `"additional_tools"`, `"custom_tool_call"`,
-				`"custom_tool_call_output"`, `"web_search_call"`, `"item_reference"`, `"compaction"`) {
-			return raw, 0, 0, 0
-		}
-		return rewriteHistory(raw, "input", func(items []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
-			return sanitizeResponsesItems(items, class, hh)
-		})
+		return gatedRewrite(raw, localResponsesNeedsEdit(raw), "input", responsesEdit)
 	case flavor == inference.APIFlavorAnthropicMessages && class == switchClassAnthropicVendor:
 		// Ungated gap, accepted: a thinking block with no signature key at all.
-		if !hasKeyWithValue(raw, `"signature"`, `""`, `null`) {
-			return raw, 0, 0, 0
-		}
-		return rewriteHistory(raw, "messages", noConversions(sanitizeAnthropicThinking))
+		return gatedRewrite(raw, hasKeyWithValue(raw, `"signature"`, `""`, `null`), "messages", noConversions(sanitizeAnthropicThinking))
 	case flavor == inference.APIFlavorAnthropicMessages && hh.active:
-		if !bytes.Contains(raw, []byte(`"server_tool_use"`)) && !bytes.Contains(raw, []byte(`"web_search_tool_result"`)) {
-			return raw, 0, 0, 0
-		}
-		return rewriteHistory(raw, "messages", func(msgs []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
+		return gatedRewrite(raw, hasReplayedSearchBlocks(raw), "messages", func(msgs []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
 			return convertReplayedSearches(msgs, hh.replay)
 		})
 	}
 	return raw, 0, 0, 0
+}
+
+// gatedRewrite is rewriteHistory behind a byte gate: a body the gate let pass
+// (needed false) is returned as it is, unparsed.
+func gatedRewrite(raw []byte, needed bool, key string, edit func([]json.RawMessage) ([]json.RawMessage, int, int, int, bool)) ([]byte, int, int, int) {
+	if !needed {
+		return raw, 0, 0, 0
+	}
+	return rewriteHistory(raw, key, edit)
+}
+
+// openAIVendorResponsesNeedsEdit is the byte gate of a Responses body for an
+// OpenAI vendor target. Ungated gap, accepted: a reasoning item that lacks
+// encrypted_content entirely and has no reasoning_text is not found by it.
+func openAIVendorResponsesNeedsEdit(raw []byte) bool {
+	return bytes.Contains(raw, []byte(`"reasoning_text"`)) ||
+		hasKeyWithValue(raw, `"encrypted_content"`, `""`, `null`)
+}
+
+// localResponsesNeedsEdit is the byte gate of a Responses body for a local
+// target. Only a non-empty encrypted_content blob is a trigger: llama.cpp
+// emits "encrypted_content":"" (vLLM likely null) on its own reasoning items,
+// so an unswitched local session must not be parsed. The bare word
+// "reasoning" is no trigger either (every Codex body carries it). The other
+// trigger is an item type only OpenAI understands (a Codex session that ran on
+// an OpenAI model before switching here); matching the quoted value after a
+// "type" key keeps top-level tool types (custom, namespace, web_search) from
+// tripping the gate.
+func localResponsesNeedsEdit(raw []byte) bool {
+	return hasNonEmptyStringValue(raw, `"encrypted_content"`) ||
+		hasKeyWithValue(raw, `"type"`, `"additional_tools"`, `"custom_tool_call"`,
+			`"custom_tool_call_output"`, `"web_search_call"`, `"item_reference"`, `"compaction"`)
+}
+
+// hasReplayedSearchBlocks is the byte gate of a Messages body whose earlier
+// hosted searches are replayed.
+func hasReplayedSearchBlocks(raw []byte) bool {
+	return bytes.Contains(raw, []byte(`"server_tool_use"`)) || bytes.Contains(raw, []byte(`"web_search_tool_result"`))
 }
 
 // switchHistoryParses counts body parses, so a test can prove the byte gate
@@ -362,90 +374,134 @@ func splitReplayedSearchTurn(msg json.RawMessage, replay map[string]string) (par
 	if json.Unmarshal(m["content"], &blocks) != nil {
 		return nil, nil, 0, 0, false
 	}
-	var cur []json.RawMessage
-	var pending []string
-	found := false
-	flush := func() bool {
-		if len(cur) == 0 {
-			return true
-		}
-		nc, err := marshalNoEscape(cur)
-		if err != nil {
-			return false
-		}
-		turn := make(map[string]json.RawMessage, len(m))
-		for k, v := range m {
-			turn[k] = v
-		}
-		turn["content"] = nc
-		nb, err := marshalNoEscape(turn)
-		if err != nil {
-			return false
-		}
-		parts, gen, cur = append(parts, nb), append(gen, false), nil
-		return true
-	}
-	result := func(id string) bool {
-		nb, err := marshalNoEscape(map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": replay[id]}}})
-		if err != nil {
-			return false
-		}
-		parts, gen = append(parts, nb), append(gen, true)
-		return true
-	}
+	sp := &searchTurnSplitter{turn: m, replay: replay}
 	for _, b := range blocks {
-		var blk struct {
-			Type      string          `json:"type"`
-			ID        string          `json:"id"`
-			Name      string          `json:"name"`
-			ToolUseID string          `json:"tool_use_id"`
-			Input     json.RawMessage `json:"input"`
-		}
-		if json.Unmarshal(b, &blk) != nil {
-			cur = append(cur, b)
-			continue
-		}
-		switch blk.Type {
-		case "server_tool_use":
-			found = true
-			if blk.Name != hostedToolSearch || blk.ID == "" {
-				dropped++
-				continue
-			}
-			var in struct {
-				Query string `json:"query"`
-			}
-			_ = json.Unmarshal(blk.Input, &in)
-			use, err := marshalNoEscape(map[string]any{"type": "tool_use", "id": blk.ID, "name": hostedToolSearch, "input": map[string]string{"query": in.Query}})
-			if err != nil {
-				return nil, nil, 0, 0, false
-			}
-			cur = append(cur, use)
-			pending = append(pending, blk.ID)
-			converted++
-		case "web_search_tool_result":
-			found = true
-			if !slices.Contains(pending, blk.ToolUseID) {
-				dropped++
-				continue
-			}
-			if !flush() || !result(blk.ToolUseID) {
-				return nil, nil, 0, 0, false
-			}
-			pending = slices.DeleteFunc(pending, func(p string) bool { return p == blk.ToolUseID })
-		default:
-			cur = append(cur, b)
-		}
-	}
-	if !found || !flush() {
-		return nil, nil, 0, 0, false
-	}
-	for _, id := range pending {
-		if !result(id) {
+		if !sp.add(b) {
 			return nil, nil, 0, 0, false
 		}
 	}
-	return parts, gen, dropped, converted, true
+	if !sp.found || !sp.flush() {
+		return nil, nil, 0, 0, false
+	}
+	for _, id := range sp.pending {
+		if !sp.result(id) {
+			return nil, nil, 0, 0, false
+		}
+	}
+	return sp.parts, sp.gen, sp.dropped, sp.converted, true
+}
+
+// searchTurnSplitter is splitReplayedSearchTurn's state: the assistant turn
+// being split, the blocks of the part being built (cur), the converted calls
+// still waiting for their result (pending), and the parts made so far. Every
+// method returns false when re-marshalling failed, which abandons the split.
+type searchTurnSplitter struct {
+	turn   map[string]json.RawMessage
+	replay map[string]string
+
+	cur                []json.RawMessage
+	pending            []string
+	found              bool
+	parts              []json.RawMessage
+	gen                []bool
+	dropped, converted int
+}
+
+// replayedSearchTurnBlock is the part of a content block
+// splitReplayedSearchTurn reads.
+type replayedSearchTurnBlock struct {
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	ToolUseID string          `json:"tool_use_id"`
+	Input     json.RawMessage `json:"input"`
+}
+
+func (sp *searchTurnSplitter) add(b json.RawMessage) bool {
+	var blk replayedSearchTurnBlock
+	if json.Unmarshal(b, &blk) != nil {
+		sp.cur = append(sp.cur, b)
+		return true
+	}
+	switch blk.Type {
+	case "server_tool_use":
+		sp.found = true
+		return sp.addCall(blk)
+	case "web_search_tool_result":
+		sp.found = true
+		return sp.addResult(blk)
+	default:
+		sp.cur = append(sp.cur, b)
+		return true
+	}
+}
+
+// addCall converts a server_tool_use block named web_search into a tool_use
+// block; one of another tool is dropped.
+func (sp *searchTurnSplitter) addCall(blk replayedSearchTurnBlock) bool {
+	if blk.Name != hostedToolSearch || blk.ID == "" {
+		sp.dropped++
+		return true
+	}
+	var in struct {
+		Query string `json:"query"`
+	}
+	_ = json.Unmarshal(blk.Input, &in)
+	use, err := marshalNoEscape(map[string]any{"type": "tool_use", "id": blk.ID, "name": hostedToolSearch, "input": map[string]string{"query": in.Query}})
+	if err != nil {
+		return false
+	}
+	sp.cur = append(sp.cur, use)
+	sp.pending = append(sp.pending, blk.ID)
+	sp.converted++
+	return true
+}
+
+// addResult ends the part at a converted call's result block and adds the
+// generated tool_result turn; a result block without its call is dropped.
+func (sp *searchTurnSplitter) addResult(blk replayedSearchTurnBlock) bool {
+	if !slices.Contains(sp.pending, blk.ToolUseID) {
+		sp.dropped++
+		return true
+	}
+	if !sp.flush() || !sp.result(blk.ToolUseID) {
+		return false
+	}
+	sp.pending = slices.DeleteFunc(sp.pending, func(p string) bool { return p == blk.ToolUseID })
+	return true
+}
+
+// flush closes the part being built as an assistant turn (the original turn's
+// fields, the part's blocks as content).
+func (sp *searchTurnSplitter) flush() bool {
+	if len(sp.cur) == 0 {
+		return true
+	}
+	nc, err := marshalNoEscape(sp.cur)
+	if err != nil {
+		return false
+	}
+	turn := make(map[string]json.RawMessage, len(sp.turn))
+	for k, v := range sp.turn {
+		turn[k] = v
+	}
+	turn["content"] = nc
+	nb, err := marshalNoEscape(turn)
+	if err != nil {
+		return false
+	}
+	sp.parts, sp.gen, sp.cur = append(sp.parts, nb), append(sp.gen, false), nil
+	return true
+}
+
+// result adds the generated user turn with call id's tool_result.
+func (sp *searchTurnSplitter) result(id string) bool {
+	nb, err := marshalNoEscape(map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": sp.replay[id]}}})
+	if err != nil {
+		return false
+	}
+	sp.parts, sp.gen = append(sp.parts, nb), append(sp.gen, true)
+	return true
 }
 
 // mergeResultTurns merges each generated tool_result turn with the user turns
@@ -522,28 +578,44 @@ func editResponsesItem(it json.RawMessage, class switchTargetClass, hh hostedHis
 	}
 	typ := string(m["type"])
 	if class == switchClassLocal {
-		if typ == `"web_search_call"` && hh.active {
-			// The hosted search runs: the earlier search becomes the note the
-			// translate path gives the model (MCP Gateway §11.4); without a query or URL
-			// it is dropped as before.
-			if nb, ok := webSearchCallNoteItem(it); ok {
-				return nb, itemConvert
-			}
-			return nil, itemDrop
-		}
-		if drop, convertTo, ok := codexOnlyItemEdit(typ); ok {
-			if drop {
-				return nil, itemDrop
-			}
-			if nb, ok := convertCustomToolItem(m, convertTo); ok {
-				return nb, itemConvert
-			}
-			return it, itemKeep
+		if nb, kind, handled := editLocalOnlyItem(it, m, typ, hh); handled {
+			return nb, kind
 		}
 	}
 	if typ != `"reasoning"` {
 		return it, itemKeep
 	}
+	return editReasoningItem(it, m, class)
+}
+
+// editLocalOnlyItem is editResponsesItem's local-class edit of the item types
+// a local target does not understand; handled is false for any other type.
+func editLocalOnlyItem(it json.RawMessage, m map[string]json.RawMessage, typ string, hh hostedHistory) (nb json.RawMessage, kind itemEditKind, handled bool) {
+	if typ == `"web_search_call"` && hh.active {
+		// The hosted search runs: the earlier search becomes the note the
+		// translate path gives the model (MCP Gateway §11.4); without a query or URL
+		// it is dropped as before.
+		if nb, ok := webSearchCallNoteItem(it); ok {
+			return nb, itemConvert, true
+		}
+		return nil, itemDrop, true
+	}
+	drop, convertTo, ok := codexOnlyItemEdit(typ)
+	if !ok {
+		return nil, itemKeep, false
+	}
+	if drop {
+		return nil, itemDrop, true
+	}
+	if nb, ok := convertCustomToolItem(m, convertTo); ok {
+		return nb, itemConvert, true
+	}
+	return it, itemKeep, true
+}
+
+// editReasoningItem is editResponsesItem's edit of a reasoning item (see
+// reasoningEdit).
+func editReasoningItem(it json.RawMessage, m map[string]json.RawMessage, class switchTargetClass) (json.RawMessage, itemEditKind) {
 	drop, strip := reasoningEdit(m, class)
 	if drop {
 		return nil, itemDrop

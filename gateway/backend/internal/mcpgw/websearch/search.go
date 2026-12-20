@@ -101,10 +101,15 @@ func (s *Server) Search(ctx context.Context, srv routing.McpServer, query string
 	if err != nil {
 		return nil, err
 	}
+	return allowedHits(raw, count, filters), nil
+}
+
+// allowedHits is the first count hits of raw whose URL is http(s) and passes
+// every filter.
+func allowedHits(raw []Hit, count int, filters []mcpconf.Filter) []Hit {
 	hits := make([]Hit, 0, min(len(raw), count))
 	for _, h := range raw {
-		u, perr := url.Parse(h.URL)
-		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || !mcpconf.AllowsAll(u, filters...) {
+		if !hitAllowed(h, filters) {
 			continue
 		}
 		hits = append(hits, h)
@@ -112,7 +117,15 @@ func (s *Server) Search(ctx context.Context, srv routing.McpServer, query string
 			break
 		}
 	}
-	return hits, nil
+	return hits
+}
+
+func hitAllowed(h Hit, filters []mcpconf.Filter) bool {
+	u, err := url.Parse(h.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	return mcpconf.AllowsAll(u, filters...)
 }
 
 // narrow appends " (site:a OR site:b)" to the query text.

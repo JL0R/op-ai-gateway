@@ -1444,7 +1444,10 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	if hostedRun {
 		// Every round has its own usage scanner and filters (hostedNativeRun.readRound);
 		// the copier only writes the client's bytes.
-		hosted = newHostedNativeRun(ctx, s, r, rel, proxyClient, upstreamBody, id, copier, watchdog, idle, progress)
+		hosted = newHostedNativeRun(s, hostedNativeRunParams{
+			ctx: ctx, r: r, rel: rel, proxy: proxyClient, body: upstreamBody, id: id,
+			copier: copier, watchdog: watchdog, idle: idle, progress: progress,
+		})
 		hostedUsage, copyErr = hosted.relay(resp, relayBody, upstreamSentAt)
 		hostedCode, copyErr = hosted.outcome(copyErr)
 	} else {

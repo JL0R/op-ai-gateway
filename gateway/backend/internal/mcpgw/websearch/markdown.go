@@ -64,51 +64,75 @@ func HTMLToMarkdown(r io.Reader, contentType string, base *url.URL) (title, mark
 	if err != nil {
 		return "", "", err
 	}
-	cut := false
-	if len(decoded) > maxConvertHTMLBytes {
-		end := maxConvertHTMLBytes
-		for end > 0 && !utf8.RuneStart(decoded[end]) {
-			end--
-		}
-		decoded, cut = decoded[:end], true
+	decoded, cut := cutToConvertBudget(decoded)
+	title, md, full := convertDecodedHTML(decoded, base)
+	return title, finishMarkdown(md, cut || full), nil
+}
+
+// cutToConvertBudget cuts decoded HTML at maxConvertHTMLBytes (on a rune
+// boundary) and reports whether it did.
+func cutToConvertBudget(decoded []byte) ([]byte, bool) {
+	if len(decoded) <= maxConvertHTMLBytes {
+		return decoded, false
 	}
-	finish := func(md string, full bool) string {
-		md = stripControl(md)
-		if cut || full {
-			if md != "" {
-				md += "\n\n"
-			}
-			md += truncatedConvertMsg
-		}
+	end := maxConvertHTMLBytes
+	for end > 0 && !utf8.RuneStart(decoded[end]) {
+		end--
+	}
+	return decoded[:end], true
+}
+
+// finishMarkdown strips control characters from md and, when the page was cut
+// anywhere, ends it with truncatedConvertMsg.
+func finishMarkdown(md string, truncated bool) string {
+	md = stripControl(md)
+	if !truncated {
 		return md
 	}
+	if md != "" {
+		md += "\n\n"
+	}
+	return md + truncatedConvertMsg
+}
+
+// convertDecodedHTML renders decoded HTML as Markdown: the title, the
+// Markdown, and whether the output budget cut it. A document the parser would
+// blow up on (parserCloneEstimate) or cannot parse keeps its text only.
+func convertDecodedHTML(decoded []byte, base *url.URL) (title, md string, full bool) {
 	if parserCloneEstimate(decoded) > maxParserClones {
-		md, full := cutToBudget(tagStrippedText(decoded))
-		return "", finish(md, full), nil
+		md, full = cutToBudget(tagStrippedText(decoded))
+		return "", md, full
 	}
 	doc, err := html.Parse(bytes.NewReader(decoded))
 	if err != nil {
 		// e.g. nested deeper than the parser allows: keep the text
-		md, full := cutToBudget(tagStrippedText(decoded))
-		return "", finish(md, full), nil
+		md, full = cutToBudget(tagStrippedText(decoded))
+		return "", md, full
 	}
 	if t := findElem(doc, atom.Title); t != nil {
 		title = oneLine(nodeText(t))
 	}
 	m := &mdRenderer{base: base, limit: maxMarkdownBytes}
 	m.frames = []*mdFrame{{}}
-	root := m.findMain(doc, atom.Main)
-	if root == nil {
-		root = m.findMain(doc, atom.Article)
+	m.render(m.contentRoot(doc))
+	return stripControl(title), m.out.String(), m.full
+}
+
+// contentRoot is the node holding the main content: the first <main>, else
+// the first <article>, else the body (or the document) with the fallback set,
+// so the page chrome is dropped.
+func (m *mdRenderer) contentRoot(doc *html.Node) *html.Node {
+	if root := m.findMain(doc, atom.Main); root != nil {
+		return root
 	}
-	if root == nil {
-		m.fallback = true
-		if root = findElem(doc, atom.Body); root == nil {
-			root = doc
-		}
+	if root := m.findMain(doc, atom.Article); root != nil {
+		return root
 	}
-	m.render(root)
-	return stripControl(title), finish(m.out.String(), m.full), nil
+	m.fallback = true
+	if root := findElem(doc, atom.Body); root != nil {
+		return root
+	}
+	return doc
 }
 
 // cutToBudget cuts s at maxMarkdownBytes (on a rune boundary) and reports
@@ -175,25 +199,36 @@ func tagStrippedText(data []byte) string {
 	var lines []string
 	skip := 0
 	for {
-		switch z.Next() {
+		switch tt := z.Next(); tt {
 		case html.ErrorToken:
 			return strings.Join(lines, "\n")
-		case html.StartTagToken:
-			if name, _ := z.TagName(); isInertTag(string(name)) {
-				skip++
-			}
-		case html.EndTagToken:
-			if name, _ := z.TagName(); isInertTag(string(name)) && skip > 0 {
-				skip--
-			}
+		case html.StartTagToken, html.EndTagToken:
+			skip = inertDepth(z, tt, skip)
 		case html.TextToken:
 			if skip == 0 {
-				if t := oneLine(string(z.Text())); t != "" {
-					lines = append(lines, t)
-				}
+				lines = appendNonEmptyLine(lines, oneLine(string(z.Text())))
 			}
 		}
 	}
+}
+
+// inertDepth is the nesting of inert elements after the tag token tt.
+func inertDepth(z *html.Tokenizer, tt html.TokenType, skip int) int {
+	name, _ := z.TagName()
+	if !isInertTag(string(name)) {
+		return skip
+	}
+	if tt == html.StartTagToken {
+		return skip + 1
+	}
+	return max(skip-1, 0)
+}
+
+func appendNonEmptyLine(lines []string, t string) []string {
+	if t == "" {
+		return lines
+	}
+	return append(lines, t)
 }
 
 func isInertTag(name string) bool {
@@ -519,33 +554,54 @@ func (m *mdRenderer) list(n *html.Node) {
 // (a short row's missing cells are empty in Markdown). Rows past the remaining
 // output budget are not rendered.
 func (m *mdRenderer) table(n *html.Node) string {
-	var rows [][]string
-	size, room := 0, m.limit-m.out.Len()
-	var walk func(*html.Node)
-	walk = func(x *html.Node) {
-		for c := x.FirstChild; c != nil && size <= room; c = c.NextSibling {
-			if c.Type != html.ElementNode || m.dropped(c) {
-				continue
+	tc := &tableCollector{m: m, room: m.limit - m.out.Len()}
+	tc.walk(n)
+	return pipeTable(tc.rows)
+}
+
+// tableCollector gathers a table's rows for table: size is the bytes they
+// take so far, room the remaining output budget.
+type tableCollector struct {
+	m          *mdRenderer
+	rows       [][]string
+	size, room int
+}
+
+// walk collects the rows of x and of its row groups, until the budget is
+// spent.
+func (tc *tableCollector) walk(x *html.Node) {
+	for c := x.FirstChild; c != nil && tc.size <= tc.room; c = c.NextSibling {
+		if c.Type != html.ElementNode || tc.m.dropped(c) {
+			continue
+		}
+		switch c.DataAtom {
+		case atom.Tr:
+			if cells := tc.cells(c); len(cells) > 0 {
+				tc.rows = append(tc.rows, cells)
 			}
-			switch c.DataAtom {
-			case atom.Tr:
-				var cells []string
-				for d := c.FirstChild; d != nil && len(cells) < maxTableColumns; d = d.NextSibling {
-					if d.Type == html.ElementNode && (d.DataAtom == atom.Td || d.DataAtom == atom.Th) {
-						t := strings.Join(strings.Fields(strings.ReplaceAll(m.inlineNodes(childList(d)), brMark, " ")), " ")
-						cells = append(cells, strings.ReplaceAll(t, "|", `\|`))
-						size += len(t) + 3
-					}
-				}
-				if len(cells) > 0 {
-					rows = append(rows, cells)
-				}
-			case atom.Thead, atom.Tbody, atom.Tfoot:
-				walk(c)
-			}
+		case atom.Thead, atom.Tbody, atom.Tfoot:
+			tc.walk(c)
 		}
 	}
-	walk(n)
+}
+
+// cells is a row's first maxTableColumns cells as one-line, pipe-escaped text.
+func (tc *tableCollector) cells(tr *html.Node) []string {
+	var cells []string
+	for d := tr.FirstChild; d != nil && len(cells) < maxTableColumns; d = d.NextSibling {
+		if d.Type != html.ElementNode || (d.DataAtom != atom.Td && d.DataAtom != atom.Th) {
+			continue
+		}
+		t := strings.Join(strings.Fields(strings.ReplaceAll(tc.m.inlineNodes(childList(d)), brMark, " ")), " ")
+		cells = append(cells, strings.ReplaceAll(t, "|", `\|`))
+		tc.size += len(t) + 3
+	}
+	return cells
+}
+
+// pipeTable formats rows as a pipe table, the first row the header, padded to
+// the widest row ("" for no rows).
+func pipeTable(rows [][]string) string {
 	if len(rows) == 0 {
 		return ""
 	}

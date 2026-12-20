@@ -281,149 +281,185 @@ func parseOpenAIResponsesInput(value any, o responsesParseOptions) ([]inference.
 // TOLERANT of item types it does not model (reasoning, built-in tool items, …):
 // those are skipped rather than rejected, so an evolving client is never blocked.
 func parseOpenAIResponsesInputArray(items []any, o responsesParseOptions) ([]inference.Message, error) {
-	messages := make([]inference.Message, 0, len(items))
-	flatParts := make([]string, 0, len(items))
-
-	appendFlatParts := func() {
-		if len(flatParts) == 0 {
-			return
+	acc := &responsesInputAcc{
+		opts:      o,
+		messages:  make([]inference.Message, 0, len(items)),
+		flatParts: make([]string, 0, len(items)),
+	}
+	for _, item := range items {
+		// A non-object array element (unexpected) — skip tolerantly.
+		if part, ok := item.(map[string]any); ok {
+			acc.add(part)
 		}
-		messages = append(messages, inference.Message{
-			Role:    inference.RoleUser,
-			Content: []inference.ContentPart{{Type: inference.ContentText, Text: strings.Join(flatParts, "\n")}},
-		})
-		flatParts = flatParts[:0]
 	}
 
-	// appendMessage adds a message unless it is empty (no text and no tool calls) —
-	// an image-only or echoed-empty-assistant turn is skipped, never rejected.
-	// reasoning (assistant only, when non-empty) is threaded to the upstream as
-	// reasoning_content to preserve the model's chain-of-thought across turns.
-	appendMessage := func(role inference.Role, text string, reasoning string) {
-		if strings.TrimSpace(text) == "" {
-			return
-		}
-		messages = append(messages, inference.Message{
-			Role:      role,
-			Content:   []inference.ContentPart{{Type: inference.ContentText, Text: text}},
-			Reasoning: reasoning,
-		})
+	acc.appendFlatParts()
+	if len(acc.messages) == 0 {
+		return nil, &inference.Error{Code: codeOpenAIInputRequired, Message: msgOpenAIResponsesInputRequired}
 	}
+	return acc.messages, nil
+}
 
+// responsesInputAcc accumulates a Responses `input` array into internal
+// messages (see parseOpenAIResponsesInputArray).
+type responsesInputAcc struct {
+	opts      responsesParseOptions
+	messages  []inference.Message
+	flatParts []string
 	// pendingReasoning holds the text of a replayed `reasoning` item until the
 	// assistant output it precedes (a function_call or message) consumes it. A
 	// tool result or a fresh user message clears it (that reasoning belonged to the
 	// prior assistant turn and has already been attached to its output).
-	var pendingReasoning string
-	takeReasoning := func() string { r := pendingReasoning; pendingReasoning = ""; return r }
+	pendingReasoning string
+}
 
-	for _, item := range items {
-		part, ok := item.(map[string]any)
-		if !ok {
-			// A non-object array element (unexpected) — skip tolerantly.
-			continue
+func (a *responsesInputAcc) appendFlatParts() {
+	if len(a.flatParts) == 0 {
+		return
+	}
+	a.messages = append(a.messages, inference.Message{
+		Role:    inference.RoleUser,
+		Content: []inference.ContentPart{{Type: inference.ContentText, Text: strings.Join(a.flatParts, "\n")}},
+	})
+	a.flatParts = a.flatParts[:0]
+}
+
+// appendMessage adds a message unless it is empty (no text and no tool calls) —
+// an image-only or echoed-empty-assistant turn is skipped, never rejected.
+// reasoning (assistant only, when non-empty) is threaded to the upstream as
+// reasoning_content to preserve the model's chain-of-thought across turns.
+func (a *responsesInputAcc) appendMessage(role inference.Role, text string, reasoning string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	a.messages = append(a.messages, inference.Message{
+		Role:      role,
+		Content:   []inference.ContentPart{{Type: inference.ContentText, Text: text}},
+		Reasoning: reasoning,
+	})
+}
+
+func (a *responsesInputAcc) takeReasoning() string {
+	r := a.pendingReasoning
+	a.pendingReasoning = ""
+	return r
+}
+
+// addFlatText buffers a bare text block for the next flat user message.
+func (a *responsesInputAcc) addFlatText(part map[string]any) {
+	if text := blockText(part); strings.TrimSpace(text) != "" {
+		a.flatParts = append(a.flatParts, text)
+	}
+}
+
+func (a *responsesInputAcc) add(part map[string]any) {
+	itemType, _ := part["type"].(string)
+	switch itemType {
+	case "function_call", "custom_tool_call":
+		a.addToolCall(itemType, part)
+	case "function_call_output", "custom_tool_call_output":
+		// The tool result the client feeds back -> a tool-role message.
+		a.appendFlatParts()
+		a.pendingReasoning = "" // the reasoning (if any) was the assistant's, already attached to its call
+		a.messages = append(a.messages, inference.Message{
+			Role:       inference.RoleTool,
+			ToolCallID: responsesCallID(part),
+			Content:    []inference.ContentPart{{Type: inference.ContentText, Text: stringifyResponsesOutput(part["output"])}},
+		})
+	case "reasoning":
+		a.addReasoning(part)
+	case "web_search_call":
+		// An earlier hosted search. It carries no results; with the hosted
+		// search emulation on it becomes a short assistant note, otherwise it
+		// is skipped like any other unmodeled item.
+		if note, ok := WebSearchCallNote(part); ok && a.opts.webSearchNotes {
+			a.appendFlatParts()
+			a.appendMessage(inference.RoleAssistant, note, a.takeReasoning())
 		}
-		itemType, _ := part["type"].(string)
-		switch itemType {
-		case "function_call", "custom_tool_call":
-			// The assistant's prior tool call replayed in history. call_id is the
-			// correlation key with the matching function_call_output. A custom
-			// (freeform) tool call carries a raw `input` instead of JSON `arguments`;
-			// it is wrapped as {"input": …} to match the function schema it was
-			// exposed under.
-			appendFlatParts()
-			args := ""
-			if itemType == "custom_tool_call" {
-				args = customToolCallArguments(part["input"])
-			} else {
-				args = stringifyResponsesArguments(part["arguments"])
-			}
-			tc := inference.ToolCall{
-				ID:        responsesCallID(part),
-				Name:      stringField(part, "name"),
-				Arguments: args,
-			}
-			// Merge consecutive function_call items into ONE assistant message with a
-			// tool_calls array (parallel tool calls), so the upstream chat history is
-			// the strict assistant(tool_calls…) → tool… shape.
-			if n := len(messages); n > 0 && messages[n-1].Role == inference.RoleAssistant && len(messages[n-1].ToolCalls) > 0 && len(messages[n-1].Content) == 0 {
-				// Parallel call merged into the existing assistant message; its
-				// reasoning is already attached to the first call.
-				messages[n-1].ToolCalls = append(messages[n-1].ToolCalls, tc)
-			} else {
-				messages = append(messages, inference.Message{Role: inference.RoleAssistant, ToolCalls: []inference.ToolCall{tc}, Reasoning: takeReasoning()})
-			}
-		case "function_call_output", "custom_tool_call_output":
-			// The tool result the client feeds back -> a tool-role message.
-			appendFlatParts()
-			pendingReasoning = "" // the reasoning (if any) was the assistant's, already attached to its call
-			messages = append(messages, inference.Message{
-				Role:       inference.RoleTool,
-				ToolCallID: responsesCallID(part),
-				Content:    []inference.ContentPart{{Type: inference.ContentText, Text: stringifyResponsesOutput(part["output"])}},
-			})
-		case "reasoning":
-			// The assistant turn's chain-of-thought. It has no Chat Completions
-			// item of its own; buffer it and thread it onto the assistant output
-			// (function_call / message) it precedes, as reasoning_content, so the
-			// model keeps continuity across the tool loop (matching llama.cpp).
-			if t := extractReasoningText(part); t != "" {
-				if pendingReasoning != "" {
-					pendingReasoning += "\n"
-				}
-				pendingReasoning += t
-			}
-			continue
-		case "web_search_call":
-			// An earlier hosted search. It carries no results; with the hosted
-			// search emulation on it becomes a short assistant note, otherwise it
-			// is skipped like any other unmodeled item.
-			if note, ok := WebSearchCallNote(part); ok && o.webSearchNotes {
-				appendFlatParts()
-				appendMessage(inference.RoleAssistant, note, takeReasoning())
-			}
-		case "input_text", "output_text", "text":
-			// A bare typed text content block at the top level of `input`.
-			if text := blockText(part); strings.TrimSpace(text) != "" {
-				flatParts = append(flatParts, text)
-			}
-		case "message", "":
-			// A message item, or a bare untyped content block.
-			_, hasContent := part["content"]
-			if !hasContent && part["role"] == nil {
-				if text := blockText(part); strings.TrimSpace(text) != "" {
-					flatParts = append(flatParts, text)
-				}
-				continue
-			}
-			appendFlatParts()
+	case "input_text", "output_text", "text":
+		// A bare typed text content block at the top level of `input`.
+		a.addFlatText(part)
+	case "message", "":
+		a.addMessageItem(part)
+	default:
+		// Unknown structural item type: keep its message content if any, else skip
+		// (tolerant — never reject a whole request over an unmodeled item type).
+		if _, hasContent := part["content"]; hasContent {
+			a.appendFlatParts()
 			role, _ := part["role"].(string)
-			nr := normalizeResponsesRole(role)
-			reasoning := ""
-			if nr == inference.RoleAssistant {
-				reasoning = takeReasoning()
-			} else {
-				pendingReasoning = "" // a fresh user turn drops any dangling reasoning
-			}
-			// Tolerant: non-text content blocks (images, audio, …) are skipped, and
-			// an empty message is dropped — never reject the whole request.
-			appendMessage(nr, extractResponsesText(part["content"]), reasoning)
-		default:
-			// Unknown structural item type: keep its message content if any, else skip
-			// (tolerant — never reject a whole request over an unmodeled item type).
-			if _, hasContent := part["content"]; hasContent {
-				appendFlatParts()
-				role, _ := part["role"].(string)
-				appendMessage(normalizeResponsesRole(role), extractResponsesText(part["content"]), "")
-			}
+			a.appendMessage(normalizeResponsesRole(role), extractResponsesText(part["content"]), "")
 		}
 	}
+}
 
-	appendFlatParts()
-	if len(messages) == 0 {
-		return nil, &inference.Error{Code: codeOpenAIInputRequired, Message: msgOpenAIResponsesInputRequired}
+// addToolCall adds the assistant's prior tool call replayed in history.
+// call_id is the correlation key with the matching function_call_output. A
+// custom (freeform) tool call carries a raw `input` instead of JSON
+// `arguments`; it is wrapped as {"input": …} to match the function schema it
+// was exposed under.
+func (a *responsesInputAcc) addToolCall(itemType string, part map[string]any) {
+	a.appendFlatParts()
+	var args string
+	if itemType == "custom_tool_call" {
+		args = customToolCallArguments(part["input"])
+	} else {
+		args = stringifyResponsesArguments(part["arguments"])
 	}
-	return messages, nil
+	tc := inference.ToolCall{
+		ID:        responsesCallID(part),
+		Name:      stringField(part, "name"),
+		Arguments: args,
+	}
+	// Merge consecutive function_call items into ONE assistant message with a
+	// tool_calls array (parallel tool calls), so the upstream chat history is
+	// the strict assistant(tool_calls…) → tool… shape.
+	if n := len(a.messages); n > 0 && isToolCallOnlyAssistant(a.messages[n-1]) {
+		// Parallel call merged into the existing assistant message; its
+		// reasoning is already attached to the first call.
+		a.messages[n-1].ToolCalls = append(a.messages[n-1].ToolCalls, tc)
+		return
+	}
+	a.messages = append(a.messages, inference.Message{Role: inference.RoleAssistant, ToolCalls: []inference.ToolCall{tc}, Reasoning: a.takeReasoning()})
+}
+
+// isToolCallOnlyAssistant reports an assistant message of tool calls only.
+func isToolCallOnlyAssistant(m inference.Message) bool {
+	return m.Role == inference.RoleAssistant && len(m.ToolCalls) > 0 && len(m.Content) == 0
+}
+
+// addReasoning buffers the assistant turn's chain-of-thought. It has no Chat
+// Completions item of its own; it is threaded onto the assistant output
+// (function_call / message) it precedes, as reasoning_content, so the model
+// keeps continuity across the tool loop (matching llama.cpp).
+func (a *responsesInputAcc) addReasoning(part map[string]any) {
+	t := extractReasoningText(part)
+	if t == "" {
+		return
+	}
+	if a.pendingReasoning != "" {
+		a.pendingReasoning += "\n"
+	}
+	a.pendingReasoning += t
+}
+
+// addMessageItem adds a message item, or a bare untyped content block.
+func (a *responsesInputAcc) addMessageItem(part map[string]any) {
+	if _, hasContent := part["content"]; !hasContent && part["role"] == nil {
+		a.addFlatText(part)
+		return
+	}
+	a.appendFlatParts()
+	role, _ := part["role"].(string)
+	nr := normalizeResponsesRole(role)
+	reasoning := ""
+	if nr == inference.RoleAssistant {
+		reasoning = a.takeReasoning()
+	} else {
+		a.pendingReasoning = "" // a fresh user turn drops any dangling reasoning
+	}
+	// Tolerant: non-text content blocks (images, audio, …) are skipped, and
+	// an empty message is dropped — never reject the whole request.
+	a.appendMessage(nr, extractResponsesText(part["content"]), reasoning)
 }
 
 // extractReasoningText pulls the text of a replayed Responses `reasoning` item:

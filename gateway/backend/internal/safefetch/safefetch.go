@@ -84,19 +84,10 @@ func NewClient(o Options) *http.Client {
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
-	dialer := &net.Dialer{
-		Timeout: 30 * time.Second,
-		Control: func(_, address string, _ syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				return ErrAddressNotPublic
-			}
-			a, err := netip.ParseAddr(host)
-			if err != nil {
-				return ErrAddressNotPublic
-			}
-			return o.checkAddr(a)
-		},
+	d := &checkedDialer{
+		o:        o,
+		resolver: resolver,
+		dialer:   &net.Dialer{Timeout: 30 * time.Second, Control: o.dialControl},
 	}
 	tr := &http.Transport{
 		Proxy:                 nil,
@@ -104,30 +95,7 @@ func NewClient(o Options) *http.Client {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 0,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: o.RootCAs},
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			var ips []netip.Addr
-			if ip, perr := netip.ParseAddr(host); perr == nil {
-				ips = []netip.Addr{ip}
-			} else {
-				ips, err = resolver.LookupNetIP(ctx, "ip", host)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if len(ips) == 0 {
-				return nil, fmt.Errorf("safefetch: no addresses for %q", host)
-			}
-			for _, ip := range ips {
-				if err := o.checkAddr(ip); err != nil {
-					return nil, err
-				}
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].Unmap().String(), port))
-		},
+		DialContext:           d.DialContext,
 	}
 	return &http.Client{
 		Transport: &checkedTransport{next: tr, o: o},
@@ -139,6 +107,56 @@ func NewClient(o Options) *http.Client {
 			return nil
 		},
 	}
+}
+
+// dialControl checks the address a connection is about to be made to, after
+// resolution: the last line of defence against DNS rebinding.
+func (o Options) dialControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return ErrAddressNotPublic
+	}
+	a, err := netip.ParseAddr(host)
+	if err != nil {
+		return ErrAddressNotPublic
+	}
+	return o.checkAddr(a)
+}
+
+// checkedDialer resolves a host, refuses it unless every address it resolves
+// to passes the address rule, and dials the first one.
+type checkedDialer struct {
+	o        Options
+	resolver Resolver
+	dialer   *net.Dialer
+}
+
+func (d *checkedDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := d.lookup(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("safefetch: no addresses for %q", host)
+	}
+	for _, ip := range ips {
+		if err := d.o.checkAddr(ip); err != nil {
+			return nil, err
+		}
+	}
+	return d.dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].Unmap().String(), port))
+}
+
+// lookup is the addresses of host: an IP literal is its own.
+func (d *checkedDialer) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{ip}, nil
+	}
+	return d.resolver.LookupNetIP(ctx, "ip", host)
 }
 
 // checkedTransport runs the URL checks on every request, the first hop included.

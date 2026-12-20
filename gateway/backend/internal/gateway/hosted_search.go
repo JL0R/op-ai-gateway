@@ -472,44 +472,10 @@ func (h *hostedSearch) run(ctx context.Context, s *Server, req inference.Request
 		}
 		injected, client := h.split(resp.ToolCalls)
 		if len(injected) == 0 || h.pastWithdrawal() {
-			if len(injected) > 0 {
-				slog.WarnContext(ctx, "hosted web search: the model kept calling the withdrawn tools; answering without them", "rounds", h.rounds, "token_id", h.principal.Token.ID)
-				if len(client) == 0 && strings.TrimSpace(resp.Text) == "" {
-					resp.Text = hostedLimitAnswer
-					sink.answerText(hostedLimitAnswer)
-				}
-				if len(client) == 0 && resp.FinishReason == "tool_calls" {
-					// no tool call is left for the client: not tool_use
-					resp.FinishReason = "stop"
-				}
-			}
-			resp.ToolCalls = client
-			return resp, nil
+			return h.finalAnswer(ctx, resp, injected, client, sink), nil
 		}
 		sink.roundEnd(resp)
-		results := make([]inference.Message, 0, len(injected))
-		for _, c := range injected {
-			if ctx.Err() != nil {
-				// The client went away: nothing more runs.
-				break
-			}
-			if h.used >= h.maxSearches {
-				results = append(results, hostedToolResult(c.ID, hostedLimitReachedCode))
-				refused := hostedCallTarget(c)
-				refused.Text, refused.IsError, refused.ErrorCode = hostedLimitReachedCode, true, hostedLimitReachedCode
-				sink.searchRefused(refused)
-				continue
-			}
-			sink.searchStarted(hostedCallTarget(c))
-			out, xerr := h.execute(ctx, s, h.principal, c)
-			if xerr != nil {
-				slog.WarnContext(ctx, "hosted web search: the call failed", "tool", c.Name, "server_id", h.server.ID, "error", xerr)
-			}
-			h.used++
-			h.outcomes = append(h.outcomes, out)
-			sink.searchDone(out)
-			results = append(results, hostedToolResult(c.ID, out.Text))
-		}
+		results := h.executeRound(ctx, s, injected, sink)
 		if err := ctx.Err(); err != nil {
 			resp.ToolCalls, resp.Text, resp.Reasoning = nil, "", ""
 			return resp, err
@@ -519,16 +485,76 @@ func (h *hostedSearch) run(ctx context.Context, s *Server, req inference.Request
 			resp.ToolCalls, resp.Text, resp.Reasoning = client, "", ""
 			return resp, nil
 		}
-		assistant := inference.Message{Role: inference.RoleAssistant, Reasoning: resp.Reasoning, ToolCalls: injected}
-		if resp.Text != "" {
-			assistant.Content = []inference.ContentPart{{Type: inference.ContentText, Text: resp.Text}}
-		}
-		req.Messages = append(slices.Clone(req.Messages), assistant)
-		req.Messages = append(req.Messages, results...)
+		req.Messages = appendHostedRound(req.Messages, resp, injected, results)
 		if h.used >= h.maxSearches {
 			h.withdrawTools(&req)
 		}
 	}
+}
+
+// finalAnswer is the response of a round that ends the loop: one without
+// injected calls, or one past the withdrawal whose injected calls are dropped.
+// Only the client calls stay; a round left with neither client calls nor text
+// answers with the limit text.
+func (h *hostedSearch) finalAnswer(ctx context.Context, resp provider.Response, injected, client []inference.ToolCall, sink hostedSink) provider.Response {
+	resp.ToolCalls = client
+	if len(injected) == 0 {
+		return resp
+	}
+	slog.WarnContext(ctx, "hosted web search: the model kept calling the withdrawn tools; answering without them", "rounds", h.rounds, "token_id", h.principal.Token.ID)
+	if len(client) > 0 {
+		return resp
+	}
+	if strings.TrimSpace(resp.Text) == "" {
+		resp.Text = hostedLimitAnswer
+		sink.answerText(hostedLimitAnswer)
+	}
+	if resp.FinishReason == "tool_calls" {
+		// no tool call is left for the client: not tool_use
+		resp.FinishReason = "stop"
+	}
+	return resp
+}
+
+// executeRound runs a round's injected calls in order and returns their tool
+// results. Calls past the cap get search_limit_reached and do not run; a
+// client that went away stops the round.
+func (h *hostedSearch) executeRound(ctx context.Context, s *Server, injected []inference.ToolCall, sink hostedSink) []inference.Message {
+	results := make([]inference.Message, 0, len(injected))
+	for _, c := range injected {
+		if ctx.Err() != nil {
+			// The client went away: nothing more runs.
+			break
+		}
+		if h.used >= h.maxSearches {
+			results = append(results, hostedToolResult(c.ID, hostedLimitReachedCode))
+			refused := hostedCallTarget(c)
+			refused.Text, refused.IsError, refused.ErrorCode = hostedLimitReachedCode, true, hostedLimitReachedCode
+			sink.searchRefused(refused)
+			continue
+		}
+		sink.searchStarted(hostedCallTarget(c))
+		out, xerr := h.execute(ctx, s, h.principal, c)
+		if xerr != nil {
+			slog.WarnContext(ctx, "hosted web search: the call failed", "tool", c.Name, "server_id", h.server.ID, "error", xerr)
+		}
+		h.used++
+		h.outcomes = append(h.outcomes, out)
+		sink.searchDone(out)
+		results = append(results, hostedToolResult(c.ID, out.Text))
+	}
+	return results
+}
+
+// appendHostedRound is the history the next round sees: the earlier messages,
+// the round's assistant turn with its injected calls, then their results.
+func appendHostedRound(history []inference.Message, resp provider.Response, injected []inference.ToolCall, results []inference.Message) []inference.Message {
+	assistant := inference.Message{Role: inference.RoleAssistant, Reasoning: resp.Reasoning, ToolCalls: injected}
+	if resp.Text != "" {
+		assistant.Content = []inference.ContentPart{{Type: inference.ContentText, Text: resp.Text}}
+	}
+	out := append(slices.Clone(history), assistant)
+	return append(out, results...)
 }
 
 // completeHostedRounds runs the hosted search loop of a buffered request on

@@ -15,6 +15,9 @@ import (
 // The flavors of the native passthrough loop (hosted_search_native.go): how a
 // round's upstream events become the client's one response.
 
+// eventResponseFailed is the Responses event a failed response ends with.
+const eventResponseFailed = "response.failed"
+
 // heldFrame is an upstream event kept back until the loop knows whether it
 // reaches the client.
 type heldFrame struct {
@@ -151,18 +154,32 @@ func (t *responsesNativeFlavor) frame(f sseFrame) error {
 	if typ == "" {
 		typ = f.event
 	}
-	event := f.event
+	if t.lifecycleFrame(f.event, typ, m) {
+		return nil
+	}
+	oi, ok := memberInt(m["output_index"])
+	if !ok {
+		t.itemIDFrame(f.event, typ, m)
+		return nil
+	}
+	t.indexedFrame(oi, f.event, typ, m)
+	return nil
+}
+
+// lifecycleFrame handles a response lifecycle event (created, in_progress, a
+// terminal or a failure event) and reports whether typ was one.
+func (t *responsesNativeFlavor) lifecycleFrame(event, typ string, m map[string]json.RawMessage) bool {
 	switch typ {
 	case "response.created", "response.in_progress":
 		// One created and one in_progress: round one's.
-		if t.run.rounds == 1 {
-			if typ == "response.created" {
-				t.respID = memberString(rawMembers(m["response"])["id"])
-			}
-			t.clientResponse(m)
-			t.forward(event, m)
+		if t.run.rounds != 1 {
+			return true
 		}
-		return nil
+		if typ == "response.created" {
+			t.respID = memberString(rawMembers(m["response"])["id"])
+		}
+		t.clientResponse(m)
+		t.forward(event, m)
 	case "response.completed", "response.incomplete":
 		t.terminal, t.terminalEvent = m, event
 		if t.terminalEvent == "" {
@@ -170,49 +187,55 @@ func (t *responsesNativeFlavor) frame(f sseFrame) error {
 		}
 		t.usage = sumUsageObjects(t.usage, memberObject(rawMembers(m["response"])["usage"]))
 		t.cur.terminal = true
-		return nil
-	case "response.failed", "error":
+	case eventResponseFailed, "error":
 		t.cur.failed = true
-		if typ == "response.failed" {
+		if typ == eventResponseFailed {
 			t.clientResponse(m)
 		}
 		t.forward(event, m)
-		return nil
+	default:
+		return false
 	}
-	oi, ok := memberInt(m["output_index"])
-	if !ok {
-		// An event that names its item only by item_id: a held call's is held
-		// with it, a dropped injected call's dropped.
-		if id := memberString(m["item_id"]); id != "" {
-			if coi, isCall := t.callItems[id]; isCall {
-				if c, held := t.held[coi]; held {
-					t.holdCall(coi, c, event, typ, m)
-					return nil
-				}
-				if t.dropped[id] {
-					return nil
-				}
+	return true
+}
+
+// itemIDFrame handles an event that names its item only by item_id: a held
+// call's is held with it, a dropped injected call's dropped, any other is
+// forwarded.
+func (t *responsesNativeFlavor) itemIDFrame(event, typ string, m map[string]json.RawMessage) {
+	if id := memberString(m["item_id"]); id != "" {
+		if coi, isCall := t.callItems[id]; isCall {
+			if c, held := t.held[coi]; held {
+				t.holdCall(coi, c, event, typ, m)
+				return
+			}
+			if t.dropped[id] {
+				return
 			}
 		}
-		t.forward(event, m)
-		return nil
 	}
+	t.forward(event, m)
+}
+
+// indexedFrame handles an event of output index oi: a held call's is held, the
+// first event of a function call starts holding it, any other item's is
+// forwarded at the client's next output index.
+func (t *responsesNativeFlavor) indexedFrame(oi int, event, typ string, m map[string]json.RawMessage) {
 	if c, held := t.held[oi]; held {
 		t.holdCall(oi, c, event, typ, m)
-		return nil
+		return
 	}
 	if _, known := t.idx[oi]; !known {
 		if isResponsesCallStart(typ, m) {
 			c := &heldCall{}
 			t.held[oi] = c
 			t.holdCall(oi, c, event, typ, m)
-			return nil
+			return
 		}
 		t.idx[oi] = t.next
 		t.next++
 	}
 	t.forwardItemEvent(oi, event, typ, m)
-	return nil
 }
 
 // isResponsesCallStart reports whether the first event of an output index
@@ -325,24 +348,9 @@ func (t *responsesNativeFlavor) holdCall(oi int, c *heldCall, event, typ string,
 	if id := memberString(m["item_id"]); id != "" {
 		t.callItems[id] = oi
 	}
-	readItem := func() {
-		item := rawMembers(m["item"])
-		if v := memberString(item["id"]); v != "" {
-			t.callItems[v] = oi
-		}
-		if v := memberString(item["call_id"]); v != "" {
-			c.id = v
-		}
-		if v := memberString(item["name"]); v != "" {
-			c.name = v
-		}
-		if v := memberString(item["arguments"]); v != "" {
-			c.args = v
-		}
-	}
 	switch typ {
 	case eventResponseOutputItemAdded:
-		readItem()
+		t.readHeldItem(oi, c, rawMembers(m["item"]))
 	case "response.function_call_arguments.delta":
 		c.argsDelta.WriteString(memberString(m["delta"]))
 	case "response.function_call_arguments.done":
@@ -350,13 +358,31 @@ func (t *responsesNativeFlavor) holdCall(oi int, c *heldCall, event, typ string,
 			c.args = v
 		}
 	case eventResponseOutputItemDone:
-		readItem()
-	default:
-		return
+		t.readHeldItem(oi, c, rawMembers(m["item"]))
+		t.releaseCall(oi, c, m["item"])
 	}
-	if typ != eventResponseOutputItemDone {
-		return
+}
+
+// readHeldItem takes a held call's ids, name and arguments from its item.
+func (t *responsesNativeFlavor) readHeldItem(oi int, c *heldCall, item map[string]json.RawMessage) {
+	if v := memberString(item["id"]); v != "" {
+		t.callItems[v] = oi
 	}
+	if v := memberString(item["call_id"]); v != "" {
+		c.id = v
+	}
+	if v := memberString(item["name"]); v != "" {
+		c.name = v
+	}
+	if v := memberString(item["arguments"]); v != "" {
+		c.args = v
+	}
+}
+
+// releaseCall ends holding a completed call: an injected call is dropped (the
+// loop runs it), a client call's held events are forwarded at the next output
+// index.
+func (t *responsesNativeFlavor) releaseCall(oi int, c *heldCall, item json.RawMessage) {
 	delete(t.held, oi)
 	call := c.call()
 	t.cur.calls = append(t.cur.calls, call)
@@ -375,7 +401,7 @@ func (t *responsesNativeFlavor) holdCall(oi int, c *heldCall, event, typ string,
 		fr.m["output_index"] = mustRaw(idx)
 		t.forward(fr.event, fr.m)
 	}
-	t.addOutput(idx, m["item"])
+	t.addOutput(idx, item)
 }
 
 func (t *responsesNativeFlavor) searchStarted(out hostedOutcome) {
@@ -389,7 +415,9 @@ func (t *responsesNativeFlavor) searchStarted(out hostedOutcome) {
 }
 
 // searchRefused shows nothing: a call past the cap produces no item.
-func (t *responsesNativeFlavor) searchRefused(hostedOutcome) {}
+func (t *responsesNativeFlavor) searchRefused(hostedOutcome) {
+	// Responses has no item for a refused call, so there is nothing to stream.
+}
 
 func (t *responsesNativeFlavor) searchDone(out hostedOutcome) {
 	t.emit("response.web_search_call.completed", map[string]any{"output_index": t.openIdx, "item_id": t.openID})
@@ -444,7 +472,7 @@ func (t *responsesNativeFlavor) finish(provider.Response) error {
 
 // fail ends the stream with response.failed.
 func (t *responsesNativeFlavor) fail(message string) {
-	t.emit("response.failed", map[string]any{"response": map[string]any{"id": t.respID, "object": "response", "status": "failed", "output": t.outputItems(), "error": map[string]any{"code": "provider.error", "message": message}}})
+	t.emit(eventResponseFailed, map[string]any{"response": map[string]any{"id": t.respID, "object": "response", "status": "failed", "output": t.outputItems(), "error": map[string]any{"code": "provider.error", "message": message}}})
 }
 
 // messagesNativeFlavor turns Messages rounds into one Messages stream (or one
@@ -562,56 +590,76 @@ func (t *messagesNativeFlavor) blockEvent(event, typ string, m map[string]json.R
 		t.holdBlock(i, c, event, typ, m)
 		return
 	}
-	if _, known := t.idx[i]; !known {
-		block := rawMembers(m["content_block"])
-		if typ == "content_block_start" && memberString(block["type"]) == "tool_use" {
-			c := &heldCall{id: memberString(block["id"]), name: memberString(block["name"]), input: block["input"]}
-			t.held[i] = c
-			t.holdBlock(i, c, event, typ, m)
-			return
-		}
-		t.idx[i] = t.next
-		t.next++
-		if block == nil {
-			block = map[string]json.RawMessage{"type": mustRaw("text")}
-		}
-		t.open[i] = &openBlock{block: block}
+	if _, known := t.idx[i]; !known && t.startBlock(i, event, typ, m) {
+		return
 	}
 	ob := t.open[i]
 	switch typ {
 	case "content_block_delta":
-		d := rawMembers(m["delta"])
-		switch memberString(d["type"]) {
-		case "text_delta":
-			s := memberString(d["text"])
-			t.cur.text.WriteString(s)
-			if ob != nil {
-				ob.text.WriteString(s)
-			}
-		case "thinking_delta":
-			s := memberString(d["thinking"])
-			t.cur.reasoning.WriteString(s)
-			if ob != nil {
-				ob.thinking.WriteString(s)
-			}
-		case "signature_delta":
-			if ob != nil {
-				ob.signature.WriteString(memberString(d["signature"]))
-			}
-		}
+		t.blockDelta(ob, rawMembers(m["delta"]))
 	case "content_block_stop":
-		if ob != nil {
-			block := ob.build()
-			switch memberString(ob.block["type"]) {
-			case "text", "thinking":
-				t.cur.said = append(t.cur.said, block)
-			}
-			t.content = append(t.content, block)
-			delete(t.open, i)
-		}
+		t.blockStop(i, ob)
 	}
 	m["index"] = mustRaw(t.idx[i])
 	t.forward(event, m)
+}
+
+// startBlock handles the first event of block index i: a tool_use block
+// starts being held (startBlock reports true, the event is held with it);
+// any other block gets the client's next index and is opened for assembly.
+func (t *messagesNativeFlavor) startBlock(i int, event, typ string, m map[string]json.RawMessage) bool {
+	block := rawMembers(m["content_block"])
+	if typ == "content_block_start" && memberString(block["type"]) == "tool_use" {
+		c := &heldCall{id: memberString(block["id"]), name: memberString(block["name"]), input: block["input"]}
+		t.held[i] = c
+		t.holdBlock(i, c, event, typ, m)
+		return true
+	}
+	t.idx[i] = t.next
+	t.next++
+	if block == nil {
+		block = map[string]json.RawMessage{"type": mustRaw("text")}
+	}
+	t.open[i] = &openBlock{block: block}
+	return false
+}
+
+// blockDelta keeps a delta's text or thinking for the round and, with ob
+// non-nil, for the assembled block.
+func (t *messagesNativeFlavor) blockDelta(ob *openBlock, d map[string]json.RawMessage) {
+	switch memberString(d["type"]) {
+	case "text_delta":
+		s := memberString(d["text"])
+		t.cur.text.WriteString(s)
+		if ob != nil {
+			ob.text.WriteString(s)
+		}
+	case "thinking_delta":
+		s := memberString(d["thinking"])
+		t.cur.reasoning.WriteString(s)
+		if ob != nil {
+			ob.thinking.WriteString(s)
+		}
+	case "signature_delta":
+		if ob != nil {
+			ob.signature.WriteString(memberString(d["signature"]))
+		}
+	}
+}
+
+// blockStop assembles a stopped block into the message's content (a text or
+// thinking block is also the round's own output).
+func (t *messagesNativeFlavor) blockStop(i int, ob *openBlock) {
+	if ob == nil {
+		return
+	}
+	block := ob.build()
+	switch memberString(ob.block["type"]) {
+	case "text", "thinking":
+		t.cur.said = append(t.cur.said, block)
+	}
+	t.content = append(t.content, block)
+	delete(t.open, i)
 }
 
 // holdBlock keeps a tool_use block's events until it stops; then an injected

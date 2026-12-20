@@ -175,10 +175,20 @@ func parseAnthropicMessagesReplay(raw []byte, readEffort bool, replay map[string
 		req.ReasoningEffortSource = inference.ReasoningEffortSourceAnthropic
 	}
 	var droppedHosted []string
-	for _, tool := range input.Tools {
-		// Anthropic's hosted web search is a server tool the client's provider
-		// runs, not a function: it is never forwarded as one (the gateway runs it
-		// itself when the token asks, see AnthropicHostedWebSearch).
+	req.Tools, droppedHosted = anthropicFunctionTools(input.Tools)
+	req.ToolChoice = anthropicToolChoiceFor(input.ToolChoice, req.Tools, droppedHosted)
+	if vErr := req.Validate(); vErr != nil {
+		return inference.Request{}, vErr
+	}
+	return req, nil
+}
+
+// anthropicFunctionTools converts the request's tools into function tools.
+// Anthropic's hosted web search is a server tool the client's provider runs,
+// not a function: it is never forwarded as one (the gateway runs it itself when
+// the token asks, see AnthropicHostedWebSearch); its names come back as dropped.
+func anthropicFunctionTools(tools []anthropicTool) (out []inference.Tool, droppedHosted []string) {
+	for _, tool := range tools {
 		if tool.Type == anthropicHostedSearchType {
 			droppedHosted = append(droppedHosted, tool.Name)
 			continue
@@ -186,23 +196,27 @@ func parseAnthropicMessagesReplay(raw []byte, readEffort bool, replay map[string
 		if strings.TrimSpace(tool.Name) == "" {
 			continue
 		}
-		req.Tools = append(req.Tools, inference.Tool{
+		out = append(out, inference.Tool{
 			Name:        tool.Name,
 			Description: tool.Description,
 			Parameters:  tool.InputSchema,
 		})
 	}
-	req.ToolChoice = anthropicToolChoiceToChat(input.ToolChoice)
-	// A forced choice of the dropped hosted tool names no function the model
-	// has: it is left out, so the model chooses freely.
-	if tc := input.ToolChoice; tc != nil && strings.EqualFold(strings.TrimSpace(tc.Type), "tool") && slices.Contains(droppedHosted, tc.Name) &&
-		!slices.ContainsFunc(req.Tools, func(t inference.Tool) bool { return t.Name == tc.Name }) {
-		req.ToolChoice = nil
+	return out, droppedHosted
+}
+
+// anthropicToolChoiceFor converts tool_choice. A forced choice of a dropped
+// hosted tool names no function the model has: it is left out, so the model
+// chooses freely.
+func anthropicToolChoiceFor(tc *anthropicToolChoice, tools []inference.Tool, droppedHosted []string) any {
+	choice := anthropicToolChoiceToChat(tc)
+	if tc == nil || !strings.EqualFold(strings.TrimSpace(tc.Type), "tool") || !slices.Contains(droppedHosted, tc.Name) {
+		return choice
 	}
-	if vErr := req.Validate(); vErr != nil {
-		return inference.Request{}, vErr
+	if slices.ContainsFunc(tools, func(t inference.Tool) bool { return t.Name == tc.Name }) {
+		return choice
 	}
-	return req, nil
+	return nil
 }
 
 // parseAnthropicContentBlocks converts one Anthropic message's `content` (a
@@ -228,88 +242,26 @@ func parseAnthropicContentBlocks(role inference.Role, content any, replay map[st
 	}
 }
 
-func parseAnthropicBlockArray(role inference.Role, blocks []any, replay map[string]string) ([]inference.Message, error) {
-	var out []inference.Message
-	parts := make([]inference.ContentPart, 0, len(blocks))
-	var toolCalls []inference.ToolCall
-	var reasoning strings.Builder
-	// pending are the replayed search calls whose result block has not come yet.
-	var pending []string
+// anthropicBlockAcc accumulates one Anthropic message's content blocks into
+// internal messages (see parseAnthropicBlockArray).
+type anthropicBlockAcc struct {
+	role   inference.Role
+	replay map[string]string
 
+	out       []inference.Message
+	parts     []inference.ContentPart
+	toolCalls []inference.ToolCall
+	reasoning strings.Builder
+	// pending are the replayed search calls whose result block has not come yet.
+	pending []string
+}
+
+func parseAnthropicBlockArray(role inference.Role, blocks []any, replay map[string]string) ([]inference.Message, error) {
+	acc := &anthropicBlockAcc{role: role, replay: replay, parts: make([]inference.ContentPart, 0, len(blocks))}
 	for _, item := range blocks {
-		block, ok := item.(map[string]any)
-		if !ok {
-			// Tolerant: a non-object array element is skipped, never rejected.
-			continue
-		}
-		switch stringField(block, "type") {
-		case "text":
-			if t, _ := block["text"].(string); strings.TrimSpace(t) != "" {
-				parts = append(parts, inference.ContentPart{Type: inference.ContentText, Text: t})
-			}
-		case "thinking":
-			// A replayed extended-thinking block (Claude Code echoes the assistant
-			// turn's thinking back in the tool loop). Capture its text as the turn's
-			// reasoning so it threads back to the upstream as reasoning_content,
-			// keeping the reasoning model's chain-of-thought — the direct analog of
-			// the Codex reasoning path, and what llama.cpp does. The `signature` is
-			// NOT validated: we never minted a real one, and only api.anthropic.com
-			// validates signatures — it is never in the translate path.
-			if t, _ := block["thinking"].(string); strings.TrimSpace(t) != "" {
-				if reasoning.Len() > 0 {
-					reasoning.WriteString("\n")
-				}
-				reasoning.WriteString(t)
-			}
-		case "image":
-			// Claude Code sends pasted screenshots. Convert to an image content part so
-			// the provider forwards it as an OpenAI image_url block to a vision upstream.
-			if url := anthropicImageURL(block["source"]); url != "" {
-				parts = append(parts, inference.ContentPart{Type: inference.ContentImage, ImageURL: url})
-			}
-		case "tool_use":
-			// An assistant tool call. Anthropic `input` is a JSON object; the internal
-			// model + Chat Completions upstream carry arguments as a JSON string.
-			toolCalls = append(toolCalls, inference.ToolCall{
-				ID:        stringField(block, "id"),
-				Name:      stringField(block, "name"),
-				Arguments: anthropicInputToArguments(block["input"]),
-			})
-		case "tool_result":
-			// A tool result the client feeds back -> a separate tool-role message,
-			// keyed by tool_use_id (the correlation id of the prior tool_use).
-			out = append(out, inference.Message{
-				Role:       inference.RoleTool,
-				ToolCallID: stringField(block, "tool_use_id"),
-				Content:    []inference.ContentPart{{Type: inference.ContentText, Text: anthropicToolResultText(block["content"])}},
-			})
-		case "server_tool_use":
-			// An earlier hosted search, replayed (MCP Gateway §12) only while the
-			// gateway runs the search: the local model sees a web_search call.
-			if replay == nil || stringField(block, "name") != "web_search" || stringField(block, "id") == "" {
-				continue
-			}
-			in, _ := block["input"].(map[string]any)
-			q, _ := in["query"].(string)
-			args, _ := json.Marshal(map[string]string{"query": q})
-			toolCalls = append(toolCalls, inference.ToolCall{ID: stringField(block, "id"), Name: "web_search", Arguments: string(args)})
-			pending = append(pending, stringField(block, "id"))
-		case "web_search_tool_result":
-			id := stringField(block, "tool_use_id")
-			if replay == nil || !slices.Contains(pending, id) {
-				continue
-			}
-			// The assistant turn so far ends with the call; its result follows.
-			if len(parts) > 0 || len(toolCalls) > 0 {
-				out = append(out, inference.Message{Role: role, Content: parts, ToolCalls: toolCalls, Reasoning: reasoning.String()})
-				parts, toolCalls = nil, nil
-				reasoning.Reset()
-			}
-			out = append(out, replayedSearchResult(id, replay[id]))
-			pending = slices.DeleteFunc(pending, func(p string) bool { return p == id })
-		default:
-			// Tolerant: unmodeled blocks (thinking, …) are skipped, not rejected.
-			continue
+		// Tolerant: a non-object array element is skipped, never rejected.
+		if block, ok := item.(map[string]any); ok {
+			acc.add(block)
 		}
 	}
 
@@ -318,19 +270,110 @@ func parseAnthropicBlockArray(role inference.Role, blocks []any, replay map[stri
 	// reasoning (from any thinking block) rides on it; it is attached only when the
 	// message carries content or tool calls, so a degenerate thinking-only turn
 	// drops out rather than producing a message that fails Validate.
-	if len(parts) > 0 || len(toolCalls) > 0 {
-		out = append(out, inference.Message{Role: role, Content: parts, ToolCalls: toolCalls, Reasoning: reasoning.String()})
-	}
+	acc.flush()
 	// A replayed call whose result block is missing still needs an answer.
-	for _, id := range pending {
-		out = append(out, replayedSearchResult(id, replay[id]))
+	for _, id := range acc.pending {
+		acc.out = append(acc.out, replayedSearchResult(id, replay[id]))
 	}
 
 	// A block array with nothing representable (e.g. an empty array) yields no
 	// messages rather than rejecting the whole request — tolerant, like the
 	// Responses parser. If every message drops out, the top-level Validate catches
 	// the empty conversation.
-	return out, nil
+	return acc.out, nil
+}
+
+// add folds one content block in. Unmodeled block types are skipped, never
+// rejected.
+func (a *anthropicBlockAcc) add(block map[string]any) {
+	switch stringField(block, "type") {
+	case "text":
+		if t, _ := block["text"].(string); strings.TrimSpace(t) != "" {
+			a.parts = append(a.parts, inference.ContentPart{Type: inference.ContentText, Text: t})
+		}
+	case "thinking":
+		a.addThinking(block)
+	case "image":
+		// Claude Code sends pasted screenshots. Convert to an image content part so
+		// the provider forwards it as an OpenAI image_url block to a vision upstream.
+		if url := anthropicImageURL(block["source"]); url != "" {
+			a.parts = append(a.parts, inference.ContentPart{Type: inference.ContentImage, ImageURL: url})
+		}
+	case "tool_use":
+		// An assistant tool call. Anthropic `input` is a JSON object; the internal
+		// model + Chat Completions upstream carry arguments as a JSON string.
+		a.toolCalls = append(a.toolCalls, inference.ToolCall{
+			ID:        stringField(block, "id"),
+			Name:      stringField(block, "name"),
+			Arguments: anthropicInputToArguments(block["input"]),
+		})
+	case "tool_result":
+		// A tool result the client feeds back -> a separate tool-role message,
+		// keyed by tool_use_id (the correlation id of the prior tool_use).
+		a.out = append(a.out, inference.Message{
+			Role:       inference.RoleTool,
+			ToolCallID: stringField(block, "tool_use_id"),
+			Content:    []inference.ContentPart{{Type: inference.ContentText, Text: anthropicToolResultText(block["content"])}},
+		})
+	case "server_tool_use":
+		a.addServerToolUse(block)
+	case "web_search_tool_result":
+		a.addSearchResult(block)
+	}
+}
+
+// addThinking captures a replayed extended-thinking block (Claude Code echoes
+// the assistant turn's thinking back in the tool loop) as the turn's reasoning,
+// so it threads back to the upstream as reasoning_content, keeping the
+// reasoning model's chain-of-thought — the direct analog of the Codex reasoning
+// path, and what llama.cpp does. The `signature` is NOT validated: we never
+// minted a real one, and only api.anthropic.com validates signatures — it is
+// never in the translate path.
+func (a *anthropicBlockAcc) addThinking(block map[string]any) {
+	t, _ := block["thinking"].(string)
+	if strings.TrimSpace(t) == "" {
+		return
+	}
+	if a.reasoning.Len() > 0 {
+		a.reasoning.WriteString("\n")
+	}
+	a.reasoning.WriteString(t)
+}
+
+// addServerToolUse replays an earlier hosted search (MCP Gateway §12), only
+// while the gateway runs the search: the local model sees a web_search call.
+func (a *anthropicBlockAcc) addServerToolUse(block map[string]any) {
+	id := stringField(block, "id")
+	if a.replay == nil || stringField(block, "name") != "web_search" || id == "" {
+		return
+	}
+	in, _ := block["input"].(map[string]any)
+	q, _ := in["query"].(string)
+	args, _ := json.Marshal(map[string]string{"query": q})
+	a.toolCalls = append(a.toolCalls, inference.ToolCall{ID: id, Name: "web_search", Arguments: string(args)})
+	a.pending = append(a.pending, id)
+}
+
+// addSearchResult answers a replayed search call with its result.
+func (a *anthropicBlockAcc) addSearchResult(block map[string]any) {
+	id := stringField(block, "tool_use_id")
+	if a.replay == nil || !slices.Contains(a.pending, id) {
+		return
+	}
+	// The assistant turn so far ends with the call; its result follows.
+	a.flush()
+	a.out = append(a.out, replayedSearchResult(id, a.replay[id]))
+	a.pending = slices.DeleteFunc(a.pending, func(p string) bool { return p == id })
+}
+
+// flush closes the message built so far, when it carries content or tool calls.
+func (a *anthropicBlockAcc) flush() {
+	if len(a.parts) == 0 && len(a.toolCalls) == 0 {
+		return
+	}
+	a.out = append(a.out, inference.Message{Role: a.role, Content: a.parts, ToolCalls: a.toolCalls, Reasoning: a.reasoning.String()})
+	a.parts, a.toolCalls = nil, nil
+	a.reasoning.Reset()
 }
 
 // anthropicImageURL turns an Anthropic image block `source` into a URL the OpenAI

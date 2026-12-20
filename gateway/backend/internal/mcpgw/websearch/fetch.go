@@ -179,6 +179,41 @@ func fetchDetail(code string) string {
 
 // fetch downloads target and returns the final URL, the title and the text.
 func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, target *url.URL) (finalURL, title, text string, ferr *fetchError) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return "", "", "", &fetchError{codeInvalidURL, "the URL is not valid"}
+	}
+	req.Header.Set("Accept", "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.1")
+	resp, err := safefetch.NewClient(s.fetchOptions(ctx, set)).Do(req)
+	if err != nil {
+		return "", "", "", fetchErrorOf(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return "", "", "", failed(fmt.Sprintf("the server answered HTTP %d", resp.StatusCode))
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, set.FetchMaxBytes+1))
+	if err != nil {
+		return "", "", "", fetchErrorOf(err)
+	}
+	truncated := int64(len(data)) > set.FetchMaxBytes
+	if truncated {
+		data = data[:set.FetchMaxBytes]
+	}
+	final := resp.Request.URL
+	if title, text, ferr = documentText(ctx, data, resp.Header.Get("Content-Type"), final); ferr != nil {
+		return "", "", "", ferr
+	}
+	text = stripControl(text)
+	if truncated {
+		text += "\n\n" + truncatedDownloadMsg
+	}
+	return final.String(), stripControl(title), text, nil
+}
+
+// fetchOptions is the safefetch client configuration of a fetch: the
+// instance's and the request's URL filters apply to every hop.
+func (s *Server) fetchOptions(ctx context.Context, set mcpconf.WebSearchSettings) safefetch.Options {
 	filters := append([]mcpconf.Filter{set.Filter()}, mcpconf.ExtraFilters(ctx)...)
 	o := safefetch.Options{
 		Resolver:     s.opts.Fetch.Resolver,
@@ -196,59 +231,42 @@ func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, targe
 	if s.opts.Fetch.Transform != nil {
 		o = s.opts.Fetch.Transform(o)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
-	if err != nil {
-		return "", "", "", &fetchError{codeInvalidURL, "the URL is not valid"}
-	}
-	req.Header.Set("Accept", "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.1")
-	resp, err := safefetch.NewClient(o).Do(req)
-	if err != nil {
-		return "", "", "", fetchErrorOf(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return "", "", "", failed(fmt.Sprintf("the server answered HTTP %d", resp.StatusCode))
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, set.FetchMaxBytes+1))
-	if err != nil {
-		return "", "", "", fetchErrorOf(err)
-	}
-	truncated := int64(len(data)) > set.FetchMaxBytes
-	if truncated {
-		data = data[:set.FetchMaxBytes]
-	}
-	final := resp.Request.URL
-	ct := resp.Header.Get("Content-Type")
+	return o
+}
+
+// documentText turns a downloaded body of Content-Type ct into the page's title
+// and text, by its kind: HTML is converted to Markdown, JSON kept as it is
+// and any other text decoded from its charset.
+func documentText(ctx context.Context, data []byte, ct string, final *url.URL) (title, text string, ferr *fetchError) {
 	kind, ok := contentKind(ct, data)
 	if !ok {
-		return "", "", "", &fetchError{codeUnsupportedType, fetchDetail(codeUnsupportedType)}
+		return "", "", &fetchError{codeUnsupportedType, fetchDetail(codeUnsupportedType)}
 	}
 	switch kind {
 	case docHTML:
-		if title, text, ferr = convertHTML(ctx, data, ct, final); ferr != nil {
-			return "", "", "", ferr
-		}
+		return convertHTML(ctx, data, ct, final)
 	case docJSON:
-		text = strings.ToValidUTF8(string(data), "\uFFFD")
+		return "", strings.ToValidUTF8(string(data), "\uFFFD"), nil
 	default:
-		r, rerr := charset.NewReader(bytes.NewReader(data), ct)
-		if errors.Is(rerr, io.EOF) {
-			break // an empty body
-		}
-		if rerr != nil {
-			return "", "", "", failed("could not decode the page")
-		}
-		b, rerr := io.ReadAll(r)
-		if rerr != nil {
-			return "", "", "", failed("could not decode the page")
-		}
-		text = strings.ToValidUTF8(string(b), "\uFFFD")
+		text, ferr = decodeText(data, ct)
+		return "", text, ferr
 	}
-	text = stripControl(text)
-	if truncated {
-		text += "\n\n" + truncatedDownloadMsg
+}
+
+// decodeText decodes a text body from the charset ct names (or sniffs).
+func decodeText(data []byte, ct string) (string, *fetchError) {
+	r, err := charset.NewReader(bytes.NewReader(data), ct)
+	if errors.Is(err, io.EOF) {
+		return "", nil // an empty body
 	}
-	return final.String(), stripControl(title), text, nil
+	if err != nil {
+		return "", failed("could not decode the page")
+	}
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return "", failed("could not decode the page")
+	}
+	return strings.ToValidUTF8(string(b), "\uFFFD"), nil
 }
 
 // fetchErrorOf maps a client error to a refusal. Only its class is kept: the
