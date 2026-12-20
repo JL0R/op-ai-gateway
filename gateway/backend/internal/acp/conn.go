@@ -26,6 +26,12 @@ const defaultMaxLineBytes = 16 << 20
 // ErrLineTooLong ends a connection whose peer sent a line over Options.MaxLineBytes.
 var ErrLineTooLong = errors.New("acp: line exceeds the maximum length")
 
+// ErrQueueOverflow ends a connection whose inbound notification queue filled up because
+// the handler did not keep pace.
+var ErrQueueOverflow = errors.New("acp: inbound queue overflow")
+
+const inboundQueueSize = 1024
+
 // ErrClosed is returned by calls on a closed connection.
 var ErrClosed = errors.New("acp: connection closed")
 
@@ -40,7 +46,11 @@ func (e *RPCError) Error() string { return fmt.Sprintf("acp rpc error %d: %s", e
 
 // Handler serves the requests and notifications the peer sends. HandleRequest runs in its
 // own goroutine, so it may block (for example on a permission wait) without stalling the
-// connection.
+// connection. HandleNotification calls are delivered in wire order by one goroutine, and
+// responses to Call are delivered through the same queue, so a response is observed only
+// after every notification read before it was handled. A HandleNotification must therefore
+// not wait for a Call on the same connection (that would deadlock); it should return
+// quickly.
 type Handler interface {
 	HandleRequest(ctx context.Context, method string, params json.RawMessage) (any, *RPCError)
 	HandleNotification(ctx context.Context, method string, params json.RawMessage)
@@ -80,6 +90,9 @@ type Conn struct {
 	nextID  int64
 	pending map[int64]chan response
 
+	inbound      chan func()
+	consumerDone chan struct{}
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -98,8 +111,10 @@ func NewConn(rwc io.ReadWriteCloser, h Handler, opts Options) *Conn {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Conn{
 		rwc: rwc, handler: h, maxLine: opts.MaxLineBytes, log: opts.Logger,
-		pending: map[int64]chan response{}, ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		pending: map[int64]chan response{}, inbound: make(chan func(), inboundQueueSize),
+		consumerDone: make(chan struct{}), ctx: ctx, cancel: cancel, done: make(chan struct{}),
 	}
+	go c.consume()
 	go c.readLoop()
 	return c
 }
@@ -245,14 +260,36 @@ func (c *Conn) write(m message) error {
 	return nil
 }
 
+// consume runs the ordered inbound work (notifications and responses) one item at a time.
+func (c *Conn) consume() {
+	defer close(c.consumerDone)
+	for f := range c.inbound {
+		f()
+	}
+}
+
+func (c *Conn) enqueue(f func()) bool {
+	select {
+	case c.inbound <- f:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Conn) readLoop() {
 	br := bufio.NewReaderSize(c.rwc, 64<<10)
 	for {
 		line, err := c.readLine(br)
-		if len(line) > 0 {
-			c.dispatch(line)
+		if len(line) > 0 && !c.dispatch(line) {
+			close(c.inbound)
+			c.finish(ErrQueueOverflow)
+			return
 		}
 		if err != nil {
+			// Let everything read so far be handled before the conn is reported done.
+			close(c.inbound)
+			<-c.consumerDone
 			c.finish(err)
 			return
 		}
@@ -280,37 +317,41 @@ func (c *Conn) readLine(br *bufio.Reader) ([]byte, error) {
 	}
 }
 
-func (c *Conn) dispatch(line []byte) {
+// dispatch routes one line; it reports false when the inbound queue overflowed.
+func (c *Conn) dispatch(line []byte) bool {
 	var m message
 	if err := json.Unmarshal(line, &m); err != nil {
 		c.log.Debug("acp: skipping non-JSON line")
-		return
+		return true
 	}
 	switch {
 	case m.Method != "" && len(m.ID) > 0 && string(m.ID) != "null":
 		go c.serve(m)
 	case m.Method != "":
 		if c.handler != nil {
-			go c.handler.HandleNotification(c.ctx, m.Method, m.Params)
+			return c.enqueue(func() { c.handler.HandleNotification(c.ctx, m.Method, m.Params) })
 		}
 	case len(m.ID) > 0:
 		var id int64
 		if json.Unmarshal(m.ID, &id) != nil {
 			c.log.Debug("acp: response with a non-integer id dropped")
-			return
+			return true
 		}
-		c.mu.Lock()
-		ch, ok := c.pending[id]
-		delete(c.pending, id)
-		c.mu.Unlock()
-		if !ok {
-			c.log.Debug("acp: response for an unknown id dropped")
-			return
-		}
-		ch <- response{result: m.Result, err: m.Error}
+		return c.enqueue(func() {
+			c.mu.Lock()
+			ch, ok := c.pending[id]
+			delete(c.pending, id)
+			c.mu.Unlock()
+			if !ok {
+				c.log.Debug("acp: response for an unknown id dropped")
+				return
+			}
+			ch <- response{result: m.Result, err: m.Error}
+		})
 	default:
 		c.log.Debug("acp: skipping unclassifiable message")
 	}
+	return true
 }
 
 func (c *Conn) serve(m message) {

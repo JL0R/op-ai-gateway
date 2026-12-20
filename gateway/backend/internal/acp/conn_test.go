@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -216,5 +217,93 @@ func TestNoRawNewlinesOnTheWire(t *testing.T) {
 	n, _ := y.Read(buf)
 	if got := strings.Count(string(buf[:n]), "\n"); got != 1 {
 		t.Fatalf("newlines = %d in %q", got, buf[:n])
+	}
+}
+
+func TestNotificationsArriveInOrder(t *testing.T) {
+	const n = 500
+	var mu sync.Mutex
+	var got []int
+	h := fnHandler{notif: func(_ string, p json.RawMessage) {
+		var v struct{ N int }
+		_ = json.Unmarshal(p, &v)
+		mu.Lock()
+		got = append(got, v.N)
+		mu.Unlock()
+	}}
+	a, _ := pair(t, nil, h)
+	for i := 0; i < n; i++ {
+		if err := a.Notify(context.Background(), "session/update", map[string]int{"N": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		l := len(got)
+		mu.Unlock()
+		if l == n {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != n {
+		t.Fatalf("got %d notifications", len(got))
+	}
+	for i, v := range got {
+		if v != i {
+			t.Fatalf("position %d holds %d", i, v)
+		}
+	}
+}
+
+func TestResponseObservedAfterEarlierNotifications(t *testing.T) {
+	const k = 50
+	var handled atomic.Int64
+	// A is the client: it handles session/update and calls session/prompt on B.
+	ah := fnHandler{notif: func(string, json.RawMessage) {
+		time.Sleep(time.Millisecond)
+		handled.Add(1)
+	}}
+	var bConn atomic.Pointer[Conn]
+	bh := fnHandler{req: func(ctx context.Context, _ string, _ json.RawMessage) (any, *RPCError) {
+		for i := 0; i < k; i++ {
+			_ = bConn.Load().Notify(ctx, MethodSessionUpdate, map[string]int{"i": i})
+		}
+		return PromptResponse{StopReason: StopEndTurn}, nil
+	}}
+	a, b := pair(t, ah, bh)
+	bConn.Store(b)
+	var res PromptResponse
+	if err := a.Call(ctxT(t), MethodSessionPrompt, PromptRequest{SessionID: "s"}, &res); err != nil {
+		t.Fatal(err)
+	}
+	if got := handled.Load(); got != k {
+		t.Fatalf("response observed after %d of %d updates", got, k)
+	}
+}
+
+func TestQueueOverflowEndsConn(t *testing.T) {
+	x, y := net.Pipe()
+	block := make(chan struct{})
+	c := NewConn(x, fnHandler{notif: func(string, json.RawMessage) { <-block }}, Options{})
+	t.Cleanup(func() { close(block); _ = c.Close(); _ = y.Close() })
+	go func() {
+		line := []byte(`{"jsonrpc":"2.0","method":"m"}` + "\n")
+		for i := 0; i < inboundQueueSize+10; i++ {
+			if _, err := y.Write(line); err != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-c.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("conn did not end")
+	}
+	if !errors.Is(c.Err(), ErrQueueOverflow) {
+		t.Fatalf("err = %v", c.Err())
 	}
 }

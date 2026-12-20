@@ -181,8 +181,9 @@ type LoadSessionRequest struct {
 	Meta       json.RawMessage `json:"_meta,omitempty"`
 }
 
-// ContentBlock is a piece of prompt or message content. text and resource_link are
-// modelled; every other kind is kept in Raw and re-encoded untouched.
+// ContentBlock is a piece of prompt or message content. The common fields of text and
+// resource_link are modelled for reading; the original bytes of every block are kept in Raw
+// and re-emitted unchanged unless the block was built or modified in code (Raw empty).
 type ContentBlock struct {
 	Type        string `json:"type"`
 	Text        string `json:"text,omitempty"`
@@ -191,11 +192,11 @@ type ContentBlock struct {
 	Description string `json:"description,omitempty"`
 	MimeType    string `json:"mimeType,omitempty"`
 
-	// Raw holds the original bytes of a block of any other type.
+	// Raw holds the original bytes of a decoded block. Clear it after changing a field.
 	Raw json.RawMessage `json:"-"`
 }
 
-// UnmarshalJSON decodes the modelled kinds and keeps the original bytes of the others.
+// UnmarshalJSON decodes the modelled fields and keeps the original bytes.
 func (b *ContentBlock) UnmarshalJSON(data []byte) error {
 	type plain ContentBlock
 	var p plain
@@ -203,16 +204,21 @@ func (b *ContentBlock) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*b = ContentBlock(p)
-	if b.Type != "text" && b.Type != "resource_link" {
-		b.Raw = append(json.RawMessage(nil), data...)
-	}
+	b.Raw = append(json.RawMessage(nil), data...)
 	return nil
 }
 
-// MarshalJSON re-encodes a raw block verbatim and a modelled one from its fields.
+// MarshalJSON re-encodes a decoded block verbatim and a built one from its fields. A text
+// block always carries its text, even when empty.
 func (b ContentBlock) MarshalJSON() ([]byte, error) {
 	if len(b.Raw) > 0 {
 		return b.Raw, nil
+	}
+	if b.Type == "text" {
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}{b.Type, b.Text})
 	}
 	type plain ContentBlock
 	return json.Marshal(plain(b))
@@ -339,6 +345,36 @@ func (r ListSessionsResponse) MarshalJSON() ([]byte, error) {
 	type plain ListSessionsResponse
 	if r.Sessions == nil {
 		r.Sessions = []SessionInfo{}
+	}
+	return json.Marshal(plain(r))
+}
+
+// MarshalJSON encodes nil Headers as [] (the protocol requires an array).
+func (s McpServerHTTP) MarshalJSON() ([]byte, error) {
+	type plain McpServerHTTP
+	if s.Headers == nil {
+		s.Headers = []NameValue{}
+	}
+	return json.Marshal(plain(s))
+}
+
+// MarshalJSON encodes a nil Prompt as [] (the protocol requires an array).
+func (r PromptRequest) MarshalJSON() ([]byte, error) {
+	type plain PromptRequest
+	if r.Prompt == nil {
+		r.Prompt = []ContentBlock{}
+	}
+	return json.Marshal(plain(r))
+}
+
+// MarshalJSON encodes nil Options as [] and a missing toolCall as {}.
+func (r RequestPermissionRequest) MarshalJSON() ([]byte, error) {
+	type plain RequestPermissionRequest
+	if r.Options == nil {
+		r.Options = []PermissionOption{}
+	}
+	if len(r.ToolCall) == 0 {
+		r.ToolCall = json.RawMessage(`{}`)
 	}
 	return json.Marshal(plain(r))
 }

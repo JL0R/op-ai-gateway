@@ -62,3 +62,38 @@ func TestClientCapabilitiesAuthMeta(t *testing.T) {
 		t.Fatalf("got %s", b)
 	}
 }
+
+func TestContentBlockRoundTripsVerbatim(t *testing.T) {
+	for _, in := range []string{
+		`{"type":"resource_link","uri":"file:///a","name":"a","title":"T","size":3,"annotations":{"x":1},"_meta":{"k":"v"}}`,
+		`{"type":"text","text":""}`,
+	} {
+		var b ContentBlock
+		if err := json.Unmarshal([]byte(in), &b); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := json.Marshal(b)
+		if string(out) != in {
+			t.Fatalf("round trip changed\n in: %s\nout: %s", in, out)
+		}
+	}
+	out, _ := json.Marshal(ContentBlock{Type: "text"})
+	if string(out) != `{"type":"text","text":""}` {
+		t.Fatalf("built empty text: %s", out)
+	}
+}
+
+func TestNilSlicesEncodeAsArrays(t *testing.T) {
+	cases := map[string]any{
+		`"headers":[]`:  McpServerHTTP{Type: "http"},
+		`"options":[]`:  RequestPermissionRequest{},
+		`"prompt":[]`:   PromptRequest{},
+		`"sessions":[]`: ListSessionsResponse{},
+	}
+	for want, v := range cases {
+		b, _ := json.Marshal(v)
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%T: want %s in %s", v, want, b)
+		}
+	}
+}
