@@ -7,63 +7,60 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
+	"time"
 
 	"golang.org/x/net/html"
 )
 
-// duckDuckGo reads the result list of DuckDuckGo's HTML endpoint. It sends a
-// fixed, honest User-Agent, keeps no cookies and never tries to get past a
-// challenge page.
+// duckDuckGo searches DuckDuckGo the way open-websearch does: first the
+// results script of the regular result page, requested with browser headers
+// (duckduckgo_script.go); when that yields nothing, the HTML-only result page by
+// form POST. It keeps no cookies and never solves a challenge.
 type duckDuckGo struct {
-	client    *http.Client
-	endpoint  string
-	userAgent string
-	gate      *ddgGate
+	client       *http.Client
+	mainEndpoint string   // the regular result page
+	scriptOrigin *url.URL // the only origin a results script is fetched from
+	htmlEndpoint string   // the HTML-only result page (fallback)
+	gate         *ddgGate
+	// scriptPattern finds a results-script URL on scriptOrigin in raw markup.
+	scriptPattern *regexp.Regexp
+	// searchBudget bounds a whole search after its throttle slot, and
+	// primaryBudget the primary path within it, so the fallback keeps time.
+	searchBudget, primaryBudget time.Duration
 }
+
+const (
+	// ddgHTMLUserAgent is the User-Agent of the HTML fallback, as
+	// open-websearch sends it.
+	ddgHTMLUserAgent = "Apifox/1.0.0 (https://apifox.com)"
+	// ddgSearchBudget and ddgPrimaryBudget are the production budgets: a
+	// search takes no longer than one provider request did before.
+	ddgSearchBudget  = ProviderTimeout
+	ddgPrimaryBudget = ProviderTimeout / 2
+)
 
 func (d *duckDuckGo) Search(ctx context.Context, q Query) ([]Hit, error) {
 	if err := d.gate.wait(ctx); err != nil {
 		return nil, err
 	}
-	u, err := url.Parse(d.endpoint)
-	if err != nil {
-		return nil, ErrProviderUnavailable
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, d.searchBudget)
+	defer cancel()
+	df := freshnessParam(q.Freshness, "d", "w", "m", "y")
+	hits, err := d.searchPrimary(ctx, q, df)
+	if cerr := parent.Err(); cerr != nil {
+		// The caller went away: no fallback, and no provider failure.
+		return nil, cerr
 	}
-	vals := url.Values{}
-	vals.Set("q", q.Text)
-	if df := freshnessParam(q.Freshness, "d", "w", "m", "y"); df != "" {
-		vals.Set("df", df)
+	if err != nil || len(hits) == 0 {
+		var fallbackErr error
+		hits, fallbackErr = d.searchHTML(ctx, q, df)
+		err = ddgOutcome(err, fallbackErr)
 	}
-	u.RawQuery = vals.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, ErrProviderUnavailable
-	}
-	req.Header.Set("User-Agent", d.userAgent)
-	req.Header.Set("Accept", "text/html")
-	resp, err := d.client.Do(req)
-	if err != nil {
-		return nil, ErrProviderUnavailable
-	}
-	defer func() { _ = resp.Body.Close() }()
-	// DuckDuckGo answers a bot challenge with 202, a refusal with 403 or 429.
-	switch resp.StatusCode {
-	case http.StatusAccepted, http.StatusForbidden, http.StatusTooManyRequests:
-		d.gate.blocked()
-		return nil, ErrProviderBlocked
-	case http.StatusOK:
-	default:
-		return nil, ErrProviderUnavailable
-	}
-	page, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderBody))
-	if err != nil {
-		return nil, ErrProviderUnavailable
-	}
-	hits, err := parseDuckDuckGo(page, u)
 	if errors.Is(err, ErrProviderBlocked) {
 		d.gate.blocked()
 	}
@@ -74,6 +71,49 @@ func (d *duckDuckGo) Search(ctx context.Context, q Query) ([]Hit, error) {
 		hits = hits[:q.Count]
 	}
 	return hits, nil
+}
+
+// searchPrimary runs the primary path within its share of the budget.
+func (d *duckDuckGo) searchPrimary(ctx context.Context, q Query, df string) ([]Hit, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.primaryBudget)
+	defer cancel()
+	return d.searchScript(ctx, q, df)
+}
+
+// ddgOutcome is the error of a search that needed the fallback: the
+// fallback's, except that a block on the primary path stands when the
+// fallback failed too, so the back-off starts.
+func ddgOutcome(primary, fallback error) error {
+	if fallback != nil && errors.Is(primary, ErrProviderBlocked) {
+		return ErrProviderBlocked
+	}
+	return fallback
+}
+
+// searchHTML posts the query to the HTML-only result page, as its own search
+// form does, and parses the result list.
+func (d *duckDuckGo) searchHTML(ctx context.Context, q Query, df string) ([]Hit, error) {
+	u, err := url.Parse(d.htmlEndpoint)
+	if err != nil {
+		return nil, ErrProviderUnavailable
+	}
+	form := url.Values{}
+	form.Set("q", q.Text)
+	if df != "" {
+		form.Set("df", df)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, ErrProviderUnavailable
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", ddgHTMLUserAgent)
+	req.Header.Set("Accept", "*/*")
+	page, err := d.fetchOK(req)
+	if err != nil {
+		return nil, err
+	}
+	return parseDuckDuckGo(page, u)
 }
 
 // parseDuckDuckGo extracts the hits of a result page. A challenge page is

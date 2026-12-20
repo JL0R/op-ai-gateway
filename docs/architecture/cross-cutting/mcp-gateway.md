@@ -277,9 +277,10 @@ imports the MCP SDK). It serves two tools: `web_search` ([§8.2](#82-web_search-
 |---|---|---|
 | `searxng` | `GET <searxng_url>/search?q=…&format=json` (JSON output must be enabled on the instance) | optional `searxng_auth_header`, sent as `Authorization` |
 | `brave` | `GET https://api.search.brave.com/res/v1/web/search?q=…&count=…` | `brave_api_key`, sent as `X-Subscription-Token` |
-| `duckduckgo` | `GET https://html.duckduckgo.com/html/?q=…`, result page parsed ([§8.4](#84-the-duckduckgo-provider)) | none |
+| `duckduckgo` | `GET https://duckduckgo.com/?q=…` and its results script `https://links.duckduckgo.com/d.js?…`; fallback `POST https://html.duckduckgo.com/html/` ([§8.4](#84-the-duckduckgo-provider)) | none |
 
-- **Plain client, 15 s timeout.** Provider requests go through a plain `http.Client`, not the
+- **Plain client, 15 s timeout per request** (a DuckDuckGo search also has one 15 s budget in total,
+  [§8.4](#84-the-duckduckgo-provider)). Provider requests go through a plain `http.Client`, not the
   public-address client of ADR-164: the provider URL is operator-set, so a SearXNG on the mesh is
   reachable. The client keeps no cookies and follows a redirect only within the host it was sent to
   and never from `https` to `http`, so the key or auth header never reaches another host and is never resent in clear.
@@ -327,21 +328,48 @@ instance counts against the self-throttle below.
 
 ### 8.4 The DuckDuckGo provider
 
-A keyless provider that reads the HTML result page, **unreliable by nature** and an opt-in the portal
+A keyless provider that reads DuckDuckGo's web pages, **unreliable by nature** and an opt-in the portal
 marks as "no guarantee, may stop working at any time". Whether DuckDuckGo's terms allow this use is
 for the operator to judge.
 
-- **Honest requests:** the fixed User-Agent `op-ai-gateway-web-fetch/<version>`, no cookies kept
-  between searches, no browser impersonation, no proxy rotation, no CAPTCHA solving.
+DuckDuckGo answers a client that names itself honestly with a bot challenge (HTTP `202` and the
+`anomaly-modal` page), even on the bare HTML page, so the provider requests its pages the way the
+open-websearch project does (`duckduckgo.go`, `duckduckgo_script.go`):
+
+- **Primary path: the results script.** `GET https://duckduckgo.com/?q=…&t=h_&ia=web` (plus `df`) with
+  a Chrome User-Agent and the request headers a browser sends with it (`Sec-Ch-Ua*`, `Sec-Fetch-*`,
+  `Referer: https://duckduckgo.com/`, `Accept-Language: en-US`). The page names its preloaded results
+  script (a `link rel="preload"`, the `deep_preload_script` element, or the URL in the markup). Only a
+  URL on `https://links.duckduckgo.com` with the path `/d.js` and no userinfo is followed, so the page
+  can never send the gateway elsewhere. The script answers JSONP
+  (`DDG.pageLayout.load('d', [...])`); each entry's `t`, `u` and `a` become title, URL and snippet
+  (markup stripped), the "next page" entry (`n`) is skipped and an entry without an absolute
+  `http(s)` URL is no hit. A second page is read when the first did not bring the requested count,
+  never more than two; its offset `s` counts the first page's entries, as DuckDuckGo does.
+- **Fallback: the HTML page.** When the primary path fails or brings no hit, the query is posted as a
+  form to `https://html.duckduckgo.com/html/`, as that page's own search form does, with the
+  User-Agent `Apifox/1.0.0 (https://apifox.com)` that open-websearch sends there, and the result list
+  is parsed.
+- **No cookies, no solving.** No cookie is kept between requests, no proxy is rotated and no challenge
+  is ever answered.
+- **One time budget.** After its throttle slot a search has 15 s in total (the provider timeout), of
+  which the primary path may use half, so a hanging result page still leaves the fallback time. A
+  search makes at most three requests: the result page and one or two script pages, or the result
+  page, one script page and the fallback.
 - **Self-throttling**, shared by all instances in the process: at most one search per 2 s and 20 per
   minute. A search waits for its slot for up to 10 s, then fails with `provider_rate_limited`.
-- **Blocks.** A challenge page (the `anomaly-modal` markup) or an HTTP `202`, `403` or `429` is
-  `provider_blocked`, never an empty result. After one, the provider backs off for 10 minutes and every
-  call fails fast with `provider_blocked` and without a request. The time of the last block is shown
+- **Blocks.** A challenge page (the `anomaly-modal` markup) or an HTTP `202`, `403` or `429` on the
+  fallback is `provider_blocked`, never an empty result. A `202`, `403` or `429` on the primary path
+  is a block too when the fallback then fails in any way; when the fallback brings hits, it is not.
+  After a block the provider backs off for 10 minutes and every call fails fast with
+  `provider_blocked` and without a request. A caller that goes away ends the search without the
+  fallback and without a block. The time of the last block is shown
   on the instance (`provider_blocked_at`, read through `websearch.DuckDuckGoLastBlock`).
-- **The parser** is covered by recorded fixture pages (results, challenge, no container). A page with
-  no result container at all is `provider_unavailable`, not "no results", so a layout change stays
-  visible; a container with no result is an honest empty list.
+- **The parsers** are covered by recorded fixture pages (results, challenge, no container) and by a
+  local stand-in for the result page, the results script and the HTML page. A fallback page with no
+  result container at all is `provider_unavailable`, not "no results", so a layout change stays
+  visible; a container with no result is an honest empty list. A search takes one slot of the
+  self-throttle, whatever the number of its requests.
 
 ### 8.5 `web_fetch`
 

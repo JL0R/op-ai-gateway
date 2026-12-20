@@ -198,11 +198,12 @@ func TestFreshnessMapping(t *testing.T) {
 	for _, c := range cases {
 		var got url.Values
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			got = r.URL.Query()
+			_ = r.ParseForm() // the DuckDuckGo HTML page gets the query as a POST form
+			got = r.Form
 			_, _ = w.Write([]byte(c.body))
 		}))
 		s := New(Options{})
-		s.ep = endpoints{brave: ts.URL, ddg: ts.URL}
+		s.ep = endpoints{brave: ts.URL, ddg: ts.URL, ddgMain: ts.URL, ddgScripts: ts.URL}
 		s.gate, _ = testGate()
 		set := searxSettings(ts.URL, nil)
 		set["provider"] = c.kind
@@ -366,11 +367,11 @@ func TestBraveFixture(t *testing.T) {
 
 func TestTestFunction(t *testing.T) {
 	sx := newSearx(t)
-	if err := Test(context.Background(), nil, DefaultVersion, mcpconfSearx(sx.srv.URL)); err != nil {
+	if err := Test(context.Background(), nil, mcpconfSearx(sx.srv.URL)); err != nil {
 		t.Errorf("reachable provider: %v", err)
 	}
 	sx.status = 401
-	if err := Test(context.Background(), nil, DefaultVersion, mcpconfSearx(sx.srv.URL)); err != ErrProviderAuthFailed {
+	if err := Test(context.Background(), nil, mcpconfSearx(sx.srv.URL)); err != ErrProviderAuthFailed {
 		t.Errorf("got %v", err)
 	}
 }
