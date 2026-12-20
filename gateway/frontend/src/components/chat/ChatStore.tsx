@@ -830,8 +830,8 @@ export function ChatStoreProvider({
   // `toolsAlwaysAllowTouched` is whether THIS tab's user set the toggle since the chat was loaded:
   // always-allow is server-owned, so a run body names it only then (an omitted value keeps the
   // stored one, which an approval answer may have changed meanwhile).
-  const [mcpServerIds, setMcpServerIdsState] = useState<string[]>([]);
-  const [toolsAlwaysAllow, setToolsAlwaysAllowState] = useState(false);
+  const [mcpServerIds, setMcpServerIds] = useState<string[]>([]);
+  const [toolsAlwaysAllow, setToolsAlwaysAllow] = useState(false);
   const toolsAlwaysAllowTouchedRef = useRef(false);
   // The picker's list, tagged with the chat it was fetched for (null: before a chat is open), so a
   // newly opened chat is never judged by the previous chat's list while its own is in flight.
@@ -1583,9 +1583,7 @@ export function ChatStoreProvider({
   // autosave does not write a stale one back.
   onAdoptedSettings((chatId, settings) => {
     if (chatId !== activeChatIdRef.current || toolsAlwaysAllowTouchedRef.current) return;
-    setToolsAlwaysAllowState(
-      (settings as { tools_always_allow?: boolean }).tools_always_allow === true,
-    );
+    setToolsAlwaysAllow((settings as { tools_always_allow?: boolean }).tools_always_allow === true);
   });
   onAwaitingApproval((chatId) => {
     setChatApprovalPending(chatId, true);
@@ -1602,7 +1600,7 @@ export function ChatStoreProvider({
   // is live again (an answer or a message from another tab), the chat list says it no longer
   // waits, or the chat is gone.
   useEffect(() => {
-    for (const chatId of [...approvalToastsRef.current.keys()]) {
+    for (const chatId of approvalToastsRef.current.keys()) {
       const chat = chats.find((c) => c.id === chatId);
       if (!chat || chat.pending_approval === false || runningChatIds.has(chatId)) {
         dismissApprovalToast(chatId);
@@ -1659,8 +1657,8 @@ export function ChatStoreProvider({
       // The chat's tool servers and always-allow, seeded like every other setting (a setting
       // activateChat does not seed reverts to its default and is written over the stored value
       // by the next save). A freshly loaded chat has had no toggle yet in this tab.
-      setMcpServerIdsState(mcpServerIdsFrom(doc.settings.mcp_server_ids));
-      setToolsAlwaysAllowState(doc.settings.tools_always_allow === true);
+      setMcpServerIds(mcpServerIdsFrom(doc.settings.mcp_server_ids));
+      setToolsAlwaysAllow(doc.settings.tools_always_allow === true);
       toolsAlwaysAllowTouchedRef.current = false;
       // The thread's pinned kind, like every other setting: seeded from the
       // loaded document. A setting activateChat does NOT seed reverts to its
@@ -1816,12 +1814,11 @@ export function ChatStoreProvider({
     };
   }, [activeChatId, selectedTokenId]);
 
-  const setMcpServerIds = useCallback((ids: string[]) => {
-    setMcpServerIdsState(ids);
-  }, []);
-  const setToolsAlwaysAllow = useCallback((on: boolean) => {
+  // The user's own toggle: it marks always-allow as touched, so the next run body names it. The
+  // plain setter (adopted or loaded settings, an approval answer) leaves the mark alone.
+  const setToolsAlwaysAllowByUser = useCallback((on: boolean) => {
     toolsAlwaysAllowTouchedRef.current = true;
-    setToolsAlwaysAllowState(on);
+    setToolsAlwaysAllow(on);
   }, []);
   // The default for new chats is what this chat can use now: an id that is no longer offered is
   // not carried into every new chat.
@@ -1848,7 +1845,7 @@ export function ChatStoreProvider({
           decisions,
           ...(alwaysAllow ? { always_allow_chat: true } : {}),
         });
-        if (alwaysAllow) setToolsAlwaysAllowState(true);
+        if (alwaysAllow) setToolsAlwaysAllow(true);
         const answered = messagesRef.current.map((m) =>
           m.pendingApproval ? { ...m, pendingApproval: undefined, status: 'complete' as const } : m,
         );
@@ -3552,7 +3549,7 @@ export function ChatStoreProvider({
     mcpDefaultServerIds,
     saveMcpServersAsDefault,
     toolsAlwaysAllow,
-    setToolsAlwaysAllow,
+    setToolsAlwaysAllow: setToolsAlwaysAllowByUser,
     answerApprovals,
   };
 

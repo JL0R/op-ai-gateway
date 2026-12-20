@@ -235,7 +235,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
   const resultsCache = useRef(new Map<string, ChatUiMessage[]>());
   function stableResults(id: string, next: ChatUiMessage[]): ChatUiMessage[] {
     const prev = resultsCache.current.get(id);
-    if (prev && prev.length === next.length && prev.every((m, i) => m === next[i])) return prev;
+    if (prev?.length === next.length && prev.every((m, i) => m === next[i])) return prev;
     resultsCache.current.set(id, next);
     return next;
   }
