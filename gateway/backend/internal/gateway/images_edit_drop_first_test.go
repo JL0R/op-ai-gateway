@@ -515,7 +515,7 @@ func TestImageEditDropFirstN(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sendN, apply := imageEditDropFirstN(tc.form, tc.enabled)
+			_, sendN, apply := imageEditDropFirstN(tc.form, tc.enabled)
 			if sendN != tc.wantSendN || apply != tc.wantApply {
 				t.Fatalf("imageEditDropFirstN = (%d, %v), want (%d, %v)", sendN, apply, tc.wantSendN, tc.wantApply)
 			}

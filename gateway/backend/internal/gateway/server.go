@@ -513,7 +513,7 @@ type Server struct {
 	// imageEditResponseBytes is the read cap of a 2xx edit answer the drop-first
 	// workaround rewrites (relayImageEditDropFirst). It is no setting: 0 -- every
 	// Server New builds -- reads as imageEditDropFirstMaxResponseBytes, and only a
-	// test lowers it, to reach the over-cap branch without a 576 MiB body.
+	// test lowers it, to reach the over-cap branch without a 256 MiB body.
 	imageEditResponseBytes int64
 	// mcp is the MCP gateway core behind /mcp and /mcp/<slug>, nil without a
 	// portal (the routes then answer 404). mcpDirectory is the module switch and

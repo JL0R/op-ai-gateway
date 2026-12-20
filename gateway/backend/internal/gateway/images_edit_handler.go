@@ -798,8 +798,7 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 	// The per-mapping sd-server workaround (imageEditDropFirstN): one image more
 	// is asked for, and the first item of the answer is dropped on the way back
 	// (relayImageEditDropFirst).
-	if sendN, apply := imageEditDropFirstN(form, s.imageEditDropFirstEnabled(r.Context(), target)); apply {
-		requested, _ := form.requestedN()
+	if requested, sendN, apply := imageEditDropFirstN(form, s.imageEditDropFirstEnabled(r.Context(), target)); apply {
 		rebuild.n = strconv.Itoa(sendN)
 		rel.dropFirstImage = &imageEditDropFirst{requestedN: requested, sentN: sendN}
 	}

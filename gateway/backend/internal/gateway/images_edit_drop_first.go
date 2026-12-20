@@ -47,19 +47,14 @@ const maxImageEditNFieldBytes = 64
 // imageEditDropFirstMaxResponseBytes bounds the read of a 2xx edit answer the
 // workaround rewrites (relayImageEditDropFirst): the answer has to be read whole
 // before the first item can be dropped, and nothing about the upstream bounds it.
-// It must hold the largest answer the workaround can ask for: imageEditMaxBatch
-// images at sd-server's largest size, 4096 x 4096 (its capabilities document caps
-// the edge, see maxImageEditMaskPixels), as base64 PNG. sd-server's images are
-// 8-bit RGB, so one PNG that does not compress at all is about 48 MiB (the
-// 50,331,648 pixel bytes plus one filter byte per row and zlib framing) and its
-// base64 64 MiB; eight are 512 MiB. The cap adds 64 MiB for the JSON around them.
-// An answer past it is refused as an upstream error, never truncated.
+// 256 MiB holds the largest answer an ordinary edit produces with slack: eight
+// uncompressed 2048 x 2048 RGB PNGs as base64 are about 134 MiB. A larger answer
+// is refused as an upstream error, never truncated, rather than risking the
+// several copies of the body (the read, the parsed fields, the written body) the
+// rewrite holds at once, per in-flight request. It is a fixed constant, no setting.
 //
-// The cap is a bound, not an allocation: an ordinary answer (eight 1024 x 1024
-// PNGs are a few tens of MiB of base64) costs its own size, and the rewrite holds
-// a few copies of it at once (the read, the parsed fields, the written body), per
-// in-flight request.
-const imageEditDropFirstMaxResponseBytes = 576 << 20
+// The cap is a bound, not an allocation: an ordinary answer costs its own size.
+const imageEditDropFirstMaxResponseBytes = 256 << 20
 
 // imageEditDropFirst is what relayImageEdit hands proxyNative when the workaround
 // applies (nativeRelay.dropFirstImage): the n the client asked for (1 when it sent
@@ -90,20 +85,21 @@ func (f imageEditForm) requestedN() (int, bool) {
 
 // imageEditDropFirstN decides the workaround for one edit: enabled says whether
 // its target qualifies (imageEditDropFirstEnabled), and the form's n decides the
-// rest (requestedN). When it applies, sendN is the n the rebuilt form carries:
-// one more than the client asked for, at most imageEditMaxBatch.
-func imageEditDropFirstN(form imageEditForm, enabled bool) (sendN int, apply bool) {
+// rest (requestedN). When it applies, requested is the n the client asked for and
+// sendN the n the rebuilt form carries: one more than that, at most
+// imageEditMaxBatch.
+func imageEditDropFirstN(form imageEditForm, enabled bool) (requested, sendN int, apply bool) {
 	if !enabled {
-		return 0, false
+		return 0, 0, false
 	}
 	k, ok := form.requestedN()
 	if !ok {
-		return 0, false
+		return 0, 0, false
 	}
 	if k >= imageEditMaxBatch {
-		return imageEditMaxBatch, true
+		return k, imageEditMaxBatch, true
 	}
-	return k + 1, true
+	return k, k + 1, true
 }
 
 // imageEditDropFirstEnabled reports whether target qualifies for the workaround: a
@@ -132,6 +128,7 @@ func (s *Server) imageEditDropFirstEnabled(ctx context.Context, target routing.T
 // a data array; dropped says whether out differs from body. A body it does not
 // change is returned as it came.
 func dropFirstImageEditItem(body []byte) (out []byte, items int, dropped bool) {
+	// Duplicate top-level keys collapse to the last one, acceptable for sd-server's output.
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil || top == nil {
 		return body, -1, false
@@ -222,12 +219,18 @@ func (s *Server) relayImageEditDropFirst(w http.ResponseWriter, r *http.Request,
 	}
 
 	out, items, dropped := dropFirstImageEditItem(body)
-	delivered := items
-	if dropped {
-		delivered--
+	logAttrs := []any{
+		"path", r.URL.Path, "model", ex.req.Model, "server", ex.serverName, "route_id", ex.target.RouteID,
+		"requested_n", rel.dropFirstImage.requestedN, "sent_n", rel.dropFirstImage.sentN, "upstream_items", items, "dropped", dropped,
 	}
-	slog.Debug("image edit: sd-server drop-first workaround", "path", r.URL.Path, "model", ex.req.Model, "server", ex.serverName, "route_id", ex.target.RouteID,
-		"requested_n", rel.dropFirstImage.requestedN, "sent_n", rel.dropFirstImage.sentN, "upstream_items", items, "delivered", delivered, "dropped", dropped)
+	if items >= 0 { // otherwise the body is no images answer and went out unchanged
+		delivered := items
+		if dropped {
+			delivered--
+		}
+		logAttrs = append(logAttrs, "delivered", delivered)
+	}
+	slog.Debug("image edit: sd-server drop-first workaround", logAttrs...)
 
 	contentType := resp.Header.Get(contentTypeHeader)
 	if contentType == "" {
