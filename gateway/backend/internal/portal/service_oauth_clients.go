@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -215,33 +216,33 @@ func (s *Service) allowOAuthRate(bucket, ip string, limit int, now time.Time) bo
 	}
 	cutoff := now.Add(-oauthRegisterWindow)
 	if _, known := s.oauthRegs[key]; !known && len(s.oauthRegs) >= oauthRegisterIPCap {
-		if now.Sub(s.oauthRegSwept) >= time.Minute {
-			s.oauthRegSwept = now
-			for k, stamps := range s.oauthRegs {
-				if len(stamps) == 0 || !stamps[len(stamps)-1].After(cutoff) {
-					delete(s.oauthRegs, k)
-				}
-			}
-		}
-		for k := range s.oauthRegs {
-			if len(s.oauthRegs) < oauthRegisterIPCap {
-				break
-			}
-			delete(s.oauthRegs, k)
-		}
+		s.makeOAuthRateRoom(now, cutoff)
 	}
-	kept := s.oauthRegs[key][:0]
-	for _, at := range s.oauthRegs[key] {
-		if at.After(cutoff) {
-			kept = append(kept, at)
-		}
-	}
+	kept := slices.DeleteFunc(s.oauthRegs[key], func(at time.Time) bool { return !at.After(cutoff) })
 	if len(kept) >= limit {
 		s.oauthRegs[key] = kept
 		return false
 	}
 	s.oauthRegs[key] = append(kept, now)
 	return true
+}
+
+// makeOAuthRateRoom makes room for one key in the full rate table (the caller
+// holds oauthRegMu): the keys without an attempt after cutoff go first (swept
+// at most once a minute), then arbitrary ones until it is below the cap.
+func (s *Service) makeOAuthRateRoom(now, cutoff time.Time) {
+	if now.Sub(s.oauthRegSwept) >= time.Minute {
+		s.oauthRegSwept = now
+		maps.DeleteFunc(s.oauthRegs, func(_ string, stamps []time.Time) bool {
+			return len(stamps) == 0 || !stamps[len(stamps)-1].After(cutoff)
+		})
+	}
+	for k := range s.oauthRegs {
+		if len(s.oauthRegs) < oauthRegisterIPCap {
+			break
+		}
+		delete(s.oauthRegs, k)
+	}
 }
 
 // RegisterOAuthClient is dynamic client registration (RFC 7591): it creates a
@@ -257,31 +258,8 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequ
 	if !s.allowOAuthRate("register", ip, oauthRegisterPerHour, now) {
 		return OAuthClientDTO{}, ErrOAuthRateLimited
 	}
-	if len(req.RedirectURIs) == 0 || len(req.RedirectURIs) > oauthMaxRedirectURIs {
-		return OAuthClientDTO{}, ErrOAuthInvalidRedirectURI
-	}
-	for _, u := range req.RedirectURIs {
-		if !ValidRedirectURI(u) {
-			return OAuthClientDTO{}, ErrOAuthInvalidRedirectURI
-		}
-	}
-	if m := req.TokenEndpointAuthMethod; m != "" && m != "none" {
-		return OAuthClientDTO{}, ErrOAuthInvalidClientMetadata
-	}
-	for _, g := range req.GrantTypes {
-		if g != "authorization_code" && g != "refresh_token" {
-			return OAuthClientDTO{}, ErrOAuthInvalidClientMetadata
-		}
-	}
-	for _, rt := range req.ResponseTypes {
-		if rt != "code" {
-			return OAuthClientDTO{}, ErrOAuthInvalidClientMetadata
-		}
-	}
-	for _, sc := range strings.Fields(req.Scope) {
-		if sc != oauthScope {
-			return OAuthClientDTO{}, ErrOAuthInvalidClientMetadata
-		}
+	if err := checkOAuthRegisterRequest(req); err != nil {
+		return OAuthClientDTO{}, err
 	}
 	name := cleanOAuthClientName(req.ClientName)
 	if name == "" {
@@ -317,6 +295,30 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequ
 		TokenEndpointAuthMethod: "none",
 		Scope:                   oauthScope,
 	}, nil
+}
+
+// checkOAuthRegisterRequest checks a registration's metadata: 1 to
+// oauthMaxRedirectURIs valid redirect URIs (ErrOAuthInvalidRedirectURI), and
+// only the method none, the two grants, response type code and scope mcp
+// (ErrOAuthInvalidClientMetadata).
+func checkOAuthRegisterRequest(req OAuthRegisterRequest) error {
+	if len(req.RedirectURIs) == 0 || len(req.RedirectURIs) > oauthMaxRedirectURIs ||
+		slices.ContainsFunc(req.RedirectURIs, func(u string) bool { return !ValidRedirectURI(u) }) {
+		return ErrOAuthInvalidRedirectURI
+	}
+	if m := req.TokenEndpointAuthMethod; m != "" && m != "none" {
+		return ErrOAuthInvalidClientMetadata
+	}
+	if slices.ContainsFunc(req.GrantTypes, func(g string) bool { return g != "authorization_code" && g != "refresh_token" }) {
+		return ErrOAuthInvalidClientMetadata
+	}
+	if slices.ContainsFunc(req.ResponseTypes, func(rt string) bool { return rt != "code" }) {
+		return ErrOAuthInvalidClientMetadata
+	}
+	if slices.ContainsFunc(strings.Fields(req.Scope), func(sc string) bool { return sc != oauthScope }) {
+		return ErrOAuthInvalidClientMetadata
+	}
+	return nil
 }
 
 // allowOAuthRegistration counts one valid registration against the hourly
@@ -443,12 +445,7 @@ func (s *Service) fetchOAuthClientOnce(ctx context.Context, clientID, ip string)
 	}
 	if f, ok := s.oauthFlights[clientID]; ok {
 		s.oauthDocMu.Unlock()
-		select {
-		case <-f.done:
-			return f.client, f.err
-		case <-ctx.Done():
-			return routing.OAuthClient{}, ctx.Err()
-		}
+		return f.wait(ctx)
 	}
 	if !s.allowOAuthRate("fetch", ip, oauthFetchPerHour, now) {
 		s.oauthDocMu.Unlock()
@@ -477,31 +474,48 @@ func (s *Service) fetchOAuthClientOnce(ctx context.Context, clientID, ip string)
 		}
 	}
 	f.err = err
+	s.finishOAuthFlight(clientID, f, now)
+	return f.client, f.err
+}
 
+// wait waits for the flight's result, or the caller's cancellation.
+func (f *oauthFlight) wait(ctx context.Context) (routing.OAuthClient, error) {
+	select {
+	case <-f.done:
+		return f.client, f.err
+	case <-ctx.Done():
+		return routing.OAuthClient{}, ctx.Err()
+	}
+}
+
+// finishOAuthFlight ends a fetch: the flight leaves the table, a fetched
+// client enters the cache, and the waiters are released.
+func (s *Service) finishOAuthFlight(clientID string, f *oauthFlight, now time.Time) {
 	s.oauthDocMu.Lock()
 	delete(s.oauthFlights, clientID)
-	if err == nil {
-		if s.oauthDocs == nil {
-			s.oauthDocs = map[string]oauthDocEntry{}
-		}
-		if _, present := s.oauthDocs[clientID]; !present && len(s.oauthDocs) >= oauthDocCacheMax {
-			for k, e := range s.oauthDocs {
-				if now.Sub(e.at) >= oauthClientDocTTL {
-					delete(s.oauthDocs, k)
-				}
-			}
-			for k := range s.oauthDocs {
-				if len(s.oauthDocs) < oauthDocCacheMax {
-					break
-				}
-				delete(s.oauthDocs, k)
-			}
-		}
-		s.oauthDocs[clientID] = oauthDocEntry{client: f.client, at: now}
+	if f.err == nil {
+		s.cacheOAuthDoc(clientID, f.client, now)
 	}
 	s.oauthDocMu.Unlock()
 	close(f.done)
-	return f.client, f.err
+}
+
+// cacheOAuthDoc stores a fetched client (the caller holds oauthDocMu). A new
+// key in a full cache evicts the expired entries first, then arbitrary ones.
+func (s *Service) cacheOAuthDoc(clientID string, client routing.OAuthClient, now time.Time) {
+	if s.oauthDocs == nil {
+		s.oauthDocs = map[string]oauthDocEntry{}
+	}
+	if _, present := s.oauthDocs[clientID]; !present && len(s.oauthDocs) >= oauthDocCacheMax {
+		maps.DeleteFunc(s.oauthDocs, func(_ string, e oauthDocEntry) bool { return now.Sub(e.at) >= oauthClientDocTTL })
+		for k := range s.oauthDocs {
+			if len(s.oauthDocs) < oauthDocCacheMax {
+				break
+			}
+			delete(s.oauthDocs, k)
+		}
+	}
+	s.oauthDocs[clientID] = oauthDocEntry{client: client, at: now}
 }
 
 type oauthClientDocument struct {
@@ -518,36 +532,64 @@ func invalidOAuthClient(reason string, cause error) error {
 
 // fetchOAuthClientDocument reads and validates the metadata document at rawURL.
 func (s *Service) fetchOAuthClientDocument(ctx context.Context, rawURL string) (oauthClientDocument, error) {
+	u, ok := oauthClientDocumentURL(rawURL)
+	if !ok {
+		return oauthClientDocument{}, invalidOAuthClient("client_id is not a client metadata document URL", nil)
+	}
+	body, err := s.readOAuthClientDocument(ctx, rawURL)
+	if err != nil {
+		return oauthClientDocument{}, err
+	}
+	return parseOAuthClientDocument(body, rawURL, u.Hostname())
+}
+
+// oauthClientDocumentURL parses a client_id as a metadata document URL: https
+// with a host and a path beyond "/", no credentials, query, fragment or dot
+// segment, and not over oauthMaxRedirectURILen.
+func oauthClientDocumentURL(rawURL string) (*url.URL, bool) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" ||
 		strings.Contains(rawURL, "#") || strings.Contains(rawURL, "?") || hasDotSegment(u.Path) ||
 		u.Path == "" || u.Path == "/" || len(rawURL) > oauthMaxRedirectURILen {
-		return oauthClientDocument{}, invalidOAuthClient("client_id is not a client metadata document URL", nil)
+		return nil, false
 	}
+	return u, true
+}
+
+// readOAuthClientDocument fetches the document through safefetch and returns
+// the body of a 200 application/json answer.
+func (s *Service) readOAuthClientDocument(ctx context.Context, rawURL string) ([]byte, error) {
 	opts := safefetch.Options{Timeout: oauthClientDocTimeout, MaxBytes: oauthClientDocMaxBytes, DenyAddrs: s.oauthFlow.denyAddrs}
 	if s.oauthFetchOptions != nil {
 		opts = s.oauthFetchOptions(opts)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return oauthClientDocument{}, invalidOAuthClient("client_id is not a client metadata document URL", nil)
+		return nil, invalidOAuthClient("client_id is not a client metadata document URL", nil)
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := safefetch.NewClient(opts).Do(req)
 	if err != nil {
-		return oauthClientDocument{}, invalidOAuthClient("the client metadata document cannot be fetched", err)
+		return nil, invalidOAuthClient("the client metadata document cannot be fetched", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return oauthClientDocument{}, invalidOAuthClient(fmt.Sprintf("the client metadata document answered %d", resp.StatusCode), nil)
+		return nil, invalidOAuthClient(fmt.Sprintf("the client metadata document answered %d", resp.StatusCode), nil)
 	}
 	if mt, _, merr := mime.ParseMediaType(resp.Header.Get("Content-Type")); merr != nil || mt != "application/json" {
-		return oauthClientDocument{}, invalidOAuthClient("the client metadata document is not application/json", nil)
+		return nil, invalidOAuthClient("the client metadata document is not application/json", nil)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return oauthClientDocument{}, invalidOAuthClient("the client metadata document cannot be read", err)
+		return nil, invalidOAuthClient("the client metadata document cannot be read", err)
 	}
+	return body, nil
+}
+
+// parseOAuthClientDocument validates a document's body: JSON whose client_id
+// is its URL, a public client, and 1 to oauthMaxRedirectURIs valid redirect
+// URIs. A document without a usable name is named after host.
+func parseOAuthClientDocument(body []byte, rawURL, host string) (oauthClientDocument, error) {
 	var doc struct {
 		ClientID                string   `json:"client_id"`
 		ClientName              string   `json:"client_name"`
@@ -567,14 +609,12 @@ func (s *Service) fetchOAuthClientDocument(ctx context.Context, rawURL string) (
 	if len(doc.RedirectURIs) == 0 || len(doc.RedirectURIs) > oauthMaxRedirectURIs {
 		return oauthClientDocument{}, invalidOAuthClient("redirect_uris are missing or too many", nil)
 	}
-	for _, r := range doc.RedirectURIs {
-		if !ValidRedirectURI(r) {
-			return oauthClientDocument{}, invalidOAuthClient("a redirect_uri is not allowed", nil)
-		}
+	if slices.ContainsFunc(doc.RedirectURIs, func(r string) bool { return !ValidRedirectURI(r) }) {
+		return oauthClientDocument{}, invalidOAuthClient("a redirect_uri is not allowed", nil)
 	}
 	name := cleanOAuthClientName(doc.ClientName)
 	if name == "" {
-		name = u.Hostname()
+		name = host
 	}
 	return oauthClientDocument{name: name, redirectURIs: doc.RedirectURIs}, nil
 }

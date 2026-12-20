@@ -151,9 +151,7 @@ func withoutPendingApproval(raw json.RawMessage, status string) (out json.RawMes
 // follows the round's existing tool messages. Messages without pending ids
 // come back as they were.
 func answerPendingAsDenied(messages []json.RawMessage) ([]json.RawMessage, error) {
-	if !slices.ContainsFunc(messages, func(m json.RawMessage) bool {
-		return bytes.Contains(m, []byte(`"`+pendingApprovalKey+`"`))
-	}) {
+	if !slices.ContainsFunc(messages, hasPendingApprovalKey) {
 		return messages, nil
 	}
 	answered := answeredToolCalls(messages)
@@ -171,20 +169,47 @@ func answerPendingAsDenied(messages []json.RawMessage) ([]json.RawMessage, error
 		if len(pending) == 0 {
 			continue
 		}
-		for i+1 < len(messages) && messageRole(messages[i+1]) == "tool" {
-			i++
-			out = append(out, messages[i])
+		end := toolMessagesEnd(messages, i+1)
+		out = append(out, messages[i+1:end]...)
+		i = end - 1
+		denied, err := deniedToolMessages(pending, answered)
+		if err != nil {
+			return nil, err
 		}
-		for _, id := range pending {
-			if answered[id] {
-				continue
-			}
-			denied, err := deniedToolMessage(id)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, denied)
+		out = append(out, denied...)
+	}
+	return out, nil
+}
+
+// hasPendingApprovalKey reports whether a stored message mentions the
+// pending_approval key at all (a cheap pre-check before any decoding).
+func hasPendingApprovalKey(m json.RawMessage) bool {
+	return bytes.Contains(m, []byte(`"`+pendingApprovalKey+`"`))
+}
+
+// toolMessagesEnd is the index after the run of tool messages that starts at
+// from (from itself when messages[from] is not a tool message).
+func toolMessagesEnd(messages []json.RawMessage, from int) int {
+	end := from
+	for end < len(messages) && messageRole(messages[end]) == "tool" {
+		end++
+	}
+	return end
+}
+
+// deniedToolMessages is one denied_by_user tool message per pending id that
+// has no answer yet, in order.
+func deniedToolMessages(pending []string, answered map[string]bool) ([]json.RawMessage, error) {
+	var out []json.RawMessage
+	for _, id := range pending {
+		if answered[id] {
+			continue
 		}
+		denied, err := deniedToolMessage(id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, denied)
 	}
 	return out, nil
 }
@@ -342,35 +367,44 @@ func (s *Service) ToolRoundsHistory(ctx context.Context, chatID string, rounds [
 	var out []ChatAPIMessage
 	for _, r := range rounds {
 		r.ToolResults = s.vettedToolResults(ctx, chatID, r.ToolResults)
-		answered := map[string]bool{}
-		for _, res := range r.ToolResults {
-			answered[res.ToolCallID] = true
-		}
-		calls := replayToolCalls(r.ToolCalls, answered)
-		if len(calls) == 0 && strings.TrimSpace(r.Content) == "" {
-			continue
-		}
-		out = append(out, ChatAPIMessage{Role: "assistant", Content: json.RawMessage(mustJSONString(r.Content)), ToolCalls: calls})
-		names := map[string]string{}
-		for _, c := range calls {
-			names[c.ID] = c.Function.Name
-		}
-		var images []json.RawMessage
-		for _, res := range r.ToolResults {
-			name, ok := names[res.ToolCallID]
-			if !ok {
-				continue
-			}
-			out = append(out, ChatAPIMessage{Role: "tool", Content: ToolResultForModel(res, modelHasVision), ToolCallID: res.ToolCallID})
-			if modelHasVision {
-				images = append(images, ToolImageParts(name, res)...)
-			}
-		}
-		if len(images) > 0 {
-			out = append(out, ToolImagesMessage(images))
-		}
+		out = append(out, toolRoundMessages(r, modelHasVision)...)
 	}
 	return s.resolveChatBlobRefs(ctx, chatID, out)
+}
+
+// toolRoundMessages is one round of ToolRoundsHistory: the assistant message
+// with its answered calls, a tool message per result of a replayed call, and
+// the round's images in one user message for a model with image input. A
+// round left with no call and no text gives nothing.
+func toolRoundMessages(r ToolRound, modelHasVision bool) []ChatAPIMessage {
+	answered := map[string]bool{}
+	for _, res := range r.ToolResults {
+		answered[res.ToolCallID] = true
+	}
+	calls := replayToolCalls(r.ToolCalls, answered)
+	if len(calls) == 0 && strings.TrimSpace(r.Content) == "" {
+		return nil
+	}
+	out := []ChatAPIMessage{{Role: "assistant", Content: json.RawMessage(mustJSONString(r.Content)), ToolCalls: calls}}
+	names := map[string]string{}
+	for _, c := range calls {
+		names[c.ID] = c.Function.Name
+	}
+	var images []json.RawMessage
+	for _, res := range r.ToolResults {
+		name, ok := names[res.ToolCallID]
+		if !ok {
+			continue
+		}
+		out = append(out, ChatAPIMessage{Role: "tool", Content: ToolResultForModel(res, modelHasVision), ToolCallID: res.ToolCallID})
+		if modelHasVision {
+			images = append(images, ToolImageParts(name, res)...)
+		}
+	}
+	if len(images) > 0 {
+		out = append(out, ToolImagesMessage(images))
+	}
+	return out
 }
 
 // vettedToolResults returns results with every image the chat blob store would

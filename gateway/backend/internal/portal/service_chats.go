@@ -979,59 +979,93 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 // input (modelHasVision) the images of a round's results follow its tool
 // messages in one synthetic user message, otherwise each image is a text note.
 func buildAPIHistory(systemPrompt string, messages []json.RawMessage, modelHasVision bool) []ChatAPIMessage {
-	out := make([]ChatAPIMessage, 0, len(messages)+1)
-	if strings.TrimSpace(systemPrompt) != "" {
-		out = append(out, ChatAPIMessage{Role: "system", Content: json.RawMessage(mustJSONString(systemPrompt))})
+	b := apiHistoryBuilder{
+		out:      make([]ChatAPIMessage, 0, len(messages)+1),
+		answered: answeredToolCalls(messages),
+		replayed: map[string]string{},
+		vision:   modelHasVision,
 	}
-	answered := answeredToolCalls(messages)
-	replayed := map[string]string{} // call id -> aggregate tool name
-	var roundImages []json.RawMessage
-	flushImages := func() {
-		if len(roundImages) > 0 {
-			out = append(out, ToolImagesMessage(roundImages))
-			roundImages = nil
-		}
+	if strings.TrimSpace(systemPrompt) != "" {
+		b.out = append(b.out, ChatAPIMessage{Role: "system", Content: json.RawMessage(mustJSONString(systemPrompt))})
 	}
 	for _, m := range messages {
-		var pm struct {
-			Role       string           `json:"role"`
-			Content    json.RawMessage  `json:"content"`
-			ToolCalls  []StoredToolCall `json:"tool_calls"`
-			ToolCallID string           `json:"tool_call_id"`
-			Outcome    string           `json:"outcome"`
-		}
+		var pm storedHistoryMessage
 		if err := json.Unmarshal(m, &pm); err != nil || pm.Role == "" {
 			continue
 		}
-		if pm.Role != "tool" {
-			flushImages()
-		}
-		switch pm.Role {
-		case "tool":
-			name, ok := replayed[pm.ToolCallID]
-			if !ok {
-				continue // answers a call that was not replayed
-			}
-			res := StoredToolResult{ToolCallID: pm.ToolCallID, Content: pm.Content, Outcome: pm.Outcome}
-			out = append(out, ChatAPIMessage{Role: "tool", Content: ToolResultForModel(res, modelHasVision), ToolCallID: pm.ToolCallID})
-			if modelHasVision {
-				roundImages = append(roundImages, ToolImageParts(name, res)...)
-			}
-		case "assistant":
-			calls := replayToolCalls(pm.ToolCalls, answered)
-			for _, c := range calls {
-				replayed[c.ID] = c.Function.Name
-			}
-			if len(pm.ToolCalls) > 0 && len(calls) == 0 && emptyContent(pm.Content) {
-				continue // its calls were never answered and it said nothing else
-			}
-			out = append(out, ChatAPIMessage{Role: pm.Role, Content: pm.Content, ToolCalls: calls})
-		default:
-			out = append(out, ChatAPIMessage{Role: pm.Role, Content: pm.Content})
-		}
+		b.add(pm)
 	}
-	flushImages()
-	return out
+	b.flushImages()
+	return b.out
+}
+
+// storedHistoryMessage is the part of a stored message the API history reads.
+type storedHistoryMessage struct {
+	Role       string           `json:"role"`
+	Content    json.RawMessage  `json:"content"`
+	ToolCalls  []StoredToolCall `json:"tool_calls"`
+	ToolCallID string           `json:"tool_call_id"`
+	Outcome    string           `json:"outcome"`
+}
+
+// apiHistoryBuilder accumulates buildAPIHistory's messages: replayed maps a
+// replayed call's id to its aggregate tool name, roundImages holds the images
+// of the current round's results until a non-tool message (or the end).
+type apiHistoryBuilder struct {
+	out         []ChatAPIMessage
+	answered    map[string]bool
+	replayed    map[string]string
+	roundImages []json.RawMessage
+	vision      bool
+}
+
+func (b *apiHistoryBuilder) add(pm storedHistoryMessage) {
+	switch pm.Role {
+	case "tool":
+		b.addToolResult(pm)
+	case "assistant":
+		b.flushImages()
+		b.addAssistant(pm)
+	default:
+		b.flushImages()
+		b.out = append(b.out, ChatAPIMessage{Role: pm.Role, Content: pm.Content})
+	}
+}
+
+// addToolResult replays a tool message, unless it answers a call that was
+// not replayed.
+func (b *apiHistoryBuilder) addToolResult(pm storedHistoryMessage) {
+	name, ok := b.replayed[pm.ToolCallID]
+	if !ok {
+		return
+	}
+	res := StoredToolResult{ToolCallID: pm.ToolCallID, Content: pm.Content, Outcome: pm.Outcome}
+	b.out = append(b.out, ChatAPIMessage{Role: "tool", Content: ToolResultForModel(res, b.vision), ToolCallID: pm.ToolCallID})
+	if b.vision {
+		b.roundImages = append(b.roundImages, ToolImageParts(name, res)...)
+	}
+}
+
+// addAssistant replays an assistant message with its answered calls; one
+// whose calls were never answered and that said nothing else is dropped.
+func (b *apiHistoryBuilder) addAssistant(pm storedHistoryMessage) {
+	calls := replayToolCalls(pm.ToolCalls, b.answered)
+	for _, c := range calls {
+		b.replayed[c.ID] = c.Function.Name
+	}
+	if len(pm.ToolCalls) > 0 && len(calls) == 0 && emptyContent(pm.Content) {
+		return
+	}
+	b.out = append(b.out, ChatAPIMessage{Role: pm.Role, Content: pm.Content, ToolCalls: calls})
+}
+
+// flushImages closes a round: its images follow its tool messages in one
+// synthetic user message.
+func (b *apiHistoryBuilder) flushImages() {
+	if len(b.roundImages) > 0 {
+		b.out = append(b.out, ToolImagesMessage(b.roundImages))
+		b.roundImages = nil
+	}
 }
 
 // emptyContent reports whether a stored message content is absent, null or "".
@@ -1345,24 +1379,46 @@ func (s *Service) writeAssistant(ctx context.Context, owner auth.Token, chatID s
 	}
 	doc := parseChatDoc(content)
 
-	id := "msg_" + compactRandomHex(8)
 	// The turn being written is the trailing block: the last assistant message
 	// and, when tool rounds precede it, every round back to the user's message.
 	// All of it is replaced; the block's first id is kept so a checkpoint and the
 	// commit agree.
-	start := trailingTurnStart(doc.Messages)
-	if start < len(doc.Messages) {
-		var first struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(doc.Messages[start], &first) == nil && first.ID != "" {
-			id = first.ID
-		}
-		doc.Messages = doc.Messages[:start] // drop, we re-append below
-	}
+	var id string
+	doc.Messages, id = dropTrailingTurn(doc.Messages)
 	newTurnFrom := len(doc.Messages)
-	// A turn that ends waiting for approval has no final message of its own: the
-	// last round's assistant message, which carries the pending ids, is the last.
+	doc.Messages, err = s.appendTurnMessages(ctx, chatID, id, status, turn, doc.Messages)
+	if err != nil {
+		return nil, err
+	}
+
+	// Only the turn just built is unvetted; the messages before it were stored --
+	// and their references verified -- by an earlier commit, so a checkpoint, which
+	// runs every few seconds, does no ownership lookups for them.
+	return s.commitTurnWithRetention(ctx, chatID, row, doc, turn, status, newTurnFrom)
+}
+
+// dropTrailingTurn cuts the trailing assistant turn off messages and returns
+// the id the rewritten turn keeps: the block's first id, or a fresh one.
+func dropTrailingTurn(messages []json.RawMessage) ([]json.RawMessage, string) {
+	id := "msg_" + compactRandomHex(8)
+	start := trailingTurnStart(messages)
+	if start == len(messages) {
+		return messages, id
+	}
+	var first struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(messages[start], &first) == nil && first.ID != "" {
+		id = first.ID
+	}
+	return messages[:start], id
+}
+
+// appendTurnMessages appends the turn's rounds and its final message to
+// messages. A turn that ends waiting for approval has no final message of its
+// own: the last round's assistant message, which carries the pending ids, is
+// the last.
+func (s *Service) appendTurnMessages(ctx context.Context, chatID, id, status string, turn AssistantTurn, messages []json.RawMessage) ([]json.RawMessage, error) {
 	skipFinal := status == "awaiting_approval" && len(turn.Rounds) > 0 &&
 		turn.Content == "" && len(turn.ContentParts) == 0 && turn.Reasoning == ""
 	for k, round := range turn.Rounds {
@@ -1374,24 +1430,20 @@ func (s *Service) writeAssistant(ctx context.Context, owner auth.Token, chatID s
 		if err != nil {
 			return nil, err
 		}
-		doc.Messages = append(doc.Messages, msgs...)
+		messages = append(messages, msgs...)
 	}
-	if !skipFinal {
-		finalID := id
-		if len(turn.Rounds) > 0 {
-			finalID = id + "_final"
-		}
-		raw, err := buildAssistantMessage(finalID, status, turn)
-		if err != nil {
-			return nil, err
-		}
-		doc.Messages = append(doc.Messages, raw)
+	if skipFinal {
+		return messages, nil
 	}
-
-	// Only the turn just built is unvetted; the messages before it were stored --
-	// and their references verified -- by an earlier commit, so a checkpoint, which
-	// runs every few seconds, does no ownership lookups for them.
-	return s.commitTurnWithRetention(ctx, chatID, row, doc, turn, status, newTurnFrom)
+	finalID := id
+	if len(turn.Rounds) > 0 {
+		finalID = id + "_final"
+	}
+	raw, err := buildAssistantMessage(finalID, status, turn)
+	if err != nil {
+		return nil, err
+	}
+	return append(messages, raw), nil
 }
 
 // roundMessageID is the id of round k's assistant message: the block's id for
