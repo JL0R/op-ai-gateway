@@ -26,6 +26,9 @@ export function McpSecretField({
   state: SecretState;
   onChange: (next: SecretState) => void;
 }>) {
+  let helperText: string | undefined;
+  if (state.cleared) helperText = t.mcpSecretWillClear;
+  else if (stored) helperText = t.mcpSecretKeepHint;
   return (
     <Box sx={{ display: 'grid', gap: 0.5 }} data-testid={`${id}-secret`}>
       <Field
@@ -36,7 +39,7 @@ export function McpSecretField({
         value={state.value}
         onChange={(e) => onChange({ value: e.target.value, cleared: false })}
         disabled={state.cleared}
-        helperText={state.cleared ? t.mcpSecretWillClear : stored ? t.mcpSecretKeepHint : undefined}
+        helperText={helperText}
       />
       {stored && (
         <Box>
