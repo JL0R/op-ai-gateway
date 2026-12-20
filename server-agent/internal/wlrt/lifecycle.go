@@ -99,6 +99,9 @@ type ctr struct {
 	lastUsed time.Time
 	waiters  []*waiter
 
+	// goneWaiters are closed when c leaves the table (StopInstance).
+	goneWaiters []chan struct{}
+
 	startupT, healthT, stableT, backoffT, sweepT *tref
 }
 
@@ -767,6 +770,10 @@ func (r *Runtime) forget(c *ctr) {
 	r.stopFollow(c, nil)
 	r.logs.forget(c.id)
 	delete(r.ctrs, c.id)
+	for _, g := range c.goneWaiters {
+		close(g)
+	}
+	c.goneWaiters = nil
 	r.maybeRemoveImage(c.spec.Image)
 }
 

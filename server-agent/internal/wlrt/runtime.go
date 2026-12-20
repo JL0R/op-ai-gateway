@@ -504,6 +504,7 @@ func (r *Runtime) apply(doc Document) {
 			continue // ids shaped like an instance name are reserved
 		}
 		seen[s.ID] = true
+		s.normalizeAgent()
 		c := r.ctrs[s.ID]
 		if c == nil {
 			c = &ctr{id: s.ID, state: StateStopped, since: now}

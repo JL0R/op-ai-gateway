@@ -25,6 +25,7 @@ type ensurer interface {
 	EnsureInstance(ctx context.Context, id, key string, env map[string]string) (string, func(), error)
 	Route(id string) RouteInfo
 	OpenStdio(ctx context.Context, target string) (*stdioRelay, error)
+	StopInstance(ctx context.Context, id, key string) error
 }
 
 // Request headers the router handles itself: the JWT the gateway sends for an
@@ -43,7 +44,12 @@ const (
 // header budget (routerMaxHeaderBytes) with room for the other headers.
 const maxInstanceEnvBytes = 128 << 10
 
-const codeInstanceEnvRequired = "instance_env_required"
+const (
+	codeInstanceEnvRequired = "instance_env_required"
+	codeMethodNotAllowed    = "router.method_not_allowed"
+	// ReasonInstanceNotFound: the instance of a DELETE is not there.
+	ReasonInstanceNotFound = "instance_not_found"
+)
 
 // ReasonUpstreamUnreachable: the container accepted no connection although the
 // runtime reported it ready.
@@ -157,6 +163,10 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if !ok {
 		return
 	}
+	if rq.agent && rq.instance && rq.bare {
+		rt.serveInstanceOp(w, req, rq)
+		return
+	}
 	if rq.stdio {
 		// A stdio container serves no HTTP: only the relay request.
 		if code := stdioRefusal(req, rq.path); code != "" {
@@ -197,6 +207,25 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	rt.proxy(w, req, rq, addr)
 }
 
+// serveInstanceOp answers a request to the bare instance path
+// /c/<id>/u/<key> of an agent definition: DELETE stops and removes the
+// instance and answers 204 once it is gone; any other method is refused.
+func (rt *router) serveInstanceOp(w http.ResponseWriter, req *http.Request, rq routed) {
+	if req.Method != http.MethodDelete {
+		w.Header().Set("Allow", http.MethodDelete)
+		writeCode(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, "")
+		return
+	}
+	switch err := rt.rt.StopInstance(req.Context(), rq.id, rq.key); {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, ErrNotFound):
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
+	default:
+		rt.ensureError(w, req, err)
+	}
+}
+
 // routed is what a request addresses: the container id, the runtime target
 // (the id, or the instance id for /u/<key>), the remaining path (escaped
 // and unescaped), and for an instance its key and the environment header.
@@ -204,6 +233,8 @@ type routed struct {
 	id, target string
 	rest, path string
 	mcp, stdio bool
+	agent      bool // an agent definition: stdio and always per-instance
+	bare       bool // the instance path itself, "/u/<key>" with no tail
 	instance   bool
 	key        string
 	env        map[string]string
@@ -228,8 +259,9 @@ func (rt *router) resolve(w http.ResponseWriter, req *http.Request) (routed, boo
 	rq := routed{id: id, target: id, rest: rest, path: path}
 	info := rt.rt.Route(id)
 	rq.mcp = info.WorkloadType == WorkloadTypeMCP
-	rq.stdio = rq.mcp && info.Transport == TransportStdio
-	if key, instRest, isInst := splitInstance(rest); isInst && rq.mcp && info.PerUser {
+	rq.agent = info.WorkloadType == WorkloadTypeAgent
+	rq.stdio = rq.agent || rq.mcp && info.Transport == TransportStdio
+	if key, instRest, isInst := splitInstance(rest); isInst && (rq.agent || rq.mcp && info.PerUser) {
 		if !ValidInstanceKey(key) {
 			writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
 			return routed{}, false
@@ -243,6 +275,7 @@ func (rt *router) resolve(w http.ResponseWriter, req *http.Request) (routed, boo
 			return routed{}, false
 		}
 		rq.instance, rq.key, rq.env, rq.badEnv = true, key, env, !envOK
+		rq.bare = !strings.Contains(strings.TrimPrefix(rest, "/u/"), "/")
 		rq.rest, rq.target = instRest, InstanceID(id, key)
 	}
 	return rq, true

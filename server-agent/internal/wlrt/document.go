@@ -36,6 +36,7 @@ func parseDocument(raw []byte) (Document, error) {
 	}
 	for i := range doc.Containers {
 		c := &doc.Containers[i]
+		c.normalizeAgent()
 		if c.Args == nil {
 			c.Args = []string{}
 		}

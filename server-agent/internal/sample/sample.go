@@ -237,7 +237,8 @@ type WorkloadContainerStatus struct {
 	DockerID    string    `json:"docker_id,omitempty"`
 	MemoryBytes uint64    `json:"memory_bytes,omitempty"`
 	CPUNanos    uint64    `json:"cpu_nanos,omitempty"`
-	// Instances are the per-user instances of a per_user MCP container, in
+	// Instances are the per-user instances of a per_user MCP container or an
+	// agent definition, in
 	// key order. Absent for every other container.
 	Instances []WorkloadInstanceStatus `json:"instances,omitempty"`
 }
@@ -248,6 +249,10 @@ type WorkloadInstanceStatus struct {
 	Key      string    `json:"key"`
 	State    string    `json:"state"`
 	LastUsed time.Time `json:"last_used"`
+	// CPUNanos and MemoryBytes are cumulative readings of the instance's
+	// Docker container (the same stats source as a container's), 0 = none.
+	CPUNanos    uint64 `json:"cpu_nanos,omitempty"`
+	MemoryBytes uint64 `json:"memory_bytes,omitempty"`
 }
 
 // WorkloadKindCaps is one kind's state: Allowed is the local opt-in, Available

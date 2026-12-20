@@ -79,6 +79,10 @@ const sinceWorkloadDocker = "0.36.0"
 // single MINOR bump.
 const sinceWorkloadMCP = "0.37.0"
 
+// sinceWorkloadAgent is the release that shipped the agent workload type, the
+// router's instance stop and the per-instance CPU and memory readings.
+const sinceWorkloadAgent = "0.38.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -695,6 +699,15 @@ var Features = []Feature{
 	//
 	// Since is 0.37.0 (the MCP containers bump).
 	{Name: FeatureWorkloadMCP, Since: sinceWorkloadMCP},
+	// workload_agent: the workload router accepts workload_type "agent"
+	// definitions (stdio, always per-instance at /c/<id>/u/<key>/stdio),
+	// stops and removes one instance on DELETE /c/<id>/u/<key> (answered once
+	// it is gone, 404 for an unknown instance), and the sample's instance
+	// entries carry cumulative cpu_nanos and memory_bytes. Declared
+	// unconditionally, like workload_mcp.
+	//
+	// Since is 0.38.0 (the agent workloads bump).
+	{Name: FeatureWorkloadAgent, Since: sinceWorkloadAgent},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -814,6 +827,10 @@ const FeatureWorkloadDocker = "workload_docker"
 
 // FeatureWorkloadMCP names the workload_mcp feature (see its registry entry).
 const FeatureWorkloadMCP = "workload_mcp"
+
+// FeatureWorkloadAgent names the workload_agent feature (see its registry
+// entry).
+const FeatureWorkloadAgent = "workload_agent"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"op-ai-server-agent/internal/wlrt/docker"
 	"os"
 	"path/filepath"
 	"strings"
@@ -548,4 +549,84 @@ func TestInstanceBeingStoppedAnswersInstanceStopping(t *testing.T) {
 		wantStoppingNow(t, ch, gate)
 		close(gate)
 	})
+}
+
+// agentSpec is an agent definition as the gateway sends it: only the
+// workload type says it is a stdio, per-instance container.
+func agentSpec(id string, maxInstances int) ContainerSpec {
+	s := wspec(id, modeOnDemand)
+	s.Port, s.HealthPath = nil, ""
+	s.WorkloadType, s.MaxInstances = WorkloadTypeAgent, maxInstances
+	return s
+}
+
+func TestAgentWorkloadTypeBuildsStdioInstance(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(agentSpec("ag", 3)))
+	if info := h.r.Route("ag"); info.WorkloadType != WorkloadTypeAgent || info.Transport != TransportStdio || !info.PerUser {
+		t.Fatalf("route %+v", info)
+	}
+	// The create config of an instance is the stdio one: open stdin, log
+	// driver none, no port.
+	var inst ContainerSpec
+	h.r.call(func() { inst = instanceSpec(h.r.ctrs["ag"].spec, ikey(1), nil) })
+	cfg := BuildCreateConfig(inst, "op-wl-ag", 0)
+	if !cfg.OpenStdin || cfg.HostConfig.LogConfig == nil || cfg.HostConfig.LogConfig.Type != "none" || len(cfg.ExposedPorts) != 0 {
+		t.Fatalf("config %+v", cfg)
+	}
+	// A request needs no port: the instance starts from the key alone.
+	h.mustInstance("ag", ikey(1), map[string]string{"OP_SESSION_ID": "s1"}).release()
+	h.waitFor("instance running", func() bool { return fd.byName("op-wl-ag-u-"+ikey(1)) != nil })
+	if _, err := parseDocument([]byte(`{"containers":[{"id":"ag","workload_type":"agent"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := parseDocument([]byte(`{"containers":[{"id":"ag","workload_type":"agent"}]}`))
+	if c := doc.Containers[0]; c.Transport != TransportStdio || !c.PerUser {
+		t.Fatalf("parsed spec %+v", c)
+	}
+}
+
+func TestInstanceStatusCarriesCPU(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(agentSpec("ag", 0)))
+	h.mustInstance("ag", ikey(1), map[string]string{}).release()
+	fd.setStats(docker.Stats{CPUTotalNanos: 7_000, MemoryBytes: 3 << 20})
+	h.adv(statsInterval)
+	h.waitFor("instance reading", func() bool {
+		st, _ := h.status("ag")
+		return len(st.Instances) == 1 && st.Instances[0].CPUNanos == 7_000 && st.Instances[0].MemoryBytes == 3<<20
+	})
+	b, _ := json.Marshal(h.r.Status()[0].Instances[0])
+	if !strings.Contains(string(b), `"cpu_nanos":7000`) || !strings.Contains(string(b), `"memory_bytes":3145728`) {
+		t.Fatalf("json %s", b)
+	}
+}
+
+func TestStopInstanceRemovesAndClosesRelay(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(agentSpec("ag", 0)))
+	host := stdioRouter(t, h)
+	key := ikey(1)
+	env := map[string]string{HeaderInstanceEnv: encodeEnv(t, map[string]string{"OP_SESSION_ID": "s1"})}
+	c := mustRelay(t, host, "/c/ag/u/"+key+"/stdio", env)
+	c.roundTrip(t, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+	if err := h.r.StopInstance(context.Background(), "ag", key); err != nil {
+		t.Fatal(err)
+	}
+	c.ended(t)
+	if h.has(InstanceID("ag", key)) {
+		t.Fatal("instance still held after StopInstance returned")
+	}
+	if got := fd.callsWith("stop "); len(got) == 0 {
+		t.Fatalf("no stop recorded: %v", fd.allCalls())
+	}
+	if got := fd.callsWith("remove "); len(got) == 0 {
+		t.Fatalf("no remove recorded: %v", fd.allCalls())
+	}
+	if err := h.r.StopInstance(context.Background(), "ag", key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second stop: %v", err)
+	}
 }
