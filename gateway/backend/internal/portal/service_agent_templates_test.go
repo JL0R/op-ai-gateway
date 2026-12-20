@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"strings"
 	"testing"
 )
@@ -436,4 +437,72 @@ func TestAgentContainerNotLinkableToResourceGroup(t *testing.T) {
 	if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.wlCM, g.ID, req); !errors.Is(err, ErrContainerAgentNotLinkable) {
 		t.Fatalf("switch of a linked definition = %v, want ErrContainerAgentNotLinkable", err)
 	}
+}
+
+// The gateway owns the OP_ env namespace of an agent definition: the generic
+// container routes refuse it for env and secrets like the template path does.
+func TestAgentContainerReservedEnvOnGenericPath(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	opEnv := func(r *WorkloadContainerRequest) { r.Port, r.Env = nil, map[string]string{"OP_RUN_TOKEN": "x"} }
+	x.containerSeqN++
+	req := validContainerRequest(x.wl.ID)
+	req.Slug, req.WorkloadType = "agt-reserved", routing.WorkloadTypeAgent
+	opEnv(&req)
+	if _, err := x.s.CreateWorkloadContainer(x.ctx, x.wlCM, req); !errors.Is(err, ErrContainerEnvInvalid) {
+		t.Fatalf("create with OP_ env = %v, want ErrContainerEnvInvalid", err)
+	}
+	c := x.container(t, routing.WorkloadTypeAgent, func(r *WorkloadContainerRequest) { r.Port = nil })
+	upd := validContainerRequest(x.wl.ID)
+	upd.WorkloadType = routing.WorkloadTypeAgent
+	opEnv(&upd)
+	if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.wlCM, c.ID, upd); !errors.Is(err, ErrContainerEnvInvalid) {
+		t.Fatalf("update with OP_ env = %v, want ErrContainerEnvInvalid", err)
+	}
+	if _, err := x.s.SetWorkloadContainerSecrets(x.ctx, x.wlCM, c.ID, map[string]string{"OP_SECRET": "v"}, nil); !errors.Is(err, ErrContainerEnvInvalid) {
+		t.Fatalf("OP_ secret = %v, want ErrContainerEnvInvalid", err)
+	}
+	if _, err := x.s.SetWorkloadContainerSecrets(x.ctx, x.wlCM, c.ID, map[string]string{"TOKEN": "v"}, nil); err != nil {
+		t.Fatalf("plain secret = %v", err)
+	}
+}
+
+// A personal template stays usable only while its creator holds the
+// own-agents right and the server still allows personal agents.
+func TestPersonalTemplateUsableOnlyWhileRightAndOptInHold(t *testing.T) {
+	setup := func(t *testing.T) (*agentTemplateFixture, AgentTemplateDTO) {
+		x := newAgentTemplateFixture(t)
+		if _, err := x.s.SetServerUserAgentsAllowed(x.ctx, x.wlCM, x.wl.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		in := x.input("mine")
+		in.Personal = true
+		dto := x.create(t, x.own, in)
+		if got := usableSlugs(t, x, x.own); len(got) != 1 {
+			t.Fatalf("usable before withdrawal = %v", got)
+		}
+		return x, dto
+	}
+	refused := func(t *testing.T, x *agentTemplateFixture, id string) {
+		t.Helper()
+		if got := usableSlugs(t, x, x.own); len(got) != 0 {
+			t.Fatalf("usable after withdrawal = %v", got)
+		}
+		if _, err := x.s.AgentTemplateUsable(x.ctx, x.own, id); !errors.Is(err, ErrAgentNotFound) {
+			t.Fatalf("AgentTemplateUsable = %v, want ErrAgentNotFound", err)
+		}
+	}
+	t.Run("opt-in withdrawn", func(t *testing.T) {
+		x, dto := setup(t)
+		if _, err := x.s.SetServerUserAgentsAllowed(x.ctx, x.wlCM, x.wl.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, x, dto.ID)
+	})
+	t.Run("right withdrawn", func(t *testing.T) {
+		x, dto := setup(t)
+		if err := x.e.dir.SetUserGroupManagerPermissions(x.ctx, x.f.ag.ID, store.UserGroupManagerPerm{UserID: "usr_own"}); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, x, dto.ID)
+	})
 }

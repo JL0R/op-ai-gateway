@@ -549,7 +549,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if err := checkMcpReservedEnv(req.WorkloadType, req.Env); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	if req.WorkloadType == routing.WorkloadTypeMcp {
+	if req.WorkloadType == routing.WorkloadTypeMcp || req.WorkloadType == routing.WorkloadTypeAgent {
 		names, err := s.containerSecretNames(ctx, id)
 		if err != nil {
 			return WorkloadContainerDTO{}, err
@@ -597,7 +597,7 @@ func (s *Service) sealRegistryAuth(cur string, req *string) (string, error) {
 	return capture.SealSecret(s.cipher, s.settingsVolatile, *req)
 }
 
-// mcpReservedEnvPrefix is the env namespace of an mcp container that the gateway
+// mcpReservedEnvPrefix is the env namespace of an mcp or agent container that the gateway
 // owns: OP_GATEWAY_* for a jwt server and OP_USER_* for a per_user one are
 // injected, and the agent lets a secret win over env, so a definition may not
 // declare any OP_ name (ErrContainerEnvInvalid) in either place.
@@ -606,9 +606,10 @@ const mcpReservedEnvPrefix = "OP_"
 // reservedMcpEnvName reports a name of the gateway's injected namespace.
 func reservedMcpEnvName(name string) bool { return strings.HasPrefix(name, mcpReservedEnvPrefix) }
 
-// checkMcpReservedEnv refuses OP_ env names on an mcp definition.
+// checkMcpReservedEnv refuses OP_ env names on an mcp or agent definition (the
+// gateway injects the OP_ namespace into both).
 func checkMcpReservedEnv(workloadType string, env map[string]string) error {
-	if workloadType != routing.WorkloadTypeMcp {
+	if workloadType != routing.WorkloadTypeMcp && workloadType != routing.WorkloadTypeAgent {
 		return nil
 	}
 	for name := range env {

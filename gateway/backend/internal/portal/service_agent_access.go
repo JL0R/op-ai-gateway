@@ -20,6 +20,7 @@ type agentUsableScope struct {
 	principal   auth.Token
 	provisioned map[string]bool // template ids reachable through a provisioned resource group
 	managed     map[string]bool // server id -> principal manages it on the workload side
+	ownRight    *bool           // the principal's own-agents right, read once
 }
 
 func (s *Service) newAgentUsableScope(ctx context.Context, principal auth.Token) (*agentUsableScope, error) {
@@ -52,7 +53,10 @@ func (s *Service) newAgentUsableScope(ctx context.Context, principal auth.Token)
 // server check.
 func (u *agentUsableScope) allows(ctx context.Context, t routing.AgentTemplate, serverID string) (bool, error) {
 	if t.OwnerUserID != nil {
-		return u.principal.UserID != "" && *t.OwnerUserID == u.principal.UserID, nil
+		if u.principal.UserID == "" || *t.OwnerUserID != u.principal.UserID {
+			return false, nil
+		}
+		return u.personalStillAllowed(ctx, serverID)
 	}
 	if u.provisioned[t.ID] {
 		return true, nil
@@ -72,6 +76,30 @@ func (u *agentUsableScope) allows(ctx context.Context, t routing.AgentTemplate, 
 		u.managed[serverID] = managed
 	}
 	return managed, nil
+}
+
+// personalStillAllowed holds while the creator still has the own-agents right
+// and the server still allows personal agents: withdrawing either ends the use
+// of the personal templates (they stay, and can be deleted).
+func (u *agentUsableScope) personalStillAllowed(ctx context.Context, serverID string) (bool, error) {
+	if u.ownRight == nil {
+		right, err := u.s.CanCreateOwnAgents(ctx, u.principal.UserID)
+		if err != nil {
+			return false, err
+		}
+		u.ownRight = &right
+	}
+	if !*u.ownRight {
+		return false, nil
+	}
+	server, err := u.s.routes.AIServerByID(ctx, serverID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return server.UserAgentsAllowed && server.HasRole(routing.ServerRoleWorkload), nil
 }
 
 // narrowAgentTemplates is the single place where what a principal may use is
