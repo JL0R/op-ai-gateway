@@ -128,6 +128,12 @@ type workloadContainerWire struct {
 	Instances json.RawMessage `json:"instances"`
 }
 
+// workloadInstanceKeyPattern is the shape of a router instance key: 24
+// lowercase hex digits (mcpgw.InstanceKey, instanceKeyLen; duplicated here
+// because portal does not import mcpgw). Anything else would become its own
+// energy series, so a faulty agent cannot grow the energy table with made-up keys.
+var workloadInstanceKeyPattern = regexp.MustCompile(`^[0-9a-f]{24}$`)
+
 // maxWorkloadInstanceEntries bounds the instances read per container.
 const maxWorkloadInstanceEntries = 512
 
@@ -143,14 +149,12 @@ func parseWorkloadInstances(raw json.RawMessage) []WorkloadInstanceStatus {
 	seen := map[string]bool{}
 	for _, entry := range entries {
 		var w workloadInstanceWire
-		if len(out) >= maxWorkloadInstanceEntries || json.Unmarshal(entry, &w) != nil || w.Key == "" ||
-			len(w.Key) > maxWorkloadContainerIDLen || !slices.Contains(workloadAgentStates, w.State) || seen[w.Key] {
+		if len(out) >= maxWorkloadInstanceEntries || json.Unmarshal(entry, &w) != nil || !workloadInstanceKeyPattern.MatchString(w.Key) ||
+			!slices.Contains(workloadAgentStates, w.State) || seen[w.Key] {
 			continue
 		}
-		if !slices.ContainsFunc([]rune(w.Key), func(r rune) bool { return !unicode.IsPrint(r) }) {
-			seen[w.Key] = true
-			out = append(out, WorkloadInstanceStatus(w))
-		}
+		seen[w.Key] = true
+		out = append(out, WorkloadInstanceStatus(w))
 	}
 	return out
 }
