@@ -270,7 +270,6 @@ export function McpServerEditor({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isImages, api]);
 
   // The saved images server may carry model warnings; they never block the save.
