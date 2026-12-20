@@ -67,7 +67,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request, sdk http.Han
 	p, ok := PrincipalFrom(ctx)
 	if !ok {
 		g.logger().ErrorContext(ctx, "mcp: request reached the handler without a principal")
-		writeError(w, http.StatusInternalServerError, "mcp.internal_error", "internal error")
+		writeInternalError(w)
 		return
 	}
 	endpoint, slug, ok := parseMCPPath(r.URL.Path)
@@ -78,7 +78,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request, sdk http.Han
 	enabled, err := g.o.Directory.McpModuleEnabled(ctx)
 	if err != nil {
 		g.logger().ErrorContext(ctx, "mcp: reading the module switch failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "mcp.internal_error", "internal error")
+		writeInternalError(w)
 		return
 	}
 	if !enabled {
@@ -88,7 +88,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request, sdk http.Han
 	servers, err := g.effectiveServers(ctx, p)
 	if err != nil {
 		g.logger().ErrorContext(ctx, "mcp: resolving the effective server set failed", "error", err, "principal", p)
-		writeError(w, http.StatusInternalServerError, "mcp.internal_error", "internal error")
+		writeInternalError(w)
 		return
 	}
 	if endpoint == EndpointServer {
@@ -128,52 +128,62 @@ func peekListWait(r *http.Request, endpoint, slug string) listWait {
 	if err != nil || len(head) > maxPeekBytes {
 		return listWait{}
 	}
-	type message struct {
-		Method string `json:"method"`
-		Params struct {
-			Name string `json:"name"`
-			URI  string `json:"uri"`
-			Ref  struct {
-				Name string `json:"name"`
-				URI  string `json:"uri"`
-			} `json:"ref"`
-		} `json:"params"`
-	}
-	var msgs []message
-	trimmed := bytes.TrimSpace(head)
-	if len(trimmed) > 0 && trimmed[0] == '[' {
-		_ = json.Unmarshal(trimmed, &msgs)
-	} else {
-		var m message
-		if json.Unmarshal(trimmed, &m) == nil {
-			msgs = []message{m}
-		}
-	}
 	var w listWait
-	for _, m := range msgs {
-		switch m.Method {
-		case "tools/list":
-			w.all = true
-		case "prompts/list", "resources/list", "resources/templates/list":
-			w.all, w.features = true, true
-		case "prompts/get":
-			w.slug, w.features = peekSlug(endpoint, slug, m.Params.Name, ""), true
-		case "resources/read":
-			w.slug, w.features = peekSlug(endpoint, slug, "", m.Params.URI), true
-		case "completion/complete":
-			w.slug, w.features = peekSlug(endpoint, slug, m.Params.Ref.Name, m.Params.Ref.URI), true
-		case "tools/call":
-			switch {
-			case endpoint == EndpointServer:
-				w.slug = slug
-			default:
-				if s, _, ok := SplitName(m.Params.Name); ok {
-					w.slug = s
-				}
-			}
-		}
+	for _, m := range peekMessages(head) {
+		w.add(m, endpoint, slug)
 	}
 	return w
+}
+
+// peekMessage is the part of a JSON-RPC message that peekListWait reads.
+type peekMessage struct {
+	Method string `json:"method"`
+	Params struct {
+		Name string `json:"name"`
+		URI  string `json:"uri"`
+		Ref  struct {
+			Name string `json:"name"`
+			URI  string `json:"uri"`
+		} `json:"ref"`
+	} `json:"params"`
+}
+
+// peekMessages decodes a single message or a batch; a body that does not
+// decode yields none.
+func peekMessages(head []byte) []peekMessage {
+	trimmed := bytes.TrimSpace(head)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var msgs []peekMessage
+		_ = json.Unmarshal(trimmed, &msgs)
+		return msgs
+	}
+	var m peekMessage
+	if json.Unmarshal(trimmed, &m) != nil {
+		return nil
+	}
+	return []peekMessage{m}
+}
+
+// add widens w by what the message m waits for (see peekListWait).
+func (w *listWait) add(m peekMessage, endpoint, slug string) {
+	switch m.Method {
+	case "tools/list":
+		w.all = true
+	case "prompts/list", "resources/list", "resources/templates/list":
+		w.all, w.features = true, true
+	case "prompts/get":
+		w.slug, w.features = peekSlug(endpoint, slug, m.Params.Name, ""), true
+	case "resources/read":
+		w.slug, w.features = peekSlug(endpoint, slug, "", m.Params.URI), true
+	case "completion/complete":
+		w.slug, w.features = peekSlug(endpoint, slug, m.Params.Ref.Name, m.Params.Ref.URI), true
+	case "tools/call":
+		if endpoint == EndpointServer {
+			w.slug = slug
+		} else if s, _, ok := SplitName(m.Params.Name); ok {
+			w.slug = s
+		}
+	}
 }
 
 // peekSlug is the server a prompt name (aggregate: <slug>_<prompt>) or a
@@ -210,6 +220,10 @@ func parseMCPPath(path string) (endpoint, slug string, ok bool) {
 
 func writeNotFound(w http.ResponseWriter) {
 	writeError(w, http.StatusNotFound, "mcp.not_found", "MCP server not found")
+}
+
+func writeInternalError(w http.ResponseWriter) {
+	writeError(w, http.StatusInternalServerError, "mcp.internal_error", "internal error")
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
@@ -288,35 +302,12 @@ func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) m
 			if method != "tools/call" || !ok || callReq.Params == nil {
 				return next(ctx, method, req)
 			}
-			name := callReq.Params.Name
-			c := &toolCall{principal: scope.principal, endpoint: scope.endpoint}
-			if info := callReq.ClientInfo(); info != nil {
-				c.clientName, c.clientVersion = info.Name, info.Version
-			}
-			e, known := byName[name]
-			if known {
-				c.serverID, c.slug, c.tool = e.srv.ID, e.srv.Slug, e.tool.Name
-			} else {
-				c.slug, c.tool = scope.slug, name
-				if scope.endpoint == EndpointAggregate {
-					if s, t, ok := SplitName(name); ok {
-						c.slug, c.tool = s, t
-					} else {
-						c.slug = ""
-					}
-				}
-			}
+			c, e, known := scope.newToolCall(callReq, byName)
 			if !known {
-				if limited, ok := g.admitUnknown(scope.principal); !ok {
-					return toSDKResult(limited), nil
-				}
+				return g.unknownCall(ctx, scope, c, next, method, req)
 			}
 			ctx = g.beginCall(ctx, scope.ctx, c)
 			defer g.finishCall(ctx, c)
-			if !known {
-				c.outcome, c.errorCode = OutcomeRefused, codeUnknownTool
-				return next(ctx, method, req)
-			}
 			if limited, ok := g.admit(e, scope.principal); !ok {
 				c.outcome, c.errorCode = OutcomeRateLimited, codeRateLimited
 				return toSDKResult(limited), nil
@@ -329,6 +320,51 @@ func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) m
 			return next(context.WithValue(ctx, callStateKey{}, &callState{call: c}), method, req)
 		}
 	}
+}
+
+// newToolCall names the call from the body: the entry's server and tool when
+// the name is one of the request's tools (known), otherwise the slug and tool
+// the name points at.
+func (s *requestScope) newToolCall(req *mcp.CallToolRequest, byName map[string]entry) (c *toolCall, e entry, known bool) {
+	name := req.Params.Name
+	c = &toolCall{principal: s.principal, endpoint: s.endpoint}
+	if info := req.ClientInfo(); info != nil {
+		c.clientName, c.clientVersion = info.Name, info.Version
+	}
+	e, known = byName[name]
+	if known {
+		c.serverID, c.slug, c.tool = e.srv.ID, e.srv.Slug, e.tool.Name
+		return c, e, true
+	}
+	c.slug, c.tool = s.unknownToolName(name)
+	return c, e, false
+}
+
+// unknownToolName splits a name outside the request's tools into the slug and
+// tool it points at: the endpoint's own server on a single-server endpoint, no
+// slug for an aggregate name without a prefix.
+func (s *requestScope) unknownToolName(name string) (slug, tool string) {
+	if s.endpoint != EndpointAggregate {
+		return s.slug, name
+	}
+	if sl, t, ok := SplitName(name); ok {
+		return sl, t
+	}
+	return "", name
+}
+
+// unknownCall passes a call to a name outside the request's tools to the SDK
+// for its unknown-tool error and records it as refused/unknown_tool, within
+// the per-principal unknown-tool limit; over it the call gets the
+// rate_limited tool error and no record.
+func (g *Gateway) unknownCall(ctx context.Context, scope *requestScope, c *toolCall, next mcp.MethodHandler, method string, req mcp.Request) (mcp.Result, error) {
+	if limited, ok := g.admitUnknown(scope.principal); !ok {
+		return toSDKResult(limited), nil
+	}
+	ctx = g.beginCall(ctx, scope.ctx, c)
+	defer g.finishCall(ctx, c)
+	c.outcome, c.errorCode = OutcomeRefused, codeUnknownTool
+	return next(ctx, method, req)
 }
 
 // toSDKResult is the wire form of a Result. Structured is never serialised.

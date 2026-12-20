@@ -80,9 +80,9 @@ func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastR
 
 func (t *routerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	auth := requestAuthFrom(req.Context())
-	withEnv, stoppingTries, pause := false, 0, t.pause
+	st := &attemptState{pause: t.pause}
 	for attempt := 0; ; attempt++ {
-		out, err := t.prepare(req, auth, withEnv, attempt > 0)
+		out, err := t.prepare(req, auth, st.withEnv, attempt > 0)
 		if err != nil {
 			return nil, err
 		}
@@ -90,32 +90,61 @@ func (t *routerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err != nil {
 			return nil, err
 		}
-		if res.StatusCode == http.StatusRequestHeaderFieldsTooLarge && withEnv && res.Header.Get(routerErrorHeader) == "" {
-			// net/http refused the headers itself before the router saw them:
-			// the environment made them too large.
-			_ = res.Body.Close()
-			return nil, errInstanceEnvTooLarge()
+		res, retry, err := st.answer(req, auth, res)
+		if !retry {
+			return res, err
 		}
-		if res.StatusCode == http.StatusSwitchingProtocols || res.Header.Get(routerErrorHeader) == "" {
-			return res, nil
-		}
-		rerr := readRouterError(res)
-		switch {
-		case rerr.code == codeInstanceEnvRequired && !withEnv && auth != nil && auth.env != nil && req.Method != http.MethodDelete:
-			// The instance does not exist (first use, an idle stop, an
-			// eviction or an agent restart): create it with the environment.
-			withEnv = true
-			continue
-		case rerr.code == routerCodeUnavailable && rerr.reason == reasonInstanceStopping && stoppingTries < stoppingRetries:
-			stoppingTries++
-			if err := sleepContext(req.Context(), pause); err != nil {
-				return nil, err
-			}
-			pause *= 2
-			continue
-		}
-		return nil, rerr
 	}
+}
+
+// attemptState is what RoundTrip carries from one attempt to the next: whether
+// the environment is sent, how often instance_stopping was retried, and the
+// next pause.
+type attemptState struct {
+	withEnv       bool
+	stoppingTries int
+	pause         time.Duration
+}
+
+// answer handles one answer of the router: the container's own answer (or an
+// upgrade) passes through, a 431 that net/http answered for the environment
+// ends as instance_env_too_large, and a router answer is retried (retry) or
+// becomes a *routerError.
+func (st *attemptState) answer(req *http.Request, auth *requestAuth, res *http.Response) (out *http.Response, retry bool, err error) {
+	fromRouter := res.Header.Get(routerErrorHeader) != ""
+	if res.StatusCode == http.StatusRequestHeaderFieldsTooLarge && st.withEnv && !fromRouter {
+		// net/http refused the headers itself before the router saw them:
+		// the environment made them too large.
+		_ = res.Body.Close()
+		return nil, false, errInstanceEnvTooLarge()
+	}
+	if res.StatusCode == http.StatusSwitchingProtocols || !fromRouter {
+		return res, false, nil
+	}
+	retry, err = st.retry(req, auth, readRouterError(res))
+	return nil, retry, err
+}
+
+// retry decides whether the router answer rerr is retried: an
+// instance_env_required once with the environment (not for a DELETE), an
+// instance_stopping up to stoppingRetries times after a doubling pause.
+// Anything else is rerr.
+func (st *attemptState) retry(req *http.Request, auth *requestAuth, rerr *routerError) (bool, error) {
+	if rerr.code == codeInstanceEnvRequired && !st.withEnv && auth != nil && auth.env != nil && req.Method != http.MethodDelete {
+		// The instance does not exist (first use, an idle stop, an
+		// eviction or an agent restart): create it with the environment.
+		st.withEnv = true
+		return true, nil
+	}
+	if rerr.code == routerCodeUnavailable && rerr.reason == reasonInstanceStopping && st.stoppingTries < stoppingRetries {
+		st.stoppingTries++
+		if err := sleepContext(req.Context(), st.pause); err != nil {
+			return false, err
+		}
+		st.pause *= 2
+		return true, nil
+	}
+	return false, rerr
 }
 
 // errHeaderBudget ends a request whose answer missed the header budget.
@@ -163,42 +192,66 @@ func (b *cancelOnClose) Close() error {
 // token, the JWT and (only when asked) the environment are set.
 func (t *routerTransport) prepare(req *http.Request, auth *requestAuth, withEnv, replay bool) (*http.Request, error) {
 	out := req.Clone(req.Context())
-	if replay && req.Body != nil && req.Body != http.NoBody {
-		if req.GetBody == nil {
-			return nil, errors.New("mcpgw: the request body cannot be replayed")
-		}
-		body, err := req.GetBody()
+	if replay {
+		body, err := replayBody(req)
 		if err != nil {
 			return nil, err
 		}
 		out.Body = body
 	}
-	for name := range out.Header {
-		if strings.HasPrefix(strings.ToLower(name), "x-op-") {
-			delete(out.Header, name)
-		}
-	}
-	out.Header.Del("Cookie")
-	out.Header.Del("Proxy-Authorization")
+	dropCredentials(out.Header)
 	out.Header.Set("Authorization", "Bearer "+t.token)
 	if auth != nil && auth.jwt != "" {
 		out.Header.Set(mcpAuthHeader, "Bearer "+auth.jwt)
 	}
 	if withEnv {
-		// Without HTML escaping <, > and & stay one byte instead of six.
-		var buf bytes.Buffer
-		enc := json.NewEncoder(&buf)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(auth.env); err != nil {
-			return nil, errors.New("mcpgw: encoding the instance environment failed")
+		env, err := encodeInstanceEnv(auth.env)
+		if err != nil {
+			return nil, err
 		}
-		raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-		if len(raw) > maxInstanceEnvBytes {
-			return nil, errInstanceEnvTooLarge()
-		}
-		out.Header.Set(instanceEnvHeader, base64.StdEncoding.EncodeToString(raw))
+		out.Header.Set(instanceEnvHeader, env)
 	}
 	return out, nil
+}
+
+// dropCredentials removes every X-OP-* header, cookie and proxy credential.
+func dropCredentials(h http.Header) {
+	for name := range h {
+		if strings.HasPrefix(strings.ToLower(name), "x-op-") {
+			delete(h, name)
+		}
+	}
+	h.Del("Cookie")
+	h.Del("Proxy-Authorization")
+}
+
+// replayBody is a fresh copy of req's body for a replay; a request without a
+// body keeps its own.
+func replayBody(req *http.Request) (io.ReadCloser, error) {
+	if req.Body == nil || req.Body == http.NoBody {
+		return req.Body, nil
+	}
+	if req.GetBody == nil {
+		return nil, errors.New("mcpgw: the request body cannot be replayed")
+	}
+	return req.GetBody()
+}
+
+// encodeInstanceEnv is the instance environment header value: the JSON of env
+// in base64, refused when the JSON is over maxInstanceEnvBytes.
+func encodeInstanceEnv(env map[string]string) (string, error) {
+	// Without HTML escaping <, > and & stay one byte instead of six.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(env); err != nil {
+		return "", errors.New("mcpgw: encoding the instance environment failed")
+	}
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if len(raw) > maxInstanceEnvBytes {
+		return "", errInstanceEnvTooLarge()
+	}
+	return base64.StdEncoding.EncodeToString(raw), nil
 }
 
 // errInstanceEnvTooLarge is an instance environment the router cannot take:

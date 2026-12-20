@@ -460,29 +460,7 @@ func (r *remote) Tools(ctx context.Context, p Principal, srv routing.McpServer) 
 func (r *remote) awaitFirstLists(ctx context.Context, p Principal, servers []routing.McpServer, wait listWait) {
 	var waits []chan struct{}
 	for _, srv := range servers {
-		if srv.Kind != mcpconf.KindContainer {
-			continue
-		}
-		cs, err := containerSettings(srv)
-		if err != nil || !usableBy(p, cs) {
-			continue
-		}
-		want := wait.wants(srv)
-		features := want && wait.features
-		r.maybeRefresh(ctx, p, srv, cs, features)
-		if !want {
-			continue
-		}
-		if !r.lists.known(srv.ID) {
-			if ch := r.lists.pending(srv.ID); ch != nil {
-				waits = append(waits, ch)
-			}
-		}
-		if key := featureKey(p, srv, cs); features && key != srv.ID && !r.lists.known(key) {
-			if ch := r.lists.pending(key); ch != nil {
-				waits = append(waits, ch)
-			}
-		}
+		waits = append(waits, r.firstListWaits(ctx, p, srv, wait)...)
 	}
 	if len(waits) == 0 {
 		return
@@ -498,6 +476,46 @@ func (r *remote) awaitFirstLists(ctx context.Context, p Principal, servers []rou
 			return
 		}
 	}
+}
+
+// firstListWaits starts srv's due refresh and returns what awaitFirstLists
+// waits for on its behalf: the pending first tool list of a selected server
+// without one and, when the request wants features, the pending first own
+// lists of p for a per_user or jwt server. A server that is no usable
+// container server gives nothing.
+func (r *remote) firstListWaits(ctx context.Context, p Principal, srv routing.McpServer, wait listWait) []chan struct{} {
+	if srv.Kind != mcpconf.KindContainer {
+		return nil
+	}
+	cs, err := containerSettings(srv)
+	if err != nil || !usableBy(p, cs) {
+		return nil
+	}
+	want := wait.wants(srv)
+	features := want && wait.features
+	r.maybeRefresh(ctx, p, srv, cs, features)
+	if !want {
+		return nil
+	}
+	var waits []chan struct{}
+	if ch := r.pendingFirst(srv.ID); ch != nil {
+		waits = append(waits, ch)
+	}
+	if key := featureKey(p, srv, cs); features && key != srv.ID {
+		if ch := r.pendingFirst(key); ch != nil {
+			waits = append(waits, ch)
+		}
+	}
+	return waits
+}
+
+// pendingFirst is the pending refresh of key when no list of it is known yet,
+// nil otherwise.
+func (r *remote) pendingFirst(key string) chan struct{} {
+	if r.lists.known(key) {
+		return nil
+	}
+	return r.lists.pending(key)
 }
 
 // list asks the container for its tools, prompts, resources and resource
@@ -517,48 +535,58 @@ func (r *remote) list(ctx context.Context, p Principal, srv routing.McpServer, c
 		return remoteLists{}, false, errors.New(resultTextOf(*refusal))
 	}
 	err = r.withSession(ctx, srv, cs, inst, func(ctx context.Context, s *mcp.ClientSession) error {
-		lists = remoteLists{}
-		caps := serverCaps(s)
-		lists.completions = caps == nil || caps.Completions != nil
-		lists.offersPrompts = caps == nil || caps.Prompts != nil
-		lists.offersResources = caps == nil || caps.Resources != nil
-		if caps == nil || caps.Tools != nil {
-			for t, err := range s.Tools(ctx, nil) {
-				if err != nil {
-					return err
-				}
-				if len(lists.tools) >= maxRemoteTools {
-					r.g.logger().WarnContext(ctx, "mcp: a container server lists too many tools; the rest are left out", "code", "mcp.tools_truncated", "server_id", srv.ID, "limit", maxRemoteTools)
-					break
-				}
-				lists.tools = append(lists.tools, toolFromSDK(t))
-			}
-		}
-		lists.prompts = previous.prompts
-		if caps == nil || caps.Prompts != nil {
-			if got, ok := collectList(ctx, r, srv, "prompts", s.Prompts(ctx, nil)); ok {
-				lists.prompts = got
-			}
-		} else {
-			lists.prompts = nil
-		}
-		lists.resources, lists.templates = previous.resources, previous.templates
-		if caps == nil || caps.Resources != nil {
-			if got, ok := collectList(ctx, r, srv, "resources", s.Resources(ctx, nil)); ok {
-				lists.resources = got
-			}
-			if got, ok := collectList(ctx, r, srv, "resource templates", s.ResourceTemplates(ctx, nil)); ok {
-				lists.templates = got
-			}
-		} else {
-			lists.resources, lists.templates = nil, nil
-		}
-		return nil
+		var err error
+		lists, err = r.collectLists(ctx, srv, s, previous)
+		return err
 	})
 	if err != nil {
 		return remoteLists{}, true, err
 	}
 	return lists, true, nil
+}
+
+// collectLists reads the lists of the container behind s (see list): the tools
+// where it offers them (an error fails the whole list), and the prompts,
+// resources and templates where it offers them, each keeping its previous
+// list when it cannot be read. A feature it does not offer has no list.
+func (r *remote) collectLists(ctx context.Context, srv routing.McpServer, s *mcp.ClientSession, previous remoteLists) (remoteLists, error) {
+	caps := serverCaps(s)
+	lists := remoteLists{
+		completions:     caps == nil || caps.Completions != nil,
+		offersPrompts:   caps == nil || caps.Prompts != nil,
+		offersResources: caps == nil || caps.Resources != nil,
+	}
+	if caps == nil || caps.Tools != nil {
+		tools, err := r.collectTools(ctx, srv, s)
+		if err != nil {
+			return remoteLists{}, err
+		}
+		lists.tools = tools
+	}
+	if lists.offersPrompts {
+		lists.prompts = collectList(ctx, r, srv, "prompts", s.Prompts(ctx, nil), previous.prompts)
+	}
+	if lists.offersResources {
+		lists.resources = collectList(ctx, r, srv, "resources", s.Resources(ctx, nil), previous.resources)
+		lists.templates = collectList(ctx, r, srv, "resource templates", s.ResourceTemplates(ctx, nil), previous.templates)
+	}
+	return lists, nil
+}
+
+// collectTools drains the container's tool list, at most maxRemoteTools tools.
+func (r *remote) collectTools(ctx context.Context, srv routing.McpServer, s *mcp.ClientSession) ([]Tool, error) {
+	var tools []Tool
+	for t, err := range s.Tools(ctx, nil) {
+		if err != nil {
+			return nil, err
+		}
+		if len(tools) >= maxRemoteTools {
+			r.g.logger().WarnContext(ctx, "mcp: a container server lists too many tools; the rest are left out", "code", "mcp.tools_truncated", "server_id", srv.ID, "limit", maxRemoteTools)
+			break
+		}
+		tools = append(tools, toolFromSDK(t))
+	}
+	return tools, nil
 }
 
 // serverCaps is the capabilities the container advertised, nil when the
@@ -574,13 +602,15 @@ func serverCaps(s *mcp.ClientSession) *mcp.ServerCapabilities {
 // server's list.
 const maxRemoteItems = 1000
 
-// collectList drains a paginated list of at most maxRemoteItems items; ok is
-// false (the failure is logged) when the container could not list it.
-func collectList[T any](ctx context.Context, r *remote, srv routing.McpServer, what string, seq func(yield func(*T, error) bool)) (out []*T, ok bool) {
+// collectList drains a paginated list of at most maxRemoteItems items. When
+// the container could not list it (the failure is logged) the result is
+// previous, the list the cache holds.
+func collectList[T any](ctx context.Context, r *remote, srv routing.McpServer, what string, seq func(yield func(*T, error) bool), previous []*T) []*T {
+	var out []*T
 	for item, err := range seq {
 		if err != nil {
 			r.g.logger().WarnContext(ctx, "mcp: listing a container server's "+what+" failed", "code", "mcp.list_unavailable", "server_id", srv.ID, "error", err)
-			return nil, false
+			return previous
 		}
 		if len(out) >= maxRemoteItems {
 			r.g.logger().WarnContext(ctx, "mcp: a container server lists too many "+what+"; the rest are left out", "code", "mcp.list_truncated", "server_id", srv.ID, "limit", maxRemoteItems)
@@ -588,7 +618,7 @@ func collectList[T any](ctx context.Context, r *remote, srv routing.McpServer, w
 		}
 		out = append(out, item)
 	}
-	return out, true
+	return out
 }
 
 func resultTextOf(r Result) string {
