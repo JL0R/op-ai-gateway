@@ -109,6 +109,7 @@ function makeMapping(over: Partial<PortalModelMapping> = {}): PortalModelMapping
     capabilities: [],
     energy_wh_per_token: 0,
     metrics_locked: false,
+    image_edit_drop_first: false,
     metrics_source: '',
     metrics_updated_at: null,
     max_concurrency: 0,

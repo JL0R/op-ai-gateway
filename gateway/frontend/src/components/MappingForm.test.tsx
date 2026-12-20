@@ -27,6 +27,7 @@ function makeMapping(overrides: Partial<PortalModelMapping> = {}): PortalModelMa
     capabilities: [],
     energy_wh_per_token: 0,
     metrics_locked: false,
+    image_edit_drop_first: false,
     metrics_source: '',
     metrics_updated_at: null,
     max_concurrency: 0,
@@ -934,6 +935,51 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         screen.queryByRole('checkbox', { name: t.mappingVisionCapable }),
       ).not.toBeInTheDocument();
       expect(screen.queryByRole('checkbox', { name: t.mappingIsMtp })).not.toBeInTheDocument();
+    });
+  });
+
+  describe(`MappingForm image edit drop-first switch [${locale}]`, () => {
+    it('renders an unchecked checkbox with its hint', () => {
+      renderForm();
+      expect(screen.getByRole('checkbox', { name: t.mappingImageEditDropFirst })).not.toBeChecked();
+      expect(screen.getByText(t.mappingImageEditDropFirstHint)).toBeInTheDocument();
+    });
+
+    it('seeds from the mapping', () => {
+      renderForm({ row: makeMapping({ image_edit_drop_first: true }) });
+      expect(screen.getByRole('checkbox', { name: t.mappingImageEditDropFirst })).toBeChecked();
+    });
+
+    it('omits the key when untouched', async () => {
+      const { submitted } = renderForm({ row: makeMapping() });
+      await save();
+      await waitFor(() => expect(submitted).toHaveLength(1));
+      expect(submitted[0]).not.toHaveProperty('image_edit_drop_first');
+    });
+
+    it('sends true when switched on and false when switched off', async () => {
+      const on = renderForm({ row: makeMapping() });
+      fireEvent.click(screen.getByRole('checkbox', { name: t.mappingImageEditDropFirst }));
+      await save();
+      await waitFor(() => expect(on.submitted).toHaveLength(1));
+      expect(on.submitted[0].image_edit_drop_first).toBe(true);
+      cleanup();
+
+      const off = renderForm({ row: makeMapping({ image_edit_drop_first: true }) });
+      fireEvent.click(screen.getByRole('checkbox', { name: t.mappingImageEditDropFirst }));
+      await save();
+      await waitFor(() => expect(off.submitted).toHaveLength(1));
+      expect(off.submitted[0].image_edit_drop_first).toBe(false);
+    });
+
+    it('sends true on create when switched on', async () => {
+      const { submitted } = renderForm({ row: null });
+      fireEvent.change(screen.getByLabelText(t.mappingGatewayName), { target: { value: 'gw' } });
+      fireEvent.change(screen.getByLabelText(t.mappingAppName), { target: { value: 'app' } });
+      fireEvent.click(screen.getByRole('checkbox', { name: t.mappingImageEditDropFirst }));
+      fireEvent.click(screen.getByRole('button', { name: t.mappingCreate }));
+      await waitFor(() => expect(submitted).toHaveLength(1));
+      expect(submitted[0].image_edit_drop_first).toBe(true);
     });
   });
 

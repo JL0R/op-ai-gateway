@@ -1587,6 +1587,9 @@ const de = {
   reasoningLevelXhigh: 'Sehr hoch',
   reasoningLevelMax: 'Maximal',
   mappingMetricsLocked: 'Metriken gesperrt',
+  mappingImageEditDropFirst: 'Erstes Edit-Bild verwerfen (sd-server-Workaround)',
+  mappingImageEditDropFirstHint:
+    'Fordert bei /v1/images/edits ein Bild mehr an und verwirft das erste – für sd-server-Builds, deren erstes Edit-Bild das Quellbild ist.',
   mappingMaxConcurrency: 'Max. Parallelität',
   mappingRecommendedConcurrency: 'Empfohlene Parallelität',
   mappingGenTpsAtCapacity: 'Tokens/s (max. Kapazität)',
@@ -7779,6 +7782,9 @@ const en: PortalMessages = {
   reasoningLevelXhigh: 'Very high',
   reasoningLevelMax: 'Maximum',
   mappingMetricsLocked: 'Metrics locked',
+  mappingImageEditDropFirst: 'Drop the first edit image (sd-server workaround)',
+  mappingImageEditDropFirstHint:
+    'Requests one image more on /v1/images/edits and drops the first, for sd-server builds whose first edit image is the source image.',
   mappingMaxConcurrency: 'Max concurrency',
   mappingRecommendedConcurrency: 'Recommended concurrency',
   mappingGenTpsAtCapacity: 'Tokens/s (max capacity)',

@@ -237,6 +237,10 @@ export type PortalModelMapping = {
   capabilities: ModelServerCapability[];
   energy_wh_per_token: number;
   metrics_locked: boolean;
+  // Operator-owned workaround switch (not a metric, outside metrics_locked):
+  // /v1/images/edits asks the upstream for one image more and drops the first,
+  // for sd-server builds whose first edit image is the source image.
+  image_edit_drop_first: boolean;
   metrics_source: string;
   metrics_updated_at?: string | null;
   max_concurrency: number;
@@ -350,6 +354,8 @@ export type CreateMappingRequest = {
   vision_capable?: boolean;
   energy_wh_per_token?: number;
   metrics_locked?: boolean;
+  // Omitted = unchanged on update; false on create.
+  image_edit_drop_first?: boolean;
   max_concurrency?: number;
   recommended_concurrency?: number;
   gen_tokens_per_second_at_capacity?: number;
@@ -387,6 +393,8 @@ export type UpdateMappingRequest = {
   vision_capable?: boolean;
   energy_wh_per_token?: number;
   metrics_locked?: boolean;
+  // Omitted = unchanged on update; false on create.
+  image_edit_drop_first?: boolean;
   max_concurrency?: number;
   recommended_concurrency?: number;
   gen_tokens_per_second_at_capacity?: number;
