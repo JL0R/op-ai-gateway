@@ -207,7 +207,28 @@ func (s *Service) GetChat(ctx context.Context, owner auth.Token, id string) (Cha
 	if err != nil {
 		return ChatDTO{}, err
 	}
+	content = repairedChatContent(content)
 	return ChatDTO{ID: row.ID, Title: row.Title, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, Content: content}, nil
+}
+
+// repairedChatContent is content without the stale tool-round copies older
+// versions stored (dropStaleToolRounds). Content with none is returned as it
+// is, byte for byte; only a repaired document is re-marshalled.
+func repairedChatContent(content json.RawMessage) json.RawMessage {
+	var doc chatDoc
+	if json.Unmarshal(content, &doc) != nil {
+		return content
+	}
+	kept := dropStaleToolRounds(doc.Messages)
+	if len(kept) == len(doc.Messages) {
+		return content
+	}
+	doc.Messages = kept
+	repaired, err := doc.marshal()
+	if err != nil {
+		return content
+	}
+	return repaired
 }
 
 // SaveChat applies the PATCH-style update to an owned chat: an unset field keeps
@@ -703,6 +724,7 @@ func parseChatDoc(content json.RawMessage) chatDoc {
 	if d.Messages == nil {
 		d.Messages = []json.RawMessage{}
 	}
+	d.Messages = dropStaleToolRounds(d.Messages)
 	return d
 }
 
@@ -1456,9 +1478,11 @@ func roundMessageID(id string, k int) string {
 }
 
 // trailingTurnStart is the index of the first message of the trailing assistant
-// turn: the last assistant message, extended back over every earlier round (an
-// assistant message followed by tool messages) that leads up to it. It is
-// len(messages) when the messages do not end in an assistant or tool message.
+// turn: the last assistant message, extended back over every earlier round that
+// leads up to it. A round is an assistant message with tool calls, followed by
+// its tool messages -- none yet while its calls are still running, which is
+// when a checkpoint writes it. It is len(messages) when the messages do not end
+// in an assistant or tool message.
 func trailingTurnStart(messages []json.RawMessage) int {
 	start := len(messages)
 	for {
@@ -1470,10 +1494,79 @@ func trailingTurnStart(messages []json.RawMessage) int {
 			return start
 		}
 		start = j - 1
-		if start == 0 || messageRole(messages[start-1]) != "tool" {
+		if start == 0 || !(messageRole(messages[start-1]) == "tool" || assistantHasToolCalls(messages[start-1])) {
 			return start
 		}
 	}
+}
+
+// assistantHasToolCalls reports whether raw is an assistant message carrying
+// tool calls, i.e. a tool round's opening message.
+func assistantHasToolCalls(raw json.RawMessage) bool {
+	return len(assistantToolCallIDs(raw)) > 0
+}
+
+// assistantToolCallIDs is the tool call ids of an assistant message, nil when
+// it is not an assistant message or has no calls.
+func assistantToolCallIDs(raw json.RawMessage) []string {
+	var m struct {
+		Role      string `json:"role"`
+		ToolCalls []struct {
+			ID string `json:"id"`
+		} `json:"tool_calls"`
+	}
+	if json.Unmarshal(raw, &m) != nil || m.Role != "assistant" {
+		return nil
+	}
+	ids := make([]string, 0, len(m.ToolCalls))
+	for _, c := range m.ToolCalls {
+		ids = append(ids, c.ID)
+	}
+	return ids
+}
+
+// dropStaleToolRounds removes the stale copies of a tool round that older
+// versions left behind: an assistant message with tool calls whose call ids all
+// appear again in the tool calls of a later assistant message. Gateway call ids
+// are minted per call, so a repeat can only be such a copy. It returns messages
+// itself, the same slice, when nothing is stale.
+func dropStaleToolRounds(messages []json.RawMessage) []json.RawMessage {
+	stale := make([]bool, len(messages))
+	dropped := 0
+	later := map[string]bool{} // call ids of the assistant messages after i
+	for i := len(messages) - 1; i >= 0; i-- {
+		ids := assistantToolCallIDs(messages[i])
+		if len(ids) == 0 {
+			continue
+		}
+		if allIn(ids, later) {
+			stale[i] = true
+			dropped++
+			continue
+		}
+		for _, id := range ids {
+			later[id] = true
+		}
+	}
+	if dropped == 0 {
+		return messages
+	}
+	out := make([]json.RawMessage, 0, len(messages)-dropped)
+	for i, m := range messages {
+		if !stale[i] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func allIn(ids []string, set map[string]bool) bool {
+	for _, id := range ids {
+		if !set[id] {
+			return false
+		}
+	}
+	return true
 }
 
 // messageRole is the role of a stored message, "" when it has none.
