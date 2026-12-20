@@ -6,7 +6,7 @@ import { useState } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ModelOption } from '../api';
 import { messages } from '../i18n';
-import { McpImagesFields, type ImagesDraft } from './McpImagesFields';
+import { McpImagesFields, mcpImageWarningText, type ImagesDraft } from './McpImagesFields';
 
 afterEach(cleanup);
 
@@ -90,5 +90,27 @@ describe('McpImagesFields', () => {
     render(<Harness initial={{ models: [], defaultModel: '' }} />);
     fireEvent.mouseDown(defaultInput());
     expect(optionTexts()).toHaveLength(2);
+  });
+
+  it('does not add a second chip for a whitespace variant of a selected id', () => {
+    render(<Harness initial={{ models: ['sd'], defaultModel: '' }} />);
+    fireEvent.change(modelsInput(), { target: { value: ' sd' } });
+    fireEvent.keyDown(modelsInput(), { key: 'Enter' });
+    expect(screen.getAllByText('sd')).toHaveLength(1);
+  });
+
+  it('lists every option when the default is already set', () => {
+    render(<Harness initial={{ models: [], defaultModel: 'sd' }} />);
+    fireEvent.mouseDown(defaultInput());
+    expect(optionTexts()).toHaveLength(2);
+  });
+});
+
+describe('mcpImageWarningText', () => {
+  it('returns the raw code for an unknown code', () => {
+    expect(mcpImageWarningText(t, 'mcp.something_new')).toBe('mcp.something_new');
+    expect(mcpImageWarningText(t, 'mcp.default_model_no_edit')).toBe(
+      t.mcpImageWarningDefaultNoEdit,
+    );
   });
 });

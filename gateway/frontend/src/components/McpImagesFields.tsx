@@ -12,7 +12,8 @@ export type ImagesDraft = { models: string[]; defaultModel: string };
 export function mcpImageWarningText(t: Translation, code: string): string {
   if (code === 'mcp.image_model_unknown') return t.mcpImageWarningUnknown;
   if (code === 'mcp.image_model_not_image') return t.mcpImageWarningNotImage;
-  return t.mcpImageWarningDefaultNoEdit;
+  if (code === 'mcp.default_model_no_edit') return t.mcpImageWarningDefaultNoEdit;
+  return code;
 }
 
 function warningLines(t: Translation, warnings: McpImageWarning[]): string[] {
@@ -21,9 +22,12 @@ function warningLines(t: Translation, warnings: McpImageWarning[]): string[] {
 
 function trimmed(ids: string[]): string[] {
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const id of ids) {
     const v = id.trim();
-    if (v !== '') out.push(v);
+    if (v === '' || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
   }
   return out;
 }
@@ -141,6 +145,7 @@ export function McpImagesFields({
         freeSolo
         id="mcp-images-default-model"
         options={defaultOptions}
+        value={draft.defaultModel.trim() || null}
         inputValue={draft.defaultModel}
         onInputChange={(_, value) => onChange({ ...draft, defaultModel: value })}
         renderOption={(props, option) => {

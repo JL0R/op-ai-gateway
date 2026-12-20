@@ -102,6 +102,11 @@ func TestMcpImageServerSaveReturnsWarnings(t *testing.T) {
 		t.Fatalf("update warnings = %+v, err %v", upd.Warnings, err)
 	}
 
+	upd, err = m.s.UpdateMcpServer(ctx, m.f.owner, srv.ID, McpServerRequest{Settings: json.RawMessage(`{"models":[" no-such-model ","no-such-model"]}`)})
+	if err != nil || !reflect.DeepEqual(upd.Warnings, want) {
+		t.Fatalf("whitespace-variant update warnings = %+v, want %+v, err %v", upd.Warnings, want, err)
+	}
+
 	if web := m.create(t, "search", mcpconf.KindWebSearch, webSettings("")); web.Warnings != nil {
 		t.Fatalf("web search warnings = %+v", web.Warnings)
 	}

@@ -456,8 +456,8 @@ update answers, `models` entries in stored order, then the default. A warning ne
 `mcp.image_model_unknown`: the id is not in the listing. `mcp.image_model_not_image`: it is listed
 but cannot generate images. `mcp.default_model_no_edit`: `default_model` can generate but not edit
 images. Each id is checked once. An empty listing (also a failed read) gives no warnings. GET and
-the list never carry warnings. The portal editor offers the listing's image models (marked "generate
-+ edit" or "generate only") and shows the same warnings live while the admin edits.
+the list never carry warnings. The portal editor offers the listing's image models (marked
+"generate + edit" or "generate only") and shows the same warnings live while the admin edits.
 
 ### 9.2 A tool call is the caller's own image request
 
