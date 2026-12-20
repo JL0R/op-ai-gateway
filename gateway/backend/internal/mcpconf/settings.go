@@ -273,8 +273,28 @@ func rangeOrDefault[T ~int | ~int64](v, def, lo, hi T) (T, error) {
 	return v, nil
 }
 
+// normalizeDomainList normalises each domain and drops duplicates, keeping the
+// first occurrence. More than MaxDomains entries is ErrSettingsInvalid.
+func normalizeDomainList(raws []string) ([]string, error) {
+	if len(raws) > MaxDomains {
+		return nil, ErrSettingsInvalid
+	}
+	domains := make([]string, 0, len(raws))
+	seen := make(map[string]bool, len(raws))
+	for _, raw := range raws {
+		d, err := NormalizeDomain(raw)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[d.String()] {
+			seen[d.String()] = true
+			domains = append(domains, d.String())
+		}
+	}
+	return domains, nil
+}
+
 func normalizeWebSearch(s WebSearchSettings) (WebSearchSettings, error) {
-	var err error
 	s.Provider = strings.TrimSpace(s.Provider)
 	switch s.Provider {
 	case ProviderSearxng, ProviderBrave, ProviderDuckDuckGo:
@@ -282,10 +302,9 @@ func normalizeWebSearch(s WebSearchSettings) (WebSearchSettings, error) {
 		return WebSearchSettings{}, ErrSettingsInvalid
 	}
 	s.SearxngURL = strings.TrimSpace(s.SearxngURL)
-	if s.Provider == ProviderSearxng || s.SearxngURL != "" {
-		if !validHTTPURL(s.SearxngURL) {
-			return WebSearchSettings{}, ErrSettingsInvalid
-		}
+	needsURL := s.Provider == ProviderSearxng || s.SearxngURL != ""
+	if needsURL && !validHTTPURL(s.SearxngURL) {
+		return WebSearchSettings{}, ErrSettingsInvalid
 	}
 	if s.FilterMode == "" {
 		s.FilterMode = FilterAllowlist // fail closed: nothing is reachable until domains are listed
@@ -293,20 +312,9 @@ func normalizeWebSearch(s WebSearchSettings) (WebSearchSettings, error) {
 	if s.FilterMode != FilterAllowlist && s.FilterMode != FilterBlocklist {
 		return WebSearchSettings{}, ErrSettingsInvalid
 	}
-	if len(s.Domains) > MaxDomains {
-		return WebSearchSettings{}, ErrSettingsInvalid
-	}
-	domains := make([]string, 0, len(s.Domains))
-	seen := make(map[string]bool, len(s.Domains))
-	for _, raw := range s.Domains {
-		d, derr := NormalizeDomain(raw)
-		if derr != nil {
-			return WebSearchSettings{}, derr
-		}
-		if !seen[d.String()] {
-			seen[d.String()] = true
-			domains = append(domains, d.String())
-		}
+	domains, err := normalizeDomainList(s.Domains)
+	if err != nil {
+		return WebSearchSettings{}, err
 	}
 	s.Domains = domains
 	if s.MaxResults, err = rangeOrDefault(s.MaxResults, DefaultMaxResults, MinMaxResults, MaxMaxResults); err != nil {
