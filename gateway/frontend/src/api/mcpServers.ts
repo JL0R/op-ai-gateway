@@ -5,6 +5,11 @@ import { type Fetcher, buildQueryString, request, requestNoContent } from './tra
 
 export type McpServerKind = 'builtin_web_search' | 'builtin_images' | 'container';
 
+// One non-blocking finding about a saved builtin_images server
+// (portal.McpServerWarning): a model id the gateway does not know, one that
+// cannot generate images, or a default that cannot edit.
+export type McpServerWarning = { code: string; model: string };
+
 // Mirrors portal.McpServerDTO (internal/portal/service_mcp_servers.go). A secret
 // setting never appears in `settings`: the document carries `<key>_set: boolean`
 // instead (brave_api_key_set, searxng_auth_header_set).
@@ -21,6 +26,8 @@ export type McpServer = {
   container_id?: string;
   // Set only for a DuckDuckGo web search instance while the provider is blocked.
   provider_blocked_at?: string;
+  // Present only on the create/update response of a builtin_images server.
+  warnings?: McpServerWarning[];
   created_at: string;
   updated_at: string;
 };

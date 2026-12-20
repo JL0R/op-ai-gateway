@@ -6450,8 +6450,17 @@ const de = {
   mcpMaxResultsLabel: 'Maximale Treffer (1 bis 20)',
   mcpFetchMaxKiBLabel: 'Download-Grenze in KiB (64 bis 20480)',
   mcpImagesModelsLabel: 'Bildmodelle',
-  mcpImagesModelsHelp:
-    'Eine Modell-ID pro Zeile. Leer erlaubt jedes Bildmodell, das der Aufrufer nutzen darf.',
+  mcpImagesModelsHelp: 'Leer erlaubt jedes Bildmodell, das der Aufrufer nutzen darf.',
+  mcpImagesModelCanEdit: 'generieren + bearbeiten',
+  mcpImagesModelGenerateOnly: 'nur generieren',
+  mcpImageWarningUnknown: 'Im Gateway nicht bekannt',
+  mcpImageWarningNotImage: 'Kann keine Bilder erzeugen',
+  mcpImageWarningDefaultNoEdit: 'Kann nicht bearbeiten: edit_image ohne Modell schlägt fehl',
+  mcpImagesDefaultNotInList: 'Muss in der Liste der Bildmodelle stehen',
+  mcpImageWarningsSaved: (n: number) =>
+    n === 1
+      ? 'Gespeichert, mit 1 Hinweis zu Bildmodellen'
+      : `Gespeichert, mit ${n} Hinweisen zu Bildmodellen`,
   mcpImagesDefaultModelLabel: 'Standardmodell',
   mcpImagesDefaultModelHelp:
     'Wird genutzt, wenn der Aufruf kein Modell nennt; muss in der Liste stehen, sofern sie nicht leer ist.',
@@ -12425,7 +12434,15 @@ const en: PortalMessages = {
   mcpMaxResultsLabel: 'Maximum results (1 to 20)',
   mcpFetchMaxKiBLabel: 'Download cap in KiB (64 to 20480)',
   mcpImagesModelsLabel: 'Image models',
-  mcpImagesModelsHelp: 'One model id per line. Empty allows every image model the caller may use.',
+  mcpImagesModelsHelp: 'Empty allows every image model the caller may use.',
+  mcpImagesModelCanEdit: 'generate + edit',
+  mcpImagesModelGenerateOnly: 'generate only',
+  mcpImageWarningUnknown: 'Not known to the gateway',
+  mcpImageWarningNotImage: 'Cannot generate images',
+  mcpImageWarningDefaultNoEdit: 'Cannot edit: edit_image without a model fails',
+  mcpImagesDefaultNotInList: 'Must be one of the image models',
+  mcpImageWarningsSaved: (n: number) =>
+    n === 1 ? 'Saved with 1 image model note' : `Saved with ${n} image model notes`,
   mcpImagesDefaultModelLabel: 'Default model',
   mcpImagesDefaultModelHelp:
     'Used when the call names no model; must be in the list when that is not empty.',

@@ -8,14 +8,17 @@ import type {
   McpServerKind,
   McpServerRequest,
   McpTestResult,
+  ModelOption,
   WorkloadContainer,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { Field } from './shared/Field';
+import { useToast } from './shared/ToastProvider';
 import { SelectField } from './shared/SelectField';
 import { formatDate, formatPortalError } from './shared/format';
 import { McpSecretField, secretValue, untouched, type SecretState } from './McpSecretField';
 import { mcpKindLabel, mcpTestErrorLabel } from './shared/mcpLabels';
+import { McpImagesFields, mcpImageWarningText, type ImagesDraft } from './McpImagesFields';
 import {
   McpContainerFields,
   containerDraftSettings,
@@ -26,7 +29,11 @@ import {
 
 export type McpServerEditorApi = Pick<
   PortalApi,
-  'createMcpServer' | 'updateMcpServer' | 'testMcpServer' | 'listWorkloadContainers'
+  | 'createMcpServer'
+  | 'updateMcpServer'
+  | 'testMcpServer'
+  | 'listWorkloadContainers'
+  | 'manageModels'
 >;
 
 type Settings = Record<string, unknown>;
@@ -76,9 +83,6 @@ type WebSearchDraft = {
   fetchKib: string;
 };
 
-// The images kind's form state.
-type ImagesDraft = { models: string; defaultModel: string };
-
 // The stored fetch limit as loaded (0: none) and the KiB the form shows for it ('' for none).
 function storedFetch(stored: Settings): { bytes: number; kib: string } {
   const bytes = typeof stored.fetch_max_bytes === 'number' ? stored.fetch_max_bytes : 0;
@@ -100,7 +104,7 @@ function initialWebSearchDraft(stored: Settings): WebSearchDraft {
 
 function initialImagesDraft(stored: Settings): ImagesDraft {
   return {
-    models: strList(stored, 'models').join('\n'),
+    models: strList(stored, 'models'),
     defaultModel: str(stored, 'default_model'),
   };
 }
@@ -151,7 +155,11 @@ function webSearchSettings(d: WebSearchDraft, stored: Settings): Settings {
 }
 
 function imagesSettings(d: ImagesDraft): Settings {
-  return { models: lines(d.models), default_model: d.defaultModel.trim() };
+  const models: string[] = [];
+  for (const id of d.models) {
+    if (id.trim() !== '') models.push(id.trim());
+  }
+  return { models, default_model: d.defaultModel.trim() };
 }
 
 // The settings body: keys this form does not know are kept (a newer server may
@@ -214,6 +222,10 @@ export function McpServerEditor({
   );
   const [webSearch, setWebSearch] = useState(() => initialWebSearchDraft(stored));
   const [images, setImages] = useState(() => initialImagesDraft(stored));
+  // The gateway's model listing for the image model suggestions; null until
+  // read and when it cannot be (the fields then work as plain inputs).
+  const [listing, setListing] = useState<ModelOption[] | null>(null);
+  const { showInfo } = useToast();
 
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -242,6 +254,37 @@ export function McpServerEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isContainer, api]);
 
+  // The image kind suggests the gateway's models; a failed read is not shown.
+  const isImages = kind === 'builtin_images';
+  useEffect(() => {
+    if (!isImages) return;
+    let cancelled = false;
+    api
+      .manageModels()
+      .then((res) => {
+        if (!cancelled) setListing(res.data);
+      })
+      .catch(() => {
+        if (!cancelled) setListing(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isImages, api]);
+
+  // The saved images server may carry model warnings; they never block the save.
+  function noteWarnings(saved: McpServer) {
+    const found = saved.warnings ?? [];
+    if (found.length === 0) return;
+    showInfo(
+      [
+        t.mcpImageWarningsSaved(found.length),
+        ...found.map((w) => `${w.model}: ${mcpImageWarningText(t, w.code)}`),
+      ].join('\n'),
+    );
+  }
+
   const numbersValid =
     wholeInRange(callsPerMinute, 1, 600) && (!isWebSearch || webSearchNumbersValid(webSearch));
   const settingsReady = numbersValid && kindSettingsReady(kind, webSearch, container, creating);
@@ -267,7 +310,7 @@ export function McpServerEditor({
       };
       if (server) {
         const body: McpServerRequest = common;
-        await api.updateMcpServer(server.id, body);
+        noteWarnings(await api.updateMcpServer(server.id, body));
         onDone();
       } else {
         const created = await api.createMcpServer({
@@ -276,6 +319,7 @@ export function McpServerEditor({
           kind,
           ...(isContainer ? { container_id: container.containerId } : {}),
         });
+        noteWarnings(created);
         onCreated(created);
       }
     } catch (err) {
@@ -352,6 +396,7 @@ export function McpServerEditor({
         creating={creating}
         images={images}
         onImages={setImages}
+        listing={listing}
       />
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
         <Field
@@ -471,6 +516,7 @@ function McpKindFields({
   creating,
   images,
   onImages,
+  listing,
 }: Readonly<{
   t: Translation;
   kind: McpServerKind;
@@ -484,6 +530,7 @@ function McpKindFields({
   creating: boolean;
   images: ImagesDraft;
   onImages: (next: ImagesDraft) => void;
+  listing: ModelOption[] | null;
 }>): ReactNode {
   if (kind === 'builtin_web_search') {
     return (
@@ -507,7 +554,7 @@ function McpKindFields({
       />
     );
   }
-  return <McpImagesFields t={t} draft={images} onChange={onImages} />;
+  return <McpImagesFields t={t} draft={images} onChange={onImages} listing={listing} />;
 }
 
 function McpWebSearchFields({
@@ -621,33 +668,6 @@ function McpWebSearchFields({
           inputProps={{ min: MIN_FETCH_KIB, max: MAX_FETCH_KIB, step: 1 }}
         />
       </Box>
-    </>
-  );
-}
-
-function McpImagesFields({
-  t,
-  draft,
-  onChange,
-}: Readonly<{ t: Translation; draft: ImagesDraft; onChange: (next: ImagesDraft) => void }>) {
-  return (
-    <>
-      <Field
-        id="mcp-images-models"
-        label={t.mcpImagesModelsLabel}
-        value={draft.models}
-        onChange={(e) => onChange({ ...draft, models: e.target.value })}
-        helperText={t.mcpImagesModelsHelp}
-        multiline
-        minRows={2}
-      />
-      <Field
-        id="mcp-images-default-model"
-        label={t.mcpImagesDefaultModelLabel}
-        value={draft.defaultModel}
-        onChange={(e) => onChange({ ...draft, defaultModel: e.target.value })}
-        helperText={t.mcpImagesDefaultModelHelp}
-      />
     </>
   );
 }
