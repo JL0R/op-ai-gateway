@@ -1931,7 +1931,7 @@ type ModelDTO struct {
 	SpeechClone bool `json:"speech_clone"`
 	// Tools is false only when every known mapping of the model (or, for a
 	// group, every offerable member) reports no tool-calling support; unknown,
-	// missing or mixed counts as capable (#507, spec 17.1). The chat's MCP
+	// missing or mixed counts as capable (#507, MCP Gateway §16.1). The chat's MCP
 	// server picker is disabled for a false model. It is toolsFlagsByName's
 	// result and gates NO route.
 	Tools bool `json:"tools"`
