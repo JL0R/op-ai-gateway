@@ -4709,3 +4709,74 @@ func TestModeValidatorsAndTheEmulateMode(t *testing.T) {
 		}
 	}
 }
+
+// TestMappingImageEditDropFirstRoundTrip pins the sd-server workaround switch
+// through the portal service: create states it, the response DTO carries it,
+// a partial update with the pointer omitted keeps it (also across another edit),
+// and an explicit true/false sets it. It is config, not a metric, so it never
+// stamps metric provenance.
+func TestMappingImageEditDropFirstRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	svc, _ := newServerTestService(t, now)
+	ctx := context.Background()
+	server := createTestServer(t, svc, "S", "s.example.test")
+	app, err := svc.CreateApplication(ctx, ownerToken(), server.ID, CreateApplicationRequest{Type: routing.ProviderVLLM, Port: 8000, Scheme: "https"})
+	if err != nil {
+		t.Fatalf("create app: %v", err)
+	}
+
+	off, err := svc.CreateMapping(ctx, ownerToken(), app.ID, CreateMappingRequest{GatewayModelName: "off", AppModelName: "off-app"})
+	if err != nil {
+		t.Fatalf("CreateMapping (default): %v", err)
+	}
+	if off.ImageEditDropFirst {
+		t.Fatal("default image_edit_drop_first = true, want false")
+	}
+
+	created, err := svc.CreateMapping(ctx, ownerToken(), app.ID, CreateMappingRequest{GatewayModelName: "img", AppModelName: "img-app", ImageEditDropFirst: true})
+	if err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+	if !created.ImageEditDropFirst {
+		t.Fatal("created image_edit_drop_first = false, want true")
+	}
+	if created.MetricsSource != "" || created.MetricsUpdatedAt != nil {
+		t.Fatalf("the flag stamped metric provenance: %q %v", created.MetricsSource, created.MetricsUpdatedAt)
+	}
+
+	// Omitted pointer = unchanged, including across an unrelated edit.
+	renamed, err := svc.UpdateMapping(ctx, ownerToken(), created.ID, UpdateMappingRequest{GatewayModelName: strPtr("img2")})
+	if err != nil {
+		t.Fatalf("UpdateMapping (omitted): %v", err)
+	}
+	if !renamed.ImageEditDropFirst {
+		t.Fatal("an update that omits the flag cleared it")
+	}
+	f := false
+	cleared, err := svc.UpdateMapping(ctx, ownerToken(), created.ID, UpdateMappingRequest{ImageEditDropFirst: &f})
+	if err != nil {
+		t.Fatalf("UpdateMapping (false): %v", err)
+	}
+	if cleared.ImageEditDropFirst {
+		t.Fatal("explicit false did not clear the flag")
+	}
+	tr := true
+	set, err := svc.UpdateMapping(ctx, ownerToken(), off.ID, UpdateMappingRequest{ImageEditDropFirst: &tr})
+	if err != nil {
+		t.Fatalf("UpdateMapping (true): %v", err)
+	}
+	if !set.ImageEditDropFirst || set.MetricsSource != "" {
+		t.Fatalf("explicit true = flag %v source %q, want true and no provenance", set.ImageEditDropFirst, set.MetricsSource)
+	}
+	list, err := svc.ListMappings(ctx, ownerToken(), app.ID)
+	if err != nil {
+		t.Fatalf("ListMappings: %v", err)
+	}
+	got := map[string]bool{}
+	for _, m := range list.Data {
+		got[m.ID] = m.ImageEditDropFirst
+	}
+	if !got[off.ID] || got[created.ID] {
+		t.Fatalf("listed flags = %v, want %s true and %s false", got, off.ID, created.ID)
+	}
+}

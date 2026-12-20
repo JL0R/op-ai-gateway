@@ -186,6 +186,7 @@ var migrations = []migration{
 	{version: 150, name: "mcp_signing_keys", up: migration150Up},
 	{version: 151, name: "chat_pending_approval", up: migration151Up},
 	{version: 152, name: "mcp_oauth", up: migration152Up},
+	{version: 153, name: "mapping_image_edit_drop_first", up: migration153Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6621,4 +6622,13 @@ func migration152Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration153Up adds model_mappings.image_edit_drop_first: 1 when the image-edit
+// relay must work around the sd-server build whose /v1/images/edits answer leads
+// with the source image (it asks for one extra image and drops the first), 0
+// otherwise and for every existing mapping. It is operator config, not a metric.
+// addColumnIfMissing keeps the migration re-runnable.
+func migration153Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "model_mappings", "image_edit_drop_first integer not null default 0")
 }

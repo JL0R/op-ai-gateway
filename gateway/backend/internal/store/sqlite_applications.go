@@ -202,8 +202,9 @@ func (s *SQLiteStore) CreateMapping(ctx context.Context, mapping routing.ModelMa
 			energy_wh_per_token, metrics_locked, metrics_updated_at, metrics_source,
 			max_concurrency, recommended_concurrency, gen_tokens_per_second_at_capacity,
 			audio_rate_x, audio_ttfa_ms, audio_realtime_concurrency, audio_concurrency_limit, audio_metrics_updated_at,
+			image_edit_drop_first,
 			created_at, updated_at
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		mapping.ID,
 		mapping.ApplicationID,
 		mapping.GatewayModelName,
@@ -225,6 +226,7 @@ func (s *SQLiteStore) CreateMapping(ctx context.Context, mapping routing.ModelMa
 		mapping.AudioRealtimeConcurrency,
 		mapping.AudioConcurrencyLimit,
 		mapping.AudioMetricsUpdatedAt,
+		mapping.ImageEditDropFirst,
 		mapping.CreatedAt,
 		mapping.UpdatedAt,
 	)
@@ -292,6 +294,7 @@ func (s *SQLiteStore) UpdateMapping(ctx context.Context, mapping routing.ModelMa
 			max_concurrency = ?, recommended_concurrency = ?, gen_tokens_per_second_at_capacity = ?,
 			audio_rate_x = ?, audio_ttfa_ms = ?, audio_realtime_concurrency = ?,
 			audio_concurrency_limit = ?, audio_metrics_updated_at = ?,
+			image_edit_drop_first = ?,
 			updated_at = ?
 		where id = ?`,
 		mapping.ApplicationID,
@@ -314,6 +317,7 @@ func (s *SQLiteStore) UpdateMapping(ctx context.Context, mapping routing.ModelMa
 		mapping.AudioRealtimeConcurrency,
 		mapping.AudioConcurrencyLimit,
 		mapping.AudioMetricsUpdatedAt,
+		mapping.ImageEditDropFirst,
 		mapping.UpdatedAt,
 		mapping.ID,
 	)
@@ -370,6 +374,7 @@ func (s *SQLiteStore) UpdateMappingEditable(ctx context.Context, mapping routing
 		update model_mappings
 		set application_id = ?, gateway_model_name = ?, app_model_name = ?, status = ?,
 			metrics_locked = ?, updated_at = ?,
+			image_edit_drop_first = coalesce(?, image_edit_drop_first),
 			gen_tokens_per_second = coalesce(?, gen_tokens_per_second),
 			prompt_tokens_per_second = coalesce(?, prompt_tokens_per_second),
 			load_time_ms = coalesce(?, load_time_ms),
@@ -392,6 +397,8 @@ func (s *SQLiteStore) UpdateMappingEditable(ctx context.Context, mapping routing
 		mapping.Status,
 		mapping.MetricsLocked,
 		mapping.UpdatedAt,
+		// sanitizeArgs only maps a plain bool, not a *bool, so the pointer carries 0/1.
+		ptrWhen(metrics.ImageEditDropFirst, boolInt(mapping.ImageEditDropFirst)),
 		ptrWhen(metrics.GenTokensPerSecond, mapping.GenTokensPerSecond),
 		ptrWhen(metrics.PromptTokensPerSecond, mapping.PromptTokensPerSecond),
 		ptrWhen(metrics.LoadTimeMS, mapping.LoadTimeMS),
@@ -624,6 +631,7 @@ func (s *SQLiteStore) MappingByID(ctx context.Context, id string) (routing.Model
 			energy_wh_per_token, metrics_locked, metrics_updated_at, metrics_source,
 			max_concurrency, recommended_concurrency, gen_tokens_per_second_at_capacity,
 			audio_rate_x, audio_ttfa_ms, audio_realtime_concurrency, audio_concurrency_limit, audio_metrics_updated_at,
+			image_edit_drop_first,
 			created_at, updated_at
 		from model_mappings
 		where id = ?`, id)
@@ -637,6 +645,7 @@ func (s *SQLiteStore) MappingsByApplication(ctx context.Context, applicationID s
 			energy_wh_per_token, metrics_locked, metrics_updated_at, metrics_source,
 			max_concurrency, recommended_concurrency, gen_tokens_per_second_at_capacity,
 			audio_rate_x, audio_ttfa_ms, audio_realtime_concurrency, audio_concurrency_limit, audio_metrics_updated_at,
+			image_edit_drop_first,
 			created_at, updated_at
 		from model_mappings
 		where application_id = ?
@@ -655,6 +664,7 @@ func (s *SQLiteStore) MappingsByServer(ctx context.Context, serverID string) ([]
 			m.energy_wh_per_token, m.metrics_locked, m.metrics_updated_at, m.metrics_source,
 			m.max_concurrency, m.recommended_concurrency, m.gen_tokens_per_second_at_capacity,
 			m.audio_rate_x, m.audio_ttfa_ms, m.audio_realtime_concurrency, m.audio_concurrency_limit, m.audio_metrics_updated_at,
+			m.image_edit_drop_first,
 			m.created_at, m.updated_at
 		from model_mappings m
 		join applications a on a.id = m.application_id
@@ -686,6 +696,7 @@ func (s *SQLiteStore) ActiveMappingsForModel(ctx context.Context, gatewayModel s
 			m.energy_wh_per_token, m.metrics_locked, m.metrics_updated_at, m.metrics_source,
 			m.max_concurrency, m.recommended_concurrency, m.gen_tokens_per_second_at_capacity,
 			m.audio_rate_x, m.audio_ttfa_ms, m.audio_realtime_concurrency, m.audio_concurrency_limit, m.audio_metrics_updated_at,
+			m.image_edit_drop_first,
 			m.created_at, m.updated_at,
 			lp.verdict
 		from model_mappings m
@@ -740,6 +751,7 @@ func scanMappingCandidate(row rowScanner) (routing.MappingCandidate, error) {
 		proxyExcluded        int64
 		liveTimings          int64
 		mapLocked            int64
+		mapDropFirst         int64
 		mapUpdatedNil        sql.NullTime
 		mapAudio             mappingAudioScan
 		// liveProgressVerdict is the joined model_mapping_capabilities.verdict
@@ -771,6 +783,7 @@ func scanMappingCandidate(row rowScanner) (routing.MappingCandidate, error) {
 		&c.Mapping.EnergyWhPerToken, &mapLocked, &mapUpdatedNil, &c.Mapping.MetricsSource,
 		&c.Mapping.MaxConcurrency, &c.Mapping.RecommendedConcurrency, &c.Mapping.GenTokensPerSecondAtCapacity,
 		&mapAudio.rateX, &mapAudio.ttfaMS, &c.Mapping.AudioRealtimeConcurrency, &c.Mapping.AudioConcurrencyLimit, &mapAudio.updatedAt,
+		&mapDropFirst,
 		&c.Mapping.CreatedAt, &c.Mapping.UpdatedAt,
 		&liveProgressVerdict,
 	)
@@ -784,6 +797,7 @@ func scanMappingCandidate(row rowScanner) (routing.MappingCandidate, error) {
 	c.Application.ProxyExcluded = proxyExcluded != 0
 	c.Application.ResponsesLiveTimingsEnabled = liveTimings != 0
 	c.Mapping.MetricsLocked = mapLocked != 0
+	c.Mapping.ImageEditDropFirst = mapDropFirst != 0
 	// The boundary conversion: c.LiveProgressSupport comes from the JOINED
 	// capability row, via the same routing.LiveProgressSupportFromVerdict
 	// MemoryStore's mirror also calls. It lives on the CANDIDATE, not on
@@ -927,7 +941,7 @@ func (a mappingAudioScan) apply(m *routing.ModelMapping) {
 
 func scanMapping(row rowScanner) (routing.ModelMapping, error) {
 	var mapping routing.ModelMapping
-	var locked int64
+	var locked, dropFirst int64
 	var updatedNil sql.NullTime
 	var audio mappingAudioScan
 	err := row.Scan(
@@ -952,6 +966,7 @@ func scanMapping(row rowScanner) (routing.ModelMapping, error) {
 		&mapping.AudioRealtimeConcurrency,
 		&mapping.AudioConcurrencyLimit,
 		&audio.updatedAt,
+		&dropFirst,
 		&mapping.CreatedAt,
 		&mapping.UpdatedAt,
 	)
@@ -962,6 +977,7 @@ func scanMapping(row rowScanner) (routing.ModelMapping, error) {
 		return routing.ModelMapping{}, fmt.Errorf("scan mapping: %w", err)
 	}
 	mapping.MetricsLocked = locked != 0
+	mapping.ImageEditDropFirst = dropFirst != 0
 	if updatedNil.Valid {
 		t := updatedNil.Time
 		mapping.MetricsUpdatedAt = &t

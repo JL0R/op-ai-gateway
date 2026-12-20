@@ -1119,6 +1119,15 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		return
 	}
 
+	// A 2xx image-edit answer under the per-mapping sd-server workaround is read
+	// whole, bounded, and relayed without its first data item -- see
+	// relayImageEditDropFirst. An edit never streams, so the total timeout above
+	// bounds the read.
+	if rel.dropFirstImage != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		s.relayImageEditDropFirst(w, r, ex, resp, rel)
+		return
+	}
+
 	// The same for a non-2xx from the SPEECH upstream (audio.cpp), gated just as
 	// narrowly: a 2xx audio/wav still streams through the copier below. audio.cpp
 	// already answers with an OpenAI-shaped object, which the relay passes through
@@ -1672,6 +1681,12 @@ type nativeRelay struct {
 	// whose upstreamBody is the history without the opaque blobs, so a second
 	// refusal is relayed rather than retried again.
 	foreignRetried bool
+	// dropFirstImage hands a 2xx image-edit answer to the buffered
+	// relayImageEditDropFirst instead of the copier: set by relayImageEdit only
+	// when the per-mapping sd-server workaround applies (imageEditDropFirstN),
+	// with the client's n and the n the rebuilt form asked for. Nil on every other
+	// relay, and a non-2xx answer keeps relayImagesUpstreamError.
+	dropFirstImage *imageEditDropFirst
 	// hosted is the hosted web search running on this relay (relayHostedNative):
 	// its upstreamBody carries the injected tools, the replayed history gets the
 	// hosted edit (sanitizeSwitchHistoryFor), and a 2xx answer is handed to the

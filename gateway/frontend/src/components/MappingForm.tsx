@@ -86,6 +86,9 @@ export type MappingFormValues = {
    */
   capability_verdicts?: Record<string, CapabilityVerdictInput>;
   metrics_locked: boolean;
+  // The sd-server edit workaround, emitted only when the operator changed it
+  // from the seed (an operator-owned column, so omission leaves it as stored).
+  image_edit_drop_first?: boolean;
   max_concurrency?: number;
   recommended_concurrency?: number;
   gen_tokens_per_second_at_capacity?: number;
@@ -411,6 +414,8 @@ export function MappingForm({
   const [rerankCapableSeed] = useState<CapabilityChoice>(() => capabilitySeed(row, 'rerank'));
   const [rerankCapable, setRerankCapable] = useState<CapabilityChoice>(rerankCapableSeed);
   const [metricsLocked, setMetricsLocked] = useState(() => row?.metrics_locked ?? false);
+  const [imageEditDropFirstSeed] = useState(() => row?.image_edit_drop_first ?? false);
+  const [imageEditDropFirst, setImageEditDropFirst] = useState(imageEditDropFirstSeed);
   const [maxConcurrency, setMaxConcurrency] = useState(() => text(row?.max_concurrency));
   const [recommendedConcurrency, setRecommendedConcurrency] = useState(() =>
     text(row?.recommended_concurrency),
@@ -615,6 +620,9 @@ export function MappingForm({
       ...audioMetricsBody(audio, audioSeed),
       ...capabilities,
       ...reasoningBody,
+      ...(imageEditDropFirst === imageEditDropFirstSeed
+        ? {}
+        : { image_edit_drop_first: imageEditDropFirst }),
       metrics_locked: metricsLocked,
     });
   }
@@ -1147,6 +1155,20 @@ export function MappingForm({
           }
           label={t.mappingMetricsLocked}
         />
+        {/* The form does not know the application's API flavors, so the switch
+            is always offered; the hint says where it applies. */}
+        <FormControlLabel
+          control={
+            <Checkbox
+              checked={imageEditDropFirst}
+              onChange={(e) => setImageEditDropFirst(e.target.checked)}
+            />
+          }
+          label={t.mappingImageEditDropFirst}
+        />
+        <Typography variant="caption" color="text.secondary" sx={{ mt: -1 }}>
+          {t.mappingImageEditDropFirstHint}
+        </Typography>
       </Box>
       <Box sx={{ display: 'flex', gap: 1.5 }}>
         <Button type="submit" variant="contained" disabled={busy}>

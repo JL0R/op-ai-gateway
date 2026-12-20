@@ -46,6 +46,7 @@ erDiagram
         int recommended_concurrency
         float gen_tokens_per_second_at_capacity
         bool metrics_locked
+        bool image_edit_drop_first
     }
     MODEL_MAPPING_CAPABILITY {
         string capability "mtp | live_progress | vision | speculation_observed | ..."
@@ -60,6 +61,14 @@ erDiagram
         string min_speed_fallback "error/ignore"
     }
 ```
+
+**`ImageEditDropFirst`** (`image_edit_drop_first`) is an operator-owned switch on
+the mapping, default off, for an `sd-server` build whose first `/v1/images/edits`
+item is the source image. It is configuration like `status` and `app_model_name`,
+**not** a metric: it sits outside the `metrics_locked` group and no probe or
+benchmark writer touches it. Routing does not read it; the edit relay does, and
+what it does with it is described once in [Compatibility & Inference
+§3.5](compatibility-and-inference.md#35-openai-images-edits) (item 7).
 
 A **`MappingCandidate`** (`internal/routing/store.go`) is the join of the three:
 one routable path for a public *gateway model name*. `Store.ActiveMappingsForModel(ctx,

@@ -1378,6 +1378,9 @@ func (m *MemoryStore) UpdateMappingEditable(_ context.Context, mapping ModelMapp
 	existing.Status = mapping.Status
 	existing.MetricsLocked = mapping.MetricsLocked
 	existing.UpdatedAt = mapping.UpdatedAt
+	if metrics.ImageEditDropFirst {
+		existing.ImageEditDropFirst = mapping.ImageEditDropFirst
+	}
 	if metrics.GenTokensPerSecond {
 		existing.GenTokensPerSecond = mapping.GenTokensPerSecond
 	}

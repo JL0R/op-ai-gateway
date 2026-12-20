@@ -510,6 +510,11 @@ type Server struct {
 	Cipher                   *capture.Cipher
 	captureMaxBytes          int
 	maxImageEditBodyBytes    int64 // multipart read cap of POST /v1/images/edits, defaulted in New; a bare &Server{} leaves it 0, which imageEditBodyLimit reads as the default
+	// imageEditResponseBytes is the read cap of a 2xx edit answer the drop-first
+	// workaround rewrites (relayImageEditDropFirst). It is no setting: 0 -- every
+	// Server New builds -- reads as imageEditDropFirstMaxResponseBytes, and only a
+	// test lowers it, to reach the over-cap branch without a 256 MiB body.
+	imageEditResponseBytes int64
 	// mcp is the MCP gateway core behind /mcp and /mcp/<slug>, nil without a
 	// portal (the routes then answer 404). mcpDirectory is the module switch and
 	// effective-set source handleMCP and its re-check read (the portal; a test

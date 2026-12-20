@@ -990,7 +990,10 @@ no LLM path changed.
 
 **`/v1/images/edits` records on the same rails, with two differences worth
 stating.** The unit is the same (`image`), the quantity is the same
-response-sourced count of produced `b64_json` entries, and a failure leaves it
+response-sourced count of produced `b64_json` entries (under the per-mapping
+drop-first workaround, the count in the body written to the client; see
+[Compatibility & Inference §3.5](compatibility-and-inference.md#35-openai-images-edits),
+item 7), and a failure leaves it
 `0`. What it counts is **output** images only: the source image(s) and the mask an
 edit carries are **unmetered**, so a two-input edit bills like a zero-input
 generation. And the row's `provider_path` is `/v1/images/edits`, not the
@@ -1930,7 +1933,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-152-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-153-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2434,7 +2437,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-152-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-153-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open

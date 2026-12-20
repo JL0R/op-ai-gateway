@@ -75,11 +75,13 @@ const malformedMultipartBodyMessage = "malformed multipart body"
 // imageEditForm is what the handler needs out of an edit's multipart form before
 // it can route the request: the routing model, the fields the validation twin
 // checks, and whether a source image and a mask arrived. It is deliberately NOT a
-// general form decoding -- every other field (n, size, output_format, the
+// general form decoding -- every other field (size, output_format, the
 // extra-args prompt block that carries strength, ...) is the client's own business
 // and reaches the upstream unexamined, exactly as the generations endpoint's JSON
 // does. (The mask is the one part with a meaning of its own: its alpha is
-// converted, see convertImageEditMask.)
+// converted, see convertImageEditMask. n is read only for the per-mapping
+// drop-first workaround, imageEditDropFirstN; it is never validated, and a form
+// the workaround does not apply to relays it as the client sent it.)
 type imageEditForm struct {
 	// boundary is the multipart boundary of the CLIENT's body, kept so a body
 	// that has to be rebuilt can be read back with the same reader.
@@ -99,6 +101,13 @@ type imageEditForm struct {
 	// parse). Whether there is one is all the parse says; convertImageEditMask
 	// reads it.
 	masks int
+	// n is the value of the client's n field as sent, read to at most
+	// maxImageEditNFieldBytes+1 bytes (a longer one is unusable by length), and
+	// nParts how many n parts the form carried (0 = absent). Neither is ever a
+	// refusal: they only decide whether the drop-first workaround applies
+	// (requestedN).
+	n      string
+	nParts int
 }
 
 func (f imageEditForm) routingModel() string { return strings.TrimSpace(f.model) }
@@ -303,9 +312,9 @@ func parseImageEditForm(contentType string, raw []byte) (imageEditForm, error) {
 }
 
 // readPart reads one part of the form into f, by the field it is: the four text
-// fields are read and kept, the image and mask parts are counted and skipped, and
-// any other part is skipped untouched. seen is the set of the single-use fields
-// (the four text ones and mask) already met.
+// fields are read and kept, the image and mask parts are counted and skipped, n is
+// recorded (readNField), and any other part is skipped untouched. seen is the set
+// of the single-use fields (the four text ones and mask) already met.
 func (f *imageEditForm) readPart(part *multipart.Part, seen map[string]bool) error {
 	name := part.FormName()
 	switch name {
@@ -318,6 +327,8 @@ func (f *imageEditForm) readPart(part *multipart.Part, seen map[string]bool) err
 			return err
 		}
 		return countNonEmptyPart(part, &f.masks)
+	case "n":
+		return f.readNField(part)
 	default:
 		_, err := discardImageEditPart(part)
 		return err
@@ -344,6 +355,23 @@ func (f *imageEditForm) readTextField(part *multipart.Part, name string, seen ma
 	case "stream":
 		f.stream = value
 	}
+	return nil
+}
+
+// readNField records one n part: its value, bounded, and that it was there. It
+// refuses nothing a skipped part would not (a part that breaks off is a malformed
+// body either way): a repeated or overlong n is relayed as before, and only keeps
+// the drop-first workaround from applying (requestedN).
+func (f *imageEditForm) readNField(part *multipart.Part) error {
+	f.nParts++
+	b, err := io.ReadAll(io.LimitReader(part, maxImageEditNFieldBytes+1))
+	if err != nil {
+		return invalidImageEdit(malformedMultipartBodyMessage)
+	}
+	if _, err := discardImageEditPart(part); err != nil {
+		return err
+	}
+	f.n = string(b)
 	return nil
 }
 
@@ -450,12 +478,15 @@ func imageEditNeedsModelRewrite(target routing.Target, formModel string) bool {
 
 // imageEditRebuild says what rebuildImageEditBody changes in a form: the value of
 // its model field when model is set, the content of its mask part when mask is
-// set, and -- when canonical is set (an sglang_omni target) -- the headers of every
-// other part, rebuilt by sglangOmniEditPartHeader. Whatever it leaves unset is
-// copied as the client sent it.
+// set, the value of its n field when n is set (the drop-first workaround,
+// imageEditDropFirstN -- an n field is appended when the form had none), and --
+// when canonical is set (an sglang_omni target) -- the headers of every other
+// part, rebuilt by sglangOmniEditPartHeader. Whatever it leaves unset is copied
+// as the client sent it.
 type imageEditRebuild struct {
 	model     string
 	mask      []byte
+	n         string
 	canonical bool
 }
 
@@ -595,6 +626,7 @@ func rebuildImageEditBody(raw []byte, boundary string, rb imageEditRebuild) ([]b
 	var out bytes.Buffer
 	out.Grow(len(raw) + len(rb.model) + len(rb.mask) + 512)
 	mw := multipart.NewWriter(&out)
+	sawN := false
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -603,8 +635,14 @@ func rebuildImageEditBody(raw []byte, boundary string, rb imageEditRebuild) ([]b
 		if err != nil {
 			return nil, "", fmt.Errorf("read part: %w", err)
 		}
+		sawN = sawN || part.FormName() == "n"
 		if err := writeRebuiltPart(mw, part, rb); err != nil {
 			return nil, "", err
+		}
+	}
+	if rb.n != "" && !sawN {
+		if err := mw.WriteField("n", rb.n); err != nil {
+			return nil, "", fmt.Errorf("write n field: %w", err)
 		}
 	}
 	if err := mw.Close(); err != nil {
@@ -614,14 +652,21 @@ func rebuildImageEditBody(raw []byte, boundary string, rb imageEditRebuild) ([]b
 }
 
 // writeRebuiltPart writes one part of the client's form into the rebuilt body: the
-// model field with rb.model for its value when that is set, the mask part with the
-// converted rb.mask for its content when that is set, and every other part with its
-// bytes as the client sent them and its headers as the client sent them -- or, under
-// rb.canonical, rebuilt by sglangOmniEditPartHeader.
+// model field with rb.model for its value when that is set, the n field with rb.n
+// for its value when that is set, the mask part with the converted rb.mask for its
+// content when that is set, and every other part with its bytes as the client sent
+// them and its headers as the client sent them -- or, under rb.canonical, rebuilt
+// by sglangOmniEditPartHeader.
 func writeRebuiltPart(mw *multipart.Writer, part *multipart.Part, rb imageEditRebuild) error {
 	if rb.model != "" && part.FormName() == "model" {
 		if err := mw.WriteField("model", rb.model); err != nil {
 			return fmt.Errorf("write model field: %w", err)
+		}
+		return nil
+	}
+	if rb.n != "" && part.FormName() == "n" {
+		if err := mw.WriteField("n", rb.n); err != nil {
+			return fmt.Errorf("write n field: %w", err)
 		}
 		return nil
 	}
@@ -680,9 +725,12 @@ func writeConvertedMaskPart(mw *multipart.Writer, mask []byte) error {
 // maskPNG is its sd luminance conversion (convertImageEditMask). Either makes the
 // body be rebuilt ONCE with all of its changes (rebuildImageEditBody), sent with
 // its own Content-Type; a no-mask edit whose model needs no rewrite stays
-// verbatim. An sglang_omni target is the exception: its form is checked for a
-// source the upstream would resolve itself (sglangOmniEditSourceRefusal, 400
-// images.source_unsupported) and always rebuilt, every part's headers written by
+// verbatim. The drop-first workaround (imageEditDropFirstN) is a third change: it
+// rewrites (or adds) the n field, and its answer is relayed by
+// relayImageEditDropFirst. An sglang_omni target is the exception: its form is
+// checked for a source the upstream would resolve itself
+// (sglangOmniEditSourceRefusal, 400 images.source_unsupported) and always
+// rebuilt, every part's headers written by
 // the gateway (sglangOmniEditPartHeader). nativeRelay.raw stays the client's bytes either way: that is what
 // capture records. The relay names the edits endpoint, so the upstream path AND
 // the usage row's provider_path are /v1/images/edits -- left unset, the endpoint
@@ -730,7 +778,9 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 		pfReq:       req,
 		endpoint:    endpointImagesEdit,
 		contentType: r.Header.Get(contentTypeHeader),
-		reselect:    relayAgain(req, func(again inference.Request) { s.relayImageEdit(w, r, token, again, form, raw, maskPNG) }),
+		// A re-selected attempt runs this whole function again, so whether the
+		// drop-first workaround applies is decided anew for the target it picks.
+		reselect: relayAgain(req, func(again inference.Request) { s.relayImageEdit(w, r, token, again, form, raw, maskPNG) }),
 	}
 	sent := len(raw)
 	// The converted mask is sd-server's luminance mask. A GitHub Copilot target
@@ -745,7 +795,14 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 	if imageEditNeedsModelRewrite(target, form.model) {
 		rebuild.model = target.ProviderModel
 	}
-	if rebuild.model != "" || rebuild.mask != nil || rebuild.canonical {
+	// The per-mapping sd-server workaround (imageEditDropFirstN): one image more
+	// is asked for, and the first item of the answer is dropped on the way back
+	// (relayImageEditDropFirst).
+	if requested, sendN, apply := imageEditDropFirstN(form, s.imageEditDropFirstEnabled(r.Context(), target)); apply {
+		rebuild.n = strconv.Itoa(sendN)
+		rel.dropFirstImage = &imageEditDropFirst{requestedN: requested, sentN: sendN}
+	}
+	if rebuild.model != "" || rebuild.mask != nil || rebuild.n != "" || rebuild.canonical {
 		body, contentType, err := rebuildImageEditBody(raw, form.boundary, rebuild)
 		if err != nil {
 			// Not expected for a body parseImageEditForm accepted: it walked every
