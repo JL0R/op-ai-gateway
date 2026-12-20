@@ -3,7 +3,7 @@
 
 import { useState } from 'react';
 import { Alert, Box, Button, Link, Paper, Typography } from '@mui/material';
-import { PortalApiError } from '../api';
+import { PortalApiError, type OAuthConsentRequest, type OAuthParentToken } from '../api';
 import type { Locale } from '../i18n';
 import type { PortalApi, Translation } from './shared/types';
 import { formatPortalError } from './shared/format';
@@ -55,10 +55,7 @@ export function OAuthConsent({
   const candidates = [...(data?.parent_tokens ?? [])].sort(
     (a, b) => Number(b.covers_resource) - Number(a.covers_resource),
   );
-  // A single candidate is preselected; with several the user chooses. A choice the (re)fetched
-  // request no longer offers does not count.
-  const chosenOffered = candidates.some((c) => c.id === chosen) ? chosen : '';
-  const parentId = chosenOffered || (candidates.length === 1 ? candidates[0].id : '');
+  const parentId = preselectedParent(candidates, chosen);
 
   async function decide(allow: boolean) {
     setBusy(true);
@@ -73,20 +70,13 @@ export function OAuthConsent({
     } catch (err) {
       if (err instanceof PortalApiError && err.code === 'oauth.request_not_found') {
         setDecidedGone(true);
-      } else if (err instanceof PortalApiError && err.code === 'mcp.module_disabled') {
-        setError(t.oauthConsentModuleDisabled);
       } else {
-        setError(formatPortalError(err, t));
+        setError(decideErrorMessage(err, t));
       }
       setBusy(false);
     }
   }
 
-  const gone = request.error instanceof PortalApiError && request.error.status === 404;
-  // The consent routes answer 409 mcp.module_disabled while MCP is off; the shared label speaks
-  // to an administrator, this page to the user connecting an application.
-  const moduleOff =
-    request.error instanceof PortalApiError && request.error.code === 'mcp.module_disabled';
   let body;
   if (redirecting) {
     // A private-use redirect (vscode://…) leaves this page open: say that it can be closed.
@@ -107,121 +97,26 @@ export function OAuthConsent({
       </Alert>
     );
   } else if (request.status === 'error') {
+    body = <RequestErrorAlert t={t} error={request.error} />;
+  } else if (data) {
     body = (
-      <Alert severity="error" role="alert">
-        {gone && t.oauthConsentRequestGone}
-        {moduleOff && t.oauthConsentModuleDisabled}
-        {!gone && !moduleOff && formatPortalError(request.error, t)}
-      </Alert>
+      <ConsentForm
+        t={t}
+        data={data}
+        candidates={candidates}
+        parentId={parentId}
+        onChoose={setChosen}
+        onReload={() => void request.reload()}
+        error={error}
+        busy={busy}
+        onDecide={(allow) => void decide(allow)}
+      />
     );
-  } else if (!data) {
+  } else {
     body = (
       <Typography role="status" variant="body2" color="text.secondary">
         {t.oauthConsentLoading}
       </Typography>
-    );
-  } else {
-    const resourceLabel = data.server_name || t.oauthConsentResourceAggregate;
-    const parent = candidates.find((c) => c.id === parentId);
-    let coverageHint = '';
-    if (parent && !parent.covers_resource) {
-      coverageHint = data.server_slug
-        ? t.oauthConsentNotCovering(data.server_name || data.server_slug)
-        : t.oauthConsentNoServers;
-    }
-    body = (
-      <Box sx={{ display: 'grid', gap: 2 }}>
-        <Typography variant="body1">{t.oauthConsentIntro(data.client_name)}</Typography>
-        <Box component="dl" sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: 1, m: 0 }}>
-          <Typography component="dt" variant="body2" color="text.secondary">
-            {t.oauthConsentClientLabel}
-          </Typography>
-          <Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>
-            {data.client_name}
-          </Typography>
-          <Typography component="dt" variant="body2" color="text.secondary">
-            {t.oauthConsentRedirectHostLabel}
-          </Typography>
-          <Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>
-            {data.redirect_host}
-          </Typography>
-          <Typography component="dt" variant="body2" color="text.secondary">
-            {t.oauthConsentResourceLabel}
-          </Typography>
-          <Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>
-            {resourceLabel}
-            <Typography
-              component="span"
-              variant="caption"
-              color="text.secondary"
-              sx={{ display: 'block' }}
-            >
-              {data.resource}
-            </Typography>
-          </Typography>
-        </Box>
-        <Typography variant="caption" color="text.secondary">
-          {t.oauthConsentClientHint}
-        </Typography>
-        {candidates.length === 0 ? (
-          <Alert
-            severity="warning"
-            action={
-              <Button color="inherit" size="small" onClick={() => void request.reload()}>
-                {t.oauthConsentReload}
-              </Button>
-            }
-          >
-            {t.oauthConsentNoToken}{' '}
-            <Link href={import.meta.env.BASE_URL} target="_blank" rel="noreferrer">
-              {t.oauthConsentCreateToken}
-            </Link>
-          </Alert>
-        ) : (
-          <SelectField
-            id="oauth-parent-token"
-            label={t.oauthConsentParentLabel}
-            value={parentId}
-            onChange={(e) => setChosen(e.target.value)}
-            helperText={t.oauthConsentParentNote}
-          >
-            <option value="" disabled>
-              —
-            </option>
-            {candidates.map((c) => {
-              const name = c.project_name ? `${c.name} (${c.project_name})` : c.name;
-              return (
-                <option key={c.id} value={c.id}>
-                  {c.covers_resource ? name : `${name} · ${t.oauthConsentNotCoveringMark}`}
-                </option>
-              );
-            })}
-          </SelectField>
-        )}
-        {coverageHint && <Alert severity="warning">{coverageHint}</Alert>}
-        {error && (
-          <Alert severity="error" role="alert">
-            {error}
-          </Alert>
-        )}
-        <Box sx={{ display: 'flex', gap: 1.5 }}>
-          <Button
-            variant="contained"
-            disabled={busy || parentId === ''}
-            onClick={() => void decide(true)}
-          >
-            {t.oauthConsentAllow}
-          </Button>
-          <Button
-            variant="outlined"
-            color="secondary"
-            disabled={busy}
-            onClick={() => void decide(false)}
-          >
-            {t.oauthConsentDeny}
-          </Button>
-        </Box>
-      </Box>
     );
   }
 
@@ -246,6 +141,173 @@ export function OAuthConsent({
         </Typography>
         {body}
       </Paper>
+    </Box>
+  );
+}
+
+// A single candidate is preselected; with several the user chooses. A choice the (re)fetched
+// request no longer offers does not count.
+function preselectedParent(candidates: readonly OAuthParentToken[], chosen: string): string {
+  if (candidates.some((c) => c.id === chosen)) return chosen;
+  return candidates.length === 1 ? candidates[0].id : '';
+}
+
+function decideErrorMessage(err: unknown, t: Translation): string {
+  if (err instanceof PortalApiError && err.code === 'mcp.module_disabled') {
+    return t.oauthConsentModuleDisabled;
+  }
+  return formatPortalError(err, t);
+}
+
+// The warning under a chosen parent token that cannot use the requested resource (yet).
+function coverageHint(
+  t: Translation,
+  data: OAuthConsentRequest,
+  parent: OAuthParentToken | undefined,
+): string {
+  if (!parent || parent.covers_resource) return '';
+  return data.server_slug
+    ? t.oauthConsentNotCovering(data.server_name || data.server_slug)
+    : t.oauthConsentNoServers;
+}
+
+function candidateLabel(t: Translation, c: OAuthParentToken): string {
+  const name = c.project_name ? `${c.name} (${c.project_name})` : c.name;
+  return c.covers_resource ? name : `${name} · ${t.oauthConsentNotCoveringMark}`;
+}
+
+// The request could not be loaded.
+function RequestErrorAlert({ t, error }: Readonly<{ t: Translation; error: unknown }>) {
+  const gone = error instanceof PortalApiError && error.status === 404;
+  // The consent routes answer 409 mcp.module_disabled while MCP is off; the shared label speaks
+  // to an administrator, this page to the user connecting an application.
+  const moduleOff = error instanceof PortalApiError && error.code === 'mcp.module_disabled';
+  return (
+    <Alert severity="error" role="alert">
+      {gone && t.oauthConsentRequestGone}
+      {moduleOff && t.oauthConsentModuleDisabled}
+      {!gone && !moduleOff && formatPortalError(error, t)}
+    </Alert>
+  );
+}
+
+// The loaded request: what asks for access, the parent-token choice and the decision buttons.
+function ConsentForm({
+  t,
+  data,
+  candidates,
+  parentId,
+  onChoose,
+  onReload,
+  error,
+  busy,
+  onDecide,
+}: Readonly<{
+  t: Translation;
+  data: OAuthConsentRequest;
+  candidates: readonly OAuthParentToken[];
+  parentId: string;
+  onChoose: (id: string) => void;
+  onReload: () => void;
+  error: string;
+  busy: boolean;
+  onDecide: (allow: boolean) => void;
+}>) {
+  const resourceLabel = data.server_name || t.oauthConsentResourceAggregate;
+  const hint = coverageHint(
+    t,
+    data,
+    candidates.find((c) => c.id === parentId),
+  );
+  return (
+    <Box sx={{ display: 'grid', gap: 2 }}>
+      <Typography variant="body1">{t.oauthConsentIntro(data.client_name)}</Typography>
+      <Box component="dl" sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: 1, m: 0 }}>
+        <Typography component="dt" variant="body2" color="text.secondary">
+          {t.oauthConsentClientLabel}
+        </Typography>
+        <Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>
+          {data.client_name}
+        </Typography>
+        <Typography component="dt" variant="body2" color="text.secondary">
+          {t.oauthConsentRedirectHostLabel}
+        </Typography>
+        <Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>
+          {data.redirect_host}
+        </Typography>
+        <Typography component="dt" variant="body2" color="text.secondary">
+          {t.oauthConsentResourceLabel}
+        </Typography>
+        <Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>
+          {resourceLabel}
+          <Typography
+            component="span"
+            variant="caption"
+            color="text.secondary"
+            sx={{ display: 'block' }}
+          >
+            {data.resource}
+          </Typography>
+        </Typography>
+      </Box>
+      <Typography variant="caption" color="text.secondary">
+        {t.oauthConsentClientHint}
+      </Typography>
+      {candidates.length === 0 ? (
+        <Alert
+          severity="warning"
+          action={
+            <Button color="inherit" size="small" onClick={onReload}>
+              {t.oauthConsentReload}
+            </Button>
+          }
+        >
+          {t.oauthConsentNoToken}{' '}
+          <Link href={import.meta.env.BASE_URL} target="_blank" rel="noreferrer">
+            {t.oauthConsentCreateToken}
+          </Link>
+        </Alert>
+      ) : (
+        <SelectField
+          id="oauth-parent-token"
+          label={t.oauthConsentParentLabel}
+          value={parentId}
+          onChange={(e) => onChoose(e.target.value)}
+          helperText={t.oauthConsentParentNote}
+        >
+          <option value="" disabled>
+            —
+          </option>
+          {candidates.map((c) => (
+            <option key={c.id} value={c.id}>
+              {candidateLabel(t, c)}
+            </option>
+          ))}
+        </SelectField>
+      )}
+      {hint && <Alert severity="warning">{hint}</Alert>}
+      {error && (
+        <Alert severity="error" role="alert">
+          {error}
+        </Alert>
+      )}
+      <Box sx={{ display: 'flex', gap: 1.5 }}>
+        <Button
+          variant="contained"
+          disabled={busy || parentId === ''}
+          onClick={() => onDecide(true)}
+        >
+          {t.oauthConsentAllow}
+        </Button>
+        <Button
+          variant="outlined"
+          color="secondary"
+          disabled={busy}
+          onClick={() => onDecide(false)}
+        >
+          {t.oauthConsentDeny}
+        </Button>
+      </Box>
     </Box>
   );
 }
