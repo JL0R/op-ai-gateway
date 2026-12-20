@@ -53,6 +53,17 @@ func TestMigration152(t *testing.T) {
 				t.Errorf("%s columns = %v, want %v", table, got, cols)
 			}
 		}
+		// The daily client prune asks "does a grant still name this client_id?"
+		// for every candidate, so oauth_grants is indexed on client_id.
+		for idx, cols := range map[string][]string{
+			"idx_oauth_grants_user":         {"user_id"},
+			"idx_oauth_grants_parent_token": {"parent_token_id"},
+			"idx_oauth_grants_client":       {"client_id"},
+		} {
+			if got := indexColumnNames(ctx, t, s, idx); !reflect.DeepEqual(got, cols) {
+				t.Errorf("index %s columns = %v, want %v", idx, got, cols)
+			}
+		}
 
 		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 		seed := func(user, tok string) {

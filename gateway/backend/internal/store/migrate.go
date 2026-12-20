@@ -6545,14 +6545,16 @@ func migration151Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 }
 
 // migration152Up adds the OAuth authorization-server tables of the MCP gateway
-// (spec 18.5). oauth_clients holds the dynamically registered clients and the
-// cached display data of client ID metadata documents (redirect_uris is JSON
-// text). oauth_grants is one connection of a client to a user, inheriting from
-// the parent API token: both foreign keys cascade, so a deleted user or token
-// takes its grants along. oauth_codes keeps the single-use authorization codes
-// by hash; a code exists before its grant does, so it cascades from the user and
-// the parent token instead. oauth_tokens keeps access and refresh tokens by
-// hash with their rotation family; it cascades from the grant. Re-runnable.
+// (MCP Gateway §17). oauth_clients holds the dynamically registered clients and
+// the cached display data of client ID metadata documents (redirect_uris is
+// JSON text). oauth_grants is one connection of a client to a user, inheriting
+// from the parent API token: both foreign keys cascade, so a deleted user or
+// token takes its grants along; client_id is indexed for the daily client
+// prune, which keeps a client while a grant names it. oauth_codes keeps the
+// single-use authorization codes by hash; a code exists before its grant does,
+// so it cascades from the user and the parent token instead. oauth_tokens keeps
+// access and refresh tokens by hash with their rotation family; it cascades
+// from the grant. Re-runnable.
 func migration152Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	ts := dl.timestampType()
 	stmts := []string{
@@ -6581,6 +6583,7 @@ func migration152Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		)`,
 		`create index if not exists idx_oauth_grants_user on oauth_grants(user_id)`,
 		`create index if not exists idx_oauth_grants_parent_token on oauth_grants(parent_token_id)`,
+		`create index if not exists idx_oauth_grants_client on oauth_grants(client_id)`,
 		`create table if not exists oauth_codes (
 			code_hash text primary key,
 			user_id text not null,
