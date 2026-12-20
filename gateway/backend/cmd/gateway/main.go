@@ -67,6 +67,7 @@ func main() {
 
 	fmt.Printf("OP AI Gateway listening on %s\n", cfg.Addr)
 	log.Printf("background chat runs call back over loopback base %s", loopbackSelfBase())
+	logTrustedProxyHops(slog.Default(), cfg.TrustedProxyHops)
 
 	// The server shutdown context: agent WebSocket handlers derive each open
 	// connection's lifetime from it (via gateway.Server.baseCtx). Cancelling it on
@@ -1868,6 +1869,17 @@ func newHTTPServer(baseCtx context.Context, addr string, handler http.Handler) *
 
 // listenAddrs are the configured listen addresses of the public and the agent
 // listeners, for the web_fetch address guard.
+// logTrustedProxyHops logs, once at startup, how many reverse proxies client IPs
+// are read through (OP_AI_GATEWAY_TRUSTED_PROXY_HOPS, as the gateway applies
+// it). The per-IP limits of OAuth client registration and metadata fetches
+// key on that address, so a wrong count is otherwise invisible: too low puts
+// every client behind the proxy into one bucket, too high lets a client pick
+// its own.
+func logTrustedProxyHops(logger *slog.Logger, configured int) {
+	logger.Info("client IPs are read through trusted reverse proxy hops",
+		"trusted_proxy_hops", gateway.EffectiveTrustedProxyHops(configured))
+}
+
 func listenAddrs(cfg config.Config) []string {
 	var out []string
 	for _, a := range []string{cfg.Addr, cfg.AgentAddr, cfg.AgentTLSAddr} {
