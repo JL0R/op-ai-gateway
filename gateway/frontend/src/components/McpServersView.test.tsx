@@ -8,6 +8,7 @@ import {
   type McpServer,
   type McpServerRequest,
   type McpSigningKey,
+  type ModelOption,
   type WorkloadContainer,
 } from '../api';
 import { messages } from '../i18n';
@@ -52,6 +53,8 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
       test?: () => Promise<{ ok: boolean; error_code?: string }>;
       create?: (body: McpServerRequest) => Promise<McpServer>;
       containers?: Partial<WorkloadContainer>[];
+      models?: () => Promise<{ data: Partial<ModelOption>[] }>;
+      update?: (id: string, body: McpServerRequest) => Promise<McpServer>;
       keys?: McpSigningKey[];
       isAdmin?: boolean;
     } = {},
@@ -72,7 +75,10 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
             return created;
           }),
       ),
-      updateMcpServer: vi.fn(async (id: string, _body: McpServerRequest) => makeServer({ id })),
+      updateMcpServer: vi.fn(
+        opts.update ?? (async (id: string, _body: McpServerRequest) => makeServer({ id })),
+      ),
+      manageModels: vi.fn(opts.models ?? (async () => ({ data: [] }))),
       deleteMcpServer: vi.fn(async (_id: string) => {}),
       testMcpServer: vi.fn(opts.test ?? (async () => ({ ok: true }))),
       mcpServerCalls: vi.fn(async (_id: string) => []),
@@ -263,7 +269,10 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
     fireEvent.click(await screen.findByRole('button', { name: t.mcpServerCreate }));
     await choose(t.mcpServerKindLabel, t.mcpKindImages);
     fireEvent.change(field(t.mcpServerSlugLabel), { target: { value: 'img' } });
-    fireEvent.change(field(t.mcpImagesModelsLabel), { target: { value: 'sd-a\nsd-b' } });
+    for (const id of ['sd-a', 'sd-b']) {
+      fireEvent.change(field(t.mcpImagesModelsLabel), { target: { value: id } });
+      fireEvent.keyDown(field(t.mcpImagesModelsLabel), { key: 'Enter' });
+    }
     fireEvent.change(field(t.mcpImagesDefaultModelLabel), { target: { value: 'sd-a' } });
     fireEvent.click(screen.getByRole('button', { name: t.save }));
     await waitFor(() => expect(api.createMcpServer).toHaveBeenCalledTimes(1));
@@ -276,6 +285,52 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
         calls_per_minute: 30,
         approval: 'auto',
       },
+    });
+  });
+
+  describe('images server model notes', () => {
+    const imagesServer = () =>
+      makeServer({
+        slug: 'img',
+        name: 'Pictures',
+        kind: 'builtin_images',
+        settings: { models: ['typo'], default_model: '', calls_per_minute: 30, approval: 'auto' },
+      });
+
+    it('shows an info toast with the warnings the update returns', async () => {
+      const api = renderView([imagesServer()], {
+        models: async () => ({ data: [{ id: 'sd', image: true, image_edit: true }] }),
+        update: async (id) => ({
+          ...imagesServer(),
+          id,
+          warnings: [{ code: 'mcp.image_model_unknown', model: 'typo' }],
+        }),
+      });
+      await clickRowAction(t.mcpServerEdit);
+      await waitFor(() => expect(api.manageModels).toHaveBeenCalled());
+      fireEvent.click(screen.getByRole('button', { name: t.save }));
+      await waitFor(() => expect(api.updateMcpServer).toHaveBeenCalledTimes(1));
+      const toast = await screen.findByText(new RegExp(t.mcpImageWarningsSaved(1)));
+      expect(toast).toHaveTextContent('typo');
+      // The lines stay separate: newline in the text and pre-line rendering.
+      expect(toast.textContent).toContain(`${t.mcpImageWarningsSaved(1)}\ntypo: `);
+      const alert = toast.closest('[role="alert"]') as HTMLElement;
+      expect(getComputedStyle(alert).whiteSpace).toBe('pre-line');
+      expect(toast).toHaveTextContent(t.mcpImageWarningUnknown);
+    });
+
+    it('still saves when the model listing cannot be read, with no warning', async () => {
+      const api = renderView([imagesServer()], {
+        models: async () => {
+          throw new Error('boom');
+        },
+      });
+      await clickRowAction(t.mcpServerEdit);
+      await waitFor(() => expect(api.manageModels).toHaveBeenCalled());
+      expect(screen.queryByText(new RegExp(t.mcpImageWarningUnknown))).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: t.save }));
+      await waitFor(() => expect(api.updateMcpServer).toHaveBeenCalledTimes(1));
+      expect(screen.queryByText(new RegExp(t.mcpImageWarningsSaved(1)))).not.toBeInTheDocument();
     });
   });
 

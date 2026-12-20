@@ -450,6 +450,15 @@ the MCP SDK). It serves two tools, `generate_image` and `edit_image`. The packag
 | `default_model` | used when a call names no model; must be in `models` when that is set |
 | `calls_per_minute`, `approval` | as for every instance: the rate limit in [§6](#6-rate-limit-and-call-record), the approval default (built-ins `auto`, containers `required`) in [§16.3](#163-approval) |
 
+**Warnings.** Saving an image server checks `models` and `default_model` against the gateway's model
+listing (the admin view, `ManageModels`) and returns `warnings: [{code, model}]` in the create and
+update answers, `models` entries in stored order, then the default. A warning never blocks the save.
+`mcp.image_model_unknown`: the id is not in the listing. `mcp.image_model_not_image`: it is listed
+but cannot generate images. `mcp.default_model_no_edit`: `default_model` can generate but not edit
+images. Each id is checked once. An empty listing (also a failed read) gives no warnings. GET and
+the list never carry warnings. The portal editor offers the listing's image models (marked
+"generate + edit" or "generate only") and shows the same warnings live while the admin edits.
+
 ### 9.2 A tool call is the caller's own image request
 
 The server generates nothing. It sends an ordinary request to the gateway's own
