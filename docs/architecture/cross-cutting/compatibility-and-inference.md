@@ -790,6 +790,45 @@ as bytes by capture — the envelope holds a JSON summary of the form with the
 text fields and each file part `redacted`
 ([Security §14](security-auth-rbac.md#14-capture-redaction-of-sensitive-headers)).
 
+**7. The per-mapping drop-first workaround for an `sd-server` defect.** On the
+`sd-server` build `sd-master-88411ef`
+([stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)) the
+**first** `data` item of an edit response is the source image in poor quality,
+and only items 2..n are real edits; no upstream issue or fix names this, and
+whether a newer build is affected is unknown. The mapping's operator-owned switch
+`image_edit_drop_first` (default off; [Routing & Model Selection
+§1](routing-and-model-selection.md#1-data-model)) makes the relay compensate. It
+applies only when **all** hold: the request is an edit (generations are never
+touched); the resolved target's mapping has the switch on; the target is
+self-hosted (`target.Vendor == ""`, so not GitHub Copilot) and not `sglang_omni`;
+and the client's `n` is absent (read as 1) or a base-10 integer of 1 or more
+(surrounding whitespace trimmed). Any other `n` (not an integer, or 0 or less)
+leaves the workaround off and the form is relayed as today, so the upstream
+answers it.
+
+*Request side.* The form is rebuilt with `n = min(k+1, 8)`, where `k` is the
+client's `n` (1 when absent) and 8 is `sd-server`'s maximum batch; an absent `n`
+field is added. Every other part is relayed as it is, and the model rewrite and the
+mask conversion (item 5) still apply.
+
+*Response side (2xx only; a non-2xx keeps the error relay of item 6).* The body is
+read whole, bounded by a cap (past it, a copy error exactly as in the other
+buffered relays), and parsed as JSON. If `data` is an array of **two or more**
+items, `data[0]` is removed and every other top-level field is kept unchanged
+(values byte-preserved, key order not significant). If `data` has fewer than two
+items, or the body is not a JSON object with a `data` array, the body is relayed
+unchanged: the workaround never turns a result into an empty answer. The
+consequence for `k = 8` is that 8 images are requested and 7 delivered.
+
+*Usage and capture.* The usage row's billing quantity is the number of images
+**delivered** to the client, after the drop (the dropped source image is not
+billed). Capture records the client's original request bytes and the body actually
+written. One Debug log line carries the requested `n`, the sent `n`, the upstream
+item count and the delivered count. The built-in image MCP server and the portal
+chat use this same route and inherit the behavior unchanged. There is no
+automatic detection of affected builds, and neither `/v1/images/generations`, the
+async `sd-server` endpoints nor other targets change.
+
 **Images through MCP.** A third loopback client of both image endpoints is the built-in MCP image
 server (`generate_image`, `edit_image`;
 [MCP Gateway §9](mcp-gateway.md#9-the-built-in-image-server),
