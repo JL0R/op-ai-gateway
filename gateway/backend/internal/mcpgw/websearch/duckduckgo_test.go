@@ -314,15 +314,31 @@ func TestDuckDuckGoFindsTheScriptThreeWays(t *testing.T) {
 		"inline text":  `<script>DDG.deep.initialize('https://links.duckduckgo.com/d.js?q=a&vqd=1');</script>`,
 	}
 	for name, page := range pages {
-		u, ok := findResultsScript([]byte(page), origin)
+		u, ok := findResultsScript([]byte(page), origin, scriptURLPattern(origin))
 		if !ok || u.Query().Get("vqd") != "1" || u.Query().Get("q") != "a" {
 			t.Errorf("%s: %v %v", name, u, ok)
 		}
 	}
 	// An attribute is decoded once: "&amp;amp;" stays "&amp;".
-	u, ok := findResultsScript([]byte(`<link rel="preload" href="https://links.duckduckgo.com/d.js?q=a&amp;amp;b=1">`), origin)
+	u, ok := findResultsScript([]byte(`<link rel="preload" href="https://links.duckduckgo.com/d.js?q=a&amp;amp;b=1">`), origin, scriptURLPattern(origin))
 	if !ok || u.RawQuery != "q=a&amp;b=1" {
 		t.Errorf("decoded twice: %v %v", u, ok)
+	}
+	// A URL in the raw markup is decoded, and spaces around an attribute are
+	// ignored.
+	u, ok = findResultsScript([]byte(`<script>var u = "https://links.duckduckgo.com/d.js?q=a&amp;vqd=7";</script>`), origin, scriptURLPattern(origin))
+	if !ok || u.Query().Get("vqd") != "7" {
+		t.Errorf("raw markup: %v %v", u, ok)
+	}
+	u, ok = findResultsScript([]byte(`<link rel="preload" href="  https://links.duckduckgo.com/d.js?vqd=8 ">`), origin, scriptURLPattern(origin))
+	if !ok || u.Query().Get("vqd") != "8" {
+		t.Errorf("spaced attribute: %v %v", u, ok)
+	}
+	// A preload link wins over an earlier deep_preload_script element.
+	u, ok = findResultsScript([]byte(`<script id="deep_preload_script" src="https://links.duckduckgo.com/d.js?vqd=deep"></script>`+
+		`<link rel="preload" href="https://links.duckduckgo.com/d.js?vqd=preload">`), origin, scriptURLPattern(origin))
+	if !ok || u.Query().Get("vqd") != "preload" {
+		t.Errorf("priority: %v %v", u, ok)
 	}
 }
 
@@ -347,7 +363,7 @@ func TestDuckDuckGoTrustsOnlyItsScriptOrigin(t *testing.T) {
 	}
 	// A page that names only a foreign script is not followed: no hit, and the
 	// caller falls back.
-	if _, ok := findResultsScript([]byte(`<link rel="preload" href="https://evil.test/d.js?q=a">`), origin); ok {
+	if _, ok := findResultsScript([]byte(`<link rel="preload" href="https://evil.test/d.js?q=a">`), origin, scriptURLPattern(origin)); ok {
 		t.Error("a foreign script was accepted")
 	}
 }
@@ -489,5 +505,37 @@ func TestDuckDuckGoSearchBudget(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("took %v, want about the 300 ms budget", d)
+	}
+}
+
+func TestDuckDuckGoScriptInMarkupThroughTheStub(t *testing.T) {
+	st := newDDGStub(t)
+	st.mainPage = `<script>DDG.deep.initialize('{origin}/d.js?q=go&amp;vqd=9');</script>`
+	st.scriptPages = []string{ddgScript(ddgEntry(1))}
+	p, _ := st.provider(t, nil)
+	hits, err := p.Search(context.Background(), Query{Text: "go", Count: 3})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("hits %+v (%v)", hits, err)
+	}
+	if r := st.requests("/d.js"); len(r) == 0 || r[0].URL.Query().Get("vqd") != "9" {
+		t.Errorf("%d script requests, first %v", len(r), r)
+	}
+}
+
+func TestDuckDuckGoCancelledCallerSkipsTheFallback(t *testing.T) {
+	st := newDDGStub(t)
+	st.mainDelay = 5 * time.Second
+	st.htmlPage = fixture(t, "ddg_results.html")
+	p, g := st.provider(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if _, err := p.Search(ctx, Query{Text: "go", Count: 3}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled search: %v", err)
+	}
+	if n := len(st.requests("/html/")); n != 0 {
+		t.Errorf("%d fallback requests after the caller left", n)
+	}
+	if !g.lastBlocked().IsZero() {
+		t.Error("a cancellation is no block")
 	}
 }

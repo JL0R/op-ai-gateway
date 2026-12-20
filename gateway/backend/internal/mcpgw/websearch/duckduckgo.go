@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -25,6 +26,8 @@ type duckDuckGo struct {
 	scriptOrigin *url.URL // the only origin a results script is fetched from
 	htmlEndpoint string   // the HTML-only result page (fallback)
 	gate         *ddgGate
+	// scriptPattern finds a results-script URL on scriptOrigin in raw markup.
+	scriptPattern *regexp.Regexp
 	// searchBudget bounds a whole search after its throttle slot, and
 	// primaryBudget the primary path within it, so the fallback keeps time.
 	searchBudget, primaryBudget time.Duration
@@ -44,10 +47,15 @@ func (d *duckDuckGo) Search(ctx context.Context, q Query) ([]Hit, error) {
 	if err := d.gate.wait(ctx); err != nil {
 		return nil, err
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, d.searchBudget)
 	defer cancel()
 	df := freshnessParam(q.Freshness, "d", "w", "m", "y")
 	hits, err := d.searchPrimary(ctx, q, df)
+	if cerr := parent.Err(); cerr != nil {
+		// The caller went away: no fallback, and no provider failure.
+		return nil, cerr
+	}
 	if err != nil || len(hits) == 0 {
 		var fallbackErr error
 		hits, fallbackErr = d.searchHTML(ctx, q, df)

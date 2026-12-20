@@ -279,7 +279,8 @@ imports the MCP SDK). It serves two tools: `web_search` ([§8.2](#82-web_search-
 | `brave` | `GET https://api.search.brave.com/res/v1/web/search?q=…&count=…` | `brave_api_key`, sent as `X-Subscription-Token` |
 | `duckduckgo` | `GET https://duckduckgo.com/?q=…` and its results script `https://links.duckduckgo.com/d.js?…`; fallback `POST https://html.duckduckgo.com/html/` ([§8.4](#84-the-duckduckgo-provider)) | none |
 
-- **Plain client, 15 s timeout.** Provider requests go through a plain `http.Client`, not the
+- **Plain client, 15 s timeout per request** (a DuckDuckGo search also has one 15 s budget in total,
+  [§8.4](#84-the-duckduckgo-provider)). Provider requests go through a plain `http.Client`, not the
   public-address client of ADR-164: the provider URL is operator-set, so a SearXNG on the mesh is
   reachable. The client keeps no cookies and follows a redirect only within the host it was sent to
   and never from `https` to `http`, so the key or auth header never reaches another host and is never resent in clear.
@@ -359,8 +360,10 @@ open-websearch project does (`duckduckgo.go`, `duckduckgo_script.go`):
   minute. A search waits for its slot for up to 10 s, then fails with `provider_rate_limited`.
 - **Blocks.** A challenge page (the `anomaly-modal` markup) or an HTTP `202`, `403` or `429` on the
   fallback is `provider_blocked`, never an empty result. A `202`, `403` or `429` on the primary path
-  is a block too when the fallback then fails in any way; when the fallback brings hits, it is not. After one, the provider backs off for 10 minutes and every
-  call fails fast with `provider_blocked` and without a request. The time of the last block is shown
+  is a block too when the fallback then fails in any way; when the fallback brings hits, it is not.
+  After a block the provider backs off for 10 minutes and every call fails fast with
+  `provider_blocked` and without a request. A caller that goes away ends the search without the
+  fallback and without a block. The time of the last block is shown
   on the instance (`provider_blocked_at`, read through `websearch.DuckDuckGoLastBlock`).
 - **The parsers** are covered by recorded fixture pages (results, challenge, no container) and by a
   local stand-in for the result page, the results script and the HTML page. A fallback page with no

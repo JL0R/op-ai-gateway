@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"golang.org/x/net/html"
 )
@@ -37,13 +38,10 @@ const (
 // is tried next.
 var errNoScript = errors.New("duckduckgo: no results script")
 
-var (
-	ddgScriptURLPattern = regexp.MustCompile(`https://links\.duckduckgo\.com/d\.js\?[^"'\s<>]+`)
-	// ddgPayloadStart marks where the results array of the JSONP answer
-	// begins; the array itself is read by a JSON decoder, so a "]);" inside
-	// a string cannot cut it short.
-	ddgPayloadStart = regexp.MustCompile(`DDG\.pageLayout\.load\('d',\s*`)
-)
+// ddgPayloadStart marks where the results array of the JSONP answer
+// begins; the array itself is read by a JSON decoder, so a "]);" inside
+// a string cannot cut it short.
+var ddgPayloadStart = regexp.MustCompile(`DDG\.pageLayout\.load\('d',\s*`)
 
 // ddgItem is one entry of the results script's payload. An entry with n set is
 // the "next page" marker, not a hit.
@@ -62,7 +60,7 @@ func (d *duckDuckGo) searchScript(ctx context.Context, q Query, df string) ([]Hi
 	if err != nil {
 		return nil, err
 	}
-	script, ok := findResultsScript(page, d.scriptOrigin)
+	script, ok := findResultsScript(page, d.scriptOrigin, d.scriptPattern)
 	if !ok {
 		return nil, errNoScript
 	}
@@ -139,35 +137,43 @@ func ddgStatusError(status int) error {
 	return ErrProviderUnavailable
 }
 
+// scriptURLPattern matches a results-script URL on origin in raw markup.
+func scriptURLPattern(origin *url.URL) *regexp.Regexp {
+	return regexp.MustCompile(regexp.QuoteMeta(origin.Scheme+"://"+origin.Host) + `/d\.js\?[^"'\s<>]+`)
+}
+
 // findResultsScript returns the results-script URL a result page names: a
-// preload link, the deep_preload_script element, or any matching URL in the
-// markup, in that order. Only a URL on the trusted origin with the path /d.js
-// counts, so the page can never send the gateway elsewhere.
-func findResultsScript(page []byte, origin *url.URL) (*url.URL, bool) {
+// preload link, else the deep_preload_script element, else a URL in the raw
+// markup that pattern matches. Only a URL on the trusted origin with the path
+// /d.js counts, so the page can never send the gateway elsewhere.
+func findResultsScript(page []byte, origin *url.URL, pattern *regexp.Regexp) (*url.URL, bool) {
 	doc, err := html.Parse(bytes.NewReader(page))
 	if err != nil {
 		return nil, false
 	}
-	var candidates []string
+	var preloads, deep []string
 	walk(doc, func(n *html.Node) bool {
 		if n.Type != html.ElementNode {
 			return true
 		}
 		if n.Data == "link" && attr(n, "rel") == "preload" {
-			candidates = append(candidates, attr(n, "href"))
+			preloads = append(preloads, attr(n, "href"))
 		}
 		if attr(n, "id") == "deep_preload_script" {
-			candidates = append(candidates, attr(n, "src"))
+			deep = append(deep, attr(n, "src"))
 		}
 		return true
 	})
+	candidates := make([]string, 0, len(preloads)+len(deep))
+	candidates = append(candidates, preloads...)
+	candidates = append(candidates, deep...)
 	// The parser has decoded the attributes already; a URL found in the raw
 	// markup still carries its entities.
-	for _, raw := range ddgScriptURLPattern.FindAllString(string(page), -1) {
+	for _, raw := range pattern.FindAllString(string(page), -1) {
 		candidates = append(candidates, html.UnescapeString(raw))
 	}
 	for _, c := range candidates {
-		if u, ok := trustedScriptURL(c, origin); ok {
+		if u, ok := trustedScriptURL(strings.TrimSpace(c), origin); ok {
 			return u, true
 		}
 	}
@@ -252,8 +258,8 @@ func (d *duckDuckGo) readScriptPage(ctx context.Context, script *url.URL, offset
 
 // parseResultsScript reads a results-script answer: its hits and its number of
 // entries (the "next page" marker not counted). A body without the JSONP
-// payload is ErrProviderUnavailable; entries without a title or an absolute
-// http(s) URL are no hit. Markup in titles and abstracts is stripped.
+// payload is ErrProviderUnavailable; an entry without a title or without an
+// absolute http(s) URL is no hit. Markup in titles and abstracts is stripped.
 func parseResultsScript(body []byte) ([]Hit, int, error) {
 	loc := ddgPayloadStart.FindIndex(body)
 	if loc == nil {
