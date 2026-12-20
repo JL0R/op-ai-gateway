@@ -18180,7 +18180,9 @@ login meant for MCP into a general credential.
 - **Part of the MCP module.** With the module off the authorization server answers like `/mcp` (`404`; the
   consent routes `409 mcp.module_disabled`): no discovery, registration, client document fetch, consent or
   token issuance, refresh included. Revocation and the portal's Disconnect stay, so a user can still cut a
-  connection; nothing is revoked by the switch, and the grants work again when the module is back on.
+  connection; nothing is revoked by the switch, and a grant works again when the module is back on, as long as
+  its refresh token has not expired meanwhile (refreshes are refused while the module is off; a grant left with
+  no live token is removed by the daily sweep, which also runs while the module is off).
 
 **Consequence:** OAuth adds no authorization settings of its own: an admin or user changes what a connected
 client may do by changing its parent token, and disabling the token cuts the client off within one request (an

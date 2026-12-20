@@ -1262,8 +1262,10 @@ grants) and the consent routes `/api/portal/oauth/requests/*` (`409 mcp.module_d
 portal MCP route) refuse before anything is read, counted, fetched or stored; the others answer
 `404` (`mcp.not_found`, in the RFC error body for register and token). Nothing is revoked:
 `POST /oauth/revoke`, the connected applications and Disconnect keep working so a user can still cut a
-connection, and the grants work again (refresh included) once the module is back on. Their access
-tokens are useless meanwhile, since `/mcp*` answers `404`.
+connection, and a grant works again (refresh included) once the module is back on, as long as its
+refresh token has not expired meanwhile: refreshes are refused while the module is off, and a grant
+left with no live token is removed by the daily sweep, which runs with the module off too
+([§17.3](#173-tables)). Their access tokens are useless meanwhile, since `/mcp*` answers `404`.
 
 ### 17.1 Metadata
 

@@ -1845,9 +1845,10 @@ knows only the `/mcp` URL log a user in through the browser ([MCP Gateway §17](
 It is not an identity provider and not a general login method.
 
 - **Surface.** Discovery documents (RFC 9728, RFC 8414) and client registration are public and
-  unauthenticated by design; they publish no secrets. With the MCP module off the whole
-  authorization server answers `404` like `/mcp` (only revocation and the portal's Disconnect stay),
-  so a switched-off module exposes no unauthenticated write or fetch. Everything they name is built from the one
+  unauthenticated by design; they publish no secrets. With the MCP module off the authorization
+  server answers `404` like `/mcp`, and its consent routes (`/api/portal/oauth/requests/*`) answer
+  `409 mcp.module_disabled`; only revocation, the grant lists (`/api/portal/me/oauth-grants`, a
+  token's `/oauth-grants`) and the portal's Disconnect stay, so a switched-off module exposes no unauthenticated write or fetch. Everything they name is built from the one
   fixed public base URL (`OP_AI_GATEWAY_PUBLIC_URL`), never from a request header, and they answer
   `409 mcp.public_url_required` while it is unset.
 - **Clients are public.** No client secret exists. PKCE `S256` is the only method. A client is a
