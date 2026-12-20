@@ -75,8 +75,12 @@ export function ToastProvider({ children }: Readonly<{ children: ReactNode }>) {
 
   const api = useMemo<ToastApi>(
     () => ({
-      showSuccess: (message) => void push('success', message),
-      showError: (message) => void push('error', message),
+      showSuccess: (message) => {
+        push('success', message);
+      },
+      showError: (message) => {
+        push('error', message);
+      },
       showInfo: (message) => push('info', message),
       dismiss,
     }),

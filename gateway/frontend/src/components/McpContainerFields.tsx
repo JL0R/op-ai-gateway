@@ -9,6 +9,14 @@ import type { Translation } from './shared/types';
 import { Field } from './shared/Field';
 import { SelectField } from './shared/SelectField';
 
+// One credential-field row of the form. rowKey is a client-side React key, never
+// sent: the rows have no id of their own, and an index key would move a typed
+// value to the wrong row when a row above it is removed.
+export type McpCredentialRow = McpCredentialField & { rowKey: number };
+
+let rowKeySeq = 0;
+const nextRowKey = () => ++rowKeySeq;
+
 // The container-specific part of the MCP server settings (mcpconf.ContainerSettings).
 export type McpContainerDraft = {
   containerId: string;
@@ -16,7 +24,7 @@ export type McpContainerDraft = {
   mcpPath: string;
   identity: 'none' | 'jwt' | 'per_user';
   maxInstances: string;
-  credentials: McpCredentialField[];
+  credentials: McpCredentialRow[];
   // The stored limit as loaded, sent back while the identity is not per_user so
   // that switching away and back does not silently discard it. (Credential
   // fields cannot be stored without per_user, and the draft keeps its own rows.)
@@ -54,6 +62,7 @@ export function initialContainerDraft(
     storedMaxInstances: typeof s.max_instances === 'number' ? s.max_instances : undefined,
     credentials: Array.isArray(s.user_credentials)
       ? (s.user_credentials as McpCredentialField[]).map((f) => ({
+          rowKey: nextRowKey(),
           name: f.name,
           label: f.label,
           env: f.env,
@@ -69,21 +78,37 @@ export function containerDraftValid(d: McpContainerDraft, creating: boolean): bo
   if (creating && d.containerId === '') return false;
   if (d.transport === 'http' && !mcpPathValid(d.mcpPath)) return false;
   if (d.identity === 'jwt' && d.transport === 'stdio') return false;
-  if (d.identity === 'per_user') {
-    const n = Number(d.maxInstances);
-    if (!/^\d+$/.test(d.maxInstances.trim()) || n < 1 || n > 200) return false;
-  }
-  if (d.credentials.length > MAX_CREDENTIAL_FIELDS) return false;
+  if (d.identity === 'per_user' && !maxInstancesValid(d.maxInstances)) return false;
+  return credentialsValid(d.credentials);
+}
+
+// A whole number of instances in [1, 200] written as plain digits.
+function maxInstancesValid(text: string): boolean {
+  const n = Number(text);
+  return /^\d+$/.test(text.trim()) && n >= 1 && n <= 200;
+}
+
+// At most MAX_CREDENTIAL_FIELDS fields, each well-formed, with unique names and env vars.
+function credentialsValid(credentials: readonly McpCredentialField[]): boolean {
+  if (credentials.length > MAX_CREDENTIAL_FIELDS) return false;
   const names = new Set<string>();
   const envs = new Set<string>();
-  for (const f of d.credentials) {
-    if (f.label.trim().length > MAX_CREDENTIAL_LABEL) return false;
-    if (!NAME_RE.test(f.name) || !ENV_RE.test(f.env) || f.env.startsWith('OP_')) return false;
+  for (const f of credentials) {
+    if (!credentialFieldValid(f)) return false;
     if (names.has(f.name) || envs.has(f.env)) return false;
     names.add(f.name);
     envs.add(f.env);
   }
   return true;
+}
+
+function credentialFieldValid(f: McpCredentialField): boolean {
+  return (
+    f.label.trim().length <= MAX_CREDENTIAL_LABEL &&
+    NAME_RE.test(f.name) &&
+    ENV_RE.test(f.env) &&
+    !f.env.startsWith('OP_')
+  );
 }
 
 // The settings keys this form owns; the editor merges them over the stored ones.
@@ -95,7 +120,7 @@ export function containerDraftSettings(d: McpContainerDraft): Record<string, unk
     identity: d.identity,
     // Not per_user: send back what was loaded (the backend ignores the limit and
     // refuses credential fields, so only an empty list is valid there).
-    user_credentials: perUser ? d.credentials : [],
+    user_credentials: perUser ? d.credentials.map(({ rowKey: _rowKey, ...field }) => field) : [],
     max_instances: perUser
       ? Number(d.maxInstances)
       : (d.storedMaxInstances ?? DEFAULT_MAX_INSTANCES),
@@ -216,8 +241,7 @@ export function McpContainerFields({
           </Typography>
           {draft.credentials.map((f, i) => (
             <Box
-              // Rows have no id of their own; the index is stable while editing.
-              key={i}
+              key={f.rowKey}
               data-testid={`mcp-credential-${i}`}
               sx={{ display: 'grid', gap: 1, gridTemplateColumns: { sm: '1fr 1fr 1fr auto auto' } }}
             >
@@ -276,7 +300,7 @@ export function McpContainerFields({
                 set({
                   credentials: [
                     ...draft.credentials,
-                    { name: '', label: '', env: '', required: true },
+                    { rowKey: nextRowKey(), name: '', label: '', env: '', required: true },
                   ],
                 })
               }

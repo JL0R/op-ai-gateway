@@ -25,6 +25,7 @@ import {
   metricsOf,
   nextId,
   normalizeDoc,
+  type ChatToolCall,
   type ChatUiMessage,
   type RunMetricsPayload,
 } from './chatDoc';
@@ -132,6 +133,37 @@ function contentOf(payload: SnapshotPayload): ChatContent {
 // round's own, and the next round's text goes into a new bubble after the tool messages.
 function isOpenAssistant(m: ChatUiMessage | undefined): m is ChatUiMessage {
   return m?.role === 'assistant' && !m.toolCalls?.length;
+}
+
+// The transcript with a tool call the model made: it closes the round, whose assistant bubble
+// (the round's own text, possibly none) takes the call; the further calls of the same round add
+// to it. A call already there (a replayed event) leaves the transcript as it is.
+function withToolCall(prev: ChatUiMessage[], toolCall: ChatToolCall): ChatUiMessage[] {
+  const last = prev.at(-1);
+  if (last?.role !== 'assistant') {
+    return [
+      ...prev,
+      { id: nextId(), role: 'assistant', content: '', status: 'pending', toolCalls: [toolCall] },
+    ];
+  }
+  if (last.toolCalls?.some((c) => c.id === toolCall.id)) return prev;
+  const copy = prev.slice();
+  copy[copy.length - 1] = { ...last, toolCalls: [...(last.toolCalls ?? []), toolCall] };
+  return copy;
+}
+
+// The transcript with the outcome of one call as a tool message after the round. A result
+// already there (a replayed event) leaves the transcript as it is.
+function withToolResult(prev: ChatUiMessage[], toolMessage: ChatUiMessage): ChatUiMessage[] {
+  const callId = toolMessage.toolCallId;
+  if (prev.some((m) => m.role === 'tool' && m.toolCallId === callId)) return prev;
+  // A continuation run's first snapshot opens an empty bubble before the approved
+  // calls' results arrive: the results belong before it, with their round.
+  const tail = prev.at(-1);
+  if (isOpenAssistant(tail) && tail.content.length === 0 && !tail.reasoning) {
+    return [...prev.slice(0, -1), toolMessage, tail];
+  }
+  return [...prev, toolMessage];
 }
 
 // A run that ended on tool calls waiting for approval: the last round's assistant message (the
@@ -686,25 +718,7 @@ export function useChatRuns(
             tool: call.tool,
             arguments: call.arguments,
           };
-          updateChatMessages(chatId, (prev) => {
-            const last = prev.at(-1);
-            if (last?.role === 'assistant') {
-              if (last.toolCalls?.some((c) => c.id === toolCall.id)) return prev;
-              const copy = prev.slice();
-              copy[copy.length - 1] = { ...last, toolCalls: [...(last.toolCalls ?? []), toolCall] };
-              return copy;
-            }
-            return [
-              ...prev,
-              {
-                id: nextId(),
-                role: 'assistant',
-                content: '',
-                status: 'pending',
-                toolCalls: [toolCall],
-              },
-            ];
-          });
+          updateChatMessages(chatId, (prev) => withToolCall(prev, toolCall));
         });
         // The outcome of one call, as a tool message after the round. The result's text is cut
         // for the event; images and the full stored text arrive with the canonical refetch.
@@ -712,23 +726,15 @@ export function useChatRuns(
           const r = JSON.parse((e as MessageEvent).data) as ToolResultPayload;
           const callId = r.call_id;
           if (!callId) return;
-          updateChatMessages(chatId, (prev) => {
-            if (prev.some((m) => m.role === 'tool' && m.toolCallId === callId)) return prev;
-            const toolMessage: ChatUiMessage = {
+          updateChatMessages(chatId, (prev) =>
+            withToolResult(prev, {
               id: nextId(),
               role: 'tool',
               content: r.content ?? '',
               toolCallId: callId,
               outcome: r.outcome,
-            };
-            // A continuation run's first snapshot opens an empty bubble before the approved
-            // calls' results arrive: the results belong before it, with their round.
-            const tail = prev.at(-1);
-            if (isOpenAssistant(tail) && tail.content.length === 0 && !tail.reasoning) {
-              return [...prev.slice(0, -1), toolMessage, tail];
-            }
-            return [...prev, toolMessage];
-          });
+            }),
+          );
         });
         // A streaming speech run's audio, one chunk per event. Played as it arrives and
         // never written into the transcript: whether the run is playing live is the
