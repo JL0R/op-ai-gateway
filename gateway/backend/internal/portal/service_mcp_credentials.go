@@ -137,9 +137,10 @@ func (s *Service) MyMcpConnections(ctx context.Context, principal auth.Token) ([
 // SetMyMcpCredentials writes the caller's credential values for one granted
 // per_user server: a nil value keeps the stored one, "" clears it, anything
 // else is sealed and replaces it. A name the server does not declare, a value
-// over 4096 bytes or with a line break is ErrMcpCredentialsInvalid. The stored
-// version grows on every write (it is part of the instance key), also when the
-// last value is cleared. Nothing but the set flags is returned.
+// over 4096 bytes or with a control character other than tab is
+// ErrMcpCredentialsInvalid. The stored version grows on every write (it is
+// part of the instance key), also when the last value is cleared. Nothing but
+// the set flags is returned.
 func (s *Service) SetMyMcpCredentials(ctx context.Context, principal auth.Token, serverID string, values map[string]*string) (McpConnectionDTO, error) {
 	if err := s.RequireMcpModule(ctx); err != nil {
 		return McpConnectionDTO{}, err
