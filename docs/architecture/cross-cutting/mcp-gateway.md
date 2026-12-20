@@ -1284,7 +1284,10 @@ stored and sent as the user made it: an id the list no longer offers (module off
 no longer granted, run-as token unusable) stays in `mcp_server_ids`, shows ticked and marked "no longer
 available", and counts only once it is offered again; unticking it drops it. Each call renders as a
 collapsed block (server, tool, arguments, and the result collapsed inside it); a result's images show
-inline below the block. A turn that waits shows Allow and Deny per call, "always allow in this chat",
+inline below the block. Each of those images has a download button, and a result with text has one
+inside its result block that saves the text as `.json` when it parses as a JSON object or array and as
+`.txt` otherwise, named `tool-<server>-<tool>-<call id>[-<n>]`; a failed image download shows an inline
+error under that image. A turn that waits shows Allow and Deny per call, "always allow in this chat",
 and a submit that answers `POST /approvals`. The chat list shows a badge for `pending_approval`, and a
 run that ends `awaiting_approval` raises one notice per chat while the page is open; the notice goes
 when the chat no longer waits (answered, a new message, a new run, or the list's flag cleared).

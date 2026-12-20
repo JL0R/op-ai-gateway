@@ -15,8 +15,14 @@ import { formatPortalError } from '../shared/format';
 import { downloadBinary } from '../shared/downloadBinary';
 import { downloadText } from '../shared/download';
 
-vi.mock('../shared/downloadBinary', () => ({ downloadBinary: vi.fn(async () => true) }));
-vi.mock('../shared/download', () => ({ downloadText: vi.fn() }));
+vi.mock('../shared/downloadBinary', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../shared/downloadBinary')>()),
+  downloadBinary: vi.fn(async () => true),
+}));
+vi.mock('../shared/download', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../shared/download')>()),
+  downloadText: vi.fn(),
+}));
 
 const t = messages.en;
 

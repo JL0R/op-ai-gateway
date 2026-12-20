@@ -125,21 +125,18 @@ function ToolResultTextDownload({
   call,
   text,
 }: Readonly<{ t: Translation; call: ChatToolCall; text: string }>) {
-  const { extension, mime } = toolResultFile(text);
+  const save = () => {
+    const { extension, mime } = toolResultFile(text);
+    downloadText(
+      toolDownloadName(call.serverSlug, call.tool, call.id, null, extension),
+      text,
+      mime,
+    );
+  };
   return (
     <Box sx={{ display: 'flex', justifyContent: 'flex-end', px: '8px' }}>
       <Tooltip title={t.chatDownloadToolResult}>
-        <IconButton
-          size="small"
-          aria-label={t.chatDownloadToolResult}
-          onClick={() =>
-            downloadText(
-              toolDownloadName(call.serverSlug, call.tool, call.id, null, extension),
-              text,
-              mime,
-            )
-          }
-        >
+        <IconButton size="small" aria-label={t.chatDownloadToolResult} onClick={save}>
           <DownloadIcon fontSize="small" />
         </IconButton>
       </Tooltip>
