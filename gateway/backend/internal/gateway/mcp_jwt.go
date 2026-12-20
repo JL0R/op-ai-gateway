@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net/http"
 	"op-ai-gateway/internal/mcpconf"
@@ -57,6 +58,9 @@ type mcpMinter struct {
 
 	mu    sync.Mutex
 	cache map[mcpJWTCacheKey]mcpJWTCacheEntry
+	// gen counts forget calls: a mint that read the signing key before one does
+	// not store its token, which may carry a deleted key.
+	gen uint64
 }
 
 func newMcpMinter(src mcpJWTSource, publicURL string, now func() time.Time) *mcpMinter {
@@ -80,6 +84,7 @@ func (m *mcpMinter) MintMcpJWT(ctx context.Context, p mcpgw.Principal, srv routi
 		m.mu.Unlock()
 		return e.token, nil
 	}
+	gen := m.gen
 	m.mu.Unlock()
 
 	signing, err := m.src.CurrentMcpSigningKey(ctx)
@@ -109,12 +114,24 @@ func (m *mcpMinter) MintMcpJWT(ctx context.Context, p mcpgw.Principal, srv routi
 		return "", err
 	}
 	m.mu.Lock()
-	if _, present := m.cache[key]; !present && len(m.cache) >= mcpJWTCacheMax {
-		m.evictLocked(now)
+	if gen == m.gen {
+		if _, present := m.cache[key]; !present && len(m.cache) >= mcpJWTCacheMax {
+			m.evictLocked(now)
+		}
+		m.cache[key] = mcpJWTCacheEntry{token: token, exp: time.Unix(c.Exp, 0)}
 	}
-	m.cache[key] = mcpJWTCacheEntry{token: token, exp: time.Unix(c.Exp, 0)}
 	m.mu.Unlock()
 	return token, nil
+}
+
+// forget drops every cached token. "Rotate now" calls it: the rotation deletes
+// the keys it replaces, so a token one of them signed no longer verifies, and
+// the next call must be signed by the new key.
+func (m *mcpMinter) forget() {
+	m.mu.Lock()
+	clear(m.cache)
+	m.gen++
+	m.mu.Unlock()
 }
 
 // evictLocked makes room for one entry: expired (or about to be replaced)
@@ -175,7 +192,10 @@ func (s *Server) handlePortalMcpSigningKeys(w http.ResponseWriter, r *http.Reque
 }
 
 // handlePortalMcpSigningKeysRotate backs POST /api/portal/mcp-signing-keys/rotate
-// (admin): "rotate now". It answers 204.
+// (admin): "rotate now". It answers 204. Unless the caller was refused, the
+// minter's token cache is dropped, even on an error: a rotation that fails
+// after storing the new key has still deleted the old ones, and re-minting
+// after a rotation that did not happen costs only a signature.
 func (s *Server) handlePortalMcpSigningKeysRotate(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok || !s.requireMcpModule(w, r) {
@@ -184,7 +204,11 @@ func (s *Server) handlePortalMcpSigningKeysRotate(w http.ResponseWriter, r *http
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	if err := s.Portal.RotateMcpSigningKey(r.Context(), token); err != nil {
+	err := s.Portal.RotateMcpSigningKey(r.Context(), token)
+	if s.mcpMinter != nil && !errors.Is(err, portal.ErrPrincipalForbidden) {
+		s.mcpMinter.forget()
+	}
+	if err != nil {
 		writeMcpError(w, err)
 		return
 	}

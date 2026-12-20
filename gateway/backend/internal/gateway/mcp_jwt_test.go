@@ -6,6 +6,8 @@ package gateway
 import (
 	"context"
 	"crypto/ecdsa"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -231,5 +233,98 @@ func TestMintCacheIsBounded(t *testing.T) {
 	}
 	if n := len(e.m.cache); n != 1 {
 		t.Fatalf("expired entries stayed: %d", n)
+	}
+}
+
+// TestRotateNowDropsCachedJWTs pins that "rotate now" empties the minter's
+// cache: the rotation deletes the old key, so a cached token it signed would
+// fail at a container that already verifies against the new document.
+func TestRotateNowDropsCachedJWTs(t *testing.T) {
+	env := newMcpEndpointEnv(t)
+	m := env.srv.mcpMinter
+	if m == nil {
+		t.Fatal("the server has no minter")
+	}
+	m.publicURL = "https://gw.example"
+	srv := routing.McpServer{ID: "mcp_1", Slug: "files"}
+	p := mcpgw.Principal{Token: auth.Token{ID: "tok_s", ServiceID: "svc_1", Kind: "service"}}
+	kidOf := func(tok string) string {
+		t.Helper()
+		hb, err := base64.RawURLEncoding.DecodeString(strings.SplitN(tok, ".", 2)[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var h struct {
+			Kid string `json:"kid"`
+		}
+		if err := json.Unmarshal(hb, &h); err != nil {
+			t.Fatal(err)
+		}
+		return h.Kid
+	}
+	before, err := m.MintMcpJWT(context.Background(), p, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A refused rotation leaves the cache alone.
+	if rec := doJSON(t, env.srv, env.stranger, http.MethodPost, "/api/portal/mcp-signing-keys/rotate", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin rotate = %d", rec.Code)
+	}
+	if again, _ := m.MintMcpJWT(context.Background(), p, srv); again != before {
+		t.Fatal("a refused rotation dropped the cache")
+	}
+	if rec := doJSON(t, env.srv, env.owner, http.MethodPost, "/api/portal/mcp-signing-keys/rotate", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("rotate = %d %s", rec.Code, rec.Body.String())
+	}
+	after, err := m.MintMcpJWT(context.Background(), p, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Data []portal.McpSigningKeyDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/mcp-signing-keys", nil, http.StatusOK, &got)
+	if len(got.Data) != 1 {
+		t.Fatalf("keys after rotation = %+v", got.Data)
+	}
+	if after == before || kidOf(after) != got.Data[0].KID || kidOf(before) == got.Data[0].KID {
+		t.Fatalf("after rotate now the cached token of the deleted key %s was served (new key %s, token key %s)",
+			kidOf(before), got.Data[0].KID, kidOf(after))
+	}
+}
+
+// forgettingJWTSource drops the minter's cache while a mint reads the signing
+// key, as a rotation running between the read and the cache store would.
+type forgettingJWTSource struct {
+	*fakeJWTSource
+	m *mcpMinter
+}
+
+func (f *forgettingJWTSource) CurrentMcpSigningKey(ctx context.Context) (mcpjwt.Key, error) {
+	k, err := f.fakeJWTSource.CurrentMcpSigningKey(ctx)
+	if f.keyReads == 1 {
+		f.m.forget()
+	}
+	return k, err
+}
+
+func TestMintDoesNotCacheAcrossForget(t *testing.T) {
+	e := newMintEnv(t)
+	src := &forgettingJWTSource{fakeJWTSource: e.src}
+	e.m.src = src
+	src.m = e.m
+	srv := routing.McpServer{ID: "mcp_1", Slug: "files"}
+	p := userPrincipal("tok_1", "")
+	if _, err := e.m.MintMcpJWT(context.Background(), p, srv); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.m.cache) != 0 {
+		t.Fatal("a token minted with a key read before a rotation was cached")
+	}
+	if _, err := e.m.MintMcpJWT(context.Background(), p, srv); err != nil {
+		t.Fatal(err)
+	}
+	if e.src.keyReads != 2 || len(e.m.cache) != 1 {
+		t.Fatalf("key reads = %d, cache = %d; want 2 and 1", e.src.keyReads, len(e.m.cache))
 	}
 }

@@ -18061,8 +18061,8 @@ container, and the container may or may not be able to reach the gateway to fetc
   for 24 hours and then switches. The JWKS does not change at the switch, so there is no second recreation, and a
   container that only holds the injected JWKS already knows the new key when the first token carries its `kid`.
   The old key leaves the JWKS 7 days after the switch, so tokens it signed still verify. An admin's "rotate now"
-  is the emergency path for a key that may be compromised and **revokes**: the new key signs at once, and every
-  key it replaces (the signing key, a pending successor, a key still in its overlap) is deleted at once, sealed
+  is the emergency path for a key that may be compromised and **revokes**: the new key signs at once (the
+  minter's token cache is dropped with the rotation), and every key it replaces (the signing key, a pending successor, a key still in its overlap) is deleted at once, sealed
   private half included, so it leaves the JWKS and its tokens stop verifying. Containers that rely on the
   injected JWKS reject the new tokens, and still accept the old key's, until the announced document recreates
   them (seconds to minutes), which is accepted for a key that may be compromised. The daily check also repairs a

@@ -862,8 +862,9 @@ The client's own credential (API token or OAuth token) never reaches the contain
   containers are recreated once, before any token carries the new `kid`. The old key leaves the JWKS 7 days
   after the switch and the daily check then deletes it. **Manual rotation**
   (`POST /api/portal/mcp-signing-keys/rotate`, admin) is the emergency path for a key that may be
-  compromised and **revokes**: the new key signs at once, and every key it replaces (the signing key, a
-  pending successor, a key still in its overlap) is deleted at once, sealed private half included, so it
+  compromised and **revokes**: the new key signs at once (the gateway drops its cached tokens, see
+  Minting below), and every key it replaces (the signing key, a pending successor, a key still in its
+  overlap) is deleted at once, sealed private half included, so it
   leaves the JWKS and its tokens stop verifying; there is no overlap. A container that relies on
   `OP_GATEWAY_JWKS` rejects the new tokens, and still accepts the old key's, until the announced document
   recreates it. The new key is stored before the old ones are marked and deleted, a signing key exists at
@@ -893,6 +894,8 @@ The client's own credential (API token or OAuth token) never reaches the contain
 - **Minting** (`MintMcpJWT(principal, server)`) is cached per `(principal key, token id, OAuth client
   id, server id)`, every input that changes a claim except `iat`, `exp` and `jti`, until 60 s before
   `exp`. Two tokens of one user, or one token through two OAuth clients, therefore never share a JWT.
+  "Rotate now" drops the whole cache (a mint that read the old key while the rotation ran does not
+  store its token), so the next call to every container server is signed by the new key.
 - **Environment.** Every `jwt` container gets `OP_GATEWAY_ISSUER`, `OP_GATEWAY_AUDIENCE`,
   `OP_GATEWAY_JWKS_URL` and `OP_GATEWAY_JWKS` (the JWKS JSON, for containers that cannot reach the
   gateway) in its workload document entry. The environment is part of `spec_hash`, so a rotation (and
