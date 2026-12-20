@@ -25,6 +25,7 @@ import (
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/safefetch"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -414,15 +415,9 @@ func (s *Server) result(ctx context.Context, p mcpgw.Principal, srv routing.McpS
 	}
 	var decoded imagewire.Response
 	if err := json.Unmarshal(body, &decoded); err != nil {
-		return mcpgw.Result{}, errors.New("the image response is not readable")
+		return mcpgw.Result{}, errImageResponseUnreadable
 	}
-	produced := 0
-	for _, item := range decoded.Data {
-		if item.B64JSON != "" {
-			produced++
-		}
-	}
-	if produced == 0 {
+	if !slices.ContainsFunc(decoded.Data, func(item imagewire.Item) bool { return item.B64JSON != "" }) {
 		// The chat's codes, in the order PartsFrom checks them.
 		return mcpgw.ToolError(imagewire.NoImageMessage, ""), nil
 	}
@@ -430,16 +425,32 @@ func (s *Server) result(ctx context.Context, p mcpgw.Principal, srv routing.McpS
 	if err != nil {
 		return mcpgw.ToolError(err.Error(), ""), nil
 	}
-	var blocks []mcpgw.Content
-	var ids []string
+	blocks, ids, err := s.keepImages(ctx, p, srv, mimeType, decoded.Data)
+	if err != nil {
+		return mcpgw.Result{}, err
+	}
+	text := fmt.Sprintf("model: %s\ncount: %d\nimage ids: %s", model, len(blocks), keptIDsText(ids, len(blocks)))
+	return mcpgw.Result{Content: append([]mcpgw.Content{{Type: "text", Text: text}}, blocks...)}, nil
+}
+
+// errImageResponseUnreadable is the error of an image response that does not
+// decode.
+var errImageResponseUnreadable = errors.New("the image response is not readable")
+
+// keepImages decodes the response's images into image blocks and keeps each
+// under an image id, in order. When keeping one fails, the images exist and
+// were billed: they are handed over without an id. The ids kept before the
+// failure are all listed, so no stored row is left that the caller was not
+// told about.
+func (s *Server) keepImages(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, mimeType string, data []imagewire.Item) (blocks []mcpgw.Content, ids []string, err error) {
 	keeping := true
-	for _, item := range decoded.Data {
+	for _, item := range data {
 		if item.B64JSON == "" {
 			continue
 		}
 		raw, err := base64.StdEncoding.DecodeString(item.B64JSON)
 		if err != nil {
-			return mcpgw.Result{}, errors.New("the image response is not readable")
+			return nil, nil, errImageResponseUnreadable
 		}
 		blocks = append(blocks, mcpgw.Content{Type: "image", Data: raw, MimeType: mimeType})
 		if !keeping {
@@ -447,22 +458,23 @@ func (s *Server) result(ctx context.Context, p mcpgw.Principal, srv routing.McpS
 		}
 		id, err := s.keep(ctx, p, srv, mimeType, raw)
 		if err != nil {
-			// The image exists and was billed: hand it over without an id. The
-			// ids kept before the failure are all listed, so no stored row is
-			// left that the caller was not told about.
 			slog.ErrorContext(ctx, "mcp images: keeping an image id failed", "server", srv.Slug, "error", err)
 			keeping = false
 			continue
 		}
 		ids = append(ids, id)
 	}
-	idText := strings.Join(ids, ", ")
+	return blocks, ids, nil
+}
+
+// keptIDsText lists the kept image ids of a result of n images, saying how
+// many could not be kept.
+func keptIDsText(ids []string, n int) string {
 	switch {
 	case len(ids) == 0:
-		idText = "none (the images could not be kept)"
-	case len(ids) < len(blocks):
-		idText += fmt.Sprintf(" (%d of %d images could not be kept)", len(blocks)-len(ids), len(blocks))
+		return "none (the images could not be kept)"
+	case len(ids) < n:
+		return strings.Join(ids, ", ") + fmt.Sprintf(" (%d of %d images could not be kept)", n-len(ids), n)
 	}
-	text := fmt.Sprintf("model: %s\ncount: %d\nimage ids: %s", model, len(blocks), idText)
-	return mcpgw.Result{Content: append([]mcpgw.Content{{Type: "text", Text: text}}, blocks...)}, nil
+	return strings.Join(ids, ", ")
 }

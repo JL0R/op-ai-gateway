@@ -23,6 +23,9 @@ const (
 	sourceFetchTimeout = 20 * time.Second
 	maxSourceRedirects = 5
 	maxSourceURLChars  = 2048
+
+	// msgSourceTooLarge refuses a source above the upload limit.
+	msgSourceTooLarge = "the image is larger than the upload limit"
 )
 
 // source is an edit input: image bytes and their verified media type.
@@ -74,7 +77,7 @@ func (s *Server) dataSource(ref string, limit int64) (source, error) {
 		return source{}, invalid("a data: URL must be base64 png, jpeg or webp")
 	}
 	if int64(base64.StdEncoding.DecodedLen(len(payload))) > limit+2 {
-		return source{}, invalid("the image is larger than the upload limit")
+		return source{}, invalid(msgSourceTooLarge)
 	}
 	data, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil {
@@ -83,7 +86,7 @@ func (s *Server) dataSource(ref string, limit int64) (source, error) {
 		}
 	}
 	if int64(len(data)) > limit {
-		return source{}, invalid("the image is larger than the upload limit")
+		return source{}, invalid(msgSourceTooLarge)
 	}
 	sniffed, ok := sniffSource(data)
 	if !ok || sniffed != label {
@@ -154,7 +157,7 @@ func fetchFailure(ctx context.Context, err error) error {
 	case errors.Is(err, safefetch.ErrInvalidURL), errors.Is(err, safefetch.ErrSchemeNotAllowed):
 		return &failure{"invalid_url", "a redirect led to a URL that is not allowed"}
 	case errors.Is(err, safefetch.ErrTooLarge):
-		return invalid("the image is larger than the upload limit")
+		return invalid(msgSourceTooLarge)
 	}
 	if ctx.Err() != nil && !errors.Is(err, context.DeadlineExceeded) {
 		return ctx.Err()
