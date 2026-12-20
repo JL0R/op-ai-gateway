@@ -5099,6 +5099,7 @@ describe('MCP i18n keys', () => {
       'mcp.identity_transport_invalid',
       'mcp.per_user_not_pinnable',
       'mcp.credentials_invalid',
+      'mcp.credentials_conflict',
       'mcp.public_url_required',
       'mcp.container_in_use',
       'mcp.container_immutable',

@@ -6344,6 +6344,8 @@ const de = {
     'Ein Server mit Identität „Pro Benutzer“ kann nicht „Dauerhaft“ laufen; setze den Container auf „Bei Bedarf“ oder „Manuell“.',
   errorMcpCredentialsInvalid:
     'Die Zugangsdatenfelder sind ungültig: höchstens 10, Schlüssel a-z, Umgebungsvariable A-Z, eindeutig, keine OP_-Namen, keine Kollision mit der Umgebung der Definition, und nur mit Identität „Pro Benutzer“.',
+  errorMcpCredentialsConflict:
+    'Die Zugangsdaten wurden gleichzeitig geändert; bitte erneut versuchen.',
   errorMcpPublicUrlRequired:
     'Setzen Sie OP_AI_GATEWAY_PUBLIC_URL auf die öffentliche Adresse des Gateways, bevor Sie JWT-Identität oder OAuth nutzen.',
   oauthConsentTitle: 'Anwendung verbinden',
@@ -12323,6 +12325,7 @@ const en: PortalMessages = {
     'A server with the "Per user" identity cannot run pinned; set the container to on demand or manual.',
   errorMcpCredentialsInvalid:
     'The credential fields are invalid: at most 10, key a-z, environment variable A-Z, unique, no OP_ names, no clash with the definition environment, and only with the "Per user" identity.',
+  errorMcpCredentialsConflict: 'The credentials were changed at the same time; please try again.',
   errorMcpPublicUrlRequired:
     'Set OP_AI_GATEWAY_PUBLIC_URL to the gateway public address before using JWT identity or OAuth.',
   oauthConsentTitle: 'Connect application',

@@ -109,6 +109,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'mcp.identity_transport_invalid': 'errorMcpIdentityTransportInvalid',
   'mcp.per_user_not_pinnable': 'errorMcpPerUserNotPinnable',
   'mcp.credentials_invalid': 'errorMcpCredentialsInvalid',
+  'mcp.credentials_conflict': 'errorMcpCredentialsConflict',
   'mcp.public_url_required': 'errorMcpPublicUrlRequired',
   'mcp.container_in_use': 'errorMcpContainerInUse',
   'mcp.container_immutable': 'errorMcpContainerImmutable',
