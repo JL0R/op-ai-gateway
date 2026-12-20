@@ -785,6 +785,8 @@ affinity pin** and has **no session signal** (its own empty `sessionEndpoint`
 case). The differences: billing counts **output** images only — the source and
 the mask are **unmetered**, so a two-input edit bills like a zero-input generation
 ([Telemetry §8.4.1](telemetry-usage-observability.md#841-the-usage-event));
+under the drop-first workaround (item 7) the count is the images delivered after
+the drop;
 the usage row's path is the edits path; and a multipart **request** is not stored
 as bytes by capture — the envelope holds a JSON summary of the form with the
 text fields and each file part `redacted`
@@ -812,8 +814,14 @@ field is added. Every other part is relayed as it is, and the model rewrite and 
 mask conversion (item 5) still apply.
 
 *Response side (2xx only; a non-2xx keeps the error relay of item 6).* The body is
-read whole, bounded by a cap (past it, a copy error exactly as in the other
-buffered relays), and parsed as JSON. If `data` is an array of **two or more**
+read whole, bounded by a fixed cap of 256 MiB (a constant, no setting; it holds
+eight uncompressed 2048 x 2048 RGB PNGs as base64, about 134 MiB, with slack), and
+parsed as JSON. An answer past the cap and an answer that breaks off mid-body are
+both answered HTTP 502 with the gateway's own `images.upstream_error` (type
+`upstream_error`), and none of the upstream body is written. The usage row records
+`images.upstream_error` for the over-cap answer (logged at Error) and
+`provider.stream_copy_error`, or `provider.client_disconnected` when the client is
+gone, for the broken-off read. If `data` is an array of **two or more**
 items, `data[0]` is removed and every other top-level field is kept unchanged
 (values byte-preserved, key order not significant). If `data` has fewer than two
 items, or the body is not a JSON object with a `data` array, the body is relayed
@@ -5327,8 +5335,9 @@ router's limit) bounds what the **client** sends, and the body handed to an
 **agent-launched** target is re-checked against the agent's 32 MiB after the rebuild
 (`413 request.body_too_large`, recorded, not sent); raising the setting only admits
 larger uploads to **external** transcription upstreams. It is its own variable so that
-audio and images are sized independently. It has a **second use** the edit has no
-analogue of: the same value is the bound on the response the relay buffers to read the
+audio and images are sized independently. It has a **second use** the plain edit has no
+analogue of (only the drop-first workaround, §3.5 item 7, buffers an edit
+response, under a fixed 256 MiB cap): the same value is the bound on the response the relay buffers to read the
 trailing `timing` block (§3.7), so one transcription can hold up to that many bytes of
 upload and up to that many of response in memory at once, per in-flight request, and a
 response past it is `502 transcription.upstream_error`, not a clipped transcript.

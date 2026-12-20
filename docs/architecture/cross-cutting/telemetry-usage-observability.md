@@ -990,7 +990,10 @@ no LLM path changed.
 
 **`/v1/images/edits` records on the same rails, with two differences worth
 stating.** The unit is the same (`image`), the quantity is the same
-response-sourced count of produced `b64_json` entries, and a failure leaves it
+response-sourced count of produced `b64_json` entries (under the per-mapping
+drop-first workaround, the count in the body written to the client; see
+[Compatibility & Inference §3.5](compatibility-and-inference.md#35-openai-images-edits),
+item 7), and a failure leaves it
 `0`. What it counts is **output** images only: the source image(s) and the mask an
 edit carries are **unmetered**, so a two-input edit bills like a zero-input
 generation. And the row's `provider_path` is `/v1/images/edits`, not the
