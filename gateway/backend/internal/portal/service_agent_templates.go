@@ -177,13 +177,15 @@ func (d AgentTemplateDTO) Input() AgentTemplateInput {
 }
 
 // validateAgentRepoURL accepts an empty URL or an https URL with a host and
-// without credentials, query or fragment.
+// without a port, credentials, query or fragment. A port is refused, not
+// dropped: the git broker is host-only and builds its URL from the host name,
+// so a port would silently clone from port 443 instead.
 func validateAgentRepoURL(raw string) error {
 	if raw == "" {
 		return nil
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Port() != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 		u.ForceQuery || strings.Contains(raw, "#") || strings.ContainsFunc(raw, unicode.IsSpace) {
 		return ErrAgentRepoURLInvalid
 	}
@@ -207,6 +209,14 @@ func normalizeAgentRepoHosts(hosts []string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// validAgentRef reports whether ref is a usable git ref: short, without
+// control characters or whitespace, and not beginning with "-", so the image's
+// git can never read it as an option (--upload-pack=...).
+func validAgentRef(ref string) bool {
+	return validAgentText(ref, maxAgentShortFieldBytes, false) && !strings.ContainsFunc(ref, unicode.IsSpace) &&
+		!strings.HasPrefix(ref, "-")
 }
 
 // validAgentText reports whether s is at most limit bytes without control
@@ -236,7 +246,7 @@ func agentTemplateFromInput(t *routing.AgentTemplate, in AgentTemplateInput) err
 		t.InitialMode = defaultAgentInitialMode
 	}
 	if !validAgentText(t.Name, maxAgentNameBytes, false) || !validAgentText(t.Description, maxAgentDescriptionBytes, true) ||
-		!validAgentText(t.RepoRef, maxAgentShortFieldBytes, false) || strings.ContainsFunc(t.RepoRef, unicode.IsSpace) ||
+		!validAgentRef(t.RepoRef) ||
 		!validAgentText(t.InitialMode, maxAgentShortFieldBytes, false) || !validAgentText(t.DefaultModel, maxAgentShortFieldBytes, false) {
 		return ErrAgentFieldInvalid
 	}

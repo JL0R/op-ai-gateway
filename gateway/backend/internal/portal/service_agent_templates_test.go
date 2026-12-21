@@ -126,6 +126,8 @@ func TestAgentTemplateValidation(t *testing.T) {
 		"repo query":          {func(in *AgentTemplateInput) { in.RepoURL = "https://git.example/r.git?x=1" }, ErrAgentRepoURLInvalid},
 		"repo fragment":       {func(in *AgentTemplateInput) { in.RepoURL = "https://git.example/r.git#frag" }, ErrAgentRepoURLInvalid},
 		"repo no host":        {func(in *AgentTemplateInput) { in.RepoURL = "https:///r.git" }, ErrAgentRepoURLInvalid},
+		"repo with port":      {func(in *AgentTemplateInput) { in.RepoURL = "https://git.example:8443/r.git" }, ErrAgentRepoURLInvalid},
+		"ref leading dash":    {func(in *AgentTemplateInput) { in.RepoRef = "--upload-pack=touch" }, ErrAgentFieldInvalid},
 		"hosts with scheme":   {func(in *AgentTemplateInput) { in.RepoHosts = []string{"https://git.example"} }, ErrAgentRepoHostsInvalid},
 		"hosts with port":     {func(in *AgentTemplateInput) { in.RepoHosts = []string{"git.example:443"} }, ErrAgentRepoHostsInvalid},
 		"hosts wildcard":      {func(in *AgentTemplateInput) { in.RepoHosts = []string{"*.example"} }, ErrAgentRepoHostsInvalid},

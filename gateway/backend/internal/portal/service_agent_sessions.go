@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // The sentinels of agent session starts and the session API.
@@ -195,7 +194,7 @@ func agentStartRepo(plan *AgentStartPlan, tpl routing.AgentTemplate, in *AgentRe
 	if err := validateAgentRepoURL(repoURL); err != nil {
 		return err
 	}
-	if !validAgentText(ref, maxAgentShortFieldBytes, false) || strings.ContainsFunc(ref, unicode.IsSpace) {
+	if !validAgentRef(ref) {
 		return ErrAgentFieldInvalid
 	}
 	if repoURL != tpl.RepoURL {

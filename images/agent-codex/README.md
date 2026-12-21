@@ -34,17 +34,30 @@ file.
 
 Behaviour:
 
-1. An existing `/workspace/repo` checkout is kept; nothing is cloned.
+1. An existing `/workspace/repo` checkout (a directory with `.git`) is kept; nothing is
+   cloned. Its stored git header is replaced with the current run token (step 3).
 2. Otherwise `OP_GIT_URL` is cloned at `OP_GIT_REF` with `--depth 1` (a ref that `--branch`
-   cannot take, such as a commit, is fetched explicitly). Git's extra header
+   cannot take, such as a commit, is fetched explicitly). The ref is bound to `--branch=` or
+   follows `--end-of-options`, so a ref like `--upload-pack=...` is never read as an option;
+   the gateway refuses refs beginning with `-` anyway. During the clone, git's extra header
    `http.<OP_GATEWAY_URL>/.extraHeader = Authorization: Bearer <run token>` is passed through
    git's environment config, so it is scoped to the gateway URL, never reaches another host,
    and never shows in a process list.
-3. Without `OP_GIT_URL` only the empty workspace directory is created.
-4. On a clone failure the script writes exactly one line to stdout and exits 3:
+   - The clone goes into a fresh `mktemp -d` directory beside the target and is moved into
+     place when it succeeds. Only that temporary directory is ever deleted.
+   - A `/workspace/repo` that holds anything but no `.git` (for example after an agent ran
+     `rm -rf .git`) is never cloned over or deleted: the start fails with a stderr line and
+     the `_op/startup` failure below.
+3. After the clone the same scoped header is stored in the repository's local config
+   (`.git/config`), so the agent's own `git fetch`, `pull` and `push` reach the git broker
+   too. It is written with the shell's `printf` builtin, not through argv. The run token
+   therefore sits on the container's disk; it is session-bound, address-bound and already in
+   the process environment.
+4. Without `OP_GIT_URL` only the empty workspace directory is created.
+5. On a clone failure the script writes exactly one line to stdout and exits 3:
    `{"jsonrpc":"2.0","method":"_op/startup","params":{"phase":"clone","ok":false,"reason":"..."}}`.
    The hub ends the session with `clone_failed`.
-5. On success it `exec`s `codex-acp` from `/workspace/repo`.
+6. On success it `exec`s `codex-acp` from `/workspace/repo`.
 
 stdout carries ACP only: the entrypoint writes nothing else to it, and all diagnostics go to
 stderr.
@@ -52,7 +65,9 @@ stderr.
 ## Tests
 
 `make test-agent-image-entrypoint` runs `entrypoint_test.sh` (POSIX sh, stub `git` and
-`codex-acp`). It does not build the image.
+`codex-acp`). It does not build the image. One case runs the host's real `git` against a
+loopback Python HTTP server and checks that a `git fetch` the agent runs after the start
+sends the scoped header; it is skipped when `git` or `python3` is missing.
 
 ## Using it from an editor: `op-acp`
 

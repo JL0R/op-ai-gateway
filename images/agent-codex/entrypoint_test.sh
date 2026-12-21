@@ -30,6 +30,10 @@ echo "config0 \${GIT_CONFIG_KEY_0:-} => \${GIT_CONFIG_VALUE_0:-}" >>"$log"
 echo "count \${GIT_CONFIG_COUNT:-}" >>"$log"
 echo "prompt \${GIT_TERMINAL_PROMPT:-}" >>"$log"
 echo "git progress on stdout"
+if [ "\$1" = clone ] && [ "\${FAKE_GIT_FAIL_CLONE:-0}" != 0 ]; then
+	echo "fatal: simulated clone failure" >&2
+	exit "\$FAKE_GIT_FAIL_CLONE"
+fi
 if [ "\${FAKE_GIT_FAIL:-0}" != 0 ]; then
 	echo "fatal: simulated failure" >&2
 	exit "\$FAKE_GIT_FAIL"
@@ -80,7 +84,7 @@ run_entry
 [ "$code" = 0 ] || fail "success exit code = $code"
 [ "$(cat "$out")" = "codex-acp started" ] || fail "success stdout = $(cat "$out")"
 grep -q "^git clone .*--depth 1" "$log" || fail "clone without --depth 1: $(cat "$log")"
-grep -q -- "--branch main" "$log" || fail "clone without the ref: $(cat "$log")"
+grep -q -- "--branch=main" "$log" || fail "clone without the ref: $(cat "$log")"
 grep -q "https://gw.example/git/github.com/acme/app.git" "$log" || fail "clone without the url"
 grep -q 'CODEX_CONFIG={"x":1}' "$case/codex.env" || fail "CODEX_CONFIG not passed through"
 pass "success runs codex-acp with a silent stdout"
@@ -98,7 +102,7 @@ new_case existing
 mkdir -p "$repo/.git"
 run_entry
 [ "$code" = 0 ] || fail "existing repo exit code = $code"
-grep -q "^git " "$log" && fail "git was called for an existing repo: $(cat "$log")"
+grep -q -E "^git (clone|init|fetch)" "$log" && fail "git cloned over an existing repo: $(cat "$log")"
 [ "$(cat "$out")" = "codex-acp started" ] || fail "existing repo stdout = $(cat "$out")"
 pass "an existing repo is kept"
 
@@ -123,6 +127,119 @@ run_entry OP_RUN_TOKEN=
 [ "$code" = 3 ] || fail "missing token exit code = $code"
 grep -q '"ok":false' "$out" || fail "missing token stdout = $(cat "$out")"
 pass "missing run token is a startup failure"
+
+# 8. a non-empty workspace directory without .git is never touched: the start fails instead.
+new_case nonempty
+mkdir -p "$repo/work"
+echo "precious" >"$repo/work/notes.txt"
+run_entry
+[ "$code" = 3 ] || fail "non-empty non-git dir exit code = $code, want 3"
+[ "$(cat "$repo/work/notes.txt" 2>/dev/null)" = precious ] || fail "non-empty non-git dir was modified or deleted"
+grep -q -E "^git (clone|init|fetch)" "$log" && fail "git ran over a non-empty non-git dir: $(cat "$log")"
+grep -q "not empty" "$err" || fail "no clear stderr line for a non-empty dir: $(cat "$err")"
+[ -f "$case/codex.env" ] && fail "codex-acp ran over a non-empty non-git dir"
+pass "a non-empty directory without .git survives and the start fails"
+
+# 9. the clone works in a fresh temp dir beside the target and leaves none behind.
+new_case tempdir
+mkdir -p "$repo"
+run_entry
+[ "$code" = 0 ] || fail "empty target dir exit code = $code"
+[ -d "$repo/.git" ] || fail "clone did not land in the target dir"
+grep "^git clone" "$log" | grep -q "$repo\$" && fail "clone wrote straight into the target: $(cat "$log")"
+[ "$(ls -A "$case/workspace" | grep -v '^repo$')" = "" ] || fail "temp dir left behind: $(ls -A "$case/workspace")"
+new_case tempdirfail
+run_entry FAKE_GIT_FAIL=128
+[ "$(ls -A "$case/workspace")" = "" ] || fail "failed clone left files: $(ls -A "$case/workspace")"
+pass "clone goes through a temp dir beside the target"
+
+# 10. a ref beginning with "-" is never parsed as an option.
+new_case dashref
+run_entry OP_GIT_REF="--upload-pack=touch $case/pwned" FAKE_GIT_FAIL_CLONE=128
+grep "^git clone" "$log" | grep -q -- "--branch=--upload-pack" || fail "clone ref not bound to --branch: $(cat "$log")"
+grep "^git clone" "$log" | grep -q -- "--end-of-options https://" || fail "clone without --end-of-options: $(cat "$log")"
+grep "^git .*fetch" "$log" | grep -q -- "--end-of-options origin --upload-pack" \
+	|| fail "fetch ref not after --end-of-options: $(cat "$log")"
+pass "a ref beginning with - is not taken as an option"
+
+# 11. the scoped header is persisted in the repo's config for the agent's later git calls,
+# and the old one is unset before a kept repo gets the new one (stub git: case 12 checks the
+# real config).
+new_case persist
+run_entry
+grep -q '^\[http "https://gw.example/"\]' "$repo/.git/config" || fail "header section not persisted: $(cat "$repo/.git/config" 2>/dev/null)"
+grep -q "extraHeader = Authorization: Bearer opagt_secret" "$repo/.git/config" || fail "header not persisted"
+grep "^git " "$log" | grep -q opagt_secret && fail "run token in git argv while persisting"
+run_entry OP_RUN_TOKEN=opagt_second
+grep -q -- "config --local --unset-all http.https://gw.example/.extraHeader" "$log" || fail "old header not unset on a kept repo: $(cat "$log")"
+pass "the scoped header is persisted in the repo config"
+
+# 12. with real git: a fetch the agent runs after the start sends the header to the broker.
+realgit=$(command -v git 2>/dev/null)
+if [ -z "$realgit" ] || ! command -v python3 >/dev/null 2>&1; then
+	echo "skip: real-git fetch check needs git and python3 on the host"
+else
+	new_case realfetch
+	hdrlog=$case/headers.log
+	portfile=$case/port
+	python3 -I -c '
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(sys.argv[1], "a") as f:
+            f.write("%s %s\n" % (self.path, self.headers.get("Authorization", "-")))
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+with open(sys.argv[2] + ".tmp", "w") as f:
+    f.write(str(s.server_port))
+import os
+os.rename(sys.argv[2] + ".tmp", sys.argv[2])
+s.serve_forever()
+' "$hdrlog" "$portfile" &
+	srv=$!
+	i=0
+	while [ ! -s "$portfile" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+	port=$(cat "$portfile" 2>/dev/null)
+	# clone is simulated (a real init with origin set to the broker URL); everything else is real git.
+	cat >"$bin/git" <<STUB
+#!/bin/sh
+if [ "\$1" = clone ]; then
+	prev= last=
+	for a in "\$@"; do prev=\$last; last=\$a; done
+	"$realgit" init -q "\$last" >&2 && "$realgit" -C "\$last" remote add origin "\$prev"
+	exit \$?
+fi
+exec "$realgit" "\$@"
+STUB
+	cat >"$bin/codex-acp" <<STUB
+#!/bin/sh
+env | grep -q -E '^GIT_CONFIG_(COUNT|KEY|VALUE)' && echo "GIT_CONFIG still set" >"$case/leak"
+git fetch origin >"$case/fetch.out" 2>&1
+echo "codex-acp started"
+STUB
+	chmod +x "$bin/git" "$bin/codex-acp"
+	gw="http://127.0.0.1:$port"
+	run_entry GIT_CONFIG_NOSYSTEM=1 OP_GATEWAY_URL="$gw/" OP_GIT_URL="$gw/git/github.com/acme/app.git"
+	kill "$srv" 2>/dev/null
+	wait "$srv" 2>/dev/null
+	[ "$code" = 0 ] || fail "real-git start exit code = $code: $(cat "$err")"
+	grep -q "^/git/github.com/acme/app.git/info/refs.* Bearer opagt_secret$" "$hdrlog" 2>/dev/null \
+		|| fail "post-start fetch did not send the header: $(cat "$hdrlog" 2>/dev/null) / $(cat "$case/fetch.out" 2>/dev/null)"
+	[ -f "$case/leak" ] && fail "GIT_CONFIG_* still in codex-acp's environment"
+	pass "a post-start git fetch sends the scoped header"
+	# A restart keeps the repo and replaces the header: exactly one value, the new token.
+	[ "$("$realgit" -C "$repo" config --local --get-all "http.$gw/.extraHeader" | wc -l | tr -d ' ')" = 1 ] \
+		|| fail "first start stored more than one header"
+	run_entry GIT_CONFIG_NOSYSTEM=1 OP_GATEWAY_URL="$gw/" OP_GIT_URL="$gw/git/github.com/acme/app.git" \
+		OP_RUN_TOKEN=opagt_second
+	[ "$code" = 0 ] || fail "real-git restart exit code = $code: $(cat "$err")"
+	[ "$("$realgit" -C "$repo" config --local --get-all "http.$gw/.extraHeader")" = "Authorization: Bearer opagt_second" ] \
+		|| fail "kept repo header not replaced: $("$realgit" -C "$repo" config --local --get-all "http.$gw/.extraHeader")"
+	pass "a kept repository gets exactly one, current header"
+fi
 
 if [ "$failures" -ne 0 ]; then
 	echo "$failures check(s) failed" >&2

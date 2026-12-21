@@ -6680,7 +6680,7 @@ const de = {
   agentTemplateUnsupported:
     'Der Agent dieses Servers kann keine Agent-Workloads ausführen (Funktion workload_agent fehlt). Der Server-Agent muss aktualisiert werden.',
   agentTemplateRepoUrlLabel: 'Standard-Repository',
-  agentTemplateRepoUrlHelp: 'Optional. https ohne Zugangsdaten, Query oder Fragment.',
+  agentTemplateRepoUrlHelp: 'Optional. https ohne Port, Zugangsdaten, Query oder Fragment.',
   agentTemplateRepoRefLabel: 'Standard-Branch, Tag oder Commit',
   agentTemplateRepoEditableLabel: 'Benutzer dürfen beim Start ein anderes Repository nennen',
   agentTemplateRepoHostsLabel: 'Erlaubte Git-Hosts',
@@ -6813,7 +6813,7 @@ const de = {
     'Der Slug muss 2 bis 63 Zeichen aus a-z, 0-9 und Bindestrich enthalten („sessions“ ist reserviert).',
   errorAgentsSlugTaken: 'Dieser Slug ist bereits vergeben.',
   errorAgentsRepoUrlInvalid:
-    'Die Repository-URL muss https ohne Zugangsdaten, Query oder Fragment sein.',
+    'Die Repository-URL muss https ohne Port, Zugangsdaten, Query oder Fragment sein.',
   errorAgentsRepoHostsInvalid:
     'Erlaubte Hosts: höchstens 50 exakte Hostnamen ohne Schema, Port oder Pfad.',
   errorAgentsMaxSessionsInvalid: 'Die maximale Sitzungszahl muss zwischen 1 und 200 liegen.',
@@ -6821,7 +6821,7 @@ const de = {
     'Ein Zeitlimit liegt außerhalb des erlaubten Bereichs (Freigabe-Wartezeit 60 bis 3500 s).',
   errorAgentsApprovalInvalid: 'Die Freigabe muss „agent“ oder „auto_reject“ sein.',
   errorAgentsFieldInvalid:
-    'Name, Beschreibung, Ref, Modus oder Modell ist zu lang oder enthält Steuerzeichen.',
+    'Name, Beschreibung, Ref, Modus oder Modell ist zu lang oder enthält Steuerzeichen, oder die Ref beginnt mit „-“.',
   errorAgentsTemplateNotUsable: 'Eine ausgewählte Agent-Vorlage ist für den Inhaber nicht nutzbar.',
   errorAgentsAgentUnsupported:
     'Der Agent des Servers unterstützt keine Agent-Workloads (workload_agent).',
@@ -13020,7 +13020,7 @@ const en: PortalMessages = {
   agentTemplateUnsupported:
     "This server's agent cannot run agent workloads (feature workload_agent is missing). The server agent must be updated.",
   agentTemplateRepoUrlLabel: 'Default repository',
-  agentTemplateRepoUrlHelp: 'Optional. https without credentials, query or fragment.',
+  agentTemplateRepoUrlHelp: 'Optional. https without a port, credentials, query or fragment.',
   agentTemplateRepoRefLabel: 'Default branch, tag or commit',
   agentTemplateRepoEditableLabel: 'Users may name another repository at start',
   agentTemplateRepoHostsLabel: 'Allowed git hosts',
@@ -13150,14 +13150,14 @@ const en: PortalMessages = {
     'The slug must be 2 to 63 characters from a-z, 0-9 and hyphen ("sessions" is reserved).',
   errorAgentsSlugTaken: 'This slug is already taken.',
   errorAgentsRepoUrlInvalid:
-    'The repository URL must be https without credentials, query or fragment.',
+    'The repository URL must be https without a port, credentials, query or fragment.',
   errorAgentsRepoHostsInvalid:
     'Allowed hosts: at most 50 exact host names without scheme, port or path.',
   errorAgentsMaxSessionsInvalid: 'Max sessions must be between 1 and 200.',
   errorAgentsTimeoutInvalid: 'A timeout is out of range (approval wait 60 to 3500 s).',
   errorAgentsApprovalInvalid: 'Approval must be agent or auto_reject.',
   errorAgentsFieldInvalid:
-    'A name, description, ref, mode or model is too long or has control characters.',
+    'A name, description, ref, mode or model is too long or has control characters, or the ref begins with "-".',
   errorAgentsTemplateNotUsable: 'A selected agent template is not usable by the owner.',
   errorAgentsAgentUnsupported:
     "The server's agent does not support agent workloads (workload_agent).",

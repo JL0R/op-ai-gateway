@@ -30,12 +30,12 @@ var agentTemplateErrRows = slices.Concat([]errRow{
 	{err: portal.ErrAgentPersonalNotLinkable, status: http.StatusBadRequest, code: "agents.personal_not_linkable", msg: "a personal agent template is visible to its creator only and cannot be provisioned into resource groups"},
 	{err: portal.ErrAgentSlugInvalid, status: http.StatusBadRequest, code: "agents.slug_invalid", msg: msgAgentSlugInvalid},
 	{err: portal.ErrAgentSlugTaken, status: http.StatusConflict, code: "agents.slug_taken", msg: "an agent template with this slug already exists"},
-	{err: portal.ErrAgentRepoURLInvalid, status: http.StatusBadRequest, code: "agents.repo_url_invalid", msg: "the repository URL must be https without credentials, query or fragment"},
+	{err: portal.ErrAgentRepoURLInvalid, status: http.StatusBadRequest, code: "agents.repo_url_invalid", msg: "the repository URL must be https without a port, credentials, query or fragment"},
 	{err: portal.ErrAgentRepoHostsInvalid, status: http.StatusBadRequest, code: "agents.repo_hosts_invalid", msg: "repo_hosts must be at most 50 exact host names without scheme, port or path"},
 	{err: portal.ErrAgentMaxSessionsInvalid, status: http.StatusBadRequest, code: "agents.max_sessions_invalid", msg: "max_sessions must be between 1 and 200"},
 	{err: portal.ErrAgentTimeoutInvalid, status: http.StatusBadRequest, code: "agents.timeout_invalid", msg: "a timeout is out of range (approval_wait_seconds 60 to 3500)"},
 	{err: portal.ErrAgentApprovalInvalid, status: http.StatusBadRequest, code: "agents.approval_invalid", msg: "approval must be agent or auto_reject"},
-	{err: portal.ErrAgentFieldInvalid, status: http.StatusBadRequest, code: "agents.field_invalid", msg: "a name, description, ref, mode or model is too long or has control characters"},
+	{err: portal.ErrAgentFieldInvalid, status: http.StatusBadRequest, code: "agents.field_invalid", msg: "a name, description, ref, mode or model is too long or has control characters, or the ref begins with \"-\""},
 }, workloadContainerErrRows)
 
 // writeAgentError never includes request values in the message.
