@@ -21,6 +21,9 @@ type startRunRequest struct {
 	UserMessage   json.RawMessage        `json:"user_message"`
 	EditedHistory []json.RawMessage      `json:"edited_history"`
 	Settings      portal.ChatRunSettings `json:"settings"`
+	// NewSession starts a fresh agent session in an agent chat whose session
+	// ended (the chat shows a divider); ignored for other chats.
+	NewSession bool `json:"new_session,omitempty"`
 }
 
 // startRunResponse is the 201 body naming the launched run.
@@ -93,6 +96,17 @@ func (s *Server) handleStartChatRun(w http.ResponseWriter, r *http.Request, chat
 		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
 		return
 	}
+	if s.Portal != nil && s.Routes != nil {
+		_, isAgent, err := s.agentChatOf(r.Context(), token, chatID, req)
+		if err != nil {
+			writePortalRunError(w, err)
+			return
+		}
+		if isAgent {
+			s.startAgentChatRun(w, r, token, chatID, req)
+			return
+		}
+	}
 	// Reserve the single-active slot FIRST so a rejected start (already-active /
 	// over cap) mutates nothing: PrepareChatRun below appends the user turn, and
 	// must only run once the slot is ours.
@@ -139,6 +153,10 @@ func (s *Server) handleChatRunEvents(w http.ResponseWriter, r *http.Request, cha
 		return
 	}
 	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if ar := s.agentRuns.get(token.UserID, chatID, runID); ar != nil && s.AgentHub != nil {
+		s.handleAgentRunEvents(w, r, ar)
 		return
 	}
 	run := s.ChatRuns.GetByID(token.UserID, runID)
@@ -223,6 +241,19 @@ func (s *Server) handleCancelChatRun(w http.ResponseWriter, r *http.Request, cha
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
+	if ar := s.agentRuns.get(token.UserID, chatID, runID); ar != nil && s.AgentHub != nil {
+		if status, _, _, _ := ar.view(); status != agentRunRunning {
+			writeJSON(w, http.StatusNotFound, apierror.Response("portal.chat_run_not_found", "run not found", ""))
+			return
+		}
+		// session/cancel: the turn ends with stopReason cancelled, which ends the run.
+		if err := s.AgentHub.Cancel(ar.SessionID); err != nil {
+			writeAgentSessionError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
 	run := s.ChatRuns.GetByID(token.UserID, runID)
 	if run == nil || run.ChatID != chatID {
 		writeJSON(w, http.StatusNotFound, apierror.Response("portal.chat_run_not_found", "run not found", ""))
@@ -242,7 +273,10 @@ func (s *Server) handleActiveChatRuns(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	runs := s.ChatRuns.ActiveForUser(token.UserID)
+	var runs []*ChatRun
+	if s.ChatRuns != nil { // a Server without the text executor still lists agent runs
+		runs = s.ChatRuns.ActiveForUser(token.UserID)
+	}
 	out := make([]activeRunDTO, 0, len(runs))
 	for _, run := range runs {
 		// One acquisition of the run's own mutex per row, taken here rather
@@ -254,6 +288,10 @@ func (s *Server) handleActiveChatRuns(w http.ResponseWriter, r *http.Request) {
 			ChatID: run.ChatID, RunID: run.ID, Status: status,
 			Kind: kind, ElapsedMs: elapsedMs,
 		})
+	}
+	for _, ar := range s.agentRuns.activeForUser(token.UserID) {
+		status, _, _, elapsed := ar.view()
+		out = append(out, activeRunDTO{ChatID: ar.ChatID, RunID: ar.ID, Status: status, Kind: "agent", ElapsedMs: elapsed})
 	}
 	writeJSON(w, http.StatusOK, map[string][]activeRunDTO{"data": out})
 }

@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/storeerr"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// The sentinels of agent session starts and the session API.
+var (
+	// ErrAgentParentRequired: a portal session starting an agent session named
+	// no parent token (run_as_token_id). 400.
+	ErrAgentParentRequired = errors.New("portal.run_as_token_required")
+	// ErrAgentAccessNone: the parent token cannot start the template: it is not
+	// the caller's, not active, lacks gateway:use, or its agent_access does not
+	// cover the template. 403.
+	ErrAgentAccessNone = errors.New("agents.access_none")
+	// ErrAgentRepoNotAllowed: the start names a repository the template does
+	// not let the user choose (not editable, or a host outside repo_hosts). 400.
+	ErrAgentRepoNotAllowed = errors.New("agents.repo_not_allowed")
+	// ErrAgentSessionNotFound: no session the caller may see has this id. 404.
+	ErrAgentSessionNotFound = errors.New("agents.session_not_found")
+)
+
+// Instance environment names the gateway owns (Global Constraints).
+const (
+	EnvGatewayURL       = "OP_GATEWAY_URL"
+	EnvRunToken         = "OP_RUN_TOKEN"
+	EnvGitURL           = "OP_GIT_URL"
+	EnvGitRef           = "OP_GIT_REF"
+	EnvSessionID        = "OP_SESSION_ID"
+	EnvInitialAgentMode = "INITIAL_AGENT_MODE"
+)
+
+// AgentRepoInput is a repository named at start.
+type AgentRepoInput struct {
+	URL string `json:"url"`
+	Ref string `json:"ref"`
+}
+
+// AgentStartInput is what a portal chat's first run or a task names. A nil
+// Repo takes the template's; a nil VaultEntryIDs takes the parent token's
+// selection.
+type AgentStartInput struct {
+	TemplateID    string
+	Repo          *AgentRepoInput
+	ParentTokenID string
+	VaultEntryIDs *[]string
+}
+
+// AgentStartPlan is a checked start: everything the hub needs to start it.
+type AgentStartPlan struct {
+	Template      routing.AgentTemplate
+	UserID        string
+	ParentTokenID string
+	RepoURL       string
+	RepoRef       string
+	VaultEntryIDs []string
+}
+
+// PrepareAgentStart checks a session start for principal (spec §3, Start 1):
+// the module, the template (usable by the caller's user, else
+// ErrAgentNotFound), the parent token (a portal session must name one of its
+// own tokens, ErrAgentParentRequired when it names none; a bearer is its own
+// parent), the parent's agent access (ErrAgentAccessNone), the repository and
+// the vault selection, and that agent sessions can be sealed at all
+// (ErrAgentKeyRequired). It reads everything live and writes nothing.
+func (s *Service) PrepareAgentStart(ctx context.Context, principal auth.Token, in AgentStartInput) (AgentStartPlan, error) {
+	if err := s.RequireAgentsModule(ctx); err != nil {
+		return AgentStartPlan{}, err
+	}
+	if principal.IsService() || principal.UserID == "" {
+		return AgentStartPlan{}, ErrAgentServiceNotSupported
+	}
+	parentID := strings.TrimSpace(in.ParentTokenID)
+	if principal.ID != "" {
+		// A bearer starts sessions as itself.
+		if parentID != "" && parentID != principal.ID {
+			return AgentStartPlan{}, ErrAgentAccessNone
+		}
+		parentID = principal.ID
+	}
+	if parentID == "" {
+		return AgentStartPlan{}, ErrAgentParentRequired
+	}
+	// The template must be usable by the caller's user; the parent's
+	// narrowing is checked separately so its refusal is a 403.
+	user := principal
+	user.ID = ""
+	tpl, ok, err := s.usableTemplate(ctx, user, in.TemplateID)
+	if err != nil {
+		return AgentStartPlan{}, err
+	}
+	if !ok {
+		return AgentStartPlan{}, ErrAgentNotFound
+	}
+	record, err := s.tokens.TokenByID(ctx, parentID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return AgentStartPlan{}, ErrAgentAccessNone
+	}
+	if err != nil {
+		return AgentStartPlan{}, err
+	}
+	parent, ok := s.liveParentToken(ctx, record, principal.UserID)
+	if !ok {
+		return AgentStartPlan{}, ErrAgentAccessNone
+	}
+	if _, covers, err := s.usableTemplate(ctx, parent, tpl.ID); err != nil {
+		return AgentStartPlan{}, err
+	} else if !covers {
+		return AgentStartPlan{}, ErrAgentAccessNone
+	}
+	plan := AgentStartPlan{Template: tpl, UserID: principal.UserID, ParentTokenID: parentID, RepoURL: tpl.RepoURL, RepoRef: tpl.RepoRef}
+	if err := agentStartRepo(&plan, tpl, in.Repo); err != nil {
+		return AgentStartPlan{}, err
+	}
+	if in.VaultEntryIDs != nil {
+		plan.VaultEntryIDs = slices.Clone(*in.VaultEntryIDs)
+	} else if plan.VaultEntryIDs, err = s.routes.TokenVaultEntries(ctx, parentID); err != nil {
+		return AgentStartPlan{}, err
+	}
+	if err := s.requireUsableVaultEntries(ctx, principal.UserID, plan.VaultEntryIDs); err != nil {
+		return AgentStartPlan{}, err
+	}
+	if err := s.requireUnambiguousVaultNames(ctx, plan.VaultEntryIDs); err != nil {
+		return AgentStartPlan{}, err
+	}
+	if _, err := capture.SealSecret(s.cipher, s.settingsVolatile, "probe"); errors.Is(err, capture.ErrKeyRequired) {
+		return AgentStartPlan{}, ErrAgentKeyRequired
+	} else if err != nil {
+		return AgentStartPlan{}, err
+	}
+	return plan, nil
+}
+
+// usableTemplate looks templateID up among the templates principal may start.
+func (s *Service) usableTemplate(ctx context.Context, principal auth.Token, templateID string) (routing.AgentTemplate, bool, error) {
+	if templateID == "" {
+		return routing.AgentTemplate{}, false, nil
+	}
+	usable, _, err := s.usableAgentTemplates(ctx, principal)
+	if err != nil {
+		return routing.AgentTemplate{}, false, err
+	}
+	for _, t := range usable {
+		if t.ID == templateID {
+			return t, true, nil
+		}
+	}
+	return routing.AgentTemplate{}, false, nil
+}
+
+// agentStartRepo applies a repository named at start: another URL or ref than
+// the template's needs repo_user_editable, and another URL a host the template
+// allows (its repo's host or repo_hosts).
+func agentStartRepo(plan *AgentStartPlan, tpl routing.AgentTemplate, in *AgentRepoInput) error {
+	if in == nil {
+		return nil
+	}
+	repoURL, ref := strings.TrimSpace(in.URL), strings.TrimSpace(in.Ref)
+	if repoURL == "" {
+		repoURL = tpl.RepoURL
+	}
+	if ref == "" && repoURL == tpl.RepoURL {
+		ref = tpl.RepoRef
+	}
+	if repoURL == tpl.RepoURL && ref == tpl.RepoRef {
+		return nil
+	}
+	if !tpl.RepoUserEditable {
+		return ErrAgentRepoNotAllowed
+	}
+	if err := validateAgentRepoURL(repoURL); err != nil {
+		return err
+	}
+	if !validAgentText(ref, maxAgentShortFieldBytes, false) || strings.ContainsFunc(ref, unicode.IsSpace) {
+		return ErrAgentFieldInvalid
+	}
+	if repoURL != tpl.RepoURL {
+		u, err := url.Parse(repoURL)
+		if err != nil || !templateAllowsRepoHost(tpl, u.Hostname()) {
+			return ErrAgentRepoNotAllowed
+		}
+	}
+	plan.RepoURL, plan.RepoRef = repoURL, ref
+	return nil
+}
+
+// AgentParentUsable reports whether the session's parent token is still
+// usable: it exists, is an active unexpired user token of the session's user
+// with gateway:use, and its agent_access still covers the template. Only such
+// definite answers are false; a read that failed is an error (the hub then
+// skips the decision instead of ending the session parent_locked). While the
+// agents module is off the answer is an error too: that end is
+// module_disabled, not parent_locked.
+func (s *Service) AgentParentUsable(ctx context.Context, sess routing.AgentSession) (bool, error) {
+	if !s.AgentsEnabled(ctx) {
+		return false, ErrAgentsModuleDisabled
+	}
+	record, err := s.tokens.TokenByID(ctx, sess.ParentTokenID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	parent, ok := s.liveParentToken(ctx, record, sess.UserID)
+	if !ok {
+		return false, nil
+	}
+	_, covers, err := s.usableTemplate(ctx, parent, sess.TemplateID)
+	if err != nil {
+		return false, err
+	}
+	return covers, nil
+}
+
+// AgentSessionMCP reports whether the session's parent token has MCP access
+// (the gateway MCP server is offered to the agent only then).
+func (s *Service) AgentSessionMCP(ctx context.Context, sess routing.AgentSession) bool {
+	record, err := s.tokens.TokenByID(ctx, sess.ParentTokenID)
+	if err != nil {
+		return false
+	}
+	return s.authTokenFromRecord(ctx, record).EffectiveMcpAccess() != auth.McpAccessNone
+}
+
+// AgentInstanceEnv is the instance environment of a session (spec §3, Start
+// 3): the released vault entries under their release_env names (each release
+// logged), then the gateway-owned values, which win: OP_GATEWAY_URL,
+// OP_RUN_TOKEN, OP_SESSION_ID, OP_GIT_URL (the git broker URL of the session's
+// repository) and OP_GIT_REF when the session has a repository, and
+// INITIAL_AGENT_MODE. The values travel to the router only; nothing here is
+// logged or stored.
+func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSession, runToken, publicBase string) (map[string]string, error) {
+	env, err := s.ReleaseEnv(ctx, sess)
+	if err != nil {
+		return nil, err
+	}
+	tpl, err := s.routes.AgentTemplateByID(ctx, sess.TemplateID)
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(publicBase, "/")
+	env[EnvGatewayURL] = base
+	env[EnvRunToken] = runToken
+	env[EnvSessionID] = sess.ID
+	if sess.RepoURL != "" {
+		u, err := url.Parse(sess.RepoURL)
+		if err != nil || u.Hostname() == "" {
+			return nil, ErrAgentRepoURLInvalid
+		}
+		env[EnvGitURL] = base + "/git/" + u.Hostname() + "/" + strings.TrimPrefix(u.EscapedPath(), "/")
+		env[EnvGitRef] = sess.RepoRef
+	}
+	mode := tpl.InitialMode
+	if mode == "" {
+		mode = defaultAgentInitialMode
+	}
+	env[EnvInitialAgentMode] = mode
+	return env, nil
+}
+
+// AgentRunTokenTTL is how long a session's run token is valid: the template's
+// max_session_seconds plus five minutes (spec §5).
+func AgentRunTokenTTL(tpl routing.AgentTemplate) time.Duration {
+	secs := tpl.MaxSessionSeconds
+	if secs <= 0 {
+		secs = defaultAgentMaxSessionSeconds
+	}
+	return time.Duration(secs)*time.Second + 5*time.Minute
+}
+
+// ---- the session API ----
+
+// AgentSessionDTO is a session as the session API shows it. ChatID and
+// StopReason are the owner's; a manager's view of another user's session is
+// metadata only. Usage stays null until the usage summary exists.
+type AgentSessionDTO struct {
+	ID              string          `json:"id"`
+	ChatID          string          `json:"chat_id,omitempty"`
+	UserID          string          `json:"user_id"`
+	TemplateID      string          `json:"template_id"`
+	TemplateSlug    string          `json:"template_slug,omitempty"`
+	TemplateName    string          `json:"template_name,omitempty"`
+	ParentTokenID   string          `json:"parent_token_id"`
+	ParentTokenName string          `json:"parent_token_name,omitempty"`
+	Origin          string          `json:"origin"`
+	RepoURL         string          `json:"repo_url,omitempty"`
+	RepoRef         string          `json:"repo_ref,omitempty"`
+	State           string          `json:"state"`
+	EndReason       string          `json:"end_reason,omitempty"`
+	StopReason      string          `json:"stop_reason,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
+	StartedAt       *time.Time      `json:"started_at,omitempty"`
+	EndedAt         *time.Time      `json:"ended_at,omitempty"`
+	LastActivityAt  time.Time       `json:"last_activity_at"`
+	Usage           json.RawMessage `json:"usage"`
+}
+
+// agentSessionNames caches template and token names while a list is built.
+type agentSessionNames struct {
+	s         *Service
+	templates map[string]routing.AgentTemplate
+	tokens    map[string]string
+}
+
+func (n *agentSessionNames) dto(ctx context.Context, sess routing.AgentSession, owner bool) AgentSessionDTO {
+	tpl, ok := n.templates[sess.TemplateID]
+	if !ok {
+		tpl, _ = n.s.routes.AgentTemplateByID(ctx, sess.TemplateID)
+		n.templates[sess.TemplateID] = tpl
+	}
+	name, ok := n.tokens[sess.ParentTokenID]
+	if !ok {
+		if rec, err := n.s.tokens.TokenByID(ctx, sess.ParentTokenID); err == nil {
+			name = rec.Name
+		}
+		n.tokens[sess.ParentTokenID] = name
+	}
+	d := AgentSessionDTO{
+		ID: sess.ID, UserID: sess.UserID, TemplateID: sess.TemplateID, TemplateSlug: tpl.Slug, TemplateName: tpl.Name,
+		ParentTokenID: sess.ParentTokenID, ParentTokenName: name, Origin: sess.Origin, RepoURL: sess.RepoURL, RepoRef: sess.RepoRef,
+		State: sess.State, EndReason: sess.EndReason, CreatedAt: sess.CreatedAt, StartedAt: sess.StartedAt, EndedAt: sess.EndedAt,
+		LastActivityAt: sess.LastActivityAt,
+	}
+	if owner {
+		d.ChatID = sess.ChatID
+	}
+	return d
+}
+
+func (s *Service) newAgentSessionNames() *agentSessionNames {
+	return &agentSessionNames{s: s, templates: map[string]routing.AgentTemplate{}, tokens: map[string]string{}}
+}
+
+// ListAgentSessions lists the caller's own sessions, newest first. With all,
+// it lists instead the sessions of every template the caller manages (system
+// scope: every template) as metadata only: no chat id.
+func (s *Service) ListAgentSessions(ctx context.Context, principal auth.Token, all bool) ([]AgentSessionDTO, error) {
+	if err := s.RequireAgentsModule(ctx); err != nil {
+		return nil, err
+	}
+	names := s.newAgentSessionNames()
+	out := []AgentSessionDTO{}
+	if !all {
+		if principal.UserID == "" {
+			return out, nil
+		}
+		rows, err := s.routes.AgentSessionsByUser(ctx, principal.UserID)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			out = append(out, names.dto(ctx, r, true))
+		}
+		return out, nil
+	}
+	managed, err := s.managedAgentTemplateIDs(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(managed))
+	for id := range managed {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	rows, err := s.routes.AgentSessionsByTemplates(ctx, ids, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out = append(out, names.dto(ctx, r, false))
+	}
+	return out, nil
+}
+
+// GetAgentSession is one session: the owner sees it whole (with the last
+// turn's stop reason from the chat), a manager of its template sees its
+// metadata; anything else is ErrAgentSessionNotFound.
+func (s *Service) GetAgentSession(ctx context.Context, principal auth.Token, id string) (AgentSessionDTO, error) {
+	if err := s.RequireAgentsModule(ctx); err != nil {
+		return AgentSessionDTO{}, err
+	}
+	sess, owner, err := s.authorizeAgentSession(ctx, principal, id)
+	if err != nil {
+		return AgentSessionDTO{}, err
+	}
+	d := s.newAgentSessionNames().dto(ctx, sess, owner)
+	if owner {
+		d.StopReason = s.agentChatStopReason(ctx, sess.ChatID)
+	}
+	return d, nil
+}
+
+// AuthorizeAgentSessionStop returns the session when principal may stop it:
+// its owner, or a manager of its template (a force stop).
+func (s *Service) AuthorizeAgentSessionStop(ctx context.Context, principal auth.Token, id string) (routing.AgentSession, error) {
+	if err := s.RequireAgentsModule(ctx); err != nil {
+		return routing.AgentSession{}, err
+	}
+	sess, _, err := s.authorizeAgentSession(ctx, principal, id)
+	return sess, err
+}
+
+// authorizeAgentSession loads a session its owner or a manager of its
+// template asks for; owner reports which.
+func (s *Service) authorizeAgentSession(ctx context.Context, principal auth.Token, id string) (routing.AgentSession, bool, error) {
+	sess, err := s.routes.AgentSessionByID(ctx, id)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return routing.AgentSession{}, false, ErrAgentSessionNotFound
+	}
+	if err != nil {
+		return routing.AgentSession{}, false, err
+	}
+	if principal.UserID != "" && sess.UserID == principal.UserID {
+		return sess, true, nil
+	}
+	if _, _, err := s.authorizeAgentTemplate(ctx, principal, sess.TemplateID); err != nil {
+		if errors.Is(err, ErrAgentNotFound) {
+			return routing.AgentSession{}, false, ErrAgentSessionNotFound
+		}
+		return routing.AgentSession{}, false, err
+	}
+	return sess, false, nil
+}
+
+// managedAgentTemplateIDs is the set of templates principal manages (see
+// authorizeAgentTemplate).
+func (s *Service) managedAgentTemplateIDs(ctx context.Context, principal auth.Token) (map[string]bool, error) {
+	templates, err := s.routes.AgentTemplates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	servers := map[string]bool{}
+	if !isSystem(principal) {
+		managed, err := s.workloadManagedServers(ctx, principal)
+		if err != nil {
+			return nil, err
+		}
+		for _, srv := range managed {
+			servers[srv.ID] = srv.HasRole(routing.ServerRoleWorkload)
+		}
+	}
+	out := map[string]bool{}
+	for _, t := range templates {
+		if t.OwnerUserID != nil {
+			if principal.UserID != "" && *t.OwnerUserID == principal.UserID {
+				out[t.ID] = true
+			}
+			continue
+		}
+		if isSystem(principal) {
+			out[t.ID] = true
+			continue
+		}
+		c, err := s.routes.WorkloadContainer(ctx, t.ContainerID)
+		if errors.Is(err, storeerr.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if servers[c.ServerID] {
+			out[t.ID] = true
+		}
+	}
+	return out, nil
+}

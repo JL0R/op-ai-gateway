@@ -225,6 +225,9 @@ type AgentStore interface {
 	// ActiveAgentSessions lists every session whose state is neither ended nor
 	// failed, oldest first.
 	ActiveAgentSessions(ctx context.Context) ([]AgentSession, error)
+	// AgentSessionsByTemplates lists the sessions of the templates, newest
+	// first, at most limit (a limit below 1 means 500). Always non-nil.
+	AgentSessionsByTemplates(ctx context.Context, templateIDs []string, limit int) ([]AgentSession, error)
 
 	// PutAgentRunToken stores the session's token, replacing an earlier one.
 	PutAgentRunToken(ctx context.Context, t AgentRunToken) error
@@ -280,6 +283,10 @@ type VaultStore interface {
 	// limit (a limit below 1 means 100).
 	VaultAccessByEntry(ctx context.Context, entryID string, limit int) ([]VaultAccess, error)
 }
+
+// DefaultAgentSessionListLimit is the AgentSessionsByTemplates limit for a
+// limit below 1.
+const DefaultAgentSessionListLimit = 500
 
 // NewVaultAccessID returns a fresh vault access log row id: "vac_" and 32
 // lowercase hex characters.

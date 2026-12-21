@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"op-ai-gateway/internal/account"
+	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
@@ -760,6 +761,11 @@ type Server struct {
 	users              userLookup
 	// ChatRuns is the in-memory background chat-run registry (chat_runs.go).
 	ChatRuns *chatRunRegistry
+	// AgentHub owns the live agent sessions (internal/acphub); nil on a
+	// server without the portal and the routing store. agentRuns are the
+	// portal agent chat runs (agent_hub.go).
+	AgentHub  *acphub.Hub
+	agentRuns *agentRunRegistry
 	// ServerPerf is the in-memory per-server telemetry ring + SSE fan-out
 	// (server_perf.go); nil-safe.
 	ServerPerf *serverPerfRegistry
@@ -1565,6 +1571,10 @@ func New(deps ServerDeps) *Server {
 				s.imageEditBodyLimit(), time.Now, s.mcpRemoteOptions(deps.Routes, s.mcpMinter))
 		}
 	}
+	s.agentRuns = newAgentRunRegistry()
+	if deps.Portal != nil && deps.Routes != nil {
+		s.AgentHub = acphub.New(s.newAgentHubDeps())
+	}
 	return s
 }
 
@@ -2048,6 +2058,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/agents/enabled", s.handlePortalAgentsModuleEnabled)
 	s.mux.HandleFunc(pathPortalAgents, s.handlePortalAgents)
 	s.mux.HandleFunc(pathPortalAgents+"/", s.handlePortalAgentItem)
+	// Registered explicitly so the longer pattern wins over /agents/{id}.
+	s.mux.HandleFunc(pathPortalAgentSessions, s.handlePortalAgentSessions)
+	s.mux.HandleFunc(pathPortalAgentSessions+"/", s.handlePortalAgentSessionItem)
 	s.mux.HandleFunc("/api/portal/mcp-servers", s.handlePortalMcpServers)
 	s.mux.HandleFunc("/api/portal/mcp-servers/", s.handlePortalMcpServerItem)
 	s.mux.HandleFunc("/api/portal/me/mcp-servers", s.handlePortalMyMcpServers)

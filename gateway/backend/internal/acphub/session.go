@@ -83,6 +83,10 @@ type session struct {
 	resolved map[string]bool
 	nextReq  int
 	sinks    map[FrontendID]*sink
+
+	// taskWaitGen identifies the armed task permission wait; attaching a frontend or a
+	// newer wait makes an older one stale.
+	taskWaitGen int
 }
 
 func newSession(h *Hub, tpl routing.AgentTemplate, containerID string, row routing.AgentSession) *session {
@@ -497,20 +501,92 @@ func (s *session) onPermission(params json.RawMessage, reply func(any, *acp.RPCE
 		return
 	}
 	if s.tpl.Approval == routing.AgentApprovalAutoReject {
-		out := acp.PermissionOutcome{Outcome: acp.OutcomeCancelled}
-		for _, o := range req.Options {
-			if o.Kind == acp.OptionRejectOnce {
-				out = acp.PermissionOutcome{Outcome: acp.OutcomeSelected, OptionID: o.OptionID}
-				break
-			}
-		}
-		go reply(acp.RequestPermissionResponse{Outcome: out}, nil)
+		out := rejectOnce(req.Options)
+		go reply(out, nil)
 		return
 	}
 	p := s.addPending(PendingPermission, stripMeta(params), reply)
 	p.options = req.Options
 	s.setState(routing.AgentStateAwaitingPermission)
 	s.fanout(Event{Kind: EventPermission, RequestID: p.id, Raw: p.raw}, "")
+	s.pendingChanged()
+	if s.isTask() && len(s.sinks) == 0 {
+		s.armTaskWait()
+	}
+}
+
+// pendingChanged schedules a checkpoint so the chat's pending_approval list follows the
+// open permission requests.
+func (s *session) pendingChanged() {
+	if s.turn != nil {
+		s.cpDirty = true
+		s.armCheckpoint()
+	}
+}
+
+func (s *session) pendingPermissionIDs() []string {
+	var out []string
+	for _, id := range s.order {
+		if p := s.pending[id]; p != nil && p.kind == PendingPermission {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (s *session) isTask() bool { return s.row.Origin == routing.AgentOriginTask }
+
+// armTaskWait starts the task permission wait: when it runs out with no frontend attached
+// and a permission request still open, the requests are rejected (reject_once) and the task
+// ends with its turn, at the latest connEndGrace later.
+func (s *session) armTaskWait() {
+	s.taskWaitGen++
+	gen := s.taskWaitGen
+	tick := s.h.d.After(secondsOr(s.tpl.TaskPermissionWaitSeconds, defaultTaskPermWaitSecs))
+	go func() {
+		select {
+		case <-tick:
+			s.post(func() { s.onTaskWait(gen) })
+		case <-s.ctx.Done():
+		}
+	}()
+}
+
+func (s *session) onTaskWait(gen int) {
+	if s.ending || gen != s.taskWaitGen || len(s.sinks) > 0 || !s.hasPending(PendingPermission) {
+		return
+	}
+	for _, id := range append([]string(nil), s.order...) {
+		p := s.pending[id]
+		if p == nil || p.kind != PendingPermission {
+			continue
+		}
+		s.resolve(p, rejectOnce(p.options))
+	}
+	// The agent gets the rejection and normally ends its turn, which ends the task. One
+	// that keeps going is ended once connEndGrace has passed.
+	grace, turnGen := s.h.d.After(connEndGrace), s.turnGen
+	go func() {
+		select {
+		case <-grace:
+			s.post(func() {
+				if !s.ending && s.turnGen == turnGen && s.turn != nil {
+					s.end(routing.AgentEndTaskDone, "a permission request was not answered in time")
+				}
+			})
+		case <-s.ctx.Done():
+		}
+	}()
+}
+
+// rejectOnce selects the reject_once option, or cancels when none is offered.
+func rejectOnce(options []acp.PermissionOption) acp.RequestPermissionResponse {
+	for _, o := range options {
+		if o.Kind == acp.OptionRejectOnce {
+			return acp.RequestPermissionResponse{Outcome: acp.PermissionOutcome{Outcome: acp.OutcomeSelected, OptionID: o.OptionID}}
+		}
+	}
+	return cancelledOutcome()
 }
 
 func (s *session) onElicitation(params json.RawMessage, reply func(any, *acp.RPCError)) {
@@ -600,6 +676,7 @@ func (s *session) resolve(p *pendingReq, answer any) {
 		raw, _ = json.Marshal(r)
 	}
 	s.fanout(Event{Kind: EventPermissionResolved, RequestID: p.id, Raw: raw}, "")
+	s.pendingChanged()
 	if !s.ending && s.row.State == routing.AgentStateAwaitingPermission && !s.hasPending(PendingPermission) {
 		if s.turn != nil {
 			s.setState(routing.AgentStatePrompting)
@@ -709,6 +786,10 @@ func (s *session) onPromptDone(gen int, raw json.RawMessage, err error) {
 	s.fanout(Event{Kind: EventTurnEnd, Raw: raw}, "")
 	now := s.h.d.Now()
 	s.lastActivity, s.row.LastActivityAt = now, now
+	if s.isTask() {
+		s.end(routing.AgentEndTaskDone, "")
+		return
+	}
 	s.setState(routing.AgentStateReady)
 }
 
@@ -752,7 +833,9 @@ func (s *session) checkpoint(gen int) {
 		return
 	}
 	s.cpDirty = false
-	s.chat(s.ctx, "checkpoint", copyMessage(*s.turn))
+	live := copyMessage(*s.turn)
+	live.Pending = s.pendingPermissionIDs()
+	s.chat(s.ctx, "checkpoint", live)
 }
 
 // chat writes to the chat sink, detached from ctx's cancellation and bounded by
@@ -786,6 +869,7 @@ func (s *session) chat(ctx context.Context, op string, m ChatMessage) bool {
 func copyMessage(m ChatMessage) ChatMessage {
 	m.Prompt = append([]acp.ContentBlock(nil), m.Prompt...)
 	m.Updates = append([]json.RawMessage(nil), m.Updates...)
+	m.Pending = append([]string(nil), m.Pending...)
 	return m
 }
 

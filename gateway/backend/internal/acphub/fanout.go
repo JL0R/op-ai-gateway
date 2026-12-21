@@ -123,6 +123,7 @@ func (s *session) attach(f Frontend) *sink {
 	sk := newSink(f)
 	s.sinks[f.ID()] = sk
 	s.lastActivity = s.h.d.Now()
+	s.taskWaitGen++ // a frontend answers now: no task permission wait runs
 	return sk
 }
 
@@ -135,4 +136,7 @@ func (s *session) detach(sk *sink) {
 	delete(s.sinks, id)
 	sk.detach()
 	s.lastActivity = s.h.d.Now()
+	if s.isTask() && len(s.sinks) == 0 && s.hasPending(PendingPermission) {
+		s.armTaskWait()
+	}
 }

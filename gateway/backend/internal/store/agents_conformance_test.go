@@ -204,6 +204,16 @@ func TestAgentStoreConformance(t *testing.T) {
 		if err != nil || len(byUser) != 3 || byUser[0].ID != "ags_4" || byUser[1].ID != "ags_3" || byUser[2].ID != "ags_1" {
 			t.Fatalf("by user = %+v, %v; want newest first ags_4, ags_3, ags_1", byUser, err)
 		}
+		byTpl, err := s.AgentSessionsByTemplates(ctx, []string{"agt_a"}, 0)
+		if err != nil || len(byTpl) != 3 || byTpl[0].ID != "ags_4" || byTpl[1].ID != "ags_2" || byTpl[2].ID != "ags_1" {
+			t.Fatalf("by template = %+v, %v; want newest first ags_4, ags_2, ags_1", byTpl, err)
+		}
+		if two, err := s.AgentSessionsByTemplates(ctx, []string{"agt_a", "agt_b"}, 2); err != nil || len(two) != 2 || two[0].ID != "ags_4" || two[1].ID != "ags_3" {
+			t.Fatalf("by templates limit 2 = %+v, %v; want ags_4, ags_3", two, err)
+		}
+		if none, err := s.AgentSessionsByTemplates(ctx, nil, 0); err != nil || none == nil || len(none) != 0 {
+			t.Fatalf("by no templates = %v, %v; want empty non-nil", none, err)
+		}
 		if none, err := s.AgentSessionsByUser(ctx, "u_none"); err != nil || none == nil || len(none) != 0 {
 			t.Fatalf("by unknown user = %v, %v; want empty non-nil", none, err)
 		}

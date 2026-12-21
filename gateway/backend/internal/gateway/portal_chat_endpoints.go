@@ -154,6 +154,12 @@ func (s *Server) handlePortalChatSingle(w http.ResponseWriter, r *http.Request, 
 		if s.ChatRuns != nil {
 			s.ChatRuns.cancelChat(token.UserID, id) // tear down an active run before deleting
 		}
+		// An agent chat's session goes first: deleting the chat drops its
+		// session row (cascade), which must not happen under a live session.
+		if err := s.stopAgentChatSession(r.Context(), token, id); err != nil {
+			writePortalChatError(w, err)
+			return
+		}
 		if err := s.Portal.DeleteChat(r.Context(), token, id); err != nil {
 			writePortalChatError(w, err)
 			return
@@ -176,7 +182,7 @@ func (s *Server) handlePortalChatSingle(w http.ResponseWriter, r *http.Request, 
 // The check and the write that follows it are not one atomic step: a run started
 // between them is not seen. That window is the one PUT has always had.
 func (s *Server) chatRunActive(userID, chatID string) bool {
-	return s.ChatRuns != nil && s.ChatRuns.Get(userID, chatID) != nil
+	return (s.ChatRuns != nil && s.ChatRuns.Get(userID, chatID) != nil) || s.agentRuns.chatActive(userID, chatID)
 }
 
 // portalChatErrRows are writePortalChatError's mapper-specific rows (checked

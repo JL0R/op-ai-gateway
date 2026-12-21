@@ -196,6 +196,18 @@ func (_d *RoutingStoreWithTracing) AgentSessionsByParentToken(ctx context.Contex
 	return _d.Store.AgentSessionsByParentToken(ctx, tokenID, templateID)
 }
 
+func (_d *RoutingStoreWithTracing) AgentSessionsByTemplates(ctx context.Context, templateIDs []string, limit int) (aa1 []_sourceRouting.AgentSession, err error) {
+	ctx, span := Start(ctx, "routing.Store.AgentSessionsByTemplates")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.AgentSessionsByTemplates(ctx, templateIDs, limit)
+}
+
 func (_d *RoutingStoreWithTracing) AgentSessionsByUser(ctx context.Context, userID string) (aa1 []_sourceRouting.AgentSession, err error) {
 	ctx, span := Start(ctx, "routing.Store.AgentSessionsByUser")
 	defer span.End()

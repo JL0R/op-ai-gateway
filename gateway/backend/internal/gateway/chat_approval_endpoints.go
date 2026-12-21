@@ -54,6 +54,17 @@ func (s *Server) handleChatApprovals(w http.ResponseWriter, r *http.Request, cha
 		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
 		return
 	}
+	if s.Portal != nil && s.Routes != nil {
+		stored, err := s.Portal.AgentChatSettings(r.Context(), token, chatID)
+		if err != nil {
+			writePortalRunError(w, err)
+			return
+		}
+		if stored.AgentTemplateID != "" {
+			s.answerAgentApprovals(w, stored, raw)
+			return
+		}
+	}
 	lock := chatApprovalLock(chatID)
 	lock.Lock()
 	defer lock.Unlock()

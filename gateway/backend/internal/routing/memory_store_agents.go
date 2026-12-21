@@ -280,6 +280,23 @@ func (m *MemoryStore) ActiveAgentSessions(_ context.Context) ([]AgentSession, er
 	}, false), nil
 }
 
+func (m *MemoryStore) AgentSessionsByTemplates(_ context.Context, templateIDs []string, limit int) ([]AgentSession, error) {
+	if limit < 1 {
+		limit = DefaultAgentSessionListLimit
+	}
+	want := map[string]bool{}
+	for _, id := range templateIDs {
+		want[id] = true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := m.agentSessionsWhere(func(a AgentSession) bool { return want[a.TemplateID] }, true)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 // PutAgentRunToken replaces the session's token; an unknown session is
 // ErrNotFound, a hash already used by another session ErrConflict.
 func (m *MemoryStore) PutAgentRunToken(_ context.Context, t AgentRunToken) error {

@@ -103,6 +103,8 @@ func (s *Server) handlePortalAgentItem(w http.ResponseWriter, r *http.Request) {
 		s.handlePortalAgent(w, r, token, id)
 	case parts[1] == "resource-groups":
 		s.handleAgentResourceGroups(w, r, token, id)
+	case parts[1] == "tasks": // by slug
+		s.handleAgentTask(w, r, token, id)
 	default:
 		http.NotFound(w, r)
 	}

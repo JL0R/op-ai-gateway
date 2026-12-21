@@ -105,6 +105,8 @@ var allowedDeps = map[string][]string{
 	"internal/config": {},
 	"internal/gateway": {
 		"internal/account",
+		"internal/acp",
+		"internal/acphub",
 		"internal/apierror",
 		"internal/auth",
 		"internal/benchaudio",
@@ -177,6 +179,7 @@ var allowedDeps = map[string][]string{
 	"internal/ping":    {},
 	"internal/pricing": {},
 	"internal/portal": {
+		"internal/acphub",
 		"internal/auth",
 		"internal/capture",
 		"internal/certissue",

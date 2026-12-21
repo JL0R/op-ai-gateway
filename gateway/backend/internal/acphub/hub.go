@@ -86,7 +86,8 @@ type Env interface {
 // ChatMessage is the hub's view of one chat message. A user message carries the prompt and
 // the frontend that sent it; an assistant message carries the agent's session updates of the
 // turn in order (verbatim, _meta stripped), the stop reason once the turn ended, and Error
-// when the agent refused the turn.
+// when the agent refused the turn. Pending lists the permission requests a live assistant
+// message waits for (the chat's pending_approval flag); it is empty at the commit.
 type ChatMessage struct {
 	Role       string // "user" or "assistant"
 	From       FrontendID
@@ -94,6 +95,7 @@ type ChatMessage struct {
 	Updates    []json.RawMessage
 	StopReason string
 	Error      string
+	Pending    []string
 }
 
 // Chat message roles.
@@ -171,6 +173,7 @@ const (
 	defaultMaxSessions       = 10
 	defaultIdleTimeoutSecs   = 1800
 	defaultMaxSessionSeconds = 86400
+	defaultTaskPermWaitSecs  = 600
 )
 
 // Hub owns the live sessions.
@@ -321,8 +324,20 @@ type StartRequest struct {
 // the failed row). ErrMaxSessions when the template's max_sessions is reached. When ctx ends
 // first, Start returns ctx.Err() and the start goes on.
 func (h *Hub) Start(ctx context.Context, req StartRequest) (routing.AgentSession, error) {
+	_, wait, err := h.Launch(ctx, req)
+	if err != nil {
+		return routing.AgentSession{}, err
+	}
+	return wait(ctx)
+}
+
+// Launch is Start without the wait: it returns the created session row (state starting)
+// as soon as it is stored, and wait, which blocks like Start until the session is ready or
+// has failed. A caller that answers before the start finishes (the portal's first run, a
+// task) learns the session id at once.
+func (h *Hub) Launch(ctx context.Context, req StartRequest) (routing.AgentSession, func(context.Context) (routing.AgentSession, error), error) {
 	if h.d.InstanceKey == nil {
-		return routing.AgentSession{}, errors.New("acphub: no instance key function configured")
+		return routing.AgentSession{}, nil, errors.New("acphub: no instance key function configured")
 	}
 	tpl := req.Template
 	if req.TemplateID == "" {
@@ -342,17 +357,17 @@ func (h *Hub) Start(ctx context.Context, req StartRequest) (routing.AgentSession
 
 	s := newSession(h, tpl, req.ContainerID, row)
 	if err := h.reserve(s); err != nil {
-		return routing.AgentSession{}, err
+		return routing.AgentSession{}, nil, err
 	}
 	created, err := h.d.Store.CreateAgentSession(ctx, row)
 	if err != nil {
 		h.remove(s)
-		return routing.AgentSession{}, err
+		return routing.AgentSession{}, nil, err
 	}
 	s.row = created
 	go s.loop()
 	go s.setup(created)
-	return s.waitStarted(ctx)
+	return created, s.waitStarted, nil
 }
 
 // reserve registers s as live unless its template's max_sessions is reached.
@@ -377,7 +392,9 @@ func (h *Hub) reserve(s *session) error {
 }
 
 // Prompt starts a turn with the user's prompt from frontend from. It returns once the turn
-// is accepted, not when it ends. ErrBusy while a turn runs, ErrNotReady while the session
+// is accepted, not when it ends. A task session (origin task) ends task_done when the turn
+// ends; while no frontend is attached, a permission request in it is rejected after the
+// template's task_permission_wait_seconds and the session ends. ErrBusy while a turn runs, ErrNotReady while the session
 // starts, ErrSessionEnded after the end (also when the parent token turned out unusable,
 // which ends the session parent_locked).
 func (h *Hub) Prompt(ctx context.Context, sessionID string, from FrontendID, blocks []acp.ContentBlock) error {

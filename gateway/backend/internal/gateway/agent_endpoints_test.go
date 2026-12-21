@@ -26,10 +26,19 @@ type agentEndpointEnv struct {
 // gateway:use) for the owner.
 func newAgentEndpointEnv(t *testing.T) agentEndpointEnv {
 	t.Helper()
+	return newAgentEndpointEnvWith(t, nil)
+}
+
+// newAgentEndpointEnvWith is newAgentEndpointEnv with extra service deps.
+func newAgentEndpointEnvWith(t *testing.T, adjust func(*portal.ServiceDeps)) agentEndpointEnv {
+	t.Helper()
 	settings := portal.NewMemorySystemSettings()
 	srv, dir := newAuthTestServerWithDeps(t, nil, func(d *portal.ServiceDeps) {
 		d.SystemSettings = settings
 		d.SettingsVolatile = true
+		if adjust != nil {
+			adjust(d)
+		}
 	})
 	env := agentEndpointEnv{moduleOffEnv: moduleOffEnv{rolesEndpointEnv: newRolesEndpointEnvOn(t, srv, dir), settings: settings}, dir: dir}
 	seedWorkloadServer(t, env.moduleOffEnv, "srv_wl", []string{routing.ServerRoleWorkload})

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpjwt"
@@ -361,6 +362,23 @@ type API interface {
 	LogBrokerAccess(context.Context, *BrokerCredential, string, string, int64) error
 	TokenCoversTemplate(context.Context, auth.Token, string) bool
 	AgentTemplateUsable(context.Context, auth.Token, string) (routing.AgentTemplate, error)
+	PrepareAgentStart(context.Context, auth.Token, AgentStartInput) (AgentStartPlan, error)
+	AgentParentUsable(context.Context, routing.AgentSession) (bool, error)
+	AgentSessionMCP(context.Context, routing.AgentSession) bool
+	AgentInstanceEnv(context.Context, routing.AgentSession, string, string) (map[string]string, error)
+	MintRunToken(context.Context, routing.AgentSession, time.Duration) (string, error)
+	RunTokenPlain(context.Context, string) (string, error)
+	RevokeRunToken(context.Context, string) error
+	ListAgentSessions(context.Context, auth.Token, bool) ([]AgentSessionDTO, error)
+	GetAgentSession(context.Context, auth.Token, string) (AgentSessionDTO, error)
+	AuthorizeAgentSessionStop(context.Context, auth.Token, string) (routing.AgentSession, error)
+	AgentChatSettings(context.Context, auth.Token, string) (ChatRunSettings, error)
+	BindAgentChat(context.Context, auth.Token, string, ChatRunSettings) error
+	CreateAgentChat(context.Context, auth.Token, string, ChatRunSettings) (string, error)
+	AgentChatAppendTurn(context.Context, string, acphub.ChatMessage) error
+	AgentChatCheckpoint(context.Context, string, acphub.ChatMessage) error
+	AgentChatCommit(context.Context, string, acphub.ChatMessage) error
+	AgentChatMarkInterrupted(context.Context, string) error
 	CreateWorkloadContainer(context.Context, auth.Token, WorkloadContainerRequest) (WorkloadContainerDTO, error)
 	UpdateWorkloadContainer(context.Context, auth.Token, string, WorkloadContainerRequest) (WorkloadContainerDTO, error)
 	DeleteWorkloadContainer(context.Context, auth.Token, string) error

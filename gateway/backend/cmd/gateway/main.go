@@ -529,6 +529,10 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	// silent and uploads that stopped receiving chunks. Joined at cleanup like
 	// the other loops.
 	cancelStorageSweeper := startCancellable(srv.StartStorageSweeper)
+	// Start the agent session hub: it closes the turns a restart cut off,
+	// recovers or ends the sessions the previous process left, and runs the
+	// session goroutines. Joined at cleanup before the store closes.
+	cancelAgentHub := startCancellable(srv.RunAgentHub)
 	// Start the GitHub source scheduler: every minute it asks the storage
 	// agents for listings of the sources in mode notify or auto whose check
 	// is due; the answers are applied as the agents report them.
@@ -549,6 +553,7 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 		stopScheduler()
 		cancelEnergy()
 		cancelStorageSweeper()
+		cancelAgentHub()
 		cancelGitHubChecks()
 		cancelClusters()
 		// The server's lifetime is cancelled before this cleanup runs (main

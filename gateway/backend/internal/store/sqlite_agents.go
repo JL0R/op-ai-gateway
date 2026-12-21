@@ -320,6 +320,19 @@ func (s *SQLStore) ActiveAgentSessions(ctx context.Context) ([]routing.AgentSess
 	return s.listAgentSessions(ctx, `where state not in (?, ?) order by created_at, id`, routing.AgentStateEnded, routing.AgentStateFailed)
 }
 
+// AgentSessionsByTemplates lists the sessions of the templates, newest first,
+// at most limit (below 1: routing.DefaultAgentSessionListLimit).
+func (s *SQLStore) AgentSessionsByTemplates(ctx context.Context, templateIDs []string, limit int) ([]routing.AgentSession, error) {
+	if len(templateIDs) == 0 {
+		return []routing.AgentSession{}, nil
+	}
+	if limit < 1 {
+		limit = routing.DefaultAgentSessionListLimit
+	}
+	ph, args := inList(templateIDs)
+	return s.listAgentSessions(ctx, `where template_id in (`+ph+`) order by created_at desc, id desc limit ?`, append(args, limit)...)
+}
+
 func (s *SQLStore) listAgentSessions(ctx context.Context, tail string, args ...any) ([]routing.AgentSession, error) {
 	rows, err := s.query(ctx, `select `+agentSessionColumns+` from agent_sessions `+tail, args...)
 	if err != nil {
