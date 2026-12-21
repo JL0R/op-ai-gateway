@@ -533,6 +533,11 @@ data:
         proxy_send_timeout 86400s;
     }
 
+    # The vault release: an agent asks for a vault entry on demand with its run token
+    # (GET /vault/v1/entries/<name>). Small JSON both ways, so nginx's defaults fit. No
+    # proxy_set_header here, so the server-level set (the X-OP-* blanking) is inherited.
+    location /vault/v1/ { proxy_pass http://op-gateway-backend:8080; }
+
     # Credential brokers: /git/<host>/<repo path> (the git smart HTTP protocol) and
     # /broker/<entry>/<path> (any HTTP API) are relayed by the gateway to an upstream with a
     # vault credential added server-side. A clone or push moves up to gigabytes in either
