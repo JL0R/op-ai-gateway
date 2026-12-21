@@ -1928,6 +1928,11 @@ const de = {
     'Diese Spec startet vermutlich llama-swap (laut Programmpfad) — siehe Hinweis oben.',
   runtimeSpecVramMeasured: 'Gemessenes VRAM (vom Agenten)',
   runtimeSpecRamMeasured: 'Gemessenes RAM (vom Agenten)',
+  runtimeSpecResetMeasurements: 'Messungen zurücksetzen',
+  runtimeSpecResetMeasurementsConfirm:
+    'Gemessenen RAM, VRAM und die Startzeit dieses Modells löschen? Bis zur nächsten Messung gilt wieder deine Schätzung. Braucht das Modell den Speicher wirklich, wird er beim nächsten Start erneut gemessen.',
+  runtimeSpecResetMeasurementsLive: 'Nur möglich, solange das Modell nicht läuft.',
+  runtimeSpecResetMeasurementsDone: 'Messungen zurückgesetzt.',
   // Die dritte Zahl in einer GPU-Zeile, und die einzige, die dieses Formular
   // nur ANBIETET: die VRAM-Messung des Benchmarks. „Übernehmen“ füllt damit
   // Ihr Schätzfeld, schreibt aber nichts – gespeichert wird erst mit
@@ -8101,6 +8106,11 @@ const en: PortalMessages = {
     'This spec looks like it launches llama-swap (based on the binary path) — see the note above.',
   runtimeSpecVramMeasured: 'Measured VRAM (agent-reported)',
   runtimeSpecRamMeasured: 'Measured RAM (agent-reported)',
+  runtimeSpecResetMeasurements: 'Reset measurements',
+  runtimeSpecResetMeasurementsConfirm:
+    "Clear this model's measured RAM, VRAM and startup time? Your estimate applies again until the next measurement. If the model really needs the memory, it is measured again at the next start.",
+  runtimeSpecResetMeasurementsLive: 'Only possible while the model is not running.',
+  runtimeSpecResetMeasurementsDone: 'Measurements reset.',
   runtimeSpecVramBenchmark: 'Benchmark measurement (MB)',
   runtimeSpecVramApply: 'Apply',
   runtimeSpecVramApplyHint:

@@ -2482,6 +2482,29 @@ describe('agent-managed runtime i18n keys (task 19 foundation)', () => {
   });
 });
 
+// The launch-spec editor's reset of the agent measurements: exact copy in
+// both locales.
+describe('runtime spec measurements reset copy', () => {
+  it('names the action, the confirm, the live refusal and the result in de and en', () => {
+    expect(messages.de.runtimeSpecResetMeasurements).toBe('Messungen zurücksetzen');
+    expect(messages.en.runtimeSpecResetMeasurements).toBe('Reset measurements');
+    expect(messages.de.runtimeSpecResetMeasurementsConfirm).toBe(
+      'Gemessenen RAM, VRAM und die Startzeit dieses Modells löschen? Bis zur nächsten Messung gilt wieder deine Schätzung. Braucht das Modell den Speicher wirklich, wird er beim nächsten Start erneut gemessen.',
+    );
+    expect(messages.en.runtimeSpecResetMeasurementsConfirm).toBe(
+      "Clear this model's measured RAM, VRAM and startup time? Your estimate applies again until the next measurement. If the model really needs the memory, it is measured again at the next start.",
+    );
+    expect(messages.de.runtimeSpecResetMeasurementsLive).toBe(
+      'Nur möglich, solange das Modell nicht läuft.',
+    );
+    expect(messages.en.runtimeSpecResetMeasurementsLive).toBe(
+      'Only possible while the model is not running.',
+    );
+    expect(messages.de.runtimeSpecResetMeasurementsDone).toBe('Messungen zurückgesetzt.');
+    expect(messages.en.runtimeSpecResetMeasurementsDone).toBe('Measurements reset.');
+  });
+});
+
 describe('agent-managed runtime i18n keys (task 20 launch specs)', () => {
   it('defines every launch-spec form/list/stub key in de and en', () => {
     const keys = [

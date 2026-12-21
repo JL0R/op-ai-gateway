@@ -193,6 +193,7 @@ export function ApplicationSection({
     | 'clusterCandidates'
     | 'applicationClusterCandidates'
     | 'resetClusterMemberUsage'
+    | 'resetRuntimeSpecMeasurements'
     | 'runtimeSpec'
     | 'putRuntimeSpec'
     | 'deleteRuntimeSpec'

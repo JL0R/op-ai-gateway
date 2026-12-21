@@ -358,6 +358,9 @@ function renderSection(
     probeMappingVram?: PortalApi['probeMappingVram'];
     // The cluster head editor's per-member usage reset.
     resetClusterMemberUsage?: PortalApi['resetClusterMemberUsage'];
+    // The spec editor's agent-measurements reset. By default it clears the
+    // stored spec's measured figures and answers the spec, as the gateway does.
+    resetRuntimeSpecMeasurements?: PortalApi['resetRuntimeSpecMeasurements'];
     // The launch-spec form reads a mapping's benchmark history to find the
     // newest applicable VRAM measurement for its per-GPU apply affordance.
     mappingBenchmarks?: PortalApi['mappingBenchmarks'];
@@ -702,6 +705,20 @@ function renderSection(
     resetClusterMemberUsage:
       opts.resetClusterMemberUsage ??
       vi.fn(async (mappingId: string) => storedSpecs[mappingId] as RuntimeSpec),
+    resetRuntimeSpecMeasurements: vi.fn(
+      opts.resetRuntimeSpecMeasurements ??
+        (async (mappingId: string) => {
+          const cur = storedSpecs[mappingId];
+          const reset: RuntimeSpec = {
+            ...cur,
+            ram_measured_mb: 0,
+            startup_measured_ms: 0,
+            gpus: cur.gpus.map((g) => ({ ...g, vram_measured_mb: 0 })),
+          };
+          storedSpecs[mappingId] = reset;
+          return reset;
+        }),
+    ),
     dismissGpuVendorNote: opts.dismissGpuVendorNote ?? vi.fn(async () => undefined),
   };
 
@@ -2300,7 +2317,7 @@ describe('RuntimeAdminSection create (mapping + spec)', () => {
       expect(await screen.findByText(t.runtimeExecutionWSL)).toBeInTheDocument();
       expect(screen.queryByText(t.runtimeStatusVRAMFromVM)).not.toBeInTheDocument();
       fireEvent.click(screen.getByRole('button', { name: t.runtimeSpecEditAction }));
-      expect(await screen.findByText(`${t.runtimeSpecVramMeasured}: 0 MB`)).toBeInTheDocument();
+      expect(await screen.findByText(`${t.runtimeSpecVramMeasured}: —`)).toBeInTheDocument();
       expect(screen.queryByText(new RegExp(t.runtimeStatusVRAMFromVM))).not.toBeInTheDocument();
     });
   });
@@ -2434,6 +2451,7 @@ describe('RuntimeAdminSection create (mapping + spec)', () => {
       clusterCandidates: vi.fn(async () => ({ data: [] })),
       applicationClusterCandidates: vi.fn(async () => ({ data: [] })),
       resetClusterMemberUsage: vi.fn(async () => ({}) as never),
+      resetRuntimeSpecMeasurements: vi.fn(async () => ({}) as never),
       dismissGpuVendorNote: vi.fn(async () => undefined),
       startRuntime: vi.fn(async () => ({ instance: 0, state: 'running' as const })),
       stopRuntime: vi.fn(async () => ({ instance: 0, state: 'stopping' as const })),
@@ -14919,5 +14937,111 @@ describe('RuntimeAdminSection mixed-vendor GPUs', () => {
     renderSection({ server: { gpu_vendor_note: false, gpu_legacy_vendor: 'nvidia' } });
     await screen.findByRole('button', { name: t.runtimeSpecCreate });
     expect(screen.queryByText(t.gpuLegacyMappedNote('NVIDIA'))).not.toBeInTheDocument();
+  });
+});
+
+// The spec editor's "Reset measurements": clears the agent-measured RAM, VRAM
+// and startup of a stored spec, so a stale measurement stops overriding the
+// operator's estimate. Offered only when something is measured, refused while
+// a process of the spec is live (the next sample would write it back).
+describe('RuntimeAdminSection reset of the agent measurements', () => {
+  const measured: Partial<RuntimeSpec> = {
+    id: 'spec_1',
+    ram_estimate_mb: 4096,
+    ram_measured_mb: 6000,
+    startup_measured_ms: 30000,
+    gpus: [{ vendor: '', index: 0, vram_estimate_mb: 8000, vram_measured_mb: 9000 }],
+  };
+
+  it('offers no reset when nothing is measured', async () => {
+    await openApiTokenSpecEdit({ id: 'spec_1', ram_estimate_mb: 4096 });
+    expect(
+      screen.queryByRole('button', { name: t.runtimeSpecResetMeasurements }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('offers the reset for a measured startup alone', async () => {
+    await openApiTokenSpecEdit({ id: 'spec_1', startup_measured_ms: 30000 });
+    expect(screen.getByRole('button', { name: t.runtimeSpecResetMeasurements })).toBeEnabled();
+  });
+
+  it('disables the reset and says why while a process of the spec is running', async () => {
+    const rendered = renderSection({
+      mappings: [makeMapping({ id: 'map_1' })],
+      specsByMappingId: {
+        map_1: makeSpec({
+          configured: true,
+          mapping_id: 'map_1',
+          binary: '/usr/bin/llama-server',
+          ...measured,
+        }),
+      },
+      statusRows: [makeStatus({ spec_id: 'spec_1', state: 'running', pid: 4242 })],
+    });
+    await screen.findByText('gw-model');
+    fireEvent.click(await screen.findByRole('button', { name: t.runtimeSpecEditAction }));
+    await screen.findByLabelText(t.runtimeSpecBinary);
+
+    expect(screen.getByRole('button', { name: t.runtimeSpecResetMeasurements })).toBeDisabled();
+    expect(screen.getByText(t.runtimeSpecResetMeasurementsLive)).toBeInTheDocument();
+
+    // Once the process is gone the reset is offered again.
+    rendered.stream.push([makeStatus({ spec_id: 'spec_1', state: 'stopped' })]);
+    expect(screen.getByRole('button', { name: t.runtimeSpecResetMeasurements })).toBeEnabled();
+    expect(screen.queryByText(t.runtimeSpecResetMeasurementsLive)).not.toBeInTheDocument();
+  });
+
+  it('resets after the confirm and shows the measured figures as not measured', async () => {
+    const { fakeApi } = await openApiTokenSpecEdit(measured);
+    expect(screen.getByText(`${t.runtimeSpecRamMeasured}: 6000 MB`)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: t.runtimeSpecResetMeasurements }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText(t.runtimeSpecResetMeasurementsConfirm)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.runtimeSpecResetMeasurements }));
+
+    expect(await screen.findByText(t.runtimeSpecResetMeasurementsDone)).toBeInTheDocument();
+    expect(fakeApi.resetRuntimeSpecMeasurements).toHaveBeenCalledTimes(1);
+    expect(fakeApi.resetRuntimeSpecMeasurements).toHaveBeenCalledWith('map_1');
+    expect(screen.getByText(`${t.runtimeSpecRamMeasured}: —`)).toBeInTheDocument();
+    expect(screen.getByText(`${t.runtimeSpecVramMeasured}: —`)).toBeInTheDocument();
+    // The operator's estimate is untouched, and with nothing measured left
+    // there is nothing to reset.
+    expect(screen.getByLabelText(t.runtimeSpecRamEstimate)).toHaveValue(4096);
+    expect(
+      screen.queryByRole('button', { name: t.runtimeSpecResetMeasurements }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('sends nothing when the confirm is cancelled', async () => {
+    const { fakeApi } = await openApiTokenSpecEdit(measured);
+    fireEvent.click(screen.getByRole('button', { name: t.runtimeSpecResetMeasurements }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: t.cancel }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(fakeApi.resetRuntimeSpecMeasurements).not.toHaveBeenCalled();
+    expect(screen.getByText(`${t.runtimeSpecRamMeasured}: 6000 MB`)).toBeInTheDocument();
+  });
+
+  it("shows the gateway's refusal as an error and keeps the figures", async () => {
+    const { fakeApi } = await openApiTokenSpecEdit(measured);
+    fakeApi.resetRuntimeSpecMeasurements.mockRejectedValueOnce(
+      new PortalApiError(
+        409,
+        'runtime_spec.measurements_reset_while_running',
+        'a process of the runtime spec is live',
+      ),
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.runtimeSpecResetMeasurements }));
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', {
+        name: t.runtimeSpecResetMeasurements,
+      }),
+    );
+    expect(
+      await screen.findByText(
+        'runtime_spec.measurements_reset_while_running: a process of the runtime spec is live',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText(`${t.runtimeSpecRamMeasured}: 6000 MB`)).toBeInTheDocument();
   });
 });
