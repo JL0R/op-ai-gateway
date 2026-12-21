@@ -129,6 +129,9 @@ const (
 	DecisionAllow Decision = iota + 1
 	DecisionDeny
 	DecisionCanceled
+	// DecisionTimedOut: nobody answered within the template's approval_wait_seconds. The
+	// request has been withdrawn in every frontend.
+	DecisionTimedOut
 )
 
 // Deps are the hub's collaborators.
@@ -174,6 +177,7 @@ const (
 	defaultIdleTimeoutSecs   = 1800
 	defaultMaxSessionSeconds = 86400
 	defaultTaskPermWaitSecs  = 600
+	defaultApprovalWaitSecs  = 3300
 )
 
 // Hub owns the live sessions.
@@ -469,12 +473,6 @@ func (h *Hub) AnswerElicitation(sessionID, requestID string, result json.RawMess
 		return err
 	}
 	return s.call(context.Background(), func() error { return s.answerElicitation(requestID, result, from) })
-}
-
-// RequestGatewayPermission raises a gateway permission request in the session and waits for
-// the decision. Not implemented yet: every request is denied.
-func (h *Hub) RequestGatewayPermission(_ context.Context, _ string, _ GatewayPermission) (Decision, error) {
-	return DecisionDeny, nil
 }
 
 // stoppableReasons are the end reasons a caller may give to Stop.

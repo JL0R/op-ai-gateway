@@ -968,15 +968,6 @@ func TestMaxSessionsPerTemplate(t *testing.T) {
 	f.start()
 }
 
-func TestRequestGatewayPermissionDeniesUntilImplemented(t *testing.T) {
-	f := newFixture(t, nil)
-	s, _ := f.start()
-	d, err := f.hub.RequestGatewayPermission(f.ctx, s.ID, GatewayPermission{ServerSlug: "x", Tool: "y"})
-	if err != nil || d != DecisionDeny {
-		t.Fatalf("decision %v %v", d, err)
-	}
-}
-
 func TestCheckpointEveryThreeSeconds(t *testing.T) {
 	f := newFixture(t, nil)
 	entered, release := make(chan struct{}, 1), make(chan struct{})

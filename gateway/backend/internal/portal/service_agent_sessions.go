@@ -42,7 +42,14 @@ const (
 	EnvGitRef           = "OP_GIT_REF"
 	EnvSessionID        = "OP_SESSION_ID"
 	EnvInitialAgentMode = "INITIAL_AGENT_MODE"
+	// EnvCodexConfig is codex-acp's JSON config merged into the Codex session config.
+	EnvCodexConfig = "CODEX_CONFIG"
 )
+
+// agentMCPToolTimeoutSeconds is the tool timeout of the gateway MCP server in Codex. Its
+// default is 60 s, far below a gateway approval wait (up to approval_wait_seconds, at most
+// 3500), so the agent would give up before the gateway answers.
+const agentMCPToolTimeoutSeconds = 3600
 
 // AgentRepoInput is a repository named at start.
 type AgentRepoInput struct {
@@ -279,7 +286,46 @@ func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSessio
 		mode = defaultAgentInitialMode
 	}
 	env[EnvInitialAgentMode] = mode
+	if s.AgentSessionMCP(ctx, sess) {
+		env[EnvCodexConfig] = mergeGatewayMCPConfig(env[EnvCodexConfig], base+"/mcp")
+	}
 	return env, nil
+}
+
+// mergeGatewayMCPConfig puts the gateway MCP server into a CODEX_CONFIG document: its URL,
+// the run token from OP_RUN_TOKEN as bearer, and tool_timeout_sec raised to
+// agentMCPToolTimeoutSeconds. Everything else in existing (a JSON object a released vault
+// entry may have set) is kept; an existing value that is not a JSON object is replaced.
+//
+// The server is defined whole, not as the timeout alone: codex-acp skips an ACP session/new
+// MCP server whose name the CODEX_CONFIG already defines (so a partial entry would drop the
+// server and leave a url-less one), and the config entry of the same name wins.
+func mergeGatewayMCPConfig(existing, mcpURL string) string {
+	doc := map[string]any{}
+	if existing != "" {
+		var parsed map[string]any
+		if json.Unmarshal([]byte(existing), &parsed) == nil && parsed != nil {
+			doc = parsed
+		}
+	}
+	for key := range doc {
+		// codex-acp folds dotted keys into the tables; ours must not be mixed with them.
+		if strings.HasPrefix(key, "mcp_servers.gateway") {
+			delete(doc, key)
+		}
+	}
+	servers, _ := doc["mcp_servers"].(map[string]any)
+	if servers == nil {
+		servers = map[string]any{}
+	}
+	servers["gateway"] = map[string]any{
+		"url":                  mcpURL,
+		"bearer_token_env_var": EnvRunToken,
+		"tool_timeout_sec":     agentMCPToolTimeoutSeconds,
+	}
+	doc["mcp_servers"] = servers
+	out, _ := json.Marshal(doc)
+	return string(out)
 }
 
 // AgentRunTokenTTL is how long a session's run token is valid: the template's

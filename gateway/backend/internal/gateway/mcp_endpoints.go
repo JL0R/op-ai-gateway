@@ -43,7 +43,7 @@ const (
 // container servers) carries websearch.DefaultVersion, the stand-in the
 // gateway uses wherever it names its own version, since it carries no build
 // version.
-func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[string]mcpgw.Builtin, bodyLimit int64, now func() time.Time, remote *mcpgw.RemoteOptions) *mcpgw.Gateway {
+func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[string]mcpgw.Builtin, bodyLimit int64, now func() time.Time, remote *mcpgw.RemoteOptions, approval mcpgw.ApprovalFunc) *mcpgw.Gateway {
 	if dir == nil || calls == nil {
 		return nil
 	}
@@ -56,6 +56,7 @@ func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[stri
 		Now:                 now,
 		Settings:            mcpServerSettings,
 		Remote:              remote,
+		Approval:            approval,
 	})
 	if err != nil {
 		slog.Error("mcp: building the gateway failed", "error", err)

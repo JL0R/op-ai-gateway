@@ -1568,7 +1568,7 @@ func New(deps ServerDeps) *Server {
 		if deps.Routes != nil {
 			s.mcpMinter = newMcpMinter(deps.Portal, deps.PublicURL, nil)
 			s.mcp = newMCPGateway(deps.Portal, deps.Routes, newMCPBuiltins(deps.Cipher, client, deps.ListenAddrs, s.mcpImageOptions(deps.Routes, deps.Portal)),
-				s.imageEditBodyLimit(), time.Now, s.mcpRemoteOptions(deps.Routes, s.mcpMinter))
+				s.imageEditBodyLimit(), time.Now, s.mcpRemoteOptions(deps.Routes, s.mcpMinter), s.approveAgentToolCall)
 		}
 	}
 	s.agentRuns = newAgentRunRegistry()

@@ -82,7 +82,11 @@ type session struct {
 	order    []string
 	resolved map[string]bool
 	nextReq  int
-	sinks    map[FrontendID]*sink
+	// alwaysAllowed holds the (server, tool) pairs the user allowed for the rest of the
+	// session (allow_always on a gateway permission); nextGwCall numbers gateway tool calls.
+	alwaysAllowed map[string]bool
+	nextGwCall    int
+	sinks         map[FrontendID]*sink
 
 	// taskWaitGen identifies the armed task permission wait; attaching a frontend or a
 	// newer wait makes an older one stale.
