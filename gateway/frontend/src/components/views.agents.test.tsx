@@ -17,15 +17,28 @@ const base: ViewGateCtx = {
   hasWorkloadRight: false,
   agentsEnabled: true,
   canCreateOwnAgents: false,
+  canManageAgentTemplates: false,
 };
 
 describe('agent view gates', () => {
-  it('opens the Agents page to admins and workload-right holders while the module is on', () => {
+  it('opens the Agents page on the agents probe alone, with the MCP probe reporting false', () => {
+    const gate = viewRegistry.agents.gate;
+    // A workload-server manager: mcpEnabled and hasWorkloadRight are false (MCP off).
+    const manager = {
+      ...base,
+      mcpEnabled: false,
+      hasWorkloadRight: false,
+      canManageAgentTemplates: true,
+    };
+    expect(gate(manager)).toBe(true);
+    expect(gate({ ...manager, agentsEnabled: false })).toBe(false);
+  });
+
+  it('hides the Agents page from a non-manager without the own-agents right', () => {
     const gate = viewRegistry.agents.gate;
     expect(gate(base)).toBe(false);
-    expect(gate({ ...base, isAdmin: true })).toBe(true);
-    expect(gate({ ...base, hasWorkloadRight: true })).toBe(true);
-    expect(gate({ ...base, isAdmin: true, agentsEnabled: false })).toBe(false);
+    expect(gate({ ...base, hasWorkloadRight: true, isAdmin: false })).toBe(false);
+    expect(viewRegistry.myAgents.gate(base)).toBe(false);
   });
 
   it('opens My agents to holders of the own-agents right only', () => {

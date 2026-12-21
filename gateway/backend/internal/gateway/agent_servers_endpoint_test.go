@@ -65,3 +65,39 @@ func TestPortalMyAgentServers(t *testing.T) {
 		t.Fatalf("module off = %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestAgentsProbeReportsTemplateManagerWithMcpOff(t *testing.T) {
+	env := newAgentEndpointEnv(t) // the MCP module is off
+	type probe struct {
+		Enabled bool `json:"enabled"`
+		Manage  bool `json:"can_manage_agent_templates"`
+	}
+	get := func(c *http.Cookie) probe {
+		var p probe
+		doGroupReq(t, env.srv, c, http.MethodGet, "/api/portal/agents/enabled", nil, http.StatusOK, &p)
+		return p
+	}
+	if p := get(env.stranger); !p.Enabled || p.Manage {
+		t.Fatalf("stranger: %+v", p)
+	}
+	// Admins manage templates even while the MCP module is off.
+	if p := get(env.aiMgr); !p.Manage {
+		t.Fatalf("admin: %+v", p)
+	}
+	if p := get(env.owner); !p.Manage {
+		t.Fatalf("owner: %+v", p)
+	}
+	var mcp struct {
+		Enabled bool `json:"enabled"`
+		Manage  bool `json:"can_manage_mcp_servers"`
+	}
+	doGroupReq(t, env.srv, env.aiMgr, http.MethodGet, "/api/portal/mcp/enabled", nil, http.StatusOK, &mcp)
+	if mcp.Enabled || mcp.Manage {
+		t.Fatalf("mcp probe must be off here: %+v", mcp)
+	}
+	// With the workload module off nobody manages templates.
+	setWorkloadSwitch(t, env.settings, false)
+	if p := get(env.aiMgr); p.Manage {
+		t.Fatalf("workload off: %+v", p)
+	}
+}

@@ -117,16 +117,18 @@ export function VaultEntryEditor({
     try {
       if (entry) {
         await api.updateVaultEntry(shared, entry.id, body());
+        setValue('');
         onDone();
       } else {
         const created = await api.createVaultEntry(shared, body());
+        setValue('');
         onCreated(created);
       }
     } catch (err) {
       setError(formatPortalError(err, t));
     } finally {
-      // The typed value never outlives the request.
-      setValue('');
+      // The typed value stays after a failed save so it can be retried; it is
+      // cleared from state once a save succeeded.
       setBusy(false);
     }
   }

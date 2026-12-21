@@ -137,6 +137,33 @@ describe.each(['de', 'en'] as const)('VaultEntryEditor [%s]', (locale) => {
     );
   });
 
+  it('keeps the typed value after a failed save and clears it after success', async () => {
+    let fail = true;
+    const { api } = renderEditor(null, {
+      create: async () => {
+        if (fail) throw new PortalApiError(400, 'vault.host_invalid', 'raw');
+        return makeEntry();
+      },
+    });
+    type(t.vaultNameLabel, 'gh');
+    type(t.vaultHostLabel, 'github.com');
+    type(t.vaultValueLabel, 'tok-123');
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await screen.findByText(/vault\.host_invalid/);
+    expect(
+      (screen.getByLabelText(new RegExp(`^${t.vaultValueLabel}`)) as HTMLInputElement).value,
+    ).toBe('tok-123');
+    fail = false;
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.createVaultEntry).toHaveBeenCalledTimes(2));
+    expect(api.createVaultEntry.mock.calls[1][1]).toMatchObject({ value: 'tok-123' });
+    await waitFor(() =>
+      expect(
+        (screen.getByLabelText(new RegExp(`^${t.vaultValueLabel}`)) as HTMLInputElement).value,
+      ).toBe(''),
+    );
+  });
+
   it('hides the private-address field from non-admins', async () => {
     const first = renderEditor(makeEntry());
     expect(screen.queryByLabelText(t.vaultAllowPrivateLabel)).toBeNull();

@@ -61,8 +61,10 @@ function dockerEnabled(server: PortalServer): boolean {
   return (server.workload?.kinds ?? []).some((k) => k.kind === 'docker' && k.enabled);
 }
 
-// Whether the draft changes the container definition behind the template: such a
-// change drops the live instances (the sessions end instance_lost).
+// Whether the draft changes a field of the container's spec hash (the gateway's
+// workloadSpecHash: server, image, args, env, memory, cpu): such a change drops the
+// live instances (the sessions end instance_lost). Timeouts, the registry
+// credential, names and mode do not recreate a container, so they do not count.
 export function containerSpecChanged(
   template: AgentTemplate,
   draft: {
@@ -72,9 +74,6 @@ export function containerSpecChanged(
     env: Record<string, string>;
     memoryMb: number;
     cpuMillis: number | null;
-    startupSeconds: number;
-    idleSeconds: number;
-    registryTouched: boolean;
   },
 ): boolean {
   const c = template.container;
@@ -86,10 +85,7 @@ export function containerSpecChanged(
     JSON.stringify(draft.args) !== JSON.stringify(c.args) ||
     sorted(draft.env) !== sorted(c.env) ||
     draft.memoryMb !== c.memory_mb ||
-    draft.cpuMillis !== c.cpu_millis ||
-    draft.startupSeconds !== c.startup_timeout_seconds ||
-    draft.idleSeconds !== template.idle_timeout_seconds ||
-    draft.registryTouched
+    draft.cpuMillis !== c.cpu_millis
   );
 }
 
@@ -182,7 +178,6 @@ export function AgentTemplateEditor({
   const registryStored = Boolean(c?.registry_auth_set) && !registryCleared;
   const registryPartial =
     !registryCleared && (registryUser.trim() === '') !== (registryToken === '');
-  const registryTouched = registryCleared || (registryUser.trim() !== '' && registryToken !== '');
   const envDups = duplicateEnvNames(env);
   const slugOk = savedId !== '' || agentSlugValid(slug.trim());
   const numbersOk =
@@ -272,9 +267,6 @@ export function AgentTemplateEditor({
         env: b.env,
         memoryMb: b.memory_mb,
         cpuMillis: b.cpu_millis,
-        startupSeconds: b.startup_timeout_seconds,
-        idleSeconds: b.idle_timeout_seconds,
-        registryTouched,
       })
     ) {
       setConfirming(true);

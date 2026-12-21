@@ -444,6 +444,7 @@ type API interface {
 	AgentsEnabled(context.Context) bool
 	RequireAgentsModule(context.Context) error
 	CanCreateOwnAgents(context.Context, string) (bool, error)
+	CanManageAgentTemplates(context.Context, auth.Token) (bool, error)
 	RequireMirrorModule(context.Context) error
 	VendorAccountsEnabled(context.Context) bool
 	VendorAccountsForRouting(context.Context, auth.Token) ([]routing.VendorAccount, error)

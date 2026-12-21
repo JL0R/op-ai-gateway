@@ -38,8 +38,12 @@ func (s *Server) handlePortalAgentsModuleEnabled(w http.ResponseWriter, r *http.
 	// can_create_own_agents is the caller's own-agents right; a read error
 	// answers false (fail closed), like the switch.
 	own, err := s.Portal.CanCreateOwnAgents(r.Context(), token.UserID)
+	// can_manage_agent_templates: an admin or a holder of the workload right on a
+	// workload server (independent of the MCP module).
+	manage, merr := s.Portal.CanManageAgentTemplates(r.Context(), token)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":               s.Portal.AgentsEnabled(r.Context()),
-		"can_create_own_agents": err == nil && own,
+		"enabled":                    s.Portal.AgentsEnabled(r.Context()),
+		"can_create_own_agents":      err == nil && own,
+		"can_manage_agent_templates": merr == nil && manage,
 	})
 }

@@ -24,6 +24,7 @@ export function NavSidebar({
   hasWorkloadRight = false,
   agentsEnabled = false,
   canCreateOwnAgents = false,
+  canManageAgentTemplates = false,
   mirrorEnabled = false,
   systemAdminMode = false,
   t,
@@ -56,6 +57,7 @@ export function NavSidebar({
   // Gate the agent template and vault items (the effective agents switch; the own-agents right).
   agentsEnabled?: boolean;
   canCreateOwnAgents?: boolean;
+  canManageAgentTemplates?: boolean;
   mirrorEnabled?: boolean;
   // System-admin step-up mode: a system_admin session starts as a plain admin
   // (system scope withheld) until it elevates. The system/netbird/certificates/
@@ -83,6 +85,7 @@ export function NavSidebar({
     hasWorkloadRight,
     agentsEnabled,
     canCreateOwnAgents,
+    canManageAgentTemplates,
     mirrorEnabled,
   };
   const visible = navItems.filter((item) => viewRegistry[item.id].gate(gateCtx));

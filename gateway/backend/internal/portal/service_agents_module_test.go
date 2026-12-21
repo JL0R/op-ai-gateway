@@ -198,3 +198,24 @@ func TestUserAgentsAllowedNeedsWorkloadRight(t *testing.T) {
 		t.Fatalf("module off = %v, want ErrWorkloadModuleDisabled", err)
 	}
 }
+
+func TestCanManageAgentTemplates(t *testing.T) {
+	x := newAgentTemplateFixture(t) // the MCP module is off in this fixture
+	for name, c := range map[string]struct {
+		who  auth.Token
+		want bool
+	}{
+		"holder of the workload right": {x.holder, true},
+		"admin":                        {x.plain, true},
+		"stranger":                     {x.f.stranger, false},
+	} {
+		got, err := x.s.CanManageAgentTemplates(x.ctx, c.who)
+		if err != nil || got != c.want {
+			t.Fatalf("%s = %v, %v; want %v", name, got, err, c.want)
+		}
+	}
+	setWorkloadModule(t, x.s, false)
+	if got, err := x.s.CanManageAgentTemplates(x.ctx, x.holder); err != nil || got {
+		t.Fatalf("workload module off = %v, %v", got, err)
+	}
+}

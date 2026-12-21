@@ -5,6 +5,7 @@ package portal
 
 import (
 	"context"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/store"
 	"time"
 )
@@ -100,4 +101,22 @@ func (s *Service) CanCreateOwnAgents(ctx context.Context, userID string) (bool, 
 		}
 	}
 	return false, nil
+}
+
+// CanManageAgentTemplates reports whether the caller may open the agent template
+// page: an admin, or a holder of the workload right on at least one workload
+// server. It does not depend on the MCP module. False while the workload module
+// is off.
+func (s *Service) CanManageAgentTemplates(ctx context.Context, principal auth.Token) (bool, error) {
+	if s.RequireWorkloadModule(ctx) != nil {
+		return false, nil
+	}
+	if isAdmin(principal) {
+		return true, nil
+	}
+	managed, err := s.manageableWorkloadServers(ctx, principal)
+	if err != nil {
+		return false, err
+	}
+	return len(managed) > 0, nil
 }

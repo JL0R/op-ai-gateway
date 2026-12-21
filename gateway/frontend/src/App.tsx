@@ -106,6 +106,8 @@ export default function App() {
   const [agentsEnabled, setAgentsEnabled] = useState(false);
   // The caller's own-agents right (can_create_own_agents), from the same probe.
   const [canCreateOwnAgents, setCanCreateOwnAgents] = useState(false);
+  // Whether the caller manages agent templates (admin or workload-right holder), same probe.
+  const [canManageAgentTemplates, setCanManageAgentTemplates] = useState(false);
   // A non-admin holder of the workload right on a workload server reaches the MCP
   // servers page for their container servers: the server reports it with the module
   // switch (can_manage_mcp_servers).
@@ -396,6 +398,7 @@ export default function App() {
     api.agentsModuleState().then((state) => {
       setAgentsEnabled(state.enabled);
       setCanCreateOwnAgents(state.canCreateOwnAgents);
+      setCanManageAgentTemplates(state.canManageAgentTemplates);
     });
   }, [api]);
   useEffect(() => {
@@ -549,6 +552,7 @@ export default function App() {
     hasWorkloadRight,
     agentsEnabled,
     canCreateOwnAgents,
+    canManageAgentTemplates,
   };
   const renderCtx: ViewRenderCtx = {
     ...gateCtx,
@@ -696,6 +700,7 @@ export default function App() {
                 hasWorkloadRight={hasWorkloadRight}
                 agentsEnabled={agentsEnabled}
                 canCreateOwnAgents={canCreateOwnAgents}
+                canManageAgentTemplates={canManageAgentTemplates}
                 mirrorEnabled={mirrorEnabled}
                 systemAdminMode={systemAdminMode}
                 t={t}

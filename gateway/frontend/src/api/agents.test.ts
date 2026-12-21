@@ -42,10 +42,15 @@ describe('agent template API', () => {
   });
 
   it('reads the own-agents right from the module probe and fails closed', async () => {
-    const ok = vi.fn().mockResolvedValue(json({ enabled: true, can_create_own_agents: true }));
+    const ok = vi
+      .fn()
+      .mockResolvedValue(
+        json({ enabled: true, can_create_own_agents: true, can_manage_agent_templates: true }),
+      );
     expect(await createPortalApi(ok).agentsModuleState()).toEqual({
       enabled: true,
       canCreateOwnAgents: true,
+      canManageAgentTemplates: true,
     });
     const old = vi.fn().mockResolvedValue(json({ enabled: true }));
     expect((await createPortalApi(old).agentsModuleState()).canCreateOwnAgents).toBe(false);
@@ -53,6 +58,7 @@ describe('agent template API', () => {
     expect(await createPortalApi(bad).agentsModuleState()).toEqual({
       enabled: false,
       canCreateOwnAgents: false,
+      canManageAgentTemplates: false,
     });
   });
 });

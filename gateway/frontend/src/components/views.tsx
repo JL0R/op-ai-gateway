@@ -102,6 +102,8 @@ export type ViewGateCtx = {
   agentsEnabled: boolean;
   // The caller holds the own-agents right (can_create_own_agents).
   canCreateOwnAgents: boolean;
+  // The caller may manage agent templates (an admin or a workload-right holder); from the agents probe.
+  canManageAgentTemplates: boolean;
 };
 
 // Everything a `render` needs to produce a view's content. Extends
@@ -368,14 +370,14 @@ export const viewRegistry: Record<View, ViewEntry> = {
     gate: (ctx) => ctx.mcpEnabled && (ctx.isAdmin || ctx.hasWorkloadRight),
     render: (ctx) => <McpServersView t={ctx.t} api={ctx.api} isAdmin={ctx.isAdmin} />,
   },
-  // Agent templates (operator templates): admins and holders of the workload right,
-  // while the agents module is on (the backend answers 409 agents.module_disabled otherwise).
+  // Agent templates (operator templates): the agents probe says whether the caller manages
+  // them (admins, holders of the workload right), while the agents module is on (the backend answers 409 agents.module_disabled otherwise).
   agents: {
     id: 'agents',
     labelKey: 'agentsAdminTitle',
     href: '/agents',
     icon: Bot,
-    gate: (ctx) => ctx.agentsEnabled && (ctx.isAdmin || ctx.hasWorkloadRight),
+    gate: (ctx) => ctx.agentsEnabled && ctx.canManageAgentTemplates,
     render: (ctx) => <AgentsView t={ctx.t} api={ctx.api} personal={false} />,
   },
   // The caller's personal agent templates: the own-agents right.

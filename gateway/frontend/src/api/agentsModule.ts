@@ -17,17 +17,27 @@ export async function agentsModuleEnabled(fetcher: Fetcher): Promise<boolean> {
 
 // The agents module probe with the caller's own-agents right (GET
 // /api/portal/agents/enabled answers both). A failing probe reads as off, without the right.
-export type AgentsModuleState = { enabled: boolean; canCreateOwnAgents: boolean };
+export type AgentsModuleState = {
+  enabled: boolean;
+  canCreateOwnAgents: boolean;
+  // An admin or a holder of the workload right on a workload server (independent of MCP).
+  canManageAgentTemplates: boolean;
+};
 
 export async function agentsModuleState(fetcher: Fetcher): Promise<AgentsModuleState> {
   try {
-    const r = await request<{ enabled: boolean; can_create_own_agents?: boolean }>(
-      fetcher,
-      '/api/portal/agents/enabled',
-    );
-    return { enabled: Boolean(r.enabled), canCreateOwnAgents: Boolean(r.can_create_own_agents) };
+    const r = await request<{
+      enabled: boolean;
+      can_create_own_agents?: boolean;
+      can_manage_agent_templates?: boolean;
+    }>(fetcher, '/api/portal/agents/enabled');
+    return {
+      enabled: Boolean(r.enabled),
+      canCreateOwnAgents: Boolean(r.can_create_own_agents),
+      canManageAgentTemplates: Boolean(r.can_manage_agent_templates),
+    };
   } catch {
-    return { enabled: false, canCreateOwnAgents: false };
+    return { enabled: false, canCreateOwnAgents: false, canManageAgentTemplates: false };
   }
 }
 

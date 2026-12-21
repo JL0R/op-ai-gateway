@@ -195,6 +195,20 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
     expect(screen.queryByText(t.agentTemplateSpecChangeBody)).toBeNull();
   });
 
+  it('saves a timeout or registry change without the instance_lost warning', async () => {
+    const { api } = renderEditor(makeTemplate());
+    await screen.findByLabelText(new RegExp(`^${t.workloadContainerServerLabel}`));
+    const set = (id: string, value: string) =>
+      fireEvent.change(document.getElementById(id)!, { target: { value } });
+    set('agent-idle', '900');
+    set('agent-startup', '60');
+    set('agent-registry-user', 'bot');
+    set('agent-registry-token', 'tok');
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateAgentTemplate).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(t.agentTemplateSpecChangeBody)).toBeNull();
+  });
+
   it('warns when the server agent lacks workload_agent', async () => {
     renderEditor(makeTemplate({ state: 'agent_unsupported', reason: 'agents.agent_unsupported' }));
     expect(await screen.findByTestId('agent-unsupported')).toHaveTextContent(
@@ -212,15 +226,13 @@ describe('containerSpecChanged', () => {
     env: {},
     memoryMb: 1024,
     cpuMillis: null,
-    startupSeconds: 120,
-    idleSeconds: 1800,
-    registryTouched: false,
   };
-  it('is false for an identical draft and true per changed field', () => {
+  it('is true for a field of the spec hash', () => {
     expect(containerSpecChanged(t0, same)).toBe(false);
     expect(containerSpecChanged(t0, { ...same, env: { A: '1' } })).toBe(true);
     expect(containerSpecChanged(t0, { ...same, args: ['x'] })).toBe(true);
-    expect(containerSpecChanged(t0, { ...same, registryTouched: true })).toBe(true);
     expect(containerSpecChanged(t0, { ...same, memoryMb: 2048 })).toBe(true);
+    expect(containerSpecChanged(t0, { ...same, cpuMillis: 500 })).toBe(true);
+    expect(containerSpecChanged(t0, { ...same, serverId: 'srv_2' })).toBe(true);
   });
 });

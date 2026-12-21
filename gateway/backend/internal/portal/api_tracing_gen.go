@@ -579,6 +579,18 @@ func (_d *APIWithTracing) CanCreateOwnAgents(ctx context.Context, s1 string) (b1
 	return _d.API.CanCreateOwnAgents(ctx, s1)
 }
 
+func (_d *APIWithTracing) CanManageAgentTemplates(ctx context.Context, t1 auth.Token) (b1 bool, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CanManageAgentTemplates")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CanManageAgentTemplates(ctx, t1)
+}
+
 func (_d *APIWithTracing) CanManageMcpServers(ctx context.Context, t1 auth.Token) (b1 bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CanManageMcpServers")
 	defer span.End()
