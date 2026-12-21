@@ -53,7 +53,7 @@ function present(v: unknown): boolean {
 // that something was there.
 function blockText(raw: unknown): string | null {
   if (!isObj(raw) || typeof raw.type !== 'string' || raw.type === '') return null;
-  if (raw.type === 'text') return typeof raw.text === 'string' ? raw.text : '';
+  if (raw.type === 'text') return typeof raw.text === 'string' ? raw.text : null;
   const label =
     (typeof raw.name === 'string' && raw.name) || (typeof raw.uri === 'string' && raw.uri) || '';
   return label ? `[${raw.type}: ${label}]` : `[${raw.type}]`;
@@ -118,7 +118,7 @@ export function mapUpdate(turn: AgentTurn, raw: unknown): boolean {
     case 'tool_call_update':
       return applyToolCall(turn, raw);
     case 'plan': {
-      if (!Array.isArray(raw.entries) || raw.entries.length === 0) return false;
+      if (!Array.isArray(raw.entries)) return false;
       const entries = raw.entries as AgentPlanEntry[];
       const first = turn.messages.find((m) => m.role === 'assistant');
       (first ?? current(turn, 'assistant')).plan = entries;
@@ -261,7 +261,8 @@ export type ElicitationField = {
   title: string;
   description: string;
   required: boolean;
-  options: string[];
+  // The choices of an enum field: the value sent and the label shown.
+  options: { value: string; label: string }[];
 };
 
 export type ElicitationRequest = { message: string; fields: ElicitationField[] };
@@ -269,12 +270,17 @@ export type ElicitationRequest = { message: string; fields: ElicitationField[] }
 function fieldOf(key: string, schema: unknown, required: boolean): ElicitationField {
   const s = isObj(schema) ? schema : {};
   const base = { key, title: str(s.title) || key, description: str(s.description), required };
-  let options: string[] = [];
-  if (Array.isArray(s.enum)) options = s.enum.filter((v): v is string => typeof v === 'string');
-  else if (Array.isArray(s.oneOf)) {
-    options = s.oneOf
-      .map((o) => (isObj(o) ? o.const : undefined))
-      .filter((v): v is string => typeof v === 'string');
+  let options: { value: string; label: string }[] = [];
+  if (Array.isArray(s.enum)) {
+    options = s.enum
+      .filter((v): v is string => typeof v === 'string')
+      .map((v) => ({ value: v, label: v }));
+  } else if (Array.isArray(s.oneOf)) {
+    for (const o of s.oneOf) {
+      if (isObj(o) && typeof o.const === 'string') {
+        options.push({ value: o.const, label: str(o.title) || o.const });
+      }
+    }
   }
   if (options.length > 0) return { ...base, type: 'enum', options };
   if (s.type === 'number' || s.type === 'integer') return { ...base, type: 'number', options };

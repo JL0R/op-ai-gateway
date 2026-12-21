@@ -29,7 +29,7 @@ import type { AgentPending } from './AgentBlocks';
 
 export type AgentChatApi = Pick<
   PortalApi,
-  'chat' | 'startAgentChatRun' | 'postAgentDecisions' | 'stopAgentSession'
+  'chat' | 'startAgentChatRun' | 'postAgentDecisions' | 'stopAgentSession' | 'setAgentSessionConfig'
 >;
 
 export type AgentChatSettings = {
@@ -105,6 +105,11 @@ export type AgentChat = {
   answerPermission: (requestId: string, optionId: string) => Promise<void>;
   answerElicitation: (requestId: string, response: unknown) => Promise<void>;
   stop: () => Promise<void>;
+  // Sets one config option of the session (the status bar's selects).
+  setConfig: (configId: string, value: string) => Promise<void>;
+  // The stream could not be reattached after several tries; retryStream tries again.
+  streamLost: boolean;
+  retryStream: () => void;
 };
 
 export function useAgentChat(
@@ -127,6 +132,7 @@ export function useAgentChat(
   const [turnAnchor, setTurnAnchor] = useState<{ ms: number; at: number } | null>(null);
   const [liveShown, setLiveShown] = useState(false);
   const [liveVersion, setLiveVersion] = useState(0);
+  const [streamLost, setStreamLost] = useState(false);
   // Bumped to reload the document and reattach the stream (a session start or a new session).
   const [epoch, setEpoch] = useState(0);
   const liveRef = useRef<AgentTurn | null>(null);
@@ -166,6 +172,7 @@ export function useAgentChat(
     setTurnActive(false);
     setTurnAnchor(null);
     setLiveShown(false);
+    setStreamLost(false);
     if (!chatId) return;
     let disposed = false;
     let finished = false;
@@ -184,10 +191,17 @@ export function useAgentChat(
         .catch(() => {});
     };
     const endTurn = () => {
+      // The turn is over whether or not the reload worked: a failed reload is reported, but the
+      // live turn goes and the composer is usable again (the next reload shows the stored turn).
       void reload(chatId)
-        .catch(() => null)
-        .then((s) => {
-          if (!s || disposed) return;
+        .then((s) => ({ superseded: s === null }))
+        .catch((err: unknown) => {
+          if (!disposed) onErrorRef.current(err);
+          return { superseded: false };
+        })
+        .then(({ superseded }) => {
+          // A reload a newer one superseded leaves the turn to that one.
+          if (disposed || superseded) return;
           liveRef.current = null;
           setLiveShown(false);
           setTurnActive(false);
@@ -288,7 +302,10 @@ export function useAgentChat(
       es.onerror = () => {
         if (finished || disposed || !es || es.readyState !== EventSource.CLOSED) return;
         es.close();
-        if (failures++ >= MAX_RECONNECTS) return;
+        if (failures++ >= MAX_RECONNECTS) {
+          setStreamLost(true);
+          return;
+        }
         timer = setTimeout(open, RECONNECT_MS);
       };
     };
@@ -399,7 +416,29 @@ export function useAgentChat(
     }
   }, []);
 
+  const setConfig = useCallback(async (configId: string, value: string) => {
+    const id = settingsRef.current.sessionId;
+    if (!id) return;
+    try {
+      await apiRef.current.setAgentSessionConfig(id, configId, value);
+    } catch (err) {
+      onErrorRef.current(err);
+      return;
+    }
+    setInfo((prev) => ({
+      ...prev,
+      configOptions: prev.configOptions.map((o) =>
+        o.id === configId ? { ...o, currentValue: value } : o,
+      ),
+    }));
+  }, []);
+
+  const retryStream = useCallback(() => setEpoch((n) => n + 1), []);
+
   return {
+    streamLost,
+    retryStream,
+    setConfig,
     loaded,
     settings,
     messages,

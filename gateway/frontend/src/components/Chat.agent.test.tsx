@@ -77,6 +77,7 @@ function makeApi(
     startAgentChatRun: vi.fn(async () => ({ run_id: 'r', chat_id: 'x', status: 'running' })),
     postAgentDecisions: vi.fn(),
     stopAgentSession: vi.fn(),
+    setAgentSessionConfig: vi.fn(),
     usableAgentTemplates: vi.fn(async () => [
       { id: 'agt_1', slug: 'codex', name: 'Codex', repo_url: 'https://g/r.git', repo_ref: 'main' },
     ]),
@@ -159,5 +160,30 @@ describe('Chat agent mode', () => {
     );
     expect(api.saveChat).not.toHaveBeenCalled();
     expect(api.saveChatKeepalive).not.toHaveBeenCalled();
+  });
+
+  it('does not carry a typed draft from one agent chat into another', async () => {
+    const bound = (id: string) => ({
+      id,
+      title: id === 'chat_1' ? 'First' : 'Second',
+      content: {
+        settings: {
+          agent_template_id: 'agt_1',
+          agent_session_id: `ags_${id}`,
+          run_as_token_id: 'tok_1',
+        },
+        messages: [{ id: 'u1', role: 'user', turn_id: 'u1', content: `hi ${id}` }],
+      },
+    });
+    renderChat(makeApi([bound('chat_1'), bound('chat_2')]));
+    // The newest listed chat opens first; type a draft there.
+    const composer = await screen.findByLabelText(t.agentComposerLabel);
+    fireEvent.change(composer, { target: { value: 'secret draft' } });
+    expect((composer as HTMLTextAreaElement).value).toBe('secret draft');
+    const otherTitle = screen.queryByText('hi chat_1') ? 'Second' : 'First';
+    fireEvent.click(screen.getByRole('button', { name: otherTitle }));
+    await waitFor(() =>
+      expect((screen.getByLabelText(t.agentComposerLabel) as HTMLTextAreaElement).value).toBe(''),
+    );
   });
 });

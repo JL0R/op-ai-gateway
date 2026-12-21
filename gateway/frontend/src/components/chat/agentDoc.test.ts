@@ -137,7 +137,16 @@ describe('request params', () => {
       ['color', 'enum', false],
       ['nested', 'string', false],
     ]);
-    expect(e.fields[3].options).toEqual(['red', 'blue']);
+    expect(e.fields[3].options.map((o) => o.value)).toEqual(['red', 'blue']);
+    const titled = elicitationOf({
+      requestedSchema: {
+        properties: { c: { oneOf: [{ const: 'r', title: 'Red' }, { const: 'b' }] } },
+      },
+    });
+    expect(titled.fields[0].options).toEqual([
+      { value: 'r', label: 'Red' },
+      { value: 'b', label: 'b' },
+    ]);
   });
 });
 

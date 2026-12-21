@@ -160,6 +160,9 @@ export function AgentStartPanel({
           </Typography>
         ) : (
           <Stack>
+            <Typography sx={{ color: 'var(--muted)', fontSize: 12 }}>
+              {t.agentStartVaultHint}
+            </Typography>
             {vault.map((v) => (
               <FormControlLabel
                 key={v.id}

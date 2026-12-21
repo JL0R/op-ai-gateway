@@ -237,15 +237,19 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
     agentTemplateId === '' &&
     c.messages.length === 0;
   const onAgentStarting = useCallback(
-    (chatId: string, templateId: string, firstPrompt: string) => {
+    async (chatId: string, templateId: string, firstPrompt: string) => {
       markAgentChat(chatId, templateId);
       // An untitled chat is named after its first message (a rename is refused once the
       // session prompts, so it goes first).
       if (!(chats.find((ch) => ch.id === chatId)?.title ?? '').trim()) {
-        renameChat(chatId, firstPrompt.replace(/\s+/g, ' ').slice(0, 60));
+        await renameChat(chatId, firstPrompt.replace(/\s+/g, ' ').slice(0, 60));
       }
     },
     [markAgentChat, renameChat, chats],
+  );
+  const onAgentStartFailed = useCallback(
+    (chatId: string) => markAgentChat(chatId, ''),
+    [markAgentChat],
   );
   // The advanced (sd-server) image knobs are collapsed by default: they are
   // power-user controls below the common size/count/format settings.
@@ -491,6 +495,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
           )}
           {agentMode && agentApi && (
             <AgentChatView
+              key={activeChatId}
               t={t}
               api={agentApi}
               chatId={activeChatId}
@@ -498,6 +503,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
               tokens={c.usableTokens}
               loadVaultEntries={loadVaultEntries}
               onStarting={onAgentStarting}
+              onStartFailed={onAgentStartFailed}
               onError={(err) => showError(formatPortalError(err, t))}
               onNotice={(message) => showInfo(message)}
             />

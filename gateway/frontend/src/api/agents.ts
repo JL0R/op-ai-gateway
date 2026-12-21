@@ -110,6 +110,12 @@ export function agentsApi(fetcher: Fetcher) {
       request<{ data: AgentServerRef[] }>(fetcher, '/api/portal/me/agent-servers').then(
         (r) => r.data,
       ),
+    // Sets one config option (model, mode, effort, ...) of the caller's own live session.
+    setAgentSessionConfig: (id: string, configId: string, value: string) =>
+      request<{ ok: boolean }>(fetcher, `${base}/sessions/${encodeURIComponent(id)}/config`, {
+        method: 'POST',
+        body: { config_id: configId, value },
+      }),
     // All sessions of the templates the caller manages (a system admin: every one), metadata only.
     managedAgentSessions: () => request<AgentSession[]>(fetcher, `${base}/sessions?all=1`),
     // Stops a live session (the owner, a manager of the template or a system admin).

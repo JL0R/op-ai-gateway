@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useEffect, useState } from 'react';
-import { Box, Button, Typography } from '@mui/material';
+import { Box, Button, MenuItem, TextField, Typography } from '@mui/material';
 import type { Translation } from '../shared/types';
 import { agentSessionStateLabel, formatDuration } from '../AgentSessionsTable';
 import type { AgentSessionInfo } from './agentDoc';
@@ -16,6 +16,7 @@ export function AgentStatusBar({
   turnActive,
   turnAnchor,
   onStop,
+  onConfig,
 }: Readonly<{
   t: Translation;
   session: AgentSessionView;
@@ -24,6 +25,7 @@ export function AgentStatusBar({
   turnActive: boolean;
   turnAnchor: { ms: number; at: number } | null;
   onStop: () => void;
+  onConfig: (configId: string, value: string) => void;
 }>) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -75,9 +77,23 @@ export function AgentStatusBar({
         </span>
       )}
       {info.configOptions.map((o) => (
-        <span key={o.id} data-testid="agent-config-option" title={t.agentStatusOptionsReadOnly}>
-          {o.name}: {o.choices.find((c) => c.value === o.currentValue)?.name ?? o.currentValue}
-        </span>
+        <TextField
+          key={o.id}
+          select
+          size="small"
+          label={o.name}
+          value={o.currentValue}
+          disabled={!live || turnActive || o.choices.length === 0}
+          onChange={(e) => onConfig(o.id, e.target.value)}
+          data-testid="agent-config-option"
+          sx={{ minWidth: 140 }}
+        >
+          {o.choices.map((c) => (
+            <MenuItem key={c.value} value={c.value}>
+              {c.name}
+            </MenuItem>
+          ))}
+        </TextField>
       ))}
       {info.usage && (
         <span data-testid="agent-usage">

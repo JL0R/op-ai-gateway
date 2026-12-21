@@ -55,6 +55,7 @@ function makeApi(doc: unknown, extra: Partial<AgentChatApi> = {}): AgentChatApi 
       .mockResolvedValue({ run_id: 'r', chat_id: 'chat_1', status: 'running' }),
     postAgentDecisions: vi.fn().mockResolvedValue({ ok: true }),
     stopAgentSession: vi.fn().mockResolvedValue({}),
+    setAgentSessionConfig: vi.fn().mockResolvedValue({ ok: true }),
     ...extra,
   } as unknown as AgentChatApi;
 }
@@ -63,6 +64,7 @@ function renderView(api: AgentChatApi, props: Partial<Parameters<typeof AgentCha
   const onError = vi.fn();
   const onNotice = vi.fn();
   const onStarting = vi.fn();
+  const onStartFailed = vi.fn();
   render(
     <AgentChatView
       t={t}
@@ -72,12 +74,13 @@ function renderView(api: AgentChatApi, props: Partial<Parameters<typeof AgentCha
       tokens={[]}
       loadVaultEntries={() => Promise.resolve([])}
       onStarting={onStarting}
+      onStartFailed={onStartFailed}
       onError={onError}
       onNotice={onNotice}
       {...props}
     />,
   );
-  return { onError, onNotice, onStarting };
+  return { onError, onNotice, onStarting, onStartFailed };
 }
 
 const permission = {
@@ -135,6 +138,99 @@ describe('AgentChatView', () => {
     });
     await waitFor(() => expect(screen.queryByTestId('agent-permission')).toBeNull());
     expect(api.postAgentDecisions).not.toHaveBeenCalled();
+  });
+
+  it('disables the card buttons while an answer is on its way', async () => {
+    let release: () => void = () => {};
+    const api = makeApi(content(boundSettings), {
+      postAgentDecisions: vi.fn(
+        () =>
+          new Promise<{ ok: boolean }>((resolve) => {
+            release = () => resolve({ ok: true });
+          }),
+      ),
+    });
+    renderView(api);
+    const es = await attached();
+    es.emit('snapshot', { state: 'awaiting_permission', pending: [] });
+    es.emit('agent_permission', permission);
+    const allow = await screen.findByRole('button', { name: t.agentPermissionAllowOnce });
+    fireEvent.click(allow);
+    fireEvent.click(allow);
+    expect(allow).toBeDisabled();
+    expect(api.postAgentDecisions).toHaveBeenCalledTimes(1);
+    release();
+    await waitFor(() => expect(screen.queryByTestId('agent-permission')).toBeNull());
+  });
+
+  it('sets a config option from the status bar select', async () => {
+    const api = makeApi(content(boundSettings));
+    renderView(api);
+    const es = await attached();
+    es.emit('snapshot', {
+      state: 'ready',
+      pending: [],
+      config_options: [
+        {
+          id: 'model',
+          name: 'Model',
+          type: 'select',
+          currentValue: 'a',
+          options: [
+            { value: 'a', name: 'Alpha' },
+            { value: 'b', name: 'Beta' },
+          ],
+        },
+      ],
+    });
+    fireEvent.mouseDown(await screen.findByRole('combobox', { name: 'Model' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Beta' }));
+    await waitFor(() =>
+      expect(api.setAgentSessionConfig).toHaveBeenCalledWith('ags_1', 'model', 'b'),
+    );
+    expect(await screen.findByRole('combobox', { name: 'Model' })).toHaveTextContent('Beta');
+  });
+
+  it('ends the turn and reports when the reload at its end fails', async () => {
+    const chat = vi
+      .fn()
+      .mockResolvedValueOnce({ id: 'chat_1', content: content(boundSettings) })
+      .mockResolvedValueOnce({ id: 'chat_1', content: content(boundSettings) })
+      .mockRejectedValue(new Error('boom'));
+    const { onError } = renderView(makeApi(content(boundSettings), { chat } as never));
+    const es = await attached();
+    es.emit('snapshot', {
+      state: 'prompting',
+      pending: [],
+      live: { updates: [] },
+      status: 'running',
+    });
+    await waitFor(() => expect(screen.getByLabelText(t.agentComposerLabel)).toBeDisabled());
+    es.emit('agent_turn_end', { status: 'completed' });
+    await waitFor(() => expect(onError).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByLabelText(t.agentComposerLabel)).not.toBeDisabled());
+  });
+
+  it('shows a hint with a retry after the stream could not be reattached', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderView(makeApi(content(boundSettings)));
+      let es = await attached();
+      for (let i = 0; i < 6; i++) {
+        es.readyState = FakeEventSource.CLOSED;
+        act(() => es.onerror?.());
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3100);
+        });
+        es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+      }
+      expect(await screen.findByText(t.agentStreamLost)).toBeInTheDocument();
+      const before = FakeEventSource.instances.length;
+      fireEvent.click(screen.getByRole('button', { name: t.agentStreamRetry }));
+      await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(before));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('treats an already answered request as answered elsewhere', async () => {
@@ -406,5 +502,25 @@ describe('agent start panel', () => {
       }),
     );
     expect(onStarting).toHaveBeenCalledWith('chat_1', 'agt_1', 'fix it');
+  });
+
+  it('reports a failed start so the chat is no agent chat after all', async () => {
+    const api = makeApi(content({ agent_template_id: 'agt_1' }), {
+      startAgentChatRun: vi
+        .fn()
+        .mockRejectedValue(new PortalApiError(403, 'agents.access_none', 'no')),
+    });
+    const { onStarting, onStartFailed, onError } = renderView(api, {
+      template,
+      tokens: [token({})],
+    });
+    await screen.findByTestId('agent-start-panel');
+    fireEvent.change(screen.getByLabelText(t.agentStartPromptLabel), { target: { value: 'go' } });
+    fireEvent.mouseDown(screen.getByLabelText(new RegExp(t.agentStartParentToken)));
+    fireEvent.click(await screen.findByRole('option', { name: 'Parent' }));
+    fireEvent.click(screen.getByRole('button', { name: t.agentStartButton }));
+    await waitFor(() => expect(onStartFailed).toHaveBeenCalledWith('chat_1'));
+    expect(onStarting).toHaveBeenCalled();
+    expect(onError).toHaveBeenCalled();
   });
 });

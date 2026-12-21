@@ -27,6 +27,7 @@ export function AgentChatView({
   tokens,
   loadVaultEntries,
   onStarting,
+  onStartFailed,
   onError,
   onNotice,
 }: Readonly<{
@@ -39,7 +40,9 @@ export function AgentChatView({
   loadVaultEntries: () => Promise<VaultEntryRef[]>;
   // Called before a session start's request: the chat is an agent chat from here on, whose
   // document the server owns.
-  onStarting: (chatId: string, templateId: string, firstPrompt: string) => void;
+  onStarting: (chatId: string, templateId: string, firstPrompt: string) => void | Promise<void>;
+  // The start request failed: the chat is no agent chat after all.
+  onStartFailed: (chatId: string) => void;
   onError: (err: unknown) => void;
   onNotice: (message: string) => void;
 }>) {
@@ -60,9 +63,12 @@ export function AgentChatView({
 
   const start = async (prompt: string, params: AgentStartParams) => {
     setStarting(true);
-    onStarting(chatId, params.templateId, prompt);
-    await chat.send(prompt, params);
-    setStarting(false);
+    try {
+      await onStarting(chatId, params.templateId, prompt);
+      if (!(await chat.send(prompt, params))) onStartFailed(chatId);
+    } finally {
+      setStarting(false);
+    }
   };
 
   if (!bound && chat.messages.length === 0) {
@@ -100,7 +106,21 @@ export function AgentChatView({
         turnActive={chat.turnActive}
         turnAnchor={chat.turnAnchor}
         onStop={() => void chat.stop()}
+        onConfig={(id, value) => void chat.setConfig(id, value)}
       />
+      {chat.streamLost && (
+        <Alert
+          severity="warning"
+          sx={{ mb: 1.5 }}
+          action={
+            <Button color="inherit" size="small" onClick={chat.retryStream}>
+              {t.agentStreamRetry}
+            </Button>
+          }
+        >
+          {t.agentStreamLost}
+        </Alert>
+      )}
       <Box
         role="log"
         aria-label={t.chatStreamLabel}
@@ -116,7 +136,7 @@ export function AgentChatView({
           t={t}
           messages={chat.messages}
           pending={chat.pending}
-          onPermission={(id, option) => void chat.answerPermission(id, option)}
+          onPermission={(id, option) => chat.answerPermission(id, option)}
           onElicitation={(id, response) => void chat.answerElicitation(id, response)}
         />
       </Box>

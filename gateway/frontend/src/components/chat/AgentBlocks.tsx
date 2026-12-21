@@ -179,8 +179,18 @@ export function PermissionCard({
 }: Readonly<{
   t: Translation;
   request: PermissionRequest;
-  onAnswer: (optionId: string) => void;
+  onAnswer: (optionId: string) => void | Promise<void>;
 }>) {
+  // The buttons wait while an answer is on its way, so a double click cannot post twice.
+  const [sending, setSending] = useState(false);
+  const answer = async (optionId: string) => {
+    setSending(true);
+    try {
+      await onAnswer(optionId);
+    } finally {
+      setSending(false);
+    }
+  };
   return (
     <Box
       data-testid="agent-permission"
@@ -198,7 +208,8 @@ export function PermissionCard({
             key={o.optionId}
             size="small"
             variant="outlined"
-            onClick={() => onAnswer(o.optionId)}
+            disabled={sending}
+            onClick={() => void answer(o.optionId)}
           >
             {permissionOptionLabel(t, o)}
           </Button>
@@ -283,8 +294,8 @@ export function ElicitationForm({
             >
               {f.type === 'enum' &&
                 f.options.map((o) => (
-                  <MenuItem key={o} value={o}>
-                    {o}
+                  <MenuItem key={o.value} value={o.value}>
+                    {o.label}
                   </MenuItem>
                 ))}
             </TextField>
@@ -312,8 +323,8 @@ function PendingView({
 }: Readonly<{
   t: Translation;
   pending: AgentPending;
-  onPermission: (requestId: string, optionId: string) => void;
-  onElicitation: (requestId: string, response: unknown) => void;
+  onPermission: (requestId: string, optionId: string) => void | Promise<void>;
+  onElicitation: (requestId: string, response: unknown) => void | Promise<void>;
 }>) {
   if (pending.kind === 'permission') {
     return (
@@ -427,8 +438,8 @@ export function AgentTranscript({
   t: Translation;
   messages: AgentDocMessage[];
   pending: AgentPending[];
-  onPermission: (requestId: string, optionId: string) => void;
-  onElicitation: (requestId: string, response: unknown) => void;
+  onPermission: (requestId: string, optionId: string) => void | Promise<void>;
+  onElicitation: (requestId: string, response: unknown) => void | Promise<void>;
 }>) {
   const known = new Set<string>();
   for (const m of messages) for (const c of m.toolCalls ?? []) known.add(c.id);

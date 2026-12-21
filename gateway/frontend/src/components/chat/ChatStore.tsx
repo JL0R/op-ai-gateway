@@ -275,7 +275,8 @@ export type ChatStore = {
   // The agent template of the active chat when it is an agent chat ('' otherwise). The server
   // owns an agent chat's document: this tab never saves it.
   agentTemplateId: string;
-  // Marks a chat as an agent chat of the template (before its session start is sent).
+  // Marks a chat as an agent chat of the template (before its session start is sent); an empty
+  // template id takes the mark off again (the start failed).
   markAgentChat: (chatId: string, templateId: string) => void;
   // The agent endpoints the agent mode uses; absent in a render that never touches them.
   agentApi: Pick<
@@ -284,6 +285,7 @@ export type ChatStore = {
     | 'startAgentChatRun'
     | 'postAgentDecisions'
     | 'stopAgentSession'
+    | 'setAgentSessionConfig'
     | 'usableAgentTemplates'
     | 'myVaultEntries'
   > | null;
@@ -540,7 +542,8 @@ export type ChatStore = {
   chatsLoading: boolean;
   selectChat: (id: string) => void;
   deleteChat: (id: string) => void;
-  renameChat: (id: string, title: string) => void;
+  // Resolves once the title is saved (or refused; the failure is reported and rolled back).
+  renameChat: (id: string, title: string) => Promise<void>;
   send: () => void;
   stop: () => void;
   newChat: () => void;
@@ -763,6 +766,7 @@ export function ChatStoreProvider({
         | 'startAgentChatRun'
         | 'postAgentDecisions'
         | 'stopAgentSession'
+        | 'setAgentSessionConfig'
         | 'usableAgentTemplates'
         | 'myVaultEntries'
       >
@@ -836,9 +840,12 @@ export function ChatStoreProvider({
   const [agentChats, setAgentChats] = useState<Record<string, string>>({});
   const agentChatsRef = useRef(agentChats);
   const markAgentChat = useCallback((chatId: string, templateId: string) => {
-    if (agentChatsRef.current[chatId] === templateId) return;
-    agentChatsRef.current = { ...agentChatsRef.current, [chatId]: templateId };
-    setAgentChats(agentChatsRef.current);
+    if ((agentChatsRef.current[chatId] ?? '') === templateId) return;
+    const next = { ...agentChatsRef.current, [chatId]: templateId };
+    // An empty template id unmarks: a start that failed leaves a plain chat.
+    if (templateId === '') delete next[chatId];
+    agentChatsRef.current = next;
+    setAgentChats(next);
   }, []);
   const [input, setInput] = useState('');
   const [images, setImages] = useState<string[]>([]);
@@ -3252,9 +3259,9 @@ export function ChatStoreProvider({
     [activateChat, forgetRun, cancelPendingSave, newChatContent],
   );
 
-  const renameChat = useCallback((id: string, title: string) => {
+  const renameChat = useCallback((id: string, title: string): Promise<void> => {
     const trimmed = title.trim();
-    if (!trimmed) return;
+    if (!trimmed) return Promise.resolve();
     // Captured BEFORE the optimistic write, so the catch below can put both
     // back. `previousTitle` is undefined only for an id that is not in the
     // list at all, in which case the optimistic map below is a no-op too and
@@ -3270,7 +3277,7 @@ export function ChatStoreProvider({
     const previousActiveTitle = activeTitleRef.current;
     setChats((prev) => prev.map((chat) => (chat.id === id ? { ...chat, title: trimmed } : chat)));
     if (wroteActiveTitle) activeTitleRef.current = trimmed;
-    void (async () => {
+    return (async () => {
       try {
         // The backend's PUT keeps the stored content when the body carries
         // no `content` key, so a rename writes only the title and never
@@ -3498,6 +3505,7 @@ export function ChatStoreProvider({
       api.startAgentChatRun &&
       api.postAgentDecisions &&
       api.stopAgentSession &&
+      api.setAgentSessionConfig &&
       api.usableAgentTemplates &&
       api.myVaultEntries
         ? (api as NonNullable<ChatStore['agentApi']>)

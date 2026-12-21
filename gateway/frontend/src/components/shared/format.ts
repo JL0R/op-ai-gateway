@@ -79,6 +79,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'agents.access_none': 'errorAgentsAccessNone',
   'agents.repo_not_allowed': 'errorAgentsRepoNotAllowed',
   'agents.session_not_found': 'errorAgentsSessionNotFound',
+  'agents.config_option_invalid': 'errorAgentsConfigOptionInvalid',
   'agents.service_not_supported': 'errorAgentsServiceNotSupported',
   'agents.key_required': 'errorAgentsKeyRequired',
   'agents.max_sessions': 'errorAgentsMaxSessions',
