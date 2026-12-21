@@ -17,6 +17,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -671,5 +672,49 @@ func TestTokenAgentSessionsRoute(t *testing.T) {
 	setAgentsSwitch(t, x.settings, false)
 	if rec := doJSON(t, x.srv, x.owner, http.MethodGet, path, ""); rec.Code != http.StatusConflict {
 		t.Fatalf("module off = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// M9: a plain API bearer on the portal session API sees all of its user's
+// sessions, like chats, but stops only the sessions it is the parent of; any
+// other session of its user needs a management principal (a cookie session or
+// an admin-scope bearer), the rule of the vault writes.
+func TestAgentSessionStopByBearerNeedsParentOrManagement(t *testing.T) {
+	x := newAgentChatEnv(t)
+	now := time.Now().UTC()
+	if err := x.dir.CreatePlainToken(context.Background(), store.TokenRecord{
+		ID: "tok_sibling", UserID: "usr_owner", Name: "sibling", Status: store.TokenStatusActive,
+		Scopes: `["gateway:use"]`, CreatedAt: now, UpdatedAt: now, AgentAccess: "all",
+	}, "sibling-secret"); err != nil {
+		t.Fatal(err)
+	}
+	chatID := x.newChat(t, x.owner)
+	x.startRun(t, chatID, "hi", x.firstSettings())
+	recvPrompt(t, x.relay.prompts)
+	x.waitTurnDone(t, chatID, `"end_turn"`)
+	sessID := x.chatSettings(t, chatID).AgentSessionID
+	stop := func(secret string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		x.srv.ServeHTTP(rec, bearerRequest(http.MethodPost, "/api/portal/agents/sessions/"+sessID+"/stop", "", secret))
+		return rec
+	}
+	// The sibling bearer sees the session but may not stop it.
+	get := httptest.NewRecorder()
+	x.srv.ServeHTTP(get, bearerRequest(http.MethodGet, "/api/portal/agents/sessions/"+sessID, "", "sibling-secret"))
+	if get.Code != http.StatusOK {
+		t.Fatalf("sibling GET = %d %s", get.Code, get.Body.String())
+	}
+	if rec := stop("sibling-secret"); rec.Code != http.StatusForbidden || errorCode(t, rec) != portal.CodePrincipalForbidden {
+		t.Fatalf("sibling bearer stop = %d %s", rec.Code, rec.Body.String())
+	}
+	if s := x.session(t, sessID); s.State == routing.AgentStateEnded {
+		t.Fatalf("the refused stop ended the session: %+v", s)
+	}
+	// The parent bearer stops it.
+	if rec := stop("own-secret"); rec.Code != http.StatusOK {
+		t.Fatalf("parent bearer stop = %d %s", rec.Code, rec.Body.String())
+	}
+	if s := x.session(t, sessID); s.State != routing.AgentStateEnded || s.EndReason != routing.AgentEndUserStopped {
+		t.Fatalf("after the parent's stop %+v", s)
 	}
 }

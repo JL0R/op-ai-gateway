@@ -624,3 +624,49 @@ func TestVaultLogLimitDefaultAndCap(t *testing.T) {
 		}
 	}
 }
+
+// TestVaultWritesRefuseInferenceBearers pins the service-level gate: a bearer
+// principal (non-empty token id) without the admin scope can list and read the
+// vault but not create, update, delete, grant or link, on the personal and the
+// shared routes alike. A session principal (empty id) and an admin-scope bearer
+// may.
+func TestVaultWritesRefuseInferenceBearers(t *testing.T) {
+	x := newVaultFixture(t)
+	dto := x.selectedEntry(t, secretInput("deploy"))
+	bearer := x.owner
+	bearer.ID = "tok_inference"
+	in := secretInput("other")
+	if _, err := x.s.CreateVaultEntry(x.ctx, bearer, false, in); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("create = %v, want ErrPrincipalForbidden", err)
+	}
+	env := "LEAK_ME"
+	if _, err := x.s.UpdateVaultEntry(x.ctx, bearer, false, dto.ID, VaultEntryInput{Kind: routing.VaultKindSecret, ReleaseAllowed: true, ReleaseEnv: env}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("update = %v, want ErrPrincipalForbidden", err)
+	}
+	if _, err := x.s.SetVaultEntryAgents(x.ctx, bearer, false, dto.ID, []string{x.tplA.ID}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("grant = %v, want ErrPrincipalForbidden", err)
+	}
+	if err := x.s.DeleteVaultEntry(x.ctx, bearer, false, dto.ID); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("delete = %v, want ErrPrincipalForbidden", err)
+	}
+	sysBearer := auth.Token{ID: "tok_sys", UserID: "usr_sys", Scopes: []string{"gateway:use", "system"}}
+	if _, err := x.s.CreateVaultEntry(x.ctx, sysBearer, true, secretInput("shared")); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("shared create by a non-admin bearer = %v, want ErrPrincipalForbidden", err)
+	}
+	if _, err := x.s.SetVaultEntryResourceGroups(x.ctx, sysBearer, dto.ID, nil); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("link by a non-admin bearer = %v, want ErrPrincipalForbidden", err)
+	}
+	// Reads stay open.
+	if _, err := x.s.GetVaultEntry(x.ctx, bearer, false, dto.ID); err != nil {
+		t.Fatalf("read = %v", err)
+	}
+	if list, err := x.s.ListVaultEntries(x.ctx, bearer, false); err != nil || len(list) == 0 {
+		t.Fatalf("list = %d, %v", len(list), err)
+	}
+	// An admin-scope bearer writes.
+	admin := bearer
+	admin.Scopes = append(slices.Clone(bearer.Scopes), "admin")
+	if _, err := x.s.UpdateVaultEntry(x.ctx, admin, false, dto.ID, VaultEntryInput{Kind: routing.VaultKindSecret, ReleaseAllowed: true, ReleaseEnv: env}); err != nil {
+		t.Fatalf("admin bearer update = %v", err)
+	}
+}

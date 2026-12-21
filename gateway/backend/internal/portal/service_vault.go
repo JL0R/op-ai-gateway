@@ -465,6 +465,24 @@ func (s *Service) vaultGate(ctx context.Context, principal auth.Token, shared bo
 	return &owner, nil
 }
 
+// requireVaultWriter refuses a vault write (create, update, delete, grants,
+// resource group links) unless the caller may manage token settings: a portal
+// session or an admin-scope bearer (principalMayManageTokenSetting), the rule
+// requireAgentWidenRight applies to a token's agent access. A plain gateway:use
+// bearer, such as the editor token handed to op-acp, could otherwise turn
+// release on for its owner's entry, grant it to a template and read it back
+// through a session it opens itself, which defeats "brokered by default"
+// (ADR-177). Reads are not gated. The module check comes first, as for reads.
+func (s *Service) requireVaultWriter(ctx context.Context, principal auth.Token) error {
+	if err := s.RequireAgentsModule(ctx); err != nil {
+		return err
+	}
+	if !principalMayManageTokenSetting(principal) {
+		return ErrPrincipalForbidden
+	}
+	return nil
+}
+
 // authorizeVaultEntry loads entry id inside the scope of the route: a personal
 // route sees the caller's own entries, the shared route the shared ones.
 // Everything else, and an unknown id, is ErrVaultNotFound.
@@ -520,6 +538,9 @@ func (s *Service) GetVaultEntry(ctx context.Context, principal auth.Token, share
 // value is required and stored sealed; a disk store without the capture key
 // refuses it (ErrVaultKeyRequired).
 func (s *Service) CreateVaultEntry(ctx context.Context, principal auth.Token, shared bool, in VaultEntryInput) (VaultEntryDTO, error) {
+	if err := s.requireVaultWriter(ctx, principal); err != nil {
+		return VaultEntryDTO{}, err
+	}
 	owner, err := s.vaultGate(ctx, principal, shared)
 	if err != nil {
 		return VaultEntryDTO{}, err
@@ -555,6 +576,9 @@ func (s *Service) CreateVaultEntry(ctx context.Context, principal auth.Token, sh
 // what nil keeps). The name and owner stay. A set value replaces the stored one
 // and raises the version.
 func (s *Service) UpdateVaultEntry(ctx context.Context, principal auth.Token, shared bool, id string, in VaultEntryInput) (VaultEntryDTO, error) {
+	if err := s.requireVaultWriter(ctx, principal); err != nil {
+		return VaultEntryDTO{}, err
+	}
 	e, err := s.authorizeVaultEntry(ctx, principal, shared, id)
 	if err != nil {
 		return VaultEntryDTO{}, err
@@ -584,6 +608,9 @@ func (s *Service) UpdateVaultEntry(ctx context.Context, principal auth.Token, sh
 // DeleteVaultEntry removes the entry; its grants and links go with it, its
 // access log stays.
 func (s *Service) DeleteVaultEntry(ctx context.Context, principal auth.Token, shared bool, id string) error {
+	if err := s.requireVaultWriter(ctx, principal); err != nil {
+		return err
+	}
 	if _, err := s.authorizeVaultEntry(ctx, principal, shared, id); err != nil {
 		return err
 	}
@@ -598,6 +625,9 @@ func (s *Service) DeleteVaultEntry(ctx context.Context, principal auth.Token, sh
 // grants a personal entry only to templates it may start; the shared route
 // (system scope) grants to any template.
 func (s *Service) SetVaultEntryAgents(ctx context.Context, principal auth.Token, shared bool, id string, templateIDs []string) (VaultEntryDTO, error) {
+	if err := s.requireVaultWriter(ctx, principal); err != nil {
+		return VaultEntryDTO{}, err
+	}
 	e, err := s.authorizeVaultEntry(ctx, principal, shared, id)
 	if err != nil {
 		return VaultEntryDTO{}, err
@@ -630,6 +660,9 @@ func (s *Service) SetVaultEntryAgents(ctx context.Context, principal auth.Token,
 // provisioned into. The system scope and, for every group added or removed, the
 // manage right on that group are checked before the write.
 func (s *Service) SetVaultEntryResourceGroups(ctx context.Context, principal auth.Token, id string, rgIDs []string) (VaultEntryDTO, error) {
+	if err := s.requireVaultWriter(ctx, principal); err != nil {
+		return VaultEntryDTO{}, err
+	}
 	e, err := s.authorizeVaultEntry(ctx, principal, true, id)
 	if err != nil {
 		return VaultEntryDTO{}, err

@@ -470,13 +470,23 @@ func (s *Service) GetAgentSession(ctx context.Context, principal auth.Token, id 
 }
 
 // AuthorizeAgentSessionStop returns the session when principal may stop it:
-// its owner, a manager of its template, or a system admin (a force stop).
+// its owner, a manager of its template, or a system admin (a force stop). A
+// plain API bearer (no admin scope) sees all of its user's sessions, like
+// chats, but stops only the ones it is the parent of: any other session needs
+// a management principal (principalMayManageTokenSetting), the rule of the
+// vault writes, so one inference token cannot end its sibling's sessions.
 func (s *Service) AuthorizeAgentSessionStop(ctx context.Context, principal auth.Token, id string) (routing.AgentSession, error) {
 	if err := s.RequireAgentsModule(ctx); err != nil {
 		return routing.AgentSession{}, err
 	}
 	sess, _, err := s.authorizeAgentSession(ctx, principal, id)
-	return sess, err
+	if err != nil {
+		return routing.AgentSession{}, err
+	}
+	if !principalMayManageTokenSetting(principal) && sess.ParentTokenID != principal.ID {
+		return routing.AgentSession{}, ErrPrincipalForbidden
+	}
+	return sess, nil
 }
 
 // authorizeAgentSession loads a session its owner or a manager of its

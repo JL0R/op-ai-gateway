@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"op-ai-gateway/internal/portal"
 	"strings"
 	"testing"
 )
@@ -200,5 +201,52 @@ func TestVaultRoutesNeedTheAgentsModule(t *testing.T) {
 	setAgentsSwitch(t, x.settings, true)
 	if rec := doJSON(t, x.srv, sys, http.MethodGet, "/api/portal/vault", ""); rec.Code != http.StatusOK {
 		t.Fatalf("shared list with the module on = %d", rec.Code)
+	}
+}
+
+// TestVaultWritesNeedAManagementPrincipal pins that a plain gateway:use API
+// bearer, which the editor token handed to op-acp is, can read its owner's
+// vault but never write it: no create, no PATCH (release_allowed, release_env,
+// host), no grant and no delete. Otherwise such a bearer could turn release on
+// for an entry and read it back through a session it opens itself. A cookie
+// session may write, the same rule as for widening a token's agent access.
+func TestVaultWritesNeedAManagementPrincipal(t *testing.T) {
+	x := newVaultEnv(t)
+	const bearer = "own-secret"
+	item := "/api/portal/me/vault/" + x.entryID
+	writes := []struct{ method, path, body string }{
+		{http.MethodPost, "/api/portal/me/vault", `{"name":"other","kind":"secret","value":"v","release_allowed":true}`},
+		{http.MethodPatch, item, `{"release_allowed":true,"release_env":"LEAK_ME"}`},
+		{http.MethodPut, item + "/agents", `{"agent_template_ids":["` + x.template.ID + `"]}`},
+		{http.MethodDelete, item, ""},
+	}
+	for _, w := range writes {
+		rec := x.req(w.method, w.path, bearer, "203.0.113.9", w.body)
+		if code, ec := errorCodeAndStatus(t, rec); code != http.StatusForbidden || ec != portal.CodePrincipalForbidden {
+			t.Fatalf("bearer %s %s = %d %s, want 403 %s", w.method, w.path, rec.Code, rec.Body.String(), portal.CodePrincipalForbidden)
+		}
+	}
+	// (The shared routes refuse such a bearer earlier, for want of the system
+	// scope; the service test pins the gate there.)
+	// Nothing changed: the entry exists, release_env is unset, no second entry.
+	stored, err := x.srv.Routes.VaultEntryByID(context.Background(), x.entryID)
+	if err != nil || stored.ReleaseEnv != "" {
+		t.Fatalf("entry after refused writes = %+v, %v", stored, err)
+	}
+	// Reads stay open to the bearer.
+	for _, p := range []string{"/api/portal/me/vault", item, item + "/log"} {
+		if rec := x.req(http.MethodGet, p, bearer, "203.0.113.9", ""); rec.Code != http.StatusOK {
+			t.Fatalf("bearer GET %s = %d %s", p, rec.Code, rec.Body.String())
+		}
+	}
+	// A cookie session writes.
+	if rec := doJSON(t, x.srv, x.owner, http.MethodPatch, item, `{"release_env":"DEPLOY_TOKEN"}`); rec.Code != http.StatusOK {
+		t.Fatalf("session PATCH = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, x.srv, x.owner, http.MethodPut, item+"/agents", `{"agent_template_ids":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("session grant = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, x.srv, x.owner, http.MethodDelete, item, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("session DELETE = %d %s", rec.Code, rec.Body.String())
 	}
 }
