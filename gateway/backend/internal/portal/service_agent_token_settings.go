@@ -251,3 +251,33 @@ func (s *Service) tokenAgentView(ctx context.Context, record store.TokenRecord) 
 	}
 	return out, nil
 }
+
+// AgentServerRefDTO is a workload server a personal agent template may use, as
+// a reference: the id and the name only.
+type AgentServerRefDTO struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// MyAgentServers lists the workload servers whose owner opted in
+// (user_agents_allowed) for a caller who holds the own-agents right: the
+// servers a personal template can be created on. A caller without the right
+// gets an empty list, so the portal can ask unconditionally.
+func (s *Service) MyAgentServers(ctx context.Context, principal auth.Token) ([]AgentServerRefDTO, error) {
+	out := []AgentServerRefDTO{}
+	allowed, err := s.CanCreateOwnAgents(ctx, principal.UserID)
+	if err != nil || !allowed {
+		return out, err
+	}
+	servers, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, srv := range servers {
+		if srv.UserAgentsAllowed && srv.HasRole(routing.ServerRoleWorkload) {
+			out = append(out, AgentServerRefDTO{ID: srv.ID, Name: srv.Name})
+		}
+	}
+	slices.SortFunc(out, func(a, b AgentServerRefDTO) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
+}

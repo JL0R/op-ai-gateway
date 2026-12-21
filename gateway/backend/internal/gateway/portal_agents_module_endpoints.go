@@ -24,15 +24,22 @@ func (s *Server) requireAgentsModule(w http.ResponseWriter, r *http.Request) boo
 }
 
 // handlePortalAgentsModuleEnabled backs GET /api/portal/agents/enabled: the
-// effective module switch for the portal shell (any signed-in user), so it can
-// show or hide the agents area. It answers while the module is off; a read
+// effective module switch and the caller's own-agents right for the portal shell
+// (any signed-in user), so it can show or hide the agents area. It answers while the module is off; a read
 // error answers false (fail closed).
 func (s *Server) handlePortalAgentsModuleEnabled(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireWebScope(w, r, scopeGatewayUse); !ok {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok {
 		return
 	}
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": s.Portal.AgentsEnabled(r.Context())})
+	// can_create_own_agents is the caller's own-agents right; a read error
+	// answers false (fail closed), like the switch.
+	own, err := s.Portal.CanCreateOwnAgents(r.Context(), token.UserID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":               s.Portal.AgentsEnabled(r.Context()),
+		"can_create_own_agents": err == nil && own,
+	})
 }

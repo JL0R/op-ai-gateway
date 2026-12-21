@@ -34,12 +34,13 @@ func TestAgentsModuleProbe(t *testing.T) {
 		setAgentsSwitch(t, env.settings, c.agents)
 		setWorkloadSwitch(t, env.settings, c.workload)
 		var got struct {
-			Enabled bool `json:"enabled"`
+			Enabled  bool `json:"enabled"`
+			OwnRight bool `json:"can_create_own_agents"`
 		}
 		// Any signed-in user may ask, the module on or off.
 		doGroupReq(t, env.srv, env.stranger, http.MethodGet, "/api/portal/agents/enabled", nil, http.StatusOK, &got)
-		if got.Enabled != c.want {
-			t.Fatalf("agents=%v workload=%v: probe enabled = %v, want %v", c.agents, c.workload, got.Enabled, c.want)
+		if got.Enabled != c.want || got.OwnRight {
+			t.Fatalf("agents=%v workload=%v: probe = %+v, want enabled %v and no own-agents right", c.agents, c.workload, got, c.want)
 		}
 	}
 	env := newModuleOffEnv(t, false, false)

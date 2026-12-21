@@ -186,3 +186,23 @@ func (s *Server) handlePortalMyVaultEntries(w http.ResponseWriter, r *http.Reque
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": data})
 }
+
+// handlePortalMyAgentServers backs GET /api/portal/me/agent-servers: the
+// workload servers a personal agent template can be created on (id and name).
+// The module guard answers first; a caller without the own-agents right gets an
+// empty list.
+func (s *Server) handlePortalMyAgentServers(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok || !s.requireAgentsModule(w, r) {
+		return
+	}
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	data, err := s.Portal.MyAgentServers(r.Context(), token)
+	if err != nil {
+		writeAgentError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": data})
+}

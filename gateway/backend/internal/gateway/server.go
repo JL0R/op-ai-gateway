@@ -2071,6 +2071,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/mcp-servers/", s.handlePortalMcpServerItem)
 	s.mux.HandleFunc("/api/portal/me/mcp-servers", s.handlePortalMyMcpServers)
 	s.mux.HandleFunc("/api/portal/me/vault-entries", s.handlePortalMyVaultEntries)
+	s.mux.HandleFunc("/api/portal/me/agent-servers", s.handlePortalMyAgentServers)
 	s.mux.HandleFunc(pathPortalMyVault, s.handlePortalMyVault)
 	s.mux.HandleFunc(pathPortalMyVault+"/", s.handlePortalMyVaultItem)
 	s.mux.HandleFunc(pathPortalVault, s.handlePortalSharedVault)

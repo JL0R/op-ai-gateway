@@ -2655,6 +2655,18 @@ func (_d *APIWithTracing) MyProjects(ctx context.Context, t1 auth.Token) (pa1 []
 	return _d.API.MyProjects(ctx, t1)
 }
 
+func (_d *APIWithTracing) MyAgentServers(ctx context.Context, t1 auth.Token) (aa1 []AgentServerRefDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MyAgentServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MyAgentServers(ctx, t1)
+}
+
 func (_d *APIWithTracing) MyVaultEntries(ctx context.Context, t1 auth.Token) (va1 []VaultEntryRefDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MyVaultEntries")
 	defer span.End()

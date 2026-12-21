@@ -348,6 +348,7 @@ type API interface {
 	SetAgentTemplateResourceGroups(context.Context, auth.Token, string, []string) (AgentTemplateDTO, error)
 	UsableAgentTemplates(context.Context, auth.Token) ([]AgentTemplateDTO, error)
 	MyVaultEntries(context.Context, auth.Token) ([]VaultEntryRefDTO, error)
+	MyAgentServers(context.Context, auth.Token) ([]AgentServerRefDTO, error)
 	ListVaultEntries(context.Context, auth.Token, bool) ([]VaultEntryDTO, error)
 	GetVaultEntry(context.Context, auth.Token, bool, string) (VaultEntryDTO, error)
 	CreateVaultEntry(context.Context, auth.Token, bool, VaultEntryInput) (VaultEntryDTO, error)
