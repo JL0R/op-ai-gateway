@@ -356,6 +356,9 @@ type API interface {
 	SetVaultEntryResourceGroups(context.Context, auth.Token, string, []string) (VaultEntryDTO, error)
 	VaultEntryLog(context.Context, auth.Token, bool, string, int) ([]VaultAccessDTO, error)
 	ReleaseOnDemand(context.Context, RunContext, string) (VaultReleaseDTO, error)
+	BrokerGit(context.Context, RunContext, string, string) (*BrokerCredential, error)
+	BrokerHTTP(context.Context, RunContext, string) (*BrokerCredential, error)
+	LogBrokerAccess(context.Context, *BrokerCredential, string, string, int64) error
 	TokenCoversTemplate(context.Context, auth.Token, string) bool
 	AgentTemplateUsable(context.Context, auth.Token, string) (routing.AgentTemplate, error)
 	CreateWorkloadContainer(context.Context, auth.Token, WorkloadContainerRequest) (WorkloadContainerDTO, error)

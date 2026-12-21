@@ -1255,6 +1255,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		MaxAudioTranscriptionBodyBytes:  cfg.MaxAudioTranscriptionBodyBytes,
 		MaxDecisionsBodyBytes:           cfg.MaxDecisionsBodyBytes,
 		MaxChatAudioBytes:               cfg.MaxChatAudioBytes,
+		BrokerMaxBytes:                  int64(cfg.BrokerMaxBytes),
 		MaxChatBlobBytes:                cfg.MaxChatBlobBytes,
 		CaptureEnabled:                  func() bool { return captureFlagsHook().Enabled },
 		CaptureOverride:                 func() bool { return captureFlagsHook().Override },

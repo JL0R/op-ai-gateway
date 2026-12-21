@@ -11,6 +11,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"op-ai-gateway/internal/account"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
@@ -25,6 +27,7 @@ import (
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/tracing"
 	"op-ai-gateway/internal/usage"
@@ -184,6 +187,10 @@ type ServerDeps struct {
 	// /v1/decisions, and a decisions answer the gateway buffers. A value <= 0
 	// uses defaultDecisionsBodyBytes.
 	MaxDecisionsBodyBytes int
+	// BrokerMaxBytes caps one request body and one response body of the git and
+	// HTTP brokers (config OP_AI_GATEWAY_BROKER_MAX_BYTES). <= 0 uses
+	// defaultBrokerMaxBytes (2 GiB).
+	BrokerMaxBytes int64
 	// MaxChatAudioBytes is the total decoded PCM bytes (the audio itself, not its
 	// WAV headers) one chat run may store across its audio blobs when a long
 	// speech response is spread over several blobs (config
@@ -999,6 +1006,17 @@ type Server struct {
 	storageListenerOnce sync.Once
 	storageListener     *storageListenerClient
 
+	// The brokers (git_broker.go, http_broker.go). brokerMaxBytes caps one
+	// request body and one response body (0 = defaultBrokerMaxBytes);
+	// brokerDenyAddrs are the gateway's own listener addresses, refused even
+	// when an entry allows private addresses. The last three are test seams,
+	// nil in production: a resolver for the upstream dialer, a rewrite of the
+	// safefetch options (a loopback test server) and of the built upstream URL.
+	brokerMaxBytes   int64
+	brokerDenyAddrs  []netip.Addr
+	brokerResolver   safefetch.Resolver
+	brokerTransform  func(safefetch.Options) safefetch.Options
+	brokerRewriteURL func(*url.URL)
 	// containerRouter proxies container URLs to agent workload routers;
 	// built on first use (containerRouterClient), or set by a test.
 	// containerHeaderTimeout and containerRecheckInterval replace the header
@@ -1371,6 +1389,8 @@ func New(deps ServerDeps) *Server {
 		SessionMaxAge:               deps.SessionMaxAge,
 		PublicURL:                   deps.PublicURL,
 		trustedProxyHops:            deps.TrustedProxyHops,
+		brokerMaxBytes:              deps.BrokerMaxBytes,
+		brokerDenyAddrs:             safefetch.OwnAddrs(deps.ListenAddrs),
 		streamIdleTimeout:           deps.StreamIdleTimeout,
 		realtimeMaxSession:          realtimeMaxSession,
 		pushRuntimeConfigTimeout:    defaultPushRuntimeConfigTimeout,
@@ -1824,6 +1844,14 @@ func (s *Server) serveWith(w http.ResponseWriter, r *http.Request, mux http.Hand
 		// NetBird mesh when netbird_only is on.
 		writeJSON(handler, http.StatusForbidden, apierror.Response("netbird.only",
 			"agent endpoint is restricted to the NetBird network", ""))
+	case public && strings.HasPrefix(r.URL.Path, pathGitBroker):
+		// Like the container URL: the remainder is checked by the broker itself
+		// (400 broker.bad_path), so ServeMux must not clean or redirect it first.
+		r.Pattern = pathGitBroker
+		s.handleGitBroker(handler, r)
+	case public && strings.HasPrefix(r.URL.Path, pathHTTPBroker):
+		r.Pattern = pathHTTPBroker
+		s.handleHTTPBroker(handler, r)
 	case public && strings.HasPrefix(r.URL.Path, containerPathPrefix):
 		// The container URL's remainder is forwarded verbatim ("//", "." and
 		// ".." included; the slug is validated, so nothing escapes
