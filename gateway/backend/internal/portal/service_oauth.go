@@ -678,16 +678,28 @@ func (s *Service) oauthParent(ctx context.Context, userID, tokenID string) (auth
 	if err != nil {
 		return auth.Token{}, err
 	}
-	now := s.clock()
-	if record.UserID != userID || record.UserID == "" || record.Kind == store.TokenKindService || record.Status != store.TokenStatusActive ||
-		(record.ExpiresAt != nil && !record.ExpiresAt.After(now)) {
-		return auth.Token{}, auth.ErrBearerRefused
-	}
-	tok := s.authTokenFromRecord(ctx, record)
-	if !hasGatewayUse(tok) {
+	tok, ok := s.liveParentToken(ctx, record, userID)
+	if !ok {
 		return auth.Token{}, auth.ErrBearerRefused
 	}
 	return tok, nil
+}
+
+// liveParentToken is the validity check shared by every credential that acts as
+// a parent API token (an OAuth grant, an agent run token): record must be an
+// active, unexpired user token (not a service token) owned by userID and carry
+// gateway:use. It returns the bearer principal of record, or false for any
+// refusal; callers answer that as an unknown bearer.
+func (s *Service) liveParentToken(ctx context.Context, record store.TokenRecord, userID string) (auth.Token, bool) {
+	if record.UserID != userID || record.UserID == "" || record.Kind == store.TokenKindService || record.Status != store.TokenStatusActive ||
+		(record.ExpiresAt != nil && !record.ExpiresAt.After(s.clock())) {
+		return auth.Token{}, false
+	}
+	tok := s.authTokenFromRecord(ctx, record)
+	if !hasGatewayUse(tok) {
+		return auth.Token{}, false
+	}
+	return tok, true
 }
 
 // issueOAuthTokens stores a fresh access and refresh token of grant in family.

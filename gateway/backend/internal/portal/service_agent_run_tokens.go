@@ -12,7 +12,6 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/routing"
-	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
 	"strings"
 	"time"
@@ -166,12 +165,8 @@ func (s *Service) ResolveRunToken(ctx context.Context, raw string) (auth.Token, 
 	if err != nil {
 		return auth.Token{}, RunContext{}, err
 	}
-	if record.UserID == "" || record.UserID != sess.UserID || record.Kind == store.TokenKindService ||
-		record.Status != store.TokenStatusActive || (record.ExpiresAt != nil && !record.ExpiresAt.After(now)) {
-		return refused()
-	}
-	parent := s.authTokenFromRecord(ctx, record)
-	if !hasGatewayUse(parent) || !s.AgentsEnabled(ctx) || !s.TokenCoversTemplate(ctx, parent, sess.TemplateID) {
+	parent, ok := s.liveParentToken(ctx, record, sess.UserID)
+	if !ok || !s.AgentsEnabled(ctx) || !s.TokenCoversTemplate(ctx, parent, sess.TemplateID) {
 		return refused()
 	}
 	tpl, err := s.routes.AgentTemplateByID(ctx, sess.TemplateID)
