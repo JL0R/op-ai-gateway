@@ -196,6 +196,21 @@ func (c *Conn) finish(err error) {
 // error comes back as *RPCError, an undecodable result as ErrInvalidResult, a closed
 // connection as an error wrapping the cause.
 func (c *Conn) Call(ctx context.Context, method string, params, result any) error {
+	return c.CallObserved(ctx, method, params, result, nil)
+}
+
+// MethodCancelRequest is the optional $/cancel_request notification (ACP request
+// cancellation): its params name the id of an outstanding request.
+const MethodCancelRequest = "$/cancel_request"
+
+// CancelRequestNotification is the params of $/cancel_request.
+type CancelRequestNotification struct {
+	RequestID int64 `json:"requestId"`
+}
+
+// CallObserved is Call that reports the request's id to sent once the request is on the
+// wire, so the caller can cancel it with $/cancel_request.
+func (c *Conn) CallObserved(ctx context.Context, method string, params, result any, sent func(id int64)) error {
 	raw, err := marshalParams(params)
 	if err != nil {
 		return err
@@ -222,6 +237,9 @@ func (c *Conn) Call(ctx context.Context, method string, params, result any) erro
 	if err := c.write(message{JSONRPC: "2.0", ID: idRaw, Method: method, Params: raw}); err != nil {
 		drop()
 		return err
+	}
+	if sent != nil {
+		sent(id)
 	}
 	select {
 	case r := <-ch:

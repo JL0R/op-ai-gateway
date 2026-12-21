@@ -379,6 +379,8 @@ type API interface {
 	AgentChatCheckpoint(context.Context, string, acphub.ChatMessage) error
 	AgentChatCommit(context.Context, string, acphub.ChatMessage) error
 	AgentChatMarkInterrupted(context.Context, string) error
+	AgentChatMessages(context.Context, routing.AgentSession) ([]json.RawMessage, error)
+	AuthorizeACPTemplate(context.Context, auth.Token, string) (routing.AgentTemplate, error)
 	CreateWorkloadContainer(context.Context, auth.Token, WorkloadContainerRequest) (WorkloadContainerDTO, error)
 	UpdateWorkloadContainer(context.Context, auth.Token, string, WorkloadContainerRequest) (WorkloadContainerDTO, error)
 	DeleteWorkloadContainer(context.Context, auth.Token, string) error

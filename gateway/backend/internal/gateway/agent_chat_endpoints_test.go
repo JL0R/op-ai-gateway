@@ -35,6 +35,10 @@ type chatFakeAgent struct {
 	prompts  chan acp.PromptRequest
 	prompt   func(ctx context.Context, a *chatFakeAgent, req acp.PromptRequest) (any, *acp.RPCError)
 	canceled chan struct{}
+	// mcpHTTP makes the agent advertise mcpCapabilities.http; newReqs receives every
+	// session/new request it gets.
+	mcpHTTP bool
+	newReqs chan acp.NewSessionRequest
 }
 
 func (a *chatFakeAgent) HandleNotification(_ context.Context, method string, _ json.RawMessage) {
@@ -50,12 +54,17 @@ func (a *chatFakeAgent) HandleRequest(ctx context.Context, method string, params
 	switch method {
 	case acp.MethodInitialize:
 		return acp.InitializeResponse{
-			ProtocolVersion: acp.ProtocolVersion, AgentCapabilities: acp.AgentCapabilities{LoadSession: true},
+			ProtocolVersion: acp.ProtocolVersion, AgentCapabilities: acp.AgentCapabilities{LoadSession: true, MCPCapabilities: acp.MCPCapabilities{HTTP: a.mcpHTTP}},
 			AuthMethods: []acp.AuthMethod{{ID: "gateway", Name: "Gateway"}},
 		}, nil
 	case acp.MethodAuthenticate:
 		return struct{}{}, nil
 	case acp.MethodSessionNew:
+		if a.newReqs != nil {
+			var req acp.NewSessionRequest
+			_ = json.Unmarshal(params, &req)
+			a.newReqs <- req
+		}
 		return acp.NewSessionResponse{SessionID: "acp-1"}, nil
 	case acp.MethodSessionPrompt:
 		var req acp.PromptRequest
@@ -103,6 +112,8 @@ type chatFakeRelay struct {
 	canceled chan struct{}
 	// dialHook runs at the start of every Dial; an error fails the dial.
 	dialHook func() error
+	mcpHTTP  bool
+	newReqs  chan acp.NewSessionRequest
 }
 
 func newChatFakeRelay() *chatFakeRelay {
@@ -119,7 +130,9 @@ func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]stri
 		}
 	}
 	hubSide, agentSide := net.Pipe()
-	a := &chatFakeAgent{prompts: r.prompts, canceled: r.canceled}
+	r.mu.Lock()
+	a := &chatFakeAgent{prompts: r.prompts, canceled: r.canceled, mcpHTTP: r.mcpHTTP, newReqs: r.newReqs}
+	r.mu.Unlock()
 	r.mu.Lock()
 	a.prompt = r.prompt
 	r.envs = append(r.envs, env)

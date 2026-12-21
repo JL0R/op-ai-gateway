@@ -19,11 +19,11 @@
 #  could keep an armed plaintext gate extinguished against the attacker) -- and
 #  X-OP-Edge-Scheme. The seventh is SET from $scheme and never blanked -- it is the
 #  gateway's only unforgeable statement about the last hop, and a "" would make it
-#  useless. Thirty blocks: server-80, server-443, the /mcp and /mcp/ locations and the six WebSocket locations (the
+#  useless. Thirty-three blocks: server-80, server-443, the /mcp and /mcp/ locations and the seven WebSocket locations (the
 #  agent stream, the live-transcription stream, the voice-chat stream, the two realtime
-#  locations, /v1/realtime and its /openai/ alias, and the /containers/ proxy), in each of
+#  locations, /v1/realtime and its /openai/ alias, the /containers/ proxy and the /acp/ ACP endpoint), in each of
 #  the three deployable configurations (the two compose variants share locations.conf, so
-#  the thirty live in twenty-four physical text blocks: six server blocks, plus the six
+#  the thirty-three live in twenty-seven physical text blocks: six server blocks, plus the seven
 #  WebSocket locations and the two /mcp locations in each of locations.conf and the
 #  ConfigMap).
 #  It also pins the structural invariants: `listen 80` and the ACME challenge location
@@ -181,15 +181,15 @@ for entry in $CONFIGURATIONS; do
     done < "$work/hb.txt"
   done
   note "$name: $blocks header-setting block(s), all seven directives present"
-  [ "$blocks" -eq 10 ] \
-    || bad "$name: expected 10 header-setting blocks (server-80, server-443, /mcp, /mcp/, the agent, live-transcription, voice-chat, the two realtime and the /containers/ WebSocket locations), found $blocks"
+  [ "$blocks" -eq 11 ] \
+    || bad "$name: expected 11 header-setting blocks (server-80, server-443, /mcp, /mcp/, the agent, live-transcription, voice-chat, the two realtime, the /containers/ and the /acp/ WebSocket locations), found $blocks"
   total_blocks=$((total_blocks + blocks))
   IFS='
 '
 done
 IFS=$old_ifs
-note "total across the three configurations: $total_blocks (expected 30)"
-[ "$total_blocks" -eq 30 ] || bad "expected 30 header-setting blocks in total, found $total_blocks"
+note "total across the three configurations: $total_blocks (expected 33)"
+[ "$total_blocks" -eq 33 ] || bad "expected 33 header-setting blocks in total, found $total_blocks"
 
 # A blanked X-OP-Edge-Scheme anywhere is fatal, however it is written.
 for f in nginx/default.conf nginx/default.no-netbird.conf nginx/locations.conf "$CONFIGMAP"; do
@@ -361,6 +361,43 @@ for f in nginx/locations.conf "$work/k8s-locations.conf"; do
   if [ -s "$work/ct.txt" ]; then
     bad "$f: the /containers/ location is incomplete:"
     sed 's/^/      /' "$work/ct.txt"
+  fi
+  # The external ACP endpoint (/acp/<slug>) is a long-lived WebSocket: same requirements.
+  grep -q '^[[:space:]]*location \^~ /acp/ {' "$f" \
+    || bad "$f: the '^~ /acp/' location is gone -- the external ACP endpoint depends on it"
+  awk '
+       { line = $0; sub(/#.*/, "", line); gsub(/^[ \t]+|[ \t]+$/, "", line) }
+       line == "location ^~ /acp/ {" { inb = 1; next }
+       inb && line ~ /^proxy_http_version[ \t]+1\.1;$/ { v11 = 1 }
+       inb && line ~ /^proxy_set_header[ \t]+Upgrade[ \t]+\$http_upgrade;$/ { up = 1 }
+       inb && line ~ /^proxy_set_header[ \t]+Connection[ \t]+"upgrade";$/ { conn = 1 }
+       inb && line ~ /^proxy_set_header[ \t]+Host[ \t]+\$http_host;$/ { host = 1 }
+       inb && line ~ /^proxy_set_header[ \t]+X-OP-Internal-Auth[ \t]+"";$/ { ia = 1 }
+       inb && line ~ /^proxy_set_header[ \t]+X-OP-Internal-User[ \t]+"";$/ { iu = 1 }
+       inb && line ~ /^proxy_buffering[ \t]+off;$/ { buf = 1 }
+       inb && line ~ /^proxy_request_buffering[ \t]+off;$/ { rbuf = 1 }
+       inb && line ~ /^client_max_body_size[ \t]+0;$/ { cap = 1 }
+       inb && line ~ /^client_body_timeout[ \t]+86400s;$/ { cb = 1 }
+       inb && line ~ /^proxy_read_timeout[ \t]+86400s;$/ { rd = 1 }
+       inb && line ~ /^proxy_send_timeout[ \t]+86400s;$/ { sd = 1 }
+       inb && line == "}" { inb = 0 }
+       END {
+         if (!v11) print "proxy_http_version 1.1 missing"
+         if (!up) print "Upgrade $http_upgrade missing"
+         if (!conn) print "Connection \"upgrade\" missing"
+         if (!host) print "Host $http_host missing"
+         if (!ia) print "X-OP-Internal-Auth not blanked"
+         if (!iu) print "X-OP-Internal-User not blanked"
+         if (!buf) print "proxy_buffering off missing"
+         if (!rbuf) print "proxy_request_buffering off missing"
+         if (!cap) print "client_max_body_size 0 missing"
+         if (!cb) print "client_body_timeout 86400s missing"
+         if (!rd) print "proxy_read_timeout 86400s missing"
+         if (!sd) print "proxy_send_timeout 86400s missing"
+       }' "$f" > "$work/acp.txt"
+  if [ -s "$work/acp.txt" ]; then
+    bad "$f: the /acp/ location is incomplete:"
+    sed 's/^/      /' "$work/acp.txt"
   fi
   # The MCP endpoint (/mcp exact, /mcp/<slug> prefix) streams SSE and subscriptions/listen
   # for hours and takes tools/call bodies of any size: HTTP/1.1, unbuffered both ways, no

@@ -550,11 +550,13 @@ type Server struct {
 	// mcpSearchTest runs the test search of POST /api/portal/mcp-servers/{id}/test.
 	mcpSearchTest      func(context.Context, mcpconf.WebSearchSettings) error
 	mcpRecheckInterval time.Duration
-	CaptureEnabled     func() bool
-	CaptureOverride    func() bool
-	Active             *activeRegistry
-	AppHealth          *AppHealthRegistry
-	AppImageOptions    *AppImageOptionsRegistry
+	// acpRecheckAfter replaces time.After for the /acp re-check cadence (tests).
+	acpRecheckAfter func(time.Duration) <-chan time.Time
+	CaptureEnabled  func() bool
+	CaptureOverride func() bool
+	Active          *activeRegistry
+	AppHealth       *AppHealthRegistry
+	AppImageOptions *AppImageOptionsRegistry
 	// maxAudioTranscriptionBodyBytes is the multipart read cap of POST
 	// /v1/audio/transcriptions and of its /details twin, defaulted in New; a bare
 	// &Server{} leaves it 0, which transcriptionBodyLimit reads as the default.
@@ -2100,6 +2102,8 @@ func (s *Server) routes() {
 	// no route for it). handleMCP lifts the write deadlines itself.
 	s.mux.HandleFunc("/mcp", s.handleMCP)
 	s.mux.HandleFunc("/mcp/", s.handleMCP)
+	// The external ACP endpoint: a WebSocket, bearer-only, public mux alone.
+	s.mux.HandleFunc(acpPathPrefix, s.handleACP)
 	s.mux.HandleFunc("/api/portal/storage-servers", s.handlePortalStorageServers)
 	s.mux.HandleFunc("/api/portal/workload-servers", s.handlePortalWorkloadServers)
 	s.mux.HandleFunc(pathPortalWorkloadContainers, s.handlePortalWorkloadContainers)

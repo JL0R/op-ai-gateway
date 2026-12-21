@@ -208,6 +208,18 @@ func (_d *APIWithTracing) AgentChatMarkInterrupted(ctx context.Context, s1 strin
 	return _d.API.AgentChatMarkInterrupted(ctx, s1)
 }
 
+func (_d *APIWithTracing) AgentChatMessages(ctx context.Context, a1 routing.AgentSession) (ra1 []json.RawMessage, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentChatMessages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AgentChatMessages(ctx, a1)
+}
+
 func (_d *APIWithTracing) AgentChatSettings(ctx context.Context, t1 auth.Token, s1 string) (c2 ChatRunSettings, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentChatSettings")
 	defer span.End()
@@ -368,6 +380,18 @@ func (_d *APIWithTracing) ApplicationClusterCandidates(ctx context.Context, t1 a
 		}
 	}()
 	return _d.API.ApplicationClusterCandidates(ctx, t1, s1, s2, s3)
+}
+
+func (_d *APIWithTracing) AuthorizeACPTemplate(ctx context.Context, t1 auth.Token, s1 string) (a1 routing.AgentTemplate, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AuthorizeACPTemplate")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AuthorizeACPTemplate(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) AuthorizeAgentSessionStop(ctx context.Context, t1 auth.Token, s1 string) (a1 routing.AgentSession, err error) {
