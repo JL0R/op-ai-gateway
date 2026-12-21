@@ -106,13 +106,30 @@ func (s *Server) RuntimeSpecProcessLive(serverID, specID string) bool {
 // rowHasLiveProcess reports whether a runtime-status row describes a live
 // process: a state with a process (vramStatesWithProcess: starting, running,
 // draining), or a process id whatever its state (a start_failed child still
-// up). It is the one predicate both halves of a measurement reset read: the
-// reset refuses while any row of the spec has one (RuntimeSpecProcessLive),
-// and the startup write-back folds a row's startup only when it has one
-// (foldInstanceRows), because the agent keeps an instance's last startup
-// figure across the exit and reports it on a stopped row too.
+// up). The measurements reset refuses while any row of the spec has one
+// (RuntimeSpecProcessLive): that process's next telemetry sample would write
+// its RAM and VRAM straight back. The startup write-back reads a narrower set
+// of rows, rowReportsCurrentStartup.
 func rowHasLiveProcess(row RuntimeStatusDTO) bool {
 	return vramStatesWithProcess[row.State] || row.PID > 0
+}
+
+// rowReportsCurrentStartup reports whether a runtime-status row's startup_ms
+// was produced by the row's current process, which holds only for a running
+// row. The agent records an instance's startup at the first passing health
+// probe of a successful start, in the same step that turns the row running,
+// and keeps it across the exit and across the next start. Every other row
+// therefore carries the PREVIOUS start's figure: stopped and backoff, a
+// starting row (pid already set), a start_failed row still holding a pid, and
+// a draining row whose drain began before the start turned running (beginDrain
+// drains any state with a process). Draining after running loses nothing: the
+// running row reported the same figure on every sample before. This is why
+// the startup fold (foldInstanceRows) does not use rowHasLiveProcess: a row it
+// calls live can still carry a figure a portal reset of the measurements
+// (ResetRuntimeSpecMeasurements) has cleared, and reading it would write that
+// figure straight back.
+func rowReportsCurrentStartup(row RuntimeStatusDTO) bool {
+	return row.State == agentSpecStateRunning
 }
 
 // handlePortalClusterCandidates serves GET

@@ -18217,12 +18217,13 @@ spec editor.
 - **What it clears.** `ram_measured_mb` and `startup_measured_ms` of the spec and `vram_measured_mb` of every one of its GPU
   rows, in one atomic write. Estimates and all other settings stay. The server's runtime document is pushed right away, so the
   demand falls back to `max(0, estimate)` (0 is unknown: the agent's cold-start bootstrap guess) and a replicable spec's derived
-  idle timeout loses its startup input until a live process of the spec reports a startup again.
+  idle timeout loses its startup input until a successful start of the spec reports a startup again.
 - **Refused while live.** `409 runtime_spec.measurements_reset_while_running` while any status row of the spec on its server
   (every instance of a replicable spec) is `starting`, `running` or `draining`, or carries a process id: the next telemetry
   sample, about a second later, would write the values back. The agent clears its RAM and VRAM measurements at a process's
-  exit; it keeps its last startup figure and reports it on the stopped row too, but the gateway records a startup only from a
-  row with a live process (the same predicate as this refusal), so a reset of a stopped spec holds until the next start. Also
+  exit; it keeps its last startup figure and reports it on every row until a new start succeeds, but the gateway records a
+  startup only from a `running` row (the one row sure to carry the current process's figure), so a reset of a stopped spec
+  holds until a start of it succeeds. Also
   refused while a benchmark holds the server
   (`409 runtime_spec.server_benchmarking`).
 - **Offline agents.** The gateway keeps the last runtime status of a server whose agent went offline, so a spec last reported

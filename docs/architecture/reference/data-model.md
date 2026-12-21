@@ -1194,7 +1194,7 @@ plausible-looking validation rule would break the normal case:
   `min_instances`, `max_instances` and `instance_parallelism` are operator-owned,
   `startup_measured_ms` is agent-owned (written only by the telemetry write-back,
   `UpdateRuntimeSpecStartupMeasured`, the largest startup over the sample's
-  instance rows with a live process and only when it moved by more than 10 %,
+  `running` instance rows and only when it moved by more than 10 %,
   and cleared to 0 by the portal's measurements reset). The reset
   (`ResetRuntimeSpecMeasurements`, [Agent-Managed Model Runtime §5.1.1](../cross-cutting/agent-runtime-manager.md#511-resetting-a-specs-measurements))
   is the one portal path that writes the three agent-owned columns, and it only

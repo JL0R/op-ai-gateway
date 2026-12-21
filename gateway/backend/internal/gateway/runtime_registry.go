@@ -139,9 +139,10 @@ type RuntimeStatusDTO struct {
 	// StartupMS is this instance's measured startup in ms: from the start of
 	// its most recent successful start to its first healthy probe. 0 (and
 	// omitted) = not measured yet. The agent keeps it across the process's
-	// exit, so a stopped row still carries the last start's figure; the
-	// ingest folds it per spec into the stored startup_measured_ms only from
-	// a row with a live process (writeBackRuntimeStartup, rowHasLiveProcess).
+	// exit and the next start, so only a running row is sure to carry the
+	// current process's figure; the ingest folds it per spec into the stored
+	// startup_measured_ms only from running rows (writeBackRuntimeStartup,
+	// rowReportsCurrentStartup).
 	StartupMS      int       `json:"startup_ms,omitempty"`
 	State          string    `json:"state"`
 	Since          time.Time `json:"since"`

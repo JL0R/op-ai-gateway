@@ -892,11 +892,12 @@ type foldedSpec struct {
 	// MaxRAM is the largest measured host RAM over the spec's rows, 0 when no
 	// row measured any.
 	MaxRAM int
-	// MaxStartupMS is the largest measured startup over the spec's rows with
-	// a live process (rowHasLiveProcess), 0 when no such row measured one.
-	// A row without a process is not read: the agent keeps an instance's last
-	// startup figure across the exit and reports it on the stopped row, so
-	// reading it would write a portal reset of the measurements straight back.
+	// MaxStartupMS is the largest measured startup over the spec's running
+	// rows (rowReportsCurrentStartup), 0 when no running row measured one.
+	// No other row is read: the agent keeps an instance's last startup figure
+	// across the exit and the next start, so a stopped, starting, start_failed
+	// or draining row can carry the previous start's figure, and reading it
+	// would write a portal reset of the measurements straight back.
 	MaxStartupMS int
 	// Primary is the row that speaks for the spec where only one row can:
 	// the probed context size and the capability verdicts. It is the spec's
@@ -914,10 +915,10 @@ type foldedSpec struct {
 // RAM and startup -- hold ONE figure for all of them: the demand the agent
 // admits a new instance with must cover the hungriest one, and a startup is
 // only as quick as the slowest. So each takes the maximum over the spec's
-// rows -- the startup over its rows with a live process only (rowHasLiveProcess),
-// since a stopped row still carries the figure of the last start, which
-// would undo a portal reset of a stopped spec's measurements; a live row
-// reports it on every sample, so a running spec converges as before. Writing
+// rows -- the startup over its running rows only (rowReportsCurrentStartup),
+// since any other row can still carry the figure of the previous start, which
+// would undo a portal reset of the spec's measurements; a running row reports
+// it on every sample, so a running spec converges as before. Writing
 // the rows one by one instead would write each column twice a
 // second as two instances took turns, and the change detection that keeps a
 // stable measurement from being rewritten would never hold. The context size
@@ -958,7 +959,7 @@ func foldInstanceRows(rows []RuntimeStatusDTO, legacyVendor string) map[string]f
 			f.MaxGPU[key] = max(f.MaxGPU[key], g.VRAMMeasuredMB)
 		}
 		f.MaxRAM = max(f.MaxRAM, row.RAMMeasuredMB)
-		if rowHasLiveProcess(row) {
+		if rowReportsCurrentStartup(row) {
 			f.MaxStartupMS = max(f.MaxStartupMS, row.StartupMS)
 		}
 		out[specID] = f
@@ -1282,13 +1283,13 @@ const startupWriteBackThresholdPercent = 10
 
 // writeBackRuntimeStartup writes each spec's measured startup back onto its
 // launch spec (agent_runtime_specs.startup_measured_ms): the largest non-zero
-// startup_ms of the spec's instance rows with a live process in the sample
-// (foldInstanceRows, rowHasLiveProcess) -- an instance is only as quick to
-// bring up as the slowest has been. A row without a process is not read: the
-// agent keeps an instance's last startup figure across the exit, and a stopped
+// startup_ms of the spec's running instance rows in the sample
+// (foldInstanceRows, rowReportsCurrentStartup) -- an instance is only as quick
+// to bring up as the slowest has been. No other row is read: the agent keeps
+// an instance's last startup figure across the exit and the next start, and a
 // row carrying it would rewrite a portal reset (ResetRuntimeSpecMeasurements)
 // on the next sample, since nothing stored always counts as moved. So a reset
-// of a stopped spec holds until the spec next has a process; a sample of the
+// of a stopped spec holds until a start of the spec succeeds; a sample of the
 // last running beat still in flight when the process exits can still write
 // the figure back after a reset, which is accepted -- reset again.
 //

@@ -2133,9 +2133,9 @@ func (s *Service) DeleteRuntimeSpec(ctx context.Context, principal auth.Token, m
 // ErrRuntimeSpecProcessLive while a process of the spec is live: its next
 // telemetry sample would write the values back within a second. The agent
 // clears its RAM and VRAM measurements at a process's exit; it keeps its last
-// startup figure, but the ingest records a startup only from a row with a live
-// process (gateway.Server.writeBackRuntimeStartup), so with no live process
-// nothing resurrects them and a reset sticks until the spec's next start. A
+// startup figure, but the ingest records a startup only from a running row
+// (gateway.Server.writeBackRuntimeStartup), so with no live process nothing
+// resurrects them and a reset sticks until a start of the spec succeeds. A
 // sample of the last running beat still in flight at the exit can write a
 // figure back after a reset (accepted: reset again). A successful reset pushes
 // the server's runtime config at once, so the agent admits against the

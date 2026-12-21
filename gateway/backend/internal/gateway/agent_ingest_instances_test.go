@@ -434,18 +434,20 @@ func TestIngestStartupWriteOfAReplicableSpecPushesTheRuntimeConfig(t *testing.T)
 	spy.expectNoPush(t, "jitter, which writes nothing", "mock-host-qwen")
 }
 
-// TestIngestStartupReadOnlyFromRowsWithALiveProcess pins that a portal reset
-// of a stopped spec's measurements (ResetRuntimeSpecMeasurements) sticks: the
-// agent keeps an instance's last startup figure across the process exit and
-// reports it on every row, stopped ones included, so a write-back that read
-// every row would write the cleared startup_measured_ms straight back on the
-// next sample -- and, for a replicable spec, push the agent a new document.
-// The startup is therefore folded only from a row with a live process, the
-// predicate the reset itself refuses on (rowHasLiveProcess: a state with a
-// process, or any pid): a stopped or backoff row without a pid writes nothing
-// and pushes nothing, while a start_failed row still carrying a pid and a
-// running row do write.
-func TestIngestStartupReadOnlyFromRowsWithALiveProcess(t *testing.T) {
+// TestIngestStartupReadOnlyFromRunningRows pins that a portal reset of a
+// stopped spec's measurements (ResetRuntimeSpecMeasurements) sticks, at the
+// next start too. The agent records an instance's startup at the first passing
+// health probe of a successful start -- the moment the row turns running --
+// and keeps it across the exit and across the next start's starting phase, so
+// every row that is not running carries the PREVIOUS start's figure: a stopped
+// or backoff row, a starting row (pid already set), a start_failed row still
+// holding a pid, and a draining row of a start drained before it turned
+// running. A write-back that read any of them would write the cleared
+// startup_measured_ms straight back (nothing stored always counts as moved)
+// and, for a replicable spec, push the agent a new document. So the startup is
+// folded only from running rows (rowReportsCurrentStartup): every other row
+// writes and pushes nothing, and the running row writes its new figure.
+func TestIngestStartupReadOnlyFromRunningRows(t *testing.T) {
 	srv := NewTestServer()
 	seedRuntimeIngestSpec(t, srv, "rspec_reset")
 	ctx := context.Background()
@@ -480,16 +482,22 @@ func TestIngestStartupReadOnlyFromRowsWithALiveProcess(t *testing.T) {
 		t.Fatalf("stored startup = %d, want the reset's 0 to stick", got.StartupMeasuredMS)
 	}
 
-	ingestInstanceRows(t, srv, features,
-		instanceRow("rspec_reset", 0, "start_failed", `,"startup_ms":31000,"pid":4242`))
-	if got := st.writes(&st.startupWrites); !slices.Equal(got, []string{"rspec_reset=31000"}) {
-		t.Fatalf("startup writes after a row with a pid = %v, want [rspec_reset=31000]", got)
+	// The next start: live rows that still carry the previous start's figure.
+	for _, state := range []string{"starting", "start_failed", "draining"} {
+		ingestInstanceRows(t, srv, features,
+			instanceRow("rspec_reset", 0, state, `,"startup_ms":30000,"pid":4242`))
+		if got := st.writes(&st.startupWrites); len(got) != 0 {
+			t.Fatalf("startup writes after a %s row with a pid = %v, want none (the previous start's figure)", state, got)
+		}
+		spy.expectNoPush(t, "a "+state+" row carrying the previous start's figure", "mock-host-qwen")
 	}
-	spy.expectPush(t, "a startup write from a row with a pid", "mock-host-qwen")
+	if got, _, _ := srv.Routes.RuntimeSpecByID(ctx, "rspec_reset"); got.StartupMeasuredMS != 0 {
+		t.Fatalf("stored startup = %d, want the reset's 0 to stick until a start succeeds", got.StartupMeasuredMS)
+	}
 
 	ingestInstanceRows(t, srv, features,
-		instanceRow("rspec_reset", 0, "running", `,"startup_ms":45000`))
-	if got := st.writes(&st.startupWrites); !slices.Equal(got, []string{"rspec_reset=31000", "rspec_reset=45000"}) {
+		instanceRow("rspec_reset", 0, "running", `,"startup_ms":45000,"pid":4242`))
+	if got := st.writes(&st.startupWrites); !slices.Equal(got, []string{"rspec_reset=45000"}) {
 		t.Fatalf("startup writes after a running row = %v, want its 45000 written", got)
 	}
 	spy.expectPush(t, "a startup write from a running row", "mock-host-qwen")
