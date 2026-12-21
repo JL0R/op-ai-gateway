@@ -10842,11 +10842,16 @@ value plus every member's, each part `max(measured, estimate)` by the same rule;
 axis's total a lower bound (`cluster_vram_total_complete` / `cluster_ram_total_complete`), and a CPU member has no VRAM
 part. The head's own effective value, which is what its host charges, stays beneath the total.
 
+**Amended by [ADR-174](#adr-174--a-runtime-specs-agent-measurements-can-be-reset-while-no-process-of-it-is-live) (2026-12-21).** The rejected "reset the measured value to 0" button is narrowed to what it was
+rejected for: an escape from the budget refusal of a measurement that is still true. A reset of a spec's
+measurements that is refused while a process of it is live, and aimed at a figure that is no longer true (taken
+under other args, quantization or context length), is allowed.
+
 **Rejected:** **Keeping the lock as a measured/estimate selector** (it is the under-reservation: an estimate below reality served in
 place of the measurement that disproved it). **Measured-wins with no lock** (it rebuilds the one-way loop with no lever at all, and
 replaces a floor with a possibly transient reading). **Replacing the pushed demand with the live reading** (a dip lowers the
-reservation). **An operator "reset the measured value to 0" button** (it escapes the trap exactly once: the spec starts, is
-measured at the same figure within one beat and is refused again). **Treating a measured breach as non-terminal** (see (d)).
+reservation). **An operator "reset the measured value to 0" button** (as an escape from the budget refusal it escapes the trap exactly once: the spec starts, is
+measured at the same figure within one beat and is refused again; narrowed by [ADR-174](#adr-174--a-runtime-specs-agent-measurements-can-be-reset-while-no-process-of-it-is-live)). **Treating a measured breach as non-terminal** (see (d)).
 **Leaving the column in place, ignored** (a column no code reads or writes misdescribes the schema, and the lock's removal is what
 makes the rule above checkable).
 → [Agent-Managed Model Runtime §5.1](cross-cutting/agent-runtime-manager.md#51-the-per-gpu-data-model),
@@ -18196,3 +18201,44 @@ tokens (revocation and live locking need a lookup anyway), long-lived access tok
 separate OAuth login page (a second login surface beside the portal's, without its TOTP and session handling),
 and redirecting authorization errors to the client automatically (it would make `/oauth/authorize` an open
 redirector for any self-registered client).
+
+## ADR-174 — A runtime spec's agent measurements can be reset while no process of it is live
+
+**Context:** the pushed demand of a runtime spec is `max(measured, estimate)`
+([ADR-084](#adr-084--the-effective-resource-value-is-maxmeasured-manual-the-manual-figure-is-a-floor-and-the-per-spec-vram-lock-is-retired)), and the agent's measurements (RAM, startup time, per-GPU VRAM) are
+read-only on the runtime-spec PUT, which never touches them. A measurement taken under other args, another quantization or
+another context length therefore stays stored after the operator changes the spec: nothing clears it on an edit, and it
+overrides a lower estimate indefinitely, in host-RAM admission and in the derived idle timeout, with no lever.
+ADR-084 had rejected a "reset the measured value to 0" button for a different case.
+
+**Decision:** `POST /api/portal/mappings/{id}/runtime-spec/reset-measurements` and the "Reset measurements" button in the
+spec editor.
+
+- **What it clears.** `ram_measured_mb` and `startup_measured_ms` of the spec and `vram_measured_mb` of every one of its GPU
+  rows, in one atomic write. Estimates and all other settings stay. The server's runtime document is pushed right away, so the
+  demand falls back to `max(0, estimate)` (0 is unknown: the agent's cold-start bootstrap guess) and a replicable spec's derived
+  idle timeout loses its startup input.
+- **Refused while live.** `409 runtime_spec.measurements_reset_while_running` while any status row of the spec on its server
+  (every instance of a replicable spec) is `starting`, `running` or `draining`, or carries a process id: the next telemetry
+  sample, about a second later, would write the values back. The agent keeps no measurement across a process exit, so a reset
+  of a stopped spec holds until the next start. Also refused while a benchmark holds the server
+  (`409 runtime_spec.server_benchmarking`).
+- **Offline agents.** The gateway keeps the last runtime status of a server whose agent went offline, so a spec last reported
+  live keeps refusing until that agent reports again. Conservative on purpose: the process may still be running.
+- **Not touched.** RPC cluster members' measured usage.
+- **Why this does not reopen ADR-084's trap.** ADR-084 rejected the button because it assumed the measurement is still true:
+  the spec starts, is measured at the same figure within one beat and is refused again, so the reset escapes the budget
+  refusal exactly once. This reset targets a figure that is no longer true. For a figure that is true it is harmless but
+  useless, since the next start restores it, and the budget stays the lever.
+
+**Consequence:** an operator can drop a stale measurement without editing the database, and a stopped spec's next start
+measures afresh. A measurement that is still true comes back, so the reset never lowers a real reservation for longer than
+one start.
+
+**Rejected:** **Clearing the measurements on every spec edit** (an edit of a field that is not part of the launch, such as the
+idle timeout, would discard a valid figure, and deciding which fields invalidate a measurement is a second copy of the
+launch-shape comparison). **Allowing the reset while live** (it is rewritten within a second). **A flag on the runtime-spec
+PUT** (the PUT is a full-document replace shared with the benchmark writers and is documented as never touching measured
+fields).
+→ [Agent-Managed Model Runtime §5.1.1](cross-cutting/agent-runtime-manager.md#511-resetting-a-specs-measurements),
+[HTTP API Surface](reference/api-surface.md).

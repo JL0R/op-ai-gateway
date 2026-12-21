@@ -4854,8 +4854,8 @@ pool's missing seed are recorded in
 > still rejected:** an operator-facing "reset the measured value to 0" button
 > *as a way out of the budget refusal* (it escapes the trap exactly once and
 > re-arms within one measurement beat; the reset that does exist,
-> [§5.1.1](#511-resetting-a-specs-measurements), is refused while the process
-> lives and serves stale figures, not that trap), and
+> [§5.1.1](#511-resetting-a-specs-measurements), [ADR-174](../09-architecture-decisions.md#adr-174--a-runtime-specs-agent-measurements-can-be-reset-while-no-process-of-it-is-live),
+> is refused while the process lives and serves stale figures, not that trap), and
 > treating a measured breach as non-terminal (the agent cannot tell a measured
 > demand from a declared one — the wire carries one number by design — so
 > inferring it would mean either running a process the operator's budget says
@@ -4863,7 +4863,7 @@ pool's missing seed are recorded in
 
 ### 5.1.1 Resetting a spec's measurements
 
-The measured fields are read-only on the runtime-spec PUT, so a figure taken
+_Decision: [ADR-174](../09-architecture-decisions.md#adr-174--a-runtime-specs-agent-measurements-can-be-reset-while-no-process-of-it-is-live)._ The measured fields are read-only on the runtime-spec PUT, so a figure taken
 under other args, another quantization or another context length would keep
 overriding a lower estimate (in host-RAM admission, in the derived idle
 timeout) with no operator lever. `POST
