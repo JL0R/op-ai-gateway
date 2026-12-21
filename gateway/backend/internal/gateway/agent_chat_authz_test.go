@@ -644,3 +644,32 @@ func TestAgentApprovalsHaveTheModuleGuard(t *testing.T) {
 	default:
 	}
 }
+
+// Task 16: GET /api/portal/tokens/{id}/agent-sessions lists the token's
+// sessions with their usage for the owner only; a foreign token, an admin on
+// another user's token and an unknown id are the same 404.
+func TestTokenAgentSessionsRoute(t *testing.T) {
+	x := newAgentChatEnv(t)
+	chatID := x.newChat(t, x.owner)
+	x.startRun(t, chatID, "hi", x.firstSettings())
+	recvPrompt(t, x.relay.prompts)
+	x.waitTurnDone(t, chatID, `"end_turn"`)
+	sessID := x.chatSettings(t, chatID).AgentSessionID
+
+	path := "/api/portal/tokens/tok_agent_owner/agent-sessions"
+	var got struct {
+		Data []portal.AgentSessionDTO `json:"data"`
+	}
+	doGroupReq(t, x.srv, x.owner, http.MethodGet, path, nil, http.StatusOK, &got)
+	if len(got.Data) != 1 || got.Data[0].ID != sessID || got.Data[0].Usage == nil || got.Data[0].ChatID != chatID {
+		t.Fatalf("owner list = %+v, want the one session with a usage summary", got.Data)
+	}
+	doGroupReq(t, x.srv, x.owner, http.MethodPost, path, map[string]any{}, http.StatusMethodNotAllowed, nil)
+	doGroupReq(t, x.srv, x.stranger, http.MethodGet, path, nil, http.StatusNotFound, nil)
+	doGroupReq(t, x.srv, x.sysadmin(t), http.MethodGet, path, nil, http.StatusNotFound, nil)
+	doGroupReq(t, x.srv, x.owner, http.MethodGet, "/api/portal/tokens/tok_missing/agent-sessions", nil, http.StatusNotFound, nil)
+	setAgentsSwitch(t, x.settings, false)
+	if rec := doJSON(t, x.srv, x.owner, http.MethodGet, path, ""); rec.Code != http.StatusConflict {
+		t.Fatalf("module off = %d %s", rec.Code, rec.Body.String())
+	}
+}

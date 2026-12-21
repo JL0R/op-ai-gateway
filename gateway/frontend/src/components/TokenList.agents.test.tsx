@@ -51,6 +51,7 @@ describe.each(['de', 'en'] as const)('TokenList agent access [%s]', (locale) => 
       vendorAccountGroups: vi.fn(async () => ({ groups: [] })),
       usableAgentTemplates: vi.fn(async () => [{ id: 'agt_a', slug: 'alpha', name: 'Alpha' }]),
       myVaultEntries: vi.fn(async () => []),
+      tokenAgentSessions: vi.fn(async (_id: string) => []),
     };
     render(
       <ToastProvider>
@@ -114,5 +115,24 @@ describe.each(['de', 'en'] as const)('TokenList agent access [%s]', (locale) => 
       agent_template_ids: ['agt_gone'],
       vault_entry_ids: ['vlt_gone'],
     });
+  });
+
+  it('shows the sessions drill-down of the edited token on demand only', async () => {
+    const api = setup(makeToken({ agent_access: 'all' }), true);
+    fireEvent.click(screen.getByRole('button', { name: t.tokenActionEdit }));
+    expect(api.tokenAgentSessions).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: t.tokenAgentSessionsShow }));
+    expect(await screen.findByText(t.agentSessionsEmpty)).toBeInTheDocument();
+    expect(api.tokenAgentSessions).toHaveBeenCalledWith('tok1');
+    fireEvent.click(screen.getByRole('button', { name: t.tokenAgentSessionsHide }));
+    expect(screen.queryByText(t.agentSessionsEmpty)).not.toBeInTheDocument();
+  });
+
+  it('has no sessions section while the agents module is off', () => {
+    setup(makeToken(), false);
+    fireEvent.click(screen.getByRole('button', { name: t.tokenActionEdit }));
+    expect(
+      screen.queryByRole('button', { name: t.tokenAgentSessionsShow }),
+    ).not.toBeInTheDocument();
   });
 });

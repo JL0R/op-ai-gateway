@@ -72,7 +72,12 @@ export * from './api/mcpServers';
 export * from './api/oauth';
 export { mcpModuleEnabled, mcpModuleState } from './api/mcpModule';
 export { agentsModuleEnabled } from './api/agentsModule';
-export type { AgentTemplateRef, VaultEntryRef } from './api/agentsModule';
+export type {
+  AgentSession,
+  AgentSessionUsage,
+  AgentTemplateRef,
+  VaultEntryRef,
+} from './api/agentsModule';
 
 export function createPortalApi(fetcher: Fetcher = fetch) {
   return {

@@ -687,7 +687,7 @@ func TestAgentTaskRunEndsAfterTurn(t *testing.T) {
 	}
 	rec = doJSON(t, x.srv, x.owner, http.MethodGet, "/api/portal/agents/sessions/"+dto.SessionID, "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"end_reason":"task_done"`) ||
-		!strings.Contains(rec.Body.String(), `"stop_reason":"end_turn"`) || !strings.Contains(rec.Body.String(), `"usage":null`) {
+		!strings.Contains(rec.Body.String(), `"stop_reason":"end_turn"`) || !strings.Contains(rec.Body.String(), `"usage":{"requests":0,`) {
 		t.Fatalf("session GET = %d %s", rec.Code, rec.Body.String())
 	}
 	// An unknown template slug and an empty prompt are refused.

@@ -73,6 +73,11 @@ type WorkloadEnergyStore interface {
 	// EnergySource the weakest of the day (measured, estimated, unpriced,
 	// then the empty source of a bucket not priced yet).
 	WorkloadEnergyDaily(ctx context.Context, containerID string, from, to time.Time) ([]WorkloadEnergyBucket, error)
+	// WorkloadEnergyByInstances lists the buckets of the given instance keys
+	// (never the container's own, empty key) starting in [from, to), ordered
+	// by start, container id, then instance key; never nil. The caller cuts
+	// each key's own window out of the span.
+	WorkloadEnergyByInstances(ctx context.Context, instanceKeys []string, from, to time.Time) ([]WorkloadEnergyBucket, error)
 }
 
 // DefaultWorkloadEnergyBatch is UnpricedWorkloadEnergyBuckets' limit when the

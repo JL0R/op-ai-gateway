@@ -370,6 +370,7 @@ type API interface {
 	RunTokenPlain(context.Context, string) (string, error)
 	RevokeRunToken(context.Context, string) error
 	ListAgentSessions(context.Context, auth.Token, bool) ([]AgentSessionDTO, error)
+	TokenAgentSessions(context.Context, auth.Token, string) ([]AgentSessionDTO, error)
 	GetAgentSession(context.Context, auth.Token, string) (AgentSessionDTO, error)
 	AuthorizeAgentSessionStop(context.Context, auth.Token, string) (routing.AgentSession, error)
 	AgentChatSettings(context.Context, auth.Token, string) (ChatRunSettings, error)

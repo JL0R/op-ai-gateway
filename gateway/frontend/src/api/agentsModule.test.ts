@@ -39,4 +39,15 @@ describe('agentsModuleApi', () => {
     expect((await api.myVaultEntries())[0].id).toBe('vlt_a');
     expect(fetcher.mock.calls[1][0]).toBe('/api/portal/me/vault-entries');
   });
+
+  it('GETs the sessions of one token with their usage', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      jsonResponse({
+        data: [{ id: 'ags_1', state: 'ready', usage: { requests: 2, energy_wh: 1.5 } }],
+      }),
+    );
+    const rows = await createPortalApi(fetcher).tokenAgentSessions('tok/1');
+    expect(fetcher.mock.calls[0][0]).toBe('/api/portal/tokens/tok%2F1/agent-sessions');
+    expect(rows[0].usage?.requests).toBe(2);
+  });
 });

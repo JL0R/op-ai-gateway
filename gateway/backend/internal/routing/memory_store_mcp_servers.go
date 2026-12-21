@@ -476,3 +476,20 @@ func (m *MemoryStore) DeleteMcpSigningKeysRotatedBefore(_ context.Context, t tim
 	}
 	return n, nil
 }
+
+// McpToolCallCountsBySession counts the calls of each given session id.
+func (m *MemoryStore) McpToolCallCountsBySession(_ context.Context, sessionIDs []string) (map[string]int64, error) {
+	want := make(map[string]bool, len(sessionIDs))
+	for _, id := range sessionIDs {
+		want[id] = true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]int64)
+	for _, c := range m.mcpToolCalls {
+		if c.AgentSessionID != "" && want[c.AgentSessionID] {
+			out[c.AgentSessionID]++
+		}
+	}
+	return out, nil
+}

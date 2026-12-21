@@ -146,3 +146,42 @@ func (s *SQLStore) PruneExpiredMcpImages(ctx context.Context, now time.Time) (in
 	}
 	return rowsDeleted(res)
 }
+
+// McpToolCallCountsBySession counts the calls of each given session id.
+func (s *SQLStore) McpToolCallCountsBySession(ctx context.Context, sessionIDs []string) (map[string]int64, error) {
+	return s.countBySession(ctx, "mcp tool call counts", "mcp_tool_calls", sessionIDs)
+}
+
+// countBySession groups table's rows by agent_session_id for the given ids. table is a
+// fixed name of this package (never caller text).
+func (s *SQLStore) countBySession(ctx context.Context, what, table string, sessionIDs []string) (map[string]int64, error) {
+	out := make(map[string]int64)
+	ids := make([]string, 0, len(sessionIDs))
+	for _, id := range sessionIDs {
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	ph, args := inList(ids)
+	rows, err := s.query(ctx, `select agent_session_id, count(*) from `+table+`
+		where agent_session_id in (`+ph+`) group by agent_session_id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var n int64
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, fmt.Errorf("%s: scan: %w", what, err)
+		}
+		out[id] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	return out, nil
+}

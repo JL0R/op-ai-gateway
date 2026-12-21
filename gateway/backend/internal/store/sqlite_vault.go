@@ -184,3 +184,8 @@ func (s *SQLStore) VaultAccessByEntry(ctx context.Context, entryID string, limit
 	}
 	return out, nil
 }
+
+// VaultAccessCountsBySession counts the log rows of each given session id.
+func (s *SQLStore) VaultAccessCountsBySession(ctx context.Context, sessionIDs []string) (map[string]int64, error) {
+	return s.countBySession(ctx, "vault access counts", "vault_access_log", sessionIDs)
+}

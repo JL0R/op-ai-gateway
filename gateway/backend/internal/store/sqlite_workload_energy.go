@@ -147,3 +147,22 @@ func (s *SQLStore) listWorkloadEnergy(ctx context.Context, q string, args ...any
 	}
 	return out, nil
 }
+
+// WorkloadEnergyByInstances lists the buckets of the given instance keys
+// starting in [from, to).
+func (s *SQLStore) WorkloadEnergyByInstances(ctx context.Context, instanceKeys []string, from, to time.Time) ([]routing.WorkloadEnergyBucket, error) {
+	keys := make([]string, 0, len(instanceKeys))
+	for _, k := range instanceKeys {
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return []routing.WorkloadEnergyBucket{}, nil
+	}
+	ph, args := inList(keys)
+	args = append(args, from, to)
+	return s.listWorkloadEnergy(ctx, `select `+workloadEnergyColumns+` from workload_container_energy
+		where instance_key in (`+ph+`) and bucket_start >= ? and bucket_start < ?
+		order by bucket_start, container_id, instance_key`, args...)
+}

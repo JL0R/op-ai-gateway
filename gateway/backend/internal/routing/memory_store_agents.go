@@ -543,3 +543,20 @@ func (m *MemoryStore) VaultAccessByEntry(_ context.Context, entryID string, limi
 	}
 	return out, nil
 }
+
+// VaultAccessCountsBySession counts the log rows of each given session id.
+func (m *MemoryStore) VaultAccessCountsBySession(_ context.Context, sessionIDs []string) (map[string]int64, error) {
+	want := make(map[string]bool, len(sessionIDs))
+	for _, id := range sessionIDs {
+		want[id] = true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]int64)
+	for _, a := range m.vaultAccess {
+		if a.AgentSessionID != "" && want[a.AgentSessionID] {
+			out[a.AgentSessionID]++
+		}
+	}
+	return out, nil
+}

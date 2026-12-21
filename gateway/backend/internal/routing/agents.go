@@ -282,6 +282,10 @@ type VaultStore interface {
 	// VaultAccessByEntry lists the entry's access rows, newest first, at most
 	// limit (a limit below 1 means 100).
 	VaultAccessByEntry(ctx context.Context, entryID string, limit int) ([]VaultAccess, error)
+	// VaultAccessCountsBySession counts the access log rows of each agent
+	// session id (every kind and outcome), one grouped query. A session without
+	// rows is absent from the map; never nil.
+	VaultAccessCountsBySession(ctx context.Context, sessionIDs []string) (map[string]int64, error)
 }
 
 // DefaultAgentSessionListLimit is the AgentSessionsByTemplates limit for a

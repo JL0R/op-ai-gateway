@@ -344,27 +344,29 @@ func AgentRunTokenTTL(tpl routing.AgentTemplate) time.Duration {
 
 // AgentSessionDTO is a session as the session API shows it. ChatID and
 // StopReason are the owner's; a manager's view of another user's session is
-// metadata only. Usage stays null until the usage summary exists.
+// metadata only. Usage is the owner's per-session summary: set on the item
+// endpoint and the per-token list, null in the plain lists and in a manager's
+// metadata view.
 type AgentSessionDTO struct {
-	ID              string          `json:"id"`
-	ChatID          string          `json:"chat_id,omitempty"`
-	UserID          string          `json:"user_id"`
-	TemplateID      string          `json:"template_id"`
-	TemplateSlug    string          `json:"template_slug,omitempty"`
-	TemplateName    string          `json:"template_name,omitempty"`
-	ParentTokenID   string          `json:"parent_token_id"`
-	ParentTokenName string          `json:"parent_token_name,omitempty"`
-	Origin          string          `json:"origin"`
-	RepoURL         string          `json:"repo_url,omitempty"`
-	RepoRef         string          `json:"repo_ref,omitempty"`
-	State           string          `json:"state"`
-	EndReason       string          `json:"end_reason,omitempty"`
-	StopReason      string          `json:"stop_reason,omitempty"`
-	CreatedAt       time.Time       `json:"created_at"`
-	StartedAt       *time.Time      `json:"started_at,omitempty"`
-	EndedAt         *time.Time      `json:"ended_at,omitempty"`
-	LastActivityAt  time.Time       `json:"last_activity_at"`
-	Usage           json.RawMessage `json:"usage"`
+	ID              string             `json:"id"`
+	ChatID          string             `json:"chat_id,omitempty"`
+	UserID          string             `json:"user_id"`
+	TemplateID      string             `json:"template_id"`
+	TemplateSlug    string             `json:"template_slug,omitempty"`
+	TemplateName    string             `json:"template_name,omitempty"`
+	ParentTokenID   string             `json:"parent_token_id"`
+	ParentTokenName string             `json:"parent_token_name,omitempty"`
+	Origin          string             `json:"origin"`
+	RepoURL         string             `json:"repo_url,omitempty"`
+	RepoRef         string             `json:"repo_ref,omitempty"`
+	State           string             `json:"state"`
+	EndReason       string             `json:"end_reason,omitempty"`
+	StopReason      string             `json:"stop_reason,omitempty"`
+	CreatedAt       time.Time          `json:"created_at"`
+	StartedAt       *time.Time         `json:"started_at,omitempty"`
+	EndedAt         *time.Time         `json:"ended_at,omitempty"`
+	LastActivityAt  time.Time          `json:"last_activity_at"`
+	Usage           *AgentSessionUsage `json:"usage"`
 }
 
 // agentSessionNames caches template and token names while a list is built.
@@ -458,6 +460,12 @@ func (s *Service) GetAgentSession(ctx context.Context, principal auth.Token, id 
 	d := s.newAgentSessionNames().dto(ctx, sess, owner)
 	if owner {
 		d.StopReason = s.agentChatStopReason(ctx, sess.ChatID)
+		usages, err := s.agentSessionUsages(ctx, principal, []routing.AgentSession{sess}, "")
+		if err != nil {
+			return AgentSessionDTO{}, err
+		}
+		u := usages[sess.ID]
+		d.Usage = &u
 	}
 	return d, nil
 }

@@ -152,6 +152,8 @@ func (s *Server) handlePortalTokenItem(w http.ResponseWriter, r *http.Request) {
 		s.handlePortalTokenRotate(w, r, id)
 	case len(parts) == 2 && parts[1] == "mcp-calls": // /{id}/mcp-calls
 		s.handlePortalTokenMcpCalls(w, r, id)
+	case len(parts) == 2 && parts[1] == "agent-sessions": // /{id}/agent-sessions
+		s.handlePortalTokenAgentSessions(w, r, id)
 	case len(parts) == 2 && parts[1] == "oauth-grants": // /{id}/oauth-grants
 		s.handlePortalTokenOAuthGrants(w, r, id)
 	default:
@@ -319,4 +321,21 @@ func (s *Server) handlePortalTokenMcpCalls(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": calls})
+}
+
+// handlePortalTokenAgentSessions backs GET /api/portal/tokens/{id}/agent-sessions:
+// the agent sessions started under the token, newest first, each with its usage
+// summary (requests, tokens, cost, MCP calls, vault accesses, energy). Owner
+// only: a foreign token, a service token and an unknown id are the same 404.
+func (s *Server) handlePortalTokenAgentSessions(w http.ResponseWriter, r *http.Request, id string) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok || !requireMethod(w, r, http.MethodGet) || !s.requireAgentsModule(w, r) {
+		return
+	}
+	list, err := s.Portal.TokenAgentSessions(r.Context(), token, id)
+	if err != nil {
+		writeMappedError(w, err, portalTokenErrRows, http.StatusInternalServerError, "agents.token_sessions_failed", "token sessions could not be read")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": list})
 }

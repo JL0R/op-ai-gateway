@@ -27,11 +27,53 @@ export type VaultEntryRef = {
   shared: boolean;
 };
 
+// A session's usage summary (portal.AgentSessionUsage).
+export type AgentSessionUsage = {
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cost_eur: number;
+  mcp_calls: number;
+  vault_accesses: number;
+  energy_wh: number;
+};
+
+// An agent session as the session API shows it (portal.AgentSessionDTO); usage is
+// set on the owner's item and per-token reads, null elsewhere.
+export type AgentSession = {
+  id: string;
+  chat_id?: string;
+  user_id: string;
+  template_id: string;
+  template_slug?: string;
+  template_name?: string;
+  parent_token_id: string;
+  parent_token_name?: string;
+  origin: string;
+  repo_url?: string;
+  repo_ref?: string;
+  state: string;
+  end_reason?: string;
+  stop_reason?: string;
+  created_at: string;
+  started_at?: string;
+  ended_at?: string;
+  last_activity_at: string;
+  usage: AgentSessionUsage | null;
+};
+
 export function agentsModuleApi(fetcher: Fetcher) {
   return {
     agentsModuleEnabled: () => agentsModuleEnabled(fetcher),
     // The templates the caller may start (the token picker and the chat picker).
     usableAgentTemplates: () => request<AgentTemplateRef[]>(fetcher, '/api/portal/agents?usable=1'),
+    // The sessions started under one of the caller's tokens, newest first, each
+    // with its usage summary. A foreign or unknown token is a 404.
+    tokenAgentSessions: (tokenId: string) =>
+      request<{ data: AgentSession[] }>(
+        fetcher,
+        `/api/portal/tokens/${encodeURIComponent(tokenId)}/agent-sessions`,
+      ).then((r) => r.data),
     // The vault entries the caller may select for a token's agent sessions.
     myVaultEntries: () =>
       request<{ data: VaultEntryRef[] }>(fetcher, '/api/portal/me/vault-entries').then(

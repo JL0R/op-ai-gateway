@@ -1564,6 +1564,18 @@ func (_d *RoutingStoreWithTracing) McpSigningKeys(ctx context.Context) (ma1 []_s
 	return _d.Store.McpSigningKeys(ctx)
 }
 
+func (_d *RoutingStoreWithTracing) McpToolCallCountsBySession(ctx context.Context, sessionIDs []string) (m1 map[string]int64, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpToolCallCountsBySession")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpToolCallCountsBySession(ctx, sessionIDs)
+}
+
 func (_d *RoutingStoreWithTracing) McpToolCallsByServer(ctx context.Context, serverID string, limit int) (ma1 []_sourceRouting.McpToolCall, err error) {
 	ctx, span := Start(ctx, "routing.Store.McpToolCallsByServer")
 	defer span.End()
@@ -4372,6 +4384,18 @@ func (_d *RoutingStoreWithTracing) VaultAccessByEntry(ctx context.Context, entry
 	return _d.Store.VaultAccessByEntry(ctx, entryID, limit)
 }
 
+func (_d *RoutingStoreWithTracing) VaultAccessCountsBySession(ctx context.Context, sessionIDs []string) (m1 map[string]int64, err error) {
+	ctx, span := Start(ctx, "routing.Store.VaultAccessCountsBySession")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.VaultAccessCountsBySession(ctx, sessionIDs)
+}
+
 func (_d *RoutingStoreWithTracing) VaultEntriesByOwner(ctx context.Context, ownerUserID *string) (va1 []_sourceRouting.VaultEntry, err error) {
 	ctx, span := Start(ctx, "routing.Store.VaultEntriesByOwner")
 	defer span.End()
@@ -4646,6 +4670,18 @@ func (_d *RoutingStoreWithTracing) WorkloadEnergyBuckets(ctx context.Context, se
 		}
 	}()
 	return _d.Store.WorkloadEnergyBuckets(ctx, serverID, from, to)
+}
+
+func (_d *RoutingStoreWithTracing) WorkloadEnergyByInstances(ctx context.Context, instanceKeys []string, from time.Time, to time.Time) (wa1 []_sourceRouting.WorkloadEnergyBucket, err error) {
+	ctx, span := Start(ctx, "routing.Store.WorkloadEnergyByInstances")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.WorkloadEnergyByInstances(ctx, instanceKeys, from, to)
 }
 
 func (_d *RoutingStoreWithTracing) WorkloadEnergyDaily(ctx context.Context, containerID string, from time.Time, to time.Time) (wa1 []_sourceRouting.WorkloadEnergyBucket, err error) {

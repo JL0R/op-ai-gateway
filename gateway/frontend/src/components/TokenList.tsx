@@ -2,6 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -11,6 +12,7 @@ import {
   type SetStateAction,
 } from 'react';
 import type {
+  AgentSession,
   ModelOption,
   PortalServer,
   PortalToken,
@@ -51,6 +53,7 @@ import { CheckboxGroup } from './shared/CheckboxGroup';
 import { SearchableSelect } from './shared/SearchableSelect';
 import { Breadcrumbs } from './shared/Breadcrumbs';
 import { TokenOAuthConnections } from './TokenOAuthConnections';
+import { AgentSessionsTable } from './AgentSessionsTable';
 import { shareInFlight } from './shared/shareInFlight';
 import {
   TokenMcpAccessField,
@@ -102,6 +105,31 @@ const tokenStatusLabelByKey: Record<PortalToken['status'], MessageKey> = {
 
 type Mode = 'list' | 'create' | { edit: PortalToken };
 
+// The sessions started under one token with their usage drill-down, behind a
+// toggle so the list is only fetched on demand.
+function TokenAgentSessionsSection({
+  t,
+  tokenId,
+  load,
+}: Readonly<{
+  t: Translation;
+  tokenId: string;
+  load: (tokenId: string) => Promise<AgentSession[]>;
+}>) {
+  const [show, setShow] = useState(false);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const stableLoad = useCallback(() => loadRef.current(tokenId), [tokenId]);
+  return (
+    <Box>
+      <Button type="button" size="small" variant="text" onClick={() => setShow((v) => !v)}>
+        {show ? t.tokenAgentSessionsHide : t.tokenAgentSessionsShow}
+      </Button>
+      {show && <AgentSessionsTable t={t} load={stableLoad} storageKey="op.tokenAgentSessions" />}
+    </Box>
+  );
+}
+
 function toggleScope(list: string[], scope: string): string[] {
   return list.includes(scope) ? list.filter((s) => s !== scope) : [...list, scope];
 }
@@ -137,6 +165,7 @@ export function TokenList({
         PortalApi,
         | 'myMcpServers'
         | 'tokenMcpCalls'
+        | 'tokenAgentSessions'
         | 'connectBinaries'
         | 'tokenOAuthGrants'
         | 'usableAgentTemplates'
@@ -1032,6 +1061,13 @@ export function TokenList({
                 loadTemplates={loadUsableTemplates}
                 loadVaultEntries={loadMyVaultEntries}
                 loadKey="me"
+              />
+            )}
+            {agentsEnabled && editing && api.tokenAgentSessions && (
+              <TokenAgentSessionsSection
+                t={t}
+                tokenId={mode.edit.id}
+                load={api.tokenAgentSessions.bind(api)}
               />
             )}
             <SearchableSelect

@@ -168,3 +168,24 @@ func (m *MemoryStore) WorkloadEnergyDaily(_ context.Context, containerID string,
 	sortWorkloadEnergy(out)
 	return out, nil
 }
+
+// WorkloadEnergyByInstances lists the buckets of the given non-empty instance
+// keys starting in [from, to).
+func (m *MemoryStore) WorkloadEnergyByInstances(_ context.Context, instanceKeys []string, from, to time.Time) ([]WorkloadEnergyBucket, error) {
+	want := make(map[string]bool, len(instanceKeys))
+	for _, k := range instanceKeys {
+		if k != "" {
+			want[k] = true
+		}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]WorkloadEnergyBucket, 0)
+	for _, b := range m.workloadEnergy {
+		if want[b.InstanceKey] && !b.BucketStart.Before(from) && b.BucketStart.Before(to) {
+			out = append(out, b)
+		}
+	}
+	sortWorkloadEnergy(out)
+	return out, nil
+}

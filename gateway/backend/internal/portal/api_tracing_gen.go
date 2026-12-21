@@ -4786,6 +4786,18 @@ func (_d *APIWithTracing) TestVendorAccountConnection(ctx context.Context, t1 au
 	return _d.API.TestVendorAccountConnection(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) TokenAgentSessions(ctx context.Context, t1 auth.Token, s1 string) (aa1 []AgentSessionDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.TokenAgentSessions")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.TokenAgentSessions(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) TokenCoversTemplate(ctx context.Context, t1 auth.Token, s1 string) (b1 bool) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.TokenCoversTemplate")
 	defer span.End()
