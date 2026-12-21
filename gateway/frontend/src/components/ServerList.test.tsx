@@ -346,6 +346,7 @@ function baseServerListApi(): ServerListApi {
     clusterCandidates: vi.fn(async () => ({ data: [] })),
     applicationClusterCandidates: vi.fn(async () => ({ data: [] })),
     resetClusterMemberUsage: vi.fn(async () => ({}) as never),
+    resetRuntimeSpecMeasurements: vi.fn(async () => ({}) as never),
     deleteServer: vi.fn(async () => ({ ok: true })),
     dismissGpuVendorNote: vi.fn(async () => undefined),
     downloadAgentBinary: vi.fn(async () => new Blob()),

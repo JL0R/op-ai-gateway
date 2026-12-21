@@ -18,6 +18,7 @@ import {
   showsAllInstanceLogs,
   showsRunningInstances,
   runningInstancesBySpec,
+  specProcessLive,
   specStopState,
   validateInstances,
   type InstanceForm,
@@ -176,6 +177,33 @@ describe('specStopState', () => {
     expect(specStopState([row('s', 0, 'stopped'), row('s', 1, 'stopped'), row('t', 0)], 's')).toBe(
       'stopped',
     );
+  });
+});
+
+// Mirrors the gateway's refusal of a measurements reset
+// (runtime_spec.measurements_reset_while_running): a spec is live while ANY
+// listed row of it is in a process state or carries a pid.
+describe('specProcessLive', () => {
+  it('is live in each process state of the agent', () => {
+    for (const state of ['starting', 'running', 'draining']) {
+      expect(specProcessLive([row('s', 0, state)], 's')).toBe(true);
+    }
+  });
+
+  it('is live for a row that still carries a process id, whatever its state', () => {
+    expect(specProcessLive([{ ...row('s', 0, 'start_failed'), pid: 4242 }], 's')).toBe(true);
+  });
+
+  it('counts every instance of a replicable spec, not only instance 0', () => {
+    expect(specProcessLive([row('s', 0, 'stopped'), row('s', 2, 'running')], 's')).toBe(true);
+  });
+
+  it('is not live for stopped or refused rows, for another spec, or with no rows', () => {
+    expect(
+      specProcessLive([row('s', 0, 'stopped'), row('s', 1, 'pending_vram_unknown')], 's'),
+    ).toBe(false);
+    expect(specProcessLive([row('t', 0, 'running')], 's')).toBe(false);
+    expect(specProcessLive([], 's')).toBe(false);
   });
 });
 

@@ -268,6 +268,28 @@ describe('formatPortalError', () => {
     );
   });
 
+  // The measurements reset's refusal while a process of the spec is live
+  // (POST .../runtime-spec/reset-measurements, 409): an unmapped code would
+  // show the server's raw English in a localized portal.
+  it('labels runtime_spec.measurements_reset_while_running with its own label, in both locales', () => {
+    const err = new PortalApiError(
+      409,
+      'runtime_spec.measurements_reset_while_running',
+      'a process of this runtime spec is live',
+    );
+    expect(errorLabelByCode['runtime_spec.measurements_reset_while_running']).toBe(
+      'errorRuntimeSpecMeasurementsResetWhileRunning',
+    );
+    for (const locale of ['de', 'en'] as const) {
+      expect(formatPortalError(err, messages[locale])).toBe(
+        `runtime_spec.measurements_reset_while_running: ${messages[locale].errorRuntimeSpecMeasurementsResetWhileRunning}`,
+      );
+    }
+    expect(messages.de.errorRuntimeSpecMeasurementsResetWhileRunning).not.toBe(
+      messages.en.errorRuntimeSpecMeasurementsResetWhileRunning,
+    );
+  });
+
   // #430: the gateway's refusal of a runtime spec's log_files (too many, a
   // bad, reserved or repeated name, an empty, oversized, relative,
   // control-character or secret-carrying path). Same reasoning as above: the

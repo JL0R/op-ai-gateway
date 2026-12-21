@@ -1928,6 +1928,11 @@ const de = {
     'Diese Spec startet vermutlich llama-swap (laut Programmpfad) — siehe Hinweis oben.',
   runtimeSpecVramMeasured: 'Gemessenes VRAM (vom Agenten)',
   runtimeSpecRamMeasured: 'Gemessenes RAM (vom Agenten)',
+  runtimeSpecResetMeasurements: 'Messungen zurücksetzen',
+  runtimeSpecResetMeasurementsConfirm:
+    'Gemessenen RAM, VRAM und die Startzeit dieses Modells löschen? Bis zur nächsten Messung gilt wieder deine Schätzung. Braucht das Modell den Speicher wirklich, wird er beim nächsten Start erneut gemessen.',
+  runtimeSpecResetMeasurementsLive: 'Nur möglich, solange das Modell nicht läuft.',
+  runtimeSpecResetMeasurementsDone: 'Messungen zurückgesetzt.',
   // Die dritte Zahl in einer GPU-Zeile, und die einzige, die dieses Formular
   // nur ANBIETET: die VRAM-Messung des Benchmarks. „Übernehmen“ füllt damit
   // Ihr Schätzfeld, schreibt aber nichts – gespeichert wird erst mit
@@ -2761,6 +2766,8 @@ const de = {
     'Die Startvorgabe deklariert eine GPU, die dieser Server nicht meldet. Eine Karte, die der Lauf nicht sehen kann, hält niemals still: er könnte kein Ergebnis liefern. Die Meldung nennt den Index; korrigieren Sie die GPU-Zeilen der Startvorgabe.',
   errorRuntimeSpecServerBenchmarking:
     'Auf diesem Server läuft gerade ein Benchmark. Eine Änderung an einer Startvorgabe – insbesondere eine Admin-Übersteuerung – oder ein Starten oder Stoppen eines Modells würde dessen Messung verfälschen. Warten Sie, bis der Lauf fertig ist, oder brechen Sie ihn ab.',
+  errorRuntimeSpecMeasurementsResetWhileRunning:
+    'Ein Prozess dieses Modells läuft noch. Die Messungen lassen sich nur zurücksetzen, solange das Modell nicht läuft – seine nächste Messung würde sie sonst sofort zurückschreiben. Erst das Modell stoppen.',
   errorRuntimeSpecConfigFilesInvalid:
     'Ungültige Konfigurationsdateien: Jeder Name muss ein einzelner, eindeutiger Dateiname sein (keine Pfadtrenner, „.“ oder „..“, Doppelpunkt, Steuerzeichen), höchstens 16 Dateien zu je 64 KiB, und der Inhalt darf weder ${API_TOKEN} noch ${AGENT_ENV:…} enthalten.',
   errorRuntimeSpecLogFilesInvalid:
@@ -8101,6 +8108,11 @@ const en: PortalMessages = {
     'This spec looks like it launches llama-swap (based on the binary path) — see the note above.',
   runtimeSpecVramMeasured: 'Measured VRAM (agent-reported)',
   runtimeSpecRamMeasured: 'Measured RAM (agent-reported)',
+  runtimeSpecResetMeasurements: 'Reset measurements',
+  runtimeSpecResetMeasurementsConfirm:
+    "Clear this model's measured RAM, VRAM and startup time? Your estimate applies again until the next measurement. If the model really needs the memory, it is measured again at the next start.",
+  runtimeSpecResetMeasurementsLive: 'Only possible while the model is not running.',
+  runtimeSpecResetMeasurementsDone: 'Measurements reset.',
   runtimeSpecVramBenchmark: 'Benchmark measurement (MB)',
   runtimeSpecVramApply: 'Apply',
   runtimeSpecVramApplyHint:
@@ -8861,6 +8873,8 @@ const en: PortalMessages = {
     "The launch spec declares a GPU this server does not report. A card the run cannot see never holds still, so the run could reach no result. The message names the index; correct the spec's GPU rows.",
   errorRuntimeSpecServerBenchmarking:
     'A benchmark run is in flight on this server. Changing a launch spec now — an admin override above all — or starting or stopping a model would contaminate its measurement. Wait for the run to finish, or cancel it.',
+  errorRuntimeSpecMeasurementsResetWhileRunning:
+    'A process of this model is still running. Its measurements can only be reset while the model is not running — its next measurement would write them straight back. Stop the model first.',
   errorRuntimeSpecConfigFilesInvalid:
     'Invalid config files: every name must be a single, unique file name (no path separators, "." or "..", colon, control characters), at most 16 files of 64 KiB each, and the content must not contain ${API_TOKEN} or ${AGENT_ENV:…}.',
   errorRuntimeSpecLogFilesInvalid:

@@ -92,6 +92,25 @@ export function specStopState(
   return listed ? 'stopped' : 'absent';
 }
 
+// The agent's runtime states that have a process (no `stopping` state exists).
+const PROCESS_STATES: ReadonlySet<string> = new Set(['starting', 'running', 'draining']);
+
+/**
+ * Whether a process of the spec is live: ANY listed row of it (every instance
+ * of a replicable spec has its own) is in one of the agent's process states --
+ * starting, running, draining -- or still carries a process id. The same rule
+ * the gateway refuses a measurements reset by
+ * (runtime_spec.measurements_reset_while_running): while a process lives, its
+ * next telemetry sample would write the figures straight back.
+ */
+export function specProcessLive(rows: readonly RuntimeStatus[], specId: string): boolean {
+  for (const row of rows) {
+    if (row.spec_id !== specId) continue;
+    if ((row.pid ?? 0) > 0 || PROCESS_STATES.has(row.state)) return true;
+  }
+  return false;
+}
+
 /**
  * Whether the restart sequence may start on a spec, and if not, why: `open`;
  * `state` when the row that speaks for the spec (primaryStatusRows) is not in

@@ -938,6 +938,18 @@ export function runtimeApi(fetcher: Fetcher) {
         `/api/portal/mappings/${encodeURIComponent(mappingId)}/runtime-spec`,
         { method: 'DELETE' },
       ),
+    // Clears the spec's agent-measured figures (ram_measured_mb,
+    // startup_measured_ms, every GPU row's vram_measured_mb) and answers the
+    // spec as it reads afterwards; the operator's estimates stay. The way out
+    // of a stale measurement that overrides a lower estimate in admission.
+    // Refused with 409 runtime_spec.measurements_reset_while_running while a
+    // process of the spec is live (its next sample would write them back).
+    resetRuntimeSpecMeasurements: (mappingId: string) =>
+      request<RuntimeSpec>(
+        fetcher,
+        `/api/portal/mappings/${encodeURIComponent(mappingId)}/runtime-spec/reset-measurements`,
+        { method: 'POST' },
+      ),
     // The live-status Play: starts one more instance of the mapping's managed
     // model, transiently -- nothing is written, so the model afterwards follows
     // the normal idle, eviction and burst rules. The gateway picks the

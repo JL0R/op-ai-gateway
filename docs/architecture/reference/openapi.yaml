@@ -4561,6 +4561,52 @@ paths:
         # mapping carries no spec row, and mapping.not_found from the
         # authorization no-leak collapse.
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/mappings/{id}/runtime-spec/reset-measurements:
+    description: >
+      Clears the agent-measured figures of the mapping's runtime spec in one
+      atomic write: ram_measured_mb, startup_measured_ms and vram_measured_mb
+      on every GPU row. The operator's estimates and settings are kept, and the
+      server's runtime document is pushed. The demand pushed to the agent is
+      max(measured, estimate) and the measured fields are read-only on the PUT,
+      so this is the way out of a stale measurement that keeps overriding a
+      lower estimate (for example in host-RAM admission); the next start
+      measures afresh. Authorized like the runtime-spec PUT. The body is
+      ignored. RPC cluster members' stored usage is not touched (that is
+      reset-usage).
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Reset a runtime spec's agent measurements
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        # The runtime spec document the GET answers, measured fields 0.
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404':
+          description: >
+            The Error envelope with `mapping.not_found` (the authorization
+            no-leak collapse) or `runtime_spec.not_found` (the mapping has no
+            spec).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '405': { description: 'Any method other than POST (Allow: POST).' }
+        '409':
+          description: >
+            The Error envelope with `runtime_spec.server_benchmarking` (a
+            benchmark run holds the server) or
+            `runtime_spec.measurements_reset_while_running` (a status row of
+            the spec on its server -- any instance of a replicable spec -- is
+            starting, running or draining, or carries a process id; the live
+            process's next telemetry sample would write the values back).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: The Error envelope with `runtime_spec.request_failed` (a store read or write failed).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /api/portal/mappings/{id}/runtime/start:
     description: >
       Transient manual start (the live-status Play): starts one instance of the

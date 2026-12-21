@@ -1172,14 +1172,16 @@ plausible-looking validation rule would break the normal case:
 - **VRAM ownership is split and must stay split.**
   `agent_runtime_spec_gpus.vram_estimate_mb` is operator-owned (written by the
   portal) and `vram_measured_mb` is agent-owned (written only by the telemetry
-  write-back). The portal's write reads the existing GPU rows first and copies
+  write-back, and cleared to 0 by the portal's measurements reset,
+  `ResetRuntimeSpecMeasurements`). The portal's write reads the existing GPU rows first and copies
   each GPU's measured value forward (by (vendor, index), an empty vendor and the
   server's legacy vendor at one index being one card), ignoring whatever the
   request carries there; a new GPU starts at measured 0. The write-back keys a
   measurement the same way and skips a key the spec has no row for. **RAM follows the same split at spec
   level**: `agent_runtime_specs.ram_estimate_mb` is operator-owned (written by the
   portal) and `ram_measured_mb` is agent-owned (written only by the telemetry
-  write-back, `UpdateRuntimeSpecRAMMeasured`); the portal's write ignores any
+  write-back, `UpdateRuntimeSpecRAMMeasured`, and cleared to 0 by the portal's
+  measurements reset); the portal's write ignores any
   measurement, `UpsertRuntimeSpec`'s update list never touches `ram_measured_mb`,
   and the portal's own response keeps the stored value rather than echoing the
   request's `0`. Neither side is ever rewritten by the derived value the agent is
@@ -1191,8 +1193,12 @@ plausible-looking validation rule would break the normal case:
   settings follow the same split** (migration 100): `replicable`,
   `min_instances`, `max_instances` and `instance_parallelism` are operator-owned,
   `startup_measured_ms` is agent-owned (written only by the telemetry write-back,
-  `UpdateRuntimeSpecStartupMeasured`, the largest instance's startup in a sample
-  and only when it moved by more than 10 %). The idle timeout a replicable spec is
+  `UpdateRuntimeSpecStartupMeasured`, the largest startup over the sample's
+  `running` instance rows and only when it moved by more than 10 %,
+  and cleared to 0 by the portal's measurements reset). The reset
+  (`ResetRuntimeSpecMeasurements`, [Agent-Managed Model Runtime §5.1.1](../cross-cutting/agent-runtime-manager.md#511-resetting-a-specs-measurements))
+  is the one portal path that writes the three agent-owned columns, and it only
+  ever writes `0`. The idle timeout a replicable spec is
   pushed is derived from it and from the mapping's `load_time_ms` and is stored
   nowhere; a benchmark that holds a replicable spec as one process writes
   `replicable = false` for the run and the override lease's `restore_replicable`

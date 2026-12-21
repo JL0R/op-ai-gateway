@@ -65,6 +65,12 @@ var (
 	// ErrRuntimeSpecServerBenchmarking rejects a launch-spec write while a
 	// benchmark run holds that server's reservation. See serverIsBenchmarking.
 	ErrRuntimeSpecServerBenchmarking = errors.New("runtime_spec.server_benchmarking")
+	// ErrRuntimeSpecProcessLive refuses ResetRuntimeSpecMeasurements while a
+	// process of the spec is live on its server (see
+	// SetRuntimeSpecProcessLiveHook): the next telemetry sample would write
+	// the measurements straight back, so the reset would look like it worked
+	// and change nothing.
+	ErrRuntimeSpecProcessLive = errors.New("runtime_spec.measurements_reset_while_running")
 	// ErrRuntimeSpecAdminStateConflict rejects a benchmark admin-state write
 	// (SetBenchmarkRuntimeSpecAdminState, SetBenchmarkRuntimeSpecsAdminState)
 	// whose freshly-read admin_state is not the value the caller said it was
@@ -902,6 +908,13 @@ func (s *Service) GetRuntimeSpec(ctx context.Context, principal auth.Token, mapp
 	if err != nil {
 		return RuntimeSpecDTO{}, err
 	}
+	return s.runtimeSpecView(ctx, principal, mapping, app, server)
+}
+
+// runtimeSpecView is GetRuntimeSpec's body after authorization: the document
+// the portal shows for mapping, already authorized for principal. Shared with
+// ResetRuntimeSpecMeasurements, which answers the same document.
+func (s *Service) runtimeSpecView(ctx context.Context, principal auth.Token, mapping routing.ModelMapping, app routing.Application, server routing.AIServer) (RuntimeSpecDTO, error) {
 	spec, ok, err := s.routes.RuntimeSpecByMapping(ctx, mapping.ID)
 	if err != nil {
 		return RuntimeSpecDTO{}, err
@@ -2103,6 +2116,65 @@ func (s *Service) DeleteRuntimeSpec(ctx context.Context, principal auth.Token, m
 		s.reconcileRPCPolicies(ctx)
 	}
 	return nil
+}
+
+// ResetRuntimeSpecMeasurements clears the agent-measured figures of
+// mappingID's runtime spec -- ram_measured_mb, startup_measured_ms and every
+// GPU row's vram_measured_mb -- and answers the document GetRuntimeSpec would.
+// The operator's estimates and settings stay as they are. The way out of a
+// stale measurement: the pushed demand is max(measured, estimate), so a
+// measurement taken under other args keeps overriding a lower estimate (and
+// can keep host-RAM admission refusing the model), and the measured fields are
+// read-only on the PUT.
+//
+// Same authorization as PutRuntimeSpec (authorizeMapping), and like it refused
+// while a benchmark run holds the server (ErrRuntimeSpecServerBenchmarking:
+// the run is measuring). ErrRuntimeSpecNotFound when the mapping has no spec.
+// ErrRuntimeSpecProcessLive while a process of the spec is live: its next
+// telemetry sample would write the values back within a second. The agent
+// clears its RAM and VRAM measurements at a process's exit; it keeps its last
+// startup figure, but the ingest records a startup only from a running row
+// (gateway.Server.writeBackRuntimeStartup), so with no live process nothing
+// resurrects them and a reset sticks until a start of the spec succeeds. A
+// sample of the last running beat still in flight at the exit can write a
+// figure back after a reset (accepted: reset again). A successful reset pushes
+// the server's runtime config at once, so the agent admits against the
+// estimate from now on.
+func (s *Service) ResetRuntimeSpecMeasurements(ctx context.Context, principal auth.Token, mappingID string) (RuntimeSpecDTO, error) {
+	mapping, app, server, err := s.authorizeMapping(ctx, principal, mappingID)
+	if err != nil {
+		return RuntimeSpecDTO{}, err
+	}
+	// After authorization, as in PutRuntimeSpec: a caller with no claim to
+	// the mapping learns nothing about the server behind it.
+	if s.serverIsBenchmarking(server.ID) {
+		return RuntimeSpecDTO{}, ErrRuntimeSpecServerBenchmarking
+	}
+	spec, ok, err := s.routes.RuntimeSpecByMapping(ctx, mapping.ID)
+	if err != nil {
+		return RuntimeSpecDTO{}, err
+	}
+	if !ok {
+		return RuntimeSpecDTO{}, ErrRuntimeSpecNotFound
+	}
+	if s.runtimeSpecProcessLive(server.ID, spec.ID) {
+		return RuntimeSpecDTO{}, ErrRuntimeSpecProcessLive
+	}
+	if err := s.routes.ResetRuntimeSpecMeasurements(ctx, spec.ID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// The spec was deleted between the read and the reset.
+			return RuntimeSpecDTO{}, ErrRuntimeSpecNotFound
+		}
+		return RuntimeSpecDTO{}, err
+	}
+	s.notifyRuntimeChanged(server.ID)
+	return s.runtimeSpecView(ctx, principal, mapping, app, server)
+}
+
+// runtimeSpecProcessLive reports whether a process of specID is live on
+// serverID. nil hook = no (see SetRuntimeSpecProcessLiveHook).
+func (s *Service) runtimeSpecProcessLive(serverID, specID string) bool {
+	return s.processLive != nil && s.processLive(serverID, specID)
 }
 
 // runtimeSpecVisibleDevicesVars is the set of environment variables the

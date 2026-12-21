@@ -256,6 +256,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       clusterCandidates: vi.fn(async () => ({ data: [] })),
       applicationClusterCandidates: vi.fn(async () => ({ data: [] })),
       resetClusterMemberUsage: vi.fn(async () => ({}) as never),
+      resetRuntimeSpecMeasurements: vi.fn(async () => ({}) as never),
       runtimeCoresidency: vi.fn(async () => ({ mode: 'opt_out' as const, pairs: [] })),
       putRuntimeCoresidency: vi.fn(async () => ({ mode: 'opt_out' as const, pairs: [] })),
       runtimeWarnings: vi.fn(async () => ({ warnings: [] })),

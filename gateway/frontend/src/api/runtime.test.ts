@@ -373,6 +373,44 @@ describe('runtimeApi manual start and stop', () => {
   });
 });
 
+// The spec's agent-measurements reset: a bodyless POST that answers the spec
+// as it reads afterwards, refused with 409 while a process of the spec is live.
+describe('runtimeApi resetRuntimeSpecMeasurements', () => {
+  it('POSTs to the reset path with the mapping id URL-encoded and answers the spec', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ id: 'spec_1', configured: true, ram_measured_mb: 0 }));
+    const got = await createPortalApi(fetcher).resetRuntimeSpecMeasurements('map/1');
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe('/api/portal/mappings/map%2F1/runtime-spec/reset-measurements');
+    expect(init.method).toBe('POST');
+    expect(init.headers['X-OP-CSRF']).toBe('1');
+    expect(got).toMatchObject({ id: 'spec_1', ram_measured_mb: 0 });
+  });
+
+  it('carries the 409 of a spec with a live process, shown with its localized label', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      jsonResponse(
+        {
+          error: {
+            code: 'runtime_spec.measurements_reset_while_running',
+            message: 'stop the model first',
+          },
+        },
+        409,
+      ),
+    );
+    const err = await createPortalApi(fetcher)
+      .resetRuntimeSpecMeasurements('map_1')
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PortalApiError);
+    expect((err as PortalApiError).status).toBe(409);
+    expect(formatPortalError(err, messages.en)).toBe(
+      `runtime_spec.measurements_reset_while_running: ${messages.en.errorRuntimeSpecMeasurementsResetWhileRunning}`,
+    );
+  });
+});
+
 // The RPC cluster additions: the cluster-candidates read and the request
 // shape of a cluster head save.
 describe('runtimeApi RPC cluster', () => {

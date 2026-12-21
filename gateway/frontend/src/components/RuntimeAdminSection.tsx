@@ -159,6 +159,7 @@ import {
   runningInstancesBySpec,
   showsAllInstanceLogs,
   restartGate,
+  specProcessLive,
   specStopState,
   validateInstances,
   type InstanceForm,
@@ -265,6 +266,23 @@ type GpuRow = {
   vramEstimateMb: number;
   vramMeasuredMb: number;
 };
+
+// The form's card for a spec GPU row: the vendor as the form holds it ('' for
+// a row that names none). The one place the spec-to-form card rule lives, so
+// the hydration and every later match of a spec row against a form row agree.
+function gpuRowCard(g: RuntimeSpecGPU): { vendor: GpuVendor; index: number } {
+  return { vendor: g.vendor ?? '', index: g.index };
+}
+
+// The spec's measured VRAM for the form row's card, 0 (UNKNOWN) when the spec
+// has no such card.
+function specMeasuredVramFor(spec: RuntimeSpec, row: GpuRow): number {
+  for (const g of spec.gpus) {
+    const card = gpuRowCard(g);
+    if (card.vendor === row.vendor && card.index === row.index) return g.vram_measured_mb;
+  }
+  return 0;
+}
 
 // One row of the spec form's config-file editor (#257). `rowKey` is the same
 // render-only identity as GpuRow's (mid-list removal must not shift one row's
@@ -1567,6 +1585,7 @@ export function RuntimeAdminSection({
     | 'clusterCandidates'
     | 'applicationClusterCandidates'
     | 'resetClusterMemberUsage'
+    | 'resetRuntimeSpecMeasurements'
     // The live-status Start and Stop: transient, nothing is written.
     | 'startRuntime'
     | 'stopRuntime'
@@ -1876,10 +1895,12 @@ export function RuntimeAdminSection({
     specCommittedSeqRef.current.set(mappingId, ticket);
     return true;
   }
-  function commitSpecCache(mappingId: string, ticket: number, spec: RuntimeSpec) {
-    if (!acceptSpecWrite(mappingId, ticket)) return;
+  /** Returns whether the write was accepted (no later one committed first). */
+  function commitSpecCache(mappingId: string, ticket: number, spec: RuntimeSpec): boolean {
+    if (!acceptSpecWrite(mappingId, ticket)) return false;
     cachedSpecsRef.current.set(mappingId, spec);
     setSpecsById((cur) => ({ ...cur, [mappingId]: spec }));
+    return true;
   }
   /** The mapping-delete half: the entry is gone, and that fact is ordered too. */
   function forgetSpecCache(mappingId: string, ticket: number) {
@@ -3053,6 +3074,9 @@ export function RuntimeAdminSection({
   // read-only under the estimate field the way each GPU row shows its own
   // measured VRAM — so the operator sees what the override is being set against.
   const [ramMeasuredMb, setRamMeasuredMb] = useState(0);
+  // The "Reset measurements" confirm, and the reset's request in flight.
+  const [confirmingMeasurementsReset, setConfirmingMeasurementsReset] = useState(false);
+  const [resettingMeasurements, setResettingMeasurements] = useState(false);
   const [setVisibleDevices, setSetVisibleDevices] = useState(false);
   const [visibleDevicesMode, setVisibleDevicesMode] = useState<'env' | 'args'>('env');
   const [executionMode, setExecutionMode] = useState<'native' | 'wsl'>('native');
@@ -3282,6 +3306,7 @@ export function RuntimeAdminSection({
     setAdminState(spec.admin_state);
     setRamEstimateMb(spec.ram_estimate_mb);
     setRamMeasuredMb(spec.ram_measured_mb);
+    setConfirmingMeasurementsReset(false);
     setSetVisibleDevices(spec.set_visible_devices);
     setVisibleDevicesMode(spec.visible_devices_mode);
     setExecutionMode(spec.execution_mode === 'wsl' ? 'wsl' : 'native');
@@ -3298,8 +3323,7 @@ export function RuntimeAdminSection({
     setGpuRows(
       spec.gpus.map((g) => ({
         rowKey: makeRowKey(),
-        vendor: g.vendor ?? '',
-        index: g.index,
+        ...gpuRowCard(g),
         vramEstimateMb: g.vram_estimate_mb,
         vramMeasuredMb: g.vram_measured_mb,
       })),
@@ -3951,6 +3975,42 @@ export function RuntimeAdminSection({
     const spec = await api.resetClusterMemberUsage(mappingId, serverId, position);
     commitSpecCache(mappingId, ticket, spec);
     return spec;
+  }
+
+  // Clears the stored spec's agent measurements (RAM, every card's VRAM, the
+  // startup). A write like any other, so it takes a ticket (beginSpecWrite);
+  // the answer is the spec as it reads afterwards. Only the measured figures
+  // are taken into the open form -- they are read-only there -- so an edit the
+  // operator has not saved yet survives the reset. A form opened for another
+  // mapping meanwhile (editOpenSeqRef) is left alone. The gateway refuses the
+  // reset while a process of the spec is live; its message is shown as is.
+  //
+  // The figures are taken from the COMMITTED cache entry, not from the answer:
+  // when a later write for the mapping committed first, commitSpecCache
+  // refuses this answer, and the read-only lines must still agree with
+  // specsById (what the startup line and the button read).
+  async function resetMeasurements(mappingId: string) {
+    const seq = editOpenSeqRef.current;
+    const ticket = beginSpecWrite(mappingId);
+    setResettingMeasurements(true);
+    try {
+      const answer = await api.resetRuntimeSpecMeasurements(mappingId);
+      const spec = commitSpecCache(mappingId, ticket, answer)
+        ? answer
+        : (cachedSpecsRef.current.get(mappingId) ?? answer);
+      if (!mountedRef.current) return;
+      if (seq === editOpenSeqRef.current) {
+        setRamMeasuredMb(spec.ram_measured_mb);
+        setGpuRows((rows) =>
+          rows.map((row) => ({ ...row, vramMeasuredMb: specMeasuredVramFor(spec, row) })),
+        );
+      }
+      showSuccess(t.runtimeSpecResetMeasurementsDone);
+    } catch (err) {
+      if (mountedRef.current) showError(formatPortalError(err, t));
+    } finally {
+      if (mountedRef.current) setResettingMeasurements(false);
+    }
   }
 
   // Refreshes what a committed spec write (create, edit, spec delete) can
@@ -5421,6 +5481,16 @@ export function RuntimeAdminSection({
     // snapshot-from-the-parent convention openCreate already uses for
     // api_flavors/responses_mode/messages_mode above).
     const currentSpec = editingSpecMappingId ? specsById[editingSpecMappingId] : undefined;
+    // The measurements reset: offered for a stored spec with any agent figure,
+    // and disabled while any instance of it has a live process (the rule the
+    // gateway refuses the reset by).
+    const measurementsResettable =
+      editing &&
+      currentSpec?.configured === true &&
+      (currentSpec.ram_measured_mb > 0 ||
+        currentSpec.startup_measured_ms > 0 ||
+        currentSpec.gpus.some((g) => g.vram_measured_mb > 0));
+    const specLive = currentSpec?.id ? specProcessLive(statusRows, currentSpec.id) : false;
     const currentApiTokenSet = currentSpec?.api_token_set ?? false;
     const appApiTokenSet = currentSpec?.app_api_token_set ?? application.api_token_set;
     // The inherited-header display below uses the same read-only-echo-with-
@@ -6495,9 +6565,45 @@ export function RuntimeAdminSection({
             <Typography variant="caption" color="text.secondary" sx={{ mt: -1 }}>
               {t.runtimeSpecRamEstimateHint}
             </Typography>
+            {/* 0 is UNKNOWN (nothing measured yet), never "needs no RAM", so it
+                reads as the dash, like a never-measured card below. */}
             <Typography variant="body2" color="text.secondary">
-              {t.runtimeSpecRamMeasured}: {ramMeasuredMb} MB
+              {t.runtimeSpecRamMeasured}: {ramMeasuredMb > 0 ? `${ramMeasuredMb} MB` : '—'}
             </Typography>
+            {/* The way out of a stale measurement, which keeps overriding a
+                lower estimate (admission charges the larger). Offered for a
+                stored spec with something measured; refused while a process
+                of it lives, whose next sample would write the figures back. */}
+            {editingSpecMappingId && measurementsResettable && (
+              <Box>
+                <Button
+                  type="button"
+                  variant="outlined"
+                  size="small"
+                  disabled={specLive || resettingMeasurements}
+                  onClick={() => setConfirmingMeasurementsReset(true)}
+                >
+                  {t.runtimeSpecResetMeasurements}
+                </Button>
+                {specLive && (
+                  <Typography variant="caption" color="text.secondary" component="p">
+                    {t.runtimeSpecResetMeasurementsLive}
+                  </Typography>
+                )}
+                <ConfirmDialog
+                  open={confirmingMeasurementsReset}
+                  title={t.runtimeSpecResetMeasurements}
+                  body={t.runtimeSpecResetMeasurementsConfirm}
+                  confirmLabel={t.runtimeSpecResetMeasurements}
+                  cancelLabel={t.cancel}
+                  onConfirm={() => {
+                    setConfirmingMeasurementsReset(false);
+                    void resetMeasurements(editingSpecMappingId);
+                  }}
+                  onCancel={() => setConfirmingMeasurementsReset(false)}
+                />
+              </Box>
+            )}
 
             <Box sx={{ display: 'grid', gap: 1 }}>
               <Typography variant="subtitle2" component="h3">
@@ -6620,7 +6726,8 @@ export function RuntimeAdminSection({
                     sx={{ maxWidth: 160 }}
                   />
                   <Typography variant="body2" color="text.secondary" sx={{ minWidth: 200 }}>
-                    {t.runtimeSpecVramMeasured}: {row.vramMeasuredMb} MB
+                    {t.runtimeSpecVramMeasured}:{' '}
+                    {row.vramMeasuredMb > 0 ? `${row.vramMeasuredMb} MB` : '—'}
                     {executionMode === 'wsl' &&
                       row.vramMeasuredMb > 0 &&
                       ` (${t.runtimeStatusVRAMFromVM})`}

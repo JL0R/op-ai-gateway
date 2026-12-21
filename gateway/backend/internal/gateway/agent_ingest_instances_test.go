@@ -434,6 +434,75 @@ func TestIngestStartupWriteOfAReplicableSpecPushesTheRuntimeConfig(t *testing.T)
 	spy.expectNoPush(t, "jitter, which writes nothing", "mock-host-qwen")
 }
 
+// TestIngestStartupReadOnlyFromRunningRows pins that a portal reset of a
+// stopped spec's measurements (ResetRuntimeSpecMeasurements) sticks, at the
+// next start too. The agent records an instance's startup at the first passing
+// health probe of a successful start -- the moment the row turns running --
+// and keeps it across the exit and across the next start's starting phase, so
+// every row that is not running carries the PREVIOUS start's figure: a stopped
+// or backoff row, a starting row (pid already set), a start_failed row still
+// holding a pid, and a draining row of a start drained before it turned
+// running. A write-back that read any of them would write the cleared
+// startup_measured_ms straight back (nothing stored always counts as moved)
+// and, for a replicable spec, push the agent a new document. So the startup is
+// folded only from running rows (rowReportsCurrentStartup): every other row
+// writes and pushes nothing, and the running row writes its new figure.
+func TestIngestStartupReadOnlyFromRunningRows(t *testing.T) {
+	srv := NewTestServer()
+	seedRuntimeIngestSpec(t, srv, "rspec_reset")
+	ctx := context.Background()
+	spec, _, err := srv.Routes.RuntimeSpecByID(ctx, "rspec_reset")
+	if err != nil {
+		t.Fatalf("RuntimeSpecByID: %v", err)
+	}
+	spec.Replicable = true
+	if err := srv.Routes.UpsertRuntimeSpec(ctx, spec); err != nil {
+		t.Fatalf("make the spec replicable: %v", err)
+	}
+	if err := srv.Routes.UpdateRuntimeSpecStartupMeasured(ctx, "rspec_reset", 30000); err != nil {
+		t.Fatalf("seed startup: %v", err)
+	}
+	if err := srv.Routes.ResetRuntimeSpecMeasurements(ctx, "rspec_reset"); err != nil {
+		t.Fatalf("reset measurements: %v", err)
+	}
+	st := wrapInstanceIngestStore(srv)
+	spy := spyRuntimeConfigPushes(srv)
+	const features = `"runtime_manager","runtime_instances"`
+	ingestInstanceRows(t, srv, features)
+	spy.expectPush(t, "runtime_instances declared", "mock-host-qwen")
+
+	ingestInstanceRows(t, srv, features,
+		instanceRow("rspec_reset", 0, "stopped", `,"startup_ms":30000`),
+		instanceRow("rspec_reset", 1, "backoff", `,"startup_ms":32000`))
+	if got := st.writes(&st.startupWrites); len(got) != 0 {
+		t.Fatalf("startup writes after a reset and process-less rows = %v, want none", got)
+	}
+	spy.expectNoPush(t, "process-less rows carrying the last startup", "mock-host-qwen")
+	if got, _, _ := srv.Routes.RuntimeSpecByID(ctx, "rspec_reset"); got.StartupMeasuredMS != 0 {
+		t.Fatalf("stored startup = %d, want the reset's 0 to stick", got.StartupMeasuredMS)
+	}
+
+	// The next start: live rows that still carry the previous start's figure.
+	for _, state := range []string{"starting", "start_failed", "draining"} {
+		ingestInstanceRows(t, srv, features,
+			instanceRow("rspec_reset", 0, state, `,"startup_ms":30000,"pid":4242`))
+		if got := st.writes(&st.startupWrites); len(got) != 0 {
+			t.Fatalf("startup writes after a %s row with a pid = %v, want none (the previous start's figure)", state, got)
+		}
+		spy.expectNoPush(t, "a "+state+" row carrying the previous start's figure", "mock-host-qwen")
+	}
+	if got, _, _ := srv.Routes.RuntimeSpecByID(ctx, "rspec_reset"); got.StartupMeasuredMS != 0 {
+		t.Fatalf("stored startup = %d, want the reset's 0 to stick until a start succeeds", got.StartupMeasuredMS)
+	}
+
+	ingestInstanceRows(t, srv, features,
+		instanceRow("rspec_reset", 0, "running", `,"startup_ms":45000,"pid":4242`))
+	if got := st.writes(&st.startupWrites); !slices.Equal(got, []string{"rspec_reset=45000"}) {
+		t.Fatalf("startup writes after a running row = %v, want its 45000 written", got)
+	}
+	spy.expectPush(t, "a startup write from a running row", "mock-host-qwen")
+}
+
 // TestIngestContextFromRepresentativeRow pins the context write-back over
 // instance rows: the mapping's context size comes from the spec's
 // representative row (representativeRowIndex) -- its running instance-0 row

@@ -452,6 +452,13 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetBenchmarkReservationHook != nil {
 		deps.SetBenchmarkReservationHook(srv.Benchmarks.ServerBusy)
 	}
+	// And for the portal's measurement reset, which refuses while a process
+	// of the spec is live: only the Server's runtime-status registry knows,
+	// and it exists only once srv does. See
+	// portal.Service.ResetRuntimeSpecMeasurements.
+	if deps.SetRuntimeSpecProcessLiveHook != nil {
+		deps.SetRuntimeSpecProcessLiveHook(srv.RuntimeSpecProcessLive)
+	}
 	// And once more for the vendor model discovery: refreshing the models of a
 	// subscription whose access token has expired needs a fresh token, and the
 	// only party allowed to refresh it is the gateway Server (under its
@@ -1210,6 +1217,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetMcpChangedHook:               portalService.SetMcpChangedHook,
 		SetMcpProviderBlockedAt:         portalService.SetMcpProviderBlockedAt,
 		SetBenchmarkReservationHook:     portalService.SetBenchmarkReservationHook,
+		SetRuntimeSpecProcessLiveHook:   portalService.SetRuntimeSpecProcessLiveHook,
 		SetVendorTokenRefresher:         portalService.SetVendorTokenRefresher,
 		SetVendorLimitCooldowns:         portalService.SetVendorLimitCooldowns,
 		SetClusterStatusReader:          portalService.SetClusterStatusReader,

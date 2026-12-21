@@ -445,6 +445,11 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   // A launch-spec write refused because a benchmark run is holding that
   // server: one override click mid-run is what contaminates its measurement.
   'runtime_spec.server_benchmarking': 'errorRuntimeSpecServerBenchmarking',
+  // The measurements reset's refusal while any status row of the spec has a
+  // live process (POST .../runtime-spec/reset-measurements, 409;
+  // ErrRuntimeSpecProcessLive in portal/service_runtime.go): the live
+  // process's next telemetry sample would write the figures straight back.
+  'runtime_spec.measurements_reset_while_running': 'errorRuntimeSpecMeasurementsResetWhileRunning',
   // #257: a config_files list the service refused (portalRuntimeSpecErrRows,
   // gateway/portal_runtime_endpoints.go). The 400's own message names the
   // file and the rule, but a mapped code renders THIS label instead of it, so

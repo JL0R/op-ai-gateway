@@ -1160,7 +1160,11 @@ type Service struct {
 	// now" (see SetBenchmarkReservationHook). nil-safe: read only through
 	// serverIsBenchmarking (service_runtime.go), where nil means no.
 	benchmarkReserved func(serverID string) bool
-	clock             func() time.Time
+	// processLive answers "is a process of this spec live on this server
+	// right now" (see SetRuntimeSpecProcessLiveHook). nil-safe: read only
+	// through runtimeSpecProcessLive (service_runtime.go), where nil means no.
+	processLive func(serverID, specID string) bool
+	clock       func() time.Time
 	// monotonicMarks makes retention's installed marks use the monotonic
 	// clock (markNow): set when no clock was injected.
 	monotonicMarks  bool
@@ -1419,6 +1423,21 @@ func (s *Service) SetRuntimeConfigChangedHook(fn func(serverID string)) {
 // direction that leaves existing behaviour untouched.
 func (s *Service) SetBenchmarkReservationHook(fn func(serverID string) bool) {
 	s.benchmarkReserved = fn
+}
+
+// SetRuntimeSpecProcessLiveHook sets (or replaces) the predicate that answers
+// whether a process of a runtime spec is live on a server -- the gateway's
+// runtime-status registry reading. It gates ResetRuntimeSpecMeasurements: a
+// live process's next telemetry sample would write the cleared measurements
+// straight back.
+//
+// A setter for the same reason as SetBenchmarkReservationHook: the registry
+// belongs to the gateway Server, which cmd/gateway builds AFTER the portal
+// Service. nil (a Service nobody wired it into) means no process is live.
+// Call it once at startup, before the Service serves requests; it is not
+// synchronised.
+func (s *Service) SetRuntimeSpecProcessLiveHook(fn func(serverID, specID string) bool) {
+	s.processLive = fn
 }
 
 // SetVendorTokenRefresher sets (or replaces) the function the model discovery

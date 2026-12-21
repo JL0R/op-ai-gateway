@@ -454,6 +454,7 @@ export function ServerList({
     | 'clusterCandidates'
     | 'applicationClusterCandidates'
     | 'resetClusterMemberUsage'
+    | 'resetRuntimeSpecMeasurements'
     | 'runtimeCoresidency'
     | 'putRuntimeCoresidency'
     | 'runtimeWarnings'

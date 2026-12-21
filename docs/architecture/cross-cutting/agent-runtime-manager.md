@@ -4852,11 +4852,55 @@ pool's missing seed are recorded in
 > which may be set above the card. The refusal itself is unchanged and honest —
 > the defect was never the refusal, it was the absent lever. **Rejected, and
 > still rejected:** an operator-facing "reset the measured value to 0" button
-> (it escapes the trap exactly once and re-arms within one measurement beat), and
+> *as a way out of the budget refusal* (it escapes the trap exactly once and
+> re-arms within one measurement beat; the reset that does exist,
+> [§5.1.1](#511-resetting-a-specs-measurements), [ADR-174](../09-architecture-decisions.md#adr-174--a-runtime-specs-agent-measurements-can-be-reset-while-no-process-of-it-is-live),
+> is refused while the process lives and serves stale figures, not that trap), and
 > treating a measured breach as non-terminal (the agent cannot tell a measured
 > demand from a declared one — the wire carries one number by design — so
 > inferring it would mean either running a process the operator's budget says
 > does not fit, or silently discarding the measurement).
+
+### 5.1.1 Resetting a spec's measurements
+
+_Decision: [ADR-174](../09-architecture-decisions.md#adr-174--a-runtime-specs-agent-measurements-can-be-reset-while-no-process-of-it-is-live)._ The measured fields are read-only on the runtime-spec PUT, so a figure taken
+under other args, another quantization or another context length would keep
+overriding a lower estimate (in host-RAM admission, in the derived idle
+timeout) with no operator lever. `POST
+/api/portal/mappings/{id}/runtime-spec/reset-measurements` (the portal's "Reset
+measurements" button in the spec editor) clears, in one atomic write,
+`ram_measured_mb` and `startup_measured_ms` on the spec and `vram_measured_mb`
+on every one of its GPU rows. Estimates and every other setting stay. The
+portal then pushes the server's runtime document right away: the demand falls
+back to `max(0, estimate)`, where 0 means unknown and the agent applies its
+cold-start bootstrap guess (`OP_AGENT_RAM_BOOTSTRAP_GUESS_MB`), and a
+replicable spec's derived idle timeout loses its startup input. The next start
+measures afresh.
+
+It is **refused while the spec is live**: `409
+runtime_spec.measurements_reset_while_running` when any status row of the spec
+on its server (every instance of a replicable spec) is `starting`, `running` or
+`draining`, or carries a process id, because the live process's next telemetry
+sample (about 1 s) would write the values back. The agent clears its RAM and
+VRAM measurements when the process exits; it keeps an instance's last startup
+figure and still reports it on every row until a new start succeeds, but the
+gateway records a startup only from a `running` row, the one row sure to carry
+the current process's figure (`rowReportsCurrentStartup`,
+[§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)) — so a reset
+of a stopped spec sticks until a start of it succeeds and measures afresh. A sample of the last running beat still in flight at the moment of the
+process exit can rewrite a figure after a reset — a window of microseconds,
+since the write-back compares against what is stored; accepted, reset again.
+It is also refused while a benchmark
+holds the server (`409 runtime_spec.server_benchmarking`). The portal button
+is shown only when something is measured, is disabled while the spec is live,
+and asks for confirmation; the editor shows an unmeasured RAM or VRAM figure as
+the shared "not measured" em-dash.
+
+Two limits are deliberate. The gateway's runtime-status registry keeps the last
+snapshot of a server whose agent went offline (it is pruned only for deleted
+servers), so a spec last reported live keeps refusing until that agent reports
+again: conservative, since the process may still be running. And RPC cluster
+members' measured usage is not touched.
 
 ### 5.2 The three gates
 
@@ -6456,7 +6500,9 @@ at 1 ms, 0 meaning unknown), before the transition to `running`, so the status t
 transition wakes a reader for already carries it. It describes the last
 successful start, not the live process, so it survives the exit. It is measured for
 **every** spec, replicable or not, and reported as the status row's `startup_ms`
-(§10).
+(§10) — on a stopped, starting, `start_failed` or draining row too, where it is
+still the previous start's figure, which is why the gateway records a startup only
+from a `running` row (§10, §5.1.1).
 
 **Every deletion of a state rings the transitions doorbell** (`deleteState`, used
 by retirement, `removeState` and a removed state's exit): some deletions move no
@@ -8532,6 +8578,17 @@ VRAM per GPU, the measured RAM and the measured startup are each the **maximum**
 over the spec's rows in a sample — the demand a new instance is admitted with must
 cover the hungriest instance, and a start is only as quick as the slowest — and are
 written back only when changed, so two instances taking turns cause no write churn.
+The startup is folded only from **`running`** rows (`rowReportsCurrentStartup`):
+the agent records it at the first passing health probe of a successful start, in
+the step that turns the row `running`, and keeps it across the exit and the next
+start, so every other row — stopped, backoff, `starting`, a `start_failed` row
+still holding a pid, a `draining` row whose drain began before the start turned
+`running` — can carry the previous start's figure, and reading it would write a
+measurements reset (§5.1.1) straight back on the next sample (nothing stored always
+counts as moved). This is deliberately narrower than the reset's own live check
+(`rowHasLiveProcess`: `starting`, `running` or `draining`, or any process id). A
+`running` row reports its startup on every sample, so a running spec converges
+exactly as before, and a drain after `running` loses nothing.
 `startup_measured_ms` is written only when it moved by more than **10 %** of the
 stored value (or nothing is stored yet), because every start measures a little
 differently and the figure feeds a replicable spec's pushed idle timeout: a write
@@ -11966,7 +12023,7 @@ before, `0` still meaning never. Because the two measurements are written outsid
 the portal (the ingest writes the startup, a benchmark the load time), each of
 those writers pushes the server's document itself when the spec is replicable. The
 spec `GET` echoes both read-only: `startup_measured_ms` (agent-owned, kept across
-every write) and `effective_idle_timeout_seconds` (derived on every read from the
+every operator write, cleared only by the measurements reset, §5.1.1) and `effective_idle_timeout_seconds` (derived on every read from the
 same function as the pushed document, so the two cannot disagree); neither has a
 `PUT` counterpart.
 

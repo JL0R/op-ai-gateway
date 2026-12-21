@@ -3343,7 +3343,8 @@ type RuntimeSpec struct {
 	// process, in MB (agent_runtime_specs.ram_measured_mb, migration 96). 0 =
 	// nothing measured yet (an unmeasured spec, or an agent that predates the
 	// measurement), never "uses no RAM". Agent-owned: written ONLY by
-	// UpdateRuntimeSpecRAMMeasured. UpsertRuntimeSpec stores it on a fresh
+	// UpdateRuntimeSpecRAMMeasured, and cleared to 0 by the portal's reset
+	// (ResetRuntimeSpecMeasurements). UpsertRuntimeSpec stores it on a fresh
 	// insert and PRESERVES it on every later update, because the portal's
 	// runtime-spec write is a full-document upsert built from the request alone
 	// and would otherwise erase the measurement with a zero on each save --
@@ -3372,7 +3373,8 @@ type RuntimeSpec struct {
 	// (agent_runtime_specs.startup_measured_ms, migration 100; a Go int64, so
 	// the column is ADR-005's bigint). 0 = nothing measured yet. Agent-owned,
 	// the RAMMeasuredMB contract: written ONLY by
-	// UpdateRuntimeSpecStartupMeasured, stored by UpsertRuntimeSpec on a fresh
+	// UpdateRuntimeSpecStartupMeasured, cleared to 0 by the portal's reset
+	// (ResetRuntimeSpecMeasurements), stored by UpsertRuntimeSpec on a fresh
 	// insert and PRESERVED on every later update, so an operator's
 	// full-document save -- which arrives with 0 -- never erases it.
 	StartupMeasuredMS int64
@@ -3489,8 +3491,9 @@ const MaxInstanceIndex = 63
 // (agent_runtime_spec_gpus, migration 65), keyed by (SpecID, GPUVendor,
 // GPUIndex) since migration 119: GPUVendor "" is the host's only vendor.
 // VRAMEstimateMB is operator-owned (the portal writes it); VRAMMeasuredMB is
-// agent-owned and written ONLY by UpdateRuntimeSpecGPUMeasured — the two
-// never clobber each other.
+// agent-owned and written ONLY by UpdateRuntimeSpecGPUMeasured (and cleared
+// to 0 by the portal's reset, ResetRuntimeSpecMeasurements) — the two never
+// clobber each other.
 type RuntimeSpecGPU struct {
 	SpecID    string
 	GPUVendor string
@@ -3699,7 +3702,8 @@ type RuntimeStore interface {
 	// created_at. The two agent-owned measurements, RAMMeasuredMB and
 	// StartupMeasuredMS, are likewise stored on a fresh insert and PRESERVED
 	// on every overwrite -- only UpdateRuntimeSpecRAMMeasured and
-	// UpdateRuntimeSpecStartupMeasured move them -- because the portal's
+	// UpdateRuntimeSpecStartupMeasured move them, and the portal's reset
+	// (ResetRuntimeSpecMeasurements) clears them to 0 -- because the portal's
 	// full-document save builds the row from the request alone and would
 	// otherwise reset both to 0 on every save. A missing MappingID is
 	// ErrNotFound (FK violation).
@@ -3750,6 +3754,13 @@ type RuntimeStore interface {
 	// strictly positive measurement (a zero is "unknown" and is dropped before it
 	// reaches the store), and UpsertRuntimeSpec never overwrites what this wrote.
 	UpdateRuntimeSpecStartupMeasured(ctx context.Context, specID string, ms int64) error
+	// ResetRuntimeSpecMeasurements clears every agent-owned measurement of the
+	// spec in one atomic step: RAMMeasuredMB and StartupMeasuredMS on the spec,
+	// VRAMMeasuredMB on each of its GPU rows. The operator-owned estimates and
+	// settings are untouched. Used by the portal's reset action; ErrNotFound
+	// when the spec does not exist, and resetting an already-clear spec is a
+	// no-op success.
+	ResetRuntimeSpecMeasurements(ctx context.Context, specID string) error
 	// SetCoResidencyRules atomically REPLACES the whole set of EXPLICIT
 	// co-residency pair rows for appID (delete-then-insert in one transaction,
 	// mirroring SetRuntimeSpecGPUs/SetGroupMembers). Each rule carries a verdict

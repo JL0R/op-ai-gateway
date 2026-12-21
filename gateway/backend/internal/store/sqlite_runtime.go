@@ -304,6 +304,35 @@ func (s *SQLiteStore) UpdateRuntimeSpecStartupMeasured(ctx context.Context, spec
 	return requireAffected(result)
 }
 
+// ResetRuntimeSpecMeasurements clears the agent-owned measurements of a spec:
+// ram_measured_mb and startup_measured_ms on the spec row and vram_measured_mb
+// on every one of its GPU rows, in one transaction so a reader never sees a
+// half-cleared spec. The operator-owned estimates are never written. The spec
+// row is updated first and checked (ErrNotFound when no spec has that id); the
+// GPU rows are not required to exist, and re-resetting a clear spec succeeds.
+func (s *SQLiteStore) ResetRuntimeSpecMeasurements(ctx context.Context, specID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin reset spec measurements: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, s.dl.rebind(`
+		update agent_runtime_specs set ram_measured_mb = 0, startup_measured_ms = 0
+		where id = ?`), specID)
+	if err != nil {
+		return fmt.Errorf("reset spec measurements: %w", err)
+	}
+	if err := requireAffected(result); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.dl.rebind(`
+		update agent_runtime_spec_gpus set vram_measured_mb = 0
+		where spec_id = ?`), specID); err != nil {
+		return fmt.Errorf("reset spec gpu measurements: %w", err)
+	}
+	return tx.Commit()
+}
+
 // SetCoResidencyRules atomically REPLACES the whole set of explicit
 // co-residency pair rows for appID (delete-then-insert in one transaction,
 // mirroring SetRuntimeSpecGPUs above / SetGroupMembers). Each rule's verdict is
