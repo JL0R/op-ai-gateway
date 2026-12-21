@@ -245,6 +245,36 @@ func TestAMDSourceKFDInterimUntilRenderNodeOpens(t *testing.T) {
 	if got, want := m.Measure([]int{100}), (map[int]map[GPUKey]int{100: {{VendorAMD, 1}: 3461}}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("a node opened: got %v, want the fdinfo figure %v", got, want)
 	}
+	settled := probes
+	m.Measure([]int{100})
+	if probes != settled {
+		t.Fatalf("re-probed after fdinfo was chosen: %d probes, want %d", probes, settled)
+	}
+}
+
+// TestAMDSourceDoesNotLatchANothing: a probe that decides "no fdinfo VRAM"
+// while KFD is not usable yet leaves nothing to keep, so the next call looks
+// again rather than answering nothing for good.
+func TestAMDSourceDoesNotLatchANothing(t *testing.T) {
+	kfdReady, probes := false, 0
+	m := linuxVRAMMeasurer(nil, &amdSource{
+		joined: joined,
+		probe:  func() (bool, bool) { probes++; return false, true },
+		fdinfo: func() func([]int) map[int]map[int]int { return fdinfoStub },
+		kfd: func() func([]int) map[int]map[int]int {
+			if !kfdReady {
+				return nil
+			}
+			return kfdStub
+		},
+	})
+	if got := m.Measure([]int{100}); got != nil {
+		t.Fatal(got)
+	}
+	kfdReady = true
+	if got, want := m.Measure([]int{100}), (map[int]map[GPUKey]int{100: {{VendorAMD, 1}: 3592}}); !reflect.DeepEqual(got, want) || probes != 2 {
+		t.Fatalf("got %v after %d probes, want %v after 2", got, probes, want)
+	}
 }
 
 // TestAMDSourceKeepsKFDWhenTheKernelLacksFdinfoVRAM: a probe that opened a

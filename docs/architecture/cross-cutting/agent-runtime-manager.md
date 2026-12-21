@@ -5231,7 +5231,9 @@ keep the exception from reintroducing the thrash the order closed:
   yet (`SetMeasurerReady`, fed by the measurer's per-vendor measurability): a
   Linux host with `rocm-smi` installs its AMD part before amdgpu may be up, and
   on a host where no AMD source ever answers it would otherwise grant an eviction
-  for a figure that never comes. The question is asked **per spec** (`vramMeasurable`): a `wsl`
+  for a figure that never comes. The check is host-wide, not per vendor or
+  backend: on a mixed host NVIDIA's source opens it for an AMD spec too, and KFD's
+  `rocm` opens it for a Vulkan spec it cannot see. The question is asked **per spec** (`vramMeasurable`): a `wsl`
   spec's figure is the WSL VM's, so it also needs the VM worker finder
   ([§3.8](#38-execution-modes-wsl2)), and a Windows NVIDIA host, which always has
   the PDH measurer, would otherwise grant a `wsl` spec an eviction for a measurement
@@ -5289,11 +5291,13 @@ open (`/dev/dri/renderD*` whose `/sys/class/drm/<node>/device/driver` is `amdgpu
 reads its own `/proc/self/fdinfo/<fd>` and checks for a parseable
 `drm-memory-vram`. Present, it uses the **DRM fdinfo measurer** (`drm_fdinfo.go`,
 `drm_fdinfo_linux.go`) for good. Opened but absent, this kernel's fdinfo lacks the
-key and the **KFD measurer** is the source for good. **No node openable decides
+key and the **KFD measurer** is the source for good (once it is usable; until then
+the probe repeats). **No node openable decides
 nothing**: the nodes may not exist yet, or udev may not yet have applied their
 group and mode while the sysfs reads behind the join already work, so KFD answers
 in the meantime (when usable) and the probe is repeated at the next measurement or
-measurability question (the hardware report asks too) until it can decide. Until a
+measurability question (the hardware report and each admission's bootstrap check ask
+too) until it can decide. Until a
 source answers, the AMD part measures nothing and the estimate stands, and the
 measurer reports nothing measurable, which keeps the bootstrap grant below closed
 (`SetMeasurerReady`). The fdinfo measurer scans `/proc` for every pid

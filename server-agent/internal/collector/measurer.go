@@ -148,7 +148,8 @@ func (s *amdSource) current() (func(pids []int) map[int]map[int]int, func() []st
 	if s.kfdOnce != nil {
 		s.measure, s.backends = s.kfdOnce, amdKFDMeasurable
 	}
-	s.decided = decided
+	// A decision with no usable KFD is not latched: a later call may find it.
+	s.decided = decided && s.kfdOnce != nil
 	return s.measure, s.backends
 }
 
