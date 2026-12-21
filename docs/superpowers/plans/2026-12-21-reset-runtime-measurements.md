@@ -15,7 +15,7 @@
 - No agent change, no agent version bump.
 - Endpoint: `POST /api/portal/mappings/{mappingID}/runtime-spec/reset-measurements`, 200 with the refreshed `RuntimeSpecDTO`.
 - New stable error code: `runtime_spec.measurements_reset_while_running` (HTTP 409). Reused: `runtime_spec.server_benchmarking` (409), `runtime_spec.not_found` (404).
-- "Live process" states: `starting`, `running`, `stopping`.
+- "Live process": a status row in `starting`, `running` or `draining`, or with `pid > 0` (the agent has no `stopping` state; gateway `vramStatesWithProcess`).
 - All three store drivers (memory/sqlite/postgres); verify the store task with `OP_AI_GATEWAY_TEST_POSTGRES_DSN` set (provision Postgres like CI).
 - i18n keys added in German and English together.
 - No `Co-Authored-By`/Claude trailer in commits.
@@ -72,7 +72,7 @@
   - `func (s *Service) ResetRuntimeSpecMeasurements(ctx context.Context, principal auth.Token, mappingID string) (RuntimeSpecDTO, error)` — `authorizeMapping`; `ErrRuntimeSpecServerBenchmarking` if `serverIsBenchmarking`; `ErrRuntimeSpecNotFound` without a spec; `ErrRuntimeSpecProcessLive` if the hook says live; store reset; `s.notifyRuntimeChanged(server.ID)`; return the same DTO `GetRuntimeSpec` would.
   - `var ErrRuntimeSpecProcessLive = errors.New(...)` mapped to 409 `runtime_spec.measurements_reset_while_running`, message: "a process of this runtime spec is live; its next telemetry sample would write the measurements back — stop it first".
   - `func (s *Service) SetRuntimeSpecProcessLiveHook(fn func(serverID, specID string) bool)` — nil = never live.
-  - `func (s *Server) RuntimeSpecProcessLive(serverID, specID string) bool` in package gateway — true when any `s.RuntimeStatus.statusSnapshot(serverID)` row with `SpecID == specID` has `State` in {starting, running, stopping}.
+  - `func (s *Server) RuntimeSpecProcessLive(serverID, specID string) bool` in package gateway — true when any `s.RuntimeStatus.statusSnapshot(serverID)` row with `SpecID == specID` has `State` in {starting, running, draining} or PID > 0.
   - HTTP: POST only (405 with `Allow: POST` otherwise), body ignored, 200 → DTO JSON.
 
 - [ ] **Step 1: Write failing service tests** (memory store fixture like the existing runtime-spec service tests):
@@ -108,7 +108,7 @@ Copy (exact):
 - `runtimeSpecResetMeasurementsLive`: de "Nur möglich, solange das Modell nicht läuft." / en "Only possible while the model is not running."
 - `runtimeSpecResetMeasurementsDone`: de "Messungen zurückgesetzt." / en "Measurements reset."
 
-Behaviour: button shown only for a stored spec with at least one measured figure (`ram_measured_mb > 0`, any `vram_measured_mb > 0`, or `startup_measured_ms > 0`); disabled with the `…Live` hint as title/help text while the spec's live state (the editor's existing live status for the spec) is starting/running/stopping; click → existing confirm pattern in the file → API call → success toast + reload the spec into the form (measured fields then render the "not measured" em-dash); a 409 shows the server message as an error toast.
+Behaviour: button shown only for a stored spec with at least one measured figure (`ram_measured_mb > 0`, any `vram_measured_mb > 0`, or `startup_measured_ms > 0`); disabled with the `…Live` hint as title/help text while the spec's live state (the editor's existing live status for the spec) is starting/running/draining (or pid > 0); click → existing confirm pattern in the file → API call → success toast + reload the spec into the form (measured fields then render the "not measured" em-dash); a 409 shows the server message as an error toast.
 
 - [ ] **Step 1: Write failing tests**: (a) button absent when nothing is measured; (b) disabled while live state is `running`; (c) click + confirm calls POST to the exact URL and afterwards the measured RAM shows the em-dash; (d) cancel in the confirm sends nothing.
 - [ ] **Step 2: Run** `cd gateway/frontend && npx vitest run src/components/RuntimeAdminSection` → new tests FAIL.

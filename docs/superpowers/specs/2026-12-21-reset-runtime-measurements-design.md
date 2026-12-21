@@ -43,7 +43,7 @@ read-only on the wire).
 - Refusals (stable error codes, 409):
   - `runtime_spec.measurements_reset_while_running` when any runtime-status row of
     the spec on its server is in a state with a live process
-    (`starting`, `running`, `stopping`).
+    (`starting`, `running`, `draining`, or any row with a process id > 0; the agent has no `stopping` state).
   - `runtime_spec.server_benchmarking` (existing) while a benchmark run holds the
     server, as for the PUT.
   - `runtime_spec.not_found` (existing, 404) when the mapping has no spec.
@@ -62,7 +62,7 @@ read-only on the wire).
 - In `RuntimeAdminSection` beside the measured figures: a button
   "Messungen zurücksetzen" / "Reset measurements", with a confirm dialog that says
   what is cleared and that a real footprint is measured again at the next start.
-- Disabled (with a hint) while the spec's live state is starting/running/stopping,
+- Disabled (with a hint) while the spec's live state is starting/running/draining,
   and hidden when the spec does not exist yet or nothing is measured.
 - After success the editor reloads the spec (measured fields show "—").
 - German and English strings together in `i18n.ts`.
