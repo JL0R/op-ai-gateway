@@ -55,6 +55,9 @@ import (
 // package under ./internal/... and ./cmd/..., filtered to op-ai-gateway/*,
 // on 2026-08-21.
 var allowedDeps = map[string][]string{
+	// op-acp is the editor bridge: stdio ACP to the gateway's /acp WebSocket. It imports the
+	// ACP wire layer for the line-length sentinel only and parses nothing else.
+	"cmd/op-acp": {"internal/acp"},
 	"cmd/gateway": {
 		"internal/account",
 		"internal/auth",
