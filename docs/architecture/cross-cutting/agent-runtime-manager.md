@@ -4881,9 +4881,18 @@ It is **refused while the spec is live**: `409
 runtime_spec.measurements_reset_while_running` when any status row of the spec
 on its server (every instance of a replicable spec) is `starting`, `running` or
 `draining`, or carries a process id, because the live process's next telemetry
-sample (about 1 s) would write the values back. The agent keeps no measurement
-across a process exit (it clears them when the process exits), so a reset of a
-stopped spec sticks until the next start. It is also refused while a benchmark
+sample (about 1 s) would write the values back. The agent clears its RAM and
+VRAM measurements when the process exits; it keeps an instance's last startup
+figure and still reports it on the stopped row, but the gateway records a
+startup only from a row with a live process — the same predicate the refusal
+reads (`rowHasLiveProcess`, [§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time))
+— so a reset of a stopped spec sticks until the next start. (At that start the
+`starting` row still carries the previous start's figure, so it can land once
+more until the new start measures and replaces it when it differs by more than
+10 %.) A sample of the last running beat still in flight at the moment of the
+process exit can rewrite a figure after a reset — a window of microseconds,
+since the write-back compares against what is stored; accepted, reset again.
+It is also refused while a benchmark
 holds the server (`409 runtime_spec.server_benchmarking`). The portal button
 is shown only when something is measured, is disabled while the spec is live,
 and asks for confirmation; the editor shows an unmeasured RAM or VRAM figure as
@@ -6493,7 +6502,8 @@ at 1 ms, 0 meaning unknown), before the transition to `running`, so the status t
 transition wakes a reader for already carries it. It describes the last
 successful start, not the live process, so it survives the exit. It is measured for
 **every** spec, replicable or not, and reported as the status row's `startup_ms`
-(§10).
+(§10) — on a stopped row too, which is why the gateway records a startup only from
+a row with a live process (§10, §5.1.1).
 
 **Every deletion of a state rings the transitions doorbell** (`deleteState`, used
 by retirement, `removeState` and a removed state's exit): some deletions move no
@@ -8569,6 +8579,13 @@ VRAM per GPU, the measured RAM and the measured startup are each the **maximum**
 over the spec's rows in a sample — the demand a new instance is admitted with must
 cover the hungriest instance, and a start is only as quick as the slowest — and are
 written back only when changed, so two instances taking turns cause no write churn.
+The startup is folded only from the rows with a **live process**
+(`rowHasLiveProcess`: `starting`, `running` or `draining`, or any process id — the
+predicate the measurements reset refuses on, §5.1.1): the agent keeps an
+instance's last startup figure across the exit and still reports it on the stopped
+row, and reading that row would write a reset of a stopped spec straight back on
+the next sample (nothing stored always counts as moved). A live row reports its
+startup on every sample, so a running spec converges exactly as before.
 `startup_measured_ms` is written only when it moved by more than **10 %** of the
 stored value (or nothing is stored yet), because every start measures a little
 differently and the figure feeds a replicable spec's pushed idle timeout: a write
@@ -12003,7 +12020,7 @@ before, `0` still meaning never. Because the two measurements are written outsid
 the portal (the ingest writes the startup, a benchmark the load time), each of
 those writers pushes the server's document itself when the spec is replicable. The
 spec `GET` echoes both read-only: `startup_measured_ms` (agent-owned, kept across
-every write) and `effective_idle_timeout_seconds` (derived on every read from the
+every operator write, cleared only by the measurements reset, §5.1.1) and `effective_idle_timeout_seconds` (derived on every read from the
 same function as the pushed document, so the two cannot disagree); neither has a
 `PUT` counterpart.
 

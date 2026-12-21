@@ -18217,11 +18217,13 @@ spec editor.
 - **What it clears.** `ram_measured_mb` and `startup_measured_ms` of the spec and `vram_measured_mb` of every one of its GPU
   rows, in one atomic write. Estimates and all other settings stay. The server's runtime document is pushed right away, so the
   demand falls back to `max(0, estimate)` (0 is unknown: the agent's cold-start bootstrap guess) and a replicable spec's derived
-  idle timeout loses its startup input.
+  idle timeout loses its startup input until a live process of the spec reports a startup again.
 - **Refused while live.** `409 runtime_spec.measurements_reset_while_running` while any status row of the spec on its server
   (every instance of a replicable spec) is `starting`, `running` or `draining`, or carries a process id: the next telemetry
-  sample, about a second later, would write the values back. The agent keeps no measurement across a process exit, so a reset
-  of a stopped spec holds until the next start. Also refused while a benchmark holds the server
+  sample, about a second later, would write the values back. The agent clears its RAM and VRAM measurements at a process's
+  exit; it keeps its last startup figure and reports it on the stopped row too, but the gateway records a startup only from a
+  row with a live process (the same predicate as this refusal), so a reset of a stopped spec holds until the next start. Also
+  refused while a benchmark holds the server
   (`409 runtime_spec.server_benchmarking`).
 - **Offline agents.** The gateway keeps the last runtime status of a server whose agent went offline, so a spec last reported
   live keeps refusing until that agent reports again. Conservative on purpose: the process may still be running.
@@ -18233,7 +18235,8 @@ spec editor.
 
 **Consequence:** an operator can drop a stale measurement without editing the database, and a stopped spec's next start
 measures afresh. A measurement that is still true comes back, so the reset never lowers a real reservation for longer than
-one start.
+one start. A sample of the last running beat still in flight at the moment of a process exit can rewrite a figure after a
+reset (a window of microseconds; the write-back compares against what is stored): accepted, the operator resets again.
 
 **Rejected:** **Clearing the measurements on every spec edit** (an edit of a field that is not part of the launch, such as the
 idle timeout, would discard a valid figure, and deciding which fields invalidate a measurement is a second copy of the

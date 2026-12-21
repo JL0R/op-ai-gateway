@@ -2237,7 +2237,8 @@ func TestRoutingStoreRuntimeSpecs(t *testing.T) {
 // TestRoutingStoreRuntimeSpecRAM proves memory, sqlite and postgres agree on
 // the per-spec RAM pair (migration 96): RAMEstimateMB is operator-owned and
 // written by UpsertRuntimeSpec, RAMMeasuredMB is agent-owned and written ONLY by
-// UpdateRuntimeSpecRAMMeasured -- the two never clobber each other, which is the
+// UpdateRuntimeSpecRAMMeasured (and cleared to 0 by the portal's reset,
+// ResetRuntimeSpecMeasurements) -- the two never clobber each other, which is the
 // RuntimeSpecGPU contract carried over to a spec-level, host-scoped column.
 //
 // The case that earns its keep is the re-upsert. The portal's runtime-spec write
@@ -2349,7 +2350,8 @@ func TestRoutingStoreRuntimeSpecRAM(t *testing.T) {
 // operator-owned: UpsertRuntimeSpec writes them on the insert AND on every
 // re-save, and all three readers return them. StartupMeasuredMS is agent-owned,
 // the RAMMeasuredMB contract carried over: written only by
-// UpdateRuntimeSpecStartupMeasured, stored by a fresh insert, and preserved by
+// UpdateRuntimeSpecStartupMeasured (and cleared to 0 by the portal's reset,
+// ResetRuntimeSpecMeasurements), stored by a fresh insert, and preserved by
 // every later upsert. The portal's runtime-spec write is a full-document upsert
 // built from the request alone, so it arrives with 0 -- or, echoed from a stale
 // read, an old figure -- and would otherwise erase the agent's measurement on
