@@ -13768,6 +13768,54 @@ describe('RuntimeAdminSection cluster head round trip', () => {
     expect(view.putSpecs).toHaveLength(0);
   });
 
+  // Two writes to the head's spec from the open form: the measurements reset
+  // is answered LAST, after a member usage reset issued later already
+  // committed. The cache keeps the later write, and the form's read-only
+  // measured line must agree with it rather than with the refused answer.
+  it('takes the measured figures from the committed spec when a later write answered first', async () => {
+    let answerReset: (spec: RuntimeSpec) => void = () => {};
+    const resetMeasurements = vi.fn(
+      () =>
+        new Promise<RuntimeSpec>((resolve) => {
+          answerReset = resolve;
+        }),
+    );
+    const memberAnswer = headSpec({ ram_measured_mb: 7000 });
+    const memberReset = vi.fn(async () => memberAnswer);
+    renderSection({
+      mappings: [makeMapping({ id: 'map_1' })],
+      specsByMappingId: { map_1: headSpec({ ram_measured_mb: 6000 }) },
+      resetRuntimeSpecMeasurements: resetMeasurements,
+      resetClusterMemberUsage: memberReset,
+    });
+    await screen.findByText('gw-model');
+    fireEvent.click(await screen.findByRole('button', { name: t.runtimeSpecEditAction }));
+    await screen.findByLabelText(t.runtimeSpecBinary);
+    expect(screen.getByText(`${t.runtimeSpecRamMeasured}: 6000 MB`)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: t.runtimeSpecResetMeasurements }));
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', {
+        name: t.runtimeSpecResetMeasurements,
+      }),
+    );
+    await waitFor(() => expect(resetMeasurements).toHaveBeenCalledWith('map_1'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    // The later write, committed while the reset is still in flight.
+    fireEvent.click(screen.getByRole('button', { name: `${t.clusterMemberResetUsage}: Beta` }));
+    fireEvent.click(screen.getByRole('button', { name: t.clusterMemberResetUsageConfirm }));
+    await waitFor(() => expect(memberReset).toHaveBeenCalledWith('map_1', 'srv_b', 0));
+    // Let the member reset's answer commit before the measurements reset's.
+    await act(async () => {});
+
+    await act(async () => answerReset(headSpec({ ram_measured_mb: 0 })));
+
+    expect(await screen.findByText(t.runtimeSpecResetMeasurementsDone)).toBeInTheDocument();
+    expect(screen.getByText(`${t.runtimeSpecRamMeasured}: 7000 MB`)).toBeInTheDocument();
+    expect(screen.queryByText(`${t.runtimeSpecRamMeasured}: —`)).not.toBeInTheDocument();
+  });
+
   it('resets a member by its stored position', async () => {
     const atOne = { ...visibleMember, position: 1 };
     const spec = headSpec({ cluster_members: [{ ...hiddenMember, position: 0 }, atOne] });

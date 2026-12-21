@@ -267,6 +267,23 @@ type GpuRow = {
   vramMeasuredMb: number;
 };
 
+// The form's card for a spec GPU row: the vendor as the form holds it ('' for
+// a row that names none). The one place the spec-to-form card rule lives, so
+// the hydration and every later match of a spec row against a form row agree.
+function gpuRowCard(g: RuntimeSpecGPU): { vendor: GpuVendor; index: number } {
+  return { vendor: g.vendor ?? '', index: g.index };
+}
+
+// The spec's measured VRAM for the form row's card, 0 (UNKNOWN) when the spec
+// has no such card.
+function specMeasuredVramFor(spec: RuntimeSpec, row: GpuRow): number {
+  for (const g of spec.gpus) {
+    const card = gpuRowCard(g);
+    if (card.vendor === row.vendor && card.index === row.index) return g.vram_measured_mb;
+  }
+  return 0;
+}
+
 // One row of the spec form's config-file editor (#257). `rowKey` is the same
 // render-only identity as GpuRow's (mid-list removal must not shift one row's
 // DOM state onto its neighbour) and never reaches the wire: buildSpecBody
@@ -1878,10 +1895,12 @@ export function RuntimeAdminSection({
     specCommittedSeqRef.current.set(mappingId, ticket);
     return true;
   }
-  function commitSpecCache(mappingId: string, ticket: number, spec: RuntimeSpec) {
-    if (!acceptSpecWrite(mappingId, ticket)) return;
+  /** Returns whether the write was accepted (no later one committed first). */
+  function commitSpecCache(mappingId: string, ticket: number, spec: RuntimeSpec): boolean {
+    if (!acceptSpecWrite(mappingId, ticket)) return false;
     cachedSpecsRef.current.set(mappingId, spec);
     setSpecsById((cur) => ({ ...cur, [mappingId]: spec }));
+    return true;
   }
   /** The mapping-delete half: the entry is gone, and that fact is ordered too. */
   function forgetSpecCache(mappingId: string, ticket: number) {
@@ -3304,8 +3323,7 @@ export function RuntimeAdminSection({
     setGpuRows(
       spec.gpus.map((g) => ({
         rowKey: makeRowKey(),
-        vendor: g.vendor ?? '',
-        index: g.index,
+        ...gpuRowCard(g),
         vramEstimateMb: g.vram_estimate_mb,
         vramMeasuredMb: g.vram_measured_mb,
       })),
@@ -3966,23 +3984,25 @@ export function RuntimeAdminSection({
   // operator has not saved yet survives the reset. A form opened for another
   // mapping meanwhile (editOpenSeqRef) is left alone. The gateway refuses the
   // reset while a process of the spec is live; its message is shown as is.
+  //
+  // The figures are taken from the COMMITTED cache entry, not from the answer:
+  // when a later write for the mapping committed first, commitSpecCache
+  // refuses this answer, and the read-only lines must still agree with
+  // specsById (what the startup line and the button read).
   async function resetMeasurements(mappingId: string) {
     const seq = editOpenSeqRef.current;
     const ticket = beginSpecWrite(mappingId);
     setResettingMeasurements(true);
     try {
-      const spec = await api.resetRuntimeSpecMeasurements(mappingId);
-      commitSpecCache(mappingId, ticket, spec);
+      const answer = await api.resetRuntimeSpecMeasurements(mappingId);
+      const spec = commitSpecCache(mappingId, ticket, answer)
+        ? answer
+        : (cachedSpecsRef.current.get(mappingId) ?? answer);
       if (!mountedRef.current) return;
       if (seq === editOpenSeqRef.current) {
         setRamMeasuredMb(spec.ram_measured_mb);
         setGpuRows((rows) =>
-          rows.map((row) => ({
-            ...row,
-            vramMeasuredMb:
-              spec.gpus.find((g) => (g.vendor ?? '') === row.vendor && g.index === row.index)
-                ?.vram_measured_mb ?? 0,
-          })),
+          rows.map((row) => ({ ...row, vramMeasuredMb: specMeasuredVramFor(spec, row) })),
         );
       }
       showSuccess(t.runtimeSpecResetMeasurementsDone);
