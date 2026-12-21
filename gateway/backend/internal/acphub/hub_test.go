@@ -247,6 +247,11 @@ func TestPromptEchoedToOtherFrontends(t *testing.T) {
 	if acp.UpdateKind(e.Raw) != "user_message_chunk" || chunkText(t, e) != "hi" {
 		t.Fatalf("echo %s", e.Raw)
 	}
+	// The echo is marked as one, with the frontend that sent the prompt, so a frontend
+	// that shows the stored prompt anyway (a portal stream) can drop it.
+	if !e.Echo || e.From != fa.ID() {
+		t.Fatalf("echo not marked: Echo=%v From=%q", e.Echo, e.From)
+	}
 	fb.next(t, kind(EventTurnEnd))
 	for {
 		e := fa.next(t, func(Event) bool { return true })
@@ -677,6 +682,40 @@ func TestIdleAndMaxDurationTimers(t *testing.T) {
 		f.clock.WaitWaiter(t, time.Minute)
 		if snap, err := f.hub.Snapshot(s.ID); err != nil || snap.State != routing.AgentStateReady {
 			t.Fatalf("ended early: %+v %v", snap, err)
+		}
+		f.clock.Advance(time.Minute)
+		f.waitState(s.ID, routing.AgentStateEnded)
+		if row := f.row(s.ID); row.EndReason != routing.AgentEndIdle {
+			t.Fatalf("row %+v", row)
+		}
+	})
+	t.Run("a running turn is not idle", func(t *testing.T) {
+		// A task, or a portal tab that was closed, runs one long tool without any session
+		// update: no frontend, no activity, but the turn runs. It is not ended idle; the
+		// idle clock starts again at the turn's end.
+		f := newFixture(t, edit)
+		entered, release := make(chan struct{}, 1), make(chan struct{})
+		f.relay.script = func(int) agentScript { return agentScript{prompt: blockingPrompt(entered, release)} }
+		f.run()
+		s, _ := f.start()
+		if err := f.hub.Prompt(f.ctx, s.ID, "task", nil); err != nil {
+			t.Fatal(err)
+		}
+		f.waitState(s.ID, routing.AgentStatePrompting)
+		recv(t, entered, "prompt")
+		f.clock.WaitWaiter(t, time.Minute)
+		f.clock.Advance(700 * time.Second)
+		f.clock.WaitWaiter(t, time.Minute)
+		if snap, err := f.hub.Snapshot(s.ID); err != nil || snap.State != routing.AgentStatePrompting {
+			t.Fatalf("a running turn was ended idle: %+v %v", snap, err)
+		}
+		close(release)
+		f.waitState(s.ID, routing.AgentStateReady)
+		f.clock.WaitWaiter(t, time.Minute)
+		f.clock.Advance(599 * time.Second)
+		f.clock.WaitWaiter(t, time.Minute)
+		if snap, err := f.hub.Snapshot(s.ID); err != nil || snap.State != routing.AgentStateReady {
+			t.Fatalf("idle counted from before the turn's end: %+v %v", snap, err)
 		}
 		f.clock.Advance(time.Minute)
 		f.waitState(s.ID, routing.AgentStateEnded)

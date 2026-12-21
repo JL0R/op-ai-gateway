@@ -61,7 +61,13 @@ func newSSEFrontend() *sseFrontend {
 
 func (f *sseFrontend) ID() acphub.FrontendID { return f.id }
 
+// Deliver forwards e to the stream, except a prompt echo: the portal shows the
+// stored prompt, which the live turn's start reloads, so the echo would repeat
+// it with a false "via ACP" origin.
 func (f *sseFrontend) Deliver(e acphub.Event) {
+	if e.Echo {
+		return
+	}
 	select {
 	case f.ch <- e:
 	case <-f.gone:

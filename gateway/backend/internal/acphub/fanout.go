@@ -47,9 +47,14 @@ type Event struct {
 	// Turn and From identify a turn_end: the session's turn number (it only grows) and the
 	// frontend that prompted the turn. A frontend that waits for the end of its own prompt
 	// matches on the number Hub.PromptTurn returned, so a turn_end still queued from an
-	// earlier turn never answers it.
+	// earlier turn never answers it. On a prompt echo From is the frontend that prompted.
 	Turn int
 	From FrontendID
+	// Echo marks the prompt echo: the user_message_chunk updates the hub sends every other
+	// frontend for a prompt. An external ACP client shows it as the user's message; a portal
+	// stream drops it, because every portal tab reloads the stored prompt (origin included)
+	// when the live turn starts.
+	Echo bool
 }
 
 // fanoutBuffer is how far a frontend may fall behind before it is dropped.

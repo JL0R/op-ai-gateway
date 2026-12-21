@@ -797,7 +797,7 @@ func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.Cont
 	for _, b := range blocks {
 		raw, err := json.Marshal(map[string]any{"sessionUpdate": "user_message_chunk", "content": b})
 		if err == nil {
-			s.fanout(Event{Kind: EventAgentUpdate, Raw: raw}, from)
+			s.fanout(Event{Kind: EventAgentUpdate, Raw: raw, From: from, Echo: true}, from)
 		}
 	}
 	s.turn = &ChatMessage{Role: RoleAssistant}
@@ -967,7 +967,9 @@ func (s *session) save() {
 	}
 }
 
-// check ends the session when its max duration, idle timeout or parent token says so.
+// check ends the session when its max duration, idle timeout or parent token says so. A
+// running turn is never idle, even without frontends or updates (one long tool call of a
+// task): max_session_seconds caps a runaway turn, and the idle clock restarts at its end.
 func (s *session) check(ctx context.Context, now time.Time) {
 	if s.ending {
 		return
@@ -977,7 +979,7 @@ func (s *session) check(ctx context.Context, now time.Time) {
 	switch {
 	case now.Sub(s.row.CreatedAt) >= maxDur:
 		s.end(routing.AgentEndMaxDuration, "")
-	case len(s.sinks) == 0 && now.Sub(s.lastActivity) >= idle:
+	case s.turn == nil && len(s.sinks) == 0 && now.Sub(s.lastActivity) >= idle:
 		s.end(routing.AgentEndIdle, "")
 	default:
 		if locked, err := s.parentLocked(ctx); err == nil && locked {
