@@ -388,7 +388,7 @@ describe('runtimeApi resetRuntimeSpecMeasurements', () => {
     expect(got).toMatchObject({ id: 'spec_1', ram_measured_mb: 0 });
   });
 
-  it('carries the 409 of a spec with a live process, its message shown', async () => {
+  it('carries the 409 of a spec with a live process, shown with its localized label', async () => {
     const fetcher = vi.fn().mockResolvedValue(
       jsonResponse(
         {
@@ -406,7 +406,7 @@ describe('runtimeApi resetRuntimeSpecMeasurements', () => {
     expect(err).toBeInstanceOf(PortalApiError);
     expect((err as PortalApiError).status).toBe(409);
     expect(formatPortalError(err, messages.en)).toBe(
-      'runtime_spec.measurements_reset_while_running: stop the model first',
+      `runtime_spec.measurements_reset_while_running: ${messages.en.errorRuntimeSpecMeasurementsResetWhileRunning}`,
     );
   });
 });
