@@ -6644,6 +6644,10 @@ func TestConformanceMigration40ServiceAccountsRebuild(t *testing.T) {
 		if _, err := s.db.ExecContext(ctx, `alter table api_tokens add column hosted_web_search_server_id text not null default ''`); err != nil {
 			t.Fatalf("reapply api_tokens.hosted_web_search_server_id after migration40RawUp: %v", err)
 		}
+		// ...and v154's per-token agent access setting.
+		if _, err := s.db.ExecContext(ctx, `alter table api_tokens add column agent_access text not null default 'none'`); err != nil {
+			t.Fatalf("reapply api_tokens.agent_access after migration40RawUp: %v", err)
+		}
 
 		// The token's OWN data survived the rebuild losslessly, via the NEW
 		// Go code path (TokenByID/scanToken, which now reads the rebuilt shape).

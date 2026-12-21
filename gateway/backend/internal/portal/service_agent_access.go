@@ -104,10 +104,40 @@ func (u *agentUsableScope) personalStillAllowed(ctx context.Context, serverID st
 
 // narrowAgentTemplates is the single place where what a principal may use is
 // narrowed by the token it acts with: a portal session (no token id) keeps the
-// whole usable set; a token principal's agent_access setting filters it here.
-// The token setting itself is not evaluated yet, so the list passes unchanged.
-func (s *Service) narrowAgentTemplates(_ context.Context, principal auth.Token, templates []routing.AgentTemplate) ([]routing.AgentTemplate, error) {
-	return templates, nil
+// whole usable set; a token principal's agent_access setting filters it here:
+// none is empty, all is the usable set, selected is the usable set intersected
+// with the token's stored template selection.
+func (s *Service) narrowAgentTemplates(ctx context.Context, principal auth.Token, templates []routing.AgentTemplate) ([]routing.AgentTemplate, error) {
+	if principal.ID == "" {
+		return templates, nil
+	}
+	switch principal.EffectiveAgentAccess() {
+	case auth.AgentAccessAll:
+		return templates, nil
+	case auth.AgentAccessSelected:
+		selected, err := s.routes.TokenAgents(ctx, principal.ID)
+		if err != nil {
+			return nil, err
+		}
+		return slices.DeleteFunc(slices.Clone(templates), func(t routing.AgentTemplate) bool { return !slices.Contains(selected, t.ID) }), nil
+	default:
+		return nil, nil
+	}
+}
+
+// TokenCoversTemplate reports whether the token's agent access covers the
+// template right now: the template is usable by the token's owner and passes
+// the token's agent_access. Any read failure answers false (never allows).
+// The run token resolution asks this on every request.
+func (s *Service) TokenCoversTemplate(ctx context.Context, tok auth.Token, templateID string) bool {
+	if templateID == "" || tok.ID == "" {
+		return false
+	}
+	usable, _, err := s.usableAgentTemplates(ctx, tok)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(usable, func(t routing.AgentTemplate) bool { return t.ID == templateID })
 }
 
 // usableAgentTemplates is the set of templates principal may start, before the

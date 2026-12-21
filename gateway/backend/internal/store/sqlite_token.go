@@ -53,8 +53,8 @@ func (s *SQLiteStore) CreatePlainToken(ctx context.Context, token TokenRecord, s
 			last_used_model, unknown_model_redirect, unknown_model_redirect_blocked, unknown_model_fallback,
 			vendor_provider_access, claude_model_aliases, claude_effort_compatibility,
 			decisions_confidence_normalize, claude_code_usage_display,
-			send_usage_limits, codex_model_switch_prompt, decisions_emulation, mcp_access, hosted_web_search_server_id
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			send_usage_limits, codex_model_switch_prompt, decisions_emulation, mcp_access, hosted_web_search_server_id, agent_access
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		token.ID,
 		nullableTokenRef(token.UserID),
 		token.Name,
@@ -89,6 +89,7 @@ func (s *SQLiteStore) CreatePlainToken(ctx context.Context, token TokenRecord, s
 		token.DecisionsEmulation,
 		normalizeMcpAccess(token.McpAccess),
 		token.HostedWebSearchServerID,
+		normalizeAgentAccess(token.AgentAccess),
 	)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
@@ -125,7 +126,7 @@ const tokenColumns = `id, coalesce(user_id,''), name, secret_hash, secret_prefix
 		coalesce(service_id,''), kind, coalesce(project_id,''), server_override, server_override_force_unreachable,
 		last_used_model, unknown_model_redirect, unknown_model_redirect_blocked, unknown_model_fallback,
 		vendor_provider_access, claude_model_aliases, claude_effort_compatibility, decisions_confidence_normalize,
-		claude_code_usage_display, send_usage_limits, codex_model_switch_prompt, decisions_emulation, mcp_access, hosted_web_search_server_id`
+		claude_code_usage_display, send_usage_limits, codex_model_switch_prompt, decisions_emulation, mcp_access, hosted_web_search_server_id, agent_access`
 
 func (s *SQLiteStore) TokenByID(ctx context.Context, id string) (TokenRecord, error) {
 	row := s.queryRow(ctx, `
@@ -237,14 +238,14 @@ func (s *SQLiteStore) UpdateTokenMetadata(ctx context.Context, token TokenRecord
 			server_override = ?, server_override_force_unreachable = ?,
 			unknown_model_redirect = ?, unknown_model_redirect_blocked = ?, unknown_model_fallback = ?,
 			vendor_provider_access = ?, claude_model_aliases = ?, claude_effort_compatibility = ?, decisions_confidence_normalize = ?,
-			send_usage_limits = ?, codex_model_switch_prompt = ?, decisions_emulation = ?, mcp_access = ?, hosted_web_search_server_id = ?
+			send_usage_limits = ?, codex_model_switch_prompt = ?, decisions_emulation = ?, mcp_access = ?, hosted_web_search_server_id = ?, agent_access = ?
 		where id = ?`,
 		token.Name, token.Scopes, token.Status, token.UpdatedAt, token.ModelOverride, token.ModelOverrideMap, token.LogCommunication, token.Secret, nullableTokenRef(token.ProjectID),
 		token.ServerOverride, token.ServerOverrideForceUnreachable,
 		token.UnknownModelRedirect, token.UnknownModelRedirectBlocked, token.UnknownModelFallback,
 		token.VendorProviderAccess, token.ClaudeModelAliases, token.ClaudeEffortCompatibility, token.DecisionsConfidenceNormalize,
 		token.SendUsageLimits, token.CodexModelSwitchPrompt, token.DecisionsEmulation, normalizeMcpAccess(token.McpAccess),
-		token.HostedWebSearchServerID,
+		token.HostedWebSearchServerID, normalizeAgentAccess(token.AgentAccess),
 		token.ID)
 	if err != nil {
 		if s.dl.isUniqueViolation(err) {
@@ -409,6 +410,7 @@ func (s *SQLiteStore) resolveBearer(ctx context.Context, header string) (auth.To
 		CodexModelSwitchPrompt:         record.CodexModelSwitchPrompt,
 		DecisionsEmulation:             record.DecisionsEmulation,
 		McpAccess:                      record.McpAccess,
+		AgentAccess:                    record.AgentAccess,
 		HostedWebSearchServerID:        record.HostedWebSearchServerID,
 	}, nil
 }
@@ -534,6 +536,7 @@ func scanToken(row rowScanner) (TokenRecord, error) {
 		&decisionsEmulation,
 		&token.McpAccess,
 		&token.HostedWebSearchServerID,
+		&token.AgentAccess,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TokenRecord{}, ErrNotFound
@@ -574,6 +577,14 @@ func secretPrefix(secret string) string {
 func normalizeMcpAccess(v string) string {
 	if v == "" {
 		return auth.McpAccessNone
+	}
+	return v
+}
+
+// normalizeAgentAccess stores an unset agent_access as the default none.
+func normalizeAgentAccess(v string) string {
+	if v == "" {
+		return auth.AgentAccessNone
 	}
 	return v
 }

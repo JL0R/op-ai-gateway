@@ -297,6 +297,11 @@ func TestAgentStoreConformance(t *testing.T) {
 		if got, _ := s.TokenAgents(ctx, "tok_1"); !reflect.DeepEqual(got, []string{"agt_a", "agt_b"}) {
 			t.Fatalf("a refused set changed the selection: %v", got)
 		}
+		// An unknown token is a no-op on every store (the memory store cannot see
+		// tokens), never ErrNotFound.
+		if err := s.SetTokenAgents(ctx, "tok_ghost", []string{"agt_a"}); err != nil {
+			t.Fatalf("unknown token = %v, want nil", err)
+		}
 
 		// Cascade: deleting the container definition removes the template, its
 		// sessions, the run token and the links.
@@ -329,6 +334,44 @@ func TestAgentStoreConformance(t *testing.T) {
 		}
 		if err := s.DeleteAgentTemplate(ctx, "agt_b"); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("delete twice = %v", err)
+		}
+	})
+}
+
+// TestSQLTokenAgentAccess pins api_tokens.agent_access on both SQL dialects:
+// a new token reads none, an update round-trips it, a bearer lookup carries it
+// and an unset value is stored as none.
+func TestSQLTokenAgentAccess(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		if err := s.CreateUser(ctx, newTestUser("u_aa", "aa@example.test", agentTestNow)); err != nil {
+			t.Fatal(err)
+		}
+		rec := testTokenRecord(agentTestNow)
+		rec.ID, rec.UserID = "tok_aa", "u_aa"
+		if err := s.CreatePlainToken(ctx, rec, "secret-aa-1"); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.TokenByID(ctx, "tok_aa")
+		if err != nil || got.AgentAccess != "none" {
+			t.Fatalf("new token agent_access = %q, %v; want none", got.AgentAccess, err)
+		}
+		got.AgentAccess = "selected"
+		if err := s.UpdateTokenMetadata(ctx, got); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ = s.TokenByID(ctx, "tok_aa"); got.AgentAccess != "selected" {
+			t.Fatalf("after update agent_access = %q, want selected", got.AgentAccess)
+		}
+		if tok, ok := s.LookupBearer("Bearer secret-aa-1"); !ok || tok.AgentAccess != "selected" {
+			t.Fatalf("bearer lookup AgentAccess = %q, %v; want selected", tok.AgentAccess, ok)
+		}
+		got.AgentAccess = ""
+		if err := s.UpdateTokenMetadata(ctx, got); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ = s.TokenByID(ctx, "tok_aa"); got.AgentAccess != "none" {
+			t.Fatalf("an unset value stored %q, want none", got.AgentAccess)
 		}
 	})
 }

@@ -168,6 +168,7 @@ func (m *MemoryDirectory) CreatePlainToken(ctx context.Context, token store.Toke
 		CodexModelSwitchPrompt:         token.CodexModelSwitchPrompt,
 		DecisionsEmulation:             token.DecisionsEmulation,
 		McpAccess:                      token.McpAccess,
+		AgentAccess:                    token.AgentAccess,
 		HostedWebSearchServerID:        token.HostedWebSearchServerID,
 	}, secret)
 	return nil
@@ -233,6 +234,7 @@ func (m *MemoryDirectory) SetServiceTokensState(ctx context.Context, serviceID s
 			CodexModelSwitchPrompt:         token.CodexModelSwitchPrompt,
 			DecisionsEmulation:             token.DecisionsEmulation,
 			McpAccess:                      token.McpAccess,
+			AgentAccess:                    token.AgentAccess,
 			HostedWebSearchServerID:        token.HostedWebSearchServerID,
 		})
 	}
@@ -329,6 +331,7 @@ func (m *MemoryDirectory) UpdateTokenMetadata(ctx context.Context, token store.T
 	existing.CodexModelSwitchPrompt = token.CodexModelSwitchPrompt
 	existing.DecisionsEmulation = token.DecisionsEmulation
 	existing.McpAccess = token.McpAccess
+	existing.AgentAccess = token.AgentAccess
 	existing.HostedWebSearchServerID = token.HostedWebSearchServerID
 	m.tokens[token.ID] = existing
 	bearer := auth.Token{
@@ -365,6 +368,7 @@ func (m *MemoryDirectory) UpdateTokenMetadata(ctx context.Context, token store.T
 		CodexModelSwitchPrompt:         existing.CodexModelSwitchPrompt,
 		DecisionsEmulation:             existing.DecisionsEmulation,
 		McpAccess:                      existing.McpAccess,
+		AgentAccess:                    existing.AgentAccess,
 		HostedWebSearchServerID:        existing.HostedWebSearchServerID,
 	}
 	// A service token's bearer also carries its service's disabled state and

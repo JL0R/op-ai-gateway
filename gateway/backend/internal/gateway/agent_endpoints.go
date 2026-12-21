@@ -165,3 +165,22 @@ func (s *Server) handleAgentResourceGroups(w http.ResponseWriter, r *http.Reques
 	}
 	writeJSON(w, http.StatusOK, dto)
 }
+
+// handlePortalMyVaultEntries backs GET /api/portal/me/vault-entries: the vault
+// entries the caller may select for a token's agent sessions, as references
+// (never a value). The module guard answers first.
+func (s *Server) handlePortalMyVaultEntries(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok || !s.requireAgentsModule(w, r) {
+		return
+	}
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	data, err := s.Portal.MyVaultEntries(r.Context(), token)
+	if err != nil {
+		writeAgentError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": data})
+}

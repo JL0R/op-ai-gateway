@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"errors"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
+	"op-ai-gateway/internal/storeerr"
+	"slices"
+	"strings"
+)
+
+// The sentinels of a token's agent settings (400 on the wire).
+var (
+	// ErrTokenAgentAccessInvalid: agent_access is not none, all or selected.
+	ErrTokenAgentAccessInvalid = errors.New("token.agent_access_invalid")
+	// ErrAgentTemplateNotUsable: a selected agent template is not one the
+	// token's owner may start (unknown, foreign or not provisioned).
+	ErrAgentTemplateNotUsable = errors.New("agents.template_not_usable")
+	// ErrAgentServiceNotSupported: a service token carries no agent settings;
+	// agent sessions belong to a user.
+	ErrAgentServiceNotSupported = errors.New("agents.service_not_supported")
+	// ErrVaultEntryNotUsable: a selected vault entry is not one the token's
+	// owner may use (unknown, someone else's, or a shared entry that is not
+	// provisioned to the owner).
+	ErrVaultEntryNotUsable = errors.New("vault.entry_not_usable")
+)
+
+// VaultEntryRefDTO is a vault entry as the token picker lists it: never a value.
+type VaultEntryRefDTO struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+	Shared bool   `json:"shared"`
+}
+
+// usableVaultEntries is the set of vault entries a user may select for a token:
+// their own personal entries plus the shared entries linked into a resource
+// group the user is provisioned into (spec §6.1). It is the one place that
+// answers "may this user use this entry" until the vault service (which owns
+// the full check) replaces it. Sorted by name, never nil.
+func (s *Service) usableVaultEntries(ctx context.Context, userID string) ([]routing.VaultEntry, error) {
+	out := []routing.VaultEntry{}
+	if userID == "" {
+		return out, nil
+	}
+	own, err := s.routes.VaultEntriesByOwner(ctx, &userID)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, own...)
+	rgs, err := s.provisionedRGsForPrincipal(ctx, userTokenPrincipal(auth.Token{UserID: userID}))
+	if err != nil {
+		return nil, err
+	}
+	if len(rgs) > 0 {
+		ids := make([]string, 0, len(rgs))
+		for id := range rgs {
+			ids = append(ids, id)
+		}
+		entryIDs, err := s.routes.VaultEntryIDsInResourceGroups(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range entryIDs {
+			e, err := s.routes.VaultEntryByID(ctx, id)
+			if errors.Is(err, storeerr.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if e.OwnerUserID == nil {
+				out = append(out, e)
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b routing.VaultEntry) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
+}
+
+// MyVaultEntries lists the vault entries the caller may select for a token, as
+// references without values.
+func (s *Service) MyVaultEntries(ctx context.Context, principal auth.Token) ([]VaultEntryRefDTO, error) {
+	entries, err := s.usableVaultEntries(ctx, principal.UserID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]VaultEntryRefDTO, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, VaultEntryRefDTO{ID: e.ID, Name: e.Name, Kind: e.Kind, Shared: e.OwnerUserID == nil})
+	}
+	return out, nil
+}
+
+// requireUsableVaultEntries is the single check behind vault.entry_not_usable.
+func (s *Service) requireUsableVaultEntries(ctx context.Context, userID string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	usable, err := s.usableVaultEntries(ctx, userID)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if !slices.ContainsFunc(usable, func(e routing.VaultEntry) bool { return e.ID == id }) {
+			return ErrVaultEntryNotUsable
+		}
+	}
+	return nil
+}
+
+// parseAgentAccess is the trimmed access value; anything but none, all or
+// selected is ErrTokenAgentAccessInvalid.
+func parseAgentAccess(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v != auth.AgentAccessNone && v != auth.AgentAccessAll && v != auth.AgentAccessSelected {
+		return "", ErrTokenAgentAccessInvalid
+	}
+	return v, nil
+}
+
+// agentAccessRank orders the access values by reach, as mcpAccessRank.
+func agentAccessRank(access string) int {
+	switch access {
+	case auth.AgentAccessAll:
+		return 2
+	case auth.AgentAccessSelected:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// tokenAgentUpdate is a validated agent settings change; zero means nothing to
+// write.
+type tokenAgentUpdate struct {
+	access      string   // the access value the record ends with
+	templateIDs []string // the template selection to store; meaningful when setTemplates
+	vaultIDs    []string // the vault selection to store; meaningful when setVault
+	setTemplates,
+	setVault bool
+	// widens: the change lets the token reach more than it does now (access
+	// raised, a template or an entry added). Only a management principal may
+	// widen (requireAgentWidenRight).
+	widens bool
+}
+
+// requireAgentWidenRight refuses a widening agent write unless the caller may
+// manage token settings (a session or an admin-scope bearer), as for MCP: the
+// agent access decides what a run token reaches, so an inference-only bearer
+// must not grant itself, a sibling or a minted token more than the owner chose.
+func requireAgentWidenRight(caller auth.Token, upd tokenAgentUpdate) error {
+	if upd.widens && !principalMayManageTokenSetting(caller) {
+		return ErrPrincipalForbidden
+	}
+	return nil
+}
+
+func freshIDs(ids, stored []string) []string {
+	return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(stored, id) })
+}
+
+// prepareTokenAgents validates a request's agent_access / agent_template_ids /
+// vault_entry_ids for the token record (zero ID while creating) before
+// anything is written; nil values keep the stored ones. A service token may
+// only stay none. Only NEW ids need to be usable: a stored one that lapsed is
+// kept (it just does not count), like the MCP selection.
+func (s *Service) prepareTokenAgents(ctx context.Context, record store.TokenRecord, accessReq *string, templatesReq, vaultReq *[]string) (tokenAgentUpdate, error) {
+	before := auth.Token{AgentAccess: record.AgentAccess}.EffectiveAgentAccess()
+	upd := tokenAgentUpdate{access: before}
+	if accessReq != nil {
+		v, err := parseAgentAccess(*accessReq)
+		if err != nil {
+			return tokenAgentUpdate{}, err
+		}
+		upd.access = v
+	}
+	if record.Kind == store.TokenKindService {
+		if upd.access != auth.AgentAccessNone || (templatesReq != nil && len(*templatesReq) > 0) || (vaultReq != nil && len(*vaultReq) > 0) {
+			return tokenAgentUpdate{}, ErrAgentServiceNotSupported
+		}
+		return upd, nil
+	}
+	if templatesReq != nil {
+		ids := normalizeMcpServerIDs(*templatesReq)
+		var stored []string
+		if record.ID != "" {
+			var err error
+			if stored, err = s.routes.TokenAgents(ctx, record.ID); err != nil {
+				return tokenAgentUpdate{}, err
+			}
+		}
+		if fresh := freshIDs(ids, stored); len(fresh) > 0 {
+			if err := s.requireUsableTemplates(ctx, record.UserID, fresh); err != nil {
+				return tokenAgentUpdate{}, err
+			}
+			upd.widens = true
+		}
+		slices.Sort(ids)
+		upd.templateIDs, upd.setTemplates = ids, true
+	}
+	if vaultReq != nil {
+		ids := normalizeMcpServerIDs(*vaultReq)
+		var stored []string
+		if record.ID != "" {
+			var err error
+			if stored, err = s.routes.TokenVaultEntries(ctx, record.ID); err != nil {
+				return tokenAgentUpdate{}, err
+			}
+		}
+		if fresh := freshIDs(ids, stored); len(fresh) > 0 {
+			if err := s.requireUsableVaultEntries(ctx, record.UserID, fresh); err != nil {
+				return tokenAgentUpdate{}, err
+			}
+			upd.widens = true
+		}
+		slices.Sort(ids)
+		upd.vaultIDs, upd.setVault = ids, true
+	}
+	upd.widens = upd.widens || agentAccessRank(upd.access) > agentAccessRank(before)
+	return upd, nil
+}
+
+// requireUsableTemplates: every id is a template the owner may start now;
+// otherwise ErrAgentTemplateNotUsable (unknown and foreign alike), or the
+// module guard.
+func (s *Service) requireUsableTemplates(ctx context.Context, userID string, ids []string) error {
+	if err := s.RequireAgentsModule(ctx); err != nil {
+		return err
+	}
+	usable, _, err := s.usableAgentTemplates(ctx, userTokenPrincipal(auth.Token{UserID: userID}))
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if !slices.ContainsFunc(usable, func(t routing.AgentTemplate) bool { return t.ID == id }) {
+			return ErrAgentTemplateNotUsable
+		}
+	}
+	return nil
+}
+
+// commitTokenAgentSelection writes the validated selections of a token whose
+// metadata is already stored.
+func (s *Service) commitTokenAgentSelection(ctx context.Context, tokenID string, upd tokenAgentUpdate) error {
+	if upd.setTemplates {
+		if err := s.routes.SetTokenAgents(ctx, tokenID, upd.templateIDs); err != nil {
+			return err
+		}
+	}
+	if upd.setVault {
+		if err := s.routes.SetTokenVaultEntries(ctx, tokenID, upd.vaultIDs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// tokenAgentFields is what a token DTO shows of the token's agent settings.
+type tokenAgentFields struct {
+	access      string
+	templateIDs []string
+	vaultIDs    []string
+}
+
+// tokenAgentView reads the stored selections; a store error fails the read
+// (showing an empty selection would let a client that writes the DTO back
+// erase the stored one). A service token shows the defaults.
+func (s *Service) tokenAgentView(ctx context.Context, record store.TokenRecord) (tokenAgentFields, error) {
+	out := tokenAgentFields{access: auth.Token{AgentAccess: record.AgentAccess}.EffectiveAgentAccess(), templateIDs: []string{}, vaultIDs: []string{}}
+	if record.Kind == store.TokenKindService || s.routes == nil {
+		return out, nil
+	}
+	var err error
+	if out.templateIDs, err = s.routes.TokenAgents(ctx, record.ID); err != nil {
+		return tokenAgentFields{}, err
+	}
+	if out.vaultIDs, err = s.routes.TokenVaultEntries(ctx, record.ID); err != nil {
+		return tokenAgentFields{}, err
+	}
+	return out, nil
+}

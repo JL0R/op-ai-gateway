@@ -64,6 +64,9 @@ func TestVaultStoreConformance(t *testing.T) {
 		if _, err := s.VaultEntryByID(ctx, "vlt_none"); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("unknown entry = %v", err)
 		}
+		if err := s.SetTokenVaultEntries(ctx, "tok_ghost", []string{"vlt_1"}); err != nil {
+			t.Fatalf("unknown token = %v, want nil (a no-op on every store)", err)
+		}
 		own, err := s.VaultEntriesByOwner(ctx, &u1)
 		if err != nil || len(own) != 2 || own[0].ID != "vlt_1" || own[1].ID != "vlt_4" {
 			t.Fatalf("u_1 entries = %+v, %v", own, err)

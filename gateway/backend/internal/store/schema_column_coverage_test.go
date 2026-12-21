@@ -313,8 +313,9 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 // non-zero values, DeepEqual on the read-back, on all three backends); the link
 // tables through the same tests' Set/read pairs. api_tokens.agent_access is a
 // column of a shared table: its default is pinned by TestMigration154To157 and
-// its reader arrives with the token settings task (ai_servers.user_agents_allowed
-// is a bool of TestAIServersSchemaColumnsAllCovered).
+// its round trip (record, update, bearer lookup) by TestSQLTokenAgentAccess
+// (ai_servers.user_agents_allowed is a bool of
+// TestAIServersSchemaColumnsAllCovered).
 func TestAgentSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
 		"agent_templates": {
@@ -364,11 +365,6 @@ func TestAgentSchemaColumnsAllCovered(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, s *SQLStore) {
 		for table, cov := range tables {
 			assertColumnCoverage(context.Background(), t, s, table, cov)
-		}
-		for table, col := range map[string]string{"api_tokens": "agent_access"} {
-			if !slices.Contains(tableColumns(context.Background(), t, s, table), col) {
-				t.Errorf("%s.%s missing", table, col)
-			}
 		}
 	})
 }

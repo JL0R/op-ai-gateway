@@ -234,11 +234,14 @@ type AgentStore interface {
 	RevokeAgentRunToken(ctx context.Context, sessionID string) error
 
 	// SetTokenAgents makes templateIDs the token's whole selection (agent_access
-	// selected). An unknown token or template is storeerr.ErrNotFound.
+	// selected). An unknown template is storeerr.ErrNotFound; an unknown token is
+	// a no-op on every store (the memory store cannot see tokens), so the caller
+	// checks the token first.
 	SetTokenAgents(ctx context.Context, tokenID string, templateIDs []string) error
 	// TokenAgents lists the selected template ids, sorted. Always non-nil.
 	TokenAgents(ctx context.Context, tokenID string) ([]string, error)
-	// SetTokenVaultEntries makes entryIDs the token's whole vault selection.
+	// SetTokenVaultEntries makes entryIDs the token's whole vault selection; an
+	// unknown entry is storeerr.ErrNotFound, an unknown token a no-op.
 	SetTokenVaultEntries(ctx context.Context, tokenID string, entryIDs []string) error
 	// TokenVaultEntries lists the selected entry ids, sorted. Always non-nil.
 	TokenVaultEntries(ctx context.Context, tokenID string) ([]string, error)

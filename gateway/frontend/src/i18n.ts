@@ -6540,6 +6540,20 @@ const de = {
   tokenMcpServersLabel: 'MCP-Server',
   tokenMcpNoLongerGranted: 'nicht mehr erlaubt',
   tokenMcpNoneGranted: 'Dem Inhaber ist derzeit kein MCP-Server erlaubt.',
+  tokenAgentAccessLabel: 'Agentenzugriff',
+  tokenAgentAccessNote:
+    'Welche Agent-Vorlagen dieser Token starten darf (Agentensitzungen über /acp und Aufgabenläufe). Maßgeblich ist stets, was dem Inhaber derzeit erlaubt ist.',
+  tokenAgentAccessNone: 'Keiner',
+  tokenAgentAccessAll: 'Alle erlaubten Vorlagen',
+  tokenAgentAccessSelected: 'Ausgewählte Vorlagen',
+  tokenAgentTemplatesLabel: 'Agent-Vorlagen',
+  tokenAgentNoneUsable: 'Dem Inhaber ist derzeit keine Agent-Vorlage erlaubt.',
+  tokenAgentNoLongerUsable: 'nicht mehr nutzbar',
+  tokenAgentVaultLabel: 'Tresor-Einträge',
+  tokenAgentVaultNote:
+    'Die Einträge, die Agentensitzungen dieses Tokens nutzen dürfen: eigene und freigegebene Einträge, die dem Inhaber erlaubt sind.',
+  tokenAgentVaultNone: 'Dem Inhaber steht derzeit kein Tresor-Eintrag zur Verfügung.',
+  tokenAgentVaultShared: 'geteilt',
   tokenHostedWebSearchLabel: 'Websuche für lokale Modelle',
   tokenHostedWebSearchNote:
     'Der Websuche-Server, den das Gateway für Anfragen dieses Tokens an lokale Modelle selbst ausführt. Unabhängig vom MCP-Zugriff.',
@@ -12544,6 +12558,20 @@ const en: PortalMessages = {
   tokenMcpServersLabel: 'MCP servers',
   tokenMcpNoLongerGranted: 'no longer granted',
   tokenMcpNoneGranted: 'The owner is currently granted no MCP server.',
+  tokenAgentAccessLabel: 'Agent access',
+  tokenAgentAccessNote:
+    'Which agent templates this token may start (agent sessions through /acp and task runs). What the owner is currently allowed always applies.',
+  tokenAgentAccessNone: 'None',
+  tokenAgentAccessAll: 'All allowed templates',
+  tokenAgentAccessSelected: 'Selected templates',
+  tokenAgentTemplatesLabel: 'Agent templates',
+  tokenAgentNoneUsable: 'The owner is currently allowed no agent template.',
+  tokenAgentNoLongerUsable: 'no longer usable',
+  tokenAgentVaultLabel: 'Vault entries',
+  tokenAgentVaultNote:
+    "The entries this token's agent sessions may use: the owner's own entries and shared entries the owner is allowed to use.",
+  tokenAgentVaultNone: 'The owner currently has no vault entry available.',
+  tokenAgentVaultShared: 'shared',
   tokenHostedWebSearchLabel: 'Web search for local models',
   tokenHostedWebSearchNote:
     "The web search server the gateway runs itself for this token's requests to local models. Independent of MCP access.",

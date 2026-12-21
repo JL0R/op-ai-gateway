@@ -23,4 +23,20 @@ describe('agentsModuleApi', () => {
     const fetcher = vi.fn().mockResolvedValue(jsonResponse({ code: 'internal' }, 500));
     expect(await createPortalApi(fetcher).agentsModuleEnabled()).toBe(false);
   });
+
+  it('GETs the usable templates and the selectable vault entries', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse([{ id: 'agt_a', slug: 'alpha', name: 'Alpha' }]))
+      .mockResolvedValueOnce(
+        jsonResponse({ data: [{ id: 'vlt_a', name: 'k', kind: 'secret', shared: false }] }),
+      );
+    const api = createPortalApi(fetcher);
+    expect(await api.usableAgentTemplates()).toEqual([
+      { id: 'agt_a', slug: 'alpha', name: 'Alpha' },
+    ]);
+    expect(fetcher.mock.calls[0][0]).toBe('/api/portal/agents?usable=1');
+    expect((await api.myVaultEntries())[0].id).toBe('vlt_a');
+    expect(fetcher.mock.calls[1][0]).toBe('/api/portal/me/vault-entries');
+  });
 });

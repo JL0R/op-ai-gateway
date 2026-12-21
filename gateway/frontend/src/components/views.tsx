@@ -198,6 +198,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
           servers={ctx.servers}
           vendorAccountsEnabled={ctx.vendorAccountsEnabled}
           mcpEnabled={ctx.mcpEnabled}
+          agentsEnabled={ctx.agentsEnabled}
           loading={ctx.loading}
         />
         <ConnectAppsSection t={ctx.t} api={ctx.api} />

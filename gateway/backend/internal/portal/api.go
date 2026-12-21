@@ -346,6 +346,8 @@ type API interface {
 	DeleteAgentTemplate(context.Context, auth.Token, string) error
 	SetAgentTemplateResourceGroups(context.Context, auth.Token, string, []string) (AgentTemplateDTO, error)
 	UsableAgentTemplates(context.Context, auth.Token) ([]AgentTemplateDTO, error)
+	MyVaultEntries(context.Context, auth.Token) ([]VaultEntryRefDTO, error)
+	TokenCoversTemplate(context.Context, auth.Token, string) bool
 	AgentTemplateUsable(context.Context, auth.Token, string) (routing.AgentTemplate, error)
 	CreateWorkloadContainer(context.Context, auth.Token, WorkloadContainerRequest) (WorkloadContainerDTO, error)
 	UpdateWorkloadContainer(context.Context, auth.Token, string, WorkloadContainerRequest) (WorkloadContainerDTO, error)

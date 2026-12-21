@@ -181,6 +181,12 @@ func scanAgentTemplate(row rowScanner) (routing.AgentTemplate, error) {
 // write of that row serializes concurrent replaces (see ReplaceTokenMcpServers)
 // and an absent row is ErrNotFound. insertSQL takes (key, member[, now]).
 func (s *SQLStore) replaceLinkSet(ctx context.Context, what, lockTable, lockID, deleteSQL, insertSQL string, withTime bool, members []string) error {
+	return s.replaceLinkSetOpt(ctx, what, lockTable, lockID, deleteSQL, insertSQL, withTime, false, members)
+}
+
+// replaceLinkSetOpt is replaceLinkSet with a choice for a missing lock row:
+// ErrNotFound, or (missingLockIsNoop) a silent no-op that writes nothing.
+func (s *SQLStore) replaceLinkSetOpt(ctx context.Context, what, lockTable, lockID, deleteSQL, insertSQL string, withTime, missingLockIsNoop bool, members []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("%s tx: %w", what, err)
@@ -193,6 +199,9 @@ func (s *SQLStore) replaceLinkSet(ctx context.Context, what, lockTable, lockID, 
 	if n, err := res.RowsAffected(); err != nil {
 		return fmt.Errorf("%s lock: %w", what, err)
 	} else if n == 0 {
+		if missingLockIsNoop {
+			return nil
+		}
 		return ErrNotFound
 	}
 	if _, err := tx.ExecContext(ctx, s.dl.rebind(deleteSQL), lockID); err != nil {
@@ -424,11 +433,13 @@ func scanAgentRunToken(row rowScanner) (routing.AgentRunToken, error) {
 
 // --- Token settings ---
 
-// SetTokenAgents makes templateIDs the token's whole agent selection.
+// SetTokenAgents makes templateIDs the token's whole agent selection. An
+// unknown token is a no-op (nil, nothing written), as in the memory store,
+// which cannot see tokens; the portal checks the token before it calls.
 func (s *SQLStore) SetTokenAgents(ctx context.Context, tokenID string, templateIDs []string) error {
-	return s.replaceLinkSet(ctx, "set token agents", "api_tokens", tokenID,
+	return s.replaceLinkSetOpt(ctx, "set token agents", "api_tokens", tokenID,
 		`delete from token_agents where token_id = ?`,
-		`insert into token_agents (token_id, template_id) values (?, ?) on conflict (token_id, template_id) do nothing`, false, templateIDs)
+		`insert into token_agents (token_id, template_id) values (?, ?) on conflict (token_id, template_id) do nothing`, false, true, templateIDs)
 }
 
 // TokenAgents lists the token's selected template ids, sorted. Always non-nil.
@@ -436,11 +447,12 @@ func (s *SQLStore) TokenAgents(ctx context.Context, tokenID string) ([]string, e
 	return s.queryStrings(ctx, `select template_id from token_agents where token_id = ? order by template_id`, "list token agents", tokenID)
 }
 
-// SetTokenVaultEntries makes entryIDs the token's whole vault selection.
+// SetTokenVaultEntries makes entryIDs the token's whole vault selection. An
+// unknown token is a no-op, as for SetTokenAgents.
 func (s *SQLStore) SetTokenVaultEntries(ctx context.Context, tokenID string, entryIDs []string) error {
-	return s.replaceLinkSet(ctx, "set token vault entries", "api_tokens", tokenID,
+	return s.replaceLinkSetOpt(ctx, "set token vault entries", "api_tokens", tokenID,
 		`delete from token_vault_entries where token_id = ?`,
-		`insert into token_vault_entries (token_id, entry_id) values (?, ?) on conflict (token_id, entry_id) do nothing`, false, entryIDs)
+		`insert into token_vault_entries (token_id, entry_id) values (?, ?) on conflict (token_id, entry_id) do nothing`, false, true, entryIDs)
 }
 
 // TokenVaultEntries lists the token's selected entry ids, sorted. Always

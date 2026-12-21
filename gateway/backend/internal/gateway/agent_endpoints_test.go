@@ -38,7 +38,7 @@ func newAgentEndpointEnv(t *testing.T) agentEndpointEnv {
 	now := time.Now().UTC()
 	if err := dir.CreatePlainToken(context.Background(), store.TokenRecord{
 		ID: "tok_agent_owner", UserID: "usr_owner", Name: "owner", Status: store.TokenStatusActive,
-		Scopes: `["gateway:use"]`, CreatedAt: now, UpdatedAt: now,
+		Scopes: `["gateway:use"]`, CreatedAt: now, UpdatedAt: now, AgentAccess: "all",
 	}, "own-secret"); err != nil {
 		t.Fatal(err)
 	}
@@ -194,5 +194,49 @@ func TestPortalAgentTemplateRoutesModuleOff(t *testing.T) {
 	rec := doJSON(t, env.srv, env.owner, http.MethodGet, "/api/portal/agents/enabled", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("probe = %d", rec.Code)
+	}
+}
+
+func TestPortalTokenAgentSettingsRoutes(t *testing.T) {
+	env := newAgentEndpointEnv(t)
+	post := func(body string) *httptest.ResponseRecorder {
+		return doJSON(t, env.srv, env.owner, http.MethodPost, "/api/portal/tokens", body)
+	}
+	for body, want := range map[string]string{
+		`{"name":"a","scopes":["gateway:use"],"agent_access":"bogus"}`:                                   "token.agent_access_invalid",
+		`{"name":"b","scopes":["gateway:use"],"vault_entry_ids":["vlt_missing"]}`:                        "vault.entry_not_usable",
+		`{"name":"c","scopes":["gateway:use"],"agent_access":"selected","agent_template_ids":["agt_x"]}`: "agents.template_not_usable",
+	} {
+		if rec := post(body); rec.Code != http.StatusBadRequest || errorCode(t, rec) != want {
+			t.Fatalf("%s = %d %s, want %s", body, rec.Code, rec.Body.String(), want)
+		}
+	}
+	rec := post(`{"name":"d","scopes":["gateway:use"],"agent_access":"all"}`)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"agent_access":"all"`) ||
+		!strings.Contains(rec.Body.String(), `"agent_template_ids":[]`) || !strings.Contains(rec.Body.String(), `"vault_entry_ids":[]`) {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Token struct {
+			ID string `json:"id"`
+		} `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doJSON(t, env.srv, env.owner, http.MethodPatch, "/api/portal/tokens/"+created.Token.ID, `{"vault_entry_ids":["vlt_missing"]}`); rec.Code != http.StatusBadRequest || errorCode(t, rec) != "vault.entry_not_usable" {
+		t.Fatalf("patch = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// The picker lists the usable entries; the module guard answers first.
+	if rec := doJSON(t, env.srv, env.owner, http.MethodGet, "/api/portal/me/vault-entries", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"data":[]`) {
+		t.Fatalf("vault entries = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, env.srv, env.owner, http.MethodPost, "/api/portal/me/vault-entries", ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST vault entries = %d", rec.Code)
+	}
+	setAgentsSwitch(t, env.settings, false)
+	if rec := doJSON(t, env.srv, env.owner, http.MethodGet, "/api/portal/me/vault-entries", ""); rec.Code != http.StatusConflict || errorCode(t, rec) != "agents.module_disabled" {
+		t.Fatalf("vault entries module off = %d %s", rec.Code, rec.Body.String())
 	}
 }

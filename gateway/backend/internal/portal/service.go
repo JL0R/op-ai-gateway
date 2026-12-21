@@ -1534,6 +1534,12 @@ type TokenDTO struct {
 	McpAccess           string            `json:"mcp_access"`
 	McpServerIDs        []string          `json:"mcp_server_ids"`
 	McpEffectiveServers []McpServerRefDTO `json:"mcp_effective_servers"`
+	// AgentAccess (none, all or selected), AgentTemplateIDs (the stored template
+	// selection, used when selected) and VaultEntryIDs (the vault entries the
+	// token's agent sessions may use) are the token's agent settings.
+	AgentAccess      string   `json:"agent_access"`
+	AgentTemplateIDs []string `json:"agent_template_ids"`
+	VaultEntryIDs    []string `json:"vault_entry_ids"`
 	// HostedWebSearchServerID is the web search server the gateway runs for the
 	// token's local-model requests (empty = off), kept as stored;
 	// HostedWebSearchActive is false when it is set but the server is disabled,
@@ -1677,6 +1683,11 @@ type CreateTokenRequest struct {
 	// McpAccess (none, all or selected) and McpServerIDs; absent keeps the default none.
 	McpAccess    *string   `json:"mcp_access"`
 	McpServerIDs *[]string `json:"mcp_server_ids"`
+	// AgentAccess (none, all or selected), AgentTemplateIDs and VaultEntryIDs;
+	// absent keeps the default none and empty selections.
+	AgentAccess      *string   `json:"agent_access"`
+	AgentTemplateIDs *[]string `json:"agent_template_ids"`
+	VaultEntryIDs    *[]string `json:"vault_entry_ids"`
 	// HostedWebSearchServerID: absent or "" = off; otherwise a granted web search server.
 	HostedWebSearchServerID *string                            `json:"hosted_web_search_server_id"`
 	Name                    string                             `json:"name"`
@@ -1748,6 +1759,10 @@ type UpdateTokenRequest struct {
 	// McpAccess and McpServerIDs: nil keeps the stored value.
 	McpAccess    *string   `json:"mcp_access"`
 	McpServerIDs *[]string `json:"mcp_server_ids"`
+	// AgentAccess, AgentTemplateIDs and VaultEntryIDs: nil keeps the stored value.
+	AgentAccess      *string   `json:"agent_access"`
+	AgentTemplateIDs *[]string `json:"agent_template_ids"`
+	VaultEntryIDs    *[]string `json:"vault_entry_ids"`
 	// HostedWebSearchServerID: nil keeps the stored value, "" clears it.
 	HostedWebSearchServerID *string                             `json:"hosted_web_search_server_id,omitempty"`
 	Name                    *string                             `json:"name,omitempty"`
@@ -2428,6 +2443,9 @@ func (s *Service) tokensForUser(ctx context.Context, userID string) (TokenListRe
 		McpAccess:           auth.McpAccessNone,
 		McpServerIDs:        []string{},
 		McpEffectiveServers: []McpServerRefDTO{},
+		AgentAccess:         auth.AgentAccessNone,
+		AgentTemplateIDs:    []string{},
+		VaultEntryIDs:       []string{},
 	}
 	out := make([]TokenDTO, 0, len(records)+1)
 	out = append(out, chat)
@@ -2495,6 +2513,13 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 	if err := requireMcpWidenRight(owner, mcpUpd, "", req.HostedWebSearchServerID); err != nil {
 		return CreateTokenResponse{}, err
 	}
+	agentUpd, err := s.prepareTokenAgents(ctx, store.TokenRecord{UserID: owner.UserID}, req.AgentAccess, req.AgentTemplateIDs, req.VaultEntryIDs)
+	if err != nil {
+		return CreateTokenResponse{}, err
+	}
+	if err := requireAgentWidenRight(owner, agentUpd); err != nil {
+		return CreateTokenResponse{}, err
+	}
 	hostedWS, err := s.prepareHostedWebSearch(ctx, store.TokenRecord{UserID: owner.UserID}, req.HostedWebSearchServerID)
 	if err != nil {
 		return CreateTokenResponse{}, err
@@ -2538,6 +2563,7 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 		SendUsageLimits:              req.SendUsageLimits,
 		CodexModelSwitchPrompt:       req.CodexModelSwitchPrompt,
 		McpAccess:                    mcpUpd.access,
+		AgentAccess:                  agentUpd.access,
 		HostedWebSearchServerID:      hostedWS,
 	}
 	if req.ClaudeCodeUsageDisplay {
@@ -2547,6 +2573,10 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 		return CreateTokenResponse{}, err
 	}
 	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
+		s.discardUnfinishedToken(ctx, record.ID)
+		return CreateTokenResponse{}, err
+	}
+	if err := s.commitTokenAgentSelection(ctx, record.ID, agentUpd); err != nil {
 		s.discardUnfinishedToken(ctx, record.ID)
 		return CreateTokenResponse{}, err
 	}
@@ -2741,6 +2771,14 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 		return TokenDTO{}, err
 	}
 	record.McpAccess = mcpUpd.access
+	agentUpd, err := s.prepareTokenAgents(ctx, record, req.AgentAccess, req.AgentTemplateIDs, req.VaultEntryIDs)
+	if err != nil {
+		return TokenDTO{}, err
+	}
+	if err := requireAgentWidenRight(owner, agentUpd); err != nil {
+		return TokenDTO{}, err
+	}
+	record.AgentAccess = agentUpd.access
 	hostedWS, err := s.prepareHostedWebSearch(ctx, record, req.HostedWebSearchServerID)
 	if err != nil {
 		return TokenDTO{}, err
@@ -2751,6 +2789,9 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 		return TokenDTO{}, err
 	}
 	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
+		return TokenDTO{}, err
+	}
+	if err := s.commitTokenAgentSelection(ctx, record.ID, agentUpd); err != nil {
 		return TokenDTO{}, err
 	}
 	return s.tokenDTO(ctx, record)
@@ -2774,6 +2815,11 @@ func (s *Service) DeleteToken(ctx context.Context, owner auth.Token, tokenID str
 	// The SQL stores cascade the token's OAuth grants; this also covers a store
 	// without the foreign key (the memory driver).
 	s.deleteOAuthGrantsOfToken(ctx, record.ID)
+	// Likewise the agent selections (best effort, nothing left to refuse).
+	if s.routes != nil {
+		_ = s.routes.SetTokenAgents(ctx, record.ID, nil)
+		_ = s.routes.SetTokenVaultEntries(ctx, record.ID, nil)
+	}
 	return nil
 }
 
@@ -6816,6 +6862,7 @@ func (s *Service) authTokenFromRecord(ctx context.Context, record store.TokenRec
 		CodexModelSwitchPrompt:         record.CodexModelSwitchPrompt,
 		DecisionsEmulation:             record.DecisionsEmulation,
 		McpAccess:                      record.McpAccess,
+		AgentAccess:                    record.AgentAccess,
 		HostedWebSearchServerID:        record.HostedWebSearchServerID,
 	}
 }
@@ -6828,7 +6875,14 @@ func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) (Token
 	if err != nil {
 		return TokenDTO{}, err
 	}
+	agents, err := s.tokenAgentView(ctx, record)
+	if err != nil {
+		return TokenDTO{}, err
+	}
 	return TokenDTO{
+		AgentAccess:                    agents.access,
+		AgentTemplateIDs:               agents.templateIDs,
+		VaultEntryIDs:                  agents.vaultIDs,
 		HostedWebSearchServerID:        record.HostedWebSearchServerID,
 		HostedWebSearchActive:          mcp.hostedActive,
 		McpAccess:                      mcp.access,
