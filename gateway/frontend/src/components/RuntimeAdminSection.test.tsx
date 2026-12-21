@@ -15070,7 +15070,7 @@ describe('RuntimeAdminSection reset of the agent measurements', () => {
     expect(screen.getByText(`${t.runtimeSpecRamMeasured}: 6000 MB`)).toBeInTheDocument();
   });
 
-  it("shows the gateway's refusal as an error and keeps the figures", async () => {
+  it("shows the gateway's refusal as a localized error and keeps the figures", async () => {
     const { fakeApi } = await openApiTokenSpecEdit(measured);
     fakeApi.resetRuntimeSpecMeasurements.mockRejectedValueOnce(
       new PortalApiError(
@@ -15087,7 +15087,7 @@ describe('RuntimeAdminSection reset of the agent measurements', () => {
     );
     expect(
       await screen.findByText(
-        'runtime_spec.measurements_reset_while_running: a process of the runtime spec is live',
+        `runtime_spec.measurements_reset_while_running: ${t.errorRuntimeSpecMeasurementsResetWhileRunning}`,
       ),
     ).toBeInTheDocument();
     expect(screen.getByText(`${t.runtimeSpecRamMeasured}: 6000 MB`)).toBeInTheDocument();
