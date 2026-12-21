@@ -146,9 +146,9 @@ own id), `instance_key`, `state`, `end_reason`, `created_at`, `started_at`, `end
 **States:** `starting`, `ready`, `prompting`, `awaiting_permission`, `ended`, `failed` (a start that never
 reached `ready`). **End reasons:** `user_stopped`, `idle`, `max_duration`, `instance_crashed`,
 `clone_failed`, `agent_error`, `module_disabled`, `parent_locked`, `gateway_restart_unrecoverable`,
-`instance_lost`, `document_full`, `task_done`. (`instance_lost` is part of the vocabulary and accepted by
-`Hub.Stop`, but nothing in the hub sets it today: a lost instance ends the session `instance_crashed`, see
-[§12](#12-failure-behaviour).)
+`instance_lost`, `document_full`, `task_done`. `instance_crashed` and `instance_lost` both mean the instance
+is gone: `instance_lost` when the gateway dropped it (a definition change) or its ServerAgent was lost (a
+restart), `instance_crashed` for anything else, see [§12](#12-failure-behaviour).
 
 ### 4.1 Start
 
@@ -517,13 +517,13 @@ name" notice. This configures Codex-based agents only; other agent software keep
 | Event | Result |
 |---|---|
 | Parent token disabled, expired or deleted | The run token is refused on the very next request; the hub ends the session `parent_locked` within one 60 s check |
-| Agent process exits or the relay hits EOF mid-turn, including during a pending permission request | Every attached frontend receives a terminal state (`ended`, `instance_crashed`) and no request hangs |
+| Agent process exits or the relay hits EOF mid-turn, including during a pending permission request | Every attached frontend receives a terminal state (`ended`, `instance_crashed`) and no request hangs. The hub decides the end reason 2 s after the EOF (no new turn starts meanwhile): `instance_lost` when the instance's ServerAgent has no stream connection then, or connected anew after the relay opened, else `instance_crashed` |
 | Agent sends garbage | Unknown methods and responses to unknown ids are dropped or answered `-32601`; the session stays alive. A line over 16 MiB ends it `agent_error` |
 | Two frontends answer one permission request | Exactly one answer reaches the agent; the other frontend gets the resolved notice |
 | Gateway restart | [§4.6](#46-gateway-restart) |
-| ServerAgent restart, or a change of the container definition's spec hash | The instances are dropped. **Accepted until #509 (persistent volumes):** the sessions of that template end, in practice `instance_crashed` (the relay reaches EOF), and the portal warns before saving such a change |
+| ServerAgent restart, or a change of the container definition's spec hash | The instances are dropped. **Accepted until #509 (persistent volumes):** the sessions of that template end `instance_lost`, and the portal warns before saving such a change. A definition write that changes the spec hash or moves the definition to another server (through the template or the generic container routes, secrets included) queues the end of every session on it (`Hub.StopContainer`) after the store write and before the new workload document goes out, so the relay EOF that follows finds the session ending. A ServerAgent restart is not announced by the protocol: the relay EOF it causes reads as `instance_lost` by the stream rule in the row above |
 | Chat document full | `document_full` |
-| Template deleted | The sessions and their tokens cascade away |
+| Template deleted | The sessions end `instance_lost` (queued after the delete, before the document push); their rows and tokens cascade away with the template |
 | Module turned off | Run tokens stop within the 5 s cache; sessions end `module_disabled` at the next parent check, at most 60 s later |
 
 Egress from an agent container is **unrestricted** until the planned internet gateway (#528): a released
@@ -571,8 +571,9 @@ managers may force-stop their own templates' sessions.
 Routes and the full error tables are in [HTTP API Surface](../reference/api-surface.md#agent-workloads-and-the-vault)
 and [openapi.yaml](../reference/openapi.yaml); the tables are in [Data Model](../reference/data-model.md).
 Migrations 154 to 158 add the schema. The bundled nginx and the k8s edge carry `^~` locations for `/acp/`
-(WebSocket upgrade), `/git/` and `/broker/` (unbuffered, no body cap, day-long timeouts). There is **no**
-location for `/vault/v1/`; see [Risks and Technical Debt](../11-risks-and-technical-debt.md). The only new
+(WebSocket upgrade), `/git/` and `/broker/` (unbuffered, no body cap, day-long timeouts), and a plain
+`location /vault/v1/` for the on-demand release. A gateway test reads both configs and checks that every
+run-token prefix reaches the backend, so a prefix added without an edge location fails it. The only new
 environment variable is `OP_AI_GATEWAY_BROKER_MAX_BYTES` ([Configuration](../reference/config-env.md)).
 
 Error codes introduced here: `agents.*` (`module_disabled` 409, `module_check_failed` 500, `not_found` 404,

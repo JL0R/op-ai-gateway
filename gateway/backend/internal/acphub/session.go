@@ -74,6 +74,12 @@ type session struct {
 	configOptions json.RawMessage
 	lastActivity  time.Time
 
+	// relayGone: the relay ended on its own and the end reason is being decided
+	// (instanceLossSettle); no new turn starts meanwhile. connOpenedAt is when the
+	// current relay was opened (ServerAgentLost's since).
+	relayGone    bool
+	connOpenedAt time.Time
+
 	turn     *ChatMessage // the live assistant message while a turn runs
 	turnGen  int
 	turnFrom FrontendID // the frontend that prompted the live turn
@@ -237,13 +243,14 @@ func elicitationMode(params json.RawMessage) string {
 // openConn wraps the relay in an ACP connection owned by the session. It returns nil when
 // the session ended meanwhile (the connection is then closed).
 func (s *session) openConn(rwc io.ReadWriteCloser) *acp.Conn {
+	opened := s.h.d.Now()
 	conn := acp.NewConn(rwc, connHandler{s}, acp.Options{Logger: s.h.log})
 	if !s.post(func() {
 		if s.ending {
 			_ = conn.Close()
 			return
 		}
-		s.conn = conn
+		s.conn, s.connOpenedAt = conn, opened
 	}) {
 		_ = conn.Close()
 		return nil
@@ -268,8 +275,43 @@ func (s *session) onConnDone(conn *acp.Conn) {
 	case s.recovering:
 		s.end(routing.AgentEndGatewayRestartUnrecoverable, "the agent process ended during recovery")
 	default:
-		s.end(routing.AgentEndInstanceCrashed, "")
+		s.onRelayEnded()
 	}
+}
+
+// onRelayEnded ends a session whose relay ended on its own: instance_lost when its
+// ServerAgent was lost meanwhile (a restart force-removes every instance at adoption, spec
+// §7), else instance_crashed. The ServerAgent's stream drops with the same process exit, but
+// not necessarily before the relay, so ServerAgentLost is asked only after
+// instanceLossSettle, once the stream registry has seen that drop. A stop meanwhile wins.
+// Session goroutine only.
+func (s *session) onRelayEnded() {
+	probe := s.h.d.ServerAgentLost
+	if probe == nil {
+		s.end(routing.AgentEndInstanceCrashed, "")
+		return
+	}
+	s.relayGone = true
+	containerID, since := s.containerID, s.connOpenedAt
+	settle := s.h.d.After(instanceLossSettle)
+	go func() {
+		select {
+		case <-settle:
+		case <-s.ctx.Done():
+			return
+		}
+		if s.ctx.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, lossProbeTimeout)
+		lost := probe(ctx, containerID, since)
+		cancel()
+		reason := routing.AgentEndInstanceCrashed
+		if lost {
+			reason = routing.AgentEndInstanceLost
+		}
+		s.post(func() { s.end(reason, "") })
+	}()
 }
 
 // ---- start ----
@@ -728,7 +770,7 @@ func (s *session) cancelPending() {
 
 func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.ContentBlock) (int, error) {
 	switch {
-	case s.ending:
+	case s.ending, s.relayGone:
 		return 0, ErrSessionEnded
 	case !s.ready:
 		return 0, ErrNotReady

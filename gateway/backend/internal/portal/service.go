@@ -1160,6 +1160,9 @@ type Service struct {
 	// SetWorkloadContainerDocumentChangedHook); nil-safe via
 	// workloadDocumentChanged.
 	workloadChanged func(serverID string)
+	// agentInstancesDropped is the agent-instances-dropped hook (see
+	// SetAgentInstancesDroppedHook); nil-safe via dropAgentInstances.
+	agentInstancesDropped func(containerID string)
 	// storage is the volatile storage-role state (service_storage_document.go).
 	storage storageRuntime
 	// mirror is the storage mirror's write lock and its in-memory agent

@@ -148,7 +148,13 @@ type Deps struct {
 	MCPForSession func(ctx context.Context, s routing.AgentSession) bool
 	// InstanceKey is the router instance key of a session (gateway.AgentInstanceKey).
 	InstanceKey func(containerID, userID, sessionID string) string
-	Now         func() time.Time
+	// ServerAgentLost reports whether the ServerAgent that runs containerID has been
+	// disconnected, or connected anew, since the given time (when the session's relay
+	// opened). A ServerAgent restart force-removes every instance at adoption, so a relay
+	// that ends while it is true ends the session instance_lost instead of
+	// instance_crashed. nil, or an undecidable lookup answered false: instance_crashed.
+	ServerAgentLost func(ctx context.Context, containerID string, since time.Time) bool
+	Now             func() time.Time
 	// After is time.After; tests replace it to drive the timers.
 	After  func(d time.Duration) <-chan time.Time
 	Logger *slog.Logger
@@ -161,6 +167,8 @@ const (
 	checkpointInterval  = 3 * time.Second
 	startTimeout        = 10 * time.Minute
 	connEndGrace        = 5 * time.Second
+	instanceLossSettle  = 2 * time.Second // see onRelayEnded
+	lossProbeTimeout    = 10 * time.Second
 	dialAttemptTimeout  = 30 * time.Second
 	parentCheckTimeout  = 10 * time.Second
 	chatTimeout         = 10 * time.Second
@@ -558,6 +566,33 @@ func (h *Hub) Stop(ctx context.Context, sessionID, reason string) error {
 		s.end(reason, "")
 		return nil
 	})
+}
+
+// StopContainer ends, with reason, every live session whose instance runs from the
+// container definition containerID, and returns how many it ended. It does not wait for the
+// ends to finish: each end is queued on its session's goroutine before StopContainer
+// returns, so anything the caller does next (pushing a workload document that drops the
+// instances) can only produce a relay EOF that the session sees after it began ending.
+// The count includes a session that was ending already; it keeps its own end reason.
+func (h *Hub) StopContainer(containerID, reason string) (int, error) {
+	if !stoppableReasons[reason] {
+		return 0, ErrInvalidEndReason
+	}
+	n := 0
+	for _, s := range h.live() {
+		if containerID == "" || s.containerID != containerID {
+			continue
+		}
+		queued := s.post(func() {
+			if !s.ending {
+				s.end(reason, "")
+			}
+		})
+		if queued {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // Attach adds a frontend to the session. The snapshot is taken at the point the frontend

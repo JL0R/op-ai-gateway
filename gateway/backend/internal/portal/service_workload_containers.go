@@ -562,6 +562,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	drop := s.agentDropCheckOf(ctx, cur)
 	previousServer := cur.ServerID
 	cur.Name, cur.ServerID, cur.Image, cur.Port, cur.HealthPath = req.Name, server.ID, req.Image, req.Port, req.HealthPath
 	cur.Args, cur.Env, cur.MemoryMB, cur.CPUMillis, cur.Mode = req.Args, req.Env, req.MemoryMB, req.CPUMillis, req.Mode
@@ -581,6 +582,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 		}
 		return WorkloadContainerDTO{}, err
 	}
+	s.dropIfChanged(ctx, drop, cur)
 	s.workloadDocumentChanged(server.ID)
 	if previousServer != server.ID {
 		s.workloadDocumentChanged(previousServer)
@@ -659,6 +661,7 @@ func (s *Service) DeleteWorkloadContainer(ctx context.Context, principal auth.To
 	if mcpServerID != "" {
 		s.mcpChange(McpChange{ServerIDs: []string{mcpServerID}})
 	}
+	s.dropAgentInstances(c)
 	s.workloadDocumentChanged(c.ServerID)
 	return nil
 }
@@ -695,12 +698,14 @@ func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal aut
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	drop := s.agentDropCheckOf(ctx, c)
 	if err := s.routes.ReplaceWorkloadContainerSecrets(ctx, id, sealed, clearNames); err != nil {
 		if errors.Is(err, storeerr.ErrNotFound) {
 			return WorkloadContainerDTO{}, ErrContainerNotFound
 		}
 		return WorkloadContainerDTO{}, err
 	}
+	s.dropIfChanged(ctx, drop, c)
 	s.workloadDocumentChanged(c.ServerID)
 	return s.reloadContainerDTO(ctx, id)
 }

@@ -327,6 +327,11 @@ type ServerDeps struct {
 	// document: portal.Service.SetWorkloadContainerDocumentChangedHook, called
 	// once by cmd/gateway with the Server's PushWorkloadDocument.
 	SetWorkloadDocumentChangedHook func(func(serverID string))
+	// SetAgentInstancesDroppedHook is the same conduit for a definition write
+	// that drops an agent container's live instances:
+	// portal.Service.SetAgentInstancesDroppedHook, called once by cmd/gateway
+	// with the Server's EndAgentSessionsInstanceLost.
+	SetAgentInstancesDroppedHook func(func(containerID string))
 	// SetMcpChangedHook is the same conduit for MCP list changes:
 	// portal.Service.SetMcpChangedHook, called once by cmd/gateway with the
 	// Server's NotifyMcpChanged.

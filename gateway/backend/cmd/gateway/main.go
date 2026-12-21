@@ -440,6 +440,11 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetWorkloadDocumentChangedHook != nil {
 		deps.SetWorkloadDocumentChangedHook(srv.PushWorkloadDocument)
 	}
+	// A definition write that drops an agent container's instances ends its
+	// sessions instance_lost through the Server's hub, wired the same way.
+	if deps.SetAgentInstancesDroppedHook != nil {
+		deps.SetAgentInstancesDroppedHook(srv.EndAgentSessionsInstanceLost)
+	}
 	// MCP list changes reach the open listen streams through the Server's
 	// notifier, wired here for the same reason.
 	if deps.SetMcpChangedHook != nil {
@@ -1219,6 +1224,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetRuntimeConfigChangedHook:     portalService.SetRuntimeConfigChangedHook,
 		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
+		SetAgentInstancesDroppedHook:    portalService.SetAgentInstancesDroppedHook,
 		SetMcpChangedHook:               portalService.SetMcpChangedHook,
 		SetMcpProviderBlockedAt:         portalService.SetMcpProviderBlockedAt,
 		SetBenchmarkReservationHook:     portalService.SetBenchmarkReservationHook,

@@ -42,9 +42,10 @@ func (s *Server) newAgentHubDeps() acphub.Deps {
 		MCPForSession: func(ctx context.Context, sess routing.AgentSession) bool {
 			return s.Portal.AgentSessionMCP(ctx, sess)
 		},
-		PublicURL:   s.PublicURL,
-		InstanceKey: AgentInstanceKey,
-		Logger:      slog.Default(),
+		PublicURL:       s.PublicURL,
+		InstanceKey:     AgentInstanceKey,
+		ServerAgentLost: s.agentServerLost,
+		Logger:          slog.Default(),
 	}
 }
 

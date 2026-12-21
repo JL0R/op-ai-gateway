@@ -717,6 +717,7 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 	if err != nil {
 		return AgentTemplateDTO{}, err
 	}
+	drop := s.agentDropCheckOf(ctx, c)
 	previousServer := c.ServerID
 	c.Name, c.ServerID, c.Image, c.Args, c.Env = t.Name, server.ID, req.Image, req.Args, req.Env
 	c.MemoryMB, c.CPUMillis, c.IdleTimeoutSeconds = req.MemoryMB, req.CPUMillis, req.IdleTimeoutSeconds
@@ -737,6 +738,7 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 		}
 		return AgentTemplateDTO{}, err
 	}
+	s.dropIfChanged(ctx, drop, c)
 	s.workloadDocumentChanged(server.ID)
 	if previousServer != server.ID {
 		s.workloadDocumentChanged(previousServer)
@@ -762,6 +764,7 @@ func (s *Service) DeleteAgentTemplate(ctx context.Context, principal auth.Token,
 		}
 		return err
 	}
+	s.dropAgentInstances(c)
 	s.workloadDocumentChanged(c.ServerID)
 	return nil
 }

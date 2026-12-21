@@ -64,6 +64,8 @@ type agentStreamConn struct {
 	// access log's (trusted proxies included); the zero value when unknown. The
 	// registry keeps it for RecentAddrs.
 	addr netip.Addr
+	// connectedAt is when the registry added the connection (reconnectedSince).
+	connectedAt time.Time
 }
 
 // newAgentStreamConn wraps a real, already-upgraded connection with the
@@ -250,6 +252,7 @@ func (r *AgentStreamRegistry) add(serverID string, c *agentStreamConn) {
 		set = make(map[*agentStreamConn]struct{})
 		r.conns[serverID] = set
 	}
+	c.connectedAt = r.clock()
 	set[c] = struct{}{}
 	r.noteAddr(serverID, c.addr)
 }

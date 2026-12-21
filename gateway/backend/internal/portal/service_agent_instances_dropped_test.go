@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"op-ai-gateway/internal/routing"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// testNextImage is another pinned image than testContainerImage.
+const testNextImage = "registry.example.test/team/app@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+// dropRecorder records, in order, the agent-instances-dropped hook ("drop:<container>")
+// and the workload document push ("doc:<server>").
+type dropRecorder struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func recordDrops(x *mcpContainerFixture) *dropRecorder {
+	r := &dropRecorder{}
+	x.s.SetAgentInstancesDroppedHook(func(containerID string) { r.add("drop:" + containerID) })
+	x.s.SetWorkloadContainerDocumentChangedHook(func(serverID string) { r.add("doc:" + serverID) })
+	return r
+}
+
+func (r *dropRecorder) add(e string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, e)
+}
+
+// take returns the events since the last take and forgets them.
+func (r *dropRecorder) take() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.events
+	r.events = nil
+	return out
+}
+
+// dropsBeforePush fails unless events hold exactly one drop for containerID and it
+// precedes every document push.
+func dropsBeforePush(t *testing.T, events []string, containerID string) {
+	t.Helper()
+	drop := slices.Index(events, "drop:"+containerID)
+	if drop < 0 || slices.IndexFunc(events, func(e string) bool { return strings.HasPrefix(e, "drop:") }) != drop ||
+		slices.IndexFunc(events[drop+1:], func(e string) bool { return strings.HasPrefix(e, "drop:") }) >= 0 {
+		t.Fatalf("events %v, want exactly one drop:%s", events, containerID)
+	}
+	for _, e := range events[:drop] {
+		if strings.HasPrefix(e, "doc:") {
+			t.Fatalf("events %v: the document was pushed before the drop", events)
+		}
+	}
+	if !slices.ContainsFunc(events[drop:], func(e string) bool { return strings.HasPrefix(e, "doc:") }) {
+		t.Fatalf("events %v: no document push after the drop", events)
+	}
+}
+
+func noDrop(t *testing.T, events []string) {
+	t.Helper()
+	if slices.ContainsFunc(events, func(e string) bool { return strings.HasPrefix(e, "drop:") }) {
+		t.Fatalf("events %v, want no drop", events)
+	}
+}
+
+// A template save that changes the container's spec hash drops the live instances, so
+// the gateway is told before the new document goes out (and ends the sessions
+// instance_lost, spec §7); a save that leaves the hash alone drops nothing.
+func TestAgentTemplateSpecChangeDropsInstances(t *testing.T) {
+	x := newAgentTemplateFixture(t)
+	dto := x.create(t, x.wlCM, x.input("drops"))
+	r := recordDrops(x.mcpContainerFixture)
+
+	t.Run("no spec change", func(t *testing.T) {
+		upd := dto.Input()
+		registry := testRegistryAuth
+		upd.Name, upd.MaxSessions, upd.IdleTimeoutSeconds, upd.MaxSessionSeconds = "Renamed", 3, 600, 3600
+		upd.StartupTimeoutSeconds, upd.RegistryAuth, upd.ApprovalWaitSeconds = 90, &registry, 120
+		if _, err := x.s.UpdateAgentTemplate(x.ctx, x.wlCM, dto.ID, upd); err != nil {
+			t.Fatal(err)
+		}
+		events := r.take()
+		noDrop(t, events)
+		if !slices.Contains(events, "doc:"+x.wl.ID) {
+			t.Fatalf("events %v: the document was not pushed", events)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		edit func(*AgentTemplateInput)
+	}{
+		{"image", func(in *AgentTemplateInput) { in.Image = testNextImage }},
+		{"env", func(in *AgentTemplateInput) { in.Env = map[string]string{"MODE": "fast"} }},
+		{"args", func(in *AgentTemplateInput) { in.Args = []string{"--verbose"} }},
+		{"memory", func(in *AgentTemplateInput) { in.MemoryMB = 512 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cur, err := x.s.GetAgentTemplate(x.ctx, x.wlCM, dto.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			upd := cur.Input()
+			tc.edit(&upd)
+			if _, err := x.s.UpdateAgentTemplate(x.ctx, x.wlCM, dto.ID, upd); err != nil {
+				t.Fatal(err)
+			}
+			dropsBeforePush(t, r.take(), dto.ContainerID)
+		})
+	}
+	t.Run("delete", func(t *testing.T) {
+		if err := x.s.DeleteAgentTemplate(x.ctx, x.wlCM, dto.ID); err != nil {
+			t.Fatal(err)
+		}
+		dropsBeforePush(t, r.take(), dto.ContainerID)
+	})
+}
+
+// The generic container routes can edit an agent definition too; the same rule holds
+// there, and a non-agent container never reports a drop.
+func TestAgentContainerGenericPathDropsInstances(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	noPort := func(r *WorkloadContainerRequest) { r.Port = nil }
+	c := x.container(t, routing.WorkloadTypeAgent, noPort)
+	generic := x.container(t, routing.WorkloadTypeGeneric, nil)
+	r := recordDrops(x)
+	agentReq := func(edit func(*WorkloadContainerRequest)) WorkloadContainerRequest {
+		req := validContainerRequest(x.wl.ID)
+		req.Name, req.WorkloadType, req.Port = c.Name, routing.WorkloadTypeAgent, nil
+		if edit != nil {
+			edit(&req)
+		}
+		return req
+	}
+
+	if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.wlCM, c.ID, agentReq(func(q *WorkloadContainerRequest) { q.IdleTimeoutSeconds = 900 })); err != nil {
+		t.Fatal(err)
+	}
+	noDrop(t, r.take())
+	if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.wlCM, c.ID, agentReq(func(q *WorkloadContainerRequest) { q.Image = testNextImage })); err != nil {
+		t.Fatal(err)
+	}
+	dropsBeforePush(t, r.take(), c.ID)
+	if _, err := x.s.SetWorkloadContainerSecrets(x.ctx, x.wlCM, c.ID, map[string]string{"TOKEN": "v1"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	dropsBeforePush(t, r.take(), c.ID)
+
+	genReq := validContainerRequest(x.wl.ID)
+	genReq.Name, genReq.Image = generic.Name, testNextImage
+	if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.wlCM, generic.ID, genReq); err != nil {
+		t.Fatal(err)
+	}
+	noDrop(t, r.take())
+
+	if err := x.s.DeleteWorkloadContainer(x.ctx, x.wlCM, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	dropsBeforePush(t, r.take(), c.ID)
+}
