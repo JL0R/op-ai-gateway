@@ -6,7 +6,10 @@ package acphub
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/storeerr"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -29,9 +32,11 @@ func noMoreEnds(t *testing.T, fe *testFrontend) {
 }
 
 // A dropped container definition (a spec-hash change saved in the portal) ends the
-// sessions on that container instance_lost. The end is queued before the call returns,
-// so the relay EOF of the dropped instance, which can only follow, finds the session
-// ending and writes no instance_crashed.
+// sessions on that container instance_lost. The end is queued before StopContainer
+// returns, so the relay EOF of the dropped instance, which can only follow, is handled
+// after the session began ending and writes no instance_crashed. The session goroutine
+// is held while StopContainer runs and the relay breaks, so the EOF is queued right
+// behind the end: an end posted any later (from a goroutine, say) would lose to it.
 func TestStopContainerEndsInstanceLost(t *testing.T) {
 	f := newFixture(t, nil)
 	s, a := f.start()
@@ -52,11 +57,35 @@ func TestStopContainerEndsInstanceLost(t *testing.T) {
 	if _, err := f.hub.StopContainer("wc_1", "bogus"); !errors.Is(err, ErrInvalidEndReason) {
 		t.Fatalf("bogus reason: %v", err)
 	}
+	sess, err := f.hub.lookup(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = sess.call(context.Background(), func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	recv(t, entered, "the session goroutine held")
 	n, err := f.hub.StopContainer("wc_1", routing.AgentEndInstanceLost)
 	if err != nil || n != 1 {
+		close(release)
 		t.Fatalf("StopContainer = %d, %v; want 1 session", n, err)
 	}
-	a.kill() // the instance drops right after the save
+	// The end is queued already: StopContainer returned with it in the mailbox.
+	sess.mbMu.Lock()
+	queued := len(sess.mbItems)
+	sess.mbMu.Unlock()
+	if queued != 1 {
+		close(release)
+		t.Fatalf("%d closures queued when StopContainer returned, want the end", queued)
+	}
+	a.kill()                // the instance drops right after the save
+	waitMailbox(t, sess, 2) // the queued end, then the EOF
+	close(release)
 
 	if e := fe.next(t, endedEvent); e.State != routing.AgentStateEnded || e.EndReason != routing.AgentEndInstanceLost {
 		t.Fatalf("end %+v", e)
@@ -75,6 +104,24 @@ func TestStopContainerEndsInstanceLost(t *testing.T) {
 	}
 	if n, err := f.hub.StopContainer("wc_1", routing.AgentEndInstanceLost); err != nil || n != 0 {
 		t.Fatalf("second StopContainer = %d, %v; want 0", n, err)
+	}
+}
+
+// waitMailbox waits until at least n closures are queued for the session goroutine.
+func waitMailbox(t *testing.T, s *session, n int) {
+	t.Helper()
+	deadline := time.Now().Add(testWait)
+	for {
+		s.mbMu.Lock()
+		got := len(s.mbItems)
+		s.mbMu.Unlock()
+		if got >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d closures queued, want %d", got, n)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -103,14 +150,14 @@ func (p *probeRecorder) fn(_ context.Context, containerID string, since time.Tim
 }
 
 // relayEOFWith starts a session whose ServerAgent probe answers lost, kills the agent,
-// checks that a prompt is refused while the end is being decided, and returns the
-// terminal event once the settle delay has passed.
+// checks that a prompt is refused as not ready while the end is being decided, and
+// returns the terminal event once the settle delay has passed. The probe must be asked
+// about the time shortly before the EOF, not about when the relay opened.
 func relayEOFWith(t *testing.T, lost bool) (*fixture, *probeRecorder, routing.AgentSession, Event) {
 	t.Helper()
 	f := newFixture(t, nil)
 	probe := newProbe(lost)
 	f.hub.d.ServerAgentLost = probe.fn
-	openedAt := f.clock.Now()
 	s, a := f.start()
 	fe := newFrontend("portal")
 	_, detach, err := f.hub.Attach(s.ID, fe)
@@ -118,9 +165,11 @@ func relayEOFWith(t *testing.T, lost bool) (*fixture, *probeRecorder, routing.Ag
 		t.Fatal(err)
 	}
 	t.Cleanup(detach)
+	f.clock.Advance(time.Hour) // the session lived a while before the relay broke
+	eofAt := f.clock.Now()
 	a.kill()
 	f.clock.WaitWaiter(t, instanceLossSettle)
-	if err := f.hub.Prompt(f.ctx, s.ID, fe.ID(), nil); !errors.Is(err, ErrSessionEnded) {
+	if err := f.hub.Prompt(f.ctx, s.ID, fe.ID(), nil); !errors.Is(err, ErrNotReady) {
 		t.Fatalf("prompt while the end is decided: %v", err)
 	}
 	f.clock.Advance(instanceLossSettle)
@@ -129,8 +178,8 @@ func relayEOFWith(t *testing.T, lost bool) (*fixture, *probeRecorder, routing.Ag
 	noMoreEnds(t, fe)
 	probe.mu.Lock()
 	defer probe.mu.Unlock()
-	if probe.cid != "wc_1" || !probe.since.Equal(openedAt) {
-		t.Fatalf("probe asked for %q since %v, want wc_1 since %v", probe.cid, probe.since, openedAt)
+	if want := eofAt.Add(-lossReconnectMargin); probe.cid != "wc_1" || !probe.since.Equal(want) {
+		t.Fatalf("probe asked for %q since %v, want wc_1 since %v (the EOF less the margin)", probe.cid, probe.since, want)
 	}
 	return f, probe, s, e
 }
@@ -179,5 +228,114 @@ func TestStopDuringInstanceLossSettleWins(t *testing.T) {
 	case <-probe.called:
 		t.Fatal("the probe ran for an ended session")
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// The rule the gateway applies, run against the time the hub passes: a ServerAgent
+// whose stream reconnected after the relay opened but well before the EOF, and stayed
+// connected, is healthy. Two shapes: a stream blip an hour into the session, and a
+// recovered session whose relay reopened (after a gateway restart) before the stream
+// reconnected. A later plain crash in either ends instance_crashed.
+func TestPlainCrashAfterEarlierReconnectEndsInstanceCrashed(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reconnectedIn time.Duration // after the relay opened
+	}{
+		{"a stream blip during the session", 30 * time.Minute},
+		{"the stream reconnects after a recovered relay reopened", 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			openedAt := f.clock.Now()
+			reconnectedAt := openedAt.Add(tc.reconnectedIn)
+			called := make(chan struct{}, 1)
+			f.hub.d.ServerAgentLost = func(_ context.Context, _ string, since time.Time) bool {
+				called <- struct{}{}
+				return reconnectedAt.After(since) // connected now; lost only if it reconnected since
+			}
+			s, a := f.start()
+			f.clock.Advance(time.Hour)
+			a.kill()
+			f.clock.WaitWaiter(t, instanceLossSettle)
+			f.clock.Advance(instanceLossSettle)
+			recv(t, called, "probe")
+			f.waitState(s.ID, routing.AgentStateEnded)
+			if row := f.row(s.ID); row.EndReason != routing.AgentEndInstanceCrashed {
+				t.Fatalf("row %+v, want instance_crashed", row)
+			}
+		})
+	}
+}
+
+// goneRowStore is the memory store with the session rows deleted underneath the hub
+// (the cascade of a template, container or chat delete).
+type goneRowStore struct {
+	*routing.MemoryStore
+}
+
+func (goneRowStore) UpdateAgentSession(context.Context, routing.AgentSession) error {
+	return storeerr.ErrNotFound
+}
+
+// levelRecorder is a slog handler that keeps each record's level and message.
+type levelRecorder struct {
+	mu   sync.Mutex
+	recs []slog.Record
+}
+
+func (r *levelRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (r *levelRecorder) Handle(_ context.Context, rec slog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recs = append(r.recs, rec)
+	return nil
+}
+func (r *levelRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *levelRecorder) WithGroup(string) slog.Handler      { return r }
+
+// A session ended by the delete that cascaded its row away has nothing to record: the
+// failed save is expected and logged at debug level, never as an error.
+func TestEndAfterCascadedDeleteIsNotAnError(t *testing.T) {
+	f := newFixture(t, nil)
+	logs := &levelRecorder{}
+	f.hub.log = slog.New(logs)
+	s, _ := f.start()
+	f.hub.d.Store = goneRowStore{f.store}
+	if n, err := f.hub.StopContainer("wc_1", routing.AgentEndInstanceLost); err != nil || n != 1 {
+		t.Fatalf("StopContainer = %d, %v", n, err)
+	}
+	f.waitState(s.ID, routing.AgentStateEnded)
+	waitGone(t, f.hub, s.ID)
+	logs.mu.Lock()
+	defer logs.mu.Unlock()
+	sawDebug := false
+	for _, rec := range logs.recs {
+		if rec.Level >= slog.LevelError {
+			t.Fatalf("error logged: %q", rec.Message)
+		}
+		if rec.Level == slog.LevelDebug && strings.Contains(rec.Message, "row gone") {
+			sawDebug = true
+		}
+	}
+	if !sawDebug {
+		t.Fatal("no debug record for the gone row")
+	}
+}
+
+// waitGone waits until the session left the hub's live set (end has finished).
+func waitGone(t *testing.T, h *Hub, id string) {
+	t.Helper()
+	deadline := time.Now().Add(testWait)
+	for {
+		h.mu.Lock()
+		_, live := h.sessions[id]
+		h.mu.Unlock()
+		if !live {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("session %s still live", id)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

@@ -10,40 +10,80 @@ import (
 	"time"
 )
 
+// reconnectMargin mirrors the hub's lossReconnectMargin: the hub asks about the time
+// this long before the relay's EOF.
+const reconnectMargin = 5 * time.Second
+
 // A ServerAgent counts as lost since a time when it has no stream connection now, or
-// its newest connection was opened after that time (it reconnected; a restart
-// force-removes every instance at adoption). A connection older than the time, still
-// open, is a healthy ServerAgent.
+// its newest connection was opened after that time. The hub passes a time just before
+// the relay's EOF, so only a drop or reconnect that came with the EOF counts: a restart
+// takes the relay and the stream down together. A reconnect long before the EOF (a
+// blip, or the reconnect after a gateway restart that follows a recovered relay) with
+// the stream still up is a healthy ServerAgent, and the crash stays instance_crashed.
 func TestAgentStreamRegistryReconnectedSince(t *testing.T) {
-	r := NewAgentStreamRegistry()
-	now := time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
-	r.now = func() time.Time { return now }
-	if !r.reconnectedSince("srv_a", now) {
-		t.Fatal("no connection: want lost")
+	base := time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
+	type step struct {
+		at     time.Duration // after the relay opened (base)
+		add    string        // a connection name to add, or "" for none
+		remove string        // a connection name to remove
 	}
-	old := &agentStreamConn{}
-	r.add("srv_a", old)
-	since := now.Add(time.Minute)
-	now = now.Add(2 * time.Minute)
-	if r.reconnectedSince("srv_a", since) {
-		t.Fatal("the connection predates since and is open: want healthy")
-	}
-	if !r.reconnectedSince("srv_b", since) {
-		t.Fatal("another server without a connection: want lost")
-	}
-	r.remove("srv_a", old)
-	if !r.reconnectedSince("srv_a", since) {
-		t.Fatal("the stream dropped: want lost")
-	}
-	r.add("srv_a", old)
-	fresh := &agentStreamConn{}
-	now = now.Add(time.Minute)
-	r.add("srv_a", fresh)
-	if !r.reconnectedSince("srv_a", since) {
-		t.Fatal("a connection opened after since (the agent reconnected): want lost")
+	for _, tc := range []struct {
+		name  string
+		steps []step
+		eofAt time.Duration
+		want  bool
+	}{
+		{name: "never connected", eofAt: time.Hour, want: true},
+		{name: "connected before the relay, still up", steps: []step{{at: -time.Minute, add: "a"}}, eofAt: time.Hour},
+		{
+			name:  "a blip during the session, reconnected long before the EOF",
+			steps: []step{{at: -time.Minute, add: "a"}, {at: 30 * time.Minute, remove: "a"}, {at: 30*time.Minute + time.Second, add: "b"}},
+			eofAt: time.Hour,
+		},
+		{
+			name:  "recovery: the relay reopened before the stream reconnected",
+			steps: []step{{at: 5 * time.Second, add: "a"}},
+			eofAt: time.Hour,
+		},
+		{
+			name:  "restart: the stream dropped with the EOF and is not back",
+			steps: []step{{at: -time.Minute, add: "a"}, {at: time.Hour, remove: "a"}},
+			eofAt: time.Hour, want: true,
+		},
+		{
+			name:  "restart: the stream dropped with the EOF and reconnected",
+			steps: []step{{at: -time.Minute, add: "a"}, {at: time.Hour, remove: "a"}, {at: time.Hour + time.Second, add: "b"}},
+			eofAt: time.Hour, want: true,
+		},
+		{
+			name:  "restart: the new stream is in while the old one is not reaped yet",
+			steps: []step{{at: -time.Minute, add: "a"}, {at: time.Hour + time.Second, add: "b"}},
+			eofAt: time.Hour, want: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewAgentStreamRegistry()
+			now := base
+			r.now = func() time.Time { return now }
+			conns := map[string]*agentStreamConn{}
+			for _, st := range tc.steps {
+				now = base.Add(st.at)
+				if st.add != "" {
+					conns[st.add] = &agentStreamConn{}
+					r.add("srv_a", conns[st.add])
+				}
+				if st.remove != "" {
+					r.remove("srv_a", conns[st.remove])
+				}
+			}
+			since := base.Add(tc.eofAt).Add(-reconnectMargin)
+			if got := r.reconnectedSince("srv_a", since); got != tc.want {
+				t.Fatalf("reconnectedSince = %v, want %v", got, tc.want)
+			}
+		})
 	}
 	var nilReg *AgentStreamRegistry
-	if nilReg.reconnectedSince("srv_a", since) {
+	if nilReg.reconnectedSince("srv_a", base) {
 		t.Fatal("a nil registry cannot tell: want healthy")
 	}
 }
@@ -74,7 +114,25 @@ func TestAgentServerLostResolvesTheContainer(t *testing.T) {
 	}
 }
 
-// The portal's drop hook reaches the hub; without a hub it is a no-op.
-func TestEndAgentSessionsInstanceLostWithoutHub(t *testing.T) {
+// stopRecorder is the hub as EndAgentSessionsInstanceLost sees it.
+type stopRecorder struct {
+	containerID, reason string
+	calls               int
+}
+
+func (r *stopRecorder) StopContainer(containerID, reason string) (int, error) {
+	r.calls++
+	r.containerID, r.reason = containerID, reason
+	return 1, nil
+}
+
+// The portal's drop hook reaches the hub with the container and instance_lost;
+// without a hub it is a no-op.
+func TestEndAgentSessionsInstanceLostReachesTheHub(t *testing.T) {
+	rec := &stopRecorder{}
+	endAgentSessionsInstanceLost(rec, "ctr_agent")
+	if rec.calls != 1 || rec.containerID != "ctr_agent" || rec.reason != routing.AgentEndInstanceLost {
+		t.Fatalf("hub got %+v, want one StopContainer(ctr_agent, instance_lost)", *rec)
+	}
 	(&Server{}).EndAgentSessionsInstanceLost("ctr_agent")
 }

@@ -16,8 +16,8 @@ import (
 // workload document goes out (EndAgentSessionsInstanceLost), and the hub asks, when a
 // relay ends on its own, whether the instance's ServerAgent was lost meanwhile
 // (agentServerLost): a ServerAgent restart force-removes every instance at adoption.
-// The ServerAgent protocol carries no restart marker, so a stream that dropped, or
-// connected anew after the relay opened, is what counts as lost.
+// The ServerAgent protocol carries no restart marker, so a stream that is gone, or
+// connected anew just before or after the relay's EOF, is what counts as lost.
 
 // EndAgentSessionsInstanceLost queues the end of every live session on the agent
 // container definition containerID with instance_lost. It is the portal's
@@ -26,7 +26,16 @@ func (s *Server) EndAgentSessionsInstanceLost(containerID string) {
 	if s.AgentHub == nil {
 		return
 	}
-	n, err := s.AgentHub.StopContainer(containerID, routing.AgentEndInstanceLost)
+	endAgentSessionsInstanceLost(s.AgentHub, containerID)
+}
+
+// agentContainerStopper is the slice of the hub EndAgentSessionsInstanceLost uses.
+type agentContainerStopper interface {
+	StopContainer(containerID, reason string) (int, error)
+}
+
+func endAgentSessionsInstanceLost(hub agentContainerStopper, containerID string) {
+	n, err := hub.StopContainer(containerID, routing.AgentEndInstanceLost)
 	if err != nil {
 		slog.Error("agents: end the sessions of a dropped definition", "container", containerID, "error", err)
 		return
@@ -37,7 +46,7 @@ func (s *Server) EndAgentSessionsInstanceLost(containerID string) {
 }
 
 // agentServerLost is the hub's ServerAgentLost: the ServerAgent of containerID's server
-// has no stream connection, or connected anew after since. A container it cannot
+// has no stream connection, or connected anew after since (just before the relay's EOF). A container it cannot
 // resolve is undecidable and answers false (the session ends instance_crashed).
 func (s *Server) agentServerLost(ctx context.Context, containerID string, since time.Time) bool {
 	if s.Routes == nil {

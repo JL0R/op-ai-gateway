@@ -11,6 +11,7 @@ import (
 	"io"
 	"op-ai-gateway/internal/acp"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/storeerr"
 	"strings"
 	"sync"
 	"time"
@@ -75,10 +76,8 @@ type session struct {
 	lastActivity  time.Time
 
 	// relayGone: the relay ended on its own and the end reason is being decided
-	// (instanceLossSettle); no new turn starts meanwhile. connOpenedAt is when the
-	// current relay was opened (ServerAgentLost's since).
-	relayGone    bool
-	connOpenedAt time.Time
+	// (instanceLossSettle); no new turn starts meanwhile (ErrNotReady).
+	relayGone bool
 
 	turn     *ChatMessage // the live assistant message while a turn runs
 	turnGen  int
@@ -243,14 +242,13 @@ func elicitationMode(params json.RawMessage) string {
 // openConn wraps the relay in an ACP connection owned by the session. It returns nil when
 // the session ended meanwhile (the connection is then closed).
 func (s *session) openConn(rwc io.ReadWriteCloser) *acp.Conn {
-	opened := s.h.d.Now()
 	conn := acp.NewConn(rwc, connHandler{s}, acp.Options{Logger: s.h.log})
 	if !s.post(func() {
 		if s.ending {
 			_ = conn.Close()
 			return
 		}
-		s.conn, s.connOpenedAt = conn, opened
+		s.conn = conn
 	}) {
 		_ = conn.Close()
 		return nil
@@ -280,11 +278,13 @@ func (s *session) onConnDone(conn *acp.Conn) {
 }
 
 // onRelayEnded ends a session whose relay ended on its own: instance_lost when its
-// ServerAgent was lost meanwhile (a restart force-removes every instance at adoption, spec
+// ServerAgent went down with it (a restart force-removes every instance at adoption, spec
 // §7), else instance_crashed. The ServerAgent's stream drops with the same process exit, but
 // not necessarily before the relay, so ServerAgentLost is asked only after
-// instanceLossSettle, once the stream registry has seen that drop. A stop meanwhile wins.
-// Session goroutine only.
+// instanceLossSettle, once the stream registry has seen that drop, and about the time just
+// before the EOF (lossReconnectMargin earlier): a stream that reconnected long before the
+// EOF (a network blip, or the reconnect after a gateway restart) and stayed up is a healthy
+// ServerAgent. A stop meanwhile wins. Session goroutine only.
 func (s *session) onRelayEnded() {
 	probe := s.h.d.ServerAgentLost
 	if probe == nil {
@@ -292,7 +292,7 @@ func (s *session) onRelayEnded() {
 		return
 	}
 	s.relayGone = true
-	containerID, since := s.containerID, s.connOpenedAt
+	containerID, since := s.containerID, s.h.d.Now().Add(-lossReconnectMargin)
 	settle := s.h.d.After(instanceLossSettle)
 	go func() {
 		select {
@@ -770,9 +770,9 @@ func (s *session) cancelPending() {
 
 func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.ContentBlock) (int, error) {
 	switch {
-	case s.ending, s.relayGone:
+	case s.ending:
 		return 0, ErrSessionEnded
-	case !s.ready:
+	case !s.ready, s.relayGone:
 		return 0, ErrNotReady
 	case s.row.State != routing.AgentStateReady:
 		return 0, ErrBusy
@@ -956,7 +956,13 @@ func (s *session) notifyState() {
 func (s *session) save() {
 	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
 	defer cancel()
-	if err := s.h.d.Store.UpdateAgentSession(ctx, s.row); err != nil {
+	err := s.h.d.Store.UpdateAgentSession(ctx, s.row)
+	switch {
+	case errors.Is(err, storeerr.ErrNotFound):
+		// The row cascaded away with its template, chat, user or parent token: a
+		// session ended by that delete has nothing left to record.
+		s.h.log.Debug("acphub: session row gone", "session", s.id)
+	case err != nil:
 		s.h.log.Error("acphub: save session", "session", s.id, "err", err)
 	}
 }

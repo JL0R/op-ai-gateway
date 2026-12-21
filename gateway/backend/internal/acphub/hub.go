@@ -148,11 +148,12 @@ type Deps struct {
 	MCPForSession func(ctx context.Context, s routing.AgentSession) bool
 	// InstanceKey is the router instance key of a session (gateway.AgentInstanceKey).
 	InstanceKey func(containerID, userID, sessionID string) string
-	// ServerAgentLost reports whether the ServerAgent that runs containerID has been
-	// disconnected, or connected anew, since the given time (when the session's relay
-	// opened). A ServerAgent restart force-removes every instance at adoption, so a relay
-	// that ends while it is true ends the session instance_lost instead of
-	// instance_crashed. nil, or an undecidable lookup answered false: instance_crashed.
+	// ServerAgentLost reports whether the ServerAgent that runs containerID is
+	// disconnected now, or connected anew after the given time (just before the relay
+	// ended, see onRelayEnded). A ServerAgent restart force-removes every instance at
+	// adoption, so a relay that ends while it is true ends the session instance_lost
+	// instead of instance_crashed. nil, or an undecidable lookup answered false:
+	// instance_crashed.
 	ServerAgentLost func(ctx context.Context, containerID string, since time.Time) bool
 	Now             func() time.Time
 	// After is time.After; tests replace it to drive the timers.
@@ -169,6 +170,7 @@ const (
 	connEndGrace        = 5 * time.Second
 	instanceLossSettle  = 2 * time.Second // see onRelayEnded
 	lossProbeTimeout    = 10 * time.Second
+	lossReconnectMargin = 5 * time.Second // see onRelayEnded
 	dialAttemptTimeout  = 30 * time.Second
 	parentCheckTimeout  = 10 * time.Second
 	chatTimeout         = 10 * time.Second
