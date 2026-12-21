@@ -6,6 +6,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"op-ai-gateway/internal/acp"
@@ -63,9 +64,60 @@ func (s *Server) handlePortalAgentSessionItem(w http.ResponseWriter, r *http.Req
 			return
 		}
 		s.stopAgentSession(w, r, token, parts[0])
+	case len(parts) == 2 && parts[0] != "" && parts[1] == "config":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		s.setAgentSessionConfig(w, r, token, parts[0])
 	default:
 		writeJSON(w, http.StatusNotFound, apierror.Response("portal.not_found", "not found", ""))
 	}
+}
+
+// agentConfigRequest is POST /api/portal/agents/sessions/{id}/config: one session config
+// option (model, mode, effort, ...) and the value to set, as the agent offers them.
+type agentConfigRequest struct {
+	ConfigID string `json:"config_id"`
+	Value    string `json:"value"`
+}
+
+// setAgentSessionConfig forwards session/set_config_option for the caller's own session
+// bound to a chat (spec §3: the options are kept in the session and settable from any
+// frontend). A session of anyone else, or one without a chat, is 404 like an unknown one; an
+// option or value the agent refuses is 400 agents.config_option_invalid.
+func (s *Server) setAgentSessionConfig(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	var req agentConfigRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil || req.ConfigID == "" {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "config_id and value are required", ""))
+		return
+	}
+	if s.AgentHub == nil || s.Routes == nil {
+		writeAgentSessionError(w, errAgentHubUnavailable)
+		return
+	}
+	sess, err := s.Routes.AgentSessionByID(r.Context(), id)
+	if isStoreNotFound(err) || (err == nil && (sess.UserID != token.UserID || sess.ChatID == "")) {
+		writeAgentSessionError(w, portal.ErrAgentSessionNotFound)
+		return
+	}
+	if err != nil {
+		writeAgentSessionError(w, err)
+		return
+	}
+	if !agentSessionLive(sess) {
+		writeAgentSessionError(w, acphub.ErrSessionEnded)
+		return
+	}
+	if err := s.AgentHub.SetConfigOption(r.Context(), sess.ID, req.ConfigID, req.Value); err != nil {
+		var rpc *acp.RPCError
+		if errors.As(err, &rpc) {
+			writeJSON(w, http.StatusBadRequest, apierror.Response("agents.config_option_invalid", "the agent refused the option or its value", ""))
+			return
+		}
+		writeAgentSessionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) stopAgentSession(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {

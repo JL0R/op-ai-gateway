@@ -74,6 +74,23 @@
     ]}
   },
   {
+    "name": "plan with empty entries",
+    "updates": [
+      {"sessionUpdate": "plan", "entries": []}
+    ],
+    "changed": [true],
+    "turn": {"messages": [{"role": "assistant", "content": "", "plan": []}]}
+  },
+  {
+    "name": "text block with a non-string text is not applied",
+    "updates": [
+      {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": 5}},
+      {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}
+    ],
+    "changed": [false, true],
+    "turn": {"messages": [{"role": "assistant", "content": "ok"}]}
+  },
+  {
     "name": "session state kinds",
     "updates": [
       {"sessionUpdate": "available_commands_update", "availableCommands": [{"name": "init", "description": "Init"}]},

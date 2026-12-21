@@ -43,6 +43,8 @@ type chatFakeAgent struct {
 	// capabilities it reports in initialize.
 	modes      chan string
 	promptCaps acp.PromptCapabilities
+	// configs receives every session/set_config_option; only the option "model" exists.
+	configs chan acp.SetConfigOptionRequest
 }
 
 func (a *chatFakeAgent) HandleNotification(_ context.Context, method string, _ json.RawMessage) {
@@ -70,6 +72,16 @@ func (a *chatFakeAgent) HandleRequest(ctx context.Context, method string, params
 			a.modes <- req.ModeID
 		}
 		return struct{}{}, nil
+	case acp.MethodSessionSetConfig:
+		var req acp.SetConfigOptionRequest
+		_ = json.Unmarshal(params, &req)
+		if req.ConfigID != "model" {
+			return nil, &acp.RPCError{Code: -32602, Message: "unknown option"}
+		}
+		if a.configs != nil {
+			a.configs <- req
+		}
+		return map[string]any{"configOptions": []any{}}, nil
 	case acp.MethodSessionNew:
 		if a.newReqs != nil {
 			var req acp.NewSessionRequest
@@ -126,6 +138,7 @@ type chatFakeRelay struct {
 	mcpHTTP  bool
 	newReqs  chan acp.NewSessionRequest
 	modes    chan string
+	configs  chan acp.SetConfigOptionRequest
 	caps     acp.PromptCapabilities
 }
 
@@ -144,7 +157,7 @@ func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]stri
 	}
 	hubSide, agentSide := net.Pipe()
 	r.mu.Lock()
-	a := &chatFakeAgent{prompts: r.prompts, canceled: r.canceled, mcpHTTP: r.mcpHTTP, newReqs: r.newReqs, modes: r.modes, promptCaps: r.caps}
+	a := &chatFakeAgent{prompts: r.prompts, canceled: r.canceled, mcpHTTP: r.mcpHTTP, newReqs: r.newReqs, modes: r.modes, promptCaps: r.caps, configs: r.configs}
 	r.mu.Unlock()
 	r.mu.Lock()
 	a.prompt = r.prompt
@@ -869,4 +882,55 @@ func TestAgentChatCancelEndsTheTurn(t *testing.T) {
 		rec := doJSON(t, x.srv, x.owner, http.MethodPost, path, "")
 		return rec.Code == http.StatusNotFound
 	})
+}
+
+// The config route sets an option of the caller's own session; a stranger's session is as
+// unknown, an ended one is 409 and an option the agent refuses is 400.
+func TestAgentSessionConfigRoute(t *testing.T) {
+	x := newAgentChatEnv(t)
+	x.relay.configs = make(chan acp.SetConfigOptionRequest, 4)
+	chatID := x.newChat(t, x.owner)
+	x.startRun(t, chatID, "hi", x.firstSettings())
+	recvPrompt(t, x.relay.prompts)
+	x.waitTurnDone(t, chatID, `"end_turn"`)
+	sessID := x.chatSettings(t, chatID).AgentSessionID
+	path := "/api/portal/agents/sessions/" + sessID + "/config"
+	set := func(cookie *http.Cookie, body string) *httptest.ResponseRecorder {
+		return doJSON(t, x.srv, cookie, http.MethodPost, path, body)
+	}
+
+	if rec := set(x.owner, `{"config_id":"model","value":"gw-model"}`); rec.Code != http.StatusOK {
+		t.Fatalf("owner set = %d %s", rec.Code, rec.Body.String())
+	}
+	select {
+	case got := <-x.relay.configs:
+		if got.ConfigID != "model" || string(got.Value) != `"gw-model"` {
+			t.Fatalf("forwarded %+v", got)
+		}
+	case <-time.After(agentTestWait):
+		t.Fatal("the option was not forwarded")
+	}
+	if rec := set(x.owner, `{"config_id":"nope","value":"x"}`); rec.Code != http.StatusBadRequest || errorCode(t, rec) != "agents.config_option_invalid" {
+		t.Fatalf("unknown option = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := set(x.owner, `{"value":"x"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("no config_id = %d", rec.Code)
+	}
+	if rec := set(x.stranger, `{"config_id":"model","value":"gw-model"}`); rec.Code != http.StatusNotFound || errorCode(t, rec) != "agents.session_not_found" {
+		t.Fatalf("stranger = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// The module off: 409 before anything else.
+	setAgentsSwitch(t, x.settings, false)
+	if rec := set(x.owner, `{"config_id":"model","value":"gw-model"}`); rec.Code != http.StatusConflict || errorCode(t, rec) != "agents.module_disabled" {
+		t.Fatalf("module off = %d %s", rec.Code, rec.Body.String())
+	}
+	setAgentsSwitch(t, x.settings, true)
+
+	if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/agents/sessions/"+sessID+"/stop", ""); rec.Code != http.StatusOK {
+		t.Fatalf("stop = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := set(x.owner, `{"config_id":"model","value":"gw-model"}`); rec.Code != http.StatusConflict || errorCode(t, rec) != "portal.agent_session_ended" {
+		t.Fatalf("ended = %d %s", rec.Code, rec.Body.String())
+	}
 }
