@@ -3740,7 +3740,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) were not counted. The measurer has read the working set since [ADR-151](../09-architecture-decisions.md#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted), which counts mapped model pages. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-153-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-158-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -6629,7 +6629,8 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 `storage_github` ([Storage Servers §11.1](storage-servers.md#111-github-releases)) and
 `install_dedup_hardlinks` ([Storage Servers §17](storage-servers.md#17-the-install-ledger)) and
 `installed_verify` ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)), all six `Since: "0.34.0"`, and `workload_role` ([Workload Servers §5](workload-servers.md#5-the-agent-opt-ins-and-host-detection)), `Since: "0.35.0"`, and `workload_docker` ([Workload Containers](workload-containers.md)), `Since: "0.36.0"`, and `workload_mcp`
-([Workload Containers §4.5](workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances)), `Since: "0.37.0"`
+([Workload Containers §4.5](workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances)), `Since: "0.37.0"`, and `workload_agent`
+([Workload Containers §12](workload-containers.md#12-workload-type-agent)), `Since: "0.38.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -6685,6 +6686,14 @@ MCP container's stdin and stdout at `/c/<id>[/u/<key>]/stdio` (`Upgrade: op-mcp-
 **unconditionally**, like `workload_docker`; the gateway refuses every container MCP server on an agent
 without it (`mcp.agent_unsupported`), because even a shared `jwt` server needs the header move
 ([ADR-169](../09-architecture-decisions.md#adr-169--container-mcp-servers-are-reached-through-the-router-with-a-moved-jwt-header-per-user-instances-are-keyed-by-credentials-version)).
+
+The **agent's** `workload_agent` says its workload router accepts `workload_type: agent` definitions (stdio,
+always per-instance at `/c/<id>/u/<key>/stdio`), stops and removes one instance on `DELETE /c/<id>/u/<key>`
+(`204` once it is gone, `404` for an unknown instance) and reports cumulative `cpu_nanos` and `memory_bytes` on
+the sample's instance entries. It is declared **unconditionally**, like `workload_mcp`; the gateway shows
+`agent_unsupported` for the template of an agent without it
+([Agent Workloads §10](agent-workloads.md#10-the-serveragent),
+[ADR-178](../09-architecture-decisions.md#adr-178--every-session-gets-its-own-instance-instance-stop-is-a-router-operation-and-energy-is-kept-per-instance)).
 
 The **agent's** `runtime_installed_binaries` says it keeps an install ledger, reports the
 `installed_packages` delta and carries out installed-package deletes; it does **not** say that
@@ -7867,6 +7876,13 @@ container logs) and the settings `workload_docker_allowed_images`,
 `workload` block gained `containers` and `host_cpu_busy_nanos`. The gateway gained migration 146; an
 agent without the feature is pushed nothing and its containers read `agent_unsupported`, so no upgrade
 order is needed ([Workload Containers](workload-containers.md)).
+
+**`0.37.0` → `0.38.0` (agent workloads) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `workload_agent` (declared unconditionally, constant `sinceWorkloadAgent`); the workload
+router accepts `workload_type: agent` definitions (normalised to stdio, per-instance, no port), answers
+`DELETE /c/<id>/u/<key>` (`204`, `404` `instance_not_found`, `405` otherwise) and the sample's instance entries
+gained `cpu_nanos` and `memory_bytes`. An agent without the feature is sent nothing the gateway needs from it,
+so no upgrade order is needed ([Agent Workloads §10](agent-workloads.md#10-the-serveragent)).
 
 **`0.36.1` → `0.37.0` (MCP containers) is MINOR, and one bump for the whole branch.**
 `agent.Features` gained `workload_mcp` (declared unconditionally, constant `sinceWorkloadMCP`); the

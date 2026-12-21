@@ -6486,6 +6486,464 @@ paths:
         '400': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/agents/enabled:
+    get:
+      tags: [portal]
+      summary: Agents module probe
+      description: >
+        {enabled, can_create_own_agents, can_manage_agent_templates}; any gateway:use caller, answered while the module is off; a read error answers false.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/agents:
+    get:
+      tags: [portal]
+      summary: Agent templates
+      description: >
+        The templates the caller manages; ?usable=1 lists those the caller may start (the chat picker, neither image nor environment). 409 agents.module_disabled while the agents module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    post:
+      tags: [portal]
+      summary: Create an agent template
+      description: >
+        Creates an agent container definition and its template (personal: true needs the own-agents right and a server with user_agents_allowed, else 403 agents.own_not_allowed). 400 agents.slug_invalid, agents.repo_url_invalid, agents.repo_hosts_invalid, agents.max_sessions_invalid, agents.timeout_invalid, agents.approval_invalid, agents.field_invalid, container.agent_mode_invalid and the container validation codes; 409 agents.slug_taken (the slug sessions is reserved). Answers 201 with the template DTO.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/agents/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Read an agent template
+      description: >
+        404 agents.not_found for an unknown template or one the caller does not manage.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    patch:
+      tags: [portal]
+      summary: Update an agent template
+      description: >
+        Only the keys sent change. Same validation as create.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    delete:
+      tags: [portal]
+      summary: Delete an agent template
+      description: >
+        Removes the template with its container definition and, by cascade, its sessions and run tokens.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Done (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/agents/{id}/resource-groups:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the resource groups of an agent template
+      description: >
+        Body {"resource_group_ids": [...]}. 400 agents.personal_not_linkable for a personal template.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/agents/{id}/tasks:
+    parameters:
+      - { name: id, description: the template slug, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Start an agent task run
+      description: >
+        The path segment is the template slug. Body {prompt, repo?: {url, ref}, parent_token_id?, vault_entry_ids?} (at most 1 MiB). Answers 201 {session_id, chat_id}; the session ends task_done when the turn ends. A bearer token with agent_access is its own parent. 400 agents.prompt_invalid, agents.repo_not_allowed, vault.entry_not_usable, vault.name_ambiguous; 403 agents.access_none; 404 agents.not_found; 409 agents.max_sessions, agents.key_required.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/agents/sessions:
+    get:
+      tags: [portal]
+      summary: Agent sessions
+      description: >
+        The caller's sessions, newest first. ?all=1 lists the sessions of the templates the caller manages (a system admin: all, personal templates included) as metadata only: no chat id, stop reason or usage. 409 agents.module_disabled while the agents module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/agents/sessions/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Read an agent session
+      description: >
+        The session DTO. usage {requests, prompt_tokens, completion_tokens, cost_eur, mcp_calls, vault_accesses, energy_wh} is set only for the owner. 404 agents.session_not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/agents/sessions/{id}/stop:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Stop an agent session
+      description: >
+        The owner, a manager of the template, or a system admin (force stop). Answers the session DTO. 404 agents.session_not_found; 409 portal.agent_session_ended.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/agents/sessions/{id}/config:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Set an agent session config option
+      description: >
+        Body {config_id, value}; the owner's own session bound to a chat. 400 agents.config_option_invalid when the agent refuses the option or value; 409 portal.agent_session_ended.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/chats/{id}/events:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Event stream of an agent chat's live session
+      description: >
+        Server-sent events: snapshot, agent_update, agent_permission, agent_elicitation, agent_permission_resolved, agent_state, agent_turn_end (a turn's end; the stream goes on) and done (the session ended). Attaches to the live session even without a portal run (task runs, ACP sessions).
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/agent-servers:
+    get:
+      tags: [portal]
+      summary: Servers a personal agent template can be created on
+      description: >
+        {data:[{id, name}]}: workload servers with user_agents_allowed; empty without the own-agents right. 409 agents.module_disabled while the agents module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/vault-entries:
+    get:
+      tags: [portal]
+      summary: Vault entries a token may select
+      description: >
+        {data:[...]} references to the entries the caller may select for a token's agent sessions; never a value. 409 agents.module_disabled while the agents module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/vault:
+    get:
+      tags: [portal]
+      summary: List personal vault entries
+      description: >
+        The value is never returned, only whether it is set. 409 agents.module_disabled while the agents module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    post:
+      tags: [portal]
+      summary: Create a personal vault entry
+      description: >
+        Body {name, kind (git, http, secret), value, kind settings, release_allowed, release_env}. 400 vault.name_invalid, vault.kind_invalid, vault.host_invalid, vault.base_url_invalid, vault.field_invalid, vault.release_env_invalid, vault.release_required, vault.value_required, vault.value_too_large; 403 vault.private_address_admin_only; 409 vault.name_taken, vault.key_required.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/vault/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Read a personal vault entry
+      description: >
+        404 vault.not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    patch:
+      tags: [portal]
+      summary: Update a personal vault entry
+      description: >
+        Only the keys sent change; the value stays unless the body carries one.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    delete:
+      tags: [portal]
+      summary: Delete a personal vault entry
+      description: >
+        Removes the entry with its grants; the access log stays.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Done (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/vault/{id}/agents:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Grant a personal vault entry to agent templates
+      description: >
+        Body {"agent_template_ids": [...]}.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/vault/{id}/log:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+    get:
+      tags: [portal]
+      summary: Access log of a personal vault entry
+      description: >
+        Rows {kind, outcome, bytes, at, agent_session_id}; never a value.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/vault:
+    get:
+      tags: [portal]
+      summary: List shared vault entries
+      description: >
+        Needs the system scope. The value is never returned, only whether it is set. 409 agents.module_disabled while the agents module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    post:
+      tags: [portal]
+      summary: Create a shared vault entry
+      description: >
+        Needs the system scope. Body {name, kind (git, http, secret), value, kind settings, release_allowed, release_env}. 400 vault.name_invalid, vault.kind_invalid, vault.host_invalid, vault.base_url_invalid, vault.field_invalid, vault.release_env_invalid, vault.release_required, vault.value_required, vault.value_too_large; 403 vault.private_address_admin_only; 409 vault.name_taken, vault.key_required.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/vault/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Read a shared vault entry
+      description: >
+        404 vault.not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    patch:
+      tags: [portal]
+      summary: Update a shared vault entry
+      description: >
+        Only the keys sent change; the value stays unless the body carries one.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    delete:
+      tags: [portal]
+      summary: Delete a shared vault entry
+      description: >
+        Removes the entry with its grants; the access log stays.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Done (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/vault/{id}/agents:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Grant a shared vault entry to agent templates
+      description: >
+        Body {"agent_template_ids": [...]}.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/vault/{id}/log:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+    get:
+      tags: [portal]
+      summary: Access log of a shared vault entry
+      description: >
+        Rows {kind, outcome, bytes, at, agent_session_id}; never a value.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/vault/{id}/resource-groups:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Link a shared vault entry into resource groups
+      description: >
+        Body {"resource_group_ids": [...]}. Needs the system scope.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/tokens/{id}/agent-sessions:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Agent sessions started under a token
+      description: >
+        {data:[session DTO with usage]}, newest first, at most 200. Owner only: a foreign token, a service token and an unknown id are the same 404. 409 agents.module_disabled while the agents module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/servers/{id}/user-agents:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Allow personal agent templates on a server
+      description: >
+        Body {"allowed": bool}: the server's user_agents_allowed opt-in. Needs the workload right on the server and the workload module.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /vault/v1/entries/{name}:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [mcp]
+      summary: Release a vault entry on demand
+      description: >
+        Run token only. {name, kind, value, version} of a released entry of the calling session, Cache-Control no-store. Unknown, not selected, not granted, not usable and not released are all 404 vault.not_found. Any other bearer is 401 auth.invalid_token.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /git/{host}/{path}:
+    parameters:
+      - { name: host, in: path, required: true, schema: { type: string } }
+      - { name: path, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [mcp]
+      summary: Git smart HTTP broker (GET and POST)
+      description: >
+        Run token only (GET shown; POST for git-upload-pack and git-receive-pack). Relays to https://host/path with the session's git vault entry added as HTTP Basic; a host without an entry is relayed without a credential only for the template repository's host or its repo_hosts. 400 broker.bad_path; 403 broker.push_not_allowed (a push needs allow_push); 404 broker.not_found; 413 broker.too_large (OP_AI_GATEWAY_BROKER_MAX_BYTES); 502 broker.upstream_error.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Done (empty body) }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/OpaqueJSON' }
+        '502': { $ref: '#/components/responses/OpaqueJSON' }
+  /broker/{entry}/{path}:
+    parameters:
+      - { name: entry, in: path, required: true, schema: { type: string } }
+      - { name: path, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [mcp]
+      summary: HTTP broker (any method)
+      description: >
+        Run token only (GET shown). Forwards to the http vault entry's base_url plus the path with the entry's header added and the caller's credentials and X-OP-* headers stripped. Errors as the git broker.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Done (empty body) }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/OpaqueJSON' }
+        '502': { $ref: '#/components/responses/OpaqueJSON' }
+  /acp/{slug}:
+    parameters:
+      - { name: slug, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [mcp]
+      summary: External ACP endpoint (WebSocket)
+      description: >
+        Upgrades to a WebSocket carrying ACP v1, one JSON-RPC message per text frame. Bearer: a user API token with gateway:use and agent_access covering the template; a run token, an OAuth access token and a service token are 401. 403 auth.insufficient_scope; 409 agents.module_disabled; 404 agents.not_found; 403 agents.access_none; 503 agents.hub_unavailable. The token is re-checked every 60 s (close 1008). At most 32 requests in flight per connection.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '101': { description: Done (empty body) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/portal/workload-servers:
     get:
       tags: [portal]

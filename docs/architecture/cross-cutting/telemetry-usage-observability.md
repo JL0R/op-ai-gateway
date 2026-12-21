@@ -1933,7 +1933,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-153-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-158-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2437,7 +2437,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-153-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-158-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open
@@ -3627,6 +3627,25 @@ header comes with the `X-OP-MCP-Source` marker and the internal secret, ahead of
 without the secret the gateway removes the marker, so a client cannot claim the source. The
 activity view's session chip reads "MCP". Image rows are no chain, so the source does not
 change the compare logic.
+
+**The `agent` session source and `agent_session_id`.** A request made under an agent run token
+([Agent Workloads §6](agent-workloads.md#6-run-tokens)) is an ordinary row of the parent token's principal with
+`session_source = "agent"`, the agent session id (`ags_…`) as its `session_id` (whatever session the client sent
+is replaced, so the routing affinity key follows the session too) and the same id in the new column
+`usage_events.agent_session_id` (`''` = not an agent request; migration 157). `mcp_tool_calls.agent_session_id`
+and `vault_access_log.agent_session_id` carry it likewise. The `agent` source is not in the comparison chain's
+list, so its rows get no simulated cache split. A session's drill-down groups the rows by session
+(`GET /api/portal/agents/sessions/{id}` and `GET /api/portal/tokens/{id}/agent-sessions`): requests, prompt and
+completion tokens, `cost_eur` (the token usage view's figure: energy at the server prices plus vendor cost), MCP
+calls, vault accesses and `energy_wh`.
+
+**Per-instance container energy.** `workload_container_energy` gained `instance_key` (empty for the container
+itself) and the unique key `(container_id, instance_key, bucket_start)` (migration 157; every earlier row has the
+empty key). The ServerAgent reports cumulative `cpu_nanos` and `memory_bytes` per instance
+([Workload Containers §12](workload-containers.md#12-workload-type-agent)); the accumulator keeps one series per
+instance and prices the buckets like a container's. A session's energy is the sum of its instance key's priced
+buckets between its start and end, so **the latest minutes can read low** until they are priced; the energy of
+LLM inference stays inside the session's cost figure, not in `energy_wh`.
 
 For the chained row n:
 

@@ -2466,6 +2466,74 @@ Every route needs `gateway:use` (session plus `X-OP-CSRF`, or a bearer) and the 
 
 Container traffic writes no usage event, takes no principal limit and is never captured; each request or session writes one `container access` log line.
 
+### Agent workloads and the vault
+
+Every portal route below needs `gateway:use` (session plus `X-OP-CSRF`, or a bearer) and the agents module (system setting `agents_enabled` **and** `workload_enabled`: `409 agents.module_disabled`, answered right after the scope check; `500 agents.module_check_failed` if the switch cannot be read), except where noted ([Agent Workloads](../cross-cutting/agent-workloads.md)). Messages never quote a request value or a secret.
+
+| Path | Methods | Purpose |
+|---|---|---|
+| `/api/portal/agents/enabled` | GET | `{enabled, can_create_own_agents, can_manage_agent_templates}`; any `gateway:use` caller, answers while the module is off, a read error answers `false` |
+| `/api/portal/agents` | GET/POST | GET: the templates the caller manages; `?usable=1` the templates the caller may start (the picker). POST: create (`201`), body as `AgentTemplateInput` (slug, name, repository fields, limits, `approval`, `bind_run_token_address`, wait seconds, `initial_mode`, `default_model`, `personal`, and the container fields `server_id`, `image`, `args`, `env`, `memory_mb`, `cpu_millis`, `startup_timeout_seconds`, `registry_auth`) |
+| `/api/portal/agents/{id}` | GET/PATCH/DELETE | Read, partial update (only the keys sent change), delete (`204`). A template is managed with the workload right on its server (system scope: every one), a personal one by its creator; anything else is `404 agents.not_found` |
+| `/api/portal/agents/{id}/resource-groups` | PUT | `{"resource_group_ids":[…]}` replaces the template's groups; a personal template is `400 agents.personal_not_linkable` |
+| `/api/portal/agents/{slug}/tasks` | POST | Task run: `{prompt, repo?: {url, ref}, parent_token_id?, vault_entry_ids?}` (at most 1 MiB), `201 {session_id, chat_id}`; the session ends `task_done` when the turn ends |
+| `/api/portal/agents/sessions` | GET | The caller's sessions, newest first; `?all=1` the sessions of the templates the caller manages (a system admin: all, personal templates included) as metadata only (no chat id, stop reason or usage) |
+| `/api/portal/agents/sessions/{id}` | GET | The session DTO (`id`, `chat_id`, `user_id`, `template_id`, `template_slug`, `template_name`, `parent_token_id`, `parent_token_name`, `origin`, `repo_url`, `repo_ref`, `state`, `end_reason`, `stop_reason`, timestamps, `usage`); `usage` (`requests`, `prompt_tokens`, `completion_tokens`, `cost_eur`, `mcp_calls`, `vault_accesses`, `energy_wh`) only for the owner |
+| `/api/portal/agents/sessions/{id}/stop` | POST | Stop: the owner, a manager of the template, or a system admin (force stop); answers the DTO. Anyone else `404 agents.session_not_found`; an ended session `409 portal.agent_session_ended` |
+| `/api/portal/agents/sessions/{id}/config` | POST | `{config_id, value}`: sets an agent config option (model, mode, effort); the owner's own bound session only. `400 agents.config_option_invalid` when the agent refuses it |
+| `/api/portal/chats/{id}/runs` | POST | On an agent chat: the first run starts the session, later runs prompt it; body field `new_session` after the session ended. `201 {run_id, chat_id, status, kind:"agent"}` |
+| `/api/portal/chats/{id}/runs/{runId}/events` | GET (SSE) | `snapshot`, `agent_update`, `agent_permission`, `agent_elicitation`, `agent_permission_resolved`, `agent_state`, `done` |
+| `/api/portal/chats/{id}/events` | GET (SSE) | Attaches to the chat's live session even without a portal run (task runs, ACP sessions); a turn's end is `agent_turn_end`, `done` comes when the session ends |
+| `/api/portal/chats/{id}/approvals` | POST | On an agent chat: `decisions[{call_id, option_id}]` or `decisions[].response` for a form elicitation; the first answer wins (`409 chat.no_pending_approval`) |
+| `/api/portal/chats/{id}` | PUT | `agent_session_id` and a bound `agent_template_id` are server-owned; while the session is prompting `409 portal.chat_run_active` |
+| `/api/portal/me/agent-servers` | GET | `{data:[{id, name}]}`: the workload servers with `user_agents_allowed` a personal template can be created on; empty without `can_create_own_agents` |
+| `/api/portal/me/vault-entries` | GET | `{data:[…]}`: references (never a value) to the entries the caller may select for a token's sessions |
+| `/api/portal/me/vault`, `/api/portal/vault` | GET/POST | The caller's personal entries; the shared entries (**system scope**, `403` otherwise). POST `201` with `VaultEntryInput` (`name`, `kind`, `value`, kind settings, `release_allowed`, `release_env`) |
+| `/api/portal/me/vault/{id}`, `/api/portal/vault/{id}` | GET/PATCH/DELETE | Read (the value only as `set`), partial update (the value stays unless the body carries one), delete (`204`) |
+| `…/vault/{id}/agents` | PUT | `{"agent_template_ids":[…]}` replaces the entry's grants |
+| `/api/portal/vault/{id}/resource-groups` | PUT | Shared entries only: `{"resource_group_ids":[…]}` |
+| `…/vault/{id}/log` | GET | `?limit=` (default 100, at most 500): the entry's access rows, never a value |
+| `/api/portal/tokens/{id}/agent-sessions` | GET | `{data:[session DTO with usage]}`, newest first, at most 200; owner only (a foreign token, a service token and an unknown id are `404`) |
+| `/api/portal/servers/{id}/user-agents` | PUT | `{"allowed":bool}`: the server's `user_agents_allowed` opt-in; the workload module and the workload right on the server (needs only the workload module, not the agents module) |
+
+Token create and update bodies and DTOs carry `agent_access` (`none`, `all`, `selected`), `agent_template_ids` and `vault_entry_ids`.
+
+**Agent-facing routes (run token only).** A run token is valid on `/v1/*`, `/mcp*`, `/vault/v1/*`, `/git/*` and `/broker/*` and nowhere else; every refusal is `401 auth.invalid_token`.
+
+| Path | Methods | Purpose |
+|---|---|---|
+| `/vault/v1/entries/{name}` | GET | `{name, kind, value, version}` of a released entry of the calling session, `Cache-Control: no-store`. Unknown, not selected, not granted, not usable and not released are all `404 vault.not_found` |
+| `/git/{host}/{path…}` | GET/POST | Git smart HTTP broker (`info/refs?service=git-upload-pack` or `service=git-receive-pack`, `git-upload-pack`, `git-receive-pack`) to `https://<host>/<path>` with the session's `git` entry added; a push needs `allow_push` |
+| `/broker/{entry-name}/{path…}` | any | HTTP broker to the `http` entry's `base_url` + path with its header added |
+| `/acp/{slug}` | GET (WebSocket) | The external ACP endpoint (bearer: a user API token with `agent_access`; never a run token) |
+
+`/acp/{slug}` answers, in order: `405`, `503 agents.hub_unavailable`, `401 auth.invalid_token`, `403 auth.insufficient_scope`, `409 agents.module_disabled`, `404 agents.not_found`, `403 agents.access_none`, then the upgrade. ACP errors inside the socket: `-32000` (`data.reason` `busy`, `not_ready`, `max_sessions`, `rate_limited`), `-32001` session ended, `-32002` session not found, `-32601`, `-32602`.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 409 | `agents.module_disabled` | The module is off (also `/acp`, the vault routes and the token `agent-sessions` list) |
+| 404 | `agents.not_found` | Unknown template, or one the caller does not manage or may not use |
+| 404 | `agents.session_not_found` | Unknown session, or one the caller may not see |
+| 403 | `agents.own_not_allowed` | A personal template without the own-agents right or on a server without `user_agents_allowed` |
+| 403 | `agents.access_none` | The parent token's `agent_access` does not cover the template (or it is not the caller's, inactive, or lacks `gateway:use`) |
+| 400 | `agents.slug_invalid`, `agents.repo_url_invalid`, `agents.repo_hosts_invalid`, `agents.max_sessions_invalid`, `agents.timeout_invalid`, `agents.approval_invalid`, `agents.field_invalid` | A template field outside its rule ([Agent Workloads §3](../cross-cutting/agent-workloads.md#3-agent-templates)) |
+| 400 | `agents.personal_not_linkable`, `agents.template_not_usable`, `agents.service_not_supported` | A personal template in a resource group; a token selection the owner cannot use; a service token with agent settings or a session start |
+| 400 | `agents.repo_not_allowed`, `agents.prompt_invalid`, `agents.config_option_invalid`, `portal.run_as_token_required`, `token.agent_access_invalid` | The template does not allow the repository; a prompt without text; an option the agent refused; no parent token named; an `agent_access` other than `none`, `all`, `selected` |
+| 409 | `agents.slug_taken`, `agents.max_sessions`, `agents.key_required` | The slug exists (`sessions` is reserved); the template's session limit; a disk store without the capture key |
+| 409 | `portal.agent_session_busy`, `portal.agent_session_ended`, `portal.agent_document_full` | A turn is running or the session is not ready; the session ended; the chat document is full |
+| 503 | `agents.parent_unknown`, `agents.hub_unavailable` | The parent token could not be checked; no hub on this server |
+| 400 | `container.agent_mode_invalid`, `container.agent_not_linkable` | An agent definition that is not `on_demand` or has a port; an agent definition linked into a resource group |
+| 400 | `vault.name_invalid`, `vault.kind_invalid`, `vault.host_invalid`, `vault.base_url_invalid`, `vault.field_invalid`, `vault.release_env_invalid`, `vault.release_required`, `vault.value_required`, `vault.value_too_large`, `vault.entry_not_usable`, `vault.name_ambiguous` | An entry field outside its rule; a selection with an unusable entry or two entries of one name |
+| 403 | `vault.private_address_admin_only` | A private target or `allow_private_address` from a non-system caller |
+| 404 | `vault.not_found` | Unknown entry, or the release miss |
+| 409 | `vault.name_taken`, `vault.key_required` | The name exists for that owner; a disk store without the capture key |
+| 400 | `broker.bad_path` | A broker path with an empty segment, dot segment, backslash, encoded slash, control character or malformed escape |
+| 404 | `broker.not_found` | No usable entry, not a git smart HTTP request, or a host the template does not allow |
+| 403 | `broker.push_not_allowed` | `git-receive-pack` without `allow_push` |
+| 413 | `broker.too_large` | A body over `OP_AI_GATEWAY_BROKER_MAX_BYTES` |
+| 502, 500 | `broker.upstream_error`, `broker.request_failed` | The upstream request failed; any other failure |
+| 500 | `agents.request_failed`, `vault.request_failed`, `agents.token_sessions_failed` | Any other failure |
+
 ### Authorization refusals across the portal surface
 
 Four different things answer "not allowed" on these routes, and they are not
