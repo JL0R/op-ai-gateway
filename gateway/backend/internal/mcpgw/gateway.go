@@ -256,6 +256,10 @@ func (g *Gateway) approve(ctx, request context.Context, p Principal, e entry, ar
 		defer context.AfterFunc(request, cancel)()
 	}
 	code := g.o.Approval(ctx, p, e.srv, e.tool.Name, args)
+	if code == "" && ctx.Err() != nil {
+		// An allow that raced with the caller going away: no tool runs after that.
+		return ApprovalCanceled
+	}
 	if _, known := approvalDetail[code]; code != "" && !known {
 		g.logger().WarnContext(ctx, "mcp: unknown approval answer, denying the call", "server_id", e.srv.ID)
 		return ApprovalDenied

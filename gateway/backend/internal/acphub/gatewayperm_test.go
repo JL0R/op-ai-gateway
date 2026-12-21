@@ -176,3 +176,43 @@ func TestGatewayPermissionTaskWithoutFrontendIsDenied(t *testing.T) {
 		t.Fatalf("decision %+v", r)
 	}
 }
+
+func TestGatewayPermissionCallerGoneBeforeTheRaise(t *testing.T) {
+	f := newFixture(t, nil)
+	s, _ := f.start()
+	fe := newFrontend("portal")
+	_, detach, _ := f.hub.Attach(s.ID, fe)
+	t.Cleanup(detach)
+	sess, err := f.hub.lookup(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold the session goroutine so the raise cannot run yet.
+	hold, held := make(chan struct{}), make(chan struct{})
+	sess.post(func() { close(held); <-hold })
+	<-held
+	ctx, cancel := context.WithCancel(f.ctx)
+	res := f.requestGateway(ctx, s.ID, gwReq)
+	cancel()
+	if r := recv(t, res, "decision"); !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("decision %+v", r)
+	}
+	close(hold)
+	snap, detach2, err := f.hub.Attach(s.ID, newFrontend("probe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(detach2)
+	if len(snap.Pending) != 0 || snap.State != routing.AgentStateReady {
+		t.Fatalf("snapshot after the withdrawn raise: state %q pending %+v", snap.State, snap.Pending)
+	}
+	for len(fe.events) > 0 {
+		if e := <-fe.events; e.Kind == EventPermission {
+			t.Fatalf("a card was raised for a gone caller: %+v", e)
+		}
+	}
+	// And the session still takes a prompt.
+	if err := f.hub.Prompt(f.ctx, s.ID, fe.ID(), nil); err != nil {
+		t.Fatalf("prompt after the withdrawn raise: %v", err)
+	}
+}

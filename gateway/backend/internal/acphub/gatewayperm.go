@@ -48,6 +48,11 @@ func (h *Hub) RequestGatewayPermission(ctx context.Context, sessionID string, re
 	answer := make(chan Decision, 1)
 	raisedCh := make(chan raised, 1)
 	if !s.post(func() {
+		if ctx.Err() != nil {
+			// The caller is gone before the card was raised: raise nothing.
+			raisedCh <- raised{decision: DecisionCanceled}
+			return
+		}
 		id, d := s.raiseGatewayPermission(req, answer)
 		raisedCh <- raised{id: id, decision: d}
 	}) {
@@ -59,6 +64,17 @@ func (h *Hub) RequestGatewayPermission(ctx context.Context, sessionID string, re
 	case <-s.done:
 		return DecisionCanceled, nil
 	case <-ctx.Done():
+		// The closure may still raise the card (it checked ctx before it was done):
+		// withdraw it once it has.
+		go func() {
+			select {
+			case r := <-raisedCh:
+				if r.id != "" {
+					s.withdrawGatewayPermission(r.id)
+				}
+			case <-s.done:
+			}
+		}()
 		return 0, ctx.Err()
 	}
 	if r.decision != 0 {
@@ -128,15 +144,7 @@ func (s *session) raiseGatewayPermission(req GatewayPermission, answer chan<- De
 		}
 		answer <- d
 	}
-	p := s.addPending(PendingPermission, raw, reply)
-	p.options = gatewayPermissionOptions()
-	s.setState(routing.AgentStateAwaitingPermission)
-	s.fanout(Event{Kind: EventPermission, RequestID: p.id, Raw: p.raw}, "")
-	s.pendingChanged()
-	if s.isTask() && len(s.sinks) == 0 {
-		s.armTaskWait()
-	}
-	return p.id, 0
+	return s.raisePermission(raw, gatewayPermissionOptions(), reply).id, 0
 }
 
 func (s *session) rememberAlways(key string) {

@@ -509,14 +509,22 @@ func (s *session) onPermission(params json.RawMessage, reply func(any, *acp.RPCE
 		go reply(out, nil)
 		return
 	}
-	p := s.addPending(PendingPermission, stripMeta(params), reply)
-	p.options = req.Options
+	s.raisePermission(stripMeta(params), req.Options, reply)
+}
+
+// raisePermission opens a permission request (an agent's or a gateway's): it is pending,
+// the session awaits it, every frontend gets the card, and a task with no frontend arms its
+// wait.
+func (s *session) raisePermission(raw json.RawMessage, options []acp.PermissionOption, reply func(any, *acp.RPCError)) *pendingReq {
+	p := s.addPending(PendingPermission, raw, reply)
+	p.options = options
 	s.setState(routing.AgentStateAwaitingPermission)
 	s.fanout(Event{Kind: EventPermission, RequestID: p.id, Raw: p.raw}, "")
 	s.pendingChanged()
 	if s.isTask() && len(s.sinks) == 0 {
 		s.armTaskWait()
 	}
+	return p
 }
 
 // pendingChanged schedules a checkpoint so the chat's pending_approval list follows the

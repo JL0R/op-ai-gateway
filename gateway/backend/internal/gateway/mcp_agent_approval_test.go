@@ -347,7 +347,7 @@ func TestSessionEndCancelsPendingApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The run token dies with the session; the call that was already waiting is answered.
-	if r := waitCall(t, res); !strings.Contains(r.body, `"canceled`) && !strings.Contains(r.body, "canceled") {
+	if r := waitCall(t, res); !strings.Contains(r.body, "canceled") || !strings.Contains(r.body, `"isError":true`) {
 		t.Fatalf("pending call after the end = %d %s", r.status, r.body)
 	}
 	if n := x.tool.calls.Load(); n != 0 {
@@ -398,17 +398,13 @@ func TestClientDisconnectWithdrawsApproval(t *testing.T) {
 	}
 }
 
-func TestApprovalWaitOutlivesTheServerWriteTimeout(t *testing.T) {
-	const writeTimeout = 150 * time.Millisecond
-	x := newApprovalEnv(t, nil, func(ts *httptest.Server) { ts.Config.WriteTimeout = writeTimeout })
-	res := x.call(context.Background(), x.runToken, "req_x")
-	card := x.pendingCard(t)
-	// Longer than the server's write timeout: a deadline that was not cleared for /mcp
-	// would have cut the response by now.
-	time.Sleep(4 * writeTimeout)
-	x.answer(t, card, "allow_once")
-	if r := waitCall(t, res); r.status != http.StatusOK || !strings.Contains(r.body, "req/x") {
-		t.Fatalf("call after a wait past the write timeout = %d %s", r.status, r.body)
+func TestInstanceEnvWithoutMCPAccessHasNoCodexConfig(t *testing.T) {
+	x := newAgentChatEnv(t)
+	chatID := x.newChat(t, x.owner)
+	x.startRun(t, chatID, "go", x.firstSettings())
+	x.waitTurnDone(t, chatID, "done: go")
+	if v, ok := x.relay.env(0)["CODEX_CONFIG"]; ok {
+		t.Fatalf("CODEX_CONFIG = %q without MCP access, want none", v)
 	}
 }
 

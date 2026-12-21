@@ -258,7 +258,9 @@ func (s *Service) AgentSessionMCP(ctx context.Context, sess routing.AgentSession
 // logged), then the gateway-owned values, which win: OP_GATEWAY_URL,
 // OP_RUN_TOKEN, OP_SESSION_ID, OP_GIT_URL (the git broker URL of the session's
 // repository) and OP_GIT_REF when the session has a repository, and
-// INITIAL_AGENT_MODE. The values travel to the router only; nothing here is
+// INITIAL_AGENT_MODE, and CODEX_CONFIG (only when the parent token has MCP access): the
+// gateway MCP server with its tool timeout, merged into a CODEX_CONFIG object a released
+// entry set (mergeGatewayMCPConfig). The values travel to the router only; nothing here is
 // logged or stored.
 func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSession, runToken, publicBase string) (map[string]string, error) {
 	env, err := s.ReleaseEnv(ctx, sess)
@@ -310,7 +312,7 @@ func mergeGatewayMCPConfig(existing, mcpURL string) string {
 	}
 	for key := range doc {
 		// codex-acp folds dotted keys into the tables; ours must not be mixed with them.
-		if strings.HasPrefix(key, "mcp_servers.gateway") {
+		if key == "mcp_servers.gateway" || strings.HasPrefix(key, "mcp_servers.gateway.") {
 			delete(doc, key)
 		}
 	}
