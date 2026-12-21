@@ -2024,6 +2024,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/mcp-servers/", s.handlePortalMcpServerItem)
 	s.mux.HandleFunc("/api/portal/me/mcp-servers", s.handlePortalMyMcpServers)
 	s.mux.HandleFunc("/api/portal/me/vault-entries", s.handlePortalMyVaultEntries)
+	s.mux.HandleFunc(pathPortalMyVault, s.handlePortalMyVault)
+	s.mux.HandleFunc(pathPortalMyVault+"/", s.handlePortalMyVaultItem)
+	s.mux.HandleFunc(pathPortalVault, s.handlePortalSharedVault)
+	s.mux.HandleFunc(pathPortalVault+"/", s.handlePortalSharedVaultItem)
+	s.mux.HandleFunc(pathVaultEntries, s.handleVaultRelease)
 	s.mux.HandleFunc(pathPortalMyMcpConnections, s.handlePortalMyMcpConnections)
 	s.mux.HandleFunc(pathPortalMyMcpConnections+"/", s.handlePortalMyMcpConnection)
 	// Public requests reach the container proxy straight from serveWith,

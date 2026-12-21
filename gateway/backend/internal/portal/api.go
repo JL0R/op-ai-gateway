@@ -347,6 +347,15 @@ type API interface {
 	SetAgentTemplateResourceGroups(context.Context, auth.Token, string, []string) (AgentTemplateDTO, error)
 	UsableAgentTemplates(context.Context, auth.Token) ([]AgentTemplateDTO, error)
 	MyVaultEntries(context.Context, auth.Token) ([]VaultEntryRefDTO, error)
+	ListVaultEntries(context.Context, auth.Token, bool) ([]VaultEntryDTO, error)
+	GetVaultEntry(context.Context, auth.Token, bool, string) (VaultEntryDTO, error)
+	CreateVaultEntry(context.Context, auth.Token, bool, VaultEntryInput) (VaultEntryDTO, error)
+	UpdateVaultEntry(context.Context, auth.Token, bool, string, VaultEntryInput) (VaultEntryDTO, error)
+	DeleteVaultEntry(context.Context, auth.Token, bool, string) error
+	SetVaultEntryAgents(context.Context, auth.Token, bool, string, []string) (VaultEntryDTO, error)
+	SetVaultEntryResourceGroups(context.Context, auth.Token, string, []string) (VaultEntryDTO, error)
+	VaultEntryLog(context.Context, auth.Token, bool, string, int) ([]VaultAccessDTO, error)
+	ReleaseOnDemand(context.Context, RunContext, string) (VaultReleaseDTO, error)
 	TokenCoversTemplate(context.Context, auth.Token, string) bool
 	AgentTemplateUsable(context.Context, auth.Token, string) (routing.AgentTemplate, error)
 	CreateWorkloadContainer(context.Context, auth.Token, WorkloadContainerRequest) (WorkloadContainerDTO, error)

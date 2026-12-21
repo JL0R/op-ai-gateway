@@ -38,51 +38,6 @@ type VaultEntryRefDTO struct {
 	Shared bool   `json:"shared"`
 }
 
-// usableVaultEntries is the set of vault entries a user may select for a token:
-// their own personal entries plus the shared entries linked into a resource
-// group the user is provisioned into (spec §6.1). It is the one place that
-// answers "may this user use this entry" until the vault service (which owns
-// the full check) replaces it. Sorted by name, never nil.
-func (s *Service) usableVaultEntries(ctx context.Context, userID string) ([]routing.VaultEntry, error) {
-	out := []routing.VaultEntry{}
-	if userID == "" {
-		return out, nil
-	}
-	own, err := s.routes.VaultEntriesByOwner(ctx, &userID)
-	if err != nil {
-		return nil, err
-	}
-	out = append(out, own...)
-	rgs, err := s.provisionedRGsForPrincipal(ctx, userTokenPrincipal(auth.Token{UserID: userID}))
-	if err != nil {
-		return nil, err
-	}
-	if len(rgs) > 0 {
-		ids := make([]string, 0, len(rgs))
-		for id := range rgs {
-			ids = append(ids, id)
-		}
-		entryIDs, err := s.routes.VaultEntryIDsInResourceGroups(ctx, ids)
-		if err != nil {
-			return nil, err
-		}
-		for _, id := range entryIDs {
-			e, err := s.routes.VaultEntryByID(ctx, id)
-			if errors.Is(err, storeerr.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			if e.OwnerUserID == nil {
-				out = append(out, e)
-			}
-		}
-	}
-	slices.SortFunc(out, func(a, b routing.VaultEntry) int { return strings.Compare(a.Name, b.Name) })
-	return out, nil
-}
-
 // MyVaultEntries lists the vault entries the caller may select for a token, as
 // references without values.
 func (s *Service) MyVaultEntries(ctx context.Context, principal auth.Token) ([]VaultEntryRefDTO, error) {
@@ -97,18 +52,23 @@ func (s *Service) MyVaultEntries(ctx context.Context, principal auth.Token) ([]V
 	return out, nil
 }
 
-// requireUsableVaultEntries is the single check behind vault.entry_not_usable.
+// requireUsableVaultEntries is the single check behind vault.entry_not_usable:
+// every id must be an entry the vault service says userID may use.
 func (s *Service) requireUsableVaultEntries(ctx context.Context, userID string, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	usable, err := s.usableVaultEntries(ctx, userID)
+	scope, err := s.newVaultUsableScope(ctx, userID)
 	if err != nil {
 		return err
 	}
 	for _, id := range ids {
-		if !slices.ContainsFunc(usable, func(e routing.VaultEntry) bool { return e.ID == id }) {
+		e, err := s.routes.VaultEntryByID(ctx, id)
+		if errors.Is(err, storeerr.ErrNotFound) || (err == nil && !scope.allows(e)) {
 			return ErrVaultEntryNotUsable
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil

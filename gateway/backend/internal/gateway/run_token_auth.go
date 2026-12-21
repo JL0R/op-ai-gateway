@@ -61,21 +61,29 @@ func runTokenPathAllowed(urlPath string) bool {
 // read, so a run token on a forbidden route costs what an unknown bearer
 // costs, and the address binding comes last, after the token is known good.
 func (s *Server) resolveRunBearer(ctx context.Context, r *http.Request, header string) (tok auth.Token, handled bool, err error) {
+	tok, _, handled, err = s.resolveRunBearerContext(ctx, r, header)
+	return tok, handled, err
+}
+
+// resolveRunBearerContext is resolveRunBearer that also returns the RunContext
+// of the session, for the routes that act on the session itself (the vault
+// release). The context is the zero value unless handled and err is nil.
+func (s *Server) resolveRunBearerContext(ctx context.Context, r *http.Request, header string) (tok auth.Token, rc portal.RunContext, handled bool, err error) {
 	secret, ok := auth.ExtractBearerSecret(header)
 	if !ok || !strings.HasPrefix(secret, portal.RunTokenPrefix) {
-		return auth.Token{}, false, nil
+		return auth.Token{}, portal.RunContext{}, false, nil
 	}
 	if r == nil || r.URL == nil || !runTokenPathAllowed(r.URL.Path) || s.Portal == nil {
-		return auth.Token{}, true, auth.ErrBearerRefused
+		return auth.Token{}, portal.RunContext{}, true, auth.ErrBearerRefused
 	}
-	tok, rc, err := s.Portal.ResolveRunToken(ctx, secret)
+	tok, rc, err = s.Portal.ResolveRunToken(ctx, secret)
 	if err != nil {
-		return auth.Token{}, true, err
+		return auth.Token{}, portal.RunContext{}, true, err
 	}
 	if !s.runTokenAllowed(r, rc) {
-		return auth.Token{}, true, auth.ErrBearerRefused
+		return auth.Token{}, portal.RunContext{}, true, auth.ErrBearerRefused
 	}
-	return tok, true, nil
+	return tok, rc, true, nil
 }
 
 // runTokenAllowed applies the address binding of spec 5.2: with the template's
