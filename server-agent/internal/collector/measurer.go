@@ -92,49 +92,63 @@ func nvidiaVRAMMeasurer(nvidia func(pids []int) map[int]map[int]int) VRAMMeasure
 	}
 }
 
-// amdSource is the host's AMD per-process VRAM source, chosen on first use
-// after the collector's PCI join rather than at construction. The agent can
+// amdSource is the host's AMD per-process VRAM source, chosen after the
+// collector's PCI join appears rather than at construction. The agent can
 // start before amdgpu has created its render nodes and KFD topology (a
 // systemd unit racing the driver on boot); a choice made then would find
-// neither and leave the whole agent run without an AMD figure. The join is
-// published only once rocm-smi and the KFD topology both describe the GPUs,
-// so by then the driver is up and the choice is made against the real
-// device. Until a source is found it is looked for again at each call (a
-// render-node open and a sysfs read, and only while joined); once found it is
-// kept for the life of the process.
+// neither and leave the whole agent run without an AMD figure.
 //
-// The DRM fdinfo measurer is chosen when the self-probe finds drm-memory-vram
-// in this kernel's amdgpu fdinfo (it covers ROCm and Vulkan), else KFD sysfs
-// (ROCm only). KFD is a fallback only, never added to fdinfo: both read the
-// same allocations.
+// The DRM fdinfo measurer is preferred: it covers ROCm and Vulkan. It is
+// chosen when the self-probe opens an amdgpu render node and finds
+// drm-memory-vram in its fdinfo. A probe that opened a node and found no key
+// is a decision too: this kernel's fdinfo lacks it, so KFD sysfs (ROCm only)
+// is the source for good. A probe that could open no node decides nothing --
+// the nodes may not exist yet, or udev may not yet have applied their group
+// and mode while the sysfs reads behind the join already work -- so KFD then
+// answers in the meantime and the probe is repeated at the next call, until
+// it can decide. KFD is never added to fdinfo: both read the same
+// allocations.
+//
+// Both measurers read the join's PCI→index map and answer nothing while it is
+// missing; once decided, the choice is kept for the life of the process.
 type amdSource struct {
 	joined func() bool                                 // the collector's PCI join is published
-	probe  func() bool                                 // the kernel's amdgpu fdinfo carries drm-memory-vram
+	probe  func() (fdinfo, decided bool)               // the self-probe; decided: it could open a render node
 	fdinfo func() func(pids []int) map[int]map[int]int // builds the fdinfo measurer
-	kfd    func() func(pids []int) map[int]map[int]int // builds the KFD measurer, nil when KFD is unusable
+	kfd    func() func(pids []int) map[int]map[int]int // builds the KFD measurer, nil while KFD is unusable
 
 	mu       sync.Mutex
+	decided  bool
+	kfdOnce  func(pids []int) map[int]map[int]int // the KFD measurer once built
 	measure  func(pids []int) map[int]map[int]int
 	backends func() []string
 }
 
-// current returns the chosen measurer and its backends, choosing one first if
-// none is chosen yet. Both are nil while the join is missing -- without it an
-// AMD index would be a guess, and a guess is never measured against -- or
-// while no source can be found yet.
+// current returns the measurer to use now and its backends, both nil while
+// the join is missing -- without it an AMD index would be a guess, and a
+// guess is never measured against -- or while no source can answer yet.
 func (s *amdSource) current() (func(pids []int) map[int]map[int]int, func() []string) {
 	if !s.joined() {
 		return nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.measure == nil {
-		if s.probe() {
-			s.measure, s.backends = s.fdinfo(), amdFdinfoMeasurable
-		} else if k := s.kfd(); k != nil {
-			s.measure, s.backends = k, amdKFDMeasurable
-		}
+	if s.decided {
+		return s.measure, s.backends
 	}
+	fdinfo, decided := s.probe()
+	if fdinfo {
+		s.decided, s.measure, s.backends = true, s.fdinfo(), amdFdinfoMeasurable
+		return s.measure, s.backends
+	}
+	if s.kfdOnce == nil {
+		s.kfdOnce = s.kfd()
+	}
+	s.measure, s.backends = nil, nil
+	if s.kfdOnce != nil {
+		s.measure, s.backends = s.kfdOnce, amdKFDMeasurable
+	}
+	s.decided = decided
 	return s.measure, s.backends
 }
 

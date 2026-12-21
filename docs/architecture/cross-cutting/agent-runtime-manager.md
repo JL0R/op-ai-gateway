@@ -5227,7 +5227,11 @@ keep the exception from reintroducing the thrash the order closed:
   unknown-demand spec there simply waits behind a busy or pinned holder;
   evicting a working model for a spec that can never be measured is exactly the
   regression the order exists to prevent. So a host with no VRAM measurer never
-  grants the shot. The question is asked **per spec** (`vramMeasurable`): a `wsl`
+  grants the shot, and neither does one whose measurer reports nothing measurable
+  yet (`SetMeasurerReady`, fed by the measurer's per-vendor measurability): a
+  Linux host with `rocm-smi` installs its AMD part before amdgpu may be up, and
+  on a host where no AMD source ever answers it would otherwise grant an eviction
+  for a figure that never comes. The question is asked **per spec** (`vramMeasurable`): a `wsl`
   spec's figure is the WSL VM's, so it also needs the VM worker finder
   ([§3.8](#38-execution-modes-wsl2)), and a Windows NVIDIA host, which always has
   the PDH measurer, would otherwise grant a `wsl` spec an eviction for a measurement
@@ -5284,12 +5288,15 @@ The choice is a **self-probe**: the agent opens the first amdgpu render node it 
 open (`/dev/dri/renderD*` whose `/sys/class/drm/<node>/device/driver` is `amdgpu`),
 reads its own `/proc/self/fdinfo/<fd>` and checks for a parseable
 `drm-memory-vram`. Present, it uses the **DRM fdinfo measurer** (`drm_fdinfo.go`,
-`drm_fdinfo_linux.go`), else the **KFD measurer** if KFD is usable. Until one is
-found the probe is repeated at each measurement while the join is published (a
-render-node open and a sysfs read); once found it is kept for the life of the
-process. Until then the AMD part answers nothing, so the estimate stands, but the
-installed measurer already counts as "VRAM measurable" for the bootstrap grant
-above, as it did before for the time between start and the first join. The fdinfo measurer scans `/proc` for every pid
+`drm_fdinfo_linux.go`) for good. Opened but absent, this kernel's fdinfo lacks the
+key and the **KFD measurer** is the source for good. **No node openable decides
+nothing**: the nodes may not exist yet, or udev may not yet have applied their
+group and mode while the sysfs reads behind the join already work, so KFD answers
+in the meantime (when usable) and the probe is repeated at the next measurement or
+measurability question (the hardware report asks too) until it can decide. Until a
+source answers, the AMD part measures nothing and the estimate stands, and the
+measurer reports nothing measurable, which keeps the bootstrap grant below closed
+(`SetMeasurerReady`). The fdinfo measurer scans `/proc` for every pid
 whose process group a managed process leads (the same group boundary as the
 NVIDIA and KFD attribution), reads the `fdinfo` of only those fds whose link target
 lies under `/dev/dri/`, keeps the `drm-driver: amdgpu` clients with a parseable
@@ -7871,8 +7878,11 @@ and no wire shape changed; what an operator and the gateway observe did. The Lin
 (DRM fdinfo, else KFD) was chosen once at agent start; an agent whose unit ran before amdgpu had
 created its render nodes and KFD topology found neither and reported no AMD per-process VRAM for
 its whole run. The choice now happens after the AMD collector's PCI join first appears and is
-retried until a source is found (§5.3, the measurer paragraph). A host without `rocm-smi` no longer
-installs an AMD part at all, since no join can ever be published there.
+retried until it can be decided; a render node that cannot be opened yet decides nothing, and KFD
+answers meanwhile (§5.3, the measurer paragraph). A host without `rocm-smi` no longer installs an AMD
+part at all, since no join can ever be published there. The VRAM bootstrap eviction now also needs
+the measurer to report a measurable source (`SetMeasurerReady`), so an installed measurer that cannot
+answer grants none.
 
 **`0.36.0` → `0.36.1` (issues #515 and #516) is PATCH.** No `agent.Features` entry changed and no
 wire shape changed; what an operator and the gateway observe did. The workload Docker client

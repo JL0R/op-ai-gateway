@@ -315,6 +315,11 @@ func main() {
 	// NVIDIA 0 and AMD 0 never collide.
 	vramMeasurer := collector.NewVRAMMeasurer()
 	mgr.SetMeasurer(runtimeMeasurer(vramMeasurer))
+	// An installed measurer is not yet a measurable one: a Linux host with
+	// rocm-smi gets its AMD part before amdgpu may be up, and on a host where
+	// it never comes up nothing is ever measured. The bootstrap eviction waits
+	// until some vendor reports a source.
+	mgr.SetMeasurerReady(func() bool { return len(vramMeasurer.Measurable()) > 0 })
 	deps.VRAMMeasurable = vramMeasurer.Measurable
 	// The hardware report names the runtime's legacy vendor (the same
 	// detection as GPUVendor above) so the gateway stores and backfills

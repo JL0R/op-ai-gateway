@@ -23,7 +23,7 @@ var (
 func staticAMD(fdinfo, kfd func([]int) map[int]map[int]int, joined func() bool) *amdSource {
 	return &amdSource{
 		joined: joined,
-		probe:  func() bool { return fdinfo != nil },
+		probe:  func() (bool, bool) { return fdinfo != nil, true },
 		fdinfo: func() func([]int) map[int]map[int]int { return fdinfo },
 		kfd:    func() func([]int) map[int]map[int]int { return kfd },
 	}
@@ -176,7 +176,7 @@ func TestLinuxMeasurerResolvesAMDSourceAfterLateDriver(t *testing.T) {
 	probes, kfdBuilds := 0, 0
 	m := linuxVRAMMeasurer(nil, &amdSource{
 		joined: func() bool { return ok },
-		probe:  func() bool { probes++; return driverUp },
+		probe:  func() (bool, bool) { probes++; return driverUp, driverUp },
 		fdinfo: func() func([]int) map[int]map[int]int { return fdinfoStub },
 		kfd: func() func([]int) map[int]map[int]int {
 			kfdBuilds++
@@ -213,5 +213,59 @@ func TestLinuxMeasurerResolvesAMDSourceAfterLateDriver(t *testing.T) {
 	m.Measurable()
 	if probes != settled {
 		t.Fatalf("re-probed after a source was found: %d probes, want %d", probes, settled)
+	}
+}
+
+// TestAMDSourceKFDInterimUntilRenderNodeOpens: the join can appear while the
+// render nodes cannot be opened yet (udev has not applied their group and
+// mode; KFD and rocm-smi need only sysfs). That decides nothing: KFD answers
+// meanwhile, the probe is repeated, and fdinfo takes over once a node opens --
+// a node that cannot be opened must not lock in ROCm-only measurement.
+func TestAMDSourceKFDInterimUntilRenderNodeOpens(t *testing.T) {
+	opens := false
+	probes, kfdBuilds := 0, 0
+	m := linuxVRAMMeasurer(nil, &amdSource{
+		joined: joined,
+		probe:  func() (bool, bool) { probes++; return opens, opens },
+		fdinfo: func() func([]int) map[int]map[int]int { return fdinfoStub },
+		kfd:    func() func([]int) map[int]map[int]int { kfdBuilds++; return kfdStub },
+	})
+	for range 2 {
+		if got, want := m.Measure([]int{100}), (map[int]map[GPUKey]int{100: {{VendorAMD, 1}: 3592}}); !reflect.DeepEqual(got, want) {
+			t.Fatalf("no node opens yet: got %v, want the KFD figure %v", got, want)
+		}
+	}
+	if !reflect.DeepEqual(m.Measurable(), map[string][]string{VendorAMD: {"rocm"}}) {
+		t.Fatal(m.Measurable())
+	}
+	if probes != 3 || kfdBuilds != 1 {
+		t.Fatalf("probes = %d (want 3, one per call), KFD builds = %d (want 1)", probes, kfdBuilds)
+	}
+	opens = true
+	if got, want := m.Measure([]int{100}), (map[int]map[GPUKey]int{100: {{VendorAMD, 1}: 3461}}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("a node opened: got %v, want the fdinfo figure %v", got, want)
+	}
+}
+
+// TestAMDSourceKeepsKFDWhenTheKernelLacksFdinfoVRAM: a probe that opened a
+// node and found no drm-memory-vram is the kernel's answer, so KFD is kept
+// without probing again. Once decided, the join going away still silences
+// every AMD answer.
+func TestAMDSourceKeepsKFDWhenTheKernelLacksFdinfoVRAM(t *testing.T) {
+	ok, probes := true, 0
+	m := linuxVRAMMeasurer(nil, &amdSource{
+		joined: func() bool { return ok },
+		probe:  func() (bool, bool) { probes++; return false, true },
+		fdinfo: func() func([]int) map[int]map[int]int { t.Fatal("fdinfo built without drm-memory-vram"); return nil },
+		kfd:    func() func([]int) map[int]map[int]int { return kfdStub },
+	})
+	m.Measure([]int{100})
+	m.Measurable()
+	if got, want := m.Measure([]int{100}), (map[int]map[GPUKey]int{100: {{VendorAMD, 1}: 3592}}); !reflect.DeepEqual(got, want) || probes != 1 {
+		t.Fatalf("got %v after %d probes, want %v after 1", got, probes, want)
+	}
+	ok = false
+	if got := m.Measure([]int{100}); got != nil || len(m.Measurable()) != 0 {
+		t.Fatalf("the join went away: measured %v, measurable %v", got, m.Measurable())
 	}
 }

@@ -15,9 +15,10 @@ import (
 // NewKFDMeasurer returns the KFD sysfs per-process VRAM measurer, or nil when
 // the host has no KFD GPU to measure (no amdgpu compute driver, or only CPU
 // topology nodes). Nil leaves the operator's VRAM estimates standing, exactly
-// as on any host without a measurer. It is the AMD fallback: NewVRAMMeasurer
-// uses it only when the DRM fdinfo self-probe fails (probeDRMFdinfo), and
-// never adds it to fdinfo values.
+// as on any host without a measurer. It is the AMD fallback: amdSource uses it
+// when the DRM fdinfo self-probe finds no drm-memory-vram, and in the meantime
+// while the probe cannot open a render node yet (probeDRMFdinfo), and never
+// adds it to fdinfo values.
 func NewKFDMeasurer() func(pids []int) map[int]map[int]int {
 	ordinals, err := kfdGPUOrdinals(kfdRoot)
 	if err != nil || len(ordinals) == 0 {
