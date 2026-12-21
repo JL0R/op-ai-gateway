@@ -1,0 +1,902 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package acphub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"op-ai-gateway/internal/acp"
+	"op-ai-gateway/internal/routing"
+	"strings"
+	"time"
+)
+
+// ACP values the hub sends (Global Constraints).
+const (
+	clientName       = "op-ai-gateway"
+	authMethod       = "gateway"
+	providerName     = "op-ai-gateway"
+	workspaceCWD     = "/workspace/repo"
+	mcpServerName    = "gateway"
+	methodStartup    = "_op/startup"
+	methodElicit     = "elicitation/create"
+	configOptModel   = "model"
+	maxDetailBytes   = 256
+	sessionInboxSize = 256
+)
+
+// pendingReq is an agent request waiting for a frontend's answer.
+type pendingReq struct {
+	id      string
+	kind    string
+	raw     json.RawMessage
+	options []acp.PermissionOption
+	reply   func(any, *acp.RPCError)
+}
+
+// session is one live agent session. Every field below the channel block is owned by the
+// session goroutine (loop) and touched only from closures it runs.
+type session struct {
+	h           *Hub
+	id          string
+	templateID  string
+	tpl         routing.AgentTemplate
+	containerID string
+
+	in      chan func()
+	done    chan struct{} // closed when the loop has exited
+	ctx     context.Context
+	cancel  context.CancelFunc
+	started chan struct{} // closed once the session is ready or has ended
+	// startRow and startErr are written before started closes.
+	startRow routing.AgentSession
+	startErr error
+
+	row           routing.AgentSession
+	conn          *acp.Conn
+	ready         bool // the handshake (or recovery) finished
+	recovering    bool
+	replaying     bool // session/load in flight: its replayed updates are not new
+	ending        bool
+	finished      bool
+	startedOnce   bool
+	endDetail     string
+	configOptions json.RawMessage
+	lastActivity  time.Time
+
+	turn     *ChatMessage // the live assistant message while a turn runs
+	turnGen  int
+	cpArmed  bool
+	cpDirty  bool
+	pending  map[string]*pendingReq
+	order    []string
+	resolved map[string]bool
+	nextReq  int
+	sinks    map[FrontendID]*sink
+}
+
+func newSession(h *Hub, tpl routing.AgentTemplate, containerID string, row routing.AgentSession) *session {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &session{
+		h: h, id: row.ID, templateID: row.TemplateID, tpl: tpl, containerID: containerID,
+		in: make(chan func(), sessionInboxSize), done: make(chan struct{}), ctx: ctx, cancel: cancel,
+		started: make(chan struct{}), row: row, lastActivity: h.d.Now(),
+		pending: map[string]*pendingReq{}, resolved: map[string]bool{}, sinks: map[FrontendID]*sink{},
+	}
+}
+
+// loop runs the session's closures until the session has ended.
+func (s *session) loop() {
+	defer close(s.done)
+	for !s.finished {
+		f := <-s.in
+		f()
+	}
+}
+
+// post hands f to the session goroutine; false once the session is gone.
+func (s *session) post(f func()) bool {
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	select {
+	case s.in <- f:
+		return true
+	case <-s.done:
+		return false
+	}
+}
+
+// call runs f on the session goroutine and returns its error. ErrSessionEnded when the
+// session is gone before f ran.
+func (s *session) call(ctx context.Context, f func() error) error {
+	res := make(chan error, 1)
+	if !s.post(func() { res <- f() }) {
+		return ErrSessionEnded
+	}
+	select {
+	case err := <-res:
+		return err
+	case <-s.done:
+		select {
+		case err := <-res:
+			return err
+		default:
+			return ErrSessionEnded
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// waitStarted waits until the session is ready or has ended.
+func (s *session) waitStarted(ctx context.Context) (routing.AgentSession, error) {
+	select {
+	case <-s.started:
+		return s.startRow, s.startErr
+	case <-ctx.Done():
+		return routing.AgentSession{ID: s.id}, ctx.Err()
+	}
+}
+
+func (s *session) finishStart(err error) {
+	if s.startedOnce {
+		return
+	}
+	s.startedOnce = true
+	s.startRow, s.startErr = s.row, err
+	close(s.started)
+}
+
+// ---- ACP connection ----
+
+// connHandler serves the agent's notifications and requests by posting them to the session
+// goroutine in wire order; it never blocks on the connection.
+type connHandler struct{ s *session }
+
+func (c connHandler) HandleRequest(context.Context, string, json.RawMessage) (any, *acp.RPCError) {
+	return nil, methodNotFound()
+}
+
+func (c connHandler) HandleNotification(_ context.Context, method string, params json.RawMessage) {
+	s := c.s
+	switch method {
+	case acp.MethodSessionUpdate:
+		s.post(func() { s.onUpdate(params) })
+	case methodStartup:
+		s.post(func() { s.onStartup(params) })
+	}
+}
+
+func (c connHandler) HandleRequestDeferred(_ context.Context, method string, params json.RawMessage, reply func(any, *acp.RPCError)) {
+	s := c.s
+	switch {
+	case method == acp.MethodRequestPermission:
+		if !s.post(func() { s.onPermission(params, reply) }) {
+			go reply(cancelledOutcome(), nil)
+		}
+	case method == methodElicit && elicitationMode(params) == "form":
+		if !s.post(func() { s.onElicitation(params, reply) }) {
+			go reply(map[string]string{"action": "cancel"}, nil)
+		}
+	default:
+		// fs/*, terminal/*, other elicitation modes and anything unknown.
+		go reply(nil, methodNotFound())
+	}
+}
+
+func methodNotFound() *acp.RPCError {
+	return &acp.RPCError{Code: acp.CodeMethodNotFound, Message: "method not found"}
+}
+
+func elicitationMode(params json.RawMessage) string {
+	var p struct {
+		Mode string `json:"mode"`
+	}
+	_ = json.Unmarshal(params, &p)
+	return p.Mode
+}
+
+// openConn wraps the relay in an ACP connection owned by the session. It returns nil when
+// the session ended meanwhile (the connection is then closed).
+func (s *session) openConn(rwc io.ReadWriteCloser) *acp.Conn {
+	conn := acp.NewConn(rwc, connHandler{s}, acp.Options{Logger: s.h.log})
+	if !s.post(func() {
+		if s.ending {
+			_ = conn.Close()
+			return
+		}
+		s.conn = conn
+	}) {
+		_ = conn.Close()
+		return nil
+	}
+	go func() {
+		<-conn.Done()
+		s.post(func() { s.onConnDone(conn) })
+	}()
+	return conn
+}
+
+// onConnDone ends the session when the relay ended while the session was not ending. Done
+// closes only after every line read was handled, so an _op/startup failure was seen first.
+func (s *session) onConnDone(conn *acp.Conn) {
+	if s.ending || conn != s.conn {
+		return
+	}
+	err := conn.Err()
+	switch {
+	case errors.Is(err, acp.ErrLineTooLong), errors.Is(err, acp.ErrQueueOverflow):
+		s.end(routing.AgentEndAgentError, "the agent broke the protocol")
+	case s.recovering:
+		s.end(routing.AgentEndGatewayRestartUnrecoverable, "the agent process ended during recovery")
+	default:
+		s.end(routing.AgentEndInstanceCrashed, "")
+	}
+}
+
+// ---- start ----
+
+// setup runs the start: run token, instance env, relay, ACP handshake. It runs on its own
+// goroutine and reports to the session goroutine.
+func (s *session) setup(row routing.AgentSession) {
+	ctx, cancel := context.WithTimeout(s.ctx, startTimeout)
+	defer cancel()
+	d := s.h.d
+	tok, err := d.Tokens.Mint(ctx, row)
+	if err != nil {
+		s.h.log.Error("acphub: mint run token", "session", s.id, "err", err)
+		s.postEnd(routing.AgentEndAgentError, "the run token could not be created")
+		return
+	}
+	env, err := d.Env.InstanceEnv(ctx, row, tok)
+	if err != nil {
+		s.h.log.Error("acphub: instance env", "session", s.id, "err", err)
+		s.postEnd(routing.AgentEndAgentError, "the instance environment could not be built")
+		return
+	}
+	rwc, err := d.Relay.Dial(s.ctx, s.containerID, row.InstanceKey, env)
+	if err != nil {
+		s.h.log.Warn("acphub: open agent relay", "session", s.id, "err", err)
+		s.postEnd(routing.AgentEndInstanceCrashed, "the agent instance could not be reached")
+		return
+	}
+	conn := s.openConn(rwc)
+	if conn == nil {
+		return
+	}
+	init, step, err := s.handshake(ctx, conn, tok)
+	if err != nil {
+		s.setupFailed(err, step)
+		return
+	}
+	var res acp.NewSessionResponse
+	newReq := acp.NewSessionRequest{CWD: workspaceCWD, MCPServers: s.mcpServers(ctx, row, init, tok)}
+	if err := conn.Call(ctx, acp.MethodSessionNew, newReq, &res); err != nil {
+		s.setupFailed(err, acp.MethodSessionNew)
+		return
+	}
+	if res.SessionID == "" {
+		s.postEnd(routing.AgentEndAgentError, "session/new returned no session id")
+		return
+	}
+	cfg := res.ConfigOptions
+	if s.tpl.DefaultModel != "" && hasConfigOption(cfg, configOptModel) {
+		val, _ := json.Marshal(s.tpl.DefaultModel)
+		var setRes struct {
+			ConfigOptions json.RawMessage `json:"configOptions"`
+		}
+		err := conn.Call(ctx, acp.MethodSessionSetConfig, acp.SetConfigOptionRequest{SessionID: res.SessionID, ConfigID: configOptModel, Value: val}, &setRes)
+		switch {
+		case err != nil:
+			s.h.log.Warn("acphub: default model not applied", "session", s.id, "err", err)
+		case len(setRes.ConfigOptions) > 0:
+			cfg = setRes.ConfigOptions
+		}
+	}
+	acpID := res.SessionID
+	s.post(func() { s.becomeReady(acpID, cfg) })
+}
+
+// handshake runs initialize and authenticate (method gateway with the run token). On
+// failure it names the step that failed.
+func (s *session) handshake(ctx context.Context, conn *acp.Conn, tok string) (acp.InitializeResponse, string, error) {
+	var init acp.InitializeResponse
+	req := acp.InitializeRequest{
+		ProtocolVersion:    acp.ProtocolVersion,
+		ClientCapabilities: acp.ClientCapabilities{Auth: &acp.AuthCaps{Meta: json.RawMessage(`{"gateway":true}`)}},
+		ClientInfo:         &acp.Implementation{Name: clientName},
+	}
+	if err := conn.Call(ctx, acp.MethodInitialize, req, &init); err != nil {
+		return init, acp.MethodInitialize, err
+	}
+	meta, err := json.Marshal(map[string]any{"gateway": map[string]any{
+		"baseUrl":      s.h.publicURL() + "/v1",
+		"headers":      map[string]string{"Authorization": "Bearer " + tok},
+		"providerName": providerName,
+	}})
+	if err != nil {
+		return init, acp.MethodAuthenticate, err
+	}
+	if err := conn.Call(ctx, acp.MethodAuthenticate, acp.AuthenticateRequest{MethodID: authMethod, Meta: meta}, nil); err != nil {
+		return init, acp.MethodAuthenticate, err
+	}
+	return init, "", nil
+}
+
+func (h *Hub) publicURL() string { return strings.TrimRight(h.d.PublicURL, "/") }
+
+// mcpServers is the gateway MCP server entry, when the agent speaks MCP over HTTP and the
+// parent token has MCP access; otherwise empty.
+func (s *session) mcpServers(ctx context.Context, row routing.AgentSession, init acp.InitializeResponse, tok string) []acp.McpServerHTTP {
+	if !init.AgentCapabilities.MCPCapabilities.HTTP || s.h.d.MCPForSession == nil || !s.h.d.MCPForSession(ctx, row) {
+		return []acp.McpServerHTTP{}
+	}
+	return []acp.McpServerHTTP{{
+		Type: "http", Name: mcpServerName, URL: s.h.publicURL() + "/mcp",
+		Headers: []acp.NameValue{{Name: "Authorization", Value: "Bearer " + tok}},
+	}}
+}
+
+// setupFailed ends the start after a failed call. A refused call or a timeout is an agent
+// error; a broken connection is left to onConnDone, which runs after every line read was
+// handled (so a startup failure the agent wrote first wins).
+func (s *session) setupFailed(err error, step string) {
+	var re *acp.RPCError
+	var detail string
+	switch {
+	case errors.As(err, &re):
+		detail = fmt.Sprintf("%s refused (%d)", step, re.Code)
+	case errors.Is(err, context.DeadlineExceeded):
+		detail = step + " timed out"
+	default:
+		return
+	}
+	s.post(func() { s.end(s.failReason(routing.AgentEndAgentError), detail) })
+}
+
+// failReason is reason, or gateway_restart_unrecoverable while recovering. Session
+// goroutine only.
+func (s *session) failReason(reason string) string {
+	if s.recovering {
+		return routing.AgentEndGatewayRestartUnrecoverable
+	}
+	return reason
+}
+
+func (s *session) postEnd(reason, detail string) {
+	s.post(func() { s.end(reason, detail) })
+}
+
+// becomeReady records the agent's session id and makes the session ready.
+func (s *session) becomeReady(acpID string, cfg json.RawMessage) {
+	if s.ending {
+		return
+	}
+	now := s.h.d.Now()
+	s.ready, s.recovering, s.replaying = true, false, false
+	if len(cfg) > 0 {
+		s.configOptions = cfg
+	}
+	s.row.ACPSessionID = acpID
+	if s.row.StartedAt == nil {
+		s.row.StartedAt = &now
+	}
+	s.lastActivity = now
+	s.row.LastActivityAt = now
+	s.row.State = routing.AgentStateReady
+	s.save()
+	s.notifyState()
+	s.finishStart(nil)
+}
+
+func hasConfigOption(cfg json.RawMessage, id string) bool {
+	var opts []struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(cfg, &opts) != nil {
+		return false
+	}
+	for _, o := range opts {
+		if o.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- agent traffic ----
+
+func (s *session) onStartup(params json.RawMessage) {
+	var p struct {
+		OK     *bool  `json:"ok"`
+		Reason string `json:"reason"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.OK == nil || *p.OK || s.ending {
+		return
+	}
+	s.end(routing.AgentEndCloneFailed, truncate(p.Reason, maxDetailBytes))
+}
+
+func (s *session) onUpdate(params json.RawMessage) {
+	var n acp.SessionNotification
+	if json.Unmarshal(params, &n) != nil || len(n.Update) == 0 || s.ending {
+		return
+	}
+	upd := stripMeta(n.Update)
+	if acp.UpdateKind(upd) == "config_option_update" {
+		var c struct {
+			ConfigOptions json.RawMessage `json:"configOptions"`
+		}
+		if json.Unmarshal(upd, &c) == nil && len(c.ConfigOptions) > 0 {
+			s.configOptions = c.ConfigOptions
+		}
+	}
+	if s.replaying {
+		return
+	}
+	s.lastActivity = s.h.d.Now()
+	if s.turn != nil {
+		s.turn.Updates = append(s.turn.Updates, upd)
+		s.cpDirty = true
+		s.armCheckpoint()
+	}
+	s.fanout(Event{Kind: EventAgentUpdate, Raw: upd}, "")
+}
+
+func (s *session) onPermission(params json.RawMessage, reply func(any, *acp.RPCError)) {
+	var req acp.RequestPermissionRequest
+	if err := json.Unmarshal(params, &req); err != nil {
+		go reply(nil, &acp.RPCError{Code: -32602, Message: "invalid params"})
+		return
+	}
+	if s.ending {
+		go reply(cancelledOutcome(), nil)
+		return
+	}
+	if s.tpl.Approval == routing.AgentApprovalAutoReject {
+		out := acp.PermissionOutcome{Outcome: acp.OutcomeCancelled}
+		for _, o := range req.Options {
+			if o.Kind == acp.OptionRejectOnce {
+				out = acp.PermissionOutcome{Outcome: acp.OutcomeSelected, OptionID: o.OptionID}
+				break
+			}
+		}
+		go reply(acp.RequestPermissionResponse{Outcome: out}, nil)
+		return
+	}
+	p := s.addPending(PendingPermission, stripMeta(params), reply)
+	p.options = req.Options
+	s.setState(routing.AgentStateAwaitingPermission)
+	s.fanout(Event{Kind: EventPermission, RequestID: p.id, Raw: p.raw}, "")
+}
+
+func (s *session) onElicitation(params json.RawMessage, reply func(any, *acp.RPCError)) {
+	if s.ending {
+		go reply(map[string]string{"action": "cancel"}, nil)
+		return
+	}
+	p := s.addPending(PendingElicitation, stripMeta(params), reply)
+	s.fanout(Event{Kind: EventElicitation, RequestID: p.id, Raw: p.raw}, "")
+}
+
+func (s *session) addPending(kind string, raw json.RawMessage, reply func(any, *acp.RPCError)) *pendingReq {
+	s.nextReq++
+	p := &pendingReq{id: fmt.Sprintf("req_%d", s.nextReq), kind: kind, raw: raw, reply: reply}
+	s.pending[p.id] = p
+	s.order = append(s.order, p.id)
+	return p
+}
+
+func cancelledOutcome() acp.RequestPermissionResponse {
+	return acp.RequestPermissionResponse{Outcome: acp.PermissionOutcome{Outcome: acp.OutcomeCancelled}}
+}
+
+func (s *session) answerPermission(requestID, optionID string, _ FrontendID) error {
+	if s.ending {
+		return ErrSessionEnded
+	}
+	p, err := s.pendingOf(requestID, PendingPermission)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, o := range p.options {
+		if o.OptionID == optionID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ErrInvalidOption
+	}
+	s.resolve(p, acp.RequestPermissionResponse{Outcome: acp.PermissionOutcome{Outcome: acp.OutcomeSelected, OptionID: optionID}})
+	return nil
+}
+
+func (s *session) answerElicitation(requestID string, result json.RawMessage, _ FrontendID) error {
+	if s.ending {
+		return ErrSessionEnded
+	}
+	p, err := s.pendingOf(requestID, PendingElicitation)
+	if err != nil {
+		return err
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(result, &obj) != nil || obj == nil {
+		return ErrInvalidAnswer
+	}
+	s.resolve(p, append(json.RawMessage(nil), result...))
+	return nil
+}
+
+func (s *session) pendingOf(requestID, kind string) (*pendingReq, error) {
+	p, ok := s.pending[requestID]
+	switch {
+	case !ok && s.resolved[requestID]:
+		return nil, ErrPermissionResolved
+	case !ok || p.kind != kind:
+		return nil, ErrPermissionNotFound
+	}
+	return p, nil
+}
+
+// resolve answers a pending request, tells every frontend, and leaves awaiting_permission
+// when nothing is pending any more.
+func (s *session) resolve(p *pendingReq, answer any) {
+	delete(s.pending, p.id)
+	s.resolved[p.id] = true
+	for i, id := range s.order {
+		if id == p.id {
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			break
+		}
+	}
+	go p.reply(answer, nil)
+	var raw json.RawMessage
+	if r, ok := answer.(acp.RequestPermissionResponse); ok {
+		raw, _ = json.Marshal(r)
+	}
+	s.fanout(Event{Kind: EventPermissionResolved, RequestID: p.id, Raw: raw}, "")
+	if !s.ending && s.row.State == routing.AgentStateAwaitingPermission && !s.hasPending(PendingPermission) {
+		if s.turn != nil {
+			s.setState(routing.AgentStatePrompting)
+		} else {
+			s.setState(routing.AgentStateReady)
+		}
+	}
+}
+
+func (s *session) hasPending(kind string) bool {
+	for _, p := range s.pending {
+		if p.kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// cancelPending answers every pending request cancelled.
+func (s *session) cancelPending() {
+	for _, id := range append([]string(nil), s.order...) {
+		p := s.pending[id]
+		if p == nil {
+			continue
+		}
+		if p.kind == PendingPermission {
+			s.resolve(p, cancelledOutcome())
+		} else {
+			s.resolve(p, json.RawMessage(`{"action":"cancel"}`))
+		}
+	}
+}
+
+// ---- turns ----
+
+func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.ContentBlock) error {
+	switch {
+	case s.ending:
+		return ErrSessionEnded
+	case !s.ready:
+		return ErrNotReady
+	case s.row.State != routing.AgentStateReady:
+		return ErrBusy
+	}
+	if !s.h.d.Tokens.ParentUsable(ctx, s.row) {
+		s.end(routing.AgentEndParentLocked, "")
+		return ErrSessionEnded
+	}
+	if blocks == nil {
+		blocks = []acp.ContentBlock{}
+	}
+	if !s.chat(ctx, "append", ChatMessage{Role: RoleUser, From: from, Prompt: blocks}) {
+		return ErrSessionEnded
+	}
+	for _, b := range blocks {
+		raw, err := json.Marshal(map[string]any{"sessionUpdate": "user_message_chunk", "content": b})
+		if err == nil {
+			s.fanout(Event{Kind: EventAgentUpdate, Raw: raw}, from)
+		}
+	}
+	s.turn = &ChatMessage{Role: RoleAssistant}
+	s.turnGen++
+	gen := s.turnGen
+	now := s.h.d.Now()
+	s.lastActivity, s.row.LastActivityAt = now, now
+	s.setState(routing.AgentStatePrompting)
+
+	conn, req := s.conn, acp.PromptRequest{SessionID: s.row.ACPSessionID, Prompt: blocks}
+	go func() {
+		var raw json.RawMessage
+		err := conn.Call(s.ctx, acp.MethodSessionPrompt, req, &raw)
+		s.post(func() { s.onPromptDone(gen, raw, err) })
+	}()
+	return nil
+}
+
+func (s *session) onPromptDone(gen int, raw json.RawMessage, err error) {
+	if s.ending || gen != s.turnGen || s.turn == nil {
+		return
+	}
+	var re *acp.RPCError
+	if err != nil && !errors.As(err, &re) {
+		return // the connection broke: onConnDone ends the session
+	}
+	final := *s.turn
+	s.turn, s.cpArmed, s.cpDirty = nil, false, false
+	s.cancelPending()
+	if re != nil {
+		final.Error = fmt.Sprintf("the agent refused the turn (%d)", re.Code)
+		raw, _ = json.Marshal(map[string]any{"error": map[string]any{"code": re.Code, "message": "the agent refused the turn"}})
+	} else {
+		var pr acp.PromptResponse
+		_ = json.Unmarshal(raw, &pr)
+		final.StopReason = pr.StopReason
+		raw = stripMeta(raw)
+	}
+	if !s.chat(s.ctx, "commit", final) {
+		return
+	}
+	s.fanout(Event{Kind: EventTurnEnd, Raw: raw}, "")
+	now := s.h.d.Now()
+	s.lastActivity, s.row.LastActivityAt = now, now
+	s.setState(routing.AgentStateReady)
+}
+
+func (s *session) cancelTurn() error {
+	if s.ending {
+		return ErrSessionEnded
+	}
+	if s.turn == nil {
+		return nil
+	}
+	s.cancelPending()
+	conn, acpID := s.conn, s.row.ACPSessionID
+	go func() {
+		_ = conn.Notify(s.ctx, acp.MethodSessionCancel, acp.CancelNotification{SessionID: acpID})
+	}()
+	return nil
+}
+
+// armCheckpoint schedules a checkpoint of the live turn checkpointInterval from now.
+func (s *session) armCheckpoint() {
+	if s.cpArmed || s.h.d.Chat == nil {
+		return
+	}
+	s.cpArmed = true
+	gen, tick := s.turnGen, s.h.d.After(checkpointInterval)
+	go func() {
+		select {
+		case <-tick:
+			s.post(func() { s.checkpoint(gen) })
+		case <-s.ctx.Done():
+		}
+	}()
+}
+
+func (s *session) checkpoint(gen int) {
+	if s.ending || gen != s.turnGen || s.turn == nil {
+		return
+	}
+	s.cpArmed = false
+	if !s.cpDirty {
+		return
+	}
+	s.cpDirty = false
+	s.chat(s.ctx, "checkpoint", copyMessage(*s.turn))
+}
+
+// chat writes to the chat sink; false when the document is full and the session ended.
+func (s *session) chat(ctx context.Context, op string, m ChatMessage) bool {
+	c := s.h.d.Chat
+	if c == nil {
+		return true
+	}
+	var err error
+	switch op {
+	case "append":
+		err = c.AppendTurn(ctx, s.row.ChatID, m)
+	case "checkpoint":
+		err = c.Checkpoint(ctx, s.row.ChatID, m)
+	default:
+		err = c.Commit(ctx, s.row.ChatID, m)
+	}
+	if errors.Is(err, ErrDocumentFull) {
+		s.end(routing.AgentEndDocumentFull, "")
+		return false
+	}
+	if err != nil {
+		s.h.log.Error("acphub: chat write", "session", s.id, "op", op, "err", err)
+	}
+	return true
+}
+
+func copyMessage(m ChatMessage) ChatMessage {
+	m.Prompt = append([]acp.ContentBlock(nil), m.Prompt...)
+	m.Updates = append([]json.RawMessage(nil), m.Updates...)
+	return m
+}
+
+// ---- state, timers, end ----
+
+// setState moves the session to st, saves the row and tells the frontends.
+func (s *session) setState(st string) {
+	if s.row.State == st {
+		return
+	}
+	s.row.State = st
+	s.save()
+	s.notifyState()
+}
+
+func (s *session) notifyState() {
+	ev := Event{Kind: EventState, State: s.row.State, EndReason: s.row.EndReason}
+	if s.endDetail != "" {
+		ev.Raw, _ = json.Marshal(map[string]string{"detail": s.endDetail})
+	}
+	s.fanout(ev, "")
+	if s.h.stateHook != nil {
+		s.h.stateHook(s.id, s.row.State)
+	}
+}
+
+func (s *session) save() {
+	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+	defer cancel()
+	if err := s.h.d.Store.UpdateAgentSession(ctx, s.row); err != nil {
+		s.h.log.Error("acphub: save session", "session", s.id, "err", err)
+	}
+}
+
+// check ends the session when its max duration, idle timeout or parent token says so.
+func (s *session) check(ctx context.Context, now time.Time) {
+	if s.ending {
+		return
+	}
+	maxDur := secondsOr(s.tpl.MaxSessionSeconds, defaultMaxSessionSeconds)
+	idle := secondsOr(s.tpl.IdleTimeoutSeconds, defaultIdleTimeoutSecs)
+	switch {
+	case now.Sub(s.row.CreatedAt) >= maxDur:
+		s.end(routing.AgentEndMaxDuration, "")
+	case len(s.sinks) == 0 && now.Sub(s.lastActivity) >= idle:
+		s.end(routing.AgentEndIdle, "")
+	case !s.h.d.Tokens.ParentUsable(ctx, s.row):
+		s.end(routing.AgentEndParentLocked, "")
+	}
+}
+
+func secondsOr(v, def int) time.Duration {
+	if v <= 0 {
+		v = def
+	}
+	return time.Duration(v) * time.Second
+}
+
+// end ends the session: pending requests are answered cancelled, the live turn committed,
+// the relay closed, the instance stopped, the run token revoked and the row set ended (or
+// failed for a start that never became ready). Then every frontend gets the terminal state
+// and the session goroutine exits.
+func (s *session) end(reason, detail string) {
+	if s.ending {
+		return
+	}
+	s.ending = true
+	s.cancelPending()
+	if s.turn != nil {
+		final := *s.turn
+		s.turn = nil
+		if final.StopReason == "" {
+			final.StopReason = acp.StopCancelled
+		}
+		if c := s.h.d.Chat; c != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+			if err := c.Commit(ctx, s.row.ChatID, final); err != nil {
+				s.h.log.Error("acphub: commit the last turn", "session", s.id, "err", err)
+			}
+			cancel()
+		}
+	}
+	s.cancel()
+	if s.conn != nil {
+		_ = s.conn.Close()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+	defer cancel()
+	d := s.h.d
+	if s.row.InstanceKey != "" && s.containerID != "" {
+		if err := d.Relay.StopInstance(ctx, s.containerID, s.row.InstanceKey); err != nil {
+			s.h.log.Warn("acphub: stop instance", "session", s.id, "err", err)
+		}
+	}
+	if err := d.Tokens.Revoke(ctx, s.id); err != nil {
+		s.h.log.Error("acphub: revoke run token", "session", s.id, "err", err)
+	}
+	now := d.Now()
+	s.row.State = routing.AgentStateEnded
+	if s.row.StartedAt == nil {
+		s.row.State = routing.AgentStateFailed
+	}
+	s.row.EndReason, s.row.EndedAt, s.endDetail = reason, &now, detail
+	s.save()
+	s.h.remove(s)
+	s.notifyState()
+	for id, sk := range s.sinks {
+		delete(s.sinks, id)
+		sk.finish()
+	}
+	s.finishStart(&StartError{EndReason: reason, Detail: detail})
+	s.finished = true
+	s.h.log.Info("acphub: session ended", "session", s.id, "reason", reason)
+}
+
+// snapshot is the session's state for an attaching frontend.
+func (s *session) snapshot() Snapshot {
+	snap := Snapshot{SessionID: s.id, State: s.row.State, EndReason: s.row.EndReason, ConfigOptions: s.configOptions}
+	if !s.ready && !s.ending {
+		snap.State = routing.AgentStateStarting
+	}
+	for _, id := range s.order {
+		if p := s.pending[id]; p != nil {
+			snap.Pending = append(snap.Pending, PendingRequest{RequestID: p.id, Kind: p.kind, Raw: p.raw})
+		}
+	}
+	if s.turn != nil {
+		live := copyMessage(*s.turn)
+		snap.Live = &live
+	}
+	return snap
+}
+
+// stripMeta removes a top-level _meta member (the hub forwards updates without it).
+func stripMeta(raw json.RawMessage) json.RawMessage {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return raw
+	}
+	if _, ok := m["_meta"]; !ok {
+		return raw
+	}
+	delete(m, "_meta")
+	out, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	// Cut at a rune boundary.
+	for n > 0 && n < len(s) && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
+}

@@ -80,7 +80,16 @@ var allowedDeps = map[string][]string{
 	},
 	// acp is the Agent Client Protocol wire layer (JSON-RPC over newline-delimited
 	// streams and the ACP v1 message types): a leaf of the standard library alone.
-	"internal/acp":      {},
+	"internal/acp": {},
+	// acphub owns the live agent sessions: it speaks ACP (acp) to the agent instances and
+	// persists sessions through the routing store interfaces. It reaches the relay, run
+	// tokens, instance env and chat documents only through interfaces the gateway wires in,
+	// so it never imports gateway or portal.
+	"internal/acphub": {
+		"internal/acp",
+		"internal/routing",
+		"internal/storeerr",
+	},
 	"internal/apierror": {},
 	"internal/archtest": {},
 	"internal/auth":     {},
@@ -513,6 +522,15 @@ func TestForbiddenEdges(t *testing.T) {
 	t.Run("safefetch is a leaf", func(t *testing.T) {
 		allowOnlyAmongInternal(t, "internal/safefetch", nil,
 			"the public-address dialer is a leaf: it imports nothing internal")
+	})
+
+	t.Run("acphub reaches the gateway only through interfaces", func(t *testing.T) {
+		// The ACP session hub is wired by the gateway (relay, run tokens, instance env,
+		// chat documents) through interfaces; importing gateway or portal would invert
+		// that and drag the HTTP layers into the session core.
+		allowOnlyAmongInternal(t, "internal/acphub",
+			[]string{"internal/acp", "internal/routing", "internal/auth", "internal/storeerr"},
+			"internal/acphub may depend only on the ACP wire layer and the domain core")
 	})
 }
 

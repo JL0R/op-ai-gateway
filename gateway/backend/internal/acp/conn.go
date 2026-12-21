@@ -50,10 +50,22 @@ func (e *RPCError) Error() string { return fmt.Sprintf("acp rpc error %d: %s", e
 // responses to Call are delivered through the same queue, so a response is observed only
 // after every notification read before it was handled. A HandleNotification must therefore
 // not wait for a Call on the same connection (that would deadlock); it should return
-// quickly.
+// quickly. A handler that also implements DeferredRequestHandler receives requests in wire
+// order instead and answers them later.
 type Handler interface {
 	HandleRequest(ctx context.Context, method string, params json.RawMessage) (any, *RPCError)
 	HandleNotification(ctx context.Context, method string, params json.RawMessage)
+}
+
+// DeferredRequestHandler is an optional extension of Handler. When the handler implements
+// it, requests are not served by HandleRequest; they are delivered to HandleRequestDeferred
+// in wire order on the same goroutine as notifications, so a request is observed only after
+// every notification read before it was handled. The handler answers through reply, from
+// any goroutine and at any later time; only the first reply is sent. HandleRequestDeferred
+// must return quickly and must not wait for a Call on the same connection. A request left
+// unanswered when the connection ends needs no reply.
+type DeferredRequestHandler interface {
+	HandleRequestDeferred(ctx context.Context, method string, params json.RawMessage, reply func(result any, rerr *RPCError))
 }
 
 // Options tunes a Conn.
@@ -93,10 +105,11 @@ type Conn struct {
 	inbound      chan func()
 	consumerDone chan struct{}
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error // set before done closes
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	err     error // set before done closes
+	failErr error // the first local cause of the end (Close, a write error); guarded by mu
 }
 
 // NewConn starts the reader goroutine. h may be nil, then every request is answered
@@ -119,7 +132,10 @@ func NewConn(rwc io.ReadWriteCloser, h Handler, opts Options) *Conn {
 	return c
 }
 
-// Done is closed when the connection has ended.
+// Done is closed when the connection has ended. However it ended (peer close, Close, a
+// write error), Done closes only after every line already read was handled, so work queued
+// before the end is never observed after it. The one exception is ErrQueueOverflow, which
+// ends the connection at once.
 func (c *Conn) Done() <-chan struct{} { return c.done }
 
 // Err is the reason the connection ended (io.EOF for a clean peer close, ErrClosed after
@@ -133,12 +149,27 @@ func (c *Conn) Err() error {
 	}
 }
 
-// Close ends the connection and fails pending calls.
+// Close ends the connection and fails pending calls. It does not wait for Done, so a
+// handler may call it.
 func (c *Conn) Close() error {
-	c.finish(ErrClosed)
-	return c.rwc.Close()
+	c.fail(ErrClosed)
+	return nil
 }
 
+// fail starts the end of the connection for a local cause: it records the first cause and
+// closes the stream, which ends the read loop; the read loop drains the queued work and then
+// closes Done with that cause.
+func (c *Conn) fail(err error) {
+	c.mu.Lock()
+	if c.failErr == nil {
+		c.failErr = err
+	}
+	c.mu.Unlock()
+	c.cancel()
+	_ = c.rwc.Close()
+}
+
+// finish closes Done with the first local cause if there was one, else with err.
 func (c *Conn) finish(err error) {
 	c.mu.Lock()
 	select {
@@ -146,6 +177,9 @@ func (c *Conn) finish(err error) {
 		c.mu.Unlock()
 		return
 	default:
+	}
+	if c.failErr != nil {
+		err = c.failErr
 	}
 	c.err = err
 	close(c.done)
@@ -254,7 +288,7 @@ func (c *Conn) write(m message) error {
 	default:
 	}
 	if _, err := c.rwc.Write(b); err != nil {
-		c.finish(err)
+		c.fail(err)
 		return err
 	}
 	return nil
@@ -326,6 +360,10 @@ func (c *Conn) dispatch(line []byte) bool {
 	}
 	switch {
 	case m.Method != "" && len(m.ID) > 0 && string(m.ID) != "null":
+		if dh, ok := c.handler.(DeferredRequestHandler); ok {
+			reply := c.replier(m.ID)
+			return c.enqueue(func() { dh.HandleRequestDeferred(c.ctx, m.Method, m.Params, reply) })
+		}
 		go c.serve(m)
 	case m.Method != "":
 		if c.handler != nil {
@@ -364,7 +402,21 @@ func (c *Conn) serve(m message) {
 	} else {
 		res, rerr = c.handler.HandleRequest(c.ctx, m.Method, m.Params)
 	}
-	out := message{JSONRPC: "2.0", ID: m.ID}
+	c.respond(m.ID, res, rerr)
+}
+
+// replier returns the reply function of one deferred request: it sends the first answer
+// and ignores the rest.
+func (c *Conn) replier(id json.RawMessage) func(any, *RPCError) {
+	var once sync.Once
+	return func(res any, rerr *RPCError) {
+		once.Do(func() { c.respond(id, res, rerr) })
+	}
+}
+
+// respond writes the response to the request with the given id.
+func (c *Conn) respond(id json.RawMessage, res any, rerr *RPCError) {
+	out := message{JSONRPC: "2.0", ID: id}
 	if rerr != nil {
 		out.Error = rerr
 	} else {
