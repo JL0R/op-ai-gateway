@@ -32,6 +32,10 @@ var ErrQueueOverflow = errors.New("acp: inbound queue overflow")
 
 const inboundQueueSize = 1024
 
+// ErrInvalidResult is returned by Call when the peer's result does not decode into the
+// caller's type; the connection stays open.
+var ErrInvalidResult = errors.New("acp: the result does not decode")
+
 // ErrClosed is returned by calls on a closed connection.
 var ErrClosed = errors.New("acp: connection closed")
 
@@ -189,7 +193,8 @@ func (c *Conn) finish(err error) {
 }
 
 // Call sends a request and decodes the result into result (nil to discard). A JSON-RPC
-// error comes back as *RPCError; a closed connection as an error wrapping the cause.
+// error comes back as *RPCError, an undecodable result as ErrInvalidResult, a closed
+// connection as an error wrapping the cause.
 func (c *Conn) Call(ctx context.Context, method string, params, result any) error {
 	raw, err := marshalParams(params)
 	if err != nil {
@@ -220,13 +225,7 @@ func (c *Conn) Call(ctx context.Context, method string, params, result any) erro
 	}
 	select {
 	case r := <-ch:
-		if r.err != nil {
-			return r.err
-		}
-		if result == nil || len(r.result) == 0 {
-			return nil
-		}
-		return json.Unmarshal(r.result, result)
+		return decodeResponse(r, result)
 	case <-ctx.Done():
 		drop()
 		return ctx.Err()
@@ -235,17 +234,26 @@ func (c *Conn) Call(ctx context.Context, method string, params, result any) erro
 		// A response may have raced in just before the close.
 		select {
 		case r := <-ch:
-			if r.err != nil {
-				return r.err
-			}
-			if result == nil || len(r.result) == 0 {
-				return nil
-			}
-			return json.Unmarshal(r.result, result)
+			return decodeResponse(r, result)
 		default:
 		}
 		return c.closedErr()
 	}
+}
+
+// decodeResponse returns the response's error or decodes its result into result (nil to
+// discard); a result that does not decode is ErrInvalidResult.
+func decodeResponse(r response, result any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if result == nil || len(r.result) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(r.result, result); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidResult, err)
+	}
+	return nil
 }
 
 func (c *Conn) closedErr() error {

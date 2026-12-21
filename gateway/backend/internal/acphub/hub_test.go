@@ -918,10 +918,27 @@ func TestRecoverReloadsSession(t *testing.T) {
 		f.relay.failDials = 100
 		row := seed(f, "acp-old")
 		f.run()
-		f.clock.WaitWaiter(t, 2*time.Second)
-		f.clock.Advance(2 * time.Second)
-		f.clock.WaitWaiter(t, 4*time.Second)
-		f.clock.Advance(4 * time.Second)
+		// Tries at 0, 2 and 6 s fail; the next wait is cut to the 4 s left, so the last
+		// try runs at the deadline (10 s) before the session is given up.
+		for _, step := range []time.Duration{2 * time.Second, 4 * time.Second, 4 * time.Second} {
+			recv(t, f.relay.dialTries, "dial try")
+			f.clock.WaitWaiter(t, step)
+			f.clock.Advance(step)
+		}
+		recv(t, f.relay.dialTries, "dial try at the deadline")
+		f.waitState(row.ID, routing.AgentStateEnded)
+		if got := f.row(row.ID); got.EndReason != routing.AgentEndGatewayRestartUnrecoverable {
+			t.Fatalf("row %+v", got)
+		}
+		if got := f.clock.Now().Sub(newFakeClock().Now()); got != 10*time.Second {
+			t.Fatalf("gave up after %v, want 10s", got)
+		}
+	})
+	t.Run("undecodable load result ends the session", func(t *testing.T) {
+		f := newFixture(t, nil)
+		f.relay.script = func(int) agentScript { return agentScript{badLoadResult: true} }
+		row := seed(f, "acp-old")
+		f.run()
 		f.waitState(row.ID, routing.AgentStateEnded)
 		if got := f.row(row.ID); got.EndReason != routing.AgentEndGatewayRestartUnrecoverable {
 			t.Fatalf("row %+v", got)
@@ -985,4 +1002,153 @@ func TestCheckpointEveryThreeSeconds(t *testing.T) {
 	}
 	close(release)
 	recv(t, f.chat.commits, "commit")
+}
+
+func TestStartUndecodableResultFails(t *testing.T) {
+	f := newFixture(t, func(tpl *routing.AgentTemplate) { tpl.MaxSessions = 1 })
+	f.relay.script = func(n int) agentScript { return agentScript{badNewResult: n == 1} }
+	s, err := f.hub.Start(f.ctx, f.startReq())
+	var se *StartError
+	if !errors.As(err, &se) || se.EndReason != routing.AgentEndAgentError || se.Detail != "session/new returned an invalid result" {
+		t.Fatalf("err %v", err)
+	}
+	if row := f.row(s.ID); row.State != routing.AgentStateFailed || !f.tokens.isRevoked(s.ID) {
+		t.Fatalf("row %+v", row)
+	}
+	// The slot is free again.
+	f.start()
+}
+
+func TestParentCheckErrorsKeepSession(t *testing.T) {
+	t.Run("Run cancelled during the sweep", func(t *testing.T) {
+		f := newFixture(t, nil)
+		cancel, done := f.runCancelable()
+		s, _ := f.start()
+		f.clock.WaitWaiter(t, time.Minute)
+		gate := make(chan struct{})
+		f.tokens.set(nil, gate)
+		f.clock.Advance(time.Minute)
+		recv(t, f.tokens.calls, "parent check")
+		cancel()
+		recv(t, done, "Run returned")
+		close(gate)
+		if snap, err := f.hub.Snapshot(s.ID); err != nil || snap.State != routing.AgentStateReady {
+			t.Fatalf("session after shutdown: %+v %v", snap, err)
+		}
+	})
+	t.Run("a lookup error skips the tick", func(t *testing.T) {
+		f := newFixture(t, nil)
+		f.run()
+		s, a := f.start()
+		f.tokens.set(errors.New("store down"), nil)
+		f.clock.WaitWaiter(t, time.Minute)
+		f.clock.Advance(time.Minute)
+		recv(t, f.tokens.calls, "parent check")
+		if snap, err := f.hub.Snapshot(s.ID); err != nil || snap.State != routing.AgentStateReady {
+			t.Fatalf("session after a failed check: %+v %v", snap, err)
+		}
+		if err := f.hub.Prompt(f.ctx, s.ID, "portal", nil); !errors.Is(err, ErrParentUnknown) {
+			t.Fatalf("prompt: %v", err)
+		}
+		if a.count(acp.MethodSessionPrompt) != 0 {
+			t.Fatal("the prompt reached the agent")
+		}
+		if snap, err := f.hub.Snapshot(s.ID); err != nil || snap.State != routing.AgentStateReady {
+			t.Fatalf("session after a refused prompt: %+v %v", snap, err)
+		}
+		// A definite false ends it within one tick.
+		f.tokens.set(nil, nil)
+		f.tokens.usable.Store(false)
+		f.clock.WaitWaiter(t, time.Minute)
+		f.clock.Advance(time.Minute)
+		f.waitState(s.ID, routing.AgentStateEnded)
+		if row := f.row(s.ID); row.EndReason != routing.AgentEndParentLocked {
+			t.Fatalf("row %+v", row)
+		}
+	})
+	t.Run("a prompt whose caller is gone does nothing", func(t *testing.T) {
+		f := newFixture(t, nil)
+		s, a := f.start()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := f.hub.Prompt(ctx, s.ID, "portal", nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("prompt: %v", err)
+		}
+		if snap, err := f.hub.Snapshot(s.ID); err != nil || snap.State != routing.AgentStateReady {
+			t.Fatalf("session: %+v %v", snap, err)
+		}
+		if a.count(acp.MethodSessionPrompt) != 0 || len(f.chat.ops()) != 0 {
+			t.Fatal("a cancelled prompt started a turn")
+		}
+	})
+}
+
+func TestSlowChatSinkKeepsSessionAlive(t *testing.T) {
+	const n = 2000 // more than the acp queue (1024) and the old session inbox (256) together
+	f := newFixture(t, nil)
+	proceed, sent := make(chan struct{}), make(chan struct{})
+	f.relay.script = func(int) agentScript {
+		return agentScript{prompt: func(ctx context.Context, a *fakeAgent, _ acp.PromptRequest) (any, *acp.RPCError) {
+			a.update(ctx, `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first"}}`)
+			<-proceed
+			chunks(n)(ctx, a, acp.PromptRequest{})
+			close(sent)
+			return acp.PromptResponse{StopReason: acp.StopEndTurn}, nil
+		}}
+	}
+	s, _ := f.start()
+	f.chat.block("checkpoint", "")
+	t.Cleanup(func() {
+		select {
+		case <-f.chat.gate:
+		default:
+			close(f.chat.gate)
+		}
+	})
+	if err := f.hub.Prompt(f.ctx, s.ID, "portal", nil); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.WaitWaiter(t, 3*time.Second)
+	f.clock.Advance(3 * time.Second)
+	recv(t, f.chat.blocked, "checkpoint blocked")
+	close(proceed)
+	recv(t, sent, "all updates sent")
+	close(f.chat.gate)
+	commit := recv(t, f.chat.commits, "commit")
+	if len(commit.Updates) != n+1 {
+		t.Fatalf("committed %d updates, want %d", len(commit.Updates), n+1)
+	}
+	for i, u := range commit.Updates[1:] {
+		if got := chunkText(t, Event{Raw: u}); got != fmt.Sprintf("c%d", i) {
+			t.Fatalf("update %d is %q", i, got)
+		}
+	}
+	f.waitState(s.ID, routing.AgentStateReady)
+}
+
+func TestHungSessionDoesNotStallSweep(t *testing.T) {
+	f := newFixture(t, func(tpl *routing.AgentTemplate) { tpl.IdleTimeoutSeconds = 600 })
+	f.run()
+	hung, _ := f.start()
+	req := f.startReq()
+	req.ChatID = "chat_2"
+	idle, err := f.hub.Start(f.ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.chat.block("append", "chat_1")
+	t.Cleanup(func() { close(f.chat.gate) })
+	go func() { _ = f.hub.Prompt(f.ctx, hung.ID, "portal", nil) }()
+	recv(t, f.chat.blocked, "append blocked")
+
+	f.clock.WaitWaiter(t, time.Minute)
+	f.clock.Advance(time.Minute) // this sweep waits on the hung session
+	f.clock.WaitWaiters(t, sweepCallTimeout, 2)
+	f.clock.Advance(sweepCallTimeout) // ... until its per-session timeout
+	f.clock.WaitWaiter(t, time.Minute)
+	f.clock.Advance(600 * time.Second)
+	f.waitState(idle.ID, routing.AgentStateEnded)
+	if row := f.row(idle.ID); row.EndReason != routing.AgentEndIdle {
+		t.Fatalf("row %+v", row)
+	}
 }

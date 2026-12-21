@@ -160,3 +160,22 @@ func TestDoneWaitsForQueuedWorkAfterClose(t *testing.T) {
 		t.Fatalf("err = %v, want ErrClosed", c.Err())
 	}
 }
+
+// TestCallUndecodableResult: a result that does not decode is ErrInvalidResult, so a caller
+// can tell it from a broken connection (the connection stays open).
+func TestCallUndecodableResult(t *testing.T) {
+	agent := fnHandler{req: func(context.Context, string, json.RawMessage) (any, *RPCError) {
+		return "not an object", nil
+	}}
+	client, _ := pair(t, nil, agent)
+	var res NewSessionResponse
+	err := client.Call(ctxT(t), MethodSessionNew, NewSessionRequest{}, &res)
+	if !errors.Is(err, ErrInvalidResult) {
+		t.Fatalf("err = %v, want ErrInvalidResult", err)
+	}
+	select {
+	case <-client.Done():
+		t.Fatal("the connection ended")
+	default:
+	}
+}

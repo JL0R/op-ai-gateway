@@ -12,21 +12,21 @@ import (
 	"op-ai-gateway/internal/acp"
 	"op-ai-gateway/internal/routing"
 	"strings"
+	"sync"
 	"time"
 )
 
 // ACP values the hub sends (Global Constraints).
 const (
-	clientName       = "op-ai-gateway"
-	authMethod       = "gateway"
-	providerName     = "op-ai-gateway"
-	workspaceCWD     = "/workspace/repo"
-	mcpServerName    = "gateway"
-	methodStartup    = "_op/startup"
-	methodElicit     = "elicitation/create"
-	configOptModel   = "model"
-	maxDetailBytes   = 256
-	sessionInboxSize = 256
+	clientName     = "op-ai-gateway"
+	authMethod     = "gateway"
+	providerName   = "op-ai-gateway"
+	workspaceCWD   = "/workspace/repo"
+	mcpServerName  = "gateway"
+	methodStartup  = "_op/startup"
+	methodElicit   = "elicitation/create"
+	configOptModel = "model"
+	maxDetailBytes = 256
 )
 
 // pendingReq is an agent request waiting for a frontend's answer.
@@ -47,11 +47,17 @@ type session struct {
 	tpl         routing.AgentTemplate
 	containerID string
 
-	in      chan func()
-	done    chan struct{} // closed when the loop has exited
-	ctx     context.Context
-	cancel  context.CancelFunc
-	started chan struct{} // closed once the session is ready or has ended
+	// The mailbox is unbounded, so posting never blocks: the ACP consumer hands work over
+	// without waiting even while the session goroutine is busy with slow storage. Its size
+	// is bounded in practice by the agent's output rate and the acp line cap.
+	mbMu     sync.Mutex
+	mbItems  []func()
+	mbClosed bool
+	mbSignal chan struct{} // capacity 1: there is work
+	done     chan struct{} // closed when the loop has exited
+	ctx      context.Context
+	cancel   context.CancelFunc
+	started  chan struct{} // closed once the session is ready or has ended
 	// startRow and startErr are written before started closes.
 	startRow routing.AgentSession
 	startErr error
@@ -83,34 +89,50 @@ func newSession(h *Hub, tpl routing.AgentTemplate, containerID string, row routi
 	ctx, cancel := context.WithCancel(context.Background())
 	return &session{
 		h: h, id: row.ID, templateID: row.TemplateID, tpl: tpl, containerID: containerID,
-		in: make(chan func(), sessionInboxSize), done: make(chan struct{}), ctx: ctx, cancel: cancel,
+		mbSignal: make(chan struct{}, 1), done: make(chan struct{}), ctx: ctx, cancel: cancel,
 		started: make(chan struct{}), row: row, lastActivity: h.d.Now(),
 		pending: map[string]*pendingReq{}, resolved: map[string]bool{}, sinks: map[FrontendID]*sink{},
 	}
 }
 
-// loop runs the session's closures until the session has ended.
+// loop runs the session's closures in posting order until the session has ended. What is
+// still queued then is dropped: its callers see done.
 func (s *session) loop() {
-	defer close(s.done)
+	defer func() {
+		s.mbMu.Lock()
+		s.mbClosed, s.mbItems = true, nil
+		s.mbMu.Unlock()
+		close(s.done)
+	}()
 	for !s.finished {
-		f := <-s.in
-		f()
+		<-s.mbSignal
+		s.mbMu.Lock()
+		batch := s.mbItems
+		s.mbItems = nil
+		s.mbMu.Unlock()
+		for _, f := range batch {
+			f()
+			if s.finished {
+				return
+			}
+		}
 	}
 }
 
-// post hands f to the session goroutine; false once the session is gone.
+// post hands f to the session goroutine without blocking; false once the session is gone.
 func (s *session) post(f func()) bool {
-	select {
-	case <-s.done:
+	s.mbMu.Lock()
+	if s.mbClosed {
+		s.mbMu.Unlock()
 		return false
+	}
+	s.mbItems = append(s.mbItems, f)
+	s.mbMu.Unlock()
+	select {
+	case s.mbSignal <- struct{}{}:
 	default:
 	}
-	select {
-	case s.in <- f:
-		return true
-	case <-s.done:
-		return false
-	}
+	return true
 }
 
 // call runs f on the session goroutine and returns its error. ErrSessionEnded when the
@@ -261,7 +283,7 @@ func (s *session) setup(row routing.AgentSession) {
 		s.postEnd(routing.AgentEndAgentError, "the instance environment could not be built")
 		return
 	}
-	rwc, err := d.Relay.Dial(s.ctx, s.containerID, row.InstanceKey, env)
+	rwc, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, env)
 	if err != nil {
 		s.h.log.Warn("acphub: open agent relay", "session", s.id, "err", err)
 		s.postEnd(routing.AgentEndInstanceCrashed, "the agent instance could not be reached")
@@ -273,13 +295,13 @@ func (s *session) setup(row routing.AgentSession) {
 	}
 	init, step, err := s.handshake(ctx, conn, tok)
 	if err != nil {
-		s.setupFailed(err, step)
+		s.setupFailed(conn, err, step)
 		return
 	}
 	var res acp.NewSessionResponse
 	newReq := acp.NewSessionRequest{CWD: workspaceCWD, MCPServers: s.mcpServers(ctx, row, init, tok)}
 	if err := conn.Call(ctx, acp.MethodSessionNew, newReq, &res); err != nil {
-		s.setupFailed(err, acp.MethodSessionNew)
+		s.setupFailed(conn, err, acp.MethodSessionNew)
 		return
 	}
 	if res.SessionID == "" {
@@ -293,10 +315,11 @@ func (s *session) setup(row routing.AgentSession) {
 			ConfigOptions json.RawMessage `json:"configOptions"`
 		}
 		err := conn.Call(ctx, acp.MethodSessionSetConfig, acp.SetConfigOptionRequest{SessionID: res.SessionID, ConfigID: configOptModel, Value: val}, &setRes)
-		switch {
-		case err != nil:
-			s.h.log.Warn("acphub: default model not applied", "session", s.id, "err", err)
-		case len(setRes.ConfigOptions) > 0:
+		if err != nil {
+			s.setupFailed(conn, err, acp.MethodSessionSetConfig)
+			return
+		}
+		if len(setRes.ConfigOptions) > 0 {
 			cfg = setRes.ConfigOptions
 		}
 	}
@@ -344,18 +367,31 @@ func (s *session) mcpServers(ctx context.Context, row routing.AgentSession, init
 	}}
 }
 
-// setupFailed ends the start after a failed call. A refused call or a timeout is an agent
-// error; a broken connection is left to onConnDone, which runs after every line read was
-// handled (so a startup failure the agent wrote first wins).
-func (s *session) setupFailed(err error, step string) {
+// setupFailed ends the start (or recovery) after a failed call to the agent. A refusal, an
+// undecodable result or a timeout ends it at once as an agent error. Anything else is most
+// likely the connection breaking: that is left to onConnDone, which runs after every line
+// read was handled (so a startup failure the agent wrote first wins); should the connection
+// stay up after all, the session ends once connEndGrace has passed.
+func (s *session) setupFailed(conn *acp.Conn, err error, step string) {
 	var re *acp.RPCError
 	var detail string
 	switch {
 	case errors.As(err, &re):
 		detail = fmt.Sprintf("%s refused (%d)", step, re.Code)
+	case errors.Is(err, acp.ErrInvalidResult):
+		detail = step + " returned an invalid result"
 	case errors.Is(err, context.DeadlineExceeded):
 		detail = step + " timed out"
 	default:
+		grace := s.h.d.After(connEndGrace)
+		go func() {
+			select {
+			case <-conn.Done():
+			case <-s.ctx.Done():
+			case <-grace:
+				s.post(func() { s.end(s.failReason(routing.AgentEndAgentError), step+" failed") })
+			}
+		}()
 		return
 	}
 	s.post(func() { s.end(s.failReason(routing.AgentEndAgentError), detail) })
@@ -608,7 +644,14 @@ func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.Cont
 	case s.row.State != routing.AgentStateReady:
 		return ErrBusy
 	}
-	if !s.h.d.Tokens.ParentUsable(ctx, s.row) {
+	if err := ctx.Err(); err != nil {
+		return err // the caller is gone: start nothing
+	}
+	locked, err := s.parentLocked(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrParentUnknown, err)
+	}
+	if locked {
 		s.end(routing.AgentEndParentLocked, "")
 		return ErrSessionEnded
 	}
@@ -712,12 +755,15 @@ func (s *session) checkpoint(gen int) {
 	s.chat(s.ctx, "checkpoint", copyMessage(*s.turn))
 }
 
-// chat writes to the chat sink; false when the document is full and the session ended.
+// chat writes to the chat sink, detached from ctx's cancellation and bounded by
+// chatTimeout; false when the document is full and the session ended.
 func (s *session) chat(ctx context.Context, op string, m ChatMessage) bool {
 	c := s.h.d.Chat
 	if c == nil {
 		return true
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), chatTimeout)
+	defer cancel()
 	var err error
 	switch op {
 	case "append":
@@ -786,9 +832,26 @@ func (s *session) check(ctx context.Context, now time.Time) {
 		s.end(routing.AgentEndMaxDuration, "")
 	case len(s.sinks) == 0 && now.Sub(s.lastActivity) >= idle:
 		s.end(routing.AgentEndIdle, "")
-	case !s.h.d.Tokens.ParentUsable(ctx, s.row):
-		s.end(routing.AgentEndParentLocked, "")
+	default:
+		if locked, err := s.parentLocked(ctx); err == nil && locked {
+			s.end(routing.AgentEndParentLocked, "")
+		}
 	}
+}
+
+// parentLocked asks whether the parent token is still usable, with a context detached from
+// the caller's (a cancelled request or a stopping Run must not read as a locked parent) and
+// bounded by parentCheckTimeout. Only a definite answer counts: on an error the caller skips
+// the decision.
+func (s *session) parentLocked(ctx context.Context) (bool, error) {
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), parentCheckTimeout)
+	defer cancel()
+	ok, err := s.h.d.Tokens.ParentUsable(pctx, s.row)
+	if err != nil {
+		s.h.log.Warn("acphub: parent token check failed", "session", s.id, "err", err)
+		return false, err
+	}
+	return !ok, nil
 }
 
 func secondsOr(v, def int) time.Duration {
@@ -815,7 +878,7 @@ func (s *session) end(reason, detail string) {
 			final.StopReason = acp.StopCancelled
 		}
 		if c := s.h.d.Chat; c != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), chatTimeout)
 			if err := c.Commit(ctx, s.row.ChatID, final); err != nil {
 				s.h.log.Error("acphub: commit the last turn", "session", s.id, "err", err)
 			}

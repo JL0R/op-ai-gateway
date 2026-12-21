@@ -41,6 +41,7 @@ var (
 	ErrInvalidOption      = errors.New("acphub: the option is not offered")
 	ErrInvalidEndReason   = errors.New("acphub: not an end reason a caller may give")
 	ErrInvalidAnswer      = errors.New("acphub: the answer is not a JSON object")
+	ErrParentUnknown      = errors.New("acphub: the parent token could not be checked")
 	// ErrDocumentFull is returned by a ChatSink when the chat document cannot take the
 	// message; the hub then ends the session document_full.
 	ErrDocumentFull = errors.New("acphub: the chat document is full")
@@ -67,12 +68,14 @@ type Relay interface {
 	StopInstance(ctx context.Context, containerID, instanceKey string) error
 }
 
-// Tokens manages the run token of a session.
+// Tokens manages the run token of a session. ParentUsable reports whether the session's
+// parent token is still usable; a lookup that could not decide (store error, timeout) must
+// return an error, never false, because false ends the session parent_locked for good.
 type Tokens interface {
 	Mint(ctx context.Context, s routing.AgentSession) (string, error)
 	Plain(ctx context.Context, sessionID string) (string, error)
 	Revoke(ctx context.Context, sessionID string) error
-	ParentUsable(ctx context.Context, s routing.AgentSession) bool
+	ParentUsable(ctx context.Context, s routing.AgentSession) (bool, error)
 }
 
 // Env builds the instance environment of a session.
@@ -149,8 +152,13 @@ type Deps struct {
 // Timings.
 const (
 	sweepInterval       = 60 * time.Second
+	sweepCallTimeout    = 15 * time.Second
 	checkpointInterval  = 3 * time.Second
 	startTimeout        = 10 * time.Minute
+	connEndGrace        = 5 * time.Second
+	dialAttemptTimeout  = 30 * time.Second
+	parentCheckTimeout  = 10 * time.Second
+	chatTimeout         = 10 * time.Second
 	teardownTimeout     = 30 * time.Second
 	recoverWindowMax    = 10 * time.Minute
 	recoverBackoffFirst = 2 * time.Second
@@ -208,14 +216,26 @@ func (h *Hub) Run(ctx context.Context) {
 	}
 }
 
-// sweep runs every session's timer check and waits for all of them.
+// sweep runs every session's timer check in parallel and waits for them, but at most
+// sweepCallTimeout per session, so one stuck session cannot hold back the next sweep. A
+// check that timed out still runs once its session gets to it.
 func (h *Hub) sweep(ctx context.Context) {
 	now := h.d.Now()
 	var wg sync.WaitGroup
 	for _, s := range h.live() {
+		timeout := h.d.After(sweepCallTimeout)
 		wg.Go(func() {
-			_ = s.call(ctx, func() error {
-				s.check(ctx, now)
+			cctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			go func() {
+				select {
+				case <-timeout:
+					cancel()
+				case <-cctx.Done():
+				}
+			}()
+			_ = s.call(cctx, func() error {
+				s.check(cctx, now)
 				return nil
 			})
 		})

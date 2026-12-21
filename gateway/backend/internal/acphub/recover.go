@@ -85,7 +85,11 @@ func (s *session) recover(row routing.AgentSession) {
 		if !s.h.acquireRecover(s.ctx) {
 			return
 		}
-		rwc, err = d.Relay.Dial(s.ctx, s.containerID, row.InstanceKey, env)
+		// Each attempt is bounded, so a hung dial holds no slot for long. The relay
+		// connection outlives the dial context (the router's 101 hands it over).
+		dctx, dcancel := context.WithTimeout(s.ctx, dialAttemptTimeout)
+		rwc, err = d.Relay.Dial(dctx, s.containerID, row.InstanceKey, env)
+		dcancel()
 		if err == nil {
 			break
 		}
@@ -94,12 +98,14 @@ func (s *session) recover(row routing.AgentSession) {
 			return
 		}
 		s.h.log.Info("acphub: agent relay not reachable yet", "session", s.id, "err", err)
-		if d.Now().Add(backoff).After(deadline) {
+		left := deadline.Sub(d.Now())
+		if left <= 0 {
 			unrecoverable("the agent instance could not be reached")
 			return
 		}
+		// The last wait is cut to the window, so one more try runs at its end.
 		select {
-		case <-d.After(backoff):
+		case <-d.After(min(backoff, left)):
 		case <-s.ctx.Done():
 			return
 		}
@@ -115,7 +121,7 @@ func (s *session) recover(row routing.AgentSession) {
 	defer cancel()
 	init, step, err := s.handshake(ctx, conn, tok)
 	if err != nil {
-		s.setupFailed(err, step)
+		s.setupFailed(conn, err, step)
 		return
 	}
 	caps := init.AgentCapabilities
@@ -138,7 +144,7 @@ func (s *session) recover(row routing.AgentSession) {
 	}
 	req := acp.LoadSessionRequest{SessionID: row.ACPSessionID, CWD: workspaceCWD, MCPServers: s.mcpServers(ctx, row, init, tok)}
 	if err := conn.Call(ctx, method, req, &res); err != nil {
-		s.setupFailed(err, method)
+		s.setupFailed(conn, err, method)
 		return
 	}
 	acpID := row.ACPSessionID

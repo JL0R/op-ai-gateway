@@ -91,14 +91,24 @@ func (c *fakeClock) Advance(d time.Duration) {
 // WaitWaiter blocks until a timer of exactly d is armed.
 func (c *fakeClock) WaitWaiter(t *testing.T, d time.Duration) {
 	t.Helper()
+	c.WaitWaiters(t, d, 1)
+}
+
+// WaitWaiters blocks until n timers of exactly d are armed.
+func (c *fakeClock) WaitWaiters(t *testing.T, d time.Duration, n int) {
+	t.Helper()
 	deadline := time.After(testWait)
 	for {
 		c.mu.Lock()
+		got := 0
 		for _, w := range c.waiters {
 			if w.dur == d {
-				c.mu.Unlock()
-				return
+				got++
 			}
+		}
+		if got >= n {
+			c.mu.Unlock()
+			return
 		}
 		ch := c.changed
 		c.mu.Unlock()
@@ -124,7 +134,9 @@ type agentScript struct {
 	resume        bool
 	refuseLoad    bool
 	refuseAuth    bool
-	replay        int // session/update notifications sent before answering session/load
+	badNewResult  bool // session/new answers a result that does not decode
+	badLoadResult bool // session/load answers a result that does not decode
+	replay        int  // session/update notifications sent before answering session/load
 	configOptions string
 	startupFail   string
 	prompt        func(ctx context.Context, a *fakeAgent, req acp.PromptRequest) (any, *acp.RPCError)
@@ -265,6 +277,9 @@ func (a *fakeAgent) HandleRequest(ctx context.Context, method string, params jso
 		}
 		return struct{}{}, nil
 	case acp.MethodSessionNew:
+		if a.script.badNewResult {
+			return "not an object", nil
+		}
 		res := acp.NewSessionResponse{SessionID: "acp-1"}
 		if a.script.configOptions != "" {
 			res.ConfigOptions = json.RawMessage(a.script.configOptions)
@@ -273,6 +288,9 @@ func (a *fakeAgent) HandleRequest(ctx context.Context, method string, params jso
 	case acp.MethodSessionLoad, acp.MethodSessionResume:
 		if a.script.refuseLoad {
 			return nil, &acp.RPCError{Code: acp.CodeSessionNotFound, Message: "session not found"}
+		}
+		if a.script.badLoadResult {
+			return []int{1, 2}, nil
 		}
 		for i := range a.script.replay {
 			a.update(ctx, fmt.Sprintf(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old %d"}}`, i))
@@ -379,10 +397,13 @@ type fakeTokens struct {
 	minted  map[string]string
 	revoked map[string]bool
 	usable  atomic.Bool
+	err     error         // ParentUsable fails with it
+	gate    chan struct{} // ParentUsable waits on it when set
+	calls   chan struct{} // one entry per ParentUsable call (best effort)
 }
 
 func newFakeTokens() *fakeTokens {
-	t := &fakeTokens{minted: map[string]string{}, revoked: map[string]bool{}}
+	t := &fakeTokens{minted: map[string]string{}, revoked: map[string]bool{}, calls: make(chan struct{}, 256)}
 	t.usable.Store(true)
 	return t
 }
@@ -412,7 +433,29 @@ func (f *fakeTokens) Revoke(_ context.Context, sessionID string) error {
 	return nil
 }
 
-func (f *fakeTokens) ParentUsable(context.Context, routing.AgentSession) bool { return f.usable.Load() }
+// ParentUsable fails closed on a dead context, as a real lookup would.
+func (f *fakeTokens) ParentUsable(ctx context.Context, _ routing.AgentSession) (bool, error) {
+	f.mu.Lock()
+	gate, err := f.gate, f.err
+	f.mu.Unlock()
+	select {
+	case f.calls <- struct{}{}:
+	default:
+	}
+	if gate != nil {
+		<-gate
+	}
+	if err != nil {
+		return false, err
+	}
+	return f.usable.Load() && ctx.Err() == nil, nil
+}
+
+func (f *fakeTokens) set(err error, gate chan struct{}) {
+	f.mu.Lock()
+	f.err, f.gate = err, gate
+	f.mu.Unlock()
+}
 
 func (f *fakeTokens) isRevoked(id string) bool {
 	f.mu.Lock()
@@ -437,6 +480,31 @@ type memChat struct {
 	entries     []chatEntry
 	commits     chan ChatMessage
 	checkpoints chan ChatMessage
+
+	// When blockOp is set, that op for blockChat ("" = any chat) signals blocked and hangs
+	// on gate, ignoring its context.
+	blockOp   string
+	blockChat string
+	gate      chan struct{}
+	blocked   chan struct{}
+}
+
+func (c *memChat) block(op, chatID string) {
+	c.mu.Lock()
+	c.blockOp, c.blockChat, c.gate, c.blocked = op, chatID, make(chan struct{}), make(chan struct{}, 16)
+	c.mu.Unlock()
+}
+
+func (c *memChat) wait(op, chatID string) {
+	c.mu.Lock()
+	hit := c.blockOp == op && (c.blockChat == "" || c.blockChat == chatID)
+	gate, blocked := c.gate, c.blocked
+	c.mu.Unlock()
+	if !hit {
+		return
+	}
+	blocked <- struct{}{}
+	<-gate
 }
 
 func newMemChat() *memChat {
@@ -450,11 +518,13 @@ func (c *memChat) add(op, chatID string, m ChatMessage) {
 }
 
 func (c *memChat) AppendTurn(_ context.Context, chatID string, m ChatMessage) error {
+	c.wait("append", chatID)
 	c.add("append", chatID, m)
 	return nil
 }
 
 func (c *memChat) Checkpoint(_ context.Context, chatID string, m ChatMessage) error {
+	c.wait("checkpoint", chatID)
 	c.add("checkpoint", chatID, m)
 	c.checkpoints <- m
 	return nil
@@ -586,10 +656,16 @@ func newFixture(t *testing.T, edit func(*routing.AgentTemplate)) *fixture {
 
 // run starts the hub's timers and recovery.
 func (f *fixture) run() {
+	cancel, done := f.runCancelable()
+	f.t.Cleanup(func() { cancel(); <-done })
+}
+
+// runCancelable starts Run and returns its cancel and a channel closed when Run returned.
+func (f *fixture) runCancelable() (context.CancelFunc, <-chan struct{}) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { f.hub.Run(ctx); close(done) }()
-	f.t.Cleanup(func() { cancel(); <-done })
+	return cancel, done
 }
 
 func (f *fixture) cleanup() {
