@@ -434,6 +434,67 @@ func TestIngestStartupWriteOfAReplicableSpecPushesTheRuntimeConfig(t *testing.T)
 	spy.expectNoPush(t, "jitter, which writes nothing", "mock-host-qwen")
 }
 
+// TestIngestStartupReadOnlyFromRowsWithALiveProcess pins that a portal reset
+// of a stopped spec's measurements (ResetRuntimeSpecMeasurements) sticks: the
+// agent keeps an instance's last startup figure across the process exit and
+// reports it on every row, stopped ones included, so a write-back that read
+// every row would write the cleared startup_measured_ms straight back on the
+// next sample -- and, for a replicable spec, push the agent a new document.
+// The startup is therefore folded only from a row with a live process, the
+// predicate the reset itself refuses on (rowHasLiveProcess: a state with a
+// process, or any pid): a stopped or backoff row without a pid writes nothing
+// and pushes nothing, while a start_failed row still carrying a pid and a
+// running row do write.
+func TestIngestStartupReadOnlyFromRowsWithALiveProcess(t *testing.T) {
+	srv := NewTestServer()
+	seedRuntimeIngestSpec(t, srv, "rspec_reset")
+	ctx := context.Background()
+	spec, _, err := srv.Routes.RuntimeSpecByID(ctx, "rspec_reset")
+	if err != nil {
+		t.Fatalf("RuntimeSpecByID: %v", err)
+	}
+	spec.Replicable = true
+	if err := srv.Routes.UpsertRuntimeSpec(ctx, spec); err != nil {
+		t.Fatalf("make the spec replicable: %v", err)
+	}
+	if err := srv.Routes.UpdateRuntimeSpecStartupMeasured(ctx, "rspec_reset", 30000); err != nil {
+		t.Fatalf("seed startup: %v", err)
+	}
+	if err := srv.Routes.ResetRuntimeSpecMeasurements(ctx, "rspec_reset"); err != nil {
+		t.Fatalf("reset measurements: %v", err)
+	}
+	st := wrapInstanceIngestStore(srv)
+	spy := spyRuntimeConfigPushes(srv)
+	const features = `"runtime_manager","runtime_instances"`
+	ingestInstanceRows(t, srv, features)
+	spy.expectPush(t, "runtime_instances declared", "mock-host-qwen")
+
+	ingestInstanceRows(t, srv, features,
+		instanceRow("rspec_reset", 0, "stopped", `,"startup_ms":30000`),
+		instanceRow("rspec_reset", 1, "backoff", `,"startup_ms":32000`))
+	if got := st.writes(&st.startupWrites); len(got) != 0 {
+		t.Fatalf("startup writes after a reset and process-less rows = %v, want none", got)
+	}
+	spy.expectNoPush(t, "process-less rows carrying the last startup", "mock-host-qwen")
+	if got, _, _ := srv.Routes.RuntimeSpecByID(ctx, "rspec_reset"); got.StartupMeasuredMS != 0 {
+		t.Fatalf("stored startup = %d, want the reset's 0 to stick", got.StartupMeasuredMS)
+	}
+
+	ingestInstanceRows(t, srv, features,
+		instanceRow("rspec_reset", 0, "start_failed", `,"startup_ms":31000,"pid":4242`))
+	if got := st.writes(&st.startupWrites); !slices.Equal(got, []string{"rspec_reset=31000"}) {
+		t.Fatalf("startup writes after a row with a pid = %v, want [rspec_reset=31000]", got)
+	}
+	spy.expectPush(t, "a startup write from a row with a pid", "mock-host-qwen")
+
+	ingestInstanceRows(t, srv, features,
+		instanceRow("rspec_reset", 0, "running", `,"startup_ms":45000`))
+	if got := st.writes(&st.startupWrites); !slices.Equal(got, []string{"rspec_reset=31000", "rspec_reset=45000"}) {
+		t.Fatalf("startup writes after a running row = %v, want its 45000 written", got)
+	}
+	spy.expectPush(t, "a startup write from a running row", "mock-host-qwen")
+}
+
 // TestIngestContextFromRepresentativeRow pins the context write-back over
 // instance rows: the mapping's context size comes from the spec's
 // representative row (representativeRowIndex) -- its running instance-0 row

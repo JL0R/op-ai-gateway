@@ -89,19 +89,30 @@ func (s *Server) handlePortalResetRuntimeSpecMeasurements(w http.ResponseWriter,
 // RuntimeSpecProcessLive reports whether a process of specID is live on
 // serverID, from the server's latest runtime-status snapshot: any row of the
 // spec -- a replicable spec publishes one per instance, and a burst instance
-// can run while instance 0 is stopped -- in a state with a process
-// (vramStatesWithProcess: starting, running, draining), or carrying a process
-// id whatever its state (a start_failed child still up). False for a server
-// that has never reported. It is the portal's
-// SetRuntimeSpecProcessLiveHook (wired by cmd/gateway): a live process's next
-// telemetry sample would write a measurement reset straight back.
+// can run while instance 0 is stopped -- with a live process
+// (rowHasLiveProcess). False for a server that has never reported. It is the
+// portal's SetRuntimeSpecProcessLiveHook (wired by cmd/gateway): a live
+// process's next telemetry sample would write a measurement reset straight
+// back.
 func (s *Server) RuntimeSpecProcessLive(serverID, specID string) bool {
 	for _, row := range s.RuntimeStatus.statusRows(serverID) {
-		if row.SpecID == specID && (vramStatesWithProcess[row.State] || row.PID > 0) {
+		if row.SpecID == specID && rowHasLiveProcess(row) {
 			return true
 		}
 	}
 	return false
+}
+
+// rowHasLiveProcess reports whether a runtime-status row describes a live
+// process: a state with a process (vramStatesWithProcess: starting, running,
+// draining), or a process id whatever its state (a start_failed child still
+// up). It is the one predicate both halves of a measurement reset read: the
+// reset refuses while any row of the spec has one (RuntimeSpecProcessLive),
+// and the startup write-back folds a row's startup only when it has one
+// (foldInstanceRows), because the agent keeps an instance's last startup
+// figure across the exit and reports it on a stopped row too.
+func rowHasLiveProcess(row RuntimeStatusDTO) bool {
+	return vramStatesWithProcess[row.State] || row.PID > 0
 }
 
 // handlePortalClusterCandidates serves GET
