@@ -4852,11 +4852,48 @@ pool's missing seed are recorded in
 > which may be set above the card. The refusal itself is unchanged and honest —
 > the defect was never the refusal, it was the absent lever. **Rejected, and
 > still rejected:** an operator-facing "reset the measured value to 0" button
-> (it escapes the trap exactly once and re-arms within one measurement beat), and
+> *as a way out of the budget refusal* (it escapes the trap exactly once and
+> re-arms within one measurement beat; the reset that does exist,
+> [§5.1.1](#511-resetting-a-specs-measurements), is refused while the process
+> lives and serves stale figures, not that trap), and
 > treating a measured breach as non-terminal (the agent cannot tell a measured
 > demand from a declared one — the wire carries one number by design — so
 > inferring it would mean either running a process the operator's budget says
 > does not fit, or silently discarding the measurement).
+
+### 5.1.1 Resetting a spec's measurements
+
+The measured fields are read-only on the runtime-spec PUT, so a figure taken
+under other args, another quantization or another context length would keep
+overriding a lower estimate (in host-RAM admission, in the derived idle
+timeout) with no operator lever. `POST
+/api/portal/mappings/{id}/runtime-spec/reset-measurements` (the portal's "Reset
+measurements" button in the spec editor) clears, in one atomic write,
+`ram_measured_mb` and `startup_measured_ms` on the spec and `vram_measured_mb`
+on every one of its GPU rows. Estimates and every other setting stay. The
+portal then pushes the server's runtime document right away: the demand falls
+back to `max(0, estimate)`, where 0 means unknown and the agent applies its
+cold-start bootstrap guess (`OP_AGENT_RAM_BOOTSTRAP_GUESS_MB`), and a
+replicable spec's derived idle timeout loses its startup input. The next start
+measures afresh.
+
+It is **refused while the spec is live**: `409
+runtime_spec.measurements_reset_while_running` when any status row of the spec
+on its server (every instance of a replicable spec) is `starting`, `running` or
+`draining`, or carries a process id, because the live process's next telemetry
+sample (about 1 s) would write the values back. The agent keeps no measurement
+across a process exit (it clears them when the process exits), so a reset of a
+stopped spec sticks until the next start. It is also refused while a benchmark
+holds the server (`409 runtime_spec.server_benchmarking`). The portal button
+is shown only when something is measured, is disabled while the spec is live,
+and asks for confirmation; the editor shows an unmeasured RAM or VRAM figure as
+the shared "not measured" em-dash.
+
+Two limits are deliberate. The gateway's runtime-status registry keeps the last
+snapshot of a server whose agent went offline (it is pruned only for deleted
+servers), so a spec last reported live keeps refusing until that agent reports
+again: conservative, since the process may still be running. And RPC cluster
+members' measured usage is not touched.
 
 ### 5.2 The three gates
 
