@@ -52,13 +52,14 @@ func writeVaultError(w http.ResponseWriter, err error) {
 }
 
 // vaultPortalToken is the gate of the portal vault routes: the personal routes
-// need a gateway:use session and the agents module, the shared routes the
-// system scope.
+// need a gateway:use session, the shared routes the system scope, and both the
+// agents module (the vault is part of it): 409 agents.module_disabled while off.
 func (s *Server) vaultPortalToken(w http.ResponseWriter, r *http.Request, shared bool) (auth.Token, bool) {
+	scope := scopeGatewayUse
 	if shared {
-		return s.requireWebScope(w, r, scopeSystemVault)
+		scope = scopeSystemVault
 	}
-	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	token, ok := s.requireWebScope(w, r, scope)
 	if !ok || !s.requireAgentsModule(w, r) {
 		return auth.Token{}, false
 	}

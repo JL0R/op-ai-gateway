@@ -28,6 +28,9 @@ var (
 	// owner may use (unknown, someone else's, or a shared entry that is not
 	// provisioned to the owner).
 	ErrVaultEntryNotUsable = errors.New("vault.entry_not_usable")
+	// ErrVaultNameAmbiguous: a vault selection holds two entries with the same
+	// name (a personal and a shared one); names are unique per owner only.
+	ErrVaultNameAmbiguous = errors.New("vault.name_ambiguous")
 )
 
 // VaultEntryRefDTO is a vault entry as the token picker lists it: never a value.
@@ -178,6 +181,9 @@ func (s *Service) prepareTokenAgents(ctx context.Context, record store.TokenReco
 				return tokenAgentUpdate{}, err
 			}
 			upd.widens = true
+		}
+		if err := s.requireUnambiguousVaultNames(ctx, ids); err != nil {
+			return tokenAgentUpdate{}, err
 		}
 		slices.Sort(ids)
 		upd.vaultIDs, upd.setVault = ids, true

@@ -495,3 +495,132 @@ func TestTokenSelectionUsesVaultUsability(t *testing.T) {
 		t.Fatalf("provisioned shared entry = %v", err)
 	}
 }
+
+// duplicateNames sets up a personal and a shared entry both called "dup", both
+// granted to template alpha, the shared one provisioned to the user, with
+// different values and release env names.
+func (x *vaultFixture) duplicateNames(t *testing.T) (personal, shared VaultEntryDTO) {
+	t.Helper()
+	mk := func(value, env string) VaultEntryInput {
+		in := secretInput("dup")
+		in.Value, in.ReleaseEnv = &value, env
+		return in
+	}
+	var err error
+	if personal, err = x.s.CreateVaultEntry(x.ctx, x.owner, false, mk("personal-value", "DUP_PERSONAL")); err != nil {
+		t.Fatal(err)
+	}
+	if shared, err = x.s.CreateVaultEntry(x.ctx, x.f.system, true, mk("shared-value", "DUP_SHARED")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.s.SetVaultEntryAgents(x.ctx, x.owner, false, personal.ID, []string{x.tplA.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.s.SetVaultEntryAgents(x.ctx, x.f.system, true, shared.ID, []string{x.tplA.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.s.routes.SetVaultEntryResourceGroups(x.ctx, shared.ID, []string{x.rgLinked.ID}); err != nil {
+		t.Fatal(err)
+	}
+	return personal, shared
+}
+
+func TestTokenVaultSelectionRefusesDuplicateNames(t *testing.T) {
+	x := newVaultFixture(t)
+	personal, shared := x.duplicateNames(t)
+	ids := []string{personal.ID, shared.ID}
+	_, err := x.s.CreateToken(x.ctx, x.owner, CreateTokenRequest{Name: "dup", Scopes: []string{"gateway:use"}, AgentAccess: sp("all"), VaultEntryIDs: &ids})
+	if !errors.Is(err, ErrVaultNameAmbiguous) || ErrVaultNameAmbiguous.Error() != "vault.name_ambiguous" {
+		t.Fatalf("selection with two entries of one name = %v, want vault.name_ambiguous", err)
+	}
+	one := []string{shared.ID}
+	if _, err := x.s.CreateToken(x.ctx, x.owner, CreateTokenRequest{Name: "one", Scopes: []string{"gateway:use"}, AgentAccess: sp("all"), VaultEntryIDs: &one}); err != nil {
+		t.Fatalf("one of them = %v", err)
+	}
+}
+
+func TestDuplicateNameResolvesToPersonalOnAllPaths(t *testing.T) {
+	x := newVaultFixture(t)
+	personal, shared := x.duplicateNames(t)
+	// The shared entry arrives in the selection in front of the personal one.
+	x.sess.VaultEntryIDs = []string{shared.ID, personal.ID}
+	if err := x.s.routes.UpdateAgentSession(x.ctx, x.sess); err != nil {
+		t.Fatal(err)
+	}
+	got, err := x.s.ReleaseOnDemand(x.ctx, x.runContext(), "dup")
+	if err != nil || got.Value != "personal-value" {
+		t.Fatalf("ReleaseOnDemand = %+v, %v, want the personal value", got, err)
+	}
+	entries, err := x.s.SessionVaultEntries(x.ctx, x.sess)
+	if err != nil || len(entries) != 1 || entries[0].ID != personal.ID {
+		t.Fatalf("SessionVaultEntries = %+v, %v, want only the personal entry", entries, err)
+	}
+	env, err := x.s.ReleaseEnv(x.ctx, x.sess)
+	if err != nil || len(env) != 1 || env["DUP_PERSONAL"] != "personal-value" {
+		t.Fatalf("ReleaseEnv = %v, %v, want only DUP_PERSONAL", env, err)
+	}
+	if rows, _ := x.s.routes.VaultAccessByEntry(x.ctx, shared.ID, 10); len(rows) != 0 {
+		t.Fatalf("the losing entry was logged: %+v", rows)
+	}
+	// The winner is refused (grant withdrawn): the loser does not take over.
+	if err := x.s.routes.SetVaultEntryAgents(x.ctx, personal.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := x.s.ReleaseOnDemand(x.ctx, x.runContext(), "dup"); !errors.Is(err, ErrVaultNotFound) || got != (VaultReleaseDTO{}) {
+		t.Fatalf("winner refused = %+v, %v, want vault.not_found", got, err)
+	}
+	if entries, _ := x.s.SessionVaultEntries(x.ctx, x.sess); len(entries) != 0 {
+		t.Fatalf("loser exposed: %+v", entries)
+	}
+	if env, _ := x.s.ReleaseEnv(x.ctx, x.sess); len(env) != 0 {
+		t.Fatalf("loser released at start: %v", env)
+	}
+}
+
+func TestVaultHeaderPrefixNilKeepsStoredOnUpdate(t *testing.T) {
+	x := newVaultFixture(t)
+	v := "tok"
+	custom := "Token "
+	dto, err := x.s.CreateVaultEntry(x.ctx, x.owner, false, VaultEntryInput{Name: "h", Kind: routing.VaultKindHTTP, Value: &v, BaseURL: "https://api.example.com", HeaderPrefix: &custom})
+	if err != nil || dto.HeaderPrefix != "Token " {
+		t.Fatalf("create = %+v, %v", dto, err)
+	}
+	in := dto.Input()
+	in.HeaderPrefix = nil
+	upd, err := x.s.UpdateVaultEntry(x.ctx, x.owner, false, dto.ID, in)
+	if err != nil || upd.HeaderPrefix != "Token " {
+		t.Fatalf("nil prefix on update = %+v, %v, want the stored prefix", upd, err)
+	}
+	empty := ""
+	in.HeaderPrefix = &empty
+	if upd, err = x.s.UpdateVaultEntry(x.ctx, x.owner, false, dto.ID, in); err != nil || upd.HeaderPrefix != "" {
+		t.Fatalf("empty prefix = %+v, %v, want no prefix", upd, err)
+	}
+	in.HeaderPrefix = nil
+	if upd, err = x.s.UpdateVaultEntry(x.ctx, x.owner, false, dto.ID, in); err != nil || upd.HeaderPrefix != "" {
+		t.Fatalf("nil after empty = %+v, %v, want it kept empty", upd, err)
+	}
+	fresh, err := x.s.CreateVaultEntry(x.ctx, x.owner, false, VaultEntryInput{Name: "h2", Kind: routing.VaultKindHTTP, Value: &v, BaseURL: "https://api.example.com"})
+	if err != nil || fresh.HeaderPrefix != "Bearer " {
+		t.Fatalf("nil on create = %+v, %v, want the default", fresh, err)
+	}
+}
+
+func TestVaultLogLimitDefaultAndCap(t *testing.T) {
+	x := newVaultFixture(t)
+	e, err := x.s.CreateVaultEntry(x.ctx, x.owner, false, secretInput("many"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 520; i++ {
+		if err := x.s.routes.AppendVaultAccess(x.ctx, routing.VaultAccess{EntryID: e.ID, EntryName: "many", Kind: routing.VaultAccessReleaseOnDemand, Outcome: "ok", At: x.s.clock().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for limit, want := range map[int]int{0: 100, -3: 100, 7: 7, 500: 500, 501: 500, 100000: 500} {
+		rows, err := x.s.VaultEntryLog(x.ctx, x.owner, false, e.ID, limit)
+		if err != nil || len(rows) != want {
+			t.Fatalf("limit %d = %d rows, %v, want %d", limit, len(rows), err, want)
+		}
+	}
+}

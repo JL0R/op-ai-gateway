@@ -279,6 +279,7 @@ var agentTokenErrRows = []errRow{
 	{err: portal.ErrAgentServiceNotSupported, status: http.StatusBadRequest, code: "agents.service_not_supported", msg: "a service token carries no agent settings"},
 	{err: portal.ErrAgentTemplateNotUsable, status: http.StatusBadRequest, code: "agents.template_not_usable", msg: "a selected agent template is not usable by the token owner"},
 	{err: portal.ErrVaultEntryNotUsable, status: http.StatusBadRequest, code: "vault.entry_not_usable", msg: "a selected vault entry is not usable by the token owner"},
+	{err: portal.ErrVaultNameAmbiguous, status: http.StatusBadRequest, code: "vault.name_ambiguous", msg: "the selected vault entries include two with the same name"},
 	{err: portal.ErrAgentsModuleDisabled, status: http.StatusConflict, code: codeAgentsModuleDisabled, msg: msgAgentsModuleDisabled},
 }
 

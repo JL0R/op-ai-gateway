@@ -219,6 +219,58 @@ func (s *Service) usableVaultEntries(ctx context.Context, userID string) ([]rout
 	return out, nil
 }
 
+// resolveVaultNames is the one place a vault entry name is resolved. Names are
+// unique per owner only, so a personal and a shared entry can share one; the
+// personal entry wins (among equals the lower id, so the answer never depends on
+// the order of the input). Only the winner of a name counts: the loser is never
+// released, brokered or exposed, even when the winner is later refused for another
+// reason. The result is sorted by name. Every consumer of a session's entries
+// (SessionVaultEntries, ReleaseEnv, ReleaseOnDemand, the brokers) goes through it.
+func resolveVaultNames(entries []routing.VaultEntry) []routing.VaultEntry {
+	best := map[string]routing.VaultEntry{}
+	for _, e := range entries {
+		cur, seen := best[e.Name]
+		if !seen || vaultEntryBeats(e, cur) {
+			best[e.Name] = e
+		}
+	}
+	out := make([]routing.VaultEntry, 0, len(best))
+	for _, e := range best {
+		out = append(out, e)
+	}
+	slices.SortFunc(out, func(a, b routing.VaultEntry) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
+// vaultEntryBeats: a personal entry beats a shared one, otherwise the lower id.
+func vaultEntryBeats(a, b routing.VaultEntry) bool {
+	if (a.OwnerUserID != nil) != (b.OwnerUserID != nil) {
+		return a.OwnerUserID != nil
+	}
+	return a.ID < b.ID
+}
+
+// requireUnambiguousVaultNames refuses a token selection that holds two entries
+// with the same name (ErrVaultNameAmbiguous). Unknown ids are skipped here; the
+// usability check owns them.
+func (s *Service) requireUnambiguousVaultNames(ctx context.Context, ids []string) error {
+	seen := map[string]bool{}
+	for _, id := range ids {
+		e, err := s.routes.VaultEntryByID(ctx, id)
+		if errors.Is(err, storeerr.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if seen[e.Name] {
+			return ErrVaultNameAmbiguous
+		}
+		seen[e.Name] = true
+	}
+	return nil
+}
+
 // vaultSeal seals a value; a disk store without a key refuses it.
 func (s *Service) vaultSeal(plain string) (string, error) {
 	sealed, err := capture.SealSecret(s.cipher, s.settingsVolatile, plain)
@@ -257,7 +309,8 @@ func vaultTargetPrivate(host string) bool {
 // vaultEntryFromInput validates in and applies it to e (a fresh entry or the
 // stored one). It does not touch id, owner, name, value or version. Fields
 // that do not belong to the kind are cleared.
-func vaultEntryFromInput(e *routing.VaultEntry, in VaultEntryInput, principal auth.Token) error {
+func vaultEntryFromInput(e *routing.VaultEntry, in VaultEntryInput, principal auth.Token, update bool) error {
+	keptPrefix, keepPrefix := e.HeaderPrefix, update && e.Kind == routing.VaultKindHTTP
 	e.Kind = strings.TrimSpace(in.Kind)
 	switch e.Kind {
 	case routing.VaultKindGit, routing.VaultKindHTTP, routing.VaultKindSecret:
@@ -301,8 +354,11 @@ func vaultEntryFromInput(e *routing.VaultEntry, in VaultEntryInput, principal au
 			return ErrVaultFieldInvalid
 		}
 		prefix := defaultVaultHeaderPrefix
-		if in.HeaderPrefix != nil {
+		switch {
+		case in.HeaderPrefix != nil:
 			prefix = *in.HeaderPrefix
+		case keepPrefix:
+			prefix = keptPrefix
 		}
 		if len(prefix) > maxVaultPrefixBytes || !validAgentText(prefix, maxVaultPrefixBytes, false) {
 			return ErrVaultFieldInvalid
@@ -390,17 +446,17 @@ func (s *Service) vaultEntryGroups(ctx context.Context, entryID string) ([]strin
 }
 
 // vaultGate is the access gate of the personal (shared=false) and shared
-// routes: personal entries need the agents module, shared ones the system
-// scope. It returns the owner user id a new entry would get (nil for shared).
+// routes: both need the agents module (the vault is part of it), shared ones
+// also the system scope. It returns the owner user id a new entry would get (nil for shared).
 func (s *Service) vaultGate(ctx context.Context, principal auth.Token, shared bool) (*string, error) {
+	if err := s.RequireAgentsModule(ctx); err != nil {
+		return nil, err
+	}
 	if shared {
 		if !isSystem(principal) {
 			return nil, ErrPrincipalForbidden
 		}
 		return nil, nil
-	}
-	if err := s.RequireAgentsModule(ctx); err != nil {
-		return nil, err
 	}
 	if principal.UserID == "" {
 		return nil, ErrVaultNotFound
@@ -474,7 +530,7 @@ func (s *Service) CreateVaultEntry(ctx context.Context, principal auth.Token, sh
 	}
 	now := s.clock().UTC()
 	e := routing.VaultEntry{ID: "vlt_" + compactRandomHex(16), OwnerUserID: owner, Name: name, Version: 1, CreatedAt: now, UpdatedAt: now}
-	if err := vaultEntryFromInput(&e, in, principal); err != nil {
+	if err := vaultEntryFromInput(&e, in, principal, false); err != nil {
 		return VaultEntryDTO{}, err
 	}
 	sealed, ok, err := s.vaultSealInput(in.Value)
@@ -503,7 +559,7 @@ func (s *Service) UpdateVaultEntry(ctx context.Context, principal auth.Token, sh
 	if err != nil {
 		return VaultEntryDTO{}, err
 	}
-	if err := vaultEntryFromInput(&e, in, principal); err != nil {
+	if err := vaultEntryFromInput(&e, in, principal, true); err != nil {
 		return VaultEntryDTO{}, err
 	}
 	sealed, ok, err := s.vaultSealInput(in.Value)

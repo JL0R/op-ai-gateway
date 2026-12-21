@@ -172,3 +172,33 @@ func TestReleaseEndpointWithRunToken(t *testing.T) {
 		t.Fatalf("POST = %d", rec.Code)
 	}
 }
+
+func TestVaultRoutesNeedTheAgentsModule(t *testing.T) {
+	x := newVaultEnv(t)
+	sys := loginSession(t, x.srv, "sysadmin@example.test", "password-1")
+	elevateSystemAdmin(t, x.srv, sys, "password-1")
+	setAgentsSwitch(t, x.settings, false)
+	for _, tt := range []struct {
+		who  *http.Cookie
+		path string
+	}{
+		{x.owner, "/api/portal/me/vault"},
+		{x.owner, "/api/portal/me/vault/" + x.entryID},
+		{sys, "/api/portal/vault"},
+		{sys, "/api/portal/vault/" + x.entryID},
+		{sys, "/api/portal/vault/" + x.entryID + "/log"},
+	} {
+		rec := doJSON(t, x.srv, tt.who, http.MethodGet, tt.path, "")
+		if code, ec := errorCodeAndStatus(t, rec); code != http.StatusConflict || ec != "agents.module_disabled" {
+			t.Fatalf("GET %s with the module off = %d %q", tt.path, code, ec)
+		}
+	}
+	// The shared routes still need the system scope, module on or off.
+	if rec := doJSON(t, x.srv, x.owner, http.MethodGet, "/api/portal/vault", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("shared list as admin with the module off = %d", rec.Code)
+	}
+	setAgentsSwitch(t, x.settings, true)
+	if rec := doJSON(t, x.srv, sys, http.MethodGet, "/api/portal/vault", ""); rec.Code != http.StatusOK {
+		t.Fatalf("shared list with the module on = %d", rec.Code)
+	}
+}

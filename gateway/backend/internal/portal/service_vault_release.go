@@ -9,7 +9,6 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
 	"slices"
-	"strings"
 )
 
 // vaultOutcomeOK is the outcome a successful release writes to the log.
@@ -25,7 +24,7 @@ type VaultReleaseDTO struct {
 }
 
 // SessionVaultEntries are the entries a session may use: the selection fixed
-// at its start, narrowed to the entries granted to its template and usable by
+// at its start, one entry per name (resolveVaultNames), narrowed to the entries granted to its template and usable by
 // its user right now (own personal entry, or shared entry provisioned through
 // one of the user's resource groups). Sorted by name; the sealed values stay
 // sealed.
@@ -38,14 +37,11 @@ func (s *Service) SessionVaultEntries(ctx context.Context, sess routing.AgentSes
 	if err != nil {
 		return nil, err
 	}
-	for _, id := range sess.VaultEntryIDs {
-		e, err := s.routes.VaultEntryByID(ctx, id)
-		if errors.Is(err, storeerr.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
+	selected, err := s.selectedVaultEntries(ctx, sess)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range resolveVaultNames(selected) {
 		granted, err := s.vaultGrantedTo(ctx, e.ID, sess.TemplateID)
 		if err != nil {
 			return nil, err
@@ -54,7 +50,23 @@ func (s *Service) SessionVaultEntries(ctx context.Context, sess routing.AgentSes
 			out = append(out, e)
 		}
 	}
-	slices.SortFunc(out, func(a, b routing.VaultEntry) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
+}
+
+// selectedVaultEntries reads the entries the session selected at start; ids
+// that no longer exist are skipped.
+func (s *Service) selectedVaultEntries(ctx context.Context, sess routing.AgentSession) ([]routing.VaultEntry, error) {
+	out := make([]routing.VaultEntry, 0, len(sess.VaultEntryIDs))
+	for _, id := range sess.VaultEntryIDs {
+		e, err := s.routes.VaultEntryByID(ctx, id)
+		if errors.Is(err, storeerr.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
 	return out, nil
 }
 
@@ -124,17 +136,15 @@ func (s *Service) ReleaseOnDemand(ctx context.Context, rc RunContext, name strin
 	if err != nil {
 		return VaultReleaseDTO{}, err
 	}
-	// Read every selected entry, whatever the name, and keep the match.
+	// Read every selected entry, whatever the name, and resolve the name once:
+	// with a personal and a shared entry of one name only the winner counts.
+	selected, err := s.selectedVaultEntries(ctx, sess)
+	if err != nil {
+		return VaultReleaseDTO{}, err
+	}
 	var match routing.VaultEntry
-	for _, id := range sess.VaultEntryIDs {
-		e, err := s.routes.VaultEntryByID(ctx, id)
-		if errors.Is(err, storeerr.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return VaultReleaseDTO{}, err
-		}
-		if match.ID == "" && e.Name == name {
+	for _, e := range resolveVaultNames(selected) {
+		if e.Name == name {
 			match = e
 		}
 	}
