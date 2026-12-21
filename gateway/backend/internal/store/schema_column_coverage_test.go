@@ -115,7 +115,7 @@ func TestUsageEventsSchemaColumnsAllCovered(t *testing.T) {
 				"cache_write_tokens", "cached_tokens", "content_type", "created_at",
 				"energy_marginal_wh", "energy_source", "energy_wh", "error_code",
 				"host", "http_status", "id", "input_tokens", "latency_ms", "model",
-				"output_tokens", "project_id", "project_name", "prompt_per_second",
+				"output_tokens", "project_id", "project_name", "prompt_per_second", "agent_session_id",
 				"provider", "provider_model", "provider_path", "req_path",
 				"requested_model", "route_id", "server_name", "service_id",
 				"service_name", "session_id", "session_source", "status",
@@ -123,8 +123,7 @@ func TestUsageEventsSchemaColumnsAllCovered(t *testing.T) {
 				"user_id", "vendor_cost_usd", "vendor_group_id", "vendor_window_minutes", "vendor_window_pct", "vendor_window_reset_at",
 			},
 			ignored: map[string]string{
-				"agent_session_id": "migration 157 adds the column ahead of its writer and readers: the agent-workloads usage attribution task wires it (round-tripped then)",
-				"request_id":       "written by Record's INSERT but never selected back by any reader (id already identifies the row; usageEventColumns, ByUser and All all omit it)",
+				"request_id": "written by Record's INSERT but never selected back by any reader (id already identifies the row; usageEventColumns, ByUser and All all omit it)",
 			},
 		})
 	})
@@ -278,10 +277,7 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		"mcp_tool_calls": {
 			seeded: []string{
 				"at", "client_name", "client_version", "duration_ms", "endpoint", "error_code", "id", "oauth_client_id",
-				"outcome", "project_id", "server_id", "server_slug", "service_id", "token_id", "tool", "user_id",
-			},
-			ignored: map[string]string{
-				"agent_session_id": "migration 157 adds the column ahead of its writer and readers: the agent-workloads usage attribution task wires it (round-tripped then)",
+				"outcome", "project_id", "server_id", "server_slug", "service_id", "token_id", "tool", "user_id", "agent_session_id",
 			},
 		},
 		"mcp_images": {

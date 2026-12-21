@@ -455,6 +455,7 @@ type API interface {
 	RegisterOAuthClient(context.Context, OAuthRegisterRequest, string) (OAuthClientDTO, error)
 	RequireMcpModule(context.Context) error
 	ResolveOAuthAccessToken(context.Context, string, string) (auth.Token, OAuthContext, error)
+	ResolveRunToken(context.Context, string) (auth.Token, RunContext, error)
 	ResolveOAuthClient(context.Context, string, string) (routing.OAuthClient, error)
 	ResourceGroupMcpServerCandidates(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
 	RevokeOAuthToken(context.Context, string, string) error

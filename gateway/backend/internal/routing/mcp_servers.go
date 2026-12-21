@@ -72,6 +72,9 @@ type McpToolCall struct {
 	ClientName    string
 	ClientVersion string
 	OAuthClientID string
+	// AgentSessionID is the agent session a call under a run token belongs to;
+	// "" for every other call.
+	AgentSessionID string
 }
 
 // McpImage is one stored image result of an image tool. Blob is sealed by the

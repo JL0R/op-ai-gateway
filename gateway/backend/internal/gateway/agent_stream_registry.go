@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -58,6 +59,11 @@ type agentStreamConn struct {
 	pingInterval time.Duration
 	pingTimeout  time.Duration
 	writeTimeout time.Duration
+
+	// addr is the remote address the connection came from, resolved like the
+	// access log's (trusted proxies included); the zero value when unknown. The
+	// registry keeps it for RecentAddrs.
+	addr netip.Addr
 }
 
 // newAgentStreamConn wraps a real, already-upgraded connection with the
@@ -154,11 +160,81 @@ func (c *agentStreamConn) runWriter(done <-chan struct{}) {
 type AgentStreamRegistry struct {
 	mu    sync.RWMutex
 	conns map[string]map[*agentStreamConn]struct{}
+	// seen is, per server, when each remote address last had a stream
+	// connection (refreshed on connect and stamped again on disconnect);
+	// RecentAddrs unions the live connections with the entries of the last
+	// agentAddrMemory. now is the clock; nil means time.Now.
+	seen map[string]map[netip.Addr]time.Time
+	now  func() time.Time
 }
+
+// agentAddrMemory is how long an address stays in RecentAddrs after its last
+// connection was seen: a reconnect, or an agent that moved between addresses,
+// must not lock a run token out at once (spec 5.2).
+const agentAddrMemory = 10 * time.Minute
 
 // NewAgentStreamRegistry constructs an empty registry.
 func NewAgentStreamRegistry() *AgentStreamRegistry {
-	return &AgentStreamRegistry{conns: make(map[string]map[*agentStreamConn]struct{})}
+	return &AgentStreamRegistry{conns: make(map[string]map[*agentStreamConn]struct{}), seen: make(map[string]map[netip.Addr]time.Time)}
+}
+
+func (r *AgentStreamRegistry) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// noteAddr stamps addr as seen on serverID now and drops the server's entries
+// older than agentAddrMemory. Caller holds r.mu for writing.
+func (r *AgentStreamRegistry) noteAddr(serverID string, addr netip.Addr) {
+	if !addr.IsValid() {
+		return
+	}
+	if r.seen == nil {
+		r.seen = make(map[string]map[netip.Addr]time.Time)
+	}
+	now := r.clock()
+	m := r.seen[serverID]
+	if m == nil {
+		m = make(map[netip.Addr]time.Time)
+		r.seen[serverID] = m
+	}
+	for a, at := range m {
+		if now.Sub(at) > agentAddrMemory {
+			delete(m, a)
+		}
+	}
+	m[addr] = now
+}
+
+// RecentAddrs are the remote addresses serverID's ServerAgent connects from to
+// this gateway: those of its open stream connections and any seen in the last
+// 10 minutes, without duplicates. It is what a run token's address binding
+// compares against (spec 5.2). A nil registry or an unknown server has none.
+func (r *AgentStreamRegistry) RecentAddrs(serverID string) []netip.Addr {
+	if r == nil || serverID == "" {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	now := r.clock()
+	set := make(map[netip.Addr]struct{})
+	for c := range r.conns[serverID] {
+		if c.addr.IsValid() {
+			set[c.addr] = struct{}{}
+		}
+	}
+	for a, at := range r.seen[serverID] {
+		if now.Sub(at) <= agentAddrMemory {
+			set[a] = struct{}{}
+		}
+	}
+	out := make([]netip.Addr, 0, len(set))
+	for a := range set {
+		out = append(out, a)
+	}
+	return out
 }
 
 // add registers c under serverID. No-op on a nil registry, an empty id, or a
@@ -175,6 +251,7 @@ func (r *AgentStreamRegistry) add(serverID string, c *agentStreamConn) {
 		r.conns[serverID] = set
 	}
 	set[c] = struct{}{}
+	r.noteAddr(serverID, c.addr)
 }
 
 // remove deregisters c. When c was the LAST connection registered for
@@ -196,6 +273,8 @@ func (r *AgentStreamRegistry) remove(serverID string, c *agentStreamConn) {
 	if len(set) == 0 {
 		delete(r.conns, serverID)
 	}
+	// The address stays usable for agentAddrMemory after the connection ends.
+	r.noteAddr(serverID, c.addr)
 }
 
 // certUpdateFrame is the ENTIRE wire payload of a cert_update frame: a

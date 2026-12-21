@@ -61,7 +61,7 @@ const energyMaxRequestWindow = 30 * time.Minute
 func (s *SQLiteStore) Record(event usage.Event) error {
 	_, err := s.exec(context.Background(), `
 		insert into usage_events (
-			id, request_id, user_id, token_id, session_id, session_source, agent_id, api_flavor, model, requested_model,
+			id, request_id, user_id, token_id, session_id, session_source, agent_id, agent_session_id, api_flavor, model, requested_model,
 			route_id, provider, host, account_id, vendor_group_id, status, error_code, input_tokens, output_tokens,
 			total_tokens, latency_ms, cached_tokens, cache_write_tokens, prompt_per_second, tokens_per_second,
 			http_status, content_type, req_path, provider_path, provider_model, stream, token_name,
@@ -69,7 +69,7 @@ func (s *SQLiteStore) Record(event usage.Event) error {
 			billing_unit, billing_quantity, decision_emulated,
 			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other,
 			vendor_cost_usd
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		event.ID,
 		event.ID,
 		event.UserID,
@@ -77,6 +77,7 @@ func (s *SQLiteStore) Record(event usage.Event) error {
 		event.SessionID,
 		event.SessionSource,
 		event.AgentID,
+		event.AgentSessionID,
 		event.APIFlavor,
 		event.Model,
 		event.RequestedModel,
@@ -225,7 +226,7 @@ func (s *SQLiteStore) UsageEventsForServerWindow(ctx context.Context, serverID s
 
 func (s *SQLiteStore) ByUser(userID string) []usage.Event {
 	rows, err := s.query(context.Background(), `
-		select id, user_id, token_id, session_id, session_source, agent_id, api_flavor, model, requested_model, provider,
+		select id, user_id, token_id, session_id, session_source, agent_id, agent_session_id, api_flavor, model, requested_model, provider,
 			route_id, host, account_id, vendor_group_id, input_tokens, output_tokens, total_tokens, latency_ms, status,
 			error_code, cached_tokens, cache_write_tokens, prompt_per_second, tokens_per_second, http_status,
 			content_type, req_path, provider_path, provider_model, stream, token_name, server_name,
@@ -251,7 +252,7 @@ func (s *SQLiteStore) ByUser(userID string) []usage.Event {
 
 func (s *SQLiteStore) All() []usage.Event {
 	rows, err := s.query(context.Background(), `
-		select id, user_id, token_id, session_id, session_source, agent_id, api_flavor, model, requested_model, provider,
+		select id, user_id, token_id, session_id, session_source, agent_id, agent_session_id, api_flavor, model, requested_model, provider,
 			route_id, host, account_id, vendor_group_id, input_tokens, output_tokens, total_tokens, latency_ms, status,
 			error_code, cached_tokens, cache_write_tokens, prompt_per_second, tokens_per_second, http_status,
 			content_type, req_path, provider_path, provider_model, stream, token_name, server_name,
@@ -396,6 +397,7 @@ func scanUsageEvents(rows *sql.Rows) ([]usage.Event, error) {
 			&event.SessionID,
 			&event.SessionSource,
 			&event.AgentID,
+			&event.AgentSessionID,
 			&event.APIFlavor,
 			&event.Model,
 			&event.RequestedModel,
@@ -460,7 +462,7 @@ func scanUsageEvents(rows *sql.Rows) ([]usage.Event, error) {
 
 // usageEventColumns is the e.-aliased select list matching scanUsageRows order,
 // identical to the ByUser/All column order.
-const usageEventColumns = `e.id, e.user_id, e.token_id, e.session_id, e.session_source, e.agent_id, e.api_flavor, e.model, e.requested_model, e.provider,
+const usageEventColumns = `e.id, e.user_id, e.token_id, e.session_id, e.session_source, e.agent_id, e.agent_session_id, e.api_flavor, e.model, e.requested_model, e.provider,
 	e.route_id, e.host, e.account_id, e.vendor_group_id, e.input_tokens, e.output_tokens, e.total_tokens, e.latency_ms, e.status,
 	e.error_code, e.cached_tokens, e.cache_write_tokens, e.prompt_per_second, e.tokens_per_second, e.http_status,
 	e.content_type, e.req_path, e.provider_path, e.provider_model, e.stream, e.token_name, e.server_name,
@@ -768,6 +770,7 @@ func scanUsageRows(rows *sql.Rows) ([]usage.Row, error) {
 			&row.SessionID,
 			&row.SessionSource,
 			&row.AgentID,
+			&row.AgentSessionID,
 			&row.APIFlavor,
 			&row.Model,
 			&row.RequestedModel,

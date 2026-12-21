@@ -25,8 +25,12 @@ type Event struct {
 	SessionID     string `json:"session_id,omitempty"`
 	SessionSource string `json:"session_source,omitempty"`
 	AgentID       string `json:"agent_id,omitempty"`
-	APIFlavor     string `json:"api_flavor"`
-	Model         string `json:"model"`
+	// AgentSessionID is the agent session (ags_...) a request made under a run
+	// token belongs to; "" for every other request. Such a row also carries it
+	// as SessionID, with SessionSource "agent".
+	AgentSessionID string `json:"agent_session_id,omitempty"`
+	APIFlavor      string `json:"api_flavor"`
+	Model          string `json:"model"`
 	// RequestedModel is the model name exactly as the client sent it, BEFORE
 	// resolveModelOverride applied any token model override. Equal to Model when
 	// no override fired. "" on rows recorded before migration 61 (unknown).

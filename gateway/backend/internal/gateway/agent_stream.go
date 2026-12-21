@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/coder/websocket"
@@ -114,6 +115,9 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	// agent_stream_registry.go). Deregistered via defer once the read loop below
 	// returns and done is closed.
 	sc := newAgentStreamConn(conn)
+	if addr, err := netip.ParseAddr(clientIP(r, s.trustedProxyHops)); err == nil {
+		sc.addr = addr.Unmap()
+	}
 	s.AgentStreams.add(serverID, sc)
 	defer s.AgentStreams.remove(serverID, sc)
 	go sc.runWriter(done)

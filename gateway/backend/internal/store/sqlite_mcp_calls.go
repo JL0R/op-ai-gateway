@@ -13,14 +13,14 @@ import (
 )
 
 const mcpToolCallColumns = `id, at, server_id, server_slug, tool, user_id, service_id, token_id, project_id, endpoint,
-	duration_ms, outcome, error_code, client_name, client_version, oauth_client_id`
+	duration_ms, outcome, error_code, client_name, client_version, oauth_client_id, agent_session_id`
 
 // InsertMcpToolCall appends one call record. A duplicate id is ErrConflict.
 func (s *SQLStore) InsertMcpToolCall(ctx context.Context, c routing.McpToolCall) error {
 	_, err := s.exec(ctx, `insert into mcp_tool_calls (`+mcpToolCallColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.At, c.ServerID, c.ServerSlug, c.Tool, c.UserID, c.ServiceID, c.TokenID, c.ProjectID, c.Endpoint,
-		c.DurationMs, c.Outcome, c.ErrorCode, c.ClientName, c.ClientVersion, c.OAuthClientID)
+		c.DurationMs, c.Outcome, c.ErrorCode, c.ClientName, c.ClientVersion, c.OAuthClientID, c.AgentSessionID)
 	if err != nil {
 		if s.dl.isUniqueViolation(err) {
 			return ErrConflict
@@ -54,7 +54,7 @@ func (s *SQLStore) listMcpToolCalls(ctx context.Context, column, value string, l
 		var c routing.McpToolCall
 		if err := rows.Scan(&c.ID, &c.At, &c.ServerID, &c.ServerSlug, &c.Tool, &c.UserID, &c.ServiceID, &c.TokenID,
 			&c.ProjectID, &c.Endpoint, &c.DurationMs, &c.Outcome, &c.ErrorCode, &c.ClientName, &c.ClientVersion,
-			&c.OAuthClientID); err != nil {
+			&c.OAuthClientID, &c.AgentSessionID); err != nil {
 			return nil, fmt.Errorf("scan mcp tool call: %w", err)
 		}
 		c.At = c.At.UTC()

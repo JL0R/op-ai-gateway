@@ -3706,7 +3706,7 @@ func TestConformanceUsageRecordQueryStats(t *testing.T) {
 
 		evt := usage.Event{
 			ID: "evt1", UserID: "u1", TokenID: "tok1", SessionID: "sess_1",
-			SessionSource: "codex", AgentID: "agent_1",
+			SessionSource: "codex", AgentID: "agent_1", AgentSessionID: "ags_00000000000000000000000000000001",
 			APIFlavor: "openai", Model: "gpt-4o-mini", RequestedModel: "gpt-oss-20b", Provider: "ollama", Host: "srv1.local",
 			AccountID:   "acc_vendor_1",
 			InputTokens: 10, OutputTokens: 20, TotalTokens: 30, LatencyMS: 123,
@@ -3731,6 +3731,9 @@ func TestConformanceUsageRecordQueryStats(t *testing.T) {
 		if got := page.Data[0]; got.SessionID != "sess_1" || got.SessionSource != "codex" || got.AgentID != "agent_1" {
 			t.Fatalf("session provenance mismatch (query): session_id=%q session_source=%q agent_id=%q", got.SessionID, got.SessionSource, got.AgentID)
 		}
+		if got := page.Data[0].AgentSessionID; got != "ags_00000000000000000000000000000001" {
+			t.Fatalf("AgentSessionID (query) = %q", got)
+		}
 		if got := page.Data[0].RequestedModel; got != "gpt-oss-20b" {
 			t.Fatalf("RequestedModel (query) = %q, want gpt-oss-20b", got)
 		}
@@ -3747,6 +3750,9 @@ func TestConformanceUsageRecordQueryStats(t *testing.T) {
 		}
 		if got := all[0]; got.SessionID != "sess_1" || got.SessionSource != "codex" || got.AgentID != "agent_1" {
 			t.Fatalf("session provenance mismatch (all): session_id=%q session_source=%q agent_id=%q", got.SessionID, got.SessionSource, got.AgentID)
+		}
+		if got := all[0].AgentSessionID; got != "ags_00000000000000000000000000000001" {
+			t.Fatalf("AgentSessionID (all) = %q", got)
 		}
 		if got := all[0].RequestedModel; got != "gpt-oss-20b" {
 			t.Fatalf("RequestedModel (all) = %q, want gpt-oss-20b", got)

@@ -117,7 +117,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	header := r.Header.Get("Authorization")
 	slug := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, mcpPath), "/")
-	token, oauth, err := s.resolveMCPBearer(ctx, header, slug, false)
+	token, oauth, err := s.resolveMCPBearer(ctx, r, header, slug, false)
 	switch {
 	case errors.Is(err, auth.ErrBearerRefused):
 		s.writeMCPUnauthorized(w, slug)
@@ -139,7 +139,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	liftInferenceDeadlines(w)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go s.recheckMCPStream(ctx, token, header, slug, cancel)
+	go s.recheckMCPStream(ctx, r, token, header, slug, cancel)
 
 	p := mcpgw.Principal{Token: token, Bearer: header}
 	if oauth.GrantID != "" {
@@ -159,7 +159,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 // set was empty from the start stays open and is told when it fills). Any failure, a read error
 // included, ends the request (fail closed; a client reconnects). It returns
 // when ctx ends.
-func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, header, slug string, end func()) {
+func (s *Server) recheckMCPStream(ctx context.Context, r *http.Request, admitted auth.Token, header, slug string, end func()) {
 	every := s.mcpRecheckInterval
 	if every <= 0 {
 		every = mcpRecheckEvery
@@ -173,7 +173,7 @@ func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, head
 			return
 		case <-ticker.C:
 		}
-		token, set, reason := s.mcpStreamCheck(ctx, admitted, header, slug, haveKnown && len(known) > 0)
+		token, set, reason := s.mcpStreamCheck(ctx, r, admitted, header, slug, haveKnown && len(known) > 0)
 		if ctx.Err() != nil {
 			return
 		}
@@ -206,8 +206,8 @@ func (s *Server) initialMCPSet(ctx context.Context, admitted auth.Token, slug st
 // token, its effective set, and the reason the request must end ("" while it
 // may stay open). wasNonEmpty says the /mcp stream's last known set had
 // servers.
-func (s *Server) mcpStreamCheck(ctx context.Context, admitted auth.Token, header, slug string, wasNonEmpty bool) (auth.Token, []mcpEntry, string) {
-	token, reason := s.mcpRefusal(ctx, admitted, header, slug)
+func (s *Server) mcpStreamCheck(ctx context.Context, r *http.Request, admitted auth.Token, header, slug string, wasNonEmpty bool) (auth.Token, []mcpEntry, string) {
+	token, reason := s.mcpRefusal(ctx, r, admitted, header, slug)
 	if reason != "" {
 		return token, nil, reason
 	}
@@ -228,8 +228,8 @@ func (s *Server) notifyMCPSetChanged(token auth.Token, known []mcpEntry, haveKno
 
 // mcpRefusal is "" while the credential and the module still allow the stream,
 // else the reason it must end; it returns the freshly resolved token.
-func (s *Server) mcpRefusal(ctx context.Context, admitted auth.Token, header, slug string) (auth.Token, string) {
-	token, _, err := s.resolveMCPBearer(ctx, header, slug, true)
+func (s *Server) mcpRefusal(ctx context.Context, r *http.Request, admitted auth.Token, header, slug string) (auth.Token, string) {
+	token, _, err := s.resolveMCPBearer(ctx, r, header, slug, true)
 	switch {
 	case errors.Is(err, auth.ErrBearerRefused):
 		return auth.Token{}, "token_revoked"
@@ -253,11 +253,11 @@ func (s *Server) mcpRefusal(ctx context.Context, admitted auth.Token, header, sl
 
 // resolveMCPBearer resolves the Authorization header of a /mcp request: an
 // OAuth access token (opmcp_at_) through the portal for the request's resource,
-// anything else as an API token (recheck: without recording the use, telling a
+// a run token (opagt_) as its parent token, anything else as an API token (recheck: without recording the use, telling a
 // refusal from a failed read). A credential that does not authenticate is
 // auth.ErrBearerRefused. This is the only place an OAuth access token is
 // resolved: on every other route it is an unknown bearer.
-func (s *Server) resolveMCPBearer(ctx context.Context, header, slug string, recheck bool) (auth.Token, portal.OAuthContext, error) {
+func (s *Server) resolveMCPBearer(ctx context.Context, r *http.Request, header, slug string, recheck bool) (auth.Token, portal.OAuthContext, error) {
 	if secret, ok := auth.ExtractBearerSecret(header); ok && strings.HasPrefix(secret, portal.OAuthAccessTokenPrefix) {
 		resource, ok := s.mcpResource(slug)
 		if !ok || s.Portal == nil {
@@ -267,6 +267,12 @@ func (s *Server) resolveMCPBearer(ctx context.Context, header, slug string, rech
 	}
 	if s.Tokens == nil {
 		return auth.Token{}, portal.OAuthContext{}, auth.ErrBearerRefused
+	}
+	// A run token acts as its parent token on /mcp*; resolveRunBearer reads
+	// everything live (so a re-check ends the stream as soon as the session or
+	// the parent is gone) and applies the address binding.
+	if token, handled, err := s.resolveRunBearer(ctx, r, header); handled {
+		return token, portal.OAuthContext{}, err
 	}
 	if rechecker, ok := s.Tokens.(auth.BearerRechecker); ok && recheck {
 		token, err := rechecker.RecheckBearer(ctx, header)

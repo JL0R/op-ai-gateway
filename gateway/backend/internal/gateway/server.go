@@ -2213,16 +2213,25 @@ func (s *Server) gatedAgentRoute(h http.HandlerFunc, gate func(context.Context) 
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (auth.Token, bool) {
-	return s.authenticateCredential(w, r.Header.Get("Authorization"))
+	return s.authenticateCredential(w, r, r.Header.Get("Authorization"))
 }
 
 // authenticateCredential resolves credential, an Authorization header value, to
 // its token through the one token-resolution path (Tokens.LookupBearer), or
-// answers 401 auth.invalid_token.
-func (s *Server) authenticateCredential(w http.ResponseWriter, credential string) (auth.Token, bool) {
+// answers 401 auth.invalid_token. A run token (opagt_...) resolves to its
+// parent token through resolveRunBearer, which also holds the path gate and
+// the address binding; every refusal there is the same 401 as an unknown bearer.
+func (s *Server) authenticateCredential(w http.ResponseWriter, r *http.Request, credential string) (auth.Token, bool) {
 	if s.Tokens == nil {
 		writeJSON(w, http.StatusUnauthorized, apierror.Response("auth.invalid_token", "invalid bearer token", ""))
 		return auth.Token{}, false
+	}
+	if token, handled, err := s.resolveRunBearer(r.Context(), r, credential); handled {
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, apierror.Response("auth.invalid_token", "invalid bearer token", ""))
+			return auth.Token{}, false
+		}
+		return token, true
 	}
 	token, ok := s.Tokens.LookupBearer(credential)
 	if !ok {
@@ -2268,7 +2277,7 @@ func anthropicCredential(h http.Header) string {
 // the principal is resolved from anthropicCredential (bearer, or x-api-key when
 // the request has no Authorization header) and must carry at least one of scopes.
 func (s *Server) requireAnthropicAnyScope(w http.ResponseWriter, r *http.Request, scopes ...string) (auth.Token, bool) {
-	token, ok := s.authenticateCredential(w, anthropicCredential(r.Header))
+	token, ok := s.authenticateCredential(w, r, anthropicCredential(r.Header))
 	if !ok {
 		return auth.Token{}, false
 	}

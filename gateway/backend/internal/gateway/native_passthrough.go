@@ -675,7 +675,7 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	capturing := s.capturingEnabled(rel.token)
 	// SessionID mirrors the translate path so usage/activity rows carry it for
 	// native-passthrough traffic too (it's also what keyed the routing affinity).
-	si := extractClientSession(r.Header, rel.raw, rel.endpoint)
+	si := extractClientSession(r.Header, rel.raw, rel.endpoint).forAgentSession(rel.token)
 	req := inference.Request{
 		Model:           rel.pfReq.Model,
 		RequestedModel:  rel.pfReq.RequestedModel,

@@ -101,6 +101,11 @@ type Token struct {
 	// AgentAccess mirrors the token record's agent access setting (none, all or
 	// selected). Read it through EffectiveAgentAccess.
 	AgentAccess string
+	// AgentSessionID is set only on the principal a run token (opagt_...)
+	// resolves to: the id of the agent session it belongs to. The token is
+	// otherwise the parent's, so limits and scopes are the parent's; the field
+	// only attributes usage and MCP calls to the session. Never stored.
+	AgentSessionID string
 	// HostedWebSearchServerID mirrors the token record's hosted web search
 	// setting: the web search MCP server the gateway runs for local-model
 	// requests; empty = off. Granted-ness is checked when it is used.
