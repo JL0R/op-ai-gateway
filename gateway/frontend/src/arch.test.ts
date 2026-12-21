@@ -136,6 +136,10 @@ const isChatModule = (p: string) => p.startsWith('components/chat/');
 const CHAT_PUBLIC_ENTRIES = new Set([
   'components/chat/ChatStore.tsx',
   'components/chat/ChatSidebar.tsx',
+  // Agent mode (spec §4): Chat.tsx renders the agent chat view and the model selector's
+  // Agents tab; both are self-contained views over the agent chat hook.
+  'components/chat/AgentChatView.tsx',
+  'components/chat/AgentPicker.tsx',
 ]);
 
 function describeEdge(e: Edge): string {
@@ -268,7 +272,7 @@ describe('frontend architecture: layer boundaries', () => {
     assertNoViolations(importsAppNotFromMain, 'src/App.tsx must only be imported by src/main.tsx');
   });
 
-  it('components/chat/** internals are only reachable through ChatStore.tsx / ChatSidebar.tsx', () => {
+  it('components/chat/** internals are only reachable through their public entries', () => {
     // Verified against today's real external importers of chat/*:
     //   App.tsx               -> components/chat/ChatStore
     //   components/Chat.tsx   -> components/chat/ChatStore, components/chat/ChatSidebar

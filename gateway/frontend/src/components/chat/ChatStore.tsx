@@ -272,6 +272,21 @@ function sameRetention(a: AudioRetention, b: AudioRetention): boolean {
 }
 
 export type ChatStore = {
+  // The agent template of the active chat when it is an agent chat ('' otherwise). The server
+  // owns an agent chat's document: this tab never saves it.
+  agentTemplateId: string;
+  // Marks a chat as an agent chat of the template (before its session start is sent).
+  markAgentChat: (chatId: string, templateId: string) => void;
+  // The agent endpoints the agent mode uses; absent in a render that never touches them.
+  agentApi: Pick<
+    PortalApi,
+    | 'chat'
+    | 'startAgentChatRun'
+    | 'postAgentDecisions'
+    | 'stopAgentSession'
+    | 'usableAgentTemplates'
+    | 'myVaultEntries'
+  > | null;
   messages: ChatUiMessage[];
   // The ACTIVE chat's streaming flag (derived from runningChatIds). Kept as a
   // simple boolean so existing consumers (Chat.tsx / ChatSidebar.tsx) are
@@ -740,7 +755,18 @@ export function ChatStoreProvider({
     | 'synthVoiceSection'
   > &
     // Tool calling: optional so renders that never touch it keep working unchanged.
-    Partial<Pick<PortalApi, 'chatMcpServers' | 'myMcpServers' | 'postApprovals'>>;
+    Partial<Pick<PortalApi, 'chatMcpServers' | 'myMcpServers' | 'postApprovals'>> &
+    // Agent mode (spec §4): optional for the same reason.
+    Partial<
+      Pick<
+        PortalApi,
+        | 'startAgentChatRun'
+        | 'postAgentDecisions'
+        | 'stopAgentSession'
+        | 'usableAgentTemplates'
+        | 'myVaultEntries'
+      >
+    >;
   models: ModelOption[];
   tokens: PortalToken[];
   // The caller's MANAGEABLE servers (api.servers() -> ListServers, which is
@@ -805,6 +831,15 @@ export function ChatStoreProvider({
     DEFAULT_TRANSCRIPTION_SETTINGS,
   );
   const [messages, setMessages] = useState<ChatUiMessage[]>([]);
+  // Agent chats this tab knows (chat id -> template id). Their documents are the server's: they
+  // are never saved from here (isTranscriptHeld).
+  const [agentChats, setAgentChats] = useState<Record<string, string>>({});
+  const agentChatsRef = useRef(agentChats);
+  const markAgentChat = useCallback((chatId: string, templateId: string) => {
+    if (agentChatsRef.current[chatId] === templateId) return;
+    agentChatsRef.current = { ...agentChatsRef.current, [chatId]: templateId };
+    setAgentChats(agentChatsRef.current);
+  }, []);
   const [input, setInput] = useState('');
   const [images, setImages] = useState<string[]>([]);
   // The transcription composer's clip (see ChatStore.audio).
@@ -1485,7 +1520,10 @@ export function ChatStoreProvider({
   // between a commit and the reload that catches this tab up with it (and, while the gateway's
   // run is in flight, is refused with a 409).
   const isTranscriptHeld = useCallback(
-    (chatId: string) => isRunning(chatId) || voiceHeldChatRef.current === chatId,
+    (chatId: string) =>
+      isRunning(chatId) ||
+      voiceHeldChatRef.current === chatId ||
+      agentChatsRef.current[chatId] !== undefined,
     [isRunning],
   );
 
@@ -1644,6 +1682,11 @@ export function ChatStoreProvider({
       if (outgoing) chatBuffers.set(outgoing, messagesRef.current);
 
       const doc = normalizeDoc(chat.content);
+      const agentTemplate = (chat.content as { settings?: { agent_template_id?: unknown } } | null)
+        ?.settings?.agent_template_id;
+      if (typeof agentTemplate === 'string' && agentTemplate !== '') {
+        markAgentChat(chat.id, agentTemplate);
+      }
       skipNextSave();
       cancelPendingSave();
       setModel(doc.settings.model);
@@ -1737,6 +1780,7 @@ export function ChatStoreProvider({
       cancelPendingSave,
       setTranscriptStale,
       setHeldRetention,
+      markAgentChat,
     ],
   );
 
@@ -1904,7 +1948,9 @@ export function ChatStoreProvider({
         try {
           const active = await apiRef.current.activeChatRuns();
           if (cancelled) return;
-          activeRuns = active.data;
+          // An agent run is no text run: the agent chat follows its session over the chat's own
+          // event stream (AgentChatView), never a run subscription.
+          activeRuns = active.data.filter((run) => run.kind !== 'agent');
           for (const run of activeRuns)
             registerRunning(run.chat_id, run.run_id, run.kind, run.elapsed_ms);
         } catch {
@@ -3446,6 +3492,16 @@ export function ChatStoreProvider({
   }
 
   const value: ChatStore = {
+    agentTemplateId: activeChatId ? (agentChats[activeChatId] ?? '') : '',
+    markAgentChat,
+    agentApi:
+      api.startAgentChatRun &&
+      api.postAgentDecisions &&
+      api.stopAgentSession &&
+      api.usableAgentTemplates &&
+      api.myVaultEntries
+        ? (api as NonNullable<ChatStore['agentApi']>)
+        : null,
     messages,
     streaming,
     runningChatIds,

@@ -91,6 +91,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'portal.run_as_token_required': 'errorPortalRunAsTokenRequired',
   'portal.agent_session_ended': 'errorPortalAgentSessionEnded',
   'portal.agent_session_busy': 'errorPortalAgentSessionBusy',
+  'portal.agent_document_full': 'errorPortalAgentDocumentFull',
   'container.agent_not_linkable': 'errorContainerAgentNotLinkable',
   'container.agent_mode_invalid': 'errorContainerAgentModeInvalid',
   'token.agent_access_invalid': 'errorTokenAgentAccessInvalid',

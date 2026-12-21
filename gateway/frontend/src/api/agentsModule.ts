@@ -43,7 +43,15 @@ export async function agentsModuleState(fetcher: Fetcher): Promise<AgentsModuleS
 
 // An agent template as the token picker lists it (GET /api/portal/agents?usable=1
 // returns more; only these fields are read).
-export type AgentTemplateRef = { id: string; slug: string; name: string };
+export type AgentTemplateRef = {
+  id: string;
+  slug: string;
+  name: string;
+  description?: string;
+  repo_url?: string;
+  repo_ref?: string;
+  repo_user_editable?: boolean;
+};
 
 // A vault entry the caller may select for a token (never a value).
 export type VaultEntryRef = {

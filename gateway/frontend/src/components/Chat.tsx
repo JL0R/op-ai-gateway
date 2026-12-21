@@ -18,7 +18,7 @@ import {
 import CloseIcon from '@mui/icons-material/Close';
 import AddPhotoAlternateIcon from '@mui/icons-material/AddPhotoAlternate';
 import LayersIcon from '@mui/icons-material/Layers';
-import type { ImageModelOptions, ReasoningLevel } from '../api';
+import type { AgentTemplateRef, ImageModelOptions, ReasoningLevel } from '../api';
 import type { Translation } from './shared/types';
 import type { ChatContent } from './shared/chatContent';
 import { MASK_THUMBNAIL_BACKGROUND } from './shared/maskThumbnail';
@@ -49,6 +49,10 @@ import {
   type ChatUiMessage,
 } from './chat/ChatStore';
 import { ChatSidebar } from './chat/ChatSidebar';
+import { AgentChatView } from './chat/AgentChatView';
+import { AgentPicker } from './chat/AgentPicker';
+import { formatPortalError } from './shared/format';
+import { useToast } from './shared/ToastProvider';
 
 const SIDEBAR_COLLAPSED_KEY = 'op.chat.sidebarCollapsed';
 
@@ -192,6 +196,57 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
     if (activeChatId) abortAudio(activeChatId);
   }, [activeChatId, abortAudio]);
   const [showSettings, setShowSettings] = useState(false);
+  // Agent mode (spec §4): the model selector's second tab lists the usable agent templates.
+  const { agentApi, agentTemplateId, markAgentChat, renameChat, chats } = c;
+  const { showError, showInfo } = useToast();
+  const [agentTemplates, setAgentTemplates] = useState<AgentTemplateRef[]>([]);
+  const [agentDraft, setAgentDraft] = useState<{ chatId: string | null; templateId: string }>({
+    chatId: null,
+    templateId: '',
+  });
+  const [agentsTab, setAgentsTab] = useState(false);
+  useEffect(() => {
+    if (!agentApi) return;
+    let cancelled = false;
+    agentApi
+      .usableAgentTemplates()
+      .then((rows) => {
+        if (!cancelled) setAgentTemplates(Array.isArray(rows) ? rows : []);
+      })
+      .catch(() => {
+        if (!cancelled) setAgentTemplates([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agentApi]);
+  const loadVaultEntries = useCallback(
+    () => agentApi?.myVaultEntries() ?? Promise.resolve([]),
+    [agentApi],
+  );
+  const draftTemplateId =
+    agentsTab && agentDraft.chatId === activeChatId && c.messages.length === 0
+      ? agentDraft.templateId
+      : '';
+  const agentChatTemplateId = agentTemplateId || draftTemplateId;
+  const agentMode = agentApi !== null && agentChatTemplateId !== '';
+  const agentTemplate = agentTemplates.find((tpl) => tpl.id === agentChatTemplateId) ?? null;
+  const showAgentPicker =
+    agentApi !== null &&
+    agentTemplates.length > 0 &&
+    agentTemplateId === '' &&
+    c.messages.length === 0;
+  const onAgentStarting = useCallback(
+    (chatId: string, templateId: string, firstPrompt: string) => {
+      markAgentChat(chatId, templateId);
+      // An untitled chat is named after its first message (a rename is refused once the
+      // session prompts, so it goes first).
+      if (!(chats.find((ch) => ch.id === chatId)?.title ?? '').trim()) {
+        renameChat(chatId, firstPrompt.replace(/\s+/g, ' ').slice(0, 60));
+      }
+    },
+    [markAgentChat, renameChat, chats],
+  );
   // The advanced (sd-server) image knobs are collapsed by default: they are
   // power-user controls below the common size/count/format settings.
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -424,239 +479,170 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
           sx={{ p: 3, flex: 1, minWidth: 0 }}
           aria-labelledby="chat-heading"
         >
-          {/* Run-as token + model pickers are ALWAYS stacked (single column) so the
+          {showAgentPicker && (
+            <AgentPicker
+              t={t}
+              templates={agentTemplates}
+              agentsTab={agentsTab}
+              onTab={setAgentsTab}
+              templateId={draftTemplateId}
+              onTemplate={(id) => setAgentDraft({ chatId: activeChatId, templateId: id })}
+            />
+          )}
+          {agentMode && agentApi && (
+            <AgentChatView
+              t={t}
+              api={agentApi}
+              chatId={activeChatId}
+              template={agentTemplate}
+              tokens={c.usableTokens}
+              loadVaultEntries={loadVaultEntries}
+              onStarting={onAgentStarting}
+              onError={(err) => showError(formatPortalError(err, t))}
+              onNotice={(message) => showInfo(message)}
+            />
+          )}
+          {!agentMode && (
+            <>
+              {/* Run-as token + model pickers are ALWAYS stacked (single column) so the
             layout does not reflow when the sidebar panel is opened/closed. */}
-          <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 460px)', gap: 2.25 }}>
-            <SearchableSelect
-              id="chat-run-as-token"
-              label={t.chatRunAsTokenLabel}
-              value={c.selectedTokenId}
-              onChange={(value) => c.setSelectedTokenId(value)}
-              disabled={c.streaming}
-              options={[
-                { value: '', label: t.chatRunAsNone },
-                ...c.usableTokens.map((tk) => ({ value: tk.id, label: tk.name })),
-              ]}
-            />
-            <SearchableSelect
-              id="chat-model"
-              label={t.chatModel}
-              value={c.model}
-              onChange={(value) => c.setModel(value)}
-              disabled={c.streaming || c.overrideLocksModel}
-              helperText={modelHelperText}
-              // A loaded option renders a green dot BOTH in the dropdown and (once
-              // selected) before the name in the field. A picked-but-unavailable model
-              // shows a red "!" in the same leading spot instead (not for an empty,
-              // deliberately cleared selection) — see SearchableSelect.
-              // Not while the token's scoped list is still loading: the picked model
-              // is unknown, not unavailable (the send guard stays on modelAvailable).
-              unavailable={
-                (c.model !== '' || c.overrideModel !== '') && !c.modelAvailable && !c.modelsLoading
-              }
-              unavailableTitle={t.chatModelUnavailable}
-              options={modelPickerOptions}
-            />
-          </Box>
+              <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 460px)', gap: 2.25 }}>
+                <SearchableSelect
+                  id="chat-run-as-token"
+                  label={t.chatRunAsTokenLabel}
+                  value={c.selectedTokenId}
+                  onChange={(value) => c.setSelectedTokenId(value)}
+                  disabled={c.streaming}
+                  options={[
+                    { value: '', label: t.chatRunAsNone },
+                    ...c.usableTokens.map((tk) => ({ value: tk.id, label: tk.name })),
+                  ]}
+                />
+                <SearchableSelect
+                  id="chat-model"
+                  label={t.chatModel}
+                  value={c.model}
+                  onChange={(value) => c.setModel(value)}
+                  disabled={c.streaming || c.overrideLocksModel}
+                  helperText={modelHelperText}
+                  // A loaded option renders a green dot BOTH in the dropdown and (once
+                  // selected) before the name in the field. A picked-but-unavailable model
+                  // shows a red "!" in the same leading spot instead (not for an empty,
+                  // deliberately cleared selection) — see SearchableSelect.
+                  // Not while the token's scoped list is still loading: the picked model
+                  // is unknown, not unavailable (the send guard stays on modelAvailable).
+                  unavailable={
+                    (c.model !== '' || c.overrideModel !== '') &&
+                    !c.modelAvailable &&
+                    !c.modelsLoading
+                  }
+                  unavailableTitle={t.chatModelUnavailable}
+                  options={modelPickerOptions}
+                />
+              </Box>
 
-          <Stack direction="row" sx={{ flexWrap: 'wrap', alignItems: 'center', gap: 1, mb: 1.5 }}>
-            <Button variant="outlined" size="small" onClick={() => setShowSettings(toggleOpen)}>
-              {t.chatSettings}
-            </Button>
-            {isTextThread && (c.mcpServers.length > 0 || c.mcpServerIds.length > 0) && (
-              <McpServerPicker
-                t={t}
-                servers={c.mcpServers}
-                loaded={c.mcpServersLoaded}
-                selected={c.mcpServerIds}
-                onChange={c.setMcpServerIds}
-                toolsCapable={c.toolsCapable}
-                disabled={c.streaming}
-                onSaveDefault={c.saveMcpServersAsDefault}
-                alwaysAllow={c.toolsAlwaysAllow}
-                onAlwaysAllow={c.setToolsAlwaysAllow}
-              />
-            )}
-            {c.streaming && (
-              <Button variant="outlined" size="small" onClick={c.stop}>
-                {t.chatStop}
-              </Button>
-            )}
-          </Stack>
-
-          {settingsOpen && (
-            <Box
-              sx={{
-                display: 'grid',
-                gap: 1.75,
-                mb: 2,
-                p: 2,
-                border: '1px solid var(--line)',
-                bgcolor: 'var(--page)',
-              }}
-            >
-              {/* Text-chat controls: a system prompt, sampling temperature and a
-                token cap are all meaningless to the images, speech and transcription
-                endpoints, so an image, speech or transcription thread hides them and
-                shows its own knobs below instead. */}
-              {isTextThread && (
-                <>
-                  <TextField
-                    id="chat-system-prompt"
-                    label={t.chatSystemPrompt}
-                    multiline
-                    minRows={3}
-                    fullWidth
-                    value={c.systemPrompt}
-                    onChange={(event) => c.setSystemPrompt(event.target.value)}
+              <Stack
+                direction="row"
+                sx={{ flexWrap: 'wrap', alignItems: 'center', gap: 1, mb: 1.5 }}
+              >
+                <Button variant="outlined" size="small" onClick={() => setShowSettings(toggleOpen)}>
+                  {t.chatSettings}
+                </Button>
+                {isTextThread && (c.mcpServers.length > 0 || c.mcpServerIds.length > 0) && (
+                  <McpServerPicker
+                    t={t}
+                    servers={c.mcpServers}
+                    loaded={c.mcpServersLoaded}
+                    selected={c.mcpServerIds}
+                    onChange={c.setMcpServerIds}
+                    toolsCapable={c.toolsCapable}
                     disabled={c.streaming}
+                    onSaveDefault={c.saveMcpServersAsDefault}
+                    alwaysAllow={c.toolsAlwaysAllow}
+                    onAlwaysAllow={c.setToolsAlwaysAllow}
                   />
-                  <Box
-                    sx={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-                      gap: 2,
-                    }}
-                  >
-                    <Box>
-                      <Typography component="label" id="chat-temperature-label">
-                        {t.chatTemperature}: {c.temperature.toFixed(1)}
-                      </Typography>
-                      <Slider
-                        aria-labelledby="chat-temperature-label"
-                        min={0}
-                        max={2}
-                        step={0.1}
-                        value={c.temperature}
-                        onChange={(_event, value) => c.setTemperature(value as number)}
-                        disabled={c.streaming}
-                      />
-                    </Box>
-                    <TextField
-                      id="chat-max-tokens"
-                      label={t.chatMaxTokens}
-                      type="number"
-                      value={String(c.maxTokens)}
-                      onChange={(event) => c.setMaxTokens(Number(event.target.value))}
-                      disabled={c.streaming}
-                    />
-                    {reasoningOptions && (
-                      <SearchableSelect
-                        id="chat-reasoning"
-                        label={t.chatReasoningLevel}
-                        value={c.reasoningEffort}
-                        onChange={(value) => c.setReasoningEffort(value)}
-                        disabled={c.streaming}
-                        options={reasoningOptions}
-                      />
-                    )}
-                  </Box>
-                </>
-              )}
-              {/* Image-generation knobs. The gateway passes these through to
-                sd-server, which honours size / n / output_format and (for a
-                lossy format) output_compression; an untouched control sends
-                nothing, leaving the upstream default. */}
-              {isImageThread && (
+                )}
+                {c.streaming && (
+                  <Button variant="outlined" size="small" onClick={c.stop}>
+                    {t.chatStop}
+                  </Button>
+                )}
+              </Stack>
+
+              {settingsOpen && (
                 <Box
                   sx={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-                    gap: 2,
+                    gap: 1.75,
+                    mb: 2,
+                    p: 2,
+                    border: '1px solid var(--line)',
+                    bgcolor: 'var(--page)',
                   }}
                 >
-                  <SearchableSelect
-                    id="chat-image-size"
-                    label={t.chatImageSize}
-                    value={c.imageSettings.size}
-                    onChange={(value) => c.setImageSettings((s) => ({ ...s, size: value }))}
-                    disabled={c.streaming}
-                    helperText={sizeDefaultHint}
-                    options={imageChoices(
-                      IMAGE_SIZE_OPTIONS.filter((size) =>
-                        sizePresetFits(size, imageOptions?.size_limits),
-                      ),
-                      c.imageSettings.size,
-                      (size) => (size === '' ? t.chatImageSizeDefault : size),
-                    )}
-                  />
-                  <TextField
-                    id="chat-image-count"
-                    label={t.chatImageCount}
-                    type="number"
-                    value={String(c.imageSettings.n)}
-                    onChange={(event) =>
-                      c.setImageSettings((s) => ({
-                        ...s,
-                        n: clampImageN(Number(event.target.value), imageCountCeiling),
-                      }))
-                    }
-                    disabled={c.streaming}
-                    // A saved count above THIS model's ceiling is kept as typed but
-                    // flagged, since the run would otherwise ask for more than the
-                    // model offers.
-                    error={c.imageSettings.n > imageCountCeiling}
-                    helperText={`1–${imageCountCeiling}`}
-                  />
-                  <SearchableSelect
-                    id="chat-image-output-format"
-                    label={t.chatImageOutputFormat}
-                    value={c.imageSettings.output_format}
-                    onChange={(value) =>
-                      c.setImageSettings((s) => ({ ...s, output_format: value }))
-                    }
-                    disabled={c.streaming}
-                    helperText={defaultHint(
-                      defaultLabel,
-                      imageDefaults?.output_format?.toUpperCase(),
-                    )}
-                    options={imageChoices(
-                      optionsOr(imageOptions?.output_formats, IMAGE_OUTPUT_FORMATS),
-                      c.imageSettings.output_format,
-                      (format) => (format === '' ? t.chatImageFormatDefault : format.toUpperCase()),
-                    )}
-                  />
-                  {IMAGE_LOSSY_FORMATS.includes(c.imageSettings.output_format) && (
-                    <Box>
-                      <Typography component="label" id="chat-image-compression-label">
-                        {t.chatImageCompression}: {c.imageSettings.output_compression}
-                      </Typography>
-                      <Slider
-                        aria-labelledby="chat-image-compression-label"
-                        min={0}
-                        max={100}
-                        step={1}
-                        value={c.imageSettings.output_compression}
-                        onChange={(_event, value) =>
-                          c.setImageSettings((s) => ({
-                            ...s,
-                            output_compression: value as number,
-                          }))
-                        }
+                  {/* Text-chat controls: a system prompt, sampling temperature and a
+                token cap are all meaningless to the images, speech and transcription
+                endpoints, so an image, speech or transcription thread hides them and
+                shows its own knobs below instead. */}
+                  {isTextThread && (
+                    <>
+                      <TextField
+                        id="chat-system-prompt"
+                        label={t.chatSystemPrompt}
+                        multiline
+                        minRows={3}
+                        fullWidth
+                        value={c.systemPrompt}
+                        onChange={(event) => c.setSystemPrompt(event.target.value)}
                         disabled={c.streaming}
                       />
-                    </Box>
+                      <Box
+                        sx={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                          gap: 2,
+                        }}
+                      >
+                        <Box>
+                          <Typography component="label" id="chat-temperature-label">
+                            {t.chatTemperature}: {c.temperature.toFixed(1)}
+                          </Typography>
+                          <Slider
+                            aria-labelledby="chat-temperature-label"
+                            min={0}
+                            max={2}
+                            step={0.1}
+                            value={c.temperature}
+                            onChange={(_event, value) => c.setTemperature(value as number)}
+                            disabled={c.streaming}
+                          />
+                        </Box>
+                        <TextField
+                          id="chat-max-tokens"
+                          label={t.chatMaxTokens}
+                          type="number"
+                          value={String(c.maxTokens)}
+                          onChange={(event) => c.setMaxTokens(Number(event.target.value))}
+                          disabled={c.streaming}
+                        />
+                        {reasoningOptions && (
+                          <SearchableSelect
+                            id="chat-reasoning"
+                            label={t.chatReasoningLevel}
+                            value={c.reasoningEffort}
+                            onChange={(value) => c.setReasoningEffort(value)}
+                            disabled={c.streaming}
+                            options={reasoningOptions}
+                          />
+                        )}
+                      </Box>
+                    </>
                   )}
-                </Box>
-              )}
-              {/* Advanced (sd-server) knobs: the native sampler/steps/cfg/etc.,
-                collapsed by default. The gateway folds the SET ones into the
-                prompt's <sd_cpp_extra_args> block; a blank numeric field leaves
-                sd-server's own per-model default. Sampler/scheduler (and the size,
-                format and count above) narrow to the picked model's reported
-                options, else the static sd-cpp enum superset (a build that lacks
-                one ignores it); the model's reported defaults show as hints. */}
-              {isImageThread && (
-                <>
-                  <Button
-                    variant="text"
-                    size="small"
-                    onClick={() => setShowAdvanced((open) => !open)}
-                    sx={{ justifySelf: 'start' }}
-                  >
-                    {t.chatImageAdvanced}
-                  </Button>
-                  {showAdvanced && (
+                  {/* Image-generation knobs. The gateway passes these through to
+                sd-server, which honours size / n / output_format and (for a
+                lossy format) output_compression; an untouched control sends
+                nothing, leaving the upstream default. */}
+                  {isImageThread && (
                     <Box
                       sx={{
                         display: 'grid',
@@ -664,115 +650,220 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                         gap: 2,
                       }}
                     >
-                      <TextField
-                        id="chat-image-negative-prompt"
-                        label={t.chatImageNegativePrompt}
-                        multiline
-                        minRows={2}
-                        fullWidth
-                        value={c.imageSettings.negative_prompt}
-                        onChange={(event) =>
-                          c.setImageSettings((s) => ({ ...s, negative_prompt: event.target.value }))
-                        }
-                        disabled={c.streaming}
-                        placeholder={defaultHint(defaultLabel, imageDefaults?.negative_prompt)}
-                        sx={{ gridColumn: '1 / -1' }}
-                      />
                       <SearchableSelect
-                        id="chat-image-sampler"
-                        label={t.chatImageSampler}
-                        value={c.imageSettings.sampler}
-                        onChange={(value) => c.setImageSettings((s) => ({ ...s, sampler: value }))}
+                        id="chat-image-size"
+                        label={t.chatImageSize}
+                        value={c.imageSettings.size}
+                        onChange={(value) => c.setImageSettings((s) => ({ ...s, size: value }))}
                         disabled={c.streaming}
-                        helperText={defaultHint(defaultLabel, imageDefaults?.sampler)}
+                        helperText={sizeDefaultHint}
                         options={imageChoices(
-                          optionsOr(imageOptions?.samplers, IMAGE_SAMPLERS),
-                          c.imageSettings.sampler,
-                          (sampler) => (sampler === '' ? defaultLabel : sampler),
+                          IMAGE_SIZE_OPTIONS.filter((size) =>
+                            sizePresetFits(size, imageOptions?.size_limits),
+                          ),
+                          c.imageSettings.size,
+                          (size) => (size === '' ? t.chatImageSizeDefault : size),
                         )}
                       />
+                      <TextField
+                        id="chat-image-count"
+                        label={t.chatImageCount}
+                        type="number"
+                        value={String(c.imageSettings.n)}
+                        onChange={(event) =>
+                          c.setImageSettings((s) => ({
+                            ...s,
+                            n: clampImageN(Number(event.target.value), imageCountCeiling),
+                          }))
+                        }
+                        disabled={c.streaming}
+                        // A saved count above THIS model's ceiling is kept as typed but
+                        // flagged, since the run would otherwise ask for more than the
+                        // model offers.
+                        error={c.imageSettings.n > imageCountCeiling}
+                        helperText={`1–${imageCountCeiling}`}
+                      />
                       <SearchableSelect
-                        id="chat-image-scheduler"
-                        label={t.chatImageScheduler}
-                        value={c.imageSettings.scheduler}
+                        id="chat-image-output-format"
+                        label={t.chatImageOutputFormat}
+                        value={c.imageSettings.output_format}
                         onChange={(value) =>
-                          c.setImageSettings((s) => ({ ...s, scheduler: value }))
+                          c.setImageSettings((s) => ({ ...s, output_format: value }))
                         }
                         disabled={c.streaming}
-                        helperText={defaultHint(defaultLabel, imageDefaults?.scheduler)}
+                        helperText={defaultHint(
+                          defaultLabel,
+                          imageDefaults?.output_format?.toUpperCase(),
+                        )}
                         options={imageChoices(
-                          optionsOr(imageOptions?.schedulers, IMAGE_SCHEDULERS),
-                          c.imageSettings.scheduler,
-                          (scheduler) => (scheduler === '' ? defaultLabel : scheduler),
+                          optionsOr(imageOptions?.output_formats, IMAGE_OUTPUT_FORMATS),
+                          c.imageSettings.output_format,
+                          (format) =>
+                            format === '' ? t.chatImageFormatDefault : format.toUpperCase(),
                         )}
                       />
-                      <TextField
-                        id="chat-image-steps"
-                        label={t.chatImageSteps}
-                        type="number"
-                        value={c.imageSettings.steps}
-                        placeholder={hintOr(imageDefaults?.steps)}
-                        onChange={(event) =>
-                          c.setImageSettings((s) => ({ ...s, steps: event.target.value }))
-                        }
-                        disabled={c.streaming}
-                      />
-                      <TextField
-                        id="chat-image-cfg"
-                        label={t.chatImageCFG}
-                        type="number"
-                        value={c.imageSettings.cfg}
-                        placeholder={hintOr(imageDefaults?.cfg)}
-                        onChange={(event) =>
-                          c.setImageSettings((s) => ({ ...s, cfg: event.target.value }))
-                        }
-                        disabled={c.streaming}
-                      />
-                      <TextField
-                        id="chat-image-seed"
-                        label={t.chatImageSeed}
-                        type="number"
-                        value={c.imageSettings.seed}
-                        placeholder={hintOr(imageDefaults?.seed)}
-                        onChange={(event) =>
-                          c.setImageSettings((s) => ({ ...s, seed: event.target.value }))
-                        }
-                        disabled={c.streaming}
-                      />
-                      <TextField
-                        id="chat-image-clip-skip"
-                        label={t.chatImageClipSkip}
-                        type="number"
-                        value={c.imageSettings.clip_skip}
-                        placeholder={hintOr(imageDefaults?.clip_skip)}
-                        onChange={(event) =>
-                          c.setImageSettings((s) => ({ ...s, clip_skip: event.target.value }))
-                        }
-                        disabled={c.streaming}
-                      />
-                      {/* The edit knob: how far an image edit departs from its
+                      {IMAGE_LOSSY_FORMATS.includes(c.imageSettings.output_format) && (
+                        <Box>
+                          <Typography component="label" id="chat-image-compression-label">
+                            {t.chatImageCompression}: {c.imageSettings.output_compression}
+                          </Typography>
+                          <Slider
+                            aria-labelledby="chat-image-compression-label"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={c.imageSettings.output_compression}
+                            onChange={(_event, value) =>
+                              c.setImageSettings((s) => ({
+                                ...s,
+                                output_compression: value as number,
+                              }))
+                            }
+                            disabled={c.streaming}
+                          />
+                        </Box>
+                      )}
+                    </Box>
+                  )}
+                  {/* Advanced (sd-server) knobs: the native sampler/steps/cfg/etc.,
+                collapsed by default. The gateway folds the SET ones into the
+                prompt's <sd_cpp_extra_args> block; a blank numeric field leaves
+                sd-server's own per-model default. Sampler/scheduler (and the size,
+                format and count above) narrow to the picked model's reported
+                options, else the static sd-cpp enum superset (a build that lacks
+                one ignores it); the model's reported defaults show as hints. */}
+                  {isImageThread && (
+                    <>
+                      <Button
+                        variant="text"
+                        size="small"
+                        onClick={() => setShowAdvanced((open) => !open)}
+                        sx={{ justifySelf: 'start' }}
+                      >
+                        {t.chatImageAdvanced}
+                      </Button>
+                      {showAdvanced && (
+                        <Box
+                          sx={{
+                            display: 'grid',
+                            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                            gap: 2,
+                          }}
+                        >
+                          <TextField
+                            id="chat-image-negative-prompt"
+                            label={t.chatImageNegativePrompt}
+                            multiline
+                            minRows={2}
+                            fullWidth
+                            value={c.imageSettings.negative_prompt}
+                            onChange={(event) =>
+                              c.setImageSettings((s) => ({
+                                ...s,
+                                negative_prompt: event.target.value,
+                              }))
+                            }
+                            disabled={c.streaming}
+                            placeholder={defaultHint(defaultLabel, imageDefaults?.negative_prompt)}
+                            sx={{ gridColumn: '1 / -1' }}
+                          />
+                          <SearchableSelect
+                            id="chat-image-sampler"
+                            label={t.chatImageSampler}
+                            value={c.imageSettings.sampler}
+                            onChange={(value) =>
+                              c.setImageSettings((s) => ({ ...s, sampler: value }))
+                            }
+                            disabled={c.streaming}
+                            helperText={defaultHint(defaultLabel, imageDefaults?.sampler)}
+                            options={imageChoices(
+                              optionsOr(imageOptions?.samplers, IMAGE_SAMPLERS),
+                              c.imageSettings.sampler,
+                              (sampler) => (sampler === '' ? defaultLabel : sampler),
+                            )}
+                          />
+                          <SearchableSelect
+                            id="chat-image-scheduler"
+                            label={t.chatImageScheduler}
+                            value={c.imageSettings.scheduler}
+                            onChange={(value) =>
+                              c.setImageSettings((s) => ({ ...s, scheduler: value }))
+                            }
+                            disabled={c.streaming}
+                            helperText={defaultHint(defaultLabel, imageDefaults?.scheduler)}
+                            options={imageChoices(
+                              optionsOr(imageOptions?.schedulers, IMAGE_SCHEDULERS),
+                              c.imageSettings.scheduler,
+                              (scheduler) => (scheduler === '' ? defaultLabel : scheduler),
+                            )}
+                          />
+                          <TextField
+                            id="chat-image-steps"
+                            label={t.chatImageSteps}
+                            type="number"
+                            value={c.imageSettings.steps}
+                            placeholder={hintOr(imageDefaults?.steps)}
+                            onChange={(event) =>
+                              c.setImageSettings((s) => ({ ...s, steps: event.target.value }))
+                            }
+                            disabled={c.streaming}
+                          />
+                          <TextField
+                            id="chat-image-cfg"
+                            label={t.chatImageCFG}
+                            type="number"
+                            value={c.imageSettings.cfg}
+                            placeholder={hintOr(imageDefaults?.cfg)}
+                            onChange={(event) =>
+                              c.setImageSettings((s) => ({ ...s, cfg: event.target.value }))
+                            }
+                            disabled={c.streaming}
+                          />
+                          <TextField
+                            id="chat-image-seed"
+                            label={t.chatImageSeed}
+                            type="number"
+                            value={c.imageSettings.seed}
+                            placeholder={hintOr(imageDefaults?.seed)}
+                            onChange={(event) =>
+                              c.setImageSettings((s) => ({ ...s, seed: event.target.value }))
+                            }
+                            disabled={c.streaming}
+                          />
+                          <TextField
+                            id="chat-image-clip-skip"
+                            label={t.chatImageClipSkip}
+                            type="number"
+                            value={c.imageSettings.clip_skip}
+                            placeholder={hintOr(imageDefaults?.clip_skip)}
+                            onChange={(event) =>
+                              c.setImageSettings((s) => ({ ...s, clip_skip: event.target.value }))
+                            }
+                            disabled={c.streaming}
+                          />
+                          {/* The edit knob: how far an image edit departs from its
                         source. Blank = sd-server's own default (0.75, stated in
                         the tooltip, which also notes that reference-edit models
                         often want more); sd-server ignores it for a generation. */}
-                      <Tooltip title={t.chatImageStrengthHint} describeChild>
-                        <TextField
-                          id="chat-image-strength"
-                          label={t.chatImageStrength}
-                          type="number"
-                          value={c.imageSettings.strength}
-                          placeholder={defaultLabel}
-                          onChange={(event) =>
-                            c.setImageSettings((s) => ({ ...s, strength: event.target.value }))
-                          }
-                          disabled={c.streaming}
-                          slotProps={{ htmlInput: { min: 0, max: 1, step: 0.05 } }}
-                        />
-                      </Tooltip>
-                    </Box>
+                          <Tooltip title={t.chatImageStrengthHint} describeChild>
+                            <TextField
+                              id="chat-image-strength"
+                              label={t.chatImageStrength}
+                              type="number"
+                              value={c.imageSettings.strength}
+                              placeholder={defaultLabel}
+                              onChange={(event) =>
+                                c.setImageSettings((s) => ({ ...s, strength: event.target.value }))
+                              }
+                              disabled={c.streaming}
+                              slotProps={{ htmlInput: { min: 0, max: 1, step: 0.05 } }}
+                            />
+                          </Tooltip>
+                        </Box>
+                      )}
+                    </>
                   )}
-                </>
-              )}
-              {/* Speech-synthesis knobs (/v1/audio/speech). The voice is a combobox over
+                  {/* Speech-synthesis knobs (/v1/audio/speech). The voice is a combobox over
                 the voices the gateway has cached for the model (c.modelVoices) that
                 stays FREE TEXT -- the cache is only what was seen, so any name may be
                 typed -- and the model's own default is only a placeholder, never
@@ -781,172 +872,177 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                 there is no format control, just the static hint. The "Advanced"
                 section holds a JSON object of extra request fields (OpenAI
                 `instructions`, model-native knobs). */}
-              {isSpeechThread && (
-                <>
-                  <Box
-                    sx={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-                      gap: 2,
-                    }}
-                  >
-                    <SpeechVoiceField
-                      id="chat-speech-voice"
-                      value={c.audioSettings.voice}
-                      voices={c.modelVoices}
-                      onChange={(voice) => c.setAudioSettings((s) => ({ ...s, voice }))}
-                      disabled={c.streaming}
-                      t={t}
-                    />
-                    {/* The language is free text (an ISO-639-1-ish code; the gateway does not say
+                  {isSpeechThread && (
+                    <>
+                      <Box
+                        sx={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                          gap: 2,
+                        }}
+                      >
+                        <SpeechVoiceField
+                          id="chat-speech-voice"
+                          value={c.audioSettings.voice}
+                          voices={c.modelVoices}
+                          onChange={(voice) => c.setAudioSettings((s) => ({ ...s, voice }))}
+                          disabled={c.streaming}
+                          t={t}
+                        />
+                        {/* The language is free text (an ISO-639-1-ish code; the gateway does not say
                       which codes a model accepts), offered only for a model the gateway says
                       takes one (c.speechLanguage). The store pre-fills an empty thread with the
                       portal's language unless the model detects it itself; blank = the model's
                       own default and is never written. */}
-                    {c.speechLanguage && (
-                      <TextField
-                        id="chat-speech-language"
-                        label={t.chatSpeechLanguage}
-                        value={c.audioSettings.language}
-                        placeholder={t.chatSpeechLanguageDefault}
-                        helperText={t.chatSpeechLanguageHint}
-                        onChange={(event) =>
-                          c.setAudioSettings((s) => ({ ...s, language: event.target.value }))
-                        }
-                        disabled={c.streaming}
-                        // Pinned shrunk with the notch open, like the other speech fields, so the
-                        // placeholder (the model-default hint) is visible, not hidden behind the
-                        // resting label.
-                        slotProps={{ inputLabel: { shrink: true }, input: { notched: true } }}
-                      />
-                    )}
-                    <TextField
-                      id="chat-speech-speed"
-                      label={t.chatSpeechSpeed}
-                      type="number"
-                      value={c.audioSettings.speed}
-                      placeholder={SPEECH_SPEED_PLACEHOLDER}
-                      onChange={(event) =>
-                        c.setAudioSettings((s) => ({ ...s, speed: event.target.value }))
-                      }
-                      disabled={c.streaming}
-                      slotProps={{
-                        inputLabel: { shrink: true },
-                        input: { notched: true },
-                        htmlInput: { min: 0, step: 0.1 },
-                      }}
-                    />
-                    {/* The voice description (voice design): free multi-line text the run sends
+                        {c.speechLanguage && (
+                          <TextField
+                            id="chat-speech-language"
+                            label={t.chatSpeechLanguage}
+                            value={c.audioSettings.language}
+                            placeholder={t.chatSpeechLanguageDefault}
+                            helperText={t.chatSpeechLanguageHint}
+                            onChange={(event) =>
+                              c.setAudioSettings((s) => ({ ...s, language: event.target.value }))
+                            }
+                            disabled={c.streaming}
+                            // Pinned shrunk with the notch open, like the other speech fields, so the
+                            // placeholder (the model-default hint) is visible, not hidden behind the
+                            // resting label.
+                            slotProps={{ inputLabel: { shrink: true }, input: { notched: true } }}
+                          />
+                        )}
+                        <TextField
+                          id="chat-speech-speed"
+                          label={t.chatSpeechSpeed}
+                          type="number"
+                          value={c.audioSettings.speed}
+                          placeholder={SPEECH_SPEED_PLACEHOLDER}
+                          onChange={(event) =>
+                            c.setAudioSettings((s) => ({ ...s, speed: event.target.value }))
+                          }
+                          disabled={c.streaming}
+                          slotProps={{
+                            inputLabel: { shrink: true },
+                            input: { notched: true },
+                            htmlInput: { min: 0, step: 0.1 },
+                          }}
+                        />
+                        {/* The voice description (voice design): free multi-line text the run sends
                       as the OpenAI-style `instructions`, offered only for a model the operator
                       marked speech_voice_design (c.speechVoiceDesign). Blank sends nothing; a
                       description kept on the thread from an earlier model stays stored, and the
                       backend forwards it upstream only to a voice-design model. Capped at
                       SPEECH_VOICE_DESCRIPTION_MAX_LENGTH characters as a plain sanity bound. */}
-                    {c.speechVoiceDesign && (
-                      <TextField
-                        id="chat-speech-voice-description"
-                        label={t.chatSpeechVoiceDescription}
-                        multiline
-                        minRows={2}
-                        fullWidth
-                        value={c.audioSettings.instructions}
-                        placeholder={t.chatSpeechVoiceDescriptionPlaceholder}
-                        helperText={t.chatSpeechVoiceDescriptionHint}
-                        onChange={(event) =>
-                          c.setAudioSettings((s) => ({ ...s, instructions: event.target.value }))
-                        }
-                        disabled={c.streaming}
-                        sx={{ gridColumn: '1 / -1' }}
-                        slotProps={{
-                          inputLabel: { shrink: true },
-                          input: { notched: true },
-                          htmlInput: { maxLength: SPEECH_VOICE_DESCRIPTION_MAX_LENGTH },
-                        }}
-                      />
-                    )}
-                  </Box>
-                  {/* The streaming toggle exists only for a model the gateway says it can
+                        {c.speechVoiceDesign && (
+                          <TextField
+                            id="chat-speech-voice-description"
+                            label={t.chatSpeechVoiceDescription}
+                            multiline
+                            minRows={2}
+                            fullWidth
+                            value={c.audioSettings.instructions}
+                            placeholder={t.chatSpeechVoiceDescriptionPlaceholder}
+                            helperText={t.chatSpeechVoiceDescriptionHint}
+                            onChange={(event) =>
+                              c.setAudioSettings((s) => ({
+                                ...s,
+                                instructions: event.target.value,
+                              }))
+                            }
+                            disabled={c.streaming}
+                            sx={{ gridColumn: '1 / -1' }}
+                            slotProps={{
+                              inputLabel: { shrink: true },
+                              input: { notched: true },
+                              htmlInput: { maxLength: SPEECH_VOICE_DESCRIPTION_MAX_LENGTH },
+                            }}
+                          />
+                        )}
+                      </Box>
+                      {/* The streaming toggle exists only for a model the gateway says it can
                     stream (c.speechStreaming: it streams and its output rate is known).
                     On by default; only its opt-out is persisted. The run decides again
                     server-side, so this is a choice, never an authority. */}
-                  {c.speechStreaming && (
-                    <FormControlLabel
-                      sx={{ justifySelf: 'start', mr: 0 }}
-                      control={
-                        <Checkbox
-                          size="small"
-                          checked={c.audioSettings.stream}
-                          onChange={(event) =>
-                            c.setAudioSettings((s) => ({ ...s, stream: event.target.checked }))
+                      {c.speechStreaming && (
+                        <FormControlLabel
+                          sx={{ justifySelf: 'start', mr: 0 }}
+                          control={
+                            <Checkbox
+                              size="small"
+                              checked={c.audioSettings.stream}
+                              onChange={(event) =>
+                                c.setAudioSettings((s) => ({ ...s, stream: event.target.checked }))
+                              }
+                              disabled={c.streaming}
+                              slotProps={{
+                                input: { 'aria-describedby': 'chat-speech-stream-hint' },
+                              }}
+                            />
                           }
-                          disabled={c.streaming}
-                          slotProps={{ input: { 'aria-describedby': 'chat-speech-stream-hint' } }}
+                          label={t.chatSpeechStream}
                         />
-                      }
-                      label={t.chatSpeechStream}
-                    />
-                  )}
-                  {c.speechStreaming && (
-                    <Typography
-                      id="chat-speech-stream-hint"
-                      variant="caption"
-                      color="text.secondary"
-                    >
-                      {t.chatSpeechStreamHint}
-                    </Typography>
-                  )}
-                  {/* The retention of the answers' audio (#281): keep all, keep the last N, or
+                      )}
+                      {c.speechStreaming && (
+                        <Typography
+                          id="chat-speech-stream-hint"
+                          variant="caption"
+                          color="text.secondary"
+                        >
+                          {t.chatSpeechStreamHint}
+                        </Typography>
+                      )}
+                      {/* The retention of the answers' audio (#281): keep all, keep the last N, or
                     (streaming only) do not store. Keyed by the chat, since its keep-last-N
                     choice is local to one thread's text. */}
-                  <AudioRetentionControl
-                    key={c.activeChatId ?? ''}
-                    keepAudio={c.audioSettings.keepAudio}
-                    keepLast={c.audioSettings.keepLast}
-                    speechStreaming={c.speechStreaming}
-                    disabled={c.streaming}
-                    onChange={(patch) => c.setAudioSettings((s) => ({ ...s, ...patch }))}
-                    pending={c.pendingAudioRetention}
-                    onApply={c.confirmAudioRetention}
-                    onDiscard={c.cancelAudioRetention}
-                    t={t}
-                  />
-                  <Typography variant="caption" color="text.secondary">
-                    {t.chatSpeechFormatHint}
-                  </Typography>
-                  <Button
-                    variant="text"
-                    size="small"
-                    aria-expanded={speechAdvancedOpen}
-                    onClick={() => setShowSpeechAdvanced(toggleOpen)}
-                    sx={{ justifySelf: 'start' }}
-                  >
-                    {t.chatSpeechAdvanced}
-                  </Button>
-                  {speechAdvancedOpen && (
-                    <TextField
-                      id="chat-speech-passthrough"
-                      label={t.chatSpeechPassthrough}
-                      multiline
-                      minRows={4}
-                      fullWidth
-                      value={c.audioSettings.passthrough}
-                      onChange={(event) =>
-                        c.setAudioSettings((s) => ({ ...s, passthrough: event.target.value }))
-                      }
-                      disabled={c.streaming}
-                      error={passthroughInvalid}
-                      helperText={
-                        passthroughInvalid
-                          ? audioPassthroughMessage(passthroughParse, t)
-                          : t.chatSpeechPassthroughHint
-                      }
-                      slotProps={{ htmlInput: { spellCheck: false } }}
-                      sx={{ '& textarea': { fontFamily: 'var(--font-mono, monospace)' } }}
-                    />
+                      <AudioRetentionControl
+                        key={c.activeChatId ?? ''}
+                        keepAudio={c.audioSettings.keepAudio}
+                        keepLast={c.audioSettings.keepLast}
+                        speechStreaming={c.speechStreaming}
+                        disabled={c.streaming}
+                        onChange={(patch) => c.setAudioSettings((s) => ({ ...s, ...patch }))}
+                        pending={c.pendingAudioRetention}
+                        onApply={c.confirmAudioRetention}
+                        onDiscard={c.cancelAudioRetention}
+                        t={t}
+                      />
+                      <Typography variant="caption" color="text.secondary">
+                        {t.chatSpeechFormatHint}
+                      </Typography>
+                      <Button
+                        variant="text"
+                        size="small"
+                        aria-expanded={speechAdvancedOpen}
+                        onClick={() => setShowSpeechAdvanced(toggleOpen)}
+                        sx={{ justifySelf: 'start' }}
+                      >
+                        {t.chatSpeechAdvanced}
+                      </Button>
+                      {speechAdvancedOpen && (
+                        <TextField
+                          id="chat-speech-passthrough"
+                          label={t.chatSpeechPassthrough}
+                          multiline
+                          minRows={4}
+                          fullWidth
+                          value={c.audioSettings.passthrough}
+                          onChange={(event) =>
+                            c.setAudioSettings((s) => ({ ...s, passthrough: event.target.value }))
+                          }
+                          disabled={c.streaming}
+                          error={passthroughInvalid}
+                          helperText={
+                            passthroughInvalid
+                              ? audioPassthroughMessage(passthroughParse, t)
+                              : t.chatSpeechPassthroughHint
+                          }
+                          slotProps={{ htmlInput: { spellCheck: false } }}
+                          sx={{ '& textarea': { fontFamily: 'var(--font-mono, monospace)' } }}
+                        />
+                      )}
+                    </>
                   )}
-                </>
-              )}
-              {/* Speech-to-text knobs (/v1/audio/transcriptions). The language is FREE TEXT
+                  {/* Speech-to-text knobs (/v1/audio/transcriptions). The language is FREE TEXT
                 (an ISO-639-1 code; blank = the model detects it), the prompt is free text, and
                 a blank temperature leaves the model's own (a typed 0 is a value, not blank;
                 not clamped, the model's own range applies). The reply is always text, so there
@@ -955,555 +1051,582 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                 default, and a live recording is never diarized (the hint says so). The
                 "Advanced" section holds a JSON object of extra request fields, sent as form
                 fields. */}
-              {isTranscriptionThread && (
-                <>
-                  <Box
-                    sx={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-                      gap: 2,
-                    }}
-                  >
-                    <TextField
-                      id="chat-transcription-language"
-                      label={t.chatTranscriptionLanguage}
-                      value={c.transcriptionSettings.language}
-                      placeholder={t.chatTranscriptionDefault}
-                      helperText={t.chatTranscriptionLanguageHint}
-                      onChange={(event) =>
-                        c.setTranscriptionSettings((s) => ({ ...s, language: event.target.value }))
-                      }
-                      disabled={c.streaming}
-                      // Pinned shrunk with the notch open, like the speech fields, so the
-                      // placeholder (the model-default hint) is visible, not hidden behind the
-                      // resting label.
-                      slotProps={{ inputLabel: { shrink: true }, input: { notched: true } }}
-                    />
-                    <TextField
-                      id="chat-transcription-temperature"
-                      label={t.chatTranscriptionTemperature}
-                      type="number"
-                      value={c.transcriptionSettings.temperature}
-                      placeholder={t.chatTranscriptionDefault}
-                      onChange={(event) =>
-                        c.setTranscriptionSettings((s) => ({
-                          ...s,
-                          temperature: event.target.value,
-                        }))
-                      }
-                      disabled={c.streaming}
-                      slotProps={{
-                        inputLabel: { shrink: true },
-                        input: { notched: true },
-                        htmlInput: { min: 0, step: 0.1 },
-                      }}
-                    />
-                    <TextField
-                      id="chat-transcription-prompt"
-                      label={t.chatTranscriptionPrompt}
-                      multiline
-                      minRows={2}
-                      value={c.transcriptionSettings.prompt}
-                      placeholder={t.chatTranscriptionDefault}
-                      helperText={t.chatTranscriptionPromptHint}
-                      onChange={(event) =>
-                        c.setTranscriptionSettings((s) => ({ ...s, prompt: event.target.value }))
-                      }
-                      disabled={c.streaming}
-                      slotProps={{ inputLabel: { shrink: true }, input: { notched: true } }}
-                      sx={{ gridColumn: '1 / -1' }}
-                    />
-                  </Box>
-                  <FormControlLabel
-                    sx={{ justifySelf: 'start', mr: 0 }}
-                    control={
-                      <Checkbox
-                        size="small"
-                        checked={c.transcriptionSettings.diarize}
-                        onChange={(event) =>
-                          c.setTranscriptionSettings((s) => ({
-                            ...s,
-                            diarize: event.target.checked,
-                          }))
-                        }
-                        disabled={c.streaming}
-                        slotProps={{
-                          input: { 'aria-describedby': 'chat-transcription-diarize-hint' },
+                  {isTranscriptionThread && (
+                    <>
+                      <Box
+                        sx={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                          gap: 2,
                         }}
+                      >
+                        <TextField
+                          id="chat-transcription-language"
+                          label={t.chatTranscriptionLanguage}
+                          value={c.transcriptionSettings.language}
+                          placeholder={t.chatTranscriptionDefault}
+                          helperText={t.chatTranscriptionLanguageHint}
+                          onChange={(event) =>
+                            c.setTranscriptionSettings((s) => ({
+                              ...s,
+                              language: event.target.value,
+                            }))
+                          }
+                          disabled={c.streaming}
+                          // Pinned shrunk with the notch open, like the speech fields, so the
+                          // placeholder (the model-default hint) is visible, not hidden behind the
+                          // resting label.
+                          slotProps={{ inputLabel: { shrink: true }, input: { notched: true } }}
+                        />
+                        <TextField
+                          id="chat-transcription-temperature"
+                          label={t.chatTranscriptionTemperature}
+                          type="number"
+                          value={c.transcriptionSettings.temperature}
+                          placeholder={t.chatTranscriptionDefault}
+                          onChange={(event) =>
+                            c.setTranscriptionSettings((s) => ({
+                              ...s,
+                              temperature: event.target.value,
+                            }))
+                          }
+                          disabled={c.streaming}
+                          slotProps={{
+                            inputLabel: { shrink: true },
+                            input: { notched: true },
+                            htmlInput: { min: 0, step: 0.1 },
+                          }}
+                        />
+                        <TextField
+                          id="chat-transcription-prompt"
+                          label={t.chatTranscriptionPrompt}
+                          multiline
+                          minRows={2}
+                          value={c.transcriptionSettings.prompt}
+                          placeholder={t.chatTranscriptionDefault}
+                          helperText={t.chatTranscriptionPromptHint}
+                          onChange={(event) =>
+                            c.setTranscriptionSettings((s) => ({
+                              ...s,
+                              prompt: event.target.value,
+                            }))
+                          }
+                          disabled={c.streaming}
+                          slotProps={{ inputLabel: { shrink: true }, input: { notched: true } }}
+                          sx={{ gridColumn: '1 / -1' }}
+                        />
+                      </Box>
+                      <FormControlLabel
+                        sx={{ justifySelf: 'start', mr: 0 }}
+                        control={
+                          <Checkbox
+                            size="small"
+                            checked={c.transcriptionSettings.diarize}
+                            onChange={(event) =>
+                              c.setTranscriptionSettings((s) => ({
+                                ...s,
+                                diarize: event.target.checked,
+                              }))
+                            }
+                            disabled={c.streaming}
+                            slotProps={{
+                              input: { 'aria-describedby': 'chat-transcription-diarize-hint' },
+                            }}
+                          />
+                        }
+                        label={t.chatTranscriptionDiarize}
                       />
-                    }
-                    label={t.chatTranscriptionDiarize}
-                  />
-                  <Typography
-                    id="chat-transcription-diarize-hint"
-                    variant="caption"
-                    color="text.secondary"
-                  >
-                    {t.chatTranscriptionDiarizeHint}
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    {t.chatTranscriptionFormatHint}
-                  </Typography>
-                  <Button
-                    variant="text"
-                    size="small"
-                    aria-expanded={transcriptionAdvancedOpen}
-                    onClick={() => setShowTranscriptionAdvanced(toggleOpen)}
-                    sx={{ justifySelf: 'start' }}
-                  >
-                    {t.chatTranscriptionAdvanced}
-                  </Button>
-                  {transcriptionAdvancedOpen && (
-                    <TextField
-                      id="chat-transcription-passthrough"
-                      label={t.chatTranscriptionPassthrough}
-                      multiline
-                      minRows={4}
-                      fullWidth
-                      value={c.transcriptionSettings.passthrough}
-                      onChange={(event) =>
-                        c.setTranscriptionSettings((s) => ({
-                          ...s,
-                          passthrough: event.target.value,
-                        }))
-                      }
-                      disabled={c.streaming}
-                      error={transcriptionPassthroughInvalid}
-                      helperText={
-                        transcriptionPassthroughInvalid
-                          ? transcriptionPassthroughMessage(transcriptionPassthroughParse, t)
-                          : t.chatTranscriptionPassthroughHint
-                      }
-                      slotProps={{ htmlInput: { spellCheck: false } }}
-                      sx={{ '& textarea': { fontFamily: 'var(--font-mono, monospace)' } }}
-                    />
+                      <Typography
+                        id="chat-transcription-diarize-hint"
+                        variant="caption"
+                        color="text.secondary"
+                      >
+                        {t.chatTranscriptionDiarizeHint}
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary">
+                        {t.chatTranscriptionFormatHint}
+                      </Typography>
+                      <Button
+                        variant="text"
+                        size="small"
+                        aria-expanded={transcriptionAdvancedOpen}
+                        onClick={() => setShowTranscriptionAdvanced(toggleOpen)}
+                        sx={{ justifySelf: 'start' }}
+                      >
+                        {t.chatTranscriptionAdvanced}
+                      </Button>
+                      {transcriptionAdvancedOpen && (
+                        <TextField
+                          id="chat-transcription-passthrough"
+                          label={t.chatTranscriptionPassthrough}
+                          multiline
+                          minRows={4}
+                          fullWidth
+                          value={c.transcriptionSettings.passthrough}
+                          onChange={(event) =>
+                            c.setTranscriptionSettings((s) => ({
+                              ...s,
+                              passthrough: event.target.value,
+                            }))
+                          }
+                          disabled={c.streaming}
+                          error={transcriptionPassthroughInvalid}
+                          helperText={
+                            transcriptionPassthroughInvalid
+                              ? transcriptionPassthroughMessage(transcriptionPassthroughParse, t)
+                              : t.chatTranscriptionPassthroughHint
+                          }
+                          slotProps={{ htmlInput: { spellCheck: false } }}
+                          sx={{ '& textarea': { fontFamily: 'var(--font-mono, monospace)' } }}
+                        />
+                      )}
+                    </>
                   )}
-                </>
-              )}
-              {/* The server-override picker is hidden entirely when the caller
+                  {/* The server-override picker is hidden entirely when the caller
                 manages zero servers AND the run-as token does not lock it —
                 otherwise there would be nothing to override onto. A locked
                 token still shows the control (read-only) even with zero
                 manageable servers, so the operator can see what is in effect. */}
-              {(c.manageableServers.length > 0 || c.serverOverrideLocksChat) && (
-                <Box sx={{ display: 'grid', gap: 1 }}>
-                  <SearchableSelect
-                    id="chat-server-override"
-                    label={t.serverOverrideLabel}
-                    value={c.effectiveServerOverride}
-                    onChange={(value) => c.setServerOverride(value)}
-                    disabled={c.streaming || c.serverOverrideLocksChat}
-                    helperText={
-                      c.serverOverrideLocksChat ? t.serverOverrideLockedHint : t.serverOverrideNote
-                    }
-                    options={[
-                      { value: '', label: t.serverOverrideNone },
-                      ...c.manageableServers.map((server) => ({
-                        value: server.id,
-                        label:
-                          server.status === 'maintenance'
-                            ? `${server.name} (${t.statusMaintenance})`
-                            : server.name,
-                      })),
-                      // A locked override whose server is not among the caller's
-                      // manageable servers (known limit — the run-as token may
-                      // belong to a different owner) still needs an option so the
-                      // picker shows its id instead of rendering blank.
-                      ...(c.serverOverrideLocksChat &&
-                      !c.manageableServers.some((server) => server.id === c.effectiveServerOverride)
-                        ? [{ value: c.effectiveServerOverride, label: c.effectiveServerOverride }]
-                        : []),
-                    ]}
-                  />
-                  {c.effectiveServerOverride !== '' && (
-                    <>
-                      <FormControlLabel
-                        control={
-                          <Checkbox
-                            checked={c.effectiveServerOverrideForce}
-                            onChange={(event) =>
-                              c.setServerOverrideForceUnreachable(event.target.checked)
-                            }
-                            disabled={c.streaming || c.serverOverrideLocksChat}
-                          />
+                  {(c.manageableServers.length > 0 || c.serverOverrideLocksChat) && (
+                    <Box sx={{ display: 'grid', gap: 1 }}>
+                      <SearchableSelect
+                        id="chat-server-override"
+                        label={t.serverOverrideLabel}
+                        value={c.effectiveServerOverride}
+                        onChange={(value) => c.setServerOverride(value)}
+                        disabled={c.streaming || c.serverOverrideLocksChat}
+                        helperText={
+                          c.serverOverrideLocksChat
+                            ? t.serverOverrideLockedHint
+                            : t.serverOverrideNote
                         }
-                        label={t.serverOverrideForceLabel}
+                        options={[
+                          { value: '', label: t.serverOverrideNone },
+                          ...c.manageableServers.map((server) => ({
+                            value: server.id,
+                            label:
+                              server.status === 'maintenance'
+                                ? `${server.name} (${t.statusMaintenance})`
+                                : server.name,
+                          })),
+                          // A locked override whose server is not among the caller's
+                          // manageable servers (known limit — the run-as token may
+                          // belong to a different owner) still needs an option so the
+                          // picker shows its id instead of rendering blank.
+                          ...(c.serverOverrideLocksChat &&
+                          !c.manageableServers.some(
+                            (server) => server.id === c.effectiveServerOverride,
+                          )
+                            ? [
+                                {
+                                  value: c.effectiveServerOverride,
+                                  label: c.effectiveServerOverride,
+                                },
+                              ]
+                            : []),
+                        ]}
                       />
-                      <Typography variant="caption" color="text.secondary">
-                        {t.serverOverrideForceHelp}
-                      </Typography>
-                    </>
+                      {c.effectiveServerOverride !== '' && (
+                        <>
+                          <FormControlLabel
+                            control={
+                              <Checkbox
+                                checked={c.effectiveServerOverrideForce}
+                                onChange={(event) =>
+                                  c.setServerOverrideForceUnreachable(event.target.checked)
+                                }
+                                disabled={c.streaming || c.serverOverrideLocksChat}
+                              />
+                            }
+                            label={t.serverOverrideForceLabel}
+                          />
+                          <Typography variant="caption" color="text.secondary">
+                            {t.serverOverrideForceHelp}
+                          </Typography>
+                        </>
+                      )}
+                    </Box>
                   )}
                 </Box>
               )}
-            </Box>
-          )}
 
-          <Box
-            sx={{
-              minHeight: 260,
-              my: 3,
-              border: '1px solid var(--line)',
-              bgcolor: 'var(--page)',
-              p: 2.25,
-            }}
-            role="log"
-            aria-label={t.chatStreamLabel}
-            aria-live="polite"
-            aria-relevant="additions text"
-          >
-            {c.messages.length === 0 && (
-              <Typography sx={{ color: 'var(--muted)', fontWeight: 700 }}>
-                {t.emptyChatMessage}
-              </Typography>
-            )}
-            {c.messages.map((message, index) => {
-              // A tool message is the stored result of a call; it is shown inside the
-              // assistant turn that made the call (tool-call blocks), not as a bubble.
-              if (message.role === 'tool') return null;
-              const handlers = c.handlersFor(message.id);
-              // The last row shown: tool messages are hidden, so a tool round's own result may
-              // trail the assistant turn that made the call, and that turn is the live row.
-              const isLast = index === lastShown;
-              const previous = index > 0 ? c.messages[index - 1] : undefined;
-              const promptText =
-                message.role === 'assistant' && previous?.role === 'user'
-                  ? textOf(previous.content)
-                  : undefined;
-              const rowStreaming = c.streaming && isLast && message.role === 'assistant';
-              const toolResults =
-                message.role === 'assistant' && message.toolCalls?.length
-                  ? stableResults(message.id, resultsOf(c.messages, index))
-                  : undefined;
-              // The approval controls belong to the chat's open question: not once a later user
-              // turn has denied it, nor while a run is going.
-              const approvalOpen =
-                message.pendingApproval !== undefined &&
-                !c.streaming &&
-                !c.messages.slice(index + 1).some((m) => m.role === 'user');
-              // The audio controls outlive `streaming`: a completed streamed speech answer commits
-              // (streaming goes false) while its Web-Audio tail is still playing out, and the Mute/
-              // Stop controls must persist until it drains (#281, runAudioLive stays true through
-              // the tail). So gate them on "the last assistant row AND still playing out (streaming
-              // OR the audio is still live)", not on `rowStreaming` alone.
-              const rowPlayingOut =
-                isLast && message.role === 'assistant' && (c.streaming || c.runAudioLive);
-              // Abort depends on where the run is: the composer's own Stop (the cancel) while it
-              // still generates, the tail-stop once it has committed and only its tail plays out,
-              // and absent otherwise. A plain if/else-if rather than a nested ternary (Sonar
-              // S3358).
-              let onRowAbortAudio: (() => void) | undefined;
-              if (rowStreaming) onRowAbortAudio = c.stop;
-              else if (rowPlayingOut) onRowAbortAudio = onAbortAudio;
-              return (
-                <ChatMessage
-                  key={message.id}
+              <Box
+                sx={{
+                  minHeight: 260,
+                  my: 3,
+                  border: '1px solid var(--line)',
+                  bgcolor: 'var(--page)',
+                  p: 2.25,
+                }}
+                role="log"
+                aria-label={t.chatStreamLabel}
+                aria-live="polite"
+                aria-relevant="additions text"
+              >
+                {c.messages.length === 0 && (
+                  <Typography sx={{ color: 'var(--muted)', fontWeight: 700 }}>
+                    {t.emptyChatMessage}
+                  </Typography>
+                )}
+                {c.messages.map((message, index) => {
+                  // A tool message is the stored result of a call; it is shown inside the
+                  // assistant turn that made the call (tool-call blocks), not as a bubble.
+                  if (message.role === 'tool') return null;
+                  const handlers = c.handlersFor(message.id);
+                  // The last row shown: tool messages are hidden, so a tool round's own result may
+                  // trail the assistant turn that made the call, and that turn is the live row.
+                  const isLast = index === lastShown;
+                  const previous = index > 0 ? c.messages[index - 1] : undefined;
+                  const promptText =
+                    message.role === 'assistant' && previous?.role === 'user'
+                      ? textOf(previous.content)
+                      : undefined;
+                  const rowStreaming = c.streaming && isLast && message.role === 'assistant';
+                  const toolResults =
+                    message.role === 'assistant' && message.toolCalls?.length
+                      ? stableResults(message.id, resultsOf(c.messages, index))
+                      : undefined;
+                  // The approval controls belong to the chat's open question: not once a later user
+                  // turn has denied it, nor while a run is going.
+                  const approvalOpen =
+                    message.pendingApproval !== undefined &&
+                    !c.streaming &&
+                    !c.messages.slice(index + 1).some((m) => m.role === 'user');
+                  // The audio controls outlive `streaming`: a completed streamed speech answer commits
+                  // (streaming goes false) while its Web-Audio tail is still playing out, and the Mute/
+                  // Stop controls must persist until it drains (#281, runAudioLive stays true through
+                  // the tail). So gate them on "the last assistant row AND still playing out (streaming
+                  // OR the audio is still live)", not on `rowStreaming` alone.
+                  const rowPlayingOut =
+                    isLast && message.role === 'assistant' && (c.streaming || c.runAudioLive);
+                  // Abort depends on where the run is: the composer's own Stop (the cancel) while it
+                  // still generates, the tail-stop once it has committed and only its tail plays out,
+                  // and absent otherwise. A plain if/else-if rather than a nested ternary (Sonar
+                  // S3358).
+                  let onRowAbortAudio: (() => void) | undefined;
+                  if (rowStreaming) onRowAbortAudio = c.stop;
+                  else if (rowPlayingOut) onRowAbortAudio = onAbortAudio;
+                  return (
+                    <ChatMessage
+                      key={message.id}
+                      t={t}
+                      role={message.role}
+                      content={message.content}
+                      turnId={message.id}
+                      promptText={promptText}
+                      reasoning={message.reasoning}
+                      reasoningMs={message.reasoningMs}
+                      spokenSections={message.spoken_sections}
+                      spokenSummary={message.spoken_summary}
+                      spokenSummaryStart={message.spoken_summary_start}
+                      ttftMs={message.ttftMs}
+                      tps={message.tps}
+                      tokensPerSecond={message.tokensPerSecond}
+                      streaming={rowStreaming}
+                      // kind/elapsedMs are only ever consulted while `streaming`
+                      // is also true (ChatMessage's pending-render guard), so
+                      // gate them the SAME way: every other row keeps a stable
+                      // `undefined` across renders. runElapsedMs in particular
+                      // is recomputed on every provider render and is a
+                      // different float essentially every time -- passed
+                      // unconditionally, it would change on EVERY row's props on
+                      // every token delta and defeat ChatMessage's memo for the
+                      // whole transcript during any live run, not just the row
+                      // actually in flight.
+                      //
+                      // c.runKind, NEVER c.chatKind: this prop describes the RUN
+                      // in flight, and chatKind is the thread-level guess that
+                      // drives the composer. Substituting it renders the image
+                      // wait state over an entire text run in a tab whose pin is
+                      // stale -- pinned by Chat.test.tsx's "renders no image wait
+                      // state while the run itself reports a text kind".
+                      kind={rowStreaming ? c.runKind : undefined}
+                      elapsedMs={rowStreaming ? c.runElapsedMs : undefined}
+                      // Gated into the one row that owns the audio, while it is still playing out
+                      // (through the committed tail, not just while streaming): the pending bubble
+                      // reads it before the commit, the saved player's tail controls after it. Every
+                      // other row keeps a stable `undefined`, so this never defeats their memo.
+                      audioLive={rowPlayingOut ? c.runAudioLive : undefined}
+                      audioMuted={rowPlayingOut ? c.runAudioMuted : undefined}
+                      // Mute is local playback only (reversible). Abort depends on where the run is:
+                      // while it still runs it is the composer's own Stop -- the cancel, whose canceled
+                      // `done` ends the bubble as a not-stored answer; once the run has committed and
+                      // only its tail is draining it is `abortAudio`, which just silences the tail and
+                      // leaves the stored answer and billing untouched. Both are stable references.
+                      onMuteAudio={rowPlayingOut ? onMuteAudio : undefined}
+                      onAbortAudio={onRowAbortAudio}
+                      onEdit={message.role === 'user' ? handlers.onEdit : undefined}
+                      onRegenerate={
+                        message.role === 'assistant' && !message.toolCalls?.length
+                          ? handlers.onRegenerate
+                          : undefined
+                      }
+                      // The refine of a generated image: only where it can run. attachMode
+                      // 'edit' is the composer's own gate (an image thread, a model whose
+                      // image_edit is served true), so the action is never offered for an
+                      // edit the endpoint would refuse; it moves only with a model switch,
+                      // never per token, so it does not defeat ChatMessage's memo.
+                      onRefine={
+                        message.role === 'assistant' && c.attachMode === 'edit'
+                          ? handlers.onRefine
+                          : undefined
+                      }
+                      // The delete of a spoken answer's audio, per message like onRegenerate; the
+                      // row itself offers it only where audio is still stored.
+                      onDeleteAudio={
+                        message.role === 'assistant' ? handlers.onDeleteAudio : undefined
+                      }
+                      // The re-synthesis of one spoken section of a not-stored voice answer (#324):
+                      // the store's one callback (it takes the section's text, so no per-message
+                      // cache), the same function until the speech model or voice changes, so it does
+                      // not defeat ChatMessage's memo. Undefined where no speech model resolves.
+                      onResynthSection={
+                        message.role === 'assistant' ? c.onResynthSection : undefined
+                      }
+                      toolCalls={message.toolCalls}
+                      toolResults={toolResults}
+                      pendingApproval={approvalOpen ? message.pendingApproval : undefined}
+                      onApprove={approvalOpen ? c.answerApprovals : undefined}
+                      canRun={c.modelAvailable}
+                    />
+                  );
+                })}
+              </Box>
+
+              {showVoiceChat && (
+                <VoiceChatControl
                   t={t}
-                  role={message.role}
-                  content={message.content}
-                  turnId={message.id}
-                  promptText={promptText}
-                  reasoning={message.reasoning}
-                  reasoningMs={message.reasoningMs}
-                  spokenSections={message.spoken_sections}
-                  spokenSummary={message.spoken_summary}
-                  spokenSummaryStart={message.spoken_summary_start}
-                  ttftMs={message.ttftMs}
-                  tps={message.tps}
-                  tokensPerSecond={message.tokensPerSecond}
-                  streaming={rowStreaming}
-                  // kind/elapsedMs are only ever consulted while `streaming`
-                  // is also true (ChatMessage's pending-render guard), so
-                  // gate them the SAME way: every other row keeps a stable
-                  // `undefined` across renders. runElapsedMs in particular
-                  // is recomputed on every provider render and is a
-                  // different float essentially every time -- passed
-                  // unconditionally, it would change on EVERY row's props on
-                  // every token delta and defeat ChatMessage's memo for the
-                  // whole transcript during any live run, not just the row
-                  // actually in flight.
-                  //
-                  // c.runKind, NEVER c.chatKind: this prop describes the RUN
-                  // in flight, and chatKind is the thread-level guess that
-                  // drives the composer. Substituting it renders the image
-                  // wait state over an entire text run in a tab whose pin is
-                  // stale -- pinned by Chat.test.tsx's "renders no image wait
-                  // state while the run itself reports a text kind".
-                  kind={rowStreaming ? c.runKind : undefined}
-                  elapsedMs={rowStreaming ? c.runElapsedMs : undefined}
-                  // Gated into the one row that owns the audio, while it is still playing out
-                  // (through the committed tail, not just while streaming): the pending bubble
-                  // reads it before the commit, the saved player's tail controls after it. Every
-                  // other row keeps a stable `undefined`, so this never defeats their memo.
-                  audioLive={rowPlayingOut ? c.runAudioLive : undefined}
-                  audioMuted={rowPlayingOut ? c.runAudioMuted : undefined}
-                  // Mute is local playback only (reversible). Abort depends on where the run is:
-                  // while it still runs it is the composer's own Stop -- the cancel, whose canceled
-                  // `done` ends the bubble as a not-stored answer; once the run has committed and
-                  // only its tail is draining it is `abortAudio`, which just silences the tail and
-                  // leaves the stored answer and billing untouched. Both are stable references.
-                  onMuteAudio={rowPlayingOut ? onMuteAudio : undefined}
-                  onAbortAudio={onRowAbortAudio}
-                  onEdit={message.role === 'user' ? handlers.onEdit : undefined}
-                  onRegenerate={
-                    message.role === 'assistant' && !message.toolCalls?.length
-                      ? handlers.onRegenerate
-                      : undefined
-                  }
-                  // The refine of a generated image: only where it can run. attachMode
-                  // 'edit' is the composer's own gate (an image thread, a model whose
-                  // image_edit is served true), so the action is never offered for an
-                  // edit the endpoint would refuse; it moves only with a model switch,
-                  // never per token, so it does not defeat ChatMessage's memo.
-                  onRefine={
-                    message.role === 'assistant' && c.attachMode === 'edit'
-                      ? handlers.onRefine
-                      : undefined
-                  }
-                  // The delete of a spoken answer's audio, per message like onRegenerate; the
-                  // row itself offers it only where audio is still stored.
-                  onDeleteAudio={message.role === 'assistant' ? handlers.onDeleteAudio : undefined}
-                  // The re-synthesis of one spoken section of a not-stored voice answer (#324):
-                  // the store's one callback (it takes the section's text, so no per-message
-                  // cache), the same function until the speech model or voice changes, so it does
-                  // not defeat ChatMessage's memo. Undefined where no speech model resolves.
-                  onResynthSection={message.role === 'assistant' ? c.onResynthSection : undefined}
-                  toolCalls={message.toolCalls}
-                  toolResults={toolResults}
-                  pendingApproval={approvalOpen ? message.pendingApproval : undefined}
-                  onApprove={approvalOpen ? c.answerApprovals : undefined}
-                  canRun={c.modelAvailable}
+                  voice={c.voiceChat}
+                  capable={c.voiceChatCapable}
+                  gap={c.voiceChatGap}
+                  busy={c.streaming}
+                  models={c.voiceChatModels}
                 />
-              );
-            })}
-          </Box>
+              )}
 
-          {showVoiceChat && (
-            <VoiceChatControl
-              t={t}
-              voice={c.voiceChat}
-              capable={c.voiceChatCapable}
-              gap={c.voiceChatGap}
-              busy={c.streaming}
-              models={c.voiceChatModels}
-            />
-          )}
-
-          {/* A transcription thread's turn is an audio clip, not text: its composer is a
+              {/* A transcription thread's turn is an audio clip, not text: its composer is a
             component of its own (the attach and record controls, the clip, Send). Every other
             thread keeps the text composer below, unchanged. */}
-          {isTranscriptionThread ? (
-            <TranscriptionComposer t={t} />
-          ) : (
-            <Box
-              component="form"
-              sx={{
-                display: 'grid',
-                gridTemplateColumns: 'minmax(0, 1fr) auto',
-                alignItems: 'end',
-                gap: 1,
-              }}
-              onSubmit={submit}
-            >
-              <TextField
-                id="chat-message"
-                label={promptLabel}
-                helperText={promptHelperText}
-                multiline
-                minRows={4}
-                fullWidth
-                // Keep the floating label + its outline notch in sync. MUI derives the
-                // notch from the OutlinedInput's own filled/focused state, which does
-                // not track a controlled multiline value here — so the label shrinks
-                // but the notch stays closed and the label sits ON the border. Pin the
-                // label shrunk and the notch open so they always match.
-                slotProps={{ inputLabel: { shrink: true }, input: { notched: true } }}
-                inputRef={promptRef}
-                value={c.input}
-                onChange={(event) => c.setInput(event.target.value)}
-                onKeyDown={(event) => {
-                  // Enter sends; Shift+Enter inserts a newline. Ignore Enter while an
-                  // IME composition is active (CJK etc.) so it does not send mid-word.
-                  // Also ignore it while streaming or while the effective model is
-                  // unavailable — mirrors the Send button's disabled condition (the
-                  // store's send() guards too, but the key handler must not even try).
-                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                    event.preventDefault();
-                    if (!c.streaming && c.modelAvailable && !voiceChatOn) c.send();
-                  }
-                }}
-                disabled={c.streaming}
-              />
-              {(c.images.length > 0 || c.mask !== null) && (
-                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mb: 1 }}>
-                  {keyedUrls(c.images).map(({ key, url, index }) => (
-                    // Keyed by the image itself, a repeat of it by a copy suffix
-                    // (keyedUrls), and removed by position: attaching the identical
-                    // file twice must not collapse to one key or remove both copies.
-                    <Box sx={{ position: 'relative', width: 72, height: 72 }} key={key}>
-                      <Box
-                        component="img"
-                        src={url}
-                        alt={t.chatAttachedImage}
-                        sx={{
-                          display: 'block',
-                          width: 72,
-                          height: 72,
-                          objectFit: 'cover',
-                          border: '1px solid var(--line)',
-                          borderRadius: '8px',
-                        }}
-                      />
-                      <IconButton
-                        size="small"
-                        aria-label={t.chatCancel}
-                        onClick={() => c.removeImage(index)}
-                        sx={thumbnailRemoveSx}
-                      >
-                        <CloseIcon fontSize="small" />
-                      </IconButton>
-                    </Box>
-                  ))}
-                  {c.mask !== null && (
-                    <Box sx={{ position: 'relative', width: 72, height: 72 }}>
-                      <Box
-                        component="img"
-                        src={c.mask}
-                        alt={t.chatAttachedMask}
-                        sx={{
-                          display: 'block',
-                          width: 72,
-                          height: 72,
-                          objectFit: 'cover',
-                          border: '1px solid var(--line)',
-                          borderRadius: '8px',
-                          background: MASK_THUMBNAIL_BACKGROUND,
-                        }}
-                      />
-                      <IconButton
-                        size="small"
-                        aria-label={t.chatRemoveMask}
-                        onClick={c.removeMask}
-                        sx={thumbnailRemoveSx}
-                      >
-                        <CloseIcon fontSize="small" />
-                      </IconButton>
+              {isTranscriptionThread ? (
+                <TranscriptionComposer t={t} />
+              ) : (
+                <Box
+                  component="form"
+                  sx={{
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(0, 1fr) auto',
+                    alignItems: 'end',
+                    gap: 1,
+                  }}
+                  onSubmit={submit}
+                >
+                  <TextField
+                    id="chat-message"
+                    label={promptLabel}
+                    helperText={promptHelperText}
+                    multiline
+                    minRows={4}
+                    fullWidth
+                    // Keep the floating label + its outline notch in sync. MUI derives the
+                    // notch from the OutlinedInput's own filled/focused state, which does
+                    // not track a controlled multiline value here — so the label shrinks
+                    // but the notch stays closed and the label sits ON the border. Pin the
+                    // label shrunk and the notch open so they always match.
+                    slotProps={{ inputLabel: { shrink: true }, input: { notched: true } }}
+                    inputRef={promptRef}
+                    value={c.input}
+                    onChange={(event) => c.setInput(event.target.value)}
+                    onKeyDown={(event) => {
+                      // Enter sends; Shift+Enter inserts a newline. Ignore Enter while an
+                      // IME composition is active (CJK etc.) so it does not send mid-word.
+                      // Also ignore it while streaming or while the effective model is
+                      // unavailable — mirrors the Send button's disabled condition (the
+                      // store's send() guards too, but the key handler must not even try).
+                      if (
+                        event.key === 'Enter' &&
+                        !event.shiftKey &&
+                        !event.nativeEvent.isComposing
+                      ) {
+                        event.preventDefault();
+                        if (!c.streaming && c.modelAvailable && !voiceChatOn) c.send();
+                      }
+                    }}
+                    disabled={c.streaming}
+                  />
+                  {(c.images.length > 0 || c.mask !== null) && (
+                    <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mb: 1 }}>
+                      {keyedUrls(c.images).map(({ key, url, index }) => (
+                        // Keyed by the image itself, a repeat of it by a copy suffix
+                        // (keyedUrls), and removed by position: attaching the identical
+                        // file twice must not collapse to one key or remove both copies.
+                        <Box sx={{ position: 'relative', width: 72, height: 72 }} key={key}>
+                          <Box
+                            component="img"
+                            src={url}
+                            alt={t.chatAttachedImage}
+                            sx={{
+                              display: 'block',
+                              width: 72,
+                              height: 72,
+                              objectFit: 'cover',
+                              border: '1px solid var(--line)',
+                              borderRadius: '8px',
+                            }}
+                          />
+                          <IconButton
+                            size="small"
+                            aria-label={t.chatCancel}
+                            onClick={() => c.removeImage(index)}
+                            sx={thumbnailRemoveSx}
+                          >
+                            <CloseIcon fontSize="small" />
+                          </IconButton>
+                        </Box>
+                      ))}
+                      {c.mask !== null && (
+                        <Box sx={{ position: 'relative', width: 72, height: 72 }}>
+                          <Box
+                            component="img"
+                            src={c.mask}
+                            alt={t.chatAttachedMask}
+                            sx={{
+                              display: 'block',
+                              width: 72,
+                              height: 72,
+                              objectFit: 'cover',
+                              border: '1px solid var(--line)',
+                              borderRadius: '8px',
+                              background: MASK_THUMBNAIL_BACKGROUND,
+                            }}
+                          />
+                          <IconButton
+                            size="small"
+                            aria-label={t.chatRemoveMask}
+                            onClick={c.removeMask}
+                            sx={thumbnailRemoveSx}
+                          >
+                            <CloseIcon fontSize="small" />
+                          </IconButton>
+                        </Box>
+                      )}
                     </Box>
                   )}
-                </Box>
-              )}
-              <Stack
-                direction="row"
-                sx={{ flexWrap: 'wrap', alignItems: 'center', gap: 1, mb: 1.5 }}
-              >
-                {/* describeChild -> Tooltip uses aria-describedby (not aria-label), so it
+                  <Stack
+                    direction="row"
+                    sx={{ flexWrap: 'wrap', alignItems: 'center', gap: 1, mb: 1.5 }}
+                  >
+                    {/* describeChild -> Tooltip uses aria-describedby (not aria-label), so it
                 does not add a second element matching getByLabelText. The file input
                 is named by the visually-hidden label text (like the old text button),
                 so getByLabelText(chatAttachImage) still resolves to the input alone.
                 The wrapping <span> lets the Tooltip work while the button is disabled
                 (streaming) without an MUI warning. */}
-                <Tooltip title={attachTooltip} describeChild>
-                  <span>
-                    <IconButton
-                      component="label"
-                      size="small"
-                      disabled={c.streaming || c.attachMode === 'none'}
-                    >
-                      <AddPhotoAlternateIcon fontSize="small" />
-                      <Box
-                        component="span"
-                        sx={{
-                          position: 'absolute',
-                          width: 1,
-                          height: 1,
-                          p: 0,
-                          m: '-1px',
-                          overflow: 'hidden',
-                          clip: 'rect(0 0 0 0)',
-                          whiteSpace: 'nowrap',
-                          border: 0,
-                        }}
-                      >
-                        {t.chatAttachImage}
-                      </Box>
-                      <input
-                        type="file"
-                        // An edit's source is png or jpeg (all the edit route of
-                        // sd-server reads); a text model reads any image.
-                        accept={c.attachMode === 'edit' ? IMAGE_EDIT_SOURCE_ACCEPT : 'image/*'}
-                        // An edit has one source image; a text model reads several.
-                        multiple={c.attachMode !== 'edit'}
-                        hidden
-                        onChange={(event) => {
-                          void c.handleFiles(event.target.files);
-                          event.target.value = '';
-                        }}
-                      />
-                    </IconButton>
-                  </span>
-                </Tooltip>
-                {/* The mask slot of an edit (inpainting): a PNG the size of the source
+                    <Tooltip title={attachTooltip} describeChild>
+                      <span>
+                        <IconButton
+                          component="label"
+                          size="small"
+                          disabled={c.streaming || c.attachMode === 'none'}
+                        >
+                          <AddPhotoAlternateIcon fontSize="small" />
+                          <Box
+                            component="span"
+                            sx={{
+                              position: 'absolute',
+                              width: 1,
+                              height: 1,
+                              p: 0,
+                              m: '-1px',
+                              overflow: 'hidden',
+                              clip: 'rect(0 0 0 0)',
+                              whiteSpace: 'nowrap',
+                              border: 0,
+                            }}
+                          >
+                            {t.chatAttachImage}
+                          </Box>
+                          <input
+                            type="file"
+                            // An edit's source is png or jpeg (all the edit route of
+                            // sd-server reads); a text model reads any image.
+                            accept={c.attachMode === 'edit' ? IMAGE_EDIT_SOURCE_ACCEPT : 'image/*'}
+                            // An edit has one source image; a text model reads several.
+                            multiple={c.attachMode !== 'edit'}
+                            hidden
+                            onChange={(event) => {
+                              void c.handleFiles(event.target.files);
+                              event.target.value = '';
+                            }}
+                          />
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+                    {/* The mask slot of an edit (inpainting): a PNG the size of the source
                 image whose transparent area marks the region to change. Only an edit
                 has one, and it needs the source first -- so it is disabled, and
                 says why, until one is attached. Same structure as the attach
                 button above: the file input is named by the hidden label text. */}
-                {c.attachMode === 'edit' && (
+                    {c.attachMode === 'edit' && (
+                      <Tooltip
+                        title={
+                          c.images.length === 0 ? t.chatMaskNeedsSource : t.chatAttachMaskTooltip
+                        }
+                        describeChild
+                      >
+                        <span>
+                          <IconButton
+                            component="label"
+                            size="small"
+                            disabled={c.streaming || c.images.length === 0}
+                          >
+                            <LayersIcon fontSize="small" />
+                            <Box
+                              component="span"
+                              sx={{
+                                position: 'absolute',
+                                width: 1,
+                                height: 1,
+                                p: 0,
+                                m: '-1px',
+                                overflow: 'hidden',
+                                clip: 'rect(0 0 0 0)',
+                                whiteSpace: 'nowrap',
+                                border: 0,
+                              }}
+                            >
+                              {t.chatAttachMask}
+                            </Box>
+                            <input
+                              type="file"
+                              accept="image/png"
+                              hidden
+                              onChange={(event) => {
+                                void c.handleMaskFile(event.target.files);
+                                event.target.value = '';
+                              }}
+                            />
+                          </IconButton>
+                        </span>
+                      </Tooltip>
+                    )}
+                  </Stack>
                   <Tooltip
-                    title={c.images.length === 0 ? t.chatMaskNeedsSource : t.chatAttachMaskTooltip}
+                    title={!c.streaming && !c.modelAvailable ? t.chatModelUnavailable : ''}
                     describeChild
                   >
                     <span>
-                      <IconButton
-                        component="label"
-                        size="small"
-                        disabled={c.streaming || c.images.length === 0}
+                      <Button
+                        type="submit"
+                        variant="contained"
+                        disabled={c.streaming || !c.modelAvailable || voiceChatOn}
                       >
-                        <LayersIcon fontSize="small" />
-                        <Box
-                          component="span"
-                          sx={{
-                            position: 'absolute',
-                            width: 1,
-                            height: 1,
-                            p: 0,
-                            m: '-1px',
-                            overflow: 'hidden',
-                            clip: 'rect(0 0 0 0)',
-                            whiteSpace: 'nowrap',
-                            border: 0,
-                          }}
-                        >
-                          {t.chatAttachMask}
-                        </Box>
-                        <input
-                          type="file"
-                          accept="image/png"
-                          hidden
-                          onChange={(event) => {
-                            void c.handleMaskFile(event.target.files);
-                            event.target.value = '';
-                          }}
-                        />
-                      </IconButton>
+                        {t.send}
+                      </Button>
                     </span>
                   </Tooltip>
-                )}
-              </Stack>
-              <Tooltip
-                title={!c.streaming && !c.modelAvailable ? t.chatModelUnavailable : ''}
-                describeChild
-              >
-                <span>
-                  <Button
-                    type="submit"
-                    variant="contained"
-                    disabled={c.streaming || !c.modelAvailable || voiceChatOn}
-                  >
-                    {t.send}
-                  </Button>
-                </span>
-              </Tooltip>
-            </Box>
+                </Box>
+              )}
+            </>
           )}
         </Paper>
       </Box>
