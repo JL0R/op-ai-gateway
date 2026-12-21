@@ -552,6 +552,10 @@ type Server struct {
 	mcpRecheckInterval time.Duration
 	// acpRecheckAfter replaces time.After for the /acp re-check cadence (tests).
 	acpRecheckAfter func(time.Duration) <-chan time.Time
+	// acpMaxInflight replaces the per-connection in-flight request cap (tests).
+	acpMaxInflight int
+	// acpOnClose is called after an /acp connection has detached everything (tests).
+	acpOnClose      func(*acpConn)
 	CaptureEnabled  func() bool
 	CaptureOverride func() bool
 	Active          *activeRegistry

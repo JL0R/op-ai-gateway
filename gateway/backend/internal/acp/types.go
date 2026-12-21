@@ -298,6 +298,12 @@ type SetConfigOptionRequest struct {
 	Value     json.RawMessage `json:"value"`
 }
 
+// SetModeRequest (session/set_mode) switches the session's mode.
+type SetModeRequest struct {
+	SessionID string `json:"sessionId"`
+	ModeID    string `json:"modeId"`
+}
+
 // SessionInfo describes one listed session.
 type SessionInfo struct {
 	SessionID string          `json:"sessionId"`

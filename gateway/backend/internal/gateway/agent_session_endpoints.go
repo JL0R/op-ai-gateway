@@ -142,21 +142,31 @@ func (s *Server) handleAgentTask(w http.ResponseWriter, r *http.Request, token a
 		writeAgentSessionError(w, err)
 		return
 	}
-	chatID, err := s.Portal.CreateAgentChat(ctx, token, text, portal.ChatRunSettings{AgentTemplateID: tpl.ID, RunAsTokenID: plan.ParentTokenID})
+	row, chatID, wait, err := s.startAgentWithChat(ctx, token, plan, text, routing.AgentOriginTask)
 	if err != nil {
-		writeAgentSessionError(w, err)
-		return
-	}
-	row, wait, err := s.launchAgentSession(ctx, token, plan, chatID, routing.AgentOriginTask)
-	if err != nil {
-		if derr := s.Portal.DeleteChat(context.WithoutCancel(ctx), token, chatID); derr != nil {
-			slog.Warn("agents: drop the chat of a task that did not start", "chat", chatID, "error", derr)
-		}
 		writeAgentSessionError(w, err)
 		return
 	}
 	go s.agentTaskTurn(row.ID, chatID, wait, []acp.ContentBlock{{Type: "text", Text: text}})
 	writeJSON(w, http.StatusCreated, map[string]string{"session_id": row.ID, "chat_id": chatID})
+}
+
+// startAgentWithChat is the one start path of sessions that bring their own chat (a task
+// run, an external ACP session/new): it creates the agent chat titled after title,
+// launches the session for plan into it, and drops the chat again when the launch fails.
+func (s *Server) startAgentWithChat(ctx context.Context, token auth.Token, plan portal.AgentStartPlan, title, origin string) (routing.AgentSession, string, func(context.Context) (routing.AgentSession, error), error) {
+	chatID, err := s.Portal.CreateAgentChat(ctx, token, title, portal.ChatRunSettings{AgentTemplateID: plan.Template.ID, RunAsTokenID: plan.ParentTokenID})
+	if err != nil {
+		return routing.AgentSession{}, "", nil, err
+	}
+	row, wait, err := s.launchAgentSession(ctx, token, plan, chatID, origin)
+	if err != nil {
+		if derr := s.Portal.DeleteChat(context.WithoutCancel(ctx), token, chatID); derr != nil {
+			slog.Warn("agents: drop the chat of a session that did not start", "chat", chatID, "origin", origin, "error", derr)
+		}
+		return routing.AgentSession{}, "", nil, err
+	}
+	return row, chatID, wait, nil
 }
 
 // agentTaskTurn waits for the task's session and sends its prompt; the hub

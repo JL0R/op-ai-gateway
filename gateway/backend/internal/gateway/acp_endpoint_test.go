@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"op-ai-gateway/internal/acp"
 	"op-ai-gateway/internal/acphub"
-	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
@@ -354,8 +353,8 @@ func TestACPInitializeAndAuthenticate(t *testing.T) {
 	if string(c.mustCall("authenticate", map[string]any{"methodId": "x"})) != "{}" {
 		t.Fatal("authenticate is not {}")
 	}
-	if _, rerr := c.call("session/set_mode", map[string]any{"sessionId": "x", "modeId": "m"}); rerr == nil || rerr.Code != acp.CodeMethodNotFound {
-		t.Fatalf("set_mode = %v", rerr)
+	if _, rerr := c.call("session/nosuch", map[string]any{}); rerr == nil || rerr.Code != acp.CodeMethodNotFound {
+		t.Fatalf("unknown method = %v", rerr)
 	}
 }
 
@@ -441,46 +440,371 @@ func TestACPListOnlyTokenSessions(t *testing.T) {
 	}
 }
 
+// liveForeignSessions starts, next to the connection's own token, two live sessions that
+// are live: one of another token of the same user, running a turn (blocked in the agent),
+// and a ready one of another user. It returns their ids; the agents' turns end when the test does.
+func (x *acpEnv) liveForeignSessions(t *testing.T) (otherToken, otherUser string, otherClient *acpTestClient) {
+	t.Helper()
+	release := make(chan struct{})
+	x.relay.setPrompt(func(ctx context.Context, _ *chatFakeAgent, _ acp.PromptRequest) (any, *acp.RPCError) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return acp.PromptResponse{StopReason: acp.StopEndTurn}, nil
+	})
+	t.Cleanup(func() { close(release) })
+	x.addToken(t, "tok_second", "usr_owner", "second-secret", `["gateway:use"]`, "all")
+	x.addToken(t, "tok_stranger", "usr_stranger", "stranger-secret", `["gateway:use"]`, "all")
+	blocks := []any{map[string]string{"type": "text", "text": "work"}}
+
+	otherClient = dialACP(t, x.ts, "codex", "second-secret")
+	otherToken = otherClient.newSession(nil)
+	otherClient.send("session/prompt", map[string]any{"sessionId": otherToken, "prompt": blocks})
+	recvPrompt(t, x.relay.prompts)
+
+	ctx := context.Background()
+	tpl, err := x.srv.Routes.AgentTemplateByID(ctx, x.template.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := x.srv.AgentHub.Start(ctx, acphub.StartRequest{
+		UserID: "usr_stranger", ParentTokenID: "tok_stranger", Origin: routing.AgentOriginACP, Template: tpl,
+		Repo: acphub.RepoSpec{URL: tpl.RepoURL, Ref: tpl.RepoRef},
+	})
+	if err != nil {
+		t.Fatalf("start the other user's session: %v", err)
+	}
+	// The other user's session is live and ready (it cannot run a turn: its user has no
+	// reach of the template, so a prompt would end it parent_locked).
+	otherUser = row.ID
+	return otherToken, otherUser, otherClient
+}
+
+// Review Focus 5: against LIVE foreign sessions (so a missing guard would reach the hub),
+// every id-taking method answers exactly what it answers for an unknown id, and nothing
+// reaches the foreign session.
 func TestACPLoadForeignSessionNotFound(t *testing.T) {
 	x := newACPEnv(t)
-	x.addToken(t, "tok_second", "usr_owner", "second-secret", `["gateway:use"]`, "all")
-	x.seedSession(t, "ags_secondtoken", "usr_owner", "tok_second", x.template.ID)
-	x.seedSession(t, "ags_otheruser", "usr_stranger", "tok_stranger", x.template.ID)
-	x.seedSession(t, "ags_othertemplate", "usr_owner", "tok_agent_owner", x.otherTemplate(t))
+	x.relay.modes = make(chan string, 8)
+	otherToken, otherUser, otherClient := x.liveForeignSessions(t)
 	c := x.dial(t)
 	own := c.newSession(nil)
+	unknownID := "ags_" + strings.Repeat("0", 32)
+	text := []any{map[string]string{"type": "text", "text": "hi"}}
 
-	_, random := c.call("session/load", map[string]any{"sessionId": "ags_" + strings.Repeat("0", 32), "cwd": "/x", "mcpServers": []any{}})
-	if random == nil || random.Code != acp.CodeSessionNotFound {
-		t.Fatalf("unknown id = %v", random)
+	params := map[string]map[string]any{
+		"session/load":              {"cwd": "/x", "mcpServers": []any{}},
+		"session/resume":            {"cwd": "/x", "mcpServers": []any{}},
+		"session/close":             {},
+		"session/prompt":            {"prompt": text},
+		"session/set_config_option": {"configId": "model", "value": "v"},
+		"session/set_mode":          {"modeId": "plan"},
 	}
-	for _, id := range []string{"ags_secondtoken", "ags_otheruser", "ags_othertemplate"} {
-		for _, method := range []string{"session/load", "session/resume", "session/close", "session/set_config_option"} {
-			_, rerr := c.call(method, map[string]any{"sessionId": id, "cwd": "/x", "mcpServers": []any{}, "configId": "m", "value": "v"})
-			if rerr == nil || rerr.Code != random.Code || rerr.Message != random.Message {
-				t.Errorf("%s %s = %v, want %v", method, id, rerr, random)
+	ask := func(method, id string) *acp.RPCError {
+		p := map[string]any{"sessionId": id}
+		for k, v := range params[method] {
+			p[k] = v
+		}
+		_, rerr := c.call(method, p)
+		return rerr
+	}
+	for method := range params {
+		want := ask(method, unknownID)
+		if want == nil || want.Code != acp.CodeSessionNotFound {
+			t.Fatalf("%s on an unknown id = %v", method, want)
+		}
+		for name, id := range map[string]string{"another token": otherToken, "another user": otherUser} {
+			got := ask(method, id)
+			if got == nil || got.Code != want.Code || got.Message != want.Message || string(got.Data) != string(want.Data) {
+				t.Errorf("%s on %s's session = %v, want %v", method, name, got, want)
 			}
 		}
-		_, rerr := c.call("session/prompt", map[string]any{"sessionId": id, "prompt": []any{map[string]string{"type": "text", "text": "hi"}}})
-		if rerr == nil || rerr.Code != random.Code || rerr.Message != random.Message {
-			t.Errorf("prompt %s = %v", id, rerr)
-		}
+	}
+	for _, id := range []string{unknownID, otherToken, otherUser} {
 		c.notify("session/cancel", map[string]any{"sessionId": id})
 	}
-	// Nothing reached the foreign sessions: no prompt, no cancel.
+	// Nothing reached the foreign sessions: no second prompt, no cancel, no mode.
+	for _, ch := range []<-chan struct{}{x.relay.canceled} {
+		select {
+		case <-ch:
+			t.Fatal("a cancel reached a foreign session's agent")
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
 	select {
 	case p := <-x.relay.prompts:
 		t.Fatalf("a foreign prompt reached an agent: %+v", p)
-	case <-time.After(150 * time.Millisecond):
+	case m := <-x.relay.modes:
+		t.Fatalf("a foreign set_mode reached an agent: %s", m)
+	default:
 	}
-	// The session of the connection's own token still works.
+	for name, id := range map[string]string{"another token": otherToken, "another user": otherUser} {
+		want := routing.AgentStatePrompting
+		if id == otherUser {
+			want = routing.AgentStateReady
+		}
+		snap, err := x.srv.AgentHub.Snapshot(id)
+		if err != nil || snap.State != want || len(snap.Pending) != 0 {
+			t.Errorf("%s's session = %+v %v, want still %s", name, snap, err, want)
+		}
+	}
+	if got := c.updateTexts(); len(got) != 0 {
+		t.Fatalf("the attacker saw foreign updates: %v", got)
+	}
+	_ = otherClient
+	// The connection's own session still works.
 	if _, rerr := c.call("session/resume", map[string]any{"sessionId": own, "cwd": "/x", "mcpServers": []any{}}); rerr != nil {
 		t.Fatalf("own resume = %v", rerr)
 	}
-	// An admin's token (another token of the owner here) sees nothing of it either.
-	c2 := dialACP(t, x.ts, "codex", "second-secret")
-	if _, rerr := c2.call("session/load", map[string]any{"sessionId": own, "cwd": "/x", "mcpServers": []any{}}); rerr == nil || rerr.Code != acp.CodeSessionNotFound {
-		t.Fatalf("another token's load = %v", rerr)
+}
+
+func TestACPSetModeForwarded(t *testing.T) {
+	x := newACPEnv(t)
+	x.relay.modes = make(chan string, 2)
+	c := x.dial(t)
+	id := c.newSession(nil)
+	c.mustCall("session/set_mode", map[string]any{"sessionId": id, "modeId": "plan"})
+	select {
+	case m := <-x.relay.modes:
+		if m != "plan" {
+			t.Fatalf("agent got mode %q", m)
+		}
+	case <-time.After(agentTestWait):
+		t.Fatal("the agent got no set_mode")
+	}
+	if _, rerr := c.call("session/set_mode", map[string]any{"sessionId": id}); rerr == nil || rerr.Code != -32602 {
+		t.Fatalf("set_mode without a mode = %v", rerr)
+	}
+}
+
+func TestACPInitializeReportsAgentPromptCapabilities(t *testing.T) {
+	x := newACPEnv(t)
+	x.relay.caps = acp.PromptCapabilities{Image: true, EmbeddedContext: true}
+	c := x.dial(t)
+	read := func() acp.PromptCapabilities {
+		var init acp.InitializeResponse
+		if err := json.Unmarshal(c.mustCall("initialize", map[string]any{"protocolVersion": 1}), &init); err != nil {
+			t.Fatal(err)
+		}
+		return init.AgentCapabilities.PromptCapabilities
+	}
+	if got := read(); got != (acp.PromptCapabilities{}) {
+		t.Fatalf("before any agent initialize: %+v, want text only", got)
+	}
+	c.newSession(nil) // the agent initializes
+	if got := read(); !got.Image || !got.EmbeddedContext || got.Audio {
+		t.Fatalf("after the agent's initialize: %+v", got)
+	}
+}
+
+func TestACPBusyErrorsCarryAReason(t *testing.T) {
+	x := newACPEnv(t)
+	release := make(chan struct{})
+	x.relay.setPrompt(func(ctx context.Context, _ *chatFakeAgent, _ acp.PromptRequest) (any, *acp.RPCError) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return acp.PromptResponse{StopReason: acp.StopEndTurn}, nil
+	})
+	t.Cleanup(func() { close(release) })
+	c := x.dial(t)
+	id := c.newSession(nil)
+	text := []any{map[string]string{"type": "text", "text": "x"}}
+	c.send("session/prompt", map[string]any{"sessionId": id, "prompt": text})
+	recvPrompt(t, x.relay.prompts)
+	d := x.dial(t)
+	_, rerr := d.call("session/prompt", map[string]any{"sessionId": id, "prompt": text})
+	if rerr == nil || rerr.Code != acp.CodeBusy || string(rerr.Data) != `{"reason":"busy"}` {
+		t.Fatalf("prompt on a running turn = %+v", rerr)
+	}
+}
+
+// Review: a connection that pipelines past the in-flight cap is closed with 1008.
+func TestACPInflightCapClosesConnection(t *testing.T) {
+	x := newACPEnv(t)
+	x.srv.acpMaxInflight = 2
+	release := make(chan struct{})
+	x.relay.setPrompt(func(ctx context.Context, _ *chatFakeAgent, _ acp.PromptRequest) (any, *acp.RPCError) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return acp.PromptResponse{StopReason: acp.StopEndTurn}, nil
+	})
+	t.Cleanup(func() { close(release) })
+	c := x.dial(t)
+	a, b, third := c.newSession(nil), c.newSession(nil), c.newSession(nil)
+	text := []any{map[string]string{"type": "text", "text": "x"}}
+	c.send("session/prompt", map[string]any{"sessionId": a, "prompt": text})
+	c.send("session/prompt", map[string]any{"sessionId": b, "prompt": text})
+	recvPrompt(t, x.relay.prompts)
+	recvPrompt(t, x.relay.prompts)
+	c.send("session/prompt", map[string]any{"sessionId": third, "prompt": text})
+	select {
+	case err := <-c.closed:
+		if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+			t.Fatalf("closed with %v, want 1008", err)
+		}
+	case <-time.After(agentTestWait):
+		t.Fatal("the socket stayed open")
+	}
+	select {
+	case p := <-x.relay.prompts:
+		t.Fatalf("the over-cap prompt reached an agent: %+v", p)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// Review: the end of an earlier turn, still queued at a connection, never answers a newer
+// prompt: the prompt is answered by the end of its own turn only.
+func TestACPStaleTurnEndDoesNotAnswerNewPrompt(t *testing.T) {
+	f := &acpFrontend{ends: map[int]acpPromptResult{}}
+	end := func(turn int, stop string) acphub.Event {
+		return acphub.Event{Kind: acphub.EventTurnEnd, Turn: turn, Raw: json.RawMessage(`{"stopReason":"` + stop + `"}`)}
+	}
+	w, ok := f.beginPrompt()
+	if !ok {
+		t.Fatal("no waiter")
+	}
+	f.turnEnd(end(1, "cancelled")) // the portal's earlier turn, delivered late
+	f.awaitTurn(w, 2)              // this connection's prompt started turn 2
+	select {
+	case res := <-w.ch:
+		t.Fatalf("the stale end answered the prompt: %s", res.result)
+	default:
+	}
+	f.turnEnd(end(2, "end_turn"))
+	select {
+	case res := <-w.ch:
+		if !strings.Contains(string(res.result), "end_turn") {
+			t.Fatalf("answered with %s", res.result)
+		}
+	default:
+		t.Fatal("the own turn's end did not answer the prompt")
+	}
+	// A turn that ended before the prompt call returned answers it at once.
+	f.endPrompt(w)
+	w2, _ := f.beginPrompt()
+	f.turnEnd(end(3, "max_tokens"))
+	f.awaitTurn(w2, 3)
+	if res := <-w2.ch; !strings.Contains(string(res.result), "max_tokens") {
+		t.Fatalf("early end answered with %s", res.result)
+	}
+}
+
+// The same through the hub: a turn another frontend prompted just before ends with a
+// different stop reason; the connection's own prompt gets its own.
+func TestACPPromptAfterOtherFrontendsTurn(t *testing.T) {
+	x := newACPEnv(t)
+	var n int
+	var mu sync.Mutex
+	x.relay.setPrompt(func(context.Context, *chatFakeAgent, acp.PromptRequest) (any, *acp.RPCError) {
+		mu.Lock()
+		defer mu.Unlock()
+		n++
+		if n == 1 {
+			return acp.PromptResponse{StopReason: acp.StopCancelled}, nil
+		}
+		return acp.PromptResponse{StopReason: acp.StopMaxTokens}, nil
+	})
+	c := x.dial(t)
+	id := c.newSession(nil)
+	if err := x.srv.AgentHub.Prompt(context.Background(), id, "portal:run:r1", []acp.ContentBlock{{Type: "text", Text: "first"}}); err != nil {
+		t.Fatal(err)
+	}
+	var raw json.RawMessage
+	for {
+		var rerr *acp.RPCError
+		raw, rerr = c.call("session/prompt", map[string]any{"sessionId": id, "prompt": []any{map[string]string{"type": "text", "text": "second"}}})
+		if rerr == nil {
+			break
+		}
+		if rerr.Code != acp.CodeBusy {
+			t.Fatalf("prompt = %v", rerr)
+		}
+		time.Sleep(10 * time.Millisecond) // the first turn still runs
+	}
+	if !strings.Contains(string(raw), "max_tokens") {
+		t.Fatalf("the prompt was answered with %s, want its own turn's max_tokens", raw)
+	}
+}
+
+// A gateway MCP approval (_meta source mcp) reaches the external client as a
+// session/request_permission request, and its answer decides the gateway's wait.
+func TestACPGatewayMCPApprovalForwarded(t *testing.T) {
+	x := newACPEnv(t)
+	c := x.dial(t)
+	id := c.newSession(nil)
+	decided := make(chan acphub.Decision, 1)
+	go func() {
+		d, err := x.srv.AgentHub.RequestGatewayPermission(context.Background(), id, acphub.GatewayPermission{ServerSlug: "docs", Tool: "search", Arguments: json.RawMessage(`{"q":"x"}`)})
+		if err != nil {
+			t.Error(err)
+		}
+		decided <- d
+	}()
+	req := c.take("gateway permission request", func(m acpMsg) bool { return m.Method == "session/request_permission" })
+	var p struct {
+		SessionID string `json:"sessionId"`
+		Meta      struct {
+			Gateway struct {
+				Source string `json:"source"`
+			} `json:"op-ai-gateway"`
+		} `json:"_meta"`
+		Options []acp.PermissionOption `json:"options"`
+	}
+	if err := json.Unmarshal(req.Params, &p); err != nil || p.SessionID != id || p.Meta.Gateway.Source != "mcp" {
+		t.Fatalf("params %s: %+v %v", req.Params, p, err)
+	}
+	var allow string
+	for _, o := range p.Options {
+		if o.Kind == acp.OptionAllowOnce {
+			allow = o.OptionID
+		}
+	}
+	if allow == "" {
+		t.Fatalf("no allow-once option in %s", req.Params)
+	}
+	raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": allow}}})
+	if err := c.ws.Write(c.ctx, websocket.MessageText, raw); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case d := <-decided:
+		if d != acphub.DecisionAllow {
+			t.Fatalf("decision %v", d)
+		}
+	case <-time.After(agentTestWait):
+		t.Fatal("the gateway's wait was not decided")
+	}
+}
+
+// session/close while this connection's prompt waits answers that prompt cancelled; the
+// session keeps running its turn.
+func TestACPCloseAnswersWaitingPromptCancelled(t *testing.T) {
+	x := newACPEnv(t)
+	release := make(chan struct{})
+	x.relay.setPrompt(func(ctx context.Context, _ *chatFakeAgent, _ acp.PromptRequest) (any, *acp.RPCError) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return acp.PromptResponse{StopReason: acp.StopEndTurn}, nil
+	})
+	t.Cleanup(func() { close(release) })
+	c := x.dial(t)
+	id := c.newSession(nil)
+	pid := c.send("session/prompt", map[string]any{"sessionId": id, "prompt": []any{map[string]string{"type": "text", "text": "x"}}})
+	recvPrompt(t, x.relay.prompts)
+	c.mustCall("session/close", map[string]any{"sessionId": id})
+	m := c.take("prompt response", isResponse(pid))
+	if m.Error != nil || !strings.Contains(string(m.Result), `"cancelled"`) {
+		t.Fatalf("prompt after close = %s %v", m.Result, m.Error)
+	}
+	if snap, err := x.srv.AgentHub.Snapshot(id); err != nil || snap.State != routing.AgentStatePrompting {
+		t.Fatalf("session after close = %+v %v", snap, err)
 	}
 }
 
@@ -669,6 +993,8 @@ func TestACPRecheckClosesWhenAccessDropsOrModuleOff(t *testing.T) {
 
 func TestACPCloseKeepsSession(t *testing.T) {
 	x := newACPEnv(t)
+	closedConn := make(chan struct{}, 4)
+	x.srv.acpOnClose = func(*acpConn) { closedConn <- struct{}{} }
 	c := x.dial(t)
 	id := c.newSession(nil)
 	// session/close detaches only this connection's attachment.
@@ -680,7 +1006,7 @@ func TestACPCloseKeepsSession(t *testing.T) {
 	if err := c.ws.Close(websocket.StatusNormalClosure, ""); err != nil {
 		t.Logf("close: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	<-closedConn
 	if st := x.session(t, id).State; st != routing.AgentStateReady {
 		t.Fatalf("state after the socket closed = %s", st)
 	}
@@ -769,5 +1095,3 @@ func TestACPChatReplayUpdates(t *testing.T) {
 		t.Fatalf("kinds = %v, want %s", kinds, want)
 	}
 }
-
-var _ = auth.Token{}

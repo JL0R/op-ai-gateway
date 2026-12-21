@@ -1143,3 +1143,30 @@ func TestHungSessionDoesNotStallSweep(t *testing.T) {
 		t.Fatalf("row %+v", row)
 	}
 }
+
+// A turn_end names its turn (the number PromptTurn returned, growing per turn) and the
+// frontend that prompted it, so a frontend can tell the end of its own turn from an earlier one.
+func TestTurnEndNamesItsTurnAndPrompter(t *testing.T) {
+	f := newFixture(t, nil)
+	s, _ := f.start()
+	fe := newFrontend("watcher")
+	_, detach, err := f.hub.Attach(s.ID, fe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(detach)
+	prompt := []acp.ContentBlock{{Type: "text", Text: "hi"}}
+	var last int
+	for i, from := range []FrontendID{"portal", "acp:x"} {
+		turn, err := f.hub.PromptTurn(f.ctx, s.ID, from, prompt)
+		if err != nil || turn <= last {
+			t.Fatalf("PromptTurn %d = %d, %v (previous %d)", i, turn, err, last)
+		}
+		end := fe.next(t, kind(EventTurnEnd))
+		if end.Turn != turn || end.From != from {
+			t.Fatalf("turn_end %+v, want turn %d from %s", end, turn, from)
+		}
+		f.waitState(s.ID, routing.AgentStateReady)
+		last = turn
+	}
+}

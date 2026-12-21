@@ -44,6 +44,12 @@ type Event struct {
 	State     string
 	EndReason string
 	RequestID string
+	// Turn and From identify a turn_end: the session's turn number (it only grows) and the
+	// frontend that prompted the turn. A frontend that waits for the end of its own prompt
+	// matches on the number Hub.PromptTurn returned, so a turn_end still queued from an
+	// earlier turn never answers it.
+	Turn int
+	From FrontendID
 }
 
 // fanoutBuffer is how far a frontend may fall behind before it is dropped.

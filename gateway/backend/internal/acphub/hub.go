@@ -187,6 +187,8 @@ type Hub struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
+	// promptCaps is the last reported prompt capabilities per template (guarded by mu).
+	promptCaps map[string]acp.PromptCapabilities
 
 	recoverSem chan struct{}
 
@@ -205,7 +207,7 @@ func New(d Deps) *Hub {
 	if d.Logger == nil {
 		d.Logger = slog.New(slog.DiscardHandler)
 	}
-	return &Hub{d: d, log: d.Logger, sessions: map[string]*session{}, recoverSem: make(chan struct{}, recoverConcurrency)}
+	return &Hub{d: d, log: d.Logger, sessions: map[string]*session{}, promptCaps: map[string]acp.PromptCapabilities{}, recoverSem: make(chan struct{}, recoverConcurrency)}
 }
 
 // Run re-establishes the persisted sessions and then checks every 60 s each session's idle
@@ -402,11 +404,65 @@ func (h *Hub) reserve(s *session) error {
 // starts, ErrSessionEnded after the end (also when the parent token turned out unusable,
 // which ends the session parent_locked).
 func (h *Hub) Prompt(ctx context.Context, sessionID string, from FrontendID, blocks []acp.ContentBlock) error {
+	_, err := h.PromptTurn(ctx, sessionID, from, blocks)
+	return err
+}
+
+// PromptTurn is Prompt that also returns the number of the turn it started; the turn's
+// turn_end event carries the same number in Event.Turn.
+func (h *Hub) PromptTurn(ctx context.Context, sessionID string, from FrontendID, blocks []acp.ContentBlock) (int, error) {
+	s, err := h.lookup(sessionID)
+	if err != nil {
+		return 0, err
+	}
+	var turn int
+	err = s.call(ctx, func() error {
+		var perr error
+		turn, perr = s.prompt(ctx, from, blocks)
+		return perr
+	})
+	if err != nil {
+		return 0, err // the closure may still run later: never read turn here
+	}
+	return turn, nil
+}
+
+// SetMode forwards session/set_mode to the agent.
+func (h *Hub) SetMode(ctx context.Context, sessionID, modeID string) error {
 	s, err := h.lookup(sessionID)
 	if err != nil {
 		return err
 	}
-	return s.call(ctx, func() error { return s.prompt(ctx, from, blocks) })
+	var conn *acp.Conn
+	var acpID string
+	if err := s.call(ctx, func() error {
+		if s.ending {
+			return ErrSessionEnded
+		}
+		if !s.ready {
+			return ErrNotReady
+		}
+		conn, acpID = s.conn, s.row.ACPSessionID
+		return nil
+	}); err != nil {
+		return err
+	}
+	return conn.Call(ctx, acp.MethodSessionSetMode, acp.SetModeRequest{SessionID: acpID, ModeID: modeID}, nil)
+}
+
+// PromptCapabilities is what the template's agent last reported as prompt capabilities in a
+// successful initialize (kept in memory); ok is false until one has.
+func (h *Hub) PromptCapabilities(templateID string) (acp.PromptCapabilities, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c, ok := h.promptCaps[templateID]
+	return c, ok
+}
+
+func (h *Hub) rememberPromptCapabilities(templateID string, c acp.PromptCapabilities) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.promptCaps[templateID] = c
 }
 
 // Cancel asks the agent to stop the running turn; pending permission requests are answered

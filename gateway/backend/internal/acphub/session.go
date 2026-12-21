@@ -76,6 +76,7 @@ type session struct {
 
 	turn     *ChatMessage // the live assistant message while a turn runs
 	turnGen  int
+	turnFrom FrontendID // the frontend that prompted the live turn
 	cpArmed  bool
 	cpDirty  bool
 	pending  map[string]*pendingReq
@@ -358,6 +359,7 @@ func (s *session) handshake(ctx context.Context, conn *acp.Conn, tok string) (ac
 	if err := conn.Call(ctx, acp.MethodAuthenticate, acp.AuthenticateRequest{MethodID: authMethod, Meta: meta}, nil); err != nil {
 		return init, acp.MethodAuthenticate, err
 	}
+	s.h.rememberPromptCapabilities(s.templateID, init.AgentCapabilities.PromptCapabilities)
 	return init, "", nil
 }
 
@@ -724,31 +726,31 @@ func (s *session) cancelPending() {
 
 // ---- turns ----
 
-func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.ContentBlock) error {
+func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.ContentBlock) (int, error) {
 	switch {
 	case s.ending:
-		return ErrSessionEnded
+		return 0, ErrSessionEnded
 	case !s.ready:
-		return ErrNotReady
+		return 0, ErrNotReady
 	case s.row.State != routing.AgentStateReady:
-		return ErrBusy
+		return 0, ErrBusy
 	}
 	if err := ctx.Err(); err != nil {
-		return err // the caller is gone: start nothing
+		return 0, err // the caller is gone: start nothing
 	}
 	locked, err := s.parentLocked(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrParentUnknown, err)
+		return 0, fmt.Errorf("%w: %w", ErrParentUnknown, err)
 	}
 	if locked {
 		s.end(routing.AgentEndParentLocked, "")
-		return ErrSessionEnded
+		return 0, ErrSessionEnded
 	}
 	if blocks == nil {
 		blocks = []acp.ContentBlock{}
 	}
 	if !s.chat(ctx, "append", ChatMessage{Role: RoleUser, From: from, Prompt: blocks}) {
-		return ErrSessionEnded
+		return 0, ErrSessionEnded
 	}
 	for _, b := range blocks {
 		raw, err := json.Marshal(map[string]any{"sessionUpdate": "user_message_chunk", "content": b})
@@ -759,6 +761,7 @@ func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.Cont
 	s.turn = &ChatMessage{Role: RoleAssistant}
 	s.turnGen++
 	gen := s.turnGen
+	s.turnFrom = from
 	now := s.h.d.Now()
 	s.lastActivity, s.row.LastActivityAt = now, now
 	s.setState(routing.AgentStatePrompting)
@@ -769,7 +772,7 @@ func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.Cont
 		err := conn.Call(s.ctx, acp.MethodSessionPrompt, req, &raw)
 		s.post(func() { s.onPromptDone(gen, raw, err) })
 	}()
-	return nil
+	return gen, nil
 }
 
 func (s *session) onPromptDone(gen int, raw json.RawMessage, err error) {
@@ -795,7 +798,7 @@ func (s *session) onPromptDone(gen int, raw json.RawMessage, err error) {
 	if !s.chat(s.ctx, "commit", final) {
 		return
 	}
-	s.fanout(Event{Kind: EventTurnEnd, Raw: raw}, "")
+	s.fanout(Event{Kind: EventTurnEnd, Raw: raw, Turn: gen, From: s.turnFrom}, "")
 	now := s.h.d.Now()
 	s.lastActivity, s.row.LastActivityAt = now, now
 	if s.isTask() {

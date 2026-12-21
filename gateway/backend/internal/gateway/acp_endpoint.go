@@ -47,7 +47,9 @@ const (
 	// acpStartTimeout bounds how long session/new waits for the session to become ready.
 	acpStartTimeout = 15 * time.Minute
 	acpMaxListed    = 100
-	acpMetaKey      = "op-ai-gateway"
+	// acpMaxInflight caps the requests one connection may have in flight at once.
+	acpMaxInflight = 32
+	acpMetaKey     = "op-ai-gateway"
 
 	// acpCodeInvalidParams is JSON-RPC's invalid params; acpCodeSessionEnded is the gateway's
 	// code for a session that has ended (not "not found": the caller owns it).
@@ -133,14 +135,19 @@ func (s *Server) serveACP(parent context.Context, ws *websocket.Conn, header str
 	defer cancel()
 	c := &acpConn{
 		s: s, ws: ws, token: token, tpl: tpl, ctx: ctx, id: acphub.FrontendID(acphub.FrontendPrefixACP + compactHex(8)),
-		fronts: map[string]*acpFrontend{},
+		fronts: map[string]*acpFrontend{}, attachL: map[string]*sync.Mutex{},
+		inflight: make(chan struct{}, s.acpInflightCap()), ready: make(chan struct{}),
 	}
 	c.conn = acp.NewConn(&acpWSStream{ws: ws, ctx: ctx}, c, acp.Options{Logger: slog.Default()})
+	close(c.ready)
 	go s.recheckACP(ctx, c, header, slug)
 	<-c.conn.Done()
 	cancel()
 	c.closeAll()
 	_ = ws.CloseNow()
+	if s.acpOnClose != nil {
+		s.acpOnClose(c)
+	}
 }
 
 // recheckACP re-checks the connection's token and template every minute; a refusal closes
@@ -251,20 +258,27 @@ func (a *acpWSStream) Close() error {
 // ---- the connection as the ACP agent ----
 
 type acpConn struct {
-	s     *Server
-	ws    *websocket.Conn
-	conn  *acp.Conn
-	token auth.Token
-	tpl   routing.AgentTemplate
-	ctx   context.Context
-	id    acphub.FrontendID
+	// ready closes once conn is set: acp.Conn starts reading (and calling the handler) inside
+	// NewConn, before serveACP has stored it.
+	ready    chan struct{}
+	inflight chan struct{} // one slot per request in flight (acp.Conn serves each in its own goroutine)
+	s        *Server
+	ws       *websocket.Conn
+	conn     *acp.Conn
+	token    auth.Token
+	tpl      routing.AgentTemplate
+	ctx      context.Context
+	id       acphub.FrontendID
 
-	mu     sync.Mutex
-	fronts map[string]*acpFrontend // hub session id -> this connection's attachment
+	mu      sync.Mutex
+	closed  bool
+	fronts  map[string]*acpFrontend // hub session id -> this connection's attachment
+	attachL map[string]*sync.Mutex  // serializes attaches per session id
 }
 
 func (c *acpConn) closeAll() {
 	c.mu.Lock()
+	c.closed = true
 	fronts := c.fronts
 	c.fronts = map[string]*acpFrontend{}
 	c.mu.Unlock()
@@ -276,6 +290,7 @@ func (c *acpConn) closeAll() {
 // HandleNotification serves session/cancel; every other notification (including
 // $/cancel_request from the client) is ignored.
 func (c *acpConn) HandleNotification(ctx context.Context, method string, params json.RawMessage) {
+	<-c.ready
 	if method != acp.MethodSessionCancel {
 		return
 	}
@@ -290,6 +305,21 @@ func (c *acpConn) HandleNotification(ctx context.Context, method string, params 
 
 // HandleRequest serves the client's requests.
 func (c *acpConn) HandleRequest(ctx context.Context, method string, params json.RawMessage) (any, *acp.RPCError) {
+	<-c.ready
+	select {
+	case c.inflight <- struct{}{}:
+		defer func() { <-c.inflight }()
+	default:
+		// A client pipelining past the cap is not a client to serve: close the socket
+		// (1008) instead of answering, so a flood cannot back up responses behind a
+		// reader that never reads.
+		slog.Warn("acp: too many requests in flight; closing", "token_id", c.token.ID)
+		go func() {
+			_ = c.ws.Close(websocket.StatusPolicyViolation, "too_many_requests")
+			_ = c.conn.Close()
+		}()
+		return nil, &acp.RPCError{Code: acp.CodeBusy, Message: "too many requests in flight", Data: json.RawMessage(`{"reason":"rate_limited"}`)}
+	}
 	res, err := c.dispatch(ctx, method, params)
 	if err == nil {
 		return res, nil
@@ -304,10 +334,14 @@ func (c *acpConn) HandleRequest(ctx context.Context, method string, params json.
 func (c *acpConn) dispatch(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case acp.MethodInitialize:
+		// Prompt capabilities are the template's agent's own, from its last successful
+		// initialize; until one has happened, text only.
+		prompt, _ := c.s.AgentHub.PromptCapabilities(c.tpl.ID)
 		return acp.InitializeResponse{
 			ProtocolVersion: acp.ProtocolVersion,
 			AgentCapabilities: acp.AgentCapabilities{
 				LoadSession:         true,
+				PromptCapabilities:  prompt,
 				SessionCapabilities: acp.SessionCapabilities{List: emptyObject(), Resume: emptyObject(), Close: emptyObject()},
 			},
 			AgentInfo:   &acp.Implementation{Name: "op-ai-gateway", Title: "OnPrem AI Gateway"},
@@ -327,12 +361,21 @@ func (c *acpConn) dispatch(ctx context.Context, method string, params json.RawMe
 		return c.prompt(ctx, params)
 	case acp.MethodSessionSetConfig:
 		return c.setConfig(ctx, params)
+	case acp.MethodSessionSetMode:
+		return c.setMode(ctx, params)
 	case acp.MethodSessionClose:
 		return c.closeSession(ctx, params)
 	default:
-		// session/set_mode too: the hub has no mode hook (modes are config options).
 		return nil, &acp.RPCError{Code: acp.CodeMethodNotFound, Message: "method not found"}
 	}
+}
+
+// acpInflightCap is the per-connection in-flight request cap.
+func (s *Server) acpInflightCap() int {
+	if s.acpMaxInflight > 0 {
+		return s.acpMaxInflight
+	}
+	return acpMaxInflight
 }
 
 func emptyObject() *json.RawMessage {
@@ -354,11 +397,11 @@ func (c *acpConn) mapError(err error) *acp.RPCError {
 	case errors.Is(err, acphub.ErrSessionEnded):
 		return &acp.RPCError{Code: acpCodeSessionEnded, Message: "the session has ended"}
 	case errors.Is(err, acphub.ErrBusy):
-		return &acp.RPCError{Code: acp.CodeBusy, Message: "the session is running a turn"}
+		return busyError("the session is running a turn", "busy")
 	case errors.Is(err, acphub.ErrNotReady):
-		return &acp.RPCError{Code: acp.CodeBusy, Message: "the session is not ready yet"}
+		return busyError("the session is not ready yet", "not_ready")
 	case errors.Is(err, acphub.ErrMaxSessions):
-		return &acp.RPCError{Code: acp.CodeBusy, Message: "the template's session limit is reached"}
+		return busyError("the template's session limit is reached", "max_sessions")
 	case errors.Is(err, acphub.ErrInvalidOption):
 		return &acp.RPCError{Code: acpCodeInvalidParams, Message: "the option is not offered"}
 	case errors.Is(err, portal.ErrAgentRepoNotAllowed), errors.Is(err, portal.ErrAgentRepoURLInvalid), errors.Is(err, portal.ErrAgentFieldInvalid):
@@ -376,6 +419,20 @@ func (c *acpConn) mapError(err error) *acp.RPCError {
 	}
 	slog.Warn("acp: request failed", "token_id", c.token.ID, "error", err)
 	return &acp.RPCError{Code: acp.CodeInternal, Message: "internal error"}
+}
+
+// busyError is -32000 with a machine-readable reason in data.
+func busyError(msg, reason string) *acp.RPCError {
+	return &acp.RPCError{Code: acp.CodeBusy, Message: msg, Data: json.RawMessage(`{"reason":"` + reason + `"}`)}
+}
+
+// agentRPCError passes an agent's own JSON-RPC error (code and message) through.
+func agentRPCError(err error) error {
+	var rerr *acp.RPCError
+	if errors.As(err, &rerr) {
+		return &acp.RPCError{Code: rerr.Code, Message: rerr.Message}
+	}
+	return err
 }
 
 // visible is the session row when this token may reach it: it is the session's parent
@@ -439,15 +496,8 @@ func (c *acpConn) newSession(ctx context.Context, params json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
-	chatID, err := c.s.Portal.CreateAgentChat(ctx, c.token, "ACP session", portal.ChatRunSettings{AgentTemplateID: c.tpl.ID, RunAsTokenID: c.token.ID})
+	row, _, wait, err := c.s.startAgentWithChat(ctx, c.token, plan, "ACP session", routing.AgentOriginACP)
 	if err != nil {
-		return nil, err
-	}
-	row, wait, err := c.s.launchAgentSession(ctx, c.token, plan, chatID, routing.AgentOriginACP)
-	if err != nil {
-		if derr := c.s.Portal.DeleteChat(context.WithoutCancel(ctx), c.token, chatID); derr != nil {
-			slog.Warn("acp: drop the chat of a session that did not start", "chat", chatID, "error", derr)
-		}
 		return nil, err
 	}
 	wctx, cancel := context.WithTimeout(ctx, acpStartTimeout)
@@ -455,7 +505,7 @@ func (c *acpConn) newSession(ctx context.Context, params json.RawMessage) (any, 
 	if _, err := wait(wctx); err != nil {
 		return nil, err
 	}
-	snap, err := c.attach(row.ID, nil)
+	_, snap, err := c.attach(row.ID, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +557,7 @@ func (c *acpConn) load(ctx context.Context, params json.RawMessage, replay bool)
 			return nil, err
 		}
 	}
-	snap, err := c.attach(row.ID, history)
+	_, snap, err := c.attach(row.ID, history)
 	if errors.Is(err, acphub.ErrSessionEnded) && replay {
 		if err := c.sendHistory(row.ID, history); err != nil {
 			return nil, err
@@ -544,31 +594,58 @@ func (c *acpConn) closeSession(ctx context.Context, params json.RawMessage) (any
 	return struct{}{}, nil
 }
 
+// sessionLock serializes the attaches to one session on this connection, so two concurrent
+// loads cannot leave c.fronts pointing at a frontend the hub has replaced.
+func (c *acpConn) sessionLock(sessionID string) *sync.Mutex {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l := c.attachL[sessionID]
+	if l == nil {
+		l = &sync.Mutex{}
+		c.attachL[sessionID] = l
+	}
+	return l
+}
+
 // attach makes this connection a frontend of the session. history is replayed first when
 // non-nil. Events the hub delivers meanwhile wait in the frontend's queue and follow.
-func (c *acpConn) attach(sessionID string, history []json.RawMessage) (acphub.Snapshot, error) {
+func (c *acpConn) attach(sessionID string, history []json.RawMessage) (*acpFrontend, acphub.Snapshot, error) {
+	l := c.sessionLock(sessionID)
+	l.Lock()
+	defer l.Unlock()
+	return c.attachLocked(sessionID, history)
+}
+
+func (c *acpConn) attachLocked(sessionID string, history []json.RawMessage) (*acpFrontend, acphub.Snapshot, error) {
 	f := newACPFrontend(c, sessionID)
 	snap, detach, err := c.s.AgentHub.Attach(sessionID, f)
 	if err != nil {
-		return acphub.Snapshot{}, err
+		return nil, acphub.Snapshot{}, err
 	}
 	f.detach = detach
 	c.mu.Lock()
+	if c.closed {
+		// The connection ended while this attach ran: nobody will stop it later.
+		c.mu.Unlock()
+		f.stop()
+		return nil, acphub.Snapshot{}, context.Canceled
+	}
 	old := c.fronts[sessionID]
 	c.fronts[sessionID] = f
 	c.mu.Unlock()
 	if old != nil {
+		old.cancelPrompt()
 		old.stopQuiet() // the hub replaced its sink with ours; do not detach ours
 	}
 	if err := c.sendHistory(sessionID, history); err != nil {
 		f.stop()
-		return acphub.Snapshot{}, err
+		return nil, acphub.Snapshot{}, err
 	}
 	if snap.Live != nil {
 		for _, u := range snap.Live.Updates {
 			if err := c.notifyUpdate(sessionID, u); err != nil {
 				f.stop()
-				return acphub.Snapshot{}, err
+				return nil, acphub.Snapshot{}, err
 			}
 		}
 	}
@@ -578,7 +655,7 @@ func (c *acpConn) attach(sessionID string, history []json.RawMessage) (acphub.Sn
 		}
 	}
 	go f.pump()
-	return snap, nil
+	return f, snap, nil
 }
 
 func (c *acpConn) sendHistory(sessionID string, messages []json.RawMessage) error {
@@ -600,18 +677,17 @@ func (c *acpConn) frontendOf(ctx context.Context, sessionID string) (*acpFronten
 	if _, err := c.mustSee(ctx, sessionID); err != nil {
 		return nil, err
 	}
+	l := c.sessionLock(sessionID)
+	l.Lock()
+	defer l.Unlock()
 	c.mu.Lock()
 	f := c.fronts[sessionID]
 	c.mu.Unlock()
 	if f != nil && !f.isStopped() {
 		return f, nil
 	}
-	if _, err := c.attach(sessionID, nil); err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.fronts[sessionID], nil
+	f, _, err := c.attachLocked(sessionID, nil)
+	return f, err
 }
 
 // ---- prompt and options ----
@@ -630,9 +706,11 @@ func (c *acpConn) prompt(ctx context.Context, params json.RawMessage) (any, erro
 		return nil, acphub.ErrBusy
 	}
 	defer f.endPrompt(w)
-	if err := c.s.AgentHub.Prompt(ctx, req.SessionID, c.id, req.Prompt); err != nil {
+	turn, err := c.s.AgentHub.PromptTurn(ctx, req.SessionID, c.id, req.Prompt)
+	if err != nil {
 		return nil, err
 	}
+	f.awaitTurn(w, turn)
 	select {
 	case res := <-w.ch:
 		return res.result, res.err
@@ -654,17 +732,27 @@ func (c *acpConn) setConfig(ctx context.Context, params json.RawMessage) (any, e
 		return nil, err
 	}
 	if err := c.s.AgentHub.SetConfigOption(ctx, req.SessionID, req.ConfigID, value); err != nil {
-		var rerr *acp.RPCError
-		if errors.As(err, &rerr) {
-			return nil, &acp.RPCError{Code: rerr.Code, Message: rerr.Message}
-		}
-		return nil, err
+		return nil, agentRPCError(err)
 	}
 	out := map[string]any{}
 	if snap, err := c.s.AgentHub.Snapshot(req.SessionID); err == nil && len(snap.ConfigOptions) > 0 {
 		out["configOptions"] = snap.ConfigOptions
 	}
 	return out, nil
+}
+
+func (c *acpConn) setMode(ctx context.Context, params json.RawMessage) (any, error) {
+	var req acp.SetModeRequest
+	if json.Unmarshal(params, &req) != nil || req.ModeID == "" {
+		return nil, invalidParams()
+	}
+	if _, err := c.mustSee(ctx, req.SessionID); err != nil {
+		return nil, err
+	}
+	if err := c.s.AgentHub.SetMode(ctx, req.SessionID, req.ModeID); err != nil {
+		return nil, agentRPCError(err)
+	}
+	return struct{}{}, nil
 }
 
 // ---- the connection's frontend on one session ----
@@ -674,7 +762,16 @@ type acpPromptResult struct {
 	err    error
 }
 
-type acpPromptWait struct{ ch chan acpPromptResult }
+// acpPromptWait is the prompt a connection waits on; turn is the hub's number of the turn it
+// started (0 until Hub.PromptTurn returned).
+type acpPromptWait struct {
+	ch   chan acpPromptResult
+	turn int
+}
+
+// acpEndsKept is how many recent turn ends a frontend remembers, for a turn that ended
+// before its prompt call returned.
+const acpEndsKept = 16
 
 // acpPerm is a permission request sent to the client and not answered yet.
 type acpPerm struct {
@@ -697,13 +794,14 @@ type acpFrontend struct {
 
 	mu     sync.Mutex
 	waiter *acpPromptWait
+	ends   map[int]acpPromptResult // recent turn ends by turn number
 	perms  map[string]*acpPerm
 }
 
 func newACPFrontend(c *acpConn, sessionID string) *acpFrontend {
 	return &acpFrontend{
 		c: c, sessionID: sessionID, ch: make(chan acphub.Event, acpFrontendBuffer), gone: make(chan struct{}),
-		perms: map[string]*acpPerm{},
+		perms: map[string]*acpPerm{}, ends: map[int]acpPromptResult{},
 	}
 }
 
@@ -738,13 +836,28 @@ func (f *acpFrontend) stop() {
 	if f.detach != nil {
 		f.detach()
 	}
+	f.cancelPrompt()
 	f.stopQuiet()
+}
+
+// cancelPrompt answers the prompt this connection waits on with stop reason cancelled: the
+// client let go of the session (session/close, a re-attach). The session's turn itself is
+// not cancelled.
+func (f *acpFrontend) cancelPrompt() {
+	f.mu.Lock()
+	w := f.waiter
+	f.mu.Unlock()
+	if w != nil {
+		select {
+		case w.ch <- acpPromptResult{result: json.RawMessage(`{"stopReason":"cancelled"}`)}:
+		default:
+		}
+	}
 }
 
 // stopQuiet ends the pump and the open requests without touching the hub attachment.
 func (f *acpFrontend) stopQuiet() {
 	f.goneOnce.Do(func() { close(f.gone) })
-	f.failPrompt(acphub.ErrSessionEnded)
 	f.mu.Lock()
 	perms := f.perms
 	f.perms = map[string]*acpPerm{}
@@ -826,15 +939,9 @@ func (f *acpFrontend) event(ev acphub.Event) bool {
 	return true
 }
 
-// turnEnd answers the prompt this connection is waiting on with the prompt response (or
-// the refusal).
+// turnEnd records a turn's end and answers the prompt this connection waits on when it is
+// that turn's: the end of an earlier turn, still queued behind this one, matches nothing.
 func (f *acpFrontend) turnEnd(ev acphub.Event) {
-	f.mu.Lock()
-	w := f.waiter
-	f.mu.Unlock()
-	if w == nil {
-		return
-	}
 	var res struct {
 		Error json.RawMessage `json:"error"`
 	}
@@ -842,9 +949,29 @@ func (f *acpFrontend) turnEnd(ev acphub.Event) {
 	if json.Unmarshal(ev.Raw, &res) == nil && len(res.Error) > 0 {
 		out = acpPromptResult{err: &acp.RPCError{Code: acp.CodeInternal, Message: "the agent refused the turn"}}
 	}
-	select {
-	case w.ch <- out:
-	default:
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ends[ev.Turn] = out
+	delete(f.ends, ev.Turn-acpEndsKept)
+	if w := f.waiter; w != nil && w.turn != 0 && w.turn == ev.Turn {
+		select {
+		case w.ch <- out:
+		default:
+		}
+	}
+}
+
+// awaitTurn binds the waiter to the turn Hub.PromptTurn started; the turn may have ended
+// already.
+func (f *acpFrontend) awaitTurn(w *acpPromptWait, turn int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	w.turn = turn
+	if out, ok := f.ends[turn]; ok {
+		select {
+		case w.ch <- out:
+		default:
+		}
 	}
 }
 
