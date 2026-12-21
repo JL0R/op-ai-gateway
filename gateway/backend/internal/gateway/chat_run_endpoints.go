@@ -96,6 +96,8 @@ func (s *Server) handleStartChatRun(w http.ResponseWriter, r *http.Request, chat
 		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
 		return
 	}
+	// The agent session binding is server-owned (set by a session start only).
+	req.Settings.AgentSessionID = ""
 	if s.Portal != nil && s.Routes != nil {
 		_, isAgent, err := s.agentChatOf(r.Context(), token, chatID, req)
 		if err != nil {
@@ -156,6 +158,10 @@ func (s *Server) handleChatRunEvents(w http.ResponseWriter, r *http.Request, cha
 		return
 	}
 	if ar := s.agentRuns.get(token.UserID, chatID, runID); ar != nil && s.AgentHub != nil {
+		if _, bound, err := s.boundAgentSession(r.Context(), token, chatID, ar.SessionID); err != nil || !bound {
+			writeJSON(w, http.StatusNotFound, apierror.Response("portal.chat_run_not_found", "run not found", ""))
+			return
+		}
 		s.handleAgentRunEvents(w, r, ar)
 		return
 	}
@@ -242,7 +248,8 @@ func (s *Server) handleCancelChatRun(w http.ResponseWriter, r *http.Request, cha
 		return
 	}
 	if ar := s.agentRuns.get(token.UserID, chatID, runID); ar != nil && s.AgentHub != nil {
-		if status, _, _, _ := ar.view(); status != agentRunRunning {
+		_, bound, err := s.boundAgentSession(r.Context(), token, chatID, ar.SessionID)
+		if status, _, _, _ := ar.view(); err != nil || !bound || status != agentRunRunning {
 			writeJSON(w, http.StatusNotFound, apierror.Response("portal.chat_run_not_found", "run not found", ""))
 			return
 		}

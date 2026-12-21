@@ -317,3 +317,17 @@ func (g *agentRunRegistry) chatActive(userID, chatID string) bool {
 	}
 	return false
 }
+
+// forSession is the user's running run on a session, or nil.
+func (g *agentRunRegistry) forSession(userID, sessionID string) *agentRun {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, r := range g.byID {
+		if r.UserID == userID && r.SessionID == sessionID {
+			if st, _, _, _ := r.view(); st == agentRunRunning {
+				return r
+			}
+		}
+	}
+	return nil
+}

@@ -333,6 +333,10 @@ func (s *Service) authorizeOwnAgentServer(ctx context.Context, principal auth.To
 	return server, nil
 }
 
+// reservedAgentSlugs are path segments under /api/portal/agents that a
+// template slug must not shadow (/agents/sessions/... is the session API).
+var reservedAgentSlugs = map[string]bool{"sessions": true}
+
 // authorizeAgentTemplate loads a template the caller manages and its
 // container. An operator template is managed with the workload right on its
 // server (system scope: every one); a personal template only by its creator.
@@ -506,7 +510,7 @@ func (s *Service) CreateAgentTemplate(ctx context.Context, principal auth.Token,
 		return AgentTemplateDTO{}, err
 	}
 	in.Slug = strings.TrimSpace(in.Slug)
-	if !agentSlugPattern.MatchString(in.Slug) {
+	if !agentSlugPattern.MatchString(in.Slug) || reservedAgentSlugs[in.Slug] {
 		return AgentTemplateDTO{}, ErrAgentSlugInvalid
 	}
 	now := s.clock().UTC()

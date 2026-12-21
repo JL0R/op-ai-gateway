@@ -101,6 +101,8 @@ type chatFakeRelay struct {
 	prompt   func(ctx context.Context, a *chatFakeAgent, req acp.PromptRequest) (any, *acp.RPCError)
 	prompts  chan acp.PromptRequest
 	canceled chan struct{}
+	// dialHook runs at the start of every Dial; an error fails the dial.
+	dialHook func() error
 }
 
 func newChatFakeRelay() *chatFakeRelay {
@@ -108,6 +110,14 @@ func newChatFakeRelay() *chatFakeRelay {
 }
 
 func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]string) (io.ReadWriteCloser, error) {
+	r.mu.Lock()
+	hook := r.dialHook
+	r.mu.Unlock()
+	if hook != nil {
+		if err := hook(); err != nil {
+			return nil, err
+		}
+	}
 	hubSide, agentSide := net.Pipe()
 	a := &chatFakeAgent{prompts: r.prompts, canceled: r.canceled}
 	r.mu.Lock()
@@ -171,6 +181,12 @@ type agentChatEnv struct {
 
 func newAgentChatEnv(t *testing.T) *agentChatEnv {
 	t.Helper()
+	return newAgentChatEnvWith(t, nil)
+}
+
+// newAgentChatEnvWith is newAgentChatEnv with extra service deps.
+func newAgentChatEnvWith(t *testing.T, adjust func(*portal.ServiceDeps)) *agentChatEnv {
+	t.Helper()
 	cipher, err := capture.New(captureDetailKey)
 	if err != nil {
 		t.Fatal(err)
@@ -178,6 +194,9 @@ func newAgentChatEnv(t *testing.T) *agentChatEnv {
 	env := newAgentEndpointEnvWith(t, func(d *portal.ServiceDeps) {
 		d.Chats = store.NewMemoryChatStore(0)
 		d.Cipher = cipher
+		if adjust != nil {
+			adjust(d)
+		}
 	})
 	x := &agentChatEnv{agentEndpointEnv: env, relay: newChatFakeRelay(), logs: &syncBuffer{}}
 	x.svc = x.srv.Portal.(*portal.Service)

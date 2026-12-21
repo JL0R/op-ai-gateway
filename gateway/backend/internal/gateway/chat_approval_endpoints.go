@@ -61,7 +61,7 @@ func (s *Server) handleChatApprovals(w http.ResponseWriter, r *http.Request, cha
 			return
 		}
 		if stored.AgentTemplateID != "" {
-			s.answerAgentApprovals(w, stored, raw)
+			s.answerAgentApprovals(w, r, token, chatID, stored, raw)
 			return
 		}
 	}

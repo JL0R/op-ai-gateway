@@ -5,11 +5,8 @@ package gateway
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"op-ai-gateway/internal/acp"
@@ -21,7 +18,6 @@ import (
 	"op-ai-gateway/internal/store"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -36,8 +32,6 @@ const (
 	// agentChatBackgroundTimeout bounds the work a first run or a task does
 	// after the 201: waiting for the session and sending the prompt.
 	agentChatBackgroundTimeout = 15 * time.Minute
-	agentSSEBuffer             = 64
-	agentSSEHeartbeat          = 25 * time.Second
 	maxAgentTaskBodyBytes      = 1 << 20
 )
 
@@ -62,6 +56,7 @@ var agentSessionErrRows = slices.Concat([]errRow{
 	{err: acphub.ErrPermissionNotFound, status: http.StatusConflict, code: "chat.no_pending_approval", msg: "no pending approval for this call"},
 	{err: acphub.ErrInvalidOption, status: http.StatusBadRequest, code: "chat.approval_option_invalid", msg: "the option is not offered"},
 	{err: acphub.ErrInvalidAnswer, status: http.StatusBadRequest, code: "chat.approval_option_invalid", msg: "the answer must be a JSON object"},
+	{err: acphub.ErrDocumentFull, status: http.StatusConflict, code: "portal.agent_document_full", msg: "the chat document is full; start a new chat"},
 	{err: errAgentPromptInvalid, status: http.StatusBadRequest, code: "agents.prompt_invalid", msg: "the prompt must carry text"},
 	{err: errAgentHubUnavailable, status: http.StatusServiceUnavailable, code: "agents.hub_unavailable", msg: "agent sessions are not available on this server"},
 }, agentTemplateErrRows, portalRunErrRows)
@@ -126,16 +121,15 @@ func (s *Server) startAgentChatRun(w http.ResponseWriter, r *http.Request, token
 		return
 	}
 	if stored.AgentSessionID != "" {
-		sess, err := s.Routes.AgentSessionByID(ctx, stored.AgentSessionID)
+		// Only the caller's own session bound to this very chat is prompted;
+		// any other binding counts as no live session.
+		sess, bound, err := s.boundAgentSession(ctx, token, chatID, stored.AgentSessionID)
 		switch {
-		case err == nil && sess.UserID != token.UserID:
-			writeAgentSessionError(w, portal.ErrChatNotFound)
-			return
-		case err == nil && sess.State != routing.AgentStateEnded && sess.State != routing.AgentStateFailed:
-			s.promptAgentChat(w, r, token, chatID, sess.ID, blocks)
-			return
-		case err != nil && !isStoreNotFound(err):
+		case err != nil:
 			writeAgentSessionError(w, err)
+			return
+		case bound && agentSessionLive(sess):
+			s.promptAgentChat(w, r, token, chatID, sess.ID, blocks)
 			return
 		case !req.NewSession:
 			writeAgentSessionError(w, acphub.ErrSessionEnded)
@@ -170,6 +164,33 @@ func (s *Server) startAgentChatRun(w http.ResponseWriter, r *http.Request, token
 	run := s.agentRuns.add(token.UserID, chatID, row.ID)
 	go s.agentFirstTurn(run, wait, blocks)
 	writeJSON(w, http.StatusCreated, startRunResponse{RunID: run.ID, ChatID: chatID, Status: agentRunRunning, Kind: "agent"})
+}
+
+// boundAgentSession is the hub session an agent chat names, when it belongs to
+// the caller and is bound to exactly this chat; bound is false for every other
+// case (no session, an unknown one, another user's, another chat's), so a
+// chat document can never point an operation at a session it does not own.
+// Every agent operation on a chat goes through it: prompts, approvals and
+// elicitation answers, cancel, stream attach and the stop before a delete.
+func (s *Server) boundAgentSession(ctx context.Context, token auth.Token, chatID, sessionID string) (routing.AgentSession, bool, error) {
+	if sessionID == "" || token.UserID == "" || s.Routes == nil {
+		return routing.AgentSession{}, false, nil
+	}
+	sess, err := s.Routes.AgentSessionByID(ctx, sessionID)
+	if isStoreNotFound(err) {
+		return routing.AgentSession{}, false, nil
+	}
+	if err != nil {
+		return routing.AgentSession{}, false, err
+	}
+	if sess.UserID != token.UserID || sess.ChatID != chatID {
+		return routing.AgentSession{}, false, nil
+	}
+	return sess, true, nil
+}
+
+func agentSessionLive(sess routing.AgentSession) bool {
+	return sess.State != routing.AgentStateEnded && sess.State != routing.AgentStateFailed
 }
 
 func isStoreNotFound(err error) bool {
@@ -268,8 +289,13 @@ type agentApprovalRequest struct {
 }
 
 // answerAgentApprovals answers the agent's pending requests; the first answer
-// wins (an answered request is 409 chat.no_pending_approval).
-func (s *Server) answerAgentApprovals(w http.ResponseWriter, stored portal.ChatRunSettings, raw []byte) {
+// wins (an answered request is 409 chat.no_pending_approval). Only the chat's
+// owner answers, and only on the session bound to this chat: any other
+// binding answers 409 chat.no_pending_approval like an unknown request.
+func (s *Server) answerAgentApprovals(w http.ResponseWriter, r *http.Request, token auth.Token, chatID string, stored portal.ChatRunSettings, raw []byte) {
+	if !s.requireAgentsModule(w, r) {
+		return
+	}
 	if s.AgentHub == nil {
 		writeAgentSessionError(w, errAgentHubUnavailable)
 		return
@@ -279,7 +305,12 @@ func (s *Server) answerAgentApprovals(w http.ResponseWriter, stored portal.ChatR
 		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
 		return
 	}
-	if len(req.Decisions) == 0 || stored.AgentSessionID == "" {
+	sess, bound, err := s.boundAgentSession(r.Context(), token, chatID, stored.AgentSessionID)
+	if err != nil {
+		writeAgentSessionError(w, err)
+		return
+	}
+	if len(req.Decisions) == 0 || !bound {
 		writeAgentSessionError(w, acphub.ErrPermissionNotFound)
 		return
 	}
@@ -287,9 +318,9 @@ func (s *Server) answerAgentApprovals(w http.ResponseWriter, stored portal.ChatR
 	for _, d := range req.Decisions {
 		var err error
 		if len(d.Response) > 0 {
-			err = s.AgentHub.AnswerElicitation(stored.AgentSessionID, d.CallID, d.Response, from)
+			err = s.AgentHub.AnswerElicitation(sess.ID, d.CallID, d.Response, from)
 		} else {
-			err = s.AgentHub.AnswerPermission(stored.AgentSessionID, d.CallID, d.OptionID, from)
+			err = s.AgentHub.AnswerPermission(sess.ID, d.CallID, d.OptionID, from)
 		}
 		if err != nil {
 			writeAgentSessionError(w, err)
@@ -297,373 +328,6 @@ func (s *Server) answerAgentApprovals(w http.ResponseWriter, stored portal.ChatR
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// ---- run events ----
-
-// sseFrontend is one SSE stream attached to a session.
-type sseFrontend struct {
-	id       acphub.FrontendID
-	ch       chan acphub.Event
-	gone     chan struct{}
-	dropped  chan struct{}
-	dropOnce sync.Once
-}
-
-func newSSEFrontend() *sseFrontend {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return &sseFrontend{
-		id: acphub.FrontendID(agentSSEFrontendPrefix + hex.EncodeToString(b[:])), ch: make(chan acphub.Event, agentSSEBuffer),
-		gone: make(chan struct{}), dropped: make(chan struct{}),
-	}
-}
-
-func (f *sseFrontend) ID() acphub.FrontendID { return f.id }
-
-func (f *sseFrontend) Deliver(e acphub.Event) {
-	select {
-	case f.ch <- e:
-	case <-f.gone:
-	}
-}
-
-// Dropped: the hub dropped the stream for falling behind; the handler closes
-// it so the browser reconnects and attaches again for a fresh snapshot.
-func (f *sseFrontend) Dropped() { f.dropOnce.Do(func() { close(f.dropped) }) }
-
-type agentPendingDTO struct {
-	RequestID string          `json:"request_id"`
-	Kind      string          `json:"kind"`
-	Params    json.RawMessage `json:"params"`
-}
-
-type agentLiveDTO struct {
-	Updates []json.RawMessage `json:"updates"`
-}
-
-type agentSnapshotDTO struct {
-	Kind          string            `json:"kind"`
-	Status        string            `json:"status"`
-	SessionID     string            `json:"session_id"`
-	State         string            `json:"state"`
-	EndReason     string            `json:"end_reason,omitempty"`
-	ConfigOptions json.RawMessage   `json:"config_options,omitempty"`
-	Pending       []agentPendingDTO `json:"pending"`
-	Live          *agentLiveDTO     `json:"live,omitempty"`
-	ElapsedMs     int64             `json:"elapsed_ms"`
-}
-
-type agentDoneDTO struct {
-	Kind       string `json:"kind"`
-	Status     string `json:"status"`
-	StopReason string `json:"stop_reason,omitempty"`
-	Error      string `json:"error,omitempty"`
-	EndReason  string `json:"end_reason,omitempty"`
-	ElapsedMs  int64  `json:"elapsed_ms"`
-}
-
-// handleAgentRunEvents streams an agent chat run: a snapshot (state, pending
-// requests, the live turn), then agent_update, agent_permission,
-// agent_elicitation, agent_permission_resolved and agent_state as they happen,
-// and done when the turn ends (with its stop reason) or the session ends. A
-// stream the hub drops for being slow is closed without done: the browser
-// reconnects.
-func (s *Server) handleAgentRunEvents(w http.ResponseWriter, r *http.Request, run *agentRun) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeJSON(w, http.StatusInternalServerError, apierror.Response("usage.stream_unsupported", "streaming unsupported", ""))
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-
-	f := newSSEFrontend()
-	defer close(f.gone)
-	snap, detach, err := s.AgentHub.Attach(run.SessionID, f)
-	if err == nil {
-		defer detach()
-	} else {
-		snap = acphub.Snapshot{SessionID: run.SessionID, State: routing.AgentStateEnded}
-		if row, rerr := s.Routes.AgentSessionByID(r.Context(), run.SessionID); rerr == nil {
-			snap.State, snap.EndReason = row.State, row.EndReason
-		}
-	}
-	status, _, _, elapsed := run.view()
-	if !writeAgentEvent(w, flusher, "snapshot", agentSnapshot(snap, status, elapsed)) {
-		return
-	}
-	if status != agentRunRunning || err != nil {
-		writeAgentEvent(w, flusher, "done", agentDone(run, snap.EndReason))
-		return
-	}
-	heartbeat := time.NewTicker(agentSSEHeartbeat)
-	defer heartbeat.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-f.dropped:
-			return
-		case ev := <-f.ch:
-			if !s.writeAgentHubEvent(w, flusher, run, ev) {
-				return
-			}
-		case <-heartbeat.C:
-			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
-				return
-			}
-			flusher.Flush()
-		}
-	}
-}
-
-func agentSnapshot(snap acphub.Snapshot, status string, elapsed int64) agentSnapshotDTO {
-	d := agentSnapshotDTO{
-		Kind: "agent", Status: status, SessionID: snap.SessionID, State: snap.State, EndReason: snap.EndReason,
-		ConfigOptions: snap.ConfigOptions, Pending: []agentPendingDTO{}, ElapsedMs: elapsed,
-	}
-	for _, p := range snap.Pending {
-		d.Pending = append(d.Pending, agentPendingDTO{RequestID: p.RequestID, Kind: p.Kind, Params: p.Raw})
-	}
-	if snap.Live != nil {
-		d.Live = &agentLiveDTO{Updates: snap.Live.Updates}
-		if d.Live.Updates == nil {
-			d.Live.Updates = []json.RawMessage{}
-		}
-	}
-	return d
-}
-
-func agentDone(run *agentRun, endReason string) agentDoneDTO {
-	status, stopReason, errMsg, elapsed := run.view()
-	if status == agentRunRunning {
-		status = agentRunCanceled
-	}
-	return agentDoneDTO{Kind: "agent", Status: status, StopReason: stopReason, Error: errMsg, EndReason: endReason, ElapsedMs: elapsed}
-}
-
-// writeAgentHubEvent writes one hub event; false ends the stream (after done,
-// or a failed write).
-func (s *Server) writeAgentHubEvent(w http.ResponseWriter, flusher http.Flusher, run *agentRun, ev acphub.Event) bool {
-	switch ev.Kind {
-	case acphub.EventAgentUpdate:
-		return writeAgentEvent(w, flusher, "agent_update", map[string]any{"update": ev.Raw})
-	case acphub.EventPermission, acphub.EventElicitation:
-		return writeAgentEvent(w, flusher, ev.Kind, map[string]any{"request_id": ev.RequestID, "params": ev.Raw})
-	case acphub.EventPermissionResolved:
-		var res struct {
-			Outcome json.RawMessage `json:"outcome"`
-		}
-		_ = json.Unmarshal(ev.Raw, &res)
-		return writeAgentEvent(w, flusher, ev.Kind, map[string]any{"request_id": ev.RequestID, "outcome": res.Outcome})
-	case acphub.EventState:
-		var detail struct {
-			Detail string `json:"detail"`
-		}
-		_ = json.Unmarshal(ev.Raw, &detail)
-		if !writeAgentEvent(w, flusher, ev.Kind, map[string]any{"state": ev.State, "end_reason": ev.EndReason, "detail": detail.Detail}) {
-			return false
-		}
-		if ev.State == routing.AgentStateEnded || ev.State == routing.AgentStateFailed {
-			writeAgentEvent(w, flusher, "done", agentDone(run, ev.EndReason))
-			return false
-		}
-		return true
-	case acphub.EventTurnEnd:
-		var res struct {
-			StopReason string          `json:"stopReason"`
-			Error      json.RawMessage `json:"error"`
-		}
-		_ = json.Unmarshal(ev.Raw, &res)
-		done := agentDoneDTO{Kind: "agent", Status: agentRunCompleted, StopReason: res.StopReason}
-		switch {
-		case len(res.Error) > 0:
-			done.Status, done.Error = agentRunError, "the agent refused the turn"
-		case res.StopReason == acp.StopCancelled:
-			done.Status = agentRunCanceled
-		}
-		_, _, _, done.ElapsedMs = run.view()
-		writeAgentEvent(w, flusher, "done", done)
-		return false
-	default:
-		return true
-	}
-}
-
-func writeAgentEvent(w http.ResponseWriter, flusher http.Flusher, name string, v any) bool {
-	payload, err := json.Marshal(v)
-	if err != nil {
-		return false
-	}
-	if _, err := io.WriteString(w, "event: "+name+"\ndata: "+string(payload)+"\n\n"); err != nil {
-		return false
-	}
-	flusher.Flush()
-	return true
-}
-
-// ---- the session API ----
-
-// handlePortalAgentSessions backs GET /api/portal/agents/sessions: the
-// caller's sessions; ?all=1 the sessions of the templates it manages, metadata
-// only.
-func (s *Server) handlePortalAgentSessions(w http.ResponseWriter, r *http.Request) {
-	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
-	if !ok || !s.requireAgentsModule(w, r) {
-		return
-	}
-	if !requireMethod(w, r, http.MethodGet) {
-		return
-	}
-	list, err := s.Portal.ListAgentSessions(r.Context(), token, r.URL.Query().Get("all") == "1")
-	if err != nil {
-		writeAgentSessionError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, list)
-}
-
-// handlePortalAgentSessionItem backs GET /api/portal/agents/sessions/{id} and
-// POST /api/portal/agents/sessions/{id}/stop (the owner, or a manager of the
-// template for a force stop).
-func (s *Server) handlePortalAgentSessionItem(w http.ResponseWriter, r *http.Request) {
-	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
-	if !ok || !s.requireAgentsModule(w, r) {
-		return
-	}
-	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, pathPortalAgentSessions+"/"), "/"), "/")
-	switch {
-	case len(parts) == 1 && parts[0] != "":
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		dto, err := s.Portal.GetAgentSession(r.Context(), token, parts[0])
-		if err != nil {
-			writeAgentSessionError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, dto)
-	case len(parts) == 2 && parts[0] != "" && parts[1] == "stop":
-		if !requireMethod(w, r, http.MethodPost) {
-			return
-		}
-		s.stopAgentSession(w, r, token, parts[0])
-	default:
-		writeJSON(w, http.StatusNotFound, apierror.Response("portal.not_found", "not found", ""))
-	}
-}
-
-func (s *Server) stopAgentSession(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
-	sess, err := s.Portal.AuthorizeAgentSessionStop(r.Context(), token, id)
-	if err != nil {
-		writeAgentSessionError(w, err)
-		return
-	}
-	if sess.State == routing.AgentStateEnded || sess.State == routing.AgentStateFailed {
-		writeAgentSessionError(w, acphub.ErrSessionEnded)
-		return
-	}
-	if s.AgentHub == nil {
-		writeAgentSessionError(w, errAgentHubUnavailable)
-		return
-	}
-	if err := s.AgentHub.Stop(r.Context(), sess.ID, routing.AgentEndUserStopped); err != nil {
-		writeAgentSessionError(w, err)
-		return
-	}
-	dto, err := s.Portal.GetAgentSession(r.Context(), token, sess.ID)
-	if err != nil {
-		writeAgentSessionError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, dto)
-}
-
-// agentTaskRequest is POST /api/portal/agents/{slug}/tasks (spec §8).
-type agentTaskRequest struct {
-	Prompt        string                 `json:"prompt"`
-	Repo          *portal.AgentRepoInput `json:"repo"`
-	ParentTokenID string                 `json:"parent_token_id"`
-	VaultEntryIDs *[]string              `json:"vault_entry_ids"`
-}
-
-// handleAgentTask starts a task run: a session with its own chat that gets the
-// prompt and ends task_done when the turn ends. 201 {session_id, chat_id}.
-func (s *Server) handleAgentTask(w http.ResponseWriter, r *http.Request, token auth.Token, slug string) {
-	if !requireMethod(w, r, http.MethodPost) {
-		return
-	}
-	if s.AgentHub == nil {
-		writeAgentSessionError(w, errAgentHubUnavailable)
-		return
-	}
-	raw, ok := readRawJSONLimit(w, r, maxAgentTaskBodyBytes)
-	if !ok {
-		return
-	}
-	var req agentTaskRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
-		return
-	}
-	text := strings.TrimSpace(req.Prompt)
-	if text == "" {
-		writeAgentSessionError(w, errAgentPromptInvalid)
-		return
-	}
-	ctx := r.Context()
-	tpl, err := s.Routes.AgentTemplateBySlug(ctx, slug)
-	if err != nil {
-		if isStoreNotFound(err) {
-			err = portal.ErrAgentNotFound
-		}
-		writeAgentSessionError(w, err)
-		return
-	}
-	plan, err := s.Portal.PrepareAgentStart(ctx, token, portal.AgentStartInput{
-		TemplateID: tpl.ID, Repo: req.Repo, ParentTokenID: req.ParentTokenID, VaultEntryIDs: req.VaultEntryIDs,
-	})
-	if err != nil {
-		writeAgentSessionError(w, err)
-		return
-	}
-	chatID, err := s.Portal.CreateAgentChat(ctx, token, text, portal.ChatRunSettings{AgentTemplateID: tpl.ID, RunAsTokenID: plan.ParentTokenID})
-	if err != nil {
-		writeAgentSessionError(w, err)
-		return
-	}
-	row, wait, err := s.launchAgentSession(ctx, token, plan, chatID, routing.AgentOriginTask)
-	if err != nil {
-		if derr := s.Portal.DeleteChat(context.WithoutCancel(ctx), token, chatID); derr != nil {
-			slog.Warn("agents: drop the chat of a task that did not start", "chat", chatID, "error", derr)
-		}
-		writeAgentSessionError(w, err)
-		return
-	}
-	go s.agentTaskTurn(row.ID, chatID, wait, []acp.ContentBlock{{Type: "text", Text: text}})
-	writeJSON(w, http.StatusCreated, map[string]string{"session_id": row.ID, "chat_id": chatID})
-}
-
-// agentTaskTurn waits for the task's session and sends its prompt; the hub
-// ends the session when the turn ends. A failure is written into the chat and
-// ends the session.
-func (s *Server) agentTaskTurn(sessionID, chatID string, wait func(context.Context) (routing.AgentSession, error), blocks []acp.ContentBlock) {
-	ctx, cancel := context.WithTimeout(context.Background(), agentChatBackgroundTimeout)
-	defer cancel()
-	from := acphub.FrontendID(agentTaskFrontendID + sessionID)
-	_, err := wait(ctx)
-	if err == nil {
-		err = s.AgentHub.Prompt(ctx, sessionID, from, blocks)
-	}
-	if err == nil {
-		return
-	}
-	s.recordAgentFailure(ctx, chatID, from, blocks, agentStartFailure(err))
-	s.stopAgentSessionAsync(sessionID, routing.AgentEndTaskDone)
 }
 
 // stopAgentChatSession stops the live session of an agent chat before the chat
@@ -676,14 +340,9 @@ func (s *Server) stopAgentChatSession(ctx context.Context, token auth.Token, cha
 	if err != nil || stored.AgentSessionID == "" {
 		return err
 	}
-	sess, err := s.Routes.AgentSessionByID(ctx, stored.AgentSessionID)
-	switch {
-	case isStoreNotFound(err):
-		return nil
-	case err != nil:
+	sess, bound, err := s.boundAgentSession(ctx, token, chatID, stored.AgentSessionID)
+	if err != nil || !bound || !agentSessionLive(sess) {
 		return err
-	case sess.UserID != token.UserID || sess.State == routing.AgentStateEnded || sess.State == routing.AgentStateFailed:
-		return nil
 	}
 	err = s.AgentHub.Stop(ctx, sess.ID, routing.AgentEndUserStopped)
 	if errors.Is(err, acphub.ErrSessionEnded) || errors.Is(err, acphub.ErrSessionNotFound) {

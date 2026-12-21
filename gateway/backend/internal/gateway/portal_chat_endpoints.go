@@ -4,11 +4,13 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"strings"
 )
@@ -87,6 +89,8 @@ func (s *Server) handlePortalChatItem(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleteMessageAudio(w, r, chatID, parts[2])
 	case len(parts) == 3 && parts[1] == "audio" && parts[2] == "prune": // /{id}/audio/prune
 		s.handlePruneChatAudio(w, r, chatID)
+	case len(parts) == 2 && parts[1] == "events": // /{id}/events (an agent chat's session)
+		s.handleAgentChatEvents(w, r, chatID)
 	case len(parts) == 2 && parts[1] == "approvals": // /{id}/approvals
 		s.handleChatApprovals(w, r, chatID)
 	case len(parts) == 2 && parts[1] == "mcp-servers": // /{id}/mcp-servers
@@ -131,7 +135,7 @@ func (s *Server) handlePortalChatSingle(w http.ResponseWriter, r *http.Request, 
 		// because the row lives once in sharedErrorMap (error_map.go), read by
 		// both mappers. The two audio mutations (portal_chat_audio_endpoints.go)
 		// rewrite the document the same way and share this guard.
-		if s.chatRunActive(token.UserID, id) {
+		if s.chatRunActive(r.Context(), token.UserID, id) {
 			writePortalChatError(w, ErrRunAlreadyActive)
 			return
 		}
@@ -181,8 +185,36 @@ func (s *Server) handlePortalChatSingle(w http.ResponseWriter, r *http.Request, 
 //
 // The check and the write that follows it are not one atomic step: a run started
 // between them is not seen. That window is the one PUT has always had.
-func (s *Server) chatRunActive(userID, chatID string) bool {
-	return (s.ChatRuns != nil && s.ChatRuns.Get(userID, chatID) != nil) || s.agentRuns.chatActive(userID, chatID)
+//
+// An agent chat counts as active while its session runs a turn, whoever sent
+// the prompt (a portal run, a task, an ACP client): the hub rewrites the
+// document on every checkpoint, so a whole-document write would race it. The
+// lookup goes by the user's sessions, never by the chat's (client-written)
+// settings.
+func (s *Server) chatRunActive(ctx context.Context, userID, chatID string) bool {
+	if (s.ChatRuns != nil && s.ChatRuns.Get(userID, chatID) != nil) || s.agentRuns.chatActive(userID, chatID) {
+		return true
+	}
+	return s.agentChatPrompting(ctx, userID, chatID)
+}
+
+// agentChatPrompting reports whether one of the user's sessions bound to chatID
+// runs a turn. A failed read counts as prompting (the write is refused, not
+// raced).
+func (s *Server) agentChatPrompting(ctx context.Context, userID, chatID string) bool {
+	if s.Routes == nil || userID == "" {
+		return false
+	}
+	rows, err := s.Routes.AgentSessionsByUser(ctx, userID)
+	if err != nil {
+		return true
+	}
+	for _, r := range rows {
+		if r.ChatID == chatID && (r.State == routing.AgentStatePrompting || r.State == routing.AgentStateAwaitingPermission) {
+			return true
+		}
+	}
+	return false
 }
 
 // portalChatErrRows are writePortalChatError's mapper-specific rows (checked

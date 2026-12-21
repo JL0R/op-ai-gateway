@@ -143,7 +143,17 @@ func (s *Service) TokenCoversTemplate(ctx context.Context, tok auth.Token, templ
 // usableAgentTemplates is the set of templates principal may start, before the
 // DTO is built; the module switch and the principal kind are checked here.
 func (s *Service) usableAgentTemplates(ctx context.Context, principal auth.Token) ([]routing.AgentTemplate, map[string]routing.WorkloadContainer, error) {
-	if !s.AgentsEnabled(ctx) || principal.IsService() {
+	if !s.AgentsEnabled(ctx) {
+		return nil, nil, nil
+	}
+	return s.usableAgentTemplatesModuleOn(ctx, principal)
+}
+
+// usableAgentTemplatesModuleOn is usableAgentTemplates for a caller that has
+// already read the module switch itself (the parent check, which must tell a
+// failed read from a definite "off").
+func (s *Service) usableAgentTemplatesModuleOn(ctx context.Context, principal auth.Token) ([]routing.AgentTemplate, map[string]routing.WorkloadContainer, error) {
+	if principal.IsService() {
 		return nil, nil, nil
 	}
 	templates, err := s.routes.AgentTemplates(ctx)

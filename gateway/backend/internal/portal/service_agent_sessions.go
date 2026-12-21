@@ -146,11 +146,14 @@ func (s *Service) PrepareAgentStart(ctx context.Context, principal auth.Token, i
 }
 
 // usableTemplate looks templateID up among the templates principal may start.
+// Its callers have read the module switch already (raw, so a failed read is
+// an error there): it does not check it again, since the cached second read
+// would turn a failed read into an empty list, a definite "not usable".
 func (s *Service) usableTemplate(ctx context.Context, principal auth.Token, templateID string) (routing.AgentTemplate, bool, error) {
 	if templateID == "" {
 		return routing.AgentTemplate{}, false, nil
 	}
-	usable, _, err := s.usableAgentTemplates(ctx, principal)
+	usable, _, err := s.usableAgentTemplatesModuleOn(ctx, principal)
 	if err != nil {
 		return routing.AgentTemplate{}, false, err
 	}
@@ -203,10 +206,16 @@ func agentStartRepo(plan *AgentStartPlan, tpl routing.AgentTemplate, in *AgentRe
 // with gateway:use, and its agent_access still covers the template. Only such
 // definite answers are false; a read that failed is an error (the hub then
 // skips the decision instead of ending the session parent_locked). While the
-// agents module is off the answer is an error too: that end is
-// module_disabled, not parent_locked.
+// agents module is definitely off the answer is ErrAgentsModuleDisabled: that
+// end is module_disabled, not parent_locked. A settings read that failed is a
+// plain error, which only skips this check (the raw read, not the fail-closed
+// AgentsEnabled).
 func (s *Service) AgentParentUsable(ctx context.Context, sess routing.AgentSession) (bool, error) {
-	if !s.AgentsEnabled(ctx) {
+	enabled, err := s.readAgentsModule(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !enabled {
 		return false, ErrAgentsModuleDisabled
 	}
 	record, err := s.tokens.TokenByID(ctx, sess.ParentTokenID)
@@ -348,7 +357,7 @@ func (s *Service) newAgentSessionNames() *agentSessionNames {
 
 // ListAgentSessions lists the caller's own sessions, newest first. With all,
 // it lists instead the sessions of every template the caller manages (system
-// scope: every template) as metadata only: no chat id.
+// scope: every template, personal ones included) as metadata only: no chat id.
 func (s *Service) ListAgentSessions(ctx context.Context, principal auth.Token, all bool) ([]AgentSessionDTO, error) {
 	if err := s.RequireAgentsModule(ctx); err != nil {
 		return nil, err
@@ -368,7 +377,7 @@ func (s *Service) ListAgentSessions(ctx context.Context, principal auth.Token, a
 		}
 		return out, nil
 	}
-	managed, err := s.managedAgentTemplateIDs(ctx, principal)
+	managed, err := s.sessionListTemplateIDs(ctx, principal)
 	if err != nil {
 		return nil, err
 	}
@@ -388,8 +397,8 @@ func (s *Service) ListAgentSessions(ctx context.Context, principal auth.Token, a
 }
 
 // GetAgentSession is one session: the owner sees it whole (with the last
-// turn's stop reason from the chat), a manager of its template sees its
-// metadata; anything else is ErrAgentSessionNotFound.
+// turn's stop reason from the chat), a manager of its template or a system
+// admin sees its metadata; anything else is ErrAgentSessionNotFound.
 func (s *Service) GetAgentSession(ctx context.Context, principal auth.Token, id string) (AgentSessionDTO, error) {
 	if err := s.RequireAgentsModule(ctx); err != nil {
 		return AgentSessionDTO{}, err
@@ -406,7 +415,7 @@ func (s *Service) GetAgentSession(ctx context.Context, principal auth.Token, id 
 }
 
 // AuthorizeAgentSessionStop returns the session when principal may stop it:
-// its owner, or a manager of its template (a force stop).
+// its owner, a manager of its template, or a system admin (a force stop).
 func (s *Service) AuthorizeAgentSessionStop(ctx context.Context, principal auth.Token, id string) (routing.AgentSession, error) {
 	if err := s.RequireAgentsModule(ctx); err != nil {
 		return routing.AgentSession{}, err
@@ -428,6 +437,10 @@ func (s *Service) authorizeAgentSession(ctx context.Context, principal auth.Toke
 	if principal.UserID != "" && sess.UserID == principal.UserID {
 		return sess, true, nil
 	}
+	if isSystem(principal) {
+		// Admins see every session (personal templates included), as metadata.
+		return sess, false, nil
+	}
 	if _, _, err := s.authorizeAgentTemplate(ctx, principal, sess.TemplateID); err != nil {
 		if errors.Is(err, ErrAgentNotFound) {
 			return routing.AgentSession{}, false, ErrAgentSessionNotFound
@@ -435,6 +448,24 @@ func (s *Service) authorizeAgentSession(ctx context.Context, principal auth.Toke
 		return routing.AgentSession{}, false, err
 	}
 	return sess, false, nil
+}
+
+// sessionListTemplateIDs are the templates whose sessions ?all=1 lists: every
+// template for a system admin (spec §11 "admins: all, metadata only",
+// personal templates included), else the templates principal manages.
+func (s *Service) sessionListTemplateIDs(ctx context.Context, principal auth.Token) (map[string]bool, error) {
+	if !isSystem(principal) {
+		return s.managedAgentTemplateIDs(ctx, principal)
+	}
+	templates, err := s.routes.AgentTemplates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(templates))
+	for _, t := range templates {
+		out[t.ID] = true
+	}
+	return out, nil
 }
 
 // managedAgentTemplateIDs is the set of templates principal manages (see

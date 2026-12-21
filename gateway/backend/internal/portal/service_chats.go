@@ -170,7 +170,7 @@ func (s *Service) CreateChat(ctx context.Context, owner auth.Token, req CreateCh
 	if err != nil {
 		return ChatDTO{}, err
 	}
-	content := normalizeChatContent(req.Content)
+	content := pinAgentChatSettings(normalizeChatContent(req.Content), nil)
 	keyVersion, blob, err := s.sealChat(content)
 	if err != nil {
 		return ChatDTO{}, err
@@ -251,7 +251,12 @@ func (s *Service) SaveChat(ctx context.Context, owner auth.Token, id string, req
 	}
 	var content json.RawMessage
 	if req.Content != nil {
-		content = normalizeChatContent(*req.Content)
+		// The agent session binding is server-owned: the stored one survives.
+		stored, err := s.openChat(row)
+		if err != nil {
+			return ChatDTO{}, err
+		}
+		content = pinAgentChatSettings(normalizeChatContent(*req.Content), stored)
 	} else {
 		content, err = s.openChat(row)
 		if err != nil {

@@ -261,3 +261,53 @@ func (k AgentChatSink) Commit(ctx context.Context, chatID string, final acphub.C
 }
 
 var _ acphub.ChatSink = AgentChatSink{}
+
+// pinAgentChatSettings applies the server-owned agent binding to a chat
+// document a client wrote (POST and PUT /chats): agent_session_id is never
+// taken from the client, and once stored names a session its
+// agent_session_id and agent_template_id are kept as they are. Only the
+// session start (BindAgentChat) sets them. Content that is no JSON object is
+// returned as is; so is content that needs no change.
+func pinAgentChatSettings(content, stored json.RawMessage) json.RawMessage {
+	var storedSettings struct {
+		Settings struct {
+			AgentTemplateID string `json:"agent_template_id"`
+			AgentSessionID  string `json:"agent_session_id"`
+		} `json:"settings"`
+	}
+	if len(stored) > 0 {
+		_ = json.Unmarshal(stored, &storedSettings) // tolerant: unreadable is unbound
+	}
+	bound := storedSettings.Settings.AgentSessionID
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(content, &doc); err != nil || doc == nil {
+		return content
+	}
+	settings := map[string]json.RawMessage{}
+	if raw, ok := doc["settings"]; ok {
+		if err := json.Unmarshal(raw, &settings); err != nil || settings == nil {
+			if bound == "" {
+				return content
+			}
+			settings = map[string]json.RawMessage{}
+		}
+	}
+	_, forged := settings["agent_session_id"]
+	if !forged && bound == "" {
+		return content
+	}
+	delete(settings, "agent_session_id")
+	if bound != "" {
+		settings["agent_session_id"], _ = json.Marshal(bound)
+		settings["agent_template_id"], _ = json.Marshal(storedSettings.Settings.AgentTemplateID)
+	}
+	var err error
+	if doc["settings"], err = json.Marshal(settings); err != nil {
+		return content
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return content
+	}
+	return out
+}

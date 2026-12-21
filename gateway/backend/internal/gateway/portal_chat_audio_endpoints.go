@@ -54,7 +54,7 @@ func (s *Server) handleDeleteMessageAudio(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusNotFound, apierror.Response("portal.chat_not_found", "chat not found", ""))
 		return
 	}
-	if s.chatRunActive(token.UserID, chatID) {
+	if s.chatRunActive(r.Context(), token.UserID, chatID) {
 		writePortalChatError(w, ErrRunAlreadyActive)
 		return
 	}
@@ -84,7 +84,7 @@ func (s *Server) handlePruneChatAudio(w http.ResponseWriter, r *http.Request, ch
 		writeJSON(w, http.StatusNotFound, apierror.Response("portal.chat_not_found", "chat not found", ""))
 		return
 	}
-	if s.chatRunActive(token.UserID, chatID) {
+	if s.chatRunActive(r.Context(), token.UserID, chatID) {
 		writePortalChatError(w, ErrRunAlreadyActive)
 		return
 	}
