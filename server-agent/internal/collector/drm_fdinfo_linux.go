@@ -122,15 +122,17 @@ func readDRMClients(procRoot string, pid int) []drmClient {
 
 // probeDRMFdinfo reports whether this kernel's amdgpu fdinfo carries
 // drm-memory-vram: it opens the first amdgpu render node the agent may open,
-// reads its own fdinfo for that fd and closes it again. False -- no amdgpu
-// render node, none openable, or no parseable key -- selects the KFD fallback.
-func probeDRMFdinfo() bool {
+// reads its own fdinfo for that fd and closes it again. decided is true when a
+// node could be opened, so fdinfo is the kernel's answer; with no amdgpu render
+// node, or none openable (not created yet, or udev has not yet applied its
+// group and mode), nothing is decided and amdSource asks again later.
+func probeDRMFdinfo() (fdinfo, decided bool) {
 	for _, node := range amdgpuRenderNodes(devDRIDir, sysClassDRM) {
 		if ok, opened := probeRenderNode(node); opened {
-			return ok
+			return ok, true
 		}
 	}
-	return false
+	return false, false
 }
 
 // amdgpuRenderNodes lists devDir's render nodes whose

@@ -7,9 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"testing"
 )
 
@@ -100,23 +98,21 @@ func TestNonWindowsMeasurerArmKeepsComputeApps(t *testing.T) {
 }
 
 // TestNewVRAMMeasurerNilWithoutNvidiaSMI holds on every platform and for both
-// arms wherever no GPU source exists: without nvidia-smi (and, on Linux,
-// without KFD or an amdgpu render node) there is no way to attribute a
-// measurement to a GPU index at all, so the constructor must return a nil
-// Measure rather than a measurer that fails every call. Measurement is a hardware capability, not a negotiated feature
-// (design doc §5) -- SetMeasurer(nil) is NewManager's own default and leaves
-// the operator's estimates standing.
+// arms wherever no GPU source can exist: without nvidia-smi (and, on Linux,
+// without rocm-smi, whose AMD collector alone publishes the PCI join every AMD
+// answer needs) there is no way to attribute a measurement to a GPU index at
+// all, so the constructor must return a nil Measure rather than a measurer
+// that fails every call. Measurement is a hardware capability, not a
+// negotiated feature (design doc §5) -- SetMeasurer(nil) is NewManager's own
+// default and leaves the operator's estimates standing.
 func TestNewVRAMMeasurerNilWithoutNvidiaSMI(t *testing.T) {
 	if _, err := exec.LookPath(nvidiaSMI); err == nil {
 		t.Skip("nvidia-smi is present on this host; nothing to prove here")
 	}
-	if _, err := os.Stat(filepath.Join(kfdRoot, "proc")); err == nil {
-		t.Skip("KFD sysfs is present on this host; the Linux fallback may measure from it")
-	}
-	if _, err := os.Stat("/dev/dri"); err == nil {
-		t.Skip("DRM devices are present on this host; the Linux fallback may measure from amdgpu fdinfo")
+	if _, err := exec.LookPath("rocm-smi"); err == nil {
+		t.Skip("rocm-smi is present on this host; the Linux fallback may measure AMD GPUs")
 	}
 	if f := NewVRAMMeasurer(); f.Measure != nil {
-		t.Fatal("NewVRAMMeasurer().Measure = non-nil without nvidia-smi on PATH or KFD sysfs, want nil")
+		t.Fatal("NewVRAMMeasurer().Measure = non-nil without nvidia-smi or rocm-smi on PATH, want nil")
 	}
 }

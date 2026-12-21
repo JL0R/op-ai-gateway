@@ -532,6 +532,33 @@ func TestVRAMBootstrapNotGrantedWithoutVMFinder(t *testing.T) {
 	}
 }
 
+// TestVRAMBootstrapNotGrantedWhileNothingIsMeasurable: an installed measurer
+// that can measure nothing yet -- a Linux AMD host whose driver has not come up,
+// or never will (rocm-smi installed, no usable GPU) -- captures no figure, so
+// the one-shot eviction it exists for is not granted until a source reports in.
+// Without a readiness check the installed measurer alone decides.
+func TestVRAMBootstrapNotGrantedWhileNothingIsMeasurable(t *testing.T) {
+	ns := Spec{ID: "N", RAMMB: 1000, GPUs: []SpecGPU{{Index: 0}}}
+	nst := &specState{spec: ns, state: StateStopped}
+	o := &owner{m: &Manager{}, specs: map[string]*specState{"N": nst}}
+	o.m.SetMeasurer(func([]int) map[int]map[GPUKey]int { return nil })
+
+	measurable := false
+	o.m.SetMeasurerReady(func() bool { return measurable })
+	if o.vramBootstrapEligible(nst) {
+		t.Error("VRAM bootstrap granted while the measurer reports nothing measurable")
+	}
+	measurable = true
+	if !o.vramBootstrapEligible(nst) {
+		t.Error("VRAM bootstrap denied once the measurer reports a measurable source")
+	}
+	measurable = false
+	o.m.SetMeasurerReady(nil)
+	if !o.vramBootstrapEligible(nst) {
+		t.Error("VRAM bootstrap denied with a measurer and no readiness check installed")
+	}
+}
+
 // liveUnitVRAM is a VRAM measurer for manager-level tests: the VM worker holds
 // on GPU 0, for every live unit the fake recorded, the figure perSpec gives
 // its spec -- the VM's figure grows as a workload starts and shrinks as it

@@ -3,6 +3,8 @@
 
 package collector
 
+import "sync"
+
 // VRAMMeasurer is the host's per-process, per-GPU VRAM measurement, built once
 // by NewVRAMMeasurer.
 //
@@ -90,35 +92,94 @@ func nvidiaVRAMMeasurer(nvidia func(pids []int) map[int]map[int]int) VRAMMeasure
 	}
 }
 
-// linuxVRAMMeasurer assembles the Linux measurer from its sources: NVIDIA
-// compute-apps, and for AMD the DRM fdinfo measurer when the kernel reports
-// drm-memory-vram, else KFD. KFD is a fallback only, never added to fdinfo:
-// both read the same allocations. Every AMD answer and the AMD measurability
-// exist only while amdJoined holds -- without the collector's PCI join an AMD
-// index would be a guess, and a guess is never measured against.
-func linuxVRAMMeasurer(nvidia, fdinfo, kfd func(pids []int) map[int]map[int]int, amdJoined func() bool) VRAMMeasurer {
-	amd, amdBackends := fdinfo, amdFdinfoMeasurable
-	if amd == nil {
-		amd, amdBackends = kfd, amdKFDMeasurable
+// amdSource is the host's AMD per-process VRAM source, chosen after the
+// collector's PCI join appears rather than at construction. The agent can
+// start before amdgpu has created its render nodes and KFD topology (a
+// systemd unit racing the driver on boot); a choice made then would find
+// neither and leave the whole agent run without an AMD figure.
+//
+// The DRM fdinfo measurer is preferred: it covers ROCm and Vulkan. It is
+// chosen when the self-probe opens an amdgpu render node and finds
+// drm-memory-vram in its fdinfo. A probe that opened a node and found no key
+// is a decision too: this kernel's fdinfo lacks it, so KFD sysfs (ROCm only)
+// is the source for good. A probe that could open no node decides nothing --
+// the nodes may not exist yet, or udev may not yet have applied their group
+// and mode while the sysfs reads behind the join already work -- so KFD then
+// answers in the meantime and the probe is repeated at the next call, until
+// it can decide. KFD is never added to fdinfo: both read the same
+// allocations.
+//
+// Both measurers read the join's PCI→index map and answer nothing while it is
+// missing; once decided, the choice is kept for the life of the process.
+type amdSource struct {
+	joined func() bool                                 // the collector's PCI join is published
+	probe  func() (fdinfo, decided bool)               // the self-probe; decided: it could open a render node
+	fdinfo func() func(pids []int) map[int]map[int]int // builds the fdinfo measurer
+	kfd    func() func(pids []int) map[int]map[int]int // builds the KFD measurer, nil while KFD is unusable
+
+	mu       sync.Mutex
+	decided  bool
+	kfdOnce  func(pids []int) map[int]map[int]int // the KFD measurer once built
+	measure  func(pids []int) map[int]map[int]int
+	backends func() []string
+}
+
+// current returns the measurer to use now and its backends, both nil while
+// the join is missing -- without it an AMD index would be a guess, and a
+// guess is never measured against -- or while no source can answer yet.
+func (s *amdSource) current() (func(pids []int) map[int]map[int]int, func() []string) {
+	if !s.joined() {
+		return nil, nil
 	}
-	var gatedAMD func(pids []int) map[int]map[int]int
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.decided {
+		return s.measure, s.backends
+	}
+	fdinfo, decided := s.probe()
+	if fdinfo {
+		s.decided, s.measure, s.backends = true, s.fdinfo(), amdFdinfoMeasurable
+		return s.measure, s.backends
+	}
+	if s.kfdOnce == nil {
+		s.kfdOnce = s.kfd()
+	}
+	s.measure, s.backends = nil, nil
+	if s.kfdOnce != nil {
+		s.measure, s.backends = s.kfdOnce, amdKFDMeasurable
+	}
+	// A decision with no usable KFD is not latched: a later call may find it.
+	s.decided = decided && s.kfdOnce != nil
+	return s.measure, s.backends
+}
+
+// linuxVRAMMeasurer assembles the Linux measurer from NVIDIA compute-apps and
+// the AMD source; amd is nil on a host without the AMD collector (no rocm-smi),
+// where no join can ever be published. Every AMD answer and the AMD
+// measurability come from amd.current, read at every call, so they appear
+// once the join and a source do and go while the join is missing.
+func linuxVRAMMeasurer(nvidia func(pids []int) map[int]map[int]int, amd *amdSource) VRAMMeasurer {
+	var amdMeasure func(pids []int) map[int]map[int]int
 	if amd != nil {
-		gatedAMD = func(pids []int) map[int]map[int]int {
-			if !amdJoined() {
+		amdMeasure = func(pids []int) map[int]map[int]int {
+			measure, _ := amd.current()
+			if measure == nil {
 				return nil
 			}
-			return amd(pids)
+			return measure(pids)
 		}
 	}
 	return VRAMMeasurer{
-		Measure: composeMeasurers(vendorMeasurer{VendorNVIDIA, nvidia}, vendorMeasurer{VendorAMD, gatedAMD}),
+		Measure: composeMeasurers(vendorMeasurer{VendorNVIDIA, nvidia}, vendorMeasurer{VendorAMD, amdMeasure}),
 		Measurable: func() map[string][]string {
 			out := noMeasurable()
 			if nvidia != nil {
 				out[VendorNVIDIA] = nvidiaMeasurable()
 			}
-			if amd != nil && amdJoined() {
-				out[VendorAMD] = amdBackends()
+			if amd != nil {
+				if _, backends := amd.current(); backends != nil {
+					out[VendorAMD] = backends()
+				}
 			}
 			return out
 		},

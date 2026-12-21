@@ -418,6 +418,12 @@ type Manager struct {
 	// lock-free, mirroring proxy.certHolder's atomic.Pointer pattern.
 	measurer atomic.Pointer[measurerFunc]
 
+	// measurerReady reports whether the installed VRAM measurer can measure
+	// anything right now (SetMeasurerReady), under the same discipline: the owner
+	// only reads it, its installer only writes it. nil means the installed
+	// measurer alone decides.
+	measurerReady atomic.Pointer[func() bool]
+
 	// ramMeasurer is the host-RAM twin of measurer above, under the same
 	// discipline: the owner only reads it, SetRAMMeasurer's caller only writes
 	// it, and an atomic swap needs no owner round-trip. nil (the default, and
@@ -858,8 +864,11 @@ func (m *Manager) Transitions() <-chan struct{} {
 // DRM fdinfo, with KFD sysfs as the fallback -- keyed by vendor).
 // f may be nil to go back to estimates only, which is also NewManager's
 // default -- measurement is a hardware capability, not a negotiated protocol
-// feature, so every Apple, CPU-only, AMD-on-Windows and unmeasurable AMD host
-// simply never installs one and is entirely unaffected by everything below.
+// feature, so every Apple, CPU-only, AMD-on-Windows and non-ROCm AMD host
+// simply never installs one and is entirely unaffected by everything below. A
+// Linux host with rocm-smi installs one before it knows whether an AMD source
+// will ever answer (the driver can come up after the agent); SetMeasurerReady
+// tells the manager when it can.
 //
 // f is called from TWO places, and it must be safe for concurrent use because
 // they can overlap:
@@ -887,7 +896,9 @@ func (m *Manager) Transitions() <-chan struct{} {
 // do not read "the shipped measurer is deadline-bounded" off this comment.
 // The Linux AMD measurers are in-process reads of procfs and sysfs files
 // (one /proc scan plus the fdinfo of each managed group's DRM fds, or the KFD
-// sysfs tree), likewise under no deadline and likewise cheap.
+// sysfs tree), likewise under no deadline and likewise cheap; until the AMD
+// source is decided, each call also repeats its self-probe (one render-node
+// open and an fdinfo read).
 func (m *Manager) SetMeasurer(f func(pids []int) map[int]map[GPUKey]int) {
 	if f == nil {
 		m.measurer.Store(nil)
@@ -895,6 +906,22 @@ func (m *Manager) SetMeasurer(f func(pids []int) map[int]map[GPUKey]int) {
 	}
 	fn := measurerFunc(f)
 	m.measurer.Store(&fn)
+}
+
+// SetMeasurerReady installs f, which reports whether the VRAM measurer can
+// measure anything right now (main.go: the measurer's Measurable is non-empty).
+// It gates only what exists to capture a first measurement -- the one-shot
+// VRAM bootstrap eviction and a wsl start's VM window (vramMeasurable) -- so an
+// installed measurer that cannot answer yet, or ever, grants no eviction for a
+// figure that will not arrive. f is called on the owner goroutine and must be
+// cheap and safe for concurrent use. nil, NewManager's default, leaves the
+// decision to the installed measurer alone.
+func (m *Manager) SetMeasurerReady(f func() bool) {
+	if f == nil {
+		m.measurerReady.Store(nil)
+		return
+	}
+	m.measurerReady.Store(&f)
 }
 
 // SetRAMMeasurer installs f, which is called with every currently-live managed

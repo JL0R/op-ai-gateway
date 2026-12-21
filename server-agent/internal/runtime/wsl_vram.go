@@ -164,10 +164,14 @@ func wslRemainder(vm, charged map[GPUKey]int) map[GPUKey]int {
 }
 
 // vramMeasurable reports whether spec's VRAM can be measured on this host: a
-// VRAM measurer is installed (SetMeasurer) and, for a wsl spec, a finder for
-// the VM's worker too (SetWSLVMPIDs), since its figure is the VM's.
+// VRAM measurer is installed (SetMeasurer) and reports a measurable source
+// (SetMeasurerReady, when installed) and, for a wsl spec, a finder for the
+// VM's worker too (SetWSLVMPIDs), since its figure is the VM's.
 func (o *owner) vramMeasurable(spec Spec) bool {
 	if o.m.measurer.Load() == nil {
+		return false
+	}
+	if ready := o.m.measurerReady.Load(); ready != nil && !(*ready)() {
 		return false
 	}
 	return !spec.IsWSL() || o.m.wslVMPIDs.Load() != nil
