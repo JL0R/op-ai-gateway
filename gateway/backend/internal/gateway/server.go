@@ -339,6 +339,16 @@ type ServerDeps struct {
 	// construction. Server never stores or reads this field. nil is correct
 	// for any Server built without cmd/gateway.
 	SetBenchmarkReservationHook func(func(serverID string) bool)
+	// SetRuntimeSpecProcessLiveHook is the same wiring conduit once more: it
+	// is portal.Service.SetRuntimeSpecProcessLiveHook itself, called ONCE by
+	// cmd/gateway's buildGatewayServer with the just-built Server's
+	// RuntimeSpecProcessLive bound as the argument, so the portal's
+	// measurement reset can refuse while a process of the spec is live (its
+	// next telemetry sample would write the values back). The runtime-status
+	// registry belongs to the Server, which does not exist until gateway.New
+	// returns. Server never stores or reads this field. nil is correct for any
+	// Server built without cmd/gateway.
+	SetRuntimeSpecProcessLiveHook func(func(serverID, specID string) bool)
 	// SetVendorTokenRefresher is the same wiring conduit for the model discovery's
 	// token refresh: it is portal.Service.SetVendorTokenRefresher itself, called
 	// ONCE by cmd/gateway's buildGatewayServer with the just-built Server's

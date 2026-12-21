@@ -88,6 +88,10 @@ func (s *Server) handlePortalMappingItem(w http.ResponseWriter, r *http.Request)
 		s.handlePortalMappingRuntimeSpec(w, r, token, parts[0])
 		return
 	}
+	if len(parts) == 3 && parts[1] == "runtime-spec" && parts[2] == "reset-measurements" && parts[0] != "" {
+		s.handlePortalResetRuntimeSpecMeasurements(w, r, token, parts[0])
+		return
+	}
 	if len(parts) == 3 && parts[1] == "runtime" && parts[2] == "cluster-candidates" && parts[0] != "" {
 		s.handlePortalClusterCandidates(w, r, token, parts[0])
 		return

@@ -66,6 +66,44 @@ func (s *Server) handlePortalMappingRuntimeSpec(w http.ResponseWriter, r *http.R
 	}
 }
 
+// handlePortalResetRuntimeSpecMeasurements serves POST
+// /api/portal/mappings/{mappingID}/runtime-spec/reset-measurements: it clears
+// the agent-measured figures of the mapping's runtime spec (RAM, per-GPU VRAM,
+// startup) and answers the refreshed runtime spec. The body is ignored.
+// Authorization and the refusals (no spec, a benchmark run on the server, a
+// live process of the spec) happen inside
+// portal.Service.ResetRuntimeSpecMeasurements; the live check reads this
+// Server's runtime-status registry through RuntimeSpecProcessLive.
+func (s *Server) handlePortalResetRuntimeSpecMeasurements(w http.ResponseWriter, r *http.Request, token auth.Token, mappingID string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	dto, err := s.Portal.ResetRuntimeSpecMeasurements(r.Context(), token, mappingID)
+	if err != nil {
+		writePortalRuntimeSpecError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// RuntimeSpecProcessLive reports whether a process of specID is live on
+// serverID, from the server's latest runtime-status snapshot: any row of the
+// spec -- a replicable spec publishes one per instance, and a burst instance
+// can run while instance 0 is stopped -- in a state with a process
+// (vramStatesWithProcess: starting, running, draining), or carrying a process
+// id whatever its state (a start_failed child still up). False for a server
+// that has never reported. It is the portal's
+// SetRuntimeSpecProcessLiveHook (wired by cmd/gateway): a live process's next
+// telemetry sample would write a measurement reset straight back.
+func (s *Server) RuntimeSpecProcessLive(serverID, specID string) bool {
+	for _, row := range s.RuntimeStatus.statusRows(serverID) {
+		if row.SpecID == specID && (vramStatesWithProcess[row.State] || row.PID > 0) {
+			return true
+		}
+	}
+	return false
+}
+
 // handlePortalClusterCandidates serves GET
 // /api/portal/mappings/{mappingID}/runtime/cluster-candidates?mode=automatic|manual&binary=<path>:
 // the servers the cluster head on that mapping may add as members, as
@@ -281,6 +319,9 @@ var portalRuntimeSpecErrRows = []errRow{
 	// holds it -- which is the same reasoning the VRAM run's own precondition
 	// refusals answer 409 on.
 	{err: portal.ErrRuntimeSpecServerBenchmarking, status: http.StatusConflict, code: "runtime_spec.server_benchmarking", msg: "a benchmark run is holding this server; a launch-spec change now would contaminate its measurement"},
+	// 409 for the same reason: the reset is well-formed and would be
+	// accepted once the spec's process has stopped.
+	{err: portal.ErrRuntimeSpecProcessLive, status: http.StatusConflict, code: "runtime_spec.measurements_reset_while_running", msg: "a process of this runtime spec is live; its next telemetry sample would write the measurements back — stop it first"},
 }
 
 // portalClusterErrRows are the cluster head refusals of a runtime-spec write

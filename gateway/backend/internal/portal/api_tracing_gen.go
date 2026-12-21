@@ -3122,6 +3122,18 @@ func (_d *APIWithTracing) ResetPriceList(ctx context.Context, t1 auth.Token) (p1
 	return _d.API.ResetPriceList(ctx, t1)
 }
 
+func (_d *APIWithTracing) ResetRuntimeSpecMeasurements(ctx context.Context, t1 auth.Token, s1 string) (r1 RuntimeSpecDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResetRuntimeSpecMeasurements")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ResetRuntimeSpecMeasurements(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) ResolveGatewayPeerDNS(ctx context.Context) (s1 string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResolveGatewayPeerDNS")
 	defer span.End()
