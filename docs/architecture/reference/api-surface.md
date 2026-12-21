@@ -934,7 +934,7 @@ Conventions worth stating, because each is a judgement call a client depends on:
   gateway-only, never pushed to the agent). Beside them the GET carries two
   **read-only** echoes with no PUT counterpart — a body that sends them sets
   nothing: `startup_measured_ms`, the agent's measured startup (`0` = nothing
-  measured; agent-owned, kept across every write), and
+  measured; agent-owned, kept across every operator write, cleared only by the [measurements reset](../cross-cutting/agent-runtime-manager.md#511-resetting-a-specs-measurements)), and
   `effective_idle_timeout_seconds`, the idle timeout the runtime-config document
   pushes for the stored spec (for a replicable spec on an agent that runs
   instances — or whose features are not known yet — `max(manual, ceil(factor ×
