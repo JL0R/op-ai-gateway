@@ -2080,6 +2080,18 @@ func (_d *RoutingStoreWithTracing) ReplaceWorkloadKinds(ctx context.Context, ser
 	return _d.Store.ReplaceWorkloadKinds(ctx, serverID, kinds)
 }
 
+func (_d *RoutingStoreWithTracing) ResetRuntimeSpecMeasurements(ctx context.Context, specID string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.ResetRuntimeSpecMeasurements")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ResetRuntimeSpecMeasurements(ctx, specID)
+}
+
 func (_d *RoutingStoreWithTracing) ResourceGroupAdminGroups(ctx context.Context, rgID string) (sa1 []string, err error) {
 	ctx, span := Start(ctx, "routing.Store.ResourceGroupAdminGroups")
 	defer span.End()

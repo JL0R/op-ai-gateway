@@ -3850,3 +3850,99 @@ func TestReasoningRejectsInvalidSetting(t *testing.T) {
 		}
 	})
 }
+
+func TestRoutingStoreResetRuntimeSpecMeasurements(t *testing.T) {
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+		if err := s.CreateAIServer(ctx, routing.AIServer{
+			ID: "srv_rst", Name: "Reset", Domain: "rst.example.test", Provider: routing.ProviderMock,
+			Endpoint: "mock://rst", Status: routing.ServerStatusActive, HealthStatus: routing.HealthUnknown,
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("create server: %v", err)
+		}
+		if err := s.CreateApplication(ctx, routing.Application{
+			ID: "app_rst", ServerID: "srv_rst", Type: routing.ProviderServerAgent, Port: 8081, Scheme: "http",
+			APIFlavors: []string{routing.APIFlavorOpenAI}, Status: routing.ServerStatusActive,
+			HealthCheckMode: routing.HealthCheckModeAlwaysReachable, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("create application: %v", err)
+		}
+		if err := s.CreateMapping(ctx, routing.ModelMapping{
+			ID: "map_rst", ApplicationID: "app_rst", GatewayModelName: "map-rst-model",
+			AppModelName: "map-rst-upstream", Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("create mapping: %v", err)
+		}
+
+		// An unknown spec id is ErrNotFound.
+		if err := s.ResetRuntimeSpecMeasurements(ctx, "rspec_rst_missing"); err != ErrNotFound {
+			t.Fatalf("reset on an absent spec: want ErrNotFound, got %v", err)
+		}
+
+		if err := s.UpsertRuntimeSpec(ctx, routing.RuntimeSpec{
+			ID: "rspec_rst", MappingID: "map_rst", Enabled: true,
+			Binary: "/usr/bin/llama-server", RAMEstimateMB: 4096,
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("upsert: %v", err)
+		}
+		if err := s.SetRuntimeSpecGPUs(ctx, "rspec_rst", []routing.RuntimeSpecGPU{
+			{GPUVendor: "nvidia", GPUIndex: 0, Position: 0, VRAMEstimateMB: 8000},
+			{GPUVendor: "amd", GPUIndex: 0, Position: 1, VRAMEstimateMB: 6000},
+		}); err != nil {
+			t.Fatalf("set gpus: %v", err)
+		}
+		if err := s.UpdateRuntimeSpecRAMMeasured(ctx, "rspec_rst", 9000); err != nil {
+			t.Fatalf("measured ram: %v", err)
+		}
+		if err := s.UpdateRuntimeSpecStartupMeasured(ctx, "rspec_rst", 12000); err != nil {
+			t.Fatalf("measured startup: %v", err)
+		}
+		if err := s.UpdateRuntimeSpecGPUMeasured(ctx, "rspec_rst", routing.GPUKey{Vendor: "nvidia", Index: 0}, 9500); err != nil {
+			t.Fatalf("measured nvidia vram: %v", err)
+		}
+		if err := s.UpdateRuntimeSpecGPUMeasured(ctx, "rspec_rst", routing.GPUKey{Vendor: "amd", Index: 0}, 7000); err != nil {
+			t.Fatalf("measured amd vram: %v", err)
+		}
+
+		check := func(t *testing.T) {
+			t.Helper()
+			got, ok, err := s.RuntimeSpecByID(ctx, "rspec_rst")
+			if err != nil || !ok {
+				t.Fatalf("RuntimeSpecByID: ok=%v err=%v", ok, err)
+			}
+			if got.RAMMeasuredMB != 0 || got.StartupMeasuredMS != 0 {
+				t.Fatalf("after reset: ram measured %d, startup measured %d, want 0 and 0", got.RAMMeasuredMB, got.StartupMeasuredMS)
+			}
+			if got.RAMEstimateMB != 4096 || got.Binary != "/usr/bin/llama-server" {
+				t.Fatalf("reset touched operator-owned fields: estimate %d binary %q", got.RAMEstimateMB, got.Binary)
+			}
+			gpus, err := s.RuntimeSpecGPUs(ctx, "rspec_rst")
+			if err != nil {
+				t.Fatalf("RuntimeSpecGPUs: %v", err)
+			}
+			if len(gpus) != 2 {
+				t.Fatalf("gpus: want 2 rows, got %d", len(gpus))
+			}
+			wantEstimate := map[string]int{"nvidia": 8000, "amd": 6000}
+			for _, g := range gpus {
+				if g.VRAMMeasuredMB != 0 || g.VRAMEstimateMB != wantEstimate[g.GPUVendor] {
+					t.Fatalf("gpu %s/%d: measured %d estimate %d, want 0 and %d", g.GPUVendor, g.GPUIndex, g.VRAMMeasuredMB, g.VRAMEstimateMB, wantEstimate[g.GPUVendor])
+				}
+			}
+		}
+
+		if err := s.ResetRuntimeSpecMeasurements(ctx, "rspec_rst"); err != nil {
+			t.Fatalf("reset: %v", err)
+		}
+		check(t)
+		// Idempotent: a second reset of an already-clear spec succeeds.
+		if err := s.ResetRuntimeSpecMeasurements(ctx, "rspec_rst"); err != nil {
+			t.Fatalf("second reset: %v", err)
+		}
+		check(t)
+	})
+}

@@ -3304,6 +3304,26 @@ func (m *MemoryStore) UpdateRuntimeSpecStartupMeasured(_ context.Context, specID
 	return nil
 }
 
+// ResetRuntimeSpecMeasurements zeroes the spec's agent-owned measurements
+// (RAM, startup, and every GPU row's VRAM) under one lock hold -- the in-memory
+// mirror of the SQL transaction. ErrNotFound when the spec does not exist.
+func (m *MemoryStore) ResetRuntimeSpecMeasurements(_ context.Context, specID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	spec, ok := m.runtimeSpecs[specID]
+	if !ok {
+		return storeerr.ErrNotFound
+	}
+	spec.RAMMeasuredMB = 0
+	spec.StartupMeasuredMS = 0
+	m.runtimeSpecs[specID] = spec
+	rows := m.runtimeSpecGPUs[specID]
+	for i := range rows {
+		rows[i].VRAMMeasuredMB = 0
+	}
+	return nil
+}
+
 // copyRuntimeSpecGPUs returns an ALWAYS-non-nil copy of gpus: RuntimeSpecGPUs'
 // documented contract (store.go) is "always non-nil, empty when none", which
 // the SQL side satisfies via `make([]routing.RuntimeSpecGPU, 0)`. Building

@@ -3750,6 +3750,13 @@ type RuntimeStore interface {
 	// strictly positive measurement (a zero is "unknown" and is dropped before it
 	// reaches the store), and UpsertRuntimeSpec never overwrites what this wrote.
 	UpdateRuntimeSpecStartupMeasured(ctx context.Context, specID string, ms int64) error
+	// ResetRuntimeSpecMeasurements clears every agent-owned measurement of the
+	// spec in one atomic step: RAMMeasuredMB and StartupMeasuredMS on the spec,
+	// VRAMMeasuredMB on each of its GPU rows. The operator-owned estimates and
+	// settings are untouched. Used by the portal's reset action; ErrNotFound
+	// when the spec does not exist, and resetting an already-clear spec is a
+	// no-op success.
+	ResetRuntimeSpecMeasurements(ctx context.Context, specID string) error
 	// SetCoResidencyRules atomically REPLACES the whole set of EXPLICIT
 	// co-residency pair rows for appID (delete-then-insert in one transaction,
 	// mirroring SetRuntimeSpecGPUs/SetGroupMembers). Each rule carries a verdict
