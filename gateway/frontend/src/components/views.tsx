@@ -21,6 +21,7 @@ import {
   FolderKanban,
   HardDrive,
   KeyRound,
+  Vault as VaultIcon,
   LayoutDashboard,
   MessageSquare,
   Network,
@@ -54,6 +55,8 @@ import { WorkloadContainersView } from './WorkloadContainersView';
 import { WorkloadContainerLogs } from './WorkloadContainerLogs';
 import { McpConnectionsView } from './McpConnectionsView';
 import { McpServersView } from './McpServersView';
+import { AgentsView } from './AgentsView';
+import { VaultView } from './VaultView';
 import { ResourceGroupsView } from './ResourceGroupsView';
 import { ServicesView } from './ServicesView';
 import { VendorAccountsView } from './VendorAccountsView';
@@ -94,6 +97,11 @@ export type ViewGateCtx = {
   // The caller holds the workload right on at least one workload server (the MCP
   // server list answers them); admins pass this through isAdmin.
   hasWorkloadRight: boolean;
+  // The EFFECTIVE agents switch (agents_enabled AND workload_enabled); gates the agent
+  // template and vault views and the agent surfaces inside other views.
+  agentsEnabled: boolean;
+  // The caller holds the own-agents right (can_create_own_agents).
+  canCreateOwnAgents: boolean;
 };
 
 // Everything a `render` needs to produce a view's content. Extends
@@ -111,10 +119,6 @@ export type ViewRenderCtx = ViewGateCtx & {
   // flag and the sharing master flag, off by default. Render-only: the providers page
   // offers the raise to Shared of a subscription account only while it is on.
   vendorSubscriptionSharingEnabled: boolean;
-  // The EFFECTIVE agents switch (agents_enabled AND workload_enabled). Render-only:
-  // the group editor and the workload server editor offer the agent settings only
-  // while it is on.
-  agentsEnabled: boolean;
   t: Translation;
   api: PortalApi;
   locale: Locale;
@@ -363,6 +367,47 @@ export const viewRegistry: Record<View, ViewEntry> = {
     icon: Plug,
     gate: (ctx) => ctx.mcpEnabled && (ctx.isAdmin || ctx.hasWorkloadRight),
     render: (ctx) => <McpServersView t={ctx.t} api={ctx.api} isAdmin={ctx.isAdmin} />,
+  },
+  // Agent templates (operator templates): admins and holders of the workload right,
+  // while the agents module is on (the backend answers 409 agents.module_disabled otherwise).
+  agents: {
+    id: 'agents',
+    labelKey: 'agentsAdminTitle',
+    href: '/agents',
+    icon: Bot,
+    gate: (ctx) => ctx.agentsEnabled && (ctx.isAdmin || ctx.hasWorkloadRight),
+    render: (ctx) => <AgentsView t={ctx.t} api={ctx.api} personal={false} />,
+  },
+  // The caller's personal agent templates: the own-agents right.
+  myAgents: {
+    id: 'myAgents',
+    labelKey: 'myAgents',
+    href: '/my-agents',
+    icon: Bot,
+    gate: (ctx) => ctx.agentsEnabled && ctx.canCreateOwnAgents,
+    render: (ctx) => <AgentsView t={ctx.t} api={ctx.api} personal />,
+  },
+  // The caller's personal credential vault (My account).
+  vault: {
+    id: 'vault',
+    labelKey: 'vaultTitle',
+    href: '/vault',
+    icon: VaultIcon,
+    gate: (ctx) => ctx.agentsEnabled,
+    render: (ctx) => (
+      <VaultView t={ctx.t} api={ctx.api} shared={false} systemAdminMode={ctx.systemAdminMode} />
+    ),
+  },
+  // The shared vault: system scope (an elevated system admin).
+  sharedVault: {
+    id: 'sharedVault',
+    labelKey: 'vaultSharedTitle',
+    href: '/vault-shared',
+    icon: VaultIcon,
+    gate: (ctx) => ctx.agentsEnabled && ctx.systemAdminMode,
+    render: (ctx) => (
+      <VaultView t={ctx.t} api={ctx.api} shared systemAdminMode={ctx.systemAdminMode} />
+    ),
   },
   // The caller's own credentials for per_user container MCP servers.
   mcpConnections: {

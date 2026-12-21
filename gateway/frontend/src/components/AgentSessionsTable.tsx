@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Box, Typography } from '@mui/material';
+import StopCircleIcon from '@mui/icons-material/StopCircle';
 import type { AgentSession } from '../api';
 import { formatCost } from '../currency';
 import type { MessageKey, Translation } from './shared/types';
 import { formatDate } from './shared/format';
+import { ConfirmDialog } from './shared/ConfirmDialog';
+import { formatPortalError } from './shared/format';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
 import { useToast } from './shared/ToastProvider';
 import { useResource } from './shared/useResource';
@@ -20,6 +23,28 @@ const stateKeys: Record<string, MessageKey> = {
   ended: 'agentSessionStateEnded',
   failed: 'agentSessionStateFailed',
 };
+
+const endReasonKeys: Record<string, MessageKey> = {
+  user_stopped: 'agentEndReasonUserStopped',
+  idle: 'agentEndReasonIdle',
+  max_duration: 'agentEndReasonMaxDuration',
+  instance_crashed: 'agentEndReasonInstanceCrashed',
+  clone_failed: 'agentEndReasonCloneFailed',
+  agent_error: 'agentEndReasonAgentError',
+  module_disabled: 'agentEndReasonModuleDisabled',
+  parent_locked: 'agentEndReasonParentLocked',
+  gateway_restart_unrecoverable: 'agentEndReasonGatewayRestartUnrecoverable',
+  instance_lost: 'agentEndReasonInstanceLost',
+  document_full: 'agentEndReasonDocumentFull',
+  task_done: 'agentEndReasonTaskDone',
+};
+
+// The translated end reason of a session ("" while it lives; an unknown reason as is).
+export function agentEndReasonLabel(t: Translation, reason: string | undefined): string {
+  if (!reason) return '';
+  const key = endReasonKeys[reason];
+  return key ? t[key] : reason;
+}
 
 export function agentSessionStateLabel(t: Translation, state: string): string {
   const key = stateKeys[state];
@@ -51,13 +76,22 @@ export function AgentSessionsTable({
   t,
   load,
   storageKey,
+  onForceStop,
+  note,
+  empty,
 }: Readonly<{
   t: Translation;
   load: () => Promise<AgentSession[]>;
   storageKey: string;
+  // Adds the force-stop row action for a live session (a template manager's view).
+  onForceStop?: (session: AgentSession) => Promise<unknown>;
+  // Overrides the token-specific note and empty text.
+  note?: string;
+  empty?: string;
 }>) {
-  const { showError } = useToast();
-  const { data, error, loading } = useResource(() => load(), [load, t], t);
+  const { showError, showSuccess } = useToast();
+  const { data, error, loading, reload } = useResource(() => load(), [load, t], t);
+  const [stopping, setStopping] = useState<AgentSession | null>(null);
   useEffect(() => {
     if (error) showError(error);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -78,6 +112,35 @@ export function AgentSessionsTable({
       filter: 'enum',
       enumLabel: (v) => agentSessionStateLabel(t, v),
       render: (r) => agentSessionStateLabel(t, r.state),
+    },
+    {
+      id: 'user',
+      label: t.agentSessionUser,
+      value: (r) => r.user_id,
+      defaultHidden: onForceStop === undefined,
+    },
+    {
+      id: 'token',
+      label: t.agentSessionParentToken,
+      value: (r) => r.parent_token_name || r.parent_token_id,
+      defaultHidden: onForceStop === undefined,
+    },
+    {
+      id: 'endReason',
+      label: t.agentSessionEndReason,
+      value: (r) => r.end_reason ?? '',
+      filter: 'enum',
+      enumLabel: (v) => agentEndReasonLabel(t, v),
+      render: (r) => (
+        <Box data-testid={`agent-end-reason-${r.id}`}>
+          {agentEndReasonLabel(t, r.end_reason)}
+          {r.stop_reason && (
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+              {t.agentSessionStopReason(r.stop_reason)}
+            </Typography>
+          )}
+        </Box>
+      ),
     },
     {
       id: 'started',
@@ -139,15 +202,49 @@ export function AgentSessionsTable({
   return (
     <Box data-testid="agent-sessions">
       <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1 }}>
-        {t.agentSessionsNote}
+        {note ?? t.agentSessionsNote}
       </Typography>
       <ListTable
         rows={data ?? []}
         columns={columns}
         rowKey={(r) => r.id}
         storageKey={storageKey}
-        labels={listTableLabels(t, { empty: t.agentSessionsEmpty })}
+        actions={
+          onForceStop
+            ? (r) => [
+                {
+                  key: 'stop',
+                  label: t.agentSessionForceStop,
+                  icon: <StopCircleIcon fontSize="small" />,
+                  color: 'error',
+                  disabled: r.state === 'ended' || r.state === 'failed',
+                  onClick: () => setStopping(r),
+                },
+              ]
+            : undefined
+        }
+        labels={listTableLabels(t, { empty: empty ?? t.agentSessionsEmpty })}
         loading={loading && data === null}
+      />
+      <ConfirmDialog
+        open={stopping !== null}
+        title={t.agentSessionForceStopConfirm}
+        body={t.agentSessionForceStopNote}
+        confirmLabel={t.agentSessionForceStop}
+        cancelLabel={t.cancel}
+        onConfirm={() => {
+          const target = stopping;
+          setStopping(null);
+          if (!target || !onForceStop) return;
+          onForceStop(target).then(
+            () => {
+              showSuccess(t.agentSessionStopped);
+              void reload();
+            },
+            (err: unknown) => showError(formatPortalError(err, t)),
+          );
+        }}
+        onCancel={() => setStopping(null)}
       />
     </Box>
   );

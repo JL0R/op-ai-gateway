@@ -15,6 +15,22 @@ export async function agentsModuleEnabled(fetcher: Fetcher): Promise<boolean> {
   }
 }
 
+// The agents module probe with the caller's own-agents right (GET
+// /api/portal/agents/enabled answers both). A failing probe reads as off, without the right.
+export type AgentsModuleState = { enabled: boolean; canCreateOwnAgents: boolean };
+
+export async function agentsModuleState(fetcher: Fetcher): Promise<AgentsModuleState> {
+  try {
+    const r = await request<{ enabled: boolean; can_create_own_agents?: boolean }>(
+      fetcher,
+      '/api/portal/agents/enabled',
+    );
+    return { enabled: Boolean(r.enabled), canCreateOwnAgents: Boolean(r.can_create_own_agents) };
+  } catch {
+    return { enabled: false, canCreateOwnAgents: false };
+  }
+}
+
 // An agent template as the token picker lists it (GET /api/portal/agents?usable=1
 // returns more; only these fields are read).
 export type AgentTemplateRef = { id: string; slug: string; name: string };
@@ -65,6 +81,7 @@ export type AgentSession = {
 export function agentsModuleApi(fetcher: Fetcher) {
   return {
     agentsModuleEnabled: () => agentsModuleEnabled(fetcher),
+    agentsModuleState: () => agentsModuleState(fetcher),
     // The templates the caller may start (the token picker and the chat picker).
     usableAgentTemplates: () => request<AgentTemplateRef[]>(fetcher, '/api/portal/agents?usable=1'),
     // The sessions started under one of the caller's tokens, newest first, each

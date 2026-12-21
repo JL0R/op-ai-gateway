@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSession } from '../api';
 import { messages } from '../i18n';
 import { ToastProvider } from './shared/ToastProvider';
-import { AgentSessionsTable, formatDuration, sessionDurationSeconds } from './AgentSessionsTable';
+import {
+  AgentSessionsTable,
+  agentEndReasonLabel,
+  formatDuration,
+  sessionDurationSeconds,
+} from './AgentSessionsTable';
 
 afterEach(cleanup);
 
@@ -68,6 +73,61 @@ describe.each(['de', 'en'] as const)('AgentSessionsTable [%s]', (locale) => {
     view.unmount();
     wrap([]);
     expect(await screen.findByText(t.agentSessionsEmpty)).toBeInTheDocument();
+  });
+
+  it('shows the translated end reason with the stop reason', async () => {
+    wrap([session({ end_reason: 'agent_error', stop_reason: 'refusal' })]);
+    const cell = await screen.findByTestId('agent-end-reason-ags_1');
+    expect(cell).toHaveTextContent(t.agentEndReasonAgentError);
+    expect(cell).toHaveTextContent(t.agentSessionStopReason('refusal'));
+  });
+
+  it('force stops a live session after confirmation and reloads', async () => {
+    const load = vi.fn(async () => [session({ state: 'prompting', ended_at: undefined })]);
+    const stop = vi.fn(async () => ({}));
+    render(
+      <ToastProvider>
+        <AgentSessionsTable
+          t={t}
+          load={load}
+          storageKey={`op.test.stop.${locale}`}
+          onForceStop={stop}
+        />
+      </ToastProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: t.agentSessionForceStop }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(
+      Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === t.agentSessionForceStop,
+      )!,
+    );
+    await waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe('end reasons', () => {
+  it.each(['de', 'en'] as const)('translates every spec end reason [%s]', (locale) => {
+    const t = messages[locale];
+    for (const r of [
+      'user_stopped',
+      'idle',
+      'max_duration',
+      'instance_crashed',
+      'clone_failed',
+      'agent_error',
+      'module_disabled',
+      'parent_locked',
+      'gateway_restart_unrecoverable',
+      'instance_lost',
+      'document_full',
+      'task_done',
+    ]) {
+      expect(agentEndReasonLabel(t, r)).not.toBe(r);
+    }
+    expect(agentEndReasonLabel(t, '')).toBe('');
+    expect(agentEndReasonLabel(t, 'future_reason')).toBe('future_reason');
   });
 });
 

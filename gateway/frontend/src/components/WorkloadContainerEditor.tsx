@@ -3,7 +3,6 @@
 
 import { useEffect, useState } from 'react';
 import { Alert, Box, Button, FormHelperText, Typography } from '@mui/material';
-import AddIcon from '@mui/icons-material/Add';
 import type {
   PortalServer,
   WorkloadContainer,
@@ -17,14 +16,18 @@ import { SelectField } from './shared/SelectField';
 import { formatPortalError } from './shared/format';
 import {
   WorkloadContainerSecrets,
-  duplicateNames,
   duplicateSecretNames,
   initialSecretRows,
-  nextRowKey,
-  rowActionLabel,
   secretChanges,
   type SecretRow,
 } from './WorkloadContainerSecrets';
+import {
+  WorkloadEnvRows,
+  duplicateEnvNames,
+  envMapFromRows,
+  envRowsFromMap,
+  type EnvRow,
+} from './WorkloadEnvRows';
 
 export type WorkloadContainerEditorApi = Pick<
   PortalApi,
@@ -33,8 +36,6 @@ export type WorkloadContainerEditorApi = Pick<
   | 'updateWorkloadContainer'
   | 'setWorkloadContainerSecrets'
 >;
-
-type EnvRow = { key: number; name: string; value: string };
 
 // The create defaults; the backend fills 0 timeouts with the same values.
 const DEFAULT_MEMORY_MB = 512;
@@ -92,13 +93,7 @@ export function WorkloadContainerEditor({
   const [port, setPort] = useState(container?.port == null ? '' : String(container.port));
   const [healthPath, setHealthPath] = useState(container?.health_path ?? '');
   const [args, setArgs] = useState((container?.args ?? []).join('\n'));
-  const [env, setEnv] = useState<EnvRow[]>(() =>
-    Object.entries(container?.env ?? {}).map(([k, v]) => ({
-      key: nextRowKey(),
-      name: k,
-      value: v,
-    })),
-  );
+  const [env, setEnv] = useState<EnvRow[]>(() => envRowsFromMap(container?.env));
   const [secrets, setSecrets] = useState<SecretRow[]>(() =>
     initialSecretRows(container?.secret_names ?? []),
   );
@@ -150,15 +145,10 @@ export function WorkloadContainerEditor({
   // The agent refuses a pull credential without both parts, so the form does too.
   const registryPartial =
     !registryCleared && (registryUser.trim() === '') !== (registryToken === '');
-  const envDups = duplicateNames(env.map((r) => r.name));
+  const envDups = duplicateEnvNames(env);
   const secretDups = duplicateSecretNames(secrets);
 
   function request(): WorkloadContainerRequest {
-    const envMap: Record<string, string> = {};
-    for (const row of env) {
-      const key = row.name.trim();
-      if (key !== '') envMap[key] = row.value;
-    }
     const body: WorkloadContainerRequest = {
       ...(savedId ? {} : { slug: slug.trim() }),
       name: name.trim(),
@@ -167,7 +157,7 @@ export function WorkloadContainerEditor({
       port: optionalNumber(port),
       health_path: healthPath.trim(),
       args: args.split(/\r?\n/).filter((line) => line !== ''),
-      env: envMap,
+      env: envMapFromRows(env),
       memory_mb: Number(memory),
       cpu_millis: optionalNumber(cpu),
       mode,
@@ -223,9 +213,6 @@ export function WorkloadContainerEditor({
       setBusy(false);
     }
   }
-
-  const updateEnv = (index: number, patch: Partial<EnvRow>) =>
-    setEnv((rows) => rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
 
   return (
     <Box sx={{ display: 'grid', gap: 2 }}>
@@ -311,57 +298,7 @@ export function WorkloadContainerEditor({
         minRows={2}
       />
 
-      <Box sx={{ display: 'grid', gap: 1 }}>
-        <Typography variant="subtitle2">{t.workloadContainerEnvLabel}</Typography>
-        {env.map((row, index) => (
-          <Box
-            key={row.key}
-            data-testid={`workload-env-${index}`}
-            sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' }}
-          >
-            <Field
-              id={`workload-env-name-${index}`}
-              size="small"
-              label={t.workloadContainerEnvNameLabel}
-              value={row.name}
-              onChange={(e) => updateEnv(index, { name: e.target.value })}
-              sx={{ minWidth: 160 }}
-            />
-            <Field
-              id={`workload-env-value-${index}`}
-              size="small"
-              label={t.workloadContainerEnvValueLabel}
-              value={row.value}
-              onChange={(e) => updateEnv(index, { value: e.target.value })}
-              sx={{ flex: 1, minWidth: 220 }}
-            />
-            <Button
-              type="button"
-              size="small"
-              color="secondary"
-              aria-label={rowActionLabel(t.workloadContainerEnvRemove, row.name)}
-              onClick={() => setEnv((rows) => rows.filter((_, i) => i !== index))}
-            >
-              {t.workloadContainerEnvRemove}
-            </Button>
-          </Box>
-        ))}
-        {envDups.length > 0 && (
-          <FormHelperText error>
-            {t.workloadContainerDuplicateNames(envDups.join(', '))}
-          </FormHelperText>
-        )}
-        <Box>
-          <Button
-            type="button"
-            size="small"
-            startIcon={<AddIcon />}
-            onClick={() => setEnv((rows) => [...rows, { key: nextRowKey(), name: '', value: '' }])}
-          >
-            {t.workloadContainerEnvAdd}
-          </Button>
-        </Box>
-      </Box>
+      <WorkloadEnvRows t={t} rows={env} onChange={setEnv} />
 
       <WorkloadContainerSecrets t={t} rows={secrets} onChange={setSecrets} />
 

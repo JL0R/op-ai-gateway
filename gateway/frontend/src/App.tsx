@@ -104,6 +104,8 @@ export default function App() {
   // Agents module, the EFFECTIVE switch (agents_enabled AND workload_enabled): off
   // until the probe answers, a failing probe leaves it off.
   const [agentsEnabled, setAgentsEnabled] = useState(false);
+  // The caller's own-agents right (can_create_own_agents), from the same probe.
+  const [canCreateOwnAgents, setCanCreateOwnAgents] = useState(false);
   // A non-admin holder of the workload right on a workload server reaches the MCP
   // servers page for their container servers: the server reports it with the module
   // switch (can_manage_mcp_servers).
@@ -391,7 +393,10 @@ export default function App() {
   // Agents module probe: same pattern as the workload probe; the helper reads a
   // failure as off.
   const refreshAgentsModule = useCallback(() => {
-    api.agentsModuleEnabled().then(setAgentsEnabled);
+    api.agentsModuleState().then((state) => {
+      setAgentsEnabled(state.enabled);
+      setCanCreateOwnAgents(state.canCreateOwnAgents);
+    });
   }, [api]);
   useEffect(() => {
     if (authState === 'authenticated') refreshAgentsModule();
@@ -542,13 +547,14 @@ export default function App() {
     workloadEnabled,
     mcpEnabled,
     hasWorkloadRight,
+    agentsEnabled,
+    canCreateOwnAgents,
   };
   const renderCtx: ViewRenderCtx = {
     ...gateCtx,
     vendorSubscriptionsEnabled,
     vendorAccountSharingEnabled,
     vendorSubscriptionSharingEnabled,
-    agentsEnabled,
     t,
     api,
     locale,
@@ -688,6 +694,8 @@ export default function App() {
                 workloadEnabled={workloadEnabled}
                 mcpEnabled={mcpEnabled}
                 hasWorkloadRight={hasWorkloadRight}
+                agentsEnabled={agentsEnabled}
+                canCreateOwnAgents={canCreateOwnAgents}
                 mirrorEnabled={mirrorEnabled}
                 systemAdminMode={systemAdminMode}
                 t={t}

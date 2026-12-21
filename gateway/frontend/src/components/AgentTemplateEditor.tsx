@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { useEffect, useState } from 'react';
+import { Alert, Box, Button, Checkbox, FormControlLabel, FormHelperText } from '@mui/material';
+import type {
+  AgentApproval,
+  AgentServerRef,
+  AgentTemplate,
+  AgentTemplateRequest,
+  PortalServer,
+} from '../api';
+import type { PortalApi, Translation } from './shared/types';
+import { ConfirmDialog } from './shared/ConfirmDialog';
+import { Field } from './shared/Field';
+import { SelectField } from './shared/SelectField';
+import { formatPortalError } from './shared/format';
+import {
+  WorkloadEnvRows,
+  duplicateEnvNames,
+  envMapFromRows,
+  envRowsFromMap,
+  type EnvRow,
+} from './WorkloadEnvRows';
+
+export type AgentTemplateEditorApi = Pick<
+  PortalApi,
+  'createAgentTemplate' | 'updateAgentTemplate' | 'listWorkloadServers' | 'myAgentServers'
+>;
+
+// The create defaults (the backend fills a zero with the same values).
+const DEFAULT_MEMORY_MB = 1024;
+const DEFAULT_STARTUP_SECONDS = 120;
+const SLUG_RE = /^[a-z0-9-]{2,63}$/;
+// A path segment under /api/portal/agents that a slug must not shadow.
+const RESERVED_SLUGS: readonly string[] = ['sessions'];
+
+export function agentSlugValid(slug: string): boolean {
+  return SLUG_RE.test(slug) && !RESERVED_SLUGS.includes(slug);
+}
+
+// A whole number in [lo, hi] written as plain digits.
+function wholeInRange(text: string, lo: number, hi: number): boolean {
+  if (!/^\d+$/.test(text.trim())) return false;
+  const n = Number(text);
+  return n >= lo && n <= hi;
+}
+
+function optionalNumber(value: string): number | null {
+  return value.trim() === '' ? null : Number(value);
+}
+
+function lines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l !== '');
+}
+
+function dockerEnabled(server: PortalServer): boolean {
+  return (server.workload?.kinds ?? []).some((k) => k.kind === 'docker' && k.enabled);
+}
+
+// Whether the draft changes the container definition behind the template: such a
+// change drops the live instances (the sessions end instance_lost).
+export function containerSpecChanged(
+  template: AgentTemplate,
+  draft: {
+    serverId: string;
+    image: string;
+    args: string[];
+    env: Record<string, string>;
+    memoryMb: number;
+    cpuMillis: number | null;
+    startupSeconds: number;
+    idleSeconds: number;
+    registryTouched: boolean;
+  },
+): boolean {
+  const c = template.container;
+  if (!c) return false;
+  const sorted = (m: Record<string, string>) => JSON.stringify(Object.entries(m).sort());
+  return (
+    draft.serverId !== c.server_id ||
+    draft.image !== c.image ||
+    JSON.stringify(draft.args) !== JSON.stringify(c.args) ||
+    sorted(draft.env) !== sorted(c.env) ||
+    draft.memoryMb !== c.memory_mb ||
+    draft.cpuMillis !== c.cpu_millis ||
+    draft.startupSeconds !== c.startup_timeout_seconds ||
+    draft.idleSeconds !== template.idle_timeout_seconds ||
+    draft.registryTouched
+  );
+}
+
+// Create/edit form of one agent template: the template settings (spec 2) and the
+// container definition it creates. A change of the container spec asks for
+// confirmation first, because it ends the live sessions of the template.
+export function AgentTemplateEditor({
+  t,
+  api,
+  template,
+  personal,
+  onCreated,
+  onDone,
+  onCancel,
+}: Readonly<{
+  t: Translation;
+  api: AgentTemplateEditorApi;
+  // null on the create form.
+  template: AgentTemplate | null;
+  // A personal template: the servers come from the own-agents opt-in list.
+  personal: boolean;
+  onCreated: (created: AgentTemplate) => void;
+  onDone: () => void;
+  onCancel: () => void;
+}>) {
+  const c = template?.container;
+  const [savedId, setSavedId] = useState(template?.id ?? '');
+  const [servers, setServers] = useState<AgentServerRef[] | null>(null);
+  const [slug, setSlug] = useState(template?.slug ?? '');
+  const [name, setName] = useState(template?.name ?? '');
+  const [description, setDescription] = useState(template?.description ?? '');
+  const [serverId, setServerId] = useState(c?.server_id ?? '');
+  const [image, setImage] = useState(c?.image ?? '');
+  const [args, setArgs] = useState((c?.args ?? []).join('\n'));
+  const [env, setEnv] = useState<EnvRow[]>(() => envRowsFromMap(c?.env));
+  const [memory, setMemory] = useState(String(c?.memory_mb ?? DEFAULT_MEMORY_MB));
+  const [cpu, setCpu] = useState(c?.cpu_millis == null ? '' : String(c.cpu_millis));
+  const [startup, setStartup] = useState(
+    String(c?.startup_timeout_seconds ?? DEFAULT_STARTUP_SECONDS),
+  );
+  const [registryUser, setRegistryUser] = useState('');
+  const [registryToken, setRegistryToken] = useState('');
+  const [registryCleared, setRegistryCleared] = useState(false);
+  const [repoUrl, setRepoUrl] = useState(template?.repo_url ?? '');
+  const [repoRef, setRepoRef] = useState(template?.repo_ref ?? '');
+  const [repoEditable, setRepoEditable] = useState(template?.repo_user_editable ?? true);
+  const [repoHosts, setRepoHosts] = useState((template?.repo_hosts ?? []).join('\n'));
+  const [maxSessions, setMaxSessions] = useState(String(template?.max_sessions ?? 10));
+  const [idle, setIdle] = useState(String(template?.idle_timeout_seconds ?? 1800));
+  const [maxSeconds, setMaxSeconds] = useState(String(template?.max_session_seconds ?? 86400));
+  const [approval, setApproval] = useState<AgentApproval>(template?.approval ?? 'agent');
+  const [bindAddress, setBindAddress] = useState(template?.bind_run_token_address ?? true);
+  const [approvalWait, setApprovalWait] = useState(String(template?.approval_wait_seconds ?? 3300));
+  const [taskWait, setTaskWait] = useState(String(template?.task_permission_wait_seconds ?? 600));
+  const [initialMode, setInitialMode] = useState(template?.initial_mode ?? 'agent');
+  const [defaultModel, setDefaultModel] = useState(template?.default_model ?? '');
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let live = true;
+    const load: Promise<AgentServerRef[]> = personal
+      ? api.myAgentServers()
+      : api
+          .listWorkloadServers()
+          .then((r) =>
+            r.data.filter(dockerEnabled).map((s: PortalServer) => ({ id: s.id, name: s.name })),
+          );
+    load.then(
+      (list) => {
+        if (live) setServers(list);
+      },
+      (err: unknown) => {
+        if (!live) return;
+        setServers([]);
+        setError(formatPortalError(err, t));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [api, t, personal]);
+
+  const serverOptions = [...(servers ?? [])];
+  if (c && !serverOptions.some((s) => s.id === c.server_id)) {
+    serverOptions.push({ id: c.server_id, name: c.server_name });
+  }
+  const noServers = servers !== null && serverOptions.length === 0;
+  const registryStored = Boolean(c?.registry_auth_set) && !registryCleared;
+  const registryPartial =
+    !registryCleared && (registryUser.trim() === '') !== (registryToken === '');
+  const registryTouched = registryCleared || (registryUser.trim() !== '' && registryToken !== '');
+  const envDups = duplicateEnvNames(env);
+  const slugOk = savedId !== '' || agentSlugValid(slug.trim());
+  const numbersOk =
+    wholeInRange(maxSessions, 1, 200) &&
+    wholeInRange(idle, 1, 7 * 24 * 3600) &&
+    wholeInRange(maxSeconds, 60, 30 * 24 * 3600) &&
+    wholeInRange(approvalWait, 60, 3500) &&
+    wholeInRange(taskWait, 1, 86400) &&
+    wholeInRange(memory, 16, 1 << 30) &&
+    wholeInRange(startup, 0, 3600) &&
+    (cpu.trim() === '' || wholeInRange(cpu, 1, 1 << 30));
+  const valid =
+    !busy &&
+    !noServers &&
+    serverId !== '' &&
+    image.trim() !== '' &&
+    slugOk &&
+    numbersOk &&
+    !registryPartial &&
+    envDups.length === 0;
+
+  function body(): AgentTemplateRequest {
+    const out: AgentTemplateRequest = {
+      ...(savedId ? {} : { slug: slug.trim(), personal }),
+      name: name.trim(),
+      description: description.trim(),
+      repo_url: repoUrl.trim(),
+      repo_ref: repoRef.trim(),
+      repo_user_editable: repoEditable,
+      repo_hosts: lines(repoHosts),
+      max_sessions: Number(maxSessions),
+      idle_timeout_seconds: Number(idle),
+      max_session_seconds: Number(maxSeconds),
+      approval,
+      bind_run_token_address: bindAddress,
+      approval_wait_seconds: Number(approvalWait),
+      task_permission_wait_seconds: Number(taskWait),
+      initial_mode: initialMode.trim(),
+      default_model: defaultModel.trim(),
+      server_id: serverId,
+      image: image.trim(),
+      args: args.split(/\r?\n/).filter((line) => line !== ''),
+      env: envMapFromRows(env),
+      memory_mb: Number(memory),
+      cpu_millis: optionalNumber(cpu),
+      startup_timeout_seconds: Number(startup),
+    };
+    if (registryCleared) out.registry_auth = '';
+    else if (registryUser.trim() !== '' && registryToken !== '') {
+      out.registry_auth = JSON.stringify({
+        username: registryUser.trim(),
+        password: registryToken,
+      });
+    }
+    return out;
+  }
+
+  async function save() {
+    setBusy(true);
+    setError('');
+    try {
+      if (savedId) {
+        await api.updateAgentTemplate(savedId, body());
+      } else {
+        const created = await api.createAgentTemplate(body());
+        setSavedId(created.id);
+        // The parent turns the form into the edit form of the created template.
+        onCreated(created);
+        return;
+      }
+      onDone();
+    } catch (err) {
+      setError(formatPortalError(err, t));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function onSave() {
+    const b = body();
+    if (
+      template &&
+      containerSpecChanged(template, {
+        serverId,
+        image: b.image,
+        args: b.args,
+        env: b.env,
+        memoryMb: b.memory_mb,
+        cpuMillis: b.cpu_millis,
+        startupSeconds: b.startup_timeout_seconds,
+        idleSeconds: b.idle_timeout_seconds,
+        registryTouched,
+      })
+    ) {
+      setConfirming(true);
+      return;
+    }
+    void save();
+  }
+
+  return (
+    <Box sx={{ display: 'grid', gap: 2 }}>
+      {template?.state === 'agent_unsupported' && (
+        <Alert severity="warning" data-testid="agent-unsupported">
+          {t.agentTemplateUnsupported}
+        </Alert>
+      )}
+      {!savedId && (
+        <Field
+          id="agent-slug"
+          label={t.agentTemplateSlugLabel}
+          value={slug}
+          onChange={(e) => setSlug(e.target.value)}
+          helperText={slug !== '' && !slugOk ? t.agentTemplateSlugInvalid : t.agentTemplateSlugHelp}
+          error={slug !== '' && !slugOk}
+          required
+        />
+      )}
+      <Field
+        id="agent-name"
+        label={t.agentTemplateNameLabel}
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+      />
+      <Field
+        id="agent-description"
+        label={t.agentTemplateDescriptionLabel}
+        value={description}
+        onChange={(e) => setDescription(e.target.value)}
+        multiline
+        minRows={2}
+      />
+
+      <Box>
+        <SelectField
+          id="agent-server"
+          label={t.workloadContainerServerLabel}
+          value={serverId}
+          onChange={(e) => setServerId(e.target.value)}
+          disabled={noServers}
+          fullWidth
+          required
+        >
+          <option value="">{t.agentTemplateServerPlaceholder}</option>
+          {serverOptions.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </SelectField>
+        {noServers && (
+          <FormHelperText>
+            {personal ? t.agentTemplateNoOwnServers : t.workloadContainerNoDockerServers}
+          </FormHelperText>
+        )}
+      </Box>
+      <Field
+        id="agent-image"
+        label={t.workloadContainerImageLabel}
+        value={image}
+        onChange={(e) => setImage(e.target.value)}
+        helperText={t.workloadContainerImageHelp}
+        required
+      />
+      <Field
+        id="agent-args"
+        label={t.workloadContainerArgsLabel}
+        value={args}
+        onChange={(e) => setArgs(e.target.value)}
+        helperText={t.workloadContainerArgsHelp}
+        multiline
+        minRows={2}
+      />
+      <WorkloadEnvRows t={t} rows={env} onChange={setEnv} />
+      <FormHelperText sx={{ mt: -1 }}>{t.agentTemplateEnvHelp}</FormHelperText>
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr 1fr' } }}>
+        <Field
+          id="agent-memory"
+          type="number"
+          label={t.workloadContainerMemoryLabel}
+          value={memory}
+          onChange={(e) => setMemory(e.target.value)}
+          inputProps={{ min: 16, step: 1 }}
+        />
+        <Field
+          id="agent-cpu"
+          type="number"
+          label={t.workloadContainerCpuLabel}
+          value={cpu}
+          onChange={(e) => setCpu(e.target.value)}
+          helperText={t.workloadContainerCpuHelp}
+          inputProps={{ min: 1, step: 1 }}
+        />
+        <Field
+          id="agent-startup"
+          type="number"
+          label={t.workloadContainerStartupTimeoutLabel}
+          value={startup}
+          onChange={(e) => setStartup(e.target.value)}
+          inputProps={{ min: 0, max: 3600, step: 1 }}
+        />
+      </Box>
+      <Box sx={{ display: 'grid', gap: 1 }}>
+        <Box sx={{ fontWeight: 600 }}>
+          {t.workloadContainerRegistryAuthLabel}
+          {registryStored ? ` · ${t.workloadContainerRegistryAuthSet}` : ''}
+        </Box>
+        {registryCleared ? (
+          <Box sx={{ color: 'text.secondary' }}>{t.workloadContainerRegistryAuthCleared}</Box>
+        ) : (
+          <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
+            <Field
+              id="agent-registry-user"
+              label={t.workloadContainerRegistryUserLabel}
+              value={registryUser}
+              autoComplete="off"
+              onChange={(e) => setRegistryUser(e.target.value)}
+            />
+            <Field
+              id="agent-registry-token"
+              type="password"
+              label={t.workloadContainerRegistryTokenLabel}
+              value={registryToken}
+              autoComplete="new-password"
+              onChange={(e) => setRegistryToken(e.target.value)}
+            />
+          </Box>
+        )}
+        {registryPartial ? (
+          <FormHelperText error sx={{ mt: 0 }}>
+            {t.workloadContainerRegistryAuthPartial}
+          </FormHelperText>
+        ) : (
+          <FormHelperText sx={{ mt: 0 }}>{t.workloadContainerRegistryAuthHelp}</FormHelperText>
+        )}
+        {c?.registry_auth_set && (
+          <Box>
+            <Button
+              type="button"
+              size="small"
+              color="secondary"
+              onClick={() => {
+                setRegistryCleared((cur) => !cur);
+                setRegistryUser('');
+                setRegistryToken('');
+              }}
+            >
+              {registryCleared
+                ? t.workloadContainerSecretUndoClear
+                : t.workloadContainerRegistryAuthClear}
+            </Button>
+          </Box>
+        )}
+      </Box>
+
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
+        <Field
+          id="agent-repo-url"
+          label={t.agentTemplateRepoUrlLabel}
+          value={repoUrl}
+          onChange={(e) => setRepoUrl(e.target.value)}
+          helperText={t.agentTemplateRepoUrlHelp}
+        />
+        <Field
+          id="agent-repo-ref"
+          label={t.agentTemplateRepoRefLabel}
+          value={repoRef}
+          onChange={(e) => setRepoRef(e.target.value)}
+        />
+      </Box>
+      <FormControlLabel
+        control={
+          <Checkbox checked={repoEditable} onChange={(e) => setRepoEditable(e.target.checked)} />
+        }
+        label={t.agentTemplateRepoEditableLabel}
+      />
+      <Field
+        id="agent-repo-hosts"
+        label={t.agentTemplateRepoHostsLabel}
+        value={repoHosts}
+        onChange={(e) => setRepoHosts(e.target.value)}
+        helperText={t.agentTemplateRepoHostsHelp}
+        multiline
+        minRows={2}
+      />
+
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr 1fr' } }}>
+        <Field
+          id="agent-max-sessions"
+          type="number"
+          label={t.agentTemplateMaxSessionsLabel}
+          value={maxSessions}
+          onChange={(e) => setMaxSessions(e.target.value)}
+          helperText={t.agentTemplateMaxSessionsHelp}
+          inputProps={{ min: 1, max: 200, step: 1 }}
+        />
+        <Field
+          id="agent-idle"
+          type="number"
+          label={t.agentTemplateIdleLabel}
+          value={idle}
+          onChange={(e) => setIdle(e.target.value)}
+          helperText={t.agentTemplateIdleHelp}
+          inputProps={{ min: 1, step: 1 }}
+        />
+        <Field
+          id="agent-max-seconds"
+          type="number"
+          label={t.agentTemplateMaxSecondsLabel}
+          value={maxSeconds}
+          onChange={(e) => setMaxSeconds(e.target.value)}
+          helperText={t.agentTemplateMaxSecondsHelp}
+          inputProps={{ min: 60, step: 1 }}
+        />
+      </Box>
+      <SelectField
+        id="agent-approval"
+        label={t.agentTemplateApprovalLabel}
+        value={approval}
+        onChange={(e) => setApproval(e.target.value === 'auto_reject' ? 'auto_reject' : 'agent')}
+        helperText={
+          approval === 'agent'
+            ? t.agentTemplateApprovalAgentHelp
+            : t.agentTemplateApprovalRejectHelp
+        }
+        fullWidth
+      >
+        <option value="agent">{t.agentTemplateApprovalAgent}</option>
+        <option value="auto_reject">{t.agentTemplateApprovalAutoReject}</option>
+      </SelectField>
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
+        <Field
+          id="agent-approval-wait"
+          type="number"
+          label={t.agentTemplateApprovalWaitLabel}
+          value={approvalWait}
+          onChange={(e) => setApprovalWait(e.target.value)}
+          helperText={t.agentTemplateApprovalWaitHelp}
+          inputProps={{ min: 60, max: 3500, step: 1 }}
+        />
+        <Field
+          id="agent-task-wait"
+          type="number"
+          label={t.agentTemplateTaskWaitLabel}
+          value={taskWait}
+          onChange={(e) => setTaskWait(e.target.value)}
+          helperText={t.agentTemplateTaskWaitHelp}
+          inputProps={{ min: 1, step: 1 }}
+        />
+      </Box>
+      <FormControlLabel
+        control={
+          <Checkbox checked={bindAddress} onChange={(e) => setBindAddress(e.target.checked)} />
+        }
+        label={t.agentTemplateBindAddressLabel}
+      />
+      <FormHelperText sx={{ mt: -1.5 }}>{t.agentTemplateBindAddressHelp}</FormHelperText>
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
+        <Field
+          id="agent-initial-mode"
+          label={t.agentTemplateInitialModeLabel}
+          value={initialMode}
+          onChange={(e) => setInitialMode(e.target.value)}
+          helperText={t.agentTemplateInitialModeHelp}
+        />
+        <Field
+          id="agent-default-model"
+          label={t.agentTemplateDefaultModelLabel}
+          value={defaultModel}
+          onChange={(e) => setDefaultModel(e.target.value)}
+          helperText={t.agentTemplateDefaultModelHelp}
+        />
+      </Box>
+
+      {error && <Alert severity="error">{error}</Alert>}
+      <Box sx={{ display: 'flex', gap: 1 }}>
+        <Button type="button" variant="contained" disabled={!valid} onClick={onSave}>
+          {t.save}
+        </Button>
+        <Button type="button" variant="outlined" onClick={onCancel} disabled={busy}>
+          {t.cancel}
+        </Button>
+      </Box>
+      <ConfirmDialog
+        open={confirming}
+        title={t.agentTemplateSpecChangeTitle}
+        body={t.agentTemplateSpecChangeBody}
+        confirmLabel={t.save}
+        cancelLabel={t.cancel}
+        onConfirm={() => {
+          setConfirming(false);
+          void save();
+        }}
+        onCancel={() => setConfirming(false)}
+      />
+    </Box>
+  );
+}

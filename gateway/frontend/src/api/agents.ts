@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { type Fetcher, request, requestNoContent } from './transport';
+import type { AgentSession } from './agentsModule';
+import type { WorkloadContainerState } from './workloadContainers';
+
+export type AgentApproval = 'agent' | 'auto_reject';
+
+// The container definition behind a template, shown to whoever manages it
+// (portal.AgentTemplateContainerDTO). The registry credential is write-only.
+export type AgentTemplateContainer = {
+  server_id: string;
+  server_name: string;
+  image: string;
+  args: string[];
+  env: Record<string, string>;
+  secret_names: string[];
+  registry_auth_set: boolean;
+  memory_mb: number;
+  cpu_millis: number | null;
+  startup_timeout_seconds: number;
+};
+
+// An agent template (portal.AgentTemplateDTO). state is the container's effective
+// state; agent_unsupported (reason agents.agent_unsupported) means the server's
+// agent lacks workload_agent. container and resource_group_ids are set for a manager.
+export type AgentTemplate = {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  container_id: string;
+  owner_user_id: string | null;
+  personal: boolean;
+  repo_url: string;
+  repo_ref: string;
+  repo_user_editable: boolean;
+  repo_hosts: string[];
+  max_sessions: number;
+  idle_timeout_seconds: number;
+  max_session_seconds: number;
+  approval: AgentApproval;
+  bind_run_token_address: boolean;
+  approval_wait_seconds: number;
+  task_permission_wait_seconds: number;
+  initial_mode: string;
+  default_model: string;
+  state: WorkloadContainerState;
+  reason?: string;
+  container?: AgentTemplateContainer;
+  resource_group_ids: string[];
+  created_at: string;
+  updated_at: string;
+};
+
+// POST/PATCH body (portal.AgentTemplateInput). slug and personal are read on create
+// only. On update, args/env/repo_hosts left out keep the stored value; registry_auth
+// omitted keeps the stored credential, "" clears it.
+export type AgentTemplateRequest = {
+  slug?: string;
+  personal?: boolean;
+  name: string;
+  description: string;
+  repo_url: string;
+  repo_ref: string;
+  repo_user_editable: boolean;
+  repo_hosts: string[];
+  max_sessions: number;
+  idle_timeout_seconds: number;
+  max_session_seconds: number;
+  approval: AgentApproval;
+  bind_run_token_address: boolean;
+  approval_wait_seconds: number;
+  task_permission_wait_seconds: number;
+  initial_mode: string;
+  default_model: string;
+  server_id: string;
+  image: string;
+  args: string[];
+  env: Record<string, string>;
+  memory_mb: number;
+  cpu_millis: number | null;
+  startup_timeout_seconds: number;
+  registry_auth?: string | null;
+};
+
+// A workload server a personal template may be created on (id and name only).
+export type AgentServerRef = { id: string; name: string };
+
+const base = '/api/portal/agents';
+const item = (id: string) => `${base}/${encodeURIComponent(id)}`;
+
+export function agentsApi(fetcher: Fetcher) {
+  return {
+    // The templates the caller manages (operator templates on its servers, its own personal ones).
+    listAgentTemplates: () => request<AgentTemplate[]>(fetcher, base),
+    createAgentTemplate: (body: AgentTemplateRequest) =>
+      request<AgentTemplate>(fetcher, base, { method: 'POST', body }),
+    updateAgentTemplate: (id: string, body: Partial<AgentTemplateRequest>) =>
+      request<AgentTemplate>(fetcher, item(id), { method: 'PATCH', body }),
+    deleteAgentTemplate: (id: string) => requestNoContent(fetcher, item(id), { method: 'DELETE' }),
+    setAgentTemplateResourceGroups: (id: string, rgIds: string[]) =>
+      request<AgentTemplate>(fetcher, `${item(id)}/resource-groups`, {
+        method: 'PUT',
+        body: { resource_group_ids: rgIds },
+      }),
+    // The servers a personal template may be created on (the caller's own-agents right).
+    myAgentServers: () =>
+      request<{ data: AgentServerRef[] }>(fetcher, '/api/portal/me/agent-servers').then(
+        (r) => r.data,
+      ),
+    // All sessions of the templates the caller manages (a system admin: every one), metadata only.
+    managedAgentSessions: () => request<AgentSession[]>(fetcher, `${base}/sessions?all=1`),
+    // Stops a live session (the owner, a manager of the template or a system admin).
+    stopAgentSession: (id: string) =>
+      request<AgentSession>(fetcher, `${base}/sessions/${encodeURIComponent(id)}/stop`, {
+        method: 'POST',
+      }),
+  };
+}

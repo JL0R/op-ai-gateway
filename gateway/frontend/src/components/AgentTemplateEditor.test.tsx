@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PortalApiError, type AgentTemplate, type AgentTemplateRequest } from '../api';
+import { messages } from '../i18n';
+import { ToastProvider } from './shared/ToastProvider';
+import { AgentTemplateEditor, agentSlugValid, containerSpecChanged } from './AgentTemplateEditor';
+
+afterEach(cleanup);
+
+function makeTemplate(over: Partial<AgentTemplate> = {}): AgentTemplate {
+  return {
+    id: 'agt_1',
+    slug: 'codex',
+    name: 'Codex',
+    description: '',
+    container_id: 'ctr_1',
+    owner_user_id: null,
+    personal: false,
+    repo_url: '',
+    repo_ref: '',
+    repo_user_editable: true,
+    repo_hosts: [],
+    max_sessions: 10,
+    idle_timeout_seconds: 1800,
+    max_session_seconds: 86400,
+    approval: 'agent',
+    bind_run_token_address: true,
+    approval_wait_seconds: 3300,
+    task_permission_wait_seconds: 600,
+    initial_mode: 'agent',
+    default_model: '',
+    state: 'stopped',
+    container: {
+      server_id: 'srv_1',
+      server_name: 'Docker host',
+      image: 'ghcr.io/x/codex@sha256:abc',
+      args: [],
+      env: {},
+      secret_names: [],
+      registry_auth_set: false,
+      memory_mb: 1024,
+      cpu_millis: null,
+      startup_timeout_seconds: 120,
+    },
+    resource_group_ids: [],
+    created_at: '2026-12-20T00:00:00Z',
+    updated_at: '2026-12-20T00:00:00Z',
+    ...over,
+  };
+}
+
+const dockerServer = {
+  id: 'srv_1',
+  name: 'Docker host',
+  workload: { kinds: [{ kind: 'docker', enabled: true }] },
+};
+
+describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
+  const t = messages[locale];
+
+  function renderEditor(
+    template: AgentTemplate | null,
+    opts: {
+      personal?: boolean;
+      create?: (b: AgentTemplateRequest) => Promise<AgentTemplate>;
+      update?: (id: string, b: Partial<AgentTemplateRequest>) => Promise<AgentTemplate>;
+    } = {},
+  ) {
+    const api = {
+      listWorkloadServers: vi.fn(async () => ({ data: [dockerServer] })),
+      myAgentServers: vi.fn(async () => [{ id: 'srv_own', name: 'Own server' }]),
+      createAgentTemplate: vi.fn(opts.create ?? (async () => makeTemplate())),
+      updateAgentTemplate: vi.fn(opts.update ?? (async () => makeTemplate())),
+    };
+    const cbs = { onCreated: vi.fn(), onDone: vi.fn(), onCancel: vi.fn() };
+    render(
+      <ToastProvider>
+        <AgentTemplateEditor
+          t={t}
+          api={api as never}
+          template={template}
+          personal={opts.personal ?? false}
+          {...cbs}
+        />
+      </ToastProvider>,
+    );
+    return { api, ...cbs };
+  }
+
+  async function choose(label: string, option: string) {
+    fireEvent.mouseDown(screen.getByLabelText(new RegExp(`^${label}`)));
+    fireEvent.click(await screen.findByRole('option', { name: option }));
+  }
+  const type = (label: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(new RegExp(`^${label}`)), { target: { value } });
+
+  it('posts exactly the expected payload', async () => {
+    const { api, onCreated } = renderEditor(null);
+    await screen.findByLabelText(new RegExp(`^${t.agentTemplateSlugLabel}`));
+    type(t.agentTemplateSlugLabel, 'codex');
+    type(t.agentTemplateNameLabel, 'Codex');
+    await choose(t.workloadContainerServerLabel, 'Docker host');
+    type(t.workloadContainerImageLabel, 'ghcr.io/x/codex@sha256:abc');
+    type(t.agentTemplateRepoUrlLabel, 'https://github.com/acme/app');
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.createAgentTemplate).toHaveBeenCalledTimes(1));
+    expect(api.createAgentTemplate.mock.calls[0][0]).toEqual({
+      slug: 'codex',
+      personal: false,
+      name: 'Codex',
+      description: '',
+      repo_url: 'https://github.com/acme/app',
+      repo_ref: '',
+      repo_user_editable: true,
+      repo_hosts: [],
+      max_sessions: 10,
+      idle_timeout_seconds: 1800,
+      max_session_seconds: 86400,
+      approval: 'agent',
+      bind_run_token_address: true,
+      approval_wait_seconds: 3300,
+      task_permission_wait_seconds: 600,
+      initial_mode: 'agent',
+      default_model: '',
+      server_id: 'srv_1',
+      image: 'ghcr.io/x/codex@sha256:abc',
+      args: [],
+      env: {},
+      memory_mb: 1024,
+      cpu_millis: null,
+      startup_timeout_seconds: 120,
+    });
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+  });
+
+  it('shows the translated message of the server error code', async () => {
+    renderEditor(null, {
+      create: async () => {
+        throw new PortalApiError(400, 'agents.slug_invalid', 'raw english');
+      },
+    });
+    await screen.findByLabelText(new RegExp(`^${t.agentTemplateSlugLabel}`));
+    type(t.agentTemplateSlugLabel, 'ok-slug');
+    await choose(t.workloadContainerServerLabel, 'Docker host');
+    type(t.workloadContainerImageLabel, 'img@sha256:1');
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    expect(
+      await screen.findByText(new RegExp(t.errorAgentsSlugInvalid.slice(0, 20))),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/raw english/)).toBeNull();
+  });
+
+  it('refuses the reserved slug on the client', async () => {
+    renderEditor(null);
+    await screen.findByLabelText(new RegExp(`^${t.agentTemplateSlugLabel}`));
+    type(t.agentTemplateSlugLabel, 'sessions');
+    expect(screen.getByText(t.agentTemplateSlugInvalid)).toBeInTheDocument();
+    expect(agentSlugValid('sessions')).toBe(false);
+    expect(agentSlugValid('codex-2')).toBe(true);
+  });
+
+  it('lists the opt-in servers of a personal template', async () => {
+    const { api } = renderEditor(null, { personal: true });
+    await waitFor(() => expect(api.myAgentServers).toHaveBeenCalled());
+    expect(api.listWorkloadServers).not.toHaveBeenCalled();
+    fireEvent.mouseDown(screen.getByLabelText(new RegExp(`^${t.workloadContainerServerLabel}`)));
+    expect(await screen.findByRole('option', { name: 'Own server' })).toBeInTheDocument();
+  });
+
+  it('warns that live sessions end before saving a container change', async () => {
+    const { api, onDone } = renderEditor(makeTemplate());
+    await screen.findByLabelText(new RegExp(`^${t.workloadContainerServerLabel}`));
+    type(t.workloadContainerImageLabel, 'ghcr.io/x/codex@sha256:new');
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    expect(await screen.findByText(t.agentTemplateSpecChangeBody)).toBeInTheDocument();
+    expect(api.updateAgentTemplate).not.toHaveBeenCalled();
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(
+      Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent === t.save)!,
+    );
+    await waitFor(() => expect(api.updateAgentTemplate).toHaveBeenCalledTimes(1));
+    expect(api.updateAgentTemplate.mock.calls[0][1].image).toBe('ghcr.io/x/codex@sha256:new');
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+  });
+
+  it('saves a template-only change without the warning', async () => {
+    const { api } = renderEditor(makeTemplate());
+    await screen.findByLabelText(new RegExp(`^${t.workloadContainerServerLabel}`));
+    type(t.agentTemplateNameLabel, 'Renamed');
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateAgentTemplate).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(t.agentTemplateSpecChangeBody)).toBeNull();
+  });
+
+  it('warns when the server agent lacks workload_agent', async () => {
+    renderEditor(makeTemplate({ state: 'agent_unsupported', reason: 'agents.agent_unsupported' }));
+    expect(await screen.findByTestId('agent-unsupported')).toHaveTextContent(
+      t.agentTemplateUnsupported,
+    );
+  });
+});
+
+describe('containerSpecChanged', () => {
+  const t0 = makeTemplate();
+  const same = {
+    serverId: 'srv_1',
+    image: t0.container!.image,
+    args: [],
+    env: {},
+    memoryMb: 1024,
+    cpuMillis: null,
+    startupSeconds: 120,
+    idleSeconds: 1800,
+    registryTouched: false,
+  };
+  it('is false for an identical draft and true per changed field', () => {
+    expect(containerSpecChanged(t0, same)).toBe(false);
+    expect(containerSpecChanged(t0, { ...same, env: { A: '1' } })).toBe(true);
+    expect(containerSpecChanged(t0, { ...same, args: ['x'] })).toBe(true);
+    expect(containerSpecChanged(t0, { ...same, registryTouched: true })).toBe(true);
+    expect(containerSpecChanged(t0, { ...same, memoryMb: 2048 })).toBe(true);
+  });
+});
