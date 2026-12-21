@@ -6,18 +6,24 @@
 package collector
 
 // fallbackVRAMMeasurer is the Linux measurer behind NewVRAMMeasurer: NVIDIA
-// compute-apps AND an AMD measurer side by side, so a mixed host measures both
-// vendors (linuxVRAMMeasurer composes them). For AMD the DRM fdinfo measurer
-// is chosen when the self-probe finds drm-memory-vram in this kernel's amdgpu
-// fdinfo (it covers ROCm and Vulkan), else KFD sysfs (ROCm only), else none.
-// Both AMD measurers answer only while the AMD collector's PCI join is
-// published (currentAMDIndex), which is read at every call.
+// compute-apps AND an AMD source side by side, so a mixed host measures both
+// vendors (linuxVRAMMeasurer composes them). The AMD source exists when the
+// AMD collector does (rocm-smi on PATH, the same check DetectGPUCollectors
+// makes): that collector is the only publisher of the PCI join every AMD
+// answer is gated on (currentAMDIndex). Which AMD measurer it uses -- DRM
+// fdinfo, else KFD sysfs -- is decided after the join appears, never here:
+// on boot the agent can run before amdgpu is up (amdSource).
 func fallbackVRAMMeasurer() VRAMMeasurer {
-	var fdinfo, kfd func(pids []int) map[int]map[int]int
-	if probeDRMFdinfo() {
-		fdinfo = fdinfoMeasurer{procRoot: linuxProcRoot, index: currentAMDIndex, groupOf: getpgidOwner}.measure
-	} else {
-		kfd = NewKFDMeasurer()
+	var amd *amdSource
+	if NewAMD().Available() {
+		amd = &amdSource{
+			joined: func() bool { return currentAMDIndex() != nil },
+			probe:  probeDRMFdinfo,
+			fdinfo: func() func(pids []int) map[int]map[int]int {
+				return fdinfoMeasurer{procRoot: linuxProcRoot, index: currentAMDIndex, groupOf: getpgidOwner}.measure
+			},
+			kfd: NewKFDMeasurer,
+		}
 	}
-	return linuxVRAMMeasurer(NewNvidiaComputeApps(), fdinfo, kfd, func() bool { return currentAMDIndex() != nil })
+	return linuxVRAMMeasurer(NewNvidiaComputeApps(), amd)
 }

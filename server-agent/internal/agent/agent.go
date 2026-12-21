@@ -691,7 +691,7 @@ import (
 // X-OP-Instance-Env; the document's container entries gain workload_type,
 // transport, per_user and max_instances and the sample's container entries
 // gain instances.
-const Version = "0.37.0"
+const Version = "0.37.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

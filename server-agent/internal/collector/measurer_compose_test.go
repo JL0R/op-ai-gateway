@@ -18,6 +18,17 @@ var (
 	kfdStub    = func([]int) map[int]map[int]int { return map[int]map[int]int{100: {1: 3592}} }
 )
 
+// staticAMD is an AMD source whose measurers exist from the start: the fdinfo
+// one when fdinfo is non-nil (the self-probe succeeds), else KFD.
+func staticAMD(fdinfo, kfd func([]int) map[int]map[int]int, joined func() bool) *amdSource {
+	return &amdSource{
+		joined: joined,
+		probe:  func() bool { return fdinfo != nil },
+		fdinfo: func() func([]int) map[int]map[int]int { return fdinfo },
+		kfd:    func() func([]int) map[int]map[int]int { return kfd },
+	}
+}
+
 func TestComposeMeasurersMergesVendors(t *testing.T) {
 	nv := func([]int) map[int]map[int]int { return map[int]map[int]int{100: {0: 7874}} }
 	amd := func([]int) map[int]map[int]int { return map[int]map[int]int{100: {0: 3323}, 200: {1: 3461}} }
@@ -59,7 +70,7 @@ func TestComposeMeasurersSkipsNilParts(t *testing.T) {
 }
 
 func TestLinuxMeasurerPrefersFdinfoOverKFD(t *testing.T) {
-	m := linuxVRAMMeasurer(nil, fdinfoStub, kfdStub, joined)
+	m := linuxVRAMMeasurer(nil, staticAMD(fdinfoStub, kfdStub, joined))
 	if !reflect.DeepEqual(m.Measurable(), map[string][]string{VendorAMD: {"rocm", "vulkan"}}) {
 		t.Fatal(m.Measurable())
 	}
@@ -69,14 +80,14 @@ func TestLinuxMeasurerPrefersFdinfoOverKFD(t *testing.T) {
 // allocations (KFD's figure is ~130 MiB higher), so adding them would charge
 // a ROCm process twice.
 func TestLinuxMeasurerNeverAddsKFDToFdinfo(t *testing.T) {
-	m := linuxVRAMMeasurer(nil, fdinfoStub, kfdStub, joined)
+	m := linuxVRAMMeasurer(nil, staticAMD(fdinfoStub, kfdStub, joined))
 	if got, want := m.Measure([]int{100}), (map[int]map[GPUKey]int{100: {{VendorAMD, 1}: 3461}}); !reflect.DeepEqual(got, want) {
 		t.Fatal(got)
 	}
 }
 
 func TestLinuxMeasurerKFDFallbackMeasurability(t *testing.T) {
-	m := linuxVRAMMeasurer(nvStub, nil, kfdStub, joined)
+	m := linuxVRAMMeasurer(nvStub, staticAMD(nil, kfdStub, joined))
 	want := map[string][]string{VendorNVIDIA: {"cuda", "vulkan"}, VendorAMD: {"rocm"}}
 	if !reflect.DeepEqual(m.Measurable(), want) {
 		t.Fatal(m.Measurable())
@@ -98,7 +109,7 @@ func TestLinuxMeasurerNoAMDWithoutJoin(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ok := false
-			m := linuxVRAMMeasurer(nvStub, amd[0], amd[1], func() bool { return ok })
+			m := linuxVRAMMeasurer(nvStub, staticAMD(amd[0], amd[1], func() bool { return ok }))
 			if _, has := m.Measurable()[VendorAMD]; has {
 				t.Fatal(m.Measurable())
 			}
@@ -120,8 +131,10 @@ func TestLinuxMeasurerNoAMDWithoutJoin(t *testing.T) {
 	}
 }
 
+// TestLinuxMeasurerNone: neither nvidia-smi nor the AMD collector -- nothing
+// can ever be measured, so there is no Measure at all.
 func TestLinuxMeasurerNone(t *testing.T) {
-	if m := linuxVRAMMeasurer(nil, nil, nil, joined); m.Measure != nil || m.Measurable == nil || len(m.Measurable()) != 0 {
+	if m := linuxVRAMMeasurer(nil, nil); m.Measure != nil || m.Measurable == nil || len(m.Measurable()) != 0 {
 		t.Fatal("no source: want a nil Measure and an empty (non-nil) Measurable")
 	}
 }
@@ -144,10 +157,61 @@ func TestNvidiaVRAMMeasurer(t *testing.T) {
 // TestMeasurableReturnsFreshSlices: a caller that edits the list it got must
 // not change what the next hardware refresh reports.
 func TestMeasurableReturnsFreshSlices(t *testing.T) {
-	m := linuxVRAMMeasurer(nvStub, fdinfoStub, nil, joined)
+	m := linuxVRAMMeasurer(nvStub, staticAMD(fdinfoStub, nil, joined))
 	m.Measurable()[VendorNVIDIA][0] = "bogus"
 	m.Measurable()[VendorAMD][0] = "bogus"
 	if want := (map[string][]string{VendorNVIDIA: {"cuda", "vulkan"}, VendorAMD: {"rocm", "vulkan"}}); !reflect.DeepEqual(m.Measurable(), want) {
 		t.Fatal(m.Measurable())
+	}
+}
+
+// TestLinuxMeasurerResolvesAMDSourceAfterLateDriver: on boot the agent can
+// start before amdgpu has created its render nodes and KFD topology. The AMD
+// source must then be chosen once the collector's join appears, not frozen
+// as "none" at construction -- that froze a whole agent run without an AMD
+// figure. Nothing is probed before the join, and once a source is found it
+// is kept.
+func TestLinuxMeasurerResolvesAMDSourceAfterLateDriver(t *testing.T) {
+	ok, driverUp := false, false
+	probes, kfdBuilds := 0, 0
+	m := linuxVRAMMeasurer(nil, &amdSource{
+		joined: func() bool { return ok },
+		probe:  func() bool { probes++; return driverUp },
+		fdinfo: func() func([]int) map[int]map[int]int { return fdinfoStub },
+		kfd: func() func([]int) map[int]map[int]int {
+			kfdBuilds++
+			if !driverUp {
+				return nil
+			}
+			return kfdStub
+		},
+	})
+	if m.Measure == nil {
+		t.Fatal("an AMD host whose driver is not up yet must still get a Measure")
+	}
+	if got := m.Measure([]int{100}); got != nil || len(m.Measurable()) != 0 {
+		t.Fatalf("before the join: measured %v, measurable %v", got, m.Measurable())
+	}
+	if probes != 0 || kfdBuilds != 0 {
+		t.Fatalf("probed before the join: %d fdinfo probes, %d KFD builds", probes, kfdBuilds)
+	}
+
+	ok = true // joined, but the source is still missing: keep looking
+	if got := m.Measure([]int{100}); got != nil {
+		t.Fatalf("no source yet, measured %v", got)
+	}
+	driverUp = true
+	want := map[int]map[GPUKey]int{100: {{VendorAMD, 1}: 3461}}
+	if got := m.Measure([]int{100}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the driver came up, got %v, want %v", got, want)
+	}
+	if !reflect.DeepEqual(m.Measurable(), map[string][]string{VendorAMD: {"rocm", "vulkan"}}) {
+		t.Fatal(m.Measurable())
+	}
+	settled := probes
+	m.Measure([]int{100})
+	m.Measurable()
+	if probes != settled {
+		t.Fatalf("re-probed after a source was found: %d probes, want %d", probes, settled)
 	}
 }

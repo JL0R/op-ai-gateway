@@ -5274,12 +5274,22 @@ costs the other nothing. On other non-Windows hosts it is the compute-apps measu
 or nil, and on Windows the PDH measurer or nil (NVIDIA only; the agent has no
 Windows AMD collector).
 
-The **AMD measurer** is chosen once at start by a **self-probe**: the agent opens the
-first amdgpu render node it may open (`/dev/dri/renderD*` whose
-`/sys/class/drm/<node>/device/driver` is `amdgpu`), reads its own
-`/proc/self/fdinfo/<fd>` and checks for a parseable `drm-memory-vram`. Present, it
-installs the **DRM fdinfo measurer** (`drm_fdinfo.go`, `drm_fdinfo_linux.go`), else
-the **KFD measurer**, else none. The fdinfo measurer scans `/proc` for every pid
+The AMD part exists when the AMD collector does (`rocm-smi` on PATH, the same
+check `DetectGPUCollectors` makes), because that collector alone publishes the PCI
+join every AMD answer needs. **Which AMD measurer it uses is decided only after the
+join first appears, not at agent start**: on boot the agent's unit can run before
+amdgpu has created its render nodes and KFD topology, and a choice made then found
+neither and left the whole agent run without an AMD figure (fixed in agent 0.37.1).
+The choice is a **self-probe**: the agent opens the first amdgpu render node it may
+open (`/dev/dri/renderD*` whose `/sys/class/drm/<node>/device/driver` is `amdgpu`),
+reads its own `/proc/self/fdinfo/<fd>` and checks for a parseable
+`drm-memory-vram`. Present, it uses the **DRM fdinfo measurer** (`drm_fdinfo.go`,
+`drm_fdinfo_linux.go`), else the **KFD measurer** if KFD is usable. Until one is
+found the probe is repeated at each measurement while the join is published (a
+render-node open and a sysfs read); once found it is kept for the life of the
+process. Until then the AMD part answers nothing, so the estimate stands, but the
+installed measurer already counts as "VRAM measurable" for the bootstrap grant
+above, as it did before for the time between start and the first join. The fdinfo measurer scans `/proc` for every pid
 whose process group a managed process leads (the same group boundary as the
 NVIDIA and KFD attribution), reads the `fdinfo` of only those fds whose link target
 lies under `/dev/dri/`, keeps the `drm-driver: amdgpu` clients with a parseable
@@ -7855,6 +7865,14 @@ instance_env_required` answer; the document's container entries gained `workload
 `per_user` and `max_instances`; the sample's container entries gained `instances`. An agent without the
 feature is sent nothing the gateway needs from it, so no upgrade order is needed
 ([Workload Containers §4.5](workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances)).
+
+**`0.37.0` → `0.37.1` (AMD VRAM after a boot race) is PATCH.** No `agent.Features` entry changed
+and no wire shape changed; what an operator and the gateway observe did. The Linux AMD measurer
+(DRM fdinfo, else KFD) was chosen once at agent start; an agent whose unit ran before amdgpu had
+created its render nodes and KFD topology found neither and reported no AMD per-process VRAM for
+its whole run. The choice now happens after the AMD collector's PCI join first appears and is
+retried until a source is found (§5.3, the measurer paragraph). A host without `rocm-smi` no longer
+installs an AMD part at all, since no join can ever be published there.
 
 **`0.36.0` → `0.36.1` (issues #515 and #516) is PATCH.** No `agent.Features` entry changed and no
 wire shape changed; what an operator and the gateway observe did. The workload Docker client
