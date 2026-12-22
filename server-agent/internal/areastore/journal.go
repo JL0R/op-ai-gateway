@@ -5,6 +5,7 @@ package areastore
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -57,6 +58,9 @@ const (
 var (
 	segmentRotateBytes int64 = 64 << 20
 	headsEvery               = 1000
+	// syncFile and truncateFile are the append path's fsync and undo.
+	syncFile     = (*os.File).Sync
+	truncateFile = (*os.File).Truncate
 )
 
 // Entry is one journal entry: plaintext metadata for compare-and-swap and
@@ -86,12 +90,21 @@ type Conflict struct {
 	Deleted       bool   `json:"deleted,omitempty"`
 }
 
-// EntryRef names one entry of a record: its index in the record's current
-// entries.
+// EntryRef names one entry by its identity: the record's seq, the file id
+// and the entry's new version id. Naming the entry rather than its position
+// makes a drop idempotent: a retried or stale Compact cannot hit another
+// entry of the record.
 type EntryRef struct {
-	Seq   uint64 `json:"seq"`
-	Index int    `json:"index"`
+	Seq       uint64 `json:"seq"`
+	FileID    string `json:"file_id"`
+	VersionID string `json:"version_id"`
 }
+
+// entryKey is an entry's identity within a record.
+type entryKey struct{ fileID, versionID string }
+
+// dropSet is the entries to drop, per record seq.
+type dropSet map[uint64]map[entryKey]bool
 
 type head struct {
 	VersionID string `json:"version_id"`
@@ -236,11 +249,11 @@ func (s *Store) writeRecord(seq uint64, line []byte) error {
 	}
 	_, err := s.active.Write(line)
 	if err == nil {
-		err = s.active.Sync()
+		err = syncFile(s.active)
 	}
 	if err != nil {
 		// Undo the partial record so no later record shares its line.
-		if terr := s.active.Truncate(seg.size); terr != nil || s.active.Sync() != nil {
+		if terr := truncateFile(s.active, seg.size); terr != nil || syncFile(s.active) != nil {
 			s.failed = true
 		}
 		return err
@@ -316,12 +329,20 @@ func (s *Store) Wait(ctx context.Context, after uint64) error {
 //   - truncateThrough 0 truncates nothing; otherwise it needs a checkpoint at
 //     exactly that seq (ErrNoCheckpoint), and the checkpoints before it are
 //     deleted too.
-//   - An entry that is a file's current head cannot be dropped
-//     (ErrDropHead); refs at or below the truncation seq are ignored.
+//   - A ref naming a file's current head is ErrDropHead. A ref whose entry
+//     is not in the record (already dropped, or never there) is a no-op, so a
+//     repeated Compact changes nothing; refs at or below the truncation seq
+//     are ignored.
 //   - A record whose entries were all dropped stays, empty.
 //
 // Rewritten segments replace the old ones atomically. Nothing changes when
 // a check fails.
+//
+// The whole compaction, segment rewrites included, holds the area lock, so
+// appends and reads wait for it. That is acceptable because compaction is
+// what keeps the journal short: it runs at most hourly per area, and it
+// rewrites only the segments that straddle the truncation seq or hold a
+// dropped entry, each at most segmentRotateBytes long.
 func (s *Store) Compact(truncateThrough uint64, drop []EntryRef) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -364,53 +385,60 @@ func (s *Store) Compact(truncateThrough uint64, drop []EntryRef) error {
 	return nil
 }
 
-// checkDrops validates drop against the retained records and groups it by
-// seq. Called with s.mu held.
-func (s *Store) checkDrops(truncated uint64, drop []EntryRef) (map[uint64]map[int]bool, error) {
-	drops := map[uint64]map[int]bool{}
+// checkDrops validates drop and returns the refs that name an entry still
+// in the retained records, by seq; nil when none does. Called with s.mu
+// held.
+func (s *Store) checkDrops(truncated uint64, drop []EntryRef) (dropSet, error) {
+	want := dropSet{}
 	var lo, hi uint64
 	for _, r := range drop {
+		if r.Seq == 0 || r.Seq > s.head || !isLowerHex(r.FileID, 64) || !isLowerHex(r.VersionID, 32) {
+			return nil, fmt.Errorf("%w: entry ref", ErrInvalid)
+		}
+		if h, ok := s.heads[r.FileID]; ok && h.VersionID == r.VersionID {
+			return nil, ErrDropHead
+		}
 		if r.Seq <= truncated {
 			continue
 		}
-		if r.Seq > s.head || r.Index < 0 {
-			return nil, fmt.Errorf("%w: entry ref", ErrInvalid)
+		if want[r.Seq] == nil {
+			want[r.Seq] = map[entryKey]bool{}
 		}
-		if drops[r.Seq] == nil {
-			drops[r.Seq] = map[int]bool{}
-		}
-		drops[r.Seq][r.Index] = true
+		want[r.Seq][entryKey{r.FileID, r.VersionID}] = true
 		if lo == 0 || r.Seq < lo {
 			lo = r.Seq
 		}
 		hi = max(hi, r.Seq)
 	}
-	if len(drops) == 0 {
+	if len(want) == 0 {
 		return nil, nil
 	}
+	found := dropSet{}
 	err := s.forEach(lo, func(rec *Record, _ int) (bool, error) {
-		for idx := range drops[rec.Seq] {
-			if idx >= len(rec.Entries) {
-				return true, fmt.Errorf("%w: entry ref", ErrInvalid)
-			}
-			e := &rec.Entries[idx]
-			if h, ok := s.heads[e.FileID]; ok && h.VersionID == e.NewVersionID {
-				return true, ErrDropHead
+		if set := want[rec.Seq]; set != nil {
+			for i := range rec.Entries {
+				k := entryKey{rec.Entries[i].FileID, rec.Entries[i].NewVersionID}
+				if set[k] {
+					if found[rec.Seq] == nil {
+						found[rec.Seq] = map[entryKey]bool{}
+					}
+					found[rec.Seq][k] = true
+				}
 			}
 		}
 		return rec.Seq >= hi, nil
 	})
-	if err != nil {
+	if err != nil || len(found) == 0 {
 		return nil, err
 	}
-	return drops, nil
+	return found, nil
 }
 
 // rewriteSegments removes the segments wholly at or below truncated and
 // rewrites the one that straddles it (as a segment starting at
 // truncated+1) and every one holding an entry of drops. Called with s.mu
 // held; also by Open to finish an interrupted compaction.
-func (s *Store) rewriteSegments(truncated uint64, drops map[uint64]map[int]bool) error {
+func (s *Store) rewriteSegments(truncated uint64, drops dropSet) error {
 	if s.active != nil {
 		// Close before replacing: Windows cannot rename over an open file.
 		_ = s.active.Close()
@@ -446,7 +474,7 @@ func (s *Store) rewriteSegments(truncated uint64, drops map[uint64]map[int]bool)
 	return nil
 }
 
-func hasDropIn(drops map[uint64]map[int]bool, first, last uint64) bool {
+func hasDropIn(drops dropSet, first, last uint64) bool {
 	for seq := range drops {
 		if seq >= first && seq <= last {
 			return true
@@ -459,7 +487,7 @@ func hasDropIn(drops map[uint64]map[int]bool, first, last uint64) bool {
 // entries, to a temp file and renames it into place as the segment starting
 // at max(seg.first, truncated+1). The old file goes when the name changed;
 // if that removal fails, Open discards the old file as wholly truncated.
-func (s *Store) rewriteSegment(seg *segment, truncated uint64, drops map[uint64]map[int]bool) (segment, error) {
+func (s *Store) rewriteSegment(seg *segment, truncated uint64, drops dropSet) (segment, error) {
 	first := max(seg.first, truncated+1)
 	nseg := newSegment(first, 0)
 	tmp, err := tempName(journalDir, segmentName(first))
@@ -478,7 +506,7 @@ func (s *Store) rewriteSegment(seg *segment, truncated uint64, drops map[uint64]
 		if set := drops[rec.Seq]; set != nil {
 			keep := make([]Entry, 0, len(rec.Entries))
 			for i := range rec.Entries {
-				if !set[i] {
+				if !set[entryKey{rec.Entries[i].FileID, rec.Entries[i].NewVersionID}] {
 					keep = append(keep, rec.Entries[i])
 				}
 			}
@@ -631,15 +659,8 @@ func (s *Store) loadJournal() error {
 			return err
 		}
 		s.head = max(last, s.truncated)
-		if n > 1 {
-			// Earlier segments are complete; their size is the file's.
-			for i := range s.segs[:n-1] {
-				fi, err := s.root.Lstat(segmentPath(s.segs[i].first))
-				if err != nil {
-					return err
-				}
-				s.segs[i].size = fi.Size()
-			}
+		if err := s.checkContinuity(); err != nil {
+			return err
 		}
 	}
 	if err := s.rewriteSegments(s.truncated, nil); err != nil {
@@ -651,9 +672,105 @@ func (s *Store) loadJournal() error {
 	return s.loadHeads()
 }
 
+// checkContinuity sizes the segments before the last one (complete when
+// the next one started) and checks that each starts with its first seq and
+// ends right before the next one starts. The one overlap allowed is what an
+// interrupted compaction leaves: a segment straddling the truncation seq
+// beside its rewrite, which starts at truncation seq + 1 (rewriteSegments
+// then removes it). Anything else is ErrCorrupt.
+func (s *Store) checkContinuity() error {
+	for i := range s.segs[:len(s.segs)-1] {
+		seg := &s.segs[i]
+		fi, err := s.root.Lstat(segmentPath(seg.first))
+		if err != nil {
+			return err
+		}
+		seg.size = fi.Size()
+		lo, hi, err := s.segmentBounds(seg)
+		if err != nil {
+			return err
+		}
+		next := s.segs[i+1].first
+		leftover := next == s.truncated+1 && seg.first <= s.truncated && hi >= next
+		if lo != seg.first || (hi+1 != next && !leftover) {
+			return fmt.Errorf("%w: journal segments are not contiguous", ErrCorrupt)
+		}
+	}
+	return nil
+}
+
+// segmentBounds reads the seqs of seg's first and last records from the
+// ends of the file, without scanning it (seg.first, seg.first-1 for an
+// empty segment).
+func (s *Store) segmentBounds(seg *segment) (lo, hi uint64, err error) {
+	if seg.size == 0 {
+		return seg.first, seg.first - 1, nil
+	}
+	f, err := s.root.Open(segmentPath(seg.first))
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	head := make([]byte, 64)
+	n, err := f.ReadAt(head, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return 0, 0, err
+	}
+	lo, ok := lineSeq(head[:n])
+	if !ok {
+		return 0, 0, fmt.Errorf("%w: journal record", ErrCorrupt)
+	}
+	// The file ends with a newline; the last line starts after the one
+	// before it.
+	buf := make([]byte, 64<<10)
+	if _, err := f.ReadAt(buf[:1], seg.size-1); err != nil {
+		return 0, 0, err
+	}
+	if buf[0] != '\n' {
+		return 0, 0, fmt.Errorf("%w: journal segment cut short", ErrCorrupt)
+	}
+	start := int64(0)
+	for pos := seg.size - 1; pos > 0; {
+		k := min(int64(len(buf)), pos)
+		if _, err := f.ReadAt(buf[:k], pos-k); err != nil {
+			return 0, 0, err
+		}
+		if j := bytes.LastIndexByte(buf[:k], '\n'); j >= 0 {
+			start = pos - k + int64(j) + 1
+			break
+		}
+		pos -= k
+	}
+	n, err = f.ReadAt(head, start)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return 0, 0, err
+	}
+	hi, ok = lineSeq(head[:n])
+	if !ok {
+		return 0, 0, fmt.Errorf("%w: journal record", ErrCorrupt)
+	}
+	return lo, hi, nil
+}
+
+// lineSeq parses the seq a record line starts with: json.Marshal writes
+// Record's fields in order, so every line starts with {"seq":N,.
+func lineSeq(b []byte) (uint64, bool) {
+	rest, ok := bytes.CutPrefix(b, []byte(`{"seq":`))
+	if !ok {
+		return 0, false
+	}
+	digits, _, ok := bytes.Cut(rest, []byte(","))
+	if !ok {
+		return 0, false
+	}
+	seq, err := strconv.ParseUint(string(digits), 10, 64)
+	return seq, err == nil && seq > 0
+}
+
 // recoverTail scans the last segment and truncates whatever follows its
 // last good record: a torn final line (what a crash during an append
-// leaves). A bad line before another line is ErrCorrupt. It returns the
+// leaves), that is an unterminated or an unparseable one. A bad line before
+// another line, and a complete record out of sequence, are ErrCorrupt. It returns the
 // last good seq (seg.first-1 for an empty segment).
 func (s *Store) recoverTail(seg *segment) (uint64, error) {
 	name := segmentPath(seg.first)
@@ -674,7 +791,8 @@ func (s *Store) recoverTail(seg *segment) (uint64, error) {
 			return 0, rerr
 		}
 		var rec Record
-		if rerr == nil && json.Unmarshal(line, &rec) == nil && rec.Seq == seq {
+		parsed := json.Unmarshal(line, &rec) == nil
+		if rerr == nil && parsed && rec.Seq == seq {
 			if last := seg.marks[len(seg.marks)-1]; seq == last.seq+markEvery {
 				seg.marks = append(seg.marks, mark{seq: seq, off: off})
 			}
@@ -682,7 +800,12 @@ func (s *Store) recoverTail(seg *segment) (uint64, error) {
 			seq++
 			continue
 		}
-		// A bad line: torn only when it is the final one.
+		// A complete record with the wrong seq is no torn append.
+		if rerr == nil && parsed {
+			return 0, fmt.Errorf("%w: journal record out of sequence", ErrCorrupt)
+		}
+		// An unterminated or unparseable line: torn only when it is the
+		// final one.
 		if rerr == nil {
 			if _, perr := rd.Peek(1); !errors.Is(perr, io.EOF) {
 				return 0, fmt.Errorf("%w: journal record", ErrCorrupt)

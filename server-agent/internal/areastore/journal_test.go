@@ -81,6 +81,11 @@ func del(file, base, version string) Entry {
 	return Entry{FileID: fid(file), NewVersionID: vid(version), BaseVersionID: vid(base), Kind: KindDelete}
 }
 
+// ref names the entry of file at seq with new version version.
+func ref(seq uint64, file, version string) EntryRef {
+	return EntryRef{Seq: seq, FileID: fid(file), VersionID: vid(version)}
+}
+
 func mustAppend(t *testing.T, s *Store, entries ...Entry) Record {
 	t.Helper()
 	rec, conflicts, err := s.Append(entries)
@@ -375,18 +380,18 @@ func TestCompactDropsEntriesKeepsSeqs(t *testing.T) {
 		t.Fatalf("Compact without checkpoint: %v, want ErrNoCheckpoint", err)
 	}
 	// The current head cannot be dropped.
-	if err := s.Compact(0, []EntryRef{{Seq: 3, Index: 0}}); !errors.Is(err, ErrDropHead) {
+	if err := s.Compact(0, []EntryRef{ref(3, "a", "a3")}); !errors.Is(err, ErrDropHead) {
 		t.Fatalf("drop head: %v, want ErrDropHead", err)
 	}
-	if err := s.Compact(0, []EntryRef{{Seq: 1, Index: 1}}); !errors.Is(err, ErrDropHead) {
+	if err := s.Compact(0, []EntryRef{ref(1, "b", "b1")}); !errors.Is(err, ErrDropHead) {
 		t.Fatalf("drop b's head: %v, want ErrDropHead", err)
 	}
-	if err := s.Compact(0, []EntryRef{{Seq: 9, Index: 0}}); !errors.Is(err, ErrInvalid) {
+	if err := s.Compact(0, []EntryRef{ref(9, "a", "a1")}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("drop past head: %v, want ErrInvalid", err)
 	}
 
 	// Dropping superseded entries keeps their records, empty if need be.
-	if err := s.Compact(0, []EntryRef{{Seq: 2, Index: 0}, {Seq: 1, Index: 0}}); err != nil {
+	if err := s.Compact(0, []EntryRef{ref(2, "a", "a2"), ref(1, "a", "a1")}); err != nil {
 		t.Fatalf("Compact drop: %v", err)
 	}
 	check := func(s *Store) {
@@ -436,7 +441,7 @@ func TestCompactTruncatesSegmentsAndCheckpoints(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.Compact(4, []EntryRef{{Seq: 5, Index: 0}}); err != nil {
+	if err := s.Compact(4, []EntryRef{ref(5, "a", "a5")}); err != nil {
 		t.Fatalf("Compact: %v", err)
 	}
 	segs, _ = filepath.Glob(filepath.Join(dir, testArea, "journal", "*.jsonl"))
@@ -665,4 +670,239 @@ func TestReadSeeksByMarksAcrossSegments(t *testing.T) {
 	s = openStore(t, dir, c) // marks of the earlier segments are rebuilt lazily
 	check(s)
 	check(s)
+}
+
+// segmentBytes returns the content of every journal segment, by name.
+func segmentBytes(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	segs, err := filepath.Glob(filepath.Join(dir, testArea, "journal", "*.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, p := range segs {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[filepath.Base(p)] = string(raw)
+	}
+	return out
+}
+
+func TestCompactTwiceIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	c := newClock()
+	s := openStore(t, dir, c)
+	mustAppend(t, s, put("a", "", "a1"), put("b", "", "b1"), put("c", "", "c1")) // seq 1
+	mustAppend(t, s, put("a", "a1", "a2"), put("b", "b1", "b2"))                 // seq 2
+	mustAppend(t, s, put("a", "a2", "a3"))                                       // seq 3
+
+	drop := []EntryRef{ref(1, "a", "a1"), ref(1, "b", "b1"), ref(2, "a", "a2")}
+	if err := s.Compact(0, drop); err != nil {
+		t.Fatalf("first Compact: %v", err)
+	}
+	after := segmentBytes(t, dir)
+	// A retry of the same call (say after a timed-out but completed
+	// request) changes nothing.
+	if err := s.Compact(0, drop); err != nil {
+		t.Fatalf("second Compact: %v", err)
+	}
+	if got := segmentBytes(t, dir); fmt.Sprint(got) != fmt.Sprint(after) {
+		t.Fatalf("second Compact changed the journal:\n%v\n->\n%v", after, got)
+	}
+	recs, _ := readAll(t, s, 0)
+	wantSeqs(t, recs, 1, 2, 3)
+	if len(recs[0].Entries) != 1 || recs[0].Entries[0].FileID != fid("c") {
+		t.Fatalf("record 1 = %+v, want only c1", recs[0])
+	}
+	if len(recs[1].Entries) != 1 || recs[1].Entries[0].NewVersionID != vid("b2") {
+		t.Fatalf("record 2 = %+v, want only b2", recs[1])
+	}
+}
+
+func TestCompactStaleRefDropsNothingElse(t *testing.T) {
+	dir := t.TempDir()
+	c := newClock()
+	s := openStore(t, dir, c)
+	mustAppend(t, s, put("a", "", "a1"), put("b", "", "b1"), put("c", "", "c1")) // seq 1
+	mustAppend(t, s, put("a", "a1", "a2"), put("b", "b1", "b2"))                 // seq 2
+
+	// An earlier compaction dropped a1, so b1 and c1 moved up in record 1.
+	if err := s.Compact(0, []EntryRef{ref(1, "a", "a1")}); err != nil {
+		t.Fatal(err)
+	}
+	// A drop list computed before it still names a1, and a ref to the
+	// wrong seq names nothing either: both are no-ops.
+	before := segmentBytes(t, dir)
+	if err := s.Compact(0, []EntryRef{ref(1, "a", "a1"), ref(2, "b", "b1")}); err != nil {
+		t.Fatalf("stale Compact: %v", err)
+	}
+	if got := segmentBytes(t, dir); fmt.Sprint(got) != fmt.Sprint(before) {
+		t.Fatalf("stale refs changed the journal")
+	}
+	recs, _ := readAll(t, s, 0)
+	if len(recs[0].Entries) != 2 || recs[0].Entries[0].FileID != fid("b") || recs[0].Entries[1].FileID != fid("c") {
+		t.Fatalf("record 1 = %+v, want b1 and c1", recs[0])
+	}
+	// A malformed ref is still refused.
+	if err := s.Compact(0, []EntryRef{{Seq: 1, FileID: "x", VersionID: vid("a1")}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("malformed ref: %v, want ErrInvalid", err)
+	}
+}
+
+func TestTornTailWithWrongSeqIsCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	c := newClock()
+	s, err := Open(dir, testArea, c.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustAppend(t, s, put("a", "", "a1"))
+	mustAppend(t, s, put("b", "", "b1"))
+	_ = s.Close()
+
+	seg := filepath.Join(dir, testArea, "journal", fmt.Sprintf("%020d.jsonl", 1))
+	raw, err := os.ReadFile(seg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(raw), "\n")
+	// A complete, terminated final record that repeats seq 2 is no torn
+	// append.
+	if err := os.WriteFile(seg, []byte(lines[0]+lines[1]+lines[1]), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, testArea, c.now); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Open with an out-of-sequence final record: %v, want ErrCorrupt", err)
+	}
+	// An unparseable but terminated final line is torn and truncated.
+	if err := os.WriteFile(seg, []byte(lines[0]+lines[1]+"{\"seq\":3,garbage\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir, c)
+	if u := s.Usage(); u.HeadSeq != 2 {
+		t.Fatalf("head = %d, want 2", u.HeadSeq)
+	}
+}
+
+func TestOpenRefusesSegmentGapOrOverlap(t *testing.T) {
+	old := segmentRotateBytes
+	segmentRotateBytes = 1 // one record per segment
+	t.Cleanup(func() { segmentRotateBytes = old })
+
+	build := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		s, err := Open(dir, testArea, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev := ""
+		for i := 1; i <= 4; i++ {
+			v := fmt.Sprintf("a%d", i)
+			mustAppend(t, s, put("a", prev, v))
+			prev = v
+		}
+		_ = s.Close()
+		return filepath.Join(dir, testArea, "journal")
+	}
+	segPath := func(journal string, first uint64) string {
+		return filepath.Join(journal, fmt.Sprintf("%020d.jsonl", first))
+	}
+
+	t.Run("gap", func(t *testing.T) {
+		journal := build(t)
+		if err := os.Remove(segPath(journal, 2)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(filepath.Dir(filepath.Dir(journal)), testArea, nil); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("Open with a missing middle segment: %v, want ErrCorrupt", err)
+		}
+	})
+	t.Run("overlap", func(t *testing.T) {
+		journal := build(t)
+		// Segment 2 also carries record 3, which segment 3 holds.
+		two, _ := os.ReadFile(segPath(journal, 2))
+		three, _ := os.ReadFile(segPath(journal, 3))
+		if err := os.WriteFile(segPath(journal, 2), append(two, three...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(filepath.Dir(filepath.Dir(journal)), testArea, nil); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("Open with overlapping segments: %v, want ErrCorrupt", err)
+		}
+	})
+	t.Run("wrong first seq", func(t *testing.T) {
+		journal := build(t)
+		// Segment 2's file holds record 3 instead of record 2.
+		three, _ := os.ReadFile(segPath(journal, 3))
+		if err := os.WriteFile(segPath(journal, 2), three, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(filepath.Dir(filepath.Dir(journal)), testArea, nil); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("Open with a misnamed segment: %v, want ErrCorrupt", err)
+		}
+	})
+}
+
+func TestFailedAppendIsUndone(t *testing.T) {
+	oldSync, oldTrunc := syncFile, truncateFile
+	t.Cleanup(func() { syncFile, truncateFile = oldSync, oldTrunc })
+	errSync := errors.New("injected fsync failure")
+
+	dir := t.TempDir()
+	c := newClock()
+	s, err := Open(dir, testArea, c.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustAppend(t, s, put("a", "", "a1"))
+
+	// One failed fsync: the record is truncated off again, the next append
+	// takes its seq and the heads are unchanged.
+	fail := 1
+	syncFile = func(f *os.File) error {
+		if fail > 0 {
+			fail--
+			return errSync
+		}
+		return oldSync(f)
+	}
+	if _, _, err := s.Append([]Entry{put("a", "a1", "lost")}); !errors.Is(err, errSync) {
+		t.Fatalf("Append with a failing fsync: %v", err)
+	}
+	if rec := mustAppend(t, s, put("a", "a1", "a2")); rec.Seq != 2 {
+		t.Fatalf("next seq = %d, want 2", rec.Seq)
+	}
+	recs, _ := readAll(t, s, 0)
+	wantSeqs(t, recs, 1, 2)
+
+	// fsync and the undo both fail: the store refuses appends until it is
+	// reopened.
+	syncFile = func(*os.File) error { return errSync }
+	truncateFile = func(*os.File, int64) error { return errSync }
+	if _, _, err := s.Append([]Entry{put("a", "a2", "a3")}); !errors.Is(err, errSync) {
+		t.Fatalf("Append: %v", err)
+	}
+	syncFile, truncateFile = oldSync, oldTrunc
+	if _, _, err := s.Append([]Entry{put("a", "a2", "a4")}); !errors.Is(err, ErrJournalFailed) {
+		t.Fatalf("Append after a failed undo: %v, want ErrJournalFailed", err)
+	}
+	if err := s.Compact(0, nil); !errors.Is(err, ErrJournalFailed) {
+		t.Fatalf("Compact after a failed undo: %v, want ErrJournalFailed", err)
+	}
+	_ = s.Close()
+
+	// The write itself went through, so after the reopen the record is
+	// there: an unacknowledged append may survive a failed fsync, and its
+	// writer learns the outcome by reading (its retry sees a conflict).
+	s = openStore(t, dir, c)
+	recs, head := readAll(t, s, 0)
+	if head != 3 {
+		t.Fatalf("head after reopen = %d, want 3", head)
+	}
+	wantSeqs(t, recs, 1, 2, 3)
+	if rec := mustAppend(t, s, put("a", "a3", "a5")); rec.Seq != 4 {
+		t.Fatalf("next seq = %d, want 4", rec.Seq)
+	}
 }

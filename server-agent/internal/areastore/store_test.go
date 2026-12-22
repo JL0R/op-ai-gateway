@@ -8,10 +8,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -307,5 +309,38 @@ func TestOpenRefusesForeignArea(t *testing.T) {
 	}
 	if _, err := Open(dir, other, nil); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("Open with a foreign meta.json: %v, want ErrCorrupt", err)
+	}
+}
+
+func TestConcurrentPutChunkNeverExceedsQuota(t *testing.T) {
+	s, _, _ := newStore(t)
+	const size, fits, workers = 100, 10, 50
+	const quota = size * fits
+	body := bytes.Repeat([]byte{'x'}, size)
+	var mu sync.Mutex
+	stored, refused := 0, 0
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			err := s.PutChunk(cid(fmt.Sprint(i)), bytes.NewReader(body), size, quota)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				stored++
+			case errors.Is(err, ErrQuota):
+				refused++
+			default:
+				t.Errorf("PutChunk: %v, want nil or ErrQuota", err)
+			}
+		})
+	}
+	wg.Wait()
+	u := s.Usage()
+	if u.StoredBytes > quota {
+		t.Fatalf("stored %d bytes past the quota of %d", u.StoredBytes, quota)
+	}
+	if stored != fits || refused != workers-fits || u.ChunkCount != fits {
+		t.Fatalf("stored=%d refused=%d chunks=%d, want %d, %d, %d", stored, refused, u.ChunkCount, fits, workers-fits, fits)
 	}
 }
