@@ -26,6 +26,8 @@ func TestStderrTailFiltersAndCaps(t *testing.T) {
 	for range 6 {
 		hub.write("a", streamStderr, []byte(strings.Repeat("é", 512)), sm) // 1 KiB each
 	}
+	// An odd last chunk shifts the 4 KiB cut into the middle of a rune.
+	hub.write("a", streamStderr, []byte("x"), sm)
 	hub.event("a", eventExited, nil)
 	text, truncated, ok, err := hub.lastStderr(context.Background(), "a")
 	if err != nil || !ok {
@@ -34,10 +36,12 @@ func TestStderrTailFiltersAndCaps(t *testing.T) {
 	if !truncated {
 		t.Fatal("more than 4 KiB of stderr must report truncated")
 	}
-	if len(text) > stderrTailBytes || len(text) < stderrTailBytes-3 {
-		t.Fatalf("tail is %d bytes, want about %d", len(text), stderrTailBytes)
+	// 6 KiB + 1 byte of stderr: the raw cut offset 2049 is the second byte of
+	// a rune, so the tail starts one byte later, at 4095 bytes.
+	if len(text) != stderrTailBytes-1 {
+		t.Fatalf("tail is %d bytes, want %d (cut moved to a rune start)", len(text), stderrTailBytes-1)
 	}
-	if !utf8.ValidString(text) || strings.ContainsAny(text, "o") || strings.Trim(text, "é") != "" {
+	if !utf8.ValidString(text) || !utf8.RuneStart(text[0]) || strings.ContainsAny(text, "o") || strings.Trim(text, "éx") != "" {
 		t.Fatalf("tail is not clean stderr on a rune boundary: %q...", text[:20])
 	}
 	// Short stderr: all of it, not truncated.
@@ -208,12 +212,12 @@ func TestRouterLastStderr(t *testing.T) {
 	}
 	check("after removal")
 	resp, body := get(http.MethodGet, "/c/ag/u/"+ikey(9)+"/last-stderr")
-	if resp.StatusCode != 404 || !strings.Contains(body, "instance_not_found") {
-		t.Fatalf("unknown key: %d %s", resp.StatusCode, body)
+	if resp.StatusCode != 404 || !strings.Contains(body, "instance_not_found") || resp.Header.Get(HeaderBootID) != BootID() {
+		t.Fatalf("unknown key: %d %s boot id %q", resp.StatusCode, body, resp.Header.Get(HeaderBootID))
 	}
 	resp, _ = get(http.MethodPost, "/c/ag/u/"+key+"/last-stderr")
-	if resp.StatusCode != 405 || resp.Header.Get("Allow") != http.MethodGet {
-		t.Fatalf("POST: %d Allow=%q", resp.StatusCode, resp.Header.Get("Allow"))
+	if resp.StatusCode != 405 || resp.Header.Get("Allow") != http.MethodGet || resp.Header.Get(HeaderBootID) != BootID() {
+		t.Fatalf("POST: %d Allow=%q boot id %q", resp.StatusCode, resp.Header.Get("Allow"), resp.Header.Get(HeaderBootID))
 	}
 }
 
@@ -238,5 +242,134 @@ func TestRouterLastStderrIsAgentOnly(t *testing.T) {
 	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 || string(b) != "from upstream" || gotPath != "/last-stderr" {
 		t.Fatalf("%d %q path %q", resp.StatusCode, b, gotPath)
+	}
+}
+
+// A session redials the same instance key, so an instance can be re-created
+// while its predecessor's drain is pending. The new one starts on a log of its
+// own, the old one's tail is retained as it was, and a reader that waits on
+// the old drain is released at once.
+func TestRecreatedKeyDuringDrainStartsFresh(t *testing.T) {
+	oldGrace, oldWait := logTailGrace, lastDrainWait
+	logTailGrace, lastDrainWait = 400*time.Millisecond, 3*time.Second
+	t.Cleanup(func() { logTailGrace, lastDrainWait = oldGrace, oldWait })
+
+	key := ikey(1)
+	id := InstanceID("ag", key)
+	fd := newFakeDocker()
+	streams := fd.queueStderr(2)
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(agentSpec("ag", 0)))
+	env := map[string]string{"OP_SESSION_ID": "s1"}
+	h.mustInstance("ag", key, env).release()
+	streams[0].write(t, muxFrame(2, "old: crashed\n"))
+	if err := h.r.StopInstance(context.Background(), "ag", key); err != nil {
+		t.Fatal(err)
+	}
+	// The old follower is still draining (its stream is open). A reader waits.
+	type res struct {
+		text string
+		err  error
+	}
+	got := make(chan res, 1)
+	go func() {
+		text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key)
+		got <- res{text, err}
+	}()
+	h.mustInstance("ag", key, env).release()
+	select {
+	case r := <-got:
+		if r.err != nil {
+			t.Fatalf("reader: %v", r.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the reader of the superseded drain was not released")
+	}
+	// Late output of the old process goes nowhere near the new instance.
+	streams[0].write(t, muxFrame(2, "old: late\n"))
+	streams[1].write(t, muxFrame(2, "new: hello\n"))
+	h.waitFor("new line", func() bool { return h.retained(id, "new: hello") })
+	if text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key); err != nil || text != "new: hello\n" {
+		t.Fatalf("new instance tail = %q, %v", text, err)
+	}
+	h.r.logs.mu.Lock()
+	for _, e := range h.r.logs.logs[id].ring.items() {
+		if e.Event == eventExited || e.Event == eventStopped || strings.Contains(e.Text, "old:") {
+			t.Errorf("new instance's ring holds the old one's entry %+v", e)
+		}
+	}
+	old := h.r.logs.tails[id]
+	pending := h.r.logs.draining[id]
+	h.r.logs.mu.Unlock()
+	if pending != nil {
+		t.Fatal("superseded drain still registered")
+	}
+	if !strings.Contains(old.text, "old: crashed") || strings.Contains(old.text, "new:") {
+		t.Fatalf("old generation's retained tail = %q", old.text)
+	}
+	// The superseded drain's closure runs once the old follower is done; it
+	// must not retain or delete what now belongs to the new instance.
+	time.Sleep(logTailGrace + 100*time.Millisecond)
+	if text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key); err != nil || text != "new: hello\n" {
+		t.Fatalf("after the old drain ended: tail = %q, %v", text, err)
+	}
+	h.r.logs.mu.Lock()
+	live := h.r.logs.logs[id] != nil
+	h.r.logs.mu.Unlock()
+	if !live {
+		t.Fatal("the old drain's closure retired the new instance's live log")
+	}
+	// Once the new one is removed, its own tail replaces the old one.
+	_ = streams[1].pw.Close()
+	if err := h.r.StopInstance(context.Background(), "ag", key); err != nil {
+		t.Fatal(err)
+	}
+	text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key)
+	if err != nil || text != "new: hello\n" {
+		t.Fatalf("tail after the second removal = %q, %v", text, err)
+	}
+}
+
+// Two removals of one id in a row: only the newest drain retains anything.
+func TestSupersededDrainClosureDoesNothing(t *testing.T) {
+	hub := newLogHub(time.Now)
+	hub.configure("a", nil, "")
+	hub.write("a", streamStderr, []byte("first\n"), hub.newStreamMask("a"))
+	hub.mu.Lock()
+	d1 := &drain{done: make(chan struct{}), removedAt: time.Now()}
+	hub.draining["a"] = d1
+	hub.mu.Unlock()
+	hub.configure("a", nil, "") // re-created: supersedes d1
+	select {
+	case <-d1.done:
+	default:
+		t.Fatal("superseded drain not finished")
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.draining["a"] != nil || !strings.Contains(hub.tails["a"].text, "first") || hub.logs["a"] == nil || hub.logs["a"].ring.len() != 0 {
+		t.Fatalf("draining=%v tails=%v log=%v", hub.draining["a"], hub.tails["a"], hub.logs["a"])
+	}
+}
+
+// A read does not wait for a drain longer than lastDrainWait: the gateway's
+// probe would time out and a crash would read as no answer.
+func TestLastStderrWaitIsCapped(t *testing.T) {
+	old := lastDrainWait
+	lastDrainWait = 20 * time.Millisecond
+	t.Cleanup(func() { lastDrainWait = old })
+	hub := newLogHub(time.Now)
+	hub.configure("a", nil, "")
+	hub.write("a", streamStderr, []byte("so far\n"), hub.newStreamMask("a"))
+	hub.mu.Lock()
+	hub.draining["a"] = &drain{done: make(chan struct{})} // a drain that never ends
+	hub.mu.Unlock()
+	start := time.Now()
+	text, _, ok, err := hub.lastStderr(context.Background(), "a")
+	if err != nil || !ok || text != "so far\n" {
+		t.Fatalf("text=%q ok=%v err=%v", text, ok, err)
+	}
+	if d := time.Since(start); d < 15*time.Millisecond || d > time.Second {
+		t.Fatalf("waited %v, want about the cap", d)
 	}
 }

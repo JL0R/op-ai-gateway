@@ -97,16 +97,47 @@ func (h *logHub) dropTailOrderLocked(id string) {
 	}
 }
 
+// drain is one removed instance's pending log drain: its tail is taken when
+// the follower is done, unless a newer instance of the same id supersedes it.
+type drain struct {
+	done      chan struct{}
+	removedAt time.Time
+	once      sync.Once
+}
+
+func (d *drain) finish() { d.once.Do(func() { close(d.done) }) }
+
+// supersedeDrainLocked ends id's pending drain early, because an instance is
+// being created under the same id: the old one's ring is retained as it is
+// (its late output is lost), so the new instance starts on a log of its own,
+// and readers waiting on the drain are released.
+func (h *logHub) supersedeDrainLocked(id string) {
+	d := h.draining[id]
+	if d == nil {
+		return
+	}
+	h.retainLocked(id, d.removedAt)
+	delete(h.draining, id)
+	d.finish()
+}
+
+// lastDrainWait caps how long a read waits for a pending drain: the gateway
+// gives its probe 2 s, and a read that outlasts it counts as no answer.
+var lastDrainWait = time.Second
+
 // lastStderr answers from the live ring when the instance still has one, else
 // from a retained tail that has not expired. While the follower of a removed
 // instance still drains, it waits for the drain, so the last output is in.
 func (h *logHub) lastStderr(ctx context.Context, id string) (text string, truncated, ok bool, err error) {
 	h.mu.Lock()
-	done := h.draining[id]
+	d := h.draining[id]
 	h.mu.Unlock()
-	if done != nil {
+	if d != nil {
+		t := time.NewTimer(lastDrainWait)
+		defer t.Stop()
 		select {
-		case <-done:
+		case <-d.done:
+		case <-t.C: // answer from the ring as it is
 		case <-ctx.Done():
 			return "", false, false, ctx.Err()
 		}
@@ -132,8 +163,8 @@ func (h *logHub) lastStderr(ctx context.Context, id string) (text string, trunca
 // retainInstanceLog ends the log of a removed instance (owner only). The
 // instance's follower may still be draining what the daemon had queued, and
 // the exit event follows it, so the tail is taken once that is done; until
-// then the ring stays and lastStderr waits for it. A key reused meanwhile
-// keeps the ring for its own use.
+// then the ring stays and lastStderr waits for it. An instance created
+// under the same id meanwhile supersedes the drain (supersedeDrainLocked).
 func (r *Runtime) retainInstanceLog(c *ctr) {
 	id, prev, removedAt := c.id, c.prevTail, r.clk.Now()
 	c.prevTail = nil
@@ -143,11 +174,10 @@ func (r *Runtime) retainInstanceLog(c *ctr) {
 		r.logs.mu.Unlock()
 		return
 	}
-	done := make(chan struct{})
-	var once sync.Once
-	finish := func() { once.Do(func() { close(done) }) }
+	d := &drain{done: make(chan struct{}), removedAt: removedAt}
 	r.logs.mu.Lock()
-	r.logs.draining[id] = done
+	r.logs.supersedeDrainLocked(id)
+	r.logs.draining[id] = d
 	r.logs.mu.Unlock()
 	r.wg.Add(1)
 	go func() {
@@ -159,17 +189,19 @@ func (r *Runtime) retainInstanceLog(c *ctr) {
 		r.post(func() {
 			r.logs.mu.Lock()
 			defer r.logs.mu.Unlock()
-			if r.ctrs[id] == nil {
-				r.logs.retainLocked(id, removedAt)
+			if r.logs.draining[id] != d {
+				d.finish() // superseded: a newer instance owns the id
+				return
 			}
+			r.logs.retainLocked(id, removedAt)
 			delete(r.logs.draining, id)
-			finish()
+			d.finish()
 		})
 		// The owner may have stopped without running the closure.
 		select {
-		case <-done:
+		case <-d.done:
 		case <-r.done:
-			finish()
+			d.finish()
 		}
 	}()
 }
