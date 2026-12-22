@@ -93,9 +93,10 @@ var allowedDeps = map[string][]string{
 		"internal/routing",
 		"internal/storeerr",
 	},
-	"internal/apierror": {},
-	"internal/archtest": {},
-	"internal/auth":     {},
+	"internal/apierror":  {},
+	"internal/archtest":  {},
+	"internal/areacrypt": {},
+	"internal/auth":      {},
 	// benchaudio is the audio benchmark's bundled speech clip, embedded with go:embed.
 	// A leaf of the standard library alone (TestForbiddenEdges holds it to that), so the
 	// gateway's benchmark can import it without a cycle.
