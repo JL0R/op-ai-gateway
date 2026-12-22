@@ -19,10 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"op-ai-gateway/internal/acp"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/coder/websocket"
@@ -36,7 +38,9 @@ func main() {
 }
 
 // dialURL maps the accepted schemes to the ones the WebSocket client dials: https becomes
-// wss, http becomes ws (loopback and test setups), wss and ws pass through.
+// wss, http becomes ws, wss and ws pass through. The cleartext schemes (http, ws) would send
+// OP_ACP_TOKEN unencrypted, so they are accepted only for a loopback host (localhost,
+// 127.0.0.0/8, ::1): a local gateway or a test setup.
 func dialURL(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
@@ -45,13 +49,26 @@ func dialURL(raw string) (string, error) {
 	switch u.Scheme {
 	case "https":
 		u.Scheme = "wss"
-	case "http":
+	case "wss":
+	case "http", "ws":
+		if !loopbackHost(u.Hostname()) {
+			return "", errors.New("http:// and ws:// are allowed only for a loopback host; use https:// or wss://")
+		}
 		u.Scheme = "ws"
-	case "wss", "ws":
 	default:
 		return "", errors.New("the endpoint must be a wss:// or https:// URL")
 	}
 	return u.String(), nil
+}
+
+// loopbackHost reports whether host is "localhost" or a loopback IP literal. No name is
+// resolved: a DNS answer could point anywhere.
+func loopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func run(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {

@@ -142,7 +142,6 @@ func TestBridgeUsageAndSchemes(t *testing.T) {
 	}
 	for in, want := range map[string]string{
 		"https://h/acp/x": "wss://h/acp/x",
-		"http://h/acp/x":  "ws://h/acp/x",
 		"wss://h/acp/x":   "wss://h/acp/x",
 	} {
 		got, err := dialURL(in)
@@ -152,5 +151,34 @@ func TestBridgeUsageAndSchemes(t *testing.T) {
 	}
 	if _, err := dialURL("ftp://h/x"); err == nil {
 		t.Fatal("ftp accepted")
+	}
+}
+
+// TestBridgeCleartextOnlyToLoopback pins M4: http:// and ws:// would send OP_ACP_TOKEN in
+// clear, so they are accepted only for a loopback host; https and wss go anywhere.
+func TestBridgeCleartextOnlyToLoopback(t *testing.T) {
+	for in, want := range map[string]string{
+		"http://127.0.0.1:8080/acp/x": "ws://127.0.0.1:8080/acp/x",
+		"ws://localhost/acp/x":        "ws://localhost/acp/x",
+		"http://[::1]:9/acp/x":        "ws://[::1]:9/acp/x",
+		"http://127.1.2.3/acp/x":      "ws://127.1.2.3/acp/x",
+		"https://gw.example/acp/x":    "wss://gw.example/acp/x",
+	} {
+		if got, err := dialURL(in); err != nil || got != want {
+			t.Errorf("dialURL(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{
+		"http://gw.example/acp/x", "ws://gw.example/acp/x", "http://10.0.0.5/acp/x",
+		"ws://localhost.evil.example/acp/x", "http://0.0.0.0/acp/x",
+	} {
+		if got, err := dialURL(in); err == nil {
+			t.Errorf("dialURL(%q) = %q, want a refusal", in, got)
+		}
+	}
+	var out, errb syncBuf
+	code := run([]string{"http://gw.example/acp/x"}, envFn(map[string]string{"OP_ACP_TOKEN": "t"}), strings.NewReader(""), &out, &errb)
+	if code != 2 || !strings.Contains(errb.String(), "loopback") || out.String() != "" {
+		t.Fatalf("cleartext to a remote host: code %d stderr %q", code, errb.String())
 	}
 }
