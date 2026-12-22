@@ -10,5 +10,20 @@
     4186642845587924410,
     4193240819150601557,
     7758148522396495973
-  ]
+  ],
+  "sealed": {
+    "chunk_id": "9f30748b634e15a3261ee29ecabf913ea8dfc9a6bf75d0bc85b72b677cce2264",
+    "chunk_hex": "c3cc45e7a2c931dc9f8982e3056fb0051d7dc33cb755412e5e0978138d03908c0f8cce177d61",
+    "chunk_plain": "chunk body",
+    "entry_file_id": "d559e076644d30a5ecda959e59f09f52edd56220e6bcfe3da2cce7b638c30744",
+    "entry_version_id": "00112233445566778899aabbccddeeff",
+    "entry_hex": "80142dedc0e7828e305d5918af2854b4408b03b4fa34b11020f675405cf2bf5c6925529ac44c1c0aed",
+    "entry_plain": "entry payload",
+    "path_file_id": "d559e076644d30a5ecda959e59f09f52edd56220e6bcfe3da2cce7b638c30744",
+    "path_hex": "5705225c461c3de6e9c9a2b834417d33c8bfd1adaab1db13631623679460f665a99c04df7ce4967ccce86ac0",
+    "path_plain": "docs/notes/a.txt",
+    "checkpoint_seq": 42,
+    "checkpoint_hex": "59abfbd34c4284f8db86dc2d885d414ca69a68246848b97663fc3ba2a3648d83a62efb6a71b92163900d",
+    "checkpoint_plain": "checkpoint doc"
+  }
 }

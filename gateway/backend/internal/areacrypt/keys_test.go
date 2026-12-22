@@ -141,6 +141,26 @@ type vectors struct {
 	ChunkID    string    `json:"chunk_id"`
 	FileID     string    `json:"file_id"`
 	Gear       [4]uint64 `json:"gear_0_3"`
+
+	Sealed sealedVectors `json:"sealed"`
+}
+
+// sealedVectors holds one sealed blob per seal kind (hex) with the inputs
+// that bind it and the plaintext it must open to.
+type sealedVectors struct {
+	ChunkID         string `json:"chunk_id"`
+	Chunk           string `json:"chunk_hex"`
+	ChunkPlain      string `json:"chunk_plain"`
+	EntryFileID     string `json:"entry_file_id"`
+	EntryVersionID  string `json:"entry_version_id"`
+	Entry           string `json:"entry_hex"`
+	EntryPlain      string `json:"entry_plain"`
+	PathFileID      string `json:"path_file_id"`
+	Path            string `json:"path_hex"`
+	PathPlain       string `json:"path_plain"`
+	CheckpointSeq   uint64 `json:"checkpoint_seq"`
+	Checkpoint      string `json:"checkpoint_hex"`
+	CheckpointPlain string `json:"checkpoint_plain"`
 }
 
 // TestVectors pins the derivation so the ServerAgent copy of this package
@@ -158,7 +178,21 @@ func TestVectors(t *testing.T) {
 			ChunkID: k.ChunkID(plain), FileID: k.FileID("docs/notes/a.txt"),
 			Gear: [4]uint64{g[0], g[1], g[2], g[3]},
 		}
-		b, _ := json.MarshalIndent(v, "", "  ")
+		v.Sealed = sealedVectors{
+			ChunkID: v.ChunkID, ChunkPlain: "chunk body",
+			EntryFileID: v.FileID, EntryVersionID: "00112233445566778899aabbccddeeff", EntryPlain: "entry payload",
+			PathFileID: v.FileID, PathPlain: v.Path,
+			CheckpointSeq: 42, CheckpointPlain: "checkpoint doc",
+		}
+		s := &v.Sealed
+		s.Chunk = hex.EncodeToString(k.SealChunk(s.ChunkID, []byte(s.ChunkPlain)))
+		s.Entry = hex.EncodeToString(k.SealEntry(s.EntryFileID, s.EntryVersionID, []byte(s.EntryPlain)))
+		s.Path = hex.EncodeToString(k.SealPath(s.PathFileID, s.PathPlain))
+		s.Checkpoint = hex.EncodeToString(k.SealCheckpoint(s.CheckpointSeq, []byte(s.CheckpointPlain)))
+		b, err := json.MarshalIndent(v, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(path, append(b, '\n'), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -188,5 +222,26 @@ func TestVectors(t *testing.T) {
 		if g[i] != v.Gear[i] {
 			t.Errorf("Gear[%d] = %d, want %d", i, g[i], v.Gear[i])
 		}
+	}
+
+	s := v.Sealed
+	unhex := func(h string) []byte {
+		b, err := hex.DecodeString(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	if got, err := k.OpenChunk(s.ChunkID, unhex(s.Chunk)); err != nil || string(got) != s.ChunkPlain {
+		t.Errorf("OpenChunk = %q, %v", got, err)
+	}
+	if got, err := k.OpenEntry(s.EntryFileID, s.EntryVersionID, unhex(s.Entry)); err != nil || string(got) != s.EntryPlain {
+		t.Errorf("OpenEntry = %q, %v", got, err)
+	}
+	if got, err := k.OpenPath(s.PathFileID, unhex(s.Path)); err != nil || got != s.PathPlain {
+		t.Errorf("OpenPath = %q, %v", got, err)
+	}
+	if got, err := k.OpenCheckpoint(s.CheckpointSeq, unhex(s.Checkpoint)); err != nil || string(got) != s.CheckpointPlain {
+		t.Errorf("OpenCheckpoint = %q, %v", got, err)
 	}
 }
