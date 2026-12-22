@@ -191,8 +191,12 @@ func TestMaskPushIsPerLog(t *testing.T) {
 }
 
 // An instance that is removed but whose ring is kept for a pending drain is
-// not live: the push is ErrNotFound.
+// not live: the push is ErrNotFound. The state is reached by a real stop whose
+// stderr stream stays open, so the follower drains for logTailGrace.
 func TestMaskPushNotLiveWhileDraining(t *testing.T) {
+	oldGrace := logTailGrace
+	logTailGrace = 5 * time.Second
+	t.Cleanup(func() { logTailGrace = oldGrace })
 	key := ikey(1)
 	h, st := instanceWithStderr(t, key, nil)
 	id := InstanceID("ag", key)
@@ -204,11 +208,19 @@ func TestMaskPushNotLiveWhileDraining(t *testing.T) {
 	if h.retained(id, pushedSecret) {
 		t.Fatal("secret in ring")
 	}
-	h.r.logs.mu.Lock()
-	h.r.logs.draining[id] = &drain{done: make(chan struct{})}
-	h.r.logs.mu.Unlock()
+	stopped := make(chan error, 1)
+	go func() { stopped <- h.r.StopInstance(context.Background(), "ag", key) }()
+	h.waitFor("pending drain", func() bool {
+		h.r.logs.mu.Lock()
+		defer h.r.logs.mu.Unlock()
+		return h.r.logs.draining[id] != nil
+	})
 	if _, err := h.r.AddInstanceMask(context.Background(), "ag", key, []MaskValue{{Name: "api", Value: "another-secret-1"}}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("draining: %v, want ErrNotFound", err)
+	}
+	_ = st.pw.Close() // the follower ends, the drain completes
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
 	}
 	if _, err := h.r.AddInstanceMask(context.Background(), "ag", ikey(9), nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown key: %v", err)
@@ -232,6 +244,16 @@ func TestRouterMask(t *testing.T) {
 		return resp, string(b)
 	}
 	path := "/c/ag/u/" + key + "/mask"
+	// instanceWithStderr's definition has one start-time secret (TOKEN).
+	const startPairs = 1
+	pairCount := func() int {
+		h.r.logs.mu.Lock()
+		defer h.r.logs.mu.Unlock()
+		return len(h.r.logs.logs[InstanceID("ag", key)].masker.pairs)
+	}
+	if got := pairCount(); got != startPairs {
+		t.Fatalf("start pairs = %d, want %d", got, startPairs)
+	}
 	push := func(vals []MaskValue) []byte {
 		b, _ := json.Marshal(struct {
 			Values []MaskValue `json:"values"`
@@ -262,25 +284,33 @@ func TestRouterMask(t *testing.T) {
 		{"bad json", []byte(`{"values":`), "invalid_mask_request"},
 		{"33 values", push(many), "invalid_mask_request"},
 		{"over 64 KiB", big, "invalid_mask_request"},
+		{"empty name", push([]MaskValue{{Name: "", Value: pushedSecret}}), "invalid_mask_request"},
+		{"name with }", push([]MaskValue{{Name: "a}b", Value: pushedSecret}}), "invalid_mask_request"},
+		{"uppercase name", push([]MaskValue{{Name: "Api", Value: pushedSecret}}), "invalid_mask_request"},
 	} {
 		resp, body := do(http.MethodPost, path, c.body)
 		if resp.StatusCode != 400 || !strings.Contains(body, c.code) || resp.Header.Get(RouterErrorHeader) == "" {
 			t.Errorf("%s: %d %s", c.name, resp.StatusCode, body)
 		}
 	}
-	// 256 pairs: the start-time secrets plus pushes up to the cap, then one more.
-	for batch := 0; batch < 8; batch++ {
+	// Fill the masker to exactly maxMaskPairs (start secret + the push above
+	// + fillers), then one more distinct value is over the cap.
+	fill := maxMaskPairs - pairCount()
+	for i := 0; i < fill; {
 		var vs []MaskValue
-		for i := 0; i < 32; i++ {
-			vs = append(vs, MaskValue{Name: "n", Value: fmt.Sprintf("filler-value-%04d", batch*32+i)})
+		for ; len(vs) < 32 && i < fill; i++ {
+			vs = append(vs, MaskValue{Name: "n", Value: fmt.Sprintf("filler-value-%04d", i)})
 		}
-		resp, body := do(http.MethodPost, path, push(vs))
-		if batch < 7 && resp.StatusCode != 200 {
-			t.Fatalf("batch %d: %d %s", batch, resp.StatusCode, body)
+		if resp, body := do(http.MethodPost, path, push(vs)); resp.StatusCode != 200 {
+			t.Fatalf("filling: %d %s", resp.StatusCode, body)
 		}
-		if batch == 7 && (resp.StatusCode != 400 || !strings.Contains(body, "mask_limit")) {
-			t.Fatalf("over the cap: %d %s", resp.StatusCode, body)
-		}
+	}
+	if got := pairCount(); got != maxMaskPairs {
+		t.Fatalf("pairs = %d, want %d", got, maxMaskPairs)
+	}
+	resp, body = do(http.MethodPost, path, push([]MaskValue{{Name: "n", Value: "one-too-many-value"}}))
+	if resp.StatusCode != 400 || !strings.Contains(body, "mask_limit") {
+		t.Fatalf("over the cap: %d %s", resp.StatusCode, body)
 	}
 	resp, body = do(http.MethodPost, "/c/ag/u/"+ikey(9)+"/mask", push(many[:1]))
 	if resp.StatusCode != 404 || !strings.Contains(body, "instance_not_found") {
@@ -330,4 +360,50 @@ func TestMaskPushFollowerEndUnregisters(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("%d followers registered after the follower ended", n)
 	}
+}
+
+// M1: a push merges per follower. A follower that started before a rotation
+// still masks the value the log no longer holds.
+func TestMaskPushKeepsRotatedOutValueInOlderFollower(t *testing.T) {
+	const rotated = "rotated-out-secret"
+	hub := newLogHub(time.Now)
+	hub.configure("a", map[string]string{"OLD": rotated}, "")
+	older := hub.newStreamMask("a")
+	hub.configure("a", map[string]string{"NEW": "brand-new-secret"}, "") // rotation: the log drops OLD
+	if _, err := hub.addMask("a", []MaskValue{{Name: "api", Value: pushedSecret}}); err != nil {
+		t.Fatal(err)
+	}
+	hub.write("a", streamStderr, []byte(rotated+" "+pushedSecret+"\n"), older)
+	got := ringText(hub, "a")
+	if strings.Contains(got, rotated) || strings.Contains(got, pushedSecret) {
+		t.Fatalf("older follower leaks: %q", got)
+	}
+	if !strings.Contains(got, "${secret:OLD}") || !strings.Contains(got, "${secret:vault:api}") {
+		t.Fatalf("placeholders: %q", got)
+	}
+}
+
+// I1: a follower cancelled while it waits for the previous follower's tail
+// unregisters from its log.
+func TestMaskPushFollowerCancelledWhileWaitingUnregisters(t *testing.T) {
+	oldGrace := logTailGrace
+	logTailGrace = 50 * time.Millisecond
+	t.Cleanup(func() { logTailGrace = oldGrace })
+	h := newHarness(t, newFakeDocker(), nil)
+	h.r.logs.configure("x", nil, "")
+	c := &ctr{id: "x", dockerID: "d1", prevTail: make(chan struct{})} // never closes
+	h.r.followLogs(c, nil)
+	h.r.logs.mu.Lock()
+	l := h.r.logs.logs["x"]
+	n := len(l.followers)
+	h.r.logs.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("registered followers = %d, want 1", n)
+	}
+	h.r.stopFollow(c, nil)
+	h.waitFor("follower unregistered", func() bool {
+		h.r.logs.mu.Lock()
+		defer h.r.logs.mu.Unlock()
+		return len(l.followers) == 0
+	})
 }

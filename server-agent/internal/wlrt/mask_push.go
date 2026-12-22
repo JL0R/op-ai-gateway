@@ -56,12 +56,15 @@ func (h *logHub) addMask(id string, values []MaskValue) (int, error) {
 		return 0, ErrMaskLimit
 	}
 	masked := newSecretMasker(added).count()
-	if next.same(l.masker) {
-		return masked, nil
-	}
 	l.masker = next
+	// Each follower merges from its own pairs: one that started before a
+	// rotation still masks the value the log no longer holds.
 	for sm := range l.followers {
-		sm.m = next
+		var own []maskPair
+		if sm.m != nil {
+			own = append(own, sm.m.pairs...)
+		}
+		sm.m = newSecretMasker(append(own, added...))
 	}
 	return masked, nil
 }

@@ -811,6 +811,7 @@ func (r *Runtime) followLogs(c *ctr, first io.ReadCloser) {
 		defer r.wg.Done()
 		defer close(f.done)
 		defer cancel()
+		defer r.logs.endStreamMask(sm) // every exit path, the wait on prev included
 		if prev != nil {
 			// The previous container's stop events come first.
 			select {

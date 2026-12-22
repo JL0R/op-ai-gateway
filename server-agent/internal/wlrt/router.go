@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -502,6 +503,22 @@ const (
 	codeMaskLimit        = "mask_limit"
 )
 
+// maskNamePattern is the gateway's vault name pattern: the name ends up in the
+// placeholder ${secret:vault:<name>}, so it must not carry anything else.
+var maskNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
+func validMaskValues(vs []MaskValue) bool {
+	if len(vs) > maxMaskRequestValues {
+		return false
+	}
+	for _, v := range vs {
+		if !maskNamePattern.MatchString(v.Name) {
+			return false
+		}
+	}
+	return true
+}
+
 // serveMask answers POST /c/<id>/u/<key>/mask of an agent definition. It
 // never creates an instance.
 func (rt *router) serveMask(w http.ResponseWriter, req *http.Request, rq routed) {
@@ -514,7 +531,7 @@ func (rt *router) serveMask(w http.ResponseWriter, req *http.Request, rq routed)
 		Values []MaskValue `json:"values"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxMaskBodyBytes))
-	if err := dec.Decode(&body); err != nil || dec.More() || len(body.Values) > maxMaskRequestValues {
+	if err := dec.Decode(&body); err != nil || dec.More() || !validMaskValues(body.Values) {
 		writeCode(w, http.StatusBadRequest, codeInvalidMask, "")
 		return
 	}
