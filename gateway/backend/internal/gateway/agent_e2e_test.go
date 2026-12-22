@@ -88,11 +88,21 @@ type e2eInstance struct {
 // instance_env_required until it carries X-OP-Instance-Env, then starts the instance (the
 // stub binary, with that environment) and relays its stdin/stdout over the upgraded
 // connection; DELETE /c/<id>/u/<key> stops the instance and answers 204 (404 for an
-// instance it does not know). Every request needs the router token.
+// instance it does not know). Every request needs the router token and every response
+// carries X-OP-Agent-Boot-Id, the boot id of this one router process.
+//
+// GET /c/<id>/u/<key>/last-stderr answers the instance's stderr tail: live while its process
+// runs, retained (live false) after the process exited on its own, 404 for an unknown one.
+// POST /c/<id>/u/<key>/mask records the values it was sent, in the stub's log file (event
+// "router_mask") so the log's line order shows a mask before the stub's release answer.
 type e2eRouter struct {
 	t    *testing.T
 	srv  *httptest.Server
 	stub string
+	// boot is the router's boot id: 32 lowercase hex characters.
+	boot string
+	// logPath is the stub's log file, which the router also appends router_mask lines to.
+	logPath string
 	// base is the process environment of every instance before the instance env: what
 	// the container image would bring (PATH, HOME, git config isolation, the stub's log).
 	base []string
@@ -102,11 +112,26 @@ type e2eRouter struct {
 	envs      []map[string]string
 	relays    []string
 	instances map[string]*e2eInstance
+	// retained is the stderr tail of an instance whose process exited without a DELETE.
+	retained map[string]string
+	masks    []e2eMaskPost
 }
 
-func newE2ERouter(t *testing.T, stub string, base []string) *e2eRouter {
+// e2eMaskPost is one value a POST .../mask carried, with the instance it was for.
+type e2eMaskPost struct {
+	path, name, value string
+}
+
+func newE2ERouter(t *testing.T, stub, logPath string, base []string) *e2eRouter {
 	t.Helper()
-	r := &e2eRouter{t: t, stub: stub, base: base, instances: map[string]*e2eInstance{}}
+	var boot [16]byte
+	if _, err := rand.Read(boot[:]); err != nil {
+		t.Fatal(err)
+	}
+	r := &e2eRouter{
+		t: t, stub: stub, base: base, logPath: logPath, boot: hex.EncodeToString(boot[:]),
+		instances: map[string]*e2eInstance{}, retained: map[string]string{},
+	}
 	r.srv = httptest.NewServer(http.HandlerFunc(r.serve))
 	t.Cleanup(func() {
 		r.mu.Lock()
@@ -147,6 +172,7 @@ func (r *e2eRouter) kill(in *e2eInstance) {
 }
 
 func (r *e2eRouter) serve(w http.ResponseWriter, req *http.Request) {
+	w.Header().Set("X-OP-Agent-Boot-Id", r.boot)
 	if req.Header.Get("Authorization") != "Bearer "+e2eRouterToken {
 		stubRouterRefusal(w, http.StatusUnauthorized, "router.unauthorized", "")
 		return
@@ -166,6 +192,10 @@ func (r *e2eRouter) serve(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/stdio"):
 		r.relay(w, req)
+	case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/last-stderr"):
+		r.lastStderr(w, strings.TrimSuffix(req.URL.Path, "/last-stderr"))
+	case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/mask"):
+		r.mask(w, req)
 	default:
 		stubRouterRefusal(w, http.StatusBadRequest, "router.stdio_only", "")
 	}
@@ -231,7 +261,7 @@ func (r *e2eRouter) relay(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	r.instances[key] = in
 	r.mu.Unlock()
-	_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: op-mcp-stdio\r\n\r\n")
+	_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: op-mcp-stdio\r\nX-OP-Agent-Boot-Id: " + r.boot + "\r\n\r\n")
 	_ = brw.Flush()
 	go func() { // relay -> stdin; the relay closing ends the process's input
 		_, _ = io.Copy(stdin, brw.Reader)
@@ -239,19 +269,87 @@ func (r *e2eRouter) relay(w http.ResponseWriter, req *http.Request) {
 	}()
 	_, _ = io.Copy(conn, stdout) // stdout -> relay, until the process exits
 	_ = cmd.Wait()
-	_ = conn.Close()
+	// The tail is kept before the relay's connection closes, so the gateway's probe after
+	// the EOF finds it. An instance a DELETE or a new relay already removed keeps none.
 	r.mu.Lock()
 	if r.instances[key] == in {
 		delete(r.instances, key)
+		r.retained[key] = in.stderr.String()
 	}
 	r.mu.Unlock()
+	_ = conn.Close()
 	close(in.done)
+}
+
+// lastStderr answers GET <instance>/last-stderr.
+func (r *e2eRouter) lastStderr(w http.ResponseWriter, key string) {
+	r.mu.Lock()
+	in, running := r.instances[key]
+	text, kept := r.retained[key]
+	r.mu.Unlock()
+	switch {
+	case running:
+		text = in.stderr.String()
+	case !kept:
+		stubRouterRefusal(w, http.StatusNotFound, "container.not_found", "instance_not_found")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"text": text, "truncated": false, "live": running})
+}
+
+// mask answers POST <instance>/mask: it records the values (and appends them to the stub's
+// log before answering) and returns how many it holds for the instance.
+func (r *e2eRouter) mask(w http.ResponseWriter, req *http.Request) {
+	key := strings.TrimSuffix(req.URL.Path, "/mask")
+	var body struct {
+		Values []struct {
+			Name  string `json:"name"`
+			Value string `json:"value"`
+		} `json:"values"`
+	}
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		stubRouterRefusal(w, http.StatusBadRequest, "router.mask_invalid", "")
+		return
+	}
+	r.mu.Lock()
+	_, running := r.instances[key]
+	r.mu.Unlock()
+	if !running {
+		stubRouterRefusal(w, http.StatusNotFound, "container.not_found", "instance_not_found")
+		return
+	}
+	f, err := os.OpenFile(r.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		r.t.Errorf("router mask: open the stub log: %v", err)
+		stubRouterRefusal(w, http.StatusServiceUnavailable, "container.unavailable", "log")
+		return
+	}
+	defer func() { _ = f.Close() }()
+	for _, v := range body.Values {
+		// One write per line: appends below PIPE_BUF are atomic against the stub's own.
+		line, _ := json.Marshal(map[string]any{"event": "router_mask", "path": key, "name": v.Name, "value": v.Value})
+		if _, err := f.Write(append(line, '\n')); err != nil {
+			r.t.Errorf("router mask: write the stub log: %v", err)
+		}
+		r.mu.Lock()
+		r.masks = append(r.masks, e2eMaskPost{path: key, name: v.Name, value: v.Value})
+		r.mu.Unlock()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]int{"masked": len(body.Values)})
 }
 
 func (r *e2eRouter) snapshot() (deletes, relays []string, envs []map[string]string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.deletes...), append([]string(nil), r.relays...), append([]map[string]string(nil), r.envs...)
+}
+
+func (r *e2eRouter) maskPosts() []e2eMaskPost {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]e2eMaskPost(nil), r.masks...)
 }
 
 func (r *e2eRouter) running() int {
@@ -645,7 +743,7 @@ func TestAgentEndToEnd(t *testing.T) {
 	if err := os.MkdirAll(stubHome, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	router := newE2ERouter(t, stubBin, []string{
+	router := newE2ERouter(t, stubBin, stubLogPath, []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + stubHome, "TMPDIR=" + tmp,
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"AGENT_REPO_DIR=" + filepath.Join(tmp, "workspace", "repo"),
@@ -653,13 +751,16 @@ func TestAgentEndToEnd(t *testing.T) {
 	})
 
 	// The gateway: memory stores, the agents module on, a workload server whose
-	// ServerAgent (0.38.0) is present, declares workload_agent and reports its router.
+	// ServerAgent (0.39.0) is present, declares workload_agent and reports its router.
 	cipher, err := capture.New(captureDetailKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	features := newAgentFeaturesRegistry()
-	features.Set("srv_wl", []string{portal.AgentFeatureWorkloadRole, portal.AgentFeatureWorkloadDocker, portal.AgentFeatureWorkloadMcp, portal.AgentFeatureWorkloadAgent})
+	features.Set("srv_wl", []string{
+		portal.AgentFeatureWorkloadRole, portal.AgentFeatureWorkloadDocker, portal.AgentFeatureWorkloadMcp, portal.AgentFeatureWorkloadAgent,
+		"router_boot_id", agentFeatureInstanceLastStderr, agentFeatureInstanceMask,
+	})
 	presence := NewAgentPresenceRegistry(time.Minute)
 	presence.Report("srv_wl")
 	presenceCtx, stopPresence := context.WithCancel(ctx)
@@ -684,6 +785,10 @@ func TestAgentEndToEnd(t *testing.T) {
 	})
 	srv := env.srv
 	svc := srv.Portal.(*portal.Service)
+	svc.SetInstanceMasker(srv.InstanceMasker())
+	// The relay reads the agent's features from the server's own registry (the portal's
+	// copy is what the template validation reads): both see the one declared set.
+	srv.AgentFeatures = features
 
 	wl, err := srv.Routes.AIServerByID(ctx, "srv_wl")
 	if err != nil {
@@ -792,6 +897,22 @@ func TestAgentEndToEnd(t *testing.T) {
 	if _, err := srv.Routes.UpdateVaultEntry(ctx, vaultEntry); err != nil {
 		t.Fatal(err)
 	}
+	// A secret released on demand only (no release_env): the stub fetches it during a turn.
+	releaseSecret := "e2e-released-" + e2eRandom(t)
+	rec = doJSON(t, srv, env.owner, http.MethodPost, "/api/portal/me/vault", fmt.Sprintf(
+		`{"name":"e2e-token","kind":"secret","value":%q,"release_allowed":true}`, releaseSecret))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create secret entry = %d %s", rec.Code, rec.Body.String())
+	}
+	var secretEntry struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &secretEntry); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Routes.SetVaultEntryAgents(ctx, secretEntry.ID, []string{tpl.ID}); err != nil {
+		t.Fatal(err)
+	}
 	basicCred := "Basic " + base64.StdEncoding.EncodeToString([]byte(e2eGitUser+":"+gitSecret))
 
 	// ---- 1. the portal chat starts the session ----
@@ -832,7 +953,7 @@ func TestAgentEndToEnd(t *testing.T) {
 		})
 	}
 	startRun("hello stub", map[string]any{
-		"agent_template_id": tpl.ID, "run_as_token_id": "tok_agent_owner", "vault_entry_ids": []string{entry.ID},
+		"agent_template_id": tpl.ID, "run_as_token_id": "tok_agent_owner", "vault_entry_ids": []string{entry.ID, secretEntry.ID},
 	})
 	waitTurn("echo: hello stub")
 	settings, err := svc.AgentChatSettings(ctx, e2eOwner, chat.ID)
@@ -1016,6 +1137,37 @@ func TestAgentEndToEnd(t *testing.T) {
 		t.Fatalf("op-acp exit: %v; stderr: %s", err, client.stderr.String())
 	}
 
+	// ---- 4b. an on-demand release is masked on the instance before the stub receives it ----
+	startRun("release:e2e-token", map[string]any{})
+	waitTurn("release: e2e-token=200")
+	masks := router.maskPosts()
+	if len(masks) != 1 || masks[0].name != "e2e-token" || masks[0].value != releaseSecret ||
+		masks[0].path != "/c/"+tpl.ContainerID+"/u/"+sess.InstanceKey {
+		t.Fatalf("router mask posts = %+v, want the one released value for the session's instance", masks)
+	}
+	// The router and the stub append to one log file, so the line order is the real order:
+	// the router recorded the mask before the stub logged the release answer.
+	recs, _ = stubLog(t, stubLogPath)
+	maskAt, releaseAt := -1, -1
+	for i, r := range recs {
+		switch {
+		case r.str("event") == "router_mask" && r.str("value") == releaseSecret && maskAt < 0:
+			maskAt = i
+		case r.str("event") == "release" && r.str("name") == "e2e-token" && releaseAt < 0:
+			releaseAt = i
+			if r["status"] != float64(http.StatusOK) || r.str("value") != releaseSecret {
+				t.Fatalf("the stub's release record = %v", r)
+			}
+		}
+	}
+	if maskAt < 0 || releaseAt < 0 || maskAt > releaseAt {
+		t.Fatalf("router_mask at line %d, stub release at line %d; want the mask first", maskAt, releaseAt)
+	}
+	if rows, err := srv.Routes.VaultAccessByEntry(ctx, secretEntry.ID, 50); err != nil || len(rows) != 1 ||
+		rows[0].Kind != routing.VaultAccessReleaseOnDemand || rows[0].Outcome != "ok" {
+		t.Fatalf("vault access rows of the released secret = %+v, %v", rows, err)
+	}
+
 	// ---- 5. stop: the instance DELETE reaches the router, the run token is refused ----
 	tokenProbe := func() int {
 		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/models", nil)
@@ -1058,5 +1210,54 @@ func TestAgentEndToEnd(t *testing.T) {
 	_ = gitResp.Body.Close()
 	if gitResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("git broker after the stop = %d, want 401", gitResp.StatusCode)
+	}
+
+	// ---- 6. a crashed instance ends its session instance_crashed with its last stderr line ----
+	crashChat := doJSON(t, srv, env.owner, http.MethodPost, "/api/portal/chats", `{"title":"","content":{"messages":[]}}`)
+	if crashChat.Code != http.StatusCreated {
+		t.Fatalf("create second chat = %d %s", crashChat.Code, crashChat.Body.String())
+	}
+	_ = json.Unmarshal(crashChat.Body.Bytes(), &chat)
+	// Every instance clones into the one AGENT_REPO_DIR of the router's base environment (a
+	// container of its own would give each an empty one): clear the first instance's clone.
+	if err := os.RemoveAll(filepath.Join(tmp, "workspace")); err != nil {
+		t.Fatal(err)
+	}
+	startRun("hello again", map[string]any{
+		"agent_template_id": tpl.ID, "run_as_token_id": "tok_agent_owner", "vault_entry_ids": []string{entry.ID},
+	})
+	waitTurn("echo: hello again")
+	crashSettings, err := svc.AgentChatSettings(ctx, e2eOwner, chat.ID)
+	if err != nil || crashSettings.AgentSessionID == "" || crashSettings.AgentSessionID == sessID {
+		t.Fatalf("second chat settings = %+v, %v; want a new session", crashSettings, err)
+	}
+	crashCtx, stopCrashSSE := context.WithCancel(ctx)
+	defer stopCrashSSE()
+	crashReq, _ := http.NewRequestWithContext(crashCtx, http.MethodGet, ts.URL+"/api/portal/chats/"+chat.ID+"/events", nil)
+	crashReq.AddCookie(env.owner)
+	crashResp, err := http.DefaultClient.Do(crashReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crashResp.Body.Close()
+	crashFrames := e2eSSE(t, crashResp.Body)
+	e2eFrame(t, crashFrames, "snapshot", `"state":"ready"`)
+	startRun("crash now", map[string]any{})
+	ended2 := e2eFrame(t, crashFrames, "agent_state", `"end_reason":"instance_crashed"`)
+	var endState struct {
+		State     string `json:"state"`
+		EndReason string `json:"end_reason"`
+		Detail    string `json:"detail"`
+	}
+	if err := json.Unmarshal([]byte(ended2.data), &endState); err != nil ||
+		endState.EndReason != routing.AgentEndInstanceCrashed || endState.Detail != "fatal: e2e crash" {
+		t.Fatalf("the chat's end event = %s (%v), want instance_crashed with the stub's last stderr line", ended2.data, err)
+	}
+	crashed, err := srv.Routes.AgentSessionByID(ctx, crashSettings.AgentSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if crashed.EndReason != routing.AgentEndInstanceCrashed {
+		t.Fatalf("second session = %s / %s, want ended instance_crashed", crashed.State, crashed.EndReason)
 	}
 }

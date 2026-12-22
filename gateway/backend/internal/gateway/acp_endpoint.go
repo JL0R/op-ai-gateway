@@ -941,13 +941,21 @@ func (f *acpFrontend) event(ev acphub.Event) bool {
 
 // turnEnd records a turn's end and answers the prompt this connection waits on when it is
 // that turn's: the end of an earlier turn, still queued behind this one, matches nothing.
+// A turn the hub interrupted (its relay was lost) answers with the ACP stop reason
+// cancelled, since interrupted is no ACP stop reason.
 func (f *acpFrontend) turnEnd(ev acphub.Event) {
 	var res struct {
-		Error json.RawMessage `json:"error"`
+		StopReason string          `json:"stopReason"`
+		Error      json.RawMessage `json:"error"`
 	}
 	out := acpPromptResult{result: ev.Raw}
-	if json.Unmarshal(ev.Raw, &res) == nil && len(res.Error) > 0 {
-		out = acpPromptResult{err: &acp.RPCError{Code: acp.CodeInternal, Message: "the agent refused the turn"}}
+	if json.Unmarshal(ev.Raw, &res) == nil {
+		switch {
+		case len(res.Error) > 0:
+			out = acpPromptResult{err: &acp.RPCError{Code: acp.CodeInternal, Message: "the agent refused the turn"}}
+		case res.StopReason == acphub.StopInterrupted:
+			out = acpPromptResult{result: json.RawMessage(`{"stopReason":"cancelled"}`)}
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

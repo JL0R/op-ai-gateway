@@ -332,6 +332,10 @@ type ServerDeps struct {
 	// portal.Service.SetAgentInstancesDroppedHook, called once by cmd/gateway
 	// with the Server's EndAgentSessionsInstanceLost.
 	SetAgentInstancesDroppedHook func(func(containerID string))
+	// SetInstanceMasker is the same conduit for the vault release mask push:
+	// portal.Service.SetInstanceMasker, called once by cmd/gateway with the
+	// Server's InstanceMasker.
+	SetInstanceMasker func(portal.InstanceMasker)
 	// SetMcpChangedHook is the same conduit for MCP list changes:
 	// portal.Service.SetMcpChangedHook, called once by cmd/gateway with the
 	// Server's NotifyMcpChanged.

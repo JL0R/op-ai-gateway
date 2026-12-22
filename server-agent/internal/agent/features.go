@@ -83,6 +83,11 @@ const sinceWorkloadMCP = "0.37.0"
 // router's instance stop and the per-instance CPU and memory readings.
 const sinceWorkloadAgent = "0.38.0"
 
+// sinceAgentFollowups is the release that shipped the agent workloads
+// follow-ups (router_boot_id, instance_last_stderr, instance_mask): the
+// branch's single MINOR bump.
+const sinceAgentFollowups = "0.39.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -708,6 +713,26 @@ var Features = []Feature{
 	//
 	// Since is 0.38.0 (the agent workloads bump).
 	{Name: FeatureWorkloadAgent, Since: sinceWorkloadAgent},
+	// router_boot_id: every workload router response, errors and the stdio
+	// 101 included, carries X-OP-Agent-Boot-Id, 32 lowercase hex characters
+	// drawn once per process. Declared unconditionally.
+	//
+	// Since is 0.39.0 (the agent workloads follow-ups bump).
+	{Name: FeatureRouterBootID, Since: sinceAgentFollowups},
+	// instance_last_stderr: GET /c/<id>/u/<key>/last-stderr answers the
+	// masked stderr tail (4 KiB) of an agent instance, live or removed within
+	// the last 60 s. Declared unconditionally.
+	//
+	// Since is 0.39.0 (the agent workloads follow-ups bump).
+	{Name: FeatureInstanceLastStderr, Since: sinceAgentFollowups},
+	// instance_mask: POST /c/<id>/u/<key>/mask adds vault values to the log
+	// masker of a live agent instance ({"values":[{"name","value"}]}, at most
+	// 32 values and 64 KiB; 256 masked values per instance in all), so output
+	// written after the push shows ${secret:vault:<name>} instead of the
+	// value. Declared unconditionally.
+	//
+	// Since is 0.39.0 (the agent workloads follow-ups bump).
+	{Name: FeatureInstanceMask, Since: sinceAgentFollowups},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -831,6 +856,18 @@ const FeatureWorkloadMCP = "workload_mcp"
 // FeatureWorkloadAgent names the workload_agent feature (see its registry
 // entry).
 const FeatureWorkloadAgent = "workload_agent"
+
+// FeatureRouterBootID names the router_boot_id feature (see its registry
+// entry): the per-process boot id on every workload router response.
+const FeatureRouterBootID = "router_boot_id"
+
+// FeatureInstanceLastStderr names the instance_last_stderr feature (see its
+// registry entry): the retained stderr tail of an agent instance.
+const FeatureInstanceLastStderr = "instance_last_stderr"
+
+// FeatureInstanceMask names the instance_mask feature (see its registry
+// entry): the live log-mask push of an agent instance.
+const FeatureInstanceMask = "instance_mask"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

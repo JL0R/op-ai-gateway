@@ -623,8 +623,8 @@ func TestFeaturesDeclareRuntimeStop(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_stop") {
 		t.Fatal("FeatureNames() does not carry runtime_stop, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.38.0" {
-		t.Fatalf("Version = %q, want 0.38.0; runtime_stop keeps Since 0.17.0", Version)
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0; runtime_stop keeps Since 0.17.0", Version)
 	}
 }
 
@@ -647,8 +647,8 @@ func TestFeaturesDeclareRPCCluster(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "rpc_cluster") {
 		t.Fatal("FeatureNames() does not carry rpc_cluster")
 	}
-	if Version != "0.38.0" {
-		t.Fatalf("Version = %q, want 0.38.0; rpc_cluster keeps Since 0.18.0", Version)
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0; rpc_cluster keeps Since 0.18.0", Version)
 	}
 }
 
@@ -704,8 +704,8 @@ func TestFeaturesDeclareRealtimeProxy(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "realtime_proxy") {
 		t.Fatal("FeatureNames() does not carry realtime_proxy, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.38.0" {
-		t.Fatalf("Version = %q, want 0.38.0; realtime_proxy keeps Since 0.20.0", Version)
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0; realtime_proxy keeps Since 0.20.0", Version)
 	}
 }
 
@@ -733,8 +733,8 @@ func TestFeaturesDeclareStrataFlags(t *testing.T) {
 			t.Fatalf("FeatureNames() does not carry %s", name)
 		}
 	}
-	if Version != "0.38.0" {
-		t.Fatalf("Version = %q, want 0.38.0", Version)
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0", Version)
 	}
 }
 
@@ -766,8 +766,8 @@ func TestAgentFeaturesDeclaresRuntimeLogFiles(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_log_files") {
 		t.Fatal("FeatureNames() does not carry runtime_log_files, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.38.0" {
-		t.Fatalf("Version = %q, want 0.38.0", Version)
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0", Version)
 	}
 }
 
@@ -880,8 +880,8 @@ func TestFeaturesDeclareInstallScripts(t *testing.T) {
 			if !slices.Contains(FeatureNames(), FeatureInstallScripts) {
 				t.Fatal("FeatureNames() does not carry install_scripts")
 			}
-			if Version != "0.38.0" {
-				t.Fatalf("Version = %q, want 0.38.0", Version)
+			if Version != "0.39.0" {
+				t.Fatalf("Version = %q, want 0.39.0", Version)
 			}
 			return
 		}
@@ -916,8 +916,8 @@ func TestMirrorFeaturesRegistered(t *testing.T) {
 	if FeatureMirrorServe != "mirror_serve" || FeatureMirrorClient != "mirror_client" {
 		t.Fatalf("FeatureMirrorServe/FeatureMirrorClient = %q/%q, want the wire literals mirror_serve/mirror_client", FeatureMirrorServe, FeatureMirrorClient)
 	}
-	if sinceStorageMirror != "0.30.0" || Version != "0.38.0" {
-		t.Fatalf("sinceStorageMirror/Version = %q/%q, want 0.30.0/0.38.0", sinceStorageMirror, Version)
+	if sinceStorageMirror != "0.30.0" || Version != "0.39.0" {
+		t.Fatalf("sinceStorageMirror/Version = %q/%q, want 0.30.0/0.39.0", sinceStorageMirror, Version)
 	}
 	for _, name := range []string{FeatureMirrorServe, FeatureMirrorClient} {
 		i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == name })
@@ -1067,7 +1067,7 @@ func TestStorageVersionsFeature(t *testing.T) {
 	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureStorageVersions) {
 		t.Error("not declared without a mirror role")
 	}
-	if Version != "0.38.0" {
+	if Version != "0.39.0" {
 		t.Errorf("Version = %q", Version)
 	}
 }
@@ -1241,11 +1241,94 @@ func TestFeatureRegistryHasWorkloadAgent(t *testing.T) {
 	if FeatureWorkloadAgent != "workload_agent" {
 		t.Fatalf("FeatureWorkloadAgent = %q, want the wire literal workload_agent", FeatureWorkloadAgent)
 	}
-	last := Features[len(Features)-1]
-	if last.Name != FeatureWorkloadAgent || last.Since != "0.38.0" {
-		t.Fatalf("last feature = %+v, want workload_agent since 0.38.0", last)
+	found := false
+	for _, f := range Features {
+		if f.Name == FeatureWorkloadAgent {
+			found = true
+			if f.Since != "0.38.0" {
+				t.Fatalf("workload_agent Since = %q, want 0.38.0", f.Since)
+			}
+		}
 	}
-	if Version != "0.38.0" {
-		t.Fatalf("Version = %q, want 0.38.0", Version)
+	if !found {
+		t.Fatal("Features does not declare workload_agent")
+	}
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0", Version)
+	}
+}
+
+func TestFeaturesDeclareRouterBootID(t *testing.T) {
+	if FeatureRouterBootID != "router_boot_id" {
+		t.Fatalf("FeatureRouterBootID = %q, want the wire literal router_boot_id", FeatureRouterBootID)
+	}
+	if sinceAgentFollowups != "0.39.0" {
+		t.Fatalf("sinceAgentFollowups = %q, want 0.39.0", sinceAgentFollowups)
+	}
+	found := false
+	for _, f := range Features {
+		if f.Name == FeatureRouterBootID {
+			found = true
+			if f.Since != "0.39.0" {
+				t.Fatalf("router_boot_id Since = %q, want 0.39.0", f.Since)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("Features does not declare router_boot_id")
+	}
+	if !slices.Contains(FeatureNames(), FeatureRouterBootID) {
+		t.Fatal("FeatureNames() lacks router_boot_id")
+	}
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0", Version)
+	}
+}
+
+func TestFeaturesDeclareInstanceLastStderr(t *testing.T) {
+	if FeatureInstanceLastStderr != "instance_last_stderr" {
+		t.Fatalf("FeatureInstanceLastStderr = %q, want the wire literal instance_last_stderr", FeatureInstanceLastStderr)
+	}
+	found := false
+	for _, f := range Features {
+		if f.Name == FeatureInstanceLastStderr {
+			found = true
+			if f.Since != "0.39.0" {
+				t.Fatalf("instance_last_stderr Since = %q, want 0.39.0", f.Since)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("Features does not declare instance_last_stderr")
+	}
+	if !slices.Contains(FeatureNames(), FeatureInstanceLastStderr) {
+		t.Fatal("FeatureNames() lacks instance_last_stderr")
+	}
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0", Version)
+	}
+}
+
+func TestFeaturesDeclareInstanceMask(t *testing.T) {
+	if FeatureInstanceMask != "instance_mask" {
+		t.Fatalf("FeatureInstanceMask = %q, want the wire literal instance_mask", FeatureInstanceMask)
+	}
+	found := false
+	for _, f := range Features {
+		if f.Name == FeatureInstanceMask {
+			found = true
+			if f.Since != "0.39.0" {
+				t.Fatalf("instance_mask Since = %q, want 0.39.0", f.Since)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("Features does not declare instance_mask")
+	}
+	if !slices.Contains(FeatureNames(), FeatureInstanceMask) {
+		t.Fatal("FeatureNames() lacks instance_mask")
+	}
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0", Version)
 	}
 }

@@ -18342,6 +18342,10 @@ into the agent, where a prompt injection can leak it.
 egress is unrestricted until the internet gateway (#528), and on-demand released values are not masked in the
 container's stderr log (a known gap).
 
+**Amended by [ADR-179](#adr-179--the-workload-routers-boot-id-classifies-a-lost-agent-relay).** On a ServerAgent
+with `instance_mask` the gateway adds an on-demand value to the instance's log masker before it returns the
+value, so the gap remains only for older ServerAgents and the edges named there.
+
 **Rejected:** a release-only vault as the default, brokering vault entries into MCP servers' credential fields in
 this change (a follow-up), and git over SSH.
 → [Agent Workloads §8](cross-cutting/agent-workloads.md#8-the-credential-vault).
@@ -18370,7 +18374,65 @@ one, and instances reported no CPU, so a session had no energy.
 `energy_wh` counts priced buckets only. Until persistent volumes (#509) a ServerAgent restart or a change of the
 definition's spec hash drops the instances and ends their sessions.
 
+**Amended by [ADR-179](#adr-179--the-workload-routers-boot-id-classifies-a-lost-agent-relay).** A relay EOF is no
+longer read from the stream registry alone: the router's boot id tells a crashed instance from a restarted
+ServerAgent, and an unreachable one gets a recovery window before `instance_lost`.
+
 **Rejected:** one shared instance per template (cross-session leakage), stopping by letting the idle clock run
 (an open relay pins the instance), and apportioning container CPU to sessions after the fact.
 → [Agent Workloads §10](cross-cutting/agent-workloads.md#10-the-serveragent),
 [§14](cross-cutting/agent-workloads.md#14-accounting-and-energy).
+
+## ADR-179 — The workload router's boot id classifies a lost agent relay
+
+**Context:** when an agent session's relay hits EOF the gateway has to say why. Until now it asked the stream
+registry whether the ServerAgent's stream was gone or newer than the EOF (`instance_lost`), else called it
+`instance_crashed`. That rule cannot tell a restart from a network outage that drops the relay and the stream
+together, so an outage killed a healthy session as `instance_lost`, and a crash carried no reason because the
+ServerAgent forgot an instance's log the moment the instance was removed.
+
+**Decision:**
+
+- **Boot id.** A ServerAgent draws a random 128-bit id at process start (32 lowercase hex characters, in memory
+  only) and sets it as `X-OP-Agent-Boot-Id` on every workload router response, errors and the `101` of the stdio
+  upgrade included. Feature `router_boot_id`. The gateway keeps the id of the `101` as the relay's boot id.
+- **Retained stderr tail.** A removed instance's last 4 KiB of masked stderr is kept for 60 s (at most 256
+  tails) and served by `GET /c/<id>/u/<key>/last-stderr` (`{text, truncated, live}`), taken after the instance's
+  log follower drained. Feature `instance_last_stderr`.
+- **Classification.** After an EOF the hub probes `last-stderr` with a 2 s deadline. The same boot id with the
+  instance removed (`live: false` or a 404) means the instance itself ended, `instance_crashed` with the tail's
+  last line as detail (empty on a 404). The same boot id with the instance live is probed once more after 250 ms:
+  removed by then, it is `instance_crashed` with that answer's line; still live, the relay was lost and not the
+  process, and a `ready` session recovers (below) instead of being ended. This covers a router token rotation
+  and a router listener rebind, which close every relay while the instances keep running, and a short network
+  drop that is over by the probe. A session that never reached `ready` still ends `instance_crashed`. Another
+  boot id means the ServerAgent restarted and its adoption removed the instance, `instance_lost`; no answer means
+  the ServerAgent is unreachable, and the session **recovers**: it is reported as `starting`, the turn in flight
+  ends with stop reason `interrupted` (an ACP client sees `cancelled`), and the hub probes and re-dials with the
+  restart backoff (2 s doubling to 60 s) for `min(idle_timeout_seconds, 10 min)`. A recovery probe that finds the
+  instance live redials it and runs `session/load`; one that finds it removed ends `instance_crashed` with the
+  retained tail's line. An outage that outlasts the window ends `instance_lost` ("the workload server did not
+  come back"). A ServerAgent without `router_boot_id` keeps the stream rule.
+- **Mask before an on-demand release.** `POST /c/<id>/u/<key>/mask` adds vault values to a live instance's log
+  masker (feature `instance_mask`, at most 256 pairs per instance). The gateway pushes a value, under a 5 s
+  deadline, before `GET /vault/v1/entries/<name>` returns it. A push that fails for any reason except an agent
+  without the feature refuses the release as `503 vault.mask_failed`, and so does a session that is not
+  `ready`, `prompting` or `awaiting_permission`.
+- **All three flags are declared unconditionally, in ServerAgent 0.39.0** (one MINOR bump for the branch).
+
+**Consequence:** a network outage no longer ends a session that comes back within the window, and a crash shows
+its last stderr line in the chat. On-demand released values stay out of the container's log from the moment of
+the release. Edges that remain: a ServerAgent before 0.39.0 keeps the old rule and the old gaps; a value
+shorter than 8 bytes cannot be masked; a value split across the moment of the mask swap, or written to the log
+before the release, can appear unmasked; an outage longer than the window ends `instance_lost`; a real crash
+whose removal takes longer than the 250 ms re-probe ends about 2 s later, through the recovery, with its turn
+marked `interrupted`; an instance that the ServerAgent idle-stops or evicts while its relay is gone reads as
+`instance_crashed`.
+
+**Rejected:** a gateway-side log watch for every session (it would stream all agent stderr permanently), a
+restart marker in the stream protocol (the boot id works on the router's own connection, without the stream),
+and a new externally visible `recovering` state (a recovering session is reported and stored as `starting`, as
+after a gateway restart, so routing, the store, the portal and ACP clients need no new value).
+→ [Agent Workloads §4.8](cross-cutting/agent-workloads.md#48-the-end-of-a-relay),
+[§8.4](cross-cutting/agent-workloads.md#84-release),
+[Workload Containers §12](cross-cutting/workload-containers.md#12-workload-type-agent).

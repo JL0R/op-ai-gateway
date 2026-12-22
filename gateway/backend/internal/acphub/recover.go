@@ -9,6 +9,7 @@ import (
 	"io"
 	"op-ai-gateway/internal/acp"
 	"op-ai-gateway/internal/routing"
+	"time"
 )
 
 // recoverAll re-establishes every persisted non-terminal session after a gateway restart
@@ -77,29 +78,49 @@ func (s *session) recover(row routing.AgentSession) {
 		unrecoverable("the instance environment could not be built")
 		return
 	}
-	rwc := s.dialRecoverRelay(row, env, unrecoverable)
+	rwc, boot := s.dialRecoverRelay(row, env, unrecoverable)
 	if rwc == nil {
 		return
 	}
-	defer s.h.releaseRecover()
+	s.reattach(s.ctx, rwc, boot, row, tok, unrecoverable, func(acpID string, cfg json.RawMessage) {
+		s.post(func() { s.becomeReady(acpID, cfg) })
+	})
+}
 
-	conn := s.openConn(rwc)
+// reattach runs initialize and authenticate over a freshly dialed relay, then session/load
+// (or session/resume) with the row's agent session id, and hands the result to ready. The
+// updates session/load replays are history, not news: while it runs the session drops
+// them (replaying), so neither the chat nor a frontend gets them, attached ones included.
+// giveUp ends the session when the agent can neither load nor resume. The calls run under
+// parent (bounded by startTimeout): when parent ends first (a stop, or for a live session
+// the end of the hub's Run) reattach returns without making the session ready or ending
+// it, so a session left by a shutdown is recovered by the next process. The caller holds
+// a recovery slot; reattach releases it.
+func (s *session) reattach(parent context.Context, rwc io.ReadWriteCloser, boot string, row routing.AgentSession, tok string,
+	giveUp func(detail string), ready func(acpID string, cfg json.RawMessage),
+) {
+	defer s.h.releaseRecover()
+	conn := s.openConn(rwc, boot)
 	if conn == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, startTimeout)
+	ctx, cancel := context.WithTimeout(parent, startTimeout)
 	defer cancel()
+	failed := func(err error, step string) {
+		if parent.Err() == nil {
+			s.setupFailed(conn, err, step)
+		}
+	}
 	init, step, err := s.handshake(ctx, conn, tok)
 	if err != nil {
-		s.setupFailed(conn, err, step)
+		failed(err, step)
 		return
 	}
 	method := recoverMethod(init.AgentCapabilities)
 	if method == "" {
-		unrecoverable("the agent can neither load nor resume a session")
+		giveUp("the agent can neither load nor resume a session")
 		return
 	}
-	// The updates session/load replays are history, not news.
 	if !s.post(func() { s.replaying = true }) {
 		return
 	}
@@ -108,52 +129,228 @@ func (s *session) recover(row routing.AgentSession) {
 	}
 	req := acp.LoadSessionRequest{SessionID: row.ACPSessionID, CWD: workspaceCWD, MCPServers: s.mcpServers(ctx, row, init, tok)}
 	if err := conn.Call(ctx, method, req, &res); err != nil {
-		s.setupFailed(conn, err, method)
+		failed(err, method)
 		return
 	}
-	acpID := row.ACPSessionID
-	s.post(func() { s.becomeReady(acpID, res.ConfigOptions) })
+	if parent.Err() != nil {
+		return
+	}
+	ready(row.ACPSessionID, res.ConfigOptions)
+}
+
+// recoverWindow is how long a recovery retries: min(idle timeout, 10 min).
+func recoverWindow(tpl routing.AgentTemplate) time.Duration {
+	return min(secondsOr(tpl.IdleTimeoutSeconds, defaultIdleTimeoutSecs), recoverWindowMax)
 }
 
 // dialRecoverRelay dials the instance's relay until it answers, backing off between tries
-// for at most the recovery window. It returns the connection with a recovery slot held (the
-// caller releases it), or nil when the session context ended or the window closed (the
-// session then already ends unrecoverable).
-func (s *session) dialRecoverRelay(row routing.AgentSession, env map[string]string, unrecoverable func(string)) io.ReadWriteCloser {
+// for at most the recovery window. It returns the connection and its boot id with a
+// recovery slot held (the caller releases it), or nil when the session context ended or the
+// window closed (the session then already ends unrecoverable).
+func (s *session) dialRecoverRelay(row routing.AgentSession, env map[string]string, unrecoverable func(string)) (io.ReadWriteCloser, string) {
 	d := s.h.d
-	window := min(secondsOr(s.tpl.IdleTimeoutSeconds, defaultIdleTimeoutSecs), recoverWindowMax)
-	deadline := d.Now().Add(window)
+	deadline := d.Now().Add(recoverWindow(s.tpl))
 	backoff := recoverBackoffFirst
 	for {
 		if !s.h.acquireRecover(s.ctx) {
-			return nil
+			return nil, ""
 		}
 		// Each attempt is bounded, so a hung dial holds no slot for long. The relay
 		// connection outlives the dial context (the router's 101 hands it over).
 		dctx, dcancel := context.WithTimeout(s.ctx, dialAttemptTimeout)
-		rwc, err := d.Relay.Dial(dctx, s.containerID, row.InstanceKey, env)
+		rwc, boot, err := d.Relay.Dial(dctx, s.containerID, row.InstanceKey, env)
 		dcancel()
 		if err == nil {
-			return rwc
+			return rwc, boot
 		}
 		s.h.releaseRecover()
 		if s.ctx.Err() != nil {
-			return nil
+			return nil, ""
 		}
 		s.h.log.Info("acphub: agent relay not reachable yet", "session", s.id, "err", err)
 		left := deadline.Sub(d.Now())
 		if left <= 0 {
 			unrecoverable("the agent instance could not be reached")
-			return nil
+			return nil, ""
 		}
 		// The last wait is cut to the window, so one more try runs at its end.
-		select {
-		case <-d.After(min(backoff, left)):
-		case <-s.ctx.Done():
-			return nil
+		if !s.backoffWait(s.ctx, min(backoff, left)) {
+			return nil, ""
 		}
 		backoff = min(backoff*2, recoverBackoffCap)
 	}
+}
+
+// backoffWait waits d on the hub's clock; false when ctx ended first.
+func (s *session) backoffWait(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-s.h.d.After(d):
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// Live recovery details.
+const (
+	detailNotBack            = "the workload server did not come back"
+	detailUnreachableAtStart = "the workload server became unreachable during the start"
+)
+
+// recoverLive recovers a live session whose relay to the agent process boot ended while
+// the router was unreachable or the instance kept running (ADR-179). Until the window ends
+// (until) it waits with the recovery backoff, then probes the router:
+//   - another process answered: the ServerAgent restarted and its adoption removed the
+//     instance, instance_lost;
+//   - the same process, the instance removed (its retained tail or a 404):
+//     instance_crashed with the tail's last line;
+//   - the same process, the instance running: the relay is dialed again (a dial that
+//     reaches another process is instance_lost) and reattach runs initialize,
+//     authenticate and session/load;
+//   - no answer: another try.
+//
+// When the window ends without an answer the session ends instance_lost. The loop, its
+// reattach included, ends with the session (a stop) and with the hub's Run (shutdown: the
+// session is neither made ready nor ended, and the next process recovers it). Results for
+// a relay that moved on (gen) are dropped. Off the session goroutine; every state change
+// is posted. One probe and its answer are liveRecoverer.probe, the redial and reattach
+// liveRecoverer.redialReattach.
+func (s *session) recoverLive(gen int, boot string, row routing.AgentSession, until time.Time) {
+	h, d := s.h, s.h.d
+	ctx, cancel := context.WithCancel(s.ctx)
+	stop := context.AfterFunc(h.life, cancel)
+	defer func() {
+		stop()
+		cancel()
+		if h.recoverExitHook != nil {
+			h.recoverExitHook(s.id)
+		}
+	}()
+	r := &liveRecoverer{s: s, gen: gen, boot: boot, row: row}
+	backoff := recoverBackoffFirst
+	for {
+		left := until.Sub(d.Now())
+		if left <= 0 {
+			s.postRelayEnd(gen, routing.AgentEndInstanceLost, detailNotBack)
+			return
+		}
+		if !s.backoffWait(ctx, min(backoff, left)) {
+			return
+		}
+		backoff = min(backoff*2, recoverBackoffCap)
+		if !r.probe(ctx) {
+			return
+		}
+	}
+}
+
+// liveRecoverer is the state of one recoverLive loop: the relay generation and agent
+// process boot it recovers, the session's row, and the run token and instance environment
+// read at the first probe that finds the instance running. It runs off the session
+// goroutine, on recoverLive's.
+type liveRecoverer struct {
+	s    *session
+	gen  int
+	boot string
+	row  routing.AgentSession
+	tok  string
+	env  map[string]string
+}
+
+// probe asks the router once and acts on its answer; false when the loop ends (the session
+// ended or was made ready, or ctx ended), true for another try.
+func (r *liveRecoverer) probe(ctx context.Context) bool {
+	s := r.s
+	t, err := s.probeTail(ctx, r.row.InstanceKey)
+	if ctx.Err() != nil {
+		return false
+	}
+	switch classifyProbe(r.boot, t, err) {
+	case probeRestarted:
+		s.postRelayEnd(r.gen, routing.AgentEndInstanceLost, "")
+		return false
+	case probeCrashed:
+		s.postRelayEnd(r.gen, routing.AgentEndInstanceCrashed, crashDetail(t, err))
+		return false
+	case probeLive:
+		return r.redialReattach(ctx)
+	case probeNone:
+		s.h.log.Info("acphub: agent router not reachable yet", "session", s.id, "err", err)
+	}
+	return true
+}
+
+// redialReattach dials the relay of a running instance again and runs reattach over it, reading
+// the run token and instance environment first if no earlier probe did. It returns whether
+// the loop should try again: only a dial that reached no agent process is another try.
+// Ready is posted only while the session is not ending and its relay is still gen.
+func (r *liveRecoverer) redialReattach(ctx context.Context) bool {
+	s, gen := r.s, r.gen
+	if r.env == nil {
+		var detail string
+		if r.tok, r.env, detail = s.liveRecoverEnv(ctx, r.row); detail != "" {
+			s.postRelayEnd(gen, routing.AgentEndAgentError, detail)
+			return false
+		}
+	}
+	rwc, retry := s.redialLive(ctx, gen, r.boot, r.row.InstanceKey, r.env)
+	if rwc == nil {
+		return retry
+	}
+	s.reattach(ctx, rwc, r.boot, r.row, r.tok,
+		func(detail string) { s.postRelayEnd(gen, routing.AgentEndAgentError, detail) },
+		func(acpID string, cfg json.RawMessage) {
+			s.post(func() {
+				if !s.ending && gen == s.relayGen {
+					s.becomeReady(acpID, cfg)
+				}
+			})
+		})
+	return false
+}
+
+// liveRecoverEnv reads the session's run token and builds its instance environment for the
+// redial; a non-empty detail names what failed.
+func (s *session) liveRecoverEnv(ctx context.Context, row routing.AgentSession) (tok string, env map[string]string, detail string) {
+	d := s.h.d
+	tok, err := d.Tokens.Plain(ctx, row.ID)
+	if err != nil {
+		s.h.log.Error("acphub: run token for recovery", "session", s.id, "err", err)
+		return "", nil, "the run token is not available"
+	}
+	env, err = d.Env.InstanceEnv(ctx, row, tok)
+	if err != nil {
+		s.h.log.Error("acphub: instance env for recovery", "session", s.id, "err", err)
+		return "", nil, "the instance environment could not be built"
+	}
+	return tok, env, ""
+}
+
+// redialLive dials the relay again within a recovery slot. It returns the connection with
+// the slot held, or nil and whether the loop should try again: a failed dial is another
+// try, a dial that reached another agent process ends the session instance_lost.
+func (s *session) redialLive(ctx context.Context, gen int, boot, key string, env map[string]string) (io.ReadWriteCloser, bool) {
+	if !s.h.acquireRecover(ctx) {
+		return nil, false
+	}
+	dctx, dcancel := context.WithTimeout(ctx, dialAttemptTimeout)
+	rwc, got, err := s.h.d.Relay.Dial(dctx, s.containerID, key, env)
+	dcancel()
+	switch {
+	case err != nil:
+		s.h.releaseRecover()
+		s.h.log.Info("acphub: agent relay not reachable yet", "session", s.id, "err", err)
+		return nil, ctx.Err() == nil
+	case got != boot:
+		_ = rwc.Close()
+		s.h.releaseRecover()
+		if got == "" {
+			return nil, true // no boot id: no answer
+		}
+		s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
+		return nil, false
+	}
+	return rwc, true
 }
 
 // recoverMethod is the call that reattaches the stored agent session: session/load when the

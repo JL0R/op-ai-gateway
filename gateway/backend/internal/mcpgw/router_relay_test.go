@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package mcpgw
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testBootID = "0123456789abcdef0123456789abcdef"
+
+func routerStubRefusal(w http.ResponseWriter, status int, code, reason string) {
+	body := map[string]string{"code": code}
+	if reason != "" {
+		body["reason"] = reason
+	}
+	w.Header().Set(routerErrorHeader, "1")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func relayTarget(srv *httptest.Server) RouterTarget {
+	return RouterTarget{BaseURL: srv.URL + "/c/ctr", Token: "tok", Client: srv.Client(), StartBudget: 5 * time.Second}
+}
+
+func TestDialInstanceRelayReturnsBootID(t *testing.T) {
+	for name, tc := range map[string]struct{ header, want string }{
+		"valid":     {testBootID, testBootID},
+		"missing":   {"", ""},
+		"uppercase": {strings.ToUpper(testBootID), ""},
+		"short":     {"abc", ""},
+		"not hex":   {strings.Repeat("z", 32), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.header != "" {
+					w.Header().Set(headerBootID, tc.header)
+				}
+				w.Header().Set("Connection", "Upgrade")
+				w.Header().Set("Upgrade", stdioUpgradeToken)
+				w.WriteHeader(http.StatusSwitchingProtocols)
+			}))
+			defer srv.Close()
+			conn, boot, err := DialInstanceRelay(context.Background(), relayTarget(srv), "k", map[string]string{"A": "b"})
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			_ = conn.Close()
+			if boot != tc.want {
+				t.Fatalf("boot id = %q, want %q", boot, tc.want)
+			}
+		})
+	}
+}
+
+func TestInstanceLastStderr(t *testing.T) {
+	var status int
+	var body string
+	var gotPath, gotMethod, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod, gotAuth = r.URL.Path, r.Method, r.Header.Get("Authorization")
+		w.Header().Set(headerBootID, testBootID)
+		switch status {
+		case http.StatusOK:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body)
+		case http.StatusNotFound:
+			routerStubRefusal(w, status, "container.not_found", "instance_not_found")
+		default:
+			routerStubRefusal(w, status, "container.unavailable", "start_timeout")
+		}
+	}))
+	defer srv.Close()
+	target := relayTarget(srv)
+	ctx := context.Background()
+
+	status, body = http.StatusOK, `{"text":"boom\n","truncated":true,"live":true}`
+	got, err := InstanceLastStderr(ctx, target, "k1")
+	if err != nil || got != (LastStderr{Text: "boom\n", Truncated: true, Live: true, BootID: testBootID}) {
+		t.Fatalf("200 = %+v, %v", got, err)
+	}
+	// A retained tail (and an answer without the field) is not live.
+	for _, b := range []string{`{"text":"boom\n","truncated":false,"live":false}`, `{"text":"boom\n"}`} {
+		body = b
+		if got, err := InstanceLastStderr(ctx, target, "k1"); err != nil || got != (LastStderr{Text: "boom\n", BootID: testBootID}) {
+			t.Fatalf("200 %s = %+v, %v", b, got, err)
+		}
+	}
+	if gotPath != "/c/ctr/u/k1/last-stderr" || gotMethod != http.MethodGet || gotAuth != "Bearer tok" {
+		t.Fatalf("request = %s %s auth %q", gotMethod, gotPath, gotAuth)
+	}
+
+	status = http.StatusNotFound
+	got, err = InstanceLastStderr(ctx, target, "k1")
+	if !errors.Is(err, ErrInstanceNotFound) || got.BootID != testBootID {
+		t.Fatalf("404 = %+v, %v", got, err)
+	}
+
+	status = http.StatusServiceUnavailable
+	var un *UnavailableError
+	if _, err = InstanceLastStderr(ctx, target, "k1"); !errors.As(err, &un) || un.Reason != "start_timeout" {
+		t.Fatalf("503 = %v", err)
+	}
+
+	srv.Close()
+	if _, err = InstanceLastStderr(ctx, target, "k1"); !errors.As(err, &un) {
+		t.Fatalf("refused connection = %v, want *UnavailableError", err)
+	}
+}
+
+func TestMaskInstance(t *testing.T) {
+	var status int
+	var code string
+	var gotBody []byte
+	var gotPath, gotMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set(headerBootID, testBootID)
+		switch status {
+		case http.StatusOK:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"masked":2}`)
+		case http.StatusBadRequest:
+			routerStubRefusal(w, status, code, "")
+		case http.StatusNotFound:
+			routerStubRefusal(w, status, "container.not_found", "instance_not_found")
+		default:
+			routerStubRefusal(w, status, "container.unavailable", "")
+		}
+	}))
+	defer srv.Close()
+	target := relayTarget(srv)
+	ctx := context.Background()
+	values := []MaskValue{{Name: "api-key", Value: "s3cret-value"}, {Name: "tok", Value: "another-one"}}
+
+	status = http.StatusOK
+	res, err := MaskInstance(ctx, target, "k1", values)
+	if err != nil || res != (MaskResult{Masked: 2, BootID: testBootID}) {
+		t.Fatalf("200 = %+v, %v", res, err)
+	}
+	if gotPath != "/c/ctr/u/k1/mask" || gotMethod != http.MethodPost {
+		t.Fatalf("request = %s %s", gotMethod, gotPath)
+	}
+	if want := `{"values":[{"name":"api-key","value":"s3cret-value"},{"name":"tok","value":"another-one"}]}`; strings.TrimSpace(string(gotBody)) != want {
+		t.Fatalf("body = %s, want %s", gotBody, want)
+	}
+
+	status, code = http.StatusBadRequest, "mask_limit"
+	if res, err = MaskInstance(ctx, target, "k1", values); !errors.Is(err, ErrMaskLimit) || res.BootID != testBootID {
+		t.Fatalf("mask_limit = %+v, %v", res, err)
+	}
+	code = "invalid_mask_request"
+	if _, err = MaskInstance(ctx, target, "k1", values); err == nil || errors.Is(err, ErrMaskLimit) || errors.Is(err, ErrInstanceNotFound) {
+		t.Fatalf("invalid_mask_request = %v, want a plain error", err)
+	}
+	status = http.StatusNotFound
+	if res, err = MaskInstance(ctx, target, "k1", values); !errors.Is(err, ErrInstanceNotFound) || res.BootID != testBootID {
+		t.Fatalf("404 = %+v, %v", res, err)
+	}
+	status = http.StatusServiceUnavailable
+	var un *UnavailableError
+	if _, err = MaskInstance(ctx, target, "k1", values); !errors.As(err, &un) {
+		t.Fatalf("503 = %v", err)
+	}
+}

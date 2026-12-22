@@ -42,7 +42,10 @@ type fakeEnsurer struct {
 
 	transport string // Transport answer
 
-	stopErr  error // StopInstance error
+	stopErr  error  // StopInstance error
+	lastText string // InstanceLastStderr answer
+	lastErr  error
+	maskErr  error // AddInstanceMask error
 	stopMu   sync.Mutex
 	stopKeys []string
 }
@@ -52,6 +55,14 @@ func (f *fakeEnsurer) StopInstance(_ context.Context, id, key string) error {
 	f.stopKeys = append(f.stopKeys, id+"/"+key)
 	f.stopMu.Unlock()
 	return f.stopErr
+}
+
+func (f *fakeEnsurer) InstanceLastStderr(context.Context, string, string) (StderrTail, error) {
+	return StderrTail{Text: f.lastText}, f.lastErr
+}
+
+func (f *fakeEnsurer) AddInstanceMask(context.Context, string, string, []MaskValue) (int, error) {
+	return 0, f.maskErr
 }
 
 func (f *fakeEnsurer) OpenStdio(context.Context, string) (*stdioRelay, error) {
@@ -424,7 +435,8 @@ func TestRouterMarksItsOwnAnswers(t *testing.T) {
 		t.Fatalf("container 503: %d %v", r.StatusCode, r.Header)
 	}
 	fe.err = ErrNotFound
-	if r := authedGet(t, srv.URL+"/c/abc/x", nil); r.StatusCode != 404 || r.Header.Get(RouterErrorHeader) != "1" {
+	if r := authedGet(t, srv.URL+"/c/abc/x", nil); r.StatusCode != 404 || r.Header.Get(RouterErrorHeader) != "1" ||
+		r.Header.Get("Content-Type") != "application/json" {
 		t.Fatalf("not found: %d %v", r.StatusCode, r.Header)
 	}
 	fe.err = ErrStartTimeout
@@ -445,6 +457,7 @@ func TestRouterStripsContainerOPHeaders(t *testing.T) {
 		w.Header().Set("X-OP-Router-Error", "1")
 		w.Header()["x-op-lower"] = []string{"y"}
 		w.Header().Set("X-Op-Served-Instance", "forged")
+		w.Header().Set(HeaderBootID, "forged")
 		w.Header().Set("X-App", "kept")
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -454,8 +467,13 @@ func TestRouterStripsContainerOPHeaders(t *testing.T) {
 	if resp.StatusCode != 404 || resp.Header.Get("X-App") != "kept" {
 		t.Fatalf("status %d headers %v", resp.StatusCode, resp.Header)
 	}
+	// The router's own boot id is the only X-OP-* header, and a container's
+	// forged value never joins it.
+	if got := resp.Header.Values(HeaderBootID); len(got) != 1 || got[0] != BootID() {
+		t.Fatalf("%s = %v, want exactly the router's %q", HeaderBootID, got, BootID())
+	}
 	for name := range resp.Header {
-		if strings.HasPrefix(strings.ToLower(name), "x-op-") {
+		if strings.HasPrefix(strings.ToLower(name), "x-op-") && !strings.EqualFold(name, HeaderBootID) {
 			t.Fatalf("%s reached the gateway", name)
 		}
 	}

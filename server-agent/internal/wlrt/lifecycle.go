@@ -592,12 +592,13 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 	exitEvent, exitCode := c.exitEvent, c.exitEventCode
 	c.exitEvent, c.exitEventCode = false, nil
 	id := c.id
+	lg := r.logs.current(id)
 	r.stopFollow(c, func() {
 		switch {
 		case exitEvent:
-			r.logs.event(id, eventExited, exitCode)
+			r.logs.eventOn(id, lg, eventExited, exitCode)
 		case !why.failure:
-			r.logs.event(id, eventStopped, nil)
+			r.logs.eventOn(id, lg, eventStopped, nil)
 		}
 	})
 	switch {
@@ -768,7 +769,11 @@ func (r *Runtime) forget(c *ctr) {
 	r.cancel(&c.sweepT)
 	r.failWaiters(c, ErrNotFound)
 	r.stopFollow(c, nil)
-	r.logs.forget(c.id)
+	if c.parent != "" {
+		r.retainInstanceLog(c)
+	} else {
+		r.logs.forget(c.id)
+	}
 	delete(r.ctrs, c.id)
 	for _, g := range c.goneWaiters {
 		close(g)

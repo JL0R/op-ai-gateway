@@ -35,7 +35,7 @@ type stdioTransport struct {
 }
 
 func (t *stdioTransport) Connect(ctx context.Context) (mcp.Connection, error) {
-	conn, err := dialStdio(ctx, t.endpoint, t.rt)
+	conn, _, err := dialStdio(ctx, t.endpoint, t.rt)
 	if err != nil {
 		return nil, err
 	}
@@ -47,10 +47,10 @@ func (t *stdioTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 // dialStdio opens the stdio relay at endpoint through rt (router token, the
 // environment on the router's ask, HTTP/1.1 only) and returns the raw
 // connection after the 101.
-func dialStdio(ctx context.Context, endpoint string, rt *routerTransport) (io.ReadWriteCloser, error) {
+func dialStdio(ctx context.Context, endpoint string, rt *routerTransport) (conn io.ReadWriteCloser, bootID string, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", stdioUpgradeToken)
@@ -64,18 +64,18 @@ func dialStdio(ctx context.Context, endpoint string, rt *routerTransport) (io.Re
 	client := &http.Client{Transport: &cp, CheckRedirect: noRedirects}
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if res.StatusCode != http.StatusSwitchingProtocols {
 		_ = res.Body.Close()
-		return nil, fmt.Errorf("mcpgw: the stdio relay answered %d", res.StatusCode)
+		return nil, "", fmt.Errorf("mcpgw: the stdio relay answered %d", res.StatusCode)
 	}
 	conn, ok := res.Body.(io.ReadWriteCloser)
 	if !ok {
 		_ = res.Body.Close()
-		return nil, errors.New("mcpgw: the stdio relay is not a connection")
+		return nil, "", errors.New("mcpgw: the stdio relay is not a connection")
 	}
-	return conn, nil
+	return conn, bootIDFrom(res.Header), nil
 }
 
 // writeOnly is the write side of the relay; closing the read side closes the

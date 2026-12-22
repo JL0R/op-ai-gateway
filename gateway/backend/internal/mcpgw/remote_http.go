@@ -32,6 +32,9 @@ const maxInstanceEnvBytes = 128 << 10
 type routerError struct {
 	status       int
 	code, reason string
+	// bootID is the answering process's boot id (see headerBootID), "" when
+	// the answer carried none or an invalid one.
+	bootID string
 }
 
 func (e *routerError) Error() string {
@@ -270,7 +273,7 @@ func readRouterError(res *http.Response) *routerError {
 		Reason string `json:"reason"`
 	}
 	_ = json.Unmarshal(raw, &body)
-	return &routerError{status: res.StatusCode, code: body.Code, reason: body.Reason}
+	return &routerError{status: res.StatusCode, code: body.Code, reason: body.Reason, bootID: bootIDFrom(res.Header)}
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

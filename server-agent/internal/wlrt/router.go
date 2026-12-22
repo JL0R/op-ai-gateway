@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -26,6 +27,8 @@ type ensurer interface {
 	Route(id string) RouteInfo
 	OpenStdio(ctx context.Context, target string) (*stdioRelay, error)
 	StopInstance(ctx context.Context, id, key string) error
+	InstanceLastStderr(ctx context.Context, id, key string) (StderrTail, error)
+	AddInstanceMask(ctx context.Context, id, key string, values []MaskValue) (masked int, err error)
 }
 
 // Request headers the router handles itself: the JWT the gateway sends for an
@@ -155,6 +158,8 @@ func (h *hijackTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	// First, before auth: every answer names the process that gave it.
+	w.Header().Set(HeaderBootID, bootID)
 	if !rt.authorized(req) {
 		writeCode(w, http.StatusUnauthorized, "router.unauthorized", "")
 		return
@@ -165,6 +170,14 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	if rq.agent && rq.instance && rq.bare {
 		rt.serveInstanceOp(w, req, rq)
+		return
+	}
+	if rq.agent && rq.instance && rq.path == pathLastStderr {
+		rt.serveLastStderr(w, req, rq)
+		return
+	}
+	if rq.agent && rq.instance && rq.path == pathMask {
+		rt.serveMask(w, req, rq)
 		return
 	}
 	if rq.stdio {
@@ -223,6 +236,33 @@ func (rt *router) serveInstanceOp(w http.ResponseWriter, req *http.Request, rq r
 		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
 	default:
 		rt.ensureError(w, req, err)
+	}
+}
+
+// pathLastStderr is the router's own route below an agent instance: the
+// masked stderr tail of the instance, live or removed within the last minute.
+const pathLastStderr = "/last-stderr"
+
+// serveLastStderr answers GET /c/<id>/u/<key>/last-stderr of an agent
+// definition. It never creates an instance.
+func (rt *router) serveLastStderr(w http.ResponseWriter, req *http.Request, rq routed) {
+	if req.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeCode(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, "")
+		return
+	}
+	tail, err := rt.rt.InstanceLastStderr(req.Context(), rq.id, rq.key)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, struct {
+			Text      string `json:"text"`
+			Truncated bool   `json:"truncated"`
+			Live      bool   `json:"live"`
+		}{tail.Text, tail.Truncated, tail.Live})
+	case errors.Is(err, ErrNotFound):
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
+	default:
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, "")
 	}
 }
 
@@ -445,7 +485,72 @@ func writeCode(w http.ResponseWriter, status int, code, reason string) {
 		body["reason"] = reason
 	}
 	w.Header().Set(RouterErrorHeader, "1")
+	writeJSON(w, status, body)
+}
+
+// writeJSON writes v as a JSON answer with the given status.
+func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// pathMask is the router's own write route below an agent instance: vault
+// values to add to the instance's log masker.
+const pathMask = "/mask"
+
+// Mask push limits: the request body, the values in one request, and the
+// error codes of a refused one.
+const (
+	maxMaskBodyBytes     = 64 << 10
+	maxMaskRequestValues = 32
+	codeInvalidMask      = "invalid_mask_request"
+	codeMaskLimit        = "mask_limit"
+)
+
+// maskNamePattern is the gateway's vault name pattern: the name ends up in the
+// placeholder ${secret:vault:<name>}, so it must not carry anything else.
+var maskNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
+func validMaskValues(vs []MaskValue) bool {
+	if len(vs) > maxMaskRequestValues {
+		return false
+	}
+	for _, v := range vs {
+		if !maskNamePattern.MatchString(v.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+// serveMask answers POST /c/<id>/u/<key>/mask of an agent definition. It
+// never creates an instance.
+func (rt *router) serveMask(w http.ResponseWriter, req *http.Request, rq routed) {
+	if req.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeCode(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, "")
+		return
+	}
+	var body struct {
+		Values []MaskValue `json:"values"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxMaskBodyBytes))
+	if err := dec.Decode(&body); err != nil || dec.More() || !validMaskValues(body.Values) {
+		writeCode(w, http.StatusBadRequest, codeInvalidMask, "")
+		return
+	}
+	masked, err := rt.rt.AddInstanceMask(req.Context(), rq.id, rq.key, body.Values)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, struct {
+			Masked int `json:"masked"`
+		}{masked})
+	case errors.Is(err, ErrMaskLimit):
+		writeCode(w, http.StatusBadRequest, codeMaskLimit, "")
+	case errors.Is(err, ErrNotFound):
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
+	default:
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, "")
+	}
 }

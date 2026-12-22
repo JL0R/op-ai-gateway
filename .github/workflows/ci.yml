@@ -3,12 +3,12 @@
 #
 # Continuous integration: format check, lint, build, and test for the Go
 # modules (backend, server-agent, gateway-connect) and the React/TypeScript
-# frontend; the docs
-# consistency check; the offline tests of the local Sonar tooling; the offline
-# test of the opencode config generator (gen-opencode-config.sh); the
-# e2e:runtime Playwright suite; and the e2e:rpc-cluster suite against a real
-# llama.cpp build. Ready to run as soon as a runner is attached to the
-# repository.
+# frontend; the docs consistency check; the offline tests of the local Sonar
+# tooling; the offline test of the opencode config generator
+# (gen-opencode-config.sh); the e2e:runtime Playwright suite; the
+# e2e:rpc-cluster suite against a real llama.cpp build; the agent end-to-end
+# test; and the agent-codex image build. Ready to run as soon as a runner is
+# attached to the repository.
 name: CI
 
 on:
@@ -77,10 +77,21 @@ jobs:
         # race leg. It does NOT slow a healthy run, and it does not mask a real
         # hang in the store's Postgres setup: that path bounds itself in seconds
         # (internal/store/postgres_testenv_test.go).
+        # The agent end-to-end test sits behind the e2e_agent build tag, so the default
+        # build never compiles it: vet and lint compile it too (one tagged lint run also
+        # covers the untagged files), and TestAgentEndToEnd runs on its own. It builds
+        # the stub agent and op-acp, and needs git with git-http-backend (the runner has it).
         run: |
+          set -o pipefail
           golangci-lint fmt --diff
-          golangci-lint run
+          go vet -tags e2e_agent ./...
+          golangci-lint run --build-tags e2e_agent
           go test -timeout=25m ./...
+          # A skip (no git-http-backend, no go tool) exits 0, so the verbose output is
+          # checked: the test must have passed and not been skipped.
+          go test -v ./internal/gateway/ -run TestAgentEndToEnd -tags e2e_agent -count=1 | tee e2e-agent.out
+          grep -q -- '^--- PASS: TestAgentEndToEnd' e2e-agent.out
+          ! grep -q -- '^--- SKIP: TestAgentEndToEnd' e2e-agent.out
       # The server-agent module is left on the default: its slowest package is
       # ~47s, so even a 4x-degraded runner stays an order of magnitude clear.
       - name: Format check + lint + test (server-agent)
@@ -99,6 +110,86 @@ jobs:
           # compiles neither GOOS's files otherwise.
           GOOS=windows go vet ./...
           GOOS=darwin go vet ./...
+
+  # The reference agent image (images/agent-codex) and its entrypoint are exercised
+  # nowhere else. The job runs on every push to main and, elsewhere, only when the image
+  # or this workflow changed: the first step diffs the changed paths against the base of
+  # the pull request or the push's previous head (no third-party paths filter), and the
+  # later steps run only when it found something relevant.
+  agent-image:
+    name: Agent image (build, entrypoint, ACP smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The path filter diffs against the base commit, so it needs the history.
+          fetch-depth: 0
+      - name: Decide whether the image changed
+        id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          case "$EVENT" in
+            pull_request) base="$PR_BASE" ;;
+            push) base="$PUSH_BEFORE" ;;
+          esac
+          run=true
+          if [ "$REF" != "refs/heads/main" ]; then
+            # An all-zero or unknown base (a new branch, a force push past the old head)
+            # cannot be diffed: run everything.
+            case "$base" in
+              ""|0000000000000000000000000000000000000000) ;;
+              *)
+                if git cat-file -e "$base^{commit}" 2>/dev/null; then
+                  # A failing diff must not read as "nothing changed": capture it first.
+                  if files=$(git diff --name-only "$base" HEAD); then
+                    if ! printf '%s\n' "$files" | grep -E '^(images/agent-codex/|\.github/workflows/ci\.yml$)' >/dev/null; then
+                      run=false
+                    fi
+                  fi
+                fi
+                ;;
+            esac
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "agent image checks run: $run"
+      - name: Build the image
+        if: steps.changed.outputs.run == 'true'
+        run: docker build -t op-agent-codex:ci images/agent-codex
+      # Under dash (the image's /bin/sh), the shell the entrypoint runs under in production.
+      # The real-git case skips here: the image has no python3.
+      - name: Entrypoint test inside the image
+        if: steps.changed.outputs.run == 'true'
+        run: >-
+          docker run --rm --entrypoint sh -v "$PWD/images/agent-codex:/t:ro" op-agent-codex:ci
+          -c 'cp /t/*.sh /tmp && cd /tmp && sh ./entrypoint_test.sh'
+      # On the runner (python3 and git are there), so the real-git case runs once;
+      # REQUIRE_REAL_GIT makes its skip a failure.
+      - name: Entrypoint test on the host
+        if: steps.changed.outputs.run == 'true'
+        env:
+          REQUIRE_REAL_GIT: "1"
+        run: sh images/agent-codex/entrypoint_test.sh
+      - name: ACP initialize smoke check
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          name="op-agent-smoke-$GITHUB_RUN_ID-$$"
+          # timeout kills only the docker client: the container is removed on every exit.
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}'
+          # codex-acp answers on stdout and exits when its stdin ends: the request is
+          # followed by 10 s of open stdin, then EOF. timeout 60 expiring (exit 124) or
+          # any other failure of the container fails the job (pipefail).
+          (printf '%s\n' "$init"; sleep 10) | timeout 60 docker run -i --rm --name "$name" op-agent-codex:ci > acp-initialize.out
+          cat acp-initialize.out
+          # The pinned version must be in the result line of the initialize request (id 1).
+          grep -E '^\{"jsonrpc":"2\.0","id":1,"result":.*"agentInfo":\{[^}]*"version":"2\.16\.1"' acp-initialize.out > /dev/null ||
+            { echo "no initialize result with agentInfo.version 2.16.1" >&2; exit 1; }
 
   docs:
     name: Docs (links, index, openapi)

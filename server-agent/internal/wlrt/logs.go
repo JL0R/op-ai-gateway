@@ -95,6 +95,11 @@ type logWatchCommand struct {
 // clog is one container's log state.
 type clog struct {
 	masker *secretMasker
+	// followers are the streamMasks bound to this log that are still
+	// running, so a live mask push (mask_push.go) can swap their masker.
+	// Per log, not per id: a follower of a superseded log never gets the
+	// next generation's masker. Guarded by logHub.mu.
+	followers map[*streamMask]struct{}
 
 	ring        entryQ
 	ringDropped int64 // text bytes evicted from the ring so far
@@ -167,6 +172,11 @@ type logHub struct {
 	due    map[string]bool
 	replay map[string][]logEntry
 	ready  map[string]bool
+
+	// Removed instances' stderr tails (tail.go), guarded by mu too.
+	tails     map[string]retainedTail
+	tailOrder []string // ids in retention order, oldest first
+	draining  map[string]*drain
 }
 
 func newLogHub(now func() time.Time) *logHub {
@@ -178,6 +188,8 @@ func newLogHub(now func() time.Time) *logHub {
 		due:      map[string]bool{},
 		replay:   map[string][]logEntry{},
 		ready:    map[string]bool{},
+		tails:    map[string]retainedTail{},
+		draining: map[string]*drain{},
 	}
 }
 
@@ -196,6 +208,7 @@ func (h *logHub) configure(id string, secrets map[string]string, registryAuth st
 	m := newSecretMasker(maskPairsFor(secrets, registryAuth))
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.supersedeDrainLocked(id)
 	l := h.logs[id]
 	if l == nil {
 		l = &clog{}
@@ -253,8 +266,8 @@ func (h *logHub) write(id, stream string, b []byte, sm *streamMask) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	l := h.logs[id]
-	if l == nil {
-		return
+	if l == nil || sm != nil && sm.l != nil && sm.l != l {
+		return // removed, or the id now belongs to a newer instance
 	}
 	if sm == nil {
 		return // no mask known: fail closed, record nothing
@@ -268,7 +281,7 @@ func (h *logHub) flush(id, stream string, sm *streamMask) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	l := h.logs[id]
-	if l == nil || sm == nil || sm.carry[streamIdx(stream)].empty() {
+	if l == nil || sm == nil || sm.l != nil && sm.l != l || sm.carry[streamIdx(stream)].empty() {
 		return
 	}
 	h.recordLocked(id, l, stream, sm.mask(stream, nil, true))
@@ -279,6 +292,7 @@ func (h *logHub) flush(id, stream string, sm *streamMask) {
 // streamMask (no container log existed when the follower started) fails
 // closed: its output is dropped, never recorded unmasked.
 type streamMask struct {
+	l     *clog // the log this follower writes to; nil: not checked
 	m     *secretMasker
 	carry [2]maskCarry // stdout, stderr
 }
@@ -287,22 +301,53 @@ func (sm *streamMask) mask(stream string, b []byte, final bool) string {
 	return sm.m.mask(&sm.carry[streamIdx(stream)], b, final)
 }
 
-// newStreamMask binds a follower to container id's current masker.
+// current returns id's log, to bind later events to it (see eventOn).
+func (h *logHub) current(id string) *clog {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.logs[id]
+}
+
+// newStreamMask binds a follower to container id's current masker and
+// registers it with the log, so a later mask push reaches it. It returns nil
+// when id has no log yet (the follower then fails closed, see streamMask).
 func (h *logHub) newStreamMask(id string) *streamMask {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if l := h.logs[id]; l != nil {
-		return &streamMask{m: l.masker}
+		sm := &streamMask{m: l.masker, l: l}
+		if l.followers == nil {
+			l.followers = map[*streamMask]struct{}{}
+		}
+		l.followers[sm] = struct{}{}
+		return sm
 	}
 	return nil
 }
 
+// endStreamMask unregisters a follower that has ended (nil is a no-op).
+func (h *logHub) endStreamMask(sm *streamMask) {
+	if sm == nil || sm.l == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(sm.l.followers, sm)
+}
+
 // event records a lifecycle entry.
 func (h *logHub) event(id, event string, exit *int) {
+	h.eventOn(id, nil, event, exit)
+}
+
+// eventOn records a lifecycle entry on id's log; with a non-nil only, just
+// when that is still id's log (an instance re-created under the same id has a
+// log of its own, which a predecessor's late events must not enter).
+func (h *logHub) eventOn(id string, only *clog, event string, exit *int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	l := h.logs[id]
-	if l == nil {
+	if l == nil || only != nil && only != l {
 		return
 	}
 	var code *int
@@ -346,6 +391,9 @@ func (h *logHub) appendLocked(id string, l *clog, e logEntry) {
 func (h *logHub) forget(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if l := h.logs[id]; l != nil {
+		clear(l.followers)
+	}
 	delete(h.logs, id)
 	delete(h.replay, id)
 	delete(h.ready, id)
@@ -606,6 +654,7 @@ const maxLastLine = 4 << 10
 func (h *logHub) follow(ctx context.Context, src logSource, sm *streamMask) {
 	f := &logFollowState{h: h, logSource: src, sm: sm}
 	defer f.closeFirst()
+	defer h.endStreamMask(sm)
 	backoff := logBackoffFloor
 	for ctx.Err() == nil {
 		began := time.Now()
@@ -764,6 +813,7 @@ func (r *Runtime) followLogs(c *ctr, first io.ReadCloser) {
 		defer r.wg.Done()
 		defer close(f.done)
 		defer cancel()
+		defer r.logs.endStreamMask(sm) // every exit path, the wait on prev included
 		if prev != nil {
 			// The previous container's stop events come first.
 			select {

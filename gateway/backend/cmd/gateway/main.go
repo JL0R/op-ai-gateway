@@ -445,6 +445,11 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetAgentInstancesDroppedHook != nil {
 		deps.SetAgentInstancesDroppedHook(srv.EndAgentSessionsInstanceLost)
 	}
+	// The on-demand vault release masks its value on the agent instance
+	// through the Server's relay, wired the same way.
+	if deps.SetInstanceMasker != nil {
+		deps.SetInstanceMasker(srv.InstanceMasker())
+	}
 	// MCP list changes reach the open listen streams through the Server's
 	// notifier, wired here for the same reason.
 	if deps.SetMcpChangedHook != nil {
@@ -1225,6 +1230,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
 		SetAgentInstancesDroppedHook:    portalService.SetAgentInstancesDroppedHook,
+		SetInstanceMasker:               portalService.SetInstanceMasker,
 		SetMcpChangedHook:               portalService.SetMcpChangedHook,
 		SetMcpProviderBlockedAt:         portalService.SetMcpProviderBlockedAt,
 		SetBenchmarkReservationHook:     portalService.SetBenchmarkReservationHook,

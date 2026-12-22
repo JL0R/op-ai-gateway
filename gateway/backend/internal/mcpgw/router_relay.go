@@ -4,8 +4,11 @@
 package mcpgw
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -26,16 +29,166 @@ func agentRouterTransport(target RouterTarget) *routerTransport {
 	return &routerTransport{base: baseTransport(target.Client), token: target.Token, pause: instanceStoppingPause, headerBudget: budget}
 }
 
+// headerBootID is the response header every router answer carries: the boot id
+// of the agent process that gave it, 32 lowercase hex characters. A changed id
+// means the agent restarted.
+const headerBootID = "X-OP-Agent-Boot-Id"
+
+// ErrInstanceNotFound: the router has no such live instance (404).
+var ErrInstanceNotFound = errors.New("mcpgw: the router does not know the instance")
+
+// ErrMaskLimit: the instance's log masker would hold too many values (400
+// mask_limit).
+var ErrMaskLimit = errors.New("mcpgw: the instance's log masker is full")
+
+// bootIDFrom is the boot id of a router answer, "" for a missing or malformed
+// header.
+func bootIDFrom(h http.Header) string {
+	v := h.Get(headerBootID)
+	if len(v) != 32 {
+		return ""
+	}
+	for _, c := range v {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return ""
+		}
+	}
+	return v
+}
+
 // DialInstanceRelay opens GET <target>/u/<instanceKey>/stdio with the
 // op-mcp-stdio upgrade and returns the raw connection after the 101. The
 // router's 409 instance_env_required is answered once with env
 // (X-OP-Instance-Env). A router 503 is an *UnavailableError carrying the
-// router's reason; any other router refusal is a plain error.
-func DialInstanceRelay(ctx context.Context, target RouterTarget, instanceKey string, env map[string]string) (io.ReadWriteCloser, error) {
+// router's reason; any other router refusal is a plain error. The string is
+// the boot id of the 101 ("" when it carried none).
+func DialInstanceRelay(ctx context.Context, target RouterTarget, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error) {
 	ctx = withRequestAuth(ctx, &requestAuth{env: env})
 	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey + stdioPath
-	conn, err := dialStdio(ctx, endpoint, agentRouterTransport(target))
-	return conn, routerFailure(err)
+	conn, boot, err := dialStdio(ctx, endpoint, agentRouterTransport(target))
+	return conn, boot, routerFailure(err)
+}
+
+// LastStderr is the masked stderr tail of an instance. Text is empty when the
+// instance wrote none; Live says it was read from the running instance (false:
+// the tail the router kept after the instance was removed); BootID is the
+// answering process's.
+type LastStderr struct {
+	Text      string
+	Truncated bool
+	Live      bool
+	BootID    string
+}
+
+// InstanceLastStderr sends GET <target>/u/<instanceKey>/last-stderr. An
+// instance the router does not know is ErrInstanceNotFound, returned together
+// with the boot id of the 404; a 503 or no answer at all (refused connection,
+// the context's deadline) is an *UnavailableError.
+func InstanceLastStderr(ctx context.Context, target RouterTarget, instanceKey string) (LastStderr, error) {
+	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey + "/last-stderr"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return LastStderr{}, err
+	}
+	res, boot, err := doInstanceRequest(ctx, target, req)
+	if err != nil {
+		return LastStderr{BootID: boot}, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return LastStderr{BootID: boot}, &routerError{status: res.StatusCode, bootID: boot}
+	}
+	var body struct {
+		Text      string `json:"text"`
+		Truncated bool   `json:"truncated"`
+		Live      bool   `json:"live"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, maxInstanceAnswerBody)).Decode(&body); err != nil {
+		return LastStderr{BootID: boot}, fmt.Errorf("mcpgw: the last-stderr answer: %w", err)
+	}
+	return LastStderr{Text: body.Text, Truncated: body.Truncated, Live: body.Live, BootID: boot}, nil
+}
+
+// MaskValue is one vault value to mask and the name its placeholder carries.
+type MaskValue struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// MaskResult is the router's answer to a mask push: how many of the values
+// the instance's log masker holds now, and the answering process's boot id.
+type MaskResult struct {
+	Masked int
+	BootID string
+}
+
+// MaskInstance sends POST <target>/u/<instanceKey>/mask: the router adds
+// values to the instance's log masker. Errors: ErrInstanceNotFound (404),
+// ErrMaskLimit (400 mask_limit), an *UnavailableError (503 or no answer);
+// the boot id of a refusal still comes back in the result.
+func MaskInstance(ctx context.Context, target RouterTarget, instanceKey string, values []MaskValue) (MaskResult, error) {
+	payload, err := json.Marshal(struct {
+		Values []MaskValue `json:"values"`
+	}{values})
+	if err != nil {
+		return MaskResult{}, err
+	}
+	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey + "/mask"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return MaskResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, boot, err := doInstanceRequest(ctx, target, req)
+	if err != nil {
+		var re *routerError
+		if errors.As(err, &re) && re.status == http.StatusBadRequest && re.code == codeMaskLimit {
+			err = ErrMaskLimit
+		}
+		return MaskResult{BootID: boot}, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return MaskResult{BootID: boot}, &routerError{status: res.StatusCode, bootID: boot}
+	}
+	var body struct {
+		Masked int `json:"masked"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, maxInstanceAnswerBody)).Decode(&body); err != nil {
+		return MaskResult{BootID: boot}, fmt.Errorf("mcpgw: the mask answer: %w", err)
+	}
+	return MaskResult{Masked: body.Masked, BootID: boot}, nil
+}
+
+// codeMaskLimit is the router's code for a push past the masker's capacity.
+const codeMaskLimit = "mask_limit"
+
+// maxInstanceAnswerBody bounds the JSON answer read from the router.
+const maxInstanceAnswerBody = 1 << 20
+
+// doInstanceRequest sends req through the router transport. A router refusal
+// comes back as an error with its boot id: 404 as ErrInstanceNotFound, 503 as
+// an *UnavailableError, any other as the *routerError. A transport failure (no
+// answer, a refused connection, the context's deadline) is an
+// *UnavailableError too, except the caller's own cancellation.
+func doInstanceRequest(ctx context.Context, target RouterTarget, req *http.Request) (*http.Response, string, error) {
+	client := &http.Client{Transport: agentRouterTransport(target), CheckRedirect: noRedirects}
+	res, err := client.Do(req)
+	if err == nil {
+		return res, bootIDFrom(res.Header), nil
+	}
+	var re *routerError
+	switch {
+	case errors.As(err, &re) && re.status == http.StatusNotFound:
+		return nil, re.bootID, ErrInstanceNotFound
+	case errors.As(err, &re) && re.status == http.StatusServiceUnavailable:
+		return nil, re.bootID, &UnavailableError{Reason: plainReason(re.reason)}
+	case errors.As(err, &re):
+		return nil, re.bootID, re
+	case errors.Is(ctx.Err(), context.Canceled):
+		return nil, "", err
+	}
+	return nil, "", &UnavailableError{Reason: "unreachable"}
 }
 
 // StopInstance sends DELETE <target>/u/<instanceKey>: the router closes any

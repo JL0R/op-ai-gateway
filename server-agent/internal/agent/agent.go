@@ -696,7 +696,13 @@ import (
 // agent.Features gains workload_agent -- the workload router accepts
 // workload_type agent definitions, answers DELETE /c/<id>/u/<key> and the
 // sample's instance entries gain cpu_nanos and memory_bytes.
-const Version = "0.38.0"
+//
+// 0.38.0 -> 0.39.0 is the single bump for the agent workloads follow-ups
+// branch. MINOR: agent.Features gains router_boot_id -- every workload router
+// response carries X-OP-Agent-Boot-Id, a per-process id the gateway uses to
+// tell a restarted agent from a network outage. The branch's later flags
+// (instance_last_stderr, instance_mask) ride the same bump.
+const Version = "0.39.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

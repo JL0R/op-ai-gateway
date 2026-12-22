@@ -988,6 +988,31 @@ the template settings, and is otherwise managed like any definition on its serve
 - **Instance stop.** `DELETE /c/<id>/u/<key>` on the router stops and removes one instance and answers `204`
   once it is gone (`404` with reason `instance_not_found` for an unknown one, `405` for other methods). A new
   relay to a live instance restarts its process in place.
+- **Boot id.** The router sets `X-OP-Agent-Boot-Id` on **every** response it writes (errors, the `101` of the
+  stdio upgrade, `last-stderr` and `mask` included; a proxied MCP response carries it too). The id is 32 lowercase
+  hex characters, drawn per ServerAgent process and kept in memory only, so a restart changes it. Feature
+  `router_boot_id` (0.39.0).
+- **Retained stderr tail.** When an instance is removed the runtime keeps its last 4 KiB of masked stderr for 60 s
+  (at most 256 tails, the oldest dropped first), cut on a rune boundary. It is taken after the instance's log
+  follower drained, so the last lines are in; a removal whose drain is pending makes a reader wait for it, at
+  most 1 s, and then answer from the ring as it is. A re-created instance key gets a fresh ring: the old
+  generation's tail is retained at once and its pending drain is superseded.
+- **`GET /c/<id>/u/<key>/last-stderr`** (agent containers only; an MCP container's path is proxied as before)
+  answers `200 {"text", "truncated", "live"}`: `live: true` when the text comes from the running instance's
+  ring, `false` for a retained tail (or the ring of an instance still draining). `404 container.not_found` with
+  reason `instance_not_found` when there is neither, `405` with `Allow: GET` for another method. It never creates
+  an instance. Feature `instance_last_stderr` (0.39.0).
+- **`POST /c/<id>/u/<key>/mask`** (agent containers only) takes `{"values":[{"name","value"}]}` (at most 64 KiB and
+  32 values; a name must match `^[a-z][a-z0-9_-]{0,63}$`, since it becomes the placeholder
+  `${secret:vault:<name>}`) and answers `200 {"masked": n}`, the number of the pushed values that are masked now
+  (distinct and at least 8 bytes). `400 invalid_mask_request` for a malformed body, too many values or a bad
+  name, `400 mask_limit` when the masker would hold more than 256 pairs (start-time secrets included, counted
+  after dedupe; nothing changes), `404 instance_not_found` for an instance with no live log (unknown, removed,
+  or removed with its ring kept only for a pending drain), `405` with `Allow: POST`. A new masker is built from
+  the old pairs plus the new ones and set on the instance's log and on every follower still running on it, each
+  merged from its own pairs, so output written after the swap is masked. A value split across the swap may be
+  emitted unmasked, and a value under 8 bytes is accepted but cannot be masked, as at start. Feature
+  `instance_mask` (0.39.0).
 - **Provisioning.** An agent definition is provisioned only through its template: adding it to a resource group
   directly is `400 container.agent_not_linkable`, and an update that turns a linked definition into type
   `agent` is refused the same way. It has no container URL.

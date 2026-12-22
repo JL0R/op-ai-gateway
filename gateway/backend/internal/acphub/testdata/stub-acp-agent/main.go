@@ -16,6 +16,12 @@
 //     server the gateway sent in session/new, and reports the outcome as a second chunk
 //     "\ntools: permission=<option> v1=<status> mcp=<status>" (chunks are deltas of one
 //     message, so the replay of a turn joins them).
+//   - A prompt word "release:<name>" makes it GET /vault/v1/entries/<name> with the run
+//     token during the turn, before it answers; the chunk "\nrelease: <name>=<status>"
+//     reports the status. The released value goes to STUB_LOG only (event "release"),
+//     written after the response arrived.
+//   - A prompt containing "crash now" makes it write "fatal: e2e crash" to stderr and exit
+//     with status 1 without answering (an instance crash).
 //
 // Everything it receives (its environment, every stdin line, the git trace with headers,
 // every HTTP response) is written as JSON lines to STUB_LOG, so the test can show what the
@@ -46,7 +52,12 @@ const (
 	mcpProtocol = "2026-07-28"
 	// toolsTrigger makes a prompt ask a permission and call the gateway.
 	toolsTrigger = "use tools"
-	maxLineBytes = 16 << 20
+	// crashTrigger makes a prompt write a fatal line to stderr and exit without answering.
+	crashTrigger = "crash now"
+	// releasePrefix marks a prompt word "release:<name>": the stub fetches that vault entry
+	// on demand from the gateway during the turn, before it answers.
+	releasePrefix = "release:"
+	maxLineBytes  = 16 << 20
 )
 
 // message is one JSON-RPC message in either direction.
@@ -369,11 +380,40 @@ func (a *agent) prompt(m message) {
 	}
 	text := strings.Join(parts, " ")
 	a.record("prompt", map[string]any{"text": text})
+	if strings.Contains(text, crashTrigger) {
+		fmt.Fprint(os.Stderr, "warming up\nfatal: e2e crash\n\n")
+		a.record("crash", nil)
+		os.Exit(1)
+	}
 	a.chunk("echo: " + text)
+	for _, word := range strings.Fields(text) {
+		if name, ok := strings.CutPrefix(word, releasePrefix); ok && name != "" {
+			a.chunk(fmt.Sprintf("\nrelease: %s=%d", name, a.release(name)))
+		}
+	}
 	if strings.Contains(text, toolsTrigger) {
 		a.chunk("\ntools: " + a.useTools(text))
 	}
 	a.reply(m.ID, map[string]any{"stopReason": "end_turn"})
+}
+
+// release fetches the vault entry name on demand with the run token and returns the HTTP
+// status (0 when the request failed). The released value is only logged.
+func (a *agent) release(name string) int {
+	endpoint := strings.TrimRight(os.Getenv("OP_GATEWAY_URL"), "/") + "/vault/v1/entries/" + name
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		a.record("release", map[string]any{"name": name, "error": err.Error()})
+		return 0
+	}
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("OP_RUN_TOKEN"))
+	status, body := a.do(req)
+	var dto struct {
+		Value string `json:"value"`
+	}
+	_ = json.Unmarshal([]byte(body), &dto)
+	a.record("release", map[string]any{"name": name, "status": status, "value": dto.Value})
+	return status
 }
 
 // useTools asks one permission and, once allowed, calls /v1 and /mcp. It returns the

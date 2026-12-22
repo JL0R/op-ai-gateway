@@ -1163,6 +1163,9 @@ type Service struct {
 	// agentInstancesDropped is the agent-instances-dropped hook (see
 	// SetAgentInstancesDroppedHook); nil-safe via dropAgentInstances.
 	agentInstancesDropped func(containerID string)
+	// masker pushes a released vault value to the instance's log masker (see
+	// SetInstanceMasker); nil counts as unsupported.
+	masker InstanceMasker
 	// storage is the volatile storage-role state (service_storage_document.go).
 	storage storageRuntime
 	// mirror is the storage mirror's write lock and its in-memory agent

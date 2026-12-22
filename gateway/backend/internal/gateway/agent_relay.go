@@ -6,7 +6,9 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -40,40 +42,52 @@ func AgentInstanceKey(containerID, userID, sessionID string) string {
 	return mcpgw.SessionInstanceKey(containerID, userID, sessionID)
 }
 
+// Feature names of the agent's router, declared by ServerAgent 0.39.0 and later.
+const (
+	agentFeatureInstanceLastStderr = "instance_last_stderr"
+	agentFeatureInstanceMask       = "instance_mask"
+)
+
 // target resolves containerID to its router, refusing a definition that is not
 // of type agent.
 func (a agentRelay) target(ctx context.Context, containerID string) (mcpgw.RouterTarget, error) {
+	t, _, err := a.targetOf(ctx, containerID)
+	return t, err
+}
+
+// targetOf is target together with the definition it resolved.
+func (a agentRelay) targetOf(ctx context.Context, containerID string) (mcpgw.RouterTarget, routing.WorkloadContainer, error) {
 	s := a.s
 	if s.Portal == nil || s.Routes == nil {
-		return mcpgw.RouterTarget{}, errors.New("agent: agent containers need the portal and the routing store")
+		return mcpgw.RouterTarget{}, routing.WorkloadContainer{}, errors.New("agent: agent containers need the portal and the routing store")
 	}
 	if err := s.Portal.RequireWorkloadModule(ctx); err != nil {
 		if errors.Is(err, portal.ErrWorkloadModuleDisabled) {
-			return mcpgw.RouterTarget{}, &ErrAgentUnavailable{Reason: "module_disabled"}
+			return mcpgw.RouterTarget{}, routing.WorkloadContainer{}, &ErrAgentUnavailable{Reason: "module_disabled"}
 		}
-		return mcpgw.RouterTarget{}, err
+		return mcpgw.RouterTarget{}, routing.WorkloadContainer{}, err
 	}
 	c, err := s.Routes.WorkloadContainer(ctx, containerID)
 	if errors.Is(err, store.ErrNotFound) {
-		return mcpgw.RouterTarget{}, &ErrAgentUnavailable{Reason: "not_found"}
+		return mcpgw.RouterTarget{}, routing.WorkloadContainer{}, &ErrAgentUnavailable{Reason: "not_found"}
 	}
 	if err != nil {
-		return mcpgw.RouterTarget{}, err
+		return mcpgw.RouterTarget{}, routing.WorkloadContainer{}, err
 	}
 	if routing.NormalizeWorkloadType(c.WorkloadType) != routing.WorkloadTypeAgent {
-		return mcpgw.RouterTarget{}, errors.New("agent: the container definition is not of type agent")
+		return mcpgw.RouterTarget{}, routing.WorkloadContainer{}, errors.New("agent: the container definition is not of type agent")
 	}
 	target, err := s.workloadRouterTarget(ctx, c)
 	var unavailable *portal.ContainerUnavailableError
 	switch {
 	case errors.As(err, &unavailable) && unavailable.Reason == portal.ContainerUnavailableAgentUnsupported:
-		return mcpgw.RouterTarget{}, ErrAgentUnsupported
+		return mcpgw.RouterTarget{}, routing.WorkloadContainer{}, ErrAgentUnsupported
 	case errors.As(err, &unavailable):
-		return mcpgw.RouterTarget{}, &ErrAgentUnavailable{Reason: unavailable.Reason}
+		return mcpgw.RouterTarget{}, routing.WorkloadContainer{}, &ErrAgentUnavailable{Reason: unavailable.Reason}
 	case err != nil:
-		return mcpgw.RouterTarget{}, err
+		return mcpgw.RouterTarget{}, routing.WorkloadContainer{}, err
 	}
-	return target, nil
+	return target, c, nil
 }
 
 // asAgentError turns the router client's 503 into ErrAgentUnavailable.
@@ -86,22 +100,23 @@ func asAgentError(err error) error {
 }
 
 // Dial opens GET <router>/c/<id>/u/<key>/stdio with the op-mcp-stdio upgrade
-// and returns the raw connection after the 101: newline-delimited traffic
-// both ways. A new relay to an instance restarts its process. The router's
-// 409 instance_env_required is answered once with env (X-OP-Instance-Env), so
-// the instance is created with it. Errors: *ErrAgentUnavailable (a 503, its
-// reason passed through, or a reason the gateway could tell) and
-// ErrAgentUnsupported (the agent lacks workload_agent).
-func (a agentRelay) Dial(ctx context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, error) {
+// and returns the raw connection after the 101, with the agent process's boot
+// id: newline-delimited traffic both ways. A new relay to an instance restarts
+// its process. The router's 409 instance_env_required is answered once with
+// env (X-OP-Instance-Env), so the instance is created with it. Errors:
+// *ErrAgentUnavailable (a 503, its reason passed through, or a reason the
+// gateway could tell) and ErrAgentUnsupported (the agent lacks
+// workload_agent).
+func (a agentRelay) Dial(ctx context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error) {
 	target, err := a.target(ctx, containerID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	conn, err := mcpgw.DialInstanceRelay(ctx, target, instanceKey, env)
+	conn, boot, err := mcpgw.DialInstanceRelay(ctx, target, instanceKey, env)
 	if err != nil {
-		return nil, asAgentError(err)
+		return nil, "", asAgentError(err)
 	}
-	return conn, nil
+	return conn, boot, nil
 }
 
 // StopInstance sends DELETE <router>/c/<id>/u/<key>: the router closes the
@@ -114,4 +129,90 @@ func (a agentRelay) StopInstance(ctx context.Context, containerID, instanceKey s
 		return err
 	}
 	return asAgentError(mcpgw.StopInstance(ctx, target, instanceKey))
+}
+
+// probeTarget is the router of containerID for a call that needs feature of
+// its server's agent. A route the gateway cannot resolve because the agent is
+// not connected or not usable is ErrRouterUnreachable; a missing feature is
+// unsupported, checked before any request to the router.
+func (a agentRelay) probeTarget(ctx context.Context, containerID, feature string, unsupported error) (mcpgw.RouterTarget, error) {
+	target, c, err := a.targetOf(ctx, containerID)
+	var unavailable *ErrAgentUnavailable
+	switch {
+	case errors.As(err, &unavailable):
+		return mcpgw.RouterTarget{}, fmt.Errorf("%w: %w", acphub.ErrRouterUnreachable, err)
+	case err != nil:
+		return mcpgw.RouterTarget{}, err
+	}
+	if !a.s.AgentFeatures.Has(c.ServerID, feature) {
+		return mcpgw.RouterTarget{}, unsupported
+	}
+	return target, nil
+}
+
+// probeError maps the router client's errors of a probe: a 404 is
+// acphub.ErrInstanceGone, a 503 or no answer acphub.ErrRouterUnreachable.
+func probeError(err error) error {
+	var un *mcpgw.UnavailableError
+	switch {
+	case errors.Is(err, mcpgw.ErrInstanceNotFound):
+		return fmt.Errorf("%w: %w", acphub.ErrInstanceGone, err)
+	case errors.As(err, &un):
+		return fmt.Errorf("%w: %w", acphub.ErrRouterUnreachable, err)
+	}
+	return err
+}
+
+// LastStderr reads GET <router>/c/<id>/u/<key>/last-stderr: the masked stderr
+// tail of the instance, whether it was read from the running instance, and the
+// boot id of the answering agent process. The boot id comes back with
+// acphub.ErrInstanceGone too. The caller's ctx bounds the call.
+func (a agentRelay) LastStderr(ctx context.Context, containerID, instanceKey string) (acphub.Tail, error) {
+	target, err := a.probeTarget(ctx, containerID, agentFeatureInstanceLastStderr, acphub.ErrRelayUnsupported)
+	if err != nil {
+		return acphub.Tail{}, err
+	}
+	res, err := mcpgw.InstanceLastStderr(ctx, target, instanceKey)
+	if err != nil {
+		return acphub.Tail{BootID: res.BootID}, probeError(err)
+	}
+	return acphub.Tail{Text: res.Text, BootID: res.BootID, Live: res.Live}, nil
+}
+
+// MaskInstance pushes vault values to the log masker of the live instance
+// (POST <router>/c/<id>/u/<key>/mask) and returns how many the masker holds
+// now. portal.ErrMaskUnsupported when the agent lacks instance_mask,
+// acphub.ErrInstanceGone for a 404, acphub.ErrRouterUnreachable for a 503 or no
+// answer, mcpgw.ErrMaskLimit when the masker is full.
+func (a agentRelay) MaskInstance(ctx context.Context, containerID, instanceKey string, values []mcpgw.MaskValue) (int, error) {
+	target, err := a.probeTarget(ctx, containerID, agentFeatureInstanceMask, portal.ErrMaskUnsupported)
+	if err != nil {
+		return 0, err
+	}
+	res, err := mcpgw.MaskInstance(ctx, target, instanceKey, values)
+	if err != nil {
+		return 0, probeError(err)
+	}
+	return res.Masked, nil
+}
+
+// agentInstanceMasker is the portal's InstanceMasker: it hands a released
+// vault value to agentRelay.MaskInstance.
+type agentInstanceMasker struct{ relay agentRelay }
+
+// InstanceMasker returns the masker to wire into portal.Service.SetInstanceMasker.
+func (s *Server) InstanceMasker() portal.InstanceMasker {
+	return agentInstanceMasker{relay: agentRelay{s: s}}
+}
+
+func (m agentInstanceMasker) MaskInstance(ctx context.Context, containerID, instanceKey string, values []portal.MaskValue) (int, error) {
+	return m.relay.MaskInstance(ctx, containerID, instanceKey, toMCPMaskValues(values))
+}
+
+func toMCPMaskValues(values []portal.MaskValue) []mcpgw.MaskValue {
+	out := make([]mcpgw.MaskValue, len(values))
+	for i, v := range values {
+		out[i] = mcpgw.MaskValue{Name: v.Name, Value: v.Value}
+	}
+	return out
 }

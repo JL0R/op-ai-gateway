@@ -146,13 +146,13 @@ func newChatFakeRelay() *chatFakeRelay {
 	return &chatFakeRelay{prompts: make(chan acp.PromptRequest, 16), canceled: make(chan struct{}, 1)}
 }
 
-func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]string) (io.ReadWriteCloser, error) {
+func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]string) (io.ReadWriteCloser, string, error) {
 	r.mu.Lock()
 	hook := r.dialHook
 	r.mu.Unlock()
 	if hook != nil {
 		if err := hook(); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	hubSide, agentSide := net.Pipe()
@@ -165,7 +165,11 @@ func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]stri
 	r.agents = append(r.agents, a)
 	r.mu.Unlock()
 	a.conn = acp.NewConn(agentSide, a, acp.Options{})
-	return hubSide, nil
+	return hubSide, "", nil
+}
+
+func (r *chatFakeRelay) LastStderr(context.Context, string, string) (acphub.Tail, error) {
+	return acphub.Tail{}, acphub.ErrRelayUnsupported
 }
 
 func (r *chatFakeRelay) StopInstance(context.Context, string, string) error {

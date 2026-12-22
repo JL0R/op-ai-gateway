@@ -277,7 +277,8 @@ func (rt *router) serveStdio(w http.ResponseWriter, req *http.Request, target st
 		conn = rt.track(conn)
 	}
 	_ = conn.SetDeadline(time.Time{})
-	head := "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + stdioUpgradeToken + "\r\n\r\n"
+	head := "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + stdioUpgradeToken +
+		"\r\n" + HeaderBootID + ": " + bootID + "\r\n\r\n"
 	if _, err := io.WriteString(conn, head); err != nil {
 		_ = conn.Close()
 		rel.end(false)
