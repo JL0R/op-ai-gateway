@@ -3079,6 +3079,11 @@ func TestMirrorDirRequiresStorageDir(t *testing.T) {
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "mirror_dir") {
 		t.Errorf("mirror_dir without a storage dir: Validate() = %v, want an error naming mirror_dir", err)
 	}
+	c.StorageAreasDir = filepath.Join(t.TempDir(), "areas")
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "mirror_dir") {
+		t.Errorf("mirror_dir with only storage_areas_dir: Validate() = %v, want an error naming mirror_dir", err)
+	}
+	c.StorageAreasDir = ""
 	c.StorageBinariesDir = filepath.Join(t.TempDir(), "bin")
 	if err := c.Validate(); err != nil {
 		t.Errorf("mirror_dir with a storage binaries dir: Validate() = %v", err)

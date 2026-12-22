@@ -739,7 +739,7 @@ type TelemetrySample struct {
 
 // DiskSample is one volume of a telemetry sample. Dirs holds only the wire kind
 // names (storage_binaries, storage_models, install_binaries, install_models,
-// storage_mirror), never paths. Volume is the mount point / drive, or
+// storage_mirror, storage_areas), never paths. Volume is the mount point / drive, or
 // "unresolved:<kind>" when the agent could not resolve it.
 // ReadBytes/WriteBytes are cumulative device counters (nil = unknown);
 // consumers derive rates.

@@ -1890,8 +1890,8 @@ func (c Config) Validate() error {
 	if c.WorkloadDockerMemoryReserveMB < 0 {
 		return fmt.Errorf("workload_docker_memory_reserve_mb must not be negative, got %d", c.WorkloadDockerMemoryReserveMB)
 	}
-	if c.MirrorConfigured() && !c.StorageConfigured() {
-		return fmt.Errorf("mirror_dir needs storage_binaries_dir or storage_models_dir: the mirror is served by the storage server")
+	if c.MirrorConfigured() && c.StorageBinariesDir == "" && c.StorageModelsDir == "" {
+		return fmt.Errorf("mirror_dir needs storage_binaries_dir or storage_models_dir (storage_areas_dir alone does not serve a mirror): the mirror is served by the storage server")
 	}
 	if err := c.validateDirOverlap(); err != nil {
 		return err

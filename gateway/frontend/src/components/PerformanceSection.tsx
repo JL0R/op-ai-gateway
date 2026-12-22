@@ -170,6 +170,8 @@ function diskKindLabel(t: Translation, kind: string): string {
       return t.serverPerfDiskKindStorageBinaries;
     case 'storage_models':
       return t.serverPerfDiskKindStorageModels;
+    case 'storage_areas':
+      return t.serverPerfDiskKindStorageAreas;
     case 'install_binaries':
       return t.serverPerfDiskKindInstallBinaries;
     case 'install_models':

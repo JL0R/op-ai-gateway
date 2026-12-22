@@ -182,7 +182,7 @@ const maxDiskReports = 16
 var diskDirKinds = map[string]struct{}{
 	"storage_binaries": {}, "storage_models": {},
 	"install_binaries": {}, "install_models": {},
-	"storage_mirror": {},
+	"storage_mirror": {}, "storage_areas": {},
 }
 
 // knownDiskDirs keeps the known dir kinds of one disk report, in order, with
