@@ -29,7 +29,8 @@ func TestStderrTailFiltersAndCaps(t *testing.T) {
 	// An odd last chunk shifts the 4 KiB cut into the middle of a rune.
 	hub.write("a", streamStderr, []byte("x"), sm)
 	hub.event("a", eventExited, nil)
-	text, truncated, ok, err := hub.lastStderr(context.Background(), "a")
+	tl, ok, err := hub.lastStderr(context.Background(), "a")
+	text, truncated := tl.Text, tl.Truncated
 	if err != nil || !ok {
 		t.Fatalf("lastStderr: ok=%v err=%v", ok, err)
 	}
@@ -47,10 +48,13 @@ func TestStderrTailFiltersAndCaps(t *testing.T) {
 	// Short stderr: all of it, not truncated.
 	hub.configure("b", nil, "")
 	hub.write("b", streamStderr, []byte("fatal: boom\n"), hub.newStreamMask("b"))
-	if text, truncated, _, _ := hub.lastStderr(context.Background(), "b"); text != "fatal: boom\n" || truncated {
-		t.Fatalf("short tail = %q truncated=%v", text, truncated)
+	if tl, _, _ := hub.lastStderr(context.Background(), "b"); tl.Text != "fatal: boom\n" || tl.Truncated || !tl.Live {
+		t.Fatalf("short tail = %+v", tl)
 	}
 }
+
+// tailText is the text of an InstanceLastStderr answer.
+func tailText(t StderrTail, err error) (string, error) { return t.Text, err }
 
 // instanceWithStderr starts agent instance key of definition "ag" whose stderr
 // attach is the returned stream.
@@ -79,9 +83,12 @@ func TestTailIncludesOutputWrittenJustBeforeExit(t *testing.T) {
 	if err := h.r.StopInstance(context.Background(), "ag", key); err != nil {
 		t.Fatal(err)
 	}
-	text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key)
-	if err != nil || !strings.Contains(text, "fatal: boom") {
-		t.Fatalf("tail = %q, err = %v", text, err)
+	tl, err := h.r.InstanceLastStderr(context.Background(), "ag", key)
+	if err != nil || !strings.Contains(tl.Text, "fatal: boom") {
+		t.Fatalf("tail = %q, err = %v", tl.Text, err)
+	}
+	if tl.Live {
+		t.Fatal("a removed instance's retained tail must not read as live")
 	}
 }
 
@@ -94,7 +101,7 @@ func TestTailIncludesOutputWrittenWhileStopping(t *testing.T) {
 	if err := h.r.StopInstance(context.Background(), "ag", key); err != nil {
 		t.Fatal(err)
 	}
-	text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key)
+	text, err := tailText(h.r.InstanceLastStderr(context.Background(), "ag", key))
 	if err != nil || !strings.Contains(text, "fatal: late") {
 		t.Fatalf("tail = %q, err = %v", text, err)
 	}
@@ -112,11 +119,11 @@ func TestRetainedTailExpiresAfter60s(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.adv(59 * time.Second)
-	if text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key); err != nil || !strings.Contains(text, "gone soon") {
+	if text, err := tailText(h.r.InstanceLastStderr(context.Background(), "ag", key)); err != nil || !strings.Contains(text, "gone soon") {
 		t.Fatalf("at 59 s: %q, %v", text, err)
 	}
 	h.adv(2 * time.Second)
-	if _, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key); !errors.Is(err, ErrNotFound) {
+	if _, err := h.r.InstanceLastStderr(context.Background(), "ag", key); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("at 61 s: err = %v, want ErrNotFound", err)
 	}
 }
@@ -132,7 +139,7 @@ func TestRetainedTailsCappedAt256(t *testing.T) {
 		hub.mu.Unlock()
 	}
 	get := func(i int) bool {
-		_, _, ok, _ := hub.lastStderr(context.Background(), InstanceID("ag", ikey(i)))
+		_, ok, _ := hub.lastStderr(context.Background(), InstanceID("ag", ikey(i)))
 		return ok
 	}
 	if get(0) {
@@ -154,7 +161,7 @@ func TestTailIsMasked(t *testing.T) {
 	if err := h.r.StopInstance(context.Background(), "ag", key); err != nil {
 		t.Fatal(err)
 	}
-	text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key)
+	text, err := tailText(h.r.InstanceLastStderr(context.Background(), "ag", key))
 	if err != nil || strings.Contains(text, "s3cr3t-value") || !strings.Contains(text, "${secret:TOKEN}") {
 		t.Fatalf("tail = %q, err = %v", text, err)
 	}
@@ -165,10 +172,10 @@ func TestLiveInstanceTailAndUnknownKey(t *testing.T) {
 	h, st := instanceWithStderr(t, key, nil)
 	st.write(t, muxFrame(2, "warming up\n"))
 	h.waitFor("stderr recorded", func() bool { return h.retained(InstanceID("ag", key), "warming up") })
-	if text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key); err != nil || text != "warming up\n" {
-		t.Fatalf("live tail = %q, %v", text, err)
+	if tl, err := h.r.InstanceLastStderr(context.Background(), "ag", key); err != nil || tl.Text != "warming up\n" || !tl.Live {
+		t.Fatalf("live tail = %+v, %v", tl, err)
 	}
-	if _, _, err := h.r.InstanceLastStderr(context.Background(), "ag", ikey(9)); !errors.Is(err, ErrNotFound) {
+	if _, err := h.r.InstanceLastStderr(context.Background(), "ag", ikey(9)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown key: %v", err)
 	}
 }
@@ -191,26 +198,28 @@ func TestRouterLastStderr(t *testing.T) {
 	}
 	st.write(t, muxFrame(2, "fatal: boom\n"))
 	h.waitFor("recorded", func() bool { return h.retained(InstanceID("ag", key), "fatal: boom") })
-	check := func(when string) {
+	check := func(when string, live bool) {
 		t.Helper()
 		resp, body := get(http.MethodGet, "/c/ag/u/"+key+"/last-stderr")
 		var out struct {
 			Text      string `json:"text"`
 			Truncated bool   `json:"truncated"`
+			Live      *bool  `json:"live"`
 		}
-		if resp.StatusCode != 200 || json.Unmarshal([]byte(body), &out) != nil || !strings.Contains(out.Text, "fatal: boom") || out.Truncated {
+		if resp.StatusCode != 200 || json.Unmarshal([]byte(body), &out) != nil || !strings.Contains(out.Text, "fatal: boom") || out.Truncated ||
+			out.Live == nil || *out.Live != live {
 			t.Fatalf("%s: %d %s", when, resp.StatusCode, body)
 		}
 		if resp.Header.Get(HeaderBootID) == "" {
 			t.Fatalf("%s: no boot id header", when)
 		}
 	}
-	check("live")
+	check("live", true)
 	resp, _ := get(http.MethodDelete, "/c/ag/u/"+key)
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("delete: %d", resp.StatusCode)
 	}
-	check("after removal")
+	check("after removal", false)
 	resp, body := get(http.MethodGet, "/c/ag/u/"+ikey(9)+"/last-stderr")
 	if resp.StatusCode != 404 || !strings.Contains(body, "instance_not_found") || resp.Header.Get(HeaderBootID) != BootID() {
 		t.Fatalf("unknown key: %d %s boot id %q", resp.StatusCode, body, resp.Header.Get(HeaderBootID))
@@ -273,7 +282,7 @@ func TestRecreatedKeyDuringDrainStartsFresh(t *testing.T) {
 	}
 	got := make(chan res, 1)
 	go func() {
-		text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key)
+		text, err := tailText(h.r.InstanceLastStderr(context.Background(), "ag", key))
 		got <- res{text, err}
 	}()
 	h.mustInstance("ag", key, env).release()
@@ -289,7 +298,7 @@ func TestRecreatedKeyDuringDrainStartsFresh(t *testing.T) {
 	streams[0].write(t, muxFrame(2, "old: late\n"))
 	streams[1].write(t, muxFrame(2, "new: hello\n"))
 	h.waitFor("new line", func() bool { return h.retained(id, "new: hello") })
-	if text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key); err != nil || text != "new: hello\n" {
+	if text, err := tailText(h.r.InstanceLastStderr(context.Background(), "ag", key)); err != nil || text != "new: hello\n" {
 		t.Fatalf("new instance tail = %q, %v", text, err)
 	}
 	h.r.logs.mu.Lock()
@@ -310,7 +319,7 @@ func TestRecreatedKeyDuringDrainStartsFresh(t *testing.T) {
 	// The superseded drain's closure runs once the old follower is done; it
 	// must not retain or delete what now belongs to the new instance.
 	time.Sleep(logTailGrace + 100*time.Millisecond)
-	if text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key); err != nil || text != "new: hello\n" {
+	if text, err := tailText(h.r.InstanceLastStderr(context.Background(), "ag", key)); err != nil || text != "new: hello\n" {
 		t.Fatalf("after the old drain ended: tail = %q, %v", text, err)
 	}
 	h.r.logs.mu.Lock()
@@ -324,7 +333,7 @@ func TestRecreatedKeyDuringDrainStartsFresh(t *testing.T) {
 	if err := h.r.StopInstance(context.Background(), "ag", key); err != nil {
 		t.Fatal(err)
 	}
-	text, _, err := h.r.InstanceLastStderr(context.Background(), "ag", key)
+	text, err := tailText(h.r.InstanceLastStderr(context.Background(), "ag", key))
 	if err != nil || text != "new: hello\n" {
 		t.Fatalf("tail after the second removal = %q, %v", text, err)
 	}
@@ -365,9 +374,9 @@ func TestLastStderrWaitIsCapped(t *testing.T) {
 	hub.draining["a"] = &drain{done: make(chan struct{})} // a drain that never ends
 	hub.mu.Unlock()
 	start := time.Now()
-	text, _, ok, err := hub.lastStderr(context.Background(), "a")
-	if err != nil || !ok || text != "so far\n" {
-		t.Fatalf("text=%q ok=%v err=%v", text, ok, err)
+	tl, ok, err := hub.lastStderr(context.Background(), "a")
+	if err != nil || !ok || tl.Text != "so far\n" || tl.Live {
+		t.Fatalf("text=%q ok=%v err=%v", tl.Text, ok, err)
 	}
 	if d := time.Since(start); d < 15*time.Millisecond || d > time.Second {
 		t.Fatalf("waited %v, want about the cap", d)

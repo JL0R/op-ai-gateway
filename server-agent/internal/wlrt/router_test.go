@@ -57,8 +57,8 @@ func (f *fakeEnsurer) StopInstance(_ context.Context, id, key string) error {
 	return f.stopErr
 }
 
-func (f *fakeEnsurer) InstanceLastStderr(context.Context, string, string) (string, bool, error) {
-	return f.lastText, false, f.lastErr
+func (f *fakeEnsurer) InstanceLastStderr(context.Context, string, string) (StderrTail, error) {
+	return StderrTail{Text: f.lastText}, f.lastErr
 }
 
 func (f *fakeEnsurer) AddInstanceMask(context.Context, string, string, []MaskValue) (int, error) {

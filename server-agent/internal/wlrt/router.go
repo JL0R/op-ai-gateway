@@ -27,7 +27,7 @@ type ensurer interface {
 	Route(id string) RouteInfo
 	OpenStdio(ctx context.Context, target string) (*stdioRelay, error)
 	StopInstance(ctx context.Context, id, key string) error
-	InstanceLastStderr(ctx context.Context, id, key string) (text string, truncated bool, err error)
+	InstanceLastStderr(ctx context.Context, id, key string) (StderrTail, error)
 	AddInstanceMask(ctx context.Context, id, key string, values []MaskValue) (masked int, err error)
 }
 
@@ -251,14 +251,15 @@ func (rt *router) serveLastStderr(w http.ResponseWriter, req *http.Request, rq r
 		writeCode(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, "")
 		return
 	}
-	text, truncated, err := rt.rt.InstanceLastStderr(req.Context(), rq.id, rq.key)
+	tail, err := rt.rt.InstanceLastStderr(req.Context(), rq.id, rq.key)
 	switch {
 	case err == nil:
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(struct {
 			Text      string `json:"text"`
 			Truncated bool   `json:"truncated"`
-		}{text, truncated})
+			Live      bool   `json:"live"`
+		}{tail.Text, tail.Truncated, tail.Live})
 	case errors.Is(err, ErrNotFound):
 		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
 	default:

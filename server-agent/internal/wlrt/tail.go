@@ -122,14 +122,25 @@ func (h *logHub) supersedeDrainLocked(id string) {
 	d.finish()
 }
 
+// StderrTail is the stderr tail of an agent instance. Live says it comes from
+// the ring of the running instance; false is the tail of a removed one (kept
+// for tailRetention, or the ring of one whose follower is still draining).
+type StderrTail struct {
+	Text      string
+	Truncated bool
+	Live      bool
+}
+
 // lastDrainWait caps how long a read waits for a pending drain: the gateway
 // gives its probe 2 s, and a read that outlasts it counts as no answer.
 var lastDrainWait = time.Second
 
 // lastStderr answers from the live ring when the instance still has one, else
 // from a retained tail that has not expired. While the follower of a removed
-// instance still drains, it waits for the drain, so the last output is in.
-func (h *logHub) lastStderr(ctx context.Context, id string) (text string, truncated, ok bool, err error) {
+// instance still drains, it waits for the drain, so the last output is in; a
+// read the wait cap cuts short answers from the ring as it is, not live (the
+// instance is removed).
+func (h *logHub) lastStderr(ctx context.Context, id string) (tail StderrTail, ok bool, err error) {
 	h.mu.Lock()
 	d := h.draining[id]
 	h.mu.Unlock()
@@ -140,25 +151,26 @@ func (h *logHub) lastStderr(ctx context.Context, id string) (text string, trunca
 		case <-d.done:
 		case <-t.C: // answer from the ring as it is
 		case <-ctx.Done():
-			return "", false, false, ctx.Err()
+			return StderrTail{}, false, ctx.Err()
 		}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if l := h.logs[id]; l != nil {
-		text, truncated = stderrTailLocked(l)
-		return text, truncated, true, nil
+		tail.Text, tail.Truncated = stderrTailLocked(l)
+		tail.Live = h.draining[id] == nil
+		return tail, true, nil
 	}
 	t, found := h.tails[id]
 	if !found {
-		return "", false, false, nil
+		return StderrTail{}, false, nil
 	}
 	if !h.now().Before(t.until) {
 		delete(h.tails, id)
 		h.dropTailOrderLocked(id)
-		return "", false, false, nil
+		return StderrTail{}, false, nil
 	}
-	return t.text, t.truncated, true, nil
+	return StderrTail{Text: t.text, Truncated: t.truncated}, true, nil
 }
 
 // retainInstanceLog ends the log of a removed instance (owner only). The
@@ -208,15 +220,15 @@ func (r *Runtime) retainInstanceLog(c *ctr) {
 }
 
 // InstanceLastStderr returns the masked stderr tail of agent definition id's
-// instance key: from its live log, or, for a minute after the instance was
-// removed, the tail kept then. ErrNotFound when there is neither.
-func (r *Runtime) InstanceLastStderr(ctx context.Context, id, key string) (text string, truncated bool, err error) {
-	text, truncated, ok, err := r.logs.lastStderr(ctx, InstanceID(id, key))
+// instance key: from its live log (Live), or, for a minute after the instance
+// was removed, the tail kept then. ErrNotFound when there is neither.
+func (r *Runtime) InstanceLastStderr(ctx context.Context, id, key string) (StderrTail, error) {
+	tail, ok, err := r.logs.lastStderr(ctx, InstanceID(id, key))
 	switch {
 	case err != nil:
-		return "", false, err
+		return StderrTail{}, err
 	case !ok:
-		return "", false, ErrNotFound
+		return StderrTail{}, ErrNotFound
 	}
-	return text, truncated, nil
+	return tail, nil
 }
