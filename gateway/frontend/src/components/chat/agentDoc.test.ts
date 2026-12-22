@@ -163,6 +163,17 @@ describe('tool content', () => {
     expect(text).toContain('+c');
     expect(text).toContain(' a');
   });
+  it('marks a terminal with its id, or bare without one, and skips empty items', () => {
+    expect(toolContentText([{ type: 'terminal', terminalId: 't1' }])).toBe('[terminal: t1]');
+    expect(toolContentText([{ type: 'terminal' }])).toBe('[terminal]');
+    expect(
+      toolContentText([
+        'not an object',
+        { type: 'content', content: { type: 'text', text: '' } },
+        { type: 'text', text: 'bare block' },
+      ]),
+    ).toBe('bare block');
+  });
   it('shows a diff of a new file as additions only', () => {
     expect(diffText({ path: 'n.txt', newText: 'x' })).toContain('+x');
   });

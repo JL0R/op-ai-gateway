@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PortalApiError, type VaultEntry, type VaultEntryRequest } from '../api';
 import { messages } from '../i18n';
 import { ToastProvider } from './shared/ToastProvider';
-import { VaultEntryEditor, vaultReleaseConsistent } from './VaultEntryEditor';
+import { VaultEntryEditor, vaultKindHelp, vaultReleaseConsistent } from './VaultEntryEditor';
 
 afterEach(cleanup);
 
@@ -39,6 +39,12 @@ function makeEntry(over: Partial<VaultEntry> = {}): VaultEntry {
 
 describe.each(['de', 'en'] as const)('VaultEntryEditor [%s]', (locale) => {
   const t = messages[locale];
+
+  it('explains each kind in the kind field', () => {
+    expect(vaultKindHelp(t, 'git')).toBe(t.vaultKindGitHelp);
+    expect(vaultKindHelp(t, 'http')).toBe(t.vaultKindHttpHelp);
+    expect(vaultKindHelp(t, 'secret')).toBe(t.vaultKindSecretHelp);
+  });
 
   function renderEditor(
     entry: VaultEntry | null,

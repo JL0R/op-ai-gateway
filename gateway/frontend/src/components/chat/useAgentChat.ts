@@ -68,11 +68,12 @@ function settingsOf(content: unknown): AgentChatSettings {
   const raw = (content as { settings?: Record<string, unknown> } | null)?.settings ?? {};
   const s = (k: string) => (typeof raw[k] === 'string' ? (raw[k] as string) : '');
   const repo = raw.repo as { url?: unknown; ref?: unknown } | undefined;
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
   return {
     templateId: s('agent_template_id'),
     sessionId: s('agent_session_id'),
     tokenId: s('run_as_token_id'),
-    repo: repo ? { url: String(repo.url ?? ''), ref: String(repo.ref ?? '') } : null,
+    repo: repo ? { url: text(repo.url), ref: text(repo.ref) } : null,
     vaultIds: Array.isArray(raw.vault_entry_ids)
       ? (raw.vault_entry_ids as unknown[]).filter((v): v is string => typeof v === 'string')
       : [],
@@ -277,11 +278,7 @@ export function useAgentChat(
     };
     const onRequest = (kind: AgentPending['kind']) => (e: Event) => {
       const d = JSON.parse((e as MessageEvent).data) as { request_id: string; params: unknown };
-      setPending((prev) =>
-        prev.some((p) => p.requestId === d.request_id)
-          ? prev
-          : [...prev, { requestId: d.request_id, kind, params: d.params }],
-      );
+      setPending((prev) => withPending(prev, { requestId: d.request_id, kind, params: d.params }));
     };
     const onResolved = (e: Event) => {
       const d = JSON.parse((e as MessageEvent).data) as { request_id: string };
@@ -338,7 +335,7 @@ export function useAgentChat(
       // fresh snapshot. The browser reconnects a dropped connection by itself; a CLOSED one
       // (an HTTP error answer) is reopened here, a few times.
       es.onerror = () => {
-        if (finished || disposed || !es || es.readyState !== EventSource.CLOSED) return;
+        if (finished || disposed || es?.readyState !== EventSource.CLOSED) return;
         es.close();
         if (failures++ >= MAX_RECONNECTS) {
           setStreamLost(true);
@@ -527,7 +524,14 @@ function isPromptEcho(turn: AgentTurn | null, update: unknown): boolean {
   if ((update as { sessionUpdate?: unknown } | null)?.sessionUpdate !== 'user_message_chunk') {
     return false;
   }
-  return !turn || !turn.messages.some((m) => m.role === 'assistant');
+  return !turn?.messages.some((m) => m.role === 'assistant');
+}
+
+// The pending requests with one more: a request already listed (a replay after a reconnect)
+// is not added twice.
+function withPending(prev: AgentPending[], request: AgentPending): AgentPending[] {
+  if (prev.some((p) => p.requestId === request.requestId)) return prev;
+  return [...prev, request];
 }
 
 export { isEnded as agentSessionEnded };

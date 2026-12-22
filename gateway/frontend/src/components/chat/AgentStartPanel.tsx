@@ -27,6 +27,14 @@ export function agentParentTokens(tokens: PortalToken[], templateId: string): Po
   );
 }
 
+// The parent token field's helper text: the refusal after a start without a token, a
+// hint when no token may be the parent, else the field's help.
+export function parentTokenHelp(t: Translation, refused: boolean, parentCount: number): string {
+  if (refused) return t.agentStartTokenRequired;
+  if (parentCount === 0) return t.agentStartNoToken;
+  return t.agentStartParentTokenHelp;
+}
+
 export function AgentStartPanel({
   t,
   template,
@@ -137,13 +145,7 @@ export function AgentStartPanel({
         label={t.agentStartParentToken}
         value={tokenId}
         error={refused}
-        helperText={
-          refused
-            ? t.agentStartTokenRequired
-            : parents.length === 0
-              ? t.agentStartNoToken
-              : t.agentStartParentTokenHelp
-        }
+        helperText={parentTokenHelp(t, refused, parents.length)}
         onChange={(e) => chooseToken(e.target.value)}
       >
         {parents.map((p) => (

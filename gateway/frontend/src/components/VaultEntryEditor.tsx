@@ -36,6 +36,56 @@ export function vaultReleaseConsistent(kind: VaultKind, release: boolean, env: s
   return release || (kind !== 'secret' && env === '');
 }
 
+// The helper text of the kind select: what an entry of that kind does.
+export function vaultKindHelp(t: Translation, kind: VaultKind): string {
+  if (kind === 'git') return t.vaultKindGitHelp;
+  if (kind === 'http') return t.vaultKindHttpHelp;
+  return t.vaultKindSecretHelp;
+}
+
+// The form state a save sends (VaultEntryEditor's fields).
+interface VaultDraft {
+  editing: boolean;
+  name: string;
+  kind: VaultKind;
+  host: string;
+  pathPrefix: string;
+  username: string;
+  allowPush: boolean;
+  baseUrl: string;
+  headerName: string;
+  headerPrefix: string;
+  allowPrivate: boolean;
+  release: boolean;
+  releaseEnv: string;
+  // The new value, sent only when valueRequired (a create, or a replace).
+  value: string;
+  valueRequired: boolean;
+}
+
+// The request body of a save: the fields of the other kinds go out empty, the name
+// only on create (it cannot change).
+function vaultEntryBody(d: VaultDraft): VaultEntryRequest {
+  const git = d.kind === 'git';
+  const http = d.kind === 'http';
+  const out: VaultEntryRequest = {
+    ...(d.editing ? {} : { name: d.name }),
+    kind: d.kind,
+    host: git ? d.host.trim() : '',
+    path_prefix: git ? d.pathPrefix.trim() : '',
+    username: git ? d.username.trim() : '',
+    allow_push: git && d.allowPush,
+    base_url: http ? d.baseUrl.trim() : '',
+    header_name: http ? d.headerName.trim() : '',
+    allow_private_address: d.kind !== 'secret' && d.allowPrivate,
+    release_allowed: d.release,
+    release_env: d.release ? d.releaseEnv.trim() : '',
+  };
+  if (http) out.header_prefix = d.headerPrefix;
+  if (d.valueRequired) out.value = d.value;
+  return out;
+}
+
 // The create/edit form of one vault entry. The stored value is write-only: the
 // form never shows it, only that one is set, with a button to replace it. The
 // agent grants of a saved entry are edited below the form.
@@ -93,22 +143,23 @@ export function VaultEntryEditor({
     (kind !== 'http' || baseUrl.trim() !== '');
 
   function body(): VaultEntryRequest {
-    const out: VaultEntryRequest = {
-      ...(editing ? {} : { name }),
+    return vaultEntryBody({
+      editing,
+      name,
       kind,
-      host: kind === 'git' ? host.trim() : '',
-      path_prefix: kind === 'git' ? pathPrefix.trim() : '',
-      username: kind === 'git' ? username.trim() : '',
-      allow_push: kind === 'git' && allowPush,
-      base_url: kind === 'http' ? baseUrl.trim() : '',
-      header_name: kind === 'http' ? headerName.trim() : '',
-      allow_private_address: kind !== 'secret' && allowPrivate,
-      release_allowed: release,
-      release_env: release ? releaseEnv.trim() : '',
-    };
-    if (kind === 'http') out.header_prefix = headerPrefix;
-    if (valueRequired) out.value = value;
-    return out;
+      host,
+      pathPrefix,
+      username,
+      allowPush,
+      baseUrl,
+      headerName,
+      headerPrefix,
+      allowPrivate,
+      release,
+      releaseEnv,
+      value,
+      valueRequired,
+    });
   }
 
   async function save() {
@@ -152,13 +203,7 @@ export function VaultEntryEditor({
         label={t.vaultKindLabel}
         value={kind}
         onChange={(e) => setKind(e.target.value as VaultKind)}
-        helperText={
-          kind === 'git'
-            ? t.vaultKindGitHelp
-            : kind === 'http'
-              ? t.vaultKindHttpHelp
-              : t.vaultKindSecretHelp
-        }
+        helperText={vaultKindHelp(t, kind)}
         disabled={editing}
         fullWidth
       >

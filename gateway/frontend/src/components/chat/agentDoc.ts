@@ -354,26 +354,35 @@ export function toolContentText(content: unknown): string {
   if (!Array.isArray(content)) return '';
   const parts: string[] = [];
   for (const item of content) {
-    if (!isObj(item)) continue;
-    if (item.type === 'diff') {
-      parts.push(
-        diffText({
-          path: str(item.path),
-          oldText: typeof item.oldText === 'string' ? item.oldText : null,
-          newText: str(item.newText),
-        }),
-      );
-    } else if (item.type === 'terminal') {
-      parts.push(`[terminal${str(item.terminalId) ? `: ${str(item.terminalId)}` : ''}]`);
-    } else if (item.type === 'content') {
-      const text = blockText(item.content);
-      if (text) parts.push(text);
-    } else {
-      const text = blockText(item);
-      if (text) parts.push(text);
-    }
+    const text = toolContentItemText(item);
+    if (text) parts.push(text);
   }
   return parts.join('\n\n');
+}
+
+// The text of one tool content item ('' for one that shows nothing).
+function toolContentItemText(item: unknown): string {
+  if (!isObj(item)) return '';
+  switch (item.type) {
+    case 'diff':
+      return diffText({
+        path: str(item.path),
+        oldText: typeof item.oldText === 'string' ? item.oldText : null,
+        newText: str(item.newText),
+      });
+    case 'terminal':
+      return terminalMarker(str(item.terminalId));
+    case 'content':
+      return blockText(item.content) ?? '';
+    default:
+      return blockText(item) ?? '';
+  }
+}
+
+// The marker a terminal content item shows: "[terminal: <id>]", or "[terminal]" without
+// an id.
+function terminalMarker(id: string): string {
+  return id ? `[terminal: ${id}]` : '[terminal]';
 }
 
 // Whether the content holds a diff (saved under a .diff name).

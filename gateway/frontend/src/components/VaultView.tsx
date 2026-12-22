@@ -45,6 +45,20 @@ export function vaultKindLabel(t: Translation, kind: string): string {
   }
 }
 
+// What an entry targets, for the list: a git entry's host, an http entry's base URL,
+// nothing for a secret.
+export function vaultTarget(r: VaultEntry): string {
+  if (r.kind === 'git') return r.host;
+  if (r.kind === 'http') return r.base_url;
+  return '';
+}
+
+// The release column's sort/filter value: off, on (on demand) or the env name.
+export function vaultReleaseValue(r: VaultEntry): string {
+  if (!r.release_allowed) return 'off';
+  return r.release_env || 'on';
+}
+
 // The vault page: the caller's personal entries (My account) or, with shared, the
 // shared entries of the system admins.
 export function VaultView({
@@ -107,7 +121,7 @@ export function VaultView({
     {
       id: 'target',
       label: t.vaultTargetLabel,
-      value: (r) => (r.kind === 'git' ? r.host : r.kind === 'http' ? r.base_url : ''),
+      value: vaultTarget,
     },
     {
       id: 'value',
@@ -118,7 +132,7 @@ export function VaultView({
     {
       id: 'release',
       label: t.vaultReleaseColumn,
-      value: (r) => (r.release_allowed ? (r.release_env ? r.release_env : 'on') : 'off'),
+      value: vaultReleaseValue,
       render: (r) =>
         r.release_allowed ? r.release_env || t.vaultReleaseOnDemand : t.vaultReleaseOff,
     },

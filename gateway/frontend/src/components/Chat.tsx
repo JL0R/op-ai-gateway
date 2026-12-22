@@ -173,6 +173,60 @@ function textOf(content: ChatContent): string | undefined {
   return textPart?.text;
 }
 
+// What one transcript row of Chat's message map derives from its place in the chat.
+interface ChatRowState {
+  // The text of the user turn an assistant turn answers (a generated image's alt text).
+  promptText: string | undefined;
+  rowStreaming: boolean;
+  rowPlayingOut: boolean;
+  onRowAbortAudio: (() => void) | undefined;
+  toolResults: ChatUiMessage[] | undefined;
+  approvalOpen: boolean;
+}
+
+function chatRowState(
+  messages: ChatUiMessage[],
+  index: number,
+  live: {
+    isLast: boolean;
+    streaming: boolean;
+    audioLive: boolean;
+    stop: () => void;
+    abortAudio: () => void;
+  },
+  stableResults: (id: string, next: ChatUiMessage[]) => ChatUiMessage[],
+): ChatRowState {
+  const message = messages[index];
+  const assistant = message.role === 'assistant';
+  const previous = index > 0 ? messages[index - 1] : undefined;
+  const promptText = assistant && previous?.role === 'user' ? textOf(previous.content) : undefined;
+  const rowStreaming = live.streaming && live.isLast && assistant;
+  const toolResults =
+    assistant && message.toolCalls?.length
+      ? stableResults(message.id, resultsOf(messages, index))
+      : undefined;
+  // The approval controls belong to the chat's open question: not once a later user
+  // turn has denied it, nor while a run is going.
+  const approvalOpen =
+    message.pendingApproval !== undefined &&
+    !live.streaming &&
+    !messages.slice(index + 1).some((m) => m.role === 'user');
+  // The audio controls outlive `streaming`: a completed streamed speech answer commits
+  // (streaming goes false) while its Web-Audio tail is still playing out, and the Mute/
+  // Stop controls must persist until it drains (#281, runAudioLive stays true through
+  // the tail). So gate them on "the last assistant row AND still playing out (streaming
+  // OR the audio is still live)", not on `rowStreaming` alone.
+  const rowPlayingOut = live.isLast && assistant && (live.streaming || live.audioLive);
+  // Abort depends on where the run is: the composer's own Stop (the cancel) while it
+  // still generates, the tail-stop once it has committed and only its tail plays out,
+  // and absent otherwise. A plain if/else-if rather than a nested ternary (Sonar
+  // S3358).
+  let onRowAbortAudio: (() => void) | undefined;
+  if (rowStreaming) onRowAbortAudio = live.stop;
+  else if (rowPlayingOut) onRowAbortAudio = live.abortAudio;
+  return { promptText, rowStreaming, rowPlayingOut, onRowAbortAudio, toolResults, approvalOpen };
+}
+
 // The chat transcript, settings, and stream driver live in ChatStoreProvider
 // (mounted above the view switch in App) so a stream keeps running when the
 // user navigates away and back. This view is a thin presentation layer over
@@ -1279,39 +1333,28 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                   // assistant turn that made the call (tool-call blocks), not as a bubble.
                   if (message.role === 'tool') return null;
                   const handlers = c.handlersFor(message.id);
-                  // The last row shown: tool messages are hidden, so a tool round's own result may
-                  // trail the assistant turn that made the call, and that turn is the live row.
-                  const isLast = index === lastShown;
-                  const previous = index > 0 ? c.messages[index - 1] : undefined;
-                  const promptText =
-                    message.role === 'assistant' && previous?.role === 'user'
-                      ? textOf(previous.content)
-                      : undefined;
-                  const rowStreaming = c.streaming && isLast && message.role === 'assistant';
-                  const toolResults =
-                    message.role === 'assistant' && message.toolCalls?.length
-                      ? stableResults(message.id, resultsOf(c.messages, index))
-                      : undefined;
-                  // The approval controls belong to the chat's open question: not once a later user
-                  // turn has denied it, nor while a run is going.
-                  const approvalOpen =
-                    message.pendingApproval !== undefined &&
-                    !c.streaming &&
-                    !c.messages.slice(index + 1).some((m) => m.role === 'user');
-                  // The audio controls outlive `streaming`: a completed streamed speech answer commits
-                  // (streaming goes false) while its Web-Audio tail is still playing out, and the Mute/
-                  // Stop controls must persist until it drains (#281, runAudioLive stays true through
-                  // the tail). So gate them on "the last assistant row AND still playing out (streaming
-                  // OR the audio is still live)", not on `rowStreaming` alone.
-                  const rowPlayingOut =
-                    isLast && message.role === 'assistant' && (c.streaming || c.runAudioLive);
-                  // Abort depends on where the run is: the composer's own Stop (the cancel) while it
-                  // still generates, the tail-stop once it has committed and only its tail plays out,
-                  // and absent otherwise. A plain if/else-if rather than a nested ternary (Sonar
-                  // S3358).
-                  let onRowAbortAudio: (() => void) | undefined;
-                  if (rowStreaming) onRowAbortAudio = c.stop;
-                  else if (rowPlayingOut) onRowAbortAudio = onAbortAudio;
+                  const {
+                    promptText,
+                    rowStreaming,
+                    rowPlayingOut,
+                    onRowAbortAudio,
+                    toolResults,
+                    approvalOpen,
+                  } = chatRowState(
+                    c.messages,
+                    index,
+                    {
+                      // The last row shown: tool messages are hidden, so a tool round's own result
+                      // may trail the assistant turn that made the call, and that turn is the live
+                      // row.
+                      isLast: index === lastShown,
+                      streaming: c.streaming,
+                      audioLive: c.runAudioLive,
+                      stop: c.stop,
+                      abortAudio: onAbortAudio,
+                    },
+                    stableResults,
+                  );
                   return (
                     <ChatMessage
                       key={message.id}

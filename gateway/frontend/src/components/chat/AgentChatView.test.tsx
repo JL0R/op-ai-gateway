@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PortalApiError, type PortalToken } from '../../api';
 import { messages } from '../../i18n';
 import { AgentChatView } from './AgentChatView';
-import { agentParentTokens } from './AgentStartPanel';
+import { agentParentTokens, parentTokenHelp } from './AgentStartPanel';
 import type { AgentChatApi } from './useAgentChat';
 
 const t = messages.en;
@@ -622,6 +622,13 @@ describe('agent start panel', () => {
       'agt_1',
     );
     expect(list.map((x) => x.id)).toEqual(['tok_1', 'd']);
+  });
+
+  it('helps with the parent token: the refusal first, then a missing token, else the help', () => {
+    expect(parentTokenHelp(t, true, 0)).toBe(t.agentStartTokenRequired);
+    expect(parentTokenHelp(t, true, 2)).toBe(t.agentStartTokenRequired);
+    expect(parentTokenHelp(t, false, 0)).toBe(t.agentStartNoToken);
+    expect(parentTokenHelp(t, false, 2)).toBe(t.agentStartParentTokenHelp);
   });
 
   it('refuses to start without a parent token, then starts with token, repo and vault', async () => {

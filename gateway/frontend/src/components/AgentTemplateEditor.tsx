@@ -33,10 +33,10 @@ const DEFAULT_MEMORY_MB = 1024;
 const DEFAULT_STARTUP_SECONDS = 120;
 const SLUG_RE = /^[a-z0-9-]{2,63}$/;
 // A path segment under /api/portal/agents that a slug must not shadow.
-const RESERVED_SLUGS: readonly string[] = ['sessions'];
+const RESERVED_SLUGS: ReadonlySet<string> = new Set(['sessions']);
 
 export function agentSlugValid(slug: string): boolean {
-  return SLUG_RE.test(slug) && !RESERVED_SLUGS.includes(slug);
+  return SLUG_RE.test(slug) && !RESERVED_SLUGS.has(slug);
 }
 
 // A whole number in [lo, hi] written as plain digits.
@@ -78,7 +78,9 @@ export function containerSpecChanged(
 ): boolean {
   const c = template.container;
   if (!c) return false;
-  const sorted = (m: Record<string, string>) => JSON.stringify(Object.entries(m).sort());
+  // Keys are unique, so ordering the entries by key orders them fully.
+  const sorted = (m: Record<string, string>) =>
+    JSON.stringify(Object.entries(m).sort(([a], [b]) => a.localeCompare(b)));
   return (
     draft.serverId !== c.server_id ||
     draft.image !== c.image ||
@@ -87,6 +89,51 @@ export function containerSpecChanged(
     draft.memoryMb !== c.memory_mb ||
     draft.cpuMillis !== c.cpu_millis
   );
+}
+
+// The server choices: the loaded list plus the template's current server when the
+// list lacks it (it lost docker or the opt-in), so the form still shows it.
+function serverOptionsWith(
+  servers: AgentServerRef[] | null,
+  container: AgentTemplate['container'],
+): AgentServerRef[] {
+  const options = [...(servers ?? [])];
+  if (container && !options.some((s) => s.id === container.server_id)) {
+    options.push({ id: container.server_id, name: container.server_name });
+  }
+  return options;
+}
+
+// Whether every number field of the form is a whole number in its range (cpu may
+// stay empty).
+function draftNumbersValid(n: {
+  maxSessions: string;
+  idle: string;
+  maxSeconds: string;
+  approvalWait: string;
+  taskWait: string;
+  memory: string;
+  startup: string;
+  cpu: string;
+}): boolean {
+  return (
+    wholeInRange(n.maxSessions, 1, 200) &&
+    wholeInRange(n.idle, 1, 7 * 24 * 3600) &&
+    wholeInRange(n.maxSeconds, 60, 30 * 24 * 3600) &&
+    wholeInRange(n.approvalWait, 60, 3500) &&
+    wholeInRange(n.taskWait, 1, 86400) &&
+    wholeInRange(n.memory, 16, 1 << 30) &&
+    wholeInRange(n.startup, 0, 3600) &&
+    (n.cpu.trim() === '' || wholeInRange(n.cpu, 1, 1 << 30))
+  );
+}
+
+// The registry_auth field of a save: '' clears the stored credential, a complete
+// user and token set a new one, anything else (undefined) keeps it.
+function registryAuthField(cleared: boolean, user: string, token: string): string | undefined {
+  if (cleared) return '';
+  if (user.trim() === '' || token === '') return undefined;
+  return JSON.stringify({ username: user.trim(), password: token });
 }
 
 // Create/edit form of one agent template: the template settings (spec 2) and the
@@ -170,25 +217,23 @@ export function AgentTemplateEditor({
     };
   }, [api, t, personal]);
 
-  const serverOptions = [...(servers ?? [])];
-  if (c && !serverOptions.some((s) => s.id === c.server_id)) {
-    serverOptions.push({ id: c.server_id, name: c.server_name });
-  }
+  const serverOptions = serverOptionsWith(servers, c);
   const noServers = servers !== null && serverOptions.length === 0;
   const registryStored = Boolean(c?.registry_auth_set) && !registryCleared;
   const registryPartial =
     !registryCleared && (registryUser.trim() === '') !== (registryToken === '');
   const envDups = duplicateEnvNames(env);
   const slugOk = savedId !== '' || agentSlugValid(slug.trim());
-  const numbersOk =
-    wholeInRange(maxSessions, 1, 200) &&
-    wholeInRange(idle, 1, 7 * 24 * 3600) &&
-    wholeInRange(maxSeconds, 60, 30 * 24 * 3600) &&
-    wholeInRange(approvalWait, 60, 3500) &&
-    wholeInRange(taskWait, 1, 86400) &&
-    wholeInRange(memory, 16, 1 << 30) &&
-    wholeInRange(startup, 0, 3600) &&
-    (cpu.trim() === '' || wholeInRange(cpu, 1, 1 << 30));
+  const numbersOk = draftNumbersValid({
+    maxSessions,
+    idle,
+    maxSeconds,
+    approvalWait,
+    taskWait,
+    memory,
+    startup,
+    cpu,
+  });
   const valid =
     !busy &&
     !noServers &&
@@ -225,13 +270,8 @@ export function AgentTemplateEditor({
       cpu_millis: optionalNumber(cpu),
       startup_timeout_seconds: Number(startup),
     };
-    if (registryCleared) out.registry_auth = '';
-    else if (registryUser.trim() !== '' && registryToken !== '') {
-      out.registry_auth = JSON.stringify({
-        username: registryUser.trim(),
-        password: registryToken,
-      });
-    }
+    const registryAuth = registryAuthField(registryCleared, registryUser, registryToken);
+    if (registryAuth !== undefined) out.registry_auth = registryAuth;
     return out;
   }
 

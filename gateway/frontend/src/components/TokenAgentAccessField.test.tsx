@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useState } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentTemplateRef, VaultEntryRef } from '../api';
 import { messages } from '../i18n';
@@ -204,6 +204,6 @@ describe.each(['de', 'en'] as const)('TokenAgentAccessField [%s]', (locale) => {
         onDraft={vi.fn()}
       />,
     );
-    await waitFor(() => expect(screen.getByText(t.tokenAgentVaultNone)).toBeInTheDocument());
+    expect(await screen.findByText(t.tokenAgentVaultNone)).toBeInTheDocument();
   });
 });

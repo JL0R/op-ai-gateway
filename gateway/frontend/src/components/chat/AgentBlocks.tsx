@@ -136,13 +136,25 @@ export function AgentToolBlock({ t, call }: Readonly<{ t: Translation; call: Age
   );
 }
 
+// The plan's entries with a React key each. ACP plan entries carry no id (the agent
+// resends the whole plan on every change), so the key is the entry's content, prefixed
+// with the count of earlier entries of the same content to keep repeated steps apart.
+export function keyedPlanEntries(plan: AgentPlanEntry[]): { key: string; entry: AgentPlanEntry }[] {
+  const seen = new Map<string, number>();
+  return plan.map((entry) => {
+    const n = seen.get(entry.content) ?? 0;
+    seen.set(entry.content, n + 1);
+    return { key: `${n}:${entry.content}`, entry };
+  });
+}
+
 export function PlanBlock({ t, plan }: Readonly<{ t: Translation; plan: AgentPlanEntry[] }>) {
   return (
     <Box data-testid="agent-plan" sx={{ ...blockSx, p: '8px 12px' }}>
       <Typography sx={{ fontWeight: 700, fontSize: 13 }}>{t.agentPlanTitle}</Typography>
       <Box component="ul" sx={{ m: 0, pl: 0, listStyle: 'none' }}>
-        {plan.map((entry, i) => (
-          <li key={i}>
+        {keyedPlanEntries(plan).map(({ key, entry }) => (
+          <li key={key}>
             <label>
               <input type="checkbox" checked={entry.status === 'completed'} readOnly />{' '}
               <span
