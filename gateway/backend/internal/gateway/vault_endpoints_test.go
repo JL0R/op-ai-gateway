@@ -6,6 +6,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"op-ai-gateway/internal/portal"
 	"strings"
@@ -248,5 +249,43 @@ func TestVaultWritesNeedAManagementPrincipal(t *testing.T) {
 	}
 	if rec := doJSON(t, x.srv, x.owner, http.MethodDelete, item, ""); rec.Code != http.StatusNoContent {
 		t.Fatalf("session DELETE = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// stubMasker answers every push with err and records the pushed values.
+type stubMasker struct {
+	err    error
+	values []portal.MaskValue
+}
+
+func (m *stubMasker) MaskInstance(_ context.Context, _, _ string, values []portal.MaskValue) (int, error) {
+	m.values = append(m.values, values...)
+	return len(values), m.err
+}
+
+func TestVaultReleaseMaskFailed503(t *testing.T) {
+	x := newVaultEnv(t)
+	m := &stubMasker{err: errors.New("router down")}
+	x.svc.SetInstanceMasker(m)
+	rec := x.req(http.MethodGet, "/vault/v1/entries/deploy", x.token, runAgentAddr, "")
+	code, ec := errorCodeAndStatus(t, rec)
+	if code != http.StatusServiceUnavailable || ec != "vault.mask_failed" || strings.Contains(rec.Body.String(), endpointVaultValue) {
+		t.Fatalf("release with a failing masker = %d %s", rec.Code, rec.Body.String())
+	}
+	if len(m.values) != 1 || m.values[0].Name != "deploy" {
+		t.Fatalf("pushed = %+v", m.values)
+	}
+	rows, _ := x.srv.Routes.VaultAccessByEntry(context.Background(), x.entryID, 10)
+	if len(rows) != 1 || rows[0].Outcome != "mask_failed" || rows[0].Bytes != 0 {
+		t.Fatalf("log = %+v", rows)
+	}
+}
+
+// TestAgentInstanceMaskerConvertsValues: the adapter hands the relay the
+// router's mask shape (the relay itself is covered by agent_relay_test.go).
+func TestAgentInstanceMaskerConvertsValues(t *testing.T) {
+	got := toMCPMaskValues([]portal.MaskValue{{Name: "a", Value: "v"}})
+	if len(got) != 1 || got[0].Name != "a" || got[0].Value != "v" {
+		t.Fatalf("converted = %+v", got)
 	}
 }

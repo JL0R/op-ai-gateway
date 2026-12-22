@@ -2503,7 +2503,7 @@ Token create and update bodies and DTOs carry `agent_access` (`none`, `all`, `se
 
 | Path | Methods | Purpose |
 |---|---|---|
-| `/vault/v1/entries/{name}` | GET | `{name, kind, value, version}` of a released entry of the calling session, `Cache-Control: no-store`. Unknown, not selected, not granted, not usable and not released are all `404 vault.not_found` |
+| `/vault/v1/entries/{name}` | GET | `{name, kind, value, version}` of a released entry of the calling session, `Cache-Control: no-store`. Unknown, not selected, not granted, not usable and not released are all `404 vault.not_found`. The value is first added to the log masker of the session's agent instance (a server whose agent declares `instance_mask`); if that fails, or the session is not `ready` or `prompting`, the answer is `503 vault.mask_failed` with no value |
 | `/git/{host}/{path…}` | GET/POST | Git smart HTTP broker (`info/refs?service=git-upload-pack` or `service=git-receive-pack`, `git-upload-pack`, `git-receive-pack`) to `https://<host>/<path>` with the session's `git` entry added; a push needs `allow_push` |
 | `/broker/{entry-name}/{path…}` | any | HTTP broker to the `http` entry's `base_url` + path with its header added |
 | `/acp/{slug}` | GET (WebSocket) | The external ACP endpoint (bearer: a user API token with `agent_access`; never a run token) |
@@ -2527,6 +2527,7 @@ Token create and update bodies and DTOs carry `agent_access` (`none`, `all`, `se
 | 400 | `vault.name_invalid`, `vault.kind_invalid`, `vault.host_invalid`, `vault.base_url_invalid`, `vault.field_invalid`, `vault.release_env_invalid`, `vault.release_required`, `vault.value_required`, `vault.value_too_large`, `vault.entry_not_usable`, `vault.name_ambiguous` | An entry field outside its rule; a selection with an unusable entry or two entries of one name |
 | 403 | `vault.private_address_admin_only` | A private target or `allow_private_address` from a non-system caller |
 | 404 | `vault.not_found` | Unknown entry, or the release miss |
+| 503 | `vault.mask_failed` | An on-demand release could not be masked on the agent instance first (instance gone or unreachable, masker full, or a session that is not ready or prompting); the value is not returned |
 | 409 | `vault.name_taken`, `vault.key_required` | The name exists for that owner; a disk store without the capture key |
 | 400 | `broker.bad_path` | A broker path with an empty segment, dot segment, backslash, encoded slash, control character or malformed escape |
 | 404 | `broker.not_found` | No usable entry, not a git smart HTTP request, or a host the template does not allow |

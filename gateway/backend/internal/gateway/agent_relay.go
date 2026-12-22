@@ -194,3 +194,24 @@ func (a agentRelay) MaskInstance(ctx context.Context, containerID, instanceKey s
 	}
 	return res.Masked, nil
 }
+
+// agentInstanceMasker is the portal's InstanceMasker: it hands a released
+// vault value to agentRelay.MaskInstance.
+type agentInstanceMasker struct{ relay agentRelay }
+
+// InstanceMasker returns the masker to wire into portal.Service.SetInstanceMasker.
+func (s *Server) InstanceMasker() portal.InstanceMasker {
+	return agentInstanceMasker{relay: agentRelay{s: s}}
+}
+
+func (m agentInstanceMasker) MaskInstance(ctx context.Context, containerID, instanceKey string, values []portal.MaskValue) (int, error) {
+	return m.relay.MaskInstance(ctx, containerID, instanceKey, toMCPMaskValues(values))
+}
+
+func toMCPMaskValues(values []portal.MaskValue) []mcpgw.MaskValue {
+	out := make([]mcpgw.MaskValue, len(values))
+	for i, v := range values {
+		out[i] = mcpgw.MaskValue{Name: v.Name, Value: v.Value}
+	}
+	return out
+}

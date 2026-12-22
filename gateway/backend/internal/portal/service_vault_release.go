@@ -9,14 +9,49 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
 	"slices"
+	"time"
 )
 
 // ErrMaskUnsupported: the server's agent cannot mask a vault value in a live
 // agent instance's log (it lacks instance_mask).
 var ErrMaskUnsupported = errors.New("vault: the server's agent cannot mask values in a live instance")
 
-// vaultOutcomeOK is the outcome a successful release writes to the log.
-const vaultOutcomeOK = "ok"
+// ErrVaultMaskFailed: an on-demand release was refused because the value could
+// not be masked in the agent instance's log first (503 vault.mask_failed). The
+// session is not in a state that runs a turn, the instance is gone or
+// unreachable, or its masker is full.
+var ErrVaultMaskFailed = errors.New("vault.mask_failed")
+
+// Outcomes of a release in the access log.
+const (
+	vaultOutcomeOK         = "ok"
+	vaultOutcomeMaskFailed = "mask_failed"
+)
+
+// vaultMaskTimeout bounds the mask push before an on-demand release.
+const vaultMaskTimeout = 5 * time.Second
+
+// MaskValue is one named value to add to an instance's log masker. It mirrors
+// the router's mask entry; portal cannot import the MCP gateway core, so the
+// gateway converts.
+type MaskValue struct {
+	Name  string
+	Value string
+}
+
+// InstanceMasker adds values to the log masker of a live agent instance on its
+// ServerAgent and returns how many the masker holds now. It returns
+// ErrMaskUnsupported when the agent lacks instance_mask. Wired by the gateway.
+type InstanceMasker interface {
+	MaskInstance(ctx context.Context, containerID, instanceKey string, values []MaskValue) (int, error)
+}
+
+// SetInstanceMasker sets (or replaces) the masker a release on demand pushes
+// its value to before returning it. nil, the default, counts as a server
+// without instance_mask: the release proceeds unmasked.
+func (s *Service) SetInstanceMasker(m InstanceMasker) {
+	s.masker = m
+}
 
 // VaultReleaseDTO is the answer of an on-demand release: the one place a value
 // leaves the vault through the API.
@@ -87,8 +122,13 @@ func (s *Service) vaultGrantedTo(ctx context.Context, entryID, templateID string
 
 // vaultLog appends one access row; the row never carries a value.
 func (s *Service) vaultLog(ctx context.Context, e routing.VaultEntry, sess routing.AgentSession, kind string, bytes int) error {
+	return s.vaultLogOutcome(ctx, e, sess, kind, vaultOutcomeOK, bytes)
+}
+
+// vaultLogOutcome appends one access row with an explicit outcome.
+func (s *Service) vaultLogOutcome(ctx context.Context, e routing.VaultEntry, sess routing.AgentSession, kind, outcome string, bytes int) error {
 	return s.routes.AppendVaultAccess(ctx, routing.VaultAccess{
-		EntryID: e.ID, EntryName: e.Name, AgentSessionID: sess.ID, UserID: sess.UserID, Kind: kind, Outcome: vaultOutcomeOK,
+		EntryID: e.ID, EntryName: e.Name, AgentSessionID: sess.ID, UserID: sess.UserID, Kind: kind, Outcome: outcome,
 		Bytes: int64(bytes), At: s.clock().UTC(),
 	})
 }
@@ -164,8 +204,48 @@ func (s *Service) ReleaseOnDemand(ctx context.Context, rc RunContext, name strin
 	if openErr != nil {
 		return VaultReleaseDTO{}, openErr
 	}
+	if err := s.maskBeforeRelease(ctx, match, sess, value); err != nil {
+		return VaultReleaseDTO{}, err
+	}
 	if err := s.vaultLog(ctx, match, sess, routing.VaultAccessReleaseOnDemand, len(value)); err != nil {
 		return VaultReleaseDTO{}, err
 	}
 	return VaultReleaseDTO{Name: match.Name, Kind: match.Kind, Value: value, Version: match.Version}, nil
+}
+
+// maskBeforeRelease runs after a positive release decision and before the
+// value leaves: the instance's router adds the value to its log masker, so the
+// value cannot appear unmasked in the container's stderr log. Only a session in
+// a state that runs a turn (ready, prompting) may release: a recovering session
+// is stored as starting, and an ended one has no instance to hold the value.
+// Every failure except ErrMaskUnsupported (the server's agent lacks
+// instance_mask, or no masker is wired) refuses the release as
+// ErrVaultMaskFailed with an access row of outcome mask_failed and no bytes.
+func (s *Service) maskBeforeRelease(ctx context.Context, e routing.VaultEntry, sess routing.AgentSession, value string) error {
+	if sess.State != routing.AgentStateReady && sess.State != routing.AgentStatePrompting {
+		return s.refuseMaskFailed(ctx, e, sess)
+	}
+	if s.masker == nil {
+		return nil
+	}
+	tpl, err := s.routes.AgentTemplateByID(ctx, sess.TemplateID)
+	if err != nil {
+		return s.refuseMaskFailed(ctx, e, sess)
+	}
+	pushCtx, cancel := context.WithTimeout(ctx, vaultMaskTimeout)
+	defer cancel()
+	_, err = s.masker.MaskInstance(pushCtx, tpl.ContainerID, sess.InstanceKey, []MaskValue{{Name: e.Name, Value: value}})
+	if err == nil || errors.Is(err, ErrMaskUnsupported) {
+		return nil
+	}
+	return s.refuseMaskFailed(ctx, e, sess)
+}
+
+// refuseMaskFailed records the refused release and answers ErrVaultMaskFailed.
+// A failing log write wins: nothing is refused unrecorded either.
+func (s *Service) refuseMaskFailed(ctx context.Context, e routing.VaultEntry, sess routing.AgentSession) error {
+	if err := s.vaultLogOutcome(ctx, e, sess, routing.VaultAccessReleaseOnDemand, vaultOutcomeMaskFailed, 0); err != nil {
+		return err
+	}
+	return ErrVaultMaskFailed
 }

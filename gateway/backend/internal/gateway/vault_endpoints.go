@@ -42,6 +42,7 @@ var vaultErrRows = []errRow{
 	{err: portal.ErrVaultPrivateAdminOnly, status: http.StatusForbidden, code: "vault.private_address_admin_only", msg: "only a system admin may target a private address"},
 	{err: portal.ErrVaultValueTooLarge, status: http.StatusBadRequest, code: "vault.value_too_large", msg: "the value is larger than 16 KiB"},
 	{err: portal.ErrVaultValueRequired, status: http.StatusBadRequest, code: "vault.value_required", msg: "a vault entry needs a non-empty value"},
+	{err: portal.ErrVaultMaskFailed, status: http.StatusServiceUnavailable, code: "vault.mask_failed", msg: "the value could not be masked in the agent instance's log, so it was not released"},
 	{err: portal.ErrAgentNotFound, status: http.StatusNotFound, code: codeAgentNotFound, msg: msgAgentNotFound},
 	{err: portal.ErrResourceGroupNotFound, status: http.StatusNotFound, code: portal.CodeResourceGroupNotFound, msg: msgResourceGroupNotFound},
 }
