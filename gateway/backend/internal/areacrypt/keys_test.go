@@ -142,7 +142,8 @@ type vectors struct {
 	FileID     string    `json:"file_id"`
 	Gear       [4]uint64 `json:"gear_0_3"`
 
-	Sealed sealedVectors `json:"sealed"`
+	Sealed  sealedVectors   `json:"sealed"`
+	Chunker *chunkerVectors `json:"chunker,omitempty"`
 }
 
 // sealedVectors holds one sealed blob per seal kind (hex) with the inputs
@@ -183,6 +184,12 @@ func TestVectors(t *testing.T) {
 			EntryFileID: v.FileID, EntryVersionID: "00112233445566778899aabbccddeeff", EntryPlain: "entry payload",
 			PathFileID: v.FileID, PathPlain: v.Path,
 			CheckpointSeq: 42, CheckpointPlain: "checkpoint doc",
+		}
+		if old, err := os.ReadFile(path); err == nil { // keep the chunker vector
+			var prev vectors
+			if json.Unmarshal(old, &prev) == nil {
+				v.Chunker = prev.Chunker
+			}
 		}
 		s := &v.Sealed
 		s.Chunk = hex.EncodeToString(k.SealChunk(s.ChunkID, []byte(s.ChunkPlain)))
