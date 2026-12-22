@@ -987,6 +987,7 @@ func resolvedConfigAttrs(cfg config.Config) []any {
 		"runtime_allow_installed_binaries", cfg.RuntimeAllowInstalledBinaries,
 		"storage_binaries_dir", cfg.StorageBinariesDir,
 		"storage_models_dir", cfg.StorageModelsDir,
+		"storage_areas_dir", cfg.StorageAreasDir,
 		"install_binaries_dir", cfg.InstallBinariesDir,
 		"install_models_dir", cfg.InstallModelsDir,
 		"workload_allow_native", cfg.WorkloadAllowNative,

@@ -295,6 +295,10 @@ type Config struct {
 	// File or environment only, no flag form.
 	StorageBinariesDir string
 	StorageModelsDir   string
+	// StorageAreasDir is the optional absolute directory of the file-area
+	// store: encrypted per-area chunks and journals. Setting it makes this
+	// agent a storage server for areas (feature area_store).
+	StorageAreasDir    string
 	InstallBinariesDir string
 	InstallModelsDir   string
 	// WorkloadAllowNative, WorkloadAllowDocker and WorkloadAllowQEMU are the
@@ -652,6 +656,7 @@ type fileConfig struct {
 	RuntimeWSLUser     string `json:"runtime_wsl_user"`
 	StorageBinariesDir string `json:"storage_binaries_dir"`
 	StorageModelsDir   string `json:"storage_models_dir"`
+	StorageAreasDir    string `json:"storage_areas_dir"`
 	InstallBinariesDir string `json:"install_binaries_dir"`
 	InstallModelsDir   string `json:"install_models_dir"`
 	// The workload opt-ins: pointer bools so env > file > default works.
@@ -852,6 +857,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		WorkloadDockerMemoryReserveMB:    resolveOptInt(getenv("OP_AGENT_WORKLOAD_DOCKER_MEMORY_RESERVE_MB"), file.WorkloadDockerMemoryReserveMB, DefaultWorkloadDockerMemoryReserveMB),
 		StorageBinariesDir:               resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
 		StorageModelsDir:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
+		StorageAreasDir:                  resolveTrimmed(getenv("OP_AGENT_STORAGE_AREAS_DIR"), file.StorageAreasDir),
 		InstallBinariesDir:               resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
 		InstallModelsDir:                 resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
 		InstallAllowScripts:              resolveBool(false, false, getenv("OP_AGENT_INSTALL_ALLOW_SCRIPTS"), file.InstallAllowScripts),
@@ -1583,9 +1589,10 @@ func (c Config) WorkloadConfigured() bool {
 	return c.WorkloadAllowNative || c.WorkloadAllowDocker || c.WorkloadAllowQEMU
 }
 
-// StorageConfigured reports whether either storage directory is set.
+// StorageConfigured reports whether any storage directory is set (the
+// binaries, models or areas directory).
 func (c Config) StorageConfigured() bool {
-	return c.StorageBinariesDir != "" || c.StorageModelsDir != ""
+	return c.StorageBinariesDir != "" || c.StorageModelsDir != "" || c.StorageAreasDir != ""
 }
 
 // MirrorConfigured reports whether mirror_dir is set: the storage server then
@@ -1734,6 +1741,7 @@ func (c Config) DiskDirs() []DiskDir {
 	for _, d := range []DiskDir{
 		{Kind: sample.DiskKindStorageBinaries, Path: c.StorageBinariesDir},
 		{Kind: sample.DiskKindStorageModels, Path: c.StorageModelsDir},
+		{Kind: sample.DiskKindStorageAreas, Path: c.StorageAreasDir},
 		{Kind: sample.DiskKindInstallBinaries, Path: c.InstallBinariesDir},
 		{Kind: sample.DiskKindInstallModels, Path: c.InstallModelsDir},
 		{Kind: sample.DiskKindStorageMirror, Path: c.MirrorDir},
@@ -1760,6 +1768,7 @@ func (c Config) validateDirOverlap() error {
 	dirs := []dir{
 		{"storage_binaries_dir", c.StorageBinariesDir, "storage"},
 		{"storage_models_dir", c.StorageModelsDir, "storage"},
+		{"storage_areas_dir", c.StorageAreasDir, "areas"},
 		{"install_binaries_dir", c.InstallBinariesDir, "install"},
 		{"install_models_dir", c.InstallModelsDir, "install"},
 		{"mirror_dir", c.MirrorDir, "mirror"},
@@ -1799,6 +1808,7 @@ func (c Config) validateLedgerPath() error {
 		{"install_models_dir", c.InstallModelsDir},
 		{"storage_binaries_dir", c.StorageBinariesDir},
 		{"storage_models_dir", c.StorageModelsDir},
+		{"storage_areas_dir", c.StorageAreasDir},
 		{"mirror_dir", c.MirrorDir},
 	} {
 		if d.value != "" && dirWithin(ledger, normalizeDir(d.value)) {
@@ -1848,6 +1858,7 @@ func (c Config) Validate() error {
 	for _, d := range []struct{ key, value string }{
 		{"storage_binaries_dir", c.StorageBinariesDir},
 		{"storage_models_dir", c.StorageModelsDir},
+		{"storage_areas_dir", c.StorageAreasDir},
 		{"install_binaries_dir", c.InstallBinariesDir},
 		{"install_models_dir", c.InstallModelsDir},
 		{"mirror_dir", c.MirrorDir},

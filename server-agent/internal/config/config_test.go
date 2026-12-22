@@ -3462,3 +3462,82 @@ func TestWorkloadDockerAllowedImagesRejectsTagOrDigest(t *testing.T) {
 		}
 	}
 }
+
+func TestStorageAreasDirFromEnvAndFile(t *testing.T) {
+	noEnv := func(string) string { return "" }
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","storage_areas_dir":"/srv/areas"}`)
+	cfg, err := Load([]string{"-config", path}, noEnv)
+	if err != nil {
+		t.Fatalf("Load(file): %v", err)
+	}
+	if cfg.StorageAreasDir != "/srv/areas" || !cfg.StorageConfigured() {
+		t.Fatalf("file: StorageAreasDir = %q, StorageConfigured = %v", cfg.StorageAreasDir, cfg.StorageConfigured())
+	}
+	if got, want := cfg.DiskDirs(), []DiskDir{{Kind: "storage_areas", Path: "/srv/areas"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("DiskDirs() = %v, want %v", got, want)
+	}
+	env := map[string]string{"OP_AGENT_STORAGE_AREAS_DIR": " /env/areas "}
+	cfg, err = Load([]string{"-config", path}, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load(env): %v", err)
+	}
+	if cfg.StorageAreasDir != "/env/areas" {
+		t.Errorf("env must win and be trimmed: %q", cfg.StorageAreasDir)
+	}
+}
+
+func TestStorageAreasDirMustBeAbsolute(t *testing.T) {
+	c := Config{
+		GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+		StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		StorageAreasDir: "rel/dir",
+	}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "storage_areas_dir") {
+		t.Fatalf("Validate() = %v, want an error naming storage_areas_dir", err)
+	}
+	c.StorageAreasDir = filepath.Join(t.TempDir(), "areas")
+	if err := c.Validate(); err != nil {
+		t.Fatalf("absolute dir rejected: %v", err)
+	}
+}
+
+func TestStorageAreasDirOverlapRefused(t *testing.T) {
+	root := t.TempDir()
+	p := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	base := func() Config {
+		return Config{
+			GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+			StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		}
+	}
+	refused := map[string]struct {
+		set func(*Config)
+		key string
+	}{
+		"equal binaries": {func(c *Config) { c.StorageAreasDir, c.StorageBinariesDir = p("a"), p("a") }, "storage_binaries_dir"},
+		"equal models":   {func(c *Config) { c.StorageAreasDir, c.StorageModelsDir = p("a"), p("a") }, "storage_models_dir"},
+		"equal mirror":   {func(c *Config) { c.StorageAreasDir, c.MirrorDir = p("a"), p("a") }, "mirror_dir"},
+		"inside binaries": {func(c *Config) {
+			c.StorageBinariesDir, c.StorageAreasDir = p("b"), p("b", "areas")
+		}, "storage_binaries_dir"},
+		"inside models": {func(c *Config) { c.StorageModelsDir, c.StorageAreasDir = p("m"), p("m", "areas") }, "storage_models_dir"},
+		"inside mirror": {func(c *Config) {
+			c.MirrorDir, c.StorageAreasDir, c.StorageModelsDir = p("mi"), p("mi", "areas"), p("sm")
+		}, "mirror_dir"},
+		"binaries inside":  {func(c *Config) { c.StorageAreasDir, c.StorageBinariesDir = p("a"), p("a", "bin") }, "storage_binaries_dir"},
+		"install in areas": {func(c *Config) { c.StorageAreasDir, c.InstallModelsDir = p("a"), p("a", "im") }, "install_models_dir"},
+	}
+	for name, tc := range refused {
+		c := base()
+		tc.set(&c)
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "storage_areas_dir") || !strings.Contains(err.Error(), tc.key) {
+			t.Errorf("%s: Validate() = %v, want an error naming storage_areas_dir and %s", name, err, tc.key)
+		}
+	}
+	c := base()
+	c.StorageAreasDir, c.StorageBinariesDir, c.StorageModelsDir = p("a"), p("b"), p("m")
+	if err := c.Validate(); err != nil {
+		t.Errorf("disjoint dirs rejected: %v", err)
+	}
+}

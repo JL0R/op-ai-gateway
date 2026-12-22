@@ -702,7 +702,12 @@ import (
 // response carries X-OP-Agent-Boot-Id, a per-process id the gateway uses to
 // tell a restarted agent from a network outage. The branch's later flags
 // (instance_last_stderr, instance_mask) ride the same bump.
-const Version = "0.39.0"
+//
+// 0.39.0 -> 0.40.0 is the single bump for the file areas branch. MINOR:
+// agent.Features gains area_store -- the config gains storage_areas_dir and
+// the transfer document gains storage.areas (grants) and the report areas
+// (usage).
+const Version = "0.40.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
