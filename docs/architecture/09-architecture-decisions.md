@@ -18404,7 +18404,8 @@ ServerAgent forgot an instance's log the moment the instance was removed.
   means the ServerAgent restarted and its adoption removed the instance, `instance_lost`; no answer means the
   ServerAgent is unreachable, and the session **recovers**: it is reported as `starting`, the turn in flight ends
   with stop reason `interrupted` (an ACP client sees `cancelled`), and the hub probes and re-dials with the
-  restart backoff for `min(idle_timeout_seconds, 10 min)`. An outage that outlasts the window ends
+  restart backoff (2 s doubling to 60 s) for `min(idle_timeout_seconds, 10 min)`.
+  An outage that outlasts the window ends
   `instance_lost` ("the workload server did not come back"). A ServerAgent without `router_boot_id` keeps the
   stream rule.
 - **Mask before an on-demand release.** `POST /c/<id>/u/<key>/mask` adds vault values to a live instance's log

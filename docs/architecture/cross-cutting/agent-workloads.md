@@ -294,8 +294,8 @@ No prompt starts meanwhile: it is refused as not ready (`409 portal.agent_sessio
 
 **The boot id.** The workload router sets `X-OP-Agent-Boot-Id` (32 lowercase hex characters, drawn per
 ServerAgent process) on every response it writes. The stdio dial records the id of its `101` as **the relay's boot
-id**; an id that is missing or not 32 lowercase hex characters counts as none. The router probes
-`last-stderr` and `mask` return the id of the process that answered.
+id**; an id that is missing or not 32 lowercase hex characters counts as none. The `last-stderr`
+and `mask` probes return the id of the process that answered.
 
 **With a boot id** (the `101` carried one, as every 0.39.0 ServerAgent's does), the hub probes
 `GET /c/<id>/u/<key>/last-stderr` through the gateway's route to the ServerAgent, with a 2 s deadline per probe:
@@ -527,10 +527,10 @@ container) can be released, in two forms:
 `vault_access_log` has no foreign keys, so the record outlives a deleted entry or session; the entry name is
 copied into each row; it never holds a value. A row carries the entry, the session (`agent_session_id`), the
 user, the kind (`git_fetch`, `git_push`, `http`, `release_env`, `release_on_demand`), the outcome (`ok`,
-`refused`, `upstream_error`, `mask_failed`) and the bytes. **Access rows are written per entry:** a credential-less relay
-and a refusal that happens before an entry was picked have no row. A failed release log refuses the whole
-release: nothing leaves unrecorded. The outcomes of a release are `ok` and `mask_failed`. The owner reads an entry's log with `GET …/{id}/log?limit=` (default 100,
-at most 500).
+`refused`, `upstream_error`, `mask_failed`) and the bytes. **Access rows are written per entry:** a
+credential-less relay and a refusal that happens before an entry was picked have no row. A failed release log
+refuses the whole release: nothing leaves unrecorded. The owner reads an entry's log with `GET …/{id}/log?limit=`
+(default 100, at most 500).
 
 **Masking.** The log masking the ServerAgent applies covers the instance environment (values released at start)
 and, since 0.39.0, every value pushed before an on-demand release. Edges that remain (values under 8 bytes, a
@@ -690,6 +690,7 @@ Error codes introduced here: `agents.*` (`module_disabled` 409, `module_check_fa
 `approval_invalid`, `field_invalid`, `access_none` 403, `template_not_usable` 400 (token setting),
 `service_not_supported` 400, `key_required` 409, `max_sessions` 409, `parent_unknown` 503, `prompt_invalid`
 400, `config_option_invalid` 400, `hub_unavailable` 503, `request_failed` 500, `token_sessions_failed` 500),
-`vault.*` (`vault.mask_failed` 503 is new: an on-demand release whose value could not be masked on the instance), `broker.*`, `container.agent_mode_invalid`, `container.agent_not_linkable`,
+`vault.*` (`vault.mask_failed` 503 is new: an on-demand release whose value could not be masked on the
+instance), `broker.*`, `container.agent_mode_invalid`, `container.agent_not_linkable`,
 `portal.agent_session_busy`, `portal.agent_session_ended`, `portal.agent_document_full`,
 `portal.run_as_token_required` and `token.agent_access_invalid`.
