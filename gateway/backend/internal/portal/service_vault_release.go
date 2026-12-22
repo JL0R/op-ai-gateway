@@ -216,13 +216,13 @@ func (s *Service) ReleaseOnDemand(ctx context.Context, rc RunContext, name strin
 // maskBeforeRelease runs after a positive release decision and before the
 // value leaves: the instance's router adds the value to its log masker, so the
 // value cannot appear unmasked in the container's stderr log. Only a session in
-// a state that runs a turn (ready, prompting) may release: a recovering session
+// a state with a live instance (ready, prompting, awaiting_permission: the turn is only paused) may release: a recovering session
 // is stored as starting, and an ended one has no instance to hold the value.
 // Every failure except ErrMaskUnsupported (the server's agent lacks
 // instance_mask, or no masker is wired) refuses the release as
 // ErrVaultMaskFailed with an access row of outcome mask_failed and no bytes.
 func (s *Service) maskBeforeRelease(ctx context.Context, e routing.VaultEntry, sess routing.AgentSession, value string) error {
-	if sess.State != routing.AgentStateReady && sess.State != routing.AgentStatePrompting {
+	if !vaultMaskState(sess.State) {
 		return s.refuseMaskFailed(ctx, e, sess)
 	}
 	if s.masker == nil {
@@ -248,4 +248,9 @@ func (s *Service) refuseMaskFailed(ctx context.Context, e routing.VaultEntry, se
 		return err
 	}
 	return ErrVaultMaskFailed
+}
+
+// vaultMaskState reports whether a session in state has a live instance.
+func vaultMaskState(state string) bool {
+	return state == routing.AgentStateReady || state == routing.AgentStatePrompting || state == routing.AgentStateAwaitingPermission
 }

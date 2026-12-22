@@ -125,7 +125,6 @@ func TestReleaseOnDemandNilMaskerProceeds(t *testing.T) {
 func TestReleaseOnDemandRecoveringSessionRefused(t *testing.T) {
 	for _, state := range []string{
 		routing.AgentStateStarting, // also a recovering session
-		routing.AgentStateAwaitingPermission,
 		routing.AgentStateEnded,
 		routing.AgentStateFailed,
 	} {
@@ -146,17 +145,19 @@ func TestReleaseOnDemandRecoveringSessionRefused(t *testing.T) {
 			x.wantReleaseRow(t, ok.ID, vaultOutcomeMaskFailed, 0)
 		})
 	}
-	t.Run("prompting", func(t *testing.T) {
-		m := &fakeMasker{}
-		x, _, _ := newMaskFixture(t, m)
-		x.sess.State = routing.AgentStatePrompting
-		if err := x.s.routes.UpdateAgentSession(x.ctx, x.sess); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := x.s.ReleaseOnDemand(x.ctx, x.runContext(), "ok"); err != nil || got.Value != vaultSecretValue || len(m.calls) != 1 {
-			t.Fatalf("release while prompting = %+v, %v, calls %d", got, err, len(m.calls))
-		}
-	})
+	for _, state := range []string{routing.AgentStatePrompting, routing.AgentStateAwaitingPermission} {
+		t.Run(state, func(t *testing.T) {
+			m := &fakeMasker{}
+			x, _, _ := newMaskFixture(t, m)
+			x.sess.State = state
+			if err := x.s.routes.UpdateAgentSession(x.ctx, x.sess); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := x.s.ReleaseOnDemand(x.ctx, x.runContext(), "ok"); err != nil || got.Value != vaultSecretValue || len(m.calls) != 1 {
+				t.Fatalf("release in %s = %+v, %v, calls %d", state, got, err, len(m.calls))
+			}
+		})
+	}
 }
 
 func TestReleaseOnDemandRefusalsUnchanged(t *testing.T) {
