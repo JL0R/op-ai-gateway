@@ -6857,9 +6857,11 @@ func migration156Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // already has instance_key is left alone.
 //
 // The per-session reads get an index led by their column: the MCP call counts
-// (mcp_tool_calls.agent_session_id), the energy of a session's instance
+// (mcp_tool_calls.agent_session_id) and the energy of a session's instance
 // (workload_container_energy.instance_key, whose unique key leads with
-// container_id) and the new usage_events.agent_session_id.
+// container_id). usage_events.agent_session_id gets none: nothing filters on
+// it (per-session usage reads session_id), and usage_events is the busiest
+// write table.
 func migration157Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	for _, c := range []struct{ table, col string }{
 		{"usage_events", "agent_session_id text not null default ''"},
@@ -6869,13 +6871,8 @@ func migration157Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			return err
 		}
 	}
-	for _, stmt := range []string{
-		`create index if not exists idx_usage_events_agent_session on usage_events(agent_session_id)`,
-		`create index if not exists idx_mcp_tool_calls_agent_session on mcp_tool_calls(agent_session_id)`,
-	} {
-		if err := execTx(ctx, tx, dl, stmt); err != nil {
-			return err
-		}
+	if err := execTx(ctx, tx, dl, `create index if not exists idx_mcp_tool_calls_agent_session on mcp_tool_calls(agent_session_id)`); err != nil {
+		return err
 	}
 	if err := rebuildEnergyWithInstanceKey(ctx, tx, dl); err != nil {
 		return err
