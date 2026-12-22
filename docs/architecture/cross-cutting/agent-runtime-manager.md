@@ -6630,7 +6630,8 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 `install_dedup_hardlinks` ([Storage Servers §17](storage-servers.md#17-the-install-ledger)) and
 `installed_verify` ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)), all six `Since: "0.34.0"`, and `workload_role` ([Workload Servers §5](workload-servers.md#5-the-agent-opt-ins-and-host-detection)), `Since: "0.35.0"`, and `workload_docker` ([Workload Containers](workload-containers.md)), `Since: "0.36.0"`, and `workload_mcp`
 ([Workload Containers §4.5](workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances)), `Since: "0.37.0"`, and `workload_agent`
-([Workload Containers §12](workload-containers.md#12-workload-type-agent)), `Since: "0.38.0"`
+([Workload Containers §12](workload-containers.md#12-workload-type-agent)), `Since: "0.38.0"`, and `router_boot_id`, `instance_last_stderr` and `instance_mask`
+([Workload Containers §12](workload-containers.md#12-workload-type-agent)), all three `Since: "0.39.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -6694,6 +6695,15 @@ the sample's instance entries. It is declared **unconditionally**, like `workloa
 `agent_unsupported` for the template of an agent without it
 ([Agent Workloads §10](agent-workloads.md#10-the-serveragent),
 [ADR-178](../09-architecture-decisions.md#adr-178--every-session-gets-its-own-instance-instance-stop-is-a-router-operation-and-energy-is-kept-per-instance)).
+
+The **agent's** `router_boot_id`, `instance_last_stderr` and `instance_mask` are the agent workload follow-ups:
+the router sets `X-OP-Agent-Boot-Id` on every response, answers `GET /c/<id>/u/<key>/last-stderr` (the instance's
+masked stderr tail, live or for 60 s after its removal) and `POST /c/<id>/u/<key>/mask` (adds vault values to a live
+instance's log masker). All three are declared **unconditionally**, because every platform that runs the workload
+router has the log ring and the masker. The gateway checks `instance_last_stderr` before a tail probe and
+`instance_mask` before a mask push; an agent without them keeps the stream rule for a relay EOF and releases an
+on-demand value unmasked ([Agent Workloads §4.8](agent-workloads.md#48-the-end-of-a-relay),
+[ADR-179](../09-architecture-decisions.md#adr-179--the-workload-routers-boot-id-classifies-a-lost-agent-relay)).
 
 The **agent's** `runtime_installed_binaries` says it keeps an install ledger, reports the
 `installed_packages` delta and carries out installed-package deletes; it does **not** say that
@@ -7876,6 +7886,14 @@ container logs) and the settings `workload_docker_allowed_images`,
 `workload` block gained `containers` and `host_cpu_busy_nanos`. The gateway gained migration 146; an
 agent without the feature is pushed nothing and its containers read `agent_unsupported`, so no upgrade
 order is needed ([Workload Containers](workload-containers.md)).
+
+**`0.38.0` → `0.39.0` (agent workloads follow-ups) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `router_boot_id`, `instance_last_stderr` and `instance_mask` (declared unconditionally,
+constant `sinceAgentFollowups`); the workload router gained the `X-OP-Agent-Boot-Id` header on every response,
+`GET /c/<id>/u/<key>/last-stderr` (`200 {text, truncated, live}`, `404 instance_not_found`, `405`) and `POST
+/c/<id>/u/<key>/mask` (`200 {masked}`, `400 invalid_mask_request` and `mask_limit`, `404`, `405`), and the runtime
+keeps a removed instance's last 4 KiB of masked stderr for 60 s. An agent without the features is asked nothing
+new, so no upgrade order is needed ([Agent Workloads §10](agent-workloads.md#10-the-serveragent)).
 
 **`0.37.1` → `0.38.0` (agent workloads) is MINOR, and one bump for the whole branch.**
 `agent.Features` gained `workload_agent` (declared unconditionally, constant `sinceWorkloadAgent`); the workload

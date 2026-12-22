@@ -6997,7 +6997,7 @@ paths:
       tags: [mcp]
       summary: Release a vault entry on demand
       description: >
-        Run token only. {name, kind, value, version} of a released entry of the calling session, Cache-Control no-store. Unknown, not selected, not granted, not usable and not released are all 404 vault.not_found. Any other bearer is 401 auth.invalid_token. Before the value is returned, the gateway adds it to the log masker of the session's agent instance (a server whose agent declares instance_mask); if that fails, or the session is not ready or prompting, the release is refused as 503 vault.mask_failed and no value is returned.
+        Run token only. {name, kind, value, version} of a released entry of the calling session, Cache-Control no-store. Unknown, not selected, not granted, not usable and not released are all 404 vault.not_found. Any other bearer is 401 auth.invalid_token. Before the value is returned, the gateway adds it to the log masker of the session's agent instance (a server whose agent declares instance_mask); if that fails, or the session is not ready, prompting or awaiting_permission, the release is refused as 503 vault.mask_failed and no value is returned.
       security: [{ bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

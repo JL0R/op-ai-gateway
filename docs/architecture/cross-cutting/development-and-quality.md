@@ -212,7 +212,22 @@ reports success on a broken corpus is worse than no checker.
 `.github/workflows/ci.yml` runs on every push and pull request:
 
 - **Go job** (backend, server-agent and gateway-connect, each in its own working directory):
-  `golangci-lint fmt --diff`, `golangci-lint run`, `go test ./...`.
+  `golangci-lint fmt --diff`, `golangci-lint run`, `go test ./...`. The backend also runs the agent end-to-end
+  test (`gateway/backend/internal/gateway/agent_e2e_test.go`, build tag `e2e_agent`, so the default build never
+  compiles it): `go vet -tags e2e_agent ./...`, one `golangci-lint run --build-tags e2e_agent` (it covers the
+  untagged files too) and `go test -v ./internal/gateway/ -run TestAgentEndToEnd -tags e2e_agent -count=1`. The
+  test stands up the gateway with a stub ACP agent, `op-acp` and a stand-in workload router, and needs `git` with
+  `git-http-backend`. It skips without them and a skip exits 0, so the step reads the verbose output and fails
+  unless `--- PASS: TestAgentEndToEnd` is there and `--- SKIP: TestAgentEndToEnd` is not.
+- **Agent image job** (`agent-image`, `images/agent-codex`): builds the reference agent image
+  (`docker build -t op-agent-codex:ci`, no push), runs `entrypoint_test.sh` inside it under dash (the image's
+  `/bin/sh`), runs the same test on the runner host with `REQUIRE_REAL_GIT=1` (the image has no `python3`, so the
+  real-git case runs only on the host, and a missing `git` or `python3` there fails instead of skipping), and
+  smoke-checks that `codex-acp` answers an ACP `initialize` on stdin with `agentInfo.version` `2.16.1` (bounded by
+  `timeout 60`; a missing or different answer fails). The job runs on every push to `main`, and elsewhere only when
+  a diff against the pull request's base (or the push's previous head) touches `images/agent-codex/` or
+  `ci.yml`. The filter needs the history (`fetch-depth: 0`) and fails closed: an unknown or all-zero base, or a
+  diff that errors, runs everything.
 - **Docs job**: `sh scripts/check-docs.test.sh` then `./scripts/check-docs.sh`
   ([§4.1](#41-documentation-consistency-make-lint-docs)). No toolchain setup —
   it needs only the checkout.
@@ -407,7 +422,7 @@ reports success on a broken corpus is worse than no checker.
   such a change.
 
 > **Only `e2e:runtime` and `e2e:rpc-cluster` run in CI; the other 24 Playwright
-> suites do not.** `.github/workflows/ci.yml` has eight jobs — `go`, `docs`,
+> suites do not.** `.github/workflows/ci.yml` has nine jobs — `go`, `agent-image`, `docs`,
 > `sonar-scripts`, `opencode-config-script`, `frontend`, `vscode-extension`,
 > `e2e-runtime` and `e2e-rpc-cluster`. `e2e-runtime` runs `npm run e2e:runtime` alone (the
 > agent-managed runtime, whose three-commit regression no gate once noticed —

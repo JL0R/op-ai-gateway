@@ -67,7 +67,13 @@ stderr.
 `make test-agent-image-entrypoint` runs `entrypoint_test.sh` (POSIX sh, stub `git` and
 `codex-acp`). It does not build the image. One case runs the host's real `git` against a
 loopback Python HTTP server and checks that a `git fetch` the agent runs after the start
-sends the scoped header; it is skipped when `git` or `python3` is missing.
+sends the scoped header; it is skipped when `git` or `python3` is missing, unless
+`REQUIRE_REAL_GIT=1` is set, which makes the skip a failure.
+
+CI (job `agent-image`) builds the image, runs this test inside it under dash (where the
+real-git case skips, the image has no `python3`), runs it again on the runner host with
+`REQUIRE_REAL_GIT=1`, and checks that `codex-acp` answers an ACP `initialize` with version
+`2.16.1`.
 
 ## Using it from an editor: `op-acp`
 

@@ -287,6 +287,58 @@ first: only the content of the **last 20** agent tool calls is kept, older conte
 `document_full` and the chat offers a new session (`409 portal.agent_document_full` on a prompt). A
 `session/load` replay is faithful for messages and recent tool calls and marked for older ones.
 
+### 4.8 The end of a relay
+
+When the relay to the agent process ends on its own, the hub decides why ([ADR-179](../09-architecture-decisions.md#adr-179--the-workload-routers-boot-id-classifies-a-lost-agent-relay)).
+No prompt starts meanwhile: it is refused as not ready (`409 portal.agent_session_busy`, ACP `not_ready`).
+
+**The boot id.** The workload router sets `X-OP-Agent-Boot-Id` (32 lowercase hex characters, drawn per
+ServerAgent process) on every response it writes. The stdio dial records the id of its `101` as **the relay's boot
+id**; an id that is missing or not 32 lowercase hex characters counts as none. The router probes
+`last-stderr` and `mask` return the id of the process that answered.
+
+**With a boot id** (the `101` carried one, as every 0.39.0 ServerAgent's does), the hub probes
+`GET /c/<id>/u/<key>/last-stderr` through the gateway's route to the ServerAgent, with a 2 s deadline per probe:
+
+| Answer | Ending |
+|---|---|
+| Same boot id, `live: false` (the removed instance's retained tail), or a 404 | `instance_crashed`. The detail is the last non-empty line of the tail, trimmed and cut to 300 characters on a rune boundary; empty on a 404 |
+| Same boot id, `live: true` (the router has not finished removing the instance) | The hub probes once more after 250 ms and takes the detail from that answer; a different boot id then is `instance_lost`, no answer keeps the first line. The end is `instance_crashed` |
+| Another boot id | `instance_lost`: the ServerAgent restarted and its adoption removed the instance |
+| No answer (connection refused, a timeout, `503 agent_offline` from the gateway's own route checks, no boot id, or a refusal other than 404 from the same boot id) | The session **recovers** |
+
+Any answer with another boot id, a refusal included, is a restart.
+
+**Recovery of a live session.** The session is reported and stored as `starting` (there is no separate wire
+state: it is what a session shows after a gateway restart), the run token and the session slot are kept, and the
+frontends stay attached. The turn in flight is lost with the relay: its pending requests are answered cancelled,
+it is committed to the chat with stop reason `interrupted`, and every frontend gets its turn end (an ACP client
+sees stop reason `cancelled`, since `interrupted` is not an ACP stop reason). The hub then waits with the
+restart backoff (2 s doubling to 60 s) and probes again, for `min(idle_timeout_seconds, 10 min)` from the first EOF
+(a relay that ends again during the reattach does not extend it):
+
+- another boot id: `instance_lost`;
+- the same boot id and the instance removed (`live: false` or a 404): `instance_crashed` with the tail's last
+  line;
+- the same boot id and the instance live: the relay is dialed again (a dial that reaches another boot id is
+  `instance_lost`), then `initialize`, `authenticate` and `session/load` run as in [§4.6](#46-gateway-restart); a
+  failed handshake or load ends `agent_error`; the session becomes `ready` and the idle clock keeps the time it
+  had;
+- no answer: another attempt. When the window passes the session ends `instance_lost` with the detail "the
+  workload server did not come back".
+
+A session that never reached `ready` has nothing to reload: an unreachable ServerAgent at a start-time EOF ends it
+`instance_lost` ("the workload server became unreachable during the start"). A stop, `max_session_seconds` or a
+gateway shutdown during recovery wins; a shutdown leaves the session for the next process to recover.
+
+**Without a boot id** (a ServerAgent before 0.39.0, or a relay whose `101` carried none) the old rule stays: after
+2 s the hub asks whether the instance's ServerAgent has no stream connection or its newest one was opened after a
+point 5 s before the EOF (`instance_lost`), else `instance_crashed`. For a crash it reads the tail for the detail
+when the server declares `instance_last_stderr`, best effort with a 2 s deadline.
+
+The other end paths keep their reasons (a stop, the idle timer, `max_session_seconds`, parent locked, module off,
+the spec-change `instance_lost`).
+
 ## 5. The portal chat
 
 An agent chat is a chat whose settings carry `agent_template_id`. The model selector gains an "Agents" tab
@@ -459,21 +511,30 @@ container) can be released, in two forms:
 - **On demand:** `GET <public>/vault/v1/entries/<name>` with the run token returns `{name, kind, value,
   version}` with `Cache-Control: no-store`. Unknown, not selected, not granted, no longer usable and not
   released are **one** answer, `404 vault.not_found`, with no log row, running the same reads in the same
-  order so the cases cannot be told apart by timing.
+  order so the cases cannot be told apart by timing. After a positive decision and **before the value is
+  returned**, the gateway adds it to the log masker of the session's instance
+  ([Workload Containers §12](workload-containers.md#12-workload-type-agent)), so output the process writes
+  afterwards shows `${secret:vault:<name>}` in its place. The push has a 5 s deadline. It is made only when the
+  session is `ready`, `prompting` or `awaiting_permission` (the instance is live, a paused turn included) and the
+  server's agent declares `instance_mask`; every failure except "the agent lacks `instance_mask`" (a router 404,
+  an unreachable router, a full masker, a deadline, a session in another state) refuses the release as
+  **`503 vault.mask_failed`** with no value, and appends an access row with outcome `mask_failed` and no bytes. A
+  successful release appends `ok`. Without `instance_mask` the release proceeds as before. A value shorter than 8
+  bytes is released but cannot be masked.
 
 ### 8.5 The access log
 
 `vault_access_log` has no foreign keys, so the record outlives a deleted entry or session; the entry name is
 copied into each row; it never holds a value. A row carries the entry, the session (`agent_session_id`), the
 user, the kind (`git_fetch`, `git_push`, `http`, `release_env`, `release_on_demand`), the outcome (`ok`,
-`refused`, `upstream_error`) and the bytes. **Access rows are written per entry:** a credential-less relay
+`refused`, `upstream_error`, `mask_failed`) and the bytes. **Access rows are written per entry:** a credential-less relay
 and a refusal that happens before an entry was picked have no row. A failed release log refuses the whole
-release: nothing leaves unrecorded. The owner reads an entry's log with `GET …/{id}/log?limit=` (default 100,
+release: nothing leaves unrecorded. The outcomes of a release are `ok` and `mask_failed`. The owner reads an entry's log with `GET …/{id}/log?limit=` (default 100,
 at most 500).
 
-**Known gap.** Values released **on demand** are not added to the masking of the container's stderr log. The
-log masking the ServerAgent already applies covers the instance environment (so values released at start are
-masked), but the router has no per-session mask update; see
+**Masking.** The log masking the ServerAgent applies covers the instance environment (values released at start)
+and, since 0.39.0, every value pushed before an on-demand release. Edges that remain (values under 8 bytes, a
+value split across the swap, output written before the release, a ServerAgent before 0.39.0) are listed in
 [Risks and Technical Debt](../11-risks-and-technical-debt.md).
 
 ## 9. External ACP
@@ -531,6 +592,17 @@ the stop operation exists. The router instance key is `SessionInstanceKey(contai
 the per-user key hash with `session:<id>` in the credentials-version position, so a session never shares an
 instance with a per-user MCP server or another session.
 
+Agent version **0.39.0** adds three features, declared unconditionally and used only for agent containers
+([Workload Containers §12](workload-containers.md#12-workload-type-agent)):
+
+- **`router_boot_id`**: every router response carries `X-OP-Agent-Boot-Id`.
+- **`instance_last_stderr`**: `GET /c/<id>/u/<key>/last-stderr` answers the instance's masked stderr tail, live
+  or for 60 s after its removal.
+- **`instance_mask`**: `POST /c/<id>/u/<key>/mask` adds vault values to the instance's log masker.
+
+A ServerAgent without a flag is not refused anything: the hub falls back to the stream rule
+([§4.8](#48-the-end-of-a-relay)) and the release proceeds unmasked.
+
 ## 11. Codex specifics
 
 codex-acp 2.16.1 drops a `session/new` MCP server whose name `CODEX_CONFIG` already defines, and has no
@@ -552,11 +624,12 @@ name" notice. This configures Codex-based agents only; other agent software keep
 | Event | Result |
 |---|---|
 | Parent token disabled, expired or deleted | The run token is refused on the very next request; the hub ends the session `parent_locked` within one 60 s check |
-| Agent process exits or the relay hits EOF mid-turn, including during a pending permission request | Every attached frontend receives a terminal state (`ended`, `instance_crashed`) and no request hangs. The hub decides the end reason 2 s after the EOF; meanwhile a prompt is refused as not ready (`409 portal.agent_session_busy`, ACP `not_ready`). The session ends `instance_lost` when the instance's ServerAgent has no stream connection then, or its newest stream connection was opened after a point 5 s before the EOF (it went down with the relay and came back), else `instance_crashed`. A stream that reconnected earlier and stayed up (a network blip, or the reconnect after a gateway restart that follows a recovered relay) is a healthy ServerAgent, so a later plain crash stays `instance_crashed`. The end detail carries no stderr line from the instance (see [Risks](../11-risks-and-technical-debt.md)) |
+| Agent process exits or the relay hits EOF mid-turn, including during a pending permission request | Every attached frontend receives a terminal state (`ended`, `instance_crashed`) and no request hangs, unless the session recovers. The hub probes the router and compares boot ids ([§4.8](#48-the-end-of-a-relay)): the same process with the instance gone is `instance_crashed` and its detail is the last stderr line; another process is `instance_lost`; no answer starts a recovery. A prompt meanwhile is refused as not ready (`409 portal.agent_session_busy`, ACP `not_ready`). A ServerAgent before 0.39.0 keeps the stream rule: `instance_lost` when its stream is gone or reconnected within 5 s before the EOF, else `instance_crashed`, decided 2 s after the EOF |
+| The workload server is unreachable at the EOF (a network outage) | The session is reported as `starting` while it recovers, the turn in flight ends `interrupted`, and the hub re-probes and re-dials for `min(idle_timeout_seconds, 10 min)`. It comes back `ready` when the same ServerAgent process answers with the instance live; otherwise it ends as in [§4.8](#48-the-end-of-a-relay), `instance_lost` ("the workload server did not come back") when the window passes |
 | Agent sends garbage | Unknown methods and responses to unknown ids are dropped or answered `-32601`; the session stays alive. A line over 16 MiB ends it `agent_error` |
 | Two frontends answer one permission request | Exactly one answer reaches the agent; the other frontend gets the resolved notice |
 | Gateway restart | [§4.6](#46-gateway-restart) |
-| ServerAgent restart, or a change of the container definition's spec hash | The instances are dropped. **Accepted until #509 (persistent volumes):** the sessions of that template end `instance_lost`, and the portal warns before saving such a change. A definition write that changes the spec hash or moves the definition to another server (through the template or the generic container routes, secrets included) queues the end of every session on it (`Hub.StopContainer`) after the store write and before the new workload document goes out, so the relay EOF that follows finds the session ending. A ServerAgent restart is not announced by the protocol: the relay EOF it causes reads as `instance_lost` by the EOF-relative stream rule in the row above |
+| ServerAgent restart, or a change of the container definition's spec hash | The instances are dropped. **Accepted until #509 (persistent volumes):** the sessions of that template end `instance_lost`, and the portal warns before saving such a change. A definition write that changes the spec hash or moves the definition to another server (through the template or the generic container routes, secrets included) queues the end of every session on it (`Hub.StopContainer`) after the store write and before the new workload document goes out, so the relay EOF that follows finds the session ending. A ServerAgent restart is not announced by the protocol: the relay EOF it causes reads as `instance_lost` because the probe answers with another boot id (on a ServerAgent before 0.39.0, by the stream rule) |
 | Chat document full | `document_full` |
 | Template deleted | The sessions end `instance_lost` (queued after the delete, before the document push); their rows and tokens cascade away with the template |
 | Module turned off | Run tokens stop within the 5 s cache; sessions end `module_disabled` at the next parent check, at most 60 s later |
@@ -617,6 +690,6 @@ Error codes introduced here: `agents.*` (`module_disabled` 409, `module_check_fa
 `approval_invalid`, `field_invalid`, `access_none` 403, `template_not_usable` 400 (token setting),
 `service_not_supported` 400, `key_required` 409, `max_sessions` 409, `parent_unknown` 503, `prompt_invalid`
 400, `config_option_invalid` 400, `hub_unavailable` 503, `request_failed` 500, `token_sessions_failed` 500),
-`vault.*`, `broker.*`, `container.agent_mode_invalid`, `container.agent_not_linkable`,
+`vault.*` (`vault.mask_failed` 503 is new: an on-demand release whose value could not be masked on the instance), `broker.*`, `container.agent_mode_invalid`, `container.agent_not_linkable`,
 `portal.agent_session_busy`, `portal.agent_session_ended`, `portal.agent_document_full`,
 `portal.run_as_token_required` and `token.agent_access_invalid`.
