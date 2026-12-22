@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -819,14 +820,41 @@ func TestSetConfigOptionForwarded(t *testing.T) {
 	}
 }
 
+// countingFrontend counts the events delivered to a testFrontend.
+type countingFrontend struct {
+	*testFrontend
+	delivered atomic.Int64
+}
+
+func (c *countingFrontend) Deliver(e Event) {
+	c.testFrontend.Deliver(e)
+	c.delivered.Add(1)
+}
+
 func TestSlowFrontendDropped(t *testing.T) {
-	f := newFixture(t, nil)
-	f.relay.script = func(int) agentScript { return agentScript{prompt: chunks(600)} }
-	s, _ := f.start()
-	slow, fast := newFrontend("slow"), newFrontend("fast")
+	slow, fast := newFrontend("slow"), &countingFrontend{testFrontend: newFrontend("fast")}
 	slow.block = make(chan struct{})
 	t.Cleanup(func() { close(slow.block) })
-	for _, fe := range []*testFrontend{slow, fast} {
+	// The agent sends 600 chunks in batches well below fanoutBuffer and waits after each
+	// batch until the fast frontend has had it delivered. Sent in one burst, the chunks
+	// can outpace the fast frontend's delivery goroutine on a loaded machine, and it is
+	// dropped as well; paced, only the blocked frontend falls behind.
+	const batch, batches = 100, 6
+	prompt := func(ctx context.Context, a *fakeAgent, _ acp.PromptRequest) (any, *acp.RPCError) {
+		for b := range batches {
+			for i := range batch {
+				a.update(ctx, fmt.Sprintf(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"c%d"}}`, b*batch+i))
+			}
+			for fast.delivered.Load() < int64((b+1)*batch) && ctx.Err() == nil {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		return acp.PromptResponse{StopReason: acp.StopEndTurn}, nil
+	}
+	f := newFixture(t, nil)
+	f.relay.script = func(int) agentScript { return agentScript{prompt: prompt} }
+	s, _ := f.start()
+	for _, fe := range []Frontend{slow, fast} {
 		_, detach, err := f.hub.Attach(s.ID, fe)
 		if err != nil {
 			t.Fatal(err)
