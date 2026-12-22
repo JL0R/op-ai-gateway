@@ -117,7 +117,12 @@ func TestMigration154To157(t *testing.T) {
 		if _, err := s.db.ExecContext(ctx, s.dl.rebind(insert), "wc_old", "", now); err == nil {
 			t.Error("a duplicate (container, empty key, bucket) energy row was accepted")
 		}
-		for _, idx := range []string{"idx_workload_container_energy_server", "idx_workload_container_energy_unpriced"} {
+		// The per-session reads (MCP call counts, energy by instance key) and the
+		// per-session usage column each have an index led by that column.
+		for _, idx := range []string{
+			"idx_workload_container_energy_server", "idx_workload_container_energy_unpriced",
+			"idx_mcp_tool_calls_agent_session", "idx_usage_events_agent_session", "idx_workload_container_energy_instance",
+		} {
 			if !indexExists(t, s, idx) {
 				t.Errorf("%s missing after the rebuild", idx)
 			}

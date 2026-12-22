@@ -6855,6 +6855,11 @@ func migration156Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // instance_key. The unique key is a unique index, which the upsert's
 // ON CONFLICT target matches on both dialects. Re-runnable: a table that
 // already has instance_key is left alone.
+//
+// The per-session reads get an index led by their column: the MCP call counts
+// (mcp_tool_calls.agent_session_id), the energy of a session's instance
+// (workload_container_energy.instance_key, whose unique key leads with
+// container_id) and the new usage_events.agent_session_id.
 func migration157Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	for _, c := range []struct{ table, col string }{
 		{"usage_events", "agent_session_id text not null default ''"},
@@ -6864,6 +6869,24 @@ func migration157Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			return err
 		}
 	}
+	for _, stmt := range []string{
+		`create index if not exists idx_usage_events_agent_session on usage_events(agent_session_id)`,
+		`create index if not exists idx_mcp_tool_calls_agent_session on mcp_tool_calls(agent_session_id)`,
+	} {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	if err := rebuildEnergyWithInstanceKey(ctx, tx, dl); err != nil {
+		return err
+	}
+	return execTx(ctx, tx, dl, `create index if not exists idx_workload_container_energy_instance on workload_container_energy(instance_key, bucket_start)`)
+}
+
+// rebuildEnergyWithInstanceKey is migration 157's rebuild of
+// workload_container_energy with instance_key in its unique key; a table that
+// already has the column is left alone.
+func rebuildEnergyWithInstanceKey(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	var has int
 	probe := `select count(*) from pragma_table_info('workload_container_energy') where name = 'instance_key'`
 	if dl.name() == "postgres" {
