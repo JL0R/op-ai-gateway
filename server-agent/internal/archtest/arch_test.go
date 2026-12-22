@@ -49,6 +49,7 @@ var allowedDeps = map[string][]string{
 	mainPkgKey: {
 		"internal/agent",
 		"internal/agentkey",
+		"internal/areastore",
 		"internal/certinstall",
 		"internal/client",
 		"internal/collector",
@@ -94,10 +95,11 @@ var allowedDeps = map[string][]string{
 		"internal/wlrt",
 		"internal/wslentry",
 	},
-	"internal/agentkey":  {},
-	"internal/areastore": {"internal/diskspace"},
-	"internal/cacheseal": {},
-	"internal/certfiles": {},
+	"internal/agentkey":                {},
+	"internal/areastore":               {"internal/diskspace", "internal/fsx", "internal/transfer"},
+	"internal/areastore/areastoretest": {"internal/areastore", "internal/transfer"},
+	"internal/cacheseal":               {},
+	"internal/certfiles":               {},
 	"internal/certinstall": {
 		"internal/certfiles",
 		"internal/gwapi",

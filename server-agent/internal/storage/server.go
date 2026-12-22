@@ -62,7 +62,11 @@ type Options struct {
 	// listener (the storage mirror's read and sync routes; it gets the full
 	// request path).
 	Mirror http.Handler
-	Now    func() time.Time
+	// Areas, when set, serves /v1/areas/ on the listener (the file areas'
+	// chunk, journal and checkpoint routes; it gets the full request path).
+	// It also lets the server run with only an areas directory.
+	Areas http.Handler
+	Now   func() time.Time
 	// Reservations, when set, is the space tracker shared with the other
 	// writers on this host (the copy-target installer), so concurrent jobs of
 	// both roles do not overcommit one volume. nil = the server keeps its own.
@@ -141,7 +145,7 @@ var _ transfer.Consumer = (*Server)(nil)
 // starts adopting pre-existing package files into the content store in the
 // background (adoptCatalog).
 func New(opts Options) (*Server, error) {
-	if opts.BinariesDir == "" && opts.ModelsDir == "" {
+	if opts.BinariesDir == "" && opts.ModelsDir == "" && opts.Areas == nil {
 		return nil, errors.New("storage: no storage directory configured")
 	}
 	opts, concurrent := withServerDefaults(opts)

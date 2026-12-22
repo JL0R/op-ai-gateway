@@ -141,6 +141,7 @@ func (d *Driver) merged() (json.RawMessage, bool) {
 		merged.Jobs = append(merged.Jobs, r.Jobs...)
 		merged.HFLists = append(merged.HFLists, r.HFLists...)
 		merged.GitHubLists = append(merged.GitHubLists, r.GitHubLists...)
+		merged.Areas = append(merged.Areas, r.Areas...)
 		if m := r.Mirror; m != nil {
 			mirror.Prefill = append(mirror.Prefill, m.Prefill...)
 			mirror.Fills = append(mirror.Fills, m.Fills...)
@@ -156,7 +157,7 @@ func (d *Driver) merged() (json.RawMessage, bool) {
 	if len(merged.GitHubLists) > 0 {
 		merged.GitHubLists = BoundGitHubListReport(merged.GitHubLists)
 	}
-	if len(merged.Jobs) == 0 && len(merged.HFLists) == 0 && len(merged.GitHubLists) == 0 && merged.Mirror == nil {
+	if len(merged.Jobs) == 0 && len(merged.HFLists) == 0 && len(merged.GitHubLists) == 0 && len(merged.Areas) == 0 && merged.Mirror == nil {
 		return nil, false
 	}
 	raw, err := marshalReport(merged)
@@ -197,7 +198,7 @@ func marshalReport(r Report) (json.RawMessage, error) {
 	if err != nil || len(raw) <= maxReportBytes {
 		return raw, err
 	}
-	bare := Report{Jobs: make([]JobReport, len(r.Jobs)), HFLists: r.HFLists, Mirror: r.Mirror}
+	bare := Report{Jobs: make([]JobReport, len(r.Jobs)), HFLists: r.HFLists, Areas: r.Areas, Mirror: r.Mirror}
 	logs := 0
 	for i, j := range r.Jobs {
 		if j.ScriptLog != "" {

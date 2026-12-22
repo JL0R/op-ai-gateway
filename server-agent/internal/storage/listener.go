@@ -257,6 +257,9 @@ func (s *Server) handler() http.Handler {
 		mux.Handle("/v1/mirror/", s.opts.Mirror)
 		mux.Handle("/v1/mirror-sync/", s.opts.Mirror)
 	}
+	if s.opts.Areas != nil {
+		mux.Handle("/v1/areas/", s.opts.Areas)
+	}
 	return mux
 }
 

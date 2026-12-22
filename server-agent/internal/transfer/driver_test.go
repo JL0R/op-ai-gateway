@@ -388,3 +388,19 @@ func TestTransferDriverReportsNothingBeforeItApplied(t *testing.T) {
 		t.Fatal("no report once a document was applied")
 	}
 }
+
+func TestReportMergesAreas(t *testing.T) {
+	a := &fakeConsumer{report: Report{Areas: []AreaReport{{AreaID: "far_a", HeadSeq: 3}}}}
+	b := &fakeConsumer{}
+	raw, ok := appliedDriver(t, a, b).Report()
+	if !ok {
+		t.Fatal("an areas-only report must not be empty")
+	}
+	var got Report
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Areas) != 1 || got.Areas[0].AreaID != "far_a" || got.Areas[0].HeadSeq != 3 {
+		t.Fatalf("merged = %s", raw)
+	}
+}

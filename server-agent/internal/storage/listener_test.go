@@ -428,3 +428,52 @@ func TestListenerWithoutMirror(t *testing.T) {
 		t.Fatalf("got %d", resp.StatusCode)
 	}
 }
+
+// TestListenerMountsAreas: Options.Areas is mounted at /v1/areas/ with the
+// full request path, and alone (no packages directory) it is enough to run
+// the server.
+func TestListenerMountsAreas(t *testing.T) {
+	var lastPath atomic.Value
+	areas := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath.Store(r.URL.Path)
+		w.WriteHeader(http.StatusTeapot)
+	})
+	s, err := New(Options{
+		ListenHost: "127.0.0.1",
+		LeafLoaded: func() bool { return false },
+		Areas:      areas,
+		freeSpace:  func(string) (uint64, error) { return 1 << 40, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get("http://" + s.listenAddr() + "/v1/areas/far_x/usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTeapot || lastPath.Load() != "/v1/areas/far_x/usage" {
+		t.Fatalf("got %d, path %v", resp.StatusCode, lastPath.Load())
+	}
+}
+
+// TestListenerWithoutAreas: no handler, no route.
+func TestListenerWithoutAreas(t *testing.T) {
+	e := newUploadEnv(t)
+	e.s.opts.ListenHost, e.s.opts.ListenPort = "127.0.0.1", 0
+	if err := e.s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get("http://" + e.s.listenAddr() + "/v1/areas/far_x/usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("got %d", resp.StatusCode)
+	}
+}

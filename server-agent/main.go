@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"op-ai-server-agent/internal/agent"
 	"op-ai-server-agent/internal/agentkey"
+	"op-ai-server-agent/internal/areastore"
 	"op-ai-server-agent/internal/certinstall"
 	"op-ai-server-agent/internal/client"
 	"op-ai-server-agent/internal/collector"
@@ -429,6 +430,14 @@ func main() {
 				mirrorSvc, mirrorHandler = svc, svc.Handler()
 			}
 		}
+		// areaSvc serves the file areas (storage_areas_dir) on the same
+		// listener; nil without that directory.
+		var areaSvc *areastore.Service
+		var areaHandler http.Handler
+		if cfg.StorageAreasDir != "" {
+			areaSvc = areastore.New(cfg.StorageAreasDir, nil)
+			areaHandler = areaSvc.Handler()
+		}
 		leaf := proxy.NewLeafHolder(cfg.CertDir)
 		var getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 		var leafLoaded func() bool
@@ -461,6 +470,7 @@ func main() {
 			ReloadLeaf:      reloadLeaf,
 			Reservations:    sharedSpace,
 			Mirror:          mirrorHandler,
+			Areas:           areaHandler,
 		})
 		if err != nil {
 			// Degrade: the agent keeps its other roles.
@@ -469,7 +479,16 @@ func main() {
 				_ = mirrorSvc.Close()
 				mirrorSvc = nil
 			}
+			if areaSvc != nil {
+				_ = areaSvc.Close()
+			}
 		} else {
+			if areaSvc != nil {
+				// Deferred before the storage server's Close, like the
+				// mirror: the listener stops serving before the stores close.
+				defer areaSvc.Close()
+				consumers = append(consumers, areaSvc)
+			}
 			if mirrorSvc != nil {
 				// Deferred before the storage server's Close, so it runs
 				// after it: the listener stops serving the handler before
