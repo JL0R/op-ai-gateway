@@ -16,6 +16,7 @@ export function AgentStatusBar({
   turnActive,
   turnAnchor,
   onStop,
+  onCancelTurn,
   onConfig,
 }: Readonly<{
   t: Translation;
@@ -25,6 +26,8 @@ export function AgentStatusBar({
   turnActive: boolean;
   turnAnchor: { ms: number; at: number } | null;
   onStop: () => void;
+  // Stops the running turn only; the session, its instance and working tree stay.
+  onCancelTurn: () => void;
   onConfig: (configId: string, value: string) => void;
 }>) {
   const [now, setNow] = useState(() => Date.now());
@@ -101,8 +104,19 @@ export function AgentStatusBar({
         </span>
       )}
       {session.detail && <span>{t.agentStateDetailLabel(session.detail)}</span>}
+      {live && turnActive && (
+        <Button size="small" variant="outlined" onClick={onCancelTurn} sx={{ ml: 'auto' }}>
+          {t.agentStatusCancelTurn}
+        </Button>
+      )}
       {live && (
-        <Button size="small" variant="outlined" onClick={onStop} sx={{ ml: 'auto' }}>
+        <Button
+          size="small"
+          variant="outlined"
+          color="error"
+          onClick={onStop}
+          sx={turnActive ? undefined : { ml: 'auto' }}
+        >
           {t.agentStatusStop}
         </Button>
       )}

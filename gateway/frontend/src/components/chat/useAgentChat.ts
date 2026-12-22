@@ -29,8 +29,15 @@ import type { AgentPending } from './AgentBlocks';
 
 export type AgentChatApi = Pick<
   PortalApi,
-  'chat' | 'startAgentChatRun' | 'postAgentDecisions' | 'stopAgentSession' | 'setAgentSessionConfig'
->;
+  | 'chat'
+  | 'startAgentChatRun'
+  | 'postAgentDecisions'
+  | 'stopAgentSession'
+  | 'setAgentSessionConfig'
+  | 'cancelChatRun'
+> &
+  // Finds the portal run of a turn this tab did not start (another tab, a reload).
+  Partial<Pick<PortalApi, 'activeChatRuns'>>;
 
 export type AgentChatSettings = {
   templateId: string;
@@ -90,6 +97,10 @@ function isEnded(state: string): boolean {
   return state === 'ended' || state === 'failed';
 }
 
+// answered_elsewhere: another frontend answered a request first. turn_not_cancelable: the running
+// turn has no portal run (a task or an editor prompted it), so only stopping the session ends it.
+export type AgentChatNotice = 'answered_elsewhere' | 'turn_not_cancelable';
+
 export type AgentChat = {
   loaded: boolean;
   settings: AgentChatSettings;
@@ -105,6 +116,8 @@ export type AgentChat = {
   answerPermission: (requestId: string, optionId: string) => Promise<void>;
   answerElicitation: (requestId: string, response: unknown) => Promise<void>;
   stop: () => Promise<void>;
+  // Cancels the running turn (ACP session/cancel through its portal run); the session stays.
+  cancelTurn: () => Promise<void>;
   // Sets one config option of the session (the status bar's selects).
   setConfig: (configId: string, value: string) => Promise<void>;
   // The stream could not be reattached after several tries; retryStream tries again.
@@ -116,7 +129,7 @@ export function useAgentChat(
   api: AgentChatApi,
   chatId: string | null,
   onError: (err: unknown) => void,
-  onNotice: (kind: 'answered_elsewhere') => void,
+  onNotice: (kind: AgentChatNotice) => void,
 ): AgentChat {
   const [loaded, setLoaded] = useState(false);
   const [doc, setDoc] = useState<AgentDocMessage[]>([]);
@@ -136,6 +149,8 @@ export function useAgentChat(
   // Bumped to reload the document and reattach the stream (a session start or a new session).
   const [epoch, setEpoch] = useState(0);
   const liveRef = useRef<AgentTurn | null>(null);
+  // The portal run of the turn this tab started (startAgentChatRun's run_id); '' when none.
+  const runIdRef = useRef('');
   const docSeqRef = useRef(0);
   const settingsRef = useRef(settings);
   const apiRef = useRef(api);
@@ -163,6 +178,7 @@ export function useAgentChat(
   useEffect(() => {
     // A chat switch starts from nothing: nothing of the previous chat may show.
     liveRef.current = null;
+    runIdRef.current = '';
     setLoaded(false);
     setDoc([]);
     setSettings(NO_SETTINGS);
@@ -203,6 +219,7 @@ export function useAgentChat(
           // A reload a newer one superseded leaves the turn to that one.
           if (disposed || superseded) return;
           liveRef.current = null;
+          runIdRef.current = '';
           setLiveShown(false);
           setTurnActive(false);
           bump();
@@ -238,6 +255,11 @@ export function useAgentChat(
     const onUpdate = (e: Event) => {
       const { update } = JSON.parse((e as MessageEvent).data) as { update: unknown };
       setInfo((prev) => sessionInfoOf(prev, update));
+      // A prompt echo leads a turn with the user's text. The stored document holds that prompt
+      // (with its origin) and the live turn's start reloads it, so the echo would show it twice,
+      // the copy badged "via ACP". The server drops echoes for portal streams; this is the
+      // client's half of the same rule.
+      if (isPromptEcho(liveRef.current, update)) return;
       const first = liveRef.current === null;
       const turn = liveRef.current ?? newAgentTurn();
       liveRef.current = turn;
@@ -342,8 +364,10 @@ export function useAgentChat(
       const s = settingsRef.current;
       const templateId = start?.templateId ?? s.templateId;
       const tokenId = start?.tokenId ?? s.tokenId;
+      let runId = '';
       try {
-        await apiRef.current.startAgentChatRun(chatId, {
+        runIdRef.current = '';
+        const run = await apiRef.current.startAgentChatRun(chatId, {
           user_message: text,
           ...(newSession ? { new_session: true } : {}),
           settings: {
@@ -353,6 +377,7 @@ export function useAgentChat(
             ...(start?.vaultIds ? { vault_entry_ids: start.vaultIds } : {}),
           },
         });
+        runId = run.run_id;
       } catch (err) {
         if (err instanceof PortalApiError && err.code === 'portal.agent_session_ended') {
           setSession((prev) => ({ ...prev, state: 'ended' }));
@@ -360,6 +385,7 @@ export function useAgentChat(
         onErrorRef.current(err);
         return false;
       }
+      runIdRef.current = runId;
       setTurnActive(true);
       setTurnAnchor({ ms: 0, at: Date.now() });
       if (!s.sessionId || newSession) {
@@ -416,6 +442,29 @@ export function useAgentChat(
     }
   }, []);
 
+  const cancelTurn = useCallback(async () => {
+    if (!chatId) return;
+    let runId = runIdRef.current;
+    try {
+      if (!runId && apiRef.current.activeChatRuns) {
+        const { data } = await apiRef.current.activeChatRuns();
+        runId = data.find((r) => r.chat_id === chatId && r.kind === 'agent')?.run_id ?? '';
+      }
+      if (!runId) {
+        onNoticeRef.current('turn_not_cancelable');
+        return;
+      }
+      await apiRef.current.cancelChatRun(chatId, runId);
+    } catch (err) {
+      if (err instanceof PortalApiError && err.code === 'portal.chat_run_not_found') {
+        // The run ended meanwhile, or the turn is no portal run's.
+        onNoticeRef.current('turn_not_cancelable');
+        return;
+      }
+      onErrorRef.current(err);
+    }
+  }, [chatId]);
+
   const setConfig = useCallback(async (configId: string, value: string) => {
     const id = settingsRef.current.sessionId;
     if (!id) return;
@@ -451,7 +500,16 @@ export function useAgentChat(
     answerPermission,
     answerElicitation,
     stop,
+    cancelTurn,
   };
+}
+
+// isPromptEcho: a user_message_chunk that would open the live turn (no assistant message yet).
+function isPromptEcho(turn: AgentTurn | null, update: unknown): boolean {
+  if ((update as { sessionUpdate?: unknown } | null)?.sessionUpdate !== 'user_message_chunk') {
+    return false;
+  }
+  return !turn || !turn.messages.some((m) => m.role === 'assistant');
 }
 
 export { isEnded as agentSessionEnded };

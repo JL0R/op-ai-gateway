@@ -15,6 +15,7 @@ import {
 import type { MessageKey, Translation } from '../shared/types';
 import { toolDownloadName } from '../shared/toolResultFile';
 import { TextDownloadButton } from '../ToolCallBlocks';
+import { AnswerBody } from '../AnswerBody';
 import {
   elicitationOf,
   hasDiff,
@@ -401,11 +402,16 @@ function MessageView({
         </Box>
       )}
       {message.plan && message.plan.length > 0 && <PlanBlock t={t} plan={message.plan} />}
-      {message.content && (
-        <Typography sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-          {message.content}
-        </Typography>
-      )}
+      {message.content &&
+        (isUser ? (
+          <Typography sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+            {message.content}
+          </Typography>
+        ) : (
+          // The agent answers in Markdown: the normal chat's renderer, with its sanitization
+          // (no raw HTML).
+          <AnswerBody text={message.content} raw={false} />
+        ))}
       {message.toolCalls?.map((call) => (
         <Box key={call.id}>
           <AgentToolBlock t={t} call={call} />

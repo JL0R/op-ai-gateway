@@ -344,6 +344,119 @@ describe('AgentChatView', () => {
     expect(await screen.findByTestId('agent-stop-reason')).toHaveTextContent(t.agentStopEndTurn);
   });
 
+  it('shows a portal prompt once during a live turn, without the ACP badge', async () => {
+    // The stored document already holds the prompt (the live turn's start reloads it); a prompt
+    // echo on the stream must not add a second copy badged as coming from an editor.
+    const doc = content(boundSettings, [
+      { id: 'u1', role: 'user', turn_id: 'u1', agent: true, content: 'go now' },
+      { id: 'u1_0', role: 'assistant', turn_id: 'u1', agent: true, content: '', status: 'pending' },
+    ]);
+    renderView(makeApi(doc));
+    const es = await attached();
+    es.emit('snapshot', {
+      state: 'prompting',
+      pending: [],
+      status: 'running',
+      live: { updates: [] },
+    });
+    es.emit('agent_update', {
+      update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'go now' } },
+    });
+    es.emit('agent_update', {
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working' } },
+    });
+    expect(await screen.findByText('Working')).toBeInTheDocument();
+    expect(screen.getAllByText('go now')).toHaveLength(1);
+    expect(screen.getAllByTestId('agent-user-message')).toHaveLength(1);
+    expect(screen.queryByTestId('agent-origin-badge')).toBeNull();
+  });
+
+  it('cancels the running turn through the run it started, apart from stopping the session', async () => {
+    const cancelChatRun = vi.fn().mockResolvedValue({ ok: true });
+    const api = makeApi(content(boundSettings), {
+      startAgentChatRun: vi
+        .fn()
+        .mockResolvedValue({ run_id: 'run_7', chat_id: 'chat_1', status: 'running' }),
+      cancelChatRun,
+    } as unknown as Partial<AgentChatApi>);
+    renderView(api);
+    const es = await attached();
+    es.emit('snapshot', { state: 'ready', pending: [] });
+    expect(screen.queryByRole('button', { name: t.agentStatusCancelTurn })).toBeNull();
+    fireEvent.change(await screen.findByLabelText(t.agentComposerLabel), {
+      target: { value: 'do it' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.agentSend }));
+    fireEvent.click(await screen.findByRole('button', { name: t.agentStatusCancelTurn }));
+    await waitFor(() => expect(cancelChatRun).toHaveBeenCalledWith('chat_1', 'run_7'));
+    expect(api.stopAgentSession).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: t.agentStatusStop })).toBeInTheDocument();
+  });
+
+  it('looks up the run of a turn this tab did not start before cancelling it', async () => {
+    const cancelChatRun = vi.fn().mockResolvedValue({ ok: true });
+    const activeChatRuns = vi.fn().mockResolvedValue({
+      data: [
+        { chat_id: 'chat_other', run_id: 'run_x', status: 'running', kind: 'agent' },
+        { chat_id: 'chat_1', run_id: 'run_9', status: 'running', kind: 'agent' },
+      ],
+    });
+    const api = makeApi(content(boundSettings), {
+      cancelChatRun,
+      activeChatRuns,
+    } as unknown as Partial<AgentChatApi>);
+    renderView(api);
+    const es = await attached();
+    es.emit('snapshot', {
+      state: 'prompting',
+      pending: [],
+      status: 'running',
+      live: { updates: [] },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: t.agentStatusCancelTurn }));
+    await waitFor(() => expect(cancelChatRun).toHaveBeenCalledWith('chat_1', 'run_9'));
+  });
+
+  it('tells the user when a turn has no portal run to cancel', async () => {
+    const cancelChatRun = vi.fn().mockResolvedValue({ ok: true });
+    const activeChatRuns = vi.fn().mockResolvedValue({ data: [] });
+    const api = makeApi(content(boundSettings), {
+      cancelChatRun,
+      activeChatRuns,
+    } as unknown as Partial<AgentChatApi>);
+    const { onNotice } = renderView(api);
+    const es = await attached();
+    es.emit('snapshot', {
+      state: 'prompting',
+      pending: [],
+      status: 'running',
+      live: { updates: [] },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: t.agentStatusCancelTurn }));
+    await waitFor(() => expect(onNotice).toHaveBeenCalledWith(t.agentTurnNotCancelable));
+    expect(cancelChatRun).not.toHaveBeenCalled();
+  });
+
+  it('renders agent text as Markdown, without raw HTML', async () => {
+    const doc = content(boundSettings, [
+      { id: 'u1', role: 'user', turn_id: 'u1', content: 'explain' },
+      {
+        id: 'u1_0',
+        role: 'assistant',
+        turn_id: 'u1',
+        content: 'Use **bold** and `npm test`.\n\n<img src="x" data-testid="raw-img">',
+        status: 'complete',
+        stop_reason: 'end_turn',
+      },
+    ]);
+    renderView(makeApi(doc));
+    const strong = await screen.findByText('bold');
+    expect(strong.tagName).toBe('STRONG');
+    expect(screen.getByText('npm test').tagName).toBe('CODE');
+    expect(screen.queryByTestId('raw-img')).toBeNull();
+    expect(document.querySelector('[data-testid="agent-assistant-message"] img')).toBeNull();
+  });
+
   it('shows the interrupted marker of a turn a restart cut off', async () => {
     const doc = content(boundSettings, [
       { id: 'u1', role: 'user', turn_id: 'u1', content: 'go' },

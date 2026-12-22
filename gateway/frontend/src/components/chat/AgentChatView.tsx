@@ -13,6 +13,7 @@ import {
   agentSessionEnded,
   useAgentChat,
   type AgentChatApi,
+  type AgentChatNotice,
   type AgentStartParams,
 } from './useAgentChat';
 
@@ -47,8 +48,9 @@ export function AgentChatView({
   onNotice: (message: string) => void;
 }>) {
   const notice = useCallback(
-    (kind: 'answered_elsewhere') => {
+    (kind: AgentChatNotice) => {
       if (kind === 'answered_elsewhere') onNotice(t.agentPermissionAnsweredElsewhere);
+      if (kind === 'turn_not_cancelable') onNotice(t.agentTurnNotCancelable);
     },
     [onNotice, t],
   );
@@ -106,6 +108,7 @@ export function AgentChatView({
         turnActive={chat.turnActive}
         turnAnchor={chat.turnAnchor}
         onStop={() => void chat.stop()}
+        onCancelTurn={() => void chat.cancelTurn()}
         onConfig={(id, value) => void chat.setConfig(id, value)}
       />
       {chat.streamLost && (

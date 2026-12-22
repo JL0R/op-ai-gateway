@@ -279,16 +279,20 @@ export type ChatStore = {
   // template id takes the mark off again (the start failed).
   markAgentChat: (chatId: string, templateId: string) => void;
   // The agent endpoints the agent mode uses; absent in a render that never touches them.
-  agentApi: Pick<
-    PortalApi,
-    | 'chat'
-    | 'startAgentChatRun'
-    | 'postAgentDecisions'
-    | 'stopAgentSession'
-    | 'setAgentSessionConfig'
-    | 'usableAgentTemplates'
-    | 'myVaultEntries'
-  > | null;
+  agentApi:
+    | (Pick<
+        PortalApi,
+        | 'chat'
+        | 'startAgentChatRun'
+        | 'postAgentDecisions'
+        | 'stopAgentSession'
+        | 'setAgentSessionConfig'
+        | 'cancelChatRun'
+        | 'usableAgentTemplates'
+        | 'myVaultEntries'
+      > &
+        Partial<Pick<PortalApi, 'activeChatRuns'>>)
+    | null;
   messages: ChatUiMessage[];
   // The ACTIVE chat's streaming flag (derived from runningChatIds). Kept as a
   // simple boolean so existing consumers (Chat.tsx / ChatSidebar.tsx) are

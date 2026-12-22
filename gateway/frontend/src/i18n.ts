@@ -6892,6 +6892,9 @@ const de = {
   agentEmptyChat: 'Noch keine Nachrichten in dieser Agent-Sitzung.',
   agentLoadFailed: 'Der Agent-Chat konnte nicht geladen werden.',
   agentStatusStop: 'Sitzung stoppen',
+  agentStatusCancelTurn: 'Antwort abbrechen',
+  agentTurnNotCancelable:
+    'Diese Antwort wurde nicht im Portal gestartet (eine Aufgabe oder ein Editor); sie endet nur, wenn Sie die Sitzung stoppen.',
   agentStatusElapsed: 'Laufzeit',
   agentStreamLost: 'Die Verbindung zur Sitzung ist abgebrochen.',
   agentStreamRetry: 'Erneut verbinden',
@@ -13225,6 +13228,9 @@ const en: PortalMessages = {
   agentEmptyChat: 'No messages in this agent session yet.',
   agentLoadFailed: 'The agent chat could not be loaded.',
   agentStatusStop: 'Stop session',
+  agentStatusCancelTurn: 'Stop turn',
+  agentTurnNotCancelable:
+    'This turn was not started in the portal (a task or an editor started it); only stopping the session ends it.',
   agentStatusElapsed: 'Elapsed',
   agentStreamLost: 'The connection to the session was lost.',
   agentStreamRetry: 'Reconnect',
