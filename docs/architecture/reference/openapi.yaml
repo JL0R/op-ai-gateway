@@ -1918,6 +1918,9 @@ paths:
                         claude_code_usage_display: { type: boolean }
                         send_usage_limits: { type: boolean }
                         codex_model_switch_prompt: { type: boolean }
+                        agent_access: { type: string, enum: [none, all, selected], description: 'Which agent templates the token may start sessions of (default none).' }
+                        agent_template_ids: { type: array, items: { type: string }, description: 'The template selection for agent_access selected (kept while a template lapses).' }
+                        vault_entry_ids: { type: array, items: { type: string }, description: "The vault entries the token's agent sessions may use." }
     post:
       tags: [portal]
       summary: Create an API token (optionally with a vendor_access policy)
@@ -1946,8 +1949,9 @@ paths:
                 only vendor_access, claude_model_aliases,
                 claude_effort_compatibility, decisions_confidence_normalize,
                 decisions_emulation, claude_code_usage_display,
-                send_usage_limits and codex_model_switch_prompt are modeled
-                here.
+                send_usage_limits, codex_model_switch_prompt and the agent
+                settings (agent_access, agent_template_ids, vault_entry_ids)
+                are modeled here.
               additionalProperties: true
               properties:
                 vendor_access: { $ref: '#/components/schemas/TokenVendorAccess' }
@@ -1992,6 +1996,26 @@ paths:
                     Let Codex offer the gpt-5.4-mini switch (the gateway
                     omits its own credits flags). Effective only with
                     send_usage_limits. Absent means off.
+                agent_access:
+                  type: string
+                  enum: [none, all, selected]
+                  description: >
+                    Which agent templates the token may start sessions of; absent
+                    keeps (none on create). A service token may only be none. Widening
+                    (access raised, a template or an entry added) needs a portal session
+                    or an admin-scope bearer (otherwise 403 portal.principal_forbidden).
+                    An unknown value is 400 token.agent_access_invalid.
+                agent_template_ids:
+                  type: array
+                  items: { type: string }
+                  description: The template selection for agent_access selected; absent keeps. New ids must be usable by the owner.
+                vault_entry_ids:
+                  type: array
+                  items: { type: string }
+                  description: >
+                    The vault entries the token's agent sessions may use; absent keeps.
+                    New ids must be usable by the owner (400 vault.entry_not_usable); two
+                    entries with one name are 400 vault.name_ambiguous.
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -2022,8 +2046,9 @@ paths:
                 only vendor_access, claude_model_aliases,
                 claude_effort_compatibility, decisions_confidence_normalize,
                 decisions_emulation, claude_code_usage_display,
-                send_usage_limits and codex_model_switch_prompt are modeled
-                here.
+                send_usage_limits, codex_model_switch_prompt and the agent
+                settings (agent_access, agent_template_ids, vault_entry_ids)
+                are modeled here.
               additionalProperties: true
               properties:
                 vendor_access: { $ref: '#/components/schemas/TokenVendorAccess' }
@@ -2068,6 +2093,21 @@ paths:
                   description: >
                     Replaces the stored flag when present (true or false);
                     absent keeps it. Effective only with send_usage_limits.
+                agent_access:
+                  type: string
+                  enum: [none, all, selected]
+                  description: >
+                    Replaces the stored value when present; absent keeps it. Widening needs a
+                    portal session or an admin-scope bearer (otherwise 403
+                    portal.principal_forbidden); narrowing needs no privilege.
+                agent_template_ids:
+                  type: array
+                  items: { type: string }
+                  description: Replaces the template selection when present; absent keeps it.
+                vault_entry_ids:
+                  type: array
+                  items: { type: string }
+                  description: Replaces the vault entry selection when present; absent keeps it.
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -2259,10 +2299,20 @@ paths:
                   type: array
                   items:
                     type: object
-                    required: [call_id, allow]
+                    required: [call_id]
+                    description: >
+                      A tool-loop chat answers with allow. An agent chat answers a
+                      permission request with option_id (one of the request's options)
+                      and a form elicitation with response; the first answer wins and a
+                      later one is 409 chat.no_pending_approval.
                     properties:
-                      call_id: { type: string }
-                      allow: { type: boolean }
+                      call_id: { type: string, description: 'The waiting tool call id, or on an agent chat the request id.' }
+                      allow: { type: boolean, description: 'Tool-loop chats: allow or deny the call.' }
+                      option_id: { type: string, description: "Agent chats: the chosen permission option's optionId." }
+                      response:
+                        type: object
+                        additionalProperties: true
+                        description: 'Agent chats: the answer to a form elicitation, {action: accept|decline|cancel, content?}.'
                 always_allow_chat: { type: boolean }
       responses:
         '201': { $ref: '#/components/responses/OpaqueJSON' }
@@ -6567,9 +6617,9 @@ paths:
         '400': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
-  /api/portal/agents/{id}/tasks:
+  /api/portal/agents/{slug}/tasks:
     parameters:
-      - { name: id, description: the template slug, in: path, required: true, schema: { type: string } }
+      - { name: slug, description: 'The template slug (not its agt_ id).', in: path, required: true, schema: { type: string } }
     post:
       tags: [portal]
       summary: Start an agent task run
@@ -6613,7 +6663,7 @@ paths:
       tags: [portal]
       summary: Stop an agent session
       description: >
-        The owner, a manager of the template, or a system admin (force stop). Answers the session DTO. 404 agents.session_not_found; 409 portal.agent_session_ended.
+        The owner, a manager of the template, or a system admin (force stop). A plain API bearer (no admin scope) stops only the sessions it is the parent of; any other session of its user is 403 portal.principal_forbidden. Answers the session DTO. 404 agents.session_not_found; 409 portal.agent_session_ended.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -6641,10 +6691,63 @@ paths:
       tags: [portal]
       summary: Event stream of an agent chat's live session
       description: >
-        Server-sent events: snapshot, agent_update, agent_permission, agent_elicitation, agent_permission_resolved, agent_state, agent_turn_end (a turn's end; the stream goes on) and done (the session ended). Attaches to the live session even without a portal run (task runs, ACP sessions).
+        Server-sent events: snapshot, agent_update, agent_permission, agent_elicitation, agent_permission_resolved, agent_state, agent_turn_end (a turn's end; the stream goes on) and done (the session ended). Attaches to the live session even without a portal run (task runs, ACP sessions). The prompt echo (the user_message_chunk updates the hub sends other frontends) is not forwarded: the stored document holds the prompt with its origin.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/chats/{id}/runs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: 'Chat id, "chat_" + hex.' }
+    post:
+      tags: [portal]
+      summary: Start a chat run (on an agent chat, a prompt of its session)
+      description: >
+        The full body is the Go DTO (see api-surface.md); the agent-chat fields
+        are modeled here. On an agent chat the first run starts the session
+        (settings.agent_template_id, settings.run_as_token_id, optional
+        settings.repo and settings.vault_entry_ids) and later runs prompt it.
+        After the session ended, a run needs new_session true, which starts a
+        fresh session in the same chat (a divider marks it); without it the
+        answer is 409 portal.agent_session_ended. Answers 201 {run_id, chat_id,
+        status, kind: "agent"}; the run id cancels the turn through
+        /runs/{run}/cancel.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              properties:
+                user_message: { description: The prompt (text or content parts). }
+                new_session: { type: boolean, description: 'Agent chats: start a new session after the previous one ended. Absent means false.' }
+                settings: { type: object, additionalProperties: true }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+        '429': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/chats/{id}/runs/{run}/cancel:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: run, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Cancel a running chat run (on an agent chat, the turn)
+      description: >
+        The chat's Stop button. On an agent chat it cancels the turn (ACP
+        session/cancel; the turn ends with stopReason cancelled) and the
+        session stays, unlike POST /api/portal/agents/sessions/{id}/stop. Only a
+        portal run can be cancelled here: a turn a task or an editor prompted has
+        no run. 404 portal.chat_run_not_found for a missing, foreign or finished
+        run.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OkTrue' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/me/agent-servers:
@@ -6682,7 +6785,7 @@ paths:
       tags: [portal]
       summary: Create a personal vault entry
       description: >
-        Body {name, kind (git, http, secret), value, kind settings, release_allowed, release_env}. 400 vault.name_invalid, vault.kind_invalid, vault.host_invalid, vault.base_url_invalid, vault.field_invalid, vault.release_env_invalid, vault.release_required, vault.value_required, vault.value_too_large; 403 vault.private_address_admin_only; 409 vault.name_taken, vault.key_required.
+        A write: needs a portal session or an admin-scope bearer (a plain gateway:use bearer is 403 portal.principal_forbidden). Body {name, kind (git, http, secret), value, kind settings, release_allowed, release_env}. 400 vault.name_invalid, vault.kind_invalid, vault.host_invalid, vault.base_url_invalid, vault.field_invalid, vault.release_env_invalid, vault.release_required, vault.value_required, vault.value_too_large; 403 vault.private_address_admin_only; 409 vault.name_taken, vault.key_required.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -6707,11 +6810,12 @@ paths:
       tags: [portal]
       summary: Update a personal vault entry
       description: >
-        Only the keys sent change; the value stays unless the body carries one.
+        A write: needs a portal session or an admin-scope bearer (a plain gateway:use bearer is 403 portal.principal_forbidden). Only the keys sent change; the value stays unless the body carries one.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '400': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
@@ -6719,10 +6823,11 @@ paths:
       tags: [portal]
       summary: Delete a personal vault entry
       description: >
-        Removes the entry with its grants; the access log stays.
+        A write: needs a portal session or an admin-scope bearer (a plain gateway:use bearer is 403 portal.principal_forbidden). Removes the entry with its grants; the access log stays.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '204': { description: Done (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/me/vault/{id}/agents:
@@ -6732,11 +6837,12 @@ paths:
       tags: [portal]
       summary: Grant a personal vault entry to agent templates
       description: >
-        Body {"agent_template_ids": [...]}.
+        A write: needs a portal session or an admin-scope bearer (a plain gateway:use bearer is 403 portal.principal_forbidden). Body {"agent_template_ids": [...]}.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/me/vault/{id}/log:
@@ -6768,7 +6874,7 @@ paths:
       tags: [portal]
       summary: Create a shared vault entry
       description: >
-        Needs the system scope. Body {name, kind (git, http, secret), value, kind settings, release_allowed, release_env}. 400 vault.name_invalid, vault.kind_invalid, vault.host_invalid, vault.base_url_invalid, vault.field_invalid, vault.release_env_invalid, vault.release_required, vault.value_required, vault.value_too_large; 403 vault.private_address_admin_only; 409 vault.name_taken, vault.key_required.
+        A write: needs a portal session or an admin-scope bearer (a plain gateway:use bearer is 403 portal.principal_forbidden). Needs the system scope. Body {name, kind (git, http, secret), value, kind settings, release_allowed, release_env}. 400 vault.name_invalid, vault.kind_invalid, vault.host_invalid, vault.base_url_invalid, vault.field_invalid, vault.release_env_invalid, vault.release_required, vault.value_required, vault.value_too_large; 403 vault.private_address_admin_only; 409 vault.name_taken, vault.key_required.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -6793,11 +6899,12 @@ paths:
       tags: [portal]
       summary: Update a shared vault entry
       description: >
-        Only the keys sent change; the value stays unless the body carries one.
+        A write: needs a portal session or an admin-scope bearer (a plain gateway:use bearer is 403 portal.principal_forbidden). Only the keys sent change; the value stays unless the body carries one.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '400': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
@@ -6805,10 +6912,11 @@ paths:
       tags: [portal]
       summary: Delete a shared vault entry
       description: >
-        Removes the entry with its grants; the access log stays.
+        A write: needs a portal session or an admin-scope bearer (a plain gateway:use bearer is 403 portal.principal_forbidden). Removes the entry with its grants; the access log stays.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '204': { description: Done (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/vault/{id}/agents:
@@ -6818,11 +6926,12 @@ paths:
       tags: [portal]
       summary: Grant a shared vault entry to agent templates
       description: >
-        Body {"agent_template_ids": [...]}.
+        A write: needs a portal session or an admin-scope bearer (a plain gateway:use bearer is 403 portal.principal_forbidden). Body {"agent_template_ids": [...]}.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/vault/{id}/log:
@@ -6846,11 +6955,12 @@ paths:
       tags: [portal]
       summary: Link a shared vault entry into resource groups
       description: >
-        Body {"resource_group_ids": [...]}. Needs the system scope.
+        A write: needs a portal session or an admin-scope bearer (a plain gateway:use bearer is 403 portal.principal_forbidden). Body {"resource_group_ids": [...]}. Needs the system scope.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/tokens/{id}/agent-sessions:
@@ -6911,6 +7021,24 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '413': { $ref: '#/components/responses/OpaqueJSON' }
         '502': { $ref: '#/components/responses/OpaqueJSON' }
+    post:
+      tags: [mcp]
+      summary: Git smart HTTP broker, pack requests
+      description: >
+        Run token only. git-upload-pack (fetch, clone) and git-receive-pack (push; needs the entry's allow_push, else 403 broker.push_not_allowed), relayed like GET with the body streamed both ways and capped by OP_AI_GATEWAY_BROKER_MAX_BYTES. Errors as GET.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200': { description: The pack answer of the upstream, relayed. }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/OpaqueJSON' }
+        '502': { $ref: '#/components/responses/OpaqueJSON' }
   /broker/{entry}/{path}:
     parameters:
       - { name: entry, in: path, required: true, schema: { type: string } }
@@ -6919,10 +7047,27 @@ paths:
       tags: [mcp]
       summary: HTTP broker (any method)
       description: >
-        Run token only (GET shown). Forwards to the http vault entry's base_url plus the path with the entry's header added and the caller's credentials and X-OP-* headers stripped. Errors as the git broker.
+        Run token only (GET shown; POST below, and every other method is relayed the same way). Forwards to the http vault entry's base_url plus the path with the entry's header added and the caller's credentials and X-OP-* headers stripped. Errors as the git broker.
       security: [{ bearerAuth: [] }]
       responses:
         '200': { description: Done (empty body) }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/OpaqueJSON' }
+        '502': { $ref: '#/components/responses/OpaqueJSON' }
+    post:
+      tags: [mcp]
+      summary: HTTP broker, request with a body
+      description: >
+        Run token only. As GET, with the request body forwarded (capped by OP_AI_GATEWAY_BROKER_MAX_BYTES). PUT, PATCH and DELETE behave the same. Errors as the git broker.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          '*/*':
+            schema: { type: string, format: binary }
+      responses:
+        '200': { description: The answer of the upstream, relayed. }
         '400': { $ref: '#/components/responses/OpaqueJSON' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }

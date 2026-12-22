@@ -83,7 +83,7 @@ directly (`container.agent_not_linkable`, 400).
 | `name`, `description` | free text, at most 120 and 2000 bytes (`agents.field_invalid`) |
 | `container_id` | unique, cascades with the definition |
 | `owner_user_id` | null for an operator template; the creator for a personal one |
-| `repo_url`, `repo_ref` | optional default repository (HTTPS, no credentials, query or fragment: `agents.repo_url_invalid`) and ref |
+| `repo_url`, `repo_ref` | optional default repository (HTTPS, no port, credentials, query or fragment: `agents.repo_url_invalid`; the git broker is host-only, so a port is refused rather than dropped) and ref (no whitespace, not beginning with `-`: `agents.field_invalid`) |
 | `repo_user_editable` | default **true**: the user may name another repository at start |
 | `repo_hosts` | at most 50 exact host names a user-named repository may use; empty means only the host of `repo_url` (`agents.repo_hosts_invalid`) |
 | `max_sessions` | concurrent sessions, 1 to 200, default **10** (`agents.max_sessions_invalid`) |
@@ -120,9 +120,22 @@ drop live instances ([§12](#12-failure-behaviour)).
 `images/agent-codex/` ships the Codex reference agent: `node:24.24.0-slim` pinned by digest, git, and
 `@agentclientprotocol/codex-acp` **2.16.1**, running as the non-root `node` user, started by `entrypoint.sh`.
 The entrypoint clones `OP_GIT_URL` at `OP_GIT_REF` into `/workspace/repo` (shallow, depth 1 by default); an
-existing `/workspace/repo` from an earlier process of the same instance is kept. It sends
-`Authorization: Bearer $OP_RUN_TOKEN` only to the gateway's own URL (through git's environment config, never
-argv), then `exec`s codex-acp.
+existing `/workspace/repo` checkout (with `.git`) from an earlier process of the same instance is kept. It sends
+`Authorization: Bearer $OP_RUN_TOKEN` only to the gateway's own URL (through git's environment config during the
+clone, never argv), then `exec`s codex-acp.
+
+- **The header stays for the agent.** After the clone the same broker-scoped `http.<gateway>/.extraHeader` is
+  stored in the repository's local config (written with the shell's `printf` builtin, not argv; a kept
+  repository gets the current token in place of the old one). So the agent's own `git fetch`, `pull` and
+  `push` reach the git broker, which is what makes `allow_push` usable with the reference image. The run token
+  therefore also sits on the container's disk; it is session-bound, address-bound and already in the process
+  environment.
+- **Safe clone.** Every clone attempt goes into a fresh `mktemp -d` directory beside the target and is moved
+  into place on success; only that temporary directory is ever deleted. A `/workspace/repo` that holds files
+  but no `.git` (for example after the agent ran `rm -rf .git` and the instance restarted) is never cloned over
+  or deleted: the start fails `clone_failed` with a stderr line.
+- **Refs are never options.** The ref is bound to `--branch=` or follows `--end-of-options`, and the gateway
+  refuses a ref beginning with `-` at template and start validation (`400 agents.field_invalid`).
 
 The relay carries stdout only. On a failed clone the entrypoint writes one JSON-RPC notification
 `{"jsonrpc":"2.0","method":"_op/startup","params":{"phase":"clone","ok":false,"reason":"…"}}` (ACP reserves
@@ -194,6 +207,11 @@ end) and fanned out to every attached frontend: the portal's SSE stream and ever
 loaded the session, verbatim except for the `_meta` the hub strips. A frontend more than 256 events behind is
 dropped; the portal reconnects.
 
+The prompt itself is echoed to every other frontend as `user_message_chunk` updates, marked as an echo with the
+frontend that sent it (`Event.Echo`, `Event.From`). External ACP clients show it as the user's message. Portal
+streams drop it: every portal tab reloads the stored prompt, origin included, when the live turn starts, so the
+echo would show the prompt twice, the copy wrongly badged "via ACP".
+
 ### 4.3 Permission requests
 
 `session/request_permission` goes to every attached frontend and **the first answer wins**: the hub answers
@@ -229,8 +247,10 @@ with the reason. The chat stays readable. A new prompt in an ended session's cha
 (the run body field `new_session`): a fresh instance and clone, a divider in the chat, no history for the
 agent.
 
-- **Idle** means no attached frontend and no activity for `idle_timeout_seconds`. **Max duration** counts from
-  creation.
+- **Idle** means no running turn, no attached frontend and no activity for `idle_timeout_seconds`. A running
+  turn is never idle, even one long tool call with no update and no frontend (a task, a closed tab);
+  `max_session_seconds` caps a runaway turn, and the idle clock restarts at the turn's end. **Max duration**
+  counts from creation.
 - **The parent check** runs in the 60 s sweep and at every prompt, with a context detached from the caller's
   and bounded to 10 s. A read that fails skips the tick; only a definite "not usable" ends the session
   `parent_locked`. The run token itself is refused on the very next request ([§6](#6-run-tokens)); the hub
@@ -239,8 +259,9 @@ agent.
   revoked.
 
 `POST /api/portal/agents/sessions/{id}/stop` stops a session: the owner, a manager of the template, or a
-system admin (force stop); anyone else gets `404 agents.session_not_found`. A session that has ended is `409
-portal.agent_session_ended`.
+system admin (force stop); anyone else gets `404 agents.session_not_found`. A plain API bearer (no admin
+scope) stops only the sessions it is the parent of; another session of its user is `403
+portal.principal_forbidden`. A session that has ended is `409 portal.agent_session_ended`.
 
 ### 4.6 Gateway restart
 
@@ -277,15 +298,19 @@ the session is `prompting` answers `409 portal.chat_run_active`.
 | `POST /api/portal/chats/{id}/runs` | The first run starts the session, later runs prompt it; body field `new_session` starts a new one after the old ended. `201 {run_id, chat_id, status, kind:"agent"}`. A turn in flight is `409 portal.agent_session_busy`, an ended session `409 portal.agent_session_ended` |
 | `GET /api/portal/chats/{id}/runs/{runId}/events` | The run's SSE stream: a `snapshot` (state, config options, pending requests, the live turn), then `agent_update`, `agent_permission`, `agent_elicitation`, `agent_permission_resolved` and `agent_state`, and `done` with the stop reason |
 | `GET /api/portal/chats/{id}/events` | Attaches to the chat's **live session even without a portal run** (a task run, an ACP session, another tab). Same events; a turn's end is `agent_turn_end` and the stream goes on, `done` comes when the session ends. While open, a frontend is attached, so a task's permission request waits for an answer |
-| `POST /api/portal/chats/{id}/runs/{runId}/cancel` | Cancels the turn |
+| `POST /api/portal/chats/{id}/runs/{runId}/cancel` | Cancels the turn (ACP `session/cancel`); the session, its instance and working tree stay. Only a portal run can be cancelled: a turn a task or an editor prompted has no run (`404 portal.chat_run_not_found`) |
 | `POST /api/portal/chats/{id}/approvals` | Answers pending requests: `decisions[{call_id, option_id}]` or, for a form elicitation, `decisions[].response` (`{action, content}`) |
 
 Every agent operation on a chat goes through one check: the session must belong to the caller and be bound to
 exactly this chat, so a chat document can never point an operation at another session. The chat renders the
-agent's text, thoughts (collapsed), tool calls as agent tool blocks (title, kind, status, content, locations;
+agent's text as Markdown (the normal chat's renderer, no raw HTML; user messages stay plain text), thoughts
+(collapsed), tool calls as agent tool blocks (title, kind, status, content, locations;
 diffs as unified diffs), the plan as an in-place checklist, permission cards under the tool block they concern
 (allow once, allow always, reject once, reject always), and the stop reason of each turn. The status bar shows
-state, elapsed time, repository and ref, the config option selectors and "Stop session".
+state, elapsed time, repository and ref, the config option selectors, "Stop turn" while a turn runs and
+"Stop session". "Stop turn" cancels through the run id the tab's own start returned or, for a turn another tab
+started, the active runs list; a turn without a portal run gets a notice that only stopping the session ends
+it.
 
 ## 6. Run tokens
 
@@ -360,6 +385,12 @@ it waits, so a locked parent also cancels the wait.
 write-only, never read back; at most 16 KiB, `vault.value_too_large`, `vault.value_required`), `version`,
 kind-specific settings, `release_allowed` (default false), `release_env`, timestamps. A disk store without the
 capture key refuses entries (`409 vault.key_required`).
+
+- **Who writes.** Every write (create, update, delete, the template grants and, for shared entries, the
+  resource-group links) needs a portal session or an admin-scope bearer, the rule that gates widening a
+  token's `agent_access`; a plain `gateway:use` bearer may only read (`403 portal.principal_forbidden`).
+  Otherwise such a bearer, the editor token handed to `op-acp` for one, could turn release on for its owner's
+  entry, grant it, open a session and read the value back, which defeats brokered-by-default.
 
 - **Names** match `[a-z][a-z0-9_-]{0,63}` (`vault.name_invalid`) and are unique per owner (`409
   vault.name_taken`). A personal entry **wins over a shared one with the same name**, in release, in the
@@ -481,7 +512,9 @@ with 1008.
 **`op-acp`** (`gateway/backend/cmd/op-acp`) is the stdio bridge for editors: stdio ACP towards the editor, the
 WebSocket endpoint towards the gateway; `OP_ACP_TOKEN=<api token> op-acp <wss-or-https-url-to-/acp/slug>`. It
 does no parsing beyond framing (one line is one frame). Exit codes: 0 stdin ended and the socket closed
-cleanly, 1 the socket closed or failed, 2 usage or configuration error.
+cleanly, 1 the socket closed or failed, 2 usage or configuration error. `http://` and `ws://` would send
+`OP_ACP_TOKEN` in clear, so they are accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`; no
+name is resolved for the check); every other host needs `https://` or `wss://` (exit 2 otherwise).
 
 ## 10. The ServerAgent
 

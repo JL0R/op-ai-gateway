@@ -72,8 +72,9 @@ sends the scoped header; it is skipped when `git` or `python3` is missing.
 ## Using it from an editor: `op-acp`
 
 `make op-acp` builds `bin/op-acp`, a bridge from an editor's stdio ACP to the gateway's
-`/acp/<agent-slug>` WebSocket. Give it the endpoint URL (`https://` or `wss://`) and an API
-token with agent access in `OP_ACP_TOKEN`:
+`/acp/<agent-slug>` WebSocket. Give it the endpoint URL (`https://` or `wss://`; `http://` and
+`ws://` only for a loopback host, since they would send the token in clear) and an API token
+with agent access in `OP_ACP_TOKEN`:
 
 ```sh
 OP_ACP_TOKEN=<api token> op-acp https://gateway.example/acp/codex

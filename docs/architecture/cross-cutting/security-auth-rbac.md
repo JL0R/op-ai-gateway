@@ -1922,8 +1922,17 @@ Agent workloads ([Agent Workloads](agent-workloads.md), [ADR-176](../09-architec
   only the workload module. Operator templates are managed with the workload right; shared vault entries need
   system scope. Admins see session metadata only (`?all=1`, no chat id, no stop reason), may force-stop any
   session, and can never read another user's chat or reach their session.
+- **Portal session API under a bearer.** A plain API bearer on the portal session API
+  (`/api/portal/agents/sessions`, the chat event streams) sees all of its user's sessions, the same as chats. It
+  stops only the sessions it is the parent of: stopping any other session of its user needs a portal session or
+  an admin-scope bearer (`403 portal.principal_forbidden`), the rule of the vault writes below.
 - **Vault.** Values are sealed (`capture.SealSecret`), write-only and absent from every log, usage row, chat
-  document and response except the explicit on-demand release. A disk store without the capture key refuses
+  document and response except the explicit on-demand release. Every write (create, update, delete, template
+  grants, resource-group links; personal and shared) needs a management principal, a portal session or an
+  admin-scope bearer (`principalMayManageTokenSetting`, the rule that also gates widening a token's
+  `agent_access`); a plain `gateway:use` bearer gets `403 portal.principal_forbidden` and may only read. Otherwise
+  such a bearer, for example the editor token handed to `op-acp`, could turn release on for its owner's entry and
+  read it back through a session it opens. A disk store without the capture key refuses
   entries (`409 vault.key_required`). The vault's grants (owner to template, shared entry to resource group) and
   the selection of entries per token and per session are described in
   [Agent Workloads §8](agent-workloads.md#8-the-credential-vault).
