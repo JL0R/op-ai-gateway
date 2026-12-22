@@ -210,7 +210,9 @@ dropped; the portal reconnects.
 The prompt itself is echoed to every other frontend as `user_message_chunk` updates, marked as an echo with the
 frontend that sent it (`Event.Echo`, `Event.From`). External ACP clients show it as the user's message. Portal
 streams drop it: every portal tab reloads the stored prompt, origin included, when the live turn starts, so the
-echo would show the prompt twice, the copy wrongly badged "via ACP".
+echo would show the prompt twice, the copy wrongly badged "via ACP". A tab starts the live turn of a prompt sent
+elsewhere (an editor, another tab, a task) at the session's `agent_state` `prompting`, so the prompt, the clock
+and the waiting composer show before the agent's first update.
 
 ### 4.3 Permission requests
 

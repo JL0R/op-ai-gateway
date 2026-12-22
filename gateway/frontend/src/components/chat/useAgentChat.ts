@@ -151,6 +151,9 @@ export function useAgentChat(
   const liveRef = useRef<AgentTurn | null>(null);
   // The portal run of the turn this tab started (startAgentChatRun's run_id); '' when none.
   const runIdRef = useRef('');
+  // This tab sent the running turn's prompt (set before the request): its send already marked
+  // the turn active and reloads the document, so the prompting state must not start it again.
+  const ownTurnRef = useRef(false);
   const docSeqRef = useRef(0);
   const settingsRef = useRef(settings);
   const apiRef = useRef(api);
@@ -179,6 +182,7 @@ export function useAgentChat(
     // A chat switch starts from nothing: nothing of the previous chat may show.
     liveRef.current = null;
     runIdRef.current = '';
+    ownTurnRef.current = false;
     setLoaded(false);
     setDoc([]);
     setSettings(NO_SETTINGS);
@@ -220,6 +224,7 @@ export function useAgentChat(
           if (disposed || superseded) return;
           liveRef.current = null;
           runIdRef.current = '';
+          ownTurnRef.current = false;
           setLiveShown(false);
           setTurnActive(false);
           bump();
@@ -289,6 +294,17 @@ export function useAgentChat(
         detail?: string;
       };
       setSession({ state: d.state ?? '', endReason: d.end_reason ?? '', detail: d.detail ?? '' });
+      // A turn prompted elsewhere (an editor, another tab, a task) starts here: the prompt echo is
+      // not forwarded, so without this the turn would show only with the agent's first update.
+      // Like the echo did: the turn is live, its clock runs, and the reload shows the stored
+      // prompt. This tab's own prompt already did all of that in send.
+      if (d.state === 'prompting' && liveRef.current === null && !ownTurnRef.current) {
+        liveRef.current = newAgentTurn();
+        setTurnActive(true);
+        setTurnAnchor((a) => a ?? { ms: 0, at: Date.now() });
+        bump();
+        showLive();
+      }
     };
     const onTurnEnd = () => {
       setTurnAnchor(null);
@@ -365,6 +381,7 @@ export function useAgentChat(
       const templateId = start?.templateId ?? s.templateId;
       const tokenId = start?.tokenId ?? s.tokenId;
       let runId = '';
+      ownTurnRef.current = true;
       try {
         runIdRef.current = '';
         const run = await apiRef.current.startAgentChatRun(chatId, {
@@ -382,6 +399,7 @@ export function useAgentChat(
         if (err instanceof PortalApiError && err.code === 'portal.agent_session_ended') {
           setSession((prev) => ({ ...prev, state: 'ended' }));
         }
+        ownTurnRef.current = false;
         onErrorRef.current(err);
         return false;
       }

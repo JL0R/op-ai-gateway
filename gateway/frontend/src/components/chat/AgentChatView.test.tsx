@@ -371,6 +371,51 @@ describe('AgentChatView', () => {
     expect(screen.queryByTestId('agent-origin-badge')).toBeNull();
   });
 
+  it('starts the live turn on the prompting state of a turn prompted elsewhere', async () => {
+    // An editor (or another tab, or a task) prompts: the echo is not forwarded, so the
+    // prompting state is the turn's start. The stored prompt shows and the composer waits.
+    const before = content(boundSettings);
+    const after = content(boundSettings, [
+      { id: 'u1', role: 'user', turn_id: 'u1', content: 'from editor', origin: 'acp' },
+      { id: 'u1_0', role: 'assistant', turn_id: 'u1', content: '', status: 'pending' },
+    ]);
+    const chat = vi
+      .fn()
+      .mockResolvedValueOnce({ id: 'chat_1', content: before })
+      .mockResolvedValueOnce({ id: 'chat_1', content: before })
+      .mockResolvedValue({ id: 'chat_1', content: after });
+    renderView(makeApi(before, { chat } as unknown as Partial<AgentChatApi>));
+    const es = await attached();
+    es.emit('snapshot', { state: 'ready', pending: [] });
+    await waitFor(() => expect(chat).toHaveBeenCalledTimes(2));
+    expect(await screen.findByLabelText(t.agentComposerLabel)).not.toBeDisabled();
+    es.emit('agent_state', { state: 'prompting' });
+    expect(await screen.findByText('from editor')).toBeInTheDocument();
+    expect(screen.getByLabelText(t.agentComposerLabel)).toBeDisabled();
+    expect(screen.getByTestId('agent-elapsed')).toBeInTheDocument();
+    expect(chat).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not start a second turn on the prompting state of this tab's own prompt", async () => {
+    const chat = vi.fn().mockResolvedValue({ id: 'chat_1', content: content(boundSettings) });
+    const api = makeApi(content(boundSettings), { chat } as unknown as Partial<AgentChatApi>);
+    renderView(api);
+    const es = await attached();
+    es.emit('snapshot', { state: 'ready', pending: [] });
+    await waitFor(() => expect(chat).toHaveBeenCalledTimes(2));
+    fireEvent.change(await screen.findByLabelText(t.agentComposerLabel), {
+      target: { value: 'mine' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.agentSend }));
+    await waitFor(() => expect(api.startAgentChatRun).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(chat).toHaveBeenCalledTimes(3));
+    es.emit('agent_state', { state: 'prompting' });
+    // The send already started the turn and reloaded; the state starts nothing more.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(chat).toHaveBeenCalledTimes(3);
+    expect(screen.getByLabelText(t.agentComposerLabel)).toBeDisabled();
+  });
+
   it('cancels the running turn through the run it started, apart from stopping the session', async () => {
     const cancelChatRun = vi.fn().mockResolvedValue({ ok: true });
     const api = makeApi(content(boundSettings), {
