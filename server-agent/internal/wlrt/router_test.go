@@ -42,7 +42,9 @@ type fakeEnsurer struct {
 
 	transport string // Transport answer
 
-	stopErr  error // StopInstance error
+	stopErr  error  // StopInstance error
+	lastText string // InstanceLastStderr answer
+	lastErr  error
 	stopMu   sync.Mutex
 	stopKeys []string
 }
@@ -52,6 +54,10 @@ func (f *fakeEnsurer) StopInstance(_ context.Context, id, key string) error {
 	f.stopKeys = append(f.stopKeys, id+"/"+key)
 	f.stopMu.Unlock()
 	return f.stopErr
+}
+
+func (f *fakeEnsurer) InstanceLastStderr(context.Context, string, string) (string, bool, error) {
+	return f.lastText, false, f.lastErr
 }
 
 func (f *fakeEnsurer) OpenStdio(context.Context, string) (*stdioRelay, error) {

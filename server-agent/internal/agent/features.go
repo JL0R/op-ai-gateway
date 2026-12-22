@@ -719,6 +719,12 @@ var Features = []Feature{
 	//
 	// Since is 0.39.0 (the agent workloads follow-ups bump).
 	{Name: FeatureRouterBootID, Since: sinceAgentFollowups},
+	// instance_last_stderr: GET /c/<id>/u/<key>/last-stderr answers the
+	// masked stderr tail (4 KiB) of an agent instance, live or removed within
+	// the last 60 s. Declared unconditionally.
+	//
+	// Since is 0.39.0 (the agent workloads follow-ups bump).
+	{Name: FeatureInstanceLastStderr, Since: sinceAgentFollowups},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -846,6 +852,10 @@ const FeatureWorkloadAgent = "workload_agent"
 // FeatureRouterBootID names the router_boot_id feature (see its registry
 // entry): the per-process boot id on every workload router response.
 const FeatureRouterBootID = "router_boot_id"
+
+// FeatureInstanceLastStderr names the instance_last_stderr feature (see its
+// registry entry): the retained stderr tail of an agent instance.
+const FeatureInstanceLastStderr = "instance_last_stderr"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

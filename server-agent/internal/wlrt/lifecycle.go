@@ -768,7 +768,11 @@ func (r *Runtime) forget(c *ctr) {
 	r.cancel(&c.sweepT)
 	r.failWaiters(c, ErrNotFound)
 	r.stopFollow(c, nil)
-	r.logs.forget(c.id)
+	if c.parent != "" {
+		r.retainInstanceLog(c)
+	} else {
+		r.logs.forget(c.id)
+	}
 	delete(r.ctrs, c.id)
 	for _, g := range c.goneWaiters {
 		close(g)

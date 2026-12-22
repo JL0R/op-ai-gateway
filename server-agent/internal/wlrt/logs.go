@@ -167,6 +167,11 @@ type logHub struct {
 	due    map[string]bool
 	replay map[string][]logEntry
 	ready  map[string]bool
+
+	// Removed instances' stderr tails (tail.go), guarded by mu too.
+	tails     map[string]retainedTail
+	tailOrder []string // ids in retention order, oldest first
+	draining  map[string]chan struct{}
 }
 
 func newLogHub(now func() time.Time) *logHub {
@@ -178,6 +183,8 @@ func newLogHub(now func() time.Time) *logHub {
 		due:      map[string]bool{},
 		replay:   map[string][]logEntry{},
 		ready:    map[string]bool{},
+		tails:    map[string]retainedTail{},
+		draining: map[string]chan struct{}{},
 	}
 }
 

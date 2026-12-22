@@ -1246,7 +1246,7 @@ func TestFeatureRegistryHasWorkloadAgent(t *testing.T) {
 		if f.Name == FeatureWorkloadAgent {
 			found = true
 			if f.Since != "0.38.0" {
-				t.Fatalf("workload_agent Since = %q, want 0.39.0", f.Since)
+				t.Fatalf("workload_agent Since = %q, want 0.38.0", f.Since)
 			}
 		}
 	}
@@ -1279,6 +1279,30 @@ func TestFeaturesDeclareRouterBootID(t *testing.T) {
 	}
 	if !slices.Contains(FeatureNames(), FeatureRouterBootID) {
 		t.Fatal("FeatureNames() lacks router_boot_id")
+	}
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0", Version)
+	}
+}
+
+func TestFeaturesDeclareInstanceLastStderr(t *testing.T) {
+	if FeatureInstanceLastStderr != "instance_last_stderr" {
+		t.Fatalf("FeatureInstanceLastStderr = %q, want the wire literal instance_last_stderr", FeatureInstanceLastStderr)
+	}
+	found := false
+	for _, f := range Features {
+		if f.Name == FeatureInstanceLastStderr {
+			found = true
+			if f.Since != "0.39.0" {
+				t.Fatalf("instance_last_stderr Since = %q, want 0.39.0", f.Since)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("Features does not declare instance_last_stderr")
+	}
+	if !slices.Contains(FeatureNames(), FeatureInstanceLastStderr) {
+		t.Fatal("FeatureNames() lacks instance_last_stderr")
 	}
 	if Version != "0.39.0" {
 		t.Fatalf("Version = %q, want 0.39.0", Version)

@@ -26,6 +26,7 @@ type ensurer interface {
 	Route(id string) RouteInfo
 	OpenStdio(ctx context.Context, target string) (*stdioRelay, error)
 	StopInstance(ctx context.Context, id, key string) error
+	InstanceLastStderr(ctx context.Context, id, key string) (text string, truncated bool, err error)
 }
 
 // Request headers the router handles itself: the JWT the gateway sends for an
@@ -169,6 +170,10 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		rt.serveInstanceOp(w, req, rq)
 		return
 	}
+	if rq.agent && rq.instance && rq.path == pathLastStderr {
+		rt.serveLastStderr(w, req, rq)
+		return
+	}
 	if rq.stdio {
 		// A stdio container serves no HTTP: only the relay request.
 		if code := stdioRefusal(req, rq.path); code != "" {
@@ -225,6 +230,33 @@ func (rt *router) serveInstanceOp(w http.ResponseWriter, req *http.Request, rq r
 		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
 	default:
 		rt.ensureError(w, req, err)
+	}
+}
+
+// pathLastStderr is the router's own route below an agent instance: the
+// masked stderr tail of the instance, live or removed within the last minute.
+const pathLastStderr = "/last-stderr"
+
+// serveLastStderr answers GET /c/<id>/u/<key>/last-stderr of an agent
+// definition. It never creates an instance.
+func (rt *router) serveLastStderr(w http.ResponseWriter, req *http.Request, rq routed) {
+	if req.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeCode(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, "")
+		return
+	}
+	text, truncated, err := rt.rt.InstanceLastStderr(req.Context(), rq.id, rq.key)
+	switch {
+	case err == nil:
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(struct {
+			Text      string `json:"text"`
+			Truncated bool   `json:"truncated"`
+		}{text, truncated})
+	case errors.Is(err, ErrNotFound):
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
+	default:
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, "")
 	}
 }
 
