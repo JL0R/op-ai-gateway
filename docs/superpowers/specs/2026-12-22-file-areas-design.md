@@ -75,7 +75,9 @@ These points came from the user and are fixed:
 **Anti-goals.** Any of these makes the work a failure, even if it technically runs:
 
 - the gateway writes file content to its disk or database;
-- a storage server can read file content or file names;
+- a storage server can read file content or file names (the anti-goal on the gateway covers the file
+  store: what a chat turn showed the model, such as a tool result or an attached file, stays in the sealed
+  chat transcript as today);
 - an admin reads a chat or a file that was not shared with them;
 - agents run builds over a network file system;
 - a writer's change is silently lost.
@@ -310,18 +312,30 @@ ServerAgent itself created for an area or volume. It still refuses arbitrary hos
 **Gateway visibility.** The gateway shows the sync state per session: mode, path, lag and conflicts. A
 session end triggers a final push before the instance is removed.
 
-**Repositories.** The git clone moves into the area:
+**Repositories (my call).** The git clone moves into an area, and concurrent sessions never share a working
+tree:
 
-- the first session clones once into the project area through the git broker;
-- later sessions reuse it;
+- the repository lives in the owner's `all` area (the project's, or the user's for a chat without a project),
+  at `/repos/<name>`; the first session clones it once through the git broker;
+- every agent session gets its **own branch and its own `git worktree`** (`/repos/<name>/.worktrees/<session>`),
+  so the index and HEAD are per session; ref files differ per branch, and objects are content-addressed, so
+  live sync of `.git` sees no colliding writes;
+- the sync engine sets `gc.auto=0` (and no `pack-refs`) in synced repositories, because a repack or a
+  `packed-refs` rewrite is the one whole-file write two sessions could collide on; the gateway's maintenance
+  job may run `git gc` while no session holds the repository;
+- if a conflict copy still appears inside `.git`, the sync engine drops it and reports it instead of
+  leaving it in the repository;
 - `OP_GIT_URL` keeps working for templates without areas.
 
 **Lifetime of the working copy.** It is deleted after the session ends, plus a grace period (default 1 h,
 configurable), so a quick restart of the same chat's agent re-syncs only the differences. The docs note
 that a working copy is plaintext on the workload server's disk while it exists.
 
-**Survival.** Sessions now outlive a ServerAgent restart and a spec change: the data is in the area, not in
-the container. The "accepted until #509" notes in agent-workloads, ADR-178 and the risks file change
+**Survival (my call).** Sessions now outlive a ServerAgent restart and a spec change. The working files are
+in the areas, and the **agent's own state directory** (its home, for example `CODEX_HOME`, where the agent
+keeps the thread that `session/load` reads) is persisted in a hidden, exclusive **state area** owned by the
+chat session, not visible in the file view or to other members. A recovery mounts it again, so `session/load`
+finds its thread exactly as after a gateway restart today. The "accepted until #509" notes in agent-workloads, ADR-178 and the risks file change
 accordingly.
 
 ### 6.6 Exclusive mode and persistent volumes (#509)
@@ -336,8 +350,10 @@ accordingly.
 ServerAgent reports the container gone, or after an admin action. A broken lease's late writes are
 rejected by the fencing epoch.
 
-**Volumes.** A workload container spec may declare volumes as `{area, mount_path}`, backed by exclusive
-areas of `owner_kind` `workload`. The ServerAgent:
+**Volumes.** A workload container spec may declare volumes as `{name, mount_path}`, backed by exclusive
+areas of `owner_kind` `workload`. My call: a volume belongs to an **instance**, keyed like the instance
+(definition plus instance key), so a `per_user` MCP container gets one volume per user and a single-instance
+definition gets one volume; one lease per volume then never blocks a sibling instance. The ServerAgent:
 
 - acquires the lease;
 - restores the working copy from the latest checkpoint plus the journal;
@@ -345,9 +361,14 @@ areas of `owner_kind` `workload`. The ServerAgent:
 - syncs it by the container's sync mode (default `interval` 60 s);
 - does a final push on stop.
 
-**Consistency.** The journal state at a stop is consistent. States taken between stops are crash-consistent
-only. An optional `pre_snapshot` command run in the container (for example a database dump) can be
-declared; the builder wires it as an exec before an interval snapshot.
+**Consistency (my call).** Reading a file while the container writes it gives a torn copy, so an interval
+snapshot of an exclusive volume briefly **pauses the container** (Docker pause), copies the files changed
+since the last snapshot to a local staging directory (reflink where the file system supports it), unpauses,
+and only then chunks and uploads from the staging copy. That gives a real crash-consistent state at every
+interval; the pause lasts as long as the local copy of the changed files. A stop gives a clean state. An
+optional `pre_snapshot` command (for example a database dump) runs before the pause for an
+application-consistent state. A volume can opt out of pausing (`pause: false`); its interval states are then
+marked "may be torn", and restore prefers the last clean or paused state.
 
 **Snapshots.** A snapshot is a named journal sequence, protected from compaction. The ServerAgent marks one
 at every stop and at every interval push.
@@ -385,6 +406,16 @@ content or names (§3).
 - Deleting a project, chat or user deletes its areas: first a soft-delete window (default 7 days), then
   garbage collection.
 - A chat area goes with its chat.
+
+**Members leaving (my call).**
+
+- A shared project chat belongs to the project, not to its creator: deleting the creator keeps the chat and
+  its areas (the creator is shown as "former member"). A private project chat goes with its user.
+- When the project owner is deleted or leaves, ownership passes to the longest-standing writer; a project
+  with no writer left is soft-deleted.
+- Removing a member revokes their broker secrets at once and ends their running agent sessions in the
+  project; their working copies are deleted. Data keys are not rotated: the member could read the plaintext
+  anyway, and without a broker secret they can no longer reach the store.
 
 ## 7. Behaviour a user will notice (edge cases)
 
