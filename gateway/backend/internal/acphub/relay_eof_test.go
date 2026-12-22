@@ -118,12 +118,18 @@ func TestEOFSameBootIDLiveReprobesForTheDetail(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		second tailAnswer
+		reason string
 		detail string
 	}{
-		{"retained tail", tailAnswer{tail: Tail{Text: "x\nfatal: later\n", BootID: bootA}}, "fatal: later"},
-		{"still live", tailAnswer{tail: Tail{Text: "still here\n", BootID: bootA, Live: true}}, "still here"},
-		{"gone", tailAnswer{tail: Tail{BootID: bootA}, err: ErrInstanceGone}, ""},
-		{"no answer keeps the first", tailAnswer{err: ErrRouterUnreachable}, "first"},
+		{"retained tail", tailAnswer{tail: Tail{Text: "x\nfatal: later\n", BootID: bootA}}, routing.AgentEndInstanceCrashed, "fatal: later"},
+		{"still live", tailAnswer{tail: Tail{Text: "still here\n", BootID: bootA, Live: true}}, routing.AgentEndInstanceCrashed, "still here"},
+		{"gone", tailAnswer{tail: Tail{BootID: bootA}, err: ErrInstanceGone}, routing.AgentEndInstanceCrashed, ""},
+		{"no answer keeps the first", tailAnswer{err: ErrRouterUnreachable}, routing.AgentEndInstanceCrashed, "first"},
+		{"a refusal of the same process keeps the first", tailAnswer{tail: Tail{BootID: bootA}, err: ErrRouterUnreachable}, routing.AgentEndInstanceCrashed, "first"},
+		// The ServerAgent restarted within the 250 ms: its answer is about no instance of
+		// this relay, and the restart removed the instance.
+		{"another process", tailAnswer{tail: Tail{Text: "other\n", BootID: bootB}}, routing.AgentEndInstanceLost, ""},
+		{"another process 404", tailAnswer{tail: Tail{BootID: bootB}, err: ErrInstanceGone}, routing.AgentEndInstanceLost, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := eofFixture(t, nil)
@@ -140,7 +146,7 @@ func TestEOFSameBootIDLiveReprobesForTheDetail(t *testing.T) {
 			case <-time.After(50 * time.Millisecond):
 			}
 			f.clock.Advance(relayReprobeDelay)
-			f.wantEnd(fe, s.ID, routing.AgentEndInstanceCrashed, tc.detail)
+			f.wantEnd(fe, s.ID, tc.reason, tc.detail)
 			if n := f.relay.probeCount(); n != 2 {
 				t.Fatalf("%d probes, want 2", n)
 			}
@@ -194,6 +200,8 @@ func enterRecovery(t *testing.T, f *fixture, then ...tailAnswer) (routing.AgentS
 		t.Fatal(err)
 	}
 	req := fe.next(t, kind(EventPermission))
+	f.clock.Advance(time.Minute) // the turn ran a while
+	eofAt := f.clock.Now()
 	a.kill()
 	f.waitState(s.ID, routing.AgentStateStarting)
 	if res := fe.next(t, kind(EventPermissionResolved)); res.RequestID != req.RequestID {
@@ -213,8 +221,10 @@ func enterRecovery(t *testing.T, f *fixture, then ...tailAnswer) (routing.AgentS
 	if err := f.hub.Prompt(f.ctx, s.ID, fe.ID(), nil); !errors.Is(err, ErrNotReady) {
 		t.Fatalf("prompt while recovering: %v", err)
 	}
-	if row := f.row(s.ID); row.State != routing.AgentStateStarting || row.EndReason != "" {
-		t.Fatalf("row %+v", row)
+	// The stored row carries the interrupted turn's end as its last activity, so a gateway
+	// restart during the recovery measures the idle time from there.
+	if row := f.row(s.ID); row.State != routing.AgentStateStarting || row.EndReason != "" || !row.LastActivityAt.Equal(eofAt) {
+		t.Fatalf("row %+v, want starting with last activity %v", row, eofAt)
 	}
 	if f.tokens.isRevoked(s.ID) {
 		t.Fatal("run token revoked during recovery")
@@ -292,15 +302,146 @@ func TestEOFRedialEndsDuringReattach(t *testing.T) {
 	s, fe := enterRecovery(t, f,
 		tailAnswer{tail: Tail{BootID: bootA, Live: true}},
 		tailAnswer{tail: Tail{Text: "fatal: second\n", BootID: bootA}})
-	f.relay.mu.Lock()
-	f.relay.script = func(int) agentScript { return agentScript{hangInit: true} }
-	f.relay.mu.Unlock()
+	f.redialTo(agentScript{hangInit: true})
 	f.clock.WaitWaiter(t, recoverBackoffFirst)
 	f.clock.Advance(recoverBackoffFirst)
 	a2 := recv(t, f.relay.dialed, "redial")
 	a2.waitFor(t, acp.MethodInitialize)
 	a2.kill()
 	f.wantEnd(fe, s.ID, routing.AgentEndInstanceCrashed, "fatal: second")
+}
+
+// redialTo makes every dial after the first answer with script (the redial of a recovery).
+func (f *fixture) redialTo(script agentScript) {
+	f.relay.mu.Lock()
+	defer f.relay.mu.Unlock()
+	first := f.relay.script
+	f.relay.script = func(n int) agentScript {
+		if n == 1 {
+			return first(n)
+		}
+		return script
+	}
+}
+
+// liveThenRedial enters recovery, lets the next probe find the instance live with the
+// redial answering with script, and returns the redialed agent once it got initialize.
+func liveThenRedial(t *testing.T, f *fixture, script agentScript) (routing.AgentSession, *testFrontend, *fakeAgent) {
+	t.Helper()
+	s, fe := enterRecovery(t, f, tailAnswer{tail: Tail{BootID: bootA, Live: true}})
+	f.redialTo(script)
+	f.clock.WaitWaiter(t, recoverBackoffFirst)
+	f.clock.Advance(recoverBackoffFirst)
+	a2 := recv(t, f.relay.dialed, "redial")
+	a2.waitFor(t, acp.MethodInitialize)
+	return s, fe, a2
+}
+
+// noReady fails when the session becomes ready within a short wait.
+func (f *fixture) noReady(id string) {
+	f.t.Helper()
+	deadline := time.After(200 * time.Millisecond)
+	for {
+		select {
+		case c := <-f.states:
+			if c.id == id && c.state == routing.AgentStateReady {
+				f.t.Fatalf("session %s became ready", id)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+// I1: the end of the hub's Run cancels a reattach in flight (the agent hangs in
+// initialize): the loop exits at once, and the session is neither made ready nor ended, so
+// the next process recovers it.
+func TestEOFReattachEndsWithHubRun(t *testing.T) {
+	f := eofFixture(t, nil)
+	exited := make(chan string, 1)
+	f.hub.recoverExitHook = func(id string) { exited <- id }
+	cancel, done := f.runCancelable()
+	s, fe, _ := liveThenRedial(t, f, agentScript{hangInit: true})
+	cancel()
+	<-done
+	recv(t, exited, "recovery loop exit")
+	f.clock.Advance(time.Hour) // a connEndGrace or start timeout armed by mistake fires now
+	f.noReady(s.ID)
+	noMoreEnds(t, fe)
+	if row := f.row(s.ID); row.State != routing.AgentStateStarting || row.EndReason != "" || row.EndedAt != nil {
+		t.Fatalf("row %+v, want the session left starting", row)
+	}
+	if !f.recovering(s.ID) {
+		t.Fatal("the session is no longer recovering")
+	}
+}
+
+// M5: an explicit stop during the reattach ends the session as usual and ends the
+// recovery; nothing makes it ready later.
+func TestEOFStopDuringReattach(t *testing.T) {
+	f := eofFixture(t, nil)
+	exited := make(chan string, 1)
+	f.hub.recoverExitHook = func(id string) { exited <- id }
+	s, fe, _ := liveThenRedial(t, f, agentScript{hangInit: true})
+	if err := f.hub.Stop(f.ctx, s.ID, routing.AgentEndUserStopped); err != nil {
+		t.Fatal(err)
+	}
+	f.wantEnd(fe, s.ID, routing.AgentEndUserStopped, "")
+	recv(t, exited, "recovery loop exit")
+	f.clock.Advance(time.Hour)
+	f.noReady(s.ID)
+}
+
+// M5: max_session_seconds firing during a recovery ends the session max_duration (the
+// sweep, as always) and ends the recovery loop.
+func TestEOFMaxDurationDuringRecovery(t *testing.T) {
+	f := eofFixture(t, func(tpl *routing.AgentTemplate) { tpl.MaxSessionSeconds = 120 })
+	exited := make(chan string, 1)
+	f.hub.recoverExitHook = func(id string) { exited <- id }
+	f.run()
+	s, fe := enterRecovery(t, f, tailAnswer{err: ErrRouterUnreachable})
+	// enterRecovery moved the clock one minute; the sweep at two minutes ends the session.
+	f.clock.WaitWaiter(t, sweepInterval)
+	f.clock.Advance(sweepInterval)
+	f.wantEnd(fe, s.ID, routing.AgentEndMaxDuration, "")
+	recv(t, exited, "recovery loop exit")
+}
+
+// A redial that reaches another agent process (its 101 carries another boot id): the
+// ServerAgent restarted between the probe and the dial, the session ends instance_lost,
+// and the new relay is closed unused.
+func TestEOFRedialToAnotherProcessIsLost(t *testing.T) {
+	f := eofFixture(t, nil)
+	f.relay.bootFor = func(n int) string {
+		if n == 1 {
+			return bootA
+		}
+		return bootB
+	}
+	s, fe := enterRecovery(t, f, tailAnswer{tail: Tail{BootID: bootA, Live: true}})
+	f.clock.WaitWaiter(t, recoverBackoffFirst)
+	f.clock.Advance(recoverBackoffFirst)
+	a2 := recv(t, f.relay.dialed, "redial")
+	f.wantEnd(fe, s.ID, routing.AgentEndInstanceLost, "")
+	select {
+	case <-a2.conn.Done():
+	case <-time.After(testWait):
+		t.Fatal("the redialed relay was not closed")
+	}
+	if n := a2.count(acp.MethodInitialize); n != 0 {
+		t.Fatalf("the other process got %d initialize calls", n)
+	}
+}
+
+// A refused session/load in a live recovery ends agent_error with the step (the gateway
+// restart's gateway_restart_unrecoverable does not apply).
+func TestEOFReattachRefusedIsAgentError(t *testing.T) {
+	f := eofFixture(t, nil)
+	s, fe := enterRecovery(t, f, tailAnswer{tail: Tail{BootID: bootA, Live: true}})
+	f.redialTo(agentScript{refuseLoad: true})
+	f.clock.WaitWaiter(t, recoverBackoffFirst)
+	f.clock.Advance(recoverBackoffFirst)
+	f.wantEnd(fe, s.ID, routing.AgentEndAgentError, fmt.Sprintf("session/load refused (%d)", acp.CodeSessionNotFound))
 }
 
 func TestEOFUnreachableThenRestartedIsLost(t *testing.T) {

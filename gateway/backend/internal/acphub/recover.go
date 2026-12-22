@@ -82,7 +82,7 @@ func (s *session) recover(row routing.AgentSession) {
 	if rwc == nil {
 		return
 	}
-	s.reattach(rwc, boot, row, tok, unrecoverable, func(acpID string, cfg json.RawMessage) {
+	s.reattach(s.ctx, rwc, boot, row, tok, unrecoverable, func(acpID string, cfg json.RawMessage) {
 		s.post(func() { s.becomeReady(acpID, cfg) })
 	})
 }
@@ -91,9 +91,12 @@ func (s *session) recover(row routing.AgentSession) {
 // (or session/resume) with the row's agent session id, and hands the result to ready. The
 // updates session/load replays are history, not news: while it runs the session drops
 // them (replaying), so neither the chat nor a frontend gets them, attached ones included.
-// giveUp ends the session when the agent can neither load nor resume. The caller holds a
-// recovery slot; reattach releases it.
-func (s *session) reattach(rwc io.ReadWriteCloser, boot string, row routing.AgentSession, tok string,
+// giveUp ends the session when the agent can neither load nor resume. The calls run under
+// parent (bounded by startTimeout): when parent ends first (a stop, or for a live session
+// the end of the hub's Run) reattach returns without making the session ready or ending
+// it, so a session left by a shutdown is recovered by the next process. The caller holds
+// a recovery slot; reattach releases it.
+func (s *session) reattach(parent context.Context, rwc io.ReadWriteCloser, boot string, row routing.AgentSession, tok string,
 	giveUp func(detail string), ready func(acpID string, cfg json.RawMessage),
 ) {
 	defer s.h.releaseRecover()
@@ -101,11 +104,16 @@ func (s *session) reattach(rwc io.ReadWriteCloser, boot string, row routing.Agen
 	if conn == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, startTimeout)
+	ctx, cancel := context.WithTimeout(parent, startTimeout)
 	defer cancel()
+	failed := func(err error, step string) {
+		if parent.Err() == nil {
+			s.setupFailed(conn, err, step)
+		}
+	}
 	init, step, err := s.handshake(ctx, conn, tok)
 	if err != nil {
-		s.setupFailed(conn, err, step)
+		failed(err, step)
 		return
 	}
 	method := recoverMethod(init.AgentCapabilities)
@@ -121,7 +129,10 @@ func (s *session) reattach(rwc io.ReadWriteCloser, boot string, row routing.Agen
 	}
 	req := acp.LoadSessionRequest{SessionID: row.ACPSessionID, CWD: workspaceCWD, MCPServers: s.mcpServers(ctx, row, init, tok)}
 	if err := conn.Call(ctx, method, req, &res); err != nil {
-		s.setupFailed(conn, err, method)
+		failed(err, method)
+		return
+	}
+	if parent.Err() != nil {
 		return
 	}
 	ready(row.ACPSessionID, res.ConfigOptions)
@@ -198,10 +209,11 @@ const (
 //     authenticate and session/load;
 //   - no answer: another try.
 //
-// When the window ends without an answer the session ends instance_lost. The loop ends
-// with the session (a stop) and with the hub's Run (shutdown: the next process recovers
-// the session). Results for a relay that moved on (gen) are dropped. Off the session
-// goroutine; every state change is posted.
+// When the window ends without an answer the session ends instance_lost. The loop, its
+// reattach included, ends with the session (a stop) and with the hub's Run (shutdown: the
+// session is neither made ready nor ended, and the next process recovers it). Results for
+// a relay that moved on (gen) are dropped. Off the session goroutine; every state change
+// is posted.
 func (s *session) recoverLive(gen int, boot string, row routing.AgentSession, until time.Time) {
 	h, d := s.h, s.h.d
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -247,7 +259,7 @@ func (s *session) recoverLive(gen int, boot string, row routing.AgentSession, un
 			}
 			rwc, retry := s.redialLive(ctx, gen, boot, row.InstanceKey, env)
 			if rwc != nil {
-				s.reattach(rwc, boot, row, tok,
+				s.reattach(ctx, rwc, boot, row, tok,
 					func(detail string) { s.postRelayEnd(gen, routing.AgentEndAgentError, detail) },
 					func(acpID string, cfg json.RawMessage) {
 						s.post(func() {

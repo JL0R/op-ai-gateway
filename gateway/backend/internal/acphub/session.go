@@ -392,7 +392,8 @@ func (s *session) probeTail(ctx context.Context, key string) (Tail, error) {
 // classifyEOF probes the router after the relay to the process boot ended. The same
 // process answering means the instance itself ended: instance_crashed, with the tail's
 // last line (an instance the router has not removed yet is probed once more after
-// relayReprobeDelay, and the later answer gives the detail). Another process means the
+// relayReprobeDelay: the same process's later answer gives the detail, another process's
+// means a restart, instance_lost, and no answer keeps the first line). Another process means the
 // ServerAgent restarted and its adoption removed the instance: instance_lost. No answer
 // means the ServerAgent is unreachable: the session recovers (enterLiveRecovery).
 func (s *session) classifyEOF(gen int, boot, key string) {
@@ -413,8 +414,15 @@ func (s *session) classifyEOF(gen int, boot, key string) {
 			case <-s.ctx.Done():
 				return
 			}
-			if t2, err2 := s.probeTail(s.ctx, key); err2 == nil || errors.Is(err2, ErrInstanceGone) {
+			t2, err2 := s.probeTail(s.ctx, key)
+			switch classifyProbe(boot, t2, err2) {
+			case probeRestarted:
+				// The ServerAgent restarted meanwhile, and its adoption removed the instance.
+				s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
+				return
+			case probeLive, probeCrashed:
 				detail = crashDetail(t2, err2)
+			case probeNone: // keep the first answer's line
 			}
 		}
 		s.postRelayEnd(gen, routing.AgentEndInstanceCrashed, detail)
@@ -451,11 +459,15 @@ func (s *session) enterLiveRecovery(gen int, boot string) {
 		s.recoverUntil = s.h.d.Now().Add(recoverWindow(s.tpl))
 	}
 	s.ready, s.recovering, s.liveRecovery = false, true, true
-	s.setState(routing.AgentStateStarting)
+	// The state moves first, so withdrawing a pending permission does not move it back to
+	// prompting or ready; it is saved once the interruption set the last activity.
+	s.row.State = routing.AgentStateStarting
 	s.interruptTurn()
 	if s.ending {
 		return // the commit found the chat document full
 	}
+	s.save()
+	s.notifyState()
 	go s.recoverLive(gen, boot, s.row, s.recoverUntil)
 }
 
