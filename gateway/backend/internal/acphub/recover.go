@@ -131,7 +131,7 @@ func (s *session) dialRecoverRelay(row routing.AgentSession, env map[string]stri
 		// Each attempt is bounded, so a hung dial holds no slot for long. The relay
 		// connection outlives the dial context (the router's 101 hands it over).
 		dctx, dcancel := context.WithTimeout(s.ctx, dialAttemptTimeout)
-		rwc, err := d.Relay.Dial(dctx, s.containerID, row.InstanceKey, env)
+		rwc, _, err := d.Relay.Dial(dctx, s.containerID, row.InstanceKey, env)
 		dcancel()
 		if err == nil {
 			return rwc

@@ -334,7 +334,7 @@ func (s *session) setup(row routing.AgentSession) {
 		s.postEnd(routing.AgentEndAgentError, "the instance environment could not be built")
 		return
 	}
-	rwc, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, env)
+	rwc, _, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, env)
 	if err != nil {
 		s.h.log.Warn("acphub: open agent relay", "session", s.id, "err", err)
 		s.postEnd(routing.AgentEndInstanceCrashed, "the agent instance could not be reached")

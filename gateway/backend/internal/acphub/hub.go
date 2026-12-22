@@ -64,9 +64,26 @@ func (e *StartError) Error() string {
 
 // Relay opens and stops the per-session agent instance (the gateway's agent relay).
 type Relay interface {
-	Dial(ctx context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, error)
+	// Dial opens the relay and returns the agent process's boot id with it ("" when the
+	// router sent none).
+	Dial(ctx context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error)
 	StopInstance(ctx context.Context, containerID, instanceKey string) error
+	// LastStderr is the masked stderr tail of the instance and the boot id of the
+	// answering agent process. Errors: ErrInstanceGone (the router does not know the
+	// instance; bootID is still the one of the 404), ErrRouterUnreachable and
+	// ErrRelayUnsupported, matched with errors.Is.
+	LastStderr(ctx context.Context, containerID, instanceKey string) (text, bootID string, err error)
 }
+
+var (
+	// ErrInstanceGone: the router answered 404, it has no such instance.
+	ErrInstanceGone = errors.New("acphub: the router does not know the instance")
+	// ErrRouterUnreachable: the router gave no answer (503, no connection, a deadline, the
+	// agent not connected).
+	ErrRouterUnreachable = errors.New("acphub: the agent's router is unreachable")
+	// ErrRelayUnsupported: the server's agent lacks the feature the call needs.
+	ErrRelayUnsupported = errors.New("acphub: the server's agent does not support the call")
+)
 
 // Tokens manages the run token of a session. ParentUsable reports whether the session's
 // parent token is still usable; a lookup that could not decide (store error, timeout) must

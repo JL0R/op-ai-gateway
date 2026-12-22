@@ -11,6 +11,10 @@ import (
 	"slices"
 )
 
+// ErrMaskUnsupported: the server's agent cannot mask a vault value in a live
+// agent instance's log (it lacks instance_mask).
+var ErrMaskUnsupported = errors.New("vault: the server's agent cannot mask values in a live instance")
+
 // vaultOutcomeOK is the outcome a successful release writes to the log.
 const vaultOutcomeOK = "ok"
 

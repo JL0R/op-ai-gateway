@@ -336,13 +336,13 @@ func newFakeRelay(t *testing.T) *fakeRelay {
 	}
 }
 
-func (r *fakeRelay) Dial(_ context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, error) {
+func (r *fakeRelay) Dial(_ context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error) {
 	r.mu.Lock()
 	r.dialTries <- struct{}{}
 	if r.failDials > 0 {
 		r.failDials--
 		r.mu.Unlock()
-		return nil, errDialRefused
+		return nil, "", errDialRefused
 	}
 	r.dials++
 	n := r.dials
@@ -359,7 +359,12 @@ func (r *fakeRelay) Dial(_ context.Context, containerID, instanceKey string, env
 	r.byKey[key] = append(r.byKey[key], a)
 	r.mu.Unlock()
 	r.dialed <- a
-	return hubSide, nil
+	return hubSide, "", nil
+}
+
+// LastStderr: the fake has no stderr tail.
+func (r *fakeRelay) LastStderr(context.Context, string, string) (string, string, error) {
+	return "", "", ErrRelayUnsupported
 }
 
 // StopInstance records the stop and, like the router, closes the instance's open relay.
