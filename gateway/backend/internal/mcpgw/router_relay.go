@@ -70,10 +70,13 @@ func DialInstanceRelay(ctx context.Context, target RouterTarget, instanceKey str
 }
 
 // LastStderr is the masked stderr tail of an instance. Text is empty when the
-// instance wrote none; BootID is the answering process's.
+// instance wrote none; Live says it was read from the running instance (false:
+// the tail the router kept after the instance was removed); BootID is the
+// answering process's.
 type LastStderr struct {
 	Text      string
 	Truncated bool
+	Live      bool
 	BootID    string
 }
 
@@ -98,11 +101,12 @@ func InstanceLastStderr(ctx context.Context, target RouterTarget, instanceKey st
 	var body struct {
 		Text      string `json:"text"`
 		Truncated bool   `json:"truncated"`
+		Live      bool   `json:"live"`
 	}
 	if err := json.NewDecoder(io.LimitReader(res.Body, maxInstanceAnswerBody)).Decode(&body); err != nil {
 		return LastStderr{BootID: boot}, fmt.Errorf("mcpgw: the last-stderr answer: %w", err)
 	}
-	return LastStderr{Text: body.Text, Truncated: body.Truncated, BootID: boot}, nil
+	return LastStderr{Text: body.Text, Truncated: body.Truncated, Live: body.Live, BootID: boot}, nil
 }
 
 // MaskValue is one vault value to mask and the name its placeholder carries.

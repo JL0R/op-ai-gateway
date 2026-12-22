@@ -70,9 +70,19 @@ type Relay interface {
 	StopInstance(ctx context.Context, containerID, instanceKey string) error
 	// LastStderr is the masked stderr tail of the instance and the boot id of the
 	// answering agent process. Errors: ErrInstanceGone (the router does not know the
-	// instance; bootID is still the one of the 404), ErrRouterUnreachable and
+	// instance; the Tail still carries the boot id of the 404), ErrRouterUnreachable and
 	// ErrRelayUnsupported, matched with errors.Is.
-	LastStderr(ctx context.Context, containerID, instanceKey string) (text, bootID string, err error)
+	LastStderr(ctx context.Context, containerID, instanceKey string) (Tail, error)
+}
+
+// Tail is a router's answer about an instance's stderr: the masked tail, the boot id of
+// the answering agent process ("" when it sent none), and whether the tail was read from
+// the running instance (Live) or is the one the router kept after the instance was
+// removed.
+type Tail struct {
+	Text   string
+	BootID string
+	Live   bool
 }
 
 var (
@@ -188,6 +198,8 @@ const (
 	instanceLossSettle  = 2 * time.Second // see onRelayEnded
 	lossProbeTimeout    = 10 * time.Second
 	lossReconnectMargin = 5 * time.Second // see onRelayEnded
+	relayProbeTimeout   = 2 * time.Second // each router probe after a relay EOF
+	relayReprobeDelay   = 250 * time.Millisecond
 	dialAttemptTimeout  = 30 * time.Second
 	parentCheckTimeout  = 10 * time.Second
 	chatTimeout         = 10 * time.Second
@@ -218,9 +230,15 @@ type Hub struct {
 	promptCaps map[string]acp.PromptCapabilities
 
 	recoverSem chan struct{}
+	// life ends when Run returns: the live sessions' recovery loops stop with it.
+	life    context.Context
+	endLife context.CancelFunc
 
 	// stateHook, when set (tests), is called on the session goroutine at every state change.
 	stateHook func(sessionID, state string)
+	// recoverExitHook, when set (tests), is called when a live session's recovery loop
+	// returns.
+	recoverExitHook func(sessionID string)
 }
 
 // New builds a hub. Call Run to start its timers and the recovery of persisted sessions.
@@ -234,13 +252,19 @@ func New(d Deps) *Hub {
 	if d.Logger == nil {
 		d.Logger = slog.New(slog.DiscardHandler)
 	}
-	return &Hub{d: d, log: d.Logger, sessions: map[string]*session{}, promptCaps: map[string]acp.PromptCapabilities{}, recoverSem: make(chan struct{}, recoverConcurrency)}
+	life, endLife := context.WithCancel(context.Background())
+	return &Hub{
+		d: d, log: d.Logger, sessions: map[string]*session{}, promptCaps: map[string]acp.PromptCapabilities{},
+		recoverSem: make(chan struct{}, recoverConcurrency), life: life, endLife: endLife,
+	}
 }
 
 // Run re-establishes the persisted sessions and then checks every 60 s each session's idle
 // timeout, max duration and parent token, until ctx ends. Ending Run does not end sessions:
-// they are recovered by the next gateway process.
+// they are recovered by the next gateway process. It stops the recovery loops of live
+// sessions whose relay was lost.
 func (h *Hub) Run(ctx context.Context) {
+	defer h.endLife()
 	go h.recoverAll(ctx)
 	for {
 		select {

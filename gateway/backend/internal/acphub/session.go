@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // ACP values the hub sends (Global Constraints).
@@ -78,6 +79,15 @@ type session struct {
 	// relayGone: the relay ended on its own and the end reason is being decided
 	// (instanceLossSettle); no new turn starts meanwhile (ErrNotReady).
 	relayGone bool
+	// relayBootID is the boot id of the agent process the open relay was dialed to ("" from
+	// a router before 0.39.0).
+	relayBootID string
+	// relayGen counts the relay ends; a probe or recovery result for an older one is stale.
+	relayGen int
+	// liveRecovery: the recovery is a live session's (the router was unreachable at a relay
+	// EOF), not one after a gateway restart; recoverUntil ends its window.
+	liveRecovery bool
+	recoverUntil time.Time
 
 	turn     *ChatMessage // the live assistant message while a turn runs
 	turnGen  int
@@ -239,16 +249,17 @@ func elicitationMode(params json.RawMessage) string {
 	return p.Mode
 }
 
-// openConn wraps the relay in an ACP connection owned by the session. It returns nil when
-// the session ended meanwhile (the connection is then closed).
-func (s *session) openConn(rwc io.ReadWriteCloser) *acp.Conn {
+// openConn wraps the relay in an ACP connection owned by the session and records the boot
+// id of the agent process it was dialed to. It returns nil when the session ended meanwhile
+// (the connection is then closed).
+func (s *session) openConn(rwc io.ReadWriteCloser, bootID string) *acp.Conn {
 	conn := acp.NewConn(rwc, connHandler{s}, acp.Options{Logger: s.h.log})
 	if !s.post(func() {
 		if s.ending {
 			_ = conn.Close()
 			return
 		}
-		s.conn = conn
+		s.conn, s.relayBootID = conn, bootID
 	}) {
 		_ = conn.Close()
 		return nil
@@ -270,48 +281,204 @@ func (s *session) onConnDone(conn *acp.Conn) {
 	switch {
 	case errors.Is(err, acp.ErrLineTooLong), errors.Is(err, acp.ErrQueueOverflow):
 		s.end(routing.AgentEndAgentError, "the agent broke the protocol")
-	case s.recovering:
+	case s.recovering && !s.liveRecovery:
 		s.end(routing.AgentEndGatewayRestartUnrecoverable, "the agent process ended during recovery")
 	default:
 		s.onRelayEnded()
 	}
 }
 
-// onRelayEnded ends a session whose relay ended on its own: instance_lost when its
-// ServerAgent went down with it (a restart force-removes every instance at adoption, spec
-// §7), else instance_crashed. The ServerAgent's stream drops with the same process exit, but
-// not necessarily before the relay, so ServerAgentLost is asked only after
-// instanceLossSettle, once the stream registry has seen that drop, and about the time just
-// before the EOF (lossReconnectMargin earlier): a stream that reconnected long before the
-// EOF (a network blip, or the reconnect after a gateway restart) and stayed up is a healthy
-// ServerAgent. A stop meanwhile wins. Session goroutine only.
+// onRelayEnded decides how a session whose relay ended on its own goes on (ADR-179). No
+// new turn starts meanwhile (relayGone). With the boot id of the relay's agent process the
+// hub asks the router (classifyEOF); without one (a ServerAgent before 0.39.0) the
+// stream rule decides (legacyRelayEnded). Session goroutine only.
 func (s *session) onRelayEnded() {
-	probe := s.h.d.ServerAgentLost
-	if probe == nil {
-		s.end(routing.AgentEndInstanceCrashed, "")
+	s.relayGone = true
+	s.relayGen++
+	gen, key := s.relayGen, s.row.InstanceKey
+	if s.relayBootID == "" {
+		s.legacyRelayEnded(gen, key)
 		return
 	}
-	s.relayGone = true
+	go s.classifyEOF(gen, s.relayBootID, key)
+}
+
+// legacyRelayEnded ends the session instance_lost when its ServerAgent went down with the
+// relay (a restart force-removes every instance at adoption, spec §7), else
+// instance_crashed. The ServerAgent's stream drops with the same process exit, but not
+// necessarily before the relay, so ServerAgentLost is asked only after instanceLossSettle,
+// once the stream registry has seen that drop, and about the time just before the EOF
+// (lossReconnectMargin earlier): a stream that reconnected long before the EOF (a network
+// blip, or the reconnect after a gateway restart) and stayed up is a healthy ServerAgent.
+// A crash takes the last line of the instance's stderr tail as its detail when the router
+// has one (best effort). A stop meanwhile wins. Session goroutine only.
+func (s *session) legacyRelayEnded(gen int, key string) {
+	probe := s.h.d.ServerAgentLost
 	containerID, since := s.containerID, s.h.d.Now().Add(-lossReconnectMargin)
-	settle := s.h.d.After(instanceLossSettle)
+	var settle <-chan time.Time
+	if probe != nil {
+		settle = s.h.d.After(instanceLossSettle)
+	}
 	go func() {
-		select {
-		case <-settle:
-		case <-s.ctx.Done():
-			return
+		if probe != nil {
+			select {
+			case <-settle:
+			case <-s.ctx.Done():
+				return
+			}
+			if s.ctx.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(s.ctx, lossProbeTimeout)
+			lost := probe(ctx, containerID, since)
+			cancel()
+			if lost {
+				s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
+				return
+			}
 		}
-		if s.ctx.Err() != nil {
-			return
+		detail := ""
+		if tail, err := s.probeTail(s.ctx, key); err == nil {
+			detail = lastLine(tail.Text)
 		}
-		ctx, cancel := context.WithTimeout(s.ctx, lossProbeTimeout)
-		lost := probe(ctx, containerID, since)
-		cancel()
-		reason := routing.AgentEndInstanceCrashed
-		if lost {
-			reason = routing.AgentEndInstanceLost
-		}
-		s.post(func() { s.end(reason, "") })
+		s.postRelayEnd(gen, routing.AgentEndInstanceCrashed, detail)
 	}()
+}
+
+// probeVerdict is what a router's last-stderr answer says about the relay's process.
+type probeVerdict int
+
+const (
+	probeNone      probeVerdict = iota // no answer: unreachable, a deadline, no boot id
+	probeRestarted                     // another agent process answered
+	probeLive                          // the same process, and the instance runs
+	probeCrashed                       // the same process, and the instance was removed
+)
+
+// classifyProbe reads a probe answer against the relay's boot id. Any answer with another
+// boot id, even a refusal, comes from a restarted ServerAgent; the same boot id with a
+// refusal other than the 404 is no answer.
+func classifyProbe(relayBoot string, t Tail, err error) probeVerdict {
+	switch {
+	case t.BootID == "":
+		return probeNone
+	case t.BootID != relayBoot:
+		return probeRestarted
+	case err == nil && t.Live:
+		return probeLive
+	case err == nil, errors.Is(err, ErrInstanceGone):
+		return probeCrashed
+	default:
+		return probeNone
+	}
+}
+
+// crashDetail is the end detail of a crash from a probe answer: the tail's last line, ""
+// for a 404.
+func crashDetail(t Tail, err error) string {
+	if err != nil {
+		return ""
+	}
+	return lastLine(t.Text)
+}
+
+// probeTail asks the router for the instance's stderr tail, bounded by relayProbeTimeout.
+func (s *session) probeTail(ctx context.Context, key string) (Tail, error) {
+	ctx, cancel := context.WithTimeout(ctx, relayProbeTimeout)
+	defer cancel()
+	return s.h.d.Relay.LastStderr(ctx, s.containerID, key)
+}
+
+// classifyEOF probes the router after the relay to the process boot ended. The same
+// process answering means the instance itself ended: instance_crashed, with the tail's
+// last line (an instance the router has not removed yet is probed once more after
+// relayReprobeDelay, and the later answer gives the detail). Another process means the
+// ServerAgent restarted and its adoption removed the instance: instance_lost. No answer
+// means the ServerAgent is unreachable: the session recovers (enterLiveRecovery).
+func (s *session) classifyEOF(gen int, boot, key string) {
+	t, err := s.probeTail(s.ctx, key)
+	if s.ctx.Err() != nil {
+		return
+	}
+	switch v := classifyProbe(boot, t, err); v {
+	case probeNone:
+		s.post(func() { s.enterLiveRecovery(gen, boot) })
+	case probeRestarted:
+		s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
+	default:
+		detail := crashDetail(t, err)
+		if v == probeLive {
+			select {
+			case <-s.h.d.After(relayReprobeDelay):
+			case <-s.ctx.Done():
+				return
+			}
+			if t2, err2 := s.probeTail(s.ctx, key); err2 == nil || errors.Is(err2, ErrInstanceGone) {
+				detail = crashDetail(t2, err2)
+			}
+		}
+		s.postRelayEnd(gen, routing.AgentEndInstanceCrashed, detail)
+	}
+}
+
+// postRelayEnd ends the session with reason unless the session ended or its relay moved
+// on (a later relay end, gen) meanwhile.
+func (s *session) postRelayEnd(gen int, reason, detail string) {
+	s.post(func() {
+		if !s.ending && gen == s.relayGen {
+			s.end(reason, detail)
+		}
+	})
+}
+
+// enterLiveRecovery starts the recovery of a live session whose relay ended while its
+// ServerAgent was unreachable (a session whose start never finished ends instead): the
+// session is recovering (not ready; reported as starting, as after a gateway restart),
+// the running turn is lost with the relay and ends interrupted, and recoverLive probes
+// and redials within the recovery window. The window runs from the first EOF of a
+// recovery: a relay that ends again during the reattach does not extend it. The frontends
+// stay attached and the run token stays. Session goroutine only.
+func (s *session) enterLiveRecovery(gen int, boot string) {
+	if s.ending || gen != s.relayGen {
+		return
+	}
+	if !s.ready && !s.liveRecovery {
+		// The start never finished: there is no agent session to reload.
+		s.end(routing.AgentEndInstanceLost, detailUnreachableAtStart)
+		return
+	}
+	if !s.liveRecovery {
+		s.recoverUntil = s.h.d.Now().Add(recoverWindow(s.tpl))
+	}
+	s.ready, s.recovering, s.liveRecovery = false, true, true
+	s.setState(routing.AgentStateStarting)
+	s.interruptTurn()
+	if s.ending {
+		return // the commit found the chat document full
+	}
+	go s.recoverLive(gen, boot, s.row, s.recoverUntil)
+}
+
+// interruptTurn ends the running turn, lost with the relay: its pending requests are
+// answered cancelled, it is committed with stop reason interrupted (the marker of a turn a
+// gateway restart cut off), and every frontend gets its turn_end. Like any turn end it
+// restarts the idle clock. Session goroutine only.
+func (s *session) interruptTurn() {
+	if s.turn == nil {
+		s.cancelPending()
+		return
+	}
+	final := *s.turn
+	s.turn, s.cpArmed, s.cpDirty = nil, false, false
+	s.cancelPending()
+	final.StopReason = StopInterrupted
+	if !s.chat(s.ctx, "commit", final) {
+		return
+	}
+	raw, _ := json.Marshal(acp.PromptResponse{StopReason: StopInterrupted})
+	s.fanout(Event{Kind: EventTurnEnd, Raw: raw, Turn: s.turnGen, From: s.turnFrom}, "")
+	now := s.h.d.Now()
+	s.lastActivity, s.row.LastActivityAt = now, now
 }
 
 // ---- start ----
@@ -334,13 +501,13 @@ func (s *session) setup(row routing.AgentSession) {
 		s.postEnd(routing.AgentEndAgentError, "the instance environment could not be built")
 		return
 	}
-	rwc, _, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, env)
+	rwc, boot, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, env)
 	if err != nil {
 		s.h.log.Warn("acphub: open agent relay", "session", s.id, "err", err)
 		s.postEnd(routing.AgentEndInstanceCrashed, "the agent instance could not be reached")
 		return
 	}
-	conn := s.openConn(rwc)
+	conn := s.openConn(rwc, boot)
 	if conn == nil {
 		return
 	}
@@ -449,10 +616,10 @@ func (s *session) setupFailed(conn *acp.Conn, err error, step string) {
 	s.post(func() { s.end(s.failReason(routing.AgentEndAgentError), detail) })
 }
 
-// failReason is reason, or gateway_restart_unrecoverable while recovering. Session
-// goroutine only.
+// failReason is reason, or gateway_restart_unrecoverable while recovering after a gateway
+// restart. Session goroutine only.
 func (s *session) failReason(reason string) string {
-	if s.recovering {
+	if s.recovering && !s.liveRecovery {
 		return routing.AgentEndGatewayRestartUnrecoverable
 	}
 	return reason
@@ -462,13 +629,19 @@ func (s *session) postEnd(reason, detail string) {
 	s.post(func() { s.end(reason, detail) })
 }
 
-// becomeReady records the agent's session id and makes the session ready.
+// becomeReady records the agent's session id and makes the session ready. A live
+// session's recovery leaves the idle clock as it was: the outage was no activity.
 func (s *session) becomeReady(acpID string, cfg json.RawMessage) {
 	if s.ending {
 		return
 	}
 	now := s.h.d.Now()
+	if !s.liveRecovery {
+		s.lastActivity = now
+		s.row.LastActivityAt = now
+	}
 	s.ready, s.recovering, s.replaying = true, false, false
+	s.liveRecovery, s.relayGone, s.recoverUntil = false, false, time.Time{}
 	if len(cfg) > 0 {
 		s.configOptions = cfg
 	}
@@ -476,8 +649,6 @@ func (s *session) becomeReady(acpID string, cfg json.RawMessage) {
 	if s.row.StartedAt == nil {
 		s.row.StartedAt = &now
 	}
-	s.lastActivity = now
-	s.row.LastActivityAt = now
 	s.row.State = routing.AgentStateReady
 	s.save()
 	s.notifyState()
@@ -1126,4 +1297,24 @@ func truncate(s string, n int) string {
 		n--
 	}
 	return s[:n]
+}
+
+// maxLastLineRunes caps the crash detail taken from an instance's stderr.
+const maxLastLineRunes = 300
+
+// lastLine is the last non-empty line of tail, trimmed and cut to maxLastLineRunes
+// characters (on a rune boundary).
+func lastLine(tail string) string {
+	lines := strings.Split(tail, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if utf8.RuneCountInString(line) > maxLastLineRunes {
+			line = string([]rune(line)[:maxLastLineRunes])
+		}
+		return line
+	}
+	return ""
 }

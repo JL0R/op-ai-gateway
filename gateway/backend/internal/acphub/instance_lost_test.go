@@ -339,3 +339,47 @@ func waitGone(t *testing.T, h *Hub, id string) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// Review Focus 5: without a relay boot id (a ServerAgent before 0.39.0) the settle and
+// ServerAgentLost rule is unchanged (relayEOFWith and the tests around it). A crash it
+// decides takes its detail from the tail when the router has one.
+func TestEOFEmptyBootIDKeepsLegacyRule(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		lost   bool
+		tails  []tailAnswer
+		reason string
+		detail string
+		probes int
+	}{
+		{"crash with a tail", false, []tailAnswer{{tail: Tail{Text: "x\nfatal: old\n"}}}, routing.AgentEndInstanceCrashed, "fatal: old", 1},
+		{"crash on a server without the route", false, nil, routing.AgentEndInstanceCrashed, "", 1},
+		{"crash with a failing fetch", false, []tailAnswer{{err: ErrRouterUnreachable}}, routing.AgentEndInstanceCrashed, "", 1},
+		{"lost needs no tail", true, []tailAnswer{{tail: Tail{Text: "never read\n"}}}, routing.AgentEndInstanceLost, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			f.relay.setTails(tc.tails...)
+			probe := newProbe(tc.lost)
+			f.hub.d.ServerAgentLost = probe.fn
+			s, a, fe := f.attached()
+			a.kill()
+			f.clock.WaitWaiter(t, instanceLossSettle)
+			if n := f.relay.probeCount(); n != 0 {
+				t.Fatalf("tail read before the settle: %d", n)
+			}
+			f.clock.Advance(instanceLossSettle)
+			recv(t, probe.called, "ServerAgentLost")
+			f.wantEnd(fe, s.ID, tc.reason, tc.detail)
+			if n := f.relay.probeCount(); n != tc.probes {
+				t.Fatalf("%d tail reads, want %d", n, tc.probes)
+			}
+		})
+	}
+	// Without ServerAgentLost at all the end is a crash, with the tail's line.
+	f := newFixture(t, nil)
+	f.relay.setTails(tailAnswer{tail: Tail{Text: "fatal: no probe\n"}})
+	s, a, fe := f.attached()
+	a.kill()
+	f.wantEnd(fe, s.ID, routing.AgentEndInstanceCrashed, "fatal: no probe")
+}

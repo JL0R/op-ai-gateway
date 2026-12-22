@@ -694,6 +694,24 @@ func TestACPStaleTurnEndDoesNotAnswerNewPrompt(t *testing.T) {
 	}
 }
 
+// A turn the hub interrupted (the relay was lost and the session recovers) answers an
+// external client's prompt with the ACP stop reason cancelled: interrupted is the chat's
+// marker, not an ACP stop reason.
+func TestACPInterruptedTurnAnswersCancelled(t *testing.T) {
+	f := &acpFrontend{ends: map[int]acpPromptResult{}}
+	w, ok := f.beginPrompt()
+	if !ok {
+		t.Fatal("no waiter")
+	}
+	f.awaitTurn(w, 1)
+	f.turnEnd(acphub.Event{Kind: acphub.EventTurnEnd, Turn: 1, Raw: json.RawMessage(`{"stopReason":"interrupted"}`)})
+	res := <-w.ch
+	var pr acp.PromptResponse
+	if res.err != nil || json.Unmarshal(res.result, &pr) != nil || pr.StopReason != acp.StopCancelled {
+		t.Fatalf("answered with %s %v, want stop reason cancelled", res.result, res.err)
+	}
+}
+
 // The same through the hub: a turn another frontend prompted just before ends with a
 // different stop reason; the connection's own prompt gets its own.
 func TestACPPromptAfterOtherFrontendsTurn(t *testing.T) {

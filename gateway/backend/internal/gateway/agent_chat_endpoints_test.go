@@ -168,8 +168,8 @@ func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]stri
 	return hubSide, "", nil
 }
 
-func (r *chatFakeRelay) LastStderr(context.Context, string, string) (string, string, error) {
-	return "", "", acphub.ErrRelayUnsupported
+func (r *chatFakeRelay) LastStderr(context.Context, string, string) (acphub.Tail, error) {
+	return acphub.Tail{}, acphub.ErrRelayUnsupported
 }
 
 func (r *chatFakeRelay) StopInstance(context.Context, string, string) error {

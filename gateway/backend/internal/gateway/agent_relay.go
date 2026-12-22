@@ -163,19 +163,19 @@ func probeError(err error) error {
 }
 
 // LastStderr reads GET <router>/c/<id>/u/<key>/last-stderr: the masked stderr
-// tail of the instance and the boot id of the answering agent process. The
-// boot id comes back with acphub.ErrInstanceGone too. The caller's ctx bounds
-// the call.
-func (a agentRelay) LastStderr(ctx context.Context, containerID, instanceKey string) (text, bootID string, err error) {
+// tail of the instance, whether it was read from the running instance, and the
+// boot id of the answering agent process. The boot id comes back with
+// acphub.ErrInstanceGone too. The caller's ctx bounds the call.
+func (a agentRelay) LastStderr(ctx context.Context, containerID, instanceKey string) (acphub.Tail, error) {
 	target, err := a.probeTarget(ctx, containerID, agentFeatureInstanceLastStderr, acphub.ErrRelayUnsupported)
 	if err != nil {
-		return "", "", err
+		return acphub.Tail{}, err
 	}
 	res, err := mcpgw.InstanceLastStderr(ctx, target, instanceKey)
 	if err != nil {
-		return "", res.BootID, probeError(err)
+		return acphub.Tail{BootID: res.BootID}, probeError(err)
 	}
-	return res.Text, res.BootID, nil
+	return acphub.Tail{Text: res.Text, BootID: res.BootID, Live: res.Live}, nil
 }
 
 // MaskInstance pushes vault values to the log masker of the live instance

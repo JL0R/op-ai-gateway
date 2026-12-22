@@ -73,7 +73,7 @@ func (f *agentRouterStub) serve(w http.ResponseWriter, r *http.Request) {
 			stubRouterRefusal(w, http.StatusNotFound, "container.not_found", "instance_not_found")
 			return
 		}
-		_, _ = w.Write([]byte(`{"text":"oops","truncated":false}`))
+		_, _ = w.Write([]byte(`{"text":"oops","truncated":false,"live":true}`))
 	case strings.HasSuffix(r.URL.Path, "/mask"):
 		if strings.Contains(r.URL.Path, "/u/gone/") {
 			stubRouterRefusal(w, http.StatusNotFound, "container.not_found", "instance_not_found")
@@ -276,7 +276,7 @@ func enableAgentFeatures(s *Server, features ...string) {
 func TestAgentRelayLastStderrNeedsFeature(t *testing.T) {
 	s, _, stub := newAgentRelayEnv(t)
 	enableAgentFeatures(s, "workload_agent")
-	if _, _, err := (agentRelay{s: s}).LastStderr(context.Background(), "ctr_agent", "k"); !errors.Is(err, acphub.ErrRelayUnsupported) {
+	if _, err := (agentRelay{s: s}).LastStderr(context.Background(), "ctr_agent", "k"); !errors.Is(err, acphub.ErrRelayUnsupported) {
 		t.Fatalf("LastStderr = %v, want ErrRelayUnsupported", err)
 	}
 	if n := stub.callCount(); n != 0 {
@@ -290,18 +290,18 @@ func TestAgentRelayLastStderrMapsErrors(t *testing.T) {
 	relay := agentRelay{s: s}
 	ctx := context.Background()
 
-	text, boot, err := relay.LastStderr(ctx, "ctr_agent", "k")
-	if err != nil || text != "oops" || boot != stubBootID {
-		t.Fatalf("200 = %q %q %v", text, boot, err)
+	tail, err := relay.LastStderr(ctx, "ctr_agent", "k")
+	if err != nil || tail != (acphub.Tail{Text: "oops", BootID: stubBootID, Live: true}) {
+		t.Fatalf("200 = %+v %v", tail, err)
 	}
-	if _, boot, err = relay.LastStderr(ctx, "ctr_agent", "gone"); !errors.Is(err, acphub.ErrInstanceGone) || boot != stubBootID {
-		t.Fatalf("404 = %q %v, want ErrInstanceGone with the boot id", boot, err)
+	if tail, err = relay.LastStderr(ctx, "ctr_agent", "gone"); !errors.Is(err, acphub.ErrInstanceGone) || tail.BootID != stubBootID {
+		t.Fatalf("404 = %+v %v, want ErrInstanceGone with the boot id", tail, err)
 	}
 	// The agent is not connected: the route lookup fails.
 	fake.edit(func(f *fakeContainerPortal) {
 		f.routeErr = &portal.ContainerUnavailableError{Reason: portal.ContainerUnavailableAgentOffline}
 	})
-	if _, _, err = relay.LastStderr(ctx, "ctr_agent", "k"); !errors.Is(err, acphub.ErrRouterUnreachable) {
+	if _, err = relay.LastStderr(ctx, "ctr_agent", "k"); !errors.Is(err, acphub.ErrRouterUnreachable) {
 		t.Fatalf("offline = %v, want ErrRouterUnreachable", err)
 	}
 	fake.edit(func(f *fakeContainerPortal) { f.routeErr = nil })
@@ -309,12 +309,12 @@ func TestAgentRelayLastStderrMapsErrors(t *testing.T) {
 	stub.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		stubRouterRefusal(w, http.StatusServiceUnavailable, "container.unavailable", "start_timeout")
 	})
-	if _, _, err = relay.LastStderr(ctx, "ctr_agent", "k"); !errors.Is(err, acphub.ErrRouterUnreachable) {
+	if _, err = relay.LastStderr(ctx, "ctr_agent", "k"); !errors.Is(err, acphub.ErrRouterUnreachable) {
 		t.Fatalf("503 = %v, want ErrRouterUnreachable", err)
 	}
 	// No answer at all.
 	stub.srv.Close()
-	if _, _, err = relay.LastStderr(ctx, "ctr_agent", "k"); !errors.Is(err, acphub.ErrRouterUnreachable) {
+	if _, err = relay.LastStderr(ctx, "ctr_agent", "k"); !errors.Is(err, acphub.ErrRouterUnreachable) {
 		t.Fatalf("refused = %v, want ErrRouterUnreachable", err)
 	}
 }

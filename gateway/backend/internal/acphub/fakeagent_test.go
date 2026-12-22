@@ -137,6 +137,7 @@ type agentScript struct {
 	badNewResult  bool // session/new answers a result that does not decode
 	badLoadResult bool // session/load answers a result that does not decode
 	replay        int  // session/update notifications sent before answering session/load
+	hangInit      bool // initialize is never answered
 	configOptions string
 	startupFail   string
 	prompt        func(ctx context.Context, a *fakeAgent, req acp.PromptRequest) (any, *acp.RPCError)
@@ -262,6 +263,10 @@ func (a *fakeAgent) HandleRequest(ctx context.Context, method string, params jso
 	a.record(method, params)
 	switch method {
 	case acp.MethodInitialize:
+		if a.script.hangInit {
+			<-ctx.Done()
+			return nil, &acp.RPCError{Code: acp.CodeInternal, Message: "gone"}
+		}
 		caps := acp.AgentCapabilities{LoadSession: !a.script.noLoad, MCPCapabilities: acp.MCPCapabilities{HTTP: !a.script.noMCPHTTP}}
 		if a.script.resume {
 			empty := json.RawMessage(`{}`)
@@ -327,12 +332,30 @@ type fakeRelay struct {
 	byKey     map[string][]*fakeAgent
 	dialed    chan *fakeAgent
 	dialTries chan struct{}
+
+	// boot is the boot id every Dial returns ("" as from a router before 0.39.0), unless
+	// bootFor names one for dial n (1-based).
+	boot    string
+	bootFor func(n int) string
+	// tails are the scripted LastStderr answers, used in order; the last one repeats.
+	// None: ErrRelayUnsupported, as from a server without instance_last_stderr. A
+	// tailAnswer with wait blocks until the call's context ends and returns its error.
+	tails      []tailAnswer
+	tailCalls  int
+	tailProbes chan struct{}
+}
+
+// tailAnswer is one scripted LastStderr answer.
+type tailAnswer struct {
+	tail Tail
+	err  error
+	wait bool
 }
 
 func newFakeRelay(t *testing.T) *fakeRelay {
 	return &fakeRelay{
 		t: t, script: func(int) agentScript { return agentScript{} }, byKey: map[string][]*fakeAgent{},
-		dialed: make(chan *fakeAgent, 16), dialTries: make(chan struct{}, 64),
+		dialed: make(chan *fakeAgent, 16), dialTries: make(chan struct{}, 64), tailProbes: make(chan struct{}, 64),
 	}
 }
 
@@ -349,6 +372,10 @@ func (r *fakeRelay) Dial(_ context.Context, containerID, instanceKey string, env
 	r.envs = append(r.envs, env)
 	r.keys = append(r.keys, containerID+"/"+instanceKey)
 	script := r.script(n)
+	boot := r.boot
+	if r.bootFor != nil {
+		boot = r.bootFor(n)
+	}
 	r.mu.Unlock()
 
 	hubSide, agentSide := net.Pipe()
@@ -359,12 +386,44 @@ func (r *fakeRelay) Dial(_ context.Context, containerID, instanceKey string, env
 	r.byKey[key] = append(r.byKey[key], a)
 	r.mu.Unlock()
 	r.dialed <- a
-	return hubSide, "", nil
+	return hubSide, boot, nil
 }
 
-// LastStderr: the fake has no stderr tail.
-func (r *fakeRelay) LastStderr(context.Context, string, string) (string, string, error) {
-	return "", "", ErrRelayUnsupported
+// LastStderr answers from tails; without any, the fake has no stderr tail.
+func (r *fakeRelay) LastStderr(ctx context.Context, _, _ string) (Tail, error) {
+	r.mu.Lock()
+	r.tailCalls++
+	var ans tailAnswer
+	switch n := len(r.tails); {
+	case n == 0:
+		ans = tailAnswer{err: ErrRelayUnsupported}
+	case r.tailCalls <= n:
+		ans = r.tails[r.tailCalls-1]
+	default:
+		ans = r.tails[n-1]
+	}
+	r.mu.Unlock()
+	select {
+	case r.tailProbes <- struct{}{}:
+	default:
+	}
+	if ans.wait {
+		<-ctx.Done()
+		return Tail{}, ctx.Err()
+	}
+	return ans.tail, ans.err
+}
+
+func (r *fakeRelay) setTails(answers ...tailAnswer) {
+	r.mu.Lock()
+	r.tails, r.tailCalls = answers, 0
+	r.mu.Unlock()
+}
+
+func (r *fakeRelay) probeCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.tailCalls
 }
 
 // StopInstance records the stop and, like the router, closes the instance's open relay.

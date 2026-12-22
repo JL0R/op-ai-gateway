@@ -83,10 +83,17 @@ func TestInstanceLastStderr(t *testing.T) {
 	target := relayTarget(srv)
 	ctx := context.Background()
 
-	status, body = http.StatusOK, `{"text":"boom\n","truncated":true}`
+	status, body = http.StatusOK, `{"text":"boom\n","truncated":true,"live":true}`
 	got, err := InstanceLastStderr(ctx, target, "k1")
-	if err != nil || got != (LastStderr{Text: "boom\n", Truncated: true, BootID: testBootID}) {
+	if err != nil || got != (LastStderr{Text: "boom\n", Truncated: true, Live: true, BootID: testBootID}) {
 		t.Fatalf("200 = %+v, %v", got, err)
+	}
+	// A retained tail (and an answer without the field) is not live.
+	for _, b := range []string{`{"text":"boom\n","truncated":false,"live":false}`, `{"text":"boom\n"}`} {
+		body = b
+		if got, err := InstanceLastStderr(ctx, target, "k1"); err != nil || got != (LastStderr{Text: "boom\n", BootID: testBootID}) {
+			t.Fatalf("200 %s = %+v, %v", b, got, err)
+		}
 	}
 	if gotPath != "/c/ctr/u/k1/last-stderr" || gotMethod != http.MethodGet || gotAuth != "Bearer tok" {
 		t.Fatalf("request = %s %s auth %q", gotMethod, gotPath, gotAuth)
