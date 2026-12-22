@@ -89,15 +89,24 @@ func (s *Service) CanCreateOwnAgents(ctx context.Context, userID string) (bool, 
 			return false, err
 		}
 		for _, g := range groups {
-			perms, err := s.groups.UserGroupManagerPerms(ctx, g.ID)
-			if err != nil {
-				return false, err
+			if ok, err := s.groupGrantsOwnAgents(ctx, g.ID, userID); err != nil || ok {
+				return ok, err
 			}
-			for _, p := range perms {
-				if p.UserID == userID && p.CanCreateOwnAgents {
-					return true, nil
-				}
-			}
+		}
+	}
+	return false, nil
+}
+
+// groupGrantsOwnAgents reports whether the group's co-manager row for userID
+// carries can_create_own_agents.
+func (s *Service) groupGrantsOwnAgents(ctx context.Context, groupID, userID string) (bool, error) {
+	perms, err := s.groups.UserGroupManagerPerms(ctx, groupID)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range perms {
+		if p.UserID == userID && p.CanCreateOwnAgents {
+			return true, nil
 		}
 	}
 	return false, nil

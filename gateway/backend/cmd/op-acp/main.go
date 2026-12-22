@@ -72,19 +72,9 @@ func loopbackHost(host string) bool {
 }
 
 func run(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
-	if len(args) != 1 {
-		fmt.Fprintln(stderr, "usage: op-acp <wss-or-https-url-to-/acp/slug>")
-		return 2
-	}
-	token := getenv("OP_ACP_TOKEN")
-	if token == "" {
-		fmt.Fprintln(stderr, "OP_ACP_TOKEN is not set")
-		return 2
-	}
-	target, err := dialURL(args[0])
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
+	target, token, code := runConfig(args, getenv, stderr)
+	if code != 0 {
+		return code
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -109,45 +99,10 @@ func run(args []string, getenv func(string) string, stdin io.Reader, stdout, std
 		})
 	}
 
-	go func() { // socket -> stdout
-		for {
-			typ, data, err := ws.Read(ctx)
-			if err != nil {
-				finish(1, "connection closed: "+closeReason(err))
-				return
-			}
-			if typ != websocket.MessageText {
-				continue
-			}
-			if _, err := stdout.Write(append(bytes.TrimRight(data, "\n"), '\n')); err != nil {
-				finish(1, "stdout closed")
-				return
-			}
-		}
-	}()
-	go func() { // stdin -> socket
-		br := bufio.NewReaderSize(stdin, 64<<10)
-		for {
-			line, err := readLine(br)
-			if len(line) > 0 {
-				if werr := ws.Write(ctx, websocket.MessageText, line); werr != nil {
-					finish(1, "connection closed: "+closeReason(werr))
-					return
-				}
-			}
-			switch {
-			case err == nil:
-			case errors.Is(err, io.EOF):
-				finish(0, "")
-				return
-			default:
-				finish(1, "stdin: "+err.Error())
-				return
-			}
-		}
-	}()
+	go pumpSocketToStdout(ctx, ws, stdout, finish)
+	go pumpStdinToSocket(ctx, ws, stdin, finish)
 
-	code := <-exit
+	code = <-exit
 	if code == 0 {
 		// stdin ended: close the socket cleanly (the reader's close error cannot win,
 		// the exit code is already decided).
@@ -156,6 +111,69 @@ func run(args []string, getenv func(string) string, stdin io.Reader, stdout, std
 	cancel()
 	_ = ws.CloseNow()
 	return code
+}
+
+// runConfig checks the command line and the environment and returns the URL to dial and the
+// token, or a non-zero exit code (2, the reason already on stderr).
+func runConfig(args []string, getenv func(string) string, stderr io.Writer) (target, token string, code int) {
+	if len(args) != 1 {
+		fmt.Fprintln(stderr, "usage: op-acp <wss-or-https-url-to-/acp/slug>")
+		return "", "", 2
+	}
+	token = getenv("OP_ACP_TOKEN")
+	if token == "" {
+		fmt.Fprintln(stderr, "OP_ACP_TOKEN is not set")
+		return "", "", 2
+	}
+	target, err := dialURL(args[0])
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return "", "", 2
+	}
+	return target, token, 0
+}
+
+// pumpSocketToStdout copies each text frame to stdout as one line until the socket or stdout
+// fails, then reports the exit through finish.
+func pumpSocketToStdout(ctx context.Context, ws *websocket.Conn, stdout io.Writer, finish func(int, string)) {
+	for {
+		typ, data, err := ws.Read(ctx)
+		if err != nil {
+			finish(1, "connection closed: "+closeReason(err))
+			return
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+		if _, err := stdout.Write(append(bytes.TrimRight(data, "\n"), '\n')); err != nil {
+			finish(1, "stdout closed")
+			return
+		}
+	}
+}
+
+// pumpStdinToSocket sends each non-blank stdin line as one text frame. At EOF it reports a
+// clean exit (0), on a socket or stdin error a failure (1), through finish.
+func pumpStdinToSocket(ctx context.Context, ws *websocket.Conn, stdin io.Reader, finish func(int, string)) {
+	br := bufio.NewReaderSize(stdin, 64<<10)
+	for {
+		line, err := readLine(br)
+		if len(line) > 0 {
+			if werr := ws.Write(ctx, websocket.MessageText, line); werr != nil {
+				finish(1, "connection closed: "+closeReason(werr))
+				return
+			}
+		}
+		switch {
+		case err == nil:
+		case errors.Is(err, io.EOF):
+			finish(0, "")
+			return
+		default:
+			finish(1, "stdin: "+err.Error())
+			return
+		}
+	}
 }
 
 // closeReason renders a WebSocket error as the peer's close reason when it sent one.

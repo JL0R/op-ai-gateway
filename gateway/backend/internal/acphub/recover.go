@@ -77,39 +77,9 @@ func (s *session) recover(row routing.AgentSession) {
 		unrecoverable("the instance environment could not be built")
 		return
 	}
-	window := min(secondsOr(s.tpl.IdleTimeoutSeconds, defaultIdleTimeoutSecs), recoverWindowMax)
-	deadline := d.Now().Add(window)
-	backoff := recoverBackoffFirst
-	var rwc io.ReadWriteCloser
-	for {
-		if !s.h.acquireRecover(s.ctx) {
-			return
-		}
-		// Each attempt is bounded, so a hung dial holds no slot for long. The relay
-		// connection outlives the dial context (the router's 101 hands it over).
-		dctx, dcancel := context.WithTimeout(s.ctx, dialAttemptTimeout)
-		rwc, err = d.Relay.Dial(dctx, s.containerID, row.InstanceKey, env)
-		dcancel()
-		if err == nil {
-			break
-		}
-		s.h.releaseRecover()
-		if s.ctx.Err() != nil {
-			return
-		}
-		s.h.log.Info("acphub: agent relay not reachable yet", "session", s.id, "err", err)
-		left := deadline.Sub(d.Now())
-		if left <= 0 {
-			unrecoverable("the agent instance could not be reached")
-			return
-		}
-		// The last wait is cut to the window, so one more try runs at its end.
-		select {
-		case <-d.After(min(backoff, left)):
-		case <-s.ctx.Done():
-			return
-		}
-		backoff = min(backoff*2, recoverBackoffCap)
+	rwc := s.dialRecoverRelay(row, env, unrecoverable)
+	if rwc == nil {
+		return
 	}
 	defer s.h.releaseRecover()
 
@@ -124,14 +94,8 @@ func (s *session) recover(row routing.AgentSession) {
 		s.setupFailed(conn, err, step)
 		return
 	}
-	caps := init.AgentCapabilities
-	var method string
-	switch {
-	case caps.LoadSession:
-		method = acp.MethodSessionLoad
-	case caps.SessionCapabilities.Resume != nil:
-		method = acp.MethodSessionResume
-	default:
+	method := recoverMethod(init.AgentCapabilities)
+	if method == "" {
 		unrecoverable("the agent can neither load nor resume a session")
 		return
 	}
@@ -149,4 +113,58 @@ func (s *session) recover(row routing.AgentSession) {
 	}
 	acpID := row.ACPSessionID
 	s.post(func() { s.becomeReady(acpID, res.ConfigOptions) })
+}
+
+// dialRecoverRelay dials the instance's relay until it answers, backing off between tries
+// for at most the recovery window. It returns the connection with a recovery slot held (the
+// caller releases it), or nil when the session context ended or the window closed (the
+// session then already ends unrecoverable).
+func (s *session) dialRecoverRelay(row routing.AgentSession, env map[string]string, unrecoverable func(string)) io.ReadWriteCloser {
+	d := s.h.d
+	window := min(secondsOr(s.tpl.IdleTimeoutSeconds, defaultIdleTimeoutSecs), recoverWindowMax)
+	deadline := d.Now().Add(window)
+	backoff := recoverBackoffFirst
+	for {
+		if !s.h.acquireRecover(s.ctx) {
+			return nil
+		}
+		// Each attempt is bounded, so a hung dial holds no slot for long. The relay
+		// connection outlives the dial context (the router's 101 hands it over).
+		dctx, dcancel := context.WithTimeout(s.ctx, dialAttemptTimeout)
+		rwc, err := d.Relay.Dial(dctx, s.containerID, row.InstanceKey, env)
+		dcancel()
+		if err == nil {
+			return rwc
+		}
+		s.h.releaseRecover()
+		if s.ctx.Err() != nil {
+			return nil
+		}
+		s.h.log.Info("acphub: agent relay not reachable yet", "session", s.id, "err", err)
+		left := deadline.Sub(d.Now())
+		if left <= 0 {
+			unrecoverable("the agent instance could not be reached")
+			return nil
+		}
+		// The last wait is cut to the window, so one more try runs at its end.
+		select {
+		case <-d.After(min(backoff, left)):
+		case <-s.ctx.Done():
+			return nil
+		}
+		backoff = min(backoff*2, recoverBackoffCap)
+	}
+}
+
+// recoverMethod is the call that reattaches the stored agent session: session/load when the
+// agent can load one, else session/resume, else "" (neither).
+func recoverMethod(caps acp.AgentCapabilities) string {
+	switch {
+	case caps.LoadSession:
+		return acp.MethodSessionLoad
+	case caps.SessionCapabilities.Resume != nil:
+		return acp.MethodSessionResume
+	default:
+		return ""
+	}
 }

@@ -507,15 +507,7 @@ func (s *Service) CreateAgentTemplate(ctx context.Context, principal auth.Token,
 	if err := s.RequireAgentsModule(ctx); err != nil {
 		return AgentTemplateDTO{}, err
 	}
-	var (
-		server routing.AIServer
-		err    error
-	)
-	if in.Personal {
-		server, err = s.authorizeOwnAgentServer(ctx, principal, in.ServerID)
-	} else {
-		server, err = s.authorizeWorkloadServer(ctx, principal, in.ServerID)
-	}
+	server, err := s.authorizeAgentTemplateServer(ctx, principal, in.Personal, in.ServerID)
 	if err != nil {
 		return AgentTemplateDTO{}, err
 	}
@@ -532,9 +524,7 @@ func (s *Service) CreateAgentTemplate(ctx context.Context, principal auth.Token,
 	if err := agentTemplateFromInput(&t, in); err != nil {
 		return AgentTemplateDTO{}, err
 	}
-	if _, err := s.routes.AgentTemplateBySlug(ctx, t.Slug); err == nil {
-		return AgentTemplateDTO{}, ErrAgentSlugTaken
-	} else if !errors.Is(err, storeerr.ErrNotFound) {
+	if err := s.requireAgentSlugFree(ctx, t.Slug); err != nil {
 		return AgentTemplateDTO{}, err
 	}
 	// The container slug is derived from the template id: unique, and never
@@ -561,29 +551,64 @@ func (s *Service) CreateAgentTemplate(ctx context.Context, principal auth.Token,
 		return AgentTemplateDTO{}, err
 	}
 	if err := s.routes.CreateWorkloadContainer(ctx, c); err != nil {
-		if errors.Is(err, storeerr.ErrConflict) {
-			return AgentTemplateDTO{}, ErrContainerSlugTaken
-		}
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return AgentTemplateDTO{}, ErrServerNotFound
-		}
-		return AgentTemplateDTO{}, err
+		return AgentTemplateDTO{}, agentContainerCreateErr(err)
 	}
 	t.ContainerID = c.ID
 	if _, err := s.routes.CreateAgentTemplate(ctx, t); err != nil {
 		// Best effort: the definition has no template and no user, so removing
 		// it is safe; the original error is what the caller needs.
 		_ = s.routes.DeleteWorkloadContainer(ctx, c.ID)
-		switch {
-		case errors.Is(err, routing.ErrSlugTaken):
-			return AgentTemplateDTO{}, ErrAgentSlugTaken
-		case errors.Is(err, storeerr.ErrNotFound):
-			return AgentTemplateDTO{}, ErrServerNotFound
-		}
-		return AgentTemplateDTO{}, err
+		return AgentTemplateDTO{}, agentTemplateCreateErr(err)
 	}
 	s.workloadDocumentChanged(server.ID)
 	return s.reloadAgentTemplateDTO(ctx, t.ID)
+}
+
+// authorizeAgentTemplateServer checks the right to put a template on the
+// server: a personal template needs the own-agents right and the server's
+// opt-in, an operator template the workload right.
+func (s *Service) authorizeAgentTemplateServer(ctx context.Context, principal auth.Token, personal bool, serverID string) (routing.AIServer, error) {
+	if personal {
+		return s.authorizeOwnAgentServer(ctx, principal, serverID)
+	}
+	return s.authorizeWorkloadServer(ctx, principal, serverID)
+}
+
+// requireAgentSlugFree is ErrAgentSlugTaken when a template has the slug
+// already, nil when none has.
+func (s *Service) requireAgentSlugFree(ctx context.Context, slug string) error {
+	_, err := s.routes.AgentTemplateBySlug(ctx, slug)
+	if err == nil {
+		return ErrAgentSlugTaken
+	}
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// agentContainerCreateErr maps a failed insert of a template's container: a
+// taken slug is ErrContainerSlugTaken, a vanished server ErrServerNotFound.
+func agentContainerCreateErr(err error) error {
+	switch {
+	case errors.Is(err, storeerr.ErrConflict):
+		return ErrContainerSlugTaken
+	case errors.Is(err, storeerr.ErrNotFound):
+		return ErrServerNotFound
+	}
+	return err
+}
+
+// agentTemplateCreateErr maps a failed template insert: a taken slug is
+// ErrAgentSlugTaken, a vanished server ErrServerNotFound.
+func agentTemplateCreateErr(err error) error {
+	switch {
+	case errors.Is(err, routing.ErrSlugTaken):
+		return ErrAgentSlugTaken
+	case errors.Is(err, storeerr.ErrNotFound):
+		return ErrServerNotFound
+	}
+	return err
 }
 
 // GetAgentTemplate is the manager view of one template; a caller who can only
@@ -621,15 +646,9 @@ func (s *Service) AgentTemplatesForManager(ctx context.Context, principal auth.T
 	if err != nil {
 		return nil, err
 	}
-	managed := map[string]bool{}
-	if !isSystem(principal) {
-		servers, err := s.workloadManagedServers(ctx, principal)
-		if err != nil {
-			return nil, err
-		}
-		for _, srv := range servers {
-			managed[srv.ID] = srv.HasRole(routing.ServerRoleWorkload)
-		}
+	managed, err := s.managedWorkloadServerSet(ctx, principal)
+	if err != nil {
+		return nil, err
 	}
 	groups, err := s.agentTemplateGroups(ctx)
 	if err != nil {
@@ -645,12 +664,7 @@ func (s *Service) AgentTemplatesForManager(ctx context.Context, principal auth.T
 		if err != nil {
 			return nil, err
 		}
-		switch {
-		case t.OwnerUserID != nil:
-			if principal.UserID == "" || *t.OwnerUserID != principal.UserID {
-				continue
-			}
-		case !isSystem(principal) && !managed[c.ServerID]:
+		if !managerListsTemplate(principal, t, c, managed) {
 			continue
 		}
 		dto, err := s.agentTemplateDTO(ctx, t, c, true, groups[t.ID], values, settingsOK)
@@ -661,6 +675,17 @@ func (s *Service) AgentTemplatesForManager(ctx context.Context, principal auth.T
 	}
 	slices.SortFunc(out, func(a, b AgentTemplateDTO) int { return strings.Compare(a.Slug, b.Slug) })
 	return out, nil
+}
+
+// managerListsTemplate reports whether the manager list shows t (container c)
+// to principal: a personal template to its owner only, an operator template to
+// a system principal or a manager of its workload server (managed, from
+// managedWorkloadServerSet).
+func managerListsTemplate(principal auth.Token, t routing.AgentTemplate, c routing.WorkloadContainer, managed map[string]bool) bool {
+	if t.OwnerUserID != nil {
+		return principal.UserID != "" && *t.OwnerUserID == principal.UserID
+	}
+	return isSystem(principal) || managed[c.ServerID]
 }
 
 // UpdateAgentTemplate replaces the editable fields of a template and of its
@@ -679,37 +704,12 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 	if serverID == "" {
 		serverID = c.ServerID
 	}
-	var server routing.AIServer
-	if t.OwnerUserID != nil {
-		server, err = s.authorizeOwnAgentServer(ctx, principal, serverID)
-	} else {
-		server, err = s.authorizeWorkloadServer(ctx, principal, serverID)
-	}
+	server, err := s.authorizeAgentTemplateServer(ctx, principal, t.OwnerUserID != nil, serverID)
 	if err != nil {
 		return AgentTemplateDTO{}, err
 	}
 	in.ServerID = server.ID
-	if in.Image == "" {
-		in.Image = c.Image
-	}
-	if in.MemoryMB == 0 {
-		in.MemoryMB = c.MemoryMB
-	}
-	if in.CPUMillis == nil {
-		in.CPUMillis = c.CPUMillis
-	}
-	if in.StartupTimeoutSeconds == 0 {
-		in.StartupTimeoutSeconds = c.StartupTimeoutSeconds
-	}
-	if in.Args == nil {
-		in.Args = c.Args
-	}
-	if in.Env == nil {
-		in.Env = c.Env
-	}
-	if in.RepoHosts == nil {
-		in.RepoHosts = t.RepoHosts
-	}
+	keepAgentTemplateFields(&in, t, c)
 	if err := agentTemplateFromInput(&t, in); err != nil {
 		return AgentTemplateDTO{}, err
 	}
@@ -736,17 +736,11 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 		return AgentTemplateDTO{}, err
 	}
 	if err := s.routes.UpdateWorkloadContainer(ctx, c); err != nil {
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return AgentTemplateDTO{}, ErrAgentNotFound
-		}
-		return AgentTemplateDTO{}, err
+		return AgentTemplateDTO{}, agentNotFoundErr(err)
 	}
 	t.UpdatedAt = c.UpdatedAt
 	if _, err := s.routes.UpdateAgentTemplate(ctx, t); err != nil {
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return AgentTemplateDTO{}, ErrAgentNotFound
-		}
-		return AgentTemplateDTO{}, err
+		return AgentTemplateDTO{}, agentNotFoundErr(err)
 	}
 	s.dropIfChanged(ctx, drop, c)
 	s.workloadDocumentChanged(server.ID)
@@ -754,6 +748,41 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 		s.workloadDocumentChanged(previousServer)
 	}
 	return s.reloadAgentTemplateDTO(ctx, id)
+}
+
+// keepAgentTemplateFields fills the fields an update leaves empty (nil, zero
+// or "", see AgentTemplateInput) from the stored container c and template t.
+func keepAgentTemplateFields(in *AgentTemplateInput, t routing.AgentTemplate, c routing.WorkloadContainer) {
+	if in.Image == "" {
+		in.Image = c.Image
+	}
+	if in.MemoryMB == 0 {
+		in.MemoryMB = c.MemoryMB
+	}
+	if in.CPUMillis == nil {
+		in.CPUMillis = c.CPUMillis
+	}
+	if in.StartupTimeoutSeconds == 0 {
+		in.StartupTimeoutSeconds = c.StartupTimeoutSeconds
+	}
+	if in.Args == nil {
+		in.Args = c.Args
+	}
+	if in.Env == nil {
+		in.Env = c.Env
+	}
+	if in.RepoHosts == nil {
+		in.RepoHosts = t.RepoHosts
+	}
+}
+
+// agentNotFoundErr maps a write that found no row (the template or its
+// container vanished meanwhile) to ErrAgentNotFound.
+func agentNotFoundErr(err error) error {
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return ErrAgentNotFound
+	}
+	return err
 }
 
 // DeleteAgentTemplate removes the template together with its container

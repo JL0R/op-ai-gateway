@@ -135,61 +135,98 @@ func freshIDs(ids, stored []string) []string {
 // kept (it just does not count), like the MCP selection.
 func (s *Service) prepareTokenAgents(ctx context.Context, record store.TokenRecord, accessReq *string, templatesReq, vaultReq *[]string) (tokenAgentUpdate, error) {
 	before := auth.Token{AgentAccess: record.AgentAccess}.EffectiveAgentAccess()
-	upd := tokenAgentUpdate{access: before}
-	if accessReq != nil {
-		v, err := parseAgentAccess(*accessReq)
-		if err != nil {
-			return tokenAgentUpdate{}, err
-		}
-		upd.access = v
+	access, err := requestedAgentAccess(before, accessReq)
+	if err != nil {
+		return tokenAgentUpdate{}, err
 	}
+	upd := tokenAgentUpdate{access: access}
 	if record.Kind == store.TokenKindService {
-		if upd.access != auth.AgentAccessNone || (templatesReq != nil && len(*templatesReq) > 0) || (vaultReq != nil && len(*vaultReq) > 0) {
+		if upd.access != auth.AgentAccessNone || nonEmptyIDs(templatesReq) || nonEmptyIDs(vaultReq) {
 			return tokenAgentUpdate{}, ErrAgentServiceNotSupported
 		}
 		return upd, nil
 	}
 	if templatesReq != nil {
-		ids := normalizeMcpServerIDs(*templatesReq)
-		var stored []string
-		if record.ID != "" {
-			var err error
-			if stored, err = s.routes.TokenAgents(ctx, record.ID); err != nil {
-				return tokenAgentUpdate{}, err
-			}
-		}
-		if fresh := freshIDs(ids, stored); len(fresh) > 0 {
-			if err := s.requireUsableTemplates(ctx, record.UserID, fresh); err != nil {
-				return tokenAgentUpdate{}, err
-			}
-			upd.widens = true
-		}
-		slices.Sort(ids)
-		upd.templateIDs, upd.setTemplates = ids, true
-	}
-	if vaultReq != nil {
-		ids := normalizeMcpServerIDs(*vaultReq)
-		var stored []string
-		if record.ID != "" {
-			var err error
-			if stored, err = s.routes.TokenVaultEntries(ctx, record.ID); err != nil {
-				return tokenAgentUpdate{}, err
-			}
-		}
-		if fresh := freshIDs(ids, stored); len(fresh) > 0 {
-			if err := s.requireUsableVaultEntries(ctx, record.UserID, fresh); err != nil {
-				return tokenAgentUpdate{}, err
-			}
-			upd.widens = true
-		}
-		if err := s.requireUnambiguousVaultNames(ctx, ids); err != nil {
+		if err := s.prepareTokenTemplates(ctx, record, *templatesReq, &upd); err != nil {
 			return tokenAgentUpdate{}, err
 		}
-		slices.Sort(ids)
-		upd.vaultIDs, upd.setVault = ids, true
+	}
+	if vaultReq != nil {
+		if err := s.prepareTokenVault(ctx, record, *vaultReq, &upd); err != nil {
+			return tokenAgentUpdate{}, err
+		}
 	}
 	upd.widens = upd.widens || agentAccessRank(upd.access) > agentAccessRank(before)
 	return upd, nil
+}
+
+// prepareTokenTemplates sets the requested template selection on upd, sorted;
+// a template it adds must be usable by the owner and makes upd widen.
+func (s *Service) prepareTokenTemplates(ctx context.Context, record store.TokenRecord, req []string, upd *tokenAgentUpdate) error {
+	readStored := func(ctx context.Context, id string) ([]string, error) { return s.routes.TokenAgents(ctx, id) }
+	ids, widens, err := s.prepareTokenSelection(ctx, record, req, readStored, s.requireUsableTemplates)
+	if err != nil {
+		return err
+	}
+	slices.Sort(ids)
+	upd.templateIDs, upd.setTemplates = ids, true
+	upd.widens = upd.widens || widens
+	return nil
+}
+
+// prepareTokenVault sets the requested vault selection on upd, sorted; an
+// entry it adds must be usable by the owner and makes upd widen, and the
+// selected names must be unambiguous.
+func (s *Service) prepareTokenVault(ctx context.Context, record store.TokenRecord, req []string, upd *tokenAgentUpdate) error {
+	readStored := func(ctx context.Context, id string) ([]string, error) { return s.routes.TokenVaultEntries(ctx, id) }
+	ids, widens, err := s.prepareTokenSelection(ctx, record, req, readStored, s.requireUsableVaultEntries)
+	if err != nil {
+		return err
+	}
+	if err := s.requireUnambiguousVaultNames(ctx, ids); err != nil {
+		return err
+	}
+	slices.Sort(ids)
+	upd.vaultIDs, upd.setVault = ids, true
+	upd.widens = upd.widens || widens
+	return nil
+}
+
+// requestedAgentAccess is the access a request asks for, parsed, or the
+// current one when it names none.
+func requestedAgentAccess(current string, req *string) (string, error) {
+	if req == nil {
+		return current, nil
+	}
+	return parseAgentAccess(*req)
+}
+
+// nonEmptyIDs reports whether a request names at least one id.
+func nonEmptyIDs(req *[]string) bool { return req != nil && len(*req) > 0 }
+
+// prepareTokenSelection normalizes a requested selection (template or vault
+// ids) and checks that the ids it adds to the stored one (readStored; none
+// while creating) pass requireUsable for the token's owner. It returns the
+// selection, unsorted, and whether it adds any id (a widening).
+func (s *Service) prepareTokenSelection(ctx context.Context, record store.TokenRecord, req []string,
+	readStored func(context.Context, string) ([]string, error),
+	requireUsable func(context.Context, string, []string) error,
+) (ids []string, widens bool, err error) {
+	ids = normalizeMcpServerIDs(req)
+	var stored []string
+	if record.ID != "" {
+		if stored, err = readStored(ctx, record.ID); err != nil {
+			return nil, false, err
+		}
+	}
+	fresh := freshIDs(ids, stored)
+	if len(fresh) == 0 {
+		return ids, false, nil
+	}
+	if err := requireUsable(ctx, record.UserID, fresh); err != nil {
+		return nil, false, err
+	}
+	return ids, true, nil
 }
 
 // requireUsableTemplates: every id is a template the owner may start now;

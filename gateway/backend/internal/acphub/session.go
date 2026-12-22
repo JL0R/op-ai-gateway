@@ -1020,36 +1020,13 @@ func (s *session) end(reason, detail string) {
 	}
 	s.ending = true
 	s.cancelPending()
-	if s.turn != nil {
-		final := *s.turn
-		s.turn = nil
-		if final.StopReason == "" {
-			final.StopReason = acp.StopCancelled
-		}
-		if c := s.h.d.Chat; c != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), chatTimeout)
-			if err := c.Commit(ctx, s.row.ChatID, final); err != nil {
-				s.h.log.Error("acphub: commit the last turn", "session", s.id, "err", err)
-			}
-			cancel()
-		}
-	}
+	s.commitLiveTurn()
 	s.cancel()
 	if s.conn != nil {
 		_ = s.conn.Close()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
-	defer cancel()
-	d := s.h.d
-	if s.row.InstanceKey != "" && s.containerID != "" {
-		if err := d.Relay.StopInstance(ctx, s.containerID, s.row.InstanceKey); err != nil {
-			s.h.log.Warn("acphub: stop instance", "session", s.id, "err", err)
-		}
-	}
-	if err := d.Tokens.Revoke(ctx, s.id); err != nil {
-		s.h.log.Error("acphub: revoke run token", "session", s.id, "err", err)
-	}
-	now := d.Now()
+	s.stopInstanceAndRevoke()
+	now := s.h.d.Now()
 	s.row.State = routing.AgentStateEnded
 	if s.row.StartedAt == nil {
 		s.row.State = routing.AgentStateFailed
@@ -1065,6 +1042,44 @@ func (s *session) end(reason, detail string) {
 	s.finishStart(&StartError{EndReason: reason, Detail: detail})
 	s.finished = true
 	s.h.log.Info("acphub: session ended", "session", s.id, "reason", reason)
+}
+
+// commitLiveTurn commits the turn still in progress (stop reason cancelled unless it has
+// one) when the session ends, and forgets it. It runs on the session goroutine, from end.
+func (s *session) commitLiveTurn() {
+	if s.turn == nil {
+		return
+	}
+	final := *s.turn
+	s.turn = nil
+	if final.StopReason == "" {
+		final.StopReason = acp.StopCancelled
+	}
+	c := s.h.d.Chat
+	if c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), chatTimeout)
+	defer cancel()
+	if err := c.Commit(ctx, s.row.ChatID, final); err != nil {
+		s.h.log.Error("acphub: commit the last turn", "session", s.id, "err", err)
+	}
+}
+
+// stopInstanceAndRevoke stops the agent instance (when one was started) and revokes the
+// run token, within the teardown timeout. It runs on the session goroutine, from end.
+func (s *session) stopInstanceAndRevoke() {
+	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+	defer cancel()
+	d := s.h.d
+	if s.row.InstanceKey != "" && s.containerID != "" {
+		if err := d.Relay.StopInstance(ctx, s.containerID, s.row.InstanceKey); err != nil {
+			s.h.log.Warn("acphub: stop instance", "session", s.id, "err", err)
+		}
+	}
+	if err := d.Tokens.Revoke(ctx, s.id); err != nil {
+		s.h.log.Error("acphub: revoke run token", "session", s.id, "err", err)
+	}
 }
 
 // snapshot is the session's state for an attaching frontend.

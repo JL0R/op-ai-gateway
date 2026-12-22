@@ -319,52 +319,18 @@ func vaultEntryFromInput(e *routing.VaultEntry, in VaultEntryInput, principal au
 	}
 	e.Host, e.PathPrefix, e.Username, e.AllowPush = "", "", "", false
 	e.BaseURL, e.HeaderName, e.HeaderPrefix, e.AllowPrivateAddress = "", "", "", false
-	var target string
+	var (
+		target string
+		err    error
+	)
 	switch e.Kind {
 	case routing.VaultKindGit:
-		host := strings.ToLower(strings.TrimSpace(in.Host))
-		prefix := strings.Trim(strings.TrimSpace(in.PathPrefix), "/")
-		if in.PathPrefix != "" && strings.HasSuffix(strings.TrimSpace(in.PathPrefix), "/") && prefix != "" {
-			prefix += "/"
-		}
-		if len(host) > 253 || !agentRepoHostPattern.MatchString(host) ||
-			(prefix != "" && (len(prefix) > maxVaultShortFieldBytes || !vaultPathPrefixPattern.MatchString(prefix) || strings.Contains(prefix, ".."))) {
-			return ErrVaultHostInvalid
-		}
-		username := strings.TrimSpace(in.Username)
-		if username == "" {
-			username = defaultVaultGitUsername
-		}
-		if len(username) > maxVaultShortFieldBytes || strings.ContainsAny(username, ":") || !validAgentText(username, maxVaultShortFieldBytes, false) {
-			return ErrVaultFieldInvalid
-		}
-		e.Host, e.PathPrefix, e.Username, e.AllowPush = host, prefix, username, in.AllowPush
-		target = host
+		target, err = vaultGitFromInput(e, in)
 	case routing.VaultKindHTTP:
-		u, err := url.Parse(strings.TrimSpace(in.BaseURL))
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-			u.ForceQuery || len(in.BaseURL) > 2048 || strings.ContainsFunc(in.BaseURL, unicode.IsSpace) || strings.Contains(in.BaseURL, "#") {
-			return ErrVaultBaseURLInvalid
-		}
-		name := strings.TrimSpace(in.HeaderName)
-		if name == "" {
-			name = defaultVaultHeaderName
-		}
-		if !vaultHeaderNamePattern.MatchString(name) || slices.Contains(vaultForbiddenHeaders, strings.ToLower(name)) {
-			return ErrVaultFieldInvalid
-		}
-		prefix := defaultVaultHeaderPrefix
-		switch {
-		case in.HeaderPrefix != nil:
-			prefix = *in.HeaderPrefix
-		case keepPrefix:
-			prefix = keptPrefix
-		}
-		if len(prefix) > maxVaultPrefixBytes || !validAgentText(prefix, maxVaultPrefixBytes, false) {
-			return ErrVaultFieldInvalid
-		}
-		e.BaseURL, e.HeaderName, e.HeaderPrefix = u.String(), name, prefix
-		target = strings.ToLower(u.Hostname())
+		target, err = vaultHTTPFromInput(e, in, keepPrefix, keptPrefix)
+	}
+	if err != nil {
+		return err
 	}
 	if e.Kind != routing.VaultKindSecret {
 		e.AllowPrivateAddress = in.AllowPrivateAddress
@@ -373,6 +339,88 @@ func vaultEntryFromInput(e *routing.VaultEntry, in VaultEntryInput, principal au
 		}
 	}
 	return vaultReleaseFromInput(e, in)
+}
+
+// vaultGitFromInput validates and applies a git entry's host, path prefix,
+// username and push switch, and returns the host as the entry's target.
+func vaultGitFromInput(e *routing.VaultEntry, in VaultEntryInput) (string, error) {
+	host := strings.ToLower(strings.TrimSpace(in.Host))
+	prefix := vaultGitPathPrefix(in.PathPrefix)
+	if !validVaultGitTarget(host, prefix) {
+		return "", ErrVaultHostInvalid
+	}
+	username := strings.TrimSpace(in.Username)
+	if username == "" {
+		username = defaultVaultGitUsername
+	}
+	if len(username) > maxVaultShortFieldBytes || strings.ContainsAny(username, ":") || !validAgentText(username, maxVaultShortFieldBytes, false) {
+		return "", ErrVaultFieldInvalid
+	}
+	e.Host, e.PathPrefix, e.Username, e.AllowPush = host, prefix, username, in.AllowPush
+	return host, nil
+}
+
+// vaultGitPathPrefix is the path prefix without its slashes, except that a
+// trailing slash the input carries is kept (it limits the entry to a
+// directory).
+func vaultGitPathPrefix(raw string) string {
+	prefix := strings.Trim(strings.TrimSpace(raw), "/")
+	if raw != "" && strings.HasSuffix(strings.TrimSpace(raw), "/") && prefix != "" {
+		prefix += "/"
+	}
+	return prefix
+}
+
+// validVaultGitTarget checks a git entry's host and its (optional) path
+// prefix.
+func validVaultGitTarget(host, prefix string) bool {
+	if len(host) > 253 || !agentRepoHostPattern.MatchString(host) {
+		return false
+	}
+	return prefix == "" ||
+		len(prefix) <= maxVaultShortFieldBytes && vaultPathPrefixPattern.MatchString(prefix) && !strings.Contains(prefix, "..")
+}
+
+// vaultHTTPFromInput validates and applies an http entry's base URL, header
+// name and header prefix (an update keeps the stored prefix, keptPrefix, when
+// keepPrefix is set and the input names none), and returns the URL's host as
+// the entry's target.
+func vaultHTTPFromInput(e *routing.VaultEntry, in VaultEntryInput, keepPrefix bool, keptPrefix string) (string, error) {
+	u, err := parseVaultBaseURL(in.BaseURL)
+	if err != nil {
+		return "", err
+	}
+	name := strings.TrimSpace(in.HeaderName)
+	if name == "" {
+		name = defaultVaultHeaderName
+	}
+	if !vaultHeaderNamePattern.MatchString(name) || slices.Contains(vaultForbiddenHeaders, strings.ToLower(name)) {
+		return "", ErrVaultFieldInvalid
+	}
+	prefix := defaultVaultHeaderPrefix
+	switch {
+	case in.HeaderPrefix != nil:
+		prefix = *in.HeaderPrefix
+	case keepPrefix:
+		prefix = keptPrefix
+	}
+	if len(prefix) > maxVaultPrefixBytes || !validAgentText(prefix, maxVaultPrefixBytes, false) {
+		return "", ErrVaultFieldInvalid
+	}
+	e.BaseURL, e.HeaderName, e.HeaderPrefix = u.String(), name, prefix
+	return strings.ToLower(u.Hostname()), nil
+}
+
+// parseVaultBaseURL parses an http entry's base URL: https with a host, no
+// user info, query or fragment, no white space, at most 2048 bytes; anything
+// else is ErrVaultBaseURLInvalid.
+func parseVaultBaseURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		u.ForceQuery || len(raw) > 2048 || strings.ContainsFunc(raw, unicode.IsSpace) || strings.Contains(raw, "#") {
+		return nil, ErrVaultBaseURLInvalid
+	}
+	return u, nil
 }
 
 // vaultReleaseFromInput validates the release settings: a secret entry is
@@ -634,26 +682,26 @@ func (s *Service) SetVaultEntryAgents(ctx context.Context, principal auth.Token,
 	}
 	desired := trimmedUniqueIDs(templateIDs)
 	for _, tid := range desired {
-		if shared {
-			if _, err := s.routes.AgentTemplateByID(ctx, tid); err != nil {
-				if errors.Is(err, storeerr.ErrNotFound) {
-					return VaultEntryDTO{}, ErrAgentNotFound
-				}
-				return VaultEntryDTO{}, err
-			}
-			continue
-		}
-		if _, err := s.AgentTemplateUsable(ctx, principal, tid); err != nil {
+		if err := s.requireVaultGrantableTemplate(ctx, principal, shared, tid); err != nil {
 			return VaultEntryDTO{}, err
 		}
 	}
 	if err := s.routes.SetVaultEntryAgents(ctx, id, desired); err != nil {
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return VaultEntryDTO{}, ErrAgentNotFound
-		}
-		return VaultEntryDTO{}, err
+		return VaultEntryDTO{}, agentNotFoundErr(err)
 	}
 	return s.vaultEntryDTO(ctx, e)
+}
+
+// requireVaultGrantableTemplate checks that an entry may be granted to the
+// template: through the shared route any existing one (else ErrAgentNotFound),
+// for a personal entry one principal may start.
+func (s *Service) requireVaultGrantableTemplate(ctx context.Context, principal auth.Token, shared bool, templateID string) error {
+	if !shared {
+		_, err := s.AgentTemplateUsable(ctx, principal, templateID)
+		return err
+	}
+	_, err := s.routes.AgentTemplateByID(ctx, templateID)
+	return agentNotFoundErr(err)
 }
 
 // SetVaultEntryResourceGroups replaces the resource groups a shared entry is

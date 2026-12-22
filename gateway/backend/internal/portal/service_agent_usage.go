@@ -49,33 +49,8 @@ func (s *Service) agentSessionUsages(ctx context.Context, principal auth.Token, 
 	for _, sess := range sessions {
 		ids = append(ids, sess.ID)
 	}
-	q := usage.Query{SessionSource: "agent"}
-	switch {
-	case len(sessions) == 1:
-		q.SessionIDExact, q.HasSessionIDExact = sessions[0].ID, true
-	case tokenID != "":
-		q.TokenID, q.HasTokenFilter = tokenID, true
-	}
-	if s.usage != nil {
-		groups, err := s.UsageGroups(principal, q, "session")
-		if err != nil {
-			return nil, err
-		}
-		want := make(map[string]bool, len(ids))
-		for _, id := range ids {
-			want[id] = true
-		}
-		for _, g := range groups {
-			if !want[g.Key] {
-				continue
-			}
-			out[g.Key] = AgentSessionUsage{
-				Requests:         int64(g.Count),
-				PromptTokens:     int64(g.InputTokens + g.CachedTokens + g.CacheWriteTokens),
-				CompletionTokens: int64(g.OutputTokens),
-				CostEUR:          g.CostEUR + g.VendorCostEUR,
-			}
-		}
+	if err := s.addAgentRequestUsage(principal, agentUsageQuery(sessions, tokenID), ids, out); err != nil {
+		return nil, err
 	}
 	calls, err := s.routes.McpToolCallCountsBySession(ctx, ids)
 	if err != nil {
@@ -97,6 +72,49 @@ func (s *Service) agentSessionUsages(ctx context.Context, principal auth.Token, 
 	return out, nil
 }
 
+// agentUsageQuery is the grouped usage query for sessions: agent traffic,
+// pinned to the one session's id, else narrowed to the shared parent token
+// when there is one.
+func agentUsageQuery(sessions []routing.AgentSession, tokenID string) usage.Query {
+	q := usage.Query{SessionSource: "agent"}
+	switch {
+	case len(sessions) == 1:
+		q.SessionIDExact, q.HasSessionIDExact = sessions[0].ID, true
+	case tokenID != "":
+		q.TokenID, q.HasTokenFilter = tokenID, true
+	}
+	return q
+}
+
+// addAgentRequestUsage runs the grouped usage query q and stores the request,
+// token and cost sums of the sessions in ids into out (other groups are
+// dropped). Without a usage store it adds nothing.
+func (s *Service) addAgentRequestUsage(principal auth.Token, q usage.Query, ids []string, out map[string]AgentSessionUsage) error {
+	if s.usage == nil {
+		return nil
+	}
+	groups, err := s.UsageGroups(principal, q, "session")
+	if err != nil {
+		return err
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	for _, g := range groups {
+		if !want[g.Key] {
+			continue
+		}
+		out[g.Key] = AgentSessionUsage{
+			Requests:         int64(g.Count),
+			PromptTokens:     int64(g.InputTokens + g.CachedTokens + g.CacheWriteTokens),
+			CompletionTokens: int64(g.OutputTokens),
+			CostEUR:          g.CostEUR + g.VendorCostEUR,
+		}
+	}
+	return nil
+}
+
 // agentSessionEnergy is each session's energy in Wh: the sum of its instance
 // key's per-minute buckets from its start to its end (now while it lives).
 // Only the instance's own buckets count, never host_busy_seconds (which every
@@ -104,29 +122,15 @@ func (s *Service) agentSessionUsages(ctx context.Context, principal auth.Token, 
 // yet counts 0 until the energy reconciler prices it. One query covers all
 // sessions; each key's own window is cut out in memory.
 func (s *Service) agentSessionEnergy(ctx context.Context, sessions []routing.AgentSession) (map[string]float64, error) {
-	type window struct {
-		id       string
-		from, to time.Time
-	}
 	now := s.clock().UTC()
-	byKey := make(map[string]window, len(sessions))
+	byKey := make(map[string]energyWindow, len(sessions))
 	keys := make([]string, 0, len(sessions))
 	var from, to time.Time
 	for _, sess := range sessions {
 		if sess.InstanceKey == "" {
 			continue
 		}
-		start := sess.CreatedAt
-		if sess.StartedAt != nil {
-			start = *sess.StartedAt
-		}
-		end := now
-		if sess.EndedAt != nil {
-			end = *sess.EndedAt
-		}
-		// Buckets are UTC minutes: take the minute the session started in
-		// through the minute it ended in.
-		w := window{id: sess.ID, from: start.UTC().Truncate(time.Minute), to: end.UTC().Truncate(time.Minute).Add(time.Minute)}
+		w := sessionEnergyWindow(sess, now)
 		byKey[sess.InstanceKey] = w
 		keys = append(keys, sess.InstanceKey)
 		if from.IsZero() || w.from.Before(from) {
@@ -152,6 +156,28 @@ func (s *Service) agentSessionEnergy(ctx context.Context, sessions []routing.Age
 		out[w.id] += b.EnergyWh
 	}
 	return out, nil
+}
+
+// energyWindow is the bucket range [from, to) a session's energy is summed
+// over.
+type energyWindow struct {
+	id       string
+	from, to time.Time
+}
+
+// sessionEnergyWindow is the session's bucket range: buckets are UTC minutes,
+// so it runs from the minute the session started in (created, when it never
+// started) through the minute it ended in (now while it lives).
+func sessionEnergyWindow(sess routing.AgentSession, now time.Time) energyWindow {
+	start := sess.CreatedAt
+	if sess.StartedAt != nil {
+		start = *sess.StartedAt
+	}
+	end := now
+	if sess.EndedAt != nil {
+		end = *sess.EndedAt
+	}
+	return energyWindow{id: sess.ID, from: start.UTC().Truncate(time.Minute), to: end.UTC().Truncate(time.Minute).Add(time.Minute)}
 }
 
 // TokenAgentSessions lists the agent sessions started under one parent token,

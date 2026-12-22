@@ -114,9 +114,11 @@ func scanVaultEntry(row rowScanner) (routing.VaultEntry, error) {
 
 // SetVaultEntryAgents makes templateIDs the entry's whole grant set.
 func (s *SQLStore) SetVaultEntryAgents(ctx context.Context, entryID string, templateIDs []string) error {
-	return s.replaceLinkSet(ctx, "set vault entry agents", "vault_entries", entryID,
-		`delete from vault_entry_agents where entry_id = ?`,
-		`insert into vault_entry_agents (entry_id, template_id) values (?, ?) on conflict (entry_id, template_id) do nothing`, false, templateIDs)
+	return s.replaceLinkSet(ctx, linkSet{
+		what: "set vault entry agents", lockTable: "vault_entries", lockID: entryID,
+		deleteSQL: `delete from vault_entry_agents where entry_id = ?`,
+		insertSQL: `insert into vault_entry_agents (entry_id, template_id) values (?, ?) on conflict (entry_id, template_id) do nothing`,
+	}, templateIDs)
 }
 
 // VaultEntryAgents lists the granted template ids, sorted. Always non-nil.
@@ -126,10 +128,13 @@ func (s *SQLStore) VaultEntryAgents(ctx context.Context, entryID string) ([]stri
 
 // SetVaultEntryResourceGroups makes rgIDs the entry's whole group set.
 func (s *SQLStore) SetVaultEntryResourceGroups(ctx context.Context, entryID string, rgIDs []string) error {
-	return s.replaceLinkSet(ctx, "set vault entry resource groups", "vault_entries", entryID,
-		`delete from resource_group_vault_entries where entry_id = ?`,
-		`insert into resource_group_vault_entries (entry_id, resource_group_id, created_at) values (?, ?, ?)
-			on conflict (resource_group_id, entry_id) do nothing`, true, rgIDs)
+	return s.replaceLinkSet(ctx, linkSet{
+		what: "set vault entry resource groups", lockTable: "vault_entries", lockID: entryID,
+		deleteSQL: `delete from resource_group_vault_entries where entry_id = ?`,
+		insertSQL: `insert into resource_group_vault_entries (entry_id, resource_group_id, created_at) values (?, ?, ?)
+			on conflict (resource_group_id, entry_id) do nothing`,
+		withTime: true,
+	}, rgIDs)
 }
 
 // VaultEntryIDsInResourceGroups returns the distinct entry ids linked into any

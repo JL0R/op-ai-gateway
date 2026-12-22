@@ -13,6 +13,13 @@ import (
 	"time"
 )
 
+// The 404 a run lookup answers when the run is unknown, belongs to another chat
+// or its agent session is not bound to the chat.
+const (
+	codeChatRunNotFound = "portal.chat_run_not_found"
+	msgChatRunNotFound  = "run not found"
+)
+
 // startRunRequest is the POST body for /api/portal/chats/{id}/runs. Exactly one
 // of UserMessage / EditedHistory is meaningful: a new user turn, or a replaced
 // history (edit/regenerate). Content is passed through verbatim so image parts
@@ -159,7 +166,7 @@ func (s *Server) handleChatRunEvents(w http.ResponseWriter, r *http.Request, cha
 	}
 	if ar := s.agentRuns.get(token.UserID, chatID, runID); ar != nil && s.AgentHub != nil {
 		if _, bound, err := s.boundAgentSession(r.Context(), token, chatID, ar.SessionID); err != nil || !bound {
-			writeJSON(w, http.StatusNotFound, apierror.Response("portal.chat_run_not_found", "run not found", ""))
+			writeJSON(w, http.StatusNotFound, apierror.Response(codeChatRunNotFound, msgChatRunNotFound, ""))
 			return
 		}
 		s.handleAgentRunEvents(w, r, ar)
@@ -167,7 +174,7 @@ func (s *Server) handleChatRunEvents(w http.ResponseWriter, r *http.Request, cha
 	}
 	run := s.ChatRuns.GetByID(token.UserID, runID)
 	if run == nil || run.ChatID != chatID {
-		writeJSON(w, http.StatusNotFound, apierror.Response("portal.chat_run_not_found", "run not found", ""))
+		writeJSON(w, http.StatusNotFound, apierror.Response(codeChatRunNotFound, msgChatRunNotFound, ""))
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -250,7 +257,7 @@ func (s *Server) handleCancelChatRun(w http.ResponseWriter, r *http.Request, cha
 	if ar := s.agentRuns.get(token.UserID, chatID, runID); ar != nil && s.AgentHub != nil {
 		_, bound, err := s.boundAgentSession(r.Context(), token, chatID, ar.SessionID)
 		if status, _, _, _ := ar.view(); err != nil || !bound || status != agentRunRunning {
-			writeJSON(w, http.StatusNotFound, apierror.Response("portal.chat_run_not_found", "run not found", ""))
+			writeJSON(w, http.StatusNotFound, apierror.Response(codeChatRunNotFound, msgChatRunNotFound, ""))
 			return
 		}
 		// session/cancel: the turn ends with stopReason cancelled, which ends the run.
@@ -263,7 +270,7 @@ func (s *Server) handleCancelChatRun(w http.ResponseWriter, r *http.Request, cha
 	}
 	run := s.ChatRuns.GetByID(token.UserID, runID)
 	if run == nil || run.ChatID != chatID {
-		writeJSON(w, http.StatusNotFound, apierror.Response("portal.chat_run_not_found", "run not found", ""))
+		writeJSON(w, http.StatusNotFound, apierror.Response(codeChatRunNotFound, msgChatRunNotFound, ""))
 		return
 	}
 	run.cancelContext()

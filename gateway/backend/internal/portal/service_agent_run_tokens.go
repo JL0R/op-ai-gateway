@@ -131,60 +131,55 @@ func wellFormedRunToken(raw string) bool {
 // the run token adds no limiter of its own. The returned token carries the
 // session id (auth.Token.AgentSessionID) for usage attribution.
 func (s *Service) ResolveRunToken(ctx context.Context, raw string) (auth.Token, RunContext, error) {
-	refused := func() (auth.Token, RunContext, error) {
-		return auth.Token{}, RunContext{}, auth.ErrBearerRefused
+	fail := func(err error) (auth.Token, RunContext, error) {
+		return auth.Token{}, RunContext{}, runTokenRefusal(err)
 	}
+	refused := func() (auth.Token, RunContext, error) { return fail(auth.ErrBearerRefused) }
 	if !wellFormedRunToken(raw) {
 		return refused()
 	}
 	now := s.clock()
 	rt, err := s.routes.AgentRunTokenByHash(ctx, auth.HashSecret(raw))
-	if errors.Is(err, storeerr.ErrNotFound) {
-		return refused()
-	}
 	if err != nil {
-		return auth.Token{}, RunContext{}, err
+		return fail(err)
 	}
 	if rt.Revoked || !rt.ExpiresAt.After(now) {
 		return refused()
 	}
 	sess, err := s.routes.AgentSessionByID(ctx, rt.SessionID)
-	if errors.Is(err, storeerr.ErrNotFound) {
-		return refused()
-	}
 	if err != nil {
-		return auth.Token{}, RunContext{}, err
+		return fail(err)
 	}
 	if sess.State == routing.AgentStateEnded || sess.State == routing.AgentStateFailed || sess.ParentTokenID != rt.ParentTokenID {
 		return refused()
 	}
 	record, err := s.tokens.TokenByID(ctx, sess.ParentTokenID)
-	if errors.Is(err, storeerr.ErrNotFound) {
-		return refused()
-	}
 	if err != nil {
-		return auth.Token{}, RunContext{}, err
+		return fail(err)
 	}
 	parent, ok := s.liveParentToken(ctx, record, sess.UserID)
 	if !ok || !s.AgentsEnabled(ctx) || !s.TokenCoversTemplate(ctx, parent, sess.TemplateID) {
 		return refused()
 	}
 	tpl, err := s.routes.AgentTemplateByID(ctx, sess.TemplateID)
-	if errors.Is(err, storeerr.ErrNotFound) {
-		return refused()
-	}
 	if err != nil {
-		return auth.Token{}, RunContext{}, err
+		return fail(err)
 	}
 	container, err := s.routes.WorkloadContainer(ctx, tpl.ContainerID)
-	if errors.Is(err, storeerr.ErrNotFound) {
-		return refused()
-	}
 	if err != nil {
-		return auth.Token{}, RunContext{}, err
+		return fail(err)
 	}
 	parent.AgentSessionID = sess.ID
 	return parent, RunContext{
 		SessionID: sess.ID, TemplateID: tpl.ID, ServerID: container.ServerID, BindAddress: tpl.BindRunTokenAddress,
 	}, nil
+}
+
+// runTokenRefusal is the error ResolveRunToken returns for a failed read: one that found
+// nothing is a definite refusal (auth.ErrBearerRefused), any other stays the read's error.
+func runTokenRefusal(err error) error {
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return auth.ErrBearerRefused
+	}
+	return err
 }

@@ -90,16 +90,9 @@ func (s *Service) PrepareAgentStart(ctx context.Context, principal auth.Token, i
 	if principal.IsService() || principal.UserID == "" {
 		return AgentStartPlan{}, ErrAgentServiceNotSupported
 	}
-	parentID := strings.TrimSpace(in.ParentTokenID)
-	if principal.ID != "" {
-		// A bearer starts sessions as itself.
-		if parentID != "" && parentID != principal.ID {
-			return AgentStartPlan{}, ErrAgentAccessNone
-		}
-		parentID = principal.ID
-	}
-	if parentID == "" {
-		return AgentStartPlan{}, ErrAgentParentRequired
+	parentID, err := agentStartParentID(principal, in.ParentTokenID)
+	if err != nil {
+		return AgentStartPlan{}, err
 	}
 	// The template must be usable by the caller's user; the parent's
 	// narrowing is checked separately so its refusal is a 403.
@@ -112,43 +105,95 @@ func (s *Service) PrepareAgentStart(ctx context.Context, principal auth.Token, i
 	if !ok {
 		return AgentStartPlan{}, ErrAgentNotFound
 	}
-	record, err := s.tokens.TokenByID(ctx, parentID)
-	if errors.Is(err, storeerr.ErrNotFound) {
-		return AgentStartPlan{}, ErrAgentAccessNone
-	}
-	if err != nil {
+	if err := s.requireParentCoversTemplate(ctx, parentID, principal.UserID, tpl.ID); err != nil {
 		return AgentStartPlan{}, err
-	}
-	parent, ok := s.liveParentToken(ctx, record, principal.UserID)
-	if !ok {
-		return AgentStartPlan{}, ErrAgentAccessNone
-	}
-	if _, covers, err := s.usableTemplate(ctx, parent, tpl.ID); err != nil {
-		return AgentStartPlan{}, err
-	} else if !covers {
-		return AgentStartPlan{}, ErrAgentAccessNone
 	}
 	plan := AgentStartPlan{Template: tpl, UserID: principal.UserID, ParentTokenID: parentID, RepoURL: tpl.RepoURL, RepoRef: tpl.RepoRef}
 	if err := agentStartRepo(&plan, tpl, in.Repo); err != nil {
 		return AgentStartPlan{}, err
 	}
-	if in.VaultEntryIDs != nil {
-		plan.VaultEntryIDs = slices.Clone(*in.VaultEntryIDs)
-	} else if plan.VaultEntryIDs, err = s.routes.TokenVaultEntries(ctx, parentID); err != nil {
+	if plan.VaultEntryIDs, err = s.agentStartVaultEntries(ctx, principal.UserID, parentID, in.VaultEntryIDs); err != nil {
 		return AgentStartPlan{}, err
 	}
-	if err := s.requireUsableVaultEntries(ctx, principal.UserID, plan.VaultEntryIDs); err != nil {
-		return AgentStartPlan{}, err
-	}
-	if err := s.requireUnambiguousVaultNames(ctx, plan.VaultEntryIDs); err != nil {
-		return AgentStartPlan{}, err
-	}
-	if _, err := capture.SealSecret(s.cipher, s.settingsVolatile, "probe"); errors.Is(err, capture.ErrKeyRequired) {
-		return AgentStartPlan{}, ErrAgentKeyRequired
-	} else if err != nil {
+	if err := s.requireAgentSealing(); err != nil {
 		return AgentStartPlan{}, err
 	}
 	return plan, nil
+}
+
+// agentStartParentID is the parent token a start runs under: a bearer is its
+// own parent (naming another is ErrAgentAccessNone), a portal session must
+// name one (ErrAgentParentRequired when it names none).
+func agentStartParentID(principal auth.Token, named string) (string, error) {
+	parentID := strings.TrimSpace(named)
+	if principal.ID != "" {
+		// A bearer starts sessions as itself.
+		if parentID != "" && parentID != principal.ID {
+			return "", ErrAgentAccessNone
+		}
+		parentID = principal.ID
+	}
+	if parentID == "" {
+		return "", ErrAgentParentRequired
+	}
+	return parentID, nil
+}
+
+// requireParentCoversTemplate checks that the parent token exists, is live and
+// owned by userID, and may start the template; any refusal is
+// ErrAgentAccessNone.
+func (s *Service) requireParentCoversTemplate(ctx context.Context, parentID, userID, templateID string) error {
+	record, err := s.tokens.TokenByID(ctx, parentID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return ErrAgentAccessNone
+	}
+	if err != nil {
+		return err
+	}
+	parent, ok := s.liveParentToken(ctx, record, userID)
+	if !ok {
+		return ErrAgentAccessNone
+	}
+	_, covers, err := s.usableTemplate(ctx, parent, templateID)
+	if err != nil {
+		return err
+	}
+	if !covers {
+		return ErrAgentAccessNone
+	}
+	return nil
+}
+
+// agentStartVaultEntries is the start's vault selection: the one named at
+// start, else the parent token's. Every entry must be usable by userID and
+// their names unambiguous.
+func (s *Service) agentStartVaultEntries(ctx context.Context, userID, parentID string, named *[]string) ([]string, error) {
+	var ids []string
+	if named != nil {
+		ids = slices.Clone(*named)
+	} else {
+		var err error
+		if ids, err = s.routes.TokenVaultEntries(ctx, parentID); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.requireUsableVaultEntries(ctx, userID, ids); err != nil {
+		return nil, err
+	}
+	if err := s.requireUnambiguousVaultNames(ctx, ids); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// requireAgentSealing checks that agent session secrets can be sealed at all:
+// without a key it is ErrAgentKeyRequired.
+func (s *Service) requireAgentSealing() error {
+	_, err := capture.SealSecret(s.cipher, s.settingsVolatile, "probe")
+	if errors.Is(err, capture.ErrKeyRequired) {
+		return ErrAgentKeyRequired
+	}
+	return err
 }
 
 // usableTemplate looks templateID up among the templates principal may start.
@@ -540,38 +585,59 @@ func (s *Service) managedAgentTemplateIDs(ctx context.Context, principal auth.To
 	if err != nil {
 		return nil, err
 	}
-	servers := map[string]bool{}
-	if !isSystem(principal) {
-		managed, err := s.workloadManagedServers(ctx, principal)
-		if err != nil {
-			return nil, err
-		}
-		for _, srv := range managed {
-			servers[srv.ID] = srv.HasRole(routing.ServerRoleWorkload)
-		}
+	servers, err := s.managedWorkloadServerSet(ctx, principal)
+	if err != nil {
+		return nil, err
 	}
 	out := map[string]bool{}
 	for _, t := range templates {
-		if t.OwnerUserID != nil {
-			if principal.UserID != "" && *t.OwnerUserID == principal.UserID {
-				out[t.ID] = true
-			}
-			continue
-		}
-		if isSystem(principal) {
-			out[t.ID] = true
-			continue
-		}
-		c, err := s.routes.WorkloadContainer(ctx, t.ContainerID)
-		if errors.Is(err, storeerr.ErrNotFound) {
-			continue
-		}
+		manages, err := s.managesAgentTemplate(ctx, principal, t, servers)
 		if err != nil {
 			return nil, err
 		}
-		if servers[c.ServerID] {
+		if manages {
 			out[t.ID] = true
 		}
 	}
 	return out, nil
+}
+
+// managedWorkloadServerSet maps each server principal manages to whether it
+// has the workload role. A system principal needs none (it manages every
+// shared template), so its set is empty.
+func (s *Service) managedWorkloadServerSet(ctx context.Context, principal auth.Token) (map[string]bool, error) {
+	servers := map[string]bool{}
+	if isSystem(principal) {
+		return servers, nil
+	}
+	managed, err := s.workloadManagedServers(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	for _, srv := range managed {
+		servers[srv.ID] = srv.HasRole(routing.ServerRoleWorkload)
+	}
+	return servers, nil
+}
+
+// managesAgentTemplate reports whether principal manages t: a personal
+// template only its owner, a shared one a system principal or a manager of
+// the workload server its container runs on (servers, from
+// managedWorkloadServerSet). A template whose container is gone is managed by
+// no one but the system.
+func (s *Service) managesAgentTemplate(ctx context.Context, principal auth.Token, t routing.AgentTemplate, servers map[string]bool) (bool, error) {
+	if t.OwnerUserID != nil {
+		return principal.UserID != "" && *t.OwnerUserID == principal.UserID, nil
+	}
+	if isSystem(principal) {
+		return true, nil
+	}
+	c, err := s.routes.WorkloadContainer(ctx, t.ContainerID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return servers[c.ServerID], nil
 }

@@ -176,52 +176,78 @@ func scanAgentTemplate(row rowScanner) (routing.AgentTemplate, error) {
 	return t, nil
 }
 
-// replaceLinkSet makes members the whole set of one link table for one key, in
-// a transaction. lockTable/lockID name the row the set hangs off: the no-op
-// write of that row serializes concurrent replaces (see ReplaceTokenMcpServers)
-// and an absent row is ErrNotFound. insertSQL takes (key, member[, now]).
-func (s *SQLStore) replaceLinkSet(ctx context.Context, what, lockTable, lockID, deleteSQL, insertSQL string, withTime bool, members []string) error {
-	return s.replaceLinkSetOpt(ctx, what, lockTable, lockID, deleteSQL, insertSQL, withTime, false, members)
+// linkSet names one link table set for replaceLinkSet. lockTable/lockID name
+// the row the set hangs off: the no-op write of that row serializes concurrent
+// replaces (see ReplaceTokenMcpServers). deleteSQL takes (key); insertSQL takes
+// (key, member), plus now when withTime is set. An absent lock row is
+// ErrNotFound, or with missingLockIsNoop a silent no-op that writes nothing.
+type linkSet struct {
+	what                 string // the operation, for error messages
+	lockTable, lockID    string
+	deleteSQL, insertSQL string
+	withTime             bool
+	missingLockIsNoop    bool
 }
 
-// replaceLinkSetOpt is replaceLinkSet with a choice for a missing lock row:
-// ErrNotFound, or (missingLockIsNoop) a silent no-op that writes nothing.
-func (s *SQLStore) replaceLinkSetOpt(ctx context.Context, what, lockTable, lockID, deleteSQL, insertSQL string, withTime, missingLockIsNoop bool, members []string) error {
+// replaceLinkSet makes members the whole set of one link table for one key,
+// in a transaction.
+func (s *SQLStore) replaceLinkSet(ctx context.Context, set linkSet, members []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("%s tx: %w", what, err)
+		return fmt.Errorf("%s tx: %w", set.what, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, s.dl.rebind(`update `+lockTable+` set id = id where id = ?`), lockID)
+	found, err := s.lockLinkSetRow(ctx, tx, set)
 	if err != nil {
-		return fmt.Errorf("%s lock: %w", what, err)
+		return err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return fmt.Errorf("%s lock: %w", what, err)
-	} else if n == 0 {
-		if missingLockIsNoop {
+	if !found {
+		if set.missingLockIsNoop {
 			return nil
 		}
 		return ErrNotFound
 	}
-	if _, err := tx.ExecContext(ctx, s.dl.rebind(deleteSQL), lockID); err != nil {
-		return fmt.Errorf("%s clear: %w", what, err)
+	if _, err := tx.ExecContext(ctx, s.dl.rebind(set.deleteSQL), set.lockID); err != nil {
+		return fmt.Errorf("%s clear: %w", set.what, err)
 	}
+	if err := s.insertLinkMembers(ctx, tx, set, members); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%s commit: %w", set.what, err)
+	}
+	return nil
+}
+
+// lockLinkSetRow writes the set's lock row (a no-op update) and reports
+// whether it exists.
+func (s *SQLStore) lockLinkSetRow(ctx context.Context, tx *sql.Tx, set linkSet) (bool, error) {
+	res, err := tx.ExecContext(ctx, s.dl.rebind(`update `+set.lockTable+` set id = id where id = ?`), set.lockID)
+	if err != nil {
+		return false, fmt.Errorf("%s lock: %w", set.what, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("%s lock: %w", set.what, err)
+	}
+	return n > 0, nil
+}
+
+// insertLinkMembers inserts one link row per member; a member that names no
+// row (a foreign key violation) is ErrNotFound.
+func (s *SQLStore) insertLinkMembers(ctx context.Context, tx *sql.Tx, set linkSet, members []string) error {
 	now := time.Now().UTC()
 	for _, m := range members {
-		args := []any{lockID, m}
-		if withTime {
+		args := []any{set.lockID, m}
+		if set.withTime {
 			args = append(args, now)
 		}
-		if _, err := tx.ExecContext(ctx, s.dl.rebind(insertSQL), sanitizeArgs(args)...); err != nil {
+		if _, err := tx.ExecContext(ctx, s.dl.rebind(set.insertSQL), sanitizeArgs(args)...); err != nil {
 			if s.dl.isForeignKeyViolation(err) {
 				return ErrNotFound
 			}
-			return fmt.Errorf("%s insert: %w", what, err)
+			return fmt.Errorf("%s insert: %w", set.what, err)
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("%s commit: %w", what, err)
 	}
 	return nil
 }
@@ -237,10 +263,13 @@ func inList(ids []string) (string, []any) {
 
 // SetAgentTemplateResourceGroups makes rgIDs the template's whole group set.
 func (s *SQLStore) SetAgentTemplateResourceGroups(ctx context.Context, id string, rgIDs []string) error {
-	return s.replaceLinkSet(ctx, "set agent template resource groups", "agent_templates", id,
-		`delete from resource_group_agents where template_id = ?`,
-		`insert into resource_group_agents (template_id, resource_group_id, created_at) values (?, ?, ?)
-			on conflict (resource_group_id, template_id) do nothing`, true, rgIDs)
+	return s.replaceLinkSet(ctx, linkSet{
+		what: "set agent template resource groups", lockTable: "agent_templates", lockID: id,
+		deleteSQL: `delete from resource_group_agents where template_id = ?`,
+		insertSQL: `insert into resource_group_agents (template_id, resource_group_id, created_at) values (?, ?, ?)
+			on conflict (resource_group_id, template_id) do nothing`,
+		withTime: true,
+	}, rgIDs)
 }
 
 // AgentTemplateIDsInResourceGroups returns the distinct template ids linked
@@ -450,9 +479,12 @@ func scanAgentRunToken(row rowScanner) (routing.AgentRunToken, error) {
 // unknown token is a no-op (nil, nothing written), as in the memory store,
 // which cannot see tokens; the portal checks the token before it calls.
 func (s *SQLStore) SetTokenAgents(ctx context.Context, tokenID string, templateIDs []string) error {
-	return s.replaceLinkSetOpt(ctx, "set token agents", "api_tokens", tokenID,
-		`delete from token_agents where token_id = ?`,
-		`insert into token_agents (token_id, template_id) values (?, ?) on conflict (token_id, template_id) do nothing`, false, true, templateIDs)
+	return s.replaceLinkSet(ctx, linkSet{
+		what: "set token agents", lockTable: "api_tokens", lockID: tokenID,
+		deleteSQL:         `delete from token_agents where token_id = ?`,
+		insertSQL:         `insert into token_agents (token_id, template_id) values (?, ?) on conflict (token_id, template_id) do nothing`,
+		missingLockIsNoop: true,
+	}, templateIDs)
 }
 
 // TokenAgents lists the token's selected template ids, sorted. Always non-nil.
@@ -463,9 +495,12 @@ func (s *SQLStore) TokenAgents(ctx context.Context, tokenID string) ([]string, e
 // SetTokenVaultEntries makes entryIDs the token's whole vault selection. An
 // unknown token is a no-op, as for SetTokenAgents.
 func (s *SQLStore) SetTokenVaultEntries(ctx context.Context, tokenID string, entryIDs []string) error {
-	return s.replaceLinkSetOpt(ctx, "set token vault entries", "api_tokens", tokenID,
-		`delete from token_vault_entries where token_id = ?`,
-		`insert into token_vault_entries (token_id, entry_id) values (?, ?) on conflict (token_id, entry_id) do nothing`, false, true, entryIDs)
+	return s.replaceLinkSet(ctx, linkSet{
+		what: "set token vault entries", lockTable: "api_tokens", lockID: tokenID,
+		deleteSQL:         `delete from token_vault_entries where token_id = ?`,
+		insertSQL:         `insert into token_vault_entries (token_id, entry_id) values (?, ?) on conflict (token_id, entry_id) do nothing`,
+		missingLockIsNoop: true,
+	}, entryIDs)
 }
 
 // TokenVaultEntries lists the token's selected entry ids, sorted. Always

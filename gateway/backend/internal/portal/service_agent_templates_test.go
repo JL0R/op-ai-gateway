@@ -9,6 +9,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
+	"op-ai-gateway/internal/storeerr"
 	"strings"
 	"testing"
 )
@@ -507,4 +508,32 @@ func TestPersonalTemplateUsableOnlyWhileRightAndOptInHold(t *testing.T) {
 		}
 		refused(t, x, dto.ID)
 	})
+}
+
+// TestAgentTemplateWriteErrorMapping pins how a failed template or container
+// write is answered: the store's conflict and not-found become the portal's
+// own errors, anything else passes through unchanged.
+func TestAgentTemplateWriteErrorMapping(t *testing.T) {
+	other := errors.New("disk full")
+	tests := []struct {
+		name     string
+		mapErr   func(error) error
+		in, want error
+	}{
+		{"container slug conflict", agentContainerCreateErr, storeerr.ErrConflict, ErrContainerSlugTaken},
+		{"container server gone", agentContainerCreateErr, storeerr.ErrNotFound, ErrServerNotFound},
+		{"container other", agentContainerCreateErr, other, other},
+		{"template slug taken", agentTemplateCreateErr, routing.ErrSlugTaken, ErrAgentSlugTaken},
+		{"template server gone", agentTemplateCreateErr, storeerr.ErrNotFound, ErrServerNotFound},
+		{"template other", agentTemplateCreateErr, other, other},
+		{"update row gone", agentNotFoundErr, storeerr.ErrNotFound, ErrAgentNotFound},
+		{"update other", agentNotFoundErr, other, other},
+		{"update ok", agentNotFoundErr, nil, nil},
+	}
+	for _, tt := range tests {
+		got := tt.mapErr(tt.in)
+		if !errors.Is(got, tt.want) {
+			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+		}
+	}
 }

@@ -104,47 +104,52 @@ func MapUpdate(doc *AgentTurn, raw json.RawMessage) (changed bool) {
 	}
 	switch u.SessionUpdate {
 	case "agent_message_chunk":
-		text, ok := blockText(u.Content)
-		if !ok {
-			return false
-		}
-		m := doc.current("assistant")
-		m.Content += text
-		return true
+		return doc.appendChunk(u.Content, "assistant", false)
 	case "agent_thought_chunk":
-		text, ok := blockText(u.Content)
-		if !ok {
-			return false
-		}
-		m := doc.current("assistant")
-		m.Reasoning += text
-		return true
+		return doc.appendChunk(u.Content, "assistant", true)
 	case "user_message_chunk":
-		text, ok := blockText(u.Content)
-		if !ok {
-			return false
-		}
-		m := doc.current("user")
-		m.Content += text
-		return true
+		return doc.appendChunk(u.Content, "user", false)
 	case "tool_call", "tool_call_update":
 		return doc.toolCall(u)
 	case "plan":
-		if len(u.Entries) == 0 || string(u.Entries) == "null" {
-			return false
-		}
-		for i := range doc.Messages {
-			if doc.Messages[i].Role == "assistant" {
-				doc.Messages[i].Plan = append(json.RawMessage(nil), u.Entries...)
-				return true
-			}
-		}
-		m := doc.current("assistant")
-		m.Plan = append(json.RawMessage(nil), u.Entries...)
-		return true
+		return doc.setPlan(u.Entries)
 	default:
 		return false
 	}
+}
+
+// appendChunk appends a text chunk to the current message of role: to its reasoning when
+// thought is set, to its content otherwise. A chunk without text changes nothing (and opens
+// no message).
+func (doc *AgentTurn) appendChunk(content json.RawMessage, role string, thought bool) bool {
+	text, ok := blockText(content)
+	if !ok {
+		return false
+	}
+	m := doc.current(role)
+	if thought {
+		m.Reasoning += text
+	} else {
+		m.Content += text
+	}
+	return true
+}
+
+// setPlan stores the plan entries on the turn's first assistant message, or on a new one.
+// An empty or null plan changes nothing.
+func (doc *AgentTurn) setPlan(entries json.RawMessage) bool {
+	if len(entries) == 0 || string(entries) == "null" {
+		return false
+	}
+	for i := range doc.Messages {
+		if doc.Messages[i].Role == "assistant" {
+			doc.Messages[i].Plan = append(json.RawMessage(nil), entries...)
+			return true
+		}
+	}
+	m := doc.current("assistant")
+	m.Plan = append(json.RawMessage(nil), entries...)
+	return true
 }
 
 // current is the turn's last message when it has role (a user message: one from another
@@ -402,35 +407,45 @@ func Compact(doc *ChatDoc, keep, maxBytes int) (fits bool) {
 	marker := mustMarshal(CompactedMarker)
 	seen := 0
 	for i := len(doc.Messages) - 1; i >= 0; i-- {
-		raw := doc.Messages[i]
-		if !strings.Contains(string(raw), `"agent_tool_calls"`) {
-			continue
-		}
-		var m map[string]json.RawMessage
-		if json.Unmarshal(raw, &m) != nil {
-			continue
-		}
-		var calls []map[string]json.RawMessage
-		if json.Unmarshal(m["agent_tool_calls"], &calls) != nil {
-			continue
-		}
-		changed := false
-		for j := len(calls) - 1; j >= 0; j-- {
-			seen++
-			if seen <= keep {
-				continue
-			}
-			if c, ok := calls[j]["content"]; ok && string(c) != string(marker) {
-				calls[j]["content"] = marker
-				changed = true
-			}
-		}
-		if changed {
-			m["agent_tool_calls"] = mustMarshal(calls)
-			doc.Messages[i] = mustMarshal(m)
+		if out, changed := compactMessageCalls(doc.Messages[i], marker, keep, &seen); changed {
+			doc.Messages[i] = out
 		}
 	}
 	return docSize(doc) <= maxBytes
+}
+
+// compactMessageCalls cuts the content of the message's agent tool calls to marker once more
+// than keep calls have been seen (seen counts them newest first across the document). It
+// returns the rewritten message and whether anything changed; a message without readable
+// tool calls leaves seen as it is.
+func compactMessageCalls(raw, marker json.RawMessage, keep int, seen *int) (json.RawMessage, bool) {
+	if !strings.Contains(string(raw), `"agent_tool_calls"`) {
+		return raw, false
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return raw, false
+	}
+	var calls []map[string]json.RawMessage
+	if json.Unmarshal(m["agent_tool_calls"], &calls) != nil {
+		return raw, false
+	}
+	changed := false
+	for j := len(calls) - 1; j >= 0; j-- {
+		*seen++
+		if *seen <= keep {
+			continue
+		}
+		if c, ok := calls[j]["content"]; ok && string(c) != string(marker) {
+			calls[j]["content"] = marker
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	m["agent_tool_calls"] = mustMarshal(calls)
+	return mustMarshal(m), true
 }
 
 func docSize(doc *ChatDoc) int {

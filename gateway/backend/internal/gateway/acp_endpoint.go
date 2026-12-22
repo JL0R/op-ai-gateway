@@ -1070,55 +1070,75 @@ func withSessionID(raw json.RawMessage, sessionID string) json.RawMessage {
 // its thoughts, plan, tool calls and text. A message still pending is the live turn, which
 // the snapshot supplies.
 func chatReplayUpdates(messages []json.RawMessage) []json.RawMessage {
-	var out []json.RawMessage
-	add := func(v map[string]any) {
-		if raw, err := json.Marshal(v); err == nil {
-			out = append(out, raw)
-		}
-	}
-	text := func(kind, s string) {
-		if s != "" {
-			add(map[string]any{"sessionUpdate": kind, "content": map[string]string{"type": "text", "text": s}})
-		}
-	}
+	var out replayUpdates
 	for _, raw := range messages {
-		var m struct {
-			Role      string                 `json:"role"`
-			Content   string                 `json:"content"`
-			Reasoning string                 `json:"reasoning"`
-			Status    string                 `json:"status"`
-			Plan      json.RawMessage        `json:"plan"`
-			Calls     []acphub.AgentToolCall `json:"agent_tool_calls"`
-		}
+		var m replayMessage
 		if json.Unmarshal(raw, &m) != nil || m.Status == acphub.StatusPending {
 			continue
 		}
 		switch m.Role {
 		case acphub.RoleUser:
-			text("user_message_chunk", m.Content)
+			out.text("user_message_chunk", m.Content)
 		case acphub.RoleAssistant:
-			text("agent_thought_chunk", m.Reasoning)
-			if len(m.Plan) > 0 && string(m.Plan) != "null" {
-				add(map[string]any{"sessionUpdate": "plan", "entries": m.Plan})
-			}
-			for _, call := range m.Calls {
-				u := map[string]any{"sessionUpdate": "tool_call", "toolCallId": call.ID, "title": call.Title}
-				if call.Kind != "" {
-					u["kind"] = call.Kind
-				}
-				if call.Status != "" {
-					u["status"] = call.Status
-				}
-				if len(call.Content) > 0 {
-					u["content"] = call.Content
-				}
-				if len(call.Locations) > 0 {
-					u["locations"] = call.Locations
-				}
-				add(u)
-			}
-			text("agent_message_chunk", m.Content)
+			out.assistant(m)
 		}
 	}
 	return out
+}
+
+// replayMessage is the part of a stored chat message chatReplayUpdates reads.
+type replayMessage struct {
+	Role      string                 `json:"role"`
+	Content   string                 `json:"content"`
+	Reasoning string                 `json:"reasoning"`
+	Status    string                 `json:"status"`
+	Plan      json.RawMessage        `json:"plan"`
+	Calls     []acphub.AgentToolCall `json:"agent_tool_calls"`
+}
+
+// replayUpdates collects the session updates chatReplayUpdates builds.
+type replayUpdates []json.RawMessage
+
+func (r *replayUpdates) add(v map[string]any) {
+	if raw, err := json.Marshal(v); err == nil {
+		*r = append(*r, raw)
+	}
+}
+
+// text adds a text chunk update of kind, unless s is empty.
+func (r *replayUpdates) text(kind, s string) {
+	if s != "" {
+		r.add(map[string]any{"sessionUpdate": kind, "content": map[string]string{"type": "text", "text": s}})
+	}
+}
+
+// assistant adds an assistant message's thoughts, plan, tool calls and text, in that order.
+func (r *replayUpdates) assistant(m replayMessage) {
+	r.text("agent_thought_chunk", m.Reasoning)
+	if len(m.Plan) > 0 && string(m.Plan) != "null" {
+		r.add(map[string]any{"sessionUpdate": "plan", "entries": m.Plan})
+	}
+	for _, call := range m.Calls {
+		r.add(toolCallReplayUpdate(call))
+	}
+	r.text("agent_message_chunk", m.Content)
+}
+
+// toolCallReplayUpdate is the tool_call update for a stored call: id and title always, the
+// other fields when set.
+func toolCallReplayUpdate(call acphub.AgentToolCall) map[string]any {
+	u := map[string]any{"sessionUpdate": "tool_call", "toolCallId": call.ID, "title": call.Title}
+	if call.Kind != "" {
+		u["kind"] = call.Kind
+	}
+	if call.Status != "" {
+		u["status"] = call.Status
+	}
+	if len(call.Content) > 0 {
+		u["content"] = call.Content
+	}
+	if len(call.Locations) > 0 {
+		u["locations"] = call.Locations
+	}
+	return u
 }
