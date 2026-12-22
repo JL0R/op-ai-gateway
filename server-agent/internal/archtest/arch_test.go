@@ -95,6 +95,7 @@ var allowedDeps = map[string][]string{
 		"internal/wslentry",
 	},
 	"internal/agentkey":  {},
+	"internal/areastore": {"internal/diskspace"},
 	"internal/cacheseal": {},
 	"internal/certfiles": {},
 	"internal/certinstall": {
