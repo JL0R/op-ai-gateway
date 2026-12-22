@@ -445,6 +445,7 @@ func TestRouterStripsContainerOPHeaders(t *testing.T) {
 		w.Header().Set("X-OP-Router-Error", "1")
 		w.Header()["x-op-lower"] = []string{"y"}
 		w.Header().Set("X-Op-Served-Instance", "forged")
+		w.Header().Set(HeaderBootID, "forged")
 		w.Header().Set("X-App", "kept")
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -454,8 +455,13 @@ func TestRouterStripsContainerOPHeaders(t *testing.T) {
 	if resp.StatusCode != 404 || resp.Header.Get("X-App") != "kept" {
 		t.Fatalf("status %d headers %v", resp.StatusCode, resp.Header)
 	}
+	// The router's own boot id is the only X-OP-* header, and a container's
+	// forged value never joins it.
+	if got := resp.Header.Values(HeaderBootID); len(got) != 1 || got[0] != BootID() {
+		t.Fatalf("%s = %v, want exactly the router's %q", HeaderBootID, got, BootID())
+	}
 	for name := range resp.Header {
-		if strings.HasPrefix(strings.ToLower(name), "x-op-") {
+		if strings.HasPrefix(strings.ToLower(name), "x-op-") && !strings.EqualFold(name, HeaderBootID) {
 			t.Fatalf("%s reached the gateway", name)
 		}
 	}

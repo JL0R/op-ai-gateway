@@ -155,6 +155,8 @@ func (h *hijackTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	// First, before auth: every answer names the process that gave it.
+	w.Header().Set(HeaderBootID, bootID)
 	if !rt.authorized(req) {
 		writeCode(w, http.StatusUnauthorized, "router.unauthorized", "")
 		return

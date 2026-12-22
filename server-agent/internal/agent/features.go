@@ -83,6 +83,11 @@ const sinceWorkloadMCP = "0.37.0"
 // router's instance stop and the per-instance CPU and memory readings.
 const sinceWorkloadAgent = "0.38.0"
 
+// sinceAgentFollowups is the release that shipped the agent workloads
+// follow-ups (router_boot_id, instance_last_stderr, instance_mask): the
+// branch's single MINOR bump.
+const sinceAgentFollowups = "0.39.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -708,6 +713,12 @@ var Features = []Feature{
 	//
 	// Since is 0.38.0 (the agent workloads bump).
 	{Name: FeatureWorkloadAgent, Since: sinceWorkloadAgent},
+	// router_boot_id: every workload router response, errors and the stdio
+	// 101 included, carries X-OP-Agent-Boot-Id, 32 lowercase hex characters
+	// drawn once per process. Declared unconditionally.
+	//
+	// Since is 0.39.0 (the agent workloads follow-ups bump).
+	{Name: FeatureRouterBootID, Since: sinceAgentFollowups},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -831,6 +842,10 @@ const FeatureWorkloadMCP = "workload_mcp"
 // FeatureWorkloadAgent names the workload_agent feature (see its registry
 // entry).
 const FeatureWorkloadAgent = "workload_agent"
+
+// FeatureRouterBootID names the router_boot_id feature (see its registry
+// entry): the per-process boot id on every workload router response.
+const FeatureRouterBootID = "router_boot_id"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {
