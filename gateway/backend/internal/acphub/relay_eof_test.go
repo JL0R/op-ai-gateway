@@ -209,6 +209,8 @@ func TestEOFSameBootIDStillLiveRecovers(t *testing.T) {
 // relay is dialed again and session/load reattaches the agent session: ready.
 func TestEOFSameBootIDStillLiveRedialsAndReloads(t *testing.T) {
 	f := eofFixture(t, nil)
+	exited := make(chan string, 1)
+	f.hub.recoverExitHook = func(id string) { exited <- id }
 	live := tailAnswer{tail: Tail{Text: "still here\n", BootID: bootA, Live: true}}
 	s, fe := liveAtEOF(t, f, live, live)
 	f.waitState(s.ID, routing.AgentStateStarting)
@@ -223,6 +225,7 @@ func TestEOFSameBootIDStillLiveRedialsAndReloads(t *testing.T) {
 	if f.recovering(s.ID) || f.tokens.isRevoked(s.ID) {
 		t.Fatal("still recovering, or the token was revoked")
 	}
+	recv(t, exited, "recovery loop exit after the reattach")
 	if err := f.hub.Prompt(f.ctx, s.ID, fe.ID(), nil); err != nil {
 		t.Fatal(err)
 	}

@@ -198,8 +198,8 @@ const (
 )
 
 // recoverLive recovers a live session whose relay to the agent process boot ended while
-// the router was unreachable or the instance kept running (ADR-179). Until the window ends (until) it waits with the
-// recovery backoff, then probes the router:
+// the router was unreachable or the instance kept running (ADR-179). Until the window ends
+// (until) it waits with the recovery backoff, then probes the router:
 //   - another process answered: the ServerAgent restarted and its adoption removed the
 //     instance, instance_lost;
 //   - the same process, the instance removed (its retained tail or a 404):
@@ -213,7 +213,8 @@ const (
 // reattach included, ends with the session (a stop) and with the hub's Run (shutdown: the
 // session is neither made ready nor ended, and the next process recovers it). Results for
 // a relay that moved on (gen) are dropped. Off the session goroutine; every state change
-// is posted.
+// is posted. One probe and its answer are liveRecoverer.probe, the redial and reattach
+// liveRecoverer.redialReattach.
 func (s *session) recoverLive(gen int, boot string, row routing.AgentSession, until time.Time) {
 	h, d := s.h, s.h.d
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -225,8 +226,7 @@ func (s *session) recoverLive(gen int, boot string, row routing.AgentSession, un
 			h.recoverExitHook(s.id)
 		}
 	}()
-	var tok string
-	var env map[string]string
+	r := &liveRecoverer{s: s, gen: gen, boot: boot, row: row}
 	backoff := recoverBackoffFirst
 	for {
 		left := until.Sub(d.Now())
@@ -238,45 +238,75 @@ func (s *session) recoverLive(gen int, boot string, row routing.AgentSession, un
 			return
 		}
 		backoff = min(backoff*2, recoverBackoffCap)
-		t, err := s.probeTail(ctx, row.InstanceKey)
-		if ctx.Err() != nil {
+		if !r.probe(ctx) {
 			return
-		}
-		switch classifyProbe(boot, t, err) {
-		case probeRestarted:
-			s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
-			return
-		case probeCrashed:
-			s.postRelayEnd(gen, routing.AgentEndInstanceCrashed, crashDetail(t, err))
-			return
-		case probeLive:
-			if env == nil {
-				var detail string
-				if tok, env, detail = s.liveRecoverEnv(ctx, row); detail != "" {
-					s.postRelayEnd(gen, routing.AgentEndAgentError, detail)
-					return
-				}
-			}
-			rwc, retry := s.redialLive(ctx, gen, boot, row.InstanceKey, env)
-			if rwc != nil {
-				s.reattach(ctx, rwc, boot, row, tok,
-					func(detail string) { s.postRelayEnd(gen, routing.AgentEndAgentError, detail) },
-					func(acpID string, cfg json.RawMessage) {
-						s.post(func() {
-							if !s.ending && gen == s.relayGen {
-								s.becomeReady(acpID, cfg)
-							}
-						})
-					})
-				return
-			}
-			if !retry {
-				return
-			}
-		case probeNone:
-			s.h.log.Info("acphub: agent router not reachable yet", "session", s.id, "err", err)
 		}
 	}
+}
+
+// liveRecoverer is the state of one recoverLive loop: the relay generation and agent
+// process boot it recovers, the session's row, and the run token and instance environment
+// read at the first probe that finds the instance running. It runs off the session
+// goroutine, on recoverLive's.
+type liveRecoverer struct {
+	s    *session
+	gen  int
+	boot string
+	row  routing.AgentSession
+	tok  string
+	env  map[string]string
+}
+
+// probe asks the router once and acts on its answer; false when the loop ends (the session
+// ended or was made ready, or ctx ended), true for another try.
+func (r *liveRecoverer) probe(ctx context.Context) bool {
+	s := r.s
+	t, err := s.probeTail(ctx, r.row.InstanceKey)
+	if ctx.Err() != nil {
+		return false
+	}
+	switch classifyProbe(r.boot, t, err) {
+	case probeRestarted:
+		s.postRelayEnd(r.gen, routing.AgentEndInstanceLost, "")
+		return false
+	case probeCrashed:
+		s.postRelayEnd(r.gen, routing.AgentEndInstanceCrashed, crashDetail(t, err))
+		return false
+	case probeLive:
+		return r.redialReattach(ctx)
+	case probeNone:
+		s.h.log.Info("acphub: agent router not reachable yet", "session", s.id, "err", err)
+	}
+	return true
+}
+
+// redialReattach dials the relay of a running instance again and runs reattach over it, reading
+// the run token and instance environment first if no earlier probe did. It returns whether
+// the loop should try again: only a dial that reached no agent process is another try.
+// Ready is posted only while the session is not ending and its relay is still gen.
+func (r *liveRecoverer) redialReattach(ctx context.Context) bool {
+	s, gen := r.s, r.gen
+	if r.env == nil {
+		var detail string
+		if r.tok, r.env, detail = s.liveRecoverEnv(ctx, r.row); detail != "" {
+			s.postRelayEnd(gen, routing.AgentEndAgentError, detail)
+			return false
+		}
+	}
+	rwc, retry := s.redialLive(ctx, gen, r.boot, r.row.InstanceKey, r.env)
+	if rwc == nil {
+		return retry
+	}
+	s.reattach(ctx, rwc, r.boot, r.row, r.tok,
+		func(detail string) { s.postRelayEnd(gen, routing.AgentEndAgentError, detail) },
+		func(acpID string, cfg json.RawMessage) {
+			s.post(func() {
+				if !s.ending && gen == s.relayGen {
+					s.becomeReady(acpID, cfg)
+				}
+			})
+		})
+	return false
 }
 
 // liveRecoverEnv reads the session's run token and builds its instance environment for the

@@ -467,12 +467,11 @@ func (s *session) postRelayEnd(gen int, reason, detail string) {
 
 // enterLiveRecovery starts the recovery of a live session whose relay ended while its
 // ServerAgent was unreachable or its instance kept running (a session whose start never
-// finished ends instead): the
-// session is recovering (not ready; reported as starting, as after a gateway restart),
-// the running turn is lost with the relay and ends interrupted, and recoverLive probes
-// and redials within the recovery window. The window runs from the first EOF of a
-// recovery: a relay that ends again during the reattach does not extend it. The frontends
-// stay attached and the run token stays. Session goroutine only.
+// finished ends instead): the session is recovering (not ready; reported as starting, as
+// after a gateway restart), the running turn is lost with the relay and ends interrupted,
+// and recoverLive probes and redials within the recovery window. The window runs from the
+// first EOF of a recovery: a relay that ends again during the reattach does not extend it.
+// The frontends stay attached and the run token stays. Session goroutine only.
 func (s *session) enterLiveRecovery(gen int, boot string) {
 	if s.ending || gen != s.relayGen {
 		return

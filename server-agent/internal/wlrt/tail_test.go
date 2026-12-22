@@ -213,6 +213,9 @@ func TestRouterLastStderr(t *testing.T) {
 		if resp.Header.Get(HeaderBootID) == "" {
 			t.Fatalf("%s: no boot id header", when)
 		}
+		if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("%s: Content-Type %q", when, ct)
+		}
 	}
 	check("live", true)
 	resp, _ := get(http.MethodDelete, "/c/ag/u/"+key)

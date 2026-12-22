@@ -264,6 +264,9 @@ func TestRouterMask(t *testing.T) {
 	if resp.StatusCode != 200 || strings.TrimSpace(body) != `{"masked":1}` || resp.Header.Get(HeaderBootID) != BootID() {
 		t.Fatalf("push: %d %s", resp.StatusCode, body)
 	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("push: Content-Type %q", ct)
+	}
 	st.write(t, muxFrame(2, "leak "+pushedSecret+"\n"))
 	id := InstanceID("ag", key)
 	h.waitFor("masked", func() bool { return h.retained(id, "${secret:vault:api}") })

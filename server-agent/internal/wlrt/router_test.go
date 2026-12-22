@@ -435,7 +435,8 @@ func TestRouterMarksItsOwnAnswers(t *testing.T) {
 		t.Fatalf("container 503: %d %v", r.StatusCode, r.Header)
 	}
 	fe.err = ErrNotFound
-	if r := authedGet(t, srv.URL+"/c/abc/x", nil); r.StatusCode != 404 || r.Header.Get(RouterErrorHeader) != "1" {
+	if r := authedGet(t, srv.URL+"/c/abc/x", nil); r.StatusCode != 404 || r.Header.Get(RouterErrorHeader) != "1" ||
+		r.Header.Get("Content-Type") != "application/json" {
 		t.Fatalf("not found: %d %v", r.StatusCode, r.Header)
 	}
 	fe.err = ErrStartTimeout

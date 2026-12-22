@@ -254,8 +254,7 @@ func (rt *router) serveLastStderr(w http.ResponseWriter, req *http.Request, rq r
 	tail, err := rt.rt.InstanceLastStderr(req.Context(), rq.id, rq.key)
 	switch {
 	case err == nil:
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(struct {
+		writeJSON(w, http.StatusOK, struct {
 			Text      string `json:"text"`
 			Truncated bool   `json:"truncated"`
 			Live      bool   `json:"live"`
@@ -486,9 +485,14 @@ func writeCode(w http.ResponseWriter, status int, code, reason string) {
 		body["reason"] = reason
 	}
 	w.Header().Set(RouterErrorHeader, "1")
+	writeJSON(w, status, body)
+}
+
+// writeJSON writes v as a JSON answer with the given status.
+func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 // pathMask is the router's own write route below an agent instance: vault
@@ -539,8 +543,7 @@ func (rt *router) serveMask(w http.ResponseWriter, req *http.Request, rq routed)
 	masked, err := rt.rt.AddInstanceMask(req.Context(), rq.id, rq.key, body.Values)
 	switch {
 	case err == nil:
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(struct {
+		writeJSON(w, http.StatusOK, struct {
 			Masked int `json:"masked"`
 		}{masked})
 	case errors.Is(err, ErrMaskLimit):
