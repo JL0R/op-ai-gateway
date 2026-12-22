@@ -82,11 +82,16 @@ jobs:
         # covers the untagged files), and TestAgentEndToEnd runs on its own. It builds
         # the stub agent and op-acp, and needs git with git-http-backend (the runner has it).
         run: |
+          set -o pipefail
           golangci-lint fmt --diff
           go vet -tags e2e_agent ./...
           golangci-lint run --build-tags e2e_agent
           go test -timeout=25m ./...
-          go test ./internal/gateway/ -run TestAgentEndToEnd -tags e2e_agent -count=1
+          # A skip (no git-http-backend, no go tool) exits 0, so the verbose output is
+          # checked: the test must have passed and not been skipped.
+          go test -v ./internal/gateway/ -run TestAgentEndToEnd -tags e2e_agent -count=1 | tee e2e-agent.out
+          grep -q -- '^--- PASS: TestAgentEndToEnd' e2e-agent.out
+          ! grep -q -- '^--- SKIP: TestAgentEndToEnd' e2e-agent.out
       # The server-agent module is left on the default: its slowest package is
       # ~47s, so even a 4x-degraded runner stays an order of magnitude clear.
       - name: Format check + lint + test (server-agent)
@@ -140,10 +145,11 @@ jobs:
               ""|0000000000000000000000000000000000000000) ;;
               *)
                 if git cat-file -e "$base^{commit}" 2>/dev/null; then
-                  if git diff --name-only "$base" HEAD | grep -E '^(images/agent-codex/|\.github/workflows/ci\.yml$)' >/dev/null; then
-                    :
-                  else
-                    run=false
+                  # A failing diff must not read as "nothing changed": capture it first.
+                  if files=$(git diff --name-only "$base" HEAD); then
+                    if ! printf '%s\n' "$files" | grep -E '^(images/agent-codex/|\.github/workflows/ci\.yml$)' >/dev/null; then
+                      run=false
+                    fi
                   fi
                 fi
                 ;;
@@ -161,22 +167,29 @@ jobs:
         run: >-
           docker run --rm --entrypoint sh -v "$PWD/images/agent-codex:/t:ro" op-agent-codex:ci
           -c 'cp /t/*.sh /tmp && cd /tmp && sh ./entrypoint_test.sh'
-      # On the runner (python3 and git are there), so the real-git case runs once.
+      # On the runner (python3 and git are there), so the real-git case runs once;
+      # REQUIRE_REAL_GIT makes its skip a failure.
       - name: Entrypoint test on the host
         if: steps.changed.outputs.run == 'true'
+        env:
+          REQUIRE_REAL_GIT: "1"
         run: sh images/agent-codex/entrypoint_test.sh
       - name: ACP initialize smoke check
         if: steps.changed.outputs.run == 'true'
         run: |
           set -o pipefail
+          name="op-agent-smoke-$GITHUB_RUN_ID-$$"
+          # timeout kills only the docker client: the container is removed on every exit.
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
           init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}'
           # codex-acp answers on stdout and exits when its stdin ends: the request is
           # followed by 10 s of open stdin, then EOF. timeout 60 expiring (exit 124) or
-          # any other failure of the container fails the job (pipefail), and so does an
-          # answer without the pinned version.
-          (printf '%s\n' "$init"; sleep 10) | timeout 60 docker run -i --rm op-agent-codex:ci > acp-initialize.out
+          # any other failure of the container fails the job (pipefail).
+          (printf '%s\n' "$init"; sleep 10) | timeout 60 docker run -i --rm --name "$name" op-agent-codex:ci > acp-initialize.out
           cat acp-initialize.out
-          grep -F '"version":"2.16.1"' acp-initialize.out > /dev/null || { echo "initialize answer lacks agentInfo.version 2.16.1" >&2; exit 1; }
+          # The pinned version must be in the result line of the initialize request (id 1).
+          grep -E '^\{"jsonrpc":"2\.0","id":1,"result":.*"agentInfo":\{[^}]*"version":"2\.16\.1"' acp-initialize.out > /dev/null ||
+            { echo "no initialize result with agentInfo.version 2.16.1" >&2; exit 1; }
 
   docs:
     name: Docs (links, index, openapi)

@@ -177,6 +177,9 @@ pass "the scoped header is persisted in the repo config"
 # 12. with real git: a fetch the agent runs after the start sends the header to the broker.
 realgit=$(command -v git 2>/dev/null)
 if [ -z "$realgit" ] || ! command -v python3 >/dev/null 2>&1; then
+	# REQUIRE_REAL_GIT=1 (CI's host step) turns the skip into a failure, so a runner
+	# without git or python3 cannot leave the case unrun.
+	[ "${REQUIRE_REAL_GIT:-}" = 1 ] && fail "real-git fetch check needs git and python3 (REQUIRE_REAL_GIT=1)"
 	echo "skip: real-git fetch check needs git and python3 on the host"
 else
 	new_case realfetch
