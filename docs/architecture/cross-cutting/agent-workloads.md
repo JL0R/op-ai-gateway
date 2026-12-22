@@ -313,8 +313,11 @@ The same boot id with the instance still live after the re-probe is not a crash.
 every relay while the instances keep running when an admin rotates the router token or the router listener is
 rebound or stopped, and a short network drop that is over by the probe looks the same. Agent containers keep
 their stdin open (`StdinOnce` false) and the router keeps an instance whose relay ended, so the process survives.
-The cost of recovering instead: a real crash whose removal is slower than 250 ms ends about 2 s later, at the
-recovery's first probe, with its turn marked `interrupted`.
+The cost of recovering instead: a real crash whose removal is slower than 250 ms ends only at the recovery's
+first probe, about 2 s later, with its turn marked `interrupted`, and only if the removal has finished by then.
+If the instance still reads as live at that probe, the recovery redials it: the redial either reaches the dying
+process, whose relay then ends again and is classified anew, or, once the removal is done, starts a fresh process
+that `session/load` resumes. In that case the crash line is lost and the session carries on.
 
 **Recovery of a live session.** The session is reported and stored as `starting` (there is no separate wire
 state: it is what a session shows after a gateway restart), the run token and the session slot are kept, and the

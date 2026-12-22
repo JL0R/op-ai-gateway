@@ -18425,9 +18425,10 @@ its last stderr line in the chat. On-demand released values stay out of the cont
 the release. Edges that remain: a ServerAgent before 0.39.0 keeps the old rule and the old gaps; a value
 shorter than 8 bytes cannot be masked; a value split across the moment of the mask swap, or written to the log
 before the release, can appear unmasked; an outage longer than the window ends `instance_lost`; a real crash
-whose removal takes longer than the 250 ms re-probe ends about 2 s later, through the recovery, with its turn
-marked `interrupted`; an instance that the ServerAgent idle-stops or evicts while its relay is gone reads as
-`instance_crashed`.
+whose removal takes longer than the 250 ms re-probe ends through the recovery, with its turn marked `interrupted`,
+about 2 s later if the removal has finished by the recovery's first probe, and otherwise may be redialed into a
+fresh process that resumes the session, losing the crash line; an instance that the ServerAgent idle-stops or
+evicts while its relay is gone reads as `instance_crashed`.
 
 **Rejected:** a gateway-side log watch for every session (it would stream all agent stderr permanently), a
 restart marker in the stream protocol (the boot id works on the router's own connection, without the stream),
