@@ -40,8 +40,13 @@ These points came from the user and are fixed:
   - A project chat is either **private** to its creator or **shared** with the project.
   - "Shared" means **read along and continue in turn**: one writer at a time, with a history that belongs
     to all members. A live group conversation, where several people write at once, is later work.
+  - **Each turn runs as the member who writes it**: their model access, budget and MCP approvals, and
+    their own `/me` areas, visible in their turns only. A shared **agent** chat is prompted only by its
+    creator; the agent runs on that person's identity and secrets, and the other members read along.
 - **Chats are not shared** outside projects.
 - **Admins see no content.** They see neither chats nor files that were not explicitly shared with them.
+  This includes payload captures: portal chats and file tools are never captured; admins see only
+  metadata (time, model, tokens, errors). Captures of API-key traffic stay as today.
 - **Approach A** (below). It is delivered in five phases, in the order given in §9.
 - **Later work, not in this design:**
   - group conversations;
@@ -78,7 +83,7 @@ These points came from the user and are fixed:
 - a storage server can read file content or file names (the anti-goal on the gateway covers the file
   store: what a chat turn showed the model, such as a tool result or an attached file, stays in the sealed
   chat transcript as today);
-- an admin reads a chat or a file that was not shared with them;
+- an admin reads a chat or a file that was not shared with them, including through a payload capture;
 - agents run builds over a network file system;
 - a writer's change is silently lost.
 
@@ -132,6 +137,12 @@ call: the new concept gets its own tables, and both are left alone.
   - Writers may continue it.
   - Readers may only read it.
   - One turn runs at a time, through a per-chat turn lock in the gateway.
+  - A turn runs as the member who writes it: vendor access, budget, usage attribution and MCP approvals
+    are theirs, and of the user areas only that member's `/me` areas are mounted for the turn. Other
+    members' `/me` areas are never visible in a shared chat.
+  - A shared agent chat (one backed by a workload agent session) accepts prompts only from its creator.
+    The agent session, its run token and its broker secrets belong to the creator; other members read
+    along. Writers can fork it into an agent chat of their own (later work, not phase 3).
   - The transcript stays sealed with the capture key, as today.
   - Membership decides access. An admin has none unless they are a member.
 - **Groups:** `chat_groups` (id, owner user or project, name) and `chat_group_members` (group, chat). A chat
@@ -401,6 +412,13 @@ earlier version of a file or folder.
 **What admins see.** Admins see areas only as metadata: owner, size, server and quota. They never see
 content or names (§3).
 
+**Payload captures.** Payload captures (the capture switch and the capture override) never record portal
+chat traffic or file tool calls: the capture decision in `internal/gateway/capture.go` returns "no
+capture" for every request that the portal chat makes on a user's behalf, including the built-in tools'
+rounds, whatever the switch says. The usage event (time, model, tokens, status, error) is still written.
+Captures of API-key traffic are unchanged. This lands in phase 1, before any file content can reach a
+model; the admin capture page says that portal chats are never captured.
+
 **Deleting.**
 
 - Deleting a project, chat or user deletes its areas: first a soft-delete window (default 7 days), then
@@ -454,6 +472,7 @@ content or names (§3).
    - the key scheme;
    - the gateway area client, compaction and GC;
    - user areas (`all`, group, chat) and chat groups;
+   - portal chats and file tools exempt from payload captures (§6.7);
    - admin placement and quotas;
    - the module switch.
 2. **Chat file tools and file view.** `builtin_files`, the file panel, upload and download, conflict
