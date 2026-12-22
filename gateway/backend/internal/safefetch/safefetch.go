@@ -55,6 +55,11 @@ type Options struct {
 	UserAgent string
 	// CheckURL runs on every request including the first hop; its error is wrapped.
 	CheckURL func(*url.URL) error
+	// AllowPrivate also permits the private ranges an operator's own services live
+	// in (loopback, RFC 1918, CGNAT 100.64/10, unique-local IPv6). Link-local
+	// (cloud metadata), multicast, reserved and unspecified addresses, and
+	// DenyAddrs, stay refused. Set only for a target an administrator vouched for.
+	AllowPrivate bool
 	// RootCAs replaces the system roots for the TLS handshake (nil in production).
 	RootCAs *x509.CertPool
 
@@ -74,7 +79,11 @@ func (o Options) checkAddr(a netip.Addr) error {
 	if o.allowLoopback && a.Unmap().IsLoopback() {
 		return nil
 	}
-	return CheckAddr(a, o.DenyAddrs)
+	err := CheckAddr(a, o.DenyAddrs)
+	if err != nil && o.AllowPrivate && allowedPrivate(a, o.DenyAddrs) {
+		return nil
+	}
+	return err
 }
 
 // NewClient returns a client without cookie jar or proxy whose dialer connects only to

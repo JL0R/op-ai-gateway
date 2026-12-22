@@ -32,8 +32,8 @@ func (s *SQLiteStore) CreateAIServer(ctx context.Context, host routing.AIServer)
 			certificate_override, https_switch_override, runtime_max_processes, managed_runtime_only,
 			netbird_ip, lan_address, lan_bind_only, rpc_member_enabled, rpc_allowed_head_groups,
 			lan_source, lan_interface_id, lan_interfaces, gpu_legacy_vendor, gpu_vendor_note, roles,
-			workload_router_port, workload_router_token
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			workload_router_port, workload_router_token, user_agents_allowed
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		host.ID,
 		host.Name,
 		host.Domain,
@@ -79,6 +79,7 @@ func (s *SQLiteStore) CreateAIServer(ctx context.Context, host routing.AIServer)
 		roles,
 		host.WorkloadRouterPort,
 		host.WorkloadRouterToken,
+		host.UserAgentsAllowed,
 	)
 	if err != nil {
 		if s.dl.isUniqueViolation(err) {
@@ -94,7 +95,8 @@ func (s *SQLiteStore) CreateAIServer(ctx context.Context, host routing.AIServer)
 // UpdateServerLANInterfaces sets it) and gpu_legacy_vendor / gpu_vendor_note
 // (only the GPU-vendor backfill writers set them), roles (only
 // UpdateServerRoles sets it) and workload_router_port / workload_router_token
-// (only SetServerWorkloadRouter sets them); see routing.ServerStore.
+// (only SetServerWorkloadRouter sets them) and user_agents_allowed (only
+// SetServerUserAgentsAllowed sets it); see routing.ServerStore.
 func (s *SQLiteStore) UpdateAIServer(ctx context.Context, host routing.AIServer) error {
 	result, err := s.exec(ctx, `
 		update ai_servers
@@ -163,7 +165,7 @@ func (s *SQLiteStore) AIServerByID(ctx context.Context, id string) (routing.AISe
 			certificate_override, https_switch_override, runtime_max_processes, managed_runtime_only,
 			netbird_ip, lan_address, lan_bind_only, rpc_member_enabled, rpc_allowed_head_groups,
 			lan_source, lan_interface_id, lan_interfaces, gpu_legacy_vendor, gpu_vendor_note, roles,
-			workload_router_port, workload_router_token
+			workload_router_port, workload_router_token, user_agents_allowed
 		from ai_servers
 		where id = ?`, id)
 	return scanAIServer(row)
@@ -180,7 +182,7 @@ func (s *SQLiteStore) AIServers(ctx context.Context) ([]routing.AIServer, error)
 			certificate_override, https_switch_override, runtime_max_processes, managed_runtime_only,
 			netbird_ip, lan_address, lan_bind_only, rpc_member_enabled, rpc_allowed_head_groups,
 			lan_source, lan_interface_id, lan_interfaces, gpu_legacy_vendor, gpu_vendor_note, roles,
-			workload_router_port, workload_router_token
+			workload_router_port, workload_router_token, user_agents_allowed
 		from ai_servers
 		order by id`)
 	if err != nil {
@@ -464,7 +466,7 @@ func (s *SQLiteStore) ServersByOwner(ctx context.Context, userID string) ([]rout
 			s.certificate_override, s.https_switch_override, s.runtime_max_processes, s.managed_runtime_only,
 			s.netbird_ip, s.lan_address, s.lan_bind_only, s.rpc_member_enabled, s.rpc_allowed_head_groups,
 			s.lan_source, s.lan_interface_id, s.lan_interfaces, s.gpu_legacy_vendor, s.gpu_vendor_note, s.roles,
-			s.workload_router_port, s.workload_router_token
+			s.workload_router_port, s.workload_router_token, s.user_agents_allowed
 		from ai_servers s
 		join server_owners o on o.server_id = s.id
 		where o.user_id = ?
@@ -590,7 +592,7 @@ func (s *SQLiteStore) ServersByAdminGroups(ctx context.Context, groupIDs []strin
 			s.certificate_override, s.https_switch_override, s.runtime_max_processes, s.managed_runtime_only,
 			s.netbird_ip, s.lan_address, s.lan_bind_only, s.rpc_member_enabled, s.rpc_allowed_head_groups,
 			s.lan_source, s.lan_interface_id, s.lan_interfaces, s.gpu_legacy_vendor, s.gpu_vendor_note, s.roles,
-			s.workload_router_port, s.workload_router_token
+			s.workload_router_port, s.workload_router_token, s.user_agents_allowed
 		from ai_servers s
 		join server_admin_groups g on g.server_id = s.id
 		where g.group_id in (`+strings.Join(placeholders, ",")+`)
@@ -849,7 +851,7 @@ func scanAIServer(row rowScanner) (routing.AIServer, error) {
 	var host routing.AIServer
 	var lastSeenAt sql.NullTime
 	var netbirdEnabled, netbirdConnected, netbirdPeerManaged, netbirdAllowPing, netbirdPingExclude, managedRuntimeOnly int64
-	var lanBindOnly, rpcMemberEnabled, gpuVendorNote int64
+	var lanBindOnly, rpcMemberEnabled, gpuVendorNote, userAgentsAllowed int64
 	var roles string
 	err := row.Scan(
 		&host.ID,
@@ -897,6 +899,7 @@ func scanAIServer(row rowScanner) (routing.AIServer, error) {
 		&roles,
 		&host.WorkloadRouterPort,
 		&host.WorkloadRouterToken,
+		&userAgentsAllowed,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.AIServer{}, ErrNotFound
@@ -916,6 +919,7 @@ func scanAIServer(row rowScanner) (routing.AIServer, error) {
 	host.LANBindOnly = lanBindOnly != 0
 	host.RPCMemberEnabled = rpcMemberEnabled != 0
 	host.GPUVendorNote = gpuVendorNote != 0
+	host.UserAgentsAllowed = userAgentsAllowed != 0
 	host.Roles = decodeServerRoles(roles)
 	return host, nil
 }

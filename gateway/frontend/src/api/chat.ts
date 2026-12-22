@@ -311,6 +311,26 @@ export type StartChatRunBody = {
 // The user's answer to the tool calls a chat waits for (POST /chats/{id}/approvals). A waiting
 // call left out of `decisions` counts as denied. always_allow_chat turns the chat's "always
 // allow" on; it is omitted otherwise.
+// The body of an agent chat run (spec §4): the first call starts the session (template, repo,
+// parent token, vault entries), later calls prompt it. new_session starts a fresh session in an
+// ended chat. agent_session_id and a bound template are server-owned and never sent.
+export type AgentRunBody = {
+  user_message: string;
+  new_session?: boolean;
+  settings: {
+    agent_template_id: string;
+    run_as_token_id: string;
+    repo?: { url: string; ref: string };
+    vault_entry_ids?: string[];
+  };
+};
+
+// The answers to an agent chat's pending requests: an option of a permission request, or the
+// response object ({action, content}) of a form elicitation.
+export type AgentDecisionsBody = {
+  decisions: { call_id: string; option_id?: string; response?: unknown }[];
+};
+
 export type ChatApprovalBody = {
   decisions: { call_id: string; allow: boolean }[];
   always_allow_chat?: boolean;
@@ -405,6 +425,18 @@ export function chatApi(fetcher: Fetcher) {
           method: 'POST',
           body,
         },
+      ),
+    startAgentChatRun: (chatId: string, body: AgentRunBody) =>
+      request<StartChatRunResponse>(
+        fetcher,
+        `/api/portal/chats/${encodeURIComponent(chatId)}/runs`,
+        { method: 'POST', body },
+      ),
+    postAgentDecisions: (chatId: string, body: AgentDecisionsBody) =>
+      request<{ ok: boolean }>(
+        fetcher,
+        `/api/portal/chats/${encodeURIComponent(chatId)}/approvals`,
+        { method: 'POST', body },
       ),
     cancelChatRun: (chatId: string, runId: string) =>
       request<{ ok: boolean }>(

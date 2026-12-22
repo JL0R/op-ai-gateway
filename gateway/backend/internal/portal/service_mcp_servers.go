@@ -94,6 +94,8 @@ type McpToolCallDTO struct {
 	ClientName    string    `json:"client_name"`
 	ClientVersion string    `json:"client_version"`
 	OAuthClientID string    `json:"oauth_client_id"`
+	// AgentSessionID is the agent session a run-token call belongs to.
+	AgentSessionID string `json:"agent_session_id,omitempty"`
 }
 
 // McpChange says which sessions' tool sets may have changed: the sessions using

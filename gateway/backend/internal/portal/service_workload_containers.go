@@ -141,7 +141,7 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	switch req.WorkloadType {
 	case "":
 		req.WorkloadType = routing.WorkloadTypeGeneric
-	case routing.WorkloadTypeGeneric, routing.WorkloadTypeMcp:
+	case routing.WorkloadTypeGeneric, routing.WorkloadTypeMcp, routing.WorkloadTypeAgent:
 	default:
 		return ErrContainerWorkloadTypeInvalid
 	}
@@ -172,6 +172,16 @@ func validateContainerRun(req *WorkloadContainerRequest, checkSlug bool) error {
 	if checkSlug && !containerSlugPattern.MatchString(req.Slug) {
 		return ErrContainerSlugInvalid
 	}
+	if req.WorkloadType == routing.WorkloadTypeAgent {
+		// An agent runs on demand, one instance per session, and publishes no
+		// port; an unset mode is on_demand, any other is refused.
+		if req.Mode == "" {
+			req.Mode = routing.WorkloadModeOnDemand
+		}
+		if req.Mode != routing.WorkloadModeOnDemand || req.Port != nil {
+			return ErrContainerAgentModeInvalid
+		}
+	}
 	if !containerImagePattern.MatchString(req.Image) || strings.ContainsAny(req.Image, " \t\r\n") {
 		return ErrContainerImageDigestRequired
 	}
@@ -184,7 +194,7 @@ func validateContainerRun(req *WorkloadContainerRequest, checkSlug bool) error {
 		return ErrContainerPortInvalid
 	}
 	// An MCP container over stdio has no port, so on_demand needs none for it.
-	if req.Mode == routing.WorkloadModeOnDemand && req.Port == nil && req.WorkloadType != routing.WorkloadTypeMcp {
+	if req.Mode == routing.WorkloadModeOnDemand && req.Port == nil && req.WorkloadType != routing.WorkloadTypeMcp && req.WorkloadType != routing.WorkloadTypeAgent {
 		return ErrContainerPortRequiredForOnDemand
 	}
 	return nil
@@ -539,7 +549,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if err := checkMcpReservedEnv(req.WorkloadType, req.Env); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	if req.WorkloadType == routing.WorkloadTypeMcp {
+	if req.WorkloadType == routing.WorkloadTypeMcp || req.WorkloadType == routing.WorkloadTypeAgent {
 		names, err := s.containerSecretNames(ctx, id)
 		if err != nil {
 			return WorkloadContainerDTO{}, err
@@ -552,6 +562,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	drop := s.agentDropCheckOf(ctx, cur)
 	previousServer := cur.ServerID
 	cur.Name, cur.ServerID, cur.Image, cur.Port, cur.HealthPath = req.Name, server.ID, req.Image, req.Port, req.HealthPath
 	cur.Args, cur.Env, cur.MemoryMB, cur.CPUMillis, cur.Mode = req.Args, req.Env, req.MemoryMB, req.CPUMillis, req.Mode
@@ -571,6 +582,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 		}
 		return WorkloadContainerDTO{}, err
 	}
+	s.dropIfChanged(ctx, drop, cur)
 	s.workloadDocumentChanged(server.ID)
 	if previousServer != server.ID {
 		s.workloadDocumentChanged(previousServer)
@@ -587,7 +599,7 @@ func (s *Service) sealRegistryAuth(cur string, req *string) (string, error) {
 	return capture.SealSecret(s.cipher, s.settingsVolatile, *req)
 }
 
-// mcpReservedEnvPrefix is the env namespace of an mcp container that the gateway
+// mcpReservedEnvPrefix is the env namespace of an mcp or agent container that the gateway
 // owns: OP_GATEWAY_* for a jwt server and OP_USER_* for a per_user one are
 // injected, and the agent lets a secret win over env, so a definition may not
 // declare any OP_ name (ErrContainerEnvInvalid) in either place.
@@ -596,9 +608,10 @@ const mcpReservedEnvPrefix = "OP_"
 // reservedMcpEnvName reports a name of the gateway's injected namespace.
 func reservedMcpEnvName(name string) bool { return strings.HasPrefix(name, mcpReservedEnvPrefix) }
 
-// checkMcpReservedEnv refuses OP_ env names on an mcp definition.
+// checkMcpReservedEnv refuses OP_ env names on an mcp or agent definition (the
+// gateway injects the OP_ namespace into both).
 func checkMcpReservedEnv(workloadType string, env map[string]string) error {
-	if workloadType != routing.WorkloadTypeMcp {
+	if workloadType != routing.WorkloadTypeMcp && workloadType != routing.WorkloadTypeAgent {
 		return nil
 	}
 	for name := range env {
@@ -648,6 +661,7 @@ func (s *Service) DeleteWorkloadContainer(ctx context.Context, principal auth.To
 	if mcpServerID != "" {
 		s.mcpChange(McpChange{ServerIDs: []string{mcpServerID}})
 	}
+	s.dropAgentInstances(c)
 	s.workloadDocumentChanged(c.ServerID)
 	return nil
 }
@@ -684,12 +698,14 @@ func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal aut
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	drop := s.agentDropCheckOf(ctx, c)
 	if err := s.routes.ReplaceWorkloadContainerSecrets(ctx, id, sealed, clearNames); err != nil {
 		if errors.Is(err, storeerr.ErrNotFound) {
 			return WorkloadContainerDTO{}, ErrContainerNotFound
 		}
 		return WorkloadContainerDTO{}, err
 	}
+	s.dropIfChanged(ctx, drop, c)
 	s.workloadDocumentChanged(c.ServerID)
 	return s.reloadContainerDTO(ctx, id)
 }

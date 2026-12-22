@@ -401,6 +401,7 @@ export function ServerList({
   section = 'ai',
   storageEnabled,
   workloadEnabled,
+  agentsEnabled = false,
   mirrorEnabled,
 }: Readonly<{
   t: Translation;
@@ -515,6 +516,7 @@ export function ServerList({
     | 'listWorkloadServers'
     | 'setWorkloadKinds'
     | 'setServerWorkloadRouterPort'
+    | 'setServerUserAgentsAllowed'
     | 'rotateServerWorkloadRouterToken'
     | 'servers'
     | 'setServerAdminGroups'
@@ -554,6 +556,8 @@ export function ServerList({
   // The workload module switch: while it is off the workload role is not offered
   // (unless the server already holds it).
   workloadEnabled: boolean;
+  /** The effective agents switch: the workload editor offers the user-agents opt-in only while it is on. */
+  agentsEnabled?: boolean;
   mirrorEnabled: boolean;
 }>) {
   const isAdmin = role === 'admin' || role === 'system_admin';
@@ -2013,6 +2017,7 @@ export function ServerList({
             t={t}
             api={api}
             server={editServer}
+            agentsEnabled={agentsEnabled}
             onSaved={applyServerUpdate}
           />
         )}

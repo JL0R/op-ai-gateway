@@ -2,7 +2,7 @@
 # Copyright (C) 2026 OnPrem AI Gateway contributors
 
 .PHONY: test test-go test-ui test-e2e dev run-gateway fmt lint lint-go lint-docs lint-fix \
-	lint-install hooks update-model-prices \
+	lint-install hooks update-model-prices op-acp test-agent-image-entrypoint \
 	sonar-up sonar-coverage sonar-scan sonar-gate sonar-findings sonar-branch-findings sonar-down
 
 test: test-go test-ui
@@ -51,10 +51,20 @@ hooks:
 # All Go modules, mirroring CI, which tests them in separate steps. The
 # name says `go`, not `backend`: a target that silently skipped server-agent
 # gave a local run false confidence about the module CI does cover.
+# -timeout matches CI (ci.yml): Go's default is 10 minutes per package, which
+# internal/gateway once exceeded on a local run.
 test-go:
-	cd gateway/backend && go test ./...
+	cd gateway/backend && go test -timeout=25m ./...
 	cd server-agent && go test ./...
 	cd gateway-connect && go test ./...
+
+# The editor bridge for agent workloads (gateway/backend/cmd/op-acp) -> bin/op-acp.
+op-acp:
+	cd gateway/backend && go build -o ../../bin/op-acp ./cmd/op-acp
+
+# Entrypoint test of the Codex reference agent image (stub git/codex-acp; no Docker).
+test-agent-image-entrypoint:
+	sh images/agent-codex/entrypoint_test.sh
 
 test-ui:
 	cd gateway/frontend && npm test

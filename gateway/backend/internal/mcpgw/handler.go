@@ -312,6 +312,10 @@ func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) m
 				c.outcome, c.errorCode = OutcomeRateLimited, codeRateLimited
 				return toSDKResult(limited), nil
 			}
+			if code := g.approve(ctx, scope.ctx, scope.principal, e, callReq.Params.Arguments); code != "" {
+				c.outcome, c.errorCode = OutcomeRefused, code
+				return toSDKResult(ToolError(code, approvalDetail[code])), nil
+			}
 			// At SDK v1.9.1 nothing between this middleware and the tool
 			// handler can fail for a registered tool (raw AddTool tools get no
 			// argument validation, and header mismatches are refused before

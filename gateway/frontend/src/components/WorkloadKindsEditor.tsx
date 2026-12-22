@@ -238,6 +238,59 @@ function WorkloadRouterSettings({
   );
 }
 
+// The opt-in for personal agent templates: users holding the own-agents right
+// may create their own templates on this server only while it is on. Saved at
+// once by its own call (the workload right on the server).
+function UserAgentsSetting({
+  t,
+  api,
+  server,
+  onSaved,
+}: Readonly<{
+  t: Translation;
+  api: Pick<PortalApi, 'setServerUserAgentsAllowed'>;
+  server: PortalServer;
+  onSaved: (updated: PortalServer) => void;
+}>) {
+  const { showSuccess } = useToast();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function toggle(allowed: boolean) {
+    setBusy(true);
+    setError('');
+    try {
+      onSaved(await api.setServerUserAgentsAllowed(server.id, allowed));
+      showSuccess(t.serverUserAgentsSaved);
+    } catch (err) {
+      setError(formatPortalError(err, t));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Box data-testid="workload-user-agents">
+      <FormControlLabel
+        control={
+          <Checkbox
+            checked={server.workload?.user_agents_allowed ?? false}
+            disabled={busy}
+            onChange={(e) => void toggle(e.target.checked)}
+          />
+        }
+        label={t.serverUserAgentsLabel}
+      />
+      <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.serverUserAgentsHelp}</FormHelperText>
+      {error && (
+        <Alert severity="error" sx={{ mt: 1 }}>
+          {error}
+        </Alert>
+      )}
+    </Box>
+  );
+}
+
 // Edit-form panel of a workload-role server: which kinds (native, Docker, virtual
 // machine) the operator wants it to run, each with its effective state badge and,
 // when the agent's probe failed, the reason hint. Saved by its own button. A
@@ -246,14 +299,20 @@ export function WorkloadKindsEditor({
   t,
   api,
   server,
+  agentsEnabled = false,
   onSaved,
 }: Readonly<{
   t: Translation;
   api: Pick<
     PortalApi,
-    'setWorkloadKinds' | 'setServerWorkloadRouterPort' | 'rotateServerWorkloadRouterToken'
+    | 'setWorkloadKinds'
+    | 'setServerWorkloadRouterPort'
+    | 'rotateServerWorkloadRouterToken'
+    | 'setServerUserAgentsAllowed'
   >;
   server: PortalServer;
+  /** The effective agents switch: the user-agents opt-in shows only while it is on. */
+  agentsEnabled?: boolean;
   onSaved: (updated: PortalServer) => void;
 }>) {
   const { showSuccess } = useToast();
@@ -368,6 +427,12 @@ export function WorkloadKindsEditor({
         <>
           <Divider sx={{ my: 2 }} />
           <WorkloadRouterSettings t={t} api={api} server={server} onSaved={onSaved} />
+        </>
+      )}
+      {agentsEnabled && (
+        <>
+          <Divider sx={{ my: 2 }} />
+          <UserAgentsSetting t={t} api={api} server={server} onSaved={onSaved} />
         </>
       )}
     </Panel>

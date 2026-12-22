@@ -22,6 +22,9 @@ export function NavSidebar({
   workloadEnabled = false,
   mcpEnabled = false,
   hasWorkloadRight = false,
+  agentsEnabled = false,
+  canCreateOwnAgents = false,
+  canManageAgentTemplates = false,
   mirrorEnabled = false,
   systemAdminMode = false,
   t,
@@ -51,6 +54,10 @@ export function NavSidebar({
   mcpEnabled?: boolean;
   // Lets a non-admin holder of the workload right see the "mcpServers" item.
   hasWorkloadRight?: boolean;
+  // Gate the agent template and vault items (the effective agents switch; the own-agents right).
+  agentsEnabled?: boolean;
+  canCreateOwnAgents?: boolean;
+  canManageAgentTemplates?: boolean;
   mirrorEnabled?: boolean;
   // System-admin step-up mode: a system_admin session starts as a plain admin
   // (system scope withheld) until it elevates. The system/netbird/certificates/
@@ -76,6 +83,9 @@ export function NavSidebar({
     workloadEnabled,
     mcpEnabled,
     hasWorkloadRight,
+    agentsEnabled,
+    canCreateOwnAgents,
+    canManageAgentTemplates,
     mirrorEnabled,
   };
   const visible = navItems.filter((item) => viewRegistry[item.id].gate(gateCtx));

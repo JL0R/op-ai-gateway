@@ -440,6 +440,11 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetWorkloadDocumentChangedHook != nil {
 		deps.SetWorkloadDocumentChangedHook(srv.PushWorkloadDocument)
 	}
+	// A definition write that drops an agent container's instances ends its
+	// sessions instance_lost through the Server's hub, wired the same way.
+	if deps.SetAgentInstancesDroppedHook != nil {
+		deps.SetAgentInstancesDroppedHook(srv.EndAgentSessionsInstanceLost)
+	}
 	// MCP list changes reach the open listen streams through the Server's
 	// notifier, wired here for the same reason.
 	if deps.SetMcpChangedHook != nil {
@@ -529,6 +534,10 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	// silent and uploads that stopped receiving chunks. Joined at cleanup like
 	// the other loops.
 	cancelStorageSweeper := startCancellable(srv.StartStorageSweeper)
+	// Start the agent session hub: it closes the turns a restart cut off,
+	// recovers or ends the sessions the previous process left, and runs the
+	// session goroutines. Joined at cleanup before the store closes.
+	cancelAgentHub := startCancellable(srv.RunAgentHub)
 	// Start the GitHub source scheduler: every minute it asks the storage
 	// agents for listings of the sources in mode notify or auto whose check
 	// is due; the answers are applied as the agents report them.
@@ -549,6 +558,7 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 		stopScheduler()
 		cancelEnergy()
 		cancelStorageSweeper()
+		cancelAgentHub()
 		cancelGitHubChecks()
 		cancelClusters()
 		// The server's lifetime is cancelled before this cleanup runs (main
@@ -1214,6 +1224,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetRuntimeConfigChangedHook:     portalService.SetRuntimeConfigChangedHook,
 		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
+		SetAgentInstancesDroppedHook:    portalService.SetAgentInstancesDroppedHook,
 		SetMcpChangedHook:               portalService.SetMcpChangedHook,
 		SetMcpProviderBlockedAt:         portalService.SetMcpProviderBlockedAt,
 		SetBenchmarkReservationHook:     portalService.SetBenchmarkReservationHook,
@@ -1255,6 +1266,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		MaxAudioTranscriptionBodyBytes:  cfg.MaxAudioTranscriptionBodyBytes,
 		MaxDecisionsBodyBytes:           cfg.MaxDecisionsBodyBytes,
 		MaxChatAudioBytes:               cfg.MaxChatAudioBytes,
+		BrokerMaxBytes:                  int64(cfg.BrokerMaxBytes),
 		MaxChatBlobBytes:                cfg.MaxChatBlobBytes,
 		CaptureEnabled:                  func() bool { return captureFlagsHook().Enabled },
 		CaptureOverride:                 func() bool { return captureFlagsHook().Override },

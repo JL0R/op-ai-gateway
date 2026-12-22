@@ -51,3 +51,21 @@ func TestOwnAddrs(t *testing.T) {
 		t.Log("no interface addresses on this host")
 	}
 }
+
+func TestAllowPrivateOpensOnlyPrivateRanges(t *testing.T) {
+	deny := []netip.Addr{netip.MustParseAddr("10.9.9.9")}
+	o := Options{AllowPrivate: true, DenyAddrs: deny}
+	for _, ok := range []string{"127.0.0.1", "::1", "10.1.2.3", "172.16.0.5", "192.168.1.1", "100.64.0.1", "fd00::1", "93.184.216.34"} {
+		if err := o.checkAddr(netip.MustParseAddr(ok)); err != nil {
+			t.Errorf("%s refused with AllowPrivate: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"169.254.169.254", "fe80::1", "0.0.0.0", "224.0.0.1", "240.0.0.1", "192.0.2.1", "10.9.9.9", "64:ff9b::a00:1"} {
+		if err := o.checkAddr(netip.MustParseAddr(bad)); err == nil {
+			t.Errorf("%s allowed with AllowPrivate", bad)
+		}
+	}
+	if err := (Options{}).checkAddr(netip.MustParseAddr("127.0.0.1")); err == nil {
+		t.Error("loopback allowed without AllowPrivate")
+	}
+}

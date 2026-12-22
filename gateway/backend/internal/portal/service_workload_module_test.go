@@ -24,6 +24,7 @@ func setWorkloadModule(t *testing.T, svc *Service, on bool) {
 		t.Fatal(err)
 	}
 	svc.invalidateWorkloadModule()
+	svc.invalidateAgentsModule() // a real settings write drops both
 }
 
 func TestWorkloadModuleDefaultsOff(t *testing.T) {

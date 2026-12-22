@@ -113,6 +113,15 @@ describe('workloadContainersApi', () => {
     expect(url2).toBe('/api/portal/servers/srv%2F1/workload-router/rotate');
     expect(init2.method).toBe('POST');
   });
+
+  it('setServerUserAgentsAllowed PUTs the opt-in to /user-agents', async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(jsonResponse({ id: 'srv/1' }));
+    await createPortalApi(fetcher).setServerUserAgentsAllowed('srv/1', true);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe('/api/portal/servers/srv%2F1/user-agents');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body)).toEqual({ allowed: true });
+  });
 });
 
 describe('subscribeWorkloadContainerLogs', () => {

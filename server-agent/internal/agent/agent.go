@@ -691,7 +691,12 @@ import (
 // X-OP-Instance-Env; the document's container entries gain workload_type,
 // transport, per_user and max_instances and the sample's container entries
 // gain instances.
-const Version = "0.37.1"
+//
+// 0.37.1 -> 0.38.0 is the single bump for the agent workloads branch. MINOR:
+// agent.Features gains workload_agent -- the workload router accepts
+// workload_type agent definitions, answers DELETE /c/<id>/u/<key> and the
+// sample's instance entries gain cpu_nanos and memory_bytes.
+const Version = "0.38.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

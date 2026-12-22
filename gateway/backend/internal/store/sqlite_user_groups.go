@@ -244,7 +244,7 @@ func (s *SQLiteStore) UserGroupManagers(ctx context.Context, groupID string) ([]
 // Phase 1 2026-08-11 + shared vendor accounts #183). A group with no
 // co-managers returns an empty (non-nil) slice.
 func (s *SQLiteStore) UserGroupManagerPerms(ctx context.Context, groupID string) ([]UserGroupManagerPerm, error) {
-	rows, err := s.query(ctx, `select user_id, can_manage_users, can_manage_group, can_manage_servers, can_manage_services, can_manage_resources, can_manage_vendor_accounts, can_manage_storage_servers, can_manage_workload_servers
+	rows, err := s.query(ctx, `select user_id, can_manage_users, can_manage_group, can_manage_servers, can_manage_services, can_manage_resources, can_manage_vendor_accounts, can_manage_storage_servers, can_manage_workload_servers, can_create_own_agents
 		from user_group_managers where group_id = ? order by created_at, user_id`, groupID)
 	if err != nil {
 		return nil, fmt.Errorf("list group manager perms: %w", err)
@@ -253,8 +253,8 @@ func (s *SQLiteStore) UserGroupManagerPerms(ctx context.Context, groupID string)
 	out := make([]UserGroupManagerPerm, 0)
 	for rows.Next() {
 		var p UserGroupManagerPerm
-		var canUsers, canGroup, canServers, canServices, canResources, canVendorAccounts, canStorageServers, canWorkloadServers int64
-		if err := rows.Scan(&p.UserID, &canUsers, &canGroup, &canServers, &canServices, &canResources, &canVendorAccounts, &canStorageServers, &canWorkloadServers); err != nil {
+		var canUsers, canGroup, canServers, canServices, canResources, canVendorAccounts, canStorageServers, canWorkloadServers, canOwnAgents int64
+		if err := rows.Scan(&p.UserID, &canUsers, &canGroup, &canServers, &canServices, &canResources, &canVendorAccounts, &canStorageServers, &canWorkloadServers, &canOwnAgents); err != nil {
 			return nil, err
 		}
 		p.CanManageUsers = canUsers != 0
@@ -265,6 +265,7 @@ func (s *SQLiteStore) UserGroupManagerPerms(ctx context.Context, groupID string)
 		p.CanManageVendorAccounts = canVendorAccounts != 0
 		p.CanManageStorageServers = canStorageServers != 0
 		p.CanManageWorkloadServers = canWorkloadServers != 0
+		p.CanCreateOwnAgents = canOwnAgents != 0
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -277,10 +278,10 @@ func (s *SQLiteStore) UserGroupManagerPerms(ctx context.Context, groupID string)
 // group/user pair with no existing manager row returns ErrNotFound (mirrors
 // UpdateUserGroup's zero-rows-affected check). perm.UserID identifies the row
 // (groupID is passed separately since a UserGroupManagerPerm is otherwise
-// group-agnostic); perm's eight Can* flags are the new values.
+// group-agnostic); perm's nine Can* flags are the new values.
 func (s *SQLiteStore) SetUserGroupManagerPermissions(ctx context.Context, groupID string, perm UserGroupManagerPerm) error {
-	res, err := s.exec(ctx, `update user_group_managers set can_manage_users = ?, can_manage_group = ?, can_manage_servers = ?, can_manage_services = ?, can_manage_resources = ?, can_manage_vendor_accounts = ?, can_manage_storage_servers = ?, can_manage_workload_servers = ?
-		where group_id = ? and user_id = ?`, perm.CanManageUsers, perm.CanManageGroup, perm.CanManageServers, perm.CanManageServices, perm.CanManageResources, perm.CanManageVendorAccounts, perm.CanManageStorageServers, perm.CanManageWorkloadServers, groupID, perm.UserID)
+	res, err := s.exec(ctx, `update user_group_managers set can_manage_users = ?, can_manage_group = ?, can_manage_servers = ?, can_manage_services = ?, can_manage_resources = ?, can_manage_vendor_accounts = ?, can_manage_storage_servers = ?, can_manage_workload_servers = ?, can_create_own_agents = ?
+		where group_id = ? and user_id = ?`, perm.CanManageUsers, perm.CanManageGroup, perm.CanManageServers, perm.CanManageServices, perm.CanManageResources, perm.CanManageVendorAccounts, perm.CanManageStorageServers, perm.CanManageWorkloadServers, perm.CanCreateOwnAgents, groupID, perm.UserID)
 	if err != nil {
 		return fmt.Errorf("set group manager permissions: %w", err)
 	}

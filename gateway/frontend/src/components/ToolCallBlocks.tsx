@@ -120,27 +120,42 @@ function ToolResultImages({
   );
 }
 
+// A save button for a text: the one download control of tool results (MCP) and agent tool
+// blocks, so both save the same way.
+export function TextDownloadButton({
+  t,
+  filename,
+  text,
+  mime,
+}: Readonly<{ t: Translation; filename: string; text: string; mime: string }>) {
+  return (
+    <Box sx={{ display: 'flex', justifyContent: 'flex-end', px: '8px' }}>
+      <Tooltip title={t.chatDownloadToolResult}>
+        <IconButton
+          size="small"
+          aria-label={t.chatDownloadToolResult}
+          onClick={() => downloadText(filename, text, mime)}
+        >
+          <DownloadIcon fontSize="small" />
+        </IconButton>
+      </Tooltip>
+    </Box>
+  );
+}
+
 function ToolResultTextDownload({
   t,
   call,
   text,
 }: Readonly<{ t: Translation; call: ChatToolCall; text: string }>) {
-  const save = () => {
-    const { extension, mime } = toolResultFile(text);
-    downloadText(
-      toolDownloadName(call.serverSlug, call.tool, call.id, null, extension),
-      text,
-      mime,
-    );
-  };
+  const { extension, mime } = toolResultFile(text);
   return (
-    <Box sx={{ display: 'flex', justifyContent: 'flex-end', px: '8px' }}>
-      <Tooltip title={t.chatDownloadToolResult}>
-        <IconButton size="small" aria-label={t.chatDownloadToolResult} onClick={save}>
-          <DownloadIcon fontSize="small" />
-        </IconButton>
-      </Tooltip>
-    </Box>
+    <TextDownloadButton
+      t={t}
+      filename={toolDownloadName(call.serverSlug, call.tool, call.id, null, extension)}
+      text={text}
+      mime={mime}
+    />
   );
 }
 

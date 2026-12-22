@@ -91,6 +91,11 @@ func (m *MemoryStore) deleteWorkloadContainerLocked(id string) {
 			m.deleteMcpServerLocked(sid)
 		}
 	}
+	for tid, t := range m.agentTemplates {
+		if t.ContainerID == id {
+			m.deleteAgentTemplateLocked(tid)
+		}
+	}
 	for _, containers := range m.resourceGroupContainers {
 		delete(containers, id)
 	}
@@ -261,6 +266,19 @@ func (m *MemoryStore) SetServerWorkloadRouter(_ context.Context, serverID string
 		return storeerr.ErrNotFound
 	}
 	server.WorkloadRouterPort, server.WorkloadRouterToken = port, sealedToken
+	m.servers[serverID] = server
+	return nil
+}
+
+// SetServerUserAgentsAllowed writes only the user_agents_allowed opt-in.
+func (m *MemoryStore) SetServerUserAgentsAllowed(_ context.Context, serverID string, allowed bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	server, ok := m.servers[serverID]
+	if !ok {
+		return storeerr.ErrNotFound
+	}
+	server.UserAgentsAllowed = allowed
 	m.servers[serverID] = server
 	return nil
 }

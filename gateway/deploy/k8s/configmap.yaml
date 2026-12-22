@@ -72,6 +72,9 @@ data:
   OP_AI_GATEWAY_MAX_RUN_HISTORY_BYTES: "33554432"
   OP_AI_GATEWAY_MAX_IMAGE_EDIT_BODY_BYTES: "33554432"
   OP_AI_GATEWAY_MAX_AUDIO_TRANSCRIPTION_BODY_BYTES: "33554432"
+  # Cap on one request body and one response body of the agent git and HTTP brokers
+  # (/git/, /broker/); over it the broker answers 413 broker.too_large. Default 2 GiB.
+  OP_AI_GATEWAY_BROKER_MAX_BYTES: "2147483648"
   OP_AI_GATEWAY_TELEMETRY_RETENTION_HOURS: "168"
   OP_AI_GATEWAY_LOG_LEVEL: "info"
   # Cadence (seconds) of the NetBird peer-sync loop. Floor 30s.

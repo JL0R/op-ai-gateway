@@ -34,7 +34,7 @@ func TestContainerEnergySummary(t *testing.T) {
 			t.Fatal(err)
 		}
 		if source != "" {
-			if err := f.e.routes.PriceWorkloadEnergyBucket(ctx, containerID, at, wh, marginal, source); err != nil {
+			if err := f.e.routes.PriceWorkloadEnergyBucket(ctx, containerID, "", at, wh, marginal, source); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -147,7 +147,7 @@ func TestContainerEnergySummary(t *testing.T) {
 			if err := f.e.routes.AddWorkloadEnergyCPU(ctx, b); err != nil {
 				t.Fatal(err)
 			}
-			if err := f.e.routes.PriceWorkloadEnergyBucket(ctx, c.ID, b.BucketStart, b.EnergyWh, 0, routing.WorkloadEnergyMeasured); err != nil {
+			if err := f.e.routes.PriceWorkloadEnergyBucket(ctx, c.ID, "", b.BucketStart, b.EnergyWh, 0, routing.WorkloadEnergyMeasured); err != nil {
 				t.Fatal(err)
 			}
 		}

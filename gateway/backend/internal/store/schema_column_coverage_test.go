@@ -115,7 +115,7 @@ func TestUsageEventsSchemaColumnsAllCovered(t *testing.T) {
 				"cache_write_tokens", "cached_tokens", "content_type", "created_at",
 				"energy_marginal_wh", "energy_source", "energy_wh", "error_code",
 				"host", "http_status", "id", "input_tokens", "latency_ms", "model",
-				"output_tokens", "project_id", "project_name", "prompt_per_second",
+				"output_tokens", "project_id", "project_name", "prompt_per_second", "agent_session_id",
 				"provider", "provider_model", "provider_path", "req_path",
 				"requested_model", "route_id", "server_name", "service_id",
 				"service_name", "session_id", "session_source", "status",
@@ -202,7 +202,8 @@ func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
 // TestConformanceResourceGroupContainers on all three drivers; the container
 // fixture carries a distinct non-zero value in each optional column.
 // workload_container_energy round-trips every column through
-// TestConformanceWorkloadEnergyAddAndUpsert, ...UnpricedAndPrice and ...Daily,
+// TestConformanceWorkloadEnergyAddAndUpsert, ...UnpricedAndPrice, ...Daily and
+// ...PerInstance,
 // whose buckets carry distinct non-zero names, seconds and energy.
 func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
@@ -222,7 +223,7 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 		"workload_container_energy": {
 			seeded: []string{
 				"bucket_start", "container_id", "container_name", "cpu_seconds", "energy_marginal_wh", "energy_source",
-				"energy_wh", "host_busy_seconds", "server_id", "server_name",
+				"energy_wh", "host_busy_seconds", "instance_key", "server_id", "server_name",
 			},
 		},
 	}
@@ -276,7 +277,7 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		"mcp_tool_calls": {
 			seeded: []string{
 				"at", "client_name", "client_version", "duration_ms", "endpoint", "error_code", "id", "oauth_client_id",
-				"outcome", "project_id", "server_id", "server_slug", "service_id", "token_id", "tool", "user_id",
+				"outcome", "project_id", "server_id", "server_slug", "service_id", "token_id", "tool", "user_id", "agent_session_id",
 			},
 		},
 		"mcp_images": {
@@ -297,6 +298,69 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		// chats is shared with the chat feature; only the tool-approval flag is pinned here.
 		if !slices.Contains(tableColumns(context.Background(), t, s, "chats"), "pending_approval") {
 			t.Error("chats.pending_approval missing (round-tripped by TestMigration151)")
+		}
+	})
+}
+
+// TestAgentSchemaColumnsAllCovered is the #84 guard applied to the agent and
+// vault tables (migrations 154-156). agent_templates, agent_sessions,
+// agent_run_tokens, vault_entries and vault_access_log round-trip every column
+// through TestAgentStoreConformance and TestVaultStoreConformance (distinct
+// non-zero values, DeepEqual on the read-back, on all three backends); the link
+// tables through the same tests' Set/read pairs. api_tokens.agent_access is a
+// column of a shared table: its default is pinned by TestMigration154To157 and
+// its round trip (record, update, bearer lookup) by TestSQLTokenAgentAccess
+// (ai_servers.user_agents_allowed is a bool of
+// TestAIServersSchemaColumnsAllCovered).
+func TestAgentSchemaColumnsAllCovered(t *testing.T) {
+	tables := map[string]columnCoverage{
+		"agent_templates": {
+			bools: []string{"bind_run_token_address", "repo_user_editable"},
+			seeded: []string{
+				"approval", "approval_wait_seconds", "container_id", "created_at", "default_model", "description", "id",
+				"idle_timeout_seconds", "initial_mode", "max_session_seconds", "max_sessions", "name", "owner_user_id",
+				"repo_hosts", "repo_ref", "repo_url", "slug", "task_permission_wait_seconds", "updated_at",
+			},
+		},
+		"resource_group_agents": {
+			seeded: []string{"created_at", "resource_group_id", "template_id"},
+		},
+		"agent_sessions": {
+			seeded: []string{
+				"acp_session_id", "chat_id", "created_at", "end_reason", "ended_at", "id", "instance_key", "last_activity_at",
+				"origin", "parent_token_id", "repo_ref", "repo_url", "started_at", "state", "template_id", "user_id", "vault_entry_ids",
+			},
+		},
+		"agent_run_tokens": {
+			bools:  []string{"revoked"},
+			seeded: []string{"created_at", "expires_at", "parent_token_id", "session_id", "token_hash", "token_sealed"},
+		},
+		"vault_entries": {
+			bools: []string{"allow_private_address", "allow_push", "release_allowed"},
+			seeded: []string{
+				"base_url", "created_at", "header_name", "header_prefix", "host", "id", "kind", "name", "owner_user_id",
+				"path_prefix", "release_env", "updated_at", "username", "value", "version",
+			},
+		},
+		"vault_entry_agents": {
+			seeded: []string{"entry_id", "template_id"},
+		},
+		"resource_group_vault_entries": {
+			seeded: []string{"created_at", "entry_id", "resource_group_id"},
+		},
+		"vault_access_log": {
+			seeded: []string{"agent_session_id", "at", "bytes", "entry_id", "entry_name", "id", "kind", "outcome", "user_id"},
+		},
+		"token_agents": {
+			seeded: []string{"template_id", "token_id"},
+		},
+		"token_vault_entries": {
+			seeded: []string{"entry_id", "token_id"},
+		},
+	}
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		for table, cov := range tables {
+			assertColumnCoverage(context.Background(), t, s, table, cov)
 		}
 	})
 }

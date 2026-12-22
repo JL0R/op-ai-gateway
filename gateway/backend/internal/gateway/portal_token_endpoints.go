@@ -11,6 +11,7 @@ import (
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -119,6 +120,10 @@ func (s *Server) handlePortalTokens(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusForbidden, apierror.Response(portal.CodePrincipalForbidden, notAllowedMsg, ""))
 				return
 			}
+			if row, ok := matchAgentTokenErr(err); ok {
+				writeJSON(w, row.status, apierror.Response(row.code, row.msg, ""))
+				return
+			}
 			if errors.Is(err, store.ErrConflict) {
 				writeJSON(w, http.StatusConflict, apierror.Response("portal.token_conflict", "token could not be created", ""))
 				return
@@ -147,6 +152,8 @@ func (s *Server) handlePortalTokenItem(w http.ResponseWriter, r *http.Request) {
 		s.handlePortalTokenRotate(w, r, id)
 	case len(parts) == 2 && parts[1] == "mcp-calls": // /{id}/mcp-calls
 		s.handlePortalTokenMcpCalls(w, r, id)
+	case len(parts) == 2 && parts[1] == "agent-sessions": // /{id}/agent-sessions
+		s.handlePortalTokenAgentSessions(w, r, id)
 	case len(parts) == 2 && parts[1] == "oauth-grants": // /{id}/oauth-grants
 		s.handlePortalTokenOAuthGrants(w, r, id)
 	default:
@@ -246,7 +253,7 @@ func (s *Server) handlePortalTokenRotate(w http.ResponseWriter, r *http.Request,
 // (service.token_not_found) and writeProjectError (token.not_found), and
 // store.ErrNotFound maps to a different code in other mappers -- both must
 // stay here.
-var portalTokenErrRows = []errRow{
+var portalTokenErrRows = slices.Concat(agentTokenErrRows, []errRow{
 	{err: portal.ErrTokenNameRequired, status: http.StatusBadRequest, code: "portal.token_name_required", msg: "token name is required"},
 	{err: portal.ErrTokenNameConflict, status: http.StatusConflict, code: "portal.token_name_conflict", msg: "token name already exists"},
 	{err: portal.ErrTokenScopeInvalid, status: http.StatusBadRequest, code: "portal.token_scope_invalid", msg: "token scope is invalid"},
@@ -265,6 +272,26 @@ var portalTokenErrRows = []errRow{
 	{err: portal.ErrTokenRequired, status: http.StatusBadRequest, code: "portal.token_required", msg: "token id is required"},
 	{err: portal.ErrTokenForbidden, status: http.StatusForbidden, code: "portal.token_forbidden", msg: "token is not usable"},
 	{err: portal.ErrProjectNotMember, status: http.StatusForbidden, code: "token.project_not_member", msg: "you are not a member of that project"},
+})
+
+// agentTokenErrRows are the refusals of a token's agent settings; user and
+// service tokens share them.
+var agentTokenErrRows = []errRow{
+	{err: portal.ErrTokenAgentAccessInvalid, status: http.StatusBadRequest, code: "token.agent_access_invalid", msg: "agent_access must be none, all or selected"},
+	{err: portal.ErrAgentServiceNotSupported, status: http.StatusBadRequest, code: "agents.service_not_supported", msg: "a service token carries no agent settings"},
+	{err: portal.ErrAgentTemplateNotUsable, status: http.StatusBadRequest, code: "agents.template_not_usable", msg: "a selected agent template is not usable by the token owner"},
+	{err: portal.ErrVaultEntryNotUsable, status: http.StatusBadRequest, code: "vault.entry_not_usable", msg: "a selected vault entry is not usable by the token owner"},
+	{err: portal.ErrVaultNameAmbiguous, status: http.StatusBadRequest, code: "vault.name_ambiguous", msg: "the selected vault entries include two with the same name"},
+	{err: portal.ErrAgentsModuleDisabled, status: http.StatusConflict, code: codeAgentsModuleDisabled, msg: msgAgentsModuleDisabled},
+}
+
+func matchAgentTokenErr(err error) (errRow, bool) {
+	for _, row := range agentTokenErrRows {
+		if errors.Is(err, row.err) {
+			return row, true
+		}
+	}
+	return errRow{}, false
 }
 
 func writePortalTokenError(w http.ResponseWriter, err error) {
@@ -294,4 +321,21 @@ func (s *Server) handlePortalTokenMcpCalls(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": calls})
+}
+
+// handlePortalTokenAgentSessions backs GET /api/portal/tokens/{id}/agent-sessions:
+// the agent sessions started under the token, newest first, each with its usage
+// summary (requests, tokens, cost, MCP calls, vault accesses, energy). Owner
+// only: a foreign token, a service token and an unknown id are the same 404.
+func (s *Server) handlePortalTokenAgentSessions(w http.ResponseWriter, r *http.Request, id string) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok || !requireMethod(w, r, http.MethodGet) || !s.requireAgentsModule(w, r) {
+		return
+	}
+	list, err := s.Portal.TokenAgentSessions(r.Context(), token, id)
+	if err != nil {
+		writeMappedError(w, err, portalTokenErrRows, http.StatusInternalServerError, "agents.token_sessions_failed", "token sessions could not be read")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": list})
 }

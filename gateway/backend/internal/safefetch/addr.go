@@ -65,6 +65,28 @@ func CheckAddr(a netip.Addr, deny []netip.Addr) error {
 	return nil
 }
 
+// privatePrefixes are the ranges Options.AllowPrivate opens.
+var privatePrefixes = mustPrefixes("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+
+// allowedPrivate reports whether a is in one of privatePrefixes and not one of deny.
+func allowedPrivate(a netip.Addr, deny []netip.Addr) bool {
+	if !a.IsValid() {
+		return false
+	}
+	a = a.WithZone("").Unmap()
+	for _, d := range deny {
+		if d.WithZone("").Unmap() == a {
+			return false
+		}
+	}
+	for _, p := range privatePrefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
 // embeddedIPv4 extracts the IPv4 addresses a SIIT (RFC 6145), NAT64 (RFC 6052), 6to4
 // or Teredo (RFC 4380: the server and the obfuscated client address) address carries.
 func embeddedIPv4(a netip.Addr) []netip.Addr {

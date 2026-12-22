@@ -1891,6 +1891,54 @@ It is not an identity provider and not a general login method.
   get the per-server JWT, which names the OAuth `client_id`). See [ADR-173](../09-architecture-decisions.md).
 - **Admins** see how many connections a user has, never the connections' tokens.
 
+## 17. Agent run tokens and the agent access setting
+
+Agent workloads ([Agent Workloads](agent-workloads.md), [ADR-176](../09-architecture-decisions.md#adr-176--agents-use-the-gateway-under-per-session-run-tokens-bound-to-a-parent-token-and-the-workload-servers-address)) add one credential and a handful of settings and rights.
+
+- **Run tokens** (`opagt_` + 43 base64url characters, one per agent session) resolve through one function
+  (`resolveRunBearer`) to the **parent** API token, read live on every request. They are valid only on
+  `/v1/`, `/mcp`, `/vault/v1/`, `/git/` and `/broker/`; the `/openai/` and `/anthropic/` twins, `/acp/`, the
+  portal API and container URLs treat them as an unknown bearer (`401 auth.invalid_token`), and so does every
+  refusal (revoked, expired, session ended, parent disabled or expired, `agent_access` no longer covering the
+  template, module off, address mismatch). The path gate runs before any read. The stored form is the SHA-256
+  hash plus a sealed copy (`enc:`); a disk store without the capture key refuses agent sessions.
+- **Address binding** (template `bind_run_token_address`, default on) accepts a run token only from an address
+  the workload server's ServerAgent connects from, resolved like the access log (trusted proxy hops). It is
+  defense in depth: it assumes the backend is reachable only through the trusted proxy chain, because a private
+  host that reaches the backend port directly can forge `X-Forwarded-For`. It fails closed after a gateway
+  restart until the ServerAgent stream reconnects.
+- **`agent_access`** (token setting `none`, `all`, `selected`; default `none`, existing tokens included) narrows
+  what a bearer principal may use, **every** bearer principal and the portal's `?usable=1` lists included. A
+  service token cannot carry agent settings (`400 agents.service_not_supported`); a selection the owner cannot
+  use is `400 agents.template_not_usable`, an invalid value `400 token.agent_access_invalid`.
+- **`/acp`** accepts a user API token only (no run token, OAuth access token or service token) with
+  `gateway:use` and `agent_access` covering the template, and re-checks it every 60 s. A token reaches exactly the
+  sessions it is the parent of; every other session id, an admin's view of another user's included, is `-32002`
+  "session not found".
+- **Rights.** `can_create_own_agents` sits on the existing manager-rights model (`user_group_managers`, migration
+  158, default off). The six older manager flags default on in the portal's "promote to manager" form; the storage right,
+  the workload right and this one default off, so an owner who wants to grant only `can_create_own_agents` must
+  untick the first six flags. It has no implicit holder. `user_agents_allowed` is a per-server opt-in that needs
+  only the workload module. Operator templates are managed with the workload right; shared vault entries need
+  system scope. Admins see session metadata only (`?all=1`, no chat id, no stop reason), may force-stop any
+  session, and can never read another user's chat or reach their session.
+- **Portal session API under a bearer.** A plain API bearer on the portal session API
+  (`/api/portal/agents/sessions`, the chat event streams) sees all of its user's sessions, the same as chats. It
+  stops only the sessions it is the parent of: stopping any other session of its user needs a portal session or
+  an admin-scope bearer (`403 portal.principal_forbidden`), the rule of the vault writes below.
+- **Vault.** Values are sealed (`capture.SealSecret`), write-only and absent from every log, usage row, chat
+  document and response except the explicit on-demand release. Every write (create, update, delete, template
+  grants, resource-group links; personal and shared) needs a management principal, a portal session or an
+  admin-scope bearer (`principalMayManageTokenSetting`, the rule that also gates widening a token's
+  `agent_access`); a plain `gateway:use` bearer gets `403 portal.principal_forbidden` and may only read. Otherwise
+  such a bearer, for example the editor token handed to `op-acp`, could turn release on for its owner's entry and
+  read it back through a session it opens. A disk store without the capture key refuses
+  entries (`409 vault.key_required`). The vault's grants (owner to template, shared entry to resource group) and
+  the selection of entries per token and per session are described in
+  [Agent Workloads §8](agent-workloads.md#8-the-credential-vault).
+- **Risks.** A released credential can leave the container (unrestricted egress until #528); a leaked run
+  token is bound to the session, its parent and, by default, the workload server's address.
+
 ### Still no OIDC login
 
 The gateway's only authentication method for the portal remains local email and password

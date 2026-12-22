@@ -6,6 +6,7 @@ package gateway
 import (
 	"encoding/json"
 	"net/http"
+	"op-ai-gateway/internal/auth"
 	"strings"
 )
 
@@ -46,6 +47,20 @@ type sessionInfo struct {
 	ClientSession  string
 	Source         string
 	AgentID        string
+}
+
+// agentSessionSource is the session source of a request made under a run token.
+const agentSessionSource = "agent"
+
+// forAgentSession gives a request made under a run token the agent session as
+// its session: whatever session the client sent is replaced, so every row and
+// the routing affinity key follow the session, never a client-chosen id.
+func (si sessionInfo) forAgentSession(token auth.Token) sessionInfo {
+	if token.AgentSessionID == "" {
+		return si
+	}
+	si.ClientSession, si.Source = token.AgentSessionID, agentSessionSource
+	return si
 }
 
 func capSession(s string) string {

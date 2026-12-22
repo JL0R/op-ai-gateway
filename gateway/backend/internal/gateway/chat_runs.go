@@ -574,6 +574,9 @@ func (reg *chatRunRegistry) Get(userID, chatID string) *ChatRun {
 }
 
 func (reg *chatRunRegistry) GetByID(userID, runID string) *ChatRun {
+	if reg == nil { // a Server without the text executor has no text runs
+		return nil
+	}
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	run := reg.byID[runID]

@@ -194,6 +194,11 @@ type CreateServiceTokenRequest struct {
 	// McpAccess and McpServerIDs, as on CreateTokenRequest (the grant is the service's).
 	McpAccess    *string   `json:"mcp_access"`
 	McpServerIDs *[]string `json:"mcp_server_ids"`
+	// AgentAccess and the two selections are accepted only to refuse them: a
+	// service token carries no agent settings (agents.service_not_supported).
+	AgentAccess      *string   `json:"agent_access"`
+	AgentTemplateIDs *[]string `json:"agent_template_ids"`
+	VaultEntryIDs    *[]string `json:"vault_entry_ids"`
 	// HostedWebSearchServerID: absent or "" = off; otherwise a web search server granted to the service.
 	HostedWebSearchServerID *string                            `json:"hosted_web_search_server_id"`
 	Name                    string                             `json:"name"`
@@ -246,6 +251,10 @@ type UpdateServiceTokenRequest struct {
 	// McpAccess and McpServerIDs: nil keeps the stored value.
 	McpAccess    *string   `json:"mcp_access"`
 	McpServerIDs *[]string `json:"mcp_server_ids"`
+	// The agent settings are refused for a service token, as on create.
+	AgentAccess      *string   `json:"agent_access"`
+	AgentTemplateIDs *[]string `json:"agent_template_ids"`
+	VaultEntryIDs    *[]string `json:"vault_entry_ids"`
 	// HostedWebSearchServerID: nil keeps the stored value, "" clears it.
 	HostedWebSearchServerID *string                             `json:"hosted_web_search_server_id,omitempty"`
 	Name                    *string                             `json:"name,omitempty"`
@@ -860,6 +869,9 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 	if err := requireMcpWidenRight(principal, mcpUpd, "", req.HostedWebSearchServerID); err != nil {
 		return CreateServiceTokenResponse{}, err
 	}
+	if _, err := s.prepareTokenAgents(ctx, store.TokenRecord{Kind: store.TokenKindService, ServiceID: svc.ID}, req.AgentAccess, req.AgentTemplateIDs, req.VaultEntryIDs); err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
 	hostedWS, err := s.prepareHostedWebSearch(ctx, store.TokenRecord{Kind: store.TokenKindService, ServiceID: svc.ID}, req.HostedWebSearchServerID)
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
@@ -1024,6 +1036,9 @@ func (s *Service) UpdateServiceToken(ctx context.Context, principal auth.Token, 
 		return ServiceTokenDTO{}, err
 	}
 	record.McpAccess = mcpUpd.access
+	if _, err := s.prepareTokenAgents(ctx, record, req.AgentAccess, req.AgentTemplateIDs, req.VaultEntryIDs); err != nil {
+		return ServiceTokenDTO{}, err
+	}
 	hostedWS, err := s.prepareHostedWebSearch(ctx, record, req.HostedWebSearchServerID)
 	if err != nil {
 		return ServiceTokenDTO{}, err

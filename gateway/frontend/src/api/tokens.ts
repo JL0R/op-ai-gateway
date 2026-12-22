@@ -8,6 +8,10 @@ import type { McpServerRef } from './mcpServers';
 // intersection of the grant and the token's own list.
 export type McpAccess = 'none' | 'all' | 'selected';
 
+// A token's agent access (agent workloads): none (default), every usable agent
+// template, or the intersection of the usable set and the token's own list.
+export type AgentAccess = 'none' | 'all' | 'selected';
+
 // One model_override_map entry on the wire: `to` is the gateway model the
 // requested-model key resolves to; `offer` lists the key itself as an
 // offered model name (inheriting `to`'s API flavors); `hide_target` removes
@@ -138,6 +142,13 @@ export type PortalToken = {
   mcp_access?: McpAccess;
   mcp_server_ids?: string[];
   mcp_effective_servers?: McpServerRef[];
+  // Agent access. agent_template_ids is the stored template selection (kept
+  // whatever the access); vault_entry_ids the vault entries the token's agent
+  // sessions may use. Optional like the MCP fields, so an older response reads
+  // as none / empty.
+  agent_access?: AgentAccess;
+  agent_template_ids?: string[];
+  vault_entry_ids?: string[];
   // Hosted web search for local models: the web search server the gateway runs
   // (empty = off), kept as stored; _active is false while it is set but the
   // server is disabled, gone, not granted or not a web search server.
@@ -186,6 +197,10 @@ export type CreateTokenRequest = {
   // MCP access; omitted = none / no selection.
   mcp_access?: McpAccess;
   mcp_server_ids?: string[];
+  // Agent access; omitted = none / no selection.
+  agent_access?: AgentAccess;
+  agent_template_ids?: string[];
+  vault_entry_ids?: string[];
   // Hosted web search server id; omitted or "" = off.
   hosted_web_search_server_id?: string;
 };
@@ -234,6 +249,9 @@ export type UpdateTokenRequest = {
   // Omitted = keep the stored value.
   mcp_access?: McpAccess;
   mcp_server_ids?: string[];
+  agent_access?: AgentAccess;
+  agent_template_ids?: string[];
+  vault_entry_ids?: string[];
   // Omitted = keep the stored value; "" clears it.
   hosted_web_search_server_id?: string;
 };

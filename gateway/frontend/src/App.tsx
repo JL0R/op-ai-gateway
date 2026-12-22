@@ -101,6 +101,13 @@ export default function App() {
   // MCP module switch (mcp_enabled): off until the probe answers, a failing probe
   // leaves it off.
   const [mcpEnabled, setMcpEnabled] = useState(false);
+  // Agents module, the EFFECTIVE switch (agents_enabled AND workload_enabled): off
+  // until the probe answers, a failing probe leaves it off.
+  const [agentsEnabled, setAgentsEnabled] = useState(false);
+  // The caller's own-agents right (can_create_own_agents), from the same probe.
+  const [canCreateOwnAgents, setCanCreateOwnAgents] = useState(false);
+  // Whether the caller manages agent templates (admin or workload-right holder), same probe.
+  const [canManageAgentTemplates, setCanManageAgentTemplates] = useState(false);
   // A non-admin holder of the workload right on a workload server reaches the MCP
   // servers page for their container servers: the server reports it with the module
   // switch (can_manage_mcp_servers).
@@ -385,6 +392,19 @@ export default function App() {
     if (authState === 'authenticated') refreshWorkloadModule();
   }, [authState, refreshWorkloadModule]);
 
+  // Agents module probe: same pattern as the workload probe; the helper reads a
+  // failure as off.
+  const refreshAgentsModule = useCallback(() => {
+    api.agentsModuleState().then((state) => {
+      setAgentsEnabled(state.enabled);
+      setCanCreateOwnAgents(state.canCreateOwnAgents);
+      setCanManageAgentTemplates(state.canManageAgentTemplates);
+    });
+  }, [api]);
+  useEffect(() => {
+    if (authState === 'authenticated') refreshAgentsModule();
+  }, [authState, refreshAgentsModule]);
+
   // MCP module probe: same pattern as the workload probe (any authenticated user;
   // the helper reads a failure as off).
   const refreshMcpModule = useCallback(() => {
@@ -530,6 +550,9 @@ export default function App() {
     workloadEnabled,
     mcpEnabled,
     hasWorkloadRight,
+    agentsEnabled,
+    canCreateOwnAgents,
+    canManageAgentTemplates,
   };
   const renderCtx: ViewRenderCtx = {
     ...gateCtx,
@@ -561,6 +584,7 @@ export default function App() {
       refreshStorageModule();
       refreshWorkloadModule();
       refreshMcpModule();
+      refreshAgentsModule();
     },
     onSelectLocale: selectLocale,
   };
@@ -674,6 +698,9 @@ export default function App() {
                 workloadEnabled={workloadEnabled}
                 mcpEnabled={mcpEnabled}
                 hasWorkloadRight={hasWorkloadRight}
+                agentsEnabled={agentsEnabled}
+                canCreateOwnAgents={canCreateOwnAgents}
+                canManageAgentTemplates={canManageAgentTemplates}
                 mirrorEnabled={mirrorEnabled}
                 systemAdminMode={systemAdminMode}
                 t={t}

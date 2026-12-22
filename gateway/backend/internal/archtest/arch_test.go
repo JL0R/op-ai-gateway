@@ -55,6 +55,9 @@ import (
 // package under ./internal/... and ./cmd/..., filtered to op-ai-gateway/*,
 // on 2026-08-21.
 var allowedDeps = map[string][]string{
+	// op-acp is the editor bridge: stdio ACP to the gateway's /acp WebSocket. It imports the
+	// ACP wire layer for the line-length sentinel only and parses nothing else.
+	"cmd/op-acp": {"internal/acp"},
 	"cmd/gateway": {
 		"internal/account",
 		"internal/auth",
@@ -78,6 +81,18 @@ var allowedDeps = map[string][]string{
 		"internal/store",
 		"internal/totp",
 	},
+	// acp is the Agent Client Protocol wire layer (JSON-RPC over newline-delimited
+	// streams and the ACP v1 message types): a leaf of the standard library alone.
+	"internal/acp": {},
+	// acphub owns the live agent sessions: it speaks ACP (acp) to the agent instances and
+	// persists sessions through the routing store interfaces. It reaches the relay, run
+	// tokens, instance env and chat documents only through interfaces the gateway wires in,
+	// so it never imports gateway or portal.
+	"internal/acphub": {
+		"internal/acp",
+		"internal/routing",
+		"internal/storeerr",
+	},
 	"internal/apierror": {},
 	"internal/archtest": {},
 	"internal/auth":     {},
@@ -93,6 +108,8 @@ var allowedDeps = map[string][]string{
 	"internal/config": {},
 	"internal/gateway": {
 		"internal/account",
+		"internal/acp",
+		"internal/acphub",
 		"internal/apierror",
 		"internal/auth",
 		"internal/benchaudio",
@@ -165,6 +182,7 @@ var allowedDeps = map[string][]string{
 	"internal/ping":    {},
 	"internal/pricing": {},
 	"internal/portal": {
+		"internal/acphub",
 		"internal/auth",
 		"internal/capture",
 		"internal/certissue",
@@ -510,6 +528,15 @@ func TestForbiddenEdges(t *testing.T) {
 	t.Run("safefetch is a leaf", func(t *testing.T) {
 		allowOnlyAmongInternal(t, "internal/safefetch", nil,
 			"the public-address dialer is a leaf: it imports nothing internal")
+	})
+
+	t.Run("acphub reaches the gateway only through interfaces", func(t *testing.T) {
+		// The ACP session hub is wired by the gateway (relay, run tokens, instance env,
+		// chat documents) through interfaces; importing gateway or portal would invert
+		// that and drag the HTTP layers into the session core.
+		allowOnlyAmongInternal(t, "internal/acphub",
+			[]string{"internal/acp", "internal/routing", "internal/auth", "internal/storeerr"},
+			"internal/acphub may depend only on the ACP wire layer and the domain core")
 	})
 }
 

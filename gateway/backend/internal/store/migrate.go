@@ -187,6 +187,11 @@ var migrations = []migration{
 	{version: 151, name: "chat_pending_approval", up: migration151Up},
 	{version: 152, name: "mcp_oauth", up: migration152Up},
 	{version: 153, name: "mapping_image_edit_drop_first", up: migration153Up},
+	{version: 154, name: "agents", up: migration154Up},
+	{version: 155, name: "vault", up: migration155Up},
+	{version: 156, name: "agent_token_and_server_settings", up: migration156Up},
+	{version: 157, name: "agent_usage_attribution", up: migration157Up},
+	{version: 158, name: "user_group_managers_can_create_own_agents", up: migration158Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6631,4 +6636,306 @@ func migration152Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // addColumnIfMissing keeps the migration re-runnable.
 func migration153Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "model_mappings", "image_edit_drop_first integer not null default 0")
+}
+
+// migration154Up adds the agent templates, their sessions and run tokens
+// (agent workloads). agent_templates is the settings row of an agent container
+// definition: container_id is unique and cascades with the definition, so
+// deleting the definition removes the template and everything below it.
+// owner_user_id is null for an operator template and has no foreign key (the
+// user service decides what happens to a deleted user's templates).
+// repo_hosts is JSON text.
+// agent_sessions cascades from the template, the chat (a session is a chat),
+// the user and the parent API token; vault_entry_ids is JSON text with the
+// entries selected at start. agent_run_tokens is keyed by the token's SHA-256;
+// session_id is unique and cascades, so a session has exactly one token, which
+// is also kept sealed (token_sealed) for a restarted agent process. Re-runnable.
+func migration154Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	stmts := []string{
+		`create table if not exists agent_templates (
+			id text primary key,
+			slug text not null unique,
+			name text not null,
+			description text not null default '',
+			container_id text not null unique references workload_containers(id) on delete cascade,
+			owner_user_id text,
+			repo_url text not null default '',
+			repo_ref text not null default '',
+			repo_user_editable integer not null default 1,
+			repo_hosts text not null default '[]',
+			max_sessions integer not null default 10,
+			idle_timeout_seconds integer not null default 1800,
+			max_session_seconds integer not null default 86400,
+			approval text not null default 'agent',
+			bind_run_token_address integer not null default 1,
+			approval_wait_seconds integer not null default 3300,
+			task_permission_wait_seconds integer not null default 600,
+			initial_mode text not null default 'agent',
+			default_model text not null default '',
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null
+		)`,
+		`create index if not exists idx_agent_templates_owner on agent_templates(owner_user_id)`,
+		`create table if not exists resource_group_agents (
+			resource_group_id text not null,
+			template_id text not null,
+			created_at ` + ts + ` not null,
+			unique(resource_group_id, template_id),
+			foreign key(resource_group_id) references resource_groups(id) on delete cascade,
+			foreign key(template_id) references agent_templates(id) on delete cascade
+		)`,
+		`create index if not exists idx_resource_group_agents_template on resource_group_agents(template_id)`,
+		`create table if not exists agent_sessions (
+			id text primary key,
+			chat_id text not null references chats(id) on delete cascade,
+			user_id text not null references users(id) on delete cascade,
+			template_id text not null references agent_templates(id) on delete cascade,
+			parent_token_id text not null references api_tokens(id) on delete cascade,
+			origin text not null,
+			repo_url text not null default '',
+			repo_ref text not null default '',
+			acp_session_id text not null default '',
+			instance_key text not null default '',
+			state text not null,
+			end_reason text not null default '',
+			created_at ` + ts + ` not null,
+			started_at ` + ts + `,
+			ended_at ` + ts + `,
+			last_activity_at ` + ts + ` not null,
+			vault_entry_ids text not null default '[]'
+		)`,
+		`create index if not exists idx_agent_sessions_user on agent_sessions(user_id, created_at)`,
+		`create index if not exists idx_agent_sessions_template on agent_sessions(template_id)`,
+		`create index if not exists idx_agent_sessions_parent_token on agent_sessions(parent_token_id, template_id)`,
+		`create index if not exists idx_agent_sessions_chat on agent_sessions(chat_id)`,
+		`create index if not exists idx_agent_sessions_state on agent_sessions(state)`,
+		`create table if not exists agent_run_tokens (
+			token_hash text primary key,
+			session_id text not null unique references agent_sessions(id) on delete cascade,
+			parent_token_id text not null,
+			token_sealed text not null,
+			created_at ` + ts + ` not null,
+			expires_at ` + ts + ` not null,
+			revoked integer not null default 0
+		)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration155Up adds the credential vault. vault_entries.value is sealed
+// (enc:); owner_user_id is null for a shared entry, and the unique index on
+// (owner or empty, name) keeps a name unique per owner (a plain unique(owner,
+// name) would let several shared entries share a name, since null never
+// equals null). The kind-specific settings are plain columns: host and
+// path_prefix scope a git entry, base_url, header_name and header_prefix an
+// http entry. vault_entry_agents is the grant of an entry to agent templates
+// and cascades from both sides; resource_group_vault_entries links shared
+// entries into resource groups. vault_access_log has NO foreign keys, so the
+// record outlives a deleted entry or session; the entry name is copied into
+// each row. It never holds a value. Re-runnable.
+func migration155Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	stmts := []string{
+		`create table if not exists vault_entries (
+			id text primary key,
+			owner_user_id text,
+			name text not null,
+			kind text not null,
+			value text not null default '',
+			version integer not null default 1,
+			host text not null default '',
+			path_prefix text not null default '',
+			username text not null default '',
+			allow_push integer not null default 0,
+			base_url text not null default '',
+			header_name text not null default '',
+			header_prefix text not null default '',
+			allow_private_address integer not null default 0,
+			release_allowed integer not null default 0,
+			release_env text not null default '',
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null
+		)`,
+		`create unique index if not exists idx_vault_entries_owner_name on vault_entries(coalesce(owner_user_id, ''), name)`,
+		`create table if not exists vault_entry_agents (
+			entry_id text not null,
+			template_id text not null,
+			unique(entry_id, template_id),
+			foreign key(entry_id) references vault_entries(id) on delete cascade,
+			foreign key(template_id) references agent_templates(id) on delete cascade
+		)`,
+		`create index if not exists idx_vault_entry_agents_template on vault_entry_agents(template_id)`,
+		`create table if not exists resource_group_vault_entries (
+			resource_group_id text not null,
+			entry_id text not null,
+			created_at ` + ts + ` not null,
+			unique(resource_group_id, entry_id),
+			foreign key(resource_group_id) references resource_groups(id) on delete cascade,
+			foreign key(entry_id) references vault_entries(id) on delete cascade
+		)`,
+		`create index if not exists idx_resource_group_vault_entries_entry on resource_group_vault_entries(entry_id)`,
+		`create table if not exists vault_access_log (
+			id text primary key,
+			entry_id text not null default '',
+			entry_name text not null default '',
+			agent_session_id text not null default '',
+			user_id text not null default '',
+			kind text not null,
+			outcome text not null default '',
+			bytes bigint not null default 0,
+			at ` + ts + ` not null
+		)`,
+		`create index if not exists idx_vault_access_log_entry on vault_access_log(entry_id, at)`,
+		`create index if not exists idx_vault_access_log_session on vault_access_log(agent_session_id, at)`,
+		`create index if not exists idx_vault_access_log_at on vault_access_log(at)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration156Up adds the token-side agent settings and the server switch.
+// token_agents and token_vault_entries are the selections of a token
+// (agent_access selected, vault_entry_ids), with real foreign keys on both
+// sides, all on delete cascade. api_tokens.agent_access (none, all or
+// selected) defaults to none, existing tokens included; ai_servers.
+// user_agents_allowed (0/1) defaults to 0, so no server lets users run their own
+// agent templates until an admin says so. Re-runnable.
+func migration156Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := addColumnIfMissing(ctx, tx, dl, "api_tokens", "agent_access text not null default 'none'"); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(ctx, tx, dl, "ai_servers", "user_agents_allowed integer not null default 0"); err != nil {
+		return err
+	}
+	stmts := []string{
+		`create table if not exists token_agents (
+			token_id text not null,
+			template_id text not null,
+			unique(token_id, template_id),
+			foreign key(token_id) references api_tokens(id) on delete cascade,
+			foreign key(template_id) references agent_templates(id) on delete cascade
+		)`,
+		`create index if not exists idx_token_agents_template on token_agents(template_id)`,
+		`create table if not exists token_vault_entries (
+			token_id text not null,
+			entry_id text not null,
+			unique(token_id, entry_id),
+			foreign key(token_id) references api_tokens(id) on delete cascade,
+			foreign key(entry_id) references vault_entries(id) on delete cascade
+		)`,
+		`create index if not exists idx_token_vault_entries_entry on token_vault_entries(entry_id)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration157Up adds the per-session attribution columns. usage_events and
+// mcp_tool_calls get agent_session_id (empty = not an agent request).
+// workload_container_energy gets instance_key (empty = the definition's
+// single shared instance, which every existing row is) and its unique key
+// becomes (container_id, instance_key, bucket_start), so the per-session
+// instances of one agent container each keep their own bucket. SQLite cannot
+// change a unique constraint in place, so the table is rebuilt on both
+// dialects (the table has no foreign keys and nothing references it, so no
+// foreign-key switch is needed); every existing row is copied with an empty
+// instance_key. The unique key is a unique index, which the upsert's
+// ON CONFLICT target matches on both dialects. Re-runnable: a table that
+// already has instance_key is left alone.
+//
+// The per-session reads get an index led by their column: the MCP call counts
+// (mcp_tool_calls.agent_session_id) and the energy of a session's instance
+// (workload_container_energy.instance_key, whose unique key leads with
+// container_id). usage_events.agent_session_id gets none: nothing filters on
+// it (per-session usage reads session_id), and usage_events is the busiest
+// write table.
+func migration157Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, c := range []struct{ table, col string }{
+		{"usage_events", "agent_session_id text not null default ''"},
+		{"mcp_tool_calls", "agent_session_id text not null default ''"},
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, c.table, c.col); err != nil {
+			return err
+		}
+	}
+	if err := execTx(ctx, tx, dl, `create index if not exists idx_mcp_tool_calls_agent_session on mcp_tool_calls(agent_session_id)`); err != nil {
+		return err
+	}
+	if err := rebuildEnergyWithInstanceKey(ctx, tx, dl); err != nil {
+		return err
+	}
+	return execTx(ctx, tx, dl, `create index if not exists idx_workload_container_energy_instance on workload_container_energy(instance_key, bucket_start)`)
+}
+
+// rebuildEnergyWithInstanceKey is migration 157's rebuild of
+// workload_container_energy with instance_key in its unique key; a table that
+// already has the column is left alone.
+func rebuildEnergyWithInstanceKey(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	var has int
+	probe := `select count(*) from pragma_table_info('workload_container_energy') where name = 'instance_key'`
+	if dl.name() == "postgres" {
+		probe = `select count(*) from information_schema.columns where table_schema = current_schema() and table_name = 'workload_container_energy' and column_name = 'instance_key'`
+	}
+	if err := tx.QueryRowContext(ctx, probe).Scan(&has); err != nil {
+		return fmt.Errorf("inspect workload_container_energy columns: %w", err)
+	}
+	if has > 0 {
+		return nil
+	}
+	ts := dl.timestampType()
+	stmts := []string{
+		`drop table if exists workload_container_energy_new`,
+		`create table workload_container_energy_new (
+			container_id text not null,
+			instance_key text not null default '',
+			server_id text not null,
+			container_name text,
+			server_name text,
+			bucket_start ` + ts + ` not null,
+			cpu_seconds double precision not null default 0,
+			host_busy_seconds double precision not null default 0,
+			energy_wh double precision not null default 0,
+			energy_marginal_wh double precision not null default 0,
+			energy_source text not null default 'unpriced'
+		)`,
+		`insert into workload_container_energy_new (
+			container_id, instance_key, server_id, container_name, server_name, bucket_start,
+			cpu_seconds, host_busy_seconds, energy_wh, energy_marginal_wh, energy_source
+		) select
+			container_id, '', server_id, container_name, server_name, bucket_start,
+			cpu_seconds, host_busy_seconds, energy_wh, energy_marginal_wh, energy_source
+		from workload_container_energy`,
+		`drop table workload_container_energy`,
+		`alter table workload_container_energy_new rename to workload_container_energy`,
+		`create unique index idx_workload_container_energy_key on workload_container_energy(container_id, instance_key, bucket_start)`,
+		`create index if not exists idx_workload_container_energy_server on workload_container_energy(server_id, bucket_start)`,
+		`create index if not exists idx_workload_container_energy_unpriced on workload_container_energy(bucket_start, container_id) where energy_source = ''`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration158Up adds the user right behind personal agent templates.
+// user_group_managers.can_create_own_agents is granted through a group like
+// can_manage_workload_servers and defaults to 0 (a new right is granted
+// explicitly, to admins as well). Re-runnable.
+func migration158Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "user_group_managers", "can_create_own_agents integer not null default 0")
 }

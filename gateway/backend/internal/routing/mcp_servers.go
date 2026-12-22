@@ -72,6 +72,9 @@ type McpToolCall struct {
 	ClientName    string
 	ClientVersion string
 	OAuthClientID string
+	// AgentSessionID is the agent session a call under a run token belongs to;
+	// "" for every other call.
+	AgentSessionID string
 }
 
 // McpImage is one stored image result of an image tool. Blob is sealed by the
@@ -158,6 +161,10 @@ type McpServerStore interface {
 	// McpToolCallsByToken lists the token's newest calls first, at most limit;
 	// never nil.
 	McpToolCallsByToken(ctx context.Context, tokenID string, limit int) ([]McpToolCall, error)
+	// McpToolCallCountsBySession counts the calls made under each agent session
+	// id (mcp_tool_calls.agent_session_id), one grouped query. A session
+	// without calls is absent from the map; never nil.
+	McpToolCallCountsBySession(ctx context.Context, sessionIDs []string) (map[string]int64, error)
 	// PruneMcpToolCalls deletes the records older than before and returns how
 	// many.
 	PruneMcpToolCalls(ctx context.Context, before time.Time) (int64, error)

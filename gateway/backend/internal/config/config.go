@@ -177,6 +177,7 @@ type Config struct {
 	CaptureMaxBytes                 int
 	CaptureMemoryMaxBytes           int
 	MaxChatBlobBytes                int // per-blob ceiling for one chat binary payload (#124); config only, the service layer enforces it
+	BrokerMaxBytes                  int // cap on one request body and one response body of the git and HTTP brokers (OP_AI_GATEWAY_BROKER_MAX_BYTES); default 2 GiB; over it the broker answers 413 broker.too_large
 	MaxChatAudioBytes               int // total ceiling on the decoded PCM bytes one chat run may store across its audio blobs (#279); default 256 MiB; the per-blob cap above still bounds each blob; config only, enforced by the gateway run executor
 	MaxRunHistoryBytes              int // ceiling on the stored-image bytes one chat run resolves into its upstream history (#124); config only, the service layer enforces it
 	MaxImageEditBodyBytes           int // cap on the multipart body POST /v1/images/edits holds in memory; default 32 MiB, the server agent's own cap (an edit to an agent-launched model is also refused past that, whatever this is set to)
@@ -364,6 +365,7 @@ func Load() (Config, error) {
 		// several blobs, each still under MaxChatBlobBytes, and this bounds their sum.
 		// 256<<20 is the literal of gateway.DefaultMaxChatAudioBytes (this package
 		// cannot import gateway). Junk/0/negative -> the 256 MiB default.
+		BrokerMaxBytes:    l.integer("OP_AI_GATEWAY_BROKER_MAX_BYTES", 2<<30),
 		MaxChatAudioBytes: l.integer("OP_AI_GATEWAY_MAX_CHAT_AUDIO_BYTES", 256<<20),
 		// Test-only artificial provider delay for the mock provider (default 0 = off,
 		// production-safe). Junk/0/negative -> 0 via integer().

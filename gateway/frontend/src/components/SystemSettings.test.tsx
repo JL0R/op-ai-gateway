@@ -73,6 +73,7 @@ function makeSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemSetting
     storage_enabled: true,
     workload_enabled: false,
     mcp_enabled: false,
+    agents_enabled: false,
     mcp_call_retention_days: 90,
     mirror_enabled: true,
     vendor_openai_codex_client_version: '26.930.61225',
@@ -540,6 +541,45 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.click(screen.getByRole('button', { name: t.save }));
       await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
       expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({ workload_enabled: true });
+    });
+  });
+
+  describe(`SystemSettings agents module [${locale}]`, () => {
+    it('disables the agents switch with a hint while the workload module is off', async () => {
+      renderSystemSettings(makeSettings({ workload_enabled: false, agents_enabled: false }));
+      const box = (await screen.findByLabelText(t.systemAgentsEnabledLabel)) as HTMLInputElement;
+      expect(box).toBeDisabled();
+      expect(screen.getByText(t.systemAgentsNeedsWorkloadHint)).toBeInTheDocument();
+    });
+
+    it('enables the switch once workload is on and saves it as agents_enabled', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ workload_enabled: true, agents_enabled: false }),
+      );
+      const box = (await screen.findByLabelText(t.systemAgentsEnabledLabel)) as HTMLInputElement;
+      expect(box).toBeEnabled();
+      expect(box.checked).toBe(false);
+      expect(screen.queryByText(t.systemAgentsNeedsWorkloadHint)).not.toBeInTheDocument();
+      expect(screen.getByText(t.systemAgentsEnabledNote)).toBeInTheDocument();
+      fireEvent.click(box);
+      fireEvent.click(screen.getByRole('button', { name: t.save }));
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({ agents_enabled: true });
+    });
+
+    it('enabling workload in the same form unlocks the agents switch', async () => {
+      renderSystemSettings(makeSettings({ workload_enabled: false, agents_enabled: false }));
+      const agents = (await screen.findByLabelText(t.systemAgentsEnabledLabel)) as HTMLInputElement;
+      expect(agents).toBeDisabled();
+      fireEvent.click(screen.getByLabelText(t.systemWorkloadEnabledLabel));
+      expect(agents).toBeEnabled();
+    });
+
+    it('translates the module refusal', () => {
+      const err = new PortalApiError(409, 'agents.module_disabled', 'off');
+      expect(formatPortalError(err, t)).toBe(
+        `agents.module_disabled: ${t.errorAgentsModuleDisabled}`,
+      );
     });
   });
 

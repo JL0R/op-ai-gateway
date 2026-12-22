@@ -1419,3 +1419,22 @@ func TestOAuthTTLEnvBounds(t *testing.T) {
 		t.Fatalf("upper bounds = %v", err)
 	}
 }
+
+// TestLoadBrokerMaxBytes pins OP_AI_GATEWAY_BROKER_MAX_BYTES: 2 GiB when unset,
+// an override honoured, junk/0/negative back to the default.
+func TestLoadBrokerMaxBytes(t *testing.T) {
+	t.Setenv("OP_AI_GATEWAY_BROKER_MAX_BYTES", "")
+	if got := mustLoad(t).BrokerMaxBytes; got != 2<<30 {
+		t.Fatalf("BrokerMaxBytes = %d, want 2 GiB", got)
+	}
+	t.Setenv("OP_AI_GATEWAY_BROKER_MAX_BYTES", "1048576")
+	if got := mustLoad(t).BrokerMaxBytes; got != 1<<20 {
+		t.Fatalf("BrokerMaxBytes = %d, want 1 MiB", got)
+	}
+	for _, v := range []string{"garbage", "0", "-5"} {
+		t.Setenv("OP_AI_GATEWAY_BROKER_MAX_BYTES", v)
+		if got := mustLoad(t).BrokerMaxBytes; got != 2<<30 {
+			t.Fatalf("value %q: BrokerMaxBytes = %d, want 2 GiB", v, got)
+		}
+	}
+}

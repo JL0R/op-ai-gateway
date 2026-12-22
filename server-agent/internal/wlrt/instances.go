@@ -23,8 +23,13 @@ import (
 // it stops, so the next request meets "no instance" and must bring the
 // environment again.
 
-// WorkloadTypeMCP is the workload_type of a container MCP server.
-const WorkloadTypeMCP = "mcp"
+// WorkloadTypeMCP is the workload_type of a container MCP server;
+// WorkloadTypeAgent that of an agent: a stdio container that is always
+// per-instance (one instance per agent session, keyed like a per-user one).
+const (
+	WorkloadTypeMCP   = "mcp"
+	WorkloadTypeAgent = "agent"
+)
 
 // ReasonInstanceLimit: a per_user container is at max_instances and no
 // instance is idle. ReasonInstanceStopping: the instance asked for is being
@@ -271,7 +276,11 @@ func (r *Runtime) instanceStatuses() map[string][]instanceStatus {
 		if c.parent == "" || c.removed {
 			continue
 		}
-		out[c.parent] = append(out[c.parent], instanceStatus{key: c.key, state: c.state, lastUsed: c.lastUsed})
+		in := instanceStatus{key: c.key, state: c.state, lastUsed: c.lastUsed}
+		if c.dockerID != "" && c.statsID == c.dockerID {
+			in.cpuNanos, in.memBytes = c.cpuNanos, c.memBytes
+		}
+		out[c.parent] = append(out[c.parent], in)
 	}
 	for _, l := range out {
 		sort.Slice(l, func(i, j int) bool { return l[i].key < l[j].key })
@@ -280,6 +289,45 @@ func (r *Runtime) instanceStatuses() map[string][]instanceStatus {
 }
 
 type instanceStatus struct {
-	key, state string
-	lastUsed   time.Time
+	key, state         string
+	lastUsed           time.Time
+	cpuNanos, memBytes uint64
+}
+
+// StopInstance stops and removes the instance key of container id on request
+// (an agent session ended): an open stdio relay is closed, the Docker
+// container and network are removed, and the call returns once the instance is
+// gone from the table. ErrNotFound: there is no such instance (a second call
+// after the first finished). An instance already on its way out is waited for.
+func (r *Runtime) StopInstance(ctx context.Context, id, key string) error {
+	iid := InstanceID(id, key)
+	gone := make(chan struct{})
+	found := false
+	if !r.call(func() {
+		c := r.ctrs[iid]
+		if c == nil || c.parent != id {
+			return
+		}
+		found = true
+		c.goneWaiters = append(c.goneWaiters, gone)
+		if !c.removed {
+			c.removed = true
+			r.shutRelay(c)
+			r.failWaiters(c, ErrUnavailable{Reason: ReasonInstanceStopping})
+			r.reconcile(c)
+		}
+	}) {
+		return ErrUnavailable{Reason: ReasonAgentOffline}
+	}
+	if !found {
+		return ErrNotFound
+	}
+	select {
+	case <-gone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.done:
+		return ErrUnavailable{Reason: ReasonAgentOffline}
+	}
 }

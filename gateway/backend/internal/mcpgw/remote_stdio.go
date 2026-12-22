@@ -35,20 +35,33 @@ type stdioTransport struct {
 }
 
 func (t *stdioTransport) Connect(ctx context.Context) (mcp.Connection, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.endpoint, nil)
+	conn, err := dialStdio(ctx, t.endpoint, t.rt)
+	if err != nil {
+		return nil, err
+	}
+	// The upgraded connection belongs to the caller once the 101 arrived: the
+	// end of the opening call's context no longer touches it.
+	return (&mcp.IOTransport{Reader: conn, Writer: writeOnly{conn}}).Connect(ctx)
+}
+
+// dialStdio opens the stdio relay at endpoint through rt (router token, the
+// environment on the router's ask, HTTP/1.1 only) and returns the raw
+// connection after the 101.
+func dialStdio(ctx context.Context, endpoint string, rt *routerTransport) (io.ReadWriteCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", stdioUpgradeToken)
-	rt := *t.rt
-	if clone, ok := http1Only(rt.base); ok {
+	cp := *rt
+	if clone, ok := http1Only(cp.base); ok {
 		// The clone's idle pool only ever holds the connection of a refused
 		// attempt (a 409 before the retry); the upgraded one is not pooled.
-		rt.base = clone
+		cp.base = clone
 		defer clone.CloseIdleConnections()
 	}
-	client := &http.Client{Transport: &rt, CheckRedirect: noRedirects}
+	client := &http.Client{Transport: &cp, CheckRedirect: noRedirects}
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -62,9 +75,7 @@ func (t *stdioTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 		_ = res.Body.Close()
 		return nil, errors.New("mcpgw: the stdio relay is not a connection")
 	}
-	// The upgraded connection belongs to the caller once the 101 arrived: the
-	// end of the opening call's context no longer touches it.
-	return (&mcp.IOTransport{Reader: conn, Writer: writeOnly{conn}}).Connect(ctx)
+	return conn, nil
 }
 
 // writeOnly is the write side of the relay; closing the read side closes the

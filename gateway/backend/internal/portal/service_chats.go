@@ -170,7 +170,7 @@ func (s *Service) CreateChat(ctx context.Context, owner auth.Token, req CreateCh
 	if err != nil {
 		return ChatDTO{}, err
 	}
-	content := normalizeChatContent(req.Content)
+	content := pinAgentChatSettings(normalizeChatContent(req.Content), nil)
 	keyVersion, blob, err := s.sealChat(content)
 	if err != nil {
 		return ChatDTO{}, err
@@ -251,7 +251,12 @@ func (s *Service) SaveChat(ctx context.Context, owner auth.Token, id string, req
 	}
 	var content json.RawMessage
 	if req.Content != nil {
-		content = normalizeChatContent(*req.Content)
+		// The agent session binding is server-owned: the stored one survives.
+		stored, err := s.openChat(row)
+		if err != nil {
+			return ChatDTO{}, err
+		}
+		content = pinAgentChatSettings(normalizeChatContent(*req.Content), stored)
 	} else {
 		content, err = s.openChat(row)
 		if err != nil {
@@ -519,6 +524,17 @@ type ChatRunSettings struct {
 	// stored value, and only an explicit value in the settings or an approval
 	// answer's always_allow_chat changes it. Stored only when on.
 	ToolsAlwaysAllow *bool `json:"tools_always_allow,omitempty"`
+
+	// AgentTemplateID makes the chat an agent chat (spec §4): its runs prompt
+	// the agent session AgentSessionID instead of a model. The first run of an
+	// agent chat starts the session with the template, the repository Repo
+	// (nil: the template's), the parent token RunAsTokenID and the vault
+	// entries VaultEntryIDs (nil: the parent token's selection); the server
+	// then stores AgentSessionID. The other generation settings do not apply.
+	AgentTemplateID string          `json:"agent_template_id,omitempty"`
+	AgentSessionID  string          `json:"agent_session_id,omitempty"`
+	Repo            *AgentRepoInput `json:"repo,omitempty"`
+	VaultEntryIDs   *[]string       `json:"vault_entry_ids,omitempty"`
 }
 
 // AlwaysAllowsTools reports whether the chat runs every tool call without

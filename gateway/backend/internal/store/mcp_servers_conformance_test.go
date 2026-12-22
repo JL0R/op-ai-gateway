@@ -129,6 +129,7 @@ func TestMcpServerStoreConformance(t *testing.T) {
 				ID: fmt.Sprintf("call_%02d", i), At: at, ServerID: serverID, ServerSlug: "alpha", Tool: "web_search",
 				UserID: "u1", ServiceID: "svc1", TokenID: tokenID, ProjectID: "p1", Endpoint: "aggregate", DurationMs: 42,
 				Outcome: "ok", ErrorCode: "e", ClientName: "cli", ClientVersion: "1.2", OAuthClientID: "oc1",
+				AgentSessionID: "ags_00000000000000000000000000000001",
 			}
 		}
 		first := call(1, "mcp_a", "tok_1", now)

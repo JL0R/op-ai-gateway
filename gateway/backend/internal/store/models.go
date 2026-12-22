@@ -87,6 +87,10 @@ type UserGroupManagerPerm struct {
 	// linked to the group's admin tier (migration 145). Defaults to false,
 	// like CanManageStorageServers.
 	CanManageWorkloadServers bool
+	// CanCreateOwnAgents lets the user create personal agent templates on
+	// workload servers that allow it (migration 158). Defaults to false and
+	// is never implied by another flag or by ownership.
+	CanCreateOwnAgents bool
 }
 
 // Project groups work across people; users + user-groups are assigned to it,
@@ -227,6 +231,10 @@ type TokenRecord struct {
 	// stored as api_tokens.mcp_access; an empty value is read as none. The
 	// selected servers live in token_mcp_servers, not on this record.
 	McpAccess string
+	// AgentAccess is the token's agent access setting (none, all or selected),
+	// stored as api_tokens.agent_access; an empty value is read as none. The
+	// selected templates live in token_agents, not on this record.
+	AgentAccess string
 	// HostedWebSearchServerID is the id of the web search MCP server the gateway
 	// runs for this token's local-model requests; empty = off. Stored as
 	// api_tokens.hosted_web_search_server_id without a foreign key, so a

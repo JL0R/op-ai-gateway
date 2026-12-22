@@ -353,6 +353,8 @@ var portalServiceErrRows = []errRow{
 	{err: portal.ErrTokenMcpServerNotGranted, status: http.StatusBadRequest, code: "token.mcp_server_not_granted", msg: "a selected MCP server is not granted to the service"},
 	{err: portal.ErrTokenHostedWebSearchKindInvalid, status: http.StatusBadRequest, code: "token.hosted_web_search_kind_invalid", msg: "the hosted web search server must be a web search server"},
 	{err: portal.ErrTokenMcpAccessInvalid, status: http.StatusBadRequest, code: "token.mcp_access_invalid", msg: "mcp_access must be none, all or selected"},
+	{err: portal.ErrAgentServiceNotSupported, status: http.StatusBadRequest, code: "agents.service_not_supported", msg: "a service token carries no agent settings"},
+	{err: portal.ErrTokenAgentAccessInvalid, status: http.StatusBadRequest, code: "token.agent_access_invalid", msg: "agent_access must be none, all or selected"},
 	{err: portal.ErrServiceNotFound, status: http.StatusNotFound, code: portal.CodeServiceNotFound, msg: msgServiceNotFound},
 	{err: portal.ErrTokenNotFound, status: http.StatusNotFound, code: "service.token_not_found", msg: "service token not found"},
 }

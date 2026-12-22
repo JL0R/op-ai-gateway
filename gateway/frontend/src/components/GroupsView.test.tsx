@@ -58,6 +58,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       storageEnabled?: boolean;
       // The workload module switch; on unless a test turns it off.
       workloadEnabled?: boolean;
+      // The effective agents switch; on unless a test turns it off.
+      agentsEnabled?: boolean;
       overrides?: Partial<PortalApi>;
     } = {},
   ) {
@@ -109,6 +111,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           vendorAccountSharingEnabled={opts.sharingEnabled ?? true}
           storageEnabled={opts.storageEnabled ?? true}
           workloadEnabled={opts.workloadEnabled ?? true}
+          agentsEnabled={opts.agentsEnabled ?? true}
         />
       </ToastProvider>,
     );
@@ -358,6 +361,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       can_manage_vendor_accounts: false,
       can_manage_storage_servers: false,
       can_manage_workload_servers: false,
+      can_create_own_agents: false,
       ...overrides,
     };
   }
@@ -666,6 +670,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageVendorAccounts: false,
           canManageStorageServers: false,
           canManageWorkloadServers: false,
+          canCreateOwnAgents: false,
         }),
       );
 
@@ -710,6 +715,45 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           name: `${t.groupsPermWorkloadServers} – Manager Person`,
         }),
       ).not.toBeInTheDocument();
+    });
+
+    it('hides the own-agents permission column while the agents module is off', async () => {
+      renderGroupsView({
+        role: 'user',
+        landscape: makeOwnedGroupLandscape(),
+        agentsEnabled: false,
+        overrides: { groupMembers: vi.fn(async () => permRoster()) },
+      });
+      await openMembers();
+      await screen.findByText('Manager Person');
+      expect(
+        screen.queryByRole('checkbox', { name: `${t.groupsPermOwnAgents} – Manager Person` }),
+      ).not.toBeInTheDocument();
+    });
+
+    it('owner: lists the own-agents right and toggling it PATCHes canCreateOwnAgents=true', async () => {
+      const { fakeApi } = renderGroupsView({
+        role: 'user',
+        landscape: makeOwnedGroupLandscape(),
+        overrides: { groupMembers: vi.fn(async () => permRoster()) },
+      });
+      await openMembers();
+      await screen.findByText('Manager Person');
+      expect(t.groupsPermOwnAgents).toBe(
+        locale === 'de' ? 'Eigene Agenten anlegen' : 'Create own agents',
+      );
+      const box = screen.getByRole('checkbox', {
+        name: `${t.groupsPermOwnAgents} – Manager Person`,
+      });
+      expect(box).not.toBeChecked();
+      fireEvent.click(box);
+      await waitFor(() =>
+        expect(fakeApi.setManagerPermissions).toHaveBeenCalledWith(
+          'ugrp_1',
+          'usr_manager',
+          expect.objectContaining({ canCreateOwnAgents: true, canManageWorkloadServers: false }),
+        ),
+      );
     });
 
     it('owner: toggling the workload-server flag PATCHes canManageWorkloadServers=true', async () => {
@@ -773,6 +817,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageVendorAccounts: false,
           canManageStorageServers: true,
           canManageWorkloadServers: false,
+          canCreateOwnAgents: false,
         }),
       );
     });
@@ -838,6 +883,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageVendorAccounts: false,
           canManageStorageServers: false,
           canManageWorkloadServers: false,
+          canCreateOwnAgents: false,
         }),
       );
     });
@@ -871,6 +917,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageVendorAccounts: false,
           canManageStorageServers: false,
           canManageWorkloadServers: false,
+          canCreateOwnAgents: false,
         }),
       );
     });
@@ -904,6 +951,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageVendorAccounts: false,
           canManageStorageServers: false,
           canManageWorkloadServers: false,
+          canCreateOwnAgents: false,
         }),
       );
     });
@@ -942,6 +990,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageVendorAccounts: true,
           canManageStorageServers: false,
           canManageWorkloadServers: false,
+          canCreateOwnAgents: false,
         }),
       );
     });
@@ -1001,6 +1050,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageVendorAccounts: true,
           canManageStorageServers: false,
           canManageWorkloadServers: false,
+          canCreateOwnAgents: false,
         }),
       );
     });
@@ -1068,6 +1118,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageVendorAccounts: true,
           canManageStorageServers: false,
           canManageWorkloadServers: false,
+          canCreateOwnAgents: false,
         }),
       );
     });
@@ -1181,6 +1232,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageVendorAccounts: false,
           canManageStorageServers: false,
           canManageWorkloadServers: false,
+          canCreateOwnAgents: false,
         }),
       );
     });

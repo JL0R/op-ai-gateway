@@ -41,6 +41,17 @@ type fakeEnsurer struct {
 	instEnvs []map[string]string // one per EnsureInstance call (nil = no header)
 
 	transport string // Transport answer
+
+	stopErr  error // StopInstance error
+	stopMu   sync.Mutex
+	stopKeys []string
+}
+
+func (f *fakeEnsurer) StopInstance(_ context.Context, id, key string) error {
+	f.stopMu.Lock()
+	f.stopKeys = append(f.stopKeys, id+"/"+key)
+	f.stopMu.Unlock()
+	return f.stopErr
 }
 
 func (f *fakeEnsurer) OpenStdio(context.Context, string) (*stdioRelay, error) {
@@ -59,6 +70,9 @@ func (f *fakeEnsurer) Ensure(_ context.Context, id string) (string, func(), erro
 }
 
 func (f *fakeEnsurer) Route(string) RouteInfo {
+	if f.wtype == WorkloadTypeAgent {
+		return RouteInfo{WorkloadType: f.wtype, Transport: TransportStdio, PerUser: true}
+	}
 	return RouteInfo{WorkloadType: f.wtype, Transport: f.transport, PerUser: f.wtype == "mcp" && !f.shared}
 }
 
@@ -721,5 +735,87 @@ func TestParseInstanceEnvBounds(t *testing.T) {
 	}
 	if env, ok := parseInstanceEnv(base64.StdEncoding.EncodeToString([]byte("null"))); !ok || env == nil {
 		t.Errorf("null = %v, %v; want empty non-nil, true (a header was sent)", env, ok)
+	}
+}
+
+func authedDelete(t *testing.T, url, token string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodDelete, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	return resp
+}
+
+func TestRouterDeleteInstanceStopsAndRemoves(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(agentSpec("ag", 0)))
+	host := stdioRouter(t, h)
+	key := ikey(1)
+	env := map[string]string{HeaderInstanceEnv: encodeEnv(t, map[string]string{"OP_SESSION_ID": "s1"})}
+	c := mustRelay(t, host, "/c/ag/u/"+key+"/stdio", env)
+	c.roundTrip(t, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+
+	resp := authedDelete(t, "http://"+host+"/c/ag/u/"+key, testToken)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete: %d", resp.StatusCode)
+	}
+	c.ended(t)
+	if h.has(InstanceID("ag", key)) {
+		t.Fatal("instance still present after the 204")
+	}
+	if len(fd.callsWith("stop ")) == 0 || len(fd.callsWith("remove ")) == 0 {
+		t.Fatalf("docker calls: %v", fd.allCalls())
+	}
+
+	resp = authedDelete(t, "http://"+host+"/c/ag/u/"+key, testToken)
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusNotFound || resp.Header.Get(RouterErrorHeader) == "" ||
+		!strings.Contains(string(body), "instance_not_found") {
+		t.Fatalf("second delete: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestRouterDeleteInstanceNeedsRouterToken(t *testing.T) {
+	fe := &fakeEnsurer{wtype: WorkloadTypeAgent}
+	srv := routerServer(t, fe)
+	for _, tok := range []string{"", "wrong"} {
+		resp := authedDelete(t, srv.URL+"/c/ag/u/"+ikey(1), tok)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("token %q: %d", tok, resp.StatusCode)
+		}
+	}
+	if len(fe.stopKeys) != 0 {
+		t.Fatalf("an unauthorized delete reached the runtime: %v", fe.stopKeys)
+	}
+}
+
+func TestRouterInstancePathOtherMethodsAre405(t *testing.T) {
+	fe := &fakeEnsurer{wtype: WorkloadTypeAgent}
+	srv := routerServer(t, fe)
+	resp := authedGet(t, srv.URL+"/c/ag/u/"+ikey(1), nil)
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET: %d", resp.StatusCode)
+	}
+	if len(fe.stopKeys) != 0 {
+		t.Fatalf("GET stopped an instance: %v", fe.stopKeys)
+	}
+	fe.stopErr = ErrNotFound
+	resp = authedDelete(t, srv.URL+"/c/ag/u/"+ikey(1), testToken)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown instance: %d", resp.StatusCode)
+	}
+	resp = authedDelete(t, srv.URL+"/c/ag/u/not-a-key", testToken)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("bad key: %d", resp.StatusCode)
 	}
 }

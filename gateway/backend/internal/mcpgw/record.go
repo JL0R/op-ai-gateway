@@ -97,6 +97,8 @@ func (g *Gateway) finishCall(ctx context.Context, c *toolCall) {
 		ClientName:    truncateUTF8(c.clientName, maxClientInfoBytes),
 		ClientVersion: truncateUTF8(c.clientVersion, maxClientInfoBytes),
 		OAuthClientID: c.principal.OAuthClientID,
+		// A run token acts as its parent; the session id attributes the call.
+		AgentSessionID: c.principal.Token.AgentSessionID,
 	}
 	if c.principal.Token.IsService() {
 		row.ServiceID = c.principal.Token.ServiceID

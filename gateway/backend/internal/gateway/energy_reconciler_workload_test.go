@@ -119,7 +119,7 @@ func TestAIEnergyUnchangedWithoutContainers(t *testing.T) {
 					f.addContainerBucket("srv_ai", "wc_far", wlAIBase.Add(time.Hour), 30, 60)
 					// A bucket in the window stamped unpriced subtracts nothing.
 					f.addContainerBucket("srv_ai", "wc_dead", wlAIBase, 30, 60)
-					if err := f.routes.PriceWorkloadEnergyBucket(context.Background(), "wc_dead", wlAIBase, 0, 0, routing.WorkloadEnergyUnpriced); err != nil {
+					if err := f.routes.PriceWorkloadEnergyBucket(context.Background(), "wc_dead", "", wlAIBase, 0, 0, routing.WorkloadEnergyUnpriced); err != nil {
 						t.Fatal(err)
 					}
 				}

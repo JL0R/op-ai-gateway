@@ -276,6 +276,12 @@ let vendorAccountsEnabledMock = false;
 let mcpEnabledMock: boolean | null = false;
 // can_manage_mcp_servers of the same answer (an admin or a workload-right holder).
 let mcpCanManageMock = false;
+// Drives GET /api/portal/agents/enabled: the agents module switch and the caller's rights.
+let agentsProbeMock = {
+  enabled: false,
+  can_create_own_agents: false,
+  can_manage_agent_templates: false,
+};
 // Drives GET /api/portal/storage/enabled (the storage module probe; mirror_enabled
 // is the EFFECTIVE value). null = the probe fails. A saved storage_enabled /
 // mirror_enabled in the System-settings PUT below flips it.
@@ -341,6 +347,11 @@ beforeEach(() => {
   storageProbeMock = { storage_enabled: false, mirror_enabled: false };
   mcpEnabledMock = false;
   mcpCanManageMock = false;
+  agentsProbeMock = {
+    enabled: false,
+    can_create_own_agents: false,
+    can_manage_agent_templates: false,
+  };
   vendorSubscriptionsEnabledMock = undefined;
   vendorSharingEnabledMock = undefined;
   vendorSubscriptionSharingEnabledMock = undefined;
@@ -610,6 +621,9 @@ beforeEach(() => {
       }
       // Vendor accounts ("Anbieter"): the master flag the shell gates the nav item
       // on, and the (empty) account list the providers view loads once it is open.
+      if (path === '/api/portal/agents/enabled') {
+        return jsonResponse(agentsProbeMock);
+      }
       if (path === '/api/portal/mcp/enabled') {
         return mcpEnabledMock === null
           ? jsonResponse({ code: 'internal', message: 'down' }, 500)
@@ -2875,6 +2889,55 @@ describe('App', () => {
     expect(screen.queryByLabelText(messages.de.settingsNetbirdOnly)).not.toBeInTheDocument();
   });
 
+  describe('Agents page gate', () => {
+    async function agentsProbeSettled() {
+      await screen.findByText('Dev User');
+      await waitFor(() =>
+        expect(fetch).toHaveBeenCalledWith('/api/portal/agents/enabled', expect.anything()),
+      );
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    it('shows a template manager the Agents page while the MCP probe reports false', async () => {
+      currentRole = 'user';
+      mcpEnabledMock = false;
+      mcpCanManageMock = false;
+      agentsProbeMock = {
+        enabled: true,
+        can_create_own_agents: false,
+        can_manage_agent_templates: true,
+      };
+      renderApp();
+      await agentsProbeSettled();
+      expect(
+        await screen.findByRole('link', { name: messages.de.agentsAdminTitle }),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: messages.de.mcpServers })).not.toBeInTheDocument();
+    });
+
+    it('hides the Agents page from a non-manager without the own-agents right', async () => {
+      currentRole = 'user';
+      agentsProbeMock = {
+        enabled: true,
+        can_create_own_agents: false,
+        can_manage_agent_templates: false,
+      };
+      renderApp();
+      await agentsProbeSettled();
+      expect(
+        screen.queryByRole('link', { name: messages.de.agentsAdminTitle }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: messages.de.myAgents })).not.toBeInTheDocument();
+      cleanup();
+      agentsProbeMock = { ...agentsProbeMock, can_create_own_agents: true };
+      renderApp();
+      await agentsProbeSettled();
+      expect(await screen.findByRole('link', { name: messages.de.myAgents })).toBeInTheDocument();
+    });
+  });
+
   describe('MCP module gate', () => {
     async function mcpProbeSettled() {
       await screen.findByText('Dev User');
@@ -3470,6 +3533,7 @@ describe('App', () => {
       mirror_enabled: false,
       workload_enabled: false,
       mcp_enabled: false,
+      agents_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,
@@ -3569,6 +3633,7 @@ describe('App', () => {
       mirror_enabled: false,
       workload_enabled: false,
       mcp_enabled: false,
+      agents_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,
@@ -3630,6 +3695,7 @@ describe('App', () => {
       mirror_enabled: false,
       workload_enabled: false,
       mcp_enabled: false,
+      agents_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,
@@ -3712,6 +3778,7 @@ describe('App', () => {
       mirror_enabled: false,
       workload_enabled: false,
       mcp_enabled: false,
+      agents_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,

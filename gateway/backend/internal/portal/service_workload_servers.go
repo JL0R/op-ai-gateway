@@ -6,9 +6,11 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/storeerr"
 	"regexp"
 	"slices"
 	"sync"
@@ -88,6 +90,26 @@ type WorkloadContainerStatus struct {
 	DockerID    string
 	MemoryBytes uint64
 	CPUNanos    uint64
+	// Instances are the per-user or per-session instances of the container,
+	// with their own cumulative CPU and memory readings (0 = no reading).
+	Instances []WorkloadInstanceStatus
+}
+
+// WorkloadInstanceStatus is one instance of a per-user or agent container as
+// the agent reports it: the router's instance key, its agent state and its
+// cumulative readings. Instances feed the per-instance energy buckets.
+type WorkloadInstanceStatus struct {
+	Key         string
+	State       string
+	MemoryBytes uint64
+	CPUNanos    uint64
+}
+
+type workloadInstanceWire struct {
+	Key         string `json:"key"`
+	State       string `json:"state"`
+	MemoryBytes uint64 `json:"memory_bytes"`
+	CPUNanos    uint64 `json:"cpu_nanos"`
 }
 
 type workloadContainerWire struct {
@@ -101,6 +123,40 @@ type workloadContainerWire struct {
 	DockerID    string `json:"docker_id"`
 	MemoryBytes uint64 `json:"memory_bytes"`
 	CPUNanos    uint64 `json:"cpu_nanos"`
+	// Instances is decoded entry by entry (parseWorkloadInstances): one bad
+	// instance is dropped, not the container.
+	Instances json.RawMessage `json:"instances"`
+}
+
+// workloadInstanceKeyPattern is the shape of a router instance key: 24
+// lowercase hex digits (mcpgw.InstanceKey, instanceKeyLen; duplicated here
+// because portal does not import mcpgw). Anything else would become its own
+// energy series, so a faulty agent cannot grow the energy table with made-up keys.
+var workloadInstanceKeyPattern = regexp.MustCompile(`^[0-9a-f]{24}$`)
+
+// maxWorkloadInstanceEntries bounds the instances read per container.
+const maxWorkloadInstanceEntries = 512
+
+// parseWorkloadInstances reads a container's instance entries; an entry with
+// no key, an overlong or non-printable key, or an unknown state is dropped,
+// and so is a repeated key. An unparsable list is none.
+func parseWorkloadInstances(raw json.RawMessage) []WorkloadInstanceStatus {
+	var entries []json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	var out []WorkloadInstanceStatus
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		var w workloadInstanceWire
+		if len(out) >= maxWorkloadInstanceEntries || json.Unmarshal(entry, &w) != nil || !workloadInstanceKeyPattern.MatchString(w.Key) ||
+			!slices.Contains(workloadAgentStates, w.State) || seen[w.Key] {
+			continue
+		}
+		seen[w.Key] = true
+		out = append(out, WorkloadInstanceStatus(w))
+	}
+	return out
 }
 
 // parseWorkloadContainer validates one entry; false drops it.
@@ -130,6 +186,7 @@ func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool)
 	return WorkloadContainerStatus{
 		ID: w.ID, State: w.State, Reason: w.Reason, Since: since, Restarts: w.Restarts,
 		ExitCode: w.ExitCode, ImageDigest: w.ImageDigest, DockerID: w.DockerID, MemoryBytes: w.MemoryBytes, CPUNanos: w.CPUNanos,
+		Instances: parseWorkloadInstances(w.Instances),
 	}, true
 }
 
@@ -255,6 +312,7 @@ func cloneWorkloadCaps(c *WorkloadCaps) *WorkloadCaps {
 			code := *st.ExitCode
 			st.ExitCode = &code
 		}
+		st.Instances = slices.Clone(st.Instances)
 		out.Containers[i] = st
 	}
 	if len(c.Containers) == 0 {
@@ -368,6 +426,9 @@ type ServerWorkloadDTO struct {
 	// RouterPort is the port of the agent's container router (the default
 	// while none is configured).
 	RouterPort int `json:"router_port"`
+	// UserAgentsAllowed lets users with the own-agents right create personal
+	// agent templates on this server (default false).
+	UserAgentsAllowed bool `json:"user_agents_allowed"`
 }
 
 // serverWorkloadDTO builds the workload block; nil for a server without the
@@ -384,6 +445,8 @@ func (s *Service) serverWorkloadDTO(ctx context.Context, server routing.AIServer
 	return &ServerWorkloadDTO{
 		Kinds:      workloadKindStates(enabled, s.workloadCapsOf(server.ID), online, featuresKnown, hasFeature),
 		RouterPort: server.EffectiveWorkloadRouterPort(),
+
+		UserAgentsAllowed: server.UserAgentsAllowed,
 	}, nil
 }
 
@@ -437,5 +500,27 @@ func (s *Service) SetWorkloadKinds(ctx context.Context, principal auth.Token, id
 	// router port is open in the access policy only then.
 	s.workloadDocumentChanged(server.ID)
 	s.reconcilePolicyAsync(server.ID)
+	return s.serverDTO(ctx, principal, server)
+}
+
+// SetServerUserAgentsAllowed switches the server's user_agents_allowed opt-in
+// (personal agent templates) with the workload right on the server. The module
+// guard answers first; an unknown, role-less or unmanaged server is
+// ErrServerNotFound.
+func (s *Service) SetServerUserAgentsAllowed(ctx context.Context, principal auth.Token, id string, allowed bool) (ServerDTO, error) {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return ServerDTO{}, err
+	}
+	server, err := s.authorizeWorkloadServer(ctx, principal, id)
+	if err != nil {
+		return ServerDTO{}, err
+	}
+	if err := s.routes.SetServerUserAgentsAllowed(ctx, server.ID, allowed); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return ServerDTO{}, ErrServerNotFound
+		}
+		return ServerDTO{}, err
+	}
+	server.UserAgentsAllowed = allowed
 	return s.serverDTO(ctx, principal, server)
 }

@@ -50,28 +50,41 @@ func (a mcpRouterAccess) Route(ctx context.Context, containerID string) (mcpgw.R
 	if routing.NormalizeWorkloadType(c.WorkloadType) != routing.WorkloadTypeMcp {
 		return mcpgw.RouterTarget{}, errors.New("mcp: the server's container definition is not of type mcp")
 	}
-	route, err := s.Portal.ContainerRoute(ctx, c)
+	target, err := s.workloadRouterTarget(ctx, c)
 	var unavailable *portal.ContainerUnavailableError
-	switch {
-	case errors.As(err, &unavailable):
+	if errors.As(err, &unavailable) {
 		return mcpgw.RouterTarget{}, &mcpgw.UnavailableError{Reason: unavailable.Reason}
-	case err != nil:
+	}
+	if err != nil {
+		return mcpgw.RouterTarget{}, err
+	}
+	target.AlwaysOn = a.alwaysOn(ctx, c)
+	return target, nil
+}
+
+// workloadRouterTarget resolves c to its agent's workload router exactly as
+// the container URL does (portal.ContainerRoute: the runnable checks, the
+// router address and the opened router token) over the container router
+// transport. A container that cannot be reached for a reason the gateway can
+// tell is a *portal.ContainerUnavailableError.
+func (s *Server) workloadRouterTarget(ctx context.Context, c routing.WorkloadContainer) (mcpgw.RouterTarget, error) {
+	route, err := s.Portal.ContainerRoute(ctx, c)
+	if err != nil {
 		return mcpgw.RouterTarget{}, err
 	}
 	base, err := url.Parse(route.BaseURL)
 	if err != nil || base.Host == "" {
-		return mcpgw.RouterTarget{}, &mcpgw.UnavailableError{Reason: portal.ContainerUnavailableAgentOffline}
+		return mcpgw.RouterTarget{}, &portal.ContainerUnavailableError{Reason: portal.ContainerUnavailableAgentOffline}
 	}
 	tr, err := s.containerRouterClient().transport(ctx, portal.StorageListenerTarget{TLS: route.TLS, ServerName: route.ServerName})
 	if err != nil {
-		return mcpgw.RouterTarget{}, &mcpgw.UnavailableError{Reason: portal.ContainerUnavailableAgentOffline}
+		return mcpgw.RouterTarget{}, &portal.ContainerUnavailableError{Reason: portal.ContainerUnavailableAgentOffline}
 	}
 	return mcpgw.RouterTarget{
 		BaseURL:     strings.TrimSuffix(route.BaseURL, "/") + "/c/" + c.ID,
 		Token:       route.Token,
 		Client:      &http.Client{Transport: tr},
 		StartBudget: s.containerHeaderBudget(c),
-		AlwaysOn:    a.alwaysOn(ctx, c),
 	}, nil
 }
 

@@ -486,6 +486,9 @@ type UserGroupMemberDTO struct {
 	CanManageVendorAccounts  bool `json:"can_manage_vendor_accounts"`
 	CanManageStorageServers  bool `json:"can_manage_storage_servers"`
 	CanManageWorkloadServers bool `json:"can_manage_workload_servers"`
+	// CanCreateOwnAgents is the row's stored own-agents right (migration 158),
+	// false for a non-manager row.
+	CanCreateOwnAgents bool `json:"can_create_own_agents"`
 }
 
 // isAdminRole reports whether role can own/manage/be-promoted-into an admin
@@ -1554,6 +1557,7 @@ func (s *Service) GroupMembers(ctx context.Context, principal auth.Token, groupI
 			CanManageVendorAccounts:  p.CanManageVendorAccounts,
 			CanManageStorageServers:  p.CanManageStorageServers,
 			CanManageWorkloadServers: p.CanManageWorkloadServers,
+			CanCreateOwnAgents:       p.CanCreateOwnAgents,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1607,6 +1611,9 @@ type ManagerPermissions struct {
 	CanManageVendorAccounts  bool
 	CanManageStorageServers  bool
 	CanManageWorkloadServers bool
+	// CanCreateOwnAgents is the user right behind personal agent templates:
+	// off by default and never implied by another flag or by ownership.
+	CanCreateOwnAgents bool
 }
 
 // PromoteManager promotes userID to co-manager of groupID (owner/system_admin
@@ -1647,7 +1654,7 @@ func (s *Service) PromoteManager(ctx context.Context, principal auth.Token, grou
 		UserID: userID, CanManageUsers: perms.CanManageUsers, CanManageGroup: perms.CanManageGroup,
 		CanManageServers: perms.CanManageServers, CanManageServices: perms.CanManageServices, CanManageResources: perms.CanManageResources,
 		CanManageVendorAccounts: perms.CanManageVendorAccounts, CanManageStorageServers: perms.CanManageStorageServers,
-		CanManageWorkloadServers: perms.CanManageWorkloadServers,
+		CanManageWorkloadServers: perms.CanManageWorkloadServers, CanCreateOwnAgents: perms.CanCreateOwnAgents,
 	})
 }
 
@@ -1669,7 +1676,7 @@ func (s *Service) SetManagerPermissions(ctx context.Context, principal auth.Toke
 		UserID: userID, CanManageUsers: perms.CanManageUsers, CanManageGroup: perms.CanManageGroup,
 		CanManageServers: perms.CanManageServers, CanManageServices: perms.CanManageServices, CanManageResources: perms.CanManageResources,
 		CanManageVendorAccounts: perms.CanManageVendorAccounts, CanManageStorageServers: perms.CanManageStorageServers,
-		CanManageWorkloadServers: perms.CanManageWorkloadServers,
+		CanManageWorkloadServers: perms.CanManageWorkloadServers, CanCreateOwnAgents: perms.CanCreateOwnAgents,
 	}); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return ErrGroupCandidateInvalid

@@ -60,9 +60,10 @@ type groupManagerRequest struct {
 	CanManageVendorAccounts  bool   `json:"can_manage_vendor_accounts"`
 	CanManageStorageServers  bool   `json:"can_manage_storage_servers"`
 	CanManageWorkloadServers bool   `json:"can_manage_workload_servers"`
+	CanCreateOwnAgents       bool   `json:"can_create_own_agents"`
 }
 
-// perms projects the eight permission flags onto the portal's ManagerPermissions
+// perms projects the nine permission flags onto the portal's ManagerPermissions
 // (the wire fields and their JSON tags are unchanged).
 func (r groupManagerRequest) perms() portal.ManagerPermissions {
 	return portal.ManagerPermissions{
@@ -74,6 +75,7 @@ func (r groupManagerRequest) perms() portal.ManagerPermissions {
 		CanManageVendorAccounts:  r.CanManageVendorAccounts,
 		CanManageStorageServers:  r.CanManageStorageServers,
 		CanManageWorkloadServers: r.CanManageWorkloadServers,
+		CanCreateOwnAgents:       r.CanCreateOwnAgents,
 	}
 }
 

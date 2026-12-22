@@ -547,7 +547,7 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 
 ## 10. Hosted web search: the token setting
 
-Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-153-migrations)):
+Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-158-migrations)):
 the id of one built-in web search server, empty = off. It is stored without a foreign key and is independent of the
 token's `mcp_access`. Saving a changed value requires an enabled, granted server of kind `builtin_web_search`
 (`token.mcp_server_not_granted` / `token.hosted_web_search_kind_invalid`, both 400, on create and update of user and
@@ -889,7 +889,7 @@ The client's own credential (API token or OAuth token) never reaches the contain
   stays editable, and the workload document fails to derive rather than emit its container without
   the `OP_GATEWAY_*` environment.
 - **Keys.** ES256 (P-256) keys in `mcp_signing_keys` ([migration
-  150](../reference/data-model.md#4-migration-history-153-migrations)); the PKCS#8 PEM is sealed
+  150](../reference/data-model.md#4-migration-history-158-migrations)); the PKCS#8 PEM is sealed
   (`enc:`, [Security §13](security-auth-rbac.md#13-secrets-at-rest)), the public half is stored as JWK
   JSON, and the key id is the RFC 7638 thumbprint. `activate_at` is when a key starts signing; the first
   key is created when a `jwt` server first needs one. **Scheduled rotation** (a daily check,
@@ -1541,3 +1541,30 @@ that is gone shows as such, without the buttons. The API Tokens page lists the c
 applications with Disconnect (`ConnectedAppsSection`), and a token's edit dialog lists the connections
 that inherit from it (`TokenOAuthConnections`). The Users table's connections column is hidden until
 the admin shows it.
+
+## 18. Run tokens on `/mcp` and approval for agents
+
+An agent reaches `/mcp` with its **run token** (`opagt_…`, [Agent Workloads §6](agent-workloads.md#6-run-tokens),
+[ADR-176](../09-architecture-decisions.md#adr-176--agents-use-the-gateway-under-per-session-run-tokens-bound-to-a-parent-token-and-the-workload-servers-address)).
+`/mcp` is one of the five prefixes a run token is valid on (`/v1/`, `/mcp`, `/vault/v1/`, `/git/`, `/broker/`).
+
+- **Principal.** The run token resolves to its **parent** API token, read live, so the effective set is the
+  parent's (its `mcp_access` and server selection). The gateway offers the `gateway` MCP server to the agent
+  only when the parent's `mcp_access` is not `none`. A refusal of any kind is the same `401` as an unknown
+  bearer. The open streams are re-checked like any other (60 s), and a locked parent also cancels a waiting
+  approval.
+- **Accounting.** The call record carries `agent_session_id` (`mcp_tool_calls.agent_session_id`); no arguments or
+  results are stored, as for every call.
+- **Approval.** A `tools/call` under a run token to a server whose effective `approval` is `required` does not
+  run at once. `/mcp` asks the session hub, which raises a gateway permission request in the session (portal
+  card and `session/request_permission` to external frontends, first answer wins; options allow once, allow
+  always for this server and tool for the rest of the session, reject once). The tool arguments shown are
+  limited to 16 KiB. Outcomes: allowed runs the call; rejected, `approval: auto_reject` on the template, or a
+  task run with no frontend after `task_permission_wait_seconds` is the tool error `denied_by_user`; a cancelled
+  turn, an ended session or a gone caller is `canceled`; no decision within the template's
+  `approval_wait_seconds` (default 3300, 60 to 3500) is `approval_timeout`. A call that is never answered
+  cannot outlive the agent's tool timeout, which the gateway raises to 3600 s for the Codex reference agent
+  ([Agent Workloads §11](agent-workloads.md#11-codex-specifics)). The response is held open with no write
+  deadline; if the agent drops the request, the card is withdrawn in every frontend.
+- **Unchanged:** servers with `approval: auto`, every call outside an agent session, and the portal chat's own
+  loop ([§16.3](#163-approval)).

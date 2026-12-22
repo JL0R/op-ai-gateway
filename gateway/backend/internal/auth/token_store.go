@@ -98,6 +98,14 @@ type Token struct {
 	// McpAccess mirrors the token record's MCP access setting (none, all or
 	// selected) — see store.TokenRecord. Read it through EffectiveMcpAccess.
 	McpAccess string
+	// AgentAccess mirrors the token record's agent access setting (none, all or
+	// selected). Read it through EffectiveAgentAccess.
+	AgentAccess string
+	// AgentSessionID is set only on the principal a run token (opagt_...)
+	// resolves to: the id of the agent session it belongs to. The token is
+	// otherwise the parent's, so limits and scopes are the parent's; the field
+	// only attributes usage and MCP calls to the session. Never stored.
+	AgentSessionID string
 	// HostedWebSearchServerID mirrors the token record's hosted web search
 	// setting: the web search MCP server the gateway runs for local-model
 	// requests; empty = off. Granted-ness is checked when it is used.
@@ -110,6 +118,22 @@ const (
 	McpAccessAll      = "all"
 	McpAccessSelected = "selected"
 )
+
+// The values of Token.AgentAccess.
+const (
+	AgentAccessNone     = "none"
+	AgentAccessAll      = "all"
+	AgentAccessSelected = "selected"
+)
+
+// EffectiveAgentAccess is the token's agent access setting; an empty value is
+// none.
+func (t Token) EffectiveAgentAccess() string {
+	if t.AgentAccess == "" {
+		return AgentAccessNone
+	}
+	return t.AgentAccess
+}
 
 // EffectiveMcpAccess is the token's MCP access setting; an empty value is
 // read as none.

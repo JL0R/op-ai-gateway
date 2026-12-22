@@ -219,6 +219,12 @@ export function workloadContainersApi(fetcher: Fetcher) {
         `/api/portal/servers/${encodeURIComponent(id)}/workload-router`,
         { method: 'PUT', body: { port } },
       ),
+    // The server opt-in for personal agent templates (user_agents_allowed).
+    setServerUserAgentsAllowed: (id: string, allowed: boolean) =>
+      request<PortalServer>(fetcher, `/api/portal/servers/${encodeURIComponent(id)}/user-agents`, {
+        method: 'PUT',
+        body: { allowed },
+      }),
     rotateServerWorkloadRouterToken: (id: string) =>
       requestNoContent(
         fetcher,

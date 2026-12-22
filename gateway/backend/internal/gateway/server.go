@@ -11,7 +11,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"op-ai-gateway/internal/account"
+	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
@@ -25,6 +28,7 @@ import (
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/tracing"
 	"op-ai-gateway/internal/usage"
@@ -184,6 +188,10 @@ type ServerDeps struct {
 	// /v1/decisions, and a decisions answer the gateway buffers. A value <= 0
 	// uses defaultDecisionsBodyBytes.
 	MaxDecisionsBodyBytes int
+	// BrokerMaxBytes caps one request body and one response body of the git and
+	// HTTP brokers (config OP_AI_GATEWAY_BROKER_MAX_BYTES). <= 0 uses
+	// defaultBrokerMaxBytes (2 GiB).
+	BrokerMaxBytes int64
 	// MaxChatAudioBytes is the total decoded PCM bytes (the audio itself, not its
 	// WAV headers) one chat run may store across its audio blobs when a long
 	// speech response is spread over several blobs (config
@@ -319,6 +327,11 @@ type ServerDeps struct {
 	// document: portal.Service.SetWorkloadContainerDocumentChangedHook, called
 	// once by cmd/gateway with the Server's PushWorkloadDocument.
 	SetWorkloadDocumentChangedHook func(func(serverID string))
+	// SetAgentInstancesDroppedHook is the same conduit for a definition write
+	// that drops an agent container's live instances:
+	// portal.Service.SetAgentInstancesDroppedHook, called once by cmd/gateway
+	// with the Server's EndAgentSessionsInstanceLost.
+	SetAgentInstancesDroppedHook func(func(containerID string))
 	// SetMcpChangedHook is the same conduit for MCP list changes:
 	// portal.Service.SetMcpChangedHook, called once by cmd/gateway with the
 	// Server's NotifyMcpChanged.
@@ -542,11 +555,17 @@ type Server struct {
 	// mcpSearchTest runs the test search of POST /api/portal/mcp-servers/{id}/test.
 	mcpSearchTest      func(context.Context, mcpconf.WebSearchSettings) error
 	mcpRecheckInterval time.Duration
-	CaptureEnabled     func() bool
-	CaptureOverride    func() bool
-	Active             *activeRegistry
-	AppHealth          *AppHealthRegistry
-	AppImageOptions    *AppImageOptionsRegistry
+	// acpRecheckAfter replaces time.After for the /acp re-check cadence (tests).
+	acpRecheckAfter func(time.Duration) <-chan time.Time
+	// acpMaxInflight replaces the per-connection in-flight request cap (tests).
+	acpMaxInflight int
+	// acpOnClose is called after an /acp connection has detached everything (tests).
+	acpOnClose      func(*acpConn)
+	CaptureEnabled  func() bool
+	CaptureOverride func() bool
+	Active          *activeRegistry
+	AppHealth       *AppHealthRegistry
+	AppImageOptions *AppImageOptionsRegistry
 	// maxAudioTranscriptionBodyBytes is the multipart read cap of POST
 	// /v1/audio/transcriptions and of its /details twin, defaulted in New; a bare
 	// &Server{} leaves it 0, which transcriptionBodyLimit reads as the default.
@@ -753,6 +772,11 @@ type Server struct {
 	users              userLookup
 	// ChatRuns is the in-memory background chat-run registry (chat_runs.go).
 	ChatRuns *chatRunRegistry
+	// AgentHub owns the live agent sessions (internal/acphub); nil on a
+	// server without the portal and the routing store. agentRuns are the
+	// portal agent chat runs (agent_hub.go).
+	AgentHub  *acphub.Hub
+	agentRuns *agentRunRegistry
 	// ServerPerf is the in-memory per-server telemetry ring + SSE fan-out
 	// (server_perf.go); nil-safe.
 	ServerPerf *serverPerfRegistry
@@ -999,6 +1023,17 @@ type Server struct {
 	storageListenerOnce sync.Once
 	storageListener     *storageListenerClient
 
+	// The brokers (git_broker.go, http_broker.go). brokerMaxBytes caps one
+	// request body and one response body (0 = defaultBrokerMaxBytes);
+	// brokerDenyAddrs are the gateway's own listener addresses, refused even
+	// when an entry allows private addresses. The last three are test seams,
+	// nil in production: a resolver for the upstream dialer, a rewrite of the
+	// safefetch options (a loopback test server) and of the built upstream URL.
+	brokerMaxBytes   int64
+	brokerDenyAddrs  []netip.Addr
+	brokerResolver   safefetch.Resolver
+	brokerTransform  func(safefetch.Options) safefetch.Options
+	brokerRewriteURL func(*url.URL)
 	// containerRouter proxies container URLs to agent workload routers;
 	// built on first use (containerRouterClient), or set by a test.
 	// containerHeaderTimeout and containerRecheckInterval replace the header
@@ -1371,6 +1406,8 @@ func New(deps ServerDeps) *Server {
 		SessionMaxAge:               deps.SessionMaxAge,
 		PublicURL:                   deps.PublicURL,
 		trustedProxyHops:            deps.TrustedProxyHops,
+		brokerMaxBytes:              deps.BrokerMaxBytes,
+		brokerDenyAddrs:             safefetch.OwnAddrs(deps.ListenAddrs),
 		streamIdleTimeout:           deps.StreamIdleTimeout,
 		realtimeMaxSession:          realtimeMaxSession,
 		pushRuntimeConfigTimeout:    defaultPushRuntimeConfigTimeout,
@@ -1542,8 +1579,12 @@ func New(deps ServerDeps) *Server {
 		if deps.Routes != nil {
 			s.mcpMinter = newMcpMinter(deps.Portal, deps.PublicURL, nil)
 			s.mcp = newMCPGateway(deps.Portal, deps.Routes, newMCPBuiltins(deps.Cipher, client, deps.ListenAddrs, s.mcpImageOptions(deps.Routes, deps.Portal)),
-				s.imageEditBodyLimit(), time.Now, s.mcpRemoteOptions(deps.Routes, s.mcpMinter))
+				s.imageEditBodyLimit(), time.Now, s.mcpRemoteOptions(deps.Routes, s.mcpMinter), s.approveAgentToolCall)
 		}
+	}
+	s.agentRuns = newAgentRunRegistry()
+	if deps.Portal != nil && deps.Routes != nil {
+		s.AgentHub = acphub.New(s.newAgentHubDeps())
 	}
 	return s
 }
@@ -1824,6 +1865,14 @@ func (s *Server) serveWith(w http.ResponseWriter, r *http.Request, mux http.Hand
 		// NetBird mesh when netbird_only is on.
 		writeJSON(handler, http.StatusForbidden, apierror.Response("netbird.only",
 			"agent endpoint is restricted to the NetBird network", ""))
+	case public && strings.HasPrefix(r.URL.Path, pathGitBroker):
+		// Like the container URL: the remainder is checked by the broker itself
+		// (400 broker.bad_path), so ServeMux must not clean or redirect it first.
+		r.Pattern = pathGitBroker
+		s.handleGitBroker(handler, r)
+	case public && strings.HasPrefix(r.URL.Path, pathHTTPBroker):
+		r.Pattern = pathHTTPBroker
+		s.handleHTTPBroker(handler, r)
 	case public && strings.HasPrefix(r.URL.Path, containerPathPrefix):
 		// The container URL's remainder is forwarded verbatim ("//", "." and
 		// ".." included; the slug is validated, so nothing escapes
@@ -2017,9 +2066,22 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/storage/enabled", s.handlePortalStorageModuleEnabled)
 	s.mux.HandleFunc("/api/portal/workload/enabled", s.handlePortalWorkloadModuleEnabled)
 	s.mux.HandleFunc("/api/portal/mcp/enabled", s.handlePortalMcpModuleEnabled)
+	s.mux.HandleFunc("/api/portal/agents/enabled", s.handlePortalAgentsModuleEnabled)
+	s.mux.HandleFunc(pathPortalAgents, s.handlePortalAgents)
+	s.mux.HandleFunc(pathPortalAgents+"/", s.handlePortalAgentItem)
+	// Registered explicitly so the longer pattern wins over /agents/{id}.
+	s.mux.HandleFunc(pathPortalAgentSessions, s.handlePortalAgentSessions)
+	s.mux.HandleFunc(pathPortalAgentSessions+"/", s.handlePortalAgentSessionItem)
 	s.mux.HandleFunc("/api/portal/mcp-servers", s.handlePortalMcpServers)
 	s.mux.HandleFunc("/api/portal/mcp-servers/", s.handlePortalMcpServerItem)
 	s.mux.HandleFunc("/api/portal/me/mcp-servers", s.handlePortalMyMcpServers)
+	s.mux.HandleFunc("/api/portal/me/vault-entries", s.handlePortalMyVaultEntries)
+	s.mux.HandleFunc("/api/portal/me/agent-servers", s.handlePortalMyAgentServers)
+	s.mux.HandleFunc(pathPortalMyVault, s.handlePortalMyVault)
+	s.mux.HandleFunc(pathPortalMyVault+"/", s.handlePortalMyVaultItem)
+	s.mux.HandleFunc(pathPortalVault, s.handlePortalSharedVault)
+	s.mux.HandleFunc(pathPortalVault+"/", s.handlePortalSharedVaultItem)
+	s.mux.HandleFunc(pathVaultEntries, s.handleVaultRelease)
 	s.mux.HandleFunc(pathPortalMyMcpConnections, s.handlePortalMyMcpConnections)
 	s.mux.HandleFunc(pathPortalMyMcpConnections+"/", s.handlePortalMyMcpConnection)
 	// Public requests reach the container proxy straight from serveWith,
@@ -2050,6 +2112,8 @@ func (s *Server) routes() {
 	// no route for it). handleMCP lifts the write deadlines itself.
 	s.mux.HandleFunc("/mcp", s.handleMCP)
 	s.mux.HandleFunc("/mcp/", s.handleMCP)
+	// The external ACP endpoint: a WebSocket, bearer-only, public mux alone.
+	s.mux.HandleFunc(acpPathPrefix, s.handleACP)
 	s.mux.HandleFunc("/api/portal/storage-servers", s.handlePortalStorageServers)
 	s.mux.HandleFunc("/api/portal/workload-servers", s.handlePortalWorkloadServers)
 	s.mux.HandleFunc(pathPortalWorkloadContainers, s.handlePortalWorkloadContainers)
@@ -2209,16 +2273,25 @@ func (s *Server) gatedAgentRoute(h http.HandlerFunc, gate func(context.Context) 
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (auth.Token, bool) {
-	return s.authenticateCredential(w, r.Header.Get("Authorization"))
+	return s.authenticateCredential(w, r, r.Header.Get("Authorization"))
 }
 
 // authenticateCredential resolves credential, an Authorization header value, to
 // its token through the one token-resolution path (Tokens.LookupBearer), or
-// answers 401 auth.invalid_token.
-func (s *Server) authenticateCredential(w http.ResponseWriter, credential string) (auth.Token, bool) {
+// answers 401 auth.invalid_token. A run token (opagt_...) resolves to its
+// parent token through resolveRunBearer, which also holds the path gate and
+// the address binding; every refusal there is the same 401 as an unknown bearer.
+func (s *Server) authenticateCredential(w http.ResponseWriter, r *http.Request, credential string) (auth.Token, bool) {
 	if s.Tokens == nil {
 		writeJSON(w, http.StatusUnauthorized, apierror.Response("auth.invalid_token", "invalid bearer token", ""))
 		return auth.Token{}, false
+	}
+	if token, handled, err := s.resolveRunBearer(r.Context(), r, credential); handled {
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, apierror.Response("auth.invalid_token", "invalid bearer token", ""))
+			return auth.Token{}, false
+		}
+		return token, true
 	}
 	token, ok := s.Tokens.LookupBearer(credential)
 	if !ok {
@@ -2264,7 +2337,7 @@ func anthropicCredential(h http.Header) string {
 // the principal is resolved from anthropicCredential (bearer, or x-api-key when
 // the request has no Authorization header) and must carry at least one of scopes.
 func (s *Server) requireAnthropicAnyScope(w http.ResponseWriter, r *http.Request, scopes ...string) (auth.Token, bool) {
-	token, ok := s.authenticateCredential(w, anthropicCredential(r.Header))
+	token, ok := s.authenticateCredential(w, r, anthropicCredential(r.Header))
 	if !ok {
 		return auth.Token{}, false
 	}

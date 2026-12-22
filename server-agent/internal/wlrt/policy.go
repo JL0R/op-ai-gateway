@@ -51,6 +51,16 @@ type ContainerSpec struct {
 	MaxInstances int    `json:"max_instances"`
 }
 
+// normalizeAgent makes an agent definition what the runtime treats it as: a
+// stdio container without a port that is always per-instance. The fields are
+// not part of the gateway's hash of an agent definition, so the spec hash
+// stays as sent.
+func (s *ContainerSpec) normalizeAgent() {
+	if s.WorkloadType == WorkloadTypeAgent {
+		s.Transport, s.PerUser, s.Port = TransportStdio, true, nil
+	}
+}
+
 var digestRe = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
 
 // repository strips the digest and any tag, then normalises the Docker Hub

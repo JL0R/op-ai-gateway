@@ -150,6 +150,9 @@ export type GroupMember = {
   can_manage_storage_servers: boolean;
   // Same for the workload-server flag (portal.UserGroupMemberDTO).
   can_manage_workload_servers: boolean;
+  // This row's stored own-agents right (personal agent templates; false for a
+  // non-manager row). Mirrors portal.UserGroupMemberDTO.CanCreateOwnAgents.
+  can_create_own_agents: boolean;
 };
 
 // POST /api/portal/groups body.
@@ -191,6 +194,7 @@ type ManagerPerms = {
   canManageVendorAccounts: boolean;
   canManageStorageServers: boolean;
   canManageWorkloadServers: boolean;
+  canCreateOwnAgents: boolean;
 };
 
 // Default for promoteManager's `perms` param -- see its comment below.
@@ -204,6 +208,7 @@ const DEFAULT_MANAGER_PERMS: ManagerPerms = {
   // A new write right is granted explicitly, never by default.
   canManageStorageServers: false,
   canManageWorkloadServers: false,
+  canCreateOwnAgents: false,
 };
 
 export function groupsApi(fetcher: Fetcher) {
@@ -285,6 +290,7 @@ export function groupsApi(fetcher: Fetcher) {
           can_manage_vendor_accounts: perms.canManageVendorAccounts,
           can_manage_storage_servers: perms.canManageStorageServers,
           can_manage_workload_servers: perms.canManageWorkloadServers,
+          can_create_own_agents: perms.canCreateOwnAgents,
         },
       }),
     demoteManager: (id: string, userId: string) =>
@@ -312,6 +318,7 @@ export function groupsApi(fetcher: Fetcher) {
         canManageVendorAccounts: boolean;
         canManageStorageServers: boolean;
         canManageWorkloadServers: boolean;
+        canCreateOwnAgents: boolean;
       },
     ) =>
       request<{ ok: boolean }>(
@@ -328,6 +335,7 @@ export function groupsApi(fetcher: Fetcher) {
             can_manage_vendor_accounts: perms.canManageVendorAccounts,
             can_manage_storage_servers: perms.canManageStorageServers,
             can_manage_workload_servers: perms.canManageWorkloadServers,
+            can_create_own_agents: perms.canCreateOwnAgents,
           },
         },
       ),

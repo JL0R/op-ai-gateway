@@ -68,6 +68,7 @@ type errRow struct {
 var sharedErrorMap = []errRow{
 	{err: portal.ErrStorageModuleDisabled, status: http.StatusConflict, code: codeStorageModuleDisabled, msg: msgStorageModuleDisabled},
 	{err: portal.ErrWorkloadModuleDisabled, status: http.StatusConflict, code: codeWorkloadModuleDisabled, msg: msgWorkloadModuleDisabled},
+	{err: portal.ErrAgentsModuleDisabled, status: http.StatusConflict, code: codeAgentsModuleDisabled, msg: msgAgentsModuleDisabled},
 	{err: portal.ErrMcpModuleDisabled, status: http.StatusConflict, code: codeMcpModuleDisabled, msg: msgMcpModuleDisabled},
 	{err: portal.ErrMcpServerNotFound, status: http.StatusNotFound, code: "mcp.server_not_found", msg: "MCP server not found"},
 	{err: portal.ErrMcpSlugInvalid, status: http.StatusBadRequest, code: "mcp.slug_invalid", msg: "the slug must be 2 to 32 lowercase letters, digits or hyphens"},
@@ -79,7 +80,9 @@ var sharedErrorMap = []errRow{
 	{err: mcpconf.ErrDomainInvalid, status: http.StatusBadRequest, code: "mcp.domain_invalid", msg: "a domain must be a bare host with an optional path prefix (no scheme, port, wildcard or credentials)"},
 	{err: mcpconf.ErrSettingsInvalid, status: http.StatusBadRequest, code: "mcp.settings_invalid", msg: "the settings are malformed or a value is out of range"},
 	{err: portal.ErrContainerMcpNotLinkable, status: http.StatusBadRequest, code: "container.mcp_not_linkable", msg: "a container of workload type mcp is reached only through /mcp and cannot be linked into a resource group"},
-	{err: portal.ErrContainerWorkloadTypeInvalid, status: http.StatusBadRequest, code: "container.workload_type_invalid", msg: "workload_type must be generic or mcp"},
+	{err: portal.ErrContainerWorkloadTypeInvalid, status: http.StatusBadRequest, code: "container.workload_type_invalid", msg: "workload_type must be generic, mcp or agent"},
+	{err: portal.ErrContainerAgentNotLinkable, status: http.StatusBadRequest, code: "container.agent_not_linkable", msg: "a container of workload type agent is provisioned through its agent template and cannot be linked into a resource group"},
+	{err: portal.ErrContainerAgentModeInvalid, status: http.StatusBadRequest, code: "container.agent_mode_invalid", msg: "an agent container is always on_demand and has no port"},
 	{err: portal.ErrMcpAgentUnsupported, status: http.StatusBadRequest, code: "mcp.agent_unsupported", msg: "the server's agent does not support MCP servers in containers; update the agent"},
 	{err: portal.ErrMcpContainerNotMcp, status: http.StatusBadRequest, code: "mcp.container_not_mcp", msg: "the container definition must have workload type mcp"},
 	{err: portal.ErrMcpContainerInUse, status: http.StatusBadRequest, code: "mcp.container_in_use", msg: "this container definition already runs another MCP server (one definition is one MCP server)"},

@@ -17,6 +17,9 @@ import { messages, type Locale } from '../../i18n';
 // bare defaults.
 function makeStore(overrides: Partial<ChatStore> = {}): ChatStore {
   return {
+    agentTemplateId: '',
+    markAgentChat: () => {},
+    agentApi: null,
     messages: [],
     streaming: false,
     runningChatIds: new Set(),

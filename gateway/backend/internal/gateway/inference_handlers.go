@@ -667,7 +667,7 @@ func (s *Server) inferenceGate(w http.ResponseWriter, r *http.Request, token aut
 		writeModelNotAllowed(w)
 		return preflight{}, true
 	}
-	si := extractClientSession(r.Header, raw, shape.endpoint)
+	si := extractClientSession(r.Header, raw, shape.endpoint).forAgentSession(token)
 	req.SessionID = si.ExplicitHeader
 	req.ClientSessionID = si.ClientSession
 	req.SessionSource = si.Source

@@ -34,3 +34,4 @@ gateway/backend/gateway
 # editor files
 .idea/
 .vscode/
+/bin/

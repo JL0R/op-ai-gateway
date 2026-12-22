@@ -1043,6 +1043,15 @@ func (s *Server) realtimeGrantHolds(ctx context.Context, grant realtimeGrant) bo
 	}
 	header := grant.authReq.Header.Get("Authorization")
 	var token auth.Token
+	if rt, handled, err := s.resolveRunBearer(ctx, grant.authReq, header); handled {
+		switch {
+		case errors.Is(err, auth.ErrBearerRefused):
+			return false
+		case err != nil:
+			return realtimeRecheckReadFailed(ctx, "token re-read", "token", grant.token.ID, err)
+		}
+		return rt.ID == grant.token.ID && hasAnyScope(rt, realtimeScopes)
+	}
 	if rechecker, ok := s.Tokens.(auth.BearerRechecker); ok {
 		var err error
 		token, err = rechecker.RecheckBearer(ctx, header)

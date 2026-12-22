@@ -65,7 +65,7 @@ func TestConformanceWorkloadEnergyAddAndUpsert(t *testing.T) {
 			t.Fatalf("next minute = %+v, %v; want non-nil empty", empty, err)
 		}
 
-		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_a", min0, 0.5, 0.2, routing.WorkloadEnergyMeasured); err != nil {
+		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_a", "", min0, 0.5, 0.2, routing.WorkloadEnergyMeasured); err != nil {
 			t.Fatalf("price: %v", err)
 		}
 		add(routing.WorkloadEnergyBucket{ContainerID: "wc_a", ServerID: "srv_w", BucketStart: min0, CPUSeconds: 1, HostBusySeconds: 1})
@@ -120,13 +120,13 @@ func TestConformanceWorkloadEnergyUnpricedAndPrice(t *testing.T) {
 			t.Fatalf("limit 2 = %v, %v", keys(limited), err)
 		}
 
-		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_a", min0, 1.25, 0.75, routing.WorkloadEnergyEstimated); err != nil {
+		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_a", "", min0, 1.25, 0.75, routing.WorkloadEnergyEstimated); err != nil {
 			t.Fatalf("price: %v", err)
 		}
-		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_b", min0.Add(time.Minute), 0, 0, routing.WorkloadEnergyUnpriced); err != nil {
+		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_b", "", min0.Add(time.Minute), 0, 0, routing.WorkloadEnergyUnpriced); err != nil {
 			t.Fatalf("stamp unpriced: %v", err)
 		}
-		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_nope", min0, 1, 1, routing.WorkloadEnergyMeasured); err != nil {
+		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_nope", "", min0, 1, 1, routing.WorkloadEnergyMeasured); err != nil {
 			t.Fatalf("unknown bucket price = %v, want nil", err)
 		}
 		got, err = s.UnpricedWorkloadEnergyBuckets(ctx, time.Time{}, min0.Add(time.Hour), 0)
@@ -176,7 +176,7 @@ func TestConformanceWorkloadEnergyDaily(t *testing.T) {
 				t.Fatalf("add: %v", err)
 			}
 			if r.price {
-				if err := s.PriceWorkloadEnergyBucket(ctx, "wc_a", r.at, r.wh, r.marg, r.source); err != nil {
+				if err := s.PriceWorkloadEnergyBucket(ctx, "wc_a", "", r.at, r.wh, r.marg, r.source); err != nil {
 					t.Fatalf("price: %v", err)
 				}
 			}
@@ -233,7 +233,7 @@ func TestConformanceWorkloadEnergyUnpricedAfter(t *testing.T) {
 				t.Fatalf("add: %v", err)
 			}
 		}
-		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_b", min0, 1, 1, routing.WorkloadEnergyMeasured); err != nil {
+		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_b", "", min0, 1, 1, routing.WorkloadEnergyMeasured); err != nil {
 			t.Fatalf("price: %v", err)
 		}
 		keys := func(bs []routing.WorkloadEnergyBucket) []string {
@@ -245,7 +245,7 @@ func TestConformanceWorkloadEnergyUnpricedAfter(t *testing.T) {
 		}
 		page := func(after time.Time, afterID string, limit int) []string {
 			t.Helper()
-			got, err := s.UnpricedWorkloadEnergyBucketsAfter(ctx, after, afterID, min0.Add(time.Minute), limit)
+			got, err := s.UnpricedWorkloadEnergyBucketsAfter(ctx, after, afterID, "", min0.Add(time.Minute), limit)
 			if err != nil {
 				t.Fatalf("after: %v", err)
 			}
@@ -294,6 +294,70 @@ func TestConformanceWorkloadEnergySurvivesContainerDelete(t *testing.T) {
 		}
 		if days, err := s.WorkloadEnergyDaily(ctx, "wc_a", now.Add(-time.Hour), now.Add(time.Hour)); err != nil || len(days) != 1 {
 			t.Fatalf("daily after delete = %+v, %v", days, err)
+		}
+	})
+}
+
+// TestConformanceWorkloadEnergyPerInstance pins the instance key: a bucket is
+// (container, instance key, minute), so the container's own bucket and each
+// instance's stay apart on add, listing, paging and pricing; a container's
+// daily total sums all of them.
+func TestConformanceWorkloadEnergyPerInstance(t *testing.T) {
+	min0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		add := func(key string, at time.Time, cpu float64) {
+			t.Helper()
+			if err := s.AddWorkloadEnergyCPU(ctx, routing.WorkloadEnergyBucket{
+				ContainerID: "wc_a", InstanceKey: key, ContainerName: "Alpha", ServerID: "srv_w", ServerName: "Worker",
+				BucketStart: at, CPUSeconds: cpu, HostBusySeconds: 10,
+			}); err != nil {
+				t.Fatalf("add %q: %v", key, err)
+			}
+		}
+		add("", min0, 1)
+		add("k1", min0, 2)
+		add("k2", min0, 4)
+		add("k1", min0.Add(10*time.Second), 0.5) // the same minute: adds up
+
+		got, err := s.WorkloadEnergyBuckets(ctx, "srv_w", min0, min0.Add(time.Minute))
+		if err != nil || len(got) != 3 {
+			t.Fatalf("buckets = %+v, %v; want 3", got, err)
+		}
+		for i, want := range []struct {
+			key string
+			cpu float64
+		}{{"", 1}, {"k1", 2.5}, {"k2", 4}} {
+			if got[i].InstanceKey != want.key || !nearlyEqual(got[i].CPUSeconds, want.cpu) {
+				t.Fatalf("bucket %d = %+v, want key %q cpu %v", i, got[i], want.key, want.cpu)
+			}
+		}
+		// Pricing addresses one instance's bucket only.
+		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_a", "k1", min0, 2, 1, routing.WorkloadEnergyMeasured); err != nil {
+			t.Fatalf("price: %v", err)
+		}
+		page, err := s.UnpricedWorkloadEnergyBucketsAfter(ctx, min0, "wc_a", "", min0, 10)
+		if err != nil || len(page) != 1 || page[0].InstanceKey != "k2" {
+			t.Fatalf("page after (wc_a, \"\") = %+v, %v; want only the unpriced k2 (k1 is priced, the own bucket is not after the cursor)", page, err)
+		}
+		if page, err = s.UnpricedWorkloadEnergyBucketsAfter(ctx, min0, "wc_a", "k2", min0, 10); err != nil || len(page) != 0 {
+			t.Fatalf("page after k2 = %+v, %v; want empty", page, err)
+		}
+		if page, err = s.UnpricedWorkloadEnergyBucketsAfter(ctx, min0, "", "", min0, 10); err != nil || len(page) != 2 || page[0].InstanceKey != "" || page[1].InstanceKey != "k2" {
+			t.Fatalf("page from the start = %+v, %v; want the own bucket then k2", page, err)
+		}
+		// The daily total is the container's sum over its own bucket and every instance.
+		for _, key := range []string{"", "k2"} {
+			if err := s.PriceWorkloadEnergyBucket(ctx, "wc_a", key, min0, 1, 0.5, routing.WorkloadEnergyMeasured); err != nil {
+				t.Fatalf("price %q: %v", key, err)
+			}
+		}
+		daily, err := s.WorkloadEnergyDaily(ctx, "wc_a", min0.Truncate(24*time.Hour), min0.Add(24*time.Hour))
+		if err != nil || len(daily) != 1 {
+			t.Fatalf("daily = %+v, %v", daily, err)
+		}
+		if d := daily[0]; !nearlyEqual(d.CPUSeconds, 7.5) || !nearlyEqual(d.EnergyWh, 4) || d.EnergySource != routing.WorkloadEnergyMeasured || d.InstanceKey != "" {
+			t.Fatalf("daily = %+v, want cpu 7.5, 4 Wh, measured, no instance key", d)
 		}
 	})
 }

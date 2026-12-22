@@ -128,6 +128,30 @@ type Options struct {
 	Now                 func() time.Time
 	Settings            func(routing.McpServer) (callsPerMinute int, approval string)
 	Remote              *RemoteOptions
+	// Approval, when set, is asked before a tools/call of an agent session (a principal
+	// whose token carries an AgentSessionID) to a server whose approval setting is
+	// required runs. See ApprovalFunc.
+	Approval ApprovalFunc
+}
+
+// ApprovalFunc decides a tools/call that needs a person's approval. It blocks until there
+// is a decision and returns "" to let the call run, or the tool error code to answer it
+// with (ApprovalDenied, ApprovalCanceled or ApprovalTimeout). It must not return "" when
+// it cannot decide.
+type ApprovalFunc func(ctx context.Context, p Principal, srv routing.McpServer, tool string, args json.RawMessage) string
+
+// Tool error codes of an approval that did not allow the call.
+const (
+	ApprovalDenied   = "denied_by_user"
+	ApprovalCanceled = "canceled"
+	ApprovalTimeout  = "approval_timeout"
+)
+
+// approvalDetail is the hint that comes with an approval tool error.
+var approvalDetail = map[string]string{
+	ApprovalDenied:   "the user rejected this call",
+	ApprovalCanceled: "the call was canceled before a decision",
+	ApprovalTimeout:  "no decision in time; ask again",
 }
 
 // NamedTool is a tool as an in-process caller sees it: under its prefixed

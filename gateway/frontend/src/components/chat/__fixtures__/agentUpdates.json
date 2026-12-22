@@ -1,0 +1,180 @@
+[
+  {
+    "name": "agent_message_chunk",
+    "updates": [
+      { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Hel" } },
+      { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "lo" } }
+    ],
+    "changed": [true, true],
+    "turn": { "messages": [{ "role": "assistant", "content": "Hello" }] }
+  },
+  {
+    "name": "agent_thought_chunk",
+    "updates": [
+      { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "Thinking" } },
+      { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": " more" } },
+      { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Done" } }
+    ],
+    "changed": [true, true, true],
+    "turn": {
+      "messages": [{ "role": "assistant", "content": "Done", "reasoning": "Thinking more" }]
+    }
+  },
+  {
+    "name": "tool_call",
+    "updates": [
+      {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_1",
+        "title": "Read main.go",
+        "kind": "read",
+        "status": "pending",
+        "locations": [{ "path": "/workspace/repo/main.go", "line": 3 }],
+        "rawInput": { "path": "main.go" }
+      }
+    ],
+    "changed": [true],
+    "turn": {
+      "messages": [
+        {
+          "role": "assistant",
+          "content": "",
+          "agent_tool_calls": [
+            {
+              "id": "call_1",
+              "title": "Read main.go",
+              "kind": "read",
+              "status": "pending",
+              "locations": [{ "path": "/workspace/repo/main.go", "line": 3 }]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "tool_call_update",
+    "updates": [
+      {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_1",
+        "title": "Edit main.go",
+        "kind": "edit",
+        "status": "pending"
+      },
+      {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_1",
+        "status": "completed",
+        "content": [
+          { "type": "diff", "path": "/workspace/repo/main.go", "oldText": "a", "newText": "b" }
+        ]
+      }
+    ],
+    "changed": [true, true],
+    "turn": {
+      "messages": [
+        {
+          "role": "assistant",
+          "content": "",
+          "agent_tool_calls": [
+            {
+              "id": "call_1",
+              "title": "Edit main.go",
+              "kind": "edit",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "diff",
+                  "path": "/workspace/repo/main.go",
+                  "oldText": "a",
+                  "newText": "b"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "plan",
+    "updates": [
+      {
+        "sessionUpdate": "plan",
+        "entries": [{ "content": "Read the code", "priority": "high", "status": "in_progress" }]
+      },
+      { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Working" } },
+      {
+        "sessionUpdate": "plan",
+        "entries": [
+          { "content": "Read the code", "priority": "high", "status": "completed" },
+          { "content": "Fix the bug", "priority": "medium", "status": "pending" }
+        ]
+      }
+    ],
+    "changed": [true, true, true],
+    "turn": {
+      "messages": [
+        {
+          "role": "assistant",
+          "content": "Working",
+          "plan": [
+            { "content": "Read the code", "priority": "high", "status": "completed" },
+            { "content": "Fix the bug", "priority": "medium", "status": "pending" }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "user_message_chunk",
+    "updates": [
+      { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "First" } },
+      { "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": "From " } },
+      {
+        "sessionUpdate": "user_message_chunk",
+        "content": { "type": "text", "text": "another client" }
+      },
+      { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Second" } }
+    ],
+    "changed": [true, true, true, true],
+    "turn": {
+      "messages": [
+        { "role": "assistant", "content": "First" },
+        { "role": "user", "origin": "acp", "content": "From another client" },
+        { "role": "assistant", "content": "Second" }
+      ]
+    }
+  },
+  {
+    "name": "plan with empty entries",
+    "updates": [{ "sessionUpdate": "plan", "entries": [] }],
+    "changed": [true],
+    "turn": { "messages": [{ "role": "assistant", "content": "", "plan": [] }] }
+  },
+  {
+    "name": "text block with a non-string text is not applied",
+    "updates": [
+      { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": 5 } },
+      { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "ok" } }
+    ],
+    "changed": [false, true],
+    "turn": { "messages": [{ "role": "assistant", "content": "ok" }] }
+  },
+  {
+    "name": "session state kinds",
+    "updates": [
+      {
+        "sessionUpdate": "available_commands_update",
+        "availableCommands": [{ "name": "init", "description": "Init" }]
+      },
+      { "sessionUpdate": "current_mode_update", "currentModeId": "agent" },
+      { "sessionUpdate": "config_option_update", "configOptions": [] },
+      { "sessionUpdate": "session_info_update", "title": "Fix the bug" },
+      { "sessionUpdate": "usage_update", "used": 10, "size": 100 }
+    ],
+    "changed": [false, false, false, false, false],
+    "turn": { "messages": [] }
+  }
+]

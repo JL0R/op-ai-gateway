@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpjwt"
@@ -39,6 +40,7 @@ type API interface {
 	ReconcileWorkloadRouterPolicy(string)
 	SetServerWorkloadRouterPort(context.Context, auth.Token, string, int) (ServerDTO, error)
 	RotateServerWorkloadRouterToken(context.Context, auth.Token, string) error
+	SetServerUserAgentsAllowed(context.Context, auth.Token, string, bool) (ServerDTO, error)
 	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
 	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
@@ -338,6 +340,49 @@ type API interface {
 	SetVendorAccountAdminGroups(context.Context, auth.Token, string, []string) (VendorAccountDTO, error)
 	SetWorkloadKinds(context.Context, auth.Token, string, []routing.WorkloadKind) (ServerDTO, error)
 	ListWorkloadContainers(context.Context, auth.Token) ([]WorkloadContainerDTO, error)
+	CreateAgentTemplate(context.Context, auth.Token, AgentTemplateInput) (AgentTemplateDTO, error)
+	GetAgentTemplate(context.Context, auth.Token, string) (AgentTemplateDTO, error)
+	AgentTemplatesForManager(context.Context, auth.Token) ([]AgentTemplateDTO, error)
+	UpdateAgentTemplate(context.Context, auth.Token, string, AgentTemplateInput) (AgentTemplateDTO, error)
+	DeleteAgentTemplate(context.Context, auth.Token, string) error
+	SetAgentTemplateResourceGroups(context.Context, auth.Token, string, []string) (AgentTemplateDTO, error)
+	UsableAgentTemplates(context.Context, auth.Token) ([]AgentTemplateDTO, error)
+	MyVaultEntries(context.Context, auth.Token) ([]VaultEntryRefDTO, error)
+	MyAgentServers(context.Context, auth.Token) ([]AgentServerRefDTO, error)
+	ListVaultEntries(context.Context, auth.Token, bool) ([]VaultEntryDTO, error)
+	GetVaultEntry(context.Context, auth.Token, bool, string) (VaultEntryDTO, error)
+	CreateVaultEntry(context.Context, auth.Token, bool, VaultEntryInput) (VaultEntryDTO, error)
+	UpdateVaultEntry(context.Context, auth.Token, bool, string, VaultEntryInput) (VaultEntryDTO, error)
+	DeleteVaultEntry(context.Context, auth.Token, bool, string) error
+	SetVaultEntryAgents(context.Context, auth.Token, bool, string, []string) (VaultEntryDTO, error)
+	SetVaultEntryResourceGroups(context.Context, auth.Token, string, []string) (VaultEntryDTO, error)
+	VaultEntryLog(context.Context, auth.Token, bool, string, int) ([]VaultAccessDTO, error)
+	ReleaseOnDemand(context.Context, RunContext, string) (VaultReleaseDTO, error)
+	BrokerGit(context.Context, RunContext, string, string) (*BrokerCredential, error)
+	BrokerHTTP(context.Context, RunContext, string) (*BrokerCredential, error)
+	LogBrokerAccess(context.Context, *BrokerCredential, string, string, int64) error
+	TokenCoversTemplate(context.Context, auth.Token, string) bool
+	AgentTemplateUsable(context.Context, auth.Token, string) (routing.AgentTemplate, error)
+	PrepareAgentStart(context.Context, auth.Token, AgentStartInput) (AgentStartPlan, error)
+	AgentParentUsable(context.Context, routing.AgentSession) (bool, error)
+	AgentSessionMCP(context.Context, routing.AgentSession) bool
+	AgentInstanceEnv(context.Context, routing.AgentSession, string, string) (map[string]string, error)
+	MintRunToken(context.Context, routing.AgentSession, time.Duration) (string, error)
+	RunTokenPlain(context.Context, string) (string, error)
+	RevokeRunToken(context.Context, string) error
+	ListAgentSessions(context.Context, auth.Token, bool) ([]AgentSessionDTO, error)
+	TokenAgentSessions(context.Context, auth.Token, string) ([]AgentSessionDTO, error)
+	GetAgentSession(context.Context, auth.Token, string) (AgentSessionDTO, error)
+	AuthorizeAgentSessionStop(context.Context, auth.Token, string) (routing.AgentSession, error)
+	AgentChatSettings(context.Context, auth.Token, string) (ChatRunSettings, error)
+	BindAgentChat(context.Context, auth.Token, string, ChatRunSettings) error
+	CreateAgentChat(context.Context, auth.Token, string, ChatRunSettings) (string, error)
+	AgentChatAppendTurn(context.Context, string, acphub.ChatMessage) error
+	AgentChatCheckpoint(context.Context, string, acphub.ChatMessage) error
+	AgentChatCommit(context.Context, string, acphub.ChatMessage) error
+	AgentChatMarkInterrupted(context.Context, string) error
+	AgentChatMessages(context.Context, routing.AgentSession) ([]json.RawMessage, error)
+	AuthorizeACPTemplate(context.Context, auth.Token, string) (routing.AgentTemplate, error)
 	CreateWorkloadContainer(context.Context, auth.Token, WorkloadContainerRequest) (WorkloadContainerDTO, error)
 	UpdateWorkloadContainer(context.Context, auth.Token, string, WorkloadContainerRequest) (WorkloadContainerDTO, error)
 	DeleteWorkloadContainer(context.Context, auth.Token, string) error
@@ -396,6 +441,10 @@ type API interface {
 	RequireStorageModule(context.Context) error
 	WorkloadModuleEnabled(context.Context) (bool, error)
 	RequireWorkloadModule(context.Context) error
+	AgentsEnabled(context.Context) bool
+	RequireAgentsModule(context.Context) error
+	CanCreateOwnAgents(context.Context, string) (bool, error)
+	CanManageAgentTemplates(context.Context, auth.Token) (bool, error)
 	RequireMirrorModule(context.Context) error
 	VendorAccountsEnabled(context.Context) bool
 	VendorAccountsForRouting(context.Context, auth.Token) ([]routing.VendorAccount, error)
@@ -441,6 +490,7 @@ type API interface {
 	RegisterOAuthClient(context.Context, OAuthRegisterRequest, string) (OAuthClientDTO, error)
 	RequireMcpModule(context.Context) error
 	ResolveOAuthAccessToken(context.Context, string, string) (auth.Token, OAuthContext, error)
+	ResolveRunToken(context.Context, string) (auth.Token, RunContext, error)
 	ResolveOAuthClient(context.Context, string, string) (routing.OAuthClient, error)
 	ResourceGroupMcpServerCandidates(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
 	RevokeOAuthToken(context.Context, string, string) error

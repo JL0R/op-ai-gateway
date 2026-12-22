@@ -547,7 +547,7 @@ func TestMCPBuiltinsDenyOwnListenAddrsInWebFetch(t *testing.T) {
 // version because newMCPGateway never set one.
 func TestMCPServerInfoCarriesAVersion(t *testing.T) {
 	e := newMCPEnv(t, nil)
-	e.srv.mcp = newMCPGateway(e.dir, routing.NewMemoryStore(), map[string]mcpgw.Builtin{mcpTestKind: fakeMCPBuiltin{}}, e.srv.imageEditBodyLimit(), nil, nil)
+	e.srv.mcp = newMCPGateway(e.dir, routing.NewMemoryStore(), map[string]mcpgw.Builtin{mcpTestKind: fakeMCPBuiltin{}}, e.srv.imageEditBodyLimit(), nil, nil, nil)
 	if e.srv.mcp == nil {
 		t.Fatal("newMCPGateway returned nil")
 	}

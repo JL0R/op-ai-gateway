@@ -19,6 +19,17 @@ import (
 // stdio relay and per-user instances).
 const AgentFeatureWorkloadMcp = "workload_mcp"
 
+// AgentFeatureWorkloadAgent is the feature an agent declares when it runs
+// agent definitions (workload_type agent: always per-instance stdio, instance
+// stop through DELETE /c/<id>/u/<key>, per-instance CPU in the sample).
+const AgentFeatureWorkloadAgent = "workload_agent"
+
+// agentWorkloadSupported reports whether the agent of serverID declared
+// workload_agent. An unknown declaration counts as unsupported.
+func (s *Service) agentWorkloadSupported(serverID string) bool {
+	return s.agentFeatures != nil && s.agentFeatures.Has(serverID, AgentFeatureWorkloadAgent)
+}
+
 // mcpServerForContainer is the MCP server running in the container, or false.
 func (s *Service) mcpServerForContainer(ctx context.Context, containerID string) (routing.McpServer, bool, error) {
 	srv, err := s.routes.McpServerByContainer(ctx, containerID)
@@ -96,6 +107,15 @@ func (s *Service) checkMcpContainerUpdate(ctx context.Context, previousType, pre
 		}
 		if len(linked) > 0 {
 			return ErrContainerMcpNotLinkable
+		}
+	}
+	if previousType != routing.WorkloadTypeAgent && next.WorkloadType == routing.WorkloadTypeAgent {
+		linked, err := s.routes.ResourceGroupsByContainer(ctx, next.ID)
+		if err != nil {
+			return err
+		}
+		if len(linked) > 0 {
+			return ErrContainerAgentNotLinkable
 		}
 	}
 	srv, found, err := s.mcpServerForContainer(ctx, next.ID)

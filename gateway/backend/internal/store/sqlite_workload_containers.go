@@ -336,3 +336,13 @@ func (s *SQLStore) SetServerWorkloadRouter(ctx context.Context, serverID string,
 	}
 	return requireAffected(res)
 }
+
+// SetServerUserAgentsAllowed writes only the user_agents_allowed opt-in. An
+// unknown server is ErrNotFound.
+func (s *SQLStore) SetServerUserAgentsAllowed(ctx context.Context, serverID string, allowed bool) error {
+	res, err := s.exec(ctx, `update ai_servers set user_agents_allowed = ? where id = ?`, allowed, serverID)
+	if err != nil {
+		return fmt.Errorf("set server user agents allowed: %w", err)
+	}
+	return requireAffected(res)
+}

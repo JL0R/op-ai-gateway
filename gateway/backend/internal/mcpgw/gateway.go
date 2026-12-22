@@ -238,6 +238,35 @@ func (g *Gateway) admit(e entry, p Principal) (Result, bool) {
 	return g.allow(e.srv.ID, p, limit)
 }
 
+// approve asks Options.Approval about a call of an agent session (a run token) to a server
+// whose approval is required, and returns "" to let the call run or the tool error code.
+// Calls outside agent sessions, to auto servers, or without a configured Approval pass.
+//
+// The wait also ends when request, the HTTP request, is done: the SDK's stateless handler
+// does not cancel the context of a tool call when the client drops the connection, and the
+// approval must be withdrawn then.
+func (g *Gateway) approve(ctx, request context.Context, p Principal, e entry, args json.RawMessage) string {
+	if g.o.Approval == nil || p.Token.AgentSessionID == "" ||
+		mcpconf.ApprovalOf(e.srv.Kind, e.srv.Settings) != mcpconf.ApprovalRequired {
+		return ""
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if request != nil {
+		defer context.AfterFunc(request, cancel)()
+	}
+	code := g.o.Approval(ctx, p, e.srv, e.tool.Name, args)
+	if code == "" && ctx.Err() != nil {
+		// An allow that raced with the caller going away: no tool runs after that.
+		return ApprovalCanceled
+	}
+	if _, known := approvalDetail[code]; code != "" && !known {
+		g.logger().WarnContext(ctx, "mcp: unknown approval answer, denying the call", "server_id", e.srv.ID)
+		return ApprovalDenied
+	}
+	return code
+}
+
 // unknownToolServer is the pseudo server id the rate limit counts refused
 // unknown-tool calls under (no server has an empty id).
 const unknownToolServer = ""

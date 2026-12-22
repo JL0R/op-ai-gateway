@@ -86,7 +86,7 @@ definition is then stored and reads `docker_not_enabled` ([§1.6](#16-the-effect
 | `startup_timeout_seconds` | How long a start may take to become ready; `0` in a request is stored as the default 120; at most 3600 (`container.timeout_invalid`) |
 | `admin_state` | `""` (follow the mode), `force_running` or `force_stopped`; written only by the start, stop and reset actions ([§1.4](#14-the-admin-actions)) |
 | `registry_auth` | Write-only pull credential ([§1.3](#13-secrets-and-the-registry-credential)) |
-| `workload_type` | `generic` (the default; every earlier definition) or `mcp` (`container.workload_type_invalid`); an update that leaves it out keeps the stored one. An `mcp` definition runs an MCP server and is reached only through `/mcp` ([MCP Gateway §14](mcp-gateway.md#14-container-servers)); it needs no port for `on_demand` (a stdio server has none). It cannot be switched back to `generic` while an MCP server runs in it (`400 mcp.container_in_use`), cannot be switched to `mcp` while it is linked into a resource group (`400 container.mcp_not_linkable`), and a write that would break its MCP server's settings (a pinned `per_user` server, a port that does not fit the transport, an env or secret name that collides with a credential env) is refused with that server's code |
+| `workload_type` | `generic` (the default; every earlier definition), `mcp` or `agent` (`container.workload_type_invalid`: "workload_type must be generic, mcp or agent"); an update that leaves it out keeps the stored one. An `mcp` definition runs an MCP server and is reached only through `/mcp` ([MCP Gateway §14](mcp-gateway.md#14-container-servers)); it needs no port for `on_demand` (a stdio server has none). It cannot be switched back to `generic` while an MCP server runs in it (`400 mcp.container_in_use`), cannot be switched to `mcp` while it is linked into a resource group (`400 container.mcp_not_linkable`), and a write that would break its MCP server's settings (a pinned `per_user` server, a port that does not fit the transport, an env or secret name that collides with a credential env) is refused with that server's code |
 
 Every validation refusal is a `400` with the code named above; an unknown id, and a definition the
 caller may not manage, are both `404 container.not_found`; any other failure is
@@ -968,3 +968,33 @@ agent), `workload_log` (agent → gateway). The reference rows are in
   `docker_not_enabled`) and come back with the role or kind.
 - **Definition or server deleted:** the agent stops and removes the container; its secrets and links are
   deleted with it and the energy history stays.
+
+## 12. Workload type `agent`
+
+A definition of `workload_type` **`agent`** runs an AI agent for [agent workloads](agent-workloads.md)
+([ADR-178](../09-architecture-decisions.md#adr-178--every-session-gets-its-own-instance-instance-stop-is-a-router-operation-and-energy-is-kept-per-instance)).
+It is created through an agent template (`POST /api/portal/agents`), which carries the definition's fields and
+the template settings, and is otherwise managed like any definition on its server.
+
+- **Shape.** Always `on_demand`, no port (`container.agent_mode_invalid`, 400, for any other mode or a port),
+  stdio only, log driver `none`, and always per-instance: the agent's normalisation sets stdio, per-user
+  and no port, whatever the document says. The definition's idle timeout follows the template's.
+- **Instances.** One instance per session at `/c/<id>/u/<key>/stdio`, where the key is the per-user key hash
+  with `session:<session id>` in the credentials-version position
+  ([§4.5](#45-mcp-containers-the-moved-jwt-and-per-user-instances)). The instance is created on demand from
+  `X-OP-Instance-Env` (`409 instance_env_required` first) and carries the gateway-owned environment
+  (`OP_GATEWAY_URL`, `OP_RUN_TOKEN`, `OP_GIT_URL`, `OP_GIT_REF`, `OP_SESSION_ID`, `INITIAL_AGENT_MODE`,
+  `CODEX_CONFIG`) plus released vault entries. `OP_*` names are reserved on an agent definition.
+- **Instance stop.** `DELETE /c/<id>/u/<key>` on the router stops and removes one instance and answers `204`
+  once it is gone (`404` with reason `instance_not_found` for an unknown one, `405` for other methods). A new
+  relay to a live instance restarts its process in place.
+- **Provisioning.** An agent definition is provisioned only through its template: adding it to a resource group
+  directly is `400 container.agent_not_linkable`, and an update that turns a linked definition into type
+  `agent` is refused the same way. It has no container URL.
+- **Support.** The server's agent must declare `workload_agent` (0.38.0); otherwise the template's effective
+  state is `agent_unsupported` with the reason `agents.agent_unsupported`.
+- **Energy.** The sample's instance entries carry cumulative `cpu_nanos` and `memory_bytes`. The accumulator
+  keeps a series per instance (a restart shows as a counter that went backwards and starts a new series), the
+  buckets of [§7.1](#71-per-minute-cpu-buckets) gain an `instance_key` (empty for the container itself) and the
+  container's energy totals include its instances. An agent or per-user parent runs no container of its own, so
+  its instances are the series and are counted exactly once.

@@ -635,6 +635,13 @@ func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Re
 			window = r
 		}
 	}
+	// A request under a run token belongs to its agent session: the session id
+	// is the session id and the source is "agent" (the client's own session
+	// headers do not count there).
+	sessionID, sessionSource := req.ClientSessionID, req.SessionSource
+	if token.AgentSessionID != "" {
+		sessionID, sessionSource = token.AgentSessionID, agentSessionSource
+	}
 	event := usage.Event{
 		VendorWindowPct:         window.Pct,
 		VendorWindowResetAt:     window.ResetAt,
@@ -643,9 +650,10 @@ func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Re
 		ID:                      id,
 		UserID:                  token.UserID,
 		TokenID:                 token.ID,
-		SessionID:               req.ClientSessionID,
-		SessionSource:           req.SessionSource,
+		SessionID:               sessionID,
+		SessionSource:           sessionSource,
 		AgentID:                 req.AgentID,
+		AgentSessionID:          token.AgentSessionID,
 		APIFlavor:               req.APIFlavor,
 		Model:                   req.Model,
 		RequestedModel:          req.RequestedModel,

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -11,6 +12,7 @@ import {
   type SetStateAction,
 } from 'react';
 import type {
+  AgentSession,
   ModelOption,
   PortalServer,
   PortalToken,
@@ -51,6 +53,7 @@ import { CheckboxGroup } from './shared/CheckboxGroup';
 import { SearchableSelect } from './shared/SearchableSelect';
 import { Breadcrumbs } from './shared/Breadcrumbs';
 import { TokenOAuthConnections } from './TokenOAuthConnections';
+import { AgentSessionsTable } from './AgentSessionsTable';
 import { shareInFlight } from './shared/shareInFlight';
 import {
   TokenMcpAccessField,
@@ -59,6 +62,13 @@ import {
   mcpAccessRequest,
   type McpAccessDraft,
 } from './TokenMcpAccessField';
+import {
+  TokenAgentAccessField,
+  agentAccessDraftFromToken,
+  agentAccessRequest,
+  emptyAgentAccessDraft,
+  type AgentAccessDraft,
+} from './TokenAgentAccessField';
 import {
   TokenHostedWebSearchField,
   hostedWebSearchDraftFromToken,
@@ -95,6 +105,31 @@ const tokenStatusLabelByKey: Record<PortalToken['status'], MessageKey> = {
 
 type Mode = 'list' | 'create' | { edit: PortalToken };
 
+// The sessions started under one token with their usage drill-down, behind a
+// toggle so the list is only fetched on demand.
+function TokenAgentSessionsSection({
+  t,
+  tokenId,
+  load,
+}: Readonly<{
+  t: Translation;
+  tokenId: string;
+  load: (tokenId: string) => Promise<AgentSession[]>;
+}>) {
+  const [show, setShow] = useState(false);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const stableLoad = useCallback(() => loadRef.current(tokenId), [tokenId]);
+  return (
+    <Box>
+      <Button type="button" size="small" variant="text" onClick={() => setShow((v) => !v)}>
+        {show ? t.tokenAgentSessionsHide : t.tokenAgentSessionsShow}
+      </Button>
+      {show && <AgentSessionsTable t={t} load={stableLoad} storageKey="op.tokenAgentSessions" />}
+    </Box>
+  );
+}
+
 function toggleScope(list: string[], scope: string): string[] {
   return list.includes(scope) ? list.filter((s) => s !== scope) : [...list, scope];
 }
@@ -109,6 +144,7 @@ export function TokenList({
   servers = [],
   vendorAccountsEnabled = false,
   mcpEnabled = false,
+  agentsEnabled = false,
   loading = false,
 }: Readonly<{
   t: Translation;
@@ -125,7 +161,16 @@ export function TokenList({
     | 'vendorAccountGroups'
   > &
     Partial<
-      Pick<PortalApi, 'myMcpServers' | 'tokenMcpCalls' | 'connectBinaries' | 'tokenOAuthGrants'>
+      Pick<
+        PortalApi,
+        | 'myMcpServers'
+        | 'tokenMcpCalls'
+        | 'tokenAgentSessions'
+        | 'connectBinaries'
+        | 'tokenOAuthGrants'
+        | 'usableAgentTemplates'
+        | 'myVaultEntries'
+      >
     >;
   tokens: PortalToken[];
   setTokens: Dispatch<SetStateAction<PortalToken[]>>;
@@ -148,6 +193,10 @@ export function TokenList({
   // field and keeps mcp_access out of every request body, so an edit leaves the
   // stored setting untouched.
   mcpEnabled?: boolean;
+  // The agents module switch (effective agents_enabled). Off hides the agent
+  // access field and keeps agent_access out of every request body, so an edit
+  // leaves the stored setting untouched.
+  agentsEnabled?: boolean;
   loading?: boolean;
 }>) {
   const tokenMcpCalls = api.tokenMcpCalls?.bind(api);
@@ -155,6 +204,14 @@ export function TokenList({
   // open: they share one request.
   const loadMyMcpServers = useMemo(() => {
     const load = api.myMcpServers?.bind(api);
+    return load ? shareInFlight(load) : () => Promise.resolve([]);
+  }, [api]);
+  const loadUsableTemplates = useMemo(() => {
+    const load = api.usableAgentTemplates?.bind(api);
+    return load ? shareInFlight(load) : () => Promise.resolve([]);
+  }, [api]);
+  const loadMyVaultEntries = useMemo(() => {
+    const load = api.myVaultEntries?.bind(api);
     return load ? shareInFlight(load) : () => Promise.resolve([]);
   }, [api]);
   const selectableScopes: string[] =
@@ -210,6 +267,8 @@ export function TokenList({
   const [secret, setSecret] = useState(false);
   // MCP access (flag-gated, see mcpEnabled).
   const [mcpDraft, setMcpDraft] = useState<McpAccessDraft>(emptyMcpAccessDraft);
+  // Agent access (flag-gated, see agentsEnabled).
+  const [agentDraft, setAgentDraft] = useState<AgentAccessDraft>(emptyAgentAccessDraft);
   const [hostedWebSearch, setHostedWebSearch] = useState('');
   // Project attribution (spec: 2026-08-08-projects-design.md §6): "" = no project.
   // The picker's options are the caller's own eligible projects (api.myProjects()),
@@ -348,6 +407,7 @@ export function TokenList({
     setLogCommunication(false);
     setSecret(false);
     setMcpDraft(emptyMcpAccessDraft);
+    setAgentDraft(emptyAgentAccessDraft);
     setHostedWebSearch('');
     setProjectId('');
     setVaDraft(emptyVendorAccessDraft());
@@ -390,6 +450,7 @@ export function TokenList({
     setLogCommunication(row.log_communication);
     setSecret(row.secret);
     setMcpDraft(mcpAccessDraftFromToken(row));
+    setAgentDraft(agentAccessDraftFromToken(row));
     setHostedWebSearch(hostedWebSearchDraftFromToken(row));
     setProjectId(row.project_id ?? '');
     // A token without vendor_access (the strict default) reads as no access.
@@ -434,6 +495,7 @@ export function TokenList({
         project_id: projectId,
         vendor_access: buildVendorAccess(),
         ...(mcpEnabled ? mcpAccessRequest(mcpDraft) : {}),
+        ...(agentsEnabled ? agentAccessRequest(agentDraft) : {}),
         ...(mcpEnabled && hostedWebSearch ? { hosted_web_search_server_id: hostedWebSearch } : {}),
       });
       setTokens((current) => [response.token, ...current]);
@@ -471,6 +533,7 @@ export function TokenList({
       body.log_communication = logCommunication;
       body.secret = secret;
       body.project_id = projectId;
+      if (agentsEnabled) Object.assign(body, agentAccessRequest(agentDraft));
       if (mcpEnabled) {
         Object.assign(body, mcpAccessRequest(mcpDraft));
         body.hosted_web_search_server_id = hostedWebSearch;
@@ -987,6 +1050,24 @@ export function TokenList({
                 loadGranted={loadMyMcpServers}
                 grantedKey="me"
                 token={editing ? mode.edit : undefined}
+              />
+            )}
+            {agentsEnabled && api.usableAgentTemplates && api.myVaultEntries && (
+              <TokenAgentAccessField
+                t={t}
+                idPrefix="token"
+                value={agentDraft}
+                onChange={setAgentDraft}
+                loadTemplates={loadUsableTemplates}
+                loadVaultEntries={loadMyVaultEntries}
+                loadKey="me"
+              />
+            )}
+            {agentsEnabled && editing && api.tokenAgentSessions && (
+              <TokenAgentSessionsSection
+                t={t}
+                tokenId={mode.edit.id}
+                load={api.tokenAgentSessions.bind(api)}
               />
             )}
             <SearchableSelect

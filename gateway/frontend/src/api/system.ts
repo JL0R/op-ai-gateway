@@ -139,6 +139,9 @@ export type SystemSettings = {
   // in days (1..3650, default 90). Optional so older fixtures compile.
   mcp_enabled?: boolean;
   mcp_call_retention_days?: number;
+  // Agents MODULE switch as stored (off by default); it only takes effect while
+  // workload_enabled is on. Optional so older fixtures compile.
+  agents_enabled?: boolean;
   // Idle timeout of a connection on the container path (no bytes either way),
   // 60..86400 s, default 1800. Optional so older fixtures compile.
   workload_container_idle_timeout_seconds?: number;
@@ -603,6 +606,7 @@ export function systemApi(fetcher: Fetcher) {
       storage_enabled?: boolean;
       workload_enabled?: boolean;
       mcp_enabled?: boolean;
+      agents_enabled?: boolean;
       // 400 system.mcp_call_retention_days_invalid outside 1..3650.
       mcp_call_retention_days?: number;
       // 400 system.workload_container_idle_timeout_invalid outside 60..86400.
