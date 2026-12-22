@@ -298,6 +298,10 @@ type AIServer struct {
 	// by CreateAIServer and afterwards only by SetServerUserAgentsAllowed,
 	// never by UpdateAIServer. Routing never reads it.
 	UserAgentsAllowed bool
+	// FilesAllowed (migration 161) lets the server hold file areas (it also
+	// needs the storage role). Default false. Written by CreateAIServer and
+	// UpdateAIServer like the other booleans. Routing never reads it.
+	FilesAllowed bool
 	// RPCMemberEnabled offers the server as an automatic llama.cpp RPC
 	// cluster member (migration 103).
 	RPCMemberEnabled bool
