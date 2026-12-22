@@ -223,7 +223,17 @@ func (l *lockedBuffer) String() string {
 	return l.b.String()
 }
 
+// resetForTest forgets every throttled session, so a test that asserts the
+// mismatch log line is not silenced by an earlier test (or an earlier -count
+// iteration) that refused the same fixture session id within the minute.
+func (t *mismatchLogThrottle) resetForTest() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	clear(t.last)
+}
+
 func TestRunTokenAddressBinding(t *testing.T) {
+	runTokenMismatchLog.resetForTest()
 	x := newRunTokenEnv(t)
 	logs := captureLog(t)
 
@@ -253,6 +263,30 @@ func TestRunTokenAddressBinding(t *testing.T) {
 	}
 	if rec := x.req(http.MethodGet, "/v1/models", x.token, runOtherAddr, ""); rec.Code != http.StatusOK {
 		t.Fatalf("unbound token from another address = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestMismatchLogThrottleOncePerSession pins the production throttle: a
+// second refusal of the same session within the minute logs nothing, another
+// session still logs, and only the test reset re-opens the first.
+func TestMismatchLogThrottleOncePerSession(t *testing.T) {
+	th := &mismatchLogThrottle{last: map[string]time.Time{}}
+	logs := captureLog(t)
+	count := func() int { return strings.Count(logs.String(), "run_token_address_mismatch") }
+
+	th.log(context.Background(), "ags_a", "/v1/models")
+	th.log(context.Background(), "ags_a", "/v1/models")
+	if got := count(); got != 1 {
+		t.Fatalf("lines after two refusals of one session = %d, want 1", got)
+	}
+	th.log(context.Background(), "ags_b", "/v1/models")
+	if got := count(); got != 2 {
+		t.Fatalf("lines after another session = %d, want 2", got)
+	}
+	th.resetForTest()
+	th.log(context.Background(), "ags_a", "/v1/models")
+	if got := count(); got != 3 {
+		t.Fatalf("lines after the reset = %d, want 3", got)
 	}
 }
 
