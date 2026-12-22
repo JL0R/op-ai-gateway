@@ -303,11 +303,18 @@ and `mask` probes return the id of the process that answered.
 | Answer | Ending |
 |---|---|
 | Same boot id, `live: false` (the removed instance's retained tail), or a 404 | `instance_crashed`. The detail is the last non-empty line of the tail, trimmed and cut to 300 characters on a rune boundary; empty on a 404 |
-| Same boot id, `live: true` (the router has not finished removing the instance) | The hub probes once more after 250 ms and takes the detail from that answer; a different boot id then is `instance_lost`, no answer keeps the first line. The end is `instance_crashed` |
+| Same boot id, `live: true` (the instance still runs, or the router has not finished removing it) | The hub probes once more after 250 ms. `live: false` or a 404 then is `instance_crashed` with that answer's detail; another boot id is `instance_lost`. `live: true` again (or no answer) means the relay was lost and not the process: a `ready` session **recovers**, and the recovery's probes decide (a live instance is redialed, a removed one ends `instance_crashed` with its retained tail's line). A session that never reached `ready` ends `instance_crashed` with the re-probe's line (no answer: the first one's) |
 | Another boot id | `instance_lost`: the ServerAgent restarted and its adoption removed the instance |
 | No answer (connection refused, a timeout, `503 agent_offline` from the gateway's own route checks, no boot id, or a refusal other than 404 from the same boot id) | The session **recovers** |
 
 Any answer with another boot id, a refusal included, is a restart.
+
+The same boot id with the instance still live after the re-probe is not a crash. The ServerAgent itself closes
+every relay while the instances keep running when an admin rotates the router token or the router listener is
+rebound or stopped, and a short network drop that is over by the probe looks the same. Agent containers keep
+their stdin open (`StdinOnce` false) and the router keeps an instance whose relay ended, so the process survives.
+The cost of recovering instead: a real crash whose removal is slower than 250 ms ends about 2 s later, at the
+recovery's first probe, with its turn marked `interrupted`.
 
 **Recovery of a live session.** The session is reported and stored as `starting` (there is no separate wire
 state: it is what a session shows after a gateway restart), the run token and the session slot are kept, and the
@@ -328,8 +335,18 @@ restart backoff (2 s doubling to 60 s) and probes again, for `min(idle_timeout_s
   workload server did not come back".
 
 A session that never reached `ready` has nothing to reload: an unreachable ServerAgent at a start-time EOF ends it
-`instance_lost` ("the workload server became unreachable during the start"). A stop, `max_session_seconds` or a
-gateway shutdown during recovery wins; a shutdown leaves the session for the next process to recover.
+`instance_lost` ("the workload server became unreachable during the start"), and an instance still live after the
+re-probe ends it `instance_crashed`. A stop, `max_session_seconds` or a gateway shutdown during recovery wins; a
+shutdown leaves the session for the next process to recover.
+
+Edges of the recovery:
+
+- An instance that the ServerAgent stops while the relay is gone reads as `instance_crashed`, although nothing
+  crashed: the instance's idle clock runs once the relay is gone (the template's idle timeout), and
+  `max_instances` eviction picks relay-less instances first. An outage close to `idle_timeout_seconds` long, or
+  one during instance pressure, therefore ends `instance_crashed` with the last stderr line, or with an empty
+  detail once the retained tail expired (60 s). The ServerAgent does not tell an idle stop or an eviction from an
+  exit in the tail.
 
 **Without a boot id** (a ServerAgent before 0.39.0, or a relay whose `101` carried none) the old rule stays: after
 2 s the hub asks whether the instance's ServerAgent has no stream connection or its newest one was opened after a
@@ -519,8 +536,10 @@ container) can be released, in two forms:
   server's agent declares `instance_mask`; every failure except "the agent lacks `instance_mask`" (a router 404,
   an unreachable router, a full masker, a deadline, a session in another state) refuses the release as
   **`503 vault.mask_failed`** with no value, and appends an access row with outcome `mask_failed` and no bytes. A
-  successful release appends `ok`. Without `instance_mask` the release proceeds as before. A value shorter than 8
-  bytes is released but cannot be masked.
+  successful release appends `ok`. Without `instance_mask` the release proceeds unmasked, but only from a `ready`,
+  `prompting` or `awaiting_permission` session: the state check runs first, so a session in any other state is
+  refused with `503 vault.mask_failed` on such a ServerAgent too. A value shorter than 8 bytes is released but
+  cannot be masked.
 
 ### 8.5 The access log
 
@@ -600,8 +619,10 @@ Agent version **0.39.0** adds three features, declared unconditionally and used 
   or for 60 s after its removal.
 - **`instance_mask`**: `POST /c/<id>/u/<key>/mask` adds vault values to the instance's log masker.
 
-A ServerAgent without a flag is not refused anything: the hub falls back to the stream rule
-([§4.8](#48-the-end-of-a-relay)) and the release proceeds unmasked.
+A ServerAgent without a flag degrades instead of being refused: the hub falls back to the stream rule
+([§4.8](#48-the-end-of-a-relay)), and without `instance_mask` an on-demand release proceeds unmasked from a
+`ready`, `prompting` or `awaiting_permission` session. A release from any other state is refused with
+`503 vault.mask_failed`, on every ServerAgent ([§8.4](#84-release)).
 
 ## 11. Codex specifics
 
@@ -624,7 +645,7 @@ name" notice. This configures Codex-based agents only; other agent software keep
 | Event | Result |
 |---|---|
 | Parent token disabled, expired or deleted | The run token is refused on the very next request; the hub ends the session `parent_locked` within one 60 s check |
-| Agent process exits or the relay hits EOF mid-turn, including during a pending permission request | Every attached frontend receives a terminal state (`ended`, `instance_crashed`) and no request hangs, unless the session recovers. The hub probes the router and compares boot ids ([§4.8](#48-the-end-of-a-relay)): the same process with the instance gone is `instance_crashed` and its detail is the last stderr line; another process is `instance_lost`; no answer starts a recovery. A prompt meanwhile is refused as not ready (`409 portal.agent_session_busy`, ACP `not_ready`). A ServerAgent before 0.39.0 keeps the stream rule: `instance_lost` when its stream is gone or reconnected within 5 s before the EOF, else `instance_crashed`, decided 2 s after the EOF |
+| Agent process exits or the relay hits EOF mid-turn, including during a pending permission request | Every attached frontend receives a terminal state (`ended`, `instance_crashed`) and no request hangs, unless the session recovers. The hub probes the router and compares boot ids ([§4.8](#48-the-end-of-a-relay)): the same process with the instance gone is `instance_crashed` and its detail is the last stderr line; the same process with the instance still running (a router token rotation, a listener rebind, a short network drop) starts a recovery of a `ready` session; another process is `instance_lost`; no answer starts a recovery. A prompt meanwhile is refused as not ready (`409 portal.agent_session_busy`, ACP `not_ready`). A ServerAgent before 0.39.0 keeps the stream rule: `instance_lost` when its stream is gone or reconnected within 5 s before the EOF, else `instance_crashed`, decided 2 s after the EOF |
 | The workload server is unreachable at the EOF (a network outage) | The session is reported as `starting` while it recovers, the turn in flight ends `interrupted`, and the hub re-probes and re-dials for `min(idle_timeout_seconds, 10 min)`. It comes back `ready` when the same ServerAgent process answers with the instance live; otherwise it ends as in [§4.8](#48-the-end-of-a-relay), `instance_lost` ("the workload server did not come back") when the window passes |
 | Agent sends garbage | Unknown methods and responses to unknown ids are dropped or answered `-32601`; the session stays alive. A line over 16 MiB ends it `agent_error` |
 | Two frontends answer one permission request | Exactly one answer reaches the agent; the other frontend gets the resolved notice |

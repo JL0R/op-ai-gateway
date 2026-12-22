@@ -2527,8 +2527,8 @@ Token create and update bodies and DTOs carry `agent_access` (`none`, `all`, `se
 | 400 | `vault.name_invalid`, `vault.kind_invalid`, `vault.host_invalid`, `vault.base_url_invalid`, `vault.field_invalid`, `vault.release_env_invalid`, `vault.release_required`, `vault.value_required`, `vault.value_too_large`, `vault.entry_not_usable`, `vault.name_ambiguous` | An entry field outside its rule; a selection with an unusable entry or two entries of one name |
 | 403 | `vault.private_address_admin_only` | A private target or `allow_private_address` from a non-system caller |
 | 404 | `vault.not_found` | Unknown entry, or the release miss |
-| 503 | `vault.mask_failed` | An on-demand release could not be masked on the agent instance first (instance gone or unreachable, masker full, or a session that is not ready, prompting or awaiting permission); the value is not returned |
 | 409 | `vault.name_taken`, `vault.key_required` | The name exists for that owner; a disk store without the capture key |
+| 503 | `vault.mask_failed` | An on-demand release could not be masked on the agent instance first (instance gone or unreachable, masker full, or a session that is not ready, prompting or awaiting permission); the value is not returned |
 | 400 | `broker.bad_path` | A broker path with an empty segment, dot segment, backslash, encoded slash, control character or malformed escape |
 | 404 | `broker.not_found` | No usable entry, not a git smart HTTP request, or a host the template does not allow |
 | 403 | `broker.push_not_allowed` | `git-receive-pack` without `allow_push` |

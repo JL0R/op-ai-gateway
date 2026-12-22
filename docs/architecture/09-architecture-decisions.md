@@ -18399,15 +18399,20 @@ ServerAgent forgot an instance's log the moment the instance was removed.
 - **Retained stderr tail.** A removed instance's last 4 KiB of masked stderr is kept for 60 s (at most 256
   tails) and served by `GET /c/<id>/u/<key>/last-stderr` (`{text, truncated, live}`), taken after the instance's
   log follower drained. Feature `instance_last_stderr`.
-- **Classification.** After an EOF the hub probes `last-stderr` with a 2 s deadline. The same boot id means the
-  instance itself ended, `instance_crashed` with the tail's last line as detail (empty on a 404); another boot id
-  means the ServerAgent restarted and its adoption removed the instance, `instance_lost`; no answer means the
-  ServerAgent is unreachable, and the session **recovers**: it is reported as `starting`, the turn in flight ends
-  with stop reason `interrupted` (an ACP client sees `cancelled`), and the hub probes and re-dials with the
-  restart backoff (2 s doubling to 60 s) for `min(idle_timeout_seconds, 10 min)`.
-  An outage that outlasts the window ends
-  `instance_lost` ("the workload server did not come back"). A ServerAgent without `router_boot_id` keeps the
-  stream rule.
+- **Classification.** After an EOF the hub probes `last-stderr` with a 2 s deadline. The same boot id with the
+  instance removed (`live: false` or a 404) means the instance itself ended, `instance_crashed` with the tail's
+  last line as detail (empty on a 404). The same boot id with the instance live is probed once more after 250 ms:
+  removed by then, it is `instance_crashed` with that answer's line; still live, the relay was lost and not the
+  process, and a `ready` session recovers (below) instead of being ended. This covers a router token rotation
+  and a router listener rebind, which close every relay while the instances keep running, and a short network
+  drop that is over by the probe. A session that never reached `ready` still ends `instance_crashed`. Another
+  boot id means the ServerAgent restarted and its adoption removed the instance, `instance_lost`; no answer means
+  the ServerAgent is unreachable, and the session **recovers**: it is reported as `starting`, the turn in flight
+  ends with stop reason `interrupted` (an ACP client sees `cancelled`), and the hub probes and re-dials with the
+  restart backoff (2 s doubling to 60 s) for `min(idle_timeout_seconds, 10 min)`. A recovery probe that finds the
+  instance live redials it and runs `session/load`; one that finds it removed ends `instance_crashed` with the
+  retained tail's line. An outage that outlasts the window ends `instance_lost` ("the workload server did not
+  come back"). A ServerAgent without `router_boot_id` keeps the stream rule.
 - **Mask before an on-demand release.** `POST /c/<id>/u/<key>/mask` adds vault values to a live instance's log
   masker (feature `instance_mask`, at most 256 pairs per instance). The gateway pushes a value, under a 5 s
   deadline, before `GET /vault/v1/entries/<name>` returns it. A push that fails for any reason except an agent
@@ -18419,7 +18424,10 @@ ServerAgent forgot an instance's log the moment the instance was removed.
 its last stderr line in the chat. On-demand released values stay out of the container's log from the moment of
 the release. Edges that remain: a ServerAgent before 0.39.0 keeps the old rule and the old gaps; a value
 shorter than 8 bytes cannot be masked; a value split across the moment of the mask swap, or written to the log
-before the release, can appear unmasked; an outage longer than the window ends `instance_lost`.
+before the release, can appear unmasked; an outage longer than the window ends `instance_lost`; a real crash
+whose removal takes longer than the 250 ms re-probe ends about 2 s later, through the recovery, with its turn
+marked `interrupted`; an instance that the ServerAgent idle-stops or evicts while its relay is gone reads as
+`instance_crashed`.
 
 **Rejected:** a gateway-side log watch for every session (it would stream all agent stderr permanently), a
 restart marker in the stream protocol (the boot id works on the router's own connection, without the stream),

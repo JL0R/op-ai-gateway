@@ -389,44 +389,70 @@ func (s *session) probeTail(ctx context.Context, key string) (Tail, error) {
 	return s.h.d.Relay.LastStderr(ctx, s.containerID, key)
 }
 
-// classifyEOF probes the router after the relay to the process boot ended. The same
-// process answering means the instance itself ended: instance_crashed, with the tail's
-// last line (an instance the router has not removed yet is probed once more after
-// relayReprobeDelay: the same process's later answer gives the detail, another process's
-// means a restart, instance_lost, and no answer keeps the first line). Another process means the
-// ServerAgent restarted and its adoption removed the instance: instance_lost. No answer
-// means the ServerAgent is unreachable: the session recovers (enterLiveRecovery).
+// classifyEOF probes the router after the relay to the process boot ended (ADR-179):
+//   - another process answered: the ServerAgent restarted and its adoption removed the
+//     instance, instance_lost;
+//   - the same process, the instance removed (its retained tail or a 404):
+//     instance_crashed with the tail's last line;
+//   - the same process, the instance still running: the router may not have removed a
+//     crashing instance yet, so it is probed once more after relayReprobeDelay. Removed by
+//     then, it is instance_crashed with that answer's line; another process's answer is
+//     instance_lost. Still running (or no answer), the relay was lost and not the process
+//     (a router token rotation or listener rebind closes every relay, as does a short
+//     network drop): the session recovers (stillLive);
+//   - no answer: the ServerAgent is unreachable, the session recovers
+//     (enterLiveRecovery).
 func (s *session) classifyEOF(gen int, boot, key string) {
 	t, err := s.probeTail(s.ctx, key)
 	if s.ctx.Err() != nil {
 		return
 	}
-	switch v := classifyProbe(boot, t, err); v {
+	switch classifyProbe(boot, t, err) {
 	case probeNone:
 		s.post(func() { s.enterLiveRecovery(gen, boot) })
 	case probeRestarted:
 		s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
-	default:
-		detail := crashDetail(t, err)
-		if v == probeLive {
-			select {
-			case <-s.h.d.After(relayReprobeDelay):
-			case <-s.ctx.Done():
-				return
-			}
-			t2, err2 := s.probeTail(s.ctx, key)
-			switch classifyProbe(boot, t2, err2) {
-			case probeRestarted:
-				// The ServerAgent restarted meanwhile, and its adoption removed the instance.
-				s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
-				return
-			case probeLive, probeCrashed:
-				detail = crashDetail(t2, err2)
-			case probeNone: // keep the first answer's line
-			}
+	case probeCrashed:
+		s.postRelayEnd(gen, routing.AgentEndInstanceCrashed, crashDetail(t, err))
+	case probeLive:
+		select {
+		case <-s.h.d.After(relayReprobeDelay):
+		case <-s.ctx.Done():
+			return
 		}
-		s.postRelayEnd(gen, routing.AgentEndInstanceCrashed, detail)
+		t2, err2 := s.probeTail(s.ctx, key)
+		if s.ctx.Err() != nil {
+			return
+		}
+		switch classifyProbe(boot, t2, err2) {
+		case probeRestarted:
+			// The ServerAgent restarted meanwhile, and its adoption removed the instance.
+			s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
+		case probeCrashed:
+			s.postRelayEnd(gen, routing.AgentEndInstanceCrashed, crashDetail(t2, err2))
+		case probeLive:
+			s.stillLive(gen, boot, crashDetail(t2, err2))
+		case probeNone: // the first answer's line
+			s.stillLive(gen, boot, crashDetail(t, err))
+		}
 	}
+}
+
+// stillLive goes on with a session whose relay ended while its instance kept running: a
+// ready session (or one already recovering) enters the live recovery, whose probes
+// redial a live instance or end a removed one instance_crashed. A session whose start
+// never finished has no agent session to reload and fails instance_crashed with detail.
+func (s *session) stillLive(gen int, boot, detail string) {
+	s.post(func() {
+		if s.ending || gen != s.relayGen {
+			return
+		}
+		if !s.ready && !s.liveRecovery {
+			s.end(routing.AgentEndInstanceCrashed, detail)
+			return
+		}
+		s.enterLiveRecovery(gen, boot)
+	})
 }
 
 // postRelayEnd ends the session with reason unless the session ended or its relay moved
@@ -440,7 +466,8 @@ func (s *session) postRelayEnd(gen int, reason, detail string) {
 }
 
 // enterLiveRecovery starts the recovery of a live session whose relay ended while its
-// ServerAgent was unreachable (a session whose start never finished ends instead): the
+// ServerAgent was unreachable or its instance kept running (a session whose start never
+// finished ends instead): the
 // session is recovering (not ready; reported as starting, as after a gateway restart),
 // the running turn is lost with the relay and ends interrupted, and recoverLive probes
 // and redials within the recovery window. The window runs from the first EOF of a

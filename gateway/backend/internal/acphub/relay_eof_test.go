@@ -112,8 +112,9 @@ func TestEOFDifferentBootIDOnRefusalIsLost(t *testing.T) {
 }
 
 // The router still has the instance's live ring when the probe arrives (it has not
-// removed the instance yet): the end is instance_crashed all the same, and one more probe
-// 250 ms later supplies the detail, whatever it answers.
+// removed the instance yet): one more probe 250 ms later decides. An instance removed by
+// then ends instance_crashed with the retained tail's line; another process's answer is a
+// restart, instance_lost.
 func TestEOFSameBootIDLiveReprobesForTheDetail(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -122,10 +123,7 @@ func TestEOFSameBootIDLiveReprobesForTheDetail(t *testing.T) {
 		detail string
 	}{
 		{"retained tail", tailAnswer{tail: Tail{Text: "x\nfatal: later\n", BootID: bootA}}, routing.AgentEndInstanceCrashed, "fatal: later"},
-		{"still live", tailAnswer{tail: Tail{Text: "still here\n", BootID: bootA, Live: true}}, routing.AgentEndInstanceCrashed, "still here"},
 		{"gone", tailAnswer{tail: Tail{BootID: bootA}, err: ErrInstanceGone}, routing.AgentEndInstanceCrashed, ""},
-		{"no answer keeps the first", tailAnswer{err: ErrRouterUnreachable}, routing.AgentEndInstanceCrashed, "first"},
-		{"a refusal of the same process keeps the first", tailAnswer{tail: Tail{BootID: bootA}, err: ErrRouterUnreachable}, routing.AgentEndInstanceCrashed, "first"},
 		// The ServerAgent restarted within the 250 ms: its answer is about no instance of
 		// this relay, and the restart removed the instance.
 		{"another process", tailAnswer{tail: Tail{Text: "other\n", BootID: bootB}}, routing.AgentEndInstanceLost, ""},
@@ -151,6 +149,141 @@ func TestEOFSameBootIDLiveReprobesForTheDetail(t *testing.T) {
 				t.Fatalf("%d probes, want 2", n)
 			}
 		})
+	}
+}
+
+// liveAtEOF kills a ready session's relay with the first probe answering that the
+// instance still runs and the re-probe 250 ms later answering second, then answers the
+// recovery's probes with then.
+func liveAtEOF(t *testing.T, f *fixture, second tailAnswer, then ...tailAnswer) (routing.AgentSession, *testFrontend) {
+	t.Helper()
+	f.relay.setTails(append([]tailAnswer{{tail: Tail{Text: "first\n", BootID: bootA, Live: true}}, second}, then...)...)
+	s, a, fe := f.attached()
+	a.kill()
+	recv(t, f.relay.tailProbes, "first probe")
+	f.clock.WaitWaiter(t, relayReprobeDelay)
+	f.clock.Advance(relayReprobeDelay)
+	recv(t, f.relay.tailProbes, "re-probe")
+	return s, fe
+}
+
+// I1: the instance still runs after the re-probe (the relay was lost, not the process: a
+// router token rotation or a listener rebind closes every relay, as does a short network
+// drop), or the router stopped answering in between. A ready session is not ended
+// crashed with a live process's line: it enters the live recovery, keeps its instance and
+// its run token, and the recovery's probes decide.
+func TestEOFSameBootIDStillLiveRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		second tailAnswer
+	}{
+		{"still live", tailAnswer{tail: Tail{Text: "still here\n", BootID: bootA, Live: true}}},
+		{"no answer", tailAnswer{err: ErrRouterUnreachable}},
+		{"a refusal of the same process", tailAnswer{tail: Tail{BootID: bootA}, err: ErrRouterUnreachable}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := eofFixture(t, nil)
+			s, fe := liveAtEOF(t, f, tc.second, tailAnswer{err: ErrRouterUnreachable})
+			f.waitState(s.ID, routing.AgentStateStarting)
+			if !f.recovering(s.ID) {
+				t.Fatal("not recovering")
+			}
+			noMoreEnds(t, fe)
+			if row := f.row(s.ID); row.State != routing.AgentStateStarting || row.EndReason != "" {
+				t.Fatalf("row %+v, want starting", row)
+			}
+			if f.tokens.isRevoked(s.ID) {
+				t.Fatal("run token revoked")
+			}
+			if n := len(f.relay.stopped()); n != 0 {
+				t.Fatalf("instance stopped: %v", f.relay.stopped())
+			}
+			if n := f.relay.probeCount(); n != 2 {
+				t.Fatalf("%d probes, want 2", n)
+			}
+		})
+	}
+}
+
+// I1, the live outcome: the recovery's probe finds the instance still running, so the
+// relay is dialed again and session/load reattaches the agent session: ready.
+func TestEOFSameBootIDStillLiveRedialsAndReloads(t *testing.T) {
+	f := eofFixture(t, nil)
+	live := tailAnswer{tail: Tail{Text: "still here\n", BootID: bootA, Live: true}}
+	s, fe := liveAtEOF(t, f, live, live)
+	f.waitState(s.ID, routing.AgentStateStarting)
+	f.clock.WaitWaiter(t, recoverBackoffFirst)
+	f.clock.Advance(recoverBackoffFirst)
+	a2 := recv(t, f.relay.dialed, "redial")
+	f.waitState(s.ID, routing.AgentStateReady)
+	var load acp.LoadSessionRequest
+	if err := json.Unmarshal(a2.call(t, acp.MethodSessionLoad), &load); err != nil || load.SessionID != "acp-1" {
+		t.Fatalf("load %+v %v", load, err)
+	}
+	if f.recovering(s.ID) || f.tokens.isRevoked(s.ID) {
+		t.Fatal("still recovering, or the token was revoked")
+	}
+	if err := f.hub.Prompt(f.ctx, s.ID, fe.ID(), nil); err != nil {
+		t.Fatal(err)
+	}
+	fe.next(t, kind(EventTurnEnd))
+}
+
+// I1, the crash outcome: the instance was crashing and the ServerAgent only removed it
+// slowly. The re-probe still finds it live, the session recovers, and the recovery's next
+// probe finds it removed: instance_crashed with the retained tail's line, without a
+// redial that would start a fresh process.
+func TestEOFSameBootIDStillLiveThenGoneIsCrashed(t *testing.T) {
+	f := eofFixture(t, nil)
+	s, fe := liveAtEOF(t, f,
+		tailAnswer{tail: Tail{Text: "still here\n", BootID: bootA, Live: true}},
+		tailAnswer{tail: Tail{Text: "x\nfatal: slow removal\n", BootID: bootA}})
+	f.waitState(s.ID, routing.AgentStateStarting)
+	if !f.recovering(s.ID) {
+		t.Fatal("not recovering after the re-probe")
+	}
+	f.clock.WaitWaiter(t, recoverBackoffFirst)
+	f.clock.Advance(recoverBackoffFirst)
+	f.wantEnd(fe, s.ID, routing.AgentEndInstanceCrashed, "fatal: slow removal")
+	if n := f.relay.probeCount(); n != 3 {
+		t.Fatalf("%d probes, want 3", n)
+	}
+	f.relay.mu.Lock()
+	dials := f.relay.dials
+	f.relay.mu.Unlock()
+	if dials != 1 {
+		t.Fatalf("%d dials, want no redial", dials)
+	}
+}
+
+// A session that was never ready has no agent session to reload: a relay that ends during
+// the start with the instance still live after the re-probe fails the start
+// instance_crashed with the re-probe's line, as before the live recovery existed.
+func TestEOFDuringStartStillLiveIsCrashed(t *testing.T) {
+	f := eofFixture(t, nil)
+	f.relay.script = func(int) agentScript { return agentScript{hangInit: true} }
+	f.relay.setTails(
+		tailAnswer{tail: Tail{Text: "first\n", BootID: bootA, Live: true}},
+		tailAnswer{tail: Tail{Text: "still here\n", BootID: bootA, Live: true}})
+	type res struct {
+		row routing.AgentSession
+		err error
+	}
+	got := make(chan res, 1)
+	go func() {
+		row, err := f.hub.Start(f.ctx, f.startReq())
+		got <- res{row, err}
+	}()
+	a := recv(t, f.relay.dialed, "dial")
+	a.waitFor(t, acp.MethodInitialize)
+	a.kill()
+	recv(t, f.relay.tailProbes, "first probe")
+	f.clock.WaitWaiter(t, relayReprobeDelay)
+	f.clock.Advance(relayReprobeDelay)
+	r := recv(t, got, "start result")
+	var se *StartError
+	if !errors.As(r.err, &se) || se.EndReason != routing.AgentEndInstanceCrashed || se.Detail != "still here" {
+		t.Fatalf("start = %+v, %v", r.row, r.err)
 	}
 }
 

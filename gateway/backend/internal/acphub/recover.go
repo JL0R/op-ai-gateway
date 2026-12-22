@@ -198,7 +198,7 @@ const (
 )
 
 // recoverLive recovers a live session whose relay to the agent process boot ended while
-// the router was unreachable (ADR-179). Until the window ends (until) it waits with the
+// the router was unreachable or the instance kept running (ADR-179). Until the window ends (until) it waits with the
 // recovery backoff, then probes the router:
 //   - another process answered: the ServerAgent restarted and its adoption removed the
 //     instance, instance_lost;
