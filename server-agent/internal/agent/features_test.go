@@ -1308,3 +1308,27 @@ func TestFeaturesDeclareInstanceLastStderr(t *testing.T) {
 		t.Fatalf("Version = %q, want 0.39.0", Version)
 	}
 }
+
+func TestFeaturesDeclareInstanceMask(t *testing.T) {
+	if FeatureInstanceMask != "instance_mask" {
+		t.Fatalf("FeatureInstanceMask = %q, want the wire literal instance_mask", FeatureInstanceMask)
+	}
+	found := false
+	for _, f := range Features {
+		if f.Name == FeatureInstanceMask {
+			found = true
+			if f.Since != "0.39.0" {
+				t.Fatalf("instance_mask Since = %q, want 0.39.0", f.Since)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("Features does not declare instance_mask")
+	}
+	if !slices.Contains(FeatureNames(), FeatureInstanceMask) {
+		t.Fatal("FeatureNames() lacks instance_mask")
+	}
+	if Version != "0.39.0" {
+		t.Fatalf("Version = %q, want 0.39.0", Version)
+	}
+}

@@ -67,6 +67,7 @@ func stderrTailLocked(l *clog) (text string, truncated bool) {
 func (h *logHub) retainLocked(id string, removedAt time.Time) {
 	now := h.now()
 	if l := h.logs[id]; l != nil {
+		clear(l.followers) // a retained ring is not a live log: no more pushes
 		t := retainedTail{until: removedAt.Add(tailRetention)}
 		t.text, t.truncated = stderrTailLocked(l)
 		if _, had := h.tails[id]; had {

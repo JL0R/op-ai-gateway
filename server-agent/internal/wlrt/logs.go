@@ -95,6 +95,11 @@ type logWatchCommand struct {
 // clog is one container's log state.
 type clog struct {
 	masker *secretMasker
+	// followers are the streamMasks bound to this log that are still
+	// running, so a live mask push (mask_push.go) can swap their masker.
+	// Per log, not per id: a follower of a superseded log never gets the
+	// next generation's masker. Guarded by logHub.mu.
+	followers map[*streamMask]struct{}
 
 	ring        entryQ
 	ringDropped int64 // text bytes evicted from the ring so far
@@ -308,9 +313,24 @@ func (h *logHub) newStreamMask(id string) *streamMask {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if l := h.logs[id]; l != nil {
-		return &streamMask{m: l.masker, l: l}
+		sm := &streamMask{m: l.masker, l: l}
+		if l.followers == nil {
+			l.followers = map[*streamMask]struct{}{}
+		}
+		l.followers[sm] = struct{}{}
+		return sm
 	}
 	return nil
+}
+
+// endStreamMask unregisters a follower that has ended (nil is a no-op).
+func (h *logHub) endStreamMask(sm *streamMask) {
+	if sm == nil || sm.l == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(sm.l.followers, sm)
 }
 
 // event records a lifecycle entry.
@@ -369,6 +389,9 @@ func (h *logHub) appendLocked(id string, l *clog, e logEntry) {
 func (h *logHub) forget(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if l := h.logs[id]; l != nil {
+		clear(l.followers)
+	}
 	delete(h.logs, id)
 	delete(h.replay, id)
 	delete(h.ready, id)
@@ -629,6 +652,7 @@ const maxLastLine = 4 << 10
 func (h *logHub) follow(ctx context.Context, src logSource, sm *streamMask) {
 	f := &logFollowState{h: h, logSource: src, sm: sm}
 	defer f.closeFirst()
+	defer h.endStreamMask(sm)
 	backoff := logBackoffFloor
 	for ctx.Err() == nil {
 		began := time.Now()

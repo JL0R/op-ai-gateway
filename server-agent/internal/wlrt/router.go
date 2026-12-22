@@ -27,6 +27,7 @@ type ensurer interface {
 	OpenStdio(ctx context.Context, target string) (*stdioRelay, error)
 	StopInstance(ctx context.Context, id, key string) error
 	InstanceLastStderr(ctx context.Context, id, key string) (text string, truncated bool, err error)
+	AddInstanceMask(ctx context.Context, id, key string, values []MaskValue) (masked int, err error)
 }
 
 // Request headers the router handles itself: the JWT the gateway sends for an
@@ -172,6 +173,10 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	if rq.agent && rq.instance && rq.path == pathLastStderr {
 		rt.serveLastStderr(w, req, rq)
+		return
+	}
+	if rq.agent && rq.instance && rq.path == pathMask {
+		rt.serveMask(w, req, rq)
 		return
 	}
 	if rq.stdio {
@@ -482,4 +487,49 @@ func writeCode(w http.ResponseWriter, status int, code, reason string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// pathMask is the router's own write route below an agent instance: vault
+// values to add to the instance's log masker.
+const pathMask = "/mask"
+
+// Mask push limits: the request body, the values in one request, and the
+// error codes of a refused one.
+const (
+	maxMaskBodyBytes     = 64 << 10
+	maxMaskRequestValues = 32
+	codeInvalidMask      = "invalid_mask_request"
+	codeMaskLimit        = "mask_limit"
+)
+
+// serveMask answers POST /c/<id>/u/<key>/mask of an agent definition. It
+// never creates an instance.
+func (rt *router) serveMask(w http.ResponseWriter, req *http.Request, rq routed) {
+	if req.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeCode(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, "")
+		return
+	}
+	var body struct {
+		Values []MaskValue `json:"values"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxMaskBodyBytes))
+	if err := dec.Decode(&body); err != nil || dec.More() || len(body.Values) > maxMaskRequestValues {
+		writeCode(w, http.StatusBadRequest, codeInvalidMask, "")
+		return
+	}
+	masked, err := rt.rt.AddInstanceMask(req.Context(), rq.id, rq.key, body.Values)
+	switch {
+	case err == nil:
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(struct {
+			Masked int `json:"masked"`
+		}{masked})
+	case errors.Is(err, ErrMaskLimit):
+		writeCode(w, http.StatusBadRequest, codeMaskLimit, "")
+	case errors.Is(err, ErrNotFound):
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
+	default:
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, "")
+	}
 }

@@ -725,6 +725,14 @@ var Features = []Feature{
 	//
 	// Since is 0.39.0 (the agent workloads follow-ups bump).
 	{Name: FeatureInstanceLastStderr, Since: sinceAgentFollowups},
+	// instance_mask: POST /c/<id>/u/<key>/mask adds vault values to the log
+	// masker of a live agent instance ({"values":[{"name","value"}]}, at most
+	// 32 values and 64 KiB; 256 masked values per instance in all), so output
+	// written after the push shows ${secret:vault:<name>} instead of the
+	// value. Declared unconditionally.
+	//
+	// Since is 0.39.0 (the agent workloads follow-ups bump).
+	{Name: FeatureInstanceMask, Since: sinceAgentFollowups},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -856,6 +864,10 @@ const FeatureRouterBootID = "router_boot_id"
 // FeatureInstanceLastStderr names the instance_last_stderr feature (see its
 // registry entry): the retained stderr tail of an agent instance.
 const FeatureInstanceLastStderr = "instance_last_stderr"
+
+// FeatureInstanceMask names the instance_mask feature (see its registry
+// entry): the live log-mask push of an agent instance.
+const FeatureInstanceMask = "instance_mask"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

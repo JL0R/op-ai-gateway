@@ -45,6 +45,7 @@ type fakeEnsurer struct {
 	stopErr  error  // StopInstance error
 	lastText string // InstanceLastStderr answer
 	lastErr  error
+	maskErr  error // AddInstanceMask error
 	stopMu   sync.Mutex
 	stopKeys []string
 }
@@ -58,6 +59,10 @@ func (f *fakeEnsurer) StopInstance(_ context.Context, id, key string) error {
 
 func (f *fakeEnsurer) InstanceLastStderr(context.Context, string, string) (string, bool, error) {
 	return f.lastText, false, f.lastErr
+}
+
+func (f *fakeEnsurer) AddInstanceMask(context.Context, string, string, []MaskValue) (int, error) {
+	return 0, f.maskErr
 }
 
 func (f *fakeEnsurer) OpenStdio(context.Context, string) (*stdioRelay, error) {
