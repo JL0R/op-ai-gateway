@@ -5,6 +5,8 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,8 +19,11 @@ import (
 	"op-ai-gateway/internal/totp"
 	"op-ai-gateway/internal/usage"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func newAuthTestServer(t *testing.T) (*Server, *portal.MemoryDirectory) {
@@ -89,10 +94,7 @@ func enableStorageModulesByDefault(t *testing.T, settings portal.SystemSettingsS
 
 func seedLoginUser(t *testing.T, dir *portal.MemoryDirectory, id, email, password, role string) {
 	t.Helper()
-	hash, err := auth.HashPassword(password)
-	if err != nil {
-		t.Fatalf("hash: %v", err)
-	}
+	hash := testPasswordHash(t, password)
 	now := time.Now().UTC()
 	if err := dir.CreateUser(context.Background(), store.User{ID: id, Email: email, DisplayName: id, Role: role, Status: store.UserStatusActive, PreferredLanguage: "de", PasswordHash: hash, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("seed user: %v", err)
@@ -1137,5 +1139,39 @@ func TestSessionPrincipalVendorAccessIncludesGroups(t *testing.T) {
 	p := sessionPrincipal(store.User{ID: "usr_1", Role: "user"}, false)
 	if !p.VendorAccess.All || !p.VendorAccess.IncludeGroups {
 		t.Fatalf("VendorAccess = %#v, want All && IncludeGroups", p.VendorAccess)
+	}
+}
+
+// testPasswordHashes caches testPasswordHash per password.
+var testPasswordHashes sync.Map
+
+// testPasswordHash is a bcrypt hash of password at bcrypt.MinCost, in the format
+// auth.VerifyPassword checks (bcrypt over the base64 SHA-256 digest; the cost is
+// read from the hash). The production cost (auth.bcryptCost, 12) makes each seed
+// and each login about 0.2 s, which a fixture with four users, four logins and
+// an elevation paid on every test; the login path itself is unchanged. If the
+// digest in auth ever changes, every login in these tests fails loudly, and
+// TestTestPasswordHashMatchesProduction pins the match directly.
+func testPasswordHash(t *testing.T, password string) string {
+	t.Helper()
+	if h, ok := testPasswordHashes.Load(password); ok {
+		return h.(string)
+	}
+	sum := sha256.Sum256([]byte(password))
+	hash, err := bcrypt.GenerateFromPassword([]byte(base64.StdEncoding.EncodeToString(sum[:])), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("hash: %v", err)
+	}
+	testPasswordHashes.Store(password, string(hash))
+	return string(hash)
+}
+
+func TestTestPasswordHashMatchesProduction(t *testing.T) {
+	h := testPasswordHash(t, "password-1")
+	if !auth.VerifyPassword(h, "password-1") || auth.VerifyPassword(h, "password-2") {
+		t.Fatal("the test hash does not verify like a production hash")
+	}
+	if cost, err := bcrypt.Cost([]byte(h)); err != nil || cost != bcrypt.MinCost {
+		t.Fatalf("cost = %d, %v", cost, err)
 	}
 }

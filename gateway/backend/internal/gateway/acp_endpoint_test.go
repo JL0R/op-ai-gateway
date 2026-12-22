@@ -1046,15 +1046,29 @@ func TestACPEndedSessionReportsEnded(t *testing.T) {
 // and loads afresh.
 func TestACPDroppedFrontendClosesSocket(t *testing.T) {
 	accepted := make(chan *websocket.Conn, 1)
+	exited, release := make(chan struct{}), make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(exited)
 		ws, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
 		accepted <- ws
-		<-r.Context().Done()
+		// The request context of a hijacked WebSocket never ends: the handler waits for
+		// the test's own release instead.
+		<-release
 	}))
 	defer ts.Close()
+	// The handler must not outlive the test (M7: it waited on the request context of a
+	// hijacked WebSocket, which never ends, and leaked for the rest of the run).
+	defer func() {
+		close(release)
+		select {
+		case <-exited:
+		case <-time.After(agentTestWait):
+			t.Error("the test server's handler goroutine leaked")
+		}
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http"), nil)
