@@ -3,12 +3,12 @@
 #
 # Continuous integration: format check, lint, build, and test for the Go
 # modules (backend, server-agent, gateway-connect) and the React/TypeScript
-# frontend; the docs
-# consistency check; the offline tests of the local Sonar tooling; the offline
-# test of the opencode config generator (gen-opencode-config.sh); the
-# e2e:runtime Playwright suite; the e2e:rpc-cluster suite against a real
-# llama.cpp build; the agent end-to-end test; and the agent-codex image build. Ready to run as soon as a runner is attached to the
-# repository.
+# frontend; the docs consistency check; the offline tests of the local Sonar
+# tooling; the offline test of the opencode config generator
+# (gen-opencode-config.sh); the e2e:runtime Playwright suite; the
+# e2e:rpc-cluster suite against a real llama.cpp build; the agent end-to-end
+# test; and the agent-codex image build. Ready to run as soon as a runner is
+# attached to the repository.
 name: CI
 
 on:

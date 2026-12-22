@@ -301,7 +301,6 @@ func (sm *streamMask) mask(stream string, b []byte, final bool) string {
 	return sm.m.mask(&sm.carry[streamIdx(stream)], b, final)
 }
 
-// newStreamMask binds a follower to container id's current masker.
 // current returns id's log, to bind later events to it (see eventOn).
 func (h *logHub) current(id string) *clog {
 	h.mu.Lock()
@@ -309,6 +308,9 @@ func (h *logHub) current(id string) *clog {
 	return h.logs[id]
 }
 
+// newStreamMask binds a follower to container id's current masker and
+// registers it with the log, so a later mask push reaches it. It returns nil
+// when id has no log yet (the follower then fails closed, see streamMask).
 func (h *logHub) newStreamMask(id string) *streamMask {
 	h.mu.Lock()
 	defer h.mu.Unlock()

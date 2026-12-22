@@ -8,6 +8,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/routing"
+	"strings"
 	"testing"
 )
 
@@ -189,5 +190,29 @@ func TestReleaseOnDemandRefusalsUnchanged(t *testing.T) {
 		if rows, _ := x.s.routes.VaultAccessByEntry(x.ctx, id, 10); len(rows) != 0 {
 			t.Fatalf("refused release logged a row: %+v", rows)
 		}
+	}
+}
+
+// A refused mask push leaves one Warn for the operator with the session, the
+// entry name, the container and the error, and never the value.
+func TestReleaseOnDemandMaskFailureLogsWithoutValue(t *testing.T) {
+	m := &fakeMasker{err: errors.New("router said no")}
+	x, _, containerID := newMaskFixture(t, m)
+	var err error
+	out := captureSlog(t, func() { _, err = x.s.ReleaseOnDemand(x.ctx, x.runContext(), "ok") })
+	if !errors.Is(err, ErrVaultMaskFailed) {
+		t.Fatalf("release = %v, want ErrVaultMaskFailed", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], "level=WARN") {
+		t.Fatalf("log = %q, want one Warn line", out)
+	}
+	for _, want := range []string{"session_id=" + x.sess.ID, "entry_name=ok", "container_id=" + containerID, "router said no"} {
+		if !strings.Contains(lines[0], want) {
+			t.Errorf("log line %q lacks %q", lines[0], want)
+		}
+	}
+	if strings.Contains(out, vaultSecretValue) {
+		t.Fatalf("the log carries the value: %q", out)
 	}
 }

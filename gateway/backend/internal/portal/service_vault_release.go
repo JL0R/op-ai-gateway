@@ -6,6 +6,7 @@ package portal
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
 	"slices"
@@ -220,7 +221,8 @@ func (s *Service) ReleaseOnDemand(ctx context.Context, rc RunContext, name strin
 // is stored as starting, and an ended one has no instance to hold the value.
 // Every failure except ErrMaskUnsupported (the server's agent lacks
 // instance_mask, or no masker is wired) refuses the release as
-// ErrVaultMaskFailed with an access row of outcome mask_failed and no bytes.
+// ErrVaultMaskFailed with an access row of outcome mask_failed and no bytes; a
+// refused push also logs one Warn (session, entry name, container, error).
 func (s *Service) maskBeforeRelease(ctx context.Context, e routing.VaultEntry, sess routing.AgentSession, value string) error {
 	if !vaultMaskState(sess.State) {
 		return s.refuseMaskFailed(ctx, e, sess)
@@ -238,6 +240,9 @@ func (s *Service) maskBeforeRelease(ctx context.Context, e routing.VaultEntry, s
 	if err == nil || errors.Is(err, ErrMaskUnsupported) {
 		return nil
 	}
+	// The entry's name only: neither the value nor the masker's error carries it.
+	slog.Warn("vault: mask push before an on-demand release refused; the release is refused",
+		"session_id", sess.ID, "entry_name", e.Name, "container_id", tpl.ContainerID, "err", err)
 	return s.refuseMaskFailed(ctx, e, sess)
 }
 

@@ -100,12 +100,13 @@ func asAgentError(err error) error {
 }
 
 // Dial opens GET <router>/c/<id>/u/<key>/stdio with the op-mcp-stdio upgrade
-// and returns the raw connection after the 101 (with the agent process's boot id): newline-delimited traffic
-// both ways. A new relay to an instance restarts its process. The router's
-// 409 instance_env_required is answered once with env (X-OP-Instance-Env), so
-// the instance is created with it. Errors: *ErrAgentUnavailable (a 503, its
-// reason passed through, or a reason the gateway could tell) and
-// ErrAgentUnsupported (the agent lacks workload_agent).
+// and returns the raw connection after the 101, with the agent process's boot
+// id: newline-delimited traffic both ways. A new relay to an instance restarts
+// its process. The router's 409 instance_env_required is answered once with
+// env (X-OP-Instance-Env), so the instance is created with it. Errors:
+// *ErrAgentUnavailable (a 503, its reason passed through, or a reason the
+// gateway could tell) and ErrAgentUnsupported (the agent lacks
+// workload_agent).
 func (a agentRelay) Dial(ctx context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error) {
 	target, err := a.target(ctx, containerID)
 	if err != nil {
