@@ -47,6 +47,15 @@ type Service struct {
 	beforeRead func()
 }
 
+// Response header names and values.
+const (
+	headerContentType   = "Content-Type"
+	headerContentLength = "Content-Length"
+	headerCacheControl  = "Cache-Control"
+	noStore             = "no-store"
+	contentTypeBinary   = "application/octet-stream"
+)
+
 // errPurged and errNotGranted are internal; they never carry a path.
 var (
 	errPurged     = errors.New("areastore: area purged")
@@ -320,8 +329,8 @@ func (s *Service) stillGranted(c *call) bool {
 // --- responses ---
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(headerContentType, "application/json")
+	w.Header().Set(headerCacheControl, noStore)
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -380,6 +389,16 @@ func (s *Service) fail(w http.ResponseWriter, areaID string, err error) {
 			"error", fsx.PathFree(err, ErrCorrupt, ErrJournalFailed, ErrClosed))
 	}
 	writeError(w, code)
+}
+
+// failChunk answers a chunk lookup error: 404 for a missing chunk, else as
+// fail does.
+func (s *Service) failChunk(w http.ResponseWriter, areaID string, err error) {
+	if errors.Is(err, ErrNotFound) {
+		writeError(w, codeChunkNotFound)
+		return
+	}
+	s.fail(w, areaID, err)
 }
 
 // --- request bodies ---
@@ -477,17 +496,13 @@ func (s *Service) handleMissing(w http.ResponseWriter, r *http.Request, c *call)
 func (s *Service) handleChunkGet(w http.ResponseWriter, r *http.Request, c *call) {
 	f, size, err := c.st.GetChunk(r.PathValue("id"))
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			writeError(w, codeChunkNotFound)
-			return
-		}
-		s.fail(w, c.areaID, err)
+		s.failChunk(w, c.areaID, err)
 		return
 	}
 	defer f.Close()
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(headerContentType, contentTypeBinary)
+	w.Header().Set(headerContentLength, strconv.FormatInt(size, 10))
+	w.Header().Set(headerCacheControl, noStore)
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		copyWithDeadline(w, f)
@@ -530,58 +545,67 @@ func (s *Service) handleBatchGet(w http.ResponseWriter, r *http.Request, c *call
 	if !ok {
 		return
 	}
-	// Size every chunk first (opening and closing one at a time, so no more
-	// than one descriptor is held) so 404 and 413 can still be answered
-	// before the header.
-	sizes := make([]int64, len(ids))
-	var total int64
+	sizes, total, ok := s.sizeChunks(w, c, ids)
+	if !ok {
+		return
+	}
+	w.Header().Set(headerContentType, contentTypeBinary)
+	w.Header().Set(headerContentLength, strconv.FormatInt(total, 10))
+	w.Header().Set(headerCacheControl, noStore)
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	for i, id := range ids {
+		if !writeFrame(w, rc, c.st, id, sizes[i]) {
+			return
+		}
+	}
+}
+
+// sizeChunks sizes every chunk of ids and the batch answer they make,
+// opening and closing one at a time (so no more than one descriptor is held),
+// so 404 and 413 can still be answered before the header. On failure it has
+// answered and reports false.
+func (s *Service) sizeChunks(w http.ResponseWriter, c *call, ids []string) (sizes []int64, total int64, ok bool) {
+	sizes = make([]int64, len(ids))
 	for i, id := range ids {
 		f, size, err := c.st.GetChunk(id)
 		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				writeError(w, codeChunkNotFound)
-				return
-			}
-			s.fail(w, c.areaID, err)
-			return
+			s.failChunk(w, c.areaID, err)
+			return nil, 0, false
 		}
 		_ = f.Close()
 		sizes[i] = size
 		total += frameHeader + idLen + size
 		if total > MaxBatchBytes {
 			writeError(w, codeTooLarge)
-			return
+			return nil, 0, false
 		}
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	rc := http.NewResponseController(w)
-	for i, id := range ids {
-		// Each file is opened only when its frame is written. A chunk that
-		// vanished or changed meanwhile ends the answer short, which the
-		// client sees as a truncated body.
-		f, size, err := c.st.GetChunk(id)
-		if err != nil || size != sizes[i] {
-			if f != nil {
-				_ = f.Close()
-			}
-			panic(http.ErrAbortHandler)
+	return sizes, total, true
+}
+
+// writeFrame writes the batch frame of chunk id, sized want, and reports
+// false when the client stopped reading. The file is opened only when its
+// frame is written. A chunk that vanished or changed meanwhile ends the
+// answer short, which the client sees as a truncated body.
+func writeFrame(w http.ResponseWriter, rc *http.ResponseController, st *Store, id string, want int64) bool {
+	f, size, err := st.GetChunk(id)
+	if err != nil || size != want {
+		if f != nil {
+			_ = f.Close()
 		}
-		var head [frameHeader + idLen]byte
-		binary.BigEndian.PutUint32(head[:frameHeader], uint32(idLen+size))
-		copy(head[frameHeader:], id)
-		_ = rc.SetWriteDeadline(time.Now().Add(bodyIdleTimeout))
-		_, werr := w.Write(head[:])
-		if werr == nil {
-			copyWithDeadline(w, f)
-		}
-		_ = f.Close()
-		if werr != nil {
-			return
-		}
+		panic(http.ErrAbortHandler)
 	}
+	var head [frameHeader + idLen]byte
+	binary.BigEndian.PutUint32(head[:frameHeader], uint32(idLen+size))
+	copy(head[frameHeader:], id)
+	_ = rc.SetWriteDeadline(time.Now().Add(bodyIdleTimeout))
+	_, werr := w.Write(head[:])
+	if werr == nil {
+		copyWithDeadline(w, f)
+	}
+	_ = f.Close()
+	return werr == nil
 }
 
 func (s *Service) handleBatchPut(w http.ResponseWriter, r *http.Request, c *call) {
@@ -601,28 +625,38 @@ func (s *Service) handleBatchPut(w http.ResponseWriter, r *http.Request, c *call
 			writeError(w, codeInvalidRequest)
 			return
 		}
-		var id [idLen]byte
-		if _, err := io.ReadFull(in, id[:]); err != nil {
-			s.fail(w, c.areaID, err)
-			return
-		}
-		frame := &io.LimitedReader{R: in, N: n - idLen}
-		if err := c.st.PutChunk(string(id[:]), frame, n-idLen, c.grant.quota); err != nil {
-			s.fail(w, c.areaID, err)
-			return
-		}
-		// A chunk that already exists is not read; skip to the next frame.
-		if _, err := io.Copy(io.Discard, frame); err != nil {
-			s.fail(w, c.areaID, err)
-			return
-		}
-		if frame.N != 0 { // the body ended inside the frame
-			writeError(w, codeInvalidRequest)
+		if !s.putFrame(w, in, c, n-idLen) {
 			return
 		}
 		stored++
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stored": stored})
+}
+
+// putFrame reads the rest of one batch frame after its length header, the
+// chunk id and size bytes of sealed chunk, and stores the chunk. On failure
+// it has answered and reports false.
+func (s *Service) putFrame(w http.ResponseWriter, in io.Reader, c *call, size int64) bool {
+	var id [idLen]byte
+	if _, err := io.ReadFull(in, id[:]); err != nil {
+		s.fail(w, c.areaID, err)
+		return false
+	}
+	frame := &io.LimitedReader{R: in, N: size}
+	if err := c.st.PutChunk(string(id[:]), frame, size, c.grant.quota); err != nil {
+		s.fail(w, c.areaID, err)
+		return false
+	}
+	// A chunk that already exists is not read; skip to the next frame.
+	if _, err := io.Copy(io.Discard, frame); err != nil {
+		s.fail(w, c.areaID, err)
+		return false
+	}
+	if frame.N != 0 { // the body ended inside the frame
+		writeError(w, codeInvalidRequest)
+		return false
+	}
+	return true
 }
 
 func (s *Service) handleChunkList(w http.ResponseWriter, r *http.Request, c *call) {
@@ -744,18 +778,11 @@ func (s *Service) handleStream(w http.ResponseWriter, r *http.Request, c *call) 
 	if from == 0 {
 		next = c.st.Usage().OldestSeq
 	}
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(headerContentType, "application/x-ndjson")
+	w.Header().Set(headerCacheControl, noStore)
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
-	enc := json.NewEncoder(w)
-	send := func(v any) bool {
-		_ = rc.SetWriteDeadline(time.Now().Add(bodyIdleTimeout))
-		if enc.Encode(v) != nil {
-			return false
-		}
-		return rc.Flush() == nil
-	}
+	sw := &streamWriter{rc: rc, enc: json.NewEncoder(w)}
 	if rc.Flush() != nil { // let the client see the headers now
 		return
 	}
@@ -763,39 +790,70 @@ func (s *Service) handleStream(w http.ResponseWriter, r *http.Request, c *call) 
 		if s.beforeRead != nil {
 			s.beforeRead()
 		}
-		recs, _, err := c.st.Read(next, 0)
-		if errors.Is(err, ErrTruncated) {
-			// Compaction passed the reader: say so, so a client can tell
-			// this from a shutdown and resync.
-			send(apiError{Code: codeJournalTruncated})
+		var sent, ok bool
+		next, sent, ok = streamRecords(sw, c.st, next)
+		if !ok {
 			return
 		}
-		if err != nil {
+		if !sent && !s.awaitRecord(r.Context(), sw, c.st, next) {
 			return
 		}
-		for i := range recs {
-			if !send(&recs[i]) {
-				return
-			}
-			next = recs[i].Seq + 1
+	}
+}
+
+// streamWriter sends NDJSON values on a subscribe stream.
+type streamWriter struct {
+	rc  *http.ResponseController
+	enc *json.Encoder
+}
+
+// send writes and flushes v; false means the client is gone.
+func (sw *streamWriter) send(v any) bool {
+	_ = sw.rc.SetWriteDeadline(time.Now().Add(bodyIdleTimeout))
+	if sw.enc.Encode(v) != nil {
+		return false
+	}
+	return sw.rc.Flush() == nil
+}
+
+// streamRecords sends the records from next on. It returns the seq after the
+// last record sent, whether any was sent, and false when the stream ends.
+func streamRecords(sw *streamWriter, st *Store, next uint64) (_ uint64, sent, ok bool) {
+	recs, _, err := st.Read(next, 0)
+	if errors.Is(err, ErrTruncated) {
+		// Compaction passed the reader: say so, so a client can tell
+		// this from a shutdown and resync.
+		sw.send(apiError{Code: codeJournalTruncated})
+		return next, false, false
+	}
+	if err != nil {
+		return next, false, false
+	}
+	for i := range recs {
+		if !sw.send(&recs[i]) {
+			return next, false, false
 		}
-		if len(recs) > 0 {
-			continue
-		}
-		wctx, cancel := context.WithTimeout(r.Context(), s.heartbeat)
-		err = c.st.Wait(wctx, next-1)
-		cancel()
-		switch {
-		case err == nil:
-		case r.Context().Err() != nil:
-			return
-		case errors.Is(err, context.DeadlineExceeded):
-			if !send(map[string]bool{"heartbeat": true}) {
-				return
-			}
-		default:
-			return
-		}
+		next = recs[i].Seq + 1
+	}
+	return next, len(recs) > 0, true
+}
+
+// awaitRecord waits up to one heartbeat for a record from next on and sends
+// a heartbeat when none came. It reports false when the stream ends: the
+// request ended, the store closed, or the client is gone.
+func (s *Service) awaitRecord(ctx context.Context, sw *streamWriter, st *Store, next uint64) bool {
+	wctx, cancel := context.WithTimeout(ctx, s.heartbeat)
+	err := st.Wait(wctx, next-1)
+	cancel()
+	switch {
+	case err == nil:
+		return true
+	case ctx.Err() != nil:
+		return false
+	case errors.Is(err, context.DeadlineExceeded):
+		return sw.send(map[string]bool{"heartbeat": true})
+	default:
+		return false
 	}
 }
 
@@ -835,10 +893,10 @@ func (s *Service) handleCheckpointGet(w http.ResponseWriter, r *http.Request, c 
 		return
 	}
 	defer f.Close()
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.Header().Set(headerContentType, contentTypeBinary)
+	w.Header().Set(headerContentLength, strconv.FormatInt(size, 10))
 	w.Header().Set("X-OP-Area-Checkpoint-Seq", strconv.FormatUint(seq, 10))
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(headerCacheControl, noStore)
 	w.WriteHeader(http.StatusOK)
 	copyWithDeadline(w, f)
 }

@@ -131,6 +131,23 @@ func newSegment(first uint64, size int64) segment {
 	return segment{first: first, size: size, marks: []mark{{seq: first, off: 0}}}
 }
 
+// markIfDue adds the offset mark for the record seq at off when seq is the
+// next mark seq.
+func (seg *segment) markIfDue(seq uint64, off int64) {
+	if last := seg.marks[len(seg.marks)-1]; seq == last.seq+markEvery {
+		seg.marks = append(seg.marks, mark{seq: seq, off: off})
+	}
+}
+
+// markFor returns the last mark at or before the record from.
+func (seg *segment) markFor(from uint64) mark {
+	if from <= seg.first {
+		return seg.marks[0]
+	}
+	k := min(int((from-seg.first)/markEvery), len(seg.marks)-1)
+	return seg.marks[k]
+}
+
 func segmentName(first uint64) string { return fmt.Sprintf("%020d%s", first, segmentExt) }
 
 func segmentPath(first uint64) string { return journalDir + "/" + segmentName(first) }
@@ -159,13 +176,8 @@ func validEntry(e *Entry) bool {
 // ErrConflict. On success the record is fsynced before Append returns and
 // waiters are woken. Appends are never refused for quota.
 func (s *Store) Append(entries []Entry) (Record, []Conflict, error) {
-	if len(entries) == 0 || len(entries) > MaxAppendEntries {
-		return Record{}, nil, fmt.Errorf("%w: entry count", ErrInvalid)
-	}
-	for i := range entries {
-		if !validEntry(&entries[i]) {
-			return Record{}, nil, fmt.Errorf("%w: entry", ErrInvalid)
-		}
+	if err := validEntries(entries); err != nil {
+		return Record{}, nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -176,33 +188,11 @@ func (s *Store) Append(entries []Entry) (Record, []Conflict, error) {
 		return Record{}, nil, ErrJournalFailed
 	}
 
-	overlay := map[string]head{}
-	var conflicts []Conflict
-	for i := range entries {
-		e := &entries[i]
-		cur, ok := overlay[e.FileID]
-		if !ok {
-			cur, ok = s.heads[e.FileID]
-		}
-		accept := (ok && e.BaseVersionID == cur.VersionID) || (e.BaseVersionID == "" && (!ok || cur.Deleted))
-		if !accept {
-			conflicts = append(conflicts, Conflict{FileID: e.FileID, HeadVersionID: cur.VersionID, Deleted: cur.Deleted})
-			continue
-		}
-		overlay[e.FileID] = head{VersionID: e.NewVersionID, Deleted: e.Kind == KindDelete}
-	}
-	if len(conflicts) > 0 {
+	if conflicts := s.conflictsLocked(entries); len(conflicts) > 0 {
 		return Record{}, conflicts, ErrConflict
 	}
 
-	// A record is never older than the one before it, even when the clock
-	// steps back: the gateway's retention assumes record times do not
-	// decrease with seq.
-	at := s.now().UTC()
-	if at.Before(s.lastTime) {
-		at = s.lastTime
-	}
-	rec := Record{Seq: s.head + 1, Time: at, Entries: slices.Clone(entries)}
+	rec := Record{Seq: s.head + 1, Time: s.recordTimeLocked(), Entries: slices.Clone(entries)}
 	line, err := json.Marshal(&rec)
 	if err != nil {
 		return Record{}, nil, err
@@ -227,31 +217,63 @@ func (s *Store) Append(entries []Entry) (Record, []Conflict, error) {
 	return rec, nil, nil
 }
 
+// validEntries checks an append's entry count and every entry.
+func validEntries(entries []Entry) error {
+	if len(entries) == 0 || len(entries) > MaxAppendEntries {
+		return fmt.Errorf("%w: entry count", ErrInvalid)
+	}
+	for i := range entries {
+		if !validEntry(&entries[i]) {
+			return fmt.Errorf("%w: entry", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// conflictsLocked applies entries in order to an overlay of the heads index
+// and returns the ones it rejects: an entry is accepted when its base equals
+// the file's head version, or when its base is "" and the file has no head
+// or a deleted one. Called with s.mu held; the heads index is not changed.
+func (s *Store) conflictsLocked(entries []Entry) []Conflict {
+	overlay := map[string]head{}
+	var conflicts []Conflict
+	for i := range entries {
+		e := &entries[i]
+		cur, ok := overlay[e.FileID]
+		if !ok {
+			cur, ok = s.heads[e.FileID]
+		}
+		accept := (ok && e.BaseVersionID == cur.VersionID) || (e.BaseVersionID == "" && (!ok || cur.Deleted))
+		if !accept {
+			conflicts = append(conflicts, Conflict{FileID: e.FileID, HeadVersionID: cur.VersionID, Deleted: cur.Deleted})
+			continue
+		}
+		overlay[e.FileID] = head{VersionID: e.NewVersionID, Deleted: e.Kind == KindDelete}
+	}
+	return conflicts
+}
+
+// recordTimeLocked is the time of the next record. A record is never older
+// than the one before it, even when the clock steps back: the gateway's
+// retention assumes record times do not decrease with seq. Called with s.mu
+// held.
+func (s *Store) recordTimeLocked() time.Time {
+	at := s.now().UTC()
+	if at.Before(s.lastTime) {
+		at = s.lastTime
+	}
+	return at
+}
+
 // writeRecord appends line (record seq) to the last segment, starting a new
 // one when there is none or the last one is full, and fsyncs it. A failed
 // write is truncated off again. Called with s.mu held.
 func (s *Store) writeRecord(seq uint64, line []byte) error {
-	if n := len(s.segs); n == 0 || s.segs[n-1].size >= segmentRotateBytes {
-		if s.active != nil {
-			_ = s.active.Close()
-			s.active = nil
-		}
-		s.segs = append(s.segs, newSegment(seq, 0))
-	}
+	s.rotateLocked(seq)
 	seg := &s.segs[len(s.segs)-1]
 	if s.active == nil {
-		name := segmentPath(seg.first)
-		_, statErr := s.root.Lstat(name)
-		f, err := s.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, fileMode)
-		if err != nil {
-			if errors.Is(statErr, fs.ErrNotExist) && seg.size == 0 {
-				s.segs = s.segs[:len(s.segs)-1]
-			}
+		if err := s.openActiveLocked(seg); err != nil {
 			return err
-		}
-		s.active = f
-		if errors.Is(statErr, fs.ErrNotExist) {
-			syncDir(s.root, journalDir) // make the new segment's name durable
 		}
 	}
 	_, err := s.active.Write(line)
@@ -265,10 +287,42 @@ func (s *Store) writeRecord(seq uint64, line []byte) error {
 		}
 		return err
 	}
-	if last := seg.marks[len(seg.marks)-1]; seq == last.seq+markEvery {
-		seg.marks = append(seg.marks, mark{seq: seq, off: seg.size})
-	}
+	seg.markIfDue(seq, seg.size)
 	seg.size += int64(len(line))
+	return nil
+}
+
+// rotateLocked starts a new segment at seq when there is none or the last
+// one is full, closing the active file first. Called with s.mu held.
+func (s *Store) rotateLocked(seq uint64) {
+	if n := len(s.segs); n > 0 && s.segs[n-1].size < segmentRotateBytes {
+		return
+	}
+	if s.active != nil {
+		_ = s.active.Close()
+		s.active = nil
+	}
+	s.segs = append(s.segs, newSegment(seq, 0))
+}
+
+// openActiveLocked opens seg, the last segment, for appending as the active
+// file. A segment it creates gets its name fsynced into the directory; one
+// that could not be created and holds nothing is dropped again. Called with
+// s.mu held.
+func (s *Store) openActiveLocked(seg *segment) error {
+	name := segmentPath(seg.first)
+	_, statErr := s.root.Lstat(name)
+	f, err := s.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, fileMode)
+	if err != nil {
+		if errors.Is(statErr, fs.ErrNotExist) && seg.size == 0 {
+			s.segs = s.segs[:len(s.segs)-1]
+		}
+		return err
+	}
+	s.active = f
+	if errors.Is(statErr, fs.ErrNotExist) {
+		syncDir(s.root, journalDir) // make the new segment's name durable
+	}
 	return nil
 }
 
@@ -396,49 +450,74 @@ func (s *Store) Compact(truncateThrough uint64, drop []EntryRef) error {
 // in the retained records, by seq; nil when none does. Called with s.mu
 // held.
 func (s *Store) checkDrops(truncated uint64, drop []EntryRef) (dropSet, error) {
-	want := dropSet{}
-	var lo, hi uint64
+	want, lo, hi, err := s.wantedDrops(truncated, drop)
+	if err != nil || len(want) == 0 {
+		return nil, err
+	}
+	found, err := s.findDrops(want, lo, hi)
+	if err != nil || len(found) == 0 {
+		return nil, err
+	}
+	return found, nil
+}
+
+// wantedDrops validates drop and returns its refs above truncated, by seq,
+// with the lowest and highest of their seqs. Called with s.mu held.
+func (s *Store) wantedDrops(truncated uint64, drop []EntryRef) (want dropSet, lo, hi uint64, err error) {
+	want = dropSet{}
 	for _, r := range drop {
-		if r.Seq == 0 || r.Seq > s.head || !isLowerHex(r.FileID, 64) || !isLowerHex(r.VersionID, 32) {
-			return nil, fmt.Errorf("%w: entry ref", ErrInvalid)
-		}
-		if h, ok := s.heads[r.FileID]; ok && h.VersionID == r.VersionID {
-			return nil, ErrDropHead
+		if err := s.checkDropRef(r); err != nil {
+			return nil, 0, 0, err
 		}
 		if r.Seq <= truncated {
 			continue
 		}
-		if want[r.Seq] == nil {
-			want[r.Seq] = map[entryKey]bool{}
-		}
-		want[r.Seq][entryKey{r.FileID, r.VersionID}] = true
+		want.add(r.Seq, entryKey{r.FileID, r.VersionID})
 		if lo == 0 || r.Seq < lo {
 			lo = r.Seq
 		}
 		hi = max(hi, r.Seq)
 	}
-	if len(want) == 0 {
-		return nil, nil
+	return want, lo, hi, nil
+}
+
+// checkDropRef rejects a malformed ref (ErrInvalid) and one naming a file's
+// current head (ErrDropHead). Called with s.mu held.
+func (s *Store) checkDropRef(r EntryRef) error {
+	if r.Seq == 0 || r.Seq > s.head || !isLowerHex(r.FileID, 64) || !isLowerHex(r.VersionID, 32) {
+		return fmt.Errorf("%w: entry ref", ErrInvalid)
 	}
+	if h, ok := s.heads[r.FileID]; ok && h.VersionID == r.VersionID {
+		return ErrDropHead
+	}
+	return nil
+}
+
+// findDrops scans the records lo..hi and returns the wanted entries that are
+// still in them, by seq. Called with s.mu held.
+func (s *Store) findDrops(want dropSet, lo, hi uint64) (dropSet, error) {
 	found := dropSet{}
 	err := s.forEach(lo, func(rec *Record, _ int) (bool, error) {
-		if set := want[rec.Seq]; set != nil {
-			for i := range rec.Entries {
-				k := entryKey{rec.Entries[i].FileID, rec.Entries[i].NewVersionID}
-				if set[k] {
-					if found[rec.Seq] == nil {
-						found[rec.Seq] = map[entryKey]bool{}
-					}
-					found[rec.Seq][k] = true
-				}
+		set := want[rec.Seq]
+		if set == nil {
+			return rec.Seq >= hi, nil
+		}
+		for i := range rec.Entries {
+			if k := (entryKey{rec.Entries[i].FileID, rec.Entries[i].NewVersionID}); set[k] {
+				found.add(rec.Seq, k)
 			}
 		}
 		return rec.Seq >= hi, nil
 	})
-	if err != nil || len(found) == 0 {
-		return nil, err
+	return found, err
+}
+
+// add puts the entry k of record seq into d.
+func (d dropSet) add(seq uint64, k entryKey) {
+	if d[seq] == nil {
+		d[seq] = map[entryKey]bool{}
 	}
-	return found, nil
+	d[seq][k] = true
 }
 
 // rewriteSegments removes the segments wholly at or below truncated and
@@ -454,10 +533,7 @@ func (s *Store) rewriteSegments(truncated uint64, drops dropSet) error {
 	kept := make([]segment, 0, len(s.segs))
 	for i := range s.segs {
 		seg := s.segs[i]
-		last := s.head
-		if i+1 < len(s.segs) {
-			last = s.segs[i+1].first - 1
-		}
+		last := s.segmentLast(i)
 		if last <= truncated {
 			if err := s.root.Remove(segmentPath(seg.first)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				s.segs = append(kept, s.segs[i:]...)
@@ -479,6 +555,16 @@ func (s *Store) rewriteSegments(truncated uint64, drops dropSet) error {
 	s.segs = kept
 	syncDir(s.root, journalDir)
 	return nil
+}
+
+// segmentLast is the seq of the last record of segment i: the one before the
+// next segment's first, or the head for the last segment. Called with s.mu
+// held.
+func (s *Store) segmentLast(i int) uint64 {
+	if i+1 < len(s.segs) {
+		return s.segs[i+1].first - 1
+	}
+	return s.head
 }
 
 func hasDropIn(drops dropSet, first, last uint64) bool {
@@ -506,31 +592,7 @@ func (s *Store) rewriteSegment(seg *segment, truncated uint64, drops dropSet) (s
 		return segment{}, err
 	}
 	w := bufio.NewWriter(f)
-	err = s.scanSegment(seg, seg.marks[0], func(rec *Record, _ int) (bool, error) {
-		if rec.Seq <= truncated {
-			return false, nil
-		}
-		if set := drops[rec.Seq]; set != nil {
-			keep := make([]Entry, 0, len(rec.Entries))
-			for i := range rec.Entries {
-				if !set[entryKey{rec.Entries[i].FileID, rec.Entries[i].NewVersionID}] {
-					keep = append(keep, rec.Entries[i])
-				}
-			}
-			rec.Entries = keep
-		}
-		line, err := json.Marshal(rec)
-		if err != nil {
-			return true, err
-		}
-		line = append(line, '\n')
-		if last := nseg.marks[len(nseg.marks)-1]; rec.Seq == last.seq+markEvery {
-			nseg.marks = append(nseg.marks, mark{seq: rec.Seq, off: nseg.size})
-		}
-		nseg.size += int64(len(line))
-		_, err = w.Write(line)
-		return false, err
-	})
+	err = s.copyRetained(w, seg, &nseg, truncated, drops)
 	if err == nil {
 		err = w.Flush()
 	}
@@ -553,29 +615,47 @@ func (s *Store) rewriteSegment(seg *segment, truncated uint64, drops dropSet) (s
 	return nseg, nil
 }
 
+// copyRetained writes to w seg's records after truncated, without the
+// entries of drops, as the records of nseg, whose size and marks it
+// advances.
+func (s *Store) copyRetained(w io.Writer, seg, nseg *segment, truncated uint64, drops dropSet) error {
+	return s.scanSegment(seg, seg.marks[0], func(rec *Record, _ int) (bool, error) {
+		if rec.Seq <= truncated {
+			return false, nil
+		}
+		dropEntries(rec, drops[rec.Seq])
+		line, err := json.Marshal(rec)
+		if err != nil {
+			return true, err
+		}
+		line = append(line, '\n')
+		nseg.markIfDue(rec.Seq, nseg.size)
+		nseg.size += int64(len(line))
+		_, err = w.Write(line)
+		return false, err
+	})
+}
+
+// dropEntries removes the entries of set (nil: none) from rec.
+func dropEntries(rec *Record, set map[entryKey]bool) {
+	if set == nil {
+		return
+	}
+	keep := make([]Entry, 0, len(rec.Entries))
+	for i := range rec.Entries {
+		if !set[entryKey{rec.Entries[i].FileID, rec.Entries[i].NewVersionID}] {
+			keep = append(keep, rec.Entries[i])
+		}
+	}
+	rec.Entries = keep
+}
+
 // forEach calls fn for each record with seq >= from, in order, until fn
 // stops it or the head is reached. Called with s.mu held.
 func (s *Store) forEach(from uint64, fn func(rec *Record, n int) (bool, error)) error {
-	i, _ := slices.BinarySearchFunc(s.segs, from, func(seg segment, seq uint64) int {
-		switch {
-		case seg.first > seq:
-			return 1
-		case seg.first < seq:
-			return -1
-		}
-		return 0
-	})
-	if i == len(s.segs) || s.segs[i].first > from {
-		i-- // the last segment starting at or before from
-	}
-	i = max(i, 0)
-	for ; i < len(s.segs); i++ {
+	for i := s.segmentFor(from); i < len(s.segs); i++ {
 		seg := &s.segs[i]
-		m := seg.marks[0]
-		if from > seg.first {
-			k := min(int((from-seg.first)/markEvery), len(seg.marks)-1)
-			m = seg.marks[k]
-		}
+		m := seg.markFor(from)
 		stopped := false
 		last := m.seq - 1
 		err := s.scanSegment(seg, m, func(rec *Record, n int) (bool, error) {
@@ -590,15 +670,29 @@ func (s *Store) forEach(from uint64, fn func(rec *Record, n int) (bool, error)) 
 		if err != nil || stopped {
 			return err
 		}
-		want := s.head
-		if i+1 < len(s.segs) {
-			want = s.segs[i+1].first - 1
-		}
-		if last != want {
+		if last != s.segmentLast(i) {
 			return fmt.Errorf("%w: journal segment ends early", ErrCorrupt)
 		}
 	}
 	return nil
+}
+
+// segmentFor returns the index of the last segment starting at or before
+// from (0 when none does). Called with s.mu held.
+func (s *Store) segmentFor(from uint64) int {
+	i, _ := slices.BinarySearchFunc(s.segs, from, func(seg segment, seq uint64) int {
+		switch {
+		case seg.first > seq:
+			return 1
+		case seg.first < seq:
+			return -1
+		}
+		return 0
+	})
+	if i == len(s.segs) || s.segs[i].first > from {
+		i-- // the last segment starting at or before from
+	}
+	return max(i, 0)
 }
 
 // scanSegment reads seg's records from mark m up to seg.size, checking that
@@ -624,9 +718,7 @@ func (s *Store) scanSegment(seg *segment, m mark, fn func(rec *Record, n int) (b
 		if json.Unmarshal(line, &rec) != nil || rec.Seq != seq {
 			return fmt.Errorf("%w: journal record", ErrCorrupt)
 		}
-		if last := seg.marks[len(seg.marks)-1]; seq == last.seq+markEvery {
-			seg.marks = append(seg.marks, mark{seq: seq, off: off})
-		}
+		seg.markIfDue(seq, off)
 		off += int64(len(line))
 		seq++
 		stop, err := fn(&rec, len(line))
@@ -648,27 +740,13 @@ func (s *Store) loadJournal() error {
 		return err
 	}
 	for _, name := range names {
-		digits, ok := strings.CutSuffix(name, segmentExt)
-		if !ok || len(digits) != 20 {
-			continue
+		if first, ok := parseSegmentName(name); ok {
+			s.segs = append(s.segs, newSegment(first, 0))
 		}
-		first, err := strconv.ParseUint(digits, 10, 64)
-		if err != nil || first == 0 {
-			continue
-		}
-		s.segs = append(s.segs, newSegment(first, 0))
 	}
 	// Zero-padded names sort numerically.
-	s.head = s.truncated
-	if n := len(s.segs); n > 0 {
-		last, err := s.recoverTail(&s.segs[n-1])
-		if err != nil {
-			return err
-		}
-		s.head = max(last, s.truncated)
-		if err := s.checkContinuity(); err != nil {
-			return err
-		}
+	if err := s.loadHead(); err != nil {
+		return err
 	}
 	if err := s.rewriteSegments(s.truncated, nil); err != nil {
 		return err
@@ -680,6 +758,36 @@ func (s *Store) loadJournal() error {
 		return err
 	}
 	return s.loadLastTime()
+}
+
+// parseSegmentName returns the first seq a segment file name carries; ok is
+// false for any other name.
+func parseSegmentName(name string) (first uint64, ok bool) {
+	digits, ok := strings.CutSuffix(name, segmentExt)
+	if !ok || len(digits) != 20 {
+		return 0, false
+	}
+	first, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil || first == 0 {
+		return 0, false
+	}
+	return first, true
+}
+
+// loadHead sets the head: it repairs the last segment's tail and checks the
+// segments' continuity; without segments the head is the truncation seq.
+func (s *Store) loadHead() error {
+	s.head = s.truncated
+	n := len(s.segs)
+	if n == 0 {
+		return nil
+	}
+	last, err := s.recoverTail(&s.segs[n-1])
+	if err != nil {
+		return err
+	}
+	s.head = max(last, s.truncated)
+	return s.checkContinuity()
 }
 
 // loadLastTime reads the newest record's time, the floor for the next
@@ -802,48 +910,75 @@ func (s *Store) recoverTail(seg *segment) (uint64, error) {
 		return 0, err
 	}
 	defer f.Close()
-	rd := bufio.NewReaderSize(f, 64<<10)
-	var off int64
-	seq := seg.first
-	for {
-		line, rerr := rd.ReadBytes('\n')
-		if len(line) == 0 && errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return 0, rerr
-		}
-		var rec Record
-		parsed := json.Unmarshal(line, &rec) == nil
-		if rerr == nil && parsed && rec.Seq == seq {
-			if last := seg.marks[len(seg.marks)-1]; seq == last.seq+markEvery {
-				seg.marks = append(seg.marks, mark{seq: seq, off: off})
-			}
-			off += int64(len(line))
-			seq++
-			continue
-		}
-		// A complete record with the wrong seq is no torn append.
-		if rerr == nil && parsed {
-			return 0, fmt.Errorf("%w: journal record out of sequence", ErrCorrupt)
-		}
-		// An unterminated or unparseable line: torn only when it is the
-		// final one.
-		if rerr == nil {
-			if _, perr := rd.Peek(1); !errors.Is(perr, io.EOF) {
-				return 0, fmt.Errorf("%w: journal record", ErrCorrupt)
-			}
-		}
+	off, seq, torn, err := scanTail(bufio.NewReaderSize(f, 64<<10), seg)
+	if err != nil {
+		return 0, err
+	}
+	if torn {
 		if err := f.Truncate(off); err != nil {
 			return 0, err
 		}
 		if err := f.Sync(); err != nil {
 			return 0, err
 		}
-		break
 	}
 	seg.size = off
 	return seq - 1, nil
+}
+
+// scanTail reads seg's records from rd up to the first line that is not the
+// next good record, extending seg's marks. It returns the offset after the
+// last good record, the seq the next record would have, and whether a torn
+// final line follows (to be truncated); a bad line that is not torn is
+// ErrCorrupt.
+func scanTail(rd *bufio.Reader, seg *segment) (off int64, seq uint64, torn bool, err error) {
+	seq = seg.first
+	for {
+		line, rerr := rd.ReadBytes('\n')
+		if len(line) == 0 && errors.Is(rerr, io.EOF) {
+			return off, seq, false, nil
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return 0, 0, false, rerr
+		}
+		good, err := judgeTailLine(rd, line, rerr == nil, seq)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if !good {
+			return off, seq, true, nil
+		}
+		seg.markIfDue(seq, off)
+		off += int64(len(line))
+		seq++
+	}
+}
+
+// judgeTailLine classifies a line of the last segment, read up to its
+// newline (complete) or up to EOF: good when it is the record want, an
+// ErrCorrupt error when it cannot be a torn append, else torn (good false,
+// no error).
+func judgeTailLine(rd *bufio.Reader, line []byte, complete bool, want uint64) (good bool, err error) {
+	var rec Record
+	parsed := json.Unmarshal(line, &rec) == nil
+	switch {
+	case complete && parsed && rec.Seq == want:
+		return true, nil
+	case complete && parsed:
+		// A complete record with the wrong seq is no torn append.
+		return false, fmt.Errorf("%w: journal record out of sequence", ErrCorrupt)
+	case complete && !atEOF(rd):
+		// An unterminated or unparseable line: torn only when it is the
+		// final one.
+		return false, fmt.Errorf("%w: journal record", ErrCorrupt)
+	}
+	return false, nil
+}
+
+// atEOF reports whether rd has nothing left to read.
+func atEOF(rd *bufio.Reader) bool {
+	_, err := rd.Peek(1)
+	return errors.Is(err, io.EOF)
 }
 
 // loadHeads loads heads.json and replays the records after its seq; it also

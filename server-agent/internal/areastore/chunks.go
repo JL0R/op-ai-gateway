@@ -29,25 +29,34 @@ func (s *Store) loadChunks() error {
 		if !p.IsDir() || !isLowerHex(p.Name(), 2) {
 			continue
 		}
-		dir := chunksDir + "/" + p.Name()
-		if err := s.sweepTemps(dir); err != nil {
+		if err := s.loadChunkPrefix(p.Name()); err != nil {
 			return err
 		}
-		files, err := readDir(s.root, dir)
+	}
+	return nil
+}
+
+// loadChunkPrefix removes the stray temp files of one prefix directory and
+// counts the chunks it holds.
+func (s *Store) loadChunkPrefix(prefix string) error {
+	dir := chunksDir + "/" + prefix
+	if err := s.sweepTemps(dir); err != nil {
+		return err
+	}
+	files, err := readDir(s.root, dir)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		if !f.Type().IsRegular() || !ValidChunkID(f.Name()) || f.Name()[:2] != prefix {
+			continue
+		}
+		fi, err := f.Info()
 		if err != nil {
 			return err
 		}
-		for _, f := range files {
-			if !f.Type().IsRegular() || !ValidChunkID(f.Name()) || f.Name()[:2] != p.Name() {
-				continue
-			}
-			fi, err := f.Info()
-			if err != nil {
-				return err
-			}
-			s.chunkBytes += fi.Size()
-			s.chunkCount++
-		}
+		s.chunkBytes += fi.Size()
+		s.chunkCount++
 	}
 	return nil
 }
@@ -126,10 +135,8 @@ func (s *Store) touchLocked(name string) (done bool, err error) {
 // refreshes the mtime of every one that is, so a garbage collection that
 // started earlier keeps it.
 func (s *Store) Missing(ids []string) ([]string, error) {
-	for _, id := range ids {
-		if !ValidChunkID(id) {
-			return nil, fmt.Errorf("%w: chunk id", ErrInvalid)
-		}
+	if err := validChunkIDs(ids); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -183,35 +190,69 @@ func (s *Store) ListChunks(after string, limit int) ([]ChunkInfo, string, error)
 	}
 	out := []ChunkInfo{}
 	for _, p := range prefixes {
-		if !isLowerHex(p, 2) || (after != "" && p < after[:2]) {
+		if !listablePrefix(p, after) {
 			continue
 		}
-		dir := chunksDir + "/" + p
-		names, err := sortedNames(s.root, dir)
+		var full bool
+		out, full, err = s.appendChunkPage(out, p, after, limit)
 		if err != nil {
 			return nil, "", err
 		}
-		for _, id := range names {
-			if !ValidChunkID(id) || id[:2] != p || id <= after {
-				continue
-			}
-			fi, err := s.root.Lstat(dir + "/" + id)
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return nil, "", err
-			}
-			if !fi.Mode().IsRegular() {
-				continue
-			}
-			out = append(out, ChunkInfo{ID: id, Size: fi.Size(), MTime: fi.ModTime().UTC()})
-			if len(out) > limit {
-				return out[:limit], out[limit-1].ID, nil
-			}
+		if full {
+			return out[:limit], out[limit-1].ID, nil
 		}
 	}
 	return out, "", nil
+}
+
+// listablePrefix reports whether prefix directory p is a chunk prefix that
+// can hold ids after after.
+func listablePrefix(p, after string) bool {
+	return isLowerHex(p, 2) && (after == "" || p >= after[:2])
+}
+
+// appendChunkPage appends to out the chunks of prefix directory p with ids
+// after after, in id order, stopping as soon as out holds more than limit
+// (full). Called with s.mu held.
+func (s *Store) appendChunkPage(out []ChunkInfo, p, after string, limit int) (_ []ChunkInfo, full bool, _ error) {
+	dir := chunksDir + "/" + p
+	names, err := sortedNames(s.root, dir)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, id := range names {
+		if !ValidChunkID(id) || id[:2] != p || id <= after {
+			continue
+		}
+		info, ok, err := s.statChunk(dir, id)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			continue
+		}
+		out = append(out, info)
+		if len(out) > limit {
+			return out, true, nil
+		}
+	}
+	return out, false, nil
+}
+
+// statChunk describes the chunk id in dir; ok is false when it vanished or
+// is not a regular file.
+func (s *Store) statChunk(dir, id string) (_ ChunkInfo, ok bool, _ error) {
+	fi, err := s.root.Lstat(dir + "/" + id)
+	if errors.Is(err, fs.ErrNotExist) {
+		return ChunkInfo{}, false, nil
+	}
+	if err != nil {
+		return ChunkInfo{}, false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return ChunkInfo{}, false, nil
+	}
+	return ChunkInfo{ID: id, Size: fi.Size(), MTime: fi.ModTime().UTC()}, true, nil
 }
 
 // DeleteChunks removes each chunk of ids whose mtime is before olderThan;
@@ -220,10 +261,8 @@ func (s *Store) ListChunks(after string, limit int) ([]ChunkInfo, string, error)
 // never lost to a concurrent delete. Absent ids are skipped. A failed
 // removal does not stop the others; the first such error is returned.
 func (s *Store) DeleteChunks(ids []string, olderThan time.Time) (deleted, keptRecent int, err error) {
-	for _, id := range ids {
-		if !ValidChunkID(id) {
-			return 0, 0, fmt.Errorf("%w: chunk id", ErrInvalid)
-		}
+	if err := validChunkIDs(ids); err != nil {
+		return 0, 0, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -255,6 +294,17 @@ func (s *Store) DeleteChunks(ids []string, olderThan time.Time) (deleted, keptRe
 		s.chunkCount--
 	}
 	return deleted, keptRecent, err
+}
+
+// validChunkIDs reports an ErrInvalid error when any of ids is not a chunk
+// id.
+func validChunkIDs(ids []string) error {
+	for _, id := range ids {
+		if !ValidChunkID(id) {
+			return fmt.Errorf("%w: chunk id", ErrInvalid)
+		}
+	}
+	return nil
 }
 
 // cmp keeps the first non-nil error.
