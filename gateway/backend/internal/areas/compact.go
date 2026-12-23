@@ -48,10 +48,22 @@ type CompactResult struct {
 
 // RetainedSeqs returns, ascending, the journal states retention keeps:
 // head; every seq with a time at or after now − All; the greatest seq of
-// each UTC hour in [now − Hourly, now − All); and the greatest seq of each
-// UTC day in [now − Daily, now − Hourly).
+// each UTC hour in the hourly band, below now − All; and the greatest seq
+// of each UTC day among its records in the daily band, from now − Daily.
+//
+// The edge between the hourly and the daily band is aligned to whole UTC
+// hours: an hour belongs entirely to the hourly band when it starts at or
+// after the start of the hour holding now − Hourly, and entirely to the
+// daily band otherwise. Cutting an hour there would let its early records
+// join their day's daily part, whose greatest seq could then be a record
+// that was not the greatest of its hour a moment before: a seq that left R
+// would come back, after compaction may have dropped it. Aligned, R is
+// monotone: once a seq is not in R, it never is again at a later now. (The
+// edges at now − All and now − Daily need no alignment: leaving the All
+// band only narrows, and ageing out only removes.)
 func RetainedSeqs(records []RecordTime, head uint64, now time.Time, r Retention) []uint64 {
-	allFrom, hourFrom, dayFrom := now.Add(-r.All), now.Add(-r.Hourly), now.Add(-r.Daily)
+	allFrom, dayFrom := now.Add(-r.All), now.Add(-r.Daily)
+	hourFrom := now.Add(-r.Hourly).UTC().Truncate(time.Hour)
 	keep := map[uint64]bool{head: true}
 	hours, days := map[time.Time]uint64{}, map[time.Time]uint64{}
 	for _, rec := range records {
@@ -59,7 +71,7 @@ func RetainedSeqs(records []RecordTime, head uint64, now time.Time, r Retention)
 		switch {
 		case !ts.Before(allFrom):
 			keep[rec.Seq] = true
-		case !ts.Before(hourFrom):
+		case !ts.Truncate(time.Hour).Before(hourFrom):
 			// Truncate counts from the zero time, a UTC midnight, so hours
 			// and days are UTC ones.
 			h := ts.Truncate(time.Hour)

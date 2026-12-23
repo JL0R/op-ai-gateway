@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"op-ai-gateway/internal/areacrypt"
 	"slices"
 	"strings"
@@ -29,12 +30,15 @@ func TestRetainedSeqs(t *testing.T) {
 
 	// The expectation, worked out per record from its successor: a record
 	// in the hourly (daily) band is kept when the next record lies in
-	// another hour (day) or in a newer band.
+	// another hour (day) or in a newer band. The hourly band holds whole
+	// UTC hours: the hour of now − 7 d (10:00 to 11:00, cut at 10:15) is
+	// hourly entirely, so its 10:00 and 10:10 records are hourly too.
+	hourlyFrom := now.Add(-7 * 24 * time.Hour).Truncate(time.Hour)
 	band := func(ts time.Time) int {
 		switch age := now.Sub(ts); {
 		case age <= 24*time.Hour:
 			return 0
-		case age <= 7*24*time.Hour:
+		case !ts.Truncate(time.Hour).Before(hourlyFrom):
 			return 1
 		case age <= 30*24*time.Hour:
 			return 2
@@ -96,6 +100,39 @@ func TestRetainedSeqs(t *testing.T) {
 	// An empty journal keeps its head 0.
 	if got := RetainedSeqs(nil, 0, now, DefaultRetention); !slices.Equal(got, []uint64{0}) {
 		t.Fatalf("empty journal = %v", got)
+	}
+}
+
+// TestRetainedSeqsIsMonotone: a seq that retention once let go never comes
+// back at a later now, so compaction can drop it for good. Records are
+// spread randomly within hours (several per hour, distinct times), which
+// is where a band edge inside an hour would bring a seq back.
+func TestRetainedSeqsIsMonotone(t *testing.T) {
+	rng := rand.New(rand.NewPCG(10, 20))
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	var recs []RecordTime
+	for ts := base; ts.Before(base.Add(40 * 24 * time.Hour)); ts = ts.Add(time.Duration(1+rng.IntN(45)) * time.Minute) {
+		recs = append(recs, RecordTime{Seq: uint64(len(recs) + 1), Time: ts})
+	}
+	head := recs[len(recs)-1].Seq
+	last := recs[len(recs)-1].Time
+	gone := map[uint64]time.Time{} // seq -> the now that first left it out
+	for now := last; now.Before(last.Add(35 * 24 * time.Hour)); now = now.Add(time.Duration(1+rng.IntN(25)) * time.Minute) {
+		in := map[uint64]bool{}
+		for _, s := range RetainedSeqs(recs, head, now, DefaultRetention) {
+			in[s] = true
+			if at, ok := gone[s]; ok {
+				t.Fatalf("seq %d (at %s) left R at %s and is back at %s", s, recs[s-1].Time.Format(time.RFC3339), at.Format(time.RFC3339), now.Format(time.RFC3339))
+			}
+		}
+		for _, r := range recs {
+			if _, ok := gone[r.Seq]; !ok && !in[r.Seq] {
+				gone[r.Seq] = now
+			}
+		}
+	}
+	if len(gone) < len(recs)/2 {
+		t.Fatalf("only %d of %d seqs ever left R: not a useful run", len(gone), len(recs))
 	}
 }
 
@@ -451,15 +488,19 @@ func TestCompactRepeatedlyKeepsEveryRetainedState(t *testing.T) {
 	env.fake.setClock(env.clock.Now)
 	c := env.client(true)
 
+	setClock := func(ts time.Time) { env.clock.Advance(ts.Sub(env.clock.Now())) }
+	// One slot writes three records in one hour at distinct times (+0,
+	// +20 min, +40 min), so an hour edge can fall between them.
 	writes := 0
-	write := func() {
+	write := func(slot time.Time) {
 		writes++
+		setClock(slot)
 		mustWrite(t, c, "/a.txt", []byte(fmt.Sprintf("a %d", writes)), WriteOptions{BaseVersion: "*", Writer: "w"})
+		setClock(slot.Add(20 * time.Minute))
+		mustWrite(t, c, fmt.Sprintf("/b%d.txt", writes%3), []byte(fmt.Sprintf("b %d", writes)), WriteOptions{BaseVersion: "*", Writer: "w"})
+		setClock(slot.Add(40 * time.Minute))
 		if writes%2 == 0 {
-			mustWrite(t, c, fmt.Sprintf("/b%d.txt", writes%3), []byte(fmt.Sprintf("b %d", writes)), WriteOptions{BaseVersion: "*", Writer: "w"})
-		}
-		if writes%5 == 0 {
-			p := fmt.Sprintf("/b%d.txt", (writes/5)%3)
+			p := fmt.Sprintf("/b%d.txt", (writes/2)%3)
 			if n, err := c.Stat(ctx, testAreaID, p); err == nil {
 				if err := c.Delete(ctx, testAreaID, p, n.VersionID, "w"); err != nil {
 					t.Fatal(err)
@@ -497,21 +538,26 @@ func TestCompactRepeatedlyKeepsEveryRetainedState(t *testing.T) {
 			}
 		}
 	}
+	// A slot every 3 h. The daily pass runs 10 min past the day's first
+	// slot time, so 7 days back its edge falls between that slot's first
+	// and second record. On days 12 and 38 a pass also runs every hour.
+	start := env.clock.Now()
 	for day := range 45 {
-		for range 8 {
-			write()
-			env.clock.Advance(3 * time.Hour)
-		}
-		if day == 12 || day == 38 {
-			for h := range 6 {
-				write()
-				env.clock.Advance(time.Hour)
-				compact(fmt.Sprintf("day %d, hourly pass %d", day, h))
+		dayStart := start.Add(time.Duration(day) * 24 * time.Hour)
+		for k := range 8 {
+			slot := dayStart.Add(time.Duration(k) * 3 * time.Hour)
+			write(slot)
+			if day == 12 || day == 38 {
+				for h := range 3 {
+					setClock(slot.Add(50*time.Minute + time.Duration(h)*time.Hour))
+					compact(fmt.Sprintf("day %d, slot %d, hourly pass %d", day, k, h))
+				}
 			}
 		}
+		setClock(dayStart.Add(24*time.Hour + 10*time.Minute))
 		compact(fmt.Sprintf("day %d", day))
 	}
-	if passes < 50 || truncations < 10 {
+	if passes < 90 || truncations < 10 {
 		t.Fatalf("%d passes, %d of them truncated: not a useful script", passes, truncations)
 	}
 
