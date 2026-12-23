@@ -28,9 +28,11 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       storageEnabled?: boolean;
       settings?: Partial<SystemSettings>;
       update?: Api['updateSystemSettings'];
+      listStorageServers?: Api['listStorageServers'];
     } = {},
   ) {
     const settings = {
+      storage_enabled: opts.storageEnabled ?? true,
       files_enabled: false,
       files_default_storage_server: '',
       files_user_area_quota_bytes: 10 * GIB,
@@ -38,25 +40,28 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     } as SystemSettings;
     const api: Api = {
       updateSystemSettings: opts.update ?? vi.fn(async () => settings),
-      listStorageServers: vi.fn(async () => ({
-        data: [server('srv_a', 'Alpha', true), server('srv_b', 'Beta', false)],
-      })),
+      listStorageServers:
+        opts.listStorageServers ??
+        vi.fn(async () => ({
+          data: [server('srv_a', 'Alpha', true), server('srv_b', 'Beta', false)],
+        })),
       listAdminAreas: vi.fn(async () => ({ data: [] })),
       setAdminAreaQuota: vi.fn(async () => undefined),
     };
     const onSaved = vi.fn();
-    render(
+    const view = (current: SystemSettings) => (
       <ToastProvider>
         <FilesSettingsSection
           t={t}
           api={api}
-          settings={settings}
-          storageEnabled={opts.storageEnabled ?? true}
+          settings={current}
+          storageEnabled={current.storage_enabled}
           onSaved={onSaved}
         />
-      </ToastProvider>,
+      </ToastProvider>
     );
-    return { api, onSaved };
+    const { rerender } = render(view(settings));
+    return { api, onSaved, settings, rerender: (s: SystemSettings) => rerender(view(s)) };
   }
 
   afterEach(cleanup);
@@ -119,6 +124,43 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(api.updateSystemSettings).toHaveBeenCalledWith(
         expect.objectContaining({ files_user_area_quota_bytes: 0 }),
       );
+    });
+
+    it('does not read the server list while storage is off, and shows no error', async () => {
+      // The route answers 409 storage.module_disabled while storage is off.
+      const list = vi.fn(async () => {
+        throw new PortalApiError(409, 'storage.module_disabled', 'raw');
+      });
+      setup({ storageEnabled: false, listStorageServers: list });
+      expect(await screen.findByLabelText(t.filesEnabledLabel)).toBeDisabled();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(list).not.toHaveBeenCalled();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('loads the server list once storage is switched on', async () => {
+      const { api, settings, rerender } = setup({ storageEnabled: false });
+      await screen.findByLabelText(t.filesEnabledLabel);
+      expect(api.listStorageServers).not.toHaveBeenCalled();
+      rerender({ ...settings, storage_enabled: true });
+      await waitFor(() => expect(api.listStorageServers).toHaveBeenCalledTimes(1));
+      fireEvent.mouseDown(screen.getByLabelText(t.filesDefaultServerLabel));
+      expect(
+        within(await screen.findByRole('listbox')).getByRole('option', { name: 'Alpha' }),
+      ).toBeInTheDocument();
+    });
+
+    it('does not send an untouched default server, so a stale one cannot block saving', async () => {
+      const { api } = setup({
+        settings: { files_enabled: true, files_default_storage_server: 'srv_gone' },
+      });
+      fireEvent.click(await screen.findByLabelText(t.filesEnabledLabel));
+      fireEvent.click(screen.getByRole('button', { name: t.filesSaveLabel }));
+      await waitFor(() => expect(api.updateSystemSettings).toHaveBeenCalled());
+      expect(api.updateSystemSettings).toHaveBeenCalledWith({
+        files_enabled: false,
+        files_user_area_quota_bytes: 10 * GIB,
+      });
     });
 
     it('shows a localized message for files.default_server_not_allowed', async () => {

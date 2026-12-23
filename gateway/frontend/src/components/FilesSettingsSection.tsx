@@ -49,7 +49,16 @@ export function FilesSettingsSection({
   const [pendingQuota, setPendingQuota] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // The server list route sits behind the storage module and answers 409
+  // storage.module_disabled while storage is off (the stored switch, not an unsaved
+  // flip). So the list is read only while storage is stored as on, and read again
+  // when it turns on; while it is off the list is empty and nothing is reported.
+  const storageStored = settings?.storage_enabled ?? false;
   useEffect(() => {
+    if (!storageStored) {
+      setServers([]);
+      return;
+    }
     let live = true;
     api
       .listStorageServers()
@@ -62,9 +71,10 @@ export function FilesSettingsSection({
     return () => {
       live = false;
     };
-    // The list is read once on mount, like the other settings sub-panels.
+    // The list follows the stored storage switch only, like the other settings
+    // sub-panels read theirs once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [storageStored]);
 
   const storedBytes = settings?.files_user_area_quota_bytes ?? 0;
   const enabled = pendingEnabled ?? settings?.files_enabled ?? false;
@@ -81,9 +91,13 @@ export function FilesSettingsSection({
     if (quotaBytes === null) return;
     setBusy(true);
     try {
+      // The default server is sent only when the admin picked one: the backend
+      // validates it when it changes (or when files is being enabled), so a stored
+      // default that is no longer eligible never blocks switching files off or
+      // changing the quota.
       const updated = await api.updateSystemSettings({
         files_enabled: enabled,
-        files_default_storage_server: defaultServer,
+        ...(pendingServer === null ? {} : { files_default_storage_server: pendingServer }),
         files_user_area_quota_bytes: quotaBytes,
       });
       setPendingEnabled(null);
