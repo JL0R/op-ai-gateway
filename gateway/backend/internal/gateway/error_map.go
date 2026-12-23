@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"op-ai-gateway/internal/account"
 	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/portal"
 )
@@ -95,6 +96,25 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrMcpCredentialsMissing, status: http.StatusBadRequest, code: "credentials_missing", msg: "a required credential is not set; enter it under My MCP connections"},
 	{err: portal.ErrFilesModuleDisabled, status: http.StatusConflict, code: codeFilesModuleDisabled, msg: msgFilesModuleDisabled},
 	{err: portal.ErrFilesServerInUse, status: http.StatusConflict, code: codeFilesServerInUse, msg: msgFilesServerInUse},
+	{err: portal.ErrFilesKeyRequired, status: http.StatusConflict, code: "files.key_required", msg: "files need a capture encryption key and a persistent store"},
+	{err: portal.ErrFilesNoStorageServer, status: http.StatusConflict, code: "files.no_storage_server", msg: "no storage server is set up to hold file areas"},
+	{err: portal.ErrFilesNotFound, status: http.StatusNotFound, code: "files.not_found", msg: "file area not found"},
+	{err: portal.ErrFilesQuotaInvalid, status: http.StatusBadRequest, code: "files.quota_invalid", msg: "the quota must be a whole number of bytes, 0 or more"},
+	{err: portal.ErrChatGroupNotFound, status: http.StatusNotFound, code: "chat_groups.not_found", msg: "chat group not found"},
+	{err: portal.ErrChatGroupNameTaken, status: http.StatusConflict, code: "chat_groups.name_taken", msg: "a chat group with this name already exists"},
+	{err: portal.ErrChatGroupNameInvalid, status: http.StatusBadRequest, code: "chat_groups.name_invalid", msg: "the name must be 1 to 80 characters without control characters"},
+	{err: portal.ErrChatGroupChatNotFound, status: http.StatusNotFound, code: "chat_groups.chat_not_found", msg: "a chat was not found"},
+	// The area client's own errors (internal/areas). No phase-1 endpoint returns them
+	// yet; they are mapped here so the file tools answer with one status per code.
+	{err: areas.ErrInvalidPath, status: http.StatusBadRequest, code: "files.invalid_path", msg: "the path is not valid"},
+	{err: areas.ErrInvalidRange, status: http.StatusBadRequest, code: "files.invalid_range", msg: "the offset and length must not be negative"},
+	{err: areas.ErrNotFound, status: http.StatusNotFound, code: "files.not_found", msg: "file or folder not found"},
+	{err: areas.ErrExists, status: http.StatusConflict, code: "files.exists", msg: "a file or folder already exists at this path"},
+	{err: areas.ErrStale, status: http.StatusConflict, code: "files.stale", msg: "the file changed since it was read"},
+	{err: areas.ErrReadOnly, status: http.StatusForbidden, code: "files.read_only", msg: "this area is read-only for you"},
+	{err: areas.ErrQuota, status: http.StatusInsufficientStorage, code: "files.quota_exceeded", msg: "the file area's quota is used up"},
+	{err: areas.ErrTooLarge, status: http.StatusRequestEntityTooLarge, code: "files.too_large", msg: "the file is too large"},
+	{err: areas.ErrUnavailable, status: http.StatusServiceUnavailable, code: "files.storage_unavailable", msg: "the storage server holding the file area is not available"},
 	{err: portal.ErrMirrorModuleDisabled, status: http.StatusConflict, code: codeMirrorModuleDisabled, msg: msgMirrorModuleDisabled},
 	{err: portal.ErrApplicationNotFound, status: http.StatusNotFound, code: portal.CodeApplicationNotFound, msg: msgApplicationNotFound},
 	{err: portal.ErrServerNotFound, status: http.StatusNotFound, code: portal.CodeServerNotFound, msg: msgServerNotFound},

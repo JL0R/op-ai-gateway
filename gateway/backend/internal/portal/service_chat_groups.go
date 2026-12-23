@@ -58,8 +58,15 @@ func (s *Service) ownedChatGroup(ctx context.Context, userID, groupID string) (s
 	return g, err
 }
 
+// Every method below starts with areasReady, the gate EnsureUserArea uses, so a group
+// is only ever touched where its area can later be created: the files module is on,
+// a capture key exists and the store is not volatile.
+
 // CreateChatGroup creates an empty group; names are unique per user.
 func (s *Service) CreateChatGroup(ctx context.Context, userID, name string) (ChatGroupDTO, error) {
+	if err := s.areasReady(ctx); err != nil {
+		return ChatGroupDTO{}, err
+	}
 	name, err := cleanChatGroupName(name)
 	if err != nil {
 		return ChatGroupDTO{}, err
@@ -84,6 +91,9 @@ func (s *Service) CreateChatGroup(ctx context.Context, userID, name string) (Cha
 
 // RenameChatGroup renames one of the user's groups.
 func (s *Service) RenameChatGroup(ctx context.Context, userID, groupID, name string) (ChatGroupDTO, error) {
+	if err := s.areasReady(ctx); err != nil {
+		return ChatGroupDTO{}, err
+	}
 	name, err := cleanChatGroupName(name)
 	if err != nil {
 		return ChatGroupDTO{}, err
@@ -111,6 +121,9 @@ func (s *Service) RenameChatGroup(ctx context.Context, userID, groupID, name str
 // DeleteChatGroup deletes a group and soft-deletes its area. The group goes first:
 // a failed area delete leaves an orphan the sweep catches.
 func (s *Service) DeleteChatGroup(ctx context.Context, userID, groupID string) error {
+	if err := s.areasReady(ctx); err != nil {
+		return err
+	}
 	g, err := s.ownedChatGroup(ctx, userID, groupID)
 	if err != nil {
 		return err
@@ -139,6 +152,9 @@ func (s *Service) DeleteChatGroup(ctx context.Context, userID, groupID string) e
 
 // ListChatGroups lists the user's groups with their chats, by name.
 func (s *Service) ListChatGroups(ctx context.Context, userID string) ([]ChatGroupDTO, error) {
+	if err := s.areasReady(ctx); err != nil {
+		return nil, err
+	}
 	if s.chatGroups == nil {
 		return []ChatGroupDTO{}, nil
 	}
@@ -159,6 +175,9 @@ func (s *Service) ListChatGroups(ctx context.Context, userID string) ([]ChatGrou
 
 // SetChatGroupChats replaces a group's chats; every chat must be the user's.
 func (s *Service) SetChatGroupChats(ctx context.Context, userID, groupID string, chatIDs []string) error {
+	if err := s.areasReady(ctx); err != nil {
+		return err
+	}
 	g, err := s.ownedChatGroup(ctx, userID, groupID)
 	if err != nil {
 		return err

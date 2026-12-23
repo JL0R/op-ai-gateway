@@ -332,3 +332,45 @@ func TestAdminAreaListShowsNoTitles(t *testing.T) {
 		t.Fatalf("quota = %d, pushes = %v", got.QuotaBytes, e.changed)
 	}
 }
+
+// Every chat-group method shares EnsureUserArea's readiness gate, so the HTTP layer
+// and the service agree: no cipher or a volatile store is files.key_required and a
+// module that is off is files.module_disabled, before any group is touched.
+func TestChatGroupMethodsNeedFilesReadiness(t *testing.T) {
+	e := newAreaEnv(t)
+	g, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "Docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := map[string]func() error{
+		"create": func() error { _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "Other"); return err },
+		"rename": func() error { _, err := e.svc.RenameChatGroup(e.ctx, "usr_a", g.ID, "Renamed"); return err },
+		"delete": func() error { return e.svc.DeleteChatGroup(e.ctx, "usr_a", g.ID) },
+		"list":   func() error { _, err := e.svc.ListChatGroups(e.ctx, "usr_a"); return err },
+		"chats":  func() error { return e.svc.SetChatGroupChats(e.ctx, "usr_a", g.ID, nil) },
+	}
+	cipher := e.svc.cipher
+	e.svc.cipher = nil
+	for name, call := range calls {
+		if err := call(); !errors.Is(err, ErrFilesKeyRequired) {
+			t.Errorf("%s without a cipher = %v, want ErrFilesKeyRequired", name, err)
+		}
+	}
+	e.svc.cipher, e.svc.settingsVolatile = cipher, true
+	for name, call := range calls {
+		if err := call(); !errors.Is(err, ErrFilesKeyRequired) {
+			t.Errorf("%s on a volatile store = %v, want ErrFilesKeyRequired", name, err)
+		}
+	}
+	e.svc.settingsVolatile = false
+	setFilesSetting(t, e.svc, filesEnabledKey, "false")
+	for name, call := range calls {
+		if err := call(); !errors.Is(err, ErrFilesModuleDisabled) {
+			t.Errorf("%s with the module off = %v, want ErrFilesModuleDisabled", name, err)
+		}
+	}
+	setFilesSetting(t, e.svc, filesEnabledKey, "true")
+	if list, err := e.svc.ListChatGroups(e.ctx, "usr_a"); err != nil || len(list) != 1 || list[0].Name != "Docs" {
+		t.Fatalf("refused calls changed the groups: %+v, %v", list, err)
+	}
+}
