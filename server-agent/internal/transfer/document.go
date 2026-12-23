@@ -82,6 +82,25 @@ type StorageSection struct {
 	// declaring storage_github).
 	GitHubLists   []GitHubList   `json:"github_lists,omitempty"`
 	GitHubImports []GitHubImport `json:"github_imports,omitempty"`
+	// Areas are the file areas this server holds and who may use them (sent
+	// only to an agent declaring area_store).
+	Areas []AreaGrant `json:"areas,omitempty"`
+}
+
+// AreaGrant is one file area of a storage server: its id, its quota and the
+// keys that authorise access to it. The gateway keeps the secrets; the
+// document carries only their SHA-256.
+type AreaGrant struct {
+	AreaID     string    `json:"area_id"`
+	QuotaBytes int64     `json:"quota_bytes"`
+	Keys       []AreaKey `json:"keys"`
+}
+
+// AreaKey is one access key of an area: the SHA-256 of its secret (64
+// lowercase hex) and the access it grants: admin, rw or ro.
+type AreaKey struct {
+	SecretSHA256 string `json:"secret_sha256"`
+	Access       string `json:"access"`
 }
 
 // Extract asks the storage server to move the contents with the SHA-256 in
@@ -441,6 +460,21 @@ type Report struct {
 	HFLists     []HFListResult     `json:"hf_lists,omitempty"`
 	GitHubLists []GitHubListResult `json:"github_lists,omitempty"`
 	Mirror      *MirrorReport      `json:"mirror,omitempty"`
+	// Areas is the usage and journal position of each held area.
+	Areas []AreaReport `json:"areas,omitempty"`
+}
+
+// AreaReport is one area's upward state: stored bytes, chunk count and the
+// journal positions. Error is a stable code, never a path or a secret.
+type AreaReport struct {
+	AreaID                 string `json:"area_id"`
+	StoredBytes            int64  `json:"stored_bytes"`
+	ChunkCount             int64  `json:"chunk_count"`
+	HeadSeq                uint64 `json:"head_seq"`
+	OldestSeq              uint64 `json:"oldest_seq"`
+	CheckpointSeq          uint64 `json:"checkpoint_seq"`
+	EntriesSinceCheckpoint int64  `json:"entries_since_checkpoint"`
+	Error                  string `json:"error,omitempty"`
 }
 
 // MirrorReport is the mirror's upward state: prefill runs, fills and cache
@@ -818,6 +852,10 @@ func parseDocument(raw []byte) (Document, error) {
 		s.HFImports = orEmpty(s.HFImports)
 		s.Deletes = orEmpty(s.Deletes)
 		s.Grants = orEmpty(s.Grants)
+		s.Areas = orEmpty(s.Areas)
+		for i := range s.Areas {
+			s.Areas[i].Keys = orEmpty(s.Areas[i].Keys)
+		}
 		normalizeMirrorServe(s.Mirror)
 	}
 	if t := doc.Target; t != nil {

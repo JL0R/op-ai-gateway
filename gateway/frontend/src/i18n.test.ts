@@ -5151,3 +5151,64 @@ describe('MCP i18n keys', () => {
     }
   });
 });
+
+describe('file areas i18n keys', () => {
+  const keys = [
+    'filesSettingsTitle',
+    'filesEnabledLabel',
+    'filesEnabledNote',
+    'filesDefaultServerLabel',
+    'filesDefaultServerNote',
+    'filesDefaultServerNone',
+    'filesSaveLabel',
+    'filesQuotaLabel',
+    'filesQuotaNote',
+    'filesQuotaInvalid',
+    'filesAreasTitle',
+    'filesAreasEmpty',
+    'filesAreaColOwner',
+    'filesAreaColScope',
+    'filesAreaColServer',
+    'filesAreaColUsed',
+    'filesAreaColQuota',
+    'filesAreaColDeleted',
+    'filesAreaScopeAll',
+    'filesAreaScopeGroup',
+    'filesAreaScopeChat',
+    'filesAreaUnlimited',
+    'filesAreaEditQuota',
+    'filesAreaQuotaDialogTitle',
+    'filesAreaQuotaSaved',
+    'serverFilesAllowedLabel',
+    'serverFilesAllowedHelp',
+    'portalChatsNeverRecorded',
+    'errorFilesModuleDisabled',
+    'errorFilesKeyRequired',
+    'errorFilesServerInUse',
+    'errorFilesDefaultServerNotAllowed',
+    'errorFilesQuotaInvalid',
+    'errorFilesNotFound',
+  ] as const satisfies readonly MessageKey[];
+
+  it('defines every key in de and en', () => {
+    for (const locale of ['de', 'en'] as const) {
+      for (const key of keys) {
+        expect(messages[locale][key], `${locale}.${key}`).toBeTruthy();
+      }
+    }
+  });
+
+  it('maps the files error codes to localized messages', () => {
+    const codes = [
+      ['files.server_in_use', 'errorFilesServerInUse'],
+      ['files.default_server_not_allowed', 'errorFilesDefaultServerNotAllowed'],
+      ['files.quota_invalid', 'errorFilesQuotaInvalid'],
+    ] as const;
+    for (const locale of ['de', 'en'] as const) {
+      for (const [code, key] of codes) {
+        const text = formatPortalError(new PortalApiError(409, code, 'raw'), messages[locale]);
+        expect(text).toBe(`${code}: ${messages[locale][key]}`);
+      }
+    }
+  });
+});

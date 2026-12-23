@@ -1524,14 +1524,14 @@ describe('portal api', () => {
     );
     const api = createPortalApi(fetcher);
 
-    const user = await api.updateChatSettings({ log_communication: true, secret: true });
+    const user = await api.updateChatSettings({ secret: true });
 
     const [path, init] = fetcher.mock.calls[0];
     expect(path).toBe('/api/portal/chat-settings');
     expect(init.method).toBe('PUT');
     expect(init.credentials).toBe('include');
     expect(init.headers['X-OP-CSRF']).toBe('1');
-    expect(JSON.parse(init.body as string)).toEqual({ log_communication: true, secret: true });
+    expect(JSON.parse(init.body as string)).toEqual({ secret: true });
     expect(user.id).toBe('u');
   });
 

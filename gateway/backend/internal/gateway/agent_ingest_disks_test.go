@@ -33,6 +33,18 @@ func TestIngestStoresDisks(t *testing.T) {
 	}
 }
 
+func TestIngestKeepsAreasDisk(t *testing.T) {
+	req, _ := ingestReq(t, `{"host":{"cpu_util_pct":1},"disks":[
+		{"volume":"/areas","dirs":["storage_areas"],"total_bytes":100,"free_bytes":40}]}`)
+	s, err := telemetrySampleFromRequest(req, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Disks) != 1 || !reflect.DeepEqual(s.Disks[0].Dirs, []string{"storage_areas"}) {
+		t.Fatalf("areas-only disk report lost: %+v", s.Disks)
+	}
+}
+
 func TestIngestDropsImplausibleDiskEntries(t *testing.T) {
 	var b strings.Builder
 	b.WriteString(`{"host":{"cpu_util_pct":1},"disks":[

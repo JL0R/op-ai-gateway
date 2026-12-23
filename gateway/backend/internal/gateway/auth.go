@@ -28,6 +28,13 @@ const (
 	internalAuthHeaderName = "X-OP-Internal-Auth"
 	internalUserHeaderName = "X-OP-Internal-User"
 
+	// portalChatHeaderName marks a loopback request as portal chat traffic
+	// ("1"): the principal loopbackPrincipal resolves then carries
+	// auth.Token.PortalChat and its traffic is never captured. It is honoured
+	// only together with a valid internal secret; from anyone else it is read
+	// as absent (and is not an error).
+	portalChatHeaderName = "X-OP-Portal-Chat"
+
 	// serverOverrideHeaderName / serverOverrideForceHeaderName carry a per-request
 	// server-override (Feature: server_override). They are set ONLY by the
 	// gateway's own background chat-run executor calling itself over the internal
@@ -155,7 +162,12 @@ func (s *Server) loopbackPrincipal(r *http.Request) (auth.Token, bool) {
 	if err != nil {
 		return auth.Token{}, false
 	}
-	return sessionPrincipal(user, false), true
+	token := sessionPrincipal(user, false)
+	// Portal chat traffic is never captured. The marker counts only here, past
+	// the secret check above: it is the gateway's own loopback saying "this is
+	// a portal chat turn" and a client that sends it gains nothing.
+	token.PortalChat = r.Header.Get(portalChatHeaderName) == "1"
+	return token, true
 }
 
 // presentsInternalSecret reports whether r carries the per-process internal secret
@@ -324,9 +336,10 @@ func sessionPrincipal(user store.User, elevated bool) auth.Token {
 	if user.Role == "system_admin" && elevated {
 		scopes = append(scopes, "system")
 	}
-	// Token-less session chat (token.ID=="") inherits the two capture flags from
-	// the user profile. A real run-as token keeps its own flags via
-	// AuthorizeRunAsToken and never passes through here.
+	// Token-less session chat (token.ID=="") inherits the Secret flag from the
+	// user profile (the user's log_communication option is no longer read: portal
+	// chats are never captured, see auth.Token.PortalChat). A real run-as token
+	// keeps its own flags via AuthorizeRunAsToken and never passes through here.
 	//
 	// VendorAccess follows the user's stored chat policy
 	// (store.ChatSessionVendorAccess). Unset keeps the historical behaviour:
@@ -340,13 +353,12 @@ func sessionPrincipal(user store.User, elevated bool) auth.Token {
 	// section 8). A user who saved an explicit policy gets exactly that policy,
 	// the same semantics as a token's.
 	return auth.Token{
-		UserID:           user.ID,
-		Name:             user.DisplayName,
-		Active:           true,
-		Scopes:           scopes,
-		LogCommunication: user.ChatLogCommunication,
-		Secret:           user.ChatSecret,
-		VendorAccess:     store.ChatSessionVendorAccess(user.ChatVendorAccess),
+		UserID:       user.ID,
+		Name:         user.DisplayName,
+		Active:       true,
+		Scopes:       scopes,
+		Secret:       user.ChatSecret,
+		VendorAccess: store.ChatSessionVendorAccess(user.ChatVendorAccess),
 	}
 }
 
@@ -662,8 +674,9 @@ func (s *Server) handlePortalLanguage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, currentUserDTO(user, s.Portal.TOTPMode(r.Context()), false, time.Time{}, s.Portal.SystemAdminModeRequirePassword(r.Context())))
 }
 
-// handlePortalChatSettings is the self-service endpoint for the two token-less
-// session-chat capture flags stored on the user profile (Feature 5). It mirrors
+// handlePortalChatSettings is the self-service endpoint for the token-less
+// session-chat settings stored on the user profile (Feature 5): the secret flag
+// and the vendor access policy. It mirrors
 // handlePortalLanguage: session-or-bearer auth, PUT only, and a persistent write
 // via account.UpdateUser. The current values are read back through the synthetic
 // ChatSession row in GET /api/portal/tokens, so there is no separate GET here.
@@ -688,7 +701,9 @@ func (s *Server) handlePortalChatSettings(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
 		return
 	}
-	update := account.UserUpdate{ChatLogCommunication: &req.LogCommunication, ChatSecret: &req.Secret}
+	// log_communication is still accepted so an old client keeps working, but it
+	// is ignored: portal chats are never captured, so there is nothing to opt in to.
+	update := account.UserUpdate{ChatSecret: &req.Secret}
 	// vendor_access is absent => untouched (an old client sending only the two
 	// booleans must not clear the policy). Setting it is a session-only
 	// management action: a bearer token (token.ID != "") is refused before

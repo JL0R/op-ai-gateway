@@ -522,3 +522,46 @@ func TestBoundGitHubListResult(t *testing.T) {
 		t.Fatal("not the longest leading run of releases")
 	}
 }
+
+// TestParseDocumentNormalisesAreas pins the storage.areas section: a missing
+// list and a missing keys list come back as empty non-nil slices, and the
+// wire names are the contract with the gateway.
+func TestParseDocumentNormalisesAreas(t *testing.T) {
+	doc, err := parseDocument([]byte(`{"etag":"a1","storage":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Storage.Areas == nil || len(doc.Storage.Areas) != 0 {
+		t.Fatalf("areas = %#v, want an empty non-nil slice", doc.Storage.Areas)
+	}
+
+	doc, err = parseDocument([]byte(`{"etag":"a2","storage":{"areas":[` +
+		`{"area_id":"far_` + strings.Repeat("a", 32) + `","quota_bytes":1024},` +
+		`{"area_id":"far_` + strings.Repeat("b", 32) + `","quota_bytes":0,"keys":[{"secret_sha256":"` + strings.Repeat("c", 64) + `","access":"rw"}]}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := doc.Storage.Areas
+	if len(a) != 2 || a[0].Keys == nil || len(a[0].Keys) != 0 || a[0].QuotaBytes != 1024 {
+		t.Fatalf("areas[0] = %#v", a[0])
+	}
+	if len(a[1].Keys) != 1 || a[1].Keys[0].Access != "rw" || a[1].Keys[0].SecretSHA256 != strings.Repeat("c", 64) {
+		t.Fatalf("areas[1] = %#v", a[1])
+	}
+	raw, err := json.Marshal(a[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"area_id":"far_` + strings.Repeat("a", 32) + `","quota_bytes":1024,"keys":[]}`; string(raw) != want {
+		t.Fatalf("AreaGrant wire = %s, want %s", raw, want)
+	}
+
+	rep, err := json.Marshal(Report{Jobs: []JobReport{}, Areas: []AreaReport{{AreaID: "far_x", StoredBytes: 1, ChunkCount: 2, HeadSeq: 3, OldestSeq: 4, CheckpointSeq: 5, EntriesSinceCheckpoint: 6}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"jobs":[],"areas":[{"area_id":"far_x","stored_bytes":1,"chunk_count":2,"head_seq":3,"oldest_seq":4,"checkpoint_seq":5,"entries_since_checkpoint":6}]}`
+	if string(rep) != want {
+		t.Fatalf("Report wire = %s, want %s", rep, want)
+	}
+}

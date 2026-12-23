@@ -16,7 +16,7 @@ Three largely independent data paths feed the portal's analytics surface:
 
 All three are opt-in or self-limiting by design: tracing defaults to fully disabled
 (every span dropped before it is built), payload capture is a separate explicit
-opt-in (see the capture chapter), and the ServerAgent never reports anything that
+opt-in (see the capture chapter; portal chats are never captured, only their usage metadata is recorded, [File Areas §11](file-areas.md#11-captures)), and the ServerAgent never reports anything that
 identifies the physical machine (no serials, board/chassis UUIDs, or MAC
 addresses). A hardware address leaves the host only as a keyed hash, the opaque
 `id` of an entry in the sample's LAN interface list (§8.2.8), keyed with a
@@ -1933,7 +1933,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-158-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-161-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2437,7 +2437,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-158-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-161-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open

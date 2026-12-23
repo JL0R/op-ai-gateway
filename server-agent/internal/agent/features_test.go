@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"op-ai-server-agent/internal/config"
 	"regexp"
@@ -106,7 +107,7 @@ func TestFeatureNamesMatchesRegistry(t *testing.T) {
 // mirrorBothConfig is a config with both mirror roles on, under which every
 // registry feature is declared.
 func mirrorBothConfig() config.Config {
-	return config.Config{StorageModelsDir: "/srv/models", MirrorDir: "/srv/mirror", MirrorClient: true, InstallDedupHardlinks: true}
+	return config.Config{StorageModelsDir: "/srv/models", MirrorDir: "/srv/mirror", MirrorClient: true, InstallDedupHardlinks: true, StorageAreasDir: "/srv/areas"}
 }
 
 // TestCapabilitiesJSONShape pins the wire shape: exactly one key,
@@ -623,8 +624,8 @@ func TestFeaturesDeclareRuntimeStop(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_stop") {
 		t.Fatal("FeatureNames() does not carry runtime_stop, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.39.0" {
-		t.Fatalf("Version = %q, want 0.39.0; runtime_stop keeps Since 0.17.0", Version)
+	if Version != "0.40.0" {
+		t.Fatalf("Version = %q, want 0.40.0; runtime_stop keeps Since 0.17.0", Version)
 	}
 }
 
@@ -647,8 +648,8 @@ func TestFeaturesDeclareRPCCluster(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "rpc_cluster") {
 		t.Fatal("FeatureNames() does not carry rpc_cluster")
 	}
-	if Version != "0.39.0" {
-		t.Fatalf("Version = %q, want 0.39.0; rpc_cluster keeps Since 0.18.0", Version)
+	if Version != "0.40.0" {
+		t.Fatalf("Version = %q, want 0.40.0; rpc_cluster keeps Since 0.18.0", Version)
 	}
 }
 
@@ -704,8 +705,8 @@ func TestFeaturesDeclareRealtimeProxy(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "realtime_proxy") {
 		t.Fatal("FeatureNames() does not carry realtime_proxy, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.39.0" {
-		t.Fatalf("Version = %q, want 0.39.0; realtime_proxy keeps Since 0.20.0", Version)
+	if Version != "0.40.0" {
+		t.Fatalf("Version = %q, want 0.40.0; realtime_proxy keeps Since 0.20.0", Version)
 	}
 }
 
@@ -733,8 +734,8 @@ func TestFeaturesDeclareStrataFlags(t *testing.T) {
 			t.Fatalf("FeatureNames() does not carry %s", name)
 		}
 	}
-	if Version != "0.39.0" {
-		t.Fatalf("Version = %q, want 0.39.0", Version)
+	if Version != "0.40.0" {
+		t.Fatalf("Version = %q, want 0.40.0", Version)
 	}
 }
 
@@ -766,8 +767,8 @@ func TestAgentFeaturesDeclaresRuntimeLogFiles(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_log_files") {
 		t.Fatal("FeatureNames() does not carry runtime_log_files, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.39.0" {
-		t.Fatalf("Version = %q, want 0.39.0", Version)
+	if Version != "0.40.0" {
+		t.Fatalf("Version = %q, want 0.40.0", Version)
 	}
 }
 
@@ -880,8 +881,8 @@ func TestFeaturesDeclareInstallScripts(t *testing.T) {
 			if !slices.Contains(FeatureNames(), FeatureInstallScripts) {
 				t.Fatal("FeatureNames() does not carry install_scripts")
 			}
-			if Version != "0.39.0" {
-				t.Fatalf("Version = %q, want 0.39.0", Version)
+			if Version != "0.40.0" {
+				t.Fatalf("Version = %q, want 0.40.0", Version)
 			}
 			return
 		}
@@ -916,8 +917,8 @@ func TestMirrorFeaturesRegistered(t *testing.T) {
 	if FeatureMirrorServe != "mirror_serve" || FeatureMirrorClient != "mirror_client" {
 		t.Fatalf("FeatureMirrorServe/FeatureMirrorClient = %q/%q, want the wire literals mirror_serve/mirror_client", FeatureMirrorServe, FeatureMirrorClient)
 	}
-	if sinceStorageMirror != "0.30.0" || Version != "0.39.0" {
-		t.Fatalf("sinceStorageMirror/Version = %q/%q, want 0.30.0/0.39.0", sinceStorageMirror, Version)
+	if sinceStorageMirror != "0.30.0" || Version != "0.40.0" {
+		t.Fatalf("sinceStorageMirror/Version = %q/%q, want 0.30.0/0.40.0", sinceStorageMirror, Version)
 	}
 	for _, name := range []string{FeatureMirrorServe, FeatureMirrorClient} {
 		i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == name })
@@ -958,9 +959,9 @@ func TestMirrorFeaturesDeclaredOnlyWhenConfigured(t *testing.T) {
 		cfg  config.Config
 		want []string
 	}{
-		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient, FeatureMirrorCacheList, FeatureMirrorOCIPorts, FeatureMirrorSync, FeatureInstallDedupHardlinks)},
-		"serve only":  {serveOnly, without(FeatureMirrorClient, FeatureMirrorOCIPorts, FeatureInstallDedupHardlinks)},
-		"client only": {clientOnly, without(FeatureMirrorServe, FeatureMirrorCacheList, FeatureMirrorSync, FeatureInstallDedupHardlinks)},
+		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient, FeatureMirrorCacheList, FeatureMirrorOCIPorts, FeatureMirrorSync, FeatureInstallDedupHardlinks, FeatureAreaStore)},
+		"serve only":  {serveOnly, without(FeatureMirrorClient, FeatureMirrorOCIPorts, FeatureInstallDedupHardlinks, FeatureAreaStore)},
+		"client only": {clientOnly, without(FeatureMirrorServe, FeatureMirrorCacheList, FeatureMirrorSync, FeatureInstallDedupHardlinks, FeatureAreaStore)},
 		"both":        {mirrorBothConfig(), FeatureNames()},
 	} {
 		if got := declared(tc.cfg); !slices.Equal(got, tc.want) {
@@ -1064,10 +1065,10 @@ func TestStorageVersionsFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureStorageVersions) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false), FeatureStorageVersions) {
 		t.Error("not declared without a mirror role")
 	}
-	if Version != "0.39.0" {
+	if Version != "0.40.0" {
 		t.Errorf("Version = %q", Version)
 	}
 }
@@ -1082,7 +1083,7 @@ func TestStorageContentStoreFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureStorageContentStore) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false), FeatureStorageContentStore) {
 		t.Error("not declared without a mirror role")
 	}
 }
@@ -1098,7 +1099,7 @@ func TestSharedPackagesFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureSharedPackages) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false), FeatureSharedPackages) {
 		t.Error("not declared without a mirror role")
 	}
 }
@@ -1114,7 +1115,7 @@ func TestStorageGitHubFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureStorageGitHub) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false), FeatureStorageGitHub) {
 		t.Error("not declared without a mirror role")
 	}
 }
@@ -1129,7 +1130,7 @@ func TestInstalledVerifyFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureInstalledVerify) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false), FeatureInstalledVerify) {
 		t.Error("not declared without a mirror role")
 	}
 }
@@ -1253,8 +1254,8 @@ func TestFeatureRegistryHasWorkloadAgent(t *testing.T) {
 	if !found {
 		t.Fatal("Features does not declare workload_agent")
 	}
-	if Version != "0.39.0" {
-		t.Fatalf("Version = %q, want 0.39.0", Version)
+	if Version != "0.40.0" {
+		t.Fatalf("Version = %q, want 0.40.0", Version)
 	}
 }
 
@@ -1280,8 +1281,8 @@ func TestFeaturesDeclareRouterBootID(t *testing.T) {
 	if !slices.Contains(FeatureNames(), FeatureRouterBootID) {
 		t.Fatal("FeatureNames() lacks router_boot_id")
 	}
-	if Version != "0.39.0" {
-		t.Fatalf("Version = %q, want 0.39.0", Version)
+	if Version != "0.40.0" {
+		t.Fatalf("Version = %q, want 0.40.0", Version)
 	}
 }
 
@@ -1304,8 +1305,8 @@ func TestFeaturesDeclareInstanceLastStderr(t *testing.T) {
 	if !slices.Contains(FeatureNames(), FeatureInstanceLastStderr) {
 		t.Fatal("FeatureNames() lacks instance_last_stderr")
 	}
-	if Version != "0.39.0" {
-		t.Fatalf("Version = %q, want 0.39.0", Version)
+	if Version != "0.40.0" {
+		t.Fatalf("Version = %q, want 0.40.0", Version)
 	}
 }
 
@@ -1328,7 +1329,40 @@ func TestFeaturesDeclareInstanceMask(t *testing.T) {
 	if !slices.Contains(FeatureNames(), FeatureInstanceMask) {
 		t.Fatal("FeatureNames() lacks instance_mask")
 	}
-	if Version != "0.39.0" {
-		t.Fatalf("Version = %q, want 0.39.0", Version)
+	if Version != "0.40.0" {
+		t.Fatalf("Version = %q, want 0.40.0", Version)
+	}
+}
+
+// TestAreaStoreFeatureOnlyWithAreasDir pins area_store: its wire literal, its
+// Since (0.40.0) and that it is declared only while storage_areas_dir is set.
+func TestAreaStoreFeatureOnlyWithAreasDir(t *testing.T) {
+	if FeatureAreaStore != "area_store" || sinceAreaStore != "0.40.0" {
+		t.Fatalf("FeatureAreaStore/sinceAreaStore = %q/%q", FeatureAreaStore, sinceAreaStore)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureAreaStore })
+	if i < 0 || Features[i].Since != "0.40.0" {
+		t.Fatalf("registry entry = %d", i)
+	}
+	if !slices.Contains(FeatureNames(), FeatureAreaStore) {
+		t.Error("FeatureNames() lacks area_store")
+	}
+	if slices.Contains(declaredFeatureNames(false, false, false, false), FeatureAreaStore) {
+		t.Error("declared without storage_areas_dir")
+	}
+	if !slices.Contains(declaredFeatureNames(false, false, false, true), FeatureAreaStore) {
+		t.Error("not declared with storage_areas_dir")
+	}
+	has := func(cfg config.Config) bool {
+		return bytes.Contains(capabilitiesJSON(cfg), []byte(`"area_store"`))
+	}
+	if has(config.Config{}) {
+		t.Error("capabilities carry area_store without an areas dir")
+	}
+	if !has(config.Config{StorageAreasDir: "/srv/areas"}) {
+		t.Error("capabilities lack area_store with an areas dir")
+	}
+	if Version != "0.40.0" {
+		t.Errorf("Version = %q", Version)
 	}
 }

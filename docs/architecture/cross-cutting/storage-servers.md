@@ -115,7 +115,7 @@ packages and their dependants on a copy target ([§7.1](#71-shared-packages),
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-158-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-161-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -363,7 +363,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-158-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-161-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -432,7 +432,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-158-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-161-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -973,7 +973,9 @@ state, error_code?}` with state `receiving`, `finalizing`, `done` or `failed`) a
 `PUT /v1/uploads/{job}/files/{index}?offset=N`; it serves a third route,
 `GET` and `HEAD /v1/copies/{job}/files/{index}`, to copy targets ([§16](#16-copy-jobs)), and with
 `mirror_dir` set a fourth, `GET` and `HEAD /v1/mirror/{source}/{path...}`, to mirror clients
-under a read or peer key ([Storage Mirror §3.1](storage-mirror.md#31-routes-and-authorization)).
+under a read or peer key ([Storage Mirror §3.1](storage-mirror.md#31-routes-and-authorization)). With
+`storage_areas_dir` set (feature `area_store`) it also serves the file-area routes under `/v1/areas/{area}/...`
+with per-area bearer secrets ([File Areas §5](file-areas.md#5-the-wire-protocol)).
 Every upload request carries the session
 secret as a bearer token; the agent compares its SHA-256 with the hash from the
 document in constant time, answering `404 upload.session_unknown` for a job that is
@@ -2519,7 +2521,7 @@ distro), and a snapshot package carries the witness of [§20](#20-install-packag
 tree once it was checked, and `verification` `{state, class?, at}`. A shared package carries
 `shared: true`, one held only as a dependency also `as_dependency: true`, and a dependant its
 `dependencies` as `[{kind, category, name, version, variant, digest}]` (agent 0.34.0, all omitted
-when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-158-migrations)).
+when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-161-migrations)).
 Pending records are never listed; a record that is being
 deleted still is. The gateway (`agent_ingest_installed.go`) ignores a delta of more than 4096
 entries whole and drops a malformed entry (a job id or name that is not a safe segment, a
@@ -2535,7 +2537,7 @@ safe name, a 64-hex digest, a variant that is empty or a safe segment other than
 without a category and with a version, a model with a valid category and a version under a
 variant; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-158-migrations)) wholesale. One
+([migration 129](../reference/data-model.md#4-migration-history-161-migrations)) wholesale. One
 server's inventory writes run one at a time (replace, then note the report time for retention,
 [§11.1](#111-github-releases)), and a sample received before the newest inventory this process stored
 for the server (an HTTP sample racing a WebSocket frame, or the old connection during a
@@ -3346,7 +3348,9 @@ and [ADR-144](../09-architecture-decisions.md#adr-144--storage-servers-sync-a-so
 Storage is a module of the system settings, like the vendor accounts: `storage_enabled` is the
 master switch and `mirror_enabled` the sub-switch for the [mirror](storage-mirror.md). Both are
 ordinary `system_settings` rows, **off** when absent, blank or unparseable, so a new
-installation starts without storage. The mirror is **effective** only while both are on
+installation starts without storage. `files_enabled` is a second sub-switch, for the
+[file areas](file-areas.md#9-the-module-switch): effective only while storage is on, writable while it is off,
+and off by default. The mirror is **effective** only while both are on
 (`storage_enabled AND mirror_enabled`); the sub-switch stays writable while storage is off but
 has no effect then, and the portal shows its checkbox disabled. The flags are read by
 `internal/portal/service_storage_module.go`; the document and policy paths read them through a
@@ -3422,7 +3426,7 @@ server. Delete it after switching storage back on.
 storage job is queued or running, or a server reports an installed package. It seeds
 `mirror_enabled=true` when a mirror source exists (the mirror still takes effect only while
 storage is on). A stored value is never overwritten
-([Data Model §4](../reference/data-model.md#4-migration-history-158-migrations)). An installation
+([Data Model §4](../reference/data-model.md#4-migration-history-161-migrations)). An installation
 that was rolled back to an earlier release and then upgraded again may start with storage off,
 because the migration runs only once and may have run before storage was in use: switch storage
 on in the system settings.

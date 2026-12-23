@@ -42,6 +42,8 @@ import { agentsApi } from './api/agents';
 import { vaultApi } from './api/vault';
 import { mcpServersApi } from './api/mcpServers';
 import { oauthApi } from './api/oauth';
+import { filesApi } from './api/files';
+import { chatGroupsApi } from './api/chatGroups';
 
 export { PortalApiError, buildQueryString } from './api/transport';
 
@@ -72,6 +74,8 @@ export * from './api/storageModule';
 export * from './api/workloadContainers';
 export * from './api/mcpServers';
 export * from './api/oauth';
+export * from './api/files';
+export * from './api/chatGroups';
 export { mcpModuleEnabled, mcpModuleState } from './api/mcpModule';
 export { agentsModuleEnabled, agentsModuleState } from './api/agentsModule';
 export type { AgentsModuleState } from './api/agentsModule';
@@ -116,6 +120,8 @@ export function createPortalApi(fetcher: Fetcher = fetch) {
     ...vaultApi(fetcher),
     ...mcpServersApi(fetcher),
     ...oauthApi(fetcher),
+    ...filesApi(fetcher),
+    ...chatGroupsApi(fetcher),
   };
 }
 

@@ -267,6 +267,14 @@
   // configured. Like storage_binaries_dir, for model packages.
   "storage_models_dir": "",
 
+  // Absolute directory of the file-area store: encrypted chunks and journals
+  // of the file areas this server holds. File or environment only
+  // (OP_AGENT_STORAGE_AREAS_DIR), no flag. Empty (the default) means not
+  // configured: the agent holds no areas and does not declare area_store.
+  // Must not be the same directory as, or nested with, a storage, install or
+  // mirror directory.
+  "storage_areas_dir": "",
+
   // Absolute directory for installed binaries on this server. File or
   // environment only (OP_AGENT_INSTALL_BINARIES_DIR), no flag. Empty (the
   // default) means not configured. When set, binary packages copied from a

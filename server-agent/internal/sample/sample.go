@@ -473,6 +473,7 @@ type DiskDir struct {
 const (
 	DiskKindStorageBinaries = "storage_binaries"
 	DiskKindStorageModels   = "storage_models"
+	DiskKindStorageAreas    = "storage_areas"
 	DiskKindInstallBinaries = "install_binaries"
 	DiskKindInstallModels   = "install_models"
 	DiskKindStorageMirror   = "storage_mirror"

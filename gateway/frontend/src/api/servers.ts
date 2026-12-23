@@ -170,6 +170,9 @@ export type PortalServer = {
   // PortalServer literal fixtures across the test suite compile unchanged
   // (mirrors managed_runtime_only above).
   runtime_max_processes?: number;
+  // Whether this storage server may hold file areas (opt-in). Always present on
+  // the real wire DTO; optional here so PortalServer fixtures compile unchanged.
+  files_allowed?: boolean;
   // What the gateway's TLS proxy is doing on this server, so the
   // per-application proxy opt-out can be rendered with a real reason instead of
   // appearing out of nowhere: "out_of_scope" (the gateway runs no TLS proxy
@@ -340,6 +343,9 @@ export type CreateServerRequest = {
 };
 
 export type UpdateServerRequest = {
+  // Lets a storage server hold file areas. undefined = leave unchanged; opting out
+  // of a server that holds areas is 409 files.server_in_use.
+  files_allowed?: boolean;
   // RPC cluster settings (all "leave unchanged" when undefined). lan_address
   // must be empty or an IPv4 literal (else server.lan_address_invalid); an
   // empty lan_address or head-group list clears the value.

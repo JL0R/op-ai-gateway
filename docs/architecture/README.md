@@ -61,6 +61,7 @@ flowchart TD
 - [Workload Containers (container definitions and rights, the workload document, the agent's workload runtime and image policy, the workload router, container URLs, logs, container energy)](cross-cutting/workload-containers.md)
 - [MCP Gateway (the `/mcp` endpoint on the official MCP SDK, both protocol eras, aggregation with `<slug>_<tool>`, the effective server set, rate limit, call record, list changes on listen streams, in-process tools, the built-in web search server, container servers and the users' credentials)](cross-cutting/mcp-gateway.md)
 - [Agent Workloads (agent templates, the ACP session hub and its portal chat, run tokens with address binding, MCP approval for agents, the credential vault with git and HTTP brokers and explicit release, the external `/acp` endpoint and `op-acp`, task runs, per-session usage and energy)](cross-cutting/agent-workloads.md)
+- [File Areas (encrypted chunk store and compare-and-swap journal on storage servers, per-area keys and what storage sees, conflict copies, compaction, retention and garbage collection, placement and quotas, the module switch, deletion and purge, portal chats never captured)](cross-cutting/file-areas.md)
 - [Architecture Tests](cross-cutting/architecture-tests.md)
 - [Development Tooling & Quality Gates](cross-cutting/development-and-quality.md)
 
