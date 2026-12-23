@@ -2068,6 +2068,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/model-group-servers", s.handlePortalModelGroupServers)
 	s.mux.HandleFunc("/api/portal/servers", s.handlePortalServers)
 	s.mux.HandleFunc("/api/portal/storage/enabled", s.handlePortalStorageModuleEnabled)
+	s.mux.HandleFunc("/api/portal/files/enabled", s.handlePortalFilesModuleEnabled)
 	s.mux.HandleFunc("/api/portal/workload/enabled", s.handlePortalWorkloadModuleEnabled)
 	s.mux.HandleFunc("/api/portal/mcp/enabled", s.handlePortalMcpModuleEnabled)
 	s.mux.HandleFunc("/api/portal/agents/enabled", s.handlePortalAgentsModuleEnabled)

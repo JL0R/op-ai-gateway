@@ -223,6 +223,16 @@ var (
 	ErrStorageModuleInUse    = errors.New("storage.module_in_use")
 	ErrMirrorModuleInUse     = errors.New("mirror.module_in_use")
 
+	// Files module (system settings files_enabled, a sub-switch of storage, plus
+	// files_default_storage_server and files_user_area_quota_bytes). Disabled is the
+	// 409 guard; ServerInUse refuses opting a server out, removing its storage role or
+	// deleting it while it holds file areas (409); the other two are settings
+	// validation (400). See service_files_module.go.
+	ErrFilesModuleDisabled          = errors.New("files.module_disabled")
+	ErrFilesServerInUse             = errors.New("files.server_in_use")
+	ErrFilesDefaultServerNotAllowed = errors.New("files.default_server_not_allowed")
+	ErrFilesQuotaInvalid            = errors.New("files.quota_invalid")
+
 	// ErrWorkloadModuleDisabled is the 409 guard while the workload module switch
 	// (system setting workload_enabled, off by default) is off. See
 	// service_workload_module.go.
@@ -697,8 +707,10 @@ type ServiceDeps struct {
 	UIPrefs        UIPreferencesStore
 	Captures       CaptureReader
 	Chats          ChatStore
-	Reachability   AppHealthReader
-	LoadedModels   LoadedModelReader
+	// FileAreas lists the file areas of a storage server; nil means no areas.
+	FileAreas    FileAreaStore
+	Reachability AppHealthReader
+	LoadedModels LoadedModelReader
 	// AgentPresence lets serverDTO derive a live agent_status per server (see
 	// AgentPresenceReader). nil = every server reads as "inactive"/"unconfigured"
 	// (never "active") — the same lenient-on-absence pattern as Reachability/LoadedModels.
@@ -1098,6 +1110,7 @@ type Service struct {
 	uiPrefs           UIPreferencesStore
 	captures          CaptureReader
 	chats             ChatStore
+	fileAreas         FileAreaStore
 	reachability      AppHealthReader
 	loadedModels      LoadedModelReader
 	agentPresence     AgentPresenceReader
@@ -1207,6 +1220,9 @@ type Service struct {
 	// storageModuleFlags is the 5 s, invalidatable cache of the storage module
 	// switches (see service_storage_module.go). Zero value ready.
 	storageModuleFlags ttlcache.Cache[storageModuleFlagsResult]
+	// filesModule is the 5 s, invalidatable cache of the files module switches
+	// (see service_files_module.go). Zero value ready.
+	filesModule ttlcache.Cache[filesModuleResult]
 	// workloadModule is the 5 s, invalidatable cache of the workload module switch
 	// (see service_workload_module.go). Zero value ready.
 	workloadModule ttlcache.Cache[workloadModuleResult]
@@ -1361,6 +1377,7 @@ func NewService(deps ServiceDeps) *Service {
 		uiPrefs:           deps.UIPrefs,
 		captures:          deps.Captures,
 		chats:             deps.Chats,
+		fileAreas:         deps.FileAreas,
 		reachability:      deps.Reachability,
 		loadedModels:      deps.LoadedModels,
 		agentPresence:     deps.AgentPresence,
@@ -2187,6 +2204,8 @@ type ServerDTO struct {
 	// see ErrServerManagedRuntimeOnly).
 	RuntimeMaxProcesses int  `json:"runtime_max_processes"`
 	ManagedRuntimeOnly  bool `json:"managed_runtime_only"`
+	// FilesAllowed lets the server hold file areas (needs the storage role).
+	FilesAllowed bool `json:"files_allowed"`
 	// Energy-attribution config (purely additive — no engine consumes these
 	// yet). All default 0 = "unset / use default".
 	EstimatedWatts float64 `json:"estimated_watts"`
@@ -2338,6 +2357,9 @@ type UpdateServerRequest struct {
 	LANBindOnly          *bool     `json:"lan_bind_only,omitempty"`
 	RPCMemberEnabled     *bool     `json:"rpc_member_enabled,omitempty"`
 	RPCAllowedHeadGroups *[]string `json:"rpc_allowed_head_groups,omitempty"`
+	// FilesAllowed lets the server hold file areas. Switching it off while the
+	// server holds areas is ErrFilesServerInUse.
+	FilesAllowed *bool `json:"files_allowed,omitempty"`
 }
 
 func (s *Service) CurrentUser(ctx context.Context, token auth.Token) (CurrentUser, error) {
@@ -5220,6 +5242,14 @@ func (s *Service) UpdateServer(ctx context.Context, principal auth.Token, id str
 	if req.ManagedRuntimeOnly != nil {
 		server.ManagedRuntimeOnly = *req.ManagedRuntimeOnly
 	}
+	if req.FilesAllowed != nil {
+		if server.FilesAllowed && !*req.FilesAllowed {
+			if err := s.refuseServerInUse(ctx, server.ID); err != nil {
+				return ServerDTO{}, err
+			}
+		}
+		server.FilesAllowed = *req.FilesAllowed
+	}
 	if req.EstimatedWatts != nil {
 		if *req.EstimatedWatts < 0 {
 			return ServerDTO{}, ErrServerEnergyConfigInvalid
@@ -5566,6 +5596,11 @@ func (s *Service) reconcileServerPeerName(ctx context.Context, id, peerID, serve
 func (s *Service) DeleteServer(ctx context.Context, principal auth.Token, id string, deletePeer bool) (bool, error) {
 	server, err := s.authorizeServerInfra(ctx, principal, id)
 	if err != nil {
+		return false, err
+	}
+	// A server holding file areas is refused before anything is attempted: on SQL the
+	// row delete would only fail at the foreign key.
+	if err := s.refuseServerInUse(ctx, server.ID); err != nil {
 		return false, err
 	}
 	// A cluster member is refused like its manual member spec: the delete
@@ -5964,6 +5999,7 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 		GPUVendorNote:               server.GPUVendorNote,
 		RuntimeMaxProcesses:         server.RuntimeMaxProcesses,
 		ManagedRuntimeOnly:          server.ManagedRuntimeOnly,
+		FilesAllowed:                server.FilesAllowed,
 		EstimatedWatts:              server.EstimatedWatts,
 		IdleWatts:                   server.IdleWatts,
 		PricePerKwh:                 server.PricePerKwh,

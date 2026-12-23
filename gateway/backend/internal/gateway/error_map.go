@@ -93,6 +93,8 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrMcpPerUserNotPinnable, status: http.StatusBadRequest, code: "mcp.per_user_not_pinnable", msg: "a per_user server cannot run on a pinned container definition"},
 	{err: portal.ErrMcpCredentialsInvalid, status: http.StatusBadRequest, code: "mcp.credentials_invalid", msg: "a credential field or value is invalid (at most 10 fields; names a-z, 0-9, underscore; env names [A-Z][A-Z0-9_]*, not OP_*, unique and not in the container's env or secrets; a value at most 4096 bytes without control characters other than tab)"},
 	{err: portal.ErrMcpCredentialsMissing, status: http.StatusBadRequest, code: "credentials_missing", msg: "a required credential is not set; enter it under My MCP connections"},
+	{err: portal.ErrFilesModuleDisabled, status: http.StatusConflict, code: codeFilesModuleDisabled, msg: msgFilesModuleDisabled},
+	{err: portal.ErrFilesServerInUse, status: http.StatusConflict, code: codeFilesServerInUse, msg: msgFilesServerInUse},
 	{err: portal.ErrMirrorModuleDisabled, status: http.StatusConflict, code: codeMirrorModuleDisabled, msg: msgMirrorModuleDisabled},
 	{err: portal.ErrApplicationNotFound, status: http.StatusNotFound, code: portal.CodeApplicationNotFound, msg: msgApplicationNotFound},
 	{err: portal.ErrServerNotFound, status: http.StatusNotFound, code: portal.CodeServerNotFound, msg: msgServerNotFound},

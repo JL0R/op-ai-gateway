@@ -439,6 +439,9 @@ type API interface {
 	VendorAccountSharingEnabled(context.Context) bool
 	StorageModuleFlags(context.Context) (StorageModuleFlags, error)
 	RequireStorageModule(context.Context) error
+	FilesModuleFlags(context.Context) (FilesModuleFlags, error)
+	RequireFilesModule(context.Context) error
+	FilesSettings(context.Context) (FilesSettings, error)
 	WorkloadModuleEnabled(context.Context) (bool, error)
 	RequireWorkloadModule(context.Context) error
 	AgentsEnabled(context.Context) bool

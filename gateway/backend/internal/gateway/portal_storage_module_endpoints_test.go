@@ -216,3 +216,71 @@ func TestStorageModuleProbeReadErrorFailsClosed(t *testing.T) {
 		t.Fatalf("probe on a read error = %+v, want both false", got)
 	}
 }
+
+func TestFilesProbeEndpoint(t *testing.T) {
+	type probe struct {
+		Files bool `json:"files_enabled"`
+	}
+	for _, tc := range []struct {
+		name           string
+		storage, files bool
+		want           bool
+	}{
+		{"both on", true, true, true},
+		{"files stored on, storage off", false, true, false},
+		{"files off", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newModuleOffEnv(t, tc.storage, false)
+			val := "false"
+			if tc.files {
+				val = "true"
+			}
+			if err := env.settings.SetSystemSetting(context.Background(), "files_enabled", val, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			var got probe
+			doGroupReq(t, env.srv, env.stranger, http.MethodGet, "/api/portal/files/enabled", nil, http.StatusOK, &got)
+			if got.Files != tc.want {
+				t.Fatalf("probe = %+v, want files_enabled=%v", got, tc.want)
+			}
+		})
+	}
+	env := newModuleOffEnv(t, true, false)
+	doGroupReq(t, env.srv, env.stranger, http.MethodPost, "/api/portal/files/enabled", nil, http.StatusMethodNotAllowed, nil)
+	rec := httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/portal/files/enabled", strings.NewReader("")))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated probe = %d, want 401", rec.Code)
+	}
+}
+
+func TestRequireFilesModuleAnswersMasterFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		storage, files bool
+		wantOK         bool
+		wantStatus     int
+		wantCode       string
+	}{
+		{"storage off", false, true, false, http.StatusConflict, "storage.module_disabled"},
+		{"files off", true, false, false, http.StatusConflict, "files.module_disabled"},
+		{"both on", true, true, true, http.StatusOK, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newModuleOffEnv(t, tc.storage, false)
+			val := "false"
+			if tc.files {
+				val = "true"
+			}
+			if err := env.settings.SetSystemSetting(context.Background(), "files_enabled", val, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			ok := env.srv.requireFilesModule(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+			if ok != tc.wantOK || rec.Code != tc.wantStatus || (tc.wantCode != "" && !strings.Contains(rec.Body.String(), tc.wantCode)) {
+				t.Fatalf("ok=%v status=%d body=%s, want ok=%v status=%d code=%q", ok, rec.Code, rec.Body.String(), tc.wantOK, tc.wantStatus, tc.wantCode)
+			}
+		})
+	}
+}

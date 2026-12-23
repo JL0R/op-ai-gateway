@@ -1033,6 +1033,13 @@ type SystemSettingsDTO struct {
 	// the mirror only takes effect while storage is on.
 	StorageEnabled bool `json:"storage_enabled"`
 	MirrorEnabled  bool `json:"mirror_enabled"`
+	// FilesEnabled is the files_enabled sub-switch of storage (default false), as
+	// stored. FilesDefaultStorageServer is the server id new areas are placed on
+	// ("" = none) and FilesUserAreaQuotaBytes the quota of a new user area (default
+	// 10 GiB, 0 = unlimited).
+	FilesEnabled              bool   `json:"files_enabled"`
+	FilesDefaultStorageServer string `json:"files_default_storage_server"`
+	FilesUserAreaQuotaBytes   int64  `json:"files_user_area_quota_bytes"`
 	// WorkloadEnabled is the workload_enabled module switch (default false).
 	WorkloadEnabled bool `json:"workload_enabled"`
 	// McpEnabled is the mcp_enabled module switch (default false);
@@ -1251,6 +1258,11 @@ type UpdateSystemSettingsRequest struct {
 	// StorageEnabled / MirrorEnabled: nil = keep the stored value (plain booleans).
 	StorageEnabled *bool `json:"storage_enabled"`
 	MirrorEnabled  *bool `json:"mirror_enabled"`
+	// FilesEnabled / FilesDefaultStorageServer / FilesUserAreaQuotaBytes: nil = keep
+	// the stored value.
+	FilesEnabled              *bool   `json:"files_enabled"`
+	FilesDefaultStorageServer *string `json:"files_default_storage_server"`
+	FilesUserAreaQuotaBytes   *int64  `json:"files_user_area_quota_bytes"`
 	// WorkloadEnabled: nil = keep the stored value (a plain boolean).
 	WorkloadEnabled *bool `json:"workload_enabled"`
 	// McpEnabled / McpCallRetentionDays: nil = keep the stored value.
@@ -1795,6 +1807,7 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 
 		WorkloadContainerIdleTimeoutSeconds: DefaultWorkloadContainerIdleTimeoutSeconds,
 		McpCallRetentionDays:                DefaultMcpCallRetentionDays,
+		FilesUserAreaQuotaBytes:             DefaultFilesUserAreaQuotaBytes,
 
 		TOTPMode: s.activeTOTPMode(ctx),
 
@@ -1821,6 +1834,9 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 			dto.VendorAccountSharingEnabled = VendorAccountSharingEnabled(values)
 			storageFlags := ParseStorageModuleFlags(values)
 			dto.StorageEnabled, dto.MirrorEnabled = storageFlags.Storage, storageFlags.Mirror
+			dto.FilesEnabled = ParseFilesModuleFlags(values).Files
+			filesSettings := parseFilesSettings(values)
+			dto.FilesDefaultStorageServer, dto.FilesUserAreaQuotaBytes = filesSettings.DefaultServerID, filesSettings.UserAreaQuotaBytes
 			dto.WorkloadEnabled = parseModuleBool(values, workloadEnabledKey)
 			dto.McpEnabled = parseModuleBool(values, mcpEnabledKey)
 			dto.AgentsEnabled = parseModuleBool(values, agentsEnabledKey)
@@ -1948,6 +1964,7 @@ func (s *Service) persistSystemSettings(ctx context.Context, writes []settingWri
 	}
 	defer s.invalidateVendorSharingFlags()
 	defer s.invalidateStorageModuleFlags()
+	defer s.invalidateFilesModule()
 	defer s.invalidateWorkloadModule()
 	defer s.invalidateMcpModule()
 	defer s.invalidateAgentsModule()
@@ -2065,6 +2082,10 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 		writes = append(writes, settingWrite{vendorSubscriptionSharingEnabledKey, strconv.FormatBool(*req.VendorSubscriptionSharingEnabled)})
 	}
 	writes = appendStorageModuleWrites(writes, req)
+	writes, err = s.appendFilesSettingsWrites(ctx, writes, req)
+	if err != nil {
+		return SystemSettingsDTO{}, err
+	}
 	writes = appendWorkloadModuleWrites(writes, req)
 	if req.AnthropicPromptCachingEnabled != nil {
 		writes = append(writes, settingWrite{anthropicPromptCachingEnabledKey, strconv.FormatBool(*req.AnthropicPromptCachingEnabled)})

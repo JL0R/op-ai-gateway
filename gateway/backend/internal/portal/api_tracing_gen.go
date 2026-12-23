@@ -1743,6 +1743,30 @@ func (_d *APIWithTracing) ExtractToSharedPackage(ctx context.Context, t1 auth.To
 	return _d.API.ExtractToSharedPackage(ctx, t1, s1, e1)
 }
 
+func (_d *APIWithTracing) FilesModuleFlags(ctx context.Context) (f1 FilesModuleFlags, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FilesModuleFlags")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.FilesModuleFlags(ctx)
+}
+
+func (_d *APIWithTracing) FilesSettings(ctx context.Context) (f1 FilesSettings, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FilesSettings")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.FilesSettings(ctx)
+}
+
 func (_d *APIWithTracing) GatewayCARotationPendingServers(ctx context.Context) (ca1 []CertificateServerRefDTO) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.GatewayCARotationPendingServers")
 	defer span.End()
@@ -2619,6 +2643,18 @@ func (_d *APIWithTracing) ModelsForFlavor(ctx context.Context, t1 auth.Token, s1
 	return _d.API.ModelsForFlavor(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) MyAgentServers(ctx context.Context, t1 auth.Token) (aa1 []AgentServerRefDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MyAgentServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MyAgentServers(ctx, t1)
+}
+
 func (_d *APIWithTracing) MyMcpConnections(ctx context.Context, t1 auth.Token) (ma1 []McpConnectionDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MyMcpConnections")
 	defer span.End()
@@ -2665,18 +2701,6 @@ func (_d *APIWithTracing) MyProjects(ctx context.Context, t1 auth.Token) (pa1 []
 		}
 	}()
 	return _d.API.MyProjects(ctx, t1)
-}
-
-func (_d *APIWithTracing) MyAgentServers(ctx context.Context, t1 auth.Token) (aa1 []AgentServerRefDTO, err error) {
-	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MyAgentServers")
-	defer span.End()
-	defer func() {
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-		}
-	}()
-	return _d.API.MyAgentServers(ctx, t1)
 }
 
 func (_d *APIWithTracing) MyVaultEntries(ctx context.Context, t1 auth.Token) (va1 []VaultEntryRefDTO, err error) {
@@ -3481,6 +3505,18 @@ func (_d *APIWithTracing) RequireAgentsModule(ctx context.Context) (err error) {
 		}
 	}()
 	return _d.API.RequireAgentsModule(ctx)
+}
+
+func (_d *APIWithTracing) RequireFilesModule(ctx context.Context) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequireFilesModule")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RequireFilesModule(ctx)
 }
 
 func (_d *APIWithTracing) RequireMcpModule(ctx context.Context) (err error) {
