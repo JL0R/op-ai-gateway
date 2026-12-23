@@ -2542,6 +2542,17 @@ instance candidate (`instanceDemand`):
 - **A check-only resolve** (`inference.Request.CheckOnly`, the replay re-synthesis' pre-check)
   never parks and signals nothing: the request it checks for resolves, parks and signals on its
   own. A request that could not be served at all signals nothing either.
+- **A loaded-only resolve** (`inference.Request.LoadedOnly`, the portal chat's prompt suggestions,
+  [ADR-180](../09-architecture-decisions.md#adr-180--portal-prompt-suggestions-a-non-committing-portal-door-with-a-loaded-only-never-parking-resolve-local-models-only)) is served only by an instance that already
+  holds the model, and otherwise refused at once with `routing.ErrNoLoadedInstance`
+  (`routing.no_loaded_instance`). Unlike `NoPark` it never serves from the capped pool (a suggestion must not
+  take the chat's capacity) and signals nothing, and unlike `CheckOnly` it is the request that is served. It
+  never parks, follows or writes an affinity pin, reaches a vendor account or a model group
+  (`ErrModelNotCapable`), or starts anything; a server override (the token's) is held to the same rule. An
+  unknown loaded state (no agent report, no stored loaded-models path) counts as not loaded, and a loaded but
+  unusable instance is refused the same way rather than as a `503`. Both relay paths (chat and FIM) answer it
+  `409`; the mode is set by the gateway only and never parsed from a client body. A too-long prompt may still
+  be served on the loaded instance, because the suggestion endpoint trims to the model's window itself.
 
 The signal names the gateway model (a group member's own name, never the group's), the coarse
 flavor it was resolved under, `Live` for a live session, `ServerID` for a pinned request (the one

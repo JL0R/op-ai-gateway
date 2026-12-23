@@ -3240,6 +3240,80 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /api/portal/chat-suggest:
+    post:
+      tags: [portal]
+      summary: Continue the chat draft by a few words, loaded-only and without committing anything (scope gateway:use, CSRF on a session)
+      description: >
+        The portal chat composer's prompt suggestion (ADR-180): the grey continuation
+        shown after the caret and inserted on Tab. It is NON-COMMITTING by construction:
+        the body names no chat, so the handler starts no run, writes no turn and stores
+        nothing. Auth is voice-chat-synth's: scope `gateway:use`, a session cookie also
+        needs X-OP-CSRF (403 `auth.csrf_required`), a bearer does not, a service token is
+        refused 401; a session may send X-OP-Run-As-Token with one of its own token ids so
+        the suggestion runs as that principal. The body is read under 64 KiB (413
+        `request.body_too_large`); a blank `model` is 400 `suggest.model_required`, a
+        `prefix` that is missing or not a string 400 `suggest.prefix_required`, any other
+        shape error 400 `request.invalid_json`. The model must be a row of the caller's
+        listing that is `local` (no vendor-account offering), no group, and FIM-capable
+        or a chat model, else 400 `portal.chat_suggest_unavailable` (a request a token
+        override or an alias moved to another model included). A draft with no text on
+        either side of the caret answers an empty suggestion with no upstream call. The
+        relay is the /v1/completions core (FIM) or the /v1/chat/completions core (chat),
+        LOADED-ONLY: only an instance that already holds the model serves it; it never
+        parks in the admission queue, signals no demand and never loads or evicts, so
+        no loaded instance, or every loaded one at its cap, is 409
+        `portal.chat_suggest_not_ready`. Other upstream and admission failures keep the
+        core's own status and code (a 401 or 403 can be an upstream credential error, not
+        a session expiry). Billing is the core's: one usage row per suggestion for the
+        principal. Any method but POST is 405. See api-surface.md and 06-runtime-view.md
+        section 6.1.7.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatSuggestRequest' }
+      responses:
+        '200':
+          description: The suggestion, possibly empty.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [suggestion]
+                properties:
+                  suggestion:
+                    type: string
+                    description: One line to offer after the caret; empty when nothing useful is left.
+        '400':
+          description: >
+            The Error envelope: `request.invalid_json`, `suggest.model_required`,
+            `suggest.prefix_required` or `portal.chat_suggest_unavailable`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: >
+            The Error envelope: `auth.csrf_required` (a session cookie without
+            X-OP-CSRF) or `auth.insufficient_scope` (no gateway:use).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '405': { description: 'Any method other than POST (Allow: POST).' }
+        '409':
+          description: >
+            The Error envelope with code `portal.chat_suggest_not_ready`: no instance
+            holds the model (or every one is at its cap); nothing was loaded or queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413':
+          description: The Error envelope with code `request.body_too_large`; the body is over 64 KiB.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /api/portal/model-group-servers:
     get:
       tags: [portal]
@@ -9715,6 +9789,32 @@ components:
             Optional, trimmed: the language, forwarded as the speech request's top-level
             `language` (audio.cpp applies it per model and drops it for a model that takes
             none). Blank or absent is not sent on.
+    ChatSuggestRequest:
+      type: object
+      description: The body of POST /api/portal/chat-suggest. It names no chat.
+      required: [model, prefix]
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: The gateway model name of the suggestion model; blank is 400 `suggest.model_required`.
+        prefix:
+          type: string
+          description: The draft before the caret (an empty string is valid); a missing or non-string value is 400 `suggest.prefix_required`.
+        suffix:
+          type: string
+          description: The draft after the caret; optional.
+        history:
+          type: array
+          description: >
+            Optional, oldest first; the server keeps the last 6 entries and cuts each to
+            1 000 characters. Text only.
+          items:
+            type: object
+            required: [role, text]
+            properties:
+              role: { type: string, enum: [user, assistant] }
+              text: { type: string }
     ModelCapabilities:
       type: object
       description: >
