@@ -101,3 +101,22 @@ func TestFetchAnthropicSubscriptionUsageUnusableAnswers(t *testing.T) {
 		})
 	}
 }
+
+// TestFetchAnthropicSubscriptionUsageNoWindowNamesTheFields: an answer without a
+// readable window (a budget-billed account's, whose shape this project has not
+// seen) names its top-level field names in the error so the Debug log tells what
+// the vendor sent -- sorted, names only: no value, and no name that is not a plain
+// snake_case identifier (it could otherwise smuggle vendor text into the log).
+func TestFetchAnthropicSubscriptionUsageNoWindowNamesTheFields(t *testing.T) {
+	body := `{"seven_day": null, "five_hour": null, "extra_usage": {"monthly_limit": 123456}, "Not A Name!": "secret-value"}`
+	client, _ := newProbeClient(t, respondWith(http.StatusOK, body))
+
+	_, err := FetchAnthropicSubscriptionUsage(context.Background(), client, probeSecret)
+	if err == nil {
+		t.Fatal("err = nil, want a no-readable-window error")
+	}
+	const want = "vendorauth: usage answer carried no readable window (fields: extra_usage, five_hour, seven_day)"
+	if err.Error() != want {
+		t.Fatalf("err = %q, want %q", err.Error(), want)
+	}
+}

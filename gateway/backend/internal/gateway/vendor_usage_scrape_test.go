@@ -299,7 +299,7 @@ func TestScrapeVendorAccountUsageUpsertsForVendorTarget(t *testing.T) {
 // x-codex-credits-balance, which is the common case) must leave a previously
 // stored CreditBalance -- e.g. one the active fetch wrote -- and any window the
 // response did not mention intact, while the windows it does report are updated.
-// The response headers never carry the Business spend control (#195) either, so a
+// The Codex response headers never carry the Business spend control (#195) either, so a
 // stored spend snapshot must survive the scrape whole: parseVendorAccountUsage
 // leaves SpendUsedPct at the unknown -1 (the zero value would be a known 0 % and
 // overwrite the stored percent in the merge).
@@ -459,5 +459,143 @@ func TestHeaderOnlySinkCapturesVendorHeadersWithoutCapture(t *testing.T) {
 	}
 	if got.FiveHourPct != 25 || got.FiveHourResetAt == nil {
 		t.Fatalf("snapshot = %+v (5h reset %v), want FiveHourPct 25 with a reset", got, got.FiveHourResetAt)
+	}
+}
+
+// TestScrapeAnthropicBudgetPlan: a Claude account billed against a usage budget
+// (an Enterprise plan switched to API billing) sends no 5h/7d window at all, only
+// the overage family; the header set below is the one such an account returned on
+// a real /v1/messages call. Its 0..1 overage utilization is the budget share used
+// (-> SpendUsedPct) and its overage reset the end of the budget period
+// (-> SpendResetAt); the windows stay unknown, and the snapshot is stored.
+func TestScrapeAnthropicBudgetPlan(t *testing.T) {
+	h := http.Header{}
+	h.Set("anthropic-ratelimit-unified-overage-utilization", "0.61")
+	h.Set("anthropic-ratelimit-unified-representative-claim", "overage")
+	h.Set("anthropic-ratelimit-unified-overage-in-use", "true")
+	h.Set("anthropic-ratelimit-unified-reset", "1798761600")
+	h.Set("anthropic-ratelimit-unified-usage-scopes", `{"others":{}}`)
+	h.Set("anthropic-ratelimit-unified-fallback-percentage", "0.5")
+	h.Set("anthropic-ratelimit-unified-overage-reset", "1798761600")
+	h.Set("anthropic-ratelimit-unified-overage-status", "allowed")
+	h.Set("anthropic-ratelimit-unified-status", "allowed")
+	got, ok := parseVendorAccountUsage(routing.ProviderVendorAnthropic, "acc", h, time.Now())
+	if !ok {
+		t.Fatal("ok = false, want true: a budget-only response must be stored")
+	}
+	if got.SpendUsedPct != 61 {
+		t.Fatalf("SpendUsedPct = %v, want 61", got.SpendUsedPct)
+	}
+	if want := time.Unix(1798761600, 0); got.SpendResetAt == nil || !got.SpendResetAt.Equal(want) {
+		t.Fatalf("SpendResetAt = %v, want %v", got.SpendResetAt, want)
+	}
+	if got.FiveHourPct != -1 || got.WeeklyPct != -1 || got.FiveHourResetAt != nil || got.WeeklyResetAt != nil {
+		t.Fatalf("windows = %v/%v %v/%v, want all unknown", got.FiveHourPct, got.WeeklyPct, got.FiveHourResetAt, got.WeeklyResetAt)
+	}
+}
+
+// TestScrapeAnthropicBudgetResetFallback: without an overage reset of its own, the
+// top-level reset belongs to the budget only when the representative claim is
+// "overage"; for a window claim it stays with that window.
+func TestScrapeAnthropicBudgetResetFallback(t *testing.T) {
+	reset := time.Unix(1798761600, 0)
+	cases := []struct {
+		name      string
+		claim     string
+		wantSpend bool
+	}{
+		{name: "overage claim", claim: "overage", wantSpend: true},
+		{name: "five_hour claim", claim: "five_hour"},
+		{name: "no claim", claim: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			h.Set("anthropic-ratelimit-unified-overage-utilization", "0.2")
+			h.Set("anthropic-ratelimit-unified-reset", "1798761600")
+			if tc.claim != "" {
+				h.Set("anthropic-ratelimit-unified-representative-claim", tc.claim)
+			}
+			got, ok := parseVendorAccountUsage(routing.ProviderVendorAnthropic, "acc", h, time.Now())
+			if !ok || got.SpendUsedPct != 20 {
+				t.Fatalf("ok=%v SpendUsedPct=%v, want true/20", ok, got.SpendUsedPct)
+			}
+			if tc.wantSpend != (got.SpendResetAt != nil) || (tc.wantSpend && !got.SpendResetAt.Equal(reset)) {
+				t.Fatalf("SpendResetAt = %v, want set=%v", got.SpendResetAt, tc.wantSpend)
+			}
+		})
+	}
+}
+
+// TestScrapeAnthropicBudgetGarbageStaysUnknown: an unparsable overage utilization
+// is unknown (-1), never a fabricated 0, and alone it does not make a snapshot.
+func TestScrapeAnthropicBudgetGarbageStaysUnknown(t *testing.T) {
+	h := http.Header{}
+	h.Set("anthropic-ratelimit-unified-overage-utilization", "n/a")
+	got, ok := parseVendorAccountUsage(routing.ProviderVendorAnthropic, "acc", h, time.Now())
+	if ok {
+		t.Fatalf("ok = true (snapshot %+v), want false", got)
+	}
+}
+
+// TestScrapeVendorAccountUsageStoresAnthropicBudget: the budget-only header set is
+// stored end to end, and a later window-free response keeps the budget's reset
+// when it brings only a new utilization (the merge, not an overwrite).
+func TestScrapeVendorAccountUsageStoresAnthropicBudget(t *testing.T) {
+	ctx := context.Background()
+	store := routing.NewMemoryStore()
+	seedVendorAPIKeyAccount(t, store, "acc_budget", routing.VendorAnthropic)
+	s := &Server{Routes: store}
+	target := routing.Target{Provider: routing.ProviderVendorAnthropic, VendorAccountID: "acc_budget"}
+
+	first := http.Header{}
+	first.Set("anthropic-ratelimit-unified-overage-utilization", "0.61")
+	first.Set("anthropic-ratelimit-unified-overage-reset", "1798761600")
+	first.Set("anthropic-ratelimit-unified-representative-claim", "overage")
+	s.scrapeVendorAccountUsage(target, first)
+
+	second := http.Header{}
+	second.Set("anthropic-ratelimit-unified-overage-utilization", "0.62")
+	s.scrapeVendorAccountUsage(target, second)
+
+	got, ok, err := store.VendorAccountUsageByID(ctx, "acc_budget")
+	if err != nil || !ok {
+		t.Fatalf("snapshot: ok = %v, err = %v", ok, err)
+	}
+	if got.SpendUsedPct != 62 {
+		t.Fatalf("SpendUsedPct = %v, want 62", got.SpendUsedPct)
+	}
+	if want := time.Unix(1798761600, 0); got.SpendResetAt == nil || !got.SpendResetAt.Equal(want) {
+		t.Fatalf("SpendResetAt = %v, want %v (kept by the merge)", got.SpendResetAt, want)
+	}
+	if got.FiveHourPct != -1 || got.WeeklyPct != -1 {
+		t.Fatalf("windows = %v/%v, want unknown", got.FiveHourPct, got.WeeklyPct)
+	}
+}
+
+// TestScrapeAnthropicWindowPlanIgnoresOverage: on a window plan (Pro / Max) the
+// overage family describes the optional extra usage, not a usage budget; beside a
+// 5h or 7d utilization it is left out, so the extra-usage cap never reads as a
+// budget (nor holds a group member to the credits threshold).
+func TestScrapeAnthropicWindowPlanIgnoresOverage(t *testing.T) {
+	for name, window := range map[string]string{
+		"five_hour": "anthropic-ratelimit-unified-5h-utilization",
+		"seven_day": "anthropic-ratelimit-unified-7d-utilization",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := http.Header{}
+			h.Set(window, "0.3")
+			h.Set("anthropic-ratelimit-unified-overage-utilization", "0.99")
+			h.Set("anthropic-ratelimit-unified-overage-reset", "1798761600")
+			h.Set("anthropic-ratelimit-unified-representative-claim", "overage")
+			h.Set("anthropic-ratelimit-unified-reset", "1798761600")
+			got, ok := parseVendorAccountUsage(routing.ProviderVendorAnthropic, "acc", h, time.Now())
+			if !ok {
+				t.Fatal("ok = false, want true (the window is known)")
+			}
+			if got.SpendUsedPct != -1 || got.SpendResetAt != nil {
+				t.Fatalf("spend = %v / %v, want unknown (-1, nil)", got.SpendUsedPct, got.SpendResetAt)
+			}
+		})
 	}
 }

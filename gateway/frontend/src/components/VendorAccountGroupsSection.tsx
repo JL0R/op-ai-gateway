@@ -131,7 +131,11 @@ function isThreshold(raw: string): boolean {
   return raw.trim() !== '' && Number.isInteger(n) && n >= 1 && n <= 100;
 }
 
-function MemberRow({ t, member }: Readonly<{ t: Translation; member: VendorAccountGroupMember }>) {
+function MemberRow({
+  t,
+  member,
+  vendor,
+}: Readonly<{ t: Translation; member: VendorAccountGroupMember; vendor: string }>) {
   const caption = memberReasonCaption(t, member);
   return (
     <Box sx={{ py: 1, borderTop: 1, borderColor: 'divider' }}>
@@ -154,7 +158,7 @@ function MemberRow({ t, member }: Readonly<{ t: Translation; member: VendorAccou
       </Box>
       {member.usage && (
         <Box sx={{ mt: 1 }}>
-          <VendorAccountUsageRows t={t} usage={member.usage} dense />
+          <VendorAccountUsageRows t={t} usage={member.usage} vendor={vendor} dense />
         </Box>
       )}
     </Box>
@@ -484,7 +488,9 @@ export function VendorAccountGroupsSection({
           {g.members.length === 0 ? (
             <Typography color="text.secondary">{t.vendorGroupMembersEmpty}</Typography>
           ) : (
-            g.members.map((m) => <MemberRow key={m.account_id} t={t} member={m} />)
+            g.members.map((m) => (
+              <MemberRow key={m.account_id} t={t} member={m} vendor={g.vendor} />
+            ))
           )}
         </Box>
       ))}
