@@ -6,6 +6,7 @@
 package areas
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -19,6 +20,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -75,59 +78,78 @@ func freeAddr(t *testing.T) string {
 	return l.Addr().String()
 }
 
-// storeServer is one running test server on a fixed address and data dir,
-// so it can be killed and started again on the same data.
+// lineWatcher is the server's stdout: it signals once a "listening on" line
+// has been written.
+type lineWatcher struct {
+	mu    sync.Mutex
+	buf   []byte
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (w *lineWatcher) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = append(w.buf, p...)
+	sc := bufio.NewScanner(bytes.NewReader(w.buf))
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), "listening on") && bytes.Contains(w.buf, []byte("\n")) {
+			w.once.Do(func() { close(w.ready) })
+		}
+	}
+	return len(p), nil
+}
+
+// storeServer is one test server on a fixed address and data dir, so it can
+// be killed and started again on the same data.
 type storeServer struct {
-	t    *testing.T
 	bin  string
 	addr string
 	dir  string
+	keys *areacrypt.Keys
 	cmd  *exec.Cmd
 	done chan struct{}
 }
 
-func (s *storeServer) start() {
-	s.t.Helper()
-	cmd := exec.Command(s.bin, "-addr", s.addr, "-dir", s.dir, "-area", contractAreaID,
+// start runs the server (with extra flags) and waits until it listens.
+func (s *storeServer) start(t *testing.T, extra ...string) {
+	t.Helper()
+	args := append([]string{
+		"-addr", s.addr, "-dir", s.dir, "-area", contractAreaID,
 		"-admin-key", contractAdmin, "-rw-key", contractRW, "-ro-key", contractRO,
-		"-heartbeat", "300ms")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		s.t.Fatal(err)
-	}
+		"-heartbeat", "300ms",
+	}, extra...)
+	cmd := exec.Command(s.bin, args...)
+	out := &lineWatcher{ready: make(chan struct{})}
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	cmd.Stdout, cmd.Stderr = out, &stderr
 	if err := cmd.Start(); err != nil {
-		s.t.Fatal(err)
+		t.Fatal(err)
 	}
 	s.cmd, s.done = cmd, make(chan struct{})
 	go func() { _ = cmd.Wait(); close(s.done) }()
-	ready := make(chan struct{})
-	go func() {
-		buf := make([]byte, 256)
-		n, _ := stdout.Read(buf)
-		if strings.Contains(string(buf[:n]), "listening on") {
-			close(ready)
-		}
-		_, _ = io.Copy(io.Discard, stdout)
-	}()
 	select {
-	case <-ready:
+	case <-out.ready:
 	case <-s.done:
-		s.t.Fatalf("test server exited: %s", stderr.String())
+		t.Fatalf("test server exited: %s", stderr.String())
 	case <-time.After(20 * time.Second):
-		s.t.Fatalf("test server did not start: %s", stderr.String())
+		t.Fatalf("test server did not start: %s", stderr.String())
 	}
 }
 
+// kill stops the running server, if any.
 func (s *storeServer) kill() {
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-		<-s.done
+	if s.cmd == nil {
+		return
 	}
+	_ = s.cmd.Process.Kill()
+	<-s.done
+	s.cmd = nil
 }
 
-func contractEnv(t *testing.T) (*storeServer, *areacrypt.Keys) {
+// newContractServer returns a server of its own (fresh data dir, fresh area
+// key), started with extra flags and killed when t ends.
+func newContractServer(t *testing.T, bin string, extra ...string) *storeServer {
 	t.Helper()
 	dek, err := areacrypt.NewDEK()
 	if err != nil {
@@ -137,27 +159,40 @@ func contractEnv(t *testing.T) (*storeServer, *areacrypt.Keys) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &storeServer{t: t, bin: buildStoreServer(t), addr: freeAddr(t), dir: t.TempDir()}
-	s.start()
-	t.Cleanup(s.kill)
-	return s, keys
+	s := &storeServer{bin: bin, addr: freeAddr(t), dir: t.TempDir(), keys: keys}
+	t.Cleanup(s.kill) // before start, so a failed start is cleaned up too
+	s.start(t, extra...)
+	return s
 }
 
-func (s *storeServer) access(keys *areacrypt.Keys, secret string, writable bool) Access {
+func (s *storeServer) access(secret string) Access {
 	return Access{
-		AreaID: contractAreaID, Keys: keys, Writable: writable,
+		AreaID: contractAreaID, Keys: s.keys, Writable: true,
 		Target: Target{BaseURL: "http://" + s.addr, ServerName: "storage", Secret: secret},
 	}
 }
 
-func (s *storeServer) client(keys *areacrypt.Keys, secret string, writable bool) *Client {
-	acc := s.access(keys, secret, writable)
+// roundTripFunc lets a test intercept a client's HTTP traffic.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func (s *storeServer) clientWith(t *testing.T, secret string, rt http.RoundTripper) *Client {
+	acc := s.access(secret)
 	c := New(Options{
 		Resolve: func(context.Context, string) (Access, error) { return acc, nil },
-		HTTP:    func(Target) *http.Client { return &http.Client{} },
+		HTTP:    func(Target) *http.Client { return &http.Client{Transport: rt} },
 	})
-	s.t.Cleanup(c.Close)
+	t.Cleanup(c.Close)
 	return c
+}
+
+func (s *storeServer) client(t *testing.T, secret string) *Client {
+	return s.clientWith(t, secret, http.DefaultTransport)
+}
+
+func (s *storeServer) transport(secret string) *transport {
+	return newTransport(s.access(secret), &http.Client{})
 }
 
 func readFileC(t *testing.T, c *Client, path string) []byte {
@@ -196,18 +231,44 @@ func putFile(t *testing.T, c *Client, path string, data []byte, base, writer str
 	return res
 }
 
+func chunkIDs(t *testing.T, tp *transport) map[string]bool {
+	t.Helper()
+	page, err := tp.listChunks(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	for _, ch := range page.Chunks {
+		ids[ch.ID] = true
+	}
+	return ids
+}
+
+func waitFor(t *testing.T, what string, d time.Duration, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+var shortRetention = Retention{All: time.Hour, Hourly: 2 * time.Hour, Daily: 3 * time.Hour}
+
+// TestAreaStoreContract runs each subtest against a server of its own, so
+// any one of them can run alone.
 func TestAreaStoreContract(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the ServerAgent test server")
 	}
-	srv, keys := contractEnv(t)
+	bin := buildStoreServer(t)
 	ctx := context.Background()
-	rw := srv.client(keys, contractRW, true)
-	// Compaction, GC and purge need the admin key.
-	admin := srv.client(keys, contractAdmin, true)
-	tp := newTransport(srv.access(keys, contractAdmin, true), &http.Client{})
 
 	t.Run("write_read", func(t *testing.T) {
+		srv := newContractServer(t, bin)
+		rw := srv.client(t, contractRW)
 		data := randomBytes(t, 700<<10)
 		putFile(t, rw, "/docs/a.bin", data, "", "w1")
 		if got := readFileC(t, rw, "/docs/a.bin"); !bytes.Equal(got, data) {
@@ -218,8 +279,7 @@ func TestAreaStoreContract(t *testing.T) {
 			t.Fatalf("range read: %v", err)
 		}
 		// A second client, with nothing cached, sees the same tree.
-		other := srv.client(keys, contractRW, true)
-		if got := readFileC(t, other, "/docs/a.bin"); !bytes.Equal(got, data) {
+		if got := readFileC(t, srv.client(t, contractRW), "/docs/a.bin"); !bytes.Equal(got, data) {
 			t.Fatal("a fresh client reads other content")
 		}
 		if _, err := rw.Mkdir(ctx, contractAreaID, "/empty", "w1"); err != nil {
@@ -228,20 +288,18 @@ func TestAreaStoreContract(t *testing.T) {
 	})
 
 	t.Run("dedup", func(t *testing.T) {
-		data := randomBytes(t, 300<<10)
-		before, err := tp.listChunks(ctx, "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		srv := newContractServer(t, bin)
+		rw, tp := srv.client(t, contractRW), srv.transport(contractAdmin)
+		// Under the chunker's 256 KiB minimum: always exactly one chunk.
+		data := randomBytes(t, 200<<10)
 		putFile(t, rw, "/dedup/one.bin", data, "", "w1")
-		mid, _ := tp.listChunks(ctx, "")
-		putFile(t, rw, "/dedup/two.bin", data, "", "w1")
-		after, _ := tp.listChunks(ctx, "")
-		if len(mid.Chunks) != len(before.Chunks)+1 {
-			t.Fatalf("first copy stored %d new chunks, want 1", len(mid.Chunks)-len(before.Chunks))
+		first := chunkIDs(t, tp)
+		if len(first) != 1 {
+			t.Fatalf("a small file stored %d chunks, want 1", len(first))
 		}
-		if len(after.Chunks) != len(mid.Chunks) {
-			t.Fatalf("second identical file stored %d new chunks, want 0", len(after.Chunks)-len(mid.Chunks))
+		putFile(t, rw, "/dedup/two.bin", data, "", "w1")
+		if second := chunkIDs(t, tp); len(second) != 1 || !second[srv.keys.ChunkID(data)] {
+			t.Fatalf("an identical file changed the chunk set: %v", second)
 		}
 		if got := readFileC(t, rw, "/dedup/two.bin"); !bytes.Equal(got, data) {
 			t.Fatal("deduplicated file reads other content")
@@ -249,22 +307,20 @@ func TestAreaStoreContract(t *testing.T) {
 	})
 
 	t.Run("conflict_copy", func(t *testing.T) {
-		a, b := srv.client(keys, contractRW, true), srv.client(keys, contractRW, true)
+		srv := newContractServer(t, bin)
+		a, b := srv.client(t, contractRW), srv.client(t, contractRW)
 		putFile(t, a, "/conf/doc.txt", []byte("base"), "", "alice")
 		na, err := a.Stat(ctx, contractAreaID, "/conf/doc.txt")
 		if err != nil {
 			t.Fatal(err)
 		}
 		var nb Node
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			if nb, err = b.Stat(ctx, contractAreaID, "/conf/doc.txt"); err == nil || time.Now().After(deadline) {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		if err != nil || nb.VersionID != na.VersionID {
-			t.Fatalf("both clients must share a base: %v", err)
+		waitFor(t, "the second client to see the base", 5*time.Second, func() bool {
+			nb, err = b.Stat(ctx, contractAreaID, "/conf/doc.txt")
+			return err == nil
+		})
+		if nb.VersionID != na.VersionID {
+			t.Fatal("both clients must share a base")
 		}
 		first := putFile(t, a, "/conf/doc.txt", []byte("from alice"), na.VersionID, "alice")
 		second := putFile(t, b, "/conf/doc.txt", []byte("from bob, longer"), nb.VersionID, "bob")
@@ -274,7 +330,7 @@ func TestAreaStoreContract(t *testing.T) {
 		if second.ConflictPath == "" || second.ConflictPath == "/conf/doc.txt" || !strings.Contains(second.ConflictPath, "bob") {
 			t.Fatalf("the second writer must get a conflict copy, got %q", second.ConflictPath)
 		}
-		fresh := srv.client(keys, contractRW, true)
+		fresh := srv.client(t, contractRW)
 		if got := readFileC(t, fresh, "/conf/doc.txt"); string(got) != "from alice" {
 			t.Fatalf("the name holds %q", got)
 		}
@@ -284,27 +340,23 @@ func TestAreaStoreContract(t *testing.T) {
 	})
 
 	t.Run("subscribe_live", func(t *testing.T) {
-		watcher := srv.client(keys, contractRW, true)
+		srv := newContractServer(t, bin)
+		watcher := srv.client(t, contractRW)
 		if _, err := watcher.List(ctx, contractAreaID, "/", 1); err != nil {
 			t.Fatal(err)
 		}
-		writer := srv.client(keys, contractRW, true)
-		putFile(t, writer, "/live/new.txt", []byte("hello"), "", "w2")
-		// The watcher never writes: its tree can only learn of the file
-		// through the subscription.
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			if _, err := watcher.Stat(ctx, contractAreaID, "/live/new.txt"); err == nil {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("the subscription did not deliver the new file")
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
+		putFile(t, srv.client(t, contractRW), "/live/new.txt", []byte("hello"), "", "w2")
+		// The watcher never writes (Stat does not refresh): its tree can
+		// only learn of the file through the subscription.
+		waitFor(t, "the subscription to deliver the file", 10*time.Second, func() bool {
+			_, err := watcher.Stat(ctx, contractAreaID, "/live/new.txt")
+			return err == nil
+		})
 	})
 
 	t.Run("restart_recovers", func(t *testing.T) {
+		srv := newContractServer(t, bin)
+		rw, tp := srv.client(t, contractRW), srv.transport(contractAdmin)
 		putFile(t, rw, "/restart/before.txt", []byte("before"), "", "w1")
 		beforeTree := listPathsC(t, rw, "/")
 		headBefore, err := tp.readJournal(ctx, 1)
@@ -312,8 +364,8 @@ func TestAreaStoreContract(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv.kill()
-		srv.start()
-		restarted := srv.client(keys, contractRW, true)
+		srv.start(t)
+		restarted := srv.client(t, contractRW)
 		if got := listPathsC(t, restarted, "/"); fmt.Sprint(got) != fmt.Sprint(beforeTree) {
 			t.Fatalf("tree changed over a restart:\n%v\n%v", beforeTree, got)
 		}
@@ -336,127 +388,143 @@ func TestAreaStoreContract(t *testing.T) {
 		if got := readFileC(t, restarted, "/restart/before.txt"); string(got) != "before" {
 			t.Fatalf("before.txt holds %q", got)
 		}
-		// The long-lived client resubscribes and sees the file written
-		// by the new connection.
-		deadline := time.Now().Add(15 * time.Second)
-		for {
-			if _, err := rw.Stat(ctx, contractAreaID, "/restart/after.txt"); err == nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("the surviving client never saw the post-restart write")
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
+		// The long-lived client resubscribes and sees the new write.
+		waitFor(t, "the surviving client to see the post-restart write", 15*time.Second, func() bool {
+			_, err := rw.Stat(ctx, contractAreaID, "/restart/after.txt")
+			return err == nil
+		})
 	})
 
 	t.Run("compact_then_truncated_reader", func(t *testing.T) {
-		reader := srv.client(keys, contractRW, true)
-		before := listPathsC(t, reader, "/")
-		putFile(t, rw, "/compact/x.txt", []byte("one"), "", "w1")
-		putFile(t, rw, "/compact/x.txt", []byte("two"), "*", "w1")
-		// Everything recorded so far is older than the retention bands, so
-		// the compaction checkpoints the head and truncates the journal.
-		far := time.Now().Add(100 * time.Hour)
-		res, err := admin.Compact(ctx, contractAreaID, far, Retention{All: time.Hour, Hourly: 2 * time.Hour, Daily: 3 * time.Hour})
+		srv := newContractServer(t, bin)
+		var blockStream atomic.Bool
+		var checkpointReads atomic.Int32
+		blockStream.Store(true)
+		// The reader's subscription is held back (until its request ends)
+		// and its checkpoint downloads are counted, so its cached tree
+		// stays at an old seq and a reload is visible.
+		reader := srv.clientWith(t, contractRW, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/journal/stream") && blockStream.Load():
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			case strings.HasSuffix(r.URL.Path, "/checkpoints/latest"):
+				checkpointReads.Add(1)
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		}))
+		writer, admin := srv.client(t, contractRW), srv.client(t, contractAdmin)
+		tp := srv.transport(contractAdmin)
+
+		putFile(t, writer, "/compact/x.txt", []byte("one"), "", "w1")
+		if got := listPathsC(t, reader, "/"); len(got) == 0 {
+			t.Fatal("the reader's first load is empty")
+		}
+		staleHead, err := tp.readJournal(ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		putFile(t, writer, "/compact/x.txt", []byte("two"), "*", "w1")
+		putFile(t, writer, "/compact/y.txt", []byte("after"), "", "w1")
+		// The reader has not seen them: its tree is at the old seq.
+		if _, err := reader.Stat(ctx, contractAreaID, "/compact/y.txt"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("the reader should still hold its old tree, Stat: %v", err)
+		}
+		// Everything recorded is older than the retention bands, so the
+		// compaction checkpoints the head and truncates the journal past
+		// the reader's seq.
+		res, err := admin.Compact(ctx, contractAreaID, time.Now().Add(100*time.Hour), shortRetention)
 		if err != nil {
 			t.Fatalf("compact: %v", err)
 		}
-		if res.CheckpointSeq == 0 {
-			t.Fatal("compaction stored no checkpoint")
+		if res.CheckpointSeq <= staleHead.HeadSeq {
+			t.Fatalf("checkpoint seq %d does not pass the reader's seq %d", res.CheckpointSeq, staleHead.HeadSeq)
 		}
-		// The reader still holds its pre-compaction tree. Writing makes
-		// the area move on; it must reload from the checkpoint and show
-		// the full, current tree.
-		putFile(t, rw, "/compact/y.txt", []byte("after"), "", "w1")
-		deadline := time.Now().Add(15 * time.Second)
-		for {
-			if _, err := reader.Stat(ctx, contractAreaID, "/compact/y.txt"); err == nil {
-				break
+		if _, err := tp.readJournal(ctx, staleHead.HeadSeq+1); !errors.Is(err, errTruncated) {
+			t.Fatalf("the server must answer 410 area.journal_truncated below the checkpoint: %v", err)
+		}
+		// A write makes the reader refresh from its old seq: it gets the
+		// 410, drops the tree and reloads from the checkpoint.
+		before := checkpointReads.Load()
+		putFile(t, reader, "/compact/z.txt", []byte("zed"), "", "w3")
+		if checkpointReads.Load() <= before {
+			t.Fatal("the reader did not reload from the checkpoint")
+		}
+		fresh := srv.client(t, contractRW)
+		want := listPathsC(t, fresh, "/")
+		if got := listPathsC(t, reader, "/"); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("reader and server disagree:\n%v\n%v", got, want)
+		}
+		for p, content := range map[string]string{"/compact/x.txt": "two", "/compact/y.txt": "after", "/compact/z.txt": "zed"} {
+			if got := readFileC(t, reader, p); string(got) != content {
+				t.Fatalf("%s holds %q, want %q", p, got, content)
 			}
-			if time.Now().After(deadline) {
-				t.Fatal("the reader never caught up after the truncation")
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		for _, p := range before {
-			if _, err := reader.Stat(ctx, contractAreaID, p); err != nil {
-				t.Fatalf("%s missing after the reload: %v", p, err)
-			}
-		}
-		if got := readFileC(t, reader, "/compact/x.txt"); string(got) != "two" {
-			t.Fatalf("x.txt holds %q after compaction", got)
-		}
-		// A brand-new client loads checkpoint plus journal tail and agrees.
-		fresh := srv.client(keys, contractRW, true)
-		if a, b := listPathsC(t, reader, "/"), listPathsC(t, fresh, "/"); fmt.Sprint(a) != fmt.Sprint(b) {
-			t.Fatalf("trees differ:\n%v\n%v", a, b)
-		}
-		// A reader that asks for a seq below the truncation gets the
-		// server's 410 area.journal_truncated, not a partial journal.
-		if _, err := tp.readJournal(ctx, 1); !errors.Is(err, errTruncated) {
-			t.Fatalf("reading from seq 1 after truncation: %v, want errTruncated", err)
 		}
 	})
 
 	t.Run("gc_deletes_unreferenced", func(t *testing.T) {
-		// A chunk no entry references: uploaded, never committed.
-		orphan := randomBytes(t, 1<<10)
-		id := keys.ChunkID(orphan)
-		sealed := keys.SealChunk(id, orphan)
-		if err := tp.batchPut(ctx, appendFrame(nil, id, sealed)); err != nil {
-			t.Fatalf("batch put: %v", err)
-		}
-		hasChunk := func(want string) bool {
-			page, err := tp.listChunks(ctx, "")
-			if err != nil {
-				t.Fatal(err)
+		// The server runs three hours in the past while it stores the
+		// referenced file and the old orphan, then restarts on its real
+		// clock, where those chunks are three hours old.
+		srv := newContractServer(t, bin, "-clock-offset", "-3h")
+		tp := srv.transport(contractAdmin)
+		put := func(plain []byte) string {
+			id := srv.keys.ChunkID(plain)
+			if err := tp.batchPut(ctx, appendFrame(nil, id, srv.keys.SealChunk(id, plain))); err != nil {
+				t.Fatalf("batch put: %v", err)
 			}
-			for _, ch := range page.Chunks {
-				if ch.ID == want {
-					return true
-				}
-			}
-			return false
+			return id
 		}
-		if !hasChunk(id) {
-			t.Fatal("uploaded chunk is not listed")
+		kept := randomBytes(t, 1<<10)
+		putFile(t, srv.client(t, contractRW), "/gc/kept.bin", kept, "", "w1")
+		oldOrphan := put(randomBytes(t, 1<<10))
+		srv.kill()
+		srv.start(t)
+		freshOrphan := put(randomBytes(t, 1<<10))
+		if ids := chunkIDs(t, tp); !ids[oldOrphan] || !ids[freshOrphan] {
+			t.Fatalf("both orphans must be stored: %v", ids)
 		}
-		// Compaction's GC grace is one hour on the storage server's own
-		// clock, which a test cannot move: the fresh orphan survives, and
-		// is counted as kept.
-		res, err := admin.Compact(ctx, contractAreaID, time.Now().Add(100*time.Hour), Retention{All: time.Hour, Hourly: 2 * time.Hour, Daily: 3 * time.Hour})
+		res, err := srv.client(t, contractAdmin).Compact(ctx, contractAreaID, time.Now().Add(100*time.Hour), shortRetention)
 		if err != nil {
 			t.Fatalf("compact: %v", err)
 		}
-		if res.KeptRecent < 1 || !hasChunk(id) {
-			t.Fatalf("a chunk touched seconds ago must survive the grace (kept %d)", res.KeptRecent)
+		ids := chunkIDs(t, tp)
+		if ids[oldOrphan] || res.DeletedChunks != 1 {
+			t.Fatalf("the sweep must delete the three-hour-old orphan (deleted %d, listed %v)", res.DeletedChunks, ids[oldOrphan])
 		}
-		// With a zero grace the server deletes it, over the same wire
-		// request compaction uses.
-		out, err := tp.deleteChunks(ctx, []string{id}, 0)
-		if err != nil || out.Deleted != 1 {
-			t.Fatalf("delete with zero grace: %+v, %v", out, err)
+		if !ids[freshOrphan] || res.KeptRecent != 1 {
+			t.Fatalf("the sweep must keep the fresh orphan (kept recent %d, listed %v)", res.KeptRecent, ids[freshOrphan])
 		}
-		if hasChunk(id) {
-			t.Fatal("the chunk is still listed after its deletion")
+		if !ids[srv.keys.ChunkID(kept)] {
+			t.Fatal("a referenced chunk was deleted")
 		}
-		// Referenced chunks are untouched by all of this.
-		if got := readFileC(t, rw, "/docs/a.bin"); len(got) != 700<<10 {
+		if got := readFileC(t, srv.client(t, contractRW), "/gc/kept.bin"); !bytes.Equal(got, kept) {
 			t.Fatal("a referenced file was damaged by GC")
 		}
 	})
 
 	t.Run("ro_key_cannot_write", func(t *testing.T) {
+		srv := newContractServer(t, bin)
+		data := randomBytes(t, 1<<10)
+		putFile(t, srv.client(t, contractRW), "/ro/seed.bin", data, "", "w1")
+		tp := srv.transport(contractAdmin)
+		chunksBefore := chunkIDs(t, tp)
 		// Writable is true on purpose: the refusal must come from the
 		// server (403), not from the client's own check.
-		ro := srv.client(keys, contractRO, true)
-		if got := readFileC(t, ro, "/docs/a.bin"); len(got) != 700<<10 {
+		ro := srv.client(t, contractRO)
+		if got := readFileC(t, ro, "/ro/seed.bin"); !bytes.Equal(got, data) {
 			t.Fatal("the read-only key cannot read")
 		}
-		_, err := ro.Write(ctx, contractAreaID, "/ro/denied.txt", strings.NewReader("x"), WriteOptions{Writer: "ro"})
+		_, err := ro.Write(ctx, contractAreaID, "/ro/denied.txt", bytes.NewReader(randomBytes(t, 2<<10)), WriteOptions{Writer: "ro"})
 		if !errors.Is(err, ErrReadOnly) {
 			t.Fatalf("write with the ro key: %v, want ErrReadOnly", err)
+		}
+		fresh := srv.client(t, contractRW)
+		if _, err := fresh.Stat(ctx, contractAreaID, "/ro/denied.txt"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("the denied file exists: %v", err)
+		}
+		if after := chunkIDs(t, tp); len(after) != len(chunksBefore) {
+			t.Fatalf("the denied write left chunks behind: %d -> %d", len(chunksBefore), len(after))
 		}
 	})
 }

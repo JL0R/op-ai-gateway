@@ -35,6 +35,7 @@ func run() error {
 	roKey := flag.String("ro-key", "", "ro secret")
 	quota := flag.Int64("quota", 0, "area quota in bytes (0 = unlimited)")
 	heartbeat := flag.Duration("heartbeat", areastore.DefaultHeartbeat, "subscribe stream heartbeat")
+	offset := flag.Duration("clock-offset", 0, "shift the server clock (negative: the past), so a test can age chunks without waiting")
 	flag.Parse()
 
 	if *dir == "" || !areastore.ValidAreaID(*area) {
@@ -55,7 +56,7 @@ func run() error {
 		sum := sha256.Sum256([]byte(k.secret))
 		grant.Keys = append(grant.Keys, transfer.AreaKey{SecretSHA256: hex.EncodeToString(sum[:]), Access: k.access})
 	}
-	svc := areastore.New(*dir, nil)
+	svc := areastore.New(*dir, func() time.Time { return time.Now().Add(*offset) })
 	defer svc.Close()
 	svc.SetHeartbeat(*heartbeat)
 	svc.Apply(transfer.Document{Storage: &transfer.StorageSection{Areas: []transfer.AreaGrant{grant}}})
