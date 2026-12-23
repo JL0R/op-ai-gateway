@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -16,8 +17,46 @@ var (
 
 	// suggestPreamble matches a reply phrase ahead of the answer, such as
 	// "Sure! ..." or "Hier ist die Fortsetzung: ...".
-	suggestPreamble = regexp.MustCompile(`(?i)^\s*(sure|certainly|here is|here's|hier ist|gerne)\b[^:!\n]{0,80}[:!]`)
+	//
+	// A bare "sure", "certainly" or "gerne" counts only when "!", ":" or ","
+	// follows within three characters, so a draft-like "gerne machen!" stays.
+	// "here is", "here's" and "hier ist" need the colon or exclamation mark
+	// within 80 characters.
+	suggestPreamble = regexp.MustCompile(`(?i)^\s*((sure|certainly|gerne)\b.{0,3}?[!:,]|(here is|here's|hier ist)\b[^:!\n]{0,80}[:!])`)
+
+	// suggestQuotePairs are the quote characters a chat model wraps its answer
+	// in: open and close, which are equal for the straight ones.
+	suggestQuotePairs = [][2]rune{{'"', '"'}, {'\'', '\''}, {'„', '“'}, {'“', '”'}, {'«', '»'}}
 )
+
+// stripWrappingQuotes unwraps an answer enclosed in one quote pair whose
+// interior holds no further quote of that kind, judged on the text without
+// surrounding whitespace. A lone quote character yields "".
+func stripWrappingQuotes(text string) string {
+	t := []rune(strings.TrimSpace(text))
+	if len(t) == 1 {
+		for _, q := range suggestQuotePairs {
+			if t[0] == q[0] || t[0] == q[1] {
+				return ""
+			}
+		}
+		return text
+	}
+	if len(t) < 2 {
+		return text
+	}
+	for _, q := range suggestQuotePairs {
+		if t[0] != q[0] || t[len(t)-1] != q[1] {
+			continue
+		}
+		inner := t[1 : len(t)-1]
+		if slices.ContainsFunc(inner, func(r rune) bool { return r == q[0] || r == q[1] }) {
+			return text
+		}
+		return string(inner)
+	}
+	return text
+}
 
 // isSuggestBoundary reports a token boundary: whitespace, punctuation or symbol.
 func isSuggestBoundary(r rune) bool {
@@ -76,8 +115,8 @@ func cleanSuggestion(raw string, d chatSuggestDraft, chat bool) string {
 	if nl := strings.IndexByte(text, '\n'); nl >= 0 {
 		text = strings.TrimRightFunc(text[:nl], unicode.IsSpace)
 	}
-	if n := len(text); n >= 2 && text[0] == '"' && text[n-1] == '"' {
-		text = text[1 : n-1]
+	if chat {
+		text = stripWrappingQuotes(text)
 	}
 	if last := lastSuggestTextLine(d.Prefix); last != "" && strings.TrimSpace(text) == strings.TrimSpace(last) {
 		return ""

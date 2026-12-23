@@ -63,8 +63,25 @@ func TestCleanSuggestionStripsWrappingQuotes(t *testing.T) {
 	if got := cleanSuggestion("\"and more\"", chatSuggestDraft{Prefix: "x"}, true); got != "and more" {
 		t.Fatalf("got %q", got)
 	}
-	if got := cleanSuggestion("\"unbalanced", chatSuggestDraft{Prefix: "x"}, true); got != "\"unbalanced" {
-		t.Fatalf("got %q", got)
+	for _, c := range []struct{ raw, want string }{
+		{"\"unbalanced", "\"unbalanced"},
+		{"„und mehr“", "und mehr"},
+		{"“and more”", "and more"},
+		{"«et plus»", "et plus"},
+		{"'and more'", "and more"},
+		{"  \"and more\"  ", "and more"},
+		{"\"a\" and \"b\"", "\"a\" and \"b\""},
+		{"'don't stop'", "'don't stop'"},
+		{"\"", ""},
+		{"„", ""},
+	} {
+		if got := cleanSuggestion(c.raw, chatSuggestDraft{Prefix: "x"}, true); got != c.want {
+			t.Errorf("chat %q = %q, want %q", c.raw, got, c.want)
+		}
+	}
+	// FIM answers keep their quotes.
+	if got := cleanSuggestion("\"and more\"", chatSuggestDraft{Prefix: "x"}, false); got != "\"and more\"" {
+		t.Fatalf("fim got %q", got)
 	}
 }
 
@@ -75,9 +92,16 @@ func TestCleanSuggestionDropsAssistantPreamble(t *testing.T) {
 		"Here is the continuation: and more",
 		"Hier ist die Fortsetzung: und mehr",
 		"Gerne! und mehr",
+		"Sure, here you go",
+		"Gerne, und mehr",
 	} {
 		if got := cleanSuggestion(raw, chatSuggestDraft{Prefix: "x"}, true); got != "" {
 			t.Errorf("cleanSuggestion(%q) = %q, want empty", raw, got)
+		}
+	}
+	for _, raw := range []string{"gerne machen!", "Sure thing is it", "Certainly not what I want, but"} {
+		if got := cleanSuggestion(raw, chatSuggestDraft{Prefix: "x"}, true); got != raw {
+			t.Errorf("cleanSuggestion(%q) = %q, want kept", raw, got)
 		}
 	}
 	if got := cleanSuggestion("Surely and more", chatSuggestDraft{Prefix: "x"}, true); got != "Surely and more" {

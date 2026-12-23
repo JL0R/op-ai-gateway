@@ -6,6 +6,7 @@ package gateway
 import (
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 )
 
 // Limits of the portal chat suggestion prompt. The character caps bound the
@@ -23,7 +24,7 @@ const (
 
 	// chatSuggestFramingChars is reserved for the system prompt, the labels and
 	// the instruction around the draft when the window is known.
-	chatSuggestFramingChars = 400
+	chatSuggestFramingChars = 600
 )
 
 // chatSuggestSystemPrompt frames a chat model as a draft continuer.
@@ -74,7 +75,7 @@ func headRunes(s string, n int) string {
 	return string(r[:n])
 }
 
-func runeLen(s string) int { return len([]rune(s)) }
+func runeLen(s string) int { return utf8.RuneCountInString(s) }
 
 // fitChatSuggestDraft trims the input to the fixed caps and, when the model's
 // context window is known (contextSize > 0 tokens), to what is left of it
