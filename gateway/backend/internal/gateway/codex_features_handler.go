@@ -28,6 +28,12 @@ type codexFeatures struct {
 //
 // It answers 200 for every authenticated, scoped caller: an image the token
 // cannot get is false, never an error. Scopes are the search endpoint's.
+//
+// The probe reads the caller's own request headers, so a server-override header
+// that a client sends only on its real image calls, not on this probe, can make
+// the answer differ from what those calls get. runAsPrincipal and the loopback
+// auth pair are deliberately not applied: the endpoint is bearer-only, like the
+// search endpoint it sits beside.
 func (s *Server) handleCodexFeatures(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
