@@ -44,6 +44,11 @@ type testGateway struct {
 	featStatus  int
 	featReqs    [][2]string
 	featHeaders []http.Header
+	// needQuery / needHeader make /codex/features answer 404 (or 401 when
+	// needStatus is set) unless the request carries that query key or
+	// header, like a gateway behind a routing proxy.
+	needQuery, needHeader string
+	needStatus            int
 }
 
 func newTestGateway(t *testing.T) *testGateway {
@@ -77,7 +82,13 @@ func newTestGateway(t *testing.T) *testGateway {
 func (g *testGateway) serveFeatures(w http.ResponseWriter, r *http.Request) {
 	g.featReqs = append(g.featReqs, [2]string{r.URL.Path, r.Header.Get("Authorization")})
 	g.featHeaders = append(g.featHeaders, r.Header.Clone())
+	missing := (g.needQuery != "" && r.URL.Query().Get(g.needQuery) == "") ||
+		(g.needHeader != "" && r.Header.Get(g.needHeader) == "")
 	switch {
+	case missing && g.needStatus != 0:
+		w.WriteHeader(g.needStatus)
+	case missing:
+		w.WriteHeader(http.StatusNotFound)
 	case g.featStatus != 0:
 		w.WriteHeader(g.featStatus)
 	case g.features == nil:
@@ -1392,5 +1403,89 @@ func TestSetupKeepsImageOnlyRowsOutOfTheCatalog(t *testing.T) {
 	}
 	if !strings.Contains(string(r.read("model_catalog-local.json")), "qwen3.8-27b-loaded") {
 		t.Fatal("chat model missing")
+	}
+}
+
+// providerWithRouting writes a config whose gateway provider needs a query
+// parameter and a header for /codex/features to answer.
+func providerWithRouting(r *rig, httpHeaders string) {
+	r.write("config.toml", []byte(`{"model_providers": {"gateway_127_0_0_1": {"base_url": "`+r.gw.url()+`",
+		"query_params": {"route": "x"}, "http_headers": `+httpHeaders+`}}}`))
+}
+
+func TestFeaturesProbeUsesTheProvidersQueryAndHeaders(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusUnauthorized} {
+		r := newFakeRig(t)
+		r.gw.setFeatures(true, true)
+		r.gw.needQuery, r.gw.needHeader, r.gw.needStatus = "route", "X-Route", status
+		providerWithRouting(r, `{"X-Route": "r"}`)
+		r.mustSetup()
+		if got := configActorHeader(t, r); got != "op-ai-gateway" {
+			t.Fatalf("status %d: actor header %q", status, got)
+		}
+		headers := r.fakeConfig()["model_providers"].(map[string]any)["gateway_127_0_0_1"].(map[string]any)["http_headers"].(map[string]any)
+		if headers["X-Route"] != "r" {
+			t.Errorf("own header lost: %v", headers)
+		}
+	}
+}
+
+func TestSwitchKeepsTheActorHeaderAsSetupWroteIt(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.setFeatures(true, true)
+	r.mustSetup()
+	before := r.fakeConfig()["model_providers"]
+	r.mustSwitch(false)
+	r.mustSwitch(true)
+	if got := configActorHeader(t, r); got != "op-ai-gateway" {
+		t.Fatalf("actor header %q after switch off/on", got)
+	}
+	if !reflect.DeepEqual(before, r.fakeConfig()["model_providers"]) {
+		t.Errorf("providers changed: %v vs %v", before, r.fakeConfig()["model_providers"])
+	}
+}
+
+func TestSetupWithFeaturesKeepsTokenOutOfArgvResultAndState(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.setFeatures(true, true)
+	rec := recordFile(t)
+	res := r.mustSetup()
+	for _, e := range recorded(t, rec) {
+		if args, ok := e["args"]; ok && strings.Contains(encodeForTest(t, args), testToken) {
+			t.Fatalf("token in argv %v", args)
+		}
+	}
+	if strings.Contains(res.Message+strings.Join(res.Warnings, "")+strings.Join(res.Changed, "")+res.BackupDir, testToken) {
+		t.Fatal("token in result")
+	}
+	if strings.Contains(string(r.read("gateway-switch-state.json")), testToken) {
+		t.Fatal("token in switch state")
+	}
+}
+
+func TestSetupDryRunWithFeaturesTouchesNothing(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.setFeatures(true, true)
+	if _, err := r.setup(true); err != nil {
+		t.Fatal(err)
+	}
+	if r.exists("") {
+		t.Fatal("CODEX_HOME created")
+	}
+}
+
+func TestUserHeadersShapeIsLeftAlone(t *testing.T) {
+	for _, image := range []bool{false, true} {
+		// A user-set empty table stays; a non-object value is not ours to rewrite.
+		p := mustObj(t, `{"http_headers": {}}`)
+		withActorHeader(p, image)
+		if got := object(field(p, "http_headers")); got == nil || (!image && len(got.Keys()) != 0) {
+			t.Errorf("image=%v: empty table: %s", image, encodeForTest(t, p))
+		}
+		odd := mustObj(t, `{"http_headers": "weird"}`)
+		withActorHeader(odd, image)
+		if field(odd, "http_headers") != "weird" {
+			t.Errorf("image=%v: non-object rewritten: %s", image, encodeForTest(t, odd))
+		}
 	}
 }

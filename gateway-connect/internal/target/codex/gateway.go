@@ -656,9 +656,6 @@ type setupRun struct {
 	token      string
 	providerID string
 	model      string
-	// imageGeneration is the gateway's answer for this token (see
-	// FetchFeatures); it decides the actor header.
-	imageGeneration bool
 }
 
 type setupOutcome struct {
@@ -676,7 +673,6 @@ func runSetup(ctx context.Context, r setupRun) (out setupOutcome, err error) {
 	if err != nil {
 		return setupOutcome{}, err
 	}
-	imageNotices := r.askFeatures(ctx)
 	st, cleanup, err := newStage("codex-gateway-setup-")
 	if err != nil {
 		return setupOutcome{}, err
@@ -698,6 +694,7 @@ func runSetup(ctx context.Context, r setupRun) (out setupOutcome, err error) {
 	if err != nil {
 		return setupOutcome{}, err
 	}
+	notices = append(askFeatures(ctx, t.provider, r), notices...)
 	visible, byID := selectableModels(catalog)
 	selected, chosen, err := chooseModel(r.model, t.preferred(), visible, byID)
 	if err != nil {
@@ -730,24 +727,25 @@ func runSetup(ctx context.Context, r setupRun) (out setupOutcome, err error) {
 	}
 	return setupOutcome{
 		provider: t.providerID, model: selected, visible: len(visible), applied: applied,
-		notices: append(imageNotices, notices...),
+		notices: notices,
 	}, nil
 }
 
-// askFeatures asks the gateway whether this token gets Codex image
-// generation and records the answer in r.imageGeneration. Only image
-// generation sets the actor header; web search alone does not. It never
-// fails setup: a gateway without the endpoint (404) or one that cannot
-// answer leaves the header off, and the latter is mentioned in the returned
-// notices so the user knows why Codex offers no image tool.
-func (r *setupRun) askFeatures(ctx context.Context) []string {
-	provider := map[string]any{"base_url": r.base, "experimental_bearer_token": r.token}
-	features, err := FetchFeatures(ctx, provider, r.opts.Timeout)
+// askFeatures asks the gateway, with the provider's own query_params and
+// headers, whether this token gets Codex image generation and sets the actor
+// header on provider accordingly (gatewayProvider left it off). Only image
+// generation sets it; web search alone does not. It never fails setup: a
+// gateway without the endpoint (404) leaves the header off, and so does one
+// that cannot answer, which is mentioned in the returned notices so the user
+// knows why Codex offers no image tool. It runs after FetchModels, which does
+// not need the marker.
+func askFeatures(ctx context.Context, provider *jsonobj.Object, r setupRun) []string {
+	features, err := FetchFeatures(ctx, plain(provider).(map[string]any), r.opts.Timeout)
 	if err != nil {
 		return []string{"Bildgenerierung in Codex bleibt aus: /codex/features war nicht abfragbar (" + redact(err, r.token).Error() +
 			"). Setup später erneut ausführen."}
 	}
-	r.imageGeneration = features.ImageGeneration
+	withActorHeader(provider, features.ImageGeneration)
 	return nil
 }
 
@@ -828,7 +826,7 @@ func chooseSetupTarget(saved, state *jsonobj.Object, r setupRun) (setupTarget, e
 		return setupTarget{}, err
 	}
 	t.providerID = providerID
-	t.provider = gatewayProvider(object(field(table(t.config, "model_providers"), providerID)), r.base, r.token, r.imageGeneration)
+	t.provider = gatewayProvider(object(field(table(t.config, "model_providers"), providerID)), r.base, r.token, false)
 	if t.priorGateway == nil {
 		t.priorGateway = &jsonobj.Object{}
 	}

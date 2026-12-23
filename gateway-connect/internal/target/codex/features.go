@@ -38,7 +38,8 @@ type Features struct {
 }
 
 // FetchFeatures GETs <base_url>/codex/features with the provider's
-// credentials, query parameters and headers, exactly like FetchModels. An
+// credentials, query_params, http_headers and env_http_headers, exactly
+// like FetchModels, so it needs the same provider map. An
 // older gateway answers 404, which is no error but "nothing offered".
 // gatewayapi.ErrUnauthorized is returned unchanged for HTTP 401/403.
 func FetchFeatures(ctx context.Context, provider map[string]any, timeout time.Duration) (Features, error) {
@@ -69,26 +70,37 @@ func FetchFeatures(ctx context.Context, provider map[string]any, timeout time.Du
 }
 
 // withActorHeader sets the actor marker in provider's http_headers when
-// imageGeneration is true and removes it (and an http_headers left empty
-// by that) when not; every other header stays. Header names are compared
-// case-insensitively because the user may have written the old one by hand.
+// imageGeneration is true and removes only that key when not; every other
+// header stays. Names are compared case-insensitively because the user may
+// have written the old one by hand. http_headers is deleted only when this
+// call removed its last key: a table the user left empty stays, and a value
+// that is not a table is not ours to rewrite, so it is left untouched.
 func withActorHeader(provider *jsonobj.Object, imageGeneration bool) {
-	headers := object(field(provider, "http_headers"))
+	raw, present := provider.Get("http_headers")
+	headers := object(raw)
+	if present && headers == nil {
+		return
+	}
 	kept := &jsonobj.Object{}
+	removed := false
 	if headers != nil {
 		for _, name := range headers.Keys() {
-			if !strings.EqualFold(name, actorHeader) {
-				v, _ := headers.Get(name)
-				kept.Set(name, v)
+			if strings.EqualFold(name, actorHeader) {
+				removed = true
+				continue
 			}
+			v, _ := headers.Get(name)
+			kept.Set(name, v)
 		}
 	}
 	if imageGeneration {
 		kept.Set(actorHeader, actorMarker)
 	}
-	if len(kept.Keys()) == 0 {
+	if removed && len(kept.Keys()) == 0 {
 		provider.Delete("http_headers")
 		return
 	}
-	provider.Set("http_headers", kept)
+	if present || len(kept.Keys()) > 0 {
+		provider.Set("http_headers", kept)
+	}
 }
