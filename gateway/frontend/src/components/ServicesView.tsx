@@ -72,6 +72,7 @@ export function ServicesView({
     | 'deleteService'
     | 'deleteServiceToken'
     | 'joinServiceResourceGroup'
+    | 'modelServers'
     | 'leaveServiceResourceGroup'
     | 'rotateServiceToken'
     | 'serviceAdminGroupCandidates'

@@ -194,6 +194,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       leaveServiceResourceGroup: vi.fn(async () => ({ ok: true })),
       // The token create dialog's vendor-access picker (#183 sharing): only
       // fetched while the master flag is on.
+      modelServers: vi.fn(async () => []),
       usableVendorAccounts: vi.fn(async () => ({ data: opts.vendorAccounts ?? [] })),
       vendorAccounts: vi.fn(async () => ({
         data: [
@@ -358,6 +359,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         serviceResourceGroups: vi.fn(async () => [] as ServiceResourceGroup[]),
         joinServiceResourceGroup: vi.fn(async () => ({ ok: true })),
         leaveServiceResourceGroup: vi.fn(async () => ({ ok: true })),
+        modelServers: vi.fn(async () => []),
         usableVendorAccounts: vi.fn(async () => ({ data: [] as VendorAccount[] })),
       };
       render(
@@ -1746,6 +1748,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         codex_model_switch_prompt: true,
         log_communication: true,
         secret: true,
+        codex_image_target: 'auto',
       });
 
       // The dialog closes, the row shows the new name, no secret reveal opens.

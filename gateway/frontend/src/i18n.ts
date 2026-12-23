@@ -6675,6 +6675,10 @@ const de = {
   errorTokenMcpAccessInvalid: 'Ungültiger MCP-Zugriff.',
   errorTokenHostedWebSearchKindInvalid:
     'Für die Websuche lokaler Modelle ist nur ein Websuche-Server zulässig.',
+  errorTokenCodexImageTargetInvalid:
+    'Das Ziel der Codex-Bildgenerierung muss Automatisch, Aus oder ein Bildmodell sein.',
+  errorTokenCodexImageMappingInvalid:
+    'Das gewählte Bildmodell steht dem Inhaber dieses Tokens nicht zur Verfügung.',
   errorMcpRequestFailed: 'Die MCP-Anfrage ist fehlgeschlagen.',
   errorMcpModuleCheckFailed: 'Der Zustand des MCP-Moduls konnte nicht gelesen werden.',
   errorMcpLimitInvalid: 'Das Limit muss eine positive ganze Zahl sein.',
@@ -13076,6 +13080,10 @@ const en: PortalMessages = {
   errorTokenMcpAccessInvalid: 'Invalid MCP access.',
   errorTokenHostedWebSearchKindInvalid:
     'Only a web search server can be used for web search of local models.',
+  errorTokenCodexImageTargetInvalid:
+    'The Codex image target must be automatic, off, or an image mapping.',
+  errorTokenCodexImageMappingInvalid:
+    "The selected image mapping is not available to this token's owner.",
   errorMcpRequestFailed: 'The MCP request failed.',
   errorMcpModuleCheckFailed: 'The state of the MCP module could not be read.',
   errorMcpLimitInvalid: 'The limit must be a positive whole number.',

@@ -47,6 +47,7 @@ describe.each(['de', 'en'] as const)('TokenList agent access [%s]', (locale) => 
       myProjects: vi.fn(async () => []),
       serverModels: vi.fn(async () => []),
       updateChatSettings: vi.fn(),
+      modelServers: vi.fn(async () => []),
       usableVendorAccounts: vi.fn(async () => ({ data: [] })),
       vendorAccountGroups: vi.fn(async () => ({ groups: [] })),
       usableAgentTemplates: vi.fn(async () => [{ id: 'agt_a', slug: 'alpha', name: 'Alpha' }]),

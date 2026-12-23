@@ -157,6 +157,7 @@ export function TokenList({
     PortalApi,
     | 'createToken'
     | 'deleteToken'
+    | 'modelServers'
     | 'myProjects'
     | 'rotateToken'
     | 'serverModels'
@@ -175,7 +176,6 @@ export function TokenList({
         | 'tokenOAuthGrants'
         | 'usableAgentTemplates'
         | 'myVaultEntries'
-        | 'modelServers'
       >
     >;
   tokens: PortalToken[];
@@ -214,8 +214,7 @@ export function TokenList({
   }, [api]);
   // The Codex image target picker's choices: the caller's image models expanded to their mappings.
   const loadImageMappings = useMemo(() => {
-    const load = api.modelServers?.bind(api);
-    return load ? shareInFlight(imageMappingLoader(models, load)) : () => Promise.resolve([]);
+    return shareInFlight(imageMappingLoader(models, api.modelServers.bind(api)));
   }, [api, models]);
   const loadUsableTemplates = useMemo(() => {
     const load = api.usableAgentTemplates?.bind(api);
@@ -510,7 +509,7 @@ export function TokenList({
         ...(mcpEnabled ? mcpAccessRequest(mcpDraft) : {}),
         ...(agentsEnabled ? agentAccessRequest(agentDraft) : {}),
         ...(mcpEnabled && hostedWebSearch ? { hosted_web_search_server_id: hostedWebSearch } : {}),
-        ...(api.modelServers && codexImage !== 'auto' ? { codex_image_target: codexImage } : {}),
+        ...(codexImage === 'auto' ? {} : { codex_image_target: codexImage }),
       });
       setTokens((current) => [response.token, ...current]);
       setCreatedSecret(response.secret);
@@ -547,8 +546,7 @@ export function TokenList({
       body.log_communication = logCommunication;
       body.secret = secret;
       body.project_id = projectId;
-      // Hidden without the picker's data source: leave the stored target untouched then.
-      if (api.modelServers) body.codex_image_target = codexImage;
+      body.codex_image_target = codexImage;
       if (agentsEnabled) Object.assign(body, agentAccessRequest(agentDraft));
       if (mcpEnabled) {
         Object.assign(body, mcpAccessRequest(mcpDraft));
@@ -1066,16 +1064,14 @@ export function TokenList({
                 token={editing ? mode.edit : undefined}
               />
             )}
-            {api.modelServers && (
-              <TokenCodexImageField
-                t={t}
-                idPrefix="token"
-                value={codexImage}
-                onChange={setCodexImage}
-                loadImageMappings={loadImageMappings}
-                token={editing ? mode.edit : undefined}
-              />
-            )}
+            <TokenCodexImageField
+              t={t}
+              idPrefix="token"
+              value={codexImage}
+              onChange={setCodexImage}
+              loadImageMappings={loadImageMappings}
+              token={editing ? mode.edit : undefined}
+            />
             {agentsEnabled && api.usableAgentTemplates && api.myVaultEntries && (
               <TokenAgentAccessField
                 t={t}

@@ -49,6 +49,7 @@ describe.each(['de', 'en'] as const)('ServiceTokensSection MCP access [%s]', (lo
         ...stored,
         ...body,
       })),
+      modelServers: vi.fn(async () => []),
       usableVendorAccounts: vi.fn(async () => ({ data: [] })),
       serviceMcpServers: vi.fn(async (_id: string) => [
         ref('m1', 'web', 'Web'),

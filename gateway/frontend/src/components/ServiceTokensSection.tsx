@@ -138,15 +138,14 @@ export function ServiceTokensSection({
   api: Pick<
     PortalApi,
     | 'createServiceToken'
+    | 'modelServers'
     | 'deleteServiceToken'
     | 'rotateServiceToken'
     | 'serviceTokens'
     | 'updateServiceToken'
     | 'usableVendorAccounts'
   > &
-    Partial<
-      Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls' | 'connectBinaries' | 'modelServers'>
-    >;
+    Partial<Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls' | 'connectBinaries'>>;
   service: PortalService;
   models: ModelOption[];
   // The vendor-accounts MASTER flag (see TokenList): off hides the vendor-access
@@ -171,8 +170,7 @@ export function ServiceTokensSection({
 
   // The Codex image target picker's choices: the caller's image models expanded to their mappings.
   const loadImageMappings = useMemo(() => {
-    const load = api.modelServers?.bind(api);
-    return load ? shareInFlight(imageMappingLoader(models, load)) : () => Promise.resolve([]);
+    return shareInFlight(imageMappingLoader(models, api.modelServers.bind(api)));
   }, [api, models]);
 
   const [tokens, setTokens] = useState<ServiceTokenDTO[]>([]);
@@ -363,8 +361,7 @@ export function ServiceTokensSection({
       codex_model_switch_prompt: tokenSendUsageLimits && tokenCodexSwitchPrompt,
       log_communication: tokenLogCommunication,
       secret: tokenSecretFlag,
-      // Hidden without the picker's data source: leave the stored target untouched then.
-      ...(api.modelServers ? { codex_image_target: tokenCodexImage } : {}),
+      codex_image_target: tokenCodexImage,
       ...(mcpEnabled
         ? {
             ...mcpAccessRequest(tokenMcpDraft),
@@ -420,9 +417,7 @@ export function ServiceTokensSection({
         ...(mcpEnabled && tokenHostedWebSearch
           ? { hosted_web_search_server_id: tokenHostedWebSearch }
           : {}),
-        ...(api.modelServers && tokenCodexImage !== 'auto'
-          ? { codex_image_target: tokenCodexImage }
-          : {}),
+        ...(tokenCodexImage === 'auto' ? {} : { codex_image_target: tokenCodexImage }),
       });
       setTokens((current) => [resp.token, ...current]);
       onTokenCountChanged?.(1);
@@ -856,16 +851,14 @@ export function ServiceTokensSection({
                 token={editingToken ?? undefined}
               />
             )}
-            {api.modelServers && (
-              <TokenCodexImageField
-                t={t}
-                idPrefix="service-token"
-                value={tokenCodexImage}
-                onChange={setTokenCodexImage}
-                loadImageMappings={loadImageMappings}
-                token={editingToken ?? undefined}
-              />
-            )}
+            <TokenCodexImageField
+              t={t}
+              idPrefix="service-token"
+              value={tokenCodexImage}
+              onChange={setTokenCodexImage}
+              loadImageMappings={loadImageMappings}
+              token={editingToken ?? undefined}
+            />
           </DialogContent>
           <DialogActions>
             <Button type="button" onClick={() => setTokenFormOpen(false)}>
