@@ -95,6 +95,7 @@ func TestOpenAISubscriptionImageEditMultipartBecomesJSON(t *testing.T) {
 		{name: "response_format", body: []byte("b64_json")},
 		{name: "size", body: []byte("1024x1024")},
 		{name: "n", body: []byte("1")},
+		{name: "output_format", body: []byte("webp")},
 		{name: "image[]", filename: "image.png", contentType: "image/png", body: first},
 		{name: "image[]", filename: "image.png", contentType: "image/png", body: second},
 		mask,
@@ -118,6 +119,9 @@ func TestOpenAISubscriptionImageEditMultipartBecomesJSON(t *testing.T) {
 	}
 	if got.Model != "gpt-image-2" || got.Prompt != "a cat in a hat" || got.Size != "1024x1024" || got.N == nil || *got.N != 1 {
 		t.Fatalf("upstream fields = %+v, want the text fields copied", got)
+	}
+	if got.OutputFormat != "webp" {
+		t.Fatalf("upstream output_format = %q, want the form's webp carried over", got.OutputFormat)
 	}
 	if bytes.Contains(call.body, []byte("mask")) || bytes.Contains(call.body, []byte("response_format")) {
 		t.Fatalf("upstream body %.300s carries a mask or a field the backend does not read", call.body)

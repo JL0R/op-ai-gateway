@@ -52,6 +52,9 @@ type imageEditJSON struct {
 	Quality    string             `json:"quality,omitempty"`
 	Background string             `json:"background,omitempty"`
 	N          *int               `json:"n,omitempty"`
+	// OutputFormat is the image encoding asked for (png, jpeg or webp); the
+	// backend's response echoes it.
+	OutputFormat string `json:"output_format,omitempty"`
 	// Stream is the stream value as the client wrote it, kept raw so a
 	// non-boolean is refused like a multipart one rather than failing the parse.
 	Stream json.RawMessage `json:"stream,omitempty"`
@@ -129,7 +132,7 @@ func parseImageEditRequest(contentType string, raw []byte) (imageEditForm, error
 
 // multipartEditToJSON converts a client's multipart edit (raw, already parsed into
 // form) into the JSON body the ChatGPT backend reads: every non-empty image part
-// becomes a data URL, the model, prompt, size, quality, background and n fields
+// becomes a data URL, the model, prompt, size, quality, background, n and output_format fields
 // are copied, and the mask is dropped (the backend takes none, like Copilot,
 // relayImageEdit). raw is needed because the form keeps counts, not file bytes.
 func multipartEditToJSON(form imageEditForm, raw []byte) ([]byte, error) {
@@ -167,7 +170,7 @@ func (e *imageEditJSON) addPart(part *multipart.Part) error {
 			return invalidImageEdit("an edit image must be a PNG, JPEG or WebP file")
 		}
 		e.Images = append(e.Images, imageEditJSONRef{ImageURL: "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(data)})
-	case "model", "prompt", "size", "quality", "background", "n":
+	case "model", "prompt", "size", "quality", "background", "n", "output_format":
 		value, err := readImageEditField(part)
 		if err != nil {
 			return err
@@ -193,6 +196,8 @@ func (e *imageEditJSON) setField(name, value string) {
 		e.Quality = value
 	case "background":
 		e.Background = value
+	case "output_format":
+		e.OutputFormat = value
 	case "n":
 		if n, err := strconv.Atoi(value); err == nil {
 			e.N = &n
