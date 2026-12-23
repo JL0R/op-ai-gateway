@@ -111,9 +111,10 @@ func (s *Service) codexImageTargetActive(ctx context.Context, record store.Token
 }
 
 // codexImageMappingUsable is THE predicate for "may this token send its
-// gpt-image-2 requests to mapping id": validation of a changed value, the DTO's
-// codex_image_target_active flag and (Task 7) the request-time re-check of a
-// stored mapping:<id> all call it, so the three can never disagree. It holds when:
+// gpt-image-2 requests to mapping id": validation of a changed value and the
+// DTO's codex_image_target_active flag both call it, so the two can never
+// disagree. The request-time re-check (routing's resolveMappingOverride) cannot
+// import portal and keeps its twin of these rules. It holds when:
 //
 //   - the mapping, its application and its server are active;
 //   - the mapping's model name is not "locked" (a group-only model is an access
