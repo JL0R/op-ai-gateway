@@ -8,13 +8,17 @@ import (
 	"op-ai-gateway/internal/areacrypt"
 	"sort"
 	"strings"
+	"time"
 )
 
 // tree is an area's namespace at journal seq: every live entry by path. It
 // is built from the latest checkpoint plus the journal records after it and
 // is not safe for concurrent use (areaState guards it).
 type tree struct {
-	seq   uint64
+	seq uint64
+	// time is the storage server's time of record seq (zero at seq 0, and
+	// for a checkpoint that does not carry it).
+	time  time.Time
 	nodes map[string]*treeEntry // by clean path
 	byID  map[string]string     // file id -> path
 }
@@ -64,7 +68,7 @@ func (t *tree) apply(k *areacrypt.Keys, rec *wireRecord) error {
 			return errPayload
 		}
 	}
-	t.seq = rec.Seq
+	t.seq, t.time = rec.Seq, rec.Time
 	return nil
 }
 

@@ -35,6 +35,7 @@ type fakeStore struct {
 	chunks      map[string][]byte
 	quota       int64 // sealed chunk bytes; 0 = unlimited
 	records     []fRecord
+	history     []fRecord // every record ever appended, never truncated or dropped
 	head        uint64
 	truncated   uint64
 	heads       map[string]fHead
@@ -63,6 +64,9 @@ type fakeStore struct {
 	onChunkList func()
 	// failCompact answers every compact request with 503.
 	failCompact bool
+	// afterRead runs (without the lock) after a journal page was taken and
+	// before it is sent.
+	afterRead func()
 
 	// onBatchPut runs (without the lock) after a batch-put stored its chunks.
 	onBatchPut func()
@@ -451,6 +455,7 @@ func (f *fakeStore) handleAppend(w http.ResponseWriter, r *http.Request) {
 	}
 	rec := fRecord{Seq: f.head + 1, Time: f.clock().UTC(), Entries: req.Entries}
 	f.records = append(f.records, rec)
+	f.history = append(f.history, rec)
 	f.head = rec.Seq
 	for _, e := range rec.Entries {
 		f.heads[e.FileID] = fHead{version: e.NewVersionID, deleted: e.Kind == "delete"}
@@ -486,7 +491,11 @@ func (f *fakeStore) handleRead(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	recs, ok := f.readLocked(from, limit)
 	head, oldest := f.head, f.truncated+1
+	hook := f.afterRead
 	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if !ok {
 		fError(w, http.StatusGone, "area.journal_truncated")
 		return
@@ -658,6 +667,7 @@ func (f *fakeStore) appendRaw(entries ...fEntry) {
 	defer f.mu.Unlock()
 	f.head++
 	f.records = append(f.records, fRecord{Seq: f.head, Time: f.clock().UTC(), Entries: entries})
+	f.history = append(f.history, f.records[len(f.records)-1])
 	for _, e := range entries {
 		f.heads[e.FileID] = fHead{version: e.NewVersionID, deleted: e.Kind == "delete"}
 	}
@@ -883,4 +893,17 @@ func (f *fakeStore) state() (recs []fRecord, ckptSeq uint64, ckpt []byte, chunks
 		chunks[id] = true
 	}
 	return recs, f.ckptSeq, f.ckpt, chunks
+}
+
+// fullHistory returns every record ever appended, as appended.
+func (f *fakeStore) fullHistory() []fRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.history)
+}
+
+func (f *fakeStore) setAfterRead(fn func()) {
+	f.mu.Lock()
+	f.afterRead = fn
+	f.mu.Unlock()
 }

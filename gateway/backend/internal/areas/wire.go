@@ -284,10 +284,13 @@ func openPath(k *areacrypt.Keys, fileID string, sealed []byte) (string, error) {
 }
 
 // checkpointDoc is the plaintext of a checkpoint: the tree at Seq as the
-// put payloads of its live entries. The document is gzipped and then
-// sealed with SealCheckpoint.
+// put payloads of its live entries, and Time, the storage server's time of
+// record Seq (RFC 3339 with nanoseconds, UTC), so the state still takes
+// part in retention once its record is truncated. The document is gzipped
+// and then sealed with SealCheckpoint.
 type checkpointDoc struct {
 	Seq     uint64            `json:"seq"`
+	Time    string            `json:"time,omitempty"`
 	Entries []checkpointEntry `json:"entries"`
 }
 
@@ -300,6 +303,9 @@ type checkpointEntry struct {
 // sealCheckpoint gzips and seals the checkpoint document of t.
 func sealCheckpoint(k *areacrypt.Keys, t *tree) ([]byte, error) {
 	doc := checkpointDoc{Seq: t.seq, Entries: make([]checkpointEntry, 0, len(t.nodes))}
+	if !t.time.IsZero() {
+		doc.Time = t.time.UTC().Format(time.RFC3339Nano)
+	}
 	for _, p := range t.sortedPaths() {
 		e := t.nodes[p]
 		doc.Entries = append(doc.Entries, checkpointEntry{FileID: e.node.FileID, VersionID: e.node.VersionID, Payload: e.plain})
@@ -334,6 +340,11 @@ func openCheckpoint(k *areacrypt.Keys, seq uint64, sealed []byte) (*tree, error)
 	}
 	t := newTree()
 	t.seq = seq
+	if doc.Time != "" {
+		if t.time, err = time.Parse(time.RFC3339Nano, doc.Time); err != nil {
+			return nil, errors.New("areas: checkpoint time does not parse")
+		}
+	}
 	for _, e := range doc.Entries {
 		n, err := decodePut(k, e.FileID, e.VersionID, e.Payload)
 		if err != nil {

@@ -12,6 +12,8 @@ import (
 	"maps"
 	"op-ai-gateway/internal/areacrypt"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -140,12 +142,59 @@ func treeAt(t *testing.T, keys *areacrypt.Keys, recs []fRecord, ckptSeq uint64, 
 	if tr.seq != r {
 		t.Fatalf("replay reached %d, want %d", tr.seq, r)
 	}
+	return describeTree(tr)
+}
+
+// describeTree describes every node of tr, chunks included.
+func describeTree(tr *tree) map[string]string {
 	out := map[string]string{}
 	for p, e := range tr.nodes {
 		n := e.node
 		out[p] = fmt.Sprintf("%s %s %s %d %s %v", n.Type, n.FileID, n.VersionID, n.Size, n.MTime.Format(time.RFC3339Nano), n.Chunks)
 	}
 	return out
+}
+
+// replaySnapshots replays recs from a checkpoint (none: from the start) in
+// one pass and describes the tree at each seq of seqs (ascending), with the
+// chunks those trees reference. A seq before the checkpoint cannot be
+// rebuilt and is returned in lost.
+func replaySnapshots(t *testing.T, keys *areacrypt.Keys, ckptSeq uint64, ckpt []byte, recs []fRecord, seqs []uint64) (trees map[uint64]map[string]string, chunks map[string]bool, lost []uint64) {
+	t.Helper()
+	tr := newTree()
+	if ckpt != nil {
+		var err error
+		if tr, err = openCheckpoint(keys, ckptSeq, ckpt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trees, chunks = map[uint64]map[string]string{}, map[string]bool{}
+	i := 0
+	for _, r := range seqs {
+		if r < tr.seq {
+			lost = append(lost, r)
+			continue
+		}
+		for tr.seq < r {
+			for i < len(recs) && recs[i].Seq <= tr.seq {
+				i++
+			}
+			if i == len(recs) || recs[i].Seq != tr.seq+1 {
+				t.Fatalf("journal has no record %d (checkpoint %d)", tr.seq+1, ckptSeq)
+			}
+			w := toWire(t, recs[i])
+			if err := tr.apply(keys, &w); err != nil {
+				t.Fatalf("replay at seq %d: %v", recs[i].Seq, err)
+			}
+		}
+		trees[r] = describeTree(tr)
+		for _, e := range tr.nodes {
+			for _, id := range e.node.Chunks {
+				chunks[id] = true
+			}
+		}
+	}
+	return trees, chunks, lost
 }
 
 func recordTimes(recs []fRecord) []RecordTime {
@@ -381,34 +430,172 @@ func TestCompactFailureDeletesNothing(t *testing.T) {
 		t.Fatalf("Compact against a failing compact = %v, want ErrUnavailable", err)
 	}
 	env.fake.mu.Lock()
-	deletes, lists := len(env.fake.chunkDeletes), len(env.fake.compactReqs)
+	deletes, compacts := len(env.fake.chunkDeletes), len(env.fake.compactReqs)
 	env.fake.mu.Unlock()
 	_, _, _, chunks := env.fake.state()
-	if deletes != 0 || !chunks[old.Node.Chunks[0]] || lists != 1 {
-		t.Fatalf("after a failed compact: %d chunk deletes, %d compact requests, old chunk kept %v", deletes, lists, chunks[old.Node.Chunks[0]])
+	if deletes != 0 || !chunks[old.Node.Chunks[0]] || compacts != 1 {
+		t.Fatalf("after a failed compact: %d chunk deletes, %d compact requests, old chunk kept %v", deletes, compacts, chunks[old.Node.Chunks[0]])
 	}
 }
 
-// TestCompactBelowNewerCheckpoint covers R3: when the oldest retained seq is
-// not past the latest checkpoint, no checkpoint is written, nothing is
-// truncated, and the chunks of the journal before the checkpoint stay.
-func TestCompactBelowNewerCheckpoint(t *testing.T) {
+// TestCompactRepeatedlyKeepsEveryRetainedState compacts an area daily for
+// 45 simulated days, with runs of hourly compactions on two days, and after
+// every pass checks the full-history oracle: every state RetainedSeqs names
+// over the history as appended (truncation and drops undone) still replays
+// to the same tree from what the storage server keeps, and its chunks are
+// still stored. The retained checkpoint state takes part in R, so a later
+// compaction never truncates it away while retention still needs it.
+func TestCompactRepeatedlyKeepsEveryRetainedState(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	env.fake.setClock(env.clock.Now)
+	c := env.client(true)
+
+	writes := 0
+	write := func() {
+		writes++
+		mustWrite(t, c, "/a.txt", []byte(fmt.Sprintf("a %d", writes)), WriteOptions{BaseVersion: "*", Writer: "w"})
+		if writes%2 == 0 {
+			mustWrite(t, c, fmt.Sprintf("/b%d.txt", writes%3), []byte(fmt.Sprintf("b %d", writes)), WriteOptions{BaseVersion: "*", Writer: "w"})
+		}
+		if writes%5 == 0 {
+			p := fmt.Sprintf("/b%d.txt", (writes/5)%3)
+			if n, err := c.Stat(ctx, testAreaID, p); err == nil {
+				if err := c.Delete(ctx, testAreaID, p, n.VersionID, "w"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	passes, truncations := 0, 0
+	compact := func(pass string) {
+		t.Helper()
+		before, _, _, _ := env.fake.state()
+		if _, err := c.Compact(ctx, testAreaID, env.clock.Now(), DefaultRetention); err != nil {
+			t.Fatalf("%s: Compact: %v", pass, err)
+		}
+		passes++
+		hist := env.fake.fullHistory()
+		recs, ckptSeq, ckpt, stored := env.fake.state()
+		if len(recs) < len(before) && len(recs) > 0 && recs[0].Seq > before[0].Seq {
+			truncations++
+		}
+		retained := RetainedSeqs(recordTimes(hist), hist[len(hist)-1].Seq, env.clock.Now(), DefaultRetention)
+		want, wantChunks, _ := replaySnapshots(t, env.keys, 0, nil, hist, retained)
+		got, _, lost := replaySnapshots(t, env.keys, ckptSeq, ckpt, recs, retained)
+		if len(lost) > 0 {
+			t.Fatalf("%s: retained states %v are below the only checkpoint %d: unrebuildable", pass, lost, ckptSeq)
+		}
+		for _, r := range retained {
+			if !maps.Equal(got[r], want[r]) {
+				t.Fatalf("%s: tree at retained seq %d changed:\n got %v\nwant %v", pass, r, got[r], want[r])
+			}
+		}
+		for id := range wantChunks {
+			if !stored[id] {
+				t.Fatalf("%s: a chunk of a retained state was deleted", pass)
+			}
+		}
+	}
+	for day := range 45 {
+		for range 8 {
+			write()
+			env.clock.Advance(3 * time.Hour)
+		}
+		if day == 12 || day == 38 {
+			for h := range 6 {
+				write()
+				env.clock.Advance(time.Hour)
+				compact(fmt.Sprintf("day %d, hourly pass %d", day, h))
+			}
+		}
+		compact(fmt.Sprintf("day %d", day))
+	}
+	if passes < 50 || truncations < 10 {
+		t.Fatalf("%d passes, %d of them truncated: not a useful script", passes, truncations)
+	}
+
+	// The daily band really reaches back 30 days, and the journal starts
+	// at its oldest state.
+	hist := env.fake.fullHistory()
+	now := env.clock.Now()
+	retained := RetainedSeqs(recordTimes(hist), hist[len(hist)-1].Seq, now, DefaultRetention)
+	if age := now.Sub(hist[retained[0]-1].Time); age < 29*24*time.Hour || age > 30*24*time.Hour {
+		t.Fatalf("the oldest retained state is %v old, want 29 to 30 days", age)
+	}
+	if _, ckptSeq, _, _ := env.fake.state(); ckptSeq != retained[0] {
+		t.Fatalf("checkpoint at %d, want the oldest retained state %d", ckptSeq, retained[0])
+	}
+}
+
+// TestCompactEmptyAreaIgnoresWritesBetweenPasses: an area that is empty
+// when the job reads it has nothing to compact, even when a writer appends
+// while the job runs; nothing the writer wrote is dropped.
+func TestCompactEmptyAreaIgnoresWritesBetweenPasses(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	w := env.client(true)
+	if _, err := w.List(ctx, testAreaID, "/", 1); err != nil {
+		t.Fatal(err)
+	}
+	var fired atomic.Bool
+	var writeErr error
+	env.fake.setAfterRead(func() {
+		if !fired.CompareAndSwap(false, true) {
+			return
+		}
+		// The job's first journal page is taken (head 0); the writer
+		// appends twice before the job reads on.
+		for i, base := range []string{"", "*"} {
+			if _, err := w.Write(ctx, testAreaID, "/new.txt", strings.NewReader(fmt.Sprintf("v%d", i+1)), WriteOptions{BaseVersion: base}); err != nil {
+				writeErr = err
+			}
+		}
+	})
+	res, err := env.client(true).Compact(ctx, testAreaID, env.clock.Now(), DefaultRetention)
+	if !fired.Load() || writeErr != nil {
+		t.Fatalf("hook fired %v, writes %v", fired.Load(), writeErr)
+	}
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	env.fake.mu.Lock()
+	reqs := slices.Clone(env.fake.compactReqs)
+	env.fake.mu.Unlock()
+	for _, r := range reqs {
+		if len(r.Drop) > 0 {
+			t.Fatalf("compact request %+v drops entries written during the job", r)
+		}
+	}
+	recs, _, _, _ := env.fake.state()
+	if res.DroppedEntries != 0 || entryCount(recs, 0) != entryCount(env.fake.fullHistory(), 0) {
+		t.Fatalf("result %+v; journal holds %d of %d entries", res, entryCount(recs, 0), entryCount(env.fake.fullHistory(), 0))
+	}
+	if got := readAll(t, env.client(true), "/new.txt"); string(got) != "v2" {
+		t.Fatalf("new.txt = %q", got)
+	}
+}
+
+// TestCompactKeepsARetainedCheckpoint: a checkpoint whose state is still
+// retained stays the base: no new checkpoint, no truncation, but the
+// entries after it that retention does not name are dropped.
+func TestCompactKeepsARetainedCheckpoint(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 	now := env.clock.Now()
-	env.clock.Advance(-20 * time.Hour)
+	env.clock.Advance(-3 * 24 * time.Hour)
 	env.fake.setClock(env.clock.Now)
 	c := env.client(true)
-	v1 := mustWrite(t, c, "/x.txt", []byte("x one"), WriteOptions{})
-	env.clock.Advance(time.Hour)
-	mustWrite(t, c, "/x.txt", []byte("x two"), WriteOptions{BaseVersion: "*"})
-	mustWrite(t, c, "/y.txt", []byte("y"), WriteOptions{})
+	mustWrite(t, c, "/x.txt", []byte("x one"), WriteOptions{})
 	seq, sealed, err := c.checkpoint(ctx, testAreaID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	env.fake.putCheckpoint(seq, sealed)
-	env.clock.Advance(time.Hour)
+	env.fake.compact(seq, sealed) // the state of 3 days ago, truncated through
+	// Two more versions in a later hour: the first is not retained.
+	env.clock.Advance(2 * time.Hour)
+	dropped := mustWrite(t, c, "/x.txt", []byte("x two"), WriteOptions{BaseVersion: "*"})
+	env.clock.Advance(10 * time.Minute)
 	mustWrite(t, c, "/x.txt", []byte("x three"), WriteOptions{BaseVersion: "*"})
 	env.clock.Advance(now.Sub(env.clock.Now()))
 
@@ -419,19 +606,89 @@ func TestCompactBelowNewerCheckpoint(t *testing.T) {
 	env.fake.mu.Lock()
 	puts, reqs := env.fake.ckptPuts, slices.Clone(env.fake.compactReqs)
 	env.fake.mu.Unlock()
-	if puts != 0 || len(reqs) != 1 || reqs[0].TruncateThroughSeq != 0 || len(reqs[0].Drop) != 0 {
-		t.Fatalf("checkpoint puts %d, compact requests %+v; want none and one without truncation", puts, reqs)
+	if puts != 0 || len(reqs) != 1 || reqs[0].TruncateThroughSeq != 0 || len(reqs[0].Drop) != 1 || reqs[0].Drop[0].VersionID != dropped.Node.VersionID {
+		t.Fatalf("checkpoint puts %d, compact requests %+v; want none and one dropping only x two", puts, reqs)
 	}
-	if res.CheckpointSeq != seq || res.DroppedEntries != 0 {
+	if res.CheckpointSeq != seq || res.DroppedEntries != 1 {
 		t.Fatalf("result %+v", res)
 	}
-	_, _, _, chunks := env.fake.state()
-	if !chunks[v1.Node.Chunks[0]] {
-		t.Fatal("a chunk of a retained entry before the checkpoint was deleted")
+	recs, ckptSeq, ckpt, _ := env.fake.state()
+	if got := treeAt(t, env.keys, recs, ckptSeq, ckpt, seq); len(got) != 1 {
+		t.Fatalf("the checkpoint state is %v", got)
 	}
-	fresh := env.client(true)
-	if got := readAll(t, fresh, "/x.txt"); string(got) != "x three" {
+	if got := readAll(t, env.client(true), "/x.txt"); string(got) != "x three" {
 		t.Fatalf("x.txt = %q", got)
+	}
+}
+
+// TestCompactRefusesRetainedStateBelowCheckpoint: a retained state below
+// the latest checkpoint (one another writer took without truncating)
+// cannot be kept, since the server serves only its newest checkpoint; the
+// compaction refuses and changes nothing.
+func TestCompactRefusesRetainedStateBelowCheckpoint(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	now := env.clock.Now()
+	env.clock.Advance(-20 * time.Hour)
+	env.fake.setClock(env.clock.Now)
+	c := env.client(true)
+	mustWrite(t, c, "/x.txt", []byte("x one"), WriteOptions{})
+	env.clock.Advance(time.Hour)
+	mustWrite(t, c, "/x.txt", []byte("x two"), WriteOptions{BaseVersion: "*"})
+	seq, sealed, err := c.checkpoint(ctx, testAreaID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.fake.putCheckpoint(seq, sealed)
+	env.clock.Advance(now.Sub(env.clock.Now()))
+
+	if _, err := c.Compact(ctx, testAreaID, now, DefaultRetention); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Compact = %v, want ErrUnavailable", err)
+	}
+	assertUntouched(t, env)
+}
+
+// TestCompactRefusesCheckpointWithoutTime: a checkpoint that does not say
+// when its record was written cannot take part in retention; the
+// compaction refuses rather than guess, and changes nothing.
+func TestCompactRefusesCheckpointWithoutTime(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	c := env.client(true)
+	mustWrite(t, c, "/x.txt", []byte("x"), WriteOptions{})
+	st, err := c.area(ctx, testAreaID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := st.load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.time = time.Time{}
+	sealed, err := sealCheckpoint(env.keys, tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.fake.compact(tr.seq, sealed)
+	mustWrite(t, c, "/y.txt", []byte("y"), WriteOptions{})
+
+	if _, err := c.Compact(ctx, testAreaID, env.clock.Now(), DefaultRetention); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Compact = %v, want ErrUnavailable", err)
+	}
+	assertUntouched(t, env)
+	// Reading still works: the time matters to compaction only.
+	if got := readAll(t, env.client(true), "/x.txt"); string(got) != "x" {
+		t.Fatalf("x.txt = %q", got)
+	}
+}
+
+func assertUntouched(t *testing.T, env *testEnv) {
+	t.Helper()
+	env.fake.mu.Lock()
+	defer env.fake.mu.Unlock()
+	if env.fake.ckptPuts != 0 || len(env.fake.compactReqs) != 0 || len(env.fake.chunkDeletes) != 0 {
+		t.Fatalf("a refused compaction wrote: %d checkpoint puts, %d compact requests, %d chunk deletes",
+			env.fake.ckptPuts, len(env.fake.compactReqs), len(env.fake.chunkDeletes))
 	}
 }
 
