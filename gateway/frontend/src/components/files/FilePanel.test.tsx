@@ -165,5 +165,49 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.click(screen.getByRole('button', { name: t.save }));
       await waitFor(() => expect(api.moveFile).toHaveBeenCalledWith('/me/a.md', '/me/c.md', {}));
     });
+
+    it('deletes with the version a save produced', async () => {
+      const api = makeFilesApi({
+        uploadFile: vi.fn(async (path: string) => ({
+          node: node(path, 'file', { version: 'v2' }),
+          conflict_path: '',
+        })),
+      });
+      setup(api);
+      fireEvent.click(await screen.findByRole('button', { name: '/me' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'a.md' }));
+      fireEvent.change(await screen.findByLabelText(t.filesEditorTextLabel), {
+        target: { value: 'changed' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: t.filesEditorSave }));
+      await waitFor(() => expect(api.uploadFile).toHaveBeenCalled());
+      await waitFor(() => expect(api.listFiles).toHaveBeenCalledTimes(2));
+      fireEvent.click(screen.getByRole('button', { name: t.filesPanelDelete }));
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.click(
+        Array.from(dialog.querySelectorAll('button')).find(
+          (b) => b.textContent === t.filesPanelDelete,
+        )!,
+      );
+      await waitFor(() =>
+        expect(api.deleteFile).toHaveBeenCalledWith('/me/a.md', { baseVersion: 'v2' }),
+      );
+    });
+
+    it('uploads a file dropped on a file row into its folder', async () => {
+      const api = makeFilesApi();
+      setup(api);
+      fireEvent.click(await screen.findByRole('button', { name: '/me' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'docs' }));
+      const row = await screen.findByRole('button', { name: 'b.txt' });
+      const file = new File(['hi'], 'x.txt', { type: 'text/plain' });
+      const event = new Event('drop', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'dataTransfer', { value: { files: [file] } });
+      row.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      await waitFor(() =>
+        expect(api.uploadFile).toHaveBeenCalledWith('/me/docs/x.txt', file, { baseVersion: '' }),
+      );
+    });
   });
 }

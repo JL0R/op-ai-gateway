@@ -11,10 +11,10 @@ import { Box, ButtonBase, Typography } from '@mui/material';
 import { ChevronDown, ChevronRight, File as FileIcon, Folder } from 'lucide-react';
 import type { FileNode, FileRoot } from '../../api';
 import type { Translation } from '../shared/types';
-import { baseName } from './filePaths';
+import { baseName, parentPath } from './filePaths';
 
-export function rootNode(root: FileRoot): FileNode {
-  return { path: root.path, type: 'dir', size: 0, mtime: '', exec: false, version: '' };
+function dirNode(path: string): FileNode {
+  return { path, type: 'dir', size: 0, mtime: '', exec: false, version: '' };
 }
 
 export function FileTree({
@@ -42,22 +42,23 @@ export function FileTree({
     const isDir = node.type === 'dir';
     const open = isDir && expanded.has(node.path);
     const children = listing[node.path];
-    const dropProps = isDir
-      ? {
-          onDragOver: (e: DragEvent) => {
-            e.preventDefault();
-            setDropTarget(node.path);
-          },
-          onDragLeave: () => setDropTarget((cur) => (cur === node.path ? null : cur)),
-          onDrop: (e: DragEvent) => {
-            e.preventDefault();
-            e.stopPropagation();
-            setDropTarget(null);
-            const files = Array.from(e.dataTransfer.files);
-            if (files.length > 0) onDropFiles(node, files);
-          },
-        }
-      : {};
+    // A file row takes a drop too (the browser would open the file otherwise): the
+    // files go into the folder that holds it.
+    const target = isDir ? node : dirNode(parentPath(node.path));
+    const dropProps = {
+      onDragOver: (e: DragEvent) => {
+        e.preventDefault();
+        setDropTarget(target.path);
+      },
+      onDragLeave: () => setDropTarget((cur) => (cur === target.path ? null : cur)),
+      onDrop: (e: DragEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setDropTarget(null);
+        const files = Array.from(e.dataTransfer.files);
+        if (files.length > 0) onDropFiles(target, files);
+      },
+    };
     return (
       <Box
         component="li"
@@ -125,7 +126,7 @@ export function FileTree({
 
   return (
     <Box component="ul" role="tree" sx={{ m: 0, p: 0 }}>
-      {roots.map((root) => renderNode(rootNode(root), root.path, root.writable, 0))}
+      {roots.map((root) => renderNode(dirNode(root.path), root.path, root.writable, 0))}
     </Box>
   );
 }

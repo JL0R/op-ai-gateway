@@ -43,7 +43,10 @@ export function FileEditor({
   const [loaded, setLoaded] = useState<Loaded>({ kind: 'loading' });
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
-  const { path, size } = node;
+  const { path } = node;
+  // The size the file had when it was opened decides the preview; a save (which
+  // changes the node) must not reload the editor.
+  const [size] = useState(node.size);
 
   const load = useCallback(async () => {
     if (imageMime(path)) {

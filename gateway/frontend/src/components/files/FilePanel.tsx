@@ -21,7 +21,7 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import type { FileNode, FileRoot } from '../../api';
+import type { FileNode, FileRoot, FileSaveResult } from '../../api';
 import type { PortalApi, Translation } from '../shared/types';
 import { ConfirmDialog } from '../shared/ConfirmDialog';
 import { formatPortalError } from '../shared/format';
@@ -44,6 +44,7 @@ export type FilePanelApi = Pick<
   PortalApi,
   | 'listRoots'
   | 'listFiles'
+  | 'statFile'
   | 'readText'
   | 'readBlob'
   | 'uploadFile'
@@ -244,6 +245,20 @@ export function FilePanel({
     }
   }
 
+  // A save moves the file to a new version: the selection takes it over, or a later
+  // delete would name the old one and be refused as stale.
+  async function afterSave(path: string, res: FileSaveResult) {
+    try {
+      // A conflict leaves the file at the other writer's version: read it.
+      const fresh =
+        res.conflict_path === '' ? res.node : await api.statFile(path, chatScope(chatId));
+      setSelected((cur) => (cur?.path === path ? fresh : cur));
+    } catch (err) {
+      fail(err);
+    }
+    await refresh([parentPath(path)]);
+  }
+
   async function attach(node: FileNode) {
     const scope = chatScope(chatId);
     try {
@@ -375,7 +390,7 @@ export function FilePanel({
               chatId={chatId}
               node={selected}
               writable={writable}
-              onSaved={() => void refresh([parentPath(selected.path)])}
+              onSaved={(res) => void afterSave(selected.path, res)}
             />
           )}
         </>

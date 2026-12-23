@@ -33,6 +33,7 @@ export function makeFilesApi(overrides: Partial<FilePanelApi> = {}): FilePanelAp
   return {
     listRoots: vi.fn(async () => ROOTS),
     listFiles: vi.fn(async (path: string) => tree[path] ?? []),
+    statFile: vi.fn(async (path: string) => node(path, 'file', { version: 'v9' })),
     readText: vi.fn(async () => ({ text: 'hello', version: 'v1' })),
     readBlob: vi.fn(async () => new Blob(['x'], { type: 'image/png' })),
     uploadFile: vi.fn(async (path: string) => ({ node: node(path, 'file'), conflict_path: '' })),
