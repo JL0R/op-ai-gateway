@@ -64,7 +64,7 @@ describe('chatSuggestApi', () => {
     expect((err as PortalApiError).code).toBe('portal.chat_suggest_not_ready');
   });
 
-  it('rejects a 401 with a PortalApiError and fires no session-expired side effect', async () => {
+  it('rejects a 401 with a PortalApiError and makes no further request', async () => {
     const fetcher = vi
       .fn()
       .mockResolvedValue(jsonResponse({ error: { code: 'auth.upstream', message: 'x' } }, 401));
@@ -73,7 +73,9 @@ describe('chatSuggestApi', () => {
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(PortalApiError);
     expect((err as PortalApiError).status).toBe(401);
-    // No extra requests (no re-login probe) and no redirect-style global hook.
+    // The client only rejects: it makes no second request (no retry, no re-login probe).
+    // The session-expiry reaction lives in callers (App.tsx), not in the transport, so
+    // whether the suggest hook keeps out of it is tested there (Chat.suggest.test.tsx).
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });
