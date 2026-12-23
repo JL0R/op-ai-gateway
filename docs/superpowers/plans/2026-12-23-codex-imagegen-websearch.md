@@ -44,12 +44,12 @@ to `gateway/frontend/src/`; connect paths to `gateway-connect/internal/`.
   default `auto`. `auto` for images = ordinary name resolution (no change
   for existing tokens).
 - Migrations are append-only in `store/migrate.go`; highest on main
-  2026-12-23 is 158. Phase 2 adds 159, Phase 3 adds 160. Re-check the
+  2026-12-23 is 161 (re-checked after merging origin/main 2026-12-23). Phase 2 adds 162, Phase 3 adds 163. Re-check the
   highest number after merging origin/main before the PR.
 - Bumping the migration count renames the data-model anchor
   `#4-migration-history-<N>-migrations`; update every link
   (`make lint-docs` catches misses).
-- New ADR number: next free at merge time (ADR-179 is highest on main
+- New ADR number: next free at merge time (ADR-184 is highest on main after the merge; use ADR-185
   2026-12-23).
 - Repo-facing text (code comments, commits, PRs, docs) in English; no
   Claude co-author trailer; no LAN host names.
@@ -201,13 +201,13 @@ to `gateway/frontend/src/`; connect paths to `gateway-connect/internal/`.
 ### Task 6: Token setting `codex_image_target` (backend)
 
 **Files:**
-- Modify: `store/migrate.go` (migration 159 `token_codex_image_target`: `addColumnIfMissing(ctx, tx, dl, "api_tokens", "codex_image_target text not null default 'auto'")`)
+- Modify: `store/migrate.go` (migration 162 `token_codex_image_target`: `addColumnIfMissing(ctx, tx, dl, "api_tokens", "codex_image_target text not null default 'auto'")`)
 - Modify: `store/models.go:243` (`TokenRecord.CodexImageTarget string`), `store/sqlite_token.go` (create :56/:91, select :129, update :241/:248, `resolveBearer` :414, `scanToken` :538), `portal/memory_directory.go` (:172, :238, :335, :372)
 - Modify: `auth/token_store.go:112` (`Token.CodexImageTarget string`), `portal/service.go:6877` (`authTokenFromRecord`)
 - Create: `portal/service_codex_image_target.go`
 - Modify: DTOs/requests in `portal/service.go` (1536, 1688, 1764, 6897) and `portal/service_services.go` (130, 193, 250, 1413); create/update call sites (service.go:2519/2776, service_services.go:869/1035)
 - Modify: `gateway/portal_token_endpoints.go:80-86, 266`, `gateway/portal_service_endpoints.go:353`
-- Test: `store/migration159_token_codex_image_target_test.go`, `portal/service_codex_image_target_test.go`, `gateway/portal_codex_image_target_http_test.go`; extend `store/schema_column_coverage_test.go:295` and `store/conformance_test.go:6650`
+- Test: `store/migration162_token_codex_image_target_test.go`, `portal/service_codex_image_target_test.go`, `gateway/portal_codex_image_target_http_test.go`; extend `store/schema_column_coverage_test.go:295` and `store/conformance_test.go:6650`
 
 **Interfaces:**
 - Produces:
@@ -219,7 +219,7 @@ to `gateway/frontend/src/`; connect paths to `gateway-connect/internal/`.
 - [ ] **Step 1: Failing tests:** migration adds the column with default `auto` on both dialects (Postgres leg with DSN as in CI); `TestCodexImageTargetValidation` (unknown value → `token.codex_image_target_invalid`; foreign or non-image mapping → `token.codex_image_mapping_invalid`; unchanged stored value accepted even if lapsed); `TestCodexImageTargetActiveFlag` (deleted mapping → active false — Review Focus 4); HTTP create/patch round trip for user and service tokens; `LookupBearer` carries the field into `auth.Token`.
 - [ ] **Step 2:** run → FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4:** `go test ./internal/store/... ./internal/portal/... ./internal/gateway/ -run 'CodexImageTarget|Migration159|SchemaColumn|Conformance'` → PASS (Postgres leg included).
+- [ ] **Step 4:** `go test ./internal/store/... ./internal/portal/... ./internal/gateway/ -run 'CodexImageTarget|Migration162|SchemaColumn|Conformance'` → PASS (Postgres leg included).
 - [ ] **Step 5: Commit** `feat(tokens): add the codex_image_target token setting`.
 
 ### Task 7: Apply the setting to `gpt-image-2` requests
@@ -268,7 +268,7 @@ to `gateway/frontend/src/`; connect paths to `gateway-connect/internal/`.
 
 ### Task 10: Phase 2 docs and verification
 
-**Files:** `docs/architecture/cross-cutting/security-auth-rbac.md` (§4 new "#### Codex image target per token"), `docs/architecture/reference/data-model.md` (migration 159 row, count heading, `api_tokens` row; fix renamed anchor links), `docs/architecture/cross-cutting/compatibility-and-inference.md` (local adaptation), `README.md` if the token dialog screenshot changes.
+**Files:** `docs/architecture/cross-cutting/security-auth-rbac.md` (§4 new "#### Codex image target per token"), `docs/architecture/reference/data-model.md` (migration 162 row, count heading, `api_tokens` row; fix renamed anchor links), `docs/architecture/cross-cutting/compatibility-and-inference.md` (local adaptation), `README.md` if the token dialog screenshot changes.
 
 - [ ] **Step 1:** docs; `make lint-docs` → PASS. **Step 2:** `make test`, `make lint`, frontend checks → PASS. **Step 3: Commit** `docs: describe codex_image_target`.
 
@@ -276,7 +276,7 @@ to `gateway/frontend/src/`; connect paths to `gateway-connect/internal/`.
 
 ### Task 11: Token setting `codex_search_mode`
 
-Same shape as Task 6 (backend) + Task 9 (UI), migration 160 `token_codex_search_mode` (`codex_search_mode text not null default 'auto'`), values `auto|gateway|vendor|off`, error `token.codex_search_mode_invalid`, `normalizeCodexSearchMode`, DTO/request field `codex_search_mode`, no lapse flag. UI component `TokenCodexSearchField` (select: "Automatic (OpenAI searches for subscription models, otherwise the gateway)", "Gateway web search", "OpenAI", "Off"; i18n `tokenCodexSearch*`).
+Same shape as Task 6 (backend) + Task 9 (UI), migration 163 `token_codex_search_mode` (`codex_search_mode text not null default 'auto'`), values `auto|gateway|vendor|off`, error `token.codex_search_mode_invalid`, `normalizeCodexSearchMode`, DTO/request field `codex_search_mode`, no lapse flag. UI component `TokenCodexSearchField` (select: "Automatic (OpenAI searches for subscription models, otherwise the gateway)", "Gateway web search", "OpenAI", "Off"; i18n `tokenCodexSearch*`).
 
 - [ ] **Step 1:** failing migration/validation/HTTP/UI tests mirroring Tasks 6 and 9. **Step 2–4:** fail, implement, run the same commands → PASS. **Step 5: Commit** `feat(tokens): add the codex_search_mode token setting`.
 
@@ -314,7 +314,7 @@ Same shape as Task 6 (backend) + Task 9 (UI), migration 160 `token_codex_search_
 
 ### Task 14: Phase 3 docs and verification
 
-**Files:** `docs/architecture/cross-cutting/mcp-gateway.md` (new section after §13: Codex standalone search), `docs/architecture/reference/api-surface.md` + `openapi.yaml` (`/v1/alpha/search`), `security-auth-rbac.md` (setting), `data-model.md` (migration 160), ADR (S3 default; narrows ADR-168 for api-key/Copilot targets).
+**Files:** `docs/architecture/cross-cutting/mcp-gateway.md` (new section after §13: Codex standalone search), `docs/architecture/reference/api-surface.md` + `openapi.yaml` (`/v1/alpha/search`), `security-auth-rbac.md` (setting), `data-model.md` (migration 163), ADR (S3 default; narrows ADR-168 for api-key/Copilot targets).
 
 - [ ] **Step 1:** docs; `make lint-docs`. **Step 2:** `make test`, `make lint`, frontend checks, archtest. **Step 3:** live check with Codex (`gpt-6.2-sol`, header set by hand) on a dev gateway: one subscription search, one gateway search. **Step 4: Commit** `docs: describe Codex standalone web search`.
 
