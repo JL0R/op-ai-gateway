@@ -18548,7 +18548,7 @@ authority. The listing clears `fim` for a vendor-shared name before override and
 it does `local`, so an alias onto such a name reads neither (before this change it could read `fim: true`).
 A reasoning model without an `off`, `none` or `minimal` level is asked at its lowest offered level (`low`, say),
 and its reasoning may use up the 64-token budget, so such a model can suggest nothing at all, with no hint to the
-user; neither the picker nor the gate excludes it. Out of scope: multi-line suggestions, word-by-word accept, the image, speech and
+user; neither the picker nor the gate excludes it. On the chat leg a reply-shaped answer (`I'm sorry`, `I can't`, `As an AI`, ...) is dropped and one space separates the suggestion from a draft that ends in a non-space character; the known limitation is that a lowercase word starting right after a complete word ("the main" + "the current") stays glued, because it cannot be told from a word continuation ("hist" + "ory"). The field grows while a suggestion shows so the whole text is visible before Tab. Out of scope: multi-line suggestions, word-by-word accept, the image, speech and
 transcription composers, Voice Chat, touch devices without a Tab key, and any change to the VS Code extension or
 `/v1/completions`.
 
