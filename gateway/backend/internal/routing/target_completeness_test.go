@@ -35,6 +35,7 @@ var targetFromMayLeaveZero = map[string]bool{
 	"Subscription":                true, // false for every self-hosted target (OAuth-bearer trigger, subscription-only)
 	"OpenAIPathPrefix":            true, // empty => /v1; only an OpenAI-compatible vendor-account target sets it
 	"VendorDecisionModel":         true, // only a vendor target built for a decision request sets it (routing.IsVendorDecisionModel)
+	"ViaCodexImageTarget":         true, // set only by resolveMappingOverride, after targetFrom
 	"VendorSystemOneModel":        true, // only a Copilot decision row's target sets it (routing.IsVendorSystemOneModel)
 	"CopilotCompletions":          true, // only a Copilot completion row's target sets it (routing.IsVendorCompletionModel)
 	"DecisionEmulated":            true, // only a vendor target emulating a decision request sets it (#380, withVendorDecisionEmulation)

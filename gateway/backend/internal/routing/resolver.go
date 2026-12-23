@@ -327,6 +327,11 @@ type Target struct {
 	// (vendorSubscription{Anthropic,OpenAI}Target); false on the api-key
 	// vendorAccountTarget and every self-hosted target.
 	Subscription bool
+	// ViaCodexImageTarget marks a target resolveMappingOverride produced: a
+	// request for Codex's gpt-image-2 served by the local mapping its token's
+	// codex_image_target names. False on every other target. The gateway reads it
+	// to answer Codex's image-generation tool as the local model's output.
+	ViaCodexImageTarget bool
 	// VendorDecisionModel marks the target of a DECISION request for a vendor
 	// row that answers OpenAI Decisions natively (IsVendorOpenAIDecisionsModel:
 	// an OpenAI api-key account's gpt-6-luna, ADR-100, or a GitHub Copilot
@@ -671,6 +676,9 @@ type resolverStore interface {
 	ApplicationByID(ctx context.Context, id string) (Application, error)
 	AIServerByID(ctx context.Context, id string) (AIServer, error)
 	MappingsByApplication(ctx context.Context, applicationID string) ([]ModelMapping, error)
+	// MappingByID is read by resolveMappingOverride only, to learn the gateway
+	// model name of the mapping a token's codex_image_target names.
+	MappingByID(ctx context.Context, id string) (ModelMapping, error)
 	RuntimeSpecByMapping(ctx context.Context, mappingID string) (RuntimeSpec, bool, error)
 	// MappingCapabilities is read by resolveAffinity ONLY, to fill the synthetic
 	// MappingCandidate it builds for a sticky-pin hit -- that path's mapping comes
@@ -916,6 +924,16 @@ func (r *Resolver) Resolve(ctx context.Context, token auth.Token, req inference.
 	}
 	now := r.clock()
 	apiFlavor := NormalizeAPIFlavor(req.APIFlavor)
+	// A mapping override (the token's codex_image_target) is the token's explicit
+	// choice and goes before the server override and every vendor or standard
+	// path. A probe looks for another vendor group member, which a pinned mapping
+	// never has.
+	if req.MappingOverrideID != "" {
+		if req.ProbeVendorAccounts {
+			return Target{}, ErrNoModelRoute
+		}
+		return r.resolveMappingOverride(ctx, token, req, apiFlavor, now)
+	}
 	// A probe (the gateway's look for another vendor group member) answers from the
 	// vendor accounts alone, before every path that could wait or write: see
 	// probeVendorAccounts.

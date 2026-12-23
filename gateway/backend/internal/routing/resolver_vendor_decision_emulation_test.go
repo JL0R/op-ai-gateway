@@ -279,6 +279,7 @@ func TestDecisionEmulationThroughAVendorGroup(t *testing.T) {
 var vendorDecisionEmulationTargetMayBeZero = map[string]bool{
 	"VendorGroupID":               true, // set only by the group resolver after it picks a member
 	"VendorDecisionModel":         true, // no native decision verdict on an emulated target
+	"ViaCodexImageTarget":         true, // set only by resolveMappingOverride, never on a vendor target
 	"VendorSystemOneModel":        true, // no native System One verdict on an emulated target
 	"CopilotCompletions":          true, // an emulated decision target is no FIM target
 	"VendorShareUsageWithMembers": true, // the owner opt-in; this fixture leaves it off
