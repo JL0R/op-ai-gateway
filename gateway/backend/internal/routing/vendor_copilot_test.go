@@ -685,12 +685,12 @@ func imageRequest(model, capability string) inference.Request {
 	return inference.Request{Model: model, APIFlavor: APIFlavorOpenAIImages, RequiredCapabilities: []string{capability}}
 }
 
-// TestVendorImagesOnlyCopilot: an images request (generation or edit) reaches
+// TestVendorImagesReachOnlyCopilotAndOpenAISubscriptionRows: an images request (generation or edit) reaches
 // a GitHub Copilot image row or an OpenAI subscription image row and no other
 // vendor account. An OpenAI api-key and an Anthropic account that serve the
 // same name and come first in the account order are passed over; with only
 // them, the request has no vendor route at all.
-func TestVendorImagesOnlyCopilot(t *testing.T) {
+func TestVendorImagesReachOnlyCopilotAndOpenAISubscriptionRows(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	store := NewMemoryStore()

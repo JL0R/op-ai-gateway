@@ -1313,9 +1313,9 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 //     on the decisions flavor WITHOUT that requirement is declined too. The
 //     other opt-in is an images request (isVendorImagesRequest: the
 //     openai_images flavor with exactly [image] or [image_edit]), and for it
-//     only a GitHub Copilot account's image rows are considered
-//     (IsVendorImageModel, the row lists the endpoint), so no other vendor
-//     account is ever chosen for one. A request on the images flavor WITHOUT
+//     only a GitHub Copilot account's or an OpenAI subscription account's
+//     image rows are considered (IsVendorImageModel, the row lists the
+//     endpoint), so no other vendor account is ever chosen for one. A request on the images flavor WITHOUT
 //     that requirement is declined. The third opt-in is a fill-in-the-middle
 //     request (isVendorCompletionsRequest: the openai flavor with exactly
 //     [fim]), which only a GitHub Copilot completion row answers

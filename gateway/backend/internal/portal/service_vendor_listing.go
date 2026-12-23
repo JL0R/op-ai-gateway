@@ -242,9 +242,9 @@ func vendorGroupMemberListable(g routing.VendorAccountGroup, acc routing.VendorA
 //     decision request into the vendor path for it, so each of those flavors is
 //     routable and advertised. A GitHub Copilot decision row (a /v1/decisions
 //     or /v1/systemone endpoint) is listed under the decisions flavor alone,
-//     and a Copilot image row (a /v1/images/generations or /v1/images/edits
-//     endpoint) under the openai_images flavor alone
-//     (routing.CopilotRowServedFlavors).
+//     and a vendor image row (a Copilot row with a /v1/images/generations or
+//     /v1/images/edits endpoint, or the OpenAI subscription's gpt-image-2 row)
+//     under the openai_images flavor alone (routing.CopilotRowServedFlavors).
 //
 // A name several accounts serve is advertised under the UNION of the dialects they
 // serve it on, because the resolver chooses an account per (name, dialect), not per
