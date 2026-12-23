@@ -18464,7 +18464,7 @@ names, terms and the topic. The constraints found in the code:
   session cookie does not become a general inference door. A session may send `X-OP-Run-As-Token`, so a
   suggestion runs as the principal the thread runs as. Body capped at 64 KiB; the server's own ceiling is 15 s.
 - **Model gate: local models only.** The model must be a row of the caller's own listing that is `local`
-  (every offering a gateway mapping, no vendor model of the name; fail-closed like `fim`), no group, and either
+  (every offering a gateway mapping, no vendor model of the name; best-effort, because the vendor listing it is cleared from fails open on a vendor-store read error, while the guarantee that no suggestion reaches a vendor account is the loaded-only resolve's below), no group, and either
   FIM-capable or a text chat model; otherwise `400 portal.chat_suggest_unavailable` (cause in the log only).
   The listing gains the `local` field of `portal.ModelDTO` for it. The picker reads the same predicate and also
   leaves out alias rows, because the gate refuses a request that a token override moves to another model (the
@@ -18541,8 +18541,9 @@ the chat request went out can still be stored after it and be trusted, a window 
 need no vendor account and spend no vendor quota, but each one is a billed request of the principal that counts
 against its limits and shows in Activity (the FIM leg by its `provider_path` `/infill` or `/api/generate`, the
 chat leg as a chat call). The portal and the gate share one eligibility predicate, and the gate is the
-authority. The pre-existing `fim` fold has one quirk: an alias of a vendor-shared name can read `fim: true`;
-the gate refuses such a row. Out of scope: multi-line suggestions, word-by-word accept, the image, speech and
+authority. The listing clears `fim` for a vendor-shared name before override and generated aliases inherit it, as
+it does `local`, so an alias onto such a name reads neither (before this change it could read `fim: true`).
+Out of scope: multi-line suggestions, word-by-word accept, the image, speech and
 transcription composers, Voice Chat, touch devices without a Tab key, and any change to the VS Code extension or
 `/v1/completions`.
 
