@@ -850,6 +850,7 @@ func memoryDeps(cfg config.Config) (gateway.ServerDeps, func() error, error) {
 		Captures:              captures,
 		Chats:                 chats,
 		FileAreas:             store.NewMemoryFileAreaStore(),
+		ChatGroups:            store.NewMemoryChatGroupStore(chats),
 		SettingsVolatile:      true,
 		Account:               account.NewAPIWithTracing(acct),
 		Cleanup: func() error {
@@ -920,6 +921,8 @@ type depsBackend struct {
 	Chats    portal.ChatStore
 	// FileAreas is the file-area store the portal reads (areas per storage server).
 	FileAreas portal.FileAreaStore
+	// ChatGroups is the chat-group store the portal reads and writes.
+	ChatGroups portal.ChatGroupStore
 
 	// Cipher/CertCipher are nil for the memory driver (no encryption key
 	// concept there).
@@ -1088,7 +1091,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 	var portalService *portal.Service
 	portalService = portal.NewService(portal.ServiceDeps{
 		Users: b.Users, Tokens: b.Tokens, Usage: b.Usage, Routes: tracedRoutes, ModelLister: mux,
-		SystemSettings: b.SystemSettings, UIPrefs: b.UIPrefs, Captures: b.Captures, Chats: b.Chats, FileAreas: b.FileAreas,
+		SystemSettings: b.SystemSettings, UIPrefs: b.UIPrefs, Captures: b.Captures, Chats: b.Chats, FileAreas: b.FileAreas, ChatGroups: b.ChatGroups,
 		Cipher: b.Cipher, CertCipher: b.CertCipher,
 		OAuthAccessTTL: cfg.OAuthAccessTTL, OAuthRefreshTTL: cfg.OAuthRefreshTTL,
 		CertEdgeOutputDir: cfg.CertEdgeOutputDir, CertEdgeProbeTarget: cfg.CertEdgeProbeTarget,
@@ -1426,6 +1429,7 @@ func sqlDeps(cfg config.Config, sqlStore *store.SQLStore, driverCleanup func() e
 		Captures:              captures,
 		Chats:                 chats,
 		FileAreas:             sqlStore,
+		ChatGroups:            sqlStore,
 		Cipher:                captureCipher,
 		CertCipher:            certCipher,
 		CaptureMaxBytes:       cfg.CaptureMaxBytes,

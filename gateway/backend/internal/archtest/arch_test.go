@@ -184,6 +184,7 @@ var allowedDeps = map[string][]string{
 	"internal/pricing": {},
 	"internal/portal": {
 		"internal/acphub",
+		"internal/areacrypt",
 		"internal/auth",
 		"internal/capture",
 		"internal/certissue",

@@ -40,6 +40,18 @@ const filesModuleTTL = 5 * time.Second
 type FileAreaStore interface {
 	// FileAreasOnServer lists every area on a storage server, soft-deleted ones included.
 	FileAreasOnServer(ctx context.Context, serverID string) ([]store.FileArea, error)
+	CreateFileArea(ctx context.Context, area store.FileArea, secret store.FileAreaSecret) error
+	FileAreaByID(ctx context.Context, id string) (store.FileArea, error)
+	// LiveFileAreaFor returns the live area of an owner/scope/ref, or store.ErrNotFound.
+	LiveFileAreaFor(ctx context.Context, ownerKind, ownerID, scope, scopeRef string) (store.FileArea, error)
+	// FileAreasByOwner lists an owner's live areas.
+	FileAreasByOwner(ctx context.Context, ownerKind, ownerID string) ([]store.FileArea, error)
+	AllFileAreas(ctx context.Context) ([]store.FileArea, error)
+	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
+	RecordFileAreaUsage(ctx context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error
+	SoftDeleteFileArea(ctx context.Context, id string, at time.Time) error
+	DeleteFileArea(ctx context.Context, id string) error
+	FileAreaSecrets(ctx context.Context, areaID string) ([]store.FileAreaSecret, error)
 }
 
 // FilesModuleFlags are the two switches as stored. Files is the RAW stored

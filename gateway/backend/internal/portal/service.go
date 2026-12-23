@@ -233,6 +233,20 @@ var (
 	ErrFilesDefaultServerNotAllowed = errors.New("files.default_server_not_allowed")
 	ErrFilesQuotaInvalid            = errors.New("files.quota_invalid")
 
+	// File areas (service_file_areas.go): key_required is the 409 for a missing
+	// capture key or a volatile store, no_storage_server a missing or ineligible
+	// default placement (409), not_found an area, group or chat the user does not own
+	// (404, no existence leak).
+	ErrFilesKeyRequired     = errors.New("files.key_required")
+	ErrFilesNoStorageServer = errors.New("files.no_storage_server")
+	ErrFilesNotFound        = errors.New("files.not_found")
+
+	// Chat groups (service_chat_groups.go).
+	ErrChatGroupNotFound     = errors.New("chat_groups.not_found")
+	ErrChatGroupNameTaken    = errors.New("chat_groups.name_taken")
+	ErrChatGroupNameInvalid  = errors.New("chat_groups.name_invalid")
+	ErrChatGroupChatNotFound = errors.New("chat_groups.chat_not_found")
+
 	// ErrWorkloadModuleDisabled is the 409 guard while the workload module switch
 	// (system setting workload_enabled, off by default) is off. See
 	// service_workload_module.go.
@@ -708,7 +722,9 @@ type ServiceDeps struct {
 	Captures       CaptureReader
 	Chats          ChatStore
 	// FileAreas lists the file areas of a storage server; nil means no areas.
-	FileAreas    FileAreaStore
+	FileAreas FileAreaStore
+	// ChatGroups holds the user's chat groups; nil means no groups.
+	ChatGroups   ChatGroupStore
 	Reachability AppHealthReader
 	LoadedModels LoadedModelReader
 	// AgentPresence lets serverDTO derive a live agent_status per server (see
@@ -1111,6 +1127,7 @@ type Service struct {
 	captures          CaptureReader
 	chats             ChatStore
 	fileAreas         FileAreaStore
+	chatGroups        ChatGroupStore
 	reachability      AppHealthReader
 	loadedModels      LoadedModelReader
 	agentPresence     AgentPresenceReader
@@ -1378,6 +1395,7 @@ func NewService(deps ServiceDeps) *Service {
 		captures:          deps.Captures,
 		chats:             deps.Chats,
 		fileAreas:         deps.FileAreas,
+		chatGroups:        deps.ChatGroups,
 		reachability:      deps.Reachability,
 		loadedModels:      deps.LoadedModels,
 		agentPresence:     deps.AgentPresence,
