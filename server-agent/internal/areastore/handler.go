@@ -188,9 +188,14 @@ func (s *Service) store(id string) (*Store, error) {
 }
 
 // purge removes the area's data and refuses it until it leaves the grant.
+// The flag is set only while the area is still granted (checked under mu,
+// which orders it against Apply): a purge that raced an Apply removing the
+// area must not leave a flag that no later Apply clears before a re-grant.
 func (s *Service) purge(id string, st *Store) error {
 	s.mu.Lock()
-	s.purged[id] = true
+	if (*s.grants.Load())[id] != nil {
+		s.purged[id] = true
+	}
 	if s.stores[id] == st {
 		delete(s.stores, id)
 	}

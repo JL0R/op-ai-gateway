@@ -226,6 +226,45 @@ func TestAppendGaplessAcrossReopen(t *testing.T) {
 	}
 }
 
+// A storage clock that steps back must not give a record an earlier time
+// than the record before it: retention's monotonicity assumes record times
+// do not decrease with seq. Each record's time is clamped to at least the
+// previous record's, also across a reopen.
+func TestRecordTimeNeverStepsBack(t *testing.T) {
+	dir := t.TempDir()
+	c := newClock()
+	s, err := Open(dir, testArea, c.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := mustAppend(t, s, put("a", "", "a1"))
+	c.add(-time.Hour)
+	second := mustAppend(t, s, put("b", "", "b1"))
+	if !second.Time.Equal(first.Time) {
+		t.Fatalf("record after a clock step back has time %v, want the previous %v", second.Time, first.Time)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.add(-time.Hour)
+	s = openStore(t, dir, c)
+	third := mustAppend(t, s, put("c", "", "c1"))
+	if !third.Time.Equal(first.Time) {
+		t.Fatalf("record after a reopen and a step back has time %v, want %v", third.Time, first.Time)
+	}
+	c.add(3 * time.Hour)
+	fourth := mustAppend(t, s, put("d", "", "d1"))
+	if !fourth.Time.Equal(c.now()) {
+		t.Fatalf("record after the clock moved on has time %v, want %v", fourth.Time, c.now())
+	}
+	recs, _ := readAll(t, s, 0)
+	for i := 1; i < len(recs); i++ {
+		if recs[i].Time.Before(recs[i-1].Time) {
+			t.Fatalf("stored record %d is older than record %d", recs[i].Seq, recs[i-1].Seq)
+		}
+	}
+}
+
 func TestHeadsIndexSnapshotAndReplay(t *testing.T) {
 	old := headsEvery
 	headsEvery = 3

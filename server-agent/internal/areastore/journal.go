@@ -195,7 +195,14 @@ func (s *Store) Append(entries []Entry) (Record, []Conflict, error) {
 		return Record{}, conflicts, ErrConflict
 	}
 
-	rec := Record{Seq: s.head + 1, Time: s.now().UTC(), Entries: slices.Clone(entries)}
+	// A record is never older than the one before it, even when the clock
+	// steps back: the gateway's retention assumes record times do not
+	// decrease with seq.
+	at := s.now().UTC()
+	if at.Before(s.lastTime) {
+		at = s.lastTime
+	}
+	rec := Record{Seq: s.head + 1, Time: at, Entries: slices.Clone(entries)}
 	line, err := json.Marshal(&rec)
 	if err != nil {
 		return Record{}, nil, err
@@ -205,7 +212,7 @@ func (s *Store) Append(entries []Entry) (Record, []Conflict, error) {
 		return Record{}, nil, err
 	}
 
-	s.head = rec.Seq
+	s.head, s.lastTime = rec.Seq, rec.Time
 	for _, e := range rec.Entries {
 		s.heads[e.FileID] = head{VersionID: e.NewVersionID, Deleted: e.Kind == KindDelete}
 	}
@@ -669,7 +676,23 @@ func (s *Store) loadJournal() error {
 	if len(s.segs) > 0 && s.segs[0].first != s.truncated+1 {
 		return fmt.Errorf("%w: journal has a gap", ErrCorrupt)
 	}
-	return s.loadHeads()
+	if err := s.loadHeads(); err != nil {
+		return err
+	}
+	return s.loadLastTime()
+}
+
+// loadLastTime reads the newest record's time, the floor for the next
+// record's. A journal truncated through its head has no record left, and
+// the floor stays zero until the next append.
+func (s *Store) loadLastTime() error {
+	if s.head <= s.truncated {
+		return nil
+	}
+	return s.forEach(s.head, func(rec *Record, _ int) (bool, error) {
+		s.lastTime = rec.Time.UTC()
+		return true, nil
+	})
 }
 
 // checkContinuity sizes the segments before the last one (complete when

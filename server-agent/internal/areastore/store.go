@@ -123,6 +123,7 @@ type Store struct {
 	segs      []segment // journal segments, by first seq
 	active    *os.File  // append handle of the last segment; nil until needed
 	head      uint64    // seq of the newest record
+	lastTime  time.Time // time of the newest record; zero when none is known
 	truncated uint64    // records with seq <= truncated are gone
 	failed    bool      // an append could not be undone on disk
 

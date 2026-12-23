@@ -474,6 +474,29 @@ func TestPurgeStaysPurgedUntilRegrant(t *testing.T) {
 	}
 }
 
+// A purge that raced an Apply removing the area must not leave the purged
+// flag behind: the flag lasts until the area leaves the grant, and it has
+// left already. A later re-grant starts fresh instead of answering 410.
+func TestPurgeAfterGrantRemovedLeavesNoFlag(t *testing.T) {
+	e := newEnv(t, 0)
+	putOne(e, hChunkID("p"), []byte("data"))
+	st, err := e.svc.store(hArea)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The DELETE request authenticated against the grant, then Apply removed it.
+	e.svc.Apply(transfer.Document{})
+	if err := e.svc.purge(hArea, st); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Apply(grantDoc(0, hArea))
+	var u AreaUsage
+	_ = json.Unmarshal(wantStatus(t, e.do("GET", "/usage", roKey, nil), 200, ""), &u)
+	if u.ChunkCount != 0 || u.HeadSeq != 0 {
+		t.Fatalf("re-granted area usage %+v, want a fresh area", u)
+	}
+}
+
 func TestCrossAreaKeysAreRefused(t *testing.T) {
 	e := newEnv(t, 0)
 	e.svc.Apply(grantDoc(0, hArea, otherArea))
