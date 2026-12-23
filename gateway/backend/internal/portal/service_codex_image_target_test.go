@@ -210,3 +210,113 @@ func TestCodexImageTargetActiveFlag(t *testing.T) {
 		}
 	}
 }
+
+// lockModel marks the mapping's gateway name "locked": a group-only model, a
+// real access boundary that dispatch refuses for a direct request.
+func (m *mcpFixture) lockModel(t *testing.T, name string) {
+	t.Helper()
+	if err := m.s.routes.UpsertModelSetting(m.ctx, routing.ModelSetting{GatewayModelName: name, Visibility: "locked", CreatedAt: m.e.now, UpdatedAt: m.e.now}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A locked model is reachable only through its group, so a token may not point
+// its image target straight at it: validation refuses it, a stored value reads
+// as lapsed once the model is locked, and writing the stored value back is
+// still accepted. A hidden model is a display switch only and stays usable.
+func TestCodexImageTargetRefusesLockedModel(t *testing.T) {
+	m := newMcpFixture(t)
+	owner := token("usr_pdirect")
+	id := m.seedCodexImageMapping(t, "srv_lock", m.rgLinked.ID, true)
+	m.lockModel(t, "local-img")
+	if _, err := m.s.CreateToken(m.ctx, owner, CreateTokenRequest{Name: "locked", Scopes: []string{"gateway:use"}, CodexImageTarget: sp("mapping:" + id)}); !errors.Is(err, ErrTokenCodexImageMappingInvalid) {
+		t.Fatalf("create locked = %v, want mapping invalid", err)
+	}
+
+	// Active flag: a token whose mapping gets locked later lapses.
+	m2 := newMcpFixture(t)
+	id2 := m2.seedCodexImageMapping(t, "srv_lock2", m2.rgLinked.ID, true)
+	tok := m2.newUserToken(t, CreateTokenRequest{Name: "t", CodexImageTarget: sp("mapping:" + id2)})
+	if !tok.CodexImageTargetActive {
+		t.Fatal("unlocked mapping must be active")
+	}
+	m2.lockModel(t, "local-img")
+	list, err := m2.s.ListTokens(m2.ctx, owner)
+	if err != nil || len(list.Data) == 0 {
+		t.Fatalf("list = %v, %v", list, err)
+	}
+	for _, d := range list.Data {
+		if d.ID == tok.ID && (d.CodexImageTargetActive || d.CodexImageTarget != "mapping:"+id2) {
+			t.Fatalf("locked dto = %q active=%v, want kept and inactive", d.CodexImageTarget, d.CodexImageTargetActive)
+		}
+	}
+	name := "renamed"
+	if upd, err := m2.s.UpdateToken(m2.ctx, owner, tok.ID, UpdateTokenRequest{Name: &name, CodexImageTarget: sp("mapping:" + id2)}); err != nil || upd.CodexImageTargetActive {
+		t.Fatalf("write-back of a lapsed value = %+v, %v", upd, err)
+	}
+
+	// hidden is not an access boundary.
+	m3 := newMcpFixture(t)
+	id3 := m3.seedCodexImageMapping(t, "srv_hid", m3.rgLinked.ID, true)
+	if err := m3.s.routes.UpsertModelSetting(m3.ctx, routing.ModelSetting{GatewayModelName: "local-img", Visibility: "hidden", CreatedAt: m3.e.now, UpdatedAt: m3.e.now}); err != nil {
+		t.Fatal(err)
+	}
+	if d := m3.newUserToken(t, CreateTokenRequest{Name: "h", CodexImageTarget: sp("mapping:" + id3)}); !d.CodexImageTargetActive {
+		t.Fatal("a hidden model must stay usable")
+	}
+}
+
+// A service's model allowlist binds its tokens at request time on the effective
+// model, which for a mapping:<id> target is gpt-image-2. The mapping's own name
+// must therefore be on the allowlist too (an empty allowlist allows everything,
+// as in the gateway's preflight), or a token-tier delegate could point the
+// token at a model the full-tier admin excluded.
+func TestCodexImageTargetHonoursServiceAllowlist(t *testing.T) {
+	m := newMcpFixture(t)
+	m.ensureService(t)
+	sys := m.f.system
+	id := m.seedCodexImageMapping(t, "srv_allow", m.rgLinked.ID, true)
+
+	// Empty allowlist: everything allowed.
+	st, err := m.s.CreateServiceToken(m.ctx, sys, "svc_linked", CreateServiceTokenRequest{Name: "open", CodexImageTarget: sp("mapping:" + id)})
+	if err != nil || !st.Token.CodexImageTargetActive {
+		t.Fatalf("empty allowlist = %+v, %v", st.Token, err)
+	}
+
+	// An allowlist naming gpt-image-2 but not the mapping's name.
+	if err := m.s.routes.SetServiceAllowedModels(m.ctx, "svc_linked", []string{"gpt-image-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.s.CreateServiceToken(m.ctx, sys, "svc_linked", CreateServiceTokenRequest{Name: "excluded", CodexImageTarget: sp("mapping:" + id)}); !errors.Is(err, ErrTokenCodexImageMappingInvalid) {
+		t.Fatalf("create excluded = %v, want mapping invalid", err)
+	}
+	// The stored token lapses, and writing the stored value back is accepted.
+	toks, err := m.s.ListServiceTokens(m.ctx, sys, "svc_linked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, d := range toks {
+		if d.ID == st.Token.ID {
+			found = true
+			if d.CodexImageTargetActive || d.CodexImageTarget != "mapping:"+id {
+				t.Fatalf("excluded dto = %q active=%v, want kept and inactive", d.CodexImageTarget, d.CodexImageTargetActive)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("service token not listed")
+	}
+	name := "renamed"
+	if upd, err := m.s.UpdateServiceToken(m.ctx, sys, "svc_linked", st.Token.ID, UpdateServiceTokenRequest{Name: &name, CodexImageTarget: sp("mapping:" + id)}); err != nil || upd.CodexImageTargetActive {
+		t.Fatalf("write-back = %+v, %v", upd, err)
+	}
+
+	// With the mapping's name allowed it is usable again.
+	if err := m.s.routes.SetServiceAllowedModels(m.ctx, "svc_linked", []string{"gpt-image-2", "local-img"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.s.CreateServiceToken(m.ctx, sys, "svc_linked", CreateServiceTokenRequest{Name: "allowed", CodexImageTarget: sp("mapping:" + id)}); err != nil {
+		t.Fatalf("create allowed = %v", err)
+	}
+}

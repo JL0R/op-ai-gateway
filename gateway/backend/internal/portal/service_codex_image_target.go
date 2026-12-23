@@ -10,6 +10,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
+	"slices"
 	"strings"
 )
 
@@ -109,16 +110,30 @@ func (s *Service) codexImageTargetActive(ctx context.Context, record store.Token
 	return s.codexImageMappingUsable(ctx, record, id)
 }
 
-// codexImageMappingUsable reports whether mapping id is something this token's
-// principal can send an image request to: the mapping, its application and its
-// server are active; the principal may use the server under resource-group
-// provisioning (filterVisibleMappingViews, the portal's gate for the same
-// question); the application serves the openai_images flavor, by the runtime
-// spec's effective flavors for a server_agent mapping; and the mapping's
-// capability rows carry a yes verdict for image. A missing row is unknown, not
-// yes, as in routing's capability filter. Server health and reachability are
-// deliberately not read: they flap, and a setting must not flicker between
-// lapsed and active with them. An unknown id is false, not an error.
+// codexImageMappingUsable is THE predicate for "may this token send its
+// gpt-image-2 requests to mapping id": validation of a changed value, the DTO's
+// codex_image_target_active flag and (Task 7) the request-time re-check of a
+// stored mapping:<id> all call it, so the three can never disagree. It holds when:
+//
+//   - the mapping, its application and its server are active;
+//   - the mapping's model name is not "locked" (a group-only model is an access
+//     boundary: dispatch refuses it for a direct request, and a mapping:<id> target
+//     is a direct request; "hidden" is a display switch only and stays usable);
+//   - for a service token, the mapping's model name passes the service's model
+//     allowlist exactly as the gateway's preflight modelAllowed judges it (an
+//     empty allowlist allows everything), because at request time the effective
+//     model is gpt-image-2, not the mapping's name, so the preflight alone would
+//     let a delegate point the token at a model the allowlist excludes;
+//   - the token's principal may use the server under resource-group provisioning
+//     (filterVisibleMappingViews, the portal's gate for the same question);
+//   - the application serves the openai_images flavor, by the runtime spec's
+//     effective flavors for a server_agent mapping;
+//   - the mapping's capability rows carry a yes verdict for image. A missing row
+//     is unknown, not yes, as in routing's capability filter.
+//
+// Server health and reachability are deliberately not read: they flap, and a
+// setting must not flicker between lapsed and active with them. An unknown id is
+// false, not an error; a store error is returned and never read as allowed.
 func (s *Service) codexImageMappingUsable(ctx context.Context, record store.TokenRecord, mappingID string) (bool, error) {
 	mapping, err := s.routes.MappingByID(ctx, mappingID)
 	if errors.Is(err, storeerr.ErrNotFound) {
@@ -129,6 +144,10 @@ func (s *Service) codexImageMappingUsable(ctx context.Context, record store.Toke
 	}
 	if mapping.Status != routing.ServerStatusActive {
 		return false, nil
+	}
+	allowed, err := s.codexImageModelNameAllowed(ctx, record, mapping.GatewayModelName)
+	if err != nil || !allowed {
+		return false, err
 	}
 	app, err := s.routes.ApplicationByID(ctx, mapping.ApplicationID)
 	if errors.Is(err, storeerr.ErrNotFound) {
@@ -166,4 +185,25 @@ func (s *Service) codexImageMappingUsable(ctx context.Context, record store.Toke
 		return false, err
 	}
 	return routing.YesCapabilities(rows)[routing.CapabilityImage], nil
+}
+
+// codexImageModelNameAllowed applies the two name-level rules of
+// codexImageMappingUsable: the name must not be locked, and a service token's
+// name must be on the service's allowlist (empty = everything, as modelAllowed).
+func (s *Service) codexImageModelNameAllowed(ctx context.Context, record store.TokenRecord, name string) (bool, error) {
+	visByLower, err := s.modelVisibilityByLower(ctx)
+	if err != nil {
+		return false, err
+	}
+	if isLocked(visByLower[strings.ToLower(strings.TrimSpace(name))]) {
+		return false, nil
+	}
+	if record.Kind != store.TokenKindService {
+		return true, nil
+	}
+	allowlist, err := s.routes.ServiceAllowedModels(ctx, record.ServiceID)
+	if err != nil {
+		return false, err
+	}
+	return len(allowlist) == 0 || slices.Contains(allowlist, name), nil
 }
