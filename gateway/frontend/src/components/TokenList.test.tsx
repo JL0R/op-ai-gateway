@@ -666,34 +666,31 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(screen.getByRole('button', { name: t.tokenActionDelete })).toBeInTheDocument();
     });
 
-    it('saves the two profile flags via updateChatSettings, not updateToken', async () => {
+    it('saves the secret flag via updateChatSettings, not updateToken', async () => {
       const { fakeApi } = renderTokenList({
-        tokens: [makeChatSessionRow({ log_communication: false, secret: false })],
+        tokens: [makeChatSessionRow({ secret: false })],
       });
 
       const chat = chatPanel();
-      fireEvent.click(chat.getByLabelText(`${t.tokenLogCommunicationLabel} ${t.chatSessionName}`));
       fireEvent.click(chat.getByLabelText(`${t.tokenSecretLabel} ${t.chatSessionName}`));
       fireEvent.click(chat.getByRole('button', { name: t.tokenActionSave }));
 
       await waitFor(() => expect(fakeApi.updateChatSettings).toHaveBeenCalled());
-      expect(fakeApi.updateChatSettings).toHaveBeenCalledWith({
-        log_communication: true,
-        secret: true,
-      });
+      expect(fakeApi.updateChatSettings).toHaveBeenCalledWith({ secret: true });
       expect(fakeApi.updateToken).not.toHaveBeenCalled();
       expect(fakeApi.deleteToken).not.toHaveBeenCalled();
     });
 
-    it("seeds the checkboxes from the row's current flags", () => {
+    it('has no log-communication control and says portal chats are never recorded', () => {
       renderTokenList({
         tokens: [makeChatSessionRow({ log_communication: true, secret: false })],
       });
 
       const chat = chatPanel();
       expect(
-        chat.getByLabelText(`${t.tokenLogCommunicationLabel} ${t.chatSessionName}`),
-      ).toBeChecked();
+        chat.queryByLabelText(`${t.tokenLogCommunicationLabel} ${t.chatSessionName}`),
+      ).not.toBeInTheDocument();
+      expect(chat.getByText(t.portalChatsNeverRecorded)).toBeInTheDocument();
       expect(chat.getByLabelText(`${t.tokenSecretLabel} ${t.chatSessionName}`)).not.toBeChecked();
     });
   });
@@ -803,7 +800,6 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       save();
       await waitFor(() => expect(fakeApi.updateChatSettings).toHaveBeenCalled());
       expect(fakeApi.updateChatSettings).toHaveBeenCalledWith({
-        log_communication: false,
         secret: true,
       });
       expect(fakeApi.vendorAccountGroups).toHaveBeenCalledTimes(1);
@@ -822,7 +818,6 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       save();
       await waitFor(() => expect(fakeApi.updateChatSettings).toHaveBeenCalled());
       expect(fakeApi.updateChatSettings).toHaveBeenCalledWith({
-        log_communication: false,
         secret: true,
         vendor_access: { all: false, accounts: [{ account_id: 'acc_a' }] },
       });
@@ -841,7 +836,6 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       save();
       await waitFor(() => expect(fakeApi.updateChatSettings).toHaveBeenCalled());
       expect(fakeApi.updateChatSettings).toHaveBeenCalledWith({
-        log_communication: false,
         secret: false,
         vendor_access: { all: false, accounts: [] },
       });
@@ -859,7 +853,6 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       save();
       await waitFor(() => expect(fakeApi.updateChatSettings).toHaveBeenCalled());
       expect(fakeApi.updateChatSettings).toHaveBeenCalledWith({
-        log_communication: false,
         secret: false,
       });
     });
@@ -876,7 +869,6 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       save();
       await waitFor(() => expect(fakeApi.updateChatSettings).toHaveBeenCalled());
       expect(fakeApi.updateChatSettings).toHaveBeenCalledWith({
-        log_communication: false,
         secret: false,
         vendor_access: { all: false, accounts: [{ account_id: 'acc_a' }] },
       });
@@ -894,7 +886,6 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       save();
       await waitFor(() => expect(fakeApi.updateChatSettings).toHaveBeenCalled());
       expect(fakeApi.updateChatSettings).toHaveBeenCalledWith({
-        log_communication: false,
         secret: false,
       });
       expect(fakeApi.usableVendorAccounts).not.toHaveBeenCalled();
@@ -908,7 +899,6 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       save();
       await waitFor(() => expect(fakeApi.updateChatSettings).toHaveBeenCalled());
       expect(fakeApi.updateChatSettings).toHaveBeenCalledWith({
-        log_communication: false,
         secret: false,
       });
       expect(fakeApi.usableVendorAccounts).not.toHaveBeenCalled();

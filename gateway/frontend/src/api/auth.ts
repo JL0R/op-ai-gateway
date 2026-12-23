@@ -64,11 +64,10 @@ export function authApi(fetcher: Fetcher) {
       request<CurrentUser>(fetcher, '/api/portal/language', { method: 'PUT', body: { language } }),
     // vendor_access is optional: absent leaves the stored provider policy untouched
     // (send an explicit object, never null, to change it).
-    updateChatSettings: (body: {
-      log_communication: boolean;
-      secret: boolean;
-      vendor_access?: VendorAccessDTO;
-    }) => request<CurrentUser>(fetcher, '/api/portal/chat-settings', { method: 'PUT', body }),
+    // Portal chats are never recorded, so there is no log_communication option here
+    // any more (the backend still accepts and ignores one from an old client).
+    updateChatSettings: (body: { secret: boolean; vendor_access?: VendorAccessDTO }) =>
+      request<CurrentUser>(fetcher, '/api/portal/chat-settings', { method: 'PUT', body }),
     me: () => request<CurrentUser>(fetcher, '/api/portal/me'),
     // System-admin step-up: enter (optionally re-entering the password) or leave
     // the elevated system-admin mode; both return the fresh CurrentUser.
