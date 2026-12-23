@@ -1,0 +1,18 @@
+HTTP/1.1 429 Too Many Requests
+Content-Length: 15
+Content-Security-Policy: default-src 'none'; sandbox
+Content-Type: text/plain; charset=utf-8
+Retry-After: 715816
+Server: github.com
+Strict-Transport-Security: max-age=31536000
+X-Content-Type-Options: nosniff
+X-Copilot-Service-Request-Id: 00000000-0000-0000-0000-000000000000
+X-Github-Backend: Kubernetes
+X-Github-Copilot-Request-Te: true
+X-Github-Request-Id: 0000:000000:00000000:00000000:00000000
+X-Ratelimit-Exceeded: quota_exceeded
+X-Ratelimit-Quota-Exceeded-Retry-After: 715816
+X-Ratelimit-User-Retry-After: 715816
+X-Request-Id: 00000-00000000-0000-0000-0000-000000000000
+
+quota exceeded
