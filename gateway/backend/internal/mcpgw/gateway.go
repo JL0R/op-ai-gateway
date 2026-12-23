@@ -247,7 +247,7 @@ func (g *Gateway) admit(e entry, p Principal) (Result, bool) {
 // approval must be withdrawn then.
 func (g *Gateway) approve(ctx, request context.Context, p Principal, e entry, args json.RawMessage) string {
 	if g.o.Approval == nil || p.Token.AgentSessionID == "" ||
-		mcpconf.ApprovalOf(e.srv.Kind, e.srv.Settings) != mcpconf.ApprovalRequired {
+		ToolApproval(e.srv, e.tool, mcpconf.ApprovalOf(e.srv.Kind, e.srv.Settings)) != mcpconf.ApprovalRequired {
 		return ""
 	}
 	ctx, cancel := context.WithCancel(ctx)

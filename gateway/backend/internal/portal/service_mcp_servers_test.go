@@ -819,3 +819,22 @@ func TestContainerSettingsChangeFiresChangeHook(t *testing.T) {
 		t.Fatalf("an unchanged write-back or a rename fired %+v", ch)
 	}
 }
+
+// TestCreateBuiltinFilesServerDefaultsToRequiredApproval: a builtin_files
+// instance is created like the other built-ins and, with no settings, stores
+// the approval "required" for its write tools.
+func TestCreateBuiltinFilesServerDefaultsToRequiredApproval(t *testing.T) {
+	m := newMcpFixture(t)
+	dto := m.create(t, "files", mcpconf.KindFiles, nil)
+	if dto.Kind != mcpconf.KindFiles || mcpconf.ApprovalOf(dto.Kind, dto.Settings) != mcpconf.ApprovalRequired {
+		t.Fatalf("created %+v; want builtin_files with approval required (settings %s)", dto, dto.Settings)
+	}
+	var s mcpconf.FilesSettings
+	if err := json.Unmarshal(dto.Settings, &s); err != nil || s.Approval != mcpconf.ApprovalRequired || s.CallsPerMinute != mcpconf.DefaultCallsPerMinute {
+		t.Fatalf("settings = %s (%v); want the defaults stored", dto.Settings, err)
+	}
+	auto := m.create(t, "files-auto", mcpconf.KindFiles, json.RawMessage(`{"approval":"auto"}`))
+	if mcpconf.ApprovalOf(auto.Kind, auto.Settings) != mcpconf.ApprovalAuto {
+		t.Fatalf("explicit auto = %s", auto.Settings)
+	}
+}

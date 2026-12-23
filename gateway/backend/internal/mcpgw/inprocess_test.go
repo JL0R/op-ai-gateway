@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
 	"strings"
 	"testing"
@@ -298,6 +299,40 @@ func TestCallServerToolRefusedWhileModuleOff(t *testing.T) {
 		rows := e.calls.all()
 		if len(rows) != before+1 || rows[before].Outcome != OutcomeRefused || rows[before].Endpoint != EndpointHostedResponses {
 			t.Fatalf("%s: records %+v; want one refused record on hosted_responses", tc.name, rows[before:])
+		}
+	}
+}
+
+func TestFilesReadToolsNeedNoApproval(t *testing.T) {
+	e := newTestEnv(t, func(o *Options) {
+		o.Builtins[mcpconf.KindFiles] = o.Builtins[fakeKind]
+		o.Settings = func(routing.McpServer) (int, string) { return 0, mcpconf.ApprovalRequired }
+	})
+	e.builtin.tools = map[string][]Tool{"": {
+		{Name: "read", ReadOnly: true, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "write", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}}
+	e.dir.set("tokA",
+		routing.McpServer{ID: "srv_files", Slug: "files", Kind: mcpconf.KindFiles, Enabled: true},
+		server("srv_other", "other"))
+	tools, err := e.g.ListTools(context.Background(), e.principals["tokA"], []string{AllServers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, tl := range tools {
+		got[tl.Name] = tl.Approval
+	}
+	want := map[string]string{
+		"files_read": mcpconf.ApprovalAuto, "files_write": mcpconf.ApprovalRequired,
+		"other_read": mcpconf.ApprovalRequired, "other_write": mcpconf.ApprovalRequired,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("tools %v; want %v", got, want)
+	}
+	for name, approval := range want {
+		if got[name] != approval {
+			t.Errorf("%s approval = %q; want %q", name, got[name], approval)
 		}
 	}
 }
