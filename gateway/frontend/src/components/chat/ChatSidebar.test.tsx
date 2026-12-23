@@ -96,6 +96,7 @@ function makeStore(overrides: Partial<ChatStore> = {}): ChatStore {
     newChat: vi.fn(),
     setInput: vi.fn(),
     handleFiles: vi.fn(async () => {}),
+    attachImageFile: vi.fn(async () => {}),
     removeImage: vi.fn(),
     attachRecording: vi.fn(async () => {}),
     removeAudio: vi.fn(),

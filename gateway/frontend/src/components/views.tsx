@@ -110,6 +110,9 @@ export type ViewGateCtx = {
 // ViewGateCtx since several renders also branch on the same flags (e.g. the
 // admin/non-admin split on `users`, or `isAdmin` picking manageModels).
 export type ViewRenderCtx = ViewGateCtx & {
+  // The EFFECTIVE files switch (the files sub-switch AND storage). Render-only: it
+  // shows the file panel beside the chat and gates no nav item.
+  filesEnabled: boolean;
   // The vendor_subscriptions_enabled switch (on by default). Render-only: it
   // gates no nav item, the providers page uses it to flag subscription accounts.
   vendorSubscriptionsEnabled: boolean;
@@ -184,7 +187,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
     href: '/chat',
     icon: MessageSquare,
     gate: alwaysVisible,
-    render: (ctx) => <Chat t={ctx.t} />,
+    render: (ctx) => <Chat t={ctx.t} filesApi={ctx.filesEnabled ? ctx.api : undefined} />,
   },
   tokens: {
     id: 'tokens',

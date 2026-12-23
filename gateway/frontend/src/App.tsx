@@ -104,6 +104,9 @@ export default function App() {
   // Agents module, the EFFECTIVE switch (agents_enabled AND workload_enabled): off
   // until the probe answers, a failing probe leaves it off.
   const [agentsEnabled, setAgentsEnabled] = useState(false);
+  // Files module, the EFFECTIVE switch (the files sub-switch AND storage): off until
+  // the probe answers, a failing probe leaves it off.
+  const [filesEnabled, setFilesEnabled] = useState(false);
   // The caller's own-agents right (can_create_own_agents), from the same probe.
   const [canCreateOwnAgents, setCanCreateOwnAgents] = useState(false);
   // Whether the caller manages agent templates (admin or workload-right holder), same probe.
@@ -405,6 +408,17 @@ export default function App() {
     if (authState === 'authenticated') refreshAgentsModule();
   }, [authState, refreshAgentsModule]);
 
+  // Files module probe: same pattern; a failure leaves the file panel hidden.
+  const refreshFilesModule = useCallback(() => {
+    api
+      .getFilesEnabled()
+      .then((r) => setFilesEnabled(Boolean(r.files_enabled)))
+      .catch(() => setFilesEnabled(false));
+  }, [api]);
+  useEffect(() => {
+    if (authState === 'authenticated') refreshFilesModule();
+  }, [authState, refreshFilesModule]);
+
   // MCP module probe: same pattern as the workload probe (any authenticated user;
   // the helper reads a failure as off).
   const refreshMcpModule = useCallback(() => {
@@ -556,6 +570,7 @@ export default function App() {
   };
   const renderCtx: ViewRenderCtx = {
     ...gateCtx,
+    filesEnabled,
     vendorSubscriptionsEnabled,
     vendorAccountSharingEnabled,
     vendorSubscriptionSharingEnabled,

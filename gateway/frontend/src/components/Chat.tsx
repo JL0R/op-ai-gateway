@@ -49,6 +49,7 @@ import {
   type ChatUiMessage,
 } from './chat/ChatStore';
 import { ChatSidebar } from './chat/ChatSidebar';
+import { FilePanel, type FilePanelApi } from './files/FilePanel';
 import { AgentChatView } from './chat/AgentChatView';
 import { AgentPicker } from './chat/AgentPicker';
 import { GhostTextField } from './chat/suggest/GhostTextField';
@@ -57,6 +58,7 @@ import { formatPortalError } from './shared/format';
 import { useToast } from './shared/ToastProvider';
 
 const SIDEBAR_COLLAPSED_KEY = 'op.chat.sidebarCollapsed';
+const FILES_PANEL_OPEN_KEY = 'op.chat.filesPanelOpen';
 
 // The speaking-rate hint of the speech settings: the neutral rate every OpenAI-style
 // speech endpoint documents. A placeholder only -- a blank speed is never written, so
@@ -159,6 +161,14 @@ function readSidebarCollapsed(): boolean {
   }
 }
 
+function readFilesPanelOpen(): boolean {
+  try {
+    return window.localStorage?.getItem(FILES_PANEL_OPEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 // A generated image's alt text is the prompt that produced it: the text of
 // the user turn immediately preceding the assistant turn that rendered it.
 // The tool messages that answer the calls of the assistant turn at `index`: the run of tool
@@ -234,7 +244,15 @@ function chatRowState(
 // user navigates away and back. This view is a thin presentation layer over
 // useChatStore(); the local "settings open" toggle and the sidebar-collapsed
 // flag stay here.
-export function Chat({ t }: Readonly<{ t: Translation }>) {
+export function Chat({
+  t,
+  filesApi,
+}: Readonly<{
+  t: Translation;
+  // The file panel's api; given only while the files module is on, which is what
+  // shows the panel and its toggle.
+  filesApi?: FilePanelApi | undefined;
+}>) {
   const c = useChatStore();
   // The live speech bubble's Mute and tail-Stop, for the active chat: stable references (the
   // store's muteAudio/abortAudio are) so they never defeat a row's memo. Mute is the reversible
@@ -318,6 +336,18 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
   // not open expanded because a speech thread's section was left open).
   const [showTranscriptionAdvanced, setShowTranscriptionAdvanced] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
+  const [filesPanelOpen, setFilesPanelOpen] = useState<boolean>(readFilesPanelOpen);
+  function toggleFilesPanel() {
+    setFilesPanelOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage?.setItem(FILES_PANEL_OPEN_KEY, next ? '1' : '0');
+      } catch {
+        /* best-effort */
+      }
+      return next;
+    });
+  }
 
   // A refine (the per-image action on a generated result) seeds the composer with that
   // image as the source of the next edit; the user's next move is to say what to
@@ -649,6 +679,16 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                     alwaysAllow={c.toolsAlwaysAllow}
                     onAlwaysAllow={c.setToolsAlwaysAllow}
                   />
+                )}
+                {filesApi && (
+                  <Button
+                    variant="outlined"
+                    size="small"
+                    aria-pressed={filesPanelOpen}
+                    onClick={toggleFilesPanel}
+                  >
+                    {t.filesPanelToggle}
+                  </Button>
                 )}
                 {c.streaming && (
                   <Button variant="outlined" size="small" onClick={c.stop}>
@@ -1707,6 +1747,32 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
             </>
           )}
         </Paper>
+        {filesApi && filesPanelOpen && !agentMode && (
+          <Box
+            sx={{
+              flexShrink: 0,
+              width: 360,
+              // Below 900px the panel does not fit beside the chat: it floats over it.
+              position: { xs: 'fixed', md: 'static' },
+              top: { xs: 72, md: 'auto' },
+              right: { xs: 0, md: 'auto' },
+              bottom: { xs: 0, md: 'auto' },
+              maxWidth: { xs: '100vw', md: 360 },
+              overflow: 'auto',
+              zIndex: { xs: 1200, md: 'auto' },
+            }}
+          >
+            <FilePanel
+              t={t}
+              api={filesApi}
+              chatId={activeChatId}
+              attachEnabled={isTextThread}
+              visionCapable={c.attachMode === 'vision'}
+              onAttachText={(text) => c.setInput((prev) => (prev ? `${text}\n\n${prev}` : text))}
+              onAttachImage={(file) => void c.attachImageFile(file)}
+            />
+          </Box>
+        )}
       </Box>
     </>
   );

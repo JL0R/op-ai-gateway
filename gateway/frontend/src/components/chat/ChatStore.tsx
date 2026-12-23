@@ -562,6 +562,9 @@ export type ChatStore = {
   // is the audio clip (replacing the one it had), anywhere else the images of a text or an
   // image-edit turn. Refusals (a format, a size) are toasts.
   handleFiles: (fileList: FileList | null) => Promise<void>;
+  // Attach one image file the same way (the file panel's attach); the MAX_IMAGES cap
+  // and the format refusals are the same toasts.
+  attachImageFile: (file: File) => Promise<void>;
   removeImage: (index: number) => void;
   // Attach a browser recording (the in-browser recorder's blob, typed as the recorder reports it:
   // audio/webm;codecs=opus) as the transcription turn's clip, by the same path and refusals as a
@@ -3480,6 +3483,19 @@ export function ChatStoreProvider({
     if (lastError) showError(lastError);
   }
 
+  async function attachImageFile(file: File) {
+    if (images.length >= MAX_IMAGES) {
+      showError(t.chatImageErrorCount);
+      return;
+    }
+    try {
+      const url = await prepareImageDataUrl(file);
+      setImages((prev) => (prev.length >= MAX_IMAGES ? prev : [...prev, url]));
+    } catch (err) {
+      showError(attachErrorText(err, t));
+    }
+  }
+
   const removeMask = useCallback(() => setMask(null), []);
 
   // The mask slot of an edit: ONE PNG, and only beside a source image. It is sized to
@@ -3598,6 +3614,7 @@ export function ChatStoreProvider({
     newChat,
     setInput,
     handleFiles,
+    attachImageFile,
     removeImage,
     attachRecording,
     removeAudio,
