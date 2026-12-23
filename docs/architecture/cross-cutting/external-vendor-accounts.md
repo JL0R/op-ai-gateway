@@ -1961,8 +1961,13 @@ reset (above), the scrape knows **nothing about spend control or the credit stat
 the merge (§5.3) keeps whatever the active pull stored.
 
 The portal labels an Anthropic account's spend row **"Budget"** (not the credit
-allowance of a pulled plan) and keeps the per-request intro sentence for it, since
-the figure is refreshed with every served response. A vendor account group (§12.5)
+allowance of a pulled plan). Its share is refreshed with every served response; once the
+active pull (§5.2) added the budget's money, the row reads it in the currency ("3.050,12 € /
+5.000,00 € (61 %)") and the panel's intro says the share follows every request and the
+amounts follow the pull. Without amounts the per-request intro stays. The currency format is
+Anthropic's only: an OpenRouter key's USD limit keeps its plain line. The cost report (§5.6)
+is unaffected: a budget in a currency is no credit plan (its unit is not `credit`), and the
+credit readings the pull records for it have no reader. A vendor account group (§12.5)
 reads the budget percent through the same credits threshold as any other
 `SpendUsedPct`, so a budget-billed member fails over once its budget reaches the
 group's credits threshold.
@@ -2006,16 +2011,33 @@ rate-limited endpoint (the typed `ErrUsageRateLimited`, HTTP 429, answered by ba
 §12.5) from any other miss. It maps `five_hour` to the five-hour window and `seven_day` to
 the weekly one (each `utilization` 0..100, clamped, and `resets_at` as RFC 3339); a window
 that is `null` or absent (a weekly-only plan has no `five_hour`) stays unknown (`-1`, no
-reset), and a body from which neither window could be read is an error, so an empty
-snapshot is never stored as a success. Such an error describes the body's **shape** and is logged at
+reset). A plan **without any window** (a budget-billed account, e.g. an Enterprise plan on
+API billing) reads its **budget** from the body's `spend` object instead, and only then: beside
+a readable window (Pro / Max) `spend` is the optional extra usage and is left out, the same
+rule as the overage headers' scrape (§5.1). A budget counts when `spend.enabled` is true and
+`limit` and `used` are money of one currency and exponent: `{amount_minor, currency,
+exponent}`, a non-negative integer of the currency's minor unit (at most 2^53), an integer
+decimal exponent 0..6 (a missing or non-integer one is refused, never read as 0) and a
+three-letter code, compared and stored upper-cased. It fills `SpendUnit` (the currency), `SpendLimit`,
+`SpendUsed` and `SpendRemaining` (plain decimals with the exponent's digits, remaining never
+below 0) and `SpendUsedPct`, computed as used / limit (clamped to 100) rather than taken from
+the body's `percent`, whose scale no live sample has pinned. The body names no reset, so
+`SpendResetAt` stays unknown and the merge (§5.3) keeps the one the overage headers set. A
+non-positive limit, mismatched currencies or exponents, or a fractional, negative or
+wrong-typed amount is no budget. The body's `extra_usage` (`monthly_limit`, `used_credits`,
+`decimal_places`) is not read: its unit is ambiguous. A body from which neither a window nor a
+budget could be read is an error, so an empty snapshot is never stored as a success. Known
+limit: the pull is the only writer of a budget's amounts, and the merge (§5.3) never blanks a
+stored string, so amounts once stored stay when the budget is later switched off (the pull then
+reads nothing and errs) or the account moves to a window plan; the Codex spend strings behave
+the same. Such an error describes the body's **shape** and is logged at
 Debug with the account id, so the shape of a plan the parser does not know (a budget-billed
 account has no window) shows in the log: every field as `name:type` (`null`, `bool`, `number`,
 `string`), an object as `name{…}`, an array as `name[n]` followed by its first element's fields
 when that is an object; sorted, opened up to three levels, at most 96 fields in all (then
 `...`), plain snake_case names only and **never a value**. A budget-billed account's answer
-(2026-12) carried `five_hour`, `extra_usage`, `limits`, `indicator` and a dozen code-named
-fields, and the parser could read no window from it, which is why the pull finds nothing for
-such an account so far. Redirects are not followed and no error text carries a
+(2026-12) showed every window `null`, an empty `limits`, and the budget in `spend` and
+`extra_usage`; the `spend` reading above was written against that shape. Redirects are not followed and no error text carries a
 token or vendor text beyond those field names. The snapshot is the same shape the OpenAI pull returns, written
 through the merge rule (§5.3), so the passive scrape and the pull cooperate.
 
