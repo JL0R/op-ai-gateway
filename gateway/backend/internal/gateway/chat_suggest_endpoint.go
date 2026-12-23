@@ -74,16 +74,20 @@ var errChatSuggestIneligible = errors.New("not a local, non-group chat or fim mo
 //     overrides, admitPrincipal, whose refusals are answered as they are) and is relayed
 //     by the core of that endpoint (relayCompletions or complete) with LoadedOnly set: a
 //     suggestion is served only by an instance that has the model loaded, never parks,
-//     signals no demand and never loads anything.
+//     signals no demand and never loads anything. A preflight that moved the request to
+//     another model (a model override, an alias, the unknown-model redirect) is refused
+//     400 portal.chat_suggest_unavailable before the relay: the gate judged the named
+//     model's row, not the one that would answer.
 //  6. The core answers into a buffer. Its routing.no_loaded_instance refusal becomes 409
-//     portal.chat_suggest_not_ready; any other failure reaches the browser with the
-//     core's status, Content-Type and body. A success is cleaned (cleanSuggestion) into
-//     the one line to offer.
+//     portal.chat_suggest_not_ready; any other non-2xx reaches the browser with the core's
+//     status, Content-Type and body (502 when the core set no status). A 2xx is cleaned
+//     (cleanSuggestion) into the one line to offer.
 //
 // Billing is inherited whole: the core records the usage row of the call -- one row per
 // suggestion that reaches it, for the principal, its loaded-only refusal included -- with
 // the token's capture rule, and the request counts against the principal's limits like
-// any other. A refusal before step 5 and a blank draft spend and record nothing.
+// any other. A refusal before step 5 and a blank draft spend and record nothing; a request
+// the preflight moved to another model has been admitted but records no row.
 //
 // The server's 30 s read and write deadlines are lifted (liftInferenceDeadlines) before the
 // body is read, as the cores lift them.
@@ -110,7 +114,7 @@ func (s *Server) handlePortalChatSuggest(w http.ResponseWriter, r *http.Request)
 	row, err := s.chatSuggestModel(ctx, token, in.Model)
 	if err != nil {
 		slog.Debug("chat suggestion refused: the model cannot make suggestions", "model", in.Model, "err", err)
-		writeJSON(w, http.StatusBadRequest, apierror.Response(codeChatSuggestUnavailable, "the model cannot make prompt suggestions", ""))
+		writeChatSuggestUnavailable(w)
 		return
 	}
 	if strings.TrimSpace(*in.Prefix) == "" && strings.TrimSpace(in.Suffix) == "" {
@@ -132,7 +136,7 @@ func (s *Server) handlePortalChatSuggest(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if buf.status != http.StatusOK {
+	if !buf.succeeded() {
 		writeSuggestRefusal(w, buf)
 		return
 	}
@@ -211,9 +215,12 @@ func (s *Server) suggestFIM(w http.ResponseWriter, r *http.Request, buf *suggest
 	if handled {
 		return "", false
 	}
+	if !keepsSuggestModel(w, model, pf) {
+		return "", false
+	}
 	pf.Req.LoadedOnly = true
 	s.relayCompletions(buf, r, completionsCall{token: token, req: pf.Req, raw: raw, creq: creq})
-	if buf.status != http.StatusOK {
+	if !buf.succeeded() {
 		return "", true
 	}
 	var answer struct {
@@ -241,6 +248,9 @@ func (s *Server) suggestChat(w http.ResponseWriter, r *http.Request, buf *sugges
 	if handled {
 		return "", false
 	}
+	if !keepsSuggestModel(w, model, pf) {
+		return "", false
+	}
 	req = pf.mergeInto(req)
 	req.LoadedOnly = true
 	s.logInferenceRequest(r, token, req)
@@ -252,19 +262,47 @@ func (s *Server) suggestChat(w http.ResponseWriter, r *http.Request, buf *sugges
 	return text, true
 }
 
+// keepsSuggestModel refuses, as the gate does, a suggestion the preflight moved to another
+// model (the principal's model override, an alias or the unknown-model redirect): the leg
+// and the window were chosen from model's listing row, which says nothing about the model
+// that would answer. ok is false when it has answered w.
+func keepsSuggestModel(w http.ResponseWriter, model string, pf preflight) bool {
+	if pf.Req.Model == model {
+		return true
+	}
+	slog.Debug("chat suggestion refused: the preflight moved the request to another model", "model", model, "effective_model", pf.Req.Model)
+	writeChatSuggestUnavailable(w)
+	return false
+}
+
+// writeChatSuggestUnavailable answers 400 portal.chat_suggest_unavailable; the cause is
+// the caller's to log.
+func writeChatSuggestUnavailable(w http.ResponseWriter) {
+	writeJSON(w, http.StatusBadRequest, apierror.Response(codeChatSuggestUnavailable, "the model cannot make prompt suggestions", ""))
+}
+
 // writeSuggestRefusal answers a core's failure: the loaded-only refusal as 409
 // portal.chat_suggest_not_ready, anything else with the core's status, Content-Type and
-// body.
+// body. A core that wrote nothing at all is answered 502 provider.unavailable, and one
+// that wrote a body without a status 502 with that body.
 func writeSuggestRefusal(w http.ResponseWriter, buf *suggestBuffer) {
 	var body apierror.Body
 	if json.Unmarshal(buf.body.Bytes(), &body) == nil && body.Error.Code == routing.ErrNoLoadedInstance.Error() {
 		writeJSON(w, http.StatusConflict, apierror.Response(codeChatSuggestNotReady, "the suggestion model is not loaded", ""))
 		return
 	}
+	if buf.body.Len() == 0 && buf.status == 0 {
+		writeJSON(w, http.StatusBadGateway, apierror.Response(provider.ErrUnavailable.Error(), "the suggestion model gave no answer", ""))
+		return
+	}
+	status := buf.status
+	if status == 0 {
+		status = http.StatusBadGateway
+	}
 	if ct := buf.header.Get(contentTypeHeader); ct != "" {
 		w.Header().Set(contentTypeHeader, ct)
 	}
-	w.WriteHeader(buf.status)
+	w.WriteHeader(status)
 	_, _ = w.Write(buf.body.Bytes())
 }
 
@@ -278,6 +316,9 @@ type suggestBuffer struct {
 }
 
 func (b *suggestBuffer) Header() http.Header { return b.header }
+
+// succeeded reports a 2xx answer.
+func (b *suggestBuffer) succeeded() bool { return b.status >= 200 && b.status < 300 }
 
 func (b *suggestBuffer) WriteHeader(status int) {
 	if b.status == 0 {

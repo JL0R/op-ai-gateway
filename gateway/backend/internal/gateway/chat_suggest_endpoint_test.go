@@ -540,3 +540,64 @@ func TestSuggestEffortOf(t *testing.T) {
 		}
 	}
 }
+
+// A run-as token whose model override would move the suggestion to another model is
+// refused as the gate refuses: the leg and the window were chosen from the named model's
+// row, so the request never reaches a core in the other model's name.
+func TestChatSuggestRefusesAModelTheOverrideMoves(t *testing.T) {
+	w := newFIMSuggestWorld(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := w.srv.Routes.CreateMapping(ctx, routing.ModelMapping{ID: "route-coder-two", ApplicationID: "app-fim", GatewayModelName: "coder-two", AppModelName: "qwen-coder-upstream", Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+	if err := w.dir.CreatePlainToken(ctx, store.TokenRecord{ID: "tok_suggest_override", UserID: chatSuggestUser, Name: "override", Status: store.TokenStatusActive, Scopes: `["gateway:use"]`, ModelOverride: "coder-two", CreatedAt: now, UpdatedAt: now}, "suggest-override-secret"); err != nil {
+		t.Fatalf("CreatePlainToken: %v", err)
+	}
+	hdr := map[string]string{"Cookie": w.cookieHeader, csrfHeaderName: "1", runAsHeaderName: "tok_suggest_override"}
+
+	w.requireSuggestUnavailable(t, w.post(chatSuggestBody("coder", chatSuggestDraftPrefix, ""), hdr))
+}
+
+// Any 2xx of the core is a suggestion, not only a 200.
+func TestChatSuggestTakesAny2xx(t *testing.T) {
+	w := newChatSuggestWorld(t, http.StatusCreated, infillSuggestAnswer, completionsFixture{appType: routing.ProviderLlamaCPP, caps: fimYes()}, true)
+
+	requireSuggestion(t, w.postSession(chatSuggestBody("coder", chatSuggestDraftPrefix, "")), " two numbers")
+}
+
+// A core that set no status never reaches WriteHeader(0): with nothing written it is 502
+// provider.unavailable, with a body 502 carrying that body. A status the core did set is
+// kept.
+func TestWriteSuggestRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{"nothing written", 0, "", http.StatusBadGateway, "provider.unavailable"},
+		{"a body without a status", 0, `{"error":{"code":"x.y","message":"m"}}`, http.StatusBadGateway, "x.y"},
+		{"the core's status", http.StatusTooManyRequests, `{"error":{"code":"limit.rate_limited","message":"m"}}`, http.StatusTooManyRequests, "limit.rate_limited"},
+		{"the loaded-only refusal", http.StatusConflict, `{"error":{"code":"routing.no_loaded_instance","message":"m"}}`, http.StatusConflict, codeChatSuggestNotReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &suggestBuffer{header: http.Header{}, status: tc.status}
+			buf.body.WriteString(tc.body)
+			rec := httptest.NewRecorder()
+
+			writeSuggestRefusal(rec, buf)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			requireErrorCode(t, rec.Body.String(), tc.wantCode)
+		})
+	}
+	for status, want := range map[int]bool{0: false, 199: false, 200: true, 201: true, 299: true, 300: false, 409: false} {
+		if got := (&suggestBuffer{status: status}).succeeded(); got != want {
+			t.Fatalf("succeeded() at %d = %v, want %v", status, got, want)
+		}
+	}
+}
