@@ -51,6 +51,8 @@ import {
 import { ChatSidebar } from './chat/ChatSidebar';
 import { AgentChatView } from './chat/AgentChatView';
 import { AgentPicker } from './chat/AgentPicker';
+import { GhostTextField } from './chat/suggest/GhostTextField';
+import { loadedTitleOf, useChatSuggestions } from './chat/suggest/useChatSuggestions';
 import { formatPortalError } from './shared/format';
 import { useToast } from './shared/ToastProvider';
 
@@ -363,6 +365,13 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
 
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    sendDraft();
+  }
+
+  // Sending clears the draft without an input event the composer would report, so the
+  // suggestion for the old draft is dropped here.
+  function sendDraft() {
+    suggestions.dismiss();
     c.send();
   }
 
@@ -386,10 +395,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
               ? `${option.id} (${option.original_model_id})`
               : option.display_name,
           loaded: option.loaded,
-          loadedTitle:
-            option.loaded_on && option.loaded_on.length > 0
-              ? `${t.chatModelLoadedOn}: ${option.loaded_on.join(', ')}`
-              : t.chatModelLoaded,
+          loadedTitle: loadedTitleOf(option, t),
         }));
 
   // The reasoning picker: present only when the selected model offers levels. The
@@ -438,6 +444,21 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
   // composer's Send is closed: the gateway commits the thread's turns itself then.
   const voiceChatOn = c.voiceChat.state !== 'off';
   const showVoiceChat = c.voiceChatOffered || voiceChatOn || c.voiceChat.error !== null;
+
+  // Prompt suggestions (ghost text) for the composer: the picker under the model and the
+  // overlay's props (see useChatSuggestions).
+  const suggestions = useChatSuggestions({
+    t,
+    modelOptions: c.modelOptions,
+    modelsLoading: c.modelsLoading,
+    messages: c.messages,
+    chatSuggest: c.chatSuggest,
+    runAsTokenId: c.selectedTokenId,
+    chatId: activeChatId,
+    active: isTextThread && !agentMode && !c.streaming && !voiceChatOn,
+    promptRef,
+    refreshModels: c.refreshModelListing,
+  });
 
   // The advanced passthrough is the one speech or transcription setting the store REFUSES a send
   // (and a regenerate) for when it is not a JSON object or names a field the run owns
@@ -599,6 +620,13 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                   unavailableTitle={t.chatModelUnavailable}
                   options={modelPickerOptions}
                 />
+                {isTextThread && (
+                  <SearchableSelect
+                    id="chat-suggest-model"
+                    label={t.chatSuggestModel}
+                    {...suggestions.picker}
+                  />
+                )}
               </Box>
 
               <Stack
@@ -1469,7 +1497,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                   }}
                   onSubmit={submit}
                 >
-                  <TextField
+                  <GhostTextField
                     id="chat-message"
                     label={promptLabel}
                     helperText={promptHelperText}
@@ -1485,6 +1513,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                     inputRef={promptRef}
                     value={c.input}
                     onChange={(event) => c.setInput(event.target.value)}
+                    {...suggestions.field}
                     onKeyDown={(event) => {
                       // Enter sends; Shift+Enter inserts a newline. Ignore Enter while an
                       // IME composition is active (CJK etc.) so it does not send mid-word.
@@ -1497,7 +1526,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                         !event.nativeEvent.isComposing
                       ) {
                         event.preventDefault();
-                        if (!c.streaming && c.modelAvailable && !voiceChatOn) c.send();
+                        if (!c.streaming && c.modelAvailable && !voiceChatOn) sendDraft();
                       }
                     }}
                     disabled={c.streaming}

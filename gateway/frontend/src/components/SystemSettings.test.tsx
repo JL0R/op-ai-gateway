@@ -32,6 +32,9 @@ type SystemSettingsApi = Pick<
   | 'uploadPriceList'
   | 'resetPriceList'
   | 'getPriceListModels'
+  | 'listStorageServers'
+  | 'listAdminAreas'
+  | 'setAdminAreaQuota'
 >;
 
 const builtinPriceList: PriceListStatus = {
@@ -143,6 +146,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       uploadPriceList: vi.fn(async () => builtinPriceList),
       resetPriceList: vi.fn(async () => builtinPriceList),
       getPriceListModels: vi.fn(async () => []),
+      listStorageServers: vi.fn(async () => ({ data: [] })),
+      listAdminAreas: vi.fn(async () => ({ data: [] })),
+      setAdminAreaQuota: vi.fn(async () => undefined),
       ...overrides,
     };
     const onSaved = vi.fn();

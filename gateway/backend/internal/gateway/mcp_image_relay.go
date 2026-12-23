@@ -77,6 +77,11 @@ func (s *Server) setMCPImageHeaders(req *http.Request, p mcpgw.Principal, slug, 
 	req.Header.Set(internalAuthHeaderName, s.internalAuthSecret)
 	req.Header.Set(sessionHeaderName, mcpSessionPrefix+slug)
 	req.Header.Set(mcpSourceHeaderName, "1")
+	// Only a portal chat caller's relayed image call is exempt from capture; an
+	// API token's keeps its own capture flag.
+	if p.Token.PortalChat {
+		req.Header.Set(portalChatHeaderName, "1")
+	}
 	if p.Token.IsService() {
 		if p.Bearer == "" {
 			return errMCPRelayUnavailable

@@ -170,6 +170,9 @@ func (s *Service) ResolveRunToken(ctx context.Context, raw string) (auth.Token, 
 		return fail(err)
 	}
 	parent.AgentSessionID = sess.ID
+	// A run of a session started from the portal is portal chat traffic and is
+	// never captured (auth.Token.PortalChat).
+	parent.PortalChat = sess.Origin == routing.AgentOriginPortal
 	return parent, RunContext{
 		SessionID: sess.ID, TemplateID: tpl.ID, ServerID: container.ServerID, BindAddress: tpl.BindRunTokenAddress,
 	}, nil

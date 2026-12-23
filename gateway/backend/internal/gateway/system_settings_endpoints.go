@@ -216,6 +216,14 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusConflict, apierror.Response("settings.netbird_direct_cluster_exists", "a direct mesh RPC cluster exists; switch it to relay or remove it before turning off policy management, deny-by-default or its enforcement", ""))
 				return
 			}
+			if errors.Is(err, portal.ErrFilesDefaultServerNotAllowed) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("files.default_server_not_allowed", "the default files server must be a storage server that allows files", ""))
+				return
+			}
+			if errors.Is(err, portal.ErrFilesQuotaInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("files.quota_invalid", "the user area quota must be 0 (unlimited) or a positive number of bytes", ""))
+				return
+			}
 			if errors.Is(err, portal.ErrStorageModuleInUse) {
 				writeJSON(w, http.StatusConflict, apierror.Response("storage.module_in_use", "storage jobs are still queued or running; cancel them or wait before switching storage off", ""))
 				return

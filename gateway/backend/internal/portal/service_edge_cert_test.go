@@ -1622,6 +1622,10 @@ func TestEdgeProxyConfigCarriesTheStreamingAndHeaderRules(t *testing.T) {
 	if n := strings.Count(cfg, `proxy_set_header X-OP-MCP-Source "";`); n != 6 {
 		t.Fatalf("X-OP-MCP-Source blanked %d times, want 6", n)
 	}
+	// The portal chat marker is the gateway's own too: it is blanked in the same places.
+	if n := strings.Count(cfg, `proxy_set_header X-OP-Portal-Chat "";`); n != 6 {
+		t.Fatalf("X-OP-Portal-Chat blanked %d times, want 6", n)
+	}
 	// The JWKS has an exact location of its own and inherits the server-level
 	// (blanked) header set: a location of its own that set a header would drop it.
 	if !strings.Contains(cfg, "location = /.well-known/jwks.json { proxy_pass ") {
@@ -1645,7 +1649,7 @@ func TestEdgeProxyConfigCarriesTheStreamingAndHeaderRules(t *testing.T) {
 			"client_max_body_size 0;", "client_body_timeout 86400s;", "proxy_read_timeout 86400s;", "proxy_send_timeout 86400s;",
 			`proxy_set_header X-OP-Internal-Auth "";`, `proxy_set_header X-OP-Internal-User "";`,
 			`proxy_set_header X-OP-Server-Override "";`, `proxy_set_header X-OP-Server-Override-Force "";`,
-			`proxy_set_header X-OP-MCP-Source "";`,
+			`proxy_set_header X-OP-MCP-Source "";`, `proxy_set_header X-OP-Portal-Chat "";`,
 		} {
 			if !strings.Contains(block, want) {
 				t.Fatalf("%s lacks %q:\n%s", loc, want, block)

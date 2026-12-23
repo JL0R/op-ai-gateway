@@ -204,6 +204,10 @@ type AgentStorageSectionDTO struct {
 	// (mirrorServeSection); absent while it serves no source and has no
 	// mirror work.
 	Mirror *AgentMirrorServeSectionDTO `json:"mirror,omitempty"`
+	// Areas are the file areas this server holds, soft-deleted ones included;
+	// only for an agent declaring area_store and only while the files module is
+	// on (areaGrants). Absent otherwise.
+	Areas []AgentAreaGrantDTO `json:"areas,omitempty"`
 	// Extracts move files common to several packages into a shared package;
 	// absent when there are none (an agent before 0.34.0 never gets one).
 	Extracts []AgentExtractDTO `json:"extracts,omitempty"`
@@ -409,6 +413,8 @@ type AgentTransferReport struct {
 	HFLists     []AgentHFListResult      `json:"hf_lists,omitempty"`
 	GitHubLists []AgentGitHubListResult  `json:"github_lists,omitempty"`
 	Mirror      *AgentMirrorReport       `json:"mirror,omitempty"`
+	// Areas is the usage of each file area the agent stores; absent is empty.
+	Areas []AgentAreaReportDTO `json:"areas,omitempty"`
 }
 
 // AgentTransferJobReport is one job's progress or outcome.
@@ -937,6 +943,9 @@ func (s *Service) storageSection(ctx context.Context, serverID string, now time.
 		sec.GitHubLists = s.pendingGitHubListRequests(serverID)
 	}
 	sec.ExtractAcks = s.extractAcksOf(serverID)
+	if sec.Areas, err = s.areaGrants(ctx, serverID); err != nil {
+		return nil, false, err
+	}
 	return sec, held, nil
 }
 
@@ -1174,6 +1183,9 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 	// rep.Mirror (bounded by the gateway's ingest) reports the prefill
 	// runs, fills and cache deletes of the server's document.
 	if err := s.recordMirrorReport(ctx, serverID, rep.Mirror); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := s.recordAreaReports(ctx, serverID, rep.Areas); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if firstErr == nil {

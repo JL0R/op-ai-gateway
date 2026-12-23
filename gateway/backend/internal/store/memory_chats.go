@@ -41,6 +41,12 @@ type MemoryChatStore struct {
 
 	blobs       map[string]ChatBlob // chat_blobs by blob id
 	chatBlobIDs map[string][]string // chat id -> ids of its blobs, in put order
+
+	// onDrop callbacks run, under mu, for every chat that leaves the store
+	// (DeleteChat or eviction): the in-RAM equivalent of ON DELETE CASCADE
+	// for tables that reference chats, such as chat group members. A
+	// callback must not call back into this store.
+	onDrop []func(chatID string)
 }
 
 // NewMemoryChatStore constructs a MemoryChatStore with the given byte budget.
@@ -230,6 +236,7 @@ func (m *MemoryChatStore) DeleteChat(ctx context.Context, id string) error {
 	delete(m.records, id)
 	m.bytes -= len(rec.Blob)
 	m.dropChatBlobs(id)
+	m.notifyDropped(id)
 	for i, oid := range m.order {
 		if oid == id {
 			m.order = append(m.order[:i], m.order[i+1:]...)
@@ -251,6 +258,15 @@ func (m *MemoryChatStore) evict() {
 		m.bytes -= len(m.records[oldest].Blob)
 		delete(m.records, oldest)
 		m.dropChatBlobs(oldest)
+		m.notifyDropped(oldest)
+	}
+}
+
+// notifyDropped tells the registered cascades that chatID is gone. Callers must
+// hold m.mu.
+func (m *MemoryChatStore) notifyDropped(chatID string) {
+	for _, fn := range m.onDrop {
+		fn(chatID)
 	}
 }
 

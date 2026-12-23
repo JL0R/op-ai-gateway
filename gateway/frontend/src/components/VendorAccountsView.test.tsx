@@ -2854,8 +2854,12 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
 
     it('shows the panel with the spend-control credits for a Business snapshot that knows no window', async () => {
+      // A Business plan is a ChatGPT (Codex) one: an Anthropic account's spend row
+      // is its usage budget and reads "Budget" instead.
       renderView({
-        accounts: [makeVendorAccount({ ...SUBSCRIPTION, subscription_connected: true })],
+        accounts: [
+          makeVendorAccount({ ...SUBSCRIPTION, vendor: 'openai', subscription_connected: true }),
+        ],
         vendorAccount: withUsage(
           makeUsage({
             five_hour_pct: -1,

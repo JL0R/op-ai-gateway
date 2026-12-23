@@ -1949,14 +1949,23 @@ alone). What it does parse is merged over the stored row (§5.3).
 | Vendor | Headers (lowercased; VERIFY-LIVE) | Normalization |
 |---|---|---|
 | Anthropic subscription | `anthropic-ratelimit-unified-5h-utilization`, `-7d-utilization`, `-5h-reset`, `-7d-reset`, `-reset`, `anthropic-ratelimit-unified-representative-claim` | A 0..1 utilization **fraction** → ×100 percent; each window takes its own `-5h-reset` / `-7d-reset`. The top-level `-reset` belongs to the representative claim, so it fills only a window whose own reset is absent and only the one the claim names (`five_hour` → five-hour, `seven_day` → weekly); with no claim it is ignored. |
+| Anthropic **usage budget** (a plan billed against a budget, e.g. an Enterprise plan on API billing) | `anthropic-ratelimit-unified-overage-utilization`, `anthropic-ratelimit-unified-overage-reset`; the representative claim is `overage` | Such an account sends **no** 5h/7d window. The 0..1 `overage-utilization` is the budget share used → ×100 into `SpendUsedPct`; `overage-reset` (or, without it, the top-level `-reset` when the claim is `overage`) is the end of the budget period → `SpendResetAt`, kept only beside a readable utilization. The vendor names no amount, so the spend strings stay unknown. On a window plan (Pro / Max) the same `overage-*` family describes the optional extra usage, so it is read **only from a response that carries no 5h/7d utilization**. Confirmed against a live budget-billed account (2026-12). |
 | OpenAI subscription | `x-codex-primary-used-percent` + `x-codex-primary-reset-at` (five-hour), `x-codex-secondary-used-percent` + `x-codex-secondary-reset-at` (weekly), `x-codex-credits-balance` | A 0..100 **percent** used as-is; the credit balance is an opaque string. |
 
 Parsing is **tolerant**: a missing/non-numeric value leaves the window at its
 unknown sentinel (`-1` percent, nil reset), never a fabricated `0`; a scaled
-percent is clamped to `≤ 100`. The scrape knows **nothing about spend control or
-the credit state** (the response headers never carry them): it builds its snapshot
-with `SpendUsedPct = -1` and no spend strings, so the merge (§5.3) keeps whatever
-the active pull stored.
+percent is clamped to `≤ 100`. Apart from an Anthropic usage budget's percent and
+reset (above), the scrape knows **nothing about spend control or the credit state**
+(the response headers never carry them): it builds its snapshot with
+`SpendUsedPct = -1` and no spend strings unless that budget header is present, so
+the merge (§5.3) keeps whatever the active pull stored.
+
+The portal labels an Anthropic account's spend row **"Budget"** (not the credit
+allowance of a pulled plan) and keeps the per-request intro sentence for it, since
+the figure is refreshed with every served response. A vendor account group (§12.5)
+reads the budget percent through the same credits threshold as any other
+`SpendUsedPct`, so a budget-billed member fails over once its budget reaches the
+group's credits threshold.
 
 **OpenAI-compatible accounts (§4.4) are never scraped.** They are `vendor_openai`
 targets, so the scrape runs on their responses, but it looks only for the Codex
@@ -1998,8 +2007,16 @@ rate-limited endpoint (the typed `ErrUsageRateLimited`, HTTP 429, answered by ba
 the weekly one (each `utilization` 0..100, clamped, and `resets_at` as RFC 3339); a window
 that is `null` or absent (a weekly-only plan has no `five_hour`) stays unknown (`-1`, no
 reset), and a body from which neither window could be read is an error, so an empty
-snapshot is never stored as a success. Redirects are not followed and no error text carries a
-token or vendor text. The snapshot is the same shape the OpenAI pull returns, written
+snapshot is never stored as a success. Such an error describes the body's **shape** and is logged at
+Debug with the account id, so the shape of a plan the parser does not know (a budget-billed
+account has no window) shows in the log: every field as `name:type` (`null`, `bool`, `number`,
+`string`), an object as `name{…}`, an array as `name[n]` followed by its first element's fields
+when that is an object; sorted, opened up to three levels, at most 96 fields in all (then
+`...`), plain snake_case names only and **never a value**. A budget-billed account's answer
+(2026-12) carried `five_hour`, `extra_usage`, `limits`, `indicator` and a dozen code-named
+fields, and the parser could read no window from it, which is why the pull finds nothing for
+such an account so far. Redirects are not followed and no error text carries a
+token or vendor text beyond those field names. The snapshot is the same shape the OpenAI pull returns, written
 through the merge rule (§5.3), so the passive scrape and the pull cooperate.
 
 **Three quota shapes.** The body carries a plan's quota in one of three shapes, and
@@ -2762,7 +2779,7 @@ from the principal limiter's energy `CostBudget`, which is unchanged.
 | `budget` | an admin, on a user or a service | what the principal spends on **any** vendor account | four `principal_limits` columns (`vendor_cost_budget`, `_currency`, `_period`, `vendor_cost_tolerance_pct`) |
 | `total` | the account's owner or a co-manager | the account's spend by **every** principal, the owner included | `vendor_account_cost_limits`, scope `total` |
 
-Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-158-migrations));
+Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-161-migrations));
 the account rows cascade with the account. Each limit has an `amount` above 0, a `currency`
 (`EUR` or `USD`, case-sensitive), a `period` (`day`, `week` or `month`, default `month`) and a
 `tolerance_pct` from 0 to 100 (default 10, and 0 is a hard cut). Anything else is
@@ -3922,7 +3939,7 @@ deliberate, named choice**, because `all: true` never covers a shared account (�
 
 The policy is the token's `vendor_access` (wire) / `vendor_provider_access`
 (column, a JSON string on `api_tokens`, migration 85;
-[Data Model](../reference/data-model.md#4-migration-history-158-migrations)):
+[Data Model](../reference/data-model.md#4-migration-history-161-migrations)):
 
 ```json
 { "all": false,

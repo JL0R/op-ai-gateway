@@ -146,6 +146,17 @@ function spendLine(t: Translation, usage: VendorAccountUsage, copilot: boolean):
   return amount === '' ? t.vendorUsagePercentUsed(shown) : t.vendorUsageSpendLine(amount, shown);
 }
 
+const COPILOT_VENDOR = 'github_copilot';
+
+// The spend row's label: Copilot's "AI credits"; an Anthropic account's usage budget
+// (a budget-billed plan reports only the share used and the period's end); else the
+// spend-control credit allowance.
+function spendLabel(t: Translation, vendor: string | undefined): string {
+  if (vendor === COPILOT_VENDOR) return t.vendorUsageAiCredits;
+  if (vendor === 'anthropic') return t.vendorUsageBudgetLabel;
+  return t.vendorUsageSpendLabel;
+}
+
 function CreditRow({ label, value }: Readonly<{ label: string; value: string }>) {
   return (
     <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 2 }}>
@@ -177,21 +188,22 @@ function CreditState({
   kind,
   now,
   dense,
-  copilot,
+  vendor,
 }: Readonly<{
   t: Translation;
   usage: VendorAccountUsage;
   kind: CreditKind;
   now: number;
   dense: boolean;
-  copilot: boolean;
+  vendor?: string;
 }>) {
+  const copilot = vendor === COPILOT_VENDOR;
   switch (kind) {
     case 'spend':
       return (
         <UsageWindow
           t={t}
-          label={copilot ? t.vendorUsageAiCredits : t.vendorUsageSpendLabel}
+          label={spendLabel(t, vendor)}
           pct={usage.spend_used_pct}
           resetAt={usage.spend_reset_at}
           now={now}
@@ -276,13 +288,15 @@ export function VendorAccountUsageRows({
   usage: VendorAccountUsage;
   now?: number;
   dense?: boolean;
-  /** GitHub Copilot's credits read "AI credits"; its snapshot may carry an overage line. */
+  /**
+   * GitHub Copilot's credits read "AI credits" and its snapshot may carry an
+   * overage line; an Anthropic account's spend row is its usage budget.
+   */
   vendor?: string;
 }>) {
   const rows = visibleUsageRows(usage);
   if (rows.length === 0) return null;
   const credit = creditKind(usage);
-  const copilot = vendor === 'github_copilot';
   const overage = overageLine(t, usage);
   const updatedAt = new Date(usage.updated_at).getTime();
   return (
@@ -314,7 +328,7 @@ export function VendorAccountUsageRows({
         />
       )}
       {credit !== null && (
-        <CreditState t={t} usage={usage} kind={credit} now={now} dense={dense} copilot={copilot} />
+        <CreditState t={t} usage={usage} kind={credit} now={now} dense={dense} vendor={vendor} />
       )}
       {overage !== null && (
         <Typography variant="body2" color="text.secondary">

@@ -9,6 +9,16 @@ import type { PortalApplication, PortalModelMapping, PortalServer, ServerStatus 
 import { messages } from './i18n';
 import { ThemeRoot } from './theme/ThemeRoot';
 
+// These tests render the whole shell, and the System settings tests mount every
+// settings panel and save through it: about 1 s locally. A shared CI runner under
+// the full suite's parallel load has run this file 2-5 times slower, which pushed
+// "reveals the share controls live after enabling sharing in System settings and
+// saving" past vitest's 5 s default on all three tries. As in
+// RuntimeAdminSection.test.tsx, the file sets one budget for every test instead of
+// raising tests one by one, which only moves the failure on. A test that hangs
+// still fails, at this bound. vi.setConfig applies to this file only.
+vi.setConfig({ testTimeout: 30_000 });
+
 /**
  * The shell now calls `useThemeControls()` (via the color-mode toggle and the
  * System settings view), so every render must sit inside `ThemeRoot`. Wrap here

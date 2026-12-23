@@ -1768,7 +1768,9 @@ paths:
       tags: [portal]
       summary: Own chat-session settings (chat run booleans and, session only, the provider policy)
       description: >
-        The two chat run booleans may be saved by a session or a bearer. The
+        The two chat run booleans may be saved by a session or a bearer; the
+        log_communication boolean is ignored (still accepted from old clients),
+        because portal chats are never captured. The
         optional vendor_access (the token DTO, the token-less chat's
         provider policy) is accepted from a SESSION caller only: absent or
         null leaves the stored policy untouched, a value is validated like a
@@ -2340,6 +2342,153 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/files/enabled:
+    get:
+      tags: [portal]
+      summary: Whether the files module is effectively on
+      description: >
+        {files_enabled}: the files_enabled sub-switch AND the storage_enabled
+        master, read fresh; a failed read answers false. Answers for any
+        gateway:use caller even while the module is off, so the portal can show
+        or hide the files areas.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: The effective switch
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [files_enabled]
+                properties:
+                  files_enabled: { type: boolean }
+  /api/portal/files/areas:
+    get:
+      tags: [portal]
+      summary: The caller's live file areas with their usage
+      description: >
+        {"data": [MyArea]}, never null. Only the caller's own areas are listed;
+        an area of a chat group that no longer exists is left out. Needs
+        gateway:use and the files module (409 storage.module_disabled or
+        files.module_disabled while off). The capture key is not checked here:
+        files.key_required does not occur on this route.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: The caller's areas
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/MyArea' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/chat-groups:
+    description: >
+      Chat groups: a user's personal named sets of chats that share one file area
+      (/me/groups/<name> in a chat's file tree). Session scope gateway:use, CSRF
+      on writes. Every operation is refused while the files module is off
+      (409 storage.module_disabled or files.module_disabled) and where files
+      cannot keep keys (409 files.key_required: no capture key or a volatile
+      store). Group ids are cgr_ plus 32 lowercase hex characters.
+    get:
+      tags: [portal]
+      summary: List the caller's chat groups with their chats
+      security: [{ sessionCookie: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: The caller's groups ordered by name (never null)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ChatGroup' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+    post:
+      tags: [portal]
+      summary: Create an empty chat group
+      description: >
+        Body {"name"}: 1 to 80 characters without control characters, trimmed,
+        unique per user. 400 chat_groups.name_invalid, 409 chat_groups.name_taken.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatGroupNameRequest' }
+      responses:
+        '201':
+          description: The new group
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChatGroup' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/chat-groups/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    patch:
+      tags: [portal]
+      summary: Rename a chat group
+      description: >
+        Body {"name"}, same rules as create. A group of another user answers
+        exactly like an unknown id: 404 chat_groups.not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatGroupNameRequest' }
+      responses:
+        '200':
+          description: The renamed group
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChatGroup' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+    delete:
+      tags: [portal]
+      summary: Delete a chat group and soft-delete its file area
+      description: >
+        The group goes first; its file area is soft-deleted and purged after the
+        retention window. 404 chat_groups.not_found for an unknown or foreign
+        group.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Deleted (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/chat-groups/{id}/chats:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the chats of a chat group
+      description: >
+        Body {"chat_ids": [...]}; duplicates collapse and an empty list empties
+        the group. Every chat must be the caller's own: 404
+        chat_groups.chat_not_found otherwise (a foreign chat is not told apart
+        from an unknown one). 404 chat_groups.not_found for an unknown or foreign
+        group.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatGroupChatsRequest' }
+      responses:
+        '204': { description: Replaced (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
   /api/portal/chat-blobs/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string }, description: 'Blob id, "blob_" + 32 hex digits, as it appears in an image_url.url or audio_url.url of a stored chat transcript.' }
@@ -3237,6 +3386,80 @@ paths:
         '405': { description: 'Any method other than POST (Allow: POST).' }
         '413':
           description: The Error envelope with code `request.body_too_large`; the body is over 256 KiB.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/portal/chat-suggest:
+    post:
+      tags: [portal]
+      summary: Continue the chat draft by a few words, loaded-only and without committing anything (scope gateway:use, CSRF on a session)
+      description: >
+        The portal chat composer's prompt suggestion (ADR-184): the grey continuation
+        shown after the caret and inserted on Tab. It is NON-COMMITTING by construction:
+        the body names no chat, so the handler starts no run, writes no turn and stores
+        nothing. Auth is voice-chat-synth's: scope `gateway:use`, a session cookie also
+        needs X-OP-CSRF (403 `auth.csrf_required`), a bearer does not, a service token is
+        refused 401; a session may send X-OP-Run-As-Token with one of its own token ids so
+        the suggestion runs as that principal. The body is read under 64 KiB (413
+        `request.body_too_large`); a blank `model` is 400 `suggest.model_required`, a
+        `prefix` that is missing or not a string 400 `suggest.prefix_required`, any other
+        shape error 400 `request.invalid_json`. The model must be a row of the caller's
+        listing that is `local` (no vendor-account offering), no group, and FIM-capable
+        or a chat model, else 400 `portal.chat_suggest_unavailable` (a request a token
+        override or an alias moved to another model included). A draft with no text on
+        either side of the caret answers an empty suggestion with no upstream call. The
+        relay is the /v1/completions core (FIM) or the /v1/chat/completions core (chat),
+        LOADED-ONLY: only an instance that already holds the model serves it; it never
+        parks in the admission queue, signals no demand and never loads or evicts, so
+        no loaded instance, or every loaded one at its cap, is 409
+        `portal.chat_suggest_not_ready`. Other upstream and admission failures keep the
+        core's own status and code (a 401 or 403 can be an upstream credential error, not
+        a session expiry). Billing is the core's: one usage row per suggestion for the
+        principal. Any method but POST is 405. See api-surface.md and 06-runtime-view.md
+        section 6.1.7.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatSuggestRequest' }
+      responses:
+        '200':
+          description: The suggestion, possibly empty.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [suggestion]
+                properties:
+                  suggestion:
+                    type: string
+                    description: One line to offer after the caret; empty when nothing useful is left.
+        '400':
+          description: >
+            The Error envelope: `request.invalid_json`, `suggest.model_required`,
+            `suggest.prefix_required` or `portal.chat_suggest_unavailable`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: >
+            The Error envelope: `auth.csrf_required` (a session cookie without
+            X-OP-CSRF) or `auth.insufficient_scope` (no gateway:use).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '405': { description: 'Any method other than POST (Allow: POST).' }
+        '409':
+          description: >
+            The Error envelope with code `portal.chat_suggest_not_ready`: no instance
+            holds the model (or every one is at its cap); nothing was loaded or queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413':
+          description: The Error envelope with code `request.body_too_large`; the body is over 64 KiB.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4423,7 +4646,9 @@ paths:
         none is held, 403 server.role_right_missing when only some are.
         409 server.role_in_use when ai is removed while the server has
         applications, or storage while the server is the source of a queued or
-        running storage job; 400 server.roles_empty or server.role_unknown;
+        running storage job; 409 files.server_in_use when storage is removed
+        while the server holds file areas (live or soft-deleted); 400
+        server.roles_empty or server.role_unknown;
         409 workload.module_disabled when workload is added while the workload
         module is off. Removing workload is never refused and deletes the
         server's workload kinds.
@@ -4444,8 +4669,10 @@ paths:
       storage, workload; an older row reads ai), workload (kinds with their
       effective state; only for a server with the workload role), gpu_legacy_vendor (the
       vendor an empty GPU vendor stands for on this server, omitted when none
-      is stored) and gpu_vendor_note (true while the legacy-vendor review note
-      is raised, omitted otherwise). Infrastructure sub-paths (energy,
+      is stored), gpu_vendor_note (true while the legacy-vendor review note
+      is raised, omitted otherwise) and files_allowed (bool, default false:
+      the opt-in that lets new file areas be placed on a storage server).
+      Infrastructure sub-paths (energy,
       admin-groups, agent-token POST/DELETE, certificate,
       https-switch-override, resource-groups, roles) need the right of every
       role the server carries: 404 when none is held, 403
@@ -4462,16 +4689,26 @@ paths:
     patch:
       tags: [portal]
       summary: Update a server
+      description: >
+        The body is in api-surface.md. It takes files_allowed (an omitted or
+        null value keeps the stored one). Clearing files_allowed while the
+        server holds file areas (live or soft-deleted) is 409
+        files.server_in_use.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
     delete:
       tags: [portal]
       summary: Delete a server
+      description: >
+        Deleting a server that holds file areas (live or soft-deleted) is 409
+        files.server_in_use; moving areas between servers is not in phase 1.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/servers/{id}/applications:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -8113,6 +8350,55 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
+  /api/admin/files/areas:
+    get:
+      tags: [portal]
+      summary: List every file area (admin)
+      description: >
+        {"data": [AdminFileArea]}, soft-deleted areas included. Owners, storage
+        servers and sizes only: no group or chat title and no file name. Scope
+        admin; not gated on the files module, so an admin can still see areas
+        while files are switched off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Every area
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/AdminFileArea' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/admin/files/areas/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    patch:
+      tags: [portal]
+      summary: Set the quota of a file area (admin)
+      description: >
+        Body {"quota_bytes"}: 0 is unlimited, a negative or missing value is 400
+        files.quota_invalid. The new limit is pushed to the area's storage server.
+        404 files.not_found for an unknown area. Scope admin; not gated on the
+        files module.
+      security: [{ bearerAuth: [], csrfHeader: [] }, { sessionCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [quota_bytes]
+              properties:
+                quota_bytes: { type: integer, format: int64, minimum: 0 }
+      responses:
+        '204': { description: Quota set (empty body) }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   # ── 4. System (scope `system` unless marked public) ───────────────────────
   /api/system/theme:
     get:
@@ -8220,6 +8506,18 @@ paths:
       either direction; on the PUT an omitted or null value keeps the stored
       one, a value outside 60 to 86400 is a 400
       system.workload_container_idle_timeout_invalid.
+      They also include the files module settings, always present in the GET,
+      with an omitted or null PUT value keeping the stored one: the boolean
+      files_enabled (default false; effective only while storage_enabled is
+      on, writable while storage is off), the string
+      files_default_storage_server (the storage server new areas are placed
+      on, "" = none; when it changes, or when files_enabled goes from off to
+      on, it must be "" or an existing server with the storage role and
+      files_allowed, else a 400 files.default_server_not_allowed) and the
+      integer files_user_area_quota_bytes (the quota of each new user area,
+      default 10737418240, 0 = unlimited; a negative value is a 400
+      files.quota_invalid). A PUT that changes the effective files state
+      republishes every server's transfer document.
     get:
       tags: [system]
       summary: System-wide settings (SMTP, NetBird, certificate gates, currency, …)
@@ -9434,6 +9732,17 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    FilesUnavailable:
+      description: >
+        The files feature refuses the operation -- the Error envelope carries the
+        stable code: storage.module_disabled while the storage master is off,
+        files.module_disabled while the files_enabled sub-switch is off,
+        files.key_required without a capture key or on a volatile store,
+        files.no_storage_server when no eligible default storage server is set,
+        or chat_groups.name_taken when a group name is already used.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     VendorAccountsUnavailable:
       description: >
         The vendor-accounts feature refuses the operation -- the Error envelope
@@ -9715,6 +10024,32 @@ components:
             Optional, trimmed: the language, forwarded as the speech request's top-level
             `language` (audio.cpp applies it per model and drops it for a model that takes
             none). Blank or absent is not sent on.
+    ChatSuggestRequest:
+      type: object
+      description: The body of POST /api/portal/chat-suggest. It names no chat.
+      required: [model, prefix]
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: The gateway model name of the suggestion model; blank is 400 `suggest.model_required`.
+        prefix:
+          type: string
+          description: The draft before the caret (an empty string is valid); a missing or non-string value is 400 `suggest.prefix_required`.
+        suffix:
+          type: string
+          description: The draft after the caret; optional.
+        history:
+          type: array
+          description: >
+            Optional, oldest first; the server keeps the last 6 entries and cuts each to
+            1 000 characters. Text only.
+          items:
+            type: object
+            required: [role, text]
+            properties:
+              role: { type: string, enum: [user, assistant] }
+              text: { type: string }
     ModelCapabilities:
       type: object
       description: >
@@ -11046,6 +11381,51 @@ components:
         threshold_five_hour_pct: { type: integer, minimum: 1, maximum: 100 }
         threshold_weekly_pct: { type: integer, minimum: 1, maximum: 100 }
         threshold_credits_pct: { type: integer, minimum: 1, maximum: 100 }
+    MyArea:
+      type: object
+      description: portal.MyAreaDTO, one of the caller's live file areas.
+      required: [id, root, scope, scope_ref, used_bytes, quota_bytes]
+      properties:
+        id: { type: string, description: 'far_ plus 32 lowercase hex characters.' }
+        root: { type: string, description: 'Where the area sits in a chat file tree: /me, /me/groups/<name> or /chat.' }
+        scope: { type: string, enum: [all, group, chat] }
+        scope_ref: { type: string, description: 'The chat group or chat id; empty for scope all.' }
+        used_bytes: { type: integer, format: int64, description: 'As last reported by the storage server.' }
+        quota_bytes: { type: integer, format: int64, description: '0 is unlimited.' }
+    ChatGroup:
+      type: object
+      description: portal.ChatGroupDTO.
+      required: [id, name, chat_ids]
+      properties:
+        id: { type: string, description: 'cgr_ plus 32 lowercase hex characters.' }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        chat_ids: { type: array, items: { type: string } }
+    ChatGroupNameRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, description: '1 to 80 characters, no control characters; trimmed.' }
+    ChatGroupChatsRequest:
+      type: object
+      required: [chat_ids]
+      properties:
+        chat_ids: { type: array, items: { type: string } }
+    AdminFileArea:
+      type: object
+      description: portal.AdminFileAreaDTO. Carries no group or chat title and no file name.
+      required: [id, owner_kind, owner_id, owner_name, scope, storage_server_id, storage_server_name, used_bytes, quota_bytes]
+      properties:
+        id: { type: string }
+        owner_kind: { type: string, enum: [user] }
+        owner_id: { type: string }
+        owner_name: { type: string }
+        scope: { type: string, enum: [all, group, chat] }
+        storage_server_id: { type: string }
+        storage_server_name: { type: string }
+        used_bytes: { type: integer, format: int64 }
+        quota_bytes: { type: integer, format: int64, description: '0 is unlimited.' }
+        usage_at: { type: string, format: date-time, description: 'When the usage was last reported; absent before the first report.' }
+        deleted_at: { type: string, format: date-time, description: 'Set while the area is soft-deleted.' }
     VendorAccountGroup:
       type: object
       description: portal.VendorAccountGroupDTO.

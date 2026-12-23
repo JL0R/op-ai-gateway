@@ -498,6 +498,7 @@ var vendorTargetMayBeZero = map[string]bool{
 	"CopilotCompletions":          true, // only a Copilot completion row's target sets it (copilotCompletionsTarget)
 	"DecisionEmulated":            true, // only an OpenAI subscription account emulating decisions sets it (#380), never an api-key target
 	"ServerID":                    true, // a vendor target has no on-prem server
+	"ApplicationID":               true, // no on-prem application
 	"MessagesMode":                true, // zero == translate (the OpenAI shape has no messages passthrough)
 	"OpportunisticMetrics":        true, // no per-app opportunistic-metrics toggle for a vendor
 	"ResponsesLiveTimingsEnabled": true, // llama.cpp-only timings injection; N/A for a vendor
@@ -530,6 +531,7 @@ var vendorAnthropicMessagesTargetMayBeZero = map[string]bool{
 	"CopilotCompletions":          true, // only a Copilot completion row's target sets it (copilotCompletionsTarget)
 	"DecisionEmulated":            true, // only an OpenAI subscription account emulating decisions sets it (#380), never an api-key target
 	"ServerID":                    true, // a vendor target has no on-prem server
+	"ApplicationID":               true, // no on-prem application
 	"ResponsesMode":               true, // zero == translate; Anthropic has no Responses surface
 	"OpportunisticMetrics":        true, // no per-app opportunistic-metrics toggle for a vendor
 	"ResponsesLiveTimingsEnabled": true, // llama.cpp-only timings injection; N/A for a vendor
@@ -560,6 +562,7 @@ var vendorOpenAICompatibleTargetMayBeZero = map[string]bool{
 	"CopilotCompletions":          true, // only a Copilot completion row's target sets it (copilotCompletionsTarget)
 	"DecisionEmulated":            true, // only an OpenAI subscription account emulating decisions sets it (#380), never an api-key target
 	"ServerID":                    true, // a vendor target has no on-prem server
+	"ApplicationID":               true, // no on-prem application
 	"ResponsesMode":               true, // zero == translate; the compat vendors never pass Responses through
 	"MessagesMode":                true, // zero == translate; the compat vendors never pass Messages through
 	"OpportunisticMetrics":        true, // no per-app opportunistic-metrics toggle for a vendor
@@ -586,6 +589,7 @@ var vendorDecisionTargetMayBeZero = map[string]bool{
 	"CopilotCompletions":          true, // only a Copilot completion row's target sets it (copilotCompletionsTarget)
 	"VendorGroupID":               true, // set only by the group resolver after it picks a member; an account-built target never carries it
 	"ServerID":                    true, // a vendor target has no on-prem server
+	"ApplicationID":               true, // no on-prem application
 	"ResponsesMode":               true, // zero == translate; a decision request is no Responses request
 	"MessagesMode":                true, // zero == translate (the OpenAI shape has no messages passthrough)
 	"OpportunisticMetrics":        true, // no per-app opportunistic-metrics toggle for a vendor

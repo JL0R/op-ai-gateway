@@ -227,6 +227,14 @@ const de = {
   chatIntro:
     'Chat mit den aktiven Gateway-Modellen — Antworten streamen live, mit Markdown und Bildanhängen.',
   chatModel: 'Modell',
+  chatSuggestModel: 'Prompt-Vorschläge',
+  chatSuggestOff: 'Aus',
+  chatSuggestFimMark: 'FIM',
+  chatSuggestNotLoaded: 'Modell nicht geladen – keine Vorschläge',
+  chatSuggestNotReady: 'Vorschlagsmodell gerade nicht verfügbar – keine Vorschläge',
+  chatSuggestModelGone: 'Gewähltes Modell hier nicht verfügbar',
+  chatSuggestError: (message: string) => `Vorschläge fehlgeschlagen: ${message}`,
+  errorChatSuggestUnavailable: 'Dieses Modell kann keine Prompt-Vorschläge machen.',
   chatStreamLabel: 'Chatverlauf',
   emptyChatMessage: 'Noch keine Nachrichten.',
   messageLabel: 'Nachricht',
@@ -4453,6 +4461,7 @@ const de = {
   serverPerfDiskUnresolved: 'Volume nicht ermittelt',
   serverPerfDiskKindStorageBinaries: 'Binaries (Storage)',
   serverPerfDiskKindStorageModels: 'Modelle (Storage)',
+  serverPerfDiskKindStorageAreas: 'Dateibereiche (Storage)',
   serverPerfDiskKindInstallBinaries: 'Binaries (Installation)',
   serverPerfDiskKindInstallModels: 'Modelle (Installation)',
   serverAvailability: 'Verfügbarkeit',
@@ -4943,6 +4952,7 @@ const de = {
   vendorUsageIntroSpend:
     'Verbrauch beim Anbieter: Anteil am Limit sowie das Credit-Kontingent des Tarifs, soweit der Anbieter es nennt. Das Credit-Kontingent wird nicht mit jeder Anfrage aktualisiert, sondern beim Öffnen dieser Ansicht (höchstens alle fünf Minuten), per Schaltfläche, beim Aktualisieren der Modelle und beim erneuten Verbinden des Kontos.',
   vendorUsageSpendLabel: 'Credit-Kontingent',
+  vendorUsageBudgetLabel: 'Budget',
   vendorUsageCredits: 'Credits',
   vendorUsageSpendNumber: (n: number) =>
     n.toLocaleString('de-DE', { maximumFractionDigits: 1, useGrouping: false }),
@@ -5073,6 +5083,47 @@ const de = {
   systemMirrorEnabledLabel: 'Paket-Mirror aktivieren',
   systemMirrorEnabledNote:
     'Spiegelt Paketquellen (pip, npm, apt, OCI …) auf Storage-Servern für Offline-Installationen. Nur wirksam, solange Storage aktiv ist.',
+  filesSettingsTitle: 'Dateibereiche',
+  filesEnabledLabel: 'Dateibereiche aktivieren',
+  filesEnabledNote:
+    'Verschlüsselte Dateibereiche für den Portal-Chat auf Storage-Servern. Nur wirksam, solange Storage aktiv ist; vorhandene Bereiche bleiben beim Ausschalten erhalten.',
+  filesDefaultServerLabel: 'Standard-Storage-Server',
+  filesDefaultServerNote:
+    'Hier werden neue Bereiche angelegt. Zur Auswahl stehen nur Storage-Server mit „Für Dateien erlaubt“.',
+  filesDefaultServerNone: 'Keiner',
+  filesSaveLabel: 'Dateieinstellungen speichern',
+  filesQuotaLabel: 'Kontingent in GiB',
+  filesQuotaNote:
+    'Ganze GiB; 0 bedeutet unbegrenzt. Für neue Nutzerbereiche; bestehende Bereiche ändern sich nicht.',
+  filesQuotaInvalid: 'Eine ganze Zahl von 0 an eingeben (0 = unbegrenzt).',
+  filesAreasTitle: 'Alle Dateibereiche',
+  filesAreasEmpty: 'Noch keine Dateibereiche.',
+  filesAreaColOwner: 'Besitzer',
+  filesAreaColScope: 'Geltungsbereich',
+  filesAreaColServer: 'Storage-Server',
+  filesAreaColUsed: 'Belegt',
+  filesAreaColQuota: 'Kontingent',
+  filesAreaColDeleted: 'Gelöscht am',
+  filesAreaScopeAll: 'Alle Chats',
+  filesAreaScopeGroup: 'Chat-Gruppe',
+  filesAreaScopeChat: 'Einzelner Chat',
+  filesAreaUnlimited: 'Unbegrenzt',
+  filesAreaEditQuota: 'Kontingent ändern',
+  filesAreaQuotaDialogTitle: 'Kontingent des Bereichs',
+  filesAreaQuotaSaved: 'Kontingent gespeichert.',
+  serverFilesAllowedLabel: 'Für Dateien erlaubt',
+  serverFilesAllowedHelp:
+    'Dieser Storage-Server darf verschlüsselte Dateibereiche halten. Abwählen geht nur, solange er keinen Bereich hält.',
+  portalChatsNeverRecorded: 'Portal-Chats werden nie aufgezeichnet.',
+  errorFilesModuleDisabled: 'Dateibereiche sind ausgeschaltet',
+  errorFilesKeyRequired:
+    'Dateibereiche brauchen einen Capture-Schlüssel und einen dauerhaften Speicher',
+  errorFilesServerInUse:
+    'Der Storage-Server hält noch Dateibereiche und kann nicht für Dateien gesperrt werden',
+  errorFilesDefaultServerNotAllowed:
+    'Der Standard-Storage-Server muss ein Storage-Server sein, der für Dateien erlaubt ist',
+  errorFilesQuotaInvalid: 'Das Kontingent muss eine ganze Zahl ab 0 sein',
+  errorFilesNotFound: 'Dateibereich nicht gefunden',
   systemWorkloadTitle: 'Workloads',
   systemWorkloadEnabledLabel: 'Workloads aktivieren',
   systemWorkloadEnabledNote:
@@ -7025,6 +7076,14 @@ const en: PortalMessages = {
   chatIntro:
     'Chat with the active gateway models — replies stream live, with Markdown and image attachments.',
   chatModel: 'Model',
+  chatSuggestModel: 'Prompt suggestions',
+  chatSuggestOff: 'Off',
+  chatSuggestFimMark: 'FIM',
+  chatSuggestNotLoaded: 'Model not loaded — no suggestions',
+  chatSuggestNotReady: 'Suggestion model not available right now — no suggestions',
+  chatSuggestModelGone: 'The chosen model is not available here',
+  chatSuggestError: (message: string) => `Suggestions failed: ${message}`,
+  errorChatSuggestUnavailable: 'This model cannot make prompt suggestions.',
   chatStreamLabel: 'Chat history',
   emptyChatMessage: 'No messages yet.',
   messageLabel: 'Message',
@@ -10856,6 +10915,7 @@ const en: PortalMessages = {
   serverPerfDiskUnresolved: 'Volume not resolved',
   serverPerfDiskKindStorageBinaries: 'Binaries (storage)',
   serverPerfDiskKindStorageModels: 'Models (storage)',
+  serverPerfDiskKindStorageAreas: 'File areas (storage)',
   serverPerfDiskKindInstallBinaries: 'Binaries (installation)',
   serverPerfDiskKindInstallModels: 'Models (installation)',
   serverAvailability: 'Availability',
@@ -11338,6 +11398,7 @@ const en: PortalMessages = {
   vendorUsageIntroSpend:
     'Usage at the provider: the share of the limit and the credit allowance of the plan, as far as the provider reports it. The credit allowance is not updated with every request, but when this view is opened (at most every five minutes), with the refresh button, when the models are refreshed and when the account is reconnected.',
   vendorUsageSpendLabel: 'Credit allowance',
+  vendorUsageBudgetLabel: 'Budget',
   vendorUsageCredits: 'Credits',
   vendorUsageSpendNumber: (n: number) =>
     n.toLocaleString('en-US', { maximumFractionDigits: 1, useGrouping: false }),
@@ -11463,6 +11524,46 @@ const en: PortalMessages = {
   systemMirrorEnabledLabel: 'Enable package mirror',
   systemMirrorEnabledNote:
     'Mirrors package sources (pip, npm, apt, OCI …) on storage servers for offline installs. Only takes effect while storage is enabled.',
+  filesSettingsTitle: 'File areas',
+  filesEnabledLabel: 'Enable file areas',
+  filesEnabledNote:
+    'Encrypted file areas for the portal chat on storage servers. Only takes effect while storage is enabled; existing areas are kept when it is switched off.',
+  filesDefaultServerLabel: 'Default storage server',
+  filesDefaultServerNote:
+    'New areas are created here. Only storage servers marked "Allowed for files" are offered.',
+  filesDefaultServerNone: 'None',
+  filesSaveLabel: 'Save file settings',
+  filesQuotaLabel: 'Quota in GiB',
+  filesQuotaNote:
+    'Whole GiB; 0 means unlimited. Applies to new user areas; existing areas are unchanged.',
+  filesQuotaInvalid: 'Enter a whole number from 0 (0 = unlimited).',
+  filesAreasTitle: 'All file areas',
+  filesAreasEmpty: 'No file areas yet.',
+  filesAreaColOwner: 'Owner',
+  filesAreaColScope: 'Scope',
+  filesAreaColServer: 'Storage server',
+  filesAreaColUsed: 'Used',
+  filesAreaColQuota: 'Quota',
+  filesAreaColDeleted: 'Deleted at',
+  filesAreaScopeAll: 'All chats',
+  filesAreaScopeGroup: 'Chat group',
+  filesAreaScopeChat: 'Single chat',
+  filesAreaUnlimited: 'Unlimited',
+  filesAreaEditQuota: 'Edit quota',
+  filesAreaQuotaDialogTitle: 'Area quota',
+  filesAreaQuotaSaved: 'Quota saved.',
+  serverFilesAllowedLabel: 'Allowed for files',
+  serverFilesAllowedHelp:
+    'This storage server may hold encrypted file areas. It can only be switched off while the server holds no area.',
+  portalChatsNeverRecorded: 'Portal chats are never recorded.',
+  errorFilesModuleDisabled: 'File areas are switched off',
+  errorFilesKeyRequired: 'File areas need a capture key and a persistent store',
+  errorFilesServerInUse:
+    'The storage server still holds file areas and cannot be blocked for files',
+  errorFilesDefaultServerNotAllowed:
+    'The default storage server must be a storage server that is allowed for files',
+  errorFilesQuotaInvalid: 'The quota must be a whole number from 0',
+  errorFilesNotFound: 'File area not found',
   systemWorkloadTitle: 'Workloads',
   systemWorkloadEnabledLabel: 'Enable workloads',
   systemWorkloadEnabledNote:

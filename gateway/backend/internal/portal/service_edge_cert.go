@@ -1170,6 +1170,7 @@ server {
     proxy_set_header X-OP-Server-Override "";
     proxy_set_header X-OP-Server-Override-Force "";
     proxy_set_header X-OP-MCP-Source "";
+    proxy_set_header X-OP-Portal-Chat "";
     proxy_buffering off;
     proxy_read_timeout 3600s;
 
@@ -1205,6 +1206,7 @@ server {
         proxy_set_header X-OP-Server-Override "";
         proxy_set_header X-OP-Server-Override-Force "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_buffering off;
         proxy_read_timeout 3600s;
     }
@@ -1229,6 +1231,7 @@ server {
         proxy_set_header X-OP-Server-Override "";
         proxy_set_header X-OP-Server-Override-Force "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_buffering off;
         proxy_read_timeout 3600s;
     }
@@ -1255,6 +1258,7 @@ server {
         proxy_set_header X-OP-Server-Override "";
         proxy_set_header X-OP-Server-Override-Force "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_buffering off;
         proxy_read_timeout 3600s;
     }
@@ -1294,6 +1298,7 @@ server {
         proxy_set_header X-OP-Server-Override "";
         proxy_set_header X-OP-Server-Override-Force "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_buffering off;
         proxy_request_buffering off;
         client_max_body_size 0;
@@ -1313,6 +1318,7 @@ server {
         proxy_set_header X-OP-Server-Override "";
         proxy_set_header X-OP-Server-Override-Force "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_buffering off;
         proxy_request_buffering off;
         client_max_body_size 0;

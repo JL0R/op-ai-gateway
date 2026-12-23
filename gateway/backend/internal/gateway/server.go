@@ -16,6 +16,7 @@ import (
 	"op-ai-gateway/internal/account"
 	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/certissue"
@@ -513,13 +514,18 @@ type Server struct {
 	// LastUsedModelWriter mirrors ServerDeps.LastUsedModelWriter — see its doc.
 	LastUsedModelWriter func(ctx context.Context, tokenID, model string) error
 	Portal              portal.API
-	agentBinaryDir      string
-	Account             account.API
-	CookieSecure        bool
-	SessionMaxAge       time.Duration
-	PublicURL           string
-	trustedProxyHops    int
-	streamIdleTimeout   time.Duration
+	// Areas reads and writes the encrypted file areas on storage servers.
+	// New builds it when a portal is set (nil otherwise); its resolver is
+	// Portal.AreaAccess and its transport areaHTTPClient. Close it at
+	// shutdown to stop its subscriptions.
+	Areas             *areas.Client
+	agentBinaryDir    string
+	Account           account.API
+	CookieSecure      bool
+	SessionMaxAge     time.Duration
+	PublicURL         string
+	trustedProxyHops  int
+	streamIdleTimeout time.Duration
 	// pushRuntimeConfigTimeout bounds the store read of each push pass
 	// (pushRuntimeConfigPass). A per-instance field, not a package var, so a
 	// `-race` test can shrink its own without writing memory a push worker
@@ -1586,6 +1592,9 @@ func New(deps ServerDeps) *Server {
 				s.imageEditBodyLimit(), time.Now, s.mcpRemoteOptions(deps.Routes, s.mcpMinter), s.approveAgentToolCall)
 		}
 	}
+	if deps.Portal != nil {
+		s.Areas = areas.New(areas.Options{Resolve: s.resolveArea, HTTP: s.areaHTTPClient})
+	}
 	s.agentRuns = newAgentRunRegistry()
 	if deps.Portal != nil && deps.Routes != nil {
 		s.AgentHub = acphub.New(s.newAgentHubDeps())
@@ -2064,10 +2073,17 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/transcription-live", s.handleLiveTranscription)
 	s.mux.HandleFunc("/api/portal/voice-chat-ticket", s.handlePortalVoiceChatTicket)
 	s.mux.HandleFunc("/api/portal/voice-chat-synth", s.handlePortalVoiceChatSynth)
+	s.mux.HandleFunc("/api/portal/chat-suggest", s.handlePortalChatSuggest)
 	s.mux.HandleFunc("/api/portal/voice-chat", s.handleVoiceChat)
 	s.mux.HandleFunc("/api/portal/model-group-servers", s.handlePortalModelGroupServers)
 	s.mux.HandleFunc("/api/portal/servers", s.handlePortalServers)
 	s.mux.HandleFunc("/api/portal/storage/enabled", s.handlePortalStorageModuleEnabled)
+	s.mux.HandleFunc("/api/portal/files/enabled", s.handlePortalFilesModuleEnabled)
+	s.mux.HandleFunc(pathPortalFilesAreas, s.handlePortalFilesAreas)
+	s.mux.HandleFunc(pathPortalChatGroups, s.handlePortalChatGroups)
+	s.mux.HandleFunc(pathPortalChatGroups+"/", s.handlePortalChatGroupItem)
+	s.mux.HandleFunc(pathAdminFilesAreas, s.handleAdminFileAreas)
+	s.mux.HandleFunc(pathAdminFilesAreas+"/", s.handleAdminFileAreaItem)
 	s.mux.HandleFunc("/api/portal/workload/enabled", s.handlePortalWorkloadModuleEnabled)
 	s.mux.HandleFunc("/api/portal/mcp/enabled", s.handlePortalMcpModuleEnabled)
 	s.mux.HandleFunc("/api/portal/agents/enabled", s.handlePortalAgentsModuleEnabled)

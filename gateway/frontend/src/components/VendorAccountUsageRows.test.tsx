@@ -234,6 +234,30 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
   });
 
+  describe(`VendorAccountUsageRows Anthropic budget [${locale}]`, () => {
+    // A budget-billed Claude account: no window, only the share of the usage budget
+    // used and the end of its period, learned from the response headers.
+    const budget = makeUsage({
+      five_hour_pct: -1,
+      five_hour_reset_at: null,
+      weekly_pct: -1,
+      weekly_reset_at: null,
+      spend_used_pct: 61,
+      spend_reset_at: at(9 * DAY),
+    });
+
+    it('shows the budget share as a "Budget" bar with its reset, not as credits', () => {
+      render(<VendorAccountUsageRows t={t} usage={budget} now={NOW} vendor="anthropic" />);
+
+      const bar = screen.getByRole('progressbar', { name: t.vendorUsageBudgetLabel });
+      expect(bar).toHaveAttribute('aria-valuenow', '61');
+      expect(screen.getByText(t.vendorUsagePercentUsed(61))).toBeInTheDocument();
+      expect(screen.getByText(t.vendorUsageResetsIn('9 d'))).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorUsageSpendLabel)).not.toBeInTheDocument();
+      expect(screen.getAllByRole('progressbar')).toHaveLength(1);
+    });
+  });
+
   describe(`VendorAccountUsageRows GitHub Copilot [${locale}]`, () => {
     function renderCopilot(usage: VendorAccountUsage) {
       return render(

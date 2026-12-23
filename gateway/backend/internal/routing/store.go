@@ -298,6 +298,10 @@ type AIServer struct {
 	// by CreateAIServer and afterwards only by SetServerUserAgentsAllowed,
 	// never by UpdateAIServer. Routing never reads it.
 	UserAgentsAllowed bool
+	// FilesAllowed (migration 161) lets the server hold file areas (it also
+	// needs the storage role). Default false. Written by CreateAIServer and
+	// UpdateAIServer like the other booleans. Routing never reads it.
+	FilesAllowed bool
 	// RPCMemberEnabled offers the server as an automatic llama.cpp RPC
 	// cluster member (migration 103).
 	RPCMemberEnabled bool
@@ -507,7 +511,8 @@ type VendorAccountModel struct {
 //
 // The Spend* fields and CreditStatus (migration 84, #195) carry the Business-plan
 // spend control and the credit state the active Codex usage fetch reports; the
-// passive header scrape never sets them. The vendor's amounts (SpendLimit,
+// passive header scrape sets only SpendUsedPct and SpendResetAt, and only from an
+// Anthropic usage budget's overage headers. The vendor's amounts (SpendLimit,
 // SpendUsed, SpendRemaining) are kept as the raw strings it sent, never parsed to
 // a float, so the unit (SpendUnit, for example "credit") and the exact digits
 // survive. They use the same unknown sentinels as the windows above: "" for a
@@ -739,7 +744,7 @@ type TelemetrySample struct {
 
 // DiskSample is one volume of a telemetry sample. Dirs holds only the wire kind
 // names (storage_binaries, storage_models, install_binaries, install_models,
-// storage_mirror), never paths. Volume is the mount point / drive, or
+// storage_mirror, storage_areas), never paths. Volume is the mount point / drive, or
 // "unresolved:<kind>" when the agent could not resolve it.
 // ReadBytes/WriteBytes are cumulative device counters (nil = unknown);
 // consumers derive rates.

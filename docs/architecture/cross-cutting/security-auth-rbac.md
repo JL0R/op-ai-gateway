@@ -152,6 +152,7 @@ principal, or the internal loopback all eventually resolve into. Key fields:
 | `ClaudeEffortCompatibility` | the **retired** opt-in (default off): no code on the request path reads it any more, because per-model reasoning levels replaced it ([API Compatibility & Inference §9.2](compatibility-and-inference.md#92-per-model-reasoning-levels)); the field is still accepted, stored and returned, and still **management-only** to set — see [below](#claude-code-effort-compatibility-is-a-management-only-setting) |
 | `AllowedModels` | non-empty only on a service token; a per-model allowlist (empty = every model) |
 | `LogCommunication`, `Secret` | this principal's opt-in/secret-visibility flags for [payload capture](#14-capture-redaction-of-sensitive-headers) |
+| `PortalChat` | a privacy marker, not a grant: the principal acts for the portal chat (a portal session, or the run token of a portal-started agent session) and is **never captured**; never stored on a token record |
 | `ProjectID` | usage-attribution project, user tokens only |
 | `ServerOverride`, `ServerOverrideForceUnreachable` | pins every request from this token onto one AI server, bypassing normal routing |
 
@@ -1610,11 +1611,23 @@ is the gateway path `/api/portal/chat-blobs/{id}`
 ## 14. Capture redaction of sensitive headers
 
 Payload capture (opt-in per token via `LogCommunication`, or forced globally
-by the `capture_override` system setting) stores the request/response
+by the `capture_override` system setting; **never for a portal chat**, see below) stores the request/response
 exchange for later review in the portal. Before anything is persisted,
 `internal/gateway/capture.go` redacts the **request** headers most likely to
 carry a live credential — matched case-insensitively since `net/http`
 canonicalizes header casing:
+
+**Portal chats are never captured** ([ADR-183](../09-architecture-decisions.md#adr-183--portal-chats-are-never-captured)).
+`capturingEnabled` refuses a `PortalChat` principal first, whatever the token flag, the override or the global
+switch say: a portal session, and the run token of an agent session started from the portal. Bearer and API-token
+callers of the same endpoints, and service tokens, keep their capture rules. The loopback header
+`X-OP-Portal-Chat` counts only with the internal secret and is blanked by nginx. The per-user chat
+`log_communication` option is ignored (reset by migration 161). Usage metadata is still recorded
+([File Areas §11](file-areas.md#11-captures)).
+
+**The admin sees file-area metadata only.** `GET /api/admin/files/areas` returns owners, storage servers, sizes,
+quotas and timestamps, never a chat or group title, a file name or content; an admin has no other access to an
+area ([File Areas §8](file-areas.md#8-placement-quotas-and-the-admin-view)).
 
 | Header | Why it is redacted |
 |---|---|

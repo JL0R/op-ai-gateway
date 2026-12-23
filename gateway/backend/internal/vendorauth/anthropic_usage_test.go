@@ -6,7 +6,9 @@ package vendorauth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -99,5 +101,66 @@ func TestFetchAnthropicSubscriptionUsageUnusableAnswers(t *testing.T) {
 				t.Fatalf("err = %v, want a non-rate-limit error", err)
 			}
 		})
+	}
+}
+
+// TestFetchAnthropicSubscriptionUsageNoWindowDescribesTheShape: an answer without
+// a readable window (a budget-billed account's, whose shape this project has not
+// seen) describes its SHAPE in the error so the Debug log tells what the vendor
+// sent: every field name with its JSON type, objects and arrays (by their first
+// element) opened up to three levels, sorted -- never a value, and no name that is
+// not a plain snake_case identifier (it could otherwise smuggle vendor text into
+// the log).
+func TestFetchAnthropicSubscriptionUsageNoWindowDescribesTheShape(t *testing.T) {
+	body := `{
+	  "seven_day": null,
+	  "five_hour": null,
+	  "extra_usage": {"is_enabled": true, "monthly_limit": 123456, "currency": "EUR"},
+	  "limits": [{"kind": "spend", "window": {"resets_at": "2027-01-01T00:00:00Z", "deep": {"deeper": 1}}}, {"other": 2}],
+	  "indicator": false,
+	  "empty": [],
+	  "Not A Name!": "secret-value"
+	}`
+	client, _ := newProbeClient(t, respondWith(http.StatusOK, body))
+
+	_, err := FetchAnthropicSubscriptionUsage(context.Background(), client, probeSecret)
+	if err == nil {
+		t.Fatal("err = nil, want a no-readable-window error")
+	}
+	const want = "vendorauth: usage answer carried no readable window (shape: " +
+		"empty[0], " +
+		"extra_usage{currency:string, is_enabled:bool, monthly_limit:number}, " +
+		"five_hour:null, " +
+		"indicator:bool, " +
+		"limits[2]{kind:string, window{deep:object, resets_at:string}}, " +
+		"seven_day:null)"
+	if err.Error() != want {
+		t.Fatalf("err = %q\nwant  %q", err.Error(), want)
+	}
+	for _, leak := range []string{"123456", "EUR", "secret-value", "2027", "Not A Name"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Fatalf("err %q carries the value %q", err.Error(), leak)
+		}
+	}
+}
+
+// TestUsageBodyShapeIsBounded: a body with very many fields is cut off with a
+// marker instead of growing the log line without bound.
+func TestUsageBodyShapeIsBounded(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("{")
+	for i := range 500 {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `"f%03d": 1`, i)
+	}
+	b.WriteString("}")
+	got := usageBodyShape([]byte(b.String()))
+	if !strings.HasSuffix(got, ", ...") {
+		t.Fatalf("shape does not end in the cut-off marker: %q", got[len(got)-40:])
+	}
+	if n := strings.Count(got, ":number"); n != maxUsageShapeEntries {
+		t.Fatalf("listed %d entries, want %d", n, maxUsageShapeEntries)
 	}
 }

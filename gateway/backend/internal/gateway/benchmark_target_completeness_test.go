@@ -37,6 +37,9 @@ var benchmarkOmits = map[string]bool{
 	// No ActiveRequest is registered and no InferenceEvent emitted on the benchmark
 	// stream (streamOnce -> CompleteStream), so nothing reads Target.ServerID here.
 	"ServerID": true,
+	// ApplicationID is read only by resolveTarget's dispatch mark for the loaded-only
+	// read (noteDispatch); a benchmark target is built here, never resolved there.
+	"ApplicationID": true,
 	// Target.APIFlavor is an affinity/dispatch input with no reader on the
 	// CompleteStream path (dispatch keys on Provider); the benchmark's directly built
 	// request needs no flavor.

@@ -42,6 +42,13 @@ type Token struct {
 	ModelOverrideRules map[string]ModelOverrideRule
 	LogCommunication   bool
 	Secret             bool
+	// PortalChat marks a principal that acts for the portal chat: the gateway's
+	// own loopback run of a portal chat turn, and an agent run token of a
+	// session started from the portal. Its traffic is never captured
+	// (Server.capturingEnabled refuses it before every other check); usage
+	// metadata is kept. It is a privacy marker only: it grants no access and no
+	// authorisation check may read it. It is never stored on a token record.
+	PortalChat bool
 	// VendorAccess is the token's vendor-account (Anbieter) access policy, mirrored
 	// from store.TokenRecord.VendorProviderAccess. Zero value (All=false, no
 	// accounts) = no vendor access.

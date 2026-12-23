@@ -151,8 +151,8 @@ func TestSessionPrincipalInheritsChatFlags(t *testing.T) {
 	if on.UserID != "usr_1" {
 		t.Fatalf("UserID = %q, want usr_1", on.UserID)
 	}
-	if !on.LogCommunication || !on.Secret {
-		t.Fatalf("session principal must inherit profile chat flags, got log=%v secret=%v", on.LogCommunication, on.Secret)
+	if on.LogCommunication || !on.Secret {
+		t.Fatalf("session principal must inherit the secret flag only (never log_communication), got log=%v secret=%v", on.LogCommunication, on.Secret)
 	}
 
 	off := sessionPrincipal(store.User{ID: "usr_2", Role: "user"}, false)
@@ -774,8 +774,8 @@ func TestPortalChatSettingsUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load user: %v", err)
 	}
-	if !user.ChatLogCommunication || !user.ChatSecret {
-		t.Fatalf("chat flags not persisted: %+v", user)
+	if user.ChatLogCommunication || !user.ChatSecret {
+		t.Fatalf("chat flags not persisted (log_communication is ignored, secret stored): %+v", user)
 	}
 
 	// Toggling back to false persists false too.
@@ -885,8 +885,8 @@ func TestPortalChatSettingsUpdateNonElevatedSystemAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load user: %v", err)
 	}
-	if !user.ChatLogCommunication || !user.ChatSecret {
-		t.Fatalf("chat flags not persisted: %+v", user)
+	if user.ChatLogCommunication || !user.ChatSecret {
+		t.Fatalf("chat flags not persisted (log_communication is ignored, secret stored): %+v", user)
 	}
 }
 

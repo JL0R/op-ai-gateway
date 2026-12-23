@@ -3853,6 +3853,52 @@ describe('ServerList managed_runtime_only control', () => {
       screen.getByRole('checkbox', { name: t.serverManagedRuntimeOnlyLabel }),
     ).toBeInTheDocument();
   });
+
+  describe('files_allowed checkbox', () => {
+    const storageServer = (allowed: boolean): PortalServer =>
+      ({
+        ...makeServer('srv-f', 'healthy'),
+        roles: ['storage'],
+        files_allowed: allowed,
+      }) as PortalServer;
+
+    it('is not shown for a server without the storage role', async () => {
+      renderForm(managedApi(), [makeServer('srv-f', 'healthy')]);
+      await openEditForm();
+      expect(
+        screen.queryByRole('checkbox', { name: t.serverFilesAllowedLabel }),
+      ).not.toBeInTheDocument();
+    });
+
+    it('opting in sends files_allowed: true and an untouched save omits it', async () => {
+      const server = storageServer(false);
+      const updateServer = echoUpdate(server);
+      renderForm(managedApi({ updateServer }), [server]);
+      await openEditForm();
+      const box = screen.getByRole('checkbox', { name: t.serverFilesAllowedLabel });
+      expect(box).not.toBeChecked();
+      expect(box).toHaveAccessibleDescription(t.serverFilesAllowedHelp);
+      fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
+      await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
+      expect(updateServer.mock.calls[0][1]).not.toHaveProperty('files_allowed');
+    });
+
+    it('opting out sends an explicit false and shows the localized server_in_use refusal', async () => {
+      const server = storageServer(true);
+      const updateServer = vi.fn(async () => {
+        throw new PortalApiError(409, 'files.server_in_use', 'raw');
+      });
+      renderForm(managedApi({ updateServer }), [server]);
+      await openEditForm();
+      fireEvent.click(screen.getByRole('checkbox', { name: t.serverFilesAllowedLabel }));
+      fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
+      await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
+      expect(
+        (updateServer.mock.calls as unknown as [string, UpdateServerRequest][])[0][1].files_allowed,
+      ).toBe(false);
+      expect(await screen.findByText(new RegExp(t.errorFilesServerInUse))).toBeInTheDocument();
+    });
+  });
 });
 
 // Storage servers: server roles (ai / storage), the storage section of the

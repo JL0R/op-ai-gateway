@@ -148,6 +148,13 @@ export type SystemSettings = {
   // The package-mirror sub-switch, the RAW stored value (it only takes effect while
   // storage_enabled is on; the portal probe reports the effective one).
   mirror_enabled: boolean;
+  // The files MODULE sub-switch as stored (off by default; it only takes effect
+  // while storage_enabled is on), the id of the storage server new areas are
+  // placed on ("" = none) and the quota of a new user area in bytes (0 =
+  // unlimited). Optional so older fixtures compile.
+  files_enabled?: boolean;
+  files_default_storage_server?: string;
+  files_user_area_quota_bytes?: number;
   // Anthropic prompt caching flag, off by default (opt-in, experimental). While on,
   // the gateway's Anthropic translate path places cache_control breakpoints so
   // repeated context is billed at cache rates.
@@ -612,6 +619,11 @@ export function systemApi(fetcher: Fetcher) {
       // 400 system.workload_container_idle_timeout_invalid outside 60..86400.
       workload_container_idle_timeout_seconds?: number;
       mirror_enabled?: boolean;
+      // 400 files.default_server_not_allowed (the server is not storage-role or not
+      // files_allowed) and files.quota_invalid (negative quota).
+      files_enabled?: boolean;
+      files_default_storage_server?: string;
+      files_user_area_quota_bytes?: number;
       anthropic_prompt_caching_enabled?: boolean;
       vendor_account_routing_mode?: VendorAccountRoutingMode;
       // Omitted keeps the stored value, "" resets to the built-in default.

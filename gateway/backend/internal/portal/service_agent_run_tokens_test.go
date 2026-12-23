@@ -243,3 +243,32 @@ func TestRunTokenStoredSealed(t *testing.T) {
 		t.Fatalf("RunTokenPlain without key = %v", err)
 	}
 }
+
+func TestPortalOriginRunTokenIsPortalChat(t *testing.T) {
+	for _, tc := range []struct {
+		origin string
+		want   bool
+	}{
+		{routing.AgentOriginPortal, true},
+		{routing.AgentOriginACP, false},
+		{routing.AgentOriginTask, false},
+	} {
+		x := newRunTokenFixture(t)
+		x.sess.ID = "ags_" + strings.Repeat("b", 32)
+		x.sess.Origin = tc.origin
+		if _, err := x.s.routes.CreateAgentSession(x.ctx, x.sess); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := x.s.MintRunToken(x.ctx, x.sess, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := x.s.ResolveRunToken(x.ctx, tok)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.origin, err)
+		}
+		if got.PortalChat != tc.want {
+			t.Fatalf("origin %s: PortalChat = %v, want %v", tc.origin, got.PortalChat, tc.want)
+		}
+	}
+}

@@ -12,6 +12,7 @@ import { Panel } from './shared/Panel';
 import { SelectField } from './shared/SelectField';
 import { Field } from './shared/Field';
 import { PriceListPanel } from './PriceListPanel';
+import { FilesSettingsSection } from './FilesSettingsSection';
 import { useToast } from './shared/ToastProvider';
 import { availableUnits, fromEur, toEur, type CurrencyUnit } from '../currency';
 import type { VendorAccountRoutingMode } from '../api';
@@ -56,6 +57,9 @@ export function SystemSettings({
     | 'uploadPriceList'
     | 'resetPriceList'
     | 'getPriceListModels'
+    | 'listStorageServers'
+    | 'listAdminAreas'
+    | 'setAdminAreaQuota'
   >;
   onSaved?: () => void;
 }>) {
@@ -497,6 +501,7 @@ export function SystemSettings({
                 label={t.captureEnabledLabel}
               />
               <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.captureEnabledNote}</FormHelperText>
+              <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.portalChatsNeverRecorded}</FormHelperText>
             </Box>
             <Box>
               <FormControlLabel
@@ -651,6 +656,16 @@ export function SystemSettings({
               />
               <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.systemMirrorEnabledNote}</FormHelperText>
             </Box>
+            <FilesSettingsSection
+              t={t}
+              api={api}
+              settings={settings}
+              storageEnabled={storageEnabled}
+              onSaved={(updated) => {
+                setSettings(updated);
+                onSaved?.();
+              }}
+            />
           </Stack>
         </Panel>
 

@@ -27,6 +27,15 @@ import (
 // "secondary" (weekly) window, each with its own unix-epoch reset, plus a raw
 // credit-balance string. Both are normalized onto VendorAccountUsage's 0..100
 // percent scale (-1 = unknown) and five-hour/weekly slots.
+//
+// An Anthropic account billed against a usage budget (an Enterprise plan on API
+// billing) sends no 5h/7d window at all: its only figure is the overage family, a
+// 0..1 "overage-utilization" (the budget share used) with its own "overage-reset"
+// (the end of the budget period) and the representative claim "overage". That pair
+// fills the snapshot's spend-control percent and reset (SpendUsedPct,
+// SpendResetAt); the vendor names no amount, so the spend amounts stay unknown. On a
+// window plan (Pro / Max) the same family describes the optional extra usage, so it
+// is read only from a response that carries no 5h/7d utilization.
 const (
 	hdrAnthropicFiveHourUtil  = "anthropic-ratelimit-unified-5h-utilization"
 	hdrAnthropicWeeklyUtil    = "anthropic-ratelimit-unified-7d-utilization"
@@ -36,9 +45,13 @@ const (
 	// currently binding), named by hdrAnthropicClaim.
 	hdrAnthropicReset = "anthropic-ratelimit-unified-reset"
 	hdrAnthropicClaim = "anthropic-ratelimit-unified-representative-claim"
+	// The usage budget (see above): its used share and its period's reset.
+	hdrAnthropicBudgetUtil  = "anthropic-ratelimit-unified-overage-utilization"
+	hdrAnthropicBudgetReset = "anthropic-ratelimit-unified-overage-reset"
 
 	anthropicClaimFiveHour = "five_hour"
 	anthropicClaimSevenDay = "seven_day"
+	anthropicClaimOverage  = "overage"
 
 	hdrCodexPrimaryPct     = "x-codex-primary-used-percent"
 	hdrCodexPrimaryReset   = "x-codex-primary-reset-at"
@@ -97,7 +110,7 @@ func parseVendorAccountUsage(provider, accountID string, h http.Header, now time
 		AccountID:    accountID,
 		FiveHourPct:  -1, // unknown until a header says otherwise
 		WeeklyPct:    -1,
-		SpendUsedPct: -1, // the response headers never carry spend control: unknown, so the merge keeps the stored one
+		SpendUsedPct: -1, // unknown unless an Anthropic budget header says otherwise, so the merge keeps the stored one
 		UpdatedAt:    now,
 	}
 	// Normalize the OpenAI subscription provider to the OpenAI vendor case: both
@@ -119,7 +132,8 @@ func parseVendorAccountUsage(provider, accountID string, h http.Header, now time
 
 // scrapeAnthropicUsage fills the Anthropic rate-limit fields from the (lower-cased)
 // response headers and reports whether any were present. Anthropic utilization is a
-// 0..1 fraction, scaled to percent here.
+// 0..1 fraction, scaled to percent here; the budget's (overage) utilization lands in
+// SpendUsedPct, its reset in SpendResetAt.
 func scrapeAnthropicUsage(hdr map[string]string, snapshot *routing.VendorAccountUsage) bool {
 	found := false
 	if pct, ok := parseScaledPercent(hdr[hdrAnthropicFiveHourUtil], 100); ok {
@@ -130,11 +144,19 @@ func scrapeAnthropicUsage(hdr map[string]string, snapshot *routing.VendorAccount
 		snapshot.WeeklyPct = pct
 		found = true
 	}
+	// The overage family is a usage budget only on a plan without windows; beside a
+	// window (Pro / Max) it describes the optional extra usage and is left out.
+	budgetPlan := snapshot.FiveHourPct < 0 && snapshot.WeeklyPct < 0
+	if pct, ok := parseScaledPercent(hdr[hdrAnthropicBudgetUtil], 100); ok && budgetPlan {
+		snapshot.SpendUsedPct = pct
+		found = true
+	}
 	fiveReset, hasFiveReset := parseEpochSeconds(hdr[hdrAnthropicFiveHourReset])
 	weekReset, hasWeekReset := parseEpochSeconds(hdr[hdrAnthropicWeeklyReset])
-	// The top-level reset only fills a window whose own reset is absent, and only
-	// for the window the representative claim names; without a claim it is
-	// ambiguous and is ignored.
+	budgetReset, hasBudgetReset := parseEpochSeconds(hdr[hdrAnthropicBudgetReset])
+	// The top-level reset only fills a slot whose own reset is absent, and only for
+	// the slot the representative claim names; without a claim it is ambiguous and
+	// is ignored.
 	if top, ok := parseEpochSeconds(hdr[hdrAnthropicReset]); ok {
 		switch hdr[hdrAnthropicClaim] {
 		case anthropicClaimFiveHour:
@@ -145,6 +167,10 @@ func scrapeAnthropicUsage(hdr map[string]string, snapshot *routing.VendorAccount
 			if !hasWeekReset {
 				weekReset, hasWeekReset = top, true
 			}
+		case anthropicClaimOverage:
+			if !hasBudgetReset {
+				budgetReset, hasBudgetReset = top, true
+			}
 		}
 	}
 	if hasFiveReset {
@@ -154,6 +180,11 @@ func scrapeAnthropicUsage(hdr map[string]string, snapshot *routing.VendorAccount
 	if hasWeekReset {
 		snapshot.WeeklyResetAt = &weekReset
 		found = true
+	}
+	// A budget reset says nothing on its own (the budget share is the figure), so it
+	// is kept only beside a readable utilization.
+	if hasBudgetReset && snapshot.SpendUsedPct >= 0 {
+		snapshot.SpendResetAt = &budgetReset
 	}
 	return found
 }

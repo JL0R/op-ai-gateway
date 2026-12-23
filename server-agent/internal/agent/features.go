@@ -88,6 +88,10 @@ const sinceWorkloadAgent = "0.38.0"
 // branch's single MINOR bump.
 const sinceAgentFollowups = "0.39.0"
 
+// sinceAreaStore is the release that shipped the file-area store
+// (storage_areas_dir, the transfer document's areas section).
+const sinceAreaStore = "0.40.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -733,7 +737,18 @@ var Features = []Feature{
 	//
 	// Since is 0.39.0 (the agent workloads follow-ups bump).
 	{Name: FeatureInstanceMask, Since: sinceAgentFollowups},
+	// area_store: this agent stores encrypted file areas (chunks and an
+	// append-only journal per area) in storage_areas_dir and serves them to
+	// the gateway and to area clients; the transfer document's storage.areas
+	// section grants areas and keys, the report's areas lists their usage.
+	// Declared only when storage_areas_dir is configured.
+	//
+	// Since is 0.40.0 (the file areas bump).
+	{Name: FeatureAreaStore, Since: sinceAreaStore},
 }
+
+// FeatureAreaStore names the area_store feature (see its registry entry).
+const FeatureAreaStore = "area_store"
 
 // FeatureStorageVersions names the storage_versions feature (see its
 // registry entry): versioned models, binary variants and platforms.
@@ -881,13 +896,13 @@ func FeatureNames() []string {
 // declaredFeatureNames is FeatureNames without the features whose role is
 // not configured: mirror_serve, mirror_cache_list and mirror_sync without
 // the serve role, mirror_client and mirror_oci_ports without the client
-// role, install_dedup_hardlinks without the local opt-in. Every other
-// registry entry is declared unconditionally.
-func declaredFeatureNames(serve, client, dedup bool) []string {
+// role, install_dedup_hardlinks without the local opt-in, area_store without
+// storage_areas_dir. Every other registry entry is declared unconditionally.
+func declaredFeatureNames(serve, client, dedup, areas bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
 		serveOnly := name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync
 		clientOnly := name == FeatureMirrorClient || name == FeatureMirrorOCIPorts
-		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup)
+		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup) || (name == FeatureAreaStore && !areas)
 	})
 }
 
@@ -896,7 +911,8 @@ func declaredFeatureNames(serve, client, dedup bool) []string {
 // the only per-host part is which of the conditional mirror features
 // (mirror_serve, mirror_cache_list and mirror_sync with the serve role,
 // mirror_client and mirror_oci_ports with the client role,
-// install_dedup_hardlinks with the hardlink opt-in) are declared, so
+// install_dedup_hardlinks with the hardlink opt-in, area_store with the
+// areas directory) are declared, so
 // there is one template per combination (index capabilitiesIndex), each
 // identical for the whole process lifetime, and nothing per-sample about
 // them.
@@ -952,15 +968,16 @@ func declaredFeatureNames(serve, client, dedup bool) []string {
 // edit that ever makes this payload unmarshalable (a channel, a func, a
 // NaN float) fails immediately, loudly, and identically everywhere,
 // instead of rotting as a branch nothing can reach.
-var capabilitiesTemplates = func() (t [8]json.RawMessage) {
+var capabilitiesTemplates = func() (t [16]json.RawMessage) {
 	for i := range t {
-		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0, i&4 != 0))
+		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0))
 	}
 	return t
 }()
 
 // capabilitiesIndex is the capabilitiesTemplates index of cfg: bit 0 the
-// mirror serve role, bit 1 the mirror client role, bit 2 the hardlink opt-in.
+// mirror serve role, bit 1 the mirror client role, bit 2 the hardlink opt-in, bit 3 the areas
+// directory.
 func capabilitiesIndex(cfg config.Config) int {
 	i := 0
 	if cfg.MirrorConfigured() {
@@ -971,6 +988,9 @@ func capabilitiesIndex(cfg config.Config) int {
 	}
 	if cfg.InstallDedupHardlinks {
 		i |= 4
+	}
+	if cfg.StorageAreasDir != "" {
+		i |= 8
 	}
 	return i
 }

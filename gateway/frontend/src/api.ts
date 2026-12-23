@@ -25,6 +25,7 @@ import { usageApi } from './api/usage';
 import { systemApi } from './api/system';
 import { netbirdApi } from './api/netbird';
 import { chatApi } from './api/chat';
+import { chatSuggestApi } from './api/chatSuggest';
 import { runtimeApi } from './api/runtime';
 import { vendorAccountsApi } from './api/vendorAccounts';
 import { vendorAccountGroupsApi } from './api/vendorAccountGroups';
@@ -42,6 +43,8 @@ import { agentsApi } from './api/agents';
 import { vaultApi } from './api/vault';
 import { mcpServersApi } from './api/mcpServers';
 import { oauthApi } from './api/oauth';
+import { filesApi } from './api/files';
+import { chatGroupsApi } from './api/chatGroups';
 
 export { PortalApiError, buildQueryString } from './api/transport';
 
@@ -58,6 +61,7 @@ export * from './api/usage';
 export * from './api/system';
 export * from './api/netbird';
 export * from './api/chat';
+export * from './api/chatSuggest';
 export * from './api/runtime';
 export * from './api/vendorAccounts';
 export * from './api/vendorAccountGroups';
@@ -72,6 +76,8 @@ export * from './api/storageModule';
 export * from './api/workloadContainers';
 export * from './api/mcpServers';
 export * from './api/oauth';
+export * from './api/files';
+export * from './api/chatGroups';
 export { mcpModuleEnabled, mcpModuleState } from './api/mcpModule';
 export { agentsModuleEnabled, agentsModuleState } from './api/agentsModule';
 export type { AgentsModuleState } from './api/agentsModule';
@@ -99,6 +105,8 @@ export function createPortalApi(fetcher: Fetcher = fetch) {
     ...systemApi(fetcher),
     ...netbirdApi(fetcher),
     ...chatApi(fetcher),
+    // Named apart from the spread clients: a bare `suggest` would say nothing on PortalApi.
+    chatSuggest: chatSuggestApi(fetcher).suggest,
     ...runtimeApi(fetcher),
     ...vendorAccountsApi(fetcher),
     ...vendorAccountGroupsApi(fetcher),
@@ -116,6 +124,8 @@ export function createPortalApi(fetcher: Fetcher = fetch) {
     ...vaultApi(fetcher),
     ...mcpServersApi(fetcher),
     ...oauthApi(fetcher),
+    ...filesApi(fetcher),
+    ...chatGroupsApi(fetcher),
   };
 }
 

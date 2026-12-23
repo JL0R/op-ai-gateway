@@ -192,6 +192,9 @@ var migrations = []migration{
 	{version: 156, name: "agent_token_and_server_settings", up: migration156Up},
 	{version: 157, name: "agent_usage_attribution", up: migration157Up},
 	{version: 158, name: "user_group_managers_can_create_own_agents", up: migration158Up},
+	{version: 159, name: "file_areas", up: migration159Up},
+	{version: 160, name: "chat_groups", up: migration160Up},
+	{version: 161, name: "server_files_allowed", up: migration161Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6938,4 +6941,94 @@ func rebuildEnergyWithInstanceKey(ctx context.Context, tx *sql.Tx, dl dialect) e
 // explicitly, to admins as well). Re-runnable.
 func migration158Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "user_group_managers", "can_create_own_agents integer not null default 0")
+}
+
+// migration159Up adds the file-area tables: one row per area (owner, scope,
+// storage server, quota and usage bookkeeping, the sealed DEK) and the sealed
+// per-principal secrets a storage server checks by hash. The partial unique
+// index admits a new live area for an owner/scope/ref once the previous one is
+// soft-deleted. The storage server reference has no cascade: a server that
+// holds areas cannot be deleted from under them.
+func migration159Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	stmts := []string{
+		`create table if not exists file_areas (
+			id text primary key,
+			name text not null default '',
+			owner_kind text not null,
+			owner_id text not null,
+			scope text not null,
+			scope_ref text not null default '',
+			storage_server_id text not null references ai_servers(id),
+			mode text not null default 'shared',
+			quota_bytes bigint not null default 0,
+			used_bytes bigint not null default 0,
+			head_seq bigint not null default 0,
+			entries_since_checkpoint bigint not null default 0,
+			usage_at ` + ts + ` null,
+			dek_sealed text not null,
+			key_version integer not null,
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null,
+			deleted_at ` + ts + ` null,
+			last_compacted_at ` + ts + ` null
+		)`,
+		`create unique index if not exists idx_file_areas_live_owner_scope on file_areas(owner_kind, owner_id, scope, scope_ref) where deleted_at is null`,
+		`create index if not exists idx_file_areas_owner on file_areas(owner_kind, owner_id)`,
+		`create index if not exists idx_file_areas_server on file_areas(storage_server_id)`,
+		`create table if not exists file_area_secrets (
+			area_id text not null references file_areas(id) on delete cascade,
+			principal text not null,
+			access text not null,
+			secret_sealed text not null,
+			secret_sha256 text not null,
+			created_at ` + ts + ` not null,
+			primary key (area_id, principal)
+		)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration160Up adds chat groups (a named, owner-scoped set of chats) and
+// their members; deleting a group or a chat removes the membership rows.
+func migration160Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	stmts := []string{
+		`create table if not exists chat_groups (
+			id text primary key,
+			owner_kind text not null,
+			owner_id text not null,
+			name text not null,
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null,
+			unique (owner_kind, owner_id, name)
+		)`,
+		`create table if not exists chat_group_members (
+			group_id text not null references chat_groups(id) on delete cascade,
+			chat_id text not null references chats(id) on delete cascade,
+			primary key (group_id, chat_id)
+		)`,
+		`create index if not exists idx_chat_group_members_chat on chat_group_members(chat_id)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration161Up lets a server be marked as a file-area host and switches off
+// the per-user chat communication log: portal chats are never captured once
+// files exist, so every stored opt-in is reset.
+func migration161Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := addColumnIfMissing(ctx, tx, dl, "ai_servers", "files_allowed integer not null default 0"); err != nil {
+		return err
+	}
+	return execTx(ctx, tx, dl, `update users set chat_log_communication = 0`)
 }
