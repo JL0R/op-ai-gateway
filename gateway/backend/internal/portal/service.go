@@ -4022,6 +4022,13 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				// (toolsFlagsByName's fail-open), and a vendor-only name, which no
 				// mapping folds, must not read the zero value.
 				overlayVendorToolsFlags(toolsOn, vendor)
+				// A vendor model of a name makes a send under it possibly
+				// vendor-served, so the name is not local. Cleared here, before
+				// the aliases inherit it, so an alias onto a shared name is not
+				// local either.
+				for name := range vendor {
+					localOn[name] = false
+				}
 				generated, diagnostics = claudeAliasesFromListing(token, flavors, preSuppress, vendor, overlayLoaded, vendorLoaded)
 				logClaudeAliasDiagnostics(diagnostics)
 				applyOverrideAliases(flavors, preSuppress, token.ModelOverrideRules)
@@ -4151,9 +4158,6 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					if fimOn[name] {
 						fimOn[name] = false
 					}
-					// Likewise a vendor model of the same name makes a send under it
-					// possibly vendor-served, so the name is not local.
-					localOn[name] = false
 				}
 				overlayVendorModels(flavors, vendor)
 			}

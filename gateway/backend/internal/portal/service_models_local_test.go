@@ -7,6 +7,7 @@ import (
 	"context"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"testing"
 )
 
@@ -80,5 +81,40 @@ func TestModelsLocalFalseForGroups(t *testing.T) {
 	}
 	if g.Local {
 		t.Error("local-group Local = true, want false (groups are never local)")
+	}
+}
+
+// An override alias inherits its target's local flag: true for a pure gateway
+// target, false for a group, and false for a target a vendor account also
+// offers under the same name (the alias would reach the vendor too).
+func TestModelsLocalOverrideAliasInheritsTarget(t *testing.T) {
+	fx := newTokenVendorAccessFixture(t) // acc_a ("a/") serves a/gpt-4o
+	setVendorAccountsEnabled(t, fx.svc, true)
+	text := []string{routing.APIFlavorOpenAI}
+	offerSpeechModel(t, fx.rs, routing.ProviderLlamaCPP, text, nil, "gpt-4o")
+	offerSpeechModel(t, fx.rs, routing.ProviderLlamaCPP, text, nil, "pure-local")
+	offerSpeechModel(t, fx.rs, routing.ProviderLlamaCPP, text, nil, "member-a")
+	offerGroup(t, fx.rs, "grp_alias", "alias-group", "member-a")
+
+	token := fx.owner
+	token.VendorAccess = auth.VendorAccess{Accounts: []auth.VendorAccessEntry{{AccountID: "acc_a", OverrideEnabled: true, OverridePrefix: ""}}}
+	token.ModelOverrideRules = store.AuthModelOverrideRules(map[string]store.ModelOverrideRule{
+		"alias-pure":     {To: "pure-local", Offer: true},
+		"alias-vendor":   {To: "gpt-4o", Offer: true},
+		"alias-to-group": {To: "alias-group", Offer: true},
+	})
+	byID := modelsByID(fx.svc.Models(context.Background(), token))
+	for name, want := range map[string]bool{
+		"pure-local": true, "alias-pure": true,
+		"gpt-4o": false, "alias-vendor": false,
+		"alias-group": false, "alias-to-group": false,
+	} {
+		got, ok := byID[name]
+		if !ok {
+			t.Fatalf("%s missing from Models()", name)
+		}
+		if got.Local != want {
+			t.Errorf("%s Local = %v, want %v", name, got.Local, want)
+		}
 	}
 }
