@@ -6612,6 +6612,14 @@ const de = {
   tokenHostedWebSearchLapsed: 'nicht aktiv',
   tokenHostedWebSearchLapsedNote:
     'Der gespeicherte Server ist deaktiviert, gelöscht oder nicht mehr erlaubt; die Websuche ist derzeit aus.',
+  tokenCodexImageLabel: 'Codex-Bildgenerierung',
+  tokenCodexImageNote:
+    'Codex fragt für Bilder immer gpt-image-2 an. Automatisch löst den Namen wie jedes andere Modell auf; ein Bildmodell lenkt diese Anfragen darauf, Aus schaltet das Werkzeug ab.',
+  tokenCodexImageAuto: 'Automatisch (nach Modellname)',
+  tokenCodexImageOff: 'Aus',
+  tokenCodexImageLapsed: 'nicht aktiv',
+  tokenCodexImageLapsedNote:
+    'Das gespeicherte Bildmodell ist deaktiviert, gelöscht oder nicht mehr erlaubt; Bildanfragen von Codex schlagen derzeit fehl.',
   tokenMcpEffectiveTitle: 'Derzeit nutzbar',
   tokenMcpEffectiveEmpty: 'Derzeit kein Server nutzbar.',
   tokenMcpCallsShow: 'Letzte MCP-Aufrufe anzeigen',
@@ -13007,6 +13015,14 @@ const en: PortalMessages = {
   tokenHostedWebSearchLapsed: 'not active',
   tokenHostedWebSearchLapsedNote:
     'The stored server is disabled, deleted or no longer granted; web search is currently off.',
+  tokenCodexImageLabel: 'Codex image generation',
+  tokenCodexImageNote:
+    'Codex always asks for gpt-image-2 when it makes an image. Automatic resolves the name like any other model; picking an image model sends those requests to it, and Off turns the tool off.',
+  tokenCodexImageAuto: 'Automatic (by model name)',
+  tokenCodexImageOff: 'Off',
+  tokenCodexImageLapsed: 'not active',
+  tokenCodexImageLapsedNote:
+    'The stored image model is disabled, deleted or no longer allowed; image requests from Codex currently fail.',
   tokenMcpEffectiveTitle: 'Currently usable',
   tokenMcpEffectiveEmpty: 'No server is usable right now.',
   tokenMcpCallsShow: 'Show recent MCP calls',

@@ -73,6 +73,11 @@ import {
   TokenHostedWebSearchField,
   hostedWebSearchDraftFromToken,
 } from './TokenHostedWebSearchField';
+import {
+  TokenCodexImageField,
+  codexImageDraftFromToken,
+  imageMappingLoader,
+} from './TokenCodexImageField';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
 import type { RowAction } from './shared/RowActionsMenu';
@@ -170,6 +175,7 @@ export function TokenList({
         | 'tokenOAuthGrants'
         | 'usableAgentTemplates'
         | 'myVaultEntries'
+        | 'modelServers'
       >
     >;
   tokens: PortalToken[];
@@ -206,6 +212,11 @@ export function TokenList({
     const load = api.myMcpServers?.bind(api);
     return load ? shareInFlight(load) : () => Promise.resolve([]);
   }, [api]);
+  // The Codex image target picker's choices: the caller's image models expanded to their mappings.
+  const loadImageMappings = useMemo(() => {
+    const load = api.modelServers?.bind(api);
+    return load ? shareInFlight(imageMappingLoader(models, load)) : () => Promise.resolve([]);
+  }, [api, models]);
   const loadUsableTemplates = useMemo(() => {
     const load = api.usableAgentTemplates?.bind(api);
     return load ? shareInFlight(load) : () => Promise.resolve([]);
@@ -270,6 +281,7 @@ export function TokenList({
   // Agent access (flag-gated, see agentsEnabled).
   const [agentDraft, setAgentDraft] = useState<AgentAccessDraft>(emptyAgentAccessDraft);
   const [hostedWebSearch, setHostedWebSearch] = useState('');
+  const [codexImage, setCodexImage] = useState('auto');
   // Project attribution (spec: 2026-08-08-projects-design.md §6): "" = no project.
   // The picker's options are the caller's own eligible projects (api.myProjects()),
   // loaded lazily each time the form opens (create/edit) with a latest-wins guard
@@ -408,6 +420,7 @@ export function TokenList({
     setMcpDraft(emptyMcpAccessDraft);
     setAgentDraft(emptyAgentAccessDraft);
     setHostedWebSearch('');
+    setCodexImage('auto');
     setProjectId('');
     setVaDraft(emptyVendorAccessDraft());
     setVendorAccounts(null);
@@ -451,6 +464,7 @@ export function TokenList({
     setMcpDraft(mcpAccessDraftFromToken(row));
     setAgentDraft(agentAccessDraftFromToken(row));
     setHostedWebSearch(hostedWebSearchDraftFromToken(row));
+    setCodexImage(codexImageDraftFromToken(row));
     setProjectId(row.project_id ?? '');
     // A token without vendor_access (the strict default) reads as no access.
     setVaDraft(vendorAccessDraftFromDTO(row.vendor_access));
@@ -496,6 +510,7 @@ export function TokenList({
         ...(mcpEnabled ? mcpAccessRequest(mcpDraft) : {}),
         ...(agentsEnabled ? agentAccessRequest(agentDraft) : {}),
         ...(mcpEnabled && hostedWebSearch ? { hosted_web_search_server_id: hostedWebSearch } : {}),
+        ...(api.modelServers && codexImage !== 'auto' ? { codex_image_target: codexImage } : {}),
       });
       setTokens((current) => [response.token, ...current]);
       setCreatedSecret(response.secret);
@@ -532,6 +547,8 @@ export function TokenList({
       body.log_communication = logCommunication;
       body.secret = secret;
       body.project_id = projectId;
+      // Hidden without the picker's data source: leave the stored target untouched then.
+      if (api.modelServers) body.codex_image_target = codexImage;
       if (agentsEnabled) Object.assign(body, agentAccessRequest(agentDraft));
       if (mcpEnabled) {
         Object.assign(body, mcpAccessRequest(mcpDraft));
@@ -1046,6 +1063,16 @@ export function TokenList({
                 onChange={setHostedWebSearch}
                 loadGranted={loadMyMcpServers}
                 grantedKey="me"
+                token={editing ? mode.edit : undefined}
+              />
+            )}
+            {api.modelServers && (
+              <TokenCodexImageField
+                t={t}
+                idPrefix="token"
+                value={codexImage}
+                onChange={setCodexImage}
+                loadImageMappings={loadImageMappings}
                 token={editing ? mode.edit : undefined}
               />
             )}

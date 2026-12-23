@@ -71,6 +71,11 @@ import {
   TokenHostedWebSearchField,
   hostedWebSearchDraftFromToken,
 } from './TokenHostedWebSearchField';
+import {
+  TokenCodexImageField,
+  codexImageDraftFromToken,
+  imageMappingLoader,
+} from './TokenCodexImageField';
 
 const serviceTokenStatusLabelByKey: Record<string, MessageKey> = {
   active: 'statusActive',
@@ -139,7 +144,9 @@ export function ServiceTokensSection({
     | 'updateServiceToken'
     | 'usableVendorAccounts'
   > &
-    Partial<Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls' | 'connectBinaries'>>;
+    Partial<
+      Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls' | 'connectBinaries' | 'modelServers'>
+    >;
   service: PortalService;
   models: ModelOption[];
   // The vendor-accounts MASTER flag (see TokenList): off hides the vendor-access
@@ -161,6 +168,12 @@ export function ServiceTokensSection({
     const load = api.serviceMcpServers?.bind(api);
     return shareInFlight(() => (load ? load(service.id) : Promise.resolve([])));
   }, [api, service.id]);
+
+  // The Codex image target picker's choices: the caller's image models expanded to their mappings.
+  const loadImageMappings = useMemo(() => {
+    const load = api.modelServers?.bind(api);
+    return load ? shareInFlight(imageMappingLoader(models, load)) : () => Promise.resolve([]);
+  }, [api, models]);
 
   const [tokens, setTokens] = useState<ServiceTokenDTO[]>([]);
   const [tokensLoading, setTokensLoading] = useState(false);
@@ -208,6 +221,7 @@ export function ServiceTokensSection({
   const [tokenSecretFlag, setTokenSecretFlag] = useState(false);
   const [tokenMcpDraft, setTokenMcpDraft] = useState<McpAccessDraft>(emptyMcpAccessDraft);
   const [tokenHostedWebSearch, setTokenHostedWebSearch] = useState('');
+  const [tokenCodexImage, setTokenCodexImage] = useState('auto');
   const [tokenBusy, setTokenBusy] = useState(false);
   const tokenOverrideRowsInvalid = overrideRowsInvalid(tokenOverrideRows);
   // Vendor access (flag-gated, see vendorAccountsEnabled): the explicit per-account
@@ -265,6 +279,7 @@ export function ServiceTokensSection({
     setTokenSecretFlag(false);
     setTokenMcpDraft(emptyMcpAccessDraft);
     setTokenHostedWebSearch('');
+    setTokenCodexImage('auto');
     setTokenVaEntries([]);
     setVendorAccounts(null);
     setEditingToken(null);
@@ -298,6 +313,7 @@ export function ServiceTokensSection({
     setTokenSecretFlag(row.secret);
     setTokenMcpDraft(mcpAccessDraftFromToken(row));
     setTokenHostedWebSearch(hostedWebSearchDraftFromToken(row));
+    setTokenCodexImage(codexImageDraftFromToken(row));
     // A token without vendor_access (the strict default) reads as no access.
     setTokenVaEntries((row.vendor_access?.accounts ?? []).map(vendorAccessEntryState));
     setVendorAccounts(null);
@@ -347,6 +363,8 @@ export function ServiceTokensSection({
       codex_model_switch_prompt: tokenSendUsageLimits && tokenCodexSwitchPrompt,
       log_communication: tokenLogCommunication,
       secret: tokenSecretFlag,
+      // Hidden without the picker's data source: leave the stored target untouched then.
+      ...(api.modelServers ? { codex_image_target: tokenCodexImage } : {}),
       ...(mcpEnabled
         ? {
             ...mcpAccessRequest(tokenMcpDraft),
@@ -401,6 +419,9 @@ export function ServiceTokensSection({
         ...(mcpEnabled ? mcpAccessRequest(tokenMcpDraft) : {}),
         ...(mcpEnabled && tokenHostedWebSearch
           ? { hosted_web_search_server_id: tokenHostedWebSearch }
+          : {}),
+        ...(api.modelServers && tokenCodexImage !== 'auto'
+          ? { codex_image_target: tokenCodexImage }
           : {}),
       });
       setTokens((current) => [resp.token, ...current]);
@@ -832,6 +853,16 @@ export function ServiceTokensSection({
                 onChange={setTokenHostedWebSearch}
                 loadGranted={loadServiceMcpServers}
                 grantedKey={service.id}
+                token={editingToken ?? undefined}
+              />
+            )}
+            {api.modelServers && (
+              <TokenCodexImageField
+                t={t}
+                idPrefix="service-token"
+                value={tokenCodexImage}
+                onChange={setTokenCodexImage}
+                loadImageMappings={loadImageMappings}
                 token={editingToken ?? undefined}
               />
             )}

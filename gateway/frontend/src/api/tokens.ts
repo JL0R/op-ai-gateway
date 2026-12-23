@@ -154,6 +154,11 @@ export type PortalToken = {
   // server is disabled, gone, not granted or not a web search server.
   hosted_web_search_server_id?: string;
   hosted_web_search_active?: boolean;
+  // Where Codex's built-in image tool (always gpt-image-2) goes: "auto" (name
+  // resolution), "mapping:<id>" (one image mapping) or "off". _active is false
+  // while a mapping:<id> no longer resolves for the owner; the value is kept.
+  codex_image_target?: string;
+  codex_image_target_active?: boolean;
 };
 
 export type CreateTokenRequest = {
@@ -203,6 +208,8 @@ export type CreateTokenRequest = {
   vault_entry_ids?: string[];
   // Hosted web search server id; omitted or "" = off.
   hosted_web_search_server_id?: string;
+  // "auto" | "mapping:<id>" | "off"; omitted = auto.
+  codex_image_target?: string;
 };
 
 export type CreateTokenResponse = {
@@ -254,6 +261,8 @@ export type UpdateTokenRequest = {
   vault_entry_ids?: string[];
   // Omitted = keep the stored value; "" clears it.
   hosted_web_search_server_id?: string;
+  // Omitted = keep the stored value.
+  codex_image_target?: string;
 };
 
 export function tokensApi(fetcher: Fetcher) {
