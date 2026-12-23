@@ -395,6 +395,18 @@ func (_d *APIWithTracing) AreaAccess(ctx context.Context, s1 string) (a1 AreaAcc
 	return _d.API.AreaAccess(ctx, s1)
 }
 
+func (_d *APIWithTracing) AreaAccessFor(ctx context.Context, a1 AreaCaller, s1 string) (a2 AreaAccess, b1 bool, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AreaAccessFor")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AreaAccessFor(ctx, a1, s1)
+}
+
 func (_d *APIWithTracing) AuthorizeACPTemplate(ctx context.Context, t1 auth.Token, s1 string) (a1 routing.AgentTemplate, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AuthorizeACPTemplate")
 	defer span.End()

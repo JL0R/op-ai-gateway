@@ -340,10 +340,11 @@ func (tp *transport) latestCheckpoint(ctx context.Context) (uint64, []byte, erro
 }
 
 // stream follows the journal from seq from on and calls fn for every
-// record. It returns when ctx ends, fn fails, the stream ends (errTruncated
-// when the journal was compacted past the reader) or the stream stays
-// silent past streamIdle.
-func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecord) error) error {
+// record and alive after every record fn applied and every heartbeat. It
+// returns when ctx ends, fn fails, the stream ends (errTruncated when the
+// journal was compacted past the reader) or the stream stays silent past
+// streamIdle.
+func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecord) error, alive func()) error {
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var idle atomic.Bool
@@ -368,11 +369,13 @@ func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecor
 		case line.Code != "":
 			return &storageError{status: http.StatusOK, code: line.Code, kind: ErrUnavailable}
 		case line.Heartbeat:
+			alive()
 			continue
 		}
 		if err := fn(&line.wireRecord); err != nil {
 			return err
 		}
+		alive()
 	}
 	switch {
 	case ctx.Err() != nil:

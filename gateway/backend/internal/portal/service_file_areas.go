@@ -351,18 +351,33 @@ func (s *Service) fillRootAreaIDs(ctx context.Context, userID string, roots []Ar
 }
 
 // AreaAccess unseals the area's data key and gateway secret and resolves where to
-// dial. A soft-deleted area resolves too, so it can be purged.
+// dial. It checks no caller: it is the system's resolution (AreaAccessFor with
+// AreaCaller{System: true}). A soft-deleted area resolves too, so it can be
+// purged.
 func (s *Service) AreaAccess(ctx context.Context, areaID string) (AreaAccess, error) {
-	if s.fileAreas == nil {
-		return AreaAccess{}, ErrFilesModuleDisabled
-	}
-	area, err := s.fileAreas.FileAreaByID(ctx, areaID)
-	if errors.Is(err, storeerr.ErrNotFound) {
-		return AreaAccess{}, ErrFilesNotFound
-	}
+	area, err := s.fileAreaRow(ctx, areaID)
 	if err != nil {
 		return AreaAccess{}, err
 	}
+	return s.areaAccessOf(ctx, area)
+}
+
+// fileAreaRow returns the area row, soft-deleted or not; an unknown id is
+// ErrFilesNotFound.
+func (s *Service) fileAreaRow(ctx context.Context, areaID string) (store.FileArea, error) {
+	if s.fileAreas == nil {
+		return store.FileArea{}, ErrFilesModuleDisabled
+	}
+	area, err := s.fileAreas.FileAreaByID(ctx, areaID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return store.FileArea{}, ErrFilesNotFound
+	}
+	return area, err
+}
+
+// areaAccessOf unseals the keys and the gateway secret of area and resolves
+// its storage listener.
+func (s *Service) areaAccessOf(ctx context.Context, area store.FileArea) (AreaAccess, error) {
 	keys, err := s.areaKeys(area.ID, area.DEKSealed)
 	if err != nil {
 		return AreaAccess{}, err

@@ -15,6 +15,7 @@ import (
 	"op-ai-gateway/internal/portal"
 	"slices"
 	"sync"
+	"time"
 )
 
 // listenerTransports is the transport cache shared by every client of the
@@ -163,8 +164,8 @@ func (rt *areaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 // areasAccess turns the portal's resolution of an area into the area
-// client's. Phase 1 has user areas only, which their owner may write.
-func areasAccess(a portal.AreaAccess) areas.Access {
+// client's, writable as the resolver decided for this call.
+func areasAccess(a portal.AreaAccess, writable bool) areas.Access {
 	return areas.Access{
 		AreaID: a.Area.ID,
 		Keys:   a.Keys,
@@ -172,24 +173,52 @@ func areasAccess(a portal.AreaAccess) areas.Access {
 			BaseURL: a.Target.BaseURL, ServerName: a.Target.ServerName,
 			Secret: a.Target.Secret, TLS: a.Target.TLS,
 		},
-		Writable: true,
+		Writable: writable,
 	}
 }
 
-// resolveArea is the area client's resolver.
+type areaCallerKey struct{}
+
+// withAreaCaller returns ctx carrying who the area operations under it run
+// as. The area client resolves every operation for this caller.
+func withAreaCaller(ctx context.Context, c portal.AreaCaller) context.Context {
+	return context.WithValue(ctx, areaCallerKey{}, c)
+}
+
+// resolveArea is the area client's resolver. It runs on every area
+// operation and resolves for the caller in ctx; a ctx without one (or with
+// the zero caller) fails closed with files.not_found before the portal is
+// asked. The portal's refusal is files.not_found too.
 func (s *Server) resolveArea(ctx context.Context, areaID string) (areas.Access, error) {
-	a, err := s.Portal.AreaAccess(ctx, areaID)
+	caller, ok := ctx.Value(areaCallerKey{}).(portal.AreaCaller)
+	if !ok || (!caller.System && caller.UserID == "") {
+		return areas.Access{}, areas.ErrNotFound
+	}
+	a, writable, err := s.Portal.AreaAccessFor(ctx, caller, areaID)
+	if errors.Is(err, portal.ErrFilesNotFound) {
+		return areas.Access{}, areas.ErrNotFound
+	}
 	if err != nil {
 		return areas.Access{}, err
 	}
-	return areasAccess(a), nil
+	return areasAccess(a, writable), nil
+}
+
+// CompactFileArea compacts one area as the system; the files loop calls it.
+func (s *Server) CompactFileArea(ctx context.Context, areaID string, now time.Time) (areas.CompactResult, error) {
+	if s.Areas == nil {
+		return areas.CompactResult{}, areas.ErrUnavailable
+	}
+	ctx = withAreaCaller(ctx, portal.AreaCaller{System: true})
+	return s.Areas.Compact(ctx, areaID, now, areas.DefaultRetention)
 }
 
 // PurgeFileArea removes a soft-deleted area and all its data from its
-// storage server; the files loop's sweep purges with it.
+// storage server, as the system; the files loop's sweep purges with it.
 func (s *Server) PurgeFileArea(ctx context.Context, a portal.AreaAccess) error {
 	if s.Areas == nil {
 		return areas.ErrUnavailable
 	}
-	return s.Areas.Purge(ctx, areasAccess(a))
+	ctx = withAreaCaller(ctx, portal.AreaCaller{System: true})
+	return s.Areas.Purge(ctx, areasAccess(a, true))
 }

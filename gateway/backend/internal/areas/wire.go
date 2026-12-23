@@ -156,7 +156,10 @@ type putPayload struct {
 	MTime  time.Time `json:"mtime"`
 	Target string    `json:"target"`
 	Chunks []string  `json:"chunks"`
-	Writer string    `json:"writer"`
+	// Sizes is the plaintext size of each chunk; absent in entries of
+	// writers that predate it.
+	Sizes  []int64 `json:"sizes,omitempty"`
+	Writer string  `json:"writer"`
 }
 
 // deletePayload is the plaintext of a delete entry before SealEntry.
@@ -169,13 +172,17 @@ type deletePayload struct {
 // so tests can lower it).
 var payloadLimit = maxPayloadSize
 
+// chunkSizeJSON bounds one chunk size in a put payload: at most 7 digits
+// (areacrypt.MaxChunk) and its comma.
+const chunkSizeJSON = 8
+
 // putPayloadBound is an upper bound of the sealed put payload of a file
 // with n chunks written by a writer name of writerLen bytes, at any path
 // (a conflict copy may lengthen it to maxPath): the fixed fields, the
-// sealed path in base64, the writer JSON-escaped at worst and 67 bytes per
-// chunk id.
+// sealed path in base64, the writer JSON-escaped at worst, and per chunk
+// 67 bytes of id plus its size.
 func putPayloadBound(writerLen, n int) int {
-	return 256 + (maxPath+sealOverhead+2)/3*4 + writerLen*6 + n*(chunkIDLen+3) + sealOverhead
+	return 256 + (maxPath+sealOverhead+2)/3*4 + writerLen*6 + n*(chunkIDLen+3+chunkSizeJSON) + sealOverhead
 }
 
 func isLowerHex(s string, n int) bool {
@@ -209,7 +216,7 @@ func newPut(k *areacrypt.Keys, n *Node, base, writer string) (wireEntry, []byte,
 	}
 	plain, err := json.Marshal(putPayload{
 		Path: k.SealPath(n.FileID, n.Path), Type: n.Type, Size: n.Size, Exec: n.Exec,
-		MTime: n.MTime.UTC(), Target: n.Target, Chunks: chunks, Writer: writer,
+		MTime: n.MTime.UTC(), Target: n.Target, Chunks: chunks, Sizes: n.Sizes, Writer: writer,
 	})
 	if err != nil {
 		return wireEntry{}, nil, err
@@ -268,8 +275,29 @@ func decodePut(k *areacrypt.Keys, fileID, versionID string, plain []byte) (Node,
 	}
 	return Node{
 		Path: path, Type: p.Type, Size: p.Size, Exec: p.Exec, MTime: p.MTime, Target: p.Target,
-		VersionID: versionID, FileID: fileID, Chunks: p.Chunks,
+		VersionID: versionID, FileID: fileID, Chunks: p.Chunks, Sizes: chunkSizes(&p),
 	}, nil
+}
+
+// chunkSizes returns the payload's chunk sizes when they are consistent
+// (one per chunk, each a possible chunk size, summing to the file size),
+// else nil: a reader then sizes the chunks with HEAD, as for an entry
+// written without them.
+func chunkSizes(p *putPayload) []int64 {
+	if len(p.Sizes) == 0 || len(p.Sizes) != len(p.Chunks) {
+		return nil
+	}
+	var sum int64
+	for _, s := range p.Sizes {
+		if s <= 0 || s > areacrypt.MaxChunk {
+			return nil
+		}
+		sum += s
+	}
+	if sum != p.Size {
+		return nil
+	}
+	return p.Sizes
 }
 
 func openPath(k *areacrypt.Keys, fileID string, sealed []byte) (string, error) {

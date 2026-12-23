@@ -109,12 +109,12 @@ func startFilesLoop(srv *gateway.Server) context.CancelFunc {
 		sweep:  srv.Portal.SweepFileAreas,
 		purge:  srv.PurgeFileArea,
 		areas:  srv.Portal.LiveFileAreas,
-		compact: func(ctx context.Context, areaID string, now time.Time) (areas.CompactResult, error) {
-			return srv.Areas.Compact(ctx, areaID, now, areas.DefaultRetention)
-		},
-		mark: srv.Portal.MarkFileAreaCompacted,
-		now:  func() time.Time { return time.Now().UTC() },
-		log:  slog.Default(),
+		// Compaction and purge run as the system (gateway.Server wraps
+		// the system caller); nothing else does.
+		compact: srv.CompactFileArea,
+		mark:    srv.Portal.MarkFileAreaCompacted,
+		now:     func() time.Time { return time.Now().UTC() },
+		log:     slog.Default(),
 	}
 	return startLoop(loopOpts{
 		Interval: func() time.Duration { return filesLoopInterval },

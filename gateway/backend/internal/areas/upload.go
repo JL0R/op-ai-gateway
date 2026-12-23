@@ -30,6 +30,7 @@ type upload struct {
 	st        *areaState
 	writerLen int             // the entry's writer name, for the payload bound
 	ids       []string        // every chunk id, in file order
+	sizes     []int64         // every chunk's plaintext size, in file order
 	size      int64           // plaintext bytes
 	seen      map[string]bool // distinct ids so far
 	done      []string        // distinct ids already checked (and uploaded)
@@ -67,6 +68,7 @@ func (u *upload) run(ctx context.Context, r io.Reader) error {
 		if putPayloadBound(u.writerLen, len(u.ids)) > payloadLimit {
 			return ErrTooLarge
 		}
+		u.sizes = append(u.sizes, int64(len(data)))
 		u.size += int64(len(data))
 		if u.seen[id] {
 			continue

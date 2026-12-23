@@ -47,6 +47,11 @@ type fakeStore struct {
 	purged      bool
 	notify      chan struct{}
 	holdStreams bool
+	// muteStreams holds the records like holdStreams and sends no
+	// heartbeat either (a subscription that went silent).
+	muteStreams bool
+	// failReads answers every journal read with 503.
+	failReads bool
 
 	requests     int
 	missingCalls int
@@ -54,6 +59,8 @@ type fakeStore struct {
 	appendSizes  []int
 	storedChunks int // chunks newly stored by batch-put
 	chunkReads   int // batch-get and single chunk GET/HEAD calls
+	chunkHeads   int // single chunk HEAD calls
+	streams      int // subscribe streams answered so far
 	maxBatchGet  int // most ids in one batch-get
 	ckptReads    int // checkpoint answers served
 	ckptPuts     int
@@ -251,6 +258,9 @@ func (f *fakeStore) handleMissing(w http.ResponseWriter, r *http.Request) {
 func (f *fakeStore) handleChunkGet(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.chunkReads++
+	if r.Method == http.MethodHead {
+		f.chunkHeads++
+	}
 	b, ok := f.chunks[r.PathValue("id")]
 	f.mu.Unlock()
 	if !ok {
@@ -491,8 +501,12 @@ func (f *fakeStore) handleRead(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	recs, ok := f.readLocked(from, limit)
 	head, oldest := f.head, f.truncated+1
-	hook := f.afterRead
+	hook, fail := f.afterRead, f.failReads
 	f.mu.Unlock()
+	if fail {
+		fError(w, http.StatusServiceUnavailable, "area.unavailable")
+		return
+	}
 	if hook != nil {
 		hook()
 	}
@@ -516,6 +530,9 @@ func (f *fakeStore) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	fl := w.(http.Flusher)
 	fl.Flush()
+	f.mu.Lock()
+	f.streams++
+	f.mu.Unlock()
 	enc := json.NewEncoder(w)
 	next := from
 	for {
@@ -524,7 +541,8 @@ func (f *fakeStore) handleStream(w http.ResponseWriter, r *http.Request) {
 			next = f.truncated + 1
 		}
 		var recs []fRecord
-		if !f.holdStreams {
+		mute := f.muteStreams
+		if !f.holdStreams && !mute {
 			if recs, ok = f.readLocked(next, 0); !ok {
 				f.mu.Unlock()
 				_ = enc.Encode(map[string]string{"code": "area.journal_truncated"})
@@ -549,6 +567,9 @@ func (f *fakeStore) handleStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-time.After(50 * time.Millisecond):
+			if mute {
+				continue
+			}
 			if enc.Encode(map[string]bool{"heartbeat": true}) != nil {
 				return
 			}
@@ -628,6 +649,55 @@ func (f *fakeStore) hold(on bool) {
 	f.holdStreams = on
 	f.wake()
 	f.mu.Unlock()
+}
+
+// mute silences every subscribe stream (no records, no heartbeats) while on.
+func (f *fakeStore) mute(on bool) {
+	f.mu.Lock()
+	f.muteStreams = on
+	f.wake()
+	f.mu.Unlock()
+}
+
+// failJournalReads makes every journal read answer 503 while on.
+func (f *fakeStore) failJournalReads(on bool) {
+	f.mu.Lock()
+	f.failReads = on
+	f.mu.Unlock()
+}
+
+func (f *fakeStore) streamCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.streams
+}
+
+func (f *fakeStore) chunkHeadCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.chunkHeads
+}
+
+// rollback restores the area to its state at seq n, as if its directory
+// were restored from a backup taken then: the later records and their heads
+// are gone and the next append gets seq n+1. It assumes no truncation and
+// no checkpoint above n.
+func (f *fakeStore) rollback(n uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var kept []fRecord
+	heads := map[string]fHead{}
+	for _, rec := range f.history {
+		if rec.Seq > n {
+			break
+		}
+		kept = append(kept, rec)
+		for _, e := range rec.Entries {
+			heads[e.FileID] = fHead{version: e.NewVersionID, deleted: e.Kind == "delete"}
+		}
+	}
+	f.history, f.records, f.heads, f.head = kept, slices.Clone(kept), heads, n
+	f.wake()
 }
 
 func (f *fakeStore) counters() (requests, missing, appends, stored int) {

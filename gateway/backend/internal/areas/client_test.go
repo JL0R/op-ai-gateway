@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mrand "math/rand/v2"
 	"net/http"
 	"op-ai-gateway/internal/areacrypt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -182,16 +184,16 @@ func TestWriteReadRoundTrip(t *testing.T) {
 	if !bytes.Equal(got, big[off:off+n]) {
 		t.Fatal("ReadRange content differs")
 	}
-	// A fresh client has no chunk cached: it sizes the leading chunks with
-	// HEAD and fetches only the ones the range covers.
+	// A fresh client has no chunk cached: it sizes the leading chunks from
+	// the entry (no HEAD) and fetches only the ones the range covers.
 	fresh := env.client(false)
-	readsBefore := env.fake.chunkReadCount()
+	readsBefore, headsBefore := env.fake.chunkReadCount(), env.fake.chunkHeadCount()
 	got, _, err = fresh.ReadRange(ctx, testAreaID, "/data/f9437184.bin", off, n)
 	if err != nil || !bytes.Equal(got, big[off:off+n]) {
 		t.Fatalf("fresh ReadRange: %v", err)
 	}
-	if reads := env.fake.chunkReadCount() - readsBefore; reads < 2 {
-		t.Fatalf("%d chunk requests, want HEADs plus a batch-get", reads)
+	if reads, heads := env.fake.chunkReadCount()-readsBefore, env.fake.chunkHeadCount()-headsBefore; reads < 1 || heads != 0 {
+		t.Fatalf("%d chunk requests with %d HEADs, want batch-gets only", reads, heads)
 	}
 	if huge, _, err := fresh.ReadRange(ctx, testAreaID, "/data/f9437184.bin", 1, 1<<62); err != nil || !bytes.Equal(huge, big[1:]) {
 		t.Fatalf("ReadRange with a huge n: %d bytes, %v", len(huge), err)
@@ -745,5 +747,141 @@ func TestOpenSurvivesEvictionAndCache(t *testing.T) {
 	}
 	if !bytes.Equal(readAll(t, c, "/f.bin"), data) {
 		t.Fatal("content after eviction")
+	}
+}
+
+// TestResolveIsCalledPerOperation pins that the caller's access is resolved
+// on every operation, not once per cached tree, and that write permission
+// comes from that call's resolution only: an access that turns read-only
+// refuses the very next write although the area's tree stays cached.
+func TestResolveIsCalledPerOperation(t *testing.T) {
+	env := newTestEnv(t)
+	var calls atomic.Int32
+	var writable atomic.Bool
+	writable.Store(true)
+	acc := env.access(true) // the rw key: only Writable says read-only
+	c := New(Options{
+		Resolve: func(_ context.Context, areaID string) (Access, error) {
+			calls.Add(1)
+			a := acc
+			a.Writable = writable.Load()
+			return a, nil
+		},
+		HTTP: func(Target) *http.Client { return env.fake.srv.Client() },
+		Now:  env.clock.Now,
+	})
+	t.Cleanup(c.Close)
+	ctx := context.Background()
+	mustWrite(t, c, "/a.txt", []byte("a"), WriteOptions{})
+	ops := []struct {
+		name string
+		run  func() error
+	}{
+		{"stat", func() error { _, err := c.Stat(ctx, testAreaID, "/a.txt"); return err }},
+		{"list", func() error { _, err := c.List(ctx, testAreaID, "/", 0); return err }},
+		{"write", func() error {
+			_, err := c.Write(ctx, testAreaID, "/b.txt", strings.NewReader("b"), WriteOptions{})
+			return err
+		}},
+		{"delete", func() error { return c.Delete(ctx, testAreaID, "/b.txt", "", "w") }},
+		{"read", func() error { _, _, err := c.ReadRange(ctx, testAreaID, "/a.txt", 0, 1); return err }},
+	}
+	for _, op := range ops {
+		before := calls.Load()
+		if err := op.run(); err != nil {
+			t.Fatalf("%s: %v", op.name, err)
+		}
+		if n := calls.Load() - before; n != 1 {
+			t.Fatalf("%s resolved %d times, want once", op.name, n)
+		}
+	}
+	if n := c.cachedTrees(); n != 1 {
+		t.Fatalf("%d cached trees, want the one area", n)
+	}
+
+	writable.Store(false)
+	_, _, appendsBefore, _ := env.fake.counters()
+	if _, err := c.Write(ctx, testAreaID, "/c.txt", strings.NewReader("c"), WriteOptions{}); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("write after the access turned read-only: %v", err)
+	}
+	if _, err := c.Mkdir(ctx, testAreaID, "/d", "w"); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("mkdir after the access turned read-only: %v", err)
+	}
+	if err := c.Delete(ctx, testAreaID, "/a.txt", "", "w"); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("delete after the access turned read-only: %v", err)
+	}
+	if _, _, appends, _ := env.fake.counters(); appends != appendsBefore {
+		t.Fatalf("%d appends after the access turned read-only", appends-appendsBefore)
+	}
+	if _, err := c.Stat(ctx, testAreaID, "/a.txt"); err != nil {
+		t.Fatalf("read on a read-only access: %v", err)
+	}
+	// The cached state kept no permission either way.
+	writable.Store(true)
+	mustWrite(t, c, "/c.txt", []byte("c"), WriteOptions{})
+}
+
+// TestReadRangeUsesPayloadSizes pins that a file this client wrote records
+// the plaintext size of every chunk in its entry, so a reader without the
+// chunks cached finds a range's chunks without one HEAD per leading chunk;
+// an entry without sizes (an older writer) still reads through HEADs.
+func TestReadRangeUsesPayloadSizes(t *testing.T) {
+	env := newTestEnv(t)
+	c := env.client(true)
+	ctx := context.Background()
+	data := make([]byte, 4<<20) // five chunks with the test area's keys
+	_, _ = mrand.NewChaCha8([32]byte{1}).Read(data)
+	res := mustWrite(t, c, "/f.bin", data, WriteOptions{})
+	n := res.Node
+	if len(n.Chunks) != 5 || len(n.Sizes) != len(n.Chunks) {
+		t.Fatalf("%d chunks, %d sizes; want 5 of each", len(n.Chunks), len(n.Sizes))
+	}
+	var sum int64
+	for _, s := range n.Sizes {
+		sum += s
+	}
+	if sum != n.Size {
+		t.Fatalf("sizes sum to %d, file is %d", sum, n.Size)
+	}
+
+	fresh := env.client(false)
+	st, err := fresh.Stat(ctx, testAreaID, "/f.bin")
+	if err != nil || !slices.Equal(st.Sizes, n.Sizes) {
+		t.Fatalf("sizes through the journal = %v (%v), want %v", st.Sizes, err, n.Sizes)
+	}
+	headsBefore := env.fake.chunkHeadCount()
+	size := int64(len(data))
+	got, _, err := fresh.ReadRange(ctx, testAreaID, "/f.bin", size-10, 10)
+	if err != nil || !bytes.Equal(got, data[size-10:]) {
+		t.Fatalf("tail: %v", err)
+	}
+	// A range across a chunk boundary.
+	edge := n.Sizes[0] + n.Sizes[1]
+	got, _, err = fresh.ReadRange(ctx, testAreaID, "/f.bin", edge-100, 200)
+	if err != nil || !bytes.Equal(got, data[edge-100:edge+100]) {
+		t.Fatalf("across a boundary: %v", err)
+	}
+	if heads := env.fake.chunkHeadCount() - headsBefore; heads != 0 {
+		t.Fatalf("%d chunk HEADs, want none", heads)
+	}
+
+	// The same content under an entry without sizes.
+	legacy := Node{
+		Path: "/legacy.bin", Type: typeFile, Size: n.Size, MTime: n.MTime, Chunks: n.Chunks,
+		FileID: env.keys.FileID("/legacy.bin"), VersionID: areacrypt.NewVersionID(),
+	}
+	e, _, err := newPut(env.keys, &legacy, "", "old writer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.fake.appendRaw(fEntry{FileID: e.FileID, NewVersionID: e.NewVersionID, Kind: e.Kind, Payload: e.Payload})
+	old := env.client(false)
+	headsBefore = env.fake.chunkHeadCount()
+	got, node, err := old.ReadRange(ctx, testAreaID, "/legacy.bin", size-10, 10)
+	if err != nil || !bytes.Equal(got, data[size-10:]) || node.Sizes != nil {
+		t.Fatalf("legacy tail: %v (sizes %v)", err, node.Sizes)
+	}
+	if env.fake.chunkHeadCount() == headsBefore {
+		t.Fatal("an entry without sizes was read without HEADs")
 	}
 }
