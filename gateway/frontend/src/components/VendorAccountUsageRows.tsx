@@ -130,15 +130,39 @@ function spendUsedText(t: Translation, usage: VendorAccountUsage, copilot: boole
   return '';
 }
 
+const COPILOT_VENDOR = 'github_copilot';
+const ANTHROPIC_VENDOR = 'anthropic';
+
+// An Anthropic budget's amounts as money ("3.050,12 € / 5.000,00 €"), or null when
+// the unit is no currency code or an amount is no plain decimal (the plain line is
+// shown then). Only Anthropic's: OpenRouter's USD limit keeps its own line.
+function moneyAmount(t: Translation, usage: VendorAccountUsage): string | null {
+  const currency = usage.spend_unit.trim();
+  const used = usage.spend_used.trim();
+  const limit = usage.spend_limit.trim();
+  if (!/^[A-Z]{3}$/.test(currency) || !PLAIN_DECIMAL.test(used) || !PLAIN_DECIMAL.test(limit)) {
+    return null;
+  }
+  try {
+    return `${t.vendorUsageMoney(Number(used), currency)} / ${t.vendorUsageMoney(Number(limit), currency)}`;
+  } catch {
+    return null; // a code the runtime's Intl does not know
+  }
+}
+
 // "42,5 / 6000 Credits (1 %)". The used amount is formatted for display; the
 // limit is shown as the vendor sent it. A missing half degrades to "N Credits used"
-// / "Limit: N Credits", and an unknown percentage leaves off the parenthesis.
-function spendLine(t: Translation, usage: VendorAccountUsage, copilot: boolean): string {
+// / "Limit: N Credits", and an unknown percentage leaves off the parenthesis. An
+// Anthropic budget in a currency reads as money instead (moneyAmount).
+function spendLine(t: Translation, usage: VendorAccountUsage, vendor: string | undefined): string {
+  const copilot = vendor === COPILOT_VENDOR;
   const unit = spendUnit(t, usage.spend_unit, copilot);
   const used = spendUsedText(t, usage, copilot);
   const limit = usage.spend_limit.trim();
+  const money = vendor === ANTHROPIC_VENDOR ? moneyAmount(t, usage) : null;
   let amount = '';
-  if (used !== '' && limit !== '') amount = `${used} / ${limit} ${unit}`;
+  if (money !== null) amount = money;
+  else if (used !== '' && limit !== '') amount = `${used} / ${limit} ${unit}`;
   else if (used !== '') amount = t.vendorUsageSpendUsed(used, unit);
   else if (limit !== '') amount = t.vendorUsageSpendLimit(limit, unit);
   if (usage.spend_used_pct < 0) return amount;
@@ -146,14 +170,12 @@ function spendLine(t: Translation, usage: VendorAccountUsage, copilot: boolean):
   return amount === '' ? t.vendorUsagePercentUsed(shown) : t.vendorUsageSpendLine(amount, shown);
 }
 
-const COPILOT_VENDOR = 'github_copilot';
-
 // The spend row's label: Copilot's "AI credits"; an Anthropic account's usage budget
 // (a budget-billed plan reports only the share used and the period's end); else the
 // spend-control credit allowance.
 function spendLabel(t: Translation, vendor: string | undefined): string {
   if (vendor === COPILOT_VENDOR) return t.vendorUsageAiCredits;
-  if (vendor === 'anthropic') return t.vendorUsageBudgetLabel;
+  if (vendor === ANTHROPIC_VENDOR) return t.vendorUsageBudgetLabel;
   return t.vendorUsageSpendLabel;
 }
 
@@ -197,7 +219,6 @@ function CreditState({
   dense: boolean;
   vendor?: string;
 }>) {
-  const copilot = vendor === COPILOT_VENDOR;
   switch (kind) {
     case 'spend':
       return (
@@ -208,7 +229,7 @@ function CreditState({
           resetAt={usage.spend_reset_at}
           now={now}
           dense={dense}
-          valueText={spendLine(t, usage, copilot)}
+          valueText={spendLine(t, usage, vendor)}
         />
       );
     case 'unlimited':

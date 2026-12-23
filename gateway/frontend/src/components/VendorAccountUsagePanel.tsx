@@ -74,14 +74,29 @@ function outcomePresentation(
 // A snapshot carrying figures the gateway pulled (the spend-control credits, or a
 // credit balance / unlimited state such as OpenRouter's and Kilo's), as opposed to
 // percentages learned from every served request. The intro sentence follows it: the
-// "refreshed with every request" wording would be wrong for these. An Anthropic
-// account's spend row is its usage budget, read off every served response like the
-// windows, so its snapshot never counts as pulled.
-function isPulledSnapshot(usage: VendorAccountUsage, vendor: string | undefined): boolean {
-  if (vendor === 'anthropic') return false;
+// "refreshed with every request" wording would be wrong for these. (An Anthropic
+// account has its own rule, see introText.)
+function isPulledSnapshot(usage: VendorAccountUsage): boolean {
   return (
     hasSpendControl(usage) || usage.credit_balance !== '' || usage.credit_status === 'unlimited'
   );
+}
+
+// The panel's intro sentence. An Anthropic budget is refreshed with every request
+// (its share) and by the pull (its amounts): the budget intro once the pull added
+// amounts, else the per-request one. Any other vendor: the pull-based intro for a
+// pulled snapshot, else the per-request one.
+function introText(
+  t: Translation,
+  usage: VendorAccountUsage | null | undefined,
+  vendor: string | undefined,
+): string {
+  if (usage == null) return t.vendorUsageIntro;
+  if (vendor === 'anthropic') {
+    const amounts = usage.spend_limit.trim() !== '' || usage.spend_used.trim() !== '';
+    return amounts ? t.vendorUsageIntroBudget : t.vendorUsageIntro;
+  }
+  return isPulledSnapshot(usage) ? t.vendorUsageIntroSpend : t.vendorUsageIntro;
 }
 
 /**
@@ -158,11 +173,7 @@ export function VendorAccountUsagePanel({
       <Panel
         titleId="vendor-account-usage-heading"
         title={t.vendorUsageTitle}
-        subtitle={
-          usage != null && isPulledSnapshot(usage, vendor)
-            ? t.vendorUsageIntroSpend
-            : t.vendorUsageIntro
-        }
+        subtitle={introText(t, usage, vendor)}
         actions={
           onRefresh && (
             <Button

@@ -258,6 +258,54 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
   });
 
+  describe(`VendorAccountUsageRows Anthropic budget amounts [${locale}]`, () => {
+    // The usage pull of a budget-billed Claude account adds the budget's money.
+    const pulled = makeUsage({
+      five_hour_pct: -1,
+      five_hour_reset_at: null,
+      weekly_pct: -1,
+      weekly_reset_at: null,
+      spend_unit: 'EUR',
+      spend_limit: '5000.00',
+      spend_used: '3050.12',
+      spend_remaining: '1949.88',
+      spend_used_pct: 61.0024,
+      spend_reset_at: at(9 * DAY),
+    });
+
+    it('shows used and limit as money in the currency, with the share', () => {
+      render(<VendorAccountUsageRows t={t} usage={pulled} now={NOW} vendor="anthropic" />);
+
+      const amount = `${t.vendorUsageMoney(3050.12, 'EUR')} / ${t.vendorUsageMoney(5000, 'EUR')}`;
+      // The rendered text is whitespace-normalized (the currency's no-break space
+      // reads as a space); the expected one is normalized the same way.
+      const line = t.vendorUsageSpendLine(amount, 61).replace(/\s+/g, ' ');
+      expect(screen.getByText(line)).toBeInTheDocument();
+      expect(screen.getByRole('progressbar', { name: t.vendorUsageBudgetLabel })).toHaveAttribute(
+        'aria-valuenow',
+        '61',
+      );
+    });
+
+    it('keeps the plain amount line for a unit that is no currency code', () => {
+      render(
+        <VendorAccountUsageRows
+          t={t}
+          usage={{ ...pulled, spend_unit: 'credits' }}
+          now={NOW}
+          vendor="anthropic"
+        />,
+      );
+      // Normalized like the rendered text, or the de leg (no-break space before
+      // the symbol) could never match and the check would pass vacuously.
+      const money = t.vendorUsageMoney(5000, 'EUR').replace(/\s+/g, ' ');
+      expect(screen.queryByText((content) => content.includes(money))).toBeNull();
+      expect(
+        screen.getByText(new RegExp(`/ 5000\\.00 ${t.vendorUsageCredits}`)),
+      ).toBeInTheDocument();
+    });
+  });
+
   describe(`VendorAccountUsageRows GitHub Copilot [${locale}]`, () => {
     function renderCopilot(usage: VendorAccountUsage) {
       return render(

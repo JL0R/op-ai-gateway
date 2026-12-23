@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -44,9 +46,11 @@ const maxUsageResponseBytes = 64 << 10
 // GET AnthropicOAuthUsageURL and the bearer accessToken. The body is mapped as
 // five_hour -> the five-hour window and seven_day -> the weekly window, each by
 // utilization (0..100, clamped) and resets_at (RFC 3339). A window that is null or
-// absent (a weekly-only plan has no five_hour) stays unknown: -1 and nil. A body
-// from which neither window could be read is an error, so the caller never stores
-// an empty snapshot as a success.
+// absent (a weekly-only plan has no five_hour) stays unknown: -1 and nil. A plan
+// without any window (a budget-billed account) reads its budget from "spend"
+// instead (readAnthropicBudget). A body from which neither a window nor a budget
+// could be read is an error, so the caller never stores an empty snapshot as a
+// success.
 //
 // REVERSE-ENGINEERED / VERIFY-LIVE.
 func FetchAnthropicSubscriptionUsage(ctx context.Context, httpClient *http.Client, accessToken string) (OpenAISubscriptionUsage, error) {
@@ -194,6 +198,7 @@ func parseAnthropicSubscriptionUsage(body []byte) (OpenAISubscriptionUsage, bool
 	var env struct {
 		FiveHour *anthropicUsageWindow `json:"five_hour"`
 		SevenDay *anthropicUsageWindow `json:"seven_day"`
+		Spend    *anthropicUsageSpend  `json:"spend"`
 	}
 	_ = json.Unmarshal(body, &env)
 
@@ -202,7 +207,113 @@ func parseAnthropicSubscriptionUsage(body []byte) (OpenAISubscriptionUsage, bool
 	usage.WeeklyPct, usage.WeeklyResetAt = readAnthropicUsageWindow(env.SevenDay)
 	known := usage.FiveHourPct != unknownUsagePct || usage.FiveHourResetAt != nil ||
 		usage.WeeklyPct != unknownUsagePct || usage.WeeklyResetAt != nil
+	// "spend" is a usage budget only on a plan without windows; beside a window
+	// (Pro / Max) it describes the optional extra usage and is left out, the same
+	// rule as the overage headers' scrape.
+	if !known && readAnthropicBudget(env.Spend, &usage) {
+		known = true
+	}
 	return usage, known
+}
+
+// anthropicUsageSpend is the "spend" object of a budget-billed account's usage
+// body: whether the budget is on, and its limit and use as money.
+type anthropicUsageSpend struct {
+	Enabled bool                 `json:"enabled"`
+	Limit   *anthropicUsageMoney `json:"limit"`
+	Used    *anthropicUsageMoney `json:"used"`
+}
+
+// anthropicUsageMoney is an amount of money: an integer count of the currency's
+// minor unit and the decimal exponent that scales it (500000 with exponent 2 is
+// 5000.00). The amount and the exponent stay raw so a missing, fractional or
+// wrong-typed one is refused instead of read as 0 or rounded.
+type anthropicUsageMoney struct {
+	AmountMinor json.RawMessage `json:"amount_minor"`
+	Currency    string          `json:"currency"`
+	Exponent    json.RawMessage `json:"exponent"`
+}
+
+// anthropicCurrency is what a currency code must look like to be stored: three
+// ASCII letters, ISO 4217 style.
+var anthropicCurrency = regexp.MustCompile(`^[A-Z]{3}$`)
+
+// maxMoneyExponent bounds the decimal exponent of an amount; real currencies use
+// 0 to 4.
+const maxMoneyExponent = 6
+
+// readAnthropicBudget fills usage's spend control from a budget-billed account's
+// "spend": SpendUnit the currency, SpendLimit / SpendUsed / SpendRemaining the
+// amounts as plain decimals with the exponent's digits (remaining never below 0)
+// and SpendUsedPct the used share computed from them (0..100, clamped). The
+// vendor's own "percent" is not read: no live sample has pinned its scale. The
+// body names no reset, so SpendResetAt stays unknown (the overage headers carry
+// it, and the merge keeps theirs). It reports false, leaving usage as it was,
+// for a budget that is off or not readable as one: a missing or non-positive
+// limit, a used amount in another currency or exponent, a missing, non-integer
+// or out-of-range exponent, a negative or non-integer amount, or a currency that
+// is no three-letter code (compared and stored upper-cased).
+func readAnthropicBudget(sp *anthropicUsageSpend, usage *OpenAISubscriptionUsage) bool {
+	if sp == nil || !sp.Enabled || sp.Limit == nil || sp.Used == nil {
+		return false
+	}
+	lim, used := *sp.Limit, *sp.Used
+	currency := strings.ToUpper(lim.Currency)
+	if currency != strings.ToUpper(used.Currency) || !anthropicCurrency.MatchString(currency) {
+		return false
+	}
+	exp, okExp := readMoneyExponent(lim.Exponent)
+	if usedExp, ok := readMoneyExponent(used.Exponent); !okExp || !ok || usedExp != exp {
+		return false
+	}
+	limit, okLimit := readMinorAmount(lim.AmountMinor)
+	spent, okUsed := readMinorAmount(used.AmountMinor)
+	if !okLimit || !okUsed || limit <= 0 {
+		return false
+	}
+	usage.SpendUnit = currency
+	usage.SpendLimit = formatMinorAmount(limit, exp)
+	usage.SpendUsed = formatMinorAmount(spent, exp)
+	usage.SpendRemaining = formatMinorAmount(max(0, limit-spent), exp)
+	usage.SpendUsedPct = math.Min(float64(spent)/float64(limit)*100, maxUsagePct)
+	return true
+}
+
+// maxMinorAmount bounds an amount in minor units so the arithmetic on it cannot
+// overflow (2^53, the largest integer a JSON number holds exactly).
+const maxMinorAmount = 1 << 53
+
+// readMoneyExponent reads a decimal exponent, an integer 0..maxMoneyExponent;
+// false for an absent, null, fractional, wrong-typed or out-of-range one.
+func readMoneyExponent(raw json.RawMessage) (int, bool) {
+	var n int
+	if json.Unmarshal(raw, &n) != nil || n < 0 || n > maxMoneyExponent {
+		return 0, false
+	}
+	return n, true
+}
+
+// readMinorAmount reads a non-negative integer amount of minor units; false for an
+// absent, fractional, negative, wrong-typed or too large one.
+func readMinorAmount(raw json.RawMessage) (int64, bool) {
+	var n int64
+	if json.Unmarshal(raw, &n) != nil || n < 0 || n > maxMinorAmount {
+		return 0, false
+	}
+	return n, true
+}
+
+// formatMinorAmount writes n minor units with exp decimal digits: 305012 with
+// exponent 2 is "3050.12", 5000 with exponent 0 is "5000".
+func formatMinorAmount(n int64, exp int) string {
+	if exp == 0 {
+		return strconv.FormatInt(n, 10)
+	}
+	scale := int64(1)
+	for range exp {
+		scale *= 10
+	}
+	return fmt.Sprintf("%d.%0*d", n/scale, exp, n%scale)
 }
 
 func readAnthropicUsageWindow(w *anthropicUsageWindow) (float64, *time.Time) {
