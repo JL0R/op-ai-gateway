@@ -18485,7 +18485,14 @@ names, terms and the topic. The constraints found in the code:
   it), writes no last-used-model marker of the token (the unknown-model redirect's first target stays the model
   the token's clients last used), and reaches neither a vendor account nor a model group. **An unknown loaded state counts as not loaded**
   (an upstream with no agent report and no stored loaded-models path gets no suggestions, as the listing shows
-  it as not loaded). With no loaded instance, with every loaded one at its cap (no over-cap serving:
+  it as not loaded). **A gateway poll the gateway has outdated counts as unknown too:** for an application
+  without a fresh agent report the loaded set is the gateway's own poll, up to one health-check interval old,
+  and a chat request for another model may since have made a multi-model backend (Ollama, llama-swap) swap the
+  polled model out. So the loaded-model registry records, per application, when the gateway dispatched a model
+  address the poll did not list (`NoteDispatch`, from `resolveTarget`, the seam every relay path resolves
+  through), and the loaded-only read (`LoadedOnlyAppModels`, the optional `routing.LoadedOnlyModelChecker`)
+  treats that application's poll as unknown until a newer poll is stored; a fresh agent report wins as
+  before, ordinary routing reads the unchanged set, and a loaded-only dispatch never marks. With no loaded instance, with every loaded one at its cap (no over-cap serving:
   suggestions never take the chat's capacity), or with a loaded instance that is unusable, the resolve fails at
   once with `routing.no_loaded_instance`. **Both relay paths**, the chat core and the FIM core, answer it
   `409 routing.no_loaded_instance`, and the handler turns it into `409 portal.chat_suggest_not_ready`. It is
@@ -18527,7 +18534,10 @@ upstream on dispatch. A new mode was added instead.
 
 **Consequence:** suggestions never cause a model load, start or eviction and never queue behind chat, so a typing
 pause costs no capacity the chat needs. The price is that a model that is not loaded gives no suggestions until
-something else loads it, and that a busy instance gives none under load. Suggestions are local compute, so they
+something else loads it, that a busy instance gives none under load, and that on a gateway-polled application
+(no agent) suggestions may stay off for up to one health-check interval after a chat send of a model that poll
+did not list, even when the backend kept the suggestion model loaded; a poll that was already under way when
+the chat request went out can still be stored after it and be trusted, a window of one poll's round trip. Suggestions are local compute, so they
 need no vendor account and spend no vendor quota, but each one is a billed request of the principal that counts
 against its limits and shows in Activity (the FIM leg by its `provider_path` `/infill` or `/api/generate`, the
 chat leg as a chat call). The portal and the gate share one eligibility predicate, and the gate is the

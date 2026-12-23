@@ -255,4 +255,5 @@
 - [ ] `cd gateway/frontend && npm run test && npm run build && npm run lint && npm run format:check`
 - [ ] Sonar per repo flow (`make sonar-gate` + branch-findings, judged on new code).
 - [ ] Manual check in the running portal with a loaded local model (and once with it unloaded → no load triggered on the agent).
+- [ ] Manual check: chat model and suggestion model on one Ollama/llama-swap app without an agent, send then type immediately → the chat model stays loaded.
 - [ ] Before the PR: fold durable content into `docs/architecture/` (Task 9), delete `docs/superpowers/`, check `git diff --name-only main...HEAD` shows neither path.

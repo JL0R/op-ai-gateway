@@ -644,3 +644,46 @@ func TestChatSuggestLeavesLastUsedModel(t *testing.T) {
 		})
 	}
 }
+
+// On an application only the gateway's own poll reports for (no agent), a chat request
+// for another model may have swapped the polled suggestion model out, so a suggestion
+// right after it is refused 409 until a newer poll is stored: chat model and suggestion
+// model on one llama-swap application, poll {suggestion model}, chat send, suggestion.
+// (The tools verdict makes the llama-swap model a chat model; the type alone does not.)
+func TestChatSuggestNotReadyAfterADispatchOutsideThePoll(t *testing.T) {
+	now := time.Now().UTC()
+	tools := []routing.CapabilityRow{{Capability: routing.CapabilityTools, Verdict: routing.CapabilityYes, Source: routing.CapabilitySourceManual, CheckedAt: now}}
+	w := newChatSuggestWorld(t, http.StatusOK, chatSuggestAnswer, completionsFixture{appType: routing.ProviderLlamaSwap, caps: tools}, false)
+	ctx := context.Background()
+	if err := w.srv.Routes.CreateMapping(ctx, routing.ModelMapping{ID: "route-big", ApplicationID: "app-fim", GatewayModelName: "big-chat", AppModelName: "big-upstream", Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+	clock := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	w.srv.LoadedModels.now = func() time.Time { return clock }
+	w.srv.LoadedModels.SetGatewayProbe("app-fim", []string{"qwen-coder-upstream"})
+	body := chatSuggestBody("coder", chatSuggestDraftPrefix, "")
+	requireSuggestion(t, w.postSession(body), " two numbers")
+
+	clock = clock.Add(time.Second)
+	send := w.postTo("/v1/chat/completions", `{"model":"big-chat","messages":[{"role":"user","content":"hi"}]}`, map[string]string{"Authorization": "Bearer dev-secret"})
+	if send.Code != http.StatusOK {
+		t.Fatalf("chat send: status = %d, want 200; body = %s", send.Code, send.Body.String())
+	}
+	if _, _, raw := w.calls.last(t); !strings.Contains(raw, `"big-upstream"`) {
+		t.Fatalf("chat send went upstream as %s, want big-upstream", raw)
+	}
+	upstreamCalls := w.calls.calls()
+
+	rec := w.postSession(body)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("suggestion after the send: status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+	}
+	requireErrorCode(t, rec.Body.String(), "portal.chat_suggest_not_ready")
+	if n := w.calls.calls(); n != upstreamCalls {
+		t.Fatalf("upstream calls = %d after the refused suggestion, want %d", n, upstreamCalls)
+	}
+
+	clock = clock.Add(time.Second)
+	w.srv.LoadedModels.SetGatewayProbe("app-fim", []string{"qwen-coder-upstream"})
+	requireSuggestion(t, w.postSession(body), " two numbers")
+}

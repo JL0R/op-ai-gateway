@@ -187,8 +187,10 @@ func admissionStart(req inference.Request, now time.Time) time.Time {
 }
 
 type Target struct {
-	RouteID       string // serving model mapping id (kept for usage attribution)
-	ServerID      string
+	RouteID  string // serving model mapping id (kept for usage attribution)
+	ServerID string
+	// ApplicationID is the serving mapping's application; "" on a vendor target.
+	ApplicationID string
 	Provider      string
 	Endpoint      string
 	Model         string
@@ -438,6 +440,25 @@ type ServerBusyChecker interface {
 // unchanged. Satisfied by *gateway.LoadedModelRegistry.
 type LoadedModelChecker interface {
 	LoadedAppModels(appID, serverID string) []string
+}
+
+// LoadedOnlyModelChecker is an optional extension of LoadedModelChecker: a checker that
+// implements it is asked LoadedOnlyAppModels instead of LoadedAppModels for a loaded-only
+// request (inference.Request.LoadedOnly), and only there. That read may be stricter: the
+// gateway's registry leaves out a polled set it can no longer vouch for because the
+// gateway has since sent another model to the application, which a multi-model backend
+// may have swapped the polled one out for. Ordinary routing never reads it. Satisfied by
+// *gateway.LoadedModelRegistry.
+type LoadedOnlyModelChecker interface {
+	LoadedOnlyAppModels(appID, serverID string) []string
+}
+
+// loadedOnlyRead adapts a LoadedOnlyModelChecker to LoadedModelChecker, so modelLoadedOn
+// reads the loaded-only set.
+type loadedOnlyRead struct{ c LoadedOnlyModelChecker }
+
+func (l loadedOnlyRead) LoadedAppModels(appID, serverID string) []string {
+	return l.c.LoadedOnlyAppModels(appID, serverID)
 }
 
 // ServerActivityChecker reports a server's live inference activity for swap-protection:
@@ -3196,14 +3217,19 @@ func (r *Resolver) swapProtected(c MappingCandidate, now time.Time) bool {
 // loadedPool is the candidates of pool whose model is loaded on their instance
 // (modelLoadedOn), in pool's order, for a loaded-only request
 // (inference.Request.LoadedOnly). Unlike the loaded partition it is strict: without a
-// checker the loaded state is unknown, and no candidate counts as loaded.
+// checker the loaded state is unknown, and no candidate counts as loaded. A checker that
+// also implements LoadedOnlyModelChecker is read through LoadedOnlyAppModels.
 func (r *Resolver) loadedPool(pool []MappingCandidate) []MappingCandidate {
 	if r.loaded == nil {
 		return nil
 	}
+	checker := r.loaded
+	if strict, ok := r.loaded.(LoadedOnlyModelChecker); ok {
+		checker = loadedOnlyRead{c: strict}
+	}
 	out := make([]MappingCandidate, 0, len(pool))
 	for _, c := range pool {
-		if modelLoadedOn(r.loaded, c) {
+		if modelLoadedOn(checker, c) {
 			out = append(out, c)
 		}
 	}
@@ -3408,6 +3434,7 @@ func (r *Resolver) targetFrom(ctx context.Context, c MappingCandidate, apiFlavor
 	return Target{
 		RouteID:              mapping.ID,
 		ServerID:             server.ID,
+		ApplicationID:        app.ID,
 		Provider:             app.Type,
 		Endpoint:             ApplicationEndpoint(server, app),
 		Model:                mapping.GatewayModelName,

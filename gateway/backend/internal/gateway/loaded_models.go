@@ -4,6 +4,7 @@
 package gateway
 
 import (
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -33,24 +34,36 @@ type loadedEntry struct {
 // coalescing "loaded changed" signal to Subscribe()rs (used by the model-servers SSE) on
 // each SetGatewayProbe/SetAgentReport write, so a live view can react without polling.
 // The agent-report TTL is evaluated lazily on read.
+//
+// The gateway poll can be up to one health-check interval old, and nothing else updates
+// it when the gateway itself sends another model to a multi-model backend (Ollama,
+// llama-swap) that may swap the polled one out. For that the registry also keeps, per
+// application, when the gateway last dispatched a model the application's poll did not
+// list (NoteDispatch). The ordinary read (LoadedAppModels) ignores it; the loaded-only
+// read (LoadedOnlyAppModels) treats such an application's poll as unknown until a newer
+// poll is stored.
 type LoadedModelRegistry struct {
 	mu       sync.RWMutex
 	byApp    map[string]loadedEntry // gateway-poll, keyed by application id
 	byServer map[string]loadedEntry // agent-report, keyed by server id
-	subs     map[chan struct{}]struct{}
-	agentTTL time.Duration
-	now      func() time.Time
+	// dispatchedAt is, per application id, the last time the gateway dispatched a model
+	// address its gateway poll did not list (NoteDispatch).
+	dispatchedAt map[string]time.Time
+	subs         map[chan struct{}]struct{}
+	agentTTL     time.Duration
+	now          func() time.Time
 }
 
 // NewLoadedModelRegistry returns an empty registry. A nil registry is a valid
 // "feature off" value handled by every method.
 func NewLoadedModelRegistry() *LoadedModelRegistry {
 	return &LoadedModelRegistry{
-		byApp:    make(map[string]loadedEntry),
-		byServer: make(map[string]loadedEntry),
-		subs:     make(map[chan struct{}]struct{}),
-		agentTTL: defaultAgentLoadedTTL,
-		now:      time.Now,
+		byApp:        make(map[string]loadedEntry),
+		byServer:     make(map[string]loadedEntry),
+		dispatchedAt: make(map[string]time.Time),
+		subs:         make(map[chan struct{}]struct{}),
+		agentTTL:     defaultAgentLoadedTTL,
+		now:          time.Now,
 	}
 }
 
@@ -148,6 +161,34 @@ func (r *LoadedModelRegistry) Retain(liveApps, liveServers map[string]struct{}) 
 			delete(r.byServer, id)
 		}
 	}
+	for id := range r.dispatchedAt {
+		if _, ok := liveApps[id]; !ok {
+			delete(r.dispatchedAt, id)
+		}
+	}
+}
+
+// NoteDispatch records that the gateway is about to send a request for the upstream model
+// address to application appID. When the application's gateway poll does not list address,
+// the backend may load it and swap a listed model out, so the poll is no longer a basis for
+// a loaded-only resolve: LoadedOnlyAppModels treats it as unknown until a newer poll is
+// stored. A dispatch of a listed model, to an application without a poll entry (nothing a
+// loaded-only read would trust) or with a blank id or address marks nothing. It publishes
+// nothing: the ordinary loaded state is unchanged. A nil registry is a no-op.
+func (r *LoadedModelRegistry) NoteDispatch(appID, address string) {
+	if r == nil || appID == "" || address == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.byApp[appID]
+	if !ok || slices.Contains(e.models, address) {
+		return
+	}
+	if r.dispatchedAt == nil {
+		r.dispatchedAt = make(map[string]time.Time)
+	}
+	r.dispatchedAt[appID] = r.now()
 }
 
 // LoadedAppModels returns the loaded upstream-model names for an application on a
@@ -167,6 +208,30 @@ func (r *LoadedModelRegistry) LoadedAppModels(appID, serverID string) []string {
 		return append([]string(nil), e.models...)
 	}
 	return nil
+}
+
+// LoadedOnlyAppModels is LoadedAppModels for a loaded-only resolve
+// (inference.Request.LoadedOnly, routing.LoadedOnlyModelChecker): a fresh agent report wins
+// as it does there, but a gateway poll stored no later than the application's last
+// dispatch outside it (NoteDispatch) is unknown and returns nil, because the backend may
+// have swapped a polled model out since.
+func (r *LoadedModelRegistry) LoadedOnlyAppModels(appID, serverID string) []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if e, ok := r.byServer[serverID]; ok && len(e.models) > 0 && r.now().Sub(e.at) <= r.agentTTL {
+		return append([]string(nil), e.models...)
+	}
+	e, ok := r.byApp[appID]
+	if !ok {
+		return nil
+	}
+	if mark, marked := r.dispatchedAt[appID]; marked && !e.at.After(mark) {
+		return nil
+	}
+	return append([]string(nil), e.models...)
 }
 
 // normalizeModelSet drops empties, dedups, and sorts a model-name set so the stored

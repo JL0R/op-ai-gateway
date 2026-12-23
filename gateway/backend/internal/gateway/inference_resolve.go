@@ -75,6 +75,7 @@ func (s *Server) resolveTarget(ctx context.Context, token *auth.Token, req infer
 	if carriesLimitStanding(ctx) {
 		setServedVendorStanding(ctx, s.vendorLimitStanding(ctx, *token, target, readings))
 	}
+	s.noteDispatch(req, target)
 	// A loaded-only request (inference.Request.LoadedOnly, the portal chat's prompt
 	// suggestions) writes no marker: the marker is the unknown-model redirect's first
 	// target, and a suggestion model must not take the place of the model the token's
@@ -225,4 +226,18 @@ func isDataOrHTTPURL(s string) bool {
 		}
 	}
 	return false
+}
+
+// noteDispatch tells the loaded-model registry that the request is about to be sent to
+// target's application (LoadedModelRegistry.NoteDispatch), so a loaded-only resolve stops
+// trusting a gateway poll that does not list the model: a multi-model backend may swap a
+// polled model out for it. resolveTarget is the one seam every relay path resolves its
+// dispatch target through, so this is where the mark goes. A loaded-only request only
+// goes to a model that is already loaded and a check-only one goes nowhere, so neither
+// marks; nor does a vendor target, which has no application.
+func (s *Server) noteDispatch(req inference.Request, target routing.Target) {
+	if req.LoadedOnly || req.CheckOnly || target.VendorAccountID != "" {
+		return
+	}
+	s.LoadedModels.NoteDispatch(target.ApplicationID, target.ProviderModel)
 }

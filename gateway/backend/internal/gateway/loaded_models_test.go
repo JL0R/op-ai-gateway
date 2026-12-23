@@ -141,3 +141,107 @@ func TestLoadedModelRegistryNilSafeSubscribe(t *testing.T) {
 	}
 	r.publish() // must not panic
 }
+
+// newClockedRegistry is a registry on a settable clock.
+func newClockedRegistry() (*LoadedModelRegistry, *time.Time) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	r := NewLoadedModelRegistry()
+	r.now = func() time.Time { return now }
+	return r, &now
+}
+
+// A dispatch of a model the application's probe does not list makes the probe unknown to
+// a loaded-only read until a newer probe is stored; the ordinary read is unchanged.
+func TestLoadedModelRegistryDispatchOutsideProbeIsUnknownToLoadedOnly(t *testing.T) {
+	r, now := newClockedRegistry()
+	r.SetGatewayProbe("app1", []string{"small"})
+	if got := r.LoadedOnlyAppModels("app1", "srv1"); !reflect.DeepEqual(got, []string{"small"}) {
+		t.Fatalf("loaded-only read before any dispatch = %v, want [small]", got)
+	}
+
+	*now = now.Add(time.Second)
+	r.NoteDispatch("app1", "chat-model")
+
+	if got := r.LoadedOnlyAppModels("app1", "srv1"); got != nil {
+		t.Fatalf("loaded-only read after a dispatch outside the probe = %v, want nil (unknown)", got)
+	}
+	if got := r.LoadedAppModels("app1", "srv1"); !reflect.DeepEqual(got, []string{"small"}) {
+		t.Fatalf("ordinary read after the dispatch = %v, want the probe's [small]", got)
+	}
+
+	// A probe stored at the same instant as the mark is not newer.
+	r.SetGatewayProbe("app1", []string{"small"})
+	if got := r.LoadedOnlyAppModels("app1", "srv1"); got != nil {
+		t.Fatalf("loaded-only read after a probe at the mark's instant = %v, want nil", got)
+	}
+
+	*now = now.Add(time.Second)
+	r.SetGatewayProbe("app1", []string{"chat-model"})
+	if got := r.LoadedOnlyAppModels("app1", "srv1"); !reflect.DeepEqual(got, []string{"chat-model"}) {
+		t.Fatalf("loaded-only read after a newer probe = %v, want [chat-model]", got)
+	}
+}
+
+// A dispatch of a model the probe already lists, a dispatch to an application without a
+// probe entry and a blank dispatch mark nothing; marks are per application.
+func TestLoadedModelRegistryDispatchThatMarksNothing(t *testing.T) {
+	r, now := newClockedRegistry()
+	r.SetGatewayProbe("app1", []string{"chat-model", "small"})
+	r.SetGatewayProbe("app2", []string{"other"})
+	*now = now.Add(time.Second)
+
+	r.NoteDispatch("app1", "chat-model")
+	r.NoteDispatch("app-unprobed", "chat-model")
+	r.NoteDispatch("", "chat-model")
+	r.NoteDispatch("app1", "")
+	r.NoteDispatch("app2", "chat-model")
+
+	if got := r.LoadedOnlyAppModels("app1", "srv1"); !reflect.DeepEqual(got, []string{"chat-model", "small"}) {
+		t.Fatalf("app1 after a dispatch of a listed model = %v, want [chat-model small]", got)
+	}
+	if got := r.LoadedOnlyAppModels("app2", "srv1"); got != nil {
+		t.Fatalf("app2 after a dispatch outside its probe = %v, want nil", got)
+	}
+	if got := r.LoadedOnlyAppModels("app-unprobed", "srv1"); got != nil {
+		t.Fatalf("an application without a probe = %v, want nil", got)
+	}
+}
+
+// A fresh agent report wins over the mark as it wins over the probe.
+func TestLoadedModelRegistryAgentReportIgnoresDispatchMark(t *testing.T) {
+	r, now := newClockedRegistry()
+	r.SetGatewayProbe("app1", []string{"small"})
+	r.SetAgentReport("srv1", []string{"small"})
+	*now = now.Add(time.Second)
+	r.NoteDispatch("app1", "chat-model")
+
+	if got := r.LoadedOnlyAppModels("app1", "srv1"); !reflect.DeepEqual(got, []string{"small"}) {
+		t.Fatalf("loaded-only read with a fresh agent report = %v, want the report's [small]", got)
+	}
+	*now = now.Add(defaultAgentLoadedTTL + time.Second)
+	if got := r.LoadedOnlyAppModels("app1", "srv1"); got != nil {
+		t.Fatalf("loaded-only read once the report went stale = %v, want nil (the marked probe)", got)
+	}
+}
+
+// Retain drops the marks of applications that are gone, and a nil registry ignores both
+// calls.
+func TestLoadedModelRegistryDispatchMarkRetainAndNil(t *testing.T) {
+	r, now := newClockedRegistry()
+	r.SetGatewayProbe("app1", []string{"small"})
+	*now = now.Add(time.Second)
+	r.NoteDispatch("app1", "chat-model")
+	r.Retain(nil, nil)
+	r.mu.RLock()
+	marks := len(r.dispatchedAt)
+	r.mu.RUnlock()
+	if marks != 0 {
+		t.Fatalf("dispatch marks after Retain(nil) = %d, want 0", marks)
+	}
+
+	var nilReg *LoadedModelRegistry
+	nilReg.NoteDispatch("app1", "chat-model")
+	if got := nilReg.LoadedOnlyAppModels("app1", "srv1"); got != nil {
+		t.Fatalf("nil registry = %v, want nil", got)
+	}
+}

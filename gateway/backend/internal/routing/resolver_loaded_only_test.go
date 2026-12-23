@@ -311,3 +311,45 @@ func TestLoadedOnlyIgnoresTheAffinityPin(t *testing.T) {
 		t.Fatalf("pin after a loaded-only request: ok %v, err %v; want none", ok, err)
 	}
 }
+
+// fakeStrictLoaded is a LoadedOnlyModelChecker whose loaded-only read may disagree with
+// its ordinary one, as the gateway's registry does after a dispatch outside its poll.
+type fakeStrictLoaded struct {
+	fakeLoaded
+	strict map[string][]string
+}
+
+func (f *fakeStrictLoaded) LoadedOnlyAppModels(_, serverID string) []string {
+	return f.strict[serverID]
+}
+
+// A checker that also answers the loaded-only read is asked that read for a loaded-only
+// request, on the plain path and on a server override alike, while ordinary routing keeps
+// its ordinary read: here srv_slow reads loaded for ordinary routing but unknown for a
+// loaded-only request, which is therefore refused, and srv_fast the other way round.
+func TestLoadedOnlyReadsTheLoadedOnlyCheck(t *testing.T) {
+	r := NewResolver(seededResolverStore(t, loadedOnlyNow), func() time.Time { return loadedOnlyNow }, nil)
+	checker := &fakeStrictLoaded{fakeLoaded: fakeLoaded{byServer: map[string][]string{"srv_slow": {"qwen2.5"}}}}
+	r.SetLoadedModelChecker(checker)
+
+	if target, err := r.Resolve(context.Background(), auth.Token{}, chatRequest("qwen-coder")); err != nil || target.ServerID != "srv_slow" {
+		t.Fatalf("ordinary Resolve = %q, %v; want srv_slow, loaded per the ordinary read", target.ServerID, err)
+	}
+	if _, err := r.Resolve(context.Background(), auth.Token{}, loadedOnlyRequest()); !errors.Is(err, ErrNoLoadedInstance) {
+		t.Fatalf("loaded-only Resolve err = %v, want ErrNoLoadedInstance (the loaded-only read knows nothing loaded)", err)
+	}
+	override := loadedOnlyRequest()
+	override.ServerOverrideID = "srv_slow"
+	if _, err := r.Resolve(context.Background(), auth.Token{}, override); !errors.Is(err, ErrNoLoadedInstance) {
+		t.Fatalf("loaded-only override to srv_slow: err = %v, want ErrNoLoadedInstance", err)
+	}
+
+	checker.strict = map[string][]string{"srv_fast": {"qwen2.5"}}
+	target, err := r.Resolve(context.Background(), auth.Token{}, loadedOnlyRequest())
+	if err != nil || target.ServerID != "srv_fast" {
+		t.Fatalf("loaded-only Resolve = %q, %v; want srv_fast, loaded per the loaded-only read", target.ServerID, err)
+	}
+	if target.ApplicationID != "app_fast" {
+		t.Fatalf("target.ApplicationID = %q, want app_fast", target.ApplicationID)
+	}
+}

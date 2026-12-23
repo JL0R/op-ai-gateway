@@ -2551,7 +2551,15 @@ instance candidate (`instanceDemand`):
   `resolveTarget` skips it), reaches a vendor account or a model group
   (`ErrModelNotCapable`), or starts anything; a server override (the token's) is held to the same rule. An
   unknown loaded state (no agent report, no stored loaded-models path) counts as not loaded, and a loaded but
-  unusable instance is refused the same way rather than as a `503`. Both relay paths (chat and FIM) answer it
+  unusable instance is refused the same way rather than as a `503`. A checker that also implements the
+  optional `LoadedOnlyModelChecker` is read through `LoadedOnlyAppModels` for this mode only (`loadedPool`).
+  The gateway's registry implements it to distrust an outdated poll: for an application without a fresh agent
+  report, a dispatch of a model address its gateway poll did not list (`LoadedModelRegistry.NoteDispatch`,
+  called from the gateway's `resolveTarget` for every request that is neither loaded-only nor check-only and
+  has no vendor target) makes that application's poll unknown to a loaded-only resolve until a newer poll is
+  stored, because a multi-model backend (Ollama, llama-swap) may have swapped the polled model out for it.
+  Ordinary routing reads the unchanged set, so its prefer-loaded partition and swap protection are as before;
+  `Target.ApplicationID` carries the application for the mark. Both relay paths (chat and FIM) answer it
   `409`; the mode is set by the gateway only and never parsed from a client body. A too-long prompt may still
   be served on the loaded instance, because the suggestion endpoint trims to the model's window itself.
 

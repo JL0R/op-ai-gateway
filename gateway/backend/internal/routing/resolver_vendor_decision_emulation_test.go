@@ -283,6 +283,7 @@ var vendorDecisionEmulationTargetMayBeZero = map[string]bool{
 	"CopilotCompletions":          true, // an emulated decision target is no FIM target
 	"VendorShareUsageWithMembers": true, // the owner opt-in; this fixture leaves it off
 	"ServerID":                    true, // no on-prem server
+	"ApplicationID":               true, // no on-prem application
 	"APIToken":                    true, // bearer resolved at dispatch, not carried here
 	"APITokenHeader":              true, // Authorization is set by the dispatch layer
 	"ResponsesMode":               true, // zero == translate; a decision request is no Responses request
