@@ -35,13 +35,15 @@ var (
 )
 
 func testFileArea(id, ownerID string, now time.Time) (FileArea, FileAreaSecret) {
-	return FileArea{
-			ID: id, Name: "Area " + id, OwnerKind: "user", OwnerID: ownerID, Scope: "user", ScopeRef: "",
-			StorageServerID: "srv_fa", Mode: "shared", QuotaBytes: 1000, DEKSealed: "enc:dek-" + id, KeyVersion: 1,
-			CreatedAt: now, UpdatedAt: now,
-		}, FileAreaSecret{
-			Principal: "user:" + ownerID, Access: "rw", SecretSealed: "enc:sec-" + id, SecretSHA256: "sha-" + id, CreatedAt: now,
-		}
+	area := FileArea{
+		ID: id, Name: "Area " + id, OwnerKind: "user", OwnerID: ownerID, Scope: "user", ScopeRef: "",
+		StorageServerID: "srv_fa", Mode: "shared", QuotaBytes: 1000, DEKSealed: "enc:dek-" + id, KeyVersion: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	secret := FileAreaSecret{
+		Principal: "user:" + ownerID, Access: "rw", SecretSealed: "enc:sec-" + id, SecretSHA256: "sha-" + id, CreatedAt: now,
+	}
+	return area, secret
 }
 
 func runFileAreaConformance(t *testing.T, s fileAreaStore) {
