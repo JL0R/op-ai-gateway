@@ -347,8 +347,10 @@ func originOf(raw string) (origin, bool) {
 
 // gatewayProvider builds the provider entry: existing options stay in
 // their order, competing authentication goes, and after an origin change
-// no old header or query value (possibly credentials) is kept.
-func gatewayProvider(existing *jsonobj.Object, base, token string) *jsonobj.Object {
+// no old header or query value (possibly credentials) is kept. The Codex
+// actor header follows imageGeneration (see withActorHeader), also after
+// an origin change dropped the old headers.
+func gatewayProvider(existing *jsonobj.Object, base, token string, imageGeneration bool) *jsonobj.Object {
 	provider := copyProviderOptions(existing)
 	oldOrigin, okOld := originOf(str(field(provider, "base_url")))
 	newOrigin, okNew := originOf(base)
@@ -365,6 +367,7 @@ func gatewayProvider(existing *jsonobj.Object, base, token string) *jsonobj.Obje
 			provider.Set(k, withoutAuthHeaders(headers))
 		}
 	}
+	withActorHeader(provider, imageGeneration)
 	provider.Set("name", gwurl.CodexProviderName(base))
 	provider.Set("base_url", base)
 	provider.Set("experimental_bearer_token", token)
@@ -653,6 +656,9 @@ type setupRun struct {
 	token      string
 	providerID string
 	model      string
+	// imageGeneration is the gateway's answer for this token (see
+	// FetchFeatures); it decides the actor header.
+	imageGeneration bool
 }
 
 type setupOutcome struct {
@@ -670,6 +676,7 @@ func runSetup(ctx context.Context, r setupRun) (out setupOutcome, err error) {
 	if err != nil {
 		return setupOutcome{}, err
 	}
+	imageNotices := r.askFeatures(ctx)
 	st, cleanup, err := newStage("codex-gateway-setup-")
 	if err != nil {
 		return setupOutcome{}, err
@@ -721,7 +728,27 @@ func runSetup(ctx context.Context, r setupRun) (out setupOutcome, err error) {
 	if err != nil {
 		return setupOutcome{}, err
 	}
-	return setupOutcome{provider: t.providerID, model: selected, visible: len(visible), applied: applied, notices: notices}, nil
+	return setupOutcome{
+		provider: t.providerID, model: selected, visible: len(visible), applied: applied,
+		notices: append(imageNotices, notices...),
+	}, nil
+}
+
+// askFeatures asks the gateway whether this token gets Codex image
+// generation and records the answer in r.imageGeneration. Only image
+// generation sets the actor header; web search alone does not. It never
+// fails setup: a gateway without the endpoint (404) or one that cannot
+// answer leaves the header off, and the latter is mentioned in the returned
+// notices so the user knows why Codex offers no image tool.
+func (r *setupRun) askFeatures(ctx context.Context) []string {
+	provider := map[string]any{"base_url": r.base, "experimental_bearer_token": r.token}
+	features, err := FetchFeatures(ctx, provider, r.opts.Timeout)
+	if err != nil {
+		return []string{"Bildgenerierung in Codex bleibt aus: /codex/features war nicht abfragbar (" + redact(err, r.token).Error() +
+			"). Setup später erneut ausführen."}
+	}
+	r.imageGeneration = features.ImageGeneration
+	return nil
 }
 
 // switchInputs are the switch state and config.toml as read from
@@ -801,7 +828,7 @@ func chooseSetupTarget(saved, state *jsonobj.Object, r setupRun) (setupTarget, e
 		return setupTarget{}, err
 	}
 	t.providerID = providerID
-	t.provider = gatewayProvider(object(field(table(t.config, "model_providers"), providerID)), r.base, r.token)
+	t.provider = gatewayProvider(object(field(table(t.config, "model_providers"), providerID)), r.base, r.token, r.imageGeneration)
 	if t.priorGateway == nil {
 		t.priorGateway = &jsonobj.Object{}
 	}

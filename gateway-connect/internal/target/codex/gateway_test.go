@@ -37,6 +37,13 @@ type testGateway struct {
 	rows   []map[string]any
 	reqs   [][2]string
 	status int
+	// features is the /codex/features answer (nil: the answer is a 404, like
+	// an older gateway); featReqs records the (path, Authorization) of its
+	// requests apart from reqs so the models assertions stay as they are.
+	features    map[string]any
+	featStatus  int
+	featReqs    [][2]string
+	featHeaders []http.Header
 }
 
 func newTestGateway(t *testing.T) *testGateway {
@@ -50,6 +57,10 @@ func newTestGateway(t *testing.T) *testGateway {
 	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
 		defer g.mu.Unlock()
+		if r.URL.Path == "/v1/codex/features" {
+			g.serveFeatures(w, r)
+			return
+		}
 		g.reqs = append(g.reqs, [2]string{r.URL.Path, r.Header.Get("Authorization")})
 		if g.status != 0 {
 			w.WriteHeader(g.status)
@@ -60,6 +71,41 @@ func newTestGateway(t *testing.T) *testGateway {
 	}))
 	t.Cleanup(g.srv.Close)
 	return g
+}
+
+// serveFeatures answers GET /v1/codex/features; the caller holds g.mu.
+func (g *testGateway) serveFeatures(w http.ResponseWriter, r *http.Request) {
+	g.featReqs = append(g.featReqs, [2]string{r.URL.Path, r.Header.Get("Authorization")})
+	g.featHeaders = append(g.featHeaders, r.Header.Clone())
+	switch {
+	case g.featStatus != 0:
+		w.WriteHeader(g.featStatus)
+	case g.features == nil:
+		w.WriteHeader(http.StatusNotFound)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(g.features)
+	}
+}
+
+// setFeatures sets the /codex/features answer.
+func (g *testGateway) setFeatures(image, search bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.features = map[string]any{"image_generation": image, "web_search": search}
+	g.featStatus = 0
+}
+
+func (g *testGateway) setFeaturesStatus(code int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.featStatus = code
+}
+
+func (g *testGateway) featureRequests() [][2]string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.featReqs)
 }
 
 func (g *testGateway) url() string { return g.srv.URL + "/v1" }
@@ -262,7 +308,7 @@ func TestProviderRemovesCompetingAuthPreservesOtherOptions(t *testing.T) {
 		"http_headers": {"AUTHORIZATION": "old", "X-API-Key": "old-key", "X-Trace": "yes"},
 		"env_http_headers": {"Authorization": "OLD", "API-key": "OLD_KEY", "X-Region": "REGION"},
 		"request_max_retries": 7, "stream_max_retries": null}`),
-		"https://gateway.example/v1", "fake-new-token")
+		"https://gateway.example/v1", "fake-new-token", false)
 	want := mustObj(t, `{
 		"name": "gateway_example", "base_url": "https://gateway.example/v1",
 		"requires_openai_auth": false, "http_headers": {"X-Trace": "yes"},
@@ -303,7 +349,7 @@ func TestProviderNameIsACompatibleDomainInsteadOfAGenericOrStaleLabel(t *testing
 		"https://Gateway.Example./custom/v1/":    "gateway_example",
 		"https://xn--bcher-kva.example/proxy/v1": "xn_bcher_kva_example",
 	} {
-		got := gatewayProvider(mustObj(t, `{"name": "OpenAI-compatible Gateway"}`), url, "fake")
+		got := gatewayProvider(mustObj(t, `{"name": "OpenAI-compatible Gateway"}`), url, "fake", false)
 		if name, _ := got.Get("name"); name != want {
 			t.Errorf("%s: got %v want %s", url, name, want)
 		}
@@ -369,7 +415,7 @@ func TestChangedGatewayOriginDoesNotReceiveOldHeaderOrQueryCredentials(t *testin
 	old := `{"base_url": "https://old.example/v1", "query_params": {"api_key": "old-secret"},
 		"http_headers": {"X-Gateway-Token": "old-secret"},
 		"env_http_headers": {"X-Credential": "OLD_SECRET"}, "request_max_retries": 5}`
-	got := gatewayProvider(mustObj(t, old), "https://new.example/v1", "fake-new-token")
+	got := gatewayProvider(mustObj(t, old), "https://new.example/v1", "fake-new-token", false)
 	for _, key := range []string{"http_headers", "env_http_headers", "query_params"} {
 		if _, present := got.Get(key); present {
 			t.Errorf("%s kept", key)
@@ -379,7 +425,7 @@ func TestChangedGatewayOriginDoesNotReceiveOldHeaderOrQueryCredentials(t *testin
 		t.Errorf("request_max_retries %v", v)
 	}
 	// Same origin (default port spelled out, other path): routing data stays.
-	got = gatewayProvider(mustObj(t, old), "https://OLD.example:443/proxy/v1", "fake-new-token")
+	got = gatewayProvider(mustObj(t, old), "https://OLD.example:443/proxy/v1", "fake-new-token", false)
 	for _, key := range []string{"http_headers", "env_http_headers", "query_params"} {
 		if _, present := got.Get(key); !present {
 			t.Errorf("same origin: %s dropped", key)
@@ -1226,5 +1272,125 @@ func TestPreflightSetupChecksScopeURLAndCodex(t *testing.T) {
 	}
 	if len(r.gw.requests()) != 0 || r.exists("") {
 		t.Fatal("preflight contacted the gateway or created CODEX_HOME")
+	}
+}
+
+// configActorHeader returns the provider's http_headers entry for the Codex
+// actor-authorization marker ("" when there is none).
+func configActorHeader(t *testing.T, r *rig) string {
+	t.Helper()
+	cfg := r.fakeConfig()
+	for _, p := range cfg["model_providers"].(map[string]any) {
+		headers, _ := p.(map[string]any)["http_headers"].(map[string]any)
+		if v, ok := headers["x-openai-actor-authorization"].(string); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func TestSetupSetsTheActorHeaderWhenTheGatewayServesImages(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.setFeatures(true, true)
+	r.mustSetup()
+	if got := configActorHeader(t, r); got != "op-ai-gateway" {
+		t.Fatalf("actor header %q", got)
+	}
+	if want := [][2]string{{"/v1/codex/features", "Bearer " + testToken}}; !reflect.DeepEqual(r.gw.featureRequests(), want) {
+		t.Errorf("feature requests %v", r.gw.featureRequests())
+	}
+	if !reflect.DeepEqual(r.gw.requests(), modelsRequest()) {
+		t.Errorf("model requests %v", r.gw.requests())
+	}
+	for name, content := range r.files() {
+		if name != "config.toml" && strings.Contains(content, "x-openai-actor-authorization") {
+			t.Errorf("actor header in %s", name)
+		}
+	}
+	if strings.Contains(string(r.read("gateway-switch-state.json")), "op-ai-gateway") {
+		t.Error("marker in the switch state")
+	}
+	// The header is a marker, never the token.
+	if strings.Contains(encodeForTest(t, r.fakeConfig()["model_providers"].(map[string]any)["gateway_127_0_0_1"].(map[string]any)["http_headers"]), testToken) {
+		t.Error("token in http_headers")
+	}
+}
+
+func TestSetupRemovesTheActorHeaderWhenImagesGoAway(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.setFeatures(true, true)
+	r.mustSetup()
+	r.gw.setFeatures(false, true)
+	r.mustSetup()
+	if got := configActorHeader(t, r); got != "" {
+		t.Fatalf("actor header %q after images went away", got)
+	}
+	provider := r.fakeConfig()["model_providers"].(map[string]any)["gateway_127_0_0_1"].(map[string]any)
+	if _, present := provider["http_headers"]; present {
+		t.Errorf("empty http_headers kept: %v", provider["http_headers"])
+	}
+}
+
+func TestSetupWebSearchAloneSetsNoActorHeader(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.setFeatures(false, true)
+	r.mustSetup()
+	if got := configActorHeader(t, r); got != "" {
+		t.Fatalf("actor header %q", got)
+	}
+}
+
+func TestSetupWithAnOlderGatewayWritesNoActorHeader(t *testing.T) {
+	r := newFakeRig(t) // /codex/features answers 404
+	res := r.mustSetup()
+	if got := configActorHeader(t, r); got != "" {
+		t.Fatalf("actor header %q", got)
+	}
+	if len(r.gw.featureRequests()) != 1 {
+		t.Errorf("feature requests %v", r.gw.featureRequests())
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "features") {
+			t.Errorf("404 is not worth a warning: %q", w)
+		}
+	}
+}
+
+func TestSetupSurvivesAFeaturesFailureWithANote(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.setFeatures(true, true)
+	r.mustSetup()
+	r.gw.setFeaturesStatus(http.StatusInternalServerError)
+	res := r.mustSetup()
+	if got := configActorHeader(t, r); got != "" {
+		t.Fatalf("actor header %q after a failed features call", got)
+	}
+	if !strings.Contains(strings.Join(res.Warnings, "\n"), "Bildgenerierung") {
+		t.Errorf("no note about the missing header: %q", res.Warnings)
+	}
+}
+
+func TestActorHeaderNeverLeaksTheTokenAnywhere(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.setFeatures(true, true)
+	res := r.mustSetup()
+	all := res.Message + strings.Join(res.Warnings, "") + strings.Join(res.Changed, "")
+	if strings.Contains(all, testToken) {
+		t.Fatal("token in result")
+	}
+	if strings.Contains(string(r.read("gateway-switch-state.json")), testToken) {
+		t.Fatal("token in switch state")
+	}
+}
+
+func TestSetupKeepsImageOnlyRowsOutOfTheCatalog(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.addRow(map[string]any{"id": "gpt-image-2", "capabilities": map[string]any{"image": true, "image_edit": true}})
+	r.mustSetup()
+	if strings.Contains(string(r.read("model_catalog-local.json")), "gpt-image-2") {
+		t.Fatal("gpt-image-2 entered the Codex catalog")
+	}
+	if !strings.Contains(string(r.read("model_catalog-local.json")), "qwen3.8-27b-loaded") {
+		t.Fatal("chat model missing")
 	}
 }
