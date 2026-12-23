@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -195,9 +196,83 @@ func TestProbeTCP(t *testing.T) {
 	}
 }
 
+// TestPortLedgerNeverHandsOutAPortTwice pins the cure for the
+// TestRPCStopRefusedWhileHeld flake: two members of one test were handed the
+// same just-released port, so the second one's bind failed while its TCP
+// readiness probe reached the first one's listener and read it as running.
+func TestPortLedgerNeverHandsOutAPortTwice(t *testing.T) {
+	grabs := []int{5, 5, 6, 5, 6, 7}
+	grab := func() (int, error) {
+		p := grabs[0]
+		grabs = grabs[1:]
+		return p, nil
+	}
+	var l portLedger
+	var got []int
+	for range 3 {
+		p, err := l.take(grab)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, p)
+	}
+	if want := []int{5, 6, 7}; !slices.Equal(got, want) {
+		t.Fatalf("ports = %v, want %v", got, want)
+	}
+}
+
+func TestPortLedgerGivesUpOnEndlessRepeats(t *testing.T) {
+	var l portLedger
+	if _, err := l.take(func() (int, error) { return 5, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := l.take(func() (int, error) { return 5, nil }); err == nil {
+		t.Fatalf("take = %d, want an error once the OS keeps handing out a used port", p)
+	}
+}
+
+// portLedger hands out each port at most once per test binary. A port from
+// grabEphemeralPort is released before the child binds it, so the OS may hand
+// the same number out again in that gap; a test that starts two members (or a
+// member and a child) on one number then sees one bind fail while the other's
+// listener answers both readiness probes. Remembering what was handed out
+// closes that gap within this binary; a listener of another test binary
+// running at the same time can still take a port, which no test-side ledger
+// can see.
+type portLedger struct {
+	mu   sync.Mutex
+	seen map[int]bool
+}
+
+// portLedgerTries bounds how often take asks the OS again for an unused port.
+const portLedgerTries = 64
+
+// take returns a port from grab that this ledger has not handed out before.
+func (l *portLedger) take(grab func() (int, error)) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for range portLedgerTries {
+		p, err := grab()
+		if err != nil {
+			return 0, err
+		}
+		if !l.seen[p] {
+			if l.seen == nil {
+				l.seen = map[int]bool{}
+			}
+			l.seen[p] = true
+			return p, nil
+		}
+	}
+	return 0, fmt.Errorf("no unused port after %d tries", portLedgerTries)
+}
+
+// testPorts is the ledger every test-side port helper draws from.
+var testPorts portLedger
+
 func freeTCPPort(t *testing.T) int {
 	t.Helper()
-	p, err := grabEphemeralPort()
+	p, err := testPorts.take(grabEphemeralPort)
 	if err != nil {
 		t.Fatal(err)
 	}
