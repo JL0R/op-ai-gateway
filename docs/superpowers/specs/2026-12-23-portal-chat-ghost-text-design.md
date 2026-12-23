@@ -211,7 +211,10 @@ The user picked approach 2.
   the
   thread is a text thread, the composer is focused, no selection, no IME
   composition, not streaming, and the draft has non-whitespace text. One
-  request in flight; a new keystroke aborts it. After a `409
+  request in flight; a keystroke does not abort it (every client abort is logged
+  and recorded as an error usage row by the cores): a stale answer is discarded
+  and the next request starts once it settled. Alias rows are not offered (the
+  gate refuses a request a token override moves to another model). After a `409
   portal.chat_suggest_not_ready` the client stops asking until the listing
   reports the model loaded again.
 - **Typing through.** If the user types exactly the next characters of the

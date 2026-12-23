@@ -23,7 +23,9 @@
 - Server ceiling per suggestion: 15 s.
 - Client: 300 ms debounce, one request in flight, error hint at most once per 60 s per message.
 - New API codes: `suggest.model_required` (400), `suggest.prefix_required` (400), `portal.chat_suggest_unavailable` (400), `portal.chat_suggest_not_ready` (409); routing error `routing.no_loaded_instance` (409).
-- Eligible suggestion model (picker and gate, one predicate): listing row with `local && !is_group && (role == "chat" || fim)`.
+- Eligible suggestion model (picker and gate, one predicate): listing row with `local && !is_group && (role == "chat" || fim)`; the picker additionally excludes alias rows (`original_model_id` set and != `id`) because the gate refuses a request the preflight moves to another model (ruling R6).
+- Client never aborts an in-flight suggestion on a keystroke: it lets it settle, discards a stale answer, and starts the next request only after the in-flight one settles; at most one in flight; abort only on unmount (ruling R5 — every client abort is logged as an error and recorded as an `error` usage row by the cores).
+- A suggest 401/403 may be an upstream credential error relayed on the FIM leg: the suggestion client must not treat it as an expired session; it shows the throttled error hint.
 - Go lint: CI runs `golangci-lint fmt --diff` and `golangci-lint run` per module (gofumpt, gocritic). Frontend CI runs `npm run format:check` (prettier) in addition to test/build/lint.
 - The frontend TS lib predates ES2023: no `findLast`, `toSorted` etc.
 - Next ADR number: ADR-180 (re-check `docs/architecture/09-architecture-decisions.md` before finalizing; serial PRs collide).
@@ -162,12 +164,12 @@
   export type ChatSuggestTurn = { role: 'user' | 'assistant'; text: string };
   export type ChatSuggestArgs = { model: string; prefix: string; suffix: string; history: ChatSuggestTurn[]; runAsTokenId?: string };
   export function chatSuggestApi(fetcher: Fetcher): { suggest(args: ChatSuggestArgs, signal: AbortSignal): Promise<string> };
-  export function isSuggestEligible(m: ModelOption): boolean; // local && !is_group && (role === 'chat' || fim)
+  export function isSuggestEligible(m: ModelOption): boolean; // local && !is_group && (role === 'chat' || fim) && !(original_model_id && original_model_id !== id)
   export function suggestHistory(messages: ChatUiMessage[]): ChatSuggestTurn[]; // last 6 user/assistant text turns, each ≤ 1000 chars; tool turns and non-text parts skipped
   export const SUGGEST_MODEL_STORAGE_KEY = 'op-chat-suggest-model';
   export function readSuggestModel(): string; export function writeSuggestModel(id: string): void;
   ```
-- [ ] **Step 1: Write the failing tests.** `chatSuggest.test.ts`: POSTs `/api/portal/chat-suggest` with `X-OP-CSRF`, JSON body `{model, prefix, suffix, history}`, sends `X-OP-Run-As-Token` only when `runAsTokenId` is set, resolves to the `suggestion` string, rejects with a `PortalApiError` carrying `portal.chat_suggest_not_ready` on 409. `suggestModels.test.ts`: eligibility truth table (vendor, group, speech-role, fim-only-local, chat-local); `suggestHistory` keeps last 6, cuts to 1000, skips `tool`, joins text parts of a parts array and ignores image/audio parts; storage round-trip and `''` when storage throws.
+- [ ] **Step 1: Write the failing tests.** `chatSuggest.test.ts`: POSTs `/api/portal/chat-suggest` with `X-OP-CSRF`, JSON body `{model, prefix, suffix, history}`, sends `X-OP-Run-As-Token` only when `runAsTokenId` is set, resolves to the `suggestion` string, rejects with a `PortalApiError` carrying `portal.chat_suggest_not_ready` on 409; a 401 rejects with a `PortalApiError` and does not trigger the portal's session-expired handling. `suggestModels.test.ts`: eligibility truth table (vendor, group, speech-role, fim-only-local, chat-local, alias row); `suggestHistory` keeps last 6, cuts to 1000, skips `tool`, joins text parts of a parts array and ignores image/audio parts; storage round-trip and `''` when storage throws.
 - [ ] **Step 2: Run** `cd gateway/frontend && npx vitest run src/api/chatSuggest.test.ts src/components/chat/suggest/suggestModels.test.ts` → FAIL.
 - [ ] **Step 3: Implement** using `request<T>` from `api/transport.ts` (it sets CSRF and the signal).
 - [ ] **Step 4: Run** the same → PASS.
@@ -197,7 +199,7 @@
     dismiss(): void;
   };
   ```
-- [ ] **Step 1: Write the failing tests** (fake timers): `asks after 300 ms of no typing`, `aborts the in-flight request on a new keystroke`, `keeps the rest when the user types through the suggestion` (no new request), `clears on a non-matching keystroke and restarts the pause`, `asks nothing for whitespace-only drafts, during composition or with a selection`, `stops asking after not_ready until the model is loaded again` (status `not_ready`; re-enabled when `enabled` toggles false→true), `drops an answer that arrives after the context changed` (contextKey changes mid-flight → suggestion stays `''`), `reports an error at most once a minute per message`, `accept returns and clears; dismiss clears`.
+- [ ] **Step 1: Write the failing tests** (fake timers): `asks after 300 ms of no typing`, `never aborts the in-flight request on a keystroke; discards its stale answer and asks again once it settled` (at most one request in flight; unmount aborts), `keeps the rest when the user types through the suggestion` (no new request), `clears on a non-matching keystroke and restarts the pause`, `asks nothing for whitespace-only drafts, during composition or with a selection`, `stops asking after not_ready until the model is loaded again` (status `not_ready`; re-enabled when `enabled` toggles false→true), `drops an answer that arrives after the context changed` (contextKey changes mid-flight → suggestion stays `''`), `reports an error at most once a minute per message`, `accept returns and clears; dismiss clears`.
 - [ ] **Step 2: Run** `npx vitest run src/components/chat/suggest/useGhostSuggestion.test.tsx` → FAIL.
 - [ ] **Step 3: Implement.** Request only when the caret is at a position with the current draft; the cache entry is `{contextKey, prefix, completion}` exactly as `CompletionEngine.fromCache` in `vscode-extension/src/completions/engine.ts`.
 - [ ] **Step 4: Run** → PASS.
