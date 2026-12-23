@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package areas
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// Internal outcomes of the area routes that the client handles itself.
+var (
+	errTruncated    = errors.New("areas: journal truncated")
+	errChunkMissing = errors.New("areas: chunk not found")
+	errNoCheckpoint = errors.New("areas: no checkpoint")
+	errConflict     = errors.New("areas: version conflict")
+	errStreamIdle   = errors.New("areas: subscription idle")
+)
+
+// streamIdle ends a subscription that sent nothing, not even a heartbeat
+// (every 15 s), for this long (a variable so tests can shorten it).
+var streamIdle = 45 * time.Second
+
+// Response body bounds.
+const (
+	maxSmallResponse  = 1 << 20
+	maxJournalPage    = 64 << 20 // a page is about 32 MiB plus one record
+	maxBatchResponse  = 32 << 20
+	maxStreamLine     = 40 << 20 // one record of an append of at most 16 MiB
+	batchFrameHeader  = 4
+	chunkIDLen        = 64
+	authorizationType = "Bearer "
+	ctypeJSON         = "application/json"
+	ctypeBinary       = "application/octet-stream"
+)
+
+// storageError is a refusal of the storage listener: its status, its
+// {"code"} and the gateway error it maps to (nil for a request the client
+// should never have sent).
+type storageError struct {
+	status int
+	code   string
+	kind   error
+}
+
+func (e *storageError) Error() string {
+	return fmt.Sprintf("areas: storage answered %d %s", e.status, e.code)
+}
+
+func (e *storageError) Unwrap() error { return e.kind }
+
+// kindFor maps a listener status and code to the error the client returns.
+func kindFor(status int, code string) error {
+	switch {
+	case status == http.StatusForbidden:
+		return ErrReadOnly
+	case status == http.StatusInsufficientStorage:
+		return ErrQuota
+	case status == http.StatusNotFound && code == "area.chunk_not_found":
+		return errChunkMissing
+	case status == http.StatusNotFound && code == "area.checkpoint_not_found":
+		return errNoCheckpoint
+	case status == http.StatusGone && code == "area.journal_truncated":
+		return errTruncated
+	case status == http.StatusUnauthorized, status == http.StatusNotFound, status == http.StatusGone,
+		status == http.StatusRequestTimeout, status == http.StatusTooManyRequests, status >= 500:
+		return ErrUnavailable
+	}
+	return nil
+}
+
+// transport speaks the area routes of one storage server for one area.
+type transport struct {
+	base   string // <BaseURL>/v1/areas/<area>
+	secret string
+	hc     *http.Client
+}
+
+func newTransport(acc Access, hc *http.Client) *transport {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	return &transport{
+		base:   strings.TrimRight(acc.Target.BaseURL, "/") + "/v1/areas/" + url.PathEscape(acc.AreaID),
+		secret: acc.Target.Secret,
+		hc:     hc,
+	}
+}
+
+// do sends one request. A transport failure is ErrUnavailable (or the
+// context's error); an error status is a *storageError, except the statuses
+// in pass, which are returned with their open body.
+func (tp *transport) do(ctx context.Context, method, suffix string, body []byte, ctype string, pass ...int) (*http.Response, error) {
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, tp.base+suffix, rd)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", authorizationType+tp.secret)
+	if ctype != "" {
+		req.Header.Set("Content-Type", ctype)
+	}
+	resp, err := tp.hc.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// The cause names the host; the error stays generic.
+		return nil, fmt.Errorf("%w: storage server unreachable", ErrUnavailable)
+	}
+	if resp.StatusCode < 300 {
+		return resp, nil
+	}
+	for _, s := range pass {
+		if resp.StatusCode == s {
+			return resp, nil
+		}
+	}
+	defer resp.Body.Close()
+	var e apiError
+	_ = json.NewDecoder(io.LimitReader(resp.Body, maxSmallResponse)).Decode(&e)
+	return nil, &storageError{status: resp.StatusCode, code: e.Code, kind: kindFor(resp.StatusCode, e.Code)}
+}
+
+// decodeBody decodes a JSON answer of at most limit bytes and closes it.
+func decodeBody(resp *http.Response, limit int64, v any) error {
+	defer resp.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(v); err != nil {
+		return fmt.Errorf("%w: unreadable storage answer", ErrUnavailable)
+	}
+	return nil
+}
+
+func discard(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSmallResponse))
+	_ = resp.Body.Close()
+}
+
+// missing returns the ids (at most maxIDs) the server does not hold; the
+// ones it holds are refreshed against garbage collection.
+func (tp *transport) missing(ctx context.Context, ids []string) ([]string, error) {
+	body, _ := json.Marshal(idsRequest{IDs: ids})
+	resp, err := tp.do(ctx, http.MethodPost, "/chunks/missing", body, ctypeJSON)
+	if err != nil {
+		return nil, err
+	}
+	var out missingResponse
+	return out.Missing, decodeBody(resp, maxSmallResponse+int64(len(body)), &out)
+}
+
+// batchPut uploads framed sealed chunks.
+func (tp *transport) batchPut(ctx context.Context, frames []byte) error {
+	resp, err := tp.do(ctx, http.MethodPost, "/chunks/batch-put", frames, ctypeBinary)
+	if err != nil {
+		return err
+	}
+	discard(resp)
+	return nil
+}
+
+// appendFrame adds one batch frame: uint32 BE length, the 64-hex id, the
+// sealed body.
+func appendFrame(buf []byte, id string, sealed []byte) []byte {
+	buf = binary.BigEndian.AppendUint32(buf, uint32(chunkIDLen+len(sealed)))
+	buf = append(buf, id...)
+	return append(buf, sealed...)
+}
+
+// batchGet fetches the sealed chunks ids, in order. Any missing id is
+// errChunkMissing; the caller keeps the answer well under 32 MiB.
+func (tp *transport) batchGet(ctx context.Context, ids []string) ([][]byte, error) {
+	body, _ := json.Marshal(idsRequest{IDs: ids})
+	resp, err := tp.do(ctx, http.MethodPost, "/chunks/batch-get", body, ctypeJSON)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	in := bufio.NewReader(io.LimitReader(resp.Body, maxBatchResponse+1))
+	out := make([][]byte, 0, len(ids))
+	short := fmt.Errorf("%w: truncated chunk batch", ErrUnavailable)
+	for _, id := range ids {
+		var head [batchFrameHeader + chunkIDLen]byte
+		if _, err := io.ReadFull(in, head[:]); err != nil {
+			return nil, short
+		}
+		n := int(binary.BigEndian.Uint32(head[:batchFrameHeader]))
+		if n < chunkIDLen || n-chunkIDLen > maxChunkSealed || string(head[batchFrameHeader:]) != id {
+			return nil, short
+		}
+		sealed := make([]byte, n-chunkIDLen)
+		if _, err := io.ReadFull(in, sealed); err != nil {
+			return nil, short
+		}
+		out = append(out, sealed)
+	}
+	return out, nil
+}
+
+// chunkSize returns the plaintext size of a stored chunk without fetching it.
+func (tp *transport) chunkSize(ctx context.Context, id string) (int64, error) {
+	resp, err := tp.do(ctx, http.MethodHead, "/chunks/"+id, nil, "")
+	if err != nil {
+		return 0, err
+	}
+	discard(resp)
+	if resp.ContentLength < sealOverhead {
+		return 0, fmt.Errorf("%w: chunk size unknown", ErrUnavailable)
+	}
+	return resp.ContentLength - sealOverhead, nil
+}
+
+// appendEntries appends one record. A CAS refusal is errConflict with the
+// conflicts.
+func (tp *transport) appendEntries(ctx context.Context, entries []wireEntry) (uint64, []wireConflict, error) {
+	body, err := json.Marshal(appendRequest{Entries: entries})
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := tp.do(ctx, http.MethodPost, "/journal", body, ctypeJSON, http.StatusConflict)
+	if err != nil {
+		return 0, nil, err
+	}
+	if resp.StatusCode == http.StatusConflict {
+		var c conflictResponse
+		if err := decodeBody(resp, maxSmallResponse, &c); err != nil {
+			return 0, nil, err
+		}
+		return 0, c.Conflicts, errConflict
+	}
+	var out appendResponse
+	if err := decodeBody(resp, maxSmallResponse, &out); err != nil {
+		return 0, nil, err
+	}
+	return out.Seq, nil, nil
+}
+
+// readJournal returns one page of records from seq from on.
+func (tp *transport) readJournal(ctx context.Context, from uint64) (readResponse, error) {
+	q := "/journal?from=" + strconv.FormatUint(from, 10) + "&limit=" + strconv.Itoa(maxReadRecords)
+	resp, err := tp.do(ctx, http.MethodGet, q, nil, "")
+	if err != nil {
+		return readResponse{}, err
+	}
+	var out readResponse
+	return out, decodeBody(resp, maxJournalPage, &out)
+}
+
+// latestCheckpoint returns the newest checkpoint's seq and sealed body, or
+// errNoCheckpoint.
+func (tp *transport) latestCheckpoint(ctx context.Context) (uint64, []byte, error) {
+	resp, err := tp.do(ctx, http.MethodGet, "/checkpoints/latest", nil, "")
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	seq, err := strconv.ParseUint(resp.Header.Get("X-OP-Area-Checkpoint-Seq"), 10, 64)
+	if err != nil || seq == 0 {
+		return 0, nil, fmt.Errorf("%w: checkpoint without a seq", ErrUnavailable)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxCheckpoint+1))
+	if err != nil || len(b) > maxCheckpoint {
+		return 0, nil, fmt.Errorf("%w: unreadable checkpoint", ErrUnavailable)
+	}
+	return seq, b, nil
+}
+
+// stream follows the journal from seq from on and calls fn for every
+// record. It returns when ctx ends, fn fails, the stream ends (errTruncated
+// when the journal was compacted past the reader) or the stream stays
+// silent past streamIdle.
+func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecord) error) error {
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var idle atomic.Bool
+	timer := time.AfterFunc(streamIdle, func() { idle.Store(true); cancel() })
+	defer timer.Stop()
+	resp, err := tp.do(sctx, http.MethodGet, "/journal/stream?from="+strconv.FormatUint(from, 10), nil, "")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64<<10), maxStreamLine)
+	for sc.Scan() {
+		timer.Reset(streamIdle)
+		var line streamLine
+		if err := json.Unmarshal(sc.Bytes(), &line); err != nil {
+			return fmt.Errorf("%w: unreadable stream line", ErrUnavailable)
+		}
+		switch {
+		case line.Code == "area.journal_truncated":
+			return errTruncated
+		case line.Code != "":
+			return &storageError{status: http.StatusOK, code: line.Code, kind: ErrUnavailable}
+		case line.Heartbeat:
+			continue
+		}
+		if err := fn(&line.wireRecord); err != nil {
+			return err
+		}
+	}
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case idle.Load():
+		return errStreamIdle
+	}
+	return io.EOF // the server ended the stream (shutdown, grant change)
+}

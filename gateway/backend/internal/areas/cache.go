@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package areas
+
+import (
+	"container/list"
+	"context"
+	"errors"
+	"fmt"
+	"op-ai-gateway/internal/areacrypt"
+	"sync"
+	"time"
+)
+
+// --- chunk cache ---
+
+// chunkCache is an LRU of opened chunks bounded by their plaintext bytes.
+// Its slices are shared and never modified.
+type chunkCache struct {
+	mu    sync.Mutex
+	max   int64
+	size  int64
+	ll    *list.List
+	items map[string]*list.Element
+}
+
+type chunkItem struct {
+	key  string
+	data []byte
+}
+
+func newChunkCache(maxBytes int64) *chunkCache {
+	return &chunkCache{max: maxBytes, ll: list.New(), items: map[string]*list.Element{}}
+}
+
+func (c *chunkCache) get(key string) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[key]
+	if !ok {
+		return nil, false
+	}
+	c.ll.MoveToFront(el)
+	return el.Value.(*chunkItem).data, true
+}
+
+func (c *chunkCache) add(key string, data []byte) {
+	n := int64(len(data))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n > c.max {
+		return
+	}
+	if el, ok := c.items[key]; ok {
+		c.ll.MoveToFront(el)
+		return
+	}
+	c.items[key] = c.ll.PushFront(&chunkItem{key: key, data: data})
+	c.size += n
+	for c.size > c.max {
+		el := c.ll.Back()
+		it := el.Value.(*chunkItem)
+		c.ll.Remove(el)
+		delete(c.items, it.key)
+		c.size -= int64(len(it.data))
+	}
+}
+
+// --- tree cache ---
+
+// areaState is one cached area: its access, its tree and the subscription
+// that keeps the tree current. A tree that cannot be brought forward (the
+// journal was compacted past it, or a record does not apply) is dropped,
+// and readers wait for the reload from the newest checkpoint rather than
+// see a stale or partial tree.
+type areaState struct {
+	id     string
+	target Target
+	keys   *areacrypt.Keys
+	tp     *transport
+
+	loadMu sync.Mutex // serializes loads
+
+	mu     sync.Mutex // guards tree and used
+	tree   *tree      // nil until loaded and after it was dropped
+	used   time.Time
+	cancel context.CancelFunc
+}
+
+// maxLoadAttempts bounds the reloads of one load that keep losing a race
+// with compaction.
+const maxLoadAttempts = 3
+
+// area resolves areaID and returns its cached state, creating it (and its
+// subscription) on first use. A write on a read-only access is refused
+// before any request.
+func (c *Client) area(ctx context.Context, areaID string, write bool) (*areaState, error) {
+	acc, err := c.o.Resolve(ctx, areaID)
+	if err != nil {
+		return nil, err
+	}
+	if acc.Keys == nil || acc.AreaID != areaID || acc.Keys.AreaID != areaID {
+		return nil, fmt.Errorf("%w: area access is incomplete", ErrUnavailable)
+	}
+	if write && !acc.Writable {
+		return nil, ErrReadOnly
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, fmt.Errorf("%w: client closed", ErrUnavailable)
+	}
+	st := c.states[areaID]
+	if st != nil && st.target != acc.Target {
+		c.dropLocked(st)
+		st = nil
+	}
+	if st == nil {
+		if len(c.states) >= c.o.MaxCachedTrees {
+			c.evictOldestLocked()
+		}
+		st = c.startArea(acc)
+		c.states[areaID] = st
+	}
+	st.mu.Lock()
+	st.used = now
+	st.mu.Unlock()
+	return st, nil
+}
+
+func (c *Client) startArea(acc Access) *areaState {
+	ctx, cancel := context.WithCancel(context.Background())
+	st := &areaState{
+		id: acc.AreaID, target: acc.Target, keys: acc.Keys,
+		tp:     newTransport(acc, c.o.HTTP(acc.Target)),
+		cancel: cancel,
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		st.run(ctx)
+	}()
+	return st
+}
+
+// dropLocked removes st from the cache and stops its subscription. An
+// operation still holding st finishes against it.
+func (c *Client) dropLocked(st *areaState) {
+	if c.states[st.id] == st {
+		delete(c.states, st.id)
+	}
+	st.cancel()
+}
+
+func (c *Client) evictOldestLocked() {
+	var oldest *areaState
+	var at time.Time
+	for _, st := range c.states {
+		u := st.lastUsed()
+		if oldest == nil || u.Before(at) {
+			oldest, at = st, u
+		}
+	}
+	if oldest != nil {
+		c.dropLocked(oldest)
+	}
+}
+
+// evictIdle drops every area unused for TreeIdle.
+func (c *Client) evictIdle() {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, st := range c.states {
+		if now.Sub(st.lastUsed()) > c.o.TreeIdle {
+			c.dropLocked(st)
+		}
+	}
+}
+
+// cachedTrees returns the number of cached areas.
+func (c *Client) cachedTrees() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.states)
+}
+
+func (c *Client) janitor() {
+	defer c.wg.Done()
+	every := min(c.o.TreeIdle/2, time.Minute)
+	every = max(every, time.Second)
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-c.stop:
+			return
+		case <-tick.C:
+			c.evictIdle()
+		}
+	}
+}
+
+func (st *areaState) lastUsed() time.Time {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.used
+}
+
+// view runs fn on the area's current tree, loading it first if needed. fn
+// runs under the state lock and must not block.
+func (st *areaState) view(ctx context.Context, fn func(t *tree) error) error {
+	for {
+		if err := st.ensure(ctx); err != nil {
+			return err
+		}
+		st.mu.Lock()
+		if t := st.tree; t != nil {
+			err := fn(t)
+			st.mu.Unlock()
+			return err
+		}
+		st.mu.Unlock()
+	}
+}
+
+// ensure loads the tree unless one is current.
+func (st *areaState) ensure(ctx context.Context) error {
+	if st.current() != nil {
+		return nil
+	}
+	st.loadMu.Lock()
+	defer st.loadMu.Unlock()
+	if st.current() != nil {
+		return nil
+	}
+	t, err := st.load(ctx)
+	if err != nil {
+		return err
+	}
+	st.mu.Lock()
+	st.tree = t
+	st.mu.Unlock()
+	return nil
+}
+
+func (st *areaState) current() *tree {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.tree
+}
+
+// drop discards t if it is still the current tree.
+func (st *areaState) drop(t *tree) {
+	st.mu.Lock()
+	if st.tree == t {
+		st.tree = nil
+	}
+	st.mu.Unlock()
+}
+
+// load builds the tree from the newest checkpoint plus the journal after
+// it. A journal truncated meanwhile restarts the load from the then newest
+// checkpoint.
+func (st *areaState) load(ctx context.Context) (*tree, error) {
+	for range maxLoadAttempts {
+		t := newTree()
+		seq, sealed, err := st.tp.latestCheckpoint(ctx)
+		switch {
+		case errors.Is(err, errNoCheckpoint):
+		case err != nil:
+			return nil, err
+		default:
+			if t, err = openCheckpoint(st.keys, seq, sealed); err != nil {
+				return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+			}
+		}
+		err = st.readInto(ctx, t)
+		if errors.Is(err, errTruncated) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return t, nil
+	}
+	return nil, fmt.Errorf("%w: journal keeps moving past the checkpoint", ErrUnavailable)
+}
+
+// readInto applies the journal after t.seq up to the head.
+func (st *areaState) readInto(ctx context.Context, t *tree) error {
+	for {
+		page, err := st.tp.readJournal(ctx, t.seq+1)
+		if err != nil {
+			return err
+		}
+		for i := range page.Records {
+			if err := t.apply(st.keys, &page.Records[i]); err != nil {
+				return fmt.Errorf("%w: %w", ErrUnavailable, err)
+			}
+		}
+		if len(page.Records) == 0 || t.seq >= page.HeadSeq {
+			return nil
+		}
+	}
+}
+
+// applyLive applies a record to the current tree. A record the tree already
+// holds is skipped; one that does not follow it is errGap; one that fails
+// drops the tree.
+func (st *areaState) applyLive(rec *wireRecord) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	t := st.tree
+	if t == nil {
+		return errGap
+	}
+	if rec.Seq <= t.seq {
+		return nil
+	}
+	if rec.Seq != t.seq+1 {
+		return errGap
+	}
+	if err := t.apply(st.keys, rec); err != nil {
+		st.tree = nil
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return nil
+}
+
+// refresh brings the tree to the journal head now, without waiting for the
+// subscription.
+func (st *areaState) refresh(ctx context.Context) error {
+	for {
+		t := st.current()
+		if t == nil {
+			return st.ensure(ctx) // a load reads up to the head
+		}
+		st.mu.Lock()
+		from := t.seq + 1
+		st.mu.Unlock()
+		page, err := st.tp.readJournal(ctx, from)
+		if errors.Is(err, errTruncated) {
+			st.drop(t)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for i := range page.Records {
+			if err := st.applyLive(&page.Records[i]); err != nil && !errors.Is(err, errGap) {
+				return err
+			}
+		}
+		if len(page.Records) == 0 {
+			return nil
+		}
+		if cur := st.current(); cur != nil {
+			st.mu.Lock()
+			done := cur.seq >= page.HeadSeq
+			st.mu.Unlock()
+			if done {
+				return nil
+			}
+		}
+	}
+}
+
+// run is the area's subscription: it keeps the tree loaded and applies
+// every new record as the journal stream delivers it, until ctx ends.
+func (st *areaState) run(ctx context.Context) {
+	const minBackoff, maxBackoff = time.Second, 30 * time.Second
+	backoff := minBackoff
+	for ctx.Err() == nil {
+		if err := st.ensure(ctx); err != nil {
+			if !sleepCtx(ctx, backoff) {
+				return
+			}
+			backoff = min(backoff*2, maxBackoff)
+			continue
+		}
+		t := st.current()
+		if t == nil {
+			continue
+		}
+		st.mu.Lock()
+		from := t.seq + 1
+		st.mu.Unlock()
+		got := false
+		err := st.tp.stream(ctx, from, func(rec *wireRecord) error {
+			got = true
+			return st.applyLive(rec)
+		})
+		switch {
+		case ctx.Err() != nil:
+			return
+		case errors.Is(err, errTruncated):
+			st.drop(t) // the journal moved past this tree: reload
+			backoff = minBackoff
+			continue
+		case errors.Is(err, errGap):
+			continue // the tree was replaced or moved ahead; restart from it
+		}
+		if got {
+			backoff = minBackoff
+		}
+		if !sleepCtx(ctx, backoff) {
+			return
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}

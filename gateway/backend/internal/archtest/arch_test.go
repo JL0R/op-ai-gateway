@@ -96,7 +96,11 @@ var allowedDeps = map[string][]string{
 	"internal/apierror":  {},
 	"internal/archtest":  {},
 	"internal/areacrypt": {},
-	"internal/auth":      {},
+	// areas is the gateway's client of the encrypted file areas: it seals with
+	// areacrypt and speaks the storage listener's HTTP routes through an
+	// injected client, so it imports no other internal package.
+	"internal/areas": {"internal/areacrypt"},
+	"internal/auth":  {},
 	// benchaudio is the audio benchmark's bundled speech clip, embedded with go:embed.
 	// A leaf of the standard library alone (TestForbiddenEdges holds it to that), so the
 	// gateway's benchmark can import it without a cycle.

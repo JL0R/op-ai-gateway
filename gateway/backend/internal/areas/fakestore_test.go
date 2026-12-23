@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package areas
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeStore is an in-memory double of the storage listener's area routes
+// (server-agent internal/areastore). Its wire types are its own, with the
+// JSON names copied from the server, so a name the client gets wrong is not
+// hidden by a shared type. Append enforces the server's CAS rule exactly:
+// every entry is accepted when its base equals the file's head, or when its
+// base is "" and the file has no head or a deleted one; a delete needs a
+// base; an append is all or nothing.
+type fakeStore struct {
+	areaID   string
+	secret   string // rw key
+	roSecret string // ro key
+
+	mu          sync.Mutex
+	chunks      map[string][]byte
+	quota       int64 // sealed chunk bytes; 0 = unlimited
+	records     []fRecord
+	head        uint64
+	truncated   uint64
+	heads       map[string]fHead
+	ckptSeq     uint64
+	ckpt        []byte
+	notify      chan struct{}
+	holdStreams bool
+
+	requests     int
+	missingCalls int
+	appendCalls  int
+	appendSizes  []int
+	storedChunks int // chunks newly stored by batch-put
+	chunkReads   int // batch-get and single chunk GET/HEAD calls
+	maxBatchGet  int // most ids in one batch-get
+	ckptReads    int // checkpoint answers served
+
+	// onBatchPut runs (without the lock) after a batch-put stored its chunks.
+	onBatchPut func()
+
+	srv *httptest.Server
+}
+
+type fEntry struct {
+	FileID        string `json:"file_id"`
+	NewVersionID  string `json:"new_version_id"`
+	BaseVersionID string `json:"base_version_id"`
+	Kind          string `json:"kind"`
+	Payload       []byte `json:"payload,omitempty"`
+}
+
+type fRecord struct {
+	Seq     uint64    `json:"seq"`
+	Time    time.Time `json:"time"`
+	Entries []fEntry  `json:"entries"`
+}
+
+type fConflict struct {
+	FileID        string `json:"file_id"`
+	HeadVersionID string `json:"head_version_id"`
+	Deleted       bool   `json:"deleted,omitempty"`
+}
+
+type fHead struct {
+	version string
+	deleted bool
+}
+
+func newFakeStore(t testing.TB, areaID string) *fakeStore {
+	f := &fakeStore{
+		areaID: areaID, secret: strings.Repeat("ab", 32), roSecret: strings.Repeat("cd", 32),
+		chunks: map[string][]byte{}, heads: map[string]fHead{}, notify: make(chan struct{}),
+	}
+	f.srv = httptest.NewServer(f.handler())
+	t.Cleanup(func() {
+		f.srv.CloseClientConnections()
+		f.srv.Close()
+	})
+	return f
+}
+
+func (f *fakeStore) wake() {
+	close(f.notify)
+	f.notify = make(chan struct{})
+}
+
+func fWriteJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fError(w http.ResponseWriter, status int, code string) {
+	fWriteJSON(w, status, map[string]string{"code": code})
+}
+
+func isHex(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *fakeStore) handler() http.Handler {
+	mux := http.NewServeMux()
+	const a = "/v1/areas/{area}"
+	mux.HandleFunc("POST "+a+"/chunks/missing", f.route(false, f.handleMissing))
+	mux.HandleFunc("GET "+a+"/chunks/{id}", f.route(false, f.handleChunkGet))
+	mux.HandleFunc("POST "+a+"/chunks/batch-get", f.route(false, f.handleBatchGet))
+	mux.HandleFunc("POST "+a+"/chunks/batch-put", f.route(true, f.handleBatchPut))
+	mux.HandleFunc("POST "+a+"/journal", f.route(true, f.handleAppend))
+	mux.HandleFunc("GET "+a+"/journal", f.route(false, f.handleRead))
+	mux.HandleFunc("GET "+a+"/journal/stream", f.route(false, f.handleStream))
+	mux.HandleFunc("GET "+a+"/checkpoints/latest", f.route(false, f.handleCheckpoint))
+	return mux
+}
+
+func (f *fakeStore) route(write bool, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.requests++
+		f.mu.Unlock()
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if r.PathValue("area") != f.areaID || (tok != f.secret && tok != f.roSecret) {
+			fError(w, http.StatusUnauthorized, "area.unauthorized")
+			return
+		}
+		if write && tok != f.secret {
+			fError(w, http.StatusForbidden, "area.forbidden")
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (f *fakeStore) handleMissing(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	if len(req.IDs) > 1024 {
+		fError(w, http.StatusRequestEntityTooLarge, "area.too_large")
+		return
+	}
+	f.mu.Lock()
+	f.missingCalls++
+	missing := []string{}
+	for _, id := range req.IDs {
+		if !isHex(id, 64) {
+			f.mu.Unlock()
+			fError(w, http.StatusBadRequest, "area.invalid_request")
+			return
+		}
+		if _, ok := f.chunks[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	f.mu.Unlock()
+	fWriteJSON(w, http.StatusOK, map[string]any{"missing": missing})
+}
+
+func (f *fakeStore) handleChunkGet(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.chunkReads++
+	b, ok := f.chunks[r.PathValue("id")]
+	f.mu.Unlock()
+	if !ok {
+		fError(w, http.StatusNotFound, "area.chunk_not_found")
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(b)
+	}
+}
+
+func (f *fakeStore) handleBatchGet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.IDs) > 1024 {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	var out bytes.Buffer
+	f.mu.Lock()
+	f.chunkReads++
+	f.maxBatchGet = max(f.maxBatchGet, len(req.IDs))
+	for _, id := range req.IDs {
+		b, ok := f.chunks[id]
+		if !ok {
+			f.mu.Unlock()
+			fError(w, http.StatusNotFound, "area.chunk_not_found")
+			return
+		}
+		var head [4]byte
+		binary.BigEndian.PutUint32(head[:], uint32(64+len(b)))
+		out.Write(head[:])
+		out.WriteString(id)
+		out.Write(b)
+		if out.Len() > 32<<20 {
+			f.mu.Unlock()
+			fError(w, http.StatusRequestEntityTooLarge, "area.too_large")
+			return
+		}
+	}
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out.Bytes())
+}
+
+func (f *fakeStore) handleBatchPut(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
+	if err != nil {
+		fError(w, http.StatusRequestEntityTooLarge, "area.too_large")
+		return
+	}
+	type frame struct {
+		id   string
+		body []byte
+	}
+	var frames []frame
+	for len(body) > 0 {
+		if len(body) < 4+64 {
+			fError(w, http.StatusBadRequest, "area.invalid_request")
+			return
+		}
+		n := int(binary.BigEndian.Uint32(body[:4]))
+		if n < 64 || n-64 > 4<<20+64 || len(body) < 4+n {
+			fError(w, http.StatusBadRequest, "area.invalid_request")
+			return
+		}
+		id := string(body[4 : 4+64])
+		if !isHex(id, 64) {
+			fError(w, http.StatusBadRequest, "area.invalid_request")
+			return
+		}
+		frames = append(frames, frame{id: id, body: append([]byte(nil), body[4+64:4+n]...)})
+		body = body[4+n:]
+	}
+	f.mu.Lock()
+	stored := 0
+	for _, fr := range frames {
+		if _, ok := f.chunks[fr.id]; ok {
+			stored++
+			continue
+		}
+		if f.quota > 0 && f.usedLocked()+int64(len(fr.body)) > f.quota {
+			f.mu.Unlock()
+			fError(w, http.StatusInsufficientStorage, "area.quota_exceeded")
+			return
+		}
+		f.chunks[fr.id] = fr.body
+		f.storedChunks++
+		stored++
+	}
+	hook := f.onBatchPut
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	fWriteJSON(w, http.StatusOK, map[string]any{"stored": stored})
+}
+
+func (f *fakeStore) usedLocked() int64 {
+	var n int64
+	for _, b := range f.chunks {
+		n += int64(len(b))
+	}
+	return n
+}
+
+func fValidEntry(e *fEntry) bool {
+	if !isHex(e.FileID, 64) || !isHex(e.NewVersionID, 32) || len(e.Payload) > 1<<20 {
+		return false
+	}
+	if e.BaseVersionID != "" && !isHex(e.BaseVersionID, 32) {
+		return false
+	}
+	switch e.Kind {
+	case "put":
+		return true
+	case "delete":
+		return e.BaseVersionID != ""
+	}
+	return false
+}
+
+func (f *fakeStore) handleAppend(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Entries []fEntry `json:"entries"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&req); err != nil {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	if len(req.Entries) > 1000 {
+		fError(w, http.StatusRequestEntityTooLarge, "area.too_large")
+		return
+	}
+	if len(req.Entries) == 0 {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	for i := range req.Entries {
+		if !fValidEntry(&req.Entries[i]) {
+			fError(w, http.StatusBadRequest, "area.invalid_request")
+			return
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.appendCalls++
+	f.appendSizes = append(f.appendSizes, len(req.Entries))
+	overlay := map[string]fHead{}
+	var conflicts []fConflict
+	for i := range req.Entries {
+		e := &req.Entries[i]
+		cur, ok := overlay[e.FileID]
+		if !ok {
+			cur, ok = f.heads[e.FileID]
+		}
+		accept := (ok && e.BaseVersionID == cur.version) || (e.BaseVersionID == "" && (!ok || cur.deleted))
+		if !accept {
+			conflicts = append(conflicts, fConflict{FileID: e.FileID, HeadVersionID: cur.version, Deleted: cur.deleted})
+			continue
+		}
+		overlay[e.FileID] = fHead{version: e.NewVersionID, deleted: e.Kind == "delete"}
+	}
+	if len(conflicts) > 0 {
+		fWriteJSON(w, http.StatusConflict, map[string]any{"code": "area.conflict", "conflicts": conflicts})
+		return
+	}
+	rec := fRecord{Seq: f.head + 1, Time: time.Now().UTC(), Entries: req.Entries}
+	f.records = append(f.records, rec)
+	f.head = rec.Seq
+	for _, e := range rec.Entries {
+		f.heads[e.FileID] = fHead{version: e.NewVersionID, deleted: e.Kind == "delete"}
+	}
+	f.wake()
+	fWriteJSON(w, http.StatusOK, map[string]any{"seq": rec.Seq, "time": rec.Time})
+}
+
+// readLocked returns the records from from on (0 = the oldest retained),
+// at most limit of them, or false when from is truncated.
+func (f *fakeStore) readLocked(from uint64, limit int) ([]fRecord, bool) {
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
+	}
+	if from == 0 {
+		from = f.truncated + 1
+	}
+	if from <= f.truncated {
+		return nil, false
+	}
+	out := []fRecord{}
+	for _, rec := range f.records {
+		if rec.Seq >= from && len(out) < limit {
+			out = append(out, rec)
+		}
+	}
+	return out, true
+}
+
+func (f *fakeStore) handleRead(w http.ResponseWriter, r *http.Request) {
+	from, _ := strconv.ParseUint(r.URL.Query().Get("from"), 10, 64)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	f.mu.Lock()
+	recs, ok := f.readLocked(from, limit)
+	head, oldest := f.head, f.truncated+1
+	f.mu.Unlock()
+	if !ok {
+		fError(w, http.StatusGone, "area.journal_truncated")
+		return
+	}
+	fWriteJSON(w, http.StatusOK, map[string]any{"records": recs, "head_seq": head, "oldest_seq": oldest})
+}
+
+func (f *fakeStore) handleStream(w http.ResponseWriter, r *http.Request) {
+	from, _ := strconv.ParseUint(r.URL.Query().Get("from"), 10, 64)
+	f.mu.Lock()
+	_, ok := f.readLocked(from, 1)
+	f.mu.Unlock()
+	if !ok {
+		fError(w, http.StatusGone, "area.journal_truncated")
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(http.StatusOK)
+	fl := w.(http.Flusher)
+	fl.Flush()
+	enc := json.NewEncoder(w)
+	next := from
+	for {
+		f.mu.Lock()
+		if next == 0 {
+			next = f.truncated + 1
+		}
+		var recs []fRecord
+		if !f.holdStreams {
+			if recs, ok = f.readLocked(next, 0); !ok {
+				f.mu.Unlock()
+				_ = enc.Encode(map[string]string{"code": "area.journal_truncated"})
+				fl.Flush()
+				return
+			}
+		}
+		ch := f.notify
+		f.mu.Unlock()
+		for i := range recs {
+			if enc.Encode(&recs[i]) != nil {
+				return
+			}
+			next = recs[i].Seq + 1
+		}
+		fl.Flush()
+		if len(recs) > 0 {
+			continue
+		}
+		select {
+		case <-ch:
+		case <-r.Context().Done():
+			return
+		case <-time.After(50 * time.Millisecond):
+			if enc.Encode(map[string]bool{"heartbeat": true}) != nil {
+				return
+			}
+			fl.Flush()
+		}
+	}
+}
+
+func (f *fakeStore) handleCheckpoint(w http.ResponseWriter, _ *http.Request) {
+	f.mu.Lock()
+	seq, b := f.ckptSeq, f.ckpt
+	if b != nil {
+		f.ckptReads++
+	}
+	f.mu.Unlock()
+	if b == nil {
+		fError(w, http.StatusNotFound, "area.checkpoint_not_found")
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-OP-Area-Checkpoint-Seq", strconv.FormatUint(seq, 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(b)
+}
+
+// compact stores a checkpoint at seq and truncates the journal through it.
+func (f *fakeStore) compact(seq uint64, sealed []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ckptSeq, f.ckpt = seq, sealed
+	f.truncated = seq
+	kept := f.records[:0]
+	for _, rec := range f.records {
+		if rec.Seq > seq {
+			kept = append(kept, rec)
+		}
+	}
+	f.records = kept
+	f.wake()
+}
+
+func (f *fakeStore) hold(on bool) {
+	f.mu.Lock()
+	f.holdStreams = on
+	f.wake()
+	f.mu.Unlock()
+}
+
+func (f *fakeStore) counters() (requests, missing, appends, stored int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.requests, f.missingCalls, f.appendCalls, f.storedChunks
+}
+
+func (f *fakeStore) headSeq() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.head
+}
+
+func (f *fakeStore) dropChunks() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.chunks = map[string][]byte{}
+}
+
+func (f *fakeStore) chunkReadCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.chunkReads
+}
+
+func (f *fakeStore) checkpointReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ckptReads
+}
+
+// appendRaw appends a record as given, bypassing CAS (a hostile or broken
+// server).
+func (f *fakeStore) appendRaw(entries ...fEntry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.head++
+	f.records = append(f.records, fRecord{Seq: f.head, Time: time.Now().UTC(), Entries: entries})
+	f.wake()
+}
