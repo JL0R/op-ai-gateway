@@ -18546,7 +18546,9 @@ against its limits and shows in Activity (the FIM leg by its `provider_path` `/i
 chat leg as a chat call). The portal and the gate share one eligibility predicate, and the gate is the
 authority. The listing clears `fim` for a vendor-shared name before override and generated aliases inherit it, as
 it does `local`, so an alias onto such a name reads neither (before this change it could read `fim: true`).
-Out of scope: multi-line suggestions, word-by-word accept, the image, speech and
+A reasoning model without an `off`, `none` or `minimal` level is asked at its lowest offered level (`low`, say),
+and its reasoning may use up the 64-token budget, so such a model can suggest nothing at all, with no hint to the
+user; neither the picker nor the gate excludes it. Out of scope: multi-line suggestions, word-by-word accept, the image, speech and
 transcription composers, Voice Chat, touch devices without a Tab key, and any change to the VS Code extension or
 `/v1/completions`.
 
