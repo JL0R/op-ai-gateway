@@ -253,6 +253,39 @@ describe('GhostTextField', () => {
     expect(ghost.style.color).toBe('var(--muted)');
   });
 
+  it('grows the textarea to fit the whole ghost text and shrinks back after', () => {
+    const height = vi
+      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        return this.hasAttribute('data-ghost-mirror') ? 240 : 100;
+      });
+    const { rerender } = render(<Harness initial="hello" suggestion="" />);
+    expect(textarea().style.minHeight).toBe('');
+    rerender(<Harness initial="hello" suggestion=" a very long suggestion" />);
+    expect(textarea().style.minHeight).toBe('240px');
+    rerender(<Harness initial="hello" suggestion="" />);
+    expect(textarea().style.minHeight).toBe('');
+    height.mockRestore();
+  });
+
+  it('removes the growth after accepting', () => {
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.hasAttribute('data-ghost-mirror') ? 240 : 100;
+    });
+    function Accepting() {
+      const [s, setS] = useState(' more');
+      return <Harness initial="hello" suggestion={s} onAccept={() => setS('')} />;
+    }
+    render(<Accepting />);
+    const el = textarea();
+    focusAtEnd(el);
+    expect(el.style.minHeight).toBe('240px');
+    fireEvent.keyDown(el, { key: 'Tab' });
+    expect(el.style.minHeight).toBe('');
+  });
+
   it('mirror is aria-hidden', () => {
     const { container } = render(<Harness initial="hello" suggestion=" world" />);
     const m = mirror(container);

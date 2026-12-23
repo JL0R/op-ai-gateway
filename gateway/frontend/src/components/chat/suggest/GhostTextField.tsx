@@ -200,6 +200,22 @@ export function GhostTextField(props: GhostTextFieldProps) {
     m.style.width = `${el.offsetWidth}px`;
     m.style.height = `${el.offsetHeight}px`;
     m.scrollTop = el.scrollTop;
+    if (latest.current.suggestion === '') {
+      el.style.minHeight = '';
+      return;
+    }
+    // Grow the textarea until the whole ghost text is visible: Tab must never
+    // insert text the user could not see. The mirror is collapsed first so its
+    // scrollHeight is the content height, not the box it was last given.
+    m.style.height = '0px';
+    const content = m.scrollHeight;
+    m.style.height = `${el.offsetHeight}px`;
+    m.scrollTop = el.scrollTop;
+    const grow =
+      cs.boxSizing === 'border-box'
+        ? content + px(cs.borderTopWidth) + px(cs.borderBottomWidth)
+        : content - px(cs.paddingTop) - px(cs.paddingBottom);
+    el.style.minHeight = `${Math.max(0, grow)}px`;
   }, []);
 
   // Size + typography on mount and on every resize; scroll kept in step.
@@ -221,10 +237,11 @@ export function GhostTextField(props: GhostTextFieldProps) {
   }, [measure]);
 
   const shown = suggestion !== '';
-  // Re-align when a suggestion appears (fonts may have loaded since mount).
+  // Re-align when a suggestion appears or changes (fonts may have loaded since
+  // mount) and let the field grow to fit it; clears the growth when it goes.
   useLayoutEffect(() => {
-    if (shown) measure();
-  }, [shown, measure]);
+    measure();
+  }, [shown, suggestion, caret, measure]);
 
   // Value changes the parent made itself (no input event, e.g. clearing the
   // draft after send) only re-sync the snapshot; an accepted suggestion gets
