@@ -87,6 +87,7 @@ system override); it is **encrypted-at-rest** (SQLite + encryption key) or
 unencrypted to disk by the application. Sensitive headers are redacted; a "secret"
 capture is visible only to its owner (even admins are excluded).
 **Consequence:** OS-level swap/core-dump of RAM is explicitly out of scope.
+**Amended by** [ADR-183](#adr-183--portal-chats-are-never-captured): portal chats are never captured, whatever the flag or the override say.
 
 ## ADR-009 — No body-size cap on inference; 1 MiB on control-plane
 **Decision:** the inference endpoints read the body with no size cap (large
@@ -18437,3 +18438,140 @@ after a gateway restart, so routing, the store, the portal and ACP clients need 
 → [Agent Workloads §4.8](cross-cutting/agent-workloads.md#48-the-end-of-a-relay),
 [§8.4](cross-cutting/agent-workloads.md#84-release),
 [Workload Containers §12](cross-cutting/workload-containers.md#12-workload-type-agent).
+
+## ADR-180 — File areas are an encrypted chunk store with a compare-and-swap journal on storage servers
+
+**Context:** portal chats, projects and agents are to work on the same files, and a storage server must hold
+them without being able to read them. The gateway must not store file content, several writers may write at
+once, and a writer's change must never vanish silently. Three shapes were weighed: an own encrypted chunk store
+with a change journal (A), Syncthing for agents (B) and a network drive with an rclone crypt mount (C).
+
+**Decision:**
+
+- **Approach A.** An area is a directory on a storage server (`storage_areas_dir`, feature `area_store`,
+  ServerAgent 0.40.0) holding sealed, content-addressed **chunks**, an append-only **journal** of records with
+  a gapless sequence, and sealed **checkpoints**. The storage listener serves it under `/v1/areas/{area}` with
+  a per-area bearer secret of access `ro`, `rw` or `admin`; only the secret's SHA-256 is in the transfer
+  document.
+- **Compare and swap.** The server keeps each file's head version. An entry is accepted when its base version
+  is the head (or empty for a new or deleted file); an append is all or nothing and fsynced before the answer.
+  Appends are never refused for quota.
+- **The gateway stores no content.** It holds the keys and the rows (`file_areas`, `file_area_secrets`), chunks,
+  encrypts and streams, and keeps a bounded in-memory cache of trees and chunks. A key holder compacts: it
+  writes a checkpoint, drops journal entries that no retained state needs and asks the server to delete the
+  chunks no retained state uses.
+- **Files are a sub-switch of the storage module** (`files_enabled`), off by default.
+
+**Consequence:** one model serves chat tools, agent sync and volumes, and conflict copies, snapshots and leases
+follow from the journal. The cost is the largest build of the three, a journal to compact and a garbage
+collection that has to be safe against writers it cannot see (one hour grace, a 30-minute re-check). Moving an
+area between storage servers is not in phase 1, so a server that holds areas cannot be opted out, lose its
+storage role or be deleted (`files.server_in_use`). Phase 1 ships the store, the client, the module and the
+admin view; the chat tools, projects, agent sync and volumes follow in four more phases.
+
+**Rejected:** Syncthing (B): the gateway cannot read single files out of its encrypted folders, so a chat would
+need a second access path to the same data, two systems for one data set. A network drive (C): no live
+multi-writer sync, no conflict copies and slow builds over a mount.
+→ [File Areas §1](cross-cutting/file-areas.md#1-intent),
+[§4](cross-cutting/file-areas.md#4-the-on-disk-store),
+[§5](cross-cutting/file-areas.md#5-the-wire-protocol),
+[§7](cross-cutting/file-areas.md#7-compaction-retention-and-garbage-collection),
+[Storage Servers §25](cross-cutting/storage-servers.md#25-the-module-switch).
+
+## ADR-181 — Per-area data keys derived with HKDF; storage sees ids, sizes and timing only
+
+**Context:** the storage server must not read file content or names, and a chunk store deduplicates, which
+normally lets a server confirm a guess about content. The gateway already holds one at-rest key, the capture
+key, and a lost key must not be silently recoverable from the server.
+
+**Decision:**
+
+- **One random 256-bit data key per area**, stored only as `capture.SealSecret(cipher, false, hex(dek))` in
+  `file_areas.dek_sealed` with the cipher's `key_version`.
+- **Four HKDF-SHA256 outputs**, with the area id as the salt: `op-area-v1 content` (AES-256-GCM for chunks,
+  entry payloads and checkpoints), `op-area-v1 id` (HMAC key), `op-area-v1 name` (AES-256-GCM for the path)
+  and `op-area-v1 gear` (the chunker's 2048-byte gear table, so chunk boundaries do not leak across areas).
+- **Keyed ids.** `ChunkID = HMAC(idKey, "chunk\x00" || plaintext)`, `FileID = HMAC(idKey, "file\x00" ||
+  path)`. Deduplication works inside an area; a server cannot test a guess.
+- **The path is sealed inside the entry payload** with the name key; on opening it must hash back to the
+  entry's file id.
+- **Seals bind to their place** by AAD (`op-area-v1/chunk|entry|path|checkpoint/<area>/…`), so a server cannot
+  swap one ciphertext for another. Chunks are not compressed.
+- **What the storage server sees:** area ids, opaque chunk ids and sealed sizes, file ids, version ids, the
+  entry kind, record times and the journal sequence. It never sees names, paths, sizes of files, or content.
+- **The server never receives a DEK.** The gateway's per-area secret reaches it only as a SHA-256.
+
+**Consequence:** losing the capture key loses every area, as with the vault; this is stated plainly in the
+risks. Files refuse a volatile store, because a DEK on the memory driver would vanish at a restart while the
+server keeps the ciphertext. The metadata that remains (file count, rough sizes, change times, which files
+change together) is a documented leak. The scheme is a format: a later agent-side copy of `areacrypt` must
+reproduce `testdata/vectors.json` byte for byte.
+
+**Rejected:** a key per file or per chunk (no gain, a key database), one key for all areas (a compromise of
+one area opens all, and deduplication across areas would let a server confirm content), end-to-end keys held
+by users (chat tools and agents need plaintext), plain SHA-256 ids (a server could confirm a guessed file),
+and compressing chunks (a new dependency, and sizes would then leak compressibility).
+→ [File Areas §3](cross-cutting/file-areas.md#3-keys-and-what-storage-sees),
+[Persistence §8](cross-cutting/persistence.md#8-secrets-are-never-written-unencrypted-to-disk),
+[Risks §11.1](11-risks-and-technical-debt.md#111-operational-risks).
+
+## ADR-182 — Concurrent writes become conflict copies
+
+**Context:** several writers (users, later agents) can write one area at once, and the user decided that the
+newest change wins while a colliding change is kept beside it, in the Dropbox and Syncthing style. Nothing may
+be silently lost.
+
+**Decision:**
+
+- **A write names the version it replaces** (`BaseVersion`): empty means the path must not exist, `*`
+  overwrites whatever is there, anything else must still be the head. The server's compare and swap decides.
+- **A refused write is stored as a conflict copy** in the same directory, named `<stem> (conflict <writer>
+  <YYYY-MM-DD HHMMSS> UTC)<ext>` (with ` 2`, ` 3` on a repeat, the writer sanitized and cut to 64 bytes, the
+  stem shortened to fit). The winner keeps the name, and the result carries the conflict path so the caller
+  can tell the user. A `*` write reloads and retries once before it becomes a copy.
+- **A composed path is validated before anything is appended**: conflict names and move targets obey the path
+  rules (absolute, UTF-8, no control characters, no `.` or `..`, a segment at most 255 bytes, the whole at
+  most 4096), and a payload over 1 MiB is refused before its chunks are uploaded.
+- **A move duplicates and never loses**: puts first, then deletes, children before their directories.
+
+**Consequence:** a stale write is never an error the user has to resolve first, and never an overwrite. The
+price is clutter in busy areas and a rename that is a new file to the journal (the file id is derived from the
+path). Up to 100 names are tried, then the write fails as `files.stale`.
+
+**Rejected:** last write wins silently (loses a writer's change), refusing a stale write outright (turns every
+race into a user task, and an agent cannot resolve it), and merging text (not possible for binary files, and
+surprising for the rest).
+→ [File Areas §6](cross-cutting/file-areas.md#6-compare-and-swap-and-conflict-copies).
+
+## ADR-183 — Portal chats are never captured
+
+**Context:** payload capture ([ADR-008](#adr-008--payload-capture-opt-in-encrypted-or-volatile-redacted))
+stores request and response bodies where admins can read them, opt-in per token or forced by
+`capture_override`. Once a portal chat can show a model the user's files, a capture would copy them, and the
+user decided that admins see no content they were not given: portal chats and file tools are never captured,
+and only metadata is visible.
+
+**Decision:**
+
+- **`PortalChat` principal.** `capturingEnabled` returns false for it before it reads the global switch, the
+  token flag or the override. The caller is a portal session, or an agent run token of a session started from
+  the portal. The rule is the same for chat-run loopback turns, live transcription, voice chat and the MCP
+  image relay. The marker grants nothing and is never stored on a token.
+- **Bearer and API-token callers stay capturable**, including on the same endpoints; API-key captures are
+  unchanged and service tokens keep their `log_communication`.
+- **The loopback header** `X-OP-Portal-Chat: 1` is honoured only together with the internal secret, and nginx
+  blanks it from client requests.
+- **The per-user chat `log_communication` option is ignored** (an old client may still send it) and reset by
+  migration 161. The usage record (time, model, tokens, status, error) is unchanged.
+
+**Consequence:** the capture page no longer shows portal chats, and no setting brings them back. Support
+cases that relied on capturing a portal chat must use an API token. An agent started by an API token (not the
+portal) is API traffic and stays capturable.
+
+**Rejected:** a per-user opt-in that defaults to off (an admin could ask a user to turn it on, and a file tool
+would then leak), exempting only the file tools' rounds (the model's answer repeats the content), and
+deciding by endpoint (the same endpoint serves the portal and API keys).
+**Amends** [ADR-008](#adr-008--payload-capture-opt-in-encrypted-or-volatile-redacted): the capture gate is the
+global switch AND (a per-token flag OR the override) AND the caller is not a portal chat.
+→ [File Areas §11](cross-cutting/file-areas.md#11-captures),
+[Security §14](cross-cutting/security-auth-rbac.md#14-capture-redaction-of-sensitive-headers).

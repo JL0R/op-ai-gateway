@@ -16,7 +16,7 @@ Three largely independent data paths feed the portal's analytics surface:
 
 All three are opt-in or self-limiting by design: tracing defaults to fully disabled
 (every span dropped before it is built), payload capture is a separate explicit
-opt-in (see the capture chapter), and the ServerAgent never reports anything that
+opt-in (see the capture chapter; portal chats are never captured, only their usage metadata is recorded, [File Areas §11](file-areas.md#11-captures)), and the ServerAgent never reports anything that
 identifies the physical machine (no serials, board/chassis UUIDs, or MAC
 addresses). A hardware address leaves the host only as a keyed hash, the opaque
 `id` of an entry in the sample's LAN interface list (§8.2.8), keyed with a

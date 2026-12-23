@@ -973,7 +973,9 @@ state, error_code?}` with state `receiving`, `finalizing`, `done` or `failed`) a
 `PUT /v1/uploads/{job}/files/{index}?offset=N`; it serves a third route,
 `GET` and `HEAD /v1/copies/{job}/files/{index}`, to copy targets ([§16](#16-copy-jobs)), and with
 `mirror_dir` set a fourth, `GET` and `HEAD /v1/mirror/{source}/{path...}`, to mirror clients
-under a read or peer key ([Storage Mirror §3.1](storage-mirror.md#31-routes-and-authorization)).
+under a read or peer key ([Storage Mirror §3.1](storage-mirror.md#31-routes-and-authorization)). With
+`storage_areas_dir` set (feature `area_store`) it also serves the file-area routes under `/v1/areas/{area}/...`
+with per-area bearer secrets ([File Areas §5](file-areas.md#5-the-wire-protocol)).
 Every upload request carries the session
 secret as a bearer token; the agent compares its SHA-256 with the hash from the
 document in constant time, answering `404 upload.session_unknown` for a job that is
@@ -3346,7 +3348,9 @@ and [ADR-144](../09-architecture-decisions.md#adr-144--storage-servers-sync-a-so
 Storage is a module of the system settings, like the vendor accounts: `storage_enabled` is the
 master switch and `mirror_enabled` the sub-switch for the [mirror](storage-mirror.md). Both are
 ordinary `system_settings` rows, **off** when absent, blank or unparseable, so a new
-installation starts without storage. The mirror is **effective** only while both are on
+installation starts without storage. `files_enabled` is a second sub-switch, for the
+[file areas](file-areas.md#9-the-module-switch): effective only while storage is on, writable while it is off,
+and off by default. The mirror is **effective** only while both are on
 (`storage_enabled AND mirror_enabled`); the sub-switch stays writable while storage is off but
 has no effect then, and the portal shows its checkbox disabled. The flags are read by
 `internal/portal/service_storage_module.go`; the document and policy paths read them through a

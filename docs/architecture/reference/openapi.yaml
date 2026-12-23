@@ -1768,7 +1768,9 @@ paths:
       tags: [portal]
       summary: Own chat-session settings (chat run booleans and, session only, the provider policy)
       description: >
-        The two chat run booleans may be saved by a session or a bearer. The
+        The two chat run booleans may be saved by a session or a bearer; the
+        log_communication boolean is ignored (still accepted from old clients),
+        because portal chats are never captured. The
         optional vendor_access (the token DTO, the token-less chat's
         provider policy) is accepted from a SESSION caller only: absent or
         null leaves the stored policy untouched, a value is validated like a
@@ -2368,7 +2370,8 @@ paths:
         {"data": [MyArea]}, never null. Only the caller's own areas are listed;
         an area of a chat group that no longer exists is left out. Needs
         gateway:use and the files module (409 storage.module_disabled or
-        files.module_disabled while off).
+        files.module_disabled while off). The capture key is not checked here:
+        files.key_required does not occur on this route.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200':
