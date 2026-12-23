@@ -294,11 +294,14 @@ func throttledClient(env *testEnv, tt *throttledTransport) *Client {
 }
 
 // An upload that keeps moving is not cut, however long it takes in total.
+// The stall window is five times the pause between pieces, so a scheduler
+// hiccup under -race CI load (up to about 400 ms on top of a pause) does not
+// look like a stall.
 func TestSlowUploadIsNotCut(t *testing.T) {
-	shortWatchdog(t, 150*time.Millisecond)
+	shortWatchdog(t, 500*time.Millisecond)
 	env := newTestEnv(t)
-	c := throttledClient(env, &throttledTransport{piece: 64 << 10, pause: 30 * time.Millisecond})
-	data := randomBytes(t, 1<<20) // 16 pieces: about 0.5 s, over three stall windows
+	c := throttledClient(env, &throttledTransport{piece: 64 << 10, pause: 100 * time.Millisecond})
+	data := randomBytes(t, 2<<20) // 32 pieces: about 3.2 s, over six stall windows
 	start := time.Now()
 	mustWrite(t, c, "/slow.bin", data, WriteOptions{})
 	if took := time.Since(start); took < 3*requestIdle {
