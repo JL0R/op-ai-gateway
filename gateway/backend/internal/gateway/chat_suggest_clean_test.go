@@ -60,7 +60,7 @@ func TestCleanSuggestionDropsRestatedLineStart(t *testing.T) {
 }
 
 func TestCleanSuggestionStripsWrappingQuotes(t *testing.T) {
-	if got := cleanSuggestion("\"and more\"", chatSuggestDraft{Prefix: "x"}, true); got != "and more" {
+	if got := cleanSuggestion("\"and more\"", chatSuggestDraft{Prefix: "x "}, true); got != "and more" {
 		t.Fatalf("got %q", got)
 	}
 	for _, c := range []struct{ raw, want string }{
@@ -75,7 +75,7 @@ func TestCleanSuggestionStripsWrappingQuotes(t *testing.T) {
 		{"\"", ""},
 		{"„", ""},
 	} {
-		if got := cleanSuggestion(c.raw, chatSuggestDraft{Prefix: "x"}, true); got != c.want {
+		if got := cleanSuggestion(c.raw, chatSuggestDraft{Prefix: "x "}, true); got != c.want {
 			t.Errorf("chat %q = %q, want %q", c.raw, got, c.want)
 		}
 	}
@@ -95,16 +95,16 @@ func TestCleanSuggestionDropsAssistantPreamble(t *testing.T) {
 		"Sure, here you go",
 		"Gerne, und mehr",
 	} {
-		if got := cleanSuggestion(raw, chatSuggestDraft{Prefix: "x"}, true); got != "" {
+		if got := cleanSuggestion(raw, chatSuggestDraft{Prefix: "x "}, true); got != "" {
 			t.Errorf("cleanSuggestion(%q) = %q, want empty", raw, got)
 		}
 	}
 	for _, raw := range []string{"gerne machen!", "Sure thing is it", "Certainly not what I want, but"} {
-		if got := cleanSuggestion(raw, chatSuggestDraft{Prefix: "x"}, true); got != raw {
+		if got := cleanSuggestion(raw, chatSuggestDraft{Prefix: "x "}, true); got != raw {
 			t.Errorf("cleanSuggestion(%q) = %q, want kept", raw, got)
 		}
 	}
-	if got := cleanSuggestion("Surely and more", chatSuggestDraft{Prefix: "x"}, true); got != "Surely and more" {
+	if got := cleanSuggestion("Surely and more", chatSuggestDraft{Prefix: "x "}, true); got != "Surely and more" {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -120,5 +120,50 @@ func TestCleanSuggestionEmptyWhenOnlyWhitespace(t *testing.T) {
 func TestCleanSuggestionKeepsLeadingSpace(t *testing.T) {
 	if got := cleanSuggestion(" to go", chatSuggestDraft{Prefix: "I want"}, false); got != " to go" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestCleanSuggestionSeparatesFromDraft(t *testing.T) {
+	for _, c := range []struct {
+		prefix, raw, want string
+		chat              bool
+	}{
+		{"Please summarize the main", "the current", "the current", true}, // documented limitation
+		{"Write a Python function that", "def x():", "def x():", true},    // documented limitation
+		{"What is the meaning of life", "What is the point", " What is the point", true},
+		{"Hello.", "How are you", " How are you", true},
+		{"Draft,", "and more", " and more", true},
+		{"hist", "ory of", "ory of", true},
+		{"Tell me about the ", "history", "history", true},
+		{"Tell me about the", " history", " history", true},
+		{"", "Hello", "Hello", true},
+		{"Hello.", "How are you", "How are you", false},
+		{"Ich möchte wissen, wie man", "Ein Buch", " Ein Buch", true},
+		{"Zeit für Ä", "Über", " Über", true},
+	} {
+		got := cleanSuggestion(c.raw, chatSuggestDraft{Prefix: c.prefix}, c.chat)
+		if got != c.want {
+			t.Errorf("chat=%v %q after %q = %q, want %q", c.chat, c.raw, c.prefix, got, c.want)
+		}
+	}
+}
+
+func TestCleanSuggestionDropsReplies(t *testing.T) {
+	for _, raw := range []string{
+		"I'm sorry I can't help with that", "I’m sorry, no", "I am sorry", "I can't help with that.",
+		"I can’t do it", "I cannot say", "I can help you with that.", "As an AI, I", "  as an ai model",
+		"Es tut mir leid", "Ich kann dir nicht helfen", "Ich kann Ihnen nicht sagen",
+	} {
+		if got := cleanSuggestion(raw, chatSuggestDraft{Prefix: "x"}, true); got != "" {
+			t.Errorf("cleanSuggestion(%q) = %q, want empty", raw, got)
+		}
+	}
+	for _, raw := range []string{"I want to", "I can see why", "Ich kann das morgen"} {
+		if got := cleanSuggestion(raw, chatSuggestDraft{Prefix: "x "}, true); got != raw {
+			t.Errorf("cleanSuggestion(%q) = %q, want kept", raw, got)
+		}
+	}
+	if got := cleanSuggestion("I can't help", chatSuggestDraft{Prefix: "x"}, false); got != "I can't help" {
+		t.Errorf("fim leg must keep: %q", got)
 	}
 }

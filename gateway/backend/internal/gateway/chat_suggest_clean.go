@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -23,6 +24,10 @@ var (
 	// "here is", "here's" and "hier ist" need the colon or exclamation mark
 	// within 80 characters.
 	suggestPreamble = regexp.MustCompile(`(?i)^\s*((sure|certainly|gerne)\b.{0,3}?[!:,]|(here is|here's|hier ist)\b[^:!\n]{0,80}[:!])`)
+
+	// suggestReply matches an answer that opens as a reply to the draft instead
+	// of continuing it ("I'm sorry ...", "I can't ...", "Es tut mir leid ...").
+	suggestReply = regexp.MustCompile(`(?i)^\s*(i['’]m sorry|i am sorry|i can['’]t|i cannot|i can help|as an ai|es tut mir leid|ich kann (dir|ihnen) nicht)`)
 
 	// suggestQuotePairs are the quote characters a chat model wraps its answer
 	// in: open and close, which are equal for the straight ones.
@@ -101,7 +106,7 @@ func lastSuggestTextLine(prefix string) string {
 // line mode.
 func cleanSuggestion(raw string, d chatSuggestDraft, chat bool) string {
 	text := raw
-	if chat && suggestPreamble.MatchString(text) {
+	if chat && (suggestPreamble.MatchString(text) || suggestReply.MatchString(text)) {
 		return ""
 	}
 	if suggestOpenFence.MatchString(text) {
@@ -129,5 +134,25 @@ func cleanSuggestion(raw string, d chatSuggestDraft, chat bool) string {
 	if strings.TrimSpace(text) == "" {
 		return ""
 	}
+	if chat {
+		text = separateFromDraft(text, d.Prefix)
+	}
 	return text
+}
+
+// separateFromDraft prepends one space when the answer would otherwise be glued
+// to the draft's last word: both sides touch with a non-space rune. A letter
+// followed by a lowercase letter is taken as a word continuation ("hist" +
+// "ory"), so a lowercase word right after a complete word stays glued (known
+// limitation).
+func separateFromDraft(text, prefix string) string {
+	last, _ := utf8.DecodeLastRuneInString(prefix)
+	first, _ := utf8.DecodeRuneInString(text)
+	if prefix == "" || unicode.IsSpace(last) || unicode.IsSpace(first) {
+		return text
+	}
+	if unicode.IsLetter(last) && unicode.IsLower(first) {
+		return text
+	}
+	return " " + text
 }
