@@ -57,6 +57,18 @@ function fromCache(c: CacheEntry | undefined, contextKey: string, prefix: string
   return c.completion.slice(typed.length);
 }
 
+// Whether this error message may be shown now: a message repeated within the throttle
+// window stays quiet. Reporting records it and forgets the messages whose window passed.
+function claimErrorReport(reported: Map<string, number>, message: string, now: number): boolean {
+  const last = reported.get(message);
+  if (last !== undefined && now - last < ERROR_THROTTLE_MS) return false;
+  for (const [m, at] of reported) {
+    if (now - at >= ERROR_THROTTLE_MS) reported.delete(m);
+  }
+  reported.set(message, now);
+  return true;
+}
+
 export function useGhostSuggestion(opts: GhostOptions) {
   const [state, setState] = useState<GhostState>({ suggestion: '', status: 'idle' });
   const optsRef = useRef(opts);
@@ -160,15 +172,11 @@ export function useGhostSuggestion(opts: GhostOptions) {
               setState({ suggestion: suggestionRef.current, status: 'not_ready' });
             } else {
               const message = err instanceof Error ? err.message : 'Suggestion failed';
-              const now = (optsRef.current.now ?? Date.now)();
-              const last = lastReportedRef.current.get(message);
-              const report = last === undefined || now - last >= ERROR_THROTTLE_MS;
-              if (report) {
-                for (const [m, at] of lastReportedRef.current) {
-                  if (now - at >= ERROR_THROTTLE_MS) lastReportedRef.current.delete(m);
-                }
-                lastReportedRef.current.set(message, now);
-              }
+              const report = claimErrorReport(
+                lastReportedRef.current,
+                message,
+                (optsRef.current.now ?? Date.now)(),
+              );
               setState((s) => ({
                 ...s,
                 status: 'error',

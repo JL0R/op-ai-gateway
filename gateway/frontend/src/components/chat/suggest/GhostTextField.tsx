@@ -114,10 +114,11 @@ function setValueAsInput(el: Field, next: string) {
 
 // The browser's own insertion keeps the native undo stack (Ctrl+Z undoes an
 // accepted suggestion); it raises a real input event, so onChange still runs.
+// S1874: no non-deprecated API inserts text into the native undo stack.
 function insertTextNatively(text: string) {
-  if (typeof document.execCommand !== 'function') return false;
+  if (typeof document.execCommand !== 'function') return false; // NOSONAR
   try {
-    return document.execCommand('insertText', false, text);
+    return document.execCommand('insertText', false, text); // NOSONAR
   } catch {
     return false;
   }
@@ -251,7 +252,7 @@ export function GhostTextField(props: GhostTextFieldProps) {
     if (!el) return;
     const p = pendingRef.current;
     pendingRef.current = undefined;
-    if (p && el.value === p.value) el.setSelectionRange(p.caret, p.caret);
+    if (p?.value === el.value) el.setSelectionRange(p.caret, p.caret);
     if (el.value !== lastRef.current.value || p) {
       lastRef.current = snapshot(el, composingRef.current);
       setCaret(lastRef.current.start);
@@ -293,7 +294,7 @@ export function GhostTextField(props: GhostTextFieldProps) {
 
   const handleChange = (e: ChangeEvent<HTMLTextAreaElement | HTMLInputElement>) => {
     const p = pendingRef.current;
-    if (p && e.target.value === p.value) e.target.setSelectionRange(p.caret, p.caret);
+    if (p?.value === e.target.value) e.target.setSelectionRange(p.caret, p.caret);
     onChange?.(e);
     report('input');
   };
