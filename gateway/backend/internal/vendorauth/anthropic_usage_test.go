@@ -164,3 +164,128 @@ func TestUsageBodyShapeIsBounded(t *testing.T) {
 		t.Fatalf("listed %d entries, want %d", n, maxUsageShapeEntries)
 	}
 }
+
+// anthropicBudgetBody has the shape a budget-billed (Enterprise, API-billed)
+// account's /api/oauth/usage answered with in 2026-12 (trimmed to the fields that
+// matter): every window null, the budget in "spend" as money -- an integer
+// amount in the currency's minor unit with its decimal exponent. The amounts are
+// made up.
+const anthropicBudgetBody = `{
+  "five_hour": null, "seven_day": null, "seven_day_opus": null, "limits": [],
+  "extra_usage": {"is_enabled": true, "monthly_limit": 500000, "used_credits": 305012, "utilization": 61.0, "currency": "EUR", "decimal_places": 2},
+  "spend": {
+    "enabled": true, "percent": 61, "severity": "normal", "disclaimer": "x",
+    "limit": {"amount_minor": 500000, "currency": "EUR", "exponent": 2},
+    "used":  {"amount_minor": 305012, "currency": "EUR", "exponent": 2},
+    "cap": {"credits": {}, "money": null}, "spent": {"credits": {}, "money": null}
+  }
+}`
+
+func TestFetchAnthropicSubscriptionUsageReadsTheBudget(t *testing.T) {
+	client, _ := newProbeClient(t, respondWith(http.StatusOK, anthropicBudgetBody))
+
+	got, err := FetchAnthropicSubscriptionUsage(context.Background(), client, probeSecret)
+	if err != nil {
+		t.Fatalf("FetchAnthropicSubscriptionUsage: %v", err)
+	}
+	if got.SpendUnit != "EUR" || got.SpendLimit != "5000.00" || got.SpendUsed != "3050.12" || got.SpendRemaining != "1949.88" {
+		t.Fatalf("spend = %q %q used / %q limit / %q remaining, want EUR 3050.12 / 5000.00 / 1949.88",
+			got.SpendUnit, got.SpendUsed, got.SpendLimit, got.SpendRemaining)
+	}
+	// The share is computed from the amounts, not taken from "percent", whose
+	// scale no live sample has pinned.
+	if want := 305012.0 / 500000 * 100; got.SpendUsedPct != want {
+		t.Fatalf("SpendUsedPct = %v, want %v", got.SpendUsedPct, want)
+	}
+	if got.SpendResetAt != nil {
+		t.Fatalf("SpendResetAt = %v, want nil (the body names no reset; the headers do)", got.SpendResetAt)
+	}
+	if got.FiveHourPct != -1 || got.WeeklyPct != -1 || got.FiveHourResetAt != nil || got.WeeklyResetAt != nil {
+		t.Fatalf("windows = %v/%v, want unknown", got.FiveHourPct, got.WeeklyPct)
+	}
+}
+
+func TestFetchAnthropicSubscriptionUsageBudgetEdgeCases(t *testing.T) {
+	spend := func(s string) string {
+		return `{"five_hour": null, "seven_day": null, "spend": ` + s + `}`
+	}
+	money := func(amount, currency string, exp int) string {
+		return fmt.Sprintf(`{"amount_minor": %s, "currency": %q, "exponent": %d}`, amount, currency, exp)
+	}
+	t.Run("overspent budget leaves nothing remaining and caps the share at 100", func(t *testing.T) {
+		body := spend(`{"enabled": true, "limit": ` + money("1000", "USD", 2) + `, "used": ` + money("1250", "USD", 2) + `}`)
+		client, _ := newProbeClient(t, respondWith(http.StatusOK, body))
+		got, err := FetchAnthropicSubscriptionUsage(context.Background(), client, probeSecret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.SpendRemaining != "0.00" || got.SpendUsedPct != 100 || got.SpendUsed != "12.50" {
+			t.Fatalf("got %q remaining, %v %%, %q used; want 0.00, 100, 12.50", got.SpendRemaining, got.SpendUsedPct, got.SpendUsed)
+		}
+	})
+	t.Run("a lower-case currency code is upper-cased", func(t *testing.T) {
+		body := spend(`{"enabled": true, "limit": ` + money("1000", "eur", 2) + `, "used": ` + money("10", "eur", 2) + `}`)
+		client, _ := newProbeClient(t, respondWith(http.StatusOK, body))
+		got, err := FetchAnthropicSubscriptionUsage(context.Background(), client, probeSecret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.SpendUnit != "EUR" {
+			t.Fatalf("SpendUnit = %q, want EUR", got.SpendUnit)
+		}
+	})
+	t.Run("exponent zero", func(t *testing.T) {
+		body := spend(`{"enabled": true, "limit": ` + money("5000", "JPY", 0) + `, "used": ` + money("0", "JPY", 0) + `}`)
+		client, _ := newProbeClient(t, respondWith(http.StatusOK, body))
+		got, err := FetchAnthropicSubscriptionUsage(context.Background(), client, probeSecret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.SpendLimit != "5000" || got.SpendUsed != "0" || got.SpendUsedPct != 0 {
+			t.Fatalf("got %q / %q at %v %%, want 0 / 5000 at 0", got.SpendUsed, got.SpendLimit, got.SpendUsedPct)
+		}
+	})
+	// Each of these is no usable budget: with no window either, the answer stays
+	// the no-readable-window error.
+	for name, body := range map[string]string{
+		"disabled":            spend(`{"enabled": false, "limit": ` + money("1000", "EUR", 2) + `, "used": ` + money("10", "EUR", 2) + `}`),
+		"no limit":            spend(`{"enabled": true, "limit": null, "used": ` + money("10", "EUR", 2) + `}`),
+		"zero limit":          spend(`{"enabled": true, "limit": ` + money("0", "EUR", 2) + `, "used": ` + money("0", "EUR", 2) + `}`),
+		"currency mismatch":   spend(`{"enabled": true, "limit": ` + money("1000", "EUR", 2) + `, "used": ` + money("10", "USD", 2) + `}`),
+		"exponent mismatch":   spend(`{"enabled": true, "limit": ` + money("1000", "EUR", 2) + `, "used": ` + money("10", "EUR", 3) + `}`),
+		"exponent too large":  spend(`{"enabled": true, "limit": ` + money("1000", "EUR", 9) + `, "used": ` + money("10", "EUR", 9) + `}`),
+		"fractional amount":   spend(`{"enabled": true, "limit": ` + money("1000.5", "EUR", 2) + `, "used": ` + money("10", "EUR", 2) + `}`),
+		"negative amount":     spend(`{"enabled": true, "limit": ` + money("1000", "EUR", 2) + `, "used": ` + money("-10", "EUR", 2) + `}`),
+		"odd currency":        spend(`{"enabled": true, "limit": ` + money("1000", "<b>", 2) + `, "used": ` + money("10", "<b>", 2) + `}`),
+		"exponent missing":    spend(`{"enabled": true, "limit": {"amount_minor": 1000, "currency": "EUR"}, "used": {"amount_minor": 10, "currency": "EUR"}}`),
+		"exponent a string":   spend(`{"enabled": true, "limit": {"amount_minor": 1000, "currency": "EUR", "exponent": "2"}, "used": {"amount_minor": 10, "currency": "EUR", "exponent": "2"}}`),
+		"exponent fractional": spend(`{"enabled": true, "limit": {"amount_minor": 1000, "currency": "EUR", "exponent": 2.5}, "used": {"amount_minor": 10, "currency": "EUR", "exponent": 2.5}}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, _ := newProbeClient(t, respondWith(http.StatusOK, body))
+			got, err := FetchAnthropicSubscriptionUsage(context.Background(), client, probeSecret)
+			if err == nil {
+				t.Fatalf("err = nil (spend %q / %q), want the no-readable-window error", got.SpendUsed, got.SpendLimit)
+			}
+		})
+	}
+}
+
+// TestFetchAnthropicSubscriptionUsageWindowPlanIgnoresSpend: beside a readable
+// window (a Pro / Max plan) "spend" is the optional extra usage, not a budget,
+// and is left out -- the same rule as the overage headers' scrape.
+func TestFetchAnthropicSubscriptionUsageWindowPlanIgnoresSpend(t *testing.T) {
+	body := `{"five_hour": {"utilization": 20, "resets_at": "2026-11-24T15:00:00Z"}, "seven_day": null,
+	  "spend": {"enabled": true, "limit": {"amount_minor": 1000, "currency": "USD", "exponent": 2}, "used": {"amount_minor": 990, "currency": "USD", "exponent": 2}}}`
+	client, _ := newProbeClient(t, respondWith(http.StatusOK, body))
+	got, err := FetchAnthropicSubscriptionUsage(context.Background(), client, probeSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FiveHourPct != 20 {
+		t.Fatalf("FiveHourPct = %v, want 20", got.FiveHourPct)
+	}
+	if got.SpendUsedPct != -1 || got.SpendLimit != "" || got.SpendUsed != "" || got.SpendUnit != "" {
+		t.Fatalf("spend = %v %% %q / %q %q, want unknown", got.SpendUsedPct, got.SpendUsed, got.SpendLimit, got.SpendUnit)
+	}
+}

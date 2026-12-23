@@ -2010,8 +2010,13 @@ reset (above), the scrape knows **nothing about spend control or the credit stat
 the merge (§5.3) keeps whatever the active pull stored.
 
 The portal labels an Anthropic account's spend row **"Budget"** (not the credit
-allowance of a pulled plan) and keeps the per-request intro sentence for it, since
-the figure is refreshed with every served response. A vendor account group (§12.5)
+allowance of a pulled plan). Its share is refreshed with every served response; once the
+active pull (§5.2) added the budget's money, the row reads it in the currency ("3.050,12 € /
+5.000,00 € (61 %)") and the panel's intro says the share follows every request and the
+amounts follow the pull. Without amounts the per-request intro stays. The currency format is
+Anthropic's only: an OpenRouter key's USD limit keeps its plain line. The cost report (§5.6)
+is unaffected: a budget in a currency is no credit plan (its unit is not `credit`), and the
+credit readings the pull records for it have no reader. A vendor account group (§12.5)
 reads the budget percent through the same credits threshold as any other
 `SpendUsedPct`, so a budget-billed member fails over once its budget reaches the
 group's credits threshold.
@@ -2055,16 +2060,33 @@ rate-limited endpoint (the typed `ErrUsageRateLimited`, HTTP 429, answered by ba
 §12.5) from any other miss. It maps `five_hour` to the five-hour window and `seven_day` to
 the weekly one (each `utilization` 0..100, clamped, and `resets_at` as RFC 3339); a window
 that is `null` or absent (a weekly-only plan has no `five_hour`) stays unknown (`-1`, no
-reset), and a body from which neither window could be read is an error, so an empty
-snapshot is never stored as a success. Such an error describes the body's **shape** and is logged at
+reset). A plan **without any window** (a budget-billed account, e.g. an Enterprise plan on
+API billing) reads its **budget** from the body's `spend` object instead, and only then: beside
+a readable window (Pro / Max) `spend` is the optional extra usage and is left out, the same
+rule as the overage headers' scrape (§5.1). A budget counts when `spend.enabled` is true and
+`limit` and `used` are money of one currency and exponent: `{amount_minor, currency,
+exponent}`, a non-negative integer of the currency's minor unit (at most 2^53), an integer
+decimal exponent 0..6 (a missing or non-integer one is refused, never read as 0) and a
+three-letter code, compared and stored upper-cased. It fills `SpendUnit` (the currency), `SpendLimit`,
+`SpendUsed` and `SpendRemaining` (plain decimals with the exponent's digits, remaining never
+below 0) and `SpendUsedPct`, computed as used / limit (clamped to 100) rather than taken from
+the body's `percent`, whose scale no live sample has pinned. The body names no reset, so
+`SpendResetAt` stays unknown and the merge (§5.3) keeps the one the overage headers set. A
+non-positive limit, mismatched currencies or exponents, or a fractional, negative or
+wrong-typed amount is no budget. The body's `extra_usage` (`monthly_limit`, `used_credits`,
+`decimal_places`) is not read: its unit is ambiguous. A body from which neither a window nor a
+budget could be read is an error, so an empty snapshot is never stored as a success. Known
+limit: the pull is the only writer of a budget's amounts, and the merge (§5.3) never blanks a
+stored string, so amounts once stored stay when the budget is later switched off (the pull then
+reads nothing and errs) or the account moves to a window plan; the Codex spend strings behave
+the same. Such an error describes the body's **shape** and is logged at
 Debug with the account id, so the shape of a plan the parser does not know (a budget-billed
 account has no window) shows in the log: every field as `name:type` (`null`, `bool`, `number`,
 `string`), an object as `name{…}`, an array as `name[n]` followed by its first element's fields
 when that is an object; sorted, opened up to three levels, at most 96 fields in all (then
 `...`), plain snake_case names only and **never a value**. A budget-billed account's answer
-(2026-12) carried `five_hour`, `extra_usage`, `limits`, `indicator` and a dozen code-named
-fields, and the parser could read no window from it, which is why the pull finds nothing for
-such an account so far. Redirects are not followed and no error text carries a
+(2026-12) showed every window `null`, an empty `limits`, and the budget in `spend` and
+`extra_usage`; the `spend` reading above was written against that shape. Redirects are not followed and no error text carries a
 token or vendor text beyond those field names. The snapshot is the same shape the OpenAI pull returns, written
 through the merge rule (§5.3), so the passive scrape and the pull cooperate.
 
@@ -3087,10 +3109,31 @@ only, §8.1).
   store error while reading it fails the request (like the model-row read next to it)
   rather than failing open, because failing open could route into billed overage the
   owner did not allow.
-- The block is read from the pulled snapshot only. No answer shape that reports the
-  allowance exhausted is recognized (none has been observed), so no Copilot error body
-  is matched. Instead, any Copilot upstream `429` or `402` (a `provider.LimitError`)
-  asks the portal for a usage pull of that account (the non-blocking
+- The block is read from the stored snapshot, which two writers feed. **The answer.**
+  GitHub answers a seat whose included allowance is used up, and that may not buy
+  overage, with the same plain-text `429` for every model (Claude, GPT, Gemini and the
+  legacy base models, which token billing does not exempt), every wire
+  (`/chat/completions`, `/v1/messages`, `/responses`), either initiator and streamed or
+  not (a streamed request gets the `429` before any SSE; the captured probe was not
+  billed):
+  `Content-Type: text/plain; charset=utf-8`, body `quota exceeded`, and the headers
+  `X-Ratelimit-Exceeded: quota_exceeded`, `X-Ratelimit-Quota-Exceeded-Retry-After`,
+  `X-Ratelimit-User-Retry-After` and `Retry-After`, each of the last three the seconds
+  until the allowance resets (`quota_reset_date`). The gateway recognises it by the
+  marker header alone (`X-Ratelimit-Exceeded` equal to `quota_exceeded`, trimmed and
+  case-insensitive) on a Copilot `429` or `402`; the body is free text and never
+  matched, and any other marker value or none is an ordinary limit answer. On a
+  recognised answer the gateway stores, synchronously and before a group failover
+  re-resolves, a snapshot merged over the stored one: spend used `100 %`, remaining
+  `"0"`, credit status `none`, overage `not_permitted` (GitHub refused it, whatever
+  the owner allowed), unit `credits`, and the spend reset at now plus the quota
+  retry-after (else `Retry-After`; left as stored when neither is positive, and an
+  unknown reset keeps the block). Every other field keeps its stored value (limit,
+  used, windows), so `CopilotCreditsExhausted` is true for the account from the next
+  resolve on, for every model, single account and group member alike, and the
+  `429 credits_exhausted` answer carries the reset. **The pull.** Any Copilot upstream
+  `429` or `402` (a `provider.LimitError`), recognised or not, also asks the portal for
+  a usage pull of that account (the non-blocking
   `RequestVendorUsagePull`, not literally immediate: it goes through the shared
   on-demand pull throttle, at most one pull per account per 15 minutes
   (`vendorGroupUsagePullInterval`), a window shared with the group-triggered pull, so a
@@ -3100,16 +3143,23 @@ only, §8.1).
   `/v1/responses`, the images relay, and the decision and System One passthrough)
   and the emulated decisions route. Realtime and benchmark runs never route to vendor
   accounts (realtime's capability filter keeps it off them), so they have no hook. The
-  answer itself is relayed or fails over as before (§12.4). The pulled snapshot then
-  lets the resolver skip the account and answer `429 credits_exhausted` for the
-  requests that follow. Other vendors are unchanged. Each Copilot limit answer is
-  logged at Info (at most once a minute per account) with its status and, where the
+  pull confirms or corrects the stored snapshot: one that shows credits lifts the block,
+  as the reset date passing does. Nothing schedules a pull for a skipped account (it
+  gets no further limit answers, the traffic-coupled pull starts only after a served
+  request, and the group pull covers usable members): the block lifts at the reset, or
+  at the next pull a person causes, i.e. the Usage & Limits panel's lazy pull on view
+  (after `VendorUsageLazyTTL`), its refresh button, or a models refresh. The first exhausted answer on a single account is
+  relayed as before (§12.4); the requests after it are refused without reaching
+  GitHub. In a group the member's per-model cooldown for a recognised answer is the
+  60 s default, not `Retry-After` (§12.4). Other vendors are unchanged. Each Copilot
+  limit answer is
+  logged at Info (at most once a minute per account) with its status, whether it was
+  recognised as quota exceeded and, where the
   body was read anyway, its JSON `error.code` and `error.type` (each cut to 100
-  characters; never the message, the body or a header): the native passthrough peeks
+  characters; never the message, the body or a header value): the native passthrough peeks
   at most 2 KiB of the unread body and gives it back to the client whole, and the
   translate clients that already read the error body fill the fields on the
-  `LimitError`; a path without a body logs the status only. Capturing the real answer
-  remains open (#482).
+  `LimitError`; a path without a body logs the status only.
 
 ## 6. Dynamic model discovery and the model prefix
 
@@ -4336,7 +4386,11 @@ gateway moves the request to the next eligible member, and the client never sees
    the subscription still has room. Account-wide exhaustion is what the thresholds of §12.2 cover. The cooldown ends
    at the **earliest** of `Retry-After`, the scraped Anthropic unified reset and the reset of every Codex window
    reported at 100 % or more, each **only when it lies after now** (a reset already in the past would create a
-   zero-length cooldown and is ignored); with none known it is `routing.DefaultVendorLimitCooldown`, **60 s**. Each
+   zero-length cooldown and is ignored); with none known it is `routing.DefaultVendorLimitCooldown`, **60 s**. A GitHub
+   Copilot **quota-exceeded** answer (§5.8: the `X-Ratelimit-Exceeded: quota_exceeded` marker) is the exception: its
+   `Retry-After` can be days away, so both ends are the 60 s default, because the exhausted usage snapshot the same answer
+   stored already blocks the account for every model and lifts at the reset or at a pull that shows credits (§5.8: a
+   panel view, a manual refresh or a models refresh), which a days-long per-model cooldown would not. Each
    entry also keeps a second, **public end** built from `Retry-After` or the 60 s default **alone**, never from a scraped
    reset (`vendorLimitPublicCooldownUntil`): routing honours the precise end (`Until`, `Active`), and the group view
    shows the public one (`ActivePublic`) for a member whose usage the group owner is not entitled to see (§12.7), so a

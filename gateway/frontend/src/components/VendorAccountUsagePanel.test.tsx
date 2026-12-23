@@ -327,6 +327,23 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         },
       );
 
+      it('uses the budget intro once the pull added the amounts of an Anthropic budget', () => {
+        renderPanel(
+          makeUsage({
+            five_hour_pct: -1,
+            weekly_pct: -1,
+            spend_used_pct: 61,
+            spend_unit: 'EUR',
+            spend_limit: '5000.00',
+            spend_used: '3050.12',
+          }),
+          { vendor: 'anthropic' },
+        );
+        expect(screen.getByText(t.vendorUsageIntroBudget)).toBeInTheDocument();
+        expect(screen.queryByText(t.vendorUsageIntro)).not.toBeInTheDocument();
+        expect(screen.queryByText(t.vendorUsageIntroSpend)).not.toBeInTheDocument();
+      });
+
       it('keeps the per-request intro for an Anthropic budget, which the headers refresh', () => {
         renderPanel(makeUsage({ five_hour_pct: -1, weekly_pct: -1, spend_used_pct: 61 }), {
           vendor: 'anthropic',

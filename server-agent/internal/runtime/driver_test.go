@@ -578,10 +578,11 @@ func TestDriverStatusDelegatesToManager(t *testing.T) {
 
 // grabFreePort picks an OS-assigned TCP port and releases it immediately,
 // mirroring manager.go's own grabEphemeralPort trick -- accepted TOCTOU
-// trade-off, not a defect, matching the rest of this module's tests.
+// trade-off, not a defect, matching the rest of this module's tests. It draws
+// from testPorts like freeTCPPort, so no two helpers hand out one number.
 func grabFreePort(t *testing.T) int {
 	t.Helper()
-	port, err := grabEphemeralPort()
+	port, err := testPorts.take(grabEphemeralPort)
 	if err != nil {
 		t.Fatalf("grab free port: %v", err)
 	}

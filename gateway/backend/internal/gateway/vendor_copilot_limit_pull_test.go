@@ -89,16 +89,16 @@ func TestCopilotLimitAnswerRequestsAnImmediateUsagePull(t *testing.T) {
 func TestNoteVendorLimitAnswerOnlyPullsForCopilot(t *testing.T) {
 	spy := &pullSpyPortal{}
 	s := &Server{Portal: spy}
-	s.noteVendorLimitAnswer(routing.Target{Vendor: routing.VendorOpenAI, VendorAccountID: "va_o"}, http.StatusTooManyRequests, "", "")
-	s.noteVendorLimitAnswer(routing.Target{Vendor: routing.VendorGitHubCopilot}, http.StatusTooManyRequests, "", "")
+	s.noteVendorLimitAnswer(routing.Target{Vendor: routing.VendorOpenAI, VendorAccountID: "va_o"}, http.StatusTooManyRequests, "", "", nil)
+	s.noteVendorLimitAnswer(routing.Target{Vendor: routing.VendorGitHubCopilot}, http.StatusTooManyRequests, "", "", nil)
 	if got := spy.requested(); len(got) != 0 {
 		t.Fatalf("pulls = %v, want none", got)
 	}
-	s.noteVendorLimitAnswer(routing.Target{Vendor: routing.VendorGitHubCopilot, VendorAccountID: "va_c"}, http.StatusPaymentRequired, "", "")
+	s.noteVendorLimitAnswer(routing.Target{Vendor: routing.VendorGitHubCopilot, VendorAccountID: "va_c"}, http.StatusPaymentRequired, "", "", nil)
 	if got := spy.requested(); len(got) != 1 || got[0] != "va_c" {
 		t.Fatalf("pulls = %v, want [va_c]", got)
 	}
-	(&Server{}).noteVendorLimitAnswer(routing.Target{Vendor: routing.VendorGitHubCopilot, VendorAccountID: "va_c"}, http.StatusTooManyRequests, "", "")
+	(&Server{}).noteVendorLimitAnswer(routing.Target{Vendor: routing.VendorGitHubCopilot, VendorAccountID: "va_c"}, http.StatusTooManyRequests, "", "", nil)
 }
 
 const limitPullBody = `{"error":{"code":"quota_exceeded","type":"billing","message":"secret text"}}`

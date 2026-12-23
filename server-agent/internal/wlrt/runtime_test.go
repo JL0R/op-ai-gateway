@@ -564,6 +564,30 @@ func (h *harness) waitFor(what string, ok func() bool) {
 	h.t.Fatalf("timed out waiting for %s (status %+v, calls %v)", what, h.r.Status(), h.fd.allCalls())
 }
 
+// waitInstanceGone waits until instance key of definition id is gone on both
+// sides: its container and network removed in Docker AND the runtime done with
+// it. The stop pipeline runs off the runtime's loop and posts its completion
+// (stopDone) back to it, so Docker can be clean a moment before the runtime
+// drops the instance (still listed as stopping, still answering
+// instance_stopping); a test that asserts the runtime's view right after the
+// Docker side settles would race that hand-off.
+func (h *harness) waitInstanceGone(id, key string) {
+	h.t.Helper()
+	name := "op-wl-" + id + "-u-" + key
+	h.waitFor("instance "+key+" gone", func() bool {
+		if h.fd.byName(name) != nil || h.fd.hasNet(name) {
+			return false
+		}
+		st, _ := h.status(id)
+		for _, in := range st.Instances {
+			if in.Key == key {
+				return false
+			}
+		}
+		return true
+	})
+}
+
 func (h *harness) waitState(id, state string) sample.WorkloadContainerStatus {
 	h.t.Helper()
 	var got sample.WorkloadContainerStatus
@@ -1207,8 +1231,14 @@ func TestRemovedWhileStartingIsCleanedUp(t *testing.T) {
 	h.waitFor("probe", func() bool { return fd.probes() >= 1 })
 	h.r.Apply(docOf())
 	h.waitFor("removed", func() bool { return len(h.r.Status()) == 0 && len(fd.running()) == 0 && !fd.hasNet("op-wl-a") })
+	// The definition leaves Status at once, but the runtime lets go of its
+	// container only in stopDone, posted back to the loop after Docker is clean:
+	// wait for that rather than race it.
 	var n int
-	h.r.call(func() { n = len(h.r.ctrs) + len(h.r.timers) })
+	h.waitFor("owner released the container", func() bool {
+		h.r.call(func() { n = len(h.r.ctrs) + len(h.r.timers) })
+		return n <= 3
+	})
 	if n != 3 { // only the idle scan, the monitor and the stats poll remain
 		t.Fatalf("owner still holds %d containers+timers", n)
 	}

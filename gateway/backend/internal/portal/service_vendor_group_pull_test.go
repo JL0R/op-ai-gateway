@@ -210,3 +210,33 @@ func TestRefreshVendorAccountUsageRateLimitBacksTheGroupPullOff(t *testing.T) {
 		t.Fatalf("fetches = %d, want 2 after the backoff", got)
 	}
 }
+
+// TestAnthropicBudgetPullKeepsTheScrapedReset: a budget-billed account's pull
+// brings the budget's amounts but no reset (the usage body names none); merged
+// over the snapshot the overage headers' scrape stored, the scraped budget reset
+// survives beside the pulled amounts.
+func TestAnthropicBudgetPullKeepsTheScrapedReset(t *testing.T) {
+	svc, routeStore, fake := newDiscoveryTestService(t)
+	acc := connectedSubscription(t, svc, routeStore, routing.VendorAnthropic, "")
+	reset := usageAt(200)
+	if err := routeStore.UpsertVendorAccountUsage(context.Background(), routing.VendorAccountUsage{
+		AccountID: acc.ID, FiveHourPct: -1, WeeklyPct: -1, SpendUsedPct: 61, SpendResetAt: reset, UpdatedAt: discoveryTestNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fake.okAnthropicUsage(vendorauth.OpenAISubscriptionUsage{
+		FiveHourPct: -1, WeeklyPct: -1,
+		SpendUnit: "EUR", SpendLimit: "5000.00", SpendUsed: "3050.12", SpendRemaining: "1949.88", SpendUsedPct: 61.0024,
+	})
+
+	requestPull(svc, acc.ID, discoveryTestNow)
+
+	stored, found := storedUsage(t, routeStore, acc.ID)
+	if !found || stored.SpendUnit != "EUR" || stored.SpendLimit != "5000.00" || stored.SpendUsed != "3050.12" ||
+		stored.SpendRemaining != "1949.88" || stored.SpendUsedPct != 61.0024 {
+		t.Fatalf("stored usage = %+v (found %v), want the pulled budget", stored, found)
+	}
+	if stored.SpendResetAt == nil || !stored.SpendResetAt.Equal(*reset) {
+		t.Fatalf("SpendResetAt = %v, want the scraped %v", stored.SpendResetAt, reset)
+	}
+}

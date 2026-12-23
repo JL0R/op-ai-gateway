@@ -259,11 +259,7 @@ func TestInstanceIsOnDemandNeverPinnedAndVanishesWhenIdle(t *testing.T) {
 	for range 10 {
 		h.adv(15 * time.Second)
 	}
-	h.waitFor("instance idled out", func() bool { return fd.byName("op-wl-m-u-"+k) == nil && !fd.hasNet("op-wl-m-u-"+k) })
-	st, _ := h.status("m")
-	if len(st.Instances) != 0 {
-		t.Errorf("idle instance still listed: %+v", st.Instances)
-	}
+	h.waitInstanceGone("m", k)
 	if r := h.ensureInstance("m", k, nil); !errors.Is(r.err, ErrInstanceEnvRequired) {
 		t.Errorf("after idling out: %v, want ErrInstanceEnvRequired", r.err)
 	}
@@ -397,7 +393,7 @@ func TestForceStoppedDefinitionStopsItsInstances(t *testing.T) {
 	}
 	s.AdminState = "force_stopped" // not part of the spec hash: the instance is not recreated
 	h.r.Apply(docOf(s))
-	h.waitFor("instance stopped by force_stopped", func() bool { return fd.byName("op-wl-m-u-"+k) == nil })
+	h.waitInstanceGone("m", k)
 	for _, key := range []string{k, ikey(2)} {
 		r := h.ensureInstance("m", key, map[string]string{})
 		var u ErrUnavailable
@@ -513,7 +509,7 @@ func TestInstanceBeingStoppedAnswersInstanceStopping(t *testing.T) {
 		h.waitFor("idle stop under way", func() bool { return len(fd.callsWith("stop ")) > 0 })
 		wantStoppingNow(t, h.asyncInstance("m", k, env), gate)
 		close(gate)
-		h.waitFor("instance gone", func() bool { return fd.byName("op-wl-m-u-"+k) == nil })
+		h.waitInstanceGone("m", k)
 		h.mustInstance("m", k, env).release() // the gateway's retry recreates it
 	})
 	t.Run("crash stop", func(t *testing.T) {
