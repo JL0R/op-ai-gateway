@@ -4004,6 +4004,11 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				for name, wires := range vendorListing.wires {
 					wiresOn[name] = append(wiresOn[name], wires...)
 				}
+				// Tools likewise, before the aliases inherit it: a vendor reports
+				// no tool support either way, so its model counts as capable
+				// (toolsFlagsByName's fail-open), and a vendor-only name, which no
+				// mapping folds, must not read the zero value.
+				overlayVendorToolsFlags(toolsOn, vendor)
 				generated, diagnostics = claudeAliasesFromListing(token, flavors, preSuppress, vendor, overlayLoaded, vendorLoaded)
 				logClaudeAliasDiagnostics(diagnostics)
 				applyOverrideAliases(flavors, preSuppress, token.ModelOverrideRules)

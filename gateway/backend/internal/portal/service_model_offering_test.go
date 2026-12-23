@@ -808,7 +808,7 @@ func TestModelToolsFlag(t *testing.T) {
 		view("a1", "allno"), view("a2", "allno"),
 		view("m1", "mixed"), view("m2", "mixed"),
 		view("u1", "nounknown"), view("u2", "nounknown"),
-		view("v1", "vendor"),
+		view("v1", "unprobed"),
 		view("g1", "gno"),
 	}
 	caps := map[string][]routing.CapabilityRow{
@@ -818,7 +818,7 @@ func TestModelToolsFlag(t *testing.T) {
 		"g1": row(routing.CapabilityNo),
 	}
 	flags := toolsFlagsByName(views, caps)
-	want := map[string]bool{"allno": false, "mixed": true, "nounknown": true, "vendor": true, "gno": false}
+	want := map[string]bool{"allno": false, "mixed": true, "nounknown": true, "unprobed": true, "gno": false}
 	for name, w := range want {
 		if got := flags[name]; got != w {
 			t.Errorf("toolsFlagsByName[%q] = %v, want %v", name, got, w)
@@ -827,7 +827,7 @@ func TestModelToolsFlag(t *testing.T) {
 
 	entries := []groupOverlayEntry{
 		{Name: "grp-no", OrderedOfferableMembers: []string{"allno", "gno"}},
-		{Name: "grp-mixed", OrderedOfferableMembers: []string{"allno", "vendor"}},
+		{Name: "grp-mixed", OrderedOfferableMembers: []string{"allno", "unprobed"}},
 		{Name: "grp-empty"},
 		{Name: "grp-unknown-member", OrderedOfferableMembers: []string{"no-view-at-all"}},
 	}
@@ -846,10 +846,10 @@ func TestModelsResponseToolsFlag(t *testing.T) {
 	flavors := []string{routing.APIFlavorOpenAI}
 	offerSpeechModel(t, rs, routing.ProviderAudioCpp, flavors, nil, "no-tools", routing.CapabilityRow{Capability: routing.CapabilityTools, Verdict: routing.CapabilityNo, Source: routing.CapabilitySourceManual, CheckedAt: offeringTime})
 	offerSpeechModel(t, rs, routing.ProviderAudioCpp, flavors, nil, "yes-tools", routing.CapabilityRow{Capability: routing.CapabilityTools, Verdict: routing.CapabilityYes, Source: routing.CapabilitySourceManual, CheckedAt: offeringTime})
-	offerSpeechModel(t, rs, routing.ProviderAudioCpp, flavors, nil, "vendor")
+	offerSpeechModel(t, rs, routing.ProviderAudioCpp, flavors, nil, "unprobed")
 
 	byID := modelsByID(offerSvc(rs, nil).Models(context.Background(), auth.Token{UserID: "usr_1"}))
-	for name, want := range map[string]bool{"no-tools": false, "yes-tools": true, "vendor": true} {
+	for name, want := range map[string]bool{"no-tools": false, "yes-tools": true, "unprobed": true} {
 		m, ok := byID[name]
 		if !ok {
 			t.Fatalf("model %q missing from the listing", name)
@@ -857,6 +857,39 @@ func TestModelsResponseToolsFlag(t *testing.T) {
 		if m.Tools != want {
 			t.Errorf("Models()[%q].Tools = %v, want %v", name, m.Tools, want)
 		}
+	}
+}
+
+// ModelDTO.Tools for a principal's vendor-account models. A vendor reports no
+// tool support either way, so its model must count as capable: a vendor-only
+// name has no mapping for toolsFlagsByName to fold, and it must not fall back
+// to the zero value (the chat would disable its MCP server picker). A name a
+// vendor model shares with a self-hosted model whose only mapping reports no
+// tool support is capable too, as the vendor can serve it (the fold's "mixed
+// counts as capable").
+func TestModelsResponseToolsFlagVendorModels(t *testing.T) {
+	fx := newTokenVendorAccessFixture(t) // acc_a ("a/") and acc_b ("b/") owned by usr_1, each serving gpt-4o
+	setVendorAccountsEnabled(t, fx.svc, true)
+	no := routing.CapabilityRow{Capability: routing.CapabilityTools, Verdict: routing.CapabilityNo, Source: routing.CapabilitySourceManual, CheckedAt: offeringTime}
+	offerSpeechModel(t, fx.rs, routing.ProviderAudioCpp, []string{routing.APIFlavorOpenAI}, nil, "b/gpt-4o", no)
+	offerSpeechModel(t, fx.rs, routing.ProviderAudioCpp, []string{routing.APIFlavorOpenAI}, nil, "local-no", no)
+
+	token := fx.owner
+	token.VendorAccess = auth.VendorAccess{Accounts: []auth.VendorAccessEntry{{AccountID: "acc_a"}, {AccountID: "acc_b"}}}
+	byID := modelsByID(fx.svc.Models(context.Background(), token))
+	for name, want := range map[string]bool{"a/gpt-4o": true, "b/gpt-4o": true, "local-no": false} {
+		m, ok := byID[name]
+		if !ok {
+			t.Fatalf("model %q missing from the listing", name)
+		}
+		if m.Tools != want {
+			t.Errorf("Models()[%q].Tools = %v, want %v", name, m.Tools, want)
+		}
+	}
+	// The chat run reads the same flag: with false it would ignore the chat's
+	// MCP server selection and run without tools.
+	if _, tools := fx.svc.ChatModelSupport(context.Background(), token, ChatRunSettings{Model: "a/gpt-4o"}); !tools {
+		t.Error("ChatModelSupport(a/gpt-4o) tools = false, want true")
 	}
 }
 
