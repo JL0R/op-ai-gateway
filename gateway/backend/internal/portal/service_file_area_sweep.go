@@ -38,36 +38,50 @@ func (s *Service) SweepFileAreas(ctx context.Context, now time.Time, purge func(
 	var errs []error
 	for _, a := range areas {
 		if a.DeletedAt == nil {
-			orphan, err := s.areaOrphaned(ctx, a.OwnerKind, a.OwnerID, a.Scope, a.ScopeRef)
-			if err != nil {
+			if err := s.softDeleteIfOrphaned(ctx, &a, now); err != nil {
 				errs = append(errs, err)
-				continue
-			}
-			if orphan {
-				if err := s.fileAreas.SoftDeleteFileArea(ctx, a.ID, now); err != nil && !errors.Is(err, storeerr.ErrNotFound) {
-					errs = append(errs, err)
-				}
 			}
 			continue
 		}
 		if now.Sub(*a.DeletedAt) < fileAreaPurgeWindow || purge == nil {
 			continue
 		}
-		access, err := s.AreaAccess(ctx, a.ID)
-		if err == nil {
-			err = purge(ctx, access)
-		}
-		if err != nil {
+		if err := s.purgeFileArea(ctx, &a, purge); err != nil {
 			errs = append(errs, err)
-			continue
 		}
-		if err := s.fileAreas.DeleteFileArea(ctx, a.ID); err != nil && !errors.Is(err, storeerr.ErrNotFound) {
-			errs = append(errs, err)
-			continue
-		}
-		s.transferDocumentChanged(a.StorageServerID)
 	}
 	return errors.Join(errs...)
+}
+
+// softDeleteIfOrphaned soft-deletes a live area at now when its user, chat or
+// group is gone. An area deleted meanwhile is not an error.
+func (s *Service) softDeleteIfOrphaned(ctx context.Context, a *store.FileArea, now time.Time) error {
+	orphan, err := s.areaOrphaned(ctx, a.OwnerKind, a.OwnerID, a.Scope, a.ScopeRef)
+	if err != nil || !orphan {
+		return err
+	}
+	if err := s.fileAreas.SoftDeleteFileArea(ctx, a.ID, now); err != nil && !errors.Is(err, storeerr.ErrNotFound) {
+		return err
+	}
+	return nil
+}
+
+// purgeFileArea purges a soft-deleted area's data from its storage server,
+// then deletes its row and pushes the server's document. A failing purge
+// keeps the row; a row deleted meanwhile is not an error.
+func (s *Service) purgeFileArea(ctx context.Context, a *store.FileArea, purge func(ctx context.Context, access AreaAccess) error) error {
+	access, err := s.AreaAccess(ctx, a.ID)
+	if err == nil {
+		err = purge(ctx, access)
+	}
+	if err != nil {
+		return err
+	}
+	if err := s.fileAreas.DeleteFileArea(ctx, a.ID); err != nil && !errors.Is(err, storeerr.ErrNotFound) {
+		return err
+	}
+	s.transferDocumentChanged(a.StorageServerID)
+	return nil
 }
 
 // areaOrphaned reports whether the user, chat or group an area belongs to is gone.
@@ -77,10 +91,9 @@ func (s *Service) areaOrphaned(ctx context.Context, ownerKind, ownerID, scope, s
 		return false, nil
 	}
 	if s.users != nil {
-		if _, err := s.users.UserByID(ctx, ownerID); errors.Is(err, storeerr.ErrNotFound) {
-			return true, nil
-		} else if err != nil {
-			return false, err
+		_, err := s.users.UserByID(ctx, ownerID)
+		if gone, err := lookupGone(err); gone || err != nil {
+			return gone, err
 		}
 	}
 	switch scope {
@@ -88,22 +101,25 @@ func (s *Service) areaOrphaned(ctx context.Context, ownerKind, ownerID, scope, s
 		if s.chats == nil {
 			return false, nil
 		}
-		if _, err := s.chats.ChatOwner(ctx, scopeRef); errors.Is(err, storeerr.ErrNotFound) {
-			return true, nil
-		} else if err != nil {
-			return false, err
-		}
+		_, err := s.chats.ChatOwner(ctx, scopeRef)
+		return lookupGone(err)
 	case AreaScopeGroup:
 		if s.chatGroups == nil {
 			return false, nil
 		}
-		if _, err := s.chatGroups.ChatGroupByID(ctx, scopeRef); errors.Is(err, storeerr.ErrNotFound) {
-			return true, nil
-		} else if err != nil {
-			return false, err
-		}
+		_, err := s.chatGroups.ChatGroupByID(ctx, scopeRef)
+		return lookupGone(err)
 	}
 	return false, nil
+}
+
+// lookupGone maps the error of an owner lookup: not found is gone, any other
+// error stays an error.
+func lookupGone(err error) (bool, error) {
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return true, nil
+	}
+	return false, err
 }
 
 // LiveFileAreas lists the areas that are not soft-deleted: the candidates of

@@ -302,33 +302,52 @@ func (s *Service) ChatAreaRoots(ctx context.Context, userID, chatID string) ([]A
 	}
 	roots := []AreaRoot{{Path: "/me", Scope: AreaScopeAll, Writable: true}}
 	if s.chatGroups != nil {
-		ids, err := s.chatGroups.ChatGroupsOfChat(ctx, chatID)
+		groupRoots, err := s.chatGroupRoots(ctx, userID, chatID)
 		if err != nil {
 			return nil, err
 		}
-		names, err := s.groupRootNames(ctx, userID)
-		if err != nil {
-			return nil, err
-		}
-		var groupRoots []AreaRoot
-		for _, id := range ids {
-			if name, ok := names[id]; ok {
-				groupRoots = append(groupRoots, AreaRoot{Path: "/me/groups/" + name, Scope: AreaScopeGroup, ScopeRef: id, Writable: true})
-			}
-		}
-		sort.Slice(groupRoots, func(i, j int) bool { return groupRoots[i].Path < groupRoots[j].Path })
 		roots = append(roots, groupRoots...)
 	}
 	roots = append(roots, AreaRoot{Path: "/chat", Scope: AreaScopeChat, ScopeRef: chatID, Writable: true})
+	if err := s.fillRootAreaIDs(ctx, userID, roots); err != nil {
+		return nil, err
+	}
+	return roots, nil
+}
+
+// chatGroupRoots lists the /me/groups/<name> roots of the chat's groups,
+// named by groupRootNames and sorted by path.
+func (s *Service) chatGroupRoots(ctx context.Context, userID, chatID string) ([]AreaRoot, error) {
+	ids, err := s.chatGroups.ChatGroupsOfChat(ctx, chatID)
+	if err != nil {
+		return nil, err
+	}
+	names, err := s.groupRootNames(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	var groupRoots []AreaRoot
+	for _, id := range ids {
+		if name, ok := names[id]; ok {
+			groupRoots = append(groupRoots, AreaRoot{Path: "/me/groups/" + name, Scope: AreaScopeGroup, ScopeRef: id, Writable: true})
+		}
+	}
+	sort.Slice(groupRoots, func(i, j int) bool { return groupRoots[i].Path < groupRoots[j].Path })
+	return groupRoots, nil
+}
+
+// fillRootAreaIDs sets the AreaID of every root whose live user area already
+// exists.
+func (s *Service) fillRootAreaIDs(ctx context.Context, userID string, roots []AreaRoot) error {
 	for i := range roots {
 		a, err := s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerUser, userID, roots[i].Scope, roots[i].ScopeRef)
 		if err == nil {
 			roots[i].AreaID = a.ID
 		} else if !errors.Is(err, storeerr.ErrNotFound) {
-			return nil, err
+			return err
 		}
 	}
-	return roots, nil
+	return nil
 }
 
 // AreaAccess unseals the area's data key and gateway secret and resolves where to
@@ -344,34 +363,13 @@ func (s *Service) AreaAccess(ctx context.Context, areaID string) (AreaAccess, er
 	if err != nil {
 		return AreaAccess{}, err
 	}
-	dekHex, err := capture.OpenSecret(s.cipher, area.DEKSealed)
-	if err != nil {
-		return AreaAccess{}, mapAreaSealErr(err)
-	}
-	dek, err := hex.DecodeString(dekHex)
-	if err != nil {
-		return AreaAccess{}, ErrFilesKeyRequired
-	}
-	keys, err := areacrypt.Derive(area.ID, dek)
+	keys, err := s.areaKeys(area.ID, area.DEKSealed)
 	if err != nil {
 		return AreaAccess{}, err
 	}
-	secrets, err := s.fileAreas.FileAreaSecrets(ctx, area.ID)
+	secret, err := s.areaGatewaySecret(ctx, area.ID)
 	if err != nil {
 		return AreaAccess{}, err
-	}
-	var sealed string
-	for _, sec := range secrets {
-		if sec.Principal == AreaPrincipalGateway {
-			sealed = sec.SecretSealed
-		}
-	}
-	secret, err := capture.OpenSecret(s.cipher, sealed)
-	if err != nil {
-		return AreaAccess{}, mapAreaSealErr(err)
-	}
-	if secret == "" {
-		return AreaAccess{}, ErrFilesNotFound
 	}
 	if s.routes == nil {
 		return AreaAccess{}, ErrStorageAgentUnreachable
@@ -390,6 +388,42 @@ func (s *Service) AreaAccess(ctx context.Context, areaID string) (AreaAccess, er
 	}
 	target.Secret = secret
 	return AreaAccess{Area: area, Keys: keys, Target: target}, nil
+}
+
+// areaKeys unseals an area's data key and derives its keys.
+func (s *Service) areaKeys(areaID, dekSealed string) (*areacrypt.Keys, error) {
+	dekHex, err := capture.OpenSecret(s.cipher, dekSealed)
+	if err != nil {
+		return nil, mapAreaSealErr(err)
+	}
+	dek, err := hex.DecodeString(dekHex)
+	if err != nil {
+		return nil, ErrFilesKeyRequired
+	}
+	return areacrypt.Derive(areaID, dek)
+}
+
+// areaGatewaySecret unseals the gateway's secret of an area; an area without
+// one is ErrFilesNotFound.
+func (s *Service) areaGatewaySecret(ctx context.Context, areaID string) (string, error) {
+	secrets, err := s.fileAreas.FileAreaSecrets(ctx, areaID)
+	if err != nil {
+		return "", err
+	}
+	var sealed string
+	for _, sec := range secrets {
+		if sec.Principal == AreaPrincipalGateway {
+			sealed = sec.SecretSealed
+		}
+	}
+	secret, err := capture.OpenSecret(s.cipher, sealed)
+	if err != nil {
+		return "", mapAreaSealErr(err)
+	}
+	if secret == "" {
+		return "", ErrFilesNotFound
+	}
+	return secret, nil
 }
 
 // ListMyAreas lists the caller's live areas with their usage.
@@ -469,28 +503,40 @@ func (s *Service) ListFileAreasAdmin(ctx context.Context, principal auth.Token) 
 			UsedBytes: a.UsedBytes, QuotaBytes: a.QuotaBytes, UsageAt: a.UsageAt, DeletedAt: a.DeletedAt,
 		}
 		if a.OwnerKind == AreaOwnerUser && s.users != nil {
-			name, ok := userNames[a.OwnerID]
-			if !ok {
-				if u, err := s.users.UserByID(ctx, a.OwnerID); err == nil {
-					name = u.DisplayName
-				}
-				userNames[a.OwnerID] = name
-			}
-			dto.OwnerName = name
+			dto.OwnerName = s.adminUserName(ctx, userNames, a.OwnerID)
 		}
 		if s.routes != nil {
-			name, ok := serverNames[a.StorageServerID]
-			if !ok {
-				if srv, err := s.routes.AIServerByID(ctx, a.StorageServerID); err == nil {
-					name = srv.Name
-				}
-				serverNames[a.StorageServerID] = name
-			}
-			dto.StorageServerName = name
+			dto.StorageServerName = s.adminServerName(ctx, serverNames, a.StorageServerID)
 		}
 		out = append(out, dto)
 	}
 	return out, nil
+}
+
+// adminUserName returns the display name of user id, looked up once per
+// list through names; a failed lookup is "".
+func (s *Service) adminUserName(ctx context.Context, names map[string]string, id string) string {
+	name, ok := names[id]
+	if !ok {
+		if u, err := s.users.UserByID(ctx, id); err == nil {
+			name = u.DisplayName
+		}
+		names[id] = name
+	}
+	return name
+}
+
+// adminServerName returns the name of server id, looked up once per list
+// through names; a failed lookup is "".
+func (s *Service) adminServerName(ctx context.Context, names map[string]string, id string) string {
+	name, ok := names[id]
+	if !ok {
+		if srv, err := s.routes.AIServerByID(ctx, id); err == nil {
+			name = srv.Name
+		}
+		names[id] = name
+	}
+	return name
 }
 
 // SetFileAreaQuota sets an area's quota (0 = unlimited; admin scope) and pushes the

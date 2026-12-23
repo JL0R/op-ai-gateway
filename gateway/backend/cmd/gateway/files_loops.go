@@ -100,7 +100,9 @@ func filesLoopPass(ctx context.Context, d filesLoopDeps) {
 // portal or an area client has nothing to do.
 func startFilesLoop(srv *gateway.Server) context.CancelFunc {
 	if srv.Portal == nil || srv.Areas == nil {
-		return func() {}
+		return func() {
+			// Nothing was started, so there is nothing to cancel or wait for.
+		}
 	}
 	d := filesLoopDeps{
 		module: srv.Portal.RequireFilesModule,

@@ -213,12 +213,9 @@ func (s *Service) appendFilesSettingsWrites(ctx context.Context, writes []settin
 	if req.FilesEnabled == nil && req.FilesDefaultStorageServer == nil && req.FilesUserAreaQuotaBytes == nil {
 		return writes, FilesModuleFlags{}, nil
 	}
-	var values map[string]string
-	if s.settings != nil {
-		var err error
-		if values, err = s.settings.SystemSettings(ctx); err != nil {
-			return nil, FilesModuleFlags{}, err
-		}
+	values, err := s.readSystemSettings(ctx)
+	if err != nil {
+		return nil, FilesModuleFlags{}, err
 	}
 	before := ParseFilesModuleFlags(values)
 	defaultID := parseFilesSettings(values).DefaultServerID
@@ -238,13 +235,22 @@ func (s *Service) appendFilesSettingsWrites(ctx context.Context, writes []settin
 			return nil, FilesModuleFlags{}, err
 		}
 	}
-	if req.FilesUserAreaQuotaBytes != nil {
-		if *req.FilesUserAreaQuotaBytes < 0 {
-			return nil, FilesModuleFlags{}, ErrFilesQuotaInvalid
-		}
-		writes = append(writes, settingWrite{filesUserAreaQuotaBytesKey, strconv.FormatInt(*req.FilesUserAreaQuotaBytes, 10)})
+	if writes, err = appendFilesQuotaWrite(writes, req.FilesUserAreaQuotaBytes); err != nil {
+		return nil, FilesModuleFlags{}, err
 	}
 	return writes, before, nil
+}
+
+// appendFilesQuotaWrite adds the write of the per-area user quota when the
+// request carries one; a negative quota is ErrFilesQuotaInvalid.
+func appendFilesQuotaWrite(writes []settingWrite, quota *int64) ([]settingWrite, error) {
+	if quota == nil {
+		return writes, nil
+	}
+	if *quota < 0 {
+		return nil, ErrFilesQuotaInvalid
+	}
+	return append(writes, settingWrite{filesUserAreaQuotaBytesKey, strconv.FormatInt(*quota, 10)}), nil
 }
 
 // applyFilesModuleFlip runs after a successful settings write. The areas section
