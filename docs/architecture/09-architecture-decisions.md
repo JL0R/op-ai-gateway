@@ -17147,6 +17147,8 @@ recognisable in usage by their `provider_path`; chat-path ghost text looks like 
 the token, and a client or purpose column would be a separate gateway change. A request cancelled
 by typing on cancels the upstream call, and the row records what the gateway knew then.
 
+**Amended by [ADR-184](#adr-184--portal-prompt-suggestions-a-non-committing-portal-door-with-a-loaded-only-never-parking-resolve-local-models-only):** the portal chat has a ghost text of its own, through its own session-cookie door (`POST /api/portal/chat-suggest`); `/v1/completions` stays bearer-only and the extension is unchanged.
+
 → [Compatibility & Inference §9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients),
 [Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension),
 [gateway-connect user guide](../../gateway-connect/README.md).
@@ -18580,3 +18582,120 @@ deciding by endpoint (the same endpoint serves the portal and API keys).
 global switch AND (a per-token flag OR the override) AND the caller is not a portal chat.
 → [File Areas §11](cross-cutting/file-areas.md#11-captures),
 [Security §14](cross-cutting/security-auth-rbac.md#14-capture-redaction-of-sensitive-headers).
+
+## ADR-184 — Portal prompt suggestions: a non-committing portal door with a loaded-only, never-parking resolve; local models only
+
+**Context:** [ADR-149](#adr-149--vs-code-ghost-text-comes-from-a-gateway-model-fim-over-a-capability-gated-v1completions-a-chat-prompt-in-the-extension-or-copilots-completion-model-through-the-copilot-vendor-gateway-connect-switches-copilots-own-completions-off) gave VS Code ghost text from a gateway model. The portal chat gets the same idea for
+**writing prompts**: a second model picker, "Prompt suggestions" (default *Off*), and while the user types in the
+composer of a text thread a grey continuation of the draft appears after the caret; **Tab** takes it over. It
+is meant for longer prompts, and the last few messages of the thread are context, so a suggestion can pick up
+names, terms and the topic. The constraints found in the code:
+
+- `POST /v1/completions` is bearer-only; a session cookie is refused, so the browser has no door onto it.
+- A typing pause must not cost a model load. On a GPU with room for one model a suggestion that started or
+  evicted a model would push the thread's own chat model out, and the admission queue is the chat's capacity,
+  not the suggestions'.
+- A typing pause must not become a paid or quota-counted vendor call.
+- The model listing carries no marker that says "served by the gateway's own mappings only".
+
+**Decision:**
+
+- **One narrow portal door, `POST /api/portal/chat-suggest`,** modelled on `voice-chat-synth`: scope `gateway:use`,
+  a session cookie also needs `X-OP-CSRF`, a service token is refused `401`. It is **non-committing by
+  construction**: the body names no chat (`model`, `prefix`, `suffix`, an optional `history` of at most 6 text
+  turns cut to 1 000 characters each), so the handler starts no run, writes no turn and stores nothing, and a
+  session cookie does not become a general inference door. A session may send `X-OP-Run-As-Token`, so a
+  suggestion runs as the principal the thread runs as. Body capped at 64 KiB; everything after the body read
+  runs under the server's own 15 s ceiling.
+- **Model gate: local models only.** The model must be a row of the caller's own listing that is `local`
+  (every offering a gateway mapping, no vendor model of the name; best-effort, because the vendor listing it is cleared from fails open on a vendor-store read error, while the guarantee that no suggestion reaches a vendor account is the loaded-only resolve's below), no group, and either
+  FIM-capable or a text chat model; otherwise `400 portal.chat_suggest_unavailable` (cause in the log only).
+  The listing gains the `local` field of `portal.ModelDTO` for it. The picker reads the same predicate and also
+  leaves out alias rows, because the gate refuses a request that a token override moves to another model (the
+  effective model is compared before the relay).
+- **FIM or chat by capability, the server builds the prompt.** A FIM-capable model (FIM wins when it has both)
+  goes through the completions core with the history rendered as plain text before the prefix, `max_tokens 48`,
+  `temperature 0.2`, `stop ["\n"]`. Any other model gets a non-streaming chat request on its own wire with a
+  fixed system prompt (complete the draft, never answer it), the history and the draft with a cursor marker
+  in **one** user message, `max_tokens 64` and the model's lowest reasoning effort. The draft is trimmed to
+  the model's `context_size` (history is dropped oldest-first before the prefix is cut from its start). The
+  answer is cleaned by a Go port of the extension's `cleanCompletion` (fences, a restated line start, a reply
+  preamble, wrapping quotes, a single-line cut, a tail the suffix already has); nothing useful left is an
+  empty suggestion. A blank draft (no text on either side of the caret) is answered `""` without admission or
+  upstream call.
+- **A loaded-only, never-parking resolve** (`inference.Request.LoadedOnly`, [Routing & Model Selection §10.3](cross-cutting/routing-and-model-selection.md#103-the-demand-signal)).
+  A suggestion is served only by an instance that already holds the model. It never waits in the admission
+  queue, signals no demand, follows and writes no affinity pin (the user's chat pin stays where the chat put
+  it), writes no last-used-model marker of the token (the unknown-model redirect's first target stays the model
+  the token's clients last used), and reaches neither a vendor account nor a model group. **An unknown loaded state counts as not loaded**
+  (an upstream with no agent report and no stored loaded-models path gets no suggestions, as the listing shows
+  it as not loaded). **A gateway poll the gateway has outdated counts as unknown too:** for an application
+  without a fresh agent report the loaded set is the gateway's own poll, up to one health-check interval old,
+  and a chat request for another model may since have made a multi-model backend (Ollama, llama-swap) swap the
+  polled model out. So the loaded-model registry records, per application, when the gateway dispatched a model
+  address the poll did not list (`NoteDispatch`, from `resolveTarget`, the seam every relay path resolves
+  through), and the loaded-only read (`LoadedOnlyAppModels`, the optional `routing.LoadedOnlyModelChecker`)
+  treats that application's poll as unknown until a newer poll is stored; a fresh agent report wins as
+  before, ordinary routing reads the unchanged set, and a loaded-only dispatch never marks. With no loaded instance, with every loaded one at its cap (no over-cap serving:
+  suggestions never take the chat's capacity), or with a loaded instance that is unusable, the resolve fails at
+  once with `routing.no_loaded_instance`. **Both relay paths**, the chat core and the FIM core, answer it
+  `409 routing.no_loaded_instance`, and the handler turns it into `409 portal.chat_suggest_not_ready`. It is
+  recorded as any routing failure is: no upstream call and nothing billed beyond the core's own refusal
+  row. A run-as token's own server override is held to the same rule; the thread's override is not sent.
+- **Billing is the cores', unchanged:** one usage row per suggestion that reaches a core, for the principal,
+  with the token's capture rule. Suggestions count against the principal's rate and budget limits like any
+  request (`admitPrincipal`); there is no separate limit class.
+- **Frontend** ([Building Block View §5.3](05-building-block-view.md#53-level-2--portal-frontend)). The picker `#chat-suggest-model` offers *Off* and the
+  eligible models of the listing (FIM ones marked; not-loaded ones kept, marked, and simply yielding nothing).
+  The choice lives in `localStorage` per browser, and a stored model that is not in the current listing is
+  treated as Off with a helper text. After 300 ms without typing, with the composer focused, no selection or IME
+  composition, nothing streaming, a non-blank draft and **the caret at the end of the draft** (a ghost text
+  in the middle would draw over existing text), one request is made. **The client never aborts a request in
+  flight:** every client abort reaches the cores as a logged error and an `error` usage row, which at typing speed
+  would flood Activity. It lets the request settle, discards a stale answer and asks again afterwards (still at
+  most one in flight; it aborts only on unmount). Typing the next characters of a visible suggestion keeps the
+  rest without a request. Tab inserts, Esc clears, Enter sends only what was typed, and Tab without a suggestion
+  keeps its normal job. The suggestion is drawn by an overlay behind a transparent textarea that mirrors its text
+  and scroll, never inside the textarea. After a `409` the client stops asking and says the model is not available right now
+  (not loaded, or every loaded instance busy); while the model reads not loaded or was refused, the chat reloads
+  the token-scoped listing every 15 s, and a refreshed listing that reports it loaded clears the latch and asks
+  once more for an eligible draft. Errors are silent in the composer: a localised helper text under the picker, at most once a
+  minute. **A `401` or `403` of this route is not a session expiry**: on the FIM leg the core relays an upstream
+  credential error unchanged, so the portal shows the throttled hint instead of its sign-in handling.
+
+**Approaches considered:**
+
+1. *Everything in the browser, like VS Code:* port the extension's engine and give session cookies doors onto
+   `/v1/completions` and a non-committing chat call. It reuses the most code, but opens a general inference
+   door to the session cookie, larger than the feature needs, and splits the prompt logic between TypeScript
+   and Go.
+2. *A dedicated suggestion endpoint in the backend (chosen):* one narrow door, the prompt logic in one place and
+   testable in Go; the frontend only debounces, renders and handles keys. Cost: the answer cleaning is ported to Go.
+3. *FIM models only:* the simplest, but FIM models are trained on code and write prose poorly, and the model
+   one wants for prompts is typically a small instruct model. Rejected.
+
+For the resolve, `NoPark` and `CheckOnly` were the nearest existing flags and neither fits: `NoPark` still
+signals demand, `CheckOnly` only checks, and both still pick a not-loaded candidate, which then cold-loads
+upstream on dispatch. A new mode was added instead.
+
+**Consequence:** suggestions never cause a model load, start or eviction and never queue behind chat, so a typing
+pause costs no capacity the chat needs. The price is that a model that is not loaded gives no suggestions until
+something else loads it, that a busy instance gives none under load, and that on a gateway-polled application
+(no agent) suggestions may stay off for up to one health-check interval after a chat send of a model that poll
+did not list, even when the backend kept the suggestion model loaded; a poll that was already under way when
+the chat request went out can still be stored after it and be trusted, a window of one poll's round trip. Suggestions are local compute, so they
+need no vendor account and spend no vendor quota, but each one is a billed request of the principal that counts
+against its limits and shows in Activity (the FIM leg by its `provider_path` `/infill` or `/api/generate`, the
+chat leg as a chat call). The portal and the gate share one eligibility predicate, and the gate is the
+authority. The listing clears `fim` for a vendor-shared name before override and generated aliases inherit it, as
+it does `local`, so an alias onto such a name reads neither (before this change it could read `fim: true`).
+A reasoning model without an `off`, `none` or `minimal` level is asked at its lowest offered level (`low`, say),
+and its reasoning may use up the 64-token budget, so such a model can suggest nothing at all, with no hint to the
+user; neither the picker nor the gate excludes it. On the chat leg a reply-shaped answer (`I'm sorry`, `I can't`, `As an AI`, ...) is dropped and one space separates the suggestion from a draft that ends in a non-space character; the known limitation is that a lowercase word starting right after a complete word ("the main" + "the current") stays glued, because it cannot be told from a word continuation ("hist" + "ory"). The field grows while a suggestion shows so the whole text is visible before Tab. Out of scope: multi-line suggestions, word-by-word accept, the image, speech and
+transcription composers, Voice Chat, touch devices without a Tab key, and any change to the VS Code extension or
+`/v1/completions`.
+
+→ [HTTP API Surface](reference/api-surface.md#portal-prompt-suggestions-the-chat-suggest-door),
+[Runtime View §6.1.7](06-runtime-view.md#617-portal-prompt-suggestions-loaded-only-never-parking-non-committing),
+[Routing & Model Selection §10.3](cross-cutting/routing-and-model-selection.md#103-the-demand-signal),
+[Building Block View §5.3](05-building-block-view.md#53-level-2--portal-frontend).

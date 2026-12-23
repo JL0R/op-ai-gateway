@@ -348,6 +348,7 @@ var vendorSubscriptionTargetMayBeZero = map[string]bool{
 	"VendorShareUsageWithMembers": true, // the owner opt-in; this fixture leaves it off
 	"SystemOneMode":               true, // a subscription target never serves the decision endpoints
 	"ServerID":                    true, // no on-prem server
+	"ApplicationID":               true, // no on-prem application
 	"APIToken":                    true, // bearer resolved at dispatch, not carried here
 	"APITokenHeader":              true, // Authorization is set by the dispatch layer, not a static header
 	"ResponsesMode":               true, // zero == translate; Anthropic has no Responses surface
@@ -376,6 +377,7 @@ var vendorSubscriptionOpenAITargetMayBeZero = map[string]bool{
 	"VendorShareUsageWithMembers": true, // the owner opt-in; this fixture leaves it off
 	"SystemOneMode":               true, // a subscription target never serves the decision endpoints
 	"ServerID":                    true, // no on-prem server
+	"ApplicationID":               true, // no on-prem application
 	"APIToken":                    true, // bearer resolved at dispatch, not carried here
 	"APITokenHeader":              true, // Authorization is set by the dispatch layer, not a static header
 	"MessagesMode":                true, // openai_responses only; no messages path

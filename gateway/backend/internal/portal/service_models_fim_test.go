@@ -82,3 +82,35 @@ func TestModelsResponseFIMFoldsFailClosedAcrossMappings(t *testing.T) {
 		t.Errorf("split FIM = true, want false")
 	}
 }
+
+// An override alias inherits its target's fim flag after the vendor overlay cleared it:
+// a fim:yes target that a vendor account also offers under the same name is no fim row,
+// and neither is an alias onto it (the alias would reach the vendor too), while an alias
+// onto a pure gateway fim target stays fim.
+func TestModelsFIMOverrideAliasOfVendorSharedName(t *testing.T) {
+	fx := newTokenVendorAccessFixture(t) // acc_a ("a/") serves a/gpt-4o
+	setVendorAccountsEnabled(t, fx.svc, true)
+	text := []string{routing.APIFlavorOpenAI}
+	offerSpeechModel(t, fx.rs, routing.ProviderLlamaCPP, text, nil, "gpt-4o", fimRow(routing.CapabilityYes, routing.CapabilitySourceManual))
+	offerSpeechModel(t, fx.rs, routing.ProviderLlamaCPP, text, nil, "pure-fim", fimRow(routing.CapabilityYes, routing.CapabilitySourceManual))
+
+	token := fx.owner
+	token.VendorAccess = auth.VendorAccess{Accounts: []auth.VendorAccessEntry{{AccountID: "acc_a", OverrideEnabled: true, OverridePrefix: ""}}}
+	token.ModelOverrideRules = store.AuthModelOverrideRules(map[string]store.ModelOverrideRule{
+		"alias-pure":   {To: "pure-fim", Offer: true},
+		"alias-vendor": {To: "gpt-4o", Offer: true},
+	})
+	byID := modelsByID(fx.svc.Models(context.Background(), token))
+	for name, want := range map[string]bool{
+		"pure-fim": true, "alias-pure": true,
+		"gpt-4o": false, "alias-vendor": false,
+	} {
+		got, ok := byID[name]
+		if !ok {
+			t.Fatalf("%s missing from Models()", name)
+		}
+		if got.FIM != want {
+			t.Errorf("%s FIM = %v, want %v", name, got.FIM, want)
+		}
+	}
+}

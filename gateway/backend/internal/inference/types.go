@@ -426,6 +426,16 @@ type Request struct {
 	// signals on its own. Internal only: set by the gateway, never parsed from
 	// a client body.
 	CheckOnly bool `json:"-"`
+	// LoadedOnly marks a resolve that only an instance already holding the model
+	// may serve -- the portal chat's prompt suggestions, which must never cost a
+	// load. Unknown loaded state counts as not loaded. It never waits in the
+	// admission queue, signals demand, follows or writes an affinity pin, or
+	// reaches a vendor account or a model group (routing.ErrModelNotCapable):
+	// with no loaded instance, or every loaded one at its cap, it is refused at
+	// once with routing.ErrNoLoadedInstance. A server override is held to the
+	// same rule. Internal only: set by the gateway, never parsed from a client
+	// body.
+	LoadedOnly bool `json:"-"`
 	// RealtimeRequired marks a request that must keep up with real time: a
 	// voice chat's speech or transcription leg, at the ticket mint and on
 	// every turn. Routing then drops every candidate whose mapping was

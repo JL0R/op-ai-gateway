@@ -595,6 +595,13 @@ export type ModelOption = {
   visibility?: ModelVisibility;
   // True when this "model" is actually a model group (synthetic offered name).
   is_group?: boolean;
+  // True when the model is served by one of the operator's own (local)
+  // applications rather than a vendor account.
+  local?: boolean;
+  // True when the model can do fill-in-the-middle completion.
+  fim?: boolean;
+  // The model's role ("chat", "speech", ...); absent on older gateways.
+  role?: string;
   // The reasoning levels the model offers (canonical order) and the level the
   // gateway sends when a request names none -- absent when the model has no
   // default, so nothing is sent and the backend's own default applies. The

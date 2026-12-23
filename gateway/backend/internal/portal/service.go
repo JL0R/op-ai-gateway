@@ -2062,6 +2062,17 @@ type ModelDTO struct {
 	// vendor model of the same name makes it false. It feeds /v1/models'
 	// capabilities.fim and the "completions" api entry.
 	FIM bool `json:"fim"`
+	// Local is true only when EVERY offering of the name is a gateway mapping
+	// (AND aggregation) and no vendor-account model of the principal's vendor
+	// listing carries the same name. It is the chat prompt-suggestion eligibility
+	// input (together with is_group and role/fim). A vendor-only row and a group
+	// are false. It gates NO route, and it is best-effort, for display and
+	// filtering: the vendor listing it is cleared from fails open on a vendor-store
+	// read error, so a vendor-shared name can then read true. That a suggestion
+	// never spends a vendor account is the resolver's guarantee, not this flag's:
+	// a loaded-only resolve (inference.Request.LoadedOnly) skips vendor accounts
+	// whatever the flag says.
+	Local bool `json:"local"`
 	// CompletionOnly marks a row of ModelsResponse.Completions: a vendor
 	// completion model served by POST /v1/completions alone (no flavor, FIM
 	// true). /v1/models lists it with kind "completion". Never set on a row
@@ -3748,6 +3759,10 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			fimOn := foldMappingFlags(views, func(view mappingView) bool {
 				return routing.SatisfiesFIM(capsByMapping[view.mapping.ID])
 			})
+			// local is true for every name that has a gateway mapping: the fold
+			// is the AND over its offerings, and a vendor model of the same name
+			// clears it in the vendor overlay below.
+			localOn := foldMappingFlags(views, func(mappingView) bool { return true })
 			// speech_voice_design is the same plain fail-closed AND: an
 			// operator-set refinement of speech that gates no route.
 			speechVoiceDesignOn := verdictYesFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilitySpeechVoiceDesign))
@@ -3994,6 +4009,8 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					embeddingOn[e.Name] = groupEmbedding[e.Name]
 					rerankOn[e.Name] = groupRerank[e.Name]
 					fimOn[e.Name] = groupFIM[e.Name]
+					// A group is never local: its members are resolved at send time.
+					localOn[e.Name] = false
 					speechVoiceDesignOn[e.Name] = groupSpeechVoiceDesign[e.Name]
 					roleOn[e.Name] = groupRole[e.Name]
 					wiresOn[e.Name] = groupWires[e.Name]
@@ -4055,6 +4072,18 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				// folded before the vendor listing was read, so they are folded
 				// again over the raised member flags.
 				overlayVendorToolsFlags(toolsOn, vendor, groupEntries)
+				// A vendor model of a name makes a send under it possibly
+				// vendor-served, so the name is not local; and a vendor chat model
+				// cannot serve fill-in-the-middle, so the shared name is not a fim
+				// row either (fail-closed). Both are cleared here, before the
+				// aliases inherit them, so an alias onto a shared name is neither
+				// local nor fim.
+				for name := range vendor {
+					localOn[name] = false
+					if fimOn[name] {
+						fimOn[name] = false
+					}
+				}
 				generated, diagnostics = claudeAliasesFromListing(token, flavors, preSuppress, vendor, overlayLoaded, vendorLoaded)
 				logClaudeAliasDiagnostics(diagnostics)
 				applyOverrideAliases(flavors, preSuppress, token.ModelOverrideRules)
@@ -4115,6 +4144,9 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					if v, ok := fimOn[target]; ok {
 						fimOn[name] = v
 					}
+					if v, ok := localOn[target]; ok {
+						localOn[name] = v
+					}
 					if v, ok := speechVoiceDesignOn[target]; ok {
 						speechVoiceDesignOn[name] = v
 					}
@@ -4174,14 +4206,6 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				// not from a mapping's capability rows.
 				overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn, vendorListing)
 				overlayVendorImageFlags(imageOn, imageEditOn, vendorListing)
-				// A vendor model shares its name's backends with a local model of
-				// that name, and a vendor chat model cannot serve fill-in-the-middle,
-				// so the shared name is not a fim row (fail-closed).
-				for name := range vendor {
-					if fimOn[name] {
-						fimOn[name] = false
-					}
-				}
 				overlayVendorModels(flavors, vendor)
 			}
 			ids := make([]string, 0, len(flavors))
@@ -4218,6 +4242,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				dto.Embedding = embeddingOn[id]
 				dto.Rerank = rerankOn[id]
 				dto.FIM = fimOn[id]
+				dto.Local = localOn[id]
 				dto.SpeechVoiceDesign = speechVoiceDesignOn[id]
 				dto.Role = string(roleOrOther(roleOn[id]))
 				dto.NativeAPI = foldNativeAPI(wiresOn[id])

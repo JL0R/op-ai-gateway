@@ -91,6 +91,15 @@ func fimYes() []routing.CapabilityRow {
 // OpenAI-compatible one for the rest), so the relay makes a real HTTP call.
 func newCompletionsTestServer(t *testing.T, upstreamURL string, f completionsFixture) *Server {
 	t.Helper()
+	srv, _ := newCompletionsTestServerWithDirectory(t, upstreamURL, f)
+	return srv
+}
+
+// newCompletionsTestServerWithDirectory is newCompletionsTestServer that also
+// returns the memory directory behind its token store and portal, for a test
+// that seeds users or tokens of its own.
+func newCompletionsTestServerWithDirectory(t *testing.T, upstreamURL string, f completionsFixture) (*Server, *portal.MemoryDirectory) {
+	t.Helper()
 	tokens := auth.NewTokenStore()
 	directory := portal.NewMemoryDirectory(tokens)
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -145,7 +154,7 @@ func newCompletionsTestServer(t *testing.T, upstreamURL string, f completionsFix
 		Provider: prov,
 		Routes:   routeStore,
 		Portal:   portal.NewService(portal.ServiceDeps{Users: directory, Tokens: directory, Usage: recorder, Routes: routeStore, Clock: func() time.Time { return now }, ModelLister: provider.NewMock()}),
-	})
+	}), directory
 }
 
 // postCompletions posts body to /v1/completions with the fixture's bearer.
