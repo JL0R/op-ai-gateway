@@ -18,8 +18,9 @@ terms and the topic of the conversation.
 ## Goals
 
 - A second model picker in the portal chat, "Prompt suggestions", with *Off*
-  as default. It offers the text chat models and the FIM-capable models the
-  current principal can reach.
+  as default. It offers the **local** text chat models (served by the
+  gateway's own mappings, never a vendor account) the current principal can
+  reach; FIM-capable ones are marked.
 - While typing in a text thread's composer, after a short pause, a grey
   continuation of the draft appears at the cursor. Tab accepts it, Esc
   dismisses it, typing on through it keeps the rest.
@@ -50,6 +51,11 @@ terms and the topic of the conversation.
   blob) or changes what the chat itself sends.
 - A browser session cookie becomes a general-purpose inference door: the
   endpoint must not let a caller run arbitrary chat requests through it.
+- A suggestion loads, starts or evicts a model, or waits in the admission
+  queue. On a GPU with room for one model, suggestions must never push the
+  thread's chat model out (user decision).
+- A typing pause becomes a paid or quota-counted vendor call (user
+  decision: local models only).
 
 ## Constraints (found in the code)
 
@@ -120,10 +126,21 @@ The user picked approach 2.
   `400 suggest.model_required`; `prefix` missing or not a string
   `400 suggest.prefix_required` (an empty string is valid); wrong-typed
   `suffix`/`history` `400 request.invalid_json`.
-- **Model gate.** The model must be reachable by the principal and be either
+- **Model gate.** The model must be reachable by the principal, be served
+  by local mappings only (no vendor account among its offerings — a vendor
+  model of the same name refuses it, as for `fim`), and be either
   FIM-capable (`routing.SatisfiesFIM`, the `/v1/completions` predicate) or a
   text chat model. Otherwise `400 portal.chat_suggest_unavailable`, cause
   only in the log. FIM wins when the model has both.
+- **Loaded only, never waits (user decision).** A suggestion is served only
+  by an instance that already has the model loaded. It never parks in the
+  admission queue, never signals demand and never triggers a load, start or
+  eviction. No loaded instance, or every loaded one at its cap →
+  `409 portal.chat_suggest_not_ready` (no upstream call, no usage row); the
+  client shows nothing and the picker's helper says "model not loaded".
+  `inference.Request.NoPark`/`CheckOnly` are the nearest existing flags but
+  neither fits as-is (`NoPark` still signals demand, `CheckOnly` only
+  checks); the builder adds the resolve mode this needs.
 - **FIM path.** The existing completions core (the relay behind
   `/v1/completions`, `completionsWireFor`) with
   `prompt = rendered history + prefix`, `suffix`, `max_tokens 48`,
@@ -145,8 +162,8 @@ The user picked approach 2.
   for chat answers, single-line cut, a tail the suffix already has) plus
   stripping wrapping quotes. Nothing useful left → empty suggestion.
 - **Answer.** `200 {"suggestion": "..."}` (possibly `""`). An upstream
-  failure keeps the core's status and code. Admission and billing are the
-  cores' own, unchanged: one usage row per suggestion for the principal; no
+  failure keeps the core's status and code. Billing is the cores' own,
+  unchanged: one usage row per suggestion for the principal; no
   storage, no run, no chat turn. Capture follows the existing per-token rule.
   Suggestions count against the principal's rate and budget limits like any
   request (`admitPrincipal`); debounce and abort keep the volume low. Our
@@ -164,16 +181,28 @@ The user picked approach 2.
   marked "FIM". The listing has no FIM-only rows (the only ones in the
   system are vendor Copilot completion models, kept out of `Data` on
   purpose: `ModelsResponse.Completions` in `portal/service.go`); they are not
-  offered. Shown for text threads
+  offered. Vendor-account models are not offered either (user decision):
+  the listing has no vendor marker today, so a `local` flag (true only when
+  every offering is a gateway mapping and no vendor model shares the name,
+  fail-closed like `fim`) is added to `portal.ModelDTO` and `ModelOption`,
+  and the gate uses the same predicate. Models that are not loaded
+  (`loaded: false`) stay in the list with a "not loaded" mark; picking one
+  is allowed, it simply yields no suggestions until it is loaded. Shown for
+  text threads
   only. The choice is per browser in `localStorage` (like the sidebar
   state). A stored model that is not in the current listing (other run-as
   token, model gone) is treated as Off with a helper text saying so; the
   stored choice is kept.
-- **`ModelOption.fim`** is added to the frontend type.
-- **Trigger.** After 300 ms without typing, when: a model is chosen, the
+- **`ModelOption.fim`** and **`ModelOption.local`** are added to the
+  frontend type.
+- **Trigger.** After 300 ms without typing, when: a model is chosen and
+  currently loaded (per the listing; the server's `409` is the authority),
+  the
   thread is a text thread, the composer is focused, no selection, no IME
   composition, not streaming, and the draft has non-whitespace text. One
-  request in flight; a new keystroke aborts it.
+  request in flight; a new keystroke aborts it. After a `409
+  portal.chat_suggest_not_ready` the client stops asking until the listing
+  reports the model loaded again.
 - **Typing through.** If the user types exactly the next characters of the
   visible suggestion, the rest stays visible with no new request (as the
   extension's cache). Anything else clears it and restarts the pause.
@@ -206,7 +235,9 @@ The user picked approach 2.
 ### Tests
 
 - Go: handler (auth, CSRF, body cap, validation codes, gate refusal,
-  run-as), FIM vs chat selection, prompt rendering and trimming, the cleaning
+  run-as), the vendor refusal, the not-loaded / at-cap `409` with no
+  upstream call, no demand signal and no usage row, FIM vs chat selection,
+  prompt rendering and trimming, the cleaning
   port (table tests mirroring `postprocess.test.ts`), non-committing (no chat
   rows written), usage row recorded.
 - Vitest: the suggestion hook (debounce, abort on keystroke, typing-through,
