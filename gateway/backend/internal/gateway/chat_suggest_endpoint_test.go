@@ -229,8 +229,9 @@ func TestChatSuggestChatLeg(t *testing.T) {
 	}
 }
 
-// A model loaded nowhere is refused 409 portal.chat_suggest_not_ready on both legs, and
-// the upstream is never asked: a suggestion never loads a model.
+// A model loaded nowhere is refused 409 portal.chat_suggest_not_ready on both legs, the
+// upstream is never asked and no demand is signalled: a suggestion never loads a model.
+// The core records its routing refusal as one error row with no tokens and no cost.
 func TestChatSuggestNotLoaded(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -242,6 +243,8 @@ func TestChatSuggestNotLoaded(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newChatSuggestWorld(t, http.StatusOK, tc.answer, completionsFixture{appType: routing.ProviderLlamaCPP, caps: tc.caps}, false)
+			sink := &recordingDemandSink{}
+			w.srv.Resolver.SetDemandSink(sink)
 
 			rec := w.postSession(chatSuggestBody("coder", chatSuggestDraftPrefix, ""))
 
@@ -250,6 +253,20 @@ func TestChatSuggestNotLoaded(t *testing.T) {
 			}
 			requireErrorCode(t, rec.Body.String(), "portal.chat_suggest_not_ready")
 			w.requireNoUpstreamCall(t)
+			if got := sink.signals(); len(got) != 0 {
+				t.Fatalf("demand signals = %+v, want none", got)
+			}
+			rows := w.srv.Usage.All()
+			if len(rows) != 1 {
+				t.Fatalf("usage rows = %d, want the core's one refusal row: %+v", len(rows), rows)
+			}
+			row := rows[0]
+			if row.Status != "error" || row.HTTPStatus != http.StatusConflict || row.ErrorCode != routing.ErrNoLoadedInstance.Error() || row.UserID != chatSuggestUser || row.Model != "coder" {
+				t.Fatalf("row = %+v, want an error row of 409 %s for %s on coder", row, routing.ErrNoLoadedInstance, chatSuggestUser)
+			}
+			if row.TotalTokens != 0 || row.EnergyWh != 0 || row.CostEUR != 0 || row.VendorCostUSD != nil {
+				t.Fatalf("row tokens/energy/cost = %d/%v/%v/%v, want nothing billed", row.TotalTokens, row.EnergyWh, row.CostEUR, row.VendorCostUSD)
+			}
 		})
 	}
 }
