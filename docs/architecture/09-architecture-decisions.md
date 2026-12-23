@@ -18482,7 +18482,8 @@ names, terms and the topic. The constraints found in the code:
 - **A loaded-only, never-parking resolve** (`inference.Request.LoadedOnly`, [Routing & Model Selection §10.3](cross-cutting/routing-and-model-selection.md#103-the-demand-signal)).
   A suggestion is served only by an instance that already holds the model. It never waits in the admission
   queue, signals no demand, follows and writes no affinity pin (the user's chat pin stays where the chat put
-  it), and reaches neither a vendor account nor a model group. **An unknown loaded state counts as not loaded**
+  it), writes no last-used-model marker of the token (the unknown-model redirect's first target stays the model
+  the token's clients last used), and reaches neither a vendor account nor a model group. **An unknown loaded state counts as not loaded**
   (an upstream with no agent report and no stored loaded-models path gets no suggestions, as the listing shows
   it as not loaded). With no loaded instance, with every loaded one at its cap (no over-cap serving:
   suggestions never take the chat's capacity), or with a loaded instance that is unusable, the resolve fails at

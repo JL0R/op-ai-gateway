@@ -601,3 +601,46 @@ func TestWriteSuggestRefusal(t *testing.T) {
 		}
 	}
 }
+
+// A suggestion writes no last-used-model marker on either leg, for a bearer and for a
+// run-as token alike: the marker is the unknown-model redirect's first target, and a
+// suggestion model must not take the place of the model the token's clients last used.
+// The same world's own /v1 endpoint writes the marker, so the writer is wired.
+func TestChatSuggestLeavesLastUsedModel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		w      func(*testing.T) *chatSuggestWorld
+		v1Path string
+		v1Body string
+	}{
+		{"fim leg", newFIMSuggestWorld, "/v1/completions", completionsRequestBody},
+		{"chat leg", newChatLegSuggestWorld, "/v1/chat/completions", `{"model":"coder","messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := tc.w(t)
+			now := time.Now().UTC()
+			if err := w.dir.CreatePlainToken(context.Background(), store.TokenRecord{ID: "tok_suggest_ra", UserID: chatSuggestUser, Name: "ra", Status: store.TokenStatusActive, Scopes: `["gateway:use"]`, CreatedAt: now, UpdatedAt: now}, "suggest-ra-secret"); err != nil {
+				t.Fatalf("CreatePlainToken: %v", err)
+			}
+			var writes []string
+			w.srv.LastUsedModelWriter = func(_ context.Context, tokenID, model string) error {
+				writes = append(writes, tokenID+"="+model)
+				return nil
+			}
+			body := chatSuggestBody("coder", chatSuggestDraftPrefix, "")
+
+			requireSuggestion(t, w.post(body, map[string]string{"Authorization": "Bearer dev-secret"}), " two numbers")
+			requireSuggestion(t, w.post(body, map[string]string{"Cookie": w.cookieHeader, csrfHeaderName: "1", runAsHeaderName: "tok_suggest_ra"}), " two numbers")
+			if len(writes) != 0 {
+				t.Fatalf("last-used-model writes = %v, want none for a suggestion", writes)
+			}
+
+			if rec := w.postTo(tc.v1Path, tc.v1Body, map[string]string{"Authorization": "Bearer dev-secret"}); rec.Code != http.StatusOK {
+				t.Fatalf("%s: status = %d, want 200; body = %s", tc.v1Path, rec.Code, rec.Body.String())
+			}
+			if !slices.Equal(writes, []string{"tok_dev=coder"}) {
+				t.Fatalf("last-used-model writes after the /v1 call = %v, want [tok_dev=coder]", writes)
+			}
+		})
+	}
+}

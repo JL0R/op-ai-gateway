@@ -2547,7 +2547,8 @@ instance candidate (`instanceDemand`):
   holds the model, and otherwise refused at once with `routing.ErrNoLoadedInstance`
   (`routing.no_loaded_instance`). Unlike `NoPark` it never serves from the capped pool (a suggestion must not
   take the chat's capacity) and signals nothing, and unlike `CheckOnly` it is the request that is served. It
-  never parks, follows or writes an affinity pin, reaches a vendor account or a model group
+  never parks, follows or writes an affinity pin, writes the token's last-used-model marker (the gateway's
+  `resolveTarget` skips it), reaches a vendor account or a model group
   (`ErrModelNotCapable`), or starts anything; a server override (the token's) is held to the same rule. An
   unknown loaded state (no agent report, no stored loaded-models path) counts as not loaded, and a loaded but
   unusable instance is refused the same way rather than as a `503`. Both relay paths (chat and FIM) answer it

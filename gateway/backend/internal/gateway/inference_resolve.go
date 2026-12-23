@@ -75,7 +75,12 @@ func (s *Server) resolveTarget(ctx context.Context, token *auth.Token, req infer
 	if carriesLimitStanding(ctx) {
 		setServedVendorStanding(ctx, s.vendorLimitStanding(ctx, *token, target, readings))
 	}
-	if token.ID != "" && req.Model != "" && req.Model != token.LastUsedModel && s.LastUsedModelWriter != nil {
+	// A loaded-only request (inference.Request.LoadedOnly, the portal chat's prompt
+	// suggestions) writes no marker: the marker is the unknown-model redirect's first
+	// target, and a suggestion model must not take the place of the model the token's
+	// clients last worked with -- the same reason it neither follows nor writes the
+	// affinity pin.
+	if token.ID != "" && req.Model != "" && req.Model != token.LastUsedModel && !req.LoadedOnly && s.LastUsedModelWriter != nil {
 		if wErr := s.LastUsedModelWriter(ctx, token.ID, req.Model); wErr != nil {
 			slog.Warn("last-used-model write failed", "token_id", token.ID, "user_id", token.UserID, "model", req.Model, "err", wErr)
 		} else {
