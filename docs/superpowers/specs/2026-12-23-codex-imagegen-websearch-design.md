@@ -248,7 +248,9 @@ change is needed. Consequences folded into Phases 1 and 3:
   replay shows the backend needs none. The gateway sends its existing
   subscription headers only. U2's allowlist stays the approved fallback if
   a later backend change starts requiring them.
-- The image usage row records the `usage` tokens the backend returns.
+- The image usage row is unit image, quantity = images returned, **no token
+  counts** (ADR-041(b) billing XOR; same as Copilot images). The backend's
+  `usage` object is not recorded (implementation ruling 2026-12-23).
 - The `x-codex-*` limit headers of image responses reach the client the
   same way as on subscription Responses passthrough
   (`gateway/ratelimit_headers.go`); the `imagegen_premium` family name is
