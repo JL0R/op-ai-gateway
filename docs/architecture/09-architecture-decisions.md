@@ -17916,6 +17916,8 @@ clients).
 
 ## ADR-168 — The gateway executes clients' hosted web search for non-vendor targets, switched per token
 
+**Amended by [ADR-185](#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) (Part 3):** for Codex's standalone `/v1/alpha/search` the vendor answers only for an OpenAI subscription target; every other target, API-key and Copilot ones included, gets the gateway's search.
+
 **Context:** Codex asks its provider to search with the hosted Responses tool `{"type":"web_search"}`. For a local
 model the translate path drops every non-function tool, so the model has no search at all, while the gateway already
 runs a built-in web search server (§8 of the MCP chapter) with a provider, a domain filter, the public-address rule,
@@ -18827,8 +18829,9 @@ tool as a failed tool call, and an operator may run no subscription at all.
 6. *A vendor search writes a zero-token usage row* on the subscription account (`openai_responses`, provider path
    `/alpha/search`) and never touches the account's rate-limit snapshot.
 
-**Narrows ADR-168.** ADR-168 left the search of a vendor target to the vendor. For the standalone endpoint the vendor
-searches only for an OpenAI **subscription** target. An API-key OpenAI account and a Copilot target have no such
+**Bounds ADR-168's vendor carve-out.** ADR-168 leaves the hosted `/v1/responses` `web_search` tool to a vendor that
+serves it natively. This part adds a different endpoint and does not change that: for the standalone `/v1/alpha/search`
+the vendor searches only for an OpenAI **subscription** target. An API-key OpenAI account and a Copilot target have no such
 backend path and are answered by the gateway's search, as are local models.
 
 **Rejected alternatives.** Defaulting to the vendor for every OpenAI token fails for API-key accounts and for
@@ -18843,5 +18846,5 @@ of breaking the turn. Fetched page text is not escaped in the gateway path, the 
 [API Compatibility & Inference §3.5](cross-cutting/compatibility-and-inference.md#35-openai-images-edits),
 [Security, Authentication & Authorization §4](cross-cutting/security-auth-rbac.md#codex-image-target-per-token),
 [HTTP API Surface](reference/api-surface.md),
-[MCP Gateway §13a](cross-cutting/mcp-gateway.md#13a-codex-standalone-web-search),
+[MCP Gateway §19](cross-cutting/mcp-gateway.md#19-codex-standalone-web-search),
 [Security, Authentication & Authorization §4](cross-cutting/security-auth-rbac.md#codex-web-search-mode-per-token).

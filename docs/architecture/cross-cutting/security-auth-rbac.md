@@ -406,7 +406,7 @@ image requests go and widens no access, so any editor may set it (it is not a
 
 #### Codex web search mode per token
 
-Codex's standalone web search (`POST /v1/alpha/search`, [MCP Gateway §13a](mcp-gateway.md#13a-codex-standalone-web-search)) is
+Codex's standalone web search (`POST /v1/alpha/search`, [MCP Gateway §19](mcp-gateway.md#19-codex-standalone-web-search)) is
 answered by the OpenAI subscription backend or by the gateway's own search, as the token's `codex_search_mode` says
 (`api_tokens`, [migration 163](../reference/data-model.md#4-migration-history-163-migrations); [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3):
 `auto` (the default and the value every earlier token holds; a stored empty value is read as `auto`), `gateway`, `vendor` or `off`. It is an

@@ -1976,6 +1976,9 @@ paths:
                         claude_code_usage_display: { type: boolean }
                         send_usage_limits: { type: boolean }
                         codex_model_switch_prompt: { type: boolean }
+                        codex_image_target: { type: string, description: 'auto, off or mapping:<id>: where requests for the bare model gpt-image-2 go.' }
+                        codex_image_target_active: { type: boolean, description: 'Read-only. False only when a mapping:<id> target no longer resolves for the token owner.' }
+                        codex_search_mode: { type: string, enum: [auto, gateway, vendor, off], description: "Who answers Codex's standalone web search." }
                         agent_access: { type: string, enum: [none, all, selected], description: 'Which agent templates the token may start sessions of (default none).' }
                         agent_template_ids: { type: array, items: { type: string }, description: 'The template selection for agent_access selected (kept while a template lapses).' }
                         vault_entry_ids: { type: array, items: { type: string }, description: "The vault entries the token's agent sessions may use." }
