@@ -308,7 +308,10 @@ directory under the first free name
 where the writer (the user, later an agent) is sanitized (`/` and control characters become `_`, at most 64
 bytes) and the stem is shortened to keep the segment within 255 bytes. The result carries `ConflictPath`, so the
 caller tells the user (a tool result in the chat; a notice for an agent). The winner keeps the original name.
-Up to 100 names are tried, then the write fails as `files.stale`.
+Up to 100 names are tried, then the write fails as `files.stale`. One copy can be surplus: when an append landed
+but its answer was lost, and another writer overwrote the file before the retry, the retry meets a head that is
+not its own, cannot tell that its write landed, and stores a conflict copy of content that is already in the
+history. Nothing is lost; the copy is clutter.
 
 **Move and delete.** A move is one append of a put at the new path and a delete of the old one. A directory
 moves with everything below it, in records of at most 1000 entries (puts first, then deletes, children before
@@ -422,9 +425,10 @@ and counts only, never a name or a path, and the area stays due for the next pas
 **Placement.** New areas go to the **default storage server** (`files_default_storage_server`). The setting can
 dangle after an opt-out, a role removal or a delete, so every use re-checks it (`placementServer`): the server
 exists, has the storage role, has `files_allowed`, and its agent declares `area_store`; otherwise
-`409 files.no_storage_server`. Saving the setting validates the same (`400
-files.default_server_not_allowed`), and a server is eligible only after an admin ticks **files allowed** on it
-(`ai_servers.files_allowed`, storage servers only).
+`409 files.no_storage_server`. Saving the settings checks the default (it exists, has the storage role and
+`files_allowed`; `400 files.default_server_not_allowed`) only when the default changes or files is being
+switched on, so a default that dangles never blocks switching files off or changing the quota. A server is
+eligible only after an admin ticks **files allowed** on it (`ai_servers.files_allowed`, storage servers only).
 
 **Moving an area to another storage server is not in phase 1.** Because of that, a server that holds areas
 (live or soft-deleted) refuses to be opted out of files, to lose its storage role, or to be deleted:
@@ -463,22 +467,27 @@ service through a 5 s cache that every settings write drops; an unreadable switc
   `409 files.module_disabled`. `GET /api/portal/files/enabled` still answers, with the effective state, for any
   caller with `gateway:use`, so the portal can show or hide the surfaces.
 - The transfer document carries no areas, so the storage agents refuse every area (`401`) and keep their data.
-- The files loop does nothing: no sweep, no compaction, no purge. A soft-delete window does not advance while
-  files are off.
+- The files loop does nothing: no sweep, no compaction, no purge. The purge waits, but a soft-delete window
+  keeps counting from detection: the first pass after files is switched on again purges every area whose
+  7 days have already passed.
 - The admin area list and quota endpoints keep working.
 
 `GET /api/portal/files/areas` (the caller's live areas) needs only the module. Chat-group operations and area
 creation additionally need a capture key and a non-volatile store ([§2](#2-the-model-areas-scopes-roots-and-chat-groups)).
 
 The settings are `files_enabled`, `files_default_storage_server` and `files_user_area_quota_bytes`, three
-ordinary `system_settings` rows ([API Surface](../reference/api-surface.md)).
+ordinary `system_settings` rows ([API Surface](../reference/api-surface.md)). A write that changes the effective
+files state republishes every server's transfer document at once, as a storage switch flip does; the agents'
+60 s poll is only the backstop. The placement settings are not in the document and push nothing.
 
 ## 10. Deletion and purge
 
 Deletion is found by an **orphan sweep**, not by hooks in chat, group and user deletion. That is simpler, and
 it also catches cascades. Each pass of the files loop soft-deletes the live areas whose user, chat or group no
 longer exists; deleting a chat group through the API soft-deletes its area at once. A failed read is an error,
-never "gone". A soft-deleted area is no longer a live area: it is invisible to its former owner, and a new area
+never "gone". The sweep runs only while files are ready (the module on, a capture key, a non-volatile store):
+without the key the chats fall back to an empty in-memory store, and every chat would look gone. A soft-deleted
+area is no longer a live area: it is invisible to its former owner, and a new area
 may take its slot.
 
 The **soft-delete window is 7 days**, counted from detection, so at most one pass later than the deletion
@@ -510,7 +519,10 @@ record. The same rule holds on every path where the gateway calls itself for a p
 - the MCP image relay, for the image calls a portal chat's tools make.
 
 **What stays capturable.** A caller that arrives with a bearer or API token, including a bearer calling the
-same endpoints, is API traffic and keeps its capture rules; **API-key captures are unchanged**. A service token
+same endpoints, is API traffic and keeps its capture rules; **API-key captures are unchanged**. "Portal chat"
+means the portal chat endpoints (chat runs and their loopbacks, live transcription and voice tickets) with a
+session caller: a portal cookie session that calls `/v1/chat/completions` directly is not marked, and is
+captured under `capture_override`. The portal UI never makes that call. A service token
 keeps its `log_communication`. **Usage metadata** (time, model, tokens, status, error) is recorded as before.
 
 **The header.** `X-OP-Portal-Chat` is honoured only together with the internal secret, like the other loopback
@@ -536,6 +548,22 @@ location, and the generated edge configuration does the same ([Deployment View](
 - **A working copy of the future agent sync is plaintext on a workload server's disk**; phase 1 has none.
 - **Not in phase 1:** moving an area between storage servers ([§8](#8-placement-quotas-and-the-admin-view)), a
   restore of a soft-deleted area, and any user-facing file operation.
+
+**Known limits (phase 1).** Nothing in phase 1 reads trees or calls the client on a user's behalf, so these are
+latent; phase 2 must close them before its file tools use the client.
+
+- **A stale tree is served while the subscription is down.** `Stat` and `List` answer from the last tree
+  however long the stream has been failing (storage server down, grants revoked).
+- **The resolver ignores the caller.** The gateway's area resolver is system-level: it resolves any area id,
+  soft-deleted ones included, as writable with the gateway's admin key, with no ownership check. Phase 1 uses it
+  only for compaction and purge.
+- **A tree ahead of the server is not detected.** When the server's head is below the cached tree's seq (an area
+  directory restored from a backup or replaced), the client neither reloads nor reports it, and later writes
+  compare against heads it does not see.
+- **The transfer document and the report can exceed the 1 MiB frame** at about 5,000 areas per storage server
+  (about 170 bytes per grant, 200 per report row); neither list is paged yet.
+- **`ReadRange` costs one HEAD per leading chunk not yet cached**, so reading the tail of a multi-GiB file takes on
+  the order of a thousand round trips.
 
 ## 13. Phases 2 to 5: not yet
 

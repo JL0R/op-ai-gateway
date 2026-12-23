@@ -4572,7 +4572,9 @@ paths:
         none is held, 403 server.role_right_missing when only some are.
         409 server.role_in_use when ai is removed while the server has
         applications, or storage while the server is the source of a queued or
-        running storage job; 400 server.roles_empty or server.role_unknown;
+        running storage job; 409 files.server_in_use when storage is removed
+        while the server holds file areas (live or soft-deleted); 400
+        server.roles_empty or server.role_unknown;
         409 workload.module_disabled when workload is added while the workload
         module is off. Removing workload is never refused and deletes the
         server's workload kinds.
@@ -4593,8 +4595,10 @@ paths:
       storage, workload; an older row reads ai), workload (kinds with their
       effective state; only for a server with the workload role), gpu_legacy_vendor (the
       vendor an empty GPU vendor stands for on this server, omitted when none
-      is stored) and gpu_vendor_note (true while the legacy-vendor review note
-      is raised, omitted otherwise). Infrastructure sub-paths (energy,
+      is stored), gpu_vendor_note (true while the legacy-vendor review note
+      is raised, omitted otherwise) and files_allowed (bool, default false:
+      the opt-in that lets new file areas be placed on a storage server).
+      Infrastructure sub-paths (energy,
       admin-groups, agent-token POST/DELETE, certificate,
       https-switch-override, resource-groups, roles) need the right of every
       role the server carries: 404 when none is held, 403
@@ -4611,16 +4615,26 @@ paths:
     patch:
       tags: [portal]
       summary: Update a server
+      description: >
+        The body is in api-surface.md. It takes files_allowed (an omitted or
+        null value keeps the stored one). Clearing files_allowed while the
+        server holds file areas (live or soft-deleted) is 409
+        files.server_in_use.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
     delete:
       tags: [portal]
       summary: Delete a server
+      description: >
+        Deleting a server that holds file areas (live or soft-deleted) is 409
+        files.server_in_use; moving areas between servers is not in phase 1.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/servers/{id}/applications:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -8418,6 +8432,18 @@ paths:
       either direction; on the PUT an omitted or null value keeps the stored
       one, a value outside 60 to 86400 is a 400
       system.workload_container_idle_timeout_invalid.
+      They also include the files module settings, always present in the GET,
+      with an omitted or null PUT value keeping the stored one: the boolean
+      files_enabled (default false; effective only while storage_enabled is
+      on, writable while storage is off), the string
+      files_default_storage_server (the storage server new areas are placed
+      on, "" = none; when it changes, or when files_enabled goes from off to
+      on, it must be "" or an existing server with the storage role and
+      files_allowed, else a 400 files.default_server_not_allowed) and the
+      integer files_user_area_quota_bytes (the quota of each new user area,
+      default 10737418240, 0 = unlimited; a negative value is a 400
+      files.quota_invalid). A PUT that changes the effective files state
+      republishes every server's transfer document.
     get:
       tags: [system]
       summary: System-wide settings (SMTP, NetBird, certificate gates, currency, …)

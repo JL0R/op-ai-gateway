@@ -18558,7 +18558,9 @@ and only metadata is visible.
 - **`PortalChat` principal.** `capturingEnabled` returns false for it before it reads the global switch, the
   token flag or the override. The caller is a portal session, or an agent run token of a session started from
   the portal. The rule is the same for chat-run loopback turns, live transcription, voice chat and the MCP
-  image relay. The marker grants nothing and is never stored on a token.
+  image relay. The marker grants nothing and is never stored on a token. Portal chat means the portal chat
+  endpoints with a session caller: a cookie session calling `/v1/chat/completions` directly is not marked and
+  is captured under `capture_override` (the portal UI never makes that call).
 - **Bearer and API-token callers stay capturable**, including on the same endpoints; API-key captures are
   unchanged and service tokens keep their `log_communication`.
 - **The loopback header** `X-OP-Portal-Chat: 1` is honoured only together with the internal secret, and nginx
@@ -18566,7 +18568,8 @@ and only metadata is visible.
 - **The per-user chat `log_communication` option is ignored** (an old client may still send it) and reset by
   migration 161. The usage record (time, model, tokens, status, error) is unchanged.
 
-**Consequence:** the capture page no longer shows portal chats, and no setting brings them back. Support
+**Consequence:** new portal chats are not captured, and no setting brings that back; captures stored before
+the upgrade stay readable until capture retention (`capture_retention_days`) expires them. Support
 cases that relied on capturing a portal chat must use an API token. An agent started by an API token (not the
 portal) is API traffic and stays capturable.
 
