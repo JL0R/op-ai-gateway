@@ -191,6 +191,39 @@ func TestImageEditJSONValidation(t *testing.T) {
 	})
 }
 
+// stream is refused on a JSON edit exactly as on a multipart one (the relay is
+// buffered whatever the shape), while false and null describe what the endpoint
+// already does.
+func TestImageEditJSONStream(t *testing.T) {
+	url := editJSONDataURL(editJSONPNG)
+	base := func(stream string) string {
+		return `{"model":"gpt-image-2","prompt":"p","stream":` + stream + `,"images":[{"image_url":"` + url + `"}]}`
+	}
+	for _, stream := range []string{"true", `"yes"`, "1"} {
+		t.Run("refused "+stream, func(t *testing.T) {
+			e := newOpenAISubscriptionImagesE2E(t)
+			rec := e.post(t, "/v1/images/edits", base(stream), nil)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d body = %.300s, want 400", rec.Code, rec.Body.String())
+			}
+			requireErrorCode(t, rec.Body.String(), imagesStreamUnsupported)
+			if n := len(e.up.requests()); n != 0 {
+				t.Fatalf("upstream calls = %d, want 0", n)
+			}
+		})
+	}
+	for _, stream := range []string{"false", "null"} {
+		t.Run("accepted "+stream, func(t *testing.T) {
+			e := newOpenAISubscriptionImagesE2E(t)
+			e.up.setReply(openAIImagesReply)
+			rec := e.post(t, "/v1/images/edits", base(stream), nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d body = %.300s, want 200", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestImageEditJSONToLocalTargetRefused(t *testing.T) {
 	up, got := newEditUpstream(t, http.StatusOK, editsOKBody)
 	srv := newImageCapableTestServer(t, up.URL)

@@ -52,6 +52,9 @@ type imageEditJSON struct {
 	Quality    string             `json:"quality,omitempty"`
 	Background string             `json:"background,omitempty"`
 	N          *int               `json:"n,omitempty"`
+	// Stream is the stream value as the client wrote it, kept raw so a
+	// non-boolean is refused like a multipart one rather than failing the parse.
+	Stream json.RawMessage `json:"stream,omitempty"`
 
 	raw []byte
 }
@@ -98,6 +101,17 @@ func isJSONImageEdit(contentType string) bool {
 	return err == nil && mediaType == jsonContentType
 }
 
+// streamValue is the stream field as the form's string, so validateImageEditRequest
+// judges a JSON edit's stream by the multipart rule: JSON true and false read as
+// their text, null as absent, and anything else (a string, a number) keeps its raw
+// text, which is no boolean and is refused.
+func (e imageEditJSON) streamValue() string {
+	if v := strings.TrimSpace(string(e.Stream)); v != "null" {
+		return v
+	}
+	return ""
+}
+
 // parseImageEditRequest reads an edit body of either shape into the form the
 // handler routes and validates on: a JSON body (Codex's) is parsed by
 // parseImageEditJSON and carried in form.json, anything else goes through the
@@ -110,7 +124,7 @@ func parseImageEditRequest(contentType string, raw []byte) (imageEditForm, error
 	if err != nil {
 		return imageEditForm{}, err
 	}
-	return imageEditForm{model: edit.Model, prompt: edit.Prompt, images: len(edit.Images), json: &edit}, nil
+	return imageEditForm{model: edit.Model, prompt: edit.Prompt, images: len(edit.Images), stream: edit.streamValue(), json: &edit}, nil
 }
 
 // multipartEditToJSON converts a client's multipart edit (raw, already parsed into
