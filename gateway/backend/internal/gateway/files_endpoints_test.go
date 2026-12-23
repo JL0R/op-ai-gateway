@@ -401,12 +401,22 @@ func (f *panelFake) Write(_ context.Context, areaID, p string, r io.Reader, o ar
 	return areas.WriteResult{Node: f.put(areaID, p, size)}, nil
 }
 
-func (f *panelFake) Mkdir(context.Context, string, string, string) (areas.Node, error) {
-	return areas.Node{}, areas.ErrExists
+func (f *panelFake) Mkdir(_ context.Context, _, p, _ string) (areas.Node, error) {
+	return areas.Node{Path: p, Type: "dir", MTime: time.Unix(100, 0).UTC(), VersionID: "ver_dir", FileID: "file_secret"}, nil
 }
 
-func (f *panelFake) Move(context.Context, string, string, string, string) (areas.Node, error) {
-	return areas.Node{}, areas.ErrNotFound
+func (f *panelFake) Move(_ context.Context, areaID, from, to, _ string) (areas.Node, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, ok := f.node(areaID, from)
+	if !ok {
+		return areas.Node{}, areas.ErrNotFound
+	}
+	k, nk := f.key(areaID, from), f.key(areaID, to)
+	f.files[nk], f.versions[nk], f.sizes[nk] = f.files[k], f.versions[k], f.sizes[k]
+	delete(f.versions, k)
+	n.Path = to
+	return n, nil
 }
 
 func (f *panelFake) Delete(_ context.Context, areaID, p, base, _ string) error {
@@ -654,5 +664,80 @@ func TestEditRefusalsMapToConflict(t *testing.T) {
 		if rec.Code != http.StatusConflict || errorCode(t, rec) != code {
 			t.Errorf("%v = %d %s, want 409 %s", err, rec.Code, rec.Body, code)
 		}
+	}
+}
+
+// assertNodeAnswer checks a node answer has exactly the six fields.
+func assertNodeAnswer(t *testing.T, rec *httptest.ResponseRecorder, wantPath string) {
+	t.Helper()
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("answer = %d %s (%v)", rec.Code, rec.Body, err)
+	}
+	if len(got) != 6 || got["path"] != wantPath {
+		t.Fatalf("node = %v, want six fields at %s", got, wantPath)
+	}
+	for _, k := range []string{"path", "type", "size", "mtime", "exec", "version"} {
+		if _, ok := got[k]; !ok {
+			t.Fatalf("node lacks %q: %v", k, got)
+		}
+	}
+}
+
+func TestFilesRoutesMkdirAndMove(t *testing.T) {
+	env, _ := panelEnv(t)
+	panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt", strings.NewReader("x"))
+	assertNodeAnswer(t, panelReq(env, http.MethodPost, "/api/portal/files/mkdir", strings.NewReader(`{"path":"/me/docs"}`)), "/me/docs")
+	assertNodeAnswer(t, panelReq(env, http.MethodPost, "/api/portal/files/move", strings.NewReader(`{"from":"/me/a.txt","to":"/me/docs/b.txt"}`)), "/me/docs/b.txt")
+	rec := panelReq(env, http.MethodPost, "/api/portal/files/move", strings.NewReader(`{"from":"/me/docs/b.txt","to":"/me/groups/Docs/b.txt"}`))
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "files.cross_root" {
+		t.Fatalf("cross-root move = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestContentInlineOnlyForTextAndImages(t *testing.T) {
+	env, _ := panelEnv(t)
+	svg := `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`
+	panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/i.svg", strings.NewReader(svg))
+	panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/noext", strings.NewReader(svg))
+	png := "\x89PNG\r\n\x1a\n" + strings.Repeat("\x00", 32)
+	panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/p.png", strings.NewReader(png))
+	for _, p := range []string{"i.svg", "noext"} {
+		rec := panelReq(env, http.MethodGet, "/api/portal/files/content?path=/me/"+p+"&inline=1", nil)
+		h := rec.Header()
+		if !strings.HasPrefix(h.Get("Content-Disposition"), "attachment") || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Content-Security-Policy") != "sandbox" {
+			t.Fatalf("%s inline=1 headers = %v", p, h)
+		}
+	}
+	rec := panelReq(env, http.MethodGet, "/api/portal/files/content?path=/me/p.png&inline=1", nil)
+	if rec.Header().Get("Content-Disposition") != "inline" || rec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("png headers = %v", rec.Header())
+	}
+}
+
+type ensureCountingPortal struct {
+	portal.API
+	ensured int
+}
+
+func (p *ensureCountingPortal) EnsureUserArea(ctx context.Context, u, scope, ref string) (store.FileArea, error) {
+	p.ensured++
+	return p.API.EnsureUserArea(ctx, u, scope, ref)
+}
+
+func TestFilesRoutesForeignChatPutCreatesNoArea(t *testing.T) {
+	env := newFilesEnv(t, true)
+	env.chat(t, "chat_theirs", "usr_stranger")
+	cp := &ensureCountingPortal{API: env.srv.Portal}
+	env.srv.Portal = cp
+	fake := newPanelFake()
+	env.srv.filePanel = fake
+	req := httptest.NewRequest(http.MethodPut, "/api/portal/files/content?path=/chat/a.txt&chat_id=chat_theirs", strings.NewReader("x"))
+	req.AddCookie(env.owner)
+	req.Header.Set(csrfHeaderName, "1")
+	rec := httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound || errorCode(t, rec) != "files.not_found" || cp.ensured != 0 || len(fake.writers) != 0 {
+		t.Fatalf("foreign PUT = %d %s, ensured %d", rec.Code, rec.Body, cp.ensured)
 	}
 }

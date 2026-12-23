@@ -381,6 +381,12 @@ func inlineAllowed(sniffed string) bool {
 		(strings.HasPrefix(sniffed, "image/") && !strings.Contains(sniffed, "svg"))
 }
 
+// looksLikeSVG is true for a file that may be SVG: a browser runs script in an
+// SVG shown in place, though the sniffer reports it as text.
+func looksLikeSVG(name string, head []byte) bool {
+	return strings.EqualFold(path.Ext(name), ".svg") || strings.Contains(strings.ToLower(string(head)), "<svg")
+}
+
 func (c *filePanelCall) content() {
 	root, inner, ok := c.resolve(c.arg("path"))
 	if !ok {
@@ -415,7 +421,7 @@ func (c *filePanelCall) content() {
 		ctype = "text/plain; charset=utf-8"
 	}
 	disposition := "attachment"
-	if c.r.URL.Query().Get("inline") == "1" && inlineAllowed(sniffed) {
+	if c.r.URL.Query().Get("inline") == "1" && inlineAllowed(sniffed) && !looksLikeSVG(inner, head) {
 		disposition = "inline"
 	}
 	if disposition == "attachment" {
@@ -481,7 +487,7 @@ func (c *filePanelCall) sameRoot(root files.Root, p string) (string, bool) {
 		return "", false
 	}
 	if to.Path != root.Path {
-		writeJSON(c.w, http.StatusBadRequest, apierror.Response("files.cross_root", "move works inside one root", ""))
+		writeJSON(c.w, http.StatusBadRequest, apierror.Response("files.cross_root", "the destination must be in the same root", ""))
 		return "", false
 	}
 	return inner, true
