@@ -18462,7 +18462,8 @@ names, terms and the topic. The constraints found in the code:
   construction**: the body names no chat (`model`, `prefix`, `suffix`, an optional `history` of at most 6 text
   turns cut to 1 000 characters each), so the handler starts no run, writes no turn and stores nothing, and a
   session cookie does not become a general inference door. A session may send `X-OP-Run-As-Token`, so a
-  suggestion runs as the principal the thread runs as. Body capped at 64 KiB; the server's own ceiling is 15 s.
+  suggestion runs as the principal the thread runs as. Body capped at 64 KiB; everything after the body read
+  runs under the server's own 15 s ceiling.
 - **Model gate: local models only.** The model must be a row of the caller's own listing that is `local`
   (every offering a gateway mapping, no vendor model of the name; best-effort, because the vendor listing it is cleared from fails open on a vendor-store read error, while the guarantee that no suggestion reaches a vendor account is the loaded-only resolve's below), no group, and either
   FIM-capable or a text chat model; otherwise `400 portal.chat_suggest_unavailable` (cause in the log only).
