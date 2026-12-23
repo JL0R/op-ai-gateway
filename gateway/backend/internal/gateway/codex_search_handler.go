@@ -4,10 +4,14 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"maps"
+	"math"
 	"net/http"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/inference"
+	"strconv"
 )
 
 // The values of a token's codex_search_mode, as portal validates and stores them.
@@ -22,6 +26,7 @@ const (
 const (
 	codexSearchOffOutput    = "Web search is switched off for this token."
 	codexSearchNotSetUpText = "Web search is not set up for this token."
+	codexSearchLimitText    = "Web search is unavailable: this token's usage limit is reached."
 	codexSearchBadShapeText = "The web search request could not be read."
 )
 
@@ -117,15 +122,21 @@ func writeCodexSearchOutput(w http.ResponseWriter, output string) {
 //
 // The token's codex_search_mode picks who answers:
 //
-//   - off: a 200 saying search is switched off, no upstream call;
+//   - off: a 200 saying search is switched off, no upstream call, no admission;
 //   - gateway: the gateway's own search, without resolving anything;
 //   - auto and vendor: the request's model is resolved as a Responses request
 //     would be, and a ChatGPT subscription target that ordinary resolution gives
 //     this token gets the call relayed to its backend; every other outcome
-//     (including every resolution failure) takes the gateway search.
+//     (including every resolution failure and every vendor failure) takes the
+//     gateway search.
 //
-// The model is resolved only to choose, so a failure to resolve it never answers
-// Codex with an inference error (see relayCodexSearchToVendor).
+// Every request that is not switched off is admitted against the principal's
+// limits first (gate, then admission, then resolve, the ordinary order), whoever
+// answers it: a principal at its rate limit, quota or budget gets a 200 saying so
+// and neither a vendor call nor a search. Like every admission denial this writes
+// no usage row. Nothing here answers Codex with an inference error: the only 4xx
+// are authentication, scope and unreadable JSON, because Codex retries or
+// surfaces anything else as a transport error.
 func (s *Server) handleCodexAlphaSearch(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -134,20 +145,34 @@ func (s *Server) handleCodexAlphaSearch(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	raw, ok := readRawJSON(w, r)
+	// The vendor call can outlast the server's write deadline, and a web.run body
+	// can carry an image: lifted and uncapped like /v1/responses.
+	liftInferenceDeadlines(w)
+	raw, ok := readRawJSONUnlimited(w, r)
 	if !ok {
 		return
 	}
-	switch token.CodexSearchMode {
-	case codexSearchModeOff:
+	if token.CodexSearchMode == codexSearchModeOff {
 		writeCodexSearchOutput(w, codexSearchOffOutput)
 		return
-	case codexSearchModeGateway:
-	default:
-		model, _ := sniffRoutingModel(raw)
-		if s.relayCodexSearchToVendor(w, r, token, raw, model) {
-			return
+	}
+	var pf preflight
+	var gated bool
+	if token.CodexSearchMode != codexSearchModeGateway {
+		if model, _ := sniffRoutingModel(raw); model != "" {
+			// The gate writes its refusals (unknown model, not allowed, ...) to a
+			// discarding writer: here they only mean "no vendor".
+			var handled bool
+			pf, handled = s.inferenceGate(&discardResponseWriter{}, r, token, raw, inferenceShape{apiFlavor: inference.APIFlavorOpenAIResponses, endpoint: endpointAlphaSearch, model: model})
+			gated = !handled
 		}
+	}
+	if output, denied := s.codexSearchAdmission(r, token); denied {
+		writeCodexSearchOutput(w, output)
+		return
+	}
+	if gated && s.relayCodexSearchToVendor(w, r, token, raw, pf) {
+		return
 	}
 	var req codexSearchRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
@@ -157,35 +182,54 @@ func (s *Server) handleCodexAlphaSearch(w http.ResponseWriter, r *http.Request) 
 	s.runCodexGatewaySearch(w, r, token, req)
 }
 
+// codexSearchAdmission is admitPrincipal's verdict in the words Codex shows its
+// model: denied is true with the output to answer when the principal's rate
+// limit, quota or budget refuses the request, with the wait appended when the
+// limiter knows one.
+func (s *Server) codexSearchAdmission(r *http.Request, token auth.Token) (output string, denied bool) {
+	p, ok := principalFor(token)
+	if !ok {
+		return "", false
+	}
+	a := s.Limiter.Evaluate(r.Context(), p)
+	if a.Allow {
+		return "", false
+	}
+	output = codexSearchLimitText
+	if secs := int(math.Ceil(a.RetryAfter.Seconds())); secs > 0 {
+		output += " Try again in " + strconv.Itoa(secs) + " s."
+	}
+	return output, true
+}
+
 // relayCodexSearchToVendor relays the raw search body to the ChatGPT subscription
-// backend and reports true, or reports false having written nothing, which sends
-// the caller to the gateway search.
+// backend and reports true when the vendor answered it. It reports false, having
+// written nothing to w, when the request is not for the vendor (no subscription
+// target, whatever the reason) or the vendor failed it (a transport error or any
+// non-2xx answer, which is recorded as an error row by the relay): the caller then
+// takes the gateway search, so Codex never sees a vendor or inference error.
 //
-// The shared gate is used without its writer: inferenceGate and admitPrincipal
-// write their refusals (unknown model, not allowed, no route, a limit) straight to
-// the ResponseWriter, and none of those may reach Codex here, so they write to a
-// discarding writer and only their verdict is read. What passes is exactly what an
-// ordinary /v1/responses request of this token would pass: the model override and
-// allowlist, resolution, the subscription's flavor, and the principal's admission
-// (spent only once a subscription target is certain, so a request that takes the
-// gateway search spends none here). Only then is the vendor called.
-func (s *Server) relayCodexSearchToVendor(w http.ResponseWriter, r *http.Request, token auth.Token, raw []byte, model string) bool {
-	if model == "" || s.Resolver == nil {
+// It follows /v1/responses' dispatch with deliberate differences: pf is the gate's
+// result (the model override and allowlist already judged, admission spent by the
+// caller); the resolve is decision-only (inference.Request.CheckOnly), so a
+// self-hosted model that only decides "gateway" never parks in the admission queue,
+// signals scale-out demand or marks a dispatch; a vendor cost refusal is just a
+// failed resolve and falls to the gateway; and there is no reselect and no vendor
+// failover, because a failure falls to the gateway search instead.
+func (s *Server) relayCodexSearchToVendor(w http.ResponseWriter, r *http.Request, token auth.Token, raw []byte, pf preflight) bool {
+	if s.Resolver == nil {
 		return false
 	}
-	quiet := &discardResponseWriter{}
-	pf, handled := s.inferenceGate(quiet, r, token, raw, inferenceShape{apiFlavor: inference.APIFlavorOpenAIResponses, endpoint: endpointAlphaSearch, model: model})
-	if handled {
-		return false
-	}
-	target, err := s.resolveTarget(r.Context(), &token, pf.Req)
+	check := pf.Req
+	check.CheckOnly = true
+	target, err := s.resolveTarget(r.Context(), &token, check)
 	if err != nil || !isOpenAISubscriptionTarget(target) || !targetServesFlavor(target, pf.Req.APIFlavor) {
 		return false
 	}
-	if _, denied := s.admitPrincipal(quiet, r, token, pf.Req.APIFlavor); denied {
-		return false
-	}
-	s.proxyNative(w, r, nativeRelay{
+	// The answer is held back until it is known to be a success: a failure is
+	// discarded (its usage row is still recorded by the relay).
+	held := &heldResponseWriter{h: http.Header{}, status: http.StatusOK}
+	s.proxyNative(held, r, nativeRelay{
 		token:    token,
 		target:   target,
 		path:     upstreamPath(target, pf.Req.APIFlavor, endpointAlphaSearch),
@@ -193,8 +237,27 @@ func (s *Server) relayCodexSearchToVendor(w http.ResponseWriter, r *http.Request
 		pfReq:    pf.Req,
 		endpoint: endpointAlphaSearch,
 	})
+	if held.status < 200 || held.status > 299 {
+		return false
+	}
+	maps.Copy(w.Header(), held.h)
+	w.WriteHeader(held.status)
+	_, _ = w.Write(held.body.Bytes())
 	return true
 }
+
+// heldResponseWriter buffers a response so the caller can decide afterwards
+// whether it reaches the client.
+type heldResponseWriter struct {
+	h      http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (d *heldResponseWriter) Header() http.Header         { return d.h }
+func (d *heldResponseWriter) WriteHeader(status int)      { d.status = status }
+func (d *heldResponseWriter) Write(p []byte) (int, error) { return d.body.Write(p) }
+func (d *heldResponseWriter) Flush()                      { /* held until the caller decides */ }
 
 // discardResponseWriter takes a response nobody will read.
 type discardResponseWriter struct{ h http.Header }
@@ -206,7 +269,7 @@ func (d *discardResponseWriter) Header() http.Header {
 	return d.h
 }
 func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
-func (d *discardResponseWriter) WriteHeader(int)             {}
+func (d *discardResponseWriter) WriteHeader(int)             { /* discarded */ }
 
 // runCodexGatewaySearch answers a search with the gateway's own web search
 // instance. Until that search exists it says web search is not set up for this

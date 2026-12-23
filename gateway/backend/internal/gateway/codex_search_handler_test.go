@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"strings"
 	"testing"
 	"time"
 )
@@ -217,5 +218,157 @@ func TestCodexSearchVendorKeepsAccountSnapshotAndRowIsTokenless(t *testing.T) {
 	}
 	if ev.VendorWindowPct != -1 {
 		t.Fatalf("row window reading = %v, want unknown (-1)", ev.VendorWindowPct)
+	}
+}
+
+// limitOwner lets usr_va_a one request per hour, so the second one is refused.
+func limitOwner(e *copilotDispatchE2E) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	store := newFakePrincipalStore()
+	store.setConfig(Principal{Type: routing.PrincipalTypeUser, ID: "usr_va_a"}, routing.LimitConfig{RateRequests: 1, RateWindowSeconds: 3600})
+	e.srv.Limiter = NewPrincipalLimiter(store, PrincipalLimiterOptions{Now: clockAt(&now)})
+}
+
+func requireLimitAnswer(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %.300s, want 200", rec.Code, rec.Body.String())
+	}
+	var got codexSearchResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("body not JSON: %v", err)
+	}
+	if !strings.HasPrefix(got.Output, codexSearchLimitText) || len(got.Results) != 0 {
+		t.Fatalf("body = %s, want the usage-limit output", rec.Body.String())
+	}
+}
+
+// I1: a principal at its limit cannot keep searching, on any path.
+func TestCodexSearchPrincipalLimitBoundsEveryPath(t *testing.T) {
+	for _, tc := range []struct {
+		mode      string
+		firstCall int
+	}{{"gateway", 0}, {"auto", 1}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			e := newCodexSearchE2E(t, tc.mode)
+			limitOwner(e)
+			if rec := e.post(t, "/v1/alpha/search", codexSearchBody, nil); rec.Code != http.StatusOK {
+				t.Fatalf("first status = %d", rec.Code)
+			}
+			requireLimitAnswer(t, e.post(t, "/v1/alpha/search", codexSearchBody, nil))
+			if got := len(e.up.requests()); got != tc.firstCall {
+				t.Fatalf("upstream requests = %d, want %d (the refused one makes none)", got, tc.firstCall)
+			}
+		})
+	}
+}
+
+// I2: the decision resolve checks only; it must not mark a dispatch to the
+// local application, and a local model never reaches the vendor.
+func TestCodexSearchLocalModelFallsToGatewayWithoutDispatchMark(t *testing.T) {
+	for _, mode := range []string{"auto", "vendor"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newCodexSearchE2E(t, mode)
+			seedWindowsLocalModel(t, e.routes, routing.EndpointModeTranslate)
+			e.srv.LoadedModels = NewLoadedModelRegistry()
+			e.srv.LoadedModels.SetGatewayProbe("app-local", []string{"another-model"})
+			requireNotSetUp(t, e.post(t, "/v1/alpha/search", withModel(t, codexSearchBody, windowsLocalModel), nil))
+			if got := len(e.up.requests()); got != 0 {
+				t.Fatalf("upstream requests = %d, want 0", got)
+			}
+			e.srv.LoadedModels.mu.RLock()
+			marked := len(e.srv.LoadedModels.dispatchedAt)
+			e.srv.LoadedModels.mu.RUnlock()
+			if marked != 0 {
+				t.Fatalf("a dispatch to the local application was marked by a decision-only resolve")
+			}
+		})
+	}
+}
+
+// I3: the vendor call is not cut by the server's write deadline.
+type searchDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	write, read []time.Time
+}
+
+func (d *searchDeadlineRecorder) SetWriteDeadline(t time.Time) error {
+	d.write = append(d.write, t)
+	return nil
+}
+
+func (d *searchDeadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.read = append(d.read, t)
+	return nil
+}
+
+func TestCodexSearchLiftsDeadlines(t *testing.T) {
+	e := newCodexSearchE2E(t, "auto")
+	req := httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(codexSearchBody))
+	req.Header.Set("Authorization", "Bearer "+vaOwnerSecret)
+	w := &searchDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	e.srv.ServeHTTP(w, req)
+	if len(w.write) == 0 || !w.write[0].IsZero() {
+		t.Fatalf("write deadlines = %v, want the first one cleared", w.write)
+	}
+}
+
+// I4: a vendor refusal or failure is never relayed; the gateway answers, and the
+// failure is recorded.
+func TestCodexSearchVendorFailureFallsToGateway(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusUnauthorized, http.StatusBadGateway} {
+		e := newCodexSearchE2E(t, "auto")
+		e.up.setReply(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"error":{"message":"vendor says no"}}`)
+		})
+		rec := e.post(t, "/v1/alpha/search", codexSearchBody, nil)
+		requireNotSetUp(t, rec)
+		if strings.Contains(rec.Body.String(), "vendor says no") {
+			t.Fatalf("status %d: the vendor's error body reached Codex", status)
+		}
+		ev := lastUsageEvent(t, e.srv)
+		if ev.Status != "error" || ev.HTTPStatus != status || ev.AccountID != openAIImagesAccountID {
+			t.Fatalf("status %d: usage row = %+v, want an error row with that status on the vendor account", status, ev)
+		}
+	}
+}
+
+// I5: the body is not capped at 1 MiB (web.run can carry an image).
+func TestCodexSearchBodyIsNotCapped(t *testing.T) {
+	e := newCodexSearchE2E(t, "auto")
+	big := strings.Replace(codexSearchBody, `"id":"call_1"`, `"id":"`+strings.Repeat("a", 2<<20)+`"`, 1)
+	if rec := e.post(t, "/v1/alpha/search", big, nil); rec.Code != http.StatusOK || rec.Body.String() != codexSearchAnswer {
+		t.Fatalf("status = %d body = %.200s", rec.Code, rec.Body.String())
+	}
+	if got := len(e.up.requests()); got != 1 {
+		t.Fatalf("upstream requests = %d, want 1", got)
+	}
+}
+
+// A token whose vendor access excludes the subscription account never reaches it.
+func TestCodexSearchVendorAccessExcludedFallsToGateway(t *testing.T) {
+	e := newCodexSearchE2E(t, "auto")
+	store := e.srv.Tokens.(*auth.TokenStore)
+	tok, _ := store.LookupBearer("Bearer " + vaOwnerSecret)
+	tok.VendorAccess = auth.VendorAccess{}
+	store.UpdateToken(tok)
+	requireNotSetUp(t, e.post(t, "/v1/alpha/search", codexSearchBody, nil))
+	if got := len(e.up.requests()); got != 0 {
+		t.Fatalf("upstream requests = %d, want 0", got)
+	}
+}
+
+// A service token whose allowlist excludes the search model never reaches it.
+func TestCodexSearchAllowlistExcludedFallsToGateway(t *testing.T) {
+	e := newCodexSearchE2E(t, "auto")
+	store := e.srv.Tokens.(*auth.TokenStore)
+	tok, _ := store.LookupBearer("Bearer " + vaOwnerSecret)
+	tok.Kind, tok.ServiceID, tok.AllowedModels = "service", "svc_search", []string{"some-other-model"}
+	store.UpdateToken(tok)
+	requireNotSetUp(t, e.post(t, "/v1/alpha/search", codexSearchBody, nil))
+	if got := len(e.up.requests()); got != 0 {
+		t.Fatalf("upstream requests = %d, want 0", got)
 	}
 }
