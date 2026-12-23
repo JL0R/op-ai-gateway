@@ -2,3 +2,7 @@
 # for byte (TestBenchaudioClipIsPinned hashes them), so no line-ending conversion may touch
 # any file of that directory on any checkout, core.autocrlf included.
 gateway/backend/internal/benchaudio/* -text
+
+# The captured Copilot answer's body is 15 bytes ("quota exceeded" and its newline), as its
+# Content-Length says; no line-ending or end-of-file conversion may touch the file.
+gateway/backend/internal/gateway/testdata/copilot_quota_exceeded/* -text

@@ -6,10 +6,10 @@ package gateway
 import (
 	"bufio"
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/vendorauth"
 	"os"
@@ -32,10 +32,8 @@ func capturedQuotaAnswer(t *testing.T) (status int, header http.Header, body str
 	if err != nil {
 		t.Fatalf("read capture: %v", err)
 	}
-	// The capture's Content-Length (15) counts a newline an editor may have
-	// trimmed from the file end: a short body is the body.
 	raw, err := io.ReadAll(resp.Body)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+	if err != nil {
 		t.Fatalf("read capture body: %v", err)
 	}
 	return resp.StatusCode, resp.Header, strings.TrimSpace(string(raw))
@@ -154,8 +152,8 @@ func TestNoteVendorLimitAnswerStoresTheQuotaSnapshotAndKeepsTheLimit(t *testing.
 	})
 	s.noteVendorLimitAnswer(target, http.StatusTooManyRequests, "", "", h)
 	u, _ := storedQuotaUsage(t, s)
-	if u.SpendLimit != "1900" || u.SpendUsed != "1400" {
-		t.Fatalf("merge lost the stored limit/used: %+v", u)
+	if u.SpendLimit != "1900" || u.SpendUsed != "1900" {
+		t.Fatalf("merge lost the stored limit, or left used short of it: %+v", u)
 	}
 	if u.SpendUsedPct != 100 || u.SpendRemaining != "0" || u.CreditStatus != "none" || u.Overage != routing.VendorOverageNotPermitted || u.SpendResetAt == nil {
 		t.Fatalf("usage not marked exhausted: %+v", u)
@@ -186,6 +184,21 @@ func TestNoteVendorLimitAnswerQuotaWithoutRetryAfterKeepsStoredReset(t *testing.
 	u, found := storedQuotaUsage(t, s)
 	if !found || u.SpendUsedPct != 100 || u.SpendResetAt != nil {
 		t.Fatalf("usage = %+v found=%v, want an exhausted snapshot with no reset", u, found)
+	}
+}
+
+// A stored reset that has already passed would read as a renewed allowance, so a
+// marked answer without a retry-after drops it: an unknown reset keeps the block.
+func TestNoteVendorLimitAnswerQuotaDropsAPastStoredReset(t *testing.T) {
+	past := time.Now().Add(-time.Hour).UTC()
+	s, target := newQuotaHookServer(t, &routing.VendorAccountUsage{AccountID: "va_c", FiveHourPct: -1, WeeklyPct: -1, SpendUsedPct: 10, SpendResetAt: &past, CreditStatus: "has_credits"})
+	s.noteVendorLimitAnswer(target, http.StatusTooManyRequests, "", "", http.Header{"X-Ratelimit-Exceeded": {"quota_exceeded"}})
+	u, _ := storedQuotaUsage(t, s)
+	if u.SpendResetAt != nil {
+		t.Fatalf("SpendResetAt = %v, want nil", u.SpendResetAt)
+	}
+	if !routing.CopilotCreditsExhausted(routing.VendorAccount{Vendor: routing.VendorGitHubCopilot}, u, true, time.Now()) {
+		t.Fatal("the account does not read as exhausted")
 	}
 }
 
@@ -221,19 +234,32 @@ func TestNoteVendorGroupLimitQuotaCooldownIsTheDefault(t *testing.T) {
 		t.Fatalf("cooldown until %s, want about now+%s", until, routing.DefaultVendorLimitCooldown)
 	}
 	cds := s.vendorCooldowns.ActivePublic("va_c", time.Now())
-	if len(cds) != 1 || cds[0].Until.After(time.Now().Add(routing.DefaultVendorLimitCooldown)) {
+	if len(cds) != 1 || cds[0].Until.After(time.Now().Add(routing.DefaultVendorLimitCooldown)) || cds[0].Until.Before(before.Add(routing.DefaultVendorLimitCooldown)) {
 		t.Fatalf("public cooldown = %+v, want one of about the default", cds)
 	}
 
+	// An unmarked answer, the hooks in the callers' order: Retry-After, no snapshot.
 	s, target = newQuotaHookServer(t, nil)
 	target.VendorGroupID = "vag"
+	plain := http.Header{"Retry-After": {"1800"}}
 	before = time.Now()
-	until = s.noteVendorGroupLimit(target, http.Header{"Retry-After": {"1800"}}, 1800*time.Second)
+	s.noteVendorLimitAnswer(target, http.StatusTooManyRequests, "", "", plain)
+	until = s.noteVendorGroupLimit(target, plain, 1800*time.Second)
 	if until.Before(before.Add(1800 * time.Second)) {
 		t.Fatalf("unmarked cooldown until %s, want now+1800s", until)
 	}
 	if _, found := storedQuotaUsage(t, s); found {
 		t.Fatal("an unmarked answer stored a snapshot")
+	}
+
+	// The same headers from a non-Copilot member keep the Retry-After cooldown.
+	s, _ = newQuotaHookServer(t, nil)
+	foreign := routing.Target{Vendor: routing.VendorOpenAI, VendorAccountID: "va_o", ProviderModel: "m", VendorGroupID: "vag"}
+	before = time.Now()
+	s.noteVendorLimitAnswer(foreign, http.StatusTooManyRequests, "", "", h)
+	until = s.noteVendorGroupLimit(foreign, h, capturedQuotaRetryAfter)
+	if until.Before(before.Add(capturedQuotaRetryAfter)) {
+		t.Fatalf("non-Copilot cooldown until %s, want at least now+%s", until, capturedQuotaRetryAfter)
 	}
 }
 
@@ -242,12 +268,19 @@ func TestNoteVendorGroupLimitQuotaCooldownIsTheDefault(t *testing.T) {
 // snapshot (keeping the limit), and the next request is refused 429 credits_exhausted
 // without reaching the upstream.
 func TestCopilotQuotaAnswerSkipsAccountOnNextResolve(t *testing.T) {
-	cases := []struct{ name, path, body, model string }{
-		{"chat", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}]}`, copilotModelGemini},
-		{"chat stream", "/v1/chat/completions", `{"stream":true,"messages":[{"role":"user","content":"hi"}]}`, copilotModelGemini},
-		{"messages passthrough", "/v1/messages", `{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, copilotModelClaude},
-		{"messages stream", "/v1/messages", `{"max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, copilotModelClaude},
-		{"responses", "/v1/responses", `{"input":"hi"}`, copilotModelCodex},
+	// What the first answer is today, pinned: translate maps the 429 to 502
+	// provider.unavailable (a streamed one to a 200 with that error frame); native
+	// passthrough relays the upstream 429 and its body verbatim.
+	cases := []struct {
+		name, path, body, model string
+		wantStatus              int
+		wantBody                string
+	}{
+		{"chat", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}]}`, copilotModelGemini, http.StatusBadGateway, `"code":"provider.unavailable"`},
+		{"chat stream", "/v1/chat/completions", `{"stream":true,"messages":[{"role":"user","content":"hi"}]}`, copilotModelGemini, http.StatusOK, `"code":"provider.unavailable"`},
+		{"messages passthrough", "/v1/messages", `{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, copilotModelClaude, http.StatusTooManyRequests, "quota exceeded"},
+		{"messages stream", "/v1/messages", `{"max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, copilotModelClaude, http.StatusTooManyRequests, "quota exceeded"},
+		{"responses", "/v1/responses", `{"input":"hi"}`, copilotModelCodex, http.StatusTooManyRequests, "quota exceeded"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -262,9 +295,11 @@ func TestCopilotQuotaAnswerSkipsAccountOnNextResolve(t *testing.T) {
 			e.up.setReply(writeQuotaAnswer(t))
 
 			first := e.post(t, tc.path, withModel(t, tc.body, tc.model), nil)
-			// A streamed answer is a 200 with an error frame; the others relay the 429.
-			if (first.Code == http.StatusOK && !strings.Contains(tc.body, `"stream":true`)) || len(e.up.requests()) != 1 {
-				t.Fatalf("first: status %d, upstream calls %d, want the answer relayed once", first.Code, len(e.up.requests()))
+			if first.Code != tc.wantStatus || !strings.Contains(first.Body.String(), tc.wantBody) {
+				t.Fatalf("first: status %d body %s, want %d containing %q", first.Code, first.Body.String(), tc.wantStatus, tc.wantBody)
+			}
+			if len(e.up.requests()) != 1 {
+				t.Fatalf("first: upstream calls %d, want 1", len(e.up.requests()))
 			}
 			u, found, err := e.routes.VendorAccountUsageByID(context.Background(), copilotDispatchAccountID)
 			if err != nil || !found {
@@ -299,6 +334,8 @@ func TestCopilotQuotaAnswerFailsOverInAGroupAndBlocksTheAccount(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newCopilotDispatchE2E(t, freshCopilotTokens(), vendorauth.CopilotEndpoints{})
 			srv := e.srv
+			spy := &pullSpyPortal{API: srv.Portal}
+			srv.Portal = spy
 			srv.Tokens.(*auth.TokenStore).AddPlainToken(auth.Token{
 				ID: "tok_cp_group", UserID: vgOwner, Name: "Group Token", Active: true, Scopes: []string{"gateway:use"},
 				VendorAccess: auth.VendorAccess{All: true, IncludeGroups: true},
@@ -357,8 +394,11 @@ func TestCopilotQuotaAnswerFailsOverInAGroupAndBlocksTheAccount(t *testing.T) {
 				t.Fatal("member 1 has no cooldown")
 			}
 			u, _, _ := e.routes.VendorAccountUsageByID(ctx, copilotDispatchAccountID)
+			if pulls := spy.requested(); len(pulls) != 1 || pulls[0] != copilotDispatchAccountID {
+				t.Fatalf("pulls = %v, want one for the refusing member", pulls)
+			}
 			if marked {
-				if until.After(time.Now().Add(routing.DefaultVendorLimitCooldown + time.Second)) {
+				if until.After(time.Now().Add(routing.DefaultVendorLimitCooldown+time.Second)) || until.Before(time.Now().Add(routing.DefaultVendorLimitCooldown-5*time.Second)) {
 					t.Fatalf("cooldown until %s, want about the default 60 s", until)
 				}
 				if u.SpendUsedPct != 100 || u.CreditStatus != "none" || u.SpendLimit != "1900" {
@@ -367,10 +407,12 @@ func TestCopilotQuotaAnswerFailsOverInAGroupAndBlocksTheAccount(t *testing.T) {
 				// Another model the group serves skips the exhausted member at once.
 				before := len(e.up.requests())
 				rec = vgPost(t, srv, "/v1/responses", `{"model":"grp/`+copilotModelCodex+`","input":"hi"}`)
-				for _, r := range e.up.requests()[before:] {
-					if !strings.Contains(r.header.Get("Authorization"), "second-member-bearer") {
-						t.Fatalf("the exhausted member was asked again for another model (status %d)", rec.Code)
-					}
+				reqs := e.up.requests()
+				if rec.Code != http.StatusOK || len(reqs) <= before {
+					t.Fatalf("another model: status %d body %s, upstream calls %d -> %d, want a 200 served upstream", rec.Code, rec.Body.String(), before, len(reqs))
+				}
+				if last := reqs[len(reqs)-1]; !strings.Contains(last.header.Get("Authorization"), "second-member-bearer") {
+					t.Fatal("the exhausted member was asked again for another model")
 				}
 			} else {
 				if until.Before(time.Now().Add(1700 * time.Second)) {
@@ -381,5 +423,21 @@ func TestCopilotQuotaAnswerFailsOverInAGroupAndBlocksTheAccount(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The native passthrough hook stores the exhausted snapshot with no portal too (the
+// pull alone needs one), and still hands the whole body on.
+func TestNoteNativeLimitAnswerStoresTheSnapshotWithoutAPortal(t *testing.T) {
+	status, h, body := capturedQuotaAnswer(t)
+	s, target := newQuotaHookServer(t, nil)
+	s.Portal = nil
+	resp := &provider.ProxyResponse{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}
+	s.noteNativeLimitAnswer(target, resp)
+	if u, found := storedQuotaUsage(t, s); !found || u.SpendUsedPct != 100 || u.CreditStatus != "none" {
+		t.Fatalf("usage = %+v found=%v, want the exhausted snapshot", u, found)
+	}
+	if got, _ := io.ReadAll(resp.Body); string(got) != body {
+		t.Fatalf("body = %q, want it handed on whole", got)
 	}
 }

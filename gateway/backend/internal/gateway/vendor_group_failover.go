@@ -128,8 +128,8 @@ func (s *Server) noteVendorGroupLimit(lost routing.Target, h http.Header, retryA
 	s.scrapeVendorAccountUsage(lost, h)
 	now := time.Now()
 	if routing.IsCopilotVendor(lost.Vendor) && copilotQuotaExceeded(h) {
-		// A recognised quota answer (copilot quota, vendor_copilot_quota.go): the
-		// usage snapshot it stored carries the long block and lifts as soon as a pull
+		// A recognised quota answer (copilotQuotaExceeded in vendor_copilot_quota.go): the
+		// usage snapshot it stored carries the long block and lifts at the reset or at a pull that
 		// shows credits, which an 8-day cooldown would not. The cooldown stays short.
 		until := now.Add(routing.DefaultVendorLimitCooldown)
 		s.vendorCooldowns.Set(lost.VendorAccountID, lost.ProviderModel, until, until)

@@ -84,7 +84,7 @@ func (s *Server) noteVendorLimitError(target routing.Target, err error) {
 // vendorLimitPeekBytes of the unread body for the error code and type and puts what
 // it read back in front of the rest, so the client still gets the whole body.
 func (s *Server) noteNativeLimitAnswer(target routing.Target, resp *provider.ProxyResponse) {
-	if !routing.IsCopilotVendor(target.Vendor) || target.VendorAccountID == "" || s.Portal == nil {
+	if !routing.IsCopilotVendor(target.Vendor) || target.VendorAccountID == "" {
 		return
 	}
 	var code, typ string

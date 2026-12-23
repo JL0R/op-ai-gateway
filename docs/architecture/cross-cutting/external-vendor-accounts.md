@@ -3065,7 +3065,8 @@ only, §8.1).
   overage, with the same plain-text `429` for every model (Claude, GPT, Gemini and the
   legacy base models, which token billing does not exempt), every wire
   (`/chat/completions`, `/v1/messages`, `/responses`), either initiator and streamed or
-  not (a streamed request gets the `429` before any SSE; it is not billed):
+  not (a streamed request gets the `429` before any SSE; the captured probe was not
+  billed):
   `Content-Type: text/plain; charset=utf-8`, body `quota exceeded`, and the headers
   `X-Ratelimit-Exceeded: quota_exceeded`, `X-Ratelimit-Quota-Exceeded-Retry-After`,
   `X-Ratelimit-User-Retry-After` and `Retry-After`, each of the last three the seconds
@@ -3094,7 +3095,11 @@ only, §8.1).
   and the emulated decisions route. Realtime and benchmark runs never route to vendor
   accounts (realtime's capability filter keeps it off them), so they have no hook. The
   pull confirms or corrects the stored snapshot: one that shows credits lifts the block,
-  as the reset date passing does. The first exhausted answer on a single account is
+  as the reset date passing does. Nothing schedules a pull for a skipped account (it
+  gets no further limit answers, the traffic-coupled pull starts only after a served
+  request, and the group pull covers usable members): the block lifts at the reset, or
+  at the next pull a person causes, i.e. the Usage & Limits panel's lazy pull on view
+  (after `VendorUsageLazyTTL`), its refresh button, or a models refresh. The first exhausted answer on a single account is
   relayed as before (§12.4); the requests after it are refused without reaching
   GitHub. In a group the member's per-model cooldown for a recognised answer is the
   60 s default, not `Retry-After` (§12.4). Other vendors are unchanged. Each Copilot
@@ -4334,9 +4339,9 @@ gateway moves the request to the next eligible member, and the client never sees
    reported at 100 % or more, each **only when it lies after now** (a reset already in the past would create a
    zero-length cooldown and is ignored); with none known it is `routing.DefaultVendorLimitCooldown`, **60 s**. A GitHub
    Copilot **quota-exceeded** answer (§5.8: the `X-Ratelimit-Exceeded: quota_exceeded` marker) is the exception: its
-   `Retry-After` is days away, so both ends are the 60 s default, because the exhausted usage snapshot the same answer
-   stored already blocks the account for every model and lifts as soon as a pull shows credits, which a days-long
-   per-model cooldown would not. Each
+   `Retry-After` can be days away, so both ends are the 60 s default, because the exhausted usage snapshot the same answer
+   stored already blocks the account for every model and lifts at the reset or at a pull that shows credits (§5.8: a
+   panel view, a manual refresh or a models refresh), which a days-long per-model cooldown would not. Each
    entry also keeps a second, **public end** built from `Retry-After` or the 60 s default **alone**, never from a scraped
    reset (`vendorLimitPublicCooldownUntil`): routing honours the precise end (`Until`, `Active`), and the group view
    shows the public one (`ActivePublic`) for a member whose usage the group owner is not entitled to see (§12.7), so a

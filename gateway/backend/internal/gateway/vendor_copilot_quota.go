@@ -80,6 +80,15 @@ func (s *Server) noteCopilotQuotaExceeded(target routing.Target, h http.Header) 
 		slog.Debug("copilot quota usage read for merge failed", "account", target.VendorAccountID, "err", err)
 	case found:
 		snapshot = routing.MergeVendorAccountUsage(existing, snapshot)
+		// A kept reset that has already passed would read as a renewed allowance
+		// (CopilotCreditsExhausted); an unknown reset keeps the block instead.
+		if snapshot.SpendResetAt != nil && !snapshot.SpendResetAt.After(snapshot.UpdatedAt) {
+			snapshot.SpendResetAt = nil
+		}
+		// Remaining 0 at 100 % means the whole limit is used: keep the card consistent.
+		if snapshot.SpendLimit != "" {
+			snapshot.SpendUsed = snapshot.SpendLimit
+		}
 	}
 	if err := s.Routes.UpsertVendorAccountUsage(ctx, snapshot); err != nil {
 		slog.Debug("copilot quota usage upsert failed", "account", target.VendorAccountID, "err", err)
