@@ -97,9 +97,13 @@ The user picked approach 2.
 ### Endpoint: `POST /api/portal/chat-suggest`
 
 - **Auth** as `voice-chat-synth`: `requireWebScope(gateway:use)`, cookie
-  needs `X-OP-CSRF`, bearer does not, service token `401`. Honours
-  `X-OP-Run-As-Token` the way the chat does, so a suggestion runs as the
-  same principal the thread runs as.
+  needs `X-OP-CSRF`, bearer does not, service token `401`. Run-as goes
+  through `runAsPrincipal` (`run_as.go`) as the `/v1` handlers do
+  (`voice-chat-synth` itself does not handle it): the browser sends
+  `X-OP-Run-As-Token` with the thread's selected token, as it already does
+  for the model listing, so a suggestion runs as the principal the thread
+  runs as. (The chat's own runs get run-as server-side from the stored
+  thread settings; that path is not reused.)
 - **Body** (cap 64 KiB, `413 request.body_too_large` past it):
   ```json
   {
@@ -144,6 +148,9 @@ The user picked approach 2.
   failure keeps the core's status and code. Admission and billing are the
   cores' own, unchanged: one usage row per suggestion for the principal; no
   storage, no run, no chat turn. Capture follows the existing per-token rule.
+  Suggestions count against the principal's rate and budget limits like any
+  request (`admitPrincipal`); debounce and abort keep the volume low. Our
+  call: no separate limit class.
 - **Cancellation.** The client aborts a stale request; the request context
   cancels the upstream call. A server-side ceiling of 15 s.
 - **Deadlines.** Lift the 30 s read/write deadlines as the cores do
@@ -153,7 +160,11 @@ The user picked approach 2.
 
 - **Picker.** A third `SearchableSelect`, `#chat-suggest-model`, under the
   chat model, label "Prompt suggestions" / "Prompt-Vorschläge": *Off*, then
-  the chat models, then FIM-only models marked "FIM". Shown for text threads
+  the eligible chat models from `/api/portal/models`, those with `fim: true`
+  marked "FIM". The listing has no FIM-only rows (the only ones in the
+  system are vendor Copilot completion models, kept out of `Data` on
+  purpose: `ModelsResponse.Completions` in `portal/service.go`); they are not
+  offered. Shown for text threads
   only. The choice is per browser in `localStorage` (like the sidebar
   state). A stored model that is not in the current listing (other run-as
   token, model gone) is treated as Off with a helper text saying so; the
