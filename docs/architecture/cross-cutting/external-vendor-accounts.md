@@ -2007,10 +2007,15 @@ rate-limited endpoint (the typed `ErrUsageRateLimited`, HTTP 429, answered by ba
 the weekly one (each `utilization` 0..100, clamped, and `resets_at` as RFC 3339); a window
 that is `null` or absent (a weekly-only plan has no `five_hour`) stays unknown (`-1`, no
 reset), and a body from which neither window could be read is an error, so an empty
-snapshot is never stored as a success. Such an error lists the body's top-level field names
-(sorted, plain snake_case identifiers only, at most 16, never a value) and is logged at Debug
-with the account id, so the shape of a plan the parser does not know (a budget-billed account
-has no window) shows in the log. Redirects are not followed and no error text carries a
+snapshot is never stored as a success. Such an error describes the body's **shape** and is logged at
+Debug with the account id, so the shape of a plan the parser does not know (a budget-billed
+account has no window) shows in the log: every field as `name:type` (`null`, `bool`, `number`,
+`string`), an object as `name{…}`, an array as `name[n]` followed by its first element's fields
+when that is an object; sorted, opened up to three levels, at most 96 fields in all (then
+`...`), plain snake_case names only and **never a value**. A budget-billed account's answer
+(2026-12) carried `five_hour`, `extra_usage`, `limits`, `indicator` and a dozen code-named
+fields, and the parser could read no window from it, which is why the pull finds nothing for
+such an account so far. Redirects are not followed and no error text carries a
 token or vendor text beyond those field names. The snapshot is the same shape the OpenAI pull returns, written
 through the merge rule (§5.3), so the passive scrape and the pull cooperate.
 

@@ -126,7 +126,7 @@ func (s *Service) noteAnthropicUsageOutcome(ctx context.Context, accountID strin
 		s.vendorGroupPulls.rateLimited(accountID, s.clock())
 	}
 	// The error text is credential-free by FetchAnthropicSubscriptionUsage's contract
-	// (an answer without a readable window names only its field names).
+	// (an answer without a readable window describes only its shape).
 	slog.Debug("anthropic usage fetch missed", "account", accountID, "err", err)
 	return vendorauth.DiscoveryUnverifiable
 }
