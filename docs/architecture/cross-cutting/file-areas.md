@@ -355,12 +355,17 @@ none); **compaction does not**: it fails closed and changes nothing.
 - the head;
 - every state in the last 24 hours;
 - the newest state of each UTC hour, back to 7 days;
-- the newest state of each UTC day, back to 30 days.
+- the newest state of each UTC day, back to the UTC day that holds `now - 30 d`;
+- the **base state**: the newest state before that day, the one that was current when the daily band starts.
+  A file written 40 days ago and overwritten a minute ago keeps its previous version this way, although no
+  record of it lies inside the bands.
 
 The edge between the hourly and the daily band is **aligned to whole UTC hours**: an hour belongs wholly to one
-band, by its start against the start of the hour that holds `now - 7 d`. Cutting through an hour would let a
-dropped state come back into R at a later pass, and the "retained" history would then be unfaithful. Aligned,
-R is monotone: a state that has left it never returns. The checkpoint's state `c0` is a **candidate** at its
+band, by its start against the start of the hour that holds `now - 7 d`. The edge at 30 days is **aligned to
+whole UTC days** in the same way. Cutting through an hour or a day would let a dropped state come back into R
+at a later pass, and the "retained" history would then be unfaithful. Aligned, R is monotone: a state that has
+left it never returns (when the daily band's first day leaves it, the new base state is that day's newest
+state, which R already held). The checkpoint's state `c0` is a **candidate** at its
 own time like any record.
 
 **The job** (never holding the journal; it reads it twice):

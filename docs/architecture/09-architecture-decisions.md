@@ -18459,7 +18459,9 @@ with a change journal (A), Syncthing for agents (B) and a network drive with an 
 - **The gateway stores no content.** It holds the keys and the rows (`file_areas`, `file_area_secrets`), chunks,
   encrypts and streams, and keeps a bounded in-memory cache of trees and chunks. A key holder compacts: it
   writes a checkpoint, drops journal entries that no retained state needs and asks the server to delete the
-  chunks no retained state uses.
+  chunks no retained state uses. Retention keeps every state of the last 24 hours, the newest of each UTC hour
+  for 7 days and of each whole UTC day for 30 days, plus the base state that was current when that daily band
+  starts.
 - **Files are a sub-switch of the storage module** (`files_enabled`), off by default.
 
 **Consequence:** one model serves chat tools, agent sync and volumes, and conflict copies, snapshots and leases

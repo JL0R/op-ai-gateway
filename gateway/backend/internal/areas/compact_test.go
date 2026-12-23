@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"op-ai-gateway/internal/areacrypt"
 	"slices"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -32,15 +33,19 @@ func TestRetainedSeqs(t *testing.T) {
 	// in the hourly (daily) band is kept when the next record lies in
 	// another hour (day) or in a newer band. The hourly band holds whole
 	// UTC hours: the hour of now − 7 d (10:00 to 11:00, cut at 10:15) is
-	// hourly entirely, so its 10:00 and 10:10 records are hourly too.
+	// hourly entirely, so its 10:00 and 10:10 records are hourly too. The
+	// daily band holds whole UTC days: the day of now − 30 d is daily
+	// entirely, from its midnight. Of the older records only the last, the
+	// base state that was current when the daily band starts, is kept.
 	hourlyFrom := now.Add(-7 * 24 * time.Hour).Truncate(time.Hour)
+	dailyFrom := now.Add(-30 * 24 * time.Hour).Truncate(24 * time.Hour)
 	band := func(ts time.Time) int {
 		switch age := now.Sub(ts); {
 		case age <= 24*time.Hour:
 			return 0
 		case !ts.Truncate(time.Hour).Before(hourlyFrom):
 			return 1
-		case age <= 30*24*time.Hour:
+		case !ts.Truncate(24 * time.Hour).Before(dailyFrom):
 			return 2
 		}
 		return 3
@@ -63,14 +68,19 @@ func TestRetainedSeqs(t *testing.T) {
 				want = append(want, rec.Seq)
 				perDay[rec.Time.Truncate(24*time.Hour)]++
 			}
+		case 3:
+			if last || band(recs[i+1].Time) != 3 {
+				want = append(want, rec.Seq)
+			}
 		}
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("RetainedSeqs kept %d seqs, want %d\n got %v\nwant %v", len(got), len(want), got, want)
 	}
 	// Sanity of the expectation itself: one per hour for days 2-7, one per
-	// day for days 8-30, every record of the last 24 h, nothing older.
-	if len(perHour) < 6*24 || len(perHour) > 6*24+1 || len(perDay) < 23 || len(perDay) > 24 {
+	// whole UTC day from the day of now − 30 d, every record of the last
+	// 24 h, and exactly one older state: the last record before that day.
+	if len(perHour) < 6*24 || len(perHour) > 6*24+1 || len(perDay) != 24 {
 		t.Fatalf("hours %d, days %d", len(perHour), len(perDay))
 	}
 	for _, n := range perHour {
@@ -83,10 +93,14 @@ func TestRetainedSeqs(t *testing.T) {
 			t.Fatal("two seqs kept in one day")
 		}
 	}
+	var older []uint64
 	for _, s := range got {
-		if now.Sub(recs[s-1].Time) > 30*24*time.Hour {
-			t.Fatalf("seq %d older than 30 days kept", s)
+		if recs[s-1].Time.Before(dailyFrom) {
+			older = append(older, s)
 		}
+	}
+	if len(older) != 1 || recs[older[0]].Time.Before(dailyFrom) {
+		t.Fatalf("older than the daily band kept %v, want exactly the base state (the record before %s)", older, dailyFrom)
 	}
 	if got[len(got)-1] != head {
 		t.Fatal("head not retained")
@@ -106,7 +120,11 @@ func TestRetainedSeqs(t *testing.T) {
 // TestRetainedSeqsIsMonotone: a seq that retention once let go never comes
 // back at a later now, so compaction can drop it for good. Records are
 // spread randomly within hours (several per hour, distinct times), which
-// is where a band edge inside an hour would bring a seq back.
+// is where a band edge inside an hour would bring a seq back. The journal
+// grows with now (only records up to now exist, the newest is the head),
+// and now runs past every band edge, the day edge at now − 30 d included,
+// while records lie on both sides of it. At every now the base state (the
+// last record before the daily band's first day) is retained.
 func TestRetainedSeqsIsMonotone(t *testing.T) {
 	rng := rand.New(rand.NewPCG(10, 20))
 	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
@@ -114,25 +132,41 @@ func TestRetainedSeqsIsMonotone(t *testing.T) {
 	for ts := base; ts.Before(base.Add(40 * 24 * time.Hour)); ts = ts.Add(time.Duration(1+rng.IntN(45)) * time.Minute) {
 		recs = append(recs, RecordTime{Seq: uint64(len(recs) + 1), Time: ts})
 	}
-	head := recs[len(recs)-1].Seq
 	last := recs[len(recs)-1].Time
 	gone := map[uint64]time.Time{} // seq -> the now that first left it out
-	for now := last; now.Before(last.Add(35 * 24 * time.Hour)); now = now.Add(time.Duration(1+rng.IntN(25)) * time.Minute) {
+	crossedDayEdge := false
+	for now := base; now.Before(last.Add(35 * 24 * time.Hour)); now = now.Add(time.Duration(1+rng.IntN(25)) * time.Minute) {
+		n := sort.Search(len(recs), func(i int) bool { return recs[i].Time.After(now) })
+		visible := recs[:n]
+		head := visible[len(visible)-1].Seq
+		dailyFrom := now.Add(-DefaultRetention.Daily).Truncate(24 * time.Hour)
+		var baseState uint64
+		for _, r := range visible {
+			if r.Time.Before(dailyFrom) {
+				baseState = r.Seq
+			}
+		}
+		if baseState != 0 && baseState != head {
+			crossedDayEdge = true
+		}
 		in := map[uint64]bool{}
-		for _, s := range RetainedSeqs(recs, head, now, DefaultRetention) {
+		for _, s := range RetainedSeqs(visible, head, now, DefaultRetention) {
 			in[s] = true
 			if at, ok := gone[s]; ok {
 				t.Fatalf("seq %d (at %s) left R at %s and is back at %s", s, recs[s-1].Time.Format(time.RFC3339), at.Format(time.RFC3339), now.Format(time.RFC3339))
 			}
 		}
-		for _, r := range recs {
+		if baseState != 0 && !in[baseState] {
+			t.Fatalf("base state %d not retained at %s", baseState, now.Format(time.RFC3339))
+		}
+		for _, r := range visible {
 			if _, ok := gone[r.Seq]; !ok && !in[r.Seq] {
 				gone[r.Seq] = now
 			}
 		}
 	}
-	if len(gone) < len(recs)/2 {
-		t.Fatalf("only %d of %d seqs ever left R: not a useful run", len(gone), len(recs))
+	if len(gone) < len(recs)/2 || !crossedDayEdge {
+		t.Fatalf("only %d of %d seqs ever left R (day edge crossed: %v): not a useful run", len(gone), len(recs), crossedDayEdge)
 	}
 }
 
@@ -387,6 +421,48 @@ func TestCompactKeepsEveryRetainedState(t *testing.T) {
 	}
 }
 
+// TestCompactKeepsTheStateCurrentAtTheWindowStart: a file written 40 days
+// ago and overwritten 30 minutes ago keeps both versions. The old version
+// has no record inside the bands, but it is the state that was current
+// when the daily band starts (and until half an hour ago), so retention
+// keeps it and the GC must not delete its chunk.
+func TestCompactKeepsTheStateCurrentAtTheWindowStart(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	now := env.clock.Now()
+	env.clock.Advance(-40 * 24 * time.Hour)
+	env.fake.setClock(env.clock.Now)
+	c := env.client(true)
+
+	old := mustWrite(t, c, "/notes.txt", []byte("written forty days ago"), WriteOptions{})
+	env.clock.Advance(now.Sub(env.clock.Now()) - 30*time.Minute)
+	cur := mustWrite(t, c, "/notes.txt", []byte("overwritten half an hour ago"), WriteOptions{BaseVersion: "*", Writer: "w"})
+	env.clock.Advance(30 * time.Minute)
+
+	before, _, _, _ := env.fake.state()
+	if len(before) != 2 {
+		t.Fatalf("%d records, want 2", len(before))
+	}
+	oldTree := treeAt(t, env.keys, before, 0, nil, before[0].Seq)
+	res, err := c.Compact(ctx, testAreaID, now, DefaultRetention)
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	after, ckptSeq, ckpt, chunks := env.fake.state()
+	if !chunks[old.Node.Chunks[0]] {
+		t.Fatal("the chunk of the version current until 30 minutes ago was deleted")
+	}
+	if !chunks[cur.Node.Chunks[0]] {
+		t.Fatal("the chunk of the head version was deleted")
+	}
+	if res.DeletedChunks != 0 || res.DroppedEntries != 0 {
+		t.Fatalf("compaction result %+v, want nothing dropped or deleted", res)
+	}
+	if got := treeAt(t, env.keys, after, ckptSeq, ckpt, before[0].Seq); !maps.Equal(got, oldTree) {
+		t.Fatalf("tree at the old version = %v, want %v", got, oldTree)
+	}
+}
+
 // setChunkListHook sets the fake's chunk-list hook under its lock.
 func (f *fakeStore) setChunkListHook(fn func()) {
 	f.mu.Lock()
@@ -561,13 +637,18 @@ func TestCompactRepeatedlyKeepsEveryRetainedState(t *testing.T) {
 		t.Fatalf("%d passes, %d of them truncated: not a useful script", passes, truncations)
 	}
 
-	// The daily band really reaches back 30 days, and the journal starts
-	// at its oldest state.
+	// The daily band really reaches back to the UTC day of now − 30 d, the
+	// oldest retained state is the base state (the last record before that
+	// day), and the journal starts at it.
 	hist := env.fake.fullHistory()
 	now := env.clock.Now()
 	retained := RetainedSeqs(recordTimes(hist), hist[len(hist)-1].Seq, now, DefaultRetention)
-	if age := now.Sub(hist[retained[0]-1].Time); age < 29*24*time.Hour || age > 30*24*time.Hour {
-		t.Fatalf("the oldest retained state is %v old, want 29 to 30 days", age)
+	dayFrom := now.Add(-30 * 24 * time.Hour).Truncate(24 * time.Hour)
+	if oldest, next := hist[retained[0]-1].Time, hist[retained[0]].Time; !oldest.Before(dayFrom) || next.Before(dayFrom) {
+		t.Fatalf("the oldest retained state is at %s (next record %s), want the last record before %s", oldest, next, dayFrom)
+	}
+	if second := hist[retained[1]-1].Time; second.Before(dayFrom) || !second.Before(dayFrom.Add(24*time.Hour)) {
+		t.Fatalf("the daily band's first state is at %s, want within the day from %s", second, dayFrom)
 	}
 	if _, ckptSeq, _, _ := env.fake.state(); ckptSeq != retained[0] {
 		t.Fatalf("checkpoint at %d, want the oldest retained state %d", ckptSeq, retained[0])
