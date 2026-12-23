@@ -1000,7 +1000,7 @@ func completionErrorResponse(err error) apierror.Body {
 		message = voiceNoRealtimeMessage
 	}
 	if errors.Is(err, routing.ErrNoLoadedInstance) {
-		message = "the model is not loaded on any instance"
+		message = "no instance with the model loaded can take the request now"
 	}
 	if errors.Is(err, routing.ErrAdmissionQueueTimeout) {
 		message = "capacity queue timed out"

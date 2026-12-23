@@ -34,18 +34,93 @@ func requireNoWaitNoDemand(t *testing.T, adm *fakeAdmission, sink *fakeDemandSin
 	}
 }
 
-// Of two candidates only the one with the model loaded is eligible, though
-// the other scores better.
+// Of two candidates only the one with the model loaded is eligible, even where
+// ordinary routing takes the cold one: here the loaded srv_slow's known context
+// window is too small for the request, so without the flag the context-fit
+// filter sends it to srv_fast, which would load the model. A loaded-only
+// request keeps to srv_slow (the filter fails open on an empty set, as for
+// every request).
 func TestLoadedOnlyPicksTheLoadedInstance(t *testing.T) {
-	r := NewResolver(seededResolverStore(t, loadedOnlyNow), func() time.Time { return loadedOnlyNow }, nil)
+	ctx := context.Background()
+	store := seededResolverStore(t, loadedOnlyNow)
+	if err := store.UpdateMappingContextProbe(ctx, "map_slow", 8, loadedOnlyNow); err != nil {
+		t.Fatalf("UpdateMappingContextProbe: %v", err)
+	}
+	r := NewResolver(store, func() time.Time { return loadedOnlyNow }, nil)
 	r.SetLoadedModelChecker(&fakeLoaded{byServer: map[string][]string{"srv_slow": {"qwen2.5"}}})
+	req := loadedOnlyRequest()
+	req.MaxTokens = 64
 
-	target, err := r.Resolve(context.Background(), auth.Token{}, loadedOnlyRequest())
+	ordinary := req
+	ordinary.LoadedOnly = false
+	if target, err := r.Resolve(ctx, auth.Token{}, ordinary); err != nil || target.ServerID != "srv_fast" {
+		t.Fatalf("ordinary Resolve = %q, %v; want the cold srv_fast (the fixture's premise)", target.ServerID, err)
+	}
+	target, err := r.Resolve(ctx, auth.Token{}, req)
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
 	if target.ServerID != "srv_slow" {
 		t.Fatalf("target.ServerID = %q, want srv_slow, the one with the model loaded", target.ServerID)
+	}
+}
+
+// twoCappedServersStore is seededResolverStore with max_concurrency 1 on both
+// mappings, and srv_slow's latency set to latencySlow.
+func twoCappedServersStore(t *testing.T, latencySlow int) *MemoryStore {
+	t.Helper()
+	ctx := context.Background()
+	store := NewMemoryStore()
+	for _, s := range []struct {
+		serverID, appID, mappingID string
+		latency                    int
+	}{
+		{"srv_fast", "app_fast", "map_fast", 100},
+		{"srv_slow", "app_slow", "map_slow", latencySlow},
+	} {
+		must(t, store.CreateAIServer(ctx, AIServer{ID: s.serverID, Name: s.serverID, Domain: s.serverID + ".test", Status: ServerStatusActive, HealthStatus: HealthHealthy, CreatedAt: loadedOnlyNow, UpdatedAt: loadedOnlyNow}))
+		must(t, store.CreateApplication(ctx, Application{ID: s.appID, ServerID: s.serverID, Type: ProviderMock, Port: 8000, Scheme: "http", APIFlavors: []string{APIFlavorOpenAI}, Priority: 10, Weight: 50, TimeoutMS: 30000, Status: ServerStatusActive, CreatedAt: loadedOnlyNow, UpdatedAt: loadedOnlyNow}))
+		must(t, store.CreateMapping(ctx, ModelMapping{ID: s.mappingID, ApplicationID: s.appID, GatewayModelName: "qwen-coder", AppModelName: "qwen2.5", MaxConcurrency: 1, Status: ServerStatusActive, CreatedAt: loadedOnlyNow, UpdatedAt: loadedOnlyNow}))
+		must(t, store.UpsertTelemetry(ctx, ServerTelemetry{ServerID: s.serverID, ReportedAt: loadedOnlyNow, LatencyMS: s.latency, ProviderHealth: "{}", Capabilities: "{}", RawSummary: "{}", UpdatedAt: loadedOnlyNow}))
+	}
+	return store
+}
+
+// With some loaded candidates at their cap a loaded-only request is served by
+// one under its cap, and never fails open onto a capped one: when the only one
+// under its cap is not viable, it is refused, where an ordinary request would
+// be served over srv_fast's cap.
+func TestLoadedOnlyServesUnderCapOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		latencySlow int
+		wantErr     error
+	}{
+		{"the under-cap candidate is viable", 900, nil},
+		// A latency this high drives srv_slow's score below zero (Score not viable).
+		{"the under-cap candidate is not viable", 100000, ErrNoLoadedInstance},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewResolver(twoCappedServersStore(t, tc.latencySlow), func() time.Time { return loadedOnlyNow }, nil)
+			r.SetServerActivityChecker(&fakeActivity{inFlight: map[string]int{"srv_fast": 1}}, 0)
+			r.SetLoadedModelChecker(&fakeLoaded{byServer: map[string][]string{"srv_fast": {"qwen2.5"}, "srv_slow": {"qwen2.5"}}})
+			sink := &fakeDemandSink{}
+			r.SetDemandSink(sink)
+
+			target, err := r.Resolve(context.Background(), auth.Token{}, loadedOnlyRequest())
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Resolve = %q, %v; want %v", target.ServerID, err, tc.wantErr)
+				}
+				ordinary, oerr := r.Resolve(context.Background(), auth.Token{}, chatRequest("qwen-coder"))
+				if oerr != nil || ordinary.ServerID != "srv_fast" {
+					t.Fatalf("ordinary Resolve = %q, %v; want the fail-open onto the capped srv_fast (the fixture's premise)", ordinary.ServerID, oerr)
+				}
+			} else if err != nil || target.ServerID != "srv_slow" {
+				t.Fatalf("Resolve = %q, %v; want srv_slow, the loaded one under its cap", target.ServerID, err)
+			}
+			requireNoWaitNoDemand(t, nil, sink)
+		})
 	}
 }
 

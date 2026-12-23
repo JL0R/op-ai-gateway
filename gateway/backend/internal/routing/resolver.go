@@ -73,7 +73,9 @@ var (
 )
 
 // errAllAtCapacity is an INTERNAL sentinel from selectCandidate: every candidate is at its
-// effective cap AND an admission controller is wired, so Resolve should queue + retry.
+// effective cap AND an admission controller is wired, so Resolve should queue + retry --
+// or the request is a loaded-only one (inference.Request.LoadedOnly), which gets it with
+// or without a controller and is refused on it (ErrNoLoadedInstance) instead.
 // selectCandidate returns it wrapped in an *atCapacityError, which carries the demand
 // the request signals if it parks; errors.Is matches either.
 var errAllAtCapacity = errors.New("routing: all candidates at capacity")
@@ -2879,7 +2881,7 @@ func (r *Resolver) selectUnderCap(ctx context.Context, pool []MappingCandidate, 
 				// instead of failing open. Pinned requests never reach here (selectPinned
 				// serves them earlier, and queues only a pinned request that needs a free
 				// live slot, on its pinned server). A nil controller keeps the CP3
-				// fail-open below.
+				// fail-open below, except for a loaded-only request.
 				return MappingCandidate{}, false, &atCapacityError{demand: instanceDemand(pool, req), pool: pool, instancePool: instancePool}
 			}
 			slog.Warn("capacity-cap filter empty; routing without it (all candidates at capacity)", "model", model)
