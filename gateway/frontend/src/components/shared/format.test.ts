@@ -1650,3 +1650,15 @@ describe('mirror validation refusals', () => {
     );
   });
 });
+
+describe('Codex search mode error code', () => {
+  it('maps the refusal code to a localized label', () => {
+    const err = new PortalApiError(400, 'token.codex_search_mode_invalid', 'raw');
+    expect(formatPortalError(err, messages.en)).toBe(
+      'token.codex_search_mode_invalid: The Codex web search mode must be automatic, gateway, OpenAI, or off.',
+    );
+    expect(formatPortalError(err, messages.de)).toBe(
+      `token.codex_search_mode_invalid: ${messages.de.errorTokenCodexSearchModeInvalid}`,
+    );
+  });
+});

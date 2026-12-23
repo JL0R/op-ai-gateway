@@ -247,6 +247,11 @@ type TokenRecord struct {
 	// api_tokens.codex_image_target without a foreign key, so a deleted mapping
 	// lapses instead of being cleared; an empty value is read as auto.
 	CodexImageTarget string
+	// CodexSearchMode says who answers this token's Codex web search: auto
+	// (OpenAI for subscription models, otherwise the gateway), gateway, vendor
+	// (the OpenAI subscription backend) or off. Stored as
+	// api_tokens.codex_search_mode; an empty value is read as auto.
+	CodexSearchMode string
 }
 
 // UserUIPreference is one per-user UI preference: an opaque JSON value stored

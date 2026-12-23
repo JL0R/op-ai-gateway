@@ -136,18 +136,20 @@ type ServiceTokenDTO struct {
 	HostedWebSearchServerID string `json:"hosted_web_search_server_id"`
 	HostedWebSearchActive   bool   `json:"hosted_web_search_active"`
 	// The Codex image target, as on TokenDTO.
-	CodexImageTarget       string     `json:"codex_image_target"`
-	CodexImageTargetActive bool       `json:"codex_image_target_active"`
-	ID                     string     `json:"id"`
-	ServiceID              string     `json:"service_id"`
-	Name                   string     `json:"name"`
-	SecretPrefix           string     `json:"secret_prefix"`
-	Status                 string     `json:"status"`
-	Scopes                 []string   `json:"scopes"`
-	ExpiresAt              *time.Time `json:"expires_at"`
-	LastUsedAt             *time.Time `json:"last_used_at"`
-	CreatedAt              time.Time  `json:"created_at"`
-	ModelOverride          string     `json:"model_override"`
+	CodexImageTarget       string `json:"codex_image_target"`
+	CodexImageTargetActive bool   `json:"codex_image_target_active"`
+	// The Codex web search mode, as on TokenDTO.
+	CodexSearchMode string     `json:"codex_search_mode"`
+	ID              string     `json:"id"`
+	ServiceID       string     `json:"service_id"`
+	Name            string     `json:"name"`
+	SecretPrefix    string     `json:"secret_prefix"`
+	Status          string     `json:"status"`
+	Scopes          []string   `json:"scopes"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	LastUsedAt      *time.Time `json:"last_used_at"`
+	CreatedAt       time.Time  `json:"created_at"`
+	ModelOverride   string     `json:"model_override"`
 	// ModelOverrideMap rows carry the same object shape as TokenDTO's — see
 	// there; a client that reads and writes a token back keeps both switches.
 	ModelOverrideMap map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
@@ -206,7 +208,9 @@ type CreateServiceTokenRequest struct {
 	HostedWebSearchServerID *string `json:"hosted_web_search_server_id"`
 	// CodexImageTarget: absent or "" = auto; otherwise auto, off or mapping:<id>
 	// naming an image mapping the service can reach.
-	CodexImageTarget *string                            `json:"codex_image_target"`
+	CodexImageTarget *string `json:"codex_image_target"`
+	// CodexSearchMode: absent or "" = auto; otherwise auto, gateway, vendor or off.
+	CodexSearchMode  *string                            `json:"codex_search_mode"`
 	Name             string                             `json:"name"`
 	ExpiresAt        *time.Time                         `json:"expires_at"`
 	ModelOverride    string                             `json:"model_override"`
@@ -264,7 +268,9 @@ type UpdateServiceTokenRequest struct {
 	// HostedWebSearchServerID: nil keeps the stored value, "" clears it.
 	HostedWebSearchServerID *string `json:"hosted_web_search_server_id,omitempty"`
 	// CodexImageTarget: nil keeps the stored value, "" returns it to auto.
-	CodexImageTarget *string                             `json:"codex_image_target,omitempty"`
+	CodexImageTarget *string `json:"codex_image_target,omitempty"`
+	// CodexSearchMode: nil keeps the stored value, "" returns it to auto.
+	CodexSearchMode  *string                             `json:"codex_search_mode,omitempty"`
 	Name             *string                             `json:"name,omitempty"`
 	ModelOverride    *string                             `json:"model_override,omitempty"`
 	ModelOverrideMap *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
@@ -888,6 +894,10 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
 	}
+	codexSearch, err := prepareCodexSearchMode(store.TokenRecord{}, req.CodexSearchMode)
+	if err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
 	now := s.clock().UTC()
 	secret, err := s.secretGenerator()
 	if err != nil {
@@ -926,6 +936,7 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 		McpAccess:                    mcpUpd.access,
 		HostedWebSearchServerID:      hostedWS,
 		CodexImageTarget:             codexImage,
+		CodexSearchMode:              codexSearch,
 	}
 	if err := s.tokens.CreatePlainToken(ctx, record, secret); err != nil {
 		return CreateServiceTokenResponse{}, err
@@ -1062,6 +1073,11 @@ func (s *Service) UpdateServiceToken(ctx context.Context, principal auth.Token, 
 		return ServiceTokenDTO{}, err
 	}
 	record.CodexImageTarget = codexImage
+	codexSearch, err := prepareCodexSearchMode(record, req.CodexSearchMode)
+	if err != nil {
+		return ServiceTokenDTO{}, err
+	}
+	record.CodexSearchMode = codexSearch
 	record.UpdatedAt = s.clock().UTC()
 	if err := s.tokens.UpdateTokenMetadata(ctx, record); err != nil {
 		return ServiceTokenDTO{}, err
@@ -1434,6 +1450,7 @@ func (s *Service) serviceTokenDTO(ctx context.Context, record store.TokenRecord)
 	return ServiceTokenDTO{
 		CodexImageTarget:             codexImageTargetOrAuto(record.CodexImageTarget),
 		CodexImageTargetActive:       codexImageActive,
+		CodexSearchMode:              codexSearchModeOrAuto(record.CodexSearchMode),
 		HostedWebSearchServerID:      record.HostedWebSearchServerID,
 		HostedWebSearchActive:        mcp.hostedActive,
 		McpAccess:                    mcp.access,

@@ -1749,6 +1749,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         log_communication: true,
         secret: true,
         codex_image_target: 'auto',
+        codex_search_mode: 'auto',
       });
 
       // The dialog closes, the row shows the new name, no secret reveal opens.

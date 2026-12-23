@@ -123,6 +123,10 @@ type Token struct {
 	// refuses it. Whether a mapping:<id> target still resolves is checked when it
 	// is used.
 	CodexImageTarget string
+	// CodexSearchMode mirrors the token record's Codex web search setting: who
+	// answers POST /alpha/search. "" or auto = OpenAI for subscription models,
+	// otherwise the gateway; gateway, vendor and off force one answer.
+	CodexSearchMode string
 }
 
 // The values of Token.McpAccess.

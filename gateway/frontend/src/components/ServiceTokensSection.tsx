@@ -76,6 +76,7 @@ import {
   codexImageDraftFromToken,
   imageMappingLoader,
 } from './TokenCodexImageField';
+import { TokenCodexSearchField, codexSearchDraftFromToken } from './TokenCodexSearchField';
 
 const serviceTokenStatusLabelByKey: Record<string, MessageKey> = {
   active: 'statusActive',
@@ -220,6 +221,7 @@ export function ServiceTokensSection({
   const [tokenMcpDraft, setTokenMcpDraft] = useState<McpAccessDraft>(emptyMcpAccessDraft);
   const [tokenHostedWebSearch, setTokenHostedWebSearch] = useState('');
   const [tokenCodexImage, setTokenCodexImage] = useState('auto');
+  const [tokenCodexSearch, setTokenCodexSearch] = useState('auto');
   const [tokenBusy, setTokenBusy] = useState(false);
   const tokenOverrideRowsInvalid = overrideRowsInvalid(tokenOverrideRows);
   // Vendor access (flag-gated, see vendorAccountsEnabled): the explicit per-account
@@ -278,6 +280,7 @@ export function ServiceTokensSection({
     setTokenMcpDraft(emptyMcpAccessDraft);
     setTokenHostedWebSearch('');
     setTokenCodexImage('auto');
+    setTokenCodexSearch('auto');
     setTokenVaEntries([]);
     setVendorAccounts(null);
     setEditingToken(null);
@@ -312,6 +315,7 @@ export function ServiceTokensSection({
     setTokenMcpDraft(mcpAccessDraftFromToken(row));
     setTokenHostedWebSearch(hostedWebSearchDraftFromToken(row));
     setTokenCodexImage(codexImageDraftFromToken(row));
+    setTokenCodexSearch(codexSearchDraftFromToken(row));
     // A token without vendor_access (the strict default) reads as no access.
     setTokenVaEntries((row.vendor_access?.accounts ?? []).map(vendorAccessEntryState));
     setVendorAccounts(null);
@@ -362,6 +366,7 @@ export function ServiceTokensSection({
       log_communication: tokenLogCommunication,
       secret: tokenSecretFlag,
       codex_image_target: tokenCodexImage,
+      codex_search_mode: tokenCodexSearch,
       ...(mcpEnabled
         ? {
             ...mcpAccessRequest(tokenMcpDraft),
@@ -418,6 +423,7 @@ export function ServiceTokensSection({
           ? { hosted_web_search_server_id: tokenHostedWebSearch }
           : {}),
         ...(tokenCodexImage === 'auto' ? {} : { codex_image_target: tokenCodexImage }),
+        ...(tokenCodexSearch === 'auto' ? {} : { codex_search_mode: tokenCodexSearch }),
       });
       setTokens((current) => [resp.token, ...current]);
       onTokenCountChanged?.(1);
@@ -858,6 +864,12 @@ export function ServiceTokensSection({
               onChange={setTokenCodexImage}
               loadImageMappings={loadImageMappings}
               token={editingToken ?? undefined}
+            />
+            <TokenCodexSearchField
+              t={t}
+              idPrefix="service-token"
+              value={tokenCodexSearch}
+              onChange={setTokenCodexSearch}
             />
           </DialogContent>
           <DialogActions>

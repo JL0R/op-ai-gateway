@@ -1592,18 +1592,21 @@ type TokenDTO struct {
 	// CodexImageTargetActive is false only when a mapping:<id> target no longer
 	// resolves (the mapping is gone, lost its image capability or is out of the
 	// owner's reach); requests then get the normal no-route error.
-	CodexImageTarget       string     `json:"codex_image_target"`
-	CodexImageTargetActive bool       `json:"codex_image_target_active"`
-	ID                     string     `json:"id"`
-	Name                   string     `json:"name"`
-	SecretPrefix           string     `json:"secret_prefix"`
-	SecretHash             string     `json:"-"`
-	Status                 string     `json:"status"`
-	Scopes                 []string   `json:"scopes"`
-	ExpiresAt              *time.Time `json:"expires_at"`
-	LastUsedAt             *time.Time `json:"last_used_at"`
-	CreatedAt              time.Time  `json:"created_at"`
-	ModelOverride          string     `json:"model_override"`
+	CodexImageTarget       string `json:"codex_image_target"`
+	CodexImageTargetActive bool   `json:"codex_image_target_active"`
+	// CodexSearchMode is who answers the token's Codex web search: auto, gateway,
+	// vendor or off, kept as stored.
+	CodexSearchMode string     `json:"codex_search_mode"`
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	SecretPrefix    string     `json:"secret_prefix"`
+	SecretHash      string     `json:"-"`
+	Status          string     `json:"status"`
+	Scopes          []string   `json:"scopes"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	LastUsedAt      *time.Time `json:"last_used_at"`
+	CreatedAt       time.Time  `json:"created_at"`
+	ModelOverride   string     `json:"model_override"`
 	// ModelOverrideMap maps a requested model name -> the rule for it (takes
 	// precedence over ModelOverride, which is the catch-all). Empty = none. The
 	// wire shape of a row is the object {"to","offer","hide_target"}: the two
@@ -1739,7 +1742,9 @@ type CreateTokenRequest struct {
 	// HostedWebSearchServerID: absent or "" = off; otherwise a granted web search server.
 	HostedWebSearchServerID *string `json:"hosted_web_search_server_id"`
 	// CodexImageTarget: absent or "" = auto; otherwise auto, off or mapping:<id>.
-	CodexImageTarget *string                            `json:"codex_image_target"`
+	CodexImageTarget *string `json:"codex_image_target"`
+	// CodexSearchMode: absent or "" = auto; otherwise auto, gateway, vendor or off.
+	CodexSearchMode  *string                            `json:"codex_search_mode"`
 	Name             string                             `json:"name"`
 	Scopes           []string                           `json:"scopes"`
 	ExpiresAt        *time.Time                         `json:"expires_at"`
@@ -1816,7 +1821,9 @@ type UpdateTokenRequest struct {
 	// HostedWebSearchServerID: nil keeps the stored value, "" clears it.
 	HostedWebSearchServerID *string `json:"hosted_web_search_server_id,omitempty"`
 	// CodexImageTarget: nil keeps the stored value, "" returns it to auto.
-	CodexImageTarget *string                             `json:"codex_image_target,omitempty"`
+	CodexImageTarget *string `json:"codex_image_target,omitempty"`
+	// CodexSearchMode: nil keeps the stored value, "" returns it to auto.
+	CodexSearchMode  *string                             `json:"codex_search_mode,omitempty"`
 	Name             *string                             `json:"name,omitempty"`
 	Scopes           *[]string                           `json:"scopes,omitempty"`
 	Status           *string                             `json:"status,omitempty"`
@@ -2596,6 +2603,10 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 	if err != nil {
 		return CreateTokenResponse{}, err
 	}
+	codexSearch, err := prepareCodexSearchMode(store.TokenRecord{}, req.CodexSearchMode)
+	if err != nil {
+		return CreateTokenResponse{}, err
+	}
 	now := s.clock().UTC()
 	secret, err := s.secretGenerator()
 	if err != nil {
@@ -2638,6 +2649,7 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 		AgentAccess:                  agentUpd.access,
 		HostedWebSearchServerID:      hostedWS,
 		CodexImageTarget:             codexImage,
+		CodexSearchMode:              codexSearch,
 	}
 	if req.ClaudeCodeUsageDisplay {
 		secret = claudeCodeTokenSecret(secret)
@@ -2862,6 +2874,11 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 		return TokenDTO{}, err
 	}
 	record.CodexImageTarget = codexImage
+	codexSearch, err := prepareCodexSearchMode(record, req.CodexSearchMode)
+	if err != nil {
+		return TokenDTO{}, err
+	}
+	record.CodexSearchMode = codexSearch
 	record.UpdatedAt = s.clock().UTC()
 	if err := s.tokens.UpdateTokenMetadata(ctx, record); err != nil {
 		return TokenDTO{}, err
@@ -6982,6 +6999,7 @@ func (s *Service) authTokenFromRecord(ctx context.Context, record store.TokenRec
 		AgentAccess:                    record.AgentAccess,
 		HostedWebSearchServerID:        record.HostedWebSearchServerID,
 		CodexImageTarget:               record.CodexImageTarget,
+		CodexSearchMode:                record.CodexSearchMode,
 	}
 }
 
@@ -7004,6 +7022,7 @@ func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) (Token
 	return TokenDTO{
 		CodexImageTarget:               codexImageTargetOrAuto(record.CodexImageTarget),
 		CodexImageTargetActive:         codexImageActive,
+		CodexSearchMode:                codexSearchModeOrAuto(record.CodexSearchMode),
 		AgentAccess:                    agents.access,
 		AgentTemplateIDs:               agents.templateIDs,
 		VaultEntryIDs:                  agents.vaultIDs,

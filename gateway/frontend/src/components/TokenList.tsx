@@ -78,6 +78,7 @@ import {
   codexImageDraftFromToken,
   imageMappingLoader,
 } from './TokenCodexImageField';
+import { TokenCodexSearchField, codexSearchDraftFromToken } from './TokenCodexSearchField';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
 import type { RowAction } from './shared/RowActionsMenu';
@@ -281,6 +282,7 @@ export function TokenList({
   const [agentDraft, setAgentDraft] = useState<AgentAccessDraft>(emptyAgentAccessDraft);
   const [hostedWebSearch, setHostedWebSearch] = useState('');
   const [codexImage, setCodexImage] = useState('auto');
+  const [codexSearch, setCodexSearch] = useState('auto');
   // Project attribution (spec: 2026-08-08-projects-design.md §6): "" = no project.
   // The picker's options are the caller's own eligible projects (api.myProjects()),
   // loaded lazily each time the form opens (create/edit) with a latest-wins guard
@@ -420,6 +422,7 @@ export function TokenList({
     setAgentDraft(emptyAgentAccessDraft);
     setHostedWebSearch('');
     setCodexImage('auto');
+    setCodexSearch('auto');
     setProjectId('');
     setVaDraft(emptyVendorAccessDraft());
     setVendorAccounts(null);
@@ -464,6 +467,7 @@ export function TokenList({
     setAgentDraft(agentAccessDraftFromToken(row));
     setHostedWebSearch(hostedWebSearchDraftFromToken(row));
     setCodexImage(codexImageDraftFromToken(row));
+    setCodexSearch(codexSearchDraftFromToken(row));
     setProjectId(row.project_id ?? '');
     // A token without vendor_access (the strict default) reads as no access.
     setVaDraft(vendorAccessDraftFromDTO(row.vendor_access));
@@ -510,6 +514,7 @@ export function TokenList({
         ...(agentsEnabled ? agentAccessRequest(agentDraft) : {}),
         ...(mcpEnabled && hostedWebSearch ? { hosted_web_search_server_id: hostedWebSearch } : {}),
         ...(codexImage === 'auto' ? {} : { codex_image_target: codexImage }),
+        ...(codexSearch === 'auto' ? {} : { codex_search_mode: codexSearch }),
       });
       setTokens((current) => [response.token, ...current]);
       setCreatedSecret(response.secret);
@@ -547,6 +552,7 @@ export function TokenList({
       body.secret = secret;
       body.project_id = projectId;
       body.codex_image_target = codexImage;
+      body.codex_search_mode = codexSearch;
       if (agentsEnabled) Object.assign(body, agentAccessRequest(agentDraft));
       if (mcpEnabled) {
         Object.assign(body, mcpAccessRequest(mcpDraft));
@@ -1071,6 +1077,12 @@ export function TokenList({
               onChange={setCodexImage}
               loadImageMappings={loadImageMappings}
               token={editing ? mode.edit : undefined}
+            />
+            <TokenCodexSearchField
+              t={t}
+              idPrefix="token"
+              value={codexSearch}
+              onChange={setCodexSearch}
             />
             {agentsEnabled && api.usableAgentTemplates && api.myVaultEntries && (
               <TokenAgentAccessField

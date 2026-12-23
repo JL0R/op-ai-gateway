@@ -292,6 +292,7 @@ var agentTokenErrRows = []errRow{
 // codexImageTokenErrRows are the refusals of a token's codex_image_target; user
 // and service tokens share them.
 var codexImageTokenErrRows = []errRow{
+	{err: portal.ErrTokenCodexSearchModeInvalid, status: http.StatusBadRequest, code: "token.codex_search_mode_invalid", msg: "codex_search_mode must be auto, gateway, vendor or off"},
 	{err: portal.ErrTokenCodexImageTargetInvalid, status: http.StatusBadRequest, code: "token.codex_image_target_invalid", msg: "codex_image_target must be auto, off or mapping:<id>"},
 	{err: portal.ErrTokenCodexImageMappingInvalid, status: http.StatusBadRequest, code: "token.codex_image_mapping_invalid", msg: "codex_image_target must name an image mapping the token owner can use"},
 }

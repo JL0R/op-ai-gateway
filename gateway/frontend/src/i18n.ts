@@ -6620,6 +6620,13 @@ const de = {
   tokenCodexImageLapsed: 'nicht aktiv',
   tokenCodexImageLapsedNote:
     'Das gespeicherte Bildmodell ist deaktiviert, gelöscht oder nicht mehr erlaubt; Bildanfragen von Codex schlagen derzeit fehl.',
+  tokenCodexSearchLabel: 'Codex-Websuche',
+  tokenCodexSearchNote:
+    'Wer die eigenständige Websuche von Codex beantwortet. Automatisch: OpenAI bei Abo-Modellen, sonst das Gateway.',
+  tokenCodexSearchAuto: 'Automatisch (OpenAI sucht bei Abo-Modellen, sonst das Gateway)',
+  tokenCodexSearchGateway: 'Gateway-Websuche',
+  tokenCodexSearchVendor: 'OpenAI',
+  tokenCodexSearchOff: 'Aus',
   tokenMcpEffectiveTitle: 'Derzeit nutzbar',
   tokenMcpEffectiveEmpty: 'Derzeit kein Server nutzbar.',
   tokenMcpCallsShow: 'Letzte MCP-Aufrufe anzeigen',
@@ -6679,6 +6686,8 @@ const de = {
     'Das Ziel der Codex-Bildgenerierung muss Automatisch, Aus oder ein Bildmodell sein.',
   errorTokenCodexImageMappingInvalid:
     'Das gewählte Bildmodell steht dem Inhaber dieses Tokens nicht zur Verfügung.',
+  errorTokenCodexSearchModeInvalid:
+    'Der Modus der Codex-Websuche muss Automatisch, Gateway, OpenAI oder Aus sein.',
   errorMcpRequestFailed: 'Die MCP-Anfrage ist fehlgeschlagen.',
   errorMcpModuleCheckFailed: 'Der Zustand des MCP-Moduls konnte nicht gelesen werden.',
   errorMcpLimitInvalid: 'Das Limit muss eine positive ganze Zahl sein.',
@@ -13027,6 +13036,14 @@ const en: PortalMessages = {
   tokenCodexImageLapsed: 'not active',
   tokenCodexImageLapsedNote:
     'The stored image model is disabled, deleted or no longer allowed; image requests from Codex currently fail.',
+  tokenCodexSearchLabel: 'Codex web search',
+  tokenCodexSearchNote:
+    "Who answers Codex's standalone web search. Automatic: OpenAI for subscription models, otherwise the gateway.",
+  tokenCodexSearchAuto:
+    'Automatic (OpenAI searches for subscription models, otherwise the gateway)',
+  tokenCodexSearchGateway: 'Gateway web search',
+  tokenCodexSearchVendor: 'OpenAI',
+  tokenCodexSearchOff: 'Off',
   tokenMcpEffectiveTitle: 'Currently usable',
   tokenMcpEffectiveEmpty: 'No server is usable right now.',
   tokenMcpCallsShow: 'Show recent MCP calls',
@@ -13084,6 +13101,8 @@ const en: PortalMessages = {
     'The Codex image target must be automatic, off, or an image mapping.',
   errorTokenCodexImageMappingInvalid:
     "The selected image mapping is not available to this token's owner.",
+  errorTokenCodexSearchModeInvalid:
+    'The Codex web search mode must be automatic, gateway, OpenAI, or off.',
   errorMcpRequestFailed: 'The MCP request failed.',
   errorMcpModuleCheckFailed: 'The state of the MCP module could not be read.',
   errorMcpLimitInvalid: 'The limit must be a positive whole number.',

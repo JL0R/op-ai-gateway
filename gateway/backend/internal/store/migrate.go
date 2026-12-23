@@ -196,6 +196,7 @@ var migrations = []migration{
 	{version: 160, name: "chat_groups", up: migration160Up},
 	{version: 161, name: "server_files_allowed", up: migration161Up},
 	{version: 162, name: "token_codex_image_target", up: migration162Up},
+	{version: 163, name: "token_codex_search_mode", up: migration163Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7045,4 +7046,15 @@ func migration161Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // migration re-runnable.
 func migration162Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "api_tokens", "codex_image_target text not null default 'auto'")
+}
+
+// migration163Up adds api_tokens.codex_search_mode: who answers Codex's
+// standalone web search (POST /alpha/search) for this token. auto lets OpenAI
+// search for subscription models and the gateway for the rest, so every existing
+// token keeps a sensible behaviour; gateway forces the gateway's hosted web
+// search, vendor the OpenAI subscription backend, off refuses the call. The
+// value is a closed enum, so there is no foreign key to lapse.
+// addColumnIfMissing keeps the migration re-runnable.
+func migration163Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "api_tokens", "codex_search_mode text not null default 'auto'")
 }

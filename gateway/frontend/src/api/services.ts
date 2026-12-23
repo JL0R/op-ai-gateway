@@ -137,6 +137,8 @@ export type ServiceTokenDTO = {
   // Codex image target, identical in meaning to PortalToken's.
   codex_image_target?: string;
   codex_image_target_active?: boolean;
+  // Codex web search mode, identical in meaning to PortalToken's.
+  codex_search_mode?: string;
 };
 
 export type CreateServiceTokenRequest = {
@@ -179,6 +181,8 @@ export type CreateServiceTokenRequest = {
   hosted_web_search_server_id?: string;
   // "auto" | "mapping:<id>" | "off" (see PortalToken); on an update omitted = keep.
   codex_image_target?: string;
+  // "auto" | "gateway" | "vendor" | "off"; on an update omitted = keep.
+  codex_search_mode?: string;
 };
 
 // The field-level update of a service token (#421, PATCH): every field is

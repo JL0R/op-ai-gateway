@@ -159,6 +159,8 @@ export type PortalToken = {
   // while a mapping:<id> no longer resolves for the owner; the value is kept.
   codex_image_target?: string;
   codex_image_target_active?: boolean;
+  // Who answers Codex's web search: "auto" | "gateway" | "vendor" | "off".
+  codex_search_mode?: string;
 };
 
 export type CreateTokenRequest = {
@@ -210,6 +212,8 @@ export type CreateTokenRequest = {
   hosted_web_search_server_id?: string;
   // "auto" | "mapping:<id>" | "off"; omitted = auto.
   codex_image_target?: string;
+  // "auto" | "gateway" | "vendor" | "off"; omitted = auto.
+  codex_search_mode?: string;
 };
 
 export type CreateTokenResponse = {
@@ -263,6 +267,7 @@ export type UpdateTokenRequest = {
   hosted_web_search_server_id?: string;
   // Omitted = keep the stored value.
   codex_image_target?: string;
+  codex_search_mode?: string;
 };
 
 export function tokensApi(fetcher: Fetcher) {
