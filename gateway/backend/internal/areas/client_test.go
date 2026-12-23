@@ -542,9 +542,11 @@ func TestTreeReloadsAfterTruncation(t *testing.T) {
 	ctx := context.Background()
 	mustWrite(t, b, "/a.txt", []byte("a"), WriteOptions{})
 	mustWrite(t, b, "/b.txt", []byte("b"), WriteOptions{})
-	if got := listPaths(t, a, "/"); len(got) != 2 {
-		t.Fatalf("initial %v", got)
+	initial := listPaths(t, a, "/")
+	if len(initial) != 2 {
+		t.Fatalf("initial %v", initial)
 	}
+	old := strings.Join(initial, "\n")
 	// A falls behind; meanwhile the area changes and is compacted past A.
 	env.fake.hold(true)
 	mustWrite(t, b, "/c.txt", []byte("c"), WriteOptions{})
@@ -555,21 +557,28 @@ func TestTreeReloadsAfterTruncation(t *testing.T) {
 	if err != nil || seq != env.fake.headSeq() {
 		t.Fatalf("checkpoint at %d: %v", seq, err)
 	}
+	atCheckpoint := strings.Join(listPaths(t, b, "/"), "\n")
+	// Counted before the compaction: A's subscription may already reload in the
+	// window before d.txt is written.
+	ckptBefore := env.fake.checkpointReads()
 	env.fake.compact(seq, sealed)
 	mustWrite(t, b, "/d.txt", []byte("d"), WriteOptions{}) // after the checkpoint
-	ckptBefore := env.fake.checkpointReads()
 	env.fake.hold(false)
 
 	want := strings.Join(listPaths(t, b, "/"), "\n")
+	// Never a partial state: A shows only a state the area really had -- its old
+	// tree, the checkpoint's (A's subscription may reload in the window between
+	// the compaction and the write of d.txt, at the head of that moment), or the
+	// full new one.
+	states := []string{old, atCheckpoint, want}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		got := strings.Join(listPaths(t, a, "/"), "\n")
 		if got == want {
 			break
 		}
-		// Never a partial state: A shows either its old tree or the full new one.
-		if old := 2; strings.Count(got, "\n")+1 != old || !strings.Contains(got, "/a.txt") {
-			t.Fatalf("partial tree:\n%s\nwant\n%s", got, want)
+		if !slices.Contains(states, got) {
+			t.Fatalf("partial tree:\n%s\nwant one of\n%s", got, strings.Join(states, "\n--\n"))
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("A did not reload:\n%s\nwant\n%s", got, want)
@@ -582,6 +591,57 @@ func TestTreeReloadsAfterTruncation(t *testing.T) {
 	// A fresh client loads from the checkpoint plus the journal after it.
 	if got := strings.Join(listPaths(t, env.client(false), "/"), "\n"); got != want {
 		t.Fatalf("fresh client:\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestTreeReloadInCompactionWindowIsComplete pins what A of the test above may
+// show when it reloads between a compaction and the next write: the complete
+// state at the checkpoint (the head of that moment), never a mix of its old
+// tree and the new one, and then the later write once the stream delivers it.
+func TestTreeReloadInCompactionWindowIsComplete(t *testing.T) {
+	env := newTestEnv(t)
+	a, b := env.client(false), env.client(true)
+	ctx := context.Background()
+	mustWrite(t, b, "/a.txt", []byte("a"), WriteOptions{})
+	mustWrite(t, b, "/b.txt", []byte("b"), WriteOptions{})
+	if got := listPaths(t, a, "/"); len(got) != 2 {
+		t.Fatalf("initial %v", got)
+	}
+	env.fake.hold(true)
+	mustWrite(t, b, "/c.txt", []byte("c"), WriteOptions{})
+	if err := b.Delete(ctx, testAreaID, "/a.txt", "", "bob"); err != nil {
+		t.Fatal(err)
+	}
+	seq, sealed, err := b.checkpoint(ctx, testAreaID)
+	if err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	atCheckpoint := strings.Join(listPaths(t, b, "/"), "\n")
+	env.fake.compact(seq, sealed)
+
+	// A reloads now, in the window (its journal is gone: the refresh drops the
+	// tree and loads the checkpoint plus the journal after it, still empty).
+	syncTree(t, a)
+	if got := strings.Join(listPaths(t, a, "/"), "\n"); got != atCheckpoint {
+		t.Fatalf("reload in the window:\n%s\nwant the checkpoint state\n%s", got, atCheckpoint)
+	}
+
+	mustWrite(t, b, "/d.txt", []byte("d"), WriteOptions{})
+	env.fake.hold(false)
+	want := strings.Join(listPaths(t, b, "/"), "\n")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := strings.Join(listPaths(t, a, "/"), "\n")
+		if got == want {
+			return
+		}
+		if got != atCheckpoint {
+			t.Fatalf("partial tree:\n%s\nwant\n%s or\n%s", got, atCheckpoint, want)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("A did not catch up:\n%s\nwant\n%s", got, want)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
