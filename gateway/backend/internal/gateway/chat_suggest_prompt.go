@@ -78,9 +78,14 @@ func runeLen(s string) int { return len([]rune(s)) }
 
 // fitChatSuggestDraft trims the input to the fixed caps and, when the model's
 // context window is known (contextSize > 0 tokens), to what is left of it
-// after maxTokens of answer. History goes first (oldest turn first), then the
-// prefix is cut from its start; the suffix keeps at most a quarter of the
-// budget.
+// after maxTokens of answer. The budget in characters is
+//
+//	(contextSize - maxTokens) * chatSuggestCharsPerToken - chatSuggestFramingChars
+//
+// (never below 0) and covers history, prefix and suffix together. History goes
+// first (oldest turn first); if the rest still exceeds the budget, the suffix
+// is cut to a quarter of it and the prefix is cut from its start to what is
+// left.
 func fitChatSuggestDraft(in chatSuggestInput, contextSize, maxTokens int) chatSuggestDraft {
 	d := chatSuggestDraft{Suffix: headRunes(in.Suffix, chatSuggestSuffixMaxChars)}
 	if in.Prefix != nil {

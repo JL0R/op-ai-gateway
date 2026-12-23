@@ -6,6 +6,8 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"op-ai-gateway/internal/compat"
+	"op-ai-gateway/internal/inference"
 	"strings"
 	"testing"
 )
@@ -146,6 +148,32 @@ func TestLowestSuggestEffort(t *testing.T) {
 	} {
 		if got := lowestSuggestEffort(c.in); got != c.want {
 			t.Errorf("lowestSuggestEffort(%v) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestChatSuggestBodiesParse(t *testing.T) {
+	d := chatSuggestDraft{Prefix: "Ich möchte", Suffix: " gehen", History: []chatSuggestTurn{{"user", "hi"}, {"assistant", "hallo"}}}
+
+	fim, ierr := compat.ParseCompletionsRequest(chatSuggestFIMBody("m1", d))
+	if ierr != nil {
+		t.Fatalf("fim: %v", ierr)
+	}
+	if fim.Model != "m1" || fim.Prompt != "User: hi\n\nAssistant: hallo\n\nUser: Ich möchte" || fim.Suffix != " gehen" ||
+		fim.MaxTokens == nil || *fim.MaxTokens != chatSuggestFIMMaxTokens {
+		t.Fatalf("fim = %+v", fim)
+	}
+
+	for _, effort := range []string{"", "low"} {
+		req, err := compat.ParseOpenAIChatCompletions(chatSuggestChatBody("m1", d, effort))
+		if err != nil {
+			t.Fatalf("chat effort %q: %v", effort, err)
+		}
+		if req.Model != "m1" || len(req.Messages) != 2 || req.Messages[0].Role != inference.RoleSystem ||
+			req.Messages[1].Role != inference.RoleUser ||
+			req.MaxTokens != chatSuggestChatMaxTokens ||
+			req.Messages[0].Content[0].Text != chatSuggestSystemPrompt || req.ReasoningEffort != effort {
+			t.Fatalf("chat effort %q: %+v", effort, req)
 		}
 	}
 }
