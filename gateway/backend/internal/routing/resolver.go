@@ -65,6 +65,11 @@ var (
 	// did. Maps to HTTP 503 like ErrNoHealthyHost, since the condition is the voice's
 	// servers being down, which a retry can cure.
 	ErrVoiceUnavailable = errors.New("routing.voice_unavailable")
+	// ErrNoLoadedInstance: a loaded-only request (inference.Request.LoadedOnly) found no
+	// instance that has the model loaded and can take it now -- none loaded, the loaded
+	// state unknown, or every loaded one at its cap or unusable. Answered at once: such a
+	// request never parks, signals demand or goes to a cold instance. Maps to HTTP 409.
+	ErrNoLoadedInstance = errors.New("routing.no_loaded_instance")
 )
 
 // errAllAtCapacity is an INTERNAL sentinel from selectCandidate: every candidate is at its
@@ -917,8 +922,10 @@ func (r *Resolver) Resolve(ctx context.Context, token auth.Token, req inference.
 	//     below, because resolveStandard returns ErrNoModelRoute at each of them).
 	// A request with SkipVendorAccounts (the gateway's re-resolve after the
 	// principal's vendor cost budget is used up) considers no vendor account at
-	// all, in either mode: only the self-hosted/shared path below.
-	if req.SkipVendorAccounts {
+	// all, in either mode: only the self-hosted/shared path below. A loaded-only
+	// request (inference.Request.LoadedOnly) skips them the same way: a vendor
+	// account has no instance the gateway knows to hold the model.
+	if req.SkipVendorAccounts || req.LoadedOnly {
 		return r.resolveStandard(ctx, token, req, apiFlavor, now)
 	}
 	// credits collects the Copilot accounts the vendor step skips as exhausted
@@ -1027,7 +1034,10 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 	// start is when this request's admission began: the queue deadline below counts from
 	// it however long the pinned pass waited before handing the request on.
 	start := admissionStart(req, now)
-	if token.ID != "" && req.RequiredVoice == "" {
+	// A loaded-only request takes no pin either: the pinned server may not hold the
+	// model, and serving there may park or signal demand (selectPinned). It is no turn
+	// of the conversation the pin keeps together, so it writes none below.
+	if token.ID != "" && req.RequiredVoice == "" && !req.LoadedOnly {
 		target, ok, err := r.resolveAffinity(ctx, token, key, req, now)
 		switch {
 		case errors.Is(err, errPinnedInstancesGone):
@@ -1149,8 +1159,18 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 		// be offered, on its next turn, an instance that started while it waited. The
 		// capacity filter in selectCandidate therefore judges this turn's instances.
 		turn := expandInstances(ctx, candidates, r.instances)
+		// A loaded-only request selects among the loaded instances alone, and is refused
+		// where a request would otherwise park, be served over a cap or not at all.
+		if req.LoadedOnly {
+			if turn = r.loadedPool(turn); len(turn) == 0 {
+				return Target{}, ErrNoLoadedInstance
+			}
+		}
 		selected, ok, err := r.selectCandidate(ctx, turn, req, now)
 		var ac *atCapacityError
+		if req.LoadedOnly && (errors.As(err, &ac) || (err == nil && !ok)) {
+			return Target{}, ErrNoLoadedInstance
+		}
 		if neverParks(req) && errors.As(err, &ac) {
 			selected, ok, err = r.selectWithoutParking(ctx, ac, req.Model, audioRequest(req), now)
 			if d := ac.overflowDemand(selected); ok && d != nil {
@@ -1208,7 +1228,7 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 		// the pinned mapping's own on the pinned server, so that refresh cannot
 		// repoint the client at another server or model. It just is not "guarded"
 		// the way these two pin-creating writes are.
-		if !keepPin && token.ID != "" && selected.Application.AffinityTTLSeconds > 0 && len(req.RequiredCapabilities) == 0 {
+		if !keepPin && !req.LoadedOnly && token.ID != "" && selected.Application.AffinityTTLSeconds > 0 && len(req.RequiredCapabilities) == 0 {
 			if err := r.store.UpsertAffinity(ctx, RouteAffinity{
 				ID:            affinityID(key),
 				APITokenID:    token.ID,
@@ -1837,6 +1857,13 @@ func (r *Resolver) resolveServerOverride(ctx context.Context, token auth.Token, 
 	if !r.overrideServes(pinned.Server, pinned.Application.ID, req) {
 		return Target{}, ErrServerOverrideServerUnavailable
 	}
+	if req.LoadedOnly {
+		c, err := r.selectLoadedPinned(ctx, pinned, req, now)
+		if err != nil {
+			return Target{}, err
+		}
+		return r.targetFrom(ctx, c, apiFlavor)
+	}
 	c, _, err := r.selectPinned(ctx, pinned, req, req.PreferredInstanceKey, now, r.overrideServesNow(pinned, req))
 	if errors.Is(err, errPinnedInstancesGone) {
 		return Target{}, ErrNoHealthyHost
@@ -1845,6 +1872,28 @@ func (r *Resolver) resolveServerOverride(ctx context.Context, token auth.Token, 
 		return Target{}, err
 	}
 	return r.targetFrom(ctx, c, apiFlavor)
+}
+
+// selectLoadedPinned is selectPinned for a loaded-only request
+// (inference.Request.LoadedOnly) on pinned's server: one turn over its instances that
+// have the model loaded (loadedPool) and are under their cap (underCap), never an
+// instance it already found gone, choosing as selectPinned does (pinnedChoice; a
+// mapping without instances is served as pinned). With none it is refused with
+// ErrNoLoadedInstance instead of parking, being served over a cap or signalling demand.
+func (r *Resolver) selectLoadedPinned(ctx context.Context, pinned MappingCandidate, req inference.Request, now time.Time) (MappingCandidate, error) {
+	turn := expandInstances(ctx, []MappingCandidate{pinned}, r.instances)
+	instanceCapable := turn[0].InstanceCapable
+	pool := slices.DeleteFunc(turn, func(c MappingCandidate) bool {
+		return slices.Contains(req.ExcludeInstanceKeys, InstanceKey(c.Mapping.ID, c.Instance))
+	})
+	free := r.underCapPool(r.loadedPool(pool), now, instanceCapable && r.liveSlots != nil && needsFreeLiveSlot(req))
+	switch {
+	case len(free) == 0:
+		return MappingCandidate{}, ErrNoLoadedInstance
+	case !instanceCapable:
+		return free[0], nil
+	}
+	return r.pinnedChoice(free, req.PreferredInstanceKey), nil
 }
 
 // overrideServesNow is the re-check selectPinned runs on an overridden request after
@@ -2763,7 +2812,9 @@ func (r *Resolver) selectClusterOnly(ctx context.Context, split clusterSplit, re
 		return MappingCandidate{}, false, nil
 	}
 	ac := (&atCapacityError{}).withCluster(split)
-	if r.admission != nil {
+	// A loaded-only request is handed the parking answer without a queue too, which its
+	// caller refuses (ErrNoLoadedInstance): it must not start a cluster.
+	if r.admission != nil || req.LoadedOnly {
 		return MappingCandidate{}, false, ac
 	}
 	sel, ok, err := r.selectWithoutParking(ctx, ac, req.Model, audioRequest(req), now)
@@ -2819,8 +2870,11 @@ func (r *Resolver) selectUnderCap(ctx context.Context, pool []MappingCandidate, 
 	preferred := r.preferredInstance(pool, req, now, judgeLive)
 	if r.activity != nil || r.instanceActivity != nil || judgeLive {
 		capped := r.underCapPool(pool, now, judgeLive)
-		if len(capped) == 0 {
-			if r.admission != nil {
+		switch {
+		case len(capped) == 0:
+			// A loaded-only request gets the parking answer without a queue too, and its
+			// caller refuses it (ErrNoLoadedInstance): it is never served over a cap.
+			if r.admission != nil || req.LoadedOnly {
 				// Every candidate is at its effective cap: let Resolve queue + retry (CP4)
 				// instead of failing open. Pinned requests never reach here (selectPinned
 				// serves them earlier, and queues only a pinned request that needs a free
@@ -2829,7 +2883,10 @@ func (r *Resolver) selectUnderCap(ctx context.Context, pool []MappingCandidate, 
 				return MappingCandidate{}, false, &atCapacityError{demand: instanceDemand(pool, req), pool: pool, instancePool: instancePool}
 			}
 			slog.Warn("capacity-cap filter empty; routing without it (all candidates at capacity)", "model", model)
-		} else if len(capped) < len(pool) {
+		case req.LoadedOnly:
+			// No fail-open onto the capped candidates for a loaded-only request either.
+			pool = capped
+		case len(capped) < len(pool):
 			if sel, ok, err := r.selectWithSwapProtection(ctx, capped, model, audio, now, preferred); err != nil || ok {
 				return sel, ok, err
 			}
@@ -2890,11 +2947,12 @@ func (r *Resolver) preferScored(ctx context.Context, pool []MappingCandidate, mo
 }
 
 // neverParks reports whether req must be answered without waiting in the admission
-// queue: a gate that only selects (inference.Request.NoPark) or a check-only resolve
-// (inference.Request.CheckOnly). Either is served from the capped pool when every
-// candidate is at its cap (selectWithoutParking).
+// queue: a gate that only selects (inference.Request.NoPark), a check-only resolve
+// (inference.Request.CheckOnly) or a loaded-only one (inference.Request.LoadedOnly).
+// The first two are served from the capped pool when every candidate is at its cap
+// (selectWithoutParking); a loaded-only request is refused before it gets there.
 func neverParks(req inference.Request) bool {
-	return req.NoPark || req.CheckOnly
+	return req.NoPark || req.CheckOnly || req.LoadedOnly
 }
 
 // signalOverflow hands the sink d for a request just served on a busy candidate where
@@ -2904,9 +2962,10 @@ func neverParks(req inference.Request) bool {
 // for room -- signalDemand does both for a parking request: the request is served now,
 // so no park turn will signal for it, and a selection that found no free instance is
 // demand already known. A check-only resolve signals nothing: the request it checks for
-// resolves, parks and signals on its own.
+// resolves, parks and signals on its own; nor does a loaded-only one, which must never
+// cause a load.
 func (r *Resolver) signalOverflow(req inference.Request, d DemandSignal) {
-	if r.demand == nil || req.CheckOnly {
+	if r.demand == nil || req.CheckOnly || req.LoadedOnly {
 		return
 	}
 	r.demand.Signal(d)
@@ -3130,6 +3189,23 @@ func (r *Resolver) swapProtected(c MappingCandidate, now time.Time) bool {
 		return true
 	}
 	return false
+}
+
+// loadedPool is the candidates of pool whose model is loaded on their instance
+// (modelLoadedOn), in pool's order, for a loaded-only request
+// (inference.Request.LoadedOnly). Unlike the loaded partition it is strict: without a
+// checker the loaded state is unknown, and no candidate counts as loaded.
+func (r *Resolver) loadedPool(pool []MappingCandidate) []MappingCandidate {
+	if r.loaded == nil {
+		return nil
+	}
+	out := make([]MappingCandidate, 0, len(pool))
+	for _, c := range pool {
+		if modelLoadedOn(r.loaded, c) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // modelLoadedOn reports whether the candidate's upstream model is currently loaded on
@@ -3896,7 +3972,13 @@ func (g groupResolve) walk() groupWalk {
 // requirement, and serving it from a member without it would be the wrong answer, not a
 // degraded one. When the members that offer it are all unusable the final no-healthy-host
 // is reported as ErrVoiceUnavailable (voiceScope.refine).
+//
+// A loaded-only request (inference.Request.LoadedOnly) is refused with ErrModelNotCapable
+// before any walk: a group is no model such a request may name.
 func (r *Resolver) resolveGroup(ctx context.Context, g groupResolve) (Target, error) {
+	if g.req.LoadedOnly {
+		return Target{}, ErrModelNotCapable
+	}
 	voice, err := r.groupVoiceScope(ctx, g)
 	if err != nil {
 		return Target{}, err
