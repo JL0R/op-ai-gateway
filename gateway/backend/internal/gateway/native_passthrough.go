@@ -258,6 +258,13 @@ func upstreamPath(target routing.Target, apiFlavor string, endpoint sessionEndpo
 		}
 		return wire.path(target)
 	}
+	// Codex's standalone web search is relayed only to a ChatGPT subscription
+	// backend, which serves it at {endpoint}/alpha/search (endpoint already ends
+	// in /backend-api/codex, no /v1). Like images it has no EndpointMode and no
+	// translate fallback, so it is answered before the mode lookup below.
+	if endpoint == endpointAlphaSearch {
+		return "/alpha/search"
+	}
 	// images has no EndpointMode to look up (see endpointModeFor's doc comment)
 	// and no translate fallback either, so it is answered here, before the
 	// mode lookup and the provider fallbacks below apply -- both of which
@@ -887,7 +894,8 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// session (the memo, parsed only when the session has an entry for the target).
 	// Step 2, the one retry on a recognised refusal, follows the upstream call below.
 	switchFlavor := rel.pfReq.APIFlavor
-	switchApplies := relayContentType == jsonContentType && isSwitchHistoryFlavor(switchFlavor)
+	// A web search body carries no replayed history, whatever flavor it resolved as.
+	switchApplies := relayContentType == jsonContentType && rel.endpoint != endpointAlphaSearch && isSwitchHistoryFlavor(switchFlavor)
 	switchClass := switchTargetClassOf(rel.target)
 	useSwitchMemo := switchApplies && s.switchMemo != nil && si.ClientSession != ""
 	var switchKey rejectedBlobKey
@@ -1358,7 +1366,9 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		if sendUsage && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			attachPrincipalLimitStanding(r.Context(), w.Header())
 		}
-	} else if rel.pfReq.APIFlavor == inference.APIFlavorOpenAIResponses {
+	} else if rel.pfReq.APIFlavor == inference.APIFlavorOpenAIResponses && rel.endpoint != endpointAlphaSearch {
+		// (A web search answer carries no Codex figures and no windows of its own to
+		// attach, so it takes none of this.)
 		// The Codex family is gated like the unified one: it reaches the client only
 		// when the token opts in (send_usage_limits, #420) and, for vendor figures, is
 		// entitled; the lookup runs only when the upstream sent a family header.
@@ -1428,6 +1438,11 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	imgCounter := newImagesDataCounter(rel.pfReq.APIFlavor)
 	var respBuf bytes.Buffer
 	scanner := newUsageScanner(rel.pfReq.APIFlavor, s.captureMaxBytes, progress)
+	if rel.endpoint == endpointAlphaSearch {
+		// A search answer states no usage the Responses scan could read; the row
+		// carries zero tokens (nil scanner is inert, like for images).
+		scanner = nil
+	}
 	scanner.setUpstreamSentAt(upstreamSentAt)
 	// The transcription endpoint is the one openai_audio endpoint that streams a
 	// 2xx through here, and the only one with a scan of its own: it reads the event

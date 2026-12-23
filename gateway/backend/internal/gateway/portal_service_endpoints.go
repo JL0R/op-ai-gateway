@@ -327,7 +327,7 @@ func (s *Server) handleServiceAdminGroupCandidates(w http.ResponseWriter, r *htt
 // portal.ErrTokenNotFound maps to a different code in writePortalTokenError
 // (portal.token_not_found) and writeProjectError (token.not_found), so it
 // must stay here.
-var portalServiceErrRows = slices.Concat(codexImageTokenErrRows, []errRow{
+var portalServiceErrRows = slices.Concat(codexTokenErrRows, []errRow{
 	{err: portal.ErrServiceForbidden, status: http.StatusForbidden, code: "service.forbidden", msg: "not allowed"},
 	{err: portal.ErrServiceValidation, status: http.StatusBadRequest, code: "service.validation_failed", msg: "service request is invalid"},
 	// Admin-group linkage (service WRITE path, Phase C, spec 2026-08-10) --

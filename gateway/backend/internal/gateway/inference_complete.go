@@ -636,7 +636,10 @@ func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Re
 	// from the headers: the row's window reading, the account's usage snapshot, or
 	// the caller's cached windows. Copilot image calls carry no such headers and
 	// keep today's handling.
-	if isOpenAISubscriptionImages(req.APIFlavor, target) {
+	// A Codex web search relayed to the subscription account is the same kind of
+	// call: it is no Responses turn, so whatever limit figures its answer might
+	// carry never feed the account's snapshot either.
+	if isOpenAISubscriptionImages(req.APIFlavor, target) || meta.Endpoint == endpointAlphaSearch {
 		upstreamHeaders = nil
 	}
 	if target.VendorAccountID != "" && upstreamHeaders != nil {
