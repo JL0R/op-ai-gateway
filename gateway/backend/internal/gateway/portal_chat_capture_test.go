@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
 	"strings"
@@ -140,9 +141,11 @@ func TestRunAsKeepsPortalChat(t *testing.T) {
 
 // captureProbe turns the capture override on and counts how often the global
 // capture switch is consulted. capturingEnabled reads that switch only after the
-// portal chat check, and always synchronously in the request path, so a count of
-// zero after the run is a deterministic "the portal chat gate refused first"
-// (no sleeping on the detached capture write).
+// portal chat check, and an inference handler consults it synchronously when it
+// decides whether to capture, before the upstream call and so before the usage
+// record. Once the request's usage record exists, a count of zero is therefore a
+// deterministic "the portal chat gate refused first" (no sleeping on the
+// detached capture write, which runs after the usage record).
 func captureProbe(srv *Server) *atomic.Int32 {
 	var n atomic.Int32
 	srv.CaptureOverride = func() bool { return true }
@@ -181,9 +184,9 @@ func TestChatRunLoopbackIsNotCaptured(t *testing.T) {
 	caps := srv.Captures.(*fakeCaptureStore)
 	runToEnd(t, srv, owner, chatID, textRunPrep())
 	rec := srv.Usage.(*usage.Recorder)
-	if len(rec.ByUser("usr_dev")) == 0 {
-		t.Fatal("usage metadata must still be recorded for a portal chat run")
-	}
+	// Usage metadata is still recorded for a portal chat run; wait for it, so
+	// the gate count below is read after the request's capture decision.
+	waitFor(t, func() bool { return len(rec.ByUser("usr_dev")) > 0 })
 	if gate.Load() != 0 || caps.count() != 0 {
 		t.Fatalf("session run: gate consulted %d times, %d captures; want 0 and 0", gate.Load(), caps.count())
 	}
@@ -285,6 +288,47 @@ func TestLiveLoopbackMarksOnlySessionTickets(t *testing.T) {
 			if got := (<-seen).Get(portalChatHeaderName); got != tc.want {
 				t.Fatalf("%s = %q, want %q", portalChatHeaderName, got, tc.want)
 			}
+		})
+	}
+}
+
+// The voice chat's ASR leg carries the session's TokenID and ServiceID into
+// the live loopback, so a voice session opened with a bearer or service token
+// stays capturable (no portal-chat marker), and only a portal session's ASR
+// leg is marked. Dropping the copy would exempt every bearer voice session.
+func TestVoiceTurnLoopbackMarksOnlySessionTickets(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		claims voiceTicketClaims
+		want   string
+	}{
+		{"session", voiceTicketClaims{UserID: "usr_1"}, "1"},
+		{"bearer token", voiceTicketClaims{UserID: "usr_1", TokenID: "tok_1"}, ""},
+		{"service token", voiceTicketClaims{TokenID: "tok_s", ServiceID: "svc_1"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, seen := relayProbe(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tc.claims.ASR = routing.Target{Model: "asr-model"}
+			m := &voiceMachine{s: srv, ctx: ctx, claims: tc.claims}
+			m.openTurnLoopback()
+			close(m.pcmOut) // the pump closes the body, so the probe answers
+			var h http.Header
+			select {
+			case h = <-seen:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the ASR loopback never reached the probe")
+			}
+			if got := h.Get(portalChatHeaderName); got != tc.want {
+				t.Fatalf("%s = %q, want %q", portalChatHeaderName, got, tc.want)
+			}
+			ev := <-m.loopCh
+			if ev.body != nil {
+				_ = ev.body.Close()
+			}
+			m.turnCancel()
+			m.relayWG.Wait()
 		})
 	}
 }
