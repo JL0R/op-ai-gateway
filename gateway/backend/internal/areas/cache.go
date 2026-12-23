@@ -366,23 +366,36 @@ func (st *areaState) refresh(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for i := range page.Records {
-			if err := st.applyLive(&page.Records[i]); err != nil && !errors.Is(err, errGap) {
-				return err
-			}
+		if err := st.applyPage(page.Records); err != nil {
+			return err
 		}
-		if len(page.Records) == 0 {
+		if len(page.Records) == 0 || st.reached(page.HeadSeq) {
 			return nil
 		}
-		if cur := st.current(); cur != nil {
-			st.mu.Lock()
-			done := cur.seq >= page.HeadSeq
-			st.mu.Unlock()
-			if done {
-				return nil
-			}
+	}
+}
+
+// applyPage applies a page of journal records to the current tree; a gap
+// (the tree was replaced or moved ahead) is not an error.
+func (st *areaState) applyPage(recs []wireRecord) error {
+	for i := range recs {
+		if err := st.applyLive(&recs[i]); err != nil && !errors.Is(err, errGap) {
+			return err
 		}
 	}
+	return nil
+}
+
+// reached reports whether a tree is current and has reached seq.
+func (st *areaState) reached(seq uint64) bool {
+	cur := st.current()
+	if cur == nil {
+		return false
+	}
+	st.mu.Lock()
+	done := cur.seq >= seq
+	st.mu.Unlock()
+	return done
 }
 
 // run is the area's subscription: it keeps the tree loaded and applies

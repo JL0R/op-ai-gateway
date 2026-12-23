@@ -211,40 +211,17 @@ func (c *Client) Compact(ctx context.Context, areaID string, now time.Time, r Re
 // planCompaction reads the area once: the checkpoint, then the journal
 // twice (record times for the retention, then the entries).
 func planCompaction(ctx context.Context, tp *transport, k *areacrypt.Keys, now time.Time, r Retention) (*compactPlan, error) {
-	base := newTree()
-	c0, sealed, err := tp.latestCheckpoint(ctx)
-	switch {
-	case errors.Is(err, errNoCheckpoint):
-		c0 = 0
-	case err != nil:
+	c0, base, err := loadBaseCheckpoint(ctx, tp, k)
+	if err != nil {
 		return nil, err
-	default:
-		if base, err = openCheckpoint(k, c0, sealed); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
-		}
 	}
-
-	// The checkpoint's state takes part in retention with its record's
-	// time. A checkpoint without it cannot be placed: refuse, never guess.
-	var times []RecordTime
-	if c0 > 0 {
-		if base.time.IsZero() {
-			return nil, fmt.Errorf("%w: checkpoint carries no record time", ErrUnavailable)
-		}
-		times = append(times, RecordTime{Seq: c0, Time: base.time})
-	}
-	head, err := scanJournal(ctx, tp, c0, toHead, func(rec *wireRecord) error {
-		times = append(times, RecordTime{Seq: rec.Seq, Time: rec.Time})
-		return nil
-	})
+	head, retained, err := retainedStates(ctx, tp, c0, base, now, r)
 	if err != nil {
 		return nil, err
 	}
 	if head == 0 {
 		return &compactPlan{empty: true}, nil
 	}
-	retained := RetainedSeqs(times, head, now, r)
-	times = nil
 	p := &compactPlan{c0: c0, r0: retained[0], keep: map[string]struct{}{}}
 	if p.r0 < c0 {
 		// Only when the journal below c0 is still there (another writer's
@@ -254,73 +231,163 @@ func planCompaction(ctx context.Context, tp *transport, k *areacrypt.Keys, now t
 		return nil, fmt.Errorf("%w: a retained state lies below the latest checkpoint", ErrUnavailable)
 	}
 
-	// The tree at r0 is the base of every retained state. When r0 > c0 it
-	// becomes the new checkpoint and the journal through r0 goes; when
-	// r0 = c0 it is c0's tree and nothing is truncated. Either way an entry
-	// at or below r0 is in that tree when still live at r0, and no retained
-	// state needs it otherwise.
-	truncating := p.r0 > c0
-	tr := base
-	if !truncating {
-		keepTree(p.keep, base)
-		tr = nil
-	}
-	pending := map[string]pendingEntry{}
-	decide := func(fileID string, e pendingEntry, next uint64) {
-		switch {
-		case e.seq <= p.r0:
-		case !retainedBetween(retained, e.seq, next):
-			p.drops = append(p.drops, entryRef{Seq: e.seq, FileID: fileID, VersionID: e.version})
-		default:
-			for _, id := range e.chunks {
-				p.keep[id] = struct{}{}
-			}
-		}
-	}
+	ep := newEntryPlanner(k, p, retained, base)
 	// Bound to the head R was computed for: a record appended since then
 	// is not decided against an R that does not know it.
-	_, err = scanJournal(ctx, tp, c0, head, func(rec *wireRecord) error {
-		if tr != nil && rec.Seq > tr.seq {
-			if err := tr.apply(k, rec); err != nil {
-				return fmt.Errorf("%w: %w", ErrUnavailable, err)
-			}
-			if rec.Seq == p.r0 {
-				sealed, err := sealCheckpoint(k, tr)
-				if err != nil {
-					return err
-				}
-				p.checkpoint = sealed
-				keepTree(p.keep, tr)
-				tr = nil
-			}
+	if _, err := scanJournal(ctx, tp, c0, head, ep.record); err != nil {
+		return nil, err
+	}
+	if p.r0 > c0 && p.checkpoint == nil {
+		return nil, fmt.Errorf("%w: journal ended before the retained seq", ErrUnavailable)
+	}
+	ep.finish()
+	return p, nil
+}
+
+// loadBaseCheckpoint loads the latest checkpoint: its seq c0 and its tree
+// (0 and an empty tree when there is none).
+func loadBaseCheckpoint(ctx context.Context, tp *transport, k *areacrypt.Keys) (uint64, *tree, error) {
+	c0, sealed, err := tp.latestCheckpoint(ctx)
+	switch {
+	case errors.Is(err, errNoCheckpoint):
+		return 0, newTree(), nil
+	case err != nil:
+		return 0, nil, err
+	}
+	base, err := openCheckpoint(k, c0, sealed)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return c0, base, nil
+}
+
+// retainedStates reads the journal's record times and returns its head and
+// the retained seqs at now (RetainedSeqs); none for an empty journal (head
+// 0). The checkpoint's state c0 takes part in retention with its record's
+// time. A checkpoint without it cannot be placed: refuse, never guess.
+func retainedStates(ctx context.Context, tp *transport, c0 uint64, base *tree, now time.Time, r Retention) (uint64, []uint64, error) {
+	var times []RecordTime
+	if c0 > 0 {
+		if base.time.IsZero() {
+			return 0, nil, fmt.Errorf("%w: checkpoint carries no record time", ErrUnavailable)
 		}
-		for i := range rec.Entries {
-			e := &rec.Entries[i]
-			var chunks []string
-			if rec.Seq > p.r0 {
-				var err error
-				if chunks, err = entryChunks(k, e); err != nil {
-					return fmt.Errorf("%w: %w", ErrUnavailable, err)
-				}
-			}
-			if prev, ok := pending[e.FileID]; ok {
-				decide(e.FileID, prev, rec.Seq)
-			}
-			pending[e.FileID] = pendingEntry{seq: rec.Seq, version: e.NewVersionID, chunks: chunks}
-		}
+		times = append(times, RecordTime{Seq: c0, Time: base.time})
+	}
+	head, err := scanJournal(ctx, tp, c0, toHead, func(rec *wireRecord) error {
+		times = append(times, RecordTime{Seq: rec.Seq, Time: rec.Time})
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
-	if truncating && p.checkpoint == nil {
-		return nil, fmt.Errorf("%w: journal ended before the retained seq", ErrUnavailable)
+	if head == 0 {
+		return 0, nil, nil
 	}
-	for id, e := range pending {
-		decide(id, e, math.MaxUint64)
+	return head, RetainedSeqs(times, head, now, r), nil
+}
+
+// entryPlanner is planCompaction's second journal scan: it builds the tree
+// at r0 (when it becomes the new checkpoint) and decides for every entry
+// whether it is kept (its chunks join the keep set) or dropped.
+type entryPlanner struct {
+	k        *areacrypt.Keys
+	p        *compactPlan
+	retained []uint64
+	// tr is the tree being brought to r0; nil once sealed, or from the start
+	// when nothing is truncated.
+	tr      *tree
+	pending map[string]pendingEntry
+}
+
+// newEntryPlanner starts the scan from the checkpoint's tree base. The tree
+// at r0 is the base of every retained state. When r0 > c0 it becomes the new
+// checkpoint and the journal through r0 goes; when r0 = c0 it is c0's tree
+// and nothing is truncated. Either way an entry at or below r0 is in that
+// tree when still live at r0, and no retained state needs it otherwise.
+func newEntryPlanner(k *areacrypt.Keys, p *compactPlan, retained []uint64, base *tree) *entryPlanner {
+	ep := &entryPlanner{k: k, p: p, retained: retained, tr: base, pending: map[string]pendingEntry{}}
+	if p.r0 <= p.c0 {
+		keepTree(p.keep, base)
+		ep.tr = nil
 	}
-	sort.Slice(p.drops, func(i, j int) bool { return p.drops[i].Seq < p.drops[j].Seq })
-	return p, nil
+	return ep
+}
+
+// record handles one journal record of the scan.
+func (ep *entryPlanner) record(rec *wireRecord) error {
+	if err := ep.advanceTree(rec); err != nil {
+		return err
+	}
+	for i := range rec.Entries {
+		if err := ep.entry(rec.Seq, &rec.Entries[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// advanceTree applies rec to the tree being brought to r0; at r0 it seals
+// that tree as the new checkpoint and keeps its chunks.
+func (ep *entryPlanner) advanceTree(rec *wireRecord) error {
+	if ep.tr == nil || rec.Seq <= ep.tr.seq {
+		return nil
+	}
+	if err := ep.tr.apply(ep.k, rec); err != nil {
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	if rec.Seq != ep.p.r0 {
+		return nil
+	}
+	sealed, err := sealCheckpoint(ep.k, ep.tr)
+	if err != nil {
+		return err
+	}
+	ep.p.checkpoint = sealed
+	keepTree(ep.p.keep, ep.tr)
+	ep.tr = nil
+	return nil
+}
+
+// entry decides the file's previous entry, now that its next one shows up
+// at seq, and makes e the file's pending entry.
+func (ep *entryPlanner) entry(seq uint64, e *wireEntry) error {
+	var chunks []string
+	if seq > ep.p.r0 {
+		var err error
+		if chunks, err = entryChunks(ep.k, e); err != nil {
+			return fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
+	}
+	if prev, ok := ep.pending[e.FileID]; ok {
+		ep.decide(e.FileID, prev, seq)
+	}
+	ep.pending[e.FileID] = pendingEntry{seq: seq, version: e.NewVersionID, chunks: chunks}
+	return nil
+}
+
+// decide settles the entry e of fileID whose file's next entry is at next:
+// one at or below r0 is in the tree at r0 (or not needed); one no retained
+// state between its seq and next sees is dropped; any other keeps its
+// chunks.
+func (ep *entryPlanner) decide(fileID string, e pendingEntry, next uint64) {
+	switch {
+	case e.seq <= ep.p.r0:
+	case !retainedBetween(ep.retained, e.seq, next):
+		ep.p.drops = append(ep.p.drops, entryRef{Seq: e.seq, FileID: fileID, VersionID: e.version})
+	default:
+		for _, id := range e.chunks {
+			ep.p.keep[id] = struct{}{}
+		}
+	}
+}
+
+// finish decides every file's newest entry (no next entry) and sorts the
+// drops by seq.
+func (ep *entryPlanner) finish() {
+	for id, e := range ep.pending {
+		ep.decide(id, e, math.MaxUint64)
+	}
+	sort.Slice(ep.p.drops, func(i, j int) bool { return ep.p.drops[i].Seq < ep.p.drops[j].Seq })
 }
 
 // toHead makes scanJournal read to the head its first page reports.
@@ -340,35 +407,53 @@ func scanJournal(ctx context.Context, tp *transport, c0, upTo uint64, fn func(*w
 		if upTo == toHead {
 			upTo = page.HeadSeq
 		}
-		for i := range page.Records {
-			rec := &page.Records[i]
-			switch {
-			case last == 0 && rec.Seq > c0+1:
-				return 0, errTruncated
-			case last != 0 && rec.Seq != last+1:
-				return 0, fmt.Errorf("%w: journal record out of sequence", ErrUnavailable)
-			case rec.Seq > upTo:
-				return upTo, nil
-			}
-			if err := fn(rec); err != nil {
-				return 0, err
-			}
-			last = rec.Seq
+		var past bool
+		last, past, err = scanRecords(page.Records, c0, upTo, last, fn)
+		if err != nil {
+			return 0, err
 		}
-		if last >= upTo {
+		if past || last >= upTo {
 			return upTo, nil
 		}
 		if len(page.Records) == 0 {
-			if last == 0 && upTo <= c0 {
-				return c0, nil // nothing after the checkpoint
-			}
-			if last == 0 {
-				return 0, errTruncated
-			}
-			return 0, fmt.Errorf("%w: journal ended before its head", ErrUnavailable)
+			return journalEnded(c0, upTo, last)
 		}
 		from = last + 1
 	}
+}
+
+// scanRecords calls fn for the records of one page in order, after last
+// (0: none yet), checking that they continue the scan; past reports a record
+// beyond upTo, which ends it. It returns the last seq handled.
+func scanRecords(recs []wireRecord, c0, upTo, last uint64, fn func(*wireRecord) error) (_ uint64, past bool, _ error) {
+	for i := range recs {
+		rec := &recs[i]
+		switch {
+		case last == 0 && rec.Seq > c0+1:
+			return last, false, errTruncated
+		case last != 0 && rec.Seq != last+1:
+			return last, false, fmt.Errorf("%w: journal record out of sequence", ErrUnavailable)
+		case rec.Seq > upTo:
+			return last, true, nil
+		}
+		if err := fn(rec); err != nil {
+			return last, false, err
+		}
+		last = rec.Seq
+	}
+	return last, false, nil
+}
+
+// journalEnded is scanJournal's answer to an empty page before upTo, after
+// last (0: no record seen).
+func journalEnded(c0, upTo, last uint64) (uint64, error) {
+	switch {
+	case last == 0 && upTo <= c0:
+		return c0, nil // nothing after the checkpoint
+	case last == 0:
+		return 0, errTruncated
+	}
+	return 0, fmt.Errorf("%w: journal ended before its head", ErrUnavailable)
 }
 
 // keepTree adds the chunks of every file of t to keep.
@@ -415,21 +500,11 @@ func (c *Client) collectGarbage(ctx context.Context, tp *transport, keep map[str
 		if err != nil {
 			return deleted, kept, err
 		}
-		var ids []string
-		for _, ch := range page.Chunks {
-			if _, ok := keep[ch.ID]; !ok && isLowerHex(ch.ID, chunkIDLen) {
-				ids = append(ids, ch.ID)
-			}
-		}
-		for len(ids) > 0 {
-			n := min(len(ids), maxIDs)
-			out, err := tp.deleteChunks(ctx, ids[:n], graceSeconds(jobStart, c.o.Now()))
-			if err != nil {
-				return deleted, kept, err
-			}
-			deleted += out.Deleted
-			kept += out.KeptRecent
-			ids = ids[n:]
+		d, k, err := c.deleteGarbage(ctx, tp, garbageIDs(page.Chunks, keep), jobStart)
+		deleted += d
+		kept += k
+		if err != nil {
+			return deleted, kept, err
 		}
 		switch {
 		case page.Next == "":
@@ -439,6 +514,34 @@ func (c *Client) collectGarbage(ctx context.Context, tp *transport, keep map[str
 		}
 		after = page.Next
 	}
+}
+
+// garbageIDs returns the ids of chunks outside keep.
+func garbageIDs(chunks []chunkInfo, keep map[string]struct{}) []string {
+	var ids []string
+	for _, ch := range chunks {
+		if _, ok := keep[ch.ID]; !ok && isLowerHex(ch.ID, chunkIDLen) {
+			ids = append(ids, ch.ID)
+		}
+	}
+	return ids
+}
+
+// deleteGarbage asks the storage server to delete ids, maxIDs at a time,
+// each request with the grace of its own send time. It returns the chunks
+// deleted and kept as recent so far, also on an error.
+func (c *Client) deleteGarbage(ctx context.Context, tp *transport, ids []string, jobStart time.Time) (deleted, kept int, err error) {
+	for len(ids) > 0 {
+		n := min(len(ids), maxIDs)
+		out, err := tp.deleteChunks(ctx, ids[:n], graceSeconds(jobStart, c.o.Now()))
+		if err != nil {
+			return deleted, kept, err
+		}
+		deleted += out.Deleted
+		kept += out.KeptRecent
+		ids = ids[n:]
+	}
+	return deleted, kept, nil
 }
 
 // graceSeconds is the GC grace of a delete request sent at now by a job

@@ -6,7 +6,6 @@ package areas
 import (
 	"context"
 	"errors"
-	"op-ai-gateway/internal/areacrypt"
 	"strconv"
 	"strings"
 	"time"
@@ -85,56 +84,72 @@ func cutUTF8(s string, n int) string {
 // writeConflictCopy stores n, which lost its race for n.Path, under the
 // first free conflict name in the same directory.
 func (c *Client) writeConflictCopy(ctx context.Context, st *areaState, up *upload, n Node, writer string) (WriteResult, error) {
-	orig := n.Path
-	now := c.now()
+	cc := &conflictCopy{orig: n.Path, writer: writer, now: c.now(), next: 1}
 	if err := st.refresh(ctx); err != nil {
 		return WriteResult{}, err
 	}
-	next := 1
 	for range maxConflictAttempts {
-		var parents []string
-		if err := st.view(ctx, func(t *tree) (err error) {
-			for ; ; next++ {
-				n.Path = conflictName(orig, writer, now, next)
-				if _, taken := t.lookup(n.Path); !taken {
-					break
-				}
-			}
-			parents, err = t.missingParents(n.Path)
-			return err
-		}); err != nil {
-			return WriteResult{}, err
-		}
-		if _, err := cleanTarget(n.Path); err != nil {
-			return WriteResult{}, err // no conflict name fits below this directory
-		}
-		n.FileID, n.VersionID = st.keys.FileID(n.Path), areacrypt.NewVersionID()
-		entries, err := dirPuts(st, parents, c.now(), writer)
-		if err != nil {
-			return WriteResult{}, err
-		}
-		put, _, err := newPut(st.keys, &n, "", writer)
-		if err != nil {
-			return WriteResult{}, err
-		}
-		entries = append(entries, put)
-		if err := up.fresh(ctx); err != nil {
-			return WriteResult{}, err
-		}
-		conflicts, err := st.appendOnce(ctx, entries)
-		switch {
-		case err == nil:
-			_ = st.refresh(ctx)
-			return WriteResult{Node: n, ConflictPath: n.Path}, nil
-		case !errors.Is(err, errConflict):
-			return WriteResult{}, err
-		}
-		if hasConflict(conflicts, n.FileID) {
-			next++ // the name was taken meanwhile
-		}
-		if err := st.refresh(ctx); err != nil {
-			return WriteResult{}, err
+		res, done, err := c.tryConflictCopy(ctx, st, up, &n, cc)
+		if err != nil || done {
+			return res, err
 		}
 	}
 	return WriteResult{}, ErrStale
+}
+
+// conflictCopy is the state of one writeConflictCopy: the path that lost
+// its race, the writer and time its conflict names carry, and the number of
+// the next name to try.
+type conflictCopy struct {
+	orig, writer string
+	now          time.Time
+	next         int
+}
+
+// freeName returns the first conflict name, from number cc.next on, that t
+// does not hold, and leaves cc.next at its number.
+func (cc *conflictCopy) freeName(t *tree) string {
+	for ; ; cc.next++ {
+		name := conflictName(cc.orig, cc.writer, cc.now, cc.next)
+		if _, taken := t.lookup(name); !taken {
+			return name
+		}
+	}
+}
+
+// tryConflictCopy makes one attempt to store n under the first free
+// conflict name. done is true once it is stored; neither done nor an error
+// means the name was raced (the tree is reloaded) and the caller tries
+// again.
+func (c *Client) tryConflictCopy(ctx context.Context, st *areaState, up *upload, n *Node, cc *conflictCopy) (_ WriteResult, done bool, _ error) {
+	var parents []string
+	if err := st.view(ctx, func(t *tree) (err error) {
+		n.Path = cc.freeName(t)
+		parents, err = t.missingParents(n.Path)
+		return err
+	}); err != nil {
+		return WriteResult{}, false, err
+	}
+	if _, err := cleanTarget(n.Path); err != nil {
+		return WriteResult{}, false, err // no conflict name fits below this directory
+	}
+	entries, err := c.fileEntries(st, n, parents, "", cc.writer)
+	if err != nil {
+		return WriteResult{}, false, err
+	}
+	if err := up.fresh(ctx); err != nil {
+		return WriteResult{}, false, err
+	}
+	conflicts, err := st.appendOnce(ctx, entries)
+	switch {
+	case err == nil:
+		_ = st.refresh(ctx)
+		return WriteResult{Node: *n, ConflictPath: n.Path}, true, nil
+	case !errors.Is(err, errConflict):
+		return WriteResult{}, false, err
+	}
+	if hasConflict(conflicts, n.FileID) {
+		cc.next++ // the name was taken meanwhile
+	}
+	return WriteResult{}, false, st.refresh(ctx)
 }

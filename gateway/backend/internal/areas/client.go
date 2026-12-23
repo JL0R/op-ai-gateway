@@ -267,16 +267,32 @@ func (c *Client) ReadRange(ctx context.Context, areaID, path string, off, n int6
 	if n < end-off {
 		end = off + n
 	}
+	want, first, err := c.chunksInRange(ctx, st, node.Chunks, off, end)
+	if err != nil {
+		return nil, Node{}, err
+	}
+	data, err := c.fetch(ctx, st, want)
+	if err != nil {
+		return nil, Node{}, err
+	}
+	out := sliceRange(data, first, off, end)
+	if int64(len(out)) != end-off {
+		return nil, Node{}, fmt.Errorf("%w: file content does not match its size", ErrUnavailable)
+	}
+	return out, node, nil
+}
+
+// chunksInRange returns the chunks of ids (a file's chunks, in order) that
+// overlap the bytes [off, end), and the file offset of the first of them.
+func (c *Client) chunksInRange(ctx context.Context, st *areaState, ids []string, off, end int64) (want []string, first int64, err error) {
 	var pos int64
-	var want []string
-	var first int64 // offset of the first wanted chunk
-	for _, id := range node.Chunks {
+	for _, id := range ids {
 		if pos >= end {
 			break
 		}
 		size, err := c.chunkSize(ctx, st, id)
 		if err != nil {
-			return nil, Node{}, err
+			return nil, 0, err
 		}
 		if pos+size > off {
 			if len(want) == 0 {
@@ -286,12 +302,14 @@ func (c *Client) ReadRange(ctx context.Context, areaID, path string, off, n int6
 		}
 		pos += size
 	}
-	data, err := c.fetch(ctx, st, want)
-	if err != nil {
-		return nil, Node{}, err
-	}
+	return want, first, nil
+}
+
+// sliceRange cuts the bytes [off, end) of a file out of data, its
+// consecutive chunks starting at file offset first.
+func sliceRange(data [][]byte, first, off, end int64) []byte {
 	out := make([]byte, 0, end-off)
-	pos = first
+	pos := first
 	for _, d := range data {
 		lo, hi := max(off-pos, 0), min(end-pos, int64(len(d)))
 		if lo < hi {
@@ -299,10 +317,7 @@ func (c *Client) ReadRange(ctx context.Context, areaID, path string, off, n int6
 		}
 		pos += int64(len(d))
 	}
-	if int64(len(out)) != end-off {
-		return nil, Node{}, fmt.Errorf("%w: file content does not match its size", ErrUnavailable)
-	}
-	return out, node, nil
+	return out
 }
 
 func cacheKey(st *areaState, id string) string { return st.id + "/" + id }
@@ -322,8 +337,23 @@ const fetchPage = 4
 // fetch returns the opened chunks ids, in order, through the chunk cache.
 // Each chunk is checked against its keyed content address.
 func (c *Client) fetch(ctx context.Context, st *areaState, ids []string) ([][]byte, error) {
-	out := make([][]byte, len(ids))
-	var need []string
+	out, need := c.cachedChunks(st, ids)
+	got, err := c.fetchChunks(ctx, st, need)
+	if err != nil {
+		return nil, err
+	}
+	for i, id := range ids {
+		if out[i] == nil {
+			out[i] = got[id]
+		}
+	}
+	return out, nil
+}
+
+// cachedChunks returns the chunks of ids found in the chunk cache, at their
+// positions, and the distinct ids that are not.
+func (c *Client) cachedChunks(st *areaState, ids []string) (out [][]byte, need []string) {
+	out = make([][]byte, len(ids))
 	seen := map[string]bool{}
 	for i, id := range ids {
 		if d, ok := c.chunks.get(cacheKey(st, id)); ok {
@@ -333,6 +363,12 @@ func (c *Client) fetch(ctx context.Context, st *areaState, ids []string) ([][]by
 			need = append(need, id)
 		}
 	}
+	return out, need
+}
+
+// fetchChunks batch-gets the chunks need from the storage server, fetchPage
+// at a time, opens and verifies each, and adds it to the chunk cache.
+func (c *Client) fetchChunks(ctx context.Context, st *areaState, need []string) (map[string][]byte, error) {
 	got := map[string][]byte{}
 	for len(need) > 0 {
 		page := need[:min(fetchPage, len(need))]
@@ -353,12 +389,7 @@ func (c *Client) fetch(ctx context.Context, st *areaState, ids []string) ([][]by
 			c.chunks.add(cacheKey(st, id), plain)
 		}
 	}
-	for i, id := range ids {
-		if out[i] == nil {
-			out[i] = got[id]
-		}
-	}
-	return out, nil
+	return got, nil
 }
 
 // fileReader streams a file's chunks, fetchPage at a time.
@@ -484,25 +515,12 @@ func (c *Client) writeBase(ctx context.Context, st *areaState, path, mode string
 // commitFile appends the put of n (and of its missing parents) against
 // base, following the BaseVersion rules on a conflict.
 func (c *Client) commitFile(ctx context.Context, st *areaState, up *upload, n Node, mode, base, writer string) (WriteResult, error) {
-	reloaded, parentRetried := false, false
+	var retries commitRetries
 	for {
-		var parents []string
-		if err := st.view(ctx, func(t *tree) (err error) {
-			parents, err = t.missingParents(n.Path)
-			return err
-		}); err != nil {
-			return WriteResult{}, err
-		}
-		n.FileID, n.VersionID = st.keys.FileID(n.Path), areacrypt.NewVersionID()
-		entries, err := dirPuts(st, parents, c.now(), writer)
+		entries, err := c.commitEntries(ctx, st, &n, base, writer)
 		if err != nil {
 			return WriteResult{}, err
 		}
-		put, _, err := newPut(st.keys, &n, base, writer)
-		if err != nil {
-			return WriteResult{}, err
-		}
-		entries = append(entries, put)
 		if err := up.fresh(ctx); err != nil {
 			return WriteResult{}, err
 		}
@@ -514,30 +532,73 @@ func (c *Client) commitFile(ctx context.Context, st *areaState, up *upload, n No
 		case !errors.Is(err, errConflict):
 			return WriteResult{}, err
 		}
-		if !hasConflict(conflicts, n.FileID) {
-			// Only a parent directory raced (created by another writer):
-			// reload and retry once.
-			if parentRetried {
-				return WriteResult{}, ErrStale
-			}
-			parentRetried = true
-			if err := st.refresh(ctx); err != nil {
-				return WriteResult{}, err
-			}
-			continue
+		again, err := c.retryCommit(ctx, st, &retries, conflicts, n, mode, &base)
+		if err != nil {
+			return WriteResult{}, err
 		}
-		if mode == "*" && !reloaded {
-			reloaded = true
-			if err := st.refresh(ctx); err != nil {
-				return WriteResult{}, err
-			}
-			if base, err = c.writeBase(ctx, st, n.Path, "*"); err != nil {
-				return WriteResult{}, err
-			}
-			continue
+		if !again {
+			return c.writeConflictCopy(ctx, st, up, n, writer)
 		}
-		return c.writeConflictCopy(ctx, st, up, n, writer)
 	}
+}
+
+// commitEntries builds the entries of one commit attempt of n against base:
+// the puts of its missing parents, then its own put under a new version.
+func (c *Client) commitEntries(ctx context.Context, st *areaState, n *Node, base, writer string) ([]wireEntry, error) {
+	var parents []string
+	if err := st.view(ctx, func(t *tree) (err error) {
+		parents, err = t.missingParents(n.Path)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return c.fileEntries(st, n, parents, base, writer)
+}
+
+// fileEntries gives n its file id and a new version id and returns the
+// puts creating the directories parents, followed by n's put against base.
+func (c *Client) fileEntries(st *areaState, n *Node, parents []string, base, writer string) ([]wireEntry, error) {
+	n.FileID, n.VersionID = st.keys.FileID(n.Path), areacrypt.NewVersionID()
+	entries, err := dirPuts(st, parents, c.now(), writer)
+	if err != nil {
+		return nil, err
+	}
+	put, _, err := newPut(st.keys, n, base, writer)
+	if err != nil {
+		return nil, err
+	}
+	return append(entries, put), nil
+}
+
+// commitRetries records the retries commitFile has made after a conflict.
+type commitRetries struct {
+	parent, reload bool
+}
+
+// retryCommit decides, after the append of n met conflicts, whether
+// commitFile tries again (again) or stores a conflict copy. When only a
+// parent directory raced (created by another writer), it reloads and retries
+// once, then gives up with ErrStale. A "*" write reloads once and retries
+// against the new head, updating *base.
+func (c *Client) retryCommit(ctx context.Context, st *areaState, r *commitRetries, conflicts []wireConflict, n Node, mode string, base *string) (again bool, err error) {
+	if !hasConflict(conflicts, n.FileID) {
+		if r.parent {
+			return false, ErrStale
+		}
+		r.parent = true
+		return true, st.refresh(ctx)
+	}
+	if mode != "*" || r.reload {
+		return false, nil
+	}
+	r.reload = true
+	if err := st.refresh(ctx); err != nil {
+		return false, err
+	}
+	if *base, err = c.writeBase(ctx, st, n.Path, "*"); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // dirPuts builds the put entries creating the directories paths.
@@ -630,21 +691,8 @@ func (c *Client) Move(ctx context.Context, areaID, from, to, writer string) (Nod
 	var nodes []Node
 	var parents []string
 	if err := st.view(ctx, func(t *tree) (err error) {
-		src, ok := t.lookup(from)
-		if !ok {
-			return ErrNotFound
-		}
-		if _, ok := t.lookup(to); ok {
-			return ErrExists
-		}
-		if parents, err = t.missingParents(to); err != nil {
-			return err
-		}
-		nodes = []Node{src}
-		if src.Type == typeDir {
-			nodes = append(nodes, t.below(from, 0)...)
-		}
-		return nil
+		nodes, parents, err = moveSources(t, from, to)
+		return err
 	}); err != nil {
 		return Node{}, err
 	}
@@ -652,16 +700,50 @@ func (c *Client) Move(ctx context.Context, areaID, from, to, writer string) (Nod
 	if err != nil {
 		return Node{}, err
 	}
-	var moved Node
-	// Every destination is built (and checked by newPut, so a path that
-	// would grow past 4096 bytes is ErrInvalidPath) before the first append.
+	moves, moved, err := moveEntries(st, nodes, from, to, writer)
+	if err != nil {
+		return Node{}, err
+	}
+	if err := st.appendAll(ctx, append(entries, moves...)); err != nil {
+		return Node{}, err
+	}
+	return exportNode(moved), nil
+}
+
+// moveSources returns the nodes a move of from to to takes (from, then
+// everything below it, sorted by path) and the missing parents of to. A
+// missing from is ErrNotFound, an existing to ErrExists.
+func moveSources(t *tree, from, to string) (nodes []Node, parents []string, err error) {
+	src, ok := t.lookup(from)
+	if !ok {
+		return nil, nil, ErrNotFound
+	}
+	if _, ok := t.lookup(to); ok {
+		return nil, nil, ErrExists
+	}
+	if parents, err = t.missingParents(to); err != nil {
+		return nil, nil, err
+	}
+	nodes = []Node{src}
+	if src.Type == typeDir {
+		nodes = append(nodes, t.below(from, 0)...)
+	}
+	return nodes, parents, nil
+}
+
+// moveEntries builds the entries moving nodes from from to to: a put of
+// every destination (parents first), then a delete of every source
+// (children before their dirs). moved is the destination of nodes[0].
+// Every destination is built (and checked by newPut, so a path that would
+// grow past 4096 bytes is ErrInvalidPath) before the first append.
+func moveEntries(st *areaState, nodes []Node, from, to, writer string) (entries []wireEntry, moved Node, err error) {
 	for i, n := range nodes { // sorted by path: parents first
 		m := n
 		m.Path = to + n.Path[len(from):]
 		m.FileID, m.VersionID = st.keys.FileID(m.Path), areacrypt.NewVersionID()
 		e, _, err := newPut(st.keys, &m, "", writer)
 		if err != nil {
-			return Node{}, err
+			return nil, Node{}, err
 		}
 		entries = append(entries, e)
 		if i == 0 {
@@ -671,14 +753,11 @@ func (c *Client) Move(ctx context.Context, areaID, from, to, writer string) (Nod
 	for i := len(nodes) - 1; i >= 0; i-- { // children before their dirs
 		e, err := newDelete(st.keys, nodes[i].Path, nodes[i].VersionID, writer)
 		if err != nil {
-			return Node{}, err
+			return nil, Node{}, err
 		}
 		entries = append(entries, e)
 	}
-	if err := st.appendAll(ctx, entries); err != nil {
-		return Node{}, err
-	}
-	return exportNode(moved), nil
+	return entries, moved, nil
 }
 
 // Delete removes path; a directory goes with everything below it, in
@@ -695,19 +774,9 @@ func (c *Client) Delete(ctx context.Context, areaID, path, baseVersion, writer s
 		return err
 	}
 	var nodes []Node
-	if err := st.view(ctx, func(t *tree) error {
-		n, ok := t.lookup(path)
-		if !ok {
-			return ErrNotFound
-		}
-		if baseVersion != "" && baseVersion != "*" && baseVersion != n.VersionID {
-			return ErrStale
-		}
-		nodes = []Node{n}
-		if n.Type == typeDir {
-			nodes = append(nodes, t.below(path, 0)...)
-		}
-		return nil
+	if err := st.view(ctx, func(t *tree) (err error) {
+		nodes, err = deleteTargets(t, path, baseVersion)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -721,6 +790,24 @@ func (c *Client) Delete(ctx context.Context, areaID, path, baseVersion, writer s
 		entries = append(entries, e)
 	}
 	return st.appendAll(ctx, entries)
+}
+
+// deleteTargets returns the nodes a delete of path removes: path and, for a
+// directory, everything below it. A missing path is ErrNotFound; a
+// baseVersion other than "" or "*" that is not the head is ErrStale.
+func deleteTargets(t *tree, path, baseVersion string) ([]Node, error) {
+	n, ok := t.lookup(path)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if baseVersion != "" && baseVersion != "*" && baseVersion != n.VersionID {
+		return nil, ErrStale
+	}
+	nodes := []Node{n}
+	if n.Type == typeDir {
+		nodes = append(nodes, t.below(path, 0)...)
+	}
+	return nodes, nil
 }
 
 // --- appends ---
