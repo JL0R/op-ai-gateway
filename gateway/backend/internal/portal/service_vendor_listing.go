@@ -281,8 +281,9 @@ func (s *Service) vendorModelFlavorSets(ctx context.Context, token auth.Token) (
 // OpenAI Decisions natively (vendorModelDecisionOpenAI), the source of their
 // DecisionOpenAI flag (overlayVendorDecisionFlags), and image / imageEdit the
 // names a row serves image generations / edits for on the vendor path
-// (routing.IsVendorImageModel: a GitHub Copilot row listing the endpoint), the
-// source of their Image and ImageEdit flags (overlayVendorImageFlags) and of
+// (routing.IsVendorImageModel: a GitHub Copilot or OpenAI subscription row
+// listing the endpoint), the source of their Image and ImageEdit flags
+// (overlayVendorImageFlags) and of
 // their image redirect candidacy (addVendorImageCandidates). wires is each
 // name's native wire per listed row (vendorNativeAPI), one entry per account
 // row serving it, the vendor half of ModelDTO.NativeAPI. completion is the
@@ -428,8 +429,9 @@ func (s *Service) vendorDashboardRoutes(ctx context.Context, token auth.Token) [
 // vendorModelServedFlavors is the flavors model m of account acc is listed
 // under for token. A GitHub Copilot row is listed by its own endpoints
 // (routing.CopilotRowServedFlavors: chat dialects, decisions for a
-// /v1/decisions or /v1/systemone row, openai_images for an images row). Any
-// other row: its account's dialects (vendorAccountServedFlavors), plus
+// /v1/decisions or /v1/systemone row, openai_images for an images row). An
+// OpenAI subscription image row (gpt-image-2) is listed under openai_images
+// only. Any other row: its account's dialects (vendorAccountServedFlavors), plus
 // the decisions flavor for a decision model (routing.IsVendorDecisionModel,
 // served by /v1/decisions via passthrough and by /v1/systemone via translate,
 // ADR-100) and for a model the account emulates decisions on for this token
@@ -442,6 +444,11 @@ func vendorModelServedFlavors(acc routing.VendorAccount, m routing.VendorAccount
 		// A Copilot row is served per its own endpoints, by the one rule the
 		// resolver shares; the account says nothing about it.
 		return routing.CopilotRowServedFlavors(m)
+	}
+	if routing.IsVendorImageModel(acc, m, routing.CapabilityImage) || routing.IsVendorImageModel(acc, m, routing.CapabilityImageEdit) {
+		// An OpenAI subscription image row (gpt-image-2) is served on the images
+		// relay only, never as a chat model.
+		return []string{routing.APIFlavorOpenAIImages}
 	}
 	flavors := vendorAccountServedFlavors(acc)
 	if routing.IsVendorDecisionModel(acc, m) || routing.IsVendorDecisionEmulationModel(acc, m, token) {
@@ -488,8 +495,8 @@ func overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn map[string]bool, ve
 
 // overlayVendorImageFlags sets the Image and ImageEdit listing flags of the
 // vendor image models in vendor (vendor.image, vendor.imageEdit: a GitHub
-// Copilot row's images endpoints, routing.IsVendorImageModel), which is what
-// the resolver serves an images request of either capability on. Like the
+// Copilot or OpenAI subscription row's images endpoints,
+// routing.IsVendorImageModel), which is what the resolver serves an images request of either capability on. Like the
 // decision flags they are ORed in: a name a self-hosted model shares is an
 // image model of the vendor too, and under vendor_first the vendor serves it.
 // The offering's Capable makes the same choice (addVendorImageCandidates), so

@@ -84,7 +84,9 @@ func VendorCatalog(vendor, authType string) []routing.VendorAccountModel {
 	for _, id := range ids {
 		out = append(out, routing.VendorAccountModel{GatewayModel: id, UpstreamModel: id, APIFlavor: flavor})
 	}
-	return out
+	// An OpenAI subscription account also seeds its gpt-image-2 image row, the
+	// one a refresh adds back (withOpenAISubscriptionImageRow).
+	return withOpenAISubscriptionImageRow(routing.VendorAccount{Vendor: vendor, AuthType: authType}, out)
 }
 
 // vendorAPIFlavor is the wire flavor a vendor's models are served over: OpenAI

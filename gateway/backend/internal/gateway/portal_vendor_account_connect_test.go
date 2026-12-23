@@ -192,14 +192,14 @@ func TestVendorAccountConnectImportEndpointDiscoversTheRealModels(t *testing.T) 
 				}
 				return []vendorauth.DiscoveredModel{{Slug: "gpt-6-luna", DisplayName: "GPT-6 Luna"}, {Slug: "gpt-6.1-sol", DisplayName: "GPT-6.1 Sol"}}, vendorauth.DiscoveryOK
 			},
-			wantRows: []string{"chatgpt/gpt-6-luna", "chatgpt/gpt-6.1-sol"},
+			wantRows: []string{"chatgpt/gpt-6-luna", "chatgpt/gpt-6.1-sol", "chatgpt/gpt-image-2"},
 		},
 		{
 			name: "vendor cannot be asked",
 			fetch: func(context.Context, *http.Client, string, string, string) ([]vendorauth.DiscoveredModel, vendorauth.DiscoveryStatus) {
 				return nil, vendorauth.DiscoveryUnverifiable
 			},
-			wantRows: []string{"chatgpt/gpt-5", "chatgpt/gpt-5-mini"},
+			wantRows: []string{"chatgpt/gpt-5", "chatgpt/gpt-5-mini", "chatgpt/gpt-image-2"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

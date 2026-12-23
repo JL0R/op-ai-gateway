@@ -429,6 +429,34 @@ func withOpenAIDecisionModelRows(acc routing.VendorAccount, rows []routing.Vendo
 	return rows
 }
 
+// withOpenAISubscriptionImageRow returns rows plus the gpt-image-2 image row
+// for an OpenAI subscription account (routing.IsOpenAISubscriptionAccount)
+// unless a row of that upstream model is already there; every other account,
+// an OpenAI api-key one included, gets rows unchanged. The ChatGPT backend's
+// /backend-api/codex/images endpoints serve gpt-image-2 to a subscription, but
+// the account's model listing does not name it (it lists chat models only), so
+// a refresh adds it back each time, like the decision models above. The row's
+// Endpoints list the two images endpoints, which is what makes it an image row
+// (routing.IsVendorImageModel) served under the openai_images flavor only.
+// Like the discovered rows it carries no prefix yet; the store step applies
+// the account's current one. It does not count as discovered.
+func withOpenAISubscriptionImageRow(acc routing.VendorAccount, rows []routing.VendorAccountModel) []routing.VendorAccountModel {
+	if !routing.IsOpenAISubscriptionAccount(acc) ||
+		slices.ContainsFunc(rows, func(r routing.VendorAccountModel) bool {
+			return r.UpstreamModel == routing.OpenAISubscriptionImageModel
+		}) {
+		return rows
+	}
+	return append(rows, routing.VendorAccountModel{
+		AccountID:     acc.ID,
+		GatewayModel:  routing.OpenAISubscriptionImageModel,
+		UpstreamModel: routing.OpenAISubscriptionImageModel,
+		APIFlavor:     routing.APIFlavorOpenAI,
+		DisplayName:   "GPT Image 2",
+		Endpoints:     []string{routing.CopilotEndpointImagesGenerations, routing.CopilotEndpointImagesEdits},
+	})
+}
+
 // storeDiscoveredVendorModels replaces the account's model rows with rows (the
 // prefix not yet applied), under the account's model-write lock. The vendor call
 // that produced rows was a network round trip, so the account is re-loaded INSIDE
@@ -437,7 +465,8 @@ func withOpenAIDecisionModelRows(acc routing.VendorAccount, rows []routing.Vendo
 // rows), and an account deleted meanwhile is reported rather than written to.
 // The decision models are added for the re-loaded account too
 // (withOpenAIDecisionModelRows), so an account that became a subscription
-// meanwhile gets none. It returns the re-loaded account and the rows as stored.
+// meanwhile gets none, and the subscription's gpt-image-2 row likewise
+// (withOpenAISubscriptionImageRow). It returns the re-loaded account and the rows as stored.
 func (s *Service) storeDiscoveredVendorModels(ctx context.Context, id string, rows []routing.VendorAccountModel) (routing.VendorAccount, []routing.VendorAccountModel, error) {
 	unlock, err := s.vendorModelWrites.lock(ctx, id)
 	if err != nil {
@@ -448,7 +477,7 @@ func (s *Service) storeDiscoveredVendorModels(ctx context.Context, id string, ro
 	if err != nil {
 		return routing.VendorAccount{}, nil, notFoundAsVendorAccountNotFound(err)
 	}
-	rows, _ = relabelVendorModels(withOpenAIDecisionModelRows(acc, rows), acc.ModelPrefix)
+	rows, _ = relabelVendorModels(withOpenAISubscriptionImageRow(acc, withOpenAIDecisionModelRows(acc, rows)), acc.ModelPrefix)
 	if err := s.routes.SetVendorAccountModels(ctx, acc.ID, rows); err != nil {
 		return routing.VendorAccount{}, nil, notFoundAsVendorAccountNotFound(err)
 	}

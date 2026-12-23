@@ -71,7 +71,7 @@ func TestVendorCatalogOpenAISplitsByAuthType(t *testing.T) {
 		authType string
 		want     []string
 	}{
-		{routing.VendorAuthSubscription, []string{"gpt-5", "gpt-5-mini"}},
+		{routing.VendorAuthSubscription, []string{"gpt-5", "gpt-5-mini", "gpt-image-2"}},
 		{routing.VendorAuthAPIKey, []string{"gpt-5", "gpt-5-mini", "gpt-4.1", "o3", "gpt-6-luna"}},
 	} {
 		t.Run(tc.authType, func(t *testing.T) {

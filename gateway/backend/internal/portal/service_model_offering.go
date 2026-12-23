@@ -370,8 +370,8 @@ func addVendorDecisionCandidates(capable, callable map[string]struct{}, vendor m
 // [image_edit] (an edit), the requests the resolver opts into the vendor path
 // (routing's isVendorImagesRequest) -- whose row serves that capability
 // (vendor.image, vendor.imageEdit: routing.IsVendorImageModel, a GitHub
-// Copilot row listing the endpoint). capableNames cannot see them, because it
-// folds mapping views and a vendor model has none. Every other flavor or list
+// Copilot or OpenAI subscription row listing the endpoint). capableNames
+// cannot see them, because it folds mapping views and a vendor model has none. Every other flavor or list
 // adds nothing. Like the listing's flags (overlayVendorImageFlags) it is ORed
 // in, also for a name a self-hosted model shares.
 func addVendorImageCandidates(capable, callable map[string]struct{}, vendor vendorListing, flavor string, required []string) {
