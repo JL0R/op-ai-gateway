@@ -455,7 +455,12 @@ func TestPrivateProjectChatInvisibleToMembers(t *testing.T)
 - Labels:
   - The new view's label is "Projects" / "Projekte".
   - The existing usage view (`projects`) is relabelled "Usage projects" / "Nutzungsprojekte". The view id is unchanged.
-- The project page lists members with roles (the owner adds members from a name picker fed by `/candidates`, which shows only users from shared groups and projects, or invites anyone else by email; pending invites are listed with revoke; the owner changes roles and removes members; anyone can leave). After an email invite the page shows the same confirmation in every case: \"If this address belongs to a portal user, they will get an invitation.\" The invite link opens an accept page (`file-projects` view with the token) that calls `accept` and then opens the project, the project's storage server (the owner picks from the eligible list), its groups (create, rename, delete, assign project chats) and its areas (used and quota). Its shared chats open in the chat view.
+- The project page shows:
+  - members with roles. The owner adds members from a name picker fed by `/candidates` (only users from shared groups and projects) or invites anyone else by email, sees pending invites with revoke, changes roles and removes members; anyone can leave;
+  - after an email invite, the same confirmation in every case: "If this address belongs to a portal user, they will get an invitation.";
+  - the project's storage server (the owner picks from the eligible list), its groups (create, rename, delete, assign project chats) and its areas (used and quota);
+  - its shared chats, which open in the chat view.
+- The invite link opens an accept page (the `file-projects` view with the token) that calls `accept` and then opens the project.
 
 - [ ] **Step 1: Write the failing tests** — `it('adds a member from the candidate picker and shows the role')`, `it('shows the same confirmation after any email invite')`, `it('accepts an invite from the link')`, `it('leaving as owner warns that ownership passes on')`, `it('lists shared project chats under the project in the sidebar')`, `it('disables the composer for a reader')`, `it('reloads on chat.stale')`.
 - [ ] **Step 2: Run them and see them fail.** Command: `npx vitest run src/components/projects src/chat/ChatSidebar.test.tsx`. Expected: FAIL.
