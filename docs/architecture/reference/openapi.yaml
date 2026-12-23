@@ -405,9 +405,10 @@ paths:
         or no healthy host), which this path-level spec does not enumerate.
         The body may instead be `application/json` (Codex's shape: `model`,
         `prompt`, `images` of 1 to 16 `{image_url}` data URLs or `{file_id}`);
-        only an OpenAI subscription target (`gpt-image-2`) reads it, any other
-        target answers 400 `images.edit_json_unsupported`. `stream` is refused
-        (400 `images.stream_unsupported`) in either shape.
+        an OpenAI subscription target (`gpt-image-2`) takes it as sent; any
+        other target gets it converted to multipart (data URLs decoded, a
+        `file_id` refused with 400 `images.edit_file_id_unsupported`).
+        `stream` is refused (400 `images.stream_unsupported`) in either shape.
 
         Alias: /openai/v1/images/edits.
       security: [{ bearerAuth: [] }]
@@ -2004,6 +2005,17 @@ paths:
                     Let Codex offer the gpt-5.4-mini switch (the gateway
                     omits its own credits flags). Effective only with
                     send_usage_limits. Absent means off.
+                codex_image_target:
+                  type: string
+                  description: >
+                    Where this token's requests for the bare model gpt-image-2
+                    go: auto (ordinary name resolution), off (404
+                    routing.no_model_route) or mapping:<id> (one local image
+                    mapping). Absent keeps the stored value on update and means
+                    auto on create; an empty string returns it to auto. A
+                    changed mapping:<id> must be reachable by the token's
+                    owner (400 token.codex_image_mapping_invalid); anything
+                    else is 400 token.codex_image_target_invalid. Not gated.
                 agent_access:
                   type: string
                   enum: [none, all, selected]
@@ -2101,6 +2113,17 @@ paths:
                   description: >
                     Replaces the stored flag when present (true or false);
                     absent keeps it. Effective only with send_usage_limits.
+                codex_image_target:
+                  type: string
+                  description: >
+                    Where this token's requests for the bare model gpt-image-2
+                    go: auto (ordinary name resolution), off (404
+                    routing.no_model_route) or mapping:<id> (one local image
+                    mapping). Absent keeps the stored value on update and means
+                    auto on create; an empty string returns it to auto. A
+                    changed mapping:<id> must be reachable by the token's
+                    owner (400 token.codex_image_mapping_invalid); anything
+                    else is 400 token.codex_image_target_invalid. Not gated.
                 agent_access:
                   type: string
                   enum: [none, all, selected]
@@ -9376,10 +9399,12 @@ components:
             type: object
             required: [model, prompt, images]
             description: >
-              Codex's edit body, read only by an OpenAI subscription target
-              (`gpt-image-2`); any other target answers 400
-              `images.edit_json_unsupported`. Other keys (`size`, `quality`,
-              `background`, `output_format`, `n`) reach the backend as sent.
+              Codex's edit body. An OpenAI subscription target
+              (`gpt-image-2`) takes it as sent (`size`, `quality`,
+              `background`, `output_format`, `n` reach the backend
+              unchanged); any other target gets it converted to multipart
+              (data URLs decoded, a `file_id` refused with 400
+              `images.edit_file_id_unsupported`).
             properties:
               model: { type: string }
               prompt: { type: string }
@@ -10548,6 +10573,14 @@ components:
         decisions_emulation: { type: boolean }
         send_usage_limits: { type: boolean }
         codex_model_switch_prompt: { type: boolean }
+        codex_image_target:
+          type: string
+          description: auto, off or mapping:<id>; see the create request.
+        codex_image_target_active:
+          type: boolean
+          description: >
+            Read-only. False only when a mapping:<id> target no longer resolves
+            for the token's owner (the value is kept, not cleared).
     UpdateMappingRequest:
       type: object
       description: >
@@ -10650,6 +10683,9 @@ components:
         decisions_emulation: { type: boolean }
         send_usage_limits: { type: boolean }
         codex_model_switch_prompt: { type: boolean }
+        codex_image_target:
+          type: string
+          description: auto, off or mapping:<id>; "" on update returns to auto.
     TokenVendorAccess:
       type: object
       description: >

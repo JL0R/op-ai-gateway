@@ -1355,7 +1355,7 @@ decision read, and every answer says so.
 - **Not verified live** (§10): the Codex backend accepting `text.format` `json_schema` for `gpt-6-luna`, the shape of the answer text under
   it, and the token accounting.
 
-**Subscription images (`gpt-image-2`).** Every OpenAI subscription account serves one
+**Subscription images (`gpt-image-2`, [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough)).** Every OpenAI subscription account serves one
 synthetic image row, `gpt-image-2` (capabilities `image` and `image_edit`, flavor
 `openai_images`). It is not stored with the discovered rows (discovery never returns it, so
 a rediscovery cannot drop it); the portal adds it when it lists the account's models
@@ -1382,9 +1382,11 @@ image model never reaches the account.
   relayed unchanged apart from the model. A multipart edit is converted to that JSON shape
   (each image becomes a data URL; `model`, `prompt`, `size`, `quality`, `background`, `n` and
   `output_format` are copied; the mask is dropped, as for Copilot).
-- **Rate-limit headers and the snapshot.** The `x-codex-*` family on an image answer is
-  forwarded to the client like it is on subscription Responses passthrough, with the
-  `x-codex-active-limit: imagegen_premium` family name as sent. It is **not** recorded into the
+- **Rate-limit headers and the snapshot.** The `x-codex-*` family on an image answer (with the
+  `x-codex-active-limit: imagegen_premium` family name as sent) is forwarded only to a token
+  with `send_usage_limits` that is entitled to the account's figures, gated exactly as on
+  subscription Responses passthrough (`forwardImageRateLimitHeaders`); `retry-after` and
+  `x-should-retry` are always forwarded. It is **not** recorded into the
   account's usage snapshot or windows: those figures describe the `imagegen_premium` limit,
   and recording them would overwrite the Responses snapshot (§5) the account's five-hour and
   weekly display is built from.
@@ -1394,6 +1396,10 @@ image model never reaches the account.
   [ADR-041](../09-architecture-decisions.md#adr-041--a-billable-measure-is-a-unit-quantity-pair-never-a-scalar)(b)).
 - **Routing.** The name routes like any model name of the account: routing order, vendor
   account groups, failover and limit cooldowns apply unchanged.
+- **Per-token target.** A token's `codex_image_target` can send the bare `gpt-image-2` to a
+  local image mapping instead, or turn it off, so the account's row serves only a token on
+  `auto` ([Security, Authentication & Authorization §4](security-auth-rbac.md#codex-image-target-per-token),
+  [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough)).
 
 ### 4.3 Credential resolution at the edge
 
@@ -2821,7 +2827,7 @@ from the principal limiter's energy `CostBudget`, which is unchanged.
 | `budget` | an admin, on a user or a service | what the principal spends on **any** vendor account | four `principal_limits` columns (`vendor_cost_budget`, `_currency`, `_period`, `vendor_cost_tolerance_pct`) |
 | `total` | the account's owner or a co-manager | the account's spend by **every** principal, the owner included | `vendor_account_cost_limits`, scope `total` |
 
-Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-161-migrations));
+Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-162-migrations));
 the account rows cascade with the account. Each limit has an `amount` above 0, a `currency`
 (`EUR` or `USD`, case-sensitive), a `period` (`day`, `week` or `month`, default `month`) and a
 `tolerance_pct` from 0 to 100 (default 10, and 0 is a hard cut). Anything else is
@@ -3981,7 +3987,7 @@ deliberate, named choice**, because `all: true` never covers a shared account (�
 
 The policy is the token's `vendor_access` (wire) / `vendor_provider_access`
 (column, a JSON string on `api_tokens`, migration 85;
-[Data Model](../reference/data-model.md#4-migration-history-161-migrations)):
+[Data Model](../reference/data-model.md#4-migration-history-162-migrations)):
 
 ```json
 { "all": false,
