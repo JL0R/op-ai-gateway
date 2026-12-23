@@ -929,6 +929,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'routing.admission_queue_full': 'errorRoutingAdmissionQueueFull',
   'routing.admission_queue_timeout': 'errorRoutingAdmissionQueueTimeout',
   'provider.unavailable': 'errorProviderUnavailable',
+  'portal.chat_suggest_unavailable': 'errorChatSuggestUnavailable',
   'provider.timeout': 'errorProviderTimeout',
   'provider.invalid_response': 'errorProviderInvalidResponse',
   'model.not_allowed': 'errorModelNotAllowed',

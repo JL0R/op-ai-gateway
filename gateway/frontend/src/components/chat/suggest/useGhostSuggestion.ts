@@ -12,6 +12,9 @@ export type GhostState = {
   suggestion: string;
   status: 'idle' | 'not_ready' | 'error';
   errorMessage?: string;
+  // The reported failure itself (set together with errorMessage), so the caller can
+  // localise it (formatPortalError) instead of showing the backend's raw message.
+  error?: unknown;
 };
 
 export type GhostOptions = {
@@ -126,7 +129,7 @@ export function useGhostSuggestion(opts: GhostOptions) {
             setSuggestion(completion);
           }
           if (mountedRef.current)
-            setState((s) => ({ ...s, status: 'idle', errorMessage: undefined }));
+            setState((s) => ({ ...s, status: 'idle', errorMessage: undefined, error: undefined }));
           settled();
         },
         (err: unknown) => {
@@ -151,6 +154,7 @@ export function useGhostSuggestion(opts: GhostOptions) {
                 ...s,
                 status: 'error',
                 errorMessage: report ? message : undefined,
+                error: report ? err : undefined,
               }));
             }
           }
@@ -226,12 +230,16 @@ export function useGhostSuggestion(opts: GhostOptions) {
     setState({ suggestion: '', status: 'idle' });
   }, [opts.enabled, clearTimer]);
 
-  // A different chat, token or model never shows the old suggestion.
+  // A different chat, token or model never shows the old suggestion, and the draft of the
+  // old context is never sent with the new one: neither from a pause still running nor
+  // queued behind the request in flight.
   useEffect(() => {
     epochRef.current++;
+    clearTimer();
+    pendingRef.current = false;
     cacheRef.current = undefined;
     setSuggestion('');
-  }, [opts.contextKey, setSuggestion]);
+  }, [opts.contextKey, clearTimer, setSuggestion]);
 
   useEffect(() => {
     mountedRef.current = true;

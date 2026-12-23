@@ -748,6 +748,10 @@ describe('errorLabelByCode (whole-map invariants)', () => {
     'portal.chat_run_active',
     'portal.chat_run_limit',
     'portal.chat_run_history_too_large',
+    // The prompt-suggestion endpoint's refusal of a model that cannot suggest
+    // (chat_suggest_endpoint.go). Its not_ready twin is handled by code in the
+    // suggest hook and never shown as a message.
+    'portal.chat_suggest_unavailable',
     'mapping.capability_reserved',
     'gateway.chat_run_timeout',
     'gateway.chat_run_image_dispatch_failed',

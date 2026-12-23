@@ -131,8 +131,8 @@ const isThemeModule = (p: string) => p.startsWith('theme/');
 const isChatModule = (p: string) => p.startsWith('components/chat/');
 
 // The only components/chat/** modules a non-chat file may import. Everything
-// else in chat/ (chatDoc.ts, useChatRuns.ts, useChatPersistence.ts) is
-// chat-internal wiring reached only through these two.
+// else in chat/ (chatDoc.ts, useChatRuns.ts, useChatPersistence.ts, the suggest
+// hook and helpers, ...) is chat-internal wiring reached only through these.
 const CHAT_PUBLIC_ENTRIES = new Set([
   'components/chat/ChatStore.tsx',
   'components/chat/ChatSidebar.tsx',
@@ -140,11 +140,10 @@ const CHAT_PUBLIC_ENTRIES = new Set([
   // Agents tab; both are self-contained views over the agent chat hook.
   'components/chat/AgentChatView.tsx',
   'components/chat/AgentPicker.tsx',
-  // Prompt suggestions (ghost text): Chat.tsx renders the composer overlay, drives it with
-  // the suggestion hook and builds the suggestion picker from the eligibility helpers.
+  // Prompt suggestions (ghost text): Chat.tsx renders the composer overlay and takes the
+  // picker's and the overlay's props from useChatSuggestions.
   'components/chat/suggest/GhostTextField.tsx',
-  'components/chat/suggest/useGhostSuggestion.ts',
-  'components/chat/suggest/suggestModels.ts',
+  'components/chat/suggest/useChatSuggestions.ts',
 ]);
 
 function describeEdge(e: Edge): string {
@@ -289,7 +288,7 @@ describe('frontend architecture: layer boundaries', () => {
     );
     assertNoViolations(
       matches,
-      'components/chat/** internals (anything but ChatStore.tsx and ChatSidebar.tsx) must not be imported from outside components/chat/**',
+      'components/chat/** internals (anything but the CHAT_PUBLIC_ENTRIES) must not be imported from outside components/chat/**',
     );
   });
 });

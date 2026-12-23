@@ -8,7 +8,16 @@ import { ChatStoreProvider } from './chat/ChatStore';
 import { SUGGEST_MODEL_STORAGE_KEY } from './chat/suggest/suggestModels';
 import { ToastProvider } from './shared/ToastProvider';
 import { messages } from '../i18n';
-import { chatSuggestApi, type ModelOption, type PortalToken, type StartChatRunBody } from '../api';
+import {
+  NO_SPEECH_LANGUAGE,
+  NO_SPEECH_STREAMING,
+  chatSuggestApi,
+  PortalApiError,
+  type ModelOption,
+  type PortalToken,
+  type StartChatRunBody,
+} from '../api';
+import { formatPortalError } from './shared/format';
 
 const t = messages.en;
 
@@ -76,6 +85,7 @@ const models: ModelOption[] = [
     loading_on_count: 0,
     local: true,
     role: 'speech',
+    speech: true,
   },
   {
     id: 'image-g',
@@ -152,8 +162,8 @@ function makeApi(rows: Row[], fetcher: Mock) {
     serverModels: vi.fn(async () => []),
     modelImageOptions: vi.fn(async () => ({})),
     modelVoices: vi.fn(async () => []),
-    modelSpeechLanguage: vi.fn(),
-    modelSpeechStreaming: vi.fn(),
+    modelSpeechLanguage: vi.fn(async () => NO_SPEECH_LANGUAGE),
+    modelSpeechStreaming: vi.fn(async () => NO_SPEECH_STREAMING),
     modelTranscriptionStreaming: vi.fn(async () => false),
     createLiveTranscriptionTicket: vi.fn(),
     createVoiceChatTicket: vi.fn(),
@@ -200,12 +210,21 @@ async function pickOption(comboLabel: string, optionText: string) {
 }
 
 function composer() {
-  return screen.getByRole('textbox', { name: t.messageLabel }) as HTMLTextAreaElement;
+  // By id: an image or speech thread labels the same field differently.
+  const el = document.getElementById('chat-message');
+  if (!(el instanceof HTMLTextAreaElement)) throw new Error('composer not rendered');
+  return el;
 }
 
 function suggestPicker() {
   return screen.getByRole('combobox', { name: t.chatSuggestModel }) as HTMLInputElement;
 }
+
+// A positive wait spans the 300 ms pause plus the request under CI load.
+const SLOW = { timeout: 5000 };
+
+// Longer than the 300 ms pause: a request that was going to be sent has been by now.
+const pastThePause = () => act(() => new Promise((r) => setTimeout(r, 500)));
 
 function mirrorText() {
   return document.querySelector('[data-ghost-mirror]')?.textContent ?? '';
@@ -295,7 +314,7 @@ describe('Chat prompt suggestions', () => {
     expect(screen.getByText(t.chatSuggestModelGone)).toBeInTheDocument();
     expect(storage.get(SUGGEST_MODEL_STORAGE_KEY)).toBe('gone-model');
     type('Hello');
-    await new Promise((r) => setTimeout(r, 400));
+    await pastThePause();
     expect(fetcher).not.toHaveBeenCalled();
   });
 
@@ -304,7 +323,7 @@ describe('Chat prompt suggestions', () => {
     renderChat();
     expect(await screen.findByText(t.chatSuggestNotLoaded)).toBeInTheDocument();
     type('Hello');
-    await new Promise((r) => setTimeout(r, 400));
+    await pastThePause();
     expect(fetcher).not.toHaveBeenCalled();
   });
 
@@ -318,7 +337,7 @@ describe('Chat prompt suggestions', () => {
     ]);
     await screen.findByText('first answer');
     type('Hello');
-    await waitFor(() => expect(mirrorText()).toBe('Hello world'));
+    await waitFor(() => expect(mirrorText()).toBe('Hello world'), SLOW);
     expect(composer().value).toBe('Hello');
     const [url, init] = fetcher.mock.calls[0];
     expect(url).toBe('/api/portal/chat-suggest');
@@ -345,7 +364,7 @@ describe('Chat prompt suggestions', () => {
     const { api } = renderChat();
     await screen.findByRole('combobox', { name: t.chatSuggestModel });
     type('Hello');
-    await waitFor(() => expect(mirrorText()).toBe('Hello world'));
+    await waitFor(() => expect(mirrorText()).toBe('Hello world'), SLOW);
     fireEvent.keyDown(composer(), { key: 'Enter' });
     await waitFor(() => expect(api.startChatRun).toHaveBeenCalled());
     const body = api.startChatRun.mock.calls[0][1];
@@ -363,7 +382,7 @@ describe('Chat prompt suggestions', () => {
       ).toBe('Runner'),
     );
     type('Hello');
-    await waitFor(() => expect(fetcher).toHaveBeenCalled());
+    await waitFor(() => expect(fetcher).toHaveBeenCalled(), SLOW);
     const [, init] = fetcher.mock.calls[0];
     expect(init.headers['X-OP-Run-As-Token']).toBe('tok_1');
   });
@@ -374,11 +393,11 @@ describe('Chat prompt suggestions', () => {
     await screen.findByRole('combobox', { name: t.chatSuggestModel });
     // Caret in the middle of the draft: a suggestion would be drawn over the tail.
     type('Hello there', 5);
-    await new Promise((r) => setTimeout(r, 400));
+    await pastThePause();
     expect(fetcher).not.toHaveBeenCalled();
     // Only whitespace after the caret counts as the end.
     type('Hello  \n', 5);
-    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1), SLOW);
     expect(JSON.parse(fetcher.mock.calls[0][1].body)).toMatchObject({
       prefix: 'Hello',
       suffix: '  \n',
@@ -391,7 +410,7 @@ describe('Chat prompt suggestions', () => {
     await screen.findByRole('combobox', { name: t.chatSuggestModel });
     type('Hello');
     act(() => composer().blur());
-    await new Promise((r) => setTimeout(r, 400));
+    await pastThePause();
     expect(fetcher).not.toHaveBeenCalled();
   });
 
@@ -403,8 +422,91 @@ describe('Chat prompt suggestions', () => {
     renderChat();
     await screen.findByRole('combobox', { name: t.chatSuggestModel });
     type('Hello');
-    expect(await screen.findByText(t.chatSuggestError('bad key'))).toBeInTheDocument();
+    const shown = t.chatSuggestError(
+      formatPortalError(new PortalApiError(401, 'upstream.unauthorized', 'bad key'), t),
+    );
+    expect(await screen.findByText(shown, undefined, SLOW)).toBeInTheDocument();
     // The chat stays usable: the composer is still there and holds the draft.
     expect(composer().value).toBe('Hello');
+  });
+
+  it('localises the error hint like every portal error', async () => {
+    storage.set(SUGGEST_MODEL_STORAGE_KEY, 'chat-a');
+    fetcher.mockImplementation(async () =>
+      jsonResponse(
+        { error: { code: 'portal.chat_suggest_unavailable', message: 'raw english' } },
+        400,
+      ),
+    );
+    renderChat();
+    await screen.findByRole('combobox', { name: t.chatSuggestModel });
+    type('Hello');
+    expect(
+      await screen.findByText(
+        t.chatSuggestError(`portal.chat_suggest_unavailable: ${t.errorChatSuggestUnavailable}`),
+        undefined,
+        SLOW,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/raw english/)).toBeNull();
+  });
+
+  it('keeps the not-ready and error hints when the composer loses the focus', async () => {
+    storage.set(SUGGEST_MODEL_STORAGE_KEY, 'chat-a');
+    fetcher.mockImplementation(async () =>
+      jsonResponse({ error: { code: 'portal.chat_suggest_not_ready', message: 'nope' } }, 409),
+    );
+    const { view } = renderChat();
+    await screen.findByRole('combobox', { name: t.chatSuggestModel });
+    type('Hello');
+    expect(await screen.findByText(t.chatSuggestNotLoaded, undefined, SLOW)).toBeInTheDocument();
+    act(() => composer().blur());
+    expect(screen.getByText(t.chatSuggestNotLoaded)).toBeInTheDocument();
+    view.unmount();
+
+    fetcher.mockImplementation(async () =>
+      jsonResponse({ error: { code: 'upstream.unauthorized', message: 'bad key' } }, 401),
+    );
+    renderChat();
+    await screen.findByRole('combobox', { name: t.chatSuggestModel });
+    type('Hello');
+    const shown = t.chatSuggestError(
+      formatPortalError(new PortalApiError(401, 'upstream.unauthorized', 'bad key'), t),
+    );
+    expect(await screen.findByText(shown, undefined, SLOW)).toBeInTheDocument();
+    act(() => composer().blur());
+    expect(screen.getByText(shown)).toBeInTheDocument();
+  });
+
+  it('asks once for the draft when the composer gets the focus back', async () => {
+    storage.set(SUGGEST_MODEL_STORAGE_KEY, 'chat-a');
+    renderChat();
+    await screen.findByRole('combobox', { name: t.chatSuggestModel });
+    type('Hello');
+    act(() => composer().blur());
+    await pastThePause();
+    expect(fetcher).not.toHaveBeenCalled();
+    act(() => composer().focus());
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1), SLOW);
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toMatchObject({ prefix: 'Hello' });
+    await waitFor(() => expect(mirrorText()).toBe('Hello world'), SLOW);
+    await pastThePause();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['an image', 'Image G'],
+    ['a speech', 'Speech F'],
+  ])('%s thread sends no suggest request', async (_kind, modelName) => {
+    storage.set(SUGGEST_MODEL_STORAGE_KEY, 'chat-a');
+    renderChat();
+    await screen.findByRole('combobox', { name: t.chatSuggestModel });
+    await pickOption(t.chatModel, modelName);
+    await waitFor(() =>
+      expect(screen.queryByRole('combobox', { name: t.chatSuggestModel })).toBeNull(),
+    );
+    type('Hello');
+    await pastThePause();
+    expect(fetcher).not.toHaveBeenCalled();
   });
 });

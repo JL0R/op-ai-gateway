@@ -216,6 +216,41 @@ describe('useGhostSuggestion', () => {
     expect(h.result.current.suggestion).toBe('');
   });
 
+  it('a context change inside the pause sends nothing for the old draft', async () => {
+    const h = setup();
+    type(h, 'Hello');
+    await tick(100);
+    h.rerender({ contextKey: 'c2' });
+    await tick(300);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it('a context change drops the request queued behind the in-flight one', async () => {
+    const h = setup();
+    type(h, 'Hello');
+    await tick(300);
+    type(h, 'Hello w');
+    await tick(300); // the pause passed while the first request is in flight: queued
+    h.rerender({ contextKey: 'c2' });
+    await settle(h.calls[0], ' world');
+    await tick(300);
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it('exposes the reported error itself beside its message', async () => {
+    const h = setup();
+    type(h, 'Hello');
+    await tick(300);
+    const err = new PortalApiError(400, 'portal.chat_suggest_unavailable', 'cannot');
+    await act(async () => {
+      h.calls[0].reject(err);
+      await Promise.resolve();
+    });
+    expect(h.result.current.status).toBe('error');
+    expect(h.result.current.error).toBe(err);
+    expect(h.result.current.errorMessage).toBe('cannot');
+  });
+
   it('reports an error at most once a minute per message', async () => {
     const h = setup();
     const fail = async (text: string) => {
