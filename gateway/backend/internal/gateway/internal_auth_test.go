@@ -44,8 +44,8 @@ func TestInternalAuthAcceptsCorrectSecret(t *testing.T) {
 	if tok.UserID != "usr_1" || tok.ID != "" || !tok.HasScope("gateway:use") {
 		t.Fatalf("unexpected principal: %+v", tok)
 	}
-	if !tok.LogCommunication {
-		t.Fatal("expected capture flag copied from user profile")
+	if tok.LogCommunication || tok.PortalChat {
+		t.Fatal("the profile's log_communication must not be copied, and no header means not portal chat")
 	}
 }
 

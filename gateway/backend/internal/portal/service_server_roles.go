@@ -119,6 +119,9 @@ func (s *Service) checkRemovedRolesUnused(ctx context.Context, server routing.AI
 		}
 	}
 	if server.HasRole(routing.ServerRoleStorage) && !slices.Contains(desired, routing.ServerRoleStorage) {
+		if err := s.refuseServerInUse(ctx, server.ID); err != nil {
+			return err
+		}
 		active, err := s.routes.StorageJobsBySource(ctx, server.ID, true, 1)
 		if err != nil {
 			return err

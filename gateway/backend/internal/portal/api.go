@@ -15,6 +15,7 @@ import (
 	"op-ai-gateway/internal/mcpjwt"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
 	"op-ai-gateway/internal/vendorauth"
 	"time"
@@ -439,6 +440,23 @@ type API interface {
 	VendorAccountSharingEnabled(context.Context) bool
 	StorageModuleFlags(context.Context) (StorageModuleFlags, error)
 	RequireStorageModule(context.Context) error
+	FilesModuleFlags(context.Context) (FilesModuleFlags, error)
+	RequireFilesModule(context.Context) error
+	FilesSettings(context.Context) (FilesSettings, error)
+	EnsureUserArea(context.Context, string, string, string) (store.FileArea, error)
+	ChatAreaRoots(context.Context, string, string) ([]AreaRoot, error)
+	AreaAccess(context.Context, string) (AreaAccess, error)
+	ListMyAreas(context.Context, string) ([]MyAreaDTO, error)
+	ListFileAreasAdmin(context.Context, auth.Token) ([]AdminFileAreaDTO, error)
+	SetFileAreaQuota(context.Context, auth.Token, string, int64) error
+	SweepFileAreas(context.Context, time.Time, func(context.Context, AreaAccess) error) error
+	LiveFileAreas(context.Context) ([]store.FileArea, error)
+	MarkFileAreaCompacted(context.Context, string, time.Time) error
+	CreateChatGroup(context.Context, string, string) (ChatGroupDTO, error)
+	RenameChatGroup(context.Context, string, string, string) (ChatGroupDTO, error)
+	DeleteChatGroup(context.Context, string, string) error
+	ListChatGroups(context.Context, string) ([]ChatGroupDTO, error)
+	SetChatGroupChats(context.Context, string, string, []string) error
 	WorkloadModuleEnabled(context.Context) (bool, error)
 	RequireWorkloadModule(context.Context) error
 	AgentsEnabled(context.Context) bool

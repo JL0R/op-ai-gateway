@@ -301,7 +301,6 @@ export function TokenList({
   const chatSession = tokens.find((row) => row.is_chat_session) ?? null;
   const realTokens = tokens.filter((row) => !row.is_chat_session);
   const [chatDraft, setChatDraft] = useState<{
-    log_communication: boolean;
     secret: boolean;
     vendor_access?: VendorAccessDraft;
   } | null>(null);
@@ -614,7 +613,6 @@ export function TokenList({
         : undefined;
     try {
       await api.updateChatSettings({
-        log_communication: next.log_communication,
         secret: next.secret,
         ...(vendorAccess ? { vendor_access: vendorAccess } : {}),
       });
@@ -623,7 +621,6 @@ export function TokenList({
           row.is_chat_session
             ? {
                 ...row,
-                log_communication: next.log_communication,
                 secret: next.secret,
                 ...(vendorAccess ? { vendor_access: vendorAccess } : {}),
               }
@@ -1116,7 +1113,6 @@ export function TokenList({
 
   const chatDraftValue = chatSession
     ? (chatDraft ?? {
-        log_communication: chatSession.log_communication,
         secret: chatSession.secret,
       })
     : null;
@@ -1145,21 +1141,10 @@ export function TokenList({
           title={t.chatSessionName}
           subtitle={t.chatSessionHint}
         >
+          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1.5 }}>
+            {t.portalChatsNeverRecorded}
+          </Typography>
           <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5 }}>
-            <FormControlLabel
-              control={
-                <Checkbox
-                  checked={chatDraftValue.log_communication}
-                  onChange={(e) =>
-                    setChatDraft({ ...chatDraftValue, log_communication: e.target.checked })
-                  }
-                  slotProps={{
-                    input: { 'aria-label': `${t.tokenLogCommunicationLabel} ${t.chatSessionName}` },
-                  }}
-                />
-              }
-              label={t.tokenLogCommunicationLabel}
-            />
             <FormControlLabel
               control={
                 <Checkbox

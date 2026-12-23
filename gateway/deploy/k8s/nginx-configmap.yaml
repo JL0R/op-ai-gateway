@@ -93,6 +93,7 @@ data:
         # a denial of ARMING, never a bypass), but free to close at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         # The last hop's real scheme. SET from $scheme, never blanked: this is the
         # gateway's only trustworthy statement about whether the request reached
         # nginx over TLS, so a client-supplied value must be OVERWRITTEN (which
@@ -149,6 +150,7 @@ data:
         # a denial of ARMING, never a bypass), but free to close at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -212,6 +214,7 @@ data:
         # a denial of ARMING, never a bypass), but free to close at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -249,6 +252,7 @@ data:
         # See the agent stream above for why the self-probe marker is blanked at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -291,6 +295,7 @@ data:
         # See the agent stream above for why the self-probe marker is blanked at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -323,6 +328,7 @@ data:
         # See the agent stream above for why the self-probe marker is blanked at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -345,6 +351,7 @@ data:
         # See the agent stream above for why the self-probe marker is blanked at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -438,6 +445,7 @@ data:
         # See the agent stream above for why the self-probe marker is blanked at the edge.
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_request_buffering off;
@@ -468,6 +476,7 @@ data:
         proxy_set_header X-OP-Server-Override-Force "";
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_request_buffering off;
@@ -503,6 +512,7 @@ data:
         proxy_set_header X-OP-Server-Override-Force "";
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_request_buffering off;
@@ -524,6 +534,7 @@ data:
         proxy_set_header X-OP-Server-Override-Force "";
         proxy_set_header X-OP-Edge-Self-Probe "";
         proxy_set_header X-OP-MCP-Source "";
+        proxy_set_header X-OP-Portal-Chat "";
         proxy_set_header X-OP-Edge-Scheme $scheme;
         proxy_buffering off;
         proxy_request_buffering off;

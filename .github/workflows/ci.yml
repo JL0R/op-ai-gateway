@@ -85,13 +85,19 @@ jobs:
           set -o pipefail
           golangci-lint fmt --diff
           go vet -tags e2e_agent ./...
-          golangci-lint run --build-tags e2e_agent
+          golangci-lint run --build-tags e2e_agent,e2e_area
           go test -timeout=25m ./...
           # A skip (no git-http-backend, no go tool) exits 0, so the verbose output is
           # checked: the test must have passed and not been skipped.
           go test -v ./internal/gateway/ -run TestAgentEndToEnd -tags e2e_agent -count=1 | tee e2e-agent.out
           grep -q -- '^--- PASS: TestAgentEndToEnd' e2e-agent.out
           ! grep -q -- '^--- SKIP: TestAgentEndToEnd' e2e-agent.out
+          # The area contract test builds the ServerAgent's area test server and drives
+          # the gateway's area client against it. Same skip guard as above.
+          go vet -tags e2e_area ./...
+          go test -v ./internal/areas/ -run TestAreaStoreContract -tags e2e_area -count=1 | tee e2e-area.out
+          grep -q -- '^--- PASS: TestAreaStoreContract' e2e-area.out
+          ! grep -q -- '^--- SKIP: TestAreaStoreContract' e2e-area.out
       # The server-agent module is left on the default: its slowest package is
       # ~47s, so even a 4x-degraded runner stays an order of magnitude clear.
       - name: Format check + lint + test (server-agent)

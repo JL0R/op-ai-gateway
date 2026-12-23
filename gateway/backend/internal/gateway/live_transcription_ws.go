@@ -328,6 +328,11 @@ func (s *Server) openLiveLoopback(ctx context.Context, claims liveTicketClaims, 
 	req.Header.Set(csrfHeaderName, "1")
 	req.Header.Set(internalAuthHeaderName, s.internalAuthSecret)
 	req.Header.Set(internalUserHeaderName, claims.UserID)
+	// A live session a portal session started is not captured; one a bearer
+	// started is API traffic (the ticket records who asked).
+	if claims.TokenID == "" && claims.ServiceID == "" {
+		req.Header.Set(portalChatHeaderName, "1")
+	}
 	if realtime {
 		req.Header.Set(realtimeRequiredHeaderName, "1")
 	}

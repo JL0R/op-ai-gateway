@@ -1145,6 +1145,8 @@ func (m *voiceMachine) openTurnLoopback() {
 		Channels:   m.claims.Channels,
 		Format:     m.claims.SampleFormat,
 		UserID:     m.claims.UserID,
+		TokenID:    m.claims.TokenID,
+		ServiceID:  m.claims.ServiceID,
 	}
 	wg := &m.relayWG
 	wg.Add(2)

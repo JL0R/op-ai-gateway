@@ -558,6 +558,11 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 		Trigger:   srv.ClusterReconcileTrigger(),
 		Pass:      srv.ReconcileClusters,
 	})
+	// Start the files loop: every hour the orphan and soft-delete sweep of
+	// the file areas (purging those past their window), then the compaction
+	// and chunk GC of the due areas. It does nothing while the files module
+	// is off. The area client's subscriptions stop after it, at cleanup.
+	cancelFiles := startFilesLoop(srv)
 	prevCleanup := cleanup
 	cleanup = func() error {
 		stopScheduler()
@@ -566,6 +571,10 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 		cancelAgentHub()
 		cancelGitHubChecks()
 		cancelClusters()
+		cancelFiles()
+		if srv.Areas != nil {
+			srv.Areas.Close()
+		}
 		// The server's lifetime is cancelled before this cleanup runs (main
 		// defers cancelBase after cleanup, so it runs first), which ends every
 		// cluster start; join them before the store closes.
@@ -849,6 +858,8 @@ func memoryDeps(cfg config.Config) (gateway.ServerDeps, func() error, error) {
 		UIPrefs:               uiPreferences,
 		Captures:              captures,
 		Chats:                 chats,
+		FileAreas:             store.NewMemoryFileAreaStore(),
+		ChatGroups:            store.NewMemoryChatGroupStore(chats),
 		SettingsVolatile:      true,
 		Account:               account.NewAPIWithTracing(acct),
 		Cleanup: func() error {
@@ -917,6 +928,10 @@ type depsBackend struct {
 	// buildRuntime.
 	Captures captureBackend
 	Chats    portal.ChatStore
+	// FileAreas is the file-area store the portal reads (areas per storage server).
+	FileAreas portal.FileAreaStore
+	// ChatGroups is the chat-group store the portal reads and writes.
+	ChatGroups portal.ChatGroupStore
 
 	// Cipher/CertCipher are nil for the memory driver (no encryption key
 	// concept there).
@@ -1085,7 +1100,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 	var portalService *portal.Service
 	portalService = portal.NewService(portal.ServiceDeps{
 		Users: b.Users, Tokens: b.Tokens, Usage: b.Usage, Routes: tracedRoutes, ModelLister: mux,
-		SystemSettings: b.SystemSettings, UIPrefs: b.UIPrefs, Captures: b.Captures, Chats: b.Chats,
+		SystemSettings: b.SystemSettings, UIPrefs: b.UIPrefs, Captures: b.Captures, Chats: b.Chats, FileAreas: b.FileAreas, ChatGroups: b.ChatGroups,
 		Cipher: b.Cipher, CertCipher: b.CertCipher,
 		OAuthAccessTTL: cfg.OAuthAccessTTL, OAuthRefreshTTL: cfg.OAuthRefreshTTL,
 		CertEdgeOutputDir: cfg.CertEdgeOutputDir, CertEdgeProbeTarget: cfg.CertEdgeProbeTarget,
@@ -1422,6 +1437,8 @@ func sqlDeps(cfg config.Config, sqlStore *store.SQLStore, driverCleanup func() e
 		UIPrefs:               sqlStore,
 		Captures:              captures,
 		Chats:                 chats,
+		FileAreas:             sqlStore,
+		ChatGroups:            sqlStore,
 		Cipher:                captureCipher,
 		CertCipher:            certCipher,
 		CaptureMaxBytes:       cfg.CaptureMaxBytes,

@@ -94,6 +94,9 @@ const serverStatusOptions = ['active', 'disabled', 'maintenance'] as const;
 // loops, so 5s already leads the underlying changes).
 const SERVER_LIST_POLL_MS = 5000;
 
+// Id of the caption under the files_allowed checkbox (see MANAGED_RUNTIME_ONLY_HELP_ID).
+const FILES_ALLOWED_HELP_ID = 'server-files-allowed-help';
+
 // Id of the caption that explains the managed_runtime_only checkbox, referenced
 // from the checkbox's own input via aria-describedby. A checkbox has no
 // helperText slot of its own, so the two halves are wired by id -- the reason
@@ -611,6 +614,10 @@ export function ServerList({
   // into a policy write.
   const [managedRuntimeOnly, setManagedRuntimeOnly] = useState(false);
   const [managedRuntimeOnlySeed, setManagedRuntimeOnlySeed] = useState(false);
+  // files_allowed (storage role, edit form only): the same seed discipline, since
+  // the PATCH field is a `*bool` and an omitted one means "unchanged".
+  const [filesAllowed, setFilesAllowed] = useState(false);
+  const [filesAllowedSeed, setFilesAllowedSeed] = useState(false);
   // LAN address and "listen only on it" (RPC clusters, edit form only). Same
   // seed discipline as managed_runtime_only: the PATCH carries a field only
   // when the operator changed it, since an omitted field means "unchanged"
@@ -956,6 +963,8 @@ export function ServerList({
     // "off" rather than leaking undefined into a controlled checkbox.
     setManagedRuntimeOnly(Boolean(server.managed_runtime_only));
     setManagedRuntimeOnlySeed(Boolean(server.managed_runtime_only));
+    setFilesAllowed(Boolean(server.files_allowed));
+    setFilesAllowedSeed(Boolean(server.files_allowed));
     setLanAddress(server.lan_address ?? '');
     setLanAddressSeed(server.lan_address ?? '');
     const choice = lanChoiceOf(server);
@@ -1152,6 +1161,8 @@ export function ServerList({
       if (managedRuntimeOnly !== managedRuntimeOnlySeed) {
         body.managed_runtime_only = managedRuntimeOnly;
       }
+      // Opting a server out while it holds file areas is 409 files.server_in_use.
+      if (filesAllowed !== filesAllowedSeed) body.files_allowed = filesAllowed;
       if (lanChoice !== lanChoiceSeed) {
         if (lanChoice === 'auto' || lanChoice === 'manual') {
           body.lan_source = lanChoice;
@@ -1874,6 +1885,28 @@ export function ServerList({
                   sx={{ display: 'block' }}
                 >
                   {t.serverManagedRuntimeOnlyHelp}
+                </Typography>
+              </Box>
+            )}
+            {editServer && rolesOf(editServer).includes('storage') && (
+              <Box>
+                <FormControlLabel
+                  control={
+                    <Checkbox
+                      checked={filesAllowed}
+                      onChange={(e) => setFilesAllowed(e.target.checked)}
+                      slotProps={{ input: { 'aria-describedby': FILES_ALLOWED_HELP_ID } }}
+                    />
+                  }
+                  label={t.serverFilesAllowedLabel}
+                />
+                <Typography
+                  id={FILES_ALLOWED_HELP_ID}
+                  variant="caption"
+                  color="text.secondary"
+                  sx={{ display: 'block' }}
+                >
+                  {t.serverFilesAllowedHelp}
                 </Typography>
               </Box>
             )}

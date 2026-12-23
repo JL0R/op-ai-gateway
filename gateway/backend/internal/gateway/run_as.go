@@ -40,5 +40,8 @@ func (s *Server) runAsPrincipal(w http.ResponseWriter, r *http.Request, token au
 		writePortalTokenError(w, err)
 		return token, false
 	}
+	// A portal chat turn that runs as a token stays portal chat: the token's own
+	// log_communication must not bring capture back.
+	runAs.PortalChat = token.PortalChat
 	return runAs, true
 }

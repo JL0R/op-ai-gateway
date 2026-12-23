@@ -812,6 +812,12 @@ these secrets over the API exposes only a boolean `*_set`/presence flag
 (e.g. whether an SMTP password is configured); the sealed or plaintext value
 itself is never returned to a client.
 
+**File areas.** The data key of every file area (`file_areas.dek_sealed`) and the area's gateway secret
+(`file_area_secrets.secret_sealed`) are sealed with the capture cipher by the same convention, with
+`key_version = capture.KeyVersion`. Files refuse a volatile store and a missing cipher (`409 files.key_required`), so
+a `plain:` value is never produced for them. **Losing the capture key loses every area**: the storage server holds
+only ciphertext and has no key ([File Areas §3](file-areas.md#3-keys-and-what-storage-sees)).
+
 ## See also
 
 - [Data Model (Reference)](../reference/data-model.md) — the concrete

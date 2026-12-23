@@ -200,15 +200,24 @@ func (s *Service) applyStorageModuleFlip(ctx context.Context, req UpdateSystemSe
 	if after.Storage == before.Storage && after.MirrorEffective() == before.MirrorEffective() {
 		return
 	}
-	if s.routes != nil {
-		if servers, err := s.routes.AIServers(ctx); err == nil {
-			for _, srv := range servers {
-				s.transferDocumentChanged(srv.ID)
-			}
-		}
-	}
+	s.republishTransferDocuments(ctx)
 	s.reconcileStoragePoliciesAsync()
 	s.reconcileMirrorPoliciesAsync()
+}
+
+// republishTransferDocuments pushes every server's transfer document again (best
+// effort: a failed server list pushes nothing, and agents also poll).
+func (s *Service) republishTransferDocuments(ctx context.Context) {
+	if s.routes == nil {
+		return
+	}
+	servers, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return
+	}
+	for _, srv := range servers {
+		s.transferDocumentChanged(srv.ID)
+	}
 }
 
 // appendStorageModuleWrites adds the module switches a settings update carries.

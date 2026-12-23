@@ -388,3 +388,48 @@ func TestTransferDriverReportsNothingBeforeItApplied(t *testing.T) {
 		t.Fatal("no report once a document was applied")
 	}
 }
+
+func TestReportMergesAreas(t *testing.T) {
+	a := &fakeConsumer{report: Report{Areas: []AreaReport{{AreaID: "far_a", HeadSeq: 3}}}}
+	b := &fakeConsumer{}
+	raw, ok := appliedDriver(t, a, b).Report()
+	if !ok {
+		t.Fatal("an areas-only report must not be empty")
+	}
+	var got Report
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Areas) != 1 || got.Areas[0].AreaID != "far_a" || got.Areas[0].HeadSeq != 3 {
+		t.Fatalf("merged = %s", raw)
+	}
+}
+
+// TestReportTrimKeepsListsAndAreas: cutting script logs to fit the frame must
+// not drop the GitHub lists or the areas.
+func TestReportTrimKeepsListsAndAreas(t *testing.T) {
+	log := strings.Repeat("<\x01", 8<<10-2) + "end ✓"
+	jobs := make([]JobReport, 16)
+	for i := range jobs {
+		jobs[i] = JobReport{JobID: fmt.Sprintf("job_%02d", i), Phase: PhaseScripting, ScriptLog: log}
+	}
+	c := &fakeConsumer{report: Report{
+		Jobs:        jobs,
+		GitHubLists: []GitHubListResult{{ID: "gh1"}},
+		Areas:       []AreaReport{{AreaID: "far_a"}},
+	}}
+	raw, ok := appliedDriver(t, c).Report()
+	if !ok {
+		t.Fatal("empty report")
+	}
+	var got Report
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.GitHubLists) != 1 || got.GitHubLists[0].ID != "gh1" || len(got.Areas) != 1 {
+		t.Fatalf("trimmed report lost lists: %s", raw[:min(len(raw), 300)])
+	}
+	if len(raw)+reportFrameEnvelopeBytes > int(gwapi.MaxWSFrameBytes) {
+		t.Fatalf("report = %d bytes", len(raw))
+	}
+}
