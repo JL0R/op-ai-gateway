@@ -35,8 +35,10 @@ import (
 //   - the mapping's name is not locked (groups.DirectAllowed: locked = reachable
 //     only through a group, and this is a direct request);
 //   - for a service token, the name passes the service allowlist, judged against
-//     the model actually served rather than gpt-image-2 (the gateway's preflight
-//     skips its own check for a mapping override, so this is the one place).
+//     the model actually served rather than gpt-image-2. The gateway's preflight
+//     judges the same name first (and leaves a mapping it cannot read to this
+//     resolver); this check is the defense in depth that holds for any caller
+//     of Resolve.
 //
 // The vendor accounts, affinity and the scorer are not consulted: the token
 // named the mapping. Like a server override, the request is served on the

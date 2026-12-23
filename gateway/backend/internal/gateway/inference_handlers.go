@@ -680,14 +680,14 @@ func (s *Server) inferenceGate(w http.ResponseWriter, r *http.Request, token aut
 	}
 	// A mapping override serves the mapping's own model, so the service allowlist
 	// is judged against that name and not against gpt-image-2 (the resolver
-	// re-checks it, and refuses a mapping it cannot read).
-	allowedAs := req.Model
+	// re-checks it too). A mapping that cannot be read is no model to judge: the
+	// resolver refuses it as no-route, so the allowlist is not consulted for
+	// gpt-image-2, which would answer 403 for a route that merely lapsed.
+	allowedAs, judge := req.Model, true
 	if req.MappingOverrideID != "" {
-		if served, ok := s.codexImageServedModel(r.Context(), req); ok {
-			allowedAs = served
-		}
+		allowedAs, judge = s.codexImageServedModel(r.Context(), req)
 	}
-	if !modelAllowed(token, allowedAs) {
+	if judge && !modelAllowed(token, allowedAs) {
 		writeModelNotAllowed(w)
 		return preflight{}, true
 	}

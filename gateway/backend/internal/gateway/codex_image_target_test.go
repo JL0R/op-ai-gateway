@@ -62,14 +62,22 @@ func TestApplyCodexImageTarget(t *testing.T) {
 // vLLM provider to reach it next to the subscription clients, and returns the
 // number of requests it has answered.
 func codexImageLocalUpstream(t *testing.T, e *copilotDispatchE2E) *atomic.Int32 {
-	routes := e.routes
 	t.Helper()
 	var hits atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	seedCodexImageLocalUpstream(t, e, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"created":1,"output_format":"png","data":[{"b64_json":"AA=="}]}`))
 	}))
+	return &hits
+}
+
+// seedCodexImageLocalUpstream is codexImageLocalUpstream with the stub's handler
+// supplied by the caller, for tests that look at what the stub was sent.
+func seedCodexImageLocalUpstream(t *testing.T, e *copilotDispatchE2E, handler http.Handler) {
+	t.Helper()
+	routes := e.routes
+	up := httptest.NewServer(handler)
 	t.Cleanup(up.Close)
 	u, err := url.Parse(up.URL)
 	if err != nil {
@@ -102,7 +110,6 @@ func codexImageLocalUpstream(t *testing.T, e *copilotDispatchE2E) *atomic.Int32 
 			t.Fatalf("seed local image mapping: %v", err)
 		}
 	}
-	return &hits
 }
 
 // setOwnerToken rewrites the e2e owner token through edit.

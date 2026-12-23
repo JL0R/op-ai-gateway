@@ -17,11 +17,6 @@ import (
 	"strings"
 )
 
-// codeImageEditJSONUnsupported is the code a JSON image edit is refused with when
-// its resolved target does not read one: only the ChatGPT backend behind an OpenAI
-// subscription account takes an edit as JSON (images.edit_json_unsupported).
-const codeImageEditJSONUnsupported = "images.edit_json_unsupported"
-
 // maxImageEditJSONImages is the most source images one JSON edit may carry.
 const maxImageEditJSONImages = 16
 

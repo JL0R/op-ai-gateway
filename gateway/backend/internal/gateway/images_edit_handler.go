@@ -751,12 +751,27 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 		return
 	}
 	subscription := isOpenAISubscriptionTarget(target)
+	// wire is the multipart form every non-subscription target is sent: the
+	// client's own, or, for a Codex JSON edit, its conversion (jsonEditToMultipart),
+	// made after the resolve (the target decides) and before anything is sent.
+	// form and raw stay the client's for the reselect and for capture.
+	wire, wireForm := raw, form
+	var wireContentType string
 	if form.json != nil && !subscription {
-		// Refused after the resolve (the target decides) and before anything is
-		// built or sent; a JSON edit for any other target is a Phase 2 conversion.
-		s.recordImageEditBadRequest(w, r, token, req, raw, start, codeImageEditJSONUnsupported,
-			"a JSON image edit is only accepted for a model served by an OpenAI subscription account; send multipart/form-data")
-		return
+		converted, contentType, err := jsonEditToMultipart(*form.json)
+		if err == nil {
+			wireForm, err = parseImageEditForm(contentType, converted)
+		}
+		if err != nil {
+			code, message := invalidImageEditRequest, err.Error()
+			var refusal *inference.Error
+			if errors.As(err, &refusal) {
+				code, message = refusal.Code, refusal.Message
+			}
+			s.recordImageEditBadRequest(w, r, token, req, raw, start, code, message)
+			return
+		}
+		wire, wireContentType = converted, contentType
 	}
 	// The multipart_proxy gate (imageEditTargetServed): after the resolve and the
 	// served-flavor conjunct, so a refusal those make still wins, and before
@@ -777,7 +792,7 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 	// gateway wrote.
 	omni := isSGLangOmniTarget(target)
 	if omni {
-		if refusal := sglangOmniEditSourceRefusal(raw, form.boundary); refusal != nil {
+		if refusal := sglangOmniEditSourceRefusal(wire, wireForm.boundary); refusal != nil {
 			s.recordImageSourceRefusal(w, r, token, req, raw, start, refusal)
 			return
 		}
@@ -793,6 +808,9 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 		// A re-selected attempt runs this whole function again, so whether the
 		// drop-first workaround applies is decided anew for the target it picks.
 		reselect: relayAgain(req, func(again inference.Request) { s.relayImageEdit(w, r, token, again, form, raw, maskPNG) }),
+	}
+	if wireContentType != "" {
+		rel.upstreamBody, rel.contentType = wire, wireContentType
 	}
 	if subscription {
 		// The ChatGPT backend reads an edit as JSON: the client's own JSON goes
@@ -815,7 +833,7 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 		s.proxyNative(w, r, rel)
 		return
 	}
-	sent := len(raw)
+	sent := len(wire)
 	// The converted mask is sd-server's luminance mask. A GitHub Copilot target
 	// is an OpenAI-native images API, which reads the client's own alpha mask,
 	// so the form reaches it as the client sent it (rebuilt only for a model
@@ -825,18 +843,18 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 		sendMask = nil
 	}
 	rebuild := imageEditRebuild{mask: sendMask, canonical: omni}
-	if imageEditNeedsModelRewrite(target, form.model) {
+	if imageEditNeedsModelRewrite(target, wireForm.model) {
 		rebuild.model = target.ProviderModel
 	}
 	// The per-mapping sd-server workaround (imageEditDropFirstN): one image more
 	// is asked for, and the first item of the answer is dropped on the way back
 	// (relayImageEditDropFirst).
-	if requested, sendN, apply := imageEditDropFirstN(form, s.imageEditDropFirstEnabled(r.Context(), target)); apply {
+	if requested, sendN, apply := imageEditDropFirstN(wireForm, s.imageEditDropFirstEnabled(r.Context(), target)); apply {
 		rebuild.n = strconv.Itoa(sendN)
 		rel.dropFirstImage = &imageEditDropFirst{requestedN: requested, sentN: sendN}
 	}
 	if rebuild.model != "" || rebuild.mask != nil || rebuild.n != "" || rebuild.canonical {
-		body, contentType, err := rebuildImageEditBody(raw, form.boundary, rebuild)
+		body, contentType, err := rebuildImageEditBody(wire, wireForm.boundary, rebuild)
 		if err != nil {
 			// Not expected for a body parseImageEditForm accepted: it walked every
 			// part of it to its end with the same reader and boundary. Were it to

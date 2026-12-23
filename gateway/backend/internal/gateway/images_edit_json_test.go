@@ -227,19 +227,3 @@ func TestImageEditJSONStream(t *testing.T) {
 		})
 	}
 }
-
-func TestImageEditJSONToLocalTargetRefused(t *testing.T) {
-	up, got := newEditUpstream(t, http.StatusOK, editsOKBody)
-	srv := newImageCapableTestServer(t, up.URL)
-	body := `{"model":"sd-turbo","prompt":"p","images":[{"image_url":"` + editJSONDataURL(editJSONPNG) + `"}]}`
-
-	rec := postEditRaw(t, srv, http.MethodPost, "/v1/images/edits", []byte(body), "application/json", map[string]string{"Authorization": "Bearer dev-secret"})
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d body = %.300s, want 400", rec.Code, rec.Body.String())
-	}
-	requireErrorCode(t, rec.Body.String(), "images.edit_json_unsupported")
-	if calls, _, _, _, _ := got.snapshot(); calls != 0 {
-		t.Fatalf("upstream calls = %d, want 0", calls)
-	}
-}
