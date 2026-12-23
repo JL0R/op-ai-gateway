@@ -20,6 +20,7 @@
 - Read tools run without asking; write tools (`write`, `edit`, `mkdir`, `move`, `delete`) need approval until the user allows tools for the chat (ADR-172).
 - Visible roots (spec §6.1): `/me`, `/me/groups/<group>`, `/chat`, `/project/<name>`, `/project/<name>/groups/<group>`, `/project/<name>/chat`. The model never sees an area id.
 - Conflict copy name stays `<stem> (conflict <writer> <YYYY-MM-DD HHMMSS> UTC)<ext>` (phase 1); agents use writer `agent <session id prefix 8>`.
+- Project membership never reveals whether a user exists: names are shown only for users who share an active user group or a live project with the caller; everyone else is invited by email, the answer to an invite is identical for known and unknown addresses, and a mail goes out only when the address belongs to a user.
 - Project roles `owner|writer|reader`; new tables `file_projects`, `file_project_members`; the existing usage `projects` tables are untouched.
 - Sync modes `live`, `interval`, `start_end`, `auto`; `auto` = `live` when a direct path has RTT ≤ **10 ms**, otherwise `interval` **30 s**; debounce **200 ms**; working-copy grace **1 h** (configurable).
 - Lease renew every **10 s**, TTL **30 s**, epochs strictly increasing across storage-agent restarts; volume default sync `interval` **60 s**.
@@ -299,6 +300,7 @@ it('is hidden while files is off')                          // filesEnabled fals
 - Schema 162:
   - `file_projects(id text pk /* fpr_+32hex */, name text not null, owner_user_id text not null, storage_server_id text null /* the owner's placement choice */, created_at, updated_at, deleted_at nullable)`
   - `file_project_members(project_id text references file_projects(id) on delete cascade, user_id text references users(id) on delete cascade, role text not null check in ('owner','writer','reader'), joined_at, primary key(project_id,user_id))` with index on `user_id`.
+  - `file_project_invites(id text pk /* fpi_+32hex */, project_id text references file_projects(id) on delete cascade, email_norm text not null /* lower-cased */, role text not null check in ('writer','reader'), token_sha256 text not null unique, invited_by text not null, created_at, expires_at, unique(project_id, email_norm))`. Store methods: `UpsertFileProjectInvite`, `FileProjectInvites(ctx, projectID)`, `FileProjectInviteByTokenHash`, `DeleteFileProjectInvite`, `CountFileProjectInvitesBy(ctx, userID, since time.Time) (int, error)`. The invite row holds no user id, so the table itself does not record whether the address belongs to a user.
 - Schema 163: `chats` gains `project_id text null references file_projects(id) on delete cascade`, `shared boolean not null default false` and `creator_user_id text null` (no FK), with index `(project_id, updated_at)`. `chat_groups.owner_kind` and `file_areas.owner_kind` accept `project` (no schema change; the values are validated in portal).
 - Produces (store):
   - `type FileProject struct{ ID, Name, OwnerUserID, StorageServerID string; CreatedAt, UpdatedAt time.Time; DeletedAt *time.Time }`
@@ -307,7 +309,7 @@ it('is hidden while files is off')                          // filesEnabled fals
   - `store.Chat` gains `ProjectID string; Shared bool; CreatorUserID string`.
   - `ChatsOfProject(ctx, projectID string, sharedOnly bool) ([]ChatSummary, error)`.
 
-- [ ] **Step 1: Write the failing tests** — the migration up and idempotence for 162/163 on both dialects, `TestFileProjectConformance` (CRUD, role upsert, owner transfer in one tx, cascade on project delete), `TestChatProjectColumnsRoundTrip`, and the column coverage.
+- [ ] **Step 1: Write the failing tests** — the migration up and idempotence for 162/163 on both dialects, `TestFileProjectConformance` (CRUD, role upsert, owner transfer in one tx, cascade on project delete, invite upsert replaces the token, lookup by token hash), `TestChatProjectColumnsRoundTrip`, and the column coverage.
 - [ ] **Step 2: Run them and see them fail** — `go test ./internal/store/ -run 'Migration16[23]|FileProject|ChatProjectColumns|ColumnCoverage'`. Expected: FAIL.
 - [ ] **Step 3: Implement** the migrations and both stores.
 - [ ] **Step 4: Run** `go test ./internal/store/` both without and with `OP_AI_GATEWAY_TEST_POSTGRES_DSN` (start your own Postgres container and remove it afterwards). Expected: PASS on both dialects.
@@ -316,8 +318,8 @@ it('is hidden while files is off')                          // filesEnabled fals
 ### Task 8: Projects service and API
 
 **Files:**
-- Create: `gateway/backend/internal/portal/service_file_projects.go` and `_test.go`, and `internal/gateway/file_project_endpoints.go` and `_test.go`
-- Modify: `internal/portal/api.go` and the regenerated tracing file, `internal/gateway/server.go`, `error_map.go`
+- Create: `gateway/backend/internal/portal/service_file_projects.go`, `service_file_project_invites.go` and their `_test.go`, and `internal/gateway/file_project_endpoints.go` and `_test.go`
+- Modify: `internal/portal/api.go` and the regenerated tracing file, `internal/gateway/server.go`, `error_map.go`, `internal/mail/` (new template `mail.ProjectInvite(lang, inviterName, projectName, url string) Message`, de and en, beside `mail.Invite`), `internal/gateway/smtp.go` (a project-invite sender like `sendInviteEmail`)
 
 **Interfaces:**
 - Consumes: Task 7 store.
@@ -327,7 +329,15 @@ it('is hidden while files is off')                          // filesEnabled fals
   - `GetFileProject(ctx, userID, id)`
   - `RenameFileProject`
   - `DeleteFileProject(ctx, userID, id)` (owner only; soft-delete)
-  - `AddFileProjectMember(ctx, userID, id, identifier, role)`. The identifier is an exact username or email. An unknown identifier gives `404 file_projects.user_not_found`. There is no search and no listing of users.
+  - `FileProjectCandidates(ctx, userID, id, query string) ([]UserRefDTO, error)`, with `UserRefDTO{ID, Name string}` (display name only, never the email). Candidates are the users who share an **active** user-group membership or a **live** file project with the caller, minus the current members. The query matches the display name as a case-insensitive substring; at most 20 results. This is the only place a project shows names of users that are not yet members.
+  - `AddFileProjectMember(ctx, userID, id, memberUserID, role)`. `memberUserID` must be in the caller's candidate set at call time, else `404 file_projects.user_not_found` (the same answer for an unknown id). The member is added at once.
+  - Everyone else is invited by email (`service_file_project_invites.go`):
+    - `InviteToFileProject(ctx, userID, id, email, role) (FileProjectInviteDTO, error)`. The answer is **identical whether or not a user has that address**: `202` with `FileProjectInviteDTO{ID, Email, Role string; ExpiresAt time.Time}`. An invite row is stored for every syntactically valid address. **An email is sent only when an active user has that address** (case-insensitive match). The send runs in a goroutine after the answer, so neither the status nor the timing tells the caller whether the user exists. A send failure is logged without the address.
+    - Preconditions answered before anything is stored: SMTP disabled → `409 file_projects.mail_unavailable` (system state, reveals nothing about users); more than 20 invites by this caller in the last hour → `429 file_projects.invite_rate_limited`; invalid address → `400 file_projects.email_invalid`.
+    - Re-inviting the same address to the same project replaces the old token. An invite expires after **7 days**.
+    - `ListFileProjectInvites(ctx, userID, id)` (owner) lists the pending invites, the ones for unknown addresses included, so the list leaks nothing either. `RevokeFileProjectInvite(ctx, userID, id, inviteID)`.
+    - The mail carries a portal link built like the existing activation link, with a random 32-byte token; only its SHA-256 is stored.
+    - `AcceptFileProjectInvite(ctx, userID, token)`: the token must be unexpired and unused, and the caller's own email must equal the invited address (case-insensitive). Otherwise `404 file_projects.invite_not_found`, one answer for all of these cases. Accepting adds the membership with the invited role and deletes the invite.
   - `SetFileProjectMemberRole`
   - `RemoveFileProjectMember(ctx, userID, id, memberID)` (owner, or the member themself = leave)
   - `FileProjectDTO{ID, Name string; Role string; Members []FileProjectMemberDTO{UserID, Name, Role string; JoinedAt time.Time}}`
@@ -336,9 +346,9 @@ it('is hidden while files is off')                          // filesEnabled fals
 - Leaving and ownership:
   - When the owner leaves, the longest-standing writer becomes owner. With no writer, the project is soft-deleted.
   - The last owner cannot demote themself.
-  - The sweep (Task 11) treats a soft-deleted project's areas as orphans.
+  - The sweep (Task 9) treats a soft-deleted project's areas as orphans.
 - Placement (spec §6.7): `PATCH /{id}` also takes `storage_server_id` (owner only). The server must pass the phase-1 `placementServer` checks, else `400 files.default_server_not_allowed`; it applies to new areas only. `GET /api/portal/file-projects/storage-servers` lists the eligible servers as `{id,name}` only.
-- Routes: `/api/portal/file-projects` (GET, POST), `/{id}` (GET, PATCH, DELETE), `/{id}/members` (POST), `/{id}/members/{user_id}` (PATCH, DELETE). All need `gateway:use` and the files module.
+- Routes: `/api/portal/file-projects` (GET, POST), `/{id}` (GET, PATCH, DELETE), `/{id}/candidates?q=` (GET, owner), `/{id}/members` (POST `{user_id, role}`, owner), `/{id}/members/{user_id}` (PATCH, DELETE), `/{id}/invites` (GET, POST `{email, role}`, owner), `/{id}/invites/{invite_id}` (DELETE, owner), and `POST /api/portal/file-project-invites/accept {token}`. All need `gateway:use` and the files module.
 - Produces `func (s *Service) SetFileProjectMemberRemovedHook(func(ctx context.Context, projectID, userID string))`. Task 15 uses it to end that member's agent sessions.
 
 - [ ] **Step 1: Write the failing tests**
@@ -349,9 +359,16 @@ func TestLastMemberLeavingSoftDeletes(t *testing.T)     // owner + reader only �
 func TestNonMemberSees404(t *testing.T)                 // GET/PATCH/DELETE/members by a stranger → 404 identical body to unknown id
 func TestReaderCannotManage(t *testing.T)               // reader POST members → 403 file_projects.forbidden
 func TestRemoveMemberFiresHook(t *testing.T)            // hook called once with (projectID, userID)
+func TestCandidatesOnlyShareGroupOrProject(t *testing.T) // users: G (shares an active user group), P (shares another project), S (stranger), I (only an invited, not active, group membership): candidates == [G, P]; no email field in the JSON
+func TestAddMemberOutsideCandidatesIs404(t *testing.T)   // add S by id → 404 file_projects.user_not_found, body identical to an unknown id
+func TestInviteAnswerIdenticalForUnknownEmail(t *testing.T) // invite existing@x and nobody@x: same status, same body shape; recording mailer got exactly one message, to existing@x
+func TestInviteAcceptNeedsMatchingEmail(t *testing.T)    // other user with the token → 404 file_projects.invite_not_found; invited user → member with the role; second accept → 404
+func TestInviteExpiresAfterSevenDays(t *testing.T)       // fake clock +7d+1s → 404
+func TestInviteRateLimited(t *testing.T)                 // 21st invite within an hour → 429
+func TestInviteNeedsSMTP(t *testing.T)                   // SMTP off → 409 file_projects.mail_unavailable, no row stored
 ```
 
-- [ ] **Step 2: Run and see them fail.** Command: `go test ./internal/portal/ ./internal/gateway/ -run 'FileProject|OwnerLeaves|LastMember|NonMemberSees|ReaderCannot|RemoveMemberFires'`. Expected: FAIL.
+- [ ] **Step 2: Run and see them fail.** Command: `go test ./internal/portal/ ./internal/gateway/ ./internal/mail/ -run 'FileProject|OwnerLeaves|LastMember|NonMemberSees|ReaderCannot|RemoveMemberFires|Candidates|AddMemberOutside|Invite'`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run.** Command: `go test ./internal/portal/ ./internal/gateway/ ./internal/archtest/`. Expected: PASS.
 - [ ] **Step 5: Commit** — `feat(portal): projects with members and roles for shared files`
@@ -438,9 +455,9 @@ func TestPrivateProjectChatInvisibleToMembers(t *testing.T)
 - Labels:
   - The new view's label is "Projects" / "Projekte".
   - The existing usage view (`projects`) is relabelled "Usage projects" / "Nutzungsprojekte". The view id is unchanged.
-- The project page lists members with roles (the owner can add members by username or email, change roles and remove members; anyone can leave), the project's storage server (the owner picks from the eligible list), its groups (create, rename, delete, assign project chats) and its areas (used and quota). Its shared chats open in the chat view.
+- The project page lists members with roles (the owner adds members from a name picker fed by `/candidates`, which shows only users from shared groups and projects, or invites anyone else by email; pending invites are listed with revoke; the owner changes roles and removes members; anyone can leave). After an email invite the page shows the same confirmation in every case: \"If this address belongs to a portal user, they will get an invitation.\" The invite link opens an accept page (`file-projects` view with the token) that calls `accept` and then opens the project, the project's storage server (the owner picks from the eligible list), its groups (create, rename, delete, assign project chats) and its areas (used and quota). Its shared chats open in the chat view.
 
-- [ ] **Step 1: Write the failing tests** — `it('adds a member by username and shows the role')`, `it('leaving as owner warns that ownership passes on')`, `it('lists shared project chats under the project in the sidebar')`, `it('disables the composer for a reader')`, `it('reloads on chat.stale')`.
+- [ ] **Step 1: Write the failing tests** — `it('adds a member from the candidate picker and shows the role')`, `it('shows the same confirmation after any email invite')`, `it('accepts an invite from the link')`, `it('leaving as owner warns that ownership passes on')`, `it('lists shared project chats under the project in the sidebar')`, `it('disables the composer for a reader')`, `it('reloads on chat.stale')`.
 - [ ] **Step 2: Run them and see them fail.** Command: `npx vitest run src/components/projects src/chat/ChatSidebar.test.tsx`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run the frontend gates.** Expected: PASS.
