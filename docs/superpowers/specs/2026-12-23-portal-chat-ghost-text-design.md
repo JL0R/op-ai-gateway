@@ -1,6 +1,6 @@
 # Portal chat ghost text — design
 
-Status: draft for approval (2026-12-23). Branch `feat/portal-chat-ghost-text`.
+Status: approved 2026-12-23. Branch `feat/portal-chat-ghost-text`.
 
 ## Intent
 
@@ -136,11 +136,22 @@ The user picked approach 2.
   by an instance that already has the model loaded. It never parks in the
   admission queue, never signals demand and never triggers a load, start or
   eviction. No loaded instance, or every loaded one at its cap →
-  `409 portal.chat_suggest_not_ready` (no upstream call, no usage row); the
+  `409 portal.chat_suggest_not_ready` (no upstream call, nothing billed); the
   client shows nothing and the picker's helper says "model not loaded".
   `inference.Request.NoPark`/`CheckOnly` are the nearest existing flags but
   neither fits as-is (`NoPark` still signals demand, `CheckOnly` only
-  checks); the builder adds the resolve mode this needs.
+  checks, and both still pick a not-loaded candidate, which then
+  cold-loads upstream on dispatch); a new resolve mode is added.
+  Further calls made while planning:
+  - **Unknown loaded state counts as not loaded.** An upstream the gateway
+    has no loaded-model data for (no agent report, no stored
+    `LoadedModelsPath`) gets no suggestions; this matches the listing,
+    which shows such models as not loaded too.
+  - **Model groups are not eligible** (picker and gate), and the thread's
+    server override is not sent; a run-as token's own server override still
+    applies and is held to the same loaded-only rule.
+  - The `409` refusal is a routing failure, so it is recorded the way the
+    cores record routing failures today (no upstream call, nothing billed).
 - **FIM path.** The existing completions core (the relay behind
   `/v1/completions`, `completionsWireFor`) with
   `prompt = rendered history + prefix`, `suffix`, `max_tokens 48`,
@@ -236,7 +247,7 @@ The user picked approach 2.
 
 - Go: handler (auth, CSRF, body cap, validation codes, gate refusal,
   run-as), the vendor refusal, the not-loaded / at-cap `409` with no
-  upstream call, no demand signal and no usage row, FIM vs chat selection,
+  upstream call, no demand signal and nothing billed, FIM vs chat selection,
   prompt rendering and trimming, the cleaning
   port (table tests mirroring `postprocess.test.ts`), non-committing (no chat
   rows written), usage row recorded.
