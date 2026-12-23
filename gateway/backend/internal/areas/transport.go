@@ -111,18 +111,24 @@ func newTransport(acc Access, hc *http.Client) *transport {
 // context's error); an error status is a *storageError, except the statuses
 // in pass, which are returned with their open body.
 func (tp *transport) do(ctx context.Context, method, suffix string, body []byte, ctype string, pass ...int) (*http.Response, error) {
-	var rd io.Reader
-	if body != nil {
-		rd = bytes.NewReader(body)
-	}
 	wctx, cancel := context.WithCancel(ctx)
 	var stalled atomic.Bool
+	// The stall timer runs from the start: sending the body re-arms it per
+	// read, and so does every read of the answer (watchedBody). Only 60 s
+	// without progress in either direction cuts the request.
 	timer := time.AfterFunc(requestIdle, func() { stalled.Store(true); cancel() })
-	req, err := http.NewRequestWithContext(wctx, method, tp.base+suffix, rd)
+	req, err := http.NewRequestWithContext(wctx, method, tp.base+suffix, nil)
 	if err != nil {
 		timer.Stop()
 		cancel()
 		return nil, err
+	}
+	if body != nil {
+		req.ContentLength = int64(len(body))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(&progressReader{r: bytes.NewReader(body), timer: timer}), nil
+		}
+		req.Body, _ = req.GetBody()
 	}
 	req.Header.Set("Authorization", authorizationType+tp.secret)
 	if ctype != "" {
@@ -154,6 +160,20 @@ func (tp *transport) do(ctx context.Context, method, suffix string, body []byte,
 	var e apiError
 	_ = json.NewDecoder(io.LimitReader(resp.Body, maxSmallResponse)).Decode(&e)
 	return nil, &storageError{status: resp.StatusCode, code: e.Code, kind: kindFor(resp.StatusCode, e.Code)}
+}
+
+// progressReader re-arms the request's stall timer each time the
+// transport takes more of the request body, so a slow upload that keeps
+// moving is never cut; one the server stops reading is.
+type progressReader struct {
+	r     io.Reader
+	timer *time.Timer
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	p.timer.Reset(requestIdle)
+	return n, err
 }
 
 // watchedBody re-arms the request's stall timer on every read and

@@ -59,8 +59,14 @@ type fakeStore struct {
 	// the client goes away (a server that accepts and never answers).
 	stall   chan struct{}
 	stalled int // checkpoint requests held by stall right now
+	// stallBatchPut holds batch-puts without reading their body;
+	// stallCheckpointBody sends a checkpoint's headers and part of its
+	// body, then stops. Both end when the client goes away.
+	stallBatchPut       bool
+	stallCheckpointBody bool
 
-	srv *httptest.Server
+	srv  *httptest.Server
+	quit chan struct{} // closed at cleanup: releases every held handler
 }
 
 type fEntry struct {
@@ -92,9 +98,13 @@ func newFakeStore(t testing.TB, areaID string) *fakeStore {
 	f := &fakeStore{
 		areaID: areaID, secret: strings.Repeat("ab", 32), roSecret: strings.Repeat("cd", 32),
 		chunks: map[string][]byte{}, heads: map[string]fHead{}, notify: make(chan struct{}),
+		quit: make(chan struct{}),
 	}
 	f.srv = httptest.NewServer(f.handler())
 	t.Cleanup(func() {
+		// A handler that never read its body does not see the client go
+		// away (its context ends only once the body is consumed).
+		close(f.quit)
 		f.srv.CloseClientConnections()
 		f.srv.Close()
 	})
@@ -247,6 +257,13 @@ func (f *fakeStore) handleBatchGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeStore) handleBatchPut(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	stall := f.stallBatchPut
+	f.mu.Unlock()
+	if stall {
+		f.holdRequest(r)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
 	if err != nil {
 		fError(w, http.StatusRequestEntityTooLarge, "area.too_large")
@@ -501,6 +518,8 @@ func (f *fakeStore) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
 		case <-stall:
 		case <-r.Context().Done():
 			return
+		case <-f.quit:
+			return
 		}
 	}
 	f.mu.Lock()
@@ -511,6 +530,18 @@ func (f *fakeStore) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 	if b == nil {
 		fError(w, http.StatusNotFound, "area.checkpoint_not_found")
+		return
+	}
+	f.mu.Lock()
+	stallBody := f.stallCheckpointBody
+	f.mu.Unlock()
+	if stallBody {
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		w.Header().Set("X-OP-Area-Checkpoint-Seq", strconv.FormatUint(seq, 10))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b[:len(b)/2])
+		w.(http.Flusher).Flush()
+		f.holdRequest(r)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -583,6 +614,14 @@ func (f *fakeStore) appendRaw(entries ...fEntry) {
 		f.heads[e.FileID] = fHead{version: e.NewVersionID, deleted: e.Kind == "delete"}
 	}
 	f.wake()
+}
+
+// holdRequest blocks a handler until the client goes away or the test ends.
+func (f *fakeStore) holdRequest(r *http.Request) {
+	select {
+	case <-r.Context().Done():
+	case <-f.quit:
+	}
 }
 
 func (f *fakeStore) checkpointWaiters() int {

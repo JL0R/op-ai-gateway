@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"op-ai-gateway/internal/areacrypt"
 	"strings"
 	"testing"
@@ -227,5 +229,126 @@ func TestStalledLoadIsCutByWatchdog(t *testing.T) {
 	_, err := c.Stat(context.Background(), testAreaID, "/x")
 	if !errors.Is(err, ErrUnavailable) || time.Since(start) > 2*time.Second {
 		t.Fatalf("stalled load: %v after %v", err, time.Since(start))
+	}
+}
+
+// throttledTransport hands the request body to the real transport in small
+// pieces with a pause before each, like a slow link: no kernel buffer
+// hides the pace, so the client sees exactly the progress the "link"
+// makes. After stopAfter bytes (if > 0) it stops taking the body at all.
+type throttledTransport struct {
+	next      http.RoundTripper
+	piece     int
+	pause     time.Duration
+	stopAfter int
+}
+
+func (t *throttledTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil && req.Body != http.NoBody {
+		req = req.Clone(req.Context())
+		req.Body = &throttledBody{rc: req.Body, t: t, ctx: req.Context()}
+	}
+	return t.next.RoundTrip(req)
+}
+
+type throttledBody struct {
+	rc   io.ReadCloser
+	t    *throttledTransport
+	ctx  context.Context
+	sent int
+}
+
+func (b *throttledBody) Read(p []byte) (int, error) {
+	if b.t.stopAfter > 0 && b.sent >= b.t.stopAfter {
+		<-b.ctx.Done()
+		return 0, b.ctx.Err()
+	}
+	select {
+	case <-time.After(b.t.pause):
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	}
+	n, err := b.rc.Read(p[:min(len(p), b.t.piece)])
+	b.sent += n
+	return n, err
+}
+
+func (b *throttledBody) Close() error { return b.rc.Close() }
+
+func shortWatchdog(t *testing.T, d time.Duration) {
+	old := requestIdle
+	requestIdle = d
+	t.Cleanup(func() { requestIdle = old }) // registered first: runs after the clients closed
+}
+
+func throttledClient(env *testEnv, tt *throttledTransport) *Client {
+	acc := env.access(true)
+	tt.next = env.fake.srv.Client().Transport
+	c := New(Options{
+		Resolve: func(context.Context, string) (Access, error) { return acc, nil },
+		HTTP:    func(Target) *http.Client { return &http.Client{Transport: tt} },
+		Now:     env.clock.Now,
+	})
+	env.t.Cleanup(c.Close)
+	return c
+}
+
+// An upload that keeps moving is not cut, however long it takes in total.
+func TestSlowUploadIsNotCut(t *testing.T) {
+	shortWatchdog(t, 150*time.Millisecond)
+	env := newTestEnv(t)
+	c := throttledClient(env, &throttledTransport{piece: 64 << 10, pause: 30 * time.Millisecond})
+	data := randomBytes(t, 1<<20) // 16 pieces: about 0.5 s, over three stall windows
+	start := time.Now()
+	mustWrite(t, c, "/slow.bin", data, WriteOptions{})
+	if took := time.Since(start); took < 3*requestIdle {
+		t.Fatalf("the upload took %v: not slower than the stall window, so the test proves nothing", took)
+	}
+	if !bytes.Equal(readAll(t, env.client(false), "/slow.bin"), data) {
+		t.Fatal("content differs")
+	}
+}
+
+// A server that stops taking the body mid-upload is cut off.
+func TestStalledUploadIsCut(t *testing.T) {
+	shortWatchdog(t, 150*time.Millisecond)
+	env := newTestEnv(t)
+	c := throttledClient(env, &throttledTransport{piece: 64 << 10, pause: time.Millisecond, stopAfter: 256 << 10})
+	if _, err := c.Stat(context.Background(), testAreaID, "/"); err != nil { // bodiless requests pass
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err := c.Write(context.Background(), testAreaID, "/stuck.bin", bytes.NewReader(randomBytes(t, 1<<20)), WriteOptions{})
+	if !errors.Is(err, ErrUnavailable) || time.Since(start) > 3*time.Second {
+		t.Fatalf("stalled upload: %v after %v", err, time.Since(start))
+	}
+
+	// The same against a real socket: the server never reads the body, so
+	// once the kernel buffers fill the client makes no more progress.
+	env2 := newTestEnv(t)
+	env2.fake.mu.Lock()
+	env2.fake.stallBatchPut = true
+	env2.fake.mu.Unlock()
+	c2 := env2.client(true)
+	_, err = c2.Write(context.Background(), testAreaID, "/stuck.bin", bytes.NewReader(randomBytes(t, 40<<20)), WriteOptions{})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("server not reading: %v", err)
+	}
+}
+
+// A server that sends the headers and part of the answer, then stops, is
+// cut off too.
+func TestStallMidResponseBodyIsCut(t *testing.T) {
+	shortWatchdog(t, 150*time.Millisecond)
+	env := newTestEnv(t)
+	env.fake.mu.Lock()
+	env.fake.ckptSeq, env.fake.ckpt = 1, bytes.Repeat([]byte{1}, 1<<20)
+	env.fake.stallCheckpointBody = true
+	env.fake.mu.Unlock()
+	c := env.client(false)
+	start := time.Now()
+	_, err := c.Stat(context.Background(), testAreaID, "/x")
+	if !errors.Is(err, ErrUnavailable) || time.Since(start) > 3*time.Second {
+		t.Fatalf("stall mid-body: %v after %v", err, time.Since(start))
 	}
 }
