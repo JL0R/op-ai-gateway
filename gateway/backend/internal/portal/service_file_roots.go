@@ -3,7 +3,10 @@
 
 package portal
 
-import "context"
+import (
+	"context"
+	"sort"
+)
 
 // AreaCaller is who an area operation runs as: a user, or the system (the
 // files loop's compaction, sweep and purge). The zero value is neither and
@@ -42,4 +45,38 @@ func (s *Service) AreaAccessFor(ctx context.Context, caller AreaCaller, areaID s
 		return AreaAccess{}, false, err
 	}
 	return acc, true, nil
+}
+
+// FileRoots lists the roots the file tools show userID. In a chat (chatID set)
+// they are the chat's own (ChatAreaRoots: /me, the chat's groups, /chat). With
+// chatID "" -- an external /mcp client, which has no chat -- they are /me and
+// every /me/groups/<group> of the user, and no /chat. AreaID is filled for the
+// roots whose area already exists.
+func (s *Service) FileRoots(ctx context.Context, userID, chatID string) ([]AreaRoot, error) {
+	if chatID != "" {
+		return s.ChatAreaRoots(ctx, userID, chatID)
+	}
+	if err := s.RequireFilesModule(ctx); err != nil {
+		return nil, err
+	}
+	if s.fileAreas == nil {
+		return nil, ErrFilesModuleDisabled
+	}
+	roots := []AreaRoot{{Path: "/me", Scope: AreaScopeAll, Writable: true}}
+	if s.chatGroups != nil {
+		names, err := s.groupRootNames(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		groupRoots := make([]AreaRoot, 0, len(names))
+		for id, name := range names {
+			groupRoots = append(groupRoots, AreaRoot{Path: "/me/groups/" + name, Scope: AreaScopeGroup, ScopeRef: id, Writable: true})
+		}
+		sort.Slice(groupRoots, func(i, j int) bool { return groupRoots[i].Path < groupRoots[j].Path })
+		roots = append(roots, groupRoots...)
+	}
+	if err := s.fillRootAreaIDs(ctx, userID, roots); err != nil {
+		return nil, err
+	}
+	return roots, nil
 }

@@ -5,6 +5,7 @@ package portal
 
 import (
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -63,5 +64,38 @@ func TestAreaAccessForRefusesOtherUsersAndDeleted(t *testing.T) {
 	}
 	if _, _, err := e.svc.AreaAccessFor(e.ctx, system, "far_00000000000000000000000000000000"); !errors.Is(err, ErrFilesNotFound) {
 		t.Fatalf("system on an unknown id = %v", err)
+	}
+}
+
+// TestFileRootsWithoutChatListsMeAndEveryGroup pins the roots of an external
+// /mcp client: no chat, so no /chat, but /me and every group of the user (also
+// one that holds no chat); with a chat they are the chat's roots.
+func TestFileRootsWithoutChatListsMeAndEveryGroup(t *testing.T) {
+	e := newAreaEnv(t)
+	e.chat("chat_a", "usr_a")
+	g1, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Docs")
+	g2, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Elsewhere")
+	if err := e.svc.SetChatGroupChats(e.ctx, "usr_a", g1.ID, []string{"chat_a"}); err != nil {
+		t.Fatal(err)
+	}
+	me, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots, err := e.svc.FileRoots(e.ctx, "usr_a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AreaRoot{
+		{Path: "/me", Scope: AreaScopeAll, AreaID: me.ID, Writable: true},
+		{Path: "/me/groups/Docs", Scope: AreaScopeGroup, ScopeRef: g1.ID, Writable: true},
+		{Path: "/me/groups/Elsewhere", Scope: AreaScopeGroup, ScopeRef: g2.ID, Writable: true},
+	}
+	if !slices.Equal(roots, want) {
+		t.Fatalf("roots = %+v\nwant   %+v", roots, want)
+	}
+	inChat, err := e.svc.FileRoots(e.ctx, "usr_a", "chat_a")
+	if err != nil || len(inChat) != 3 || inChat[2].Path != "/chat" {
+		t.Fatalf("chat roots = %+v, %v; want /me, /me/groups/Docs, /chat", inChat, err)
 	}
 }

@@ -561,7 +561,7 @@ func (l *toolLoop) resolvePending(ctx context.Context, pending []string, allowed
 // callTool runs one call in-process. A call the run's cancel cut short is
 // answered canceled, not as a failure of the server.
 func (l *toolLoop) callTool(ctx context.Context, id, name string, args json.RawMessage) portal.StoredToolResult {
-	res, err := l.s.mcp.CallTool(ctx, l.principal, mcpgw.EndpointChat, name, args)
+	res, err := l.s.mcp.CallTool(mcpgw.WithChatID(ctx, l.run.ChatID), l.principal, mcpgw.EndpointChat, name, args)
 	if ctx.Err() != nil && (err != nil || res.IsError) {
 		return toolErrorResult(id, toolCanceled, "", toolCanceled)
 	}

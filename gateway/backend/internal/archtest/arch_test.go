@@ -130,6 +130,7 @@ var allowedDeps = map[string][]string{
 		"internal/mail",
 		"internal/mcpconf",
 		"internal/mcpgw",
+		"internal/mcpgw/files",
 		"internal/mcpgw/images",
 		"internal/mcpgw/websearch",
 		"internal/mcpjwt",

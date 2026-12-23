@@ -445,6 +445,7 @@ type API interface {
 	FilesSettings(context.Context) (FilesSettings, error)
 	EnsureUserArea(context.Context, string, string, string) (store.FileArea, error)
 	ChatAreaRoots(context.Context, string, string) ([]AreaRoot, error)
+	FileRoots(context.Context, string, string) ([]AreaRoot, error)
 	AreaAccess(context.Context, string) (AreaAccess, error)
 	AreaAccessFor(context.Context, AreaCaller, string) (AreaAccess, bool, error)
 	ListMyAreas(context.Context, string) ([]MyAreaDTO, error)

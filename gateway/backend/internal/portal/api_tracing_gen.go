@@ -1816,6 +1816,18 @@ func (_d *APIWithTracing) ExtractToSharedPackage(ctx context.Context, t1 auth.To
 	return _d.API.ExtractToSharedPackage(ctx, t1, s1, e1)
 }
 
+func (_d *APIWithTracing) FileRoots(ctx context.Context, s1 string, s2 string) (aa1 []AreaRoot, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileRoots")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.FileRoots(ctx, s1, s2)
+}
+
 func (_d *APIWithTracing) FilesModuleFlags(ctx context.Context) (f1 FilesModuleFlags, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FilesModuleFlags")
 	defer span.End()

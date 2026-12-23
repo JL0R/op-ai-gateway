@@ -531,3 +531,24 @@ func TestToolsAreStaticAndReadOnlyFlagged(t *testing.T) {
 		t.Errorf("unknown tool = %+v", res)
 	}
 }
+
+func TestWriterNamesThePersonForPortalPrincipals(t *testing.T) {
+	cases := []struct {
+		name string
+		tok  auth.Token
+		want string
+	}{
+		{"portal session", auth.Token{UserID: "u1", Name: "Ada Lovelace"}, "Ada Lovelace"},
+		{"portal chat run-as token", auth.Token{ID: "t1", UserID: "u1", Name: "Run token", PortalChat: true}, "Run token"},
+		{"portal session without a name", auth.Token{UserID: "u1"}, "u1"},
+		{"bearer token keeps the user id", auth.Token{ID: "t1", UserID: "u1", Name: "CI token"}, "u1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &call{p: mcpgw.Principal{Token: tc.tok}}
+			if got := c.writer(); got != tc.want {
+				t.Fatalf("writer = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
