@@ -1993,6 +1993,12 @@ func (s *Server) nativeTerminalStatus(r *http.Request, upstreamStatus int, pfReq
 		status = "error"
 		errorCode = "provider.client_disconnected"
 		slog.Debug("inference native passthrough client disconnected", "path", r.URL.Path, "api_flavor", pfReq.APIFlavor, "model", pfReq.Model, "server", serverName)
+	case errors.Is(copyErr, errHeldResponseTooLarge):
+		// The caller's held buffer refused the answer: the upstream's answer was
+		// too large for it, neither a client going away nor a broken transfer.
+		status = "error"
+		errorCode = "provider.response_too_large"
+		slog.Warn("inference native passthrough response over the caller's cap", "path", r.URL.Path, "api_flavor", pfReq.APIFlavor, "model", pfReq.Model, "server", serverName)
 	case copyErr != nil:
 		status = "error"
 		errorCode = "provider.stream_copy_error"

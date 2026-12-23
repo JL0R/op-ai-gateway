@@ -400,7 +400,17 @@ func TestCodexSearchVendorAnswerOverCapFallsToGateway(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, big)
 	})
+	logs := captureLogs(t)
 	requireNotSetUp(t, e.post(t, "/v1/alpha/search", codexSearchBody, nil))
+	// The vendor attempt is recorded as what it was, an oversize upstream answer,
+	// not as a copy error (which reads as the client going away) and not at
+	// error level.
+	if ev := lastUsageEvent(t, e.srv); ev.Status != "error" || ev.ErrorCode != "provider.response_too_large" {
+		t.Fatalf("usage row = %+v, want an error row with provider.response_too_large", ev)
+	}
+	if strings.Contains(logs.String(), "level=ERROR") {
+		t.Fatalf("an oversize vendor answer logged at error level: %s", logs.String())
+	}
 }
 
 func TestHeldResponseWriterCap(t *testing.T) {

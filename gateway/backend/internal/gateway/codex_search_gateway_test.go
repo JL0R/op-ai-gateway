@@ -155,6 +155,14 @@ func pageServer(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = fmt.Fprint(w, strings.Repeat("0123456789\n", 20000))
 	})
+	mux.HandleFunc("/deep", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = fmt.Fprint(w, strings.Repeat("filler line\n", 2500)+"the NEEDLE is here\n")
+	})
+	mux.HandleFunc("/huge", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = fmt.Fprint(w, strings.Repeat("filler line\n", 6000)+"the NEEDLE is here\n")
+	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
@@ -233,6 +241,30 @@ func TestCodexGatewaySearchFindIsLimitedTo20Lines(t *testing.T) {
 	got := e.codexSearch(t, hostedSecret, searchCommands(`{"find":[{"ref_id":"`+page.URL+`/long","pattern":"0123"}]}`))
 	if n := strings.Count(got.Output, "0123456789"); n != 20 {
 		t.Fatalf("matching lines = %d, want 20", n)
+	}
+}
+
+// find reads past web_fetch's default 10000 characters (the needle sits near
+// character 30000).
+func TestCodexGatewaySearchFindReadsBeyondTheDefaultLength(t *testing.T) {
+	e := newCodexGatewayEnv(t, true)
+	page := pageServer(t)
+	got := e.codexSearch(t, hostedSecret, searchCommands(`{"find":[{"ref_id":"`+page.URL+`/deep","pattern":"needle"}]}`))
+	if !strings.Contains(got.Output, "the NEEDLE is here") || strings.Contains(got.Output, "searched") {
+		t.Fatalf("output = %q, want the match and no truncation note", got.Output)
+	}
+}
+
+// A page longer than find can read says how much was searched.
+func TestCodexGatewaySearchFindNotesATruncatedPage(t *testing.T) {
+	e := newCodexGatewayEnv(t, true)
+	page := pageServer(t)
+	got := e.codexSearch(t, hostedSecret, searchCommands(`{"find":[{"ref_id":"`+page.URL+`/huge","pattern":"needle"}]}`))
+	if !strings.Contains(got.Output, "No matches.") || !strings.Contains(got.Output, "Only the first 50000 characters of the page were searched.") {
+		t.Fatalf("output = %q, want no match and the truncation note", got.Output)
+	}
+	if strings.Contains(got.Output, "content truncated") {
+		t.Fatalf("output = %q, the tool's own marker must not be a match line", got.Output)
 	}
 }
 

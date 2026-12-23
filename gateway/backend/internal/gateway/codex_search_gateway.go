@@ -24,6 +24,12 @@ const (
 	codexSearchMaxFetches = 3
 	// codexSearchMaxFindLines is how many matching lines one find returns.
 	codexSearchMaxFindLines = 20
+	// codexSearchFindLength is the page length find asks web_fetch for: the
+	// tool's maximum max_length (50000 characters), because find reads a page
+	// only to scan it, and its output stays bounded by the line limit.
+	codexSearchFindLength = 50000
+	// fetchTruncationMarker starts the note web_fetch appends to a page it cut.
+	fetchTruncationMarker = "\n\n[content truncated"
 )
 
 // recencyFreshness maps Codex's recency (a number of days) onto web_search's
@@ -199,9 +205,16 @@ func (r codexGatewayRun) open(o codexSearchOpen) string {
 // find lists the lines of the page that contain the pattern, case-insensitively.
 func (r codexGatewayRun) find(f codexSearchFind) string {
 	head := "Find: " + f.Pattern + " in " + f.RefID
-	_, text, failure := r.call("web_fetch", map[string]string{"url": f.RefID})
+	_, text, failure := r.call("web_fetch", map[string]any{"url": f.RefID, "max_length": codexSearchFindLength})
 	if failure != "" {
 		return head + "\nOpening the page failed: " + failure
+	}
+	// A page the tool cut is searched only as far as it goes, and the answer
+	// says so; the tool's continuation note is not a page line.
+	note := ""
+	if i := strings.Index(text, fetchTruncationMarker); i >= 0 {
+		text = text[:i]
+		note = "\nOnly the first " + strconv.Itoa(codexSearchFindLength) + " characters of the page were searched."
 	}
 	// web_fetch states the URL and title above the page; they are not page lines.
 	if _, body, ok := strings.Cut(text, "\n\n"); ok {
@@ -218,9 +231,9 @@ func (r codexGatewayRun) find(f codexSearchFind) string {
 		}
 	}
 	if len(lines) == 0 {
-		return head + "\nNo matches."
+		return head + "\nNo matches." + note
 	}
-	return head + "\n" + strings.Join(lines, "\n")
+	return head + "\n" + strings.Join(lines, "\n") + note
 }
 
 func sortedCommandNames(m map[string]json.RawMessage) []string {
