@@ -2027,6 +2027,13 @@ type ModelDTO struct {
 	// vendor model of the same name makes it false. It feeds /v1/models'
 	// capabilities.fim and the "completions" api entry.
 	FIM bool `json:"fim"`
+	// Local is true only when EVERY offering of the name is a gateway mapping
+	// (AND aggregation, fail-closed) and no vendor-account model carries the same
+	// name: a send under it can only reach a gateway backend, never a vendor
+	// account. It is the chat prompt-suggestion eligibility input (together with
+	// is_group and role/fim), so a suggestion never spends a vendor account. A
+	// vendor-only row and a group are false. It gates NO route.
+	Local bool `json:"local"`
 	// CompletionOnly marks a row of ModelsResponse.Completions: a vendor
 	// completion model served by POST /v1/completions alone (no flavor, FIM
 	// true). /v1/models lists it with kind "completion". Never set on a row
@@ -3708,6 +3715,10 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			fimOn := foldMappingFlags(views, func(view mappingView) bool {
 				return routing.SatisfiesFIM(capsByMapping[view.mapping.ID])
 			})
+			// local is true for every name that has a gateway mapping: the fold
+			// is the AND over its offerings, and a vendor model of the same name
+			// clears it in the vendor overlay below.
+			localOn := foldMappingFlags(views, func(mappingView) bool { return true })
 			// speech_voice_design is the same plain fail-closed AND: an
 			// operator-set refinement of speech that gates no route.
 			speechVoiceDesignOn := verdictYesFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilitySpeechVoiceDesign))
@@ -3950,6 +3961,8 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					embeddingOn[e.Name] = groupEmbedding[e.Name]
 					rerankOn[e.Name] = groupRerank[e.Name]
 					fimOn[e.Name] = groupFIM[e.Name]
+					// A group is never local: its members are resolved at send time.
+					localOn[e.Name] = false
 					speechVoiceDesignOn[e.Name] = groupSpeechVoiceDesign[e.Name]
 					roleOn[e.Name] = groupRole[e.Name]
 					wiresOn[e.Name] = groupWires[e.Name]
@@ -4069,6 +4082,9 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					if v, ok := fimOn[target]; ok {
 						fimOn[name] = v
 					}
+					if v, ok := localOn[target]; ok {
+						localOn[name] = v
+					}
 					if v, ok := speechVoiceDesignOn[target]; ok {
 						speechVoiceDesignOn[name] = v
 					}
@@ -4135,6 +4151,9 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					if fimOn[name] {
 						fimOn[name] = false
 					}
+					// Likewise a vendor model of the same name makes a send under it
+					// possibly vendor-served, so the name is not local.
+					localOn[name] = false
 				}
 				overlayVendorModels(flavors, vendor)
 			}
@@ -4172,6 +4191,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				dto.Embedding = embeddingOn[id]
 				dto.Rerank = rerankOn[id]
 				dto.FIM = fimOn[id]
+				dto.Local = localOn[id]
 				dto.SpeechVoiceDesign = speechVoiceDesignOn[id]
 				dto.Role = string(roleOrOther(roleOn[id]))
 				dto.NativeAPI = foldNativeAPI(wiresOn[id])
