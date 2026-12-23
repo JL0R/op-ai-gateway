@@ -74,8 +74,11 @@ function outcomePresentation(
 // A snapshot carrying figures the gateway pulled (the spend-control credits, or a
 // credit balance / unlimited state such as OpenRouter's and Kilo's), as opposed to
 // percentages learned from every served request. The intro sentence follows it: the
-// "refreshed with every request" wording would be wrong for these.
-function isPulledSnapshot(usage: VendorAccountUsage): boolean {
+// "refreshed with every request" wording would be wrong for these. An Anthropic
+// account's spend row is its usage budget, read off every served response like the
+// windows, so its snapshot never counts as pulled.
+function isPulledSnapshot(usage: VendorAccountUsage, vendor: string | undefined): boolean {
+  if (vendor === 'anthropic') return false;
   return (
     hasSpendControl(usage) || usage.credit_balance !== '' || usage.credit_status === 'unlimited'
   );
@@ -156,7 +159,9 @@ export function VendorAccountUsagePanel({
         titleId="vendor-account-usage-heading"
         title={t.vendorUsageTitle}
         subtitle={
-          usage != null && isPulledSnapshot(usage) ? t.vendorUsageIntroSpend : t.vendorUsageIntro
+          usage != null && isPulledSnapshot(usage, vendor)
+            ? t.vendorUsageIntroSpend
+            : t.vendorUsageIntro
         }
         actions={
           onRefresh && (

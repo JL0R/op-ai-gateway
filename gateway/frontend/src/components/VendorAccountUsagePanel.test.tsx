@@ -327,6 +327,14 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         },
       );
 
+      it('keeps the per-request intro for an Anthropic budget, which the headers refresh', () => {
+        renderPanel(makeUsage({ five_hour_pct: -1, weekly_pct: -1, spend_used_pct: 61 }), {
+          vendor: 'anthropic',
+        });
+        expect(screen.getByText(t.vendorUsageIntro)).toBeInTheDocument();
+        expect(screen.queryByText(t.vendorUsageIntroSpend)).not.toBeInTheDocument();
+      });
+
       it.each([
         ['no credit data', {}],
         ['only a has_credits flag', { credit_status: 'has_credits' }],

@@ -9,6 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -24,7 +27,9 @@ import (
 // calls it must tell a rate-limited endpoint (back off) from any other miss, so a
 // 429 is the typed ErrUsageRateLimited. Every other failure (non-2xx, redirect,
 // transport error, a body with no readable window) is a plain error whose text
-// carries no token and no vendor text.
+// carries no token and no vendor text; the one exception is a body with no readable
+// window, whose error lists the body's top-level field names (plain identifiers
+// only, never a value) so the log shows what an unknown plan sent.
 
 // ErrUsageRateLimited is returned by a usage fetch the vendor answered with HTTP
 // 429. The usage endpoint is undocumented and throttles hard, so the caller backs
@@ -67,9 +72,44 @@ func FetchAnthropicSubscriptionUsage(ctx context.Context, httpClient *http.Clien
 	}
 	usage, known := parseAnthropicSubscriptionUsage(body)
 	if !known {
-		return unknown, errors.New("vendorauth: usage answer carried no readable window")
+		const msg = "vendorauth: usage answer carried no readable window"
+		if names := usageFieldNames(body); names != "" {
+			return unknown, fmt.Errorf("%s (fields: %s)", msg, names)
+		}
+		return unknown, errors.New(msg)
 	}
 	return usage, nil
+}
+
+// usageFieldName is what a top-level field name must look like to be named in an
+// error: a plain snake_case identifier. Anything else is left out, so the error
+// can never carry free vendor text.
+var usageFieldName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
+
+// maxUsageFieldNames bounds how many field names an error lists.
+const maxUsageFieldNames = 16
+
+// usageFieldNames lists the top-level field names of a JSON object body, sorted and
+// comma-separated, for the error of an answer without a readable window: the shape
+// of an account the parser does not know (a budget-billed plan sends no window) is
+// then visible in the Debug log without any value. "" when the body is no object or
+// has no name worth listing.
+func usageFieldNames(body []byte) string {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(body, &obj) != nil {
+		return ""
+	}
+	names := make([]string, 0, len(obj))
+	for name := range obj {
+		if usageFieldName.MatchString(name) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	if len(names) > maxUsageFieldNames {
+		names = names[:maxUsageFieldNames]
+	}
+	return strings.Join(names, ", ")
 }
 
 // anthropicUsageWindow is one window of the usage body. The fields stay raw so a

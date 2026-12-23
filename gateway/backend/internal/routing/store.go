@@ -511,7 +511,8 @@ type VendorAccountModel struct {
 //
 // The Spend* fields and CreditStatus (migration 84, #195) carry the Business-plan
 // spend control and the credit state the active Codex usage fetch reports; the
-// passive header scrape never sets them. The vendor's amounts (SpendLimit,
+// passive header scrape sets only SpendUsedPct and SpendResetAt, and only from an
+// Anthropic usage budget's overage headers. The vendor's amounts (SpendLimit,
 // SpendUsed, SpendRemaining) are kept as the raw strings it sent, never parsed to
 // a float, so the unit (SpendUnit, for example "credit") and the exact digits
 // survive. They use the same unknown sentinels as the windows above: "" for a

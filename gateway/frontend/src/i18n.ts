@@ -4952,6 +4952,7 @@ const de = {
   vendorUsageIntroSpend:
     'Verbrauch beim Anbieter: Anteil am Limit sowie das Credit-Kontingent des Tarifs, soweit der Anbieter es nennt. Das Credit-Kontingent wird nicht mit jeder Anfrage aktualisiert, sondern beim Öffnen dieser Ansicht (höchstens alle fünf Minuten), per Schaltfläche, beim Aktualisieren der Modelle und beim erneuten Verbinden des Kontos.',
   vendorUsageSpendLabel: 'Credit-Kontingent',
+  vendorUsageBudgetLabel: 'Budget',
   vendorUsageCredits: 'Credits',
   vendorUsageSpendNumber: (n: number) =>
     n.toLocaleString('de-DE', { maximumFractionDigits: 1, useGrouping: false }),
@@ -11397,6 +11398,7 @@ const en: PortalMessages = {
   vendorUsageIntroSpend:
     'Usage at the provider: the share of the limit and the credit allowance of the plan, as far as the provider reports it. The credit allowance is not updated with every request, but when this view is opened (at most every five minutes), with the refresh button, when the models are refreshed and when the account is reconnected.',
   vendorUsageSpendLabel: 'Credit allowance',
+  vendorUsageBudgetLabel: 'Budget',
   vendorUsageCredits: 'Credits',
   vendorUsageSpendNumber: (n: number) =>
     n.toLocaleString('en-US', { maximumFractionDigits: 1, useGrouping: false }),
