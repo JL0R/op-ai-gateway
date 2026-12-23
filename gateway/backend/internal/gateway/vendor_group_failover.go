@@ -28,7 +28,10 @@ import (
 //     (vendorLimitCooldownUntil), so the requests that follow skip it too. The
 //     registry also keeps the cooldown's public end (vendorLimitPublicCooldownUntil:
 //     Retry-After or the default, never a scraped window reset), which is all a
-//     group owner who may not see that account's usage is shown;
+//     group owner who may not see that account's usage is shown. A Copilot
+//     quota-exceeded answer (copilotQuotaExceeded) cools down for the default only,
+//     both ends: the exhausted usage snapshot it stored blocks the account for every
+//     model and lifts with a pull that shows credits;
 //  3. the request is resolved again with the member excluded
 //     (withExcludedVendorAccount): first as a probe (probeOtherGroupMember), which
 //     answers from the vendor accounts alone and never waits, pins or signals
@@ -124,6 +127,14 @@ func withExcludedVendorAccount(req inference.Request, accountID string) inferenc
 func (s *Server) noteVendorGroupLimit(lost routing.Target, h http.Header, retryAfter time.Duration) time.Time {
 	s.scrapeVendorAccountUsage(lost, h)
 	now := time.Now()
+	if routing.IsCopilotVendor(lost.Vendor) && copilotQuotaExceeded(h) {
+		// A recognised quota answer (copilot quota, vendor_copilot_quota.go): the
+		// usage snapshot it stored carries the long block and lifts as soon as a pull
+		// shows credits, which an 8-day cooldown would not. The cooldown stays short.
+		until := now.Add(routing.DefaultVendorLimitCooldown)
+		s.vendorCooldowns.Set(lost.VendorAccountID, lost.ProviderModel, until, until)
+		return until
+	}
 	until := vendorLimitCooldownUntil(h, retryAfter, now)
 	s.vendorCooldowns.Set(lost.VendorAccountID, lost.ProviderModel, until, vendorLimitPublicCooldownUntil(retryAfter, now))
 	return until

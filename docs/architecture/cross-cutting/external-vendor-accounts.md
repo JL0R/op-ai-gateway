@@ -3060,10 +3060,30 @@ only, §8.1).
   store error while reading it fails the request (like the model-row read next to it)
   rather than failing open, because failing open could route into billed overage the
   owner did not allow.
-- The block is read from the pulled snapshot only. No answer shape that reports the
-  allowance exhausted is recognized (none has been observed), so no Copilot error body
-  is matched. Instead, any Copilot upstream `429` or `402` (a `provider.LimitError`)
-  asks the portal for a usage pull of that account (the non-blocking
+- The block is read from the stored snapshot, which two writers feed. **The answer.**
+  GitHub answers a seat whose included allowance is used up, and that may not buy
+  overage, with the same plain-text `429` for every model (Claude, GPT, Gemini and the
+  legacy base models, which token billing does not exempt), every wire
+  (`/chat/completions`, `/v1/messages`, `/responses`), either initiator and streamed or
+  not (a streamed request gets the `429` before any SSE; it is not billed):
+  `Content-Type: text/plain; charset=utf-8`, body `quota exceeded`, and the headers
+  `X-Ratelimit-Exceeded: quota_exceeded`, `X-Ratelimit-Quota-Exceeded-Retry-After`,
+  `X-Ratelimit-User-Retry-After` and `Retry-After`, each of the last three the seconds
+  until the allowance resets (`quota_reset_date`). The gateway recognises it by the
+  marker header alone (`X-Ratelimit-Exceeded` equal to `quota_exceeded`, trimmed and
+  case-insensitive) on a Copilot `429` or `402`; the body is free text and never
+  matched, and any other marker value or none is an ordinary limit answer. On a
+  recognised answer the gateway stores, synchronously and before a group failover
+  re-resolves, a snapshot merged over the stored one: spend used `100 %`, remaining
+  `"0"`, credit status `none`, overage `not_permitted` (GitHub refused it, whatever
+  the owner allowed), unit `credits`, and the spend reset at now plus the quota
+  retry-after (else `Retry-After`; left as stored when neither is positive, and an
+  unknown reset keeps the block). Every other field keeps its stored value (limit,
+  used, windows), so `CopilotCreditsExhausted` is true for the account from the next
+  resolve on, for every model, single account and group member alike, and the
+  `429 credits_exhausted` answer carries the reset. **The pull.** Any Copilot upstream
+  `429` or `402` (a `provider.LimitError`), recognised or not, also asks the portal for
+  a usage pull of that account (the non-blocking
   `RequestVendorUsagePull`, not literally immediate: it goes through the shared
   on-demand pull throttle, at most one pull per account per 15 minutes
   (`vendorGroupUsagePullInterval`), a window shared with the group-triggered pull, so a
@@ -3073,16 +3093,19 @@ only, §8.1).
   `/v1/responses`, the images relay, and the decision and System One passthrough)
   and the emulated decisions route. Realtime and benchmark runs never route to vendor
   accounts (realtime's capability filter keeps it off them), so they have no hook. The
-  answer itself is relayed or fails over as before (§12.4). The pulled snapshot then
-  lets the resolver skip the account and answer `429 credits_exhausted` for the
-  requests that follow. Other vendors are unchanged. Each Copilot limit answer is
-  logged at Info (at most once a minute per account) with its status and, where the
+  pull confirms or corrects the stored snapshot: one that shows credits lifts the block,
+  as the reset date passing does. The first exhausted answer on a single account is
+  relayed as before (§12.4); the requests after it are refused without reaching
+  GitHub. In a group the member's per-model cooldown for a recognised answer is the
+  60 s default, not `Retry-After` (§12.4). Other vendors are unchanged. Each Copilot
+  limit answer is
+  logged at Info (at most once a minute per account) with its status, whether it was
+  recognised as quota exceeded and, where the
   body was read anyway, its JSON `error.code` and `error.type` (each cut to 100
-  characters; never the message, the body or a header): the native passthrough peeks
+  characters; never the message, the body or a header value): the native passthrough peeks
   at most 2 KiB of the unread body and gives it back to the client whole, and the
   translate clients that already read the error body fill the fields on the
-  `LimitError`; a path without a body logs the status only. Capturing the real answer
-  remains open (#482).
+  `LimitError`; a path without a body logs the status only.
 
 ## 6. Dynamic model discovery and the model prefix
 
@@ -4309,7 +4332,11 @@ gateway moves the request to the next eligible member, and the client never sees
    the subscription still has room. Account-wide exhaustion is what the thresholds of §12.2 cover. The cooldown ends
    at the **earliest** of `Retry-After`, the scraped Anthropic unified reset and the reset of every Codex window
    reported at 100 % or more, each **only when it lies after now** (a reset already in the past would create a
-   zero-length cooldown and is ignored); with none known it is `routing.DefaultVendorLimitCooldown`, **60 s**. Each
+   zero-length cooldown and is ignored); with none known it is `routing.DefaultVendorLimitCooldown`, **60 s**. A GitHub
+   Copilot **quota-exceeded** answer (§5.8: the `X-Ratelimit-Exceeded: quota_exceeded` marker) is the exception: its
+   `Retry-After` is days away, so both ends are the 60 s default, because the exhausted usage snapshot the same answer
+   stored already blocks the account for every model and lifts as soon as a pull shows credits, which a days-long
+   per-model cooldown would not. Each
    entry also keeps a second, **public end** built from `Retry-After` or the 60 s default **alone**, never from a scraped
    reset (`vendorLimitPublicCooldownUntil`): routing honours the precise end (`Until`, `Active`), and the group view
    shows the public one (`ActivePublic`) for a member whose usage the group owner is not entitled to see (§12.7), so a

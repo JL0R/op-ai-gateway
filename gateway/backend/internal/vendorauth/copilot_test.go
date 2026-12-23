@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -418,6 +420,29 @@ func TestFetchCopilotUsageExhausted(t *testing.T) {
 	u, st := FetchCopilotUsage(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_fake")
 	if st != DiscoveryOK || u.SpendUsedPct != 100 || u.Overage != "not_permitted" || u.CreditStatus != "none" {
 		t.Fatalf("st=%v usage=%+v", st, u)
+	}
+}
+
+// TestParseCopilotUsageCapturedExhaustedBody pins the copilot_internal/user body
+// captured while a Business seat's allowance was exhausted (#482, redacted): the
+// premium-interactions quota reads as spent with overage refused and the reset the
+// body names.
+func TestParseCopilotUsageCapturedExhaustedBody(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join("testdata", "copilot_user_quota_exhausted.json"))
+	if err != nil {
+		t.Fatalf("read capture: %v", err)
+	}
+	u, ok := parseCopilotUsage(body)
+	if !ok {
+		t.Fatal("the captured body is not usable")
+	}
+	if u.SpendLimit != "1900" || u.SpendRemaining != "0" || u.SpendUsed != "1900" || u.SpendUsedPct != 100 ||
+		u.Overage != "not_permitted" || u.CreditStatus != "none" {
+		t.Fatalf("usage = %+v", u)
+	}
+	want := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	if u.SpendResetAt == nil || !u.SpendResetAt.Equal(want) {
+		t.Fatalf("SpendResetAt = %v, want %s", u.SpendResetAt, want)
 	}
 }
 
