@@ -60,6 +60,7 @@ var allowedDeps = map[string][]string{
 	"cmd/op-acp": {"internal/acp"},
 	"cmd/gateway": {
 		"internal/account",
+		"internal/areas",
 		"internal/auth",
 		"internal/capture",
 		"internal/certissue",
@@ -116,6 +117,7 @@ var allowedDeps = map[string][]string{
 		"internal/acp",
 		"internal/acphub",
 		"internal/apierror",
+		"internal/areas",
 		"internal/auth",
 		"internal/benchaudio",
 		"internal/capture",

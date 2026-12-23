@@ -2434,6 +2434,18 @@ func (_d *APIWithTracing) ListWorkloadServers(ctx context.Context, t1 auth.Token
 	return _d.API.ListWorkloadServers(ctx, t1)
 }
 
+func (_d *APIWithTracing) LiveFileAreas(ctx context.Context) (fa1 []store.FileArea, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.LiveFileAreas")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.LiveFileAreas(ctx)
+}
+
 func (_d *APIWithTracing) LoadPriceListFromURL(ctx context.Context, t1 auth.Token) (p1 PriceListStatusDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.LoadPriceListFromURL")
 	defer span.End()
@@ -2486,6 +2498,18 @@ func (_d *APIWithTracing) MappingBenchmarks(ctx context.Context, t1 auth.Token, 
 		}
 	}()
 	return _d.API.MappingBenchmarks(ctx, t1, s1, i1)
+}
+
+func (_d *APIWithTracing) MarkFileAreaCompacted(ctx context.Context, s1 string, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MarkFileAreaCompacted")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MarkFileAreaCompacted(ctx, s1, t1)
 }
 
 func (_d *APIWithTracing) McpEffectiveServers(ctx context.Context, t1 auth.Token, b1 bool) (ma1 []routing.McpServer, err error) {

@@ -156,3 +156,30 @@ func TestAreaAccessResolvesKeysAndTarget(t *testing.T) {
 		t.Fatalf("missing area = %v", err)
 	}
 }
+
+func TestLiveFileAreasAndMarkCompacted(t *testing.T) {
+	e := newAreaEnv(t)
+	e.chat("chat_a", "usr_a")
+	live, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeChat, "chat_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.areas.SoftDeleteFileArea(e.ctx, gone.ID, e.now); err != nil {
+		t.Fatal(err)
+	}
+	areas, err := e.svc.LiveFileAreas(e.ctx)
+	if err != nil || len(areas) != 1 || areas[0].ID != live.ID {
+		t.Fatalf("LiveFileAreas = %+v, %v; want only the live area", areas, err)
+	}
+	at := e.now.Add(time.Hour)
+	if err := e.svc.MarkFileAreaCompacted(e.ctx, live.ID, at); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := e.areas.FileAreaByID(e.ctx, live.ID); a.LastCompactedAt == nil || !a.LastCompactedAt.Equal(at) {
+		t.Fatalf("last_compacted_at = %v, want %v", a.LastCompactedAt, at)
+	}
+}

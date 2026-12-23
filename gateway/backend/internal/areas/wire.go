@@ -36,6 +36,7 @@ const (
 	maxAppendBytes   = 16 << 20
 	maxIDs           = 1024
 	maxReadRecords   = 1000
+	maxListChunks    = 1000
 	maxPayloadSize   = 1 << 20
 	maxCheckpoint    = 256 << 20
 	// maxCheckpointPlain bounds a decompressed checkpoint document.
@@ -104,6 +105,45 @@ type streamLine struct {
 
 type apiError struct {
 	Code string `json:"code"`
+}
+
+// entryRef names one journal entry to drop.
+type entryRef struct {
+	Seq       uint64 `json:"seq"`
+	FileID    string `json:"file_id"`
+	VersionID string `json:"version_id"`
+}
+
+// compactRequest truncates the journal through a checkpoint's seq (0: no
+// truncation) and drops entries.
+type compactRequest struct {
+	TruncateThroughSeq uint64     `json:"truncate_through_seq"`
+	Drop               []entryRef `json:"drop"`
+}
+
+type chunkInfo struct {
+	ID    string    `json:"id"`
+	Size  int64     `json:"size"`
+	MTime time.Time `json:"mtime"`
+}
+
+// chunkPage is one page of the stored chunks; Next is the after of the
+// following page, "" at the end.
+type chunkPage struct {
+	Chunks []chunkInfo `json:"chunks"`
+	Next   string      `json:"next"`
+}
+
+// deleteRequest deletes the chunks not touched within the last
+// GraceSeconds of the storage server's clock.
+type deleteRequest struct {
+	IDs          []string `json:"ids"`
+	GraceSeconds int64    `json:"grace_seconds"`
+}
+
+type deleteResponse struct {
+	Deleted    int `json:"deleted"`
+	KeptRecent int `json:"kept_recent"`
 }
 
 // putPayload is the plaintext of a put entry before SealEntry. Path is the

@@ -558,6 +558,11 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 		Trigger:   srv.ClusterReconcileTrigger(),
 		Pass:      srv.ReconcileClusters,
 	})
+	// Start the files loop: every hour the orphan and soft-delete sweep of
+	// the file areas (purging those past their window), then the compaction
+	// and chunk GC of the due areas. It does nothing while the files module
+	// is off. The area client's subscriptions stop after it, at cleanup.
+	cancelFiles := startFilesLoop(srv)
 	prevCleanup := cleanup
 	cleanup = func() error {
 		stopScheduler()
@@ -566,6 +571,10 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 		cancelAgentHub()
 		cancelGitHubChecks()
 		cancelClusters()
+		cancelFiles()
+		if srv.Areas != nil {
+			srv.Areas.Close()
+		}
 		// The server's lifetime is cancelled before this cleanup runs (main
 		// defers cancelBase after cleanup, so it runs first), which ends every
 		// cluster start; join them before the store closes.

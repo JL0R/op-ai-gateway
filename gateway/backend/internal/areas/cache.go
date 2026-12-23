@@ -98,12 +98,9 @@ const maxLoadAttempts = 3
 // subscription) on first use. A write on a read-only access is refused
 // before any request.
 func (c *Client) area(ctx context.Context, areaID string, write bool) (*areaState, error) {
-	acc, err := c.o.Resolve(ctx, areaID)
+	acc, err := c.resolve(ctx, areaID)
 	if err != nil {
 		return nil, err
-	}
-	if acc.Keys == nil || acc.AreaID != areaID || acc.Keys.AreaID != areaID {
-		return nil, fmt.Errorf("%w: area access is incomplete", ErrUnavailable)
 	}
 	if write && !acc.Writable {
 		return nil, ErrReadOnly
@@ -130,6 +127,19 @@ func (c *Client) area(ctx context.Context, areaID string, write bool) (*areaStat
 	st.used = now
 	st.mu.Unlock()
 	return st, nil
+}
+
+// resolve returns the caller's access to areaID, refusing an incomplete
+// one.
+func (c *Client) resolve(ctx context.Context, areaID string) (Access, error) {
+	acc, err := c.o.Resolve(ctx, areaID)
+	if err != nil {
+		return Access{}, err
+	}
+	if acc.Keys == nil || acc.AreaID != areaID || acc.Keys.AreaID != areaID {
+		return Access{}, fmt.Errorf("%w: area access is incomplete", ErrUnavailable)
+	}
+	return acc, nil
 }
 
 func (c *Client) startArea(acc Access) *areaState {

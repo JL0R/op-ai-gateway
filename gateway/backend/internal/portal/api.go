@@ -450,6 +450,8 @@ type API interface {
 	ListFileAreasAdmin(context.Context, auth.Token) ([]AdminFileAreaDTO, error)
 	SetFileAreaQuota(context.Context, auth.Token, string, int64) error
 	SweepFileAreas(context.Context, time.Time, func(context.Context, AreaAccess) error) error
+	LiveFileAreas(context.Context) ([]store.FileArea, error)
+	MarkFileAreaCompacted(context.Context, string, time.Time) error
 	CreateChatGroup(context.Context, string, string) (ChatGroupDTO, error)
 	RenameChatGroup(context.Context, string, string, string) (ChatGroupDTO, error)
 	DeleteChatGroup(context.Context, string, string) error

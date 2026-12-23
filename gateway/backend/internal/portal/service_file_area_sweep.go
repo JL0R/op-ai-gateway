@@ -6,6 +6,7 @@ package portal
 import (
 	"context"
 	"errors"
+	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
 	"time"
 )
@@ -97,4 +98,31 @@ func (s *Service) areaOrphaned(ctx context.Context, ownerKind, ownerID, scope, s
 		}
 	}
 	return false, nil
+}
+
+// LiveFileAreas lists the areas that are not soft-deleted: the candidates of
+// the compaction loop.
+func (s *Service) LiveFileAreas(ctx context.Context) ([]store.FileArea, error) {
+	if s.fileAreas == nil {
+		return nil, nil
+	}
+	all, err := s.fileAreas.AllFileAreas(ctx)
+	if err != nil {
+		return nil, err
+	}
+	live := make([]store.FileArea, 0, len(all))
+	for _, a := range all {
+		if a.DeletedAt == nil {
+			live = append(live, a)
+		}
+	}
+	return live, nil
+}
+
+// MarkFileAreaCompacted records when the area's last compaction finished.
+func (s *Service) MarkFileAreaCompacted(ctx context.Context, id string, at time.Time) error {
+	if s.fileAreas == nil {
+		return ErrFilesModuleDisabled
+	}
+	return s.fileAreas.MarkFileAreaCompacted(ctx, id, at.UTC())
 }

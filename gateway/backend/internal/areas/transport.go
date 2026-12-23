@@ -382,3 +382,72 @@ func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecor
 	}
 	return io.EOF // the server ended the stream (shutdown, grant change)
 }
+
+// putCheckpoint stores a sealed checkpoint of the tree at seq.
+func (tp *transport) putCheckpoint(ctx context.Context, seq uint64, sealed []byte) error {
+	resp, err := tp.do(ctx, http.MethodPut, "/checkpoints/"+strconv.FormatUint(seq, 10), sealed, ctypeBinary)
+	if err != nil {
+		return err
+	}
+	discard(resp)
+	return nil
+}
+
+// compact truncates the journal through truncate (0: not at all) and drops
+// the entries in drop.
+func (tp *transport) compact(ctx context.Context, truncate uint64, drop []entryRef) error {
+	if drop == nil {
+		drop = []entryRef{}
+	}
+	body, err := json.Marshal(compactRequest{TruncateThroughSeq: truncate, Drop: drop})
+	if err != nil {
+		return err
+	}
+	resp, err := tp.do(ctx, http.MethodPost, "/compact", body, ctypeJSON)
+	if err != nil {
+		return err
+	}
+	discard(resp)
+	return nil
+}
+
+// listChunks returns the page of stored chunks after the id after.
+func (tp *transport) listChunks(ctx context.Context, after string) (chunkPage, error) {
+	q := "/chunks?limit=" + strconv.Itoa(maxListChunks)
+	if after != "" {
+		q += "&after=" + url.QueryEscape(after)
+	}
+	resp, err := tp.do(ctx, http.MethodGet, q, nil, "")
+	if err != nil {
+		return chunkPage{}, err
+	}
+	var out chunkPage
+	return out, decodeBody(resp, maxSmallResponse, &out)
+}
+
+// deleteChunks deletes the chunks of ids that were not touched within
+// grace seconds of the storage server's clock.
+func (tp *transport) deleteChunks(ctx context.Context, ids []string, grace int64) (deleteResponse, error) {
+	body, _ := json.Marshal(deleteRequest{IDs: ids, GraceSeconds: grace})
+	resp, err := tp.do(ctx, http.MethodPost, "/chunks/delete", body, ctypeJSON)
+	if err != nil {
+		return deleteResponse{}, err
+	}
+	var out deleteResponse
+	return out, decodeBody(resp, maxSmallResponse, &out)
+}
+
+// purge removes the area and all its data from the storage server. An area
+// the server already purged (410 area.purged) is done.
+func (tp *transport) purge(ctx context.Context) error {
+	resp, err := tp.do(ctx, http.MethodDelete, "", nil, "")
+	var se *storageError
+	if errors.As(err, &se) && se.status == http.StatusGone && se.code == "area.purged" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	discard(resp)
+	return nil
+}

@@ -49,6 +49,7 @@ type FileAreaStore interface {
 	AllFileAreas(ctx context.Context) ([]store.FileArea, error)
 	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
 	RecordFileAreaUsage(ctx context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error
+	MarkFileAreaCompacted(ctx context.Context, id string, at time.Time) error
 	SoftDeleteFileArea(ctx context.Context, id string, at time.Time) error
 	DeleteFileArea(ctx context.Context, id string) error
 	FileAreaSecrets(ctx context.Context, areaID string) ([]store.FileAreaSecret, error)
