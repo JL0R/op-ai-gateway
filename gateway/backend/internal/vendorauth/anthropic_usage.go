@@ -28,8 +28,8 @@ import (
 // 429 is the typed ErrUsageRateLimited. Every other failure (non-2xx, redirect,
 // transport error, a body with no readable window) is a plain error whose text
 // carries no token and no vendor text; the one exception is a body with no readable
-// window, whose error lists the body's top-level field names (plain identifiers
-// only, never a value) so the log shows what an unknown plan sent.
+// window, whose error describes the body's shape (field names and JSON types, plain
+// identifiers only, never a value) so the log shows what an unknown plan sent.
 
 // ErrUsageRateLimited is returned by a usage fetch the vendor answered with HTTP
 // 429. The usage endpoint is undocumented and throttles hard, so the caller backs
@@ -73,32 +73,48 @@ func FetchAnthropicSubscriptionUsage(ctx context.Context, httpClient *http.Clien
 	usage, known := parseAnthropicSubscriptionUsage(body)
 	if !known {
 		const msg = "vendorauth: usage answer carried no readable window"
-		if names := usageFieldNames(body); names != "" {
-			return unknown, fmt.Errorf("%s (fields: %s)", msg, names)
+		if shape := usageBodyShape(body); shape != "" {
+			return unknown, fmt.Errorf("%s (shape: %s)", msg, shape)
 		}
 		return unknown, errors.New(msg)
 	}
 	return usage, nil
 }
 
-// usageFieldName is what a top-level field name must look like to be named in an
-// error: a plain snake_case identifier. Anything else is left out, so the error
-// can never carry free vendor text.
+// usageFieldName is what a field name must look like to be named in an error: a
+// plain snake_case identifier. Anything else is left out, so the error can never
+// carry free vendor text.
 var usageFieldName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 
-// maxUsageFieldNames bounds how many field names an error lists.
-const maxUsageFieldNames = 16
+const (
+	// maxUsageShapeEntries bounds how many fields (at every level together) a shape
+	// lists before it is cut off with ", ...".
+	maxUsageShapeEntries = 96
+	// maxUsageShapeDepth is how many levels of objects (and arrays) a shape opens;
+	// a deeper one reads only as "name:object" / "name[n]".
+	maxUsageShapeDepth = 3
+)
 
-// usageFieldNames lists the top-level field names of a JSON object body, sorted and
-// comma-separated, for the error of an answer without a readable window: the shape
-// of an account the parser does not know (a budget-billed plan sends no window) is
-// then visible in the Debug log without any value. "" when the body is no object or
-// has no name worth listing.
-func usageFieldNames(body []byte) string {
+// usageBodyShape describes the SHAPE of a JSON object body for the error of an
+// answer without a readable window, so the Debug log shows what a plan the parser
+// does not know sent (a budget-billed account has no window) without any value:
+// every field as name:type (null, bool, number, string), an object as
+// name{fields}, an array as name[length] followed by its first element's fields
+// when that is an object; sorted by name, opened up to maxUsageShapeDepth levels,
+// at most maxUsageShapeEntries fields in all. Only plain snake_case names are
+// listed. "" when the body is no object or has no field worth listing.
+func usageBodyShape(body []byte) string {
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(body, &obj) != nil {
 		return ""
 	}
+	budget := maxUsageShapeEntries
+	return describeUsageObject(obj, 1, &budget)
+}
+
+// describeUsageObject lists obj's fields as usageBodyShape describes them; budget
+// is the number of fields still allowed across the whole shape.
+func describeUsageObject(obj map[string]json.RawMessage, depth int, budget *int) string {
 	names := make([]string, 0, len(obj))
 	for name := range obj {
 		if usageFieldName.MatchString(name) {
@@ -106,10 +122,62 @@ func usageFieldNames(body []byte) string {
 		}
 	}
 	slices.Sort(names)
-	if len(names) > maxUsageFieldNames {
-		names = names[:maxUsageFieldNames]
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		if *budget <= 0 {
+			parts = append(parts, "...")
+			break
+		}
+		*budget--
+		parts = append(parts, name+describeUsageValue(obj[name], depth, budget))
 	}
-	return strings.Join(names, ", ")
+	return strings.Join(parts, ", ")
+}
+
+// describeUsageValue is the type suffix of one field: ":null", ":bool", ":number",
+// ":string", "{fields}" (or ":object" past the depth limit), "[n]" plus "{fields}"
+// of an object first element.
+func describeUsageValue(raw json.RawMessage, depth int, budget *int) string {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return ":invalid"
+	}
+	switch x := v.(type) {
+	case nil:
+		return ":null"
+	case bool:
+		return ":bool"
+	case float64:
+		return ":number"
+	case string:
+		return ":string"
+	case map[string]any:
+		return describeUsageNested(raw, depth, budget, ":object")
+	case []any:
+		suffix := fmt.Sprintf("[%d]", len(x))
+		var items []json.RawMessage
+		if len(x) == 0 || json.Unmarshal(raw, &items) != nil {
+			return suffix
+		}
+		if _, isObject := x[0].(map[string]any); !isObject {
+			return suffix
+		}
+		return suffix + strings.TrimPrefix(describeUsageNested(items[0], depth, budget, ""), ":")
+	}
+	return ":unknown"
+}
+
+// describeUsageNested opens an object one level deeper ("{fields}"), or answers
+// flat past the depth limit.
+func describeUsageNested(raw json.RawMessage, depth int, budget *int, flat string) string {
+	if depth >= maxUsageShapeDepth {
+		return flat
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return flat
+	}
+	return "{" + describeUsageObject(obj, depth+1, budget) + "}"
 }
 
 // anthropicUsageWindow is one window of the usage body. The fields stay raw so a
