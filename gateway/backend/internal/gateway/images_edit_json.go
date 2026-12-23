@@ -50,6 +50,9 @@ type imageEditJSON struct {
 	// OutputFormat is the image encoding asked for (png, jpeg or webp); the
 	// backend's response echoes it.
 	OutputFormat string `json:"output_format,omitempty"`
+	// OutputCompression is the compression level as the client wrote it, kept raw
+	// so a conversion forwards it without judging it.
+	OutputCompression json.RawMessage `json:"output_compression,omitempty"`
 	// Stream is the stream value as the client wrote it, kept raw so a
 	// non-boolean is refused like a multipart one rather than failing the parse.
 	Stream json.RawMessage `json:"stream,omitempty"`

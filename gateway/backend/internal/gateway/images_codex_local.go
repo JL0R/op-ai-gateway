@@ -50,11 +50,13 @@ func stripCodexOnlyImageFields(raw []byte) []byte {
 // jsonEditToMultipart converts a Codex JSON edit into the multipart form a local
 // image server or an OpenAI-native upstream (Copilot) reads: each data URL
 // becomes a file part (image for one source, image[] for several, in order, like
-// buildImageEditBody) and prompt, model, n and a size other than "auto" become
-// text fields. quality and background are left out for the reason
-// stripCodexOnlyImageFields gives. A file_id is refused: there is no file store
-// to resolve it against.
-func jsonEditToMultipart(edit imageEditJSON) (body []byte, contentType string, err error) {
+// buildImageEditBody) and prompt, model, n, output_format, output_compression and
+// a size other than "auto" become text fields. quality and background are sent
+// too, except when viaCodexTarget is set: the target is a local image server
+// that does not read them (stripCodexOnlyImageFields), while an OpenAI-native
+// upstream such as Copilot does. A file_id is refused: there is no file store to
+// resolve it against.
+func jsonEditToMultipart(edit imageEditJSON, viaCodexTarget bool) (body []byte, contentType string, err error) {
 	sources := make([]imageEditSource, 0, len(edit.Images))
 	for i, img := range edit.Images {
 		if img.FileID != "" {
@@ -74,6 +76,20 @@ func jsonEditToMultipart(edit imageEditJSON) (body []byte, contentType string, e
 	}
 	if edit.Size != "" && edit.Size != codexImageAutoValue {
 		fields = append(fields, [2]string{"size", edit.Size})
+	}
+	if edit.OutputFormat != "" {
+		fields = append(fields, [2]string{"output_format", edit.OutputFormat})
+	}
+	if c := strings.TrimSpace(string(edit.OutputCompression)); c != "" && c != "null" {
+		fields = append(fields, [2]string{"output_compression", c})
+	}
+	if !viaCodexTarget {
+		if edit.Quality != "" {
+			fields = append(fields, [2]string{"quality", edit.Quality})
+		}
+		if edit.Background != "" {
+			fields = append(fields, [2]string{"background", edit.Background})
+		}
 	}
 	for _, f := range fields {
 		if err := mw.WriteField(f[0], f[1]); err != nil {

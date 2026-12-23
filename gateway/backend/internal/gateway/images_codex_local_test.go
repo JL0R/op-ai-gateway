@@ -365,3 +365,55 @@ func TestCodexImageTargetEmptyMappingIDActsAsAuto(t *testing.T) {
 		t.Fatalf("subscription calls = %d, local calls = %d; want 1 and 0", got, local.Load())
 	}
 }
+
+// A Codex edit through the setting keeps the encoding it asked for; quality and
+// background are the fields sd-server does not read and are dropped.
+func TestCodexLocalEditJSONKeepsOutputFormat(t *testing.T) {
+	e, stub := newCodexLocalE2E(t)
+	body := `{"model":"gpt-image-2","prompt":"p","quality":"high","background":"opaque","size":"auto","output_format":"webp","output_compression":70,"images":[{"image_url":"` + editJSONDataURL(editJSONPNG) + `"}]}`
+
+	rec := e.post(t, "/v1/images/edits", body, nil)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %.300s, want 200", rec.Code, rec.Body.String())
+	}
+	_, _, ct, sent := stub.last()
+	fields := map[string]string{}
+	for _, p := range readEditParts(t, sent, ct) {
+		fields[p.name] = string(p.body)
+	}
+	if fields["output_format"] != "webp" || fields["output_compression"] != "70" {
+		t.Fatalf("fields = %v, want output_format webp and output_compression 70", fields)
+	}
+	for _, name := range []string{"quality", "background", "size"} {
+		if _, has := fields[name]; has {
+			t.Errorf("stub was sent %q (%v)", name, fields)
+		}
+	}
+}
+
+// An OpenAI-native upstream (Copilot) reads quality and background too, so a JSON
+// edit keeps them as it would a multipart one.
+func TestCopilotImageEditFromJSONKeepsOutputFields(t *testing.T) {
+	e := newCopilotImagesE2E(t)
+	answer, _ := copilotImageAnswer()
+	e.up.setReply(replyByPath(map[string]string{routing.CopilotEndpointImagesEdits: answer}))
+	body := `{"model":"` + copilotModelImage + `","prompt":"p","quality":"high","background":"opaque","output_format":"webp","output_compression":70,"images":[{"image_url":"` + editJSONDataURL(editJSONPNG) + `"}]}`
+
+	rec := e.post(t, "/v1/images/edits", body, nil)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %.300s, want 200", rec.Code, rec.Body.String())
+	}
+	call := onlyCall(t, e)
+	fields := map[string]string{}
+	for _, p := range readEditParts(t, call.body, call.header.Get("Content-Type")) {
+		fields[p.name] = string(p.body)
+	}
+	want := map[string]string{"output_format": "webp", "output_compression": "70", "quality": "high", "background": "opaque"}
+	for k, v := range want {
+		if fields[k] != v {
+			t.Errorf("field %s = %q, want %q (%v)", k, fields[k], v, fields)
+		}
+	}
+}

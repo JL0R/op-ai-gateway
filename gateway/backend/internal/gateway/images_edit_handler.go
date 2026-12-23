@@ -758,7 +758,7 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 	wire, wireForm := raw, form
 	var wireContentType string
 	if form.json != nil && !subscription {
-		converted, contentType, err := jsonEditToMultipart(*form.json)
+		converted, contentType, err := jsonEditToMultipart(*form.json, target.ViaCodexImageTarget)
 		if err == nil {
 			wireForm, err = parseImageEditForm(contentType, converted)
 		}
