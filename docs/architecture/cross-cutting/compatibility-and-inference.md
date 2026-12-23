@@ -657,6 +657,21 @@ block at the end of `prompt` (the same block §12 describes for the native knobs
 otherwise using its own default of 0.75 — a weak edit for models that edit with
 reference images, which want a higher value.
 
+**JSON edits (the OpenAI subscription target).** `/v1/images/edits` also accepts
+`Content-Type: application/json`, the body Codex sends:
+`{model, prompt, images: [{image_url} | {file_id}], ...}` with one to 16 images, each exactly
+one of a base64 data URL of a PNG, JPEG or WebP image or a `file_id` the backend resolves
+itself (400 `request.invalid` otherwise, also for a missing prompt; 400 `images.model_required`
+for a missing model). `stream` is judged by the multipart rule: `true` or a non-boolean is 400
+`images.stream_unsupported`, `false` and `null` are accepted. Only an OpenAI subscription
+target ([External Vendor Accounts §4.2](external-vendor-accounts.md#42-openai), *Subscription
+images*) reads this shape: a JSON edit resolved to any other target is 400
+`images.edit_json_unsupported`, answered after routing and recorded as a usage row. The body
+is relayed from the bytes the client sent, with the model rewritten when the target's name
+differs; every other key reaches the backend as sent. The body limit is the same
+`OP_AI_GATEWAY_MAX_IMAGE_EDIT_BODY_BYTES` and admits at least five 1.2 MB images. A multipart
+edit sent to a subscription target is converted to this JSON instead (the mask is dropped).
+
 **2. The form is read once, bounded, before anything is admitted.**
 `readImageEditBody` reads the whole body into memory, capped by
 `OP_AI_GATEWAY_MAX_IMAGE_EDIT_BODY_BYTES` (default 32 MiB, §10; `413

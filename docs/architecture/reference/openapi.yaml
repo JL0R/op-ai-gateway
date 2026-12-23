@@ -403,6 +403,12 @@ paths:
         Beyond those it answers the same statuses as every other inference
         path (429/402 from the principal limiter, 503 from the capacity queue
         or no healthy host), which this path-level spec does not enumerate.
+        The body may instead be `application/json` (Codex's shape: `model`,
+        `prompt`, `images` of 1 to 16 `{image_url}` data URLs or `{file_id}`);
+        only an OpenAI subscription target (`gpt-image-2`) reads it, any other
+        target answers 400 `images.edit_json_unsupported`. `stream` is refused
+        (400 `images.stream_unsupported`) in either shape.
+
         Alias: /openai/v1/images/edits.
       security: [{ bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/ImageEditForm' }
@@ -9365,6 +9371,33 @@ components:
               output_compression:
                 type: integer
                 description: Compression of a jpeg output.
+        application/json:
+          schema:
+            type: object
+            required: [model, prompt, images]
+            description: >
+              Codex's edit body, read only by an OpenAI subscription target
+              (`gpt-image-2`); any other target answers 400
+              `images.edit_json_unsupported`. Other keys (`size`, `quality`,
+              `background`, `output_format`, `n`) reach the backend as sent.
+            properties:
+              model: { type: string }
+              prompt: { type: string }
+              images:
+                type: array
+                minItems: 1
+                maxItems: 16
+                items:
+                  type: object
+                  description: >
+                    Exactly one of `image_url` (a base64 data URL of a PNG,
+                    JPEG or WebP image) and `file_id`.
+                  properties:
+                    image_url: { type: string }
+                    file_id: { type: string }
+              stream:
+                type: boolean
+                description: Refused when true (400 `images.stream_unsupported`).
     SpeechRequest:
       required: true
       description: >

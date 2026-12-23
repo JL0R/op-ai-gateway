@@ -18699,3 +18699,58 @@ transcription composers, Voice Chat, touch devices without a Tab key, and any ch
 [Runtime View §6.1.7](06-runtime-view.md#617-portal-prompt-suggestions-loaded-only-never-parking-non-committing),
 [Routing & Model Selection §10.3](cross-cutting/routing-and-model-selection.md#103-the-demand-signal),
 [Building Block View §5.3](05-building-block-view.md#53-level-2--portal-frontend).
+
+## ADR-185 — Codex image generation and web search through the gateway: images on the OpenAI subscription by passthrough
+
+**Context:** Codex (OpenAI's coding agent) calls image generation as a client-side tool, not as a Responses
+hosted tool: `POST <base>/images/generations` and `/images/edits` with a JSON body, model `gpt-image-2`, and an
+OpenAI-authenticated provider. A live capture with a ChatGPT login showed that the ChatGPT backend serves exactly
+these two paths under `https://chatgpt.com/backend-api/codex`, that it needs none of Codex's own request headers
+(a replay with only the bearer, `chatgpt-account-id` and the gateway's static subscription headers succeeds), and
+that its answers carry the `x-codex-*` rate-limit family with `x-codex-active-limit: imagegen_premium`. The gateway
+had no way to reach those paths: its image endpoints served local models and Copilot rows only, and
+`/v1/images/edits` read multipart only.
+
+### Part 1 — Images on the OpenAI subscription (Phase 1)
+
+**Decision:**
+
+1. *Passthrough to the ChatGPT images endpoints (chosen).* Every OpenAI subscription account serves one synthetic
+   image row, `gpt-image-2` (capabilities `image` and `image_edit`, flavor `openai_images`). The resolver's vendor
+   images guard admits that account for an images request on that row, and a target builder (the sibling of the
+   Copilot one) sets the `https://chatgpt.com/backend-api/codex` endpoint, the subscription flag and the static
+   Codex headers. The images path of a subscription target is `/images/generations` or `/images/edits` (no `/v1`).
+   Requests are relayed with the model rewritten and answers are passed through untouched, including
+   `encrypted_edit_state` and `generation_id` and the backend's own model name `gpt-image-2-codex`.
+2. *The row is synthetic.* It is added when the account's models are listed, not stored with the discovered rows, so
+   a rediscovery cannot drop it. `routing.IsVendorImageModel` answers true for it as for a Copilot image row, which
+   puts it into the vendor account's model list, the model offering, `/v1/models` and the portal chat's image
+   choice through the existing mechanism, with no second code path.
+3. *No client header is forwarded upstream.* Only the bearer, `chatgpt-account-id` and the gateway's static
+   subscription headers are sent. A fixed allowlist of Codex's two request headers (`x-codex-image-turn-id`,
+   `x-codex-turn-metadata`) stays the approved fallback should the backend ever start requiring them; never
+   `Authorization`, `x-openai-actor-authorization` or cookies.
+4. *Edits accept JSON.* `/v1/images/edits` takes `application/json` (Codex's body) in addition to multipart. A
+   subscription target gets the JSON relayed with the model rewritten; a JSON edit to any other target is 400
+   `images.edit_json_unsupported`; a multipart edit to a subscription target is converted to JSON (data URLs; the
+   mask is dropped; `output_format` is carried over). `stream` is refused in both shapes.
+5. *Rate-limit headers are forwarded, never recorded.* The `x-codex-*` family on an image answer reaches the client
+   like it does on subscription Responses passthrough, but is not written into the account's usage snapshot or
+   windows: it describes the `imagegen_premium` limit and would overwrite the Responses snapshot.
+6. *Usage.* One row per call, `billing_unit = image`, quantity one, no token columns (ADR-041(b): the unit and the
+   token columns are exclusive, as for Copilot images). The backend's `usage` object is not recorded.
+
+**Rejected alternative — translate to a Responses call with the hosted `image_generation` tool.** It would reuse
+the known Responses route, but needs a two-way translation of requests and answers (and of the edit input) and was
+equally unverified on the subscription backend, while the backend already serves the exact paths Codex itself uses
+with a ChatGPT login. Passthrough keeps the gateway a relay.
+
+**Consequence:** a ChatGPT subscription account serves `gpt-image-2` generations and edits to any client that names
+the model, routed like any model name of the account (routing order, vendor account groups, failover and limit
+cooldowns apply unchanged). Image usage on a subscription account shows in Activity as images, not tokens, and its
+quota refusals are the backend's, surfaced in the gateway's normal error shape. The row exists for every
+subscription account whatever the plan; a plan without image access fails at the backend, not at listing time.
+
+→ [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#42-openai),
+[API Compatibility & Inference §3.5](cross-cutting/compatibility-and-inference.md#35-openai-images-edits),
+[HTTP API Surface](reference/api-surface.md).
