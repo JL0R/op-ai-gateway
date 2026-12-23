@@ -140,6 +140,11 @@ const CHAT_PUBLIC_ENTRIES = new Set([
   // Agents tab; both are self-contained views over the agent chat hook.
   'components/chat/AgentChatView.tsx',
   'components/chat/AgentPicker.tsx',
+  // Prompt suggestions (ghost text): Chat.tsx renders the composer overlay, drives it with
+  // the suggestion hook and builds the suggestion picker from the eligibility helpers.
+  'components/chat/suggest/GhostTextField.tsx',
+  'components/chat/suggest/useGhostSuggestion.ts',
+  'components/chat/suggest/suggestModels.ts',
 ]);
 
 function describeEdge(e: Edge): string {

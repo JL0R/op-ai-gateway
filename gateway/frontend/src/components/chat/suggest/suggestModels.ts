@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import type { ChatSuggestTurn } from '../../../api/chatSuggest';
-import type { ModelOption } from '../../../api/models';
+import type { ChatSuggestTurn, ModelOption } from '../../../api';
 import type { ChatUiMessage } from '../chatDoc';
 
 export const SUGGEST_MODEL_STORAGE_KEY = 'op-chat-suggest-model';

@@ -88,7 +88,7 @@ describe('GhostTextField', () => {
     expect(el.selectionEnd).toBe(11);
   });
 
-  it('calls onAccept after the parent already holds the new value', () => {
+  it('calls onAccept after the field holds the new value', () => {
     let seen = '';
     const onAccept = vi.fn(() => {
       seen = textarea().value;

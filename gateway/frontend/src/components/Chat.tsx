@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useCallback, useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   Box,
   Button,
@@ -18,7 +18,7 @@ import {
 import CloseIcon from '@mui/icons-material/Close';
 import AddPhotoAlternateIcon from '@mui/icons-material/AddPhotoAlternate';
 import LayersIcon from '@mui/icons-material/Layers';
-import type { AgentTemplateRef, ImageModelOptions, ReasoningLevel } from '../api';
+import type { AgentTemplateRef, ImageModelOptions, ModelOption, ReasoningLevel } from '../api';
 import type { Translation } from './shared/types';
 import type { ChatContent } from './shared/chatContent';
 import { MASK_THUMBNAIL_BACKGROUND } from './shared/maskThumbnail';
@@ -51,6 +51,14 @@ import {
 import { ChatSidebar } from './chat/ChatSidebar';
 import { AgentChatView } from './chat/AgentChatView';
 import { AgentPicker } from './chat/AgentPicker';
+import { GhostTextField } from './chat/suggest/GhostTextField';
+import { useGhostSuggestion } from './chat/suggest/useGhostSuggestion';
+import {
+  isSuggestEligible,
+  readSuggestModel,
+  suggestHistory,
+  writeSuggestModel,
+} from './chat/suggest/suggestModels';
 import { formatPortalError } from './shared/format';
 import { useToast } from './shared/ToastProvider';
 
@@ -147,6 +155,17 @@ function defaultHint(prefix: string, value: string | number | undefined): string
   const known =
     typeof value === 'number' ? Number.isFinite(value) : value !== undefined && value !== '';
   return known ? `${prefix}: ${value}` : undefined;
+}
+
+// The suggest call of a render whose store has no suggestion endpoint: never asked (the
+// suggestions are disabled then), only there so the hook always has a function.
+const noSuggest = () => Promise.resolve('');
+
+// The loaded dot's tooltip of a model option: where it is loaded, when the listing says.
+function loadedTitleOf(option: ModelOption, t: Translation): string {
+  return option.loaded_on && option.loaded_on.length > 0
+    ? `${t.chatModelLoadedOn}: ${option.loaded_on.join(', ')}`
+    : t.chatModelLoaded;
 }
 
 function readSidebarCollapsed(): boolean {
@@ -363,6 +382,13 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
 
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    sendDraft();
+  }
+
+  // Sending clears the draft without an input event the composer would report, so the
+  // suggestion for the old draft is dropped here.
+  function sendDraft() {
+    ghost.dismiss();
     c.send();
   }
 
@@ -386,10 +412,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
               ? `${option.id} (${option.original_model_id})`
               : option.display_name,
           loaded: option.loaded,
-          loadedTitle:
-            option.loaded_on && option.loaded_on.length > 0
-              ? `${t.chatModelLoadedOn}: ${option.loaded_on.join(', ')}`
-              : t.chatModelLoaded,
+          loadedTitle: loadedTitleOf(option, t),
         }));
 
   // The reasoning picker: present only when the selected model offers levels. The
@@ -438,6 +461,59 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
   // composer's Send is closed: the gateway commits the thread's turns itself then.
   const voiceChatOn = c.voiceChat.state !== 'off';
   const showVoiceChat = c.voiceChatOffered || voiceChatOn || c.voiceChat.error !== null;
+
+  // Prompt suggestions (ghost text): a per-browser choice of a local chat or FIM model that
+  // completes the draft as the user types. A stored model the current listing (another run-as
+  // token, a model gone) does not offer reads as Off, but the stored choice is kept, so it
+  // comes back with the listing that has it.
+  const [suggestModelId, setSuggestModelId] = useState<string>(readSuggestModel);
+  const [composerFocused, setComposerFocused] = useState(false);
+  const suggestModels = useMemo(() => c.modelOptions.filter(isSuggestEligible), [c.modelOptions]);
+  const suggestModel = suggestModels.find((option) => option.id === suggestModelId);
+  // Not while the token's own listing is still loading: the model is unknown, not gone.
+  const suggestModelGone = suggestModelId !== '' && !suggestModel && !c.modelsLoading;
+  // Only completed turns are context: a pending (still streaming) answer is left out. Memoised
+  // on the transcript so the hook sees the same history until the messages change.
+  const suggestTurns = useMemo(
+    () => suggestHistory(c.messages.filter((m) => m.status !== 'pending')),
+    [c.messages],
+  );
+  const ghost = useGhostSuggestion({
+    enabled:
+      c.chatSuggest !== null &&
+      suggestModel?.loaded === true &&
+      isTextThread &&
+      !agentMode &&
+      !c.streaming &&
+      !voiceChatOn &&
+      composerFocused,
+    model: suggestModel?.id ?? '',
+    // The run-as token only: the thread's server override is deliberately not sent.
+    runAsTokenId: c.selectedTokenId,
+    // A different chat, token or model never shows (or reuses) the old suggestion.
+    contextKey: `${activeChatId ?? ''}|${c.selectedTokenId}|${suggestModel?.id ?? ''}`,
+    history: suggestTurns,
+    suggest: c.chatSuggest ?? noSuggest,
+  });
+  const suggestPickerOptions: SearchableOption[] = [
+    { value: '', label: t.chatSuggestOff },
+    ...suggestModels.map((option) => ({
+      value: option.id,
+      label: option.fim ? `${option.display_name} (${t.chatSuggestFimMark})` : option.display_name,
+      loaded: option.loaded,
+      loadedTitle: loadedTitleOf(option, t),
+    })),
+  ];
+  let suggestHelperText: string | undefined;
+  if (suggestModelGone) suggestHelperText = t.chatSuggestModelGone;
+  else if (suggestModel && (suggestModel.loaded !== true || ghost.status === 'not_ready')) {
+    suggestHelperText = t.chatSuggestNotLoaded;
+  } else if (ghost.status === 'error' && ghost.errorMessage) {
+    // A failure (a 401/403 included: the backend may relay an upstream credential error)
+    // is a suggestion failure only, shown here at most once a minute per message (the
+    // hook's throttle) -- never the portal's session expiry.
+    suggestHelperText = t.chatSuggestError(ghost.errorMessage);
+  }
 
   // The advanced passthrough is the one speech or transcription setting the store REFUSES a send
   // (and a regenerate) for when it is not a JSON object or names a field the run owns
@@ -599,6 +675,19 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                   unavailableTitle={t.chatModelUnavailable}
                   options={modelPickerOptions}
                 />
+                {isTextThread && (
+                  <SearchableSelect
+                    id="chat-suggest-model"
+                    label={t.chatSuggestModel}
+                    value={suggestModel ? suggestModel.id : ''}
+                    onChange={(value) => {
+                      setSuggestModelId(value);
+                      writeSuggestModel(value);
+                    }}
+                    helperText={suggestHelperText}
+                    options={suggestPickerOptions}
+                  />
+                )}
               </Box>
 
               <Stack
@@ -1469,7 +1558,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                   }}
                   onSubmit={submit}
                 >
-                  <TextField
+                  <GhostTextField
                     id="chat-message"
                     label={promptLabel}
                     helperText={promptHelperText}
@@ -1485,6 +1574,26 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                     inputRef={promptRef}
                     value={c.input}
                     onChange={(event) => c.setInput(event.target.value)}
+                    suggestion={ghost.suggestion}
+                    // Runs before the parent's setInput has re-rendered: it must not read
+                    // c.input for the accepted text, only drop the suggestion.
+                    onAccept={() => {
+                      ghost.accept();
+                    }}
+                    onDismiss={ghost.dismiss}
+                    onCaretChange={(caret, hasSelection, composing) => {
+                      // The textarea's live value: this runs right after onChange, before
+                      // React re-rendered with the new c.input.
+                      const text = promptRef.current?.value ?? c.input;
+                      // Suggestions only at the END of the draft (nothing but whitespace
+                      // after the caret): mid-draft the ghost text would be drawn over the
+                      // text after the caret, which a textarea cannot reflow around. Such a
+                      // draft is reported as ineligible, the same as a selection.
+                      const atDraftEnd = text.slice(caret).trim() === '';
+                      ghost.onDraftChange(text, caret, hasSelection || !atDraftEnd, composing);
+                    }}
+                    onFocus={() => setComposerFocused(true)}
+                    onBlur={() => setComposerFocused(false)}
                     onKeyDown={(event) => {
                       // Enter sends; Shift+Enter inserts a newline. Ignore Enter while an
                       // IME composition is active (CJK etc.) so it does not send mid-word.
@@ -1497,7 +1606,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                         !event.nativeEvent.isComposing
                       ) {
                         event.preventDefault();
-                        if (!c.streaming && c.modelAvailable && !voiceChatOn) c.send();
+                        if (!c.streaming && c.modelAvailable && !voiceChatOn) sendDraft();
                       }
                     }}
                     disabled={c.streaming}

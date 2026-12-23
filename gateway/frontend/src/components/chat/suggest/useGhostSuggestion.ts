@@ -2,8 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ChatSuggestArgs, ChatSuggestTurn } from '../../../api/chatSuggest';
-import { PortalApiError } from '../../../api/transport';
+import { PortalApiError, type ChatSuggestArgs, type ChatSuggestTurn } from '../../../api';
 
 const DEFAULT_DEBOUNCE_MS = 300;
 const ERROR_THROTTLE_MS = 60_000;

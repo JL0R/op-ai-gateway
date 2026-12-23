@@ -293,6 +293,9 @@ export type ChatStore = {
       > &
         Partial<Pick<PortalApi, 'activeChatRuns'>>)
     | null;
+  // The prompt-suggestion (ghost text) endpoint the composer asks; null in a render that never
+  // touches it (suggestions then stay off).
+  chatSuggest: PortalApi['chatSuggest'] | null;
   messages: ChatUiMessage[];
   // The ACTIVE chat's streaming flag (derived from runningChatIds). Kept as a
   // simple boolean so existing consumers (Chat.tsx / ChatSidebar.tsx) are
@@ -763,6 +766,8 @@ export function ChatStoreProvider({
   > &
     // Tool calling: optional so renders that never touch it keep working unchanged.
     Partial<Pick<PortalApi, 'chatMcpServers' | 'myMcpServers' | 'postApprovals'>> &
+    // Prompt suggestions (ghost text): optional for the same reason.
+    Partial<Pick<PortalApi, 'chatSuggest'>> &
     // Agent mode (spec §4): optional for the same reason.
     Partial<
       Pick<
@@ -3514,6 +3519,7 @@ export function ChatStoreProvider({
       api.myVaultEntries
         ? (api as NonNullable<ChatStore['agentApi']>)
         : null,
+    chatSuggest: api.chatSuggest ?? null,
     messages,
     streaming,
     runningChatIds,

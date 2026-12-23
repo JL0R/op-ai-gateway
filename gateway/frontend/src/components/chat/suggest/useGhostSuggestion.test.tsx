@@ -3,8 +3,7 @@
 
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChatSuggestArgs } from '../../../api/chatSuggest';
-import { PortalApiError } from '../../../api/transport';
+import { PortalApiError, type ChatSuggestArgs } from '../../../api';
 import { useGhostSuggestion } from './useGhostSuggestion';
 
 type Call = {

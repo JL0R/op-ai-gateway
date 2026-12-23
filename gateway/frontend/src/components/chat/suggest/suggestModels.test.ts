@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ModelOption } from '../../../api/models';
+import type { ModelOption } from '../../../api';
 import type { ChatUiMessage } from '../chatDoc';
 import {
   SUGGEST_MODEL_STORAGE_KEY,
