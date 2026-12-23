@@ -296,6 +296,9 @@ export type ChatStore = {
   // The prompt-suggestion (ghost text) endpoint the composer asks; null in a render that never
   // touches it (suggestions then stay off).
   chatSuggest: PortalApi['chatSuggest'] | null;
+  // Reloads the model listing the pickers read (the run-as token's own while one is
+  // selected); the suggestion picker polls it while its model cannot make suggestions.
+  refreshModelListing: () => void;
   messages: ChatUiMessage[];
   // The ACTIVE chat's streaming flag (derived from runningChatIds). Kept as a
   // simple boolean so existing consumers (Chat.tsx / ChatSidebar.tsx) are
@@ -1332,6 +1335,12 @@ export function ChatStoreProvider({
   const scopedTokenIdRef = useRef(scopedTokenId);
   scopedTokenIdRef.current = scopedTokenId;
   const refreshScopedRef = useRef<() => Promise<void>>(async () => {});
+  // Reloads the listing the chat's pickers read: the run-as token's own while one is
+  // selected, else the session's (App's models-only refresh). Best-effort, for the polls.
+  const refreshModelListing = useCallback(() => {
+    if (scopedTokenIdRef.current !== '') void refreshScopedRef.current();
+    else refreshModelsRef.current?.();
+  }, []);
   const tRef = useRef(t);
   tRef.current = t;
   // The UI language is read by the language pre-fill, which must not re-run when only the
@@ -2042,12 +2051,9 @@ export function ChatStoreProvider({
   // — there is no model to wait for — and stops as soon as it's available.
   useEffect(() => {
     if (modelAvailable || effectiveModel === '') return;
-    const id = setInterval(() => {
-      if (scopedTokenIdRef.current !== '') void refreshScopedRef.current();
-      else refreshModelsRef.current?.();
-    }, 15000);
+    const id = setInterval(refreshModelListing, 15000);
     return () => clearInterval(id);
-  }, [modelAvailable, effectiveModel]);
+  }, [modelAvailable, effectiveModel, refreshModelListing]);
 
   // (Re)load the selected token's own listing. Latest-wins per token: a response for a
   // token that is no longer the selected one is dropped. A failure keeps the rows already
@@ -3520,6 +3526,7 @@ export function ChatStoreProvider({
         ? (api as NonNullable<ChatStore['agentApi']>)
         : null,
     chatSuggest: api.chatSuggest ?? null,
+    refreshModelListing,
     messages,
     streaming,
     runningChatIds,

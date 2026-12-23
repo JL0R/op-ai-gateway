@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useCallback, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { ModelOption, PortalApi } from '../../../api';
 import { formatPortalError } from '../../shared/format';
 import type { SearchableOption } from '../../shared/SearchableSelect';
@@ -29,7 +29,15 @@ export type ChatSuggestionsOptions = {
   active: boolean;
   // The composer's textarea: its live value is read when the caret or focus changes.
   promptRef: RefObject<HTMLTextAreaElement | null>;
+  // Reloads the listing modelOptions comes from (ChatStore's refreshModelListing, the
+  // refresh its unavailable-model poll uses): polled while the chosen model cannot make
+  // suggestions, so they start on their own once it can.
+  refreshModels?: () => void;
 };
+
+// The listing poll's cadence while the chosen suggestion model is not loaded or refused
+// (409): the same as ChatStore's unavailable-model poll.
+export const SUGGEST_LISTING_POLL_MS = 15_000;
 
 // The loaded dot's tooltip of a model option: where it is loaded, when the listing says.
 export function loadedTitleOf(option: ModelOption, t: Translation): string {
@@ -69,7 +77,27 @@ export function useChatSuggestions(o: ChatSuggestionsOptions) {
     contextKey: `${o.chatId ?? ''}|${o.runAsTokenId}|${model?.id ?? ''}`,
     history,
     suggest: o.chatSuggest ?? noSuggest,
+    // The chosen model's listing row: a new object with each refreshed listing, which is
+    // what clears a 409 latch while the row still says loaded.
+    listingKey: model,
   });
+
+  // While the chosen model cannot make suggestions -- the listing says it is not loaded, or
+  // the endpoint refused it 409 (not loaded after all, or every loaded instance busy) --
+  // the listing is reloaded lightly, so suggestions start on their own once it is loaded
+  // and the latch clears (useGhostSuggestion's recovery). Stops as soon as neither holds,
+  // and on unmount.
+  const waiting =
+    o.chatSuggest !== null &&
+    model !== undefined &&
+    (model.loaded !== true || ghost.status === 'not_ready');
+  const refreshRef = useRef(o.refreshModels);
+  refreshRef.current = o.refreshModels;
+  useEffect(() => {
+    if (!waiting) return;
+    const id = setInterval(() => refreshRef.current?.(), SUGGEST_LISTING_POLL_MS);
+    return () => clearInterval(id);
+  }, [waiting]);
 
   // Focus is a property of the draft, not of `enabled`: leaving the composer (to the picker
   // its hint points to, say) must not reset the not_ready/error hint, so an unfocused draft
@@ -105,9 +133,10 @@ export function useChatSuggestions(o: ChatSuggestionsOptions) {
   ];
   let helperText: string | undefined;
   if (gone) helperText = t.chatSuggestModelGone;
-  else if (model && (model.loaded !== true || ghost.status === 'not_ready')) {
-    helperText = t.chatSuggestNotLoaded;
-  } else if (ghost.status === 'error' && ghost.error !== undefined) {
+  else if (model && model.loaded !== true) helperText = t.chatSuggestNotLoaded;
+  // A 409 is "not loaded" or "every loaded instance busy": the hint covers both.
+  else if (model && ghost.status === 'not_ready') helperText = t.chatSuggestNotReady;
+  else if (ghost.status === 'error' && ghost.error !== undefined) {
     // A failure (a 401/403 included: the backend may relay an upstream credential error)
     // is a suggestion failure only, shown here at most once a minute per message (the
     // hook's throttle) and localised like every portal error -- never the session expiry.

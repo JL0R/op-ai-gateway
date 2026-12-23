@@ -346,4 +346,97 @@ describe('useGhostSuggestion', () => {
     await tick(300);
     expect(h.calls).toHaveLength(2);
   });
+
+  const notReady = async (call: Call) => {
+    await act(async () => {
+      call.reject(new PortalApiError(409, 'portal.chat_suggest_not_ready', 'not ready'));
+      await Promise.resolve();
+    });
+  };
+
+  it('a refreshed listing clears the not_ready latch and asks once more for the draft', async () => {
+    const h = setup({ listingKey: 'listing-1' });
+    type(h, 'Hello');
+    await tick(300);
+    await notReady(h.calls[0]);
+    expect(h.result.current.status).toBe('not_ready');
+    await tick(1000);
+    expect(h.calls).toHaveLength(1);
+
+    h.rerender({ listingKey: 'listing-2' });
+    // The hint stays until the answer settles it.
+    expect(h.result.current.status).toBe('not_ready');
+    await tick(299);
+    expect(h.calls).toHaveLength(1);
+    await tick(1);
+    expect(h.calls).toHaveLength(2);
+    expect(h.calls[1].args).toMatchObject({ prefix: 'Hello', suffix: '' });
+    await settle(h.calls[1], ' world');
+    expect(h.result.current.status).toBe('idle');
+    expect(h.result.current.suggestion).toBe(' world');
+  });
+
+  it('a 409 after the re-ask latches again until the next listing', async () => {
+    const h = setup({ listingKey: 'listing-1' });
+    type(h, 'Hello');
+    await tick(300);
+    await notReady(h.calls[0]);
+    h.rerender({ listingKey: 'listing-2' });
+    await tick(300);
+    await notReady(h.calls[1]);
+    expect(h.result.current.status).toBe('not_ready');
+    type(h, 'Hello w');
+    await tick(1000);
+    expect(h.calls).toHaveLength(2);
+    h.rerender({ listingKey: 'listing-3' });
+    await tick(300);
+    expect(h.calls).toHaveLength(3);
+    expect(h.calls[2].args).toMatchObject({ prefix: 'Hello w' });
+  });
+
+  it('a refreshed listing asks nothing without a latch', async () => {
+    const h = setup({ listingKey: 'listing-1' });
+    type(h, 'Hello');
+    await tick(300);
+    await settle(h.calls[0], '');
+    h.rerender({ listingKey: 'listing-2' });
+    await tick(1000);
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it('a refreshed listing clears no latch for an ineligible draft and asks nothing', async () => {
+    const h = setup({ listingKey: 'listing-1' });
+    type(h, 'Hello');
+    await tick(300);
+    await notReady(h.calls[0]);
+    act(() => h.result.current.onDraftChange('Hello', 5, true, false));
+    h.rerender({ listingKey: 'listing-2' });
+    await tick(1000);
+    expect(h.calls).toHaveLength(1);
+    // The latch is gone: the next eligible draft is asked for.
+    type(h, 'Hello w');
+    await tick(300);
+    expect(h.calls).toHaveLength(2);
+  });
+
+  it('becoming enabled asks once for an eligible draft without a keystroke', async () => {
+    const h = setup({ enabled: false });
+    type(h, 'Hello');
+    await tick(1000);
+    expect(h.calls).toHaveLength(0);
+    h.rerender({ enabled: true });
+    await tick(300);
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0].args).toMatchObject({ prefix: 'Hello' });
+    await tick(1000);
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it('becoming enabled together with a context change asks nothing for the held draft', async () => {
+    const h = setup({ enabled: false });
+    type(h, 'Hello');
+    h.rerender({ enabled: true, contextKey: 'c2' });
+    await tick(1000);
+    expect(h.calls).toHaveLength(0);
+  });
 });

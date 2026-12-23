@@ -457,6 +457,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
     chatId: activeChatId,
     active: isTextThread && !agentMode && !c.streaming && !voiceChatOn,
     promptRef,
+    refreshModels: c.refreshModelListing,
   });
 
   // The advanced passthrough is the one speech or transcription setting the store REFUSES a send

@@ -21,6 +21,7 @@ function makeStore(overrides: Partial<ChatStore> = {}): ChatStore {
     markAgentChat: () => {},
     agentApi: null,
     chatSuggest: null,
+    refreshModelListing: () => {},
     messages: [],
     streaming: false,
     runningChatIds: new Set(),

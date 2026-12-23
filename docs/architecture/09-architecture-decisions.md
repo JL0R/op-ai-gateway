@@ -18513,8 +18513,10 @@ names, terms and the topic. The constraints found in the code:
   most one in flight; it aborts only on unmount). Typing the next characters of a visible suggestion keeps the
   rest without a request. Tab inserts, Esc clears, Enter sends only what was typed, and Tab without a suggestion
   keeps its normal job. The suggestion is drawn by an overlay behind a transparent textarea that mirrors its text
-  and scroll, never inside the textarea. After a `409` the client stops asking until the listing reports the model
-  loaded again. Errors are silent in the composer: a localised helper text under the picker, at most once a
+  and scroll, never inside the textarea. After a `409` the client stops asking and says the model is not available right now
+  (not loaded, or every loaded instance busy); while the model reads not loaded or was refused, the chat reloads
+  the token-scoped listing every 15 s, and a refreshed listing that reports it loaded clears the latch and asks
+  once more for an eligible draft. Errors are silent in the composer: a localised helper text under the picker, at most once a
   minute. **A `401` or `403` of this route is not a session expiry**: on the FIM leg the core relays an upstream
   credential error unchanged, so the portal shows the throttled hint instead of its sign-in handling.
 

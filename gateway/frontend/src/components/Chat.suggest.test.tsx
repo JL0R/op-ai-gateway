@@ -459,9 +459,9 @@ describe('Chat prompt suggestions', () => {
     const { view } = renderChat();
     await screen.findByRole('combobox', { name: t.chatSuggestModel });
     type('Hello');
-    expect(await screen.findByText(t.chatSuggestNotLoaded, undefined, SLOW)).toBeInTheDocument();
+    expect(await screen.findByText(t.chatSuggestNotReady, undefined, SLOW)).toBeInTheDocument();
     act(() => composer().blur());
-    expect(screen.getByText(t.chatSuggestNotLoaded)).toBeInTheDocument();
+    expect(screen.getByText(t.chatSuggestNotReady)).toBeInTheDocument();
     view.unmount();
 
     fetcher.mockImplementation(async () =>

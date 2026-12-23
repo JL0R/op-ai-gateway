@@ -26,11 +26,24 @@ export type GhostOptions = {
   contextKey: string;
   history: ChatSuggestTurn[];
   suggest: (args: ChatSuggestArgs, signal: AbortSignal) => Promise<string>;
+  // Changes whenever a refreshed model listing arrives (any value, compared by identity).
+  // A change while enabled clears the not_ready latch and asks once more for an eligible
+  // draft: the 409 may have meant "every instance busy" or "not loaded yet", and the
+  // refreshed listing still reports the model loaded.
+  listingKey?: unknown;
   debounceMs?: number;
   now?: () => number;
 };
 
-type Draft = { text: string; caret: number; eligible: boolean };
+// hasSelection and composing are kept as the caller reported them, so the draft can be
+// judged again when the hook becomes enabled (recover).
+type Draft = {
+  text: string;
+  caret: number;
+  eligible: boolean;
+  hasSelection: boolean;
+  composing: boolean;
+};
 type CacheEntry = { contextKey: string; prefix: string; completion: string };
 
 // Mirrors CompletionEngine.fromCache in the VS Code extension: the typed text
@@ -49,7 +62,13 @@ export function useGhostSuggestion(opts: GhostOptions) {
   const optsRef = useRef(opts);
   optsRef.current = opts;
 
-  const draftRef = useRef<Draft>({ text: '', caret: 0, eligible: false });
+  const draftRef = useRef<Draft>({
+    text: '',
+    caret: 0,
+    eligible: false,
+    hasSelection: false,
+    composing: false,
+  });
   const cacheRef = useRef<CacheEntry | undefined>(undefined);
   const suggestionRef = useRef('');
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -183,7 +202,7 @@ export function useGhostSuggestion(opts: GhostOptions) {
       ) {
         return; // select/keyup noise: nothing changed, keep the suggestion
       }
-      draftRef.current = { text, caret, eligible };
+      draftRef.current = { text, caret, eligible, hasSelection, composing };
       clearTimer();
       if (eligible) {
         const rest = fromCache(cacheRef.current, o.contextKey, text.slice(0, caret));
@@ -218,7 +237,8 @@ export function useGhostSuggestion(opts: GhostOptions) {
     setSuggestion('');
   }, [clearTimer, setSuggestion]);
 
-  // not_ready sticks until the model is loaded again (enabled false -> true).
+  // not_ready sticks until the model is loaded again (enabled false -> true) or a refreshed
+  // listing arrives (the recovery effect below).
   useEffect(() => {
     if (opts.enabled) return;
     epochRef.current++;
@@ -240,6 +260,36 @@ export function useGhostSuggestion(opts: GhostOptions) {
     cacheRef.current = undefined;
     setSuggestion('');
   }, [opts.contextKey, clearTimer, setSuggestion]);
+
+  // Recovery: when the hook becomes enabled again (the listing reports the model loaded, a
+  // stream ended), or a refreshed listing arrives while a 409 latched it, the latch is
+  // cleared and the current draft is judged afresh, so an eligible draft is asked for once
+  // after the pause without waiting for the next keystroke. Another 409 latches again until
+  // the next listing. Not across a context change: the draft held then may be the old
+  // chat's, and a new context is asked for on its own next report (a keystroke, the focus).
+  // Declared after the context effect, which would otherwise cancel the pause it starts.
+  const seenRef = useRef({
+    enabled: opts.enabled,
+    listingKey: opts.listingKey,
+    contextKey: opts.contextKey,
+  });
+  useEffect(() => {
+    const prev = seenRef.current;
+    seenRef.current = {
+      enabled: opts.enabled,
+      listingKey: opts.listingKey,
+      contextKey: opts.contextKey,
+    };
+    if (!opts.enabled || prev.contextKey !== opts.contextKey) return;
+    const becameEnabled = !prev.enabled;
+    const relistedWhileNotReady = prev.listingKey !== opts.listingKey && notReadyRef.current;
+    if (!becameEnabled && !relistedWhileNotReady) return;
+    // The status stays not_ready until the next answer settles it, so the hint does not
+    // flicker off for the length of a request that is refused again.
+    notReadyRef.current = false;
+    const d = draftRef.current;
+    onDraftChange(d.text, d.caret, d.hasSelection, d.composing);
+  }, [opts.enabled, opts.listingKey, opts.contextKey, onDraftChange]);
 
   useEffect(() => {
     mountedRef.current = true;
