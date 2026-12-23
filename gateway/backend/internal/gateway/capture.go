@@ -95,13 +95,20 @@ func attachTranslatedCapture(ci *captureInput, sink *provider.CaptureSink) {
 	ci.TranslatedRespBody = sink.ResponseBody()
 }
 
-// capturingEnabled reports whether this request should be captured: the
+// capturingEnabled reports whether this request should be captured: never for
+// a portal chat principal; otherwise the
 // global switch is on, the token opted in OR the capture_override system
 // setting forces capture on for all requests, AND a store is wired. Unlike
 // SP-C, a nil Cipher does NOT gate this off (SP-C+ P4) — it is instead the
 // signal persistCapture uses to fall back to the volatile RAM path (KeyVersion
 // 0, plain gzip) instead of sealing (KeyVersion capture.KeyVersion).
 func (s *Server) capturingEnabled(token auth.Token) bool {
+	// Portal chat content is private to its user: it is never captured, whatever
+	// the token flag, the override or the global switch say. Usage metadata is
+	// recorded elsewhere and is not affected.
+	if token.PortalChat {
+		return false
+	}
 	return s.captureEnabled() && (token.LogCommunication || s.captureOverride()) && s.Captures != nil
 }
 

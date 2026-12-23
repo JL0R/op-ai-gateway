@@ -82,14 +82,14 @@ func (s *Server) chatPrincipal(ctx context.Context, caller auth.Token, settings 
 	session := caller.ID == ""
 	id := strings.TrimSpace(settings.RunAsTokenID)
 	if id == "" {
-		return mcpgw.Principal{Token: caller, FullGrant: session}, nil, nil
+		return mcpgw.Principal{Token: portalChatToken(caller, session), FullGrant: session}, nil, nil
 	}
 	runAs, err := s.Portal.AuthorizeRunAsToken(ctx, caller, id)
 	if err != nil {
 		return mcpgw.Principal{}, nil, err
 	}
 	if session {
-		return mcpgw.Principal{Token: runAs}, nil, nil
+		return mcpgw.Principal{Token: portalChatToken(runAs, true)}, nil, nil
 	}
 	own, err := s.mcpDirectory.McpEffectiveServers(ctx, caller, false)
 	if err != nil {
@@ -783,4 +783,14 @@ func (l *toolLoop) answerUnanswered() {
 			l.addResult(toolErrorResult(call.ID, toolCanceled, "", toolCanceled))
 		}
 	}
+}
+
+// portalChatToken marks t as portal chat when session says the chat run was
+// started by an interactive session, so the image tools the run calls over the
+// loopback relay carry the not-captured marker. It only sets the privacy marker.
+func portalChatToken(t auth.Token, session bool) auth.Token {
+	if session {
+		t.PortalChat = true
+	}
+	return t
 }

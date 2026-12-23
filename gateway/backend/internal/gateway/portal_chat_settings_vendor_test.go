@@ -171,7 +171,7 @@ func TestChatSettingsVendorAccessBearer(t *testing.T) {
 	if rec = put(`{"log_communication":true,"secret":false}`); rec.Code != http.StatusOK {
 		t.Fatalf("bearer booleans-only: %d %s", rec.Code, rec.Body.String())
 	}
-	if user, _ = dir.UserByID(context.Background(), "usr_cb"); !user.ChatLogCommunication {
-		t.Fatalf("booleans not stored: %+v", user)
+	if user, _ = dir.UserByID(context.Background(), "usr_cb"); user.ChatLogCommunication {
+		t.Fatalf("log_communication must be ignored: %+v", user)
 	}
 }

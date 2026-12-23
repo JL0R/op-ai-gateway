@@ -1146,6 +1146,8 @@ func (s *Server) setRunLoopbackHeaders(req *http.Request, owner auth.Token, run 
 	req.Header.Set(csrfHeaderName, "1")
 	req.Header.Set(internalAuthHeaderName, s.internalAuthSecret)
 	req.Header.Set(internalUserHeaderName, owner.UserID)
+	// Every chat run is portal chat traffic and is never captured.
+	req.Header.Set(portalChatHeaderName, "1")
 	req.Header.Set(sessionHeaderName, run.ChatID)
 	if prep.Settings.RunAsTokenID != "" {
 		req.Header.Set(runAsHeaderName, prep.Settings.RunAsTokenID)
