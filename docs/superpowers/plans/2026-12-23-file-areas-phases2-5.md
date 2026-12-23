@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - One PR for phases 2–5 on branch `feat/file-areas-tools-sync`; never commit to `main`.
-- Migrations: **162** `file_projects`, **163** `chats_project`, **164** `agent_templates_sync`, **165** `file_area_retention`, **166** `workload_container_volumes`; each one renames the data-model migration-count anchor everywhere. ADRs **ADR-184–188** (ADR-183 is the highest).
+- Migrations: **164** `file_projects`, **165** `chats_project`, **166** `agent_templates_sync`, **167** `file_area_retention`, **168** `workload_container_volumes`; each one renames the data-model migration-count anchor everywhere. ADRs **ADR-186–190** (ADR-185 is the highest on main).
 - ServerAgent `Version` 0.40.0 → **0.41.0**; new features `area_sync` and `workload_volumes`, both `Since: "0.41.0"`, declared only when `workload_areas_dir` is set (new capability bit 16).
 - Anti-goals (spec §3): the gateway writes no file content to its disk or database; a storage server never sees names, paths or content; an admin reads no chat or file not shared with them, including via captures; agents never build over a network file system; a writer's change is never silently lost.
 - Every tool call and every portal file route runs **as the caller**: the area resolver refuses a caller without access and refuses soft-deleted areas; only the files loop (compaction, sweep, purge) runs as the system.
@@ -60,7 +60,7 @@
 | `internal/portal/service_agent_areas.go` (new) | per-session area grants, instance area specs, state area |
 | `internal/gateway/area_relay.go` (new) | storage relay for agents without a direct path |
 | `internal/portal/service_workload_volumes.go` (new) | volume areas, leases, snapshots, restore |
-| `internal/store/` | migrations 162–165, project/area/volume rows |
+| `internal/store/` | migrations 164–168, project/area/volume rows |
 
 **ServerAgent (`server-agent`)**
 
@@ -293,15 +293,15 @@ it('is hidden while files is off')                          // filesEnabled fals
 ### Task 7: Store — projects, members, project chats
 
 **Files:**
-- Modify: `gateway/backend/internal/store/migrate.go` (162 `file_projects`, 163 `chats_project`), `internal/store/sqlite_file_projects.go` (new), `internal/store/memory_file_projects.go` (new), `internal/store/sqlite_chats.go`, `memory_chats.go`
-- Test: `internal/store/migration162_file_projects_test.go`, `migration163_chats_project_test.go`, `file_projects_conformance_test.go`, `schema_column_coverage_test.go`
+- Modify: `gateway/backend/internal/store/migrate.go` (164 `file_projects`, 165 `chats_project`), `internal/store/sqlite_file_projects.go` (new), `internal/store/memory_file_projects.go` (new), `internal/store/sqlite_chats.go`, `memory_chats.go`
+- Test: `internal/store/migration164_file_projects_test.go`, `migration165_chats_project_test.go`, `file_projects_conformance_test.go`, `schema_column_coverage_test.go`
 
 **Interfaces:**
-- Schema 162:
+- Schema 164:
   - `file_projects(id text pk /* fpr_+32hex */, name text not null, owner_user_id text not null, storage_server_id text null /* the owner's placement choice */, created_at, updated_at, deleted_at nullable)`
   - `file_project_members(project_id text references file_projects(id) on delete cascade, user_id text references users(id) on delete cascade, role text not null check in ('owner','writer','reader'), joined_at, primary key(project_id,user_id))` with index on `user_id`.
   - `file_project_invites(id text pk /* fpi_+32hex */, project_id text references file_projects(id) on delete cascade, email_norm text not null /* lower-cased */, role text not null check in ('writer','reader'), token_sha256 text not null unique, invited_by text not null, created_at, expires_at, unique(project_id, email_norm))`. Store methods: `UpsertFileProjectInvite`, `FileProjectInvites(ctx, projectID)`, `FileProjectInviteByTokenHash`, `DeleteFileProjectInvite`, `CountFileProjectInvitesBy(ctx, userID, since time.Time) (int, error)`. The invite row holds no user id, so the table itself does not record whether the address belongs to a user.
-- Schema 163: `chats` gains `project_id text null references file_projects(id) on delete cascade`, `shared boolean not null default false` and `creator_user_id text null` (no FK), with index `(project_id, updated_at)`. `chat_groups.owner_kind` and `file_areas.owner_kind` accept `project` (no schema change; the values are validated in portal).
+- Schema 165: `chats` gains `project_id text null references file_projects(id) on delete cascade`, `shared boolean not null default false` and `creator_user_id text null` (no FK), with index `(project_id, updated_at)`. `chat_groups.owner_kind` and `file_areas.owner_kind` accept `project` (no schema change; the values are validated in portal).
 - Produces (store):
   - `type FileProject struct{ ID, Name, OwnerUserID, StorageServerID string; CreatedAt, UpdatedAt time.Time; DeletedAt *time.Time }`
   - `type FileProjectMember struct{ ProjectID, UserID, Role string; JoinedAt time.Time }`
@@ -309,8 +309,8 @@ it('is hidden while files is off')                          // filesEnabled fals
   - `store.Chat` gains `ProjectID string; Shared bool; CreatorUserID string`.
   - `ChatsOfProject(ctx, projectID string, sharedOnly bool) ([]ChatSummary, error)`.
 
-- [ ] **Step 1: Write the failing tests** — the migration up and idempotence for 162/163 on both dialects, `TestFileProjectConformance` (CRUD, role upsert, owner transfer in one tx, cascade on project delete, invite upsert replaces the token, lookup by token hash), `TestChatProjectColumnsRoundTrip`, and the column coverage.
-- [ ] **Step 2: Run them and see them fail** — `go test ./internal/store/ -run 'Migration16[23]|FileProject|ChatProjectColumns|ColumnCoverage'`. Expected: FAIL.
+- [ ] **Step 1: Write the failing tests** — the migration up and idempotence for 164/165 on both dialects, `TestFileProjectConformance` (CRUD, role upsert, owner transfer in one tx, cascade on project delete, invite upsert replaces the token, lookup by token hash), `TestChatProjectColumnsRoundTrip`, and the column coverage.
+- [ ] **Step 2: Run them and see them fail** — `go test ./internal/store/ -run 'Migration16[45]|FileProject|ChatProjectColumns|ColumnCoverage'`. Expected: FAIL.
 - [ ] **Step 3: Implement** the migrations and both stores.
 - [ ] **Step 4: Run** `go test ./internal/store/` both without and with `OP_AI_GATEWAY_TEST_POSTGRES_DSN` (start your own Postgres container and remove it afterwards). Expected: PASS on both dialects.
 - [ ] **Step 5: Commit** — `feat(store): add file projects, members and project chats`
@@ -588,7 +588,7 @@ func TestReadOnlyCopyNeverPushes(t *testing.T)
   - DTO: `InstanceAreaDTO{Root, AreaID, Access string; DEK string /* base64, plaintext only in this header */; Targets []AreaTargetDTO{BaseURL, ServerName string; TLS bool}; RelayURL, Secret, Mode string; IntervalSeconds int}`.
   - Targets come from the workload server → storage server path, in the `copyNetworkPath` order.
 - Portal: `func (s *Service) RevokeAgentSessionAreas(ctx context.Context, sessionID string) error` deletes those secret rows and pushes the document. The hub calls it after the instance stop returned (that is, after the final push).
-- Template columns (migration **164** `agent_templates_sync`, both dialects; `routing.AgentTemplate`, the template API and the template editor): `sync_mode` text default `auto` (`auto|live|interval|start_end`), `sync_interval_seconds` int default 30, `workspace_uid` and `workspace_gid` int default 1000, `state_dir` text default `''` (used by Task 17).
+- Template columns (migration **166** `agent_templates_sync`, both dialects; `routing.AgentTemplate`, the template API and the template editor): `sync_mode` text default `auto` (`auto|live|interval|start_end`), `sync_interval_seconds` int default 30, `workspace_uid` and `workspace_gid` int default 1000, `state_dir` text default `''` (used by Task 17).
 - Member removal: register `SetFileProjectMemberRemovedHook` (Task 8). It ends that member's running agent sessions whose chat is in the project, with end reason `member_removed`; the normal stop then revokes their area keys and deletes their working copies after the grace.
 - ServerAgent:
   - Header `X-OP-Instance-Areas`: base64 JSON `[]InstanceArea`, at most 256 KiB, parsed like `X-OP-Instance-Env` and stripped before forwarding.
@@ -708,7 +708,7 @@ func TestAreaSyncFeatureNeedsAreasDir(t *testing.T)        // features_test: dec
   - An area that has snapshot marks (volumes, state areas) uses the marks plus the head as the retention candidates instead of every record.
   - `named` marks are always in R.
   - Auto marks outside the area's retention are deleted after the compaction succeeded.
-  - `file_areas` gains `retention_all_seconds`, `retention_hourly_seconds` and `retention_daily_seconds` (nullable means the default), in migration **165** `file_area_retention`. `PATCH /api/admin/files/areas/{id}` also takes them (non-negative, hourly ≥ all, daily ≥ hourly, else `400 files.retention_invalid`).
+  - `file_areas` gains `retention_all_seconds`, `retention_hourly_seconds` and `retention_daily_seconds` (nullable means the default), in migration **167** `file_area_retention`. `PATCH /api/admin/files/areas/{id}` also takes them (non-negative, hourly ≥ all, daily ≥ hourly, else `400 files.retention_invalid`).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -729,7 +729,7 @@ func TestGatewayWriteToLeasedAreaIsLeased(t *testing.T)       // files.leased 40
 
 **Files:**
 - Modify:
-  - gateway: `internal/routing/workload_containers.go` (`Volumes []WorkloadVolume`), `internal/store` (migration **166** `workload_container_volumes`: a JSON text column `volumes` default `'[]'` on the workload containers table, plus the memory store), `internal/portal/service_workload_containers.go` (validation), `internal/portal/service_workload_document.go` (`volumes` in the container DTO and in `workloadSpecHash`)
+  - gateway: `internal/routing/workload_containers.go` (`Volumes []WorkloadVolume`), `internal/store` (migration **168** `workload_container_volumes`: a JSON text column `volumes` default `'[]'` on the workload containers table, plus the memory store), `internal/portal/service_workload_containers.go` (validation), `internal/portal/service_workload_document.go` (`volumes` in the container DTO and in `workloadSpecHash`)
   - gateway (new): `internal/portal/service_workload_volumes.go`
   - server-agent: `internal/wlrt/policy.go`, `instances.go`, `lifecycle.go`, `internal/wlrt/volumes.go` (new), `internal/wlrt/docker/client.go` (`Pause`, `Unpause`, `Exec`), `internal/wlrt/runtime.go` (`dockerAPI`), the test fakes, `internal/agent/features.go` (`workload_volumes`, same bit as `area_sync`)
 - Test: `internal/portal/service_workload_volumes_test.go`, `server-agent/internal/wlrt/volumes_test.go`, `docker/client_test.go`
@@ -828,11 +828,11 @@ func TestPerUserInstancesGetOwnVolume(t *testing.T)      // two instance keys �
 - Modify:
   - `docs/architecture/cross-cutting/file-areas.md`: replace §12 known limits that are closed and §13 "not yet"; add tools, panel, projects, sync, volumes.
   - `docs/architecture/09-architecture-decisions.md`:
-    - ADR-184 mount policy amendment to ADR-161 (mark ADR-161 `**Amended by**`)
-    - ADR-185 sync modes and path selection
-    - ADR-186 exclusive lease with fencing
-    - ADR-187 projects separate from usage projects
-    - ADR-188 sessions surviving a ServerAgent restart (amends ADR-178)
+    - ADR-186 mount policy amendment to ADR-161 (mark ADR-161 `**Amended by**`)
+    - ADR-187 sync modes and path selection
+    - ADR-188 exclusive lease with fencing
+    - ADR-189 projects separate from usage projects
+    - ADR-190 sessions surviving a ServerAgent restart (amends ADR-178)
   - cross-cutting docs: `storage-servers.md`, `workload-containers.md`, `agent-workloads.md` (remove the "accepted until #509" notes), `mcp-gateway.md` (`builtin_files`), `security-auth-rbac.md`
   - reference docs: `data-model.md` (tables, migrations, renamed migration-count anchor everywhere), `openapi.yaml` and `api-surface.md` (all new routes), `config-env.md`
   - `11-risks-and-technical-debt.md` (plaintext working copies, DEK in the workload document, relay load), the glossary (area, root, project, working copy, lease, epoch, snapshot mark)
@@ -847,7 +847,7 @@ func TestPerUserInstancesGetOwnVolume(t *testing.T)      // two instance keys �
 
 - [ ] **Step 1: Write the docs.**
 - [ ] **Step 2: Run** `scripts/check-docs.sh`. Expected: `OK`, with no `docs/superpowers` reference.
-- [ ] **Step 3: Commit** — `docs: file tools, projects, agent sync and volumes (ADR-184 to ADR-188)`
+- [ ] **Step 3: Commit** — `docs: file tools, projects, agent sync and volumes (ADR-186 to ADR-190)`
 
 ---
 
