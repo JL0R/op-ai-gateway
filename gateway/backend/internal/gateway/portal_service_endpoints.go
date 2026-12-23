@@ -9,6 +9,7 @@ import (
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
+	"slices"
 	"strings"
 )
 
@@ -326,7 +327,7 @@ func (s *Server) handleServiceAdminGroupCandidates(w http.ResponseWriter, r *htt
 // portal.ErrTokenNotFound maps to a different code in writePortalTokenError
 // (portal.token_not_found) and writeProjectError (token.not_found), so it
 // must stay here.
-var portalServiceErrRows = []errRow{
+var portalServiceErrRows = slices.Concat(codexImageTokenErrRows, []errRow{
 	{err: portal.ErrServiceForbidden, status: http.StatusForbidden, code: "service.forbidden", msg: "not allowed"},
 	{err: portal.ErrServiceValidation, status: http.StatusBadRequest, code: "service.validation_failed", msg: "service request is invalid"},
 	// Admin-group linkage (service WRITE path, Phase C, spec 2026-08-10) --
@@ -357,7 +358,7 @@ var portalServiceErrRows = []errRow{
 	{err: portal.ErrTokenAgentAccessInvalid, status: http.StatusBadRequest, code: "token.agent_access_invalid", msg: "agent_access must be none, all or selected"},
 	{err: portal.ErrServiceNotFound, status: http.StatusNotFound, code: portal.CodeServiceNotFound, msg: msgServiceNotFound},
 	{err: portal.ErrTokenNotFound, status: http.StatusNotFound, code: "service.token_not_found", msg: "service token not found"},
-}
+})
 
 // writePortalServiceError maps portal.Service's Service Account sentinel
 // errors onto HTTP status codes (spec §7): Forbidden->403, NotFound (service

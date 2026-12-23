@@ -195,6 +195,7 @@ var migrations = []migration{
 	{version: 159, name: "file_areas", up: migration159Up},
 	{version: 160, name: "chat_groups", up: migration160Up},
 	{version: 161, name: "server_files_allowed", up: migration161Up},
+	{version: 162, name: "token_codex_image_target", up: migration162Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7031,4 +7032,17 @@ func migration161Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		return err
 	}
 	return execTx(ctx, tx, dl, `update users set chat_log_communication = 0`)
+}
+
+// migration162Up adds api_tokens.codex_image_target: where a request for the
+// literal model gpt-image-2 (what Codex's built-in image tool always asks for)
+// goes for this token. auto is ordinary name resolution, so every existing
+// token keeps its behaviour; mapping:<id> sends it to one local image mapping;
+// off refuses it. Like api_tokens.hosted_web_search_server_id it is deliberately
+// NOT a foreign key: a deleted mapping leaves its id in place and the setting
+// lapses (the token DTO reports codex_image_target_active false) instead of the
+// token silently reverting to another model. addColumnIfMissing keeps the
+// migration re-runnable.
+func migration162Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "api_tokens", "codex_image_target text not null default 'auto'")
 }

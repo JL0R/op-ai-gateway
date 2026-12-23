@@ -117,6 +117,12 @@ type Token struct {
 	// setting: the web search MCP server the gateway runs for local-model
 	// requests; empty = off. Granted-ness is checked when it is used.
 	HostedWebSearchServerID string
+	// CodexImageTarget mirrors the token record's Codex image setting: where a
+	// request for the literal model gpt-image-2 goes. "" or auto is ordinary
+	// name resolution, mapping:<id> sends it to that local image mapping, off
+	// refuses it. Whether a mapping:<id> target still resolves is checked when it
+	// is used.
+	CodexImageTarget string
 }
 
 // The values of Token.McpAccess.

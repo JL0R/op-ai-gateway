@@ -1585,18 +1585,25 @@ type TokenDTO struct {
 	// token's local-model requests (empty = off), kept as stored;
 	// HostedWebSearchActive is false when it is set but the server is disabled,
 	// gone, not granted or not a web search server.
-	HostedWebSearchServerID string     `json:"hosted_web_search_server_id"`
-	HostedWebSearchActive   bool       `json:"hosted_web_search_active"`
-	ID                      string     `json:"id"`
-	Name                    string     `json:"name"`
-	SecretPrefix            string     `json:"secret_prefix"`
-	SecretHash              string     `json:"-"`
-	Status                  string     `json:"status"`
-	Scopes                  []string   `json:"scopes"`
-	ExpiresAt               *time.Time `json:"expires_at"`
-	LastUsedAt              *time.Time `json:"last_used_at"`
-	CreatedAt               time.Time  `json:"created_at"`
-	ModelOverride           string     `json:"model_override"`
+	HostedWebSearchServerID string `json:"hosted_web_search_server_id"`
+	HostedWebSearchActive   bool   `json:"hosted_web_search_active"`
+	// CodexImageTarget is where the token's requests for the literal model
+	// gpt-image-2 go: auto, mapping:<id> or off, kept as stored.
+	// CodexImageTargetActive is false only when a mapping:<id> target no longer
+	// resolves (the mapping is gone, lost its image capability or is out of the
+	// owner's reach); requests then get the normal no-route error.
+	CodexImageTarget       string     `json:"codex_image_target"`
+	CodexImageTargetActive bool       `json:"codex_image_target_active"`
+	ID                     string     `json:"id"`
+	Name                   string     `json:"name"`
+	SecretPrefix           string     `json:"secret_prefix"`
+	SecretHash             string     `json:"-"`
+	Status                 string     `json:"status"`
+	Scopes                 []string   `json:"scopes"`
+	ExpiresAt              *time.Time `json:"expires_at"`
+	LastUsedAt             *time.Time `json:"last_used_at"`
+	CreatedAt              time.Time  `json:"created_at"`
+	ModelOverride          string     `json:"model_override"`
 	// ModelOverrideMap maps a requested model name -> the rule for it (takes
 	// precedence over ModelOverride, which is the catch-all). Empty = none. The
 	// wire shape of a row is the object {"to","offer","hide_target"}: the two
@@ -1730,14 +1737,16 @@ type CreateTokenRequest struct {
 	AgentTemplateIDs *[]string `json:"agent_template_ids"`
 	VaultEntryIDs    *[]string `json:"vault_entry_ids"`
 	// HostedWebSearchServerID: absent or "" = off; otherwise a granted web search server.
-	HostedWebSearchServerID *string                            `json:"hosted_web_search_server_id"`
-	Name                    string                             `json:"name"`
-	Scopes                  []string                           `json:"scopes"`
-	ExpiresAt               *time.Time                         `json:"expires_at"`
-	ModelOverride           string                             `json:"model_override"`
-	ModelOverrideMap        map[string]store.ModelOverrideRule `json:"model_override_map"`
-	LogCommunication        bool                               `json:"log_communication"`
-	Secret                  bool                               `json:"secret"`
+	HostedWebSearchServerID *string `json:"hosted_web_search_server_id"`
+	// CodexImageTarget: absent or "" = auto; otherwise auto, off or mapping:<id>.
+	CodexImageTarget *string                            `json:"codex_image_target"`
+	Name             string                             `json:"name"`
+	Scopes           []string                           `json:"scopes"`
+	ExpiresAt        *time.Time                         `json:"expires_at"`
+	ModelOverride    string                             `json:"model_override"`
+	ModelOverrideMap map[string]store.ModelOverrideRule `json:"model_override_map"`
+	LogCommunication bool                               `json:"log_communication"`
+	Secret           bool                               `json:"secret"`
 	// ProjectID optionally attributes the token to a project the owner is a
 	// member of ("" = none). Enforced by CreateToken via isProjectMember.
 	ProjectID string `json:"project_id"`
@@ -1805,14 +1814,16 @@ type UpdateTokenRequest struct {
 	AgentTemplateIDs *[]string `json:"agent_template_ids"`
 	VaultEntryIDs    *[]string `json:"vault_entry_ids"`
 	// HostedWebSearchServerID: nil keeps the stored value, "" clears it.
-	HostedWebSearchServerID *string                             `json:"hosted_web_search_server_id,omitempty"`
-	Name                    *string                             `json:"name,omitempty"`
-	Scopes                  *[]string                           `json:"scopes,omitempty"`
-	Status                  *string                             `json:"status,omitempty"`
-	ModelOverride           *string                             `json:"model_override,omitempty"`
-	ModelOverrideMap        *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
-	LogCommunication        *bool                               `json:"log_communication,omitempty"`
-	Secret                  *bool                               `json:"secret,omitempty"`
+	HostedWebSearchServerID *string `json:"hosted_web_search_server_id,omitempty"`
+	// CodexImageTarget: nil keeps the stored value, "" returns it to auto.
+	CodexImageTarget *string                             `json:"codex_image_target,omitempty"`
+	Name             *string                             `json:"name,omitempty"`
+	Scopes           *[]string                           `json:"scopes,omitempty"`
+	Status           *string                             `json:"status,omitempty"`
+	ModelOverride    *string                             `json:"model_override,omitempty"`
+	ModelOverrideMap *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
+	LogCommunication *bool                               `json:"log_communication,omitempty"`
+	Secret           *bool                               `json:"secret,omitempty"`
 	// ProjectID: nil = keep the current project attribution, "" = clear it
 	// (always allowed), a non-empty id = re-attribute (membership-checked via
 	// isProjectMember, like CreateToken).
@@ -2581,6 +2592,10 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 	if err != nil {
 		return CreateTokenResponse{}, err
 	}
+	codexImage, err := s.prepareCodexImageTarget(ctx, store.TokenRecord{UserID: owner.UserID}, req.CodexImageTarget)
+	if err != nil {
+		return CreateTokenResponse{}, err
+	}
 	now := s.clock().UTC()
 	secret, err := s.secretGenerator()
 	if err != nil {
@@ -2622,6 +2637,7 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 		McpAccess:                    mcpUpd.access,
 		AgentAccess:                  agentUpd.access,
 		HostedWebSearchServerID:      hostedWS,
+		CodexImageTarget:             codexImage,
 	}
 	if req.ClaudeCodeUsageDisplay {
 		secret = claudeCodeTokenSecret(secret)
@@ -2841,6 +2857,11 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 		return TokenDTO{}, err
 	}
 	record.HostedWebSearchServerID = hostedWS
+	codexImage, err := s.prepareCodexImageTarget(ctx, record, req.CodexImageTarget)
+	if err != nil {
+		return TokenDTO{}, err
+	}
+	record.CodexImageTarget = codexImage
 	record.UpdatedAt = s.clock().UTC()
 	if err := s.tokens.UpdateTokenMetadata(ctx, record); err != nil {
 		return TokenDTO{}, err
@@ -6960,6 +6981,7 @@ func (s *Service) authTokenFromRecord(ctx context.Context, record store.TokenRec
 		McpAccess:                      record.McpAccess,
 		AgentAccess:                    record.AgentAccess,
 		HostedWebSearchServerID:        record.HostedWebSearchServerID,
+		CodexImageTarget:               record.CodexImageTarget,
 	}
 }
 
@@ -6975,7 +6997,13 @@ func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) (Token
 	if err != nil {
 		return TokenDTO{}, err
 	}
+	codexImageActive, err := s.codexImageTargetActive(ctx, record)
+	if err != nil {
+		return TokenDTO{}, err
+	}
 	return TokenDTO{
+		CodexImageTarget:               codexImageTargetOrAuto(record.CodexImageTarget),
+		CodexImageTargetActive:         codexImageActive,
 		AgentAccess:                    agents.access,
 		AgentTemplateIDs:               agents.templateIDs,
 		VaultEntryIDs:                  agents.vaultIDs,

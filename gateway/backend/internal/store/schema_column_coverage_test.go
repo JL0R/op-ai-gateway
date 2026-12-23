@@ -295,6 +295,9 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		if !slices.Contains(tableColumns(context.Background(), t, s, "api_tokens"), "hosted_web_search_server_id") {
 			t.Error("api_tokens.hosted_web_search_server_id missing (round-tripped by TestMigration148TokenHostedWebSearch)")
 		}
+		if !slices.Contains(tableColumns(context.Background(), t, s, "api_tokens"), "codex_image_target") {
+			t.Error("api_tokens.codex_image_target missing (round-tripped by TestMigration162TokenCodexImageTarget)")
+		}
 		// chats is shared with the chat feature; only the tool-approval flag is pinned here.
 		if !slices.Contains(tableColumns(context.Background(), t, s, "chats"), "pending_approval") {
 			t.Error("chats.pending_approval missing (round-tripped by TestMigration151)")
