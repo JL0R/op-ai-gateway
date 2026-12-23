@@ -55,6 +55,7 @@ export function useGhostSuggestion(opts: GhostOptions) {
   const inFlightRef = useRef(false);
   const pendingRef = useRef(false); // the pause passed while a request was in flight
   const notReadyRef = useRef(false);
+  const epochRef = useRef(0); // bumped when enabled drops or the context changes
   const mountedRef = useRef(true);
   const lastReportedRef = useRef(new Map<string, number>());
 
@@ -78,6 +79,7 @@ export function useGhostSuggestion(opts: GhostOptions) {
       pendingRef.current = true;
       return;
     }
+    const epoch = epochRef.current;
     const asked = {
       contextKey: o.contextKey,
       prefix: d.text.slice(0, d.caret),
@@ -129,7 +131,8 @@ export function useGhostSuggestion(opts: GhostOptions) {
           settled();
         },
         (err: unknown) => {
-          if (mountedRef.current && !ctrl.signal.aborted) {
+          const current = epochRef.current === epoch;
+          if (mountedRef.current && !ctrl.signal.aborted && current) {
             if (err instanceof PortalApiError && err.code === NOT_READY_CODE) {
               notReadyRef.current = true;
               pendingRef.current = false;
@@ -167,6 +170,16 @@ export function useGhostSuggestion(opts: GhostOptions) {
         text.trim() !== '' &&
         caret >= 0 &&
         caret <= text.length;
+      const prev = draftRef.current;
+      if (
+        suggestionRef.current !== '' &&
+        eligible &&
+        prev.eligible &&
+        prev.text === text &&
+        prev.caret === caret
+      ) {
+        return; // select/keyup noise: nothing changed, keep the suggestion
+      }
       draftRef.current = { text, caret, eligible };
       clearTimer();
       if (eligible) {
@@ -205,6 +218,7 @@ export function useGhostSuggestion(opts: GhostOptions) {
   // not_ready sticks until the model is loaded again (enabled false -> true).
   useEffect(() => {
     if (opts.enabled) return;
+    epochRef.current++;
     clearTimer();
     pendingRef.current = false;
     notReadyRef.current = false;
@@ -215,6 +229,7 @@ export function useGhostSuggestion(opts: GhostOptions) {
 
   // A different chat, token or model never shows the old suggestion.
   useEffect(() => {
+    epochRef.current++;
     cacheRef.current = undefined;
     setSuggestion('');
   }, [opts.contextKey, setSuggestion]);

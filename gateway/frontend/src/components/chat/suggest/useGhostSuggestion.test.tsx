@@ -258,4 +258,58 @@ describe('useGhostSuggestion', () => {
     act(() => h.result.current.dismiss());
     expect(h.result.current.suggestion).toBe('');
   });
+
+  it('ignores a not_ready that arrives after the model was disabled and enabled again', async () => {
+    const h = setup();
+    type(h, 'Hello');
+    await tick(300);
+    h.rerender({ enabled: false });
+    h.rerender({ enabled: true });
+    await act(async () => {
+      h.calls[0].reject(new PortalApiError(409, 'portal.chat_suggest_not_ready', 'not ready'));
+      await Promise.resolve();
+    });
+    expect(h.result.current.status).toBe('idle');
+    type(h, 'Hello w');
+    await tick(300);
+    expect(h.calls).toHaveLength(2);
+  });
+
+  it('ignores a not_ready or error for an old context', async () => {
+    const h = setup();
+    type(h, 'Hello');
+    await tick(300);
+    h.rerender({ contextKey: 'c2' });
+    await act(async () => {
+      h.calls[0].reject(new PortalApiError(409, 'portal.chat_suggest_not_ready', 'not ready'));
+      await Promise.resolve();
+    });
+    expect(h.result.current.status).toBe('idle');
+    type(h, 'Hello w');
+    await tick(300);
+    expect(h.calls).toHaveLength(2);
+  });
+
+  it('keeps the suggestion and asks nothing when the draft did not change', async () => {
+    const h = setup();
+    type(h, 'Hello');
+    await tick(300);
+    await settle(h.calls[0], ' world');
+    type(h, 'Hello');
+    expect(h.result.current.suggestion).toBe(' world');
+    await tick(1000);
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it('asks again for a keystroke after the context changed', async () => {
+    const h = setup();
+    type(h, 'Hello');
+    await tick(300);
+    await settle(h.calls[0], ' world');
+    h.rerender({ contextKey: 'c2' });
+    expect(h.result.current.suggestion).toBe('');
+    type(h, 'Hello w');
+    await tick(300);
+    expect(h.calls).toHaveLength(2);
+  });
 });
