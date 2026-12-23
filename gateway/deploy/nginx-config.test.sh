@@ -44,7 +44,7 @@ cd "$(dirname "$0")"
 
 NGINX_IMAGE=nginx:1.30-alpine
 CONFIGMAP=k8s/nginx-configmap.yaml
-REQUIRED_HEADERS="X-OP-Internal-Auth X-OP-Internal-User X-OP-Server-Override X-OP-Server-Override-Force X-OP-Edge-Self-Probe X-OP-MCP-Source X-OP-Edge-Scheme"
+REQUIRED_HEADERS="X-OP-Internal-Auth X-OP-Internal-User X-OP-Server-Override X-OP-Server-Override-Force X-OP-Edge-Self-Probe X-OP-MCP-Source X-OP-Portal-Chat X-OP-Edge-Scheme"
 
 fail=0
 note() { echo "  $*"; }
@@ -154,7 +154,7 @@ blank_violations() {
   ' "$1"
 }
 
-echo "== part 1: seven X-OP-* header directives per header-setting block =="
+echo "== part 1: eight X-OP-* header directives per header-setting block =="
 total_blocks=0
 old_ifs=$IFS
 IFS='
@@ -180,7 +180,7 @@ for entry in $CONFIGURATIONS; do
         || bad "$name ($f): block '$label' blanks X-OP-Edge-Scheme -- it must be SET from \$scheme"
     done < "$work/hb.txt"
   done
-  note "$name: $blocks header-setting block(s), all seven directives present"
+  note "$name: $blocks header-setting block(s), all eight directives present"
   [ "$blocks" -eq 11 ] \
     || bad "$name: expected 11 header-setting blocks (server-80, server-443, /mcp, /mcp/, the agent, live-transcription, voice-chat, the two realtime, the /containers/ and the /acp/ WebSocket locations), found $blocks"
   total_blocks=$((total_blocks + blocks))
@@ -197,8 +197,8 @@ for f in nginx/default.conf nginx/default.no-netbird.conf nginx/locations.conf "
     || bad "$f: X-OP-Edge-Scheme is blanked, it must be \$scheme"
 done
 
-# ...and conversely, each of the six blanked headers must be set to literally "".
-echo "== part 1b: the six blanked headers are BLANKED (\"\"), not passed through =="
+# ...and conversely, each of the seven blanked headers must be set to literally "".
+echo "== part 1b: the seven blanked headers are BLANKED (\"\"), not passed through =="
 for f in nginx/default.conf nginx/default.no-netbird.conf nginx/locations.conf \
          "$work/k8s-default.conf" "$work/k8s-locations.conf"; do
   viol=$(blank_violations "$f")
@@ -423,6 +423,7 @@ for f in nginx/locations.conf "$work/k8s-locations.conf"; do
          inb && line ~ /^proxy_set_header[ \t]+X-OP-Server-Override-Force[ \t]+"";$/ { sf = 1 }
          inb && line ~ /^proxy_set_header[ \t]+X-OP-Edge-Self-Probe[ \t]+"";$/ { ep = 1 }
          inb && line ~ /^proxy_set_header[ \t]+X-OP-MCP-Source[ \t]+"";$/ { ms = 1 }
+         inb && line ~ /^proxy_set_header[ \t]+X-OP-Portal-Chat[ \t]+"";$/ { pc = 1 }
          inb && line == "}" { inb = 0 }
          END {
            if (!v11) print "proxy_http_version 1.1 missing"
@@ -438,6 +439,7 @@ for f in nginx/locations.conf "$work/k8s-locations.conf"; do
            if (!sf) print "X-OP-Server-Override-Force not blanked"
            if (!ep) print "X-OP-Edge-Self-Probe not blanked"
            if (!ms) print "X-OP-MCP-Source not blanked"
+           if (!pc) print "X-OP-Portal-Chat not blanked"
          }' "$f" > "$work/mcp.txt"
     if [ -s "$work/mcp.txt" ]; then
       bad "$f: the '$mloc' MCP location is incomplete:"

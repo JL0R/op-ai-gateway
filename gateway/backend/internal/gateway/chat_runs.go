@@ -1146,8 +1146,11 @@ func (s *Server) setRunLoopbackHeaders(req *http.Request, owner auth.Token, run 
 	req.Header.Set(csrfHeaderName, "1")
 	req.Header.Set(internalAuthHeaderName, s.internalAuthSecret)
 	req.Header.Set(internalUserHeaderName, owner.UserID)
-	// Every chat run is portal chat traffic and is never captured.
-	req.Header.Set(portalChatHeaderName, "1")
+	// A run driven by a portal session is portal chat traffic and is never
+	// captured. A bearer-driven run is API traffic and keeps its capture rules.
+	if isPortalChatCaller(owner) {
+		req.Header.Set(portalChatHeaderName, "1")
+	}
 	req.Header.Set(sessionHeaderName, run.ChatID)
 	if prep.Settings.RunAsTokenID != "" {
 		req.Header.Set(runAsHeaderName, prep.Settings.RunAsTokenID)

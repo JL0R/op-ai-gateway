@@ -82,7 +82,7 @@ func (s *Server) chatPrincipal(ctx context.Context, caller auth.Token, settings 
 	session := caller.ID == ""
 	id := strings.TrimSpace(settings.RunAsTokenID)
 	if id == "" {
-		return mcpgw.Principal{Token: portalChatToken(caller, session), FullGrant: session}, nil, nil
+		return mcpgw.Principal{Token: portalChatToken(caller, isPortalChatCaller(caller)), FullGrant: session}, nil, nil
 	}
 	runAs, err := s.Portal.AuthorizeRunAsToken(ctx, caller, id)
 	if err != nil {
@@ -99,7 +99,7 @@ func (s *Server) chatPrincipal(ctx context.Context, caller auth.Token, settings 
 	for _, srv := range own {
 		bound = append(bound, srv.ID)
 	}
-	return mcpgw.Principal{Token: runAs}, bound, nil
+	return mcpgw.Principal{Token: portalChatToken(runAs, caller.PortalChat)}, bound, nil
 }
 
 // chatSelection is a chat's server selection as ListTools takes it: trimmed,
@@ -793,4 +793,11 @@ func portalChatToken(t auth.Token, session bool) auth.Token {
 		t.PortalChat = true
 	}
 	return t
+}
+
+// isPortalChatCaller reports whether the human behind t is in the portal UI: an
+// interactive session principal (no token id) or a portal-origin agent run token.
+// A bearer/API-token caller driving the same endpoints is API traffic.
+func isPortalChatCaller(t auth.Token) bool {
+	return (t.ID == "" && !t.IsService()) || t.PortalChat
 }

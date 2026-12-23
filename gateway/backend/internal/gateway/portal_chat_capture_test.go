@@ -15,6 +15,7 @@ import (
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -137,14 +138,27 @@ func TestRunAsKeepsPortalChat(t *testing.T) {
 	}
 }
 
-func TestChatRunLoopbackIsNotCaptured(t *testing.T) {
-	srv, owner, chatID := newRunTestServer(t)
+// captureProbe turns the capture override on and counts how often the global
+// capture switch is consulted. capturingEnabled reads that switch only after the
+// portal chat check, and always synchronously in the request path, so a count of
+// zero after the run is a deterministic "the portal chat gate refused first"
+// (no sleeping on the detached capture write).
+func captureProbe(srv *Server) *atomic.Int32 {
+	var n atomic.Int32
 	srv.CaptureOverride = func() bool { return true }
-	caps := srv.Captures.(*fakeCaptureStore)
-	run, err := srv.startChatRun(owner, chatID, PrepareRunResult{
-		History:  []portal.ChatAPIMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
-		Settings: portal.ChatRunSettings{Model: "qwen-coder"},
-	})
+	srv.CaptureEnabled = func() bool { n.Add(1); return true }
+	return &n
+}
+
+func (f *fakeCaptureStore) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.saved)
+}
+
+func runToEnd(t *testing.T, srv *Server, owner auth.Token, chatID string, prep PrepareRunResult) {
+	t.Helper()
+	run, err := srv.startChatRun(owner, chatID, prep)
 	if err != nil {
 		t.Fatalf("startChatRun: %v", err)
 	}
@@ -152,14 +166,146 @@ func TestChatRunLoopbackIsNotCaptured(t *testing.T) {
 	if got := run.statusValue(); got != "completed" {
 		t.Fatalf("run status = %q, want completed", got)
 	}
+}
+
+func textRunPrep() PrepareRunResult {
+	return PrepareRunResult{
+		History:  []portal.ChatAPIMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		Settings: portal.ChatRunSettings{Model: "qwen-coder"},
+	}
+}
+
+func TestChatRunLoopbackIsNotCaptured(t *testing.T) {
+	srv, owner, chatID := newRunTestServer(t)
+	gate := captureProbe(srv)
+	caps := srv.Captures.(*fakeCaptureStore)
+	runToEnd(t, srv, owner, chatID, textRunPrep())
 	rec := srv.Usage.(*usage.Recorder)
-	waitFor(t, func() bool { return len(rec.ByUser("usr_dev")) > 0 })
-	time.Sleep(100 * time.Millisecond) // a capture, if any, is written right after the usage event
-	caps.mu.Lock()
-	n := len(caps.saved)
-	caps.mu.Unlock()
-	if n != 0 {
-		t.Fatalf("a portal chat run produced %d captures, want 0", n)
+	if len(rec.ByUser("usr_dev")) == 0 {
+		t.Fatal("usage metadata must still be recorded for a portal chat run")
+	}
+	if gate.Load() != 0 || caps.count() != 0 {
+		t.Fatalf("session run: gate consulted %d times, %d captures; want 0 and 0", gate.Load(), caps.count())
+	}
+}
+
+// A bearer-driven run is API traffic: it keeps its capture rules, so the override
+// captures it (the exact twin of the session run above).
+func TestBearerDrivenChatRunIsCaptured(t *testing.T) {
+	srv, owner, chatID := newRunTestServer(t)
+	captureProbe(srv)
+	caps := srv.Captures.(*fakeCaptureStore)
+	bearer := owner
+	bearer.ID = "tok_dev"
+	runToEnd(t, srv, bearer, chatID, textRunPrep())
+	waitFor(t, func() bool { return caps.count() > 0 })
+}
+
+// A run-as token with log_communication on does not bring capture back for a
+// session-driven run.
+func TestChatRunAsLogCommunicationIsNotCaptured(t *testing.T) {
+	srv, owner, chatID := newRunTestServer(t)
+	gate := captureProbe(srv)
+	caps := srv.Captures.(*fakeCaptureStore)
+	dir := srv.users.(*portal.MemoryDirectory)
+	now := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	if err := dir.CreatePlainToken(context.Background(), store.TokenRecord{
+		ID: "tok_ra", UserID: "usr_dev", Name: "ra", Status: store.TokenStatusActive, Scopes: `["gateway:use"]`,
+		LogCommunication: true, CreatedAt: now, UpdatedAt: now,
+	}, "ra-secret"); err != nil {
+		t.Fatal(err)
+	}
+	prep := textRunPrep()
+	prep.Settings.RunAsTokenID = "tok_ra"
+	runToEnd(t, srv, owner, chatID, prep)
+	if gate.Load() != 0 || caps.count() != 0 {
+		t.Fatalf("run-as session run: gate %d, captures %d; want 0 and 0", gate.Load(), caps.count())
+	}
+}
+
+// The chat run's image relay (MCP image tools) over the real loopback: not
+// captured for a session run's principal, captured for a bearer run's.
+func TestChatRunImageRelayCaptureFollowsCaller(t *testing.T) {
+	upstream, _ := imagesUpstream(t, http.StatusOK, `{"created":1,"output_format":"png","data":[{"b64_json":"AA=="}]}`)
+	srv, dir, owner, _ := newImageRunTestServer(t, upstream.URL)
+	gate := captureProbe(srv)
+	caps := srv.Captures.(*fakeCaptureStore)
+	relay := mcpImageRelay{s: srv}
+	body := []byte(`{"model":"sd-turbo","prompt":"a cat"}`)
+
+	p, _, err := srv.chatPrincipal(context.Background(), owner, portal.ChatRunSettings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, payload, err := relay.Generate(context.Background(), p, "images", body); err != nil || status != http.StatusOK {
+		t.Fatalf("session relay = %d, %v (%s)", status, err, payload)
+	}
+	if gate.Load() != 0 || caps.count() != 0 {
+		t.Fatalf("session relay: gate %d, captures %d; want 0 and 0", gate.Load(), caps.count())
+	}
+
+	now := time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC)
+	if err := dir.CreatePlainToken(context.Background(), store.TokenRecord{
+		ID: "tok_b", UserID: "usr_dev", Name: "b", Status: store.TokenStatusActive, Scopes: `["gateway:use"]`,
+		McpAccess: auth.McpAccessAll, CreatedAt: now, UpdatedAt: now,
+	}, "b-secret"); err != nil {
+		t.Fatal(err)
+	}
+	bearer := owner
+	bearer.ID = "tok_b"
+	bp, _, err := srv.chatPrincipal(context.Background(), bearer, portal.ChatRunSettings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bp.Bearer = "Bearer b-secret"
+	if status, payload, err := relay.Generate(context.Background(), bp, "images", body); err != nil || status != http.StatusOK {
+		t.Fatalf("bearer relay = %d, %v (%s)", status, err, payload)
+	}
+	waitFor(t, func() bool { return caps.count() > 0 })
+}
+
+// The live transcription loopback carries the marker only for a session ticket.
+func TestLiveLoopbackMarksOnlySessionTickets(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		claims liveTicketClaims
+		want   string
+	}{
+		{"session", liveTicketClaims{UserID: "usr_1"}, "1"},
+		{"bearer token", liveTicketClaims{UserID: "usr_1", TokenID: "tok_1"}, ""},
+		{"service token", liveTicketClaims{TokenID: "tok_s", ServiceID: "svc_1"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, seen := relayProbe(t)
+			resp, err := srv.openLiveLoopback(context.Background(), tc.claims, strings.NewReader("pcm"), false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if got := (<-seen).Get(portalChatHeaderName); got != tc.want {
+				t.Fatalf("%s = %q, want %q", portalChatHeaderName, got, tc.want)
+			}
+		})
+	}
+}
+
+// The chat-run header decision: a portal session or a portal-origin run token is
+// portal chat; a bearer caller is not.
+func TestRunLoopbackHeaderFollowsCaller(t *testing.T) {
+	srv := &Server{internalAuthSecret: "x"}
+	for name, tc := range map[string]struct {
+		owner auth.Token
+		want  string
+	}{
+		"session":                 {auth.Token{UserID: "u"}, "1"},
+		"portal origin run token": {auth.Token{ID: "tok_p", UserID: "u", PortalChat: true}, "1"},
+		"bearer":                  {auth.Token{ID: "tok_b", UserID: "u"}, ""},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		srv.setRunLoopbackHeaders(req, tc.owner, &ChatRun{ChatID: "c"}, PrepareRunResult{})
+		if got := req.Header.Get(portalChatHeaderName); got != tc.want {
+			t.Fatalf("%s: header %q, want %q", name, got, tc.want)
+		}
 	}
 }
 
