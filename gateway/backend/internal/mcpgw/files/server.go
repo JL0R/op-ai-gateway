@@ -89,6 +89,22 @@ func fail(code, detail string) error { return &toolError{code: code, detail: det
 // code (a files.* code the gateway maps from the portal) and detail.
 func Refuse(code, detail string) error { return fail(code, detail) }
 
+// RefusedCode is the code of an error made by Refuse.
+func RefusedCode(err error) (string, bool) {
+	var te *toolError
+	if errors.As(err, &te) {
+		return te.code, true
+	}
+	return "", false
+}
+
+// ErrEditAmbiguous and ErrEditNoMatch are the edit tool's refusals as errors
+// the gateway maps to a status; the tool itself answers them as tool errors.
+var (
+	ErrEditAmbiguous error = &PathError{Code: codeEditAmbig}
+	ErrEditNoMatch   error = &PathError{Code: codeEditNoMatch}
+)
+
 // hints say what to do about a code.
 var hints = map[string]string{
 	codeNotFound:                "no such file or directory (a root without files yet is empty)",
@@ -96,8 +112,6 @@ var hints = map[string]string{
 	codeReadOnly:                "this root cannot be changed by you",
 	codeStale:                   "the file changed since the version you passed; read or stat it again",
 	"files.quota_exceeded":      "the storage quota of this root is used up",
-	"files.module_disabled":     "the file tools are switched off on this gateway",
-	"files.no_storage_server":   "no storage server is set up for files yet",
 	"files.too_large":           "the content is too large for this tool",
 	"files.storage_unavailable": "the storage server is not reachable right now; try again later",
 }
@@ -120,13 +134,13 @@ func (c *call) fail(err error) (mcpgw.Result, error) {
 }
 
 // writer is the name recorded in entries and named in a conflict copy: the
-// display name for a portal session or portal chat principal (the session auth
-// sets it to the user's display name), otherwise the user id (the service key
-// for a service). A bearer token's name is its own label, not a person, so it
-// does not count.
+// display name for a portal session principal (the session auth sets it to the
+// user's display name), otherwise the user id (the service key for a service).
+// A token's name, a bearer token's or a portal chat run-as token's, is its own
+// label, not a person, so it does not count.
 func (c *call) writer() string {
 	t := c.p.Token
-	if (t.ID == "" || t.PortalChat) && t.Name != "" {
+	if t.ID == "" && t.Name != "" {
 		return t.Name
 	}
 	if t.UserID != "" {

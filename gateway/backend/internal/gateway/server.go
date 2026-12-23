@@ -518,7 +518,9 @@ type Server struct {
 	// New builds it when a portal is set (nil otherwise); its resolver is
 	// Portal.AreaAccess and its transport areaHTTPClient. Close it at
 	// shutdown to stop its subscriptions.
-	Areas             *areas.Client
+	Areas *areas.Client
+	// filePanel replaces Areas for the panel's file routes; tests only.
+	filePanel         panelFS
 	agentBinaryDir    string
 	Account           account.API
 	CookieSecure      bool
@@ -2084,6 +2086,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/storage/enabled", s.handlePortalStorageModuleEnabled)
 	s.mux.HandleFunc("/api/portal/files/enabled", s.handlePortalFilesModuleEnabled)
 	s.mux.HandleFunc(pathPortalFilesAreas, s.handlePortalFilesAreas)
+	s.registerPortalFileRoutes()
 	s.mux.HandleFunc(pathPortalChatGroups, s.handlePortalChatGroups)
 	s.mux.HandleFunc(pathPortalChatGroups+"/", s.handlePortalChatGroupItem)
 	s.mux.HandleFunc(pathAdminFilesAreas, s.handleAdminFileAreas)

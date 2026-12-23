@@ -10,6 +10,7 @@ import (
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/mcpconf"
+	"op-ai-gateway/internal/mcpgw/files"
 	"op-ai-gateway/internal/portal"
 )
 
@@ -114,6 +115,8 @@ var sharedErrorMap = []errRow{
 	{err: areas.ErrReadOnly, status: http.StatusForbidden, code: "files.read_only", msg: "this area is read-only for you"},
 	{err: areas.ErrQuota, status: http.StatusInsufficientStorage, code: "files.quota_exceeded", msg: "the file area's quota is used up"},
 	{err: areas.ErrTooLarge, status: http.StatusRequestEntityTooLarge, code: "files.too_large", msg: "the file is too large"},
+	{err: files.ErrEditAmbiguous, status: http.StatusConflict, code: "files.edit_ambiguous", msg: "the text to replace occurs more than once"},
+	{err: files.ErrEditNoMatch, status: http.StatusConflict, code: "files.edit_no_match", msg: "the text to replace was not found"},
 	{err: areas.ErrUnavailable, status: http.StatusServiceUnavailable, code: "files.storage_unavailable", msg: "the storage server holding the file area is not available"},
 	{err: portal.ErrMirrorModuleDisabled, status: http.StatusConflict, code: codeMirrorModuleDisabled, msg: msgMirrorModuleDisabled},
 	{err: portal.ErrApplicationNotFound, status: http.StatusNotFound, code: portal.CodeApplicationNotFound, msg: msgApplicationNotFound},

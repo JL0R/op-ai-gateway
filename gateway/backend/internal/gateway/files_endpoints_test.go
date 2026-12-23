@@ -4,14 +4,21 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/mcpgw/files"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/store"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -274,6 +281,378 @@ func TestAreasClientErrorsMapToStatuses(t *testing.T) {
 		}
 		if rec.Code != c.status || !strings.Contains(rec.Body.String(), `"`+c.code+`"`) {
 			t.Errorf("%v = %d %s, want %d %s", c.err, rec.Code, rec.Body.String(), c.status, c.code)
+		}
+	}
+}
+
+// panelFake is the panel routes' file system in memory: one tree per area, a
+// version id per write, and a sink that counts a file named /big.bin instead of
+// keeping it.
+type panelFake struct {
+	mu       sync.Mutex
+	files    map[string][]byte
+	versions map[string]string
+	sizes    map[string]int64
+	seq      int
+	writers  []string
+	peakHeap uint64
+}
+
+func newPanelFake() *panelFake {
+	return &panelFake{files: map[string][]byte{}, versions: map[string]string{}, sizes: map[string]int64{}}
+}
+
+func (f *panelFake) key(areaID, p string) string { return areaID + p }
+
+func (f *panelFake) node(areaID, p string) (areas.Node, bool) {
+	k := f.key(areaID, p)
+	v, ok := f.versions[k]
+	if !ok {
+		return areas.Node{}, false
+	}
+	return areas.Node{Path: p, Type: "file", Size: f.sizes[k], MTime: time.Unix(100, 0).UTC(), VersionID: v, FileID: "file_secret", Chunks: []string{"chunk_secret"}}, true
+}
+
+func (f *panelFake) Stat(_ context.Context, areaID, p string) (areas.Node, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n, ok := f.node(areaID, p); ok {
+		return n, nil
+	}
+	return areas.Node{}, areas.ErrNotFound
+}
+
+func (f *panelFake) List(_ context.Context, areaID, _ string, _ int) ([]areas.Node, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []areas.Node
+	for k := range f.versions {
+		if p, ok := strings.CutPrefix(k, areaID); ok {
+			n, _ := f.node(areaID, p)
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+func (f *panelFake) ReadRange(context.Context, string, string, int64, int64) ([]byte, areas.Node, error) {
+	return nil, areas.Node{}, areas.ErrNotFound
+}
+
+func (f *panelFake) Open(_ context.Context, areaID, p string) (io.ReadCloser, areas.Node, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, ok := f.node(areaID, p)
+	if !ok {
+		return nil, areas.Node{}, areas.ErrNotFound
+	}
+	return io.NopCloser(bytes.NewReader(f.files[f.key(areaID, p)])), n, nil
+}
+
+func (f *panelFake) put(areaID, p string, size int64) areas.Node {
+	f.seq++
+	k := f.key(areaID, p)
+	f.versions[k] = fmt.Sprintf("ver_%d", f.seq)
+	f.sizes[k] = size
+	n, _ := f.node(areaID, p)
+	return n
+}
+
+func (f *panelFake) Write(_ context.Context, areaID, p string, r io.Reader, o areas.WriteOptions) (areas.WriteResult, error) {
+	var body []byte
+	var size int64
+	if p == "/big.bin" {
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := r.Read(buf)
+			size += int64(n)
+			var ms runtime.MemStats
+			if size%(8<<20) < int64(n) {
+				runtime.ReadMemStats(&ms)
+				f.mu.Lock()
+				f.peakHeap = max(f.peakHeap, ms.HeapAlloc)
+				f.mu.Unlock()
+			}
+			if err != nil {
+				break
+			}
+		}
+	} else {
+		var err error
+		if body, err = io.ReadAll(r); err != nil {
+			return areas.WriteResult{}, err
+		}
+		size = int64(len(body))
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.writers = append(f.writers, o.Writer)
+	cur, exists := f.node(areaID, p)
+	switch {
+	case exists && o.BaseVersion == "":
+		return areas.WriteResult{}, areas.ErrExists
+	case exists && o.BaseVersion != "*" && o.BaseVersion != cur.VersionID:
+		cp := strings.TrimSuffix(p, ".txt") + " (conflict).txt"
+		f.files[f.key(areaID, cp)] = body
+		n := f.put(areaID, cp, size)
+		return areas.WriteResult{Node: n, ConflictPath: cp}, nil
+	}
+	f.files[f.key(areaID, p)] = body
+	return areas.WriteResult{Node: f.put(areaID, p, size)}, nil
+}
+
+func (f *panelFake) Mkdir(context.Context, string, string, string) (areas.Node, error) {
+	return areas.Node{}, areas.ErrExists
+}
+
+func (f *panelFake) Move(context.Context, string, string, string, string) (areas.Node, error) {
+	return areas.Node{}, areas.ErrNotFound
+}
+
+func (f *panelFake) Delete(_ context.Context, areaID, p, base, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, ok := f.node(areaID, p)
+	if !ok {
+		return areas.ErrNotFound
+	}
+	if base != "*" && base != n.VersionID {
+		return areas.ErrStale
+	}
+	delete(f.versions, f.key(areaID, p))
+	return nil
+}
+
+func (f *panelFake) Snapshots(context.Context, string) ([]areas.Snapshot, error) {
+	return []areas.Snapshot{{Seq: 7, Time: time.Unix(50, 0).UTC()}}, nil
+}
+
+func (f *panelFake) ListAt(context.Context, string, uint64, string, int) ([]areas.Node, error) {
+	return nil, nil
+}
+
+func (f *panelFake) OpenAt(context.Context, string, uint64, string) (io.ReadCloser, areas.Node, error) {
+	return io.NopCloser(strings.NewReader("old")), areas.Node{Path: "/a.txt", Type: "file", Size: 3}, nil
+}
+
+func (f *panelFake) Versions(context.Context, string, string) ([]areas.Version, error) {
+	return []areas.Version{{VersionID: "ver_1", Seq: 3, Time: time.Unix(60, 0).UTC(), Size: 2, Writer: "Ann"}}, nil
+}
+
+func (f *panelFake) RestoreAt(context.Context, string, uint64, string, string, string) (areas.RestoreResult, error) {
+	return areas.RestoreResult{Restored: 1, ConflictPaths: []string{"/a (conflict).txt"}}, nil
+}
+
+// panelEnv is the files environment with the panel routes served from memory.
+func panelEnv(t *testing.T) (filesEnv, *panelFake) {
+	t.Helper()
+	env := newFilesEnv(t, true)
+	fake := newPanelFake()
+	env.srv.Portal = &filePortal{API: env.srv.Portal}
+	env.srv.filePanel = fake
+	return env, fake
+}
+
+func panelReq(env filesEnv, method, target string, body io.Reader) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, body)
+	req.AddCookie(env.stranger)
+	if method != http.MethodGet {
+		req.Header.Set(csrfHeaderName, "1")
+	}
+	rec := httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestFilesRoutesRoundTrip(t *testing.T) {
+	env, _ := panelEnv(t)
+	rec := panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt", strings.NewReader("hello"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d %s", rec.Code, rec.Body)
+	}
+	var put struct {
+		Node         map[string]any `json:"node"`
+		ConflictPath string         `json:"conflict_path"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &put); err != nil || put.ConflictPath != "" || put.Node["path"] != "/me/a.txt" || put.Node["size"] != float64(5) {
+		t.Fatalf("PUT body = %s (%v)", rec.Body, err)
+	}
+	for _, secret := range []string{"far_", "file_secret", "chunk_secret"} {
+		if strings.Contains(rec.Body.String(), secret) {
+			t.Fatalf("PUT body leaks %q: %s", secret, rec.Body)
+		}
+	}
+	var list struct {
+		Data []map[string]any `json:"data"`
+	}
+	rec = panelReq(env, http.MethodGet, "/api/portal/files/list?path=/me", nil)
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || rec.Code != 200 || len(list.Data) != 1 || list.Data[0]["path"] != "/me/a.txt" {
+		t.Fatalf("list = %d %s", rec.Code, rec.Body)
+	}
+	rec = panelReq(env, http.MethodGet, "/api/portal/files/content?path=/me/a.txt", nil)
+	if rec.Code != 200 || rec.Body.String() != "hello" {
+		t.Fatalf("content = %d %q", rec.Code, rec.Body)
+	}
+	version, _ := put.Node["version"].(string)
+	rec = panelReq(env, http.MethodPost, "/api/portal/files/delete", strings.NewReader(`{"path":"/me/a.txt","base_version":"`+version+`"}`))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d %s", rec.Code, rec.Body)
+	}
+	if rec = panelReq(env, http.MethodGet, "/api/portal/files/stat?path=/me/a.txt", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("stat after delete = %d", rec.Code)
+	}
+	rec = panelReq(env, http.MethodGet, "/api/portal/files/roots", nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"path":"/me"`) || !strings.Contains(rec.Body.String(), `"writable":true`) {
+		t.Fatalf("roots = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestFilesRoutesHistory(t *testing.T) {
+	env, _ := panelEnv(t)
+	panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt", strings.NewReader("now"))
+	rec := panelReq(env, http.MethodGet, "/api/portal/files/snapshots?root=/me", nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"seq":7`) {
+		t.Fatalf("snapshots = %d %s", rec.Code, rec.Body)
+	}
+	rec = panelReq(env, http.MethodGet, "/api/portal/files/versions?path=/me/a.txt", nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"writer":"Ann"`) {
+		t.Fatalf("versions = %d %s", rec.Code, rec.Body)
+	}
+	rec = panelReq(env, http.MethodGet, "/api/portal/files/content?path=/me/a.txt&seq=7", nil)
+	if rec.Code != 200 || rec.Body.String() != "old" {
+		t.Fatalf("content at seq = %d %q", rec.Code, rec.Body)
+	}
+	rec = panelReq(env, http.MethodPost, "/api/portal/files/restore", strings.NewReader(`{"path":"/me/a.txt","seq":7}`))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"restored":1`) || !strings.Contains(rec.Body.String(), `"/me/a (conflict).txt"`) {
+		t.Fatalf("restore = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestUploadStreamsWithoutBuffering(t *testing.T) {
+	env, fake := panelEnv(t)
+	const total = 64 << 20
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	base := ms.HeapAlloc
+	pr, pw := io.Pipe()
+	go func() {
+		chunk := make([]byte, 64<<10)
+		for n := 0; n < total; n += len(chunk) {
+			if _, err := pw.Write(chunk); err != nil {
+				return
+			}
+		}
+		_ = pw.Close()
+	}()
+	rec := panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/big.bin", pr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		Node struct {
+			Size int64 `json:"size"`
+		} `json:"node"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Node.Size != total {
+		t.Fatalf("size = %d, want %d (%v)", out.Node.Size, total, err)
+	}
+	fake.mu.Lock()
+	peak := fake.peakHeap
+	fake.mu.Unlock()
+	if peak > base && peak-base > 32<<20 {
+		t.Fatalf("heap grew by %d MiB during the upload", (peak-base)>>20)
+	}
+}
+
+func TestContentHeadersAreSafe(t *testing.T) {
+	env, _ := panelEnv(t)
+	panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/x.html", strings.NewReader("<html><script>alert(1)</script></html>"))
+	panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/n.txt", strings.NewReader("plain words"))
+	rec := panelReq(env, http.MethodGet, "/api/portal/files/content?path=/me/x.html&inline=1", nil)
+	h := rec.Header()
+	if rec.Code != 200 || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Content-Security-Policy") != "sandbox" ||
+		!strings.HasPrefix(h.Get("Content-Disposition"), "attachment") || h.Get("Content-Type") != "text/plain; charset=utf-8" {
+		t.Fatalf("html headers = %d %v", rec.Code, h)
+	}
+	rec = panelReq(env, http.MethodGet, "/api/portal/files/content?path=/me/n.txt&inline=1", nil)
+	if got := rec.Header().Get("Content-Disposition"); got != "inline" {
+		t.Fatalf("inline text disposition = %q", got)
+	}
+	rec = panelReq(env, http.MethodGet, "/api/portal/files/content?path=/me/n.txt", nil)
+	if got := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(got, "attachment") {
+		t.Fatalf("default disposition = %q", got)
+	}
+}
+
+func TestFilesRoutesForeignChatIs404(t *testing.T) {
+	env := newFilesEnv(t, true)
+	env.chat(t, "chat_theirs", "usr_stranger")
+	req := func(chat string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/api/portal/files/list?path=/chat&chat_id="+chat, nil)
+		r.AddCookie(env.owner)
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, r)
+		return rec
+	}
+	a, b := req("chat_theirs"), req("chat_unknown")
+	if a.Code != http.StatusNotFound || a.Body.String() != b.Body.String() || errorCode(t, a) != "files.not_found" || b.Code != http.StatusNotFound {
+		t.Fatalf("foreign = %d %s, unknown = %d %s", a.Code, a.Body, b.Code, b.Body)
+	}
+}
+
+func TestStalePutReturnsConflictPath(t *testing.T) {
+	env, _ := panelEnv(t)
+	panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt", strings.NewReader("one"))
+	rec := panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt&base_version=ver_0", strings.NewReader("two"))
+	var out struct {
+		ConflictPath string `json:"conflict_path"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != 200 || out.ConflictPath != "/me/a (conflict).txt" {
+		t.Fatalf("stale PUT = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestFilesRoutesRefuseReadOnlyRootBeforeBody(t *testing.T) {
+	env, fake := panelEnv(t)
+	env.srv.Portal = &readOnlyPortal{API: env.srv.Portal}
+	body := &panelBodyProbe{}
+	rec := panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt", body)
+	if rec.Code != http.StatusForbidden || errorCode(t, rec) != "files.read_only" || body.read || len(fake.writers) != 0 {
+		t.Fatalf("read-only PUT = %d %s (body read %v)", rec.Code, rec.Body, body.read)
+	}
+}
+
+type readOnlyPortal struct{ portal.API }
+
+func (readOnlyPortal) FileRoots(context.Context, string, string) ([]portal.AreaRoot, error) {
+	return []portal.AreaRoot{{Path: "/me", Scope: portal.AreaScopeAll, AreaID: "far_me"}}, nil
+}
+
+type panelBodyProbe struct{ read bool }
+
+func (r *panelBodyProbe) Read([]byte) (int, error) { r.read = true; return 0, io.EOF }
+
+func TestFilesRoutesNeedModuleAndMethod(t *testing.T) {
+	env := newFilesEnv(t, false)
+	for _, p := range []string{"roots", "list", "stat", "content", "snapshots", "versions"} {
+		if code := env.errCode(t, env.stranger, http.MethodGet, "/api/portal/files/"+p, nil, http.StatusConflict); code != "files.module_disabled" {
+			t.Errorf("GET %s code = %q", p, code)
+		}
+	}
+	env = newFilesEnv(t, true)
+	rec := panelReq(env, http.MethodGet, "/api/portal/files/delete", nil)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET delete = %d", rec.Code)
+	}
+}
+
+func TestEditRefusalsMapToConflict(t *testing.T) {
+	for err, code := range map[error]string{files.ErrEditAmbiguous: "files.edit_ambiguous", files.ErrEditNoMatch: "files.edit_no_match"} {
+		rec := httptest.NewRecorder()
+		writeFilesError(rec, err)
+		if rec.Code != http.StatusConflict || errorCode(t, rec) != code {
+			t.Errorf("%v = %d %s, want 409 %s", err, rec.Code, rec.Body, code)
 		}
 	}
 }

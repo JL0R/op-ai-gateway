@@ -539,7 +539,7 @@ func TestWriterNamesThePersonForPortalPrincipals(t *testing.T) {
 		want string
 	}{
 		{"portal session", auth.Token{UserID: "u1", Name: "Ada Lovelace"}, "Ada Lovelace"},
-		{"portal chat run-as token", auth.Token{ID: "t1", UserID: "u1", Name: "Run token", PortalChat: true}, "Run token"},
+		{"portal chat run-as token", auth.Token{ID: "t1", UserID: "u1", Name: "Run token", PortalChat: true}, "u1"},
 		{"portal session without a name", auth.Token{UserID: "u1"}, "u1"},
 		{"bearer token keeps the user id", auth.Token{ID: "t1", UserID: "u1", Name: "CI token"}, "u1"},
 	}
