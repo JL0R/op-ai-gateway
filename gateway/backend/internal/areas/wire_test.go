@@ -9,6 +9,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/areacrypt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -77,6 +78,16 @@ func TestDecodePutRefusesAMovedEntry(t *testing.T) {
 	_, plain2, _ := newPut(env.keys, &n2, "", "alice")
 	if _, err := decodePut(env.keys, n2.FileID, n2.VersionID, plain2); !errors.Is(err, errPayload) {
 		t.Fatalf("unclean path: %v", err)
+	}
+	// A chunk id that is not 64 lowercase hex never reaches a URL.
+	var p putPayload
+	_ = json.Unmarshal(plain, &p)
+	for _, bad := range []string{"../../x", strings.Repeat("A", 64), strings.Repeat("a", 63)} {
+		p.Chunks = []string{bad}
+		raw, _ := json.Marshal(p)
+		if _, err := decodePut(env.keys, n.FileID, n.VersionID, raw); !errors.Is(err, errPayload) {
+			t.Fatalf("chunk id %q: %v", bad, err)
+		}
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"op-ai-gateway/internal/areacrypt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -438,8 +439,24 @@ func TestMoveAndRecursiveDelete(t *testing.T) {
 		t.Fatalf("file move: %+v %v", f, err)
 	}
 
+	env.fake.mu.Lock()
+	env.fake.appendSizes = nil
+	env.fake.mu.Unlock()
 	if err := c.Delete(ctx, testAreaID, "/moved", "", "alice"); err != nil {
 		t.Fatalf("Delete: %v", err)
+	}
+	env.fake.mu.Lock()
+	deleteAppends := slices.Clone(env.fake.appendSizes)
+	env.fake.mu.Unlock()
+	total := 0
+	for _, size := range deleteAppends {
+		if size > 1000 {
+			t.Errorf("delete append of %d entries", size)
+		}
+		total += size
+	}
+	if total != 1505 || len(deleteAppends) < 2 { // /moved, here, 1500 files, sub, inner, other
+		t.Fatalf("recursive delete appends %v", deleteAppends)
 	}
 	if got := listPaths(t, c, "/"); len(got) != 0 {
 		t.Fatalf("after delete: %v", got)

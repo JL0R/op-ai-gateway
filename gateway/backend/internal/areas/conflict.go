@@ -27,7 +27,9 @@ const (
 // before the extension from n = 2 on. ext is the last ".ext" of the name; a
 // name starting with its only dot has none. The writer has "/" and control
 // characters replaced with "_" and is cut to 64 bytes; the stem (then the
-// extension) is shortened so the name stays within one 255-byte segment.
+// extension) is shortened so the name stays within one 255-byte segment
+// and the whole path within 4096 bytes. A directory too deep to leave room
+// for the suffix yields a path CleanPath refuses; the caller checks.
 func conflictName(path, writer string, now time.Time, n int) string {
 	dir, name := parentOf(path), baseOf(path)
 	stem, ext := name, ""
@@ -38,11 +40,16 @@ func conflictName(path, writer string, now time.Time, n int) string {
 	if n > 1 {
 		suffix += " " + strconv.Itoa(n)
 	}
-	if over := len(stem) + len(suffix) + len(ext) - maxSegment; over > 0 {
+	prefix := len(dir) + 1 // dir + "/"
+	if dir == "/" {
+		prefix = 1
+	}
+	seg := len(stem) + len(suffix) + len(ext)
+	if over := max(seg-maxSegment, prefix+seg-maxPath); over > 0 {
 		cut := min(over, len(stem))
 		stem = cutUTF8(stem, len(stem)-cut)
 		if over -= cut; over > 0 {
-			ext = cutUTF8(ext, len(ext)-over)
+			ext = cutUTF8(ext, len(ext)-over) // "" when even that is not enough
 		}
 	}
 	return joinPath(dir, stem+suffix+ext)
@@ -65,6 +72,9 @@ func sanitizeWriter(w string) string {
 func cutUTF8(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	if n <= 0 {
+		return ""
 	}
 	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
@@ -94,6 +104,9 @@ func (c *Client) writeConflictCopy(ctx context.Context, st *areaState, up *uploa
 			return err
 		}); err != nil {
 			return WriteResult{}, err
+		}
+		if _, err := cleanTarget(n.Path); err != nil {
+			return WriteResult{}, err // no conflict name fits below this directory
 		}
 		n.FileID, n.VersionID = st.keys.FileID(n.Path), areacrypt.NewVersionID()
 		entries, err := dirPuts(st, parents, c.now(), writer)

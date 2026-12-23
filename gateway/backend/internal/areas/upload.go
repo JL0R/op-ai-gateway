@@ -26,12 +26,13 @@ const (
 
 // upload chunks and uploads one file's content.
 type upload struct {
-	c    *Client
-	st   *areaState
-	ids  []string        // every chunk id, in file order
-	size int64           // plaintext bytes
-	seen map[string]bool // distinct ids so far
-	done []string        // distinct ids already checked (and uploaded)
+	c         *Client
+	st        *areaState
+	writerLen int             // the entry's writer name, for the payload bound
+	ids       []string        // every chunk id, in file order
+	size      int64           // plaintext bytes
+	seen      map[string]bool // distinct ids so far
+	done      []string        // distinct ids already checked (and uploaded)
 	// checkedAt is the time of the oldest missing check still vouching
 	// for done; zero before the first.
 	checkedAt time.Time
@@ -61,6 +62,11 @@ func (u *upload) run(ctx context.Context, r io.Reader) error {
 		}
 		id := u.st.keys.ChunkID(data)
 		u.ids = append(u.ids, id)
+		// Refuse before uploading a group whose file could never be
+		// appended (earlier groups, if any, are left to GC).
+		if putPayloadBound(u.writerLen, len(u.ids)) > payloadLimit {
+			return ErrTooLarge
+		}
 		u.size += int64(len(data))
 		if u.seen[id] {
 			continue

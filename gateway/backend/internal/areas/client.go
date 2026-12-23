@@ -38,9 +38,17 @@ var (
 	ErrExists      = &Error{"files.exists"}
 	// ErrStale is a change whose base version is no longer the head (a
 	// delete or move whose source changed meanwhile).
-	ErrStale       = &Error{"files.stale"}
-	ErrReadOnly    = &Error{"files.read_only"}
-	ErrQuota       = &Error{"files.quota_exceeded"}
+	ErrStale    = &Error{"files.stale"}
+	ErrReadOnly = &Error{"files.read_only"}
+	ErrQuota    = &Error{"files.quota_exceeded"}
+	// ErrTooLarge is a file whose entry would exceed the storage
+	// server's payload limit (about 15 GiB of content), refused before its
+	// content is uploaded, or a request the server refused as too large.
+	ErrTooLarge = &Error{"files.too_large"}
+	// ErrInvalidRange is a negative offset or length.
+	ErrInvalidRange = &Error{"files.invalid_range"}
+	// ErrUnavailable is a storage server that cannot be reached, stalls,
+	// refuses the area's key or answers outside the contract.
 	ErrUnavailable = &Error{"files.storage_unavailable"}
 )
 
@@ -246,7 +254,7 @@ func (c *Client) Open(ctx context.Context, areaID, path string) (io.ReadCloser, 
 // ReadRange returns at most n bytes of the file at path from offset off.
 func (c *Client) ReadRange(ctx context.Context, areaID, path string, off, n int64) ([]byte, Node, error) {
 	if off < 0 || n < 0 {
-		return nil, Node{}, errors.New("areas: negative range")
+		return nil, Node{}, ErrInvalidRange
 	}
 	st, node, err := c.fileNode(ctx, areaID, path)
 	if err != nil {
@@ -436,7 +444,7 @@ func (c *Client) Write(ctx context.Context, areaID, path string, r io.Reader, o 
 	if err != nil {
 		return WriteResult{}, err
 	}
-	up := &upload{c: c, st: st, seen: map[string]bool{}}
+	up := &upload{c: c, st: st, writerLen: len(o.Writer), seen: map[string]bool{}}
 	if err := up.run(ctx, r); err != nil {
 		return WriteResult{}, err
 	}
@@ -645,6 +653,8 @@ func (c *Client) Move(ctx context.Context, areaID, from, to, writer string) (Nod
 		return Node{}, err
 	}
 	var moved Node
+	// Every destination is built (and checked by newPut, so a path that
+	// would grow past 4096 bytes is ErrInvalidPath) before the first append.
 	for i, n := range nodes { // sorted by path: parents first
 		m := n
 		m.Path = to + n.Path[len(from):]

@@ -125,12 +125,44 @@ type deletePayload struct {
 	Writer string `json:"writer"`
 }
 
+// payloadLimit is the listener's bound on one sealed payload (a variable
+// so tests can lower it).
+var payloadLimit = maxPayloadSize
+
+// putPayloadBound is an upper bound of the sealed put payload of a file
+// with n chunks written by a writer name of writerLen bytes, at any path
+// (a conflict copy may lengthen it to maxPath): the fixed fields, the
+// sealed path in base64, the writer JSON-escaped at worst and 67 bytes per
+// chunk id.
+func putPayloadBound(writerLen, n int) int {
+	return 256 + (maxPath+sealOverhead+2)/3*4 + writerLen*6 + n*(chunkIDLen+3) + sealOverhead
+}
+
+func isLowerHex(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // errPayload is any payload that does not open, decode or match its entry.
 var errPayload = errors.New("areas: invalid entry payload")
 
 // newPut builds the put entry of node n (its Path, FileID and VersionID
 // set) against base, and returns the plaintext payload too.
+// It is the single choke point of every put the client writes: a path that
+// is not clean (too long, for one) is ErrInvalidPath and a payload over the
+// listener's limit is ErrTooLarge, so nothing the client's own decoder
+// would refuse ever reaches the journal.
 func newPut(k *areacrypt.Keys, n *Node, base, writer string) (wireEntry, []byte, error) {
+	if _, err := cleanTarget(n.Path); err != nil {
+		return wireEntry{}, nil, err
+	}
 	chunks := n.Chunks
 	if chunks == nil {
 		chunks = []string{}
@@ -142,6 +174,9 @@ func newPut(k *areacrypt.Keys, n *Node, base, writer string) (wireEntry, []byte,
 	if err != nil {
 		return wireEntry{}, nil, err
 	}
+	if len(plain)+sealOverhead > payloadLimit {
+		return wireEntry{}, nil, ErrTooLarge
+	}
 	e := wireEntry{
 		FileID: n.FileID, NewVersionID: n.VersionID, BaseVersionID: base, Kind: kindPut,
 		Payload: k.SealEntry(n.FileID, n.VersionID, plain),
@@ -151,6 +186,9 @@ func newPut(k *areacrypt.Keys, n *Node, base, writer string) (wireEntry, []byte,
 
 // newDelete builds the delete entry of the file at path whose head is base.
 func newDelete(k *areacrypt.Keys, path, base, writer string) (wireEntry, error) {
+	if _, err := cleanTarget(path); err != nil {
+		return wireEntry{}, err
+	}
 	fid, vid := k.FileID(path), areacrypt.NewVersionID()
 	plain, err := json.Marshal(deletePayload{Path: k.SealPath(fid, path), Writer: writer})
 	if err != nil {
@@ -182,6 +220,11 @@ func decodePut(k *areacrypt.Keys, fileID, versionID string, plain []byte) (Node,
 	}
 	if p.Size < 0 || len(p.Chunks) > 0 && p.Type != typeFile {
 		return Node{}, errPayload
+	}
+	for _, id := range p.Chunks {
+		if !isLowerHex(id, chunkIDLen) {
+			return Node{}, errPayload
+		}
 	}
 	return Node{
 		Path: path, Type: p.Type, Size: p.Size, Exec: p.Exec, MTime: p.MTime, Target: p.Target,

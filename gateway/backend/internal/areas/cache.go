@@ -80,7 +80,9 @@ type areaState struct {
 	keys   *areacrypt.Keys
 	tp     *transport
 
-	loadMu sync.Mutex // serializes loads
+	// loadGate serializes loads (a one-slot semaphore, so a waiter can
+	// give up when its own ctx ends).
+	loadGate chan struct{}
 
 	mu     sync.Mutex // guards tree and used
 	tree   *tree      // nil until loaded and after it was dropped
@@ -134,8 +136,9 @@ func (c *Client) startArea(acc Access) *areaState {
 	ctx, cancel := context.WithCancel(context.Background())
 	st := &areaState{
 		id: acc.AreaID, target: acc.Target, keys: acc.Keys,
-		tp:     newTransport(acc, c.o.HTTP(acc.Target)),
-		cancel: cancel,
+		tp:       newTransport(acc, c.o.HTTP(acc.Target)),
+		loadGate: make(chan struct{}, 1),
+		cancel:   cancel,
 	}
 	c.wg.Add(1)
 	go func() {
@@ -231,8 +234,12 @@ func (st *areaState) ensure(ctx context.Context) error {
 	if st.current() != nil {
 		return nil
 	}
-	st.loadMu.Lock()
-	defer st.loadMu.Unlock()
+	select {
+	case st.loadGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-st.loadGate }()
 	if st.current() != nil {
 		return nil
 	}

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +53,12 @@ type fakeStore struct {
 
 	// onBatchPut runs (without the lock) after a batch-put stored its chunks.
 	onBatchPut func()
+	// beforeAppend runs (without the lock) before an append is decoded.
+	beforeAppend func()
+	// stall, when set, holds every checkpoint request until it is closed or
+	// the client goes away (a server that accepts and never answers).
+	stall   chan struct{}
+	stalled int // checkpoint requests held by stall right now
 
 	srv *httptest.Server
 }
@@ -203,8 +210,12 @@ func (f *fakeStore) handleBatchGet(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IDs []string `json:"ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.IDs) > 1024 {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	if len(req.IDs) > 1024 {
+		fError(w, http.StatusRequestEntityTooLarge, "area.too_large")
 		return
 	}
 	var out bytes.Buffer
@@ -313,16 +324,33 @@ func fValidEntry(e *fEntry) bool {
 }
 
 func (f *fakeStore) handleAppend(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	hook := f.beforeAppend
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	var req struct {
 		Entries []fEntry `json:"entries"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&req); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			fError(w, http.StatusRequestEntityTooLarge, "area.too_large")
+			return
+		}
 		fError(w, http.StatusBadRequest, "area.invalid_request")
 		return
 	}
 	if len(req.Entries) > 1000 {
 		fError(w, http.StatusRequestEntityTooLarge, "area.too_large")
 		return
+	}
+	for i := range req.Entries {
+		if len(req.Entries[i].Payload) > 1<<20 {
+			fError(w, http.StatusRequestEntityTooLarge, "area.too_large")
+			return
+		}
 	}
 	if len(req.Entries) == 0 {
 		fError(w, http.StatusBadRequest, "area.invalid_request")
@@ -456,7 +484,25 @@ func (f *fakeStore) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *fakeStore) handleCheckpoint(w http.ResponseWriter, _ *http.Request) {
+func (f *fakeStore) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	stall := f.stall
+	f.mu.Unlock()
+	if stall != nil {
+		f.mu.Lock()
+		f.stalled++
+		f.mu.Unlock()
+		defer func() {
+			f.mu.Lock()
+			f.stalled--
+			f.mu.Unlock()
+		}()
+		select {
+		case <-stall:
+		case <-r.Context().Done():
+			return
+		}
+	}
 	f.mu.Lock()
 	seq, b := f.ckptSeq, f.ckpt
 	if b != nil {
@@ -533,5 +579,14 @@ func (f *fakeStore) appendRaw(entries ...fEntry) {
 	defer f.mu.Unlock()
 	f.head++
 	f.records = append(f.records, fRecord{Seq: f.head, Time: time.Now().UTC(), Entries: entries})
+	for _, e := range entries {
+		f.heads[e.FileID] = fHead{version: e.NewVersionID, deleted: e.Kind == "delete"}
+	}
 	f.wake()
+}
+
+func (f *fakeStore) checkpointWaiters() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stalled
 }

@@ -29,6 +29,12 @@ var (
 	errStreamIdle   = errors.New("areas: subscription idle")
 )
 
+// requestIdle cuts a request whose answer does not start or stops flowing
+// for this long, so a storage server that accepts a connection and then
+// stalls cannot hold a load (and every reader waiting on it) forever. It is
+// re-armed on every read of the body (a variable so tests can shorten it).
+var requestIdle = 60 * time.Second
+
 // streamIdle ends a subscription that sent nothing, not even a heartbeat
 // (every 15 s), for this long (a variable so tests can shorten it).
 var streamIdle = 45 * time.Second
@@ -74,11 +80,13 @@ func kindFor(status int, code string) error {
 		return errNoCheckpoint
 	case status == http.StatusGone && code == "area.journal_truncated":
 		return errTruncated
-	case status == http.StatusUnauthorized, status == http.StatusNotFound, status == http.StatusGone,
-		status == http.StatusRequestTimeout, status == http.StatusTooManyRequests, status >= 500:
-		return ErrUnavailable
+	case status == http.StatusRequestEntityTooLarge:
+		return ErrTooLarge
 	}
-	return nil
+	// 401, 404, 410 area.purged, 408, 429, 5xx, and 400 or 405 (a request
+	// outside the contract, e.g. a server of another version): the area
+	// cannot be served right now.
+	return ErrUnavailable
 }
 
 // transport speaks the area routes of one storage server for one area.
@@ -107,8 +115,13 @@ func (tp *transport) do(ctx context.Context, method, suffix string, body []byte,
 	if body != nil {
 		rd = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, tp.base+suffix, rd)
+	wctx, cancel := context.WithCancel(ctx)
+	var stalled atomic.Bool
+	timer := time.AfterFunc(requestIdle, func() { stalled.Store(true); cancel() })
+	req, err := http.NewRequestWithContext(wctx, method, tp.base+suffix, rd)
 	if err != nil {
+		timer.Stop()
+		cancel()
 		return nil, err
 	}
 	req.Header.Set("Authorization", authorizationType+tp.secret)
@@ -117,12 +130,18 @@ func (tp *transport) do(ctx context.Context, method, suffix string, body []byte,
 	}
 	resp, err := tp.hc.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
+		timer.Stop()
+		cancel()
+		switch {
+		case ctx.Err() != nil:
 			return nil, ctx.Err()
+		case stalled.Load():
+			return nil, fmt.Errorf("%w: storage server stalled", ErrUnavailable)
 		}
 		// The cause names the host; the error stays generic.
 		return nil, fmt.Errorf("%w: storage server unreachable", ErrUnavailable)
 	}
+	resp.Body = &watchedBody{ReadCloser: resp.Body, timer: timer, cancel: cancel}
 	if resp.StatusCode < 300 {
 		return resp, nil
 	}
@@ -135,6 +154,27 @@ func (tp *transport) do(ctx context.Context, method, suffix string, body []byte,
 	var e apiError
 	_ = json.NewDecoder(io.LimitReader(resp.Body, maxSmallResponse)).Decode(&e)
 	return nil, &storageError{status: resp.StatusCode, code: e.Code, kind: kindFor(resp.StatusCode, e.Code)}
+}
+
+// watchedBody re-arms the request's stall timer on every read and
+// releases the request's context on close.
+type watchedBody struct {
+	io.ReadCloser
+	timer  *time.Timer
+	cancel context.CancelFunc
+}
+
+func (b *watchedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.timer.Reset(requestIdle)
+	return n, err
+}
+
+func (b *watchedBody) Close() error {
+	b.timer.Stop()
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
 }
 
 // decodeBody decodes a JSON answer of at most limit bytes and closes it.

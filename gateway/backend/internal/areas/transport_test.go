@@ -26,10 +26,11 @@ func TestKindFor(t *testing.T) {
 		{500, "area.corrupt", ErrUnavailable},
 		{507, "area.quota_exceeded", ErrQuota},
 		{507, "area.no_space", ErrQuota},
-		{413, "area.too_large", nil},
-		{400, "area.invalid_request", nil},
+		{413, "area.too_large", ErrTooLarge},
+		{400, "area.invalid_request", ErrUnavailable},
+		{405, "area.method_not_allowed", ErrUnavailable},
 	} {
-		if got := kindFor(tc.status, tc.code); !errors.Is(got, tc.want) || (tc.want == nil && got != nil) {
+		if got := kindFor(tc.status, tc.code); !errors.Is(got, tc.want) {
 			t.Errorf("kindFor(%d, %s) = %v, want %v", tc.status, tc.code, got, tc.want)
 		}
 	}
