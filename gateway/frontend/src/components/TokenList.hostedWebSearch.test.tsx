@@ -55,6 +55,7 @@ describe.each(['de', 'en'] as const)('TokenList hosted web search [%s]', (locale
       myProjects: vi.fn(async () => []),
       serverModels: vi.fn(async () => []),
       updateChatSettings: vi.fn(),
+      modelServers: vi.fn(async () => []),
       usableVendorAccounts: vi.fn(async () => ({ data: [] })),
       vendorAccountGroups: vi.fn(async () => ({ groups: [] })),
       myMcpServers: vi.fn(async () => [

@@ -624,7 +624,22 @@ func (s *Server) inferencePreflight(w http.ResponseWriter, r *http.Request, toke
 // and writes nothing, so a denied request's response is unchanged -- and it lets
 // the no-admit caller reuse the exact same gate the admitting one runs.
 func (s *Server) inferenceGate(w http.ResponseWriter, r *http.Request, token auth.Token, raw []byte, shape inferenceShape) (preflight, bool) {
-	req := inference.Request{Model: resolveModelOverride(r.Context(), token, shape.model, s.Portal), RequestedModel: shape.model, APIFlavor: shape.apiFlavor, Stream: shape.stream, RequiredCapabilities: shape.requiredCapabilities, RequiredVoice: shape.requiredVoice}
+	req := inference.Request{Model: shape.model, RequestedModel: shape.model, APIFlavor: shape.apiFlavor, Stream: shape.stream, RequiredCapabilities: shape.requiredCapabilities, RequiredVoice: shape.requiredVoice}
+	// The token's codex_image_target is applied to the client's own model name,
+	// before any model override: a mapping:<id> target is the token's explicit
+	// choice and skips both the override and the unknown-model redirect, and off
+	// refuses the request here like any other gate refusal (no upstream, no row).
+	// Only the images endpoints can carry Codex's gpt-image-2.
+	if shape.apiFlavor == apiFlavorImages {
+		var err error
+		if req, err = applyCodexImageTarget(token, req); err != nil {
+			writeJSON(w, completionHTTPStatus(err), completionErrorResponse(err))
+			return preflight{}, true
+		}
+	}
+	if req.MappingOverrideID == "" {
+		req.Model = resolveModelOverride(r.Context(), token, shape.model, s.Portal)
+	}
 	// Only tokens that opted in pay for the offering lookup; for every other
 	// token this is a single boolean test. req.RequestedModel keeps the client's
 	// original wish either way — the usage events already carry it, so a
@@ -652,7 +667,7 @@ func (s *Server) inferenceGate(w http.ResponseWriter, r *http.Request, token aut
 	// the coarse decisions flavor, so /v1/decisions keeps its fine
 	// openai_decisions, and Callable judges a name by the mode of the endpoint
 	// asked (decisions_mode, systemone_mode).
-	if token.UnknownModelRedirect && s.Portal != nil {
+	if token.UnknownModelRedirect && s.Portal != nil && req.MappingOverrideID == "" {
 		off := s.Portal.ModelOfferingFor(r.Context(), token, offeringFlavor(shape.apiFlavor), shape.requiredCapabilities)
 		if to := redirectUnknownModel(token, req.Model, off); to != "" {
 			req.Model = to
@@ -663,7 +678,16 @@ func (s *Server) inferenceGate(w http.ResponseWriter, r *http.Request, token aut
 		writeServerOverrideForbidden(w)
 		return preflight{}, true
 	}
-	if !modelAllowed(token, req.Model) {
+	// A mapping override serves the mapping's own model, so the service allowlist
+	// is judged against that name and not against gpt-image-2 (the resolver
+	// re-checks it too). A mapping that cannot be read is no model to judge: the
+	// resolver refuses it as no-route, so the allowlist is not consulted for
+	// gpt-image-2, which would answer 403 for a route that merely lapsed.
+	allowedAs, judge := req.Model, true
+	if req.MappingOverrideID != "" {
+		allowedAs, judge = s.codexImageServedModel(r.Context(), req)
+	}
+	if judge && !modelAllowed(token, allowedAs) {
 		writeModelNotAllowed(w)
 		return preflight{}, true
 	}

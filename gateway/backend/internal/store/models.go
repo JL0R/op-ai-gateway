@@ -241,6 +241,17 @@ type TokenRecord struct {
 	// deleted or ungranted server lapses instead of being cleared. Independent
 	// of McpAccess.
 	HostedWebSearchServerID string
+	// CodexImageTarget is where this token's requests for the literal model
+	// gpt-image-2 go: auto (ordinary name resolution), mapping:<id> (that local
+	// image mapping, overriding any row of the same name) or off. Stored as
+	// api_tokens.codex_image_target without a foreign key, so a deleted mapping
+	// lapses instead of being cleared; an empty value is read as auto.
+	CodexImageTarget string
+	// CodexSearchMode says who answers this token's Codex web search: auto
+	// (OpenAI for subscription models, otherwise the gateway), gateway, vendor
+	// (behaves like auto: OpenAI for a subscription model, else the gateway) or off. Stored as
+	// api_tokens.codex_search_mode; an empty value is read as auto.
+	CodexSearchMode string
 }
 
 // UserUIPreference is one per-user UI preference: an opaque JSON value stored

@@ -659,7 +659,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -719,7 +719,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -888,7 +888,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1100,7 +1100,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1315,7 +1315,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-161-migrations),
+[§4](reference/data-model.md#4-migration-history-163-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1541,7 +1541,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-161-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-163-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1688,7 +1688,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-161-migrations),
+[§4](reference/data-model.md#4-migration-history-163-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3664,7 +3664,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-161-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-163-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3904,7 +3904,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-161-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-163-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4936,7 +4936,7 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
@@ -5064,7 +5064,7 @@ decisions with different authority.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
@@ -5217,7 +5217,7 @@ grant, the co-manager reach and the member view never apply to it.
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-161-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-163-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7731,7 +7731,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-161-migrations),
+[Data Model](reference/data-model.md#4-migration-history-163-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7954,7 +7954,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-161-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-163-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8095,7 +8095,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-161-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-163-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8359,7 +8359,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-161-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-163-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12240,7 +12240,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13721,7 +13721,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-161-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-163-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13770,7 +13770,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-161-migrations).
+  [Data model](reference/data-model.md#4-migration-history-163-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14497,7 +14497,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-161-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-163-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14584,7 +14584,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-161-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-163-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14683,7 +14683,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-161-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-163-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14816,7 +14816,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14886,7 +14886,7 @@ share above, a Copilot row without a stated cost included.
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations).
 
 ## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
 
@@ -15004,7 +15004,7 @@ value would refuse on a figure that may itself be off.
 [Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
 and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
 [HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations).
 
 ## ADR-128 — Comparison cost is priced at read time on the server, with the API cache split simulated per conversation chain
 
@@ -15113,7 +15113,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations).
 
 ## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
 
@@ -15145,7 +15145,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels),
-[Data Model](reference/data-model.md#4-migration-history-161-migrations),
+[Data Model](reference/data-model.md#4-migration-history-163-migrations),
 [Building Block View](05-building-block-view.md),
 [Risks & Technical Debt](11-risks-and-technical-debt.md).
 
@@ -15223,7 +15223,7 @@ flag for everything would let an AI-server co-manager reach storage hosts.
 **Decision:**
 
 - **A role list on the server.** `ai_servers.roles` (`text not null default 'ai'`,
-  [migration 126](reference/data-model.md#4-migration-history-161-migrations)) holds
+  [migration 126](reference/data-model.md#4-migration-history-163-migrations)) holds
   a comma-joined subset of `ai`, `storage` in canonical order, at least one. Existing
   rows read as `ai`. Only `CreateAIServer` and the narrow `UpdateServerRoles` write
   it; the full-row `UpdateAIServer` never does, so no other edit can change it.
@@ -15260,7 +15260,7 @@ the server but cannot reconfigure it. Code that needs the role set must read
 
 → [Storage Servers §1-2](cross-cutting/storage-servers.md#1-server-roles),
 [Security, Authentication & Authorization §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-161-migrations),
+[Data Model](reference/data-model.md#4-migration-history-163-migrations),
 [HTTP API Surface](reference/api-surface.md).
 
 ## ADR-132 — Storage-access provisions are a separate set and never grant routing
@@ -16661,7 +16661,7 @@ Enterprise Server and data-residency tenants are out of scope.
 [§5.8](cross-cutting/external-vendor-accounts.md#58-github-copilot-ai-credits-stated-cost-and-overage),
 [§8.1](cross-cutting/external-vendor-accounts.md#81-the-matrix),
 [§10](cross-cutting/external-vendor-accounts.md#10-tos-experimental-status-and-verify-live),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations) (migration 136),
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations) (migration 136),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Configuration](reference/config-env.md#vendor-accounts-system-settings-no-env-var-form).
 
@@ -16736,7 +16736,7 @@ switches (`mirror_client`, `mirror_allow_internet`) are unchanged and independen
 → [Storage Servers §25](cross-cutting/storage-servers.md#25-the-module-switch),
 [Storage Mirror §2](cross-cutting/storage-mirror.md#2-local-hard-switches),
 [Storage Mirror §13](cross-cutting/storage-mirror.md#13-netbird-and-the-trust-model),
-[Data Model §4](reference/data-model.md#4-migration-history-161-migrations) (migration 137),
+[Data Model §4](reference/data-model.md#4-migration-history-163-migrations) (migration 137),
 [API Surface](reference/api-surface.md#storage-catalog-uploads-and-hugging-face-import),
 [Configuration](reference/config-env.md#storage-module-system-settings-no-env-var-form).
 
@@ -17916,6 +17916,8 @@ clients).
 
 ## ADR-168 — The gateway executes clients' hosted web search for non-vendor targets, switched per token
 
+**Amended by [ADR-185](#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) (Part 3):** for Codex's standalone `/v1/alpha/search` the vendor answers only for an OpenAI subscription target; every other target, API-key and Copilot ones included, gets the gateway's search.
+
 **Context:** Codex asks its provider to search with the hosted Responses tool `{"type":"web_search"}`. For a local
 model the translate path drops every non-function tool, so the model has no search at all, while the gateway already
 runs a built-in web search server (§8 of the MCP chapter) with a provider, a domain filter, the public-address rule,
@@ -18699,3 +18701,189 @@ transcription composers, Voice Chat, touch devices without a Tab key, and any ch
 [Runtime View §6.1.7](06-runtime-view.md#617-portal-prompt-suggestions-loaded-only-never-parking-non-committing),
 [Routing & Model Selection §10.3](cross-cutting/routing-and-model-selection.md#103-the-demand-signal),
 [Building Block View §5.3](05-building-block-view.md#53-level-2--portal-frontend).
+
+## ADR-185 — Codex image generation and web search through the gateway: images on the OpenAI subscription by passthrough
+
+**Context:** Codex (OpenAI's coding agent) calls image generation as a client-side tool, not as a Responses
+hosted tool: `POST <base>/images/generations` and `/images/edits` with a JSON body, model `gpt-image-2`, and an
+OpenAI-authenticated provider. A live capture with a ChatGPT login showed that the ChatGPT backend serves exactly
+these two paths under `https://chatgpt.com/backend-api/codex`, that it needs none of Codex's own request headers
+(a replay with only the bearer, `chatgpt-account-id` and the gateway's static subscription headers succeeds), and
+that its answers carry the `x-codex-*` rate-limit family with `x-codex-active-limit: imagegen_premium`. The gateway
+had no way to reach those paths: its image endpoints served local models and Copilot rows only, and
+`/v1/images/edits` read multipart only.
+
+### Part 1 — Images on the OpenAI subscription
+
+**Decision:**
+
+1. *Passthrough to the ChatGPT images endpoints (chosen).* Every OpenAI subscription account serves one synthetic
+   image row, `gpt-image-2` (capabilities `image` and `image_edit`, flavor `openai_images`). The resolver's vendor
+   images guard admits that account for an images request on that row, and a target builder (the sibling of the
+   Copilot one) sets the `https://chatgpt.com/backend-api/codex` endpoint, the subscription flag and the static
+   Codex headers. The images path of a subscription target is `/images/generations` or `/images/edits` (no `/v1`).
+   Requests are relayed with the model rewritten and answers are passed through untouched, including
+   `encrypted_edit_state` and `generation_id` and the backend's own model name `gpt-image-2-codex`.
+2. *The row is synthetic.* It is added when the account's models are listed, not stored with the discovered rows, so
+   a rediscovery cannot drop it. `routing.IsVendorImageModel` answers true for it as for a Copilot image row, which
+   puts it into the vendor account's model list, the model offering and the portal chat's image choice
+   (`/api/portal/models`) through the existing mechanism, with no second code path. It is not in `/v1/models`,
+   which lists the `openai` flavor only (`TestOpenAISubscriptionImageModelsListing`).
+3. *No client header is forwarded upstream.* Only the bearer, `chatgpt-account-id` and the gateway's static
+   subscription headers are sent. A fixed allowlist of Codex's two request headers (`x-codex-image-turn-id`,
+   `x-codex-turn-metadata`) stays the approved fallback should the backend ever start requiring them; never
+   `Authorization`, `x-openai-actor-authorization` or cookies.
+4. *Edits accept JSON.* `/v1/images/edits` takes `application/json` (Codex's body) in addition to multipart. A
+   subscription target gets the JSON relayed with the model rewritten; a JSON edit to any other target is converted
+   to multipart (Part 2); a multipart edit to a subscription target is converted to JSON (data URLs; the
+   mask is dropped; `output_format` is carried over). `stream` is refused in both shapes.
+5. *Rate-limit headers are forwarded to an entitled caller, never recorded.* The `x-codex-*` family on an image
+   answer reaches the client only when the token has `send_usage_limits` and is entitled to the account's figures,
+   as on subscription Responses passthrough; `retry-after` and `x-should-retry` always do. The family is not
+   written into the account's usage snapshot or windows: it describes the `imagegen_premium` limit and would
+   overwrite the Responses snapshot.
+6. *Usage.* One row per call, `billing_unit = image`, quantity the number of images in the answer (`setImagesBillingQuantity`), no token columns (ADR-041(b): the unit and the
+   token columns are exclusive, as for Copilot images). The backend's `usage` object is not recorded.
+
+**Rejected alternative — translate to a Responses call with the hosted `image_generation` tool.** It would reuse
+the known Responses route, but needs a two-way translation of requests and answers (and of the edit input) and was
+equally unverified on the subscription backend, while the backend already serves the exact paths Codex itself uses
+with a ChatGPT login. Passthrough keeps the gateway a relay.
+
+**Consequence:** a ChatGPT subscription account serves `gpt-image-2` generations and edits to any client that names
+the model, routed like any model name of the account (routing order and vendor account group member order apply;
+the image relays, `relayImages` and `relayImageEdit`, do not fail over to another group member, so a member's 429
+reaches the client). Image usage on a subscription account shows in Activity as images, not tokens, and its
+quota refusals are the backend's, surfaced in the gateway's normal error shape. The row exists for every
+subscription account whatever the plan; a plan without image access fails at the backend, not at listing time.
+
+### Part 2 — A per-token image target and local adaptation
+
+**Context:** Codex's image tool always sends the bare model `gpt-image-2`. A deployment with a local image model
+(`sd-server`) has no way to serve it: the name belongs to the subscription row, and Codex cannot be told another
+one. Name-based tricks (a model override, an alias) would touch every request of the token, not only the image
+tool's.
+
+**Decision:**
+
+1. *A per-token setting `codex_image_target`* (`api_tokens`, migration 162; `auto`, `mapping:<id>` or `off`,
+   default `auto`). `auto` is ordinary name resolution, so no existing token changes. It applies to an images
+   request for exactly the bare `gpt-image-2` and to nothing else, and it is an ordinary non-gated token setting.
+2. *The mapping is the token's explicit choice and is applied first.* In the shared `inferenceGate`, before the
+   model override, a `mapping:<id>` target sets a mapping override that wins over `ModelOverride` and
+   `ServerOverride`; the resolver serves the request from that mapping's instances and nothing else (no vendor
+   account, no scorer). `off` answers 404 `routing.no_model_route` at the gate and writes no usage row, like the
+   gate's other refusals. An unauthorized server-override header is still refused 403, and a service token's
+   allowlist is judged against the mapping's own model name, the model actually served.
+3. *Reach is validated twice, against the token's own principal.* A changed `mapping:<id>` must pass at save
+   time, for the token's owner (or its service), never for the editor: mapping, application and server active,
+   provisioning allows the server, the application serves `openai_images`, the mapping's `image` capability is
+   `yes`, the model is not locked, and for a service token it is on the allowlist. The portal's picker for a
+   service token lists the editor's reachable mappings, but the backend decides, so a delegate cannot widen the
+   service's reach. Server health is not read, so the setting does not flicker; the same holds at request time, where the
+   mapping override does not read server health or application reachability either, so an unhealthy server fails
+   at dispatch. The resolver re-checks the same rules on every request. A stored value is never rewritten when it lapses: it stays visible
+   (`codex_image_target_active` false) and requests get no-route, never another model; writing an unchanged
+   lapsed value back is accepted.
+4. *Local adaptation instead of a refusal.* For a target reached through the setting the Codex-only fields
+   `background`, `quality` and a `size` of `auto` are stripped, since `sd-server` does not read them. A JSON edit
+   to any non-subscription target is converted to multipart after the resolve: data URLs are decoded to file parts,
+   `output_format` and `output_compression` are always kept, `quality` and `background` are kept unless the target
+   was reached through the setting, and a `file_id` image is 400 `images.edit_file_id_unsupported` because a local
+   server has no file store. The converted form flows through the existing edit path, so `image_edit_drop_first` and
+   the capability gates apply unchanged. This replaced an earlier 400 refusal of a JSON edit to a non-subscription
+   target.
+
+**Rejected alternative — a gateway-wide alias for `gpt-image-2`.** It would serve every client of the gateway
+with one local model, but a name-level mapping cannot differ per token, and the subscription row would become
+unreachable for the tokens that want it.
+
+**Consequence:** an operator can point Codex's image tool at a local image model per token, keep it on the
+subscription (`auto`) or turn it off, without any client configuration. A target that disappears fails visibly
+rather than silently serving a different model.
+
+### Part 3 — Codex's standalone web search
+
+**Context:** Besides the hosted Responses tool of ADR-168, Codex's `web.run` posts `{id, model, commands}` to
+`POST <base>/alpha/search` and shows the answer's `output` to its model. The ChatGPT backend serves that path under
+`https://chatgpt.com/backend-api/codex` for a subscription login, with the same header needs as images. The gateway had
+no such route, so a Codex behind it got a 404 and no search, subscription or not. Codex treats any HTTP error of the
+tool as a failed tool call, and an operator may run no subscription at all.
+
+**Decision:**
+
+1. *Serve `/v1/alpha/search` (alias `/openai/v1/alpha/search`) and decide per token, with an automatic default.* The setting
+   `codex_search_mode` (`api_tokens`, migration 163) is `auto` (the default), `gateway`, `vendor` or `off`. `auto` and
+   `vendor` resolve the body's `model` with a decision-only resolve: only an OpenAI **subscription** target the token may
+   use goes to the vendor, and any resolution failure goes to the gateway's search, so `vendor` without a subscription
+   means the gateway's search. `gateway` never resolves. `off` answers a text line. It is an ordinary non-gated setting.
+2. *Never a 4xx for the search.* The only error statuses are 401/403 (authentication, scope) and 400 (not JSON); every
+   other outcome, including a refusal, is `200` with an `output` text, because Codex hands the text to its model while an
+   HTTP error fails the tool call.
+3. *Principal admission runs for every non-`off` request* (rate limit, quota, budget), before either path. A denial is a
+   200 "usage limit is reached" line with an optional retry hint and writes no usage row, like the other admission denials.
+4. *Fallbacks.* The vendor answer is relayed unchanged (`encrypted_output` included) only when it is a complete 2xx held
+   within 8 MiB. A non-2xx answer, a transport error, a truncated or oversize body (`provider.response_too_large`) falls
+   to the gateway's search, and the vendor failure is kept as an error usage row. Codex therefore never sees a vendor error.
+   No client header is forwarded upstream; the vendor path has no failover and no reselect.
+5. *The gateway's search* uses the token's hosted web search instance (ADR-168's `hosted_web_search_server_id`) with its
+   `web_search` and `web_fetch`, bounded to 5 queries and 3 fetches per request, and every fetch passes web_fetch's guards.
+   Without an instance the answer says web search is not set up. Calls are recorded under endpoint `codex_alpha_search`.
+6. *A vendor search writes a zero-token usage row* on the subscription account (`openai_responses`, provider path
+   `/alpha/search`) and never touches the account's rate-limit snapshot.
+
+**Bounds ADR-168's vendor carve-out.** ADR-168 leaves the hosted `/v1/responses` `web_search` tool to a vendor that
+serves it natively. This part adds a different endpoint and does not change that: for the standalone `/v1/alpha/search`
+the vendor searches only for an OpenAI **subscription** target. An API-key OpenAI account and a Copilot target have no such
+backend path and are answered by the gateway's search, as are local models.
+
+**Rejected alternatives.** Defaulting to the vendor for every OpenAI token fails for API-key accounts and for
+subscription outages, so it would need the same fallback anyway; defaulting to the gateway would never use a
+subscription's own search for tokens that have one. Answering errors with 4xx was rejected for the reason above.
+
+**Consequence:** Codex's search works behind the gateway with no client configuration, from the subscription when there
+is one and from the gateway's own provider otherwise, and a failure of the preferred path degrades to the other instead
+of breaking the turn. Fetched page text is not escaped in the gateway path, the same exposure as the hosted search loop.
+
+
+### Part 4 — A features probe and the actor header
+
+**Context:** Codex offers its built-in image tool, and for lite models its standalone web search, only when its
+provider config carries the header `x-openai-actor-authorization`. Setting it for every token would show an image
+tool that fails for a token whose gateway cannot serve `gpt-image-2`, and a setup program cannot tell by itself
+what the gateway would do for the token.
+
+**Decision:**
+
+1. *`GET /v1/codex/features` (alias `/openai/v1/codex/features`)*, bearer-only with `gateway:use` or `llm:invoke`,
+   answers `{"image_generation": bool, "web_search": bool}` and nothing else. `image_generation` is computed by
+   running the images endpoint's own inference gate (the token's `codex_image_target`, model override, server
+   override, the service allowlist judged on a mapping target's own name) for a `gpt-image-2` generation, then a
+   decision-only resolve, so it equals what a real request from the token would get. `web_search` is
+   `codex_search_mode != off`.
+2. *It is a probe, so it writes nothing and takes nothing.* No usage row, last-used model, limiter slot, parking or
+   demand signal, and neither admission nor the vendor cost gate is consulted: a limit that would refuse a request
+   at this moment must not turn the tool off. The caller's request headers are used as they are, so a server-override
+   header sent only on real image calls can make the answers differ; the loopback auth pair is not applied.
+3. *Header only with images.* On `setup`, gateway-connect asks the endpoint with the provider's own query
+   parameters and headers right after the model list, sets `http_headers["x-openai-actor-authorization"] =
+   "op-ai-gateway"` (a fixed, non-secret marker) only when `image_generation` is true, and removes only that key
+   otherwise. A 404 (an older gateway) leaves no header and prints no note; any other failure leaves no header and
+   prints a note; setup succeeds either way. `switch` keeps the header as setup wrote it. `gpt-image-2` is left out
+   of the Codex model catalog, since the image tool, not the model picker, reaches it.
+4. *The header never leaves the gateway.* It only switches the client's tool on; the gateway forwards no client
+   header upstream on image or search calls (Part 1, Part 3), `x-openai-actor-authorization` included.
+
+**Rejected alternative — set the header for every token.** It needs no endpoint, but a token that cannot get an
+image would see a tool whose every call fails.
+
+**Consequence:** Codex shows its image tool exactly for tokens the gateway can serve, with no client configuration
+beyond re-running setup after a token's image target changes.
+
+→ [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#42-openai),
+[API Compatibility & Inference §3.5](cross-cutting/compatibility-and-inference.md#35-openai-images-edits),
+[Security, Authentication & Authorization §4](cross-cutting/security-auth-rbac.md#codex-image-target-per-token),
+[HTTP API Surface](reference/api-surface.md),
+[MCP Gateway §19](cross-cutting/mcp-gateway.md#19-codex-standalone-web-search),
+[Security, Authentication & Authorization §4](cross-cutting/security-auth-rbac.md#codex-web-search-mode-per-token),
+[gateway-connect components §5.5](05-building-block-view.md#55-level-2--gateway-connect-components).

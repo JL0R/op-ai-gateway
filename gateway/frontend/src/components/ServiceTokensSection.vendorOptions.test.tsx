@@ -24,6 +24,7 @@ it('reloads usable options for a changed service and ignores an older identity r
     deleteServiceToken: vi.fn(),
     rotateServiceToken: vi.fn(),
     updateServiceToken: vi.fn(),
+    modelServers: vi.fn(async () => []),
     usableVendorAccounts: vi.fn((id?: string) =>
       id === 'svc_old'
         ? oldResponse
@@ -74,6 +75,7 @@ it('clears loaded previous-service options while loading another service, includ
     deleteServiceToken: vi.fn(),
     rotateServiceToken: vi.fn(),
     updateServiceToken: vi.fn(),
+    modelServers: vi.fn(async () => []),
     usableVendorAccounts: vi.fn((id?: string) =>
       id === 'svc_old' ? Promise.resolve({ data: [previous] }) : nextResponse,
     ),

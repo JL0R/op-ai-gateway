@@ -1034,8 +1034,9 @@ func TestCreateVendorAccountSubscriptionAlsoSeedsTheCatalog(t *testing.T) {
 }
 
 // An OpenAI subscription account is served by the Codex ChatGPT backend, which
-// does not serve gpt-4.1 / o3: it is seeded with exactly gpt-5 and gpt-5-mini --
-// in the create DTO and in the stored rows -- while an OpenAI api-key account
+// does not serve gpt-4.1 / o3: it is seeded with exactly gpt-5 and gpt-5-mini
+// plus its gpt-image-2 image row -- in the create DTO and in the stored rows --
+// while an OpenAI api-key account
 // (api.openai.com) is seeded with all four. Seeding a model the backend cannot
 // serve would guarantee a model error on a perfectly good credential.
 func TestCreateVendorAccountSeedsTheCatalogByAuthType(t *testing.T) {
@@ -1048,7 +1049,7 @@ func TestCreateVendorAccountSeedsTheCatalogByAuthType(t *testing.T) {
 		{
 			"subscription",
 			CreateVendorAccountRequest{Vendor: routing.VendorOpenAI, AuthType: routing.VendorAuthSubscription, Name: "ChatGPT Plus"},
-			[]string{"gpt-5", "gpt-5-mini"},
+			[]string{"gpt-5", "gpt-5-mini", "gpt-image-2"},
 		},
 		{
 			"api_key",

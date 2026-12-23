@@ -114,11 +114,12 @@ func TestRefreshVendorAccountModelsRefreshesAnExpiredTokenThenDiscovers(t *testi
 	want := []routing.VendorAccountModel{
 		modelRow(acc.ID, "chatgpt/gpt-6-luna", "gpt-6-luna", routing.APIFlavorOpenAI, "GPT-6 Luna"),
 		modelRow(acc.ID, "chatgpt/gpt-6.1-sol", "gpt-6.1-sol", routing.APIFlavorOpenAI, "GPT-6.1 Sol"),
+		subscriptionImageRow(acc.ID, "chatgpt/"),
 	}
 	if got := storedModels(t, routeStore, acc.ID); !reflect.DeepEqual(got, want) {
 		t.Fatalf("stored rows = %+v, want the discovered rows %+v", got, want)
 	}
-	if len(dto.Models) != 2 {
+	if len(dto.Models) != 3 {
 		t.Fatalf("dto models = %+v, want the discovered models", dto.Models)
 	}
 	for _, secret := range []string{refreshTestOldAccess, refreshTestFreshAccess, refreshTestRefresh} {
@@ -419,7 +420,7 @@ func TestConnectVendorAccountImportWithAnExpiredTokenDiscoversThroughTheRefreshe
 	if err != nil {
 		t.Fatalf("ConnectVendorAccountImport: %v", err)
 	}
-	if !dto.SubscriptionConnected || len(dto.Models) != 1 || dto.Models[0].GatewayModel != "gpt-6-luna" {
+	if !dto.SubscriptionConnected || len(dto.Models) != 2 || dto.Models[0].GatewayModel != "gpt-6-luna" {
 		t.Fatalf("dto = %+v, want a connected account serving the discovered model", dto)
 	}
 	if len(refresher.recorded()) != 1 {
@@ -888,7 +889,7 @@ func TestRefreshThenRelabelOfOneAccountAreSingleFlight(t *testing.T) {
 			t.Fatalf("%s never finished", name)
 		}
 	}
-	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"new/gpt-6-luna"}) {
+	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"new/gpt-6-luna", "new/gpt-image-2"}) {
 		t.Fatalf("gateway models = %v, want the discovered model under the new prefix", got)
 	}
 }
@@ -928,7 +929,7 @@ func TestRelabelThenRefreshOfOneAccountAreSingleFlight(t *testing.T) {
 			t.Fatalf("%s never finished", name)
 		}
 	}
-	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"new/gpt-6-luna"}) {
+	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"new/gpt-6-luna", "new/gpt-image-2"}) {
 		t.Fatalf("gateway models = %v, want the discovered model (not the re-labelled seed) under the new prefix", got)
 	}
 }
@@ -1596,7 +1597,7 @@ func TestConnectVendorAccountImportPullsTheUsageSnapshot(t *testing.T) {
 	acc := createSubscriptionAccount(t, svc, ownerToken(), routing.VendorOpenAI, "ChatGPT Plus")
 
 	dto, err := svc.ConnectVendorAccountImport(context.Background(), ownerToken(), acc.ID, ConnectVendorAccountImportRequest{AccessToken: connectTestAccess, RefreshToken: connectTestRefresh})
-	if err != nil || !dto.SubscriptionConnected || len(dto.Models) != 1 {
+	if err != nil || !dto.SubscriptionConnected || len(dto.Models) != 2 {
 		t.Fatalf("dto = %+v, err = %v, want a connected account serving the discovered model", dto, err)
 	}
 	if call := fake.onlyUsageCall(t); call.accessToken != connectTestAccess {
@@ -1652,11 +1653,14 @@ func TestConnectVendorAccountImportHangingUsageFetchKeepsTheDiscoveredModels(t *
 	if !sawDeadline {
 		t.Fatal("the usage fetch ran without the connect-time deadline")
 	}
-	want := []routing.VendorAccountModel{modelRow(acc.ID, "gpt-6-luna", "gpt-6-luna", routing.APIFlavorOpenAI, "gpt-6-luna")}
+	want := []routing.VendorAccountModel{
+		modelRow(acc.ID, "gpt-6-luna", "gpt-6-luna", routing.APIFlavorOpenAI, "gpt-6-luna"),
+		subscriptionImageRow(acc.ID, ""),
+	}
 	if got := storedModels(t, routeStore, acc.ID); !reflect.DeepEqual(got, want) {
 		t.Fatalf("stored rows = %+v, want the discovered model written before the usage pull", got)
 	}
-	if !dto.SubscriptionConnected || len(dto.Models) != 1 {
+	if !dto.SubscriptionConnected || len(dto.Models) != 2 {
 		t.Fatalf("dto = %+v, want a connected account serving the discovered model", dto)
 	}
 	if _, found := storedUsage(t, routeStore, acc.ID); found {

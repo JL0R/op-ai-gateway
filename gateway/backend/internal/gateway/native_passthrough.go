@@ -258,15 +258,31 @@ func upstreamPath(target routing.Target, apiFlavor string, endpoint sessionEndpo
 		}
 		return wire.path(target)
 	}
+	// Codex's standalone web search is relayed only to a ChatGPT subscription
+	// backend, which serves it at {endpoint}/alpha/search (endpoint already ends
+	// in /backend-api/codex, no /v1). Like images it has no EndpointMode and no
+	// translate fallback, so it is answered before the mode lookup below.
+	if endpoint == endpointAlphaSearch {
+		return "/alpha/search"
+	}
 	// images has no EndpointMode to look up (see endpointModeFor's doc comment)
 	// and no translate fallback either, so it is answered here, before the
 	// mode lookup and the provider fallbacks below apply -- both of which
 	// are chat/responses/messages concerns that do not exist for images.
+	//
+	// A ChatGPT-subscription target is the exception to the /v1 prefix: the
+	// Codex backend serves images at {endpoint}/images/{generations,edits}
+	// (endpoint already ends in /backend-api/codex), the way /responses has no
+	// /v1 there either.
 	if apiFlavor == apiFlavorImages {
-		if endpoint == endpointImagesEdit {
-			return "/v1/images/edits"
+		prefix := "/v1"
+		if isOpenAISubscriptionTarget(target) {
+			prefix = ""
 		}
-		return "/v1/images/generations"
+		if endpoint == endpointImagesEdit {
+			return prefix + "/images/edits"
+		}
+		return prefix + "/images/generations"
 	}
 	// transcription is answered here for the same reason as images and speech
 	// (no EndpointMode to look up, no translate fallback, none of the provider
@@ -878,7 +894,8 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// session (the memo, parsed only when the session has an entry for the target).
 	// Step 2, the one retry on a recognised refusal, follows the upstream call below.
 	switchFlavor := rel.pfReq.APIFlavor
-	switchApplies := relayContentType == jsonContentType && isSwitchHistoryFlavor(switchFlavor)
+	// A web search body carries no replayed history, whatever flavor it resolved as.
+	switchApplies := relayContentType == jsonContentType && rel.endpoint != endpointAlphaSearch && isSwitchHistoryFlavor(switchFlavor)
 	switchClass := switchTargetClassOf(rel.target)
 	useSwitchMemo := switchApplies && s.switchMemo != nil && si.ClientSession != ""
 	var switchKey rejectedBlobKey
@@ -1349,7 +1366,9 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		if sendUsage && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			attachPrincipalLimitStanding(r.Context(), w.Header())
 		}
-	} else if rel.pfReq.APIFlavor == inference.APIFlavorOpenAIResponses {
+	} else if rel.pfReq.APIFlavor == inference.APIFlavorOpenAIResponses && rel.endpoint != endpointAlphaSearch {
+		// (A web search answer carries no Codex figures and no windows of its own to
+		// attach, so it takes none of this.)
 		// The Codex family is gated like the unified one: it reaches the client only
 		// when the token opts in (send_usage_limits, #420) and, for vendor figures, is
 		// entitled; the lookup runs only when the upstream sent a family header.
@@ -1382,6 +1401,9 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		if sendUsage && success {
 			attachCodexPrincipalLimitStanding(r.Context(), w.Header(), now, rel.token.CodexModelSwitchPrompt)
 		}
+	}
+	if isOpenAISubscriptionImages(rel.pfReq.APIFlavor, rel.target) {
+		s.forwardImageRateLimitHeaders(r.Context(), w.Header(), resp.Header, rel)
 	}
 	if !hostedRun || rel.pfReq.Stream {
 		w.WriteHeader(resp.StatusCode)
@@ -1416,6 +1438,11 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	imgCounter := newImagesDataCounter(rel.pfReq.APIFlavor)
 	var respBuf bytes.Buffer
 	scanner := newUsageScanner(rel.pfReq.APIFlavor, s.captureMaxBytes, progress)
+	if rel.endpoint == endpointAlphaSearch {
+		// A search answer states no usage the Responses scan could read; the row
+		// carries zero tokens (nil scanner is inert, like for images).
+		scanner = nil
+	}
 	scanner.setUpstreamSentAt(upstreamSentAt)
 	// The transcription endpoint is the one openai_audio endpoint that streams a
 	// 2xx through here, and the only one with a scan of its own: it reads the event
@@ -1463,6 +1490,9 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		copyErr = copier.run(relayBody)
 	}
 
+	if rel.copyErr != nil {
+		*rel.copyErr = copyErr
+	}
 	status, errorCode := s.nativeTerminalStatus(r, resp.StatusCode, rel.pfReq, serverName, idledOut.Load(), copyErr, start)
 	// The agent ended an otherwise clean stream with its terminal error frame: the
 	// request failed, under the agent's own code, though the wire status stays the
@@ -1622,6 +1652,12 @@ type nativeRelay struct {
 	endpoint     sessionEndpoint
 	contentType  string
 	upstreamBody []byte
+	// copyErr, when set, receives the error that ended the copy of the upstream's
+	// body to w (a transfer cut off mid-body, or a write error of w), nil when the
+	// body was copied whole. The caller of a relay that writes to a held writer
+	// reads it to tell a complete answer from a truncated one; the status line
+	// has been written long before the body ends, so it alone cannot.
+	copyErr *error
 	// bufferedRetry is set only on the relay of a STREAMED audio request (a
 	// transcription or a speech synthesis, pfReq.Stream): it builds the body and
 	// Content-Type of the one-shot request proxyNative sends instead when the upstream
@@ -1957,6 +1993,12 @@ func (s *Server) nativeTerminalStatus(r *http.Request, upstreamStatus int, pfReq
 		status = "error"
 		errorCode = "provider.client_disconnected"
 		slog.Debug("inference native passthrough client disconnected", "path", r.URL.Path, "api_flavor", pfReq.APIFlavor, "model", pfReq.Model, "server", serverName)
+	case errors.Is(copyErr, errHeldResponseTooLarge):
+		// The caller's held buffer refused the answer: the upstream's answer was
+		// too large for it, neither a client going away nor a broken transfer.
+		status = "error"
+		errorCode = "provider.response_too_large"
+		slog.Warn("inference native passthrough response over the caller's cap", "path", r.URL.Path, "api_flavor", pfReq.APIFlavor, "model", pfReq.Model, "server", serverName)
 	case copyErr != nil:
 		status = "error"
 		errorCode = "provider.stream_copy_error"
@@ -2393,4 +2435,21 @@ func jsonPayloads(body []byte) [][]byte {
 		return [][]byte{body}
 	}
 	return payloads
+}
+
+// forwardImageRateLimitHeaders relays a ChatGPT-subscription image answer's Codex
+// limit family (x-codex-active-limit: imagegen_premium and the window figures) to
+// the client; Codex reads it behind any provider. It is gated exactly as on the
+// Responses passthrough -- opt-in (send_usage_limits), vendor figures only to an
+// entitled caller, retry-after and x-should-retry always -- but it is ONLY that
+// header forwarding: the cached-window and principal-limit overlays are Responses
+// concerns (they stand for the account's chat windows), and these figures describe
+// the image family, so nothing of the gateway's own is merged into them.
+// recordUsage likewise keeps these headers out of the account's usage snapshot.
+func (s *Server) forwardImageRateLimitHeaders(ctx context.Context, dst, src http.Header, rel nativeRelay) {
+	var gated func(string) bool
+	if rel.token.SendUsageLimits && hasCodexRateLimitHeader(src) && s.rateLimitFiguresEntitled(ctx, rel.token, rel.target) {
+		gated = isCodexRateLimitHeader
+	}
+	forwardRateLimitHeaders(dst, src, gated)
 }

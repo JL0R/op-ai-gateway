@@ -52,6 +52,9 @@ var capabilityLabels = [][2]string{
 }
 
 const (
+	// imageModel is the model name Codex's image tool requests; it is never
+	// a chat model.
+	imageModel      = "gpt-image-2"
 	fallbackContext = 32768
 	localIntro      = "You are Codex, a coding agent. You and the user share one workspace; " +
 		"help the user complete their requested work."
@@ -61,10 +64,26 @@ const (
 // query parameters and headers. gatewayapi.ErrUnauthorized is returned
 // unchanged for HTTP 401/403.
 func FetchModels(ctx context.Context, provider map[string]any, timeout time.Duration) ([]gatewayapi.Row, error) {
-	endpoint, err := modelsURL(provider)
+	endpoint, err := providerURL(provider, "/models")
 	if err != nil {
 		return nil, err
 	}
+	client, err := providerClient(provider, timeout)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := client.Rows(ctx, endpoint)
+	var status *gatewayapi.StatusError
+	if errors.As(err, &status) {
+		return nil, &targetutil.WrappedError{Msg: fmt.Sprintf("GET /models fehlgeschlagen: HTTP %d.", status.Code), Err: err}
+	}
+	return rows, err
+}
+
+// providerClient builds the gateway client for provider: its token, its
+// http_headers and its env_http_headers, the way every request to the
+// gateway is made.
+func providerClient(provider map[string]any, timeout time.Duration) (*gatewayapi.Client, error) {
 	header, err := providerHeaders(provider)
 	if err != nil {
 		return nil, err
@@ -80,17 +99,13 @@ func FetchModels(ctx context.Context, provider map[string]any, timeout time.Dura
 	client := gatewayapi.New(token, scheme, timeout)
 	client.Flavor = gatewayapi.FlavorOpenAI
 	client.Header = header
-	rows, err := client.Rows(ctx, endpoint)
-	var status *gatewayapi.StatusError
-	if errors.As(err, &status) {
-		return nil, &targetutil.WrappedError{Msg: fmt.Sprintf("GET /models fehlgeschlagen: HTTP %d.", status.Code), Err: err}
-	}
-	return rows, err
+	return client, nil
 }
 
-// modelsURL appends /models to base_url and merges the provider's
-// query_params after the URL's own query, like the reference's urlencode.
-func modelsURL(provider map[string]any) (string, error) {
+// providerURL appends suffix (for example "/models") to base_url and merges
+// the provider's query_params after the URL's own query, like the
+// reference's urlencode.
+func providerURL(provider map[string]any, suffix string) (string, error) {
 	base, _ := provider["base_url"].(string)
 	if base == "" {
 		return "", targetutil.Fail("Beim Provider fehlt base_url.")
@@ -114,7 +129,7 @@ func modelsURL(provider map[string]any) (string, error) {
 	for _, p := range pairs {
 		encoded = append(encoded, url.QueryEscape(p[0])+"="+url.QueryEscape(p[1]))
 	}
-	endpoint := u.Scheme + "://" + u.Host + strings.TrimRight(u.EscapedPath(), "/") + "/models"
+	endpoint := u.Scheme + "://" + u.Host + strings.TrimRight(u.EscapedPath(), "/") + suffix
 	if len(encoded) > 0 {
 		endpoint += "?" + strings.Join(encoded, "&")
 	}
@@ -356,6 +371,12 @@ func validateRows(rows []gatewayapi.Row) ([]remoteModel, error) {
 		m, err := validateRow(row, seen)
 		if err != nil {
 			return nil, err
+		}
+		// The gateway lists only chat models, but Codex's own image tool
+		// calls gpt-image-2 through the gateway; as a catalog entry it
+		// would be offered as a chat model every request to which fails.
+		if m.slug == imageModel {
+			continue
 		}
 		out = append(out, m)
 	}

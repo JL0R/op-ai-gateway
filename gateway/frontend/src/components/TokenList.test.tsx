@@ -220,6 +220,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           }),
         ],
       })),
+      modelServers: vi.fn(async () => []),
       vendorAccountGroups: vi.fn(async () => ({ groups: [] })),
     };
 
@@ -609,6 +610,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         updateChatSettings: vi.fn(),
         updateToken: vi.fn(),
         usableVendorAccounts: vi.fn(async () => ({ data: [] })),
+        modelServers: vi.fn(async () => []),
         vendorAccountGroups: vi.fn(async () => ({ groups: [] })),
       };
 
@@ -1049,6 +1051,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         myProjects: vi.fn(async () => defaultProjects),
         serverModels: vi.fn(async () => []),
         usableVendorAccounts: vi.fn(async () => ({ data: [] })),
+        modelServers: vi.fn(async () => []),
         vendorAccountGroups: vi.fn(async () => ({ groups: [] })),
       };
       const setTokens = vi.fn();

@@ -108,6 +108,10 @@ type imageEditForm struct {
 	// (requestedN).
 	n      string
 	nParts int
+	// json is set when the client sent a JSON edit (Codex's shape) instead of a
+	// multipart form; only the OpenAI subscription target takes one
+	// (relayImageEdit). The fields above are then filled from it.
+	json *imageEditJSON
 }
 
 func (f imageEditForm) routingModel() string { return strings.TrimSpace(f.model) }
@@ -205,7 +209,7 @@ func (s *Server) handleOpenAIImagesEdit(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	form, err := parseImageEditForm(r.Header.Get(contentTypeHeader), raw)
+	form, err := parseImageEditRequest(r.Header.Get(contentTypeHeader), raw)
 	if err != nil {
 		writeRequestError(w, err)
 		return
@@ -746,6 +750,29 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 	if !ok {
 		return
 	}
+	subscription := isOpenAISubscriptionTarget(target)
+	// wire is the multipart form every non-subscription target is sent: the
+	// client's own, or, for a Codex JSON edit, its conversion (jsonEditToMultipart),
+	// made after the resolve (the target decides) and before anything is sent.
+	// form and raw stay the client's for the reselect and for capture.
+	wire, wireForm := raw, form
+	var wireContentType string
+	if form.json != nil && !subscription {
+		converted, contentType, err := jsonEditToMultipart(*form.json, target.ViaCodexImageTarget)
+		if err == nil {
+			wireForm, err = parseImageEditForm(contentType, converted)
+		}
+		if err != nil {
+			code, message := invalidImageEditRequest, err.Error()
+			var refusal *inference.Error
+			if errors.As(err, &refusal) {
+				code, message = refusal.Code, refusal.Message
+			}
+			s.recordImageEditBadRequest(w, r, token, req, raw, start, imageEditBadRequest{code: code, message: message})
+			return
+		}
+		wire, wireContentType = converted, contentType
+	}
 	// The multipart_proxy gate (imageEditTargetServed): after the resolve and the
 	// served-flavor conjunct, so a refusal those make still wins, and before
 	// anything is built or sent, so an agent that cannot take the edit is never
@@ -765,7 +792,7 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 	// gateway wrote.
 	omni := isSGLangOmniTarget(target)
 	if omni {
-		if refusal := sglangOmniEditSourceRefusal(raw, form.boundary); refusal != nil {
+		if refusal := sglangOmniEditSourceRefusal(wire, wireForm.boundary); refusal != nil {
 			s.recordImageSourceRefusal(w, r, token, req, raw, start, refusal)
 			return
 		}
@@ -782,7 +809,31 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 		// drop-first workaround applies is decided anew for the target it picks.
 		reselect: relayAgain(req, func(again inference.Request) { s.relayImageEdit(w, r, token, again, form, raw, maskPNG) }),
 	}
-	sent := len(raw)
+	if wireContentType != "" {
+		rel.upstreamBody, rel.contentType = wire, wireContentType
+	}
+	if subscription {
+		// The ChatGPT backend reads an edit as JSON: the client's own JSON goes
+		// out as it is (proxyNative sets the model), a multipart form is converted
+		// -- its mask dropped, there being nowhere to put it.
+		if form.json == nil {
+			body, err := multipartEditToJSON(form, raw)
+			if err != nil {
+				code, message := invalidImageEditRequest, err.Error()
+				var refusal *inference.Error
+				if errors.As(err, &refusal) {
+					code, message = refusal.Code, refusal.Message
+				}
+				s.recordImageEditBadRequest(w, r, token, req, raw, start, imageEditBadRequest{code: code, message: message})
+				return
+			}
+			rel.upstreamBody = body
+		}
+		rel.contentType = jsonContentType
+		s.proxyNative(w, r, rel)
+		return
+	}
+	sent := len(wire)
 	// The converted mask is sd-server's luminance mask. A GitHub Copilot target
 	// is an OpenAI-native images API, which reads the client's own alpha mask,
 	// so the form reaches it as the client sent it (rebuilt only for a model
@@ -792,18 +843,18 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 		sendMask = nil
 	}
 	rebuild := imageEditRebuild{mask: sendMask, canonical: omni}
-	if imageEditNeedsModelRewrite(target, form.model) {
+	if imageEditNeedsModelRewrite(target, wireForm.model) {
 		rebuild.model = target.ProviderModel
 	}
 	// The per-mapping sd-server workaround (imageEditDropFirstN): one image more
 	// is asked for, and the first item of the answer is dropped on the way back
 	// (relayImageEditDropFirst).
-	if requested, sendN, apply := imageEditDropFirstN(form, s.imageEditDropFirstEnabled(r.Context(), target)); apply {
+	if requested, sendN, apply := imageEditDropFirstN(wireForm, s.imageEditDropFirstEnabled(r.Context(), target)); apply {
 		rebuild.n = strconv.Itoa(sendN)
 		rel.dropFirstImage = &imageEditDropFirst{requestedN: requested, sentN: sendN}
 	}
 	if rebuild.model != "" || rebuild.mask != nil || rebuild.n != "" || rebuild.canonical {
-		body, contentType, err := rebuildImageEditBody(raw, form.boundary, rebuild)
+		body, contentType, err := rebuildImageEditBody(wire, wireForm.boundary, rebuild)
 		if err != nil {
 			// Not expected for a body parseImageEditForm accepted: it walked every
 			// part of it to its end with the same reader and boundary. Were it to
@@ -834,8 +885,20 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 func (s *Server) recordImageSourceRefusal(w http.ResponseWriter, r *http.Request, token auth.Token, req inference.Request, raw []byte, start time.Time, refusal *imageSourceRefusal) {
 	slog.Warn("image edit rejected: the source is not an uploaded file for an sglang_omni target",
 		"path", r.URL.Path, "model", req.Model, "field", refusal.field)
+	s.recordImageEditBadRequest(w, r, token, req, raw, start, imageEditBadRequest{code: imagesSourceUnsupported, message: refusal.message})
+}
+
+// imageEditBadRequest is the error code and message of a 400 recordImageEditBadRequest
+// answers with.
+type imageEditBadRequest struct{ code, message string }
+
+// recordImageEditBadRequest answers an already-admitted edit with a 400 of its own
+// code and records the usage row recordImagesRoutingFailure records (no upstream
+// call, billed as image, 0).
+func (s *Server) recordImageEditBadRequest(w http.ResponseWriter, r *http.Request, token auth.Token, req inference.Request, raw []byte, start time.Time, bad imageEditBadRequest) {
+	code, message := bad.code, bad.message
 	id := nextRequestID()
 	capturing := s.capturingEnabled(token)
-	body := writeJSONCaptured(w, http.StatusBadRequest, apierror.Response(imagesSourceUnsupported, refusal.message, ""))
-	s.recordUsage(start, token, req, routing.Target{}, provider.Response{}, imagesSourceUnsupported, "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: http.StatusBadRequest, ContentType: jsonContentType, BillingUnit: usage.BillingUnitImage}, id, buildCaptureInput(capturing, token.UserID, token.Secret, r, raw, w.Header(), body, http.StatusBadRequest, req.APIFlavor), nil)
+	body := writeJSONCaptured(w, http.StatusBadRequest, apierror.Response(code, message, ""))
+	s.recordUsage(start, token, req, routing.Target{}, provider.Response{}, code, "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: http.StatusBadRequest, ContentType: jsonContentType, BillingUnit: usage.BillingUnitImage}, id, buildCaptureInput(capturing, token.UserID, token.Secret, r, raw, w.Header(), body, http.StatusBadRequest, req.APIFlavor), nil)
 }

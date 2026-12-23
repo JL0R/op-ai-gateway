@@ -327,6 +327,11 @@ type Target struct {
 	// (vendorSubscription{Anthropic,OpenAI}Target); false on the api-key
 	// vendorAccountTarget and every self-hosted target.
 	Subscription bool
+	// ViaCodexImageTarget marks a target resolveMappingOverride produced: a
+	// request for Codex's gpt-image-2 served by the local mapping its token's
+	// codex_image_target names. False on every other target. The gateway reads it
+	// to answer Codex's image-generation tool as the local model's output.
+	ViaCodexImageTarget bool
 	// VendorDecisionModel marks the target of a DECISION request for a vendor
 	// row that answers OpenAI Decisions natively (IsVendorOpenAIDecisionsModel:
 	// an OpenAI api-key account's gpt-6-luna, ADR-100, or a GitHub Copilot
@@ -671,6 +676,9 @@ type resolverStore interface {
 	ApplicationByID(ctx context.Context, id string) (Application, error)
 	AIServerByID(ctx context.Context, id string) (AIServer, error)
 	MappingsByApplication(ctx context.Context, applicationID string) ([]ModelMapping, error)
+	// MappingByID is read by resolveMappingOverride only, to learn the gateway
+	// model name of the mapping a token's codex_image_target names.
+	MappingByID(ctx context.Context, id string) (ModelMapping, error)
 	RuntimeSpecByMapping(ctx context.Context, mappingID string) (RuntimeSpec, bool, error)
 	// MappingCapabilities is read by resolveAffinity ONLY, to fill the synthetic
 	// MappingCandidate it builds for a sticky-pin hit -- that path's mapping comes
@@ -916,6 +924,16 @@ func (r *Resolver) Resolve(ctx context.Context, token auth.Token, req inference.
 	}
 	now := r.clock()
 	apiFlavor := NormalizeAPIFlavor(req.APIFlavor)
+	// A mapping override (the token's codex_image_target) is the token's explicit
+	// choice and goes before the server override and every vendor or standard
+	// path. A probe looks for another vendor group member, which a pinned mapping
+	// never has.
+	if req.MappingOverrideID != "" {
+		if req.ProbeVendorAccounts {
+			return Target{}, ErrNoModelRoute
+		}
+		return r.resolveMappingOverride(ctx, token, req, apiFlavor, now)
+	}
 	// A probe (the gateway's look for another vendor group member) answers from the
 	// vendor accounts alone, before every path that could wait or write: see
 	// probeVendorAccounts.
@@ -1313,11 +1331,11 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 //     on the decisions flavor WITHOUT that requirement is declined too. The
 //     other opt-in is an images request (isVendorImagesRequest: the
 //     openai_images flavor with exactly [image] or [image_edit]), and for it
-//     only a GitHub Copilot account's image rows are considered
-//     (IsVendorImageModel, the row lists the endpoint), so no other vendor
-//     account is ever chosen for one. A request on the images flavor WITHOUT
-//     that requirement is declined. The third opt-in is a fill-in-the-middle
-//     request (isVendorCompletionsRequest: the openai flavor with exactly
+//     only a GitHub Copilot account's or an OpenAI subscription account's
+//     image rows are considered (IsVendorImageModel, the row lists the
+//     endpoint), so no other vendor account is ever chosen for one. A request
+//     on the images flavor WITHOUT that requirement is declined. The third
+//     opt-in is a fill-in-the-middle request (isVendorCompletionsRequest: the openai flavor with exactly
 //     [fim]), which only a GitHub Copilot completion row answers
 //     (IsVendorCompletionModel, refused per row by vendorAccountModelTarget).
 //
@@ -1447,12 +1465,13 @@ func (r *Resolver) vendorAccountUsable(acc VendorAccount, token auth.Token, apiF
 	if decision {
 		return isVendorDecisionAccount(acc) || isVendorDecisionEmulationAccount(acc, token)
 	}
-	// An images request is served by a GitHub Copilot account alone (its image
-	// rows say so by their endpoints, IsVendorImageModel); an OpenAI api-key or
-	// subscription, Anthropic, Gemini or OpenAI-compatible account is never asked
-	// for its rows, so an image never reaches another vendor's account.
+	// An images request is served by a GitHub Copilot or an OpenAI subscription
+	// account alone (their image rows say so by their endpoints,
+	// IsVendorImageModel); an OpenAI api-key, Anthropic, Gemini or
+	// OpenAI-compatible account is never asked for its rows, so an image never
+	// reaches another vendor's account.
 	if apiFlavor == APIFlavorOpenAIImages {
-		return IsCopilotVendor(acc.Vendor)
+		return IsCopilotVendor(acc.Vendor) || IsOpenAISubscriptionAccount(acc)
 	}
 	if acc.AuthType == VendorAuthSubscription && acc.Vendor == VendorOpenAI && apiFlavor != APIFlavorOpenAI {
 		return false
@@ -1539,8 +1558,9 @@ func (r *Resolver) routableVendorAccounts(ctx context.Context, token auth.Token)
 // whose upstream is an OpenAI Decisions model, with the emulated route
 // (withVendorDecisionEmulation); it fails closed for any other row. An images
 // request (isVendorImagesRequest) builds one only for a GitHub Copilot row
-// that lists the request's images endpoint (copilotImageTarget) and fails
-// closed for every other row and account. A fill-in-the-middle request
+// (copilotImageTarget) or an OpenAI subscription row (openAISubscriptionImageTarget)
+// that lists the request's images endpoint and fails closed for every other
+// row and account. A fill-in-the-middle request
 // (isVendorCompletionsRequest) builds one only for a GitHub Copilot completion
 // row (copilotCompletionsTarget) and fails closed for every other row and
 // account, so no other vendor ever receives a [fim] request.
@@ -1549,6 +1569,9 @@ func vendorAccountModelTarget(acc VendorAccount, m VendorAccountModel, token aut
 		return copilotCompletionsTarget(acc, m, req.Model, apiFlavor)
 	}
 	if isVendorImagesRequest(req, apiFlavor) {
+		if IsOpenAISubscriptionAccount(acc) {
+			return openAISubscriptionImageTarget(acc, m, req.Model, apiFlavor, req.RequiredCapabilities[0])
+		}
 		return copilotImageTarget(acc, m, req.Model, apiFlavor, req.RequiredCapabilities[0])
 	}
 	if isVendorDecisionRequest(req, apiFlavor) {
@@ -1589,7 +1612,11 @@ func vendorAccountModelTarget(acc VendorAccount, m VendorAccountModel, token aut
 	case VendorOpenAI:
 		// OpenAI: native passthrough of an inbound Responses request, or translate of
 		// a chat request, both to the ChatGPT backend. The FINE req.APIFlavor picks
-		// which (see vendorSubscriptionOpenAITarget).
+		// which (see vendorSubscriptionOpenAITarget). An image row (gpt-image-2)
+		// is an images model only: it is never a chat or Responses target.
+		if IsVendorImageModel(acc, m, CapabilityImage) || IsVendorImageModel(acc, m, CapabilityImageEdit) {
+			return Target{}, false
+		}
 		return vendorSubscriptionOpenAITarget(acc, m, req.Model, apiFlavor, req.APIFlavor), true
 	case VendorGitHubCopilot:
 		// GitHub Copilot: the row's own Endpoints pick the wire (copilotChatTarget).

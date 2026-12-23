@@ -630,6 +630,18 @@ func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Re
 	// self-hosted and header-less vendor rows included, because a zero-value
 	// Event would store 0%. This is the only place a usage.Event is built.
 	window := vendorWindowReading{Pct: -1}
+	// A ChatGPT-subscription image answer's x-codex-* figures describe the image
+	// limit family (imagegen_premium), not the account's Responses windows. They
+	// reach the client (proxyNative), but must not feed anything recordUsage derives
+	// from the headers: the row's window reading, the account's usage snapshot, or
+	// the caller's cached windows. Copilot image calls carry no such headers and
+	// keep today's handling.
+	// A Codex web search relayed to the subscription account is the same kind of
+	// call: it is no Responses turn, so whatever limit figures its answer might
+	// carry never feed the account's snapshot either.
+	if isOpenAISubscriptionImages(req.APIFlavor, target) || meta.Endpoint == endpointAlphaSearch {
+		upstreamHeaders = nil
+	}
 	if target.VendorAccountID != "" && upstreamHeaders != nil {
 		if r, ok := parseVendorWindowReading(target.Provider, upstreamHeaders); ok {
 			window = r

@@ -269,6 +269,23 @@ Modellnamen aus dem aktiven Claude-Desktop-Profil.
 App und CLI lesen dieselbe Konfiguration. Die Änderung wird vor dem
 Aktivieren mit Codex selbst in einem temporären Verzeichnis geprüft.
 
+**Bildgenerierung und Websuche.** Codex bietet sein eingebautes
+Bildwerkzeug (und bei manchen Modellen die eigenständige Websuche) nur an,
+wenn beim Provider ein nicht leerer Header `x-openai-actor-authorization` in
+`http_headers` steht. `gateway-connect codex setup` fragt dafür beim Gateway
+`GET /v1/codex/features` ab und trägt den Header ein, wenn das Gateway dem
+Token Bildgenerierung (`gpt-image-2`) bereitstellt; andernfalls entfernt es
+ihn wieder. Die Websuche allein setzt den Header nicht. Der Wert ist die feste
+Kennung `op-ai-gateway`: eine Markierung, kein Geheimnis und niemals der
+Token; das Gateway wertet sie nicht aus und leitet sie nicht weiter. Ein
+älteres Gateway ohne diesen Endpunkt (404) bekommt keinen Header, `setup`
+gelingt trotzdem. Lässt sich der Endpunkt aus anderem Grund nicht abfragen
+(Fehler, Zeitüberschreitung), bleibt der Header weg und `setup` weist darauf
+hin. Weil nur `setup` die Konfiguration schreibt, wirkt eine geänderte
+Codex-Bildeinstellung des Tokens erst nach einem erneuten
+`gateway-connect codex setup`. `gpt-image-2` selbst kommt nicht in den
+Modellkatalog, es ist kein Chat-Modell.
+
 **Reasoning-Stufen.** Welche Reasoning-Stufen Codex für ein Modell anbietet,
 bestimmt das Gateway: Meldet `/v1/models` für ein Modell ein
 `reasoning`-Objekt, übernimmt der Katalog dessen Stufen (aufsteigend

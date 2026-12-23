@@ -107,6 +107,23 @@ describe('workload error codes', () => {
   });
 });
 
+describe('Codex image target error codes', () => {
+  it('maps both refusal codes to localized labels', () => {
+    const codes: [
+      string,
+      'errorTokenCodexImageTargetInvalid' | 'errorTokenCodexImageMappingInvalid',
+    ][] = [
+      ['token.codex_image_target_invalid', 'errorTokenCodexImageTargetInvalid'],
+      ['token.codex_image_mapping_invalid', 'errorTokenCodexImageMappingInvalid'],
+    ];
+    for (const [code, key] of codes) {
+      const err = new PortalApiError(400, code, 'raw');
+      expect(formatPortalError(err, messages.de)).toBe(`${code}: ${messages.de[key]}`);
+      expect(formatPortalError(err, messages.en)).toBe(`${code}: ${messages.en[key]}`);
+    }
+  });
+});
+
 describe('formatPortalError', () => {
   it('renders a mapped code as "code: localized label", in both locales', () => {
     const err = new PortalApiError(409, 'mapping.gateway_name_conflict', 'raw server text');
@@ -1630,6 +1647,18 @@ describe('mirror validation refusals', () => {
     );
     expect(formatPortalError(err, messages.en)).toBe(
       `mirror.prefill_running: ${messages.en.errorMirrorPrefillRunning}`,
+    );
+  });
+});
+
+describe('Codex search mode error code', () => {
+  it('maps the refusal code to a localized label', () => {
+    const err = new PortalApiError(400, 'token.codex_search_mode_invalid', 'raw');
+    expect(formatPortalError(err, messages.en)).toBe(
+      'token.codex_search_mode_invalid: The Codex web search mode must be automatic, gateway, OpenAI, or off.',
+    );
+    expect(formatPortalError(err, messages.de)).toBe(
+      `token.codex_search_mode_invalid: ${messages.de.errorTokenCodexSearchModeInvalid}`,
     );
   });
 });

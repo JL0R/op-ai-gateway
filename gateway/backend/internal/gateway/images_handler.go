@@ -538,7 +538,7 @@ func (s *Server) relayImages(w http.ResponseWriter, r *http.Request, token auth.
 	if !ok {
 		return
 	}
-	s.proxyNative(w, r, nativeRelay{
+	rel := nativeRelay{
 		token:    token,
 		target:   target,
 		path:     upstreamPath(target, req.APIFlavor, endpointImages),
@@ -546,7 +546,14 @@ func (s *Server) relayImages(w http.ResponseWriter, r *http.Request, token auth.
 		pfReq:    req,
 		endpoint: endpointImages,
 		reselect: relayAgain(req, func(again inference.Request) { s.relayImages(w, r, token, again, raw) }),
-	})
+	}
+	// Codex's image tool adds fields a local image server does not read; they are
+	// dropped only for a request a token's codex_image_target routed there. The
+	// client's own bytes stay what capture records (raw).
+	if target.ViaCodexImageTarget {
+		rel.upstreamBody = stripCodexOnlyImageFields(raw)
+	}
+	s.proxyNative(w, r, rel)
 }
 
 // relayImagesUpstreamError handles a non-2xx response from the images

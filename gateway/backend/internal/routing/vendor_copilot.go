@@ -70,7 +70,7 @@ func CopilotRowServedFlavors(m VendorAccountModel) []string {
 	if copilotHasDecisionEndpoint(m) {
 		flavors = append(flavors, APIFlavorDecisions)
 	}
-	if copilotRowServesImages(m, CapabilityImage) || copilotRowServesImages(m, CapabilityImageEdit) {
+	if vendorRowServesImages(m, CapabilityImage) || vendorRowServesImages(m, CapabilityImageEdit) {
 		flavors = append(flavors, APIFlavorOpenAIImages)
 	}
 	return flavors
@@ -90,11 +90,11 @@ func copilotImageEndpoint(capability string) string {
 	}
 }
 
-// copilotRowServesImages reports whether a Copilot row lists the images
-// endpoint of capability (copilotImageEndpoint). A Copilot image row's
+// vendorRowServesImages reports whether a vendor row lists the images
+// endpoint of capability (copilotImageEndpoint). An image row's
 // capabilities are its endpoints: an edit is served only by a row that lists
 // /v1/images/edits, never derived from the generation endpoint.
-func copilotRowServesImages(m VendorAccountModel, capability string) bool {
+func vendorRowServesImages(m VendorAccountModel, capability string) bool {
 	ep := copilotImageEndpoint(capability)
 	return ep != "" && slices.Contains(m.Endpoints, ep)
 }
@@ -102,12 +102,13 @@ func copilotRowServesImages(m VendorAccountModel, capability string) bool {
 // IsVendorImageModel reports whether model row m of vendor account acc serves
 // an images request of capability (image: POST /v1/images/generations,
 // image_edit: POST /v1/images/edits) on the vendor path. Only a GitHub Copilot
-// row does, and only for the images endpoint its catalog lists
-// (copilotRowServesImages); no other vendor account serves images on the
-// vendor path. It is the one rule the resolver (vendorAccountModelTarget,
-// copilotImageTarget) and the listing's image and image_edit flags share.
+// row or an OpenAI subscription row does, and only for the images endpoint its
+// catalog lists (vendorRowServesImages); no other vendor account serves images
+// on the vendor path. It is the one rule the resolver (vendorAccountModelTarget,
+// copilotImageTarget, openAISubscriptionImageTarget) and the listing's image
+// and image_edit flags share.
 func IsVendorImageModel(acc VendorAccount, m VendorAccountModel, capability string) bool {
-	return IsCopilotVendor(acc.Vendor) && copilotRowServesImages(m, capability)
+	return (IsCopilotVendor(acc.Vendor) || IsOpenAISubscriptionAccount(acc)) && vendorRowServesImages(m, capability)
 }
 
 // isVendorImagesRequest reports whether req is an images request the vendor

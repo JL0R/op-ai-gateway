@@ -512,6 +512,7 @@ var vendorTargetMayBeZero = map[string]bool{
 	"Masquerade":                  true, // no Claude-Code disguise on the API-KEY path (subscription-only)
 	"VendorShareUsageWithMembers": true, // the owner's opt-in; these fixtures leave it off
 	"Subscription":                true, // false on the API-KEY path -- its bearer rides in APIToken, not resolved at dispatch
+	"ViaCodexImageTarget":         true, // set only by resolveMappingOverride, never on a vendor target
 	"OpenAIPathPrefix":            true, // empty => /v1; the api.openai.com vendor target uses the default (only an OpenAI-compatible preset sets it)
 }
 
@@ -544,6 +545,7 @@ var vendorAnthropicMessagesTargetMayBeZero = map[string]bool{
 	"Masquerade":                  true, // no Claude-Code disguise on the API-KEY path (subscription-only); the relay is verbatim
 	"VendorShareUsageWithMembers": true, // the owner's opt-in; these fixtures leave it off
 	"Subscription":                true, // false on the API-KEY path -- its x-api-key rides in APIToken, not resolved at dispatch
+	"ViaCodexImageTarget":         true, // set only by resolveMappingOverride, never on a vendor target
 	"OpenAIPathPrefix":            true, // an Anthropic upstream speaks /v1/messages, not the OpenAI dialect; the prefix is N/A
 }
 
@@ -577,6 +579,7 @@ var vendorOpenAICompatibleTargetMayBeZero = map[string]bool{
 	"Masquerade":                  true, // no Claude-Code disguise on the API-KEY path (subscription-only)
 	"VendorShareUsageWithMembers": true, // the owner's opt-in; these fixtures leave it off
 	"Subscription":                true, // false on the API-KEY path -- its bearer rides in APIToken, not resolved at dispatch
+	"ViaCodexImageTarget":         true, // set only by resolveMappingOverride, never on a vendor target
 }
 
 // vendorDecisionTargetMayBeZero is the shape of an OpenAI api-key account's
@@ -604,6 +607,7 @@ var vendorDecisionTargetMayBeZero = map[string]bool{
 	"Masquerade":                  true, // no Claude-Code disguise on the API-KEY path (subscription-only)
 	"VendorShareUsageWithMembers": true, // the owner's opt-in; these fixtures leave it off
 	"Subscription":                true, // false on the API-KEY path -- its bearer rides in APIToken, not resolved at dispatch
+	"ViaCodexImageTarget":         true, // set only by resolveMappingOverride, never on a vendor target
 	"OpenAIPathPrefix":            true, // empty => /v1; the api.openai.com vendor target uses the default
 }
 

@@ -134,6 +134,11 @@ export type ServiceTokenDTO = {
   // Hosted web search for local models, identical in meaning to PortalToken's.
   hosted_web_search_server_id?: string;
   hosted_web_search_active?: boolean;
+  // Codex image target, identical in meaning to PortalToken's.
+  codex_image_target?: string;
+  codex_image_target_active?: boolean;
+  // Codex web search mode, identical in meaning to PortalToken's.
+  codex_search_mode?: string;
 };
 
 export type CreateServiceTokenRequest = {
@@ -174,6 +179,10 @@ export type CreateServiceTokenRequest = {
   // Hosted web search server (see PortalToken): must be a web search server
   // granted to the service; "" = off (on an update: clears it).
   hosted_web_search_server_id?: string;
+  // "auto" | "mapping:<id>" | "off" (see PortalToken); on an update omitted = keep.
+  codex_image_target?: string;
+  // "auto" | "gateway" | "vendor" | "off"; on an update omitted = keep.
+  codex_search_mode?: string;
 };
 
 // The field-level update of a service token (#421, PATCH): every field is

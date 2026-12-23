@@ -657,6 +657,22 @@ block at the end of `prompt` (the same block §12 describes for the native knobs
 otherwise using its own default of 0.75 — a weak edit for models that edit with
 reference images, which want a higher value.
 
+**JSON edits (the OpenAI subscription target).** `/v1/images/edits` also accepts
+`Content-Type: application/json`, the body Codex sends:
+`{model, prompt, images: [{image_url} | {file_id}], ...}` with one to 16 images, each exactly
+one of a base64 data URL of a PNG, JPEG or WebP image or a `file_id` the backend resolves
+itself (400 `request.invalid` otherwise, also for a missing prompt; 400 `images.model_required`
+for a missing model). `stream` is judged by the multipart rule: `true` or a non-boolean is 400
+`images.stream_unsupported`, `false` and `null` are accepted. An OpenAI subscription
+target ([External Vendor Accounts §4.2](external-vendor-accounts.md#42-openai), *Subscription
+images*; [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough))
+takes this shape as it is: the body is relayed from the bytes the client sent, with the model
+rewritten when the target's name differs, and every other key reaches the backend as sent. A
+JSON edit resolved to any **other** target is converted to multipart after the resolve (item 8).
+The body limit is the same `OP_AI_GATEWAY_MAX_IMAGE_EDIT_BODY_BYTES` and admits at least five
+1.2 MB images. A multipart edit sent to a subscription target is converted to this JSON instead
+(the mask is dropped).
+
 **2. The form is read once, bounded, before anything is admitted.**
 `readImageEditBody` reads the whole body into memory, capped by
 `OP_AI_GATEWAY_MAX_IMAGE_EDIT_BODY_BYTES` (default 32 MiB, §10; `413
@@ -836,6 +852,50 @@ item count and the delivered count. The built-in image MCP server and the portal
 chat use this same route and inherit the behavior unchanged. There is no
 automatic detection of affected builds, and neither `/v1/images/generations`, the
 async `sd-server` endpoints nor other targets change.
+
+**8. A token's Codex image target and the local adaptation.** Codex's image tool always asks
+for the bare model `gpt-image-2`, so it cannot name a local model. Two pieces make a local image
+model usable for it; both are the same on `/v1/images/generations` and `/v1/images/edits`, and
+both leave every client that names a model itself untouched.
+
+*Routing (the token's `codex_image_target`).* The shared `inferenceGate` reads the token's
+setting ([Security, Authentication & Authorization §4](security-auth-rbac.md#codex-image-target-per-token))
+for an images request whose model is exactly `gpt-image-2`; a prefixed name, any other model, an
+`auto` token and every other endpoint resolve as before. `off` is answered
+404 `routing.no_model_route` at the gate, with no usage row, like the gate's other refusals.
+`mapping:<id>` sets a mapping override on the request, which wins over the token's
+`ModelOverride` and `ServerOverride` and skips the unknown-model redirect; the client's name
+stays the requested model. A service token's allowlist is judged against the mapping's own model
+name (the one actually served), not against `gpt-image-2`; a server-override header the caller
+may not use is still refused 403, since that check runs before the mapping is read. The
+resolver (`resolveMappingOverride`) then re-checks the save-time rules on every request: the
+mapping, its application and its server active, the principal provisioned for the server, the
+application serving `openai_images`, the mapping carrying the capabilities the request needs
+(`image`, and for an edit `image_edit`, as for name routing), the name not locked, and the
+service allowlist. Any failure is 404 `routing.no_model_route`: a lapsed mapping never falls
+back to another model. Like the token setting, the override does not read server health or
+application reachability: a mapping on an unhealthy server is still chosen and fails at dispatch. The
+request is served on the mapping's instances, and the
+target is marked `ViaCodexImageTarget`.
+
+*Adaptation of the body.* The targets a local image server or an OpenAI-native upstream
+(GitHub Copilot) read do not take Codex's JSON edit and, for `sd-server`, not all of its
+fields:
+
+- A generations body for a target reached through the setting loses the Codex-only fields
+  `background` and `quality`, and `size` when it is `auto` (not a size `sd-server` parses);
+  `size`, `n`, `output_format` and `output_compression` pass through as written. A client that
+  named the model itself gets its body untouched.
+- A JSON edit to any non-subscription target is converted to the multipart form after the
+  resolve (the target decides): each data URL is decoded to a file part (`image` for one source,
+  `image[]` for several, in order); `model`, `prompt`, `n`, `output_format`,
+  `output_compression` and a `size` other than `auto` become text fields, and `quality` and
+  `background` too unless the target was reached through the setting. An image given by
+  `file_id` cannot be resolved without a file store and is 400
+  `images.edit_file_id_unsupported`; an undecodable data URL is 400 `request.invalid`. The
+  converted form then follows items 3 to 7 like a client's own multipart edit, the drop-first
+  workaround (`image_edit_drop_first`) included. This replaced a refusal of a JSON edit to a
+  non-subscription target.
 
 **Images through MCP.** A third loopback client of both image endpoints is the built-in MCP image
 server (`generate_image`, `edit_image`;
@@ -6532,6 +6592,7 @@ Every inference error response uses the gateway-wide envelope
 | `images.image_required` | 400 | an image edit whose form has no non-empty part under `image` or `image[]` (§3.5) |
 | `images.mask_invalid` | 400 | an edit's mask that is not the first source's size, is past 16 megapixels, or has no transparent pixel (§3.5) |
 | `images.edit_unsupported_format` | 400 | an edit's mask that is not a readable PNG, or — when a mask is sent — a source that is not a readable PNG or JPEG (§3.5) |
+| `images.edit_file_id_unsupported` | 400 | a JSON edit's image given by `file_id` for a target that is not an OpenAI subscription account: a local image server has no file store to resolve it (§3.5 item 8) |
 | `images.edit_unavailable` | 404 | an edit resolved to an agent-launched model whose agent has not declared `multipart_proxy` (an agent older than 0.9.0, or one that has not reported since the gateway restarted or the agent was upgraded); nothing is relayed (§3.5) |
 | `request.body_too_large` | 413 | an edit body over `OP_AI_GATEWAY_MAX_IMAGE_EDIT_BODY_BYTES`, a transcription body over `OP_AI_GATEWAY_MAX_AUDIO_TRANSCRIPTION_BODY_BYTES`, or either one over the agent router's 32 MiB once the gateway has prepared it (§10) |
 | `images.upstream_error` | the upstream's own status | a non-2xx `sd-server` body normalised into the OpenAI error object; `type` and `code` are the **gateway's**, never the backend's (§3.4) — an edit relays it the same way |

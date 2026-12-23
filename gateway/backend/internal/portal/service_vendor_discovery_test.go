@@ -425,6 +425,15 @@ func connectedSubscription(t *testing.T, svc *Service, routeStore *routing.Memor
 	return acc
 }
 
+// subscriptionImageRow is the gpt-image-2 row an OpenAI subscription account
+// carries (withOpenAISubscriptionImageRow) under prefix.
+func subscriptionImageRow(accountID, prefix string) routing.VendorAccountModel {
+	return routing.VendorAccountModel{
+		AccountID: accountID, GatewayModel: prefix + "gpt-image-2", UpstreamModel: "gpt-image-2", APIFlavor: routing.APIFlavorOpenAI,
+		DisplayName: "GPT Image 2", Endpoints: []string{routing.CopilotEndpointImagesGenerations, routing.CopilotEndpointImagesEdits},
+	}
+}
+
 func apiKeyAccount(t *testing.T, svc *Service, vendor, prefix string) VendorAccountDTO {
 	t.Helper()
 	return createTestVendorAccount(t, svc, ownerToken(), CreateVendorAccountRequest{
@@ -479,7 +488,7 @@ func TestRefreshVendorAccountModelsReplacesTheSeedWithThePrefixedDiscovery(t *te
 		discovered("gpt-6.1-sol", "GPT-6.1 Sol"),
 	)
 	acc := connectedSubscription(t, svc, routeStore, routing.VendorOpenAI, "chatgpt/")
-	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"chatgpt/gpt-5", "chatgpt/gpt-5-mini"}) {
+	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"chatgpt/gpt-5", "chatgpt/gpt-5-mini", "chatgpt/gpt-image-2"}) {
 		t.Fatalf("seed rows = %v, want the static OpenAI subscription catalog under the prefix", got)
 	}
 
@@ -495,6 +504,7 @@ func TestRefreshVendorAccountModelsReplacesTheSeedWithThePrefixedDiscovery(t *te
 		modelRow(acc.ID, "chatgpt/gpt-5.6-pro", "gpt-5.6-pro", routing.APIFlavorOpenAI, "GPT-5.6 Pro"),
 		modelRow(acc.ID, "chatgpt/gpt-6-luna", "gpt-6-luna", routing.APIFlavorOpenAI, "GPT-6 Luna"),
 		modelRow(acc.ID, "chatgpt/gpt-6.1-sol", "gpt-6.1-sol", routing.APIFlavorOpenAI, "GPT-6.1 Sol"),
+		subscriptionImageRow(acc.ID, "chatgpt/"),
 	}
 	if got := storedModels(t, routeStore, acc.ID); !reflect.DeepEqual(got, want) {
 		t.Fatalf("stored rows = %+v, want %+v (the seeded gpt-5 / gpt-5-mini replaced)", got, want)
@@ -503,6 +513,7 @@ func TestRefreshVendorAccountModelsReplacesTheSeedWithThePrefixedDiscovery(t *te
 		{GatewayModel: "chatgpt/gpt-5.6-pro", UpstreamModel: "gpt-5.6-pro", APIFlavor: routing.APIFlavorOpenAI, DisplayName: "GPT-5.6 Pro"},
 		{GatewayModel: "chatgpt/gpt-6-luna", UpstreamModel: "gpt-6-luna", APIFlavor: routing.APIFlavorOpenAI, DisplayName: "GPT-6 Luna"},
 		{GatewayModel: "chatgpt/gpt-6.1-sol", UpstreamModel: "gpt-6.1-sol", APIFlavor: routing.APIFlavorOpenAI, DisplayName: "GPT-6.1 Sol"},
+		{GatewayModel: "chatgpt/gpt-image-2", UpstreamModel: "gpt-image-2", APIFlavor: routing.APIFlavorOpenAI, DisplayName: "GPT Image 2"},
 	}
 	if !reflect.DeepEqual(dto.Models, wantDTO) {
 		t.Fatalf("dto models = %+v, want %+v", dto.Models, wantDTO)
@@ -535,7 +546,10 @@ func TestRefreshVendorAccountModelsWithoutAPrefixServesTheBareSlug(t *testing.T)
 	if _, _, err := svc.RefreshVendorAccountModels(context.Background(), ownerToken(), acc.ID); err != nil {
 		t.Fatalf("RefreshVendorAccountModels: %v", err)
 	}
-	want := []routing.VendorAccountModel{modelRow(acc.ID, "gpt-6-luna", "gpt-6-luna", routing.APIFlavorOpenAI, "GPT-6 Luna")}
+	want := []routing.VendorAccountModel{
+		modelRow(acc.ID, "gpt-6-luna", "gpt-6-luna", routing.APIFlavorOpenAI, "GPT-6 Luna"),
+		subscriptionImageRow(acc.ID, ""),
+	}
 	if got := storedModels(t, routeStore, acc.ID); !reflect.DeepEqual(got, want) {
 		t.Fatalf("stored rows = %+v, want %+v", got, want)
 	}
@@ -623,6 +637,10 @@ func TestRefreshVendorAccountModelsPicksTheFetcherAndFlavorPerAccountKind(t *tes
 				// omitted; it is not counted as discovered (Discovered stays 1).
 				want = append(want, modelRow(acc.ID, "p-gpt-6-luna", "gpt-6-luna", tc.flavor, ""))
 			}
+			if tc.vendor == routing.VendorOpenAI && tc.authType == routing.VendorAuthSubscription {
+				// An OpenAI subscription account gets its gpt-image-2 row back too.
+				want = append(want, subscriptionImageRow(acc.ID, "p-"))
+			}
 			if got := storedModels(t, routeStore, acc.ID); !reflect.DeepEqual(got, want) {
 				t.Fatalf("stored rows = %+v, want %+v", got, want)
 			}
@@ -684,10 +702,14 @@ func TestRefreshVendorAccountModelsValidatesAndCapsWhatTheVendorSent(t *testing.
 	if !strings.Contains(res.Detail, "15 unusable") {
 		t.Fatalf("detail = %q, want it to say how many entries were dropped (15)", res.Detail)
 	}
-	if len(dto.Models) != len(wantSlugs) {
+	// The subscription's gpt-image-2 row sits beside the kept ones, uncounted.
+	if len(dto.Models) != len(wantSlugs)+1 {
 		t.Fatalf("models = %+v, want %d rows", dto.Models, len(wantSlugs))
 	}
 	for _, m := range dto.Models {
+		if m.UpstreamModel == routing.OpenAISubscriptionImageModel {
+			continue
+		}
 		wantName, ok := wantSlugs[m.UpstreamModel]
 		if !ok {
 			t.Fatalf("row %+v kept a slug that must have been dropped", m)
@@ -1443,7 +1465,7 @@ func TestRefreshVendorAccountModelsUsesThePrefixItHasWhenItWrites(t *testing.T) 
 	if _, _, err := svc.RefreshVendorAccountModels(context.Background(), ownerToken(), acc.ID); err != nil {
 		t.Fatalf("RefreshVendorAccountModels: %v", err)
 	}
-	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"new/gpt-6-luna"}) {
+	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"new/gpt-6-luna", "new/gpt-image-2"}) {
 		t.Fatalf("gateway models = %v, want the prefix current at write time", got)
 	}
 }
@@ -1638,8 +1660,8 @@ func TestRefreshVendorAccountModelsGatesTheDecisionModelOnTheReloadedAccount(t *
 	if _, res, err := svc.RefreshVendorAccountModels(context.Background(), ownerToken(), acc.ID); err != nil || res.Status != VendorRefreshOK {
 		t.Fatalf("RefreshVendorAccountModels = %+v, %v; want ok", res, err)
 	}
-	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"gpt-5", "o3"}) {
-		t.Fatalf("gateway models = %v, want [gpt-5 o3] without the decision model", got)
+	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"gpt-5", "gpt-image-2", "o3"}) {
+		t.Fatalf("gateway models = %v, want [gpt-5 gpt-image-2 o3]: no decision model, the subscription's image row instead", got)
 	}
 }
 
@@ -1700,11 +1722,11 @@ func TestConnectVendorAccountImportDiscoversTheRealModels(t *testing.T) {
 	if !dto.SubscriptionConnected {
 		t.Fatalf("dto = %+v, want connected", dto)
 	}
-	wantGateway := []string{"chatgpt/gpt-6-luna", "chatgpt/gpt-6.1-sol"}
+	wantGateway := []string{"chatgpt/gpt-6-luna", "chatgpt/gpt-6.1-sol", "chatgpt/gpt-image-2"}
 	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, wantGateway) {
 		t.Fatalf("stored gateway models = %v, want %v", got, wantGateway)
 	}
-	if len(dto.Models) != 2 || dto.Models[0].GatewayModel != "chatgpt/gpt-6-luna" || dto.Models[0].DisplayName != "GPT-6 Luna" {
+	if len(dto.Models) != 3 || dto.Models[0].GatewayModel != "chatgpt/gpt-6-luna" || dto.Models[0].DisplayName != "GPT-6 Luna" {
 		t.Fatalf("dto models = %+v, want the discovered models in the connect response", dto.Models)
 	}
 	call := fake.onlyCall(t)
@@ -1728,10 +1750,10 @@ func TestCompleteVendorAccountConnectDiscoversTheRealModels(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompleteVendorAccountConnect: %v", err)
 	}
-	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"gpt-6-luna"}) {
+	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"gpt-6-luna", "gpt-image-2"}) {
 		t.Fatalf("stored gateway models = %v, want the discovered model", got)
 	}
-	if len(dto.Models) != 1 || dto.Models[0].GatewayModel != "gpt-6-luna" {
+	if len(dto.Models) != 2 || dto.Models[0].GatewayModel != "gpt-6-luna" {
 		t.Fatalf("dto models = %+v, want the discovered model in the connect response", dto.Models)
 	}
 	call := fake.onlyCall(t)
@@ -1760,7 +1782,7 @@ func TestPollVendorAccountDeviceConnectDiscoversTheRealModels(t *testing.T) {
 	if connected, err := svc.PollVendorAccountDeviceConnect(context.Background(), ownerToken(), acc.ID); err != nil || !connected {
 		t.Fatalf("poll = (%v, %v), want (true, nil)", connected, err)
 	}
-	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"gpt-6-luna"}) {
+	if got := gatewayModels(storedModels(t, routeStore, acc.ID)); !reflect.DeepEqual(got, []string{"gpt-6-luna", "gpt-image-2"}) {
 		t.Fatalf("stored gateway models = %v, want the discovered model", got)
 	}
 	call := fake.onlyCall(t)

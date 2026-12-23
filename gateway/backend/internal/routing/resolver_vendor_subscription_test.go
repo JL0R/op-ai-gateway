@@ -342,6 +342,7 @@ var vendorSubscriptionTargetMayBeZero = map[string]bool{
 	"VendorGroupID":               true, // set only by the group resolver after it picks a member; an account-built target never carries it
 	"DecisionsMode":               true, // a subscription target never serves the decision endpoints
 	"VendorDecisionModel":         true, // a subscription account serves no decision model (IsVendorDecisionModel)
+	"ViaCodexImageTarget":         true, // set only by resolveMappingOverride, never on a vendor target
 	"VendorSystemOneModel":        true, // only a Copilot decision row answers System One natively (IsVendorSystemOneModel)
 	"CopilotCompletions":          true, // only a Copilot completion row's target sets it (copilotCompletionsTarget)
 	"DecisionEmulated":            true, // a subscription target serves decisions only by emulation (#380), never on these chat shapes
@@ -371,6 +372,7 @@ var vendorSubscriptionOpenAITargetMayBeZero = map[string]bool{
 	"VendorGroupID":               true, // set only by the group resolver after it picks a member; an account-built target never carries it
 	"DecisionsMode":               true, // a subscription target never serves the decision endpoints
 	"VendorDecisionModel":         true, // a subscription account serves no decision model (IsVendorDecisionModel)
+	"ViaCodexImageTarget":         true, // set only by resolveMappingOverride, never on a vendor target
 	"VendorSystemOneModel":        true, // only a Copilot decision row answers System One natively (IsVendorSystemOneModel)
 	"CopilotCompletions":          true, // only a Copilot completion row's target sets it (copilotCompletionsTarget)
 	"DecisionEmulated":            true, // a subscription target serves decisions only by emulation (#380), never on these chat shapes

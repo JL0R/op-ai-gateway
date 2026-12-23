@@ -6654,6 +6654,14 @@ func TestConformanceMigration40ServiceAccountsRebuild(t *testing.T) {
 		if _, err := s.db.ExecContext(ctx, `alter table api_tokens add column agent_access text not null default 'none'`); err != nil {
 			t.Fatalf("reapply api_tokens.agent_access after migration40RawUp: %v", err)
 		}
+		// ...and v162's per-token Codex image target.
+		if _, err := s.db.ExecContext(ctx, `alter table api_tokens add column codex_image_target text not null default 'auto'`); err != nil {
+			t.Fatalf("reapply api_tokens.codex_image_target after migration40RawUp: %v", err)
+		}
+		// ...and v163's per-token Codex web search mode.
+		if _, err := s.db.ExecContext(ctx, `alter table api_tokens add column codex_search_mode text not null default 'auto'`); err != nil {
+			t.Fatalf("reapply api_tokens.codex_search_mode after migration40RawUp: %v", err)
+		}
 
 		// The token's OWN data survived the rebuild losslessly, via the NEW
 		// Go code path (TokenByID/scanToken, which now reads the rebuilt shape).

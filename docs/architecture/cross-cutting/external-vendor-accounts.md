@@ -699,8 +699,10 @@ decision endpoints carry (`isVendorDecisionRequest`, [ADR-100](../09-architectur
 (`isVendorImagesRequest`): the
 `openai_images` flavor with exactly the one capability its endpoint derives (`image` for
 `/v1/images/generations`, `image_edit` for `/v1/images/edits`). Only a GitHub Copilot
-account is asked for its rows then, and only a row that lists that images endpoint builds a
-target (§4.8); every other account is skipped, so an image never reaches another vendor.
+account or an OpenAI subscription account is asked for its rows then, and only a row that
+lists that images endpoint builds a target (§4.8 for Copilot, §4.2 *Subscription images* for
+the subscription's `gpt-image-2` row); every other account is skipped, so an image never
+reaches another vendor.
 The third is a **fill-in-the-middle request** (`isVendorCompletionsRequest`:
 `POST /v1/completions`, the `openai` flavor with exactly `[fim]`): only a GitHub Copilot
 completion row builds a target for it (§4.8), every other account's row fails closed, so FIM
@@ -1353,6 +1355,53 @@ decision read, and every answer says so.
 - **Not verified live** (§10): the Codex backend accepting `text.format` `json_schema` for `gpt-6-luna`, the shape of the answer text under
   it, and the token accounting.
 
+**Subscription images (`gpt-image-2`, [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough)).** Every OpenAI subscription account serves one
+synthetic image row, `gpt-image-2` (capabilities `image` and `image_edit`, flavor
+`openai_images`). It is not stored with the discovered rows (discovery never returns it, so
+a rediscovery cannot drop it); the portal adds it when it lists the account's models
+(`withOpenAISubscriptionImageRow`), and `routing.IsVendorImageModel` answers true for it as
+for a Copilot image row, so the vendor account's model list, the model offering,
+and the portal chat's image model choice (`/api/portal/models`) show it under the account's prefix
+rules, with no second code path. It is not listed in `/v1/models`, which carries the `openai` flavor only. The resolver admits the account for an `openai_images`
+request on that row only (`openAISubscriptionImageTarget`), so a request naming any other
+image model never reaches the account.
+
+- **Endpoints.** The target's endpoint is `https://chatgpt.com/backend-api/codex`, and the
+  images path is `/images/generations` or `/images/edits` under it (no `/v1`, like
+  `/responses`). Both requests are relayed by passthrough, the `model` rewritten and nothing
+  else; the backend answers `model: "gpt-image-2-codex"` and the answer is passed through,
+  `encrypted_edit_state` and `generation_id` included. Auth is the account's own
+  subscription path (bearer, refresh, `chatgpt-account-id`).
+- **No client header goes upstream.** The gateway sends the bearer, `chatgpt-account-id` and
+  its static subscription headers (`originator: codex_cli_rs`, `OpenAI-Beta:
+  responses=experimental`) and nothing the client sent: the backend needs none of Codex's
+  own headers (`version`, `x-codex-image-turn-id`, `x-codex-turn-metadata`), and
+  `Authorization`, `x-openai-actor-authorization` and cookies are never forwarded.
+- **Edits.** `/v1/images/edits` accepts `application/json` for this target (Codex's body, see
+  [API Compatibility & Inference §3.5](compatibility-and-inference.md#35-openai-images-edits)),
+  relayed unchanged apart from the model. A multipart edit is converted to that JSON shape
+  (each image becomes a data URL; `model`, `prompt`, `size`, `quality`, `background`, `n` and
+  `output_format` are copied; the mask is dropped, as for Copilot).
+- **Rate-limit headers and the snapshot.** The `x-codex-*` family on an image answer (with the
+  `x-codex-active-limit: imagegen_premium` family name as sent) is forwarded only to a token
+  with `send_usage_limits` that is entitled to the account's figures, gated exactly as on
+  subscription Responses passthrough (`forwardImageRateLimitHeaders`); `retry-after` and
+  `x-should-retry` are always forwarded. It is **not** recorded into the
+  account's usage snapshot or windows: those figures describe the `imagegen_premium` limit,
+  and recording them would overwrite the Responses snapshot (§5) the account's five-hour and
+  weekly display is built from.
+- **Usage.** One usage row per call, `billing_unit = image`, quantity the number of images in the answer (`setImagesBillingQuantity`), attributed to the
+  account like a subscription text call, with no token columns: the backend's own `usage`
+  object is not recorded (the billing unit and the token columns are exclusive,
+  [ADR-041](../09-architecture-decisions.md#adr-041--a-billable-measure-is-a-unit-quantity-pair-never-a-scalar)(b)).
+- **Routing.** The name routes like any model name of the account: routing order and vendor
+  account group member order apply. The image relays (`relayImages`, `relayImageEdit`) do not
+  fail over to another group member: a member's 429 reaches the client.
+- **Per-token target.** A token's `codex_image_target` can send the bare `gpt-image-2` to a
+  local image mapping instead, or turn it off, so the account's row serves only a token on
+  `auto` ([Security, Authentication & Authorization §4](security-auth-rbac.md#codex-image-target-per-token),
+  [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough)).
+
 ### 4.3 Credential resolution at the edge
 
 For a subscription target, `subscriptionAuthCtx` resolves (and refreshes, §3.4)
@@ -1755,8 +1804,8 @@ is routed for. A decision row is a vendor decision model by its endpoints
 (`IsVendorOpenAIDecisionsModel` for `/v1/decisions`, `IsVendorSystemOneModel` for
 `/v1/systemone`), not by the OpenAI allowlist, and the resolver sets the matching
 verdict mark (`VendorDecisionModel` or `VendorSystemOneModel`) from which the decision
-handlers pick passthrough or translate. Only Copilot accounts serve images on the
-vendor path.
+handlers pick passthrough or translate. Only Copilot accounts and OpenAI subscription
+accounts serve images on the vendor path.
 
 **Completion models (ghost text).** Discovery also keeps the enabled
 `capabilities.type: "completion"` models; they list no `supported_endpoints`, so the
@@ -2801,7 +2850,7 @@ from the principal limiter's energy `CostBudget`, which is unchanged.
 | `budget` | an admin, on a user or a service | what the principal spends on **any** vendor account | four `principal_limits` columns (`vendor_cost_budget`, `_currency`, `_period`, `vendor_cost_tolerance_pct`) |
 | `total` | the account's owner or a co-manager | the account's spend by **every** principal, the owner included | `vendor_account_cost_limits`, scope `total` |
 
-Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-161-migrations));
+Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-163-migrations));
 the account rows cascade with the account. Each limit has an `amount` above 0, a `currency`
 (`EUR` or `USD`, case-sensitive), a `period` (`day`, `week` or `month`, default `month`) and a
 `tolerance_pct` from 0 to 100 (default 10, and 0 is a hard cut). Anything else is
@@ -3989,7 +4038,7 @@ deliberate, named choice**, because `all: true` never covers a shared account (�
 
 The policy is the token's `vendor_access` (wire) / `vendor_provider_access`
 (column, a JSON string on `api_tokens`, migration 85;
-[Data Model](../reference/data-model.md#4-migration-history-161-migrations)):
+[Data Model](../reference/data-model.md#4-migration-history-163-migrations)):
 
 ```json
 { "all": false,

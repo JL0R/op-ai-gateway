@@ -37,6 +37,7 @@ const (
 	endpointDecisions                                   // /v1/decisions (OpenAI Decisions)
 	endpointRealtime                                    // /v1/realtime (OpenAI Realtime WebSocket; openai_audio flavor family)
 	endpointCompletions                                 // /v1/completions (OpenAI legacy completions, fill-in-the-middle only)
+	endpointAlphaSearch                                 // /v1/alpha/search (Codex web.run standalone web search)
 )
 
 // sessionInfo is the extractor result. ExplicitHeader is the raw
@@ -120,6 +121,9 @@ func extractClientSession(h http.Header, raw []byte, endpoint sessionEndpoint) s
 	case endpointCompletions:
 		// /v1/completions has no per-endpoint header signal either; see the
 		// fuller comment on sessionFromBody's completions case below.
+	case endpointAlphaSearch:
+		// /v1/alpha/search has no per-endpoint header signal (Codex sends no
+		// session header on it); see sessionFromBody's alpha-search case.
 	case endpointRealtime:
 		// /v1/realtime is a WebSocket upgrade: no body to read and no per-endpoint
 		// header signal; the explicit session header (step 1) still applies.
@@ -208,6 +212,11 @@ func sessionFromBody(raw []byte, endpoint sessionEndpoint) (id, source string) {
 		// prompt_cache_key and no metadata, and each completion is a one-shot
 		// call with no conversation to pin an affinity to. The explicit session
 		// header (step 1 of extractClientSession) still applies.
+	case endpointAlphaSearch:
+		// /v1/alpha/search carries no session signal: Codex's web.run request
+		// (id, model, input, commands, settings) has no prompt_cache_key and no
+		// metadata, and a search is a one-shot call with no conversation to pin
+		// an affinity to.
 	case endpointRealtime:
 		// /v1/realtime has no request body at all (a WebSocket upgrade), so there
 		// is no body signal to read.

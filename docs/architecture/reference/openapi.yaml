@@ -403,6 +403,13 @@ paths:
         Beyond those it answers the same statuses as every other inference
         path (429/402 from the principal limiter, 503 from the capacity queue
         or no healthy host), which this path-level spec does not enumerate.
+        The body may instead be `application/json` (Codex's shape: `model`,
+        `prompt`, `images` of 1 to 16 `{image_url}` data URLs or `{file_id}`);
+        an OpenAI subscription target (`gpt-image-2`) takes it as sent; any
+        other target gets it converted to multipart (data URLs decoded, a
+        `file_id` refused with 400 `images.edit_file_id_unsupported`).
+        `stream` is refused (400 `images.stream_unsupported`) in either shape.
+
         Alias: /openai/v1/images/edits.
       security: [{ bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/ImageEditForm' }
@@ -420,6 +427,109 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/alpha/search:
+    post:
+      tags: [inference]
+      summary: Codex standalone web search (web.run), answered by the OpenAI subscription or the gateway
+      description: >
+        Codex's `web.run` tool posts `{id, model, commands}` here and shows the
+        answer's `output` text to its model. Auth: a gateway bearer token with
+        scope `gateway:use` or `llm:invoke` (401/403 otherwise). The body is read
+        without a size cap, as on /v1/responses, and the inference deadlines are
+        lifted. Apart from 401/403 and a 400 for a body that is not JSON, the
+        search never answers an error status: every other outcome is 200 with an
+        `output` text. Who answers is the token's `codex_search_mode`: `off`
+        answers "Web search is switched off for this token."; `gateway` always
+        uses the token's hosted web search instance (`hosted_web_search_server_id`);
+        `auto` (the default) and `vendor` resolve the body's `model` with a
+        decision-only resolve and relay the body to the ChatGPT subscription
+        backend (`/backend-api/codex/alpha/search`, no client header forwarded)
+        only for an OpenAI subscription target the token may use, otherwise they
+        use the gateway's search. A 2xx vendor answer is relayed unchanged
+        (including `encrypted_output`); a vendor failure (non-2xx, transport
+        error, truncated or over 8 MiB answer) falls to the gateway's search.
+        For every request that is not `off`, the principal's rate limit, quota
+        and budget are checked first; a denial is 200 with "Web search is
+        unavailable: this token's usage limit is reached." (and a retry hint
+        when known) and writes no usage row. The gateway's search answers
+        `output` (headed `Search:`, `Page:` and `Find:`) and `results`
+        (`{type: "text_result", domain, ref_id, title, url, snippet}`, no
+        `encrypted_output`), limited to 5 queries and 3 fetches per request;
+        with no hosted web search instance it answers "Web search is not set up
+        for this token.". A vendor search writes a zero-token `openai_responses`
+        usage row with provider path `/alpha/search`.
+
+        Alias: /openai/v1/alpha/search.
+      security: [{ bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /openai/v1/alpha/search:
+    post:
+      tags: [inference]
+      summary: Alias of /v1/alpha/search
+      security: [{ bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/codex/features:
+    get:
+      tags: [inference]
+      summary: What Codex behind this token may be offered (image generation, web search)
+      description: >
+        Setup-time capability probe that gateway-connect asks before it writes
+        Codex's provider config. Auth: a gateway bearer token with scope
+        `gateway:use` or `llm:invoke` (401/403 otherwise); no session cookie and
+        no loopback auth. Always 200 for an authenticated caller:
+        `image_generation` is what a real `gpt-image-2` request on
+        /v1/images/generations from this token would get (the images endpoint's
+        inference gate, then a decision-only resolve), `web_search` is true
+        unless the token's `codex_search_mode` is `off`. Nothing is written (no
+        usage row, last-used model, limiter slot, parking or demand signal),
+        and admission and the vendor cost gate are not consulted. The probe
+        uses the caller's own request headers, so a server-override header sent
+        only on real image calls can make the answers differ. Returns nothing
+        beyond the two booleans.
+
+        Alias: /openai/v1/codex/features.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The features available to this token.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [image_generation, web_search]
+                properties:
+                  image_generation: { type: boolean }
+                  web_search: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '405': { description: 'Any method other than GET (Allow: GET).' }
+  /openai/v1/codex/features:
+    get:
+      tags: [inference]
+      summary: Alias of /v1/codex/features
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The features available to this token.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [image_generation, web_search]
+                properties:
+                  image_generation: { type: boolean }
+                  web_search: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '405': { description: 'Any method other than GET (Allow: GET).' }
   /v1/audio/speech:
     post:
       tags: [inference]
@@ -1920,6 +2030,9 @@ paths:
                         claude_code_usage_display: { type: boolean }
                         send_usage_limits: { type: boolean }
                         codex_model_switch_prompt: { type: boolean }
+                        codex_image_target: { type: string, description: 'auto, off or mapping:<id>: where requests for the bare model gpt-image-2 go.' }
+                        codex_image_target_active: { type: boolean, description: 'Read-only. False only when a mapping:<id> target no longer resolves for the token owner.' }
+                        codex_search_mode: { type: string, enum: [auto, gateway, vendor, off], description: "Who answers Codex's standalone web search." }
                         agent_access: { type: string, enum: [none, all, selected], description: 'Which agent templates the token may start sessions of (default none).' }
                         agent_template_ids: { type: array, items: { type: string }, description: 'The template selection for agent_access selected (kept while a template lapses).' }
                         vault_entry_ids: { type: array, items: { type: string }, description: "The vault entries the token's agent sessions may use." }
@@ -1998,6 +2111,29 @@ paths:
                     Let Codex offer the gpt-5.4-mini switch (the gateway
                     omits its own credits flags). Effective only with
                     send_usage_limits. Absent means off.
+                codex_image_target:
+                  type: string
+                  description: >
+                    Where this token's requests for the bare model gpt-image-2
+                    go: auto (ordinary name resolution), off (404
+                    routing.no_model_route) or mapping:<id> (one local image
+                    mapping). Absent keeps the stored value on update and means
+                    auto on create; an empty string returns it to auto. A
+                    changed mapping:<id> must be reachable by the token's
+                    owner (400 token.codex_image_mapping_invalid); anything
+                    else is 400 token.codex_image_target_invalid. Not gated.
+                codex_search_mode:
+                  type: string
+                  enum: [auto, gateway, vendor, off]
+                  description: >
+                    Who answers Codex's standalone web search
+                    (/v1/alpha/search) for this token: auto (the OpenAI
+                    subscription for a model the token may use, the gateway's
+                    own search otherwise), gateway, vendor (the subscription,
+                    falling back to the gateway's search without one) or off.
+                    Absent keeps the stored value on update and means auto on
+                    create; an empty string returns it to auto. Anything else is
+                    400 token.codex_search_mode_invalid. Not gated.
                 agent_access:
                   type: string
                   enum: [none, all, selected]
@@ -2095,6 +2231,29 @@ paths:
                   description: >
                     Replaces the stored flag when present (true or false);
                     absent keeps it. Effective only with send_usage_limits.
+                codex_image_target:
+                  type: string
+                  description: >
+                    Where this token's requests for the bare model gpt-image-2
+                    go: auto (ordinary name resolution), off (404
+                    routing.no_model_route) or mapping:<id> (one local image
+                    mapping). Absent keeps the stored value on update and means
+                    auto on create; an empty string returns it to auto. A
+                    changed mapping:<id> must be reachable by the token's
+                    owner (400 token.codex_image_mapping_invalid); anything
+                    else is 400 token.codex_image_target_invalid. Not gated.
+                codex_search_mode:
+                  type: string
+                  enum: [auto, gateway, vendor, off]
+                  description: >
+                    Who answers Codex's standalone web search
+                    (/v1/alpha/search) for this token: auto (the OpenAI
+                    subscription for a model the token may use, the gateway's
+                    own search otherwise), gateway, vendor (the subscription,
+                    falling back to the gateway's search without one) or off.
+                    Absent keeps the stored value on update and means auto on
+                    create; an empty string returns it to auto. Anything else is
+                    400 token.codex_search_mode_invalid. Not gated.
                 agent_access:
                   type: string
                   enum: [none, all, selected]
@@ -9365,6 +9524,35 @@ components:
               output_compression:
                 type: integer
                 description: Compression of a jpeg output.
+        application/json:
+          schema:
+            type: object
+            required: [model, prompt, images]
+            description: >
+              Codex's edit body. An OpenAI subscription target
+              (`gpt-image-2`) takes it as sent (`size`, `quality`,
+              `background`, `output_format`, `n` reach the backend
+              unchanged); any other target gets it converted to multipart
+              (data URLs decoded, a `file_id` refused with 400
+              `images.edit_file_id_unsupported`).
+            properties:
+              model: { type: string }
+              prompt: { type: string }
+              images:
+                type: array
+                minItems: 1
+                maxItems: 16
+                items:
+                  type: object
+                  description: >
+                    Exactly one of `image_url` (a base64 data URL of a PNG,
+                    JPEG or WebP image) and `file_id`.
+                  properties:
+                    image_url: { type: string }
+                    file_id: { type: string }
+              stream:
+                type: boolean
+                description: Refused when true (400 `images.stream_unsupported`).
     SpeechRequest:
       required: true
       description: >
@@ -10515,6 +10703,18 @@ components:
         decisions_emulation: { type: boolean }
         send_usage_limits: { type: boolean }
         codex_model_switch_prompt: { type: boolean }
+        codex_image_target:
+          type: string
+          description: auto, off or mapping:<id>; see the create request.
+        codex_search_mode:
+          type: string
+          enum: [auto, gateway, vendor, off]
+          description: Who answers Codex's standalone web search; see the create request.
+        codex_image_target_active:
+          type: boolean
+          description: >
+            Read-only. False only when a mapping:<id> target no longer resolves
+            for the token's owner (the value is kept, not cleared).
     UpdateMappingRequest:
       type: object
       description: >
@@ -10617,6 +10817,12 @@ components:
         decisions_emulation: { type: boolean }
         send_usage_limits: { type: boolean }
         codex_model_switch_prompt: { type: boolean }
+        codex_image_target:
+          type: string
+          description: auto, off or mapping:<id>; "" on update returns to auto.
+        codex_search_mode:
+          type: string
+          description: auto, gateway, vendor or off; "" on update returns to auto.
     TokenVendorAccess:
       type: object
       description: >

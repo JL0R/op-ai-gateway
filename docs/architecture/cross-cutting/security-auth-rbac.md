@@ -362,6 +362,70 @@ header on any path, only the status codes, `Retry-After`, `X-Should-Retry`, the 
 `x-codex-promo-message`. `codex_model_switch_prompt` counts only together with `send_usage_limits`. Claude Code needs the
 token format and `send_usage_limits`; Codex needs only the switch. Migration 112 switched `send_usage_limits` on for user tokens that already had the token format.
 
+#### Codex image target per token
+
+Codex's built-in image tool always asks for the bare model `gpt-image-2`, so a token cannot name a
+local image model through it. Every user and service token therefore carries `codex_image_target`
+(`api_tokens`, [migration 162](../reference/data-model.md#4-migration-history-163-migrations)):
+`auto` (the default and the value every earlier token holds), `off`, or `mapping:<id>`
+([ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough)). It is an ordinary, **non-gated** setting: it changes where the token's own
+image requests go and widens no access, so any editor may set it (it is not a
+`principalMayManageTokenSetting` field).
+
+- **Effect.** Only an images request for exactly `gpt-image-2` reads it, in the shared
+  `inferenceGate`. `auto` resolves the name like any model. `off` is 404 `routing.no_model_route`
+  with no usage row. `mapping:<id>` serves the request from that local image mapping and wins over
+  the token's model override and server override; the request is judged as a direct one, so a
+  locked model stays unreachable, and a service token's allowlist is judged against the mapping's
+  own model name. An unauthorized server-override header is still refused 403.
+  [API Compatibility & Inference §3.5 item 8](compatibility-and-inference.md#35-openai-images-edits)
+  describes the request path and the body adaptation.
+- **Save-time validation.** The shape is always checked (`400 token.codex_image_target_invalid`).
+  A **changed** `mapping:<id>` must be reachable by the token's own principal (its owner, or its
+  service), never by the caller saving it: the mapping, its application and its server are
+  active, resource-group provisioning allows the server, the application serves `openai_images`,
+  the mapping's `image` capability is `yes`, the model is not locked, and for a service token the
+  model is on the service allowlist (`400 token.codex_image_mapping_invalid`). Server health is
+  not read, so the setting does not flicker with a flapping host. Writing the stored value back
+  unchanged is accepted even when it has lapsed, so a rename never fails. `""` returns to `auto`.
+- **Lapsing.** The token DTO returns the value as stored plus `codex_image_target_active`, false
+  while a `mapping:<id>` no longer resolves for the principal. A lapsed value is never cleared or
+  replaced: the request path re-checks the same rules (`resolveMappingOverride`) and a lapsed
+  mapping is no-route, not another model. One predicate (`codexImageMappingUsable`) serves the
+  save check and the active flag; routing, which cannot import the portal, keeps its twin in step
+  by tests on both sides.
+- **Service tokens.** The portal's picker lists the mappings the **editor** can reach, but the
+  backend validates against the token's owner (the service), so a delegate cannot point a service
+  token at a model the service itself could not use; a choice the editor sees that the service
+  cannot reach is refused with `token.codex_image_mapping_invalid`.
+- **Portal.** The token dialog of user and service tokens has a "Codex image generation" select
+  (`TokenCodexImageField`): Automatic, Off, and one entry per image mapping the editor can see
+  (a model with a `yes` image verdict on a server the editor's provisioning reaches). A stored
+  mapping that is no longer active stays selectable under its stored value and is marked "not
+  active", so saving the dialog sends it back unchanged. The two refusals have their own labels.
+
+#### Codex web search mode per token
+
+Codex's standalone web search (`POST /v1/alpha/search`, [MCP Gateway §19](mcp-gateway.md#19-codex-standalone-web-search)) is
+answered by the OpenAI subscription backend or by the gateway's own search, as the token's `codex_search_mode` says
+(`api_tokens`, [migration 163](../reference/data-model.md#4-migration-history-163-migrations); [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3):
+`auto` (the default and the value every earlier token holds; a stored empty value is read as `auto`), `gateway`, `vendor` or `off`. It is an
+ordinary, **non-gated** setting like `codex_image_target`: it widens no access, because the vendor path needs a
+subscription account the token may already use and the gateway path needs the token's own hosted web search instance,
+so any editor may set it.
+
+- **Effect.** `off` answers every search with a 200 "switched off" line. `gateway` always uses the gateway's search and never
+  resolves the model. `auto` and `vendor` resolve the body's model without side effects and send the search to the vendor only for
+  an OpenAI subscription target the token may use; every other outcome is the gateway's search. No client header is forwarded to
+  the vendor.
+- **Admission and the never-4xx rule.** Authentication and scope are the usual 401/403; the principal's rate limit, quota and
+  budget are checked for every request that is not `off`, and a denial is a 200 text answer ("usage limit is reached", with an
+  optional retry hint) with no usage row. Nothing in the search itself answers 4xx or 5xx except a body that is not JSON (400).
+- **Save-time validation.** The value is a closed enum: anything else is `400 token.codex_search_mode_invalid`; `""` on update
+  returns to `auto`, an absent field keeps the stored value.
+- **Portal.** The token dialog of user and service tokens has a "Codex web search" select (`TokenCodexSearchField`): Automatic,
+  Gateway, OpenAI, Off.
+
 #### MCP access per token
 
 Every user and service token carries `mcp_access`: `none` (the default, also for every token that existed before the

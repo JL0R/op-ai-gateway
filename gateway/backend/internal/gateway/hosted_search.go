@@ -176,13 +176,44 @@ func (s *Server) hostedSearchFor(ctx context.Context, token auth.Token, target r
 	if hostedNativeVendor(target, flavor) {
 		return nil, false
 	}
-	inactive := func(reason string, err error) (*hostedSearch, bool) {
+	server, _, ok := s.hostedSearchServer(ctx, token)
+	if !ok {
+		return nil, false
+	}
+	limit := hostedMaxSearches
+	if spec.MaxUses > 0 && spec.MaxUses < limit {
+		limit = spec.MaxUses
+	}
+	return &hostedSearch{
+		server:      server,
+		spec:        spec,
+		maxSearches: limit,
+		extra:       hostedClientFilters(spec),
+		flavor:      flavor,
+		principal:   mcpgw.Principal{Token: token},
+		injected:    map[string]bool{},
+	}, true
+}
+
+// hostedSearchServer finds the web search instance token names: the MCP module
+// must be on and the instance granted to the token's principal, enabled and a
+// built-in web search server. It is the part of hostedSearchFor that does not
+// depend on a request or a target, so Codex's standalone search (which has
+// neither) uses the same instance and the same checks. When the instance is not
+// in force the string is the reason, also logged as hosted_web_search.inactive
+// (a token that names no instance is not "set but not in force" and logs
+// nothing); a read error counts as not in force (fail closed).
+func (s *Server) hostedSearchServer(ctx context.Context, token auth.Token) (routing.McpServer, string, bool) {
+	if token.HostedWebSearchServerID == "" {
+		return routing.McpServer{}, "not_configured", false
+	}
+	inactive := func(reason string, err error) (routing.McpServer, string, bool) {
 		args := []any{"code", hostedInactiveCode, "reason", reason, "token_id", token.ID, "server_id", token.HostedWebSearchServerID}
 		if err != nil {
 			args = append(args, "error", err)
 		}
 		slog.InfoContext(ctx, "hosted web search inactive; the request runs without it", args...)
-		return nil, false
+		return routing.McpServer{}, reason, false
 	}
 	if s.mcp == nil || s.mcpDirectory == nil {
 		return inactive("mcp_unavailable", nil)
@@ -207,19 +238,7 @@ func (s *Server) hostedSearchFor(ctx context.Context, token auth.Token, target r
 	if granted[i].Kind != mcpconf.KindWebSearch {
 		return inactive("kind_invalid", nil)
 	}
-	limit := hostedMaxSearches
-	if spec.MaxUses > 0 && spec.MaxUses < limit {
-		limit = spec.MaxUses
-	}
-	return &hostedSearch{
-		server:      granted[i],
-		spec:        spec,
-		maxSearches: limit,
-		extra:       hostedClientFilters(spec),
-		flavor:      flavor,
-		principal:   mcpgw.Principal{Token: token},
-		injected:    map[string]bool{},
-	}, true
+	return granted[i], "", true
 }
 
 // hostedNativeVendor reports whether target is the vendor that serves the

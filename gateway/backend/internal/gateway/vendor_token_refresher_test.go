@@ -302,7 +302,7 @@ func TestModelsRefreshEndpointRefreshesAnExpiredSubscriptionTokenThroughTheGatew
 	if body.Refresh.Status != portal.VendorRefreshOK || body.Refresh.Discovered != 2 {
 		t.Fatalf("refresh = %+v, want ok / 2", body.Refresh)
 	}
-	wantModels := []string{"chatgpt/gpt-6-luna", "chatgpt/gpt-6.1-sol"}
+	wantModels := []string{"chatgpt/gpt-6-luna", "chatgpt/gpt-6.1-sol", "chatgpt/gpt-image-2"}
 	var gotModels []string
 	for _, m := range body.Account.Models {
 		gotModels = append(gotModels, m.GatewayModel)

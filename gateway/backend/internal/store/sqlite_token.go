@@ -53,8 +53,8 @@ func (s *SQLiteStore) CreatePlainToken(ctx context.Context, token TokenRecord, s
 			last_used_model, unknown_model_redirect, unknown_model_redirect_blocked, unknown_model_fallback,
 			vendor_provider_access, claude_model_aliases, claude_effort_compatibility,
 			decisions_confidence_normalize, claude_code_usage_display,
-			send_usage_limits, codex_model_switch_prompt, decisions_emulation, mcp_access, hosted_web_search_server_id, agent_access
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			send_usage_limits, codex_model_switch_prompt, decisions_emulation, mcp_access, hosted_web_search_server_id, agent_access, codex_image_target, codex_search_mode
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		token.ID,
 		nullableTokenRef(token.UserID),
 		token.Name,
@@ -90,6 +90,8 @@ func (s *SQLiteStore) CreatePlainToken(ctx context.Context, token TokenRecord, s
 		normalizeMcpAccess(token.McpAccess),
 		token.HostedWebSearchServerID,
 		normalizeAgentAccess(token.AgentAccess),
+		normalizeCodexImageTarget(token.CodexImageTarget),
+		normalizeCodexSearchMode(token.CodexSearchMode),
 	)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
@@ -126,7 +128,7 @@ const tokenColumns = `id, coalesce(user_id,''), name, secret_hash, secret_prefix
 		coalesce(service_id,''), kind, coalesce(project_id,''), server_override, server_override_force_unreachable,
 		last_used_model, unknown_model_redirect, unknown_model_redirect_blocked, unknown_model_fallback,
 		vendor_provider_access, claude_model_aliases, claude_effort_compatibility, decisions_confidence_normalize,
-		claude_code_usage_display, send_usage_limits, codex_model_switch_prompt, decisions_emulation, mcp_access, hosted_web_search_server_id, agent_access`
+		claude_code_usage_display, send_usage_limits, codex_model_switch_prompt, decisions_emulation, mcp_access, hosted_web_search_server_id, agent_access, codex_image_target, codex_search_mode`
 
 func (s *SQLiteStore) TokenByID(ctx context.Context, id string) (TokenRecord, error) {
 	row := s.queryRow(ctx, `
@@ -238,14 +240,15 @@ func (s *SQLiteStore) UpdateTokenMetadata(ctx context.Context, token TokenRecord
 			server_override = ?, server_override_force_unreachable = ?,
 			unknown_model_redirect = ?, unknown_model_redirect_blocked = ?, unknown_model_fallback = ?,
 			vendor_provider_access = ?, claude_model_aliases = ?, claude_effort_compatibility = ?, decisions_confidence_normalize = ?,
-			send_usage_limits = ?, codex_model_switch_prompt = ?, decisions_emulation = ?, mcp_access = ?, hosted_web_search_server_id = ?, agent_access = ?
+			send_usage_limits = ?, codex_model_switch_prompt = ?, decisions_emulation = ?, mcp_access = ?, hosted_web_search_server_id = ?, agent_access = ?, codex_image_target = ?, codex_search_mode = ?
 		where id = ?`,
 		token.Name, token.Scopes, token.Status, token.UpdatedAt, token.ModelOverride, token.ModelOverrideMap, token.LogCommunication, token.Secret, nullableTokenRef(token.ProjectID),
 		token.ServerOverride, token.ServerOverrideForceUnreachable,
 		token.UnknownModelRedirect, token.UnknownModelRedirectBlocked, token.UnknownModelFallback,
 		token.VendorProviderAccess, token.ClaudeModelAliases, token.ClaudeEffortCompatibility, token.DecisionsConfidenceNormalize,
 		token.SendUsageLimits, token.CodexModelSwitchPrompt, token.DecisionsEmulation, normalizeMcpAccess(token.McpAccess),
-		token.HostedWebSearchServerID, normalizeAgentAccess(token.AgentAccess),
+		token.HostedWebSearchServerID, normalizeAgentAccess(token.AgentAccess), normalizeCodexImageTarget(token.CodexImageTarget),
+		normalizeCodexSearchMode(token.CodexSearchMode),
 		token.ID)
 	if err != nil {
 		if s.dl.isUniqueViolation(err) {
@@ -411,6 +414,8 @@ func (s *SQLiteStore) resolveBearer(ctx context.Context, header string) (auth.To
 		DecisionsEmulation:             record.DecisionsEmulation,
 		McpAccess:                      record.McpAccess,
 		AgentAccess:                    record.AgentAccess,
+		CodexImageTarget:               record.CodexImageTarget,
+		CodexSearchMode:                record.CodexSearchMode,
 		HostedWebSearchServerID:        record.HostedWebSearchServerID,
 	}, nil
 }
@@ -537,6 +542,8 @@ func scanToken(row rowScanner) (TokenRecord, error) {
 		&token.McpAccess,
 		&token.HostedWebSearchServerID,
 		&token.AgentAccess,
+		&token.CodexImageTarget,
+		&token.CodexSearchMode,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TokenRecord{}, ErrNotFound
@@ -587,4 +594,30 @@ func normalizeAgentAccess(v string) string {
 		return auth.AgentAccessNone
 	}
 	return v
+}
+
+// normalizeCodexImageTarget stores an unset or unrecognised codex_image_target as
+// the default auto, so the column never holds an empty string or a value the
+// routing layer would have to second-guess. Only auto, off and mapping:<id> with a
+// non-blank id pass; the portal validates a request before it gets here, so this
+// guards the other writers.
+func normalizeCodexImageTarget(v string) string {
+	if v == "off" || v == "auto" {
+		return v
+	}
+	if id, ok := strings.CutPrefix(v, "mapping:"); ok && id != "" && strings.TrimSpace(id) == id {
+		return v
+	}
+	return "auto"
+}
+
+// normalizeCodexSearchMode stores an unset or unrecognised codex_search_mode as
+// the default auto. Only auto, gateway, vendor and off pass; the portal validates
+// a request before it gets here, so this guards the other writers.
+func normalizeCodexSearchMode(v string) string {
+	switch v {
+	case "auto", "gateway", "vendor", "off":
+		return v
+	}
+	return "auto"
 }

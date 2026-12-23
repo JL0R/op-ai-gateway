@@ -223,7 +223,7 @@ These are deliberate design decisions; keep them when simplifying.
 - **Call record.** Every `tools/call` the gateway dispatches or refuses itself, on the endpoint or
   in-process, writes one `mcp_tool_calls` row ([Data Model](../reference/data-model.md#mcp-gateway)): `server_id`, `server_slug`, `tool`,
   the principal (`user_id` or `service_id`, `token_id`, `project_id`, the OAuth client), `endpoint`
-  (`aggregate`, `server`, `chat`, `hosted_responses`, `hosted_messages`), `duration_ms`, `outcome`
+  (`aggregate`, `server`, `chat`, `hosted_responses`, `hosted_messages`, `codex_alpha_search` ([§19](#19-codex-standalone-web-search): Codex's standalone search, recorded without a client name or version)), `duration_ms`, `outcome`
   and `error_code`, and the client's name and version (cut to 64 bytes).
 
   | Outcome | When | `error_code` |
@@ -547,7 +547,7 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 
 ## 10. Hosted web search: the token setting
 
-Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-161-migrations)):
+Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-163-migrations)):
 the id of one built-in web search server, empty = off. It is stored without a foreign key and is independent of the
 token's `mcp_access`. Saving a changed value requires an enabled, granted server of kind `builtin_web_search`
 (`token.mcp_server_not_granted` / `token.hosted_web_search_kind_invalid`, both 400, on create and update of user and
@@ -889,7 +889,7 @@ The client's own credential (API token or OAuth token) never reaches the contain
   stays editable, and the workload document fails to derive rather than emit its container without
   the `OP_GATEWAY_*` environment.
 - **Keys.** ES256 (P-256) keys in `mcp_signing_keys` ([migration
-  150](../reference/data-model.md#4-migration-history-161-migrations)); the PKCS#8 PEM is sealed
+  150](../reference/data-model.md#4-migration-history-163-migrations)); the PKCS#8 PEM is sealed
   (`enc:`, [Security §13](security-auth-rbac.md#13-secrets-at-rest)), the public half is stored as JWK
   JSON, and the key id is the RFC 7638 thumbprint. `activate_at` is when a key starts signing; the first
   key is created when a `jwt` server first needs one. **Scheduled rotation** (a daily check,
@@ -1568,3 +1568,77 @@ An agent reaches `/mcp` with its **run token** (`opagt_…`, [Agent Workloads §
   deadline; if the agent drops the request, the card is withdrawn in every frontend.
 - **Unchanged:** servers with `approval: auto`, every call outside an agent session, and the portal chat's own
   loop ([§16.3](#163-approval)).
+
+## 19. Codex standalone web search
+
+Codex's own `web.run` tool does not use the hosted Responses `web_search` of [§11](#11-hosted-web-search-the-loop-codex):
+it posts a JSON body (`id`, `model`, `commands`) to `POST /v1/alpha/search` (alias `/openai/v1/alpha/search`) and
+shows the answer's `output` text to its model. The gateway serves that endpoint itself, either by relaying it to the
+OpenAI subscription backend or by answering it with the token's web search instance
+([ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3). It is a separate path from the hosted loop: no model is called, and
+the `codex_search_mode` token setting ([Security §4](security-auth-rbac.md#codex-web-search-mode-per-token)) decides who
+answers.
+
+### 19.1 The endpoint
+
+- **Auth.** A gateway token with scope `gateway:use` or `llm:invoke`. The body is read without a size cap, as on
+  `/v1/responses` (a `web.run` body can carry an image), and the inference read/write deadlines are lifted.
+- **Never a 4xx for the search itself.** The only error statuses are 401/403 (authentication, scope) and 400 for a body
+  that is not JSON. Every other outcome is `200` with `{"output": "<text>", "results": [...]}` (`results` is empty on every refusal), because Codex shows a refusal to its model as
+  an error of the tool call and a 4xx would break the turn. A body that is JSON but unreadable as a search request
+  (gateway path) answers a 200 line saying so.
+- **Mode `off`.** `200` "Web search is switched off for this token."; nothing else runs.
+- **Admission.** For every request that is not `off`, before either path answers, the principal's rate limit, quota and budget are
+  evaluated. A denial answers `200` "Web search is unavailable: this token's usage limit is reached." with
+  " Try again in N s." appended when the limiter knows the wait. Like the other admission denials it writes no usage row.
+
+### 19.2 Who answers
+
+| Mode | Decision |
+|---|---|
+| `gateway` | The gateway's search. The model is never resolved. |
+| `off` | The "switched off" line. |
+| `auto` (default), `vendor` | The body's `model` is resolved with a decision-only resolve (`CheckOnly`: no queue wait, no scale-out demand, no dispatch mark) through the shared inference gate. Only a target that is an **OpenAI subscription** account the token may use goes to the vendor. Any resolution failure (no model, unknown, not allowed, no subscription) goes to the gateway search. |
+
+`vendor` therefore differs from `auto` only in being stated: with no subscription it also falls to the gateway search
+rather than failing. An API-key OpenAI account or a Copilot target, and every local model, are answered by the gateway
+search too: the backend's search endpoint exists only on the subscription backend. This bounds ADR-168's "the vendor
+searches for an OpenAI target" to the subscription.
+
+### 19.3 The vendor path
+
+The raw body is relayed to `https://chatgpt.com/backend-api/codex/alpha/search` with the subscription's bearer,
+`chatgpt-account-id` and the gateway's static subscription headers only; no client header is forwarded (never
+`Authorization`, `x-openai-actor-authorization` or cookies). The answer is **held** (capped at 8 MiB) and relayed
+unchanged when it is a complete 2xx, `encrypted_output` included. A non-2xx answer, a transport error, a body cut off
+mid-transfer or an oversize answer (`provider.response_too_large`) is discarded and the request **falls to the gateway
+search**: Codex never sees a vendor error. There is no vendor failover and no reselect.
+
+*Usage.* A successful vendor search writes one zero-token usage row on the vendor account: API flavor `openai_responses`,
+`provider_path` `/alpha/search`, status `ok`, no token counts and no billing unit (the answer states no usage). It is a token-metered row (empty `billing_unit`) with zero counts, so it is counted as a request in Activity and in the
+statistics' request totals and per-account counts (the usage aggregation counts every row), and adds zero to every token total and to cost. A failed vendor attempt writes the
+same row as an `error` with the failure's code, then the gateway search answers. The account's rate-limit snapshot and
+windows are never touched: the answer carries no Codex figures, and no `x-codex-*` header is forwarded.
+
+### 19.4 The gateway path
+
+It uses the token's hosted web search instance (`hosted_web_search_server_id`, an enabled `builtin_web_search` server
+granted to the principal, [§10](#10-hosted-web-search-the-token-setting)), calling its `web_search` and `web_fetch` through
+`mcpgw.Gateway.CallServerTool`, so the instance's provider, domain filter, public-address rule, rate limit and call record
+apply. With none in force the answer is "Web search is not set up for this token." with an empty `results`.
+
+- **Bounds.** At most 5 queries and 3 fetches per request; `open` and `find` share the fetch budget. Past a cap the
+  output says how many were run; a request with no command at all gets a line saying so.
+- **Mapping.** `search_query` becomes `web_search`: `recency` (days) becomes freshness `day` (up to 1), `week` (7),
+  `month` (31) or `year` (366), none beyond; `domains` becomes an extra allowlist filter. `open` becomes `web_fetch` of the
+  `ref_id`, which is the URL of an earlier result or a plain URL; `lineno` is ignored. `find` fetches the page (up to
+  50,000 characters, the tool's maximum) and returns up to 20 lines that contain the pattern, case-insensitively, with a
+  note when the page was cut. Any other command gets a "not supported" line.
+- **Output.** `output` is text under `Search:`, `Page:` and `Find:` headings; `results` lists the search hits. Each is
+  `{type: "text_result", domain, ref_id: <url>, title, url, snippet}`; the gateway sets no `encrypted_output`. A tool error
+  (a refused address, a rate limit, a fetch failure) becomes a line of the output, never an HTTP error. All fetching goes
+  through `web_fetch`'s guards.
+- **Record.** Each call is an `mcp_tool_calls` row with endpoint `codex_alpha_search`, and without the client's name or
+  version (the request carries no product header).
+- **Untrusted text.** Fetched page text reaches the model unescaped, the same exposure as the hosted search loop
+  ([§11.3](#113-what-codex-sees)).

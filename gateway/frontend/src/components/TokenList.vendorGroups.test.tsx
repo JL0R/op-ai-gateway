@@ -76,6 +76,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       serverModels: vi.fn(async () => []),
       updateChatSettings: vi.fn(),
       usableVendorAccounts: vi.fn(async () => ({ data: [] })),
+      modelServers: vi.fn(async () => []),
       vendorAccountGroups: vi.fn(async () => ({ groups: opts.groups ?? [makeGroup()] })),
     };
     render(

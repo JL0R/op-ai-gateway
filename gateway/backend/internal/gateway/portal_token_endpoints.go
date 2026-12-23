@@ -120,6 +120,10 @@ func (s *Server) handlePortalTokens(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusForbidden, apierror.Response(portal.CodePrincipalForbidden, notAllowedMsg, ""))
 				return
 			}
+			if row, ok := matchCodexTokenErr(err); ok {
+				writeJSON(w, row.status, apierror.Response(row.code, row.msg, ""))
+				return
+			}
 			if row, ok := matchAgentTokenErr(err); ok {
 				writeJSON(w, row.status, apierror.Response(row.code, row.msg, ""))
 				return
@@ -253,7 +257,7 @@ func (s *Server) handlePortalTokenRotate(w http.ResponseWriter, r *http.Request,
 // (service.token_not_found) and writeProjectError (token.not_found), and
 // store.ErrNotFound maps to a different code in other mappers -- both must
 // stay here.
-var portalTokenErrRows = slices.Concat(agentTokenErrRows, []errRow{
+var portalTokenErrRows = slices.Concat(agentTokenErrRows, codexTokenErrRows, []errRow{
 	{err: portal.ErrTokenNameRequired, status: http.StatusBadRequest, code: "portal.token_name_required", msg: "token name is required"},
 	{err: portal.ErrTokenNameConflict, status: http.StatusConflict, code: "portal.token_name_conflict", msg: "token name already exists"},
 	{err: portal.ErrTokenScopeInvalid, status: http.StatusBadRequest, code: "portal.token_scope_invalid", msg: "token scope is invalid"},
@@ -283,6 +287,24 @@ var agentTokenErrRows = []errRow{
 	{err: portal.ErrVaultEntryNotUsable, status: http.StatusBadRequest, code: "vault.entry_not_usable", msg: "a selected vault entry is not usable by the token owner"},
 	{err: portal.ErrVaultNameAmbiguous, status: http.StatusBadRequest, code: "vault.name_ambiguous", msg: "the selected vault entries include two with the same name"},
 	{err: portal.ErrAgentsModuleDisabled, status: http.StatusConflict, code: codeAgentsModuleDisabled, msg: msgAgentsModuleDisabled},
+}
+
+// codexTokenErrRows are the refusals of a token's two Codex settings,
+// codex_search_mode and codex_image_target; user
+// and service tokens share them.
+var codexTokenErrRows = []errRow{
+	{err: portal.ErrTokenCodexSearchModeInvalid, status: http.StatusBadRequest, code: "token.codex_search_mode_invalid", msg: "codex_search_mode must be auto, gateway, vendor or off"},
+	{err: portal.ErrTokenCodexImageTargetInvalid, status: http.StatusBadRequest, code: "token.codex_image_target_invalid", msg: "codex_image_target must be auto, off or mapping:<id>"},
+	{err: portal.ErrTokenCodexImageMappingInvalid, status: http.StatusBadRequest, code: "token.codex_image_mapping_invalid", msg: "codex_image_target must name an image mapping the token owner can use"},
+}
+
+func matchCodexTokenErr(err error) (errRow, bool) {
+	for _, row := range codexTokenErrRows {
+		if errors.Is(err, row.err) {
+			return row, true
+		}
+	}
+	return errRow{}, false
 }
 
 func matchAgentTokenErr(err error) (errRow, bool) {

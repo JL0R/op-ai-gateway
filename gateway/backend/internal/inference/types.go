@@ -277,7 +277,14 @@ type Request struct {
 	// any token model override rewrote Model. Recorded on the usage event so
 	// the activity list can show the pre-override name (issue #7).
 	RequestedModel string `json:"-"`
-	SessionID      string `json:"session_id,omitempty"`
+	// MappingOverrideID forces routing to exactly this model mapping (a token's
+	// codex_image_target mapping:<id> for Codex's gpt-image-2, set by the
+	// gateway). Like ServerOverrideID it short-circuits name resolution, and it
+	// wins over a server override: it is the token's explicit choice. The
+	// resolver re-checks the mapping on every request (resolveMappingOverride),
+	// so a mapping that lapsed is the normal no-route error, never another model.
+	MappingOverrideID string `json:"-"`
+	SessionID         string `json:"session_id,omitempty"`
 	// ClientSessionID is the best-effort session id EXTRACTED from the client's
 	// natural signal (explicit X-OP-AI-Gateway-Session-ID header, Codex session_id
 	// header / prompt_cache_key, Claude Code x-claude-code-session-id, portal chat

@@ -133,18 +133,23 @@ type ServiceTokenDTO struct {
 	McpServerIDs        []string          `json:"mcp_server_ids"`
 	McpEffectiveServers []McpServerRefDTO `json:"mcp_effective_servers"`
 	// The hosted web search setting, as on TokenDTO.
-	HostedWebSearchServerID string     `json:"hosted_web_search_server_id"`
-	HostedWebSearchActive   bool       `json:"hosted_web_search_active"`
-	ID                      string     `json:"id"`
-	ServiceID               string     `json:"service_id"`
-	Name                    string     `json:"name"`
-	SecretPrefix            string     `json:"secret_prefix"`
-	Status                  string     `json:"status"`
-	Scopes                  []string   `json:"scopes"`
-	ExpiresAt               *time.Time `json:"expires_at"`
-	LastUsedAt              *time.Time `json:"last_used_at"`
-	CreatedAt               time.Time  `json:"created_at"`
-	ModelOverride           string     `json:"model_override"`
+	HostedWebSearchServerID string `json:"hosted_web_search_server_id"`
+	HostedWebSearchActive   bool   `json:"hosted_web_search_active"`
+	// The Codex image target, as on TokenDTO.
+	CodexImageTarget       string `json:"codex_image_target"`
+	CodexImageTargetActive bool   `json:"codex_image_target_active"`
+	// The Codex web search mode, as on TokenDTO.
+	CodexSearchMode string     `json:"codex_search_mode"`
+	ID              string     `json:"id"`
+	ServiceID       string     `json:"service_id"`
+	Name            string     `json:"name"`
+	SecretPrefix    string     `json:"secret_prefix"`
+	Status          string     `json:"status"`
+	Scopes          []string   `json:"scopes"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	LastUsedAt      *time.Time `json:"last_used_at"`
+	CreatedAt       time.Time  `json:"created_at"`
+	ModelOverride   string     `json:"model_override"`
 	// ModelOverrideMap rows carry the same object shape as TokenDTO's — see
 	// there; a client that reads and writes a token back keeps both switches.
 	ModelOverrideMap map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
@@ -200,13 +205,18 @@ type CreateServiceTokenRequest struct {
 	AgentTemplateIDs *[]string `json:"agent_template_ids"`
 	VaultEntryIDs    *[]string `json:"vault_entry_ids"`
 	// HostedWebSearchServerID: absent or "" = off; otherwise a web search server granted to the service.
-	HostedWebSearchServerID *string                            `json:"hosted_web_search_server_id"`
-	Name                    string                             `json:"name"`
-	ExpiresAt               *time.Time                         `json:"expires_at"`
-	ModelOverride           string                             `json:"model_override"`
-	ModelOverrideMap        map[string]store.ModelOverrideRule `json:"model_override_map"`
-	LogCommunication        bool                               `json:"log_communication"`
-	Secret                  bool                               `json:"secret"`
+	HostedWebSearchServerID *string `json:"hosted_web_search_server_id"`
+	// CodexImageTarget: absent or "" = auto; otherwise auto, off or mapping:<id>
+	// naming an image mapping the service can reach.
+	CodexImageTarget *string `json:"codex_image_target"`
+	// CodexSearchMode: absent or "" = auto; otherwise auto, gateway, vendor or off.
+	CodexSearchMode  *string                            `json:"codex_search_mode"`
+	Name             string                             `json:"name"`
+	ExpiresAt        *time.Time                         `json:"expires_at"`
+	ModelOverride    string                             `json:"model_override"`
+	ModelOverrideMap map[string]store.ModelOverrideRule `json:"model_override_map"`
+	LogCommunication bool                               `json:"log_communication"`
+	Secret           bool                               `json:"secret"`
 	// The unknown-model redirect settings — see ServiceTokenDTO. There is
 	// deliberately no last_used_model: the marker is written by the inference
 	// path only. Both sub-settings are ignored whenever UnknownModelRedirect is
@@ -256,12 +266,16 @@ type UpdateServiceTokenRequest struct {
 	AgentTemplateIDs *[]string `json:"agent_template_ids"`
 	VaultEntryIDs    *[]string `json:"vault_entry_ids"`
 	// HostedWebSearchServerID: nil keeps the stored value, "" clears it.
-	HostedWebSearchServerID *string                             `json:"hosted_web_search_server_id,omitempty"`
-	Name                    *string                             `json:"name,omitempty"`
-	ModelOverride           *string                             `json:"model_override,omitempty"`
-	ModelOverrideMap        *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
-	LogCommunication        *bool                               `json:"log_communication,omitempty"`
-	Secret                  *bool                               `json:"secret,omitempty"`
+	HostedWebSearchServerID *string `json:"hosted_web_search_server_id,omitempty"`
+	// CodexImageTarget: nil keeps the stored value, "" returns it to auto.
+	CodexImageTarget *string `json:"codex_image_target,omitempty"`
+	// CodexSearchMode: nil keeps the stored value, "" returns it to auto.
+	CodexSearchMode  *string                             `json:"codex_search_mode,omitempty"`
+	Name             *string                             `json:"name,omitempty"`
+	ModelOverride    *string                             `json:"model_override,omitempty"`
+	ModelOverrideMap *map[string]store.ModelOverrideRule `json:"model_override_map,omitempty"`
+	LogCommunication *bool                               `json:"log_communication,omitempty"`
+	Secret           *bool                               `json:"secret,omitempty"`
 	// The unknown-model redirect trio is validated as ONE unit whenever any of
 	// the three is present, against the values the update leaves — see
 	// UpdateServiceToken.
@@ -876,6 +890,14 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
 	}
+	codexImage, err := s.prepareCodexImageTarget(ctx, store.TokenRecord{Kind: store.TokenKindService, ServiceID: svc.ID}, req.CodexImageTarget)
+	if err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
+	codexSearch, err := prepareCodexSearchMode(store.TokenRecord{}, req.CodexSearchMode)
+	if err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
 	now := s.clock().UTC()
 	secret, err := s.secretGenerator()
 	if err != nil {
@@ -913,6 +935,8 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 		CodexModelSwitchPrompt:       req.CodexModelSwitchPrompt,
 		McpAccess:                    mcpUpd.access,
 		HostedWebSearchServerID:      hostedWS,
+		CodexImageTarget:             codexImage,
+		CodexSearchMode:              codexSearch,
 	}
 	if err := s.tokens.CreatePlainToken(ctx, record, secret); err != nil {
 		return CreateServiceTokenResponse{}, err
@@ -1044,6 +1068,16 @@ func (s *Service) UpdateServiceToken(ctx context.Context, principal auth.Token, 
 		return ServiceTokenDTO{}, err
 	}
 	record.HostedWebSearchServerID = hostedWS
+	codexImage, err := s.prepareCodexImageTarget(ctx, record, req.CodexImageTarget)
+	if err != nil {
+		return ServiceTokenDTO{}, err
+	}
+	record.CodexImageTarget = codexImage
+	codexSearch, err := prepareCodexSearchMode(record, req.CodexSearchMode)
+	if err != nil {
+		return ServiceTokenDTO{}, err
+	}
+	record.CodexSearchMode = codexSearch
 	record.UpdatedAt = s.clock().UTC()
 	if err := s.tokens.UpdateTokenMetadata(ctx, record); err != nil {
 		return ServiceTokenDTO{}, err
@@ -1409,7 +1443,14 @@ func (s *Service) serviceTokenDTO(ctx context.Context, record store.TokenRecord)
 	if err != nil {
 		return ServiceTokenDTO{}, err
 	}
+	codexImageActive, err := s.codexImageTargetActive(ctx, record)
+	if err != nil {
+		return ServiceTokenDTO{}, err
+	}
 	return ServiceTokenDTO{
+		CodexImageTarget:             codexImageTargetOrAuto(record.CodexImageTarget),
+		CodexImageTargetActive:       codexImageActive,
+		CodexSearchMode:              codexSearchModeOrAuto(record.CodexSearchMode),
 		HostedWebSearchServerID:      record.HostedWebSearchServerID,
 		HostedWebSearchActive:        mcp.hostedActive,
 		McpAccess:                    mcp.access,
