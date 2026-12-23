@@ -137,14 +137,25 @@ func TestLiveTicketTokenIsAValidSubprotocolToken(t *testing.T) {
 // of the AEAD: the browser holds the token, so nothing in the claims (the
 // upstream endpoint, the sealed upstream credential, the model, the user) may
 // be recoverable by base64-decoding it.
+//
+// The token is random-looking ciphertext, so a short probe can turn up in it
+// by chance. A ticket token is about 1,600 characters, so a 4-character probe
+// such as the port "9000" turned up in one of 20 tokens about once in 500
+// runs (20 * 1600 * 64^-4). Every probe is therefore at least
+// minLiveTicketSecretLen characters long: for 12 characters the chance per
+// token is about 1600 * 64^-12, roughly 3e-19, so a match means a leak, not
+// luck.
 func TestLiveTicketClaimsAreNotReadableFromTheToken(t *testing.T) {
+	const minLiveTicketSecretLen = 12
 	store, _ := newTicketTestStore()
 	claims := sampleLiveTicketClaims()
-	claims.Target.Endpoint = "http://secret-upstream:9000"
+	claims.Target.Provider = "secret-provider-kind"
+	claims.Target.Endpoint = "http://secret-upstream-host.invalid:47913"
 	claims.Target.Model = "secret-model-name"
+	claims.Target.ProviderModel = "secret-provider-model"
 	claims.Target.APIToken = "enc:secret-sealed-credential"
-	claims.Target.APITokenHeader = "X-Secret-Header"
-	claims.Target.ExtraHeaders = map[string]string{"x-secret-extra": "secret-extra-value"}
+	claims.Target.APITokenHeader = "X-Secret-Token-Header"
+	claims.Target.ExtraHeaders = map[string]string{"x-secret-extra-header": "secret-extra-value"}
 	claims.UserID = "secret-user-id"
 	claims.TokenID = "secret-token-id"
 	claims.ServiceID = "secret-service-id"
@@ -152,30 +163,39 @@ func TestLiveTicketClaimsAreNotReadableFromTheToken(t *testing.T) {
 	claims.ProjectID = "secret-project-id"
 	claims.ProjectName = "secret-project-name"
 	secrets := []string{
-		"secret-upstream", "9000", "secret-model-name", "secret-sealed-credential",
-		"X-Secret-Header", "secret-extra", "secret-user-id", "secret-token-id",
+		// Claim values: the upstream (whole endpoint, port included, and its
+		// host), the provider and models, the credential and its header, and
+		// the user and billing attribution.
+		"http://secret-upstream-host.invalid:47913", "secret-upstream-host",
+		"secret-provider-kind", "secret-model-name", "secret-provider-model",
+		"secret-sealed-credential", "X-Secret-Token-Header",
+		"x-secret-extra-header", "secret-extra-value",
+		"secret-user-id", "secret-token-id",
 		"secret-service-id", "secret-service-name", "secret-project-id", "secret-project-name",
-		"Endpoint", "APIToken", "Nonce", "audiocpp",
+		// The claims' JSON structure: field names as the encoder writes them.
+		`"Endpoint":"`, `"APIToken":"`, `"Provider":"`, `"ProjectName":"`,
+	}
+	plain, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("marshal claims: %v", err)
+	}
+	for _, secret := range secrets {
+		if len(secret) < minLiveTicketSecretLen {
+			t.Fatalf("probe %q is shorter than %d characters; random ciphertext could contain it by chance", secret, minLiveTicketSecretLen)
+		}
+		// A probe the plaintext does not contain would prove nothing.
+		if !bytes.Contains(plain, []byte(secret)) {
+			t.Fatalf("probe %q does not occur in the claims' plaintext JSON", secret)
+		}
 	}
 
 	for range 20 {
 		token := mustMintLiveTicket(t, store, claims)
-		// The token itself, as the browser sees it...
-		for _, secret := range secrets {
-			if strings.Contains(token, secret) {
-				t.Fatalf("token contains readable %q", secret)
-			}
-		}
-		// ...and after the base64 decoding anyone can apply.
 		raw, err := base64.RawURLEncoding.DecodeString(token)
 		if err != nil {
 			t.Fatalf("token is not base64url: %v", err)
 		}
-		for _, secret := range secrets {
-			if bytes.Contains(raw, []byte(secret)) {
-				t.Fatalf("base64-decoded token contains readable %q", secret)
-			}
-		}
+		assertTokenHidesSecrets(t, token, raw, secrets)
 		if json.Valid(raw) {
 			t.Fatalf("base64-decoded token is plain JSON; the claims are not encrypted")
 		}
@@ -185,11 +205,30 @@ func TestLiveTicketClaimsAreNotReadableFromTheToken(t *testing.T) {
 		if !ok {
 			t.Fatalf("Redeem = false, want true")
 		}
+		// The nonce Mint chose is a claim too, and long enough to probe.
+		if len(got.Nonce) < minLiveTicketSecretLen {
+			t.Fatalf("redeemed Nonce %q is shorter than %d characters", got.Nonce, minLiveTicketSecretLen)
+		}
+		assertTokenHidesSecrets(t, token, raw, []string{got.Nonce})
 		if got.Target.Endpoint != claims.Target.Endpoint || got.Target.APIToken != claims.Target.APIToken {
 			t.Fatalf("claims did not round-trip: %+v", got.Target)
 		}
 		if got.ServiceID != claims.ServiceID || got.ServiceName != claims.ServiceName || got.ProjectID != claims.ProjectID || got.ProjectName != claims.ProjectName {
 			t.Fatalf("attribution did not round-trip: %+v", got)
+		}
+	}
+}
+
+// assertTokenHidesSecrets fails when any secret is readable in the token as
+// the browser sees it, or in raw, its base64 decoding that anyone can apply.
+func assertTokenHidesSecrets(t *testing.T, token string, raw []byte, secrets []string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if strings.Contains(token, secret) {
+			t.Fatalf("token contains readable %q", secret)
+		}
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Fatalf("base64-decoded token contains readable %q", secret)
 		}
 	}
 }
