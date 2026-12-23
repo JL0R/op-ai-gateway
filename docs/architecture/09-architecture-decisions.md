@@ -18842,9 +18842,45 @@ subscription's own search for tokens that have one. Answering errors with 4xx wa
 is one and from the gateway's own provider otherwise, and a failure of the preferred path degrades to the other instead
 of breaking the turn. Fetched page text is not escaped in the gateway path, the same exposure as the hosted search loop.
 
+
+### Part 4 — A features probe and the actor header
+
+**Context:** Codex offers its built-in image tool, and for lite models its standalone web search, only when its
+provider config carries the header `x-openai-actor-authorization`. Setting it for every token would show an image
+tool that fails for a token whose gateway cannot serve `gpt-image-2`, and a setup program cannot tell by itself
+what the gateway would do for the token.
+
+**Decision:**
+
+1. *`GET /v1/codex/features` (alias `/openai/v1/codex/features`)*, bearer-only with `gateway:use` or `llm:invoke`,
+   answers `{"image_generation": bool, "web_search": bool}` and nothing else. `image_generation` is computed by
+   running the images endpoint's own inference gate (the token's `codex_image_target`, model override, server
+   override, the service allowlist judged on a mapping target's own name) for a `gpt-image-2` generation, then a
+   decision-only resolve, so it equals what a real request from the token would get. `web_search` is
+   `codex_search_mode != off`.
+2. *It is a probe, so it writes nothing and takes nothing.* No usage row, last-used model, limiter slot, parking or
+   demand signal, and neither admission nor the vendor cost gate is consulted: a limit that would refuse a request
+   at this moment must not turn the tool off. The caller's request headers are used as they are, so a server-override
+   header sent only on real image calls can make the answers differ; the loopback auth pair is not applied.
+3. *Header only with images.* On `setup`, gateway-connect asks the endpoint with the provider's own query
+   parameters and headers right after the model list, sets `http_headers["x-openai-actor-authorization"] =
+   "op-ai-gateway"` (a fixed, non-secret marker) only when `image_generation` is true, and removes only that key
+   otherwise. A 404 (an older gateway) leaves no header and prints no note; any other failure leaves no header and
+   prints a note; setup succeeds either way. `switch` keeps the header as setup wrote it. `gpt-image-2` is left out
+   of the Codex model catalog, since the image tool, not the model picker, reaches it.
+4. *The header never leaves the gateway.* It only switches the client's tool on; the gateway forwards no client
+   header upstream on image or search calls (Part 1, Part 3), `x-openai-actor-authorization` included.
+
+**Rejected alternative — set the header for every token.** It needs no endpoint, but a token that cannot get an
+image would see a tool whose every call fails.
+
+**Consequence:** Codex shows its image tool exactly for tokens the gateway can serve, with no client configuration
+beyond re-running setup after a token's image target changes.
+
 → [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#42-openai),
 [API Compatibility & Inference §3.5](cross-cutting/compatibility-and-inference.md#35-openai-images-edits),
 [Security, Authentication & Authorization §4](cross-cutting/security-auth-rbac.md#codex-image-target-per-token),
 [HTTP API Surface](reference/api-surface.md),
 [MCP Gateway §19](cross-cutting/mcp-gateway.md#19-codex-standalone-web-search),
-[Security, Authentication & Authorization §4](cross-cutting/security-auth-rbac.md#codex-web-search-mode-per-token).
+[Security, Authentication & Authorization §4](cross-cutting/security-auth-rbac.md#codex-web-search-mode-per-token),
+[gateway-connect components §5.5](05-building-block-view.md#55-level-2--gateway-connect-components).

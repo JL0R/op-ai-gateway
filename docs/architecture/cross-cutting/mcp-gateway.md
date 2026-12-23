@@ -1602,7 +1602,7 @@ answers.
 
 `vendor` therefore differs from `auto` only in being stated: with no subscription it also falls to the gateway search
 rather than failing. An API-key OpenAI account or a Copilot target, and every local model, are answered by the gateway
-search too: the backend's search endpoint exists only on the subscription backend. This narrows ADR-168's "the vendor
+search too: the backend's search endpoint exists only on the subscription backend. This bounds ADR-168's "the vendor
 searches for an OpenAI target" to the subscription.
 
 ### 19.3 The vendor path
