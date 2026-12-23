@@ -873,7 +873,9 @@ mapping, its application and its server active, the principal provisioned for th
 application serving `openai_images`, the mapping carrying the capabilities the request needs
 (`image`, and for an edit `image_edit`, as for name routing), the name not locked, and the
 service allowlist. Any failure is 404 `routing.no_model_route`: a lapsed mapping never falls
-back to another model. The request is served on the mapping's instances, and the
+back to another model. Like the token setting, the override does not read server health or
+application reachability: a mapping on an unhealthy server is still chosen and fails at dispatch. The
+request is served on the mapping's instances, and the
 target is marked `ViaCodexImageTarget`.
 
 *Adaptation of the body.* The targets a local image server or an OpenAI-native upstream

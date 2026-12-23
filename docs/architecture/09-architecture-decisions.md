@@ -18726,8 +18726,9 @@ had no way to reach those paths: its image endpoints served local models and Cop
    `encrypted_edit_state` and `generation_id` and the backend's own model name `gpt-image-2-codex`.
 2. *The row is synthetic.* It is added when the account's models are listed, not stored with the discovered rows, so
    a rediscovery cannot drop it. `routing.IsVendorImageModel` answers true for it as for a Copilot image row, which
-   puts it into the vendor account's model list, the model offering, `/v1/models` and the portal chat's image
-   choice through the existing mechanism, with no second code path.
+   puts it into the vendor account's model list, the model offering and the portal chat's image choice
+   (`/api/portal/models`) through the existing mechanism, with no second code path. It is not in `/v1/models`,
+   which lists the `openai` flavor only (`TestOpenAISubscriptionImageModelsListing`).
 3. *No client header is forwarded upstream.* Only the bearer, `chatgpt-account-id` and the gateway's static
    subscription headers are sent. A fixed allowlist of Codex's two request headers (`x-codex-image-turn-id`,
    `x-codex-turn-metadata`) stays the approved fallback should the backend ever start requiring them; never
@@ -18741,7 +18742,7 @@ had no way to reach those paths: its image endpoints served local models and Cop
    as on subscription Responses passthrough; `retry-after` and `x-should-retry` always do. The family is not
    written into the account's usage snapshot or windows: it describes the `imagegen_premium` limit and would
    overwrite the Responses snapshot.
-6. *Usage.* One row per call, `billing_unit = image`, quantity one, no token columns (ADR-041(b): the unit and the
+6. *Usage.* One row per call, `billing_unit = image`, quantity the number of images in the answer (`setImagesBillingQuantity`), no token columns (ADR-041(b): the unit and the
    token columns are exclusive, as for Copilot images). The backend's `usage` object is not recorded.
 
 **Rejected alternative — translate to a Responses call with the hosted `image_generation` tool.** It would reuse
@@ -18750,8 +18751,9 @@ equally unverified on the subscription backend, while the backend already serves
 with a ChatGPT login. Passthrough keeps the gateway a relay.
 
 **Consequence:** a ChatGPT subscription account serves `gpt-image-2` generations and edits to any client that names
-the model, routed like any model name of the account (routing order, vendor account groups, failover and limit
-cooldowns apply unchanged). Image usage on a subscription account shows in Activity as images, not tokens, and its
+the model, routed like any model name of the account (routing order and vendor account group member order apply;
+the image relays, `relayImages` and `relayImageEdit`, do not fail over to another group member, so a member's 429
+reaches the client). Image usage on a subscription account shows in Activity as images, not tokens, and its
 quota refusals are the backend's, surfaced in the gateway's normal error shape. The row exists for every
 subscription account whatever the plan; a plan without image access fails at the backend, not at listing time.
 
@@ -18778,8 +18780,9 @@ tool's.
    provisioning allows the server, the application serves `openai_images`, the mapping's `image` capability is
    `yes`, the model is not locked, and for a service token it is on the allowlist. The portal's picker for a
    service token lists the editor's reachable mappings, but the backend decides, so a delegate cannot widen the
-   service's reach. Server health is not read, so the setting does not flicker. The resolver re-checks the same
-   rules on every request. A stored value is never rewritten when it lapses: it stays visible
+   service's reach. Server health is not read, so the setting does not flicker; the same holds at request time, where the
+   mapping override does not read server health or application reachability either, so an unhealthy server fails
+   at dispatch. The resolver re-checks the same rules on every request. A stored value is never rewritten when it lapses: it stays visible
    (`codex_image_target_active` false) and requests get no-route, never another model; writing an unchanged
    lapsed value back is accepted.
 4. *Local adaptation instead of a refusal.* For a target reached through the setting the Codex-only fields

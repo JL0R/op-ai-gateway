@@ -1361,8 +1361,8 @@ synthetic image row, `gpt-image-2` (capabilities `image` and `image_edit`, flavo
 a rediscovery cannot drop it); the portal adds it when it lists the account's models
 (`withOpenAISubscriptionImageRow`), and `routing.IsVendorImageModel` answers true for it as
 for a Copilot image row, so the vendor account's model list, the model offering,
-`/v1/models` and the portal chat's image model choice show it under the account's prefix
-rules, with no second code path. The resolver admits the account for an `openai_images`
+and the portal chat's image model choice (`/api/portal/models`) show it under the account's prefix
+rules, with no second code path. It is not listed in `/v1/models`, which carries the `openai` flavor only. The resolver admits the account for an `openai_images`
 request on that row only (`openAISubscriptionImageTarget`), so a request naming any other
 image model never reaches the account.
 
@@ -1390,12 +1390,13 @@ image model never reaches the account.
   account's usage snapshot or windows: those figures describe the `imagegen_premium` limit,
   and recording them would overwrite the Responses snapshot (§5) the account's five-hour and
   weekly display is built from.
-- **Usage.** One usage row per call, `billing_unit = image`, quantity one, attributed to the
+- **Usage.** One usage row per call, `billing_unit = image`, quantity the number of images in the answer (`setImagesBillingQuantity`), attributed to the
   account like a subscription text call, with no token columns: the backend's own `usage`
   object is not recorded (the billing unit and the token columns are exclusive,
   [ADR-041](../09-architecture-decisions.md#adr-041--a-billable-measure-is-a-unit-quantity-pair-never-a-scalar)(b)).
-- **Routing.** The name routes like any model name of the account: routing order, vendor
-  account groups, failover and limit cooldowns apply unchanged.
+- **Routing.** The name routes like any model name of the account: routing order and vendor
+  account group member order apply. The image relays (`relayImages`, `relayImageEdit`) do not
+  fail over to another group member: a member's 429 reaches the client.
 - **Per-token target.** A token's `codex_image_target` can send the bare `gpt-image-2` to a
   local image mapping instead, or turn it off, so the account's row serves only a token on
   `auto` ([Security, Authentication & Authorization §4](security-auth-rbac.md#codex-image-target-per-token),

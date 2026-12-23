@@ -509,6 +509,8 @@ paths:
                   image_generation: { type: boolean }
                   web_search: { type: boolean }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '405': { description: 'Any method other than GET (Allow: GET).' }
   /openai/v1/codex/features:
     get:
       tags: [inference]
@@ -526,6 +528,8 @@ paths:
                   image_generation: { type: boolean }
                   web_search: { type: boolean }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '405': { description: 'Any method other than GET (Allow: GET).' }
   /v1/audio/speech:
     post:
       tags: [inference]
