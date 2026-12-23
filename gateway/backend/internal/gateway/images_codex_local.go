@@ -70,33 +70,7 @@ func jsonEditToMultipart(edit imageEditJSON, viaCodexTarget bool) (body []byte, 
 	}
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
-	fields := [][2]string{{"model", edit.Model}, {"prompt", edit.Prompt}}
-	if edit.N != nil {
-		fields = append(fields, [2]string{"n", strconv.Itoa(*edit.N)})
-	}
-	if edit.Size != "" && edit.Size != codexImageAutoValue {
-		fields = append(fields, [2]string{"size", edit.Size})
-	}
-	if edit.OutputFormat != "" {
-		fields = append(fields, [2]string{"output_format", edit.OutputFormat})
-	}
-	if c := strings.TrimSpace(string(edit.OutputCompression)); c != "" && c != "null" {
-		// A JSON string ("70") is written as its text, not with the quotes.
-		var unquoted string
-		if json.Unmarshal([]byte(c), &unquoted) == nil {
-			c = strings.TrimSpace(unquoted)
-		}
-		fields = append(fields, [2]string{"output_compression", c})
-	}
-	if !viaCodexTarget {
-		if edit.Quality != "" {
-			fields = append(fields, [2]string{"quality", edit.Quality})
-		}
-		if edit.Background != "" {
-			fields = append(fields, [2]string{"background", edit.Background})
-		}
-	}
-	for _, f := range fields {
+	for _, f := range jsonEditFields(edit, viaCodexTarget) {
 		if err := mw.WriteField(f[0], f[1]); err != nil {
 			return nil, "", err
 		}
@@ -129,4 +103,36 @@ func decodeImageEditDataURL(url string) (imageEditSource, bool) {
 		return imageEditSource{}, false
 	}
 	return imageEditSource{mediaType: strings.TrimPrefix(head, "data:"), data: data}, true
+}
+
+// jsonEditFields lists the text fields of the multipart form jsonEditToMultipart
+// writes, in order. See jsonEditToMultipart for which are sent and when.
+func jsonEditFields(edit imageEditJSON, viaCodexTarget bool) [][2]string {
+	fields := [][2]string{{"model", edit.Model}, {"prompt", edit.Prompt}}
+	if edit.N != nil {
+		fields = append(fields, [2]string{"n", strconv.Itoa(*edit.N)})
+	}
+	if edit.Size != "" && edit.Size != codexImageAutoValue {
+		fields = append(fields, [2]string{"size", edit.Size})
+	}
+	if edit.OutputFormat != "" {
+		fields = append(fields, [2]string{"output_format", edit.OutputFormat})
+	}
+	if c := strings.TrimSpace(string(edit.OutputCompression)); c != "" && c != "null" {
+		// A JSON string ("70") is written as its text, not with the quotes.
+		var unquoted string
+		if json.Unmarshal([]byte(c), &unquoted) == nil {
+			c = strings.TrimSpace(unquoted)
+		}
+		fields = append(fields, [2]string{"output_compression", c})
+	}
+	if !viaCodexTarget {
+		if edit.Quality != "" {
+			fields = append(fields, [2]string{"quality", edit.Quality})
+		}
+		if edit.Background != "" {
+			fields = append(fields, [2]string{"background", edit.Background})
+		}
+	}
+	return fields
 }

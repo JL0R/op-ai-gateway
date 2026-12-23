@@ -768,7 +768,7 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 			if errors.As(err, &refusal) {
 				code, message = refusal.Code, refusal.Message
 			}
-			s.recordImageEditBadRequest(w, r, token, req, raw, start, code, message)
+			s.recordImageEditBadRequest(w, r, token, req, raw, start, imageEditBadRequest{code: code, message: message})
 			return
 		}
 		wire, wireContentType = converted, contentType
@@ -824,7 +824,7 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 				if errors.As(err, &refusal) {
 					code, message = refusal.Code, refusal.Message
 				}
-				s.recordImageEditBadRequest(w, r, token, req, raw, start, code, message)
+				s.recordImageEditBadRequest(w, r, token, req, raw, start, imageEditBadRequest{code: code, message: message})
 				return
 			}
 			rel.upstreamBody = body
@@ -885,13 +885,18 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 func (s *Server) recordImageSourceRefusal(w http.ResponseWriter, r *http.Request, token auth.Token, req inference.Request, raw []byte, start time.Time, refusal *imageSourceRefusal) {
 	slog.Warn("image edit rejected: the source is not an uploaded file for an sglang_omni target",
 		"path", r.URL.Path, "model", req.Model, "field", refusal.field)
-	s.recordImageEditBadRequest(w, r, token, req, raw, start, imagesSourceUnsupported, refusal.message)
+	s.recordImageEditBadRequest(w, r, token, req, raw, start, imageEditBadRequest{code: imagesSourceUnsupported, message: refusal.message})
 }
+
+// imageEditBadRequest is the error code and message of a 400 recordImageEditBadRequest
+// answers with.
+type imageEditBadRequest struct{ code, message string }
 
 // recordImageEditBadRequest answers an already-admitted edit with a 400 of its own
 // code and records the usage row recordImagesRoutingFailure records (no upstream
 // call, billed as image, 0).
-func (s *Server) recordImageEditBadRequest(w http.ResponseWriter, r *http.Request, token auth.Token, req inference.Request, raw []byte, start time.Time, code, message string) {
+func (s *Server) recordImageEditBadRequest(w http.ResponseWriter, r *http.Request, token auth.Token, req inference.Request, raw []byte, start time.Time, bad imageEditBadRequest) {
+	code, message := bad.code, bad.message
 	id := nextRequestID()
 	capturing := s.capturingEnabled(token)
 	body := writeJSONCaptured(w, http.StatusBadRequest, apierror.Response(code, message, ""))

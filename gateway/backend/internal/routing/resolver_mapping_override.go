@@ -55,13 +55,7 @@ func (r *Resolver) resolveMappingOverride(ctx context.Context, token auth.Token,
 	if err != nil {
 		return Target{}, fmt.Errorf("resolve mapping override: %w", err)
 	}
-	if mapping.Status != ServerStatusActive {
-		return Target{}, ErrNoModelRoute
-	}
-	if r.groups != nil && !r.groups.DirectAllowed(mapping.GatewayModelName) {
-		return Target{}, ErrNoModelRoute
-	}
-	if token.IsService() && len(token.AllowedModels) > 0 && !slices.Contains(token.AllowedModels, mapping.GatewayModelName) {
+	if !r.mappingOverrideAllowed(token, mapping) {
 		return Target{}, ErrNoModelRoute
 	}
 	candidates, err := r.store.ActiveMappingsForModel(ctx, mapping.GatewayModelName, apiFlavor)
@@ -100,4 +94,20 @@ func (r *Resolver) resolveMappingOverride(ctx context.Context, token auth.Token,
 	}
 	target.ViaCodexImageTarget = true
 	return target, nil
+}
+
+// mappingOverrideAllowed reports whether the token may be served the mapping a
+// mapping override names: the mapping is active, its name is not locked to
+// groups, and a service token's allowlist covers it.
+func (r *Resolver) mappingOverrideAllowed(token auth.Token, mapping ModelMapping) bool {
+	if mapping.Status != ServerStatusActive {
+		return false
+	}
+	if r.groups != nil && !r.groups.DirectAllowed(mapping.GatewayModelName) {
+		return false
+	}
+	if token.IsService() && len(token.AllowedModels) > 0 && !slices.Contains(token.AllowedModels, mapping.GatewayModelName) {
+		return false
+	}
+	return true
 }
