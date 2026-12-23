@@ -112,6 +112,22 @@ func readAll(t *testing.T, c *Client, path string) []byte {
 	return b
 }
 
+// syncTree brings c's tree of the test area to the journal head now. A client
+// learns of another client's write only through its subscription or a refresh
+// (file-areas.md section 6), so a test that reads one client's write through
+// another must sync it first rather than race the stream.
+func syncTree(t *testing.T, c *Client) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := c.area(ctx, testAreaID, false)
+	if err != nil {
+		t.Fatalf("area: %v", err)
+	}
+	if err := st.refresh(ctx); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+}
+
 func mustWrite(t *testing.T, c *Client, path string, data []byte, o WriteOptions) WriteResult {
 	t.Helper()
 	res, err := c.Write(context.Background(), testAreaID, path, bytes.NewReader(data), o)
@@ -225,6 +241,9 @@ func TestConcurrentWritersConflictCopy(t *testing.T) {
 	if _, err := bob.Stat(ctx, testAreaID, "/doc.txt"); err != nil {
 		t.Fatal(err)
 	}
+	// The subscriptions are held, as a lagging stream would be: no client learns
+	// of another's write until it refreshes (see syncTree).
+	env.fake.hold(true)
 	ra := mustWrite(t, alice, "/doc.txt", []byte("alice v2"), WriteOptions{BaseVersion: base.Node.VersionID, Writer: "alice"})
 	rb := mustWrite(t, bob, "/doc.txt", []byte("bob v2"), WriteOptions{BaseVersion: base.Node.VersionID, Writer: "bob"})
 	if ra.ConflictPath != "" {
@@ -235,6 +254,7 @@ func TestConcurrentWritersConflictCopy(t *testing.T) {
 		t.Fatalf("conflict path %q node %q, want %q", rb.ConflictPath, rb.Node.Path, want)
 	}
 	for _, c := range []*Client{alice, bob, env.client(false)} {
+		syncTree(t, c)
 		if got := string(readAll(t, c, "/doc.txt")); got != "alice v2" {
 			t.Fatalf("doc.txt = %q", got)
 		}
@@ -242,6 +262,7 @@ func TestConcurrentWritersConflictCopy(t *testing.T) {
 			t.Fatalf("conflict copy = %q", got)
 		}
 	}
+	env.fake.hold(false)
 
 	// Truly concurrent: exactly one keeps the name, the other is a copy.
 	cur, _ := alice.Stat(ctx, testAreaID, "/doc.txt")
