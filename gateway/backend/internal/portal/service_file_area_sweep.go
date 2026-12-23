@@ -21,8 +21,14 @@ const fileAreaPurgeWindow = 7 * 24 * time.Hour
 // purge keeps the row for the next run; the sweep carries on and returns the
 // errors joined. The window counts from detection, so it is at most one sweep
 // interval late.
+//
+// The sweep runs only when files are ready (areasReady): the module on, the
+// capture key present and the store not volatile. Without the key the chats
+// fall back to an empty in-memory store while the area rows stay on SQL, so
+// every chat would look gone; and purging needs the key anyway. In that state
+// the sweep does nothing.
 func (s *Service) SweepFileAreas(ctx context.Context, now time.Time, purge func(ctx context.Context, access AreaAccess) error) error {
-	if s.fileAreas == nil {
+	if s.areasReady(ctx) != nil {
 		return nil
 	}
 	areas, err := s.fileAreas.AllFileAreas(ctx)

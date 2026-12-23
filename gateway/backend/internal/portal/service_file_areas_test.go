@@ -219,11 +219,61 @@ func TestChatAreaRootsListsGroupsOfChat(t *testing.T) {
 	if _, err := e.svc.ChatAreaRoots(e.ctx, "usr_b", "chat_a"); !errors.Is(err, ErrFilesNotFound) {
 		t.Fatalf("foreign chat = %v, want ErrFilesNotFound", err)
 	}
-	if got := safeGroupPathName("..\x00a/b"); got != "..\x00a/b" && got != ".._a_b" {
+	if got := safeGroupPathName("..\x00a/b"); got != ".._a_b" {
 		t.Fatalf("safeGroupPathName = %q", got)
 	}
 	if got := safeGroupPathName(".."); got != "__" {
 		t.Fatalf("safeGroupPathName(..) = %q", got)
+	}
+}
+
+// Group roots come from all of the user's groups, so a group's root is the same
+// in every chat and in ListMyAreas. "A/B" and "A_B" both map to the segment
+// "A_B": the group whose name is already safe keeps it, the other gets " (2)".
+func TestGroupRootsAreStableAcrossChatsAndAreaList(t *testing.T) {
+	e := newAreaEnv(t)
+	e.chat("chat_slash", "usr_a")
+	e.chat("chat_under", "usr_a")
+	e.chat("chat_both", "usr_a")
+	slash, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "A/B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	under, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "A_B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SetChatGroupChats(e.ctx, "usr_a", slash.ID, []string{"chat_slash", "chat_both"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SetChatGroupChats(e.ctx, "usr_a", under.ID, []string{"chat_under", "chat_both"}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{slash.ID: "/me/groups/A_B (2)", under.ID: "/me/groups/A_B"}
+	for _, chat := range []string{"chat_slash", "chat_under", "chat_both"} {
+		roots, err := e.svc.ChatAreaRoots(e.ctx, "usr_a", chat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range roots {
+			if r.Scope == AreaScopeGroup && r.Path != want[r.ScopeRef] {
+				t.Fatalf("%s: root of %s = %q, want %q", chat, r.ScopeRef, r.Path, want[r.ScopeRef])
+			}
+		}
+	}
+	for _, g := range []ChatGroupDTO{slash, under} {
+		if _, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeGroup, g.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mine, err := e.svc.ListMyAreas(e.ctx, "usr_a")
+	if err != nil || len(mine) != 2 {
+		t.Fatalf("ListMyAreas = %+v, %v", mine, err)
+	}
+	for _, a := range mine {
+		if a.Root != want[a.ScopeRef] {
+			t.Fatalf("ListMyAreas root of %s = %q, want %q", a.ScopeRef, a.Root, want[a.ScopeRef])
+		}
 	}
 }
 

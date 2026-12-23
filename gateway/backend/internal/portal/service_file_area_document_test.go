@@ -74,6 +74,14 @@ func TestReportRecordsUsage(t *testing.T) {
 	if got, _ = e.areas.FileAreaByID(e.ctx, area.ID); got.UsedBytes != 123 {
 		t.Fatalf("foreign report changed usage to %d", got.UsedBytes)
 	}
+	// A row that reports an error is skipped: its zeros never overwrite usage.
+	rep.Areas = []AgentAreaReportDTO{{AreaID: area.ID, StoredBytes: 0, HeadSeq: 0, Error: "area.open_failed"}}
+	if _, err := e.svc.RecordTransferReport(e.ctx, "srv_files", rep); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = e.areas.FileAreaByID(e.ctx, area.ID); got.UsedBytes != 123 || got.HeadSeq != 9 {
+		t.Fatalf("error row changed the area to %+v", got)
+	}
 	// An absent areas field is empty.
 	if _, err := e.svc.RecordTransferReport(e.ctx, "srv_files", AgentTransferReport{Jobs: []AgentTransferJobReport{}}); err != nil {
 		t.Fatal(err)

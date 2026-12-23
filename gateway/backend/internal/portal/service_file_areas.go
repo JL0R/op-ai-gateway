@@ -250,8 +250,46 @@ func safeGroupPathName(name string) string {
 	return out
 }
 
+// groupRootNames maps each of the user's groups to its root segment under
+// /me/groups. It is derived from all of the user's groups, not from the groups of
+// one chat, so a group has the same root in every chat and in ListMyAreas. Names
+// are unique per owner, but safeGroupPathName can map two of them to one segment
+// ("A/B" and "A_B"): the groups whose name is already safe claim theirs first,
+// the others then take the first free "<segment> (n)", n ≥ 2, in name order.
+func (s *Service) groupRootNames(ctx context.Context, userID string) (map[string]string, error) {
+	groups, err := s.chatGroups.ChatGroupsByOwner(ctx, AreaOwnerUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].Name != groups[j].Name {
+			return groups[i].Name < groups[j].Name
+		}
+		return groups[i].ID < groups[j].ID
+	})
+	out := make(map[string]string, len(groups))
+	taken := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		if base := safeGroupPathName(g.Name); base == g.Name && !taken[base] {
+			out[g.ID], taken[base] = base, true
+		}
+	}
+	for _, g := range groups {
+		if _, done := out[g.ID]; done {
+			continue
+		}
+		base := safeGroupPathName(g.Name)
+		name := base
+		for n := 2; taken[name]; n++ {
+			name = base + " (" + strconv.Itoa(n) + ")"
+		}
+		out[g.ID], taken[name] = name, true
+	}
+	return out, nil
+}
+
 // ChatAreaRoots lists the roots a chat sees: /me, /me/groups/<name> for each group
-// of the chat, and /chat. AreaID is filled for the roots whose area already exists.
+// of the chat (named by groupRootNames, sorted by path), and /chat. AreaID is filled for the roots whose area already exists.
 func (s *Service) ChatAreaRoots(ctx context.Context, userID, chatID string) ([]AreaRoot, error) {
 	if err := s.RequireFilesModule(ctx); err != nil {
 		return nil, err
@@ -268,35 +306,18 @@ func (s *Service) ChatAreaRoots(ctx context.Context, userID, chatID string) ([]A
 		if err != nil {
 			return nil, err
 		}
-		groups := make([]store.ChatGroup, 0, len(ids))
+		names, err := s.groupRootNames(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		var groupRoots []AreaRoot
 		for _, id := range ids {
-			g, err := s.chatGroups.ChatGroupByID(ctx, id)
-			if errors.Is(err, storeerr.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			if g.OwnerKind == AreaOwnerUser && g.OwnerID == userID {
-				groups = append(groups, g)
+			if name, ok := names[id]; ok {
+				groupRoots = append(groupRoots, AreaRoot{Path: "/me/groups/" + name, Scope: AreaScopeGroup, ScopeRef: id, Writable: true})
 			}
 		}
-		sort.Slice(groups, func(i, j int) bool {
-			if groups[i].Name != groups[j].Name {
-				return groups[i].Name < groups[j].Name
-			}
-			return groups[i].ID < groups[j].ID
-		})
-		taken := map[string]int{}
-		for _, g := range groups {
-			base := "/me/groups/" + safeGroupPathName(g.Name)
-			path := base
-			if n := taken[base]; n > 0 {
-				path = base + " (" + strconv.Itoa(n+1) + ")"
-			}
-			taken[base]++
-			roots = append(roots, AreaRoot{Path: path, Scope: AreaScopeGroup, ScopeRef: g.ID, Writable: true})
-		}
+		sort.Slice(groupRoots, func(i, j int) bool { return groupRoots[i].Path < groupRoots[j].Path })
+		roots = append(roots, groupRoots...)
 	}
 	roots = append(roots, AreaRoot{Path: "/chat", Scope: AreaScopeChat, ScopeRef: chatID, Writable: true})
 	for i := range roots {
@@ -352,6 +373,9 @@ func (s *Service) AreaAccess(ctx context.Context, areaID string) (AreaAccess, er
 	if secret == "" {
 		return AreaAccess{}, ErrFilesNotFound
 	}
+	if s.routes == nil {
+		return AreaAccess{}, ErrStorageAgentUnreachable
+	}
 	srv, err := s.routes.AIServerByID(ctx, area.StorageServerID)
 	if err != nil {
 		return AreaAccess{}, err
@@ -380,6 +404,12 @@ func (s *Service) ListMyAreas(ctx context.Context, userID string) ([]MyAreaDTO, 
 	if err != nil {
 		return nil, err
 	}
+	var groupNames map[string]string
+	if s.chatGroups != nil {
+		if groupNames, err = s.groupRootNames(ctx, userID); err != nil {
+			return nil, err
+		}
+	}
 	out := make([]MyAreaDTO, 0, len(areas))
 	for _, a := range areas {
 		root := ""
@@ -389,17 +419,11 @@ func (s *Service) ListMyAreas(ctx context.Context, userID string) ([]MyAreaDTO, 
 		case AreaScopeChat:
 			root = "/chat"
 		case AreaScopeGroup:
-			if s.chatGroups == nil {
-				continue
-			}
-			g, err := s.chatGroups.ChatGroupByID(ctx, a.ScopeRef)
-			if errors.Is(err, storeerr.ErrNotFound) {
+			name, ok := groupNames[a.ScopeRef]
+			if !ok {
 				continue // orphaned; the sweep soft-deletes it
 			}
-			if err != nil {
-				return nil, err
-			}
-			root = "/me/groups/" + safeGroupPathName(g.Name)
+			root = "/me/groups/" + name
 		default:
 			continue
 		}

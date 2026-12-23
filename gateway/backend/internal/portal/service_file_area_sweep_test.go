@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"slices"
 	"testing"
 	"time"
@@ -155,6 +156,11 @@ func TestAreaAccessResolvesKeysAndTarget(t *testing.T) {
 	if _, err := e.svc.AreaAccess(e.ctx, "far_missing"); !errors.Is(err, ErrFilesNotFound) {
 		t.Fatalf("missing area = %v", err)
 	}
+	// Without a routing store there is nothing to dial: an error, not a panic.
+	e.svc.routes = nil
+	if _, err := e.svc.AreaAccess(e.ctx, area.ID); !errors.Is(err, ErrStorageAgentUnreachable) {
+		t.Fatalf("AreaAccess without routes = %v, want ErrStorageAgentUnreachable", err)
+	}
 }
 
 func TestLiveFileAreasAndMarkCompacted(t *testing.T) {
@@ -181,5 +187,40 @@ func TestLiveFileAreasAndMarkCompacted(t *testing.T) {
 	}
 	if a, _ := e.areas.FileAreaByID(e.ctx, live.ID); a.LastCompactedAt == nil || !a.LastCompactedAt.Equal(at) {
 		t.Fatalf("last_compacted_at = %v, want %v", a.LastCompactedAt, at)
+	}
+}
+
+// A restart without the capture key falls back to a volatile, empty chat store
+// while the area rows stay on SQL. The sweep must not read that as "every chat
+// is gone": without the key, or on a volatile store, it marks nothing.
+func TestSweepWithoutKeyOrOnVolatileStoreMarksNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		strip func(e *areaEnv)
+	}{
+		{"no cipher", func(e *areaEnv) { e.svc.cipher = nil }},
+		{"volatile store", func(e *areaEnv) { e.svc.settingsVolatile = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAreaEnv(t)
+			e.chat("chat_a", "usr_a")
+			area, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeChat, "chat_a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.strip(e)
+			e.svc.chats = store.NewMemoryChatStore(1 << 20)
+			purged := 0
+			purge := func(context.Context, AreaAccess) error { purged++; return nil }
+			if err := e.svc.SweepFileAreas(e.ctx, e.now.Add(8*24*time.Hour), purge); err != nil {
+				t.Fatal(err)
+			}
+			if a, _ := e.areas.FileAreaByID(e.ctx, area.ID); a.DeletedAt != nil {
+				t.Fatal("the sweep soft-deleted a chat area it could not see")
+			}
+			if purged != 0 {
+				t.Fatalf("purges = %d, want 0", purged)
+			}
+		})
 	}
 }
