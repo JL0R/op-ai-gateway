@@ -34,6 +34,7 @@ func run() error {
 	rwKey := flag.String("rw-key", "", "rw secret")
 	roKey := flag.String("ro-key", "", "ro secret")
 	quota := flag.Int64("quota", 0, "area quota in bytes (0 = unlimited)")
+	heartbeat := flag.Duration("heartbeat", areastore.DefaultHeartbeat, "subscribe stream heartbeat")
 	flag.Parse()
 
 	if *dir == "" || !areastore.ValidAreaID(*area) {
@@ -56,6 +57,7 @@ func run() error {
 	}
 	svc := areastore.New(*dir, nil)
 	defer svc.Close()
+	svc.SetHeartbeat(*heartbeat)
 	svc.Apply(transfer.Document{Storage: &transfer.StorageSection{Areas: []transfer.AreaGrant{grant}}})
 
 	lis, err := net.Listen("tcp", *addr)

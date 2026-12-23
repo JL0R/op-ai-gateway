@@ -198,7 +198,7 @@ func marshalReport(r Report) (json.RawMessage, error) {
 	if err != nil || len(raw) <= maxReportBytes {
 		return raw, err
 	}
-	bare := Report{Jobs: make([]JobReport, len(r.Jobs)), HFLists: r.HFLists, Areas: r.Areas, Mirror: r.Mirror}
+	bare := Report{Jobs: make([]JobReport, len(r.Jobs)), HFLists: r.HFLists, GitHubLists: r.GitHubLists, Areas: r.Areas, Mirror: r.Mirror}
 	logs := 0
 	for i, j := range r.Jobs {
 		if j.ScriptLog != "" {

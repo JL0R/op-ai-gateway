@@ -27,13 +27,14 @@ const (
 	// DefaultHeartbeat is the interval of the subscribe stream's heartbeat.
 	DefaultHeartbeat = 15 * time.Second
 
-	// bodyIdleTimeout cuts a request body that stops flowing; it is re-armed
-	// on every read.
-	bodyIdleTimeout = 60 * time.Second
 	// frameHeader is the size of a batch frame's length prefix.
 	frameHeader = 4
 	idLen       = 64
 )
+
+// bodyIdleTimeout cuts a request body that stops flowing; it is re-armed on
+// every read (a variable so tests can shorten it).
+var bodyIdleTimeout = 60 * time.Second
 
 // Access levels of a key; admin includes rw includes ro.
 const (
@@ -59,6 +60,10 @@ const (
 	codeCorrupt           = "area.corrupt"
 	codeUnavailable       = "area.unavailable"
 	codeInternal          = "area.internal"
+	codePurged            = "area.purged"
+	codeNotFound          = "area.not_found"
+	codeMethodNotAllowed  = "area.method_not_allowed"
+	codeTimeout           = "area.timeout"
 )
 
 var statusByCode = map[string]int{
@@ -77,6 +82,10 @@ var statusByCode = map[string]int{
 	codeCorrupt:           http.StatusInternalServerError,
 	codeUnavailable:       http.StatusServiceUnavailable,
 	codeInternal:          http.StatusInternalServerError,
+	codePurged:            http.StatusGone,
+	codeNotFound:          http.StatusNotFound,
+	codeMethodNotAllowed:  http.StatusMethodNotAllowed,
+	codeTimeout:           http.StatusRequestTimeout,
 }
 
 // keyGrant is one key of an area: the SHA-256 of its secret and its access.

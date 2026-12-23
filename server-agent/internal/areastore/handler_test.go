@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/transfer"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -34,17 +36,21 @@ func hSum(secret string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// otherKey is the admin secret of otherArea (it shares nothing with hArea's).
+const otherKey = "other-admin-secret"
+
 func grantDoc(quota int64, areas ...string) transfer.Document {
 	d := transfer.Document{Storage: &transfer.StorageSection{}}
 	for _, id := range areas {
-		d.Storage.Areas = append(d.Storage.Areas, transfer.AreaGrant{
-			AreaID: id, QuotaBytes: quota,
-			Keys: []transfer.AreaKey{
-				{SecretSHA256: hSum(adminKey), Access: "admin"},
-				{SecretSHA256: hSum(rwKey), Access: "rw"},
-				{SecretSHA256: hSum(roKey), Access: "ro"},
-			},
-		})
+		keys := []transfer.AreaKey{
+			{SecretSHA256: hSum(adminKey), Access: "admin"},
+			{SecretSHA256: hSum(rwKey), Access: "rw"},
+			{SecretSHA256: hSum(roKey), Access: "ro"},
+		}
+		if id == otherArea {
+			keys = []transfer.AreaKey{{SecretSHA256: hSum(otherKey), Access: "admin"}}
+		}
+		d.Storage.Areas = append(d.Storage.Areas, transfer.AreaGrant{AreaID: id, QuotaBytes: quota, Keys: keys})
 	}
 	return d
 }
@@ -437,7 +443,7 @@ func TestCheckpointQuotaRWBoundAdminNot(t *testing.T) {
 	wantStatus(t, e.do("PUT", "/checkpoints/1", adminKey, strings.NewReader(strings.Repeat("z", 100))), 204, "")
 }
 
-func TestPurgeAndUsage(t *testing.T) {
+func TestPurgeStaysPurgedUntilRegrant(t *testing.T) {
 	e := newEnv(t, 0)
 	putOne(e, hChunkID("p"), []byte("data"))
 	var u AreaUsage
@@ -446,10 +452,97 @@ func TestPurgeAndUsage(t *testing.T) {
 		t.Fatalf("usage %+v", u)
 	}
 	wantStatus(t, e.do("DELETE", "", adminKey, nil), 204, "")
-	_ = json.Unmarshal(wantStatus(t, e.do("GET", "/usage", roKey, nil), 200, ""), &u)
-	if u.ChunkCount != 0 {
-		t.Fatalf("usage after purge %+v", u)
+	wantStatus(t, e.do("GET", "/usage", roKey, nil), 410, codePurged)
+	wantStatus(t, e.do("DELETE", "", adminKey, nil), 410, codePurged)
+	// Report lists it with zero usage and does not re-create the directory.
+	rep := e.svc.Report()
+	if len(rep.Areas) != 1 || rep.Areas[0].AreaID != hArea || rep.Areas[0].ChunkCount != 0 || rep.Areas[0].Error != "" {
+		t.Fatalf("report %+v", rep.Areas)
 	}
+	if _, err := os.Stat(filepath.Join(e.dir, hArea)); !os.IsNotExist(err) {
+		t.Fatalf("purged area directory exists again: %v", err)
+	}
+	// Applying the same grant keeps it purged; leaving the grant and coming
+	// back starts fresh.
+	e.svc.Apply(grantDoc(0, hArea))
+	wantStatus(t, e.do("GET", "/usage", roKey, nil), 410, codePurged)
+	e.svc.Apply(transfer.Document{})
+	e.svc.Apply(grantDoc(0, hArea))
+	_ = json.Unmarshal(wantStatus(t, e.do("GET", "/usage", roKey, nil), 200, ""), &u)
+	if u.ChunkCount != 0 || u.HeadSeq != 0 {
+		t.Fatalf("fresh area usage %+v", u)
+	}
+}
+
+func TestCrossAreaKeysAreRefused(t *testing.T) {
+	e := newEnv(t, 0)
+	e.svc.Apply(grantDoc(0, hArea, otherArea))
+	other := func(key string) *http.Response {
+		req, _ := http.NewRequest("GET", e.srv.URL+"/v1/areas/"+otherArea+"/usage", nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	wantStatus(t, e.do("GET", "/usage", otherKey, nil), 401, codeUnauthorized)
+	for _, k := range []string{adminKey, rwKey, roKey} {
+		wantStatus(t, other(k), 401, codeUnauthorized)
+	}
+	wantStatus(t, other(otherKey), 200, "")
+}
+
+func TestBatchPutIncompleteFrameIs400(t *testing.T) {
+	e := newEnv(t, 0)
+	id := hChunkID("inc")
+	putOne(e, id, []byte("0123456789"))
+	// the chunk exists; its frame is cut short
+	f := frame(id, []byte("0123456789"))
+	wantStatus(t, e.do("POST", "/chunks/batch-put", rwKey, bytes.NewReader(f[:len(f)-3])), 400, codeInvalidRequest)
+}
+
+func TestAppendTooManyEntries413(t *testing.T) {
+	e := newEnv(t, 0)
+	entries := make([]Entry, MaxAppendEntries+1)
+	for i := range entries {
+		entries[i] = hEntry(fmt.Sprint("m", i), "1", "")
+	}
+	wantStatus(t, e.json("POST", "/journal", rwKey, appendRequest{Entries: entries}), 413, codeTooLarge)
+}
+
+func TestChunkListBadLimit400(t *testing.T) {
+	e := newEnv(t, 0)
+	wantStatus(t, e.do("GET", "/chunks?limit=abc", adminKey, nil), 400, codeInvalidRequest)
+}
+
+func TestUnmatchedRoutesAnswerAreaJSON(t *testing.T) {
+	e := newEnv(t, 0)
+	wantStatus(t, e.do("GET", "/nothing", roKey, nil), 404, codeNotFound)
+	wantStatus(t, e.do("DELETE", "/", adminKey, nil), 404, codeNotFound)
+	resp := e.do("PATCH", "/usage", roKey, nil)
+	if allow := resp.Header.Get("Allow"); !strings.Contains(allow, "GET") {
+		t.Fatalf("Allow %q", allow)
+	}
+	wantStatus(t, resp, 405, codeMethodNotAllowed)
+}
+
+func TestStalledBodyIs408(t *testing.T) {
+	old := bodyIdleTimeout
+	bodyIdleTimeout = 150 * time.Millisecond
+	defer func() { bodyIdleTimeout = old }()
+	e := newEnv(t, 0)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	req, _ := http.NewRequest("PUT", e.srv.URL+"/v1/areas/"+hArea+"/chunks/"+hChunkID("slow"), pr)
+	req.ContentLength = 100
+	req.Header.Set("Authorization", "Bearer "+rwKey)
+	go func() { _, _ = pw.Write([]byte("abc")) }()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, resp, 408, codeTimeout)
 }
 
 func TestReportListsUsagePerArea(t *testing.T) {
@@ -498,5 +591,35 @@ func TestApplyIgnoresMalformedGrants(t *testing.T) {
 	wantStatus(t, e.do("GET", "/usage", "up", nil), 401, codeUnauthorized)
 	if n := len(e.svc.Report().Areas); n != 1 {
 		t.Fatalf("%d areas", n)
+	}
+}
+
+func TestStreamTruncatedMidStreamSaysSo(t *testing.T) {
+	e := newEnv(t, 0)
+	for i := range 3 {
+		wantStatus(t, e.json("POST", "/journal", rwKey, appendRequest{Entries: []Entry{hEntry(fmt.Sprint("u", i), "f", "")}}), 200, "")
+	}
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	var once sync.Once
+	e.svc.beforeRead = func() {
+		first := false
+		once.Do(func() { first = true })
+		if first {
+			close(entered)
+			<-gate
+		}
+	}
+	s := e.stream(1)
+	defer s.resp.Body.Close()
+	<-entered
+	wantStatus(t, e.do("PUT", "/checkpoints/2", rwKey, strings.NewReader("ckpt")), 204, "")
+	wantStatus(t, e.json("POST", "/compact", adminKey, compactRequest{TruncateThroughSeq: 2}), 204, "")
+	close(gate)
+	if l := s.next(t); l != `{"code":"area.journal_truncated"}` {
+		t.Fatalf("line %q", l)
+	}
+	if l := s.next(t); l != "<eof>" {
+		t.Fatalf("after the final line: %q", l)
 	}
 }

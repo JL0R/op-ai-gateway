@@ -35,10 +35,23 @@ type Service struct {
 
 	grants atomic.Pointer[map[string]*areaGrant]
 
-	mu     sync.Mutex
+	mu     sync.Mutex // also orders grant publication against store opening
 	stores map[string]*Store
+	purged map[string]bool // areas purged since they were last granted
 	closed bool
+
+	reportMu  sync.Mutex
+	reportErr map[string]string // last logged store error code per area
+
+	// beforeRead is a test hook called before each stream read.
+	beforeRead func()
 }
+
+// errPurged and errNotGranted are internal; they never carry a path.
+var (
+	errPurged     = errors.New("areastore: area purged")
+	errNotGranted = errors.New("areastore: area not granted")
+)
 
 // New returns a Service holding the area stores under dir (the
 // storage_areas_dir). now is the clock for journal times and the GC race
@@ -47,10 +60,18 @@ func New(dir string, now func() time.Time) *Service {
 	if now == nil {
 		now = time.Now
 	}
-	s := &Service{dir: dir, now: now, heartbeat: DefaultHeartbeat, stores: map[string]*Store{}}
+	s := &Service{dir: dir, now: now, heartbeat: DefaultHeartbeat, stores: map[string]*Store{}, purged: map[string]bool{}, reportErr: map[string]string{}}
 	empty := map[string]*areaGrant{}
 	s.grants.Store(&empty)
 	return s
+}
+
+// SetHeartbeat sets the subscribe stream's heartbeat interval (default 15 s).
+// Call it before serving.
+func (s *Service) SetHeartbeat(d time.Duration) {
+	if d > 0 {
+		s.heartbeat = d
+	}
 }
 
 // Apply swaps in the document's areas. Areas missing from it are refused from
@@ -61,13 +82,19 @@ func (s *Service) Apply(doc transfer.Document) {
 		areas = doc.Storage.Areas
 	}
 	next := buildGrants(areas)
-	s.grants.Store(&next)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.grants.Store(&next)
 	for id, st := range s.stores {
 		if next[id] == nil {
 			_ = st.Close()
 			delete(s.stores, id)
+		}
+	}
+	// A purge lasts until the area leaves the grant.
+	for id := range s.purged {
+		if next[id] == nil {
+			delete(s.purged, id)
 		}
 	}
 }
@@ -84,11 +111,17 @@ func (s *Service) Report() transfer.Report {
 	areas := make([]transfer.AreaReport, 0, len(ids))
 	for _, id := range ids {
 		st, err := s.store(id)
-		if err != nil {
-			slog.Warn("area store unavailable", "area", id, "error", fsx.PathFree(err))
-			areas = append(areas, transfer.AreaReport{AreaID: id, Error: codeFor(err)})
+		if errors.Is(err, errPurged) { // never reopened, so never re-created
+			areas = append(areas, transfer.AreaReport{AreaID: id, OldestSeq: 1})
 			continue
 		}
+		if err != nil {
+			code := codeFor(err)
+			s.logReportError(id, code, err)
+			areas = append(areas, transfer.AreaReport{AreaID: id, Error: code})
+			continue
+		}
+		s.logReportError(id, "", nil)
 		u := st.Usage()
 		areas = append(areas, transfer.AreaReport{
 			AreaID: id, StoredBytes: u.StoredBytes, ChunkCount: u.ChunkCount,
@@ -97,6 +130,22 @@ func (s *Service) Report() transfer.Report {
 		})
 	}
 	return transfer.Report{Areas: areas}
+}
+
+// logReportError logs a broken area once per state change, not on every
+// report cycle.
+func (s *Service) logReportError(id, code string, err error) {
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	if s.reportErr[id] == code {
+		return
+	}
+	if code == "" {
+		delete(s.reportErr, id)
+		return
+	}
+	s.reportErr[id] = code
+	slog.Warn("area store unavailable", "area", id, "code", code, "error", fsx.PathFree(err, ErrCorrupt, ErrJournalFailed, ErrClosed))
 }
 
 // Close closes every open store; the data stays.
@@ -121,6 +170,12 @@ func (s *Service) store(id string) (*Store, error) {
 	if s.closed {
 		return nil, ErrClosed
 	}
+	if s.purged[id] {
+		return nil, errPurged
+	}
+	if (*s.grants.Load())[id] == nil { // re-checked under mu: Apply may have raced
+		return nil, errNotGranted
+	}
 	if st := s.stores[id]; st != nil {
 		return st, nil
 	}
@@ -132,13 +187,15 @@ func (s *Service) store(id string) (*Store, error) {
 	return st, nil
 }
 
-// drop forgets (and closes) the cached store of an area, after a purge.
-func (s *Service) drop(id string, st *Store) {
+// purge removes the area's data and refuses it until it leaves the grant.
+func (s *Service) purge(id string, st *Store) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.purged[id] = true
 	if s.stores[id] == st {
 		delete(s.stores, id)
 	}
+	s.mu.Unlock()
+	return st.Purge()
 }
 
 // Handler is the /v1/areas/ route tree. Every route authenticates first, then
@@ -161,6 +218,25 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("POST "+a+"/compact", s.route(accessAdmin, s.handleCompact))
 	mux.HandleFunc("GET "+a+"/usage", s.route(accessRO, s.handleUsage))
 	mux.HandleFunc("DELETE "+a, s.route(accessAdmin, s.handlePurge))
+	const catchAll = "/v1/areas/"
+	mux.HandleFunc(catchAll, func(w http.ResponseWriter, r *http.Request) {
+		// Nothing matched this path and method: 405 when another method
+		// would match, else 404, both as area JSON.
+		var allow []string
+		for _, m := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete} {
+			probe := r.Clone(r.Context())
+			probe.Method = m
+			if _, pat := mux.Handler(probe); pat != catchAll {
+				allow = append(allow, m)
+			}
+		}
+		if len(allow) == 0 {
+			writeError(w, codeNotFound)
+			return
+		}
+		w.Header().Set("Allow", strings.Join(allow, ", "))
+		writeError(w, codeMethodNotAllowed)
+	})
 	return mux
 }
 
@@ -263,6 +339,12 @@ func codeFor(err error) string {
 	switch {
 	case errors.As(err, &tooBig):
 		return codeTooLarge
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return codeTimeout
+	case errors.Is(err, errPurged):
+		return codePurged
+	case errors.Is(err, errNotGranted):
+		return codeUnauthorized
 	case errors.Is(err, ErrInvalid), errors.Is(err, io.ErrUnexpectedEOF):
 		return codeInvalidRequest
 	case errors.Is(err, ErrQuota):
@@ -319,9 +401,12 @@ func body(w http.ResponseWriter, r *http.Request, limit int64) io.Reader {
 func (s *Service) decode(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
 	if err := json.NewDecoder(body(w, r, limit)).Decode(v); err != nil {
 		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
+		switch {
+		case errors.As(err, &tooBig):
 			writeError(w, codeTooLarge)
-		} else {
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			writeError(w, codeTimeout)
+		default:
 			writeError(w, codeInvalidRequest)
 		}
 		return false
@@ -440,15 +525,12 @@ func (s *Service) handleBatchGet(w http.ResponseWriter, r *http.Request, c *call
 	if !ok {
 		return
 	}
-	files := make([]*os.File, 0, len(ids))
-	sizes := make([]int64, 0, len(ids))
-	defer func() {
-		for _, f := range files {
-			_ = f.Close()
-		}
-	}()
+	// Size every chunk first (opening and closing one at a time, so no more
+	// than one descriptor is held) so 404 and 413 can still be answered
+	// before the header.
+	sizes := make([]int64, len(ids))
 	var total int64
-	for _, id := range ids {
+	for i, id := range ids {
 		f, size, err := c.st.GetChunk(id)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
@@ -458,8 +540,8 @@ func (s *Service) handleBatchGet(w http.ResponseWriter, r *http.Request, c *call
 			s.fail(w, c.areaID, err)
 			return
 		}
-		files = append(files, f)
-		sizes = append(sizes, size)
+		_ = f.Close()
+		sizes[i] = size
 		total += frameHeader + idLen + size
 		if total > MaxBatchBytes {
 			writeError(w, codeTooLarge)
@@ -471,15 +553,29 @@ func (s *Service) handleBatchGet(w http.ResponseWriter, r *http.Request, c *call
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
-	for i, f := range files {
+	for i, id := range ids {
+		// Each file is opened only when its frame is written. A chunk that
+		// vanished or changed meanwhile ends the answer short, which the
+		// client sees as a truncated body.
+		f, size, err := c.st.GetChunk(id)
+		if err != nil || size != sizes[i] {
+			if f != nil {
+				_ = f.Close()
+			}
+			panic(http.ErrAbortHandler)
+		}
 		var head [frameHeader + idLen]byte
-		binary.BigEndian.PutUint32(head[:frameHeader], uint32(idLen+sizes[i]))
-		copy(head[frameHeader:], ids[i])
+		binary.BigEndian.PutUint32(head[:frameHeader], uint32(idLen+size))
+		copy(head[frameHeader:], id)
 		_ = rc.SetWriteDeadline(time.Now().Add(bodyIdleTimeout))
-		if _, err := w.Write(head[:]); err != nil {
+		_, werr := w.Write(head[:])
+		if werr == nil {
+			copyWithDeadline(w, f)
+		}
+		_ = f.Close()
+		if werr != nil {
 			return
 		}
-		copyWithDeadline(w, f)
 	}
 }
 
@@ -505,7 +601,7 @@ func (s *Service) handleBatchPut(w http.ResponseWriter, r *http.Request, c *call
 			s.fail(w, c.areaID, err)
 			return
 		}
-		frame := io.LimitReader(in, n-idLen)
+		frame := &io.LimitedReader{R: in, N: n - idLen}
 		if err := c.st.PutChunk(string(id[:]), frame, n-idLen, c.grant.quota); err != nil {
 			s.fail(w, c.areaID, err)
 			return
@@ -515,6 +611,10 @@ func (s *Service) handleBatchPut(w http.ResponseWriter, r *http.Request, c *call
 			s.fail(w, c.areaID, err)
 			return
 		}
+		if frame.N != 0 { // the body ended inside the frame
+			writeError(w, codeInvalidRequest)
+			return
+		}
 		stored++
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stored": stored})
@@ -522,9 +622,11 @@ func (s *Service) handleBatchPut(w http.ResponseWriter, r *http.Request, c *call
 
 func (s *Service) handleChunkList(w http.ResponseWriter, r *http.Request, c *call) {
 	limit, ok := uintParam(r, "limit")
-	if !ok || limit > MaxListChunks {
-		limit = MaxListChunks
+	if !ok {
+		writeError(w, codeInvalidRequest)
+		return
 	}
+	limit = min(limit, MaxListChunks)
 	chunks, next, err := c.st.ListChunks(r.URL.Query().Get("after"), int(limit))
 	if err != nil {
 		s.fail(w, c.areaID, err)
@@ -574,6 +676,10 @@ type appendRequest struct {
 func (s *Service) handleAppend(w http.ResponseWriter, r *http.Request, c *call) {
 	var req appendRequest
 	if !s.decode(w, r, MaxAppendBytes, &req) {
+		return
+	}
+	if len(req.Entries) > MaxAppendEntries {
+		writeError(w, codeTooLarge)
 		return
 	}
 	for i := range req.Entries {
@@ -649,7 +755,16 @@ func (s *Service) handleStream(w http.ResponseWriter, r *http.Request, c *call) 
 		return
 	}
 	for s.stillGranted(c) {
+		if s.beforeRead != nil {
+			s.beforeRead()
+		}
 		recs, _, err := c.st.Read(next, 0)
+		if errors.Is(err, ErrTruncated) {
+			// Compaction passed the reader: say so, so a client can tell
+			// this from a shutdown and resync.
+			send(apiError{Code: codeJournalTruncated})
+			return
+		}
 		if err != nil {
 			return
 		}
@@ -747,9 +862,7 @@ func (s *Service) handleUsage(w http.ResponseWriter, _ *http.Request, c *call) {
 }
 
 func (s *Service) handlePurge(w http.ResponseWriter, _ *http.Request, c *call) {
-	err := c.st.Purge()
-	s.drop(c.areaID, c.st)
-	if err != nil {
+	if err := s.purge(c.areaID, c.st); err != nil {
 		s.fail(w, c.areaID, err)
 		return
 	}
