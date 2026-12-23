@@ -6,6 +6,7 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"maps"
 	"math"
 	"net/http"
@@ -179,7 +180,7 @@ func (s *Server) handleCodexAlphaSearch(w http.ResponseWriter, r *http.Request) 
 		writeCodexSearchOutput(w, codexSearchBadShapeText)
 		return
 	}
-	s.runCodexGatewaySearch(w, r, token, req)
+	writeJSON(w, http.StatusOK, s.runCodexGatewaySearch(r.Context(), token, req))
 }
 
 // codexSearchAdmission is admitPrincipal's verdict in the words Codex shows its
@@ -228,7 +229,11 @@ func (s *Server) relayCodexSearchToVendor(w http.ResponseWriter, r *http.Request
 	}
 	// The answer is held back until it is known to be a success: a failure is
 	// discarded (its usage row is still recorded by the relay).
+	// It is also a complete success: a 2xx status line is written before the body
+	// is read, so a transfer cut off mid-body (or an answer over the hold's cap)
+	// would otherwise reach Codex as a truncated document.
 	held := &heldResponseWriter{h: http.Header{}, status: http.StatusOK}
+	var copyErr error
 	s.proxyNative(held, r, nativeRelay{
 		token:    token,
 		target:   target,
@@ -236,8 +241,9 @@ func (s *Server) relayCodexSearchToVendor(w http.ResponseWriter, r *http.Request
 		raw:      raw,
 		pfReq:    pf.Req,
 		endpoint: endpointAlphaSearch,
+		copyErr:  &copyErr,
 	})
-	if held.status < 200 || held.status > 299 {
+	if held.status < 200 || held.status > 299 || copyErr != nil || held.overflowed {
 		return false
 	}
 	maps.Copy(w.Header(), held.h)
@@ -247,17 +253,32 @@ func (s *Server) relayCodexSearchToVendor(w http.ResponseWriter, r *http.Request
 }
 
 // heldResponseWriter buffers a response so the caller can decide afterwards
-// whether it reaches the client.
+// whether it reaches the client. Its buffer is bounded by heldResponseCap: a
+// write past it is refused (which ends the relay's copy with an error) and sets
+// overflowed, so a vendor cannot make the gateway buffer without limit.
 type heldResponseWriter struct {
-	h      http.Header
-	status int
-	body   bytes.Buffer
+	h          http.Header
+	status     int
+	body       bytes.Buffer
+	overflowed bool
 }
 
-func (d *heldResponseWriter) Header() http.Header         { return d.h }
-func (d *heldResponseWriter) WriteHeader(status int)      { d.status = status }
-func (d *heldResponseWriter) Write(p []byte) (int, error) { return d.body.Write(p) }
-func (d *heldResponseWriter) Flush()                      { /* held until the caller decides */ }
+// heldResponseCap bounds a held vendor answer. A search answer is a few
+// kilobytes to a few hundred; 8 MiB is far above any and still small.
+const heldResponseCap = 8 << 20
+
+var errHeldResponseTooLarge = errors.New("held response over its cap")
+
+func (d *heldResponseWriter) Header() http.Header    { return d.h }
+func (d *heldResponseWriter) WriteHeader(status int) { d.status = status }
+func (d *heldResponseWriter) Write(p []byte) (int, error) {
+	if d.body.Len()+len(p) > heldResponseCap {
+		d.overflowed = true
+		return 0, errHeldResponseTooLarge
+	}
+	return d.body.Write(p)
+}
+func (d *heldResponseWriter) Flush() { /* held until the caller decides */ }
 
 // discardResponseWriter takes a response nobody will read.
 type discardResponseWriter struct{ h http.Header }
@@ -270,10 +291,3 @@ func (d *discardResponseWriter) Header() http.Header {
 }
 func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
 func (d *discardResponseWriter) WriteHeader(int)             { /* discarded */ }
-
-// runCodexGatewaySearch answers a search with the gateway's own web search
-// instance. Until that search exists it says web search is not set up for this
-// token, which Codex shows to the model.
-func (s *Server) runCodexGatewaySearch(w http.ResponseWriter, _ *http.Request, _ auth.Token, _ codexSearchRequest) {
-	writeCodexSearchOutput(w, codexSearchNotSetUpText)
-}

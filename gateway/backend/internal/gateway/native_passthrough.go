@@ -1490,6 +1490,9 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		copyErr = copier.run(relayBody)
 	}
 
+	if rel.copyErr != nil {
+		*rel.copyErr = copyErr
+	}
 	status, errorCode := s.nativeTerminalStatus(r, resp.StatusCode, rel.pfReq, serverName, idledOut.Load(), copyErr, start)
 	// The agent ended an otherwise clean stream with its terminal error frame: the
 	// request failed, under the agent's own code, though the wire status stays the
@@ -1649,6 +1652,12 @@ type nativeRelay struct {
 	endpoint     sessionEndpoint
 	contentType  string
 	upstreamBody []byte
+	// copyErr, when set, receives the error that ended the copy of the upstream's
+	// body to w (a transfer cut off mid-body, or a write error of w), nil when the
+	// body was copied whole. The caller of a relay that writes to a held writer
+	// reads it to tell a complete answer from a truncated one; the status line
+	// has been written long before the body ends, so it alone cannot.
+	copyErr *error
 	// bufferedRetry is set only on the relay of a STREAMED audio request (a
 	// transcription or a speech synthesis, pfReq.Stream): it builds the body and
 	// Content-Type of the one-shot request proxyNative sends instead when the upstream

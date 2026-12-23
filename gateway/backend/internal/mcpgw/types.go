@@ -21,6 +21,9 @@ const (
 	EndpointHostedResponses = "hosted_responses"
 	EndpointHostedMessages  = "hosted_messages"
 	EndpointChat            = "chat"
+	// EndpointCodexSearch records the calls of Codex's standalone web search
+	// (POST /v1/alpha/search) when the gateway answers it itself.
+	EndpointCodexSearch = "codex_alpha_search"
 )
 
 // The outcomes of a tool call.

@@ -223,7 +223,7 @@ These are deliberate design decisions; keep them when simplifying.
 - **Call record.** Every `tools/call` the gateway dispatches or refuses itself, on the endpoint or
   in-process, writes one `mcp_tool_calls` row ([Data Model](../reference/data-model.md#mcp-gateway)): `server_id`, `server_slug`, `tool`,
   the principal (`user_id` or `service_id`, `token_id`, `project_id`, the OAuth client), `endpoint`
-  (`aggregate`, `server`, `chat`, `hosted_responses`, `hosted_messages`), `duration_ms`, `outcome`
+  (`aggregate`, `server`, `chat`, `hosted_responses`, `hosted_messages`, `codex_alpha_search`), `duration_ms`, `outcome`
   and `error_code`, and the client's name and version (cut to 64 bytes).
 
   | Outcome | When | `error_code` |

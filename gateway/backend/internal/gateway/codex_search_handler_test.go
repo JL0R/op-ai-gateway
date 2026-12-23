@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -370,5 +371,47 @@ func TestCodexSearchAllowlistExcludedFallsToGateway(t *testing.T) {
 	requireNotSetUp(t, e.post(t, "/v1/alpha/search", codexSearchBody, nil))
 	if got := len(e.up.requests()); got != 0 {
 		t.Fatalf("upstream requests = %d, want 0", got)
+	}
+}
+
+// A vendor 2xx whose body is cut off mid-transfer is a failed call: the gateway
+// answers instead of relaying half a document.
+func TestCodexSearchVendorTruncatedBodyFallsToGateway(t *testing.T) {
+	e := newCodexSearchE2E(t, "auto")
+	e.up.setReply(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(codexSearchAnswer)))
+		_, _ = io.WriteString(w, codexSearchAnswer[:len(codexSearchAnswer)/2])
+		// Returning with the declared length unmet makes the server drop the connection.
+	})
+	rec := e.post(t, "/v1/alpha/search", codexSearchBody, nil)
+	requireNotSetUp(t, rec)
+	if ev := lastUsageEvent(t, e.srv); ev.Status != "error" {
+		t.Fatalf("usage row = %+v, want the cut transfer recorded as an error", ev)
+	}
+}
+
+// The held vendor answer is bounded: a 2xx larger than the cap is not buffered
+// without end, and falls to the gateway search.
+func TestCodexSearchVendorAnswerOverCapFallsToGateway(t *testing.T) {
+	e := newCodexSearchE2E(t, "auto")
+	big := `{"output":"` + strings.Repeat("a", heldResponseCap+1) + `","results":[]}`
+	e.up.setReply(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, big)
+	})
+	requireNotSetUp(t, e.post(t, "/v1/alpha/search", codexSearchBody, nil))
+}
+
+func TestHeldResponseWriterCap(t *testing.T) {
+	h := &heldResponseWriter{h: http.Header{}, status: http.StatusOK}
+	if n, err := h.Write(make([]byte, heldResponseCap)); err != nil || n != heldResponseCap || h.overflowed {
+		t.Fatalf("a write up to the cap = %d, %v, overflowed %v; want it accepted", n, err, h.overflowed)
+	}
+	if _, err := h.Write([]byte{1}); err == nil || !h.overflowed {
+		t.Fatalf("a write past the cap: err = %v, overflowed %v; want an error and the flag", err, h.overflowed)
+	}
+	if h.body.Len() > heldResponseCap {
+		t.Fatalf("buffer holds %d bytes, want at most the cap", h.body.Len())
 	}
 }

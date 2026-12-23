@@ -125,6 +125,8 @@ type hostedSearx struct {
 	queries []string
 	hits    []websearch.Hit
 	delay   time.Duration
+	// lastRange is the latest request's time_range.
+	lastRange string
 	// onQuery, when set, runs as each query arrives.
 	onQuery func()
 	// status, when set, is the HTTP status of every answer (no body).
@@ -137,6 +139,7 @@ func newHostedSearx(t *testing.T, hits ...websearch.Hit) *hostedSearx {
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.queries = append(s.queries, r.URL.Query().Get("q"))
+		s.lastRange = r.URL.Query().Get("time_range")
 		delay, onQuery, status := s.delay, s.onQuery, s.status
 		s.mu.Unlock()
 		if onQuery != nil {
@@ -155,6 +158,13 @@ func newHostedSearx(t *testing.T, hits ...websearch.Hit) *hostedSearx {
 	}))
 	t.Cleanup(s.srv.Close)
 	return s
+}
+
+// lastFreshness is the freshness of the latest query, as SearXNG's time_range.
+func (s *hostedSearx) lastFreshness() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastRange
 }
 
 func (s *hostedSearx) count() int {
