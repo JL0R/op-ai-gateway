@@ -418,3 +418,27 @@ func TestResolveTakesTheClusterBoundOnALaterTurn(t *testing.T) {
 		})
 	}
 }
+
+// A loaded-only request never starts a cluster: a cold head whose model even reads
+// loaded is refused ErrNoLoadedInstance at once, without a queue to park in, where an
+// ordinary request is served by the head and signals its cluster to start.
+func TestResolveLoadedOnlyRefusesAColdClusterHead(t *testing.T) {
+	now := instanceCapacityNow
+	gate := &fakeClusterGate{verdicts: map[string]ClusterGateVerdict{clusterTestMapping: parkable(time.Minute)}}
+	r, sink := clusterResolver(clusterHeadStore(t, now, 0, 600000), now, gate)
+	r.SetLoadedModelChecker(&fakeLoaded{byServer: map[string][]string{clusterTestServer: {"big-up"}}})
+	req := chatRequest(clusterTestModel)
+	req.LoadedOnly = true
+
+	if _, err := r.Resolve(context.Background(), auth.Token{}, req); !errors.Is(err, ErrNoLoadedInstance) {
+		t.Fatalf("loaded-only Resolve err = %v, want ErrNoLoadedInstance", err)
+	}
+	if len(sink.got) != 0 {
+		t.Fatalf("demand signals = %+v, want none", sink.got)
+	}
+
+	target, err := r.Resolve(context.Background(), auth.Token{}, chatRequest(clusterTestModel))
+	if err != nil || target.RouteID != clusterTestMapping || len(sink.got) != 1 {
+		t.Fatalf("ordinary Resolve = %q, %v with signals %+v; want the cold head and its one signal (the fixture's premise)", target.RouteID, err, sink.got)
+	}
+}
