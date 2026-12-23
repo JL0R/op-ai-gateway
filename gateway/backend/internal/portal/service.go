@@ -3817,8 +3817,12 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// not: with visibility unknown they cannot tell a hidden model from a
 			// shown one (see claudeAliasesFromListing).
 			overlayLoaded := false
+			// groupEntries keeps the overlay's groups past this block, so the
+			// vendor tools overlay below can fold them again (overlayVendorToolsFlags).
+			var groupEntries []groupOverlayEntry
 			if entries, suppressSet, gErr := s.modelGroupOverlay(ctx, flavors); gErr == nil {
 				overlayLoaded = true
+				groupEntries = entries
 				// A group is "loaded" iff its highest-priority OFFERABLE member is
 				// loaded -- except for a loaded_only group, where ANY loaded member
 				// is what will actually be served, so any of them makes it loaded
@@ -4020,8 +4024,10 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				// Tools likewise, before the aliases inherit it: a vendor reports
 				// no tool support either way, so its model counts as capable
 				// (toolsFlagsByName's fail-open), and a vendor-only name, which no
-				// mapping folds, must not read the zero value.
-				overlayVendorToolsFlags(toolsOn, vendor)
+				// mapping folds, must not read the zero value. The groups were
+				// folded before the vendor listing was read, so they are folded
+				// again over the raised member flags.
+				overlayVendorToolsFlags(toolsOn, vendor, groupEntries)
 				// A vendor model of a name makes a send under it possibly
 				// vendor-served, so the name is not local. Cleared here, before
 				// the aliases inherit it, so an alias onto a shared name is not
