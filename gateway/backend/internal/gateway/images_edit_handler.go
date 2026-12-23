@@ -108,6 +108,10 @@ type imageEditForm struct {
 	// (requestedN).
 	n      string
 	nParts int
+	// json is set when the client sent a JSON edit (Codex's shape) instead of a
+	// multipart form; only the OpenAI subscription target takes one
+	// (relayImageEdit). The fields above are then filled from it.
+	json *imageEditJSON
 }
 
 func (f imageEditForm) routingModel() string { return strings.TrimSpace(f.model) }
@@ -205,7 +209,7 @@ func (s *Server) handleOpenAIImagesEdit(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	form, err := parseImageEditForm(r.Header.Get(contentTypeHeader), raw)
+	form, err := parseImageEditRequest(r.Header.Get(contentTypeHeader), raw)
 	if err != nil {
 		writeRequestError(w, err)
 		return
@@ -746,6 +750,14 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 	if !ok {
 		return
 	}
+	subscription := isOpenAISubscriptionTarget(target)
+	if form.json != nil && !subscription {
+		// Refused after the resolve (the target decides) and before anything is
+		// built or sent; a JSON edit for any other target is a Phase 2 conversion.
+		s.recordImageEditBadRequest(w, r, token, req, raw, start, codeImageEditJSONUnsupported,
+			"a JSON image edit is only accepted for a model served by an OpenAI subscription account; send multipart/form-data")
+		return
+	}
 	// The multipart_proxy gate (imageEditTargetServed): after the resolve and the
 	// served-flavor conjunct, so a refusal those make still wins, and before
 	// anything is built or sent, so an agent that cannot take the edit is never
@@ -781,6 +793,27 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 		// A re-selected attempt runs this whole function again, so whether the
 		// drop-first workaround applies is decided anew for the target it picks.
 		reselect: relayAgain(req, func(again inference.Request) { s.relayImageEdit(w, r, token, again, form, raw, maskPNG) }),
+	}
+	if subscription {
+		// The ChatGPT backend reads an edit as JSON: the client's own JSON goes
+		// out as it is (proxyNative sets the model), a multipart form is converted
+		// -- its mask dropped, there being nowhere to put it.
+		if form.json == nil {
+			body, err := multipartEditToJSON(form, raw)
+			if err != nil {
+				code, message := invalidImageEditRequest, err.Error()
+				var refusal *inference.Error
+				if errors.As(err, &refusal) {
+					code, message = refusal.Code, refusal.Message
+				}
+				s.recordImageEditBadRequest(w, r, token, req, raw, start, code, message)
+				return
+			}
+			rel.upstreamBody = body
+		}
+		rel.contentType = jsonContentType
+		s.proxyNative(w, r, rel)
+		return
 	}
 	sent := len(raw)
 	// The converted mask is sd-server's luminance mask. A GitHub Copilot target
@@ -834,8 +867,15 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 func (s *Server) recordImageSourceRefusal(w http.ResponseWriter, r *http.Request, token auth.Token, req inference.Request, raw []byte, start time.Time, refusal *imageSourceRefusal) {
 	slog.Warn("image edit rejected: the source is not an uploaded file for an sglang_omni target",
 		"path", r.URL.Path, "model", req.Model, "field", refusal.field)
+	s.recordImageEditBadRequest(w, r, token, req, raw, start, imagesSourceUnsupported, refusal.message)
+}
+
+// recordImageEditBadRequest answers an already-admitted edit with a 400 of its own
+// code and records the usage row recordImagesRoutingFailure records (no upstream
+// call, billed as image, 0).
+func (s *Server) recordImageEditBadRequest(w http.ResponseWriter, r *http.Request, token auth.Token, req inference.Request, raw []byte, start time.Time, code, message string) {
 	id := nextRequestID()
 	capturing := s.capturingEnabled(token)
-	body := writeJSONCaptured(w, http.StatusBadRequest, apierror.Response(imagesSourceUnsupported, refusal.message, ""))
-	s.recordUsage(start, token, req, routing.Target{}, provider.Response{}, imagesSourceUnsupported, "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: http.StatusBadRequest, ContentType: jsonContentType, BillingUnit: usage.BillingUnitImage}, id, buildCaptureInput(capturing, token.UserID, token.Secret, r, raw, w.Header(), body, http.StatusBadRequest, req.APIFlavor), nil)
+	body := writeJSONCaptured(w, http.StatusBadRequest, apierror.Response(code, message, ""))
+	s.recordUsage(start, token, req, routing.Target{}, provider.Response{}, code, "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: http.StatusBadRequest, ContentType: jsonContentType, BillingUnit: usage.BillingUnitImage}, id, buildCaptureInput(capturing, token.UserID, token.Secret, r, raw, w.Header(), body, http.StatusBadRequest, req.APIFlavor), nil)
 }

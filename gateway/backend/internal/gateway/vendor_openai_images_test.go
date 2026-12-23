@@ -148,6 +148,10 @@ func TestOpenAISubscriptionImageGenerationRelay(t *testing.T) {
 			t.Errorf("client header %s reached the upstream: %q", name, v)
 		}
 	}
+	// The gateway's own Openai-Beta wins over the client's.
+	if got := call.header.Get("Openai-Beta"); got != "responses=experimental" {
+		t.Fatalf("Openai-Beta = %q, want the gateway's responses=experimental", got)
+	}
 	requireJSONEqual(t, "upstream body", call.body, openAIImagesCodexBody)
 	if rec.Body.String() != openAIImagesAnswer {
 		t.Fatal("client body is not the upstream's bytes (data[0].b64_json, generation_id, encrypted_edit_state must pass through)")
