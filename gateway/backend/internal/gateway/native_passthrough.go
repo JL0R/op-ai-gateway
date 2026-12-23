@@ -262,11 +262,20 @@ func upstreamPath(target routing.Target, apiFlavor string, endpoint sessionEndpo
 	// and no translate fallback either, so it is answered here, before the
 	// mode lookup and the provider fallbacks below apply -- both of which
 	// are chat/responses/messages concerns that do not exist for images.
+	//
+	// A ChatGPT-subscription target is the exception to the /v1 prefix: the
+	// Codex backend serves images at {endpoint}/images/{generations,edits}
+	// (endpoint already ends in /backend-api/codex), the way /responses has no
+	// /v1 there either.
 	if apiFlavor == apiFlavorImages {
-		if endpoint == endpointImagesEdit {
-			return "/v1/images/edits"
+		prefix := "/v1"
+		if isOpenAISubscriptionTarget(target) {
+			prefix = ""
 		}
-		return "/v1/images/generations"
+		if endpoint == endpointImagesEdit {
+			return prefix + "/images/edits"
+		}
+		return prefix + "/images/generations"
 	}
 	// transcription is answered here for the same reason as images and speech
 	// (no EndpointMode to look up, no translate fallback, none of the provider
@@ -1383,6 +1392,9 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 			attachCodexPrincipalLimitStanding(r.Context(), w.Header(), now, rel.token.CodexModelSwitchPrompt)
 		}
 	}
+	if isOpenAISubscriptionImages(rel.pfReq.APIFlavor, rel.target) {
+		s.forwardImageRateLimitHeaders(r.Context(), w.Header(), resp.Header, rel)
+	}
 	if !hostedRun || rel.pfReq.Stream {
 		w.WriteHeader(resp.StatusCode)
 	}
@@ -2393,4 +2405,21 @@ func jsonPayloads(body []byte) [][]byte {
 		return [][]byte{body}
 	}
 	return payloads
+}
+
+// forwardImageRateLimitHeaders relays a ChatGPT-subscription image answer's Codex
+// limit family (x-codex-active-limit: imagegen_premium and the window figures) to
+// the client; Codex reads it behind any provider. It is gated exactly as on the
+// Responses passthrough -- opt-in (send_usage_limits), vendor figures only to an
+// entitled caller, retry-after and x-should-retry always -- but it is ONLY that
+// header forwarding: the cached-window and principal-limit overlays are Responses
+// concerns (they stand for the account's chat windows), and these figures describe
+// the image family, so nothing of the gateway's own is merged into them.
+// recordUsage likewise keeps these headers out of the account's usage snapshot.
+func (s *Server) forwardImageRateLimitHeaders(ctx context.Context, dst, src http.Header, rel nativeRelay) {
+	var gated func(string) bool
+	if rel.token.SendUsageLimits && hasCodexRateLimitHeader(src) && s.rateLimitFiguresEntitled(ctx, rel.token, rel.target) {
+		gated = isCodexRateLimitHeader
+	}
+	forwardRateLimitHeaders(dst, src, gated)
 }

@@ -304,3 +304,17 @@ func parseEpochSeconds(s string) (time.Time, bool) {
 	nsec := int64((f - float64(sec)) * float64(time.Second))
 	return time.Unix(sec, nsec).UTC(), true
 }
+
+// isOpenAISubscriptionTarget reports whether t is served by a ChatGPT
+// subscription account through the Codex backend.
+func isOpenAISubscriptionTarget(t routing.Target) bool {
+	return t.Subscription && t.Provider == routing.ProviderVendorOpenAISubscription
+}
+
+// isOpenAISubscriptionImages reports whether a call is an image request served
+// by a ChatGPT subscription account. Its answer's x-codex-* figures describe the
+// image limit family, not the account's Responses windows, so they are relayed to
+// the client but never scraped into the account's usage snapshot.
+func isOpenAISubscriptionImages(apiFlavor string, t routing.Target) bool {
+	return apiFlavor == apiFlavorImages && isOpenAISubscriptionTarget(t)
+}
