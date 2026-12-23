@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ChatSuggestArgs, ChatSuggestTurn } from '../../../api/chatSuggest';
+import { PortalApiError } from '../../../api/transport';
+
+const DEFAULT_DEBOUNCE_MS = 300;
+const ERROR_THROTTLE_MS = 60_000;
+const NOT_READY_CODE = 'portal.chat_suggest_not_ready';
+
+export type GhostState = {
+  suggestion: string;
+  status: 'idle' | 'not_ready' | 'error';
+  errorMessage?: string;
+};
+
+export type GhostOptions = {
+  enabled: boolean;
+  model: string;
+  runAsTokenId: string;
+  // chat id + token id + model: an answer or cache entry from another context
+  // is never shown.
+  contextKey: string;
+  history: ChatSuggestTurn[];
+  suggest: (args: ChatSuggestArgs, signal: AbortSignal) => Promise<string>;
+  debounceMs?: number;
+  now?: () => number;
+};
+
+type Draft = { text: string; caret: number; eligible: boolean };
+type CacheEntry = { contextKey: string; prefix: string; completion: string };
+
+// Mirrors CompletionEngine.fromCache in the VS Code extension: the typed text
+// must be a strict prefix of the remaining completion.
+function fromCache(c: CacheEntry | undefined, contextKey: string, prefix: string) {
+  if (c?.contextKey !== contextKey || !prefix.startsWith(c.prefix)) return undefined;
+  const typed = prefix.slice(c.prefix.length);
+  if (typed === '' || typed.length >= c.completion.length || !c.completion.startsWith(typed)) {
+    return undefined;
+  }
+  return c.completion.slice(typed.length);
+}
+
+export function useGhostSuggestion(opts: GhostOptions) {
+  const [state, setState] = useState<GhostState>({ suggestion: '', status: 'idle' });
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
+
+  const draftRef = useRef<Draft>({ text: '', caret: 0, eligible: false });
+  const cacheRef = useRef<CacheEntry | undefined>(undefined);
+  const suggestionRef = useRef('');
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const ctrlRef = useRef<AbortController | undefined>(undefined);
+  const inFlightRef = useRef(false);
+  const pendingRef = useRef(false); // the pause passed while a request was in flight
+  const notReadyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const lastReportedRef = useRef(new Map<string, number>());
+
+  const setSuggestion = useCallback((suggestion: string) => {
+    suggestionRef.current = suggestion;
+    setState((s) => (s.suggestion === suggestion ? s : { ...s, suggestion }));
+  }, []);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== undefined) clearTimeout(timerRef.current);
+    timerRef.current = undefined;
+  }, []);
+
+  const fireRef = useRef<() => void>(() => undefined);
+  fireRef.current = () => {
+    pendingRef.current = false;
+    const o = optsRef.current;
+    const d = draftRef.current;
+    if (!o.enabled || !d.eligible || notReadyRef.current) return;
+    if (inFlightRef.current) {
+      pendingRef.current = true;
+      return;
+    }
+    const asked = {
+      contextKey: o.contextKey,
+      prefix: d.text.slice(0, d.caret),
+      suffix: d.text.slice(d.caret),
+    };
+    const ctrl = new AbortController();
+    ctrlRef.current = ctrl;
+    inFlightRef.current = true;
+    const settled = () => {
+      inFlightRef.current = false;
+      if (ctrlRef.current === ctrl) ctrlRef.current = undefined;
+      if (!mountedRef.current) return;
+      if (pendingRef.current) fireRef.current();
+    };
+    const fresh = () => {
+      const cur = draftRef.current;
+      return (
+        mountedRef.current &&
+        optsRef.current.enabled &&
+        optsRef.current.contextKey === asked.contextKey &&
+        cur.eligible &&
+        cur.text.slice(0, cur.caret) === asked.prefix &&
+        cur.text.slice(cur.caret) === asked.suffix
+      );
+    };
+    optsRef.current
+      .suggest(
+        {
+          model: o.model,
+          prefix: asked.prefix,
+          suffix: asked.suffix,
+          history: o.history,
+          runAsTokenId: o.runAsTokenId || undefined,
+        },
+        ctrl.signal,
+      )
+      .then(
+        (completion) => {
+          if (fresh() && completion !== '') {
+            cacheRef.current = {
+              contextKey: asked.contextKey,
+              prefix: asked.prefix,
+              completion,
+            };
+            setSuggestion(completion);
+          }
+          if (mountedRef.current)
+            setState((s) => ({ ...s, status: 'idle', errorMessage: undefined }));
+          settled();
+        },
+        (err: unknown) => {
+          if (mountedRef.current && !ctrl.signal.aborted) {
+            if (err instanceof PortalApiError && err.code === NOT_READY_CODE) {
+              notReadyRef.current = true;
+              pendingRef.current = false;
+              setState({ suggestion: suggestionRef.current, status: 'not_ready' });
+            } else {
+              const message = err instanceof Error ? err.message : 'Suggestion failed';
+              const now = (optsRef.current.now ?? Date.now)();
+              const last = lastReportedRef.current.get(message);
+              const report = last === undefined || now - last >= ERROR_THROTTLE_MS;
+              if (report) {
+                for (const [m, at] of lastReportedRef.current) {
+                  if (now - at >= ERROR_THROTTLE_MS) lastReportedRef.current.delete(m);
+                }
+                lastReportedRef.current.set(message, now);
+              }
+              setState((s) => ({
+                ...s,
+                status: 'error',
+                errorMessage: report ? message : undefined,
+              }));
+            }
+          }
+          settled();
+        },
+      );
+  };
+
+  const onDraftChange = useCallback(
+    (text: string, caret: number, hasSelection: boolean, composing: boolean) => {
+      const o = optsRef.current;
+      const eligible =
+        o.enabled &&
+        !hasSelection &&
+        !composing &&
+        text.trim() !== '' &&
+        caret >= 0 &&
+        caret <= text.length;
+      draftRef.current = { text, caret, eligible };
+      clearTimer();
+      if (eligible) {
+        const rest = fromCache(cacheRef.current, o.contextKey, text.slice(0, caret));
+        if (rest !== undefined) {
+          setSuggestion(rest);
+          return;
+        }
+      }
+      cacheRef.current = undefined;
+      pendingRef.current = false;
+      setSuggestion('');
+      if (!eligible) return;
+      timerRef.current = setTimeout(() => {
+        timerRef.current = undefined;
+        fireRef.current();
+      }, o.debounceMs ?? DEFAULT_DEBOUNCE_MS);
+    },
+    [clearTimer, setSuggestion],
+  );
+
+  const accept = useCallback(() => {
+    const s = suggestionRef.current;
+    cacheRef.current = undefined;
+    setSuggestion('');
+    return s;
+  }, [setSuggestion]);
+
+  const dismiss = useCallback(() => {
+    clearTimer();
+    pendingRef.current = false;
+    cacheRef.current = undefined;
+    setSuggestion('');
+  }, [clearTimer, setSuggestion]);
+
+  // not_ready sticks until the model is loaded again (enabled false -> true).
+  useEffect(() => {
+    if (opts.enabled) return;
+    clearTimer();
+    pendingRef.current = false;
+    notReadyRef.current = false;
+    cacheRef.current = undefined;
+    suggestionRef.current = '';
+    setState({ suggestion: '', status: 'idle' });
+  }, [opts.enabled, clearTimer]);
+
+  // A different chat, token or model never shows the old suggestion.
+  useEffect(() => {
+    cacheRef.current = undefined;
+    setSuggestion('');
+  }, [opts.contextKey, setSuggestion]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimer();
+      ctrlRef.current?.abort();
+    };
+  }, [clearTimer]);
+
+  return { ...state, onDraftChange, accept, dismiss };
+}
