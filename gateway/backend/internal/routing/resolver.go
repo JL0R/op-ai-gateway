@@ -1612,7 +1612,11 @@ func vendorAccountModelTarget(acc VendorAccount, m VendorAccountModel, token aut
 	case VendorOpenAI:
 		// OpenAI: native passthrough of an inbound Responses request, or translate of
 		// a chat request, both to the ChatGPT backend. The FINE req.APIFlavor picks
-		// which (see vendorSubscriptionOpenAITarget).
+		// which (see vendorSubscriptionOpenAITarget). An image row (gpt-image-2)
+		// is an images model only: it is never a chat or Responses target.
+		if IsVendorImageModel(acc, m, CapabilityImage) || IsVendorImageModel(acc, m, CapabilityImageEdit) {
+			return Target{}, false
+		}
 		return vendorSubscriptionOpenAITarget(acc, m, req.Model, apiFlavor, req.APIFlavor), true
 	case VendorGitHubCopilot:
 		// GitHub Copilot: the row's own Endpoints pick the wire (copilotChatTarget).

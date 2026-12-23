@@ -81,6 +81,11 @@ func jsonEditToMultipart(edit imageEditJSON, viaCodexTarget bool) (body []byte, 
 		fields = append(fields, [2]string{"output_format", edit.OutputFormat})
 	}
 	if c := strings.TrimSpace(string(edit.OutputCompression)); c != "" && c != "null" {
+		// A JSON string ("70") is written as its text, not with the quotes.
+		var unquoted string
+		if json.Unmarshal([]byte(c), &unquoted) == nil {
+			c = strings.TrimSpace(unquoted)
+		}
 		fields = append(fields, [2]string{"output_compression", c})
 	}
 	if !viaCodexTarget {

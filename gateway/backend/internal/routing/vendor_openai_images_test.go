@@ -2,6 +2,8 @@ package routing
 
 import (
 	"context"
+	"errors"
+	"op-ai-gateway/internal/inference"
 	"slices"
 	"testing"
 	"time"
@@ -71,5 +73,26 @@ func TestResolveImagesOnOpenAISubscription(t *testing.T) {
 		if tg.VendorAccountID != "acc_sub" || tg.Provider != ProviderVendorOpenAISubscription || !slices.Equal(tg.APIFlavors, []string{APIFlavorOpenAIImages}) {
 			t.Errorf("Resolve(%s) = %+v, want the subscription image target", capability, tg)
 		}
+	}
+}
+
+// TestOpenAISubscriptionImageRowIsNotChatRoutable: the image row is an images
+// model only; a Responses or chat request naming it has no route, while the
+// images flavor still routes.
+func TestOpenAISubscriptionImageRowIsNotChatRoutable(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+	seedDecisionVendorAccount(t, store, now, "acc_sub", VendorOpenAI, VendorAuthSubscription, "")
+	must(t, store.SetVendorAccountModels(ctx, "acc_sub", []VendorAccountModel{openAISubImageRow()}))
+	resolver := vendorResolver(store, now, true, vendorRoutingModeVendorFirst)
+	for _, flavor := range []string{inference.APIFlavorOpenAIResponses, APIFlavorOpenAI} {
+		tg, err := resolver.Resolve(ctx, ownerToken(), inference.Request{Model: OpenAISubscriptionImageModel, APIFlavor: flavor})
+		if !errors.Is(err, ErrNoModelRoute) {
+			t.Errorf("Resolve(%s) = %+v, %v; want ErrNoModelRoute", flavor, tg, err)
+		}
+	}
+	if _, err := resolver.Resolve(ctx, ownerToken(), imageRequest(OpenAISubscriptionImageModel, CapabilityImage)); err != nil {
+		t.Errorf("images flavor Resolve = %v, want a route", err)
 	}
 }

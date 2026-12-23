@@ -7052,7 +7052,8 @@ func migration162Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // standalone web search (POST /alpha/search) for this token. auto lets OpenAI
 // search for subscription models and the gateway for the rest, so every existing
 // token keeps a sensible behaviour; gateway forces the gateway's hosted web
-// search, vendor the OpenAI subscription backend, off refuses the call. The
+// search, vendor behaves like auto (OpenAI's search for a subscription model,
+// the gateway's when the model has none), off refuses the call. The
 // value is a closed enum, so there is no foreign key to lapse.
 // addColumnIfMissing keeps the migration re-runnable.
 func migration163Up(ctx context.Context, tx *sql.Tx, dl dialect) error {

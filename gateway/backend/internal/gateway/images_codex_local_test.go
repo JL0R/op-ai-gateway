@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
@@ -302,7 +304,7 @@ func TestCopilotImageEditFromJSONArrivesAsMultipart(t *testing.T) {
 	}
 }
 
-// Task 7 review M2: a mapping that cannot be read leaves the allowlist verdict
+// A mapping that cannot be read leaves the allowlist verdict
 // to the resolver, which refuses it as no-route; the gate does not fall back to
 // judging gpt-image-2 (403 model.not_allowed).
 func TestCodexImageTargetDeletedMappingForServiceTokenIsNoRoute(t *testing.T) {
@@ -329,7 +331,7 @@ func TestCodexImageTargetDeletedMappingForServiceTokenIsNoRoute(t *testing.T) {
 	}
 }
 
-// Task 7 review M5: the setting concerns the images endpoints only. A chat
+// The setting concerns the images endpoints only. A chat
 // request that happens to name gpt-image-2 is answered the same whatever the
 // token's setting is.
 func TestCodexImageTargetOffDoesNotTouchOtherFlavors(t *testing.T) {
@@ -347,7 +349,7 @@ func TestCodexImageTargetOffDoesNotTouchOtherFlavors(t *testing.T) {
 	}
 }
 
-// Task 6 validation never lets mapping: with an empty id be stored (the store
+// Validation never lets mapping: with an empty id be stored (the store
 // reads it back as auto), but a token value the gate does see that way is no
 // mapping: the request resolves by name like an auto token's.
 func TestCodexImageTargetEmptyMappingIDActsAsAuto(t *testing.T) {
@@ -414,6 +416,43 @@ func TestCopilotImageEditFromJSONKeepsOutputFields(t *testing.T) {
 	for k, v := range want {
 		if fields[k] != v {
 			t.Errorf("field %s = %q, want %q (%v)", k, fields[k], v, fields)
+		}
+	}
+}
+
+// TestJSONEditToMultipartOutputCompressionString: a JSON string "70" is written
+// as 70, not with its quotes; a number is written unchanged.
+func TestJSONEditToMultipartOutputCompressionString(t *testing.T) {
+	for raw, want := range map[string]string{`"70"`: "70", `70`: "70"} {
+		edit := imageEditJSON{
+			Model: "m", Prompt: "p", Images: []imageEditJSONRef{{ImageURL: editJSONDataURL(editJSONPNG)}},
+			OutputCompression: json.RawMessage(raw),
+		}
+		body, ct, err := jsonEditToMultipart(edit, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, params, err := mime.ParseMediaType(ct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+		found := false
+		for {
+			part, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			if part.FormName() == "output_compression" {
+				b, _ := io.ReadAll(part)
+				found = true
+				if string(b) != want {
+					t.Errorf("output_compression from %s = %q, want %q", raw, b, want)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("output_compression from %s missing", raw)
 		}
 	}
 }

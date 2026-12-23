@@ -6625,7 +6625,7 @@ const de = {
     'Wer die eigenständige Websuche von Codex beantwortet. Automatisch: OpenAI bei Abo-Modellen, sonst das Gateway.',
   tokenCodexSearchAuto: 'Automatisch (OpenAI sucht bei Abo-Modellen, sonst das Gateway)',
   tokenCodexSearchGateway: 'Gateway-Websuche',
-  tokenCodexSearchVendor: 'OpenAI',
+  tokenCodexSearchVendor: 'OpenAI (Gateway-Websuche, wenn das Modell kein Abo hat)',
   tokenCodexSearchOff: 'Aus',
   tokenMcpEffectiveTitle: 'Derzeit nutzbar',
   tokenMcpEffectiveEmpty: 'Derzeit kein Server nutzbar.',
@@ -13042,7 +13042,7 @@ const en: PortalMessages = {
   tokenCodexSearchAuto:
     'Automatic (OpenAI searches for subscription models, otherwise the gateway)',
   tokenCodexSearchGateway: 'Gateway web search',
-  tokenCodexSearchVendor: 'OpenAI',
+  tokenCodexSearchVendor: 'OpenAI (gateway search when the model has no subscription)',
   tokenCodexSearchOff: 'Off',
   tokenMcpEffectiveTitle: 'Currently usable',
   tokenMcpEffectiveEmpty: 'No server is usable right now.',

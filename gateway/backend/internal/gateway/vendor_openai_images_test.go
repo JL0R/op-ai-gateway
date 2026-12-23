@@ -29,7 +29,7 @@ const (
 // openAIImagesB64 stands in for the (truncated) image of the captured generation.
 var openAIImagesB64 = strings.Repeat("iVBORw0KGgoAAAANSUhEUgAA", 400)
 
-// openAIImagesAnswer is the captured generation shape (design 2.3): data first,
+// openAIImagesAnswer is the captured generation shape (ADR-185): data first,
 // usage last, one data item carrying generation_id and encrypted_edit_state.
 var openAIImagesAnswer = `{"created":1798018654,"background":"opaque","data":[{"b64_json":"` + openAIImagesB64 +
 	`","generation_id":"8059e415-793b-4e66-8749-c63b3f3d7cb9","encrypted_edit_state":"gAAAAB-opaque_state=="}],` +

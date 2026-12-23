@@ -31,7 +31,7 @@ func editJSONDataURL(data []byte) string {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
 }
 
-// codexEditJSON is Codex's captured edit body shape (design 2.1) around the images.
+// codexEditJSON is Codex's captured edit body shape (ADR-185) around the images.
 func codexEditJSON(t *testing.T, urls ...string) string {
 	t.Helper()
 	images := make([]map[string]string, 0, len(urls))
@@ -109,6 +109,17 @@ func TestOpenAISubscriptionImageEditMultipartBecomesJSON(t *testing.T) {
 	call := onlyCall(t, e)
 	if call.path != "/backend-api/codex/images/edits" || call.header.Get("Content-Type") != "application/json" {
 		t.Fatalf("upstream = %q %q, want the edits path as JSON", call.path, call.header.Get("Content-Type"))
+	}
+	var rawBody struct {
+		Images []map[string]json.RawMessage `json:"images"`
+	}
+	if err := json.Unmarshal(call.body, &rawBody); err != nil {
+		t.Fatalf("upstream body not JSON: %v", err)
+	}
+	for i, img := range rawBody.Images {
+		if _, has := img["file_id"]; has {
+			t.Errorf("upstream images[%d] carries an empty file_id key: %.200s", i, call.body)
+		}
 	}
 	var got imageEditJSON
 	if err := json.Unmarshal(call.body, &got); err != nil {
@@ -225,5 +236,24 @@ func TestImageEditJSONStream(t *testing.T) {
 				t.Fatalf("status = %d body = %.300s, want 200", rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+// TestImageEditJSONRefOmitsTheUnsetKey: a ref carries exactly one of image_url
+// and file_id; the other key is absent, not an empty string.
+func TestImageEditJSONRefOmitsTheUnsetKey(t *testing.T) {
+	b, err := json.Marshal(imageEditJSONRef{FileID: "file_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "image_url") {
+		t.Errorf("file_id-only ref = %s, want no image_url key", b)
+	}
+	b, err = json.Marshal(imageEditJSONRef{ImageURL: "data:image/png;base64,AA=="})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "file_id") {
+		t.Errorf("image_url-only ref = %s, want no file_id key", b)
 	}
 }

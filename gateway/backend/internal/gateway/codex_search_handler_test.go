@@ -19,7 +19,7 @@ import (
 
 const codexSearchModel = "gpt-6.2-sol"
 
-// codexSearchBody is the captured web.run request (design 2.3), trimmed.
+// codexSearchBody is the captured web.run request (ADR-185), trimmed.
 const codexSearchBody = `{"id":"call_1","model":"gpt-6.2-sol","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"go release"}],"internal_chat_message_metadata_passthrough":{"k":"v"}}],` +
 	`"commands":{"search_query":[{"q":"go 1.26 release","recency":7}],"open":[{"ref_id":"https://go.dev/dl/"}],"response_length":"short"},` +
 	`"settings":{"allowed_callers":["direct"],"external_web_access":false},"max_output_tokens":10000}`

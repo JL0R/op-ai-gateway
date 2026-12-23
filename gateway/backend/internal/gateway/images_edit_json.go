@@ -31,12 +31,12 @@ var imageEditJSONDataURLPrefixes = []string{
 // imageEditJSONRef is one source image of a JSON edit: exactly one of an inline
 // data URL or a file id the backend resolves itself.
 type imageEditJSONRef struct {
-	ImageURL string `json:"image_url"`
-	FileID   string `json:"file_id"`
+	ImageURL string `json:"image_url,omitempty"`
+	FileID   string `json:"file_id,omitempty"`
 }
 
 // imageEditJSON is the JSON edit body Codex sends to /backend-api/codex/images/edits
-// (design 2.1), reduced to what the gateway reads: the routing model and the
+// (ADR-185), reduced to what the gateway reads: the routing model and the
 // validation fields. Every other key reaches the upstream as the client sent it,
 // because a JSON edit is relayed from raw.
 type imageEditJSON struct {

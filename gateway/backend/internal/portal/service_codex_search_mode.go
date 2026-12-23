@@ -17,7 +17,8 @@ const (
 	codexSearchModeAuto = "auto"
 	// codexSearchModeGateway always uses the gateway's hosted web search.
 	codexSearchModeGateway = "gateway"
-	// codexSearchModeVendor always uses the OpenAI subscription backend.
+	// codexSearchModeVendor behaves like auto: the OpenAI subscription backend
+	// when the model resolves to a subscription, otherwise the gateway's search.
 	codexSearchModeVendor = "vendor"
 	// codexSearchModeOff refuses the search.
 	codexSearchModeOff = "off"

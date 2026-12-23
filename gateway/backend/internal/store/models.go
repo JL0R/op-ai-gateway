@@ -249,7 +249,7 @@ type TokenRecord struct {
 	CodexImageTarget string
 	// CodexSearchMode says who answers this token's Codex web search: auto
 	// (OpenAI for subscription models, otherwise the gateway), gateway, vendor
-	// (the OpenAI subscription backend) or off. Stored as
+	// (behaves like auto: OpenAI for a subscription model, else the gateway) or off. Stored as
 	// api_tokens.codex_search_mode; an empty value is read as auto.
 	CodexSearchMode string
 }

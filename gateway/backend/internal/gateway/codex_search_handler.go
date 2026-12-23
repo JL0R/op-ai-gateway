@@ -32,7 +32,7 @@ const (
 )
 
 // codexSearchRequest is the part of Codex's web.run request the gateway's own
-// search reads (design 2.3): the vendor relay forwards the raw body and reads
+// search reads (ADR-185): the vendor relay forwards the raw body and reads
 // only the model.
 type codexSearchRequest struct {
 	ID       string              `json:"id"`

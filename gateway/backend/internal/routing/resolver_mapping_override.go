@@ -19,6 +19,10 @@ import (
 // gpt-image-2 reaches a local image model. The mapping's own gateway model name,
 // not the requested one, drives candidate lookup.
 //
+// Like the token setting itself, the override does not read server health or
+// application reachability: a mapping on an unhealthy server is still chosen and
+// fails at dispatch.
+//
 // Every refusal is ErrNoModelRoute, so a mapping that lapsed since the setting
 // was saved (deleted, deactivated, its image capability withdrawn, the principal
 // no longer provisioned for its server, its name locked to group use, or off a

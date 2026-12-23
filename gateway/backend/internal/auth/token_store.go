@@ -125,7 +125,9 @@ type Token struct {
 	CodexImageTarget string
 	// CodexSearchMode mirrors the token record's Codex web search setting: who
 	// answers POST /alpha/search. "" or auto = OpenAI for subscription models,
-	// otherwise the gateway; gateway, vendor and off force one answer.
+	// otherwise the gateway; vendor behaves like auto (OpenAI for subscription
+	// models, the gateway when the model has none); gateway and off force one
+	// answer.
 	CodexSearchMode string
 }
 
