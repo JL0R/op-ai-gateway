@@ -866,18 +866,22 @@ func TestModelsResponseToolsFlag(t *testing.T) {
 // to the zero value (the chat would disable its MCP server picker). A name a
 // vendor model shares with a self-hosted model whose only mapping reports no
 // tool support is capable too, as the vendor can serve it (the fold's "mixed
-// counts as capable").
+// counts as capable"). A group follows its members after that overlay: one
+// whose only member is such a shared name is capable, while a group of a purely
+// self-hosted no-tools model stays false.
 func TestModelsResponseToolsFlagVendorModels(t *testing.T) {
 	fx := newTokenVendorAccessFixture(t) // acc_a ("a/") and acc_b ("b/") owned by usr_1, each serving gpt-4o
 	setVendorAccountsEnabled(t, fx.svc, true)
 	no := routing.CapabilityRow{Capability: routing.CapabilityTools, Verdict: routing.CapabilityNo, Source: routing.CapabilitySourceManual, CheckedAt: offeringTime}
 	offerSpeechModel(t, fx.rs, routing.ProviderAudioCpp, []string{routing.APIFlavorOpenAI}, nil, "b/gpt-4o", no)
 	offerSpeechModel(t, fx.rs, routing.ProviderAudioCpp, []string{routing.APIFlavorOpenAI}, nil, "local-no", no)
+	offerGroup(t, fx.rs, "grp_shared", "grp-shared", "b/gpt-4o")
+	offerGroup(t, fx.rs, "grp_local_no", "grp-local-no", "local-no")
 
 	token := fx.owner
 	token.VendorAccess = auth.VendorAccess{Accounts: []auth.VendorAccessEntry{{AccountID: "acc_a"}, {AccountID: "acc_b"}}}
 	byID := modelsByID(fx.svc.Models(context.Background(), token))
-	for name, want := range map[string]bool{"a/gpt-4o": true, "b/gpt-4o": true, "local-no": false} {
+	for name, want := range map[string]bool{"a/gpt-4o": true, "b/gpt-4o": true, "local-no": false, "grp-shared": true, "grp-local-no": false} {
 		m, ok := byID[name]
 		if !ok {
 			t.Fatalf("model %q missing from the listing", name)
