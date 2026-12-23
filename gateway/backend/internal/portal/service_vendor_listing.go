@@ -503,6 +503,33 @@ func overlayVendorImageFlags(imageOn, imageEditOn map[string]bool, vendor vendor
 	}
 }
 
+// overlayVendorToolsFlags sets the Tools listing flag of every vendor model in
+// vendor (the vendorModelFlavorSets names). No vendor reports tool support --
+// only the llama.cpp and Ollama probes do -- so a vendor model is unknown and
+// hence capable, the fail-open toolsFlagsByName applies to a mapping without a
+// verdict. It is ORed in like the decision and image flags: a name a
+// self-hosted model shares is the vendor's too, which the fold's "mixed counts
+// as capable" already makes capable. Without it a vendor-only name has no entry
+// at all and ModelDTO.Tools reads the zero value, false, which disables the
+// chat's MCP server picker for it.
+//
+// The groups in entries were folded (groupToolsFlags) before the vendor
+// listing was read, so a group whose offerable member is such a shared name
+// still carries that member's self-hosted false. They are folded again over
+// the raised flags, and the result is ORed in too: the overlay only raises
+// flags, so a fold can only raise a group, and a group name a vendor model
+// shares stays capable.
+func overlayVendorToolsFlags(toolsOn map[string]bool, vendor map[string]map[string]struct{}, entries []groupOverlayEntry) {
+	for name := range vendor {
+		toolsOn[name] = true
+	}
+	for name, capable := range groupToolsFlags(entries, toolsOn) {
+		if capable {
+			toolsOn[name] = true
+		}
+	}
+}
+
 // overlayVendorModels unions a principal's vendor-model flavor overlay (the
 // vendorModelFlavorSets result the caller has read) into an existing per-name
 // flavor set map, in place. Both listing paths use it: the per-flavor path
