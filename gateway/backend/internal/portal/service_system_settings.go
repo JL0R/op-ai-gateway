@@ -2082,7 +2082,7 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 		writes = append(writes, settingWrite{vendorSubscriptionSharingEnabledKey, strconv.FormatBool(*req.VendorSubscriptionSharingEnabled)})
 	}
 	writes = appendStorageModuleWrites(writes, req)
-	writes, err = s.appendFilesSettingsWrites(ctx, writes, req)
+	writes, filesBefore, err := s.appendFilesSettingsWrites(ctx, writes, req)
 	if err != nil {
 		return SystemSettingsDTO{}, err
 	}
@@ -2754,6 +2754,7 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 		return SystemSettingsDTO{}, err
 	}
 	s.applyStorageModuleFlip(ctx, req, storageBefore)
+	s.applyFilesModuleFlip(ctx, req, filesBefore)
 	// The NetBird policy settings decide whether a direct mesh cluster may be
 	// pushed; every cluster is re-derived (a no-op where nothing moved).
 	s.notifyAllClusterServers(ctx)

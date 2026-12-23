@@ -7,6 +7,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"testing"
 )
 
@@ -139,5 +140,85 @@ func TestServerWithAreasRefusesOptOutRoleRemovalAndDelete(t *testing.T) {
 	}
 	if _, err := e.svc.DeleteServer(e.ctx, sys, "srv_idle", false); err != nil {
 		t.Fatalf("idle delete: %v", err)
+	}
+}
+
+// A stored default that is no longer eligible (opted out after it was chosen)
+// must not block switching files off or changing the quota. The default is
+// validated only when files is being enabled or the default is being changed.
+func TestDanglingDefaultServerOnlyBlocksEnableOrChange(t *testing.T) {
+	e := newGroupTestEnv(t)
+	enableStorageModules(t, e.svc)
+	sys := token("usr_s", "system", "admin")
+	srv := filesServer(t, e, "srv_ok", []string{routing.ServerRoleStorage}, true)
+	filesServer(t, e, "srv_other", []string{routing.ServerRoleStorage}, true)
+	on, id := true, "srv_ok"
+	if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesEnabled: &on, FilesDefaultStorageServer: &id}); err != nil {
+		t.Fatal(err)
+	}
+	srv.FilesAllowed = false
+	if err := e.routes.UpdateAIServer(e.ctx, srv); err != nil {
+		t.Fatal(err)
+	}
+	off, quota := false, int64(5)
+	// Switching off, with the unchanged default echoed back, and a quota change.
+	if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesEnabled: &off, FilesDefaultStorageServer: &id, FilesUserAreaQuotaBytes: &quota}); err != nil {
+		t.Fatalf("switching off with a dangling default = %v, want nil", err)
+	}
+	// Enabling again validates the stored default, carried or not.
+	if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesEnabled: &on}); !errors.Is(err, ErrFilesDefaultServerNotAllowed) {
+		t.Fatalf("enabling with a dangling default = %v, want ErrFilesDefaultServerNotAllowed", err)
+	}
+	if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesEnabled: &on, FilesDefaultStorageServer: &id}); !errors.Is(err, ErrFilesDefaultServerNotAllowed) {
+		t.Fatalf("enabling with the dangling default echoed = %v, want ErrFilesDefaultServerNotAllowed", err)
+	}
+	// Changing the default to another ineligible one is refused; a good one is accepted.
+	bad := "srv_missing"
+	if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesDefaultStorageServer: &bad}); !errors.Is(err, ErrFilesDefaultServerNotAllowed) {
+		t.Fatalf("changing to a missing server = %v, want ErrFilesDefaultServerNotAllowed", err)
+	}
+	other := "srv_other"
+	if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesEnabled: &on, FilesDefaultStorageServer: &other}); err != nil {
+		t.Fatalf("enabling with an eligible new default = %v", err)
+	}
+}
+
+// Flipping the effective files switch changes every storage server's transfer
+// document (the areas section), so the documents are republished at once.
+func TestFilesFlipRepublishesTransferDocuments(t *testing.T) {
+	e := newGroupTestEnv(t)
+	enableStorageModules(t, e.svc)
+	sys := token("usr_s", "system", "admin")
+	filesServer(t, e, "srv_a", []string{routing.ServerRoleStorage}, true)
+	filesServer(t, e, "srv_b", []string{routing.ServerRoleStorage}, false)
+	var pushed []string
+	e.svc.SetTransferDocumentChangedHook(func(id string) { pushed = append(pushed, id) })
+	update := func(req UpdateSystemSettingsRequest) []string {
+		t.Helper()
+		pushed = nil
+		if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, req); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(pushed)
+		return pushed
+	}
+	on, off := true, false
+	if got := update(UpdateSystemSettingsRequest{FilesEnabled: &on}); !slices.Equal(got, []string{"srv_a", "srv_b"}) {
+		t.Fatalf("enabling files pushed %v, want every server", got)
+	}
+	if got := update(UpdateSystemSettingsRequest{FilesEnabled: &on}); len(got) != 0 {
+		t.Fatalf("an unchanged files switch pushed %v", got)
+	}
+	id, quota := "srv_a", int64(1)
+	if got := update(UpdateSystemSettingsRequest{FilesDefaultStorageServer: &id, FilesUserAreaQuotaBytes: &quota}); len(got) != 0 {
+		t.Fatalf("placement settings (not in the document) pushed %v", got)
+	}
+	if got := update(UpdateSystemSettingsRequest{FilesEnabled: &off}); !slices.Equal(got, []string{"srv_a", "srv_b"}) {
+		t.Fatalf("disabling files pushed %v, want every server", got)
+	}
+	setStorageModules(t, e.svc, false, false)
+	e.svc.invalidateFilesModule()
+	if got := update(UpdateSystemSettingsRequest{FilesEnabled: &on}); len(got) != 0 {
+		t.Fatalf("flipping files while storage is off (no effective change) pushed %v", got)
 	}
 }

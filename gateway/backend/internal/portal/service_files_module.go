@@ -201,23 +201,69 @@ func (s *Service) validateFilesDefaultServer(ctx context.Context, id string) err
 }
 
 // appendFilesSettingsWrites validates the files settings a request carries and adds
-// their writes.
-func (s *Service) appendFilesSettingsWrites(ctx context.Context, writes []settingWrite, req UpdateSystemSettingsRequest) ([]settingWrite, error) {
+// their writes. It returns the stored files switches before the write, for
+// applyFilesModuleFlip (zero when the request carries no files field).
+//
+// The default server is validated only when files is being enabled (the stored
+// switch goes from off to on) or when the default itself changes. A stored
+// default that became ineligible later (opted out, role removed) therefore
+// never blocks switching files off or changing the quota; enabling files with
+// it, carried or not, is refused until the admin picks another or none.
+func (s *Service) appendFilesSettingsWrites(ctx context.Context, writes []settingWrite, req UpdateSystemSettingsRequest) ([]settingWrite, FilesModuleFlags, error) {
+	if req.FilesEnabled == nil && req.FilesDefaultStorageServer == nil && req.FilesUserAreaQuotaBytes == nil {
+		return writes, FilesModuleFlags{}, nil
+	}
+	var values map[string]string
+	if s.settings != nil {
+		var err error
+		if values, err = s.settings.SystemSettings(ctx); err != nil {
+			return nil, FilesModuleFlags{}, err
+		}
+	}
+	before := ParseFilesModuleFlags(values)
+	defaultID := parseFilesSettings(values).DefaultServerID
+	check := req.FilesEnabled != nil && *req.FilesEnabled && !before.Files
 	if req.FilesEnabled != nil {
 		writes = append(writes, settingWrite{filesEnabledKey, strconv.FormatBool(*req.FilesEnabled)})
 	}
 	if req.FilesDefaultStorageServer != nil {
 		id := strings.TrimSpace(*req.FilesDefaultStorageServer)
-		if err := s.validateFilesDefaultServer(ctx, id); err != nil {
-			return nil, err
+		if id != defaultID {
+			check, defaultID = true, id
 		}
 		writes = append(writes, settingWrite{filesDefaultStorageServerKey, id})
 	}
+	if check {
+		if err := s.validateFilesDefaultServer(ctx, defaultID); err != nil {
+			return nil, FilesModuleFlags{}, err
+		}
+	}
 	if req.FilesUserAreaQuotaBytes != nil {
 		if *req.FilesUserAreaQuotaBytes < 0 {
-			return nil, ErrFilesQuotaInvalid
+			return nil, FilesModuleFlags{}, ErrFilesQuotaInvalid
 		}
 		writes = append(writes, settingWrite{filesUserAreaQuotaBytesKey, strconv.FormatInt(*req.FilesUserAreaQuotaBytes, 10)})
 	}
-	return writes, nil
+	return writes, before, nil
+}
+
+// applyFilesModuleFlip runs after a successful settings write. The areas section
+// of a storage server's transfer document exists only while files is effective,
+// so when the request flips the effective files switch every server's document
+// is republished (best effort: agents also poll). A flip that comes with a
+// storage switch change is left to applyStorageModuleFlip, which republishes
+// already. The placement settings are not in the document and push nothing.
+func (s *Service) applyFilesModuleFlip(ctx context.Context, req UpdateSystemSettingsRequest, before FilesModuleFlags) {
+	if req.FilesEnabled == nil {
+		return
+	}
+	after := before
+	after.Files = *req.FilesEnabled
+	if req.StorageEnabled != nil {
+		after.Storage = *req.StorageEnabled
+	}
+	if after.Storage != before.Storage || after.Effective() == before.Effective() {
+		return
+	}
+	s.republishTransferDocuments(ctx)
 }
