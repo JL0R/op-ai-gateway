@@ -686,17 +686,22 @@ func imageRequest(model, capability string) inference.Request {
 }
 
 // TestVendorImagesOnlyCopilot: an images request (generation or edit) reaches
-// a GitHub Copilot image row and no other vendor account. An OpenAI api-key, an
-// OpenAI subscription and an Anthropic account that all serve the same name
-// and come first in the account order are passed over; with only them, the
-// request has no vendor route at all.
+// a GitHub Copilot image row or an OpenAI subscription image row and no other
+// vendor account. An OpenAI api-key and an Anthropic account that serve the
+// same name and come first in the account order are passed over; with only
+// them, the request has no vendor route at all.
 func TestVendorImagesOnlyCopilot(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	store := NewMemoryStore()
 	seedDecisionVendorAccount(t, store, now, "acc_a_openai", VendorOpenAI, VendorAuthAPIKey, "", copilotImageModel, "gpt-image-1")
 	seedDecisionVendorAccount(t, store, now, "acc_b_anthropic", VendorAnthropic, VendorAuthAPIKey, "", copilotImageModel, "gpt-image-1")
-	seedDecisionVendorAccount(t, store, now, "acc_b_oaisub", VendorOpenAI, VendorAuthSubscription, "", copilotImageModel, "gpt-image-1")
+	seedDecisionVendorAccount(t, store, now, "acc_b_oaisub", VendorOpenAI, VendorAuthSubscription, "", "gpt-image-1")
+	// The subscription account lists a real image row (endpoints), which no
+	// api-key account ever does; only that row is servable.
+	must(t, store.SetVendorAccountModels(ctx, "acc_b_oaisub", []VendorAccountModel{
+		{AccountID: "acc_b_oaisub", GatewayModel: OpenAISubscriptionImageModel, UpstreamModel: OpenAISubscriptionImageModel, APIFlavor: APIFlavorOpenAI, Endpoints: []string{CopilotEndpointImagesGenerations, CopilotEndpointImagesEdits}},
+	}))
 	acc := copilotTestAccount()
 	acc.CreatedAt, acc.UpdatedAt = now, now
 	must(t, store.CreateVendorAccount(ctx, acc))
@@ -713,18 +718,27 @@ func TestVendorImagesOnlyCopilot(t *testing.T) {
 		if target.VendorAccountID != acc.ID || target.Vendor != VendorGitHubCopilot {
 			t.Fatalf("Resolve(%s, %s) = account %q vendor %q, want only the Copilot account", copilotImageModel, capability, target.VendorAccountID, target.Vendor)
 		}
+		// The subscription account serves its image row alongside Copilot.
+		if target, err := resolver.Resolve(ctx, ownerToken(), imageRequest(OpenAISubscriptionImageModel, capability)); err != nil || target.VendorAccountID != "acc_b_oaisub" {
+			t.Fatalf("Resolve(%s, %s) = %+v, %v; want the OpenAI subscription account", OpenAISubscriptionImageModel, capability, target, err)
+		}
 		// A name only the other vendors serve has no vendor route for images.
 		if target, err := resolver.Resolve(ctx, ownerToken(), imageRequest("gpt-image-1", capability)); !errors.Is(err, ErrNoModelRoute) {
 			t.Fatalf("Resolve(gpt-image-1, %s) = %+v, %v; want ErrNoModelRoute (no non-Copilot account serves images)", capability, target, err)
 		}
 	}
-	// Each non-Copilot account is refused by the per-account gate itself.
-	for _, id := range []string{"acc_a_openai", "acc_b_anthropic", "acc_b_oaisub"} {
+	// Each other account is refused by the per-account gate itself.
+	for _, id := range []string{"acc_a_openai", "acc_b_anthropic"} {
 		other, err := store.VendorAccountByID(ctx, id)
 		must(t, err)
 		if resolver.vendorAccountUsable(other, ownerToken(), APIFlavorOpenAIImages, false) {
-			t.Errorf("vendorAccountUsable(%s, openai_images) = true, want only Copilot accounts", id)
+			t.Errorf("vendorAccountUsable(%s, openai_images) = true, want only Copilot and OpenAI subscription accounts", id)
 		}
+	}
+	sub, err := store.VendorAccountByID(ctx, "acc_b_oaisub")
+	must(t, err)
+	if !resolver.vendorAccountUsable(sub, ownerToken(), APIFlavorOpenAIImages, false) {
+		t.Error("vendorAccountUsable(OpenAI subscription, openai_images) = false, want true")
 	}
 	if !resolver.vendorAccountUsable(acc, ownerToken(), APIFlavorOpenAIImages, false) {
 		t.Error("vendorAccountUsable(Copilot, openai_images) = false, want true")

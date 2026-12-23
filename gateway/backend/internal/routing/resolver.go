@@ -1404,12 +1404,13 @@ func (r *Resolver) vendorAccountUsable(acc VendorAccount, token auth.Token, apiF
 	if decision {
 		return isVendorDecisionAccount(acc) || isVendorDecisionEmulationAccount(acc, token)
 	}
-	// An images request is served by a GitHub Copilot account alone (its image
-	// rows say so by their endpoints, IsVendorImageModel); an OpenAI api-key or
-	// subscription, Anthropic, Gemini or OpenAI-compatible account is never asked
-	// for its rows, so an image never reaches another vendor's account.
+	// An images request is served by a GitHub Copilot or an OpenAI subscription
+	// account alone (their image rows say so by their endpoints,
+	// IsVendorImageModel); an OpenAI api-key, Anthropic, Gemini or
+	// OpenAI-compatible account is never asked for its rows, so an image never
+	// reaches another vendor's account.
 	if apiFlavor == APIFlavorOpenAIImages {
-		return IsCopilotVendor(acc.Vendor)
+		return IsCopilotVendor(acc.Vendor) || IsOpenAISubscriptionAccount(acc)
 	}
 	if acc.AuthType == VendorAuthSubscription && acc.Vendor == VendorOpenAI && apiFlavor != APIFlavorOpenAI {
 		return false
@@ -1496,8 +1497,9 @@ func (r *Resolver) routableVendorAccounts(ctx context.Context, token auth.Token)
 // whose upstream is an OpenAI Decisions model, with the emulated route
 // (withVendorDecisionEmulation); it fails closed for any other row. An images
 // request (isVendorImagesRequest) builds one only for a GitHub Copilot row
-// that lists the request's images endpoint (copilotImageTarget) and fails
-// closed for every other row and account. A fill-in-the-middle request
+// (copilotImageTarget) or an OpenAI subscription row (openAISubscriptionImageTarget)
+// that lists the request's images endpoint and fails closed for every other
+// row and account. A fill-in-the-middle request
 // (isVendorCompletionsRequest) builds one only for a GitHub Copilot completion
 // row (copilotCompletionsTarget) and fails closed for every other row and
 // account, so no other vendor ever receives a [fim] request.
@@ -1506,6 +1508,9 @@ func vendorAccountModelTarget(acc VendorAccount, m VendorAccountModel, token aut
 		return copilotCompletionsTarget(acc, m, req.Model, apiFlavor)
 	}
 	if isVendorImagesRequest(req, apiFlavor) {
+		if IsOpenAISubscriptionAccount(acc) {
+			return openAISubscriptionImageTarget(acc, m, req.Model, apiFlavor, req.RequiredCapabilities[0])
+		}
 		return copilotImageTarget(acc, m, req.Model, apiFlavor, req.RequiredCapabilities[0])
 	}
 	if isVendorDecisionRequest(req, apiFlavor) {
