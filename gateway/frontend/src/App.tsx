@@ -51,7 +51,20 @@ const toLocale = (value?: string): Locale => (value === 'en' ? 'en' : 'de');
 
 export default function App() {
   const [locale, setLocale] = useState<Locale>('de');
-  const [view, setView] = useState<View>('dashboard');
+  // The invite link of a file project (<base>file-project-invite?token=...) opens the Projects
+  // view with its token; the token is read once and dropped from the address once handled.
+  const [fileProjectInviteToken, setFileProjectInviteToken] = useState<string | null>(() =>
+    typeof window !== 'undefined' &&
+    window.location.pathname === `${import.meta.env.BASE_URL}file-project-invite`
+      ? new URLSearchParams(window.location.search).get('token')
+      : null,
+  );
+  const [view, setView] = useState<View>(() =>
+    typeof window !== 'undefined' &&
+    window.location.pathname === `${import.meta.env.BASE_URL}file-project-invite`
+      ? 'file-projects'
+      : 'dashboard',
+  );
   const theme = useTheme();
   const { brand, productName } = useThemeControls();
   const isNarrow = useMediaQuery(theme.breakpoints.down('md'));
@@ -253,6 +266,13 @@ export default function App() {
     (runAsTokenId: string) => api.models(runAsTokenId).then((res) => res.data),
     [api],
   );
+
+  // The invite token was used (or refused): forget it and leave the invite address, so a reload
+  // does not try the single-use token again.
+  const handleFileProjectInviteHandled = useCallback(() => {
+    setFileProjectInviteToken(null);
+    window.history.replaceState(null, '', import.meta.env.BASE_URL);
+  }, []);
 
   const handleActivityAuthError = useCallback(() => {
     setAuthState('login');
@@ -567,10 +587,10 @@ export default function App() {
     agentsEnabled,
     canCreateOwnAgents,
     canManageAgentTemplates,
+    filesEnabled,
   };
   const renderCtx: ViewRenderCtx = {
     ...gateCtx,
-    filesEnabled,
     vendorSubscriptionsEnabled,
     vendorAccountSharingEnabled,
     vendorSubscriptionSharingEnabled,
@@ -602,6 +622,9 @@ export default function App() {
       refreshAgentsModule();
     },
     onSelectLocale: selectLocale,
+    fileProjectInviteToken,
+    onFileProjectInviteHandled: handleFileProjectInviteHandled,
+    onNavigate: setView,
   };
   const requestedEntry = viewRegistry[view];
   // Deliberate fallback: if the requested view's gate no longer holds (e.g.
@@ -716,6 +739,7 @@ export default function App() {
                 agentsEnabled={agentsEnabled}
                 canCreateOwnAgents={canCreateOwnAgents}
                 canManageAgentTemplates={canManageAgentTemplates}
+                filesEnabled={filesEnabled}
                 mirrorEnabled={mirrorEnabled}
                 systemAdminMode={systemAdminMode}
                 t={t}

@@ -20,6 +20,7 @@ import {
   type ActiveChatRun,
   type Chat,
   type ChatSummary,
+  type FileProject,
   type ImageModelOptions,
   type McpServerRef,
   type ModelOption,
@@ -550,6 +551,20 @@ export type ChatStore = {
   chats: ChatSummary[];
   activeChatId: string | null;
   chatsLoading: boolean;
+  // Whether the caller may write the active chat: false only for a project reader. The
+  // composer is closed and nothing is saved for such a chat; it follows the runs of the
+  // members who write it (read-along).
+  activeChatCanWrite: boolean;
+  // The caller's file projects (the sidebar's project sections), empty while the files
+  // module is off. refreshFileProjects re-reads them (the project page calls it after a
+  // change); refreshChats re-reads the chat list, which carries the shared chats other
+  // members created.
+  fileProjects: Pick<FileProject, 'id' | 'name' | 'role'>[];
+  refreshFileProjects: () => void;
+  refreshChats: () => void;
+  // Starts a chat of a file project (the caller writes there): shared lets every member
+  // of the project read along.
+  newProjectChat: (projectId: string, shared: boolean) => void;
   selectChat: (id: string) => void;
   deleteChat: (id: string) => void;
   // Resolves once the title is saved (or refused; the failure is reported and rolled back).
@@ -735,6 +750,9 @@ export function useChatStreaming(): boolean {
   return useContext(ChatStreamingContext);
 }
 
+// How often a read-only chat asks for the runs of its writers.
+export const READ_ALONG_POLL_MS = 3000;
+
 export function ChatStoreProvider({
   api,
   models,
@@ -771,7 +789,9 @@ export function ChatStoreProvider({
     | 'synthVoiceSection'
   > &
     // Tool calling: optional so renders that never touch it keep working unchanged.
-    Partial<Pick<PortalApi, 'chatMcpServers' | 'myMcpServers' | 'postApprovals'>> &
+    Partial<
+      Pick<PortalApi, 'chatMcpServers' | 'myMcpServers' | 'postApprovals' | 'listFileProjects'>
+    > &
     // Prompt suggestions (ghost text): optional for the same reason.
     Partial<Pick<PortalApi, 'chatSuggest'>> &
     // Agent mode (spec §4): optional for the same reason.
@@ -971,6 +991,8 @@ export function ChatStoreProvider({
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [chatsLoading, setChatsLoading] = useState(true);
+  // The caller's file projects, for the sidebar's project sections.
+  const [fileProjects, setFileProjects] = useState<Pick<FileProject, 'id' | 'name' | 'role'>[]>([]);
 
   const { showError, showInfo, dismiss: dismissToast } = useToast();
 
@@ -1551,8 +1573,33 @@ export function ChatStoreProvider({
     (chatId: string) =>
       isRunning(chatId) ||
       voiceHeldChatRef.current === chatId ||
-      agentChatsRef.current[chatId] !== undefined,
+      agentChatsRef.current[chatId] !== undefined ||
+      // A project reader never saves: the gateway refuses it, and the copy is the writers'.
+      chatsRef.current.find((chat) => chat.id === chatId)?.can_write === false,
     [isRunning],
+  );
+
+  // The updated_at each SHARED project chat was last loaded or saved at: the base_updated_at
+  // of its next save. Kept apart from the chat list so a run's commit adopted by the engine
+  // moves it too, and only for shared chats (a personal chat's save names no base).
+  const sharedBaseRef = useRef(new Map<string, string>());
+  const rememberBase = useCallback(
+    (chat: { id: string; updated_at: string; shared?: boolean | undefined }) => {
+      if (chat.shared) sharedBaseRef.current.set(chat.id, chat.updated_at);
+      else sharedBaseRef.current.delete(chat.id);
+    },
+    [],
+  );
+  // A 409 chat.stale is answered by reloading the chat; the handler needs activateChat, which
+  // is defined further down, so it is wired through this ref.
+  const staleHandlerRef = useRef<(chatId: string) => void>(() => {});
+  const sharedBase = useMemo(
+    () => ({
+      baseOf: (chatId: string) => sharedBaseRef.current.get(chatId),
+      remember: rememberBase,
+      onStale: (chatId: string) => staleHandlerRef.current(chatId),
+    }),
+    [rememberBase],
   );
 
   // The persistence layer (FA-2): owns buildDoc/flushSave, the debounced-save
@@ -1603,6 +1650,7 @@ export function ChatStoreProvider({
     },
     isTranscriptHeld,
     setChats,
+    sharedBase,
   );
   const {
     flushSave,
@@ -1647,7 +1695,9 @@ export function ChatStoreProvider({
   // The always-allow is the gateway's (an approval answer may have set it from another tab):
   // the active chat follows the stored value unless this tab's user has just set it, so a later
   // autosave does not write a stale one back.
-  onAdoptedSettings((chatId, settings) => {
+  onAdoptedSettings((chatId, settings, adopted) => {
+    // The run's commit moved the shared chat's updated_at: the next save names the new one.
+    rememberBase(adopted);
     if (chatId !== activeChatIdRef.current || toolsAlwaysAllowTouchedRef.current) return;
     setToolsAlwaysAllow((settings as { tools_always_allow?: boolean }).tools_always_allow === true);
   });
@@ -1709,6 +1759,7 @@ export function ChatStoreProvider({
       const outgoing = activeChatIdRef.current;
       if (outgoing) chatBuffers.set(outgoing, messagesRef.current);
 
+      rememberBase(chat);
       const doc = normalizeDoc(chat.content);
       const agentTemplate = (chat.content as { settings?: { agent_template_id?: unknown } } | null)
         ?.settings?.agent_template_id;
@@ -1809,6 +1860,7 @@ export function ChatStoreProvider({
       setTranscriptStale,
       setHeldRetention,
       markAgentChat,
+      rememberBase,
     ],
   );
 
@@ -3070,6 +3122,8 @@ export function ChatStoreProvider({
   async function send() {
     const chatId = activeChatIdRef.current;
     if (!chatId) return;
+    // A project reader only reads along (the composer is closed; this is the same refusal).
+    if (chatsRef.current.find((chat) => chat.id === chatId)?.can_write === false) return;
     if (!modelAvailable) {
       showErrorRef.current(tRef.current.chatModelUnavailable);
       return;
@@ -3211,6 +3265,130 @@ export function ChatStoreProvider({
     })();
   }, [flushSave, activateChat, skipNextSave, newChatContent]);
 
+  // Starts a chat of a file project (the caller must write there). Like newChat, but the chat
+  // belongs to the project and, when shared, is read along by every member.
+  const newProjectChat = useCallback(
+    (projectId: string, shared: boolean) => {
+      void (async () => {
+        await flushSave();
+        handlerCacheRef.current.clear();
+        try {
+          const created = await apiRef.current.createChat({
+            title: '',
+            content: newChatContent(),
+            project_id: projectId,
+            shared,
+          });
+          setChats((prev) =>
+            byNewest([summaryOf(created), ...prev.filter((chat) => chat.id !== created.id)]),
+          );
+          activateChat(created);
+        } catch (err) {
+          showErrorRef.current(formatPortalError(err, tRef.current));
+        }
+      })();
+    },
+    [flushSave, activateChat, newChatContent],
+  );
+
+  // Re-reads the chat list: the shared chats other members created (or the ones the caller
+  // lost access to) show up here. The active chat stays listed even when the answer misses it.
+  const refreshChats = useCallback(() => {
+    void apiRef.current
+      .chats()
+      .then((list) => {
+        const data = Array.isArray(list?.data) ? list.data : [];
+        if (data.length === 0) return;
+        setChats((prev) => {
+          const activeId = activeChatIdRef.current;
+          const keep = prev.filter(
+            (chat) => chat.id === activeId && !data.some((d) => d.id === activeId),
+          );
+          return byNewest([...data, ...keep]);
+        });
+      })
+      .catch(() => {
+        /* best-effort: the list stays as it is */
+      });
+  }, []);
+
+  const refreshFileProjects = useCallback(() => {
+    const list = apiRef.current.listFileProjects;
+    if (!list) return;
+    void list()
+      .then((projects) =>
+        setFileProjects(projects.map(({ id, name, role }) => ({ id, name, role }))),
+      )
+      .catch(() => setFileProjects([]));
+  }, []);
+  useEffect(() => {
+    refreshFileProjects();
+  }, [refreshFileProjects]);
+
+  // A save of a shared chat on an outdated base (409 chat.stale): the server's copy wins. The
+  // chat is loaded again and adopted (its run entry and buffer dropped, so the loaded document
+  // is the one shown), the composer's unsent text stays where it is, and a short notice says why
+  // the thread changed under the user.
+  staleHandlerRef.current = (chatId: string) => {
+    void (async () => {
+      try {
+        const full = await apiRef.current.chat(chatId);
+        rememberBase(full);
+        setChats((prev) =>
+          byNewest(
+            prev.map((chat) => (chat.id === chatId ? { ...chat, ...summaryOf(full) } : chat)),
+          ),
+        );
+        if (chatId === activeChatIdRef.current) {
+          forgetRun(chatId);
+          activateChat(full);
+        }
+        showInfoRef.current(tRef.current.chatStaleReloaded);
+      } catch (err) {
+        showErrorRef.current(formatPortalError(err, tRef.current));
+      }
+    })();
+  };
+
+  // Read-along: a chat the caller cannot write (a project reader) shows what its writers do. While
+  // such a chat is open and the page visible, the active runs are polled every few seconds; a run
+  // of that chat is followed through its events like one of the caller's own, and its end adopts
+  // the committed transcript. The poll stops when the chat is left or the store goes away.
+  const activeChatCanWrite =
+    activeChatId === null || chats.find((chat) => chat.id === activeChatId)?.can_write !== false;
+  useEffect(() => {
+    if (activeChatId === null || activeChatCanWrite) return;
+    const chatId = activeChatId;
+    let cancelled = false;
+    let busy = false;
+    const tick = async () => {
+      if (busy || document.visibilityState === 'hidden') return;
+      busy = true;
+      try {
+        const active = await apiRef.current.activeChatRuns();
+        if (cancelled || isRunning(chatId)) return;
+        const run = active.data.find(
+          (r) => r.chat_id === chatId && r.kind !== 'agent' && r.status === 'running',
+        );
+        if (!run) return;
+        // The transcript the run builds on (the turn's user message) first, then its events.
+        await refreshTranscript(chatId);
+        if (cancelled || isRunning(chatId)) return;
+        subscribeRun(chatId, run.run_id, run.kind, run.elapsed_ms);
+      } catch {
+        /* best-effort: the next tick tries again */
+      } finally {
+        busy = false;
+      }
+    };
+    void tick();
+    const timer = setInterval(() => void tick(), READ_ALONG_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activeChatId, activeChatCanWrite, isRunning, refreshTranscript, subscribeRun]);
+
   // Switch chats: always allowed now (background runs keep progressing via their
   // own EventSource + buffer). Flushes the current chat, then loads the target's
   // content — or seeds from its buffer when it has an active/recent run.
@@ -3277,93 +3455,108 @@ export function ChatStoreProvider({
     [activateChat, forgetRun, cancelPendingSave, newChatContent],
   );
 
-  const renameChat = useCallback((id: string, title: string): Promise<void> => {
-    const trimmed = title.trim();
-    if (!trimmed) return Promise.resolve();
-    // Captured BEFORE the optimistic write, so the catch below can put both
-    // back. `previousTitle` is undefined only for an id that is not in the
-    // list at all, in which case the optimistic map below is a no-op too and
-    // there is nothing to roll back.
-    //
-    // `activeIdAtWrite` is captured too, and it is the load-bearing one: it
-    // is what lets the catch tell "the ref still belongs to the chat I wrote
-    // it for" from "the user has since moved on", which the ids alone at
-    // catch time cannot express. See the catch.
-    const previousTitle = chatsRef.current.find((chat) => chat.id === id)?.title;
-    const activeIdAtWrite = activeChatIdRef.current;
-    const wroteActiveTitle = id === activeIdAtWrite;
-    const previousActiveTitle = activeTitleRef.current;
-    setChats((prev) => prev.map((chat) => (chat.id === id ? { ...chat, title: trimmed } : chat)));
-    if (wroteActiveTitle) activeTitleRef.current = trimmed;
-    return (async () => {
-      try {
-        // The backend's PUT keeps the stored content when the body carries
-        // no `content` key, so a rename writes only the title and never
-        // depends on -- or risks overwriting with -- the local transcript.
-        const saved = await apiRef.current.saveChat(id, { title: trimmed });
-        setChats((prev) =>
-          byNewest(
-            prev.map((chat) =>
-              chat.id === id ? { ...chat, title: saved.title, updated_at: saved.updated_at } : chat,
-            ),
-          ),
-        );
-      } catch (err) {
-        // Roll the optimistic title back. Without this the sidebar keeps
-        // showing a name the server rejected until the next reload, when it
-        // silently reverts -- a toast saying "that failed" next to a title
-        // that looks like it succeeded. The one writer of the four with no
-        // client-side run gate, so the 409 that PUT /chats/{id} answers
-        // while a run is active reaches it by design.
-        //
-        // On EVERY failure code, not just 409: a rename refused for any
-        // reason (404 on a chat deleted in another tab, a 5xx, ...) leaves
-        // the same lie on screen, and "which codes revert" is a distinction
-        // nothing downstream could act on.
-        //
-        // THE REF IS NOT THIS CHAT'S TITLE. `activeTitleRef` is the title
-        // the debounced autosave PUTs for whatever chat is active RIGHT
-        // NOW, and "right now" is after an await that the user spent doing
-        // whatever they liked -- including switching chats. An
-        // unconditional restore here therefore writes one chat's old title
-        // into another chat's ref, and the next autosave persists the
-        // rename the server just refused onto a chat nobody renamed, with
-        // no toast about it: rename Alpha, click over to Beta, watch the
-        // 409 this rollback exists for, and Beta is saved as "Alpha".
-        //
-        // So the restore undoes the write above only when the ref still
-        // belongs to the chat that write was for: this call wrote it
-        // (`wroteActiveTitle`) AND the active chat has not changed since
-        // (`activeChatIdRef.current === activeIdAtWrite`). Both conditions
-        // are needed, and each rules out a different hazard:
-        //
-        //   - not written, still same active chat -- a rename of a
-        //     NON-active chat. The ref is some other chat's title and was
-        //     never ours to touch.
-        //   - written, active chat changed -- the Alpha/Beta case above.
-        //     `activateChat` already set the ref to the NEW chat's own
-        //     title (it writes activeChatIdRef and activeTitleRef in the
-        //     same breath), so there is nothing to repair and everything to
-        //     break.
-        //   - not written, active chat changed TO the renamed one -- the
-        //     mirror image: `previousActiveTitle` is the title of a chat
-        //     that is no longer active, and `activateChat` has again
-        //     already set the ref correctly.
-        //
-        // The list row (above) has no such problem: it is keyed by id, so
-        // it is always safe to put back.
-        if (previousTitle !== undefined) {
+  const renameChat = useCallback(
+    (id: string, title: string): Promise<void> => {
+      const trimmed = title.trim();
+      if (!trimmed) return Promise.resolve();
+      // Captured BEFORE the optimistic write, so the catch below can put both
+      // back. `previousTitle` is undefined only for an id that is not in the
+      // list at all, in which case the optimistic map below is a no-op too and
+      // there is nothing to roll back.
+      //
+      // `activeIdAtWrite` is captured too, and it is the load-bearing one: it
+      // is what lets the catch tell "the ref still belongs to the chat I wrote
+      // it for" from "the user has since moved on", which the ids alone at
+      // catch time cannot express. See the catch.
+      const previousTitle = chatsRef.current.find((chat) => chat.id === id)?.title;
+      const activeIdAtWrite = activeChatIdRef.current;
+      const wroteActiveTitle = id === activeIdAtWrite;
+      const previousActiveTitle = activeTitleRef.current;
+      setChats((prev) => prev.map((chat) => (chat.id === id ? { ...chat, title: trimmed } : chat)));
+      if (wroteActiveTitle) activeTitleRef.current = trimmed;
+      return (async () => {
+        try {
+          // The backend's PUT keeps the stored content when the body carries
+          // no `content` key, so a rename writes only the title and never
+          // depends on -- or risks overwriting with -- the local transcript.
+          const base = sharedBaseRef.current.get(id);
+          const saved = await apiRef.current.saveChat(id, {
+            title: trimmed,
+            ...(base === undefined ? {} : { base_updated_at: base }),
+          });
+          rememberBase(saved);
           setChats((prev) =>
-            prev.map((chat) => (chat.id === id ? { ...chat, title: previousTitle } : chat)),
+            byNewest(
+              prev.map((chat) =>
+                chat.id === id
+                  ? { ...chat, title: saved.title, updated_at: saved.updated_at }
+                  : chat,
+              ),
+            ),
           );
+        } catch (err) {
+          // Roll the optimistic title back. Without this the sidebar keeps
+          // showing a name the server rejected until the next reload, when it
+          // silently reverts -- a toast saying "that failed" next to a title
+          // that looks like it succeeded. The one writer of the four with no
+          // client-side run gate, so the 409 that PUT /chats/{id} answers
+          // while a run is active reaches it by design.
+          //
+          // On EVERY failure code, not just 409: a rename refused for any
+          // reason (404 on a chat deleted in another tab, a 5xx, ...) leaves
+          // the same lie on screen, and "which codes revert" is a distinction
+          // nothing downstream could act on.
+          //
+          // THE REF IS NOT THIS CHAT'S TITLE. `activeTitleRef` is the title
+          // the debounced autosave PUTs for whatever chat is active RIGHT
+          // NOW, and "right now" is after an await that the user spent doing
+          // whatever they liked -- including switching chats. An
+          // unconditional restore here therefore writes one chat's old title
+          // into another chat's ref, and the next autosave persists the
+          // rename the server just refused onto a chat nobody renamed, with
+          // no toast about it: rename Alpha, click over to Beta, watch the
+          // 409 this rollback exists for, and Beta is saved as "Alpha".
+          //
+          // So the restore undoes the write above only when the ref still
+          // belongs to the chat that write was for: this call wrote it
+          // (`wroteActiveTitle`) AND the active chat has not changed since
+          // (`activeChatIdRef.current === activeIdAtWrite`). Both conditions
+          // are needed, and each rules out a different hazard:
+          //
+          //   - not written, still same active chat -- a rename of a
+          //     NON-active chat. The ref is some other chat's title and was
+          //     never ours to touch.
+          //   - written, active chat changed -- the Alpha/Beta case above.
+          //     `activateChat` already set the ref to the NEW chat's own
+          //     title (it writes activeChatIdRef and activeTitleRef in the
+          //     same breath), so there is nothing to repair and everything to
+          //     break.
+          //   - not written, active chat changed TO the renamed one -- the
+          //     mirror image: `previousActiveTitle` is the title of a chat
+          //     that is no longer active, and `activateChat` has again
+          //     already set the ref correctly.
+          //
+          // The list row (above) has no such problem: it is keyed by id, so
+          // it is always safe to put back.
+          if (previousTitle !== undefined) {
+            setChats((prev) =>
+              prev.map((chat) => (chat.id === id ? { ...chat, title: previousTitle } : chat)),
+            );
+          }
+          if (wroteActiveTitle && activeChatIdRef.current === activeIdAtWrite) {
+            activeTitleRef.current = previousActiveTitle;
+          }
+          // A shared chat changed since it was loaded: reload it rather than report an error.
+          if (err instanceof PortalApiError && err.code === 'chat.stale') {
+            staleHandlerRef.current(id);
+            return;
+          }
+          showErrorRef.current(formatPortalError(err, tRef.current));
         }
-        if (wroteActiveTitle && activeChatIdRef.current === activeIdAtWrite) {
-          activeTitleRef.current = previousActiveTitle;
-        }
-        showErrorRef.current(formatPortalError(err, tRef.current));
-      }
-    })();
-  }, []);
+      })();
+    },
+    [rememberBase],
+  );
 
   // Name an untitled TRANSCRIPTION chat after its transcript when a run of it completes (Fork 4
   // of the transcription design). A transcription thread's first user turn is audio only, so
@@ -3606,6 +3799,11 @@ export function ChatStoreProvider({
     chats,
     activeChatId,
     chatsLoading,
+    activeChatCanWrite,
+    fileProjects,
+    refreshFileProjects,
+    refreshChats,
+    newProjectChat,
     selectChat,
     deleteChat,
     renameChat,

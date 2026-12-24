@@ -15,6 +15,17 @@ export type ChatSummary = {
   // True while the chat's last answer waits for the user to approve tool calls (the chat
   // list's badge). Omitted by a client-side summary built from a save or create response.
   pending_approval?: boolean;
+  // Project chats (phase 3). project_id names the file project of a project chat (absent for
+  // a personal chat); shared is true when every member of the project reads along; can_write
+  // is false for a project reader, who may only read (absent: a personal chat, always
+  // writable). creator_name is the creator's display name ('' for a personal chat and for a
+  // creator who has left the project, which former_member then flags). The summary of a
+  // save or create response carries only the first three.
+  project_id?: string;
+  shared?: boolean;
+  can_write?: boolean;
+  creator_name?: string;
+  former_member?: boolean;
 };
 
 export type Chat = ChatSummary & { content: unknown };
@@ -360,14 +371,24 @@ export function chatApi(fetcher: Fetcher) {
     // list is ordered newest-updated first; content is decrypted only on the
     // single-chat GET. Mirrors the token/preferences method shapes.
     chats: () => request<ChatListResponse>(fetcher, '/api/portal/chats'),
-    createChat: (body: { title?: string; content?: unknown }) =>
-      request<Chat>(fetcher, '/api/portal/chats', { method: 'POST', body }),
+    // project_id makes it a chat of that file project (the caller must be a writer or the
+    // owner); shared lets every member of the project read along.
+    createChat: (body: {
+      title?: string;
+      content?: unknown;
+      project_id?: string;
+      shared?: boolean;
+    }) => request<Chat>(fetcher, '/api/portal/chats', { method: 'POST', body }),
     chat: (id: string) => request<Chat>(fetcher, `/api/portal/chats/${encodeURIComponent(id)}`),
     // `content` is OPTIONAL: the backend's PUT keeps the stored content when
     // the body carries no `content` key, so a title-only rename (renameChat,
     // ChatStore.tsx) writes just `{ title }`: it never uploads the local
     // transcript, and never overwrites the chat with it.
-    saveChat: (id: string, body: { title: string; content?: unknown }) =>
+    //
+    // base_updated_at (RFC 3339) is the updated_at the saver loaded. A save of a SHARED chat
+    // needs it to be the stored one, else 409 chat.stale (another member saved or a run
+    // committed since): the caller reloads the chat.
+    saveChat: (id: string, body: { title: string; content?: unknown; base_updated_at?: string }) =>
       request<Chat>(fetcher, `/api/portal/chats/${encodeURIComponent(id)}`, {
         method: 'PUT',
         body,
@@ -376,7 +397,10 @@ export function chatApi(fetcher: Fetcher) {
     // (ChatStoreProvider): keepalive lets the PUT survive page unload, which
     // request()'s await+parse-response would defeat. Errors are swallowed --
     // the debounce/stream-end save via saveChat remains the primary path.
-    saveChatKeepalive: (id: string, body: { title: string; content: unknown }): void => {
+    saveChatKeepalive: (
+      id: string,
+      body: { title: string; content: unknown; base_updated_at?: string },
+    ): void => {
       void fetcher(`/api/portal/chats/${encodeURIComponent(id)}`, {
         method: 'PUT',
         keepalive: true,

@@ -17,7 +17,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from 'react';
-import type { ChatSummary, PortalApi } from '../../api';
+import { PortalApiError, type ChatSummary, type PortalApi } from '../../api';
 import type { Translation } from '../shared/types';
 import { formatPortalError } from '../shared/format';
 import {
@@ -77,6 +77,11 @@ export type ChatPersistenceApi = {
   // save for the active chat if it is dirty.
   flushOnUnmount: () => void;
 };
+
+// The base_updated_at of a save, present only for a shared chat.
+function baseField(base: string | undefined): { base_updated_at?: string } {
+  return base === undefined ? {} : { base_updated_at: base };
+}
 
 export function useChatPersistence(
   refs: {
@@ -144,6 +149,14 @@ export function useChatPersistence(
   // engine's own bookkeeping.
   isRunning: (chatId: string) => boolean,
   setChats: Dispatch<SetStateAction<ChatSummary[]>>,
+  // The shared-chat base: a save of a shared project chat names the updated_at it was
+  // loaded at (baseOf; undefined for any other chat), remembers the one the answer carries
+  // (remember), and a 409 chat.stale hands the chat to onStale, which reloads it.
+  shared: {
+    baseOf: (chatId: string) => string | undefined;
+    remember: (chat: { id: string; updated_at: string; shared?: boolean | undefined }) => void;
+    onStale: (chatId: string) => void;
+  },
 ): ChatPersistenceApi {
   const {
     activeChatIdRef,
@@ -278,7 +291,9 @@ export function useChatPersistence(
       const saved = await apiRef.current.saveChat(id, {
         title: activeTitleRef.current,
         content: buildDoc(),
+        ...baseField(shared.baseOf(id)),
       });
+      shared.remember(saved);
       setChats((prev) =>
         byNewest(
           prev.map((chat) =>
@@ -287,10 +302,26 @@ export function useChatPersistence(
         ),
       );
     } catch (err) {
+      // Another member saved, or a run committed, since this copy was loaded: the server's
+      // copy wins and the chat is reloaded (not dirty any more: the local edits are dropped).
+      if (err instanceof PortalApiError && err.code === 'chat.stale') {
+        shared.onStale(id);
+        return;
+      }
       dirtyRef.current = true;
       showErrorRef.current(formatPortalError(err, tRef.current));
     }
-  }, [buildDoc, isRunning, activeChatIdRef, activeTitleRef, apiRef, setChats, showErrorRef, tRef]);
+  }, [
+    buildDoc,
+    isRunning,
+    activeChatIdRef,
+    activeTitleRef,
+    apiRef,
+    setChats,
+    showErrorRef,
+    tRef,
+    shared,
+  ]);
 
   // Mark the active chat dirty on any content/settings change and schedule a
   // debounced save. Skipped while the active chat has a live run (the server
@@ -351,7 +382,11 @@ export function useChatPersistence(
       // Same refusal as flushSave: an unproven buffer must not be written,
       // and least of all by the one path whose failure is invisible.
       if (staleChatsRef.current.has(id)) return;
-      const payload = { title: activeTitleRef.current, content: buildDoc() };
+      const payload = {
+        title: activeTitleRef.current,
+        content: buildDoc(),
+        ...baseField(shared.baseOf(id)),
+      };
       // Skipped, and deliberately silently. For EVERY image thread this is the
       // taken branch (a single inline base64 image is far past 60 KB), so the
       // keepalive does not exist for them at all.
@@ -392,7 +427,7 @@ export function useChatPersistence(
     };
     window.addEventListener('pagehide', flushOnHide);
     return () => window.removeEventListener('pagehide', flushOnHide);
-  }, [buildDoc, isRunning, activeChatIdRef, activeTitleRef, apiRef]);
+  }, [buildDoc, isRunning, activeChatIdRef, activeTitleRef, apiRef, shared]);
 
   const clearDirty = useCallback(() => {
     dirtyRef.current = false;
@@ -429,10 +464,14 @@ export function useChatPersistence(
     if (id && dirtyRef.current && !isRunning(id) && !staleChatsRef.current.has(id)) {
       dirtyRef.current = false;
       void apiRef.current
-        .saveChat(id, { title: activeTitleRef.current, content: buildDoc() })
+        .saveChat(id, {
+          title: activeTitleRef.current,
+          content: buildDoc(),
+          ...baseField(shared.baseOf(id)),
+        })
         .catch(() => {});
     }
-  }, [buildDoc, isRunning, activeChatIdRef, activeTitleRef, apiRef]);
+  }, [buildDoc, isRunning, activeChatIdRef, activeTitleRef, apiRef, shared]);
 
   return {
     flushSave,

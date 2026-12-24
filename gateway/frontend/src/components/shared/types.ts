@@ -36,6 +36,7 @@ export type View =
   | 'users'
   | 'groups'
   | 'projects'
+  | 'file-projects'
   | 'tools'
   | 'management'
   | 'system'

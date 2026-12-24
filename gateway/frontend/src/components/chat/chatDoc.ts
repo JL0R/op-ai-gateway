@@ -1409,6 +1409,11 @@ export function summaryOf(chat: Chat): ChatSummary {
     title: chat.title,
     created_at: chat.created_at,
     updated_at: chat.updated_at,
+    // The project fields ride along only when the response carries them, so a personal
+    // chat's summary stays what it was.
+    ...(chat.project_id ? { project_id: chat.project_id } : {}),
+    ...(chat.shared === undefined ? {} : { shared: chat.shared }),
+    ...(chat.can_write === undefined ? {} : { can_write: chat.can_write }),
   };
 }
 

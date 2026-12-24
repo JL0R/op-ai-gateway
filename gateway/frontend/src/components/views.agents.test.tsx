@@ -18,6 +18,7 @@ const base: ViewGateCtx = {
   agentsEnabled: true,
   canCreateOwnAgents: false,
   canManageAgentTemplates: false,
+  filesEnabled: false,
 };
 
 describe('agent view gates', () => {

@@ -1510,7 +1510,7 @@ export function Chat({
                 })}
               </Box>
 
-              {showVoiceChat && (
+              {showVoiceChat && c.activeChatCanWrite && (
                 <VoiceChatControl
                   t={t}
                   voice={c.voiceChat}
@@ -1524,9 +1524,13 @@ export function Chat({
               {/* A transcription thread's turn is an audio clip, not text: its composer is a
             component of its own (the attach and record controls, the clip, Send). Every other
             thread keeps the text composer below, unchanged. */}
-              {isTranscriptionThread ? (
-                <TranscriptionComposer t={t} />
-              ) : (
+              {!c.activeChatCanWrite && (
+                <Typography role="note" sx={{ color: 'var(--muted)' }}>
+                  {t.chatReaderNote}
+                </Typography>
+              )}
+              {isTranscriptionThread && c.activeChatCanWrite && <TranscriptionComposer t={t} />}
+              {(!isTranscriptionThread || !c.activeChatCanWrite) && (
                 <Box
                   component="form"
                   sx={{
@@ -1566,10 +1570,16 @@ export function Chat({
                         !event.nativeEvent.isComposing
                       ) {
                         event.preventDefault();
-                        if (!c.streaming && c.modelAvailable && !voiceChatOn) sendDraft();
+                        if (
+                          !c.streaming &&
+                          c.modelAvailable &&
+                          !voiceChatOn &&
+                          c.activeChatCanWrite
+                        )
+                          sendDraft();
                       }
                     }}
-                    disabled={c.streaming}
+                    disabled={c.streaming || !c.activeChatCanWrite}
                   />
                   {(c.images.length > 0 || c.mask !== null) && (
                     <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mb: 1 }}>
@@ -1644,7 +1654,7 @@ export function Chat({
                         <IconButton
                           component="label"
                           size="small"
-                          disabled={c.streaming || c.attachMode === 'none'}
+                          disabled={c.streaming || c.attachMode === 'none' || !c.activeChatCanWrite}
                         >
                           <AddPhotoAlternateIcon fontSize="small" />
                           <Box
@@ -1736,7 +1746,9 @@ export function Chat({
                       <Button
                         type="submit"
                         variant="contained"
-                        disabled={c.streaming || !c.modelAvailable || voiceChatOn}
+                        disabled={
+                          c.streaming || !c.modelAvailable || voiceChatOn || !c.activeChatCanWrite
+                        }
                       >
                         {t.send}
                       </Button>
