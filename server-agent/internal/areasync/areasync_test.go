@@ -244,7 +244,7 @@ func TestGitConflictCopyDropped(t *testing.T) {
 			} else if res := mustPush(t, c); res.Conflicts != 0 || len(res.ConflictPaths) != 0 {
 				t.Fatalf("push = %+v", res)
 			}
-			if s := c.State(); s.Error != CodeGitConflictDropped || s.Conflicts != 0 {
+			if s := c.State(); s.Error != CodeGitConflictDropped || s.Conflicts != 0 || s.GitDropped != 1 {
 				t.Fatalf("state = %+v", s)
 			}
 			if got, _ := readLocal(t, dir, ref); got != "ccc\n" {
@@ -259,6 +259,12 @@ func TestGitConflictCopyDropped(t *testing.T) {
 				if strings.Contains(p, "conflict") {
 					t.Fatalf("a conflict copy reached the area: %s", p)
 				}
+			}
+			// The drop outlives the clean operations after it.
+			mustPush(t, c)
+			mustPull(t, c)
+			if s := c.State(); s.Error != CodeGitConflictDropped || s.GitDropped != 1 {
+				t.Fatalf("state after clean operations = %+v", s)
 			}
 		})
 	}

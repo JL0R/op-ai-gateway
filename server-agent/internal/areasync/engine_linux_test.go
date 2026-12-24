@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -72,4 +73,30 @@ func TestWatcherArmsNewDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, 5*time.Second, "the file push", func() bool { got, _ := st.read(t, "/new/deeper/late.txt"); return got == "late" })
+}
+
+// The watcher opens directories without following links or blocking: a
+// FIFO where a directory was does not hang it.
+func TestWatcherDoesNotBlockOnFIFO(t *testing.T) {
+	st := newStore(t)
+	c, dir := openCopy(t, st, nil)
+	if err := syscall.Mkfifo(filepath.Join(dir, workDir, "pipe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w, err := newWatcher(c.work, func(string) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	done := make(chan struct{})
+	go func() {
+		w.(*inotifyWatcher).add("pipe")
+		_ = w.(*inotifyWatcher).addTree("pipe")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the watcher blocked on a FIFO")
+	}
 }

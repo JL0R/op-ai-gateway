@@ -99,8 +99,14 @@ func saveIndex(base *os.Root, areaID string, entries map[string]indexEntry) erro
 	}
 	if err != nil {
 		_ = base.Remove(name)
+		return err
 	}
-	return err
+	// The rename is durable once the directory is (not possible on Windows).
+	if d, err := base.OpenFile(".", os.O_RDONLY, 0); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // randomHex returns 16 random hex characters for a temporary name.

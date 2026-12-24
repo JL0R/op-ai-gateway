@@ -96,6 +96,14 @@ type State struct {
 	// Skipped counts remote entries that were not materialized (see
 	// CodeEntrySkipped).
 	Skipped int
+	// GitDropped counts the conflicts inside .git whose local side was
+	// dropped since Open (CodeGitConflictDropped).
+	GitDropped int
+	// Unsyncable counts what the last scan had to leave out of sync: local
+	// names the area cannot hold (a whole directory counts once) and
+	// directories it could not read. Nothing below them is pushed or
+	// deleted remotely.
+	Unsyncable int
 }
 
 // Errors of Open and of a closed copy.
@@ -124,6 +132,11 @@ type Copy struct {
 	badEntries   int
 	opErr        string   // the problem the running operation reports
 	opConflicts  []string // conflict copies the running operation made
+	opGitDropped int      // conflicts in .git the running operation dropped
+	asides       []aside  // local files moved aside during the pass
+	unsyncable   int      // what the last scan left out (State.Unsyncable)
+	// dirty are directories (os.Root names) whose entries the pass changed.
+	dirty map[string]bool
 	// unlocked are the read-only copy's directories a pass touched: true
 	// once made writable; all are given mode 0555 again at its end.
 	unlocked map[string]bool
@@ -132,6 +145,7 @@ type Copy struct {
 	state   State
 	stop    chan struct{}
 	stopped bool
+	running bool
 	runs    sync.WaitGroup
 }
 
@@ -173,6 +187,11 @@ func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
 		return nil, err
 	}
 	c.ign.Store(newIgnorer(nil))
+	c.loadIgnorer()
+	c.sweepLeftovers()
+	c.syncDirs()
+	c.state.Conflicts = len(c.opConflicts)
+	c.opConflicts = nil
 	return c, nil
 }
 
@@ -240,7 +259,7 @@ func (c *Copy) begin() error {
 	if c.closed {
 		return ErrClosed
 	}
-	c.opErr, c.opConflicts = "", nil
+	c.opErr, c.opConflicts, c.opGitDropped = "", nil, 0
 	return nil
 }
 
@@ -260,7 +279,12 @@ func (c *Copy) finish(err error, update func(*State)) {
 	}
 	c.smu.Lock()
 	defer c.smu.Unlock()
-	c.state.Error = code
+	// A dropped .git conflict stays reported until another problem
+	// replaces it; GitDropped keeps the count either way.
+	if code != "" || c.state.Error != CodeGitConflictDropped {
+		c.state.Error = code
+	}
+	c.state.GitDropped += c.opGitDropped
 	c.state.Conflicts += len(c.opConflicts)
 	c.state.Skipped = c.badEntries + len(c.skippedPaths)
 	if update != nil {
@@ -329,10 +353,17 @@ func (c *Copy) epoch() uint64 {
 	return c.spec.Epoch()
 }
 
-// loadIgnorer reads .opignore from the working tree's root.
+// loadIgnorer reads .opignore from the working tree's root, without
+// following a link, blocking on a FIFO or reading past maxIgnoreFile. An
+// absent file leaves the defaults; one that cannot be used (not a regular
+// file, too large) keeps the rules in force, so a broken .opignore does not
+// suddenly push what it used to keep local.
 func (c *Copy) loadIgnorer() {
-	data, err := c.work.ReadFile(ignoreFile)
-	if err != nil || len(data) > maxIgnoreFile {
+	data, ok, err := readSmallFile(c.work, ignoreFile, maxIgnoreFile)
+	if err != nil {
+		return
+	}
+	if !ok {
 		data = nil
 	}
 	c.ign.Store(newIgnorer(data))

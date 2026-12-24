@@ -41,16 +41,23 @@ type watcher interface {
 //     plus a rescan every 60 s;
 //   - interval pushes and pulls every IntervalSeconds (default 30 s).
 //
-// Problems show in State; Run itself keeps going.
+// Problems show in State; Run itself keeps going. A second Run while one is
+// running returns at once.
 func (c *Copy) Run(ctx context.Context) {
 	c.smu.Lock()
-	if c.stopped {
+	if c.stopped || c.running {
 		c.smu.Unlock()
-		return
+		return // closed, or already running: one Run at a time
 	}
+	c.running = true
 	c.runs.Add(1)
 	c.smu.Unlock()
-	defer c.runs.Done()
+	defer func() {
+		c.smu.Lock()
+		c.running = false
+		c.smu.Unlock()
+		c.runs.Done()
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {

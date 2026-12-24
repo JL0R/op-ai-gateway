@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -25,10 +24,6 @@ const (
 	// maxLoadAttempts bounds the tree reloads when compaction keeps passing
 	// the read.
 	maxLoadAttempts = 5
-	// tempPrefix and tempSuffix name the engine's staging files inside the
-	// working tree; the scan never pushes them.
-	tempPrefix = ".opsync-"
-	tempSuffix = ".tmp"
 )
 
 var (
@@ -71,8 +66,8 @@ func (c *Copy) pullLocked(ctx context.Context) error {
 	}
 	c.loadIgnorer()
 	err := c.applyRemote(ctx, c.remoteChanged())
-	if serr := saveIndex(c.base, c.spec.AreaID, c.index); err == nil {
-		err = local(serr)
+	if serr := c.saveIndexLocked(); err == nil {
+		err = serr
 	}
 	return err
 }
@@ -103,8 +98,8 @@ func (c *Copy) onRecord(ctx context.Context, rec areaclient.Record) error {
 	if err == nil {
 		c.loadIgnorer()
 		err = c.applyRemote(ctx, c.remoteChanged())
-		if serr := saveIndex(c.base, c.spec.AreaID, c.index); err == nil {
-			err = local(serr)
+		if serr := c.saveIndexLocked(); err == nil {
+			err = serr
 		}
 	}
 	c.finish(err, func(s *State) {
@@ -264,6 +259,7 @@ func (c *Copy) isRemoteChanged(p string) bool {
 // pass.
 func (c *Copy) applyRemote(ctx context.Context, paths []string) error {
 	defer c.relockDirs()
+	defer c.settleAsides()
 	var dels, puts []string
 	for _, p := range paths {
 		if _, ok := c.tree.Nodes[p]; ok {
@@ -293,9 +289,10 @@ func (c *Copy) applyRemote(ctx context.Context, paths []string) error {
 }
 
 // applyDelete applies the remote delete of p. A local file changed since
-// its base is kept and pushed back as a new file; an unchanged one goes. A
-// directory goes only when it is empty (whatever is left in it is local
-// work or ignored output).
+// its base is kept and pushed back as a new file; an unchanged one is moved
+// aside and goes at the end of the pass unless it changed meanwhile (then it
+// is put back). A directory goes only when it is empty (whatever is left in
+// it is local work or ignored output).
 func (c *Copy) applyDelete(p string) {
 	b := c.index[p]
 	delete(c.index, p)
@@ -312,7 +309,13 @@ func (c *Copy) applyDelete(p string) {
 		return // kept; the next push brings it back
 	}
 	c.unlockDir(parentOf(p))
-	if err := c.work.Remove(rel); err != nil && l.Type != areaclient.TypeDir {
+	if l.Type == areaclient.TypeDir {
+		if c.work.Remove(rel) == nil { // only an empty one
+			c.markDirty(filepath.Dir(rel))
+		}
+		return
+	}
+	if err := c.setAside(p, rel, l, true); err != nil {
 		c.report(codeFor(local(err)))
 	}
 }
@@ -361,7 +364,7 @@ func (c *Copy) applyPut(ctx context.Context, p string) error {
 func (c *Copy) moveAside(p string, l *localNode) error {
 	rel, _ := hostRel(p)
 	if inGit(p) {
-		c.report(CodeGitConflictDropped)
+		c.dropGit()
 		c.unlockDir(parentOf(p))
 		if l.Type == areaclient.TypeDir {
 			return c.work.RemoveAll(rel)
@@ -373,11 +376,17 @@ func (c *Copy) moveAside(p string, l *localNode) error {
 		return err
 	}
 	to, _ := hostRel(name)
-	if err := c.work.Rename(rel, to); err != nil {
+	if err := c.placeNoReplace(rel, to); err != nil {
 		return err
 	}
 	c.opConflicts = append(c.opConflicts, name)
 	return nil
+}
+
+// dropGit records a conflict inside .git whose local side was dropped.
+func (c *Copy) dropGit() {
+	c.report(CodeGitConflictDropped)
+	c.opGitDropped++
 }
 
 // freeConflictName returns the first conflict name of p that neither the
@@ -390,8 +399,10 @@ func (c *Copy) freeConflictName(p string) (string, error) {
 		if areaclient.CleanPath(name) != nil || !ok {
 			return "", errNoConflictName
 		}
-		if _, taken := c.tree.Nodes[name]; taken {
-			continue
+		if c.tree != nil {
+			if _, taken := c.tree.Nodes[name]; taken {
+				continue
+			}
 		}
 		if _, taken := c.index[name]; taken {
 			continue
@@ -429,8 +440,8 @@ func (c *Copy) adopt(p string, r areaclient.Node, l *localNode) {
 }
 
 // materialize writes the remote node r at p, replacing the local l (nil
-// when there is none). Files and symlinks are staged next to their place
-// and renamed into it.
+// when there was none). Files and symlinks are staged next to their place
+// first; see replace for how the placement keeps local writes.
 func (c *Copy) materialize(ctx context.Context, p string, r areaclient.Node, l *localNode) error {
 	rel, _ := hostRel(p)
 	if err := c.mkdirParents(p); err != nil {
@@ -438,48 +449,33 @@ func (c *Copy) materialize(ctx context.Context, p string, r areaclient.Node, l *
 		return nil
 	}
 	c.unlockDir(parentOf(p))
-	if l != nil && l.Type == areaclient.TypeDir {
-		// A directory where a file or link goes: it must be empty, else what
-		// is left in it is kept as a conflict copy (a read-only copy keeps
-		// nothing of its own).
-		if err := c.work.Remove(rel); err != nil {
-			if c.spec.ReadOnly {
-				err = c.removeAllRO(p)
-			} else {
-				err = c.moveAside(p, l)
-			}
-			if err != nil {
-				c.skip(p)
-				return nil
-			}
-		}
-		l = nil
-	}
+	var tmp string
 	var fi os.FileInfo
 	var err error
 	switch r.Type {
 	case areaclient.TypeDir:
-		if l != nil {
-			_ = c.work.Remove(rel)
-		}
-		if err = c.work.Mkdir(rel, 0o755); err == nil {
-			c.lockDir(p)
-			fi, err = c.work.Lstat(rel)
-		}
 	case areaclient.TypeSymlink:
-		fi, err = c.placeSymlink(rel, r.Target)
+		tmp, fi, err = c.stageSymlink(rel, r.Target)
 	default:
-		fi, err = c.placeFile(ctx, rel, r)
+		tmp, fi, err = c.stageFile(ctx, rel, r)
 		if isStorage(err) {
 			return err
 		}
+	}
+	if err == nil {
+		if err = c.replace(p, rel, l, tmp); err != nil && tmp != "" {
+			_ = c.work.Remove(tmp)
+		}
+	}
+	if err == nil && r.Type == areaclient.TypeDir {
+		c.lockDir(p)
+		fi, err = c.work.Lstat(rel)
 	}
 	if err != nil {
 		c.skip(p)
 		return nil
 	}
-	n := nodeOf(fi, r.Target)
-	c.adopt(p, r, n)
+	c.adopt(p, r, nodeOf(fi, r.Target))
 	delete(c.skippedPaths, p)
 	return nil
 }
@@ -491,24 +487,20 @@ func isStorage(err error) bool {
 	return err != nil && !errors.As(err, &le)
 }
 
-// placeFile fetches r's chunks into a staging file next to rel and renames
-// it into place. It returns the staged file's info (size, mtime) for the
-// index.
-func (c *Copy) placeFile(ctx context.Context, rel string, r areaclient.Node) (os.FileInfo, error) {
-	tmp := tempName(rel)
+// stageFile fetches r's chunks into a staging file next to rel. It returns
+// the staging name and the staged file's info (size, mtime) for the index.
+func (c *Copy) stageFile(ctx context.Context, rel string, r areaclient.Node) (string, os.FileInfo, error) {
+	tmp := stagingName(rel)
 	f, err := c.work.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return nil, local(err)
+		return "", nil, local(err)
 	}
 	fi, err := c.writeFile(ctx, f, tmp, r)
-	if err == nil {
-		err = local(c.work.Rename(tmp, rel))
-	}
 	if err != nil {
 		_ = c.work.Remove(tmp)
-		return nil, err
+		return "", nil, err
 	}
-	return fi, nil
+	return tmp, fi, nil
 }
 
 // writeFile writes r's content to the open staging file f (at tmp), sets its
@@ -564,22 +556,19 @@ func (c *Copy) fetchInto(ctx context.Context, w io.Writer, ids []string) (int64,
 	return written, nil
 }
 
-// placeSymlink creates a link to target next to rel and renames it into
-// place. The link is never followed.
-func (c *Copy) placeSymlink(rel, target string) (os.FileInfo, error) {
-	tmp := tempName(rel)
+// stageSymlink creates a link to target next to rel. The link is never
+// followed.
+func (c *Copy) stageSymlink(rel, target string) (string, os.FileInfo, error) {
+	tmp := stagingName(rel)
 	if err := c.work.Symlink(target, tmp); err != nil {
-		return nil, local(err)
+		return "", nil, local(err)
 	}
 	fi, err := c.work.Lstat(tmp)
-	if err == nil {
-		err = c.work.Rename(tmp, rel)
-	}
 	if err != nil {
 		_ = c.work.Remove(tmp)
-		return nil, local(err)
+		return "", nil, local(err)
 	}
-	return fi, nil
+	return tmp, fi, nil
 }
 
 func (c *Copy) fileMode(exec bool) os.FileMode {
@@ -607,6 +596,7 @@ func (c *Copy) mkdirParents(p string) error {
 			if err := c.work.Mkdir(rel, 0o755); err != nil {
 				return err
 			}
+			c.markDirty(filepath.Dir(rel))
 			c.lockDir(d)
 		case err != nil:
 			return err
@@ -659,123 +649,4 @@ func (c *Copy) relockDirs() {
 		}
 	}
 	c.unlocked = nil
-}
-
-// --- local nodes ---
-
-// localNode is what the working tree holds at a path.
-type localNode struct {
-	Type          string
-	Size, MTimeNS int64
-	Exec          bool
-	Target        string
-}
-
-// nodeOf describes fi (from an Lstat); nil for a type the area cannot hold
-// (a device, a socket, a pipe).
-func nodeOf(fi os.FileInfo, target string) *localNode {
-	m := fi.Mode()
-	switch {
-	case m.IsRegular():
-		return &localNode{
-			Type: areaclient.TypeFile, Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano(),
-			Exec: m.Perm()&0o111 != 0,
-		}
-	case m.IsDir():
-		return &localNode{Type: areaclient.TypeDir}
-	case m&fs.ModeSymlink != 0:
-		return &localNode{Type: areaclient.TypeSymlink, Target: target}
-	}
-	return nil
-}
-
-// localAt returns the local node at p (nil when there is none). blocked is
-// set when an ancestor of p is not a real directory.
-func (c *Copy) localAt(p string) (n *localNode, blocked bool, err error) {
-	for _, d := range ancestors(p) {
-		rel, _ := hostRel(d)
-		fi, err := c.work.Lstat(rel)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, false, nil
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		if !fi.IsDir() {
-			return nil, true, nil
-		}
-	}
-	rel, _ := hostRel(p)
-	fi, err := c.work.Lstat(rel)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	target := ""
-	if fi.Mode()&fs.ModeSymlink != 0 {
-		if target, err = c.work.Readlink(rel); err != nil {
-			return nil, false, err
-		}
-	}
-	n = nodeOf(fi, target)
-	return n, n == nil, nil
-}
-
-// localChanged reports whether the local l differs from its base b (either
-// may be nil). A directory's own metadata is not tracked.
-func localChanged(l *localNode, b *indexEntry) bool {
-	switch {
-	case l == nil || b == nil:
-		return (l == nil) != (b == nil)
-	case l.Type != b.Type:
-		return true
-	case l.Type == areaclient.TypeFile:
-		return l.Size != b.Size || l.MTimeNS != b.MTimeNS || execTracked && l.Exec != b.Exec
-	case l.Type == areaclient.TypeSymlink:
-		return l.Target != b.Target
-	}
-	return false
-}
-
-// hostRel turns a clean area path into the os.Root name of the working
-// tree. ok is false for a path the host cannot hold as named: one the area
-// rules refuse, one that is not local on this OS (a drive letter, a
-// backslash, a reserved name on Windows) and the engine's own staging names.
-func hostRel(p string) (string, bool) {
-	if areaclient.CleanPath(p) != nil || isTempName(baseOf(p)) {
-		return "", false
-	}
-	rel := p[1:]
-	if filepath.Separator != '/' && strings.ContainsAny(rel, `\:`) {
-		return "", false
-	}
-	rel = filepath.FromSlash(rel)
-	if !filepath.IsLocal(rel) {
-		return "", false
-	}
-	return rel, true
-}
-
-// tempName is a fresh staging name in the directory of rel.
-func tempName(rel string) string {
-	return filepath.Join(filepath.Dir(rel), tempPrefix+randomHex()+tempSuffix)
-}
-
-func isTempName(name string) bool {
-	return strings.HasPrefix(name, tempPrefix) && strings.HasSuffix(name, tempSuffix)
-}
-
-// removeAllRO removes the directory p of a read-only copy with everything
-// below it, making its directories writable first.
-func (c *Copy) removeAllRO(p string) error {
-	rel, _ := hostRel(p)
-	_ = fs.WalkDir(c.work.FS(), filepath.ToSlash(rel), func(name string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			_ = c.work.Chmod(filepath.FromSlash(name), 0o755)
-		}
-		return nil
-	})
-	return c.work.RemoveAll(rel)
 }

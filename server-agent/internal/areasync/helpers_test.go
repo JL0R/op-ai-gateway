@@ -60,6 +60,16 @@ type fakeStore struct {
 
 	mu         sync.Mutex
 	appendBody []byte
+	onBatchGet func() // run (once) when a chunk batch-get arrives
+}
+
+// onNextBatchGet runs fn when the next chunk batch-get reaches the
+// listener, before it is answered: a local write while a download is in
+// flight.
+func (st *fakeStore) onNextBatchGet(fn func()) {
+	st.mu.Lock()
+	st.onBatchGet = fn
+	st.mu.Unlock()
 }
 
 func newStore(t *testing.T) *fakeStore {
@@ -77,6 +87,14 @@ func newStore(t *testing.T) *fakeStore {
 	h := svc.Handler()
 	st.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chunks/batch-get"):
+			st.mu.Lock()
+			fn := st.onBatchGet
+			st.onBatchGet = nil
+			st.mu.Unlock()
+			if fn != nil {
+				fn()
+			}
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chunks/batch-put"):
 			body, _ := io.ReadAll(r.Body)
 			st.chunkPuts.Add(countFrames(body))
@@ -293,6 +311,21 @@ func writeLocal(t *testing.T, dir, p, content string) {
 }
 
 var localEdits atomic.Int64
+
+// editLocal is writeLocal for a hook that runs off the test goroutine.
+func editLocal(dir, p, content string) {
+	full := filepath.Join(dir, workDir, filepath.FromSlash(p[1:]))
+	_ = os.WriteFile(full, []byte(content), 0o644)
+	mtime := time.Now().Add(time.Duration(localEdits.Add(1)) * time.Second)
+	_ = os.Chtimes(full, mtime, mtime)
+}
+
+// setAsideHook installs testHookAside for the test.
+func setAsideHook(t *testing.T, fn func(p string)) {
+	t.Helper()
+	testHookAside = fn
+	t.Cleanup(func() { testHookAside = nil })
+}
 
 func readLocal(t *testing.T, dir, p string) (string, bool) {
 	t.Helper()

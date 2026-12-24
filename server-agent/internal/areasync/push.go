@@ -51,12 +51,14 @@ func (c *Copy) Push(ctx context.Context) (PushResult, error) {
 		return PushResult{}, nil
 	}
 	res, pending, err := c.pushLocked(ctx)
-	if serr := saveIndex(c.base, c.spec.AreaID, c.index); err == nil {
-		err = local(serr)
+	if serr := c.saveIndexLocked(); err == nil {
+		err = serr
 	}
 	res.Conflicts, res.ConflictPaths = len(c.opConflicts), slices.Clone(c.opConflicts)
+	unsyncable := c.unsyncable
 	c.finish(err, func(s *State) {
 		s.PendingLocal = pending
+		s.Unsyncable = unsyncable
 		if err == nil {
 			s.LastPush = c.now()
 		}
@@ -107,11 +109,12 @@ func (c *Copy) pushLocked(ctx context.Context) (res PushResult, pending int, err
 // scanChanges scans the working tree and returns it with the paths changed
 // since their base.
 func (c *Copy) scanChanges() (map[string]*localNode, []string, error) {
-	loc, err := c.scan()
+	sc, err := c.scan()
 	if err != nil {
 		return nil, nil, local(err)
 	}
-	return loc, c.localChanges(loc), nil
+	c.unsyncable = sc.unsyncable
+	return sc.nodes, c.localChanges(sc), nil
 }
 
 // bothChanged returns the paths of changed the area changed too.
@@ -127,78 +130,102 @@ func (c *Copy) bothChanged(changed []string) []string {
 
 // --- the local scan ---
 
-// scan walks the working tree without following links. Ignored paths, names
-// the area cannot hold and the engine's staging files are left out, and so
-// is a new directory that holds nothing but ignored entries (the parent of
-// a node_modules stays local until something synced is put in it).
-func (c *Copy) scan() (map[string]*localNode, error) {
-	ign := c.ign.Load()
-	nodes := map[string]*localNode{}
-	ignoredIn := map[string]bool{} // directories with an ignored entry in them
-	kept := map[string]bool{}      // directories with a synced entry below them
-	err := fs.WalkDir(c.work.FS(), ".", func(name string, d fs.DirEntry, err error) error {
-		if name == "." || err != nil {
-			return err
-		}
-		p, isDir := "/"+name, d.IsDir()
-		if _, ok := hostRel(p); !ok {
-			return skipEntry(isDir)
-		}
-		if ign.match(p, isDir) {
-			ignoredIn[parentOf(p)] = true
-			return skipEntry(isDir)
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return nil // gone meanwhile
-		}
-		target := ""
-		if fi.Mode()&fs.ModeSymlink != 0 {
-			if target, err = c.work.Readlink(filepath.FromSlash(name)); err != nil {
-				return nil
-			}
-		}
-		if n := nodeOf(fi, target); n != nil {
-			nodes[p] = n
-			for _, a := range ancestors(p) {
-				kept[a] = true
-			}
-		}
-		return nil
-	})
-	for p, n := range nodes {
-		if _, synced := c.index[p]; !synced && n.Type == areaclient.TypeDir && ignoredIn[p] && !kept[p] {
-			delete(nodes, p)
-		}
-	}
-	return nodes, err
+// scanResult is one scan of the working tree.
+type scanResult struct {
+	nodes map[string]*localNode
+	// unreadable are directories the scan could not read: nothing below
+	// them counts as deleted.
+	unreadable map[string]bool
+	// unsyncable counts entries left out: names the area cannot hold and
+	// unreadable directories.
+	unsyncable int
 }
 
-func skipEntry(isDir bool) error {
-	if isDir {
-		return fs.SkipDir
+// scan walks the working tree without following links or blocking.
+// Ignored paths, names the area cannot hold and the engine's own files are
+// left out, and so is a new directory that holds nothing but ignored
+// entries (the parent of a node_modules stays local until something synced
+// is put in it). An entry that vanishes during the scan is simply gone.
+func (c *Copy) scan() (*scanResult, error) {
+	ign := c.ign.Load()
+	sc := &scanResult{nodes: map[string]*localNode{}, unreadable: map[string]bool{}}
+	ignoredIn := map[string]bool{} // directories with an ignored entry in them
+	kept := map[string]bool{}      // directories with a synced entry below them
+	err := walkTree(c.work, ".", func(name string, d fs.DirEntry) bool {
+		p := "/" + name
+		if isTempName(d.Name()) {
+			return false
+		}
+		if _, ok := hostRel(p); !ok {
+			sc.unsyncable++
+			return false
+		}
+		if ign.match(p, d.IsDir()) {
+			ignoredIn[parentOf(p)] = true
+			return false
+		}
+		n, err := c.localRel(filepath.FromSlash(name))
+		if err != nil {
+			sc.unreadable[p] = true
+			sc.unsyncable++
+			return false
+		}
+		if n == nil {
+			return false // gone, or a type the area cannot hold
+		}
+		sc.nodes[p] = n
+		for _, a := range ancestors(p) {
+			kept[a] = true
+		}
+		return n.Type == areaclient.TypeDir
+	}, func(name string) {
+		sc.unreadable["/"+name] = true
+		sc.unsyncable++
+	})
+	for p, n := range sc.nodes {
+		if _, synced := c.index[p]; !synced && n.Type == areaclient.TypeDir && ignoredIn[p] && !kept[p] {
+			delete(sc.nodes, p)
+		}
 	}
-	return nil
+	return sc, err
 }
 
 // localChanges returns the paths whose local state differs from their base,
 // sorted. An ignored path is never a change, so ignoring a synced path keeps
-// it in the area.
-func (c *Copy) localChanges(loc map[string]*localNode) []string {
+// it in the area; nor is a path the scan could not see because a directory
+// above it was unreadable.
+func (c *Copy) localChanges(sc *scanResult) []string {
 	ign := c.ign.Load()
 	var out []string
-	for p, l := range loc {
+	for p, l := range sc.nodes {
 		if b, ok := c.index[p]; !ok || localChanged(l, &b) {
 			out = append(out, p)
 		}
 	}
 	for p, b := range c.index {
-		if _, ok := loc[p]; !ok && !ign.ignored(p, b.Type == areaclient.TypeDir) {
-			out = append(out, p)
+		if _, ok := sc.nodes[p]; ok || ign.ignored(p, b.Type == areaclient.TypeDir) || sc.hidden(p) {
+			continue
 		}
+		out = append(out, p)
 	}
 	slices.Sort(out)
 	return out
+}
+
+// hidden reports whether p or a directory above it could not be read.
+func (sc *scanResult) hidden(p string) bool {
+	if len(sc.unreadable) == 0 {
+		return false
+	}
+	if sc.unreadable[p] {
+		return true
+	}
+	for _, a := range ancestors(p) {
+		if sc.unreadable[a] {
+			return true
+		}
+	}
+	return false
 }
 
 // --- one push round ---
@@ -447,12 +474,9 @@ func (u *uploader) flush() error {
 // come back wrapped as local errors; fn's error is returned as is.
 func (c *Copy) chunkLocal(p string, l *localNode, fn func(id string, plain []byte) error) (ids []string, sizes []int64, err error) {
 	rel, _ := hostRel(p)
-	f, err := c.work.Open(rel)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil, errChanged // gone since the scan
-	}
+	f, err := openRegular(c.work, rel)
 	if err != nil {
-		return nil, nil, local(err)
+		return nil, nil, err
 	}
 	defer f.Close()
 	if !sameFile(f.Stat, l) {
