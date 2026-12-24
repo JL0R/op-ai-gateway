@@ -132,11 +132,18 @@ func TestMemoryChatRoundTrip(t *testing.T) {
 func TestCrossStoreChatParity(t *testing.T) {
 	ctx := context.Background()
 	created := time.Date(2026, 7, 17, 9, 30, 0, 0, time.UTC)
-	write := Chat{ID: "chat_parity", UserID: "usr_owner", Title: "Parity", KeyVersion: 1, Blob: []byte("sealed-blob"), CreatedAt: created, UpdatedAt: created}
+	write := Chat{
+		ID: "chat_parity", UserID: "usr_owner", Title: "Parity", KeyVersion: 1, Blob: []byte("sealed-blob"), CreatedAt: created, UpdatedAt: created,
+		ProjectID: "fpr_parity", Shared: true, CreatorUserID: "usr_owner",
+	}
 
 	st := openMigratedTestSQLite(t)
 	defer st.Close()
 	seedChatUser(t, st, "usr_owner")
+	if err := st.CreateFileProject(ctx, FileProject{ID: "fpr_parity", Name: "P", OwnerUserID: "usr_owner", CreatedAt: created, UpdatedAt: created},
+		FileProjectMember{UserID: "usr_owner", Role: "owner", JoinedAt: created}); err != nil {
+		t.Fatalf("sqlite CreateFileProject: %v", err)
+	}
 	if err := st.CreateChat(ctx, write); err != nil {
 		t.Fatalf("sqlite CreateChat: %v", err)
 	}
@@ -159,6 +166,10 @@ func TestCrossStoreChatParity(t *testing.T) {
 	}
 	if !bytes.Equal(sqlRow.Blob, memRow.Blob) {
 		t.Fatalf("Blob: sqlite=%v memory=%v", sqlRow.Blob, memRow.Blob)
+	}
+	if sqlRow.ProjectID != memRow.ProjectID || sqlRow.Shared != memRow.Shared || sqlRow.CreatorUserID != memRow.CreatorUserID ||
+		sqlRow.ProjectID != "fpr_parity" || !sqlRow.Shared || sqlRow.CreatorUserID != "usr_owner" {
+		t.Fatalf("project columns: sqlite=%#v memory=%#v", sqlRow, memRow)
 	}
 }
 

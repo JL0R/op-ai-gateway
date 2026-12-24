@@ -305,6 +305,11 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		if !slices.Contains(tableColumns(context.Background(), t, s, "chats"), "pending_approval") {
 			t.Error("chats.pending_approval missing (round-tripped by TestMigration151)")
 		}
+		for _, col := range []string{"project_id", "shared", "creator_user_id"} {
+			if !slices.Contains(tableColumns(context.Background(), t, s, "chats"), col) {
+				t.Errorf("chats.%s missing (round-tripped by TestChatProjectColumnsRoundTrip)", col)
+			}
+		}
 	})
 }
 
@@ -362,6 +367,31 @@ func TestAgentSchemaColumnsAllCovered(t *testing.T) {
 		},
 		"token_vault_entries": {
 			seeded: []string{"entry_id", "token_id"},
+		},
+	}
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		for table, cov := range tables {
+			assertColumnCoverage(context.Background(), t, s, table, cov)
+		}
+	})
+}
+
+// TestFileProjectSchemaColumnsAllCovered is the #84 guard applied to the file
+// project tables (migration 164): every column is round-tripped with a distinct
+// non-zero value by TestFileProjectConformance on the memory store and both SQL
+// dialects. chats.project_id, .shared and .creator_user_id (migration 165) are
+// pinned in TestMcpSchemaColumnsAllCovered and round-tripped by
+// TestChatProjectColumnsRoundTrip.
+func TestFileProjectSchemaColumnsAllCovered(t *testing.T) {
+	tables := map[string]columnCoverage{
+		"file_projects": {
+			seeded: []string{"created_at", "deleted_at", "id", "name", "owner_user_id", "storage_server_id", "updated_at"},
+		},
+		"file_project_members": {
+			seeded: []string{"joined_at", "project_id", "role", "user_id"},
+		},
+		"file_project_invites": {
+			seeded: []string{"created_at", "email_norm", "expires_at", "id", "invited_by", "project_id", "role", "token_sha256"},
 		},
 	}
 	forEachDialect(t, func(t *testing.T, s *SQLStore) {

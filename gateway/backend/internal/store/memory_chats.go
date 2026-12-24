@@ -199,11 +199,23 @@ func (m *MemoryChatStore) ChatOwner(ctx context.Context, chatID string) (string,
 // ChatsByUser returns userID's chats as summaries (no blob), most-recently
 // updated first (ties broken by ID descending for determinism).
 func (m *MemoryChatStore) ChatsByUser(ctx context.Context, userID string) ([]ChatSummary, error) {
+	return m.summaries(func(rec Chat) bool { return rec.UserID == userID }), nil
+}
+
+// ChatsOfProject returns a file project's chats as summaries (no blob), most
+// recently updated first; sharedOnly keeps just the chats every member sees.
+func (m *MemoryChatStore) ChatsOfProject(ctx context.Context, projectID string, sharedOnly bool) ([]ChatSummary, error) {
+	return m.summaries(func(rec Chat) bool {
+		return rec.ProjectID == projectID && (rec.Shared || !sharedOnly)
+	}), nil
+}
+
+func (m *MemoryChatStore) summaries(keep func(Chat) bool) []ChatSummary {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]ChatSummary, 0)
 	for _, rec := range m.records {
-		if rec.UserID != userID {
+		if !keep(rec) {
 			continue
 		}
 		out = append(out, ChatSummary{
@@ -212,6 +224,8 @@ func (m *MemoryChatStore) ChatsByUser(ctx context.Context, userID string) ([]Cha
 			CreatedAt:       rec.CreatedAt,
 			UpdatedAt:       rec.UpdatedAt,
 			PendingApproval: rec.PendingApproval,
+			Shared:          rec.Shared,
+			CreatorUserID:   rec.CreatorUserID,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -220,7 +234,27 @@ func (m *MemoryChatStore) ChatsByUser(ctx context.Context, userID string) ([]Cha
 		}
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
 	})
-	return out, nil
+	return out
+}
+
+// dropProjectChats removes every chat of a file project (the in-RAM equivalent
+// of chats.project_id ON DELETE CASCADE), with their blobs and byte budget.
+func (m *MemoryChatStore) dropProjectChats(projectID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	kept := m.order[:0]
+	for _, id := range m.order {
+		rec := m.records[id]
+		if rec.ProjectID != projectID {
+			kept = append(kept, id)
+			continue
+		}
+		delete(m.records, id)
+		m.bytes -= len(rec.Blob)
+		m.dropChatBlobs(id)
+		m.notifyDropped(id)
+	}
+	m.order = kept
 }
 
 // DeleteChat removes id's blob and its chat_blobs and subtracts all their bytes

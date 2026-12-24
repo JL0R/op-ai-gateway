@@ -197,6 +197,8 @@ var migrations = []migration{
 	{version: 161, name: "server_files_allowed", up: migration161Up},
 	{version: 162, name: "token_codex_image_target", up: migration162Up},
 	{version: 163, name: "token_codex_search_mode", up: migration163Up},
+	{version: 164, name: "file_projects", up: migration164Up},
+	{version: 165, name: "chats_project", up: migration165Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7058,4 +7060,73 @@ func migration162Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // addColumnIfMissing keeps the migration re-runnable.
 func migration163Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "api_tokens", "codex_search_mode text not null default 'auto'")
+}
+
+// migration164Up adds file projects: a named workspace owned by one user and
+// shared with members who each hold the role owner, writer or reader, plus the
+// e-mail invites that are still waiting for an answer. Members and invites
+// cascade with their project and members also with their user. The project
+// names its storage server only as text (the owner's placement choice): like
+// files_default_storage_server it is re-checked when the area is used, so a
+// removed server leaves the id in place instead of blocking the delete. An
+// invite row holds the lower-cased address and no user id, so the table does
+// not record whether the address belongs to a user. These tables are separate
+// from the usage-tracking projects tables.
+func migration164Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	stmts := []string{
+		`create table if not exists file_projects (
+			id text primary key,
+			name text not null,
+			owner_user_id text not null,
+			storage_server_id text null,
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null,
+			deleted_at ` + ts + ` null
+		)`,
+		`create table if not exists file_project_members (
+			project_id text not null references file_projects(id) on delete cascade,
+			user_id text not null references users(id) on delete cascade,
+			role text not null check (role in ('owner', 'writer', 'reader')),
+			joined_at ` + ts + ` not null,
+			primary key (project_id, user_id)
+		)`,
+		`create index if not exists idx_file_project_members_user on file_project_members(user_id)`,
+		`create table if not exists file_project_invites (
+			id text primary key,
+			project_id text not null references file_projects(id) on delete cascade,
+			email_norm text not null,
+			role text not null check (role in ('writer', 'reader')),
+			token_sha256 text not null unique,
+			invited_by text not null,
+			created_at ` + ts + ` not null,
+			expires_at ` + ts + ` not null,
+			unique (project_id, email_norm)
+		)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration165Up lets a chat belong to a file project: project_id (cascading
+// with the project), shared (1 = every project member sees the chat; integer
+// boolean like pending_approval) and creator_user_id (who started a project
+// chat; text without a foreign key so a removed user does not take the chat
+// along). Every existing chat stays personal: project_id and creator_user_id
+// NULL, shared 0. addColumnIfMissing keeps the migration re-runnable.
+func migration165Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"project_id text null references file_projects(id) on delete cascade",
+		"shared integer not null default 0",
+		"creator_user_id text null",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "chats", col); err != nil {
+			return err
+		}
+	}
+	return execTx(ctx, tx, dl, `create index if not exists idx_chats_project_updated on chats(project_id, updated_at)`)
 }
