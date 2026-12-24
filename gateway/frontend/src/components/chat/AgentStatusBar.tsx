@@ -108,7 +108,7 @@ export function AgentStatusBar({
         </span>
       )}
       {(sync ?? []).map((st) => (
-        <SyncChip key={st.root} t={t} state={st} />
+        <SyncChip key={st.kind ? `kind:${st.kind}` : st.root} t={t} state={st} />
       ))}
       {session.detail && <span>{t.agentStateDetailLabel(session.detail)}</span>}
       {live && turnActive && (
@@ -148,27 +148,34 @@ function syncModeLabel(t: Translation, mode: string): string {
 
 const syncChipColor = { ok: 'var(--line)', paused: 'var(--muted)', error: 'error.main' } as const;
 
-// One file root's sync: its root and mode, direct or via the gateway's relay, the round trip,
-// the local changes not pushed yet, conflicts, paused and the last error. The last push and pull
+// The code of a pause: every target unreachable (areasync's paused copy reports it too).
+const PAUSE_CODE = 'sync.storage_unavailable';
+
+// One file root's sync -- or the session's state area ("Agent state", listed only while it
+// has a problem): its root and mode, direct or via the gateway's relay, the round trip, the
+// local changes not pushed yet, conflicts, paused and the last error. The last push and pull
 // are its tooltip.
 function SyncChip({ t, state }: Readonly<{ t: Translation; state: ChatSyncState }>) {
+  // A paused copy carries the pause's own code: it reads as paused, not as an error.
+  const pauseOnly = state.paused && state.error === PAUSE_CODE;
   let kind: keyof typeof syncChipColor = 'ok';
-  if (state.error !== '') kind = 'error';
+  if (state.error !== '' && !pauseOnly) kind = 'error';
   else if (state.paused) kind = 'paused';
   const when = (at: string | null) => (at ? new Date(at).toLocaleString() : t.agentSyncNever);
+  const name = state.kind === 'state' ? t.agentSyncStateArea : state.root;
   const parts: string[] = [syncModeLabel(t, state.mode)];
   parts.push(state.path === 'relay' ? t.agentSyncRelay : t.agentSyncDirect);
   if (state.rtt_ms > 0) parts.push(t.agentSyncRtt(state.rtt_ms));
   if (state.paused) parts.push(t.agentSyncPaused);
   if (state.pending_local > 0) parts.push(t.agentSyncPending(state.pending_local));
   if (state.conflicts > 0) parts.push(t.agentSyncConflicts(state.conflicts));
-  if (state.error !== '') parts.push(t.agentSyncErrorLabel(state.error));
+  if (state.error !== '' && !pauseOnly) parts.push(t.agentSyncErrorLabel(state.error));
   return (
     <Box
       component="span"
       data-testid="agent-sync-chip"
       data-sync-state={kind}
-      aria-label={`${t.agentSyncTitle} ${state.root}`}
+      aria-label={`${t.agentSyncTitle} ${name}`}
       title={`${t.agentSyncLastPush(when(state.last_push))}\n${t.agentSyncLastPull(when(state.last_pull))}`}
       sx={{
         display: 'inline-flex',
@@ -183,7 +190,7 @@ function SyncChip({ t, state }: Readonly<{ t: Translation; state: ChatSyncState 
       }}
     >
       <Box component="span" sx={{ fontWeight: 700 }}>
-        {state.root}
+        {name}
       </Box>
       {parts.map((p) => (
         <span key={p}>{p}</span>

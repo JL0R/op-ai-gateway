@@ -21,6 +21,7 @@ import (
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -952,22 +953,31 @@ func TestAgentSessionConfigRoute(t *testing.T) {
 }
 
 // TestChatSyncStateForReaders: GET /api/portal/chats/{id}/sync returns one
-// entry per file root of the chat's live agent instance -- never the hidden
-// state area -- to the chat's readers only; a chat without a session has none.
+// entry per file root of the chat's live agent instance -- the hidden state
+// area only while it has a problem -- to the chat's readers only; a chat
+// without a session has none. A reader who is not the session owner does not
+// see the owner's personal roots.
 func TestChatSyncStateForReaders(t *testing.T) {
 	x := newAgentChatEnv(t)
 	pushed := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	var asked []string
 	var mu sync.Mutex
+	stateErr := "lease_lost"
 	x.srv.agentSyncStates = func(_ context.Context, containerID, key string) ([]mcpgw.AreaSyncState, error) {
 		mu.Lock()
+		defer mu.Unlock()
 		asked = append(asked, containerID+" "+key)
-		mu.Unlock()
 		return []mcpgw.AreaSyncState{
 			{Root: "/me", Mode: "live", Path: "direct", RTTMillis: 3, LastPush: &pushed},
-			{Root: "/chat", Mode: "interval", Path: "relay", Paused: true, PendingLocal: 2, Conflicts: 1, Error: "sync.unavailable"},
-			{Kind: "state", Mode: "interval", Path: "direct", Error: "lease_lost"},
+			{Root: "/me/groups/ops", Mode: "live", Path: "direct"},
+			{Root: "/chat", Mode: "interval", Path: "relay", Paused: true, PendingLocal: 2, Conflicts: 1, Error: "sync.storage_unavailable"},
+			{Root: "/state-should-not-show", Kind: "state", Mode: "interval", Path: "direct", PendingLocal: 4, Error: stateErr},
 		}, nil
+	}
+	setStateErr := func(code string) {
+		mu.Lock()
+		stateErr = code
+		mu.Unlock()
 	}
 	readSync := func(cookie *http.Cookie, chatID string) (int, []chatSyncState) {
 		t.Helper()
@@ -985,6 +995,13 @@ func TestChatSyncStateForReaders(t *testing.T) {
 		}
 		return rec.Code, body.Data
 	}
+	roots := func(data []chatSyncState) []string {
+		var out []string
+		for _, d := range data {
+			out = append(out, d.Root+"|"+d.Kind)
+		}
+		return out
+	}
 
 	idle := x.newChat(t, x.owner)
 	if code, data := readSync(x.owner, idle); code != http.StatusOK || len(data) != 0 {
@@ -998,21 +1015,36 @@ func TestChatSyncStateForReaders(t *testing.T) {
 	sess := x.session(t, x.chatSettings(t, chatID).AgentSessionID)
 
 	code, data := readSync(x.owner, chatID)
-	if code != http.StatusOK || len(data) != 2 {
-		t.Fatalf("sync = %d %+v", code, data)
+	if code != http.StatusOK || !slices.Equal(roots(data), []string{"/me|", "/me/groups/ops|", "/chat|", "|state"}) {
+		t.Fatalf("sync = %d %v", code, roots(data))
 	}
-	if me := data[0]; me.Root != "/me" || me.Mode != "live" || me.Path != "direct" || me.RTTMillis != 3 ||
+	if me := data[0]; me.Mode != "live" || me.Path != "direct" || me.RTTMillis != 3 ||
 		me.LastPush == nil || !me.LastPush.Equal(pushed) || me.LastPull != nil || me.Paused {
 		t.Fatalf("/me = %+v", me)
 	}
-	if ch := data[1]; ch.Root != "/chat" || ch.Path != "relay" || !ch.Paused || ch.PendingLocal != 2 || ch.Conflicts != 1 || ch.Error != "sync.unavailable" {
+	if ch := data[2]; ch.Path != "relay" || !ch.Paused || ch.PendingLocal != 2 || ch.Conflicts != 1 || ch.Error != "sync.storage_unavailable" {
 		t.Fatalf("/chat = %+v", ch)
+	}
+	if st := data[3]; st.Error != "lease_lost" || st.PendingLocal != 4 {
+		t.Fatalf("state area = %+v", st)
 	}
 	mu.Lock()
 	got := append([]string(nil), asked...)
 	mu.Unlock()
 	if len(got) != 1 || got[0] != x.template.ContainerID+" "+sess.InstanceKey {
 		t.Fatalf("asked the router for %v, want the session's instance %s/%s", got, x.template.ContainerID, sess.InstanceKey)
+	}
+
+	// A healthy state area stays hidden.
+	setStateErr("")
+	if _, data := readSync(x.owner, chatID); !slices.Equal(roots(data), []string{"/me|", "/me/groups/ops|", "/chat|"}) {
+		t.Fatalf("healthy state area listed: %v", roots(data))
+	}
+	// Another reader of the chat (a shared project chat's member) sees neither
+	// the owner's /me nor the areas under it.
+	other, err := x.srv.chatSyncStates(context.Background(), "usr_reader", chatID, sess.ID)
+	if err != nil || !slices.Equal(roots(other), []string{"/chat|"}) {
+		t.Fatalf("another reader sees %v (%v)", roots(other), err)
 	}
 
 	if code, _ := readSync(x.stranger, chatID); code != http.StatusNotFound {

@@ -321,18 +321,54 @@ func (s *Service) ensureAgentStateArea(ctx context.Context, sessionID string) (s
 	return area, true, nil
 }
 
-// AgentSessionHasStateArea reports whether session sessionID keeps its agent
-// state in a live state area: a lost instance of it is re-created with its
-// areas and the agent session reloaded, instead of ending instance_lost.
-func (s *Service) AgentSessionHasStateArea(ctx context.Context, sessionID string) (bool, error) {
-	if s.fileAreas == nil || sessionID == "" {
+// AgentSessionHasStateArea reports whether session sessionID, started with
+// state directory stateDir, can be re-created onto a new instance from its
+// state area: a lost instance of it is re-created with its areas and the
+// agent session reloaded, instead of ending instance_lost. That needs all of:
+// the session's template still has stateDir as its state_dir (an edited
+// template's new state directory never held the session's state), file areas
+// and storage are on, the agent of the template's (current) workload server
+// keeps area working copies (area_sync), and the session has a live state
+// area. A session, template or container that is gone is false, as is any
+// of the conditions not holding; only a failed lookup is an error.
+func (s *Service) AgentSessionHasStateArea(ctx context.Context, sessionID, stateDir string) (bool, error) {
+	if s.fileAreas == nil || s.routes == nil || sessionID == "" || stateDir == "" {
 		return false, nil
 	}
-	_, err := s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerSession, sessionID, AreaScopeState, "")
-	if errors.Is(err, storeerr.ErrNotFound) {
+	if err := s.areasReady(ctx); err != nil {
+		if errors.Is(err, ErrFilesModuleDisabled) || errors.Is(err, ErrStorageModuleDisabled) {
+			return false, nil
+		}
+		return false, err
+	}
+	gone := func(err error) (bool, error) {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	sess, err := s.routes.AgentSessionByID(ctx, sessionID)
+	if err != nil {
+		return gone(err)
+	}
+	tpl, err := s.routes.AgentTemplateByID(ctx, sess.TemplateID)
+	if err != nil {
+		return gone(err)
+	}
+	if tpl.StateDir != stateDir {
 		return false, nil
 	}
-	return err == nil, err
+	c, err := s.routes.WorkloadContainer(ctx, tpl.ContainerID)
+	if err != nil {
+		return gone(err)
+	}
+	if s.agentFeatures == nil || !s.agentFeatures.Has(c.ServerID, AgentFeatureAreaSync) {
+		return false, nil
+	}
+	if _, err := s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerSession, sessionID, AreaScopeState, ""); err != nil {
+		return gone(err)
+	}
+	return true, nil
 }
 
 // agentSessionArea ensures the area of root and the session's secret of it.

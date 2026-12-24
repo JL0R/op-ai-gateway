@@ -280,7 +280,7 @@ func (r *liveRecoverer) probe(ctx context.Context) bool {
 	case probeRestarted:
 		return r.lost(ctx)
 	case probeCrashed:
-		if s.instanceDropped.Load() {
+		if s.instanceDropped() {
 			return r.lost(ctx)
 		}
 		s.postRelayEnd(r.gen, routing.AgentEndInstanceCrashed, crashDetail(t, err))
@@ -329,7 +329,7 @@ func (r *liveRecoverer) redialReattach(ctx context.Context) bool {
 		func(acpID string, cfg json.RawMessage) {
 			s.post(func() {
 				if !s.ending && gen == s.relayGen {
-					s.instanceDropped.Store(false)
+					s.droppedAt.Store(0)
 					s.becomeReady(acpID, cfg)
 				}
 			})
@@ -363,8 +363,11 @@ func (s *session) lazyInstanceSpec(row routing.AgentSession, tok string) Instanc
 
 // redialLive dials the relay again within a recovery slot. It returns the connection with
 // the slot held and the boot id of its agent process, or nil and whether the loop should
-// try again: a failed dial is another try, a dial that reached another agent process ends
-// the session instance_lost -- unless anyBoot (a recreating recovery) accepts it.
+// try again: a failed dial is another try. A dial that reached another agent process (the
+// ServerAgent restarted between the probe and the dial) ends the session instance_lost,
+// unless anyBoot (a recreating recovery) accepts it or the session has a state area: the
+// dial with the lazy spec made the new process's router create the instance with the
+// session's environment and areas, so it is the state area recovery's instance.
 func (s *session) redialLive(ctx context.Context, gen int, boot string, anyBoot bool, key string, env InstanceSpec) (io.ReadWriteCloser, string, bool) {
 	if !s.h.acquireRecover(ctx) {
 		return nil, "", false
@@ -380,6 +383,9 @@ func (s *session) redialLive(ctx context.Context, gen int, boot string, anyBoot 
 	case anyBoot:
 		return rwc, got, true
 	case got != boot:
+		if got != "" && s.hasStateArea(ctx) {
+			return rwc, got, true
+		}
 		_ = rwc.Close()
 		s.h.releaseRecover()
 		if got == "" {

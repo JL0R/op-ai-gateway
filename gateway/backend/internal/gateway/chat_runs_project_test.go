@@ -105,13 +105,14 @@ func (f *perAreaFS) readLog() []string {
 // MCP server (slug files, approval auto) is granted to usr_a and usr_b and
 // serves /me from fs.
 type sharedRunEnv struct {
-	srv     *Server
-	svc     *portal.Service
-	roots   *meRootsPortal
-	fs      *perAreaFS
-	stub    *hostedStub
-	project string
-	files   routing.McpServer
+	srv      *Server
+	svc      *portal.Service
+	roots    *meRootsPortal
+	fs       *perAreaFS
+	stub     *hostedStub
+	project  string
+	files    routing.McpServer
+	settings portal.SystemSettingsStore
 }
 
 var sharedRunUsers = []string{"usr_a", "usr_b", "usr_r", "usr_s"}
@@ -148,7 +149,7 @@ func newSharedRunEnv(t *testing.T, script func(n int, req inference.Request) pro
 		Users: directory, Tokens: directory, Usage: recorder, Routes: routeStore, SystemSettings: settings,
 		ModelLister: provider.NewMock(), Chats: chats, FileProjects: projects, Cipher: cipher,
 	})
-	e := &sharedRunEnv{svc: svc, roots: &meRootsPortal{API: svc}, stub: &hostedStub{script: script}}
+	e := &sharedRunEnv{svc: svc, roots: &meRootsPortal{API: svc}, stub: &hostedStub{script: script}, settings: settings}
 	e.fs = &perAreaFS{content: map[string]string{"far_me_usr_a": "A's notes", "far_me_usr_b": "B's notes"}}
 	e.srv = New(ServerDeps{
 		Tokens: tokens, Usage: recorder, Provider: e.stub, Routes: routeStore, Portal: e.roots,
@@ -408,6 +409,9 @@ func TestReaderGetsNoVoiceTicket(t *testing.T) {
 func TestSharedAgentChatSyncForReaders(t *testing.T) {
 	e := newSharedRunEnv(t, func(int, inference.Request) provider.Response { return provider.Response{Text: "ok"} })
 	chatID := e.chat(t, true, `{"agent_template_id":"atpl_x"}`)
+	wantCode(t, "sync with the agents module off", e.do(t, "usr_a", http.MethodGet, "/api/portal/chats/"+chatID+"/sync", ""), http.StatusConflict, "agents.module_disabled")
+	setWorkloadSwitch(t, e.settings, true)
+	setAgentsSwitch(t, e.settings, true)
 	for _, who := range []string{"usr_a", "usr_b", "usr_r"} {
 		rec := e.do(t, who, http.MethodGet, "/api/portal/chats/"+chatID+"/sync", "")
 		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"data":[]}` {

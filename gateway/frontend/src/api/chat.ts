@@ -266,9 +266,11 @@ export type ChatRunStatus =
 // /api/portal/chats/{id}/sync, chatSyncState in agent_chat_endpoints.go): its sync mode, whether
 // the instance reaches the storage server directly or through the gateway's relay, the round
 // trip in ms, the local changes not pushed yet, the last push and pull, the conflict copies made,
-// whether sync is paused, and the last error code ("" when none).
+// whether sync is paused, and the last error code ("" when none). The session's state area has
+// kind "state" and no root; it is listed only while it has a problem or is paused.
 export type ChatSyncState = {
   root: string;
+  kind?: string;
   mode: string;
   path: string;
   rtt_ms: number;

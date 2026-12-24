@@ -376,7 +376,13 @@ func TestStateAreaHiddenFromRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.chat("chat_a", "usr_a")
-	sess := routing.AgentSession{ID: testAgentSessionID, ChatID: "chat_a", UserID: "usr_a", TemplateID: tpl.ID}
+	sess := routing.AgentSession{
+		ID: testAgentSessionID, ChatID: "chat_a", UserID: "usr_a", TemplateID: tpl.ID,
+		State: routing.AgentStateReady, CreatedAt: e.now, LastActivityAt: e.now,
+	}
+	if _, err := e.routes.CreateAgentSession(e.ctx, sess); err != nil {
+		t.Fatal(err)
+	}
 
 	areas, err := e.svc.AgentSessionAreas(e.ctx, sess)
 	if err != nil {
@@ -432,12 +438,28 @@ func TestStateAreaHiddenFromRoots(t *testing.T) {
 			t.Fatalf("the state area is listed among the user's areas: %+v", a)
 		}
 	}
-	if has, err := e.svc.AgentSessionHasStateArea(e.ctx, testAgentSessionID); err != nil || !has {
+	if has, err := e.svc.AgentSessionHasStateArea(e.ctx, testAgentSessionID, "/home/node/.codex"); err != nil || !has {
 		t.Fatalf("AgentSessionHasStateArea = %v, %v", has, err)
 	}
-	if has, err := e.svc.AgentSessionHasStateArea(e.ctx, "ags_other"); err != nil || has {
+	if has, err := e.svc.AgentSessionHasStateArea(e.ctx, "ags_other", "/home/node/.codex"); err != nil || has {
 		t.Fatalf("another session: %v, %v", has, err)
 	}
+	// The session cannot be re-created from its state area once the template's
+	// state_dir moved, file areas are off, or the server's agent lost area_sync.
+	if has, err := e.svc.AgentSessionHasStateArea(e.ctx, testAgentSessionID, "/home/node/.claude"); err != nil || has {
+		t.Fatalf("another state dir: %v, %v", has, err)
+	}
+	features := e.svc.agentFeatures
+	e.svc.agentFeatures = fakeAgentFeatures{"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore}, "srv_wl": {AgentFeatureWorkloadAgent}}
+	if has, err := e.svc.AgentSessionHasStateArea(e.ctx, testAgentSessionID, "/home/node/.codex"); err != nil || has {
+		t.Fatalf("without area_sync: %v, %v", has, err)
+	}
+	e.svc.agentFeatures = features
+	setFilesSetting(t, e.svc, filesEnabledKey, "false")
+	if has, err := e.svc.AgentSessionHasStateArea(e.ctx, testAgentSessionID, "/home/node/.codex"); err != nil || has {
+		t.Fatalf("with file areas off: %v, %v", has, err)
+	}
+	setFilesSetting(t, e.svc, filesEnabledKey, "true")
 
 	again, err := e.svc.AgentSessionAreas(e.ctx, sess)
 	if err != nil {

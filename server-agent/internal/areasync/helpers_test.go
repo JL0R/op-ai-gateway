@@ -58,6 +58,11 @@ type fakeStore struct {
 	chunkPuts atomic.Int64
 	appends   atomic.Int64
 
+	// down makes the store unreachable for the copies (503 to every
+	// request); side reaches it anyway, as another host would.
+	down atomic.Bool
+	side *areaclient.Client
+
 	mu         sync.Mutex
 	appendBody []byte
 	onBatchGet func() // run (once) when a chunk batch-get arrives
@@ -93,6 +98,10 @@ func newStoreWith(t *testing.T, exclusive bool) *fakeStore {
 	st := &fakeStore{keys: testKeys(t)}
 	h := svc.Handler()
 	st.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if st.down.Load() {
+			http.Error(w, "partitioned", http.StatusServiceUnavailable)
+			return
+		}
 		switch {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chunks/batch-get"):
 			st.mu.Lock()
@@ -120,6 +129,9 @@ func newStoreWith(t *testing.T, exclusive bool) *fakeStore {
 	}))
 	t.Cleanup(st.srv.Close)
 	st.other = areaclient.New(areaclient.Target{BaseURL: st.srv.URL, Secret: testRW}, st.keys, nil)
+	side := httptest.NewServer(h)
+	t.Cleanup(side.Close)
+	st.side = areaclient.New(areaclient.Target{BaseURL: side.URL, Secret: testRW}, st.keys, nil)
 	return st
 }
 

@@ -6854,12 +6854,12 @@ const de = {
   agentTemplateWorkspaceGidLabel: 'Besitzer-GID im Container',
   agentTemplateStateDirLabel: 'Zustandsverzeichnis',
   agentTemplateStateDirHelp:
-    'Optional. Absoluter Pfad im Container, in dem der Agent seinen Zustand hält.',
+    'Optional, z. B. /home/node/.codex: absoluter Pfad im Container, in dem der Agent seinen Zustand hält. Mit Zustandsverzeichnis übersteht eine Sitzung den Neustart des ServerAgents und Änderungen der Container-Definition; der Zustand zählt zum Dateikontingent.',
   agentTemplateStateDirInvalid:
     'Ein absoluter Pfad wie /home/node/.codex außerhalb von /workspace, /proc, /sys und /dev, oder leer.',
   agentTemplateSpecChangeTitle: 'Container-Definition ändern?',
   agentTemplateSpecChangeBody:
-    'Diese Änderung betrifft die Container-Definition. Laufende Sitzungen dieser Vorlage enden mit „Instanz verloren“ (instance_lost).',
+    'Diese Änderung betrifft die Container-Definition. Laufende Sitzungen dieser Vorlage enden mit „Instanz verloren“ (instance_lost) – außer bei einem Zustandsverzeichnis mit Dateibereichen: Diese Sitzungen werden auf einer neuen Instanz fortgesetzt.',
   agentTemplateResourceGroupsLabel: 'Ressourcengruppen',
   agentTemplateResourceGroupsHelp:
     'Wer in einer verknüpften Gruppe bereitgestellt ist, darf die Vorlage starten.',
@@ -7053,6 +7053,7 @@ const de = {
   errorAgentsConfigOptionInvalid: 'Der Agent hat die Einstellung oder ihren Wert abgelehnt.',
   agentStatusContext: 'Kontext',
   agentSyncTitle: 'Synchronisierung der Dateiwurzel',
+  agentSyncStateArea: 'Agent-Zustand',
   agentSyncDirect: 'direkt',
   agentSyncRelay: 'über das Gateway',
   agentSyncPaused: 'pausiert',
@@ -7072,7 +7073,9 @@ const de = {
       'sync.stale': 'veraltet',
       'sync.local_io': 'lokaler Lese-/Schreibfehler',
       'sync.entry_skipped': 'Eintrag übersprungen',
-    })[code] ?? `Fehler: ${code}`,
+      'sync.git_conflict_dropped': '.git-Konflikt verworfen',
+      'sync.repo_gc_enabled': 'Git-gc ist im Repository eingeschaltet',
+    })[code.split(':')[0]] ?? `Fehler: ${code}`,
   agentStatusDetail: 'Detail',
   agentThinking: 'Überlegungen',
   agentPlanTitle: 'Plan',
@@ -13471,12 +13474,12 @@ const en: PortalMessages = {
   agentTemplateWorkspaceGidLabel: 'Owner GID in the container',
   agentTemplateStateDirLabel: 'State directory',
   agentTemplateStateDirHelp:
-    'Optional. Absolute path in the container where the agent keeps its state.',
+    'Optional, e.g. /home/node/.codex: absolute path in the container where the agent keeps its state. With a state directory a session survives a ServerAgent restart and container definition changes; the state counts against the file quota.',
   agentTemplateStateDirInvalid:
     'An absolute path such as /home/node/.codex outside /workspace, /proc, /sys and /dev, or empty.',
   agentTemplateSpecChangeTitle: 'Change the container definition?',
   agentTemplateSpecChangeBody:
-    'This change alters the container definition. Live sessions of this template end with "instance lost" (instance_lost).',
+    'This change alters the container definition. Live sessions of this template end with "instance lost" (instance_lost) — unless the template has a state directory with file areas: those sessions continue on a new instance.',
   agentTemplateResourceGroupsLabel: 'Resource groups',
   agentTemplateResourceGroupsHelp:
     'Whoever is provisioned in a linked group may start the template.',
@@ -13663,6 +13666,7 @@ const en: PortalMessages = {
   errorAgentsConfigOptionInvalid: 'The agent refused the setting or its value.',
   agentStatusContext: 'Context',
   agentSyncTitle: 'Sync of the file root',
+  agentSyncStateArea: 'Agent state',
   agentSyncDirect: 'direct',
   agentSyncRelay: 'via the gateway',
   agentSyncPaused: 'paused',
@@ -13682,7 +13686,9 @@ const en: PortalMessages = {
       'sync.stale': 'stale',
       'sync.local_io': 'local read/write error',
       'sync.entry_skipped': 'entry skipped',
-    })[code] ?? `Error: ${code}`,
+      'sync.git_conflict_dropped': '.git conflict dropped',
+      'sync.repo_gc_enabled': 'git gc is enabled in the repository',
+    })[code.split(':')[0]] ?? `Error: ${code}`,
   agentStatusDetail: 'Detail',
   agentThinking: 'Reasoning',
   agentPlanTitle: 'Plan',

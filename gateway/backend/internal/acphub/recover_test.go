@@ -11,6 +11,7 @@ import (
 	"op-ai-gateway/internal/acp"
 	"op-ai-gateway/internal/routing"
 	"testing"
+	"time"
 )
 
 const testStateDir = "/home/node/.codex"
@@ -19,12 +20,22 @@ const testStateDir = "/home/node/.codex"
 // stateDir is "") and whose sessions keep their state in a state area as far
 // as Deps.StateArea is concerned (hasState). The environment counts its
 // builds, so a re-created instance shows as a build.
-func stateFixture(t *testing.T, stateDir string, hasState bool) (*fixture, *countingEnv) {
+func stateFixture(t *testing.T, stateDir string, hasState bool, edits ...func(*routing.AgentTemplate)) (*fixture, *countingEnv) {
 	t.Helper()
-	f := eofFixture(t, func(tpl *routing.AgentTemplate) { tpl.StateDir = stateDir })
+	f := eofFixture(t, func(tpl *routing.AgentTemplate) {
+		tpl.StateDir = stateDir
+		for _, edit := range edits {
+			edit(tpl)
+		}
+	})
 	env := &countingEnv{}
 	f.hub.d.Env = env
-	f.hub.d.StateArea = func(context.Context, string) (bool, error) { return hasState, nil }
+	f.hub.d.StateArea = func(_ context.Context, _, dir string) (bool, error) {
+		if dir != stateDir {
+			t.Errorf("state area asked for state dir %q, want the start's %q", dir, stateDir)
+		}
+		return hasState, nil
+	}
 	return f, env
 }
 
@@ -173,7 +184,7 @@ func TestDroppedInstanceRecoversWithStateArea(t *testing.T) {
 
 	// The recovery cleared the drop: a later crash of the instance is a crash again.
 	sess, _ := f.hub.lookup(s.ID)
-	if sess.instanceDropped.Load() {
+	if sess.instanceDropped() {
 		t.Fatal("the drop mark outlived the recovery")
 	}
 }
@@ -202,4 +213,78 @@ func TestStateAreaLeasedFailsTheStart(t *testing.T) {
 	if !errors.As(err, &se) || se.EndReason != routing.AgentEndAgentError || se.Detail != detailStateAreaLeased {
 		t.Fatalf("Start = %v, want agent_error %q", err, detailStateAreaLeased)
 	}
+}
+
+// A live recovery whose probe found the instance running but whose redial reaches
+// another agent process (the ServerAgent restarted between the probe and the dial):
+// with a state area that dial already made the new router create the instance from
+// the lazy spec, so the session is reloaded over it; without one it ends
+// instance_lost as before.
+func TestLiveRecoveryRedialToANewProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		stateDir string
+	}{{"state area", testStateDir}, {"no state dir", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, env := stateFixture(t, tc.stateDir, true)
+			f.relay.bootFor = func(n int) string {
+				if n == 1 {
+					return bootA
+				}
+				return bootB
+			}
+			s, fe := enterRecovery(t, f, tailAnswer{tail: Tail{BootID: bootA, Live: true}})
+			f.relay.forgetInstances()
+			f.clock.WaitWaiter(t, recoverBackoffFirst)
+			f.clock.Advance(recoverBackoffFirst)
+			if tc.stateDir == "" {
+				f.wantEnd(fe, s.ID, routing.AgentEndInstanceLost, "")
+				return
+			}
+			f.wantReloaded(s, fe, env, bootB)
+		})
+	}
+}
+
+// A drop mark no relay EOF followed expires: a crash of the instance after
+// instanceDropWindow is instance_crashed, not a state area recovery.
+func TestDropMarkExpires(t *testing.T) {
+	f, _ := stateFixture(t, testStateDir, true)
+	f.relay.setTails(tailAnswer{tail: Tail{Text: "fatal: out of memory\n", BootID: bootA}})
+	s, a, fe := f.attached()
+	if n := f.hub.DropContainerInstances("wc_1"); n != 1 {
+		t.Fatalf("DropContainerInstances = %d, want 1", n)
+	}
+	sess, _ := f.hub.lookup(s.ID)
+	if !sess.instanceDropped() {
+		t.Fatal("no drop mark")
+	}
+	f.clock.Advance(instanceDropWindow)
+	if sess.instanceDropped() {
+		t.Fatal("the drop mark outlived its window")
+	}
+	a.kill()
+	f.wantEnd(fe, s.ID, routing.AgentEndInstanceCrashed, "fatal: out of memory")
+}
+
+// A state area still leased (the old run's lease not run out yet, another run of the
+// session) refuses the re-created instance: the recovery keeps trying with its backoff
+// and, when the window passes, ends the session instance_lost as any recovery does.
+func TestStateRecoveryRetriesALeasedStateArea(t *testing.T) {
+	f, _ := stateFixture(t, testStateDir, true, func(tpl *routing.AgentTemplate) { tpl.IdleTimeoutSeconds = 10 })
+	f.relay.setTails(tailAnswer{tail: Tail{BootID: bootB}, err: ErrInstanceGone})
+	s, a, fe := f.attached()
+	recv(t, f.relay.dialTries, "the start's dial")
+	f.relay.mu.Lock()
+	f.relay.dialErr = fmt.Errorf("%w: area_leased", ErrStateAreaLeased)
+	f.relay.mu.Unlock()
+	f.relay.forgetInstances()
+	a.kill()
+	f.waitState(s.ID, routing.AgentStateStarting)
+	for _, step := range []time.Duration{2 * time.Second, 4 * time.Second, 4 * time.Second} {
+		f.clock.WaitWaiter(t, step)
+		f.clock.Advance(step)
+		recv(t, f.relay.dialTries, "a redial refused as leased")
+	}
+	f.wantEnd(fe, s.ID, routing.AgentEndInstanceLost, detailNotBack)
 }

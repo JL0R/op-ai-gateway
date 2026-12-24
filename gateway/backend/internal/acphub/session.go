@@ -49,10 +49,11 @@ type session struct {
 	templateID  string
 	tpl         routing.AgentTemplate
 	containerID string
-	// instanceDropped: a definition change is about to drop the session's instance
-	// (DropContainerInstances); its relay EOF re-creates the instance when the session
-	// has a state area. Cleared once a recovery made the session ready again.
-	instanceDropped atomic.Bool
+	// droppedAt: when a definition change was about to drop the session's instance
+	// (DropContainerInstances), as UnixNano of Deps.Now, 0 for none; a relay EOF
+	// within instanceDropWindow re-creates the instance when the session has a state
+	// area (instanceDropped). Cleared once a recovery made the session ready again.
+	droppedAt atomic.Int64
 
 	// The mailbox is unbounded, so posting never blocks: the ACP consumer hands work over
 	// without waiting even while the session goroutine is busy with slow storage. Its size
@@ -445,14 +446,32 @@ func (s *session) classifyEOF(gen int, boot, key string) {
 	}
 }
 
+// instanceDropWindow bounds a definition change's drop mark: the old instance is
+// stopped (its final push included) and its relay ends well within it. A mark no EOF
+// followed does not turn a later genuine crash into a recovery.
+const instanceDropWindow = 5 * time.Minute
+
+// markDropped marks the session's instance as about to be dropped by a definition
+// change (DropContainerInstances).
+func (s *session) markDropped() { s.droppedAt.Store(s.h.d.Now().UnixNano()) }
+
+// instanceDropped reports whether a definition change marked the session's instance
+// as dropped within instanceDropWindow.
+func (s *session) instanceDropped() bool {
+	at := s.droppedAt.Load()
+	return at != 0 && s.h.d.Now().Sub(time.Unix(0, at)) < instanceDropWindow
+}
+
 // hasStateArea reports whether the session survives the loss of its instance: its
-// template has a state_dir and the session keeps its agent state in a state area
-// (Deps.StateArea). A lookup that fails counts as none. Off the session goroutine.
+// template had a state_dir at the start, and the session can be re-created from its
+// state area (Deps.StateArea: the current template has the same state_dir, file areas
+// are on, the server's agent has area_sync, the state area is live). A lookup that
+// fails counts as none. Off the session goroutine.
 func (s *session) hasStateArea(ctx context.Context) bool {
 	if s.tpl.StateDir == "" || s.h.d.StateArea == nil {
 		return false
 	}
-	ok, err := s.h.d.StateArea(ctx, s.id)
+	ok, err := s.h.d.StateArea(ctx, s.id, s.tpl.StateDir)
 	if err != nil {
 		s.h.log.Warn("acphub: state area of a session whose instance is lost", "session", s.id, "err", err)
 		return false
@@ -475,7 +494,7 @@ func (s *session) instanceLost(gen int) {
 // instanceRemoved goes on with a session whose instance the same agent process removed:
 // one a definition change dropped (instanceDropped) counts as lost, any other crashed.
 func (s *session) instanceRemoved(gen int, t Tail, err error) {
-	if s.instanceDropped.Load() {
+	if s.instanceDropped() {
 		s.instanceLost(gen)
 		return
 	}

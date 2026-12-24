@@ -681,6 +681,7 @@ export function AgentTemplateEditor({
         <Field
           id="agent-state-dir"
           label={t.agentTemplateStateDirLabel}
+          placeholder="/home/node/.codex"
           value={stateDir}
           onChange={(e) => setStateDir(e.target.value)}
           helperText={stateDirOk ? t.agentTemplateStateDirHelp : t.agentTemplateStateDirInvalid}

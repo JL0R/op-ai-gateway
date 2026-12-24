@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"op-ai-server-agent/internal/areaclient"
+	"sync"
 	"testing"
 	"time"
 )
@@ -105,15 +106,19 @@ func TestLeaseKeeperStartRefusedWhileLeased(t *testing.T) {
 }
 
 // A keeper that cannot reach the storage server keeps trying until the TTL
-// from its last renew has run out; then the lease is lost.
+// from its last renew has run out; then the lease is lost. A lease not held
+// again is not released.
 func TestLeaseKeeperLostWhenRenewsFailPastTheTTL(t *testing.T) {
-	l := &scriptedLeaser{renewErr: areaclient.ErrUnavailable}
+	l := &scriptedLeaser{}
 	k := NewLeaseKeeper("h", 200*time.Millisecond, 20*time.Millisecond)
 	lost := make(chan struct{})
 	k.OnLost = func() { close(lost) }
 	if err := k.Start(context.Background(), l); err != nil {
 		t.Fatal(err)
 	}
+	l.set(func(l *scriptedLeaser) {
+		l.renewErr, l.acquireErr, l.leaseErr = areaclient.ErrUnavailable, areaclient.ErrUnavailable, areaclient.ErrUnavailable
+	})
 	start := time.Now()
 	select {
 	case <-lost:
@@ -123,25 +128,190 @@ func TestLeaseKeeperLostWhenRenewsFailPastTheTTL(t *testing.T) {
 	if d := time.Since(start); d < 200*time.Millisecond {
 		t.Fatalf("lost after %v, before the TTL", d)
 	}
-	if err := k.Release(context.Background()); err != nil || l.released {
+	if k.Held() {
+		t.Fatal("still held after the loss")
+	}
+	if err := k.Release(context.Background()); err != nil || l.get().released {
 		t.Fatalf("a lost lease was released (%v)", err)
 	}
 }
 
+// Stop and Release cancel a renew that hangs on a black-holed storage
+// server instead of waiting out its timeout.
+func TestLeaseKeeperStopDoesNotWaitForAHangingRenew(t *testing.T) {
+	for _, release := range []bool{false, true} {
+		l := &scriptedLeaser{hangRenew: make(chan struct{}, 1)}
+		k := NewLeaseKeeper("h", time.Hour, 10*time.Millisecond)
+		if err := k.Start(context.Background(), l); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-l.hangRenew:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no renew")
+		}
+		start := time.Now()
+		if release {
+			_ = k.Release(context.Background())
+		} else {
+			k.Stop()
+		}
+		if d := time.Since(start); d > 300*time.Millisecond {
+			t.Fatalf("release=%v: stopping took %v behind a hanging renew", release, d)
+		}
+	}
+}
+
+// A partition longer than the TTL loses the lease; the copy keeps its
+// changes but pushes none. Once the storage server is back, the keeper takes
+// the lease again under a new epoch, the copy pulls and pushes what it kept.
+func TestLeaseKeeperRegainsTheLeaseAfterAPartition(t *testing.T) {
+	st := newStoreWith(t, true)
+	k := NewLeaseKeeper("srv_wl/ags_1", time.Second, 50*time.Millisecond)
+	c, dir := openCopy(t, st, func(s *Spec) { s.Epoch = k.Epoch })
+	k.OnLost = c.LeaseLost
+	regained := make(chan struct{}, 4)
+	k.OnRegained = func(ctx context.Context) error {
+		err := c.LeaseRegained(ctx)
+		if err == nil {
+			regained <- struct{}{}
+		}
+		return err
+	}
+	if err := k.Start(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(k.Stop)
+	first := k.Epoch()
+	writeLocal(t, dir, "/a.txt", "one")
+	mustPush(t, c)
+
+	st.down.Store(true)
+	waitFor(t, 10*time.Second, "the lease lost in the partition", func() bool { return !k.Held() })
+	if s := c.State(); s.Error != CodeLeaseLost {
+		t.Fatalf("state in the partition %+v", s)
+	}
+	writeLocal(t, dir, "/a.txt", "offline")
+	if _, err := c.Push(context.Background()); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("push while lost: %v", err)
+	}
+
+	st.down.Store(false)
+	select {
+	case <-regained:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the lease was not taken again (state %+v)", c.State())
+	}
+	if !k.Held() || k.Epoch() <= first {
+		t.Fatalf("held %v at epoch %d, want a new epoch above %d", k.Held(), k.Epoch(), first)
+	}
+	if s := c.State(); s.Error != "" {
+		t.Fatalf("state after the regain %+v", s)
+	}
+	mustPush(t, c)
+	if got, _ := st.read(t, "/a.txt"); got != "offline" {
+		t.Fatalf("after the regain the area has %q", got)
+	}
+	select {
+	case <-k.Lost():
+		t.Fatal("a regained lease is lost for good")
+	default:
+	}
+	if err := k.Release(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := st.side.Lease(context.Background()); err != nil || l.Holder != "" {
+		t.Fatalf("lease after release %+v, %v", l, err)
+	}
+}
+
+// Another holder that took the lease during the partition keeps it: the
+// keeper gives up for good and the copy stays lost.
+func TestLeaseKeeperStaysLostToAnotherHolder(t *testing.T) {
+	st := newStoreWith(t, true)
+	c, dir, k := leasedCopy(t, st, "srv_wl/ags_1", 50*time.Millisecond)
+	st.down.Store(true)
+	waitFor(t, 10*time.Second, "the lease lost in the partition", func() bool { return !k.Held() })
+	waitFor(t, 10*time.Second, "the other holder's lease", func() bool {
+		_, err := st.side.Acquire(context.Background(), "srv_other/ags_9", 30*time.Second)
+		return err == nil
+	})
+	st.down.Store(false)
+	select {
+	case <-k.Lost():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the keeper did not give up")
+	}
+	if k.Held() {
+		t.Fatal("the keeper holds the other holder's lease")
+	}
+	writeLocal(t, dir, "/a.txt", "late")
+	if _, err := c.Push(context.Background()); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("push after giving up: %v", err)
+	}
+	if l, err := st.side.Lease(context.Background()); err != nil || l.Holder != "srv_other/ags_9" {
+		t.Fatalf("lease %+v, %v", l, err)
+	}
+}
+
 type scriptedLeaser struct {
-	renewErr error
-	released bool
+	mu         sync.Mutex
+	renewErr   error
+	acquireErr error // for every acquire after the first
+	leaseErr   error
+	acquires   int
+	released   bool
+	// hangRenew, when set, makes every renew signal it and block until its
+	// context ends.
+	hangRenew chan struct{}
+}
+
+func (s *scriptedLeaser) set(fn func(*scriptedLeaser)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(s)
+}
+
+func (s *scriptedLeaser) get() scriptedLeaser {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return scriptedLeaser{released: s.released, acquires: s.acquires}
 }
 
 func (s *scriptedLeaser) Acquire(context.Context, string, time.Duration) (areaclient.Lease, error) {
-	return areaclient.Lease{Epoch: 7}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.acquires++
+	if s.acquires > 1 && s.acquireErr != nil {
+		return areaclient.Lease{}, s.acquireErr
+	}
+	return areaclient.Lease{Epoch: uint64(6 + s.acquires)}, nil
 }
 
-func (s *scriptedLeaser) Renew(context.Context, uint64) (time.Time, error) {
-	return time.Time{}, s.renewErr
+func (s *scriptedLeaser) Renew(ctx context.Context, _ uint64) (time.Time, error) {
+	s.mu.Lock()
+	hang, err := s.hangRenew, s.renewErr
+	s.mu.Unlock()
+	if hang != nil {
+		select {
+		case hang <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return time.Time{}, ctx.Err()
+	}
+	return time.Time{}, err
 }
 
 func (s *scriptedLeaser) Release(context.Context, uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.released = true
 	return nil
+}
+
+func (s *scriptedLeaser) Lease(context.Context) (areaclient.Lease, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return areaclient.Lease{}, s.leaseErr
 }
