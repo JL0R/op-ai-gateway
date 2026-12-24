@@ -469,7 +469,7 @@ func TestExclusiveAreaGrantIsExclusive(t *testing.T) {
 	}
 }
 
-func TestSetFileAreaRetention(t *testing.T) {
+func TestPatchFileArea(t *testing.T) {
 	e := newAreaEnv(t)
 	a, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
 	if err != nil {
@@ -477,30 +477,49 @@ func TestSetFileAreaRetention(t *testing.T) {
 	}
 	admin, plain := token("usr_s", "admin"), token("usr_a")
 	n := func(v int64) *int64 { return &v }
-	if err := e.svc.SetFileAreaRetention(e.ctx, plain, a.ID, FileAreaRetention{AllSeconds: n(60)}); !errors.Is(err, ErrPrincipalForbidden) {
+	set := func(v *int64) RetentionBandPatch { return RetentionBandPatch{Set: true, Seconds: v} }
+	if err := e.svc.PatchFileArea(e.ctx, plain, a.ID, FileAreaPatch{AllSeconds: set(n(60))}); !errors.Is(err, ErrPrincipalForbidden) {
 		t.Fatalf("non-admin = %v", err)
 	}
-	for name, r := range map[string]FileAreaRetention{
-		"negative":              {AllSeconds: n(-1)},
-		"hourly below all":      {AllSeconds: n(7200), HourlySeconds: n(3600)},
-		"daily below hourly":    {HourlySeconds: n(7200), DailySeconds: n(3600)},
-		"all past the default":  {AllSeconds: n(DefaultAreaRetentionHourlySeconds + 1)},
-		"daily under default h": {DailySeconds: n(DefaultAreaRetentionHourlySeconds - 1)},
-		"beyond 100 years":      {DailySeconds: n(maxAreaRetentionSeconds + 1)},
+	for name, p := range map[string]FileAreaPatch{
+		"negative":              {AllSeconds: set(n(-1))},
+		"hourly below all":      {AllSeconds: set(n(7200)), HourlySeconds: set(n(3600))},
+		"daily below hourly":    {HourlySeconds: set(n(7200)), DailySeconds: set(n(3600))},
+		"all past the default":  {AllSeconds: set(n(DefaultAreaRetentionHourlySeconds + 1))},
+		"daily under default h": {DailySeconds: set(n(DefaultAreaRetentionHourlySeconds - 1))},
+		"beyond 100 years":      {DailySeconds: set(n(maxAreaRetentionSeconds + 1))},
+		"with a valid quota":    {QuotaBytes: n(9), DailySeconds: set(n(60))},
 	} {
-		if err := e.svc.SetFileAreaRetention(e.ctx, admin, a.ID, r); !errors.Is(err, ErrFilesRetentionInvalid) {
+		if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, p); !errors.Is(err, ErrFilesRetentionInvalid) {
 			t.Errorf("%s = %v, want ErrFilesRetentionInvalid", name, err)
 		}
 	}
-	if err := e.svc.SetFileAreaRetention(e.ctx, admin, "far_nope", FileAreaRetention{}); !errors.Is(err, ErrFilesNotFound) {
+	for name, p := range map[string]FileAreaPatch{
+		"nothing":        {},
+		"negative quota": {QuotaBytes: n(-1), AllSeconds: set(n(60))},
+	} {
+		if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, p); !errors.Is(err, ErrFilesQuotaInvalid) {
+			t.Errorf("%s = %v, want ErrFilesQuotaInvalid", name, err)
+		}
+	}
+	if got, _ := e.areas.FileAreaByID(e.ctx, a.ID); got.QuotaBytes != a.QuotaBytes || FileAreaRetentionOf(got) != (FileAreaRetention{}) {
+		t.Fatalf("a refused patch changed the area: %+v", got)
+	}
+	if err := e.svc.PatchFileArea(e.ctx, admin, "far_nope", FileAreaPatch{AllSeconds: set(nil)}); !errors.Is(err, ErrFilesNotFound) {
 		t.Fatalf("missing area = %v", err)
 	}
 	// Zero bands are fine (keep nothing but the head and named marks).
-	if err := e.svc.SetFileAreaRetention(e.ctx, admin, a.ID, FileAreaRetention{AllSeconds: n(0), HourlySeconds: n(0), DailySeconds: n(0)}); err != nil {
+	if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, FileAreaPatch{AllSeconds: set(n(0)), HourlySeconds: set(n(0)), DailySeconds: set(n(0))}); err != nil {
 		t.Fatal(err)
 	}
-	want := FileAreaRetention{AllSeconds: n(3600), DailySeconds: n(90 * 24 * 3600)}
-	if err := e.svc.SetFileAreaRetention(e.ctx, admin, a.ID, want); err != nil {
+	// Bands merge into the stored ones: hourly back to its default, daily
+	// set, all set; then one band alone keeps the others.
+	if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, FileAreaPatch{
+		AllSeconds: set(n(60)), HourlySeconds: set(nil), DailySeconds: set(n(90 * 24 * 3600)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, FileAreaPatch{AllSeconds: set(n(3600))}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := e.areas.FileAreaByID(e.ctx, a.ID)

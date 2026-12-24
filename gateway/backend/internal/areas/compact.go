@@ -40,8 +40,9 @@ type RecordTime struct {
 
 // CompactResult reports one compaction: the area's checkpoint afterwards,
 // the journal entries dropped, the auto snapshot marks deleted as outside
-// the retention, and the chunks the GC deleted or kept because they were
-// touched within the grace.
+// the retention (the conditional deletes sent: one whose mark was promoted
+// or replaced since the plan left it alone but is counted), and the chunks
+// the GC deleted or kept because they were touched within the grace.
 type CompactResult struct {
 	CheckpointSeq                             uint64
 	DroppedEntries, DeletedChunks, KeptRecent int
@@ -173,8 +174,14 @@ type compactPlan struct {
 	drops      []entryRef
 	keep       map[string]struct{}
 	// staleMarks are the auto snapshot marks outside the retention, deleted
-	// once the journal compaction succeeded.
-	staleMarks []uint64
+	// once the journal compaction succeeded (each only while unchanged).
+	staleMarks []Mark
+	// marksGen is the generation of the marks the plan read (nil: an area
+	// without marks, or a storage server that predates them). The
+	// checkpoint and every compact request carry it: once the marks
+	// changed, the storage server refuses them and the next run plans
+	// again.
+	marksGen *uint64
 }
 
 // pendingEntry is the newest entry of a file seen so far; whether it is
@@ -193,9 +200,11 @@ type pendingEntry struct {
 //  2. It computes the retained seqs R (RetainedSeqs at now) over the
 //     journal's records and, when c0 > 0, the checkpoint's state c0 at the
 //     time its record was written (the checkpoint carries it, since the
-//     record itself is truncated). An area with snapshot marks computes R
-//     over its marks instead (RetainedMarks: the head, every named mark,
-//     the auto marks the retention keeps). r0 = min(R).
+//     record itself is truncated). An exclusive area with snapshot marks
+//     computes R over its marks instead (RetainedMarks: the head, every
+//     named mark, the auto marks the retention keeps). r0 = min(R). A
+//     shared area's marks (none should exist: the storage server refuses
+//     them) are ignored.
 //  3. When r0 > c0 it stores the checkpoint of the tree at r0. When r0 =
 //     c0, the checkpoint stays (R3). r0 < c0 is refused: the server serves
 //     only its newest checkpoint, so a retained state below it could not be
@@ -205,9 +214,13 @@ type pendingEntry struct {
 //     replays to the same state afterwards.
 //  5. It truncates the journal through r0 (only when it stored that
 //     checkpoint; else nothing) and drops the entries in (r0, H] that are
-//     not retained.
+//     not retained. On an exclusive area the checkpoint and each compact
+//     request carry the marks generation the plan read: a mark put,
+//     promoted or deleted since makes the storage server refuse them, and
+//     the run ends with ErrUnavailable (the next one plans again).
 //  6. Only once that succeeded, it deletes the auto snapshot marks outside
-//     R, then the stored chunks that neither the tree at r0 nor a retained
+//     R (each only while it is still the mark the plan read), then the
+//     stored chunks that neither the tree at r0 nor a retained
 //     entry references and that the storage server has not seen touched
 //     since an hour before the job.
 //
@@ -223,7 +236,7 @@ func (c *Client) Compact(ctx context.Context, areaID string, now time.Time, r Re
 	tp := newTransport(acc, c.o.HTTP(acc.Target))
 	var plan *compactPlan
 	for range maxLoadAttempts {
-		plan, err = planCompaction(ctx, tp, acc.Keys, now, r)
+		plan, err = planCompaction(ctx, tp, acc, now, r)
 		if !errors.Is(err, errTruncated) {
 			break
 		}
@@ -240,23 +253,23 @@ func (c *Client) Compact(ctx context.Context, areaID string, now time.Time, r Re
 	res := CompactResult{CheckpointSeq: plan.c0}
 	var truncate uint64
 	if plan.checkpoint != nil {
-		if err := tp.putCheckpoint(ctx, plan.r0, plan.checkpoint); err != nil {
-			return res, err
+		if err := tp.putCheckpoint(ctx, plan.r0, plan.checkpoint, plan.marksGen); err != nil {
+			return res, marksChanged(err)
 		}
 		truncate, res.CheckpointSeq = plan.r0, plan.r0
 	}
 	// At least one request, the first one carrying the truncation; drops
 	// are idempotent, so a batch that fails can be sent again next time.
 	for i := 0; i == 0 || i < len(plan.drops); i += compactDropBatch {
-		if err := tp.compact(ctx, truncate, plan.drops[i:min(i+compactDropBatch, len(plan.drops))]); err != nil {
-			return res, err
+		if err := tp.compact(ctx, truncate, plan.drops[i:min(i+compactDropBatch, len(plan.drops))], plan.marksGen); err != nil {
+			return res, marksChanged(err)
 		}
 		truncate = 0
 	}
 	res.DroppedEntries = len(plan.drops)
 
-	for _, seq := range plan.staleMarks {
-		if err := tp.deleteMark(ctx, seq); err != nil {
+	for _, m := range plan.staleMarks {
+		if err := tp.deleteMark(ctx, m); err != nil {
 			return res, err
 		}
 		res.DeletedMarks++
@@ -266,9 +279,20 @@ func (c *Client) Compact(ctx context.Context, areaID string, now time.Time, r Re
 	return res, err
 }
 
+// marksChanged reports a compaction step the storage server refused because
+// the snapshot marks changed since the plan as ErrUnavailable: the next run
+// plans again.
+func marksChanged(err error) error {
+	if errors.Is(err, errMarksChanged) {
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return err
+}
+
 // planCompaction reads the area once: the checkpoint, then the journal
 // twice (record times for the retention, then the entries).
-func planCompaction(ctx context.Context, tp *transport, k *areacrypt.Keys, now time.Time, r Retention) (*compactPlan, error) {
+func planCompaction(ctx context.Context, tp *transport, acc Access, now time.Time, r Retention) (*compactPlan, error) {
+	k := acc.Keys
 	c0, base, err := loadBaseCheckpoint(ctx, tp, k)
 	if err != nil {
 		return nil, err
@@ -280,18 +304,25 @@ func planCompaction(ctx context.Context, tp *transport, k *areacrypt.Keys, now t
 	if head == 0 {
 		return &compactPlan{empty: true}, nil
 	}
-	// The marks are listed after the head was read: a mark put meanwhile
-	// is at a seq past it or at it (a writer marks what it just pushed),
-	// and the head is always retained.
-	marks, err := tp.marks(ctx)
-	if err != nil {
-		return nil, err
+	// Only an exclusive area has marks: on a shared one the storage server
+	// refuses them, and the gateway would not switch a shared area to mark
+	// retention even if one were there. The marks are listed after the head
+	// was read; the generation read with them guards every write below
+	// against a mark put, promoted or deleted after this listing.
+	var (
+		marks    []Mark
+		marksGen *uint64
+		stale    []Mark
+	)
+	if acc.Exclusive {
+		if marks, marksGen, err = tp.marks(ctx); err != nil {
+			return nil, err
+		}
 	}
-	var stale []uint64
 	if len(marks) > 0 {
 		retained, stale = markRetention(marks, c0, head, now, r)
 	}
-	p := &compactPlan{c0: c0, r0: retained[0], keep: map[string]struct{}{}, staleMarks: stale}
+	p := &compactPlan{c0: c0, r0: retained[0], keep: map[string]struct{}{}, staleMarks: stale, marksGen: marksGen}
 	if p.r0 < c0 {
 		// Only when the journal below c0 is still there (another writer's
 		// checkpoint, or a compact that failed after its checkpoint was
@@ -318,7 +349,7 @@ func planCompaction(ctx context.Context, tp *transport, k *areacrypt.Keys, now t
 // past the head was put after the head was read and is left alone; one
 // below the checkpoint names a state the area no longer holds, so it cannot
 // be retained (an auto one is deleted, a named one is left to its owner).
-func markRetention(marks []Mark, c0, head uint64, now time.Time, r Retention) (retained, stale []uint64) {
+func markRetention(marks []Mark, c0, head uint64, now time.Time, r Retention) (retained []uint64, stale []Mark) {
 	var usable []Mark
 	for _, m := range marks {
 		if m.Seq >= c0 && m.Seq <= head {
@@ -328,7 +359,7 @@ func markRetention(marks []Mark, c0, head uint64, now time.Time, r Retention) (r
 	retained = RetainedMarks(usable, head, now, r)
 	for _, m := range marks {
 		if m.Kind != MarkNamed && m.Seq <= head && !retainedBetween(retained, m.Seq, m.Seq+1) {
-			stale = append(stale, m.Seq)
+			stale = append(stale, m)
 		}
 	}
 	return retained, stale

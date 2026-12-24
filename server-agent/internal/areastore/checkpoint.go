@@ -58,11 +58,28 @@ func (s *Store) loadCheckpoints() error {
 // the area past quota (> 0) is ErrQuota, one the volume has no room for is
 // ErrNoSpace.
 func (s *Store) PutCheckpoint(seq uint64, r io.Reader, size, quota int64) error {
+	return s.putCheckpoint(seq, r, size, quota, checkpointCond{})
+}
+
+// checkpointCond are the preconditions of a checkpoint put, each checked
+// when the upload starts and again when it is renamed into place.
+type checkpointCond struct {
+	// epoch, when set, fences the put: it must be the current lease's
+	// epoch and that lease live (a lease holder on an exclusive area).
+	epoch *uint64
+	// marksGen, when set, must still be the marks generation: the
+	// gateway's compaction planned its checkpoint at that generation, and a
+	// mark put, promoted or deleted since may need a state below it.
+	marksGen *uint64
+}
+
+// putCheckpoint is PutCheckpoint under the preconditions in cond.
+func (s *Store) putCheckpoint(seq uint64, r io.Reader, size, quota int64, cond checkpointCond) error {
 	if seq == 0 || size < 0 || size > MaxCheckpointSize {
 		return fmt.Errorf("%w: checkpoint", ErrInvalid)
 	}
 	s.mu.Lock()
-	if err := s.checkCheckpointSeqLocked(seq); err != nil {
+	if err := s.checkCheckpointCondLocked(seq, cond); err != nil {
 		s.mu.Unlock()
 		return err
 	}
@@ -80,7 +97,7 @@ func (s *Store) PutCheckpoint(seq uint64, r io.Reader, size, quota int64) error 
 	if err != nil {
 		return err
 	}
-	if err := s.checkCheckpointSeqLocked(seq); err != nil { // closed or compacted meanwhile
+	if err := s.checkCheckpointCondLocked(seq, cond); err != nil { // closed, compacted, fenced or marks changed meanwhile
 		_ = s.root.Remove(tmp)
 		return err
 	}
@@ -88,11 +105,27 @@ func (s *Store) PutCheckpoint(seq uint64, r io.Reader, size, quota int64) error 
 		_ = s.root.Remove(tmp)
 		return err
 	}
-	syncDir(s.root, checkpointsDir)
+	// The checkpoint is in place either way; record it, then report a
+	// failed directory fsync.
 	s.ckpts[seq] = size
 	if seq > s.ckptSeq {
 		s.ckptSeq = seq
 		s.recountSinceCheckpoint()
+	}
+	return syncDir(s.root, checkpointsDir)
+}
+
+// checkCheckpointCondLocked is checkCheckpointSeqLocked plus the
+// preconditions in cond. Called with s.mu held.
+func (s *Store) checkCheckpointCondLocked(seq uint64, cond checkpointCond) error {
+	if err := s.checkCheckpointSeqLocked(seq); err != nil {
+		return err
+	}
+	if cond.marksGen != nil && *cond.marksGen != s.marksGen {
+		return ErrMarksChanged
+	}
+	if cond.epoch != nil {
+		return s.fenceLocked(*cond.epoch, s.now().UTC())
 	}
 	return nil
 }
@@ -143,5 +176,7 @@ func (s *Store) removeCheckpointsBefore(seq uint64) {
 	for c := range s.ckpts {
 		s.ckptSeq = max(s.ckptSeq, c)
 	}
-	syncDir(s.root, checkpointsDir)
+	// Best effort: a removal a crash undoes leaves an old checkpoint that
+	// Open counts again and the next compaction removes.
+	_ = syncDir(s.root, checkpointsDir)
 }

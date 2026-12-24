@@ -13,6 +13,16 @@ import (
 	"time"
 )
 
+// exclusiveClient is the gateway's own (system) writable client of the test
+// area as an exclusive area: the access its compaction of an exclusive area
+// runs with.
+func (e *testEnv) exclusiveClient() *Client {
+	e.t.Helper()
+	acc := e.access(true)
+	acc.Exclusive, acc.System = true, true
+	return e.clientFor(acc)
+}
+
 // TestCompactionKeepsNamedSnapshotsAndPrunesAutoMarks: an area with marks
 // retains the marks and the head instead of every record. A named mark 40
 // days old is kept with its state's chunks; an auto mark 40 days old is
@@ -23,7 +33,7 @@ func TestCompactionKeepsNamedSnapshotsAndPrunesAutoMarks(t *testing.T) {
 	now := env.clock.Now()
 	env.clock.Advance(-40 * 24 * time.Hour)
 	env.fake.setClock(env.clock.Now)
-	c := env.client(true)
+	c := env.exclusiveClient()
 
 	named := mustWrite(t, c, "/db.bin", []byte("state the user named"), WriteOptions{})
 	env.fake.putMark(1, MarkNamed, env.clock.Now())
@@ -71,7 +81,7 @@ func TestCompactionKeepsNamedSnapshotsAndPrunesAutoMarks(t *testing.T) {
 func TestCompactionWithoutMarksIsUnchangedAndFailureKeepsMarks(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
-	c := env.client(true)
+	c := env.exclusiveClient()
 	mustWrite(t, c, "/a.txt", []byte("one"), WriteOptions{})
 	mustWrite(t, c, "/a.txt", []byte("two"), WriteOptions{BaseVersion: "*"})
 	res, err := c.Compact(ctx, testAreaID, env.clock.Now(), DefaultRetention)
@@ -157,8 +167,13 @@ func TestGatewayWriteToLeasedAreaIsLeased(t *testing.T) {
 	if _, err := c.RenewLease(ctx, testAreaID, got.Epoch); !errors.Is(err, ErrLeased) {
 		t.Fatalf("renew after release = %v, want files.leased", err)
 	}
-	if e, err := c.BreakLease(ctx, testAreaID); err != nil || e != 7 {
-		t.Fatalf("break = %d, %v", e, err)
+	// Only the gateway itself breaks a lease: a user's writable access is
+	// not enough.
+	if _, err := c.BreakLease(ctx, testAreaID); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("break by a user caller = %v, want ErrReadOnly", err)
+	}
+	if e, err := env.exclusiveClient().BreakLease(ctx, testAreaID); err != nil || e != 7 {
+		t.Fatalf("break by the system caller = %d, %v", e, err)
 	}
 	// A read-only caller cannot take or break the lease.
 	ro := env.client(false)
@@ -175,12 +190,130 @@ func TestGatewayWriteToLeasedAreaIsLeased(t *testing.T) {
 func TestCompactionOnAStorageServerWithoutMarks(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
-	c := env.client(true)
+	c := env.exclusiveClient()
 	mustWrite(t, c, "/a.txt", []byte("one"), WriteOptions{})
 	env.fake.mu.Lock()
 	env.fake.noMarks = true
 	env.fake.mu.Unlock()
 	if res, err := c.Compact(ctx, testAreaID, env.clock.Now(), DefaultRetention); err != nil || res.DeletedMarks != 0 {
 		t.Fatalf("Compact against an older storage server = %+v, %v", res, err)
+	}
+	// Such a server does not know the marks generation: no request carries it.
+	for _, req := range env.fake.compactRequests() {
+		if req.MarksGeneration != nil {
+			t.Fatalf("compact request to an older server carries a marks generation: %+v", req)
+		}
+	}
+}
+
+// writeThreeStates writes three versions of one file, the first two 40 days
+// before now, and marks the first and the second auto at their write times
+// (both outside the default retention), the head auto now.
+func writeThreeStates(t *testing.T, env *testEnv, c *Client) (now time.Time) {
+	t.Helper()
+	now = env.clock.Now()
+	env.clock.Advance(-40 * 24 * time.Hour)
+	env.fake.setClock(env.clock.Now)
+	mustWrite(t, c, "/db.bin", []byte("first"), WriteOptions{})
+	env.fake.putMark(1, MarkAuto, env.clock.Now())
+	env.clock.Advance(time.Minute)
+	mustWrite(t, c, "/db.bin", []byte("second"), WriteOptions{BaseVersion: "*"})
+	env.fake.putMark(2, MarkAuto, env.clock.Now())
+	env.clock.Advance(now.Sub(env.clock.Now()))
+	mustWrite(t, c, "/db.bin", []byte("head"), WriteOptions{BaseVersion: "*"})
+	env.fake.putMark(3, MarkAuto, env.clock.Now())
+	return now
+}
+
+// TestCompactionIgnoresMarksOfASharedArea: a shared area never switches to
+// mark retention, even when its storage server holds marks for it (which it
+// refuses to take): its journal retention applies and no mark is deleted.
+func TestCompactionIgnoresMarksOfASharedArea(t *testing.T) {
+	env := newTestEnv(t)
+	c := env.client(true)
+	now := writeThreeStates(t, env, c)
+	res, err := c.Compact(context.Background(), testAreaID, now, DefaultRetention)
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	// Journal retention keeps the newest record older than the window as
+	// its base (seq 2); mark retention would have kept only the head (3).
+	if res.CheckpointSeq != 2 || res.DeletedMarks != 0 || len(env.fake.markList()) != 3 {
+		t.Fatalf("compaction of a shared area with marks = %+v, marks %v", res, env.fake.markList())
+	}
+	for _, req := range env.fake.compactRequests() {
+		if req.MarksGeneration != nil {
+			t.Fatalf("a shared area's compact request carries a marks generation: %+v", req)
+		}
+	}
+}
+
+// TestCompactionRefusedWhenMarksChangeAfterPlanning: a mark put after the
+// compaction listed the marks (here a named one at a state the plan would
+// drop) makes the storage server refuse the planned checkpoint; nothing is
+// dropped or deleted, and the next run keeps the new mark's state.
+func TestCompactionRefusedWhenMarksChangeAfterPlanning(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	c := env.exclusiveClient()
+	now := writeThreeStates(t, env, c)
+	before, _, _, _ := env.fake.state()
+	secondTree := treeAt(t, env.keys, before, 0, nil, 2)
+	var once bool
+	env.fake.mu.Lock()
+	env.fake.afterMarksListed = func() {
+		if !once {
+			once = true
+			env.fake.putMark(2, MarkNamed, now)
+		}
+	}
+	env.fake.mu.Unlock()
+
+	_, err := c.Compact(ctx, testAreaID, now, DefaultRetention)
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Compact after the marks changed = %v, want ErrUnavailable", err)
+	}
+	if after, ckptSeq, _, _ := env.fake.state(); ckptSeq != 0 || len(after) != len(before) {
+		t.Fatalf("a refused compaction stored checkpoint %d or changed the journal", ckptSeq)
+	}
+	if got := env.fake.markList(); len(got) != 3 || len(env.fake.markDeletesList()) != 0 {
+		t.Fatalf("a refused compaction deleted marks: %v", got)
+	}
+
+	res, err := c.Compact(ctx, testAreaID, now, DefaultRetention)
+	if err != nil {
+		t.Fatalf("Compact after planning again: %v", err)
+	}
+	after, ckptSeq, ckpt, _ := env.fake.state()
+	if got := treeAt(t, env.keys, after, ckptSeq, ckpt, 2); !maps.Equal(got, secondTree) {
+		t.Fatalf("tree at the newly named mark = %v, want %v", got, secondTree)
+	}
+	if res.DeletedMarks != 1 || res.CheckpointSeq != 2 {
+		t.Fatalf("result %+v, want the stale auto mark 1 deleted and the checkpoint at the named mark", res)
+	}
+}
+
+// TestCompactionKeepsAMarkPromotedAfterTheJournalCompaction: a stale auto
+// mark promoted to named between the journal compaction and its deletion
+// stays: the delete names the mark it planned with.
+func TestCompactionKeepsAMarkPromotedAfterTheJournalCompaction(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	c := env.exclusiveClient()
+	now := writeThreeStates(t, env, c)
+	env.fake.mu.Lock()
+	env.fake.afterCompact = func() { env.fake.putMark(1, MarkNamed, now) }
+	env.fake.mu.Unlock()
+
+	res, err := c.Compact(ctx, testAreaID, now, DefaultRetention)
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	got := env.fake.markList()
+	if len(got) != 2 || got[0].Seq != 1 || got[0].Kind != MarkNamed || got[1].Seq != 3 {
+		t.Fatalf("marks %v, want the promoted mark 1 and the head mark 3 (only the stale auto mark 2 deleted)", got)
+	}
+	if !slices.Equal(env.fake.markDeletesList(), []uint64{1, 2}) || res.DeletedMarks != 2 {
+		t.Fatalf("delete requests %v, result %+v", env.fake.markDeletesList(), res)
 	}
 }

@@ -39,8 +39,14 @@ const snapshotsFile = "snapshots.json"
 // snapshotLimit is MaxSnapshots (a variable so tests can lower it).
 var snapshotLimit = MaxSnapshots
 
-// ErrSnapshotLimit is a new mark on an area that holds MaxSnapshots.
-var ErrSnapshotLimit = errors.New("areastore: too many snapshot marks")
+// Snapshot errors.
+var (
+	// ErrSnapshotLimit is a new mark on an area that holds MaxSnapshots.
+	ErrSnapshotLimit = errors.New("areastore: too many snapshot marks")
+	// ErrMarksChanged is a compaction planned at a marks generation that is
+	// no longer the current one; plan again.
+	ErrMarksChanged = errors.New("areastore: snapshot marks changed since the compaction was planned")
+)
 
 // Snapshot is one snapshot mark: a journal seq whose state a writer marked
 // for restore, the storage clock's time of the mark, its kind (auto marks
@@ -54,8 +60,13 @@ type Snapshot struct {
 	LabelSealed string    `json:"label_sealed"`
 }
 
+// snapshotsDoc is snapshots.json. Generation counts every change of the
+// marks; a compaction planned at one generation is refused once it moved
+// (CompactAtMarks), so a mark put, promoted or deleted after the planning
+// cannot be compacted against.
 type snapshotsDoc struct {
-	Snapshots []Snapshot `json:"snapshots"`
+	Generation uint64     `json:"generation"`
+	Snapshots  []Snapshot `json:"snapshots"`
 }
 
 // loadSnapshots reads snapshots.json; absent means no marks.
@@ -72,7 +83,7 @@ func (s *Store) loadSnapshots() error {
 		return fmt.Errorf("%w: snapshots.json does not parse", ErrCorrupt)
 	}
 	slices.SortFunc(d.Snapshots, func(a, b Snapshot) int { return compareSeq(a.Seq, b.Seq) })
-	s.marks = d.Snapshots
+	s.marks, s.marksGen = d.Snapshots, d.Generation
 	return nil
 }
 
@@ -86,16 +97,20 @@ func compareSeq(a, b uint64) int {
 	return 0
 }
 
-// writeSnapshots makes marks durable and then current. Called with s.mu
-// held.
+// writeSnapshots makes marks durable under the next generation and then
+// current. A failed write still moves the generation in memory: the new
+// marks may have reached the disk, so a compaction planned before must not
+// pass. Called with s.mu held.
 func (s *Store) writeSnapshots(marks []Snapshot) error {
 	if marks == nil {
 		marks = []Snapshot{}
 	}
-	raw, err := json.Marshal(snapshotsDoc{Snapshots: marks})
+	gen := s.marksGen + 1
+	raw, err := json.Marshal(snapshotsDoc{Generation: gen, Snapshots: marks})
 	if err != nil {
 		return err
 	}
+	s.marksGen = gen
 	if err := writeFileAtomic(s.root, ".", snapshotsFile, raw); err != nil {
 		return err
 	}
@@ -109,11 +124,23 @@ func validSnapshot(m *Snapshot) bool {
 		(m.State == SnapshotClean || m.State == SnapshotPaused || m.State == SnapshotTorn)
 }
 
-// PutSnapshot marks the state at m.Seq, stamped with the storage clock. The
-// seq must be a state the area still holds: at most the head, and not below
-// the truncation point (whose state the checkpoint there holds); a seq
-// before it is ErrTruncated. A mark at a seq already marked replaces it.
-func (s *Store) PutSnapshot(m Snapshot) error {
+func (s *Store) findMarkLocked(seq uint64) (int, bool) {
+	return slices.BinarySearchFunc(s.marks, seq, func(x Snapshot, seq uint64) int { return compareSeq(x.Seq, seq) })
+}
+
+// PutSnapshot marks the state at m.Seq, stamped with the storage clock.
+// Marks exist on exclusive areas only, so the put is fenced like an append:
+// epoch must be the current lease's and that lease live, checked under the
+// same lock as the put (a fenced former holder cannot mark the new holder's
+// states). The seq must be a state the area still holds: at most the head,
+// and not below the truncation point (whose state the checkpoint there
+// holds); a seq before it is ErrTruncated.
+//
+// A mark at a seq already marked replaces it, except that a put never lowers
+// a named mark: an auto mark at a named one's seq (the holder's interval tick
+// at an unchanged head) keeps the kind, label and time of the named mark and
+// only updates its state.
+func (s *Store) PutSnapshot(m Snapshot, epoch uint64) error {
 	if !validSnapshot(&m) {
 		return fmt.Errorf("%w: snapshot mark", ErrInvalid)
 	}
@@ -122,6 +149,9 @@ func (s *Store) PutSnapshot(m Snapshot) error {
 	if s.closed {
 		return ErrClosed
 	}
+	if err := s.fenceLocked(epoch, s.now().UTC()); err != nil {
+		return err
+	}
 	switch {
 	case m.Seq > s.head:
 		return fmt.Errorf("%w: snapshot seq past the head", ErrInvalid)
@@ -129,11 +159,14 @@ func (s *Store) PutSnapshot(m Snapshot) error {
 		return ErrTruncated
 	}
 	m.Time = s.now().UTC()
-	i, found := slices.BinarySearchFunc(s.marks, m.Seq, func(x Snapshot, seq uint64) int { return compareSeq(x.Seq, seq) })
+	i, found := s.findMarkLocked(m.Seq)
 	next := slices.Clone(s.marks)
-	if found {
+	switch {
+	case found && next[i].Kind == SnapshotNamed && m.Kind == SnapshotAuto:
+		next[i].State = m.State
+	case found:
 		next[i] = m
-	} else {
+	default:
 		if len(next) >= snapshotLimit {
 			return ErrSnapshotLimit
 		}
@@ -142,25 +175,38 @@ func (s *Store) PutSnapshot(m Snapshot) error {
 	return s.writeSnapshots(next)
 }
 
-// Snapshots returns the area's marks, ascending by seq.
-func (s *Store) Snapshots() ([]Snapshot, error) {
+// Snapshots returns the area's marks, ascending by seq, and their
+// generation.
+func (s *Store) Snapshots() ([]Snapshot, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, ErrClosed
+		return nil, 0, ErrClosed
 	}
-	return slices.Clone(s.marks), nil
+	return slices.Clone(s.marks), s.marksGen, nil
 }
 
-// DeleteSnapshot removes the mark at seq; a seq without one is a no-op.
-func (s *Store) DeleteSnapshot(seq uint64) error {
+// MarkCondition is the precondition of a conditional DeleteSnapshot: the
+// mark is deleted only while it still has this kind and time.
+type MarkCondition struct {
+	Kind string
+	Time time.Time
+}
+
+// DeleteSnapshot removes the mark at seq; a seq without one is a no-op. With
+// a condition, a mark that changed since it was read (promoted to named, or
+// replaced by a newer mark) is left alone, which is a no-op too.
+func (s *Store) DeleteSnapshot(seq uint64, cond *MarkCondition) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
 	}
-	i, found := slices.BinarySearchFunc(s.marks, seq, func(x Snapshot, seq uint64) int { return compareSeq(x.Seq, seq) })
+	i, found := s.findMarkLocked(seq)
 	if !found {
+		return nil
+	}
+	if cond != nil && (s.marks[i].Kind != cond.Kind || !s.marks[i].Time.Equal(cond.Time)) {
 		return nil
 	}
 	return s.writeSnapshots(slices.Delete(slices.Clone(s.marks), i, i+1))
@@ -173,25 +219,33 @@ type snapshotRequest struct {
 	Kind        string `json:"kind"`
 	State       string `json:"state"`
 	LabelSealed string `json:"label_sealed"`
+	Epoch       uint64 `json:"epoch"`
 }
 
-// handleSnapshotPut backs POST /snapshots {"seq","kind","state","label_sealed"}.
+// handleSnapshotPut backs POST /snapshots {"seq","kind","state",
+// "label_sealed","epoch"}. Only an exclusive area takes marks (409
+// area.not_exclusive otherwise): on a shared area a mark would switch the
+// gateway's retention from every record to the marks.
 func (s *Service) handleSnapshotPut(w http.ResponseWriter, r *http.Request, c *call) {
 	var req snapshotRequest
 	if !s.decode(w, r, maxSmallBody, &req) {
 		return
 	}
+	if !c.grant.exclusive {
+		writeError(w, codeNotExclusive)
+		return
+	}
 	m := Snapshot{Seq: req.Seq, Kind: req.Kind, State: req.State, LabelSealed: req.LabelSealed}
-	if err := c.st.PutSnapshot(m); err != nil {
+	if err := c.st.PutSnapshot(m, req.Epoch); err != nil {
 		s.fail(w, c.areaID, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleSnapshots backs GET /snapshots.
+// handleSnapshots backs GET /snapshots: {"snapshots":[...],"generation"}.
 func (s *Service) handleSnapshots(w http.ResponseWriter, _ *http.Request, c *call) {
-	marks, err := c.st.Snapshots()
+	marks, gen, err := c.st.Snapshots()
 	if err != nil {
 		s.fail(w, c.areaID, err)
 		return
@@ -199,17 +253,29 @@ func (s *Service) handleSnapshots(w http.ResponseWriter, _ *http.Request, c *cal
 	if marks == nil {
 		marks = []Snapshot{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"snapshots": marks})
+	writeJSON(w, http.StatusOK, map[string]any{"snapshots": marks, "generation": gen})
 }
 
-// handleSnapshotDelete backs DELETE /snapshots/{seq} (admin).
+// handleSnapshotDelete backs DELETE /snapshots/{seq}[?kind=&time=] (admin).
+// With kind and time (RFC 3339) the delete is conditional: a mark that no
+// longer has them is left alone.
 func (s *Service) handleSnapshotDelete(w http.ResponseWriter, r *http.Request, c *call) {
 	seq, err := strconv.ParseUint(r.PathValue("seq"), 10, 64)
 	if err != nil || seq == 0 {
 		writeError(w, codeInvalidRequest)
 		return
 	}
-	if err := c.st.DeleteSnapshot(seq); err != nil {
+	var cond *MarkCondition
+	q := r.URL.Query()
+	if q.Has("kind") || q.Has("time") {
+		at, err := time.Parse(time.RFC3339Nano, q.Get("time"))
+		if err != nil || q.Get("kind") == "" {
+			writeError(w, codeInvalidRequest)
+			return
+		}
+		cond = &MarkCondition{Kind: q.Get("kind"), Time: at}
+	}
+	if err := c.st.DeleteSnapshot(seq, cond); err != nil {
 		s.fail(w, c.areaID, err)
 		return
 	}

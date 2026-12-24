@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 )
@@ -147,16 +148,19 @@ type Snapshot struct {
 	LabelSealed string    `json:"label_sealed"`
 }
 
-// PutSnapshot marks the state at m.Seq (at most the head); m.Time is set by
-// the storage server. A mark at a marked seq replaces it. It needs a
-// read-write key.
-func (c *Client) PutSnapshot(ctx context.Context, m Snapshot) error {
+// PutSnapshot marks the state at m.Seq (at most the head) under the lease
+// epoch; m.Time is set by the storage server. A mark at a marked seq
+// replaces it, except that a named mark stays named (an auto mark at its
+// seq only updates its state). It needs a read-write key on an exclusive
+// area (ErrNotExclusive otherwise) and the current epoch (ErrFenced).
+func (c *Client) PutSnapshot(ctx context.Context, m Snapshot, epoch uint64) error {
 	body, _ := json.Marshal(struct {
 		Seq         uint64 `json:"seq"`
 		Kind        string `json:"kind"`
 		State       string `json:"state"`
 		LabelSealed string `json:"label_sealed"`
-	}{m.Seq, m.Kind, m.State, m.LabelSealed})
+		Epoch       uint64 `json:"epoch"`
+	}{m.Seq, m.Kind, m.State, m.LabelSealed, epoch})
 	resp, err := c.do(ctx, http.MethodPost, "/snapshots", body, ctypeJSON)
 	if err != nil {
 		return err
@@ -169,22 +173,31 @@ func (c *Client) PutSnapshot(ctx context.Context, m Snapshot) error {
 // label each, in JSON.
 const maxSnapshotsResponse = 64 << 20
 
-// Snapshots returns the area's marks, ascending by seq.
-func (c *Client) Snapshots(ctx context.Context) ([]Snapshot, error) {
+// Snapshots returns the area's marks, ascending by seq, and their
+// generation, which every change of the marks raises.
+func (c *Client) Snapshots(ctx context.Context) ([]Snapshot, uint64, error) {
 	resp, err := c.do(ctx, http.MethodGet, "/snapshots", nil, "")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var out struct {
-		Snapshots []Snapshot `json:"snapshots"`
+		Snapshots  []Snapshot `json:"snapshots"`
+		Generation uint64     `json:"generation"`
 	}
-	return out.Snapshots, decodeBody(resp, maxSnapshotsResponse, &out)
+	err = decodeBody(resp, maxSnapshotsResponse, &out)
+	return out.Snapshots, out.Generation, err
 }
 
-// DeleteSnapshot removes the mark at seq (absent is fine). It needs an
+// DeleteSnapshot removes the mark at seq (absent is fine). With a non-nil
+// ifUnchanged it removes the mark only while it still has that kind and
+// time, so a mark promoted or replaced since it was read stays. It needs an
 // admin key.
-func (c *Client) DeleteSnapshot(ctx context.Context, seq uint64) error {
-	resp, err := c.do(ctx, http.MethodDelete, "/snapshots/"+strconv.FormatUint(seq, 10), nil, "")
+func (c *Client) DeleteSnapshot(ctx context.Context, seq uint64, ifUnchanged *Snapshot) error {
+	path := "/snapshots/" + strconv.FormatUint(seq, 10)
+	if ifUnchanged != nil {
+		path += "?" + url.Values{"kind": {ifUnchanged.Kind}, "time": {ifUnchanged.Time.UTC().Format(time.RFC3339Nano)}}.Encode()
+	}
+	resp, err := c.do(ctx, http.MethodDelete, path, nil, "")
 	if err != nil {
 		return err
 	}

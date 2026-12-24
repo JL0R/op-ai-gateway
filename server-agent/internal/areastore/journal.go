@@ -343,10 +343,19 @@ func (s *Store) openActiveLocked(seg *segment) error {
 		}
 		return err
 	}
-	s.active = f
 	if errors.Is(statErr, fs.ErrNotExist) {
-		syncDir(s.root, journalDir) // make the new segment's name durable
+		// Make the new segment's name durable before a record goes into
+		// it; if that fails, drop the empty segment again.
+		if err := syncDir(s.root, journalDir); err != nil {
+			_ = f.Close()
+			if seg.size == 0 {
+				_ = s.root.Remove(name)
+				s.segs = s.segs[:len(s.segs)-1]
+			}
+			return err
+		}
 	}
+	s.active = f
 	return nil
 }
 
@@ -429,10 +438,25 @@ func (s *Store) Wait(ctx context.Context, after uint64) error {
 // rewrites only the segments that straddle the truncation seq or hold a
 // dropped entry, each at most segmentRotateBytes long.
 func (s *Store) Compact(truncateThrough uint64, drop []EntryRef) error {
+	return s.compact(truncateThrough, drop, nil)
+}
+
+// CompactAtMarks is Compact for a compaction planned against the snapshot
+// marks of generation marksGen: once the marks changed (a mark put, promoted
+// or deleted since), it is refused with ErrMarksChanged and nothing changes.
+// The check runs under the same lock as the compaction.
+func (s *Store) CompactAtMarks(truncateThrough uint64, drop []EntryRef, marksGen uint64) error {
+	return s.compact(truncateThrough, drop, &marksGen)
+}
+
+func (s *Store) compact(truncateThrough uint64, drop []EntryRef, marksGen *uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
+	}
+	if marksGen != nil && *marksGen != s.marksGen {
+		return ErrMarksChanged
 	}
 	if s.failed {
 		return ErrJournalFailed
@@ -577,8 +601,7 @@ func (s *Store) rewriteSegments(truncated uint64, drops dropSet) error {
 		kept = append(kept, nseg)
 	}
 	s.segs = kept
-	syncDir(s.root, journalDir)
-	return nil
+	return syncDir(s.root, journalDir)
 }
 
 // segmentLast is the seq of the last record of segment i: the one before the

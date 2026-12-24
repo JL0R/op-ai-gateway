@@ -118,24 +118,48 @@ func TestSnapshotCallsAgainstRealStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	label := strings.Repeat("s", 64)
-	if err := rw.PutSnapshot(ctx, Snapshot{Seq: seq, Kind: SnapshotAuto, State: SnapshotPaused, LabelSealed: label}); err != nil {
+	if err := rw.PutSnapshot(ctx, Snapshot{Seq: seq, Kind: SnapshotAuto, State: SnapshotPaused, LabelSealed: label}, l.Epoch+1); !errors.Is(err, ErrFenced) {
+		t.Fatalf("a mark with a stale epoch: %v", err)
+	}
+	if err := rw.PutSnapshot(ctx, Snapshot{Seq: seq, Kind: SnapshotAuto, State: SnapshotPaused, LabelSealed: label}, l.Epoch); err != nil {
 		t.Fatal(err)
 	}
-	if err := rw.PutSnapshot(ctx, Snapshot{Seq: seq + 1, Kind: SnapshotAuto, State: SnapshotPaused}); err == nil {
+	if err := rw.PutSnapshot(ctx, Snapshot{Seq: seq + 1, Kind: SnapshotAuto, State: SnapshotPaused}, l.Epoch); err == nil {
 		t.Fatal("a mark past the head must be refused")
 	}
-	marks, err := rw.Snapshots(ctx)
+	marks, gen, err := rw.Snapshots(ctx)
 	if err != nil || len(marks) != 1 || marks[0].Seq != seq || marks[0].Kind != SnapshotAuto ||
-		marks[0].State != SnapshotPaused || marks[0].LabelSealed != label || marks[0].Time.IsZero() {
-		t.Fatalf("marks %+v %v", marks, err)
+		marks[0].State != SnapshotPaused || marks[0].LabelSealed != label || marks[0].Time.IsZero() || gen != 1 {
+		t.Fatalf("marks %+v gen %d %v", marks, gen, err)
 	}
-	if err := rw.DeleteSnapshot(ctx, seq); !errors.Is(err, ErrReadOnly) {
+	if err := rw.DeleteSnapshot(ctx, seq, nil); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("delete with a rw key: %v", err)
 	}
-	if err := admin.DeleteSnapshot(ctx, seq); err != nil {
+	// A conditional delete of a mark changed since it was read keeps it.
+	stale := marks[0]
+	stale.Time = stale.Time.Add(-time.Second)
+	if err := admin.DeleteSnapshot(ctx, seq, &stale); err != nil {
 		t.Fatal(err)
 	}
-	if marks, err := rw.Snapshots(ctx); err != nil || len(marks) != 0 {
+	if marks, _, err := rw.Snapshots(ctx); err != nil || len(marks) != 1 {
+		t.Fatalf("marks after a stale conditional delete %+v %v", marks, err)
+	}
+	if err := admin.DeleteSnapshot(ctx, seq, &marks[0]); err != nil {
+		t.Fatal(err)
+	}
+	if marks, _, err := rw.Snapshots(ctx); err != nil || len(marks) != 0 {
 		t.Fatalf("marks after delete %+v %v", marks, err)
+	}
+}
+
+func TestSnapshotOnSharedAreaIsNotExclusive(t *testing.T) {
+	ctx := context.Background()
+	rw, _ := realStore(t)
+	seq, _, err := rw.Append(ctx, []Entry{mustPutEntry(t, rw, "/a.txt")}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.PutSnapshot(ctx, Snapshot{Seq: seq, Kind: SnapshotNamed, State: SnapshotClean}, 1); !errors.Is(err, ErrNotExclusive) {
+		t.Fatalf("a mark on a shared area: %v", err)
 	}
 }

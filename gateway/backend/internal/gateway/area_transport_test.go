@@ -80,6 +80,7 @@ type areaCallerPortal struct {
 	portal.API
 	callers  []portal.AreaCaller
 	writable bool
+	mode     string
 	err      error
 }
 
@@ -93,7 +94,7 @@ func (p *areaCallerPortal) AreaAccessFor(_ context.Context, c portal.AreaCaller,
 		return portal.AreaAccess{}, false, err
 	}
 	return portal.AreaAccess{
-		Area: store.FileArea{ID: areaID}, Keys: keys,
+		Area: store.FileArea{ID: areaID, Mode: p.mode}, Keys: keys,
 		Target: portal.StorageListenerTarget{BaseURL: "http://127.0.0.1:1", Secret: "k"},
 	}, p.writable, nil
 }
@@ -123,12 +124,19 @@ func TestResolveAreaWithoutCallerFailsClosed(t *testing.T) {
 		t.Fatalf("read-only user = %+v, %v", acc, err)
 	}
 	p.writable = true
-	if acc, err = s.resolveArea(withAreaCaller(ctx, user), areaID); err != nil || !acc.Writable {
+	if acc, err = s.resolveArea(withAreaCaller(ctx, user), areaID); err != nil || !acc.Writable || acc.System || acc.Exclusive {
 		t.Fatalf("writable user = %+v, %v", acc, err)
 	}
 	if len(p.callers) != 2 || p.callers[0] != user || p.callers[1] != user {
 		t.Fatalf("portal callers = %v", p.callers)
 	}
+	// The access carries the area's exclusivity and whether the caller is
+	// the gateway itself (the only one that may break a lease).
+	p.mode = portal.AreaModeExclusive
+	if acc, err = s.resolveArea(withAreaCaller(ctx, portal.AreaCaller{System: true}), areaID); err != nil || !acc.System || !acc.Exclusive {
+		t.Fatalf("system caller on an exclusive area = %+v, %v", acc, err)
+	}
+	p.callers = p.callers[:2]
 	p.err = portal.ErrFilesNotFound
 	if _, err := s.resolveArea(withAreaCaller(ctx, user), areaID); areas.Code(err) != "files.not_found" {
 		t.Fatalf("refused = %v, want files.not_found", err)

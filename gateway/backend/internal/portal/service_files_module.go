@@ -54,9 +54,9 @@ type FileAreaStore interface {
 	FileAreasByOwner(ctx context.Context, ownerKind, ownerID string) ([]store.FileArea, error)
 	AllFileAreas(ctx context.Context) ([]store.FileArea, error)
 	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
-	// UpdateFileAreaRetention sets an area's retention bands in seconds;
-	// nil is a band's default.
-	UpdateFileAreaRetention(ctx context.Context, id string, all, hourly, daily *int64) error
+	// UpdateFileAreaSettings applies an admin change of an area's quota
+	// and/or retention bands at once: all of it or nothing.
+	UpdateFileAreaSettings(ctx context.Context, id string, c store.FileAreaSettings) error
 	RecordFileAreaUsage(ctx context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error
 	MarkFileAreaCompacted(ctx context.Context, id string, at time.Time) error
 	SoftDeleteFileArea(ctx context.Context, id string, at time.Time) error

@@ -84,6 +84,8 @@ func kindFor(status int, code string) error {
 		return ErrTooLarge
 	case status == http.StatusConflict && (code == codeLeased || code == codeFenced):
 		return ErrLeased
+	case status == http.StatusConflict && code == codeMarksChanged:
+		return errMarksChanged
 	}
 	// 401, 404, 410 area.purged, 408, 429, 5xx, and 400 or 405 (a request
 	// outside the contract, e.g. a server of another version): the area
@@ -393,9 +395,15 @@ func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecor
 	return io.EOF // the server ended the stream (shutdown, grant change)
 }
 
-// putCheckpoint stores a sealed checkpoint of the tree at seq.
-func (tp *transport) putCheckpoint(ctx context.Context, seq uint64, sealed []byte) error {
-	resp, err := tp.do(ctx, http.MethodPut, "/checkpoints/"+strconv.FormatUint(seq, 10), sealed, ctypeBinary)
+// putCheckpoint stores a sealed checkpoint of the tree at seq; with a
+// non-nil marksGen only while the area's snapshot marks are still at that
+// generation (errMarksChanged otherwise).
+func (tp *transport) putCheckpoint(ctx context.Context, seq uint64, sealed []byte, marksGen *uint64) error {
+	path := "/checkpoints/" + strconv.FormatUint(seq, 10)
+	if marksGen != nil {
+		path += "?marks_generation=" + strconv.FormatUint(*marksGen, 10)
+	}
+	resp, err := tp.do(ctx, http.MethodPut, path, sealed, ctypeBinary)
 	if err != nil {
 		return err
 	}
@@ -404,12 +412,13 @@ func (tp *transport) putCheckpoint(ctx context.Context, seq uint64, sealed []byt
 }
 
 // compact truncates the journal through truncate (0: not at all) and drops
-// the entries in drop.
-func (tp *transport) compact(ctx context.Context, truncate uint64, drop []entryRef) error {
+// the entries in drop; with a non-nil marksGen only while the area's
+// snapshot marks are still at that generation (errMarksChanged otherwise).
+func (tp *transport) compact(ctx context.Context, truncate uint64, drop []entryRef, marksGen *uint64) error {
 	if drop == nil {
 		drop = []entryRef{}
 	}
-	body, err := json.Marshal(compactRequest{TruncateThroughSeq: truncate, Drop: drop})
+	body, err := json.Marshal(compactRequest{TruncateThroughSeq: truncate, Drop: drop, MarksGeneration: marksGen})
 	if err != nil {
 		return err
 	}

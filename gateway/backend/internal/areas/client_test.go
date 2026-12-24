@@ -76,7 +76,12 @@ func (e *testEnv) access(writable bool) Access {
 
 func (e *testEnv) client(writable bool) *Client {
 	e.t.Helper()
-	acc := e.access(writable)
+	return e.clientFor(e.access(writable))
+}
+
+// clientFor is a client whose resolver answers acc for the test area.
+func (e *testEnv) clientFor(acc Access) *Client {
+	e.t.Helper()
 	c := New(Options{
 		Resolve: func(_ context.Context, areaID string) (Access, error) {
 			if areaID != testAreaID {

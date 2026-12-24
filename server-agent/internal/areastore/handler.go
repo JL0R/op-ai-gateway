@@ -385,6 +385,8 @@ func codeFor(err error) string {
 		return codeFenced
 	case errors.Is(err, ErrSnapshotLimit):
 		return codeSnapshotLimit
+	case errors.Is(err, ErrMarksChanged):
+		return codeMarksChanged
 	case errors.Is(err, ErrCorrupt), errors.Is(err, ErrJournalFailed):
 		return codeCorrupt
 	case errors.Is(err, ErrClosed):
@@ -899,7 +901,31 @@ func (s *Service) handleCheckpointPut(w http.ResponseWriter, r *http.Request, c 
 	if c.key.access >= accessAdmin {
 		quota = 0
 	}
-	if err := c.st.PutCheckpoint(seq, body(w, r, size), size, quota); err != nil {
+	// On an exclusive area a rw key needs the current lease's epoch
+	// (?epoch=), like an append: a fenced former holder must not replace
+	// the state readers load. The admin key (the gateway's compaction) is
+	// not fenced.
+	var cond checkpointCond
+	if c.grant.exclusive && c.key.access < accessAdmin {
+		epoch, ok := uintParam(r, "epoch")
+		if !ok {
+			writeError(w, codeInvalidRequest)
+			return
+		}
+		cond.epoch = &epoch
+	}
+	// The gateway's compaction of an area with snapshot marks sends the
+	// marks generation it planned at (?marks_generation=): a mark changed
+	// since may need a state below the new checkpoint.
+	if r.URL.Query().Has("marks_generation") {
+		gen, err := strconv.ParseUint(r.URL.Query().Get("marks_generation"), 10, 64)
+		if err != nil {
+			writeError(w, codeInvalidRequest)
+			return
+		}
+		cond.marksGen = &gen
+	}
+	if err := c.st.putCheckpoint(seq, body(w, r, size), size, quota, cond); err != nil {
 		s.fail(w, c.areaID, err)
 		return
 	}
@@ -925,9 +951,13 @@ func (s *Service) handleCheckpointGet(w http.ResponseWriter, r *http.Request, c 
 	copyWithDeadline(w, f)
 }
 
+// compactRequest is a compaction. MarksGeneration, when set, is the marks
+// generation the compaction was planned at (409 area.marks_changed once it
+// moved).
 type compactRequest struct {
 	TruncateThroughSeq uint64     `json:"truncate_through_seq"`
 	Drop               []EntryRef `json:"drop"`
+	MarksGeneration    *uint64    `json:"marks_generation,omitempty"`
 }
 
 func (s *Service) handleCompact(w http.ResponseWriter, r *http.Request, c *call) {
@@ -935,7 +965,13 @@ func (s *Service) handleCompact(w http.ResponseWriter, r *http.Request, c *call)
 	if !s.decode(w, r, maxCompactBody, &req) {
 		return
 	}
-	if err := c.st.Compact(req.TruncateThroughSeq, req.Drop); err != nil {
+	var err error
+	if req.MarksGeneration != nil {
+		err = c.st.CompactAtMarks(req.TruncateThroughSeq, req.Drop, *req.MarksGeneration)
+	} else {
+		err = c.st.Compact(req.TruncateThroughSeq, req.Drop)
+	}
+	if err != nil {
 		s.fail(w, c.areaID, err)
 		return
 	}

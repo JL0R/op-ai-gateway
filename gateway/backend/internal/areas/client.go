@@ -72,12 +72,16 @@ type Target struct {
 }
 
 // Access is what the gateway resolved for one area: its keys and target,
-// and whether the caller may write.
+// whether the caller may write, whether the area is exclusive (one lease
+// holder writes it, and it alone carries snapshot marks) and whether the
+// caller is the gateway itself (its loops and jobs, not a user).
 type Access struct {
-	AreaID   string
-	Keys     *areacrypt.Keys
-	Target   Target
-	Writable bool
+	AreaID    string
+	Keys      *areacrypt.Keys
+	Target    Target
+	Writable  bool
+	Exclusive bool
+	System    bool
 }
 
 // Options configure a Client. Resolve and HTTP are required; zero values of

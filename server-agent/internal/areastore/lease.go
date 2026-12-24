@@ -121,14 +121,17 @@ func (s *Store) leftoverLeaseEpoch() uint64 {
 }
 
 // writeLease makes d durable (temp file fsynced, renamed, directory
-// fsynced) before the caller answers; only then does it become s.lease.
-// Called with s.mu held, or from Open.
+// fsynced) before the caller answers; only then does it become s.lease. A
+// failed write still raises the high-water mark in memory: its epoch may
+// have reached the disk (a rename whose directory fsync failed), so it is
+// never issued again. Called with s.mu held, or from Open.
 func (s *Store) writeLease(d leaseDoc) error {
 	raw, err := json.Marshal(d)
 	if err != nil {
 		return err
 	}
 	if err := writeFileAtomic(s.root, ".", leaseFile, raw); err != nil {
+		s.lease.HighWater = max(s.lease.HighWater, d.HighWater)
 		return err
 	}
 	s.lease = d
@@ -147,8 +150,12 @@ func (s *Store) leaseOpenLocked() error {
 // Acquire takes the area's lease for holder with a time to live of ttl on
 // the storage clock and returns its fresh epoch and expiry. A live lease of
 // another holder is a *LeasedError. A live lease of the same holder is
-// replaced with a new epoch, which fences the holder's earlier run (a
-// restarted holder re-acquires under its old name).
+// replaced with a new epoch, which fences the holder's earlier run: a
+// restarted holder re-acquires under its old name without waiting out the
+// TTL. The holder string is therefore the identity that may take over a
+// live lease, and any key holder can present it; holders must be names
+// only one writer uses (a ServerAgent's "<server>/<instance>", the
+// gateway's "gateway-restore/<job id>").
 func (s *Store) Acquire(holder string, ttl time.Duration) (uint64, time.Time, error) {
 	if holder == "" || len(holder) > MaxLeaseHolder || ttl < MinLeaseTTL || ttl > MaxLeaseTTL || ttl%time.Second != 0 {
 		return 0, time.Time{}, fmt.Errorf("%w: lease holder or ttl", ErrInvalid)

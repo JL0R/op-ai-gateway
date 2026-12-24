@@ -244,40 +244,63 @@ func TestAdminRetentionPatch(t *testing.T) {
 		}
 		return a
 	}
-	// Retention alone; an absent band is its default.
-	doGroupReq(t, env.srv, env.owner, http.MethodPatch, path, map[string]any{"retention_all_seconds": 3600, "retention_daily_seconds": 90 * 86400}, http.StatusNoContent, nil)
-	if a := get(); a.RetentionAllSeconds == nil || *a.RetentionAllSeconds != 3600 || a.RetentionHourlySeconds != nil ||
-		a.RetentionDailySeconds == nil || *a.RetentionDailySeconds != 90*86400 || a.QuotaBytes != 100 {
-		t.Fatalf("after the retention patch = %+v", a)
+	day := int64(86400)
+	band := func(v *int64) any {
+		if v == nil {
+			return nil
+		}
+		return *v
 	}
+	want := func(step string, quota int64, all, hourly, daily any) {
+		t.Helper()
+		a := get()
+		if a.QuotaBytes != quota || band(a.RetentionAllSeconds) != all || band(a.RetentionHourlySeconds) != hourly || band(a.RetentionDailySeconds) != daily {
+			t.Fatalf("%s: quota %d, retention %v %v %v; want %d, %v %v %v", step, a.QuotaBytes,
+				band(a.RetentionAllSeconds), band(a.RetentionHourlySeconds), band(a.RetentionDailySeconds), quota, all, hourly, daily)
+		}
+	}
+	// Retention alone; the absent hourly band stays (at its default).
+	doGroupReq(t, env.srv, env.owner, http.MethodPatch, path, map[string]any{"retention_all_seconds": 3600, "retention_daily_seconds": 90 * day}, http.StatusNoContent, nil)
+	want("retention patch", 100, int64(3600), nil, 90*day)
+	// One band: the absent ones keep their stored values (daily stays 90 d).
+	doGroupReq(t, env.srv, env.owner, http.MethodPatch, path, map[string]any{"retention_all_seconds": 7200}, http.StatusNoContent, nil)
+	want("one-band patch", 100, int64(7200), nil, 90*day)
+	// Validation runs on the merged bands: 60 d hourly is valid only below
+	// the stored 90 d daily band (the default daily band is 30 d).
+	doGroupReq(t, env.srv, env.owner, http.MethodPatch, path, map[string]any{"retention_hourly_seconds": 60 * day}, http.StatusNoContent, nil)
+	want("merged-valid patch", 100, int64(7200), 60*day, 90*day)
 	// Quota alone leaves the retention.
 	doGroupReq(t, env.srv, env.owner, http.MethodPatch, path, map[string]any{"quota_bytes": 5}, http.StatusNoContent, nil)
-	if a := get(); a.QuotaBytes != 5 || a.RetentionAllSeconds == nil {
-		t.Fatalf("after the quota patch = %+v", a)
-	}
-	// Both, with null restoring the defaults.
+	want("quota patch", 5, int64(7200), 60*day, 90*day)
+	// Both; null resets a band to its default, the others stay.
 	doGroupReq(t, env.srv, env.owner, http.MethodPatch, path, map[string]any{"quota_bytes": 6, "retention_all_seconds": nil}, http.StatusNoContent, nil)
-	if a := get(); a.QuotaBytes != 6 || a.RetentionAllSeconds != nil || a.RetentionDailySeconds != nil {
-		t.Fatalf("after the combined patch = %+v", a)
-	}
+	want("combined patch", 6, nil, 60*day, 90*day)
+
 	for _, body := range []map[string]any{
 		{"retention_all_seconds": -1},
-		{"retention_all_seconds": 7200, "retention_hourly_seconds": 3600},
-		{"retention_hourly_seconds": 7200, "retention_daily_seconds": 3600},
-		{"quota_bytes": 9, "retention_daily_seconds": 60}, // daily below the default hourly
+		{"retention_daily_seconds": 30 * day}, // below the stored 60 d hourly band
+		{"retention_daily_seconds": nil},      // the 30 d default, below it too
+		{"retention_all_seconds": 61 * day},   // above the stored hourly band
+		{"retention_hourly_seconds": 7200, "retention_all_seconds": 7201},
+		{"quota_bytes": 9, "retention_daily_seconds": 60},         // a valid quota with invalid bands
+		{"quota_bytes": 9, "retention_hourly_seconds": 100 * day}, // above the stored daily band
 	} {
 		if code := env.errCode(t, env.owner, http.MethodPatch, path, body, http.StatusBadRequest); code != "files.retention_invalid" {
 			t.Errorf("%v code = %q, want files.retention_invalid", body, code)
 		}
 	}
-	// Nothing was stored by a refused patch, the quota of a mixed one neither;
-	// a negative quota is refused before the retention is stored.
-	if code := env.errCode(t, env.owner, http.MethodPatch, path, map[string]any{"quota_bytes": -1, "retention_all_seconds": 60}, http.StatusBadRequest); code != "files.quota_invalid" {
-		t.Fatalf("negative quota with retention code = %q", code)
+	for _, body := range []map[string]any{
+		{"quota_bytes": -1, "retention_all_seconds": 60},
+		{},
+		{"quota_bytes": nil},
+	} {
+		if code := env.errCode(t, env.owner, http.MethodPatch, path, body, http.StatusBadRequest); code != "files.quota_invalid" {
+			t.Errorf("%v code = %q, want files.quota_invalid", body, code)
+		}
 	}
-	if a := get(); a.QuotaBytes != 6 || a.RetentionAllSeconds != nil || a.RetentionHourlySeconds != nil || a.RetentionDailySeconds != nil {
-		t.Fatalf("a refused patch changed the area: %+v", a)
-	}
+	// Nothing was stored by a refused patch: neither the quota of a mixed
+	// one nor the retention next to a negative quota.
+	want("after the refused patches", 6, nil, 60*day, 90*day)
 	env.errCode(t, env.stranger, http.MethodPatch, path, map[string]any{"retention_all_seconds": 60}, http.StatusForbidden)
 }
 

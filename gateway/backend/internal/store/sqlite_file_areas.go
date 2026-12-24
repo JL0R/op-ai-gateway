@@ -203,12 +203,35 @@ func (s *SQLStore) UpdateFileAreaQuota(ctx context.Context, id string, quota int
 		`update file_areas set quota_bytes = ?, updated_at = ? where id = ?`, quota, time.Now().UTC(), id)
 }
 
-// UpdateFileAreaRetention sets an area's retention bands in seconds; nil
-// restores a band's default.
-func (s *SQLStore) UpdateFileAreaRetention(ctx context.Context, id string, all, hourly, daily *int64) error {
-	return s.updateFileArea(ctx, "update file area retention", `
-		update file_areas set retention_all_seconds = ?, retention_hourly_seconds = ?, retention_daily_seconds = ?,
-		updated_at = ? where id = ?`, all, hourly, daily, time.Now().UTC(), id)
+// FileAreaSettings is an admin change of an area's settings; a nil field is
+// left unchanged.
+type FileAreaSettings struct {
+	QuotaBytes *int64
+	// Retention, when set, replaces the three retention bands.
+	Retention *FileAreaRetentionBands
+}
+
+// FileAreaRetentionBands are an area's retention bands in seconds; a nil
+// band is its default.
+type FileAreaRetentionBands struct {
+	AllSeconds, HourlySeconds, DailySeconds *int64
+}
+
+// UpdateFileAreaSettings applies an admin change of an area's quota and/or
+// retention in one statement: either all of it is stored or none.
+func (s *SQLStore) UpdateFileAreaSettings(ctx context.Context, id string, c FileAreaSettings) error {
+	q, args := "update file_areas set ", []any{}
+	if c.QuotaBytes != nil {
+		q += "quota_bytes = ?, "
+		args = append(args, *c.QuotaBytes)
+	}
+	if r := c.Retention; r != nil {
+		q += "retention_all_seconds = ?, retention_hourly_seconds = ?, retention_daily_seconds = ?, "
+		args = append(args, r.AllSeconds, r.HourlySeconds, r.DailySeconds)
+	}
+	q += "updated_at = ? where id = ?"
+	args = append(args, time.Now().UTC(), id)
+	return s.updateFileArea(ctx, "update file area settings", q, args...)
 }
 
 // RecordFileAreaUsage stores the usage a storage server last reported.

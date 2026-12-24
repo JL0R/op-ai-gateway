@@ -458,7 +458,7 @@ type API interface {
 	ListMyAreas(context.Context, string) ([]MyAreaDTO, error)
 	ListFileAreasAdmin(context.Context, auth.Token) ([]AdminFileAreaDTO, error)
 	SetFileAreaQuota(context.Context, auth.Token, string, int64) error
-	SetFileAreaRetention(context.Context, auth.Token, string, FileAreaRetention) error
+	PatchFileArea(context.Context, auth.Token, string, FileAreaPatch) error
 	SweepFileAreas(context.Context, time.Time, func(context.Context, AreaAccess) error) error
 	LiveFileAreas(context.Context) ([]store.FileArea, error)
 	MarkFileAreaCompacted(context.Context, string, time.Time) error

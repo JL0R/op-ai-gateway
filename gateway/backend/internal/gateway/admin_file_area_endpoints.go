@@ -8,23 +8,27 @@ import (
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/portal"
-	"slices"
 	"strings"
 )
 
 const pathAdminFilesAreas = "/api/admin/files/areas"
 
 // adminFileAreaPatchRequest is the body of the area PATCH: the quota and/or the
-// retention. The three retention fields are set together: once any of them is
-// in the body, an absent or null one is that band's default. A body with neither
-// a quota nor a retention field is an invalid quota, not "0 = unlimited".
+// retention bands, merged into the stored settings. An absent field leaves its
+// setting unchanged; a null retention band resets it to its default (a null
+// quota is absent). A body that changes nothing is an invalid quota, not "0 =
+// unlimited".
 type adminFileAreaPatchRequest struct {
 	QuotaBytes *int64 `json:"quota_bytes"`
 	portal.FileAreaRetention
 }
 
-// retentionKeys are the JSON names of the retention fields.
-var retentionKeys = []string{"retention_all_seconds", "retention_hourly_seconds", "retention_daily_seconds"}
+// retentionBand returns the patch of the retention band key in the raw body:
+// absent leaves the band, null or a value sets it.
+func retentionBand(keys map[string]json.RawMessage, key string, v *int64) portal.RetentionBandPatch {
+	_, set := keys[key]
+	return portal.RetentionBandPatch{Set: set, Seconds: v}
+}
 
 // handleAdminFileAreas backs GET /api/admin/files/areas: every area, soft-deleted
 // ones included, with owners, servers and sizes only. It needs the admin scope and is
@@ -49,7 +53,7 @@ func (s *Server) handleAdminFileAreas(w http.ResponseWriter, r *http.Request) {
 
 // handleAdminFileAreaItem backs PATCH /api/admin/files/areas/{id} ({"quota_bytes",
 // "retention_all_seconds", "retention_hourly_seconds", "retention_daily_seconds"}).
-// Both parts are checked before either is stored.
+// Everything is checked before anything is stored, and it is stored at once.
 func (s *Server) handleAdminFileAreaItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, "admin")
 	if !ok {
@@ -75,22 +79,15 @@ func (s *Server) handleAdminFileAreaItem(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	_ = json.Unmarshal(raw, &keys) // raw is a JSON object: it decoded into req
-	hasRetention := slices.ContainsFunc(retentionKeys, func(k string) bool { _, ok := keys[k]; return ok })
-	if (req.QuotaBytes == nil && !hasRetention) || (req.QuotaBytes != nil && *req.QuotaBytes < 0) {
-		writeFilesError(w, portal.ErrFilesQuotaInvalid)
+	patch := portal.FileAreaPatch{
+		QuotaBytes:    req.QuotaBytes,
+		AllSeconds:    retentionBand(keys, "retention_all_seconds", req.AllSeconds),
+		HourlySeconds: retentionBand(keys, "retention_hourly_seconds", req.HourlySeconds),
+		DailySeconds:  retentionBand(keys, "retention_daily_seconds", req.DailySeconds),
+	}
+	if err := s.Portal.PatchFileArea(r.Context(), token, id, patch); err != nil {
+		writeFilesError(w, err)
 		return
-	}
-	if hasRetention {
-		if err := s.Portal.SetFileAreaRetention(r.Context(), token, id, req.FileAreaRetention); err != nil {
-			writeFilesError(w, err)
-			return
-		}
-	}
-	if req.QuotaBytes != nil {
-		if err := s.Portal.SetFileAreaQuota(r.Context(), token, id, *req.QuotaBytes); err != nil {
-			writeFilesError(w, err)
-			return
-		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

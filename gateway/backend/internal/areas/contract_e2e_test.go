@@ -191,6 +191,19 @@ func (s *storeServer) client(t *testing.T, secret string) *Client {
 	return s.clientWith(t, secret, http.DefaultTransport)
 }
 
+// systemClient is the gateway's own client of the area as an exclusive
+// area: the access its lease breaks and compactions run with.
+func (s *storeServer) systemClient(t *testing.T, secret string) *Client {
+	acc := s.access(secret)
+	acc.Exclusive, acc.System = true, true
+	c := New(Options{
+		Resolve: func(context.Context, string) (Access, error) { return acc, nil },
+		HTTP:    func(Target) *http.Client { return &http.Client{} },
+	})
+	t.Cleanup(c.Close)
+	return c
+}
+
 func (s *storeServer) transport(secret string) *transport {
 	return newTransport(s.access(secret), &http.Client{})
 }
@@ -529,7 +542,7 @@ func TestAreaStoreContract(t *testing.T) {
 	})
 	t.Run("exclusive_lease_and_marks", func(t *testing.T) {
 		srv := newContractServer(t, bin, "-exclusive")
-		admin := srv.client(t, contractAdmin)
+		admin := srv.systemClient(t, contractAdmin)
 		if _, err := admin.Write(ctx, contractAreaID, "/v/a.bin", bytes.NewReader([]byte("a")), WriteOptions{}); !errors.Is(err, ErrLeased) {
 			t.Fatalf("write without a lease: %v, want ErrLeased", err)
 		}
@@ -552,6 +565,9 @@ func TestAreaStoreContract(t *testing.T) {
 		if _, err := admin.RenewLease(ctx, contractAreaID, l.Epoch); err != nil {
 			t.Fatalf("renew after the restart: %v", err)
 		}
+		if _, err := srv.client(t, contractAdmin).BreakLease(ctx, contractAreaID); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("break by a user caller: %v, want ErrReadOnly", err)
+		}
 		broken, err := admin.BreakLease(ctx, contractAreaID)
 		if err != nil || broken <= l.Epoch {
 			t.Fatalf("break: %d %v", broken, err)
@@ -570,13 +586,21 @@ func TestAreaStoreContract(t *testing.T) {
 		// Marks: one named at the first state, one auto at the head. Far in
 		// the future the auto mark is outside the retention and goes; the
 		// named one and its state stay.
-		mark := func(seq uint64, kind string) {
-			body := fmt.Sprintf(`{"seq":%d,"kind":%q,"state":"clean","label_sealed":"opaque"}`, seq, kind)
+		putMark := func(seq uint64, kind string, epoch uint64) error {
+			body := fmt.Sprintf(`{"seq":%d,"kind":%q,"state":"clean","label_sealed":"opaque","epoch":%d}`, seq, kind, epoch)
 			resp, err := srv.transport(contractRW).do(ctx, http.MethodPost, "/snapshots", []byte(body), ctypeJSON)
-			if err != nil {
+			if err == nil {
+				discard(resp)
+			}
+			return err
+		}
+		mark := func(seq uint64, kind string) {
+			if err := putMark(seq, kind, next.Epoch); err != nil {
 				t.Fatalf("put mark: %v", err)
 			}
-			discard(resp)
+		}
+		if err := putMark(1, MarkNamed, broken); !errors.Is(err, ErrLeased) {
+			t.Fatalf("mark with a fenced epoch: %v, want ErrLeased (area.fenced)", err)
 		}
 		mark(1, MarkNamed)
 		if _, err := admin.Write(WithLeaseEpoch(ctx, next.Epoch), contractAreaID, "/v/a.bin", bytes.NewReader([]byte("second")), WriteOptions{BaseVersion: "*"}); err != nil {
@@ -590,6 +614,29 @@ func TestAreaStoreContract(t *testing.T) {
 		marks, err := admin.Marks(ctx, contractAreaID)
 		if err != nil || len(marks) != 2 || marks[0].Kind != MarkNamed || marks[0].LabelSealed != "opaque" || marks[1].Seq != 2 {
 			t.Fatalf("marks: %+v %v", marks, err)
+		}
+		// The generation over the wire: a compact request or checkpoint
+		// planned at an older one is refused; a conditional delete of a mark
+		// changed since is a no-op.
+		atp := srv.transport(contractAdmin)
+		_, gen, err := atp.marks(ctx)
+		if err != nil || gen == nil || *gen != 2 {
+			t.Fatalf("marks generation %v %v, want 2 (two marks put)", gen, err)
+		}
+		stale := *gen - 1
+		if err := atp.compact(ctx, 0, nil, &stale); !errors.Is(err, errMarksChanged) {
+			t.Fatalf("compact at an older marks generation: %v, want errMarksChanged", err)
+		}
+		if err := atp.putCheckpoint(ctx, 2, []byte("never stored"), &stale); !errors.Is(err, errMarksChanged) {
+			t.Fatalf("checkpoint at an older marks generation: %v, want errMarksChanged", err)
+		}
+		changed := marks[1]
+		changed.Time = changed.Time.Add(-time.Second)
+		if err := atp.deleteMark(ctx, changed); err != nil {
+			t.Fatal(err)
+		}
+		if again, err := admin.Marks(ctx, contractAreaID); err != nil || len(again) != 2 {
+			t.Fatalf("a conditional delete of a changed mark removed it: %+v %v", again, err)
 		}
 		res, err := admin.Compact(ctx, contractAreaID, time.Now().Add(1000*time.Hour), shortRetention)
 		if err != nil {

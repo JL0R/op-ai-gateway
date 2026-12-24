@@ -166,7 +166,7 @@ func (rt *areaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 
 // areasAccess turns the portal's resolution of an area into the area
 // client's, writable as the resolver decided for this call.
-func areasAccess(a portal.AreaAccess, writable bool) areas.Access {
+func areasAccess(a portal.AreaAccess, writable, system bool) areas.Access {
 	return areas.Access{
 		AreaID: a.Area.ID,
 		Keys:   a.Keys,
@@ -174,7 +174,9 @@ func areasAccess(a portal.AreaAccess, writable bool) areas.Access {
 			BaseURL: a.Target.BaseURL, ServerName: a.Target.ServerName,
 			Secret: a.Target.Secret, TLS: a.Target.TLS,
 		},
-		Writable: writable,
+		Writable:  writable,
+		Exclusive: a.Area.Mode == portal.AreaModeExclusive,
+		System:    system,
 	}
 }
 
@@ -202,7 +204,7 @@ func (s *Server) resolveArea(ctx context.Context, areaID string) (areas.Access, 
 	if err != nil {
 		return areas.Access{}, err
 	}
-	return areasAccess(a, writable), nil
+	return areasAccess(a, writable, caller.System), nil
 }
 
 // CompactFileArea compacts one area as the system with its retention r; the
@@ -231,5 +233,5 @@ func (s *Server) PurgeFileArea(ctx context.Context, a portal.AreaAccess) error {
 		return areas.ErrUnavailable
 	}
 	ctx = withAreaCaller(ctx, portal.AreaCaller{System: true})
-	return s.Areas.Purge(ctx, areasAccess(a, true))
+	return s.Areas.Purge(ctx, areasAccess(a, true, true))
 }

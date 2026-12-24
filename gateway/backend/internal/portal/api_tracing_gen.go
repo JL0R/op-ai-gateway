@@ -3263,6 +3263,18 @@ func (_d *APIWithTracing) OpenMcpBlob(i1 int, ba1 []byte) (ba2 []byte, err error
 	return _d.API.OpenMcpBlob(i1, ba1)
 }
 
+func (_d *APIWithTracing) PatchFileArea(ctx context.Context, t1 auth.Token, s1 string, f1 FileAreaPatch) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PatchFileArea")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PatchFileArea(ctx, t1, s1, f1)
+}
+
 func (_d *APIWithTracing) PersistOAuthClient(ctx context.Context, o1 routing.OAuthClient) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PersistOAuthClient")
 	defer span.End()
@@ -4642,18 +4654,6 @@ func (_d *APIWithTracing) SetFileAreaQuota(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.SetFileAreaQuota(ctx, t1, s1, i1)
-}
-
-func (_d *APIWithTracing) SetFileAreaRetention(ctx context.Context, t1 auth.Token, s1 string, f1 FileAreaRetention) (err error) {
-	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetFileAreaRetention")
-	defer span.End()
-	defer func() {
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-		}
-	}()
-	return _d.API.SetFileAreaRetention(ctx, t1, s1, f1)
 }
 
 func (_d *APIWithTracing) SetFileProjectMemberRole(ctx context.Context, s1 string, s2 string, s3 string, s4 string) (f1 FileProjectDTO, err error) {

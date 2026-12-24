@@ -67,6 +67,8 @@ const (
 	codeLeased            = "area.leased"
 	codeFenced            = "area.fenced"
 	codeSnapshotLimit     = "area.snapshot_limit"
+	codeNotExclusive      = "area.not_exclusive"
+	codeMarksChanged      = "area.marks_changed"
 )
 
 var statusByCode = map[string]int{
@@ -92,6 +94,8 @@ var statusByCode = map[string]int{
 	codeLeased:            http.StatusConflict,
 	codeFenced:            http.StatusConflict,
 	codeSnapshotLimit:     http.StatusConflict,
+	codeNotExclusive:      http.StatusConflict,
+	codeMarksChanged:      http.StatusConflict,
 }
 
 // keyGrant is one key of an area: the SHA-256 of its secret and its access.

@@ -8,15 +8,21 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 )
 
 // Storage codes of the exclusive lease.
 const (
-	codeLeased = "area.leased"
-	codeFenced = "area.fenced"
+	codeLeased       = "area.leased"
+	codeFenced       = "area.fenced"
+	codeMarksChanged = "area.marks_changed"
 )
+
+// errMarksChanged is a compaction step refused because the area's snapshot
+// marks changed since the compaction was planned; the next run plans again.
+var errMarksChanged = errors.New("areas: snapshot marks changed since the compaction was planned")
 
 // Lease is an exclusive area's lease: its holder (opaque), its fencing epoch
 // and its expiry on the storage server's clock. Holder is "" and ExpiresAt
@@ -135,13 +141,19 @@ func (c *Client) ReleaseLease(ctx context.Context, areaID string, epoch uint64) 
 }
 
 // BreakLease ends any lease of the area and returns the new epoch, which has
-// no holder: the old holder's appends are refused from now on. It needs the
-// area's admin key (the gateway's own).
+// no holder: the old holder's appends are refused from now on. Only the
+// gateway itself (a system caller: its jobs and an operator's explicit admin
+// action routed through them) may break a lease; any other caller is
+// ErrReadOnly, whatever its write access.
 func (c *Client) BreakLease(ctx context.Context, areaID string) (uint64, error) {
-	tp, err := c.leaseTransport(ctx, areaID, true)
+	acc, err := c.resolve(ctx, areaID)
 	if err != nil {
 		return 0, err
 	}
+	if !acc.System || !acc.Writable {
+		return 0, ErrReadOnly
+	}
+	tp := newTransport(acc, c.o.HTTP(acc.Target))
 	resp, err := tp.do(ctx, http.MethodPost, "/lease/break", nil, "")
 	if err != nil {
 		return 0, err
@@ -172,33 +184,42 @@ func (c *Client) Marks(ctx context.Context, areaID string) ([]Mark, error) {
 	if err != nil {
 		return nil, err
 	}
-	return tp.marks(ctx)
+	marks, _, err := tp.marks(ctx)
+	return marks, err
 }
 
 // maxMarksResponse bounds the marks answer: the storage server's 10,000
 // marks with a 4 KiB label each, in JSON.
 const maxMarksResponse = 64 << 20
 
-// marks lists the area's snapshot marks. A storage server that predates
-// them answers the route with 404 area.not_found: it holds no marks.
-func (tp *transport) marks(ctx context.Context) ([]Mark, error) {
+// marks lists the area's snapshot marks and their generation, which every
+// change of the marks raises. A storage server that predates them answers
+// the route with 404 area.not_found: it holds no marks (generation nil, so
+// no request carries a precondition that server would not know).
+func (tp *transport) marks(ctx context.Context) ([]Mark, *uint64, error) {
 	resp, err := tp.do(ctx, http.MethodGet, "/snapshots", nil, "")
 	var se *storageError
 	if errors.As(err, &se) && se.status == http.StatusNotFound && se.code == "area.not_found" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out struct {
-		Snapshots []Mark `json:"snapshots"`
+		Snapshots  []Mark `json:"snapshots"`
+		Generation uint64 `json:"generation"`
 	}
-	return out.Snapshots, decodeBody(resp, maxMarksResponse, &out)
+	if err := decodeBody(resp, maxMarksResponse, &out); err != nil {
+		return nil, nil, err
+	}
+	return out.Snapshots, &out.Generation, nil
 }
 
-// deleteMark removes the mark at seq (admin; absent is fine).
-func (tp *transport) deleteMark(ctx context.Context, seq uint64) error {
-	resp, err := tp.do(ctx, http.MethodDelete, "/snapshots/"+strconv.FormatUint(seq, 10), nil, "")
+// deleteMark removes the auto mark m (admin; absent is fine) only while it
+// is still m: a mark promoted to named or replaced since it was listed stays.
+func (tp *transport) deleteMark(ctx context.Context, m Mark) error {
+	q := url.Values{"kind": {m.Kind}, "time": {m.Time.UTC().Format(time.RFC3339Nano)}}
+	resp, err := tp.do(ctx, http.MethodDelete, "/snapshots/"+strconv.FormatUint(m.Seq, 10)+"?"+q.Encode(), nil, "")
 	if err != nil {
 		return err
 	}

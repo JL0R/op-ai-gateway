@@ -587,32 +587,10 @@ func (s *Service) adminServerName(ctx context.Context, names map[string]string, 
 }
 
 // SetFileAreaQuota sets an area's quota (0 = unlimited; admin scope) and pushes the
-// new limit to its storage server.
+// owning storage server a new transfer document. It is PatchFileArea with the
+// quota alone.
 func (s *Service) SetFileAreaQuota(ctx context.Context, principal auth.Token, id string, quota int64) error {
-	if !isAdmin(principal) {
-		return ErrPrincipalForbidden
-	}
-	if quota < 0 {
-		return ErrFilesQuotaInvalid
-	}
-	if s.fileAreas == nil {
-		return ErrFilesNotFound
-	}
-	area, err := s.fileAreas.FileAreaByID(ctx, id)
-	if errors.Is(err, storeerr.ErrNotFound) {
-		return ErrFilesNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if err := s.fileAreas.UpdateFileAreaQuota(ctx, id, quota); err != nil {
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return ErrFilesNotFound
-		}
-		return err
-	}
-	s.transferDocumentChanged(area.StorageServerID)
-	return nil
+	return s.PatchFileArea(ctx, principal, id, FileAreaPatch{QuotaBytes: &quota})
 }
 
 // The default retention of an area, in seconds: every state for 24 h, then
@@ -666,23 +644,77 @@ func (r FileAreaRetention) valid() bool {
 	return hourly >= all && daily >= hourly
 }
 
-// SetFileAreaRetention sets an area's retention (admin scope). A band that is
-// negative, or bands that would make the hourly band shorter than the all band
-// or the daily band shorter than the hourly one (defaults filled in), are
-// ErrFilesRetentionInvalid. The files loop's next compaction of the area uses it.
-func (s *Service) SetFileAreaRetention(ctx context.Context, principal auth.Token, id string, r FileAreaRetention) error {
+// RetentionBandPatch is one retention band of an area patch: Set false
+// leaves the band unchanged; Set true stores Seconds, nil resetting the band
+// to its default.
+type RetentionBandPatch struct {
+	Set     bool
+	Seconds *int64
+}
+
+// FileAreaPatch is an admin change of an area: its quota (nil: unchanged)
+// and its retention bands, each merged into the stored ones.
+type FileAreaPatch struct {
+	QuotaBytes                              *int64
+	AllSeconds, HourlySeconds, DailySeconds RetentionBandPatch
+}
+
+func (p FileAreaPatch) changesRetention() bool {
+	return p.AllSeconds.Set || p.HourlySeconds.Set || p.DailySeconds.Set
+}
+
+// PatchFileArea applies an admin change of an area's quota and/or retention
+// (admin scope). The retention bands are merged into the stored ones and the
+// merged triple is validated: a band that is negative or beyond 100 years, or
+// bands that would make the hourly band shorter than the all band or the
+// daily band shorter than the hourly one (defaults filled in), are
+// ErrFilesRetentionInvalid; a negative quota, or a patch that changes
+// nothing, is ErrFilesQuotaInvalid. Everything is checked before anything is
+// stored, and quota and retention are stored in one store call, so a refused
+// or failed patch changes nothing. A changed quota pushes the owning storage
+// server a new transfer document; the files loop's next compaction of the
+// area uses the retention.
+func (s *Service) PatchFileArea(ctx context.Context, principal auth.Token, id string, p FileAreaPatch) error {
 	if !isAdmin(principal) {
 		return ErrPrincipalForbidden
 	}
-	if !r.valid() {
-		return ErrFilesRetentionInvalid
+	if (p.QuotaBytes == nil && !p.changesRetention()) || (p.QuotaBytes != nil && *p.QuotaBytes < 0) {
+		return ErrFilesQuotaInvalid
 	}
 	if s.fileAreas == nil {
 		return ErrFilesNotFound
 	}
-	err := s.fileAreas.UpdateFileAreaRetention(ctx, id, r.AllSeconds, r.HourlySeconds, r.DailySeconds)
+	area, err := s.fileAreas.FileAreaByID(ctx, id)
 	if errors.Is(err, storeerr.ErrNotFound) {
 		return ErrFilesNotFound
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	change := store.FileAreaSettings{QuotaBytes: p.QuotaBytes}
+	if p.changesRetention() {
+		r := FileAreaRetentionOf(area)
+		for _, b := range []struct {
+			patch RetentionBandPatch
+			band  **int64
+		}{{p.AllSeconds, &r.AllSeconds}, {p.HourlySeconds, &r.HourlySeconds}, {p.DailySeconds, &r.DailySeconds}} {
+			if b.patch.Set {
+				*b.band = b.patch.Seconds
+			}
+		}
+		if !r.valid() {
+			return ErrFilesRetentionInvalid
+		}
+		change.Retention = &store.FileAreaRetentionBands{AllSeconds: r.AllSeconds, HourlySeconds: r.HourlySeconds, DailySeconds: r.DailySeconds}
+	}
+	if err := s.fileAreas.UpdateFileAreaSettings(ctx, id, change); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return ErrFilesNotFound
+		}
+		return err
+	}
+	if p.QuotaBytes != nil {
+		s.transferDocumentChanged(area.StorageServerID)
+	}
+	return nil
 }

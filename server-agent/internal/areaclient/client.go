@@ -58,16 +58,19 @@ var (
 	// ErrLeased is an acquire while another holder's lease is live; the
 	// error is a *LeasedError.
 	ErrLeased = errors.New("areaclient: area is leased by another holder")
-	// ErrFenced is an append to an exclusive area, or a renew, whose epoch
-	// is not the current lease's or whose lease expired, was released or
-	// was broken: the writer lost the lease.
+	// ErrFenced is an append or snapshot mark to an exclusive area, or a
+	// renew, whose epoch is not the current lease's or whose lease expired,
+	// was released or was broken: the writer lost the lease.
 	ErrFenced = errors.New("areaclient: lease epoch is not current")
+	// ErrNotExclusive is a snapshot mark on a shared (not exclusive) area.
+	ErrNotExclusive = errors.New("areaclient: area is not exclusive")
 )
 
 // Storage codes the client tells apart.
 const (
-	codeLeased = "area.leased"
-	codeFenced = "area.fenced"
+	codeLeased       = "area.leased"
+	codeFenced       = "area.fenced"
+	codeNotExclusive = "area.not_exclusive"
 )
 
 // StorageError is a refusal of the storage listener: its status, its {"code"}
@@ -205,6 +208,8 @@ func kindFor(status int, code string) error {
 		return ErrLeased
 	case status == http.StatusConflict && code == codeFenced:
 		return ErrFenced
+	case status == http.StatusConflict && code == codeNotExclusive:
+		return ErrNotExclusive
 	}
 	return ErrUnavailable
 }

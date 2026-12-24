@@ -118,10 +118,12 @@ type entryRef struct {
 }
 
 // compactRequest truncates the journal through a checkpoint's seq (0: no
-// truncation) and drops entries.
+// truncation) and drops entries, on an area with snapshot marks only while
+// they are still at the generation the compaction was planned at.
 type compactRequest struct {
 	TruncateThroughSeq uint64     `json:"truncate_through_seq"`
 	Drop               []entryRef `json:"drop"`
+	MarksGeneration    *uint64    `json:"marks_generation,omitempty"`
 }
 
 type chunkInfo struct {

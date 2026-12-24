@@ -22,7 +22,7 @@ type fileAreaStore interface {
 	FileAreasOnServer(ctx context.Context, serverID string) ([]FileArea, error)
 	AllFileAreas(ctx context.Context) ([]FileArea, error)
 	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
-	UpdateFileAreaRetention(ctx context.Context, id string, all, hourly, daily *int64) error
+	UpdateFileAreaSettings(ctx context.Context, id string, c FileAreaSettings) error
 	RecordFileAreaUsage(ctx context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error
 	MarkFileAreaCompacted(ctx context.Context, id string, at time.Time) error
 	SoftDeleteFileArea(ctx context.Context, id string, at time.Time) error
@@ -106,23 +106,32 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 		got.UsageAt == nil || !got.UsageAt.Equal(at) || got.LastCompactedAt == nil || !got.LastCompactedAt.Equal(at) {
 		t.Fatalf("after updates = %+v", got)
 	}
-	// Retention: set every band, then back to the defaults (NULL).
-	if err := s.UpdateFileAreaRetention(ctx, "far_1", int64p(60), int64p(0), nil); err != nil {
+	// Settings: the retention alone leaves the quota; every band set, then
+	// back to the defaults (NULL); quota and retention in one change.
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{Retention: &FileAreaRetentionBands{
+		AllSeconds: int64p(60), HourlySeconds: int64p(0),
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = s.FileAreaByID(ctx, "far_1")
 	if got.RetentionAllSeconds == nil || *got.RetentionAllSeconds != 60 || got.RetentionHourlySeconds == nil ||
-		*got.RetentionHourlySeconds != 0 || got.RetentionDailySeconds != nil {
-		t.Fatalf("retention after update = %v %v %v", got.RetentionAllSeconds, got.RetentionHourlySeconds, got.RetentionDailySeconds)
+		*got.RetentionHourlySeconds != 0 || got.RetentionDailySeconds != nil || got.QuotaBytes != 5000 {
+		t.Fatalf("retention after update = %v %v %v, quota %d", got.RetentionAllSeconds, got.RetentionHourlySeconds, got.RetentionDailySeconds, got.QuotaBytes)
 	}
-	if err := s.UpdateFileAreaRetention(ctx, "far_1", nil, nil, nil); err != nil {
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{QuotaBytes: int64p(7000)}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ = s.FileAreaByID(ctx, "far_1"); got.RetentionAllSeconds != nil || got.RetentionHourlySeconds != nil || got.RetentionDailySeconds != nil {
-		t.Fatalf("retention after reset = %v %v %v", got.RetentionAllSeconds, got.RetentionHourlySeconds, got.RetentionDailySeconds)
+	if got, _ = s.FileAreaByID(ctx, "far_1"); got.QuotaBytes != 7000 || got.RetentionAllSeconds == nil || *got.RetentionAllSeconds != 60 {
+		t.Fatalf("a quota change touched the retention: %+v", got)
+	}
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{QuotaBytes: int64p(5000), Retention: &FileAreaRetentionBands{}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = s.FileAreaByID(ctx, "far_1"); got.RetentionAllSeconds != nil || got.RetentionHourlySeconds != nil || got.RetentionDailySeconds != nil || got.QuotaBytes != 5000 {
+		t.Fatalf("retention after reset = %v %v %v, quota %d", got.RetentionAllSeconds, got.RetentionHourlySeconds, got.RetentionDailySeconds, got.QuotaBytes)
 	}
 	for name, err := range map[string]error{
-		"retention": s.UpdateFileAreaRetention(ctx, "far_nope", nil, nil, nil),
+		"settings":  s.UpdateFileAreaSettings(ctx, "far_nope", FileAreaSettings{}),
 		"quota":     s.UpdateFileAreaQuota(ctx, "far_nope", 1),
 		"usage":     s.RecordFileAreaUsage(ctx, "far_nope", 1, 1, 1, at),
 		"compacted": s.MarkFileAreaCompacted(ctx, "far_nope", at),

@@ -139,9 +139,14 @@ func (m *MemoryFileAreaStore) UpdateFileAreaQuota(_ context.Context, id string, 
 	return m.mutate(id, func(a *FileArea) { a.QuotaBytes, a.UpdatedAt = quota, time.Now().UTC() })
 }
 
-func (m *MemoryFileAreaStore) UpdateFileAreaRetention(_ context.Context, id string, all, hourly, daily *int64) error {
+func (m *MemoryFileAreaStore) UpdateFileAreaSettings(_ context.Context, id string, c FileAreaSettings) error {
 	return m.mutate(id, func(a *FileArea) {
-		a.RetentionAllSeconds, a.RetentionHourlySeconds, a.RetentionDailySeconds = copyInt64Ptr(all), copyInt64Ptr(hourly), copyInt64Ptr(daily)
+		if c.QuotaBytes != nil {
+			a.QuotaBytes = *c.QuotaBytes
+		}
+		if r := c.Retention; r != nil {
+			a.RetentionAllSeconds, a.RetentionHourlySeconds, a.RetentionDailySeconds = copyInt64Ptr(r.AllSeconds), copyInt64Ptr(r.HourlySeconds), copyInt64Ptr(r.DailySeconds)
+		}
 		a.UpdatedAt = time.Now().UTC()
 	})
 }
