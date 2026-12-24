@@ -213,7 +213,8 @@ func TestAgentRelayDial503PassesTheReason(t *testing.T) {
 
 // TestAgentRelayStopInstance404IsSuccess: DELETE /c/<id>/u/<key> is 204 on
 // success; an instance the router no longer knows (404, instance_not_found)
-// is stopped already; a 503 is unavailable.
+// is stopped already; a 503 is unavailable; a 404 for an unknown container
+// is no confirmed stop.
 func TestAgentRelayStopInstance404IsSuccess(t *testing.T) {
 	s, _, stub := newAgentRelayEnv(t)
 	relay := agentRelay{s: s}
@@ -237,6 +238,18 @@ func TestAgentRelayStopInstance404IsSuccess(t *testing.T) {
 	}
 	if len(deletes) < 2 || deletes[0] != "/c/ctr_agent/u/abc123" {
 		t.Fatalf("deletes = %v", deletes)
+	}
+	stub.mu.Lock()
+	stub.deleteStatus, stub.deleteReason = http.StatusServiceUnavailable, "final_push_failed"
+	stub.mu.Unlock()
+	if err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.As(err, &un) || un.Reason != "final_push_failed" {
+		t.Fatalf("503 final_push_failed = %v", err)
+	}
+	stub.mu.Lock()
+	stub.deleteStatus, stub.deleteReason = http.StatusNotFound, ""
+	stub.mu.Unlock()
+	if err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.Is(err, mcpgw.ErrContainerNotFound) {
+		t.Fatalf("404 for an unknown container = %v, want ErrContainerNotFound", err)
 	}
 }
 

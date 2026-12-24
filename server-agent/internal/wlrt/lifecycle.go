@@ -364,6 +364,7 @@ func (r *Runtime) beginStart(c *ctr) {
 	job := startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, spec: spec, stdio: isStdio(spec), progress: progress, policy: r.policyMounts}
 	if areas, wait := c.areaSpecs, c.areaWait; len(areas) > 0 {
 		c.areaWait = nil
+		parent, key := c.parent, c.key
 		job.areas = func(ctx context.Context) (*instanceAreas, error) {
 			if wait != nil {
 				select {
@@ -374,7 +375,7 @@ func (r *Runtime) beginStart(c *ctr) {
 			}
 			syncing(true)
 			defer syncing(false)
-			return r.openAreas(ctx, id, areas)
+			return r.openAreas(ctx, id, parent, key, areas)
 		}
 		job.mounts = r.o.areaMounts
 	}
@@ -520,7 +521,7 @@ func reasonOf(err error) string {
 func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	if c.gen != gen {
 		res.closeStderr()
-		r.dropAreas(res.areas)
+		r.dropAreas(res.areas, res.dockerID)
 		return
 	}
 	c.busy = false
@@ -631,7 +632,10 @@ func (r *Runtime) beginStop(c *ctr, why stopWhy) {
 	d, id, dockerID := r.o.Docker, c.id, c.dockerID
 	network := docker.NetworkPrefix + c.id
 	areas := c.areaSet
-	closeAreas := func(ctx context.Context) { r.closeAreas(ctx, areas) }
+	if areas != nil {
+		areas.setContainer(dockerID)
+	}
+	closeAreas := func(ctx context.Context, stopped bool) { r.closeAreas(ctx, areas, stopped) }
 	r.goDocker(func(ctx context.Context) func() {
 		err := stopPipeline(ctx, d, id, dockerID, network, closeAreas)
 		return func() { r.stopDone(c, gen, err) }
@@ -640,20 +644,41 @@ func (r *Runtime) beginStop(c *ctr, why stopWhy) {
 
 // stopPipeline stops the container, lets the area working copies make
 // their final push (closeAreas) while nothing writes to them any more, and
-// only then removes the container and sweeps the id's leftovers.
-func stopPipeline(ctx context.Context, d dockerAPI, id, dockerID, network string, closeAreas func(ctx context.Context)) error {
+// only then removes the container and sweeps the id's leftovers. The copies
+// never push while the container may still write: a stop that fails is
+// followed by a kill, and when that fails too, the push waits for the
+// removal; a container that is not even removed leaves the copies pending
+// (closeAreas with stopped false), pushed once it is gone.
+func stopPipeline(ctx context.Context, d dockerAPI, id, dockerID, network string, closeAreas func(ctx context.Context, stopped bool)) error {
 	var first error
 	keep := func(err error) {
 		if err != nil && first == nil && docker.ReasonOf(err) != docker.ReasonNotFound {
 			first = err
 		}
 	}
-	if dockerID != "" {
-		keep(d.Stop(ctx, dockerID, stopGrace))
+	gone := func(err error) bool { return err == nil || docker.ReasonOf(err) == docker.ReasonNotFound }
+	stopped := dockerID == ""
+	if !stopped {
+		// A stop or kill that fails is not an error of its own: the removal
+		// below decides whether anything is left over.
+		stopped = gone(d.Stop(ctx, dockerID, stopGrace))
+		if !stopped {
+			stopped = gone(d.Kill(ctx, dockerID))
+		}
 	}
-	closeAreas(ctx)
+	if stopped {
+		closeAreas(ctx, true)
+	}
 	if dockerID != "" {
-		keep(d.Remove(ctx, dockerID))
+		err := d.Remove(ctx, dockerID)
+		keep(err)
+		if !stopped && gone(err) {
+			stopped = true
+			closeAreas(ctx, true)
+		}
+	}
+	if !stopped {
+		closeAreas(ctx, false)
 	}
 	keep(sweep(ctx, d, id, network))
 	return first
@@ -667,7 +692,7 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 	if c.parent != "" {
 		c.removed = true // an instance that stopped is gone: its environment is not kept
 	}
-	c.areaSet = nil // the copies made their final push in the pipeline
+	c.areaSet = nil // the copies made their final push in the pipeline, or retry it on their own
 	image := c.runningImage
 	c.dockerID, c.runningHash, c.runningImage, c.hostPort = "", "", "", 0
 	c.runningStdio, c.stdioUsed = false, false

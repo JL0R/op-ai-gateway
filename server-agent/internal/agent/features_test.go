@@ -1400,6 +1400,12 @@ func TestAreaSyncFeatureNeedsAreasDir(t *testing.T) {
 	if capabilitiesIndex(config.Config{WorkloadAreasDir: "/srv/work"}) != 16 {
 		t.Error("the workload areas dir is not bit 16")
 	}
+	prev := capabilitiesGOOS
+	capabilitiesGOOS = "windows"
+	t.Cleanup(func() { capabilitiesGOOS = prev })
+	if has(config.Config{WorkloadAreasDir: `C:\op\work`}) {
+		t.Error("a Windows agent declares area_sync")
+	}
 	if Version != "0.41.0" {
 		t.Errorf("Version = %q", Version)
 	}

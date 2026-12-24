@@ -289,14 +289,39 @@ func (r *Runtime) instanceStatuses() map[string][]instanceStatus {
 		}
 		out[c.parent] = append(out[c.parent], in)
 	}
+	// An instance whose copies still wait for their final push is reported
+	// with sync final_push_failed, as stopped once it is gone.
+	for _, ia := range r.areas.pendingSets() {
+		if ia.parent == "" {
+			continue
+		}
+		listed := false
+		for i := range out[ia.parent] {
+			if out[ia.parent][i].key == ia.key {
+				out[ia.parent][i].sync, listed = codeFinalPushFailed, true
+			}
+		}
+		if !listed {
+			out[ia.parent] = append(out[ia.parent], instanceStatus{key: ia.key, state: StateStopped, sync: codeFinalPushFailed})
+		}
+	}
 	for _, l := range out {
 		sort.Slice(l, func(i, j int) bool { return l[i].key < l[j].key })
 	}
 	return out
 }
 
+// finalPushOutcome is a stop's answer for instance iid: ok, unless its area
+// working copies still wait for their final push.
+func (r *Runtime) finalPushOutcome(iid string, ok error) error {
+	if r.areas.pendingFor(iid) {
+		return ErrUnavailable{Reason: ReasonFinalPushFailed}
+	}
+	return ok
+}
+
 type instanceStatus struct {
-	key, state         string
+	key, state, sync   string
 	lastUsed           time.Time
 	cpuNanos, memBytes uint64
 }
@@ -306,6 +331,9 @@ type instanceStatus struct {
 // container and network are removed, and the call returns once the instance is
 // gone from the table. ErrNotFound: there is no such instance (a second call
 // after the first finished). An instance already on its way out is waited for.
+// An instance whose area working copies could not make their final push yet
+// is ErrUnavailable final_push_failed instead, gone or not: the caller must
+// not take its stop as the end of the copies.
 func (r *Runtime) StopInstance(ctx context.Context, id, key string) error {
 	iid := InstanceID(id, key)
 	gone := make(chan struct{})
@@ -327,11 +355,11 @@ func (r *Runtime) StopInstance(ctx context.Context, id, key string) error {
 		return ErrUnavailable{Reason: ReasonAgentOffline}
 	}
 	if !found {
-		return ErrNotFound
+		return r.finalPushOutcome(iid, ErrNotFound)
 	}
 	select {
 	case <-gone:
-		return nil
+		return r.finalPushOutcome(iid, nil)
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-r.done:

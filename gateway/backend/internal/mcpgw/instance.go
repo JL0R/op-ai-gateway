@@ -47,7 +47,28 @@ type requestAuth struct {
 	jwt   string
 	env   map[string]string
 	areas string
+	// build, when set, makes env and areas only once the router asks for
+	// them (409 instance_env_required): a redial of a live instance needs
+	// neither. Its first answer is kept.
+	build func(ctx context.Context) (map[string]string, string, error)
+	built bool
 }
+
+// resolve makes env and areas with build when they are still missing.
+func (a *requestAuth) resolve(ctx context.Context) error {
+	if a.build == nil || a.built {
+		return nil
+	}
+	env, areas, err := a.build(ctx)
+	if err != nil {
+		return err
+	}
+	a.env, a.areas, a.built = env, areas, true
+	return nil
+}
+
+// hasEnv reports whether the requests can carry an environment.
+func (a *requestAuth) hasEnv() bool { return a != nil && (a.env != nil || a.build != nil) }
 
 type requestAuthKey struct{}
 

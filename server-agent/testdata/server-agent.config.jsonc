@@ -394,7 +394,7 @@
   // session's chat sees into <dir>/<instance>/<area>/work, mounts them into
   // the instance under /workspace and pushes changes back. Must not be the
   // same directory as, or nested with, a storage, install or mirror
-  // directory.
+  // directory. Ignored on Windows.
   "workload_areas_dir": "",
 
   // Seconds a stopped instance's working copies stay on disk before they are

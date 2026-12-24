@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -181,6 +182,24 @@ func (m *MemoryFileAreaStore) PutFileAreaSecret(_ context.Context, sec FileAreaS
 	}
 	m.secrets[sec.AreaID] = append(list, sec)
 	return nil
+}
+
+// FileAreaSecretPrincipals mirrors the SQL store.
+func (m *MemoryFileAreaStore) FileAreaSecretPrincipals(_ context.Context, prefix string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := map[string]bool{}
+	out := []string{}
+	for _, list := range m.secrets {
+		for _, sec := range list {
+			if strings.HasPrefix(sec.Principal, prefix) && !seen[sec.Principal] {
+				seen[sec.Principal] = true
+				out = append(out, sec.Principal)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func (m *MemoryFileAreaStore) DeleteFileAreaSecretsByPrincipal(_ context.Context, principal string) ([]string, error) {

@@ -261,6 +261,7 @@ func openCopy(t *testing.T, st *fakeStore, edit func(*Spec)) (*Copy, string) {
 	}
 	t.Cleanup(func() {
 		_ = c.Close(context.Background())
+		_ = c.Abort()
 		makeWritable(dir)
 	})
 	return c, dir

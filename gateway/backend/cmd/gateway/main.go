@@ -448,11 +448,12 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetFileProjectInviteSender != nil {
 		deps.SetFileProjectInviteSender(srv.SendFileProjectInviteEmail)
 	}
-	// A member who leaves a project (or every member of a deleted project)
-	// loses the agent sessions of the project's chats: they end
-	// member_removed, which revokes their area keys.
-	if deps.SetFileProjectMemberRemovedHook != nil {
-		deps.SetFileProjectMemberRemovedHook(srv.EndProjectMemberAgentSessions)
+	// A member who leaves a project (or every member of a deleted project),
+	// or gets another role in it, loses the agent sessions of the project's
+	// chats: they end member_removed or role_changed, which revokes their
+	// area keys (minted with the old access).
+	if deps.SetFileProjectMemberHook != nil {
+		deps.SetFileProjectMemberHook(srv.EndProjectMemberAgentSessions)
 	}
 	// The on-demand vault release masks its value on the agent instance
 	// through the Server's relay, wired the same way.
@@ -1258,7 +1259,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
 		SetAgentInstancesDroppedHook:    portalService.SetAgentInstancesDroppedHook,
 		SetFileProjectInviteSender:      portalService.SetFileProjectInviteSender,
-		SetFileProjectMemberRemovedHook: portalService.SetFileProjectMemberRemovedHook,
+		SetFileProjectMemberHook:        portalService.SetFileProjectMemberHook,
 		SetInstanceMasker:               portalService.SetInstanceMasker,
 		SetMcpChangedHook:               portalService.SetMcpChangedHook,
 		SetMcpProviderBlockedAt:         portalService.SetMcpProviderBlockedAt,

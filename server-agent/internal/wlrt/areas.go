@@ -34,12 +34,18 @@ import (
 // <AreasDir>/<instance id>/<area id>/ (internal/areasync), pulls it and
 // bind-mounts its work/ tree at /workspace<root> (read-only for a read-only
 // root). While the instance runs, each copy syncs in its mode; on stop the
-// container is stopped first, then every copy makes its final push, and only
-// then is the container removed. The directory stays for the grace period
-// (workload_area_grace_seconds) and is deleted unless the same instance id
-// comes back. The areas -- data keys and bearer secrets included -- are held
-// in memory only, never logged, cached or put into the container's
-// environment.
+// container is stopped first (killed when the stop fails), then every copy
+// makes its final push, and only then is the container removed. A copy
+// never pushes while its container may still write. A final push that fails
+// keeps the copy and is retried with backoff; meanwhile the instance's
+// status carries sync.final_push_failed and a stop of it is answered
+// final_push_failed, so the gateway keeps the session's keys. When the
+// agent itself stops, the containers with copies are stopped and the copies
+// push. The directory stays for the grace period (workload_area_grace_seconds)
+// and is deleted unless the same instance id comes back; copies still
+// waiting for their push are given up then. The areas -- data keys and
+// bearer secrets included -- are held in memory only, never logged, cached
+// or put into the container's environment.
 
 // HeaderInstanceAreas is the request header carrying the areas of an agent
 // instance to create (base64 of a JSON array of InstanceArea). Like
@@ -75,8 +81,31 @@ const (
 // workspace owner (the agent does not run as root).
 const codeChownFailed = "sync.chown_failed"
 
-// areaShutdownPush bounds the final pushes when the agent itself stops.
-var areaShutdownPush = 15 * time.Second
+// areaShutdownTimeout bounds the container stops and final pushes when the
+// agent itself stops.
+var areaShutdownTimeout = 45 * time.Second
+
+// areaFinalPushTimeout bounds one final push of an instance's copies. The
+// gateway's wait for an instance stop covers stopGrace, this bound and the
+// removal.
+var areaFinalPushTimeout = 60 * time.Second
+
+// A final push that failed is retried with backoff, from areaRetryFirst
+// doubling up to areaRetryMax, until it succeeds, the grace delete gives the
+// copies up, or the agent stops.
+var (
+	areaRetryFirst = 5 * time.Second
+	areaRetryMax   = 5 * time.Minute
+)
+
+// codeFinalPushFailed is the sync code of an instance whose working copies
+// could not make their final push yet (instance status, log).
+// ReasonFinalPushFailed is the router's answer to a stop of such an
+// instance: it is gone, but its copies still hold work the area lacks.
+const (
+	codeFinalPushFailed   = "sync.final_push_failed"
+	ReasonFinalPushFailed = "final_push_failed"
+)
 
 // areaPullWindow bounds the retries of a working copy's first pull while the
 // storage server refuses or cannot be reached: the gateway mints the
@@ -262,8 +291,8 @@ func printableASCII(s string) bool {
 
 // areaRegistry is what the runtime knows about working copies off the
 // owner: the work/ directories it created itself (the mount policy's
-// allowlist) and the open copies of every instance (closed when the agent
-// stops).
+// allowlist) and every instance's copies that are not finished yet (open,
+// or waiting for their final push).
 type areaRegistry struct {
 	mu      sync.Mutex
 	created map[string]bool
@@ -320,12 +349,102 @@ func (g *areaRegistry) openSets() []*instanceAreas {
 	return out
 }
 
-// instanceAreas is the open working copies of one instance and their mounts.
+// setsOf are the unfinished sets of instance iid.
+func (g *areaRegistry) setsOf(iid string) []*instanceAreas {
+	var out []*instanceAreas
+	for _, ia := range g.openSets() {
+		if ia.iid == iid {
+			out = append(out, ia)
+		}
+	}
+	return out
+}
+
+// pendingFor reports whether instance iid has copies waiting for their final
+// push.
+func (g *areaRegistry) pendingFor(iid string) bool {
+	for _, ia := range g.setsOf(iid) {
+		if ia.pending() {
+			return true
+		}
+	}
+	return false
+}
+
+// pendingSets are the sets waiting for their final push.
+func (g *areaRegistry) pendingSets() []*instanceAreas {
+	var out []*instanceAreas
+	for _, ia := range g.openSets() {
+		if ia.pending() {
+			out = append(out, ia)
+		}
+	}
+	return out
+}
+
+// instanceAreas is the working copies of one instance and their mounts.
+// The final push (close) is made once the container writes no more; a push
+// that fails keeps the copies open and the set pending, so a later close
+// retries what is left.
 type instanceAreas struct {
-	iid    string
-	copies []*areasync.Copy
-	mounts []docker.Mount
-	once   sync.Once
+	iid, parent, key string
+	copies           []*areasync.Copy
+	mounts           []docker.Mount
+
+	pushMu sync.Mutex // serializes close and abandon
+	done   []bool     // per copy: closed, guarded by pushMu
+
+	mu       sync.Mutex
+	dockerID string // the instance's container, once known
+	stopped  bool   // the container writes no more (stopped, killed or removed)
+	failed   bool   // a final push failed or could not be made yet
+	finished bool   // every copy is closed (pushed or given up)
+}
+
+func (ia *instanceAreas) setContainer(id string) {
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	if id != "" {
+		ia.dockerID = id
+	}
+}
+
+func (ia *instanceAreas) container() string {
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	return ia.dockerID
+}
+
+func (ia *instanceAreas) markStopped() {
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	ia.stopped = true
+}
+
+func (ia *instanceAreas) isStopped() bool {
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	return ia.stopped
+}
+
+func (ia *instanceAreas) markFailed() {
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	if !ia.finished {
+		ia.failed = true
+	}
+}
+
+func (ia *instanceAreas) pending() bool {
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	return ia.failed && !ia.finished
+}
+
+func (ia *instanceAreas) isFinished() bool {
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	return ia.finished
 }
 
 // policyMounts is the mount policy (ADR-161 amendment): every mount must be
@@ -361,24 +480,31 @@ type startRefusal struct{ reason string }
 func (e startRefusal) Error() string { return "workload start refused: " + e.reason }
 
 // openAreas opens and pulls the working copy of every area of instance iid
-// and returns them with their mounts. On failure the copies opened so far
-// are closed again and the error is a startRefusal.
-func (r *Runtime) openAreas(ctx context.Context, iid string, areas []InstanceArea) (*instanceAreas, error) {
-	ia := &instanceAreas{iid: iid}
+// (key of container parent) and returns them with their mounts. On failure
+// the copies opened so far are closed again without a push and the error is
+// a startRefusal.
+func (r *Runtime) openAreas(ctx context.Context, iid, parent, key string, areas []InstanceArea) (*instanceAreas, error) {
+	// A set of an earlier incarnation still waiting for its final push is
+	// given up: the copies opened now continue from the same working trees
+	// and push what it could not.
+	r.abandonAreas(iid)
+	ia := &instanceAreas{iid: iid, parent: parent, key: key}
 	owner := r.areaOwner(iid, areas)
 	for _, a := range areas {
 		cp, mount, err := r.openArea(ctx, iid, a, areas, owner)
 		if err != nil {
 			slog.Warn("workload: area working copy could not be opened", "instance", iid, "area", a.AreaID, "code", areaErrorCode(err, cp))
 			if cp != nil {
-				_ = cp.Close(ctx)
+				_ = cp.Abort()
 			}
-			ia.close(ctx)
+			ia.done = make([]bool, len(ia.copies))
+			ia.abandon()
 			return nil, startRefusal{ReasonAreaSyncFailed}
 		}
 		ia.copies = append(ia.copies, cp)
 		ia.mounts = append(ia.mounts, mount)
 	}
+	ia.done = make([]bool, len(ia.copies))
 	sort.Slice(ia.mounts, func(i, j int) bool { return ia.mounts[i].Target < ia.mounts[j].Target })
 	r.areas.setOpen(ia, true)
 	for i, cp := range ia.copies {
@@ -556,62 +682,188 @@ func chownTree(dir string, o *areasync.Owner) {
 	})
 }
 
-// close makes every copy's final push and closes it (once). Problems are
-// logged by code, never by path.
-func (ia *instanceAreas) close(ctx context.Context) {
-	if ia == nil {
-		return
-	}
-	ia.once.Do(func() {
-		for _, cp := range ia.copies {
-			if err := cp.Close(ctx); err != nil {
-				slog.Warn("workload: final push of an area working copy failed", "instance", ia.iid, "code", areaErrorCode(err, cp))
-			}
+// close makes the final push of every copy not closed yet and closes it;
+// true when every copy is closed. A copy whose push fails stays open for
+// the next try, and the set is pending. Problems are logged by code, never
+// by path.
+func (ia *instanceAreas) close(ctx context.Context) bool {
+	ia.pushMu.Lock()
+	defer ia.pushMu.Unlock()
+	all := true
+	for i, cp := range ia.copies {
+		if ia.done[i] {
+			continue
 		}
-	})
+		if err := cp.Close(ctx); err != nil {
+			slog.Warn("workload: final push of an area working copy failed", "instance", ia.iid, "code", codeFinalPushFailed, "cause", areaErrorCode(err, cp))
+			all = false
+			continue
+		}
+		ia.done[i] = true
+	}
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	ia.finished = all
+	ia.failed = !all
+	return all
 }
 
-// closeAreas is close for the runtime: the set leaves the open registry.
-func (r *Runtime) closeAreas(ctx context.Context, ia *instanceAreas) {
+// abandon closes every copy not closed yet without a push: what it held
+// stays in the working tree only.
+func (ia *instanceAreas) abandon() {
+	ia.pushMu.Lock()
+	defer ia.pushMu.Unlock()
+	for i, cp := range ia.copies {
+		if !ia.done[i] {
+			_ = cp.Abort()
+			ia.done[i] = true
+		}
+	}
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	ia.finished, ia.failed = true, false
+}
+
+// closeAreas makes ia's final push once its container writes no more
+// (stopped), bounded by areaFinalPushTimeout, and drops the set from the
+// registry when it succeeded. Otherwise -- a push that failed, or a
+// container not known to be stopped, which is never pushed past -- the set
+// stays registered and pending: retryAreas tries again in the background,
+// and closeAllAreas once more when the agent stops.
+func (r *Runtime) closeAreas(ctx context.Context, ia *instanceAreas, stopped bool) {
 	if ia == nil {
 		return
 	}
-	ia.close(ctx)
-	r.areas.setOpen(ia, false)
+	if stopped {
+		ia.markStopped()
+		pctx, cancel := context.WithTimeout(ctx, areaFinalPushTimeout)
+		ok := ia.close(pctx)
+		cancel()
+		if ok {
+			r.areas.setOpen(ia, false)
+			return
+		}
+	} else {
+		ia.markFailed()
+	}
+	r.retryAreas(ia)
 }
 
-// dropAreas closes the copies of a start whose result came too late (a newer
-// pipeline owns the instance now), off the owner.
-func (r *Runtime) dropAreas(ia *instanceAreas) {
-	if ia == nil {
-		return
+// retryAreas retries ia's final push with backoff off the owner, until it
+// succeeds, the set is given up (abandonAreas) or the agent stops. A
+// container not known to be stopped is removed first. The caller holds a
+// count of r.wg.
+func (r *Runtime) retryAreas(ia *instanceAreas) {
+	if r.ctx.Err() != nil {
+		return // the agent stops: closeAllAreas makes the last try
 	}
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		r.closeAreas(r.ctx, ia)
+		wait := areaRetryFirst
+		for {
+			t := time.NewTimer(wait)
+			select {
+			case <-r.ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			wait = min(wait*2, areaRetryMax)
+			if ia.isFinished() {
+				return
+			}
+			if !ia.isStopped() && !r.removeForPush(r.ctx, ia) {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(r.ctx, areaFinalPushTimeout)
+			ok := ia.close(ctx)
+			cancel()
+			if ok {
+				r.areas.setOpen(ia, false)
+				r.post(r.publish)
+				return
+			}
+		}
 	}()
 }
 
-// closeAllAreas makes the final push of every open copy when the agent
-// stops (bounded by areaShutdownPush): the containers keep running, but the
-// next agent removes them at adoption.
+// removeForPush makes sure ia's container writes no more before a push:
+// it is removed (force, which kills it). true when it is gone.
+func (r *Runtime) removeForPush(ctx context.Context, ia *instanceAreas) bool {
+	id := ia.container()
+	if id != "" {
+		if err := r.o.Docker.Remove(ctx, id); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
+			return false
+		}
+	}
+	ia.markStopped()
+	return true
+}
+
+// abandonAreas gives up every unfinished set of instance iid (off the
+// owner): the copies close without a push.
+func (r *Runtime) abandonAreas(iid string) {
+	for _, ia := range r.areas.setsOf(iid) {
+		ia.abandon()
+		r.areas.setOpen(ia, false)
+	}
+}
+
+// dropAreas closes the copies of a start whose result came too late (a newer
+// pipeline owns the instance now), off the owner. A container the start
+// made is removed first, so nothing writes while they push.
+func (r *Runtime) dropAreas(ia *instanceAreas, dockerID string) {
+	if ia == nil {
+		return
+	}
+	ia.setContainer(dockerID)
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.closeAreas(r.ctx, ia, r.removeForPush(r.ctx, ia))
+	}()
+}
+
+// closeAllAreas makes the final push of every unfinished set when the agent
+// stops, bounded by areaShutdownTimeout. The containers of running instances
+// are stopped first (killed when the stop fails), so nothing writes while
+// their copies push; the next agent removes them at adoption anyway. A
+// container that can be neither stopped nor killed is not pushed past.
 func (r *Runtime) closeAllAreas() {
 	sets := r.areas.openSets()
 	if len(sets) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), areaShutdownPush)
+	ctx, cancel := context.WithTimeout(context.Background(), areaShutdownTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, ia := range sets {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r.closeAreas(ctx, ia)
-		}()
+		wg.Go(func() {
+			if !ia.isStopped() {
+				if id := ia.container(); id != "" && !stopOrKill(ctx, r.o.Docker, id) {
+					slog.Warn("workload: an instance's container could not be stopped: its working copies were not pushed", "instance", ia.iid, "code", codeFinalPushFailed)
+					return
+				}
+				ia.markStopped()
+			}
+			if ia.close(ctx) {
+				r.areas.setOpen(ia, false)
+			}
+		})
 	}
 	wg.Wait()
+}
+
+// stopOrKill stops container id with grace, or kills it when the stop
+// fails; true when it writes no more.
+func stopOrKill(ctx context.Context, d dockerAPI, id string) bool {
+	err := d.Stop(ctx, id, stopGrace)
+	if err == nil || docker.ReasonOf(err) == docker.ReasonNotFound {
+		return true
+	}
+	err = d.Kill(ctx, id)
+	return err == nil || docker.ReasonOf(err) == docker.ReasonNotFound
 }
 
 // ---- the grace delete (owner side) ----
@@ -672,6 +924,9 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		// Copies still waiting for their final push are given up now: the
+		// grace period was their time.
+		r.abandonAreas(iid)
 		if err := removeInstanceDir(root, iid); err != nil {
 			slog.Warn("workload: an instance's area working copies could not be deleted", "instance", iid, "code", areasync.CodeLocalIO)
 		}
@@ -681,6 +936,7 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 			if r.areaDirs[iid] == d {
 				delete(r.areaDirs, iid)
 			}
+			r.publish()
 		})
 	}()
 }

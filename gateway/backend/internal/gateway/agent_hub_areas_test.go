@@ -77,11 +77,12 @@ func TestAgentHubEnvSendsAreasWithTheWorkspace(t *testing.T) {
 	}
 }
 
-// TestEndProjectMemberAgentSessionsStopsThem: the member-removed hook stops each of the
-// member's sessions in the project with member_removed, and the hub takes that reason.
+// TestEndProjectMemberAgentSessionsStopsThem: the project member hook stops each of the
+// member's sessions in the project with the hook's reason (member_removed, role_changed),
+// and the hub takes both.
 func TestEndProjectMemberAgentSessionsStopsThem(t *testing.T) {
 	// Without a hub the hook does nothing.
-	(&Server{Portal: &areaHubPortal{memberSess: []string{"ags_a"}}}).EndProjectMemberAgentSessions(context.Background(), "fpr_1", "usr_b")
+	(&Server{Portal: &areaHubPortal{memberSess: []string{"ags_a"}}}).EndProjectMemberAgentSessions(context.Background(), "fpr_1", "usr_b", routing.AgentEndMemberRemoved)
 
 	var stopped []string
 	list := func(_ context.Context, projectID, userID string) ([]string, error) {
@@ -90,29 +91,33 @@ func TestEndProjectMemberAgentSessionsStopsThem(t *testing.T) {
 		}
 		return []string{"ags_a", "ags_b"}, nil
 	}
-	endProjectMemberAgentSessions(context.Background(), list, func(id, reason string) { stopped = append(stopped, id+" "+reason) }, "fpr_1", "usr_b")
-	if !slices.Equal(stopped, []string{"ags_a member_removed", "ags_b member_removed"}) {
+	stop := func(id, reason string) { stopped = append(stopped, id+" "+reason) }
+	endProjectMemberAgentSessions(context.Background(), list, stop, "fpr_1", "usr_b", routing.AgentEndMemberRemoved)
+	endProjectMemberAgentSessions(context.Background(), list, stop, "fpr_1", "usr_b", routing.AgentEndRoleChanged)
+	if !slices.Equal(stopped, []string{"ags_a member_removed", "ags_b member_removed", "ags_a role_changed", "ags_b role_changed"}) {
 		t.Fatalf("stopped %v", stopped)
 	}
 
 	x := newAgentChatEnv(t)
-	chatID := x.newChat(t, x.owner)
-	x.startRun(t, chatID, "hello agent", x.firstSettings())
-	x.waitTurnDone(t, chatID, "done: hello agent")
-	st := x.chatSettings(t, chatID)
-	x.srv.stopAgentSessionAsync(st.AgentSessionID, routing.AgentEndMemberRemoved)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		sess := x.session(t, st.AgentSessionID)
-		if sess.State == routing.AgentStateEnded {
-			if sess.EndReason != routing.AgentEndMemberRemoved {
-				t.Fatalf("end reason %q", sess.EndReason)
+	for _, reason := range []string{routing.AgentEndMemberRemoved, routing.AgentEndRoleChanged} {
+		chatID := x.newChat(t, x.owner)
+		x.startRun(t, chatID, "hello agent", x.firstSettings())
+		x.waitTurnDone(t, chatID, "done: hello agent")
+		st := x.chatSettings(t, chatID)
+		x.srv.stopAgentSessionAsync(st.AgentSessionID, reason)
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			sess := x.session(t, st.AgentSessionID)
+			if sess.State == routing.AgentStateEnded {
+				if sess.EndReason != reason {
+					t.Fatalf("end reason %q, want %q", sess.EndReason, reason)
+				}
+				break
 			}
-			return
+			if time.Now().After(deadline) {
+				t.Fatalf("session not ended: %+v", sess)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("session not ended: %+v", sess)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }

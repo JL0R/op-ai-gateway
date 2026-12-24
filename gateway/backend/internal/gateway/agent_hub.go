@@ -48,6 +48,9 @@ func (s *Server) newAgentHubDeps() acphub.Deps {
 		RevokeAreas: func(ctx context.Context, sessionID string) error {
 			return s.Portal.RevokeAgentSessionAreas(ctx, sessionID)
 		},
+		AreaKeySessions: func(ctx context.Context) ([]string, error) {
+			return s.Portal.AgentSessionsWithAreaKeys(ctx)
+		},
 		Logger: slog.Default(),
 	}
 }
@@ -352,27 +355,28 @@ func (g *agentRunRegistry) forSession(userID, sessionID string) *agentRun {
 	return nil
 }
 
-// EndProjectMemberAgentSessions ends, with member_removed, every running agent
-// session of userID whose chat belongs to project projectID: the portal's
-// member-removed hook (a member left or was removed, or the project was
-// deleted). The stops run in the background, each through the normal end, which
-// stops the instance (its final push) and then revokes the session's area keys.
-func (s *Server) EndProjectMemberAgentSessions(ctx context.Context, projectID, userID string) {
+// EndProjectMemberAgentSessions ends, with reason, every running agent session
+// of userID whose chat belongs to project projectID: the portal's project
+// member hook (member_removed: a member left or was removed, or the project was
+// deleted; role_changed: the member got another role). The stops run in the
+// background, each through the normal end, which stops the instance (its final
+// push) and then revokes the session's area keys.
+func (s *Server) EndProjectMemberAgentSessions(ctx context.Context, projectID, userID, reason string) {
 	if s.AgentHub == nil || s.Portal == nil {
 		return
 	}
-	endProjectMemberAgentSessions(ctx, s.Portal.ProjectMemberAgentSessions, s.stopAgentSessionAsync, projectID, userID)
+	endProjectMemberAgentSessions(ctx, s.Portal.ProjectMemberAgentSessions, s.stopAgentSessionAsync, projectID, userID, reason)
 }
 
 func endProjectMemberAgentSessions(ctx context.Context, list func(ctx context.Context, projectID, userID string) ([]string, error),
-	stop func(sessionID, reason string), projectID, userID string,
+	stop func(sessionID, reason string), projectID, userID, reason string,
 ) {
 	ids, err := list(ctx, projectID, userID)
 	if err != nil {
-		slog.Error("agents: list a removed member's project sessions", "project", projectID, "error", err)
+		slog.Error("agents: list a project member's sessions", "project", projectID, "reason", reason, "error", err)
 		return
 	}
 	for _, id := range ids {
-		stop(id, routing.AgentEndMemberRemoved)
+		stop(id, reason)
 	}
 }

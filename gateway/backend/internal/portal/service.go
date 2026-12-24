@@ -1318,11 +1318,11 @@ type Service struct {
 	clusterWriteMu sync.Mutex
 	// fileProjectMu serializes the project writes that check before they act
 	// (name uniqueness, membership changes, the invite limit and accepting);
-	// fileProjectMemberRemoved and fileProjectInviteSender are the hooks set after
+	// fileProjectMemberChanged and fileProjectInviteSender are the hooks set after
 	// construction, fileProjectInviteWG counts the mail sends in flight
 	// (service_file_projects.go, service_file_project_invites.go).
 	fileProjectMu            sync.Mutex
-	fileProjectMemberRemoved func(ctx context.Context, projectID, userID string)
+	fileProjectMemberChanged func(ctx context.Context, projectID, userID, reason string)
 	fileProjectInviteSender  FileProjectInviteSender
 	fileProjectInviteWG      sync.WaitGroup
 	// fileProjectInviteAttempts is the sliding window of invite attempts per

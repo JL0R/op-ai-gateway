@@ -275,8 +275,30 @@ func (c *Copy) State() State {
 }
 
 // Close stops Run, makes the final push (a read-only copy pushes nothing)
-// and closes the copy. The working tree stays on disk.
+// and closes the copy. The working tree stays on disk. A push that fails
+// leaves the copy open (Run stays stopped): Close may be called again to
+// retry it, and Abort gives up.
 func (c *Copy) Close(ctx context.Context) error {
+	c.stopRuns()
+	_, err := c.Push(ctx)
+	if errors.Is(err, ErrClosed) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return c.closeLocked()
+}
+
+// Abort stops Run and closes the copy without a push: the changes not
+// pushed yet stay in the working tree on disk only.
+func (c *Copy) Abort() error {
+	c.stopRuns()
+	return c.closeLocked()
+}
+
+// stopRuns ends Run and waits for it.
+func (c *Copy) stopRuns() {
 	c.smu.Lock()
 	if !c.stopped {
 		c.stopped = true
@@ -284,16 +306,17 @@ func (c *Copy) Close(ctx context.Context) error {
 	}
 	c.smu.Unlock()
 	c.runs.Wait()
-	_, err := c.Push(ctx)
-	if errors.Is(err, ErrClosed) {
-		return nil
-	}
+}
+
+// closeLocked saves the index and closes the trees (once).
+func (c *Copy) closeLocked() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.closed = true
-	if serr := saveIndex(c.base, c.spec.AreaID, c.index); err == nil {
-		err = serr
+	if c.closed {
+		return nil
 	}
+	c.closed = true
+	err := saveIndex(c.base, c.spec.AreaID, c.index)
 	_ = c.work.Close()
 	_ = c.base.Close()
 	return err

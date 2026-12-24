@@ -1275,26 +1275,41 @@ func (s *session) commitLiveTurn() {
 	}
 }
 
-// stopInstanceAndRevoke stops the agent instance (when one was started) and revokes the
-// run token, within the teardown timeout. It runs on the session goroutine, from end.
+// stopInstanceAndRevoke stops the agent instance (when one was started, within
+// instanceStopTimeout) and revokes the run token. The session's area keys are revoked only
+// after a confirmed stop -- the router answered once the instance's working copies made
+// their final push -- each step with its own context. An unconfirmed stop keeps the keys
+// for the area-key sweep (sweepAreaKeys). It runs on the session goroutine, from end.
 func (s *session) stopInstanceAndRevoke() {
-	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
-	defer cancel()
 	d := s.h.d
+	hold := areaHold{containerID: s.containerID, instanceKey: s.row.InstanceKey, since: d.Now(), stopped: true}
 	if s.row.InstanceKey != "" && s.containerID != "" {
-		if err := d.Relay.StopInstance(ctx, s.containerID, s.row.InstanceKey); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), instanceStopTimeout)
+		err := d.Relay.StopInstance(ctx, s.containerID, s.row.InstanceKey)
+		cancel()
+		if err != nil {
+			hold.stopped = false
 			s.h.log.Warn("acphub: stop instance", "session", s.id, "err", err)
 		}
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+	defer cancel()
 	if err := d.Tokens.Revoke(ctx, s.id); err != nil {
 		s.h.log.Error("acphub: revoke run token", "session", s.id, "err", err)
 	}
-	// The instance stop returned, so its working copies made their final push: the
-	// session's area keys go now.
-	if d.RevokeAreas != nil {
-		if err := d.RevokeAreas(ctx, s.id); err != nil {
-			s.h.log.Error("acphub: revoke area keys", "session", s.id, "err", err)
-		}
+	if d.RevokeAreas == nil {
+		return
+	}
+	if !hold.stopped {
+		s.h.log.Warn("acphub: area keys kept until the instance stop is confirmed", "session", s.id)
+		s.h.setAreaHold(s.id, hold)
+		return
+	}
+	rctx, rcancel := context.WithTimeout(context.Background(), teardownTimeout)
+	defer rcancel()
+	if err := d.RevokeAreas(rctx, s.id); err != nil {
+		s.h.log.Error("acphub: revoke area keys", "session", s.id, "err", err)
+		s.h.setAreaHold(s.id, hold)
 	}
 }
 

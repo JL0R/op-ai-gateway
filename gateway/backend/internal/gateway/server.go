@@ -337,11 +337,11 @@ type ServerDeps struct {
 	// mail: portal.Service.SetFileProjectInviteSender, called once by cmd/gateway
 	// with the Server's project-invite sender.
 	SetFileProjectInviteSender func(portal.FileProjectInviteSender)
-	// SetFileProjectMemberRemovedHook is the same conduit for a member leaving
-	// a project (or the project's deletion):
-	// portal.Service.SetFileProjectMemberRemovedHook, called once by
-	// cmd/gateway with the Server's EndProjectMemberAgentSessions.
-	SetFileProjectMemberRemovedHook func(func(ctx context.Context, projectID, userID string))
+	// SetFileProjectMemberHook is the same conduit for a member's changed
+	// access to a project (leaving it, its deletion, another role):
+	// portal.Service.SetFileProjectMemberHook, called once by cmd/gateway with
+	// the Server's EndProjectMemberAgentSessions.
+	SetFileProjectMemberHook func(func(ctx context.Context, projectID, userID, reason string))
 	// SetInstanceMasker is the same conduit for the vault release mask push:
 	// portal.Service.SetInstanceMasker, called once by cmd/gateway with the
 	// Server's InstanceMasker.

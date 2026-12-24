@@ -31,7 +31,7 @@ func (r *Runtime) publish() {
 			st.CPUNanos, st.MemoryBytes = c.cpuNanos, c.memBytes
 		}
 		for _, in := range instances[c.id] {
-			st.Instances = append(st.Instances, sample.WorkloadInstanceStatus{Key: in.key, State: in.state, LastUsed: in.lastUsed, CPUNanos: in.cpuNanos, MemoryBytes: in.memBytes})
+			st.Instances = append(st.Instances, sample.WorkloadInstanceStatus{Key: in.key, State: in.state, LastUsed: in.lastUsed, CPUNanos: in.cpuNanos, MemoryBytes: in.memBytes, Sync: in.sync})
 		}
 		out = append(out, st)
 	}
@@ -84,7 +84,7 @@ func sameInstances(a, b []sample.WorkloadInstanceStatus, withMetrics bool) bool 
 		return false
 	}
 	for i := range a {
-		if a[i].Key != b[i].Key || a[i].State != b[i].State || (withMetrics && (!a[i].LastUsed.Equal(b[i].LastUsed) || a[i].CPUNanos != b[i].CPUNanos || a[i].MemoryBytes != b[i].MemoryBytes)) {
+		if a[i].Key != b[i].Key || a[i].State != b[i].State || a[i].Sync != b[i].Sync || (withMetrics && (!a[i].LastUsed.Equal(b[i].LastUsed) || a[i].CPUNanos != b[i].CPUNanos || a[i].MemoryBytes != b[i].MemoryBytes)) {
 			return false
 		}
 	}

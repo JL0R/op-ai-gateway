@@ -135,6 +135,9 @@ type fakeDocker struct {
 	pullGate     chan struct{} // when set, Pull waits for it (or ctx)
 	startGate    chan struct{} // when set, Start waits for it (or ctx)
 	stopGate     chan struct{} // when set, Stop records the call, then waits for it (or ctx)
+	stopErr      error         // when set, Stop records the call and fails with it
+	killErr      error         // when set, Kill records the call and fails with it
+	removeErr    error         // when set, Remove records the call and fails with it
 	// onCreateErr runs (under mu) when createErr is returned: it lets a test
 	// leave a half-created container behind, as a failed cleanup does.
 	onCreateErr func(name string, cfg docker.CreateConfig)
@@ -263,8 +266,11 @@ func (f *fakeDocker) Start(ctx context.Context, id string) error {
 func (f *fakeDocker) Stop(ctx context.Context, id string, _ time.Duration) error {
 	f.mu.Lock()
 	f.record("stop " + id)
-	gate := f.stopGate
+	gate, stopErr := f.stopGate, f.stopErr
 	f.mu.Unlock()
+	if stopErr != nil {
+		return stopErr
+	}
 	if gate != nil {
 		select {
 		case <-gate:
@@ -282,10 +288,28 @@ func (f *fakeDocker) Stop(ctx context.Context, id string, _ time.Duration) error
 	return nil
 }
 
+func (f *fakeDocker) Kill(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("kill " + id)
+	if f.killErr != nil {
+		return f.killErr
+	}
+	c := f.ctrs[id]
+	if c == nil {
+		return &docker.Error{Reason: docker.ReasonNotFound}
+	}
+	c.running = false
+	return nil
+}
+
 func (f *fakeDocker) Remove(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("remove " + id)
+	if f.removeErr != nil {
+		return f.removeErr
+	}
 	if f.ctrs[id] == nil {
 		return &docker.Error{Reason: docker.ReasonNotFound}
 	}

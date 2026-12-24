@@ -5,13 +5,16 @@ package portal
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
 	"slices"
 	"strings"
 	"testing"
@@ -294,5 +297,68 @@ func TestProjectMemberAgentSessions(t *testing.T) {
 	ids, err := e.svc.ProjectMemberAgentSessions(e.ctx, pid, "usr_b")
 	if err != nil || !slices.Equal(ids, []string{fmt.Sprintf("ags_%032x", 0)}) {
 		t.Fatalf("sessions = %v, %v", ids, err)
+	}
+}
+
+// failingAreaReads fails FileAreaByID for one area id.
+type failingAreaReads struct {
+	FileAreaStore
+	fail string
+}
+
+func (f failingAreaReads) FileAreaByID(ctx context.Context, id string) (store.FileArea, error) {
+	if id == f.fail {
+		return store.FileArea{}, errors.New("read failed")
+	}
+	return f.FileAreaStore.FileAreaByID(ctx, id)
+}
+
+// TestRevokeKeepsPushingPastAnUnreadableArea: the rows are gone once the delete
+// returned, so an area that cannot be read does not hold back the document of the
+// servers the others name; its error comes back.
+func TestRevokeKeepsPushingPastAnUnreadableArea(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	e.chat("chat_1", "usr_a")
+	sess := routing.AgentSession{ID: testAgentSessionID, ChatID: "chat_1", UserID: "usr_a", TemplateID: tpl.ID}
+	areas, err := e.svc.AgentSessionAreas(e.ctx, sess)
+	if err != nil || len(areas) != 2 {
+		t.Fatalf("areas = %+v, %v", areas, err)
+	}
+	ids := []string{areas[0].AreaID, areas[1].AreaID}
+	slices.Sort(ids)
+	e.svc.fileAreas = failingAreaReads{FileAreaStore: e.svc.fileAreas, fail: ids[0]}
+	e.changed = nil
+	if err := e.svc.RevokeAgentSessionAreas(e.ctx, testAgentSessionID); err == nil {
+		t.Fatal("the read error was swallowed")
+	}
+	if !slices.Equal(e.changed, []string{"srv_files"}) {
+		t.Fatalf("document pushes = %v, want srv_files despite the failed read", e.changed)
+	}
+	if rows := e.sessionSecrets(testAgentSessionID); len(rows) != 0 {
+		t.Fatalf("rows left: %v", rows)
+	}
+}
+
+// TestAgentSessionsWithAreaKeys lists the sessions holding area secrets, by id.
+func TestAgentSessionsWithAreaKeys(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	e.chat("chat_1", "usr_a")
+	if ids, err := e.svc.AgentSessionsWithAreaKeys(e.ctx); err != nil || len(ids) != 0 {
+		t.Fatalf("before any session = %v, %v", ids, err)
+	}
+	for _, id := range []string{testAgentSessionID, "ags_ffffffffffffffffffffffffffffffff"} {
+		if _, err := e.svc.AgentSessionAreas(e.ctx, routing.AgentSession{ID: id, ChatID: "chat_1", UserID: "usr_a", TemplateID: tpl.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := e.svc.AgentSessionsWithAreaKeys(e.ctx)
+	if err != nil || !slices.Equal(ids, []string{testAgentSessionID, "ags_ffffffffffffffffffffffffffffffff"}) {
+		t.Fatalf("sessions = %v, %v", ids, err)
+	}
+	if err := e.svc.RevokeAgentSessionAreas(e.ctx, testAgentSessionID); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := e.svc.AgentSessionsWithAreaKeys(e.ctx); !slices.Equal(ids, []string{"ags_ffffffffffffffffffffffffffffffff"}) {
+		t.Fatalf("after a revoke = %v", ids)
 	}
 }

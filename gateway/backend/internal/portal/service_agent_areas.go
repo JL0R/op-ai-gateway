@@ -345,8 +345,11 @@ func (s *Service) agentAreaTargets(ctx context.Context, storageID string, worklo
 // RevokeAgentSessionAreas deletes every area secret of session sessionID
 // (principal agent_session:<id>) and pushes the storage document of every
 // server that held one, so the storage servers refuse the session's bearer
-// from their next document on. The hub calls it once the session's instance
-// stop returned, which is after the instance's final push.
+// from their next document on. The hub calls it once the router confirmed
+// the session's instance stop, which is after the instance's final push. The
+// rows are gone once the delete returned: an area that cannot be read then
+// does not hold back the document of any other server; its error is
+// returned joined with the others.
 func (s *Service) RevokeAgentSessionAreas(ctx context.Context, sessionID string) error {
 	if s.fileAreas == nil || sessionID == "" {
 		return nil
@@ -356,15 +359,16 @@ func (s *Service) RevokeAgentSessionAreas(ctx context.Context, sessionID string)
 		return err
 	}
 	servers := map[string]bool{}
+	var errs []error
 	for _, id := range ids {
 		area, err := s.fileAreas.FileAreaByID(ctx, id)
-		if errors.Is(err, storeerr.ErrNotFound) {
-			continue
+		switch {
+		case errors.Is(err, storeerr.ErrNotFound):
+		case err != nil:
+			errs = append(errs, err)
+		default:
+			servers[area.StorageServerID] = true
 		}
-		if err != nil {
-			return err
-		}
-		servers[area.StorageServerID] = true
 	}
 	list := make([]string, 0, len(servers))
 	for id := range servers {
@@ -374,7 +378,27 @@ func (s *Service) RevokeAgentSessionAreas(ctx context.Context, sessionID string)
 	for _, id := range list {
 		s.transferDocumentChanged(id)
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// AgentSessionsWithAreaKeys lists the ids of the agent sessions that still
+// hold area secrets (principal agent_session:<id>), sorted: the hub's
+// area-key sweep settles those whose session ended.
+func (s *Service) AgentSessionsWithAreaKeys(ctx context.Context) ([]string, error) {
+	if s.fileAreas == nil {
+		return nil, nil
+	}
+	principals, err := s.fileAreas.FileAreaSecretPrincipals(ctx, AreaPrincipalAgentSessionPrefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(principals))
+	for _, p := range principals {
+		if id := strings.TrimPrefix(p, AreaPrincipalAgentSessionPrefix); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out, nil
 }
 
 // ProjectMemberAgentSessions lists the running agent sessions of userID

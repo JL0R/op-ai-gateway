@@ -53,6 +53,9 @@ const (
 	// AgentEndMemberRemoved: the session's user left (or was removed from) the
 	// project its chat belongs to, or the project was deleted.
 	AgentEndMemberRemoved = "member_removed"
+	// AgentEndRoleChanged: the session's user got another role in the project
+	// its chat belongs to (its area keys carry the old access).
+	AgentEndRoleChanged = "role_changed"
 )
 
 // Template approval modes: agent passes the agent's permission requests and

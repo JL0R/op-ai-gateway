@@ -371,6 +371,7 @@ type API interface {
 	AgentInstanceEnv(context.Context, routing.AgentSession, string, string, bool) (map[string]string, error)
 	AgentSessionAreas(context.Context, routing.AgentSession) ([]InstanceAreaDTO, error)
 	RevokeAgentSessionAreas(context.Context, string) error
+	AgentSessionsWithAreaKeys(context.Context) ([]string, error)
 	ProjectMemberAgentSessions(context.Context, string, string) ([]string, error)
 	MintRunToken(context.Context, routing.AgentSession, time.Duration) (string, error)
 	RunTokenPlain(context.Context, string) (string, error)

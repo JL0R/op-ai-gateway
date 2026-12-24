@@ -64,7 +64,19 @@ func bootIDFrom(h http.Header) string {
 // router's reason; any other router refusal is a plain error. The string is
 // the boot id of the 101 ("" when it carried none).
 func DialInstanceRelay(ctx context.Context, target RouterTarget, instanceKey string, env map[string]string, areas string) (io.ReadWriteCloser, string, error) {
-	ctx = withRequestAuth(ctx, &requestAuth{env: env, areas: areas})
+	return dialInstanceRelay(ctx, target, instanceKey, &requestAuth{env: env, areas: areas})
+}
+
+// DialInstanceRelayLazy is DialInstanceRelay with the environment and areas
+// made by build only when the router has to create the instance: a redial of
+// an instance that is still there never builds them. A build error fails the
+// dial.
+func DialInstanceRelayLazy(ctx context.Context, target RouterTarget, instanceKey string, build func(ctx context.Context) (map[string]string, string, error)) (io.ReadWriteCloser, string, error) {
+	return dialInstanceRelay(ctx, target, instanceKey, &requestAuth{build: build})
+}
+
+func dialInstanceRelay(ctx context.Context, target RouterTarget, instanceKey string, auth *requestAuth) (io.ReadWriteCloser, string, error) {
+	ctx = withRequestAuth(ctx, auth)
 	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey + stdioPath
 	conn, boot, err := dialStdio(ctx, endpoint, agentRouterTransport(target))
 	return conn, boot, routerFailure(err)
@@ -192,9 +204,22 @@ func doInstanceRequest(ctx context.Context, target RouterTarget, req *http.Reque
 	return nil, "", &UnavailableError{Reason: "unreachable"}
 }
 
+// ErrContainerNotFound: the router does not know the container of a stop
+// (404 without instance_not_found, e.g. a container the workload document
+// dropped). Its instances may still run their stop there, so this is no
+// confirmed stop.
+var ErrContainerNotFound = errors.New("mcpgw: the router does not know the container")
+
+// reasonInstanceNotFound is the router's 404 reason for an instance it does
+// not have (any more).
+const reasonInstanceNotFound = "instance_not_found"
+
 // StopInstance sends DELETE <target>/u/<instanceKey>: the router closes any
-// open relay and stops the instance. An instance that is not there (404) is
-// stopped already and counts as success.
+// open relay, stops the instance and answers once it is gone. nil is a
+// confirmed stop: a 204, or the router's 404 instance_not_found (stopped
+// already). A 404 for an unknown container is ErrContainerNotFound; a 503
+// (final_push_failed included: the instance is gone but its area working
+// copies have not pushed yet) an *UnavailableError.
 func StopInstance(ctx context.Context, target RouterTarget, instanceKey string) error {
 	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
@@ -206,13 +231,16 @@ func StopInstance(ctx context.Context, target RouterTarget, instanceKey string) 
 	if err != nil {
 		var re *routerError
 		if errors.As(err, &re) && re.status == http.StatusNotFound {
-			return nil
+			if re.reason == reasonInstanceNotFound {
+				return nil
+			}
+			return ErrContainerNotFound
 		}
 		return routerFailure(err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	switch res.StatusCode {
-	case http.StatusNoContent, http.StatusOK, http.StatusNotFound:
+	case http.StatusNoContent, http.StatusOK:
 		return nil
 	}
 	return &routerError{status: res.StatusCode}

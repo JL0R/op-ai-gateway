@@ -26,6 +26,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -66,9 +67,15 @@ func (e *StartError) Error() string {
 // its areas, the X-OP-Instance-Areas value (base64 of the JSON array of
 // portal.InstanceAreaDTO; "" = none). Both carry secrets: they travel to the router only
 // and are never logged.
+//
+// A recovery redial sets Build instead: the relay calls it only if the router has to
+// create the instance (it is gone), so redialing a live instance neither builds the
+// environment nor touches the areas, and a transient failure to build them is just a
+// failed dial that the recovery retries.
 type InstanceSpec struct {
 	Env   map[string]string
 	Areas string
+	Build func(ctx context.Context) (InstanceSpec, error)
 }
 
 // Relay opens and stops the per-session agent instance (the gateway's agent relay).
@@ -192,10 +199,16 @@ type Deps struct {
 	// instance_crashed.
 	ServerAgentLost func(ctx context.Context, containerID string, since time.Time) bool
 	// RevokeAreas is the end-of-session hook of the session's area working copies
-	// (portal.RevokeAgentSessionAreas): it runs once the session's instance stop returned,
-	// that is after the instance made its final push. nil: no areas.
+	// (portal.RevokeAgentSessionAreas): it runs once the router confirmed the session's
+	// instance stop, that is after the instance's copies made their final push. An
+	// unconfirmed stop (an error, a timeout, an unknown container, final_push_failed)
+	// keeps the keys: the area-key sweep retries the stop and revokes after a confirmed
+	// one, or at the latest areaRevokeDeadline after the end. nil: no areas.
 	RevokeAreas func(ctx context.Context, sessionID string) error
-	Now         func() time.Time
+	// AreaKeySessions lists the ids of the sessions that still hold area keys
+	// (portal.AgentSessionsWithAreaKeys), for the area-key sweep. nil: no sweep.
+	AreaKeySessions func(ctx context.Context) ([]string, error)
+	Now             func() time.Time
 	// After is time.After; tests replace it to drive the timers.
 	After  func(d time.Duration) <-chan time.Time
 	Logger *slog.Logger
@@ -223,6 +236,18 @@ const (
 	recoverConcurrency  = 4
 )
 
+// instanceStopTimeout bounds the wait for an instance stop: the router answers once the
+// container is stopped (Docker's 10 s grace and a kill), its area working copies made their
+// final push (bounded by the ServerAgent at 60 s) and it is removed.
+// areaRevokeDeadline is how long after a session's end its area keys outlive an
+// unconfirmed stop: the ServerAgent's default grace period (workload_area_grace_seconds,
+// 3600), after which it deletes the working copies anyway, plus a margin. Variables so
+// tests can shorten them.
+var (
+	instanceStopTimeout = 100 * time.Second
+	areaRevokeDeadline  = 3600*time.Second + 15*time.Minute
+)
+
 // Template defaults (Global Constraints) for zero values.
 const (
 	defaultMaxSessions       = 10
@@ -243,6 +268,12 @@ type Hub struct {
 	promptCaps map[string]acp.PromptCapabilities
 
 	recoverSem chan struct{}
+
+	// areaHolds are the ended sessions whose area keys are kept because their instance
+	// stop was not confirmed (guarded by mu); areaSweeping guards against overlapping
+	// area-key sweeps.
+	areaHolds    map[string]areaHold
+	areaSweeping atomic.Bool
 	// life ends when Run returns: the live sessions' recovery loops stop with it.
 	life    context.Context
 	endLife context.CancelFunc
@@ -267,7 +298,7 @@ func New(d Deps) *Hub {
 	}
 	life, endLife := context.WithCancel(context.Background())
 	return &Hub{
-		d: d, log: d.Logger, sessions: map[string]*session{}, promptCaps: map[string]acp.PromptCapabilities{},
+		d: d, log: d.Logger, sessions: map[string]*session{}, promptCaps: map[string]acp.PromptCapabilities{}, areaHolds: map[string]areaHold{},
 		recoverSem: make(chan struct{}, recoverConcurrency), life: life, endLife: endLife,
 	}
 }
@@ -285,6 +316,7 @@ func (h *Hub) Run(ctx context.Context) {
 			return
 		case <-h.d.After(sweepInterval):
 			h.sweep(ctx)
+			h.goSweepAreaKeys(ctx)
 		}
 	}
 }
@@ -604,6 +636,7 @@ var stoppableReasons = map[string]bool{
 	routing.AgentEndDocumentFull:   true,
 	routing.AgentEndTaskDone:       true,
 	routing.AgentEndMemberRemoved:  true,
+	routing.AgentEndRoleChanged:    true,
 }
 
 // Stop ends the session with reason: the turn is cancelled, the instance stopped, the run

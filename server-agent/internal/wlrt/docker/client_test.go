@@ -224,6 +224,10 @@ func TestClientStopRemoveListNotFound(t *testing.T) {
 		case r.URL.Path == "/v1.41/containers/a/stop":
 			stopT = r.URL.Query().Get("t")
 			w.WriteHeader(304)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/containers/a/kill":
+			w.WriteHeader(204)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/containers/exited/kill":
+			w.WriteHeader(409)
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1.41/containers/a":
 			if r.URL.Query().Get("force") != "true" {
 				t.Error("remove must force")
@@ -242,6 +246,15 @@ func TestClientStopRemoveListNotFound(t *testing.T) {
 	ctx := t.Context()
 	if err := c.Stop(ctx, "a", 7*time.Second); err != nil || stopT != "7" {
 		t.Fatalf("stop %v t=%q", err, stopT)
+	}
+	if err := c.Kill(ctx, "a"); err != nil {
+		t.Fatalf("kill: %v", err)
+	}
+	if err := c.Kill(ctx, "exited"); err != nil {
+		t.Fatalf("kill of a stopped container: %v", err)
+	}
+	if err := c.Kill(ctx, "zzz"); ReasonOf(err) != ReasonNotFound {
+		t.Fatalf("kill of a missing container: %v", err)
 	}
 	if err := c.Remove(ctx, "a"); err != nil {
 		t.Fatal(err)

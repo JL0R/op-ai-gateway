@@ -11,6 +11,7 @@ import (
 	"op-ai-gateway/internal/acp"
 	"op-ai-gateway/internal/routing"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -752,5 +753,39 @@ func TestLastLine(t *testing.T) {
 		if !utf8.ValidString(got) || utf8.RuneCountInString(got) > 300 {
 			t.Errorf("lastLine(%q) = %q: not valid or longer than 300 characters", tc.in, got)
 		}
+	}
+}
+
+// countingEnv is fakeEnv that counts its builds and fails them while fail is set.
+type countingEnv struct {
+	calls atomic.Int32
+	fail  atomic.Bool
+}
+
+func (e *countingEnv) InstanceEnv(ctx context.Context, s routing.AgentSession, runToken string) (InstanceSpec, error) {
+	e.calls.Add(1)
+	if e.fail.Load() {
+		return InstanceSpec{}, errors.New("the areas could not be read")
+	}
+	return fakeEnv{}.InstanceEnv(ctx, s, runToken)
+}
+
+// TestLiveRedialNeverBuildsTheSpec: a live recovery redials an instance that is still
+// there without building its environment and areas again, so a transient failure to build
+// them neither ends the healthy session agent_error nor touches its area keys.
+func TestLiveRedialNeverBuildsTheSpec(t *testing.T) {
+	f := eofFixture(t, nil)
+	env := &countingEnv{}
+	f.hub.d.Env = env
+	live := tailAnswer{tail: Tail{Text: "still here\n", BootID: bootA, Live: true}}
+	s, _ := liveAtEOF(t, f, live, live)
+	env.fail.Store(true)
+	f.waitState(s.ID, routing.AgentStateStarting)
+	f.clock.WaitWaiter(t, recoverBackoffFirst)
+	f.clock.Advance(recoverBackoffFirst)
+	recv(t, f.relay.dialed, "redial")
+	f.waitState(s.ID, routing.AgentStateReady)
+	if n := env.calls.Load(); n != 1 {
+		t.Fatalf("%d environment builds, want 1 (the start only)", n)
 	}
 }

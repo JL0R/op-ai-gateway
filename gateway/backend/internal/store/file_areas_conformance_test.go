@@ -29,6 +29,7 @@ type fileAreaStore interface {
 	FileAreaSecrets(ctx context.Context, areaID string) ([]FileAreaSecret, error)
 	PutFileAreaSecret(ctx context.Context, sec FileAreaSecret) error
 	DeleteFileAreaSecretsByPrincipal(ctx context.Context, principal string) ([]string, error)
+	FileAreaSecretPrincipals(ctx context.Context, prefix string) ([]string, error)
 }
 
 var (
@@ -201,6 +202,26 @@ func runFileAreaSecretConformance(t *testing.T, s fileAreaStore, now time.Time) 
 	}
 	if err := s.PutFileAreaSecret(ctx, FileAreaSecret{AreaID: "far_missing", Principal: principal, Access: "rw", SecretSealed: "x", SecretSHA256: "x", CreatedAt: now}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("put on an unknown area = %v, want ErrNotFound", err)
+	}
+	other := FileAreaSecret{AreaID: "far_2", Principal: "agent_session:ags_0", Access: "rw", SecretSealed: "x", SecretSHA256: "sha-o", CreatedAt: now}
+	if err := s.PutFileAreaSecret(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	// "agentXsession:" would match a LIKE pattern built from the prefix ("_" is a wildcard).
+	lookalike := FileAreaSecret{AreaID: "far_2", Principal: "agentXsession:ags_9", Access: "rw", SecretSealed: "x", SecretSHA256: "sha-l", CreatedAt: now}
+	if err := s.PutFileAreaSecret(ctx, lookalike); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.FileAreaSecretPrincipals(ctx, "agent_session:"); err != nil || !reflect.DeepEqual(got, []string{"agent_session:ags_0", principal}) {
+		t.Fatalf("FileAreaSecretPrincipals = %v, %v", got, err)
+	}
+	for _, p := range []string{other.Principal, lookalike.Principal} {
+		if _, err := s.DeleteFileAreaSecretsByPrincipal(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := s.FileAreaSecretPrincipals(ctx, "nobody:"); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("FileAreaSecretPrincipals of an unused prefix = %#v, %v; want an empty list", got, err)
 	}
 	ids, err := s.DeleteFileAreaSecretsByPrincipal(ctx, principal)
 	if err != nil || !reflect.DeepEqual(ids, []string{"far_1", "far_2"}) {

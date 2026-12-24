@@ -253,6 +253,29 @@ func (s *SQLStore) PutFileAreaSecret(ctx context.Context, sec FileAreaSecret) er
 	return nil
 }
 
+// FileAreaSecretPrincipals returns the distinct principals that hold a secret
+// and start with prefix, sorted (empty, not nil, when none do).
+func (s *SQLStore) FileAreaSecretPrincipals(ctx context.Context, prefix string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, s.dl.rebind(`select distinct principal from file_area_secrets
+		where substr(principal, 1, ?) = ? order by principal`), len(prefix), prefix)
+	if err != nil {
+		return nil, fmt.Errorf("file area secret principals: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := []string{}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("file area secret principals: %w", err)
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("file area secret principals: %w", err)
+	}
+	return out, nil
+}
+
 // DeleteFileAreaSecretsByPrincipal removes every secret of principal and
 // returns the ids of the areas that held one, sorted (empty, not nil, when
 // none did).

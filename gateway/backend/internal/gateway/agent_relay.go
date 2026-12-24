@@ -104,7 +104,8 @@ func asAgentError(err error) error {
 // id: newline-delimited traffic both ways. A new relay to an instance restarts
 // its process. The router's 409 instance_env_required is answered once with
 // the spec's environment (X-OP-Instance-Env) and areas (X-OP-Instance-Areas,
-// when there are any), so the instance is created with them. Errors:
+// when there are any), so the instance is created with them; a lazy spec
+// (spec.Build, a recovery redial) builds them only then. Errors:
 // *ErrAgentUnavailable (a 503, its reason passed through, or a reason the
 // gateway could tell) and ErrAgentUnsupported (the agent lacks
 // workload_agent).
@@ -113,7 +114,16 @@ func (a agentRelay) Dial(ctx context.Context, containerID, instanceKey string, s
 	if err != nil {
 		return nil, "", err
 	}
-	conn, boot, err := mcpgw.DialInstanceRelay(ctx, target, instanceKey, spec.Env, spec.Areas)
+	var conn io.ReadWriteCloser
+	var boot string
+	if spec.Build != nil {
+		conn, boot, err = mcpgw.DialInstanceRelayLazy(ctx, target, instanceKey, func(ctx context.Context) (map[string]string, string, error) {
+			built, err := spec.Build(ctx)
+			return built.Env, built.Areas, err
+		})
+	} else {
+		conn, boot, err = mcpgw.DialInstanceRelay(ctx, target, instanceKey, spec.Env, spec.Areas)
+	}
 	if err != nil {
 		return nil, "", asAgentError(err)
 	}

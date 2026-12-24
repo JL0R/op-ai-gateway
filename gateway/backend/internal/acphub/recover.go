@@ -72,13 +72,7 @@ func (s *session) recover(row routing.AgentSession) {
 		unrecoverable("the run token is not available")
 		return
 	}
-	env, err := d.Env.InstanceEnv(s.ctx, row, tok)
-	if err != nil {
-		s.h.log.Error("acphub: instance env for recovery", "session", s.id, "err", err)
-		unrecoverable("the instance environment could not be built")
-		return
-	}
-	rwc, boot := s.dialRecoverRelay(row, env, unrecoverable)
+	rwc, boot := s.dialRecoverRelay(row, s.lazyInstanceSpec(row, tok), unrecoverable)
 	if rwc == nil {
 		return
 	}
@@ -312,21 +306,28 @@ func (r *liveRecoverer) redialReattach(ctx context.Context) bool {
 	return false
 }
 
-// liveRecoverEnv reads the session's run token and builds its instance environment for the
+// liveRecoverEnv reads the session's run token and makes the lazy instance spec of the
 // redial; a non-empty detail names what failed.
 func (s *session) liveRecoverEnv(ctx context.Context, row routing.AgentSession) (tok string, env InstanceSpec, detail string) {
-	d := s.h.d
-	tok, err := d.Tokens.Plain(ctx, row.ID)
+	tok, err := s.h.d.Tokens.Plain(ctx, row.ID)
 	if err != nil {
 		s.h.log.Error("acphub: run token for recovery", "session", s.id, "err", err)
 		return "", InstanceSpec{}, "the run token is not available"
 	}
-	env, err = d.Env.InstanceEnv(ctx, row, tok)
-	if err != nil {
-		s.h.log.Error("acphub: instance env for recovery", "session", s.id, "err", err)
-		return "", InstanceSpec{}, "the instance environment could not be built"
-	}
-	return tok, env, ""
+	return tok, s.lazyInstanceSpec(row, tok), ""
+}
+
+// lazyInstanceSpec is the spec of a recovery redial: the environment and the areas are
+// built only if the router has to create the instance. A build that fails is logged and
+// fails that dial, which the recovery retries within its window.
+func (s *session) lazyInstanceSpec(row routing.AgentSession, tok string) InstanceSpec {
+	return InstanceSpec{Build: func(ctx context.Context) (InstanceSpec, error) {
+		spec, err := s.h.d.Env.InstanceEnv(ctx, row, tok)
+		if err != nil {
+			s.h.log.Error("acphub: instance env for recovery", "session", s.id, "err", err)
+		}
+		return spec, err
+	}}
 }
 
 // redialLive dials the relay again within a recovery slot. It returns the connection with

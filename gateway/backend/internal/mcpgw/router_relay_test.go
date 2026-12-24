@@ -103,6 +103,61 @@ func TestDialInstanceRelaySendsAreasWithTheEnvironment(t *testing.T) {
 	}
 }
 
+// TestDialInstanceRelayLazyBuildsOnlyForACreate: a lazy dial builds the environment
+// and areas only when the router answers instance_env_required; a live instance never
+// makes it build, and a build error fails the dial.
+func TestDialInstanceRelayLazyBuildsOnlyForACreate(t *testing.T) {
+	const areas = "W3sicm9vdCI6Ii9tZSJ9XQ=="
+	stub := func(exists bool, seen *[]string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*seen = append(*seen, r.Header.Get(instanceEnvHeader)+"|"+r.Header.Get(instanceAreasHeader))
+			if !exists && r.Header.Get(instanceEnvHeader) == "" {
+				routerStubRefusal(w, http.StatusConflict, codeInstanceEnvRequired, "")
+				return
+			}
+			w.Header().Set("Connection", "Upgrade")
+			w.Header().Set("Upgrade", stdioUpgradeToken)
+			w.WriteHeader(http.StatusSwitchingProtocols)
+		}))
+	}
+	builds := 0
+	build := func(context.Context) (map[string]string, string, error) {
+		builds++
+		return map[string]string{"A": "b"}, areas, nil
+	}
+
+	var seen []string
+	live := stub(true, &seen)
+	defer live.Close()
+	conn, _, err := DialInstanceRelayLazy(context.Background(), relayTarget(live), "k", build)
+	if err != nil {
+		t.Fatalf("Dial to a live instance: %v", err)
+	}
+	_ = conn.Close()
+	if builds != 0 || len(seen) != 1 || seen[0] != "|" {
+		t.Fatalf("live instance: %d builds, requests %q", builds, seen)
+	}
+
+	seen = nil
+	gone := stub(false, &seen)
+	defer gone.Close()
+	conn, _, err = DialInstanceRelayLazy(context.Background(), relayTarget(gone), "k", build)
+	if err != nil {
+		t.Fatalf("Dial creating the instance: %v", err)
+	}
+	_ = conn.Close()
+	if builds != 1 || len(seen) != 2 || !strings.HasSuffix(seen[1], "|"+areas) || strings.HasPrefix(seen[1], "|") {
+		t.Fatalf("create: %d builds, requests %q", builds, seen)
+	}
+
+	fail := func(context.Context) (map[string]string, string, error) {
+		return nil, "", errors.New("areas unreadable")
+	}
+	if _, _, err := DialInstanceRelayLazy(context.Background(), relayTarget(gone), "k", fail); err == nil || !strings.Contains(err.Error(), "areas unreadable") {
+		t.Fatalf("a failed build: %v", err)
+	}
+}
+
 func TestInstanceLastStderr(t *testing.T) {
 	var status int
 	var body string

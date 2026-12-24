@@ -24,7 +24,9 @@ type projEnv struct {
 	mu       sync.Mutex
 	now      time.Time
 	removed  [][2]string
-	mails    chan FileProjectInviteMail
+	// roleChanged are the role_changed hook calls (project, user).
+	roleChanged [][2]string
+	mails       chan FileProjectInviteMail
 }
 
 func newProjEnv(t *testing.T) *projEnv {
@@ -37,10 +39,17 @@ func newProjEnv(t *testing.T) *projEnv {
 		Users: e.dir, Groups: e.dir, Routes: e.routes, SystemSettings: NewMemorySystemSettings(),
 		Chats: chats, FileProjects: e.projects, Clock: func() time.Time { e.mu.Lock(); defer e.mu.Unlock(); return e.now },
 	})
-	e.svc.SetFileProjectMemberRemovedHook(func(_ context.Context, projectID, userID string) {
+	e.svc.SetFileProjectMemberHook(func(_ context.Context, projectID, userID, reason string) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		e.removed = append(e.removed, [2]string{projectID, userID})
+		switch reason {
+		case routing.AgentEndMemberRemoved:
+			e.removed = append(e.removed, [2]string{projectID, userID})
+		case routing.AgentEndRoleChanged:
+			e.roleChanged = append(e.roleChanged, [2]string{projectID, userID})
+		default:
+			e.t.Errorf("hook reason %q", reason)
+		}
 	})
 	e.svc.SetFileProjectInviteSender(func(_ context.Context, m FileProjectInviteMail) error { e.mails <- m; return nil })
 	enableStorageModules(t, e.svc)
@@ -294,6 +303,46 @@ func TestRemoveMemberFiresHook(t *testing.T) {
 	}
 	if err := e.svc.RemoveFileProjectMember(e.ctx, "usr_o", p.ID, "usr_w1"); !errors.Is(err, ErrFileProjectMemberNotFound) {
 		t.Fatalf("removing a non-member = %v", err)
+	}
+}
+
+func (e *projEnv) roleChangedCalls() [][2]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.roleChanged)
+}
+
+// TestRoleChangeFiresTheHook: any change of a member's role fires the member hook with
+// role_changed (the agent layer ends that member's sessions in the project, whose area
+// keys carry the old access); setting the role a member has already fires nothing, and
+// the writer who inherits a project from its leaving owner changes role too.
+func TestRoleChangeFiresTheHook(t *testing.T) {
+	e := newProjEnv(t)
+	p := e.project("usr_o", "Docs", [2]string{"usr_w1", "writer"}, [2]string{"usr_r", "reader"})
+	if _, err := e.svc.SetFileProjectMemberRole(e.ctx, "usr_o", p.ID, "usr_w1", "reader"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.SetFileProjectMemberRole(e.ctx, "usr_o", p.ID, "usr_r", "writer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.SetFileProjectMemberRole(e.ctx, "usr_o", p.ID, "usr_r", "writer"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.roleChangedCalls(); !slices.Equal(got, [][2]string{{p.ID, "usr_w1"}, {p.ID, "usr_r"}}) {
+		t.Fatalf("role_changed calls = %v, want the demotion and the promotion only", got)
+	}
+	if got := e.removedCalls(); len(got) != 0 {
+		t.Fatalf("member_removed calls = %v", got)
+	}
+	// usr_r (now the only writer) inherits the project when the owner leaves.
+	if err := e.svc.RemoveFileProjectMember(e.ctx, "usr_o", p.ID, "usr_o"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.roleChangedCalls(); len(got) != 3 || got[2] != [2]string{p.ID, "usr_r"} {
+		t.Fatalf("role_changed calls = %v, want the heir last", got)
+	}
+	if got := e.removedCalls(); !slices.Equal(got, [][2]string{{p.ID, "usr_o"}}) {
+		t.Fatalf("member_removed calls = %v", got)
 	}
 }
 

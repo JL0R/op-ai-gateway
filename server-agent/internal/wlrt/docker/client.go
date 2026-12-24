@@ -646,6 +646,12 @@ func (c *Client) Stop(ctx context.Context, id string, grace time.Duration) error
 	return c.call(ctx, grace+stopSlack, http.MethodPost, containerPath(id, "/stop"), q, false, http.StatusNoContent, http.StatusNotModified)
 }
 
+// Kill kills a container's process at once (SIGKILL). A container that is
+// not running (409) counts as killed.
+func (c *Client) Kill(ctx context.Context, id string) error {
+	return c.call(ctx, apiTimeout, http.MethodPost, containerPath(id, "/kill"), nil, false, http.StatusNoContent, http.StatusConflict)
+}
+
 // Restart restarts a container, waiting up to grace for its process to stop
 // before the daemon kills it.
 func (c *Client) Restart(ctx context.Context, id string, grace time.Duration) error {

@@ -238,3 +238,46 @@ func TestLiveCatchesUpAfterPause(t *testing.T) {
 		return ok && got == "away"
 	})
 }
+
+// TestCloseKeepsTheCopyWhenTheFinalPushFails: a final push that cannot reach
+// the area leaves the copy open, so a later Close pushes the work; Abort
+// gives up without a push.
+func TestCloseKeepsTheCopyWhenTheFinalPushFails(t *testing.T) {
+	st := newStore(t)
+	f := newFlaky(t, st)
+	c, dir := openCopy(t, st, func(s *Spec) {
+		s.Mode = ModeStartEnd
+		s.Targets = []areaclient.Target{{BaseURL: f.srv.URL, Secret: testRW}}
+	})
+	mustPull(t, c)
+	writeLocal(t, dir, "/late.txt", "written before the stop")
+	f.down.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := c.Close(ctx); err == nil {
+		t.Fatal("Close succeeded although nothing was reachable")
+	}
+	f.down.Store(false)
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if got, ok := st.read(t, "/late.txt"); !ok || got != "written before the stop" {
+		t.Fatalf("after the retried Close: %q %v", got, ok)
+	}
+
+	other, dir2 := openCopy(t, st, func(s *Spec) {
+		s.Mode = ModeStartEnd
+		s.Targets = []areaclient.Target{{BaseURL: f.srv.URL, Secret: testRW}}
+	})
+	mustPull(t, other)
+	writeLocal(t, dir2, "/never.txt", "given up")
+	if err := other.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Close(context.Background()); err != nil {
+		t.Fatalf("Close after Abort: %v", err)
+	}
+	if _, ok := st.read(t, "/never.txt"); ok {
+		t.Fatal("Abort pushed")
+	}
+}

@@ -64,6 +64,9 @@ type FileAreaStore interface {
 	// DeleteFileAreaSecretsByPrincipal removes a principal's secrets and
 	// names the areas that held one.
 	DeleteFileAreaSecretsByPrincipal(ctx context.Context, principal string) ([]string, error)
+	// FileAreaSecretPrincipals lists the distinct principals with a secret
+	// that start with prefix, sorted.
+	FileAreaSecretPrincipals(ctx context.Context, prefix string) ([]string, error)
 }
 
 // FilesModuleFlags are the two switches as stored. Files is the RAW stored

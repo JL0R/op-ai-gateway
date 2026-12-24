@@ -37,6 +37,7 @@ const endReasonKeys: Record<string, MessageKey> = {
   document_full: 'agentEndReasonDocumentFull',
   task_done: 'agentEndReasonTaskDone',
   member_removed: 'agentEndReasonMemberRemoved',
+  role_changed: 'agentEndReasonRoleChanged',
 };
 
 // The translated end reason of a session ("" while it lives; an unknown reason as is).

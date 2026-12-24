@@ -113,6 +113,7 @@ type dockerAPI interface {
 	Create(ctx context.Context, name string, cfg docker.CreateConfig) (string, error)
 	Start(ctx context.Context, id string) error
 	Stop(ctx context.Context, id string, grace time.Duration) error
+	Kill(ctx context.Context, id string) error
 	Remove(ctx context.Context, id string) error
 	Inspect(ctx context.Context, id string) (docker.ContainerInfo, error)
 	ListLabelled(ctx context.Context, label string) ([]docker.ContainerSummary, error)
@@ -260,6 +261,11 @@ func New(o Options) *Runtime {
 	}
 	if o.MaxContainers <= 0 {
 		o.MaxContainers = defaultMaxCtrs
+	}
+	if o.GOOS == "windows" {
+		// Docker bind mounts take a POSIX source path: no area working
+		// copies on Windows (the agent does not declare area_sync there).
+		o.AreasDir = ""
 	}
 	clk := o.clock
 	if clk == nil {
@@ -495,7 +501,10 @@ func (r *Runtime) Status() []sample.WorkloadContainerStatus {
 func (r *Runtime) Transitions() <-chan struct{} { return r.transitions }
 
 // Close stops the owner, cancels in-flight Docker calls and waits for every
-// side goroutine. Containers keep running: the next agent adopts them.
+// side goroutine. Containers keep running: the next agent adopts them --
+// except those of instances with area working copies, which are stopped so
+// the copies can make their final push (closeAllAreas); the next agent
+// removes every instance at adoption anyway.
 func (r *Runtime) Close() {
 	r.stopRouter()
 	r.closeOnce.Do(func() {
@@ -517,6 +526,10 @@ func (r *Runtime) handleClose() {
 		c := r.ctrs[id]
 		c.startupT, c.healthT, c.stableT, c.backoffT, c.sweepT = nil, nil, nil, nil, nil
 		r.failWaiters(c, ErrUnavailable{Reason: ReasonAgentOffline})
+		if c.areaSet != nil {
+			// closeAllAreas stops this container before the copies push.
+			c.areaSet.setContainer(c.dockerID)
+		}
 	}
 	r.stopped = true
 }

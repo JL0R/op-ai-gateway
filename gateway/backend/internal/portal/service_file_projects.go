@@ -98,20 +98,28 @@ type FileProjectServerDTO struct {
 	Name string `json:"name"`
 }
 
-// SetFileProjectMemberRemovedHook sets the callback run after a member left or
-// was removed from a project, and for every member of a project that was
-// deleted. The agent layer uses it to end that member's sessions in the project.
-func (s *Service) SetFileProjectMemberRemovedHook(fn func(ctx context.Context, projectID, userID string)) {
-	s.fileProjectMemberRemoved = fn
+// SetFileProjectMemberHook sets the callback run when a member's access to a
+// project changed, with the agent end reason that names the change:
+// routing.AgentEndMemberRemoved after a member left or was removed, and for
+// every member of a project that was deleted; routing.AgentEndRoleChanged
+// after a member got another role (an owner's heir included). The agent
+// layer uses it to end that member's sessions in the project, so their area
+// keys -- minted with the old access -- are revoked by the normal stop.
+func (s *Service) SetFileProjectMemberHook(fn func(ctx context.Context, projectID, userID, reason string)) {
+	s.fileProjectMemberChanged = fn
 }
 
-func (s *Service) memberRemoved(ctx context.Context, projectID string, userIDs ...string) {
-	if s.fileProjectMemberRemoved == nil {
+func (s *Service) memberChanged(ctx context.Context, projectID, reason string, userIDs ...string) {
+	if s.fileProjectMemberChanged == nil {
 		return
 	}
 	for _, id := range userIDs {
-		s.fileProjectMemberRemoved(ctx, projectID, id)
+		s.fileProjectMemberChanged(ctx, projectID, id, reason)
 	}
+}
+
+func (s *Service) memberRemoved(ctx context.Context, projectID string, userIDs ...string) {
+	s.memberChanged(ctx, projectID, routing.AgentEndMemberRemoved, userIDs...)
 }
 
 // projectsReady is the shared precondition of every project call.
@@ -588,6 +596,9 @@ func (s *Service) SetFileProjectMemberRole(ctx context.Context, userID, id, memb
 	if err := s.fileProjects.SetFileProjectMember(ctx, m); err != nil {
 		return FileProjectDTO{}, err
 	}
+	if current != role {
+		s.memberChanged(ctx, p.ID, routing.AgentEndRoleChanged, memberID)
+	}
 	return s.fileProjectDTO(ctx, p, FileProjectRoleOwner)
 }
 
@@ -606,20 +617,24 @@ func (s *Service) RemoveFileProjectMember(ctx context.Context, userID, id, membe
 		return ErrFileProjectForbidden
 	}
 	s.fileProjectMu.Lock()
-	removed, err := s.removeMemberLocked(ctx, p, memberID)
+	removed, heir, err := s.removeMemberLocked(ctx, p, memberID)
 	s.fileProjectMu.Unlock()
 	if err != nil {
 		return err
 	}
 	s.memberRemoved(ctx, p.ID, removed...)
+	if heir != "" {
+		s.memberChanged(ctx, p.ID, routing.AgentEndRoleChanged, heir)
+	}
 	return nil
 }
 
-// removeMemberLocked does the removal and returns the users whose access ended.
-func (s *Service) removeMemberLocked(ctx context.Context, p store.FileProject, memberID string) ([]string, error) {
+// removeMemberLocked does the removal and returns the users whose access ended
+// and the writer who became owner ("" when none did).
+func (s *Service) removeMemberLocked(ctx context.Context, p store.FileProject, memberID string) ([]string, string, error) {
 	members, err := s.fileProjects.FileProjectMembers(ctx, p.ID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var target *store.FileProjectMember
 	var heir *store.FileProjectMember // longest-standing writer; members are ordered by join time then id
@@ -632,10 +647,10 @@ func (s *Service) removeMemberLocked(ctx context.Context, p store.FileProject, m
 		}
 	}
 	if target == nil {
-		return nil, ErrFileProjectMemberNotFound
+		return nil, "", ErrFileProjectMemberNotFound
 	}
 	if target.Role != FileProjectRoleOwner {
-		return []string{memberID}, s.dropMember(ctx, p.ID, memberID)
+		return []string{memberID}, "", s.dropMember(ctx, p.ID, memberID)
 	}
 	if heir == nil {
 		// Nobody can take the project over: it goes, and with it every member's access.
@@ -645,16 +660,16 @@ func (s *Service) removeMemberLocked(ctx context.Context, p store.FileProject, m
 		}
 		if err := s.fileProjects.SoftDeleteFileProject(ctx, p.ID, s.clock().UTC()); err != nil {
 			if errors.Is(err, storeerr.ErrNotFound) {
-				return nil, ErrFileProjectNotFound
+				return nil, "", ErrFileProjectNotFound
 			}
-			return nil, err
+			return nil, "", err
 		}
-		return ids, nil
+		return ids, "", nil
 	}
 	if err := s.fileProjects.SetFileProjectOwner(ctx, p.ID, heir.UserID); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return []string{memberID}, s.dropMember(ctx, p.ID, memberID)
+	return []string{memberID}, heir.UserID, s.dropMember(ctx, p.ID, memberID)
 }
 
 func (s *Service) dropMember(ctx context.Context, projectID, userID string) error {

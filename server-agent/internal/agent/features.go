@@ -6,6 +6,7 @@ package agent
 import (
 	"encoding/json"
 	"op-ai-server-agent/internal/config"
+	"runtime"
 	"slices"
 )
 
@@ -995,9 +996,14 @@ var capabilitiesTemplates = func() (t [32]json.RawMessage) {
 	return t
 }()
 
+// capabilitiesGOOS is the host OS for capabilitiesIndex (tests replace it).
+var capabilitiesGOOS = runtime.GOOS
+
 // capabilitiesIndex is the capabilitiesTemplates index of cfg: bit 0 the
 // mirror serve role, bit 1 the mirror client role, bit 2 the hardlink opt-in, bit 3 the areas
-// directory, bit 4 (value 16) the workload areas directory.
+// directory, bit 4 (value 16) the workload areas directory -- never on
+// Windows, where the workload runtime cannot bind-mount a working copy
+// (Docker mounts take a POSIX source path) and ignores the directory.
 func capabilitiesIndex(cfg config.Config) int {
 	i := 0
 	if cfg.MirrorConfigured() {
@@ -1012,7 +1018,7 @@ func capabilitiesIndex(cfg config.Config) int {
 	if cfg.StorageAreasDir != "" {
 		i |= 8
 	}
-	if cfg.WorkloadAreasDir != "" {
+	if cfg.WorkloadAreasDir != "" && capabilitiesGOOS != "windows" {
 		i |= 16
 	}
 	return i
