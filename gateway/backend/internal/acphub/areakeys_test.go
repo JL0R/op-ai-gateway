@@ -150,9 +150,9 @@ func TestAreaSweepRevokesAtTheGraceDeadline(t *testing.T) {
 	}
 }
 
-// TestAreaSweepAfterAGatewayRestart: keys of a session this process never held (it ended
-// before a restart) are settled from the session's row: its instance is stopped again and
-// the keys go once that is confirmed; a live session is left alone.
+// TestAreaSweepAfterAGatewayRestart: keys of a session this process never held (it ended,
+// or its start failed, before a restart) are settled from the session's row: its instance
+// is stopped again and the keys go once that is confirmed; a live session is left alone.
 func TestAreaSweepAfterAGatewayRestart(t *testing.T) {
 	shortStopTimeout(t)
 	f := newFixture(t, nil)
@@ -162,19 +162,34 @@ func TestAreaSweepAfterAGatewayRestart(t *testing.T) {
 	if err := f.hub.Stop(f.ctx, s.ID, routing.AgentEndUserStopped); err != nil {
 		t.Fatal(err)
 	}
-	stops, revokes := len(f.relay.stopped()), len(log.calls())
 	log.hold(s.ID)        // ended, keys left over by an earlier process
 	log.hold("ags_other") // no row at all
+	// A start that failed after its keys were minted leaves a failed row.
+	failed, _ := f.start()
+	if err := f.hub.Stop(f.ctx, failed.ID, routing.AgentEndUserStopped); err != nil {
+		t.Fatal(err)
+	}
+	failedRow := f.row(failed.ID)
+	failedRow.State, failedRow.EndReason = routing.AgentStateFailed, routing.AgentEndAgentError
+	if err := f.store.UpdateAgentSession(f.ctx, failedRow); err != nil {
+		t.Fatal(err)
+	}
+	stops, revokes := len(f.relay.stopped()), len(log.calls())
+	log.hold(failed.ID)
 	live, _ := f.start()
 	log.hold(live.ID) // a live session owns its keys
 	f.hub.mu.Lock()
 	f.hub.areaHolds = map[string]areaHold{}
 	f.hub.mu.Unlock()
 	f.hub.sweepAreaKeys(f.ctx)
-	if got := log.calls()[revokes:]; !slices.Equal(got, []string{s.ID}) {
-		t.Fatalf("sweep revokes %v, want [%s] (a missing row waits for the deadline, a live session is its own)", got, s.ID)
+	got := log.calls()[revokes:]
+	slices.Sort(got)
+	want := []string{s.ID, failed.ID}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("sweep revokes %v, want %v (ended and failed; a missing row waits for the deadline, a live session is its own)", got, want)
 	}
-	if n := len(f.relay.stopped()); n != stops+1 {
-		t.Fatalf("stops %d, want %d (one retry from the row)", n, stops+1)
+	if n := len(f.relay.stopped()); n != stops+2 {
+		t.Fatalf("stops %d, want %d (one retry from each row)", n, stops+2)
 	}
 }

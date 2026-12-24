@@ -28,6 +28,28 @@ var (
 	maxBackoff = 30 * time.Second
 )
 
+// catchUpKicks decides when follow asks the run for a push after a
+// successful pull: always right after a pause; otherwise only for local
+// changes still waiting, and for the same number of them at most once per
+// maxBackoff. A change that cannot be pushed is so not retried at the rate
+// of clean reconnects (whose backoff restarts at minBackoff).
+type catchUpKicks struct {
+	pending int
+	at      time.Time
+}
+
+func (k *catchUpKicks) due(now time.Time, wasPaused bool, pending int) bool {
+	switch {
+	case wasPaused:
+	case pending <= 0:
+		return false
+	case pending == k.pending && now.Sub(k.at) < maxBackoff:
+		return false
+	}
+	k.pending, k.at = pending, now
+	return true
+}
+
 // rescanEvery is the live mode's safety-net rescan.
 var rescanEvery = 60 * time.Second
 
@@ -171,10 +193,11 @@ func (c *Copy) skipDir(rel string) bool {
 // past the copy reloads the tree on the next pull.
 func (c *Copy) follow(ctx context.Context) {
 	backoff := minBackoff
+	var kicks catchUpKicks
 	for ctx.Err() == nil {
 		wasPaused := c.State().Paused
 		if err := c.Pull(ctx); err == nil {
-			if wasPaused || c.State().PendingLocal > 0 {
+			if kicks.due(time.Now(), wasPaused, c.State().PendingLocal) {
 				// Back after a pause: push what piled up locally. The
 				// pause may also have been the run's own failed push
 				// that raced this pull (wasPaused read before it), so

@@ -70,7 +70,7 @@ func (h *Hub) goSweepAreaKeys(ctx context.Context) {
 // after a confirmed one, or without one once areaRevokeDeadline has passed since the
 // session's end (the ServerAgent deletes the working copies after its grace period
 // anyway). A session this process does not know (a gateway restart) is read from the
-// store; one that is still active is left alone (its recovery owns it).
+// store; one that is not terminal (ended or failed) is left alone (its recovery owns it).
 func (h *Hub) sweepAreaKeys(ctx context.Context) {
 	d := h.d
 	if d.RevokeAreas == nil || d.AreaKeySessions == nil {
@@ -129,8 +129,8 @@ func (h *Hub) settleAreaHold(ctx context.Context, id string, hold areaHold) {
 	h.mu.Unlock()
 }
 
-// holdFromStore builds the hold of a session this process holds none for: an ended
-// session's instance and end time from its row, a session whose row is gone with no
+// holdFromStore builds the hold of a session this process holds none for: an ended or
+// failed session's instance and end time from its row, a session whose row is gone with no
 // instance to stop (its deadline starts now). false: the session is still active, or the
 // store could not be read.
 func (h *Hub) holdFromStore(ctx context.Context, id string) (areaHold, bool) {
@@ -145,7 +145,9 @@ func (h *Hub) holdFromStore(ctx context.Context, id string) (areaHold, bool) {
 	case err != nil:
 		h.log.Error("acphub: read a session holding area keys", "session", id, "err", err)
 		return areaHold{}, false
-	case row.State != routing.AgentStateEnded:
+	case row.State != routing.AgentStateEnded && row.State != routing.AgentStateFailed:
+		// A failed start may have minted keys before it failed: both
+		// terminal states are settled; anything else is still live.
 		return areaHold{}, false
 	}
 	hold := areaHold{instanceKey: row.InstanceKey, since: now, stopped: row.InstanceKey == ""}

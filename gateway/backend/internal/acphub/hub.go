@@ -237,14 +237,16 @@ const (
 )
 
 // instanceStopTimeout bounds the wait for an instance stop: the router answers once the
-// container is stopped (Docker's 10 s grace and a kill), its area working copies made their
-// final push (bounded by the ServerAgent at 60 s) and it is removed.
+// instance is gone. The ServerAgent's worst case before any network time is 120 s: the
+// Docker stop (10 s grace plus 10 s slack), a kill (10 s), the working copies' final push
+// (bounded at 60 s), the removal (10 s) and the leftover sweep (listing and network
+// removal, 10 s each). 150 s leaves a 30 s margin for the network and the router.
 // areaRevokeDeadline is how long after a session's end its area keys outlive an
 // unconfirmed stop: the ServerAgent's default grace period (workload_area_grace_seconds,
 // 3600), after which it deletes the working copies anyway, plus a margin. Variables so
 // tests can shorten them.
 var (
-	instanceStopTimeout = 100 * time.Second
+	instanceStopTimeout = 150 * time.Second
 	areaRevokeDeadline  = 3600*time.Second + 15*time.Minute
 )
 

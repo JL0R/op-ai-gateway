@@ -294,3 +294,30 @@ func TestCloseKeepsTheCopyWhenTheFinalPushFails(t *testing.T) {
 		t.Fatal("Abort pushed")
 	}
 }
+
+// TestCatchUpKicksAreThrottled: clean reconnects once a second with the same
+// unpushable change waiting kick a push only when the change count moves or
+// maxBackoff has passed since the last kick; a pause always kicks.
+func TestCatchUpKicksAreThrottled(t *testing.T) {
+	var k catchUpKicks
+	now := testNow
+	kicks := 0
+	for range 90 { // 90 reconnects, one per second
+		if k.due(now, false, 1) {
+			kicks++
+		}
+		now = now.Add(time.Second)
+	}
+	if want := 3; kicks != want { // at 0 s, 30 s and 60 s
+		t.Fatalf("%d kicks in 90 clean reconnects, want %d", kicks, want)
+	}
+	if !k.due(now, false, 2) {
+		t.Error("a changed count of waiting changes did not kick")
+	}
+	if !k.due(now, true, 2) {
+		t.Error("a pause did not kick")
+	}
+	if k.due(now.Add(time.Hour), false, 0) {
+		t.Error("kicked with nothing waiting")
+	}
+}
