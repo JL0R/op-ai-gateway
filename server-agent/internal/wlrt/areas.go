@@ -927,10 +927,12 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 		// Copies still waiting for their final push are given up now: the
 		// grace period was their time.
 		r.abandonAreas(iid)
+		// The trees leave the mount allowlist before they go, so no start
+		// can mount one that is being deleted.
+		r.areas.forgetBelow(filepath.Join(root, iid))
 		if err := removeInstanceDir(root, iid); err != nil {
 			slog.Warn("workload: an instance's area working copies could not be deleted", "instance", iid, "code", areasync.CodeLocalIO)
 		}
-		r.areas.forgetBelow(filepath.Join(root, iid))
 		close(done)
 		r.post(func() {
 			if r.areaDirs[iid] == d {

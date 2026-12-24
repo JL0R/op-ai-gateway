@@ -220,7 +220,20 @@ func TestPausedWhileNoTargetCatchesUp(t *testing.T) {
 	waitFor(t, 5*time.Second, "unpause", func() bool { return !c.State().Paused })
 }
 
+// shortBackoff shortens the journal subscription's reconnect backoff, so a
+// test that cuts and restores the connection does not race the doubling
+// (1 s up to 30 s) against its own wait. Call it before the copy is opened:
+// cleanups run in reverse, so the copy's Run has ended when the values are
+// restored.
+func shortBackoff(t *testing.T) {
+	t.Helper()
+	lo, hi := minBackoff, maxBackoff
+	minBackoff, maxBackoff = 10*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { minBackoff, maxBackoff = lo, hi })
+}
+
 func TestLiveCatchesUpAfterPause(t *testing.T) {
+	shortBackoff(t)
 	st := newStore(t)
 	f := newFlaky(t, st)
 	c, dir := openCopy(t, st, func(s *Spec) {

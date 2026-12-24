@@ -19,8 +19,11 @@ const (
 	debounceDelay = 200 * time.Millisecond
 	// defaultInterval is the interval mode's period without IntervalSeconds.
 	defaultInterval = 30 * time.Second
-	// minBackoff and maxBackoff bound the wait before the journal
-	// subscription reconnects.
+)
+
+// minBackoff and maxBackoff bound the wait before the journal subscription
+// reconnects. Variables only so tests can shorten them.
+var (
 	minBackoff = time.Second
 	maxBackoff = 30 * time.Second
 )
@@ -171,8 +174,11 @@ func (c *Copy) follow(ctx context.Context) {
 	for ctx.Err() == nil {
 		wasPaused := c.State().Paused
 		if err := c.Pull(ctx); err == nil {
-			if wasPaused {
-				// Back after a pause: push what piled up locally.
+			if wasPaused || c.State().PendingLocal > 0 {
+				// Back after a pause: push what piled up locally. The
+				// pause may also have been the run's own failed push
+				// that raced this pull (wasPaused read before it), so
+				// local changes still waiting count too.
 				select {
 				case c.kick <- struct{}{}:
 				default:
