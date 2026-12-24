@@ -33,6 +33,11 @@ type FileArea struct {
 	UpdatedAt              time.Time
 	DeletedAt              *time.Time
 	LastCompactedAt        *time.Time
+	// The area's retention in seconds (migration 167); nil means the
+	// default of each band.
+	RetentionAllSeconds    *int64
+	RetentionHourlySeconds *int64
+	RetentionDailySeconds  *int64
 }
 
 // FileAreaSecret is one principal's bearer secret for an area. The secret is
@@ -48,7 +53,8 @@ type FileAreaSecret struct {
 
 const fileAreaColumns = `id, name, owner_kind, owner_id, scope, scope_ref, storage_server_id, mode,
 	quota_bytes, used_bytes, head_seq, entries_since_checkpoint, usage_at, dek_sealed, key_version,
-	created_at, updated_at, deleted_at, last_compacted_at`
+	created_at, updated_at, deleted_at, last_compacted_at,
+	retention_all_seconds, retention_hourly_seconds, retention_daily_seconds`
 
 // CreateFileArea inserts an area and its first secret in one transaction. A
 // live area already held by the same owner/scope/ref (or a reused id) is
@@ -61,10 +67,11 @@ func (s *SQLStore) CreateFileArea(ctx context.Context, area FileArea, secret Fil
 	defer func() { _ = tx.Rollback() }()
 	_, err = s.execOn(ctx, tx, `
 		insert into file_areas (`+fileAreaColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		area.ID, area.Name, area.OwnerKind, area.OwnerID, area.Scope, area.ScopeRef, area.StorageServerID, area.Mode,
 		area.QuotaBytes, area.UsedBytes, int64(area.HeadSeq), area.EntriesSinceCheckpoint, area.UsageAt, area.DEKSealed, area.KeyVersion,
 		area.CreatedAt, area.UpdatedAt, area.DeletedAt, area.LastCompactedAt,
+		area.RetentionAllSeconds, area.RetentionHourlySeconds, area.RetentionDailySeconds,
 	)
 	if err != nil {
 		return s.mapFileAreaWriteError(err, "create file area")
@@ -149,9 +156,10 @@ func scanFileArea(row rowScanner) (FileArea, error) {
 	var a FileArea
 	var headSeq int64
 	var usageAt, deletedAt, compactedAt sql.NullTime
+	var keepAll, keepHourly, keepDaily sql.NullInt64
 	err := row.Scan(&a.ID, &a.Name, &a.OwnerKind, &a.OwnerID, &a.Scope, &a.ScopeRef, &a.StorageServerID, &a.Mode,
 		&a.QuotaBytes, &a.UsedBytes, &headSeq, &a.EntriesSinceCheckpoint, &usageAt, &a.DEKSealed, &a.KeyVersion,
-		&a.CreatedAt, &a.UpdatedAt, &deletedAt, &compactedAt)
+		&a.CreatedAt, &a.UpdatedAt, &deletedAt, &compactedAt, &keepAll, &keepHourly, &keepDaily)
 	if err == sql.ErrNoRows {
 		return FileArea{}, ErrNotFound
 	}
@@ -161,7 +169,16 @@ func scanFileArea(row rowScanner) (FileArea, error) {
 	a.HeadSeq = uint64(headSeq)
 	a.CreatedAt, a.UpdatedAt = a.CreatedAt.UTC(), a.UpdatedAt.UTC()
 	a.UsageAt, a.DeletedAt, a.LastCompactedAt = nullTimeUTC(usageAt), nullTimeUTC(deletedAt), nullTimeUTC(compactedAt)
+	a.RetentionAllSeconds, a.RetentionHourlySeconds, a.RetentionDailySeconds = nullInt64Ptr(keepAll), nullInt64Ptr(keepHourly), nullInt64Ptr(keepDaily)
 	return a, nil
+}
+
+func nullInt64Ptr(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	n := v.Int64
+	return &n
 }
 
 func nullTimeUTC(t sql.NullTime) *time.Time {
@@ -184,6 +201,14 @@ func (s *SQLStore) updateFileArea(ctx context.Context, what, q string, args ...a
 func (s *SQLStore) UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error {
 	return s.updateFileArea(ctx, "update file area quota",
 		`update file_areas set quota_bytes = ?, updated_at = ? where id = ?`, quota, time.Now().UTC(), id)
+}
+
+// UpdateFileAreaRetention sets an area's retention bands in seconds; nil
+// restores a band's default.
+func (s *SQLStore) UpdateFileAreaRetention(ctx context.Context, id string, all, hourly, daily *int64) error {
+	return s.updateFileArea(ctx, "update file area retention", `
+		update file_areas set retention_all_seconds = ?, retention_hourly_seconds = ?, retention_daily_seconds = ?,
+		updated_at = ? where id = ?`, all, hourly, daily, time.Now().UTC(), id)
 }
 
 // RecordFileAreaUsage stores the usage a storage server last reported.

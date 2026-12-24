@@ -113,6 +113,7 @@ var hints = map[string]string{
 	codeStale:                   "the file changed since the version you passed; read or stat it again",
 	"files.quota_exceeded":      "the storage quota of this root is used up",
 	"files.too_large":           "the content is too large for this tool",
+	"files.leased":              "this root has one writer at a time and another one holds it; try again later",
 	"files.storage_unavailable": "the storage server is not reachable right now; try again later",
 }
 

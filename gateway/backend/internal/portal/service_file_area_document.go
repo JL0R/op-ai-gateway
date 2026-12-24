@@ -17,11 +17,14 @@ import (
 const AgentFeatureAreaStore = "area_store"
 
 // AgentAreaGrantDTO is one area of a storage server in the transfer document. It
-// mirrors the agent's transfer.AreaGrant byte for byte.
+// mirrors the agent's transfer.AreaGrant byte for byte. Exclusive is set for an
+// area of mode exclusive: the storage server then fences every append with the
+// epoch of the area's lease.
 type AgentAreaGrantDTO struct {
 	AreaID     string            `json:"area_id"`
 	QuotaBytes int64             `json:"quota_bytes"`
 	Keys       []AgentAreaKeyDTO `json:"keys"`
+	Exclusive  bool              `json:"exclusive,omitempty"`
 }
 
 // AgentAreaKeyDTO is one access key of an area: the SHA-256 of its secret and the
@@ -74,7 +77,7 @@ func (s *Service) areaGrants(ctx context.Context, serverID string) ([]AgentAreaG
 			keys = append(keys, AgentAreaKeyDTO{SecretSHA256: sec.SecretSHA256, Access: sec.Access})
 		}
 		sort.Slice(keys, func(i, j int) bool { return keys[i].SecretSHA256 < keys[j].SecretSHA256 })
-		out = append(out, AgentAreaGrantDTO{AreaID: a.ID, QuotaBytes: a.QuotaBytes, Keys: keys})
+		out = append(out, AgentAreaGrantDTO{AreaID: a.ID, QuotaBytes: a.QuotaBytes, Keys: keys, Exclusive: a.Mode == AreaModeExclusive})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].AreaID < out[j].AreaID })
 	return out, nil

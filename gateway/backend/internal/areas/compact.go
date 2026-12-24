@@ -39,11 +39,13 @@ type RecordTime struct {
 }
 
 // CompactResult reports one compaction: the area's checkpoint afterwards,
-// the journal entries dropped, and the chunks the GC deleted or kept
-// because they were touched within the grace.
+// the journal entries dropped, the auto snapshot marks deleted as outside
+// the retention, and the chunks the GC deleted or kept because they were
+// touched within the grace.
 type CompactResult struct {
 	CheckpointSeq                             uint64
 	DroppedEntries, DeletedChunks, KeptRecent int
+	DeletedMarks                              int
 }
 
 // RetainedSeqs returns, ascending, the journal states retention keeps:
@@ -70,6 +72,49 @@ type CompactResult struct {
 // narrows.) Monotonicity assumes record times do not decrease with seq;
 // the storage server's journal clamps them so.
 func RetainedSeqs(records []RecordTime, head uint64, now time.Time, r Retention) []uint64 {
+	return retained(records, head, now, r, true)
+}
+
+// RetainedMarks returns, ascending, the journal states retention keeps in
+// an area with snapshot marks (volumes, state areas): there the marks plus
+// the head are the only candidates, instead of every record. It keeps head,
+// every named mark, and the auto marks RetainedSeqs would keep among the
+// auto marks by their mark times, without a base state: an auto mark older
+// than the daily band is outside the retention. Like RetainedSeqs it is
+// monotone for marks stamped at their put time, which the storage server
+// does.
+func RetainedMarks(marks []Mark, head uint64, now time.Time, r Retention) []uint64 {
+	var auto []RecordTime
+	var named []uint64
+	for _, m := range marks {
+		if m.Kind == MarkNamed {
+			named = append(named, m.Seq)
+			continue
+		}
+		auto = append(auto, RecordTime{Seq: m.Seq, Time: m.Time})
+	}
+	return mergeSeqs(retained(auto, head, now, r, false), named)
+}
+
+// mergeSeqs returns the ascending union of the ascending a and extra.
+func mergeSeqs(a, extra []uint64) []uint64 {
+	set := map[uint64]bool{}
+	for _, s := range a {
+		set[s] = true
+	}
+	for _, s := range extra {
+		set[s] = true
+	}
+	out := make([]uint64, 0, len(set))
+	for s := range set {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// retained is RetainedSeqs; withBase adds the base state.
+func retained(records []RecordTime, head uint64, now time.Time, r Retention, withBase bool) []uint64 {
 	allFrom := now.Add(-r.All)
 	hourFrom := now.Add(-r.Hourly).UTC().Truncate(time.Hour)
 	dayFrom := now.Add(-r.Daily).UTC().Truncate(24 * time.Hour)
@@ -94,7 +139,7 @@ func RetainedSeqs(records []RecordTime, head uint64, now time.Time, r Retention)
 			base, hasBase = max(base, rec.Seq), true
 		}
 	}
-	if hasBase {
+	if hasBase && withBase {
 		keep[base] = true
 	}
 	for _, s := range hours {
@@ -127,6 +172,9 @@ type compactPlan struct {
 	checkpoint []byte
 	drops      []entryRef
 	keep       map[string]struct{}
+	// staleMarks are the auto snapshot marks outside the retention, deleted
+	// once the journal compaction succeeded.
+	staleMarks []uint64
 }
 
 // pendingEntry is the newest entry of a file seen so far; whether it is
@@ -145,7 +193,9 @@ type pendingEntry struct {
 //  2. It computes the retained seqs R (RetainedSeqs at now) over the
 //     journal's records and, when c0 > 0, the checkpoint's state c0 at the
 //     time its record was written (the checkpoint carries it, since the
-//     record itself is truncated). r0 = min(R).
+//     record itself is truncated). An area with snapshot marks computes R
+//     over its marks instead (RetainedMarks: the head, every named mark,
+//     the auto marks the retention keeps). r0 = min(R).
 //  3. When r0 > c0 it stores the checkpoint of the tree at r0. When r0 =
 //     c0, the checkpoint stays (R3). r0 < c0 is refused: the server serves
 //     only its newest checkpoint, so a retained state below it could not be
@@ -156,9 +206,10 @@ type pendingEntry struct {
 //  5. It truncates the journal through r0 (only when it stored that
 //     checkpoint; else nothing) and drops the entries in (r0, H] that are
 //     not retained.
-//  6. Only once that succeeded, it deletes the stored chunks that neither
-//     the tree at r0 nor a retained entry references and that the storage
-//     server has not seen touched since an hour before the job.
+//  6. Only once that succeeded, it deletes the auto snapshot marks outside
+//     R, then the stored chunks that neither the tree at r0 nor a retained
+//     entry references and that the storage server has not seen touched
+//     since an hour before the job.
 //
 // It never holds the journal: it reads it twice. In memory are the trees,
 // the keep set, the record times, the newest entry of every file (about the
@@ -204,6 +255,13 @@ func (c *Client) Compact(ctx context.Context, areaID string, now time.Time, r Re
 	}
 	res.DroppedEntries = len(plan.drops)
 
+	for _, seq := range plan.staleMarks {
+		if err := tp.deleteMark(ctx, seq); err != nil {
+			return res, err
+		}
+		res.DeletedMarks++
+	}
+
 	res.DeletedChunks, res.KeptRecent, err = c.collectGarbage(ctx, tp, plan.keep, jobStart)
 	return res, err
 }
@@ -222,7 +280,18 @@ func planCompaction(ctx context.Context, tp *transport, k *areacrypt.Keys, now t
 	if head == 0 {
 		return &compactPlan{empty: true}, nil
 	}
-	p := &compactPlan{c0: c0, r0: retained[0], keep: map[string]struct{}{}}
+	// The marks are listed after the head was read: a mark put meanwhile
+	// is at a seq past it or at it (a writer marks what it just pushed),
+	// and the head is always retained.
+	marks, err := tp.marks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var stale []uint64
+	if len(marks) > 0 {
+		retained, stale = markRetention(marks, c0, head, now, r)
+	}
+	p := &compactPlan{c0: c0, r0: retained[0], keep: map[string]struct{}{}, staleMarks: stale}
 	if p.r0 < c0 {
 		// Only when the journal below c0 is still there (another writer's
 		// checkpoint, or a compact that failed after its checkpoint was
@@ -242,6 +311,27 @@ func planCompaction(ctx context.Context, tp *transport, k *areacrypt.Keys, now t
 	}
 	ep.finish()
 	return p, nil
+}
+
+// markRetention returns the retained seqs of an area with marks and its
+// auto marks outside them. Only marks within [c0, head] are candidates: one
+// past the head was put after the head was read and is left alone; one
+// below the checkpoint names a state the area no longer holds, so it cannot
+// be retained (an auto one is deleted, a named one is left to its owner).
+func markRetention(marks []Mark, c0, head uint64, now time.Time, r Retention) (retained, stale []uint64) {
+	var usable []Mark
+	for _, m := range marks {
+		if m.Seq >= c0 && m.Seq <= head {
+			usable = append(usable, m)
+		}
+	}
+	retained = RetainedMarks(usable, head, now, r)
+	for _, m := range marks {
+		if m.Kind != MarkNamed && m.Seq <= head && !retainedBetween(retained, m.Seq, m.Seq+1) {
+			stale = append(stale, m.Seq)
+		}
+	}
+	return retained, stale
 }
 
 // loadBaseCheckpoint loads the latest checkpoint: its seq c0 and its tree

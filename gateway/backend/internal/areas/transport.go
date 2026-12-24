@@ -82,6 +82,8 @@ func kindFor(status int, code string) error {
 		return errTruncated
 	case status == http.StatusRequestEntityTooLarge:
 		return ErrTooLarge
+	case status == http.StatusConflict && (code == codeLeased || code == codeFenced):
+		return ErrLeased
 	}
 	// 401, 404, 410 area.purged, 408, 429, 5xx, and 400 or 405 (a request
 	// outside the contract, e.g. a server of another version): the area
@@ -285,9 +287,11 @@ func (tp *transport) chunkSize(ctx context.Context, id string) (int64, error) {
 }
 
 // appendEntries appends one record. A CAS refusal is errConflict with the
-// conflicts.
+// conflicts. The record carries the lease epoch ctx holds (WithLeaseEpoch),
+// if any; an exclusive area refuses it without the current one, which is
+// ErrLeased.
 func (tp *transport) appendEntries(ctx context.Context, entries []wireEntry) (uint64, []wireConflict, error) {
-	body, err := json.Marshal(appendRequest{Entries: entries})
+	body, err := json.Marshal(appendRequest{Entries: entries, Epoch: leaseEpoch(ctx)})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -299,6 +303,9 @@ func (tp *transport) appendEntries(ctx context.Context, entries []wireEntry) (ui
 		var c conflictResponse
 		if err := decodeBody(resp, maxSmallResponse, &c); err != nil {
 			return 0, nil, err
+		}
+		if c.Code == codeFenced {
+			return 0, nil, &storageError{status: http.StatusConflict, code: c.Code, kind: ErrLeased}
 		}
 		return 0, c.Conflicts, errConflict
 	}

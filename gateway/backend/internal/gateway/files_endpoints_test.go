@@ -232,6 +232,67 @@ func TestAdminQuotaPatch(t *testing.T) {
 	}
 }
 
+func TestAdminRetentionPatch(t *testing.T) {
+	env := newFilesEnv(t, true)
+	id := "far_" + strings.Repeat("d", 32)
+	env.area(t, id, "usr_stranger", portal.AreaScopeAll, "", 100)
+	path := "/api/admin/files/areas/" + id
+	get := func() store.FileArea {
+		a, err := env.areas.FileAreaByID(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	// Retention alone; an absent band is its default.
+	doGroupReq(t, env.srv, env.owner, http.MethodPatch, path, map[string]any{"retention_all_seconds": 3600, "retention_daily_seconds": 90 * 86400}, http.StatusNoContent, nil)
+	if a := get(); a.RetentionAllSeconds == nil || *a.RetentionAllSeconds != 3600 || a.RetentionHourlySeconds != nil ||
+		a.RetentionDailySeconds == nil || *a.RetentionDailySeconds != 90*86400 || a.QuotaBytes != 100 {
+		t.Fatalf("after the retention patch = %+v", a)
+	}
+	// Quota alone leaves the retention.
+	doGroupReq(t, env.srv, env.owner, http.MethodPatch, path, map[string]any{"quota_bytes": 5}, http.StatusNoContent, nil)
+	if a := get(); a.QuotaBytes != 5 || a.RetentionAllSeconds == nil {
+		t.Fatalf("after the quota patch = %+v", a)
+	}
+	// Both, with null restoring the defaults.
+	doGroupReq(t, env.srv, env.owner, http.MethodPatch, path, map[string]any{"quota_bytes": 6, "retention_all_seconds": nil}, http.StatusNoContent, nil)
+	if a := get(); a.QuotaBytes != 6 || a.RetentionAllSeconds != nil || a.RetentionDailySeconds != nil {
+		t.Fatalf("after the combined patch = %+v", a)
+	}
+	for _, body := range []map[string]any{
+		{"retention_all_seconds": -1},
+		{"retention_all_seconds": 7200, "retention_hourly_seconds": 3600},
+		{"retention_hourly_seconds": 7200, "retention_daily_seconds": 3600},
+		{"quota_bytes": 9, "retention_daily_seconds": 60}, // daily below the default hourly
+	} {
+		if code := env.errCode(t, env.owner, http.MethodPatch, path, body, http.StatusBadRequest); code != "files.retention_invalid" {
+			t.Errorf("%v code = %q, want files.retention_invalid", body, code)
+		}
+	}
+	// Nothing was stored by a refused patch, the quota of a mixed one neither;
+	// a negative quota is refused before the retention is stored.
+	if code := env.errCode(t, env.owner, http.MethodPatch, path, map[string]any{"quota_bytes": -1, "retention_all_seconds": 60}, http.StatusBadRequest); code != "files.quota_invalid" {
+		t.Fatalf("negative quota with retention code = %q", code)
+	}
+	if a := get(); a.QuotaBytes != 6 || a.RetentionAllSeconds != nil || a.RetentionHourlySeconds != nil || a.RetentionDailySeconds != nil {
+		t.Fatalf("a refused patch changed the area: %+v", a)
+	}
+	env.errCode(t, env.stranger, http.MethodPatch, path, map[string]any{"retention_all_seconds": 60}, http.StatusForbidden)
+}
+
+// The portal's default retention is the area client's.
+func TestFileAreaRetentionDefaults(t *testing.T) {
+	if got := FileAreaRetention(store.FileArea{}); got != areas.DefaultRetention {
+		t.Fatalf("default retention = %+v, want %+v", got, areas.DefaultRetention)
+	}
+	all, hourly := int64(60), int64(120)
+	got := FileAreaRetention(store.FileArea{RetentionAllSeconds: &all, RetentionHourlySeconds: &hourly})
+	if got != (areas.Retention{All: time.Minute, Hourly: 2 * time.Minute, Daily: areas.DefaultRetention.Daily}) {
+		t.Fatalf("retention = %+v", got)
+	}
+}
+
 func TestMethodNotAllowed(t *testing.T) {
 	env := newFilesEnv(t, true)
 	for _, c := range []struct{ method, path, allow string }{
@@ -270,6 +331,8 @@ func TestAreasClientErrorsMapToStatuses(t *testing.T) {
 		{areas.ErrReadOnly, http.StatusForbidden, "files.read_only"},
 		{areas.ErrQuota, http.StatusInsufficientStorage, "files.quota_exceeded"},
 		{areas.ErrTooLarge, http.StatusRequestEntityTooLarge, "files.too_large"},
+		{areas.ErrLeased, http.StatusConflict, "files.leased"},
+		{portal.ErrFilesRetentionInvalid, http.StatusBadRequest, "files.retention_invalid"},
 		{areas.ErrUnavailable, http.StatusServiceUnavailable, "files.storage_unavailable"},
 		{portal.ErrFilesKeyRequired, http.StatusConflict, "files.key_required"},
 		{portal.ErrFilesNoStorageServer, http.StatusConflict, "files.no_storage_server"},

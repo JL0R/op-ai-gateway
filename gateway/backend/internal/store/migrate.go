@@ -200,6 +200,7 @@ var migrations = []migration{
 	{version: 164, name: "file_projects", up: migration164Up},
 	{version: 165, name: "chats_project", up: migration165Up},
 	{version: 166, name: "agent_templates_sync", up: migration166Up},
+	{version: 167, name: "file_area_retention", up: migration167Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7148,6 +7149,24 @@ func migration166Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		"state_dir text not null default ''",
 	} {
 		if err := addColumnIfMissing(ctx, tx, dl, "agent_templates", col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration167Up gives a file area its own retention: retention_all_seconds
+// (keep every state this long), retention_hourly_seconds (then one state per
+// hour back this far) and retention_daily_seconds (then one per day back this
+// far). NULL means the default (24 h, 7 d, 30 d), so existing areas keep it.
+// addColumnIfMissing keeps the migration re-runnable.
+func migration167Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"retention_all_seconds bigint null",
+		"retention_hourly_seconds bigint null",
+		"retention_daily_seconds bigint null",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "file_areas", col); err != nil {
 			return err
 		}
 	}

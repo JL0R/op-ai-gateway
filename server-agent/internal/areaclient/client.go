@@ -55,6 +55,19 @@ var (
 	// ErrStreamIdle is a subscription that stayed silent (not even a
 	// heartbeat) past the idle limit.
 	ErrStreamIdle = errors.New("areaclient: subscription idle")
+	// ErrLeased is an acquire while another holder's lease is live; the
+	// error is a *LeasedError.
+	ErrLeased = errors.New("areaclient: area is leased by another holder")
+	// ErrFenced is an append to an exclusive area, or a renew, whose epoch
+	// is not the current lease's or whose lease expired, was released or
+	// was broken: the writer lost the lease.
+	ErrFenced = errors.New("areaclient: lease epoch is not current")
+)
+
+// Storage codes the client tells apart.
+const (
+	codeLeased = "area.leased"
+	codeFenced = "area.fenced"
 )
 
 // StorageError is a refusal of the storage listener: its status, its {"code"}
@@ -188,6 +201,10 @@ func kindFor(status int, code string) error {
 		return ErrTruncated
 	case status == http.StatusRequestEntityTooLarge:
 		return ErrTooLarge
+	case status == http.StatusConflict && code == codeLeased:
+		return ErrLeased
+	case status == http.StatusConflict && code == codeFenced:
+		return ErrFenced
 	}
 	return ErrUnavailable
 }
@@ -447,7 +464,8 @@ type Page struct {
 // Append appends entries as one record and returns its seq. An entry whose
 // base version is no longer the file's head refuses the whole append: the
 // conflicts come back with ErrConflict. epoch is the writer's fencing
-// epoch; 0 means unfenced and is left out of the request.
+// epoch; 0 means unfenced and is left out of the request. An exclusive area
+// refuses an append without the current lease's epoch with ErrFenced.
 func (c *Client) Append(ctx context.Context, entries []Entry, epoch uint64) (uint64, []Conflict, error) {
 	body, err := json.Marshal(struct {
 		Entries []Entry `json:"entries"`
@@ -462,10 +480,14 @@ func (c *Client) Append(ctx context.Context, entries []Entry, epoch uint64) (uin
 	}
 	if resp.StatusCode == http.StatusConflict {
 		var r struct {
+			Code      string     `json:"code"`
 			Conflicts []Conflict `json:"conflicts"`
 		}
 		if err := decodeBody(resp, maxSmallResponse, &r); err != nil {
 			return 0, nil, err
+		}
+		if r.Code == codeFenced {
+			return 0, nil, &StorageError{Status: http.StatusConflict, Code: r.Code, kind: ErrFenced}
 		}
 		return 0, r.Conflicts, ErrConflict
 	}

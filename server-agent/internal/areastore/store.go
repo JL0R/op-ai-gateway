@@ -10,6 +10,8 @@
 //	  chunks/<id[0:2]>/<id>        sealed chunks, addressed by id
 //	  journal/<20-digit seq>.jsonl gapless record log, one record per line
 //	  checkpoints/<20-digit seq>.ckpt sealed full-tree states
+//	  lease.json                   the exclusive lease and its epoch high-water mark
+//	  snapshots.json               snapshot marks (journal seqs kept for restore)
 //
 // The store never decrypts anything: chunks, entry payloads and checkpoints
 // are opaque bytes sealed by key holders. It only sees the plaintext
@@ -134,6 +136,9 @@ type Store struct {
 	ckptSeq          uint64           // the newest checkpoint's seq; 0 = none
 	entriesSinceCkpt int64
 	created          time.Time
+
+	lease leaseDoc   // lease.json as of the last durable write
+	marks []Snapshot // snapshots.json, ascending by seq
 }
 
 type meta struct {
@@ -211,6 +216,14 @@ func Open(dir, areaID string, now func() time.Time) (*Store, error) {
 
 func (s *Store) load() error {
 	if err := s.loadMeta(); err != nil {
+		return err
+	}
+	// Before the sweep: a lease temp file a crash left can raise the
+	// epoch high-water mark.
+	if err := s.loadLease(); err != nil {
+		return err
+	}
+	if err := s.loadSnapshots(); err != nil {
 		return err
 	}
 	if err := s.sweepTemps("."); err != nil {

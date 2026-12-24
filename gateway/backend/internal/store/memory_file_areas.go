@@ -30,7 +30,18 @@ func copyFileArea(a FileArea) FileArea {
 	a.UsageAt = copyTimePtr(a.UsageAt)
 	a.DeletedAt = copyTimePtr(a.DeletedAt)
 	a.LastCompactedAt = copyTimePtr(a.LastCompactedAt)
+	a.RetentionAllSeconds = copyInt64Ptr(a.RetentionAllSeconds)
+	a.RetentionHourlySeconds = copyInt64Ptr(a.RetentionHourlySeconds)
+	a.RetentionDailySeconds = copyInt64Ptr(a.RetentionDailySeconds)
 	return a
+}
+
+func copyInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	n := *v
+	return &n
 }
 
 func copyTimePtr(t *time.Time) *time.Time {
@@ -126,6 +137,13 @@ func (m *MemoryFileAreaStore) mutate(id string, fn func(*FileArea)) error {
 
 func (m *MemoryFileAreaStore) UpdateFileAreaQuota(_ context.Context, id string, quota int64) error {
 	return m.mutate(id, func(a *FileArea) { a.QuotaBytes, a.UpdatedAt = quota, time.Now().UTC() })
+}
+
+func (m *MemoryFileAreaStore) UpdateFileAreaRetention(_ context.Context, id string, all, hourly, daily *int64) error {
+	return m.mutate(id, func(a *FileArea) {
+		a.RetentionAllSeconds, a.RetentionHourlySeconds, a.RetentionDailySeconds = copyInt64Ptr(all), copyInt64Ptr(hourly), copyInt64Ptr(daily)
+		a.UpdatedAt = time.Now().UTC()
+	})
 }
 
 func (m *MemoryFileAreaStore) RecordFileAreaUsage(_ context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error {

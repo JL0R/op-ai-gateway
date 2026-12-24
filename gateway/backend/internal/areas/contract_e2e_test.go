@@ -527,4 +527,80 @@ func TestAreaStoreContract(t *testing.T) {
 			t.Fatalf("the denied write left chunks behind: %d -> %d", len(chunksBefore), len(after))
 		}
 	})
+	t.Run("exclusive_lease_and_marks", func(t *testing.T) {
+		srv := newContractServer(t, bin, "-exclusive")
+		admin := srv.client(t, contractAdmin)
+		if _, err := admin.Write(ctx, contractAreaID, "/v/a.bin", bytes.NewReader([]byte("a")), WriteOptions{}); !errors.Is(err, ErrLeased) {
+			t.Fatalf("write without a lease: %v, want ErrLeased", err)
+		}
+		l, err := admin.AcquireLease(ctx, contractAreaID, "server-1/instance-1", 30*time.Second)
+		if err != nil || l.Epoch == 0 {
+			t.Fatalf("acquire: %+v %v", l, err)
+		}
+		if _, err := admin.AcquireLease(ctx, contractAreaID, "gateway-restore", 30*time.Second); !errors.Is(err, ErrLeased) {
+			t.Fatalf("acquire by another holder: %v, want ErrLeased", err)
+		}
+		held := WithLeaseEpoch(ctx, l.Epoch)
+		first, err := admin.Write(held, contractAreaID, "/v/a.bin", bytes.NewReader([]byte("first")), WriteOptions{})
+		if err != nil {
+			t.Fatalf("write with the lease: %v", err)
+		}
+		// The storage agent restarts: the lease survives, a break fences
+		// the old epoch, and the next epoch is past the break's.
+		srv.kill()
+		srv.start(t, "-exclusive")
+		if _, err := admin.RenewLease(ctx, contractAreaID, l.Epoch); err != nil {
+			t.Fatalf("renew after the restart: %v", err)
+		}
+		broken, err := admin.BreakLease(ctx, contractAreaID)
+		if err != nil || broken <= l.Epoch {
+			t.Fatalf("break: %d %v", broken, err)
+		}
+		if _, err := admin.Write(held, contractAreaID, "/v/b.bin", bytes.NewReader([]byte("late")), WriteOptions{}); !errors.Is(err, ErrLeased) {
+			t.Fatalf("late write of the old holder: %v, want ErrLeased", err)
+		}
+		next, err := admin.AcquireLease(ctx, contractAreaID, "gateway-restore", 30*time.Second)
+		if err != nil || next.Epoch <= broken {
+			t.Fatalf("acquire after the break: %+v %v", next, err)
+		}
+		if got, err := admin.LeaseOf(ctx, contractAreaID); err != nil || got.Holder != "gateway-restore" || got.Epoch != next.Epoch {
+			t.Fatalf("lease: %+v %v", got, err)
+		}
+
+		// Marks: one named at the first state, one auto at the head. Far in
+		// the future the auto mark is outside the retention and goes; the
+		// named one and its state stay.
+		mark := func(seq uint64, kind string) {
+			body := fmt.Sprintf(`{"seq":%d,"kind":%q,"state":"clean","label_sealed":"opaque"}`, seq, kind)
+			resp, err := srv.transport(contractRW).do(ctx, http.MethodPost, "/snapshots", []byte(body), ctypeJSON)
+			if err != nil {
+				t.Fatalf("put mark: %v", err)
+			}
+			discard(resp)
+		}
+		mark(1, MarkNamed)
+		if _, err := admin.Write(WithLeaseEpoch(ctx, next.Epoch), contractAreaID, "/v/a.bin", bytes.NewReader([]byte("second")), WriteOptions{BaseVersion: "*"}); err != nil {
+			t.Fatal(err)
+		}
+		mark(2, MarkAuto)
+		third, err := admin.Write(WithLeaseEpoch(ctx, next.Epoch), contractAreaID, "/v/a.bin", bytes.NewReader([]byte("third")), WriteOptions{BaseVersion: "*"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		marks, err := admin.Marks(ctx, contractAreaID)
+		if err != nil || len(marks) != 2 || marks[0].Kind != MarkNamed || marks[0].LabelSealed != "opaque" || marks[1].Seq != 2 {
+			t.Fatalf("marks: %+v %v", marks, err)
+		}
+		res, err := admin.Compact(ctx, contractAreaID, time.Now().Add(1000*time.Hour), shortRetention)
+		if err != nil {
+			t.Fatalf("compact: %v", err)
+		}
+		if marks, _ := admin.Marks(ctx, contractAreaID); len(marks) != 1 || marks[0].Seq != 1 || res.DeletedMarks != 1 {
+			t.Fatalf("marks after compaction %+v (result %+v)", marks, res)
+		}
+		ids := chunkIDs(t, srv.transport(contractAdmin))
+		if !ids[first.Node.Chunks[0]] || !ids[third.Node.Chunks[0]] {
+			t.Fatal("a chunk of the named mark's state or of the head was deleted")
+		}
+	})
 }

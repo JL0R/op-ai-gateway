@@ -431,3 +431,88 @@ func TestChatGroupMethodsNeedFilesReadiness(t *testing.T) {
 		t.Fatalf("refused calls changed the groups: %+v, %v", list, err)
 	}
 }
+
+// An exclusive area's grant tells the storage server to fence its appends; a
+// shared area's grant carries no exclusive field at all (unchanged wire).
+func TestExclusiveAreaGrantIsExclusive(t *testing.T) {
+	e := newAreaEnv(t)
+	shared, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	excl := shared
+	excl.ID = "far_" + strings.Repeat("e", 32)
+	excl.OwnerKind, excl.OwnerID, excl.Scope, excl.Mode = "session", "ses_1", "state", AreaModeExclusive
+	sec := store.FileAreaSecret{
+		AreaID: excl.ID, Principal: AreaPrincipalGateway, Access: AreaAccessAdmin,
+		SecretSealed: "enc:x", SecretSHA256: strings.Repeat("ab", 32), CreatedAt: e.now,
+	}
+	if err := e.areas.CreateFileArea(e.ctx, excl, sec); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := e.svc.areaGrants(e.ctx, "srv_files")
+	if err != nil || len(grants) != 2 {
+		t.Fatalf("grants = %+v, %v", grants, err)
+	}
+	for _, g := range grants {
+		raw, _ := json.Marshal(g)
+		switch g.AreaID {
+		case excl.ID:
+			if !g.Exclusive || !strings.Contains(string(raw), `"exclusive":true`) {
+				t.Fatalf("exclusive grant %s", raw)
+			}
+		case shared.ID:
+			if g.Exclusive || strings.Contains(string(raw), "exclusive") {
+				t.Fatalf("shared grant %s", raw)
+			}
+		}
+	}
+}
+
+func TestSetFileAreaRetention(t *testing.T) {
+	e := newAreaEnv(t)
+	a, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, plain := token("usr_s", "admin"), token("usr_a")
+	n := func(v int64) *int64 { return &v }
+	if err := e.svc.SetFileAreaRetention(e.ctx, plain, a.ID, FileAreaRetention{AllSeconds: n(60)}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("non-admin = %v", err)
+	}
+	for name, r := range map[string]FileAreaRetention{
+		"negative":              {AllSeconds: n(-1)},
+		"hourly below all":      {AllSeconds: n(7200), HourlySeconds: n(3600)},
+		"daily below hourly":    {HourlySeconds: n(7200), DailySeconds: n(3600)},
+		"all past the default":  {AllSeconds: n(DefaultAreaRetentionHourlySeconds + 1)},
+		"daily under default h": {DailySeconds: n(DefaultAreaRetentionHourlySeconds - 1)},
+		"beyond 100 years":      {DailySeconds: n(maxAreaRetentionSeconds + 1)},
+	} {
+		if err := e.svc.SetFileAreaRetention(e.ctx, admin, a.ID, r); !errors.Is(err, ErrFilesRetentionInvalid) {
+			t.Errorf("%s = %v, want ErrFilesRetentionInvalid", name, err)
+		}
+	}
+	if err := e.svc.SetFileAreaRetention(e.ctx, admin, "far_nope", FileAreaRetention{}); !errors.Is(err, ErrFilesNotFound) {
+		t.Fatalf("missing area = %v", err)
+	}
+	// Zero bands are fine (keep nothing but the head and named marks).
+	if err := e.svc.SetFileAreaRetention(e.ctx, admin, a.ID, FileAreaRetention{AllSeconds: n(0), HourlySeconds: n(0), DailySeconds: n(0)}); err != nil {
+		t.Fatal(err)
+	}
+	want := FileAreaRetention{AllSeconds: n(3600), DailySeconds: n(90 * 24 * 3600)}
+	if err := e.svc.SetFileAreaRetention(e.ctx, admin, a.ID, want); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := e.areas.FileAreaByID(e.ctx, a.ID)
+	if r := FileAreaRetentionOf(got); r.AllSeconds == nil || *r.AllSeconds != 3600 || r.HourlySeconds != nil || r.DailySeconds == nil || *r.DailySeconds != 90*24*3600 {
+		t.Fatalf("stored retention = %+v", r)
+	}
+	if all, hourly, daily := FileAreaRetentionOf(got).Effective(); all != 3600 || hourly != DefaultAreaRetentionHourlySeconds || daily != 90*24*3600 {
+		t.Fatalf("effective = %d %d %d", all, hourly, daily)
+	}
+	list, _ := e.svc.ListFileAreasAdmin(e.ctx, admin)
+	raw, _ := json.Marshal(list[0])
+	if !strings.Contains(string(raw), `"retention_all_seconds":3600,"retention_hourly_seconds":null,"retention_daily_seconds":7776000`) {
+		t.Fatalf("admin list retention: %s", raw)
+	}
+}

@@ -67,8 +67,11 @@ type wireConflict struct {
 	Deleted       bool   `json:"deleted,omitempty"`
 }
 
+// appendRequest is an append's body; Epoch is the writer's lease epoch,
+// left out when it holds none (a shared area ignores it).
 type appendRequest struct {
 	Entries []wireEntry `json:"entries"`
+	Epoch   uint64      `json:"epoch,omitempty"`
 }
 
 type appendResponse struct {

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/store"
 	"slices"
 	"sync"
 	"time"
@@ -204,13 +205,23 @@ func (s *Server) resolveArea(ctx context.Context, areaID string) (areas.Access, 
 	return areasAccess(a, writable), nil
 }
 
-// CompactFileArea compacts one area as the system; the files loop calls it.
-func (s *Server) CompactFileArea(ctx context.Context, areaID string, now time.Time) (areas.CompactResult, error) {
+// CompactFileArea compacts one area as the system with its retention r; the
+// files loop calls it.
+func (s *Server) CompactFileArea(ctx context.Context, areaID string, now time.Time, r areas.Retention) (areas.CompactResult, error) {
 	if s.Areas == nil {
 		return areas.CompactResult{}, areas.ErrUnavailable
 	}
 	ctx = withAreaCaller(ctx, portal.AreaCaller{System: true})
-	return s.Areas.Compact(ctx, areaID, now, areas.DefaultRetention)
+	return s.Areas.Compact(ctx, areaID, now, r)
+}
+
+// FileAreaRetention is the area client's retention of an area: its own bands
+// (file_areas.retention_*_seconds) with the defaults filled in.
+func FileAreaRetention(a store.FileArea) areas.Retention {
+	all, hourly, daily := portal.FileAreaRetentionOf(a).Effective()
+	return areas.Retention{
+		All: time.Duration(all) * time.Second, Hourly: time.Duration(hourly) * time.Second, Daily: time.Duration(daily) * time.Second,
+	}
 }
 
 // PurgeFileArea removes a soft-deleted area and all its data from its

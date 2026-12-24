@@ -50,6 +50,10 @@ var (
 	// ErrUnavailable is a storage server that cannot be reached, stalls,
 	// refuses the area's key or answers outside the contract.
 	ErrUnavailable = &Error{"files.storage_unavailable"}
+	// ErrLeased is a write to an exclusive area without the epoch of its
+	// live lease (another holder has it, or nobody does), and a lease
+	// acquire while another holder's lease is live.
+	ErrLeased = &Error{"files.leased"}
 )
 
 // Code returns the files.* code of err, or "" when err carries none.

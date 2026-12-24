@@ -22,6 +22,7 @@ type fileAreaStore interface {
 	FileAreasOnServer(ctx context.Context, serverID string) ([]FileArea, error)
 	AllFileAreas(ctx context.Context) ([]FileArea, error)
 	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
+	UpdateFileAreaRetention(ctx context.Context, id string, all, hourly, daily *int64) error
 	RecordFileAreaUsage(ctx context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error
 	MarkFileAreaCompacted(ctx context.Context, id string, at time.Time) error
 	SoftDeleteFileArea(ctx context.Context, id string, at time.Time) error
@@ -55,6 +56,7 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 
 	a1, sec1 := testFileArea("far_1", "u1", now)
+	a1.RetentionAllSeconds, a1.RetentionHourlySeconds, a1.RetentionDailySeconds = int64p(3600), int64p(7200), int64p(10800)
 	if err := s.CreateFileArea(ctx, a1, sec1); err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -104,7 +106,23 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 		got.UsageAt == nil || !got.UsageAt.Equal(at) || got.LastCompactedAt == nil || !got.LastCompactedAt.Equal(at) {
 		t.Fatalf("after updates = %+v", got)
 	}
+	// Retention: set every band, then back to the defaults (NULL).
+	if err := s.UpdateFileAreaRetention(ctx, "far_1", int64p(60), int64p(0), nil); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.FileAreaByID(ctx, "far_1")
+	if got.RetentionAllSeconds == nil || *got.RetentionAllSeconds != 60 || got.RetentionHourlySeconds == nil ||
+		*got.RetentionHourlySeconds != 0 || got.RetentionDailySeconds != nil {
+		t.Fatalf("retention after update = %v %v %v", got.RetentionAllSeconds, got.RetentionHourlySeconds, got.RetentionDailySeconds)
+	}
+	if err := s.UpdateFileAreaRetention(ctx, "far_1", nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = s.FileAreaByID(ctx, "far_1"); got.RetentionAllSeconds != nil || got.RetentionHourlySeconds != nil || got.RetentionDailySeconds != nil {
+		t.Fatalf("retention after reset = %v %v %v", got.RetentionAllSeconds, got.RetentionHourlySeconds, got.RetentionDailySeconds)
+	}
 	for name, err := range map[string]error{
+		"retention": s.UpdateFileAreaRetention(ctx, "far_nope", nil, nil, nil),
 		"quota":     s.UpdateFileAreaQuota(ctx, "far_nope", 1),
 		"usage":     s.RecordFileAreaUsage(ctx, "far_nope", 1, 1, 1, at),
 		"compacted": s.MarkFileAreaCompacted(ctx, "far_nope", at),
@@ -257,3 +275,5 @@ func TestFileAreaStoreConformance(t *testing.T) {
 		}
 	})
 }
+
+func int64p(v int64) *int64 { return &v }

@@ -48,6 +48,8 @@ func TestMigration159To161(t *testing.T) {
 				"created_at", "deleted_at", "dek_sealed", "entries_since_checkpoint", "head_seq", "id", "key_version",
 				"last_compacted_at", "mode", "name", "owner_id", "owner_kind", "quota_bytes", "scope", "scope_ref",
 				"storage_server_id", "updated_at", "usage_at", "used_bytes",
+				// migration 167
+				"retention_all_seconds", "retention_daily_seconds", "retention_hourly_seconds",
 			},
 			"file_area_secrets":  {"access", "area_id", "created_at", "principal", "secret_sealed", "secret_sha256"},
 			"chat_groups":        {"created_at", "id", "name", "owner_id", "owner_kind", "updated_at"},

@@ -142,7 +142,7 @@ func TestFilesLoopRunsAsSystem(t *testing.T) {
 	s := &Server{Portal: p}
 	s.Areas = areas.New(areas.Options{Resolve: s.resolveArea})
 	t.Cleanup(s.Areas.Close)
-	if _, err := s.CompactFileArea(context.Background(), "far_x", time.Now()); areas.Code(err) != "files.not_found" {
+	if _, err := s.CompactFileArea(context.Background(), "far_x", time.Now(), areas.DefaultRetention); areas.Code(err) != "files.not_found" {
 		t.Fatalf("compact = %v", err)
 	}
 	if len(p.callers) != 1 || p.callers[0] != (portal.AreaCaller{System: true}) {

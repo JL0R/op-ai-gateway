@@ -231,6 +231,14 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET "+a+"/checkpoints/latest", s.route(accessRO, s.handleCheckpointGet))
 	mux.HandleFunc("POST "+a+"/compact", s.route(accessAdmin, s.handleCompact))
 	mux.HandleFunc("GET "+a+"/usage", s.route(accessRO, s.handleUsage))
+	mux.HandleFunc("POST "+a+"/lease/acquire", s.route(accessRW, s.handleLeaseAcquire))
+	mux.HandleFunc("POST "+a+"/lease/renew", s.route(accessRW, s.handleLeaseRenew))
+	mux.HandleFunc("POST "+a+"/lease/release", s.route(accessRW, s.handleLeaseRelease))
+	mux.HandleFunc("POST "+a+"/lease/break", s.route(accessAdmin, s.handleLeaseBreak))
+	mux.HandleFunc("GET "+a+"/lease", s.route(accessRO, s.handleLease))
+	mux.HandleFunc("POST "+a+"/snapshots", s.route(accessRW, s.handleSnapshotPut))
+	mux.HandleFunc("GET "+a+"/snapshots", s.route(accessRO, s.handleSnapshots))
+	mux.HandleFunc("DELETE "+a+"/snapshots/{seq}", s.route(accessAdmin, s.handleSnapshotDelete))
 	mux.HandleFunc("DELETE "+a, s.route(accessAdmin, s.handlePurge))
 	const catchAll = "/v1/areas/"
 	mux.HandleFunc(catchAll, func(w http.ResponseWriter, r *http.Request) {
@@ -373,6 +381,10 @@ func codeFor(err error) string {
 		return codeDropHead
 	case errors.Is(err, ErrConflict):
 		return codeConflict
+	case errors.Is(err, ErrFenced):
+		return codeFenced
+	case errors.Is(err, ErrSnapshotLimit):
+		return codeSnapshotLimit
 	case errors.Is(err, ErrCorrupt), errors.Is(err, ErrJournalFailed):
 		return codeCorrupt
 	case errors.Is(err, ErrClosed):
@@ -708,8 +720,11 @@ func (s *Service) handleChunkDelete(w http.ResponseWriter, r *http.Request, c *c
 
 // --- journal ---
 
+// appendRequest is an append's body. Epoch is the writer's fencing epoch;
+// only an exclusive area checks it (0 or absent elsewhere, as before).
 type appendRequest struct {
 	Entries []Entry `json:"entries"`
+	Epoch   uint64  `json:"epoch"`
 }
 
 func (s *Service) handleAppend(w http.ResponseWriter, r *http.Request, c *call) {
@@ -727,7 +742,16 @@ func (s *Service) handleAppend(w http.ResponseWriter, r *http.Request, c *call) 
 			return
 		}
 	}
-	rec, conflicts, err := c.st.Append(req.Entries)
+	var (
+		rec       Record
+		conflicts []Conflict
+		err       error
+	)
+	if c.grant.exclusive {
+		rec, conflicts, err = c.st.AppendFenced(req.Entries, req.Epoch)
+	} else {
+		rec, conflicts, err = c.st.Append(req.Entries)
+	}
 	if errors.Is(err, ErrConflict) {
 		writeJSON(w, http.StatusConflict, map[string]any{"code": codeConflict, "conflicts": conflicts})
 		return

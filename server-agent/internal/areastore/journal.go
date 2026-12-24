@@ -181,6 +181,30 @@ func (s *Store) Append(entries []Entry) (Record, []Conflict, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.appendLocked(entries)
+}
+
+// AppendFenced is Append on an exclusive area: it is refused with ErrFenced
+// unless epoch is the current lease's epoch and that lease is live on the
+// storage clock. The check and the append happen under one lock, so a break
+// or an expiry cannot slip in between.
+func (s *Store) AppendFenced(entries []Entry, epoch uint64) (Record, []Conflict, error) {
+	if err := validEntries(entries); err != nil {
+		return Record{}, nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Record{}, nil, ErrClosed
+	}
+	if err := s.fenceLocked(epoch, s.now().UTC()); err != nil {
+		return Record{}, nil, err
+	}
+	return s.appendLocked(entries)
+}
+
+// appendLocked is Append's body. Called with s.mu held.
+func (s *Store) appendLocked(entries []Entry) (Record, []Conflict, error) {
 	if s.closed {
 		return Record{}, nil, ErrClosed
 	}

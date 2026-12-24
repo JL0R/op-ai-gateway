@@ -45,6 +45,10 @@ const (
 	AreaAccessRO    = "ro"
 
 	areaModeShared = "shared"
+	// AreaModeExclusive is an area with one writer at a time (agent state
+	// areas, workload volumes): its storage grant is exclusive, so every
+	// append needs the epoch of the area's current lease.
+	AreaModeExclusive = "exclusive"
 )
 
 // AreaRoot is one root a chat sees: its path in the file tree and the area behind
@@ -521,6 +525,7 @@ type AdminFileAreaDTO struct {
 	QuotaBytes        int64      `json:"quota_bytes"`
 	UsageAt           *time.Time `json:"usage_at,omitempty"`
 	DeletedAt         *time.Time `json:"deleted_at,omitempty"`
+	FileAreaRetention
 }
 
 // ListFileAreasAdmin lists every area, soft-deleted ones included (admin scope).
@@ -542,6 +547,7 @@ func (s *Service) ListFileAreasAdmin(ctx context.Context, principal auth.Token) 
 		dto := AdminFileAreaDTO{
 			ID: a.ID, OwnerKind: a.OwnerKind, OwnerID: a.OwnerID, Scope: a.Scope, StorageServerID: a.StorageServerID,
 			UsedBytes: a.UsedBytes, QuotaBytes: a.QuotaBytes, UsageAt: a.UsageAt, DeletedAt: a.DeletedAt,
+			FileAreaRetention: FileAreaRetentionOf(a),
 		}
 		if a.OwnerKind == AreaOwnerUser && s.users != nil {
 			dto.OwnerName = s.adminUserName(ctx, userNames, a.OwnerID)
@@ -607,4 +613,76 @@ func (s *Service) SetFileAreaQuota(ctx context.Context, principal auth.Token, id
 	}
 	s.transferDocumentChanged(area.StorageServerID)
 	return nil
+}
+
+// The default retention of an area, in seconds: every state for 24 h, then
+// one per UTC hour back to 7 days, then one per UTC day back to 30 days. It
+// equals the area client's areas.DefaultRetention.
+const (
+	DefaultAreaRetentionAllSeconds    int64 = 24 * 3600
+	DefaultAreaRetentionHourlySeconds int64 = 7 * 24 * 3600
+	DefaultAreaRetentionDailySeconds  int64 = 30 * 24 * 3600
+)
+
+// maxAreaRetentionSeconds bounds a retention band (100 years), so it always
+// fits a time.Duration.
+const maxAreaRetentionSeconds int64 = 100 * 365 * 24 * 3600
+
+// FileAreaRetention is an area's retention per band in seconds; nil (JSON
+// null) is the band's default.
+type FileAreaRetention struct {
+	AllSeconds    *int64 `json:"retention_all_seconds"`
+	HourlySeconds *int64 `json:"retention_hourly_seconds"`
+	DailySeconds  *int64 `json:"retention_daily_seconds"`
+}
+
+// FileAreaRetentionOf returns the retention stored on an area.
+func FileAreaRetentionOf(a store.FileArea) FileAreaRetention {
+	return FileAreaRetention{AllSeconds: a.RetentionAllSeconds, HourlySeconds: a.RetentionHourlySeconds, DailySeconds: a.RetentionDailySeconds}
+}
+
+// Effective returns the bands in seconds with the defaults filled in.
+func (r FileAreaRetention) Effective() (all, hourly, daily int64) {
+	pick := func(v *int64, def int64) int64 {
+		if v == nil {
+			return def
+		}
+		return *v
+	}
+	return pick(r.AllSeconds, DefaultAreaRetentionAllSeconds),
+		pick(r.HourlySeconds, DefaultAreaRetentionHourlySeconds),
+		pick(r.DailySeconds, DefaultAreaRetentionDailySeconds)
+}
+
+// valid reports whether every band is between 0 and 100 years and, with the
+// defaults filled in, hourly >= all and daily >= hourly.
+func (r FileAreaRetention) valid() bool {
+	for _, v := range []*int64{r.AllSeconds, r.HourlySeconds, r.DailySeconds} {
+		if v != nil && (*v < 0 || *v > maxAreaRetentionSeconds) {
+			return false
+		}
+	}
+	all, hourly, daily := r.Effective()
+	return hourly >= all && daily >= hourly
+}
+
+// SetFileAreaRetention sets an area's retention (admin scope). A band that is
+// negative, or bands that would make the hourly band shorter than the all band
+// or the daily band shorter than the hourly one (defaults filled in), are
+// ErrFilesRetentionInvalid. The files loop's next compaction of the area uses it.
+func (s *Service) SetFileAreaRetention(ctx context.Context, principal auth.Token, id string, r FileAreaRetention) error {
+	if !isAdmin(principal) {
+		return ErrPrincipalForbidden
+	}
+	if !r.valid() {
+		return ErrFilesRetentionInvalid
+	}
+	if s.fileAreas == nil {
+		return ErrFilesNotFound
+	}
+	err := s.fileAreas.UpdateFileAreaRetention(ctx, id, r.AllSeconds, r.HourlySeconds, r.DailySeconds)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return ErrFilesNotFound
+	}
+	return err
 }
