@@ -2346,7 +2346,7 @@ paths:
       403 portal.principal_forbidden for a run, an approval, a PUT or a
       DELETE, tool approvals are answered only by the member whose turn waits
       (403 portal.principal_forbidden for everyone else), only the creator
-      deletes, and a PUT needs base_updated_at (RFC 3339) equal to the stored
+      deletes and only while they may write it, and a PUT needs base_updated_at (RFC 3339) equal to the stored
       updated_at, else 409 chat.stale (400 request.invalid when unreadable).
       A shared agent chat takes prompts only from its creator (403
       chat.agent_creator_only).
@@ -3302,9 +3302,10 @@ paths:
         `portal.voice_chat_ticket_failed`; the body is validated (a body that is not one
         JSON object of this shape is 400 `request.invalid_json`; a blank `asr_model`,
         `llm_model` or `tts_model` is 400 `model.name_required`, naming the field; models
-        are trimmed); the caller's OWN chat is read (a blank id, an unknown chat and
-        another user's chat are all 404 `portal.chat_not_found`, before any model is
-        started) and its stored speech settings (`settings.audio`) are snapshotted into
+        are trimmed); a chat the caller may write is read (a blank id, an unknown chat and
+        a chat the caller cannot read are all 404 `portal.chat_not_found`, a shared
+        project chat the caller only reads is 403 `portal.principal_forbidden`, before
+        any model is started) and its stored speech settings (`settings.audio`) are snapshotted into
         the ticket (settings that do not decode, or whose JSON is over 1 KiB, are 400
         `portal.voice_chat_audio_settings_invalid`: the ticket rides one header line);
         then the CO-LOAD GATE runs under the deadline OP_AI_GATEWAY_VOICE_COLOAD_TIMEOUT
@@ -3378,7 +3379,8 @@ paths:
         '403':
           description: >
             The Error envelope: `auth.csrf_required` (a session cookie without
-            X-OP-CSRF) or `auth.insufficient_scope` (no gateway:use).
+            X-OP-CSRF), `auth.insufficient_scope` (no gateway:use) or
+            `portal.principal_forbidden` (a shared project chat the caller only reads).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

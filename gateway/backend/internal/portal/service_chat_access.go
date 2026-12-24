@@ -10,6 +10,7 @@ import (
 	"hash/fnv"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -110,19 +111,6 @@ func (s *Service) requireChatAccess(ctx context.Context, userID string, row stor
 	return nil
 }
 
-// readableChatMeta loads chatID's metadata for a caller who may read it
-// (store.ErrNotFound for an unknown chat, ErrChatNotFound for a foreign one).
-func (s *Service) readableChatMeta(ctx context.Context, userID, chatID string) (store.ChatMeta, error) {
-	row, err := s.chats.ChatMetaByID(ctx, chatID)
-	if err != nil {
-		return store.ChatMeta{}, err
-	}
-	if err := s.requireChatAccess(ctx, userID, row, false); err != nil {
-		return store.ChatMeta{}, err
-	}
-	return row, nil
-}
-
 // ChatAccess reports what the caller may do with chatID. A chat the caller may
 // not read is ErrChatNotFound and an unknown one store.ErrNotFound (both 404).
 func (s *Service) ChatAccess(ctx context.Context, caller auth.Token, chatID string) (ChatAccessDTO, error) {
@@ -201,56 +189,136 @@ func requireApprovalTurn(row store.ChatMeta, settings json.RawMessage, userID st
 	return ErrPrincipalForbidden
 }
 
-// pinServerSettings keeps the settings keys a client save must not change at
-// their stored values: turn_user_id always (it names whose turn an approval
-// belongs to), run_as_token_id too when the saver is not the creator (the token
-// is the creator's and applies to the creator's turns only). Content without a
-// difference comes back unchanged, byte for byte.
+// pinServerSettings keeps the settings keys a client save (POST and PUT
+// /chats) must not change at their stored values: turn_user_id always (it
+// names whose turn an approval belongs to); the agent binding -- only the
+// session start (BindAgentChat) sets agent_session_id, and once one is stored
+// agent_template_id stays with it; run_as_token_id too when the saver is not
+// the creator (the token is the creator's and applies to the creator's turns
+// only).
+//
+// What it guarantees is what the readers see: they decode with encoding/json
+// struct tags (parseChatDoc, then the settings struct), which match keys
+// case-insensitively and let the last matching key win. So the settings the
+// readers would pick -- the last top-level key that folds to "settings" -- are
+// normalised: every case variant of a pinned key is dropped and the canonical
+// key carries the stored value (or is absent when none is stored), and the
+// document keeps exactly one "settings" member. A non-object settings value is
+// replaced by an object when a value has to be pinned. Content the readers
+// already see correctly comes back unchanged, byte for byte; content that is
+// not a JSON object is left alone (the readers see no settings in it, so no
+// pinned value either).
 func pinServerSettings(content, stored json.RawMessage, creator bool) json.RawMessage {
-	keys := []string{"turn_user_id"}
+	var storedVals struct {
+		TurnUserID      string `json:"turn_user_id"`
+		RunAsTokenID    string `json:"run_as_token_id"`
+		AgentSessionID  string `json:"agent_session_id"`
+		AgentTemplateID string `json:"agent_template_id"`
+	}
+	if len(stored) > 0 {
+		if st := parseChatDoc(stored).Settings; len(st) > 0 {
+			_ = json.Unmarshal(st, &storedVals) // tolerant: unreadable stored settings pin nothing
+		}
+	}
+	pins := []pinnedSetting{
+		{key: "turn_user_id", want: storedVals.TurnUserID},
+		{key: "agent_session_id", want: storedVals.AgentSessionID},
+	}
+	if storedVals.AgentSessionID != "" {
+		pins = append(pins, pinnedSetting{key: "agent_template_id", want: storedVals.AgentTemplateID})
+	}
 	if !creator {
-		keys = append(keys, "run_as_token_id")
+		pins = append(pins, pinnedSetting{key: "run_as_token_id", want: storedVals.RunAsTokenID})
 	}
-	storedSettings := map[string]json.RawMessage{}
-	var storedDoc struct {
-		Settings json.RawMessage `json:"settings"`
-	}
-	if json.Unmarshal(stored, &storedDoc) == nil && len(storedDoc.Settings) > 0 {
-		_ = json.Unmarshal(storedDoc.Settings, &storedSettings) // tolerant: unreadable is empty
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(content, &doc); err != nil || doc == nil {
+	top, ok := parseJSONObject(content)
+	if !ok {
 		return content
 	}
-	settings := map[string]json.RawMessage{}
-	if raw, ok := doc["settings"]; ok {
-		if err := json.Unmarshal(raw, &settings); err != nil || settings == nil {
-			settings = map[string]json.RawMessage{}
+	first, variants, canonical := -1, 0, true
+	var settingsRaw json.RawMessage
+	for i, f := range top {
+		if strings.EqualFold(f.key, "settings") {
+			if first < 0 {
+				first = i
+			}
+			variants++
+			canonical = canonical && f.key == "settings"
+			settingsRaw = f.val
 		}
 	}
-	changed := false
-	for _, k := range keys {
-		want, has := storedSettings[k]
-		got, sent := settings[k]
+	settings, isObject := parseJSONObject(settingsRaw)
+	rewrite := variants > 1 || !canonical
+	for _, p := range pins {
+		if !isObject {
+			rewrite = rewrite || p.want != ""
+			continue
+		}
+		rewrite = rewrite || !p.holds(settings)
+	}
+	if !rewrite {
+		return content
+	}
+	normalized := make(jsonObject, 0, len(settings)+len(pins))
+	for _, f := range settings {
+		if !slices.ContainsFunc(pins, func(p pinnedSetting) bool { return strings.EqualFold(f.key, p.key) }) {
+			normalized = append(normalized, f)
+		}
+	}
+	for _, p := range pins {
+		if p.want != "" {
+			val, err := json.Marshal(p.want)
+			if err != nil {
+				return content
+			}
+			normalized = append(normalized, jsonField{key: p.key, val: val})
+		}
+	}
+	settingsOut, err := normalized.marshal()
+	if err != nil {
+		return content
+	}
+	out := make(jsonObject, 0, len(top)+1)
+	for i, f := range top {
 		switch {
-		case has && (!sent || string(got) != string(want)):
-			settings[k], changed = want, true
-		case !has && sent:
-			delete(settings, k)
-			changed = true
+		case i == first:
+			out = append(out, jsonField{key: "settings", val: settingsOut})
+		case !strings.EqualFold(f.key, "settings"):
+			out = append(out, f)
 		}
 	}
-	if !changed {
-		return content
+	if first < 0 {
+		out = append(out, jsonField{key: "settings", val: settingsOut})
 	}
-	raw, err := json.Marshal(settings)
+	raw, err := out.marshal()
 	if err != nil {
 		return content
 	}
-	doc["settings"] = raw
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return content
+	return raw
+}
+
+// pinnedSetting is one server-owned settings key and the value it must carry
+// ("" for absent).
+type pinnedSetting struct {
+	key  string
+	want string
+}
+
+// holds reports whether settings already show exactly want for the key: one
+// member with the canonical key and that string value, or no member at all
+// (in any case variant) when want is "".
+func (p pinnedSetting) holds(settings jsonObject) bool {
+	var found []jsonField
+	for _, f := range settings {
+		if strings.EqualFold(f.key, p.key) {
+			found = append(found, f)
+		}
 	}
-	return out
+	if p.want == "" {
+		return len(found) == 0
+	}
+	if len(found) != 1 || found[0].key != p.key {
+		return false
+	}
+	var got string
+	return json.Unmarshal(found[0].val, &got) == nil && got == p.want
 }

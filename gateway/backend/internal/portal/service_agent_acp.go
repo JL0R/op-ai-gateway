@@ -50,7 +50,8 @@ func (s *Service) AuthorizeACPTemplate(ctx context.Context, token auth.Token, sl
 
 // AgentChatMessages returns the messages of an agent session's chat document (verbatim, as
 // the hub wrote them) for the external ACP load replay. The caller has checked that the
-// session is its own; the chat must belong to the session's user.
+// session is its own; the session's user must still be able to read the chat
+// (chatAccess: a creator removed from a project replays nothing).
 func (s *Service) AgentChatMessages(ctx context.Context, sess routing.AgentSession) ([]json.RawMessage, error) {
 	if sess.ChatID == "" {
 		return nil, nil
@@ -62,7 +63,9 @@ func (s *Service) AgentChatMessages(ctx context.Context, sess routing.AgentSessi
 	if err != nil {
 		return nil, err
 	}
-	if row.UserID != sess.UserID {
+	if read, _, err := s.chatAccess(ctx, sess.UserID, chatMetaOf(row)); err != nil {
+		return nil, err
+	} else if !read {
 		return nil, nil
 	}
 	doc, err := s.agentChatDoc(row)

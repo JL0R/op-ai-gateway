@@ -363,3 +363,42 @@ func TestSharedAgentChatCreatorOnly(t *testing.T) {
 	}
 	wantCode(t, "writer answers the agent's approval", e.do(t, "usr_b", http.MethodPost, "/api/portal/chats/"+chatID+"/approvals", `{"decisions":[{"call_id":"c1","option_id":"allow"}]}`), http.StatusForbidden, portal.CodePrincipalForbidden)
 }
+
+// TestDemotedCreatorCannotDeleteSharedChat: deleting a project chat needs
+// write access as well as being its creator -- a creator demoted to reader is
+// 403 and does not cancel another member's active run in it.
+func TestDemotedCreatorCannotDeleteSharedChat(t *testing.T) {
+	e := newSharedRunEnv(t, func(int, inference.Request) provider.Response { return provider.Response{Text: "ok"} })
+	dto, err := e.svc.CreateChat(context.Background(), auth.Token{UserID: "usr_b", Scopes: []string{"gateway:use"}}, portal.CreateChatRequest{
+		Title: "plan", Content: json.RawMessage(`{"settings":{},"messages":[]}`), ProjectID: e.project, Shared: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := e.srv.ChatRuns.start("usr_a", dto.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.SetFileProjectMemberRole(context.Background(), "usr_a", e.project, "usr_b", portal.FileProjectRoleReader); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, "the demoted creator's delete", e.do(t, "usr_b", http.MethodDelete, "/api/portal/chats/"+dto.ID, ""), http.StatusForbidden, "portal.principal_forbidden")
+	if got := e.srv.ChatRuns.Get(dto.ID); got != run || run.statusValue() != "running" {
+		t.Fatalf("A's run after the refused delete = %+v (status %q), want it still running", got, run.statusValue())
+	}
+	wantCode(t, "the chat after the refused delete", e.do(t, "usr_a", http.MethodGet, "/api/portal/chats/"+dto.ID, ""), http.StatusOK, "")
+}
+
+// TestReaderGetsNoVoiceTicket: a voice ticket is only issued for a chat the
+// caller may write -- a reader of a shared chat is 403 before any ASR leg could
+// run on their budget, a stranger 404.
+func TestReaderGetsNoVoiceTicket(t *testing.T) {
+	e := newSharedRunEnv(t, func(int, inference.Request) provider.Response { return provider.Response{Text: "ok"} })
+	chatID := e.chat(t, true, `{}`)
+	body := `{"chat_id":"` + chatID + `","asr_model":"asr","llm_model":"qwen-coder","tts_model":"tts"}`
+	wantCode(t, "the reader's voice ticket", e.do(t, "usr_r", http.MethodPost, "/api/portal/voice-chat-ticket", body), http.StatusForbidden, "portal.principal_forbidden")
+	wantCode(t, "the stranger's voice ticket", e.do(t, "usr_s", http.MethodPost, "/api/portal/voice-chat-ticket", body), http.StatusNotFound, "")
+	// A writer passes the chat check and meets the next gate: no voice-capable
+	// transcription model is configured here.
+	wantCode(t, "the writer's voice ticket", e.do(t, "usr_b", http.MethodPost, "/api/portal/voice-chat-ticket", body), http.StatusBadRequest, "portal.voice_chat_asr_unavailable")
+}

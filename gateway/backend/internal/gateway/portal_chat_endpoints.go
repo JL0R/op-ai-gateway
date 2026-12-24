@@ -157,14 +157,15 @@ func (s *Server) handlePortalChatSingle(w http.ResponseWriter, r *http.Request, 
 		}
 		writeJSON(w, http.StatusOK, dto)
 	case http.MethodDelete:
-		// Only the chat's creator deletes it; nothing is torn down for anyone
-		// else (another member of a shared chat must not cancel its run).
+		// Only the chat's creator, while they may still write it, deletes it;
+		// nothing is torn down for anyone else (another member of a shared
+		// chat, or a creator demoted to reader, must not cancel its run).
 		acc, err := s.Portal.ChatAccess(r.Context(), token, id)
 		if err != nil {
 			writePortalChatError(w, err)
 			return
 		}
-		if !acc.Creator {
+		if !acc.Creator || !acc.Write {
 			writePortalChatError(w, portal.ErrPrincipalForbidden)
 			return
 		}

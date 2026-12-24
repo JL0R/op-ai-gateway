@@ -306,7 +306,7 @@ func (s *Service) CreateChat(ctx context.Context, owner auth.Token, req CreateCh
 	if err != nil {
 		return ChatDTO{}, err
 	}
-	content := pinServerSettings(pinAgentChatSettings(normalizeChatContent(req.Content), nil), nil, true)
+	content := pinServerSettings(normalizeChatContent(req.Content), nil, true)
 	keyVersion, blob, err := s.sealChat(content)
 	if err != nil {
 		return ChatDTO{}, err
@@ -418,13 +418,12 @@ func (s *Service) SaveChat(ctx context.Context, owner auth.Token, id string, req
 	}
 	var content json.RawMessage
 	if req.Content != nil {
-		// The agent session binding is server-owned: the stored one survives.
+		// The server-owned settings keys survive at their stored values.
 		stored, err := s.openChat(row)
 		if err != nil {
 			return ChatDTO{}, err
 		}
-		content = pinAgentChatSettings(normalizeChatContent(*req.Content), stored)
-		content = pinServerSettings(content, stored, chatCreator(meta) == owner.UserID)
+		content = pinServerSettings(normalizeChatContent(*req.Content), stored, chatCreator(meta) == owner.UserID)
 	} else {
 		content, err = s.openChat(row)
 		if err != nil {
@@ -499,12 +498,16 @@ func (s *Service) commitChatRun(ctx context.Context, row store.ChatRow, title st
 	return s.chats.SaveChatWithBlobs(ctx, updated, blobs, deleteBlobIDs)
 }
 
-// DeleteChat removes a chat the caller created and may still read. A missing
+// DeleteChat removes a chat the caller created and may still write. A missing
 // chat or one the caller may not read is 404 (no leak); another member of a
-// shared chat is ErrPrincipalForbidden.
+// shared chat, and a creator who is only a reader now, is
+// ErrPrincipalForbidden.
 func (s *Service) DeleteChat(ctx context.Context, owner auth.Token, id string) error {
-	row, err := s.readableChatMeta(ctx, owner.UserID, id)
+	row, err := s.chats.ChatMetaByID(ctx, id)
 	if err != nil {
+		return err
+	}
+	if err := s.requireChatAccess(ctx, owner.UserID, row, true); err != nil {
 		return err
 	}
 	if chatCreator(row) != owner.UserID {

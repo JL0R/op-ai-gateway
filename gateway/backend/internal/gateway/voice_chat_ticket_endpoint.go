@@ -146,8 +146,10 @@ func (s *Server) voiceCoLoadBound() time.Duration {
 //  2. The request is validated: a blank model is 400 model.name_required (the family's own
 //     code, naming the field) and a body that is not one JSON object of this shape is 400
 //     request.invalid_json. Models are trimmed.
-//  3. The chat is read, owner-scoped, as every portal chat read is: a blank id, an unknown
-//     chat and another user's chat are all 404 portal.chat_not_found. This precedes the
+//  3. The chat is read through the portal's chat access check: a blank id, an unknown
+//     chat and a chat the caller may not read are all 404 portal.chat_not_found, and a
+//     chat the caller may only read (a reader of a shared project chat) is 403
+//     portal.principal_forbidden, since a voice turn writes the chat. This precedes the
 //     gate on purpose -- a request that cannot succeed must not have cold-started three
 //     models first.
 //  4. The chat's stored speech settings (settings.audio of the chat document, the same
@@ -315,8 +317,9 @@ func (s *Server) writeVoiceCoLoadRefusal(gateCtx context.Context, w http.Respons
 
 // voiceChatAudioSettings reads the speech settings of the caller's chat for the ticket, with
 // the voice the request names (blank: none) laid over the stored one. On any refusal it
-// writes the response and returns ok == false: a chat that is not the caller's or does not
-// exist is the portal's own 404 (the owner-scoped GetChat, no leak of which ids exist), and
+// writes the response and returns ok == false: a chat the caller may not read or that does
+// not exist is the portal's own 404 (GetChat, no leak of which ids exist), one they may only
+// read is 403 portal.principal_forbidden, and
 // settings that cannot ride a ticket -- the requested voice included, which is measured with
 // the rest -- are voiceChatAudioSettingsInvalid.
 func (s *Server) voiceChatAudioSettings(w http.ResponseWriter, r *http.Request, token auth.Token, chatID, voice string) (portal.ChatAudioSettings, bool) {
@@ -327,6 +330,12 @@ func (s *Server) voiceChatAudioSettings(w http.ResponseWriter, r *http.Request, 
 	chat, err := s.Portal.GetChat(r.Context(), token, chatID)
 	if err != nil {
 		writePortalChatError(w, err)
+		return portal.ChatAudioSettings{}, false
+	}
+	// A voice turn writes the chat: a reader of a shared project chat gets no
+	// ticket, before any leg runs on their budget.
+	if !chat.CanWrite {
+		writePortalChatError(w, portal.ErrPrincipalForbidden)
 		return portal.ChatAudioSettings{}, false
 	}
 	audio, err := chatDocAudioSettings(chat.Content)

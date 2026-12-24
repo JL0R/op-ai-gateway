@@ -159,12 +159,21 @@ func (s *Service) saveAgentChatDoc(ctx context.Context, row store.ChatRow, doc a
 }
 
 // updateAgentChat applies mutate to the session's chat document and stores it
-// when mutate reports a change. The hub writes the chat of its own session, so
-// there is no owner to check here.
+// when mutate reports a change. The hub writes the chat of its own session. A
+// personal chat needs no further check. A project chat is written only while
+// the session's user -- its creator, the only member who binds a session to it
+// (BindAgentChat) -- may still write it: a creator removed from the project, or
+// made a reader, whose session is still live appends nothing more
+// (ErrChatNotFound or ErrPrincipalForbidden).
 func (s *Service) updateAgentChat(ctx context.Context, chatID string, mutate func(*acphub.ChatDoc) bool) error {
 	row, err := s.chats.ChatByID(ctx, chatID)
 	if err != nil {
 		return err
+	}
+	if row.ProjectID != "" {
+		if err := s.requireChatAccess(ctx, row.UserID, chatMetaOf(row), true); err != nil {
+			return err
+		}
 	}
 	doc, err := s.agentChatDoc(row)
 	if err != nil {
@@ -270,53 +279,3 @@ func (k AgentChatSink) Commit(ctx context.Context, chatID string, final acphub.C
 }
 
 var _ acphub.ChatSink = AgentChatSink{}
-
-// pinAgentChatSettings applies the server-owned agent binding to a chat
-// document a client wrote (POST and PUT /chats): agent_session_id is never
-// taken from the client, and once stored names a session its
-// agent_session_id and agent_template_id are kept as they are. Only the
-// session start (BindAgentChat) sets them. Content that is no JSON object is
-// returned as is; so is content that needs no change.
-func pinAgentChatSettings(content, stored json.RawMessage) json.RawMessage {
-	var storedSettings struct {
-		Settings struct {
-			AgentTemplateID string `json:"agent_template_id"`
-			AgentSessionID  string `json:"agent_session_id"`
-		} `json:"settings"`
-	}
-	if len(stored) > 0 {
-		_ = json.Unmarshal(stored, &storedSettings) // tolerant: unreadable is unbound
-	}
-	bound := storedSettings.Settings.AgentSessionID
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(content, &doc); err != nil || doc == nil {
-		return content
-	}
-	settings := map[string]json.RawMessage{}
-	if raw, ok := doc["settings"]; ok {
-		if err := json.Unmarshal(raw, &settings); err != nil || settings == nil {
-			if bound == "" {
-				return content
-			}
-			settings = map[string]json.RawMessage{}
-		}
-	}
-	_, forged := settings["agent_session_id"]
-	if !forged && bound == "" {
-		return content
-	}
-	delete(settings, "agent_session_id")
-	if bound != "" {
-		settings["agent_session_id"], _ = json.Marshal(bound)
-		settings["agent_template_id"], _ = json.Marshal(storedSettings.Settings.AgentTemplateID)
-	}
-	var err error
-	if doc["settings"], err = json.Marshal(settings); err != nil {
-		return content
-	}
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return content
-	}
-	return out
-}
