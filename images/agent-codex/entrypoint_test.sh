@@ -308,6 +308,14 @@ STUB
 	run_shared s4 OP_BRANCH_TAG=s4
 	[ "$code" = 0 ] || fail "restart with a stale worktree registration exit = $code: $(cat "$err")"
 	[ -d "$shared_repo/.worktrees/s4" ] || fail "s4 worktree not recreated"
+	# A foreign session's registration whose directory is absent here (not synced yet) survives.
+	mkdir -p "$shared_repo/.git/worktrees/foreign"
+	printf '%s\n' "$shared_repo/.worktrees/foreign/.git" >"$shared_repo/.git/worktrees/foreign/gitdir"
+	rm -rf "$shared_repo/.worktrees/s4"
+	run_shared s4 OP_BRANCH_TAG=s4
+	[ "$code" = 0 ] || fail "restart with a foreign registration exit = $code: $(cat "$err")"
+	[ -f "$shared_repo/.git/worktrees/foreign/gitdir" ] || fail "a foreign worktree registration was pruned"
+	[ -d "$shared_repo/.worktrees/s4" ] || fail "own worktree not replaced"
 	# A ref beginning with "-" is refused, not taken as an option.
 	run_shared s5 OP_GIT_REF="--detach"
 	[ "$code" = 3 ] || fail "dash ref exit = $code, want 3"

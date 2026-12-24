@@ -207,8 +207,20 @@ if [ "$shared_repo" = 1 ]; then
 		if [ "${kept_repo:-0}" = 1 ]; then
 			git_quiet -C "$repo_dir" fetch origin || echo "entrypoint: fetch failed; starting from the local repository" >&2
 		fi
-		# A worktree whose directory is gone stays registered and blocks the add.
-		git_quiet -C "$repo_dir" worktree prune
+		# This session's own registration may outlive its directory and would block the add.
+		# Only that one is removed, found by the gitdir it points at: a global prune would
+		# also delete the registration of another host's session whose directory has not
+		# synced here yet.
+		# git records the physical path, so the parent is resolved before comparing.
+		mkdir -p "${OP_WORKTREE_DIR%/*}" 2>/dev/null
+		own_gitdir="$(cd "${OP_WORKTREE_DIR%/*}" 2>/dev/null && pwd -P)/${OP_WORKTREE_DIR##*/}/.git"
+		for reg in "$repo_dir"/.git/worktrees/*/gitdir; do
+			[ -f "$reg" ] || continue
+			recorded=$(cat "$reg" 2>/dev/null)
+			if [ "$recorded" = "$OP_WORKTREE_DIR/.git" ] || [ "$recorded" = "$own_gitdir" ]; then
+				rm -rf "${reg%/gitdir}"
+			fi
+		done
 		# The start point is resolved to a commit first, so a ref beginning with "-" is
 		# never parsed as an option; the fetched origin branch is preferred over the clone's.
 		ref=${OP_GIT_REF:-HEAD}
