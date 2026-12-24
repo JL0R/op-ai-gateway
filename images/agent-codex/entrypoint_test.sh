@@ -146,6 +146,7 @@ mkdir -p "$repo"
 run_entry
 [ "$code" = 0 ] || fail "empty target dir exit code = $code"
 [ -d "$repo/.git" ] || fail "clone did not land in the target dir"
+grep "^git clone" "$log" | grep -q "/\.opclone-[A-Za-z0-9]*\$" || fail "clone temp dir is not named .opclone-*: $(cat "$log")"
 grep "^git clone" "$log" | grep -q "$repo\$" && fail "clone wrote straight into the target: $(cat "$log")"
 [ "$(ls -A "$case/workspace" | grep -v '^repo$')" = "" ] || fail "temp dir left behind: $(ls -A "$case/workspace")"
 new_case tempdirfail
@@ -295,6 +296,24 @@ STUB
 	grep -q "keeping the existing repository" "$err" || fail "restart did not keep the repository"
 	pass "shared repository: one clone, a worktree and branch per session, gc off"
 
+	# A kept repository is fetched before a new session's worktree, so it starts from the
+	# current origin; a stale registered worktree does not block a restart.
+	"$realgit" -C "$src" -c user.name=t -c user.email=t@t commit -q --allow-empty -m second \
+		&& "$realgit" -C "$src" push -q "$bare" main || fail "cannot advance the origin"
+	run_shared s4 OP_BRANCH_TAG=s4
+	[ "$code" = 0 ] || fail "s4 exit = $code: $(cat "$err")"
+	[ "$("$realgit" -C "$shared_repo/.worktrees/s4" rev-parse HEAD)" = "$("$realgit" -C "$bare" rev-parse main)" ] \
+		|| fail "s4 did not start from the fetched origin"
+	rm -rf "$shared_repo/.worktrees/s4"
+	run_shared s4 OP_BRANCH_TAG=s4
+	[ "$code" = 0 ] || fail "restart with a stale worktree registration exit = $code: $(cat "$err")"
+	[ -d "$shared_repo/.worktrees/s4" ] || fail "s4 worktree not recreated"
+	# A ref beginning with "-" is refused, not taken as an option.
+	run_shared s5 OP_GIT_REF="--detach"
+	[ "$code" = 3 ] || fail "dash ref exit = $code, want 3"
+	[ ! -e "$shared_repo/.worktrees/s5" ] || fail "worktree created for a dash ref"
+	pass "a kept shared repository is fetched, stale worktrees are pruned, a dash ref is refused"
+
 	# Race: another session finishes its clone between this clone and the move.
 	new_case sharedrace
 	src=$case/src
@@ -320,7 +339,7 @@ STUB
 	run_shared s3
 	[ "$code" = 0 ] || fail "race start exit = $code: $(cat "$err")"
 	[ -f "$shared_repo/winner" ] || fail "the other session's repository was replaced"
-	[ -z "$(ls -A "$(dirname "$shared_repo")" | grep '^\.clone\.')" ] || fail "own clone left behind"
+	[ -z "$(ls -A "$(dirname "$shared_repo")" | grep '^\.opclone-')" ] || fail "own clone left behind"
 	[ -d "$shared_repo/.worktrees/s3" ] || fail "no worktree after losing the clone race"
 	grep -q "cloned by another session" "$err" || fail "race not reported: $(cat "$err")"
 	pass "a clone that loses the race is discarded and the existing repository is used"

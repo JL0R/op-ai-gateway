@@ -17,9 +17,10 @@ const ignoreFile = ".opignore"
 // maxIgnoreFile bounds what is read of .opignore.
 const maxIgnoreFile = 256 << 10
 
-// defaultIgnores keep build outputs and caches local. They come first, so a
+// defaultIgnores keep build outputs and caches local, and the half-finished clone the
+// agent image makes beside a repository before it moves it into place (.opclone-*). They come first, so a
 // "!" line in .opignore can bring one back.
-var defaultIgnores = []string{"node_modules/", ".venv/", "target/", "dist/", "__pycache__/", ".cache/"}
+var defaultIgnores = []string{"node_modules/", ".venv/", "target/", "dist/", "__pycache__/", ".cache/", ".opclone-*/"}
 
 // ignoreRule is one line of an ignore file: its pattern split at "/", whether
 // it only matches directories, whether it is anchored at the area root and

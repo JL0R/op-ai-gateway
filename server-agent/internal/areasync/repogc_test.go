@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -86,5 +87,26 @@ func TestRepoGCConfigLinkIsNotFollowed(t *testing.T) {
 	}
 	if c.repoGCEnabled() {
 		t.Fatal("a linked config was read")
+	}
+}
+
+// The agent image's half-finished clone (.opclone-*) beside a repository is never
+// synced, at any depth; the final repository is.
+func TestOpcloneDirIsNeverSynced(t *testing.T) {
+	st := newStore(t)
+	c, dir := openCopy(t, st, nil)
+	writeLocal(t, dir, "/repos/.opclone-AbC123/.git/config", "[core]\n")
+	writeLocal(t, dir, "/repos/.opclone-AbC123/README", "x")
+	writeLocal(t, dir, "/.opclone-Zz/a", "x")
+	writeLocal(t, dir, "/repos/app/README", "x")
+	mustPush(t, c)
+	paths := st.tree(t).Paths()
+	for _, p := range paths {
+		if strings.Contains(p, ".opclone-") {
+			t.Fatalf("a temporary clone reached the area: %s", p)
+		}
+	}
+	if _, ok := st.tree(t).Nodes["/repos/app/README"]; !ok {
+		t.Fatalf("the repository was not pushed: %v", paths)
 	}
 }

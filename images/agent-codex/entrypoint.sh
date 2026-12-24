@@ -99,6 +99,7 @@ git_config_retry() {
 
 if [ -d "$repo_dir/.git" ]; then
 	echo "entrypoint: keeping the existing repository in $repo_dir" >&2
+	kept_repo=1
 	if [ -n "${OP_GIT_URL:-}" ] && [ -n "$gateway" ] && [ -n "${OP_RUN_TOKEN:-}" ]; then
 		if [ "$shared_repo" = 1 ]; then export_git_auth; else persist_header "$repo_dir"; fi
 	fi
@@ -127,14 +128,14 @@ elif [ -n "${OP_GIT_URL:-}" ]; then
 	export_git_auth
 	# Every clone attempt goes into a fresh directory this script created beside the target;
 	# only that directory is ever deleted, and a finished clone is moved into place.
-	tmp=$(mktemp -d "$parent/.clone.XXXXXX") || fail "cannot create a clone directory"
+	tmp=$(mktemp -d "$parent/.opclone-XXXXXX") || fail "cannot create a clone directory"
 	clone_repo "$OP_GIT_URL" "${OP_GIT_REF:-}" "$depth" "$tmp"
 	status=$?
 	if [ "$status" != 0 ] && [ -n "${OP_GIT_REF:-}" ]; then
 		# The ref may be a commit: retry as an explicit fetch. The reported status stays
 		# the clone's, the first and usually the telling failure.
 		rm -rf "$tmp"
-		tmp=$(mktemp -d "$parent/.clone.XXXXXX") || fail "cannot create a clone directory"
+		tmp=$(mktemp -d "$parent/.opclone-XXXXXX") || fail "cannot create a clone directory"
 		if fetch_ref "$OP_GIT_URL" "$OP_GIT_REF" "$depth" "$tmp"; then status=0; fi
 	fi
 	if [ "$status" != 0 ]; then
@@ -167,6 +168,15 @@ elif [ -n "${OP_GIT_URL:-}" ]; then
 	elif ! mv "$tmp" "$repo_dir"; then
 		rm -rf "$tmp"
 		fail "cannot move the clone into the workspace directory"
+	elif [ -e "$repo_dir/${tmp##*/}" ]; then
+		# A concurrent session created the target between the check and the move: mv
+		# put the clone inside it instead of replacing it. Discard our copy.
+		rm -rf "${repo_dir:?}/${tmp##*/}"
+		if [ -d "$repo_dir/.git" ]; then
+			echo "entrypoint: $repo_dir was cloned by another session; keeping it" >&2
+		else
+			fail "workspace directory changed during the clone"
+		fi
 	fi
 	if [ "$shared_repo" != 1 ]; then
 		persist_header "$repo_dir"
@@ -192,7 +202,20 @@ if [ "$shared_repo" = 1 ]; then
 		echo '/.worktrees/' >>"$repo_dir/.git/info/exclude"
 	fi
 	if [ ! -e "$OP_WORKTREE_DIR" ]; then
-		git_quiet -C "$repo_dir" worktree add -B "$OP_BRANCH" "$OP_WORKTREE_DIR" "${OP_GIT_REF:-HEAD}" \
+		# A kept repository may be behind the origin (another session cloned it earlier):
+		# fetch first; a failure is logged and the start goes on from the local state.
+		if [ "${kept_repo:-0}" = 1 ]; then
+			git_quiet -C "$repo_dir" fetch origin || echo "entrypoint: fetch failed; starting from the local repository" >&2
+		fi
+		# A worktree whose directory is gone stays registered and blocks the add.
+		git_quiet -C "$repo_dir" worktree prune
+		# The start point is resolved to a commit first, so a ref beginning with "-" is
+		# never parsed as an option; the fetched origin branch is preferred over the clone's.
+		ref=${OP_GIT_REF:-HEAD}
+		start=$(git -C "$repo_dir" rev-parse --verify --quiet "refs/remotes/origin/$ref^{commit}" 2>/dev/null) \
+			|| start=$(git -C "$repo_dir" rev-parse --verify --quiet --end-of-options "$ref^{commit}" 2>/dev/null) \
+			|| fail "cannot resolve the repository ref"
+		git_quiet -C "$repo_dir" worktree add -B "$OP_BRANCH" "$OP_WORKTREE_DIR" "$start" \
 			|| fail "cannot create the session worktree"
 	fi
 	cd "$OP_WORKTREE_DIR" || fail "cannot enter the session worktree"
