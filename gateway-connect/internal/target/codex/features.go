@@ -35,6 +35,9 @@ const maxFeaturesBody = 64 << 10
 type Features struct {
 	ImageGeneration bool `json:"image_generation"`
 	WebSearch       bool `json:"web_search"`
+	// Answered is false when the gateway has no such endpoint (404); it is
+	// not part of the answer.
+	Answered bool `json:"-"`
 }
 
 // FetchFeatures GETs <base_url>/codex/features with the provider's
@@ -55,7 +58,7 @@ func FetchFeatures(ctx context.Context, provider map[string]any, timeout time.Du
 	var status *gatewayapi.StatusError
 	if errors.As(err, &status) {
 		if status.Code == http.StatusNotFound {
-			return Features{}, nil
+			return Features{}, nil // Answered stays false
 		}
 		return Features{}, &targetutil.WrappedError{Msg: fmt.Sprintf("GET /codex/features fehlgeschlagen: HTTP %d.", status.Code), Err: err}
 	}
@@ -66,6 +69,7 @@ func FetchFeatures(ctx context.Context, provider map[string]any, timeout time.Du
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return Features{}, targetutil.Fail("Ungültige Antwort von /codex/features.")
 	}
+	f.Answered = true
 	return f, nil
 }
 

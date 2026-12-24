@@ -18869,7 +18869,11 @@ what the gateway would do for the token.
    parameters and headers right after the model list, sets `http_headers["x-openai-actor-authorization"] =
    "op-ai-gateway"` (a fixed, non-secret marker) only when `image_generation` is true, and removes only that key
    otherwise. A 404 (an older gateway) leaves no header and prints no note; any other failure leaves no header and
-   prints a note; setup succeeds either way. `switch` keeps the header as setup wrote it. `gpt-image-2` is left out
+   prints a note; setup succeeds either way. `switch` keeps the header as setup wrote it, and `update` (the model-list refresh) leaves it alone. A later
+   `gateway-connect codex features` (menu item 5) reconciles it from the stored provider without the token: it
+   asks the same endpoint, sets or removes the same key, writes `config.toml` only when the provider differs, and,
+   unlike setup, fails with config untouched when the endpoint cannot be asked (a 404 still removes the header).
+   `gpt-image-2` is left out
    of the Codex model catalog, since the image tool, not the model picker, reaches it.
 4. *The header never leaves the gateway.* It only switches the client's tool on; the gateway forwards no client
    header upstream on image or search calls (Part 1, Part 3), `x-openai-actor-authorization` included.

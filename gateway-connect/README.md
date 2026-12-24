@@ -162,7 +162,7 @@ werden abgelehnt, ebenso Weiterleitungen.
 ```text
 gateway-connect                                 Menü
 gateway-connect status
-gateway-connect <anwendung> <setup|on|off|update> [Optionen]
+gateway-connect <anwendung> <setup|on|off|update|features> [Optionen]
 gateway-connect --version | --help
 ```
 
@@ -181,6 +181,7 @@ gateway-connect --version | --help
 | `on` | Gespeichertes Gateway wieder aktivieren |
 | `off` | Normalen Account verwenden (Gateway ausschalten) |
 | `update` | Modellliste vom Gateway neu laden |
+| `features` | Nur Codex: Gateway-Funktionen abgleichen (Bildgenerierung), ohne Token; Menüpunkt 5 |
 | `status` | Zustand aller Anwendungen anzeigen |
 
 Allgemeine Optionen:
@@ -281,9 +282,15 @@ Token; das Gateway wertet sie nicht aus und leitet sie nicht weiter. Ein
 älteres Gateway ohne diesen Endpunkt (404) bekommt keinen Header, `setup`
 gelingt trotzdem. Lässt sich der Endpunkt aus anderem Grund nicht abfragen
 (Fehler, Zeitüberschreitung), bleibt der Header weg und `setup` weist darauf
-hin. Weil nur `setup` die Konfiguration schreibt, wirkt eine geänderte
-Codex-Bildeinstellung des Tokens erst nach einem erneuten
-`gateway-connect codex setup`. `gpt-image-2` selbst kommt nicht in den
+hin. Ändert sich die Codex-Bildeinstellung des Tokens später (oder stammt die
+Konfiguration von einer älteren Version), gleicht `gateway-connect codex
+features` (Menüpunkt 5, mit `--dry-run` nur als Vorschau) den Header ab: Es
+fragt `/v1/codex/features` mit dem gespeicherten Provider ab, braucht also den
+Token nicht erneut, setzt oder entfernt den Header, lässt andere
+`http_headers` unberührt und schreibt `config.toml` nur bei einer Änderung
+(mit Sicherung). Ist der Endpunkt nicht abfragbar, bricht die Aktion mit einem
+Fehler ab und ändert nichts; ein älteres Gateway (404) entfernt den Header.
+`update` (Modellliste) und `--output` berühren den Header nicht. `gpt-image-2` selbst kommt nicht in den
 Modellkatalog, es ist kein Chat-Modell.
 
 **Reasoning-Stufen.** Welche Reasoning-Stufen Codex für ein Modell anbietet,
@@ -482,7 +489,7 @@ Sicherung.
 |---|---|---|
 | Claude Desktop | `~/.claude/backups` (`--backup-dir`) | `desktop-gateway-setup-…`, `desktop-gateway-switch-…` |
 | Claude Code | `backups` neben der `settings.json` (`--backup-dir`) | `cli-gateway-setup-…`, `cli-gateway-switch-…` |
-| Codex | `backups` im Codex-Verzeichnis (`setup`, `on`, `off`); bei `update` `backups` neben dem Katalog | `gateway-setup-…`; `update`: `model-catalog-sync-…` |
+| Codex | `backups` im Codex-Verzeichnis (`setup`, `on`, `off`, `features`); bei `update` `backups` neben dem Katalog | `gateway-setup-…` (auch `features`); `update`: `model-catalog-sync-…` |
 | Copilot CLI | `backups` neben der `providers.json` (`--backup-dir`) | `copilot-cli-setup-…`, `copilot-cli-switch-…`, `copilot-cli-update-…` |
 | VS Code | `op-ai-gateway/backups` im VS-Code-Benutzerverzeichnis (`--backup-dir`) | `vscode-setup-…`, `vscode-switch-…`, `vscode-update-…` |
 

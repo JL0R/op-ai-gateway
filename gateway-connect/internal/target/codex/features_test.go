@@ -29,7 +29,7 @@ func TestFetchFeaturesReadsTheTokensFeatures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := (Features{ImageGeneration: tc.image, WebSearch: tc.search}); got != want {
+		if want := (Features{ImageGeneration: tc.image, WebSearch: tc.search, Answered: true}); got != want {
 			t.Errorf("got %+v, want %+v", got, want)
 		}
 		if want := [][2]string{{"/v1/codex/features", "Bearer " + testToken}}; !reflect.DeepEqual(g.featureRequests(), want) {

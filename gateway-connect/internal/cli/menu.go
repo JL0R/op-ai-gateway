@@ -22,6 +22,7 @@ var menuActions = []menuAction{
 	{"2", target.ActionOn, "Gespeichertes Gateway aktivieren"},
 	{"3", target.ActionOff, "Normalen Account verwenden (Gateway ausschalten)"},
 	{"4", target.ActionUpdate, "Modellkatalog aktualisieren"},
+	{"5", target.ActionFeatures, "Gateway-Funktionen abgleichen (Bildgenerierung in Codex)"},
 }
 
 // runMenu is the interactive flow used when started without arguments (for
@@ -55,7 +56,7 @@ func menuOnce(ctx context.Context, d Deps) int {
 
 	var aOpts []prompt.Option
 	for _, m := range menuActions {
-		if t.Supports(m.action) {
+		if target.Supported(t, m.action) {
 			aOpts = append(aOpts, prompt.Option{Key: m.key, Label: m.label})
 		}
 	}

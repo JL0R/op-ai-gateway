@@ -631,3 +631,82 @@ func TestRunSkipsTheTokenPromptWhenTheTargetNeedsNoTokenThisTime(t *testing.T) {
 		t.Fatalf("token prompted: %q", r.out.String())
 	}
 }
+
+func TestMenuListsFeaturesOnlyForAFeatureSyncer(t *testing.T) {
+	const label = "Gateway-Funktionen abgleichen"
+	plain := newFake()
+	r := newRig(t, "1\n0\n\n", plain)
+	if code := Run(context.Background(), nil, r.deps); code != 0 {
+		t.Fatalf("code %d", code)
+	}
+	if strings.Contains(r.out.String(), label) {
+		t.Fatalf("plain target offers features: %q", r.out.String())
+	}
+	f := newFake()
+	r = newRig(t, "1\n5\n\n", fake.Syncer{Target: f})
+	if code := Run(context.Background(), nil, r.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if !strings.Contains(r.out.String(), "5 – "+label+" (Bildgenerierung in Codex)") {
+		t.Fatalf("no menu item: %q", r.out.String())
+	}
+	if len(f.Calls) != 1 || f.Calls[0].Method != "SyncFeatures" || strings.Contains(r.out.String(), "Gateway-Token") {
+		t.Fatalf("calls %+v out %q", f.Calls, r.out.String())
+	}
+}
+
+func TestRunFeaturesDispatchesWithoutTokenPrompt(t *testing.T) {
+	f := newFake()
+	r := newRig(t, "", fake.Syncer{Target: f})
+	if code := Run(context.Background(), []string{"claude-code", "features", "--dry-run"}, r.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if len(f.Calls) != 1 || f.Calls[0].Method != "SyncFeatures" || !f.Calls[0].Opts.DryRun {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+	if strings.Contains(r.out.String(), "Gateway-Token") || strings.Contains(r.out.String(), "vor dem Anwenden") {
+		t.Fatalf("out %q", r.out.String())
+	}
+	// Without --dry-run it writes config.toml, so it asks to close the app first.
+	r = newRig(t, "", fake.Syncer{Target: f})
+	if code := Run(context.Background(), []string{"claude-code", "features"}, r.deps); code != 0 {
+		t.Fatalf("code %d", code)
+	}
+	if !strings.Contains(r.out.String(), "Claude Code vor dem Anwenden vollständig beenden.") {
+		t.Fatalf("out %q", r.out.String())
+	}
+}
+
+func TestRunFeaturesNeverAsksForAToken(t *testing.T) {
+	f := newFake()
+	f.TokenActions = []target.Action{target.ActionUpdate}
+	r := newRig(t, "", fake.Syncer{Target: f})
+	if code := Run(context.Background(), []string{"claude-code", "features"}, r.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if len(f.Calls) != 1 || f.Calls[0].Method != "SyncFeatures" {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+}
+
+func TestRunFeaturesOnATargetWithoutItIsAUsageError(t *testing.T) {
+	f := newFake() // Supports reports every action, yet it is no FeatureSyncer
+	r := newRig(t, "", f)
+	if code := Run(context.Background(), []string{"claude-code", "features"}, r.deps); code != 2 {
+		t.Fatalf("code %d", code)
+	}
+	if !strings.Contains(r.errw.String(), "Claude Code unterstützt die Aktion features nicht.") || len(f.Calls) != 0 {
+		t.Fatalf("err %q calls %+v", r.errw.String(), f.Calls)
+	}
+	if code := Run(context.Background(), []string{"claude-code", "bogus"}, r.deps); code != 2 ||
+		!strings.Contains(r.errw.String(), "setup, on, off, update, features") {
+		t.Fatalf("unknown action: %q", r.errw.String())
+	}
+}
+
+func TestRunFeaturesRejectsURL(t *testing.T) {
+	r := newRig(t, "", fake.Syncer{Target: newFake()})
+	if code := Run(context.Background(), []string{"claude-code", "features", "--url", "https://x"}, r.deps); code != 2 {
+		t.Fatalf("code %d", code)
+	}
+}

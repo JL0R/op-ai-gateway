@@ -34,7 +34,8 @@ func (cx) ID() string { return "codex" }
 
 func (cx) Title() string { return "Codex (App und CLI)" }
 
-// Supports reports all actions: setup, on, off and update.
+// Supports reports setup, on, off and update; features (SyncFeatures) is
+// reported through target.FeatureSyncer.
 func (cx) Supports(a target.Action) bool {
 	switch a {
 	case target.ActionSetup, target.ActionOn, target.ActionOff, target.ActionUpdate:
