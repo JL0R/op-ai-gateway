@@ -458,6 +458,21 @@ type API interface {
 	RenameChatGroup(context.Context, string, string, string) (ChatGroupDTO, error)
 	DeleteChatGroup(context.Context, string, string) error
 	ListChatGroups(context.Context, string) ([]ChatGroupDTO, error)
+	CreateFileProject(context.Context, string, string) (FileProjectDTO, error)
+	ListFileProjects(context.Context, string) ([]FileProjectDTO, error)
+	GetFileProject(context.Context, string, string) (FileProjectDTO, error)
+	RenameFileProject(context.Context, string, string, string) (FileProjectDTO, error)
+	SetFileProjectStorageServer(context.Context, string, string, string) (FileProjectDTO, error)
+	FileProjectStorageServers(context.Context, string) ([]FileProjectServerDTO, error)
+	DeleteFileProject(context.Context, string, string) error
+	FileProjectCandidates(context.Context, string, string, string) ([]FileProjectUserRefDTO, error)
+	AddFileProjectMember(context.Context, string, string, string, string) (FileProjectDTO, error)
+	SetFileProjectMemberRole(context.Context, string, string, string, string) (FileProjectDTO, error)
+	RemoveFileProjectMember(context.Context, string, string, string) error
+	InviteToFileProject(context.Context, string, string, string, string) (FileProjectInviteDTO, error)
+	ListFileProjectInvites(context.Context, string, string) ([]FileProjectInviteDTO, error)
+	RevokeFileProjectInvite(context.Context, string, string, string) error
+	AcceptFileProjectInvite(context.Context, string, string) (FileProjectDTO, error)
 	SetChatGroupChats(context.Context, string, string, []string) error
 	WorkloadModuleEnabled(context.Context) (bool, error)
 	RequireWorkloadModule(context.Context) error

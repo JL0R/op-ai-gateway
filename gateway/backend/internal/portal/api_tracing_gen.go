@@ -47,10 +47,34 @@ func NewAPIWithTracing(base API) API {
 // keeping the disabled (default) path cheap. Set at package-init, never reassigned.
 var _APIWithTracingTracer = otel.Tracer("op-ai-gateway")
 
+func (_d *APIWithTracing) AcceptFileProjectInvite(ctx context.Context, s1 string, s2 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AcceptFileProjectInvite")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AcceptFileProjectInvite(ctx, s1, s2)
+}
+
 func (_d *APIWithTracing) ActiveAgentPresenceTimeoutSeconds(ctx context.Context) (i1 int) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ActiveAgentPresenceTimeoutSeconds")
 	defer span.End()
 	return _d.API.ActiveAgentPresenceTimeoutSeconds(ctx)
+}
+
+func (_d *APIWithTracing) AddFileProjectMember(ctx context.Context, s1 string, s2 string, s3 string, s4 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AddFileProjectMember")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AddFileProjectMember(ctx, s1, s2, s3, s4)
 }
 
 func (_d *APIWithTracing) AddGroupMembers(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (err error) {
@@ -998,6 +1022,18 @@ func (_d *APIWithTracing) CreateCopyJobs(ctx context.Context, t1 auth.Token, s1 
 	return _d.API.CreateCopyJobs(ctx, t1, s1, s2, c2)
 }
 
+func (_d *APIWithTracing) CreateFileProject(ctx context.Context, s1 string, s2 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateFileProject")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateFileProject(ctx, s1, s2)
+}
+
 func (_d *APIWithTracing) CreateGatewaySetupKey(ctx context.Context, t1 auth.Token) (s1 string, s2 string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateGatewaySetupKey")
 	defer span.End()
@@ -1360,6 +1396,18 @@ func (_d *APIWithTracing) DeleteChatGroup(ctx context.Context, s1 string, s2 str
 		}
 	}()
 	return _d.API.DeleteChatGroup(ctx, s1, s2)
+}
+
+func (_d *APIWithTracing) DeleteFileProject(ctx context.Context, s1 string, s2 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteFileProject")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteFileProject(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) DeleteGitHubSource(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {
@@ -1816,6 +1864,30 @@ func (_d *APIWithTracing) ExtractToSharedPackage(ctx context.Context, t1 auth.To
 	return _d.API.ExtractToSharedPackage(ctx, t1, s1, e1)
 }
 
+func (_d *APIWithTracing) FileProjectCandidates(ctx context.Context, s1 string, s2 string, s3 string) (fa1 []FileProjectUserRefDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileProjectCandidates")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.FileProjectCandidates(ctx, s1, s2, s3)
+}
+
+func (_d *APIWithTracing) FileProjectStorageServers(ctx context.Context, s1 string) (fa1 []FileProjectServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileProjectStorageServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.FileProjectStorageServers(ctx, s1)
+}
+
 func (_d *APIWithTracing) FileRoots(ctx context.Context, s1 string, s2 string) (aa1 []AreaRoot, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileRoots")
 	defer span.End()
@@ -1940,6 +2012,18 @@ func (_d *APIWithTracing) GetCoResidency(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.GetCoResidency(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) GetFileProject(ctx context.Context, s1 string, s2 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.GetFileProject")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.GetFileProject(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) GetMcpServer(ctx context.Context, t1 auth.Token, s1 string) (m1 McpServerDTO, err error) {
@@ -2146,6 +2230,18 @@ func (_d *APIWithTracing) InstalledPackages(ctx context.Context, t1 auth.Token, 
 	return _d.API.InstalledPackages(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) InviteToFileProject(ctx context.Context, s1 string, s2 string, s3 string, s4 string) (f1 FileProjectInviteDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.InviteToFileProject")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.InviteToFileProject(ctx, s1, s2, s3, s4)
+}
+
 func (_d *APIWithTracing) KeptUpClusterHeads(ctx context.Context) (sa1 []string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.KeptUpClusterHeads")
 	defer span.End()
@@ -2216,6 +2312,30 @@ func (_d *APIWithTracing) ListFileAreasAdmin(ctx context.Context, t1 auth.Token)
 		}
 	}()
 	return _d.API.ListFileAreasAdmin(ctx, t1)
+}
+
+func (_d *APIWithTracing) ListFileProjectInvites(ctx context.Context, s1 string, s2 string) (fa1 []FileProjectInviteDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListFileProjectInvites")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListFileProjectInvites(ctx, s1, s2)
+}
+
+func (_d *APIWithTracing) ListFileProjects(ctx context.Context, s1 string) (fa1 []FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListFileProjects")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListFileProjects(ctx, s1)
 }
 
 func (_d *APIWithTracing) ListGroups(ctx context.Context, t1 auth.Token) (g1 GroupLandscapeDTO, err error) {
@@ -3503,6 +3623,18 @@ func (_d *APIWithTracing) ReleaseOnDemand(ctx context.Context, r1 RunContext, s1
 	return _d.API.ReleaseOnDemand(ctx, r1, s1)
 }
 
+func (_d *APIWithTracing) RemoveFileProjectMember(ctx context.Context, s1 string, s2 string, s3 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RemoveFileProjectMember")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RemoveFileProjectMember(ctx, s1, s2, s3)
+}
+
 func (_d *APIWithTracing) RemoveGroupMember(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RemoveGroupMember")
 	defer span.End()
@@ -3585,6 +3717,18 @@ func (_d *APIWithTracing) RenameChatGroup(ctx context.Context, s1 string, s2 str
 		}
 	}()
 	return _d.API.RenameChatGroup(ctx, s1, s2, s3)
+}
+
+func (_d *APIWithTracing) RenameFileProject(ctx context.Context, s1 string, s2 string, s3 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RenameFileProject")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RenameFileProject(ctx, s1, s2, s3)
 }
 
 func (_d *APIWithTracing) RenameGroup(ctx context.Context, t1 auth.Token, s1 string, s2 string) (u1 UserGroupDTO, err error) {
@@ -3938,6 +4082,18 @@ func (_d *APIWithTracing) RevokeAgentToken(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.RevokeAgentToken(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) RevokeFileProjectInvite(ctx context.Context, s1 string, s2 string, s3 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RevokeFileProjectInvite")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RevokeFileProjectInvite(ctx, s1, s2, s3)
 }
 
 func (_d *APIWithTracing) RevokeOAuthToken(ctx context.Context, s1 string, s2 string) (err error) {
@@ -4378,6 +4534,30 @@ func (_d *APIWithTracing) SetFileAreaQuota(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.SetFileAreaQuota(ctx, t1, s1, i1)
+}
+
+func (_d *APIWithTracing) SetFileProjectMemberRole(ctx context.Context, s1 string, s2 string, s3 string, s4 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetFileProjectMemberRole")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetFileProjectMemberRole(ctx, s1, s2, s3, s4)
+}
+
+func (_d *APIWithTracing) SetFileProjectStorageServer(ctx context.Context, s1 string, s2 string, s3 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetFileProjectStorageServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetFileProjectStorageServer(ctx, s1, s2, s3)
 }
 
 func (_d *APIWithTracing) SetManagerPermissions(ctx context.Context, t1 auth.Token, s1 string, s2 string, m1 ManagerPermissions) (err error) {

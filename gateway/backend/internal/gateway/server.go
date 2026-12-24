@@ -333,6 +333,10 @@ type ServerDeps struct {
 	// portal.Service.SetAgentInstancesDroppedHook, called once by cmd/gateway
 	// with the Server's EndAgentSessionsInstanceLost.
 	SetAgentInstancesDroppedHook func(func(containerID string))
+	// SetFileProjectInviteSender is the same conduit for the file-project invite
+	// mail: portal.Service.SetFileProjectInviteSender, called once by cmd/gateway
+	// with the Server's project-invite sender.
+	SetFileProjectInviteSender func(portal.FileProjectInviteSender)
 	// SetInstanceMasker is the same conduit for the vault release mask push:
 	// portal.Service.SetInstanceMasker, called once by cmd/gateway with the
 	// Server's InstanceMasker.
@@ -2089,6 +2093,9 @@ func (s *Server) routes() {
 	s.registerPortalFileRoutes()
 	s.mux.HandleFunc(pathPortalChatGroups, s.handlePortalChatGroups)
 	s.mux.HandleFunc(pathPortalChatGroups+"/", s.handlePortalChatGroupItem)
+	s.mux.HandleFunc(pathPortalFileProjects, s.handlePortalFileProjects)
+	s.mux.HandleFunc(pathPortalFileProjects+"/", s.handlePortalFileProjectItem)
+	s.mux.HandleFunc(pathPortalFileProjectInvites, s.handlePortalFileProjectInviteAccept)
 	s.mux.HandleFunc(pathAdminFilesAreas, s.handleAdminFileAreas)
 	s.mux.HandleFunc(pathAdminFilesAreas+"/", s.handleAdminFileAreaItem)
 	s.mux.HandleFunc("/api/portal/workload/enabled", s.handlePortalWorkloadModuleEnabled)

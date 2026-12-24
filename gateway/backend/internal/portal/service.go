@@ -724,7 +724,10 @@ type ServiceDeps struct {
 	// FileAreas lists the file areas of a storage server; nil means no areas.
 	FileAreas FileAreaStore
 	// ChatGroups holds the user's chat groups; nil means no groups.
-	ChatGroups   ChatGroupStore
+	ChatGroups ChatGroupStore
+	// FileProjects holds the shared file projects; nil means none (the project
+	// routes answer as if the files module were off).
+	FileProjects FileProjectStore
 	Reachability AppHealthReader
 	LoadedModels LoadedModelReader
 	// AgentPresence lets serverDTO derive a live agent_status per server (see
@@ -1128,6 +1131,7 @@ type Service struct {
 	chats             ChatStore
 	fileAreas         FileAreaStore
 	chatGroups        ChatGroupStore
+	fileProjects      FileProjectStore
 	reachability      AppHealthReader
 	loadedModels      LoadedModelReader
 	agentPresence     AgentPresenceReader
@@ -1306,6 +1310,15 @@ type Service struct {
 	// cluster head's save allocates member ports and claims manual member
 	// specs, both check-then-act across specs, and reads the specs it claims.
 	clusterWriteMu sync.Mutex
+	// fileProjectMu serializes the project writes that check before they act
+	// (name uniqueness, membership changes, the invite limit and accepting);
+	// fileProjectMemberRemoved and fileProjectInviteSender are the hooks set after
+	// construction, fileProjectInviteWG counts the mail sends in flight
+	// (service_file_projects.go, service_file_project_invites.go).
+	fileProjectMu            sync.Mutex
+	fileProjectMemberRemoved func(ctx context.Context, projectID, userID string)
+	fileProjectInviteSender  FileProjectInviteSender
+	fileProjectInviteWG      sync.WaitGroup
 }
 
 // waitPolicySideEffects blocks until any in-flight settings-triggered NetBird
@@ -1396,6 +1409,7 @@ func NewService(deps ServiceDeps) *Service {
 		chats:             deps.Chats,
 		fileAreas:         deps.FileAreas,
 		chatGroups:        deps.ChatGroups,
+		fileProjects:      deps.FileProjects,
 		reachability:      deps.Reachability,
 		loadedModels:      deps.LoadedModels,
 		agentPresence:     deps.AgentPresence,

@@ -7,10 +7,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/mail"
+	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/store"
 	"strings"
 )
@@ -48,6 +51,37 @@ func (s *Server) sendInviteEmail(ctx context.Context, user store.User, inviteURL
 	}
 	return true, ""
 }
+
+// pathFileProjectInvite is the portal page that takes an invite token; the
+// mailed link is built on the public URL like the activation link.
+const pathFileProjectInvite = "/file-project-invite"
+
+// fileProjectInviteURL is the link a project-invite mail carries.
+func (s *Server) fileProjectInviteURL(token string) string {
+	return strings.TrimRight(s.PublicURL, "/") + pathFileProjectInvite + "?token=" + url.QueryEscape(token)
+}
+
+// SendFileProjectInviteEmail mails a project invitation with the saved SMTP
+// settings. Unlike sendInviteEmail it returns the failure to its caller, which
+// logs it without the address: the portal sends it from a goroutine after the
+// invite answer, and an error (or a log line) naming the recipient would tell
+// the inviter whether the address belongs to a user.
+func (s *Server) SendFileProjectInviteEmail(ctx context.Context, in portal.FileProjectInviteMail) error {
+	if s.Portal == nil {
+		return errSMTPDisabled
+	}
+	cfg, err := s.Portal.SMTPRuntimeConfig(ctx)
+	if err != nil || !cfg.Enabled {
+		return errSMTPDisabled
+	}
+	msg := mail.ProjectInvite(in.Language, in.InviterName, in.ProjectName, s.fileProjectInviteURL(in.Token))
+	return s.newMailer(mail.Config{
+		Host: cfg.Host, Port: cfg.Port, Username: cfg.Username, Password: cfg.Password,
+		From: cfg.From, FromName: cfg.FromName, TLSMode: cfg.TLSMode,
+	}).Send(ctx, in.To, msg.Subject, msg.Body)
+}
+
+var errSMTPDisabled = errors.New("smtp is not available")
 
 type smtpTestRequest struct {
 	To string `json:"to"`

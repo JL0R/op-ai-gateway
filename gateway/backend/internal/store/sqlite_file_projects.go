@@ -147,6 +147,13 @@ func (s *SQLStore) RenameFileProject(ctx context.Context, id, name string, at ti
 		`update file_projects set name = ?, updated_at = ? where id = ?`, name, at, id)
 }
 
+// SetFileProjectStorageServer records the owner's placement choice ("" clears
+// it). The id is not a foreign key; it is re-checked when an area is created.
+func (s *SQLStore) SetFileProjectStorageServer(ctx context.Context, id, serverID string, at time.Time) error {
+	return s.updateFileProject(ctx, "set file project storage server",
+		`update file_projects set storage_server_id = ?, updated_at = ? where id = ?`, nullableString(serverID), at, id)
+}
+
 // SoftDeleteFileProject hides a project from its members' live set. Repeating
 // it keeps the first deletion time.
 func (s *SQLStore) SoftDeleteFileProject(ctx context.Context, id string, at time.Time) error {

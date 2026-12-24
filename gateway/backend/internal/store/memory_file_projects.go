@@ -102,6 +102,10 @@ func (m *MemoryFileProjectStore) RenameFileProject(_ context.Context, id, name s
 	return m.mutate(id, func(p *FileProject) { p.Name, p.UpdatedAt = name, at.UTC() })
 }
 
+func (m *MemoryFileProjectStore) SetFileProjectStorageServer(_ context.Context, id, serverID string, at time.Time) error {
+	return m.mutate(id, func(p *FileProject) { p.StorageServerID, p.UpdatedAt = serverID, at.UTC() })
+}
+
 func (m *MemoryFileProjectStore) SoftDeleteFileProject(_ context.Context, id string, at time.Time) error {
 	return m.mutate(id, func(p *FileProject) {
 		if p.DeletedAt == nil {

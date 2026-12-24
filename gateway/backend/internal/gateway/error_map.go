@@ -105,6 +105,24 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrChatGroupNameTaken, status: http.StatusConflict, code: "chat_groups.name_taken", msg: "a chat group with this name already exists"},
 	{err: portal.ErrChatGroupNameInvalid, status: http.StatusBadRequest, code: "chat_groups.name_invalid", msg: "the name must be 1 to 80 characters without control characters"},
 	{err: portal.ErrChatGroupChatNotFound, status: http.StatusNotFound, code: "chat_groups.chat_not_found", msg: "a chat was not found"},
+	// File projects (service_file_projects.go). A non-member and an unknown id share
+	// one not_found; user_not_found is one answer for an unknown user id and for a
+	// user outside the caller's candidates; invite_not_found is one answer for every
+	// way an invite token can fail.
+	{err: portal.ErrFileProjectNotFound, status: http.StatusNotFound, code: "file_projects.not_found", msg: "file project not found"},
+	{err: portal.ErrFileProjectForbidden, status: http.StatusForbidden, code: "file_projects.forbidden", msg: "only the owner of the project can do this"},
+	{err: portal.ErrFileProjectNameInvalid, status: http.StatusBadRequest, code: "file_projects.name_invalid", msg: "the name must be 1 to 80 characters without control characters"},
+	{err: portal.ErrFileProjectNameTaken, status: http.StatusConflict, code: "file_projects.name_taken", msg: "you already own a project with this name"},
+	{err: portal.ErrFileProjectRoleInvalid, status: http.StatusBadRequest, code: "file_projects.role_invalid", msg: "the role must be writer or reader"},
+	{err: portal.ErrFileProjectUserNotFound, status: http.StatusNotFound, code: "file_projects.user_not_found", msg: "user not found"},
+	{err: portal.ErrFileProjectMemberNotFound, status: http.StatusNotFound, code: "file_projects.member_not_found", msg: "the user is not a member of the project"},
+	{err: portal.ErrFileProjectAlreadyMember, status: http.StatusConflict, code: "file_projects.already_member", msg: "the user is a member of the project already"},
+	{err: portal.ErrFileProjectLastOwner, status: http.StatusConflict, code: "file_projects.last_owner", msg: "the owner of a project cannot be demoted; hand the project over by leaving it"},
+	{err: portal.ErrFileProjectEmailInvalid, status: http.StatusBadRequest, code: "file_projects.email_invalid", msg: "the e-mail address is not valid"},
+	{err: portal.ErrFileProjectMailUnavailable, status: http.StatusConflict, code: "file_projects.mail_unavailable", msg: "invitations by e-mail need working SMTP settings"},
+	{err: portal.ErrFileProjectInviteRateLimited, status: http.StatusTooManyRequests, code: "file_projects.invite_rate_limited", msg: "too many invitations in the last hour; try again later"},
+	{err: portal.ErrFileProjectInviteNotFound, status: http.StatusNotFound, code: "file_projects.invite_not_found", msg: "invitation not found"},
+	{err: portal.ErrFilesDefaultServerNotAllowed, status: http.StatusBadRequest, code: "files.default_server_not_allowed", msg: "the storage server must be a storage server that allows files"},
 	// The area client's own errors (internal/areas). No phase-1 endpoint returns them
 	// yet; they are mapped here so the file tools answer with one status per code.
 	{err: areas.ErrInvalidPath, status: http.StatusBadRequest, code: "files.invalid_path", msg: "the path is not valid"},

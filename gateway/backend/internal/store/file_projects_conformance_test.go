@@ -18,6 +18,7 @@ type fileProjectStore interface {
 	FileProjectByID(ctx context.Context, id string) (FileProject, error)
 	FileProjectsOfUser(ctx context.Context, userID string) ([]FileProject, error)
 	RenameFileProject(ctx context.Context, id, name string, at time.Time) error
+	SetFileProjectStorageServer(ctx context.Context, id, serverID string, at time.Time) error
 	SoftDeleteFileProject(ctx context.Context, id string, at time.Time) error
 	DeleteFileProject(ctx context.Context, id string) error
 	SetFileProjectMember(ctx context.Context, m FileProjectMember) error
@@ -72,8 +73,24 @@ func runFileProjectConformance(t *testing.T, s fileProjectStore, chats chatStore
 		t.Fatalf("FileProjectByID(fpr_2) = %+v, want %+v", got, p2)
 	}
 
-	// Roles: upsert keeps joined_at, role lookup, "" for a non-member.
 	later := now.Add(time.Hour)
+	// The placement choice is set, replaced and cleared; an unknown project is ErrNotFound.
+	for _, server := range []string{"srv_y", ""} {
+		if err := s.SetFileProjectStorageServer(ctx, "fpr_2", server, later); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.FileProjectByID(ctx, "fpr_2"); got.StorageServerID != server || !got.UpdatedAt.Equal(later) {
+			t.Fatalf("after placement %q: %+v", server, got)
+		}
+	}
+	if err := s.SetFileProjectStorageServer(ctx, "fpr_nope", "srv_y", later); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("placement of a missing project = %v, want ErrNotFound", err)
+	}
+	if err := s.RenameFileProject(ctx, "fpr_2", p2.Name, now); err != nil { // restore updated_at for the later comparisons
+		t.Fatal(err)
+	}
+
+	// Roles: upsert keeps joined_at, role lookup, "" for a non-member.
 	if err := s.SetFileProjectMember(ctx, FileProjectMember{ProjectID: "fpr_1", UserID: "usr_fp2", Role: "reader", JoinedAt: later}); err != nil {
 		t.Fatal(err)
 	}
