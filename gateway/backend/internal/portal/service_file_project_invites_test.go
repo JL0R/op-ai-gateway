@@ -261,3 +261,53 @@ func TestRevokeInvite(t *testing.T) {
 		t.Fatalf("revoke twice = %v", err)
 	}
 }
+
+func TestInviteRateLimitCountsReinvitesOfOneAddress(t *testing.T) {
+	e := newProjEnv(t)
+	p := e.project("usr_o", "Docs")
+	for i := 0; i < 20; i++ {
+		if _, err := e.svc.InviteToFileProject(e.ctx, "usr_o", p.ID, "usr_w1@example.test", "reader"); err != nil {
+			t.Fatalf("invite %d = %v", i+1, err)
+		}
+	}
+	if _, err := e.svc.InviteToFileProject(e.ctx, "usr_o", p.ID, "usr_w1@example.test", "reader"); !errors.Is(err, ErrFileProjectInviteRateLimited) {
+		t.Fatalf("21st re-invite = %v, want rate limited", err)
+	}
+	if got := e.drainMails(); len(got) != 20 {
+		t.Fatalf("%d mails, want 20", len(got))
+	}
+}
+
+func TestInviteRateLimitCountsInviteRevokeLoop(t *testing.T) {
+	e := newProjEnv(t)
+	p := e.project("usr_o", "Docs")
+	for i := 0; i < 20; i++ {
+		dto, err := e.svc.InviteToFileProject(e.ctx, "usr_o", p.ID, "usr_w1@example.test", "reader")
+		if err != nil {
+			t.Fatalf("invite %d = %v", i+1, err)
+		}
+		if err := e.svc.RevokeFileProjectInvite(e.ctx, "usr_o", p.ID, dto.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.svc.InviteToFileProject(e.ctx, "usr_o", p.ID, "usr_w1@example.test", "reader"); !errors.Is(err, ErrFileProjectInviteRateLimited) {
+		t.Fatalf("21st invite after revokes = %v, want rate limited", err)
+	}
+	if invs, _ := e.projects.FileProjectInvites(e.ctx, p.ID); len(invs) != 0 {
+		t.Fatalf("the refused invite stored a row: %+v", invs)
+	}
+	e.drainMails()
+}
+
+func TestInviteRateLimitCountsUnknownAddressesToo(t *testing.T) {
+	e := newProjEnv(t)
+	p := e.project("usr_o", "Docs")
+	for i := 0; i < 20; i++ {
+		if _, err := e.svc.InviteToFileProject(e.ctx, "usr_o", p.ID, "nobody@example.test", "reader"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.svc.InviteToFileProject(e.ctx, "usr_o", p.ID, "nobody@example.test", "reader"); !errors.Is(err, ErrFileProjectInviteRateLimited) {
+		t.Fatalf("21st = %v", err)
+	}
+}

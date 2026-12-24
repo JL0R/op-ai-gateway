@@ -125,11 +125,7 @@ func (s *Service) InviteToFileProject(ctx context.Context, userID, id, email, ro
 	now := s.clock().UTC()
 	s.fileProjectMu.Lock()
 	defer s.fileProjectMu.Unlock()
-	sent, err := s.fileProjects.CountFileProjectInvitesBy(ctx, userID, now.Add(-FileProjectInviteWindow))
-	if err != nil {
-		return FileProjectInviteDTO{}, err
-	}
-	if sent >= FileProjectInviteLimit {
+	if !s.takeInviteSlot(userID, now) {
 		return FileProjectInviteDTO{}, ErrFileProjectInviteRateLimited
 	}
 	idHex, err := compactRandomHexWithError(16)
@@ -159,6 +155,32 @@ func (s *Service) InviteToFileProject(ctx context.Context, userID, id, email, ro
 	}
 	s.mailInviteLater(ctx, userID, p.Name, norm, token)
 	return inviteDTO(stored), nil
+}
+
+// takeInviteSlot counts one invite attempt of userID in a sliding hour and
+// reports false when the limit is used up. Every accepted invite request counts
+// once, whatever happens to its row (a re-invite of one address, an invite that
+// is revoked afterwards) and whether or not a mail goes out, so the limit bounds
+// the mails and says nothing about which addresses belong to users. The window
+// lives in memory (the gateway runs as one replica): a restart resets it. The
+// caller holds fileProjectMu.
+func (s *Service) takeInviteSlot(userID string, now time.Time) bool {
+	if s.fileProjectInviteAttempts == nil {
+		s.fileProjectInviteAttempts = map[string][]time.Time{}
+	}
+	cutoff := now.Add(-FileProjectInviteWindow)
+	kept := s.fileProjectInviteAttempts[userID][:0]
+	for _, at := range s.fileProjectInviteAttempts[userID] {
+		if at.After(cutoff) {
+			kept = append(kept, at)
+		}
+	}
+	if len(kept) >= FileProjectInviteLimit {
+		s.fileProjectInviteAttempts[userID] = kept
+		return false
+	}
+	s.fileProjectInviteAttempts[userID] = append(kept, now)
+	return true
 }
 
 // mailInviteLater looks the address up and mails the invite from a goroutine, so

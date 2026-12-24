@@ -1319,6 +1319,9 @@ type Service struct {
 	fileProjectMemberRemoved func(ctx context.Context, projectID, userID string)
 	fileProjectInviteSender  FileProjectInviteSender
 	fileProjectInviteWG      sync.WaitGroup
+	// fileProjectInviteAttempts is the sliding window of invite attempts per
+	// user (guarded by fileProjectMu; a restart resets it).
+	fileProjectInviteAttempts map[string][]time.Time
 }
 
 // waitPolicySideEffects blocks until any in-flight settings-triggered NetBird
