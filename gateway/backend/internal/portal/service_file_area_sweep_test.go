@@ -25,7 +25,7 @@ func TestSweepMarksOrphansAndPurgesAfterWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Docs")
+	g, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Docs")
 	groupArea, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeGroup, g.ID)
 	if err != nil {
 		t.Fatal(err)

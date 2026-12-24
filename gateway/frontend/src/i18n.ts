@@ -5100,6 +5100,10 @@ const de = {
   filesQuotaNote:
     'Ganze GiB; 0 bedeutet unbegrenzt. Für neue Nutzerbereiche; bestehende Bereiche ändern sich nicht.',
   filesQuotaInvalid: 'Eine ganze Zahl von 0 an eingeben (0 = unbegrenzt).',
+  filesUserQuotaLabel: 'Kontingent je Nutzerbereich in GiB',
+  filesProjectQuotaLabel: 'Kontingent je Projektbereich in GiB',
+  filesProjectQuotaNote:
+    'Ganze GiB; 0 bedeutet unbegrenzt. Für neue Projektbereiche; bestehende Bereiche ändern sich nicht.',
   filesAreasTitle: 'Alle Dateibereiche',
   filesAreasEmpty: 'Noch keine Dateibereiche.',
   filesAreaColOwner: 'Besitzer',
@@ -11613,6 +11617,10 @@ const en: PortalMessages = {
   filesQuotaNote:
     'Whole GiB; 0 means unlimited. Applies to new user areas; existing areas are unchanged.',
   filesQuotaInvalid: 'Enter a whole number from 0 (0 = unlimited).',
+  filesUserQuotaLabel: 'Quota per user area in GiB',
+  filesProjectQuotaLabel: 'Quota per project area in GiB',
+  filesProjectQuotaNote:
+    'Whole GiB; 0 means unlimited. Applies to new project areas; existing areas are unchanged.',
   filesAreasTitle: 'All file areas',
   filesAreasEmpty: 'No file areas yet.',
   filesAreaColOwner: 'Owner',

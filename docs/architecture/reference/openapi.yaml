@@ -8675,7 +8675,9 @@ paths:
       files_allowed, else a 400 files.default_server_not_allowed) and the
       integer files_user_area_quota_bytes (the quota of each new user area,
       default 10737418240, 0 = unlimited; a negative value is a 400
-      files.quota_invalid). A PUT that changes the effective files state
+      files.quota_invalid) and integer files_project_area_quota_bytes (the
+      same for each new project area; same default and error). A PUT that
+      changes the effective files state
       republishes every server's transfer document.
     get:
       tags: [system]

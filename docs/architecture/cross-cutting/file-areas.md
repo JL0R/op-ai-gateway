@@ -435,7 +435,7 @@ eligible only after an admin ticks **files allowed** on it (`ai_servers.files_al
 `409 files.server_in_use`. Moving becomes its own follow-up; until then an admin cannot drain such a server.
 
 **Quotas.** `files_user_area_quota_bytes` (default 10 GiB, `0` is unlimited) is the quota of **each new user
-area**, not a total per user: a total would need the gateway to split a quota across areas on several servers.
+area** and `files_project_area_quota_bytes` (same default) that of **each new project area**, not a total per user or project: a total would need the gateway to split a quota across areas on several servers.
 An admin can change one area's quota (`PATCH /api/admin/files/areas/{id}`, `files.quota_invalid` for a negative
 value); the new limit reaches the storage server in the next document. The storage server enforces it on stored
 bytes after deduplication ([§4](#4-the-on-disk-store)); over quota, writes are refused and reads keep working.
@@ -475,8 +475,8 @@ service through a 5 s cache that every settings write drops; an unreadable switc
 `GET /api/portal/files/areas` (the caller's live areas) needs only the module. Chat-group operations and area
 creation additionally need a capture key and a non-volatile store ([§2](#2-the-model-areas-scopes-roots-and-chat-groups)).
 
-The settings are `files_enabled`, `files_default_storage_server` and `files_user_area_quota_bytes`, three
-ordinary `system_settings` rows ([API Surface](../reference/api-surface.md)). A write that changes the effective
+The settings are `files_enabled`, `files_default_storage_server`, `files_user_area_quota_bytes` and
+`files_project_area_quota_bytes`, four ordinary `system_settings` rows ([API Surface](../reference/api-surface.md)). A write that changes the effective
 files state republishes every server's transfer document at once, as a storage switch flip does; the agents'
 60 s poll is only the backstop. The placement settings are not in the document and push nothing.
 

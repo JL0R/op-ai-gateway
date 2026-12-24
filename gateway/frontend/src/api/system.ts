@@ -155,6 +155,7 @@ export type SystemSettings = {
   files_enabled?: boolean;
   files_default_storage_server?: string;
   files_user_area_quota_bytes?: number;
+  files_project_area_quota_bytes?: number;
   // Anthropic prompt caching flag, off by default (opt-in, experimental). While on,
   // the gateway's Anthropic translate path places cache_control breakpoints so
   // repeated context is billed at cache rates.
@@ -624,6 +625,7 @@ export function systemApi(fetcher: Fetcher) {
       files_enabled?: boolean;
       files_default_storage_server?: string;
       files_user_area_quota_bytes?: number;
+      files_project_area_quota_bytes?: number;
       anthropic_prompt_caching_enabled?: boolean;
       vendor_account_routing_mode?: VendorAccountRoutingMode;
       // Omitted keeps the stored value, "" resets to the built-in default.

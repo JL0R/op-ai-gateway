@@ -31,7 +31,7 @@ type filePortal struct {
 	portal.API
 	mu      sync.Mutex
 	chatIDs []string
-	ensured []string // scope/scopeRef of every EnsureUserArea
+	ensured []string // scope/scopeRef of every EnsureArea
 	meArea  string   // the /me area once ensured
 	off     error    // returned by FileRoots when set
 }
@@ -53,10 +53,10 @@ func (p *filePortal) FileRoots(_ context.Context, userID, chatID string) ([]port
 	return roots, nil
 }
 
-func (p *filePortal) EnsureUserArea(_ context.Context, userID, scope, scopeRef string) (store.FileArea, error) {
+func (p *filePortal) EnsureArea(_ context.Context, caller portal.AreaCaller, _, _, scope, scopeRef string) (store.FileArea, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.ensured = append(p.ensured, userID+"/"+scope+"/"+scopeRef)
+	p.ensured = append(p.ensured, caller.UserID+"/"+scope+"/"+scopeRef)
 	if scope == portal.AreaScopeAll {
 		p.meArea = "far_me"
 	}
@@ -253,7 +253,7 @@ func TestFirstWriteCreatesArea(t *testing.T) {
 	write("/me/a.txt")
 	write("/me/b.txt")
 	if want := []string{"usr_dev/all/"}; !slices.Equal(fp.ensured, want) {
-		t.Fatalf("EnsureUserArea calls = %v, want exactly %v", fp.ensured, want)
+		t.Fatalf("EnsureArea calls = %v, want exactly %v", fp.ensured, want)
 	}
 	if fs.written["far_me/a.txt"] != "hello" || fs.written["far_me/b.txt"] != "hello" {
 		t.Fatalf("stored = %v", fs.written)

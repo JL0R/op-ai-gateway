@@ -97,7 +97,7 @@ func TestFilesSettingsRoundTripInSystemSettings(t *testing.T) {
 		t.Fatalf("RequireFilesModule after enabling = %v (cache not invalidated?)", err)
 	}
 	got, err := e.svc.FilesSettings(e.ctx)
-	if err != nil || got != (FilesSettings{DefaultServerID: "srv_ok", UserAreaQuotaBytes: 0}) {
+	if err != nil || got != (FilesSettings{DefaultServerID: "srv_ok", UserAreaQuotaBytes: 0, ProjectAreaQuotaBytes: DefaultFilesProjectAreaQuotaBytes}) {
 		t.Fatalf("FilesSettings = %+v, %v", got, err)
 	}
 }

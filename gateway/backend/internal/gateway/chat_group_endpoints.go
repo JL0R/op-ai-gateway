@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/portal"
 	"strings"
 )
 
@@ -16,6 +17,9 @@ const pathPortalChatGroups = "/api/portal/chat-groups"
 // chatGroupNameRequest is the body of the create and rename calls.
 type chatGroupNameRequest struct {
 	Name string `json:"name"`
+	// ProjectID, on create only, makes the group a group of that file project
+	// (the caller must write in it); empty is a personal group.
+	ProjectID string `json:"project_id"`
 }
 
 // chatGroupChatsRequest is the body of the member-replace call.
@@ -38,8 +42,9 @@ func decodeChatGroupBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 }
 
 // handlePortalChatGroups serves the chat-group collection: GET lists the caller's
-// groups with their chats, POST creates one ({"name"}). Both need gateway:use and
-// the files module.
+// groups with their chats (with ?project_id= a project's groups), POST creates one
+// ({"name"}, plus "project_id" for a project group). Both need gateway:use and the
+// files module.
 func (s *Server) handlePortalChatGroups(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -53,7 +58,13 @@ func (s *Server) handlePortalChatGroups(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if r.Method == http.MethodGet {
-		groups, err := s.Portal.ListChatGroups(r.Context(), token.UserID)
+		var groups []portal.ChatGroupDTO
+		var err error
+		if projectID := r.URL.Query().Get("project_id"); projectID != "" {
+			groups, err = s.Portal.ListProjectChatGroups(r.Context(), token.UserID, projectID)
+		} else {
+			groups, err = s.Portal.ListChatGroups(r.Context(), token.UserID)
+		}
 		if err != nil {
 			writeFilesError(w, err)
 			return
@@ -65,7 +76,11 @@ func (s *Server) handlePortalChatGroups(w http.ResponseWriter, r *http.Request) 
 	if !decodeChatGroupBody(w, r, &req) {
 		return
 	}
-	dto, err := s.Portal.CreateChatGroup(r.Context(), token.UserID, req.Name)
+	ownerKind, ownerID := portal.AreaOwnerUser, token.UserID
+	if req.ProjectID != "" {
+		ownerKind, ownerID = portal.AreaOwnerProject, req.ProjectID
+	}
+	dto, err := s.Portal.CreateChatGroup(r.Context(), token.UserID, ownerKind, ownerID, req.Name)
 	if err != nil {
 		writeFilesError(w, err)
 		return

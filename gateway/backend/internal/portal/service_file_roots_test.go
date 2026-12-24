@@ -73,8 +73,8 @@ func TestAreaAccessForRefusesOtherUsersAndDeleted(t *testing.T) {
 func TestFileRootsWithoutChatListsMeAndEveryGroup(t *testing.T) {
 	e := newAreaEnv(t)
 	e.chat("chat_a", "usr_a")
-	g1, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Docs")
-	g2, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Elsewhere")
+	g1, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Docs")
+	g2, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Elsewhere")
 	if err := e.svc.SetChatGroupChats(e.ctx, "usr_a", g1.ID, []string{"chat_a"}); err != nil {
 		t.Fatal(err)
 	}

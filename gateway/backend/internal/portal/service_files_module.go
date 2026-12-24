@@ -23,14 +23,20 @@ import (
 //   - files_default_storage_server is the id of the storage server new areas are
 //     placed on ("" = none chosen). It must be a storage server that allows files.
 //   - files_user_area_quota_bytes is the quota of a new user area (0 = unlimited).
+//   - files_project_area_quota_bytes is the same for a new project area.
 const (
 	filesEnabledKey              = "files_enabled"
 	filesDefaultStorageServerKey = "files_default_storage_server"
 	filesUserAreaQuotaBytesKey   = "files_user_area_quota_bytes"
+
+	filesProjectAreaQuotaBytesKey = "files_project_area_quota_bytes"
 )
 
 // DefaultFilesUserAreaQuotaBytes is the per-area quota of a user area (10 GiB).
 const DefaultFilesUserAreaQuotaBytes int64 = 10737418240
+
+// DefaultFilesProjectAreaQuotaBytes is the per-area quota of a project area (10 GiB).
+const DefaultFilesProjectAreaQuotaBytes int64 = 10737418240
 
 // filesModuleTTL bounds how stale an out-of-band change can be for the cached read;
 // every settings write drops the cache at once.
@@ -67,8 +73,9 @@ func (f FilesModuleFlags) Effective() bool { return f.Storage && f.Files }
 
 // FilesSettings are the placement settings.
 type FilesSettings struct {
-	DefaultServerID    string
-	UserAreaQuotaBytes int64
+	DefaultServerID       string
+	UserAreaQuotaBytes    int64
+	ProjectAreaQuotaBytes int64
 }
 
 type filesModuleResult struct {
@@ -89,15 +96,28 @@ func ParseFilesModuleFlags(values map[string]string) FilesModuleFlags {
 // quota reads as the default.
 func parseFilesSettings(values map[string]string) FilesSettings {
 	out := FilesSettings{
-		DefaultServerID:    strings.TrimSpace(values[filesDefaultStorageServerKey]),
-		UserAreaQuotaBytes: DefaultFilesUserAreaQuotaBytes,
+		DefaultServerID:       strings.TrimSpace(values[filesDefaultStorageServerKey]),
+		UserAreaQuotaBytes:    DefaultFilesUserAreaQuotaBytes,
+		ProjectAreaQuotaBytes: DefaultFilesProjectAreaQuotaBytes,
 	}
-	if raw, ok := values[filesUserAreaQuotaBytesKey]; ok {
-		if n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil && n >= 0 {
-			out.UserAreaQuotaBytes = n
-		}
+	if n, ok := parseQuotaSetting(values, filesUserAreaQuotaBytesKey); ok {
+		out.UserAreaQuotaBytes = n
+	}
+	if n, ok := parseQuotaSetting(values, filesProjectAreaQuotaBytesKey); ok {
+		out.ProjectAreaQuotaBytes = n
 	}
 	return out
+}
+
+// parseQuotaSetting reads a quota row; an absent, unparseable or negative one is
+// not a value.
+func parseQuotaSetting(values map[string]string, key string) (int64, bool) {
+	raw, ok := values[key]
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	return n, err == nil && n >= 0
 }
 
 // FilesModuleFlags reads both switches fresh (uncached). No settings store is zero
@@ -210,7 +230,7 @@ func (s *Service) validateFilesDefaultServer(ctx context.Context, id string) err
 // never blocks switching files off or changing the quota; enabling files with
 // it, carried or not, is refused until the admin picks another or none.
 func (s *Service) appendFilesSettingsWrites(ctx context.Context, writes []settingWrite, req UpdateSystemSettingsRequest) ([]settingWrite, FilesModuleFlags, error) {
-	if req.FilesEnabled == nil && req.FilesDefaultStorageServer == nil && req.FilesUserAreaQuotaBytes == nil {
+	if req.FilesEnabled == nil && req.FilesDefaultStorageServer == nil && req.FilesUserAreaQuotaBytes == nil && req.FilesProjectAreaQuotaBytes == nil {
 		return writes, FilesModuleFlags{}, nil
 	}
 	values, err := s.readSystemSettings(ctx)
@@ -235,22 +255,25 @@ func (s *Service) appendFilesSettingsWrites(ctx context.Context, writes []settin
 			return nil, FilesModuleFlags{}, err
 		}
 	}
-	if writes, err = appendFilesQuotaWrite(writes, req.FilesUserAreaQuotaBytes); err != nil {
+	if writes, err = appendFilesQuotaWrite(writes, filesUserAreaQuotaBytesKey, req.FilesUserAreaQuotaBytes); err != nil {
+		return nil, FilesModuleFlags{}, err
+	}
+	if writes, err = appendFilesQuotaWrite(writes, filesProjectAreaQuotaBytesKey, req.FilesProjectAreaQuotaBytes); err != nil {
 		return nil, FilesModuleFlags{}, err
 	}
 	return writes, before, nil
 }
 
-// appendFilesQuotaWrite adds the write of the per-area user quota when the
+// appendFilesQuotaWrite adds the write of a per-area quota (key) when the
 // request carries one; a negative quota is ErrFilesQuotaInvalid.
-func appendFilesQuotaWrite(writes []settingWrite, quota *int64) ([]settingWrite, error) {
+func appendFilesQuotaWrite(writes []settingWrite, key string, quota *int64) ([]settingWrite, error) {
 	if quota == nil {
 		return writes, nil
 	}
 	if *quota < 0 {
 		return nil, ErrFilesQuotaInvalid
 	}
-	return append(writes, settingWrite{filesUserAreaQuotaBytesKey, strconv.FormatInt(*quota, 10)}), nil
+	return append(writes, settingWrite{key, strconv.FormatInt(*quota, 10)}), nil
 }
 
 // applyFilesModuleFlip runs after a successful settings write. The areas section

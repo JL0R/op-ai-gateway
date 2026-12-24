@@ -15,7 +15,7 @@ import (
 // purged from the storage server.
 const fileAreaPurgeWindow = 7 * 24 * time.Hour
 
-// SweepFileAreas soft-deletes the areas whose user, chat or group is gone and
+// SweepFileAreas soft-deletes the areas whose user, project, chat or group is gone and
 // purges those soft-deleted at least seven days ago: purge removes the data on the
 // storage server, then the row goes and the server's document is pushed. A failing
 // purge keeps the row for the next run; the sweep carries on and returns the
@@ -53,8 +53,8 @@ func (s *Service) SweepFileAreas(ctx context.Context, now time.Time, purge func(
 	return errors.Join(errs...)
 }
 
-// softDeleteIfOrphaned soft-deletes a live area at now when its user, chat or
-// group is gone. An area deleted meanwhile is not an error.
+// softDeleteIfOrphaned soft-deletes a live area at now when its user, project, chat
+// or group is gone. An area deleted meanwhile is not an error.
 func (s *Service) softDeleteIfOrphaned(ctx context.Context, a *store.FileArea, now time.Time) error {
 	orphan, err := s.areaOrphaned(ctx, a.OwnerKind, a.OwnerID, a.Scope, a.ScopeRef)
 	if err != nil || !orphan {
@@ -84,17 +84,31 @@ func (s *Service) purgeFileArea(ctx context.Context, a *store.FileArea, purge fu
 	return nil
 }
 
-// areaOrphaned reports whether the user, chat or group an area belongs to is gone.
-// A failed read is an error, never "gone".
+// areaOrphaned reports whether the user or project, chat or group an area
+// belongs to is gone; a soft-deleted project is gone. A failed read is an
+// error, never "gone".
 func (s *Service) areaOrphaned(ctx context.Context, ownerKind, ownerID, scope, scopeRef string) (bool, error) {
-	if ownerKind != AreaOwnerUser {
-		return false, nil
-	}
-	if s.users != nil {
-		_, err := s.users.UserByID(ctx, ownerID)
+	switch ownerKind {
+	case AreaOwnerUser:
+		if s.users != nil {
+			_, err := s.users.UserByID(ctx, ownerID)
+			if gone, err := lookupGone(err); gone || err != nil {
+				return gone, err
+			}
+		}
+	case AreaOwnerProject:
+		if s.fileProjects == nil {
+			return false, nil
+		}
+		p, err := s.fileProjects.FileProjectByID(ctx, ownerID)
 		if gone, err := lookupGone(err); gone || err != nil {
 			return gone, err
 		}
+		if p.DeletedAt != nil {
+			return true, nil
+		}
+	default:
+		return false, nil
 	}
 	switch scope {
 	case AreaScopeChat:

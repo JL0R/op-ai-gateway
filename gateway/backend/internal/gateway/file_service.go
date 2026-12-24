@@ -105,7 +105,11 @@ func (f *fileService) EnsureArea(ctx context.Context, p mcpgw.Principal, chatID 
 		if !r.Writable {
 			return "", areas.ErrReadOnly
 		}
-		area, err := f.s.Portal.EnsureUserArea(ctx, p.Token.UserID, r.Scope, r.ScopeRef)
+		ownerKind, ownerID := portal.AreaOwnerUser, p.Token.UserID
+		if r.OwnerKind != "" {
+			ownerKind, ownerID = r.OwnerKind, r.OwnerID
+		}
+		area, err := f.s.Portal.EnsureArea(ctx, portal.AreaCaller{UserID: p.Token.UserID}, ownerKind, ownerID, r.Scope, r.ScopeRef)
 		if err != nil {
 			return "", mapFileError(err)
 		}

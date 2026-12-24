@@ -444,6 +444,7 @@ type API interface {
 	RequireFilesModule(context.Context) error
 	FilesSettings(context.Context) (FilesSettings, error)
 	EnsureUserArea(context.Context, string, string, string) (store.FileArea, error)
+	EnsureArea(context.Context, AreaCaller, string, string, string, string) (store.FileArea, error)
 	ChatAreaRoots(context.Context, string, string) ([]AreaRoot, error)
 	FileRoots(context.Context, string, string) ([]AreaRoot, error)
 	AreaAccess(context.Context, string) (AreaAccess, error)
@@ -454,7 +455,8 @@ type API interface {
 	SweepFileAreas(context.Context, time.Time, func(context.Context, AreaAccess) error) error
 	LiveFileAreas(context.Context) ([]store.FileArea, error)
 	MarkFileAreaCompacted(context.Context, string, time.Time) error
-	CreateChatGroup(context.Context, string, string) (ChatGroupDTO, error)
+	CreateChatGroup(context.Context, string, string, string, string) (ChatGroupDTO, error)
+	ListProjectChatGroups(context.Context, string, string) ([]ChatGroupDTO, error)
 	RenameChatGroup(context.Context, string, string, string) (ChatGroupDTO, error)
 	DeleteChatGroup(context.Context, string, string) error
 	ListChatGroups(context.Context, string) ([]ChatGroupDTO, error)

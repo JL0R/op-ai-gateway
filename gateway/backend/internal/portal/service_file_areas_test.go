@@ -19,11 +19,13 @@ import (
 
 type areaEnv struct {
 	*groupTestEnv
-	areas   *store.MemoryFileAreaStore
-	chats   *store.MemoryChatStore
-	groups  *store.MemoryChatGroupStore
-	changed []string
-	now     time.Time
+	areas  *store.MemoryFileAreaStore
+	chats  *store.MemoryChatStore
+	groups *store.MemoryChatGroupStore
+	// projects is the file-project store the service is built with.
+	projects *store.MemoryFileProjectStore
+	changed  []string
+	now      time.Time
 }
 
 // newAreaEnv builds a service with every dependency the areas need: the files
@@ -35,9 +37,10 @@ func newAreaEnv(t *testing.T) *areaEnv {
 	e.areas = store.NewMemoryFileAreaStore()
 	e.chats = store.NewMemoryChatStore(1 << 20)
 	e.groups = store.NewMemoryChatGroupStore(e.chats)
+	e.projects = store.NewMemoryFileProjectStore(e.chats)
 	e.svc = NewService(ServiceDeps{
 		Users: e.dir, Groups: e.dir, Routes: e.routes, SystemSettings: NewMemorySystemSettings(),
-		Chats: e.chats, FileAreas: e.areas, ChatGroups: e.groups, Cipher: newTestCipher(t),
+		Chats: e.chats, FileAreas: e.areas, ChatGroups: e.groups, FileProjects: e.projects, Cipher: newTestCipher(t),
 		Clock: func() time.Time { return e.now },
 	})
 	e.svc.SetTransferDocumentChangedHook(func(id string) { e.changed = append(e.changed, id) })
@@ -48,6 +51,7 @@ func newAreaEnv(t *testing.T) *areaEnv {
 	setFilesSetting(t, e.svc, filesDefaultStorageServerKey, "srv_files")
 	e.createUser("usr_a", "user")
 	e.createUser("usr_b", "user")
+	e.createUser("usr_c", "user")
 	return e
 }
 
@@ -162,7 +166,7 @@ func TestEnsureRefusesWithoutKeyOrServer(t *testing.T) {
 func TestEnsureRefusesForeignChatOrGroup(t *testing.T) {
 	e := newAreaEnv(t)
 	e.chat("chat_b", "usr_b")
-	gb, err := e.svc.CreateChatGroup(e.ctx, "usr_b", "B group")
+	gb, err := e.svc.CreateChatGroup(e.ctx, "usr_b", AreaOwnerUser, "usr_b", "B group")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,9 +192,9 @@ func TestChatAreaRootsListsGroupsOfChat(t *testing.T) {
 	e := newAreaEnv(t)
 	e.chat("chat_a", "usr_a")
 	e.chat("chat_other", "usr_a")
-	g1, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "A/B")
-	g2, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Docs")
-	g3, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Elsewhere")
+	g1, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "A/B")
+	g2, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Docs")
+	g3, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Elsewhere")
 	for _, g := range []ChatGroupDTO{g1, g2} {
 		if err := e.svc.SetChatGroupChats(e.ctx, "usr_a", g.ID, []string{"chat_a"}); err != nil {
 			t.Fatal(err)
@@ -235,11 +239,11 @@ func TestGroupRootsAreStableAcrossChatsAndAreaList(t *testing.T) {
 	e.chat("chat_slash", "usr_a")
 	e.chat("chat_under", "usr_a")
 	e.chat("chat_both", "usr_a")
-	slash, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "A/B")
+	slash, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "A/B")
 	if err != nil {
 		t.Fatal(err)
 	}
-	under, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "A_B")
+	under, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "A_B")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,22 +283,22 @@ func TestGroupRootsAreStableAcrossChatsAndAreaList(t *testing.T) {
 
 func TestChatGroupsCRUDAndDeleteSoftDeletesArea(t *testing.T) {
 	e := newAreaEnv(t)
-	g, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "  Docs  ")
+	g, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "  Docs  ")
 	if err != nil || g.Name != "Docs" {
 		t.Fatalf("create = %+v, %v", g, err)
 	}
 	if !strings.HasPrefix(g.ID, "cgr_") || len(g.ID) != 36 {
 		t.Fatalf("id = %q", g.ID)
 	}
-	if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "Docs"); !errors.Is(err, ErrChatGroupNameTaken) {
+	if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Docs"); !errors.Is(err, ErrChatGroupNameTaken) {
 		t.Fatalf("duplicate = %v", err)
 	}
 	for _, bad := range []string{"", "   ", strings.Repeat("x", 81), "a\nb"} {
-		if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", bad); !errors.Is(err, ErrChatGroupNameInvalid) {
+		if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", bad); !errors.Is(err, ErrChatGroupNameInvalid) {
 			t.Errorf("name %q = %v, want invalid", bad, err)
 		}
 	}
-	if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", strings.Repeat("ä", 80)); err != nil {
+	if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", strings.Repeat("ä", 80)); err != nil {
 		t.Fatalf("80 runes refused: %v", err)
 	}
 	if _, err := e.svc.RenameChatGroup(e.ctx, "usr_b", g.ID, "Mine"); !errors.Is(err, ErrChatGroupNotFound) {
@@ -341,7 +345,7 @@ func TestChatGroupsCRUDAndDeleteSoftDeletesArea(t *testing.T) {
 func TestAdminAreaListShowsNoTitles(t *testing.T) {
 	e := newAreaEnv(t)
 	e.chat("chat_a", "usr_a")
-	g, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Top secret group")
+	g, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Top secret group")
 	for _, c := range [][2]string{{AreaScopeAll, ""}, {AreaScopeGroup, g.ID}, {AreaScopeChat, "chat_a"}} {
 		if _, err := e.svc.EnsureUserArea(e.ctx, "usr_a", c[0], c[1]); err != nil {
 			t.Fatal(err)
@@ -388,12 +392,15 @@ func TestAdminAreaListShowsNoTitles(t *testing.T) {
 // module that is off is files.module_disabled, before any group is touched.
 func TestChatGroupMethodsNeedFilesReadiness(t *testing.T) {
 	e := newAreaEnv(t)
-	g, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "Docs")
+	g, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Docs")
 	if err != nil {
 		t.Fatal(err)
 	}
 	calls := map[string]func() error{
-		"create": func() error { _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "Other"); return err },
+		"create": func() error {
+			_, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Other")
+			return err
+		},
 		"rename": func() error { _, err := e.svc.RenameChatGroup(e.ctx, "usr_a", g.ID, "Renamed"); return err },
 		"delete": func() error { return e.svc.DeleteChatGroup(e.ctx, "usr_a", g.ID) },
 		"list":   func() error { _, err := e.svc.ListChatGroups(e.ctx, "usr_a"); return err },

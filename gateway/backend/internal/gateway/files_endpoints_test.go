@@ -720,9 +720,9 @@ type ensureCountingPortal struct {
 	ensured int
 }
 
-func (p *ensureCountingPortal) EnsureUserArea(ctx context.Context, u, scope, ref string) (store.FileArea, error) {
+func (p *ensureCountingPortal) EnsureArea(ctx context.Context, c portal.AreaCaller, kind, id, scope, ref string) (store.FileArea, error) {
 	p.ensured++
-	return p.API.EnsureUserArea(ctx, u, scope, ref)
+	return p.API.EnsureArea(ctx, c, kind, id, scope, ref)
 }
 
 func TestFilesRoutesForeignChatPutCreatesNoArea(t *testing.T) {
