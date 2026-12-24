@@ -20,8 +20,9 @@ const (
 	codeMarksChanged = "area.marks_changed"
 )
 
-// errMarksChanged is a compaction step refused because the area's snapshot
-// marks changed since the compaction was planned; the next run plans again.
+// errMarksChanged is a compaction step refused because a mark below the
+// planned head was put, re-put or promoted since the compaction was planned;
+// the compaction plans again.
 var errMarksChanged = errors.New("areas: snapshot marks changed since the compaction was planned")
 
 // Lease is an exclusive area's lease: its holder (opaque), its fencing epoch
@@ -192,8 +193,8 @@ func (c *Client) Marks(ctx context.Context, areaID string) ([]Mark, error) {
 // marks with a 4 KiB label each, in JSON.
 const maxMarksResponse = 64 << 20
 
-// marks lists the area's snapshot marks and their generation, which every
-// change of the marks raises. A storage server that predates them answers
+// marks lists the area's snapshot marks and the marks generation (the
+// highest one issued to a mark). A storage server that predates them answers
 // the route with 404 area.not_found: it holds no marks (generation nil, so
 // no request carries a precondition that server would not know).
 func (tp *transport) marks(ctx context.Context) ([]Mark, *uint64, error) {

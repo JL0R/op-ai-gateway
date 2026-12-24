@@ -356,6 +356,7 @@ func TestAreasClientErrorsMapToStatuses(t *testing.T) {
 		{areas.ErrTooLarge, http.StatusRequestEntityTooLarge, "files.too_large"},
 		{areas.ErrLeased, http.StatusConflict, "files.leased"},
 		{portal.ErrFilesRetentionInvalid, http.StatusBadRequest, "files.retention_invalid"},
+		{portal.ErrFilesConflict, http.StatusConflict, "files.conflict"},
 		{areas.ErrUnavailable, http.StatusServiceUnavailable, "files.storage_unavailable"},
 		{portal.ErrFilesKeyRequired, http.StatusConflict, "files.key_required"},
 		{portal.ErrFilesNoStorageServer, http.StatusConflict, "files.no_storage_server"},

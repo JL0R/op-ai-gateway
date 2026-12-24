@@ -671,7 +671,9 @@ func (p FileAreaPatch) changesRetention() bool {
 // ErrFilesRetentionInvalid; a negative quota, or a patch that changes
 // nothing, is ErrFilesQuotaInvalid. Everything is checked before anything is
 // stored, and quota and retention are stored in one store call, so a refused
-// or failed patch changes nothing. A changed quota pushes the owning storage
+// or failed patch changes nothing. The store call is conditional on the
+// settings the merge read; a patch that loses twice to concurrent ones is
+// ErrFilesConflict. A changed quota pushes the owning storage
 // server a new transfer document; the files loop's next compaction of the
 // area uses the retention.
 func (s *Service) PatchFileArea(ctx context.Context, principal auth.Token, id string, p FileAreaPatch) error {
@@ -684,14 +686,37 @@ func (s *Service) PatchFileArea(ctx context.Context, principal auth.Token, id st
 	if s.fileAreas == nil {
 		return ErrFilesNotFound
 	}
+	// The change is merged into the settings it read and stored only while
+	// they are unchanged: a concurrent patch in between is merged again
+	// once, then reported as ErrFilesConflict.
+	for range 2 {
+		area, err := s.patchFileAreaOnce(ctx, id, p)
+		if errors.Is(err, storeerr.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if p.QuotaBytes != nil {
+			s.transferDocumentChanged(area.StorageServerID)
+		}
+		return nil
+	}
+	return ErrFilesConflict
+}
+
+// patchFileAreaOnce reads the area, merges and validates p and stores it
+// unless the area's settings changed since the read (storeerr.ErrConflict).
+func (s *Service) patchFileAreaOnce(ctx context.Context, id string, p FileAreaPatch) (store.FileArea, error) {
 	area, err := s.fileAreas.FileAreaByID(ctx, id)
 	if errors.Is(err, storeerr.ErrNotFound) {
-		return ErrFilesNotFound
+		return area, ErrFilesNotFound
 	}
 	if err != nil {
-		return err
+		return area, err
 	}
-	change := store.FileAreaSettings{QuotaBytes: p.QuotaBytes}
+	read := store.FileAreaSettingsOf(area)
+	change := store.FileAreaSettings{QuotaBytes: p.QuotaBytes, Expect: &read}
 	if p.changesRetention() {
 		r := FileAreaRetentionOf(area)
 		for _, b := range []struct {
@@ -703,18 +728,13 @@ func (s *Service) PatchFileArea(ctx context.Context, principal auth.Token, id st
 			}
 		}
 		if !r.valid() {
-			return ErrFilesRetentionInvalid
+			return area, ErrFilesRetentionInvalid
 		}
 		change.Retention = &store.FileAreaRetentionBands{AllSeconds: r.AllSeconds, HourlySeconds: r.HourlySeconds, DailySeconds: r.DailySeconds}
 	}
-	if err := s.fileAreas.UpdateFileAreaSettings(ctx, id, change); err != nil {
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return ErrFilesNotFound
-		}
-		return err
+	err = s.fileAreas.UpdateFileAreaSettings(ctx, id, change)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return area, ErrFilesNotFound
 	}
-	if p.QuotaBytes != nil {
-		s.transferDocumentChanged(area.StorageServerID)
-	}
-	return nil
+	return area, err
 }

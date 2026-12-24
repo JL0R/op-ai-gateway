@@ -129,7 +129,7 @@ func TestSnapshotCallsAgainstRealStore(t *testing.T) {
 	}
 	marks, gen, err := rw.Snapshots(ctx)
 	if err != nil || len(marks) != 1 || marks[0].Seq != seq || marks[0].Kind != SnapshotAuto ||
-		marks[0].State != SnapshotPaused || marks[0].LabelSealed != label || marks[0].Time.IsZero() || gen != 1 {
+		marks[0].State != SnapshotPaused || marks[0].LabelSealed != label || marks[0].Time.IsZero() || gen != 2 {
 		t.Fatalf("marks %+v gen %d %v", marks, gen, err)
 	}
 	if err := rw.DeleteSnapshot(ctx, seq, nil); !errors.Is(err, ErrReadOnly) {

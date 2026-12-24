@@ -130,8 +130,33 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 	if got, _ = s.FileAreaByID(ctx, "far_1"); got.RetentionAllSeconds != nil || got.RetentionHourlySeconds != nil || got.RetentionDailySeconds != nil || got.QuotaBytes != 5000 {
 		t.Fatalf("retention after reset = %v %v %v, quota %d", got.RetentionAllSeconds, got.RetentionHourlySeconds, got.RetentionDailySeconds, got.QuotaBytes)
 	}
+	// A change computed from settings that changed since is refused and
+	// stores nothing; computed from the current ones it is stored.
+	cur, _ := s.FileAreaByID(ctx, "far_1")
+	stale := FileAreaSettingsOf(cur)
+	stale.Retention.DailySeconds = int64p(90 * 86400)
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{QuotaBytes: int64p(1), Expect: &stale}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("change from stale settings = %v, want ErrConflict", err)
+	}
+	if got, _ = s.FileAreaByID(ctx, "far_1"); got.QuotaBytes != 5000 {
+		t.Fatalf("a refused change stored the quota %d", got.QuotaBytes)
+	}
+	fresh := FileAreaSettingsOf(cur)
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{
+		Retention: &FileAreaRetentionBands{AllSeconds: int64p(0)}, Expect: &fresh,
+	}); err != nil {
+		t.Fatalf("change from the current settings: %v", err)
+	}
+	withZero := FileAreaSettingsOf(cur)
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{QuotaBytes: int64p(1), Expect: &withZero}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("a NULL band compared equal to 0: %v", err)
+	}
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{Retention: &FileAreaRetentionBands{}}); err != nil {
+		t.Fatal(err)
+	}
 	for name, err := range map[string]error{
 		"settings":  s.UpdateFileAreaSettings(ctx, "far_nope", FileAreaSettings{}),
+		"expecting": s.UpdateFileAreaSettings(ctx, "far_nope", FileAreaSettings{Expect: &fresh}),
 		"quota":     s.UpdateFileAreaQuota(ctx, "far_nope", 1),
 		"usage":     s.RecordFileAreaUsage(ctx, "far_nope", 1, 1, 1, at),
 		"compacted": s.MarkFileAreaCompacted(ctx, "far_nope", at),

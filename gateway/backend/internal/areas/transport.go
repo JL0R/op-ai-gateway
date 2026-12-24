@@ -396,12 +396,12 @@ func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecor
 }
 
 // putCheckpoint stores a sealed checkpoint of the tree at seq; with a
-// non-nil marksGen only while the area's snapshot marks are still at that
-// generation (errMarksChanged otherwise).
-func (tp *transport) putCheckpoint(ctx context.Context, seq uint64, sealed []byte, marksGen *uint64) error {
+// non-nil plan only while no mark below plan.head is newer than plan.gen
+// (errMarksChanged otherwise).
+func (tp *transport) putCheckpoint(ctx context.Context, seq uint64, sealed []byte, plan *marksPlan) error {
 	path := "/checkpoints/" + strconv.FormatUint(seq, 10)
-	if marksGen != nil {
-		path += "?marks_generation=" + strconv.FormatUint(*marksGen, 10)
+	if plan != nil {
+		path += "?marks_generation=" + strconv.FormatUint(plan.gen, 10) + "&planned_head=" + strconv.FormatUint(plan.head, 10)
 	}
 	resp, err := tp.do(ctx, http.MethodPut, path, sealed, ctypeBinary)
 	if err != nil {
@@ -412,13 +412,17 @@ func (tp *transport) putCheckpoint(ctx context.Context, seq uint64, sealed []byt
 }
 
 // compact truncates the journal through truncate (0: not at all) and drops
-// the entries in drop; with a non-nil marksGen only while the area's
-// snapshot marks are still at that generation (errMarksChanged otherwise).
-func (tp *transport) compact(ctx context.Context, truncate uint64, drop []entryRef, marksGen *uint64) error {
+// the entries in drop; with a non-nil plan only while no mark below
+// plan.head is newer than plan.gen (errMarksChanged otherwise).
+func (tp *transport) compact(ctx context.Context, truncate uint64, drop []entryRef, plan *marksPlan) error {
 	if drop == nil {
 		drop = []entryRef{}
 	}
-	body, err := json.Marshal(compactRequest{TruncateThroughSeq: truncate, Drop: drop, MarksGeneration: marksGen})
+	req := compactRequest{TruncateThroughSeq: truncate, Drop: drop}
+	if plan != nil {
+		req.MarksGeneration, req.PlannedHead = &plan.gen, &plan.head
+	}
+	body, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}

@@ -101,6 +101,7 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrFilesNoStorageServer, status: http.StatusConflict, code: "files.no_storage_server", msg: "no storage server is set up to hold file areas"},
 	{err: portal.ErrFilesNotFound, status: http.StatusNotFound, code: "files.not_found", msg: "file area not found"},
 	{err: portal.ErrFilesQuotaInvalid, status: http.StatusBadRequest, code: "files.quota_invalid", msg: "the quota must be a whole number of bytes, 0 or more"},
+	{err: portal.ErrFilesConflict, status: http.StatusConflict, code: "files.conflict", msg: "the file area's settings changed concurrently; read them and try again"},
 	{err: portal.ErrFilesRetentionInvalid, status: http.StatusBadRequest, code: "files.retention_invalid", msg: "each retention must be a whole number of seconds, 0 or more, with hourly at least all and daily at least hourly"},
 	{err: portal.ErrChatGroupNotFound, status: http.StatusNotFound, code: "chat_groups.not_found", msg: "chat group not found"},
 	{err: portal.ErrChatGroupNameTaken, status: http.StatusConflict, code: "chat_groups.name_taken", msg: "a chat group with this name already exists"},

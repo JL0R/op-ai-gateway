@@ -616,19 +616,24 @@ func TestAreaStoreContract(t *testing.T) {
 			t.Fatalf("marks: %+v %v", marks, err)
 		}
 		// The generation over the wire: a compact request or checkpoint
-		// planned at an older one is refused; a conditional delete of a mark
-		// changed since is a no-op.
+		// planned before the auto mark at 2 was put, for a head past it, is
+		// refused; planned for a head at it, it is not (the mark is not
+		// below that head). A conditional delete of a mark changed since is
+		// a no-op.
 		atp := srv.transport(contractAdmin)
 		_, gen, err := atp.marks(ctx)
-		if err != nil || gen == nil || *gen != 2 {
-			t.Fatalf("marks generation %v %v, want 2 (two marks put)", gen, err)
+		if err != nil || gen == nil || *gen != 3 {
+			t.Fatalf("marks generation %v %v, want 3 (a fresh area's 1, then two marks)", gen, err)
 		}
-		stale := *gen - 1
-		if err := atp.compact(ctx, 0, nil, &stale); !errors.Is(err, errMarksChanged) {
-			t.Fatalf("compact at an older marks generation: %v, want errMarksChanged", err)
+		before := &marksPlan{gen: *gen - 1, head: 3}
+		if err := atp.compact(ctx, 0, nil, before); !errors.Is(err, errMarksChanged) {
+			t.Fatalf("compact planned before a mark below its head: %v, want errMarksChanged", err)
 		}
-		if err := atp.putCheckpoint(ctx, 2, []byte("never stored"), &stale); !errors.Is(err, errMarksChanged) {
-			t.Fatalf("checkpoint at an older marks generation: %v, want errMarksChanged", err)
+		if err := atp.putCheckpoint(ctx, 2, []byte("never stored"), before); !errors.Is(err, errMarksChanged) {
+			t.Fatalf("checkpoint planned before a mark below its head: %v, want errMarksChanged", err)
+		}
+		if err := atp.compact(ctx, 0, nil, &marksPlan{gen: *gen - 1, head: 2}); err != nil {
+			t.Fatalf("compact planned before a mark at its head: %v", err)
 		}
 		changed := marks[1]
 		changed.Time = changed.Time.Add(-time.Second)
@@ -648,6 +653,15 @@ func TestAreaStoreContract(t *testing.T) {
 		ids := chunkIDs(t, srv.transport(contractAdmin))
 		if !ids[first.Node.Chunks[0]] || !ids[third.Node.Chunks[0]] {
 			t.Fatal("a chunk of the named mark's state or of the head was deleted")
+		}
+		// A checkpoint whose compaction never ran makes the states below it
+		// unrestorable: a mark there is refused (410), though their journal
+		// records are still there.
+		if err := atp.putCheckpoint(ctx, 3, []byte("sealed tree"), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := putMark(2, MarkNamed, next.Epoch); !errors.Is(err, errTruncated) {
+			t.Fatalf("mark below the newest checkpoint: %v, want errTruncated (410)", err)
 		}
 	})
 }

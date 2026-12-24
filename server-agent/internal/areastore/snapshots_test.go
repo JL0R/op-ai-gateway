@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -58,7 +59,9 @@ func TestSnapshotMarksRoundTrip(t *testing.T) {
 	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 1, Kind: SnapshotNamed, State: SnapshotClean, LabelSealed: label, Epoch: ep}), 204, "")
 
 	got := e.marks()
-	if len(got.Snapshots) != 2 || got.Snapshots[0].Seq != 1 || got.Snapshots[1].Seq != 3 || got.Generation != 2 {
+	// A fresh area starts at generation 1; each new mark takes the next.
+	if len(got.Snapshots) != 2 || got.Snapshots[0].Seq != 1 || got.Snapshots[1].Seq != 3 || got.Generation != 3 ||
+		got.Snapshots[0].Gen != 3 || got.Snapshots[1].Gen != 2 {
 		t.Fatalf("marks %+v", got)
 	}
 	first, second := got.Snapshots[0], got.Snapshots[1]
@@ -69,12 +72,15 @@ func TestSnapshotMarksRoundTrip(t *testing.T) {
 		t.Fatalf("auto mark %+v", second)
 	}
 
-	// An auto mark at a marked seq replaces it (promotion to named too).
+	// A mark at a marked seq replaces it (a promotion to named takes a new
+	// generation).
 	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 3, Kind: SnapshotNamed, State: SnapshotTorn, Epoch: ep}), 204, "")
-	// The marks and their generation survive a restart.
+	// The marks survive a restart; the generation continues one past the
+	// file's.
 	e.restart(true)
 	got = e.marks()
-	if len(got.Snapshots) != 2 || got.Snapshots[1].Kind != SnapshotNamed || got.Snapshots[1].State != SnapshotTorn || got.Generation != 3 {
+	if len(got.Snapshots) != 2 || got.Snapshots[1].Kind != SnapshotNamed || got.Snapshots[1].State != SnapshotTorn ||
+		got.Snapshots[1].Gen != 4 || got.Generation != 5 {
 		t.Fatalf("marks after replace and restart %+v", got)
 	}
 
@@ -86,8 +92,8 @@ func TestSnapshotMarksRoundTrip(t *testing.T) {
 	wantStatus(t, e.do("DELETE", "/snapshots/1?kind=auto", adminKey, nil), 400, codeInvalidRequest)
 	wantStatus(t, e.do("DELETE", "/snapshots/1?time=nope&kind=auto", adminKey, nil), 400, codeInvalidRequest)
 	got = e.marks()
-	if len(got.Snapshots) != 1 || got.Snapshots[0].Seq != 1 || got.Generation != 4 {
-		t.Fatalf("marks after delete %+v", got)
+	if len(got.Snapshots) != 1 || got.Snapshots[0].Seq != 1 || got.Generation != 5 {
+		t.Fatalf("marks after delete %+v (a delete keeps the generation)", got)
 	}
 }
 
@@ -98,12 +104,15 @@ func TestNamedMarkIsNeverLowered(t *testing.T) {
 	e := newEnv(t, 0)
 	ep := e.exclusiveWithHistory()
 	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 3, Kind: SnapshotNamed, State: SnapshotClean, LabelSealed: "before upgrade", Epoch: ep}), 204, "")
-	named := e.marks().Snapshots[0]
+	before := e.marks()
+	named := before.Snapshots[0]
 	e.advance(time.Minute)
 	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 3, Kind: SnapshotAuto, State: SnapshotPaused, Epoch: ep}), 204, "")
-	got := e.marks().Snapshots
-	if len(got) != 1 || got[0].Kind != SnapshotNamed || got[0].LabelSealed != "before upgrade" || !got[0].Time.Equal(named.Time) || got[0].State != SnapshotPaused {
-		t.Fatalf("named mark after an auto put %+v", got)
+	after := e.marks()
+	got := after.Snapshots
+	if len(got) != 1 || got[0].Kind != SnapshotNamed || got[0].LabelSealed != "before upgrade" || !got[0].Time.Equal(named.Time) ||
+		got[0].State != SnapshotPaused || got[0].Gen != named.Gen || after.Generation != before.Generation {
+		t.Fatalf("named mark after an auto put %+v (generation %d, was %d)", got, after.Generation, before.Generation)
 	}
 }
 
@@ -127,7 +136,7 @@ func TestSnapshotMarkValidation(t *testing.T) {
 	wantStatus(t, e.json("POST", "/snapshots", roKey, snapshotRequest{Seq: 1, Kind: SnapshotAuto, State: SnapshotClean, Epoch: ep}), 403, codeForbidden)
 	wantStatus(t, e.do("GET", "/snapshots", "", nil), 401, codeUnauthorized)
 	b := wantStatus(t, e.do("GET", "/snapshots", roKey, nil), 200, "")
-	if string(b) != "{\"generation\":0,\"snapshots\":[]}\n" {
+	if string(b) != "{\"generation\":1,\"snapshots\":[]}\n" {
 		t.Fatalf("no marks: %s", b)
 	}
 }
@@ -156,44 +165,106 @@ func TestSnapshotPutRefusedOnSharedArea(t *testing.T) {
 	wantStatus(t, e.json("POST", "/journal", rwKey, appendRequest{Entries: []Entry{hEntry("f", "1", "")}}), 200, "")
 	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 1, Kind: SnapshotAuto, State: SnapshotClean}), 409, codeNotExclusive)
 	wantStatus(t, e.json("POST", "/snapshots", adminKey, snapshotRequest{Seq: 1, Kind: SnapshotNamed, State: SnapshotClean, Epoch: 1}), 409, codeNotExclusive)
-	if got := e.marks(); len(got.Snapshots) != 0 || got.Generation != 0 {
+	if got := e.marks(); len(got.Snapshots) != 0 || got.Generation != 1 {
 		t.Fatalf("marks on a shared area %+v", got)
 	}
 }
 
-// TestCompactAtMarksRefusedAfterMarksChanged: a compaction (its checkpoint
-// and its journal compaction) planned at one marks generation is refused
-// and changes nothing once a mark was put, promoted or deleted since.
-func TestCompactAtMarksRefusedAfterMarksChanged(t *testing.T) {
+// compactAt posts a compaction planned at plan; checkpointAt stores the
+// checkpoint of such a plan at seq. Both return the answer.
+func (e *env) compactAt(plan MarksPlan, drop ...EntryRef) *httpAnswer {
+	e.t.Helper()
+	resp := e.json("POST", "/compact", adminKey, compactRequest{Drop: drop, MarksGeneration: &plan.Generation, PlannedHead: &plan.PlannedHead})
+	return &httpAnswer{status: resp.StatusCode, body: readBody(e.t, resp)}
+}
+
+func (e *env) checkpointAt(plan MarksPlan, seq uint64) *httpAnswer {
+	e.t.Helper()
+	q := "?marks_generation=" + strconv.FormatUint(plan.Generation, 10) + "&planned_head=" + strconv.FormatUint(plan.PlannedHead, 10)
+	resp := e.do("PUT", "/checkpoints/"+strconv.FormatUint(seq, 10)+q, adminKey, bytes.NewReader([]byte("tree")))
+	return &httpAnswer{status: resp.StatusCode, body: readBody(e.t, resp)}
+}
+
+// TestIntervalMarksDoNotRefuseACompaction: the holder's interval ticks
+// during a slow compaction (an auto mark re-put at the planned head, a new
+// mark past it, a state-only update of a named mark below it, a delete)
+// leave the plan's states alone and do not refuse it.
+func TestIntervalMarksDoNotRefuseACompaction(t *testing.T) {
 	e := newEnv(t, 0)
 	ep := e.exclusiveWithHistory()
-	planned := e.marks().Generation
-	// A mark arrives after the planning, at a seq the plan would drop.
+	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 1, Kind: SnapshotNamed, State: SnapshotClean, Epoch: ep}), 204, "")
 	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 2, Kind: SnapshotAuto, State: SnapshotPaused, Epoch: ep}), 204, "")
-	drop := []EntryRef{{Seq: 2, FileID: hChunkID("f"), VersionID: strings.Repeat("2", 32)}}
-	wantStatus(t, e.json("POST", "/compact", adminKey, compactRequest{Drop: drop, MarksGeneration: &planned}), 409, codeMarksChanged)
-	if recs, _, _ := e.storeOf(t).Read(2, 1); len(recs) != 1 || len(recs[0].Entries) != 1 {
-		t.Fatalf("a refused compaction dropped the marked entry: %+v", recs)
+	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 3, Kind: SnapshotAuto, State: SnapshotPaused, Epoch: ep}), 204, "")
+	plan := MarksPlan{Generation: e.marks().Generation, PlannedHead: 3}
+
+	e.advance(time.Minute)
+	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 3, Kind: SnapshotAuto, State: SnapshotPaused, Epoch: ep}), 204, "")
+	if a := e.appendWith(ep, hEntry("f", "4", strings.Repeat("3", 32))); a.status != 200 {
+		t.Fatalf("append: %d %s", a.status, a.body)
 	}
-	// The checkpoint of such a plan is refused the same way.
-	q := "?marks_generation=" + strconv.FormatUint(planned, 10)
-	resp := e.do("PUT", "/checkpoints/3"+q, adminKey, bytes.NewReader([]byte("tree at 3")))
-	if a := (&httpAnswer{status: resp.StatusCode, body: readBody(t, resp)}); a.status != 409 || a.code() != codeMarksChanged {
-		t.Fatalf("checkpoint planned at an old marks generation: %d %s", a.status, a.body)
+	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 4, Kind: SnapshotAuto, State: SnapshotPaused, Epoch: ep}), 204, "")
+	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 1, Kind: SnapshotAuto, State: SnapshotTorn, Epoch: ep}), 204, "")
+	wantStatus(t, e.do("DELETE", "/snapshots/2", adminKey, nil), 204, "")
+
+	if a := e.checkpointAt(plan, 1); a.status != 204 {
+		t.Fatalf("checkpoint of the plan after interval marks: %d %s", a.status, a.body)
 	}
-	resp = e.do("PUT", "/checkpoints/3?marks_generation=x", adminKey, bytes.NewReader([]byte("tree at 3")))
-	if resp.StatusCode != 400 {
-		t.Fatalf("checkpoint with a bad marks generation: %d", resp.StatusCode)
+	drop := EntryRef{Seq: 2, FileID: hChunkID("f"), VersionID: strings.Repeat("2", 32)}
+	if a := e.compactAt(plan, drop); a.status != 204 {
+		t.Fatalf("compaction after interval marks: %d %s", a.status, a.body)
 	}
-	_ = readBody(t, resp)
-	// Planned at the current generation, both run.
-	now := e.marks().Generation
-	resp = e.do("PUT", "/checkpoints/3?marks_generation="+strconv.FormatUint(now, 10), adminKey, bytes.NewReader([]byte("tree at 3")))
-	if a := (&httpAnswer{status: resp.StatusCode, body: readBody(t, resp)}); a.status != 204 {
-		t.Fatalf("checkpoint at the current marks generation: %d %s", a.status, a.body)
+}
+
+// TestMarkBelowThePlannedHeadRefusesACompaction: a new mark or a promotion
+// to named below the planned head may need a state the plan drops: the
+// plan's checkpoint and compaction are refused and change nothing.
+func TestMarkBelowThePlannedHeadRefusesACompaction(t *testing.T) {
+	for name, change := range map[string]snapshotRequest{
+		"new mark":  {Seq: 2, Kind: SnapshotAuto, State: SnapshotPaused},
+		"promotion": {Seq: 1, Kind: SnapshotNamed, State: SnapshotClean},
+		"re-put":    {Seq: 1, Kind: SnapshotAuto, State: SnapshotClean},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, 0)
+			ep := e.exclusiveWithHistory()
+			wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 1, Kind: SnapshotAuto, State: SnapshotPaused, Epoch: ep}), 204, "")
+			plan := MarksPlan{Generation: e.marks().Generation, PlannedHead: 3}
+			e.advance(time.Minute)
+			change.Epoch = ep
+			wantStatus(t, e.json("POST", "/snapshots", rwKey, change), 204, "")
+
+			if a := e.checkpointAt(plan, 3); a.status != 409 || a.code() != codeMarksChanged {
+				t.Fatalf("checkpoint after a %s below the planned head: %d %s", name, a.status, a.body)
+			}
+			drop := EntryRef{Seq: 2, FileID: hChunkID("f"), VersionID: strings.Repeat("2", 32)}
+			if a := e.compactAt(plan, drop); a.status != 409 || a.code() != codeMarksChanged {
+				t.Fatalf("compaction after a %s below the planned head: %d %s", name, a.status, a.body)
+			}
+			if recs, _, _ := e.storeOf(t).Read(2, 1); len(recs) != 1 || len(recs[0].Entries) != 1 {
+				t.Fatalf("a refused compaction dropped the entry: %+v", recs)
+			}
+			// Planned again, at the current generation, it runs.
+			if a := e.compactAt(MarksPlan{Generation: e.marks().Generation, PlannedHead: 3}); a.status != 204 {
+				t.Fatalf("compaction planned again: %d %s", a.status, a.body)
+			}
+		})
 	}
-	wantStatus(t, e.json("POST", "/compact", adminKey, compactRequest{MarksGeneration: &now}), 204, "")
-	// Without a generation (a shared area's compaction) nothing is checked.
+}
+
+func TestMarksPlanParametersComeTogether(t *testing.T) {
+	e := newEnv(t, 0)
+	e.exclusiveWithHistory()
+	gen := uint64(1)
+	wantStatus(t, e.json("POST", "/compact", adminKey, compactRequest{MarksGeneration: &gen}), 400, codeInvalidRequest)
+	wantStatus(t, e.json("POST", "/compact", adminKey, compactRequest{PlannedHead: &gen}), 400, codeInvalidRequest)
+	for _, q := range []string{"?marks_generation=1", "?planned_head=3", "?marks_generation=x&planned_head=3"} {
+		resp := e.do("PUT", "/checkpoints/3"+q, adminKey, bytes.NewReader([]byte("tree")))
+		if resp.StatusCode != 400 {
+			t.Errorf("checkpoint %s: %d, want 400", q, resp.StatusCode)
+		}
+		_ = readBody(t, resp)
+	}
+	// Without either (a shared area's compaction) nothing is checked.
 	wantStatus(t, e.json("POST", "/compact", adminKey, compactRequest{}), 204, "")
 }
 
@@ -275,7 +346,6 @@ func TestSnapshotMarkBelowTruncationAndLimit(t *testing.T) {
 	if err := s.PutSnapshot(Snapshot{Seq: 2, Kind: SnapshotAuto, State: SnapshotClean}, ep); err != nil {
 		t.Fatalf("mark at the checkpoint: %v", err)
 	}
-
 	defer func(n int) { snapshotLimit = n }(snapshotLimit)
 	snapshotLimit = 1
 	if err := s.PutSnapshot(Snapshot{Seq: 3, Kind: SnapshotAuto, State: SnapshotClean}, ep); !errors.Is(err, ErrSnapshotLimit) {
@@ -284,6 +354,19 @@ func TestSnapshotMarkBelowTruncationAndLimit(t *testing.T) {
 	// Replacing an existing mark is no new mark.
 	if err := s.PutSnapshot(Snapshot{Seq: 2, Kind: SnapshotNamed, State: SnapshotClean}, ep); err != nil {
 		t.Fatalf("replace at the limit: %v", err)
+	}
+	snapshotLimit = MaxSnapshots
+	// A newer checkpoint whose compaction never ran (refused, or not yet
+	// sent) is the oldest state the area serves: a mark below it, though its
+	// journal records are still there, could never be restored.
+	if err := s.PutCheckpoint(3, strings.NewReader("tree at 3"), 9, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutSnapshot(Snapshot{Seq: 2, Kind: SnapshotNamed, State: SnapshotClean}, ep); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("mark below the newest checkpoint: %v, want ErrTruncated", err)
+	}
+	if code := codeFor(ErrTruncated); statusByCode[code] != 410 {
+		t.Fatalf("ErrTruncated maps to %s (%d)", code, statusByCode[code])
 	}
 	if code := codeFor(ErrSnapshotLimit); code != codeSnapshotLimit || statusByCode[code] != 409 {
 		t.Fatalf("limit maps to %s", code)
@@ -336,4 +419,82 @@ func (e *env) storeOf(t *testing.T) *Store {
 		t.Fatal(err)
 	}
 	return st
+}
+
+// TestMarksGenerationAfterAFailedFsyncAndRestart: a mark whose rename
+// succeeded but whose directory fsync failed is current (readers of the file
+// see it) though the put fails; after a restart the generation continues
+// past every one handed out before and is stored, so a compaction planned at
+// a pre-restart generation is refused by a mark put after it.
+func TestMarksGenerationAfterAFailedFsyncAndRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot fsync a directory")
+	}
+	e := newEnv(t, 0)
+	ep := e.exclusiveWithHistory()
+	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 1, Kind: SnapshotAuto, State: SnapshotPaused, Epoch: ep}), 204, "")
+
+	defer func(f func(*os.File) error) { dirSync = f }(dirSync)
+	dirSync = func(*os.File) error { return errors.New("injected directory fsync failure") }
+	resp := e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 2, Kind: SnapshotAuto, State: SnapshotPaused, Epoch: ep})
+	if resp.StatusCode < 500 {
+		t.Fatalf("mark with a failing directory fsync: %d", resp.StatusCode)
+	}
+	_ = readBody(t, resp)
+	dirSync = func(d *os.File) error { return d.Sync() }
+	handedOut := e.marks()
+	if len(handedOut.Snapshots) != 2 || handedOut.Generation != 3 {
+		t.Fatalf("marks after the failed fsync %+v, want the renamed mark current at generation 3", handedOut)
+	}
+
+	e.restart(true)
+	got := e.marks()
+	if got.Generation != 4 {
+		t.Fatalf("generation after the restart %d, want 4 (one past the file's)", got.Generation)
+	}
+	raw, err := os.ReadFile(filepath.Join(e.dir, hArea, snapshotsFile))
+	if err != nil || !strings.Contains(string(raw), `"generation":4`) {
+		t.Fatalf("the continued generation is not stored: %s %v", raw, err)
+	}
+	// Had the crash lost the renamed file, a mark put now still takes a
+	// generation past the one the compaction planned at.
+	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 2, Kind: SnapshotNamed, State: SnapshotClean, Epoch: e.acquire("holder", 3600).Epoch}), 204, "")
+	if a := e.compactAt(MarksPlan{Generation: handedOut.Generation, PlannedHead: 3}); a.status != 409 || a.code() != codeMarksChanged {
+		t.Fatalf("compaction planned before the restart: %d %s", a.status, a.body)
+	}
+}
+
+// TestCompactFinishesItsBookkeepingWhenTheRewriteFails: a compaction whose
+// journal directory fsync fails after the truncation took effect reports
+// the error, but has removed the checkpoints below the truncation and
+// recounted the entries since the newest checkpoint.
+func TestCompactFinishesItsBookkeepingWhenTheRewriteFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot fsync a directory")
+	}
+	s, _, _ := newStore(t)
+	mustAppend(t, s, put("a", "", "a1"))
+	mustAppend(t, s, put("a", "a1", "a2"))
+	mustAppend(t, s, put("a", "a2", "a3"))
+	for _, seq := range []uint64{1, 2} {
+		if err := s.PutCheckpoint(seq, strings.NewReader("tree"), 4, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	boom := errors.New("injected journal directory fsync failure")
+	defer func(f func(*os.File) error) { dirSync = f }(dirSync)
+	dirSync = func(d *os.File) error {
+		if filepath.Base(d.Name()) == journalDir {
+			return boom
+		}
+		return d.Sync()
+	}
+	if err := s.Compact(2, nil); !errors.Is(err, boom) {
+		t.Fatalf("compact with a failing journal fsync: %v", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, old := s.ckpts[1]; old || s.ckptSeq != 2 || s.truncated != 2 || s.entriesSinceCkpt != 1 {
+		t.Fatalf("after the failed fsync: checkpoints %v (newest %d), truncated %d, entries since %d", s.ckpts, s.ckptSeq, s.truncated, s.entriesSinceCkpt)
+	}
 }

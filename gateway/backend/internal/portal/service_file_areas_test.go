@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -533,5 +534,57 @@ func TestPatchFileArea(t *testing.T) {
 	raw, _ := json.Marshal(list[0])
 	if !strings.Contains(string(raw), `"retention_all_seconds":3600,"retention_hourly_seconds":null,"retention_daily_seconds":7776000`) {
 		t.Fatalf("admin list retention: %s", raw)
+	}
+}
+
+// racingAreas changes an area's daily retention band right after each of
+// the next races reads of it: a concurrent admin patch between a patch's
+// read and its write.
+type racingAreas struct {
+	FileAreaStore
+	races int
+	daily int64
+}
+
+func (r *racingAreas) FileAreaByID(ctx context.Context, id string) (store.FileArea, error) {
+	a, err := r.FileAreaStore.FileAreaByID(ctx, id)
+	if err == nil && r.races > 0 {
+		r.races--
+		r.daily += 24 * 3600
+		d := r.daily
+		_ = r.FileAreaStore.UpdateFileAreaSettings(ctx, id, store.FileAreaSettings{Retention: &store.FileAreaRetentionBands{DailySeconds: &d}})
+	}
+	return a, err
+}
+
+// TestPatchFileAreaConcurrentPatches: a patch overtaken by a concurrent one
+// merges again into the new settings (neither change is lost); one
+// overtaken twice is files.conflict and stores nothing.
+func TestPatchFileAreaConcurrentPatches(t *testing.T) {
+	e := newAreaEnv(t)
+	a, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := token("usr_s", "admin")
+	all := int64(3600)
+	racing := &racingAreas{FileAreaStore: e.areas, races: 1, daily: 60 * 24 * 3600}
+	e.svc.fileAreas = racing
+	if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, FileAreaPatch{AllSeconds: RetentionBandPatch{Set: true, Seconds: &all}}); err != nil {
+		t.Fatalf("patch overtaken once: %v", err)
+	}
+	got, _ := e.areas.FileAreaByID(e.ctx, a.ID)
+	if r := FileAreaRetentionOf(got); r.AllSeconds == nil || *r.AllSeconds != 3600 || r.DailySeconds == nil || *r.DailySeconds != 61*24*3600 {
+		t.Fatalf("after a patch overtaken once: %+v, want both changes", r)
+	}
+
+	racing.races = 2
+	quota := int64(42)
+	if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, FileAreaPatch{QuotaBytes: &quota}); !errors.Is(err, ErrFilesConflict) {
+		t.Fatalf("patch overtaken twice = %v, want ErrFilesConflict", err)
+	}
+	got, _ = e.areas.FileAreaByID(e.ctx, a.ID)
+	if got.QuotaBytes == 42 || got.RetentionDailySeconds == nil || *got.RetentionDailySeconds != 63*24*3600 {
+		t.Fatalf("after a patch overtaken twice: quota %d, daily %v; want only the concurrent changes", got.QuotaBytes, got.RetentionDailySeconds)
 	}
 }

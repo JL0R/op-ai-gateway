@@ -914,16 +914,19 @@ func (s *Service) handleCheckpointPut(w http.ResponseWriter, r *http.Request, c 
 		}
 		cond.epoch = &epoch
 	}
-	// The gateway's compaction of an area with snapshot marks sends the
-	// marks generation it planned at (?marks_generation=): a mark changed
-	// since may need a state below the new checkpoint.
-	if r.URL.Query().Has("marks_generation") {
-		gen, err := strconv.ParseUint(r.URL.Query().Get("marks_generation"), 10, 64)
-		if err != nil {
+	// The gateway's compaction of an exclusive area sends the marks
+	// generation and head it planned at (?marks_generation=&planned_head=):
+	// a mark below that head put or promoted since may need a state below
+	// the new checkpoint.
+	q := r.URL.Query()
+	if q.Has("marks_generation") || q.Has("planned_head") {
+		gen, gerr := strconv.ParseUint(q.Get("marks_generation"), 10, 64)
+		head, herr := strconv.ParseUint(q.Get("planned_head"), 10, 64)
+		if gerr != nil || herr != nil {
 			writeError(w, codeInvalidRequest)
 			return
 		}
-		cond.marksGen = &gen
+		cond.marks = &MarksPlan{Generation: gen, PlannedHead: head}
 	}
 	if err := c.st.putCheckpoint(seq, body(w, r, size), size, quota, cond); err != nil {
 		s.fail(w, c.areaID, err)
@@ -951,13 +954,15 @@ func (s *Service) handleCheckpointGet(w http.ResponseWriter, r *http.Request, c 
 	copyWithDeadline(w, f)
 }
 
-// compactRequest is a compaction. MarksGeneration, when set, is the marks
-// generation the compaction was planned at (409 area.marks_changed once it
-// moved).
+// compactRequest is a compaction. MarksGeneration and PlannedHead, set
+// together, are the marks generation and the head the compaction was
+// planned at (409 area.marks_changed once a mark below that head was put,
+// re-put or promoted since).
 type compactRequest struct {
 	TruncateThroughSeq uint64     `json:"truncate_through_seq"`
 	Drop               []EntryRef `json:"drop"`
 	MarksGeneration    *uint64    `json:"marks_generation,omitempty"`
+	PlannedHead        *uint64    `json:"planned_head,omitempty"`
 }
 
 func (s *Service) handleCompact(w http.ResponseWriter, r *http.Request, c *call) {
@@ -965,9 +970,13 @@ func (s *Service) handleCompact(w http.ResponseWriter, r *http.Request, c *call)
 	if !s.decode(w, r, maxCompactBody, &req) {
 		return
 	}
+	if (req.MarksGeneration == nil) != (req.PlannedHead == nil) {
+		writeError(w, codeInvalidRequest)
+		return
+	}
 	var err error
 	if req.MarksGeneration != nil {
-		err = c.st.CompactAtMarks(req.TruncateThroughSeq, req.Drop, *req.MarksGeneration)
+		err = c.st.CompactAtMarks(req.TruncateThroughSeq, req.Drop, MarksPlan{Generation: *req.MarksGeneration, PlannedHead: *req.PlannedHead})
 	} else {
 		err = c.st.Compact(req.TruncateThroughSeq, req.Drop)
 	}

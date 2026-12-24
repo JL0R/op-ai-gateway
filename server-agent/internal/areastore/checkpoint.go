@@ -67,10 +67,10 @@ type checkpointCond struct {
 	// epoch, when set, fences the put: it must be the current lease's
 	// epoch and that lease live (a lease holder on an exclusive area).
 	epoch *uint64
-	// marksGen, when set, must still be the marks generation: the
-	// gateway's compaction planned its checkpoint at that generation, and a
-	// mark put, promoted or deleted since may need a state below it.
-	marksGen *uint64
+	// marks, when set, is the plan of the gateway's compaction this
+	// checkpoint belongs to: a mark below its head put, re-put or promoted
+	// since may need a state below the checkpoint.
+	marks *MarksPlan
 }
 
 // putCheckpoint is PutCheckpoint under the preconditions in cond.
@@ -121,7 +121,7 @@ func (s *Store) checkCheckpointCondLocked(seq uint64, cond checkpointCond) error
 	if err := s.checkCheckpointSeqLocked(seq); err != nil {
 		return err
 	}
-	if cond.marksGen != nil && *cond.marksGen != s.marksGen {
+	if cond.marks != nil && s.changedSinceLocked(*cond.marks) {
 		return ErrMarksChanged
 	}
 	if cond.epoch != nil {

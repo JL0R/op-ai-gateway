@@ -148,8 +148,9 @@ type Snapshot struct {
 	LabelSealed string    `json:"label_sealed"`
 }
 
-// PutSnapshot marks the state at m.Seq (at most the head) under the lease
-// epoch; m.Time is set by the storage server. A mark at a marked seq
+// PutSnapshot marks the state at m.Seq (at most the head, not below the
+// area's newest checkpoint) under the lease epoch; m.Time is set by the
+// storage server. A mark at a marked seq
 // replaces it, except that a named mark stays named (an auto mark at its
 // seq only updates its state). It needs a read-write key on an exclusive
 // area (ErrNotExclusive otherwise) and the current epoch (ErrFenced).
@@ -173,8 +174,9 @@ func (c *Client) PutSnapshot(ctx context.Context, m Snapshot, epoch uint64) erro
 // label each, in JSON.
 const maxSnapshotsResponse = 64 << 20
 
-// Snapshots returns the area's marks, ascending by seq, and their
-// generation, which every change of the marks raises.
+// Snapshots returns the area's marks, ascending by seq, and the marks
+// generation: the highest one issued to a mark (a new, re-put or promoted
+// mark takes the next one).
 func (c *Client) Snapshots(ctx context.Context) ([]Snapshot, uint64, error) {
 	resp, err := c.do(ctx, http.MethodGet, "/snapshots", nil, "")
 	if err != nil {

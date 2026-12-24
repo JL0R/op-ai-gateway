@@ -55,7 +55,8 @@ type FileAreaStore interface {
 	AllFileAreas(ctx context.Context) ([]store.FileArea, error)
 	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
 	// UpdateFileAreaSettings applies an admin change of an area's quota
-	// and/or retention bands at once: all of it or nothing.
+	// and/or retention bands at once: all of it or nothing (store.ErrConflict
+	// when c.Expect no longer matches).
 	UpdateFileAreaSettings(ctx context.Context, id string, c store.FileAreaSettings) error
 	RecordFileAreaUsage(ctx context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error
 	MarkFileAreaCompacted(ctx context.Context, id string, at time.Time) error

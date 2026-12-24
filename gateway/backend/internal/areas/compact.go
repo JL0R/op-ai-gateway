@@ -176,12 +176,18 @@ type compactPlan struct {
 	// staleMarks are the auto snapshot marks outside the retention, deleted
 	// once the journal compaction succeeded (each only while unchanged).
 	staleMarks []Mark
-	// marksGen is the generation of the marks the plan read (nil: an area
-	// without marks, or a storage server that predates them). The
-	// checkpoint and every compact request carry it: once the marks
-	// changed, the storage server refuses them and the next run plans
-	// again.
-	marksGen *uint64
+	// marks is the marks generation the plan read and the head it read
+	// (nil: a shared area, or a storage server that predates marks). The
+	// checkpoint and every compact request carry it: once a mark below that
+	// head was put, re-put or promoted, the storage server refuses them and
+	// the compaction plans again.
+	marks *marksPlan
+}
+
+// marksPlan is the precondition of a compaction step on an exclusive area:
+// no mark below head newer than generation gen.
+type marksPlan struct {
+	gen, head uint64
 }
 
 // pendingEntry is the newest entry of a file seen so far; whether it is
@@ -215,9 +221,12 @@ type pendingEntry struct {
 //  5. It truncates the journal through r0 (only when it stored that
 //     checkpoint; else nothing) and drops the entries in (r0, H] that are
 //     not retained. On an exclusive area the checkpoint and each compact
-//     request carry the marks generation the plan read: a mark put,
-//     promoted or deleted since makes the storage server refuse them, and
-//     the run ends with ErrUnavailable (the next one plans again).
+//     request carry the marks generation and head the plan read: a mark
+//     below that head put, re-put or promoted since (one that may need a
+//     state the plan drops) makes the storage server refuse them, and the
+//     compaction plans again, up to maxMarksAttempts plans per run, then
+//     ends with ErrUnavailable. Marks at or past the head (the holder's
+//     interval ticks), state-only updates and deletes do not refuse it.
 //  6. Only once that succeeded, it deletes the auto snapshot marks outside
 //     R (each only while it is still the mark the plan read), then the
 //     stored chunks that neither the tree at r0 nor a retained
@@ -234,7 +243,29 @@ func (c *Client) Compact(ctx context.Context, areaID string, now time.Time, r Re
 		return CompactResult{}, err
 	}
 	tp := newTransport(acc, c.o.HTTP(acc.Target))
-	var plan *compactPlan
+	// A refusal because a mark below the planned head changed is planned
+	// again right away (its checkpoint, if stored, is the next plan's base).
+	var res CompactResult
+	for range maxMarksAttempts {
+		res, err = c.compactOnce(ctx, tp, acc, now, r, jobStart)
+		if !errors.Is(err, errMarksChanged) {
+			return res, err
+		}
+	}
+	return res, fmt.Errorf("%w: %w (%d plans)", ErrUnavailable, err, maxMarksAttempts)
+}
+
+// maxMarksAttempts bounds the plans of one compaction run that the storage
+// server refuses because a mark below the planned head changed.
+const maxMarksAttempts = 3
+
+// compactOnce plans the compaction once and carries it out; a step the
+// storage server refuses because the marks changed is errMarksChanged.
+func (c *Client) compactOnce(ctx context.Context, tp *transport, acc Access, now time.Time, r Retention, jobStart time.Time) (CompactResult, error) {
+	var (
+		plan *compactPlan
+		err  error
+	)
 	for range maxLoadAttempts {
 		plan, err = planCompaction(ctx, tp, acc, now, r)
 		if !errors.Is(err, errTruncated) {
@@ -253,16 +284,16 @@ func (c *Client) Compact(ctx context.Context, areaID string, now time.Time, r Re
 	res := CompactResult{CheckpointSeq: plan.c0}
 	var truncate uint64
 	if plan.checkpoint != nil {
-		if err := tp.putCheckpoint(ctx, plan.r0, plan.checkpoint, plan.marksGen); err != nil {
-			return res, marksChanged(err)
+		if err := tp.putCheckpoint(ctx, plan.r0, plan.checkpoint, plan.marks); err != nil {
+			return res, err
 		}
 		truncate, res.CheckpointSeq = plan.r0, plan.r0
 	}
 	// At least one request, the first one carrying the truncation; drops
 	// are idempotent, so a batch that fails can be sent again next time.
 	for i := 0; i == 0 || i < len(plan.drops); i += compactDropBatch {
-		if err := tp.compact(ctx, truncate, plan.drops[i:min(i+compactDropBatch, len(plan.drops))], plan.marksGen); err != nil {
-			return res, marksChanged(err)
+		if err := tp.compact(ctx, truncate, plan.drops[i:min(i+compactDropBatch, len(plan.drops))], plan.marks); err != nil {
+			return res, err
 		}
 		truncate = 0
 	}
@@ -277,16 +308,6 @@ func (c *Client) Compact(ctx context.Context, areaID string, now time.Time, r Re
 
 	res.DeletedChunks, res.KeptRecent, err = c.collectGarbage(ctx, tp, plan.keep, jobStart)
 	return res, err
-}
-
-// marksChanged reports a compaction step the storage server refused because
-// the snapshot marks changed since the plan as ErrUnavailable: the next run
-// plans again.
-func marksChanged(err error) error {
-	if errors.Is(err, errMarksChanged) {
-		return fmt.Errorf("%w: %w", ErrUnavailable, err)
-	}
-	return err
 }
 
 // planCompaction reads the area once: the checkpoint, then the journal
@@ -310,19 +331,23 @@ func planCompaction(ctx context.Context, tp *transport, acc Access, now time.Tim
 	// was read; the generation read with them guards every write below
 	// against a mark put, promoted or deleted after this listing.
 	var (
-		marks    []Mark
-		marksGen *uint64
-		stale    []Mark
+		marks []Mark
+		plan  *marksPlan
+		stale []Mark
 	)
 	if acc.Exclusive {
-		if marks, marksGen, err = tp.marks(ctx); err != nil {
+		var gen *uint64
+		if marks, gen, err = tp.marks(ctx); err != nil {
 			return nil, err
+		}
+		if gen != nil {
+			plan = &marksPlan{gen: *gen, head: head}
 		}
 	}
 	if len(marks) > 0 {
 		retained, stale = markRetention(marks, c0, head, now, r)
 	}
-	p := &compactPlan{c0: c0, r0: retained[0], keep: map[string]struct{}{}, staleMarks: stale, marksGen: marksGen}
+	p := &compactPlan{c0: c0, r0: retained[0], keep: map[string]struct{}{}, staleMarks: stale, marks: plan}
 	if p.r0 < c0 {
 		// Only when the journal below c0 is still there (another writer's
 		// checkpoint, or a compact that failed after its checkpoint was

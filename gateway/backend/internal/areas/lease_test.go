@@ -248,11 +248,11 @@ func TestCompactionIgnoresMarksOfASharedArea(t *testing.T) {
 	}
 }
 
-// TestCompactionRefusedWhenMarksChangeAfterPlanning: a mark put after the
-// compaction listed the marks (here a named one at a state the plan would
-// drop) makes the storage server refuse the planned checkpoint; nothing is
-// dropped or deleted, and the next run keeps the new mark's state.
-func TestCompactionRefusedWhenMarksChangeAfterPlanning(t *testing.T) {
+// TestCompactionPlansAgainWhenAMarkBelowTheHeadChanges: a mark named after
+// the compaction listed the marks, at a state the plan would drop, makes the
+// storage server refuse the planned checkpoint; the compaction plans again
+// right away and keeps the new mark's state.
+func TestCompactionPlansAgainWhenAMarkBelowTheHeadChanges(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 	c := env.exclusiveClient()
@@ -269,20 +269,9 @@ func TestCompactionRefusedWhenMarksChangeAfterPlanning(t *testing.T) {
 	}
 	env.fake.mu.Unlock()
 
-	_, err := c.Compact(ctx, testAreaID, now, DefaultRetention)
-	if !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("Compact after the marks changed = %v, want ErrUnavailable", err)
-	}
-	if after, ckptSeq, _, _ := env.fake.state(); ckptSeq != 0 || len(after) != len(before) {
-		t.Fatalf("a refused compaction stored checkpoint %d or changed the journal", ckptSeq)
-	}
-	if got := env.fake.markList(); len(got) != 3 || len(env.fake.markDeletesList()) != 0 {
-		t.Fatalf("a refused compaction deleted marks: %v", got)
-	}
-
 	res, err := c.Compact(ctx, testAreaID, now, DefaultRetention)
 	if err != nil {
-		t.Fatalf("Compact after planning again: %v", err)
+		t.Fatalf("Compact: %v", err)
 	}
 	after, ckptSeq, ckpt, _ := env.fake.state()
 	if got := treeAt(t, env.keys, after, ckptSeq, ckpt, 2); !maps.Equal(got, secondTree) {
@@ -290,6 +279,64 @@ func TestCompactionRefusedWhenMarksChangeAfterPlanning(t *testing.T) {
 	}
 	if res.DeletedMarks != 1 || res.CheckpointSeq != 2 {
 		t.Fatalf("result %+v, want the stale auto mark 1 deleted and the checkpoint at the named mark", res)
+	}
+	env.fake.mu.Lock()
+	lists, puts := env.fake.marksLists, env.fake.ckptPuts
+	env.fake.mu.Unlock()
+	if lists != 2 || puts != 1 {
+		t.Fatalf("%d marks listings and %d checkpoints stored, want 2 plans and only the second plan's checkpoint", lists, puts)
+	}
+}
+
+// TestCompactionGivesUpAfterThreePlans: when every plan is overtaken by a
+// mark below the head, the run ends after maxMarksAttempts plans with
+// ErrUnavailable, having changed nothing.
+func TestCompactionGivesUpAfterThreePlans(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	c := env.exclusiveClient()
+	now := writeThreeStates(t, env, c)
+	before, _, _, _ := env.fake.state()
+	env.fake.mu.Lock()
+	env.fake.afterMarksListed = func() { env.fake.putMark(2, MarkNamed, now) }
+	env.fake.mu.Unlock()
+
+	if _, err := c.Compact(ctx, testAreaID, now, DefaultRetention); !errors.Is(err, ErrUnavailable) || !errors.Is(err, errMarksChanged) {
+		t.Fatalf("Compact overtaken by every plan = %v, want ErrUnavailable", err)
+	}
+	if after, ckptSeq, _, _ := env.fake.state(); ckptSeq != 0 || len(after) != len(before) {
+		t.Fatalf("a refused compaction stored checkpoint %d or changed the journal", ckptSeq)
+	}
+	env.fake.mu.Lock()
+	lists := env.fake.marksLists
+	env.fake.mu.Unlock()
+	if lists != maxMarksAttempts || len(env.fake.markDeletesList()) != 0 {
+		t.Fatalf("%d plans, %v mark deletes; want %d plans and none", lists, env.fake.markDeletesList(), maxMarksAttempts)
+	}
+}
+
+// TestIntervalMarksDuringACompactionDoNotRefuseIt: the holder's interval
+// ticks (an auto mark re-put at the head) while a compaction runs, after
+// its listing and between its steps, do not refuse it: one plan suffices.
+func TestIntervalMarksDuringACompactionDoNotRefuseIt(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	c := env.exclusiveClient()
+	now := writeThreeStates(t, env, c)
+	tick := func() { env.fake.putMark(3, MarkAuto, env.clock.Now()) }
+	env.fake.mu.Lock()
+	env.fake.afterMarksListed, env.fake.afterCompact = tick, tick
+	env.fake.mu.Unlock()
+
+	res, err := c.Compact(ctx, testAreaID, now, DefaultRetention)
+	if err != nil {
+		t.Fatalf("Compact with interval marks: %v", err)
+	}
+	env.fake.mu.Lock()
+	lists := env.fake.marksLists
+	env.fake.mu.Unlock()
+	if lists != 1 || res.CheckpointSeq != 3 || res.DeletedMarks != 2 {
+		t.Fatalf("%d plans, result %+v; want one plan, the checkpoint at the head and both stale auto marks deleted", lists, res)
 	}
 }
 

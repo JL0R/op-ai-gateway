@@ -414,19 +414,27 @@ func tempName(dir, name string) (string, error) {
 // also on Windows), then fsyncs dir. An error after the rename means the new
 // file may or may not survive a crash.
 func writeFileAtomic(root *os.Root, dir, name string, raw []byte) error {
+	_, err := writeFileAtomicRenamed(root, dir, name, raw)
+	return err
+}
+
+// writeFileAtomicRenamed is writeFileAtomic that also reports whether the
+// new content was renamed into place: after a failed directory fsync it was
+// (a reader of the file sees it), though it may not survive a crash.
+func writeFileAtomicRenamed(root *os.Root, dir, name string, raw []byte) (renamed bool, err error) {
 	tmp, err := tempName(dir, name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := writeSynced(root, tmp, raw); err != nil {
 		_ = root.Remove(tmp)
-		return err
+		return false, err
 	}
 	if err := root.Rename(tmp, dir+"/"+name); err != nil {
 		_ = root.Remove(tmp)
-		return err
+		return false, err
 	}
-	return syncDir(root, dir)
+	return true, syncDir(root, dir)
 }
 
 // writeSynced writes b to a new file name below root and fsyncs it.

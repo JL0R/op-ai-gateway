@@ -442,20 +442,20 @@ func (s *Store) Compact(truncateThrough uint64, drop []EntryRef) error {
 }
 
 // CompactAtMarks is Compact for a compaction planned against the snapshot
-// marks of generation marksGen: once the marks changed (a mark put, promoted
-// or deleted since), it is refused with ErrMarksChanged and nothing changes.
-// The check runs under the same lock as the compaction.
-func (s *Store) CompactAtMarks(truncateThrough uint64, drop []EntryRef, marksGen uint64) error {
-	return s.compact(truncateThrough, drop, &marksGen)
+// marks in p: once a mark below p.PlannedHead was put, re-put or promoted
+// after the planning, it is refused with ErrMarksChanged and nothing
+// changes. The check runs under the same lock as the compaction.
+func (s *Store) CompactAtMarks(truncateThrough uint64, drop []EntryRef, p MarksPlan) error {
+	return s.compact(truncateThrough, drop, &p)
 }
 
-func (s *Store) compact(truncateThrough uint64, drop []EntryRef, marksGen *uint64) error {
+func (s *Store) compact(truncateThrough uint64, drop []EntryRef, plan *MarksPlan) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
 	}
-	if marksGen != nil && *marksGen != s.marksGen {
+	if plan != nil && s.changedSinceLocked(*plan) {
 		return ErrMarksChanged
 	}
 	if s.failed {
@@ -484,14 +484,16 @@ func (s *Store) compact(truncateThrough uint64, drop []EntryRef, marksGen *uint6
 		}
 		s.truncated = newT
 	}
-	if err := s.rewriteSegments(newT, drops); err != nil {
-		return err
-	}
-	if truncateThrough > 0 {
+	// The truncation took effect once meta.json was written, and a rewrite
+	// that failed part-way left s.segs at the files in place: finish the
+	// bookkeeping either way, then report the rewrite's error (e.g. a failed
+	// directory fsync after every segment was replaced).
+	err = s.rewriteSegments(newT, drops)
+	if truncateThrough > 0 && s.truncated >= truncateThrough {
 		s.removeCheckpointsBefore(truncateThrough)
 	}
 	s.recountSinceCheckpoint()
-	return nil
+	return err
 }
 
 // checkDrops validates drop and returns the refs that name an entry still

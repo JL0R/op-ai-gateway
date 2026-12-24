@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -209,6 +210,34 @@ type FileAreaSettings struct {
 	QuotaBytes *int64
 	// Retention, when set, replaces the three retention bands.
 	Retention *FileAreaRetentionBands
+	// Expect, when set, is the quota and bands the change was computed
+	// from: once they changed (a concurrent change), nothing is stored and
+	// the update is ErrConflict.
+	Expect *FileAreaSettingsState
+}
+
+// FileAreaSettingsState is an area's quota and retention bands.
+type FileAreaSettingsState struct {
+	QuotaBytes int64
+	Retention  FileAreaRetentionBands
+}
+
+// FileAreaSettingsOf returns the settings state of a.
+func FileAreaSettingsOf(a FileArea) FileAreaSettingsState {
+	return FileAreaSettingsState{QuotaBytes: a.QuotaBytes, Retention: FileAreaRetentionBands{
+		AllSeconds: a.RetentionAllSeconds, HourlySeconds: a.RetentionHourlySeconds, DailySeconds: a.RetentionDailySeconds,
+	}}
+}
+
+// noBand stands in for a NULL (default) retention band in a comparison:
+// bands are never negative.
+const noBand int64 = -1
+
+func bandOrNone(v *int64) int64 {
+	if v == nil {
+		return noBand
+	}
+	return *v
 }
 
 // FileAreaRetentionBands are an area's retention bands in seconds; a nil
@@ -231,7 +260,21 @@ func (s *SQLStore) UpdateFileAreaSettings(ctx context.Context, id string, c File
 	}
 	q += "updated_at = ? where id = ?"
 	args = append(args, time.Now().UTC(), id)
-	return s.updateFileArea(ctx, "update file area settings", q, args...)
+	if e := c.Expect; e != nil {
+		q += ` and quota_bytes = ? and coalesce(retention_all_seconds, ?) = ?
+			and coalesce(retention_hourly_seconds, ?) = ? and coalesce(retention_daily_seconds, ?) = ?`
+		args = append(args, e.QuotaBytes,
+			noBand, bandOrNone(e.Retention.AllSeconds), noBand, bandOrNone(e.Retention.HourlySeconds),
+			noBand, bandOrNone(e.Retention.DailySeconds))
+	}
+	err := s.updateFileArea(ctx, "update file area settings", q, args...)
+	if errors.Is(err, ErrNotFound) && c.Expect != nil {
+		// No row matched: the area is gone, or its settings changed.
+		if _, ferr := s.FileAreaByID(ctx, id); ferr == nil {
+			return ErrConflict
+		}
+	}
+	return err
 }
 
 // RecordFileAreaUsage stores the usage a storage server last reported.

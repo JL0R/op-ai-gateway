@@ -98,7 +98,8 @@ type fakeStore struct {
 	leaseExpires time.Time
 	leaseTTL     time.Duration
 	marks        []fMark // ascending by seq
-	marksGen     uint64  // raised by every change of the marks
+	marksGen     uint64  // the highest generation issued to a mark
+	marksLists   int     // marks listings answered
 	markDeletes  []uint64
 	// noMarks answers the marks routes like a storage server that
 	// predates them (404 area.not_found).
@@ -120,6 +121,7 @@ type fMark struct {
 	Kind        string    `json:"kind"`
 	State       string    `json:"state"`
 	LabelSealed string    `json:"label_sealed"`
+	Gen         uint64    `json:"gen,omitempty"`
 }
 
 type fEntry struct {
@@ -157,6 +159,7 @@ type fCompactRequest struct {
 	TruncateThroughSeq uint64      `json:"truncate_through_seq"`
 	Drop               []fEntryRef `json:"drop"`
 	MarksGeneration    *uint64     `json:"marks_generation"`
+	PlannedHead        *uint64     `json:"planned_head"`
 }
 
 type fDeleteRequest struct {
@@ -836,9 +839,17 @@ func (f *fakeStore) handleCheckpointPut(w http.ResponseWriter, r *http.Request) 
 		fError(w, http.StatusBadRequest, "area.invalid_request")
 		return
 	}
-	if q := r.URL.Query(); q.Has("marks_generation") && q.Get("marks_generation") != strconv.FormatUint(f.marksGen, 10) {
-		fError(w, http.StatusConflict, "area.marks_changed")
-		return
+	if q := r.URL.Query(); q.Has("marks_generation") {
+		gen, gerr := strconv.ParseUint(q.Get("marks_generation"), 10, 64)
+		head, herr := strconv.ParseUint(q.Get("planned_head"), 10, 64)
+		if gerr != nil || herr != nil {
+			fError(w, http.StatusBadRequest, "area.invalid_request")
+			return
+		}
+		if f.marksChangedLocked(gen, head) {
+			fError(w, http.StatusConflict, "area.marks_changed")
+			return
+		}
 	}
 	f.ckptPuts++
 	f.ckpts[seq] = body
@@ -865,7 +876,11 @@ func (f *fakeStore) handleCompact(w http.ResponseWriter, r *http.Request) {
 		fError(w, http.StatusServiceUnavailable, "area.unavailable")
 		return
 	}
-	if req.MarksGeneration != nil && *req.MarksGeneration != f.marksGen {
+	if (req.MarksGeneration == nil) != (req.PlannedHead == nil) {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	if req.MarksGeneration != nil && f.marksChangedLocked(*req.MarksGeneration, *req.PlannedHead) {
 		fError(w, http.StatusConflict, "area.marks_changed")
 		return
 	}
@@ -1035,15 +1050,27 @@ func (f *fakeStore) setAfterRead(fn func()) {
 
 // --- snapshot marks and the exclusive lease ---
 
-// putMark stores a mark directly (as a workload agent would have); a mark
-// at a marked seq replaces it.
+// putMark stores a mark directly (as a workload agent would have) with the
+// next generation, like the storage server's new, re-put or promoted mark;
+// a mark at a marked seq replaces it.
 func (f *fakeStore) putMark(seq uint64, kind string, at time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.marks = slices.DeleteFunc(f.marks, func(m fMark) bool { return m.Seq == seq })
-	f.marks = append(f.marks, fMark{Seq: seq, Time: at.UTC(), Kind: kind, State: "paused"})
-	slices.SortFunc(f.marks, func(a, b fMark) int { return cmp.Compare(a.Seq, b.Seq) })
 	f.marksGen++
+	f.marks = slices.DeleteFunc(f.marks, func(m fMark) bool { return m.Seq == seq })
+	f.marks = append(f.marks, fMark{Seq: seq, Time: at.UTC(), Kind: kind, State: "paused", Gen: f.marksGen})
+	slices.SortFunc(f.marks, func(a, b fMark) int { return cmp.Compare(a.Seq, b.Seq) })
+}
+
+// marksChangedLocked is the storage server's refusal rule: a mark below
+// head newer than gen.
+func (f *fakeStore) marksChangedLocked(gen, head uint64) bool {
+	for _, m := range f.marks {
+		if m.Seq < head && m.Gen > gen {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *fakeStore) markList() []fMark {
@@ -1055,6 +1082,7 @@ func (f *fakeStore) markList() []fMark {
 func (f *fakeStore) handleMarks(w http.ResponseWriter, _ *http.Request) {
 	f.mu.Lock()
 	marks, gen, none, hook := slices.Clone(f.marks), f.marksGen, f.noMarks, f.afterMarksListed
+	f.marksLists++
 	f.mu.Unlock()
 	if none {
 		fError(w, http.StatusNotFound, "area.not_found")
@@ -1089,13 +1117,10 @@ func (f *fakeStore) handleMarkDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.markDeletes = append(f.markDeletes, seq)
-	n := len(f.marks)
+	// A delete keeps the generation, like the storage server's.
 	f.marks = slices.DeleteFunc(f.marks, func(m fMark) bool {
 		return m.Seq == seq && (!q.Has("kind") || m.Kind == q.Get("kind") && m.Time.Equal(at))
 	})
-	if len(f.marks) != n {
-		f.marksGen++
-	}
 	f.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }

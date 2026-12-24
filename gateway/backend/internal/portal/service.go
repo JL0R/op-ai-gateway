@@ -233,6 +233,7 @@ var (
 	ErrFilesDefaultServerNotAllowed = errors.New("files.default_server_not_allowed")
 	ErrFilesQuotaInvalid            = errors.New("files.quota_invalid")
 	ErrFilesRetentionInvalid        = errors.New("files.retention_invalid")
+	ErrFilesConflict                = errors.New("files.conflict")
 
 	// File areas (service_file_areas.go): key_required is the 409 for a missing
 	// capture key or a volatile store, no_storage_server a missing or ineligible

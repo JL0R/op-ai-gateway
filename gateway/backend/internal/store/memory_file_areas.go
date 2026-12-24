@@ -140,15 +140,30 @@ func (m *MemoryFileAreaStore) UpdateFileAreaQuota(_ context.Context, id string, 
 }
 
 func (m *MemoryFileAreaStore) UpdateFileAreaSettings(_ context.Context, id string, c FileAreaSettings) error {
-	return m.mutate(id, func(a *FileArea) {
-		if c.QuotaBytes != nil {
-			a.QuotaBytes = *c.QuotaBytes
-		}
-		if r := c.Retention; r != nil {
-			a.RetentionAllSeconds, a.RetentionHourlySeconds, a.RetentionDailySeconds = copyInt64Ptr(r.AllSeconds), copyInt64Ptr(r.HourlySeconds), copyInt64Ptr(r.DailySeconds)
-		}
-		a.UpdatedAt = time.Now().UTC()
-	})
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.areas[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if c.Expect != nil && !sameSettings(FileAreaSettingsOf(a), *c.Expect) {
+		return ErrConflict
+	}
+	if c.QuotaBytes != nil {
+		a.QuotaBytes = *c.QuotaBytes
+	}
+	if r := c.Retention; r != nil {
+		a.RetentionAllSeconds, a.RetentionHourlySeconds, a.RetentionDailySeconds = copyInt64Ptr(r.AllSeconds), copyInt64Ptr(r.HourlySeconds), copyInt64Ptr(r.DailySeconds)
+	}
+	a.UpdatedAt = time.Now().UTC()
+	m.areas[id] = a
+	return nil
+}
+
+func sameSettings(a, b FileAreaSettingsState) bool {
+	return a.QuotaBytes == b.QuotaBytes && bandOrNone(a.Retention.AllSeconds) == bandOrNone(b.Retention.AllSeconds) &&
+		bandOrNone(a.Retention.HourlySeconds) == bandOrNone(b.Retention.HourlySeconds) &&
+		bandOrNone(a.Retention.DailySeconds) == bandOrNone(b.Retention.DailySeconds)
 }
 
 func (m *MemoryFileAreaStore) RecordFileAreaUsage(_ context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error {
