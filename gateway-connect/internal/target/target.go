@@ -21,6 +21,9 @@ const (
 	ActionOn     Action = "on"
 	ActionOff    Action = "off"
 	ActionUpdate Action = "update"
+	// ActionFeatures re-syncs what the gateway offers the client; only a
+	// target implementing FeatureSyncer supports it.
+	ActionFeatures Action = "features"
 )
 
 // Env is the environment a target works in; everything is injectable so
@@ -95,6 +98,24 @@ type Target interface {
 	Setup(ctx context.Context, env Env, c Connection, o Options) (Result, error)
 	Switch(ctx context.Context, env Env, on bool, o Options) (Result, error)
 	Update(ctx context.Context, env Env, o Options) (Result, error)
+}
+
+// FeatureSyncer is implemented by targets that can re-sync the gateway
+// capabilities they configured at setup (Codex: the image-generation actor
+// header) from the stored provider, without the token. ActionFeatures is
+// supported exactly by the targets implementing it, whatever Supports says.
+type FeatureSyncer interface {
+	SyncFeatures(ctx context.Context, env Env, o Options) (Result, error)
+}
+
+// Supported reports whether t offers action a: ActionFeatures needs
+// FeatureSyncer, every other action is t.Supports.
+func Supported(t Target, a Action) bool {
+	if a == ActionFeatures {
+		_, ok := t.(FeatureSyncer)
+		return ok
+	}
+	return t.Supports(a)
 }
 
 // Preflighter is implemented by targets that can reject setup input before

@@ -122,7 +122,7 @@ func usage(w io.Writer, ts []target.Target) {
 	b.WriteString("Aufruf:\n")
 	b.WriteString("  gateway-connect                         Menü\n")
 	b.WriteString("  gateway-connect status\n")
-	b.WriteString("  gateway-connect <anwendung> <setup|on|off|update> [Optionen]\n")
+	b.WriteString("  gateway-connect <anwendung> <setup|on|off|update|features> [Optionen]\n")
 	b.WriteString("  gateway-connect --version | --help\n")
 	b.WriteString("Optionen: --url URL  --config PFAD  --timeout SEKUNDEN (Standard 30)  --dry-run\n")
 	if len(ts) > 0 {
@@ -226,11 +226,11 @@ func runTarget(ctx context.Context, args []string, d Deps) int {
 	}
 	action := target.Action(args[1])
 	switch action {
-	case target.ActionSetup, target.ActionOn, target.ActionOff, target.ActionUpdate:
+	case target.ActionSetup, target.ActionOn, target.ActionOff, target.ActionUpdate, target.ActionFeatures:
 	default:
-		return usageError(d, "Unbekannte Aktion. Erlaubt: setup, on, off, update.")
+		return usageError(d, "Unbekannte Aktion. Erlaubt: setup, on, off, update, features.")
 	}
-	if !t.Supports(action) {
+	if !target.Supported(t, action) {
 		return usageError(d, fmt.Sprintf("%s unterstützt die Aktion %s nicht.", t.Title(), action))
 	}
 	g, extra, err := parseFlags(args[2:], t.Flags())
@@ -285,6 +285,8 @@ func execute(ctx context.Context, d Deps, t target.Target, a target.Action, g gl
 		res, err = t.Switch(ctx, d.Env, false, o)
 	case a == target.ActionUpdate:
 		res, err = t.Update(ctx, d.Env, o)
+	case a == target.ActionFeatures:
+		res, err = t.(target.FeatureSyncer).SyncFeatures(ctx, d.Env, o)
 	}
 	if err != nil {
 		return err
@@ -396,7 +398,7 @@ func setupWithTokenRetries(ctx context.Context, d Deps, t target.Target, root st
 // it now. A TokenActor's rejection comes before any prompt.
 func needsToken(ctx context.Context, d Deps, t target.Target, a target.Action, o target.Options) (bool, error) {
 	ta, ok := t.(target.TokenActor)
-	if a == target.ActionSetup || !ok || !t.NeedsCredentials(a, o) {
+	if a == target.ActionSetup || a == target.ActionFeatures || !ok || !t.NeedsCredentials(a, o) {
 		return false, nil
 	}
 	return ta.NeedsToken(ctx, d.Env, a, o)

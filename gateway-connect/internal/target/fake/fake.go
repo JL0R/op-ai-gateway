@@ -12,7 +12,7 @@ import (
 
 // Call records one invocation of Setup, Switch or Update.
 type Call struct {
-	Method string // "Setup", "Switch", "Update" or "RunWithToken"
+	Method string // "Setup", "Switch", "Update", "SyncFeatures" or "RunWithToken"
 	Conn   target.Connection
 	On     bool
 	Opts   target.Options
@@ -129,4 +129,18 @@ func (f *Target) Switch(_ context.Context, _ target.Env, on bool, o target.Optio
 func (f *Target) Update(_ context.Context, _ target.Env, o target.Options) (target.Result, error) {
 	f.Calls = append(f.Calls, Call{Method: "Update", Opts: o})
 	return f.ResultVal, f.UpdateErr
+}
+
+// Syncer is a Target that also implements target.FeatureSyncer; the plain
+// Target does not, like most real targets.
+type Syncer struct {
+	*Target
+	// FeaturesErr is returned by SyncFeatures.
+	FeaturesErr error
+}
+
+// SyncFeatures implements target.FeatureSyncer.
+func (f Syncer) SyncFeatures(_ context.Context, _ target.Env, o target.Options) (target.Result, error) {
+	f.Calls = append(f.Calls, Call{Method: "SyncFeatures", Opts: o})
+	return f.ResultVal, f.FeaturesErr
 }

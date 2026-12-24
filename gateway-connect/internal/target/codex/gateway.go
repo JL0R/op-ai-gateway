@@ -952,7 +952,6 @@ func supportsEffort(model *jsonobj.Object, effort string) bool {
 func setupVerified(state *jsonobj.Object, providerID string, provider *jsonobj.Object, catalogPath string, edits []edit) bool {
 	verified := table(state, "config")
 	written := userConfig(state)
-	actual := table(table(verified, "model_providers"), providerID)
 	if field(verified, "model_provider") != providerID {
 		return false
 	}
@@ -964,6 +963,15 @@ func setupVerified(state *jsonobj.Object, providerID string, provider *jsonobj.O
 			}
 		}
 	}
+	return providerVerified(state, providerID, provider) &&
+		field(written, "model_catalog_json") == catalogPath && unmaskedCatalog(state) == catalogPath
+}
+
+// providerVerified checks that Codex effectively uses provider as written:
+// every written key is in force, no competing credential setting remains
+// and the user layer holds exactly this provider.
+func providerVerified(state *jsonobj.Object, providerID string, provider *jsonobj.Object) bool {
+	actual := table(table(table(state, "config"), "model_providers"), providerID)
 	for _, k := range provider.Keys() {
 		v, _ := provider.Get(k)
 		if !jsonobj.Equal(field(actual, k), v) {
@@ -975,8 +983,7 @@ func setupVerified(state *jsonobj.Object, providerID string, provider *jsonobj.O
 			return false
 		}
 	}
-	return jsonobj.Equal(field(table(written, "model_providers"), providerID), provider) &&
-		field(written, "model_catalog_json") == catalogPath && unmaskedCatalog(state) == catalogPath
+	return jsonobj.Equal(field(table(userConfig(state), "model_providers"), providerID), provider)
 }
 
 // --- switching (port of switch_gateway) ---

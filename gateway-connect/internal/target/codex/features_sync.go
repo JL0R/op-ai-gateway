@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package codex
+
+import (
+	"context"
+	"op-ai-gateway-connect/internal/fsx"
+	"op-ai-gateway-connect/internal/jsonobj"
+	"op-ai-gateway-connect/internal/target"
+	"op-ai-gateway-connect/internal/targetutil"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	msgFeaturesBlocked = "Profil oder verwaltete Vorgaben überschreiben den Provider; der Header wurde nicht geschrieben."
+	msgFeaturesOlder   = "Das Gateway bietet keine Codex-Funktionen an (/codex/features nicht vorhanden)."
+	msgHeadersNotTable = "Der Header konnte nicht gesetzt werden: http_headers des Providers ist keine Tabelle und bleibt unverändert."
+)
+
+// SyncFeatures asks the gateway what the calling token gets in Codex
+// (GET /codex/features, with the stored provider's credentials, so no token
+// is needed) and brings the actor header of the provider in config.toml in
+// line: set with image generation, removed without. Only config.toml
+// changes, and only when the provider differs. Unlike setup it fails when
+// the endpoint cannot be asked, because syncing is its only purpose.
+func (cx) SyncFeatures(ctx context.Context, env target.Env, o target.Options) (res target.Result, err error) {
+	binary, err := locate(ctx, env, o)
+	if err != nil {
+		return target.Result{}, err
+	}
+	home := codexHome(env, o)
+	out, err := syncFeatures(ctx, binary, home, o.Extra["provider"], env, o)
+	if err != nil {
+		warnLeftover(env, out.leftover)
+		return target.Result{}, withCLIHint(ctx, finalErr(err, ""), binary)
+	}
+	lines := out.lines
+	if out.applied.Changed != nil && !o.DryRun {
+		lines = append(lines, msgRestart)
+	}
+	return target.Result{
+		Changed: out.applied.Changed, BackupDir: out.applied.BackupDir,
+		Warnings: out.leftover, Message: strings.Join(lines, "\n"),
+	}, nil
+}
+
+type featuresOutcome struct {
+	applied  fsx.ApplyResult
+	lines    []string
+	leftover []string
+}
+
+func syncFeatures(ctx context.Context, binary, home, explicit string, env target.Env, o target.Options) (out featuresOutcome, err error) {
+	if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
+		return featuresOutcome{}, targetutil.Fail(msgNoHome)
+	}
+	fallback, err := savedGatewayProvider(home, explicit)
+	if err != nil {
+		return featuresOutcome{}, err
+	}
+	configSnap, err := targetutil.Snapshot(filepath.Join(home, configFile))
+	if err != nil {
+		return featuresOutcome{}, err
+	}
+	st, cleanup, err := newStage("codex-gateway-features-")
+	if err != nil {
+		return featuresOutcome{}, err
+	}
+	defer closeStage(cleanup, &out.leftover)
+	if err := st.copyConfig(configSnap); err != nil {
+		return featuresOutcome{}, err
+	}
+	bundled, err := BundledCatalog(ctx, binary, st.env)
+	if err != nil {
+		return featuresOutcome{}, err
+	}
+	read, err := st.readWithBootstrap(ctx, binary, bundled, "models.json", true)
+	if err != nil {
+		return featuresOutcome{}, err
+	}
+	providerID, provider, err := updateProvider(table(read.state, "config"), explicit, fallback)
+	if err != nil {
+		return featuresOutcome{}, err
+	}
+	features, err := FetchFeatures(ctx, plain(provider).(map[string]any), o.Timeout)
+	if err != nil {
+		return featuresOutcome{}, err
+	}
+	desired := jsonobj.DeepCopy(provider).(*jsonobj.Object)
+	withActorHeader(desired, features.ImageGeneration)
+	out.lines = featureLines(features, desired, provider)
+	if jsonobj.Equal(desired, provider) {
+		return out, nil
+	}
+	verification, err := st.writeConfig(ctx, binary, read.bootstrap, read.state, []edit{{"model_providers." + providerID, desired}})
+	if err != nil {
+		return featuresOutcome{}, err
+	}
+	if !providerVerified(verification, providerID, desired) {
+		return featuresOutcome{}, targetutil.Fail(msgFeaturesBlocked)
+	}
+	data, err := os.ReadFile(st.path(configFile))
+	if err != nil {
+		return featuresOutcome{}, err
+	}
+	out.applied, err = install(home, []fsx.Change{{Expected: configSnap, Data: data}}, o.DryRun, env.Now)
+	return out, err
+}
+
+// featureLines is the German report: what the header does now, what the
+// gateway answered, and whether the header could be set at all.
+func featureLines(f Features, desired, current *jsonobj.Object) []string {
+	state := "ausgeschaltet"
+	if f.ImageGeneration {
+		state = "eingeschaltet"
+	}
+	var lines []string
+	switch {
+	case f.ImageGeneration && !hasActorHeader(desired):
+		lines = append(lines, msgHeadersNotTable)
+	case jsonobj.Equal(desired, current):
+		lines = append(lines, "Bereits aktuell: Bildgenerierung in Codex ist "+state+".")
+	case f.ImageGeneration:
+		lines = append(lines, "Bildgenerierung in Codex: eingeschaltet (Header gesetzt).")
+	default:
+		lines = append(lines, "Bildgenerierung in Codex: ausgeschaltet (Header entfernt).")
+	}
+	if !f.Answered {
+		return append(lines, msgFeaturesOlder)
+	}
+	search := "nicht verfügbar"
+	if f.WebSearch {
+		search = "verfügbar"
+	}
+	return append(lines, "Websuche über das Gateway: "+search+" (nur zur Information, es wird nichts gesetzt).")
+}
+
+func hasActorHeader(provider *jsonobj.Object) bool {
+	for _, name := range table(provider, "http_headers").Keys() {
+		if strings.EqualFold(name, actorHeader) {
+			return true
+		}
+	}
+	return false
+}

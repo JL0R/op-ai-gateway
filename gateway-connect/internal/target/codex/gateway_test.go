@@ -1489,3 +1489,182 @@ func TestUserHeadersShapeIsLeftAlone(t *testing.T) {
 		}
 	}
 }
+
+// --- features action: syncs the actor header from the stored provider ---
+
+func (r *rig) features(dryRun bool, extra ...string) (target.Result, error) {
+	r.t.Helper()
+	return New().(target.FeatureSyncer).SyncFeatures(context.Background(), r.env, r.opts(dryRun, extra...))
+}
+
+func gatewayHeaders(r *rig) map[string]any {
+	p := r.fakeConfig()["model_providers"].(map[string]any)["gateway_127_0_0_1"].(map[string]any)
+	h, _ := p["http_headers"].(map[string]any)
+	return h
+}
+
+func TestCodexIsTheFeatureSyncerAndSupportsTheActionOnlyThere(t *testing.T) {
+	if !target.Supported(New(), target.ActionFeatures) {
+		t.Fatal("codex does not support features")
+	}
+}
+
+func TestFeaturesAddsTheActorHeaderWhenTheGatewayServesImages(t *testing.T) {
+	r := newFakeRig(t)
+	r.mustSetup() // features 404: no header
+	r.gw.setFeatures(true, true)
+	res, err := r.features(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := configActorHeader(t, r); got != "op-ai-gateway" {
+		t.Fatalf("actor header %q", got)
+	}
+	if !strings.Contains(res.Message, "Bildgenerierung in Codex: eingeschaltet (Header gesetzt).") ||
+		!strings.Contains(res.Message, msgRestart) || !strings.Contains(res.Message, "Websuche") {
+		t.Errorf("message %q", res.Message)
+	}
+	if res.BackupDir == "" {
+		t.Error("no backup")
+	}
+	if _, err := os.Stat(filepath.Join(res.BackupDir, "config.toml")); err != nil {
+		t.Errorf("config not in the backup: %v", err)
+	}
+	if strings.Contains(res.Message+strings.Join(res.Warnings, "")+res.BackupDir, testToken) {
+		t.Error("token in result")
+	}
+	if strings.Contains(string(r.read("gateway-switch-state.json")), "op-ai-gateway") {
+		t.Error("marker in the switch state")
+	}
+}
+
+func TestFeaturesRemovesTheActorHeaderWhenImagesGoAway(t *testing.T) {
+	for name, set := range map[string]func(*rig){
+		"image off": func(r *rig) { r.gw.setFeatures(false, true) },
+		"older gateway (404)": func(r *rig) {
+			r.gw.mu.Lock()
+			r.gw.features = nil
+			r.gw.mu.Unlock()
+		},
+	} {
+		r := newFakeRig(t)
+		r.gw.setFeatures(true, true)
+		r.mustSetup()
+		set(r)
+		res, err := r.features(false)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := configActorHeader(t, r); got != "" {
+			t.Fatalf("%s: actor header %q", name, got)
+		}
+		if !strings.Contains(res.Message, "Bildgenerierung in Codex: ausgeschaltet (Header entfernt).") {
+			t.Errorf("%s: message %q", name, res.Message)
+		}
+		if name != "image off" && !strings.Contains(res.Message, "keine Codex-Funktionen") {
+			t.Errorf("%s: no note about the older gateway: %q", name, res.Message)
+		}
+	}
+}
+
+func TestFeaturesKeepsOtherUserHeaders(t *testing.T) {
+	r := newFakeRig(t)
+	providerWithRouting(r, `{"X-Route": "r"}`)
+	r.gw.setFeatures(true, true)
+	r.gw.needQuery, r.gw.needHeader = "route", "X-Route"
+	r.mustSetup()
+	r.gw.setFeatures(false, false)
+	if _, err := r.features(false); err != nil {
+		t.Fatal(err)
+	}
+	if h := gatewayHeaders(r); h["X-Route"] != "r" || len(h) != 1 {
+		t.Fatalf("headers %v", h)
+	}
+}
+
+func TestFeaturesFailureIsAnErrorAndLeavesTheConfig(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.setFeatures(true, true)
+	r.mustSetup()
+	before, backups := r.files(), r.backups()
+	r.gw.setFeaturesStatus(http.StatusInternalServerError)
+	_, err := r.features(false)
+	if err == nil || !strings.Contains(err.Error(), "/codex/features") {
+		t.Fatalf("err %v", err)
+	}
+	if strings.Contains(err.Error(), testToken) {
+		t.Error("token in error")
+	}
+	if !reflect.DeepEqual(r.files(), before) || !reflect.DeepEqual(r.backups(), backups) {
+		t.Fatal("something was written")
+	}
+}
+
+func TestFeaturesUnchangedWritesNothing(t *testing.T) {
+	for _, image := range []bool{true, false} {
+		r := newFakeRig(t)
+		r.gw.setFeatures(image, true)
+		r.mustSetup()
+		before, backups := r.files(), r.backups()
+		res, err := r.features(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(r.files(), before) || !reflect.DeepEqual(r.backups(), backups) || res.BackupDir != "" {
+			t.Fatalf("image=%v: wrote something", image)
+		}
+		if !strings.Contains(res.Message, "Bereits aktuell") || strings.Contains(res.Message, msgRestart) {
+			t.Errorf("image=%v: message %q", image, res.Message)
+		}
+	}
+}
+
+func TestFeaturesDryRunReportsButWritesNothing(t *testing.T) {
+	r := newFakeRig(t)
+	r.mustSetup()
+	r.gw.setFeatures(true, true)
+	before, backups := r.files(), r.backups()
+	res, err := r.features(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(r.files(), before) || !reflect.DeepEqual(r.backups(), backups) {
+		t.Fatal("dry run wrote")
+	}
+	if !strings.Contains(res.Message, "eingeschaltet (Header gesetzt)") || strings.Contains(res.Message, msgRestart) {
+		t.Errorf("message %q", res.Message)
+	}
+}
+
+func TestFeaturesInAccountModeUsesTheSavedGatewayProvider(t *testing.T) {
+	r := newFakeRig(t)
+	r.mustSetup()
+	r.mustSwitch(false)
+	r.gw.setFeatures(true, true)
+	if _, err := r.features(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := configActorHeader(t, r); got != "op-ai-gateway" {
+		t.Fatalf("actor header %q", got)
+	}
+	if v, _ := r.fakeConfig()["model_provider"].(string); v == "gateway_127_0_0_1" {
+		t.Error("the action activated the gateway")
+	}
+}
+
+func TestFeatureLinesSayWhenTheHeaderCannotBeSet(t *testing.T) {
+	odd := mustObj(t, `{"http_headers": "weird"}`)
+	desired := mustObj(t, `{"http_headers": "weird"}`)
+	withActorHeader(desired, true)
+	lines := featureLines(Features{ImageGeneration: true, Answered: true}, desired, odd)
+	if len(lines) == 0 || !strings.Contains(lines[0], "http_headers") {
+		t.Fatalf("lines %q", lines)
+	}
+}
+
+func TestFeaturesNeedsAStoredGateway(t *testing.T) {
+	r := newFakeRig(t)
+	if _, err := r.features(false); err == nil || !strings.Contains(err.Error(), "Zuerst Gateway einrichten") {
+		t.Fatalf("err %v", err)
+	}
+}
