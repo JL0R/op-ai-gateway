@@ -156,6 +156,12 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
     type(t.agentTemplateStateDirLabel, 'home/node');
     expect(screen.getByText(t.agentTemplateStateDirInvalid)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+    for (const reserved of ['/workspace', '/workspace/state', '/proc/x', '/dev']) {
+      type(t.agentTemplateStateDirLabel, reserved);
+      expect(screen.getByText(t.agentTemplateStateDirInvalid)).toBeInTheDocument();
+    }
+    type(t.agentTemplateStateDirLabel, '/workspaces/state');
+    expect(screen.queryByText(t.agentTemplateStateDirInvalid)).toBeNull();
     type(t.agentTemplateStateDirLabel, '/home/node/.codex');
     fireEvent.click(screen.getByRole('button', { name: t.save }));
     await waitFor(() => expect(api.updateAgentTemplate).toHaveBeenCalledTimes(1));

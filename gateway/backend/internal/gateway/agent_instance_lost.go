@@ -11,30 +11,42 @@ import (
 	"time"
 )
 
-// Agent sessions end instance_lost when their instance is dropped (spec §7, until #509):
-// the portal reports a definition change that drops the instances before the new
-// workload document goes out (EndAgentSessionsInstanceLost), and the hub asks, when a
-// relay ends on its own, whether the instance's ServerAgent was lost meanwhile
-// (agentServerLost): a ServerAgent restart force-removes every instance at adoption.
-// The ServerAgent protocol carries no restart marker, so a stream that is gone, or
-// connected anew just before or after the relay's EOF, is what counts as lost.
+// Agent sessions end instance_lost when their instance is dropped (spec §7), unless they
+// keep their agent state in a state area (spec §6.5, survival: they are recovered onto a
+// new instance): the portal reports a definition change or delete that drops the
+// instances before the new workload document goes out (EndAgentSessionsInstanceLost),
+// and the hub asks, when a relay ends on its own, whether the instance's ServerAgent was
+// lost meanwhile (agentServerLost): a ServerAgent restart force-removes every instance
+// at adoption. A ServerAgent before 0.39.0 carries no restart marker, so for it a stream
+// that is gone, or connected anew just before or after the relay's EOF, is what counts
+// as lost.
 
-// EndAgentSessionsInstanceLost queues the end of every live session on the agent
-// container definition containerID with instance_lost. It is the portal's
-// agent-instances-dropped hook and does not block. nil-safe without a hub.
-func (s *Server) EndAgentSessionsInstanceLost(containerID string) {
+// EndAgentSessionsInstanceLost is the portal's agent-instances-dropped hook for the
+// agent container definition containerID. A deleted definition queues the end of every
+// live session on it with instance_lost; a changed one (a new spec hash, another
+// server) ends those without a state_dir the same way and marks the others, which
+// recover onto the new instance when they keep their state in a state area
+// (acphub.Hub.DropContainerInstances). It does not block. nil-safe without a hub.
+func (s *Server) EndAgentSessionsInstanceLost(containerID string, deleted bool) {
 	if s.AgentHub == nil {
 		return
 	}
-	endAgentSessionsInstanceLost(s.AgentHub, containerID)
+	endAgentSessionsInstanceLost(s.AgentHub, containerID, deleted)
 }
 
 // agentContainerStopper is the slice of the hub EndAgentSessionsInstanceLost uses.
 type agentContainerStopper interface {
 	StopContainer(containerID, reason string) (int, error)
+	DropContainerInstances(containerID string) int
 }
 
-func endAgentSessionsInstanceLost(hub agentContainerStopper, containerID string) {
+func endAgentSessionsInstanceLost(hub agentContainerStopper, containerID string, deleted bool) {
+	if !deleted {
+		if n := hub.DropContainerInstances(containerID); n > 0 {
+			slog.Info("agents: the definition's instances are dropped, sessions end instance_lost or recover with their state area", "container", containerID, "sessions", n)
+		}
+		return
+	}
 	n, err := hub.StopContainer(containerID, routing.AgentEndInstanceLost)
 	if err != nil {
 		slog.Error("agents: end the sessions of a dropped definition", "container", containerID, "error", err)

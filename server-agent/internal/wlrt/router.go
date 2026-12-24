@@ -29,6 +29,7 @@ type ensurer interface {
 	StopInstance(ctx context.Context, id, key string) error
 	InstanceLastStderr(ctx context.Context, id, key string) (StderrTail, error)
 	AddInstanceMask(ctx context.Context, id, key string, values []MaskValue) (masked int, err error)
+	InstanceAreaStates(ctx context.Context, id, key string) ([]AreaSyncState, error)
 }
 
 // Request headers the router handles itself: the JWT the gateway sends for an
@@ -181,6 +182,10 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		rt.serveMask(w, req, rq)
 		return
 	}
+	if rq.agent && rq.instance && rq.path == pathAreas {
+		rt.serveAreas(w, req, rq)
+		return
+	}
 	if rq.stdio {
 		// A stdio container serves no HTTP: only the relay request.
 		if code := stdioRefusal(req, rq.path); code != "" {
@@ -264,6 +269,30 @@ func (rt *router) serveLastStderr(w http.ResponseWriter, req *http.Request, rq r
 			Truncated bool   `json:"truncated"`
 			Live      bool   `json:"live"`
 		}{tail.Text, tail.Truncated, tail.Live})
+	case errors.Is(err, ErrNotFound):
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
+	default:
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, "")
+	}
+}
+
+// pathAreas is the router's own route below an agent instance: the sync
+// state of its area working copies.
+const pathAreas = "/areas"
+
+// serveAreas answers GET /c/<id>/u/<key>/areas of an agent definition with
+// the JSON array of the instance's AreaSyncState. It never creates an
+// instance.
+func (rt *router) serveAreas(w http.ResponseWriter, req *http.Request, rq routed) {
+	if req.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeCode(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, "")
+		return
+	}
+	states, err := rt.rt.InstanceAreaStates(req.Context(), rq.id, rq.key)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, states)
 	case errors.Is(err, ErrNotFound):
 		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
 	default:

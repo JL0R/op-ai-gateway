@@ -169,6 +169,8 @@ func TestAgentTemplateValidation(t *testing.T) {
 		"state dir relative":  {func(in *AgentTemplateInput) { in.StateDir = "home/node" }, ErrAgentSyncInvalid},
 		"state dir climbs":    {func(in *AgentTemplateInput) { in.StateDir = "/home/../etc" }, ErrAgentSyncInvalid},
 		"state dir root":      {func(in *AgentTemplateInput) { in.StateDir = "/" }, ErrAgentSyncInvalid},
+		"state dir workspace": {func(in *AgentTemplateInput) { in.StateDir = "/workspace/.codex" }, ErrAgentSyncInvalid},
+		"state dir proc":      {func(in *AgentTemplateInput) { in.StateDir = "/proc" }, ErrAgentSyncInvalid},
 		"image not pinned":    {func(in *AgentTemplateInput) { in.Image = "nginx:1" }, ErrContainerImageDigestRequired},
 		"reserved env":        {func(in *AgentTemplateInput) { in.Env = map[string]string{"OP_RUN_TOKEN": "x"} }, ErrContainerEnvInvalid},
 		"unknown server":      {func(in *AgentTemplateInput) { in.ServerID = "srv_ghost" }, ErrServerNotFound},

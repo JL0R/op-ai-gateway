@@ -1204,7 +1204,7 @@ type Service struct {
 	workloadChanged func(serverID string)
 	// agentInstancesDropped is the agent-instances-dropped hook (see
 	// SetAgentInstancesDroppedHook); nil-safe via dropAgentInstances.
-	agentInstancesDropped func(containerID string)
+	agentInstancesDropped func(containerID string, deleted bool)
 	// masker pushes a released vault value to the instance's log masker (see
 	// SetInstanceMasker); nil counts as unsupported.
 	masker InstanceMasker

@@ -117,7 +117,7 @@ func TestAgentServerLostResolvesTheContainer(t *testing.T) {
 // stopRecorder is the hub as EndAgentSessionsInstanceLost sees it.
 type stopRecorder struct {
 	containerID, reason string
-	calls               int
+	calls, drops        int
 }
 
 func (r *stopRecorder) StopContainer(containerID, reason string) (int, error) {
@@ -126,13 +126,25 @@ func (r *stopRecorder) StopContainer(containerID, reason string) (int, error) {
 	return 1, nil
 }
 
-// The portal's drop hook reaches the hub with the container and instance_lost;
-// without a hub it is a no-op.
+func (r *stopRecorder) DropContainerInstances(containerID string) int {
+	r.drops++
+	r.containerID = containerID
+	return 1
+}
+
+// The portal's drop hook reaches the hub: a deleted definition with the container and
+// instance_lost, a changed one as a drop (sessions with a state area recover); without
+// a hub it is a no-op.
 func TestEndAgentSessionsInstanceLostReachesTheHub(t *testing.T) {
 	rec := &stopRecorder{}
-	endAgentSessionsInstanceLost(rec, "ctr_agent")
-	if rec.calls != 1 || rec.containerID != "ctr_agent" || rec.reason != routing.AgentEndInstanceLost {
+	endAgentSessionsInstanceLost(rec, "ctr_agent", true)
+	if rec.calls != 1 || rec.drops != 0 || rec.containerID != "ctr_agent" || rec.reason != routing.AgentEndInstanceLost {
 		t.Fatalf("hub got %+v, want one StopContainer(ctr_agent, instance_lost)", *rec)
 	}
-	(&Server{}).EndAgentSessionsInstanceLost("ctr_agent")
+	rec = &stopRecorder{}
+	endAgentSessionsInstanceLost(rec, "ctr_agent", false)
+	if rec.calls != 0 || rec.drops != 1 || rec.containerID != "ctr_agent" {
+		t.Fatalf("hub got %+v, want one DropContainerInstances(ctr_agent)", *rec)
+	}
+	(&Server{}).EndAgentSessionsInstanceLost("ctr_agent", true)
 }

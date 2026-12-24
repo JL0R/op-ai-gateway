@@ -17,12 +17,14 @@ import (
 // instead of meeting a relay EOF that reads as instance_crashed.
 
 // SetAgentInstancesDroppedHook sets (or replaces) the callback run when a write is
-// about to drop the live instances of the agent container definition containerID. It
-// runs after the store write and before the workload document push. The hook must not
-// block: the gateway's queues the end of every session on the definition
-// (acphub.Hub.StopContainer) and returns. A setter for the same construction-order
-// reason as SetTransferDocumentChangedHook.
-func (s *Service) SetAgentInstancesDroppedHook(fn func(containerID string)) {
+// about to drop the live instances of the agent container definition containerID;
+// deleted tells a deleted definition from a changed one (a new spec hash, another
+// server), onto which a session with a state area can be recovered. It runs after the
+// store write and before the workload document push. The hook must not block: the
+// gateway's queues the end of every session on the definition (or, for a change, marks
+// the sessions with a state area for recovery) and returns. A setter for the same
+// construction-order reason as SetTransferDocumentChangedHook.
+func (s *Service) SetAgentInstancesDroppedHook(fn func(containerID string, deleted bool)) {
 	s.agentInstancesDropped = fn
 }
 
@@ -69,12 +71,16 @@ func (s *Service) dropIfChanged(ctx context.Context, chk agentDropCheck, after r
 	if chk.err == nil && err == nil && hash == chk.hash && after.ServerID == chk.before.ServerID {
 		return
 	}
-	s.dropAgentInstances(chk.before)
+	s.runAgentInstancesDropped(chk.before, false)
 }
 
 // dropAgentInstances runs the hook for c when it is an agent definition (a delete).
 func (s *Service) dropAgentInstances(c routing.WorkloadContainer) {
+	s.runAgentInstancesDropped(c, true)
+}
+
+func (s *Service) runAgentInstancesDropped(c routing.WorkloadContainer, deleted bool) {
 	if s.agentInstancesDropped != nil && routing.NormalizeWorkloadType(c.WorkloadType) == routing.WorkloadTypeAgent {
-		s.agentInstancesDropped(c.ID)
+		s.agentInstancesDropped(c.ID, deleted)
 	}
 }

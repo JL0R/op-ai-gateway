@@ -97,6 +97,8 @@ func (s *Server) handlePortalChatItem(w http.ResponseWriter, r *http.Request) {
 		s.handleChatApprovals(w, r, chatID)
 	case len(parts) == 2 && parts[1] == "mcp-servers": // /{id}/mcp-servers
 		s.handleChatMcpServers(w, r, chatID)
+	case len(parts) == 2 && parts[1] == "sync": // /{id}/sync (an agent chat's sync state)
+		s.handleChatSync(w, r, chatID)
 	default:
 		writeJSON(w, http.StatusNotFound, apierror.Response("portal.not_found", "not found", ""))
 	}

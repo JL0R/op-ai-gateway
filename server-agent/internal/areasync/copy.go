@@ -191,6 +191,9 @@ type Copy struct {
 	runs    sync.WaitGroup
 	// kick asks a live Run to push now (the copy caught up after a pause).
 	kick chan struct{}
+	// leaseLost: the exclusive area's lease was lost (LeaseLost, or an
+	// append refused as fenced); the copy pushes no more.
+	leaseLost atomic.Bool
 }
 
 // Open opens (or creates) the working copy in dir: dir/work is the working
@@ -353,6 +356,12 @@ func (c *Copy) finish(err error, update func(*State)) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		code = codeFor(err)
 	}
+	if errors.Is(err, areaclient.ErrFenced) {
+		c.leaseLost.Store(true)
+	}
+	if c.leaseLost.Load() {
+		code = CodeLeaseLost // sticky: no later pull clears it
+	}
 	c.smu.Lock()
 	defer c.smu.Unlock()
 	// A dropped .git conflict stays reported until another problem
@@ -392,6 +401,8 @@ func codeFor(err error) string {
 		return CodeLocalIO + ": " + fsx.PathFree(le.err)
 	case errors.Is(err, errStale):
 		return CodeStale
+	case errors.Is(err, ErrLeaseLost), errors.Is(err, areaclient.ErrFenced):
+		return CodeLeaseLost
 	case errors.Is(err, areaclient.ErrReadOnly):
 		return CodeReadOnly
 	case errors.Is(err, areaclient.ErrQuota):

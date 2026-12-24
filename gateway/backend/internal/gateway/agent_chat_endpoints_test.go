@@ -17,6 +17,7 @@ import (
 	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
@@ -947,5 +948,85 @@ func TestAgentSessionConfigRoute(t *testing.T) {
 	}
 	if rec := set(x.owner, `{"config_id":"model","value":"gw-model"}`); rec.Code != http.StatusConflict || errorCode(t, rec) != "portal.agent_session_ended" {
 		t.Fatalf("ended = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestChatSyncStateForReaders: GET /api/portal/chats/{id}/sync returns one
+// entry per file root of the chat's live agent instance -- never the hidden
+// state area -- to the chat's readers only; a chat without a session has none.
+func TestChatSyncStateForReaders(t *testing.T) {
+	x := newAgentChatEnv(t)
+	pushed := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	var asked []string
+	var mu sync.Mutex
+	x.srv.agentSyncStates = func(_ context.Context, containerID, key string) ([]mcpgw.AreaSyncState, error) {
+		mu.Lock()
+		asked = append(asked, containerID+" "+key)
+		mu.Unlock()
+		return []mcpgw.AreaSyncState{
+			{Root: "/me", Mode: "live", Path: "direct", RTTMillis: 3, LastPush: &pushed},
+			{Root: "/chat", Mode: "interval", Path: "relay", Paused: true, PendingLocal: 2, Conflicts: 1, Error: "sync.unavailable"},
+			{Kind: "state", Mode: "interval", Path: "direct", Error: "lease_lost"},
+		}, nil
+	}
+	readSync := func(cookie *http.Cookie, chatID string) (int, []chatSyncState) {
+		t.Helper()
+		rec := doJSON(t, x.srv, cookie, http.MethodGet, "/api/portal/chats/"+chatID+"/sync", "")
+		var body struct {
+			Data []chatSyncState `json:"data"`
+		}
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Data == nil {
+				t.Fatalf("data is null: %s", rec.Body.String())
+			}
+		}
+		return rec.Code, body.Data
+	}
+
+	idle := x.newChat(t, x.owner)
+	if code, data := readSync(x.owner, idle); code != http.StatusOK || len(data) != 0 {
+		t.Fatalf("chat without a session = %d %+v", code, data)
+	}
+
+	chatID := x.newChat(t, x.owner)
+	x.startRun(t, chatID, "hi", x.firstSettings())
+	recvPrompt(t, x.relay.prompts)
+	x.waitTurnDone(t, chatID, "done: hi")
+	sess := x.session(t, x.chatSettings(t, chatID).AgentSessionID)
+
+	code, data := readSync(x.owner, chatID)
+	if code != http.StatusOK || len(data) != 2 {
+		t.Fatalf("sync = %d %+v", code, data)
+	}
+	if me := data[0]; me.Root != "/me" || me.Mode != "live" || me.Path != "direct" || me.RTTMillis != 3 ||
+		me.LastPush == nil || !me.LastPush.Equal(pushed) || me.LastPull != nil || me.Paused {
+		t.Fatalf("/me = %+v", me)
+	}
+	if ch := data[1]; ch.Root != "/chat" || ch.Path != "relay" || !ch.Paused || ch.PendingLocal != 2 || ch.Conflicts != 1 || ch.Error != "sync.unavailable" {
+		t.Fatalf("/chat = %+v", ch)
+	}
+	mu.Lock()
+	got := append([]string(nil), asked...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != x.template.ContainerID+" "+sess.InstanceKey {
+		t.Fatalf("asked the router for %v, want the session's instance %s/%s", got, x.template.ContainerID, sess.InstanceKey)
+	}
+
+	if code, _ := readSync(x.stranger, chatID); code != http.StatusNotFound {
+		t.Fatalf("a stranger reads the sync state: %d", code)
+	}
+	if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/chats/"+chatID+"/sync", ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST sync = %d", rec.Code)
+	}
+
+	// A router failure is no error for the chat: the sync state is just unknown.
+	x.srv.agentSyncStates = func(context.Context, string, string) ([]mcpgw.AreaSyncState, error) {
+		return nil, acphub.ErrRouterUnreachable
+	}
+	if code, data := readSync(x.owner, chatID); code != http.StatusOK || len(data) != 0 {
+		t.Fatalf("unreachable router = %d %+v", code, data)
 	}
 }

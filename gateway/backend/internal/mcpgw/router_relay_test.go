@@ -213,6 +213,54 @@ func TestInstanceLastStderr(t *testing.T) {
 	}
 }
 
+func TestInstanceAreaStates(t *testing.T) {
+	var status int
+	var gotPath, gotMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		w.Header().Set(headerBootID, testBootID)
+		switch status {
+		case http.StatusOK:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"root":"/me","mode":"live","path":"direct","rtt_ms":4,"pending_local":0,"last_push":"2026-12-24T09:00:00Z","last_pull":null,"conflicts":1,"paused":false,"error":""},`+
+				`{"root":"","kind":"state","mode":"interval","path":"relay","rtt_ms":0,"pending_local":2,"last_push":null,"last_pull":null,"conflicts":0,"paused":true,"error":"lease_lost"}]`)
+		case http.StatusNotFound:
+			routerStubRefusal(w, status, "container.not_found", "instance_not_found")
+		default:
+			routerStubRefusal(w, status, "container.unavailable", "")
+		}
+	}))
+	defer srv.Close()
+	target := relayTarget(srv)
+	ctx := context.Background()
+
+	status = http.StatusOK
+	got, err := InstanceAreaStates(ctx, target, "k1")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("200 = %+v, %v", got, err)
+	}
+	push := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	if g := got[0]; g.Root != "/me" || g.Mode != "live" || g.Path != "direct" || g.RTTMillis != 4 || g.Conflicts != 1 ||
+		g.LastPush == nil || !g.LastPush.Equal(push) || g.LastPull != nil {
+		t.Fatalf("first = %+v", g)
+	}
+	if g := got[1]; g.Kind != "state" || g.Path != "relay" || !g.Paused || g.PendingLocal != 2 || g.Error != "lease_lost" {
+		t.Fatalf("second = %+v", g)
+	}
+	if gotPath != "/c/ctr/u/k1/areas" || gotMethod != http.MethodGet {
+		t.Fatalf("request = %s %s", gotMethod, gotPath)
+	}
+	status = http.StatusNotFound
+	if _, err := InstanceAreaStates(ctx, target, "k1"); !errors.Is(err, ErrInstanceNotFound) {
+		t.Fatalf("404 = %v", err)
+	}
+	status = http.StatusServiceUnavailable
+	var un *UnavailableError
+	if _, err := InstanceAreaStates(ctx, target, "k1"); !errors.As(err, &un) {
+		t.Fatalf("503 = %v", err)
+	}
+}
+
 func TestMaskInstance(t *testing.T) {
 	var status int
 	var code string

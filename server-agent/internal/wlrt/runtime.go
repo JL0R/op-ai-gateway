@@ -748,8 +748,12 @@ func isDockerUnusable(reason string) bool {
 
 // startErr is what a waiter gets when a start attempt fails with reason.
 func startErr(reason string) error {
-	if isDockerUnusable(reason) {
+	switch {
+	case isDockerUnusable(reason):
 		return ErrUnavailable{Reason: ReasonDockerNotUsable}
+	case reason == ReasonAreaLeased:
+		// Not a timeout: the gateway tells the session why it cannot start.
+		return ErrUnavailable{Reason: ReasonAreaLeased}
 	}
 	return ErrStartTimeout
 }

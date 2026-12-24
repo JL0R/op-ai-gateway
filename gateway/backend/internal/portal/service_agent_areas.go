@@ -66,7 +66,33 @@ type InstanceAreaDTO struct {
 	// (the template's workspace_uid and workspace_gid).
 	WorkspaceUID int `json:"workspace_uid"`
 	WorkspaceGID int `json:"workspace_gid"`
+	// Kind is "" for a visible root and AgentAreaKindState for the session's
+	// state area: no Root, mounted at MountPath (the template's state_dir),
+	// exclusive and written under the lease of LeaseHolder.
+	Kind        string `json:"kind,omitempty"`
+	MountPath   string `json:"mount_path,omitempty"`
+	LeaseHolder string `json:"lease_holder,omitempty"`
 }
+
+// AgentAreaKindState is the kind of an agent session's state area in
+// X-OP-Instance-Areas (server-agent wlrt.AreaKindState).
+const AgentAreaKindState = "state"
+
+// The state area of an agent session (spec §6.5, survival): the agent's own
+// state directory (its home, for example CODEX_HOME, where it keeps the
+// thread session/load reads) lives in a hidden, exclusive area owned by the
+// session -- owner_kind session, owner_id the session id, scope state. It
+// has no root, so no file view, tool or other member ever sees it. The
+// ServerAgent mounts it at the template's state_dir and syncs it every
+// agentStateIntervalSeconds plus a final push, under the area's lease, so a
+// session whose instance is lost (a ServerAgent restart, a spec change) is
+// re-created with it and session/load finds its thread. It is purged with
+// the session's chat (SweepFileAreas).
+const (
+	AreaOwnerSession          = "session"
+	AreaScopeState            = "state"
+	agentStateIntervalSeconds = 30
+)
 
 // AreaTargetDTO is one direct way from the workload server to an area's
 // storage server listener.
@@ -174,9 +200,13 @@ func (s *Service) AgentSessionAreas(ctx context.Context, sess routing.AgentSessi
 		return nil, err
 	}
 	sortRootsByPath(roots)
-	if len(roots) > maxInstanceAreas {
+	maxRoots := maxInstanceAreas
+	if tpl.StateDir != "" {
+		maxRoots-- // the state area takes one slot
+	}
+	if len(roots) > maxRoots {
 		slog.Warn("agent session: more roots than an instance takes; the rest are left out", "session", sess.ID, "roots", len(roots))
-		roots = roots[:maxInstanceAreas]
+		roots = roots[:maxRoots]
 	}
 	changed := map[string]bool{}
 	defer func() {
@@ -206,10 +236,103 @@ func (s *Service) AgentSessionAreas(ctx context.Context, sess routing.AgentSessi
 		dto.Targets = targets[serverID]
 		out = append(out, dto)
 	}
+	if tpl.StateDir != "" {
+		dto, serverID, didChange, err := s.agentSessionStateArea(ctx, sess, tpl, c.ServerID)
+		if err != nil {
+			return nil, err
+		}
+		if didChange {
+			changed[serverID] = true
+		}
+		if _, ok := targets[serverID]; !ok {
+			targets[serverID], err = s.agentAreaTargets(ctx, serverID, workload)
+			if err != nil {
+				return nil, err
+			}
+		}
+		dto.Targets = targets[serverID]
+		out = append(out, dto)
+	}
 	if len(out) == 0 {
 		return nil, nil
 	}
 	return out, nil
+}
+
+// agentSessionStateArea ensures the session's state area (created on its
+// first start, found again on every later one: a recovery mounts the same
+// state) and the session's rw secret of it. It answers the area's DTO
+// (without targets), its storage server and whether a row was written. The
+// lease holder names the workload server and the session, so it stays the
+// same across a ServerAgent restart and the next run takes the lease over.
+func (s *Service) agentSessionStateArea(ctx context.Context, sess routing.AgentSession, tpl routing.AgentTemplate, workloadServerID string) (InstanceAreaDTO, string, bool, error) {
+	area, created, err := s.ensureAgentStateArea(ctx, sess.ID)
+	if err != nil {
+		return InstanceAreaDTO{}, "", false, err
+	}
+	dek, err := s.areaDEK(area.DEKSealed)
+	if err != nil {
+		return InstanceAreaDTO{}, "", false, err
+	}
+	secret, changed, err := s.agentSessionSecret(ctx, area.ID, agentSessionAreaPrincipal(sess.ID), AreaAccessRW)
+	if err != nil {
+		return InstanceAreaDTO{}, "", false, err
+	}
+	return InstanceAreaDTO{
+		AreaID: area.ID, Access: AreaAccessRW, DEK: base64.StdEncoding.EncodeToString(dek),
+		RelayURL: AgentAreaRelayPath, Secret: secret, Mode: routing.AgentSyncInterval, IntervalSeconds: agentStateIntervalSeconds,
+		Writer: agentSessionWriter(sess.ID), WorkspaceUID: tpl.WorkspaceUID, WorkspaceGID: tpl.WorkspaceGID,
+		Kind: AgentAreaKindState, MountPath: tpl.StateDir, LeaseHolder: workloadServerID + "/" + sess.ID,
+	}, area.StorageServerID, created || changed, nil
+}
+
+// ensureAgentStateArea returns the live state area of session sessionID,
+// creating it (exclusive, on the default storage server, with the user
+// quota) when there is none. It runs as the system: the area belongs to the
+// session, never to a caller, and no caller-facing route resolves it.
+func (s *Service) ensureAgentStateArea(ctx context.Context, sessionID string) (store.FileArea, bool, error) {
+	live, err := s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerSession, sessionID, AreaScopeState, "")
+	if err == nil {
+		return live, false, nil
+	}
+	if !errors.Is(err, storeerr.ErrNotFound) {
+		return store.FileArea{}, false, err
+	}
+	settings, err := s.FilesSettings(ctx)
+	if err != nil {
+		return store.FileArea{}, false, err
+	}
+	srv, err := s.placementServer(ctx, settings)
+	if err != nil {
+		return store.FileArea{}, false, err
+	}
+	area, secret, err := s.newAreaRows(AreaOwnerSession, sessionID, AreaScopeState, "", srv.ID, settings.UserAreaQuotaBytes)
+	if err != nil {
+		return store.FileArea{}, false, err
+	}
+	area.Mode = AreaModeExclusive
+	if err := s.fileAreas.CreateFileArea(ctx, area, secret); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			live, err := s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerSession, sessionID, AreaScopeState, "")
+			return live, false, err
+		}
+		return store.FileArea{}, false, err
+	}
+	return area, true, nil
+}
+
+// AgentSessionHasStateArea reports whether session sessionID keeps its agent
+// state in a live state area: a lost instance of it is re-created with its
+// areas and the agent session reloaded, instead of ending instance_lost.
+func (s *Service) AgentSessionHasStateArea(ctx context.Context, sessionID string) (bool, error) {
+	if s.fileAreas == nil || sessionID == "" {
+		return false, nil
+	}
+	_, err := s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerSession, sessionID, AreaScopeState, "")
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // agentSessionArea ensures the area of root and the session's secret of it.

@@ -135,11 +135,17 @@ function draftNumbersValid(n: {
   );
 }
 
-// A state directory is empty (none) or an absolute, clean container path.
+// The container paths a state directory may not be or lie below: the workspace holds the file
+// roots, the rest belong to the kernel (mirrors reservedStateDir in service_agent_templates.go).
+const RESERVED_STATE_DIRS = ['/workspace', '/proc', '/sys', '/dev'];
+
+// A state directory is empty (none) or an absolute, clean container path outside the reserved
+// ones.
 function stateDirValid(dir: string): boolean {
   const d = dir.trim();
   if (d === '') return true;
   if (!d.startsWith('/') || d === '/' || d.endsWith('/') || d.includes('\\')) return false;
+  if (RESERVED_STATE_DIRS.some((r) => d === r || d.startsWith(r + '/'))) return false;
   return !d
     .slice(1)
     .split('/')

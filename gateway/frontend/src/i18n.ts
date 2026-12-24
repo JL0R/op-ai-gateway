@@ -6855,7 +6855,8 @@ const de = {
   agentTemplateStateDirLabel: 'Zustandsverzeichnis',
   agentTemplateStateDirHelp:
     'Optional. Absoluter Pfad im Container, in dem der Agent seinen Zustand hält.',
-  agentTemplateStateDirInvalid: 'Ein absoluter Pfad wie /home/node/.codex, oder leer.',
+  agentTemplateStateDirInvalid:
+    'Ein absoluter Pfad wie /home/node/.codex außerhalb von /workspace, /proc, /sys und /dev, oder leer.',
   agentTemplateSpecChangeTitle: 'Container-Definition ändern?',
   agentTemplateSpecChangeBody:
     'Diese Änderung betrifft die Container-Definition. Laufende Sitzungen dieser Vorlage enden mit „Instanz verloren“ (instance_lost).',
@@ -6969,7 +6970,7 @@ const de = {
     'Ein Zeitlimit liegt außerhalb des erlaubten Bereichs (Freigabe-Wartezeit 60 bis 3500 s).',
   errorAgentsApprovalInvalid: 'Die Freigabe muss „agent“ oder „auto_reject“ sein.',
   errorAgentsSyncInvalid:
-    'Ungültige Synchronisierung: Modus auto, live, interval oder start_end, Intervall 5 bis 86400 Sekunden, UID/GID nicht negativ, Zustandsverzeichnis ein absoluter Pfad.',
+    'Ungültige Synchronisierung: Modus auto, live, interval oder start_end, Intervall 5 bis 86400 Sekunden, UID/GID nicht negativ, Zustandsverzeichnis ein absoluter Pfad außerhalb von /workspace, /proc, /sys und /dev.',
   errorAgentsFieldInvalid:
     'Name, Beschreibung, Ref, Modus oder Modell ist zu lang oder enthält Steuerzeichen, oder die Ref beginnt mit „-“.',
   errorAgentsTemplateNotUsable: 'Eine ausgewählte Agent-Vorlage ist für den Inhaber nicht nutzbar.',
@@ -7051,6 +7052,27 @@ const de = {
   agentStartVaultHint: 'Übergeben werden nur Einträge, die der Vorlage freigegeben sind.',
   errorAgentsConfigOptionInvalid: 'Der Agent hat die Einstellung oder ihren Wert abgelehnt.',
   agentStatusContext: 'Kontext',
+  agentSyncTitle: 'Synchronisierung der Dateiwurzel',
+  agentSyncDirect: 'direkt',
+  agentSyncRelay: 'über das Gateway',
+  agentSyncPaused: 'pausiert',
+  agentSyncRtt: (ms: number) => `${ms} ms`,
+  agentSyncPending: (n: number) => `${n} ausstehend`,
+  agentSyncConflicts: (n: number) => (n === 1 ? '1 Konflikt' : `${n} Konflikte`),
+  agentSyncLastPush: (when: string) => `Letzter Push: ${when}`,
+  agentSyncLastPull: (when: string) => `Letzter Pull: ${when}`,
+  agentSyncNever: 'nie',
+  agentSyncErrorLabel: (code: string) =>
+    ({
+      lease_lost: 'Sperre verloren: ein anderer Lauf hält den Bereich',
+      'sync.storage_unavailable': 'Speicher nicht erreichbar',
+      'sync.read_only': 'nur lesbar',
+      'sync.quota_exceeded': 'Kontingent erschöpft',
+      'sync.too_large': 'Datei zu groß',
+      'sync.stale': 'veraltet',
+      'sync.local_io': 'lokaler Lese-/Schreibfehler',
+      'sync.entry_skipped': 'Eintrag übersprungen',
+    })[code] ?? `Fehler: ${code}`,
   agentStatusDetail: 'Detail',
   agentThinking: 'Überlegungen',
   agentPlanTitle: 'Plan',
@@ -13450,7 +13472,8 @@ const en: PortalMessages = {
   agentTemplateStateDirLabel: 'State directory',
   agentTemplateStateDirHelp:
     'Optional. Absolute path in the container where the agent keeps its state.',
-  agentTemplateStateDirInvalid: 'An absolute path such as /home/node/.codex, or empty.',
+  agentTemplateStateDirInvalid:
+    'An absolute path such as /home/node/.codex outside /workspace, /proc, /sys and /dev, or empty.',
   agentTemplateSpecChangeTitle: 'Change the container definition?',
   agentTemplateSpecChangeBody:
     'This change alters the container definition. Live sessions of this template end with "instance lost" (instance_lost).',
@@ -13560,7 +13583,7 @@ const en: PortalMessages = {
   errorAgentsTimeoutInvalid: 'A timeout is out of range (approval wait 60 to 3500 s).',
   errorAgentsApprovalInvalid: 'Approval must be agent or auto_reject.',
   errorAgentsSyncInvalid:
-    'Invalid sync settings: mode auto, live, interval or start_end, interval 5 to 86400 seconds, UID/GID not negative, state directory an absolute path.',
+    'Invalid sync settings: mode auto, live, interval or start_end, interval 5 to 86400 seconds, UID/GID not negative, state directory an absolute path outside /workspace, /proc, /sys and /dev.',
   errorAgentsFieldInvalid:
     'A name, description, ref, mode or model is too long or has control characters, or the ref begins with "-".',
   errorAgentsTemplateNotUsable: 'A selected agent template is not usable by the owner.',
@@ -13639,6 +13662,27 @@ const en: PortalMessages = {
   agentStartVaultHint: 'Only entries granted to the template are passed on.',
   errorAgentsConfigOptionInvalid: 'The agent refused the setting or its value.',
   agentStatusContext: 'Context',
+  agentSyncTitle: 'Sync of the file root',
+  agentSyncDirect: 'direct',
+  agentSyncRelay: 'via the gateway',
+  agentSyncPaused: 'paused',
+  agentSyncRtt: (ms: number) => `${ms} ms`,
+  agentSyncPending: (n: number) => `${n} pending`,
+  agentSyncConflicts: (n: number) => (n === 1 ? '1 conflict' : `${n} conflicts`),
+  agentSyncLastPush: (when: string) => `Last push: ${when}`,
+  agentSyncLastPull: (when: string) => `Last pull: ${when}`,
+  agentSyncNever: 'never',
+  agentSyncErrorLabel: (code: string) =>
+    ({
+      lease_lost: 'Lease lost: another run holds the area',
+      'sync.storage_unavailable': 'storage unreachable',
+      'sync.read_only': 'read-only',
+      'sync.quota_exceeded': 'quota exceeded',
+      'sync.too_large': 'file too large',
+      'sync.stale': 'stale',
+      'sync.local_io': 'local read/write error',
+      'sync.entry_skipped': 'entry skipped',
+    })[code] ?? `Error: ${code}`,
   agentStatusDetail: 'Detail',
   agentThinking: 'Reasoning',
   agentPlanTitle: 'Plan',

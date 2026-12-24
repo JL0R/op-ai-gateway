@@ -262,6 +262,24 @@ export type ChatContentDoc = {
 // approve; the answer to them (postApprovals) starts a continuation run.
 export type ChatRunStatus =
   'running' | 'completed' | 'error' | 'canceled' | 'interrupted' | 'awaiting_approval';
+// The sync state of one file root of an agent chat's live instance (GET
+// /api/portal/chats/{id}/sync, chatSyncState in agent_chat_endpoints.go): its sync mode, whether
+// the instance reaches the storage server directly or through the gateway's relay, the round
+// trip in ms, the local changes not pushed yet, the last push and pull, the conflict copies made,
+// whether sync is paused, and the last error code ("" when none).
+export type ChatSyncState = {
+  root: string;
+  mode: string;
+  path: string;
+  rtt_ms: number;
+  pending_local: number;
+  last_push: string | null;
+  last_pull: string | null;
+  conflicts: number;
+  paused: boolean;
+  error: string;
+};
+
 export type ActiveChatRun = {
   chat_id: string;
   run_id: string;
@@ -488,5 +506,12 @@ export function chatApi(fetcher: Fetcher) {
       ).then((r) => r.data),
     activeChatRuns: () =>
       request<{ data: ActiveChatRun[] }>(fetcher, '/api/portal/chats/runs/active'),
+    // The sync state per file root of the agent chat's live instance; empty when the chat has no
+    // live session or its instance cannot be asked. Any reader of the chat may call it.
+    chatSync: (chatId: string) =>
+      request<{ data: ChatSyncState[] }>(
+        fetcher,
+        `/api/portal/chats/${encodeURIComponent(chatId)}/sync`,
+      ).then((r) => r.data),
   };
 }

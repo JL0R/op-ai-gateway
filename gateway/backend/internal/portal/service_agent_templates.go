@@ -321,10 +321,22 @@ func agentTemplateSyncFromInput(t *routing.AgentTemplate, in AgentTemplateInput)
 	}
 	t.StateDir = strings.TrimSpace(in.StateDir)
 	if t.StateDir != "" && (!validAgentText(t.StateDir, maxAgentStateDirBytes, false) || !strings.HasPrefix(t.StateDir, "/") ||
-		t.StateDir == "/" || path.Clean(t.StateDir) != t.StateDir || strings.Contains(t.StateDir, "\\")) {
+		t.StateDir == "/" || path.Clean(t.StateDir) != t.StateDir || strings.Contains(t.StateDir, "\\") || reservedStateDir(t.StateDir)) {
 		return ErrAgentSyncInvalid
 	}
 	return nil
+}
+
+// reservedStateDir: a state_dir the ServerAgent refuses to mount the state
+// area at (server-agent wlrt.validStateDir): in /workspace, where the roots
+// are mounted, or in the kernel's file systems.
+func reservedStateDir(dir string) bool {
+	for _, reserved := range []string{AgentWorkspaceDir, "/proc", "/sys", "/dev"} {
+		if dir == reserved || strings.HasPrefix(dir, reserved+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // agentTemplateLimitsFromInput validates the numeric limits and the approval

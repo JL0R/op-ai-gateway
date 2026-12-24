@@ -36,8 +36,9 @@ export type AgentChatApi = Pick<
   | 'setAgentSessionConfig'
   | 'cancelChatRun'
 > &
-  // Finds the portal run of a turn this tab did not start (another tab, a reload).
-  Partial<Pick<PortalApi, 'activeChatRuns'>>;
+  // Finds the portal run of a turn this tab did not start (another tab, a reload); reads the sync
+  // state of the instance's file roots.
+  Partial<Pick<PortalApi, 'activeChatRuns' | 'chatSync'>>;
 
 export type AgentChatSettings = {
   templateId: string;

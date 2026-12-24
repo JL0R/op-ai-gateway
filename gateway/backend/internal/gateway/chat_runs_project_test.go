@@ -402,3 +402,19 @@ func TestReaderGetsNoVoiceTicket(t *testing.T) {
 	// transcription model is configured here.
 	wantCode(t, "the writer's voice ticket", e.do(t, "usr_b", http.MethodPost, "/api/portal/voice-chat-ticket", body), http.StatusBadRequest, "portal.voice_chat_asr_unavailable")
 }
+
+// TestSharedAgentChatSyncForReaders: the sync state of a shared agent chat is
+// readable by every project member who reads the chat, and by no one else.
+func TestSharedAgentChatSyncForReaders(t *testing.T) {
+	e := newSharedRunEnv(t, func(int, inference.Request) provider.Response { return provider.Response{Text: "ok"} })
+	chatID := e.chat(t, true, `{"agent_template_id":"atpl_x"}`)
+	for _, who := range []string{"usr_a", "usr_b", "usr_r"} {
+		rec := e.do(t, who, http.MethodGet, "/api/portal/chats/"+chatID+"/sync", "")
+		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"data":[]}` {
+			t.Fatalf("%s reads the sync state = %d %s", who, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := e.do(t, "usr_s", http.MethodGet, "/api/portal/chats/"+chatID+"/sync", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("a non-member reads the sync state = %d %s", rec.Code, rec.Body.String())
+	}
+}

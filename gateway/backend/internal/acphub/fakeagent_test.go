@@ -334,6 +334,9 @@ type fakeRelay struct {
 	dialed    chan *fakeAgent
 	dialTries chan struct{}
 
+	// dialErr, when set, is every Dial's answer.
+	dialErr error
+
 	// boot is the boot id every Dial returns ("" as from a router before 0.39.0), unless
 	// bootFor names one for dial n (1-based).
 	boot    string
@@ -372,6 +375,11 @@ func (r *fakeRelay) Dial(ctx context.Context, containerID, instanceKey string, s
 		r.failDials--
 		r.mu.Unlock()
 		return nil, "", errDialRefused
+	}
+	if r.dialErr != nil {
+		err := r.dialErr
+		r.mu.Unlock()
+		return nil, "", err
 	}
 	if spec.Build != nil {
 		// Like the router: a lazy spec is built only for an instance that is not

@@ -74,10 +74,17 @@ func (st *fakeStore) onNextBatchGet(fn func()) {
 
 func newStore(t *testing.T) *fakeStore {
 	t.Helper()
+	return newStoreWith(t, false)
+}
+
+// newStoreWith is newStore for an exclusive area when exclusive is set:
+// every append needs the current lease's epoch.
+func newStoreWith(t *testing.T, exclusive bool) *fakeStore {
+	t.Helper()
 	svc := areastore.New(t.TempDir(), time.Now)
 	t.Cleanup(func() { _ = svc.Close() })
 	svc.SetHeartbeat(20 * time.Millisecond)
-	grant := transfer.AreaGrant{AreaID: testArea}
+	grant := transfer.AreaGrant{AreaID: testArea, Exclusive: exclusive}
 	for _, k := range []struct{ secret, access string }{{testRW, "rw"}, {testRO, "ro"}} {
 		sum := sha256.Sum256([]byte(k.secret))
 		grant.Keys = append(grant.Keys, transfer.AreaKey{SecretSHA256: hex.EncodeToString(sum[:]), Access: k.access})

@@ -51,6 +51,9 @@ func (s *Server) newAgentHubDeps() acphub.Deps {
 		AreaKeySessions: func(ctx context.Context) ([]string, error) {
 			return s.Portal.AgentSessionsWithAreaKeys(ctx)
 		},
+		StateArea: func(ctx context.Context, sessionID string) (bool, error) {
+			return s.Portal.AgentSessionHasStateArea(ctx, sessionID)
+		},
 		Logger: slog.Default(),
 	}
 }

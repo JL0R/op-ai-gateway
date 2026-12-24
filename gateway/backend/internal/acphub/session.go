@@ -14,6 +14,7 @@ import (
 	"op-ai-gateway/internal/storeerr"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -48,6 +49,10 @@ type session struct {
 	templateID  string
 	tpl         routing.AgentTemplate
 	containerID string
+	// instanceDropped: a definition change is about to drop the session's instance
+	// (DropContainerInstances); its relay EOF re-creates the instance when the session
+	// has a state area. Cleared once a recovery made the session ready again.
+	instanceDropped atomic.Bool
 
 	// The mailbox is unbounded, so posting never blocks: the ACP consumer hands work over
 	// without waiting even while the session goroutine is busy with slow storage. Its size
@@ -391,9 +396,11 @@ func (s *session) probeTail(ctx context.Context, key string) (Tail, error) {
 
 // classifyEOF probes the router after the relay to the process boot ended (ADR-179):
 //   - another process answered: the ServerAgent restarted and its adoption removed the
-//     instance, instance_lost;
+//     instance, instance_lost -- unless the session keeps its state in a state area, then
+//     the instance is re-created and the session reloaded (instanceLost);
 //   - the same process, the instance removed (its retained tail or a 404):
-//     instance_crashed with the tail's last line;
+//     instance_crashed with the tail's last line -- or, for an instance a definition
+//     change dropped, like a lost one (instanceRemoved);
 //   - the same process, the instance still running: the router may not have removed a
 //     crashing instance yet, so it is probed once more after relayReprobeDelay. Removed by
 //     then, it is instance_crashed with that answer's line; another process's answer is
@@ -411,9 +418,9 @@ func (s *session) classifyEOF(gen int, boot, key string) {
 	case probeNone:
 		s.post(func() { s.enterLiveRecovery(gen, boot) })
 	case probeRestarted:
-		s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
+		s.instanceLost(gen)
 	case probeCrashed:
-		s.postRelayEnd(gen, routing.AgentEndInstanceCrashed, crashDetail(t, err))
+		s.instanceRemoved(gen, t, err)
 	case probeLive:
 		select {
 		case <-s.h.d.After(relayReprobeDelay):
@@ -427,15 +434,52 @@ func (s *session) classifyEOF(gen int, boot, key string) {
 		switch classifyProbe(boot, t2, err2) {
 		case probeRestarted:
 			// The ServerAgent restarted meanwhile, and its adoption removed the instance.
-			s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
+			s.instanceLost(gen)
 		case probeCrashed:
-			s.postRelayEnd(gen, routing.AgentEndInstanceCrashed, crashDetail(t2, err2))
+			s.instanceRemoved(gen, t2, err2)
 		case probeLive:
 			s.stillLive(gen, boot, crashDetail(t2, err2))
 		case probeNone: // the first answer's line
 			s.stillLive(gen, boot, crashDetail(t, err))
 		}
 	}
+}
+
+// hasStateArea reports whether the session survives the loss of its instance: its
+// template has a state_dir and the session keeps its agent state in a state area
+// (Deps.StateArea). A lookup that fails counts as none. Off the session goroutine.
+func (s *session) hasStateArea(ctx context.Context) bool {
+	if s.tpl.StateDir == "" || s.h.d.StateArea == nil {
+		return false
+	}
+	ok, err := s.h.d.StateArea(ctx, s.id)
+	if err != nil {
+		s.h.log.Warn("acphub: state area of a session whose instance is lost", "session", s.id, "err", err)
+		return false
+	}
+	return ok
+}
+
+// instanceLost goes on with a session whose instance is gone with its agent process (a
+// ServerAgent restart) or dropped by a definition change: with a state area the instance
+// is re-created with the same environment and areas and the agent session reloaded
+// (enterStateRecovery), else the session ends instance_lost. Off the session goroutine.
+func (s *session) instanceLost(gen int) {
+	if s.hasStateArea(s.ctx) {
+		s.post(func() { s.enterStateRecovery(gen) })
+		return
+	}
+	s.postRelayEnd(gen, routing.AgentEndInstanceLost, "")
+}
+
+// instanceRemoved goes on with a session whose instance the same agent process removed:
+// one a definition change dropped (instanceDropped) counts as lost, any other crashed.
+func (s *session) instanceRemoved(gen int, t Tail, err error) {
+	if s.instanceDropped.Load() {
+		s.instanceLost(gen)
+		return
+	}
+	s.postRelayEnd(gen, routing.AgentEndInstanceCrashed, crashDetail(t, err))
 }
 
 // stillLive goes on with a session whose relay ended while its instance kept running: a
@@ -473,12 +517,29 @@ func (s *session) postRelayEnd(gen int, reason, detail string) {
 // first EOF of a recovery: a relay that ends again during the reattach does not extend it.
 // The frontends stay attached and the run token stays. Session goroutine only.
 func (s *session) enterLiveRecovery(gen int, boot string) {
+	s.enterRecovery(gen, boot, false, detailUnreachableAtStart)
+}
+
+// enterStateRecovery is enterLiveRecovery for a session with a state area whose instance
+// is lost: recoverLive dials again without probing, accepting any agent process, so the
+// router creates the instance anew with the session's environment and areas (the state
+// area holds the agent's thread), and reattach reloads the agent session. A session whose
+// start never finished has nothing to reload and ends instance_lost. Session goroutine
+// only.
+func (s *session) enterStateRecovery(gen int) {
+	s.enterRecovery(gen, "", true, "")
+}
+
+// enterRecovery is the common part of enterLiveRecovery and enterStateRecovery: recreate
+// makes the recovery create the instance anew; notReady is the instance_lost detail of a
+// session whose start never finished.
+func (s *session) enterRecovery(gen int, boot string, recreate bool, notReady string) {
 	if s.ending || gen != s.relayGen {
 		return
 	}
 	if !s.ready && !s.liveRecovery {
 		// The start never finished: there is no agent session to reload.
-		s.end(routing.AgentEndInstanceLost, detailUnreachableAtStart)
+		s.end(routing.AgentEndInstanceLost, notReady)
 		return
 	}
 	if !s.liveRecovery {
@@ -494,7 +555,7 @@ func (s *session) enterLiveRecovery(gen int, boot string) {
 	}
 	s.save()
 	s.notifyState()
-	go s.recoverLive(gen, boot, s.row, s.recoverUntil)
+	go s.recoverLive(gen, boot, recreate, s.row, s.recoverUntil)
 }
 
 // interruptTurn ends the running turn, lost with the relay: its pending requests are
@@ -542,6 +603,10 @@ func (s *session) setup(row routing.AgentSession) {
 	rwc, boot, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, spec)
 	if err != nil {
 		s.h.log.Warn("acphub: open agent relay", "session", s.id, "err", err)
+		if errors.Is(err, ErrStateAreaLeased) {
+			s.postEnd(routing.AgentEndAgentError, detailStateAreaLeased)
+			return
+		}
 		s.postEnd(routing.AgentEndInstanceCrashed, "the agent instance could not be reached")
 		return
 	}

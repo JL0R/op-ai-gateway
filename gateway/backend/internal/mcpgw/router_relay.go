@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // The raw relay of an agent container (agent workloads): the same router
@@ -120,6 +121,55 @@ func InstanceLastStderr(ctx context.Context, target RouterTarget, instanceKey st
 		return LastStderr{BootID: boot}, fmt.Errorf("mcpgw: the last-stderr answer: %w", err)
 	}
 	return LastStderr{Text: body.Text, Truncated: body.Truncated, Live: body.Live, BootID: boot}, nil
+}
+
+// AreaSyncState is one area working copy of an agent instance as the router
+// reports it (server-agent wlrt.AreaSyncState): its root ("" with Kind
+// "state" for the session's state area), the effective sync mode, the path
+// it reaches the area by ("direct" or "relay"), the measured round-trip
+// time, the local changes not pushed yet, the last push and pull (nil before
+// the first), the conflict copies made, whether no target can be reached
+// and the problem code the last operation reported.
+type AreaSyncState struct {
+	Root         string     `json:"root"`
+	Kind         string     `json:"kind,omitempty"`
+	Mode         string     `json:"mode"`
+	Path         string     `json:"path"`
+	RTTMillis    int        `json:"rtt_ms"`
+	PendingLocal int        `json:"pending_local"`
+	LastPush     *time.Time `json:"last_push"`
+	LastPull     *time.Time `json:"last_pull"`
+	Conflicts    int        `json:"conflicts"`
+	Paused       bool       `json:"paused"`
+	Error        string     `json:"error"`
+}
+
+// InstanceAreaStates sends GET <target>/u/<instanceKey>/areas: the sync state
+// of the instance's area working copies (empty without areas). An instance
+// the router does not know is ErrInstanceNotFound; a 503 or no answer is an
+// *UnavailableError.
+func InstanceAreaStates(ctx context.Context, target RouterTarget, instanceKey string) ([]AreaSyncState, error) {
+	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey + "/areas"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, boot, err := doInstanceRequest(ctx, target, req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return nil, &routerError{status: res.StatusCode, bootID: boot}
+	}
+	var states []AreaSyncState
+	if err := json.NewDecoder(io.LimitReader(res.Body, maxInstanceAnswerBody)).Decode(&states); err != nil {
+		return nil, fmt.Errorf("mcpgw: the areas answer: %w", err)
+	}
+	if states == nil {
+		states = []AreaSyncState{}
+	}
+	return states, nil
 }
 
 // MaskValue is one vault value to mask and the name its placeholder carries.

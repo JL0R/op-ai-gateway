@@ -15,7 +15,8 @@ import (
 // purged from the storage server.
 const fileAreaPurgeWindow = 7 * 24 * time.Hour
 
-// SweepFileAreas soft-deletes the areas whose user, project, chat or group is gone and
+// SweepFileAreas soft-deletes the areas whose user, project, chat or group is gone (for an
+// agent session's state area: whose session or its chat is gone) and
 // purges those soft-deleted at least seven days ago: purge removes the data on the
 // storage server, then the row goes and the server's document is pushed. A failing
 // purge keeps the row for the next run; the sweep carries on and returns the
@@ -85,10 +86,13 @@ func (s *Service) purgeFileArea(ctx context.Context, a *store.FileArea, purge fu
 }
 
 // areaOrphaned reports whether the user or project, chat or group an area
-// belongs to is gone; a soft-deleted project is gone. A failed read is an
-// error, never "gone".
+// belongs to is gone; a soft-deleted project is gone. A session's state area
+// is orphaned once the session row or its chat is gone (deleting a chat
+// deletes its sessions). A failed read is an error, never "gone".
 func (s *Service) areaOrphaned(ctx context.Context, ownerKind, ownerID, scope, scopeRef string) (bool, error) {
 	switch ownerKind {
+	case AreaOwnerSession:
+		return s.agentSessionGone(ctx, ownerID)
 	case AreaOwnerUser:
 		if s.users != nil {
 			_, err := s.users.UserByID(ctx, ownerID)
@@ -125,6 +129,23 @@ func (s *Service) areaOrphaned(ctx context.Context, ownerKind, ownerID, scope, s
 		return lookupGone(err)
 	}
 	return false, nil
+}
+
+// agentSessionGone reports whether agent session id, or the chat it is bound
+// to, is gone. Without a routes or chats store nothing is gone.
+func (s *Service) agentSessionGone(ctx context.Context, id string) (bool, error) {
+	if s.routes == nil || s.chats == nil {
+		return false, nil
+	}
+	sess, err := s.routes.AgentSessionByID(ctx, id)
+	if gone, err := lookupGone(err); gone || err != nil {
+		return gone, err
+	}
+	if sess.ChatID == "" {
+		return true, nil
+	}
+	_, err = s.chats.ChatOwner(ctx, sess.ChatID)
+	return lookupGone(err)
 }
 
 // lookupGone maps the error of an owner lookup: not found is gone, any other

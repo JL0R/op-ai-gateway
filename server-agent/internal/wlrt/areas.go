@@ -75,6 +75,10 @@ const (
 const (
 	ReasonAreaSyncFailed = "area_sync_failed"
 	ReasonMountRefused   = "mount_refused"
+	// ReasonAreaLeased: the instance's state area is leased by another live
+	// holder (another run of the session elsewhere); the start is refused
+	// rather than writing beside it.
+	ReasonAreaLeased = "area_leased"
 )
 
 // codeChownFailed is logged once when the working trees cannot be given the
@@ -105,6 +109,13 @@ var (
 const (
 	codeFinalPushFailed   = "sync.final_push_failed"
 	ReasonFinalPushFailed = "final_push_failed"
+)
+
+// The lease of a state area: renewed every areaLeaseRenew for areaLeaseTTL
+// (spec §6.6; variables for tests).
+var (
+	areaLeaseTTL   = areasync.LeaseTTL
+	areaLeaseRenew = areasync.LeaseRenewEvery
 )
 
 // areaPullWindow bounds the retries of a working copy's first pull while the
@@ -139,7 +150,23 @@ type InstanceArea struct {
 	// workspace_uid and workspace_gid).
 	WorkspaceUID int `json:"workspace_uid"`
 	WorkspaceGID int `json:"workspace_gid"`
+	// Kind is "" for a visible root and AreaKindState for the session's
+	// hidden state area: it has no Root, is mounted at MountPath (the
+	// template's state_dir) and is exclusive, written under the lease of
+	// LeaseHolder (stable across a restart of this agent, so the next run of
+	// the session takes the lease over).
+	Kind        string `json:"kind,omitempty"`
+	MountPath   string `json:"mount_path,omitempty"`
+	LeaseHolder string `json:"lease_holder,omitempty"`
 }
+
+// AreaKindState is the kind of an agent session's state area (the agent's
+// own home, for example CODEX_HOME): hidden, exclusive, one per instance.
+const AreaKindState = "state"
+
+// maxLeaseHolder bounds a state area's lease holder (the storage server's
+// limit).
+const maxLeaseHolder = 256
 
 // AreaTarget is one direct way to an area's storage server listener.
 type AreaTarget struct {
@@ -201,25 +228,49 @@ func parseInstanceAreas(h string) ([]InstanceArea, bool) {
 	return areas, validInstanceAreas(areas)
 }
 
-// validInstanceAreas checks every area and that ids and roots are unique.
+// validInstanceAreas checks every area, that ids and roots are unique and
+// that there is at most one state area.
 func validInstanceAreas(areas []InstanceArea) bool {
 	if len(areas) > maxInstanceAreas {
 		return false
 	}
 	ids, roots := map[string]bool{}, map[string]bool{}
+	states := 0
 	for _, a := range areas {
-		if !validInstanceArea(a) || ids[a.AreaID] || roots[a.Root] {
+		if !validInstanceArea(a) || ids[a.AreaID] {
 			return false
 		}
-		ids[a.AreaID], roots[a.Root] = true, true
+		ids[a.AreaID] = true
+		if a.Kind == AreaKindState {
+			states++
+			continue
+		}
+		if roots[a.Root] {
+			return false
+		}
+		roots[a.Root] = true
 	}
-	return true
+	return states <= 1
+}
+
+// validAreaKind checks what depends on the kind: a visible root has a root
+// and neither mount path nor lease holder; the state area has no root, a
+// valid state directory, a lease holder and read-write access.
+func validAreaKind(a InstanceArea) bool {
+	switch a.Kind {
+	case "":
+		return validAreaRoot(a.Root) && a.MountPath == "" && a.LeaseHolder == ""
+	case AreaKindState:
+		return a.Root == "" && validStateDir(a.MountPath) && a.Access == areaAccessRW &&
+			a.LeaseHolder != "" && len(a.LeaseHolder) <= maxLeaseHolder && printableASCII(a.LeaseHolder)
+	}
+	return false
 }
 
 func validInstanceArea(a InstanceArea) bool {
 	dek, err := base64.StdEncoding.DecodeString(a.DEK)
 	switch {
-	case !areaIDRe.MatchString(a.AreaID), !validAreaRoot(a.Root), err != nil, len(dek) != 32:
+	case !areaIDRe.MatchString(a.AreaID), !validAreaKind(a), err != nil, len(dek) != 32:
 		return false
 	case a.Access != areaAccessRW && a.Access != areaAccessRO:
 		return false
@@ -261,6 +312,21 @@ func validAreaRoot(root string) bool {
 	return true
 }
 
+// validStateDir: where a state area may be mounted in the container (the
+// template's state_dir): a valid absolute path that is not "/" and lies
+// neither in /workspace (the roots' mounts) nor in the kernel's file systems.
+func validStateDir(p string) bool {
+	if !validAreaRoot(p) {
+		return false
+	}
+	for _, reserved := range []string{workspaceDir, "/proc", "/sys", "/dev"} {
+		if p == reserved || strings.HasPrefix(p, reserved+"/") {
+			return false
+		}
+	}
+	return true
+}
+
 // validRelayPath: the gateway relay's path, joined to the agent's own
 // gateway URL (never a URL of its own, so the bearer only ever goes to the
 // configured gateway).
@@ -296,7 +362,10 @@ func printableASCII(s string) bool {
 type areaRegistry struct {
 	mu      sync.Mutex
 	created map[string]bool
-	open    map[*instanceAreas]bool
+	// stateTargets: the one container path each state area's work/
+	// directory may be mounted at (its state_dir).
+	stateTargets map[string]string
+	open         map[*instanceAreas]bool
 }
 
 func (g *areaRegistry) addCreated(dir string) {
@@ -308,10 +377,29 @@ func (g *areaRegistry) addCreated(dir string) {
 	g.created[dir] = true
 }
 
+// addState records dir as created, mounted at target only.
+func (g *areaRegistry) addState(dir, target string) {
+	g.addCreated(dir)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stateTargets == nil {
+		g.stateTargets = map[string]string{}
+	}
+	g.stateTargets[dir] = target
+}
+
 func (g *areaRegistry) isCreated(dir string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.created[dir]
+}
+
+// stateTarget is the state_dir dir may be mounted at; "" when dir is no
+// state area's.
+func (g *areaRegistry) stateTarget(dir string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stateTargets[dir]
 }
 
 // forgetBelow drops every created directory below dir.
@@ -322,6 +410,7 @@ func (g *areaRegistry) forgetBelow(dir string) {
 	for d := range g.created {
 		if strings.HasPrefix(d, prefix) {
 			delete(g.created, d)
+			delete(g.stateTargets, d)
 		}
 	}
 }
@@ -389,7 +478,12 @@ func (g *areaRegistry) pendingSets() []*instanceAreas {
 type instanceAreas struct {
 	iid, parent, key string
 	copies           []*areasync.Copy
-	mounts           []docker.Mount
+	// leases (per copy, nil for a shared area) keep the exclusive areas'
+	// leases; roots and kinds name each copy for the sync state.
+	leases []*areasync.LeaseKeeper
+	roots  []string
+	kinds  []string
+	mounts []docker.Mount
 
 	pushMu sync.Mutex // serializes close and abandon
 	done   []bool     // per copy: closed, guarded by pushMu
@@ -449,9 +543,11 @@ func (ia *instanceAreas) isFinished() bool {
 
 // policyMounts is the mount policy (ADR-161 amendment): every mount must be
 // a bind mount of a work/ directory this runtime created itself below
-// AreasDir. Anything else -- a host path such as /etc, a directory under
-// AreasDir the runtime did not create, a path that climbs out -- is refused
-// before Docker is asked.
+// AreasDir, at a target below /workspace -- or, for a state area's
+// directory, at exactly the state_dir it was opened for. Anything else -- a
+// host path such as /etc, a directory under AreasDir the runtime did not
+// create, a path that climbs out, a state directory mounted elsewhere -- is
+// refused before Docker is asked.
 func (r *Runtime) policyMounts(mounts []docker.Mount) error {
 	if len(mounts) == 0 {
 		return nil
@@ -466,11 +562,23 @@ func (r *Runtime) policyMounts(mounts []docker.Mount) error {
 		rel, err := filepath.Rel(root, src)
 		if m.Type != docker.MountTypeBind || src != m.Source || err != nil || rel == "." || rel == ".." ||
 			strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) || !r.areas.isCreated(src) ||
-			!strings.HasPrefix(m.Target, workspaceDir+"/") || path.Clean(m.Target) != m.Target {
+			!r.mountTargetAllowed(src, m.Target) {
 			return startRefusal{ReasonMountRefused}
 		}
 	}
 	return nil
+}
+
+// mountTargetAllowed: a root's tree mounts below /workspace, a state area's
+// tree at its own state_dir only.
+func (r *Runtime) mountTargetAllowed(src, target string) bool {
+	if path.Clean(target) != target {
+		return false
+	}
+	if want := r.areas.stateTarget(src); want != "" {
+		return target == want && validStateDir(target)
+	}
+	return strings.HasPrefix(target, workspaceDir+"/")
 }
 
 // startRefusal is a start the runtime refused itself; reason is reported
@@ -491,18 +599,22 @@ func (r *Runtime) openAreas(ctx context.Context, iid, parent, key string, areas 
 	ia := &instanceAreas{iid: iid, parent: parent, key: key}
 	owner := r.areaOwner(iid, areas)
 	for _, a := range areas {
-		cp, mount, err := r.openArea(ctx, iid, a, areas, owner)
+		oc, err := r.openArea(ctx, iid, a, areas, owner)
 		if err != nil {
-			slog.Warn("workload: area working copy could not be opened", "instance", iid, "area", a.AreaID, "code", areaErrorCode(err, cp))
-			if cp != nil {
-				_ = cp.Abort()
-			}
+			slog.Warn("workload: area working copy could not be opened", "instance", iid, "area", a.AreaID, "code", areaErrorCode(err, oc.cp))
+			oc.abort()
 			ia.done = make([]bool, len(ia.copies))
 			ia.abandon()
+			if errors.Is(err, areaclient.ErrLeased) {
+				return nil, startRefusal{ReasonAreaLeased}
+			}
 			return nil, startRefusal{ReasonAreaSyncFailed}
 		}
-		ia.copies = append(ia.copies, cp)
-		ia.mounts = append(ia.mounts, mount)
+		ia.copies = append(ia.copies, oc.cp)
+		ia.leases = append(ia.leases, oc.lease)
+		ia.roots = append(ia.roots, a.Root)
+		ia.kinds = append(ia.kinds, a.Kind)
+		ia.mounts = append(ia.mounts, oc.mount)
 	}
 	ia.done = make([]bool, len(ia.copies))
 	sort.Slice(ia.mounts, func(i, j int) bool { return ia.mounts[i].Target < ia.mounts[j].Target })
@@ -520,6 +632,24 @@ func (r *Runtime) openAreas(ctx context.Context, iid, parent, key string, areas 
 	return ia, nil
 }
 
+// openedCopy is one area's working copy as openArea opened it: the copy, the
+// lease keeper of an exclusive (state) area, and its mount.
+type openedCopy struct {
+	cp    *areasync.Copy
+	lease *areasync.LeaseKeeper
+	mount docker.Mount
+}
+
+// abort closes what a failed openArea left open, without a push.
+func (oc openedCopy) abort() {
+	if oc.lease != nil {
+		oc.lease.Stop()
+	}
+	if oc.cp != nil {
+		_ = oc.cp.Abort()
+	}
+}
+
 // areaErrorCode names a failure without a path or secret.
 func areaErrorCode(err error, cp *areasync.Copy) string {
 	if cp != nil {
@@ -529,6 +659,9 @@ func areaErrorCode(err error, cp *areasync.Copy) string {
 	}
 	if errors.Is(err, areasync.ErrSpec) {
 		return "sync.invalid_spec"
+	}
+	if errors.Is(err, areaclient.ErrLeased) {
+		return ReasonAreaLeased
 	}
 	return areasync.CodeLocalIO
 }
@@ -562,28 +695,38 @@ func (r *Runtime) areaOwner(iid string, areas []InstanceArea) *areasync.Owner {
 }
 
 // openArea opens and pulls one area's working copy in
-// <AreasDir>/<iid>/<area id>/ and returns it with its mount.
-func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all []InstanceArea, owner *areasync.Owner) (*areasync.Copy, docker.Mount, error) {
+// <AreasDir>/<iid>/<area id>/ and returns it with its mount. A state area's
+// lease is acquired (or taken over from an earlier run of the same holder)
+// before the pull, and its epoch fences every append of the copy.
+func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all []InstanceArea, owner *areasync.Owner) (openedCopy, error) {
 	dir := filepath.Join(r.o.AreasDir, iid, a.AreaID)
 	work := filepath.Join(dir, "work")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, docker.Mount{}, err
+		return openedCopy{}, err
 	}
 	if err := os.Mkdir(work, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, docker.Mount{}, err
+		return openedCopy{}, err
 	}
 	if fi, err := os.Lstat(work); err != nil || !fi.IsDir() {
-		return nil, docker.Mount{}, errors.New("wlrt: the working tree is not a directory")
+		return openedCopy{}, errors.New("wlrt: the working tree is not a directory")
 	}
 	dek, _ := base64.StdEncoding.DecodeString(a.DEK)
 	keys, err := areacrypt.Derive(a.AreaID, dek)
 	if err != nil {
-		return nil, docker.Mount{}, err
+		return openedCopy{}, err
 	}
 	spec := areasync.Spec{
 		AreaID: a.AreaID, Root: a.Root, ReadOnly: a.Access == areaAccessRO, Keys: keys,
-		Mode: a.Mode, IntervalSeconds: a.IntervalSeconds, Writer: a.Writer,
-		Exclude: nestedRoots(a.Root, all), Owner: owner,
+		Mode: a.Mode, IntervalSeconds: a.IntervalSeconds, Writer: a.Writer, Owner: owner,
+	}
+	target := workspaceDir + a.Root
+	var oc openedCopy
+	if a.Kind == AreaKindState {
+		target = a.MountPath
+		oc.lease = areasync.NewLeaseKeeper(a.LeaseHolder, areaLeaseTTL, areaLeaseRenew)
+		spec.Epoch = oc.lease.Epoch
+	} else {
+		spec.Exclude = nestedRoots(a.Root, all)
 	}
 	if spec.Writer == "" {
 		spec.Writer = "agent"
@@ -594,29 +737,43 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 	if relay, ok := r.relayTarget(a); ok {
 		spec.Relay, spec.RelayClient = []areaclient.Target{relay}, noRedirectClient(r.o.GatewayClient)
 	}
-	cp, err := areasync.Open(dir, spec, r.o.Now)
-	if err != nil {
-		return nil, docker.Mount{}, err
+	if oc.cp, err = areasync.Open(dir, spec, r.o.Now); err != nil {
+		return oc, err
 	}
-	if err := firstPull(ctx, cp); err != nil {
-		return cp, docker.Mount{}, err
+	if oc.lease != nil {
+		oc.lease.OnLost = func() {
+			oc.cp.LeaseLost()
+			slog.Warn("workload: the lease of an instance's state area was lost: it pushes no more", "instance", iid, "code", areasync.CodeLeaseLost)
+		}
+		if err := retryUnavailable(ctx, func() error { return oc.lease.Start(ctx, oc.cp) }); err != nil {
+			return oc, err
+		}
+	}
+	if err := retryUnavailable(ctx, func() error { return oc.cp.Pull(ctx) }); err != nil {
+		return oc, err
 	}
 	if owner != nil {
 		chownTree(work, owner)
 	}
-	r.areas.addCreated(work)
-	return cp, docker.Mount{Type: docker.MountTypeBind, Source: work, Target: workspaceDir + a.Root, ReadOnly: spec.ReadOnly}, nil
+	if a.Kind == AreaKindState {
+		r.areas.addState(work, target)
+	} else {
+		r.areas.addCreated(work)
+	}
+	oc.mount = docker.Mount{Type: docker.MountTypeBind, Source: work, Target: target, ReadOnly: spec.ReadOnly}
+	return oc, nil
 }
 
-// firstPull pulls cp, retrying within areaPullWindow while the area is
-// unavailable (areaclient.ErrUnavailable: a refused key the storage server
-// does not know yet, or no way through right now). Any other error, and the
-// last one once the window is over, is returned.
-func firstPull(ctx context.Context, cp *areasync.Copy) error {
+// retryUnavailable runs op (the first pull of a copy, or its lease
+// acquire), retrying within areaPullWindow while the area is unavailable
+// (areaclient.ErrUnavailable: a refused key the storage server does not know
+// yet, or no way through right now). Any other error, and the last one once
+// the window is over, is returned.
+func retryUnavailable(ctx context.Context, op func() error) error {
 	deadline := time.Now().Add(areaPullWindow)
 	wait := areaPullFirstWait
 	for {
-		err := cp.Pull(ctx)
+		err := op()
 		if err == nil || !errors.Is(err, areaclient.ErrUnavailable) || time.Now().Add(wait).After(deadline) {
 			return err
 		}
@@ -658,6 +815,9 @@ func noRedirectClient(c *http.Client) *http.Client {
 func nestedRoots(root string, all []InstanceArea) []string {
 	var out []string
 	for _, b := range all {
+		if b.Kind != "" {
+			continue // the state area is mounted outside /workspace
+		}
 		if rest, ok := strings.CutPrefix(b.Root, root+"/"); ok {
 			out = append(out, "/"+rest)
 		}
@@ -700,6 +860,12 @@ func (ia *instanceAreas) close(ctx context.Context) bool {
 			continue
 		}
 		ia.done[i] = true
+		if l := ia.lease(i); l != nil {
+			// After the final push: the next run acquires it afresh.
+			if err := l.Release(ctx); err != nil {
+				slog.Info("workload: the lease of an instance's state area was not released; it runs out", "instance", ia.iid, "code", areasync.CodeStorageUnavailable)
+			}
+		}
 	}
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
@@ -708,8 +874,27 @@ func (ia *instanceAreas) close(ctx context.Context) bool {
 	return all
 }
 
+// lease is copy i's lease keeper, nil for a shared area.
+func (ia *instanceAreas) lease(i int) *areasync.LeaseKeeper {
+	if i < len(ia.leases) {
+		return ia.leases[i]
+	}
+	return nil
+}
+
+// stopLeases ends the renewal of every lease still kept, without releasing
+// it: copies that could not push keep their lease until it runs out, and a
+// later run of the same holder takes it over.
+func (ia *instanceAreas) stopLeases() {
+	for _, l := range ia.leases {
+		if l != nil {
+			l.Stop()
+		}
+	}
+}
+
 // abandon closes every copy not closed yet without a push: what it held
-// stays in the working tree only.
+// stays in the working tree only. Their leases are not released.
 func (ia *instanceAreas) abandon() {
 	ia.pushMu.Lock()
 	defer ia.pushMu.Unlock()
@@ -719,6 +904,7 @@ func (ia *instanceAreas) abandon() {
 			ia.done[i] = true
 		}
 	}
+	ia.stopLeases()
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
 	ia.finished, ia.failed = true, false
@@ -853,6 +1039,9 @@ func (r *Runtime) closeAllAreas() {
 		})
 	}
 	wg.Wait()
+	for _, ia := range sets {
+		ia.stopLeases()
+	}
 }
 
 // stopOrKill stops container id with grace, or kills it when the stop
@@ -979,4 +1168,76 @@ func leftoverAreaDirs(dir string) []string {
 		}
 	}
 	return out
+}
+
+// ---- the sync state (GET /c/<id>/u/<key>/areas) ----
+
+// AreaSyncState is one working copy's sync state as the router answers it:
+// its root ("" with Kind state for the state area), the effective mode, the
+// path it reached the area by (direct or relay), the measured round-trip
+// time, the local changes not pushed yet, the last push and pull (null
+// before the first), the conflict copies made, whether no target can be
+// reached (paused) and the problem the last operation reported. It carries
+// no name or path of the area's content.
+type AreaSyncState struct {
+	Root         string     `json:"root"`
+	Kind         string     `json:"kind,omitempty"`
+	Mode         string     `json:"mode"`
+	Path         string     `json:"path"`
+	RTTMillis    int        `json:"rtt_ms"`
+	PendingLocal int        `json:"pending_local"`
+	LastPush     *time.Time `json:"last_push"`
+	LastPull     *time.Time `json:"last_pull"`
+	Conflicts    int        `json:"conflicts"`
+	Paused       bool       `json:"paused"`
+	Error        string     `json:"error"`
+}
+
+// states lists the sync state of every copy of the set, in the order the
+// gateway sent the areas.
+func (ia *instanceAreas) states() []AreaSyncState {
+	out := make([]AreaSyncState, 0, len(ia.copies))
+	for i, cp := range ia.copies {
+		st := cp.State()
+		out = append(out, AreaSyncState{
+			Root: ia.roots[i], Kind: ia.kinds[i], Mode: st.Mode, Path: st.Path, RTTMillis: st.RTTMillis,
+			PendingLocal: st.PendingLocal, LastPush: timeOrNil(st.LastPush), LastPull: timeOrNil(st.LastPull),
+			Conflicts: st.Conflicts, Paused: st.Paused, Error: st.Error,
+		})
+	}
+	return out
+}
+
+func timeOrNil(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
+
+// InstanceAreaStates is the sync state of the working copies of instance
+// key of container id: empty for an instance without areas (or whose
+// copies are still being opened), ErrNotFound when there is no such
+// instance. It never creates an instance.
+func (r *Runtime) InstanceAreaStates(_ context.Context, id, key string) ([]AreaSyncState, error) {
+	iid := InstanceID(id, key)
+	var ia *instanceAreas
+	found := false
+	if !r.call(func() {
+		c := r.ctrs[iid]
+		if c == nil || c.parent != id {
+			return
+		}
+		found, ia = true, c.areaSet
+	}) {
+		return nil, ErrUnavailable{Reason: ReasonAgentOffline}
+	}
+	if !found {
+		return nil, ErrNotFound
+	}
+	if ia == nil {
+		return []AreaSyncState{}, nil
+	}
+	return ia.states(), nil
 }

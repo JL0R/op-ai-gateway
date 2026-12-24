@@ -50,6 +50,14 @@ func (c *Copy) Push(ctx context.Context) (PushResult, error) {
 		c.finish(nil, nil)
 		return PushResult{}, nil
 	}
+	if c.leaseLost.Load() {
+		pending := 0
+		if _, changed, serr := c.scanChanges(); serr == nil {
+			pending = len(changed)
+		}
+		c.finish(ErrLeaseLost, func(s *State) { s.PendingLocal = pending })
+		return PushResult{}, ErrLeaseLost
+	}
 	c.gcEnabled = c.repoGCEnabled()
 	res, pending, err := c.pushLocked(ctx)
 	if errors.Is(err, areaclient.ErrUnavailable) {

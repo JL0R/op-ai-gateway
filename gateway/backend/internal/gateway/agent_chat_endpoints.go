@@ -330,6 +330,100 @@ func (s *Server) answerAgentApprovals(w http.ResponseWriter, r *http.Request, to
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// chatSyncState is one root of GET /api/portal/chats/{id}/sync: the sync state
+// of the agent session's working copy of that root (mode, the path to the
+// area -- direct or relay --, round-trip time, local changes not pushed yet,
+// last push and pull, conflict copies, paused, and the last problem code).
+type chatSyncState struct {
+	Root         string     `json:"root"`
+	Mode         string     `json:"mode"`
+	Path         string     `json:"path"`
+	RTTMillis    int        `json:"rtt_ms"`
+	PendingLocal int        `json:"pending_local"`
+	LastPush     *time.Time `json:"last_push"`
+	LastPull     *time.Time `json:"last_pull"`
+	Conflicts    int        `json:"conflicts"`
+	Paused       bool       `json:"paused"`
+	Error        string     `json:"error"`
+}
+
+// chatSyncTimeout bounds the router call of a sync state read.
+const chatSyncTimeout = 5 * time.Second
+
+// handleChatSync is GET /api/portal/chats/{id}/sync: the sync state per root of
+// the chat's live agent session, {"data":[...]}. Every reader of the chat may
+// call it (the members of a shared project chat included); anyone else gets the
+// chat routes' 404. A chat without a live agent session, a session whose
+// instance is gone or unreachable, and a server whose agent keeps no area
+// working copies answer an empty list. The session's hidden state area is never
+// listed.
+func (s *Server) handleChatSync(w http.ResponseWriter, r *http.Request, chatID string) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok || !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	stored, err := s.Portal.AgentChatSettings(r.Context(), token, chatID)
+	if err != nil {
+		writePortalChatError(w, err)
+		return
+	}
+	data, err := s.chatSyncStates(r.Context(), chatID, stored.AgentSessionID)
+	if err != nil {
+		writePortalChatError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]chatSyncState{"data": data})
+}
+
+// chatSyncStates reads the sync states of session sessionID's instance, when it
+// is the live session bound to chatID.
+func (s *Server) chatSyncStates(ctx context.Context, chatID, sessionID string) ([]chatSyncState, error) {
+	out := []chatSyncState{}
+	if sessionID == "" || s.Routes == nil {
+		return out, nil
+	}
+	sess, err := s.Routes.AgentSessionByID(ctx, sessionID)
+	if isStoreNotFound(err) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if sess.ChatID != chatID || !agentSessionLive(sess) || sess.InstanceKey == "" {
+		return out, nil
+	}
+	tpl, err := s.Routes.AgentTemplateByID(ctx, sess.TemplateID)
+	if isStoreNotFound(err) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, chatSyncTimeout)
+	defer cancel()
+	read := agentRelay{s: s}.AreaStates
+	if s.agentSyncStates != nil {
+		read = s.agentSyncStates
+	}
+	states, err := read(ctx, tpl.ContainerID, sess.InstanceKey)
+	if err != nil {
+		if !errors.Is(err, acphub.ErrInstanceGone) && !errors.Is(err, acphub.ErrRouterUnreachable) && !errors.Is(err, context.DeadlineExceeded) {
+			slog.Warn("agents: read the sync state of a session", "session", sess.ID, "error", err)
+		}
+		return out, nil
+	}
+	for _, st := range states {
+		if st.Kind != "" || st.Root == "" {
+			continue // the hidden state area
+		}
+		out = append(out, chatSyncState{
+			Root: st.Root, Mode: st.Mode, Path: st.Path, RTTMillis: st.RTTMillis, PendingLocal: st.PendingLocal,
+			LastPush: st.LastPush, LastPull: st.LastPull, Conflicts: st.Conflicts, Paused: st.Paused, Error: st.Error,
+		})
+	}
+	return out, nil
+}
+
 // stopAgentChatSession stops the live session of an agent chat before the chat
 // is deleted. A chat that is no agent chat, or whose session ended, is a no-op.
 func (s *Server) stopAgentChatSession(ctx context.Context, token auth.Token, chatID string) error {

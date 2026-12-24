@@ -366,3 +366,18 @@ func TestAgentRelayMaskInstanceMapsErrors(t *testing.T) {
 		t.Fatalf("refused = %v, want ErrRouterUnreachable", err)
 	}
 }
+
+// TestAsAgentErrorAreaLeased: the router's 503 area_leased is the hub's
+// ErrStateAreaLeased and still an ErrAgentUnavailable with its reason; any
+// other 503 is only the latter.
+func TestAsAgentErrorAreaLeased(t *testing.T) {
+	err := asAgentError(&mcpgw.UnavailableError{Reason: "area_leased"})
+	var un *ErrAgentUnavailable
+	if !errors.Is(err, acphub.ErrStateAreaLeased) || !errors.As(err, &un) || un.Reason != "area_leased" {
+		t.Fatalf("area_leased = %v", err)
+	}
+	err = asAgentError(&mcpgw.UnavailableError{Reason: "sync_failed"})
+	if errors.Is(err, acphub.ErrStateAreaLeased) || !errors.As(err, &un) || un.Reason != "sync_failed" {
+		t.Fatalf("sync_failed = %v", err)
+	}
+}

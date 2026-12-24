@@ -109,6 +109,9 @@ var (
 	ErrRouterUnreachable = errors.New("acphub: the agent's router is unreachable")
 	// ErrRelayUnsupported: the server's agent lacks the feature the call needs.
 	ErrRelayUnsupported = errors.New("acphub: the server's agent does not support the call")
+	// ErrStateAreaLeased: the router refused to create the instance because its state
+	// area is leased by another live run of the session.
+	ErrStateAreaLeased = errors.New("acphub: the session's state area is leased by another run")
 )
 
 // Tokens manages the run token of a session. ParentUsable reports whether the session's
@@ -198,6 +201,13 @@ type Deps struct {
 	// instead of instance_crashed. nil, or an undecidable lookup answered false:
 	// instance_crashed.
 	ServerAgentLost func(ctx context.Context, containerID string, since time.Time) bool
+	// StateArea reports whether the session keeps its agent state in a state area
+	// (portal.AgentSessionHasStateArea). A session whose template has a state_dir and
+	// that has one survives the loss of its instance (a ServerAgent restart, a dropped
+	// definition): the instance is created again with the same environment and areas and
+	// the agent session reloaded, instead of ending instance_lost. nil, or a lookup
+	// that fails: no state area.
+	StateArea func(ctx context.Context, sessionID string) (bool, error)
 	// RevokeAreas is the end-of-session hook of the session's area working copies
 	// (portal.RevokeAgentSessionAreas): it runs once the router confirmed the session's
 	// instance stop, that is after the instance's copies made their final push. An
@@ -685,6 +695,37 @@ func (h *Hub) StopContainer(containerID, reason string) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// DropContainerInstances is told that a definition change (a new spec hash, a move to
+// another server) is about to drop the instances of the container definition
+// containerID, and returns how many live sessions run on it. A session whose template
+// has a state_dir is marked: when its relay ends with the instance removed, it is
+// recovered onto a new instance if it keeps its state in a state area (and ends
+// instance_lost if not). Every other session ends instance_lost, queued before
+// DropContainerInstances returns, so the relay EOF that follows the workload document is
+// seen after the session began ending (see StopContainer). A deleted definition is
+// StopContainer's: there is nothing to recover onto.
+func (h *Hub) DropContainerInstances(containerID string) int {
+	n := 0
+	for _, s := range h.live() {
+		if containerID == "" || s.containerID != containerID {
+			continue
+		}
+		if s.tpl.StateDir != "" {
+			s.instanceDropped.Store(true)
+			n++
+			continue
+		}
+		if s.post(func() {
+			if !s.ending {
+				s.end(routing.AgentEndInstanceLost, "")
+			}
+		}) {
+			n++
+		}
+	}
+	return n
 }
 
 // Attach adds a frontend to the session. The snapshot is taken at the point the frontend

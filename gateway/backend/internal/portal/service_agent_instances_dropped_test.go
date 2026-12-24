@@ -23,7 +23,12 @@ type dropRecorder struct {
 
 func recordDrops(x *mcpContainerFixture) *dropRecorder {
 	r := &dropRecorder{}
-	x.s.SetAgentInstancesDroppedHook(func(containerID string) { r.add("drop:" + containerID) })
+	x.s.SetAgentInstancesDroppedHook(func(containerID string, deleted bool) {
+		r.add("drop:" + containerID)
+		if deleted {
+			r.add("deleted:" + containerID)
+		}
+	})
 	x.s.SetWorkloadContainerDocumentChangedHook(func(serverID string) { r.add("doc:" + serverID) })
 	return r
 }
@@ -110,14 +115,22 @@ func TestAgentTemplateSpecChangeDropsInstances(t *testing.T) {
 			if _, err := x.s.UpdateAgentTemplate(x.ctx, x.wlCM, dto.ID, upd); err != nil {
 				t.Fatal(err)
 			}
-			dropsBeforePush(t, r.take(), dto.ContainerID)
+			events := r.take()
+			dropsBeforePush(t, events, dto.ContainerID)
+			if slices.Contains(events, "deleted:"+dto.ContainerID) {
+				t.Fatalf("events %v: a changed definition reported as deleted", events)
+			}
 		})
 	}
 	t.Run("delete", func(t *testing.T) {
 		if err := x.s.DeleteAgentTemplate(x.ctx, x.wlCM, dto.ID); err != nil {
 			t.Fatal(err)
 		}
-		dropsBeforePush(t, r.take(), dto.ContainerID)
+		events := r.take()
+		dropsBeforePush(t, events, dto.ContainerID)
+		if !slices.Contains(events, "deleted:"+dto.ContainerID) {
+			t.Fatalf("events %v: the delete was not reported as one", events)
+		}
 	})
 }
 
@@ -161,5 +174,9 @@ func TestAgentContainerGenericPathDropsInstances(t *testing.T) {
 	if err := x.s.DeleteWorkloadContainer(x.ctx, x.wlCM, c.ID); err != nil {
 		t.Fatal(err)
 	}
-	dropsBeforePush(t, r.take(), c.ID)
+	events := r.take()
+	dropsBeforePush(t, events, c.ID)
+	if !slices.Contains(events, "deleted:"+c.ID) {
+		t.Fatalf("events %v: the delete was not reported as one", events)
+	}
 }

@@ -362,3 +362,145 @@ func TestAgentSessionsWithAreaKeys(t *testing.T) {
 		t.Fatalf("after a revoke = %v", ids)
 	}
 }
+
+// The state area of a session whose template has a state_dir: an exclusive
+// area owned by the session (scope state), sent as the kind state entry
+// mounted at the state_dir with an interval sync and the session's lease
+// holder. It has no root: neither the chat's roots nor the user's own areas
+// list it, so no file view, tool or other member sees it. A second start
+// (a recovery) finds the same area and secret again.
+func TestStateAreaHiddenFromRoots(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	tpl.StateDir = "/home/node/.codex"
+	if _, err := e.routes.UpdateAgentTemplate(e.ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	e.chat("chat_a", "usr_a")
+	sess := routing.AgentSession{ID: testAgentSessionID, ChatID: "chat_a", UserID: "usr_a", TemplateID: tpl.ID}
+
+	areas, err := e.svc.AgentSessionAreas(e.ctx, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state *InstanceAreaDTO
+	for i := range areas {
+		if areas[i].Kind == AgentAreaKindState {
+			if state != nil {
+				t.Fatal("two state areas")
+			}
+			state = &areas[i]
+		} else if areas[i].MountPath != "" || areas[i].LeaseHolder != "" {
+			t.Fatalf("a root carries state fields: %+v", areas[i])
+		}
+	}
+	if state == nil || areas[len(areas)-1].Kind != AgentAreaKindState {
+		t.Fatalf("no state area last in %+v", areas)
+	}
+	if state.Root != "" || state.MountPath != "/home/node/.codex" || state.Access != AreaAccessRW ||
+		state.Mode != routing.AgentSyncInterval || state.IntervalSeconds != 30 ||
+		state.LeaseHolder != "srv_wl/"+testAgentSessionID || state.Writer != "agent 01234567" ||
+		len(state.Targets) != 1 || state.RelayURL != AgentAreaRelayPath {
+		t.Fatalf("state entry = %+v", *state)
+	}
+	row, err := e.areas.FileAreaByID(e.ctx, state.AreaID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.OwnerKind != AreaOwnerSession || row.OwnerID != testAgentSessionID || row.Scope != AreaScopeState ||
+		row.Mode != AreaModeExclusive || row.Name != "Agent state" {
+		t.Fatalf("state area row = %+v", row)
+	}
+	if rows := e.sessionSecrets(testAgentSessionID); rows[state.AreaID] == "" || !strings.HasPrefix(rows[state.AreaID], "rw ") {
+		t.Fatalf("no rw session secret on the state area: %v", rows)
+	}
+
+	roots, err := e.svc.FileRoots(e.ctx, "usr_a", "chat_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range roots {
+		if r.AreaID == state.AreaID || r.Scope == AreaScopeState {
+			t.Fatalf("the state area is a root: %+v", r)
+		}
+	}
+	mine, err := e.svc.ListMyAreas(e.ctx, "usr_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range mine {
+		if a.ID == state.AreaID {
+			t.Fatalf("the state area is listed among the user's areas: %+v", a)
+		}
+	}
+	if has, err := e.svc.AgentSessionHasStateArea(e.ctx, testAgentSessionID); err != nil || !has {
+		t.Fatalf("AgentSessionHasStateArea = %v, %v", has, err)
+	}
+	if has, err := e.svc.AgentSessionHasStateArea(e.ctx, "ags_other"); err != nil || has {
+		t.Fatalf("another session: %v, %v", has, err)
+	}
+
+	again, err := e.svc.AgentSessionAreas(e.ctx, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := again[len(again)-1]
+	if last.AreaID != state.AreaID || last.Secret != state.Secret {
+		t.Fatalf("a recovery got another state area or key: %+v", last)
+	}
+
+	// Without a state_dir there is no state area.
+	tpl.StateDir = ""
+	if _, err := e.routes.UpdateAgentTemplate(e.ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	other := sess
+	other.ID = "ags_fedcba9876543210fedcba9876543210"
+	plain, err := e.svc.AgentSessionAreas(e.ctx, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range plain {
+		if a.Kind != "" {
+			t.Fatalf("a state area without a state_dir: %+v", a)
+		}
+	}
+}
+
+// The sweep soft-deletes a session's state area once the session's chat is
+// gone (or the session row itself), and not before.
+func TestSweepOrphansStateAreaWithItsChat(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	e.chat("chat_a", "usr_a")
+	if _, err := e.routes.CreateAgentSession(e.ctx, routing.AgentSession{
+		ID: testAgentSessionID, ChatID: "chat_a", UserID: "usr_a", TemplateID: tpl.ID,
+		State: routing.AgentStateEnded, CreatedAt: e.now, LastActivityAt: e.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	area, _, err := e.svc.ensureAgentStateArea(e.ctx, testAgentSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphan, _, err := e.svc.ensureAgentStateArea(e.ctx, "ags_without_a_row")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := e.areas.FileAreaByID(e.ctx, area.ID); a.DeletedAt != nil {
+		t.Fatal("the state area of a live chat was soft-deleted")
+	}
+	if a, _ := e.areas.FileAreaByID(e.ctx, orphan.ID); a.DeletedAt == nil {
+		t.Fatal("the state area of a gone session was kept")
+	}
+	if err := e.chats.DeleteChat(e.ctx, "chat_a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := e.areas.FileAreaByID(e.ctx, area.ID); a.DeletedAt == nil {
+		t.Fatal("the state area outlived its chat")
+	}
+}

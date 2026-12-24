@@ -332,7 +332,7 @@ type ServerDeps struct {
 	// that drops an agent container's live instances:
 	// portal.Service.SetAgentInstancesDroppedHook, called once by cmd/gateway
 	// with the Server's EndAgentSessionsInstanceLost.
-	SetAgentInstancesDroppedHook func(func(containerID string))
+	SetAgentInstancesDroppedHook func(func(containerID string, deleted bool))
 	// SetFileProjectInviteSender is the same conduit for the file-project invite
 	// mail: portal.Service.SetFileProjectInviteSender, called once by cmd/gateway
 	// with the Server's project-invite sender.
@@ -529,7 +529,10 @@ type Server struct {
 	// shutdown to stop its subscriptions.
 	Areas *areas.Client
 	// filePanel replaces Areas for the panel's file routes; tests only.
-	filePanel         panelFS
+	filePanel panelFS
+	// agentSyncStates replaces agentRelay.AreaStates for the chat sync route;
+	// tests only.
+	agentSyncStates   func(ctx context.Context, containerID, instanceKey string) ([]mcpgw.AreaSyncState, error)
 	agentBinaryDir    string
 	Account           account.API
 	CookieSecure      bool
