@@ -745,8 +745,8 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 			oc.cp.LeaseLost()
 			slog.Warn("workload: the lease of an instance's state area was lost: it pushes no more until it is taken again", "instance", iid, "code", areasync.CodeLeaseLost)
 		}
-		oc.lease.OnRegained = func(ctx context.Context) error {
-			err := oc.cp.LeaseRegained(ctx)
+		oc.lease.OnRegained = func(ctx context.Context, epoch uint64) error {
+			err := oc.cp.LeaseRegained(ctx, func() bool { return oc.lease.HeldAt(epoch) })
 			if err == nil {
 				slog.Info("workload: the lease of an instance's state area was taken again: it pushes again", "instance", iid)
 			}

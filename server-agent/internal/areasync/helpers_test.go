@@ -31,6 +31,7 @@ const (
 	testArea   = "far_0123456789abcdef0123456789abcdef"
 	testRW     = "rw-secret-for-the-areasync-test"
 	testRO     = "ro-secret-for-the-areasync-test"
+	testAdmin  = "admin-secret-for-the-areasync-test"
 	testWriter = "agent 01234567"
 	gwWriter   = "alice"
 )
@@ -62,6 +63,9 @@ type fakeStore struct {
 	// request); side reaches it anyway, as another host would.
 	down atomic.Bool
 	side *areaclient.Client
+	// admin reaches the store past the partition with an admin key (to
+	// break a lease).
+	admin *areaclient.Client
 
 	mu         sync.Mutex
 	appendBody []byte
@@ -90,7 +94,7 @@ func newStoreWith(t *testing.T, exclusive bool) *fakeStore {
 	t.Cleanup(func() { _ = svc.Close() })
 	svc.SetHeartbeat(20 * time.Millisecond)
 	grant := transfer.AreaGrant{AreaID: testArea, Exclusive: exclusive}
-	for _, k := range []struct{ secret, access string }{{testRW, "rw"}, {testRO, "ro"}} {
+	for _, k := range []struct{ secret, access string }{{testRW, "rw"}, {testRO, "ro"}, {testAdmin, "admin"}} {
 		sum := sha256.Sum256([]byte(k.secret))
 		grant.Keys = append(grant.Keys, transfer.AreaKey{SecretSHA256: hex.EncodeToString(sum[:]), Access: k.access})
 	}
@@ -132,6 +136,7 @@ func newStoreWith(t *testing.T, exclusive bool) *fakeStore {
 	side := httptest.NewServer(h)
 	t.Cleanup(side.Close)
 	st.side = areaclient.New(areaclient.Target{BaseURL: side.URL, Secret: testRW}, st.keys, nil)
+	st.admin = areaclient.New(areaclient.Target{BaseURL: side.URL, Secret: testAdmin}, st.keys, nil)
 	return st
 }
 

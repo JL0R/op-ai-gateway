@@ -163,16 +163,17 @@ func TestLeaseKeeperStopDoesNotWaitForAHangingRenew(t *testing.T) {
 }
 
 // A partition longer than the TTL loses the lease; the copy keeps its
-// changes but pushes none. Once the storage server is back, the keeper takes
-// the lease again under a new epoch, the copy pulls and pushes what it kept.
+// changes but pushes none. The lease merely ran out (its epoch unchanged),
+// so once the storage server is back the keeper takes it again under a new
+// epoch, and the copy pulls and pushes what it kept.
 func TestLeaseKeeperRegainsTheLeaseAfterAPartition(t *testing.T) {
 	st := newStoreWith(t, true)
 	k := NewLeaseKeeper("srv_wl/ags_1", time.Second, 50*time.Millisecond)
 	c, dir := openCopy(t, st, func(s *Spec) { s.Epoch = k.Epoch })
 	k.OnLost = c.LeaseLost
 	regained := make(chan struct{}, 4)
-	k.OnRegained = func(ctx context.Context) error {
-		err := c.LeaseRegained(ctx)
+	k.OnRegained = func(ctx context.Context, epoch uint64) error {
+		err := c.LeaseRegained(ctx, func() bool { return k.HeldAt(epoch) })
 		if err == nil {
 			regained <- struct{}{}
 		}
@@ -252,6 +253,78 @@ func TestLeaseKeeperStaysLostToAnotherHolder(t *testing.T) {
 	if l, err := st.side.Lease(context.Background()); err != nil || l.Holder != "srv_other/ags_9" {
 		t.Fatalf("lease %+v, %v", l, err)
 	}
+}
+
+// A lease broken during the partition (an admin, the gateway) ends the run
+// (spec §6.6): the keeper does not take it back once the storage server is
+// reachable again, although nobody holds it.
+func TestLeaseKeeperStaysLostAfterABreak(t *testing.T) {
+	st := newStoreWith(t, true)
+	c, dir, k := leasedCopy(t, st, "srv_wl/ags_1", 50*time.Millisecond)
+	st.down.Store(true)
+	waitFor(t, 10*time.Second, "the lease lost in the partition", func() bool { return !k.Held() })
+	broken, err := st.admin.Break(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.down.Store(false)
+	select {
+	case <-k.Lost():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the keeper did not give up after the break")
+	}
+	if k.Held() {
+		t.Fatal("the keeper took the broken lease back")
+	}
+	if l, err := st.side.Lease(context.Background()); err != nil || l.Holder != "" || l.Epoch != broken {
+		t.Fatalf("lease after the break %+v (%v), want unheld at epoch %d", l, err, broken)
+	}
+	writeLocal(t, dir, "/a.txt", "late")
+	if _, err := c.Push(context.Background()); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("push after the break: %v", err)
+	}
+}
+
+// A loss that comes while the copy pulls for a regain stays reported: the
+// copy clears its loss only while the lease is still held at the regained
+// epoch, checked again after the clear.
+func TestLeaseRegainedKeepsALossThatCameMeanwhile(t *testing.T) {
+	st := newStoreWith(t, false)
+	for _, tc := range []struct {
+		name string
+		held []bool // the answers of held, in order
+	}{
+		{"lost before the clear", []bool{false}},
+		{"lost between the check and the clear", []bool{true, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, dir := openCopy(t, st, nil)
+			c.LeaseLost()
+			n := 0
+			held := func() bool {
+				v := tc.held[min(n, len(tc.held)-1)]
+				n++
+				return v
+			}
+			if err := c.LeaseRegained(context.Background(), held); !errors.Is(err, ErrLeaseLost) {
+				t.Fatalf("LeaseRegained = %v, want ErrLeaseLost", err)
+			}
+			if s := c.State(); s.Error != CodeLeaseLost {
+				t.Fatalf("state %+v, want lease_lost", s)
+			}
+			writeLocal(t, dir, "/b.txt", "x")
+			if _, err := c.Push(context.Background()); !errors.Is(err, ErrLeaseLost) {
+				t.Fatalf("push: %v", err)
+			}
+		})
+	}
+	c, dir := openCopy(t, st, nil)
+	c.LeaseLost()
+	if err := c.LeaseRegained(context.Background(), func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	writeLocal(t, dir, "/c.txt", "y")
+	mustPush(t, c)
 }
 
 type scriptedLeaser struct {

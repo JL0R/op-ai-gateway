@@ -57,10 +57,11 @@ type LeaseKeeper struct {
 	// OnLost, when set before Start, runs on every loss of the lease.
 	OnLost func()
 	// OnRegained, when set before Start, runs once a lost lease was acquired
-	// again (Epoch is already the new one), on its own goroutine so the
-	// renewals go on meanwhile. An error runs it again after the next renew
+	// again at epoch, on its own goroutine so the renewals go on meanwhile.
+	// The lease may be lost again while it runs: it should act on the regain
+	// only while HeldAt(epoch). An error runs it again after the next renew
 	// that went through while the lease stays held.
-	OnRegained func(ctx context.Context) error
+	OnRegained func(ctx context.Context, epoch uint64) error
 
 	epoch atomic.Uint64
 	held  atomic.Bool
@@ -108,6 +109,11 @@ func (k *LeaseKeeper) Epoch() uint64 { return k.epoch.Load() }
 
 // Held reports whether the keeper holds the lease now.
 func (k *LeaseKeeper) Held() bool { return k.held.Load() }
+
+// HeldAt reports whether the keeper holds the lease now, at epoch.
+func (k *LeaseKeeper) HeldAt(epoch uint64) bool {
+	return k.held.Load() && k.epoch.Load() == epoch
+}
 
 // Lost is closed once the lease is lost for good: someone else holds it.
 func (k *LeaseKeeper) Lost() <-chan struct{} { return k.lost }
@@ -222,12 +228,16 @@ const (
 )
 
 // reacquire tries once to take the lost lease again. Before its first
-// acquire after a loss (*checked false) it reads the lease: one a later run
-// of the same holder took over (the holder's, at another epoch) is not taken
-// back, or the two runs would fence each other in turn. The check runs only
-// once per loss, because an acquire of this keeper that timed out may have
-// gone through and moved the epoch on itself. Another holder's live lease
-// refuses the acquire: gone as well.
+// acquire after a loss (*checked false) it reads the lease: only a lease
+// still at the keeper's epoch -- one that merely ran out (expiry keeps the
+// epoch) -- is taken again. An epoch that moved means someone ended the
+// lease: an admin or the gateway broke it (spec §6.6: a broken lease ends
+// the run), another holder acquired it (and maybe released it after
+// writing), or a later run of the same holder took it over; the keeper gives
+// up for good in every case. The check runs only once per loss and before
+// any acquire of that loss, so no acquire of this keeper (one that timed out
+// on the client but went through) can have moved the epoch it compares.
+// Another holder's live lease refuses the acquire: gone as well.
 func (k *LeaseKeeper) reacquire(checked *bool) reacquireResult {
 	ctx, cancel := context.WithTimeout(k.ctx, k.callTimeout())
 	defer cancel()
@@ -236,7 +246,7 @@ func (k *LeaseKeeper) reacquire(checked *bool) reacquireResult {
 		if err != nil {
 			return reacquireRetry
 		}
-		if cur.Holder == k.holder && cur.Epoch != k.epoch.Load() {
+		if cur.Epoch != k.epoch.Load() {
 			return reacquireGone
 		}
 		*checked = true
@@ -264,10 +274,11 @@ func (k *LeaseKeeper) regain() {
 		return
 	}
 	k.regains.Add(1)
+	epoch := k.epoch.Load()
 	go func() {
 		defer k.regains.Done()
 		defer k.regaining.Store(false)
-		if k.OnRegained(k.ctx) == nil {
+		if k.OnRegained(k.ctx, epoch) == nil {
 			k.regainDue.Store(false)
 		}
 	}()
@@ -355,10 +366,13 @@ func (c *Copy) LeaseLost() {
 // LeaseRegained resumes the pushes of a copy whose lost lease was acquired
 // again (the spec's Epoch already returns the new epoch): it pulls first, so
 // whatever reached the area meanwhile is applied (a path changed on both
-// sides keeps a conflict copy), then clears the loss; the next push sends
-// the changes kept while the lease was lost. A failed pull leaves the copy
-// lost and is returned.
-func (c *Copy) LeaseRegained(ctx context.Context) error {
+// sides keeps a conflict copy), then clears the loss -- only while held
+// reports that the lease is still held at the regained epoch, checked again
+// after the clear, so a loss that came meanwhile (LeaseLost) stays reported.
+// The next push sends the changes kept while the lease was lost. A failed
+// pull leaves the copy lost and is returned; a lease lost again is
+// ErrLeaseLost.
+func (c *Copy) LeaseRegained(ctx context.Context, held func() bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.begin(); err != nil {
@@ -366,10 +380,19 @@ func (c *Copy) LeaseRegained(ctx context.Context) error {
 	}
 	err := c.pullLocked(ctx)
 	if err == nil {
-		c.leaseLost.Store(false)
+		if held() {
+			c.leaseLost.Store(false)
+			if !held() { // lost between the check and the clear
+				c.leaseLost.Store(true)
+			}
+		}
+		if c.leaseLost.Load() {
+			err = ErrLeaseLost
+		}
 	}
+	pulled := err == nil || errors.Is(err, ErrLeaseLost)
 	c.finish(err, func(s *State) {
-		if err == nil {
+		if pulled {
 			s.LastPull = c.now()
 		}
 	})
