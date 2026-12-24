@@ -129,8 +129,8 @@ func (s *Service) checkChatOwned(ctx context.Context, userID, chatID string, not
 	if s.chats == nil || chatID == "" {
 		return notFound
 	}
-	owner, err := s.chats.ChatOwner(ctx, chatID)
-	if errors.Is(err, storeerr.ErrNotFound) || (err == nil && owner != userID) {
+	row, err := s.chats.ChatByID(ctx, chatID)
+	if errors.Is(err, storeerr.ErrNotFound) || (err == nil && (row.UserID != userID || row.ProjectID != "")) {
 		return notFound
 	}
 	return err

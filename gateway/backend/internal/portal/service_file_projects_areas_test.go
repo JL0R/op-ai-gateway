@@ -406,3 +406,22 @@ func TestSweepOrphansDeletedProjectAreas(t *testing.T) {
 		}
 	}
 }
+
+func TestPersonalScopesRefuseTheCreatorsOwnProjectChat(t *testing.T) {
+	e := newAreaEnv(t)
+	pid := e.project("usr_a", "Alpha")
+	e.projectChat("chat_priv", "usr_a", pid, false)
+	if _, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeChat, "chat_priv"); !errors.Is(err, ErrFilesNotFound) {
+		t.Fatalf("user chat area for a project chat = %v, want ErrFilesNotFound", err)
+	}
+	if all, _ := e.areas.AllFileAreas(e.ctx); len(all) != 0 {
+		t.Fatalf("%d areas created", len(all))
+	}
+	mine, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Mine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SetChatGroupChats(e.ctx, "usr_a", mine.ID, []string{"chat_priv"}); !errors.Is(err, ErrChatGroupChatNotFound) {
+		t.Fatalf("personal group with the creator's own project chat = %v", err)
+	}
+}
