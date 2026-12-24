@@ -139,10 +139,15 @@ func featureLines(f Features, desired, current *jsonobj.Object) []string {
 	case imageSame && searchSame:
 		lines = append(lines, "Bereits aktuell: Bildgenerierung in Codex ist "+imageState+", Websuche in Codex ist "+searchState+".")
 	default:
-		if !imageSame {
+		// One part changed; the other is still reported, as unchanged.
+		if imageSame {
+			lines = append(lines, "Bildgenerierung in Codex: "+imageState+" (unverändert).")
+		} else {
 			lines = append(lines, imageLine(f.ImageGeneration))
 		}
-		if !searchSame {
+		if searchSame {
+			lines = append(lines, "Websuche in Codex: "+searchState+" (unverändert).")
+		} else {
 			lines = append(lines, searchLine(f.WebSearch))
 		}
 	}

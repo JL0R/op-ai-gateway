@@ -1710,6 +1710,9 @@ func TestSetupFeaturesErrorLeavesSearchOffAndSaysSo(t *testing.T) {
 	if !strings.Contains(strings.Join(res.Warnings, "\n"), "Websuche") {
 		t.Errorf("no note about web search: %q", res.Warnings)
 	}
+	if got := configActorHeader(t, r); got != "" {
+		t.Errorf("header kept after a failed features call: %q", got)
+	}
 }
 
 func TestFeaturesSyncsTheSearchFlag(t *testing.T) {
@@ -1728,6 +1731,10 @@ func TestFeaturesSyncsTheSearchFlag(t *testing.T) {
 	}
 	if !strings.Contains(res.Message, "Websuche in Codex: eingeschaltet (supports_standalone_web_search gesetzt).") || res.Changed == nil {
 		t.Errorf("message %q", res.Message)
+	}
+	// The part that did not change is still reported.
+	if !strings.Contains(res.Message, "Bildgenerierung in Codex: ausgeschaltet (unverändert).") {
+		t.Errorf("image state missing: %q", res.Message)
 	}
 	// Unchanged: no write.
 	res, err = r.features(false)

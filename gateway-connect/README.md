@@ -296,7 +296,7 @@ nicht erneut, setzt oder entfernt beides, lässt andere `http_headers`
 unberührt und schreibt `config.toml` nur bei einer Änderung (mit Sicherung).
 Ist der Endpunkt nicht abfragbar, bricht die Aktion mit einem Fehler ab und
 ändert nichts; ein älteres Gateway (404) entfernt Header und Flag.
-`update` (Modellliste) und `--output` berühren den Header nicht. `gpt-image-2` selbst kommt nicht in den
+`update` (Modellliste) und `--output` berühren weder den Header noch `supports_standalone_web_search`. `gpt-image-2` selbst kommt nicht in den
 Modellkatalog, es ist kein Chat-Modell.
 
 **Reasoning-Stufen.** Welche Reasoning-Stufen Codex für ein Modell anbietet,

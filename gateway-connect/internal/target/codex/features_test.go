@@ -174,7 +174,11 @@ func TestFeatureLinesReportRemovalOfAStaleFalseFlag(t *testing.T) {
 	current := mustObj(t, `{"supports_standalone_web_search": false}`)
 	desired := mustObj(t, `{}`)
 	lines := featureLines(Features{Answered: true}, desired, current)
-	if len(lines) != 1 || !strings.Contains(lines[0], "entfernt") {
+	want := []string{
+		"Bildgenerierung in Codex: ausgeschaltet (unverändert).",
+		"Websuche in Codex: ausgeschaltet (supports_standalone_web_search entfernt).",
+	}
+	if !reflect.DeepEqual(lines, want) {
 		t.Fatalf("lines %q", lines)
 	}
 }
