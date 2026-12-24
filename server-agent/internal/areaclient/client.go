@@ -106,6 +106,10 @@ type Target struct {
 	BaseURL, ServerName, Secret string
 	TLS                         bool
 	CA                          []byte
+	// Relay marks a gateway relay: BaseURL is then the relay's root (the
+	// gateway's /api/agent/v1/area-relay), which takes the area id directly
+	// below it, instead of a storage server's, which takes /v1/areas/<id>.
+	Relay bool
 }
 
 // NewHTTPClient returns an HTTP client for t. Target.TLS must agree with the
@@ -146,7 +150,7 @@ func NewHTTPClient(t Target) (*http.Client, error) {
 // Client speaks one area on one storage server. It is safe for concurrent
 // use.
 type Client struct {
-	base   string // <BaseURL>/v1/areas/<area>
+	base   string // <BaseURL>/v1/areas/<area> (a relay: <BaseURL>/<area>)
 	secret string
 	keys   *areacrypt.Keys
 	hc     *http.Client
@@ -158,10 +162,13 @@ func New(t Target, keys *areacrypt.Keys, hc *http.Client) *Client {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	return &Client{
-		base:   strings.TrimRight(t.BaseURL, "/") + "/v1/areas/" + url.PathEscape(keys.AreaID),
-		secret: t.Secret, keys: keys, hc: hc,
+	base := strings.TrimRight(t.BaseURL, "/")
+	if t.Relay {
+		base += "/" + url.PathEscape(keys.AreaID)
+	} else {
+		base += "/v1/areas/" + url.PathEscape(keys.AreaID)
 	}
+	return &Client{base: base, secret: t.Secret, keys: keys, hc: hc}
 }
 
 // Keys returns the area keys the client opens entries with.

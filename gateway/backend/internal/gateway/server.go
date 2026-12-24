@@ -2277,6 +2277,9 @@ func (s *Server) routes() {
 		{"/api/agent/v1/transfers", s.handleAgentTransfers, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 		{"/api/agent/v1/transfer-report", s.handleAgentTransferReport, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 		{"/api/agent/v1/workload-config", s.handleAgentWorkloadConfig, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
+		// Authenticated by the area bearer alone (handleAreaRelay), not by a
+		// ServerAgent token.
+		{areaRelayRoot, s.handleAreaRelay, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 	}
 	for _, rt := range agentRoutes {
 		s.mux.HandleFunc(rt.path, s.gatedAgentRoute(rt.handler, rt.gate, rt.message))

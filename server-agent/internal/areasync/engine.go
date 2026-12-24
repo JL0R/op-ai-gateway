@@ -39,7 +39,10 @@ type watcher interface {
 //   - live follows the journal subscription, applying remote records as they
 //     come, and pushes 200 ms after local changes settle (inotify on Linux),
 //     plus a rescan every 60 s;
-//   - interval pushes and pulls every IntervalSeconds (default 30 s).
+//   - interval pushes and pulls every IntervalSeconds (default 30 s);
+//   - start_end pulls once and leaves the push to Close;
+//   - auto measures the round-trip time to the direct target and runs live
+//     or interval accordingly, re-measuring every 5 minutes (see auto.go).
 //
 // Problems show in State; Run itself keeps going. A second Run while one is
 // running returns at once.
@@ -67,11 +70,33 @@ func (c *Copy) Run(ctx context.Context) {
 		case <-ctx.Done():
 		}
 	}()
-	if c.spec.Mode == ModeLive {
+	switch c.spec.Mode {
+	case ModeAuto:
+		c.runAuto(ctx)
+	case ModeStartEnd:
+		c.runStartEnd(ctx)
+	case ModeLive:
 		c.runLive(ctx)
-		return
+	default:
+		c.runInterval(ctx)
 	}
-	c.runInterval(ctx)
+}
+
+// runStartEnd pulls once (retrying every interval while no target answers)
+// and then idles: the push is Close's. A caller that pulls itself right
+// after Open need not call Run at all.
+func (c *Copy) runStartEnd(ctx context.Context) {
+	for ctx.Err() == nil {
+		if c.Pull(ctx) == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(defaultInterval):
+		}
+	}
+	<-ctx.Done()
 }
 
 func (c *Copy) runInterval(ctx context.Context) {
@@ -125,6 +150,8 @@ func (c *Copy) runLive(ctx context.Context) {
 			_, _ = c.Push(ctx)
 		case <-rescan.C:
 			_, _ = c.Push(ctx)
+		case <-c.kick:
+			_, _ = c.Push(ctx)
 		}
 	}
 }
@@ -142,7 +169,15 @@ func (c *Copy) skipDir(rel string) bool {
 func (c *Copy) follow(ctx context.Context) {
 	backoff := minBackoff
 	for ctx.Err() == nil {
+		wasPaused := c.State().Paused
 		if err := c.Pull(ctx); err == nil {
+			if wasPaused {
+				// Back after a pause: push what piled up locally.
+				select {
+				case c.kick <- struct{}{}:
+				default:
+				}
+			}
 			got := false
 			err = c.do(ctx, func(cl *areaclient.Client) error {
 				return cl.Stream(ctx, c.treeSeq()+1, func(rec areaclient.Record) error {

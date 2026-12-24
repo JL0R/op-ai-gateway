@@ -51,6 +51,13 @@ func (c *Copy) Push(ctx context.Context) (PushResult, error) {
 		return PushResult{}, nil
 	}
 	res, pending, err := c.pushLocked(ctx)
+	if errors.Is(err, areaclient.ErrUnavailable) {
+		// Nothing could be reached, so the push never looked: count the
+		// local changes it left waiting.
+		if _, changed, serr := c.scanChanges(); serr == nil {
+			pending = len(changed)
+		}
+	}
 	if serr := c.saveIndexLocked(); err == nil {
 		err = serr
 	}

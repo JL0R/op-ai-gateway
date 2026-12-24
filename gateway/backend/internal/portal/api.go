@@ -450,6 +450,7 @@ type API interface {
 	FileRoots(context.Context, string, string) ([]AreaRoot, error)
 	AreaAccess(context.Context, string) (AreaAccess, error)
 	AreaAccessFor(context.Context, AreaCaller, string) (AreaAccess, bool, error)
+	AreaRelayTarget(context.Context, string, string) (StorageListenerTarget, error)
 	ListMyAreas(context.Context, string) ([]MyAreaDTO, error)
 	ListFileAreasAdmin(context.Context, auth.Token) ([]AdminFileAreaDTO, error)
 	SetFileAreaQuota(context.Context, auth.Token, string, int64) error

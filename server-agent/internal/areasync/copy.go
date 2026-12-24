@@ -23,15 +23,27 @@ import (
 	"op-ai-server-agent/internal/areacrypt"
 	"op-ai-server-agent/internal/fsx"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// Sync modes this package runs (Task 14 adds start_end and auto).
+// Sync modes: live follows the journal and pushes on change; interval
+// pushes and pulls every IntervalSeconds; start_end pulls once when the copy
+// runs and pushes when it closes; auto picks live or interval by the
+// round-trip time to the first direct target (see auto.go).
 const (
 	ModeLive     = "live"
 	ModeInterval = "interval"
+	ModeStartEnd = "start_end"
+	ModeAuto     = "auto"
+)
+
+// Paths a copy reaches the area by (State.Path).
+const (
+	PathDirect = "direct"
+	PathRelay  = "relay"
 )
 
 // Problem codes in State.Error.
@@ -61,11 +73,17 @@ type Spec struct {
 	Root     string
 	ReadOnly bool
 	Keys     *areacrypt.Keys
-	// Targets reach the area's storage server: direct first, relay last.
-	// Each call tries them in order while they are unavailable.
-	Targets         []areaclient.Target
+	// Targets reach the area's storage server directly, Relay through the
+	// gateway. Each call tries the direct ones in order, then the relay
+	// ones, moving on while a target is unavailable. At least one of the
+	// two is needed.
+	Targets, Relay  []areaclient.Target
 	Mode            string
 	IntervalSeconds int
+	// Dial measures one TCP connect to addr (host:port) for the auto mode's
+	// round-trip time; nil dials for real with a 2 s timeout. Tests inject
+	// a fake.
+	Dial func(ctx context.Context, addr string) (time.Duration, error)
 	// Writer is recorded in every entry and named in conflict copies
 	// ("agent <session id prefix>").
 	Writer string
@@ -150,23 +168,27 @@ type Copy struct {
 	stopped bool
 	running bool
 	runs    sync.WaitGroup
+	// kick asks a live Run to push now (the copy caught up after a pause).
+	kick chan struct{}
 }
 
 // Open opens (or creates) the working copy in dir: dir/work is the working
 // tree, dir/index.json the synced base of every path, dir/tmp staging for
 // index writes. It does not touch the network; Pull fills the tree.
 func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
-	if s.Keys == nil || s.AreaID == "" || s.AreaID != s.Keys.AreaID || len(s.Targets) == 0 {
+	if s.Keys == nil || s.AreaID == "" || s.AreaID != s.Keys.AreaID || len(s.Targets)+len(s.Relay) == 0 {
 		return nil, ErrSpec
 	}
-	if s.Mode != ModeLive && s.Mode != ModeInterval {
+	switch s.Mode {
+	case ModeLive, ModeInterval, ModeStartEnd, ModeAuto:
+	default:
 		return nil, fmt.Errorf("%w: unknown mode %q", ErrSpec, s.Mode)
 	}
 	if now == nil {
 		now = time.Now
 	}
-	clients := make([]*areaclient.Client, 0, len(s.Targets))
-	for _, t := range s.Targets {
+	clients := make([]*areaclient.Client, 0, len(s.Targets)+len(s.Relay))
+	for _, t := range slices.Concat(s.Targets, relayTargets(s.Relay)) {
 		hc, err := areaclient.NewHTTPClient(t)
 		if err != nil {
 			return nil, err
@@ -183,7 +205,11 @@ func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
 	c := &Copy{
 		spec: s, now: now, base: base, clients: clients,
 		skippedPaths: map[string]bool{}, stop: make(chan struct{}),
-		state: State{Mode: s.Mode},
+		state: State{Mode: s.Mode, Path: PathDirect},
+		kick:  make(chan struct{}, 1),
+	}
+	if len(s.Targets) == 0 {
+		c.state.Path = PathRelay
 	}
 	if err := c.openTree(); err != nil {
 		_ = base.Close()
@@ -295,12 +321,6 @@ func (c *Copy) finish(err error, update func(*State)) {
 	}
 }
 
-func (c *Copy) setPaused(p bool) {
-	c.smu.Lock()
-	c.state.Paused = p
-	c.smu.Unlock()
-}
-
 // localError is a local file-system failure; its code names no path.
 type localError struct{ err error }
 
@@ -332,18 +352,28 @@ func codeFor(err error) string {
 	return CodeStorageUnavailable
 }
 
-// do runs fn against the targets in order, moving on while one is
-// unavailable. When every target is, the copy is paused; any answer
-// unpauses it.
+// do runs fn against the targets in order (direct, then relay), moving on
+// while one is unavailable. When every target is, the copy is paused; any
+// answer unpauses it and names the path it came by.
 func (c *Copy) do(ctx context.Context, fn func(*areaclient.Client) error) error {
 	var err error
-	for _, cl := range c.clients {
+	answered := -1
+	for i, cl := range c.clients {
 		if err = fn(cl); !errors.Is(err, areaclient.ErrUnavailable) || ctx.Err() != nil {
+			answered = i
 			break
 		}
 	}
 	if ctx.Err() == nil {
-		c.setPaused(errors.Is(err, areaclient.ErrUnavailable))
+		c.smu.Lock()
+		c.state.Paused = errors.Is(err, areaclient.ErrUnavailable)
+		if answered >= 0 && !c.state.Paused {
+			c.state.Path = PathDirect
+			if answered >= len(c.spec.Targets) {
+				c.state.Path = PathRelay
+			}
+		}
+		c.smu.Unlock()
 	}
 	return err
 }
@@ -376,4 +406,13 @@ func (c *Copy) loadIgnorer() {
 func (c *Copy) skip(p string) {
 	c.skippedPaths[p] = true
 	c.report(CodeEntrySkipped)
+}
+
+// relayTargets marks ts as gateway relays.
+func relayTargets(ts []areaclient.Target) []areaclient.Target {
+	out := slices.Clone(ts)
+	for i := range out {
+		out[i].Relay = true
+	}
+	return out
 }
