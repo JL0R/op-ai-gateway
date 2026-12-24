@@ -3,9 +3,15 @@
 
 package areasync
 
-// Windows has no FIFOs in the tree and os.Root does not follow a final
-// link it opens for reading here; no extra flags.
+import "os"
+
+// Windows has no FIFOs in the tree; no extra flags.
 const (
 	fileOpenFlags = 0
 	dirOpenFlags  = 0
 )
+
+// sameInode cannot compare an Lstat result of an os.Root with an open
+// file's on Windows (no file index without a path); it accepts. Windows has
+// no FIFOs, and a link needs privileges the workload does not have there.
+func sameInode(os.FileInfo, os.FileInfo) bool { return true }

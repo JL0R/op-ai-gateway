@@ -5,11 +5,21 @@
 
 package areasync
 
-import "golang.org/x/sys/unix"
+import (
+	"os"
 
-// Open flags for reading the working tree: never follow a final link, never
-// block on a FIFO, and for a directory refuse anything else.
+	"golang.org/x/sys/unix"
+)
+
+// Open flags for reading the working tree: never block on a FIFO, and for a
+// directory refuse anything else. O_NOFOLLOW does not stop os.Root from
+// following a final link that stays inside the root, so every open that
+// matters is also checked against the Lstat before it (sameInode).
 const (
 	fileOpenFlags = unix.O_NOFOLLOW | unix.O_NONBLOCK
 	dirOpenFlags  = fileOpenFlags | unix.O_DIRECTORY
 )
+
+// sameInode reports whether two infos describe the same file (device and
+// inode).
+func sameInode(a, b os.FileInfo) bool { return os.SameFile(a, b) }

@@ -184,15 +184,53 @@ func isTempName(name string) bool {
 
 // --- reading the working tree without blocking or following links ---
 
+// Opens through the os.Root never block on a FIFO (O_NONBLOCK). They may
+// follow a final link that stays inside the root (os.Root does, whatever
+// O_NOFOLLOW says), so openDir and openRegular compare the opened file with
+// the Lstat taken just before: an entry swapped for a link or anything else
+// in between is errChanged, never read or changed through.
+
+// openDir opens the directory rel, which must still be the directory an
+// Lstat sees there.
+func openDir(root *os.Root, rel string) (*os.File, error) {
+	lfi, err := root.Lstat(rel)
+	if err != nil {
+		return nil, err
+	}
+	if !lfi.IsDir() {
+		return nil, errChanged
+	}
+	f, err := root.OpenFile(rel, os.O_RDONLY|dirOpenFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	if ffi, err := f.Stat(); err != nil || !ffi.IsDir() || !sameInode(lfi, ffi) {
+		_ = f.Close()
+		return nil, errChanged
+	}
+	return f, nil
+}
+
+// chmodDir sets the mode of the directory rel through an open descriptor of
+// it, so a link swapped in cannot redirect the change.
+func chmodDir(root *os.Root, rel string, mode os.FileMode) error {
+	d, err := openDir(root, rel)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Chmod(mode)
+}
+
 // walkTree visits the entries below the directory dir ("." for the root,
 // slash-separated) depth first in name order. fn gets each entry's
 // slash-separated name and says whether to descend into it (a directory).
-// Directories are opened without following a link and without blocking, so
-// a link or a FIFO swapped in cannot lead the walk out of the tree or hang
-// it. A directory that cannot be read is passed to unreadable (one that is
-// gone is skipped); the root failing is the returned error.
+// Directories are opened with openDir, so a link or a FIFO swapped in
+// cannot lead the walk elsewhere or hang it. A directory that cannot be
+// read is passed to unreadable (one that is gone is skipped); the root
+// failing is the returned error.
 func walkTree(root *os.Root, dir string, fn func(name string, d fs.DirEntry) bool, unreadable func(name string)) error {
-	f, err := root.OpenFile(filepath.FromSlash(dir), os.O_RDONLY|dirOpenFlags, 0)
+	f, err := openDir(root, filepath.FromSlash(dir))
 	var ents []fs.DirEntry
 	if err == nil {
 		ents, err = f.ReadDir(-1)
@@ -220,18 +258,22 @@ func walkTree(root *os.Root, dir string, fn func(name string, d fs.DirEntry) boo
 	return nil
 }
 
-// openRegular opens the regular file rel for reading without following a
-// final link and without blocking. Anything else there (a link, a FIFO, a
-// device, nothing) is errChanged.
+// openRegular opens the regular file rel for reading, without blocking and
+// only if it still is the regular file an Lstat sees there. Anything else
+// (a link, a FIFO, a device, nothing, a swap in between) is errChanged.
 func openRegular(root *os.Root, rel string) (*os.File, error) {
+	lfi, err := root.Lstat(rel)
+	if err != nil || !lfi.Mode().IsRegular() {
+		return nil, errChanged
+	}
 	f, err := root.OpenFile(rel, os.O_RDONLY|fileOpenFlags, 0)
 	if err != nil {
-		if fi, lerr := root.Lstat(rel); lerr != nil || !fi.Mode().IsRegular() {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil, errChanged
 		}
 		return nil, local(err)
 	}
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() || !sameInode(lfi, fi) {
 		_ = f.Close()
 		return nil, errChanged
 	}
@@ -263,12 +305,10 @@ var errTooLong = errors.New("areasync: file too large to read")
 // removeAllRel removes rel with everything below it, making directories
 // writable first (a read-only copy's are 0555).
 func (c *Copy) removeAllRel(rel string) error {
-	if fi, err := c.work.Lstat(rel); err == nil && fi.IsDir() {
-		_ = c.work.Chmod(rel, 0o755)
-	}
+	_ = chmodDir(c.work, rel, 0o755)
 	_ = walkTree(c.work, filepath.ToSlash(rel), func(name string, d fs.DirEntry) bool {
 		if d.IsDir() {
-			_ = c.work.Chmod(filepath.FromSlash(name), 0o755)
+			_ = chmodDir(c.work, filepath.FromSlash(name), 0o755)
 			return true
 		}
 		return false

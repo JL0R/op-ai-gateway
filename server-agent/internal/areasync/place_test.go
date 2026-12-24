@@ -193,3 +193,108 @@ func TestRunRefusesSecondConcurrentCall(t *testing.T) {
 		t.Fatal("a second Run did not return")
 	}
 }
+
+// A remote directory delete is applied: its files are moved aside and go,
+// then the directory goes too, and the next push leaves the area empty. A
+// file changed during the delete is put back and keeps its directory, and
+// both are pushed again.
+func TestRemoteDirectoryDeleteIsApplied(t *testing.T) {
+	t.Run("unchanged", func(t *testing.T) {
+		st := newStore(t)
+		st.put(t, "/d/f.txt", []byte("f"))
+		c, dir := openCopy(t, st, nil)
+		mustPull(t, c)
+		st.del(t, "/d")
+		mustPull(t, c)
+		if _, err := os.Lstat(filepath.Join(dir, workDir, "d")); !os.IsNotExist(err) {
+			t.Fatalf("local d after the remote delete: %v", err)
+		}
+		mustPush(t, c)
+		if got := st.tree(t).Paths(); len(got) != 0 {
+			t.Fatalf("the push brought back %v", got)
+		}
+	})
+	t.Run("changed during the delete", func(t *testing.T) {
+		st := newStore(t)
+		st.put(t, "/d/f.txt", []byte("f"))
+		c, dir := openCopy(t, st, nil)
+		mustPull(t, c)
+		fd, err := os.OpenFile(filepath.Join(dir, workDir, "d", "f.txt"), os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fd.Close()
+		setAsideHook(t, func(string) { _, _ = fd.WriteString(" edited") })
+		st.del(t, "/d")
+		mustPull(t, c)
+		if got, _ := readLocal(t, dir, "/d/f.txt"); got != "f edited" {
+			t.Fatalf("local d/f.txt = %q", got)
+		}
+		mustPush(t, c)
+		if got, _ := st.read(t, "/d/f.txt"); got != "f edited" {
+			t.Fatalf("area d/f.txt = %q", got)
+		}
+		if n, ok := st.tree(t).Nodes["/d"]; !ok || n.Type != areaclient.TypeDir {
+			t.Fatal("the directory was not pushed back")
+		}
+	})
+}
+
+// A placement that fails after the local file was moved aside puts the
+// original back (the path counts as skipped and is retried next pass).
+func TestFailedPlacementPutsOriginalBack(t *testing.T) {
+	st := newStore(t)
+	st.put(t, "/doc.txt", []byte("v1"))
+	c, dir := openCopy(t, st, nil)
+	mustPull(t, c)
+	writeLocal(t, dir, "/other.txt", "unrelated")
+	st.put(t, "/doc.txt", []byte("v2"))
+	testHookBeforePlace = func(_, tmp string) { _ = c.work.Remove(tmp) } // the staged file vanishes
+	t.Cleanup(func() { testHookBeforePlace = nil })
+	mustPull(t, c)
+	if got, _ := readLocal(t, dir, "/doc.txt"); got != "v1" {
+		t.Fatalf("original not put back: %q", got)
+	}
+	if s := c.State(); s.Skipped != 1 || s.Conflicts != 0 {
+		t.Fatalf("state = %+v", s)
+	}
+	testHookBeforePlace = nil
+	mustPull(t, c)
+	if got, _ := readLocal(t, dir, "/doc.txt"); got != "v2" {
+		t.Fatalf("the retry did not apply v2: %q", got)
+	}
+}
+
+// A directory that appears locally where a remote directory is being made
+// is taken as is, not moved aside as a conflict copy.
+func TestDirectoryAppearingDuringApplyIsAdopted(t *testing.T) {
+	st := newStore(t)
+	c, dir := openCopy(t, st, nil)
+	mustPull(t, c)
+	e, err := st.other.PutEntry("/x", areaclient.Node{Type: areaclient.TypeDir, MTime: time.Now()}, "", gwWriter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.mustAppend(t, e)
+	t.Cleanup(func() { testHookBeforePlace = nil })
+	testHookBeforePlace = func(p, _ string) {
+		if p == "/x" {
+			_ = os.Mkdir(filepath.Join(dir, workDir, "x"), 0o755)
+			editLocal(dir, "/x/mine.txt", "mine")
+		}
+	}
+	mustPull(t, c)
+	if got, _ := readLocal(t, dir, "/x/mine.txt"); got != "mine" {
+		t.Fatalf("x/mine.txt = %q", got)
+	}
+	if s := c.State(); s.Conflicts != 0 {
+		t.Fatalf("state = %+v", s)
+	}
+	if b, ok := c.index["/x"]; !ok || b.VersionID != e.NewVersionID {
+		t.Fatalf("x not adopted: %+v", b)
+	}
+	mustPush(t, c)
+	if got, _ := st.read(t, "/x/mine.txt"); got != "mine" {
+		t.Fatalf("area x/mine.txt = %q", got)
+	}
+}

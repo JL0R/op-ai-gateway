@@ -310,8 +310,12 @@ func (c *Copy) applyDelete(p string) {
 	}
 	c.unlockDir(parentOf(p))
 	if l.Type == areaclient.TypeDir {
-		if c.work.Remove(rel) == nil { // only an empty one
+		// Only an empty one goes. Its files may just have been moved aside
+		// (they go at the end of the pass): try again then.
+		if c.work.Remove(rel) == nil {
 			c.markDirty(filepath.Dir(rel))
+		} else {
+			c.rmdirLater = append(c.rmdirLater, p)
 		}
 		return
 	}
@@ -615,13 +619,10 @@ func (c *Copy) unlockDir(d string) {
 		return
 	}
 	rel, _ := hostRel(d)
-	if fi, err := c.work.Lstat(rel); err != nil || !fi.IsDir() {
-		return
-	}
 	if c.unlocked == nil {
 		c.unlocked = map[string]bool{}
 	}
-	if c.work.Chmod(rel, 0o755) == nil {
+	if chmodDir(c.work, rel, 0o755) == nil {
 		c.unlocked[d] = true
 	}
 }
@@ -644,9 +645,7 @@ func (c *Copy) lockDir(d string) {
 func (c *Copy) relockDirs() {
 	for d := range c.unlocked {
 		rel, _ := hostRel(d)
-		if fi, err := c.work.Lstat(rel); err == nil && fi.IsDir() {
-			_ = c.work.Chmod(rel, 0o555)
-		}
+		_ = chmodDir(c.work, rel, 0o555)
 	}
 	c.unlocked = nil
 }

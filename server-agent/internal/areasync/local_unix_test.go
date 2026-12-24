@@ -143,3 +143,24 @@ func TestUnsyncableLocalNamesAreCounted(t *testing.T) {
 		t.Fatalf("state = %+v", s)
 	}
 }
+
+// A mode change of a directory goes through a descriptor of the directory
+// itself: a link in its place (here to another directory of the tree) is
+// refused, the other directory keeps its mode.
+func TestChmodDirRefusesLink(t *testing.T) {
+	st := newStore(t)
+	c, dir := openCopy(t, st, nil)
+	work := filepath.Join(dir, workDir)
+	if err := os.Mkdir(filepath.Join(work, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(work, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := chmodDir(c.work, "link", 0o555); !errors.Is(err, errChanged) {
+		t.Fatalf("chmodDir through a link = %v", err)
+	}
+	if fi, _ := os.Stat(filepath.Join(work, "real")); fi.Mode().Perm() != 0o755 {
+		t.Fatalf("the link target changed mode: %v", fi.Mode())
+	}
+}

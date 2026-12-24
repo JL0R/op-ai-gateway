@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io/fs"
 	"op-ai-server-agent/internal/areaclient"
-	"os"
 	"path/filepath"
 	"time"
 )
@@ -48,6 +47,9 @@ type aside struct {
 	snap *localNode
 	// restore is a remote delete: a changed file goes back to p.
 	restore bool
+	// putBack is a placement that failed: the file goes back to p whatever
+	// its state.
+	putBack bool
 }
 
 // setAside renames whatever is at rel (the area path p) to a moved-aside
@@ -73,22 +75,33 @@ func (c *Copy) setAside(p, rel string, snap *localNode, restore bool) error {
 // aside.
 var testHookAside func(p string)
 
-// settleAsides judges the files moved aside during the pass.
+// settleAsides judges the files moved aside during the pass, then removes
+// the remotely deleted directories that only held such files.
 func (c *Copy) settleAsides() {
-	if len(c.asides) == 0 {
-		return
+	if len(c.asides) > 0 {
+		time.Sleep(asideSettle)
+		for _, a := range c.asides {
+			c.settleAside(a)
+		}
+		c.asides = nil
 	}
-	time.Sleep(asideSettle)
-	for _, a := range c.asides {
-		c.settleAside(a)
+	for _, p := range c.rmdirLater { // deepest first
+		rel, _ := hostRel(p)
+		if fi, err := c.work.Lstat(rel); err == nil && fi.IsDir() && c.work.Remove(rel) == nil {
+			c.markDirty(filepath.Dir(rel))
+		}
 	}
-	c.asides = nil
+	c.rmdirLater = nil
 }
 
 func (c *Copy) settleAside(a aside) {
 	n, err := c.localRel(a.old)
 	if err != nil || n == nil && !c.spec.ReadOnly {
 		return // gone, or unreadable: left for the sweep at the next Open
+	}
+	rel, _ := hostRel(a.p)
+	if a.putBack && c.placeNoReplace(a.old, rel) == nil {
+		return
 	}
 	if c.spec.ReadOnly || n != nil && a.snap != nil && sameLocal(n, a.snap) {
 		c.unlockDir(parentOf(a.p))
@@ -97,7 +110,6 @@ func (c *Copy) settleAside(a aside) {
 		}
 		return
 	}
-	rel, _ := hostRel(a.p)
 	if a.restore && c.placeNoReplace(a.old, rel) == nil {
 		return
 	}
@@ -165,7 +177,9 @@ func sameLocal(n, snap *localNode) bool {
 // the area path p. Whatever is there is moved aside first: the local l the
 // apply decided over, or anything that appeared since. A directory in the
 // way goes only when it is empty; otherwise it becomes a conflict copy (a
-// read-only copy keeps nothing of its own).
+// read-only copy keeps nothing of its own). A directory that appeared where
+// a directory goes is simply taken. When the placement fails, what was
+// moved aside goes back.
 func (c *Copy) replace(p, rel string, l *localNode, tmp string) error {
 	if l != nil && l.Type == areaclient.TypeDir {
 		if err := c.work.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -180,8 +194,31 @@ func (c *Copy) replace(p, rel string, l *localNode, tmp string) error {
 		}
 		l = nil
 	}
+	if testHookBeforePlace != nil {
+		testHookBeforePlace(p, tmp)
+	}
+	mine := len(c.asides)
+	err := c.placeAside(p, rel, l, tmp)
+	if err != nil {
+		for i := mine; i < len(c.asides); i++ {
+			c.asides[i].putBack = true
+		}
+	}
+	return err
+}
+
+// testHookBeforePlace, set by tests, runs before a staged version (tmp, ""
+// for a directory) is placed at p.
+var testHookBeforePlace func(p, tmp string)
+
+func (c *Copy) placeAside(p, rel string, l *localNode, tmp string) error {
 	snap := l
 	for range maxPlaceAttempts {
+		if tmp == "" {
+			if fi, err := c.work.Lstat(rel); err == nil && fi.IsDir() {
+				return nil // a directory appeared: it is the one wanted
+			}
+		}
 		if err := c.setAside(p, rel, snap, false); err != nil {
 			return err
 		}
@@ -206,7 +243,7 @@ func (c *Copy) replace(p, rel string, l *localNode, tmp string) error {
 func (c *Copy) placeNoReplace(from, to string) error {
 	dir := filepath.Dir(to)
 	if noReplaceSupported && filepath.Dir(from) == dir {
-		d, err := c.work.OpenFile(dir, os.O_RDONLY|dirOpenFlags, 0)
+		d, err := openDir(c.work, dir)
 		if err != nil {
 			return err
 		}
@@ -245,7 +282,7 @@ func (c *Copy) markDirty(dir string) {
 // directory (Windows) is skipped.
 func (c *Copy) syncDirs() {
 	for dir := range c.dirty {
-		if d, err := c.work.OpenFile(dir, os.O_RDONLY|dirOpenFlags, 0); err == nil {
+		if d, err := openDir(c.work, dir); err == nil {
 			_ = d.Sync()
 			_ = d.Close()
 		}

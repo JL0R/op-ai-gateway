@@ -71,7 +71,7 @@ func (w *inotifyWatcher) Close() error {
 // addTree watches dir and every directory below it that is not skipped. A
 // directory that cannot be watched is left to the rescan.
 func (w *inotifyWatcher) addTree(dir string) error {
-	f, err := w.root.OpenFile(dir, os.O_RDONLY|dirOpenFlags, 0)
+	f, err := openDir(w.root, dir)
 	if err != nil {
 		return err
 	}
@@ -86,10 +86,10 @@ func (w *inotifyWatcher) addTree(dir string) error {
 	}, nil)
 }
 
-// add watches the directory dir, opened through the root without following
-// a link or blocking (a FIFO swapped in fails the open).
+// add watches the directory dir, opened with openDir (a link or a FIFO
+// swapped in fails the open).
 func (w *inotifyWatcher) add(dir string) {
-	d, err := w.root.OpenFile(dir, os.O_RDONLY|dirOpenFlags, 0)
+	d, err := openDir(w.root, dir)
 	if err != nil {
 		return
 	}

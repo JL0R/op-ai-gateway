@@ -134,7 +134,10 @@ type Copy struct {
 	opConflicts  []string // conflict copies the running operation made
 	opGitDropped int      // conflicts in .git the running operation dropped
 	asides       []aside  // local files moved aside during the pass
-	unsyncable   int      // what the last scan left out (State.Unsyncable)
+	// rmdirLater are remotely deleted directories (deepest first) that were
+	// not empty while their files were still being moved aside.
+	rmdirLater []string
+	unsyncable int // what the last scan left out (State.Unsyncable)
 	// dirty are directories (os.Root names) whose entries the pass changed.
 	dirty map[string]bool
 	// unlocked are the read-only copy's directories a pass touched: true
