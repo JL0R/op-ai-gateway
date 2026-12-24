@@ -127,3 +127,24 @@ func TestActorHeaderIsReAddedAfterAnOriginChange(t *testing.T) {
 		t.Error("headers kept after origin change without image generation")
 	}
 }
+
+// Codex's config/read reports an unset http_headers as null; that is no
+// value of the user's, so the marker goes in (and nothing is left behind
+// when image generation is off).
+func TestWithActorHeaderTreatsANullTableAsAbsent(t *testing.T) {
+	on := &jsonobj.Object{}
+	on.Set("base_url", "https://gw.example/v1")
+	on.Set("http_headers", nil)
+	withActorHeader(on, true)
+	headers := object(field(on, "http_headers"))
+	if headers == nil || field(headers, actorHeader) != actorMarker || len(headers.Keys()) != 1 {
+		t.Fatalf("http_headers = %v", field(on, "http_headers"))
+	}
+
+	off := &jsonobj.Object{}
+	off.Set("http_headers", nil)
+	withActorHeader(off, false)
+	if v, present := off.Get("http_headers"); present && v != nil {
+		t.Fatalf("image off wrote http_headers = %v", v)
+	}
+}

@@ -78,9 +78,11 @@ func FetchFeatures(ctx context.Context, provider map[string]any, timeout time.Du
 // header stays. Names are compared case-insensitively because the user may
 // have written the old one by hand. http_headers is deleted only when this
 // call removed its last key: a table the user left empty stays, and a value
-// that is not a table is not ours to rewrite, so it is left untouched.
+// that is not a table is not ours to rewrite, so it is left untouched. A null
+// http_headers (how Codex reports an unset one) counts as absent.
 func withActorHeader(provider *jsonobj.Object, imageGeneration bool) {
 	raw, present := provider.Get("http_headers")
+	present = present && raw != nil
 	headers := object(raw)
 	if present && headers == nil {
 		return

@@ -89,10 +89,14 @@ func syncFeatures(ctx context.Context, binary, home, explicit string, env target
 	if err != nil {
 		return featuresOutcome{}, err
 	}
-	desired := jsonobj.DeepCopy(provider).(*jsonobj.Object)
+	// Codex reports every unset optional provider table as null; drop those
+	// first (as setup does), so an absent http_headers is not taken for a
+	// value that is not a table and no null is written back.
+	current := copyProviderOptions(provider)
+	desired := jsonobj.DeepCopy(current).(*jsonobj.Object)
 	withActorHeader(desired, features.ImageGeneration)
-	out.lines = featureLines(features, desired, provider)
-	if jsonobj.Equal(desired, provider) {
+	out.lines = featureLines(features, desired, current)
+	if jsonobj.Equal(desired, current) {
 		return out, nil
 	}
 	verification, err := st.writeConfig(ctx, binary, read.bootstrap, read.state, []edit{{"model_providers." + providerID, desired}})
