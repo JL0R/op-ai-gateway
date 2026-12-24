@@ -244,6 +244,98 @@ STUB
 	pass "a kept repository gets exactly one, current header"
 fi
 
+# 13. repository inside a shared area (real git, a local bare repository): every session gets
+# its own worktree and branch, the repository is cloned once, gc is off, and a clone that loses
+# the race against another session is discarded.
+if [ -n "$realgit" ]; then
+	new_case shared
+	src=$case/src
+	bare=$case/origin.git
+	"$realgit" init -q -b main "$src" && "$realgit" -C "$src" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init \
+		&& "$realgit" clone -q --bare "$src" "$bare" || fail "cannot prepare the local repository"
+	rm -f "$bin/git" && ln -s "$realgit" "$bin/git"
+	area=$case/area
+	shared_repo=$area/me/repos/app
+	run_shared() { # <session id> <extra env...>
+		sid=$1
+		shift
+		out=$case/stdout.$sid
+		err=$case/stderr.$sid
+		env -i PATH="$bin:/usr/bin:/bin" HOME="$case" GIT_CONFIG_NOSYSTEM=1 \
+			OP_GATEWAY_URL="https://gw.example/" OP_RUN_TOKEN="opagt_secret" \
+			OP_GIT_URL="$bare" OP_GIT_REF=main OP_WORKSPACE_DIR="$area" \
+			OP_REPO_DIR="$shared_repo" OP_WORKTREE_DIR="$shared_repo/.worktrees/$sid" OP_BRANCH="op/$sid" \
+			"$@" sh "$entry" >"$out" 2>"$err"
+		code=$?
+	}
+	cat >"$bin/codex-acp" <<STUB
+#!/bin/sh
+pwd >"$case/cwd.\$OP_BRANCH_TAG"
+STUB
+	chmod +x "$bin/codex-acp"
+	run_shared s1 OP_BRANCH_TAG=s1
+	[ "$code" = 0 ] || fail "shared start s1 exit = $code: $(cat "$err")"
+	run_shared s2 OP_BRANCH_TAG=s2
+	[ "$code" = 0 ] || fail "shared start s2 exit = $code: $(cat "$err")"
+	[ "$(cd "$(cat "$case/cwd.s1")" && pwd -P)" = "$(cd "$shared_repo/.worktrees/s1" && pwd -P)" ] || fail "s1 did not start in its worktree: $(cat "$case/cwd.s1")"
+	[ "$(cd "$(cat "$case/cwd.s2")" && pwd -P)" = "$(cd "$shared_repo/.worktrees/s2" && pwd -P)" ] || fail "s2 did not start in its worktree"
+	[ "$("$realgit" -C "$shared_repo/.worktrees/s1" branch --show-current)" = op/s1 ] || fail "s1 branch wrong"
+	[ "$("$realgit" -C "$shared_repo/.worktrees/s2" branch --show-current)" = op/s2 ] || fail "s2 branch wrong"
+	[ "$("$realgit" -C "$shared_repo" worktree list | wc -l | tr -d ' ')" = 3 ] || fail "want main + two worktrees: $("$realgit" -C "$shared_repo" worktree list)"
+	[ "$("$realgit" -C "$shared_repo" config gc.auto)" = 0 ] || fail "gc.auto is not 0"
+	[ "$("$realgit" -C "$shared_repo" config maintenance.auto)" = false ] || fail "maintenance.auto is not false"
+	[ "$("$realgit" -C "$shared_repo" config core.fsmonitor)" = false ] || fail "core.fsmonitor is not false"
+	grep -q opagt_secret "$shared_repo/.git/config" && fail "run token written into the shared repository config"
+	[ -z "$("$realgit" -C "$shared_repo" status --porcelain)" ] || fail "session worktrees show up in the main checkout status"
+	: >"$case/marker"
+	"$realgit" -C "$shared_repo" config entrypoint.test keep
+	run_shared s2 OP_BRANCH_TAG=s2
+	[ "$code" = 0 ] || fail "restart exit = $code: $(cat "$err")"
+	[ "$("$realgit" -C "$shared_repo" config entrypoint.test)" = keep ] || fail "restart re-cloned the shared repository"
+	grep -q "keeping the existing repository" "$err" || fail "restart did not keep the repository"
+	pass "shared repository: one clone, a worktree and branch per session, gc off"
+
+	# Race: another session finishes its clone between this clone and the move.
+	new_case sharedrace
+	src=$case/src
+	bare=$case/origin.git
+	"$realgit" init -q -b main "$src" && "$realgit" -C "$src" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init \
+		&& "$realgit" clone -q --bare "$src" "$bare" || fail "cannot prepare the local repository"
+	area=$case/area
+	shared_repo=$area/me/repos/app
+	cat >"$bin/git" <<STUB
+#!/bin/sh
+"$realgit" "\$@" || exit \$?
+if [ "\$1" = clone ] && [ ! -e "$shared_repo/.git" ]; then
+	mkdir -p "$(dirname "$shared_repo")"
+	"$realgit" clone -q "$bare" "$shared_repo" >&2
+	echo winner >"$shared_repo/winner"
+fi
+STUB
+	cat >"$bin/codex-acp" <<STUB
+#!/bin/sh
+exit 0
+STUB
+	chmod +x "$bin/git" "$bin/codex-acp"
+	run_shared s3
+	[ "$code" = 0 ] || fail "race start exit = $code: $(cat "$err")"
+	[ -f "$shared_repo/winner" ] || fail "the other session's repository was replaced"
+	[ -z "$(ls -A "$(dirname "$shared_repo")" | grep '^\.clone\.')" ] || fail "own clone left behind"
+	[ -d "$shared_repo/.worktrees/s3" ] || fail "no worktree after losing the clone race"
+	grep -q "cloned by another session" "$err" || fail "race not reported: $(cat "$err")"
+	pass "a clone that loses the race is discarded and the existing repository is used"
+else
+	[ "${REQUIRE_REAL_GIT:-}" = 1 ] && fail "shared repository checks need git (REQUIRE_REAL_GIT=1)"
+	echo "skip: shared repository checks need git on the host"
+fi
+
+# 14. areas without a repository: the agent starts in the workspace directory, no git call.
+new_case areasnorepo
+run_entry OP_GIT_URL= OP_WORKSPACE_DIR="$case/workspace"
+[ "$code" = 0 ] || fail "areas without repo exit code = $code"
+grep -q "^git " "$log" && fail "git called without OP_GIT_URL"
+pass "areas without a repository start in the workspace directory"
+
 if [ "$failures" -ne 0 ]; then
 	echo "$failures check(s) failed" >&2
 	exit 1

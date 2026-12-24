@@ -28,7 +28,8 @@ func (p *areaHubPortal) AgentSessionAreas(context.Context, routing.AgentSession)
 	return p.areas, nil
 }
 
-func (p *areaHubPortal) AgentInstanceEnv(_ context.Context, _ routing.AgentSession, _, _ string, workspace bool) (map[string]string, error) {
+func (p *areaHubPortal) AgentInstanceEnv(_ context.Context, _ routing.AgentSession, _, _ string, areas []portal.InstanceAreaDTO) (map[string]string, error) {
+	workspace := len(areas) > 0
 	p.workspace = append(p.workspace, workspace)
 	env := map[string]string{}
 	if workspace {

@@ -140,7 +140,7 @@ func (e agentHubEnv) InstanceEnv(ctx context.Context, sess routing.AgentSession,
 	if err != nil {
 		return acphub.InstanceSpec{}, err
 	}
-	env, err := e.s.Portal.AgentInstanceEnv(ctx, sess, runToken, e.s.PublicURL, header != "")
+	env, err := e.s.Portal.AgentInstanceEnv(ctx, sess, runToken, e.s.PublicURL, areas)
 	if err != nil {
 		return acphub.InstanceSpec{}, err
 	}

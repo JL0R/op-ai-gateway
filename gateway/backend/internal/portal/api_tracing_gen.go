@@ -257,7 +257,7 @@ func (_d *APIWithTracing) AgentChatSettings(ctx context.Context, t1 auth.Token, 
 	return _d.API.AgentChatSettings(ctx, t1, s1)
 }
 
-func (_d *APIWithTracing) AgentInstanceEnv(ctx context.Context, a1 routing.AgentSession, s1 string, s2 string, b1 bool) (m1 map[string]string, err error) {
+func (_d *APIWithTracing) AgentInstanceEnv(ctx context.Context, a1 routing.AgentSession, s1 string, s2 string, a2 []InstanceAreaDTO) (m1 map[string]string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentInstanceEnv")
 	defer span.End()
 	defer func() {
@@ -266,7 +266,7 @@ func (_d *APIWithTracing) AgentInstanceEnv(ctx context.Context, a1 routing.Agent
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.API.AgentInstanceEnv(ctx, a1, s1, s2, b1)
+	return _d.API.AgentInstanceEnv(ctx, a1, s1, s2, a2)
 }
 
 func (_d *APIWithTracing) AgentParentUsable(ctx context.Context, a1 routing.AgentSession) (b1 bool, err error) {

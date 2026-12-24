@@ -52,6 +52,11 @@ const (
 	// CodeGitConflictDropped is a conflict inside a .git directory: the local
 	// side was dropped instead of leaving a conflict copy in the repository.
 	CodeGitConflictDropped = "sync.git_conflict_dropped"
+	// CodeRepoGCEnabled is a git repository below <root>/repos whose config does not
+	// set gc.auto = 0: a background gc in one working copy rewrites objects other
+	// copies are syncing. The workload container's entrypoint sets it; the engine only
+	// reports. Any other problem replaces it.
+	CodeRepoGCEnabled = "sync.repo_gc_enabled"
 	// CodeEntrySkipped is a remote entry the copy could not materialize: an
 	// unclean or host-unsafe path, a symlink or file on its way, a local I/O
 	// failure.
@@ -166,6 +171,7 @@ type Copy struct {
 	opErr        string   // the problem the running operation reports
 	opConflicts  []string // conflict copies the running operation made
 	opGitDropped int      // conflicts in .git the running operation dropped
+	gcEnabled    bool     // a repo below repos/ lacks gc.auto = 0 (the last push's scan)
 	asides       []aside  // local files moved aside during the pass
 	// rmdirLater are remotely deleted directories (deepest first) that were
 	// not empty while their files were still being moved aside.
@@ -351,6 +357,9 @@ func (c *Copy) finish(err error, update func(*State)) {
 	defer c.smu.Unlock()
 	// A dropped .git conflict stays reported until another problem
 	// replaces it; GitDropped keeps the count either way.
+	if code == "" && c.gcEnabled && c.state.Error != CodeGitConflictDropped {
+		code = CodeRepoGCEnabled
+	}
 	if code != "" || c.state.Error != CodeGitConflictDropped {
 		c.state.Error = code
 	}

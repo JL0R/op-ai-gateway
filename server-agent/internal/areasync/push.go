@@ -50,6 +50,7 @@ func (c *Copy) Push(ctx context.Context) (PushResult, error) {
 		c.finish(nil, nil)
 		return PushResult{}, nil
 	}
+	c.gcEnabled = c.repoGCEnabled()
 	res, pending, err := c.pushLocked(ctx)
 	if errors.Is(err, areaclient.ErrUnavailable) {
 		// Nothing could be reached, so the push never looked: count the

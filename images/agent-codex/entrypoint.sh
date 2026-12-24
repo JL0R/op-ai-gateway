@@ -15,8 +15,19 @@
 #   OP_GIT_REF      branch, tag or commit to check out (optional)
 #   OP_GIT_DEPTH    clone depth, default 1; 0 clones the full history
 #   AGENT_REPO_DIR  checkout directory, default /workspace/repo
+#   OP_WORKSPACE_DIR  set when the instance has synced areas; the agent starts there when the
+#                   session has no repository
+#   OP_REPO_DIR, OP_WORKTREE_DIR, OP_BRANCH  set (with OP_GIT_URL) when the repository lives in
+#                   a shared area: it is cloned there once, and every session works in its own
+#                   git worktree on its own branch. The broker bearer then stays in the
+#                   process environment and is never written to the shared repository config.
 
 repo_dir=${AGENT_REPO_DIR:-/workspace/repo}
+shared_repo=0
+if [ -n "${OP_REPO_DIR:-}" ] && [ -n "${OP_GIT_URL:-}" ]; then
+	repo_dir=$OP_REPO_DIR
+	shared_repo=1
+fi
 
 # fail <reason>: the one stdout line the hub understands, then exit 3. Reasons are fixed
 # strings built here, never a value taken from the environment.
@@ -65,15 +76,37 @@ persist_header() {
 
 gateway=${OP_GATEWAY_URL%/}
 
+# export_git_auth: the scoped bearer in git's environment config (never argv, so ps cannot
+# show it): git sends it to the gateway URL only.
+export_git_auth() {
+	GIT_CONFIG_COUNT=1
+	GIT_CONFIG_KEY_0="http.$gateway/.extraHeader"
+	GIT_CONFIG_VALUE_0="Authorization: Bearer $OP_RUN_TOKEN"
+	GIT_TERMINAL_PROMPT=0
+	export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_TERMINAL_PROMPT
+}
+
+# git_config_retry <repo> <key> <value>: concurrent sessions may hold the config lock.
+git_config_retry() {
+	n=0
+	while [ "$n" -lt 5 ]; do
+		git -C "$1" config "$2" "$3" >&2 && return 0
+		n=$((n + 1))
+		sleep 0.2
+	done
+	return 1
+}
+
 if [ -d "$repo_dir/.git" ]; then
 	echo "entrypoint: keeping the existing repository in $repo_dir" >&2
 	if [ -n "${OP_GIT_URL:-}" ] && [ -n "$gateway" ] && [ -n "${OP_RUN_TOKEN:-}" ]; then
-		persist_header "$repo_dir"
+		if [ "$shared_repo" = 1 ]; then export_git_auth; else persist_header "$repo_dir"; fi
 	fi
 elif [ -n "${OP_GIT_URL:-}" ]; then
 	[ -n "${OP_GATEWAY_URL:-}" ] || fail "OP_GATEWAY_URL is not set"
 	[ -n "${OP_RUN_TOKEN:-}" ] || fail "OP_RUN_TOKEN is not set"
 	depth=${OP_GIT_DEPTH:-1}
+	[ "$shared_repo" = 1 ] && depth=${OP_GIT_DEPTH:-0}
 	case $depth in
 	'' | *[!0-9]*) fail "OP_GIT_DEPTH is not a number" ;;
 	esac
@@ -91,11 +124,7 @@ elif [ -n "${OP_GIT_URL:-}" ]; then
 	mkdir -p "$parent" 2>/dev/null
 	# The bearer goes in git's environment config (never argv, so ps cannot show it) and is
 	# scoped to the gateway URL: git sends it to no other host.
-	GIT_CONFIG_COUNT=1
-	GIT_CONFIG_KEY_0="http.$gateway/.extraHeader"
-	GIT_CONFIG_VALUE_0="Authorization: Bearer $OP_RUN_TOKEN"
-	GIT_TERMINAL_PROMPT=0
-	export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_TERMINAL_PROMPT
+	export_git_auth
 	# Every clone attempt goes into a fresh directory this script created beside the target;
 	# only that directory is ever deleted, and a finished clone is moved into place.
 	tmp=$(mktemp -d "$parent/.clone.XXXXXX") || fail "cannot create a clone directory"
@@ -112,10 +141,19 @@ elif [ -n "${OP_GIT_URL:-}" ]; then
 		rm -rf "$tmp"
 		fail "clone failed: git exited with status $status"
 	fi
+	# Another session may have cloned into the shared area while this clone ran: its
+	# repository wins, this clone is discarded.
+	if [ "$shared_repo" = 1 ] && [ -d "$repo_dir/.git" ]; then
+		rm -rf "$tmp"
+		echo "entrypoint: $repo_dir was cloned by another session; keeping it" >&2
+		clone_lost=1
+	fi
 	# An empty target directory may already exist (an earlier mkdir, or a mount point that
 	# cannot be replaced): the clone's entries move into it, and it is re-checked as still
 	# empty first. Otherwise the whole clone directory is renamed into place.
-	if [ -d "$repo_dir" ]; then
+	if [ "${clone_lost:-0}" = 1 ]; then
+		:
+	elif [ -d "$repo_dir" ]; then
 		if [ -n "$(ls -A "$repo_dir" 2>/dev/null)" ]; then
 			rm -rf "$tmp"
 			echo "entrypoint: $repo_dir changed during the clone; leaving it alone" >&2
@@ -130,10 +168,35 @@ elif [ -n "${OP_GIT_URL:-}" ]; then
 		rm -rf "$tmp"
 		fail "cannot move the clone into the workspace directory"
 	fi
-	persist_header "$repo_dir"
-	unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+	if [ "$shared_repo" != 1 ]; then
+		persist_header "$repo_dir"
+		unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+	fi
+elif [ -n "${OP_WORKSPACE_DIR:-}" ]; then
+	# Areas but no repository: the agent starts at the top of its areas (spec §6.5).
+	cd "$OP_WORKSPACE_DIR" || fail "cannot enter the workspace directory"
+	exec codex-acp
 else
 	mkdir -p "$repo_dir" || fail "cannot create the workspace directory"
+fi
+
+if [ "$shared_repo" = 1 ]; then
+	[ -n "${OP_WORKTREE_DIR:-}" ] && [ -n "${OP_BRANCH:-}" ] || fail "OP_WORKTREE_DIR or OP_BRANCH is not set"
+	# Several sessions share this repository through the sync: no background gc, maintenance
+	# or fsmonitor (they would rewrite objects other copies are syncing), and the session
+	# worktrees stay out of the main checkout's status.
+	git_config_retry "$repo_dir" gc.auto 0 || fail "cannot configure the shared repository"
+	git_config_retry "$repo_dir" maintenance.auto false || fail "cannot configure the shared repository"
+	git_config_retry "$repo_dir" core.fsmonitor false || fail "cannot configure the shared repository"
+	if [ -d "$repo_dir/.git/info" ] && ! grep -qx '/.worktrees/' "$repo_dir/.git/info/exclude" 2>/dev/null; then
+		echo '/.worktrees/' >>"$repo_dir/.git/info/exclude"
+	fi
+	if [ ! -e "$OP_WORKTREE_DIR" ]; then
+		git_quiet -C "$repo_dir" worktree add -B "$OP_BRANCH" "$OP_WORKTREE_DIR" "${OP_GIT_REF:-HEAD}" \
+			|| fail "cannot create the session worktree"
+	fi
+	cd "$OP_WORKTREE_DIR" || fail "cannot enter the session worktree"
+	exec codex-acp
 fi
 
 cd "$repo_dir" || fail "cannot enter the workspace directory"
