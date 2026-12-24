@@ -18875,6 +18875,12 @@ what the gateway would do for the token.
    unlike setup, fails with config untouched when the endpoint cannot be asked (a 404 still removes the header).
    `gpt-image-2` is left out
    of the Codex model catalog, since the image tool, not the model picker, reaches it.
+   *Web search has its own switch.* Codex offers its standalone `web.run` to a custom provider when the header is
+   present or when the provider sets `supports_standalone_web_search = true`; with neither, GPT models get no web
+   search at all. `setup` and `features` therefore set that flag from `web_search` (and delete the key otherwise,
+   which also removes a stale `false`), independently of the header, so a token with search but no images still
+   gets search. Local models get the Responses hosted `web_search` tool regardless, which is the gateway's own
+   search and needs nothing in the provider. The gateway API is unchanged.
 4. *The header never leaves the gateway.* It only switches the client's tool on; the gateway forwards no client
    header upstream on image or search calls (Part 1, Part 3), `x-openai-actor-authorization` included.
 

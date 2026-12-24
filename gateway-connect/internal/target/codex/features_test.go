@@ -148,3 +148,33 @@ func TestWithActorHeaderTreatsANullTableAsAbsent(t *testing.T) {
 		t.Fatalf("image off wrote http_headers = %v", v)
 	}
 }
+
+func TestWithStandaloneSearchSetsAndDeletes(t *testing.T) {
+	p := mustObj(t, `{"base_url": "https://gw.example/v1"}`)
+	withStandaloneSearch(p, true)
+	if field(p, standaloneSearchKey) != true {
+		t.Fatalf("flag not set: %s", encodeForTest(t, p))
+	}
+	withStandaloneSearch(p, false)
+	if _, present := p.Get(standaloneSearchKey); present {
+		t.Fatalf("flag kept: %s", encodeForTest(t, p))
+	}
+	withStandaloneSearch(p, false) // deleting an absent key is a no-op
+	if len(p.Keys()) != 1 {
+		t.Fatalf("keys %v", p.Keys())
+	}
+	stale := mustObj(t, `{"supports_standalone_web_search": false}`)
+	withStandaloneSearch(stale, false)
+	if len(stale.Keys()) != 0 {
+		t.Fatalf("stale false kept: %s", encodeForTest(t, stale))
+	}
+}
+
+func TestFeatureLinesReportRemovalOfAStaleFalseFlag(t *testing.T) {
+	current := mustObj(t, `{"supports_standalone_web_search": false}`)
+	desired := mustObj(t, `{}`)
+	lines := featureLines(Features{Answered: true}, desired, current)
+	if len(lines) != 1 || !strings.Contains(lines[0], "entfernt") {
+		t.Fatalf("lines %q", lines)
+	}
+}
