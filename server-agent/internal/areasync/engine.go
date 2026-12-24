@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package areasync
+
+import (
+	"context"
+	"errors"
+	"io"
+	"op-ai-server-agent/internal/areaclient"
+	"sync"
+	"time"
+)
+
+// Timing of the modes.
+const (
+	// debounceDelay is the quiet time after the last local change before a
+	// live copy pushes, so a burst of writes becomes one append.
+	debounceDelay = 200 * time.Millisecond
+	// defaultInterval is the interval mode's period without IntervalSeconds.
+	defaultInterval = 30 * time.Second
+	// minBackoff and maxBackoff bound the wait before the journal
+	// subscription reconnects.
+	minBackoff = time.Second
+	maxBackoff = 30 * time.Second
+)
+
+// rescanEvery is the live mode's safety-net rescan.
+var rescanEvery = 60 * time.Second
+
+// watcher reports that something in the working tree changed. Events is
+// nil where there is no watcher (the copy then relies on rescans).
+type watcher interface {
+	Events() <-chan struct{}
+	Close() error
+}
+
+// Run syncs the copy in its mode until ctx ends or Close is called:
+//   - live follows the journal subscription, applying remote records as they
+//     come, and pushes 200 ms after local changes settle (inotify on Linux),
+//     plus a rescan every 60 s;
+//   - interval pushes and pulls every IntervalSeconds (default 30 s).
+//
+// Problems show in State; Run itself keeps going.
+func (c *Copy) Run(ctx context.Context) {
+	c.smu.Lock()
+	if c.stopped {
+		c.smu.Unlock()
+		return
+	}
+	c.runs.Add(1)
+	c.smu.Unlock()
+	defer c.runs.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-c.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	if c.spec.Mode == ModeLive {
+		c.runLive(ctx)
+		return
+	}
+	c.runInterval(ctx)
+}
+
+func (c *Copy) runInterval(ctx context.Context) {
+	every := time.Duration(c.spec.IntervalSeconds) * time.Second
+	if every <= 0 {
+		every = defaultInterval
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		c.syncOnce(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// syncOnce pushes, then pulls; problems are in State.
+func (c *Copy) syncOnce(ctx context.Context) {
+	_, _ = c.Push(ctx)
+	_ = c.Pull(ctx)
+}
+
+func (c *Copy) runLive(ctx context.Context) {
+	var events <-chan struct{}
+	if w, err := newWatcher(c.work, c.skipDir); err == nil {
+		defer w.Close()
+		events = w.Events()
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.follow(ctx)
+	}()
+	defer wg.Wait()
+	c.syncOnce(ctx)
+	rescan := time.NewTicker(rescanEvery)
+	defer rescan.Stop()
+	debounce := time.NewTimer(debounceDelay)
+	debounce.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-events:
+			debounce.Reset(debounceDelay)
+		case <-debounce.C:
+			_, _ = c.Push(ctx)
+		case <-rescan.C:
+			_, _ = c.Push(ctx)
+		}
+	}
+}
+
+// skipDir tells the watcher which directories (slash-separated, relative to
+// the working tree) it need not watch: ignored ones.
+func (c *Copy) skipDir(rel string) bool {
+	return c.ign.Load().ignored("/"+rel, true)
+}
+
+// follow keeps the journal subscription of a live copy: it catches up with
+// a pull, then applies every record the stream brings. A stream that ends
+// or fails reconnects after a backoff (1 s doubling to 30 s); one compacted
+// past the copy reloads the tree on the next pull.
+func (c *Copy) follow(ctx context.Context) {
+	backoff := minBackoff
+	for ctx.Err() == nil {
+		if err := c.Pull(ctx); err == nil {
+			got := false
+			err = c.do(ctx, func(cl *areaclient.Client) error {
+				return cl.Stream(ctx, c.treeSeq()+1, func(rec areaclient.Record) error {
+					got = true
+					return c.onRecord(ctx, rec)
+				})
+			})
+			if got || errors.Is(err, io.EOF) {
+				backoff = minBackoff
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(2*backoff, maxBackoff)
+	}
+}

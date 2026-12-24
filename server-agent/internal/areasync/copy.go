@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// Package areasync keeps a local working tree and an encrypted file area in
+// step: the workload ServerAgent's sync engine for agent working copies. A
+// Copy materializes the area (opened with its keys, internal/areacrypt) as
+// plain files under <dir>/work, pushes local changes as compare-and-swap
+// journal appends and applies remote ones, with the gateway client's
+// conflict semantics: a change is never silently lost, the loser of a race
+// becomes a conflict copy next to the winner.
+//
+// Every host file operation goes through an os.Root on the copy's directory
+// or its work/ tree, so nothing an area holds (a symlink to /etc, a "..")
+// can make the engine write, chmod or delete outside the working copy.
+package areasync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"op-ai-server-agent/internal/areaclient"
+	"op-ai-server-agent/internal/areacrypt"
+	"op-ai-server-agent/internal/fsx"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Sync modes this package runs (Task 14 adds start_end and auto).
+const (
+	ModeLive     = "live"
+	ModeInterval = "interval"
+)
+
+// Problem codes in State.Error.
+const (
+	// CodeGitConflictDropped is a conflict inside a .git directory: the local
+	// side was dropped instead of leaving a conflict copy in the repository.
+	CodeGitConflictDropped = "sync.git_conflict_dropped"
+	// CodeEntrySkipped is a remote entry the copy could not materialize: an
+	// unclean or host-unsafe path, a symlink or file on its way, a local I/O
+	// failure.
+	CodeEntrySkipped       = "sync.entry_skipped"
+	CodeStorageUnavailable = "sync.storage_unavailable"
+	CodeReadOnly           = "sync.read_only"
+	CodeQuotaExceeded      = "sync.quota_exceeded"
+	CodeTooLarge           = "sync.too_large"
+	// CodeStale is a push that kept losing races to other writers.
+	CodeStale = "sync.stale"
+	// CodeLocalIO prefixes a local file-system failure (path-free).
+	CodeLocalIO = "sync.local_io"
+)
+
+// Spec is what a working copy syncs and how.
+type Spec struct {
+	// AreaID is the area; it must be Keys.AreaID.
+	AreaID string
+	// Root is the visible root the area is mounted under ("/me", ...).
+	Root     string
+	ReadOnly bool
+	Keys     *areacrypt.Keys
+	// Targets reach the area's storage server: direct first, relay last.
+	// Each call tries them in order while they are unavailable.
+	Targets         []areaclient.Target
+	Mode            string
+	IntervalSeconds int
+	// Writer is recorded in every entry and named in conflict copies
+	// ("agent <session id prefix>").
+	Writer string
+	// Epoch is the fencing epoch of an exclusive area's lease; nil for a
+	// shared area (appends are unfenced).
+	Epoch func() uint64
+}
+
+// PushResult is what one Push did: entries appended, and the conflict
+// copies it made.
+type PushResult struct {
+	Pushed, Conflicts int
+	ConflictPaths     []string
+}
+
+// State is a copy's sync state for the gateway's view.
+type State struct {
+	Mode, Path         string
+	RTTMillis          int
+	PendingLocal       int
+	LastPush, LastPull time.Time
+	// Conflicts counts the conflict copies made since Open.
+	Conflicts int
+	// Paused is set while no target can be reached; work goes on locally.
+	Paused bool
+	// Error is the problem the last operation reported ("" when none).
+	Error string
+	// Skipped counts remote entries that were not materialized (see
+	// CodeEntrySkipped).
+	Skipped int
+}
+
+// Errors of Open and of a closed copy.
+var (
+	ErrSpec   = errors.New("areasync: invalid spec")
+	ErrClosed = errors.New("areasync: working copy closed")
+)
+
+// Copy is one working copy. Its methods are safe for concurrent use; sync
+// operations run one at a time.
+type Copy struct {
+	spec    Spec
+	now     func() time.Time
+	base    *os.Root // the copy's directory: index.json, tmp/
+	work    *os.Root // work/, the working tree
+	clients []*areaclient.Client
+	ign     atomic.Pointer[ignorer]
+
+	mu     sync.Mutex // one sync operation at a time; guards the fields below
+	closed bool
+	index  map[string]indexEntry
+	tree   *areaclient.Tree // the remote namespace; nil until loaded
+	// skippedPaths are remote paths that could not be materialized;
+	// badEntries counts journal entries whose payload did not decode.
+	skippedPaths map[string]bool
+	badEntries   int
+	opErr        string   // the problem the running operation reports
+	opConflicts  []string // conflict copies the running operation made
+	// unlocked are the read-only copy's directories a pass touched: true
+	// once made writable; all are given mode 0555 again at its end.
+	unlocked map[string]bool
+
+	smu     sync.Mutex // guards state, stopping and runs
+	state   State
+	stop    chan struct{}
+	stopped bool
+	runs    sync.WaitGroup
+}
+
+// Open opens (or creates) the working copy in dir: dir/work is the working
+// tree, dir/index.json the synced base of every path, dir/tmp staging for
+// index writes. It does not touch the network; Pull fills the tree.
+func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
+	if s.Keys == nil || s.AreaID == "" || s.AreaID != s.Keys.AreaID || len(s.Targets) == 0 {
+		return nil, ErrSpec
+	}
+	if s.Mode != ModeLive && s.Mode != ModeInterval {
+		return nil, fmt.Errorf("%w: unknown mode %q", ErrSpec, s.Mode)
+	}
+	if now == nil {
+		now = time.Now
+	}
+	clients := make([]*areaclient.Client, 0, len(s.Targets))
+	for _, t := range s.Targets {
+		hc, err := areaclient.NewHTTPClient(t)
+		if err != nil {
+			return nil, err
+		}
+		clients = append(clients, areaclient.New(t, s.Keys, hc))
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	base, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	c := &Copy{
+		spec: s, now: now, base: base, clients: clients,
+		skippedPaths: map[string]bool{}, stop: make(chan struct{}),
+		state: State{Mode: s.Mode},
+	}
+	if err := c.openTree(); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	c.ign.Store(newIgnorer(nil))
+	return c, nil
+}
+
+// openTree prepares work/ and tmp/ and loads the index.
+func (c *Copy) openTree() error {
+	if err := c.base.Mkdir(workDir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	// Staging left by a crash is garbage: the old index is still whole.
+	if err := c.base.RemoveAll(tmpDir); err != nil {
+		return err
+	}
+	if err := c.base.Mkdir(tmpDir, 0o700); err != nil {
+		return err
+	}
+	work, err := c.base.OpenRoot(workDir)
+	if err != nil {
+		return err
+	}
+	idx, err := loadIndex(c.base, c.spec.AreaID)
+	if err != nil {
+		_ = work.Close()
+		return err
+	}
+	c.work, c.index = work, idx
+	return nil
+}
+
+// State returns the copy's sync state.
+func (c *Copy) State() State {
+	c.smu.Lock()
+	defer c.smu.Unlock()
+	return c.state
+}
+
+// Close stops Run, makes the final push (a read-only copy pushes nothing)
+// and closes the copy. The working tree stays on disk.
+func (c *Copy) Close(ctx context.Context) error {
+	c.smu.Lock()
+	if !c.stopped {
+		c.stopped = true
+		close(c.stop)
+	}
+	c.smu.Unlock()
+	c.runs.Wait()
+	_, err := c.Push(ctx)
+	if errors.Is(err, ErrClosed) {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	if serr := saveIndex(c.base, c.spec.AreaID, c.index); err == nil {
+		err = serr
+	}
+	_ = c.work.Close()
+	_ = c.base.Close()
+	return err
+}
+
+// --- operations ---
+
+// begin starts a sync operation; the caller holds c.mu.
+func (c *Copy) begin() error {
+	if c.closed {
+		return ErrClosed
+	}
+	c.opErr, c.opConflicts = "", nil
+	return nil
+}
+
+// report records a problem of the running operation; the first one wins.
+func (c *Copy) report(code string) {
+	if c.opErr == "" {
+		c.opErr = code
+	}
+}
+
+// finish ends a sync operation: the state takes its problem (or err's) and
+// its conflict copies. The caller holds c.mu.
+func (c *Copy) finish(err error, update func(*State)) {
+	code := c.opErr
+	if err != nil && !errors.Is(err, context.Canceled) {
+		code = codeFor(err)
+	}
+	c.smu.Lock()
+	defer c.smu.Unlock()
+	c.state.Error = code
+	c.state.Conflicts += len(c.opConflicts)
+	c.state.Skipped = c.badEntries + len(c.skippedPaths)
+	if update != nil {
+		update(&c.state)
+	}
+}
+
+func (c *Copy) setPaused(p bool) {
+	c.smu.Lock()
+	c.state.Paused = p
+	c.smu.Unlock()
+}
+
+// localError is a local file-system failure; its code names no path.
+type localError struct{ err error }
+
+func (e *localError) Error() string { return "areasync: local: " + e.err.Error() }
+func (e *localError) Unwrap() error { return e.err }
+
+func local(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &localError{err}
+}
+
+// codeFor maps an operation's error to a State.Error code.
+func codeFor(err error) string {
+	var le *localError
+	switch {
+	case errors.As(err, &le):
+		return CodeLocalIO + ": " + fsx.PathFree(le.err)
+	case errors.Is(err, errStale):
+		return CodeStale
+	case errors.Is(err, areaclient.ErrReadOnly):
+		return CodeReadOnly
+	case errors.Is(err, areaclient.ErrQuota):
+		return CodeQuotaExceeded
+	case errors.Is(err, areaclient.ErrTooLarge):
+		return CodeTooLarge
+	}
+	return CodeStorageUnavailable
+}
+
+// do runs fn against the targets in order, moving on while one is
+// unavailable. When every target is, the copy is paused; any answer
+// unpauses it.
+func (c *Copy) do(ctx context.Context, fn func(*areaclient.Client) error) error {
+	var err error
+	for _, cl := range c.clients {
+		if err = fn(cl); !errors.Is(err, areaclient.ErrUnavailable) || ctx.Err() != nil {
+			break
+		}
+	}
+	if ctx.Err() == nil {
+		c.setPaused(errors.Is(err, areaclient.ErrUnavailable))
+	}
+	return err
+}
+
+// epoch is the fencing epoch of an append (0: unfenced).
+func (c *Copy) epoch() uint64 {
+	if c.spec.Epoch == nil {
+		return 0
+	}
+	return c.spec.Epoch()
+}
+
+// loadIgnorer reads .opignore from the working tree's root.
+func (c *Copy) loadIgnorer() {
+	data, err := c.work.ReadFile(ignoreFile)
+	if err != nil || len(data) > maxIgnoreFile {
+		data = nil
+	}
+	c.ign.Store(newIgnorer(data))
+}
+
+// skip records that the remote path p was not materialized.
+func (c *Copy) skip(p string) {
+	c.skippedPaths[p] = true
+	c.report(CodeEntrySkipped)
+}
