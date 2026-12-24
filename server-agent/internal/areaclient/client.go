@@ -100,30 +100,47 @@ var (
 )
 
 // Target is the storage server holding an area and the area's key there.
-// BaseURL is the server's origin (scheme included); TLS and CA only matter
-// to NewHTTPClient.
+// BaseURL is the server's origin (scheme included); TLS, ServerName and CA
+// only matter to NewHTTPClient.
 type Target struct {
 	BaseURL, ServerName, Secret string
 	TLS                         bool
 	CA                          []byte
 }
 
-// NewHTTPClient returns an HTTP client for t: with TLS it verifies the
-// server against CA (PEM; the system roots when empty) under ServerName. It
-// sets no Timeout, because a subscription is a long-lived response.
+// NewHTTPClient returns an HTTP client for t. Target.TLS must agree with the
+// scheme of BaseURL (https with TLS, http without), else it is an error: TLS
+// with http:// would send the secret in cleartext, and https:// without TLS
+// would skip the pinned CA. With TLS the server is verified against CA (PEM;
+// the system roots when empty) under ServerName. The transport is a clone of
+// http.DefaultTransport in both modes (so proxy settings are honoured) and
+// sets no Timeout, because a subscription is a long-lived response. The
+// client never follows a redirect, so the bearer secret cannot be forwarded:
+// storage routes do not redirect, and a 3xx surfaces as an ordinary refusal.
 func NewHTTPClient(t Target) (*http.Client, error) {
-	if !t.TLS {
-		return &http.Client{}, nil
+	u, err := url.Parse(t.BaseURL)
+	if err != nil {
+		return nil, errors.New("areaclient: the storage server URL does not parse")
 	}
-	cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: t.ServerName}
-	if len(t.CA) > 0 {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(t.CA) {
-			return nil, errors.New("areaclient: the storage server CA does not parse")
+	if want := map[bool]string{true: "https", false: "http"}[t.TLS]; u.Scheme != want {
+		return nil, fmt.Errorf("areaclient: TLS=%t does not match the %q scheme of the storage server URL", t.TLS, u.Scheme)
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if t.TLS {
+		cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: t.ServerName}
+		if len(t.CA) > 0 {
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(t.CA) {
+				return nil, errors.New("areaclient: the storage server CA does not parse")
+			}
+			cfg.RootCAs = pool
 		}
-		cfg.RootCAs = pool
+		tr.TLSClientConfig = cfg
 	}
-	return &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}, nil
+	return &http.Client{
+		Transport:     tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, nil
 }
 
 // Client speaks one area on one storage server. It is safe for concurrent
@@ -507,6 +524,10 @@ func (c *Client) Stream(ctx context.Context, from uint64, fn func(Record) error)
 		if err := fn(line.Record); err != nil {
 			return err
 		}
+	}
+	if err := sc.Err(); err != nil && ctx.Err() == nil && !idle.Load() {
+		// An over-long line or a broken read is not a graceful end.
+		return fmt.Errorf("%w: unreadable stream", ErrUnavailable)
 	}
 	switch {
 	case ctx.Err() != nil:

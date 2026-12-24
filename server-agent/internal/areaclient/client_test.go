@@ -7,13 +7,21 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/areacrypt"
@@ -23,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -62,16 +71,111 @@ func realStore(t *testing.T) (rw, ro *Client) {
 	return New(Target{BaseURL: srv.URL, Secret: testRW}, keys, nil), New(Target{BaseURL: srv.URL, Secret: testRO}, keys, nil)
 }
 
+func pemOf(der []byte) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// otherCA returns the PEM of a self-signed CA unrelated to httptest's.
+func otherCA(t *testing.T) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "other ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pemOf(der)
+}
+
 func TestNewHTTPClient(t *testing.T) {
-	hc, err := NewHTTPClient(Target{})
-	if err != nil || hc == nil {
+	if hc, err := NewHTTPClient(Target{BaseURL: "http://127.0.0.1:1"}); err != nil || hc == nil {
 		t.Fatalf("plain: %v", err)
 	}
-	if _, err := NewHTTPClient(Target{TLS: true, CA: []byte("not pem")}); err == nil {
+	if _, err := NewHTTPClient(Target{BaseURL: "https://127.0.0.1:1", TLS: true, CA: []byte("not pem")}); err == nil {
 		t.Fatal("a CA that does not parse must be refused")
 	}
-	if hc, err := NewHTTPClient(Target{TLS: true, ServerName: "storage"}); err != nil || hc.Transport == nil {
+	if hc, err := NewHTTPClient(Target{BaseURL: "https://127.0.0.1:1", TLS: true, ServerName: "storage"}); err != nil || hc.Transport == nil {
 		t.Fatalf("tls: %v", err)
+	}
+}
+
+// TestNewHTTPClientRefusesSchemeMismatch: TLS=true with http:// would send the
+// secret in cleartext; TLS=false with https:// would skip the pinned CA.
+func TestNewHTTPClientRefusesSchemeMismatch(t *testing.T) {
+	for _, tg := range []Target{
+		{BaseURL: "http://127.0.0.1:1", TLS: true},
+		{BaseURL: "https://127.0.0.1:1", TLS: false},
+		{BaseURL: "127.0.0.1:1"},
+		{BaseURL: ""},
+	} {
+		if hc, err := NewHTTPClient(tg); err == nil {
+			t.Errorf("%+v: got a client (%v), want an error", tg, hc != nil)
+		}
+	}
+}
+
+// TestTLSPinning handshakes against a TLS server: the pinned CA is trusted, a
+// different CA is rejected and so is a server name the certificate lacks.
+func TestTLSPinning(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"stored_bytes":7}`)
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // the rejected handshakes are expected
+	srv.StartTLS()
+	defer srv.Close()
+	good := pemOf(srv.Certificate().Raw)
+	usage := func(t *testing.T, tg Target) error {
+		t.Helper()
+		tg.BaseURL, tg.TLS = srv.URL, true
+		hc, err := NewHTTPClient(tg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := New(tg, testKeys(t), hc).Usage(context.Background())
+		if err == nil && u.StoredBytes != 7 {
+			t.Fatalf("usage = %+v", u)
+		}
+		return err
+	}
+	// httptest's certificate is valid for example.com and 127.0.0.1.
+	if err := usage(t, Target{CA: good, ServerName: "example.com"}); err != nil {
+		t.Fatalf("matching CA and name: %v", err)
+	}
+	if err := usage(t, Target{CA: otherCA(t), ServerName: "example.com"}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("wrong CA: err = %v, want ErrUnavailable", err)
+	}
+	if err := usage(t, Target{CA: good, ServerName: "storage.invalid"}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("wrong server name: err = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestClientDoesNotFollowRedirects(t *testing.T) {
+	var elsewhere atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { elsewhere.Add(1) }))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/v1/areas/x/usage", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	tg := Target{BaseURL: srv.URL, Secret: "s3cret"}
+	hc, err := NewHTTPClient(tg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = New(tg, testKeys(t), hc).Usage(context.Background())
+	var se *StorageError
+	if !errors.As(err, &se) || se.Status != http.StatusTemporaryRedirect || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Usage over a redirect = %v, want a 307 refusal", err)
+	}
+	if elsewhere.Load() != 0 {
+		t.Fatal("the redirect target was contacted")
 	}
 }
 
@@ -641,4 +745,71 @@ func TestTreeFromGatewayWrittenArea(t *testing.T) {
 			t.Errorf("%s was deleted but is in the tree", gone)
 		}
 	}
+}
+
+// TestStreamScannerError: a line over the limit is an error, not the graceful
+// end (io.EOF) of a stream.
+func TestStreamScannerError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		chunk := bytes.Repeat([]byte("x"), 1<<20)
+		for range maxStreamLine/len(chunk) + 2 {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	c := New(Target{BaseURL: srv.URL}, testKeys(t), nil)
+	err := c.Stream(context.Background(), 1, func(Record) error { return nil })
+	if !errors.Is(err, ErrUnavailable) || errors.Is(err, io.EOF) {
+		t.Fatalf("over-long line = %v, want ErrUnavailable", err)
+	}
+}
+
+// TestApplyMoveAndTypeChange: a move is a put at the new path plus a delete of
+// the old id; a file replaced by a directory at the same path keeps one node.
+func TestApplyMoveAndTypeChange(t *testing.T) {
+	k := testKeys(t)
+	c := New(Target{BaseURL: "http://unused"}, k, nil)
+	chunk := strings.Repeat("cd", 32)
+	file := Node{Type: TypeFile, Size: 3, Chunks: []string{chunk}, Sizes: []int64{3}, MTime: time.Unix(1, 0).UTC()}
+	entry := func(e Entry, err error) Entry {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	oldPut := entry(c.PutEntry("/a/old.txt", file, "", "w"))
+	apply := func(tr *Tree, es ...Entry) {
+		t.Helper()
+		if err := tr.Apply(Record{Seq: tr.Seq + 1, Entries: es}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("move", func(t *testing.T) {
+		tr := NewTree(k)
+		apply(tr, oldPut)
+		newPut := entry(c.PutEntry("/b/new.txt", file, "", "w"))
+		apply(tr, newPut, entry(c.DeleteEntry("/a/old.txt", oldPut.NewVersionID, "w")))
+		if got := tr.Paths(); !slices.Equal(got, []string{"/b/new.txt"}) {
+			t.Fatalf("paths = %v, want only the new one", got)
+		}
+		if n := tr.Nodes["/b/new.txt"]; n.VersionID != newPut.NewVersionID || n.FileID != newPut.FileID {
+			t.Fatalf("node = %+v", n)
+		}
+		if len(tr.byID) != 1 {
+			t.Fatalf("byID = %v", tr.byID)
+		}
+	})
+	t.Run("file to dir", func(t *testing.T) {
+		tr := NewTree(k)
+		apply(tr, oldPut)
+		dir := entry(c.PutEntry("/a/old.txt", Node{Type: TypeDir, MTime: time.Unix(2, 0).UTC()}, oldPut.NewVersionID, "w"))
+		apply(tr, dir)
+		n, ok := tr.Nodes["/a/old.txt"]
+		if len(tr.Nodes) != 1 || !ok || n.Type != TypeDir || len(n.Chunks) != 0 || n.Size != 0 || n.VersionID != dir.NewVersionID {
+			t.Fatalf("nodes = %+v", tr.Nodes)
+		}
+	})
 }
