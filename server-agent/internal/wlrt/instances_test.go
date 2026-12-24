@@ -34,7 +34,7 @@ func (h *harness) ensureInstance(id, key string, env map[string]string) instRes 
 	h.t.Helper()
 	ch := make(chan instRes, 1)
 	go func() {
-		addr, rel, err := h.r.EnsureInstance(context.Background(), id, key, env)
+		addr, rel, err := h.r.EnsureInstance(context.Background(), id, key, env, nil)
 		ch <- instRes{addr, rel, err}
 	}()
 	select {
@@ -193,7 +193,7 @@ func TestInstanceStartingIsNotEvictable(t *testing.T) {
 	h := newHarness(t, fd, nil)
 	h.r.Apply(docOf(mcpSpec("m", 1)))
 	go func() {
-		_, rel, _ := h.r.EnsureInstance(context.Background(), "m", ikey(1), map[string]string{})
+		_, rel, _ := h.r.EnsureInstance(context.Background(), "m", ikey(1), map[string]string{}, nil)
 		rel()
 	}()
 	h.waitFor("instance starting", func() bool { return len(fd.callsWith("start ")) == 1 })
@@ -213,7 +213,7 @@ func TestRouterConcurrentInstanceCreateOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			addr, rel, err := h.r.EnsureInstance(context.Background(), "m", k, map[string]string{"A": fmt.Sprint(i)})
+			addr, rel, err := h.r.EnsureInstance(context.Background(), "m", k, map[string]string{"A": fmt.Sprint(i)}, nil)
 			res[i] = instRes{addr, rel, err}
 		}()
 	}
@@ -466,7 +466,7 @@ func TestInstanceEnvIsNotWrittenToTheDocumentCache(t *testing.T) {
 func (h *harness) asyncInstance(id, key string, env map[string]string) chan instRes {
 	ch := make(chan instRes, 1)
 	go func() {
-		addr, rel, err := h.r.EnsureInstance(context.Background(), id, key, env)
+		addr, rel, err := h.r.EnsureInstance(context.Background(), id, key, env, nil)
 		ch <- instRes{addr, rel, err}
 	}()
 	return ch
@@ -567,7 +567,7 @@ func TestAgentWorkloadTypeBuildsStdioInstance(t *testing.T) {
 	// driver none, no port.
 	var inst ContainerSpec
 	h.r.call(func() { inst = instanceSpec(h.r.ctrs["ag"].spec, ikey(1), nil) })
-	cfg := BuildCreateConfig(inst, "op-wl-ag", 0)
+	cfg := BuildCreateConfig(inst, "op-wl-ag", 0, nil)
 	if !cfg.OpenStdin || cfg.HostConfig.LogConfig == nil || cfg.HostConfig.LogConfig.Type != "none" || len(cfg.ExposedPorts) != 0 {
 		t.Fatalf("config %+v", cfg)
 	}

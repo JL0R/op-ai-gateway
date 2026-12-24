@@ -45,7 +45,10 @@ func (s *Server) newAgentHubDeps() acphub.Deps {
 		PublicURL:       s.PublicURL,
 		InstanceKey:     AgentInstanceKey,
 		ServerAgentLost: s.agentServerLost,
-		Logger:          slog.Default(),
+		RevokeAreas: func(ctx context.Context, sessionID string) error {
+			return s.Portal.RevokeAgentSessionAreas(ctx, sessionID)
+		},
+		Logger: slog.Default(),
 	}
 }
 
@@ -121,8 +124,24 @@ func (t agentHubTokens) ParentUsable(ctx context.Context, sess routing.AgentSess
 // agentHubEnv is the hub's Env over the portal.
 type agentHubEnv struct{ s *Server }
 
-func (e agentHubEnv) InstanceEnv(ctx context.Context, sess routing.AgentSession, runToken string) (map[string]string, error) {
-	return e.s.Portal.AgentInstanceEnv(ctx, sess, runToken, e.s.PublicURL)
+// InstanceEnv builds the session's environment and, when its chat has areas and the
+// workload server's agent declares area_sync, its areas (portal.AgentSessionAreas, encoded
+// for X-OP-Instance-Areas); an instance with areas also gets OP_WORKSPACE_DIR. Neither is
+// logged.
+func (e agentHubEnv) InstanceEnv(ctx context.Context, sess routing.AgentSession, runToken string) (acphub.InstanceSpec, error) {
+	areas, err := e.s.Portal.AgentSessionAreas(ctx, sess)
+	if err != nil {
+		return acphub.InstanceSpec{}, err
+	}
+	header, err := portal.EncodeInstanceAreas(areas)
+	if err != nil {
+		return acphub.InstanceSpec{}, err
+	}
+	env, err := e.s.Portal.AgentInstanceEnv(ctx, sess, runToken, e.s.PublicURL, header != "")
+	if err != nil {
+		return acphub.InstanceSpec{}, err
+	}
+	return acphub.InstanceSpec{Env: env, Areas: header}, nil
 }
 
 // agentChatHooks is the portal chat sink plus the run registry's view of the
@@ -331,4 +350,29 @@ func (g *agentRunRegistry) forSession(userID, sessionID string) *agentRun {
 		}
 	}
 	return nil
+}
+
+// EndProjectMemberAgentSessions ends, with member_removed, every running agent
+// session of userID whose chat belongs to project projectID: the portal's
+// member-removed hook (a member left or was removed, or the project was
+// deleted). The stops run in the background, each through the normal end, which
+// stops the instance (its final push) and then revokes the session's area keys.
+func (s *Server) EndProjectMemberAgentSessions(ctx context.Context, projectID, userID string) {
+	if s.AgentHub == nil || s.Portal == nil {
+		return
+	}
+	endProjectMemberAgentSessions(ctx, s.Portal.ProjectMemberAgentSessions, s.stopAgentSessionAsync, projectID, userID)
+}
+
+func endProjectMemberAgentSessions(ctx context.Context, list func(ctx context.Context, projectID, userID string) ([]string, error),
+	stop func(sessionID, reason string), projectID, userID string,
+) {
+	ids, err := list(ctx, projectID, userID)
+	if err != nil {
+		slog.Error("agents: list a removed member's project sessions", "project", projectID, "error", err)
+		return
+	}
+	for _, id := range ids {
+		stop(id, routing.AgentEndMemberRemoved)
+	}
 }

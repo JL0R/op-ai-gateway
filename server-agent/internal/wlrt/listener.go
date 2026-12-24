@@ -23,10 +23,11 @@ const (
 	// deliberately no read or write timeouts.
 	routerIdleTimeout     = 60 * time.Second
 	routerShutdownTimeout = 5 * time.Second
-	// routerMaxHeaderBytes must exceed the base64 of maxInstanceEnvBytes:
-	// an oversized header is answered 431 by net/http, without the router's
-	// marker, so the gateway could not tell it from the container's answer.
-	routerMaxHeaderBytes = 256 << 10
+	// routerMaxHeaderBytes must exceed the base64 of maxInstanceEnvBytes
+	// plus that of maxInstanceAreasBytes (about 171 + 342 KiB): an oversized
+	// header is answered 431 by net/http, without the router's marker, so
+	// the gateway could not tell it from the container's answer.
+	routerMaxHeaderBytes = 640 << 10
 
 	// A failed bind (the mesh address not up yet, the port busy) or a Serve
 	// that died is retried on its own, with backoff from routerRetryMinDelay

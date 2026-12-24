@@ -92,6 +92,10 @@ const sinceAgentFollowups = "0.39.0"
 // (storage_areas_dir, the transfer document's areas section).
 const sinceAreaStore = "0.40.0"
 
+// sinceAreaSync is the release that shipped the workload side of file areas
+// (workload_areas_dir, agent instances with synced area working copies).
+const sinceAreaSync = "0.41.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -745,10 +749,23 @@ var Features = []Feature{
 	//
 	// Since is 0.40.0 (the file areas bump).
 	{Name: FeatureAreaStore, Since: sinceAreaStore},
+	// area_sync: the workload router reads X-OP-Instance-Areas when it
+	// creates an agent instance (base64 JSON, at most 256 KiB decoded): the
+	// agent pulls each area into a working copy under workload_areas_dir,
+	// bind-mounts it at /workspace<root> (read-only for ro), keeps it in sync
+	// while the instance runs and pushes the last changes on stop, before the
+	// container is removed. Declared only when workload_areas_dir is
+	// configured; the gateway sends no areas header to an agent without it.
+	//
+	// Since is 0.41.0 (the file areas phases 2-5 bump).
+	{Name: FeatureAreaSync, Since: sinceAreaSync},
 }
 
 // FeatureAreaStore names the area_store feature (see its registry entry).
 const FeatureAreaStore = "area_store"
+
+// FeatureAreaSync names the area_sync feature (see its registry entry).
+const FeatureAreaSync = "area_sync"
 
 // FeatureStorageVersions names the storage_versions feature (see its
 // registry entry): versioned models, binary variants and platforms.
@@ -897,12 +914,14 @@ func FeatureNames() []string {
 // not configured: mirror_serve, mirror_cache_list and mirror_sync without
 // the serve role, mirror_client and mirror_oci_ports without the client
 // role, install_dedup_hardlinks without the local opt-in, area_store without
-// storage_areas_dir. Every other registry entry is declared unconditionally.
-func declaredFeatureNames(serve, client, dedup, areas bool) []string {
+// storage_areas_dir, area_sync without workload_areas_dir. Every other
+// registry entry is declared unconditionally.
+func declaredFeatureNames(serve, client, dedup, areas, workloadAreas bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
 		serveOnly := name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync
 		clientOnly := name == FeatureMirrorClient || name == FeatureMirrorOCIPorts
-		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup) || (name == FeatureAreaStore && !areas)
+		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup) ||
+			(name == FeatureAreaStore && !areas) || (name == FeatureAreaSync && !workloadAreas)
 	})
 }
 
@@ -912,7 +931,8 @@ func declaredFeatureNames(serve, client, dedup, areas bool) []string {
 // (mirror_serve, mirror_cache_list and mirror_sync with the serve role,
 // mirror_client and mirror_oci_ports with the client role,
 // install_dedup_hardlinks with the hardlink opt-in, area_store with the
-// areas directory) are declared, so
+// areas directory, area_sync with the workload areas directory) are
+// declared, so
 // there is one template per combination (index capabilitiesIndex), each
 // identical for the whole process lifetime, and nothing per-sample about
 // them.
@@ -968,16 +988,16 @@ func declaredFeatureNames(serve, client, dedup, areas bool) []string {
 // edit that ever makes this payload unmarshalable (a channel, a func, a
 // NaN float) fails immediately, loudly, and identically everywhere,
 // instead of rotting as a branch nothing can reach.
-var capabilitiesTemplates = func() (t [16]json.RawMessage) {
+var capabilitiesTemplates = func() (t [32]json.RawMessage) {
 	for i := range t {
-		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0))
+		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0, i&16 != 0))
 	}
 	return t
 }()
 
 // capabilitiesIndex is the capabilitiesTemplates index of cfg: bit 0 the
 // mirror serve role, bit 1 the mirror client role, bit 2 the hardlink opt-in, bit 3 the areas
-// directory.
+// directory, bit 4 (value 16) the workload areas directory.
 func capabilitiesIndex(cfg config.Config) int {
 	i := 0
 	if cfg.MirrorConfigured() {
@@ -991,6 +1011,9 @@ func capabilitiesIndex(cfg config.Config) int {
 	}
 	if cfg.StorageAreasDir != "" {
 		i |= 8
+	}
+	if cfg.WorkloadAreasDir != "" {
+		i |= 16
 	}
 	return i
 }

@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
+	"op-ai-gateway/internal/storeerr"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// AgentFeatureAreaSync is the feature a workload ServerAgent declares when
+// it keeps live-synced area working copies for agent instances (it has a
+// workload_areas_dir). Without it a session gets no areas and runs as before.
+const AgentFeatureAreaSync = "area_sync"
+
+// AgentAreaRelayPath is the gateway's area relay below its own URL (the
+// ServerAgent joins it to its configured gateway URL; never a URL of its own).
+const AgentAreaRelayPath = "/api/agent/v1/area-relay"
+
+// AgentWorkspaceDir is where an agent instance sees its areas: each root at
+// AgentWorkspaceDir+root (server-agent wlrt.workspaceDir).
+const AgentWorkspaceDir = "/workspace"
+
+// maxInstanceAreas bounds the areas of one instance (server-agent
+// wlrt.maxInstanceAreas); maxInstanceAreasBytes the encoded document.
+const (
+	maxInstanceAreas      = 64
+	maxInstanceAreasBytes = 256 << 10
+)
+
+// InstanceAreaDTO is one area of an agent session's instance as the
+// ServerAgent gets it in X-OP-Instance-Areas (server-agent wlrt.InstanceArea,
+// same JSON names). DEK (base64 of the 32-byte data key) and Secret (the
+// session's bearer of the area) are plaintext only inside that header: they
+// are never logged, stored or put into the workload document or the
+// container's environment. The String, GoString and LogValue forms redact
+// them.
+type InstanceAreaDTO struct {
+	Root            string          `json:"root"`
+	AreaID          string          `json:"area_id"`
+	Access          string          `json:"access"`
+	DEK             string          `json:"dek"`
+	Targets         []AreaTargetDTO `json:"targets"`
+	RelayURL        string          `json:"relay_url"`
+	Secret          string          `json:"secret"`
+	Mode            string          `json:"mode"`
+	IntervalSeconds int             `json:"interval_seconds"`
+	// Writer names the session in entries and conflict copies
+	// ("agent <first 8 of the session id>").
+	Writer string `json:"writer"`
+	// WorkspaceUID and WorkspaceGID own the working tree in the container
+	// (the template's workspace_uid and workspace_gid).
+	WorkspaceUID int `json:"workspace_uid"`
+	WorkspaceGID int `json:"workspace_gid"`
+}
+
+// AreaTargetDTO is one direct way from the workload server to an area's
+// storage server listener.
+type AreaTargetDTO struct {
+	BaseURL    string `json:"base_url"`
+	ServerName string `json:"server_name"`
+	TLS        bool   `json:"tls"`
+}
+
+type plainInstanceArea InstanceAreaDTO // no methods: avoids recursion in String
+
+func (a InstanceAreaDTO) redacted() plainInstanceArea {
+	p := plainInstanceArea(a)
+	if p.DEK != "" {
+		p.DEK = "[redacted]"
+	}
+	if p.Secret != "" {
+		p.Secret = "[redacted]"
+	}
+	return p
+}
+
+// String redacts DEK and Secret for %v, %+v and %s.
+func (a InstanceAreaDTO) String() string { return fmt.Sprintf("%+v", a.redacted()) }
+
+// GoString redacts DEK and Secret for %#v.
+func (a InstanceAreaDTO) GoString() string { return fmt.Sprintf("%#v", a.redacted()) }
+
+// LogValue redacts DEK and Secret for slog.
+func (a InstanceAreaDTO) LogValue() slog.Value { return slog.StringValue(a.String()) }
+
+// EncodeInstanceAreas is the X-OP-Instance-Areas value of areas: base64 of
+// their JSON array, "" for none. A document over the ServerAgent's limit is
+// an error.
+func EncodeInstanceAreas(areas []InstanceAreaDTO) (string, error) {
+	if len(areas) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(areas)
+	if err != nil {
+		return "", errors.New("portal: encoding the instance areas failed")
+	}
+	if len(raw) > maxInstanceAreasBytes {
+		return "", errors.New("portal: the instance areas exceed the header limit")
+	}
+	return base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// agentSessionAreaPrincipal is the principal of a session's area secrets.
+func agentSessionAreaPrincipal(sessionID string) string {
+	return AreaPrincipalAgentSessionPrefix + sessionID
+}
+
+// agentSessionWriter is the writer name of a session's working copies:
+// "agent " and the first 8 characters of the session id after its prefix.
+func agentSessionWriter(sessionID string) string {
+	id := strings.TrimPrefix(sessionID, "ags_")
+	if len(id) > 8 {
+		id = id[:8]
+	}
+	return "agent " + id
+}
+
+// AgentSessionAreas lists the areas an agent session's instance gets as
+// live-synced working copies: the roots the session's chat shows its creator
+// (FileRoots(sess.UserID, sess.ChatID), the same as a chat turn of the
+// creator), each area ensured, read-only for a root the creator may not
+// write. Every area gets one secret of principal agent_session:<session id>
+// (rw, or ro for a read-only root); an existing one is reused, so a redial
+// or a recovery does not rotate a running instance's key. The storage
+// document of every server that gained or changed a grant is pushed.
+//
+// No areas (nil) and no secret at all when the session has no bound chat,
+// the files module is off, or the workload server's agent does not declare
+// area_sync: the session then runs as before. A reader's project root whose
+// area does not exist yet is left out (a reader never creates one). The
+// result holds secrets: it goes into X-OP-Instance-Areas only.
+func (s *Service) AgentSessionAreas(ctx context.Context, sess routing.AgentSession) ([]InstanceAreaDTO, error) {
+	if sess.ChatID == "" || s.fileAreas == nil || s.routes == nil {
+		return nil, nil
+	}
+	if err := s.areasReady(ctx); err != nil {
+		if errors.Is(err, ErrFilesModuleDisabled) || errors.Is(err, ErrStorageModuleDisabled) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	tpl, err := s.routes.AgentTemplateByID(ctx, sess.TemplateID)
+	if err != nil {
+		return nil, err
+	}
+	c, err := s.routes.WorkloadContainer(ctx, tpl.ContainerID)
+	if err != nil {
+		return nil, err
+	}
+	if s.agentFeatures == nil || !s.agentFeatures.Has(c.ServerID, AgentFeatureAreaSync) {
+		return nil, nil
+	}
+	workload, err := s.routes.AIServerByID(ctx, c.ServerID)
+	if err != nil {
+		return nil, err
+	}
+	roots, err := s.FileRoots(ctx, sess.UserID, sess.ChatID)
+	if err != nil {
+		return nil, err
+	}
+	sortRootsByPath(roots)
+	if len(roots) > maxInstanceAreas {
+		slog.Warn("agent session: more roots than an instance takes; the rest are left out", "session", sess.ID, "roots", len(roots))
+		roots = roots[:maxInstanceAreas]
+	}
+	changed := map[string]bool{}
+	defer func() {
+		for serverID := range changed {
+			s.transferDocumentChanged(serverID)
+		}
+	}()
+	targets := map[string][]AreaTargetDTO{}
+	out := make([]InstanceAreaDTO, 0, len(roots))
+	for _, root := range roots {
+		dto, serverID, didChange, err := s.agentSessionArea(ctx, sess, tpl, root)
+		if errors.Is(err, ErrFilesNotFound) {
+			continue // e.g. a reader's project area that does not exist yet
+		}
+		if err != nil {
+			return nil, err
+		}
+		if didChange {
+			changed[serverID] = true
+		}
+		if _, ok := targets[serverID]; !ok {
+			targets[serverID], err = s.agentAreaTargets(ctx, serverID, workload)
+			if err != nil {
+				return nil, err
+			}
+		}
+		dto.Targets = targets[serverID]
+		out = append(out, dto)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// agentSessionArea ensures the area of root and the session's secret of it.
+// It answers the area's DTO (without targets), its storage server and
+// whether the secret row was written.
+func (s *Service) agentSessionArea(ctx context.Context, sess routing.AgentSession, tpl routing.AgentTemplate, root AreaRoot) (InstanceAreaDTO, string, bool, error) {
+	ownerKind, ownerID := root.OwnerKind, root.OwnerID
+	if ownerKind == "" {
+		ownerKind, ownerID = AreaOwnerUser, sess.UserID
+	}
+	area, err := s.EnsureArea(ctx, AreaCaller{UserID: sess.UserID}, ownerKind, ownerID, root.Scope, root.ScopeRef)
+	if err != nil {
+		return InstanceAreaDTO{}, "", false, err
+	}
+	dek, err := s.areaDEK(area.DEKSealed)
+	if err != nil {
+		return InstanceAreaDTO{}, "", false, err
+	}
+	access := AreaAccessRW
+	if !root.Writable {
+		access = AreaAccessRO
+	}
+	secret, changed, err := s.agentSessionSecret(ctx, area.ID, agentSessionAreaPrincipal(sess.ID), access)
+	if err != nil {
+		return InstanceAreaDTO{}, "", false, err
+	}
+	return InstanceAreaDTO{
+		Root: root.Path, AreaID: area.ID, Access: access, DEK: base64.StdEncoding.EncodeToString(dek),
+		RelayURL: AgentAreaRelayPath, Secret: secret, Mode: tpl.SyncMode, IntervalSeconds: tpl.SyncIntervalSeconds,
+		Writer: agentSessionWriter(sess.ID), WorkspaceUID: tpl.WorkspaceUID, WorkspaceGID: tpl.WorkspaceGID,
+	}, area.StorageServerID, changed, nil
+}
+
+// areaDEK unseals an area's 32-byte data key.
+func (s *Service) areaDEK(dekSealed string) ([]byte, error) {
+	dekHex, err := capture.OpenSecret(s.cipher, dekSealed)
+	if err != nil {
+		return nil, mapAreaSealErr(err)
+	}
+	dek, err := hex.DecodeString(dekHex)
+	if err != nil || len(dek) != 32 {
+		return nil, ErrFilesKeyRequired
+	}
+	return dek, nil
+}
+
+// agentSessionSecret returns principal's secret of the area, minting and
+// storing a new one when there is none or its access differs. changed
+// reports a written row.
+func (s *Service) agentSessionSecret(ctx context.Context, areaID, principal, access string) (string, bool, error) {
+	secrets, err := s.fileAreas.FileAreaSecrets(ctx, areaID)
+	if err != nil {
+		return "", false, err
+	}
+	for _, sec := range secrets {
+		if sec.Principal != principal || sec.Access != access {
+			continue
+		}
+		plain, err := capture.OpenSecret(s.cipher, sec.SecretSealed)
+		if err != nil {
+			return "", false, mapAreaSealErr(err)
+		}
+		if plain != "" {
+			return plain, false, nil
+		}
+	}
+	plain, err := compactRandomHexWithError(32)
+	if err != nil {
+		return "", false, err
+	}
+	sealed, err := capture.SealSecret(s.cipher, false, plain)
+	if err != nil {
+		return "", false, mapAreaSealErr(err)
+	}
+	sum := sha256.Sum256([]byte(plain))
+	if err := s.fileAreas.PutFileAreaSecret(ctx, store.FileAreaSecret{
+		AreaID: areaID, Principal: principal, Access: access, SecretSealed: sealed,
+		SecretSHA256: hex.EncodeToString(sum[:]), CreatedAt: s.clock().UTC(),
+	}); err != nil {
+		return "", false, err
+	}
+	return plain, true, nil
+}
+
+// agentAreaTargets lists the direct ways from the workload server to the
+// listener of storage server storageID, in the copyNetworkPath order: the
+// NetBird mesh first (both servers mesh-ready), then the LAN (TLS, or both
+// sides loopback). None (an empty list) when the listener is not reachable:
+// the ServerAgent then syncs through the gateway relay.
+func (s *Service) agentAreaTargets(ctx context.Context, storageID string, workload routing.AIServer) ([]AreaTargetDTO, error) {
+	src, err := s.routes.AIServerByID(ctx, storageID)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.storageStatusErr(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	if storageListenerReachable(st) != nil {
+		return []AreaTargetDTO{}, nil
+	}
+	serverName := ""
+	if st.TLS {
+		cert, err := s.agentCertRow(ctx, src.ID)
+		if errors.Is(err, ErrCertificateNotFound) {
+			return []AreaTargetDTO{}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		serverName = cert.Domain
+	}
+	scheme := "http"
+	if st.TLS {
+		scheme = "https"
+	}
+	target := func(host string) AreaTargetDTO {
+		return AreaTargetDTO{BaseURL: scheme + "://" + net.JoinHostPort(host, strconv.Itoa(st.ListenPort)), ServerName: serverName, TLS: st.TLS}
+	}
+	out := []AreaTargetDTO{}
+	if netbirdMeshReady(src) && netbirdMeshReady(workload) {
+		out = append(out, target(src.NetbirdIP))
+	}
+	lan := copyPath{Port: st.ListenPort, TLS: st.TLS}
+	if fillLANCopyPath(&lan, src, workload) {
+		if t := target(lan.Host); len(out) == 0 || out[0].BaseURL != t.BaseURL {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// RevokeAgentSessionAreas deletes every area secret of session sessionID
+// (principal agent_session:<id>) and pushes the storage document of every
+// server that held one, so the storage servers refuse the session's bearer
+// from their next document on. The hub calls it once the session's instance
+// stop returned, which is after the instance's final push.
+func (s *Service) RevokeAgentSessionAreas(ctx context.Context, sessionID string) error {
+	if s.fileAreas == nil || sessionID == "" {
+		return nil
+	}
+	ids, err := s.fileAreas.DeleteFileAreaSecretsByPrincipal(ctx, agentSessionAreaPrincipal(sessionID))
+	if err != nil {
+		return err
+	}
+	servers := map[string]bool{}
+	for _, id := range ids {
+		area, err := s.fileAreas.FileAreaByID(ctx, id)
+		if errors.Is(err, storeerr.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		servers[area.StorageServerID] = true
+	}
+	list := make([]string, 0, len(servers))
+	for id := range servers {
+		list = append(list, id)
+	}
+	sort.Strings(list)
+	for _, id := range list {
+		s.transferDocumentChanged(id)
+	}
+	return nil
+}
+
+// ProjectMemberAgentSessions lists the running agent sessions of userID
+// whose chat belongs to project projectID, by id: the sessions a member
+// removal (or the project's deletion) ends with member_removed, so their area
+// keys are revoked by the normal stop.
+func (s *Service) ProjectMemberAgentSessions(ctx context.Context, projectID, userID string) ([]string, error) {
+	if s.routes == nil || s.chats == nil || projectID == "" || userID == "" {
+		return nil, nil
+	}
+	rows, err := s.routes.ActiveAgentSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, row := range rows {
+		if row.UserID != userID || row.ChatID == "" {
+			continue
+		}
+		meta, err := s.chats.ChatMetaByID(ctx, row.ChatID)
+		if errors.Is(err, storeerr.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if meta.ProjectID == projectID {
+			out = append(out, row.ID)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}

@@ -30,12 +30,18 @@ import (
 // the gateway.
 
 // The request headers the router handles itself (server-agent
-// wlrt.HeaderMCPAuthorization, wlrt.HeaderInstanceEnv, wlrt.RouterErrorHeader).
+// wlrt.HeaderMCPAuthorization, wlrt.HeaderInstanceEnv,
+// wlrt.HeaderInstanceAreas, wlrt.RouterErrorHeader).
 const (
-	mcpAuthHeader     = "X-OP-MCP-Authorization"
-	instanceEnvHeader = "X-OP-Instance-Env"
-	routerErrorHeader = "X-OP-Router-Error"
+	mcpAuthHeader       = "X-OP-MCP-Authorization"
+	instanceEnvHeader   = "X-OP-Instance-Env"
+	instanceAreasHeader = "X-OP-Instance-Areas"
+	routerErrorHeader   = "X-OP-Router-Error"
 )
+
+// maxInstanceAreasBytes bounds the decoded areas document (server-agent
+// wlrt.maxInstanceAreasBytes).
+const maxInstanceAreasBytes = 256 << 10
 
 // The tool error codes of container servers.
 const (

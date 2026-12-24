@@ -435,6 +435,51 @@ func TestClientCreateRefusesForeignNetworks(t *testing.T) {
 	}
 }
 
+func TestClientCreateRefusesNonBindMounts(t *testing.T) {
+	c, _ := fakeEngine(t, func(http.ResponseWriter, *http.Request) { t.Error("daemon must not be called") })
+	for name, m := range map[string]Mount{
+		"volume":          {Type: "volume", Source: "data", Target: "/data"},
+		"tmpfs":           {Type: "tmpfs", Target: "/tmp/x"},
+		"relative target": {Type: MountTypeBind, Source: "/srv/w", Target: "workspace"},
+		"relative source": {Type: MountTypeBind, Source: "w", Target: "/workspace"},
+	} {
+		cfg := CreateConfig{Image: "i", HostConfig: HostConfig{Memory: 1, MemorySwap: 1, PidsLimit: 1, NetworkMode: "op-wl-c1", Mounts: []Mount{m}}}
+		if _, err := c.Create(t.Context(), "n", cfg); reasonOf(t, err) != ReasonDaemonError {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestClientCreateSendsBindMounts(t *testing.T) {
+	var body map[string]any
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(201)
+		_, _ = io.WriteString(w, `{"Id":"m1","Warnings":[]}`)
+	})
+	cfg := CreateConfig{Image: "i", HostConfig: HostConfig{
+		Memory: 1, MemorySwap: 1, PidsLimit: 1, NetworkMode: "op-wl-c1",
+		Mounts: []Mount{{Type: MountTypeBind, Source: "/srv/w/i/far_1/work", Target: "/workspace/me", ReadOnly: true}},
+	}}
+	if _, err := c.Create(t.Context(), "n", cfg); err != nil {
+		t.Fatal(err)
+	}
+	hc, _ := body["HostConfig"].(map[string]any)
+	mounts, _ := hc["Mounts"].([]any)
+	if len(mounts) != 1 {
+		t.Fatalf("HostConfig = %v", hc)
+	}
+	m := mounts[0].(map[string]any)
+	if m["Type"] != "bind" || m["Source"] != "/srv/w/i/far_1/work" || m["Target"] != "/workspace/me" || m["ReadOnly"] != true {
+		t.Errorf("mount = %v", m)
+	}
+	for _, k := range []string{"Binds", "Volumes", "Tmpfs"} {
+		if _, ok := hc[k]; ok {
+			t.Errorf("HostConfig key %s present", k)
+		}
+	}
+}
+
 func TestClientCreateCleanupFailureSurfaced(t *testing.T) {
 	cfg := CreateConfig{Image: "i", HostConfig: HostConfig{Memory: 1, MemorySwap: 1, PidsLimit: 1, NetworkMode: "op-wl-c1"}}
 	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {

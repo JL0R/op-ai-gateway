@@ -235,3 +235,59 @@ func (s *SQLStore) FileAreaSecrets(ctx context.Context, areaID string) ([]FileAr
 	}
 	return out, nil
 }
+
+// PutFileAreaSecret stores sec as its principal's secret of sec.AreaID,
+// replacing the principal's previous one (access, sealed secret, hash and
+// time). An unknown area is ErrNotFound.
+func (s *SQLStore) PutFileAreaSecret(ctx context.Context, sec FileAreaSecret) error {
+	_, err := s.exec(ctx, `
+		insert into file_area_secrets (area_id, principal, access, secret_sealed, secret_sha256, created_at)
+		values (?, ?, ?, ?, ?, ?)
+		on conflict (area_id, principal) do update set access = excluded.access,
+			secret_sealed = excluded.secret_sealed, secret_sha256 = excluded.secret_sha256, created_at = excluded.created_at`,
+		sec.AreaID, sec.Principal, sec.Access, sec.SecretSealed, sec.SecretSHA256, sec.CreatedAt,
+	)
+	if err != nil {
+		return s.mapFileAreaWriteError(err, "put file area secret")
+	}
+	return nil
+}
+
+// DeleteFileAreaSecretsByPrincipal removes every secret of principal and
+// returns the ids of the areas that held one, sorted (empty, not nil, when
+// none did).
+func (s *SQLStore) DeleteFileAreaSecretsByPrincipal(ctx context.Context, principal string) ([]string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("delete file area secrets: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, s.dl.rebind(`select area_id from file_area_secrets where principal = ? order by area_id`), principal)
+	if err != nil {
+		return nil, fmt.Errorf("delete file area secrets: %w", err)
+	}
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("delete file area secrets: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("delete file area secrets: %w", err)
+	}
+	_ = rows.Close()
+	if len(ids) == 0 {
+		return ids, nil
+	}
+	if _, err := s.execOn(ctx, tx, `delete from file_area_secrets where principal = ?`, principal); err != nil {
+		return nil, fmt.Errorf("delete file area secrets: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("delete file area secrets: %w", err)
+	}
+	return ids, nil
+}

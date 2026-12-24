@@ -100,14 +100,17 @@ func (r *Runtime) Route(id string) RouteInfo {
 // EnsureInstance is Ensure for the per-user instance key of container id. env
 // (nil = the request carried none) is used only to create a missing instance:
 // an existing one ignores it, a missing one without it answers
-// ErrInstanceEnvRequired. The owner serializes the lookup and the creation,
-// so concurrent first requests for one key create one instance.
-func (r *Runtime) EnsureInstance(ctx context.Context, id, key string, env map[string]string) (string, func(), error) {
-	return r.await(ctx, InstanceID(id, key), func(w *waiter) { r.ensureInstance(id, key, env, w) })
+// ErrInstanceEnvRequired. areas (X-OP-Instance-Areas) are likewise only used
+// to create an agent instance, and only with AreasDir set: its working
+// copies are opened and mounted before its container is created. The owner
+// serializes the lookup and the creation, so concurrent first requests for
+// one key create one instance.
+func (r *Runtime) EnsureInstance(ctx context.Context, id, key string, env map[string]string, areas []InstanceArea) (string, func(), error) {
+	return r.await(ctx, InstanceID(id, key), func(w *waiter) { r.ensureInstance(id, key, env, areas, w) })
 }
 
 // ensureInstance is EnsureInstance on the owner.
-func (r *Runtime) ensureInstance(id, key string, env map[string]string, w *waiter) {
+func (r *Runtime) ensureInstance(id, key string, env map[string]string, areas []InstanceArea, w *waiter) {
 	iid := InstanceID(id, key)
 	if c := r.ctrs[iid]; c != nil {
 		if c.instanceStopping() {
@@ -144,6 +147,10 @@ func (r *Runtime) ensureInstance(id, key string, env map[string]string, w *waite
 	}
 	spec := instanceSpec(p.spec, key, env)
 	c := &ctr{id: iid, parent: id, key: key, spec: spec, state: StateStopped, since: r.clk.Now(), lastUsed: r.clk.Now()}
+	if len(areas) > 0 && r.o.AreasDir != "" && p.spec.WorkloadType == WorkloadTypeAgent {
+		c.areaSpecs = areas
+		c.areaWait = r.claimAreaDir(iid)
+	}
 	r.ctrs[iid] = c
 	r.logs.configure(iid, spec.Secrets, spec.RegistryAuth)
 	r.ensure(iid, w)

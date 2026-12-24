@@ -36,6 +36,7 @@ const endReasonKeys: Record<string, MessageKey> = {
   instance_lost: 'agentEndReasonInstanceLost',
   document_full: 'agentEndReasonDocumentFull',
   task_done: 'agentEndReasonTaskDone',
+  member_removed: 'agentEndReasonMemberRemoved',
 };
 
 // The translated end reason of a session ("" while it lives; an unknown reason as is).

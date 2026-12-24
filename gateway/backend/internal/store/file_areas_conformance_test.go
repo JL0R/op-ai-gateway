@@ -27,6 +27,8 @@ type fileAreaStore interface {
 	SoftDeleteFileArea(ctx context.Context, id string, at time.Time) error
 	DeleteFileArea(ctx context.Context, id string) error
 	FileAreaSecrets(ctx context.Context, areaID string) ([]FileAreaSecret, error)
+	PutFileAreaSecret(ctx context.Context, sec FileAreaSecret) error
+	DeleteFileAreaSecretsByPrincipal(ctx context.Context, principal string) ([]string, error)
 }
 
 var (
@@ -145,6 +147,8 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 		t.Fatalf("AllFileAreas = %+v", all)
 	}
 
+	runFileAreaSecretConformance(t, s, now)
+
 	// Delete drops the row and its secret.
 	if err := s.DeleteFileArea(ctx, "far_1"); err != nil {
 		t.Fatal(err)
@@ -157,6 +161,58 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 	}
 	if secs, _ := s.FileAreaSecrets(ctx, "far_2"); len(secs) != 1 {
 		t.Fatalf("far_2 lost its secret: %+v", secs)
+	}
+}
+
+// runFileAreaSecretConformance checks the per-principal secrets of far_1 and
+// far_2 (both present, far_1 soft-deleted): a put adds or replaces one principal's row, and deleting
+// by principal removes that principal's rows on every area, naming the areas,
+// and leaves them as they were before.
+func runFileAreaSecretConformance(t *testing.T, s fileAreaStore, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	const principal = "agent_session:ags_1"
+	put := func(area, access, sha string) {
+		t.Helper()
+		if err := s.PutFileAreaSecret(ctx, FileAreaSecret{
+			AreaID: area, Principal: principal, Access: access, SecretSealed: "enc:" + sha, SecretSHA256: sha, CreatedAt: now,
+		}); err != nil {
+			t.Fatalf("put %s: %v", area, err)
+		}
+	}
+	before1, _ := s.FileAreaSecrets(ctx, "far_1")
+	before2, _ := s.FileAreaSecrets(ctx, "far_2")
+	put("far_1", "rw", "sha-a")
+	put("far_2", "ro", "sha-b")
+	put("far_1", "ro", "sha-c") // replaces the first
+	secs, err := s.FileAreaSecrets(ctx, "far_1")
+	if err != nil || len(secs) != len(before1)+1 {
+		t.Fatalf("far_1 secrets after put = %+v, %v", secs, err)
+	}
+	var got FileAreaSecret
+	for _, sec := range secs {
+		if sec.Principal == principal {
+			got = sec
+		}
+	}
+	want := FileAreaSecret{AreaID: "far_1", Principal: principal, Access: "ro", SecretSealed: "enc:sha-c", SecretSHA256: "sha-c", CreatedAt: now}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("replaced secret = %+v, want %+v", got, want)
+	}
+	if err := s.PutFileAreaSecret(ctx, FileAreaSecret{AreaID: "far_missing", Principal: principal, Access: "rw", SecretSealed: "x", SecretSHA256: "x", CreatedAt: now}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("put on an unknown area = %v, want ErrNotFound", err)
+	}
+	ids, err := s.DeleteFileAreaSecretsByPrincipal(ctx, principal)
+	if err != nil || !reflect.DeepEqual(ids, []string{"far_1", "far_2"}) {
+		t.Fatalf("DeleteFileAreaSecretsByPrincipal = %v, %v", ids, err)
+	}
+	after1, _ := s.FileAreaSecrets(ctx, "far_1")
+	after2, _ := s.FileAreaSecrets(ctx, "far_2")
+	if !reflect.DeepEqual(after1, before1) || !reflect.DeepEqual(after2, before2) {
+		t.Fatalf("secrets after the delete = %+v / %+v, want %+v / %+v", after1, after2, before1, before2)
+	}
+	if ids, err := s.DeleteFileAreaSecretsByPrincipal(ctx, principal); err != nil || ids == nil || len(ids) != 0 {
+		t.Fatalf("second delete = %#v, %v; want an empty list", ids, err)
 	}
 }
 

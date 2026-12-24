@@ -499,6 +499,9 @@ func (c *Copy) stageFile(ctx context.Context, rel string, r areaclient.Node) (st
 	if err != nil {
 		return "", nil, local(err)
 	}
+	if o := c.spec.Owner; o != nil {
+		_ = f.Chown(o.UID, o.GID)
+	}
 	fi, err := c.writeFile(ctx, f, tmp, r)
 	if err != nil {
 		_ = c.work.Remove(tmp)
@@ -567,6 +570,7 @@ func (c *Copy) stageSymlink(rel, target string) (string, os.FileInfo, error) {
 	if err := c.work.Symlink(target, tmp); err != nil {
 		return "", nil, local(err)
 	}
+	c.own(tmp)
 	fi, err := c.work.Lstat(tmp)
 	if err != nil {
 		_ = c.work.Remove(tmp)
@@ -600,6 +604,7 @@ func (c *Copy) mkdirParents(p string) error {
 			if err := c.work.Mkdir(rel, 0o755); err != nil {
 				return err
 			}
+			c.own(rel)
 			c.markDirty(filepath.Dir(rel))
 			c.lockDir(d)
 		case err != nil:

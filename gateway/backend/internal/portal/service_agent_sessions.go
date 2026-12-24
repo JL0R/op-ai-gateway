@@ -41,6 +41,9 @@ const (
 	EnvGitRef           = "OP_GIT_REF"
 	EnvSessionID        = "OP_SESSION_ID"
 	EnvInitialAgentMode = "INITIAL_AGENT_MODE"
+	// EnvWorkspaceDir is where the instance sees its live-synced areas
+	// (AgentWorkspaceDir), set only when it gets areas.
+	EnvWorkspaceDir = "OP_WORKSPACE_DIR"
 	// EnvCodexConfig is codex-acp's JSON config merged into the Codex session config.
 	EnvCodexConfig = "CODEX_CONFIG"
 )
@@ -301,12 +304,13 @@ func (s *Service) AgentSessionMCP(ctx context.Context, sess routing.AgentSession
 // 3): the released vault entries under their release_env names (each release
 // logged), then the gateway-owned values, which win: OP_GATEWAY_URL,
 // OP_RUN_TOKEN, OP_SESSION_ID, OP_GIT_URL (the git broker URL of the session's
-// repository) and OP_GIT_REF when the session has a repository, and
-// INITIAL_AGENT_MODE, and CODEX_CONFIG (only when the parent token has MCP access): the
+// repository) and OP_GIT_REF when the session has a repository,
+// OP_WORKSPACE_DIR=/workspace when the instance gets areas (workspace, see
+// AgentSessionAreas), INITIAL_AGENT_MODE, and CODEX_CONFIG (only when the parent token has MCP access): the
 // gateway MCP server with its tool timeout, merged into a CODEX_CONFIG object a released
 // entry set (mergeGatewayMCPConfig). The values travel to the router only; nothing here is
 // logged or stored.
-func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSession, runToken, publicBase string) (map[string]string, error) {
+func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSession, runToken, publicBase string, workspace bool) (map[string]string, error) {
 	env, err := s.ReleaseEnv(ctx, sess)
 	if err != nil {
 		return nil, err
@@ -326,6 +330,9 @@ func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSessio
 		}
 		env[EnvGitURL] = base + "/git/" + u.Hostname() + "/" + strings.TrimPrefix(u.EscapedPath(), "/")
 		env[EnvGitRef] = sess.RepoRef
+	}
+	if workspace {
+		env[EnvWorkspaceDir] = AgentWorkspaceDir
 	}
 	mode := tpl.InitialMode
 	if mode == "" {

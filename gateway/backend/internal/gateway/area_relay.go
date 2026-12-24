@@ -17,7 +17,7 @@ import (
 // areaRelayRoot is the agent route a workload ServerAgent without a direct
 // path to the storage server reaches an area through: the gateway forwards
 // <root>/<area>/<rest> to the storage listener's /v1/areas/<area>/<rest>.
-const areaRelayRoot = "/api/agent/v1/area-relay/"
+const areaRelayRoot = portal.AgentAreaRelayPath + "/"
 
 const (
 	areaCodeUnauthorized = "area.unauthorized"

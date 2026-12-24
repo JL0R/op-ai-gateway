@@ -126,7 +126,7 @@ var allowedDeps = map[string][]string{
 	"internal/helper":      {"internal/collector", "internal/sample"},
 	"internal/hostpower":   {"internal/collector"},
 	"internal/workload":    {"internal/sample", "internal/wlrt/docker"},
-	"internal/wlrt":        {"internal/cacheseal", "internal/fsx", "internal/gwapi", "internal/sample", "internal/wlrt/docker"},
+	"internal/wlrt":        {"internal/areaclient", "internal/areacrypt", "internal/areasync", "internal/cacheseal", "internal/fsx", "internal/gwapi", "internal/sample", "internal/wlrt/docker"},
 	"internal/wlrt/docker": {},
 	"internal/proxy": {
 		"internal/certfiles",

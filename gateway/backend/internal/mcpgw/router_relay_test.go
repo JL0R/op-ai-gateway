@@ -50,7 +50,7 @@ func TestDialInstanceRelayReturnsBootID(t *testing.T) {
 				w.WriteHeader(http.StatusSwitchingProtocols)
 			}))
 			defer srv.Close()
-			conn, boot, err := DialInstanceRelay(context.Background(), relayTarget(srv), "k", map[string]string{"A": "b"})
+			conn, boot, err := DialInstanceRelay(context.Background(), relayTarget(srv), "k", map[string]string{"A": "b"}, "")
 			if err != nil {
 				t.Fatalf("Dial: %v", err)
 			}
@@ -59,6 +59,47 @@ func TestDialInstanceRelayReturnsBootID(t *testing.T) {
 				t.Fatalf("boot id = %q, want %q", boot, tc.want)
 			}
 		})
+	}
+}
+
+// TestDialInstanceRelaySendsAreasWithTheEnvironment: the areas go to the router only with
+// the environment, on the retry after its 409 instance_env_required, never on the first
+// attempt; without areas no X-OP-Instance-Areas is sent at all.
+func TestDialInstanceRelaySendsAreasWithTheEnvironment(t *testing.T) {
+	const areas = "W3sicm9vdCI6Ii9tZSJ9XQ=="
+	for name, sent := range map[string]string{"with areas": areas, "without areas": ""} {
+		t.Run(name, func(t *testing.T) {
+			var seen []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seen = append(seen, r.Header.Get(instanceEnvHeader)+"|"+r.Header.Get(instanceAreasHeader))
+				if r.Header.Get(instanceEnvHeader) == "" {
+					routerStubRefusal(w, http.StatusConflict, codeInstanceEnvRequired, "")
+					return
+				}
+				w.Header().Set("Connection", "Upgrade")
+				w.Header().Set("Upgrade", stdioUpgradeToken)
+				w.WriteHeader(http.StatusSwitchingProtocols)
+			}))
+			defer srv.Close()
+			conn, _, err := DialInstanceRelay(context.Background(), relayTarget(srv), "k", map[string]string{"A": "b"}, sent)
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			_ = conn.Close()
+			if len(seen) != 2 || seen[0] != "|" || !strings.HasSuffix(seen[1], "|"+sent) || strings.HasPrefix(seen[1], "|") {
+				t.Fatalf("requests (env|areas) = %q", seen)
+			}
+		})
+	}
+	// An areas document over the router's limit is refused before sending.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routerStubRefusal(w, http.StatusConflict, codeInstanceEnvRequired, "")
+	}))
+	defer srv.Close()
+	big := strings.Repeat("A", (maxInstanceAreasBytes+3)/3*4+8)
+	var rerr *routerError
+	if _, _, err := DialInstanceRelay(context.Background(), relayTarget(srv), "k", map[string]string{"A": "b"}, big); !errors.As(err, &rerr) || rerr.reason != reasonInstanceEnvTooLarge {
+		t.Fatalf("oversized areas: %v", err)
 	}
 }
 

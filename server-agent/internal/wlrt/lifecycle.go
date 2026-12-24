@@ -102,6 +102,13 @@ type ctr struct {
 	// goneWaiters are closed when c leaves the table (StopInstance).
 	goneWaiters []chan struct{}
 
+	// The area working copies of an agent instance (areas.go): the areas
+	// it was created with (memory only), the deletion of a previous
+	// instance's directory its start waits for, and the open copies.
+	areaSpecs []InstanceArea
+	areaWait  <-chan struct{}
+	areaSet   *instanceAreas
+
 	startupT, healthT, stableT, backoffT, sweepT *tref
 }
 
@@ -322,7 +329,6 @@ func (r *Runtime) beginStart(c *ctr) {
 	// container and network names in separate namespaces, and the client
 	// refuses any network mode that is not op-wl-<id>.
 	network := docker.NetworkPrefix + c.id
-	cfg := BuildCreateConfig(spec, network, 0)
 	c.runningHash, c.runningImage, c.runningStdio = spec.SpecHash, spec.Image, isStdio(spec)
 	d := r.o.Docker
 	id := c.id
@@ -341,8 +347,39 @@ func (r *Runtime) beginStart(c *ctr) {
 			}
 		})
 	}
+	syncing := func(on bool) {
+		// Pulling the area working copies counts like an image pull: the
+		// waiters' deadlines are extended by it.
+		r.post(func() {
+			if c.gen != gen || !c.busy {
+				return
+			}
+			if on {
+				r.setState(c, StatePulling, "")
+			} else {
+				r.setState(c, StateStarting, "")
+			}
+		})
+	}
+	job := startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, spec: spec, stdio: isStdio(spec), progress: progress, policy: r.policyMounts}
+	if areas, wait := c.areaSpecs, c.areaWait; len(areas) > 0 {
+		c.areaWait = nil
+		job.areas = func(ctx context.Context) (*instanceAreas, error) {
+			if wait != nil {
+				select {
+				case <-wait: // the previous instance's directory is gone
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			syncing(true)
+			defer syncing(false)
+			return r.openAreas(ctx, id, areas)
+		}
+		job.mounts = r.o.areaMounts
+	}
 	r.goDocker(func(ctx context.Context) func() {
-		res := startPipeline(ctx, d, startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, cfg: cfg, stdio: isStdio(spec), progress: progress})
+		res := startPipeline(ctx, d, job)
 		return func() { r.startDone(c, gen, res) }
 	})
 }
@@ -354,6 +391,8 @@ type startResult struct {
 	// stderr is a stdio container's stderr attach, made before the start
 	// so the log misses nothing of the process (nil when none).
 	stderr io.ReadCloser
+	// areas are the instance's open area working copies (nil when none).
+	areas *instanceAreas
 }
 
 // closeStderr releases an attach the result will not hand on.
@@ -365,40 +404,69 @@ func (res *startResult) closeStderr() {
 }
 
 // startJob is what startPipeline needs, captured on the owner: the
-// container id, its network, the image with its registry auth, the create
-// config, and progress (posts the pulling state back to the owner).
+// container id, its network, the image with its registry auth, the spec the
+// create config is built from, progress (posts the pulling state back to
+// the owner), the instance's areas to open (nil when none) with the mount
+// policy, and mounts (tests only) replacing the areas' mounts.
 type startJob struct {
 	id, network string
 	image, auth string
-	cfg         docker.CreateConfig
+	spec        ContainerSpec
 	stdio       bool
 	progress    func(pulling bool)
+	areas       func(ctx context.Context) (*instanceAreas, error)
+	policy      func(mounts []docker.Mount) error
+	mounts      func(mounts []docker.Mount) []docker.Mount
 }
 
-// startPipeline (off the owner): sweep leftovers of this id, recreate its
-// network, create (pulling on a missing image), start and inspect.
+// startPipeline (off the owner): sweep leftovers of this id, open and pull
+// the instance's area working copies, check their mounts against the mount
+// policy, recreate the network, create (pulling on a missing image), start
+// and inspect.
 func startPipeline(ctx context.Context, d dockerAPI, job startJob) startResult {
-	id, network, cfg := job.id, job.network, job.cfg
+	id, network := job.id, job.network
 	if err := sweep(ctx, d, id, network); err != nil {
 		return startResult{err: err}
 	}
+	var res startResult
+	var mounts []docker.Mount
+	if job.areas != nil {
+		ia, err := job.areas(ctx)
+		if err != nil {
+			return startResult{err: err}
+		}
+		res.areas, mounts = ia, ia.mounts
+		if job.mounts != nil {
+			mounts = job.mounts(mounts)
+		}
+	}
+	if job.policy != nil {
+		if err := job.policy(mounts); err != nil {
+			res.err = err
+			return res
+		}
+	}
+	cfg := BuildCreateConfig(job.spec, network, 0, mounts)
 	labels := map[string]string{"op.workload": "1", "op.workload.container": id}
 	if _, err := d.CreateNetwork(ctx, network, labels); err != nil {
-		return startResult{err: err}
+		res.err = err
+		return res
 	}
 	dockerID, err := d.Create(ctx, network, cfg)
 	if docker.ReasonOf(err) == docker.ReasonNotFound {
 		job.progress(true)
 		if err := d.Pull(ctx, job.image, job.auth); err != nil {
-			return startResult{err: err}
+			res.err = err
+			return res
 		}
 		job.progress(false)
 		dockerID, err = d.Create(ctx, network, cfg)
 	}
 	if err != nil {
-		return startResult{err: err}
+		res.err = err
+		return res
 	}
-	res := startResult{dockerID: dockerID}
+	res.dockerID = dockerID
 	if job.stdio {
 		// Best effort: without it the follower attaches after the start.
 		if rc, aerr := d.AttachStderr(ctx, dockerID); aerr == nil {
@@ -439,6 +507,10 @@ func sweep(ctx context.Context, d dockerAPI, id, network string) error {
 }
 
 func reasonOf(err error) string {
+	var refused startRefusal
+	if errors.As(err, &refused) {
+		return refused.reason
+	}
 	if reason := docker.ReasonOf(err); reason != "" {
 		return reason
 	}
@@ -448,9 +520,13 @@ func reasonOf(err error) string {
 func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	if c.gen != gen {
 		res.closeStderr()
+		r.dropAreas(res.areas)
 		return
 	}
 	c.busy = false
+	if res.areas != nil {
+		c.areaSet = res.areas
+	}
 	if res.err != nil {
 		res.closeStderr()
 		reason := reasonOf(res.err)
@@ -554,13 +630,18 @@ func (r *Runtime) beginStop(c *ctr, why stopWhy) {
 	}
 	d, id, dockerID := r.o.Docker, c.id, c.dockerID
 	network := docker.NetworkPrefix + c.id
+	areas := c.areaSet
+	closeAreas := func(ctx context.Context) { r.closeAreas(ctx, areas) }
 	r.goDocker(func(ctx context.Context) func() {
-		err := stopPipeline(ctx, d, id, dockerID, network)
+		err := stopPipeline(ctx, d, id, dockerID, network, closeAreas)
 		return func() { r.stopDone(c, gen, err) }
 	})
 }
 
-func stopPipeline(ctx context.Context, d dockerAPI, id, dockerID, network string) error {
+// stopPipeline stops the container, lets the area working copies make
+// their final push (closeAreas) while nothing writes to them any more, and
+// only then removes the container and sweeps the id's leftovers.
+func stopPipeline(ctx context.Context, d dockerAPI, id, dockerID, network string, closeAreas func(ctx context.Context)) error {
 	var first error
 	keep := func(err error) {
 		if err != nil && first == nil && docker.ReasonOf(err) != docker.ReasonNotFound {
@@ -569,6 +650,9 @@ func stopPipeline(ctx context.Context, d dockerAPI, id, dockerID, network string
 	}
 	if dockerID != "" {
 		keep(d.Stop(ctx, dockerID, stopGrace))
+	}
+	closeAreas(ctx)
+	if dockerID != "" {
 		keep(d.Remove(ctx, dockerID))
 	}
 	keep(sweep(ctx, d, id, network))
@@ -583,6 +667,7 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 	if c.parent != "" {
 		c.removed = true // an instance that stopped is gone: its environment is not kept
 	}
+	c.areaSet = nil // the copies made their final push in the pipeline
 	image := c.runningImage
 	c.dockerID, c.runningHash, c.runningImage, c.hostPort = "", "", "", 0
 	c.runningStdio, c.stdioUsed = false, false
@@ -775,6 +860,12 @@ func (r *Runtime) forget(c *ctr) {
 		r.logs.forget(c.id)
 	}
 	delete(r.ctrs, c.id)
+	if len(c.areaSpecs) > 0 {
+		// The instance's working copies stay for the grace period (a pending
+		// one was cancelled when it was created).
+		c.areaSpecs = nil
+		r.scheduleAreaDelete(c.id)
+	}
 	for _, g := range c.goneWaiters {
 		close(g)
 	}

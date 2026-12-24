@@ -6766,6 +6766,7 @@ const de = {
   agentEndReasonInstanceLost: 'Instanz verloren (Vorlage geändert oder Agent neu gestartet)',
   agentEndReasonDocumentFull: 'Chat-Dokument voll',
   agentEndReasonTaskDone: 'Aufgabe erledigt',
+  agentEndReasonMemberRemoved: 'Nicht mehr Mitglied des Projekts',
   agentSessionEndReason: 'Ende',
   agentSessionUser: 'Benutzer',
   agentSessionParentToken: 'Eltern-Token',
@@ -6835,6 +6836,25 @@ const de = {
   agentTemplateInitialModeHelp: 'Wird als INITIAL_AGENT_MODE übergeben (Standard: agent).',
   agentTemplateDefaultModelLabel: 'Standardmodell',
   agentTemplateDefaultModelHelp: 'Optional. Gateway-Modellname für die Sitzungsoption „model“.',
+  agentTemplateSyncHeading: 'Dateibereiche im Container',
+  agentTemplateSyncHelp:
+    'Gilt, wenn der Workload-Server workload_areas_dir gesetzt hat: Die Dateibereiche des Chats liegen dann als Arbeitskopien unter /workspace.',
+  agentTemplateSyncModeLabel: 'Synchronisierung',
+  agentTemplateSyncModeHelp:
+    'Automatisch: live bei schnellem direktem Weg zum Speicherserver, sonst im Intervall.',
+  agentTemplateSyncModeAuto: 'Automatisch',
+  agentTemplateSyncModeLive: 'Live',
+  agentTemplateSyncModeInterval: 'Im Intervall',
+  agentTemplateSyncModeStartEnd: 'Nur bei Start und Ende',
+  agentTemplateSyncIntervalLabel: 'Intervall in Sekunden',
+  agentTemplateSyncIntervalHelp:
+    '5 bis 86400; gilt für „Im Intervall“ und als Rückfall von „Automatisch“.',
+  agentTemplateWorkspaceUidLabel: 'Besitzer-UID im Container',
+  agentTemplateWorkspaceGidLabel: 'Besitzer-GID im Container',
+  agentTemplateStateDirLabel: 'Zustandsverzeichnis',
+  agentTemplateStateDirHelp:
+    'Optional. Absoluter Pfad im Container, in dem der Agent seinen Zustand hält.',
+  agentTemplateStateDirInvalid: 'Ein absoluter Pfad wie /home/node/.codex, oder leer.',
   agentTemplateSpecChangeTitle: 'Container-Definition ändern?',
   agentTemplateSpecChangeBody:
     'Diese Änderung betrifft die Container-Definition. Laufende Sitzungen dieser Vorlage enden mit „Instanz verloren“ (instance_lost).',
@@ -6947,6 +6967,8 @@ const de = {
   errorAgentsTimeoutInvalid:
     'Ein Zeitlimit liegt außerhalb des erlaubten Bereichs (Freigabe-Wartezeit 60 bis 3500 s).',
   errorAgentsApprovalInvalid: 'Die Freigabe muss „agent“ oder „auto_reject“ sein.',
+  errorAgentsSyncInvalid:
+    'Ungültige Synchronisierung: Modus auto, live, interval oder start_end, Intervall 5 bis 86400 Sekunden, UID/GID nicht negativ, Zustandsverzeichnis ein absoluter Pfad.',
   errorAgentsFieldInvalid:
     'Name, Beschreibung, Ref, Modus oder Modell ist zu lang oder enthält Steuerzeichen, oder die Ref beginnt mit „-“.',
   errorAgentsTemplateNotUsable: 'Eine ausgewählte Agent-Vorlage ist für den Inhaber nicht nutzbar.',
@@ -13338,6 +13360,7 @@ const en: PortalMessages = {
   agentEndReasonInstanceLost: 'Instance lost (template changed or agent restarted)',
   agentEndReasonDocumentFull: 'Chat document full',
   agentEndReasonTaskDone: 'Task done',
+  agentEndReasonMemberRemoved: 'No longer a member of the project',
   agentSessionEndReason: 'Ended because',
   agentSessionUser: 'User',
   agentSessionParentToken: 'Parent token',
@@ -13407,6 +13430,25 @@ const en: PortalMessages = {
   agentTemplateInitialModeHelp: 'Passed as INITIAL_AGENT_MODE (default: agent).',
   agentTemplateDefaultModelLabel: 'Default model',
   agentTemplateDefaultModelHelp: 'Optional. Gateway model name for the session option "model".',
+  agentTemplateSyncHeading: 'File areas in the container',
+  agentTemplateSyncHelp:
+    "Applies when the workload server has workload_areas_dir set: the chat's file areas are then working copies under /workspace.",
+  agentTemplateSyncModeLabel: 'Sync',
+  agentTemplateSyncModeHelp:
+    'Automatic: live on a fast direct path to the storage server, otherwise at an interval.',
+  agentTemplateSyncModeAuto: 'Automatic',
+  agentTemplateSyncModeLive: 'Live',
+  agentTemplateSyncModeInterval: 'At an interval',
+  agentTemplateSyncModeStartEnd: 'Only at start and end',
+  agentTemplateSyncIntervalLabel: 'Interval in seconds',
+  agentTemplateSyncIntervalHelp:
+    '5 to 86400; used by "At an interval" and as the fallback of "Automatic".',
+  agentTemplateWorkspaceUidLabel: 'Owner UID in the container',
+  agentTemplateWorkspaceGidLabel: 'Owner GID in the container',
+  agentTemplateStateDirLabel: 'State directory',
+  agentTemplateStateDirHelp:
+    'Optional. Absolute path in the container where the agent keeps its state.',
+  agentTemplateStateDirInvalid: 'An absolute path such as /home/node/.codex, or empty.',
   agentTemplateSpecChangeTitle: 'Change the container definition?',
   agentTemplateSpecChangeBody:
     'This change alters the container definition. Live sessions of this template end with "instance lost" (instance_lost).',
@@ -13515,6 +13557,8 @@ const en: PortalMessages = {
   errorAgentsMaxSessionsInvalid: 'Max sessions must be between 1 and 200.',
   errorAgentsTimeoutInvalid: 'A timeout is out of range (approval wait 60 to 3500 s).',
   errorAgentsApprovalInvalid: 'Approval must be agent or auto_reject.',
+  errorAgentsSyncInvalid:
+    'Invalid sync settings: mode auto, live, interval or start_end, interval 5 to 86400 seconds, UID/GID not negative, state directory an absolute path.',
   errorAgentsFieldInvalid:
     'A name, description, ref, mode or model is too long or has control characters, or the ref begins with "-".',
   errorAgentsTemplateNotUsable: 'A selected agent template is not usable by the owner.',

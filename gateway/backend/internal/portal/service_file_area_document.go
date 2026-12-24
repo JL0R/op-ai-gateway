@@ -44,8 +44,11 @@ type AgentAreaReportDTO struct {
 }
 
 // areaGrants builds the areas section of serverID's storage section: every area on
-// the server, soft-deleted ones included so a purge can still authenticate. It is
-// empty while the files module is off or the agent does not declare area_store.
+// the server, soft-deleted ones included so a purge can still authenticate, with the
+// SHA-256 and access of every secret of the area -- the gateway's own and each agent
+// session's (agent_session:<id>, minted by AgentSessionAreas and removed by
+// RevokeAgentSessionAreas), never a secret itself. It is empty while the files module
+// is off or the agent does not declare area_store.
 func (s *Service) areaGrants(ctx context.Context, serverID string) ([]AgentAreaGrantDTO, error) {
 	if s.fileAreas == nil || !s.agentHas(serverID, AgentFeatureAreaStore) {
 		return nil, nil

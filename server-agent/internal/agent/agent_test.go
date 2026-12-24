@@ -186,7 +186,7 @@ func TestRunCollectsMergesPushes(t *testing.T) {
 	// order -- TestFeatureRegistry is what guards the contents of that
 	// registry, TestMirrorFeaturesDeclaredOnlyWhenConfigured the two
 	// conditional names (this config configures neither mirror role).
-	if want := declaredFeatureNames(false, false, false, false); !reflect.DeepEqual(features, want) {
+	if want := declaredFeatureNames(false, false, false, false, false); !reflect.DeepEqual(features, want) {
 		t.Errorf("Capabilities.features = %v, want %v (the declared registry, in order)", features, want)
 	}
 }

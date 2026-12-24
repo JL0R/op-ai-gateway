@@ -129,6 +129,7 @@ func (a *chatFakeAgent) askPermission(ctx context.Context) acp.PermissionOutcome
 type chatFakeRelay struct {
 	mu       sync.Mutex
 	envs     []map[string]string
+	areas    []string // the X-OP-Instance-Areas value of every Dial
 	agents   []*chatFakeAgent
 	prompt   func(ctx context.Context, a *chatFakeAgent, req acp.PromptRequest) (any, *acp.RPCError)
 	prompts  chan acp.PromptRequest
@@ -146,7 +147,8 @@ func newChatFakeRelay() *chatFakeRelay {
 	return &chatFakeRelay{prompts: make(chan acp.PromptRequest, 16), canceled: make(chan struct{}, 1)}
 }
 
-func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]string) (io.ReadWriteCloser, string, error) {
+func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, spec acphub.InstanceSpec) (io.ReadWriteCloser, string, error) {
+	env := spec.Env
 	r.mu.Lock()
 	hook := r.dialHook
 	r.mu.Unlock()
@@ -162,6 +164,7 @@ func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]stri
 	r.mu.Lock()
 	a.prompt = r.prompt
 	r.envs = append(r.envs, env)
+	r.areas = append(r.areas, spec.Areas)
 	r.agents = append(r.agents, a)
 	r.mu.Unlock()
 	a.conn = acp.NewConn(agentSide, a, acp.Options{})
@@ -424,6 +427,14 @@ func TestAgentChatFirstRunStartsSession(t *testing.T) {
 		env[portal.EnvGitURL] != "http://localhost:8080/git/git.example.test/org/repo" || env[portal.EnvGitRef] != "main" ||
 		env[portal.EnvGatewayURL] != "http://localhost:8080" || env[portal.EnvInitialAgentMode] != "agent" {
 		t.Fatalf("instance env %v", env)
+	}
+	// Without area_sync on the workload server's agent the session runs as before: no
+	// areas header, no workspace.
+	x.relay.mu.Lock()
+	areas := x.relay.areas[0]
+	x.relay.mu.Unlock()
+	if _, ok := env[portal.EnvWorkspaceDir]; ok || areas != "" {
+		t.Fatalf("an instance without area_sync got a workspace (%q) or areas (%q)", env[portal.EnvWorkspaceDir], areas)
 	}
 	c := x.chatContent(t, chatID)
 	for _, want := range []string{`"content":"hello agent"`, `"stop_reason":"end_turn"`, `"status":"complete"`} {

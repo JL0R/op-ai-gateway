@@ -778,6 +778,30 @@ func TestStopStopsInstanceAndRevokes(t *testing.T) {
 	}
 }
 
+// TestStopRevokesAreasAfterInstanceStop pins the end-of-session hook of the area working
+// copies: it runs once per ended session, after the instance stop returned (the instance's
+// final push happens inside that stop), with the session's id.
+func TestStopRevokesAreasAfterInstanceStop(t *testing.T) {
+	f := newFixture(t, nil)
+	var mu sync.Mutex
+	var calls []string
+	f.hub.d.RevokeAreas = func(_ context.Context, sessionID string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, sessionID+" after "+strings.Join(f.relay.stopped(), ","))
+		return nil
+	}
+	s, _ := f.start()
+	if err := f.hub.Stop(f.ctx, s.ID, routing.AgentEndUserStopped); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{s.ID + " after wc_1/key-" + s.ID}; !slices.Equal(calls, want) {
+		t.Fatalf("RevokeAreas calls %v, want %v", calls, want)
+	}
+}
+
 func TestCancelAnswersPendingCancelled(t *testing.T) {
 	f := newFixture(t, nil)
 	outcome := make(chan acp.PermissionOutcome, 1)

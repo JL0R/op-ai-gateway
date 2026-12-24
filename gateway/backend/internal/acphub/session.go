@@ -533,13 +533,13 @@ func (s *session) setup(row routing.AgentSession) {
 		s.postEnd(routing.AgentEndAgentError, "the run token could not be created")
 		return
 	}
-	env, err := d.Env.InstanceEnv(ctx, row, tok)
+	spec, err := d.Env.InstanceEnv(ctx, row, tok)
 	if err != nil {
 		s.h.log.Error("acphub: instance env", "session", s.id, "err", err)
 		s.postEnd(routing.AgentEndAgentError, "the instance environment could not be built")
 		return
 	}
-	rwc, boot, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, env)
+	rwc, boot, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, spec)
 	if err != nil {
 		s.h.log.Warn("acphub: open agent relay", "session", s.id, "err", err)
 		s.postEnd(routing.AgentEndInstanceCrashed, "the agent instance could not be reached")
@@ -1288,6 +1288,13 @@ func (s *session) stopInstanceAndRevoke() {
 	}
 	if err := d.Tokens.Revoke(ctx, s.id); err != nil {
 		s.h.log.Error("acphub: revoke run token", "session", s.id, "err", err)
+	}
+	// The instance stop returned, so its working copies made their final push: the
+	// session's area keys go now.
+	if d.RevokeAreas != nil {
+		if err := d.RevokeAreas(ctx, s.id); err != nil {
+			s.h.log.Error("acphub: revoke area keys", "session", s.id, "err", err)
+		}
 	}
 }
 

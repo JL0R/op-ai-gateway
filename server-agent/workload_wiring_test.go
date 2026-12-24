@@ -27,7 +27,7 @@ func (r *recordingHostInfo) SetHostInfo(hi runtimectl.HostInfo) {
 func TestNewWorkloadRuntimeTeesHostInfo(t *testing.T) {
 	next := &recordingHostInfo{}
 	deps := agent.Deps{HostInfo: next}
-	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &deps, "windows")
+	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &deps, "windows", nil)
 	defer rt.Close()
 	deps.HostInfo.SetHostInfo(runtimectl.HostInfo{MemAvailableMB: 4096})
 	if len(next.got) != 1 || next.got[0] != 4096 {
@@ -80,7 +80,7 @@ func TestWorkloadRouterApplierLeavesTheStoragePortToStorage(t *testing.T) {
 	storagePort := storageLn.Addr().(*net.TCPAddr).Port
 	logs := captureWarnLogs(t)
 
-	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows")
+	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil)
 	defer rt.Close()
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	a := &workloadRouterApplier{Runtime: rt, host: "127.0.0.1", storagePort: storagePort, now: func() time.Time { return now }}
@@ -158,7 +158,7 @@ func TestWorkloadRouterApplierLeavesTheStoragePortToStorage(t *testing.T) {
 }
 
 func TestNewWorkloadRouterApplierKnowsTheStoragePort(t *testing.T) {
-	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows")
+	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil)
 	defer rt.Close()
 	if a := newWorkloadRouterApplier(config.Config{StorageListenPort: 8700}, rt); a.storagePort != 0 {
 		t.Fatalf("storage not configured: storagePort = %d, want 0", a.storagePort)

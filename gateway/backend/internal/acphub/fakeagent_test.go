@@ -359,7 +359,7 @@ func newFakeRelay(t *testing.T) *fakeRelay {
 	}
 }
 
-func (r *fakeRelay) Dial(_ context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error) {
+func (r *fakeRelay) Dial(_ context.Context, containerID, instanceKey string, spec InstanceSpec) (io.ReadWriteCloser, string, error) {
 	r.mu.Lock()
 	r.dialTries <- struct{}{}
 	if r.failDials > 0 {
@@ -369,7 +369,7 @@ func (r *fakeRelay) Dial(_ context.Context, containerID, instanceKey string, env
 	}
 	r.dials++
 	n := r.dials
-	r.envs = append(r.envs, env)
+	r.envs = append(r.envs, spec.Env)
 	r.keys = append(r.keys, containerID+"/"+instanceKey)
 	script := r.script(n)
 	boot := r.boot
@@ -529,8 +529,8 @@ func (f *fakeTokens) isRevoked(id string) bool {
 
 type fakeEnv struct{}
 
-func (fakeEnv) InstanceEnv(_ context.Context, s routing.AgentSession, runToken string) (map[string]string, error) {
-	return map[string]string{"OP_RUN_TOKEN": runToken, "OP_SESSION_ID": s.ID}, nil
+func (fakeEnv) InstanceEnv(_ context.Context, s routing.AgentSession, runToken string) (InstanceSpec, error) {
+	return InstanceSpec{Env: map[string]string{"OP_RUN_TOKEN": runToken, "OP_SESSION_ID": s.ID}}, nil
 }
 
 type chatEntry struct {

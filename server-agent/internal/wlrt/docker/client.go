@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,6 +144,21 @@ type HostConfig struct {
 	// stdout must not be written to the host's disk); nil keeps the
 	// daemon's default driver.
 	LogConfig *LogConfig `json:"LogConfig,omitempty"`
+	// Mounts are the bind mounts of an agent instance's area working
+	// copies, each a directory the runtime created itself (wlrt
+	// policyMounts); Create refuses any other kind of mount.
+	Mounts []Mount `json:"Mounts,omitempty"`
+}
+
+// MountTypeBind is the only mount type the client sends.
+const MountTypeBind = "bind"
+
+// Mount is one entry of HostConfig.Mounts.
+type Mount struct {
+	Type     string `json:"Type"`
+	Source   string `json:"Source"`
+	Target   string `json:"Target"`
+	ReadOnly bool   `json:"ReadOnly,omitempty"`
 }
 
 // LogConfig selects a container's log driver.
@@ -593,6 +609,13 @@ func (c *Client) Create(ctx context.Context, name string, cfg CreateConfig) (str
 		// Never attach to host, none, bridge, container:<x> or an unnamed
 		// network: only an agent-owned op-wl-<id> network is acceptable.
 		return "", fail(ReasonDaemonError)
+	}
+	for _, m := range cfg.HostConfig.Mounts {
+		// Only a bind mount between absolute paths: never a volume, a tmpfs
+		// or a named pipe, whatever a caller builds.
+		if m.Type != MountTypeBind || !path.IsAbs(m.Target) || !strings.HasPrefix(m.Source, "/") {
+			return "", fail(ReasonDaemonError)
+		}
 	}
 	var out struct {
 		ID       string   `json:"Id"`

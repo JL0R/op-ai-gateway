@@ -165,3 +165,39 @@ func (m *MemoryFileAreaStore) FileAreaSecrets(_ context.Context, areaID string) 
 	sort.Slice(out, func(i, j int) bool { return out[i].Principal < out[j].Principal })
 	return out, nil
 }
+
+func (m *MemoryFileAreaStore) PutFileAreaSecret(_ context.Context, sec FileAreaSecret) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.areas[sec.AreaID]; !ok {
+		return ErrNotFound
+	}
+	list := m.secrets[sec.AreaID]
+	for i := range list {
+		if list[i].Principal == sec.Principal {
+			list[i] = sec
+			return nil
+		}
+	}
+	m.secrets[sec.AreaID] = append(list, sec)
+	return nil
+}
+
+func (m *MemoryFileAreaStore) DeleteFileAreaSecretsByPrincipal(_ context.Context, principal string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := []string{}
+	for id, list := range m.secrets {
+		kept := list[:0]
+		for _, sec := range list {
+			if sec.Principal == principal {
+				ids = append(ids, id)
+				continue
+			}
+			kept = append(kept, sec)
+		}
+		m.secrets[id] = kept
+	}
+	sort.Strings(ids)
+	return ids, nil
+}

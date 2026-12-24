@@ -59,6 +59,11 @@ type FileAreaStore interface {
 	SoftDeleteFileArea(ctx context.Context, id string, at time.Time) error
 	DeleteFileArea(ctx context.Context, id string) error
 	FileAreaSecrets(ctx context.Context, areaID string) ([]store.FileAreaSecret, error)
+	// PutFileAreaSecret adds or replaces one principal's secret of an area.
+	PutFileAreaSecret(ctx context.Context, sec store.FileAreaSecret) error
+	// DeleteFileAreaSecretsByPrincipal removes a principal's secrets and
+	// names the areas that held one.
+	DeleteFileAreaSecretsByPrincipal(ctx context.Context, principal string) ([]string, error)
 }
 
 // FilesModuleFlags are the two switches as stored. Files is the RAW stored

@@ -226,6 +226,7 @@ func (c *Copy) placeAside(p, rel string, l *localNode, tmp string) error {
 		var err error
 		if tmp == "" {
 			if err = c.work.Mkdir(rel, 0o755); err == nil {
+				c.own(rel)
 				c.markDirty(filepath.Dir(rel))
 			}
 		} else {

@@ -17,6 +17,7 @@ import (
 const agentTemplateColumns = `id, slug, name, description, container_id, owner_user_id, repo_url, repo_ref,
 	repo_user_editable, repo_hosts, max_sessions, idle_timeout_seconds, max_session_seconds, approval,
 	bind_run_token_address, approval_wait_seconds, task_permission_wait_seconds, initial_mode, default_model,
+	sync_mode, sync_interval_seconds, workspace_uid, workspace_gid, state_dir,
 	created_at, updated_at`
 
 const agentSessionColumns = `id, chat_id, user_id, template_id, parent_token_id, origin, repo_url, repo_ref,
@@ -67,10 +68,11 @@ func nullStringPtr(p *string) any {
 // routing.AgentStore for the error mapping.
 func (s *SQLStore) CreateAgentTemplate(ctx context.Context, t routing.AgentTemplate) (routing.AgentTemplate, error) {
 	_, err := s.exec(ctx, `insert into agent_templates (`+agentTemplateColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.Slug, t.Name, t.Description, t.ContainerID, nullStringPtr(t.OwnerUserID), t.RepoURL, t.RepoRef,
 		t.RepoUserEditable, encodeStringList(t.RepoHosts), t.MaxSessions, t.IdleTimeoutSeconds, t.MaxSessionSeconds, t.Approval,
 		t.BindRunTokenAddress, t.ApprovalWaitSeconds, t.TaskPermissionWaitSeconds, t.InitialMode, t.DefaultModel,
+		t.SyncMode, t.SyncIntervalSeconds, t.WorkspaceUID, t.WorkspaceGID, t.StateDir,
 		t.CreatedAt, t.UpdatedAt)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
@@ -94,10 +96,12 @@ func (s *SQLStore) UpdateAgentTemplate(ctx context.Context, t routing.AgentTempl
 	res, err := s.exec(ctx, `update agent_templates set name = ?, description = ?, owner_user_id = ?, repo_url = ?, repo_ref = ?,
 		repo_user_editable = ?, repo_hosts = ?, max_sessions = ?, idle_timeout_seconds = ?, max_session_seconds = ?, approval = ?,
 		bind_run_token_address = ?, approval_wait_seconds = ?, task_permission_wait_seconds = ?, initial_mode = ?, default_model = ?,
+		sync_mode = ?, sync_interval_seconds = ?, workspace_uid = ?, workspace_gid = ?, state_dir = ?,
 		updated_at = ? where id = ?`,
 		t.Name, t.Description, nullStringPtr(t.OwnerUserID), t.RepoURL, t.RepoRef,
 		t.RepoUserEditable, encodeStringList(t.RepoHosts), t.MaxSessions, t.IdleTimeoutSeconds, t.MaxSessionSeconds, t.Approval,
 		t.BindRunTokenAddress, t.ApprovalWaitSeconds, t.TaskPermissionWaitSeconds, t.InitialMode, t.DefaultModel,
+		t.SyncMode, t.SyncIntervalSeconds, t.WorkspaceUID, t.WorkspaceGID, t.StateDir,
 		t.UpdatedAt, t.ID)
 	if err != nil {
 		return routing.AgentTemplate{}, fmt.Errorf("update agent template: %w", err)
@@ -157,6 +161,7 @@ func scanAgentTemplate(row rowScanner) (routing.AgentTemplate, error) {
 	err := row.Scan(&t.ID, &t.Slug, &t.Name, &t.Description, &t.ContainerID, &owner, &t.RepoURL, &t.RepoRef,
 		&editable, &hosts, &t.MaxSessions, &t.IdleTimeoutSeconds, &t.MaxSessionSeconds, &t.Approval,
 		&bind, &t.ApprovalWaitSeconds, &t.TaskPermissionWaitSeconds, &t.InitialMode, &t.DefaultModel,
+		&t.SyncMode, &t.SyncIntervalSeconds, &t.WorkspaceUID, &t.WorkspaceGID, &t.StateDir,
 		&t.CreatedAt, &t.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.AgentTemplate{}, ErrNotFound

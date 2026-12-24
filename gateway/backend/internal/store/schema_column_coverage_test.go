@@ -314,7 +314,7 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 }
 
 // TestAgentSchemaColumnsAllCovered is the #84 guard applied to the agent and
-// vault tables (migrations 154-156). agent_templates, agent_sessions,
+// vault tables (migrations 154-156, agent_templates' sync columns of 166). agent_templates, agent_sessions,
 // agent_run_tokens, vault_entries and vault_access_log round-trip every column
 // through TestAgentStoreConformance and TestVaultStoreConformance (distinct
 // non-zero values, DeepEqual on the read-back, on all three backends); the link
@@ -331,6 +331,8 @@ func TestAgentSchemaColumnsAllCovered(t *testing.T) {
 				"approval", "approval_wait_seconds", "container_id", "created_at", "default_model", "description", "id",
 				"idle_timeout_seconds", "initial_mode", "max_session_seconds", "max_sessions", "name", "owner_user_id",
 				"repo_hosts", "repo_ref", "repo_url", "slug", "task_permission_wait_seconds", "updated_at",
+				// migration 166
+				"state_dir", "sync_interval_seconds", "sync_mode", "workspace_gid", "workspace_uid",
 			},
 		},
 		"resource_group_agents": {

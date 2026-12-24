@@ -39,12 +39,14 @@ func instanceKeyOf(containerID, userID, version, identityHash string) string {
 
 // requestAuth is what one call adds to its requests to the router: the
 // per-server JWT (identity jwt) or the environment of a per-user instance,
-// which is sent only when the router asks for it. It travels in the request
-// context, so a pooled session serves every caller with the caller's own
-// values.
+// which is sent only when the router asks for it, together with the areas of
+// an agent instance (the encoded X-OP-Instance-Areas value, "" = none). It
+// travels in the request context, so a pooled session serves every caller
+// with the caller's own values.
 type requestAuth struct {
-	jwt string
-	env map[string]string
+	jwt   string
+	env   map[string]string
+	areas string
 }
 
 type requestAuthKey struct{}

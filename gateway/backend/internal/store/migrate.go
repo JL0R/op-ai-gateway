@@ -199,6 +199,7 @@ var migrations = []migration{
 	{version: 163, name: "token_codex_search_mode", up: migration163Up},
 	{version: 164, name: "file_projects", up: migration164Up},
 	{version: 165, name: "chats_project", up: migration165Up},
+	{version: 166, name: "agent_templates_sync", up: migration166Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7129,4 +7130,26 @@ func migration165Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return execTx(ctx, tx, dl, `create index if not exists idx_chats_project_updated on chats(project_id, updated_at)`)
+}
+
+// migration166Up gives an agent template the settings of its sessions' area
+// working copies (live-synced into the session's container): sync_mode
+// (auto, live, interval or start_end), sync_interval_seconds (the interval
+// mode's period), workspace_uid and workspace_gid (the owner of the working
+// trees in the container) and state_dir (the absolute container path the
+// agent keeps its own state in; empty = none). Existing templates get the
+// defaults. addColumnIfMissing keeps the migration re-runnable.
+func migration166Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"sync_mode text not null default 'auto'",
+		"sync_interval_seconds integer not null default 30",
+		"workspace_uid integer not null default 1000",
+		"workspace_gid integer not null default 1000",
+		"state_dir text not null default ''",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "agent_templates", col); err != nil {
+			return err
+		}
+	}
+	return nil
 }

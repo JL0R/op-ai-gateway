@@ -107,6 +107,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'agents.max_sessions_invalid': 'errorAgentsMaxSessionsInvalid',
   'agents.timeout_invalid': 'errorAgentsTimeoutInvalid',
   'agents.approval_invalid': 'errorAgentsApprovalInvalid',
+  'agents.sync_invalid': 'errorAgentsSyncInvalid',
   'agents.field_invalid': 'errorAgentsFieldInvalid',
   'agents.template_not_usable': 'errorAgentsTemplateNotUsable',
   'agents.agent_unsupported': 'errorAgentsAgentUnsupported',

@@ -356,9 +356,13 @@ func (c *Copy) restoreDir(p string) error {
 		return err
 	}
 	rel, _ := hostRel(p)
-	if err := c.work.Mkdir(rel, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := c.work.Mkdir(rel, 0o755); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil
+		}
 		return err
 	}
+	c.own(rel)
 	return nil
 }
 

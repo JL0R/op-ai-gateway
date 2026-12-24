@@ -62,11 +62,20 @@ func (e *StartError) Error() string {
 	return "acphub: session start failed: " + e.EndReason + ": " + e.Detail
 }
 
+// InstanceSpec is what a session's agent instance is created with: its environment and
+// its areas, the X-OP-Instance-Areas value (base64 of the JSON array of
+// portal.InstanceAreaDTO; "" = none). Both carry secrets: they travel to the router only
+// and are never logged.
+type InstanceSpec struct {
+	Env   map[string]string
+	Areas string
+}
+
 // Relay opens and stops the per-session agent instance (the gateway's agent relay).
 type Relay interface {
 	// Dial opens the relay and returns the agent process's boot id with it ("" when the
-	// router sent none).
-	Dial(ctx context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error)
+	// router sent none). spec is sent only when the router has to create the instance.
+	Dial(ctx context.Context, containerID, instanceKey string, spec InstanceSpec) (io.ReadWriteCloser, string, error)
 	StopInstance(ctx context.Context, containerID, instanceKey string) error
 	// LastStderr is the masked stderr tail of the instance and the boot id of the
 	// answering agent process. Errors: ErrInstanceGone (the router does not know the
@@ -105,9 +114,9 @@ type Tokens interface {
 	ParentUsable(ctx context.Context, s routing.AgentSession) (bool, error)
 }
 
-// Env builds the instance environment of a session.
+// Env builds the instance environment (and areas) of a session.
 type Env interface {
-	InstanceEnv(ctx context.Context, s routing.AgentSession, runToken string) (map[string]string, error)
+	InstanceEnv(ctx context.Context, s routing.AgentSession, runToken string) (InstanceSpec, error)
 }
 
 // ChatMessage is the hub's view of one chat message. A user message carries the prompt and
@@ -182,7 +191,11 @@ type Deps struct {
 	// instead of instance_crashed. nil, or an undecidable lookup answered false:
 	// instance_crashed.
 	ServerAgentLost func(ctx context.Context, containerID string, since time.Time) bool
-	Now             func() time.Time
+	// RevokeAreas is the end-of-session hook of the session's area working copies
+	// (portal.RevokeAgentSessionAreas): it runs once the session's instance stop returned,
+	// that is after the instance made its final push. nil: no areas.
+	RevokeAreas func(ctx context.Context, sessionID string) error
+	Now         func() time.Time
 	// After is time.After; tests replace it to drive the timers.
 	After  func(d time.Duration) <-chan time.Time
 	Logger *slog.Logger
@@ -590,6 +603,7 @@ var stoppableReasons = map[string]bool{
 	routing.AgentEndInstanceLost:   true,
 	routing.AgentEndDocumentFull:   true,
 	routing.AgentEndTaskDone:       true,
+	routing.AgentEndMemberRemoved:  true,
 }
 
 // Stop ends the session with reason: the turn is cancelled, the instance stopped, the run

@@ -368,7 +368,10 @@ type API interface {
 	PrepareAgentStart(context.Context, auth.Token, AgentStartInput) (AgentStartPlan, error)
 	AgentParentUsable(context.Context, routing.AgentSession) (bool, error)
 	AgentSessionMCP(context.Context, routing.AgentSession) bool
-	AgentInstanceEnv(context.Context, routing.AgentSession, string, string) (map[string]string, error)
+	AgentInstanceEnv(context.Context, routing.AgentSession, string, string, bool) (map[string]string, error)
+	AgentSessionAreas(context.Context, routing.AgentSession) ([]InstanceAreaDTO, error)
+	RevokeAgentSessionAreas(context.Context, string) error
+	ProjectMemberAgentSessions(context.Context, string, string) ([]string, error)
 	MintRunToken(context.Context, routing.AgentSession, time.Duration) (string, error)
 	RunTokenPlain(context.Context, string) (string, error)
 	RevokeRunToken(context.Context, string) error

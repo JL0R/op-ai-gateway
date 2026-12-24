@@ -104,6 +104,7 @@ type fakeCtr struct {
 	exit                     int
 	port                     int
 	env                      []string
+	mounts                   []docker.Mount
 }
 
 type fakeDocker struct {
@@ -228,7 +229,7 @@ func (f *fakeDocker) Create(_ context.Context, name string, cfg docker.CreateCon
 	}
 	f.seq++
 	id := fmt.Sprintf("d%04d", f.seq)
-	f.ctrs[id] = &fakeCtr{id: id, name: name, image: cfg.Image, network: cfg.HostConfig.NetworkMode, labels: cfg.Labels, env: cfg.Env}
+	f.ctrs[id] = &fakeCtr{id: id, name: name, image: cfg.Image, network: cfg.HostConfig.NetworkMode, labels: cfg.Labels, env: cfg.Env, mounts: cfg.HostConfig.Mounts}
 	return id, nil
 }
 

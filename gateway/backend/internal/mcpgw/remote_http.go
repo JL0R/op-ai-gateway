@@ -192,7 +192,7 @@ func (b *cancelOnClose) Close() error {
 
 // prepare builds one attempt of req: a replay gets a fresh body, every X-OP-*
 // header, cookie and credential of the original is dropped, and the router
-// token, the JWT and (only when asked) the environment are set.
+// token, the JWT and (only when asked) the environment and the areas are set.
 func (t *routerTransport) prepare(req *http.Request, auth *requestAuth, withEnv, replay bool) (*http.Request, error) {
 	out := req.Clone(req.Context())
 	if replay {
@@ -213,6 +213,12 @@ func (t *routerTransport) prepare(req *http.Request, auth *requestAuth, withEnv,
 			return nil, err
 		}
 		out.Header.Set(instanceEnvHeader, env)
+		if auth.areas != "" {
+			if base64.StdEncoding.DecodedLen(len(auth.areas)) > maxInstanceAreasBytes+3 {
+				return nil, errInstanceEnvTooLarge()
+			}
+			out.Header.Set(instanceAreasHeader, auth.areas)
+		}
 	}
 	return out, nil
 }

@@ -23,7 +23,7 @@ import (
 type ensurer interface {
 	Ensure(ctx context.Context, id string) (string, func(), error)
 	Open(id string) func()
-	EnsureInstance(ctx context.Context, id, key string, env map[string]string) (string, func(), error)
+	EnsureInstance(ctx context.Context, id, key string, env map[string]string, areas []InstanceArea) (string, func(), error)
 	Route(id string) RouteInfo
 	OpenStdio(ctx context.Context, target string) (*stdioRelay, error)
 	StopInstance(ctx context.Context, id, key string) error
@@ -35,6 +35,7 @@ type ensurer interface {
 // MCP container (moved into Authorization for it, deleted for every other
 // container) and the environment of a per-user instance to create (base64 of
 // a JSON object; used only to create, never forwarded, logged or cached).
+// HeaderInstanceAreas (areas.go) is handled like the environment.
 const (
 	HeaderMCPAuthorization = "X-OP-MCP-Authorization"
 	HeaderInstanceEnv      = "X-OP-Instance-Env"
@@ -195,13 +196,17 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	var release func()
 	var err error
 	if rq.instance {
-		addr, release, err = rt.rt.EnsureInstance(req.Context(), rq.id, rq.key, rq.env)
+		addr, release, err = rt.rt.EnsureInstance(req.Context(), rq.id, rq.key, rq.env, rq.areas)
 	} else {
 		addr, release, err = rt.rt.Ensure(req.Context(), rq.id)
 	}
 	if err != nil {
 		if rq.badEnv && errors.Is(err, ErrInstanceEnvRequired) {
 			writeCode(w, http.StatusBadRequest, "router.bad_instance_env", "")
+			return
+		}
+		if rq.badAreas && errors.Is(err, ErrInstanceEnvRequired) {
+			writeCode(w, http.StatusBadRequest, "router.bad_instance_areas", "")
 			return
 		}
 		rt.ensureError(w, req, err)
@@ -279,6 +284,10 @@ type routed struct {
 	key        string
 	env        map[string]string
 	badEnv     bool
+	// areas (X-OP-Instance-Areas, agent instances only) and whether the
+	// header was malformed.
+	areas    []InstanceArea
+	badAreas bool
 }
 
 // resolve parses the request path into what it addresses; false when it
@@ -315,6 +324,15 @@ func (rt *router) resolve(w http.ResponseWriter, req *http.Request) (routed, boo
 			return routed{}, false
 		}
 		rq.instance, rq.key, rq.env, rq.badEnv = true, key, env, !envOK
+		if rq.agent {
+			// Like the environment, malformed areas matter only when the
+			// instance must be created: without an environment it is not.
+			areas, areasOK := parseInstanceAreas(req.Header.Get(HeaderInstanceAreas))
+			rq.areas, rq.badAreas = areas, !areasOK
+			if !areasOK {
+				rq.env = nil
+			}
+		}
 		rq.bare = !strings.Contains(strings.TrimPrefix(rest, "/u/"), "/")
 		rq.rest, rq.target = instRest, InstanceID(id, key)
 	}
@@ -339,6 +357,7 @@ func (rt *router) proxy(w http.ResponseWriter, req *http.Request, rq routed, add
 			}
 			pr.Out.Header.Del(HeaderMCPAuthorization)
 			pr.Out.Header.Del(HeaderInstanceEnv)
+			pr.Out.Header.Del(HeaderInstanceAreas)
 			for _, h := range forwardedHeaders {
 				if v, ok := pr.In.Header[h]; ok {
 					pr.Out.Header[h] = append([]string(nil), v...)

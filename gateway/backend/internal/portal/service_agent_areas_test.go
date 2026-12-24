@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"op-ai-gateway/internal/routing"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const testAgentSessionID = "ags_0123456789abcdef0123456789abcdef"
+
+// agentAreaEnv is an areaEnv with a workload server (srv_wl, its agent
+// declaring area_sync), an agent container on it and a template with
+// distinct sync settings.
+func agentAreaEnv(t *testing.T) (*areaEnv, routing.AgentTemplate) {
+	t.Helper()
+	e := newAreaEnv(t)
+	wl := filesServer(t, e.groupTestEnv, "srv_wl", []string{routing.ServerRoleAI}, false)
+	wl.LANAddress, wl.LANSource = "127.0.0.1", routing.LANSourceManual
+	if err := e.routes.UpdateAIServer(e.ctx, wl); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_wl":    {AgentFeatureWorkloadAgent, AgentFeatureAreaSync},
+	}
+	if err := e.routes.CreateWorkloadContainer(e.ctx, routing.WorkloadContainer{
+		ID: "wc_agent", Slug: "coder", Name: "coder", ServerID: "srv_wl", Image: "agent:1",
+		WorkloadType: routing.WorkloadTypeAgent, CreatedAt: e.now, UpdatedAt: e.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tpl := routing.AgentTemplate{
+		ID: "agt_1", Slug: "coder", Name: "Coder", ContainerID: "wc_agent", MaxSessions: 10, IdleTimeoutSeconds: 1800,
+		MaxSessionSeconds: 86400, Approval: routing.AgentApprovalAgent, ApprovalWaitSeconds: 3300, TaskPermissionWaitSeconds: 600,
+		InitialMode: "agent", SyncMode: routing.AgentSyncInterval, SyncIntervalSeconds: 45, WorkspaceUID: 1001, WorkspaceGID: 1002,
+		CreatedAt: e.now, UpdatedAt: e.now,
+	}
+	if _, err := e.routes.CreateAgentTemplate(e.ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	setStorageListening(t, e, "srv_files")
+	return e, tpl
+}
+
+// sessionSecrets lists the secret rows of principal agent_session:<id> on
+// every area.
+func (e *areaEnv) sessionSecrets(sessionID string) map[string]string {
+	e.t.Helper()
+	all, err := e.areas.AllFileAreas(e.ctx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, a := range all {
+		secs, _ := e.areas.FileAreaSecrets(e.ctx, a.ID)
+		for _, sec := range secs {
+			if sec.Principal == AreaPrincipalAgentSessionPrefix+sessionID {
+				out[a.ID] = sec.Access + " " + sec.SecretSHA256
+			}
+		}
+	}
+	return out
+}
+
+func TestAgentSessionAreasMintsPerSessionKeys(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	// usr_b reads project Alpha; its project-wide area exists (the owner made
+	// it), the chat's project area does not (a reader never creates one).
+	pid := e.project("usr_a", "Alpha", [2]string{"usr_b", FileProjectRoleReader})
+	e.projectChat("chat_p", "usr_b", pid, true)
+	projectArea, err := e.svc.EnsureArea(e.ctx, AreaCaller{UserID: "usr_a"}, AreaOwnerProject, pid, AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.changed = nil
+	sess := routing.AgentSession{ID: testAgentSessionID, ChatID: "chat_p", UserID: "usr_b", TemplateID: tpl.ID}
+
+	areas, err := e.svc.AgentSessionAreas(e.ctx, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(areas) != 2 || areas[0].Root != "/me" || areas[1].Root != "/project/Alpha" {
+		t.Fatalf("areas = %+v", areas)
+	}
+	me, err := e.areas.LiveFileAreaFor(e.ctx, AreaOwnerUser, "usr_b", AreaScopeAll, "")
+	if err != nil {
+		t.Fatalf("the reader's /me area was not ensured: %v", err)
+	}
+	if areas[0].AreaID != me.ID || areas[0].Access != AreaAccessRW || areas[1].AreaID != projectArea.ID || areas[1].Access != AreaAccessRO {
+		t.Fatalf("ids/access = %+v", areas)
+	}
+	for i, a := range areas {
+		dek, err := base64.StdEncoding.DecodeString(a.DEK)
+		if err != nil || len(dek) != 32 || len(a.Secret) != 64 {
+			t.Fatalf("area %d dek %d bytes (%v), secret %d chars", i, len(dek), err, len(a.Secret))
+		}
+		if a.Mode != routing.AgentSyncInterval || a.IntervalSeconds != 45 || a.WorkspaceUID != 1001 || a.WorkspaceGID != 1002 ||
+			a.Writer != "agent 01234567" || a.RelayURL != AgentAreaRelayPath {
+			t.Fatalf("area %d settings = %+v", i, a)
+		}
+		if len(a.Targets) != 1 || a.Targets[0] != (AreaTargetDTO{BaseURL: "http://127.0.0.1:7443"}) {
+			t.Fatalf("area %d targets = %+v", i, a.Targets)
+		}
+	}
+	if areas[0].Secret == areas[1].Secret {
+		t.Fatal("one secret for two areas")
+	}
+
+	// Two secret rows of the session's principal, ro for the reader's root.
+	rows := e.sessionSecrets(testAgentSessionID)
+	sum := func(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
+	want := map[string]string{me.ID: "rw " + sum(areas[0].Secret), projectArea.ID: "ro " + sum(areas[1].Secret)}
+	if fmt.Sprint(rows) != fmt.Sprint(want) {
+		t.Fatalf("secret rows = %v, want %v", rows, want)
+	}
+	for _, id := range []string{me.ID, projectArea.ID} {
+		secs, _ := e.areas.FileAreaSecrets(e.ctx, id)
+		for _, sec := range secs {
+			if strings.Contains(sec.SecretSealed, areas[0].Secret) || strings.Contains(sec.SecretSealed, areas[1].Secret) || !strings.HasPrefix(sec.SecretSealed, "enc:") {
+				t.Fatalf("a secret is stored unsealed: %+v", sec)
+			}
+		}
+	}
+	// The storage document carries their SHA-256 only and was pushed.
+	if !slices.Contains(e.changed, "srv_files") {
+		t.Fatalf("document pushes = %v", e.changed)
+	}
+	grants, err := e.svc.areaGrants(e.ctx, "srv_files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := json.Marshal(grants)
+	for _, a := range areas {
+		if !bytes.Contains(doc, []byte(sum(a.Secret))) {
+			t.Errorf("the document lacks the grant of %s", a.Root)
+		}
+		if bytes.Contains(doc, []byte(a.Secret)) || bytes.Contains(doc, []byte(a.DEK)) {
+			t.Errorf("the document carries a secret of %s", a.Root)
+		}
+	}
+
+	// A redial (or a recovery) gets the same keys: nothing is rotated or pushed.
+	e.changed = nil
+	again, err := e.svc.AgentSessionAreas(e.ctx, sess)
+	if err != nil || len(again) != 2 || again[0].Secret != areas[0].Secret || again[1].Secret != areas[1].Secret {
+		t.Fatalf("second call = %+v, %v", again, err)
+	}
+	if len(e.changed) != 0 {
+		t.Fatalf("an unchanged grant pushed the document: %v", e.changed)
+	}
+
+	// The header form decodes to the same areas; the formatted and logged
+	// forms never show a secret.
+	hdr, err := EncodeInstanceAreas(areas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(hdr)
+	var decoded []InstanceAreaDTO
+	if err := json.Unmarshal(raw, &decoded); err != nil || !slices.EqualFunc(decoded, areas, func(a, b InstanceAreaDTO) bool { return fmt.Sprint(a) == fmt.Sprint(b) && a.Secret == b.Secret }) {
+		t.Fatalf("header decodes to %+v, %v", decoded, err)
+	}
+	var logs bytes.Buffer
+	slog.New(slog.NewTextHandler(&logs, nil)).Info("x", "area", areas[0])
+	for _, s := range []string{fmt.Sprint(areas[0]), fmt.Sprintf("%#v", areas[0]), fmt.Sprint(areas), logs.String()} {
+		if strings.Contains(s, areas[0].Secret) || strings.Contains(s, areas[0].DEK) {
+			t.Fatalf("a secret leaked: %s", s)
+		}
+	}
+	if hdr, err := EncodeInstanceAreas(nil); err != nil || hdr != "" {
+		t.Fatalf("no areas = %q, %v", hdr, err)
+	}
+}
+
+func TestRevokeAfterStopRemovesGrant(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	e.chat("chat_1", "usr_a")
+	sess := routing.AgentSession{ID: testAgentSessionID, ChatID: "chat_1", UserID: "usr_a", TemplateID: tpl.ID}
+	areas, err := e.svc.AgentSessionAreas(e.ctx, sess)
+	if err != nil || len(areas) != 2 { // /me and /chat
+		t.Fatalf("areas = %+v, %v", areas, err)
+	}
+	other := routing.AgentSession{ID: "ags_ffffffffffffffffffffffffffffffff", ChatID: "chat_1", UserID: "usr_a", TemplateID: tpl.ID}
+	if _, err := e.svc.AgentSessionAreas(e.ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	e.changed = nil
+	if err := e.svc.RevokeAgentSessionAreas(e.ctx, testAgentSessionID); err != nil {
+		t.Fatal(err)
+	}
+	if rows := e.sessionSecrets(testAgentSessionID); len(rows) != 0 {
+		t.Fatalf("rows left after the revoke: %v", rows)
+	}
+	if rows := e.sessionSecrets(other.ID); len(rows) != 2 {
+		t.Fatalf("the other session lost its keys: %v", rows)
+	}
+	if !slices.Equal(e.changed, []string{"srv_files"}) {
+		t.Fatalf("document pushes = %v, want one for srv_files", e.changed)
+	}
+	grants, _ := e.svc.areaGrants(e.ctx, "srv_files")
+	doc, _ := json.Marshal(grants)
+	for _, a := range areas {
+		h := sha256.Sum256([]byte(a.Secret))
+		if bytes.Contains(doc, []byte(hex.EncodeToString(h[:]))) {
+			t.Fatalf("the revoked key of %s is still granted", a.Root)
+		}
+	}
+	// The gateway's own secret stays.
+	for _, a := range areas {
+		if _, err := e.svc.areaGatewaySecret(e.ctx, a.AreaID); err != nil {
+			t.Fatalf("gateway secret of %s: %v", a.Root, err)
+		}
+	}
+	// A second revoke finds nothing and pushes nothing.
+	e.changed = nil
+	if err := e.svc.RevokeAgentSessionAreas(e.ctx, testAgentSessionID); err != nil || len(e.changed) != 0 {
+		t.Fatalf("second revoke = %v, pushes %v", err, e.changed)
+	}
+}
+
+func TestNoHeaderWithoutAreaSyncFeature(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	e.chat("chat_1", "usr_a")
+	sess := routing.AgentSession{ID: testAgentSessionID, ChatID: "chat_1", UserID: "usr_a", TemplateID: tpl.ID}
+	check := func(name string) {
+		t.Helper()
+		areas, err := e.svc.AgentSessionAreas(e.ctx, sess)
+		if err != nil || areas != nil {
+			t.Fatalf("%s: areas = %+v, %v; want none", name, areas, err)
+		}
+		if hdr, _ := EncodeInstanceAreas(areas); hdr != "" {
+			t.Fatalf("%s: header %q", name, hdr)
+		}
+		if rows := e.sessionSecrets(testAgentSessionID); len(rows) != 0 {
+			t.Fatalf("%s: secrets minted: %v", name, rows)
+		}
+	}
+	// The workload server's agent lacks area_sync.
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_wl":    {AgentFeatureWorkloadAgent},
+	}
+	check("no area_sync")
+	if all, _ := e.areas.AllFileAreas(e.ctx); len(all) != 0 {
+		t.Fatalf("areas were created: %+v", all)
+	}
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_wl":    {AgentFeatureWorkloadAgent, AgentFeatureAreaSync},
+	}
+	// A session without a bound chat.
+	sess.ChatID = ""
+	check("no chat")
+	sess.ChatID = "chat_1"
+	// The files module off.
+	setFilesSetting(t, e.svc, filesEnabledKey, "false")
+	check("files off")
+}
+
+func TestProjectMemberAgentSessions(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	pid := e.project("usr_a", "Alpha", [2]string{"usr_b", FileProjectRoleWriter})
+	other := e.project("usr_a", "Beta", [2]string{"usr_b", FileProjectRoleWriter})
+	e.projectChat("chat_p", "usr_b", pid, true)
+	e.projectChat("chat_q", "usr_b", other, true)
+	e.chat("chat_own", "usr_b")
+	for i, s := range []routing.AgentSession{
+		{ChatID: "chat_p", UserID: "usr_b"},                                 // ends
+		{ChatID: "chat_q", UserID: "usr_b"},                                 // another project
+		{ChatID: "chat_own", UserID: "usr_b"},                               // a personal chat
+		{ChatID: "chat_p", UserID: "usr_a"},                                 // another member
+		{ChatID: "chat_p", UserID: "usr_b", State: routing.AgentStateEnded}, // not running
+	} {
+		s.ID = fmt.Sprintf("ags_%032x", i)
+		s.TemplateID, s.Origin, s.CreatedAt, s.LastActivityAt = tpl.ID, routing.AgentOriginACP, e.now, e.now
+		if s.State == "" {
+			s.State = routing.AgentStateReady
+		}
+		if _, err := e.routes.CreateAgentSession(e.ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := e.svc.ProjectMemberAgentSessions(e.ctx, pid, "usr_b")
+	if err != nil || !slices.Equal(ids, []string{fmt.Sprintf("ags_%032x", 0)}) {
+		t.Fatalf("sessions = %v, %v", ids, err)
+	}
+}

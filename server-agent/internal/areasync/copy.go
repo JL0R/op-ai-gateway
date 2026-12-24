@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"op-ai-server-agent/internal/areaclient"
 	"op-ai-server-agent/internal/areacrypt"
 	"op-ai-server-agent/internal/fsx"
@@ -90,7 +91,21 @@ type Spec struct {
 	// Epoch is the fencing epoch of an exclusive area's lease; nil for a
 	// shared area (appends are unfenced).
 	Epoch func() uint64
+	// RelayClient is the HTTP client of the Relay targets (the agent's own
+	// gateway transport, with its trust roots); nil builds one per target
+	// with areaclient.NewHTTPClient.
+	RelayClient *http.Client
+	// Exclude lists area paths ("/a/b") the copy never syncs, in either
+	// direction: the mount points of other areas nested in this one's tree.
+	// They match exactly (no glob), with everything below them.
+	Exclude []string
+	// Owner, when set, is given every file, directory and link the copy
+	// creates in the working tree (best effort: a failed chown is ignored).
+	Owner *Owner
 }
+
+// Owner is the numeric owner of the working tree's entries.
+type Owner struct{ UID, GID int }
 
 // PushResult is what one Push did: entries appended, and the conflict
 // copies it made.
@@ -189,9 +204,12 @@ func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
 	}
 	clients := make([]*areaclient.Client, 0, len(s.Targets)+len(s.Relay))
 	for _, t := range slices.Concat(s.Targets, relayTargets(s.Relay)) {
-		hc, err := areaclient.NewHTTPClient(t)
-		if err != nil {
-			return nil, err
+		hc := s.RelayClient
+		if !t.Relay || hc == nil {
+			var err error
+			if hc, err = areaclient.NewHTTPClient(t); err != nil {
+				return nil, err
+			}
 		}
 		clients = append(clients, areaclient.New(t, s.Keys, hc))
 	}
@@ -215,7 +233,7 @@ func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
 		_ = base.Close()
 		return nil, err
 	}
-	c.ign.Store(newIgnorer(nil))
+	c.ign.Store(newIgnorer(nil, s.Exclude))
 	c.loadIgnorer()
 	c.sweepLeftovers()
 	c.syncDirs()
@@ -399,7 +417,14 @@ func (c *Copy) loadIgnorer() {
 	if !ok {
 		data = nil
 	}
-	c.ign.Store(newIgnorer(data))
+	c.ign.Store(newIgnorer(data, c.spec.Exclude))
+}
+
+// own gives the working-tree entry rel the copy's Owner (best effort).
+func (c *Copy) own(rel string) {
+	if o := c.spec.Owner; o != nil {
+		_ = c.work.Lchown(rel, o.UID, o.GID)
+	}
 }
 
 // skip records that the remote path p was not materialized.

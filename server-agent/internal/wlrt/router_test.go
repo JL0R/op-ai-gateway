@@ -39,6 +39,7 @@ type fakeEnsurer struct {
 	instMu   sync.Mutex
 	instKeys []string
 	instEnvs []map[string]string // one per EnsureInstance call (nil = no header)
+	instArea [][]InstanceArea    // one per EnsureInstance call
 
 	transport string // Transport answer
 
@@ -87,11 +88,12 @@ func (f *fakeEnsurer) Route(string) RouteInfo {
 	return RouteInfo{WorkloadType: f.wtype, Transport: f.transport, PerUser: f.wtype == "mcp" && !f.shared}
 }
 
-func (f *fakeEnsurer) EnsureInstance(_ context.Context, id, key string, env map[string]string) (string, func(), error) {
+func (f *fakeEnsurer) EnsureInstance(_ context.Context, id, key string, env map[string]string, areas []InstanceArea) (string, func(), error) {
 	f.gotID.Store(id)
 	f.instMu.Lock()
 	f.instKeys = append(f.instKeys, key)
 	f.instEnvs = append(f.instEnvs, env)
+	f.instArea = append(f.instArea, areas)
 	f.instMu.Unlock()
 	if f.instErr != nil {
 		return "", noop, f.instErr

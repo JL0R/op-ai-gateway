@@ -106,12 +106,14 @@ func ImagePermitted(image string, allowed []string, allowGateway bool) (bool, st
 
 // BuildCreateConfig builds the Engine create config for spec. It only ever
 // fills the safe subset: no privileged mode, capabilities, devices, host
-// namespaces or bind mounts; always no-new-privileges, a memory limit with
-// swap equal to it, a PIDs limit (pidsLimit, default 512), NanoCPUs when
-// cpu_millis is set, and the port published on 127.0.0.1 on an ephemeral
-// host port; a stdio container instead gets an open stdin to attach to, no
-// port and the log driver "none".
-func BuildCreateConfig(spec ContainerSpec, network string, pidsLimit int64) docker.CreateConfig {
+// namespaces, Binds, Volumes or Tmpfs; always no-new-privileges, a memory
+// limit with swap equal to it, a PIDs limit (pidsLimit, default 512),
+// NanoCPUs when cpu_millis is set, and the port published on 127.0.0.1 on an
+// ephemeral host port; a stdio container instead gets an open stdin to
+// attach to, no port and the log driver "none". mounts are the bind mounts of
+// an agent instance's area working copies, already checked by the mount
+// policy (Runtime.policyMounts): the only mounts a container ever gets.
+func BuildCreateConfig(spec ContainerSpec, network string, pidsLimit int64, mounts []docker.Mount) docker.CreateConfig {
 	if pidsLimit <= 0 {
 		pidsLimit = DefaultPidsLimit
 	}
@@ -135,6 +137,9 @@ func BuildCreateConfig(spec ContainerSpec, network string, pidsLimit int64) dock
 	}
 	if spec.CPUMillis != nil && *spec.CPUMillis > 0 {
 		cfg.HostConfig.NanoCPUs = int64(*spec.CPUMillis) * 1_000_000
+	}
+	if len(mounts) > 0 {
+		cfg.HostConfig.Mounts = append([]docker.Mount(nil), mounts...)
 	}
 	if isStdio(spec) {
 		// A stdio MCP container is reached through Attach only: stdin kept

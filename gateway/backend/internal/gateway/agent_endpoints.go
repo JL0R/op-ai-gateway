@@ -35,6 +35,7 @@ var agentTemplateErrRows = slices.Concat([]errRow{
 	{err: portal.ErrAgentMaxSessionsInvalid, status: http.StatusBadRequest, code: "agents.max_sessions_invalid", msg: "max_sessions must be between 1 and 200"},
 	{err: portal.ErrAgentTimeoutInvalid, status: http.StatusBadRequest, code: "agents.timeout_invalid", msg: "a timeout is out of range (approval_wait_seconds 60 to 3500)"},
 	{err: portal.ErrAgentApprovalInvalid, status: http.StatusBadRequest, code: "agents.approval_invalid", msg: "approval must be agent or auto_reject"},
+	{err: portal.ErrAgentSyncInvalid, status: http.StatusBadRequest, code: "agents.sync_invalid", msg: "sync_mode must be auto, live, interval or start_end, sync_interval_seconds 5..86400, workspace_uid/gid non-negative and state_dir an absolute path"},
 	{err: portal.ErrAgentFieldInvalid, status: http.StatusBadRequest, code: "agents.field_invalid", msg: "a name, description, ref, mode or model is too long or has control characters, or the ref begins with \"-\""},
 }, workloadContainerErrRows)
 

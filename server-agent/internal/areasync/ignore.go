@@ -39,11 +39,21 @@ type ignoreRule struct {
 // file cannot be re-included when its directory is excluded).
 type ignorer struct {
 	rules []ignoreRule
+	// exact are paths ignored as they are (Spec.Exclude), whatever the
+	// rules say.
+	exact map[string]bool
 }
 
-// newIgnorer combines the defaults with the lines of an .opignore file.
-func newIgnorer(opignore []byte) *ignorer {
+// newIgnorer combines the defaults with the lines of an .opignore file and
+// the exact paths of exclude.
+func newIgnorer(opignore []byte, exclude []string) *ignorer {
 	ig := &ignorer{}
+	for _, p := range exclude {
+		if ig.exact == nil {
+			ig.exact = map[string]bool{}
+		}
+		ig.exact[p] = true
+	}
 	for _, l := range defaultIgnores {
 		ig.add(l)
 	}
@@ -82,6 +92,9 @@ func (ig *ignorer) add(line string) {
 // match reports whether the clean area path p ("/a/b") itself is ignored by
 // the rules, without looking at its parents.
 func (ig *ignorer) match(p string, isDir bool) bool {
+	if ig.exact[p] {
+		return true
+	}
 	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
 	ignored := false
 	for i := range ig.rules {

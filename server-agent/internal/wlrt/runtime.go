@@ -160,8 +160,23 @@ type Options struct {
 	// (0 = no reading). nil = the gopsutil reading (cpu.go).
 	HostCPUBusy func(ctx context.Context) uint64
 
+	// AreasDir is workload_areas_dir, where agent instances' area working
+	// copies live (areas.go); "" = instances get no areas and the areas
+	// header is ignored. AreaGrace is how long a stopped instance's copies
+	// stay (workload_area_grace_seconds).
+	AreasDir  string
+	AreaGrace time.Duration
+	// GatewayURL and GatewayClient reach the gateway's area relay: an area's
+	// relay path is joined to GatewayURL and called with GatewayClient (the
+	// agent's own gateway transport). A nil client = no relay.
+	GatewayURL    string
+	GatewayClient *http.Client
+
 	clock       clock                                             // tests only; default: real timers on Now
 	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: defaultHealthCheck
+	// areaMounts (tests only) replaces the mounts of an instance's areas
+	// before the mount policy checks them.
+	areaMounts func(mounts []docker.Mount) []docker.Mount
 }
 
 // Runtime runs the workload document's containers. One owner goroutine holds
@@ -187,6 +202,11 @@ type Runtime struct {
 	// hostBusy is the last host busy-CPU reading (cpu.go).
 	logs     *logHub
 	hostBusy atomic.Uint64
+
+	// areas is what the runtime knows about area working copies off the
+	// owner (areas.go); chownWarned: sync.chown_failed was logged.
+	areas       areaRegistry
+	chownWarned atomic.Bool
 
 	// The router (listener.go): token is the applied document's bearer secret.
 	token        atomic.Pointer[string]
@@ -219,6 +239,9 @@ type Runtime struct {
 	statsT    *tref
 	admitT    *tref
 	stopped   bool
+	// areaDirs are the instance directories below AreasDir in their grace
+	// period or being deleted (areas.go).
+	areaDirs map[string]*areaDir
 }
 
 type adoptPhase int
@@ -258,10 +281,21 @@ func New(o Options) *Runtime {
 		pulled: map[string]bool{},
 		logs:   newLogHub(o.Now),
 
+		areaDirs: map[string]*areaDir{},
+
 		routerRetryMin: routerRetryMinDelay,
 		routerRetryMax: routerRetryMaxDelay,
 	}
 	go r.run()
+	if left := leftoverAreaDirs(o.AreasDir); len(left) > 0 {
+		// A previous agent process left these; their instances were removed
+		// with it, so they get the grace period like any stopped instance's.
+		r.post(func() {
+			for _, iid := range left {
+				r.scheduleAreaDelete(iid)
+			}
+		})
+	}
 	return r
 }
 
@@ -469,6 +503,7 @@ func (r *Runtime) Close() {
 	})
 	<-r.done
 	r.wg.Wait()
+	r.closeAllAreas()
 }
 
 func (r *Runtime) handleClose() {

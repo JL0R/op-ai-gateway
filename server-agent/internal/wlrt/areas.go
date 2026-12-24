@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package wlrt
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"op-ai-server-agent/internal/areaclient"
+	"op-ai-server-agent/internal/areacrypt"
+	"op-ai-server-agent/internal/areasync"
+	"op-ai-server-agent/internal/wlrt/docker"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Area working copies of agent instances (feature area_sync). The gateway
+// names the file areas an agent session's chat sees in X-OP-Instance-Areas
+// when the router creates the session's instance. Before the container is
+// created the runtime opens one working copy per area under
+// <AreasDir>/<instance id>/<area id>/ (internal/areasync), pulls it and
+// bind-mounts its work/ tree at /workspace<root> (read-only for a read-only
+// root). While the instance runs, each copy syncs in its mode; on stop the
+// container is stopped first, then every copy makes its final push, and only
+// then is the container removed. The directory stays for the grace period
+// (workload_area_grace_seconds) and is deleted unless the same instance id
+// comes back. The areas -- data keys and bearer secrets included -- are held
+// in memory only, never logged, cached or put into the container's
+// environment.
+
+// HeaderInstanceAreas is the request header carrying the areas of an agent
+// instance to create (base64 of a JSON array of InstanceArea). Like
+// X-OP-Instance-Env it is used only to create, never forwarded or logged.
+const HeaderInstanceAreas = "X-OP-Instance-Areas"
+
+// maxInstanceAreasBytes bounds the decoded X-OP-Instance-Areas document;
+// maxInstanceAreas the areas in it.
+const (
+	maxInstanceAreasBytes = 256 << 10
+	maxInstanceAreas      = 64
+)
+
+// workspaceDir is where an instance sees its areas: each at
+// workspaceDir+root.
+const workspaceDir = "/workspace"
+
+// Area access values.
+const (
+	areaAccessRW = "rw"
+	areaAccessRO = "ro"
+)
+
+// ReasonAreaSyncFailed: an area of the instance could not be opened or
+// pulled before the start. ReasonMountRefused: a mount failed the mount
+// policy (policyMounts).
+const (
+	ReasonAreaSyncFailed = "area_sync_failed"
+	ReasonMountRefused   = "mount_refused"
+)
+
+// codeChownFailed is logged once when the working trees cannot be given the
+// workspace owner (the agent does not run as root).
+const codeChownFailed = "sync.chown_failed"
+
+// areaShutdownPush bounds the final pushes when the agent itself stops.
+var areaShutdownPush = 15 * time.Second
+
+// areaPullWindow bounds the retries of a working copy's first pull while the
+// storage server refuses or cannot be reached: the gateway mints the
+// session's key just before the start, and the storage server learns it with
+// its next document a moment later. areaPullFirstWait is the first pause
+// (doubling up to areaPullMaxWait).
+var (
+	areaPullWindow    = 30 * time.Second
+	areaPullFirstWait = 250 * time.Millisecond
+	areaPullMaxWait   = 4 * time.Second
+)
+
+// InstanceArea is one area of an agent instance as the gateway sends it
+// (portal.InstanceAreaDTO, same JSON names). DEK (base64 of the 32-byte data
+// key) and Secret (the area bearer) are secrets: the String, GoString and
+// LogValue forms redact them.
+type InstanceArea struct {
+	Root            string       `json:"root"`
+	AreaID          string       `json:"area_id"`
+	Access          string       `json:"access"`
+	DEK             string       `json:"dek"`
+	Targets         []AreaTarget `json:"targets"`
+	RelayURL        string       `json:"relay_url"`
+	Secret          string       `json:"secret"`
+	Mode            string       `json:"mode"`
+	IntervalSeconds int          `json:"interval_seconds"`
+	// Writer names the session in entries and conflict copies
+	// ("agent <session id prefix>").
+	Writer string `json:"writer"`
+	// WorkspaceUID and WorkspaceGID own the working tree (the template's
+	// workspace_uid and workspace_gid).
+	WorkspaceUID int `json:"workspace_uid"`
+	WorkspaceGID int `json:"workspace_gid"`
+}
+
+// AreaTarget is one direct way to an area's storage server listener.
+type AreaTarget struct {
+	BaseURL    string `json:"base_url"`
+	ServerName string `json:"server_name"`
+	TLS        bool   `json:"tls"`
+}
+
+type plainArea InstanceArea // no methods: avoids recursion in String
+
+func (a InstanceArea) redacted() plainArea {
+	p := plainArea(a)
+	if p.DEK != "" {
+		p.DEK = "[redacted]"
+	}
+	if p.Secret != "" {
+		p.Secret = "[redacted]"
+	}
+	return p
+}
+
+// String redacts DEK and Secret for %v, %+v and %s.
+func (a InstanceArea) String() string { return fmt.Sprintf("%+v", a.redacted()) }
+
+// GoString redacts DEK and Secret for %#v.
+func (a InstanceArea) GoString() string { return fmt.Sprintf("%#v", a.redacted()) }
+
+// LogValue redacts DEK and Secret for slog.
+func (a InstanceArea) LogValue() slog.Value { return slog.StringValue(a.String()) }
+
+var (
+	areaIDRe    = regexp.MustCompile(`^far_[0-9a-f]{32}$`)
+	areaDirName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*-u-[0-9a-f]{24}$`)
+)
+
+// parseInstanceAreas decodes an X-OP-Instance-Areas value. An absent header
+// is (nil, true); a present one must be base64 of a JSON array of valid areas
+// within the limits, else false.
+func parseInstanceAreas(h string) ([]InstanceArea, bool) {
+	if h == "" {
+		return nil, true
+	}
+	if base64.StdEncoding.DecodedLen(len(h)) > maxInstanceAreasBytes+3 {
+		return nil, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(h)
+	if err != nil || len(raw) > maxInstanceAreasBytes {
+		return nil, false
+	}
+	var areas []InstanceArea
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&areas); err != nil || dec.More() {
+		return nil, false
+	}
+	if areas == nil {
+		areas = []InstanceArea{}
+	}
+	return areas, validInstanceAreas(areas)
+}
+
+// validInstanceAreas checks every area and that ids and roots are unique.
+func validInstanceAreas(areas []InstanceArea) bool {
+	if len(areas) > maxInstanceAreas {
+		return false
+	}
+	ids, roots := map[string]bool{}, map[string]bool{}
+	for _, a := range areas {
+		if !validInstanceArea(a) || ids[a.AreaID] || roots[a.Root] {
+			return false
+		}
+		ids[a.AreaID], roots[a.Root] = true, true
+	}
+	return true
+}
+
+func validInstanceArea(a InstanceArea) bool {
+	dek, err := base64.StdEncoding.DecodeString(a.DEK)
+	switch {
+	case !areaIDRe.MatchString(a.AreaID), !validAreaRoot(a.Root), err != nil, len(dek) != 32:
+		return false
+	case a.Access != areaAccessRW && a.Access != areaAccessRO:
+		return false
+	case a.Secret == "" || len(a.Secret) > 256 || !printableASCII(a.Secret):
+		return false
+	case len(a.Writer) > 128 || !ValidInstanceEnvValue(a.Writer) || strings.ContainsAny(a.Writer, "\t\r\n"):
+		return false
+	case a.IntervalSeconds < 0 || a.IntervalSeconds > 86400 || a.WorkspaceUID < 0 || a.WorkspaceGID < 0:
+		return false
+	case len(a.Targets) == 0 && a.RelayURL == "", len(a.Targets) > 8:
+		return false
+	case a.RelayURL != "" && !validRelayPath(a.RelayURL):
+		return false
+	}
+	switch a.Mode {
+	case areasync.ModeAuto, areasync.ModeLive, areasync.ModeInterval, areasync.ModeStartEnd:
+	default:
+		return false
+	}
+	for _, t := range a.Targets {
+		if !validAreaTarget(t) {
+			return false
+		}
+	}
+	return true
+}
+
+// validAreaRoot: an absolute, clean path below "/" without control
+// characters, at most 1024 bytes (a visible root such as /me/groups/<name>).
+func validAreaRoot(root string) bool {
+	if len(root) < 2 || len(root) > 1024 || root[0] != '/' || path.Clean(root) != root {
+		return false
+	}
+	for _, c := range root {
+		if c < 0x20 || c == 0x7f || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+// validRelayPath: the gateway relay's path, joined to the agent's own
+// gateway URL (never a URL of its own, so the bearer only ever goes to the
+// configured gateway).
+func validRelayPath(p string) bool {
+	return len(p) <= 256 && strings.HasPrefix(p, "/") && path.Clean(p) == p && !strings.ContainsAny(p, "?#%\\") && printableASCII(p)
+}
+
+func validAreaTarget(t AreaTarget) bool {
+	u, err := url.Parse(t.BaseURL)
+	if err != nil || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	want := "http"
+	if t.TLS {
+		want = "https"
+	}
+	return u.Scheme == want && len(t.ServerName) <= 253 && printableASCII(t.ServerName)
+}
+
+func printableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// areaRegistry is what the runtime knows about working copies off the
+// owner: the work/ directories it created itself (the mount policy's
+// allowlist) and the open copies of every instance (closed when the agent
+// stops).
+type areaRegistry struct {
+	mu      sync.Mutex
+	created map[string]bool
+	open    map[*instanceAreas]bool
+}
+
+func (g *areaRegistry) addCreated(dir string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.created == nil {
+		g.created = map[string]bool{}
+	}
+	g.created[dir] = true
+}
+
+func (g *areaRegistry) isCreated(dir string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.created[dir]
+}
+
+// forgetBelow drops every created directory below dir.
+func (g *areaRegistry) forgetBelow(dir string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	prefix := dir + string(filepath.Separator)
+	for d := range g.created {
+		if strings.HasPrefix(d, prefix) {
+			delete(g.created, d)
+		}
+	}
+}
+
+func (g *areaRegistry) setOpen(ia *instanceAreas, open bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.open == nil {
+		g.open = map[*instanceAreas]bool{}
+	}
+	if open {
+		g.open[ia] = true
+	} else {
+		delete(g.open, ia)
+	}
+}
+
+func (g *areaRegistry) openSets() []*instanceAreas {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]*instanceAreas, 0, len(g.open))
+	for ia := range g.open {
+		out = append(out, ia)
+	}
+	return out
+}
+
+// instanceAreas is the open working copies of one instance and their mounts.
+type instanceAreas struct {
+	iid    string
+	copies []*areasync.Copy
+	mounts []docker.Mount
+	once   sync.Once
+}
+
+// policyMounts is the mount policy (ADR-161 amendment): every mount must be
+// a bind mount of a work/ directory this runtime created itself below
+// AreasDir. Anything else -- a host path such as /etc, a directory under
+// AreasDir the runtime did not create, a path that climbs out -- is refused
+// before Docker is asked.
+func (r *Runtime) policyMounts(mounts []docker.Mount) error {
+	if len(mounts) == 0 {
+		return nil
+	}
+	root := r.o.AreasDir
+	if root == "" || !filepath.IsAbs(root) {
+		return startRefusal{ReasonMountRefused}
+	}
+	root = filepath.Clean(root)
+	for _, m := range mounts {
+		src := filepath.Clean(m.Source)
+		rel, err := filepath.Rel(root, src)
+		if m.Type != docker.MountTypeBind || src != m.Source || err != nil || rel == "." || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) || !r.areas.isCreated(src) ||
+			!strings.HasPrefix(m.Target, workspaceDir+"/") || path.Clean(m.Target) != m.Target {
+			return startRefusal{ReasonMountRefused}
+		}
+	}
+	return nil
+}
+
+// startRefusal is a start the runtime refused itself; reason is reported
+// like a Docker reason.
+type startRefusal struct{ reason string }
+
+func (e startRefusal) Error() string { return "workload start refused: " + e.reason }
+
+// openAreas opens and pulls the working copy of every area of instance iid
+// and returns them with their mounts. On failure the copies opened so far
+// are closed again and the error is a startRefusal.
+func (r *Runtime) openAreas(ctx context.Context, iid string, areas []InstanceArea) (*instanceAreas, error) {
+	ia := &instanceAreas{iid: iid}
+	owner := r.areaOwner(iid, areas)
+	for _, a := range areas {
+		cp, mount, err := r.openArea(ctx, iid, a, areas, owner)
+		if err != nil {
+			slog.Warn("workload: area working copy could not be opened", "instance", iid, "area", a.AreaID, "code", areaErrorCode(err, cp))
+			if cp != nil {
+				_ = cp.Close(ctx)
+			}
+			ia.close(ctx)
+			return nil, startRefusal{ReasonAreaSyncFailed}
+		}
+		ia.copies = append(ia.copies, cp)
+		ia.mounts = append(ia.mounts, mount)
+	}
+	sort.Slice(ia.mounts, func(i, j int) bool { return ia.mounts[i].Target < ia.mounts[j].Target })
+	r.areas.setOpen(ia, true)
+	for i, cp := range ia.copies {
+		if areas[i].Mode == areasync.ModeStartEnd {
+			continue // pulled above; the push is Close's
+		}
+		r.wg.Add(1)
+		go func() {
+			defer r.wg.Done()
+			cp.Run(r.ctx)
+		}()
+	}
+	return ia, nil
+}
+
+// areaErrorCode names a failure without a path or secret.
+func areaErrorCode(err error, cp *areasync.Copy) string {
+	if cp != nil {
+		if code := cp.State().Error; code != "" {
+			return code
+		}
+	}
+	if errors.Is(err, areasync.ErrSpec) {
+		return "sync.invalid_spec"
+	}
+	return areasync.CodeLocalIO
+}
+
+// areaOwner prepares the instance's directory and tries to give it the
+// workspace owner of the areas (the template's workspace_uid:gid): the
+// owner every working tree gets, or nil when the agent may not chown (it
+// does not run as root), logged once as sync.chown_failed.
+func (r *Runtime) areaOwner(iid string, areas []InstanceArea) *areasync.Owner {
+	if len(areas) == 0 {
+		return nil
+	}
+	dir := filepath.Join(r.o.AreasDir, iid)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil
+	}
+	o := &areasync.Owner{UID: areas[0].WorkspaceUID, GID: areas[0].WorkspaceGID}
+	probe := filepath.Join(dir, ".owner-probe")
+	_ = os.Remove(probe)
+	if err := os.Mkdir(probe, 0o700); err != nil {
+		return nil
+	}
+	defer func() { _ = os.Remove(probe) }()
+	if err := os.Lchown(probe, o.UID, o.GID); err != nil {
+		if r.chownWarned.CompareAndSwap(false, true) {
+			slog.Warn("workload: the area working copies keep the agent's own owner", "code", codeChownFailed)
+		}
+		return nil
+	}
+	return o
+}
+
+// openArea opens and pulls one area's working copy in
+// <AreasDir>/<iid>/<area id>/ and returns it with its mount.
+func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all []InstanceArea, owner *areasync.Owner) (*areasync.Copy, docker.Mount, error) {
+	dir := filepath.Join(r.o.AreasDir, iid, a.AreaID)
+	work := filepath.Join(dir, "work")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, docker.Mount{}, err
+	}
+	if err := os.Mkdir(work, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, docker.Mount{}, err
+	}
+	if fi, err := os.Lstat(work); err != nil || !fi.IsDir() {
+		return nil, docker.Mount{}, errors.New("wlrt: the working tree is not a directory")
+	}
+	dek, _ := base64.StdEncoding.DecodeString(a.DEK)
+	keys, err := areacrypt.Derive(a.AreaID, dek)
+	if err != nil {
+		return nil, docker.Mount{}, err
+	}
+	spec := areasync.Spec{
+		AreaID: a.AreaID, Root: a.Root, ReadOnly: a.Access == areaAccessRO, Keys: keys,
+		Mode: a.Mode, IntervalSeconds: a.IntervalSeconds, Writer: a.Writer,
+		Exclude: nestedRoots(a.Root, all), Owner: owner,
+	}
+	if spec.Writer == "" {
+		spec.Writer = "agent"
+	}
+	for _, t := range a.Targets {
+		spec.Targets = append(spec.Targets, areaclient.Target{BaseURL: strings.TrimSuffix(t.BaseURL, "/"), ServerName: t.ServerName, Secret: a.Secret, TLS: t.TLS})
+	}
+	if relay, ok := r.relayTarget(a); ok {
+		spec.Relay, spec.RelayClient = []areaclient.Target{relay}, noRedirectClient(r.o.GatewayClient)
+	}
+	cp, err := areasync.Open(dir, spec, r.o.Now)
+	if err != nil {
+		return nil, docker.Mount{}, err
+	}
+	if err := firstPull(ctx, cp); err != nil {
+		return cp, docker.Mount{}, err
+	}
+	if owner != nil {
+		chownTree(work, owner)
+	}
+	r.areas.addCreated(work)
+	return cp, docker.Mount{Type: docker.MountTypeBind, Source: work, Target: workspaceDir + a.Root, ReadOnly: spec.ReadOnly}, nil
+}
+
+// firstPull pulls cp, retrying within areaPullWindow while the area is
+// unavailable (areaclient.ErrUnavailable: a refused key the storage server
+// does not know yet, or no way through right now). Any other error, and the
+// last one once the window is over, is returned.
+func firstPull(ctx context.Context, cp *areasync.Copy) error {
+	deadline := time.Now().Add(areaPullWindow)
+	wait := areaPullFirstWait
+	for {
+		err := cp.Pull(ctx)
+		if err == nil || !errors.Is(err, areaclient.ErrUnavailable) || time.Now().Add(wait).After(deadline) {
+			return err
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return err
+		case <-t.C:
+		}
+		wait = min(wait*2, areaPullMaxWait)
+	}
+}
+
+// relayTarget is the gateway relay of a: its path below the agent's own
+// gateway URL, with the agent's gateway client. false without a relay path
+// or a gateway client.
+func (r *Runtime) relayTarget(a InstanceArea) (areaclient.Target, bool) {
+	if a.RelayURL == "" || r.o.GatewayURL == "" || r.o.GatewayClient == nil {
+		return areaclient.Target{}, false
+	}
+	base := strings.TrimRight(r.o.GatewayURL, "/") + a.RelayURL
+	return areaclient.Target{BaseURL: base, Secret: a.Secret, TLS: strings.HasPrefix(base, "https://"), Relay: true}, true
+}
+
+// noRedirectClient is c without redirects (the bearer stays on the
+// gateway) and without a whole-request timeout (a subscription is a
+// long-lived response).
+func noRedirectClient(c *http.Client) *http.Client {
+	out := *c
+	out.Timeout = 0
+	out.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &out
+}
+
+// nestedRoots are the roots of all that lie inside root, as paths of root's
+// area: the mount points of the nested areas, which root's copy must never
+// sync.
+func nestedRoots(root string, all []InstanceArea) []string {
+	var out []string
+	for _, b := range all {
+		if rest, ok := strings.CutPrefix(b.Root, root+"/"); ok {
+			out = append(out, "/"+rest)
+		}
+	}
+	return out
+}
+
+// chownTree gives every entry of the tree at dir the owner (links
+// themselves, never their targets), through an os.Root so nothing outside
+// the tree is touched. Failures are ignored: the agent checked it may chown.
+func chownTree(dir string, o *areasync.Owner) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return
+	}
+	defer func() { _ = root.Close() }()
+	_ = fs.WalkDir(root.FS(), ".", func(name string, _ fs.DirEntry, err error) error {
+		if err == nil {
+			_ = root.Lchown(name, o.UID, o.GID)
+		}
+		return nil
+	})
+}
+
+// close makes every copy's final push and closes it (once). Problems are
+// logged by code, never by path.
+func (ia *instanceAreas) close(ctx context.Context) {
+	if ia == nil {
+		return
+	}
+	ia.once.Do(func() {
+		for _, cp := range ia.copies {
+			if err := cp.Close(ctx); err != nil {
+				slog.Warn("workload: final push of an area working copy failed", "instance", ia.iid, "code", areaErrorCode(err, cp))
+			}
+		}
+	})
+}
+
+// closeAreas is close for the runtime: the set leaves the open registry.
+func (r *Runtime) closeAreas(ctx context.Context, ia *instanceAreas) {
+	if ia == nil {
+		return
+	}
+	ia.close(ctx)
+	r.areas.setOpen(ia, false)
+}
+
+// dropAreas closes the copies of a start whose result came too late (a newer
+// pipeline owns the instance now), off the owner.
+func (r *Runtime) dropAreas(ia *instanceAreas) {
+	if ia == nil {
+		return
+	}
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.closeAreas(r.ctx, ia)
+	}()
+}
+
+// closeAllAreas makes the final push of every open copy when the agent
+// stops (bounded by areaShutdownPush): the containers keep running, but the
+// next agent removes them at adoption.
+func (r *Runtime) closeAllAreas() {
+	sets := r.areas.openSets()
+	if len(sets) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), areaShutdownPush)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, ia := range sets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.closeAreas(ctx, ia)
+		}()
+	}
+	wg.Wait()
+}
+
+// ---- the grace delete (owner side) ----
+
+// areaDir is the owner's view of one instance directory below AreasDir: the
+// grace timer that deletes it, or the deletion in flight (deleting closes
+// once it is done).
+type areaDir struct {
+	timer    *tref
+	deleting chan struct{}
+}
+
+// claimAreaDir is called when instance iid is created with areas: a pending
+// grace delete is cancelled (the working copies are reused). The answer is
+// the deletion in flight to wait for before opening, nil when none.
+func (r *Runtime) claimAreaDir(iid string) <-chan struct{} {
+	d := r.areaDirs[iid]
+	if d == nil {
+		return nil
+	}
+	r.cancel(&d.timer)
+	if d.deleting == nil {
+		delete(r.areaDirs, iid)
+		return nil
+	}
+	return d.deleting
+}
+
+// scheduleAreaDelete starts the grace period of instance iid's directory.
+func (r *Runtime) scheduleAreaDelete(iid string) {
+	if r.o.AreasDir == "" {
+		return
+	}
+	d := r.areaDirs[iid]
+	if d == nil {
+		d = &areaDir{}
+		r.areaDirs[iid] = d
+	}
+	if d.deleting != nil {
+		return
+	}
+	r.cancel(&d.timer)
+	d.timer = r.after(r.o.AreaGrace, func() {
+		d.timer = nil
+		r.deleteAreaDir(iid, d)
+	})
+}
+
+// deleteAreaDir removes instance iid's directory off the owner, unless the
+// instance came back meanwhile.
+func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
+	if r.areaDirs[iid] != d || r.ctrs[iid] != nil {
+		return
+	}
+	done := make(chan struct{})
+	d.deleting = done
+	root := r.o.AreasDir
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		if err := removeInstanceDir(root, iid); err != nil {
+			slog.Warn("workload: an instance's area working copies could not be deleted", "instance", iid, "code", areasync.CodeLocalIO)
+		}
+		r.areas.forgetBelow(filepath.Join(root, iid))
+		close(done)
+		r.post(func() {
+			if r.areaDirs[iid] == d {
+				delete(r.areaDirs, iid)
+			}
+		})
+	}()
+}
+
+// removeInstanceDir deletes <root>/<iid> with everything below it. The
+// directories of a read-only copy are mode 0555, so every directory is made
+// writable first. Everything goes through an os.Root on root and links are
+// never followed, so nothing outside the directory is touched.
+func removeInstanceDir(root, iid string) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
+	_ = fs.WalkDir(r.FS(), iid, func(name string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			_ = r.Chmod(name, 0o700)
+		}
+		return nil
+	})
+	return r.RemoveAll(iid)
+}
+
+// leftoverAreaDirs lists the instance directories a previous agent process
+// left below dir: they get the grace period like any stopped instance's.
+func leftoverAreaDirs(dir string) []string {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() && areaDirName.MatchString(e.Name()) {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}

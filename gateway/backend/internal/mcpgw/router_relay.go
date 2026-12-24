@@ -59,11 +59,12 @@ func bootIDFrom(h http.Header) string {
 // DialInstanceRelay opens GET <target>/u/<instanceKey>/stdio with the
 // op-mcp-stdio upgrade and returns the raw connection after the 101. The
 // router's 409 instance_env_required is answered once with env
-// (X-OP-Instance-Env). A router 503 is an *UnavailableError carrying the
+// (X-OP-Instance-Env) and, when areas is set, the areas (X-OP-Instance-Areas,
+// the encoded value). A router 503 is an *UnavailableError carrying the
 // router's reason; any other router refusal is a plain error. The string is
 // the boot id of the 101 ("" when it carried none).
-func DialInstanceRelay(ctx context.Context, target RouterTarget, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error) {
-	ctx = withRequestAuth(ctx, &requestAuth{env: env})
+func DialInstanceRelay(ctx context.Context, target RouterTarget, instanceKey string, env map[string]string, areas string) (io.ReadWriteCloser, string, error) {
+	ctx = withRequestAuth(ctx, &requestAuth{env: env, areas: areas})
 	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey + stdioPath
 	conn, boot, err := dialStdio(ctx, endpoint, agentRouterTransport(target))
 	return conn, boot, routerFailure(err)

@@ -147,7 +147,7 @@ func recoverWindow(tpl routing.AgentTemplate) time.Duration {
 // for at most the recovery window. It returns the connection and its boot id with a
 // recovery slot held (the caller releases it), or nil when the session context ended or the
 // window closed (the session then already ends unrecoverable).
-func (s *session) dialRecoverRelay(row routing.AgentSession, env map[string]string, unrecoverable func(string)) (io.ReadWriteCloser, string) {
+func (s *session) dialRecoverRelay(row routing.AgentSession, env InstanceSpec, unrecoverable func(string)) (io.ReadWriteCloser, string) {
 	d := s.h.d
 	deadline := d.Now().Add(recoverWindow(s.tpl))
 	backoff := recoverBackoffFirst
@@ -254,7 +254,9 @@ type liveRecoverer struct {
 	boot string
 	row  routing.AgentSession
 	tok  string
-	env  map[string]string
+	env  InstanceSpec
+	// envRead: tok and env were read (by an earlier probe).
+	envRead bool
 }
 
 // probe asks the router once and acts on its answer; false when the loop ends (the session
@@ -286,12 +288,13 @@ func (r *liveRecoverer) probe(ctx context.Context) bool {
 // Ready is posted only while the session is not ending and its relay is still gen.
 func (r *liveRecoverer) redialReattach(ctx context.Context) bool {
 	s, gen := r.s, r.gen
-	if r.env == nil {
+	if !r.envRead {
 		var detail string
 		if r.tok, r.env, detail = s.liveRecoverEnv(ctx, r.row); detail != "" {
 			s.postRelayEnd(gen, routing.AgentEndAgentError, detail)
 			return false
 		}
+		r.envRead = true
 	}
 	rwc, retry := s.redialLive(ctx, gen, r.boot, r.row.InstanceKey, r.env)
 	if rwc == nil {
@@ -311,17 +314,17 @@ func (r *liveRecoverer) redialReattach(ctx context.Context) bool {
 
 // liveRecoverEnv reads the session's run token and builds its instance environment for the
 // redial; a non-empty detail names what failed.
-func (s *session) liveRecoverEnv(ctx context.Context, row routing.AgentSession) (tok string, env map[string]string, detail string) {
+func (s *session) liveRecoverEnv(ctx context.Context, row routing.AgentSession) (tok string, env InstanceSpec, detail string) {
 	d := s.h.d
 	tok, err := d.Tokens.Plain(ctx, row.ID)
 	if err != nil {
 		s.h.log.Error("acphub: run token for recovery", "session", s.id, "err", err)
-		return "", nil, "the run token is not available"
+		return "", InstanceSpec{}, "the run token is not available"
 	}
 	env, err = d.Env.InstanceEnv(ctx, row, tok)
 	if err != nil {
 		s.h.log.Error("acphub: instance env for recovery", "session", s.id, "err", err)
-		return "", nil, "the instance environment could not be built"
+		return "", InstanceSpec{}, "the instance environment could not be built"
 	}
 	return tok, env, ""
 }
@@ -329,7 +332,7 @@ func (s *session) liveRecoverEnv(ctx context.Context, row routing.AgentSession) 
 // redialLive dials the relay again within a recovery slot. It returns the connection with
 // the slot held, or nil and whether the loop should try again: a failed dial is another
 // try, a dial that reached another agent process ends the session instance_lost.
-func (s *session) redialLive(ctx context.Context, gen int, boot, key string, env map[string]string) (io.ReadWriteCloser, bool) {
+func (s *session) redialLive(ctx context.Context, gen int, boot, key string, env InstanceSpec) (io.ReadWriteCloser, bool) {
 	if !s.h.acquireRecover(ctx) {
 		return nil, false
 	}

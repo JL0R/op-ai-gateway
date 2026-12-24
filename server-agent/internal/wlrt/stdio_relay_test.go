@@ -327,7 +327,7 @@ func TestStdioCreateConfig(t *testing.T) {
 	s := stdioSpec("a")
 	port := 8080
 	s.Port = &port // even a port the definition should not have is never published
-	cfg := BuildCreateConfig(s, "op-wl-a", 0)
+	cfg := BuildCreateConfig(s, "op-wl-a", 0, nil)
 	if !cfg.OpenStdin || !cfg.AttachStdin || !cfg.AttachStdout || cfg.AttachStderr || cfg.StdinOnce || cfg.Tty {
 		t.Fatalf("stdio flags %+v", cfg)
 	}
@@ -341,7 +341,7 @@ func TestStdioCreateConfig(t *testing.T) {
 		}
 	}
 	// A generic container keeps its port and gets none of the stdin flags.
-	g := BuildCreateConfig(wspec("g", modeOnDemand), "op-wl-g", 0)
+	g := BuildCreateConfig(wspec("g", modeOnDemand), "op-wl-g", 0, nil)
 	if g.OpenStdin || g.AttachStdin || g.AttachStdout || len(g.HostConfig.PortBindings) != 1 {
 		t.Fatalf("generic config %+v", g)
 	}
@@ -523,11 +523,11 @@ func TestStdioLogFollowerSkipsStdout(t *testing.T) {
 // The log driver of a stdio container is none: dockerd writes nothing of
 // its stdout to disk. A generic container keeps the daemon's driver.
 func TestStdioCreateConfigDisablesTheLogDriver(t *testing.T) {
-	cfg := BuildCreateConfig(stdioSpec("a"), "op-wl-a", 0)
+	cfg := BuildCreateConfig(stdioSpec("a"), "op-wl-a", 0, nil)
 	if cfg.HostConfig.LogConfig == nil || cfg.HostConfig.LogConfig.Type != "none" {
 		t.Fatalf("stdio LogConfig %+v", cfg.HostConfig.LogConfig)
 	}
-	if g := BuildCreateConfig(wspec("g", modeOnDemand), "op-wl-g", 0); g.HostConfig.LogConfig != nil {
+	if g := BuildCreateConfig(wspec("g", modeOnDemand), "op-wl-g", 0, nil); g.HostConfig.LogConfig != nil {
 		t.Fatalf("generic LogConfig %+v", g.HostConfig.LogConfig)
 	}
 }

@@ -637,7 +637,7 @@ func main() {
 	// next agent adopts them.
 	if cfg.WorkloadAllowDocker {
 		deps.WorkloadDocs = wlrt.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.WorkloadCachePath(), agentKey.Subkey(agentkey.PurposeWorkloadCache))
-		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS)
+		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS, trustStore.HTTPClient(0))
 		defer workloadRuntime.Close()
 		deps.WorkloadRuntime = newWorkloadRouterApplier(cfg, workloadRuntime)
 	}

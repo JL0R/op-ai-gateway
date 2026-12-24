@@ -591,7 +591,7 @@ func TestConflictNameMatchesGateway(t *testing.T) {
 }
 
 func TestIgnoreRules(t *testing.T) {
-	ig := newIgnorer([]byte("# comment\n*.log\n!keep.log\n/root-only.txt\ndocs/*.tmp\n**/gen/**\ncache?/\n\\#literal\n"))
+	ig := newIgnorer([]byte("# comment\n*.log\n!keep.log\n/root-only.txt\ndocs/*.tmp\n**/gen/**\ncache?/\n\\#literal\n"), nil)
 	for _, tc := range []struct {
 		path  string
 		isDir bool
@@ -621,7 +621,7 @@ func TestIgnoreRules(t *testing.T) {
 		}
 	}
 	// A "!" line can bring back a default.
-	if newIgnorer([]byte("!dist/\n")).ignored("/dist/app.js", false) {
+	if newIgnorer([]byte("!dist/\n"), nil).ignored("/dist/app.js", false) {
 		t.Error("!dist/ did not re-include dist")
 	}
 }
