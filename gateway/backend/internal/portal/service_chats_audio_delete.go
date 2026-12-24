@@ -129,16 +129,17 @@ func (s *Service) PruneChatAudio(ctx context.Context, owner auth.Token, chatID s
 	return s.commitChatRun(ctx, row, row.Title, doc, nil, deleteBlobIDs)
 }
 
-// openOwnedChatDoc loads an owned chat and opens its document: the load every
+// openOwnedChatDoc loads a chat the caller may write and opens its document: the load every
 // rewriting call of the chat service starts with (writeAssistant, PrepareChatRun). A
-// missing chat is store.ErrNotFound and another owner's is ErrChatNotFound.
+// missing chat is store.ErrNotFound, one the caller may not read ErrChatNotFound
+// and one they may only read ErrPrincipalForbidden.
 func (s *Service) openOwnedChatDoc(ctx context.Context, owner auth.Token, chatID string) (store.ChatRow, chatDoc, error) {
 	row, err := s.chats.ChatByID(ctx, chatID)
 	if err != nil {
 		return store.ChatRow{}, chatDoc{}, err
 	}
-	if row.UserID != owner.UserID {
-		return store.ChatRow{}, chatDoc{}, ErrChatNotFound
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), true); err != nil {
+		return store.ChatRow{}, chatDoc{}, err
 	}
 	content, err := s.openChat(row)
 	if err != nil {

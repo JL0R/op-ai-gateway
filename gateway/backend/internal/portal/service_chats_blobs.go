@@ -433,14 +433,14 @@ func (s *Service) OpenMcpBlob(keyVersion int, sealed []byte) ([]byte, error) {
 //
 // This is the ONE place the serving endpoint's authorization is decided, and it
 // is decided on the blob, not on any transcript that mentions it: the owner of
-// a blob is the owner of the chat the blob BELONGS to (chat_blobs.chat_id ->
-// chats.user_id). A transcript can carry a url to anyone's blob -- create and a
+// a blob is whoever may read the chat the blob BELONGS to (chat_blobs.chat_id
+// -> chatAccess: its owner, or a member of a shared project chat). A transcript can carry a url to anyone's blob -- create and a
 // bare autosave store the urls they are given and are not validated, by design;
 // the check is here, at read -- so a chat that merely references an id grants
 // nothing, and the caller's own chat is not consulted at all.
 //
 // The order is deliberate: the owner is resolved from the cheap, metadata-only
-// lookups first (ChatBlobOwner, then ChatOwner -- never ChatByID, which reads
+// lookups first (ChatBlobOwner, then ChatMetaByID -- never ChatByID, which reads
 // the chat's whole sealed transcript, and a chat of many images asks this once
 // per image), and the payload is loaded only for the verified owner, so another
 // user's request neither reads nor decrypts their bytes. Every way of not being the owner -- no such blob, a foreign chat, a
@@ -464,11 +464,13 @@ func (s *Service) ChatBlobBytes(ctx context.Context, owner auth.Token, id string
 	if err != nil {
 		return nil, "", notFoundAsBlob(err)
 	}
-	chatOwner, err := s.chats.ChatOwner(ctx, chatID)
+	meta, err := s.chats.ChatMetaByID(ctx, chatID)
 	if err != nil {
 		return nil, "", notFoundAsBlob(err)
 	}
-	if chatOwner != owner.UserID {
+	if read, _, err := s.chatAccess(ctx, owner.UserID, meta); err != nil {
+		return nil, "", err
+	} else if !read {
 		return nil, "", ErrChatBlobNotFound
 	}
 	row, err := s.chats.ChatBlobByID(ctx, id)

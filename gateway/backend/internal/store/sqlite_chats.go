@@ -73,6 +73,22 @@ type ChatRow struct {
 	CreatorUserID   string
 }
 
+// ChatMeta is a chat row without its sealed document (no Blob, no
+// KeyVersion): the owner, the project columns and the plaintext metadata.
+// Access checks read it instead of ChatByID, which would load the whole
+// transcript blob just to compare a few ids.
+type ChatMeta struct {
+	ID              string
+	UserID          string
+	Title           string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	PendingApproval bool
+	ProjectID       string
+	Shared          bool
+	CreatorUserID   string
+}
+
 // ChatSummary is the list DTO returned by ChatsByUser: plaintext metadata only,
 // NO blob (the list view never decrypts).
 type ChatSummary struct {
@@ -81,6 +97,7 @@ type ChatSummary struct {
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 	PendingApproval bool
+	ProjectID       string
 	Shared          bool
 	CreatorUserID   string
 }
@@ -218,6 +235,27 @@ func (s *SQLiteStore) ChatByID(ctx context.Context, id string) (ChatRow, error) 
 	return chat, nil
 }
 
+// ChatMetaByID returns chat id's row without the sealed document, or
+// ErrNotFound.
+func (s *SQLiteStore) ChatMetaByID(ctx context.Context, id string) (ChatMeta, error) {
+	row := s.queryRow(ctx, `
+		select id, user_id, title, created_at, updated_at, pending_approval, project_id, shared, creator_user_id
+		from chats where id = ?`, id)
+	var m ChatMeta
+	var pending, shared int
+	var projectID, creator sql.NullString
+	err := row.Scan(&m.ID, &m.UserID, &m.Title, &m.CreatedAt, &m.UpdatedAt, &pending, &projectID, &shared, &creator)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ChatMeta{}, ErrNotFound
+	}
+	if err != nil {
+		return ChatMeta{}, fmt.Errorf("scan chat meta: %w", err)
+	}
+	m.PendingApproval = pending != 0
+	m.ProjectID, m.Shared, m.CreatorUserID = projectID.String, shared != 0, creator.String
+	return m, nil
+}
+
 // ChatOwner returns the user_id of chat chatID, or ErrNotFound. It selects that
 // one column and never the sealed document: the chat-image serving path asks it
 // once per <img>, and a chat of many images would otherwise read the whole
@@ -251,7 +289,7 @@ func (s *SQLiteStore) ChatsOfProject(ctx context.Context, projectID string, shar
 
 func (s *SQLiteStore) chatSummaries(ctx context.Context, what, where string, args ...any) ([]ChatSummary, error) {
 	rows, err := s.query(ctx, `
-		select id, title, created_at, updated_at, pending_approval, shared, creator_user_id
+		select id, title, created_at, updated_at, pending_approval, project_id, shared, creator_user_id
 		from chats `+where+` order by updated_at desc, id desc`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", what, err)
@@ -261,11 +299,11 @@ func (s *SQLiteStore) chatSummaries(ctx context.Context, what, where string, arg
 	for rows.Next() {
 		var c ChatSummary
 		var pending, shared int
-		var creator sql.NullString
-		if err := rows.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.UpdatedAt, &pending, &shared, &creator); err != nil {
+		var projectID, creator sql.NullString
+		if err := rows.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.UpdatedAt, &pending, &projectID, &shared, &creator); err != nil {
 			return nil, fmt.Errorf("scan chat summary: %w", err)
 		}
-		c.PendingApproval, c.Shared, c.CreatorUserID = pending != 0, shared != 0, creator.String
+		c.PendingApproval, c.ProjectID, c.Shared, c.CreatorUserID = pending != 0, projectID.String, shared != 0, creator.String
 		out = append(out, c)
 	}
 	if err := rows.Err(); err != nil {

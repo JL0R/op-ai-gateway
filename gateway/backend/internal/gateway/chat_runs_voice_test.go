@@ -463,7 +463,7 @@ func TestVoiceRunCancelledPersistsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startVoiceRun: %v", err)
 	}
-	if !srv.ChatRuns.cancelChat(owner.UserID, chatID) {
+	if !srv.ChatRuns.cancelChat(chatID) {
 		t.Fatal("cancelChat found no active run to cancel")
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })
@@ -1345,7 +1345,7 @@ func TestVoiceRun_CancelMidOverlapPersistsNothing(t *testing.T) {
 		t.Fatalf("status = %q before the cancel, want running (both legs still in flight)", got)
 	}
 
-	if !srv.ChatRuns.cancelChat(owner.UserID, chatID) {
+	if !srv.ChatRuns.cancelChat(chatID) {
 		t.Fatal("cancelChat found no active run to cancel")
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })

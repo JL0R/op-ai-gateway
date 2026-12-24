@@ -248,7 +248,7 @@ func (s *Service) ChatAreaRoots(ctx context.Context, userID, chatID string) ([]A
 	if s.chats == nil || chatID == "" {
 		return nil, ErrFilesNotFound
 	}
-	row, err := s.chats.ChatByID(ctx, chatID)
+	row, err := s.chats.ChatMetaByID(ctx, chatID)
 	if errors.Is(err, storeerr.ErrNotFound) {
 		return nil, ErrFilesNotFound
 	}
@@ -282,7 +282,7 @@ func (s *Service) ChatAreaRoots(ctx context.Context, userID, chatID string) ([]A
 }
 
 // projectChatRoots lists the project roots of a project chat for userID.
-func (s *Service) projectChatRoots(ctx context.Context, userID, chatID string, row store.ChatRow) ([]AreaRoot, error) {
+func (s *Service) projectChatRoots(ctx context.Context, userID, chatID string, row store.ChatMeta) ([]AreaRoot, error) {
 	p, role, err := s.projectRole(ctx, userID, row.ProjectID)
 	if err != nil {
 		return nil, err

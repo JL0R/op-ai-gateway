@@ -239,7 +239,7 @@ func TestStartRunRefusesBadInlineImages(t *testing.T) {
 // a second start on the SAME chat after the first completes succeeds (201),
 // while the first run stays reachable by id for a late terminal snapshot.
 func TestSameChatSecondStartAfterTerminal(t *testing.T) {
-	srv, owner, chatID := newRunTestServer(t) // instant mock -> completes at once
+	srv, _, chatID := newRunTestServer(t) // instant mock -> completes at once
 
 	w1 := startRunViaHandler(srv, chatID, `{"user_message":"hi","settings":{"model":"qwen-coder"}}`)
 	if w1.Code != http.StatusCreated {
@@ -250,7 +250,7 @@ func TestSameChatSecondStartAfterTerminal(t *testing.T) {
 		t.Fatalf("decode first start: %v", err)
 	}
 	waitFor(t, func() bool {
-		run := srv.ChatRuns.GetByID(owner.UserID, res1.RunID)
+		run := srv.ChatRuns.GetByID(res1.RunID)
 		return run != nil && run.statusValue() != "running"
 	})
 
@@ -260,7 +260,7 @@ func TestSameChatSecondStartAfterTerminal(t *testing.T) {
 		t.Fatalf("second same-chat start after terminal: expected 201, got %d body %s", w2.Code, w2.Body.String())
 	}
 	// The first (terminal) run is still reachable by id for a late snapshot.
-	if srv.ChatRuns.GetByID(owner.UserID, res1.RunID) == nil {
+	if srv.ChatRuns.GetByID(res1.RunID) == nil {
 		t.Fatal("first terminal run should still serve late snapshots until eviction")
 	}
 }
@@ -439,7 +439,7 @@ func TestActiveRunsExcludesFinishedRun(t *testing.T) {
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })
 	// The finished run still lingers in the registry (eviction is 30s away).
-	if srv.ChatRuns.GetByID(owner.UserID, run.ID) == nil {
+	if srv.ChatRuns.GetByID(run.ID) == nil {
 		t.Fatal("finished run should still be registered until eviction")
 	}
 
@@ -534,7 +534,7 @@ func TestChatRunEventsForeignUserIs404(t *testing.T) {
 			notFound.Error.Code, "portal.chat_run_not_found", w.Body.String())
 	}
 	// The owner is still allowed (sanity: the run really exists).
-	if srv.ChatRuns.GetByID(owner.UserID, run.ID) == nil {
+	if srv.ChatRuns.GetByID(run.ID) == nil {
 		t.Fatal("owner lost access to their own run")
 	}
 }
@@ -587,7 +587,7 @@ func TestStartRunResponseCarriesTheKind(t *testing.T) {
 	}
 	// The run itself carries the same kind, so the 201 cannot describe a turn
 	// the executor did not run.
-	if run := srv.ChatRuns.GetByID(owner.UserID, got.RunID); run == nil || run.kindValue() != chatRunKindImage {
+	if run := srv.ChatRuns.GetByID(got.RunID); run == nil || run.kindValue() != chatRunKindImage {
 		t.Fatalf("run kind not set from the prepared settings: %+v", run)
 	}
 }

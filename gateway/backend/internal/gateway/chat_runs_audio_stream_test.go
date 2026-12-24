@@ -660,7 +660,7 @@ func TestSpeechRunStreamUserCancelStaysACancel(t *testing.T) {
 		t.Fatal("the run never reached the loopback")
 	}
 	time.Sleep(50 * time.Millisecond) // let the first chunk through, so the stream is what is cancelled
-	if !srv.ChatRuns.cancelChat(owner.UserID, chatID) {
+	if !srv.ChatRuns.cancelChat(chatID) {
 		t.Fatal("cancelChat found no active run")
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })

@@ -22,11 +22,11 @@ import (
 // maxAgentChatTitleRunes is how much of a task prompt names its chat.
 const maxAgentChatTitleRunes = 40
 
-// AgentChatSettings returns the stored settings of an owned chat; the agent
+// AgentChatSettings returns the stored settings of a chat the caller may read; the agent
 // fields tell an agent chat (AgentTemplateID) and its session. A chat without
 // settings answers the zero value.
 func (s *Service) AgentChatSettings(ctx context.Context, owner auth.Token, chatID string) (ChatRunSettings, error) {
-	_, doc, err := s.ownedAgentChatDoc(ctx, owner, chatID)
+	_, doc, err := s.readableAgentChatDoc(ctx, owner, chatID)
 	if err != nil {
 		return ChatRunSettings{}, err
 	}
@@ -46,13 +46,20 @@ func agentChatSettings(in ChatRunSettings) ChatRunSettings {
 	}
 }
 
-// BindAgentChat stores the settings of a session start in an owned chat. A
+// BindAgentChat stores the settings of a session start in a chat its creator
+// may write (another member is ErrChatAgentCreatorOnly). A
 // chat that already held another session and has messages gets a divider
 // message first: the new session does not know the old history.
 func (s *Service) BindAgentChat(ctx context.Context, owner auth.Token, chatID string, settings ChatRunSettings) error {
-	row, doc, err := s.ownedAgentChatDoc(ctx, owner, chatID)
+	row, doc, err := s.readableAgentChatDoc(ctx, owner, chatID)
 	if err != nil {
 		return err
+	}
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), true); err != nil {
+		return err
+	}
+	if chatCreator(chatMetaOf(row)) != owner.UserID {
+		return ErrChatAgentCreatorOnly
 	}
 	var prev struct {
 		AgentSessionID string `json:"agent_session_id"`
@@ -102,13 +109,15 @@ func agentChatTitle(prompt string) string {
 	return text
 }
 
-func (s *Service) ownedAgentChatDoc(ctx context.Context, owner auth.Token, chatID string) (store.ChatRow, acphub.ChatDoc, error) {
+// readableAgentChatDoc loads and opens a chat the caller may read
+// (chatAccess): every member of a shared project chat reads its settings.
+func (s *Service) readableAgentChatDoc(ctx context.Context, owner auth.Token, chatID string) (store.ChatRow, acphub.ChatDoc, error) {
 	row, err := s.chats.ChatByID(ctx, chatID)
 	if err != nil {
 		return store.ChatRow{}, acphub.ChatDoc{}, err
 	}
-	if row.UserID != owner.UserID {
-		return store.ChatRow{}, acphub.ChatDoc{}, ErrChatNotFound
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), false); err != nil {
+		return store.ChatRow{}, acphub.ChatDoc{}, err
 	}
 	doc, err := s.agentChatDoc(row)
 	return row, doc, err

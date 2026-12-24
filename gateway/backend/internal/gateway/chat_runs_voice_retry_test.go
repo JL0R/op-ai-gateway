@@ -319,7 +319,7 @@ func TestVoiceRun_RetryBackoffEndsOnCancel(t *testing.T) {
 	}
 	// The failed attempt answers at once and the leg then waits out its first backoff; cancel in it.
 	time.Sleep(50 * time.Millisecond)
-	if !srv.ChatRuns.cancelChat(owner.UserID, chatID) {
+	if !srv.ChatRuns.cancelChat(chatID) {
 		t.Fatal("cancelChat found no active run to cancel")
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })

@@ -1036,7 +1036,7 @@ func TestSpeechRunUserCancelStaysACancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startChatRun: %v", err)
 	}
-	if !srv.ChatRuns.cancelChat(owner.UserID, chatID) {
+	if !srv.ChatRuns.cancelChat(chatID) {
 		t.Fatal("cancelChat found no active run to cancel")
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })
@@ -1064,7 +1064,7 @@ func TestSpeechRunCancelCommitsNotStoredMarker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startChatRun: %v", err)
 	}
-	if !srv.ChatRuns.cancelChat(owner.UserID, chatID) {
+	if !srv.ChatRuns.cancelChat(chatID) {
 		t.Fatal("cancelChat found no active run to cancel")
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })
@@ -1398,7 +1398,7 @@ func TestSpeechRunGatesTheVoiceDescriptionButAlwaysStoresIt(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &started); err != nil {
 				t.Fatalf("decode 201: %v", err)
 			}
-			run := srv.ChatRuns.GetByID(owner.UserID, started.RunID)
+			run := srv.ChatRuns.GetByID(started.RunID)
 			if run == nil {
 				t.Fatal("the started run is not registered")
 			}

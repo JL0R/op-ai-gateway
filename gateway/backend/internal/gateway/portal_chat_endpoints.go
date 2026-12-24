@@ -6,9 +6,11 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
@@ -155,8 +157,19 @@ func (s *Server) handlePortalChatSingle(w http.ResponseWriter, r *http.Request, 
 		}
 		writeJSON(w, http.StatusOK, dto)
 	case http.MethodDelete:
+		// Only the chat's creator deletes it; nothing is torn down for anyone
+		// else (another member of a shared chat must not cancel its run).
+		acc, err := s.Portal.ChatAccess(r.Context(), token, id)
+		if err != nil {
+			writePortalChatError(w, err)
+			return
+		}
+		if !acc.Creator {
+			writePortalChatError(w, portal.ErrPrincipalForbidden)
+			return
+		}
 		if s.ChatRuns != nil {
-			s.ChatRuns.cancelChat(token.UserID, id) // tear down an active run before deleting
+			s.ChatRuns.cancelChat(id) // tear down an active run before deleting
 		}
 		// An agent chat's session goes first: deleting the chat drops its
 		// session row (cascade), which must not happen under a live session.
@@ -178,10 +191,13 @@ func (s *Server) handlePortalChatSingle(w http.ResponseWriter, r *http.Request, 
 // chatRunActive reports whether a run is live for the user's chat: the guard of
 // every chat-document write that is not the run itself (PUT /chats/{id} and the
 // two audio mutations), each of which replaces the WHOLE document and so would
-// overwrite whatever the run has checkpointed or is about to commit. Keyed per
-// (user, chat), so another user's token never sees a run it does not own. A nil
-// ChatRuns (a Server built without one, as tests do) has no runs and must not
-// panic, like the DELETE case of handlePortalChatSingle.
+// overwrite whatever the run has checkpointed or is about to commit. Keyed by
+// the chat: in a shared project chat another member's run counts too. The
+// caller must be able to read the chat: for any other chat this reports
+// false, so the write that follows answers its own 404 and a run in someone
+// else's chat is never revealed. A nil ChatRuns (a Server built without one, as
+// tests do) has no runs and must not panic, like the DELETE case of
+// handlePortalChatSingle.
 //
 // The check and the write that follows it are not one atomic step: a run started
 // between them is not seen. That window is the one PUT has always had.
@@ -189,13 +205,23 @@ func (s *Server) handlePortalChatSingle(w http.ResponseWriter, r *http.Request, 
 // An agent chat counts as active while its session runs a turn, whoever sent
 // the prompt (a portal run, a task, an ACP client): the hub rewrites the
 // document on every checkpoint, so a whole-document write would race it. The
-// lookup goes by the user's sessions, never by the chat's (client-written)
-// settings.
+// lookup goes by the sessions of the chat's owner (its creator, whose agent
+// sessions they are), never by the chat's (client-written) settings.
 func (s *Server) chatRunActive(ctx context.Context, userID, chatID string) bool {
-	if (s.ChatRuns != nil && s.ChatRuns.Get(userID, chatID) != nil) || s.agentRuns.chatActive(userID, chatID) {
+	acc, err := s.Portal.ChatAccess(ctx, auth.Token{UserID: userID}, chatID)
+	if err != nil {
+		// A chat the caller may not read is not theirs to hear about; a failed
+		// read counts as active (the write is refused, not raced).
+		return !errors.Is(err, portal.ErrChatNotFound) && !isStoreNotFound(err)
+	}
+	if s.ChatRuns != nil && s.ChatRuns.Get(chatID) != nil {
 		return true
 	}
-	return s.agentChatPrompting(ctx, userID, chatID)
+	owner := acc.OwnerUserID
+	if s.agentRuns.chatActive(owner, chatID) {
+		return true
+	}
+	return s.agentChatPrompting(ctx, owner, chatID)
 }
 
 // agentChatPrompting reports whether one of the user's sessions bound to chatID

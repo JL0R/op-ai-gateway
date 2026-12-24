@@ -170,6 +170,13 @@ var sharedErrorMap = []errRow{
 	// answer is not waiting for: none waits, a named call does not, or another
 	// answer claimed them first.
 	{err: portal.ErrChatNoPendingApproval, status: http.StatusConflict, code: "chat.no_pending_approval", msg: "the chat is not waiting for an approval of these tool calls"},
+	// Shared project chats: a save on an older base than the stored one (another
+	// member saved, or a run committed, since the caller loaded the chat), a base
+	// that is no RFC 3339 time (reusing the generic request validation code), and
+	// a prompt to a shared agent chat by a member who did not create it.
+	{err: portal.ErrChatStale, status: http.StatusConflict, code: "chat.stale", msg: "the chat changed since you loaded it; reload it and try again"},
+	{err: portal.ErrChatBaseInvalid, status: http.StatusBadRequest, code: "request.invalid", msg: "base_updated_at must be an RFC 3339 time"},
+	{err: portal.ErrChatAgentCreatorOnly, status: http.StatusForbidden, code: "chat.agent_creator_only", msg: "only the member who started this agent chat can prompt it"},
 	{err: account.ErrUserNotFound, status: http.StatusNotFound, code: "admin.user_not_found", msg: "user not found"},
 	{err: portal.ErrLimitValidation, status: http.StatusBadRequest, code: "limit.validation_failed", msg: "limit configuration is invalid"},
 	// A rejected vendor cost limit: the vendor budget of a user or service and the

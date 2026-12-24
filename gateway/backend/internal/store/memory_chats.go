@@ -183,6 +183,20 @@ func (m *MemoryChatStore) ChatByID(ctx context.Context, id string) (ChatRow, err
 	return ChatRow(rec), nil
 }
 
+// ChatMetaByID returns chat id's record without the document, or ErrNotFound.
+func (m *MemoryChatStore) ChatMetaByID(ctx context.Context, id string) (ChatMeta, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.records[id]
+	if !ok {
+		return ChatMeta{}, ErrNotFound
+	}
+	return ChatMeta{
+		ID: rec.ID, UserID: rec.UserID, Title: rec.Title, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
+		PendingApproval: rec.PendingApproval, ProjectID: rec.ProjectID, Shared: rec.Shared, CreatorUserID: rec.CreatorUserID,
+	}, nil
+}
+
 // ChatOwner returns the user_id of chat chatID, or ErrNotFound: ChatByID's
 // ownership answer without copying the record (the SQL driver's counterpart
 // reads that one column and not the sealed document).
@@ -224,6 +238,7 @@ func (m *MemoryChatStore) summaries(keep func(Chat) bool) []ChatSummary {
 			CreatedAt:       rec.CreatedAt,
 			UpdatedAt:       rec.UpdatedAt,
 			PendingApproval: rec.PendingApproval,
+			ProjectID:       rec.ProjectID,
 			Shared:          rec.Shared,
 			CreatorUserID:   rec.CreatorUserID,
 		})

@@ -103,7 +103,7 @@ func TestRegistryStartCapAndSingleActive(t *testing.T) {
 	if _, err := reg.start("u1", "c3"); err != ErrTooManyRuns {
 		t.Fatalf("want ErrTooManyRuns, got %v", err)
 	}
-	if got := reg.Get("u1", "c1"); got != r1 {
+	if got := reg.Get("c1"); got != r1 {
 		t.Fatal("Get should return the active run")
 	}
 	if len(reg.ActiveForUser("u1")) != 2 {
@@ -128,7 +128,7 @@ func TestActiveForUserRunningOnly(t *testing.T) {
 	}
 	// Finish c2's run: it stays in the registry (not yet evicted) but is terminal.
 	finished.finish("completed", "", nil)
-	if got := reg.Get("u1", "c2"); got != finished {
+	if got := reg.Get("c2"); got != finished {
 		t.Fatal("finished run should still be registered until eviction")
 	}
 
@@ -163,16 +163,16 @@ func TestRetireFreesSlotButKeepsByID(t *testing.T) {
 		t.Fatal("expected a fresh run, got the retired one")
 	}
 	// The retired run is still reachable by id (late terminal snapshots).
-	if reg.GetByID("u1", r1.ID) != r1 {
+	if reg.GetByID(r1.ID) != r1 {
 		t.Fatal("retired run should still be reachable by id")
 	}
 	// The eviction-delay remove() of the OLD run drops it from byID but must NOT
 	// disturb the newer run that reused the same chat slot.
 	reg.remove(r1)
-	if reg.GetByID("u1", r1.ID) != nil {
+	if reg.GetByID(r1.ID) != nil {
 		t.Fatal("remove should drop the retired run from byID")
 	}
-	if reg.Get("u1", "c1") != r2 {
+	if reg.Get("c1") != r2 {
 		t.Fatal("remove wrongly unlinked the newer run's byUser entry")
 	}
 }
@@ -929,7 +929,7 @@ func TestUserCancelStaysACancelUnderADeadline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startChatRun: %v", err)
 	}
-	srv.ChatRuns.cancelChat(owner.UserID, chatID)
+	srv.ChatRuns.cancelChat(chatID)
 	waitFor(t, func() bool { return run.statusValue() != "running" })
 	if got := run.statusValue(); got != "canceled" {
 		t.Fatalf("status = %q, want canceled", got)
@@ -1471,7 +1471,7 @@ func TestTerminalCommitThatHangsStillEndsTheRun(t *testing.T) {
 	// holding it is what made the chat unsendable, unsaveable and
 	// unrenameable. retire() runs below the commit, so this is only reachable
 	// because the commit returned.
-	if held := srv.ChatRuns.Get(owner.UserID, chatID); held != nil {
+	if held := srv.ChatRuns.Get(chatID); held != nil {
 		t.Fatal("the chat's single-active slot is still held: the chat stays 409 for send/save/rename")
 	}
 }
@@ -1521,7 +1521,7 @@ func TestAHungCheckpointDoesNotStrandATextRun(t *testing.T) {
 		t.Fatalf("blocked store writes = %d, want >= 2 (at least one checkpoint plus the commit); "+
 			"no checkpoint fired, so this test would not cover the checkpoint path", n)
 	}
-	if held := srv.ChatRuns.Get(owner.UserID, chatID); held != nil {
+	if held := srv.ChatRuns.Get(chatID); held != nil {
 		t.Fatal("the chat's single-active slot is still held: the chat stays 409 for send/save/rename")
 	}
 }

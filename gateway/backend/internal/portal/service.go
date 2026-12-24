@@ -588,6 +588,12 @@ type ChatStore interface {
 	// content (the chat-image serving path, once per image) use it instead of
 	// ChatByID.
 	ChatOwner(ctx context.Context, chatID string) (userID string, err error)
+	// ChatMetaByID returns a chat's row without the sealed document, or
+	// store.ErrNotFound: the read of every access check (chatAccess).
+	ChatMetaByID(ctx context.Context, id string) (store.ChatMeta, error)
+	// ChatsOfProject lists a file project's chats as summaries; sharedOnly
+	// keeps the shared ones.
+	ChatsOfProject(ctx context.Context, projectID string, sharedOnly bool) ([]store.ChatSummary, error)
 	ChatsByUser(ctx context.Context, userID string) ([]store.ChatSummary, error)
 	DeleteChat(ctx context.Context, id string) error
 

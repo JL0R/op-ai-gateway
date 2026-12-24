@@ -21,8 +21,8 @@ import (
 )
 
 var (
-	// ErrChatNotFound is returned when a chat does not exist or is not owned by
-	// the requesting principal (owner-scoped, no existence leak). Mapped to 404.
+	// ErrChatNotFound is returned when a chat does not exist or the requesting
+	// principal may not read it (chatAccess; no existence leak). Mapped to 404.
 	ErrChatNotFound = errors.New("portal.chat_not_found")
 	// ErrChatTitleInvalid is returned when a chat title exceeds maxChatTitleLen.
 	// Mapped to 400.
@@ -106,6 +106,18 @@ type ChatSummaryDTO struct {
 	// PendingApproval is true while the chat's last answer waits for the user
 	// to approve tool calls (the chat list's badge).
 	PendingApproval bool `json:"pending_approval"`
+	// ProjectID names the file project of a project chat ("" for a personal
+	// chat); Shared is true for a project chat every member reads along.
+	ProjectID string `json:"project_id,omitempty"`
+	Shared    bool   `json:"shared"`
+	// CanWrite is whether the caller may start turns and save the chat (a
+	// project reader may only read).
+	CanWrite bool `json:"can_write"`
+	// CreatorName is the display name of a project chat's creator, "" for a
+	// personal chat and for a creator who is no longer a member of the project
+	// (FormerMember is true then).
+	CreatorName  string `json:"creator_name"`
+	FormerMember bool   `json:"former_member,omitempty"`
 }
 
 // ChatDTO is the full DTO returned by create/get/save: metadata plus the opaque
@@ -117,6 +129,11 @@ type ChatDTO struct {
 	CreatedAt time.Time       `json:"created_at"`
 	UpdatedAt time.Time       `json:"updated_at"`
 	Content   json.RawMessage `json:"content"`
+	// ProjectID, Shared and CanWrite are ChatSummaryDTO's: the project of a
+	// project chat, whether it is shared, and whether the caller may write it.
+	ProjectID string `json:"project_id,omitempty"`
+	Shared    bool   `json:"shared"`
+	CanWrite  bool   `json:"can_write"`
 }
 
 // ChatListResponse wraps the summary list under a data key (mirrors the other
@@ -136,30 +153,145 @@ type ChatListResponse struct {
 }
 
 // CreateChatRequest carries the initial title + opaque content on create.
+// ProjectID makes it a chat of that file project (the caller must be a writer
+// or its owner) and Shared lets every member of the project read along; Shared
+// without a project is ignored.
 type CreateChatRequest struct {
-	Title   string          `json:"title"`
-	Content json.RawMessage `json:"content"`
+	Title     string          `json:"title"`
+	Content   json.RawMessage `json:"content"`
+	ProjectID string          `json:"project_id,omitempty"`
+	Shared    bool            `json:"shared,omitempty"`
 }
 
 // UpdateChatRequest is PATCH-style: only the provided fields are applied. A PUT
 // that sends both title and content (the frontend's save) updates both.
+// BaseUpdatedAt is the updated_at the saver loaded (RFC 3339); a save of a
+// shared chat needs it to be the chat's current one (ErrChatStale otherwise).
 type UpdateChatRequest struct {
-	Title   *string          `json:"title,omitempty"`
-	Content *json.RawMessage `json:"content,omitempty"`
+	Title         *string          `json:"title,omitempty"`
+	Content       *json.RawMessage `json:"content,omitempty"`
+	BaseUpdatedAt *string          `json:"base_updated_at,omitempty"`
 }
 
-// ListChats returns the principal's chat summaries, most-recently updated first
-// (ordering is the store's responsibility).
+// chatProjectView is the caller's view of the projects their chats belong to:
+// their role per live project and the members of each.
+type chatProjectView struct {
+	roles   map[string]string
+	members map[string]map[string]bool
+}
+
+// projectViewOf loads userID's live projects with their roles and members.
+// Without a project store there are none.
+func (s *Service) projectViewOf(ctx context.Context, userID string) (chatProjectView, error) {
+	v := chatProjectView{roles: map[string]string{}, members: map[string]map[string]bool{}}
+	if s.fileProjects == nil || userID == "" {
+		return v, nil
+	}
+	projects, err := s.fileProjects.FileProjectsOfUser(ctx, userID)
+	if err != nil {
+		return v, err
+	}
+	for _, p := range projects {
+		if p.DeletedAt != nil {
+			continue
+		}
+		members, err := s.fileProjects.FileProjectMembers(ctx, p.ID)
+		if err != nil {
+			return v, err
+		}
+		set := make(map[string]bool, len(members))
+		for _, m := range members {
+			set[m.UserID] = true
+			if m.UserID == userID {
+				v.roles[p.ID] = m.Role
+			}
+		}
+		if _, ok := v.roles[p.ID]; ok {
+			v.members[p.ID] = set
+		}
+	}
+	return v, nil
+}
+
+// ListChats returns the principal's chat summaries, most recently updated
+// first: their own chats -- a project chat only while they are a member of
+// its live project -- and the shared chats of each of their projects.
 func (s *Service) ListChats(ctx context.Context, owner auth.Token) ([]ChatSummaryDTO, error) {
 	summaries, err := s.chats.ChatsByUser(ctx, owner.UserID)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]ChatSummaryDTO, 0, len(summaries))
-	for _, c := range summaries {
-		out = append(out, ChatSummaryDTO{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, PendingApproval: c.PendingApproval})
+	view, err := s.projectViewOf(ctx, owner.UserID)
+	if err != nil {
+		return nil, err
 	}
+	names := map[string]string{}
+	nameOf := func(userID string) string {
+		if n, ok := names[userID]; ok {
+			return n
+		}
+		names[userID] = s.userName(ctx, userID)
+		return names[userID]
+	}
+	seen := make(map[string]bool, len(summaries))
+	out := make([]ChatSummaryDTO, 0, len(summaries))
+	add := func(c store.ChatSummary) {
+		dto := ChatSummaryDTO{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, PendingApproval: c.PendingApproval, CanWrite: true}
+		if c.ProjectID != "" {
+			dto.ProjectID, dto.Shared, dto.CanWrite = c.ProjectID, c.Shared, canWriteProject(view.roles[c.ProjectID])
+			if view.members[c.ProjectID][c.CreatorUserID] {
+				dto.CreatorName = nameOf(c.CreatorUserID)
+			} else {
+				dto.FormerMember = true
+			}
+		}
+		seen[c.ID] = true
+		out = append(out, dto)
+	}
+	for _, c := range summaries {
+		if _, member := view.roles[c.ProjectID]; c.ProjectID != "" && !member {
+			continue
+		}
+		add(c)
+	}
+	for projectID := range view.roles {
+		shared, err := s.chats.ChatsOfProject(ctx, projectID, true)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range shared {
+			if !seen[c.ID] {
+				add(c)
+			}
+		}
+	}
+	slices.SortStableFunc(out, func(a, b ChatSummaryDTO) int {
+		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
 	return out, nil
+}
+
+// chatProjectFields checks a create's project: the files module on, a live
+// project the caller is a writer or the owner of (a reader is
+// ErrPrincipalForbidden, anyone else ErrFileProjectNotFound).
+func (s *Service) chatProjectFields(ctx context.Context, owner auth.Token, req CreateChatRequest) (projectID string, shared bool, err error) {
+	if req.ProjectID == "" {
+		return "", false, nil
+	}
+	if err := s.projectsReady(ctx); err != nil {
+		return "", false, err
+	}
+	p, role, err := s.memberProject(ctx, owner.UserID, req.ProjectID)
+	if err != nil {
+		return "", false, err
+	}
+	if !canWriteProject(role) {
+		return "", false, ErrPrincipalForbidden
+	}
+	return p.ID, req.Shared, nil
 }
 
 // CreateChat mints a new chat owned by the principal: it validates the title,
@@ -170,7 +302,11 @@ func (s *Service) CreateChat(ctx context.Context, owner auth.Token, req CreateCh
 	if err != nil {
 		return ChatDTO{}, err
 	}
-	content := pinAgentChatSettings(normalizeChatContent(req.Content), nil)
+	projectID, shared, err := s.chatProjectFields(ctx, owner, req)
+	if err != nil {
+		return ChatDTO{}, err
+	}
+	content := pinServerSettings(pinAgentChatSettings(normalizeChatContent(req.Content), nil), nil, true)
 	keyVersion, blob, err := s.sealChat(content)
 	if err != nil {
 		return ChatDTO{}, err
@@ -185,22 +321,31 @@ func (s *Service) CreateChat(ctx context.Context, owner auth.Token, req CreateCh
 		CreatedAt:       now,
 		UpdatedAt:       now,
 		PendingApproval: contentAwaitsApproval(content),
+		ProjectID:       projectID,
+		Shared:          shared,
+	}
+	if projectID != "" {
+		chat.CreatorUserID = owner.UserID
 	}
 	if err := s.chats.CreateChat(ctx, chat); err != nil {
 		return ChatDTO{}, err
 	}
-	return ChatDTO{ID: chat.ID, Title: title, CreatedAt: now, UpdatedAt: now, Content: content}, nil
+	return ChatDTO{ID: chat.ID, Title: title, CreatedAt: now, UpdatedAt: now, Content: content, ProjectID: projectID, Shared: shared, CanWrite: true}, nil
 }
 
-// GetChat loads, ownership-checks, and opens (decrypts + gunzips) a chat. A
-// missing chat surfaces store.ErrNotFound; a foreign chat surfaces
-// ErrChatNotFound — both map to 404 (no existence leak).
+// GetChat loads, access-checks (chatAccess: read), and opens (decrypts +
+// gunzips) a chat. A missing chat surfaces store.ErrNotFound; a chat the caller
+// may not read surfaces ErrChatNotFound — both map to 404 (no existence leak).
 func (s *Service) GetChat(ctx context.Context, owner auth.Token, id string) (ChatDTO, error) {
 	row, err := s.chats.ChatByID(ctx, id)
 	if err != nil {
 		return ChatDTO{}, err
 	}
-	if row.UserID != owner.UserID {
+	read, write, err := s.chatAccess(ctx, owner.UserID, chatMetaOf(row))
+	if err != nil {
+		return ChatDTO{}, err
+	}
+	if !read {
 		return ChatDTO{}, ErrChatNotFound
 	}
 	content, err := s.openChat(row)
@@ -208,7 +353,10 @@ func (s *Service) GetChat(ctx context.Context, owner auth.Token, id string) (Cha
 		return ChatDTO{}, err
 	}
 	content = repairedChatContent(content)
-	return ChatDTO{ID: row.ID, Title: row.Title, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, Content: content}, nil
+	return ChatDTO{
+		ID: row.ID, Title: row.Title, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, Content: content,
+		ProjectID: row.ProjectID, Shared: row.Shared, CanWrite: write,
+	}, nil
 }
 
 // repairedChatContent is content without the stale tool-round copies older
@@ -231,16 +379,35 @@ func repairedChatContent(content json.RawMessage) json.RawMessage {
 	return repaired
 }
 
-// SaveChat applies the PATCH-style update to an owned chat: an unset field keeps
-// its stored value (an unset content is re-opened so the re-sealed blob is
-// unchanged). It re-seals and persists, echoing the updated DTO.
+// SaveChat applies the PATCH-style update to a chat the caller may write: an
+// unset field keeps its stored value (an unset content is re-opened so the
+// re-sealed blob is unchanged). It re-seals and persists, echoing the updated
+// DTO. A save of a shared chat needs BaseUpdatedAt to name the stored
+// updated_at (ErrChatStale otherwise): every save rewrites the whole document,
+// so one on an older base would silently drop another member's change. The
+// saves of one project chat are serialised so that check holds.
 func (s *Service) SaveChat(ctx context.Context, owner auth.Token, id string, req UpdateChatRequest) (ChatDTO, error) {
+	meta, err := s.chats.ChatMetaByID(ctx, id)
+	if err != nil {
+		return ChatDTO{}, err
+	}
+	if meta.ProjectID != "" {
+		lock := chatSaveLock(id)
+		lock.Lock()
+		defer lock.Unlock()
+	}
 	row, err := s.chats.ChatByID(ctx, id)
 	if err != nil {
 		return ChatDTO{}, err
 	}
-	if row.UserID != owner.UserID {
-		return ChatDTO{}, ErrChatNotFound
+	meta = chatMetaOf(row)
+	if err := s.requireChatAccess(ctx, owner.UserID, meta, true); err != nil {
+		return ChatDTO{}, err
+	}
+	if row.Shared {
+		if err := checkChatBase(req.BaseUpdatedAt, row.UpdatedAt); err != nil {
+			return ChatDTO{}, err
+		}
 	}
 	title := row.Title
 	if req.Title != nil {
@@ -257,6 +424,7 @@ func (s *Service) SaveChat(ctx context.Context, owner auth.Token, id string, req
 			return ChatDTO{}, err
 		}
 		content = pinAgentChatSettings(normalizeChatContent(*req.Content), stored)
+		content = pinServerSettings(content, stored, chatCreator(meta) == owner.UserID)
 	} else {
 		content, err = s.openChat(row)
 		if err != nil {
@@ -270,7 +438,10 @@ func (s *Service) SaveChat(ctx context.Context, owner auth.Token, id string, req
 	if err := s.chats.UpdateChat(ctx, updated); err != nil {
 		return ChatDTO{}, err
 	}
-	return ChatDTO{ID: row.ID, Title: title, CreatedAt: row.CreatedAt, UpdatedAt: updated.UpdatedAt, Content: content}, nil
+	return ChatDTO{
+		ID: row.ID, Title: title, CreatedAt: row.CreatedAt, UpdatedAt: updated.UpdatedAt, Content: content,
+		ProjectID: row.ProjectID, Shared: row.Shared, CanWrite: true,
+	}, nil
 }
 
 // sealedChatUpdate is row's chat in its next state: title and content replaced
@@ -328,14 +499,16 @@ func (s *Service) commitChatRun(ctx context.Context, row store.ChatRow, title st
 	return s.chats.SaveChatWithBlobs(ctx, updated, blobs, deleteBlobIDs)
 }
 
-// DeleteChat removes an owned chat. A foreign or missing chat is 404 (no leak).
+// DeleteChat removes a chat the caller created and may still read. A missing
+// chat or one the caller may not read is 404 (no leak); another member of a
+// shared chat is ErrPrincipalForbidden.
 func (s *Service) DeleteChat(ctx context.Context, owner auth.Token, id string) error {
-	row, err := s.chats.ChatByID(ctx, id)
+	row, err := s.readableChatMeta(ctx, owner.UserID, id)
 	if err != nil {
 		return err
 	}
-	if row.UserID != owner.UserID {
-		return ErrChatNotFound
+	if chatCreator(row) != owner.UserID {
+		return ErrPrincipalForbidden
 	}
 	return s.chats.DeleteChat(ctx, id)
 }
@@ -535,6 +708,12 @@ type ChatRunSettings struct {
 	AgentSessionID  string          `json:"agent_session_id,omitempty"`
 	Repo            *AgentRepoInput `json:"repo,omitempty"`
 	VaultEntryIDs   *[]string       `json:"vault_entry_ids,omitempty"`
+
+	// TurnUserID is, in a project chat, the member who wrote the last turn:
+	// that turn's tool approvals are theirs alone. It is server-owned:
+	// PrepareChatRun sets it from the caller (and clears it in a personal
+	// chat, where it never appears), and a save keeps the stored value.
+	TurnUserID string `json:"turn_user_id,omitempty"`
 }
 
 // AlwaysAllowsTools reports whether the chat runs every tool call without
@@ -772,20 +951,32 @@ func liftedVoiceChat(stored json.RawMessage) json.RawMessage {
 // which makes the turn an edit -- is resolved to a data url too, or the run is
 // refused (resolveImageRunSource); a transcription run's likewise, except that
 // the source is the audio clip its last user message carries
-// (resolveTranscriptionRunSource). Owner-scoped.
+// (resolveTranscriptionRunSource). The caller must be able to write the chat
+// (chatAccess).
 func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID string, req PrepareRunRequest) ([]ChatAPIMessage, ChatRunSettings, error) {
 	row, err := s.chats.ChatByID(ctx, chatID)
 	if err != nil {
 		return nil, ChatRunSettings{}, err
 	}
-	if row.UserID != owner.UserID {
-		return nil, ChatRunSettings{}, ErrChatNotFound
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), true); err != nil {
+		return nil, ChatRunSettings{}, err
 	}
 	content, err := s.openChat(row)
 	if err != nil {
 		return nil, ChatRunSettings{}, err
 	}
 	doc := parseChatDoc(content)
+	// In a project chat every turn runs as the member who writes it: the
+	// chat's run-as token is its creator's and applies to the creator's turns
+	// only, and the turn is recorded as the caller's (TurnUserID).
+	creator := chatCreator(chatMetaOf(row)) == owner.UserID
+	req.Settings.TurnUserID = ""
+	if row.ProjectID != "" {
+		req.Settings.TurnUserID = owner.UserID
+	}
+	if !creator {
+		req.Settings.RunAsTokenID = ""
+	}
 
 	// hadPriorMessages is true once this chat has been through an earlier
 	// send -- which is exactly "has a kind already been pinned," including
@@ -910,6 +1101,7 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 		Kind             string          `json:"kind"`
 		VoiceChat        json.RawMessage `json:"voice_chat"`
 		ToolsAlwaysAllow *bool           `json:"tools_always_allow"`
+		RunAsTokenID     string          `json:"run_as_token_id"`
 	}
 	if len(doc.Settings) > 0 {
 		_ = json.Unmarshal(doc.Settings, &stored) // best-effort: a malformed blob leaves the kind unpinned, which is the pre-feature behaviour
@@ -949,7 +1141,13 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 		req.Settings.Transcription = nil
 	}
 
-	settingsRaw, err := json.Marshal(req.Settings)
+	// Another member's turn keeps the creator's run-as token stored for the
+	// creator's next turn, while this run goes without it.
+	persisted := req.Settings
+	if !creator {
+		persisted.RunAsTokenID = stored.RunAsTokenID
+	}
+	settingsRaw, err := json.Marshal(persisted)
 	if err != nil {
 		return nil, ChatRunSettings{}, err
 	}
@@ -1408,8 +1606,8 @@ func (s *Service) writeAssistant(ctx context.Context, owner auth.Token, chatID s
 	if err != nil {
 		return nil, err
 	}
-	if row.UserID != owner.UserID {
-		return nil, ErrChatNotFound
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), true); err != nil {
+		return nil, err
 	}
 	content, err := s.openChat(row)
 	if err != nil {
@@ -1849,14 +2047,14 @@ func trimmedPromptString(raw json.RawMessage) string {
 // own system prompt, when it has one, followed by the voice system prompt (the thread's
 // stored override, else the built-in default), combined into that single message -- never
 // a second one. A typed run carries the thread prompt alone; the combination is the voice
-// run's. Owner-scoped.
+// run's. The caller must be able to write the chat (chatAccess).
 func (s *Service) VoiceRunHistory(ctx context.Context, owner auth.Token, chatID, pendingText string) ([]ChatAPIMessage, error) {
 	row, err := s.chats.ChatByID(ctx, chatID)
 	if err != nil {
 		return nil, err
 	}
-	if row.UserID != owner.UserID {
-		return nil, ErrChatNotFound
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), true); err != nil {
+		return nil, err
 	}
 	content, err := s.openChat(row)
 	if err != nil {
@@ -2037,14 +2235,15 @@ const speechAudioURLPartType = "audio_url"
 // speculative run (which never reaches this call) leaves the chat untouched and
 // cancel-and-extend needs no undo (spec 6.1). Both messages are freshly appended
 // (never an upsert): a voice run persisted nothing earlier, so there is no trailing
-// pending turn of its own to replace. Owner-scoped.
+// pending turn of its own to replace. The caller must be able to write the chat
+// (chatAccess).
 func (s *Service) CommitVoiceTurn(ctx context.Context, owner auth.Token, chatID, userText string, turn AssistantTurn, status string) error {
 	row, err := s.chats.ChatByID(ctx, chatID)
 	if err != nil {
 		return err
 	}
-	if row.UserID != owner.UserID {
-		return ErrChatNotFound
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), true); err != nil {
+		return err
 	}
 	content, err := s.openChat(row)
 	if err != nil {

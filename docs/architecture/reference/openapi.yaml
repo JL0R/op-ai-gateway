@@ -2332,6 +2332,24 @@ paths:
       for a chat whose last tool round waits for an answer; PUT is refused with 409 portal.chat_run_active while
       a run is active for the chat. The audio of a stored answer is removed
       through the two audio sub-paths below, never by writing the document.
+      A project chat (POST /api/portal/chats with project_id and shared; the
+      creator must be a writer or the owner of the file project) is read by
+      every member while shared and by its creator alone while private, both
+      only with a current membership; the listing adds the shared chats of
+      the caller's projects and carries project_id, shared, can_write,
+      creator_name and former_member, and GET carries project_id, shared and
+      can_write. In a shared chat one run at a time runs (the run registry is
+      keyed by chat, so a second start is 409 portal.chat_run_active for
+      every member), each turn runs as the member who writes it (the chat's
+      run_as_token_id only for the creator; settings.turn_user_id is
+      server-owned), readers follow the run events and active runs but get
+      403 portal.principal_forbidden for a run, an approval, a PUT or a
+      DELETE, tool approvals are answered only by the member whose turn waits
+      (403 portal.principal_forbidden for everyone else), only the creator
+      deletes, and a PUT needs base_updated_at (RFC 3339) equal to the stored
+      updated_at, else 409 chat.stale (400 request.invalid when unreadable).
+      A shared agent chat takes prompts only from its creator (403
+      chat.agent_creator_only).
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
     get:

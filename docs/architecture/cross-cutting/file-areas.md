@@ -85,6 +85,17 @@ characters, unique per user. Group endpoints answer a group of another user exac
 group first and soft-deletes its area after it; a failure between the two leaves an orphan that the sweep
 catches ([§10](#10-deletion-and-purge)).
 
+**Project chats** (phase 3) belong to a file project: `chats.project_id`, `shared` and `creator_user_id`, with
+`user_id` staying the creator. A writer or the owner starts one, private or shared. Every project chat needs a
+current membership of its live project (`Service.chatAccess`, the one check every chat operation goes
+through): a private chat is its creator's alone, a shared one is read by every member and written by writers
+and the owner, and a creator who leaves loses their private chats while their shared ones stay with the
+project. No admin bypass exists. A shared chat runs one turn at a time (the run registry is keyed by chat id);
+each turn runs as the member who writes it, with that member's roots (their own `/me`), tools and grants, and
+the chat's run-as token only on the creator's turns. The tool approvals of a turn are its writer's. A save
+needs the `updated_at` it was based on, so one member's change is never silently overwritten (`409
+chat.stale`). A shared agent chat takes prompts from its creator only ([API Surface](../reference/api-surface.md)).
+
 **Readiness.** Every chat-group operation, and every area creation, needs the same three things: the files
 module on, a capture key present, and a non-volatile store (`Service.areasReady`). Without the key or on the
 memory driver the answer is `409 files.key_required`: a data key sealed on a volatile store would vanish at

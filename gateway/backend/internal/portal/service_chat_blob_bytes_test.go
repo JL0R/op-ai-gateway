@@ -16,7 +16,7 @@ import (
 )
 
 // payloadCountingStore counts the lookups the service makes (payload loads via
-// ChatBlobByID, owner reads via ChatOwner, and full-transcript reads via
+// ChatBlobByID, metadata reads via ChatMetaByID, and full-transcript reads via
 // ChatByID) and lets a test make them misreport: it is how the tests below pin
 // that a foreign caller's request never loads the bytes, that a disagreeing
 // store is not trusted, and that the serving path never reads a transcript.
@@ -27,7 +27,7 @@ type payloadCountingStore struct {
 	chatByIDHits  int
 	// byIDRow, when set, replaces the row ChatBlobByID returns.
 	byIDRow *store.ChatBlob
-	// chatOwnerErr, when set, is what ChatOwner answers.
+	// chatOwnerErr, when set, is what ChatMetaByID answers.
 	chatOwnerErr error
 }
 
@@ -39,12 +39,12 @@ func (p *payloadCountingStore) ChatBlobByID(ctx context.Context, id string) (sto
 	return p.ChatStore.ChatBlobByID(ctx, id)
 }
 
-func (p *payloadCountingStore) ChatOwner(ctx context.Context, chatID string) (string, error) {
+func (p *payloadCountingStore) ChatMetaByID(ctx context.Context, chatID string) (store.ChatMeta, error) {
 	p.chatOwnerHits++
 	if p.chatOwnerErr != nil {
-		return "", p.chatOwnerErr
+		return store.ChatMeta{}, p.chatOwnerErr
 	}
-	return p.ChatStore.ChatOwner(ctx, chatID)
+	return p.ChatStore.ChatMetaByID(ctx, chatID)
 }
 
 func (p *payloadCountingStore) ChatByID(ctx context.Context, id string) (store.ChatRow, error) {
@@ -84,7 +84,7 @@ func TestChatBlobBytesServesTheOwnersImage(t *testing.T) {
 }
 
 // The serving path is one image per <img> and a chat can hold dozens, so its
-// ownership read must be the owner-only lookup, never ChatByID (which reads the
+// access read must be the metadata-only lookup, never ChatByID (which reads the
 // whole sealed transcript): for the owner, for a foreign caller and for a missing
 // id alike, ChatByID is never called, and a served image costs exactly one owner
 // lookup and one payload load.

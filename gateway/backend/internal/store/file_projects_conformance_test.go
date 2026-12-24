@@ -341,12 +341,14 @@ func TestFileProjectConformance(t *testing.T) {
 }
 
 // TestChatProjectColumnsRoundTrip proves project_id, shared and creator_user_id
-// survive create and read on the memory store and both SQL dialects, that
-// UpdateChat leaves them alone, and that ChatsOfProject filters and orders.
+// survive create and read on the memory store and both SQL dialects (ChatByID,
+// ChatMetaByID and the summaries), that UpdateChat leaves them alone, and that
+// ChatsOfProject filters and orders.
 func TestChatProjectColumnsRoundTrip(t *testing.T) {
 	type projectChatStore interface {
 		chatStore
 		ChatsOfProject(ctx context.Context, projectID string, sharedOnly bool) ([]ChatSummary, error)
+		ChatMetaByID(ctx context.Context, id string) (ChatMeta, error)
 	}
 	run := func(t *testing.T, s projectChatStore) {
 		ctx := context.Background()
@@ -370,6 +372,15 @@ func TestChatProjectColumnsRoundTrip(t *testing.T) {
 			if err != nil || row.ProjectID != c.ProjectID || row.Shared != c.Shared || row.CreatorUserID != c.CreatorUserID {
 				t.Fatalf("ChatByID(%s) = %+v, %v; want project %q shared %v creator %q", c.ID, row, err, c.ProjectID, c.Shared, c.CreatorUserID)
 			}
+			meta, err := s.ChatMetaByID(ctx, c.ID)
+			if err != nil || meta.ID != c.ID || meta.UserID != c.UserID || meta.Title != c.Title ||
+				meta.ProjectID != c.ProjectID || meta.Shared != c.Shared || meta.CreatorUserID != c.CreatorUserID ||
+				!meta.UpdatedAt.Equal(row.UpdatedAt) || !meta.CreatedAt.Equal(row.CreatedAt) {
+				t.Fatalf("ChatMetaByID(%s) = %+v, %v; want the row %+v without its blob", c.ID, meta, err, row)
+			}
+		}
+		if _, err := s.ChatMetaByID(ctx, "chat_never"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("ChatMetaByID(unknown) = %v, want ErrNotFound", err)
 		}
 		upd := shared
 		upd.Title, upd.UpdatedAt = "renamed", now.Add(4*time.Minute)
@@ -385,7 +396,8 @@ func TestChatProjectColumnsRoundTrip(t *testing.T) {
 		if err != nil || len(all) != 2 || all[0].ID != "chat_s" || all[1].ID != "chat_p" {
 			t.Fatalf("ChatsOfProject = %+v, %v; want chat_s (updated last) then chat_p", all, err)
 		}
-		if !all[0].Shared || all[0].CreatorUserID != "usr_fp1" || all[1].Shared || all[1].CreatorUserID != "usr_fp2" {
+		if !all[0].Shared || all[0].CreatorUserID != "usr_fp1" || all[1].Shared || all[1].CreatorUserID != "usr_fp2" ||
+			all[0].ProjectID != "fpr_rt" || all[1].ProjectID != "fpr_rt" {
 			t.Fatalf("ChatsOfProject summaries = %+v", all)
 		}
 		only, err := s.ChatsOfProject(ctx, "fpr_rt", true)
@@ -398,6 +410,17 @@ func TestChatProjectColumnsRoundTrip(t *testing.T) {
 		mine, err := s.ChatsByUser(ctx, "usr_fp1")
 		if err != nil || len(mine) != 2 {
 			t.Fatalf("ChatsByUser = %+v, %v", mine, err)
+		}
+		for _, c := range mine {
+			if want := map[string]string{"chat_s": "fpr_rt", "chat_n": ""}[c.ID]; c.ProjectID != want {
+				t.Fatalf("ChatsByUser summary %s project = %q, want %q", c.ID, c.ProjectID, want)
+			}
+		}
+		if err := s.DeleteChat(ctx, "chat_p"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ChatMetaByID(ctx, "chat_p"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("ChatMetaByID(deleted) = %v, want ErrNotFound", err)
 		}
 	}
 	t.Run("memory", func(t *testing.T) { run(t, NewMemoryChatStore(0)) })

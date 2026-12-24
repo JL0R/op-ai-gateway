@@ -129,7 +129,7 @@ func (s *Service) checkChatOwned(ctx context.Context, userID, chatID string, not
 	if s.chats == nil || chatID == "" {
 		return notFound
 	}
-	row, err := s.chats.ChatByID(ctx, chatID)
+	row, err := s.chats.ChatMetaByID(ctx, chatID)
 	if errors.Is(err, storeerr.ErrNotFound) || (err == nil && (row.UserID != userID || row.ProjectID != "")) {
 		return notFound
 	}
@@ -142,7 +142,7 @@ func (s *Service) checkProjectChat(ctx context.Context, userID, projectID, chatI
 	if s.chats == nil || chatID == "" {
 		return notFound
 	}
-	row, err := s.chats.ChatByID(ctx, chatID)
+	row, err := s.chats.ChatMetaByID(ctx, chatID)
 	if errors.Is(err, storeerr.ErrNotFound) {
 		return notFound
 	}

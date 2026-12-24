@@ -731,6 +731,18 @@ func (_d *APIWithTracing) CertificatesView(ctx context.Context) (ca1 []Certifica
 	return _d.API.CertificatesView(ctx)
 }
 
+func (_d *APIWithTracing) ChatAccess(ctx context.Context, t1 auth.Token, s1 string) (c2 ChatAccessDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ChatAccess")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ChatAccess(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) ChatAreaRoots(ctx context.Context, s1 string, s2 string) (aa1 []AreaRoot, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ChatAreaRoots")
 	defer span.End()
