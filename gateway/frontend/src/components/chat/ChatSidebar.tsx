@@ -194,6 +194,8 @@ export function ChatSidebar({
     }
     const isRunning = c.isChatRunning(chat.id);
     const readOnly = chat.can_write === false;
+    // Only the creator deletes a project chat, and only while they may write it.
+    const cannotDelete = chat.project_id ? !(chat.is_creator && chat.can_write) : false;
     const badge = chatBadge(chat, t);
     return (
       <ListItem
@@ -254,7 +256,7 @@ export function ChatSidebar({
               icon={<DeleteOutlineIcon fontSize="small" />}
               color="error"
               onClick={() => setPendingDeleteId(chat.id)}
-              disabled={isRunning || readOnly}
+              disabled={isRunning || readOnly || cannotDelete}
             />
           </Stack>
         }

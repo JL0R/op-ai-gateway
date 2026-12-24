@@ -1503,7 +1503,9 @@ export function Chat({
                       toolCalls={message.toolCalls}
                       toolResults={toolResults}
                       pendingApproval={approvalOpen ? message.pendingApproval : undefined}
-                      onApprove={approvalOpen ? c.answerApprovals : undefined}
+                      onApprove={
+                        approvalOpen && c.canAnswerApprovals ? c.answerApprovals : undefined
+                      }
                       canRun={c.modelAvailable}
                     />
                   );

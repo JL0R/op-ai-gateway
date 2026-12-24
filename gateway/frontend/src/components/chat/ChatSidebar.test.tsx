@@ -89,6 +89,7 @@ function makeStore(overrides: Partial<ChatStore> = {}): ChatStore {
     activeChatId: 'c1',
     chatsLoading: false,
     activeChatCanWrite: true,
+    canAnswerApprovals: true,
     fileProjects: [],
     refreshFileProjects: vi.fn(),
     refreshChats: vi.fn(),
@@ -388,6 +389,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
               project_id: 'fp_1',
               shared: true,
               can_write: true,
+              is_creator: false,
               creator_name: 'Wanda Writer',
             },
             {
@@ -439,6 +441,40 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         expect(
           within(borealis).queryByRole('button', { name: new RegExp(t.chatProjectNewShared) }),
         ).toBeNull();
+      });
+
+      it('offers delete only to the creator of a project chat', () => {
+        renderSidebar(projectStore());
+        const row = within(screen.getByTestId('chat-project-fp_1'))
+          .getByText('Launch plan')
+          .closest('li')!;
+        // A writer who did not create the chat cannot delete it.
+        expect(within(row).getByRole('button', { name: t.chatDelete })).toHaveAttribute(
+          'aria-disabled',
+          'true',
+        );
+        cleanup();
+        renderSidebar(
+          projectStore({
+            chats: [
+              {
+                id: 'p1',
+                title: 'Launch plan',
+                created_at: '',
+                updated_at: '2026-07-17T12:00:00Z',
+                project_id: 'fp_1',
+                shared: true,
+                can_write: true,
+                is_creator: true,
+              },
+            ],
+          }),
+        );
+        const own = screen.getByText('Launch plan').closest('li')!;
+        expect(within(own).getByRole('button', { name: t.chatDelete })).not.toHaveAttribute(
+          'aria-disabled',
+          'true',
+        );
       });
 
       it('starts a shared or a private chat in a project the caller writes in', () => {

@@ -94,6 +94,7 @@ function Probe() {
       <span data-testid="active">{c.activeChatId ?? ''}</span>
       <span data-testid="can-write">{String(c.activeChatCanWrite)}</span>
       <span data-testid="input">{c.input}</span>
+      <span data-testid="can-answer">{String(c.canAnswerApprovals)}</span>
       <span data-testid="projects">{c.fileProjects.map((p) => p.name).join('|')}</span>
       <button type="button" onClick={() => c.setInput('unsent draft')}>
         draft
@@ -114,7 +115,7 @@ function Probe() {
 for (const locale of ['de', 'en'] as readonly Locale[]) {
   const t = messages[locale];
 
-  function mount(api: ReturnType<typeof makeApi>, children: React.ReactNode) {
+  function mount(api: ReturnType<typeof makeApi>, children: React.ReactNode, userId = 'usr_me') {
     return render(
       <ToastProvider>
         <ChatStoreProvider
@@ -124,6 +125,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           onRefresh={vi.fn(async () => {})}
           t={t}
           locale={locale}
+          userId={userId}
         >
           {children}
         </ChatStoreProvider>
@@ -203,7 +205,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     it('follows a run of a chat the caller cannot write, polling every 3 s only while it is open', async () => {
       expect(READ_ALONG_POLL_MS).toBe(3000);
       const api = makeApi([
-        row('p1', '2026-12-24T07:00:00Z', { project_id: 'fp_1', shared: true, can_write: true }),
+        row('p1', '2026-12-24T07:00:00Z', { project_id: 'fp_1', shared: false, can_write: true }),
         row('p2', '2026-12-24T08:00:00Z', { project_id: 'fp_1', shared: true, can_write: false }),
       ]);
       vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
@@ -232,7 +234,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         ),
       );
 
-      // Leaving the chat for one the caller writes stops the poll.
+      // Leaving the chat for a private one the caller writes stops the poll.
       fireEvent.click(screen.getByText('select-p1'));
       await waitFor(() => expect(screen.getByTestId('can-write')).toHaveTextContent('true'));
       const stopped = api.activeChatRuns.mock.calls.length;
@@ -240,6 +242,112 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         vi.advanceTimersByTime(READ_ALONG_POLL_MS * 3);
       });
       expect(api.activeChatRuns.mock.calls.length).toBe(stopped);
+    });
+
+    it('follows another member’s run in a shared chat the caller can write', async () => {
+      const api = makeApi([
+        row('p1', '2026-12-24T08:00:00Z', { project_id: 'fp_1', shared: true, can_write: true }),
+      ]);
+      api.activeChatRuns.mockResolvedValue({
+        data: [{ chat_id: 'p1', run_id: 'run_o', status: 'running' }],
+      });
+      mount(api, <Probe />);
+      await waitFor(() =>
+        expect(FakeEventSource.instances.map((es) => es.url)).toContain(
+          '/api/portal/chats/p1/runs/run_o/events',
+        ),
+      );
+    });
+
+    it('does not poll a private project chat or a personal chat', async () => {
+      const api = makeApi([
+        row('p1', '2026-12-24T08:00:00Z', { project_id: 'fp_1', shared: false, can_write: true }),
+      ]);
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      mount(api, <Probe />);
+      await waitFor(() => expect(screen.getByTestId('active')).toHaveTextContent('p1'));
+      const before = api.activeChatRuns.mock.calls.length;
+      await act(async () => {
+        vi.advanceTimersByTime(READ_ALONG_POLL_MS * 2);
+      });
+      expect(api.activeChatRuns.mock.calls.length).toBe(before);
+    });
+
+    describe('who may answer tool approvals', () => {
+      const project = { project_id: 'fp_1', shared: true };
+      const answerable = async (r: Row) => {
+        const api = makeApi([r]);
+        mount(api, <Probe />);
+        await waitFor(() => expect(screen.getByTestId('active')).toHaveTextContent(r.id));
+        return screen.getByTestId('can-answer').textContent;
+      };
+      const withTurn = (turn: string, extra: Partial<ChatSummary>) => ({
+        ...row('p1', '2026-12-24T08:00:00Z', { ...project, ...extra }),
+        content: { settings: { model: 'gpt-oss-20b', turn_user_id: turn }, messages: [] },
+      });
+
+      it('answers in a personal chat', async () => {
+        expect(await answerable(row('p1', '2026-12-24T08:00:00Z'))).toBe('true');
+      });
+      it('answers for the member whose turn waits', async () => {
+        expect(await answerable(withTurn('usr_me', { can_write: true, is_creator: false }))).toBe(
+          'true',
+        );
+      });
+      it('does not answer for a writer whose turn it is not', async () => {
+        expect(await answerable(withTurn('usr_other', { can_write: true, is_creator: true }))).toBe(
+          'false',
+        );
+      });
+      it('does not answer for a reader', async () => {
+        expect(await answerable(withTurn('usr_me', { can_write: false }))).toBe('false');
+      });
+      it('treats the creator’s turn as the default when none is recorded', async () => {
+        expect(await answerable(withTurn('', { can_write: true, is_creator: true }))).toBe('true');
+        cleanup();
+        expect(await answerable(withTurn('', { can_write: true, is_creator: false }))).toBe(
+          'false',
+        );
+      });
+    });
+
+    describe('approval controls in the transcript', () => {
+      const waiting = (turn: string, extra: Partial<ChatSummary>): Row => ({
+        ...row('p1', '2026-12-24T08:00:00Z', { project_id: 'fp_1', shared: true, ...extra }),
+        content: {
+          settings: { model: 'gpt-oss-20b', turn_user_id: turn },
+          messages: [
+            { id: 'm1', role: 'user', content: 'search it', status: 'complete' },
+            {
+              id: 'm2',
+              role: 'assistant',
+              content: '',
+              status: 'complete',
+              tool_calls: [{ id: 'c1', server_slug: 'web', tool: 'search', arguments: {} }],
+              pending_approval: ['c1'],
+            },
+          ],
+        },
+      });
+
+      it('offers allow and deny to the member whose turn waits', async () => {
+        mount(makeApi([waiting('usr_me', { can_write: true })]), <Chat t={t} />);
+        expect(
+          await screen.findByRole('button', { name: t.chatApprovalAllow }),
+        ).toBeInTheDocument();
+      });
+
+      it('shows the pending call without controls to a writer whose turn it is not', async () => {
+        mount(makeApi([waiting('usr_other', { can_write: true })]), <Chat t={t} />);
+        expect(await screen.findByText(/web · search/)).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: t.chatApprovalAllow })).toBeNull();
+      });
+
+      it('shows the pending call without controls to a reader', async () => {
+        mount(makeApi([waiting('usr_me', { can_write: false })]), <Chat t={t} />);
+        expect(await screen.findByText(/web · search/)).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: t.chatApprovalAllow })).toBeNull();
+      });
     });
 
     it('does not poll while the page is hidden', async () => {

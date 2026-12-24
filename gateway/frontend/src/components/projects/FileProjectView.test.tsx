@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FileProjectView } from './FileProjectView';
 import { ToastProvider } from '../shared/ToastProvider';
+import { formatBytes } from '../shared/formatBytes';
 import { PortalApiError } from '../../api/transport';
 import { messages, type Locale } from '../../i18n';
 import type { ChatSummary, FileProject, FileProjectInvite } from '../../api';
@@ -73,9 +74,9 @@ function makeApi(opts: { project?: FileProject; chats?: ChatSummary[] } = {}) {
     renameChatGroup: vi.fn(),
     deleteChatGroup: vi.fn(),
     setChatGroupChats: vi.fn(),
-    listRoots: vi.fn(async () => [
-      { path: '/me', writable: true, scope: 'all' },
-      { path: '/project/Apollo', writable: true, scope: 'all' },
+    fileProjectAreas: vi.fn(async (_id: string) => [
+      { root: '/project/Apollo', scope: 'all', used_bytes: 2048, quota_bytes: 10240 },
+      { root: '/project/Apollo/chat', scope: 'chat', chat_id: 'c1', used_bytes: 0, quota_bytes: 0 },
     ]),
     chats: vi.fn(async () => ({ data: opts.chats ?? [] })),
   };
@@ -241,9 +242,16 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(api.fileProjectCandidates).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole('button', { name: `${t.fileProjectChatOpen} Launch plan` }));
       expect(onOpenChat).toHaveBeenCalledWith('c1');
-      // The areas list the project's roots only.
-      expect(screen.getByText('/project/Apollo')).toBeInTheDocument();
-      expect(screen.queryByText('/me')).toBeNull();
+      // The areas list each root with its usage and quota (0 = no quota).
+      const root = screen.getByText('/project/Apollo').closest('tr')!;
+      expect(
+        within(root).getByText(t.fileProjectAreaUsage(formatBytes(2048), formatBytes(10240))),
+      ).toBeInTheDocument();
+      const chatArea = screen.getByText('/project/Apollo/chat').closest('tr')!;
+      expect(
+        within(chatArea).getByText(t.fileProjectAreaUnlimited(formatBytes(0))),
+      ).toBeInTheDocument();
+      expect(within(chatArea).getByText(t.fileProjectAreaChat('Launch plan'))).toBeInTheDocument();
     });
   });
 }

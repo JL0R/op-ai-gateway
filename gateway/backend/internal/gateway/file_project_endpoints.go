@@ -107,6 +107,8 @@ func (s *Server) handlePortalFileProjectItem(w http.ResponseWriter, r *http.Requ
 		allow, handle = http.MethodGet, (*fileProjectCall).storageServers
 	case len(parts) == 1:
 		allow, handle = http.MethodGet+", "+http.MethodPatch+", "+http.MethodDelete, (*fileProjectCall).project
+	case len(parts) == 2 && parts[1] == "areas":
+		allow, handle = http.MethodGet, (*fileProjectCall).areas
 	case len(parts) == 2 && parts[1] == "candidates":
 		allow, handle = http.MethodGet, (*fileProjectCall).candidates
 	case len(parts) == 2 && parts[1] == "members":
@@ -202,6 +204,17 @@ func (c *fileProjectCall) update() {
 		}
 	}
 	writeJSON(c.w, http.StatusOK, dto)
+}
+
+// areas is GET /{id}/areas: the project's existing areas with usage and quota,
+// for every member.
+func (c *fileProjectCall) areas() {
+	data, err := c.s.Portal.FileProjectAreas(c.r.Context(), c.token.UserID, c.parts[0])
+	if err != nil {
+		c.fail(err)
+		return
+	}
+	writeJSON(c.w, http.StatusOK, map[string]any{"data": data})
 }
 
 func (c *fileProjectCall) candidates() {

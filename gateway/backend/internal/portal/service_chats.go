@@ -113,6 +113,9 @@ type ChatSummaryDTO struct {
 	// CanWrite is whether the caller may start turns and save the chat (a
 	// project reader may only read).
 	CanWrite bool `json:"can_write"`
+	// IsCreator is whether the caller created the chat: only the creator deletes a
+	// project chat. True for every personal chat.
+	IsCreator bool `json:"is_creator"`
 	// CreatorName is the display name of a project chat's creator, "" for a
 	// personal chat and for a creator who is no longer a member of the project
 	// (FormerMember is true then).
@@ -134,6 +137,8 @@ type ChatDTO struct {
 	ProjectID string `json:"project_id,omitempty"`
 	Shared    bool   `json:"shared"`
 	CanWrite  bool   `json:"can_write"`
+	// IsCreator is ChatSummaryDTO's: only the creator deletes a project chat.
+	IsCreator bool `json:"is_creator"`
 }
 
 // ChatListResponse wraps the summary list under a data key (mirrors the other
@@ -236,8 +241,9 @@ func (s *Service) ListChats(ctx context.Context, owner auth.Token) ([]ChatSummar
 	seen := make(map[string]bool, len(summaries))
 	out := make([]ChatSummaryDTO, 0, len(summaries))
 	add := func(c store.ChatSummary) {
-		dto := ChatSummaryDTO{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, PendingApproval: c.PendingApproval, CanWrite: true}
+		dto := ChatSummaryDTO{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, PendingApproval: c.PendingApproval, CanWrite: true, IsCreator: true}
 		if c.ProjectID != "" {
+			dto.IsCreator = c.CreatorUserID == owner.UserID
 			dto.ProjectID, dto.Shared, dto.CanWrite = c.ProjectID, c.Shared, canWriteProject(view.roles[c.ProjectID])
 			if view.members[c.ProjectID][c.CreatorUserID] {
 				dto.CreatorName = nameOf(c.CreatorUserID)
@@ -330,7 +336,7 @@ func (s *Service) CreateChat(ctx context.Context, owner auth.Token, req CreateCh
 	if err := s.chats.CreateChat(ctx, chat); err != nil {
 		return ChatDTO{}, err
 	}
-	return ChatDTO{ID: chat.ID, Title: title, CreatedAt: now, UpdatedAt: now, Content: content, ProjectID: projectID, Shared: shared, CanWrite: true}, nil
+	return ChatDTO{ID: chat.ID, Title: title, CreatedAt: now, UpdatedAt: now, Content: content, ProjectID: projectID, Shared: shared, CanWrite: true, IsCreator: true}, nil
 }
 
 // GetChat loads, access-checks (chatAccess: read), and opens (decrypts +
@@ -355,7 +361,7 @@ func (s *Service) GetChat(ctx context.Context, owner auth.Token, id string) (Cha
 	content = repairedChatContent(content)
 	return ChatDTO{
 		ID: row.ID, Title: row.Title, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, Content: content,
-		ProjectID: row.ProjectID, Shared: row.Shared, CanWrite: write,
+		ProjectID: row.ProjectID, Shared: row.Shared, CanWrite: write, IsCreator: chatCreator(chatMetaOf(row)) == owner.UserID,
 	}, nil
 }
 
@@ -439,7 +445,7 @@ func (s *Service) SaveChat(ctx context.Context, owner auth.Token, id string, req
 	}
 	return ChatDTO{
 		ID: row.ID, Title: title, CreatedAt: row.CreatedAt, UpdatedAt: updated.UpdatedAt, Content: content,
-		ProjectID: row.ProjectID, Shared: row.Shared, CanWrite: true,
+		ProjectID: row.ProjectID, Shared: row.Shared, CanWrite: true, IsCreator: chatCreator(meta) == owner.UserID,
 	}, nil
 }
 

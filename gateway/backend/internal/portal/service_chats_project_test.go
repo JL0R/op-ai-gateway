@@ -98,8 +98,11 @@ func TestSharedChatVisibleToEveryMemberReadersReadOnly(t *testing.T) {
 		if !ok || c.ProjectID != e.project.ID || !c.Shared || c.CanWrite != canWrite || c.CreatorName != "usr_w1" || c.FormerMember {
 			t.Errorf("%s lists %+v (listed %v), want shared, can_write %v, creator usr_w1", who, c, ok, canWrite)
 		}
+		if isCreator := who == "usr_w1"; c.IsCreator != isCreator {
+			t.Errorf("%s lists is_creator %v, want %v", who, c.IsCreator, isCreator)
+		}
 		got, err := e.svc.GetChat(e.ctx, chatToken(who), shared.ID)
-		if err != nil || got.CanWrite != canWrite {
+		if err != nil || got.CanWrite != canWrite || got.IsCreator != (who == "usr_w1") {
 			t.Errorf("%s GetChat = %+v, %v", who, got, err)
 		}
 	}

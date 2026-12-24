@@ -647,6 +647,7 @@ export default function App() {
           fetchModels={fetchTokenModels}
           t={t}
           locale={locale}
+          userId={userId}
         >
           <Box
             sx={{

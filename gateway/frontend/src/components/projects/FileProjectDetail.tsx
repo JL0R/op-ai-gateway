@@ -24,7 +24,7 @@ import type {
   FileProjectInvite,
   FileProjectRole,
   FileProjectStorageServer,
-  FileRoot,
+  FileProjectArea,
 } from '../../api';
 import type { PortalApi, Translation } from '../shared/types';
 import { ConfirmDialog } from '../shared/ConfirmDialog';
@@ -35,6 +35,7 @@ import { SearchableSelect } from '../shared/SearchableSelect';
 import { SelectField } from '../shared/SelectField';
 import { useToast } from '../shared/ToastProvider';
 import { formatDate, formatPortalError } from '../shared/format';
+import { formatBytes } from '../shared/formatBytes';
 
 export type FileProjectDetailApi = Pick<
   PortalApi,
@@ -55,7 +56,7 @@ export type FileProjectDetailApi = Pick<
   | 'renameChatGroup'
   | 'deleteChatGroup'
   | 'setChatGroupChats'
-  | 'listRoots'
+  | 'fileProjectAreas'
   | 'chats'
 >;
 
@@ -129,7 +130,7 @@ export function FileProjectDetail({
   const [invites, setInvites] = useState<FileProjectInvite[]>([]);
   const [servers, setServers] = useState<FileProjectStorageServer[]>([]);
   const [groups, setGroups] = useState<ChatGroup[]>([]);
-  const [roots, setRoots] = useState<FileRoot[]>([]);
+  const [areas, setAreas] = useState<FileProjectArea[]>([]);
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [error, setError] = useState('');
 
@@ -164,20 +165,20 @@ export function FileProjectDetail({
       setStorageValue(p.storage_server_id ?? '');
       setError('');
       const isOwner = p.role === 'owner';
-      const [inviteList, serverList, candidateList, groupList, rootList, chatList] =
+      const [inviteList, serverList, candidateList, groupList, areaList, chatList] =
         await Promise.all([
           isOwner ? api.listFileProjectInvites(projectId) : Promise.resolve([]),
           isOwner ? api.fileProjectStorageServers() : Promise.resolve([]),
           isOwner ? api.fileProjectCandidates(projectId) : Promise.resolve([]),
           api.listChatGroups(projectId).then((r) => r.data),
-          api.listRoots().catch(() => [] as FileRoot[]),
+          api.fileProjectAreas(projectId),
           api.chats().then((r) => r.data),
         ]);
       setInvites(inviteList);
       setServers(serverList);
       setCandidates(candidateList);
       setGroups(groupList);
-      setRoots(rootList.filter((root) => root.path.startsWith(`/project/${p.name}`)));
+      setAreas(areaList);
       setChats(chatList.filter((chat) => chat.project_id === projectId));
       setGroupEdits({});
     } catch (err) {
@@ -713,20 +714,31 @@ export function FileProjectDetail({
           )}
         </Panel>
 
-        <Panel
-          titleId="file-project-areas-title"
-          title={t.fileProjectAreasTitle}
-          subtitle={t.fileProjectAreasNote}
-        >
-          {roots.length === 0 ? (
+        <Panel titleId="file-project-areas-title" title={t.fileProjectAreasTitle}>
+          {areas.length === 0 ? (
             <Typography color="text.secondary">{t.fileProjectAreasEmpty}</Typography>
           ) : (
             <Table size="small">
               <TableBody>
-                {roots.map((root) => (
-                  <TableRow key={root.path}>
-                    <TableCell sx={{ fontFamily: 'monospace' }}>{root.path}</TableCell>
-                    <TableCell>{root.writable ? '' : t.fileProjectAreaReadOnly}</TableCell>
+                {areas.map((area) => (
+                  <TableRow key={`${area.root}#${area.chat_id ?? ''}`}>
+                    <TableCell sx={{ fontFamily: 'monospace' }}>{area.root}</TableCell>
+                    <TableCell>
+                      {area.chat_id
+                        ? t.fileProjectAreaChat(
+                            chats.find((chat) => chat.id === area.chat_id)?.title.trim() ||
+                              t.fileProjectChatUntitled,
+                          )
+                        : ''}
+                    </TableCell>
+                    <TableCell>
+                      {area.quota_bytes > 0
+                        ? t.fileProjectAreaUsage(
+                            formatBytes(area.used_bytes),
+                            formatBytes(area.quota_bytes),
+                          )
+                        : t.fileProjectAreaUnlimited(formatBytes(area.used_bytes))}
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>

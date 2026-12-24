@@ -24,6 +24,8 @@ export type ChatSummary = {
   project_id?: string;
   shared?: boolean;
   can_write?: boolean;
+  // Whether the caller created the chat: only the creator deletes a project chat.
+  is_creator?: boolean;
   creator_name?: string;
   former_member?: boolean;
 };

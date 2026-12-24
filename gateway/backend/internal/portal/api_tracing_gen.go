@@ -1885,6 +1885,18 @@ func (_d *APIWithTracing) ExtractToSharedPackage(ctx context.Context, t1 auth.To
 	return _d.API.ExtractToSharedPackage(ctx, t1, s1, e1)
 }
 
+func (_d *APIWithTracing) FileProjectAreas(ctx context.Context, s1 string, s2 string) (fa1 []FileProjectAreaDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileProjectAreas")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.FileProjectAreas(ctx, s1, s2)
+}
+
 func (_d *APIWithTracing) FileProjectCandidates(ctx context.Context, s1 string, s2 string, s3 string) (fa1 []FileProjectUserRefDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileProjectCandidates")
 	defer span.End()

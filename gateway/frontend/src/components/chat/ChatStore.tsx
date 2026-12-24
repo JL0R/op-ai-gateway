@@ -555,6 +555,10 @@ export type ChatStore = {
   // composer is closed and nothing is saved for such a chat; it follows the runs of the
   // members who write it (read-along).
   activeChatCanWrite: boolean;
+  // Whether the caller may answer the active chat's pending tool approvals: always in a
+  // personal chat; in a project chat only the member whose turn waits (the creator when no
+  // turn is recorded), and never a reader. The backend refuses everyone else.
+  canAnswerApprovals: boolean;
   // The caller's file projects (the sidebar's project sections), empty while the files
   // module is off. refreshFileProjects re-reads them (the project page calls it after a
   // change); refreshChats re-reads the chat list, which carries the shared chats other
@@ -753,6 +757,12 @@ export function useChatStreaming(): boolean {
 // How often a read-only chat asks for the runs of its writers.
 export const READ_ALONG_POLL_MS = 3000;
 
+// The member whose turn a stored chat document records (settings.turn_user_id), '' when none.
+function turnUserOf(content: unknown): string {
+  const id = (content as { settings?: { turn_user_id?: unknown } } | null)?.settings?.turn_user_id;
+  return typeof id === 'string' ? id : '';
+}
+
 export function ChatStoreProvider({
   api,
   models,
@@ -763,6 +773,7 @@ export function ChatStoreProvider({
   fetchModels,
   t,
   locale,
+  userId = '',
   children,
 }: Readonly<{
   api: Pick<
@@ -832,6 +843,8 @@ export function ChatStoreProvider({
   // language control with it (see the pre-fill effect), so a spoken answer follows the
   // language the user reads the portal in unless they say otherwise.
   locale: Locale;
+  // The signed-in user's id: whose pending tool approvals the caller may answer in a shared chat.
+  userId?: string;
   children: ReactNode;
 }>) {
   // The active chat's live state. Content is loaded from the server (defaults
@@ -991,6 +1004,8 @@ export function ChatStoreProvider({
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [chatsLoading, setChatsLoading] = useState(true);
+  // Whose turn the active chat's stored document records (see turnUserOf).
+  const [turnUserId, setTurnUserId] = useState('');
   // The caller's file projects, for the sidebar's project sections.
   const [fileProjects, setFileProjects] = useState<Pick<FileProject, 'id' | 'name' | 'role'>[]>([]);
 
@@ -1698,6 +1713,7 @@ export function ChatStoreProvider({
   onAdoptedSettings((chatId, settings, adopted) => {
     // The run's commit moved the shared chat's updated_at: the next save names the new one.
     rememberBase(adopted);
+    if (chatId === activeChatIdRef.current) setTurnUserId(turnUserOf(adopted.content));
     if (chatId !== activeChatIdRef.current || toolsAlwaysAllowTouchedRef.current) return;
     setToolsAlwaysAllow((settings as { tools_always_allow?: boolean }).tools_always_allow === true);
   });
@@ -1760,6 +1776,7 @@ export function ChatStoreProvider({
       if (outgoing) chatBuffers.set(outgoing, messagesRef.current);
 
       rememberBase(chat);
+      setTurnUserId(turnUserOf(chat.content));
       const doc = normalizeDoc(chat.content);
       const agentTemplate = (chat.content as { settings?: { agent_template_id?: unknown } } | null)
         ?.settings?.agent_template_id;
@@ -3356,8 +3373,18 @@ export function ChatStoreProvider({
   // the committed transcript. The poll stops when the chat is left or the store goes away.
   const activeChatCanWrite =
     activeChatId === null || chats.find((chat) => chat.id === activeChatId)?.can_write !== false;
+  const activeSummary = chats.find((chat) => chat.id === activeChatId);
+  // Read-along applies to every open shared chat (a reader never runs one; a writer only
+  // sometimes): the poll finds a turn another member started, and stands back while the
+  // caller's own run is live.
+  const followsOthers = !activeChatCanWrite || activeSummary?.shared === true;
+  let canAnswerApprovals = true;
+  if (activeSummary?.project_id) {
+    const turnUser = turnUserId || (activeSummary.is_creator ? userId : '');
+    canAnswerApprovals = activeChatCanWrite && userId !== '' && turnUser === userId;
+  }
   useEffect(() => {
-    if (activeChatId === null || activeChatCanWrite) return;
+    if (activeChatId === null || !followsOthers) return;
     const chatId = activeChatId;
     let cancelled = false;
     let busy = false;
@@ -3387,7 +3414,7 @@ export function ChatStoreProvider({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeChatId, activeChatCanWrite, isRunning, refreshTranscript, subscribeRun]);
+  }, [activeChatId, followsOthers, isRunning, refreshTranscript, subscribeRun]);
 
   // Switch chats: always allowed now (background runs keep progressing via their
   // own EventSource + buffer). Flushes the current chat, then loads the target's
@@ -3800,6 +3827,7 @@ export function ChatStoreProvider({
     activeChatId,
     chatsLoading,
     activeChatCanWrite,
+    canAnswerApprovals,
     fileProjects,
     refreshFileProjects,
     refreshChats,

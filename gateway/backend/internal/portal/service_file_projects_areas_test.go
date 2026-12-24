@@ -425,3 +425,55 @@ func TestPersonalScopesRefuseTheCreatorsOwnProjectChat(t *testing.T) {
 		t.Fatalf("personal group with the creator's own project chat = %v", err)
 	}
 }
+
+// TestFileProjectAreasListUsageAndQuotaForMembers: a member sees the project's
+// existing areas with root, usage and quota; a private chat of another member
+// stays out; a non-member gets not found.
+func TestFileProjectAreasListUsageAndQuotaForMembers(t *testing.T) {
+	e := newAreaEnv(t)
+	pid := e.project("usr_a", "Alpha", [2]string{"usr_b", FileProjectRoleWriter}, [2]string{"usr_c", FileProjectRoleReader})
+	e.projectChat("chat_shared", "usr_a", pid, true)
+	e.projectChat("chat_private", "usr_a", pid, false)
+	g, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerProject, pid, "Docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := AreaCaller{UserID: "usr_a"}
+	var all store.FileArea
+	for _, sc := range [][2]string{{AreaScopeAll, ""}, {AreaScopeChat, "chat_shared"}, {AreaScopeChat, "chat_private"}, {AreaScopeGroup, g.ID}} {
+		a, err := e.svc.EnsureArea(e.ctx, owner, AreaOwnerProject, pid, sc[0], sc[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sc[0] == AreaScopeAll {
+			all = a
+		}
+	}
+	if err := e.areas.RecordFileAreaUsage(e.ctx, all.ID, 4096, 3, 1, e.now); err != nil {
+		t.Fatal(err)
+	}
+	want := []FileProjectAreaDTO{
+		{Root: "/project/Alpha", Scope: AreaScopeAll, UsedBytes: 4096, QuotaBytes: DefaultFilesProjectAreaQuotaBytes},
+		{Root: "/project/Alpha/chat", Scope: AreaScopeChat, ChatID: "chat_shared", QuotaBytes: DefaultFilesProjectAreaQuotaBytes},
+		{Root: "/project/Alpha/groups/Docs", Scope: AreaScopeGroup, QuotaBytes: DefaultFilesProjectAreaQuotaBytes},
+	}
+	for _, who := range []string{"usr_a", "usr_b", "usr_c"} {
+		got, err := e.svc.FileProjectAreas(e.ctx, who, pid)
+		if err != nil {
+			t.Fatalf("%s: %v", who, err)
+		}
+		if who == "usr_a" {
+			// The creator also sees the area of their own private chat.
+			if len(got) != 4 {
+				t.Fatalf("owner sees %+v, want 4 areas", got)
+			}
+			continue
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s sees %+v\nwant %+v", who, got, want)
+		}
+	}
+	if _, err := e.svc.FileProjectAreas(e.ctx, "usr_x", pid); !errors.Is(err, ErrFileProjectNotFound) {
+		t.Fatalf("non-member = %v, want ErrFileProjectNotFound", err)
+	}
+}

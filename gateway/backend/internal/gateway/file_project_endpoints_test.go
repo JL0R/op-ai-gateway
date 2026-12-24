@@ -145,6 +145,7 @@ func TestFileProjectNonMemberBodyMatchesUnknownID(t *testing.T) {
 		{http.MethodPatch, ""},
 		{http.MethodDelete, ""},
 		{http.MethodGet, "/candidates"},
+		{http.MethodGet, "/areas"},
 		{http.MethodPost, "/members"},
 		{http.MethodPatch, "/members/usr_pown"},
 		{http.MethodDelete, "/members/usr_pown"},

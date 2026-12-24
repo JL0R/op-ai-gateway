@@ -44,6 +44,16 @@ export interface FileProjectInvite {
   expires_at: string;
 }
 
+// One existing area of a project as a member sees it. quota_bytes 0 is unlimited; chat_id is
+// set for the area of one chat.
+export interface FileProjectArea {
+  root: string;
+  scope: string;
+  chat_id?: string;
+  used_bytes: number;
+  quota_bytes: number;
+}
+
 const BASE = '/api/portal/file-projects';
 
 function projectPath(id: string): string {
@@ -78,6 +88,8 @@ export function fileProjectsApi(fetcher: Fetcher) {
         fetcher,
         `${projectPath(id)}/candidates${q ? `?q=${encodeURIComponent(q)}` : ''}`,
       ).then((r) => r.data),
+    fileProjectAreas: (id: string) =>
+      request<{ data: FileProjectArea[] }>(fetcher, `${projectPath(id)}/areas`).then((r) => r.data),
     addFileProjectMember: (id: string, userId: string, role: FileProjectRole) =>
       request<FileProject>(fetcher, `${projectPath(id)}/members`, {
         method: 'POST',
