@@ -145,8 +145,16 @@ type InstanceEnv interface {
 	McpInstanceEnv(ctx context.Context, user auth.Token, srv routing.McpServer) (map[string]string, int, string, error)
 }
 
+// InstanceVolumes makes the X-OP-Instance-Areas value of a per-user
+// instance's volumes ("" for none): asked only when the router creates the
+// instance. The value holds secrets and never reaches a log.
+type InstanceVolumes interface {
+	WorkloadInstanceVolumes(ctx context.Context, containerID, instanceKey string) (string, error)
+}
+
 // RemoteOptions turn on container servers. Router is required; Minter serves
-// identity jwt and Env identity per_user. Lookup reads a server by id for the
+// identity jwt and Env identity per_user; Volumes (optional) gives a
+// per-user instance its volumes. Lookup reads a server by id for the
 // list the gateway makes when a server changes (nil: the list waits for the
 // first client). ListTTL is how long a list is kept (10 min), ColdListEvery
 // how often a stale list may be refreshed, which can cold-start an on_demand
@@ -155,6 +163,7 @@ type RemoteOptions struct {
 	Router        RouterAccess
 	Minter        TokenMinter
 	Env           InstanceEnv
+	Volumes       InstanceVolumes
 	Lookup        func(ctx context.Context, serverID string) (routing.McpServer, error)
 	ListTTL       time.Duration
 	ColdListEvery time.Duration

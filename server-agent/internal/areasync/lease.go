@@ -62,6 +62,11 @@ type LeaseKeeper struct {
 	// only while HeldAt(epoch). An error runs it again after the next renew
 	// that went through while the lease stays held.
 	OnRegained func(ctx context.Context, epoch uint64) error
+	// NoRegain, when set before Start, makes the first loss final: the
+	// keeper stops and Lost is closed right after OnLost, without trying to
+	// take the lease again. A workload volume's lapsed lease ends the run
+	// (spec §6.6): its container is stopped rather than resumed.
+	NoRegain bool
 
 	epoch atomic.Uint64
 	held  atomic.Bool
@@ -115,7 +120,8 @@ func (k *LeaseKeeper) HeldAt(epoch uint64) bool {
 	return k.held.Load() && k.epoch.Load() == epoch
 }
 
-// Lost is closed once the lease is lost for good: someone else holds it.
+// Lost is closed once the lease is lost for good: someone else holds it, or
+// (NoRegain) it was lost at all.
 func (k *LeaseKeeper) Lost() <-chan struct{} { return k.lost }
 
 // Start acquires the lease through l and keeps renewing it until Release or
@@ -173,6 +179,10 @@ func (k *LeaseKeeper) keep(since time.Time) {
 			k.held.Store(false)
 			if k.OnLost != nil {
 				k.OnLost()
+			}
+			if k.NoRegain {
+				k.lostOnce.Do(func() { close(k.lost) })
+				return
 			}
 			wait, backoff, checked = 0, k.every, false
 			continue

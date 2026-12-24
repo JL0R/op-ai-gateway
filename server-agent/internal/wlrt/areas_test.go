@@ -243,8 +243,8 @@ func TestRouterInstanceAreasHeader(t *testing.T) {
 		t.Fatalf("malformed areas: status %d body %v", resp.StatusCode, body)
 	}
 
-	// An mcp instance never takes areas, and the header never reaches its
-	// container.
+	// An mcp instance takes no area but its volumes, and the header never
+	// reaches its container.
 	up := newRecordingUpstream(t)
 	fm := &fakeEnsurer{addr: hostOf(up.Server), wtype: "mcp"}
 	ms := routerServer(t, fm)
@@ -258,6 +258,14 @@ func TestRouterInstanceAreasHeader(t *testing.T) {
 	}
 	if v := up.last().Header.Get(HeaderInstanceAreas); v != "" {
 		t.Error("X-OP-Instance-Areas reached the container")
+	}
+	vol := testVolume(rs, true).area()
+	authedGet(t, ms.URL+"/c/abc/u/"+testInstanceKey+"/mcp", map[string]string{HeaderInstanceEnv: envHdr, HeaderInstanceAreas: encodeAreas(t, append(areas, vol))})
+	fm.instMu.Lock()
+	mcpAreas = fm.instArea[len(fm.instArea)-1]
+	fm.instMu.Unlock()
+	if len(mcpAreas) != 1 || mcpAreas[0].Kind != AreaKindVolume {
+		t.Errorf("an mcp instance's areas: %v", mcpAreas)
 	}
 }
 
@@ -454,8 +462,13 @@ func TestWorkingCopyKeptForGraceThenDeleted(t *testing.T) {
 	t.Run("leftovers of a previous process get the grace period", func(t *testing.T) {
 		dir := t.TempDir()
 		left := filepath.Join(dir, iid, testAreaA, "work")
+		// A real container id carries an underscore; a single-instance
+		// container's own directory holds its volumes.
+		real := filepath.Join(dir, "ctr_0123456789abcdef0123456789abcdef-u-"+testInstanceKey, testAreaA, "work")
+		single := filepath.Join(dir, "ctr_0123456789abcdef0123456789abcdef", testAreaB, "vol")
 		foreign := filepath.Join(dir, "not-an-instance")
-		for _, p := range []string{left, foreign} {
+		notAreas := filepath.Join(dir, "looks-like-one", "data")
+		for _, p := range []string{left, real, single, foreign, notAreas} {
 			if err := os.MkdirAll(p, 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -468,8 +481,10 @@ func TestWorkingCopyKeptForGraceThenDeleted(t *testing.T) {
 			t.Fatal("a leftover was deleted before the grace period ended")
 		}
 		h.adv(2 * time.Minute)
-		h.waitFor("leftover deleted", func() bool { return !exists(filepath.Join(dir, iid)) })
-		if !exists(foreign) {
+		h.waitFor("leftover deleted", func() bool {
+			return !exists(filepath.Join(dir, iid)) && !exists(filepath.Dir(filepath.Dir(real))) && !exists(filepath.Dir(filepath.Dir(single)))
+		})
+		if !exists(foreign) || !exists(notAreas) {
 			t.Error("a directory that is no instance's was deleted")
 		}
 	})

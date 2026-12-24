@@ -108,6 +108,10 @@ type ctr struct {
 	areaSpecs []InstanceArea
 	areaWait  <-chan struct{}
 	areaSet   *instanceAreas
+	// volumeDir: a single-instance container opened volumes in its own
+	// directory below AreasDir; it gets the grace period once the
+	// container leaves the document.
+	volumeDir bool
 
 	startupT, healthT, stableT, backoffT, sweepT *tref
 }
@@ -190,6 +194,10 @@ func (r *Runtime) block(c *ctr) *blocked {
 	}
 	if r.o.GOOS == "windows" {
 		return &blocked{StateNotPermitted, ReasonUnsupportedOS, ReasonNotPermitted}
+	}
+	if len(c.spec.Volumes) > 0 && r.o.AreasDir == "" {
+		// A volume needs an area working copy: never run without it.
+		return &blocked{StateNotPermitted, ReasonVolumesUnsupported, ReasonNotPermitted}
 	}
 	if ok, reason := ImagePermitted(c.spec.Image, r.o.AllowedImages, r.o.AllowGatewayImages); !ok {
 		return &blocked{StateNotPermitted, reason, ReasonNotPermitted}
@@ -362,7 +370,13 @@ func (r *Runtime) beginStart(c *ctr) {
 		})
 	}
 	job := startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, spec: spec, stdio: isStdio(spec), progress: progress, policy: r.policyMounts}
-	if areas, wait := c.areaSpecs, c.areaWait; len(areas) > 0 {
+	areas, wait := c.areaSpecs, c.areaWait
+	if c.parent == "" && len(spec.Volumes) > 0 && r.o.AreasDir != "" {
+		// A single-instance container's volumes, from the document.
+		areas, wait = documentVolumeAreas(spec), r.claimAreaDir(id)
+		c.volumeDir = true
+	}
+	if len(areas) > 0 {
 		c.areaWait = nil
 		parent, key := c.parent, c.key
 		job.areas = func(ctx context.Context) (*instanceAreas, error) {
@@ -468,6 +482,18 @@ func startPipeline(ctx context.Context, d dockerAPI, job startJob) startResult {
 		return res
 	}
 	res.dockerID = dockerID
+	if res.areas != nil {
+		res.areas.setContainer(dockerID)
+		if res.areas.hasVolumes() {
+			// The volumes take the image's numeric user before the start.
+			info, err := d.Inspect(ctx, dockerID)
+			if err != nil {
+				res.err = err
+				return res
+			}
+			res.areas.ownVolumes(info.User)
+		}
+	}
 	if job.stdio {
 		// Best effort: without it the follower attaches after the start.
 		if rc, aerr := d.AttachStderr(ctx, dockerID); aerr == nil {
@@ -539,6 +565,12 @@ func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	c.dockerID, c.hostPort, c.imageDigest, c.leftover = res.dockerID, res.info.HostPort, res.info.ImageDigest, false
 	c.attemptStarted, c.stdioUsed = true, false
 	r.followLogs(c, res.stderr)
+	if res.areas != nil && res.areas.volumeLeaseLost() {
+		// A volume's lease was lost while the container started.
+		r.failWaiters(c, ErrUnavailable{Reason: ReasonVolumeLeaseLost})
+		r.beginStop(c, stopWhy{reason: ReasonVolumeLeaseLost, failure: true, kind: StateCrashed})
+		return
+	}
 	if c.removed || r.block(c) != nil || c.runningHash != c.spec.SpecHash {
 		r.reconcile(c)
 		return
@@ -636,20 +668,28 @@ func (r *Runtime) beginStop(c *ctr, why stopWhy) {
 		areas.setContainer(dockerID)
 	}
 	closeAreas := func(ctx context.Context, stopped bool) { r.closeAreas(ctx, areas, stopped) }
+	quiesce := func() {
+		if areas != nil {
+			areas.stopVolumeLoops()
+		}
+	}
 	r.goDocker(func(ctx context.Context) func() {
-		err := stopPipeline(ctx, d, id, dockerID, network, closeAreas)
+		err := stopPipeline(ctx, d, id, dockerID, network, quiesce, closeAreas)
 		return func() { r.stopDone(c, gen, err) }
 	})
 }
 
-// stopPipeline stops the container, lets the area working copies make
-// their final push (closeAreas) while nothing writes to them any more, and
+// stopPipeline ends the volumes' snapshot loops (quiesce: no pause or
+// interval push meets the stop), stops the container, lets the area working
+// copies make their final push (closeAreas) while nothing writes to them any
+// more, and
 // only then removes the container and sweeps the id's leftovers. The copies
 // never push while the container may still write: a stop that fails is
 // followed by a kill, and when that fails too, the push waits for the
 // removal; a container that is not even removed leaves the copies pending
 // (closeAreas with stopped false), pushed once it is gone.
-func stopPipeline(ctx context.Context, d dockerAPI, id, dockerID, network string, closeAreas func(ctx context.Context, stopped bool)) error {
+func stopPipeline(ctx context.Context, d dockerAPI, id, dockerID, network string, quiesce func(), closeAreas func(ctx context.Context, stopped bool)) error {
+	quiesce()
 	var first error
 	keep := func(err error) {
 		if err != nil && first == nil && docker.ReasonOf(err) != docker.ReasonNotFound {
@@ -885,10 +925,10 @@ func (r *Runtime) forget(c *ctr) {
 		r.logs.forget(c.id)
 	}
 	delete(r.ctrs, c.id)
-	if len(c.areaSpecs) > 0 {
+	if len(c.areaSpecs) > 0 || c.volumeDir {
 		// The instance's working copies stay for the grace period (a pending
 		// one was cancelled when it was created).
-		c.areaSpecs = nil
+		c.areaSpecs, c.volumeDir = nil, false
 		r.scheduleAreaDelete(c.id)
 	}
 	for _, g := range c.goneWaiters {

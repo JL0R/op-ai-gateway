@@ -205,7 +205,7 @@ func TestPolicyStateAreaTarget(t *testing.T) {
 	h, dir := areaHarness(t, newFakeDocker(), nil)
 	state := filepath.Join(dir, "i", testAreaB, "work")
 	root := filepath.Join(dir, "i", testAreaA, "work")
-	h.r.areas.addState(state, testStateDir)
+	h.r.areas.addFixed(state, testStateDir, false)
 	h.r.areas.addCreated(root)
 	bind := func(src, target string) []docker.Mount {
 		return []docker.Mount{{Type: docker.MountTypeBind, Source: src, Target: target}}

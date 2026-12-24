@@ -353,14 +353,16 @@ func (rt *router) resolve(w http.ResponseWriter, req *http.Request) (routed, boo
 			return routed{}, false
 		}
 		rq.instance, rq.key, rq.env, rq.badEnv = true, key, env, !envOK
-		if rq.agent {
-			// Like the environment, malformed areas matter only when the
-			// instance must be created: without an environment it is not.
-			areas, areasOK := parseInstanceAreas(req.Header.Get(HeaderInstanceAreas))
-			rq.areas, rq.badAreas = areas, !areasOK
-			if !areasOK {
-				rq.env = nil
-			}
+		// Like the environment, malformed areas matter only when the
+		// instance must be created: without an environment it is not. An
+		// MCP server's instance takes only its volumes from them.
+		areas, areasOK := parseInstanceAreas(req.Header.Get(HeaderInstanceAreas))
+		if !rq.agent {
+			areas = volumeEntries(areas)
+		}
+		rq.areas, rq.badAreas = areas, !areasOK
+		if !areasOK {
+			rq.env = nil
 		}
 		rq.bare = !strings.Contains(strings.TrimPrefix(rest, "/u/"), "/")
 		rq.rest, rq.target = instRest, InstanceID(id, key)

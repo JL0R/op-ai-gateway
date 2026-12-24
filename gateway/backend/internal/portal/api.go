@@ -518,6 +518,9 @@ type API interface {
 	McpGrantedServers(context.Context, auth.Token) ([]routing.McpServer, error)
 	McpGrantedServer(context.Context, auth.Token, string) (routing.McpServer, error)
 	McpInstanceEnv(context.Context, auth.Token, routing.McpServer) (map[string]string, int, string, error)
+	// WorkloadInstanceVolumes is the X-OP-Instance-Areas value of a per-user
+	// instance's volumes ("" for none).
+	WorkloadInstanceVolumes(ctx context.Context, containerID, instanceKey string) (string, error)
 	McpJWKS(context.Context) ([]byte, error)
 	McpModuleEnabled(context.Context) (bool, error)
 	McpServerCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)

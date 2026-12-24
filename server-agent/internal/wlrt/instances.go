@@ -101,8 +101,10 @@ func (r *Runtime) Route(id string) RouteInfo {
 // (nil = the request carried none) is used only to create a missing instance:
 // an existing one ignores it, a missing one without it answers
 // ErrInstanceEnvRequired. areas (X-OP-Instance-Areas) are likewise only used
-// to create an agent instance, and only with AreasDir set: its working
-// copies are opened and mounted before its container is created. The owner
+// to create an instance, and only with AreasDir set: an agent instance's
+// working copies, or a per-user instance's volumes, are opened and mounted
+// before its container is created. A definition with volumes never starts an
+// instance whose request lacks one of them (volume_unavailable). The owner
 // serializes the lookup and the creation, so concurrent first requests for
 // one key create one instance.
 func (r *Runtime) EnsureInstance(ctx context.Context, id, key string, env map[string]string, areas []InstanceArea) (string, func(), error) {
@@ -141,19 +143,51 @@ func (r *Runtime) ensureInstance(id, key string, env map[string]string, areas []
 		w.reply <- ensureResult{release: noop, err: ErrInstanceEnvRequired}
 		return
 	}
+	areas = instanceAreasFor(p.spec, areas, r.o.AreasDir != "")
+	if !volumesCovered(p.spec.Volumes, areas) {
+		// A declared volume without its area: never start without it.
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonVolumeUnavailable}}
+		return
+	}
 	if err := r.makeRoom(p); err != nil {
 		w.reply <- ensureResult{release: noop, err: err}
 		return
 	}
 	spec := instanceSpec(p.spec, key, env)
 	c := &ctr{id: iid, parent: id, key: key, spec: spec, state: StateStopped, since: r.clk.Now(), lastUsed: r.clk.Now()}
-	if len(areas) > 0 && r.o.AreasDir != "" && p.spec.WorkloadType == WorkloadTypeAgent {
+	if len(areas) > 0 {
 		c.areaSpecs = areas
 		c.areaWait = r.claimAreaDir(iid)
 	}
 	r.ctrs[iid] = c
 	r.logs.configure(iid, spec.Secrets, spec.RegistryAuth)
 	r.ensure(iid, w)
+}
+
+// instanceAreasFor is what an instance of definition def is created with of
+// the areas its request carried: nothing without an areas directory; an
+// agent's instance every area; any other per-user instance (an MCP server)
+// its volumes only.
+func instanceAreasFor(def ContainerSpec, areas []InstanceArea, haveDir bool) []InstanceArea {
+	if !haveDir || len(areas) == 0 {
+		return nil
+	}
+	if def.WorkloadType == WorkloadTypeAgent {
+		return areas
+	}
+	return volumeEntries(areas)
+}
+
+// volumeEntries are the volume entries of areas (nil without one): all an
+// MCP server's instance takes from X-OP-Instance-Areas.
+func volumeEntries(areas []InstanceArea) []InstanceArea {
+	var out []InstanceArea
+	for _, a := range areas {
+		if a.Kind == AreaKindVolume {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // instanceStopping reports whether instance c is on its way out: removed, or
@@ -174,6 +208,9 @@ func instanceSpec(def ContainerSpec, key string, env map[string]string) Containe
 	s.ID = InstanceID(def.ID, key)
 	s.Name = def.Name + "-u-" + key
 	s.Mode, s.AdminState, s.PerUser = modeOnDemand, "", false
+	// The instance's volumes are its own areas (X-OP-Instance-Areas), never
+	// the definition's settings-only entries.
+	s.Volumes = nil
 	s.Env = make(map[string]string, len(def.Env))
 	for k, v := range def.Env {
 		s.Env[k] = v

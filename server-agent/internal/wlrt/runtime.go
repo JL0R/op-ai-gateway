@@ -123,6 +123,9 @@ type dockerAPI interface {
 	Restart(ctx context.Context, id string, grace time.Duration) error
 	Stats(ctx context.Context, id string) (docker.Stats, error)
 	RemoveImage(ctx context.Context, ref string) error
+	Pause(ctx context.Context, id string) error
+	Unpause(ctx context.Context, id string) error
+	Exec(ctx context.Context, id string, cmd []string) (int, error)
 }
 
 // timer and clock let a test drive every runtime timer.
@@ -563,6 +566,9 @@ func (r *Runtime) apply(doc Document) {
 		c.removed = false
 		c.spec = s
 		r.logs.configure(s.ID, s.Secrets, s.RegistryAuth)
+		if len(s.Volumes) > 0 && !s.PerUser {
+			r.keepAreaDir(s.ID) // its volumes' working copies are still wanted
+		}
 	}
 	for id, c := range r.ctrs {
 		if c.parent != "" {

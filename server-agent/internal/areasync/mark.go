@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package areasync
+
+import (
+	"context"
+	"op-ai-server-agent/internal/areaclient"
+)
+
+// Mark puts a snapshot mark of kind (areaclient.SnapshotAuto or
+// SnapshotNamed) and consistency state (SnapshotClean, SnapshotPaused or
+// SnapshotTorn) at the area's head, under the copy's lease epoch, and returns
+// the marked seq. An empty area (head 0) gets no mark: the answer is 0 and
+// nil. Only an exclusive area takes marks (areaclient.ErrNotExclusive
+// otherwise), and only from the current lease holder (ErrFenced).
+//
+// The head is read right before the mark: called after a Push of the only
+// writer, it is that push's last append. The caller marks a pushed seq before
+// it starts the next append, so a compaction planned meanwhile sees the mark
+// below a head that no longer moves.
+func (c *Copy) Mark(ctx context.Context, kind, state string) (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.begin(); err != nil {
+		return 0, err
+	}
+	var seq uint64
+	err := c.refreshTree(ctx)
+	if err == nil && c.tree != nil {
+		seq = c.tree.Seq
+	}
+	if err == nil && seq > 0 {
+		m := areaclient.Snapshot{Seq: seq, Kind: kind, State: state}
+		err = c.do(ctx, func(cl *areaclient.Client) error { return cl.PutSnapshot(ctx, m, c.epoch()) })
+	}
+	c.finish(err, nil)
+	if err != nil {
+		return 0, err
+	}
+	return seq, nil
+}

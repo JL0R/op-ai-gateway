@@ -317,6 +317,8 @@ func areaDisplayName(scope string) string {
 		return "Chat files"
 	case AreaScopeState:
 		return "Agent state"
+	case AreaScopeVolume:
+		return "Workload volume"
 	}
 	return "User files"
 }

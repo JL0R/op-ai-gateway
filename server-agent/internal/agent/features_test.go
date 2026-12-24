@@ -959,9 +959,9 @@ func TestMirrorFeaturesDeclaredOnlyWhenConfigured(t *testing.T) {
 		cfg  config.Config
 		want []string
 	}{
-		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient, FeatureMirrorCacheList, FeatureMirrorOCIPorts, FeatureMirrorSync, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaSync)},
-		"serve only":  {serveOnly, without(FeatureMirrorClient, FeatureMirrorOCIPorts, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaSync)},
-		"client only": {clientOnly, without(FeatureMirrorServe, FeatureMirrorCacheList, FeatureMirrorSync, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaSync)},
+		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient, FeatureMirrorCacheList, FeatureMirrorOCIPorts, FeatureMirrorSync, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaSync, FeatureWorkloadVolumes)},
+		"serve only":  {serveOnly, without(FeatureMirrorClient, FeatureMirrorOCIPorts, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaSync, FeatureWorkloadVolumes)},
+		"client only": {clientOnly, without(FeatureMirrorServe, FeatureMirrorCacheList, FeatureMirrorSync, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaSync, FeatureWorkloadVolumes)},
 		"both":        {mirrorBothConfig(), FeatureNames()},
 	} {
 		if got := declared(tc.cfg); !slices.Equal(got, tc.want) {
@@ -1408,5 +1408,36 @@ func TestAreaSyncFeatureNeedsAreasDir(t *testing.T) {
 	}
 	if Version != "0.41.0" {
 		t.Errorf("Version = %q", Version)
+	}
+}
+
+// TestWorkloadVolumesFeatureFollowsAreaSync pins workload_volumes: its wire
+// literal, its Since (0.41.0) and that it is declared exactly where
+// area_sync is (the workload areas directory, never on Windows).
+func TestWorkloadVolumesFeatureFollowsAreaSync(t *testing.T) {
+	if FeatureWorkloadVolumes != "workload_volumes" {
+		t.Fatalf("FeatureWorkloadVolumes = %q", FeatureWorkloadVolumes)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureWorkloadVolumes })
+	if i < 0 || Features[i].Since != "0.41.0" {
+		t.Fatalf("registry entry = %d", i)
+	}
+	for bits := range 32 {
+		got := declaredFeatureNames(bits&1 != 0, bits&2 != 0, bits&4 != 0, bits&8 != 0, bits&16 != 0)
+		if slices.Contains(got, FeatureWorkloadVolumes) != slices.Contains(got, FeatureAreaSync) {
+			t.Errorf("bits %d: workload_volumes and area_sync disagree: %v", bits, got)
+		}
+	}
+	has := func(cfg config.Config) bool {
+		return bytes.Contains(capabilitiesJSON(cfg), []byte(`"workload_volumes"`))
+	}
+	if has(config.Config{StorageAreasDir: "/srv/areas"}) || !has(config.Config{WorkloadAreasDir: "/srv/work"}) {
+		t.Error("workload_volumes does not follow the workload areas dir")
+	}
+	prev := capabilitiesGOOS
+	capabilitiesGOOS = "windows"
+	t.Cleanup(func() { capabilitiesGOOS = prev })
+	if has(config.Config{WorkloadAreasDir: `C:\op\work`}) {
+		t.Error("a Windows agent declares workload_volumes")
 	}
 }

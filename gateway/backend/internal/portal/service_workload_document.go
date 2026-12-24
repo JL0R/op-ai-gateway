@@ -61,6 +61,9 @@ type AgentWorkloadContainerDTO struct {
 	Transport    string `json:"transport"`
 	PerUser      bool   `json:"per_user"`
 	MaxInstances int    `json:"max_instances"`
+	// Volumes are the container's persistent volumes (documentVolumes);
+	// omitted when it has none. Part of SpecHash (settings and area id).
+	Volumes []AgentWorkloadVolumeDTO `json:"volumes,omitempty"`
 	// credentialEnvs is a per_user server's credential declarations as sorted
 	// "name=env" pairs. It is not sent (the agent learns the values from the
 	// request that creates an instance) but is part of SpecHash: a field
@@ -370,7 +373,10 @@ func workloadSpecHash(c AgentWorkloadContainerDTO) string {
 		PerUser        bool     `json:"per_user,omitempty"`
 		MaxInstances   int      `json:"max_instances,omitempty"`
 		CredentialEnvs []string `json:"credential_envs,omitempty"`
-	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, typeInHash(c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances), perUserCredentialEnvs(c)})
+		// Volumes count only when there are any, so a container without
+		// volumes keeps the hash it had before they existed.
+		Volumes []volumeHashEntry `json:"volumes,omitempty"`
+	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, typeInHash(c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances), perUserCredentialEnvs(c), volumesInHash(c.Volumes)})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
@@ -410,6 +416,12 @@ func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.Workload
 		if err := s.applyMcpFields(ctx, c, &entry); err != nil {
 			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: mcp settings: %w", c.ID, err)
 		}
+	}
+	if len(c.Volumes) > 0 {
+		if entry.Volumes, err = s.documentVolumes(ctx, c, entry.PerUser); err != nil {
+			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: volumes: %w", c.ID, err)
+		}
+		entry.SpecHash = workloadSpecHash(entry)
 	}
 	return entry, nil
 }
@@ -470,6 +482,14 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 	return dto
 }
 
+// budgetContainerEntry is c's document entry for the budget: the entry with
+// its volumes at their largest (budgetVolumes).
+func budgetContainerEntry(c routing.WorkloadContainer, secrets map[string]string, registry string) AgentWorkloadContainerDTO {
+	e := workloadContainerEntry(c, secrets, registry)
+	e.Volumes = budgetVolumes(c)
+	return e
+}
+
 // openForBudget opens a sealed value for the document budget. A value that
 // cannot be opened counts in its sealed form: the derivation itself fails on
 // it, and a write that repairs it must not be refused because of it.
@@ -518,14 +538,14 @@ func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID stri
 		if err != nil {
 			return err
 		}
-		doc.Containers = append(doc.Containers, workloadContainerEntry(c, sec, s.openForBudget(c.RegistryAuth)))
+		doc.Containers = append(doc.Containers, budgetContainerEntry(c, sec, s.openForBudget(c.RegistryAuth)))
 	}
 	if secrets == nil {
 		if secrets, err = s.budgetSecrets(ctx, next.ID); err != nil {
 			return err
 		}
 	}
-	doc.Containers = append(doc.Containers, workloadContainerEntry(next, secrets, s.openForBudget(next.RegistryAuth)))
+	doc.Containers = append(doc.Containers, budgetContainerEntry(next, secrets, s.openForBudget(next.RegistryAuth)))
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return err

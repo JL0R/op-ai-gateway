@@ -323,6 +323,15 @@ var (
 	ErrContainerNotFound                = errors.New("container.not_found")
 	ErrContainerDaysInvalid             = errors.New("container.days_invalid")
 	ErrContainerDocumentTooLarge        = errors.New("container.document_too_large")
+	// ErrWorkloadVolumeInvalid is a volume declaration the agent would refuse
+	// (a bad name or mount path, a duplicate, a bad interval or pre_snapshot
+	// command, a volume on an agent definition); 400.
+	ErrWorkloadVolumeInvalid = errors.New("workload.volume_invalid")
+	// ErrWorkloadVolumesUnavailable is a definition with volumes saved while
+	// they cannot run: the files or storage module is off, or the server's
+	// agent does not declare workload_volumes (no workload areas directory,
+	// Windows, an older agent); 409.
+	ErrWorkloadVolumesUnavailable = errors.New("workload.volumes_unavailable")
 
 	// ErrVendorSubscriptionsDisabled refuses creating or connecting a
 	// SUBSCRIPTION vendor account while the vendor_subscriptions_enabled setting

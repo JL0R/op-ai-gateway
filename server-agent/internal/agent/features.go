@@ -760,6 +760,20 @@ var Features = []Feature{
 	//
 	// Since is 0.41.0 (the file areas phases 2-5 bump).
 	{Name: FeatureAreaSync, Since: sinceAreaSync},
+	// workload_volumes: a workload container (or per-user instance) may
+	// carry volumes, each an exclusive file area: the agent takes the
+	// area's lease (holder from the document or the X-OP-Instance-Areas
+	// volume entry), restores the area into a working copy under
+	// workload_areas_dir, bind-mounts it read-write at the volume's
+	// mount_path, snapshots it every sync_interval_seconds (pre_snapshot
+	// command, docker pause around a staging copy unless pause is false,
+	// push from the staging copy, an auto mark paused or torn) and on stop
+	// pushes the last changes, marks them clean and releases the lease. A
+	// lease lost to its TTL stops the container (volume_lease_lost).
+	// Declared exactly like area_sync (the same capabilities bit).
+	//
+	// Since is 0.41.0 (the file areas phases 2-5 bump).
+	{Name: FeatureWorkloadVolumes, Since: sinceAreaSync},
 }
 
 // FeatureAreaStore names the area_store feature (see its registry entry).
@@ -767,6 +781,10 @@ const FeatureAreaStore = "area_store"
 
 // FeatureAreaSync names the area_sync feature (see its registry entry).
 const FeatureAreaSync = "area_sync"
+
+// FeatureWorkloadVolumes names the workload_volumes feature (see its
+// registry entry).
+const FeatureWorkloadVolumes = "workload_volumes"
 
 // FeatureStorageVersions names the storage_versions feature (see its
 // registry entry): versioned models, binary variants and platforms.
@@ -915,14 +933,15 @@ func FeatureNames() []string {
 // not configured: mirror_serve, mirror_cache_list and mirror_sync without
 // the serve role, mirror_client and mirror_oci_ports without the client
 // role, install_dedup_hardlinks without the local opt-in, area_store without
-// storage_areas_dir, area_sync without workload_areas_dir. Every other
+// storage_areas_dir, area_sync and workload_volumes without
+// workload_areas_dir. Every other
 // registry entry is declared unconditionally.
 func declaredFeatureNames(serve, client, dedup, areas, workloadAreas bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
 		serveOnly := name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync
 		clientOnly := name == FeatureMirrorClient || name == FeatureMirrorOCIPorts
 		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup) ||
-			(name == FeatureAreaStore && !areas) || (name == FeatureAreaSync && !workloadAreas)
+			(name == FeatureAreaStore && !areas) || ((name == FeatureAreaSync || name == FeatureWorkloadVolumes) && !workloadAreas)
 	})
 }
 
@@ -932,7 +951,8 @@ func declaredFeatureNames(serve, client, dedup, areas, workloadAreas bool) []str
 // (mirror_serve, mirror_cache_list and mirror_sync with the serve role,
 // mirror_client and mirror_oci_ports with the client role,
 // install_dedup_hardlinks with the hardlink opt-in, area_store with the
-// areas directory, area_sync with the workload areas directory) are
+// areas directory, area_sync and workload_volumes with the workload areas
+// directory) are
 // declared, so
 // there is one template per combination (index capabilitiesIndex), each
 // identical for the whole process lifetime, and nothing per-sample about

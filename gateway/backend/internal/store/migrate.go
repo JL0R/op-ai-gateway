@@ -201,6 +201,7 @@ var migrations = []migration{
 	{version: 165, name: "chats_project", up: migration165Up},
 	{version: 166, name: "agent_templates_sync", up: migration166Up},
 	{version: 167, name: "file_area_retention", up: migration167Up},
+	{version: 168, name: "workload_container_volumes", up: migration168Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7171,4 +7172,12 @@ func migration167Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration168Up gives a workload container definition its persistent
+// volumes (spec §6.6): volumes, the JSON array of {name, mount_path, pause,
+// pre_snapshot, sync_interval_seconds}. Existing definitions get the empty
+// array. addColumnIfMissing keeps the migration re-runnable.
+func migration168Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "workload_containers", "volumes text not null default '[]'")
 }

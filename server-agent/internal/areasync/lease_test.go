@@ -332,6 +332,7 @@ type scriptedLeaser struct {
 	renewErr   error
 	acquireErr error // for every acquire after the first
 	leaseErr   error
+	leaseEpoch uint64 // the epoch Lease reports
 	acquires   int
 	released   bool
 	// hangRenew, when set, makes every renew signal it and block until its
@@ -386,5 +387,5 @@ func (s *scriptedLeaser) Release(context.Context, uint64) error {
 func (s *scriptedLeaser) Lease(context.Context) (areaclient.Lease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return areaclient.Lease{}, s.leaseErr
+	return areaclient.Lease{Epoch: s.leaseEpoch}, s.leaseErr
 }

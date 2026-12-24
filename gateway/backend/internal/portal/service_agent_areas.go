@@ -72,6 +72,12 @@ type InstanceAreaDTO struct {
 	Kind        string `json:"kind,omitempty"`
 	MountPath   string `json:"mount_path,omitempty"`
 	LeaseHolder string `json:"lease_holder,omitempty"`
+	// A volume of a per-user instance (Kind AgentAreaKindVolume, spec §6.6)
+	// also names the volume, whether its snapshots pause the container and
+	// the command run in the container before each.
+	VolumeName  string   `json:"volume_name,omitempty"`
+	Pause       bool     `json:"pause,omitempty"`
+	PreSnapshot []string `json:"pre_snapshot,omitempty"`
 }
 
 // AgentAreaKindState is the kind of an agent session's state area in
@@ -291,34 +297,7 @@ func (s *Service) agentSessionStateArea(ctx context.Context, sess routing.AgentS
 // quota) when there is none. It runs as the system: the area belongs to the
 // session, never to a caller, and no caller-facing route resolves it.
 func (s *Service) ensureAgentStateArea(ctx context.Context, sessionID string) (store.FileArea, bool, error) {
-	live, err := s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerSession, sessionID, AreaScopeState, "")
-	if err == nil {
-		return live, false, nil
-	}
-	if !errors.Is(err, storeerr.ErrNotFound) {
-		return store.FileArea{}, false, err
-	}
-	settings, err := s.FilesSettings(ctx)
-	if err != nil {
-		return store.FileArea{}, false, err
-	}
-	srv, err := s.placementServer(ctx, settings)
-	if err != nil {
-		return store.FileArea{}, false, err
-	}
-	area, secret, err := s.newAreaRows(AreaOwnerSession, sessionID, AreaScopeState, "", srv.ID, settings.UserAreaQuotaBytes)
-	if err != nil {
-		return store.FileArea{}, false, err
-	}
-	area.Mode = AreaModeExclusive
-	if err := s.fileAreas.CreateFileArea(ctx, area, secret); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			live, err := s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerSession, sessionID, AreaScopeState, "")
-			return live, false, err
-		}
-		return store.FileArea{}, false, err
-	}
-	return area, true, nil
+	return s.ensureExclusiveArea(ctx, AreaOwnerSession, sessionID, AreaScopeState, "")
 }
 
 // AgentSessionHasStateArea reports whether session sessionID, started with

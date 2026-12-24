@@ -64,9 +64,44 @@ type WorkloadContainer struct {
 	StartupTimeoutSeconds int
 	RegistryAuth          string
 	WorkloadType          string
-	CreatedBy             string
-	CreatedAt             time.Time
-	UpdatedAt             time.Time
+	// Volumes are the container's persistent volumes (exclusive file
+	// areas, spec §6.6); never nil once read from a store.
+	Volumes   []WorkloadVolume
+	CreatedBy string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// WorkloadVolume is one persistent volume of a container definition: an
+// exclusive file area (owner_kind workload, scope volume, scope_ref Name)
+// mounted read-write at MountPath. Every SyncIntervalSeconds the agent runs
+// PreSnapshot in the container (when set), pauses the container around a
+// local staging copy unless Pause is false, and pushes from the staging
+// copy. Name matches ^[a-z0-9][a-z0-9_-]{0,62}$ and is unique per
+// container; MountPath is absolute, clean, not / and not below /proc, /sys
+// or /dev.
+type WorkloadVolume struct {
+	Name                string   `json:"name"`
+	MountPath           string   `json:"mount_path"`
+	Pause               bool     `json:"pause"`
+	PreSnapshot         []string `json:"pre_snapshot"`
+	SyncIntervalSeconds int      `json:"sync_interval_seconds"`
+}
+
+// Defaults of a volume: paused snapshots every 60 seconds.
+const (
+	DefaultWorkloadVolumeIntervalSeconds = 60
+)
+
+// CopyWorkloadVolumes is a deep copy of vs (never nil; an empty
+// PreSnapshot becomes nil, as every store reads it).
+func CopyWorkloadVolumes(vs []WorkloadVolume) []WorkloadVolume {
+	out := make([]WorkloadVolume, len(vs))
+	for i, v := range vs {
+		v.PreSnapshot = append([]string(nil), v.PreSnapshot...)
+		out[i] = v
+	}
+	return out
 }
 
 // WorkloadContainerSecret is one secret env value of a container; Value is

@@ -37,6 +37,8 @@ var workloadContainerErrRows = []errRow{
 	{err: portal.ErrContainerActionInvalid, status: http.StatusBadRequest, code: "container.action_invalid", msg: "action must be start, stop or reset"},
 	{err: portal.ErrContainerDocumentTooLarge, status: http.StatusBadRequest, code: "container.document_too_large", msg: "a value is too large (a secret at most 64 KiB, an environment value 32 KiB, all arguments together 32 KiB, the registry credential 16 KiB) or the server's workload document would exceed 768 KiB"},
 	{err: portal.ErrContainerDaysInvalid, status: http.StatusBadRequest, code: "container.days_invalid", msg: "days must be a whole number between 1 and 90"},
+	{err: portal.ErrWorkloadVolumeInvalid, status: http.StatusBadRequest, code: "workload.volume_invalid", msg: "a volume needs a name of 1 to 63 lowercase letters, digits, underscores or hyphens (unique in the container), an absolute clean mount path that is not / and not below /proc, /sys or /dev and does not nest in another volume's, a sync interval of 10 to 86400 seconds and a pre_snapshot command of at most 64 arguments (16 KiB together, no control characters but tab and newline); at most 16 volumes, none on an agent definition"},
+	{err: portal.ErrWorkloadVolumesUnavailable, status: http.StatusConflict, code: "workload.volumes_unavailable", msg: "volumes need the files and storage modules and a server whose agent declares workload_volumes (a workload areas directory, not Windows)"},
 	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: codeContainerNotFound, msg: msgContainerNotFound},
 	{err: portal.ErrResourceGroupNotFound, status: http.StatusNotFound, code: portal.CodeResourceGroupNotFound, msg: msgResourceGroupNotFound},
 }

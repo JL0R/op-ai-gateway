@@ -107,6 +107,10 @@ type Spec struct {
 	// Owner, when set, is given every file, directory and link the copy
 	// creates in the working tree (best effort: a failed chown is ignored).
 	Owner *Owner
+	// NoDefaultIgnores drops the default ignore list (node_modules/, dist/,
+	// ...): a workload volume syncs every file its container writes, only
+	// an .opignore in it keeps something local.
+	NoDefaultIgnores bool
 }
 
 // Owner is the numeric owner of the working tree's entries.
@@ -242,7 +246,7 @@ func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
 		_ = base.Close()
 		return nil, err
 	}
-	c.ign.Store(newIgnorer(nil, s.Exclude))
+	c.ign.Store(newIgnorerWith(nil, s.Exclude, !s.NoDefaultIgnores))
 	c.loadIgnorer()
 	c.sweepLeftovers()
 	c.syncDirs()
@@ -460,7 +464,7 @@ func (c *Copy) loadIgnorer() {
 	if !ok {
 		data = nil
 	}
-	c.ign.Store(newIgnorer(data, c.spec.Exclude))
+	c.ign.Store(newIgnorerWith(data, c.spec.Exclude, !c.spec.NoDefaultIgnores))
 }
 
 // own gives the working-tree entry rel the copy's Owner (best effort).

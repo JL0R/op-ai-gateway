@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log/slog"
+	"op-ai-gateway/internal/mcpconf"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
+	"op-ai-gateway/internal/storeerr"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// The persistent volumes of workload containers (spec §6.6): each volume is
+// an exclusive file area owned by the instance it belongs to -- owner_kind
+// workload, owner_id the container id (a single-instance definition) or
+// "<container id>/<instance key>" (one instance of a per_user MCP server),
+// scope volume, scope_ref the volume name. The ServerAgent takes the area's
+// lease (holder "<workload server id>/<owner id>", the same across an agent
+// restart), restores it into a working copy, mounts it at the volume's
+// mount_path and snapshots it every sync_interval_seconds. The areas outlive
+// restarts and spec changes (a volume removed from the definition and added
+// back finds its data again); the sweep soft-deletes one whose container is
+// gone or whose per-user instance key no user has any more.
+const (
+	AreaOwnerWorkload = "workload"
+	AreaScopeVolume   = "volume"
+	// AgentAreaKindVolume is the kind of a volume entry in
+	// X-OP-Instance-Areas (server-agent wlrt.AreaKindVolume).
+	AgentAreaKindVolume = "volume"
+	// AgentFeatureWorkloadVolumes is the feature a workload ServerAgent
+	// declares when it runs volumes (declared exactly with area_sync).
+	AgentFeatureWorkloadVolumes = "workload_volumes"
+
+	maxWorkloadVolumes        = 16
+	maxVolumePreSnapshotArgs  = 64
+	maxVolumePreSnapshotBytes = 16 << 10
+	minVolumeIntervalSeconds  = 10
+	maxVolumeIntervalSeconds  = 86400
+	maxVolumeMountPathBytes   = 1024
+	volumeWriterPrefix        = "volume "
+)
+
+var volumeNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+// WorkloadVolumeRequest is one volume of a container request. Pause is nil
+// for the default (true); SyncIntervalSeconds 0 for the default (60).
+type WorkloadVolumeRequest struct {
+	Name                string   `json:"name"`
+	MountPath           string   `json:"mount_path"`
+	Pause               *bool    `json:"pause"`
+	PreSnapshot         []string `json:"pre_snapshot"`
+	SyncIntervalSeconds int      `json:"sync_interval_seconds"`
+}
+
+// WorkloadVolumeDTO is one volume of a container definition as the portal
+// shows it (PreSnapshot never null).
+type WorkloadVolumeDTO struct {
+	Name                string   `json:"name"`
+	MountPath           string   `json:"mount_path"`
+	Pause               bool     `json:"pause"`
+	PreSnapshot         []string `json:"pre_snapshot"`
+	SyncIntervalSeconds int      `json:"sync_interval_seconds"`
+}
+
+func workloadVolumeDTOs(vs []routing.WorkloadVolume) []WorkloadVolumeDTO {
+	out := make([]WorkloadVolumeDTO, 0, len(vs))
+	for _, v := range vs {
+		out = append(out, WorkloadVolumeDTO{
+			Name: v.Name, MountPath: v.MountPath, Pause: v.Pause,
+			PreSnapshot: append([]string{}, v.PreSnapshot...), SyncIntervalSeconds: v.SyncIntervalSeconds,
+		})
+	}
+	return out
+}
+
+// AgentWorkloadVolumeDTO is one volume of a document container (server-agent
+// wlrt.VolumeSpec, same JSON names). The area fields are set only for a
+// single-instance container whose volume can run (files on, the agent
+// declares workload_volumes): the agent refuses to start a container with a
+// volume that lacks them (volume_unavailable). A per_user container's
+// entries never carry them; each instance gets its own in
+// X-OP-Instance-Areas. DEK and Secret are plaintext; the String, GoString
+// and LogValue forms redact them.
+type AgentWorkloadVolumeDTO struct {
+	Name                string          `json:"name"`
+	MountPath           string          `json:"mount_path"`
+	Pause               bool            `json:"pause"`
+	PreSnapshot         []string        `json:"pre_snapshot,omitempty"`
+	SyncIntervalSeconds int             `json:"sync_interval_seconds"`
+	AreaID              string          `json:"area_id,omitempty"`
+	DEK                 string          `json:"dek,omitempty"`
+	Secret              string          `json:"secret,omitempty"`
+	Targets             []AreaTargetDTO `json:"targets,omitempty"`
+	RelayURL            string          `json:"relay_url,omitempty"`
+	LeaseHolder         string          `json:"lease_holder,omitempty"`
+}
+
+type plainWorkloadVolume AgentWorkloadVolumeDTO // no methods: avoids recursion in String
+
+func (v AgentWorkloadVolumeDTO) redacted() plainWorkloadVolume {
+	p := plainWorkloadVolume(v)
+	if p.DEK != "" {
+		p.DEK = "[redacted]"
+	}
+	if p.Secret != "" {
+		p.Secret = "[redacted]"
+	}
+	return p
+}
+
+// String redacts DEK and Secret for %v, %+v and %s.
+func (v AgentWorkloadVolumeDTO) String() string { return fmt.Sprintf("%+v", v.redacted()) }
+
+// GoString redacts DEK and Secret for %#v.
+func (v AgentWorkloadVolumeDTO) GoString() string { return fmt.Sprintf("%#v", v.redacted()) }
+
+// LogValue redacts DEK and Secret for slog.
+func (v AgentWorkloadVolumeDTO) LogValue() slog.Value { return slog.StringValue(v.String()) }
+
+// normalizeWorkloadVolumes checks a request's volumes and returns them as
+// stored, defaults applied. Every refusal is ErrWorkloadVolumeInvalid.
+func normalizeWorkloadVolumes(reqs []WorkloadVolumeRequest, workloadType string) ([]routing.WorkloadVolume, error) {
+	if len(reqs) == 0 {
+		return []routing.WorkloadVolume{}, nil
+	}
+	if workloadType == routing.WorkloadTypeAgent || len(reqs) > maxWorkloadVolumes {
+		return nil, ErrWorkloadVolumeInvalid
+	}
+	out := make([]routing.WorkloadVolume, 0, len(reqs))
+	for _, r := range reqs {
+		v := routing.WorkloadVolume{
+			Name: r.Name, MountPath: r.MountPath, Pause: r.Pause == nil || *r.Pause,
+			SyncIntervalSeconds: r.SyncIntervalSeconds,
+		}
+		if len(r.PreSnapshot) > 0 {
+			v.PreSnapshot = append([]string(nil), r.PreSnapshot...)
+		}
+		if v.SyncIntervalSeconds == 0 {
+			v.SyncIntervalSeconds = routing.DefaultWorkloadVolumeIntervalSeconds
+		}
+		if !volumeNamePattern.MatchString(v.Name) || !validVolumeMountPath(v.MountPath) || !validVolumePreSnapshot(v.PreSnapshot) ||
+			v.SyncIntervalSeconds < minVolumeIntervalSeconds || v.SyncIntervalSeconds > maxVolumeIntervalSeconds {
+			return nil, ErrWorkloadVolumeInvalid
+		}
+		for _, o := range out {
+			if o.Name == v.Name || pathsNest(o.MountPath, v.MountPath) {
+				return nil, ErrWorkloadVolumeInvalid
+			}
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+// validVolumeMountPath mirrors the agent (wlrt.validVolumeMount): absolute,
+// clean, not /, no control character or backslash, not in /proc, /sys or
+// /dev.
+func validVolumeMountPath(p string) bool {
+	if len(p) < 2 || len(p) > maxVolumeMountPathBytes || p[0] != '/' || path.Clean(p) != p {
+		return false
+	}
+	for _, c := range p {
+		if c < 0x20 || c == 0x7f || c == '\\' {
+			return false
+		}
+	}
+	for _, reserved := range []string{"/proc", "/sys", "/dev"} {
+		if p == reserved || strings.HasPrefix(p, reserved+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+// validVolumePreSnapshot mirrors the agent (wlrt.validPreSnapshot): at most
+// maxVolumePreSnapshotArgs arguments of maxVolumePreSnapshotBytes together,
+// a non-empty program, no control character but tab and newline.
+func validVolumePreSnapshot(cmd []string) bool {
+	if len(cmd) > maxVolumePreSnapshotArgs || len(cmd) > 0 && cmd[0] == "" {
+		return false
+	}
+	total := 0
+	for _, a := range cmd {
+		total += len(a)
+		for _, c := range a {
+			if c < 0x20 && c != '\t' && c != '\n' || c == 0x7f {
+				return false
+			}
+		}
+	}
+	return total <= maxVolumePreSnapshotBytes
+}
+
+// pathsNest reports whether a and b are the same path or one lies below the
+// other.
+func pathsNest(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+// checkWorkloadVolumesAvailable refuses volumes that could not run on
+// serverID (ErrWorkloadVolumesUnavailable): the files or storage module is
+// off, the area key is not usable, or the server's agent does not declare
+// workload_volumes. No volumes are always fine.
+func (s *Service) checkWorkloadVolumesAvailable(ctx context.Context, serverID string, vs []routing.WorkloadVolume) error {
+	if len(vs) == 0 {
+		return nil
+	}
+	if s.areasReady(ctx) != nil || !s.agentHas(serverID, AgentFeatureWorkloadVolumes) {
+		return ErrWorkloadVolumesUnavailable
+	}
+	return nil
+}
+
+// workloadVolumeOwner is the owner id of an instance's volumes: the
+// container id, plus "/<instance key>" for a per-user instance.
+func workloadVolumeOwner(containerID, instanceKey string) string {
+	if instanceKey == "" {
+		return containerID
+	}
+	return containerID + "/" + instanceKey
+}
+
+// workloadAreaPrincipal is the principal of a volume owner's area secrets.
+func workloadAreaPrincipal(ownerID string) string { return AreaPrincipalWorkloadPrefix + ownerID }
+
+// volumesRunnable reports whether the volumes of a container on serverID can
+// get their areas: files usable and the agent declares workload_volumes.
+func (s *Service) volumesRunnable(ctx context.Context, serverID string) bool {
+	return s.fileAreas != nil && s.routes != nil && s.areasReady(ctx) == nil && s.agentHas(serverID, AgentFeatureWorkloadVolumes)
+}
+
+// volumeArea is one ensured volume area with the owner's secret of it.
+type volumeArea struct {
+	area   store.FileArea
+	dek    string // base64
+	secret string
+}
+
+// ensureVolumeArea returns the live area of ownerID's volume name, creating
+// it (exclusive, on the default storage server, with the user quota) when
+// there is none, and ownerID's rw secret of it. changed reports a written
+// row (the storage server's document must follow). It runs as the system:
+// the area belongs to the workload instance, never to a caller.
+func (s *Service) ensureVolumeArea(ctx context.Context, ownerID, name string) (volumeArea, bool, error) {
+	area, created, err := s.ensureExclusiveArea(ctx, AreaOwnerWorkload, ownerID, AreaScopeVolume, name)
+	if err != nil {
+		return volumeArea{}, false, err
+	}
+	dek, err := s.areaDEK(area.DEKSealed)
+	if err != nil {
+		return volumeArea{}, false, err
+	}
+	secret, changed, err := s.agentSessionSecret(ctx, area.ID, workloadAreaPrincipal(ownerID), AreaAccessRW)
+	if err != nil {
+		return volumeArea{}, false, err
+	}
+	return volumeArea{area: area, dek: base64.StdEncoding.EncodeToString(dek), secret: secret}, created || changed, nil
+}
+
+// ensureExclusiveArea returns the live exclusive area of
+// ownerKind/ownerID/scope/scopeRef, creating it on the default storage
+// server with the user quota when there is none (a concurrent creation is
+// read back).
+func (s *Service) ensureExclusiveArea(ctx context.Context, ownerKind, ownerID, scope, scopeRef string) (store.FileArea, bool, error) {
+	live, err := s.fileAreas.LiveFileAreaFor(ctx, ownerKind, ownerID, scope, scopeRef)
+	if err == nil {
+		return live, false, nil
+	}
+	if !errors.Is(err, storeerr.ErrNotFound) {
+		return store.FileArea{}, false, err
+	}
+	settings, err := s.FilesSettings(ctx)
+	if err != nil {
+		return store.FileArea{}, false, err
+	}
+	srv, err := s.placementServer(ctx, settings)
+	if err != nil {
+		return store.FileArea{}, false, err
+	}
+	area, secret, err := s.newAreaRows(ownerKind, ownerID, scope, scopeRef, srv.ID, settings.UserAreaQuotaBytes)
+	if err != nil {
+		return store.FileArea{}, false, err
+	}
+	area.Mode = AreaModeExclusive
+	if err := s.fileAreas.CreateFileArea(ctx, area, secret); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			live, err := s.fileAreas.LiveFileAreaFor(ctx, ownerKind, ownerID, scope, scopeRef)
+			return live, false, err
+		}
+		return store.FileArea{}, false, err
+	}
+	return area, true, nil
+}
+
+// volumeAreaUnavailable reports an error that means the volume cannot get
+// an area now (no storage server for areas, the module or the key off) as
+// opposed to a failed read.
+func volumeAreaUnavailable(err error) bool {
+	return errors.Is(err, ErrFilesNoStorageServer) || errors.Is(err, ErrFilesModuleDisabled) ||
+		errors.Is(err, ErrStorageModuleDisabled) || errors.Is(err, ErrFilesKeyRequired)
+}
+
+// documentVolumes is the document entries of c's volumes. A single-instance
+// container whose volumes can run gets each volume's area, secret, targets
+// and lease holder; a per_user one (each instance gets its own volumes) and
+// one whose volumes cannot run get the settings only, which the agent
+// refuses to start with (volume_unavailable). A volume area that cannot be
+// placed (no storage server for areas) is left out like that and logged; a
+// failed read fails the document.
+func (s *Service) documentVolumes(ctx context.Context, c routing.WorkloadContainer, perUser bool) ([]AgentWorkloadVolumeDTO, error) {
+	if len(c.Volumes) == 0 {
+		return nil, nil
+	}
+	out := make([]AgentWorkloadVolumeDTO, 0, len(c.Volumes))
+	for _, v := range c.Volumes {
+		out = append(out, AgentWorkloadVolumeDTO{
+			Name: v.Name, MountPath: v.MountPath, Pause: v.Pause,
+			PreSnapshot: append([]string(nil), v.PreSnapshot...), SyncIntervalSeconds: v.SyncIntervalSeconds,
+		})
+	}
+	if perUser || !s.volumesRunnable(ctx, c.ServerID) {
+		return out, nil
+	}
+	workload, err := s.routes.AIServerByID(ctx, c.ServerID)
+	if err != nil {
+		return nil, err
+	}
+	changed := map[string]bool{}
+	defer func() {
+		for serverID := range changed {
+			s.transferDocumentChanged(serverID)
+		}
+	}()
+	targets := map[string][]AreaTargetDTO{}
+	owner := workloadVolumeOwner(c.ID, "")
+	for i := range out {
+		va, didChange, err := s.ensureVolumeArea(ctx, owner, out[i].Name)
+		if volumeAreaUnavailable(err) {
+			slog.Warn("workload volume: no area can be placed; the container does not start", "container_id", c.ID, "volume", out[i].Name, "error", err)
+			return stripVolumeAreas(out), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if didChange {
+			changed[va.area.StorageServerID] = true
+		}
+		if _, ok := targets[va.area.StorageServerID]; !ok {
+			if targets[va.area.StorageServerID], err = s.agentAreaTargets(ctx, va.area.StorageServerID, workload); err != nil {
+				return nil, err
+			}
+		}
+		out[i].AreaID, out[i].DEK, out[i].Secret = va.area.ID, va.dek, va.secret
+		out[i].Targets, out[i].RelayURL = targets[va.area.StorageServerID], AgentAreaRelayPath
+		out[i].LeaseHolder = c.ServerID + "/" + owner
+	}
+	return out, nil
+}
+
+// stripVolumeAreas drops the area fields of every entry (all or none of a
+// container's volumes carry them).
+func stripVolumeAreas(vs []AgentWorkloadVolumeDTO) []AgentWorkloadVolumeDTO {
+	for i := range vs {
+		vs[i].AreaID, vs[i].DEK, vs[i].Secret, vs[i].Targets, vs[i].RelayURL, vs[i].LeaseHolder = "", "", "", nil, "", ""
+	}
+	return vs
+}
+
+// budgetVolumes is c's volume entries for the document budget: the settings
+// with every area field at its longest likely size, so a volume getting its
+// area later never pushes the document over.
+func budgetVolumes(c routing.WorkloadContainer) []AgentWorkloadVolumeDTO {
+	if len(c.Volumes) == 0 {
+		return nil
+	}
+	out := make([]AgentWorkloadVolumeDTO, 0, len(c.Volumes))
+	target := AreaTargetDTO{BaseURL: "https://" + strings.Repeat("h", 253) + ":65535", ServerName: strings.Repeat("h", 253), TLS: true}
+	for _, v := range c.Volumes {
+		out = append(out, AgentWorkloadVolumeDTO{
+			Name: v.Name, MountPath: v.MountPath, Pause: v.Pause, PreSnapshot: v.PreSnapshot, SyncIntervalSeconds: v.SyncIntervalSeconds,
+			AreaID: "far_" + strings.Repeat("0", 32), DEK: strings.Repeat("A", 44), Secret: strings.Repeat("0", 64),
+			Targets: []AreaTargetDTO{target, target}, RelayURL: AgentAreaRelayPath, LeaseHolder: strings.Repeat("s", 128),
+		})
+	}
+	return out
+}
+
+// volumeHashEntry is what a volume adds to the spec hash: its settings and
+// its area (a new area is another volume), never its keys, targets or
+// lease holder.
+type volumeHashEntry struct {
+	Name                string   `json:"name"`
+	MountPath           string   `json:"mount_path"`
+	Pause               bool     `json:"pause"`
+	PreSnapshot         []string `json:"pre_snapshot,omitempty"`
+	SyncIntervalSeconds int      `json:"sync_interval_seconds"`
+	AreaID              string   `json:"area_id,omitempty"`
+}
+
+func volumesInHash(vs []AgentWorkloadVolumeDTO) []volumeHashEntry {
+	if len(vs) == 0 {
+		return nil
+	}
+	out := make([]volumeHashEntry, 0, len(vs))
+	for _, v := range vs {
+		out = append(out, volumeHashEntry{v.Name, v.MountPath, v.Pause, v.PreSnapshot, v.SyncIntervalSeconds, v.AreaID})
+	}
+	return out
+}
+
+// WorkloadInstanceVolumes is the X-OP-Instance-Areas value of the per-user
+// instance instanceKey of container containerID: one volume entry per
+// declared volume, each with its own exclusive area (owner id
+// "<container id>/<instance key>"), the instance's rw secret, the targets
+// and the lease holder "<workload server id>/<owner id>". "" when the
+// container declares no volume or its volumes cannot run (the agent then
+// refuses to create the instance, volume_unavailable). The value holds
+// secrets: it goes into X-OP-Instance-Areas only.
+func (s *Service) WorkloadInstanceVolumes(ctx context.Context, containerID, instanceKey string) (string, error) {
+	if s.routes == nil || !validInstanceKey(instanceKey) {
+		return "", nil
+	}
+	c, err := s.routes.WorkloadContainer(ctx, containerID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(c.Volumes) == 0 || !s.volumesRunnable(ctx, c.ServerID) {
+		return "", nil
+	}
+	workload, err := s.routes.AIServerByID(ctx, c.ServerID)
+	if err != nil {
+		return "", err
+	}
+	changed := map[string]bool{}
+	defer func() {
+		for serverID := range changed {
+			s.transferDocumentChanged(serverID)
+		}
+	}()
+	owner := workloadVolumeOwner(c.ID, instanceKey)
+	targets := map[string][]AreaTargetDTO{}
+	out := make([]InstanceAreaDTO, 0, len(c.Volumes))
+	for _, v := range c.Volumes {
+		va, didChange, err := s.ensureVolumeArea(ctx, owner, v.Name)
+		if volumeAreaUnavailable(err) {
+			slog.Warn("workload volume: no area can be placed; the instance does not start", "container_id", c.ID, "volume", v.Name, "error", err)
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if didChange {
+			changed[va.area.StorageServerID] = true
+		}
+		if _, ok := targets[va.area.StorageServerID]; !ok {
+			if targets[va.area.StorageServerID], err = s.agentAreaTargets(ctx, va.area.StorageServerID, workload); err != nil {
+				return "", err
+			}
+		}
+		out = append(out, InstanceAreaDTO{
+			AreaID: va.area.ID, Access: AreaAccessRW, DEK: va.dek, Targets: targets[va.area.StorageServerID],
+			RelayURL: AgentAreaRelayPath, Secret: va.secret, Mode: routing.AgentSyncInterval, IntervalSeconds: v.SyncIntervalSeconds,
+			Writer: volumeWriterPrefix + v.Name, Kind: AgentAreaKindVolume, MountPath: v.MountPath,
+			LeaseHolder: c.ServerID + "/" + owner, VolumeName: v.Name, Pause: v.Pause,
+			PreSnapshot: append([]string(nil), v.PreSnapshot...),
+		})
+	}
+	return EncodeInstanceAreas(out)
+}
+
+// validInstanceKey reports a per-user instance key (24 lowercase hex).
+func validInstanceKey(k string) bool {
+	if len(k) != routing.McpInstanceKeyLen {
+		return false
+	}
+	for _, c := range k {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// workloadVolumeOrphaned reports whether the volume area of ownerID is no
+// instance's any more: its container is gone, or (a per-user instance's
+// volume) the container no longer runs a per_user server or no user's
+// current instance key is the one in ownerID any more (a credentials or
+// identity change gave the user a new instance and so a new volume).
+func (s *Service) workloadVolumeOrphaned(ctx context.Context, ownerID string) (bool, error) {
+	if s.routes == nil {
+		return false, nil
+	}
+	containerID, key, perUser := strings.Cut(ownerID, "/")
+	c, err := s.routes.WorkloadContainer(ctx, containerID)
+	if gone, err := lookupGone(err); gone || err != nil {
+		return gone, err
+	}
+	if !perUser {
+		return false, nil
+	}
+	if c.WorkloadType != routing.WorkloadTypeMcp {
+		return true, nil
+	}
+	srv, found, err := s.mcpServerForContainer(ctx, c.ID)
+	if err != nil || !found {
+		return !found && err == nil, err
+	}
+	cs, err := containerSettingsOf(srv)
+	if err != nil {
+		return false, err
+	}
+	if cs.Identity != mcpconf.IdentityPerUser {
+		return true, nil
+	}
+	if s.users == nil {
+		return false, nil
+	}
+	users, err := s.users.ListUsers(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, u := range users {
+		groups, err := s.userGroupNames(ctx, u.ID)
+		if err != nil {
+			return false, err
+		}
+		_, version, err := s.storedCredentialValues(ctx, u.ID, srv.ID)
+		if err != nil {
+			return false, err
+		}
+		if routing.McpInstanceKey(c.ID, u.ID, version, mcpIdentityHash(u, groups)) == key {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// sameWorkloadVolumes reports whether a and b declare the same volumes.
+func sameWorkloadVolumes(a, b []routing.WorkloadVolume) bool {
+	return slices.EqualFunc(a, b, func(x, y routing.WorkloadVolume) bool {
+		return x.Name == y.Name && x.MountPath == y.MountPath && x.Pause == y.Pause &&
+			x.SyncIntervalSeconds == y.SyncIntervalSeconds && slices.Equal(x.PreSnapshot, y.PreSnapshot)
+	})
+}

@@ -141,6 +141,13 @@ type fakeDocker struct {
 	// onCreateErr runs (under mu) when createErr is returned: it lets a test
 	// leave a half-created container behind, as a failed cleanup does.
 	onCreateErr func(name string, cfg docker.CreateConfig)
+	// Volumes (volumes_test.go): the exit code of every Exec, the user the
+	// image configures (Inspect), a Pause failure, and the hook run at every
+	// Pause and Unpause (under no lock).
+	execCode  int
+	imageUser string
+	pauseErr  error
+	onPause   func(id string, pausing bool)
 }
 
 func newFakeDocker() *fakeDocker {
@@ -351,7 +358,7 @@ func (f *fakeDocker) inspectLocked(id string) (docker.ContainerInfo, error) {
 	if !c.running {
 		port = 0 // Docker publishes no port for a stopped container
 	}
-	return docker.ContainerInfo{ID: c.id, State: st, Running: c.running, ExitCode: c.exit, HostPort: port, ImageDigest: digest, Labels: c.labels}, nil
+	return docker.ContainerInfo{ID: c.id, State: st, Running: c.running, ExitCode: c.exit, HostPort: port, ImageDigest: digest, Labels: c.labels, User: f.imageUser}, nil
 }
 
 func (f *fakeDocker) ListLabelled(ctx context.Context, label string) ([]docker.ContainerSummary, error) {

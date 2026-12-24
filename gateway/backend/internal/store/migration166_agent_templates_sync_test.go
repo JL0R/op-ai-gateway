@@ -22,9 +22,10 @@ func TestMigration166(t *testing.T) {
 			t.Fatalf("agent_templates already has sync_mode at v165: %v", cols)
 		}
 		seedWorkloadServer(ctx, t, s, "srv_a", now)
-		if err := s.CreateWorkloadContainer(ctx, agentContainerFixture("wc_1", "agent-one")); err != nil {
-			t.Fatal(err)
-		}
+		// A raw insert: the store's writer needs the columns of later
+		// migrations (volumes, 168).
+		mustExec(ctx, t, s, `insert into workload_containers (id, slug, name, server_id, image, memory_mb, mode, workload_type, created_at, updated_at)
+			values ('wc_1', 'agent-one', 'agent-one', 'srv_a', 'agent@sha256:aa', 512, 'on_demand', 'agent', ?, ?)`, now, now)
 		mustExec(ctx, t, s, `insert into agent_templates (id, slug, name, description, container_id, repo_url, repo_ref,
 			repo_user_editable, repo_hosts, max_sessions, idle_timeout_seconds, max_session_seconds, approval,
 			bind_run_token_address, approval_wait_seconds, task_permission_wait_seconds, initial_mode, default_model,

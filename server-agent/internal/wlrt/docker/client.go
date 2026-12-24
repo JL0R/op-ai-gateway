@@ -184,6 +184,10 @@ type ContainerInfo struct {
 	HostPort    int // ephemeral 127.0.0.1 port of the published tcp port, 0 when none
 	ImageDigest string
 	Labels      map[string]string
+	// User is the configured user of the container's process (the image's
+	// USER unless the create config set one): "", a name, "uid" or
+	// "uid:gid".
+	User string
 }
 
 // ContainerSummary is one entry of the container list.
@@ -652,6 +656,80 @@ func (c *Client) Kill(ctx context.Context, id string) error {
 	return c.call(ctx, apiTimeout, http.MethodPost, containerPath(id, "/kill"), nil, false, http.StatusNoContent, http.StatusConflict)
 }
 
+// Pause freezes every process of a running container (the cgroup freezer):
+// nothing it holds open changes until Unpause. A container that is not
+// running cannot be paused (docker_error).
+func (c *Client) Pause(ctx context.Context, id string) error {
+	return c.call(ctx, apiTimeout, http.MethodPost, containerPath(id, "/pause"), nil, false, http.StatusNoContent)
+}
+
+// Unpause thaws a paused container. One that is not paused (409) counts as
+// unpaused.
+func (c *Client) Unpause(ctx context.Context, id string) error {
+	return c.call(ctx, apiTimeout, http.MethodPost, containerPath(id, "/unpause"), nil, false, http.StatusNoContent, http.StatusConflict)
+}
+
+// execPollEvery is how often Exec reads whether its process ended.
+var execPollEvery = 200 * time.Millisecond
+
+// Exec runs cmd in the running container id, detached (no stream: its
+// output is discarded, never logged), and waits for it to end: the answer is
+// its exit code. Only ctx bounds the wait; a process that outlives it keeps
+// running in the container (the Engine cannot kill an exec).
+func (c *Client) Exec(ctx context.Context, id string, cmd []string) (int, error) {
+	if len(cmd) == 0 {
+		return 0, fail(ReasonDaemonError)
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	body := map[string]any{"Cmd": cmd, "AttachStdin": false, "AttachStdout": false, "AttachStderr": false, "Tty": false}
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodPost, path: containerPath(id, "/exec"), body: body}, &created, http.StatusCreated); err != nil {
+		return 0, err
+	}
+	if created.ID == "" || strings.ContainsAny(created.ID, "/?#") {
+		return 0, fail(ReasonDaemonError)
+	}
+	if err := c.callJSON(ctx, "/exec/"+created.ID+"/start", map[string]any{"Detach": true, "Tty": false}, http.StatusOK, http.StatusNoContent); err != nil {
+		return 0, err
+	}
+	for {
+		var st struct {
+			Running  bool `json:"Running"`
+			ExitCode int  `json:"ExitCode"`
+		}
+		if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: "/exec/" + created.ID + "/json"}, &st, http.StatusOK); err != nil {
+			return 0, err
+		}
+		if !st.Running {
+			return st.ExitCode, nil
+		}
+		t := time.NewTimer(execPollEvery)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return 0, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// callJSON is a POST with a JSON body whose answer is of no interest.
+func (c *Client) callJSON(ctx context.Context, p string, body any, success ...int) error {
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
+	resp, err := c.do(ctx, http.MethodPost, p, nil, nil, body)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if !ok(resp, success...) {
+		return statusErr(resp, false)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxJSONBody))
+	return nil
+}
+
 // Restart restarts a container, waiting up to grace for its process to stop
 // before the daemon kills it.
 func (c *Client) Restart(ctx context.Context, id string, grace time.Duration) error {
@@ -674,6 +752,7 @@ func (c *Client) Inspect(ctx context.Context, id string) (ContainerInfo, error) 
 		Config struct {
 			Image  string            `json:"Image"`
 			Labels map[string]string `json:"Labels"`
+			User   string            `json:"User"`
 		} `json:"Config"`
 		State struct {
 			Status     string `json:"Status"`
@@ -694,7 +773,7 @@ func (c *Client) Inspect(ctx context.Context, id string) (ContainerInfo, error) 
 		ID: raw.ID, State: raw.State.Status, Running: raw.State.Running,
 		ExitCode: raw.State.ExitCode, OOMKilled: raw.State.OOMKilled,
 		StartedAt: parseTime(raw.State.StartedAt), FinishedAt: parseTime(raw.State.FinishedAt),
-		Labels: raw.Config.Labels, ImageDigest: raw.Image,
+		Labels: raw.Config.Labels, ImageDigest: raw.Image, User: raw.Config.User,
 	}
 	if i := strings.LastIndexByte(raw.Config.Image, '@'); i >= 0 {
 		info.ImageDigest = raw.Config.Image[i+1:]

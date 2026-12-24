@@ -17,9 +17,12 @@ const routerTokenAAD = "router_token"
 // another container or field does not open.
 func secretAAD(id, name string) string { return id + "/secret:" + name }
 func registryAAD(id string) string     { return id + "/registry_auth" }
+func volumeAAD(id, name, field string) string {
+	return id + "/volume:" + name + "/" + field
+}
 
 // sealCacheSecrets returns a copy of doc whose router token, every container
-// secret and registry auth are sealed with key. The input is never mutated.
+// secret, registry auth and volume data key and bearer are sealed with key. The input is never mutated.
 // An empty key leaves them in plaintext (the cache file is written 0600).
 func sealCacheSecrets(doc Document, key []byte) (Document, error) {
 	out := doc
@@ -69,6 +72,33 @@ func sealContainerSecrets(c *ContainerSpec, key []byte) error {
 		}
 		c.RegistryAuth = s
 	}
+	return sealVolumeSecrets(c, key)
+}
+
+// sealVolumeSecrets seals every volume's data key and bearer in place; the
+// Volumes slice is replaced, never mutated.
+func sealVolumeSecrets(c *ContainerSpec, key []byte) error {
+	if len(c.Volumes) == 0 {
+		return nil
+	}
+	vols := make([]VolumeSpec, len(c.Volumes))
+	for i, v := range c.Volumes {
+		for _, f := range []struct {
+			name string
+			val  *string
+		}{{"dek", &v.DEK}, {"secret", &v.Secret}} {
+			if *f.val == "" {
+				continue
+			}
+			s, err := cacheseal.Seal(key, volumeAAD(c.ID, v.Name, f.name), *f.val)
+			if err != nil {
+				return err
+			}
+			*f.val = s
+		}
+		vols[i] = v
+	}
+	c.Volumes = vols
 	return nil
 }
 
@@ -99,6 +129,11 @@ func openCacheSecrets(doc Document, key []byte) (Document, bool) {
 			c.Secrets[k] = open(secretAAD(c.ID, k), v, "secret:"+k, c.ID)
 		}
 		c.RegistryAuth = open(registryAAD(c.ID), c.RegistryAuth, "registry_auth", c.ID)
+		for j := range c.Volumes {
+			v := &c.Volumes[j]
+			v.DEK = open(volumeAAD(c.ID, v.Name, "dek"), v.DEK, "volume:"+v.Name+"/dek", c.ID)
+			v.Secret = open(volumeAAD(c.ID, v.Name, "secret"), v.Secret, "volume:"+v.Name+"/secret", c.ID)
+		}
 	}
 	return doc, ok
 }

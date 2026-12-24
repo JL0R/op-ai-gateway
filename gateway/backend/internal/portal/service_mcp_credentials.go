@@ -311,8 +311,15 @@ func (s *Service) McpInstanceEnv(ctx context.Context, user auth.Token, srv routi
 	if err := s.openCredentialEnv(env, cs, sealed); err != nil {
 		return nil, 0, "", err
 	}
-	sum := sha256.Sum256([]byte(u.Email + "\n" + u.DisplayName + "\n" + joined))
-	return env, credVersion, hex.EncodeToString(sum[:]), nil
+	return env, credVersion, mcpIdentityHash(u, groups), nil
+}
+
+// mcpIdentityHash is the identity part of a per-user instance key: the
+// SHA-256 of the user's email, display name and sorted group names, so an
+// identity change gives the user a new instance (and new volumes).
+func mcpIdentityHash(u store.User, groups []string) string {
+	sum := sha256.Sum256([]byte(u.Email + "\n" + u.DisplayName + "\n" + strings.Join(groups, ",")))
+	return hex.EncodeToString(sum[:])
 }
 
 // openCredentialEnv adds the opened credential values to env under their

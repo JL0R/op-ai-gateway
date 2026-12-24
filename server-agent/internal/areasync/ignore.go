@@ -48,6 +48,12 @@ type ignorer struct {
 // newIgnorer combines the defaults with the lines of an .opignore file and
 // the exact paths of exclude.
 func newIgnorer(opignore []byte, exclude []string) *ignorer {
+	return newIgnorerWith(opignore, exclude, true)
+}
+
+// newIgnorerWith is newIgnorer with the defaults only when defaults is set
+// (a workload volume syncs every file its container writes).
+func newIgnorerWith(opignore []byte, exclude []string, defaults bool) *ignorer {
 	ig := &ignorer{}
 	for _, p := range exclude {
 		if ig.exact == nil {
@@ -55,8 +61,10 @@ func newIgnorer(opignore []byte, exclude []string) *ignorer {
 		}
 		ig.exact[p] = true
 	}
-	for _, l := range defaultIgnores {
-		ig.add(l)
+	if defaults {
+		for _, l := range defaultIgnores {
+			ig.add(l)
+		}
 	}
 	sc := bufio.NewScanner(bytes.NewReader(opignore))
 	sc.Buffer(make([]byte, 0, 4096), maxIgnoreFile)

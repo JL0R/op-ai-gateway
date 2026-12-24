@@ -49,6 +49,9 @@ type ContainerSpec struct {
 	Transport    string `json:"transport"`
 	PerUser      bool   `json:"per_user"`
 	MaxInstances int    `json:"max_instances"`
+	// Volumes are the container's persistent volumes (volumes.go). The
+	// gateway hashes their settings and area ids into SpecHash.
+	Volumes []VolumeSpec `json:"volumes,omitempty"`
 }
 
 // normalizeAgent makes an agent definition what the runtime treats it as: a
@@ -184,8 +187,8 @@ func buildEnv(spec ContainerSpec) []string {
 	return out
 }
 
-// redacted is a copy of the spec safe to print: secret values and the registry
-// credentials are replaced.
+// redacted is a copy of the spec safe to print: secret values, the registry
+// credentials and the volumes' data keys and bearers are replaced.
 func (s ContainerSpec) redacted() ContainerSpec {
 	if len(s.Secrets) > 0 {
 		m := make(map[string]string, len(s.Secrets))
@@ -196,6 +199,19 @@ func (s ContainerSpec) redacted() ContainerSpec {
 	}
 	if s.RegistryAuth != "" {
 		s.RegistryAuth = "[redacted]"
+	}
+	if len(s.Volumes) > 0 {
+		vols := make([]VolumeSpec, len(s.Volumes))
+		for i, v := range s.Volumes {
+			if v.DEK != "" {
+				v.DEK = "[redacted]"
+			}
+			if v.Secret != "" {
+				v.Secret = "[redacted]"
+			}
+			vols[i] = v
+		}
+		s.Volumes = vols
 	}
 	return s
 }

@@ -88,11 +88,14 @@ func (s *Service) purgeFileArea(ctx context.Context, a *store.FileArea, purge fu
 // areaOrphaned reports whether the user or project, chat or group an area
 // belongs to is gone; a soft-deleted project is gone. A session's state area
 // is orphaned once the session row or its chat is gone (deleting a chat
-// deletes its sessions). A failed read is an error, never "gone".
+// deletes its sessions), a workload volume once its instance is no more
+// (workloadVolumeOrphaned). A failed read is an error, never "gone".
 func (s *Service) areaOrphaned(ctx context.Context, ownerKind, ownerID, scope, scopeRef string) (bool, error) {
 	switch ownerKind {
 	case AreaOwnerSession:
 		return s.agentSessionGone(ctx, ownerID)
+	case AreaOwnerWorkload:
+		return s.workloadVolumeOrphaned(ctx, ownerID)
 	case AreaOwnerUser:
 		if s.users != nil {
 			_, err := s.users.UserByID(ctx, ownerID)

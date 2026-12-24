@@ -40,7 +40,7 @@ func TestMigration146WorkloadDockerRuntime(t *testing.T) {
 			"workload_containers": {
 				"admin_state", "args", "cpu_millis", "created_at", "created_by", "env", "health_path", "id",
 				"idle_timeout_seconds", "image", "memory_mb", "mode", "name", "port", "registry_auth",
-				"server_id", "slug", "startup_timeout_seconds", "updated_at", "workload_type",
+				"server_id", "slug", "startup_timeout_seconds", "updated_at", "volumes", "workload_type",
 			},
 			"workload_container_secrets": {"container_id", "name", "value"},
 			"resource_group_containers":  {"container_id", "created_at", "resource_group_id"},
