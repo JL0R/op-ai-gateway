@@ -349,7 +349,8 @@ func originOf(raw string) (origin, bool) {
 // their order, competing authentication goes, and after an origin change
 // no old header or query value (possibly credentials) is kept. The Codex
 // actor header follows imageGeneration (see withActorHeader), also after
-// an origin change dropped the old headers.
+// an origin change dropped the old headers; the standalone web search flag
+// is always reset here and set by askFeatures.
 func gatewayProvider(existing *jsonobj.Object, base, token string, imageGeneration bool) *jsonobj.Object {
 	provider := copyProviderOptions(existing)
 	oldOrigin, okOld := originOf(str(field(provider, "base_url")))
@@ -368,6 +369,7 @@ func gatewayProvider(existing *jsonobj.Object, base, token string, imageGenerati
 		}
 	}
 	withActorHeader(provider, imageGeneration)
+	withStandaloneSearch(provider, false)
 	provider.Set("name", gwurl.CodexProviderName(base))
 	provider.Set("base_url", base)
 	provider.Set("experimental_bearer_token", token)
@@ -733,19 +735,20 @@ func runSetup(ctx context.Context, r setupRun) (out setupOutcome, err error) {
 
 // askFeatures asks the gateway, with the provider's own query_params and
 // headers, whether this token gets Codex image generation and sets the actor
-// header on provider accordingly (gatewayProvider left it off). Only image
-// generation sets it; web search alone does not. It never fails setup: a
-// gateway without the endpoint (404) leaves the header off, and so does one
-// that cannot answer, which is mentioned in the returned notices so the user
-// knows why Codex offers no image tool. It runs after FetchModels, which does
+// header (image generation) and supports_standalone_web_search (web search)
+// on provider accordingly; gatewayProvider left both off. It never fails
+// setup: a gateway without the endpoint (404) leaves both off, and so does
+// one that cannot answer, which is mentioned in the returned notices so the
+// user knows why Codex offers no image tool and no web search. It runs after FetchModels, which does
 // not need the marker.
 func askFeatures(ctx context.Context, provider *jsonobj.Object, r setupRun) []string {
 	features, err := FetchFeatures(ctx, plain(provider).(map[string]any), r.opts.Timeout)
 	if err != nil {
-		return []string{"Bildgenerierung in Codex bleibt aus: /codex/features war nicht abfragbar (" + redact(err, r.token).Error() +
+		return []string{"Bildgenerierung und Websuche in Codex bleiben aus: /codex/features war nicht abfragbar (" + redact(err, r.token).Error() +
 			"). Setup später erneut ausführen."}
 	}
 	withActorHeader(provider, features.ImageGeneration)
+	withStandaloneSearch(provider, features.WebSearch)
 	return nil
 }
 

@@ -213,6 +213,7 @@ func readConfig() (any, any) {
 			effective[k] = v
 		}
 	}
+	nullUnsetProviderOptions(effective)
 	layers := []any{map[string]any{
 		"name": map[string]any{"type": "user", "file": path}, "version": version, "config": user,
 	}}
@@ -224,6 +225,24 @@ func readConfig() (any, any) {
 		layers = append(layers, extra...)
 	}
 	return map[string]any{"config": effective, "origins": map[string]any{}, "layers": layers}, nil
+}
+
+// nullUnsetProviderOptions mirrors how Codex serialises a provider in the
+// effective config: its optional tables (ModelProviderInfo's Option fields,
+// which carry no skip_serializing_if) appear as null when unset, not absent.
+func nullUnsetProviderOptions(effective map[string]any) {
+	providers, _ := effective["model_providers"].(map[string]any)
+	for _, raw := range providers {
+		provider, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, k := range []string{"http_headers", "env_http_headers", "query_params"} {
+			if _, present := provider[k]; !present {
+				provider[k] = nil
+			}
+		}
+	}
 }
 
 func batchWrite(params map[string]any) (any, any) {

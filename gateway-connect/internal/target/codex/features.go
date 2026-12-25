@@ -27,6 +27,11 @@ const (
 	actorMarker = "op-ai-gateway"
 )
 
+// standaloneSearchKey is the provider flag that makes Codex offer its
+// standalone web search (web.run) to a custom provider without the actor
+// header; the header offers it too, but also the image tool.
+const standaloneSearchKey = "supports_standalone_web_search"
+
 // maxFeaturesBody caps the /codex/features answer; the real one is a few
 // bytes.
 const maxFeaturesBody = 64 << 10
@@ -78,9 +83,11 @@ func FetchFeatures(ctx context.Context, provider map[string]any, timeout time.Du
 // header stays. Names are compared case-insensitively because the user may
 // have written the old one by hand. http_headers is deleted only when this
 // call removed its last key: a table the user left empty stays, and a value
-// that is not a table is not ours to rewrite, so it is left untouched.
+// that is not a table is not ours to rewrite, so it is left untouched. A null
+// http_headers (how Codex reports an unset one) counts as absent.
 func withActorHeader(provider *jsonobj.Object, imageGeneration bool) {
 	raw, present := provider.Get("http_headers")
+	present = present && raw != nil
 	headers := object(raw)
 	if present && headers == nil {
 		return
@@ -107,4 +114,15 @@ func withActorHeader(provider *jsonobj.Object, imageGeneration bool) {
 	if present || len(kept.Keys()) > 0 {
 		provider.Set("http_headers", kept)
 	}
+}
+
+// withStandaloneSearch sets supports_standalone_web_search = true when
+// webSearch is set and deletes the key otherwise: absent and false are the
+// same to Codex, and deleting also cleans up a false an earlier run wrote.
+func withStandaloneSearch(provider *jsonobj.Object, webSearch bool) {
+	if webSearch {
+		provider.Set(standaloneSearchKey, true)
+		return
+	}
+	provider.Delete(standaloneSearchKey)
 }

@@ -22,8 +22,9 @@ const (
 
 // SyncFeatures asks the gateway what the calling token gets in Codex
 // (GET /codex/features, with the stored provider's credentials, so no token
-// is needed) and brings the actor header of the provider in config.toml in
-// line: set with image generation, removed without. Only config.toml
+// is needed) and brings the provider in config.toml in line: the actor
+// header is set with image generation and removed without, and
+// supports_standalone_web_search is set with web search and removed without. Only config.toml
 // changes, and only when the provider differs. Unlike setup it fails when
 // the endpoint cannot be asked, because syncing is its only purpose.
 func (cx) SyncFeatures(ctx context.Context, env target.Env, o target.Options) (res target.Result, err error) {
@@ -89,10 +90,15 @@ func syncFeatures(ctx context.Context, binary, home, explicit string, env target
 	if err != nil {
 		return featuresOutcome{}, err
 	}
-	desired := jsonobj.DeepCopy(provider).(*jsonobj.Object)
+	// Codex reports every unset optional provider table as null; drop those
+	// first (as setup does), so an absent http_headers is not taken for a
+	// value that is not a table and no null is written back.
+	current := copyProviderOptions(provider)
+	desired := jsonobj.DeepCopy(current).(*jsonobj.Object)
 	withActorHeader(desired, features.ImageGeneration)
-	out.lines = featureLines(features, desired, provider)
-	if jsonobj.Equal(desired, provider) {
+	withStandaloneSearch(desired, features.WebSearch)
+	out.lines = featureLines(features, desired, current)
+	if jsonobj.Equal(desired, current) {
 		return out, nil
 	}
 	verification, err := st.writeConfig(ctx, binary, read.bootstrap, read.state, []edit{{"model_providers." + providerID, desired}})
@@ -110,32 +116,59 @@ func syncFeatures(ctx context.Context, binary, home, explicit string, env target
 	return out, err
 }
 
-// featureLines is the German report: what the header does now, what the
-// gateway answered, and whether the header could be set at all.
+// featureLines is the German report: what the header and the search flag do
+// now, what the gateway answered, and whether the header could be set at all.
 func featureLines(f Features, desired, current *jsonobj.Object) []string {
-	state := "ausgeschaltet"
+	imageState, searchState := "ausgeschaltet", "ausgeschaltet"
 	if f.ImageGeneration {
-		state = "eingeschaltet"
+		imageState = "eingeschaltet"
 	}
+	if f.WebSearch {
+		searchState = "eingeschaltet"
+	}
+	imageSame := hasActorHeader(desired) == hasActorHeader(current)
+	// A stale "false" left by an earlier run counts as a change: it is removed.
+	searchSame := field(desired, standaloneSearchKey) == field(current, standaloneSearchKey)
 	var lines []string
 	switch {
 	case f.ImageGeneration && !hasActorHeader(desired):
 		lines = append(lines, msgHeadersNotTable)
-	case jsonobj.Equal(desired, current):
-		lines = append(lines, "Bereits aktuell: Bildgenerierung in Codex ist "+state+".")
-	case f.ImageGeneration:
-		lines = append(lines, "Bildgenerierung in Codex: eingeschaltet (Header gesetzt).")
+		if !searchSame {
+			lines = append(lines, searchLine(f.WebSearch))
+		}
+	case imageSame && searchSame:
+		lines = append(lines, "Bereits aktuell: Bildgenerierung in Codex ist "+imageState+", Websuche in Codex ist "+searchState+".")
 	default:
-		lines = append(lines, "Bildgenerierung in Codex: ausgeschaltet (Header entfernt).")
+		// One part changed; the other is still reported, as unchanged.
+		if imageSame {
+			lines = append(lines, "Bildgenerierung in Codex: "+imageState+" (unverändert).")
+		} else {
+			lines = append(lines, imageLine(f.ImageGeneration))
+		}
+		if searchSame {
+			lines = append(lines, "Websuche in Codex: "+searchState+" (unverändert).")
+		} else {
+			lines = append(lines, searchLine(f.WebSearch))
+		}
 	}
 	if !f.Answered {
 		return append(lines, msgFeaturesOlder)
 	}
-	search := "nicht verfügbar"
-	if f.WebSearch {
-		search = "verfügbar"
+	return lines
+}
+
+func imageLine(on bool) string {
+	if on {
+		return "Bildgenerierung in Codex: eingeschaltet (Header gesetzt)."
 	}
-	return append(lines, "Websuche über das Gateway: "+search+" (nur zur Information, es wird nichts gesetzt).")
+	return "Bildgenerierung in Codex: ausgeschaltet (Header entfernt)."
+}
+
+func searchLine(on bool) string {
+	if on {
+		return "Websuche in Codex: eingeschaltet (" + standaloneSearchKey + " gesetzt)."
+	}
+	return "Websuche in Codex: ausgeschaltet (" + standaloneSearchKey + " entfernt)."
 }
 
 func hasActorHeader(provider *jsonobj.Object) bool {

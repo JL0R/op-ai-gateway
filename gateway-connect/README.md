@@ -271,26 +271,32 @@ App und CLI lesen dieselbe Konfiguration. Die Änderung wird vor dem
 Aktivieren mit Codex selbst in einem temporären Verzeichnis geprüft.
 
 **Bildgenerierung und Websuche.** Codex bietet sein eingebautes
-Bildwerkzeug (und bei manchen Modellen die eigenständige Websuche) nur an,
-wenn beim Provider ein nicht leerer Header `x-openai-actor-authorization` in
-`http_headers` steht. `gateway-connect codex setup` fragt dafür beim Gateway
-`GET /v1/codex/features` ab und trägt den Header ein, wenn das Gateway dem
-Token Bildgenerierung (`gpt-image-2`) bereitstellt; andernfalls entfernt es
-ihn wieder. Die Websuche allein setzt den Header nicht. Der Wert ist die feste
-Kennung `op-ai-gateway`: eine Markierung, kein Geheimnis und niemals der
-Token; das Gateway wertet sie nicht aus und leitet sie nicht weiter. Ein
-älteres Gateway ohne diesen Endpunkt (404) bekommt keinen Header, `setup`
-gelingt trotzdem. Lässt sich der Endpunkt aus anderem Grund nicht abfragen
-(Fehler, Zeitüberschreitung), bleibt der Header weg und `setup` weist darauf
-hin. Ändert sich die Codex-Bildeinstellung des Tokens später (oder stammt die
-Konfiguration von einer älteren Version), gleicht `gateway-connect codex
-features` (Menüpunkt 5, mit `--dry-run` nur als Vorschau) den Header ab: Es
-fragt `/v1/codex/features` mit dem gespeicherten Provider ab, braucht also den
-Token nicht erneut, setzt oder entfernt den Header, lässt andere
-`http_headers` unberührt und schreibt `config.toml` nur bei einer Änderung
-(mit Sicherung). Ist der Endpunkt nicht abfragbar, bricht die Aktion mit einem
-Fehler ab und ändert nichts; ein älteres Gateway (404) entfernt den Header.
-`update` (Modellliste) und `--output` berühren den Header nicht. `gpt-image-2` selbst kommt nicht in den
+Bildwerkzeug nur an, wenn beim Provider ein nicht leerer Header
+`x-openai-actor-authorization` in `http_headers` steht. Seine eigenständige
+Websuche (`web.run`) bietet es GPT-Modellen an, wenn dieser Header gesetzt ist
+oder der Provider `supports_standalone_web_search = true` enthält; ohne beides
+gibt es für GPT-Modelle in Codex keine Websuche. `gateway-connect codex setup`
+fragt dafür beim Gateway `GET /v1/codex/features` ab und setzt beides getrennt:
+den Header, wenn das Gateway dem Token Bildgenerierung (`gpt-image-2`)
+bereitstellt, und `supports_standalone_web_search`, wenn es Websuche
+bereitstellt; andernfalls entfernt es den Header bzw. den Schlüssel wieder. Ein
+Token mit Websuche, aber ohne Bildgenerierung bekommt also nur das Flag. Lokale
+Modelle erhalten die Websuche des Gateways über das Responses-Werkzeug
+`web_search` unabhängig davon. Der Header-Wert ist die feste Kennung
+`op-ai-gateway`: eine Markierung, kein Geheimnis und niemals der Token; das
+Gateway wertet sie nicht aus und leitet sie nicht weiter. Ein älteres Gateway
+ohne diesen Endpunkt (404) bekommt weder Header noch Flag, `setup` gelingt
+trotzdem. Lässt sich der Endpunkt aus anderem Grund nicht abfragen (Fehler,
+Zeitüberschreitung), bleiben beide weg und `setup` weist darauf hin. Ändert
+sich die Codex-Einstellung des Tokens später (oder stammt die Konfiguration von
+einer älteren Version), gleicht `gateway-connect codex features` (Menüpunkt 5,
+mit `--dry-run` nur als Vorschau) Header und Flag ab: Es fragt
+`/v1/codex/features` mit dem gespeicherten Provider ab, braucht also den Token
+nicht erneut, setzt oder entfernt beides, lässt andere `http_headers`
+unberührt und schreibt `config.toml` nur bei einer Änderung (mit Sicherung).
+Ist der Endpunkt nicht abfragbar, bricht die Aktion mit einem Fehler ab und
+ändert nichts; ein älteres Gateway (404) entfernt Header und Flag.
+`update` (Modellliste) und `--output` berühren weder den Header noch `supports_standalone_web_search`. `gpt-image-2` selbst kommt nicht in den
 Modellkatalog, es ist kein Chat-Modell.
 
 **Reasoning-Stufen.** Welche Reasoning-Stufen Codex für ein Modell anbietet,

@@ -1668,3 +1668,92 @@ func TestFeaturesNeedsAStoredGateway(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+// --- supports_standalone_web_search follows the gateway's web_search ---
+
+func configSearchFlag(t *testing.T, r *rig) (value, present bool) {
+	t.Helper()
+	p := r.fakeConfig()["model_providers"].(map[string]any)["gateway_127_0_0_1"].(map[string]any)
+	v, ok := p["supports_standalone_web_search"]
+	b, _ := v.(bool)
+	return b, ok
+}
+
+func TestSetupSetsHeaderAndSearchFlagIndependently(t *testing.T) {
+	for _, tc := range []struct {
+		image, search bool
+		header        string
+	}{
+		{false, true, ""}, {true, true, "op-ai-gateway"}, {false, false, ""}, {true, false, "op-ai-gateway"},
+	} {
+		r := newFakeRig(t)
+		r.gw.setFeatures(tc.image, tc.search)
+		r.mustSetup()
+		if got := configActorHeader(t, r); got != tc.header {
+			t.Errorf("%+v: header %q", tc, got)
+		}
+		if v, present := configSearchFlag(t, r); present != tc.search || v != tc.search {
+			t.Errorf("%+v: flag %v present %v", tc, v, present)
+		}
+	}
+}
+
+func TestSetupFeaturesErrorLeavesSearchOffAndSaysSo(t *testing.T) {
+	r := newFakeRig(t)
+	r.gw.setFeatures(true, true)
+	r.mustSetup()
+	r.gw.setFeaturesStatus(http.StatusInternalServerError)
+	res := r.mustSetup()
+	if _, present := configSearchFlag(t, r); present {
+		t.Error("flag kept after a failed features call")
+	}
+	if !strings.Contains(strings.Join(res.Warnings, "\n"), "Websuche") {
+		t.Errorf("no note about web search: %q", res.Warnings)
+	}
+	if got := configActorHeader(t, r); got != "" {
+		t.Errorf("header kept after a failed features call: %q", got)
+	}
+}
+
+func TestFeaturesSyncsTheSearchFlag(t *testing.T) {
+	r := newFakeRig(t)
+	r.mustSetup() // 404: nothing
+	r.gw.setFeatures(false, true)
+	res, err := r.features(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, present := configSearchFlag(t, r); !present || !v {
+		t.Fatal("flag not set")
+	}
+	if got := configActorHeader(t, r); got != "" {
+		t.Errorf("header %q", got)
+	}
+	if !strings.Contains(res.Message, "Websuche in Codex: eingeschaltet (supports_standalone_web_search gesetzt).") || res.Changed == nil {
+		t.Errorf("message %q", res.Message)
+	}
+	// The part that did not change is still reported.
+	if !strings.Contains(res.Message, "Bildgenerierung in Codex: ausgeschaltet (unverändert).") {
+		t.Errorf("image state missing: %q", res.Message)
+	}
+	// Unchanged: no write.
+	res, err = r.features(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Changed != nil || !strings.Contains(res.Message, "Bereits aktuell") || !strings.Contains(res.Message, "Websuche") {
+		t.Errorf("unchanged: changed %v message %q", res.Changed, res.Message)
+	}
+	// Off again: removed.
+	r.gw.setFeatures(false, false)
+	res, err = r.features(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, present := configSearchFlag(t, r); present {
+		t.Error("flag kept")
+	}
+	if !strings.Contains(res.Message, "Websuche in Codex: ausgeschaltet (supports_standalone_web_search entfernt).") {
+		t.Errorf("message %q", res.Message)
+	}
+}
