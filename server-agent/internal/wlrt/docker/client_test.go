@@ -590,9 +590,15 @@ func TestClientExecRunsToItsExitCode(t *testing.T) {
 	prev := execPollEvery
 	execPollEvery = time.Millisecond
 	t.Cleanup(func() { execPollEvery = prev })
-	code, err := c.Exec(t.Context(), "a", []string{"pg_dump", "-f", "/var/lib/data/dump.sql"})
-	if err != nil || code != 3 || polls != 3 {
-		t.Fatalf("exec = %d, %v after %d polls", code, err, polls)
+	execID, code, err := c.Exec(t.Context(), "a", []string{"pg_dump", "-f", "/var/lib/data/dump.sql"})
+	if err != nil || code != 3 || polls != 3 || execID != "ex1" {
+		t.Fatalf("exec = %q %d, %v after %d polls", execID, code, err, polls)
+	}
+	if running, err := c.ExecRunning(t.Context(), "ex1"); err != nil || running {
+		t.Fatalf("ended exec running = %v, %v", running, err)
+	}
+	if running, err := c.ExecRunning(t.Context(), "gone"); err != nil || running {
+		t.Fatalf("unknown exec running = %v, %v", running, err)
 	}
 	cmd, _ := created["Cmd"].([]any)
 	if len(cmd) != 3 || cmd[0] != "pg_dump" || created["AttachStdout"] != false || created["AttachStderr"] != false || created["Tty"] != false {
@@ -601,11 +607,39 @@ func TestClientExecRunsToItsExitCode(t *testing.T) {
 	if started["Detach"] != true {
 		t.Fatalf("exec start body %v", started)
 	}
-	if _, err := c.Exec(t.Context(), "zzz", []string{"true"}); ReasonOf(err) != ReasonNotFound {
+	if _, _, err := c.Exec(t.Context(), "zzz", []string{"true"}); ReasonOf(err) != ReasonNotFound {
 		t.Fatalf("exec in a missing container: %v", err)
 	}
-	if _, err := c.Exec(t.Context(), "a", nil); err == nil {
+	if _, _, err := c.Exec(t.Context(), "a", nil); err == nil {
 		t.Fatal("an empty command was sent")
+	}
+}
+
+// An exec that outlives its context is answered with its id, so the caller
+// can tell later whether it still runs.
+func TestClientExecTimeoutKeepsTheID(t *testing.T) {
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/containers/a/exec":
+			w.WriteHeader(201)
+			_, _ = io.WriteString(w, `{"Id":"ex2"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/exec/ex2/start":
+			w.WriteHeader(200)
+		default:
+			_, _ = io.WriteString(w, `{"Running":true,"ExitCode":0}`)
+		}
+	})
+	prev := execPollEvery
+	execPollEvery = time.Millisecond
+	t.Cleanup(func() { execPollEvery = prev })
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	execID, _, err := c.Exec(ctx, "a", []string{"sleep", "inf"})
+	if execID != "ex2" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("exec = %q, %v", execID, err)
+	}
+	if running, err := c.ExecRunning(t.Context(), "ex2"); err != nil || !running {
+		t.Fatalf("running = %v, %v", running, err)
 	}
 }
 

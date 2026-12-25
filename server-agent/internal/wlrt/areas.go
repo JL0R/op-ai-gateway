@@ -789,6 +789,9 @@ func (r *Runtime) areaOwner(iid string, areas []InstanceArea) *areasync.Owner {
 // lease is acquired (or taken over from an earlier run of the same holder)
 // before the pull, and its epoch fences every append of the copy.
 func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all []InstanceArea, owner *areasync.Owner, ia *instanceAreas) (openedCopy, error) {
+	if a.Kind == AreaKindVolume && ia.parent != "" {
+		r.takeOverVolume(ctx, iid, ia.parent, a.AreaID)
+	}
 	dir := filepath.Join(r.o.AreasDir, iid, a.AreaID)
 	work := filepath.Join(dir, "work")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -843,7 +846,7 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 			oc.cp.LeaseLost()
 			slog.Warn("workload: the lease of a volume was lost: its container is stopped", "instance", iid, "volume", a.VolumeName, "code", ReasonVolumeLeaseLost)
 			if ia.markVolumeLeaseLost() {
-				r.post(func() { r.volumeLeaseLost(ia) })
+				r.post(func() { r.volumeStop(ia, ReasonVolumeLeaseLost) })
 			}
 		}
 		if err := retryUnavailable(ctx, func() error { return oc.lease.Start(ctx, oc.cp) }); err != nil {
@@ -1036,21 +1039,47 @@ func (ia *instanceAreas) stopLeases() {
 }
 
 // abandon closes every copy not closed yet without a push: what it held
-// stays in the working tree only. Their leases are not released.
-func (ia *instanceAreas) abandon() {
+// stays in the working tree only (a volume's is kept past the grace period,
+// retain). Their leases are not released.
+func (ia *instanceAreas) abandon() { ia.giveUp(context.Background(), false) }
+
+// giveUp is abandon; with release set the leases still held are released
+// (ctx bounds that), so another instance can take them at once.
+func (ia *instanceAreas) giveUp(ctx context.Context, release bool) {
 	ia.stopVolumeLoops()
 	ia.pushMu.Lock()
 	defer ia.pushMu.Unlock()
 	for i, cp := range ia.copies {
 		if !ia.done[i] {
 			_ = cp.Abort()
+			if v := ia.vol(i); v != nil {
+				v.retain()
+			}
 			ia.done[i] = true
 		}
 	}
-	ia.stopLeases()
+	for _, l := range ia.leases {
+		switch {
+		case l == nil:
+		case release:
+			_ = l.Release(ctx)
+		default:
+			l.Stop()
+		}
+	}
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
 	ia.finished, ia.failed = true, false
+}
+
+// holdsVolume reports whether the set has a volume of area areaID.
+func (ia *instanceAreas) holdsVolume(areaID string) bool {
+	for i, v := range ia.vols {
+		if v != nil && i < len(ia.copies) && filepath.Base(v.dir()) == areaID {
+			return true
+		}
+	}
+	return false
 }
 
 // closeAreas makes ia's final push once its container writes no more
@@ -1266,7 +1295,7 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 	}
 	done := make(chan struct{})
 	d.deleting = done
-	root := r.o.AreasDir
+	root, keep := r.o.AreasDir, r.keepsRetained(iid)
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
@@ -1276,8 +1305,12 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 		// The trees leave the mount allowlist before they go, so no start
 		// can mount one that is being deleted.
 		r.areas.forgetBelow(filepath.Join(root, iid))
-		if err := removeInstanceDir(root, iid); err != nil {
+		kept, err := removeInstanceDir(root, iid, keep)
+		if err != nil {
 			slog.Warn("workload: an instance's area working copies could not be deleted", "instance", iid, "code", areasync.CodeLocalIO)
+		}
+		if kept {
+			slog.Warn("workload: a volume with unpushed changes is kept past the grace period", "instance", iid, "code", codeVolumeRetained)
 		}
 		close(done)
 		r.post(func() {
@@ -1293,19 +1326,88 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 // directories of a read-only copy are mode 0555, so every directory is made
 // writable first. Everything goes through an os.Root on root and links are
 // never followed, so nothing outside the directory is touched.
-func removeInstanceDir(root, iid string) error {
+//
+// With keepRetained, an area directory holding retainedMarker (a volume
+// with unpushed changes) is left, and with it the instance directory; kept
+// reports that.
+func removeInstanceDir(root, iid string, keepRetained bool) (kept bool, err error) {
 	r, err := os.OpenRoot(root)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = r.Close() }()
-	_ = fs.WalkDir(r.FS(), iid, func(name string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			_ = r.Chmod(name, 0o700)
+	remove := func(name string) error {
+		_ = fs.WalkDir(r.FS(), name, func(name string, d fs.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = r.Chmod(name, 0o700)
+			}
+			return nil
+		})
+		return r.RemoveAll(name)
+	}
+	if !keepRetained {
+		return false, remove(iid)
+	}
+	entries, err := fs.ReadDir(r.FS(), iid)
+	if err != nil {
+		return false, remove(iid)
+	}
+	var errs []error
+	for _, e := range entries {
+		name := path.Join(iid, e.Name())
+		if _, err := r.Lstat(path.Join(name, retainedMarker)); e.IsDir() && err == nil {
+			kept = true
+			continue
 		}
-		return nil
-	})
-	return r.RemoveAll(iid)
+		errs = append(errs, remove(name))
+	}
+	if !kept {
+		errs = append(errs, r.Remove(iid))
+	}
+	return kept, errors.Join(errs...)
+}
+
+// definitionOf is the definition id of instance directory iid: the
+// container id itself, or the part before "-u-<key>" of an instance's.
+func definitionOf(iid string) string {
+	if loc := instanceNameRe.FindStringIndex(iid); loc != nil {
+		return iid[:loc[0]]
+	}
+	return iid
+}
+
+// keepsRetained reports whether the retained volumes below iid stay (on
+// the owner): while the definition they belong to is in the document, or
+// no document was applied yet (nothing tells that it is gone).
+func (r *Runtime) keepsRetained(iid string) bool {
+	if !r.applied {
+		return true
+	}
+	c := r.ctrs[definitionOf(iid)]
+	return c != nil && !c.removed
+}
+
+// scheduleRetainedDeletes gives the retained volume directories of
+// definition id (its own and its instances') the grace period once the
+// definition left the document (on the owner).
+func (r *Runtime) scheduleRetainedDeletes(id string) {
+	for _, iid := range leftoverAreaDirs(r.o.AreasDir) {
+		if definitionOf(iid) == id && r.ctrs[iid] == nil {
+			r.scheduleAreaDelete(iid)
+		}
+	}
+}
+
+// scheduleOrphanRetained gives the grace period again, at the first
+// document, to the directories a previous process left whose definition is
+// not in it: before a document the grace delete kept their retained
+// volumes (keepsRetained), now nothing wants them (on the owner).
+func (r *Runtime) scheduleOrphanRetained() {
+	for _, iid := range leftoverAreaDirs(r.o.AreasDir) {
+		if !r.keepsRetained(iid) && r.ctrs[iid] == nil {
+			r.scheduleAreaDelete(iid)
+		}
+	}
 }
 
 // leftoverAreaDirs lists the instance directories a previous agent process
@@ -1374,6 +1476,9 @@ func (ia *instanceAreas) states() []AreaSyncState {
 	out := make([]AreaSyncState, 0, len(ia.copies))
 	for i, cp := range ia.copies {
 		st := cp.State()
+		if v := ia.vol(i); v != nil && v.Problem() != "" {
+			st.Error = v.Problem() // the volume's own problem comes first
+		}
 		out = append(out, AreaSyncState{
 			Root: ia.roots[i], Kind: ia.kinds[i], Mode: st.Mode, Path: st.Path, RTTMillis: st.RTTMillis,
 			PendingLocal: st.PendingLocal, LastPush: timeOrNil(st.LastPush), LastPull: timeOrNil(st.LastPull),

@@ -255,31 +255,34 @@ func TestDocumentVolumesWithoutTheirArea(t *testing.T) {
 	})
 }
 
-// Two instance keys of a per_user container get two volume areas (owner
-// <container id>/<key>), each with its own rw secret and lease holder, in
-// the X-OP-Instance-Areas form the agent parses.
+// decodeInstanceAreas decodes an X-OP-Instance-Areas value.
+func decodeInstanceAreas(t *testing.T, v string) []InstanceAreaDTO {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []InstanceAreaDTO
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// Two users of a per_user container get two volume areas (owner
+// <container id>/<user id>), each with its own rw secret; one user's
+// instance keys share the user's area, each key its own lease holder
+// <server>/<owner>/<key>, in the X-OP-Instance-Areas form the agent parses.
 func TestPerUserInstancesGetOwnVolume(t *testing.T) {
 	e, c := volumeEnv(t)
-	decode := func(v string) []InstanceAreaDTO {
-		t.Helper()
-		raw, err := base64.StdEncoding.DecodeString(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var out []InstanceAreaDTO
-		if err := json.Unmarshal(raw, &out); err != nil {
-			t.Fatal(err)
-		}
-		return out
-	}
 	ids := map[string]string{}
-	for _, key := range []string{testVolumeKeyA, testVolumeKeyB} {
-		hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, key)
+	for _, tc := range []struct{ user, key string }{{"usr_a", testVolumeKeyA}, {"usr_a", testVolumeKeyB}, {"usr_b", testVolumeKeyA}} {
+		hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, tc.user, tc.key)
 		if err != nil || hdr == "" {
-			t.Fatalf("key %s: %q, %v", key, hdr, err)
+			t.Fatalf("%s/%s: %q, %v", tc.user, tc.key, hdr, err)
 		}
-		got := decode(hdr)
-		owner := c.ID + "/" + key
+		got := decodeInstanceAreas(t, hdr)
+		owner := c.ID + "/" + tc.user
 		area, err := e.areas.LiveFileAreaFor(e.ctx, AreaOwnerWorkload, owner, AreaScopeVolume, "data")
 		if err != nil || area.Mode != AreaModeExclusive {
 			t.Fatalf("area of %s: %+v, %v", owner, area, err)
@@ -287,32 +290,88 @@ func TestPerUserInstancesGetOwnVolume(t *testing.T) {
 		if len(got) != 1 || got[0].Kind != AgentAreaKindVolume || got[0].AreaID != area.ID || got[0].VolumeName != "data" ||
 			got[0].MountPath != "/var/lib/postgresql/data" || !got[0].Pause || len(got[0].PreSnapshot) != 3 ||
 			got[0].Access != AreaAccessRW || got[0].Mode != routing.AgentSyncInterval || got[0].IntervalSeconds != 60 ||
-			got[0].LeaseHolder != "srv_wl/"+owner || got[0].Writer != "volume data" || got[0].Root != "" || got[0].Secret == "" {
-			t.Fatalf("entries of %s: %+v", key, got)
+			got[0].LeaseHolder != "srv_wl/"+owner+"/"+tc.key || got[0].Writer != "volume data" || got[0].Root != "" || got[0].Secret == "" {
+			t.Fatalf("entries of %s/%s: %+v", tc.user, tc.key, got)
 		}
 		if s := e.workloadSecrets(owner); len(s) != 1 || !strings.HasPrefix(s[area.ID], AreaAccessRW+" ") {
 			t.Fatalf("secrets of %s: %v", owner, s)
 		}
-		ids[key] = area.ID
+		if prev, ok := ids[tc.user]; ok && prev != area.ID {
+			t.Fatalf("%s: a new instance key gave a new volume", tc.user)
+		}
+		ids[tc.user] = area.ID
 	}
-	if ids[testVolumeKeyA] == ids[testVolumeKeyB] {
-		t.Fatal("two instances share a volume")
+	if ids["usr_a"] == ids["usr_b"] {
+		t.Fatal("two users share a volume")
 	}
-	again, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, testVolumeKeyA)
-	if err != nil || decode(again)[0].AreaID != ids[testVolumeKeyA] {
-		t.Fatalf("the instance's volume moved: %v", err)
-	}
-	for name, key := range map[string]string{"bad key": "XYZ", "short key": "0123"} {
-		if hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, key); err != nil || hdr != "" {
+	for name, tc := range map[string]struct{ user, key string }{
+		"bad key": {"usr_a", "XYZ"}, "short key": {"usr_a", "0123"}, "no user": {"", testVolumeKeyA}, "user with a slash": {"usr_a/x", testVolumeKeyA},
+	} {
+		if hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, tc.user, tc.key); err != nil || hdr != "" {
 			t.Errorf("%s: %q, %v", name, hdr, err)
 		}
 	}
-	if hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, "ctr_gone", testVolumeKeyA); err != nil || hdr != "" {
+	if hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, "ctr_gone", "usr_a", testVolumeKeyA); err != nil || hdr != "" {
 		t.Errorf("gone container: %q, %v", hdr, err)
 	}
 	e.svc.agentFeatures = fakeAgentFeatures{"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore}, "srv_wl": {AgentFeatureAreaSync}}
-	if hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, testVolumeKeyA); err != nil || hdr != "" {
+	if hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, "usr_a", testVolumeKeyA); err != nil || hdr != "" {
 		t.Errorf("an agent without workload_volumes: %q, %v", hdr, err)
+	}
+}
+
+// perUserVolumeServer makes c the container of a per_user MCP server.
+func perUserVolumeServer(t *testing.T, e *areaEnv, c *routing.WorkloadContainer) routing.McpServer {
+	t.Helper()
+	srv, err := e.routes.CreateMcpServer(e.ctx, routing.McpServer{
+		ID: "mcp_1", Slug: "db", Name: "db", Kind: mcpconf.KindContainer, Enabled: true,
+		Settings: json.RawMessage(`{"identity":"per_user"}`), ContainerID: c.ID, CreatedAt: e.now, UpdatedAt: e.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.WorkloadType = routing.WorkloadTypeMcp
+	if err := e.routes.UpdateWorkloadContainer(e.ctx, *c); err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+// A user's volume survives what gives the user a new instance key: a
+// rotated credential (a new credential version) or a group change (a new
+// identity hash) -- the instance under the new key gets the same area.
+func TestUserVolumeKeptAcrossInstanceKeys(t *testing.T) {
+	e, c := volumeEnv(t)
+	perUserVolumeServer(t, e, &c)
+	u, err := e.dir.UserByID(e.ctx, "usr_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	areaOf := func(version int, identityHash string) string {
+		t.Helper()
+		key := routing.McpInstanceKey(c.ID, u.ID, version, identityHash)
+		hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, u.ID, key)
+		if err != nil || hdr == "" {
+			t.Fatalf("key %s: %q, %v", key, hdr, err)
+		}
+		got := decodeInstanceAreas(t, hdr)
+		if got[0].LeaseHolder != "srv_wl/"+c.ID+"/"+u.ID+"/"+key {
+			t.Fatalf("lease holder %q", got[0].LeaseHolder)
+		}
+		return got[0].AreaID
+	}
+	before := areaOf(0, mcpIdentityHash(u, []string{"staff"}))
+	if after := areaOf(1, mcpIdentityHash(u, []string{"staff"})); after != before {
+		t.Fatalf("a rotated credential moved the volume: %s -> %s", before, after)
+	}
+	if after := areaOf(1, mcpIdentityHash(u, []string{"staff", "admins"})); after != before {
+		t.Fatalf("a group change moved the volume: %s -> %s", before, after)
+	}
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.areas.LiveFileAreaFor(e.ctx, AreaOwnerWorkload, c.ID+"/"+u.ID, AreaScopeVolume, "data"); err != nil {
+		t.Fatalf("the sweep took the user's volume after a key change: %v", err)
 	}
 }
 
@@ -336,32 +395,14 @@ func TestVolumesUnavailableAtSave(t *testing.T) {
 }
 
 // The sweep soft-deletes a volume area whose container is gone, and a
-// per-user instance's whose key is no user's current one; the volumes of a
-// live container and of a user's current instance stay.
+// per-user server's whose user is gone; the volumes of a live container and
+// of a live user stay -- also when the container stops running a per_user
+// server or is no MCP container any more (switching back finds them).
 func TestSweepOrphansWorkloadVolumes(t *testing.T) {
 	e, c := volumeEnv(t)
-	if _, err := e.routes.CreateMcpServer(e.ctx, routing.McpServer{
-		ID: "mcp_1", Slug: "db", Name: "db", Kind: mcpconf.KindContainer, Enabled: true,
-		Settings: json.RawMessage(`{"identity":"per_user"}`), ContainerID: c.ID, CreatedAt: e.now, UpdatedAt: e.now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	c.WorkloadType = routing.WorkloadTypeMcp
-	if err := e.routes.UpdateWorkloadContainer(e.ctx, c); err != nil {
-		t.Fatal(err)
-	}
-	u, err := e.dir.UserByID(e.ctx, "usr_a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	groups, err := e.svc.userGroupNames(e.ctx, u.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	current := routing.McpInstanceKey(c.ID, u.ID, 0, mcpIdentityHash(u, groups))
-	gone := testVolumeKeyB
-	for _, key := range []string{current, gone} {
-		if _, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, key); err != nil {
+	srv := perUserVolumeServer(t, e, &c)
+	for _, user := range []string{"usr_a", "usr_b"} {
+		if _, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, user, testVolumeKeyA); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -370,26 +411,44 @@ func TestSweepOrphansWorkloadVolumes(t *testing.T) {
 	if _, _, err := e.svc.ensureVolumeArea(e.ctx, c.ID, "data"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
-		t.Fatal(err)
-	}
 	live := func(owner string) bool {
 		_, err := e.areas.LiveFileAreaFor(e.ctx, AreaOwnerWorkload, owner, AreaScopeVolume, "data")
 		return err == nil
 	}
-	if !live(c.ID+"/"+current) || !live(c.ID) {
-		t.Fatal("a live instance's volume was swept")
+	sweep := func() {
+		t.Helper()
+		if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if live(c.ID + "/" + gone) {
-		t.Fatal("the volume of a key no user has was kept")
+	sweep()
+	if !live(c.ID+"/usr_a") || !live(c.ID+"/usr_b") || !live(c.ID) {
+		t.Fatal("a live user's volume was swept")
+	}
+	srv.Settings = json.RawMessage(`{"identity":"shared"}`)
+	if _, err := e.routes.UpdateMcpServer(e.ctx, srv); err != nil {
+		t.Fatal(err)
+	}
+	c.WorkloadType = routing.WorkloadTypeGeneric
+	if err := e.routes.UpdateWorkloadContainer(e.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	sweep()
+	if !live(c.ID+"/usr_a") || !live(c.ID+"/usr_b") {
+		t.Fatal("an identity or type switch orphaned the users' volumes")
+	}
+	e.dir.mu.Lock()
+	delete(e.dir.users, "usr_b")
+	e.dir.mu.Unlock()
+	sweep()
+	if live(c.ID+"/usr_b") || !live(c.ID+"/usr_a") {
+		t.Fatal("the volume of a deleted user was kept, or another user's swept")
 	}
 	if err := e.routes.DeleteWorkloadContainer(e.ctx, c.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
-		t.Fatal(err)
-	}
-	if live(c.ID) || live(c.ID+"/"+current) {
+	sweep()
+	if live(c.ID) || live(c.ID+"/usr_a") {
 		t.Fatal("the volumes of a deleted container were kept")
 	}
 	all, _ := e.areas.AllFileAreas(e.ctx)
@@ -463,5 +522,30 @@ func TestWorkloadContainerVolumesCreateUpdate(t *testing.T) {
 	stored, err := f.e.routes.WorkloadContainer(ctx, dto.ID)
 	if err != nil || len(stored.Volumes) != 0 {
 		t.Fatalf("stored %+v, %v", stored.Volumes, err)
+	}
+}
+
+// The document budget counts a volume's area fields only where the entry
+// carries them: a per_user server's definition holds the settings alone
+// (its instances get their areas in X-OP-Instance-Areas).
+func TestBudgetCountsPerUserVolumesAsSettings(t *testing.T) {
+	e, c := volumeEnv(t)
+	entry := func() AgentWorkloadContainerDTO {
+		t.Helper()
+		got, err := e.svc.budgetContainerEntry(e.ctx, c, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	single := entry()
+	if len(single.Volumes) != 1 || single.Volumes[0].AreaID == "" || single.Volumes[0].Secret == "" || single.Volumes[0].LeaseHolder == "" {
+		t.Fatalf("a single-instance volume without its area at the budget: %+v", single.Volumes)
+	}
+	perUserVolumeServer(t, e, &c)
+	perUser := entry()
+	want := []AgentWorkloadVolumeDTO{{Name: "data", MountPath: "/var/lib/postgresql/data", Pause: true, PreSnapshot: c.Volumes[0].PreSnapshot, SyncIntervalSeconds: 60}}
+	if fmt.Sprint(perUser.Volumes) != fmt.Sprint(want) {
+		t.Fatalf("per_user volumes at the budget: %+v, want the settings only", perUser.Volumes)
 	}
 }

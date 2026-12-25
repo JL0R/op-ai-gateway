@@ -143,11 +143,17 @@ type fakeDocker struct {
 	onCreateErr func(name string, cfg docker.CreateConfig)
 	// Volumes (volumes_test.go): the exit code of every Exec, the user the
 	// image configures (Inspect), a Pause failure, and the hook run at every
-	// Pause and Unpause (under no lock).
-	execCode  int
-	imageUser string
-	pauseErr  error
-	onPause   func(id string, pausing bool)
+	// Pause and Unpause (under no lock). execHang makes every Exec block
+	// until its context ends (the exec stays running: ExecRunning reports
+	// it until execDone), unpauseErr fails every Unpause.
+	execCode   int
+	imageUser  string
+	pauseErr   error
+	unpauseErr error
+	onPause    func(id string, pausing bool)
+	execHang   bool
+	execSeq    int
+	execLive   map[string]bool
 }
 
 func newFakeDocker() *fakeDocker {

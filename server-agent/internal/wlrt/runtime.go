@@ -125,7 +125,8 @@ type dockerAPI interface {
 	RemoveImage(ctx context.Context, ref string) error
 	Pause(ctx context.Context, id string) error
 	Unpause(ctx context.Context, id string) error
-	Exec(ctx context.Context, id string, cmd []string) (int, error)
+	Exec(ctx context.Context, id string, cmd []string) (string, int, error)
+	ExecRunning(ctx context.Context, execID string) (bool, error)
 }
 
 // timer and clock let a test drive every runtime timer.
@@ -170,6 +171,10 @@ type Options struct {
 	// stay (workload_area_grace_seconds).
 	AreasDir  string
 	AreaGrace time.Duration
+	// NoVolumes refuses every definition with volumes (volumes_unsupported):
+	// the process may not read and own the containers' files
+	// (VolumeCapable is false).
+	NoVolumes bool
 	// GatewayURL and GatewayClient reach the gateway's area relay: an area's
 	// relay path is joined to GatewayURL and called with GatewayClient (the
 	// agent's own gateway transport). A nil client = no relay.
@@ -584,6 +589,7 @@ func (r *Runtime) apply(doc Document) {
 	if !r.applied {
 		r.applied = true
 		r.armPeriodic()
+		r.scheduleOrphanRetained()
 	}
 	if r.adopt == adoptNone && r.dockerUsable() {
 		r.beginAdoption()

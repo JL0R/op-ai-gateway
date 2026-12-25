@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
@@ -220,13 +219,15 @@ func (s *Service) checkWorkloadVolumesAvailable(ctx context.Context, serverID st
 	return nil
 }
 
-// workloadVolumeOwner is the owner id of an instance's volumes: the
-// container id, plus "/<instance key>" for a per-user instance.
-func workloadVolumeOwner(containerID, instanceKey string) string {
-	if instanceKey == "" {
+// workloadVolumeOwner is the owner id of a container's volumes: the
+// container id, plus "/<user id>" for a per-user server's. A user keeps
+// the same volumes across instance keys (a rotated credential, a group or
+// identity change gives the user a new instance, never new volumes).
+func workloadVolumeOwner(containerID, userID string) string {
+	if userID == "" {
 		return containerID
 	}
-	return containerID + "/" + instanceKey
+	return containerID + "/" + userID
 }
 
 // workloadAreaPrincipal is the principal of a volume owner's area secrets.
@@ -377,10 +378,21 @@ func stripVolumeAreas(vs []AgentWorkloadVolumeDTO) []AgentWorkloadVolumeDTO {
 
 // budgetVolumes is c's volume entries for the document budget: the settings
 // with every area field at its longest likely size, so a volume getting its
-// area later never pushes the document over.
-func budgetVolumes(c routing.WorkloadContainer) []AgentWorkloadVolumeDTO {
+// area later never pushes the document over -- for a per-user server's
+// definition the settings only, which is all its entry ever carries (its
+// instances get their areas in X-OP-Instance-Areas).
+func budgetVolumes(c routing.WorkloadContainer, perUser bool) []AgentWorkloadVolumeDTO {
 	if len(c.Volumes) == 0 {
 		return nil
+	}
+	if perUser {
+		out := make([]AgentWorkloadVolumeDTO, 0, len(c.Volumes))
+		for _, v := range c.Volumes {
+			out = append(out, AgentWorkloadVolumeDTO{
+				Name: v.Name, MountPath: v.MountPath, Pause: v.Pause, PreSnapshot: v.PreSnapshot, SyncIntervalSeconds: v.SyncIntervalSeconds,
+			})
+		}
+		return out
 	}
 	out := make([]AgentWorkloadVolumeDTO, 0, len(c.Volumes))
 	target := AreaTargetDTO{BaseURL: "https://" + strings.Repeat("h", 253) + ":65535", ServerName: strings.Repeat("h", 253), TLS: true}
@@ -417,16 +429,19 @@ func volumesInHash(vs []AgentWorkloadVolumeDTO) []volumeHashEntry {
 	return out
 }
 
-// WorkloadInstanceVolumes is the X-OP-Instance-Areas value of the per-user
-// instance instanceKey of container containerID: one volume entry per
-// declared volume, each with its own exclusive area (owner id
-// "<container id>/<instance key>"), the instance's rw secret, the targets
-// and the lease holder "<workload server id>/<owner id>". "" when the
-// container declares no volume or its volumes cannot run (the agent then
-// refuses to create the instance, volume_unavailable). The value holds
-// secrets: it goes into X-OP-Instance-Areas only.
-func (s *Service) WorkloadInstanceVolumes(ctx context.Context, containerID, instanceKey string) (string, error) {
-	if s.routes == nil || !validInstanceKey(instanceKey) {
+// WorkloadInstanceVolumes is the X-OP-Instance-Areas value of user
+// userID's per-user instance instanceKey of container containerID: one
+// volume entry per declared volume, each with its own exclusive area (owner
+// id "<container id>/<user id>": the user's, whatever instance key the
+// user's credentials and identity give), the owner's rw secret, the targets
+// and the lease holder "<workload server id>/<owner id>/<instance key>" (an
+// instance under a new key is another holder: the agent stops the old one
+// first, and the area's lease tells an old one on another server apart).
+// "" when the container declares no volume or its volumes cannot run (the
+// agent then refuses to create the instance, volume_unavailable). The value
+// holds secrets: it goes into X-OP-Instance-Areas only.
+func (s *Service) WorkloadInstanceVolumes(ctx context.Context, containerID, userID, instanceKey string) (string, error) {
+	if s.routes == nil || userID == "" || strings.Contains(userID, "/") || !validInstanceKey(instanceKey) {
 		return "", nil
 	}
 	c, err := s.routes.WorkloadContainer(ctx, containerID)
@@ -449,7 +464,7 @@ func (s *Service) WorkloadInstanceVolumes(ctx context.Context, containerID, inst
 			s.transferDocumentChanged(serverID)
 		}
 	}()
-	owner := workloadVolumeOwner(c.ID, instanceKey)
+	owner := workloadVolumeOwner(c.ID, userID)
 	targets := map[string][]AreaTargetDTO{}
 	out := make([]InstanceAreaDTO, 0, len(c.Volumes))
 	for _, v := range c.Volumes {
@@ -473,7 +488,7 @@ func (s *Service) WorkloadInstanceVolumes(ctx context.Context, containerID, inst
 			AreaID: va.area.ID, Access: AreaAccessRW, DEK: va.dek, Targets: targets[va.area.StorageServerID],
 			RelayURL: AgentAreaRelayPath, Secret: va.secret, Mode: routing.AgentSyncInterval, IntervalSeconds: v.SyncIntervalSeconds,
 			Writer: volumeWriterPrefix + v.Name, Kind: AgentAreaKindVolume, MountPath: v.MountPath,
-			LeaseHolder: c.ServerID + "/" + owner, VolumeName: v.Name, Pause: v.Pause,
+			LeaseHolder: c.ServerID + "/" + owner + "/" + instanceKey, VolumeName: v.Name, Pause: v.Pause,
 			PreSnapshot: append([]string(nil), v.PreSnapshot...),
 		})
 	}
@@ -494,57 +509,24 @@ func validInstanceKey(k string) bool {
 }
 
 // workloadVolumeOrphaned reports whether the volume area of ownerID is no
-// instance's any more: its container is gone, or (a per-user instance's
-// volume) the container no longer runs a per_user server or no user's
-// current instance key is the one in ownerID any more (a credentials or
-// identity change gave the user a new instance and so a new volume).
+// container's or user's any more: its container is gone, or (a per-user
+// server's volume, "<container id>/<user id>") its user is. Two reads at
+// most, whatever the number of users. A change of the container's type or
+// identity mode orphans nothing: switching back finds the volumes again.
 func (s *Service) workloadVolumeOrphaned(ctx context.Context, ownerID string) (bool, error) {
 	if s.routes == nil {
 		return false, nil
 	}
-	containerID, key, perUser := strings.Cut(ownerID, "/")
-	c, err := s.routes.WorkloadContainer(ctx, containerID)
+	containerID, userID, perUser := strings.Cut(ownerID, "/")
+	_, err := s.routes.WorkloadContainer(ctx, containerID)
 	if gone, err := lookupGone(err); gone || err != nil {
 		return gone, err
 	}
-	if !perUser {
+	if !perUser || s.users == nil {
 		return false, nil
 	}
-	if c.WorkloadType != routing.WorkloadTypeMcp {
-		return true, nil
-	}
-	srv, found, err := s.mcpServerForContainer(ctx, c.ID)
-	if err != nil || !found {
-		return !found && err == nil, err
-	}
-	cs, err := containerSettingsOf(srv)
-	if err != nil {
-		return false, err
-	}
-	if cs.Identity != mcpconf.IdentityPerUser {
-		return true, nil
-	}
-	if s.users == nil {
-		return false, nil
-	}
-	users, err := s.users.ListUsers(ctx)
-	if err != nil {
-		return false, err
-	}
-	for _, u := range users {
-		groups, err := s.userGroupNames(ctx, u.ID)
-		if err != nil {
-			return false, err
-		}
-		_, version, err := s.storedCredentialValues(ctx, u.ID, srv.ID)
-		if err != nil {
-			return false, err
-		}
-		if routing.McpInstanceKey(c.ID, u.ID, version, mcpIdentityHash(u, groups)) == key {
-			return false, nil
-		}
-	}
-	return true, nil
+	_, err = s.users.UserByID(ctx, userID)
+	return lookupGone(err)
 }
 
 // sameWorkloadVolumes reports whether a and b declare the same volumes.

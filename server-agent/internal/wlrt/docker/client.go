@@ -673,45 +673,68 @@ func (c *Client) Unpause(ctx context.Context, id string) error {
 var execPollEvery = 200 * time.Millisecond
 
 // Exec runs cmd in the running container id, detached (no stream: its
-// output is discarded, never logged), and waits for it to end: the answer is
-// its exit code. Only ctx bounds the wait; a process that outlives it keeps
-// running in the container (the Engine cannot kill an exec).
-func (c *Client) Exec(ctx context.Context, id string, cmd []string) (int, error) {
+// output goes nowhere), and waits for it to end: the answer is its exit
+// code. execID names the process once it was started, also when ctx ends
+// first -- the process then keeps running in the container (the Engine API
+// cannot stop an exec), and ExecRunning tells when it ended.
+func (c *Client) Exec(ctx context.Context, id string, cmd []string) (execID string, code int, err error) {
 	if len(cmd) == 0 {
-		return 0, fail(ReasonDaemonError)
+		return "", 0, fail(ReasonDaemonError)
 	}
 	var created struct {
 		ID string `json:"Id"`
 	}
 	body := map[string]any{"Cmd": cmd, "AttachStdin": false, "AttachStdout": false, "AttachStderr": false, "Tty": false}
 	if err := c.getJSON(ctx, jsonRequest{method: http.MethodPost, path: containerPath(id, "/exec"), body: body}, &created, http.StatusCreated); err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	if created.ID == "" || strings.ContainsAny(created.ID, "/?#") {
-		return 0, fail(ReasonDaemonError)
+		return "", 0, fail(ReasonDaemonError)
 	}
 	if err := c.callJSON(ctx, "/exec/"+created.ID+"/start", map[string]any{"Detach": true, "Tty": false}, http.StatusOK, http.StatusNoContent); err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	for {
-		var st struct {
-			Running  bool `json:"Running"`
-			ExitCode int  `json:"ExitCode"`
+		running, code, err := c.execState(ctx, created.ID)
+		if err != nil {
+			return created.ID, 0, err
 		}
-		if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: "/exec/" + created.ID + "/json"}, &st, http.StatusOK); err != nil {
-			return 0, err
-		}
-		if !st.Running {
-			return st.ExitCode, nil
+		if !running {
+			return created.ID, code, nil
 		}
 		t := time.NewTimer(execPollEvery)
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return 0, ctx.Err()
+			return created.ID, 0, ctx.Err()
 		case <-t.C:
 		}
 	}
+}
+
+// ExecRunning reports whether the exec process execID (from Exec) still
+// runs. An exec the daemon no longer knows (its container is gone) has
+// ended.
+func (c *Client) ExecRunning(ctx context.Context, execID string) (bool, error) {
+	if execID == "" || strings.ContainsAny(execID, "/?#") {
+		return false, fail(ReasonDaemonError)
+	}
+	running, _, err := c.execState(ctx, execID)
+	if ReasonOf(err) == ReasonNotFound {
+		return false, nil
+	}
+	return running, err
+}
+
+func (c *Client) execState(ctx context.Context, execID string) (running bool, code int, err error) {
+	var st struct {
+		Running  bool `json:"Running"`
+		ExitCode int  `json:"ExitCode"`
+	}
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: "/exec/" + execID + "/json"}, &st, http.StatusOK); err != nil {
+		return false, 0, err
+	}
+	return st.Running, st.ExitCode, nil
 }
 
 // callJSON is a POST with a JSON body whose answer is of no interest.

@@ -6,6 +6,8 @@ package wlrt
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/areaclient"
@@ -41,22 +43,52 @@ func (f *fakeDocker) Pause(_ context.Context, id string) error {
 func (f *fakeDocker) Unpause(_ context.Context, id string) error {
 	f.mu.Lock()
 	f.record("unpause " + id)
-	hook := f.onPause
+	err, hook := f.unpauseErr, f.onPause
 	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	if hook != nil {
 		hook(id, false)
 	}
 	return nil
 }
 
-func (f *fakeDocker) Exec(_ context.Context, id string, cmd []string) (int, error) {
+func (f *fakeDocker) Exec(ctx context.Context, id string, cmd []string) (string, int, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.record("exec " + id + " " + strings.Join(cmd, " "))
 	if f.ctrs[id] == nil {
-		return 0, &docker.Error{Reason: docker.ReasonNotFound}
+		f.mu.Unlock()
+		return "", 0, &docker.Error{Reason: docker.ReasonNotFound}
 	}
-	return f.execCode, nil
+	f.execSeq++
+	execID := fmt.Sprintf("exec-%d", f.execSeq)
+	hang, code := f.execHang, f.execCode
+	if hang {
+		if f.execLive == nil {
+			f.execLive = map[string]bool{}
+		}
+		f.execLive[execID] = true
+	}
+	f.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return execID, 0, ctx.Err()
+	}
+	return execID, code, nil
+}
+
+func (f *fakeDocker) ExecRunning(_ context.Context, execID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.execLive[execID], nil
+}
+
+// execDone ends every hanging exec as far as ExecRunning tells.
+func (f *fakeDocker) execDone() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clear(f.execLive)
 }
 
 // ---- the storage listener of a volume ----
@@ -266,10 +298,17 @@ func TestIntervalSnapshotPausesAroundCopyOnly(t *testing.T) {
 	if first < 0 || chunks < 0 || chunks > first {
 		t.Fatalf("no chunk upload before the push: %v", calls)
 	}
+	// Every cycle begins with an unpause (a container an earlier cycle could
+	// not thaw is thawed first); the one that counts follows the pause.
 	pause := slices.Index(calls, "pause "+c.id)
-	unpause := slices.Index(calls, "unpause "+c.id)
-	if pause < 0 || unpause < pause || chunks < unpause {
-		t.Fatalf("order %v: want pause, unpause, then chunks and push", calls)
+	unpause := -1
+	if pause >= 0 {
+		if j := slices.Index(calls[pause:], "unpause "+c.id); j >= 0 {
+			unpause = pause + j
+		}
+	}
+	if pause < 0 || unpause < pause || chunks < unpause || slices.Index(calls, "unpause "+c.id) > pause {
+		t.Fatalf("order %v: want unpause, pause, unpause, then chunks and push", calls)
 	}
 	tree, err := cl.LoadTree(context.Background())
 	if err != nil || m.Seq != tree.Seq || m.Kind != areaclient.SnapshotAuto {
@@ -454,6 +493,28 @@ func TestVolumesNeedTheAreasDir(t *testing.T) {
 	}
 }
 
+// An agent that may not read and own the containers' files (NoVolumes)
+// never runs a definition with volumes, nor an instance of one.
+func TestVolumesNeedTheFileCapabilities(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, func(o *Options) { o.AreasDir, o.NoVolumes = t.TempDir(), true })
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 60}}
+	h.r.Apply(docOf(volumeSpec(srv, true), def))
+	if st := h.waitState("vc", StateNotPermitted); st.Reason != ReasonVolumesUnsupported {
+		t.Fatalf("status %+v", st)
+	}
+	a := testVolume(srv, true).area()
+	if res := h.ensureWithAreas("mc", ikey(1), []InstanceArea{a}); !errors.Is(res.err, ErrUnavailable{Reason: ReasonNotPermitted}) {
+		t.Fatalf("instance: %v", res.err)
+	}
+	if got := fd.callsWith("create "); len(got) != 0 {
+		t.Fatalf("created without the capabilities: %v", got)
+	}
+}
+
 // A document volume the gateway could not give an area fails the start.
 func TestDocumentVolumeWithoutAreaIsUnavailable(t *testing.T) {
 	fd := newFakeDocker()
@@ -592,5 +653,391 @@ func TestMirrorTreeCopiesChangesOnly(t *testing.T) {
 	entries, _ := os.ReadDir(outside)
 	if len(entries) != 0 {
 		t.Fatalf("the mirror wrote through the link: %v", entries)
+	}
+}
+
+// ---- fix round 1: what a snapshot must never lose ----
+
+// skipAsRoot skips a test that needs an unreadable file: root reads
+// everything.
+func skipAsRoot(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode-0000 directory")
+	}
+}
+
+// volumeSet is the open set of instance iid (the test waits for it).
+func volumeSet(t *testing.T, h *harness, iid string) *instanceAreas {
+	t.Helper()
+	var set *instanceAreas
+	h.waitFor("the set of "+iid, func() bool {
+		if sets := h.r.areas.setsOf(iid); len(sets) > 0 {
+			set = sets[0]
+			return true
+		}
+		return false
+	})
+	return set
+}
+
+// waitProblem waits for the set's first copy to report code as its error.
+func waitProblem(t *testing.T, h *harness, set *instanceAreas, code string) {
+	t.Helper()
+	h.waitFor("sync state error "+code, func() bool {
+		st := set.states()
+		return len(st) > 0 && st[0].Error == code
+	})
+}
+
+// A directory or file the mirror cannot read is kept in the staging tree as
+// it was -- never pruned -- and the mirror reports the failure.
+func TestMirrorTreeKeepsWhatItCannotRead(t *testing.T) {
+	skipAsRoot(t)
+	src, dst := t.TempDir(), t.TempDir()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.MkdirAll(filepath.Join(src, "keep", "sub"), 0o750))
+	must(os.WriteFile(filepath.Join(src, "keep", "sub", "f"), []byte("deep"), 0o640))
+	must(os.WriteFile(filepath.Join(src, "top"), []byte("old"), 0o640))
+	must(mirrorTree(src, dst, nil))
+	must(os.Chmod(filepath.Join(src, "keep"), 0))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(src, "keep"), 0o750) })
+	must(os.WriteFile(filepath.Join(src, "top"), []byte("newer"), 0o640))
+	must(os.Chmod(filepath.Join(src, "top"), 0))
+	if err := mirrorTree(src, dst, nil); err == nil {
+		t.Fatal("an unreadable directory and file mirrored without an error")
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "keep", "sub", "f")); err != nil || string(got) != "deep" {
+		t.Fatalf("below the unreadable directory: %q, %v -- pruned", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "top")); err != nil || string(got) != "old" {
+		t.Fatalf("the unreadable file: %q, %v -- want its last staged copy", got, err)
+	}
+}
+
+// A volume directory that cannot be read is never pushed as a deletion:
+// no interval push and no final push is made from a partial staging tree,
+// the area keeps the files, and the sync state says why.
+func TestUnreadableVolumeDirectoryNeverPrunesTheArea(t *testing.T) {
+	skipAsRoot(t)
+	fastVolumes(t)
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	h.r.Apply(docOf(volumeSpec(vl.srv, false)))
+	h.waitState("vc", StateRunning)
+	vol := volDir(dir, "vc", testAreaB)
+	keep := filepath.Join(vol, "keep")
+	if err := os.MkdirAll(keep, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keep, "f"), []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cl := volumeClient(t, vl.srv)
+	m := waitMark(t, h, cl, 0, areaclient.SnapshotTorn)
+	if tree, err := cl.LoadTree(context.Background()); err != nil || tree.Nodes["/keep/f"].Size == 0 {
+		t.Fatalf("not pushed before the test: %v %v", tree, err)
+	}
+	set := volumeSet(t, h, "vc")
+	if err := os.Chmod(keep, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(keep, 0o750) })
+	if err := os.WriteFile(filepath.Join(vol, "other"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitProblem(t, h, set, codeVolumeStageFailed)
+	pushes := len(fd.callsWith("push"))
+	time.Sleep(10 * testVolume(vl.srv, false).interval())
+	if n := len(fd.callsWith("push")); n != pushes {
+		t.Fatalf("%d interval pushes from a partial staging tree", n-pushes)
+	}
+	id := fd.byName("op-wl-vc").id
+	h.r.Apply(docOf())
+	h.waitFor("the stop", func() bool { return slices.Contains(fd.allCalls(), "stop "+id) })
+	h.waitFor("the final push given up", set.pending)
+	if n := len(fd.callsWith("push")); n != pushes {
+		t.Fatalf("a final push from a partial staging tree (%d pushes)", n-pushes)
+	}
+	tree, err := cl.LoadTree(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := tree.Nodes["/keep/f"]; !ok || n.Size != int64(len("precious")) {
+		t.Fatalf("the area lost what could not be read: %v", tree.Paths())
+	}
+	if lastMark(t, cl).Seq != m.Seq {
+		t.Fatal("a mark was put over the failed staging")
+	}
+	if st := set.states(); st[0].Error != codeVolumeStageFailed {
+		t.Fatalf("sync state %+v, want %s", st[0], codeVolumeStageFailed)
+	}
+}
+
+// interval is the snapshot interval of v in test time.
+func (v VolumeSpec) interval() time.Duration {
+	return time.Duration(v.SyncIntervalSeconds) * volumeIntervalUnit
+}
+
+// A container a snapshot could not unpause is never left frozen: after the
+// last try it is stopped as a crash with reason volume_unpause_failed, which
+// the backoff restarts.
+func TestFailedUnpauseStopsTheContainer(t *testing.T) {
+	fastVolumes(t)
+	prevTries, prevWait := volumeUnpauseTries, volumeUnpauseWait
+	volumeUnpauseTries, volumeUnpauseWait = 2, time.Millisecond
+	t.Cleanup(func() { volumeUnpauseTries, volumeUnpauseWait = prevTries, prevWait })
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	h.r.Apply(docOf(volumeSpec(vl.srv, true)))
+	h.waitState("vc", StateRunning)
+	id := fd.byName("op-wl-vc").id
+	set := volumeSet(t, h, "vc")
+	fd.mu.Lock()
+	fd.unpauseErr = &docker.Error{Reason: docker.ReasonDaemonError}
+	fd.mu.Unlock()
+	if err := os.WriteFile(filepath.Join(volDir(dir, "vc", testAreaB), "a"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.waitFor("the stop", func() bool { return slices.Contains(fd.allCalls(), "stop "+id) })
+	h.waitFor("volume_unpause_failed", func() bool {
+		st, ok := h.status("vc")
+		return ok && st.Reason == ReasonVolumeUnpauseFailed && st.State != StateRunning
+	})
+	if got := set.vol(0).Problem(); got != ReasonVolumeUnpauseFailed {
+		t.Fatalf("volume problem %q", got)
+	}
+	if n := len(fd.callsWith("unpause " + id)); n < volumeUnpauseTries {
+		t.Fatalf("%d unpause tries, want at least %d", n, volumeUnpauseTries)
+	}
+}
+
+// A pre_snapshot command that hangs is bounded by the interval: the
+// snapshot goes on (paused) without it, no second command is started while
+// the first still runs, the sync state says so, and once it ended the next
+// cycle starts one again.
+func TestHungPreSnapshotNeverPilesUp(t *testing.T) {
+	fastVolumes(t)
+	fd := newFakeDocker()
+	fd.execHang = true
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	spec := volumeSpec(vl.srv, true)
+	spec.Volumes[0].PreSnapshot = []string{"sleep", "infinity"}
+	h.r.Apply(docOf(spec))
+	h.waitState("vc", StateRunning)
+	set := volumeSet(t, h, "vc")
+	if err := os.WriteFile(filepath.Join(volDir(dir, "vc", testAreaB), "a"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The default bound is ten minutes: only the interval bound lets a
+	// snapshot through here.
+	waitMark(t, h, volumeClient(t, vl.srv), 0, areaclient.SnapshotPaused)
+	waitProblem(t, h, set, codeVolumePreSnapshotRunning)
+	time.Sleep(10 * spec.Volumes[0].interval())
+	if n := len(fd.callsWith("exec ")); n != 1 {
+		t.Fatalf("%d pre_snapshot commands started while the first still runs", n)
+	}
+	fd.execDone()
+	h.waitFor("a new pre_snapshot", func() bool { return len(fd.callsWith("exec ")) > 1 })
+}
+
+// A volume whose lease is lost keeps its working copy (marked retained);
+// the grace period deletes the instance's other trees but keeps it while
+// the definition is in the document, and lets it go once the definition
+// left.
+func TestRetainedVolumeOutlivesTheGracePeriod(t *testing.T) {
+	prevTTL, prevRenew := areaLeaseTTL, areaLeaseRenew
+	areaLeaseTTL, areaLeaseRenew = time.Second, 100*time.Millisecond
+	t.Cleanup(func() { areaLeaseTTL, areaLeaseRenew = prevTTL, prevRenew })
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 3600}}
+	h.r.Apply(docOf(def))
+	key := ikey(1)
+	iid := InstanceID("mc", key)
+	a := testVolume(vl.srv, true).area()
+	a.LeaseHolder, a.IntervalSeconds = "srv_wl/mc/u1/"+key, 3600
+	res := h.ensureWithAreas("mc", key, []InstanceArea{a})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	res.release()
+	unpushed := filepath.Join(volDir(dir, iid, testAreaB), "unpushed")
+	if err := os.WriteFile(unpushed, []byte("only here"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vl.failRenew.Store(true)
+	marker := filepath.Join(dir, iid, testAreaB, retainedMarker)
+	h.waitFor("the retained marker", func() bool { return exists(marker) })
+	vl.failRenew.Store(false)
+	if err := h.r.StopInstance(context.Background(), "mc", key); err != nil && !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	h.waitInstanceGone("mc", key)
+	h.adv(61 * time.Minute)
+	h.settled()
+	h.r.call(func() {})
+	if !exists(unpushed) {
+		t.Fatal("unpushed volume changes were deleted with the grace period")
+	}
+	h.r.Apply(docOf())
+	h.settled()
+	h.adv(61 * time.Minute)
+	h.waitFor("the retained volume deleted with its definition", func() bool { return !exists(filepath.Join(dir, iid)) })
+}
+
+// perUserVolumeArea is the volume entry of instance key of user u.
+func perUserVolumeArea(srv *httptest.Server, u, key string) InstanceArea {
+	a := testVolume(srv, true).area()
+	a.LeaseHolder = "srv_wl/mc/" + u + "/" + key
+	return a
+}
+
+// One user's volume follows the user across instance keys (a rotated
+// credential): a start under a new key stops the instance that holds the
+// volume first -- its final push, clean mark and lease release -- and then
+// starts with everything the old one wrote.
+func TestPerUserVolumeMovesToTheNewInstanceKey(t *testing.T) {
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 3600}}
+	h.r.Apply(docOf(def))
+	k1, k2 := ikey(1), ikey(2)
+	res := h.ensureWithAreas("mc", k1, []InstanceArea{perUserVolumeArea(vl.srv, "u1", k1)})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	res.release()
+	if err := os.WriteFile(filepath.Join(volDir(dir, InstanceID("mc", k1), testAreaB), "notes"), []byte("from key 1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res = h.ensureWithAreas("mc", k2, []InstanceArea{perUserVolumeArea(vl.srv, "u1", k2)})
+	if !errors.Is(res.err, ErrUnavailable{Reason: ReasonInstanceStopping}) {
+		t.Fatalf("start under the new key while the old one holds the volume: %v", res.err)
+	}
+	h.waitInstanceGone("mc", k1)
+	h.waitFor("the new instance", func() bool {
+		res = h.ensureWithAreas("mc", k2, []InstanceArea{perUserVolumeArea(vl.srv, "u1", k2)})
+		return res.err == nil
+	})
+	defer res.release()
+	got, err := os.ReadFile(filepath.Join(volDir(dir, InstanceID("mc", k2), testAreaB), "notes"))
+	if err != nil || string(got) != "from key 1" {
+		t.Fatalf("the new instance's volume: %q, %v", got, err)
+	}
+	lease, err := volumeClient(t, vl.srv).Lease(context.Background())
+	if err != nil || lease.Holder != "srv_wl/mc/u1/"+k2 {
+		t.Fatalf("lease %+v, %v", lease, err)
+	}
+}
+
+// A retained working copy of another instance key (its final push never
+// made) is moved over to the new instance of the same volume area, which
+// pushes it.
+func TestRetainedVolumeMovesToTheNewInstanceKey(t *testing.T) {
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 3600}}
+	h.r.Apply(docOf(def))
+	k1, k2 := ikey(1), ikey(2)
+	old := filepath.Join(dir, InstanceID("mc", k1), testAreaB)
+	if err := os.MkdirAll(filepath.Join(old, "vol"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, "vol", "kept"), []byte("never pushed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, retainedMarker), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := h.ensureWithAreas("mc", k2, []InstanceArea{perUserVolumeArea(vl.srv, "u1", k2)})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	res.release()
+	if got, err := os.ReadFile(filepath.Join(volDir(dir, InstanceID("mc", k2), testAreaB), "kept")); err != nil || string(got) != "never pushed" {
+		t.Fatalf("moved over: %q, %v", got, err)
+	}
+	if exists(old) {
+		t.Fatal("the retained copy is still under the old key")
+	}
+	if err := h.r.StopInstance(context.Background(), "mc", k2); err != nil {
+		t.Fatal(err)
+	}
+	h.waitInstanceGone("mc", k2)
+	h.waitFor("the kept change pushed", func() bool {
+		tree, err := volumeClient(t, vl.srv).LoadTree(context.Background())
+		return err == nil && tree.Nodes["/kept"].Size == int64(len("never pushed"))
+	})
+	if exists(filepath.Join(dir, InstanceID("mc", k2), testAreaB, retainedMarker)) {
+		t.Fatal("the marker outlived the push")
+	}
+}
+
+// A retained volume a previous process left is kept until the first
+// document tells whether its definition is still wanted: then it gets the
+// grace period when it is not, and stays when it is.
+func TestRetainedLeftoverFollowsTheFirstDocument(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(iid string) string {
+		t.Helper()
+		area := filepath.Join(dir, iid, testAreaB)
+		if err := os.MkdirAll(filepath.Join(area, "vol"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(area, retainedMarker), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return area
+	}
+	wanted, orphan := mk(InstanceID("mc", ikey(1))), mk(InstanceID("gone", ikey(1)))
+	fd := newFakeDocker()
+	h := newHarness(t, fd, func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
+	h.r.call(func() {})
+	h.adv(61 * time.Minute)
+	h.settled()
+	if !exists(wanted) || !exists(orphan) {
+		t.Fatal("a retained volume went before the first document")
+	}
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 60}}
+	h.r.Apply(docOf(def))
+	h.settled()
+	h.adv(61 * time.Minute)
+	h.waitFor("the orphan deleted", func() bool { return !exists(filepath.Dir(orphan)) })
+	if !exists(wanted) {
+		t.Fatal("a retained volume of a definition in the document was deleted")
+	}
+}
+
+// An entry that vanished since the walk listed it is gone, not a failure;
+// any other failure keeps the entry and its subtree and fails the mirror.
+func TestMirrorFailKeepsAllButVanished(t *testing.T) {
+	m := &mirror{}
+	m.fail("tmp/journal", fs.ErrNotExist)
+	if m.err != nil || m.isKept("tmp/journal") {
+		t.Fatalf("a vanished entry failed the mirror (%v) or was kept", m.err)
+	}
+	m.fail("data", fs.ErrPermission)
+	if !errors.Is(m.err, fs.ErrPermission) || !m.isKept("data") || !m.isKept("data/base/1") || m.isKept("database") {
+		t.Fatalf("an unreadable entry: err %v, kept %v", m.err, m.kept)
+	}
+	m = &mirror{}
+	if m.fail(".", fs.ErrNotExist); m.err == nil || !m.isKept("anything") {
+		t.Fatal("a vanished root must keep the whole staging tree")
 	}
 }

@@ -117,7 +117,7 @@ func (r *remote) instance(ctx context.Context, p Principal, srv routing.McpServe
 			// The volumes (areas and keys made on first use) are asked only
 			// when the router creates the instance.
 			auth.build = func(ctx context.Context) (map[string]string, string, error) {
-				areas, err := vols.WorkloadInstanceVolumes(ctx, srv.ContainerID, key)
+				areas, err := vols.WorkloadInstanceVolumes(ctx, srv.ContainerID, p.Token.UserID, key)
 				return env, areas, err
 			}
 		}

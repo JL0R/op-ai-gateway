@@ -180,23 +180,24 @@ func TestPerUserTemplateInstanceList(t *testing.T) {
 	}
 }
 
-// fakeInstanceVolumes answers "vol-<container>-<key>" and counts the asks.
+// fakeInstanceVolumes answers "vol-<container>-<user>-<key>" and counts the
+// asks.
 type fakeInstanceVolumes struct {
 	mu   sync.Mutex
 	asks []string
 }
 
-func (f *fakeInstanceVolumes) WorkloadInstanceVolumes(_ context.Context, containerID, key string) (string, error) {
+func (f *fakeInstanceVolumes) WorkloadInstanceVolumes(_ context.Context, containerID, userID, key string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.asks = append(f.asks, key)
-	return base64.StdEncoding.EncodeToString([]byte("vol-" + containerID + "-" + key)), nil
+	f.asks = append(f.asks, userID+"/"+key)
+	return base64.StdEncoding.EncodeToString([]byte("vol-" + containerID + "-" + userID + "-" + key)), nil
 }
 
 // TestPerUserInstanceVolumesSentWithTheEnvironment: a per-user instance's
 // volumes are made only when the router asks for the environment, for the
-// instance's own key, and travel in X-OP-Instance-Areas on that request
-// only.
+// instance's own user and key, and travel in X-OP-Instance-Areas on that
+// request only.
 func TestPerUserInstanceVolumesSentWithTheEnvironment(t *testing.T) {
 	vols := &fakeInstanceVolumes{}
 	e := newRemoteEnv(t, perUserSettings, func(o *RemoteOptions) { o.Volumes = vols }, "echo")
@@ -205,7 +206,7 @@ func TestPerUserInstanceVolumesSentWithTheEnvironment(t *testing.T) {
 		t.Fatalf("call = %v %q", res.IsError, text)
 	}
 	key := InstanceKey(testContainerID, "u1", 1, "hash-u1")
-	want := base64.StdEncoding.EncodeToString([]byte("vol-" + testContainerID + "-" + key))
+	want := base64.StdEncoding.EncodeToString([]byte("vol-" + testContainerID + "-u1-" + key))
 	withAreas := 0
 	for _, r := range e.router.requests() {
 		areas := r.header.Get(instanceAreasHeader)
@@ -222,7 +223,7 @@ func TestPerUserInstanceVolumesSentWithTheEnvironment(t *testing.T) {
 	vols.mu.Lock()
 	asks := slices.Clone(vols.asks)
 	vols.mu.Unlock()
-	if withAreas != 1 || !slices.Equal(asks, []string{key}) {
+	if withAreas != 1 || !slices.Equal(asks, []string{"u1/" + key}) {
 		t.Fatalf("requests with areas = %d, asks = %v", withAreas, asks)
 	}
 	if res, _ := callText(t, cs, "files_echo"); res.IsError {

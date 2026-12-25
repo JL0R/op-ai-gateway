@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"sort"
 	"time"
 )
@@ -149,6 +150,14 @@ func (r *Runtime) ensureInstance(id, key string, env map[string]string, areas []
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonVolumeUnavailable}}
 		return
 	}
+	if r.volumeHeldBySibling(id, iid, areas) {
+		// Another instance of the definition (the same user under an older
+		// instance key) has one of these volumes: it stops first -- its
+		// final push, clean mark and lease release -- and the caller
+		// retries once it is down.
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonInstanceStopping}}
+		return
+	}
 	if err := r.makeRoom(p); err != nil {
 		w.reply <- ensureResult{release: noop, err: err}
 		return
@@ -162,6 +171,34 @@ func (r *Runtime) ensureInstance(id, key string, env map[string]string, areas []
 	r.ctrs[iid] = c
 	r.logs.configure(iid, spec.Secrets, spec.RegistryAuth)
 	r.ensure(iid, w)
+}
+
+// volumeHeldBySibling reports whether another instance of definition id
+// than iid holds a volume area of areas, and begins its stop when it runs
+// (on the owner). The volume areas are the user's, so two instances of one
+// user never write one volume at a time.
+func (r *Runtime) volumeHeldBySibling(id, iid string, areas []InstanceArea) bool {
+	want := map[string]bool{}
+	for _, a := range areas {
+		if a.Kind == AreaKindVolume {
+			want[a.AreaID] = true
+		}
+	}
+	if len(want) == 0 {
+		return false
+	}
+	held := false
+	for _, o := range r.ctrs {
+		if o.parent != id || o.id == iid || !slices.ContainsFunc(o.areaSpecs, func(a InstanceArea) bool { return a.Kind == AreaKindVolume && want[a.AreaID] }) {
+			continue
+		}
+		held = true
+		if !o.removed {
+			o.removed = true
+			r.reconcile(o)
+		}
+	}
+	return held
 }
 
 // instanceAreasFor is what an instance of definition def is created with of

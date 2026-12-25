@@ -484,10 +484,32 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 
 // budgetContainerEntry is c's document entry for the budget: the entry with
 // its volumes at their largest (budgetVolumes).
-func budgetContainerEntry(c routing.WorkloadContainer, secrets map[string]string, registry string) AgentWorkloadContainerDTO {
+func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadContainer, secrets map[string]string, registry string) (AgentWorkloadContainerDTO, error) {
 	e := workloadContainerEntry(c, secrets, registry)
-	e.Volumes = budgetVolumes(c)
-	return e
+	perUser := false
+	if len(c.Volumes) > 0 {
+		var err error
+		if perUser, err = s.workloadPerUser(ctx, c); err != nil {
+			return AgentWorkloadContainerDTO{}, err
+		}
+	}
+	e.Volumes = budgetVolumes(c, perUser)
+	return e, nil
+}
+
+// workloadPerUser reports whether c is the definition of a per-user MCP
+// server (its document entry is per_user). Settings that cannot be read
+// count as not per-user: the larger budget.
+func (s *Service) workloadPerUser(ctx context.Context, c routing.WorkloadContainer) (bool, error) {
+	if c.WorkloadType != routing.WorkloadTypeMcp {
+		return false, nil
+	}
+	srv, found, err := s.mcpServerForContainer(ctx, c.ID)
+	if err != nil || !found {
+		return false, err
+	}
+	cs, err := containerSettingsOf(srv)
+	return err == nil && cs.Identity == mcpconf.IdentityPerUser, nil
 }
 
 // openForBudget opens a sealed value for the document budget. A value that
@@ -538,14 +560,22 @@ func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID stri
 		if err != nil {
 			return err
 		}
-		doc.Containers = append(doc.Containers, budgetContainerEntry(c, sec, s.openForBudget(c.RegistryAuth)))
+		e, err := s.budgetContainerEntry(ctx, c, sec, s.openForBudget(c.RegistryAuth))
+		if err != nil {
+			return err
+		}
+		doc.Containers = append(doc.Containers, e)
 	}
 	if secrets == nil {
 		if secrets, err = s.budgetSecrets(ctx, next.ID); err != nil {
 			return err
 		}
 	}
-	doc.Containers = append(doc.Containers, budgetContainerEntry(next, secrets, s.openForBudget(next.RegistryAuth)))
+	e, err := s.budgetContainerEntry(ctx, next, secrets, s.openForBudget(next.RegistryAuth))
+	if err != nil {
+		return err
+	}
+	doc.Containers = append(doc.Containers, e)
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return err

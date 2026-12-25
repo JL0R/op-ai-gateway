@@ -195,8 +195,9 @@ func (r *Runtime) block(c *ctr) *blocked {
 	if r.o.GOOS == "windows" {
 		return &blocked{StateNotPermitted, ReasonUnsupportedOS, ReasonNotPermitted}
 	}
-	if len(c.spec.Volumes) > 0 && r.o.AreasDir == "" {
-		// A volume needs an area working copy: never run without it.
+	if len(c.spec.Volumes) > 0 && (r.o.AreasDir == "" || r.o.NoVolumes) {
+		// A volume needs an area working copy, and an agent that may read
+		// and own the container's files: never run without them.
 		return &blocked{StateNotPermitted, ReasonVolumesUnsupported, ReasonNotPermitted}
 	}
 	if ok, reason := ImagePermitted(c.spec.Image, r.o.AllowedImages, r.o.AllowGatewayImages); !ok {
@@ -930,6 +931,11 @@ func (r *Runtime) forget(c *ctr) {
 		// one was cancelled when it was created).
 		c.areaSpecs, c.volumeDir = nil, false
 		r.scheduleAreaDelete(c.id)
+	}
+	if c.parent == "" && len(c.spec.Volumes) > 0 && c.removed {
+		// The definition left the document: the volumes its instances kept
+		// past the grace period go with it now.
+		r.scheduleRetainedDeletes(c.id)
 	}
 	for _, g := range c.goneWaiters {
 		close(g)

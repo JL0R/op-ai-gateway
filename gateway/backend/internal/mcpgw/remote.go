@@ -147,9 +147,11 @@ type InstanceEnv interface {
 
 // InstanceVolumes makes the X-OP-Instance-Areas value of a per-user
 // instance's volumes ("" for none): asked only when the router creates the
-// instance. The value holds secrets and never reaches a log.
+// instance. The volumes are the user's (userID), the same under every
+// instance key the user gets; the key names the instance holding them. The
+// value holds secrets and never reaches a log.
 type InstanceVolumes interface {
-	WorkloadInstanceVolumes(ctx context.Context, containerID, instanceKey string) (string, error)
+	WorkloadInstanceVolumes(ctx context.Context, containerID, userID, instanceKey string) (string, error)
 }
 
 // RemoteOptions turn on container servers. Router is required; Minter serves

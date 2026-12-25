@@ -1065,7 +1065,7 @@ func TestStorageVersionsFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false, false, false), FeatureStorageVersions) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false, false, false), FeatureStorageVersions) {
 		t.Error("not declared without a mirror role")
 	}
 	if Version != "0.41.0" {
@@ -1083,7 +1083,7 @@ func TestStorageContentStoreFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false, false, false), FeatureStorageContentStore) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false, false, false), FeatureStorageContentStore) {
 		t.Error("not declared without a mirror role")
 	}
 }
@@ -1099,7 +1099,7 @@ func TestSharedPackagesFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false, false, false), FeatureSharedPackages) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false, false, false), FeatureSharedPackages) {
 		t.Error("not declared without a mirror role")
 	}
 }
@@ -1115,7 +1115,7 @@ func TestStorageGitHubFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false, false, false), FeatureStorageGitHub) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false, false, false), FeatureStorageGitHub) {
 		t.Error("not declared without a mirror role")
 	}
 }
@@ -1130,7 +1130,7 @@ func TestInstalledVerifyFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false, false, false), FeatureInstalledVerify) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false, false, false), FeatureInstalledVerify) {
 		t.Error("not declared without a mirror role")
 	}
 }
@@ -1347,10 +1347,10 @@ func TestAreaStoreFeatureOnlyWithAreasDir(t *testing.T) {
 	if !slices.Contains(FeatureNames(), FeatureAreaStore) {
 		t.Error("FeatureNames() lacks area_store")
 	}
-	if slices.Contains(declaredFeatureNames(false, false, false, false, false), FeatureAreaStore) {
+	if slices.Contains(declaredFeatureNames(false, false, false, false, false, false), FeatureAreaStore) {
 		t.Error("declared without storage_areas_dir")
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false, true, false), FeatureAreaStore) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, true, false, false), FeatureAreaStore) {
 		t.Error("not declared with storage_areas_dir")
 	}
 	has := func(cfg config.Config) bool {
@@ -1379,10 +1379,10 @@ func TestAreaSyncFeatureNeedsAreasDir(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.41.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if slices.Contains(declaredFeatureNames(true, true, true, true, false), FeatureAreaSync) {
+	if slices.Contains(declaredFeatureNames(true, true, true, true, false, true), FeatureAreaSync) {
 		t.Error("declared without workload_areas_dir")
 	}
-	if !slices.Contains(declaredFeatureNames(false, false, false, false, true), FeatureAreaSync) {
+	if !slices.Contains(declaredFeatureNames(false, false, false, false, true, false), FeatureAreaSync) {
 		t.Error("not declared with workload_areas_dir")
 	}
 	has := func(cfg config.Config) bool {
@@ -1394,10 +1394,10 @@ func TestAreaSyncFeatureNeedsAreasDir(t *testing.T) {
 	if !has(config.Config{WorkloadAreasDir: "/srv/work"}) {
 		t.Error("capabilities lack area_sync with a workload areas dir")
 	}
-	if got := len(capabilitiesTemplates); got != 32 {
-		t.Errorf("capabilities templates = %d, want 32", got)
+	if got := len(capabilitiesTemplates); got != 64 {
+		t.Errorf("capabilities templates = %d, want 64", got)
 	}
-	if capabilitiesIndex(config.Config{WorkloadAreasDir: "/srv/work"}) != 16 {
+	if capabilitiesIndex(config.Config{WorkloadAreasDir: "/srv/work"})&16 == 0 {
 		t.Error("the workload areas dir is not bit 16")
 	}
 	prev := capabilitiesGOOS
@@ -1411,9 +1411,15 @@ func TestAreaSyncFeatureNeedsAreasDir(t *testing.T) {
 	}
 }
 
+// The tests run as an agent with the file capabilities volumes need (a
+// developer's test run usually has none); the test of the feature turns
+// them off itself.
+func init() { capabilitiesVolumeCaps = func() bool { return true } }
+
 // TestWorkloadVolumesFeatureFollowsAreaSync pins workload_volumes: its wire
-// literal, its Since (0.41.0) and that it is declared exactly where
-// area_sync is (the workload areas directory, never on Windows).
+// literal, its Since (0.41.0) and that it is declared only where area_sync
+// is (the workload areas directory, never on Windows) and the process has
+// the file capabilities volumes need.
 func TestWorkloadVolumesFeatureFollowsAreaSync(t *testing.T) {
 	if FeatureWorkloadVolumes != "workload_volumes" {
 		t.Fatalf("FeatureWorkloadVolumes = %q", FeatureWorkloadVolumes)
@@ -1422,10 +1428,11 @@ func TestWorkloadVolumesFeatureFollowsAreaSync(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.41.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	for bits := range 32 {
-		got := declaredFeatureNames(bits&1 != 0, bits&2 != 0, bits&4 != 0, bits&8 != 0, bits&16 != 0)
-		if slices.Contains(got, FeatureWorkloadVolumes) != slices.Contains(got, FeatureAreaSync) {
-			t.Errorf("bits %d: workload_volumes and area_sync disagree: %v", bits, got)
+	for bits := range 64 {
+		got := declaredFeatureNames(bits&1 != 0, bits&2 != 0, bits&4 != 0, bits&8 != 0, bits&16 != 0, bits&32 != 0)
+		want := slices.Contains(got, FeatureAreaSync) && bits&32 != 0
+		if slices.Contains(got, FeatureWorkloadVolumes) != want {
+			t.Errorf("bits %d: workload_volumes declared %v, want %v: %v", bits, !want, want, got)
 		}
 	}
 	has := func(cfg config.Config) bool {
@@ -1434,6 +1441,15 @@ func TestWorkloadVolumesFeatureFollowsAreaSync(t *testing.T) {
 	if has(config.Config{StorageAreasDir: "/srv/areas"}) || !has(config.Config{WorkloadAreasDir: "/srv/work"}) {
 		t.Error("workload_volumes does not follow the workload areas dir")
 	}
+	prevCaps := capabilitiesVolumeCaps
+	capabilitiesVolumeCaps = func() bool { return false }
+	if has(config.Config{WorkloadAreasDir: "/srv/work"}) {
+		t.Error("an agent without the file capabilities declares workload_volumes")
+	}
+	if !bytes.Contains(capabilitiesJSON(config.Config{WorkloadAreasDir: "/srv/work"}), []byte(`"area_sync"`)) {
+		t.Error("area_sync went with the file capabilities")
+	}
+	capabilitiesVolumeCaps = prevCaps
 	prev := capabilitiesGOOS
 	capabilitiesGOOS = "windows"
 	t.Cleanup(func() { capabilitiesGOOS = prev })

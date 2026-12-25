@@ -6,6 +6,7 @@ package agent
 import (
 	"encoding/json"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/wlrt"
 	"runtime"
 	"slices"
 )
@@ -770,7 +771,9 @@ var Features = []Feature{
 	// push from the staging copy, an auto mark paused or torn) and on stop
 	// pushes the last changes, marks them clean and releases the lease. A
 	// lease lost to its TTL stops the container (volume_lease_lost).
-	// Declared exactly like area_sync (the same capabilities bit).
+	// Declared like area_sync, and only when the process may read and own
+	// the containers' files (root, or CAP_CHOWN, CAP_DAC_OVERRIDE,
+	// CAP_DAC_READ_SEARCH and CAP_FOWNER).
 	//
 	// Since is 0.41.0 (the file areas phases 2-5 bump).
 	{Name: FeatureWorkloadVolumes, Since: sinceAreaSync},
@@ -934,14 +937,16 @@ func FeatureNames() []string {
 // the serve role, mirror_client and mirror_oci_ports without the client
 // role, install_dedup_hardlinks without the local opt-in, area_store without
 // storage_areas_dir, area_sync and workload_volumes without
-// workload_areas_dir. Every other
+// workload_areas_dir, workload_volumes also without the file capabilities
+// (volumes). Every other
 // registry entry is declared unconditionally.
-func declaredFeatureNames(serve, client, dedup, areas, workloadAreas bool) []string {
+func declaredFeatureNames(serve, client, dedup, areas, workloadAreas, volumes bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
 		serveOnly := name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync
 		clientOnly := name == FeatureMirrorClient || name == FeatureMirrorOCIPorts
 		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup) ||
-			(name == FeatureAreaStore && !areas) || ((name == FeatureAreaSync || name == FeatureWorkloadVolumes) && !workloadAreas)
+			(name == FeatureAreaStore && !areas) || ((name == FeatureAreaSync || name == FeatureWorkloadVolumes) && !workloadAreas) ||
+			(name == FeatureWorkloadVolumes && !volumes)
 	})
 }
 
@@ -952,7 +957,7 @@ func declaredFeatureNames(serve, client, dedup, areas, workloadAreas bool) []str
 // mirror_client and mirror_oci_ports with the client role,
 // install_dedup_hardlinks with the hardlink opt-in, area_store with the
 // areas directory, area_sync and workload_volumes with the workload areas
-// directory) are
+// directory, workload_volumes also with the file capabilities) are
 // declared, so
 // there is one template per combination (index capabilitiesIndex), each
 // identical for the whole process lifetime, and nothing per-sample about
@@ -1009,9 +1014,9 @@ func declaredFeatureNames(serve, client, dedup, areas, workloadAreas bool) []str
 // edit that ever makes this payload unmarshalable (a channel, a func, a
 // NaN float) fails immediately, loudly, and identically everywhere,
 // instead of rotting as a branch nothing can reach.
-var capabilitiesTemplates = func() (t [32]json.RawMessage) {
+var capabilitiesTemplates = func() (t [64]json.RawMessage) {
 	for i := range t {
-		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0, i&16 != 0))
+		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0, i&16 != 0, i&32 != 0))
 	}
 	return t
 }()
@@ -1019,11 +1024,19 @@ var capabilitiesTemplates = func() (t [32]json.RawMessage) {
 // capabilitiesGOOS is the host OS for capabilitiesIndex (tests replace it).
 var capabilitiesGOOS = runtime.GOOS
 
+// capabilitiesVolumeCaps reports whether the process may read and own the
+// containers' files, which workload volumes need (tests replace it).
+var capabilitiesVolumeCaps = wlrt.VolumeCapable
+
 // capabilitiesIndex is the capabilitiesTemplates index of cfg: bit 0 the
 // mirror serve role, bit 1 the mirror client role, bit 2 the hardlink opt-in, bit 3 the areas
 // directory, bit 4 (value 16) the workload areas directory -- never on
 // Windows, where the workload runtime cannot bind-mount a working copy
-// (Docker mounts take a POSIX source path) and ignores the directory.
+// (Docker mounts take a POSIX source path) and ignores the directory --
+// and bit 5 (value 32) that and the file capabilities volumes need (root,
+// or CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH and CAP_FOWNER;
+// wlrt.VolumeCapable): an agent that could not read a container's volume
+// whole never declares workload_volumes.
 func capabilitiesIndex(cfg config.Config) int {
 	i := 0
 	if cfg.MirrorConfigured() {
@@ -1040,6 +1053,9 @@ func capabilitiesIndex(cfg config.Config) int {
 	}
 	if cfg.WorkloadAreasDir != "" && capabilitiesGOOS != "windows" {
 		i |= 16
+		if capabilitiesVolumeCaps() {
+			i |= 32
+		}
 	}
 	return i
 }

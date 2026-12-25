@@ -15,12 +15,15 @@ import (
 	"op-ai-server-agent/internal/areaclient"
 	"op-ai-server-agent/internal/areasync"
 	"op-ai-server-agent/internal/fsx"
+	"op-ai-server-agent/internal/wlrt/docker"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -76,9 +79,48 @@ const (
 	// was taken; the container is stopped.
 	ReasonVolumeLeaseLost = "volume_lease_lost"
 	// ReasonVolumesUnsupported: the definition declares volumes but this
-	// agent keeps no area working copies (no workload_areas_dir, Windows).
+	// agent keeps no area working copies (no workload_areas_dir, Windows) or
+	// may not read and own the containers' files (VolumeCapable).
 	ReasonVolumesUnsupported = "volumes_unsupported"
+	// ReasonVolumeUnpauseFailed: a container paused for a volume snapshot
+	// could not be unpaused; it is stopped (and restarted by the backoff)
+	// rather than left frozen.
+	ReasonVolumeUnpauseFailed = "volume_unpause_failed"
 )
+
+// Problems of a volume as its sync state reports them (AreaSyncState.Error;
+// a copy's own sync problem shows when the volume has none).
+const (
+	// codeVolumeStageFailed: the changed files could not all be copied into
+	// the staging tree (an unreadable file or directory); nothing is pushed
+	// until a staging copy succeeds.
+	codeVolumeStageFailed = "volume.stage_failed"
+	// codeVolumePreSnapshotFailed: the pre_snapshot command could not run or
+	// exited non-zero; the snapshot went on.
+	codeVolumePreSnapshotFailed = "volume.pre_snapshot_failed"
+	// codeVolumePreSnapshotRunning: the previous pre_snapshot command still
+	// runs (it outlived its timeout); no new one is started, the snapshot
+	// goes on without it.
+	codeVolumePreSnapshotRunning = "volume.pre_snapshot_running"
+	// codeVolumePauseFailed: the container could not be paused; the
+	// snapshot is marked torn.
+	codeVolumePauseFailed = "volume.pause_failed"
+)
+
+// codeVolumeRetained logs a volume directory kept past the grace period.
+const codeVolumeRetained = "volume.retained"
+
+// errVolumeStage is a final push refused because the staging copy failed:
+// pushing a partial staging tree could delete what was not staged.
+var errVolumeStage = errors.New("wlrt: the volume could not be staged")
+
+// retainedMarker, in a volume's area directory, keeps the directory past
+// the grace period: its working copy holds changes that were never pushed
+// (the final push could not be made, or the lease was lost). The next start
+// of the instance -- or another instance of the same definition that gets
+// the same volume area -- continues from it; it goes only once its
+// definition left the document.
+const retainedMarker = ".opvol-retained"
 
 // Volume bounds (the gateway refuses more).
 const (
@@ -93,7 +135,8 @@ var (
 	// volumeIntervalUnit is one second of a volume's sync interval (tests
 	// shrink it).
 	volumeIntervalUnit = time.Second
-	// volumePreSnapshotTimeout bounds a volume's pre_snapshot command.
+	// volumePreSnapshotTimeout bounds a volume's pre_snapshot command (and
+	// so does the volume's interval, whichever is shorter).
 	volumePreSnapshotTimeout = 10 * time.Minute
 	// volumeUnpauseTries and volumeUnpauseWait: a failed unpause is retried
 	// before the container is left paused (and logged).
@@ -215,9 +258,14 @@ type volumeCopy struct {
 	interval time.Duration
 
 	// markDue: the last mark could not be put; the next interval puts one
-	// even without a push. Only the loop and close (after the loop stopped)
-	// touch it.
+	// even without a push. preExec: the pre_snapshot process that outlived
+	// its timeout, still running when last asked. Only the loop and close
+	// (after the loop stopped) touch them.
 	markDue bool
+	preExec string
+
+	// problem is the volume's own problem for the sync state ("" = none).
+	problem atomic.Value // string
 
 	// The loop: stop asks it to end, done closes once it ended. started
 	// and stopped (guarded by mu) make a stop before the start final and
@@ -270,8 +318,32 @@ func (v *volumeCopy) stopLoop() {
 }
 
 // stage copies what changed in vol/ since the last stage into work/ (and
-// removes from work/ what vol/ no longer has).
+// removes from work/ what vol/ no longer has). An error means work/ is not
+// a full copy: it must not be pushed (what could not be read is kept in
+// work/ as it was, never removed).
 func (v *volumeCopy) stage() error { return mirrorTree(v.vol, v.work, nil) }
+
+func (v *volumeCopy) setProblem(code string) { v.problem.Store(code) }
+
+// Problem is the volume's own problem code, "" for none.
+func (v *volumeCopy) Problem() string {
+	s, _ := v.problem.Load().(string)
+	return s
+}
+
+// dir is the volume's area directory (<AreasDir>/<iid>/<area id>).
+func (v *volumeCopy) dir() string { return filepath.Dir(v.vol) }
+
+// retain keeps the volume's directory past the grace period (retainedMarker).
+func (v *volumeCopy) retain() {
+	if err := os.WriteFile(filepath.Join(v.dir(), retainedMarker), nil, 0o600); err != nil {
+		slog.Warn("workload: a volume with unpushed changes could not be marked to be kept", "volume", v.name, "code", areasync.CodeLocalIO)
+	}
+}
+
+// release lets the volume's directory go with the grace period again (its
+// changes were pushed).
+func (v *volumeCopy) release() { _ = os.Remove(filepath.Join(v.dir(), retainedMarker)) }
 
 // hasVolumes reports whether the set has a volume.
 func (ia *instanceAreas) hasVolumes() bool {
@@ -395,24 +467,25 @@ func (r *Runtime) runVolume(ia *instanceAreas, i int) {
 
 // volumeSnapshot is one interval snapshot of copy i (see the file comment).
 // ctx ends when the loop is stopped: the push is cut short then (the final
-// push takes over), but a paused container is always unpaused.
+// push takes over), but a paused container is always unpaused. A container
+// that cannot be unpaused is stopped (volume_unpause_failed) instead of
+// being left frozen.
 func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) {
 	v, cp, id := ia.vol(i), ia.copies[i], ia.container()
 	if id == "" || ia.isStopped() || ia.volumeLeaseLost() {
 		return
 	}
 	d := r.o.Docker
+	// A container an earlier cycle could not thaw is thawed first (an
+	// unpause of a running container is no error).
+	if v.pause && !r.unpauseVolume(id, ia.iid) {
+		r.volumeUnpauseFailed(ia, v)
+		return
+	}
+	problem := ""
 	if len(v.pre) > 0 {
-		pctx, cancel := context.WithTimeout(ctx, volumePreSnapshotTimeout)
-		code, err := d.Exec(pctx, id, v.pre)
-		cancel()
-		switch {
-		case ctx.Err() != nil:
+		if problem = r.preSnapshot(ctx, ia, v, id); ctx.Err() != nil {
 			return
-		case err != nil:
-			slog.Warn("workload: a volume's pre_snapshot command could not run; the snapshot goes on", "instance", ia.iid, "volume", v.name, "code", "volume.pre_snapshot_failed")
-		case code != 0:
-			slog.Warn("workload: a volume's pre_snapshot command failed; the snapshot goes on", "instance", ia.iid, "volume", v.name, "exit_code", code, "code", "volume.pre_snapshot_failed")
 		}
 	}
 	paused := false
@@ -421,19 +494,25 @@ func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) 
 			if ctx.Err() != nil {
 				return
 			}
-			slog.Warn("workload: a volume's container could not be paused; its snapshot may be torn", "instance", ia.iid, "volume", v.name, "code", "volume.pause_failed")
+			slog.Warn("workload: a volume's container could not be paused; its snapshot may be torn", "instance", ia.iid, "volume", v.name, "code", codeVolumePauseFailed)
+			problem = codeVolumePauseFailed
 		} else {
 			paused = true
 		}
 	}
 	err := v.stage()
-	if paused {
-		r.unpauseVolume(id, ia.iid)
-	}
-	if err != nil {
-		slog.Warn("workload: a volume's changed files could not be staged", "instance", ia.iid, "volume", v.name, "code", areasync.CodeLocalIO+": "+fsx.PathFree(err))
+	if paused && !r.unpauseVolume(id, ia.iid) {
+		r.volumeUnpauseFailed(ia, v)
 		return
 	}
+	if err != nil {
+		// A partial staging tree is never pushed: it could carry the
+		// deletion of what could not be read.
+		v.setProblem(codeVolumeStageFailed)
+		slog.Warn("workload: a volume's changed files could not be staged; nothing is pushed until they can", "instance", ia.iid, "volume", v.name, "code", codeVolumeStageFailed, "cause", fsx.PathFree(err))
+		return
+	}
+	v.setProblem(problem)
 	res, err := cp.Push(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -458,51 +537,105 @@ func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) 
 	v.markDue = false
 }
 
-// unpauseVolume thaws container id after a staging copy, whatever ended the
-// cycle, retrying a failed unpause a few times.
-func (r *Runtime) unpauseVolume(id, iid string) {
+// preSnapshot runs v's pre_snapshot command in container id, bounded by
+// the shorter of volumePreSnapshotTimeout and the interval, and answers the
+// problem to report ("" when it ran and exited 0). A command that outlived
+// its bound keeps running in the container (an exec cannot be stopped): it
+// is remembered, and no new one starts while it still runs, so hung
+// commands never pile up.
+func (r *Runtime) preSnapshot(ctx context.Context, ia *instanceAreas, v *volumeCopy, id string) string {
+	d := r.o.Docker
+	if v.preExec != "" {
+		running, err := d.ExecRunning(ctx, v.preExec)
+		if err == nil && running {
+			slog.Warn("workload: a volume's previous pre_snapshot command still runs; the snapshot goes on without a new one", "instance", ia.iid, "volume", v.name, "code", codeVolumePreSnapshotRunning)
+			return codeVolumePreSnapshotRunning
+		}
+		v.preExec = ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, min(volumePreSnapshotTimeout, v.interval))
+	execID, code, err := d.Exec(pctx, id, v.pre)
+	cancel()
+	switch {
+	case ctx.Err() != nil:
+		return ""
+	case errors.Is(err, context.DeadlineExceeded):
+		v.preExec = execID
+		slog.Warn("workload: a volume's pre_snapshot command outlived its time; the snapshot goes on", "instance", ia.iid, "volume", v.name, "code", codeVolumePreSnapshotRunning)
+		return codeVolumePreSnapshotRunning
+	case err != nil:
+		slog.Warn("workload: a volume's pre_snapshot command could not run; the snapshot goes on", "instance", ia.iid, "volume", v.name, "code", codeVolumePreSnapshotFailed)
+		return codeVolumePreSnapshotFailed
+	case code != 0:
+		slog.Warn("workload: a volume's pre_snapshot command failed; the snapshot goes on", "instance", ia.iid, "volume", v.name, "exit_code", code, "code", codeVolumePreSnapshotFailed)
+		return codeVolumePreSnapshotFailed
+	}
+	return ""
+}
+
+// unpauseVolume thaws container id, retrying a failed unpause a few times;
+// false when it stayed paused. An unpause of a container that is not paused
+// succeeds.
+func (r *Runtime) unpauseVolume(id, iid string) bool {
 	for try := range volumeUnpauseTries {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		err := r.o.Docker.Unpause(ctx, id)
 		cancel()
-		if err == nil {
-			return
+		if err == nil || docker.ReasonOf(err) == docker.ReasonNotFound {
+			return true
 		}
 		if try < volumeUnpauseTries-1 {
 			time.Sleep(volumeUnpauseWait)
 		}
 	}
-	slog.Error("workload: a container paused for a volume snapshot could not be unpaused", "instance", iid, "code", "volume.unpause_failed")
+	slog.Error("workload: a container paused for a volume snapshot could not be unpaused; it is stopped", "instance", iid, "code", ReasonVolumeUnpauseFailed)
+	return false
+}
+
+// volumeUnpauseFailed stops the container a volume snapshot left paused
+// (on the owner): a crash the backoff restarts, never a frozen container.
+func (r *Runtime) volumeUnpauseFailed(ia *instanceAreas, v *volumeCopy) {
+	v.setProblem(ReasonVolumeUnpauseFailed)
+	r.post(func() { r.volumeStop(ia, ReasonVolumeUnpauseFailed) })
 }
 
 // closeVolume makes copy i's final staging, push and clean mark, once the
-// container writes no more. A push refused because the lease is lost for
-// good gives the copy up (gone true): what it held stays in the working tree,
-// and the next start of the instance continues from it. A failed mark is
-// logged only.
+// container writes no more. A staging copy that fails is never pushed
+// (errVolumeStage: the set stays pending and the next try stages again). A
+// lease lost for good gives the copy up (gone true): what it held stays in
+// the working tree, kept past the grace period (retain), and the next start
+// of the instance continues from it. A failed mark is logged only.
 func (ia *instanceAreas) closeVolume(ctx context.Context, i int) (gone bool, err error) {
 	v, cp := ia.vol(i), ia.copies[i]
-	clean := true
+	giveUp := func() (bool, error) {
+		_ = cp.Abort()
+		v.retain()
+		v.setProblem(areasync.CodeLeaseLost)
+		slog.Warn("workload: a volume whose lease was lost keeps its last changes in the working copy, past the grace period", "instance", ia.iid, "volume", v.name, "code", areasync.CodeLeaseLost)
+		return true, nil
+	}
+	l := ia.lease(i)
+	lost := l != nil && closed(l.Lost())
 	if err := v.stage(); err != nil {
-		clean = false
-		slog.Warn("workload: a stopped volume's files could not all be staged; they stay in the working copy", "instance", ia.iid, "volume", v.name, "code", areasync.CodeLocalIO+": "+fsx.PathFree(err))
+		if lost {
+			return giveUp()
+		}
+		v.setProblem(codeVolumeStageFailed)
+		slog.Warn("workload: a stopped volume's files could not all be staged; nothing is pushed until they can", "instance", ia.iid, "volume", v.name, "code", codeVolumeStageFailed, "cause", fsx.PathFree(err))
+		return false, fmt.Errorf("%w: %w", errVolumeStage, err)
+	}
+	if lost {
+		return giveUp()
 	}
 	if _, err := cp.Push(ctx); err != nil {
-		if l := ia.lease(i); errors.Is(err, areasync.ErrLeaseLost) && l != nil && closed(l.Lost()) {
-			_ = cp.Abort()
-			slog.Warn("workload: a volume whose lease was lost keeps its last changes in the working copy", "instance", ia.iid, "volume", v.name, "code", areasync.CodeLeaseLost)
-			return true, nil
+		if errors.Is(err, areasync.ErrLeaseLost) && l != nil && closed(l.Lost()) {
+			return giveUp()
 		}
 		return false, err
 	}
-	if !clean && !v.markDue {
-		return false, nil
-	}
-	state := areaclient.SnapshotClean
-	if !clean {
-		state = areaclient.SnapshotTorn
-	}
-	if _, err := cp.Mark(ctx, areaclient.SnapshotAuto, state); err != nil {
+	v.setProblem("")
+	v.release()
+	if _, err := cp.Mark(ctx, areaclient.SnapshotAuto, areaclient.SnapshotClean); err != nil {
 		slog.Warn("workload: a stopped volume's snapshot mark failed", "instance", ia.iid, "volume", v.name, "code", areaErrorCode(err, cp))
 	}
 	return false, nil
@@ -532,9 +665,10 @@ const mirrorPrefix = ".opvol-tmp-"
 // place. What dst has that src lacks is removed; devices, FIFOs and sockets
 // are not copied. Everything goes through os.Root on both trees, so no link
 // in either can make it read or write outside them. own, when set, owns every
-// entry the mirror creates in dst. An entry that cannot be copied (it
-// vanished while a running container rewrote it) is skipped and the first
-// such failure returned after the whole tree was mirrored.
+// entry the mirror creates in dst. An entry that vanished while a running
+// container rewrote the tree is skipped (and goes from dst); one that cannot
+// be read or copied otherwise is kept in dst as it was, never pruned, and the
+// first such failure returned after the whole tree was mirrored (fail).
 func mirrorTree(src, dst string, own *areasync.Owner) error {
 	sr, err := os.OpenRoot(src)
 	if err != nil {
@@ -549,7 +683,9 @@ func mirrorTree(src, dst string, own *areasync.Owner) error {
 	m := &mirror{src: sr, dst: dr, own: own, seen: map[string]bool{".": true}}
 	_ = fs.WalkDir(sr.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
-			m.keep(err)
+			// What could not be read is kept in dst as it was: nothing
+			// below name is pruned.
+			m.fail(name, err)
 			if d != nil && d.IsDir() {
 				return fs.SkipDir
 			}
@@ -568,7 +704,35 @@ type mirror struct {
 	src, dst *os.Root
 	own      *areasync.Owner
 	seen     map[string]bool
-	err      error
+	// kept are the source entries that could not be read or mirrored:
+	// they and everything below them stay in dst untouched by prune.
+	kept []string
+	err  error
+}
+
+// fail records that source entry name could not be mirrored. One that
+// vanished since the walk listed it (a running container removed it) is
+// simply gone: prune removes it from dst. Any other failure keeps name and
+// everything below it in dst as it was and fails the mirror.
+func (m *mirror) fail(name string, err error) {
+	if name != "." && errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	m.keep(err)
+	m.protect(name)
+}
+
+// protect keeps name and everything below it in dst.
+func (m *mirror) protect(name string) { m.kept = append(m.kept, name) }
+
+// isKept reports whether name is, or lies below, a protected entry.
+func (m *mirror) isKept(name string) bool {
+	for _, k := range m.kept {
+		if k == "." || name == k || strings.HasPrefix(name, k+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *mirror) keep(err error) {
@@ -588,7 +752,7 @@ func (m *mirror) chown(name string) {
 func (m *mirror) entry(name string, d fs.DirEntry) error {
 	info, err := d.Info()
 	if err != nil {
-		m.keep(err)
+		m.fail(name, err)
 		if d.IsDir() {
 			return fs.SkipDir
 		}
@@ -597,13 +761,17 @@ func (m *mirror) entry(name string, d fs.DirEntry) error {
 	switch {
 	case info.IsDir():
 		if err := m.dir(name, info); err != nil {
-			m.keep(err)
+			m.fail(name, err)
 			return fs.SkipDir
 		}
 	case info.Mode().IsRegular():
-		m.keep(m.file(name, info))
+		if err := m.file(name, info); err != nil {
+			m.fail(name, err)
+		}
 	case info.Mode()&fs.ModeSymlink != 0:
-		m.keep(m.link(name))
+		if err := m.link(name); err != nil {
+			m.fail(name, err)
+		}
 	default:
 		return nil // a device, FIFO or socket is not copied
 	}
@@ -718,6 +886,12 @@ func (m *mirror) prune() {
 		if err != nil || name == "." {
 			return nil
 		}
+		if m.isKept(name) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if !m.seen[name] {
 			gone = append(gone, name)
 			if d.IsDir() {
@@ -733,14 +907,64 @@ func (m *mirror) prune() {
 	}
 }
 
-// volumeLeaseLost stops the container whose volume lease was lost (on the
-// owner). A start still in flight sees the loss when it reports back
-// (startDone); a stop in flight finishes as it is.
-func (r *Runtime) volumeLeaseLost(ia *instanceAreas) {
+// volumeStop stops, as a crash with reason, the container whose volume
+// lease was lost or that a snapshot could not unpause (on the owner). A
+// start still in flight sees a lease loss when it reports back (startDone);
+// a stop in flight finishes as it is.
+func (r *Runtime) volumeStop(ia *instanceAreas, reason string) {
 	c := r.ctrs[ia.iid]
 	if c == nil || c.areaSet != ia || c.busy || c.dockerID == "" {
 		return
 	}
-	r.failWaiters(c, ErrUnavailable{Reason: ReasonVolumeLeaseLost})
-	r.beginStop(c, stopWhy{reason: ReasonVolumeLeaseLost, failure: true, kind: StateCrashed})
+	r.failWaiters(c, ErrUnavailable{Reason: reason})
+	r.beginStop(c, stopWhy{reason: reason, failure: true, kind: StateCrashed})
+}
+
+// takeOverVolume prepares the start of instance iid (of definition parent)
+// with volume area areaID that another instance of the same definition had
+// (the same user under a new instance key: the gateway keys volumes by user,
+// instances also by credentials and identity). A set of that instance still
+// waiting for its final push is given up, its lease released so this start
+// can take it, and its working copy kept; then, when iid has no working
+// copy of the area yet, a kept one of another instance is moved over, so
+// this start pushes what that one could not. The live instance itself was
+// stopped before (ensureInstance). Off the owner.
+func (r *Runtime) takeOverVolume(ctx context.Context, iid, parent, areaID string) {
+	for _, set := range r.areas.openSets() {
+		if set.iid == iid || set.parent != parent || !set.isStopped() || !set.holdsVolume(areaID) {
+			continue
+		}
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		set.giveUp(rctx, true)
+		cancel()
+		r.areas.setOpen(set, false)
+		slog.Info("workload: another instance's volume waiting for its final push was taken over", "instance", iid, "from", set.iid, "code", codeVolumeRetained)
+	}
+	own := filepath.Join(r.o.AreasDir, iid, areaID)
+	if _, err := os.Lstat(own); err == nil {
+		return
+	}
+	entries, err := os.ReadDir(r.o.AreasDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		other := e.Name()
+		if other == iid || !e.IsDir() || definitionOf(other) != parent || other == parent {
+			continue
+		}
+		from := filepath.Join(r.o.AreasDir, other, areaID)
+		if _, err := os.Lstat(filepath.Join(from, retainedMarker)); err != nil || len(r.areas.setsOf(other)) > 0 {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Join(r.o.AreasDir, iid), 0o700); err != nil {
+			return
+		}
+		if err := os.Rename(from, own); err != nil {
+			slog.Warn("workload: a kept volume of another instance could not be moved over", "instance", iid, "from", other, "code", areasync.CodeLocalIO)
+			return
+		}
+		slog.Info("workload: a kept volume of another instance was moved over; its changes are pushed now", "instance", iid, "from", other, "code", codeVolumeRetained)
+		return
+	}
 }

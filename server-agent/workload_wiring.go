@@ -61,8 +61,11 @@ func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string, gatewa
 		// Agent instances' area working copies (workload_areas_dir; none
 		// without it). The gateway relay is reached under the agent's own
 		// gateway URL with its gateway client (the agent's trust store).
-		AreasDir:      cfg.WorkloadAreasDir,
-		AreaGrace:     time.Duration(cfg.WorkloadAreaGraceSeconds) * time.Second,
+		AreasDir:  cfg.WorkloadAreasDir,
+		AreaGrace: time.Duration(cfg.WorkloadAreaGraceSeconds) * time.Second,
+		// Volumes need root or the file capabilities (wlrt.VolumeCapable);
+		// without them workload_volumes is not declared either.
+		NoVolumes:     !wlrt.VolumeCapable(),
 		GatewayURL:    cfg.GatewayURL,
 		GatewayClient: gatewayClient,
 	}
