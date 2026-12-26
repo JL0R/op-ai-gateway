@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -529,5 +530,75 @@ func TestProjectsNeedFilesModule(t *testing.T) {
 	setFilesSetting(t, e.svc, filesEnabledKey, "false")
 	if _, err := e.svc.CreateFileProject(e.ctx, "usr_o", "Docs"); !errors.Is(err, ErrFilesModuleDisabled) {
 		t.Fatalf("module off = %v", err)
+	}
+}
+
+// leavingOwnerProjects is a FileProjectStore whose first role lookup of the
+// owner reads the role, then starts that owner's leave in the background and
+// gives it a moment to run before it answers, and which logs the membership
+// writes in order.
+type leavingOwnerProjects struct {
+	FileProjectStore
+	svc   *Service
+	owner string
+	fired atomic.Bool
+	mu    sync.Mutex
+	log   []string
+	left  chan error
+}
+
+func (l *leavingOwnerProjects) record(event string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.log = append(l.log, event)
+}
+
+func (l *leavingOwnerProjects) FileProjectRole(ctx context.Context, projectID, userID string) (string, error) {
+	role, err := l.FileProjectStore.FileProjectRole(ctx, projectID, userID)
+	if userID == l.owner && l.fired.CompareAndSwap(false, true) {
+		go func() { l.left <- l.svc.RemoveFileProjectMember(context.Background(), l.owner, projectID, l.owner) }()
+		select {
+		case err := <-l.left: // the leave ran in between: put its result back
+			l.left <- err
+		case <-time.After(200 * time.Millisecond): // the leave waits for the lock
+		}
+	}
+	return role, err // the answer from before the leave had its chance
+}
+
+func (l *leavingOwnerProjects) SetFileProjectMember(ctx context.Context, m store.FileProjectMember) error {
+	l.record("set " + m.UserID + " " + m.Role)
+	return l.FileProjectStore.SetFileProjectMember(ctx, m)
+}
+
+func (l *leavingOwnerProjects) RemoveFileProjectMember(ctx context.Context, projectID, userID string) error {
+	l.record("remove " + userID)
+	return l.FileProjectStore.RemoveFileProjectMember(ctx, projectID, userID)
+}
+
+// TestOwnerCheckHoldsTheProjectLock: the owner check of a role change runs
+// under the project lock, so an owner who leaves at the same moment leaves
+// either before the check (and the change is refused) or after the change --
+// never in between, where a former owner would still change a role.
+func TestOwnerCheckHoldsTheProjectLock(t *testing.T) {
+	e := newProjEnv(t)
+	p := e.project("usr_o", "Docs", [2]string{"usr_w1", FileProjectRoleWriter}, [2]string{"usr_w2", FileProjectRoleWriter})
+	racing := &leavingOwnerProjects{FileProjectStore: e.projects, svc: e.svc, owner: "usr_o", left: make(chan error, 1)}
+	e.svc.fileProjects = racing
+	_, err := e.svc.SetFileProjectMemberRole(e.ctx, "usr_o", p.ID, "usr_w2", FileProjectRoleReader)
+	if leaveErr := <-racing.left; leaveErr != nil {
+		t.Fatalf("leave: %v", leaveErr)
+	}
+	racing.mu.Lock()
+	defer racing.mu.Unlock()
+	if err != nil {
+		if !errors.Is(err, ErrFileProjectNotFound) || slices.Contains(racing.log, "set usr_w2 reader") {
+			t.Fatalf("refused change = %v, log %v", err, racing.log)
+		}
+		return
+	}
+	set, removed := slices.Index(racing.log, "set usr_w2 reader"), slices.Index(racing.log, "remove usr_o")
+	if set < 0 || removed < 0 || set > removed {
+		t.Fatalf("the role changed after its owner left: %v", racing.log)
 	}
 }

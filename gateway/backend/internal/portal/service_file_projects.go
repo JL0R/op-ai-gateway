@@ -542,6 +542,10 @@ func (s *Service) AddFileProjectMember(ctx context.Context, userID, id, memberUs
 	if err := s.projectsReady(ctx); err != nil {
 		return FileProjectDTO{}, err
 	}
+	// The owner check runs under the lock, so an owner who leaves (or is
+	// handed over) at the same time cannot act on the project afterwards.
+	s.fileProjectMu.Lock()
+	defer s.fileProjectMu.Unlock()
 	p, err := s.ownedProject(ctx, userID, id)
 	if err != nil {
 		return FileProjectDTO{}, err
@@ -549,8 +553,6 @@ func (s *Service) AddFileProjectMember(ctx context.Context, userID, id, memberUs
 	if !validFileProjectRole(role) {
 		return FileProjectDTO{}, ErrFileProjectRoleInvalid
 	}
-	s.fileProjectMu.Lock()
-	defer s.fileProjectMu.Unlock()
 	if existing, err := s.fileProjects.FileProjectRole(ctx, p.ID, memberUserID); err != nil {
 		return FileProjectDTO{}, err
 	} else if existing != "" {
@@ -579,6 +581,10 @@ func (s *Service) SetFileProjectMemberRole(ctx context.Context, userID, id, memb
 	if err := s.projectsReady(ctx); err != nil {
 		return FileProjectDTO{}, err
 	}
+	// The owner check runs under the lock, so an owner who leaves (or is
+	// handed over) at the same time cannot act on the project afterwards.
+	s.fileProjectMu.Lock()
+	defer s.fileProjectMu.Unlock()
 	p, err := s.ownedProject(ctx, userID, id)
 	if err != nil {
 		return FileProjectDTO{}, err
@@ -586,8 +592,6 @@ func (s *Service) SetFileProjectMemberRole(ctx context.Context, userID, id, memb
 	if !validFileProjectRole(role) {
 		return FileProjectDTO{}, ErrFileProjectRoleInvalid
 	}
-	s.fileProjectMu.Lock()
-	defer s.fileProjectMu.Unlock()
 	current, err := s.fileProjects.FileProjectRole(ctx, p.ID, memberID)
 	if err != nil {
 		return FileProjectDTO{}, err
@@ -615,24 +619,30 @@ func (s *Service) RemoveFileProjectMember(ctx context.Context, userID, id, membe
 	if err := s.projectsReady(ctx); err != nil {
 		return err
 	}
-	p, role, err := s.memberProject(ctx, userID, id)
-	if err != nil {
-		return err
-	}
-	if memberID != userID && role != FileProjectRoleOwner {
-		return ErrFileProjectForbidden
-	}
 	s.fileProjectMu.Lock()
-	removed, heir, err := s.removeMemberLocked(ctx, p, memberID)
+	removed, heir, err := s.removeMemberChecked(ctx, userID, id, memberID)
 	s.fileProjectMu.Unlock()
 	if err != nil {
 		return err
 	}
-	s.memberRemoved(ctx, p.ID, removed...)
+	s.memberRemoved(ctx, id, removed...)
 	if heir != "" {
-		s.memberChanged(ctx, p.ID, routing.AgentEndRoleChanged, heir)
+		s.memberChanged(ctx, id, routing.AgentEndRoleChanged, heir)
 	}
 	return nil
+}
+
+// removeMemberChecked is RemoveFileProjectMember's check and removal; the
+// caller holds fileProjectMu, so the caller's role cannot change in between.
+func (s *Service) removeMemberChecked(ctx context.Context, userID, id, memberID string) ([]string, string, error) {
+	p, role, err := s.memberProject(ctx, userID, id)
+	if err != nil {
+		return nil, "", err
+	}
+	if memberID != userID && role != FileProjectRoleOwner {
+		return nil, "", ErrFileProjectForbidden
+	}
+	return s.removeMemberLocked(ctx, p, memberID)
 }
 
 // HandOverFileProjectsOf runs the owner-leaves succession of

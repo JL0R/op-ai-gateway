@@ -108,6 +108,10 @@ func (s *Service) InviteToFileProject(ctx context.Context, userID, id, email, ro
 	if err := s.projectsReady(ctx); err != nil {
 		return FileProjectInviteDTO{}, err
 	}
+	// The owner check runs under the lock, so an owner who leaves at the same
+	// time cannot invite afterwards.
+	s.fileProjectMu.Lock()
+	defer s.fileProjectMu.Unlock()
 	p, err := s.ownedProject(ctx, userID, id)
 	if err != nil {
 		return FileProjectInviteDTO{}, err
@@ -123,8 +127,6 @@ func (s *Service) InviteToFileProject(ctx context.Context, userID, id, email, ro
 		return FileProjectInviteDTO{}, ErrFileProjectMailUnavailable
 	}
 	now := s.clock().UTC()
-	s.fileProjectMu.Lock()
-	defer s.fileProjectMu.Unlock()
 	if !s.takeInviteSlot(userID, now) {
 		return FileProjectInviteDTO{}, ErrFileProjectInviteRateLimited
 	}
