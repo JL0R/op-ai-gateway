@@ -47,6 +47,9 @@ type fakeVolumeFS struct {
 	afterLeaseOf  func(area string)
 	beforeRestore func()
 	markErr       error // MarkHead fails with it
+	// markFailures makes the next that many MarkHead calls fail
+	// (areas.ErrUnavailable).
+	markFailures int
 }
 
 func newFakeVolumeFS() *fakeVolumeFS {
@@ -134,6 +137,10 @@ func (f *fakeVolumeFS) MarkHead(ctx context.Context, id, state string) (uint64, 
 	defer f.mu.Unlock()
 	if f.markErr != nil {
 		return 0, f.markErr
+	}
+	if f.markFailures > 0 {
+		f.markFailures--
+		return 0, areas.ErrUnavailable
 	}
 	if f.leases[id].Holder == "" {
 		return 0, areas.ErrLeased // a mark needs the restore's lease
@@ -715,5 +722,21 @@ func TestRestoreWithAFailedMarkWarns(t *testing.T) {
 	doGroupReq(t, env.srv, env.owner, http.MethodPost, areaPath(testVolArea, "restore"), map[string]any{"seq": 4}, http.StatusOK, &got)
 	if !got.Restored || got.MarkFailed {
 		t.Fatalf("answer %+v", got)
+	}
+}
+
+// A mark step that fails once is tried again while the restore's lease is
+// still held: the answer carries no warning, and the restored mark is put.
+func TestRestoreRetriesAFailedMarkOnce(t *testing.T) {
+	env, fs, _ := volumeFilesEnv(t)
+	fs.marks[testVolArea] = []areas.Mark{{Seq: 4, Kind: areas.MarkAuto, State: areas.MarkPaused}}
+	fs.markFailures = 1
+	var got restoreAnswer
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, areaPath(testVolArea, "restore"), map[string]any{"seq": 4}, http.StatusOK, &got)
+	if !got.Restored || got.MarkFailed {
+		t.Fatalf("answer %+v, want restored without a warning", got)
+	}
+	if !slices.Equal(fs.marked, []string{testVolArea + " " + areas.MarkRestored}) {
+		t.Fatalf("marked %v", fs.marked)
 	}
 }

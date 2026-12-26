@@ -295,8 +295,14 @@ func (c *volumeAreaCall) restoreInPlace(seq uint64, job string, resp *volumeRest
 	// dropped, not merged on top of the restore. The restore itself succeeded,
 	// so a failed mark is an answer with a warning (mark_failed), not an
 	// error: the admin sees the state is restored and that a kept copy of an
-	// older run could still be merged over it.
-	if _, err := c.fs.MarkHead(ctx, id, areas.MarkRestored); err != nil {
+	// older run could still be merged over it. A failed mark is tried once
+	// more first, while the restore's lease is still held.
+	_, err = c.fs.MarkHead(ctx, id, areas.MarkRestored)
+	if err != nil {
+		slog.Warn("workload volume: mark the restored state of a volume, trying once more", "area", id, "error", err)
+		_, err = c.fs.MarkHead(ctx, id, areas.MarkRestored)
+	}
+	if err != nil {
 		slog.Error("workload volume: mark the restored state of a volume", "area", id, "error", err)
 		resp.MarkFailed = true
 	}
