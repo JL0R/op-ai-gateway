@@ -1080,8 +1080,7 @@ again). The DTO always carries `volumes` (never `null`). Refusals: `400 workload
 above, and `409 workload.volumes_unavailable` when the files or storage module is off, the area key is unusable
 (no capture key or a volatile store), the server's agent does not declare `workload_volumes` or the default
 storage server's agent does not declare `area_exclusive` (a store before ServerAgent 0.41.0 would not fence a
-second writer); the agent checks are
-checked only when the volume list changes, on create and on a server move, so an existing definition is not
+second writer); the agent checks are checked only when the volume list changes, on create and on a server move, so an existing definition is not
 refused by an unrelated edit.
 
 **The document.** A container entry of the [workload document](#2-the-workload-document-and-its-delivery)
@@ -1115,8 +1114,8 @@ the container's `not_permitted` case); the stop reasons `volume_lease_lost` and 
 backoff restarts the container. A container that crashed (or became `not_permitted`) while its copies' final push
 is still pending reads `stopping` until the copies are closed, so the gateway does not break the lease of that
 push; while that push is failing the report carries `sync: "sync.final_push_failed"` (also the old server's
-entry of a container that left its document, a moved one), and the portal row of a container whose own server
-reports it shows "final push of a volume is failing" under the reason.
+entry of a container that left its document, a moved one; the gateway has no row for that container, so no portal
+screen shows it), and the portal row of a container whose own server reports it shows "final push of a volume is failing" under the reason.
 A start refused `volume_leased` reports `lease_holder_server`, the part of the lease holder before its first slash
 (the holding server's id, never the container, user or instance key behind it); the gateway maps it to the
 server's name and the row shows "volume held by <server>, final push pending". For a moved container that is the

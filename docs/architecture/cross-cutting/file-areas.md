@@ -343,11 +343,11 @@ cause (e.g. the storage server's `401`). Refreshes of one area run one at a time
 caller queued behind a refresh takes its outcome, failure included, instead of running its own: a burst of reads of
 a stale tree sends one journal read and all of them get its result, so a stalled storage server is not asked once
 per reader in turn. A write's best-effort refresh after an append takes only a refresh that *started after* it
-queued (one running already may have read the journal before the append), so it waits for at most two refreshes. A
-refresh also detects a storage server whose head is **below** the tree's seq (an area directory restored from a
+queued (one running already may have read the journal before the append). Each caller is therefore bounded by the
+refresh in flight plus one, except when an intervening refresh ends by the cancellation of its own caller's context:
+that outcome is not shared. A refresh also detects a storage server whose head is **below** the tree's seq (an area directory restored from a
 backup or replaced) and reloads from the newest checkpoint; the subscription runs the same refresh on every
-reconnect. The check compares seqs only
-(see [§20](#20-operator-notes-and-known-limits)).
+reconnect. The check compares seqs only (see [§20](#20-operator-notes-and-known-limits)).
 
 **Sizes.** A put payload records the size of each chunk (`sizes`). `ReadRange` takes its chunk offsets from them,
 so reading the tail of a multi-GiB file costs no per-chunk HEAD; an entry written without sizes (an older writer)
@@ -996,7 +996,9 @@ against `testdata/vectors.json`):
   first in byte order of the full path, so `/A.txt` before `/a.txt` and `/Src/...` before `/src/...`); when it goes
   remotely, the next pull places the other one. A local entry without a base is never taken as the base of a
   remote path spelled differently: its real name is read from its directory, the remote path is skipped and the
-  local one is pushed under its own name (`TestCaseTwinSkippedOnFoldingHost`, `TestCaseTwinDirectories`,
+  local one is pushed under its own name. Because the host folds case, a workload's write to the **skipped**
+  spelling lands on the placed file and is pushed as a change of it; and a local case-only rename (`a.txt` to
+  `A.txt`) is pushed as a delete of the old spelling plus a put of the new one (`TestCaseTwinSkippedOnFoldingHost`, `TestCaseTwinDirectories`,
   `TestCaseTwinResolvedWhenOneGoes`, `TestCaseTwinOfLocalFileIsNotItsBase`).
 - **Read-only copies never push** (0555 directories; the grace delete changes the mode first when it is not root, by directory descriptor like the engine's own chmod, so a link swapped in cannot redirect it).
 - **Sync state codes** reported per copy: `sync.storage_unavailable`, `sync.read_only`, `sync.quota_exceeded`,
@@ -1330,11 +1332,14 @@ its volumes). An agent keeps reporting a container removed from the document, wh
 - **A storage-agent outage longer than the lease TTL (30 s) stops every volume container** of that storage server
   with `volume_lease_lost`: a lapsed lease ends the run (the backoff restarts the container once the storage
   server answers again).
-- **Not yet run on real hardware:** `FICLONE` on btrfs/XFS, the real Docker pause, unpause and exec of the snapshot
-  cycle, and survival across a real ServerAgent restart with a real codex `session/load`. The tests drive a fake
-  engine and the cross-process contract tests of build tag `e2e_area`.
+- **Not yet run on real hardware** ([#562](https://github.com/JL0R/op-ai-gateway/issues/562)): `FICLONE` on
+  btrfs/XFS, the real Docker pause, unpause and exec of the snapshot cycle, and survival across a real ServerAgent
+  restart with a real codex `session/load`. The tests drive a fake engine and the cross-process contract tests of
+  build tag `e2e_area`.
 - **A moved container's failing final push costs up to an hour and then the data.** The old server keeps
   retrying it until the area grace (1 h) while the new server is `volume_leased`; at the grace the old host deletes
-  the unpushed copy. The portal row names the holding server and the old server's report shows
-  `sync.final_push_failed` ([§18](#18-workload-volumes)); `break-lease` ends the wait at once with the same loss.
+  the unpushed copy. The portal row names the holding server; the old server's own report carries
+  `sync.final_push_failed`, but the gateway has no container row for a container that left that server's document,
+  so no portal screen shows it, only the agent log ([§18](#18-workload-volumes)); `break-lease` ends the wait at
+  once with the same loss.
   A push that cannot heal (an unreadable file, quota) is not given up earlier.
