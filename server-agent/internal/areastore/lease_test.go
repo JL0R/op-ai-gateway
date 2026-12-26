@@ -5,6 +5,7 @@ package areastore
 
 import (
 	"encoding/json"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -353,6 +354,13 @@ func TestBreakIfComparesTheEpoch(t *testing.T) {
 	body = wantStatus(t, e.do("POST", "/lease/break", adminKey, nil), 200, "")
 	if err := json.Unmarshal(body, &got); err != nil || !got.Broken {
 		t.Fatalf("unconditional break %s (%v)", body, err)
+	}
+	// An empty body of unknown length (chunked, Content-Length -1) is no
+	// body either: the break is unconditional.
+	e.acquire("srv/ctr", 3600)
+	body = wantStatus(t, e.do("POST", "/lease/break", adminKey, io.MultiReader()), 200, "")
+	if err := json.Unmarshal(body, &got); err != nil || !got.Broken {
+		t.Fatalf("break with an empty chunked body %s (%v)", body, err)
 	}
 }
 

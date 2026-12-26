@@ -437,7 +437,20 @@ func body(w http.ResponseWriter, r *http.Request, limit int64) io.Reader {
 // decode reads a JSON body of at most limit bytes into v; on failure it has
 // answered (413 for an oversized body, else 400) and reports false.
 func (s *Service) decode(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
+	return s.decodeBody(w, r, limit, v, false)
+}
+
+// decodeOptional is decode for a body that may be absent: an empty one (of
+// any announced length, chunked included) leaves v as it is.
+func (s *Service) decodeOptional(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
+	return s.decodeBody(w, r, limit, v, true)
+}
+
+func (s *Service) decodeBody(w http.ResponseWriter, r *http.Request, limit int64, v any, optional bool) bool {
 	if err := json.NewDecoder(body(w, r, limit)).Decode(v); err != nil {
+		if optional && errors.Is(err, io.EOF) {
+			return true
+		}
 		var tooBig *http.MaxBytesError
 		switch {
 		case errors.As(err, &tooBig):

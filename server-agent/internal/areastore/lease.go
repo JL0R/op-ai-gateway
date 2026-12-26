@@ -343,12 +343,13 @@ func (s *Service) handleLeaseRelease(w http.ResponseWriter, r *http.Request, c *
 // {"epoch": N}: with it the lease is broken only while its epoch is still N
 // (compare-and-break). The answer is {"epoch", "broken"}: broken false is the
 // no-op of a lease that moved on, epoch then its current one. Without a body
-// the break is unconditional, as before.
+// -- none, or an empty one of unknown length (chunked) -- the break is
+// unconditional, as before.
 func (s *Service) handleLeaseBreak(w http.ResponseWriter, r *http.Request, c *call) {
 	var req struct {
 		Epoch uint64 `json:"epoch"`
 	}
-	if r.ContentLength != 0 && !s.decode(w, r, maxSmallBody, &req) {
+	if r.ContentLength != 0 && !s.decodeOptional(w, r, maxSmallBody, &req) {
 		return
 	}
 	epoch, broken, err := c.st.BreakIf(req.Epoch)
