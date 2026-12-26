@@ -338,7 +338,9 @@ a reader's write is `files.read_only`, without waiting for any cache.
 **A tree that cannot be shown to be current is not served.** Each tree remembers when it was last known to be at
 the head (a load, a successful refresh, any record or heartbeat of the subscription). A read (`Stat`, `List`,
 `Open`, `ReadRange`) of a tree older than 45 s first tries one synchronous refresh from the journal; if that
-fails the read is `files.storage_unavailable` rather than a stale answer. A refresh also detects a storage server
+fails the read is `files.storage_unavailable` rather than a stale answer, and the error text keeps the refresh's
+cause (e.g. the storage server's `401`). Refreshes of one area run one at a time (a one-slot gate, like loads):
+a burst of reads of a stale tree sends one journal read, and the readers behind it find the tree current. A refresh also detects a storage server
 whose head is **below** the tree's seq (an area directory restored from a backup or replaced) and reloads from
 the newest checkpoint; the subscription runs the same refresh on every reconnect. The check compares seqs only
 (see [§20](#20-operator-notes-and-known-limits)).
@@ -1234,7 +1236,5 @@ its volumes). An agent keeps reporting a container removed from the document, wh
   cycle, and survival across a real ServerAgent restart with a real codex `session/load`. The tests drive a fake
   engine and the cross-process contract tests of build tag `e2e_area`.
 
-**Smaller notes from the reviews** (none changes a promise above): a refresh failure's cause is dropped when a
-stale tree is refused, a burst of reads of one stale tree each refreshes (no single flight), `PurgeFileArea`'s
-caller wrapper is redundant (the client takes the access directly), and a failed final push keeps a
+**Smaller notes from the reviews** (none changes a promise above): a failed final push keeps a
 forgotten container `stopping` for up to the area grace (1 h) with the new server meanwhile `volume_leased`.

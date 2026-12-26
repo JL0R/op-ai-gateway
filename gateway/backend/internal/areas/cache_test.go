@@ -6,7 +6,9 @@ package areas
 import (
 	"context"
 	"io"
+	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -97,6 +99,63 @@ func TestStaleTreeRefusedWhileStreamDown(t *testing.T) {
 	_ = rc.Close()
 	if err != nil || string(got) != "b" {
 		t.Fatalf("read %q, %v", got, err)
+	}
+}
+
+// staleTreeEnv is a client whose cached tree of /a.txt is stale: the stream
+// is muted and the clock is past staleAfter.
+func staleTreeEnv(t *testing.T) (*testEnv, *Client) {
+	t.Helper()
+	env := newTestEnv(t)
+	a, b := env.client(false), env.client(true)
+	ctx := context.Background()
+	mustWrite(t, b, "/a.txt", []byte("a"), WriteOptions{})
+	env.fake.mute(true)
+	streams := env.fake.streamCount()
+	if _, err := a.Stat(ctx, testAreaID, "/a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "a's subscription", func() bool { return env.fake.streamCount() > streams })
+	env.clock.Advance(46 * time.Second)
+	return env, a
+}
+
+// TestStaleTreeRefreshSingleFlight pins that a burst of reads of one stale
+// tree refreshes it once: the readers behind the first wait for it and find
+// the tree current.
+func TestStaleTreeRefreshSingleFlight(t *testing.T) {
+	env, a := staleTreeEnv(t)
+	env.fake.setAfterRead(func() { time.Sleep(150 * time.Millisecond) })
+	before := env.fake.journalReadCount()
+	const n = 8
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			_, err := a.Stat(context.Background(), testAreaID, "/a.txt")
+			errs <- err
+		}()
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Errorf("stat: %v", err)
+		}
+	}
+	if got := env.fake.journalReadCount() - before; got != 1 {
+		t.Fatalf("%d journal reads for %d concurrent reads, want 1", got, n)
+	}
+}
+
+// TestStaleTreeRefusalKeepsCause pins that refusing a stale tree keeps the
+// refresh failure in the error text while the code stays unavailable.
+func TestStaleTreeRefusalKeepsCause(t *testing.T) {
+	env, a := staleTreeEnv(t)
+	env.fake.failJournalReadsWith(http.StatusUnauthorized)
+	_, err := a.Stat(context.Background(), testAreaID, "/a.txt")
+	if Code(err) != "files.storage_unavailable" {
+		t.Fatalf("code of %v, want files.storage_unavailable", err)
+	}
+	if !strings.Contains(err.Error(), "401") {
+		t.Fatalf("error %q does not carry the cause", err)
 	}
 }
 

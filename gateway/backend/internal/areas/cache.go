@@ -87,6 +87,9 @@ type areaState struct {
 	// loadGate serializes loads (a one-slot semaphore, so a waiter can
 	// give up when its own ctx ends).
 	loadGate chan struct{}
+	// refreshGate serializes refreshes the same way, so a burst of reads of
+	// a stale tree sends one journal read, not one each.
+	refreshGate chan struct{}
 
 	mu   sync.Mutex // guards tree, heard and used
 	tree *tree      // nil until loaded and after it was dropped
@@ -160,8 +163,8 @@ func (c *Client) startArea(acc Access) *areaState {
 	st := &areaState{
 		id: acc.AreaID, target: acc.Target, keys: acc.Keys, now: c.now,
 		tp:       newTransport(acc, c.o.HTTP(acc.Target)),
-		loadGate: make(chan struct{}, 1),
-		cancel:   cancel,
+		loadGate: make(chan struct{}, 1), refreshGate: make(chan struct{}, 1),
+		cancel: cancel,
 	}
 	c.wg.Add(1)
 	go func() {
@@ -254,11 +257,11 @@ func (st *areaState) stale() bool {
 // read is refused as unavailable rather than answered from the stale tree.
 func (st *areaState) viewCurrent(ctx context.Context, fn func(t *tree) error) error {
 	if st.stale() {
-		if err := st.refresh(ctx); err != nil {
+		if err := st.refreshIfStale(ctx); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("%w: the area is out of date and its storage server does not answer", ErrUnavailable)
+			return fmt.Errorf("%w: the area is out of date and could not be brought to the head: %w", ErrUnavailable, err)
 		}
 	}
 	return st.view(ctx, fn)
@@ -394,11 +397,45 @@ func (st *areaState) applyLive(rec *wireRecord) error {
 	return nil
 }
 
+// refreshIfStale is refresh for a read that found the tree stale: readers
+// queue on the gate, and those behind a refresh that worked find the tree
+// current again and skip theirs.
+func (st *areaState) refreshIfStale(ctx context.Context) error {
+	if err := st.acquireRefresh(ctx); err != nil {
+		return err
+	}
+	defer st.releaseRefresh()
+	if !st.stale() {
+		return nil
+	}
+	return st.refreshLocked(ctx)
+}
+
+func (st *areaState) acquireRefresh(ctx context.Context) error {
+	select {
+	case st.refreshGate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (st *areaState) releaseRefresh() { <-st.refreshGate }
+
 // refresh brings the tree to the journal head now, without waiting for the
-// subscription. A tree the journal was compacted past, or one ahead of the
+// subscription; one refresh runs at a time. A tree the journal was compacted past, or one ahead of the
 // server's head (the area directory was restored from a backup or
 // replaced), is dropped and reloaded from the newest checkpoint.
 func (st *areaState) refresh(ctx context.Context) error {
+	if err := st.acquireRefresh(ctx); err != nil {
+		return err
+	}
+	defer st.releaseRefresh()
+	return st.refreshLocked(ctx)
+}
+
+// refreshLocked is refresh with the refresh gate held.
+func (st *areaState) refreshLocked(ctx context.Context) error {
 	for {
 		t := st.current()
 		if t == nil {

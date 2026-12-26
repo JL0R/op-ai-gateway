@@ -53,6 +53,8 @@ type fakeStore struct {
 	muteStreams bool
 	// failReads answers every journal read with 503.
 	failReads bool
+	// failReadStatus, when set, replaces the 503 of failReads.
+	failReadStatus int
 
 	requests     int
 	missingCalls int
@@ -551,9 +553,13 @@ func (f *fakeStore) handleRead(w http.ResponseWriter, r *http.Request) {
 	f.journalReads++
 	recs, ok := f.readLocked(from, limit)
 	head, oldest := f.head, f.truncated+1
-	hook, fail := f.afterRead, f.failReads
+	hook, fail, failStatus := f.afterRead, f.failReads, f.failReadStatus
 	f.mu.Unlock()
 	if fail {
+		if failStatus != 0 {
+			fError(w, failStatus, "area.unknown_key")
+			return
+		}
 		fError(w, http.StatusServiceUnavailable, "area.unavailable")
 		return
 	}
@@ -713,6 +719,13 @@ func (f *fakeStore) mute(on bool) {
 func (f *fakeStore) failJournalReads(on bool) {
 	f.mu.Lock()
 	f.failReads = on
+	f.mu.Unlock()
+}
+
+// failJournalReadsWith makes every journal read answer status.
+func (f *fakeStore) failJournalReadsWith(status int) {
+	f.mu.Lock()
+	f.failReads, f.failReadStatus = status != 0, status
 	f.mu.Unlock()
 }
 

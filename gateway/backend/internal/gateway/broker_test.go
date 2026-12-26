@@ -72,6 +72,14 @@ func newBrokerEnv(t *testing.T) *brokerEnv {
 	return x
 }
 
+// setHandler installs the upstream's handler; the upstream goroutines read
+// it under x.mu.
+func (x *brokerEnv) setHandler(h http.HandlerFunc) {
+	x.mu.Lock()
+	x.handler = h
+	x.mu.Unlock()
+}
+
 func (x *brokerEnv) hits() []upstreamSeen {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -328,10 +336,10 @@ func TestBrokerBadPaths(t *testing.T) {
 func TestBrokerDoesNotFollowRedirect(t *testing.T) {
 	x := newBrokerEnv(t)
 	x.addEntry(t, gitEntry("gh", "", brokerValue, false))
-	x.handler = func(w http.ResponseWriter, _ *http.Request) {
+	x.setHandler(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Location", "https://elsewhere.example.org/o/r.git/info/refs")
 		w.WriteHeader(http.StatusFound)
-	}
+	})
 	rec := x.git(http.MethodGet, "/git/"+brokerGitHost+"/o/r.git/info/refs?service=git-upload-pack", "")
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://elsewhere.example.org/o/r.git/info/refs" {
 		t.Fatalf("redirect = %d %v", rec.Code, rec.Header())
@@ -542,7 +550,7 @@ func TestBrokerCapsBodies(t *testing.T) {
 		t.Fatalf("streamed request = %d %q", code, ec)
 	}
 	// A response that declares more than the cap.
-	x.handler = func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, strings.Repeat("b", 64)) }
+	x.setHandler(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, strings.Repeat("b", 64)) })
 	rec = x.git(http.MethodPost, "/git/"+brokerGitHost+"/o/r.git/git-upload-pack", "ok")
 	if code, ec := errorCodeAndStatus(t, rec); code != http.StatusRequestEntityTooLarge || ec != "broker.too_large" {
 		t.Fatalf("response = %d %q", code, ec)

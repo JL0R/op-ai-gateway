@@ -227,11 +227,11 @@ func FileAreaRetention(a store.FileArea) areas.Retention {
 }
 
 // PurgeFileArea removes a soft-deleted area and all its data from its
-// storage server, as the system; the files loop's sweep purges with it.
+// storage server; the files loop's sweep purges with it. Purge takes the
+// access directly and never resolves a caller, so none is put on ctx.
 func (s *Server) PurgeFileArea(ctx context.Context, a portal.AreaAccess) error {
 	if s.Areas == nil {
 		return areas.ErrUnavailable
 	}
-	ctx = withAreaCaller(ctx, portal.AreaCaller{System: true})
 	return s.Areas.Purge(ctx, areasAccess(a, true, true))
 }
