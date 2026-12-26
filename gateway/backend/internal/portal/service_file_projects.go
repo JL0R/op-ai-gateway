@@ -441,20 +441,8 @@ func (s *Service) activeUsers(ctx context.Context) (map[string]string, error) {
 func (s *Service) candidateIDs(ctx context.Context, userID string) (map[string]struct{}, error) {
 	out := map[string]struct{}{}
 	if s.groups != nil {
-		mine, err := s.groups.UserGroupsForUser(ctx, userID, store.GroupTierUser, store.GroupStateMember)
-		if err != nil {
+		if err := s.addGroupPeers(ctx, userID, out); err != nil {
 			return nil, err
-		}
-		for _, g := range mine {
-			members, err := s.groups.UserGroupMembers(ctx, g.ID)
-			if err != nil {
-				return nil, err
-			}
-			for _, m := range members {
-				if m.State == store.GroupStateMember {
-					out[m.UserID] = struct{}{}
-				}
-			}
 		}
 	}
 	projects, err := s.fileProjects.FileProjectsOfUser(ctx, userID)
@@ -472,6 +460,27 @@ func (s *Service) candidateIDs(ctx context.Context, userID string) (map[string]s
 	}
 	delete(out, userID)
 	return out, nil
+}
+
+// addGroupPeers adds to out the active members of every user group userID
+// is an active member of.
+func (s *Service) addGroupPeers(ctx context.Context, userID string, out map[string]struct{}) error {
+	mine, err := s.groups.UserGroupsForUser(ctx, userID, store.GroupTierUser, store.GroupStateMember)
+	if err != nil {
+		return err
+	}
+	for _, g := range mine {
+		members, err := s.groups.UserGroupMembers(ctx, g.ID)
+		if err != nil {
+			return err
+		}
+		for _, m := range members {
+			if m.State == store.GroupStateMember {
+				out[m.UserID] = struct{}{}
+			}
+		}
+	}
+	return nil
 }
 
 // memberAddCandidates is candidateIDs minus the project's members, as id -> name
@@ -686,16 +695,7 @@ func (s *Service) removeMemberLocked(ctx context.Context, p store.FileProject, m
 	if err != nil {
 		return nil, "", err
 	}
-	var target *store.FileProjectMember
-	var heir *store.FileProjectMember // longest-standing writer; members are ordered by join time then id
-	for i := range members {
-		switch {
-		case members[i].UserID == memberID:
-			target = &members[i]
-		case members[i].Role == FileProjectRoleWriter && heir == nil:
-			heir = &members[i]
-		}
-	}
+	target, heir := memberAndHeir(members, memberID)
 	if target == nil {
 		return nil, "", ErrFileProjectMemberNotFound
 	}
@@ -720,6 +720,20 @@ func (s *Service) removeMemberLocked(ctx context.Context, p store.FileProject, m
 		return nil, "", err
 	}
 	return []string{memberID}, heir.UserID, s.dropMember(ctx, p.ID, memberID)
+}
+
+// memberAndHeir finds memberID among members and the heir of an owner: the
+// longest-standing writer (members are ordered by join time then id).
+func memberAndHeir(members []store.FileProjectMember, memberID string) (target, heir *store.FileProjectMember) {
+	for i := range members {
+		switch {
+		case members[i].UserID == memberID:
+			target = &members[i]
+		case members[i].Role == FileProjectRoleWriter && heir == nil:
+			heir = &members[i]
+		}
+	}
+	return target, heir
 }
 
 func (s *Service) dropMember(ctx context.Context, projectID, userID string) error {

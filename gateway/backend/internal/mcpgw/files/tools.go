@@ -236,19 +236,15 @@ func scanLines(r io.Reader, skip, limit, budget int) (out []byte, got int, more,
 	br := bufio.NewReaderSize(r, 64<<10)
 	for n := 0; ; n++ {
 		keep := n >= skip
-		if keep && (got >= limit || len(out) >= budget) {
+		if keep && scanFull(got, limit, len(out), budget) {
 			_, perr := br.Peek(1)
 			return out, got, perr == nil, false, nil
 		}
-		room := 0
-		if keep {
-			room = budget - len(out)
-		}
-		line, wasCut, e := readLine(br, room)
+		line, wasCut, e := readLine(br, lineRoom(keep, budget, len(out)))
 		if e != nil && e != io.EOF {
 			return nil, 0, false, false, e
 		}
-		if keep && (len(line) > 0 || e == nil) {
+		if keep && lineRead(line, e) {
 			out = append(out, line...)
 			got++
 			if wasCut {
@@ -259,6 +255,25 @@ func scanLines(r io.Reader, skip, limit, budget int) (out []byte, got int, more,
 			return out, got, false, false, nil
 		}
 	}
+}
+
+// scanFull reports whether a scan holds limit lines or budget bytes.
+func scanFull(got, limit, used, budget int) bool {
+	return got >= limit || used >= budget
+}
+
+// lineRead reports whether readLine returned a line: content, or an empty
+// line that ended in a newline (not the end of the reader).
+func lineRead(line []byte, err error) bool {
+	return len(line) > 0 || err == nil
+}
+
+// lineRoom is the budget left for the next line: none for a skipped line.
+func lineRoom(keep bool, budget, used int) int {
+	if !keep {
+		return 0
+	}
+	return budget - used
 }
 
 // --- search ---
@@ -293,36 +308,13 @@ func (c *call) search(args json.RawMessage) (mcpgw.Result, error) {
 	if err := decode(args, &a); err != nil {
 		return mcpgw.Result{}, err
 	}
-	st := &searchState{glob: a.NameGlob, max: a.MaxResults}
-	if st.max <= 0 {
-		st.max = defaultSearchResults
+	st, err := newSearchState(a.NameGlob, a.Content, a.MaxResults)
+	if err != nil {
+		return mcpgw.Result{}, err
 	}
-	st.max = min(st.max, maxSearchResults)
-	if _, err := path.Match(a.NameGlob, ""); err != nil {
-		return mcpgw.Result{}, fail(codeInvalidPat, "name_glob is not a valid glob pattern")
-	}
-	if a.Content != "" {
-		re, err := regexp.Compile(a.Content)
-		if err != nil {
-			return mcpgw.Result{}, fail(codeInvalidPat, "content is not a valid RE2 regular expression")
-		}
-		st.re = re
-	}
-	type scope struct {
-		root  Root
-		inner string
-	}
-	var scopes []scope
-	if a.Path == "" || a.Path == "/" {
-		for _, r := range c.roots {
-			scopes = append(scopes, scope{r, "/"})
-		}
-	} else {
-		root, inner, err := c.resolve(a.Path)
-		if err != nil {
-			return mcpgw.Result{}, err
-		}
-		scopes = append(scopes, scope{root, inner})
+	scopes, err := c.searchScopes(a.Path)
+	if err != nil {
+		return mcpgw.Result{}, err
 	}
 	for _, sc := range scopes {
 		if sc.root.AreaID == "" {
@@ -347,6 +339,60 @@ func (c *call) search(args json.RawMessage) (mcpgw.Result, error) {
 	})
 }
 
+// newSearchState checks the glob and the content pattern of a search and
+// caps its result count.
+func newSearchState(glob, content string, maxResults int) (*searchState, error) {
+	st := &searchState{glob: glob, max: maxResults}
+	if st.max <= 0 {
+		st.max = defaultSearchResults
+	}
+	st.max = min(st.max, maxSearchResults)
+	if _, err := path.Match(glob, ""); err != nil {
+		return nil, fail(codeInvalidPat, "name_glob is not a valid glob pattern")
+	}
+	if content != "" {
+		re, err := regexp.Compile(content)
+		if err != nil {
+			return nil, fail(codeInvalidPat, "content is not a valid RE2 regular expression")
+		}
+		st.re = re
+	}
+	return st, nil
+}
+
+// searchScope is one root a search walks and the directory in it.
+type searchScope struct {
+	root  Root
+	inner string
+}
+
+// searchScopes resolves the path of a search: every root for the top, else
+// the one root holding p.
+func (c *call) searchScopes(p string) ([]searchScope, error) {
+	if p == "" || p == "/" {
+		var scopes []searchScope
+		for _, r := range c.roots {
+			scopes = append(scopes, searchScope{r, "/"})
+		}
+		return scopes, nil
+	}
+	root, inner, err := c.resolve(p)
+	if err != nil {
+		return nil, err
+	}
+	return []searchScope{{root, inner}}, nil
+}
+
+// nameMatches reports whether the base name of p matches the search's glob
+// (every name does without one).
+func (st *searchState) nameMatches(p string) bool {
+	if st.glob == "" {
+		return true
+	}
+	m, _ := path.Match(st.glob, path.Base(p))
+	return m
+}
+
 // full reports the result cap is reached and records it.
 func (st *searchState) add(h hit) bool {
 	if len(st.hits) >= st.max {
@@ -363,10 +409,8 @@ func (c *call) searchRoot(st *searchState, root Root, inner string) error {
 		return err
 	}
 	for _, n := range nodes {
-		if st.glob != "" {
-			if m, _ := path.Match(st.glob, path.Base(n.Path)); !m {
-				continue
-			}
+		if !st.nameMatches(n.Path) {
+			continue
 		}
 		if st.re == nil {
 			if !st.add(hit{Path: root.outer(n.Path), Type: n.Type, Size: n.Size}) {

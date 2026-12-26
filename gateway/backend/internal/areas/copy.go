@@ -54,26 +54,35 @@ func (c *Client) CopyAt(ctx context.Context, srcID string, seq uint64, dstID, wr
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
-		switch n.Type {
-		case typeDir:
-			if _, err := c.Mkdir(ctx, dstID, n.Path, writer); err != nil {
-				return res, err
-			}
-			res.Dirs++
-		case typeSymlink:
-			if err := c.copySymlink(ctx, dst, n, writer); err != nil {
-				return res, err
-			}
-			res.Symlinks++
-		default:
-			if err := c.copyFile(ctx, src, dstID, n, writer); err != nil {
-				return res, err
-			}
-			res.Files++
-			res.Bytes += n.Size
+		if err := c.copyNode(ctx, src, dst, dstID, n, writer, &res); err != nil {
+			return res, err
 		}
 	}
 	return res, nil
+}
+
+// copyNode stores the entry n of the source tree in the destination and
+// counts it in res once it is stored.
+func (c *Client) copyNode(ctx context.Context, src, dst *areaState, dstID string, n Node, writer string, res *CopyResult) error {
+	switch n.Type {
+	case typeDir:
+		if _, err := c.Mkdir(ctx, dstID, n.Path, writer); err != nil {
+			return err
+		}
+		res.Dirs++
+	case typeSymlink:
+		if err := c.copySymlink(ctx, dst, n, writer); err != nil {
+			return err
+		}
+		res.Symlinks++
+	default:
+		if err := c.copyFile(ctx, src, dstID, n, writer); err != nil {
+			return err
+		}
+		res.Files++
+		res.Bytes += n.Size
+	}
+	return nil
 }
 
 // copyFile streams the file n of the source tree into the destination from

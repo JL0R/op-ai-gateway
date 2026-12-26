@@ -222,6 +222,43 @@ type chatSaver struct {
 // not a JSON object is left alone (the readers see no settings in it, so no
 // pinned value either).
 func pinServerSettings(content, stored json.RawMessage, saver chatSaver) json.RawMessage {
+	pins := serverSettingPins(content, stored, saver)
+	top, ok := parseJSONObject(content)
+	if !ok {
+		return content
+	}
+	first, variants, canonical, settingsRaw := findSettingsMembers(top)
+	settings, isObject := parseJSONObject(settingsRaw)
+	rewrite := variants > 1 || !canonical || pinsChangeSettings(pins, settings, isObject)
+	if !rewrite {
+		return content
+	}
+	settingsOut, err := pinnedSettings(settings, pins).marshal()
+	if err != nil {
+		return content
+	}
+	out := make(jsonObject, 0, len(top)+1)
+	for i, f := range top {
+		switch {
+		case i == first:
+			out = append(out, jsonField{key: "settings", val: settingsOut})
+		case !strings.EqualFold(f.key, "settings"):
+			out = append(out, f)
+		}
+	}
+	if first < 0 {
+		out = append(out, jsonField{key: "settings", val: settingsOut})
+	}
+	raw, err := out.marshal()
+	if err != nil {
+		return content
+	}
+	return raw
+}
+
+// serverSettingPins lists the server-owned settings keys of a save by
+// saver and the values the stored settings pin them to.
+func serverSettingPins(content, stored json.RawMessage, saver chatSaver) []pinnedSetting {
 	var storedVals struct {
 		TurnUserID            string   `json:"turn_user_id"`
 		RunAsTokenID          string   `json:"run_as_token_id"`
@@ -244,46 +281,59 @@ func pinServerSettings(content, stored json.RawMessage, saver chatSaver) json.Ra
 	if !saver.creator {
 		pins = append(pins, stringPin("run_as_token_id", storedVals.RunAsTokenID))
 	}
-	if saver.project {
-		var submitted struct {
-			ToolsAlwaysAllow bool `json:"tools_always_allow"`
-		}
-		if st := parseChatDoc(content).Settings; len(st) > 0 {
-			_ = json.Unmarshal(st, &submitted) // tolerant: unreadable settings say off
-		}
-		users := memberAlwaysAllow(storedVals.ToolsAlwaysAllowUsers, saver.userID, &submitted.ToolsAlwaysAllow)
-		pins = append(pins, pinnedSetting{key: "tools_always_allow"}, listPin("tools_always_allow_users", users))
-	} else {
-		pins = append(pins, pinnedSetting{key: "tools_always_allow_users"})
+	if !saver.project {
+		return append(pins, pinnedSetting{key: "tools_always_allow_users"})
 	}
-	top, ok := parseJSONObject(content)
-	if !ok {
-		return content
+	var submitted struct {
+		ToolsAlwaysAllow bool `json:"tools_always_allow"`
 	}
-	first, variants, canonical := -1, 0, true
-	var settingsRaw json.RawMessage
+	if st := parseChatDoc(content).Settings; len(st) > 0 {
+		_ = json.Unmarshal(st, &submitted) // tolerant: unreadable settings say off
+	}
+	users := memberAlwaysAllow(storedVals.ToolsAlwaysAllowUsers, saver.userID, &submitted.ToolsAlwaysAllow)
+	return append(pins, pinnedSetting{key: "tools_always_allow"}, listPin("tools_always_allow_users", users))
+}
+
+// findSettingsMembers finds the top-level members that fold to "settings":
+// the index of the first (-1 for none), how many there are, whether all are
+// spelled "settings" exactly, and the value of the last, which the readers
+// pick.
+func findSettingsMembers(top jsonObject) (first, variants int, canonical bool, last json.RawMessage) {
+	first, canonical = -1, true
 	for i, f := range top {
-		if strings.EqualFold(f.key, "settings") {
-			if first < 0 {
-				first = i
-			}
-			variants++
-			canonical = canonical && f.key == "settings"
-			settingsRaw = f.val
-		}
-	}
-	settings, isObject := parseJSONObject(settingsRaw)
-	rewrite := variants > 1 || !canonical
-	for _, p := range pins {
-		if !isObject {
-			rewrite = rewrite || p.want != nil
+		if !strings.EqualFold(f.key, "settings") {
 			continue
 		}
-		rewrite = rewrite || !p.holds(settings)
+		if first < 0 {
+			first = i
+		}
+		variants++
+		canonical = canonical && f.key == "settings"
+		last = f.val
 	}
-	if !rewrite {
-		return content
+	return first, variants, canonical, last
+}
+
+// pinsChangeSettings reports whether a pin does not hold in settings: for a
+// non-object settings value, any pin that wants a value.
+func pinsChangeSettings(pins []pinnedSetting, settings jsonObject, isObject bool) bool {
+	for _, p := range pins {
+		if !isObject {
+			if p.want != nil {
+				return true
+			}
+			continue
+		}
+		if !p.holds(settings) {
+			return true
+		}
 	}
+	return false
+}
+
+// pinnedSettings is settings without any case variant of a pinned key, then
+// every pinned key that wants a value, with it.
+func pinnedSettings(settings jsonObject, pins []pinnedSetting) jsonObject {
 	normalized := make(jsonObject, 0, len(settings)+len(pins))
 	for _, f := range settings {
 		if !slices.ContainsFunc(pins, func(p pinnedSetting) bool { return strings.EqualFold(f.key, p.key) }) {
@@ -295,27 +345,7 @@ func pinServerSettings(content, stored json.RawMessage, saver chatSaver) json.Ra
 			normalized = append(normalized, jsonField{key: p.key, val: p.want})
 		}
 	}
-	settingsOut, err := normalized.marshal()
-	if err != nil {
-		return content
-	}
-	out := make(jsonObject, 0, len(top)+1)
-	for i, f := range top {
-		switch {
-		case i == first:
-			out = append(out, jsonField{key: "settings", val: settingsOut})
-		case !strings.EqualFold(f.key, "settings"):
-			out = append(out, f)
-		}
-	}
-	if first < 0 {
-		out = append(out, jsonField{key: "settings", val: settingsOut})
-	}
-	raw, err := out.marshal()
-	if err != nil {
-		return content
-	}
-	return raw
+	return normalized
 }
 
 // pinnedSetting is one server-owned settings key and the JSON value it must

@@ -186,11 +186,8 @@ func (s *Service) areaOrphaned(ctx context.Context, ownerKind, ownerID, scope, s
 	case AreaOwnerWorkload:
 		return s.workloadVolumeOrphaned(ctx, ownerID)
 	case AreaOwnerUser:
-		if s.users != nil {
-			_, err := s.users.UserByID(ctx, ownerID)
-			if gone, err := lookupGone(err); gone || err != nil {
-				return gone, err
-			}
+		if gone, err := s.areaUserGone(ctx, ownerID); gone || err != nil {
+			return gone, err
 		}
 	case AreaOwnerProject:
 		if s.fileProjects == nil {
@@ -206,6 +203,22 @@ func (s *Service) areaOrphaned(ctx context.Context, ownerKind, ownerID, scope, s
 	default:
 		return false, nil
 	}
+	return s.areaScopeGone(ctx, scope, scopeRef)
+}
+
+// areaUserGone reports whether the owning user is gone; without a users
+// store nobody is.
+func (s *Service) areaUserGone(ctx context.Context, userID string) (bool, error) {
+	if s.users == nil {
+		return false, nil
+	}
+	_, err := s.users.UserByID(ctx, userID)
+	return lookupGone(err)
+}
+
+// areaScopeGone reports whether the chat or group an area is scoped to is
+// gone; any other scope is not.
+func (s *Service) areaScopeGone(ctx context.Context, scope, scopeRef string) (bool, error) {
 	switch scope {
 	case AreaScopeChat:
 		if s.chats == nil {

@@ -241,26 +241,9 @@ func (s *Service) EnsureArea(ctx context.Context, caller AreaCaller, ownerKind, 
 	if err != nil {
 		return store.FileArea{}, err
 	}
-	quota := settings.UserAreaQuotaBytes
-	canCreate, projectServer := true, ""
-	switch ownerKind {
-	case AreaOwnerUser:
-		if ownerID != caller.UserID {
-			return store.FileArea{}, ErrFilesNotFound
-		}
-	case AreaOwnerProject:
-		p, role, err := s.projectRole(ctx, caller.UserID, ownerID)
-		if err != nil {
-			return store.FileArea{}, err
-		}
-		canCreate, quota = canWriteProject(role), settings.ProjectAreaQuotaBytes
-		if p.StorageServerID != "" {
-			// The project's own server, without a fallback to the default:
-			// its members chose where their files live.
-			settings.DefaultServerID, projectServer = p.StorageServerID, p.StorageServerID
-		}
-	default:
-		return store.FileArea{}, ErrFilesNotFound
+	plan, err := s.areaCreatePlan(ctx, caller, ownerKind, ownerID, settings)
+	if err != nil {
+		return store.FileArea{}, err
 	}
 	if err := s.checkAreaScope(ctx, caller.UserID, ownerKind, ownerID, scope, scopeRef); err != nil {
 		return store.FileArea{}, err
@@ -272,17 +255,24 @@ func (s *Service) EnsureArea(ctx context.Context, caller AreaCaller, ownerKind, 
 	if !errors.Is(err, storeerr.ErrNotFound) {
 		return store.FileArea{}, err
 	}
-	if !canCreate {
+	if !plan.canCreate {
 		return store.FileArea{}, ErrFilesNotFound
 	}
-	srv, err := s.placementServer(ctx, settings)
+	return s.createPlannedArea(ctx, plan, ownerKind, ownerID, scope, scopeRef)
+}
+
+// createPlannedArea creates the area of ownerKind/ownerID/scope/scopeRef on
+// the server plan places it on. When a concurrent ensure wins the slot, its
+// row is the answer.
+func (s *Service) createPlannedArea(ctx context.Context, plan areaCreatePlan, ownerKind, ownerID, scope, scopeRef string) (store.FileArea, error) {
+	srv, err := s.placementServer(ctx, plan.settings)
 	if err != nil {
-		if projectServer != "" && errors.Is(err, ErrFilesNoStorageServer) {
-			return store.FileArea{}, s.projectServerError(ctx, projectServer)
+		if plan.projectServer != "" && errors.Is(err, ErrFilesNoStorageServer) {
+			return store.FileArea{}, s.projectServerError(ctx, plan.projectServer)
 		}
 		return store.FileArea{}, err
 	}
-	area, secret, err := s.newAreaRows(ownerKind, ownerID, scope, scopeRef, srv.ID, quota)
+	area, secret, err := s.newAreaRows(ownerKind, ownerID, scope, scopeRef, srv.ID, plan.quota)
 	if err != nil {
 		return store.FileArea{}, err
 	}
@@ -295,6 +285,43 @@ func (s *Service) EnsureArea(ctx context.Context, caller AreaCaller, ownerKind, 
 	}
 	s.transferDocumentChanged(srv.ID)
 	return area, nil
+}
+
+// areaCreatePlan is how EnsureArea creates a missing area: whether the
+// caller may, with which quota, and the placement settings (a project's own
+// storage server, when it has one, as projectServer and the default).
+type areaCreatePlan struct {
+	canCreate     bool
+	quota         int64
+	projectServer string
+	settings      FilesSettings
+}
+
+// areaCreatePlan checks that caller may reach an area of ownerKind/ownerID
+// and plans its creation from settings. A user area is only ever the
+// caller's own; a project area needs a member, and a writer to create it.
+func (s *Service) areaCreatePlan(ctx context.Context, caller AreaCaller, ownerKind, ownerID string, settings FilesSettings) (areaCreatePlan, error) {
+	plan := areaCreatePlan{canCreate: true, quota: settings.UserAreaQuotaBytes, settings: settings}
+	switch ownerKind {
+	case AreaOwnerUser:
+		if ownerID != caller.UserID {
+			return areaCreatePlan{}, ErrFilesNotFound
+		}
+	case AreaOwnerProject:
+		p, role, err := s.projectRole(ctx, caller.UserID, ownerID)
+		if err != nil {
+			return areaCreatePlan{}, err
+		}
+		plan.canCreate, plan.quota = canWriteProject(role), settings.ProjectAreaQuotaBytes
+		if p.StorageServerID != "" {
+			// The project's own server, without a fallback to the default:
+			// its members chose where their files live.
+			plan.settings.DefaultServerID, plan.projectServer = p.StorageServerID, p.StorageServerID
+		}
+	default:
+		return areaCreatePlan{}, ErrFilesNotFound
+	}
+	return plan, nil
 }
 
 // newAreaRows builds a new area with its sealed data key and gateway secret.

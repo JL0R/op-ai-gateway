@@ -256,29 +256,37 @@ func (s *Service) ChatAreaRoots(ctx context.Context, userID, chatID string) ([]A
 		return nil, err
 	}
 	roots := []AreaRoot{{Path: "/me", Scope: AreaScopeAll, Writable: true}}
+	var more []AreaRoot
 	if row.ProjectID != "" {
-		more, err := s.projectChatRoots(ctx, userID, chatID, row)
-		if err != nil {
-			return nil, err
-		}
-		roots = append(roots, more...)
+		more, err = s.projectChatRoots(ctx, userID, chatID, row)
 	} else {
-		if row.UserID != userID {
-			return nil, ErrFilesNotFound
-		}
-		if s.chatGroups != nil {
-			groupRoots, err := s.chatGroupRoots(ctx, userID, chatID)
-			if err != nil {
-				return nil, err
-			}
-			roots = append(roots, groupRoots...)
-		}
-		roots = append(roots, AreaRoot{Path: "/chat", Scope: AreaScopeChat, ScopeRef: chatID, Writable: true})
+		more, err = s.personalChatRoots(ctx, userID, chatID, row)
 	}
+	if err != nil {
+		return nil, err
+	}
+	roots = append(roots, more...)
 	if err := s.fillRootAreaIDs(ctx, userID, roots); err != nil {
 		return nil, err
 	}
 	return roots, nil
+}
+
+// personalChatRoots lists the roots of a personal chat after /me for its
+// owner userID: the chat's groups, then /chat.
+func (s *Service) personalChatRoots(ctx context.Context, userID, chatID string, row store.ChatMeta) ([]AreaRoot, error) {
+	if row.UserID != userID {
+		return nil, ErrFilesNotFound
+	}
+	var roots []AreaRoot
+	if s.chatGroups != nil {
+		groupRoots, err := s.chatGroupRoots(ctx, userID, chatID)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, groupRoots...)
+	}
+	return append(roots, AreaRoot{Path: "/chat", Scope: AreaScopeChat, ScopeRef: chatID, Writable: true}), nil
 }
 
 // projectChatRoots lists the project roots of a project chat for userID.

@@ -422,22 +422,8 @@ func (c *Client) restoreInPlace(ctx context.Context, st *areaState, nodes []Node
 	heads := map[string]Node{} // the current node of every restored path that exists now
 	var gone []Node            // what exists now below path but did not then
 	if err := st.view(ctx, func(t *tree) (err error) {
-		if parents, err = t.missingParents(path); err != nil {
-			return err
-		}
-		then := make(map[string]bool, len(nodes))
-		for _, n := range nodes {
-			then[n.Path] = true
-			if cur, ok := t.lookup(n.Path); ok {
-				heads[n.Path] = cur
-			}
-		}
-		for _, cur := range t.below(path, 0) {
-			if !then[cur.Path] {
-				gone = append(gone, cur)
-			}
-		}
-		return nil
+		parents, gone, err = restoreInPlaceScan(t, nodes, path, heads)
+		return err
 	}); err != nil {
 		return nil, err
 	}
@@ -445,6 +431,45 @@ func (c *Client) restoreInPlace(ctx context.Context, st *areaState, nodes []Node
 	if err != nil {
 		return nil, err
 	}
+	if ops, err = appendRestorePuts(st, ops, nodes, heads, writer); err != nil {
+		return nil, err
+	}
+	sort.Slice(gone, func(i, j int) bool { return gone[i].Path > gone[j].Path }) // children first
+	for _, n := range gone {
+		e, err := newDelete(st.keys, n.Path, n.VersionID, writer)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, restoreOp{kind: restoreDelete, entry: e})
+	}
+	return ops, nil
+}
+
+// restoreInPlaceScan reads, in the current tree t, the missing parents of
+// path, the current node of every restored path that exists now (into
+// heads) and what exists now below path but not in nodes (gone).
+func restoreInPlaceScan(t *tree, nodes []Node, path string, heads map[string]Node) (parents []string, gone []Node, err error) {
+	if parents, err = t.missingParents(path); err != nil {
+		return nil, nil, err
+	}
+	then := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		then[n.Path] = true
+		if cur, ok := t.lookup(n.Path); ok {
+			heads[n.Path] = cur
+		}
+	}
+	for _, cur := range t.below(path, 0) {
+		if !then[cur.Path] {
+			gone = append(gone, cur)
+		}
+	}
+	return parents, gone, nil
+}
+
+// appendRestorePuts appends to ops a put of every node that differs from
+// its current head (heads), against that head.
+func appendRestorePuts(st *areaState, ops []restoreOp, nodes []Node, heads map[string]Node, writer string) ([]restoreOp, error) {
 	for _, n := range nodes {
 		cur, exists := heads[n.Path]
 		if exists && sameNode(cur, n) {
@@ -455,14 +480,6 @@ func (c *Client) restoreInPlace(ctx context.Context, st *areaState, nodes []Node
 			return nil, err
 		}
 		ops = append(ops, op)
-	}
-	sort.Slice(gone, func(i, j int) bool { return gone[i].Path > gone[j].Path }) // children first
-	for _, n := range gone {
-		e, err := newDelete(st.keys, n.Path, n.VersionID, writer)
-		if err != nil {
-			return nil, err
-		}
-		ops = append(ops, restoreOp{kind: restoreDelete, entry: e})
 	}
 	return ops, nil
 }
@@ -535,23 +552,10 @@ func (c *Client) commitRestore(ctx context.Context, st *areaState, up *upload, o
 	for _, b := range splitEntries(opEntries(ops)) {
 		batch := ops[:len(b)]
 		ops = ops[len(b):]
-		for len(batch) > 0 {
-			if err := up.fresh(ctx); err != nil {
-				return res, err
-			}
-			conflicts, err := st.appendOnce(ctx, opEntries(batch))
-			if err == nil {
-				res.count(batch)
-				break
-			}
-			if !errors.Is(err, errConflict) {
-				return res, err
-			}
-			var refused []Node
-			if batch, refused, err = dropRefused(batch, conflicts); err != nil {
-				return res, err
-			}
-			lost = append(lost, refused...)
+		refused, err := appendRestoreBatch(ctx, st, up, batch, &res)
+		lost = append(lost, refused...)
+		if err != nil {
+			return res, err
 		}
 	}
 	for _, n := range lost {
@@ -562,6 +566,31 @@ func (c *Client) commitRestore(ctx context.Context, st *areaState, up *upload, o
 		res.ConflictPaths = append(res.ConflictPaths, r.ConflictPath)
 	}
 	return res, nil
+}
+
+// appendRestoreBatch appends one record's batch, dropping the entries an
+// append refuses and appending the rest again until the batch is in (or
+// empty). It returns the refused puts of files and symlinks.
+func appendRestoreBatch(ctx context.Context, st *areaState, up *upload, batch []restoreOp, res *RestoreResult) (lost []Node, err error) {
+	for len(batch) > 0 {
+		if err := up.fresh(ctx); err != nil {
+			return lost, err
+		}
+		conflicts, err := st.appendOnce(ctx, opEntries(batch))
+		if err == nil {
+			res.count(batch)
+			return lost, nil
+		}
+		if !errors.Is(err, errConflict) {
+			return lost, err
+		}
+		var refused []Node
+		if batch, refused, err = dropRefused(batch, conflicts); err != nil {
+			return lost, err
+		}
+		lost = append(lost, refused...)
+	}
+	return lost, nil
 }
 
 func opEntries(ops []restoreOp) []wireEntry {

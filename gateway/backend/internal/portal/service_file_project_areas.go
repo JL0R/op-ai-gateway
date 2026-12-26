@@ -5,6 +5,7 @@ package portal
 
 import (
 	"context"
+	"op-ai-gateway/internal/store"
 	"sort"
 )
 
@@ -54,25 +55,9 @@ func (s *Service) FileProjectAreas(ctx context.Context, userID, id string) ([]Fi
 	base := "/project/" + names[p.ID]
 	out := make([]FileProjectAreaDTO, 0, len(areas))
 	for _, a := range areas {
-		dto := FileProjectAreaDTO{Scope: a.Scope, UsedBytes: a.UsedBytes, QuotaBytes: a.QuotaBytes}
-		switch a.Scope {
-		case AreaScopeAll:
-			dto.Root = base
-		case AreaScopeGroup:
-			name, ok := groupNames[a.ScopeRef]
-			if !ok {
-				continue // orphaned; the sweep soft-deletes it
-			}
-			dto.Root = base + "/groups/" + name
-		case AreaScopeChat:
-			if !s.mayReadProjectChat(ctx, userID, a.ScopeRef) {
-				continue
-			}
-			dto.Root, dto.ChatID = base+"/chat", a.ScopeRef
-		default:
-			continue
+		if dto, ok := s.projectAreaDTO(ctx, userID, base, groupNames, a); ok {
+			out = append(out, dto)
 		}
-		out = append(out, dto)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Root != out[j].Root {
@@ -81,6 +66,31 @@ func (s *Service) FileProjectAreas(ctx context.Context, userID, id string) ([]Fi
 		return out[i].ChatID < out[j].ChatID
 	})
 	return out, nil
+}
+
+// projectAreaDTO is the entry of area a under the project root base, and
+// false for an area the list leaves out: an orphaned group area, a chat area
+// userID may not read, an unknown scope.
+func (s *Service) projectAreaDTO(ctx context.Context, userID, base string, groupNames map[string]string, a store.FileArea) (FileProjectAreaDTO, bool) {
+	dto := FileProjectAreaDTO{Scope: a.Scope, UsedBytes: a.UsedBytes, QuotaBytes: a.QuotaBytes}
+	switch a.Scope {
+	case AreaScopeAll:
+		dto.Root = base
+	case AreaScopeGroup:
+		name, ok := groupNames[a.ScopeRef]
+		if !ok {
+			return FileProjectAreaDTO{}, false // orphaned; the sweep soft-deletes it
+		}
+		dto.Root = base + "/groups/" + name
+	case AreaScopeChat:
+		if !s.mayReadProjectChat(ctx, userID, a.ScopeRef) {
+			return FileProjectAreaDTO{}, false
+		}
+		dto.Root, dto.ChatID = base+"/chat", a.ScopeRef
+	default:
+		return FileProjectAreaDTO{}, false
+	}
+	return dto, true
 }
 
 // mayReadProjectChat reports whether userID may read the chat (false for a chat

@@ -277,6 +277,34 @@ func (s *Service) RevokeFileProjectInvite(ctx context.Context, userID, id, invit
 	return ErrFileProjectInviteNotFound
 }
 
+// acceptableInvite reads the invite of token for userID, with fileProjectMu
+// held: an unexpired one (now is the time checked against) for the active
+// user's own address. Every other case is ErrFileProjectInviteNotFound.
+func (s *Service) acceptableInvite(ctx context.Context, userID, token string) (store.FileProjectInvite, time.Time, error) {
+	inv, err := s.fileProjects.FileProjectInviteByTokenHash(ctx, hashInviteToken(strings.TrimSpace(token)))
+	if err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return store.FileProjectInvite{}, time.Time{}, ErrFileProjectInviteNotFound
+		}
+		return store.FileProjectInvite{}, time.Time{}, err
+	}
+	now := s.clock().UTC()
+	if now.After(inv.ExpiresAt) {
+		return store.FileProjectInvite{}, time.Time{}, ErrFileProjectInviteNotFound
+	}
+	user, err := s.users.UserByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return store.FileProjectInvite{}, time.Time{}, ErrFileProjectInviteNotFound
+		}
+		return store.FileProjectInvite{}, time.Time{}, err
+	}
+	if user.Status != store.UserStatusActive || strings.ToLower(strings.TrimSpace(user.Email)) != inv.EmailNorm {
+		return store.FileProjectInvite{}, time.Time{}, ErrFileProjectInviteNotFound
+	}
+	return inv, now, nil
+}
+
 // AcceptFileProjectInvite makes the caller a member under the invited role and
 // deletes the invite. The token must be unexpired and unused and the caller's
 // own address must be the invited one; every other case is the same
@@ -287,26 +315,9 @@ func (s *Service) AcceptFileProjectInvite(ctx context.Context, userID, token str
 	}
 	s.fileProjectMu.Lock()
 	defer s.fileProjectMu.Unlock()
-	inv, err := s.fileProjects.FileProjectInviteByTokenHash(ctx, hashInviteToken(strings.TrimSpace(token)))
+	inv, now, err := s.acceptableInvite(ctx, userID, token)
 	if err != nil {
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return FileProjectDTO{}, ErrFileProjectInviteNotFound
-		}
 		return FileProjectDTO{}, err
-	}
-	now := s.clock().UTC()
-	if now.After(inv.ExpiresAt) {
-		return FileProjectDTO{}, ErrFileProjectInviteNotFound
-	}
-	user, err := s.users.UserByID(ctx, userID)
-	if err != nil {
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return FileProjectDTO{}, ErrFileProjectInviteNotFound
-		}
-		return FileProjectDTO{}, err
-	}
-	if user.Status != store.UserStatusActive || strings.ToLower(strings.TrimSpace(user.Email)) != inv.EmailNorm {
-		return FileProjectDTO{}, ErrFileProjectInviteNotFound
 	}
 	p, err := s.fileProjects.FileProjectByID(ctx, inv.ProjectID)
 	if errors.Is(err, storeerr.ErrNotFound) || (err == nil && p.DeletedAt != nil) {

@@ -186,21 +186,90 @@ func (s *Service) AgentSessionAreas(ctx context.Context, sess routing.AgentSessi
 		}
 		return nil, err
 	}
-	tpl, err := s.routes.AgentTemplateByID(ctx, sess.TemplateID)
+	tpl, c, ok, err := s.agentSessionContainer(ctx, sess)
 	if err != nil {
 		return nil, err
 	}
-	c, err := s.routes.WorkloadContainer(ctx, tpl.ContainerID)
-	if err != nil {
-		return nil, err
-	}
-	if s.agentFeatures == nil || !s.agentFeatures.Has(c.ServerID, AgentFeatureAreaSync) {
+	if !ok {
 		return nil, nil
 	}
 	workload, err := s.routes.AIServerByID(ctx, c.ServerID)
 	if err != nil {
 		return nil, err
 	}
+	roots, err := s.agentSessionRoots(ctx, sess, tpl)
+	if err != nil {
+		return nil, err
+	}
+	col := &agentAreaCollector{areaTargetCache: newAreaTargetCache(s, workload), out: make([]InstanceAreaDTO, 0, len(roots))}
+	defer col.pushChanged()
+	if err := col.addRoots(ctx, sess, tpl, roots); err != nil {
+		return nil, err
+	}
+	if tpl.StateDir != "" {
+		if err := col.addStateArea(ctx, sess, tpl, c.ServerID); err != nil {
+			return nil, err
+		}
+	}
+	return outOrNil(col.out), nil
+}
+
+// agentSessionContainer reads the session's template and workload
+// container; ok is false when the workload server's agent does not declare
+// area_sync.
+func (s *Service) agentSessionContainer(ctx context.Context, sess routing.AgentSession) (routing.AgentTemplate, routing.WorkloadContainer, bool, error) {
+	tpl, err := s.routes.AgentTemplateByID(ctx, sess.TemplateID)
+	if err != nil {
+		return routing.AgentTemplate{}, routing.WorkloadContainer{}, false, err
+	}
+	c, err := s.routes.WorkloadContainer(ctx, tpl.ContainerID)
+	if err != nil {
+		return routing.AgentTemplate{}, routing.WorkloadContainer{}, false, err
+	}
+	if s.agentFeatures == nil || !s.agentFeatures.Has(c.ServerID, AgentFeatureAreaSync) {
+		return routing.AgentTemplate{}, routing.WorkloadContainer{}, false, nil
+	}
+	return tpl, c, true, nil
+}
+
+// addRoots adds the area of every root, leaving out one whose area does
+// not exist.
+func (col *agentAreaCollector) addRoots(ctx context.Context, sess routing.AgentSession, tpl routing.AgentTemplate, roots []AreaRoot) error {
+	for _, root := range roots {
+		dto, serverID, didChange, err := col.s.agentSessionArea(ctx, sess, tpl, root)
+		if errors.Is(err, ErrFilesNotFound) {
+			continue // e.g. a reader's project area that does not exist yet
+		}
+		if err != nil {
+			return err
+		}
+		if err := col.add(ctx, dto, serverID, didChange); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addStateArea adds the session's state area. A storage server whose agent
+// does not take exclusive areas leaves it out (logged), not an error.
+func (col *agentAreaCollector) addStateArea(ctx context.Context, sess routing.AgentSession, tpl routing.AgentTemplate, workloadServerID string) error {
+	dto, serverID, didChange, err := col.s.agentSessionStateArea(ctx, sess, tpl, workloadServerID)
+	if errors.Is(err, ErrExclusiveAreasUnsupported) {
+		// The session runs without a state area: nothing would fence a
+		// second writer of it on that storage server.
+		slog.Warn("agent session: no state area; the storage server's agent does not take exclusive areas (area_exclusive, ServerAgent 0.41.0)",
+			"session", sess.ID)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return col.add(ctx, dto, serverID, didChange)
+}
+
+// agentSessionRoots lists the session's file roots by path, capped at what
+// an instance takes besides its state area.
+func (s *Service) agentSessionRoots(ctx context.Context, sess routing.AgentSession, tpl routing.AgentTemplate) ([]AreaRoot, error) {
 	roots, err := s.FileRoots(ctx, sess.UserID, sess.ChatID)
 	if err != nil {
 		return nil, err
@@ -214,62 +283,61 @@ func (s *Service) AgentSessionAreas(ctx context.Context, sess routing.AgentSessi
 		slog.Warn("agent session: more roots than an instance takes; the rest are left out", "session", sess.ID, "roots", len(roots))
 		roots = roots[:maxRoots]
 	}
-	changed := map[string]bool{}
-	defer func() {
-		for serverID := range changed {
-			s.transferDocumentChanged(serverID)
-		}
-	}()
-	targets := map[string][]AreaTargetDTO{}
-	out := make([]InstanceAreaDTO, 0, len(roots))
-	for _, root := range roots {
-		dto, serverID, didChange, err := s.agentSessionArea(ctx, sess, tpl, root)
-		if errors.Is(err, ErrFilesNotFound) {
-			continue // e.g. a reader's project area that does not exist yet
-		}
-		if err != nil {
+	return roots, nil
+}
+
+// areaTargetCache reads the targets of every storage server once and
+// records the servers whose grants changed, whose storage documents
+// pushChanged pushes.
+type areaTargetCache struct {
+	s        *Service
+	workload routing.AIServer
+	changed  map[string]bool
+	targets  map[string][]AreaTargetDTO
+}
+
+func newAreaTargetCache(s *Service, workload routing.AIServer) *areaTargetCache {
+	return &areaTargetCache{s: s, workload: workload, changed: map[string]bool{}, targets: map[string][]AreaTargetDTO{}}
+}
+
+// targetsOf records a change of serverID's grants and returns the server's
+// targets.
+func (tc *areaTargetCache) targetsOf(ctx context.Context, serverID string, didChange bool) ([]AreaTargetDTO, error) {
+	if didChange {
+		tc.changed[serverID] = true
+	}
+	if _, ok := tc.targets[serverID]; !ok {
+		var err error
+		if tc.targets[serverID], err = tc.s.agentAreaTargets(ctx, serverID, tc.workload); err != nil {
 			return nil, err
 		}
-		if didChange {
-			changed[serverID] = true
-		}
-		if _, ok := targets[serverID]; !ok {
-			targets[serverID], err = s.agentAreaTargets(ctx, serverID, workload)
-			if err != nil {
-				return nil, err
-			}
-		}
-		dto.Targets = targets[serverID]
-		out = append(out, dto)
 	}
-	if tpl.StateDir != "" {
-		dto, serverID, didChange, err := s.agentSessionStateArea(ctx, sess, tpl, c.ServerID)
-		if errors.Is(err, ErrExclusiveAreasUnsupported) {
-			// The session runs without a state area: nothing would fence a
-			// second writer of it on that storage server.
-			slog.Warn("agent session: no state area; the storage server's agent does not take exclusive areas (area_exclusive, ServerAgent 0.41.0)",
-				"session", sess.ID)
-			return outOrNil(out), nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		if didChange {
-			changed[serverID] = true
-		}
-		if _, ok := targets[serverID]; !ok {
-			targets[serverID], err = s.agentAreaTargets(ctx, serverID, workload)
-			if err != nil {
-				return nil, err
-			}
-		}
-		dto.Targets = targets[serverID]
-		out = append(out, dto)
+	return tc.targets[serverID], nil
+}
+
+// pushChanged pushes the storage document of every server whose grants
+// changed.
+func (tc *areaTargetCache) pushChanged() {
+	for serverID := range tc.changed {
+		tc.s.transferDocumentChanged(serverID)
 	}
-	if len(out) == 0 {
-		return nil, nil
+}
+
+// agentAreaCollector gathers a session's area DTOs with their targets.
+type agentAreaCollector struct {
+	*areaTargetCache
+	out []InstanceAreaDTO
+}
+
+// add gives dto the targets of its storage server serverID and appends it.
+func (col *agentAreaCollector) add(ctx context.Context, dto InstanceAreaDTO, serverID string, didChange bool) error {
+	targets, err := col.targetsOf(ctx, serverID, didChange)
+	if err != nil {
+		return err
 	}
-	return out, nil
+	dto.Targets = targets
+	col.out = append(col.out, dto)
+	return nil
 }
 
 // outOrNil is out, or nil when it is empty (no areas header).
@@ -609,34 +677,48 @@ func (s *Service) ProjectAccessLostAgentSessions(ctx context.Context) (map[strin
 		if row.ChatID == "" {
 			continue
 		}
-		meta, err := s.chats.ChatMetaByID(ctx, row.ChatID)
-		if errors.Is(err, storeerr.ErrNotFound) {
-			continue
-		}
+		reason, err := s.agentSessionAccessLost(ctx, row)
 		if err != nil {
 			return nil, err
 		}
-		if meta.ProjectID == "" {
-			continue
-		}
-		read, write, err := s.chatAccess(ctx, row.UserID, meta)
-		if err != nil {
-			return nil, err
-		}
-		switch {
-		case !read:
-			out[row.ID] = routing.AgentEndMemberRemoved
-		case !write:
-			rw, err := s.holdsProjectWriteKey(ctx, meta.ProjectID, agentSessionAreaPrincipal(row.ID))
-			if err != nil {
-				return nil, err
-			}
-			if rw {
-				out[row.ID] = routing.AgentEndRoleChanged
-			}
+		if reason != "" {
+			out[row.ID] = reason
 		}
 	}
 	return out, nil
+}
+
+// agentSessionAccessLost is the end reason of the active session row bound
+// to a chat, or "" when its user keeps the access (or the chat is gone or
+// no project chat).
+func (s *Service) agentSessionAccessLost(ctx context.Context, row routing.AgentSession) (string, error) {
+	meta, err := s.chats.ChatMetaByID(ctx, row.ChatID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if meta.ProjectID == "" {
+		return "", nil
+	}
+	read, write, err := s.chatAccess(ctx, row.UserID, meta)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case !read:
+		return routing.AgentEndMemberRemoved, nil
+	case !write:
+		rw, err := s.holdsProjectWriteKey(ctx, meta.ProjectID, agentSessionAreaPrincipal(row.ID))
+		if err != nil {
+			return "", err
+		}
+		if rw {
+			return routing.AgentEndRoleChanged, nil
+		}
+	}
+	return "", nil
 }
 
 // holdsProjectWriteKey reports whether principal holds a writable secret of

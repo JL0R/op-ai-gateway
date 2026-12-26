@@ -137,18 +137,8 @@ func normalizeWorkloadVolumes(reqs []WorkloadVolumeRequest, workloadType string)
 	}
 	out := make([]routing.WorkloadVolume, 0, len(reqs))
 	for _, r := range reqs {
-		v := routing.WorkloadVolume{
-			Name: r.Name, MountPath: r.MountPath, Pause: r.Pause == nil || *r.Pause,
-			SyncIntervalSeconds: r.SyncIntervalSeconds,
-		}
-		if len(r.PreSnapshot) > 0 {
-			v.PreSnapshot = append([]string(nil), r.PreSnapshot...)
-		}
-		if v.SyncIntervalSeconds == 0 {
-			v.SyncIntervalSeconds = routing.DefaultWorkloadVolumeIntervalSeconds
-		}
-		if !volumeNamePattern.MatchString(v.Name) || !validVolumeMountPath(v.MountPath) || !validVolumePreSnapshot(v.PreSnapshot) ||
-			v.SyncIntervalSeconds < minVolumeIntervalSeconds || v.SyncIntervalSeconds > maxVolumeIntervalSeconds {
+		v := normalizeWorkloadVolume(r)
+		if !validWorkloadVolume(v) {
 			return nil, ErrWorkloadVolumeInvalid
 		}
 		for _, o := range out {
@@ -159,6 +149,29 @@ func normalizeWorkloadVolumes(reqs []WorkloadVolumeRequest, workloadType string)
 		out = append(out, v)
 	}
 	return out, nil
+}
+
+// normalizeWorkloadVolume is the requested volume r as stored, defaults
+// applied.
+func normalizeWorkloadVolume(r WorkloadVolumeRequest) routing.WorkloadVolume {
+	v := routing.WorkloadVolume{
+		Name: r.Name, MountPath: r.MountPath, Pause: r.Pause == nil || *r.Pause,
+		SyncIntervalSeconds: r.SyncIntervalSeconds,
+	}
+	if len(r.PreSnapshot) > 0 {
+		v.PreSnapshot = append([]string(nil), r.PreSnapshot...)
+	}
+	if v.SyncIntervalSeconds == 0 {
+		v.SyncIntervalSeconds = routing.DefaultWorkloadVolumeIntervalSeconds
+	}
+	return v
+}
+
+// validWorkloadVolume checks one normalized volume on its own: its name,
+// mount path, pre-snapshot command and sync interval.
+func validWorkloadVolume(v routing.WorkloadVolume) bool {
+	return volumeNamePattern.MatchString(v.Name) && validVolumeMountPath(v.MountPath) && validVolumePreSnapshot(v.PreSnapshot) &&
+		v.SyncIntervalSeconds >= minVolumeIntervalSeconds && v.SyncIntervalSeconds <= maxVolumeIntervalSeconds
 }
 
 // validVolumeMountPath mirrors the agent (wlrt.validVolumeMount): absolute,
@@ -351,13 +364,8 @@ func (s *Service) documentVolumes(ctx context.Context, c routing.WorkloadContain
 	if err != nil {
 		return nil, err
 	}
-	changed := map[string]bool{}
-	defer func() {
-		for serverID := range changed {
-			s.transferDocumentChanged(serverID)
-		}
-	}()
-	targets := map[string][]AreaTargetDTO{}
+	tc := newAreaTargetCache(s, workload)
+	defer tc.pushChanged()
 	owner := workloadVolumeOwner(c.ID, "")
 	for i := range out {
 		va, didChange, err := s.ensureVolumeArea(ctx, owner, out[i].Name)
@@ -368,16 +376,12 @@ func (s *Service) documentVolumes(ctx context.Context, c routing.WorkloadContain
 		if err != nil {
 			return nil, err
 		}
-		if didChange {
-			changed[va.area.StorageServerID] = true
-		}
-		if _, ok := targets[va.area.StorageServerID]; !ok {
-			if targets[va.area.StorageServerID], err = s.agentAreaTargets(ctx, va.area.StorageServerID, workload); err != nil {
-				return nil, err
-			}
+		targets, err := tc.targetsOf(ctx, va.area.StorageServerID, didChange)
+		if err != nil {
+			return nil, err
 		}
 		out[i].AreaID, out[i].DEK, out[i].Secret = va.area.ID, va.dek, va.secret
-		out[i].Targets, out[i].RelayURL = targets[va.area.StorageServerID], AgentAreaRelayPath
+		out[i].Targets, out[i].RelayURL = targets, AgentAreaRelayPath
 		out[i].LeaseHolder = c.ServerID + "/" + owner
 	}
 	return out, nil
@@ -500,26 +504,16 @@ func (s *Service) WorkloadInstanceVolumes(ctx context.Context, containerID, user
 	if s.routes == nil || userID == "" || strings.Contains(userID, "/") || !validInstanceKey(instanceKey) {
 		return "", nil
 	}
-	c, err := s.routes.WorkloadContainer(ctx, containerID)
-	if errors.Is(err, storeerr.ErrNotFound) {
-		return "", nil
-	}
-	if err != nil {
+	c, ok, err := s.runnableVolumeContainer(ctx, containerID)
+	if err != nil || !ok {
 		return "", err
-	}
-	if len(c.Volumes) == 0 || !s.volumesRunnable(ctx, c.ServerID) {
-		return "", nil
 	}
 	workload, err := s.routes.AIServerByID(ctx, c.ServerID)
 	if err != nil {
 		return "", err
 	}
-	changed := map[string]bool{}
-	defer func() {
-		for serverID := range changed {
-			s.transferDocumentChanged(serverID)
-		}
-	}()
+	tc := newAreaTargetCache(s, workload)
+	defer tc.pushChanged()
 	owner := workloadVolumeOwner(c.ID, userID)
 	// A new area is listed in the workload document (VolumeAreaIDs) at
 	// once, so the agent never takes its kept working copy for an orphan.
@@ -529,7 +523,6 @@ func (s *Service) WorkloadInstanceVolumes(ctx context.Context, containerID, user
 			s.workloadDocumentChanged(c.ServerID)
 		}
 	}()
-	targets := map[string][]AreaTargetDTO{}
 	out := make([]InstanceAreaDTO, 0, len(c.Volumes))
 	for _, v := range c.Volumes {
 		va, didChange, err := s.ensureVolumeArea(ctx, owner, v.Name)
@@ -540,24 +533,42 @@ func (s *Service) WorkloadInstanceVolumes(ctx context.Context, containerID, user
 		if err != nil {
 			return "", err
 		}
-		if didChange {
-			changed[va.area.StorageServerID] = true
-			listed = true
+		listed = listed || didChange
+		targets, err := tc.targetsOf(ctx, va.area.StorageServerID, didChange)
+		if err != nil {
+			return "", err
 		}
-		if _, ok := targets[va.area.StorageServerID]; !ok {
-			if targets[va.area.StorageServerID], err = s.agentAreaTargets(ctx, va.area.StorageServerID, workload); err != nil {
-				return "", err
-			}
-		}
-		out = append(out, InstanceAreaDTO{
-			AreaID: va.area.ID, Access: AreaAccessRW, DEK: va.dek, Targets: targets[va.area.StorageServerID],
-			RelayURL: AgentAreaRelayPath, Secret: va.secret, Mode: routing.AgentSyncInterval, IntervalSeconds: v.SyncIntervalSeconds,
-			Writer: volumeWriterPrefix + v.Name, Kind: AgentAreaKindVolume, MountPath: v.MountPath,
-			LeaseHolder: c.ServerID + "/" + owner + "/" + instanceKey, VolumeName: v.Name, Pause: v.Pause,
-			PreSnapshot: append([]string(nil), v.PreSnapshot...),
-		})
+		out = append(out, instanceVolumeDTO(v, va, targets, c.ServerID+"/"+owner+"/"+instanceKey))
 	}
 	return EncodeInstanceAreas(out)
+}
+
+// runnableVolumeContainer reads container containerID; ok is false when it
+// is gone, declares no volume or its volumes cannot run.
+func (s *Service) runnableVolumeContainer(ctx context.Context, containerID string) (routing.WorkloadContainer, bool, error) {
+	c, err := s.routes.WorkloadContainer(ctx, containerID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return routing.WorkloadContainer{}, false, nil
+	}
+	if err != nil {
+		return routing.WorkloadContainer{}, false, err
+	}
+	if len(c.Volumes) == 0 || !s.volumesRunnable(ctx, c.ServerID) {
+		return routing.WorkloadContainer{}, false, nil
+	}
+	return c, true, nil
+}
+
+// instanceVolumeDTO is the instance area entry of volume v of a per-user
+// instance: its area va with targets, held by leaseHolder.
+func instanceVolumeDTO(v routing.WorkloadVolume, va volumeArea, targets []AreaTargetDTO, leaseHolder string) InstanceAreaDTO {
+	return InstanceAreaDTO{
+		AreaID: va.area.ID, Access: AreaAccessRW, DEK: va.dek, Targets: targets,
+		RelayURL: AgentAreaRelayPath, Secret: va.secret, Mode: routing.AgentSyncInterval, IntervalSeconds: v.SyncIntervalSeconds,
+		Writer: volumeWriterPrefix + v.Name, Kind: AgentAreaKindVolume, MountPath: v.MountPath,
+		LeaseHolder: leaseHolder, VolumeName: v.Name, Pause: v.Pause,
+		PreSnapshot: append([]string(nil), v.PreSnapshot...),
+	}
 }
 
 // validInstanceKey reports a per-user instance key (24 lowercase hex).

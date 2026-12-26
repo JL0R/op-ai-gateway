@@ -416,12 +416,24 @@ func (s *Server) chatSyncStates(ctx context.Context, callerID, chatID, sessionID
 	}
 	states, err := read(ctx, tpl.ContainerID, sess.InstanceKey)
 	if err != nil {
-		if !errors.Is(err, acphub.ErrInstanceGone) && !errors.Is(err, acphub.ErrRouterUnreachable) && !errors.Is(err, context.DeadlineExceeded) {
+		if !chatSyncReadExpected(err) {
 			slog.Warn("agents: read the sync state of a session", "session", sess.ID, "error", err)
 		}
 		return out, nil
 	}
-	owner := callerID == sess.UserID
+	return appendVisibleChatSyncStates(out, states, callerID == sess.UserID), nil
+}
+
+// chatSyncReadExpected reports whether a failed sync state read is an
+// expected one (the instance gone, the router unreachable, the read timed
+// out) that is not logged.
+func chatSyncReadExpected(err error) bool {
+	return errors.Is(err, acphub.ErrInstanceGone) || errors.Is(err, acphub.ErrRouterUnreachable) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// appendVisibleChatSyncStates appends to out the entries of states the
+// caller sees (owner: the caller is the session owner).
+func appendVisibleChatSyncStates(out []chatSyncState, states []mcpgw.AreaSyncState, owner bool) []chatSyncState {
 	for _, st := range states {
 		if !chatSyncVisible(st, owner) {
 			continue
@@ -435,7 +447,7 @@ func (s *Server) chatSyncStates(ctx context.Context, callerID, chatID, sessionID
 		}
 		out = append(out, e)
 	}
-	return out, nil
+	return out
 }
 
 // chatSyncVisible reports whether a sync state entry is shown: the state area
