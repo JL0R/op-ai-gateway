@@ -142,26 +142,28 @@ func (c *Copy) appliedChanged(names []string) bool {
 		return false
 	}
 	for _, name := range names {
-		p := "/" + name
-		l, blocked, err := c.localAt(p)
-		if err != nil || blocked {
-			return true
-		}
-		b, hasBase := c.index[p]
-		if l != nil && l.Type == areaclient.TypeDir && (!hasBase || b.Type == areaclient.TypeDir) {
-			continue
-		}
-		if !hasBase {
-			if l != nil {
-				return true
-			}
-			continue
-		}
-		if c.localChanged(l, &b) {
+		if c.appliedNameChangedLocked(name) {
 			return true
 		}
 	}
 	return false
+}
+
+// appliedNameChangedLocked is appliedChanged for one name, with c.mu held.
+func (c *Copy) appliedNameChangedLocked(name string) bool {
+	p := "/" + name
+	l, blocked, err := c.localAt(p)
+	if err != nil || blocked {
+		return true
+	}
+	b, hasBase := c.index[p]
+	switch {
+	case l != nil && l.Type == areaclient.TypeDir && (!hasBase || b.Type == areaclient.TypeDir):
+		return false
+	case !hasBase:
+		return l != nil
+	}
+	return c.localChanged(l, &b)
 }
 
 // appliedNames are the working-tree names (slash-separated) applying paths

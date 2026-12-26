@@ -410,21 +410,9 @@ func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.Workload
 // agentWorkloadContainerWith is agentWorkloadContainer with the volume
 // areas of the whole document read once (nil: no area list is sent).
 func (s *Service) agentWorkloadContainerWith(ctx context.Context, c routing.WorkloadContainer, areas volumeAreaIndex) (AgentWorkloadContainerDTO, error) {
-	stored, err := s.routes.WorkloadContainerSecrets(ctx, c.ID)
+	secrets, registry, err := s.openWorkloadSecrets(ctx, c)
 	if err != nil {
 		return AgentWorkloadContainerDTO{}, err
-	}
-	secrets := make(map[string]string, len(stored))
-	for _, sec := range stored {
-		v, err := capture.OpenSecret(s.cipher, sec.Value)
-		if err != nil {
-			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: open secret: %w", c.ID, err)
-		}
-		secrets[sec.Name] = v
-	}
-	registry, err := capture.OpenSecret(s.cipher, c.RegistryAuth)
-	if err != nil {
-		return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: open registry credential: %w", c.ID, err)
 	}
 	entry := workloadContainerEntry(c, secrets, registry)
 	if c.WorkloadType == routing.WorkloadTypeMcp {
@@ -442,20 +430,49 @@ func (s *Service) agentWorkloadContainerWith(ctx context.Context, c routing.Work
 	// declares no volume any more (a removed volume keeps its area until
 	// the container is deleted) or whose last area was discarded: the
 	// agent reads a missing list as "age only" for a retained copy.
-	entry.VolumeAreaIDs = areas.idsOf(c.ID)
-	if entry.VolumeAreaIDs != nil {
-		// An area made while the volumes were derived is not in the
-		// index read before.
-		ids := *entry.VolumeAreaIDs
-		for _, v := range entry.Volumes {
-			if v.AreaID != "" && !slices.Contains(ids, v.AreaID) {
-				ids = append(ids, v.AreaID)
-			}
-		}
-		slices.Sort(ids)
-		entry.VolumeAreaIDs = &ids
-	}
+	entry.VolumeAreaIDs = withVolumeAreaIDs(areas.idsOf(c.ID), entry.Volumes)
 	return entry, nil
+}
+
+// openWorkloadSecrets decrypts c's secrets (name -> value) and its registry
+// credential. A value that cannot be opened is an error naming the container
+// only, never the value.
+func (s *Service) openWorkloadSecrets(ctx context.Context, c routing.WorkloadContainer) (map[string]string, string, error) {
+	stored, err := s.routes.WorkloadContainerSecrets(ctx, c.ID)
+	if err != nil {
+		return nil, "", err
+	}
+	secrets := make(map[string]string, len(stored))
+	for _, sec := range stored {
+		v, err := capture.OpenSecret(s.cipher, sec.Value)
+		if err != nil {
+			return nil, "", fmt.Errorf("workload container %s: open secret: %w", c.ID, err)
+		}
+		secrets[sec.Name] = v
+	}
+	registry, err := capture.OpenSecret(s.cipher, c.RegistryAuth)
+	if err != nil {
+		return nil, "", fmt.Errorf("workload container %s: open registry credential: %w", c.ID, err)
+	}
+	return secrets, registry, nil
+}
+
+// withVolumeAreaIDs is the index's area ids of a container (nil: no list is
+// sent) plus the area id of each of its document volumes that the index
+// lacks, sorted: an area made while the volumes were derived is not in the
+// index read before.
+func withVolumeAreaIDs(indexed *[]string, vols []AgentWorkloadVolumeDTO) *[]string {
+	if indexed == nil {
+		return nil
+	}
+	ids := *indexed
+	for _, v := range vols {
+		if v.AreaID != "" && !slices.Contains(ids, v.AreaID) {
+			ids = append(ids, v.AreaID)
+		}
+	}
+	slices.Sort(ids)
+	return &ids
 }
 
 // applyMcpFields fills the MCP fields of an mcp container's entry from the MCP

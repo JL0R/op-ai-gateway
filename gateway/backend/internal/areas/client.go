@@ -684,44 +684,55 @@ func (c *Client) mkdir(ctx context.Context, areaID, path, writer string, attrs N
 		return Node{}, err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		var parents []string
-		if err := st.view(ctx, func(t *tree) (err error) {
-			if _, ok := t.lookup(path); ok {
-				return ErrExists
-			}
-			parents, err = t.missingParents(path)
-			return err
-		}); err != nil {
-			return Node{}, err
-		}
-		now := c.now()
-		entries, err := dirPuts(st, parents, now, writer)
-		if err != nil {
-			return Node{}, err
-		}
-		d := Node{
-			Path: path, Type: typeDir, MTime: now, FileID: st.keys.FileID(path), VersionID: areacrypt.NewVersionID(),
-			Mode: attrs.Mode, UID: attrs.UID, GID: attrs.GID,
-		}
-		own, _, err := newPut(st.keys, &d, "", writer)
-		if err != nil {
-			return Node{}, err
-		}
-		conflicts, err := st.appendOnce(ctx, append(entries, own))
-		switch {
-		case err == nil:
-			_ = st.refresh(ctx)
-			return exportNode(d), nil
-		case !errors.Is(err, errConflict):
-			return Node{}, err
-		case hasConflict(conflicts, own.FileID):
-			return Node{}, ErrExists
+		n, retry, err := c.mkdirAttempt(ctx, st, path, writer, attrs)
+		if !retry {
+			return n, err
 		}
 		if err := st.refresh(ctx); err != nil {
 			return Node{}, err
 		}
 	}
 	return Node{}, ErrStale
+}
+
+// mkdirAttempt makes mkdir's one append against the current tree. retry is
+// true when another writer's append got in first: the caller refreshes the
+// tree and tries again.
+func (c *Client) mkdirAttempt(ctx context.Context, st *areaState, path, writer string, attrs Node) (n Node, retry bool, err error) {
+	var parents []string
+	if err := st.view(ctx, func(t *tree) (err error) {
+		if _, ok := t.lookup(path); ok {
+			return ErrExists
+		}
+		parents, err = t.missingParents(path)
+		return err
+	}); err != nil {
+		return Node{}, false, err
+	}
+	now := c.now()
+	entries, err := dirPuts(st, parents, now, writer)
+	if err != nil {
+		return Node{}, false, err
+	}
+	d := Node{
+		Path: path, Type: typeDir, MTime: now, FileID: st.keys.FileID(path), VersionID: areacrypt.NewVersionID(),
+		Mode: attrs.Mode, UID: attrs.UID, GID: attrs.GID,
+	}
+	own, _, err := newPut(st.keys, &d, "", writer)
+	if err != nil {
+		return Node{}, false, err
+	}
+	conflicts, err := st.appendOnce(ctx, append(entries, own))
+	switch {
+	case err == nil:
+		_ = st.refresh(ctx)
+		return exportNode(d), false, nil
+	case !errors.Is(err, errConflict):
+		return Node{}, false, err
+	case hasConflict(conflicts, own.FileID):
+		return Node{}, false, ErrExists
+	}
+	return Node{}, true, nil
 }
 
 // Move renames from to to: one append of a delete of from and a put of to

@@ -155,38 +155,52 @@ func (c *Copy) dropIndexedTwins() {
 	}
 	dropped := map[string]bool{}
 	for _, g := range groups {
-		if len(g) < 2 {
-			continue
-		}
-		slices.Sort(g)
-		var asIs []string
-		for _, q := range g {
-			if c.onDiskAsIs(q) {
-				asIs = append(asIs, q)
-			}
-		}
-		if len(asIs) > 1 {
-			// Two spellings on disk as spelled: this host does not fold
-			// (a probe that failed took it as folding); drop nothing.
-			slog.Info("areasync: an indexed path is on disk in more than one spelling; the working tree does not fold case, all are kept")
-			continue
-		}
-		keep := g[0]
-		if len(asIs) == 1 {
-			keep = asIs[0]
-		}
-		for _, q := range g {
-			dropped[q] = q != keep
+		if len(g) > 1 {
+			c.noteDroppedSpellings(g, dropped)
 		}
 	}
 	for p := range c.index {
-		for _, q := range append(ancestors(p), p) {
-			if dropped[q] {
-				delete(c.index, p)
-				break
-			}
+		if droppedOrBelow(p, dropped) {
+			delete(c.index, p)
 		}
 	}
+}
+
+// noteDroppedSpellings marks in dropped the spellings of group g (two or
+// more indexed spellings of one folded path) that dropIndexedTwins drops:
+// all but the one on disk as spelled, or but the first in byte order when
+// none is; none when two or more are on disk as spelled.
+func (c *Copy) noteDroppedSpellings(g []string, dropped map[string]bool) {
+	slices.Sort(g)
+	var asIs []string
+	for _, q := range g {
+		if c.onDiskAsIs(q) {
+			asIs = append(asIs, q)
+		}
+	}
+	if len(asIs) > 1 {
+		// Two spellings on disk as spelled: this host does not fold
+		// (a probe that failed took it as folding); drop nothing.
+		slog.Info("areasync: an indexed path is on disk in more than one spelling; the working tree does not fold case, all are kept")
+		return
+	}
+	keep := g[0]
+	if len(asIs) == 1 {
+		keep = asIs[0]
+	}
+	for _, q := range g {
+		dropped[q] = q != keep
+	}
+}
+
+// droppedOrBelow reports whether p or a directory above it is dropped.
+func droppedOrBelow(p string, dropped map[string]bool) bool {
+	for _, q := range append(ancestors(p), p) {
+		if dropped[q] {
+			return true
+		}
+	}
+	return false
 }
 
 // onDiskAsIs reports whether the working tree holds q with every segment

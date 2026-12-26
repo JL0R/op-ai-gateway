@@ -300,12 +300,7 @@ func autoRank(state string) int {
 // seq (the head's) are never dropped; ok is false when nothing else is
 // left (ErrSnapshotLimit).
 func thinMarks(marks []Snapshot) ([]Snapshot, bool) {
-	newestRestore := -1
-	for j, x := range marks {
-		if x.State == SnapshotRestored && (newestRestore < 0 || x.Gen >= marks[newestRestore].Gen) {
-			newestRestore = j
-		}
-	}
+	newestRestore := newestRestoredMark(marks)
 	drop := -1
 	var dropGap time.Duration
 	for j := 0; j < len(marks)-1; j++ { // the last mark is the head's
@@ -313,11 +308,7 @@ func thinMarks(marks []Snapshot) ([]Snapshot, bool) {
 		if x.Kind != SnapshotAuto || j == newestRestore {
 			continue
 		}
-		prev := x.Time
-		if j > 0 {
-			prev = marks[j-1].Time
-		}
-		gap := marks[j+1].Time.Sub(prev)
+		gap := markGap(marks, j)
 		if drop < 0 || gap < dropGap || (gap == dropGap && x.Time.Before(marks[drop].Time)) {
 			drop, dropGap = j, gap
 		}
@@ -326,6 +317,28 @@ func thinMarks(marks []Snapshot) ([]Snapshot, bool) {
 		return marks, false
 	}
 	return slices.Delete(marks, drop, drop+1), true
+}
+
+// newestRestoredMark is the index of the restored mark with the highest
+// generation in marks (the later one on a tie), -1 when there is none.
+func newestRestoredMark(marks []Snapshot) int {
+	newest := -1
+	for j, x := range marks {
+		if x.State == SnapshotRestored && (newest < 0 || x.Gen >= marks[newest].Gen) {
+			newest = j
+		}
+	}
+	return newest
+}
+
+// markGap is the time between the neighbours of marks[j] (j below the last
+// index), measured from marks[j] itself for the first mark.
+func markGap(marks []Snapshot, j int) time.Duration {
+	prev := marks[j].Time
+	if j > 0 {
+		prev = marks[j-1].Time
+	}
+	return marks[j+1].Time.Sub(prev)
 }
 
 // Snapshots returns the area's marks, ascending by seq, and their
