@@ -244,6 +244,67 @@ func TestRefreshAfterAppendNotShared(t *testing.T) {
 	}
 }
 
+// TestStaleTreeFreshenedWhileQueuedSkipsSharedFailure pins that a reader
+// queued behind a failing refresh, whose tree a heartbeat freshened while it
+// waited, reads the fresh tree instead of taking the shared failure.
+func TestStaleTreeFreshenedWhileQueuedSkipsSharedFailure(t *testing.T) {
+	env, a, _ := staleTreeEnv(t, false)
+	ctx := context.Background()
+	st, err := a.area(ctx, testAreaID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.fake.failJournalReads(true)
+	held, release := holdJournalReads(env)
+	first := make(chan error, 1)
+	go func() { first <- st.refreshIfStale(ctx) }()
+	<-held
+	second := make(chan error, 1)
+	go func() { second <- st.refreshIfStale(ctx) }()
+	waitForRefreshWaiters(t, 2)
+	st.markHeard() // a heartbeat arrives while the second reader waits
+	release()
+	if err := <-first; Code(err) != "files.storage_unavailable" {
+		t.Fatalf("held refresh: %v, want files.storage_unavailable", err)
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("reader of the freshened tree: %v, want nil", err)
+	}
+}
+
+// TestRefreshEndedByCallerCtxNotShared pins that a refresh ended by its own
+// caller's context is not shared: it says nothing about the server, so the
+// caller queued behind it runs its own refresh.
+func TestRefreshEndedByCallerCtxNotShared(t *testing.T) {
+	env, a, _ := staleTreeEnv(t, false)
+	ctx := context.Background()
+	st, err := a.area(ctx, testAreaID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, release := holdJournalReads(env)
+	defer release()
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- st.refreshIfStale(cctx) }()
+	<-held
+	second := make(chan error, 1)
+	go func() { second <- st.refreshIfStale(ctx) }()
+	waitForRefreshWaiters(t, 2)
+	before := env.fake.journalReadCount()
+	cancel()
+	if err := <-first; err == nil {
+		t.Fatal("refresh with a cancelled context succeeded")
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("queued reader: %v, want its own successful refresh", err)
+	}
+	if got := env.fake.journalReadCount() - before; got != 1 {
+		t.Fatalf("%d journal reads after the cancel, want the queued reader's own 1", got)
+	}
+}
+
 // TestStaleTreeRefusalKeepsCause pins that refusing a stale tree keeps the
 // refresh failure in the error text while the code stays unavailable.
 func TestStaleTreeRefusalKeepsCause(t *testing.T) {

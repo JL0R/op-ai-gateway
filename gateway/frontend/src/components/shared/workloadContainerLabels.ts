@@ -83,4 +83,5 @@ export const workloadContainerReasonKeys: Record<string, MessageKey> = {
   volume_unavailable: 'workloadContainerReasonVolumeUnavailable',
   volume_lease_lost: 'workloadContainerReasonVolumeLeaseLost',
   volumes_unsupported: 'workloadContainerReasonVolumesUnsupported',
+  volume_unpause_failed: 'workloadContainerReasonVolumeUnpauseFailed',
 };

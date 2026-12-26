@@ -108,6 +108,27 @@ function syncText(t: Translation, sync: string): string {
     : t.agentSyncErrorLabel(sync);
 }
 
+// The caption of a volume_leased start's lease holder: a visible server
+// (whose final push is pending), an admin restore, or a neutral holder (a
+// server the caller may not see, or an unknown one, shown by its raw id to a
+// system admin). Nothing when the agent named no holder.
+function leaseHolderText(t: Translation, row: WorkloadContainer): string {
+  switch (row.lease_holder_kind) {
+    case 'server':
+      return row.lease_holder_server_name
+        ? t.workloadContainerVolumeLeasedBy(row.lease_holder_server_name)
+        : t.workloadContainerVolumeLeasedByOther;
+    case 'restore':
+      return t.workloadContainerVolumeLeasedByRestore;
+    case 'other':
+      return row.lease_holder_server_name
+        ? t.workloadContainerVolumeLeasedByUnknown(row.lease_holder_server_name)
+        : t.workloadContainerVolumeLeasedByOther;
+    default:
+      return '';
+  }
+}
+
 // The container's public address: the gateway root (the configured public
 // gateway URL, else this page's origin) plus /containers/<slug>/.
 function containerUrl(base: string, row: WorkloadContainer): string {
@@ -249,9 +270,9 @@ export function WorkloadContainersView({
                 {syncText(t, r.sync)}
               </Typography>
             )}
-            {r.reason === 'volume_leased' && r.lease_holder_server_name && (
+            {r.reason === 'volume_leased' && leaseHolderText(t, r) && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                {t.workloadContainerVolumeLeasedBy(r.lease_holder_server_name)}
+                {leaseHolderText(t, r)}
               </Typography>
             )}
           </Box>

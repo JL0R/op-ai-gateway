@@ -418,9 +418,12 @@ func (st *areaState) refreshIfStale(ctx context.Context) error {
 //
 // Refreshes of one area run one at a time. A caller that queued before a
 // refresh started takes that refresh's outcome, failure included, instead
-// of running its own, so a stalled server costs it at most two refreshes. A
-// refresh already running when the caller queued is not taken: it may have
-// read the journal before the caller's append, which a later one covers.
+// of running its own, so a stalled server costs it at most two refreshes.
+// The exception is a refresh ended by its own caller's context: its outcome
+// says nothing about the server and is not shared, so the next caller runs
+// its own. A refresh already running when the caller queued is not taken:
+// it may have read the journal before the caller's append, which a later
+// one covers.
 func (st *areaState) refresh(ctx context.Context) error {
 	return st.refreshGated(ctx, false)
 }
@@ -435,17 +438,17 @@ func (st *areaState) refreshGated(ctx context.Context, read bool) error {
 		return ctx.Err()
 	}
 	defer func() { <-st.refreshGate }()
+	if read && !st.stale() {
+		// Fresh again (a refresh or a heartbeat while it waited): a shared
+		// failure no longer applies to this read.
+		return nil
+	}
 	st.mu.Lock()
 	if (read && st.refreshEnds > endTicket) || (!read && st.doneStart > startTicket) {
 		err := st.doneErr
 		st.mu.Unlock()
 		return err
 	}
-	st.mu.Unlock()
-	if read && !st.stale() {
-		return nil
-	}
-	st.mu.Lock()
 	st.refreshStarts++
 	n := st.refreshStarts
 	st.mu.Unlock()

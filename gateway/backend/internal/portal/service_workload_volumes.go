@@ -460,6 +460,12 @@ type volumeAreaIndex map[string][]string
 // agent keeps retained copies by age only. A read error is logged and does
 // not fail the document, so a server whose containers have no volume areas
 // never depends on the file-area store.
+//
+// Scale: this reads every workload volume area gateway-wide, for every
+// server's document build and for the document budget check, including
+// servers without volume containers. That is fine at today's numbers; if
+// per-user servers grow to many users, filter the read by the server's
+// container ids instead.
 func (s *Service) readVolumeAreaIndex(ctx context.Context) volumeAreaIndex {
 	if s.fileAreas == nil || s.areasReady(ctx) != nil {
 		return nil

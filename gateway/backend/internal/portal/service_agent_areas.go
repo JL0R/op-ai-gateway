@@ -636,7 +636,9 @@ func (s *Service) AgentSessionsWithAreaKeys(ctx context.Context) ([]string, erro
 // keys are revoked by the normal stop. A session whose chat cannot be read is
 // skipped, not guessed at: the list holds every session that was decided, and
 // the error joins the row errors, so the caller acts on the list and reports
-// the error (a failure of the session list itself returns no list).
+// the error (a failure of the session list itself returns no list). A context
+// that ends stops the sweep: the rows decided so far come back joined with
+// ctx.Err().
 func (s *Service) ProjectMemberAgentSessions(ctx context.Context, projectID, userID string) ([]string, error) {
 	if s.routes == nil || s.chats == nil || projectID == "" || userID == "" {
 		return nil, nil
@@ -648,6 +650,10 @@ func (s *Service) ProjectMemberAgentSessions(ctx context.Context, projectID, use
 	var out []string
 	var errs []error
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err) // stop: every further row would fail the same way
+			break
+		}
 		if row.UserID != userID || row.ChatID == "" {
 			continue
 		}
@@ -678,8 +684,9 @@ func (s *Service) ProjectMemberAgentSessions(ctx context.Context, projectID, use
 // does not retry a failed end. A chat that is gone is left to the other
 // sweeps; a row whose lookup fails is skipped and reported, so nothing ends on
 // a guess: the map holds every row that was decided and the error joins the
-// row errors (a failure of the session list itself returns no map). Callers
-// act on the map even when the error is non-nil, and log the error.
+// row errors (a failure of the session list itself returns no map); a
+// context that ends stops the sweep, joining ctx.Err(). Callers act on the
+// map even when the error is non-nil, and log the error.
 func (s *Service) ProjectAccessLostAgentSessions(ctx context.Context) (map[string]string, error) {
 	if s.routes == nil || s.chats == nil || s.fileProjects == nil {
 		return nil, nil
@@ -691,6 +698,10 @@ func (s *Service) ProjectAccessLostAgentSessions(ctx context.Context) (map[strin
 	out := map[string]string{}
 	var errs []error
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err) // stop: every further row would fail the same way
+			break
+		}
 		if row.ChatID == "" {
 			continue
 		}

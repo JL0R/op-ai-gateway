@@ -55,9 +55,11 @@ func (s *Server) volumeAreas() volumeAreaFS {
 }
 
 // Restore's own lease: the holder prefix names the gateway and the job, so a
-// lease listing shows who holds it. It is renewed while the restore runs.
+// lease listing shows who holds it. It is renewed while the restore runs. An
+// agent refused by it reports the part before the slash, which the portal
+// shows as an admin restore (portal.RestoreLeaseHolderServer).
 const (
-	restoreHolderPrefix = "gateway-restore/"
+	restoreHolderPrefix = portal.RestoreLeaseHolderServer + "/"
 	restoreWriter       = "admin restore"
 	// restoreJobTimeout bounds a restore: it runs on its own context, which a
 	// client that goes away does not cancel.

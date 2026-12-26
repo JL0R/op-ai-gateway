@@ -57,7 +57,7 @@ func (s *Service) SetWorkloadContainerResourceGroups(ctx context.Context, princi
 	if err := s.writeResourceGroupContainerLinks(ctx, add, remove, func(rgID string) (string, string) { return rgID, id }); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	return s.reloadContainerDTO(ctx, id)
+	return s.reloadContainerDTO(ctx, principal, id)
 }
 
 // SetResourceGroupContainers is the manager-side twin: it replaces the set of

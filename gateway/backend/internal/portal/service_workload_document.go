@@ -658,7 +658,11 @@ func agentWorkloadDocumentETag(doc AgentWorkloadDocumentDTO) string {
 // (AwaitsAgentFeatures) while the agent's declaration is unknown. Any store or
 // decrypt error is returned: the agent treats the first document it applies as
 // authoritative, so one derived from a failed read must never be served as an
-// empty one.
+// empty one. The one exception is the volume-area index (readVolumeAreaIndex):
+// a failed read is logged and the document goes out without area lists, which
+// only makes the agent keep retained copies by age. An index read that fails
+// and then works again changes the ETag both times: two extra pushes, no
+// restart, so a flapping read is harmless.
 func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (AgentWorkloadDocumentDTO, error) {
 	doc := AgentWorkloadDocumentDTO{Containers: []AgentWorkloadContainerDTO{}}
 	if known, _ := s.workloadFeatureState(serverID); !known {

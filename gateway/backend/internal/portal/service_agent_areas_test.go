@@ -19,6 +19,7 @@ import (
 	"op-ai-gateway/internal/storeerr"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -830,5 +831,58 @@ func TestProjectMemberAgentSessionsSkipsFailedRow(t *testing.T) {
 	want := []string{fmt.Sprintf("ags_%032x", 0), fmt.Sprintf("ags_%032x", 2)}
 	if err == nil || !slices.Equal(ids, want) {
 		t.Fatalf("ids = %v, err = %v; want %v and an error", ids, err, want)
+	}
+}
+
+// cancellingChatMeta cancels the sweep's context at the first chat read and
+// counts the reads that come after it.
+type cancellingChatMeta struct {
+	ChatStore
+	cancel context.CancelFunc
+	reads  *atomic.Int32
+}
+
+func (f cancellingChatMeta) ChatMetaByID(ctx context.Context, id string) (store.ChatMeta, error) {
+	if f.reads.Add(1) == 1 {
+		f.cancel()
+		return store.ChatMeta{}, ctx.Err()
+	}
+	return f.ChatStore.ChatMetaByID(ctx, id)
+}
+
+// TestAgentSessionSweepsStopOnCancel: a sweep whose context ends stops at
+// once instead of adding one error per remaining row; it returns what it
+// decided so far with the context's error.
+func TestAgentSessionSweepsStopOnCancel(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	pid := e.project("usr_a", "Alpha", [2]string{"usr_b", FileProjectRoleWriter})
+	e.projectChat("chat_p", "usr_b", pid, true)
+	seedAgentSessions(t, e, tpl.ID, []routing.AgentSession{
+		{ChatID: "chat_p", UserID: "usr_b"},
+		{ChatID: "chat_p", UserID: "usr_b"},
+		{ChatID: "chat_p", UserID: "usr_b"},
+	})
+	chats := e.svc.chats
+	for name, sweep := range map[string]func(ctx context.Context) error{
+		"member": func(ctx context.Context) error {
+			_, err := e.svc.ProjectMemberAgentSessions(ctx, pid, "usr_b")
+			return err
+		},
+		"access lost": func(ctx context.Context) error {
+			_, err := e.svc.ProjectAccessLostAgentSessions(ctx)
+			return err
+		},
+	} {
+		ctx, cancel := context.WithCancel(e.ctx)
+		var reads atomic.Int32
+		e.svc.chats = cancellingChatMeta{ChatStore: chats, cancel: cancel, reads: &reads}
+		err := sweep(ctx)
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: err = %v, want context.Canceled", name, err)
+		}
+		if n := reads.Load(); n != 1 {
+			t.Errorf("%s: %d chat reads, want only the one that was cancelled", name, n)
+		}
 	}
 }
