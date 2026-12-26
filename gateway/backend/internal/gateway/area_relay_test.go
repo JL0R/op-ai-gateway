@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway/internal/portal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -188,8 +189,33 @@ func TestRelayRefusesGatewayAdminSecret(t *testing.T) {
 }
 
 func TestRelayRefusesPathsThatEscapeTheAreaRoutes(t *testing.T) {
-	var reached bool
-	gw, _ := relayServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	var reached atomic.Bool
+	_, rp := relayServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Store(true) }))
+	call := func(p string) *httptest.ResponseRecorder {
+		t.Helper()
+		// The handler is called directly: the mux would redirect an unclean
+		// path before it got here, which must not be what keeps it safe.
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		parsed, err := http.NewRequest(http.MethodGet, "http://gw"+areaRelayRoot+p, nil)
+		if err != nil {
+			t.Fatalf("%q: %v", p, err)
+		}
+		req.URL = parsed.URL
+		req.Header.Set("Authorization", "Bearer agent-bearer")
+		// The target is the upstream the reached flag watches.
+		s := &Server{Portal: &relayPortal{target: rp.target}}
+		s.storageListener = newStorageListenerClient(func(context.Context) (string, error) { return "", nil })
+		s.handleAreaRelay(rec, req)
+		return rec
+	}
+	// A clean path through the same call does reach the upstream, so the
+	// flag below can tell an escaping path that got through.
+	call(relayArea + "/usage")
+	if !reached.Load() {
+		t.Fatal("a clean path never reached the upstream: the check below would be vacuous")
+	}
+	reached.Store(false)
 	for _, p := range []string{
 		relayArea + "/../far_other/usage",
 		relayArea + "/chunks/../../far_other/usage",
@@ -208,23 +234,9 @@ func TestRelayRefusesPathsThatEscapeTheAreaRoutes(t *testing.T) {
 		relayArea + "%2Fusage",
 		relayArea + "/chunks/%00x",
 	} {
-		// The handler is called directly: the mux would redirect an unclean
-		// path before it got here, which must not be what keeps it safe.
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		req.URL.Path, req.URL.RawPath = "", ""
-		parsed, err := http.NewRequest(http.MethodGet, "http://gw"+areaRelayRoot+p, nil)
-		if err != nil {
-			t.Fatalf("%q: %v", p, err)
-		}
-		req.URL = parsed.URL
-		req.Header.Set("Authorization", "Bearer agent-bearer")
-		s := &Server{Portal: &relayPortal{target: portal.StorageListenerTarget{BaseURL: gw.URL}}}
-		s.storageListener = newStorageListenerClient(func(context.Context) (string, error) { return "", nil })
-		s.handleAreaRelay(rec, req)
-		assertUnauthorized(t, p, rec.Result())
+		assertUnauthorized(t, p, call(p).Result())
 	}
-	if reached {
+	if reached.Load() {
 		t.Fatal("an escaping path reached the storage listener")
 	}
 }
