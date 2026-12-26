@@ -886,6 +886,16 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 		if err := retryLeased(ctx, func() error { return oc.lease.Start(ctx, oc.cp) }); err != nil {
 			return oc, err
 		}
+		// With the lease held no restore can run: the newest restored mark is
+		// the one this copy starts from, and a kept copy later records it.
+		var marks []areaclient.Snapshot
+		if err := retryUnavailable(ctx, func() (err error) {
+			marks, err = areasync.ReadSnapshots(ctx, spec)
+			return err
+		}); err != nil {
+			return oc, err
+		}
+		oc.vol.seenRestored = restoredGen(marks)
 		if err := openVolumeTree(oc.vol); err != nil {
 			return oc, err
 		}
@@ -990,21 +1000,36 @@ func retryLeased(ctx context.Context, op func() error) error {
 	}
 }
 
+// restoredGen is the generation of the newest "restored" mark in marks (0
+// when there is none, or the storage server issues no generations).
+func restoredGen(marks []areaclient.Snapshot) uint64 {
+	var g uint64
+	for _, m := range marks {
+		if m.State == areaclient.SnapshotRestored && m.Gen > g {
+			g = m.Gen
+		}
+	}
+	return g
+}
+
 // dropStaleRetained decides what a volume start does with a kept working
 // copy (retainedMarker in dir): the copy holds changes its run never pushed,
-// and the start would merge them into the area. When an admin restored the
-// area after the copy last caught up (a "restored" mark newer than the
-// base seq the marker records, 0 for a copy of an empty area), merging would push the pre-restore state on
-// top of the restore and defeat it: the copy is dropped, and the start pulls
-// the restored state afresh. A marker without a base (an older, empty one) cannot be judged
-// and keeps the copy. It reports whether the copy was dropped.
+// and the start would merge them into the area. The marker records the
+// generation of the newest "restored" mark the copy saw when it was opened;
+// when the area has a restored mark the copy did not see (a higher
+// generation: an admin restored the area since, even to the very state the
+// copy started from), merging would push the pre-restore state on top of the
+// restore and defeat it: the copy is dropped, and the start pulls the
+// restored state afresh. A copy opened after the restore saw its mark and
+// keeps its changes. A marker without a generation (an older, empty one)
+// cannot be judged and keeps the copy. It reports whether the copy was dropped.
 func (r *Runtime) dropStaleRetained(ctx context.Context, iid, dir string, spec areasync.Spec) (bool, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, retainedMarker))
 	if err != nil {
 		return false, nil // no kept copy
 	}
-	base, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
-	if err != nil { // an empty (older) marker: the base is unknown
+	seen, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil { // an empty (older) marker: unknown
 		return false, nil
 	}
 	var marks []areaclient.Snapshot
@@ -1014,13 +1039,8 @@ func (r *Runtime) dropStaleRetained(ctx context.Context, iid, dir string, spec a
 	}); err != nil {
 		return false, err
 	}
-	var restored uint64
-	for _, m := range marks {
-		if m.State == areaclient.SnapshotRestored && m.Seq > base && m.Seq > restored {
-			restored = m.Seq
-		}
-	}
-	if restored == 0 {
+	restored := restoredGen(marks)
+	if restored <= seen {
 		return false, nil
 	}
 	if err := os.RemoveAll(dir); err != nil {
@@ -1032,7 +1052,7 @@ func (r *Runtime) dropStaleRetained(ctx context.Context, iid, dir string, spec a
 	if err := os.Chmod(filepath.Join(dir, "work"), 0o755); err != nil {
 		return false, err
 	}
-	slog.Warn("workload: a kept volume copy predates an admin restore of its area and is dropped instead of merged", "instance", iid, "base_seq", base, "restored_seq", restored, "code", codeVolumeRetainedDropped)
+	slog.Warn("workload: a kept volume copy predates an admin restore of its area and is dropped instead of merged", "instance", iid, "seen_generation", seen, "restored_generation", restored, "code", codeVolumeRetainedDropped)
 	return true, nil
 }
 
@@ -1173,7 +1193,7 @@ func (ia *instanceAreas) giveUp(ctx context.Context, release bool) {
 			unpushed := v != nil && v.unpushed(cp)
 			_ = cp.Abort()
 			if v != nil {
-				v.keepIf(unpushed, cp.BaseSeq())
+				v.keepIf(unpushed)
 			}
 			ia.done[i] = true
 		}

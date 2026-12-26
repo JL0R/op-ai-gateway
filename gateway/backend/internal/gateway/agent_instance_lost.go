@@ -136,7 +136,7 @@ func (s *Server) VolumeInstanceLost(serverID, containerID string) {
 		// break is a compare-and-break on the epoch the read above showed, so a
 		// lease that was released and taken by a new run in between is left
 		// alone.
-		if !s.Portal.WorkloadInstanceLost(serverID, containerID) {
+		if !s.Portal.WorkloadInstanceLost(ctx, serverID, containerID) {
 			slog.Info("workload volume: the container runs again, its lease is left", "area", ref.AreaID, "container", containerID, "server", serverID)
 			continue
 		}

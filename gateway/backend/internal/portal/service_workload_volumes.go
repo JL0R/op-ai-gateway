@@ -794,7 +794,8 @@ func goneContainers(old, next *WorkloadCaps) []string {
 // its volumes itself, and an on-demand container may already have started a
 // new run that holds them. Lost is a crash, a start that failed or was not
 // permitted, or an entry the report no longer has, unless the report dropped
-// entries (DroppedContainers > 0): then the entry may be one of those.
+// entries (DroppedContainers > 0): then the entry may be one of those. Whether
+// the definition still sits on the server is WorkloadInstanceLost's check.
 func containerLost(caps *WorkloadCaps, id string) bool {
 	if caps == nil {
 		return false
@@ -813,10 +814,20 @@ func containerLost(caps *WorkloadCaps, id string) bool {
 	return false
 }
 
-// WorkloadInstanceLost re-checks, against server serverID's current report,
-// that container containerID is lost there (containerLost). A server that has
-// no report (offline) cannot say, and the answer is false.
-func (s *Service) WorkloadInstanceLost(serverID, containerID string) bool {
+// WorkloadInstanceLost re-checks that container containerID is lost on server
+// serverID: the container's definition still sits on that server (it is in
+// that server's workload document), and the server's current report shows it
+// lost (containerLost). A container that was moved to another server or
+// deleted left the document on purpose: the agent sets its removal at once
+// and the old run makes its final push under its own lease, which must not
+// be broken; the old server's release, or the lease's TTL, hands the volume
+// over. A server that has no report (offline) cannot say, and the answer is
+// false.
+func (s *Service) WorkloadInstanceLost(ctx context.Context, serverID, containerID string) bool {
+	c, err := s.routes.WorkloadContainer(ctx, containerID)
+	if err != nil || c.ServerID != serverID {
+		return false
+	}
 	return containerLost(s.workloadCapsOf(serverID), containerID)
 }
 

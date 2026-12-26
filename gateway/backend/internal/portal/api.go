@@ -465,7 +465,7 @@ type API interface {
 	AdminNewVolumeArea(ctx context.Context, principal auth.Token, srcID, name string) (store.FileArea, error)
 	AdminDiscardVolumeArea(context.Context, auth.Token, string) error
 	WorkloadVolumeAreas(ctx context.Context, containerID string) ([]VolumeAreaRef, error)
-	WorkloadInstanceLost(serverID, containerID string) bool
+	WorkloadInstanceLost(ctx context.Context, serverID, containerID string) bool
 	SweepFileAreas(context.Context, time.Time, func(context.Context, AreaAccess) error) error
 	LiveFileAreas(context.Context) ([]store.FileArea, error)
 	MarkFileAreaCompacted(context.Context, string, time.Time) error

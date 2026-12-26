@@ -252,6 +252,8 @@ type Runtime struct {
 	// areaDirs are the instance directories below AreasDir in their grace
 	// period or being deleted (areas.go).
 	areaDirs map[string]*areaDir
+	// closingSince is when a container left the document with areas still open.
+	closingSince map[string]time.Time
 }
 
 type adoptPhase int
@@ -296,7 +298,8 @@ func New(o Options) *Runtime {
 		pulled: map[string]bool{},
 		logs:   newLogHub(o.Now),
 
-		areaDirs: map[string]*areaDir{},
+		areaDirs:     map[string]*areaDir{},
+		closingSince: map[string]time.Time{},
 
 		routerRetryMin: routerRetryMinDelay,
 		routerRetryMax: routerRetryMaxDelay,

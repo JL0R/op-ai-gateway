@@ -268,6 +268,10 @@ type volumeCopy struct {
 	pause    bool
 	pre      []string
 	interval time.Duration
+	// seenRestored is the generation of the newest "restored" mark of the area
+	// when the copy was opened with the lease held (0: none), set before the
+	// loop and the final push run.
+	seenRestored uint64
 
 	// markDue: the last mark could not be put; the next interval puts one
 	// even without a push. preExec: the pre_snapshot process that outlived
@@ -347,10 +351,12 @@ func (v *volumeCopy) Problem() string {
 func (v *volumeCopy) dir() string { return filepath.Dir(v.vol) }
 
 // retain keeps the volume's directory past the grace period (retainedMarker).
-// The marker holds base, the journal seq the copy had caught up to: an
-// admin restore marked after it makes the kept changes stale (dropStaleRetained).
-func (v *volumeCopy) retain(base uint64) {
-	if err := os.WriteFile(filepath.Join(v.dir(), retainedMarker), []byte(strconv.FormatUint(base, 10)), 0o600); err != nil {
+// The marker holds the generation of the newest "restored" mark the copy saw
+// when it was opened (0: none): an admin restore marked after that, with a
+// higher generation, makes the kept changes stale (dropStaleRetained). A
+// no-op restore is a new mark too, so it counts.
+func (v *volumeCopy) retain() {
+	if err := os.WriteFile(filepath.Join(v.dir(), retainedMarker), []byte(strconv.FormatUint(v.seenRestored, 10)), 0o600); err != nil {
 		slog.Warn("workload: a volume with unpushed changes could not be marked to be kept", "volume", v.name, "code", areasync.CodeLocalIO)
 	}
 }
@@ -362,9 +368,9 @@ func (v *volumeCopy) release() { _ = os.Remove(filepath.Join(v.dir(), retainedMa
 // keepIf retains the volume's directory when unpushed, and releases it
 // otherwise: only a copy that holds changes the area lacks outlives the
 // grace period.
-func (v *volumeCopy) keepIf(unpushed bool, base uint64) {
+func (v *volumeCopy) keepIf(unpushed bool) {
 	if unpushed {
-		v.retain(base)
+		v.retain()
 	} else {
 		v.release()
 	}
@@ -656,7 +662,7 @@ func (ia *instanceAreas) closeVolume(ctx context.Context, i int) (gone bool, err
 	giveUp := func(stageFailed bool) (bool, error) {
 		unpushed := stageFailed || pendingIn(cp)
 		_ = cp.Abort()
-		v.keepIf(unpushed, cp.BaseSeq())
+		v.keepIf(unpushed)
 		v.setProblem(areasync.CodeLeaseLost)
 		if unpushed {
 			slog.Warn("workload: a volume whose lease was lost keeps its last changes in the working copy, past the grace period", "instance", ia.iid, "volume", v.name, "code", areasync.CodeLeaseLost)

@@ -806,23 +806,60 @@ func TestInstanceGoneHookFiresOnTheTransition(t *testing.T) {
 }
 
 // WorkloadInstanceLost re-reads the server's current report: a container that
-// already runs again there is not lost.
+// already runs again there is not lost. A container whose definition left the
+// server (moved or deleted) is never lost there, however the report reads: it
+// left the server's workload document on purpose, and its old run still makes
+// its final push under its lease.
 func TestWorkloadInstanceLostRechecksTheReport(t *testing.T) {
-	e := newAreaEnv(t)
+	e, c := volumeEnv(t) // the definition sits on srv_wl
 	status := func(dropped int, st ...WorkloadContainerStatus) *WorkloadCaps {
 		return &WorkloadCaps{Containers: st, DroppedContainers: dropped}
 	}
-	e.svc.NoteWorkloadCaps("srv_1", status(0, WorkloadContainerStatus{ID: "ctr_a", State: "crashed"}, WorkloadContainerStatus{ID: "ctr_b", State: "running"}, WorkloadContainerStatus{ID: "ctr_c", State: "stopped"}))
-	for id, want := range map[string]bool{"ctr_a": true, "ctr_b": false, "ctr_c": false, "ctr_gone": true} {
-		if got := e.svc.WorkloadInstanceLost("srv_1", id); got != want {
-			t.Errorf("lost(%s) = %v, want %v", id, got, want)
+	lost := func(server, id string) bool { return e.svc.WorkloadInstanceLost(e.ctx, server, id) }
+	e.svc.NoteWorkloadCaps("srv_wl", status(0,
+		WorkloadContainerStatus{ID: c.ID, State: "crashed"},
+		WorkloadContainerStatus{ID: "ctr_b", State: "running"},
+		WorkloadContainerStatus{ID: "ctr_c", State: "stopped"}))
+	if !lost("srv_wl", c.ID) {
+		t.Error("a crash on the server that lists the container is a loss")
+	}
+	for _, id := range []string{"ctr_b", "ctr_c"} { // not defined here at all
+		if lost("srv_wl", id) {
+			t.Errorf("an unknown container %s is never lost", id)
 		}
 	}
-	if e.svc.WorkloadInstanceLost("srv_other", "ctr_a") {
+	if lost("srv_other", c.ID) {
 		t.Error("a server without a report cannot say a container is lost")
 	}
-	e.svc.NoteWorkloadCaps("srv_1", status(2))
-	if e.svc.WorkloadInstanceLost("srv_1", "ctr_gone") {
+	// Vanished from a complete report while still listed: lost.
+	e.svc.NoteWorkloadCaps("srv_wl", status(0))
+	if !lost("srv_wl", c.ID) {
+		t.Error("an entry missing from a complete report is a loss")
+	}
+	// The same absence after the definition moved to another server, or was
+	// deleted: the old run's final push is under way.
+	moved := c
+	mustCreateAIServer(t, e.groupTestEnv, routing.AIServer{ID: "srv_new", Name: "new", Domain: "new.example.test", Roles: []string{routing.ServerRoleAI}})
+	moved.ServerID = "srv_new"
+	if err := e.routes.UpdateWorkloadContainer(e.ctx, moved); err != nil {
+		t.Fatal(err)
+	}
+	if lost("srv_wl", c.ID) {
+		t.Error("a container moved to another server is not lost on the old one")
+	}
+	if err := e.routes.DeleteWorkloadContainer(e.ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if lost("srv_new", c.ID) {
+		t.Error("a deleted container is not lost")
+	}
+}
+
+// An entry missing from a report that dropped entries is not lost.
+func TestWorkloadInstanceLostIgnoresDroppedReports(t *testing.T) {
+	e, c := volumeEnv(t)
+	e.svc.NoteWorkloadCaps("srv_wl", &WorkloadCaps{DroppedContainers: 2})
+	if e.svc.WorkloadInstanceLost(e.ctx, "srv_wl", c.ID) {
 		t.Error("an entry missing from a report that dropped entries is not lost")
 	}
 }

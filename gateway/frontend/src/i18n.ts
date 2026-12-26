@@ -5171,6 +5171,8 @@ const de = {
     'Leer lassen, um das Volume selbst zurückzusetzen. Mit Namen entsteht ein neues Volume mit diesem Stand; es wird danach im Container ergänzt.',
   filesAreaRestoreConfirm: 'Jetzt wiederherstellen',
   filesAreaRestoreDone: 'Das Volume wurde wiederhergestellt.',
+  filesAreaRestoreMarkFailed:
+    'Das Volume wurde wiederhergestellt, aber die Wiederherstellung konnte nicht markiert werden. Ein Server könnte noch gesicherte Änderungen aus der Zeit davor einspielen; prüfen Sie das Volume beim nächsten Start oder stellen Sie erneut wieder her.',
   filesAreaRestoreDoneNew: (name: string) =>
     `Das neue Volume „${name}“ wurde angelegt. Fügen Sie es im Container hinzu.`,
   filesAreaTornWarning:
@@ -11911,6 +11913,8 @@ const en: PortalMessages = {
     'Leave empty to reset the volume itself. With a name, a new volume with this state is created; add it to the container afterwards.',
   filesAreaRestoreConfirm: 'Restore now',
   filesAreaRestoreDone: 'The volume was restored.',
+  filesAreaRestoreMarkFailed:
+    'The volume was restored, but the restore could not be marked. A server might still merge kept changes from before it; check the volume at the next start or restore again.',
   filesAreaRestoreDoneNew: (name: string) =>
     `The new volume "${name}" was created. Add it to the container.`,
   filesAreaTornWarning:

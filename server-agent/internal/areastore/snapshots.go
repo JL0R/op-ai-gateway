@@ -199,8 +199,14 @@ func (s *Store) PutSnapshot(m Snapshot, epoch uint64) error {
 	m.Time = s.now().UTC()
 	gen := s.marksGen + 1
 	m.Gen = gen
-	i, found := s.findMarkLocked(m.Seq)
 	next := slices.Clone(s.marks)
+	if m.State == SnapshotRestored {
+		// Only the newest restore stays marked: an older restored mark is
+		// bookkeeping (a kept working copy compares generations, and the new
+		// mark's is higher), and would otherwise pile up to the mark limit.
+		next = slices.DeleteFunc(next, func(x Snapshot) bool { return x.State == SnapshotRestored && x.Seq != m.Seq })
+	}
+	i, found := slices.BinarySearchFunc(next, m.Seq, func(x Snapshot, seq uint64) int { return compareSeq(x.Seq, seq) })
 	switch {
 	case found && next[i].State == SnapshotRestored && m.State != SnapshotRestored:
 		return nil // a restore's mark is never lowered by a holder's tick

@@ -148,6 +148,9 @@ type Snapshot struct {
 	Kind        string    `json:"kind"`
 	State       string    `json:"state"`
 	LabelSealed string    `json:"label_sealed"`
+	// Gen is the generation the storage server issued the mark: it rises with
+	// every new, re-put or promoted mark (0 from a server that predates it).
+	Gen uint64 `json:"gen,omitempty"`
 }
 
 // PutSnapshot marks the state at m.Seq (at most the head, not below the

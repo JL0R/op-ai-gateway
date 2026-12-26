@@ -105,6 +105,9 @@ type volumeRestoreResponse struct {
 	// Seq is the journal seq the restore used: the newest mark at or before the
 	// requested seq.
 	Seq uint64 `json:"seq,omitempty"`
+	// MarkFailed: the area was restored but the restored mark could not be
+	// put, so a working copy kept from before the restore is not recognised.
+	MarkFailed bool `json:"mark_failed,omitempty"`
 }
 
 // volumeAreaCall is one admin call on a volume area.
@@ -289,12 +292,13 @@ func (c *volumeAreaCall) restoreInPlace(seq uint64, job string, resp *volumeRest
 	}
 	// The restored head is marked, so a working copy a ServerAgent kept from
 	// before the restore (a run that lost its lease with unpushed changes) is
-	// dropped, not merged on top of the restore. A restore without the mark
-	// would be undone by that merge: it is reported, and may be run again.
+	// dropped, not merged on top of the restore. The restore itself succeeded,
+	// so a failed mark is an answer with a warning (mark_failed), not an
+	// error: the admin sees the state is restored and that a kept copy of an
+	// older run could still be merged over it.
 	if _, err := c.fs.MarkHead(ctx, id, areas.MarkRestored); err != nil {
 		slog.Error("workload volume: mark the restored state of a volume", "area", id, "error", err)
-		writeFilesError(c.w, err)
-		return
+		resp.MarkFailed = true
 	}
 	slog.Info("workload volume: an admin restored the volume in place", "area", id, "container", c.area.ContainerID, "admin", c.token.UserID, "seq", seq)
 	resp.Restored, resp.Files, resp.Deleted = true, res.Restored, res.Deleted

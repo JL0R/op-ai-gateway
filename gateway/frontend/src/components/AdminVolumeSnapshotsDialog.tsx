@@ -116,6 +116,7 @@ export function AdminVolumeSnapshotsDialog({
         return;
       }
       showSuccess(res.into ? t.filesAreaRestoreDoneNew(res.into) : t.filesAreaRestoreDone);
+      if (res.mark_failed) showError(t.filesAreaRestoreMarkFailed);
       onRestored();
       onClose();
     } catch (err) {

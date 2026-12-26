@@ -522,3 +522,42 @@ func TestRestoredMarkIsKept(t *testing.T) {
 		t.Fatalf("a restored put did not replace its mark: %+v", got)
 	}
 }
+
+// Only the newest restore stays marked: a new restored mark removes the older
+// ones (they would pile up to the mark limit), leaves every other mark alone,
+// and carries a higher generation than the one it replaced.
+func TestOnlyTheNewestRestoredMarkStays(t *testing.T) {
+	e := newEnv(t, 0)
+	ep := e.exclusiveWithHistory()
+	put := func(seq uint64, kind, state string) {
+		t.Helper()
+		wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: seq, Kind: kind, State: state, Epoch: ep}), 204, "")
+	}
+	put(1, SnapshotNamed, SnapshotClean)
+	put(2, SnapshotNamed, SnapshotRestored)
+	first := e.marks()
+	var firstGen uint64
+	for _, m := range first.Snapshots {
+		if m.Seq == 2 {
+			firstGen = m.Gen
+		}
+	}
+	put(3, SnapshotNamed, SnapshotRestored)
+	got := e.marks()
+	seqs := map[uint64]string{}
+	for _, m := range got.Snapshots {
+		seqs[m.Seq] = m.State
+		if m.State == SnapshotRestored && m.Gen <= firstGen {
+			t.Fatalf("the new restored mark has generation %d, not above the replaced one's %d", m.Gen, firstGen)
+		}
+	}
+	if len(seqs) != 2 || seqs[1] != SnapshotClean || seqs[3] != SnapshotRestored {
+		t.Fatalf("marks after a second restore: %v, want 1 clean and 3 restored only", seqs)
+	}
+	// A restore at the same seq again (a no-op restore) is a new generation.
+	put(3, SnapshotNamed, SnapshotRestored)
+	again := e.marks()
+	if len(again.Snapshots) != 2 || again.Generation <= got.Generation {
+		t.Fatalf("a re-put restored mark kept its generation: %+v (was %d)", again, got.Generation)
+	}
+}

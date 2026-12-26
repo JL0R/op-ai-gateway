@@ -139,6 +139,28 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(await screen.findByText(t.filesAreaRestoreNameTaken('data-copy'))).toBeVisible();
     });
 
+    it('warns when the restore could not be marked', async () => {
+      const api = setup();
+      (api.restoreAdminArea as ReturnType<typeof vi.fn>).mockResolvedValue({
+        restored: true,
+        files: 3,
+        deleted: 0,
+        mark_failed: true,
+      });
+      fireEvent.click(
+        (await rowOf('Postgres · data')).getByRole('button', { name: t.filesAreaSnapshots }),
+      );
+      fireEvent.click(
+        within(await screen.findByTestId('volume-mark-2')).getByRole('button', {
+          name: t.filesAreaRestore,
+        }),
+      );
+      const dialog = within(await screen.findByRole('dialog', { name: t.filesAreaRestoreTitle }));
+      fireEvent.click(dialog.getByRole('button', { name: t.filesAreaRestoreConfirm }));
+      expect(await screen.findByText(t.filesAreaRestoreDone)).toBeVisible();
+      expect(await screen.findByText(t.filesAreaRestoreMarkFailed)).toBeVisible();
+    });
+
     it('labels a restored mark', async () => {
       const api = setup();
       (api.listAdminAreaSnapshots as ReturnType<typeof vi.fn>).mockResolvedValue({

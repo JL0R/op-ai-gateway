@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"slices"
 	"strings"
@@ -45,6 +46,7 @@ type fakeVolumeFS struct {
 	// hands right after it was read); beforeRestore runs inside RestoreAt.
 	afterLeaseOf  func(area string)
 	beforeRestore func()
+	markErr       error // MarkHead fails with it
 }
 
 func newFakeVolumeFS() *fakeVolumeFS {
@@ -130,6 +132,9 @@ func (f *fakeVolumeFS) BreakLeaseIf(_ context.Context, id string, expected uint6
 func (f *fakeVolumeFS) MarkHead(ctx context.Context, id, state string) (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.markErr != nil {
+		return 0, f.markErr
+	}
 	if f.leases[id].Holder == "" {
 		return 0, areas.ErrLeased // a mark needs the restore's lease
 	}
@@ -254,6 +259,7 @@ type restoreAnswer struct {
 	Files        int     `json:"files"`
 	Deleted      int     `json:"deleted"`
 	Seq          uint64  `json:"seq"`
+	MarkFailed   bool    `json:"mark_failed"`
 }
 
 func TestRestoreInPlaceRefusedWhileLeased(t *testing.T) {
@@ -495,6 +501,7 @@ func TestInstanceLostBreaksVolumeLease(t *testing.T) {
 	fs.hold(other, "srv_new/"+testVolCtr)                                        // already taken over on another server
 	fs.hold(otherContainer, "srv_old/ctr_other")                                 // another container's
 
+	defineVolumeContainer(t, env, "srv_old")
 	reportContainer(env, "srv_old", testVolCtr, "crashed")
 	env.srv.VolumeInstanceLost("srv_old", testVolCtr)
 
@@ -536,6 +543,34 @@ func TestRestoreSurvivesTheClientDisconnecting(t *testing.T) {
 	}
 }
 
+// defineVolumeContainer puts the definition of testVolCtr on server serverID
+// in the routing store (creating the server when it is new): the document of
+// that server lists the container.
+func defineVolumeContainer(t *testing.T, env filesEnv, serverID string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := env.srv.Routes.AIServerByID(ctx, serverID); err != nil {
+		if err := env.srv.Routes.CreateAIServer(ctx, routing.AIServer{ID: serverID, Name: serverID, Domain: serverID + ".example.test", Roles: []string{routing.ServerRoleAI}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := env.srv.Routes.WorkloadContainer(ctx, testVolCtr)
+	if err == nil {
+		c.ServerID = serverID
+		if err := env.srv.Routes.UpdateWorkloadContainer(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	now := time.Now().UTC()
+	if err := env.srv.Routes.CreateWorkloadContainer(ctx, routing.WorkloadContainer{
+		ID: testVolCtr, Slug: "db", Name: "db", ServerID: serverID, Image: "postgres@sha256:aa", MemoryMB: 256,
+		Mode: routing.WorkloadModePinned, WorkloadType: routing.WorkloadTypeGeneric, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // reportContainer sets server srv's report to one container in state.
 func reportContainer(env filesEnv, srv, container, state string) {
 	env.srv.Portal.NoteWorkloadCaps(srv, &portal.WorkloadCaps{Containers: []portal.WorkloadContainerStatus{{ID: container, State: state}}})
@@ -550,6 +585,7 @@ func TestInstanceLostLeavesALiveRunAlone(t *testing.T) {
 	holder := "srv_old/" + testVolCtr
 	t.Run("restarted_container", func(t *testing.T) {
 		env, fs, _ := volumeFilesEnv(t)
+		defineVolumeContainer(t, env, "srv_old")
 		fs.hold(testVolArea, holder) // the new run's lease
 		reportContainer(env, "srv_old", testVolCtr, "running")
 		env.srv.VolumeInstanceLost("srv_old", testVolCtr)
@@ -559,6 +595,7 @@ func TestInstanceLostLeavesALiveRunAlone(t *testing.T) {
 	})
 	t.Run("clean_stop", func(t *testing.T) {
 		env, fs, _ := volumeFilesEnv(t)
+		defineVolumeContainer(t, env, "srv_old")
 		fs.hold(testVolArea, holder)
 		reportContainer(env, "srv_old", testVolCtr, "stopped")
 		env.srv.VolumeInstanceLost("srv_old", testVolCtr)
@@ -568,6 +605,7 @@ func TestInstanceLostLeavesALiveRunAlone(t *testing.T) {
 	})
 	t.Run("dropped_entries", func(t *testing.T) {
 		env, fs, _ := volumeFilesEnv(t)
+		defineVolumeContainer(t, env, "srv_old")
 		fs.hold(testVolArea, holder)
 		env.srv.Portal.NoteWorkloadCaps("srv_old", &portal.WorkloadCaps{DroppedContainers: 2})
 		env.srv.VolumeInstanceLost("srv_old", testVolCtr)
@@ -577,6 +615,7 @@ func TestInstanceLostLeavesALiveRunAlone(t *testing.T) {
 	})
 	t.Run("epoch_changed", func(t *testing.T) {
 		env, fs, _ := volumeFilesEnv(t)
+		defineVolumeContainer(t, env, "srv_old")
 		fs.hold(testVolArea, holder)
 		reportContainer(env, "srv_old", testVolCtr, "crashed")
 		// The lost run's lease is released and a new run takes it right after
@@ -592,4 +631,89 @@ func TestInstanceLostLeavesALiveRunAlone(t *testing.T) {
 			t.Fatalf("a lease of another epoch was broken: breaks %v lease %+v", fs.breaks, fs.leases[testVolArea])
 		}
 	})
+}
+
+// A container that is moved to another server, or deleted, leaves the old
+// server's workload document, and the old agent stops reporting it at once.
+// Its old run still holds the volume's lease while it makes the final push: a
+// break then would fence that push and lose the changes since the last
+// interval snapshot. Only a container that is still listed on the server and
+// then crashes or vanishes is broken. The hand-over is the old server's
+// release (or the TTL).
+func TestInstanceLostAfterAMoveOrDeleteLeavesTheFinalPush(t *testing.T) {
+	holder := "srv_old/" + testVolCtr
+	for _, tc := range []struct {
+		name string
+		// leave takes the container out of srv_old's document.
+		leave func(t *testing.T, env filesEnv)
+	}{
+		{"moved", func(t *testing.T, env filesEnv) { defineVolumeContainer(t, env, "srv_new") }},
+		{"deleted", func(t *testing.T, env filesEnv) {
+			if err := env.srv.Routes.DeleteWorkloadContainer(context.Background(), testVolCtr); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, fs, _ := volumeFilesEnv(t)
+			defineVolumeContainer(t, env, "srv_old")
+			defineVolumeContainer(t, env, "srv_new") // the move target exists
+			defineVolumeContainer(t, env, "srv_old")
+			fs.hold(testVolArea, holder)
+			held := fs.leases[testVolArea]
+			reportContainer(env, "srv_old", testVolCtr, "running")
+
+			tc.leave(t, env)
+			// The agent reports the container gone at once; the old run's
+			// keeper still renews while the final push runs.
+			env.srv.Portal.NoteWorkloadCaps("srv_old", &portal.WorkloadCaps{})
+			env.srv.VolumeInstanceLost("srv_old", testVolCtr)
+			if len(fs.breaks) != 0 || fs.leases[testVolArea] != held {
+				t.Fatalf("the lease under the final push was broken: breaks %v lease %+v (was %+v)", fs.breaks, fs.leases[testVolArea], held)
+			}
+			// The final push lands under the old epoch, then the old server releases.
+			if err := fs.ReleaseLease(context.Background(), testVolArea, held.Epoch); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fs.AcquireLease(context.Background(), testVolArea, "srv_new/"+testVolCtr, time.Minute); err != nil {
+				t.Fatalf("the new server could not take the released volume: %v", err)
+			}
+		})
+	}
+}
+
+// A crash on the server that still lists the container is broken at once.
+func TestInstanceLostCrashOnTheListingServerBreaks(t *testing.T) {
+	env, fs, _ := volumeFilesEnv(t)
+	defineVolumeContainer(t, env, "srv_old")
+	fs.hold(testVolArea, "srv_old/"+testVolCtr)
+	reportContainer(env, "srv_old", testVolCtr, "running")
+	reportContainer(env, "srv_old", testVolCtr, "crashed")
+	env.srv.VolumeInstanceLost("srv_old", testVolCtr)
+	if !slices.Equal(fs.breaks, []string{testVolArea}) {
+		t.Fatalf("breaks %v, want the crashed run's lease broken", fs.breaks)
+	}
+}
+
+// A restore whose mark step fails after the restore itself succeeded is an
+// answer with a warning, not an error: the area is restored.
+func TestRestoreWithAFailedMarkWarns(t *testing.T) {
+	env, fs, _ := volumeFilesEnv(t)
+	fs.marks[testVolArea] = []areas.Mark{{Seq: 4, Kind: areas.MarkAuto, State: areas.MarkPaused}}
+	fs.markErr = areas.ErrUnavailable
+	var got restoreAnswer
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, areaPath(testVolArea, "restore"), map[string]any{"seq": 4}, http.StatusOK, &got)
+	if !got.Restored || !got.MarkFailed || got.Files != 3 {
+		t.Fatalf("answer %+v", got)
+	}
+	if fs.leases[testVolArea].Holder != "" {
+		t.Fatalf("the restore's lease was kept: %+v", fs.leases[testVolArea])
+	}
+	// Without the failure the answer carries no warning.
+	fs.markErr = nil
+	got = restoreAnswer{}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, areaPath(testVolArea, "restore"), map[string]any{"seq": 4}, http.StatusOK, &got)
+	if !got.Restored || got.MarkFailed {
+		t.Fatalf("answer %+v", got)
+	}
 }
