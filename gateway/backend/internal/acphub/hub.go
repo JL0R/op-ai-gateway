@@ -257,10 +257,12 @@ const (
 )
 
 // instanceStopTimeout bounds the wait for an instance stop: the router answers once the
-// instance is gone. The ServerAgent's worst case before any network time is 120 s: the
-// Docker stop (10 s grace plus 10 s slack), a kill (10 s), the working copies' final push
-// (bounded at 60 s), the removal (10 s) and the leftover sweep (listing and network
-// removal, 10 s each). 150 s leaves a 30 s margin for the network and the router.
+// instance is gone. The ServerAgent's usual worst case before any network time is 120 s:
+// the Docker stop (10 s grace plus 10 s slack), a kill (10 s), the working copies' final
+// push (bounded at 60 s), the removal (10 s) and the leftover sweep (listing and network
+// removal, 10 s each). A sweep that finds a leftover container removes it too (10 s
+// more), so the rare worst case is 130 s; 150 s leaves at least 20 s for the network and
+// the router.
 // areaRevokeDeadline is how long after a session's end its area keys outlive an
 // unconfirmed stop: the ServerAgent's default grace period (workload_area_grace_seconds,
 // 3600), after which it deletes the working copies anyway, plus a margin. Variables so

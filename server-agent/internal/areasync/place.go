@@ -48,7 +48,8 @@ type aside struct {
 	// restore is a remote delete: a changed file goes back to p.
 	restore bool
 	// putBack is a placement that failed: the file goes back to p whatever
-	// its state.
+	// its state, while p is free; when p was taken meanwhile it is settled
+	// like any other aside (removed when unchanged, else a conflict copy).
 	putBack bool
 }
 
@@ -179,7 +180,10 @@ func sameLocal(n, snap *localNode) bool {
 // way goes only when it is empty; otherwise it becomes a conflict copy (a
 // read-only copy keeps nothing of its own). A directory that appeared where
 // a directory goes is simply taken. When the placement fails, what was
-// moved aside goes back.
+// moved aside goes back -- unless its name was taken meanwhile: then it is
+// settled like any moved-aside file, so an unchanged one (the indexed base,
+// which the area's history holds) is removed and a changed one becomes a
+// conflict copy.
 func (c *Copy) replace(p, rel string, l *localNode, tmp string) error {
 	if l != nil && l.Type == areaclient.TypeDir {
 		if err := c.work.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
