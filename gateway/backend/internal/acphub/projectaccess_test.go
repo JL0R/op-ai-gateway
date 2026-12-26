@@ -5,6 +5,7 @@ package acphub
 
 import (
 	"context"
+	"errors"
 	"op-ai-gateway/internal/routing"
 	"testing"
 	"time"
@@ -51,5 +52,20 @@ func waitRowEnded(t *testing.T, f *fixture, id string) {
 			t.Fatalf("session %s never ended", id)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestSweepProjectAccessEndsPartialResult: a lookup that failed for one row still
+// returns the rows that were decided; the sweep ends those sessions and logs the error.
+func TestSweepProjectAccessEndsPartialResult(t *testing.T) {
+	f := newFixture(t, nil)
+	removed, _ := f.start()
+	f.hub.d.ProjectAccessLost = func(context.Context) (map[string]string, error) {
+		return map[string]string{removed.ID: routing.AgentEndMemberRemoved}, errors.New("row lookup failed")
+	}
+	f.hub.sweepProjectAccess(f.ctx)
+	waitRowEnded(t, f, removed.ID)
+	if row := f.row(removed.ID); row.EndReason != routing.AgentEndMemberRemoved {
+		t.Fatalf("session ended %q, want member_removed", row.EndReason)
 	}
 }

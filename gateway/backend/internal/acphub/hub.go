@@ -226,7 +226,9 @@ type Deps struct {
 	// is no member of the live project any more, role_changed for a reader whose session
 	// still holds a writable key. The sweep ends the live ones with that reason: it
 	// catches a member change whose hook (Portal.SetFileProjectMemberHook) did not end the
-	// session, for example a failed lookup or a gateway restart in between. nil: no sweep.
+	// session, for example a failed lookup or a gateway restart in between. A non-nil error
+	// may come with the map of the rows that were decided; the sweep ends those and logs it.
+	// nil: no sweep.
 	ProjectAccessLost func(ctx context.Context) (map[string]string, error)
 	Now               func() time.Time
 	// After is time.After; tests replace it to drive the timers.

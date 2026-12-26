@@ -757,3 +757,78 @@ func TestSweepHardDeletesProjectsPastThePurgeWindow(t *testing.T) {
 		t.Fatal("the state area of the hard-deleted project's chat was not orphaned")
 	}
 }
+
+// failingChatMeta fails ChatMetaByID for one chat id with a non-NotFound error.
+type failingChatMeta struct {
+	ChatStore
+	fail string
+}
+
+func (f failingChatMeta) ChatMetaByID(ctx context.Context, id string) (store.ChatMeta, error) {
+	if id == f.fail {
+		return store.ChatMeta{}, errors.New("meta read failed")
+	}
+	return f.ChatStore.ChatMetaByID(ctx, id)
+}
+
+// seedAgentSessions creates ready sessions ags_<i> for the given rows.
+func seedAgentSessions(t *testing.T, e *areaEnv, tplID string, rows []routing.AgentSession) {
+	t.Helper()
+	for i, s := range rows {
+		s.ID = fmt.Sprintf("ags_%032x", i)
+		s.TemplateID, s.Origin, s.CreatedAt, s.LastActivityAt = tplID, routing.AgentOriginACP, e.now, e.now
+		s.State = routing.AgentStateReady
+		if _, err := e.routes.CreateAgentSession(e.ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestProjectAccessLostSkipsFailedRow: one session whose chat cannot be read does
+// not hide the sessions that did lose their access; the decided rows come back
+// together with the error, so nothing ends on a guess and nothing is held back.
+func TestProjectAccessLostSkipsFailedRow(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	pid := e.project("usr_a", "Alpha", [2]string{"usr_b", FileProjectRoleWriter}, [2]string{"usr_c", FileProjectRoleWriter})
+	e.projectChat("chat_p", "usr_a", pid, true)
+	e.projectChat("chat_bad", "usr_a", pid, true)
+	seedAgentSessions(t, e, tpl.ID, []routing.AgentSession{
+		{ChatID: "chat_p", UserID: "usr_b"},
+		{ChatID: "chat_p", UserID: "usr_c"},
+		{ChatID: "chat_bad", UserID: "usr_b"},
+	})
+	for _, u := range []string{"usr_b", "usr_c"} {
+		if err := e.projects.RemoveFileProjectMember(e.ctx, pid, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.svc.chats = failingChatMeta{ChatStore: e.svc.chats, fail: "chat_bad"}
+	lost, err := e.svc.ProjectAccessLostAgentSessions(e.ctx)
+	want := map[string]string{
+		fmt.Sprintf("ags_%032x", 0): routing.AgentEndMemberRemoved,
+		fmt.Sprintf("ags_%032x", 1): routing.AgentEndMemberRemoved,
+	}
+	if err == nil || !maps.Equal(lost, want) {
+		t.Fatalf("lost = %v, err = %v; want %v and an error", lost, err, want)
+	}
+}
+
+// TestProjectMemberAgentSessionsSkipsFailedRow: the same for the member hook's
+// list: the sessions that were decided come back with the error.
+func TestProjectMemberAgentSessionsSkipsFailedRow(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	pid := e.project("usr_a", "Alpha", [2]string{"usr_b", FileProjectRoleWriter})
+	e.projectChat("chat_p", "usr_b", pid, true)
+	e.projectChat("chat_bad", "usr_b", pid, true)
+	seedAgentSessions(t, e, tpl.ID, []routing.AgentSession{
+		{ChatID: "chat_p", UserID: "usr_b"},
+		{ChatID: "chat_bad", UserID: "usr_b"},
+		{ChatID: "chat_p", UserID: "usr_b"},
+	})
+	e.svc.chats = failingChatMeta{ChatStore: e.svc.chats, fail: "chat_bad"}
+	ids, err := e.svc.ProjectMemberAgentSessions(e.ctx, pid, "usr_b")
+	want := []string{fmt.Sprintf("ags_%032x", 0), fmt.Sprintf("ags_%032x", 2)}
+	if err == nil || !slices.Equal(ids, want) {
+		t.Fatalf("ids = %v, err = %v; want %v and an error", ids, err, want)
+	}
+}
