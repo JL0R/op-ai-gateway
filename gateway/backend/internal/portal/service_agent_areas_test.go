@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
@@ -299,6 +300,71 @@ func TestProjectMemberAgentSessions(t *testing.T) {
 	ids, err := e.svc.ProjectMemberAgentSessions(e.ctx, pid, "usr_b")
 	if err != nil || !slices.Equal(ids, []string{fmt.Sprintf("ags_%032x", 0)}) {
 		t.Fatalf("sessions = %v, %v", ids, err)
+	}
+}
+
+// TestProjectAccessLostAgentSessions: the sweep's re-check names the active
+// sessions of a user who left the project (member_removed) and of a reader
+// whose session still holds a writable project key (role_changed), here after
+// member changes that bypassed the member hook. A reader with only a
+// read-only key, the owner, a personal chat and an ended session stay off
+// the list; a deleted project ends every session of its chats.
+func TestProjectAccessLostAgentSessions(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	pid := e.project("usr_a", "Alpha",
+		[2]string{"usr_b", FileProjectRoleWriter}, [2]string{"usr_c", FileProjectRoleWriter}, [2]string{"usr_d", FileProjectRoleReader})
+	other := e.project("usr_a", "Beta", [2]string{"usr_b", FileProjectRoleWriter})
+	e.projectChat("chat_p", "usr_a", pid, true)
+	e.projectChat("chat_q", "usr_a", other, true)
+	e.chat("chat_own", "usr_b")
+	area, err := e.svc.EnsureArea(e.ctx, AreaCaller{UserID: "usr_a"}, AreaOwnerProject, pid, AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := func(i int) string { return fmt.Sprintf("ags_%032x", i) }
+	for i, s := range []routing.AgentSession{
+		{ChatID: "chat_p", UserID: "usr_b"},                                 // 0: removed below
+		{ChatID: "chat_p", UserID: "usr_c"},                                 // 1: demoted below, holds rw
+		{ChatID: "chat_p", UserID: "usr_d"},                                 // 2: reader, holds ro
+		{ChatID: "chat_p", UserID: "usr_a"},                                 // 3: owner
+		{ChatID: "chat_own", UserID: "usr_b"},                               // 4: personal chat
+		{ChatID: "chat_p", UserID: "usr_b", State: routing.AgentStateEnded}, // 5: not running
+		{ChatID: "chat_q", UserID: "usr_b"},                                 // 6: project deleted below
+	} {
+		s.ID = id(i)
+		s.TemplateID, s.Origin, s.CreatedAt, s.LastActivityAt = tpl.ID, routing.AgentOriginACP, e.now, e.now
+		if s.State == "" {
+			s.State = routing.AgentStateReady
+		}
+		if _, err := e.routes.CreateAgentSession(e.ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, access := range map[int]string{1: AreaAccessRW, 2: AreaAccessRO, 3: AreaAccessRW} {
+		if _, _, err := e.svc.agentSessionSecret(e.ctx, area.ID, agentSessionAreaPrincipal(id(i)), access); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lost, err := e.svc.ProjectAccessLostAgentSessions(e.ctx)
+	if err != nil || len(lost) != 0 {
+		t.Fatalf("before any change: %v, %v", lost, err)
+	}
+	// The changes bypass the service, so no member hook ran.
+	if err := e.projects.RemoveFileProjectMember(e.ctx, pid, "usr_b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.projects.SetFileProjectMember(e.ctx, store.FileProjectMember{ProjectID: pid, UserID: "usr_c", Role: FileProjectRoleReader, JoinedAt: e.now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.projects.SoftDeleteFileProject(e.ctx, other, e.now); err != nil {
+		t.Fatal(err)
+	}
+	lost, err = e.svc.ProjectAccessLostAgentSessions(e.ctx)
+	want := map[string]string{
+		id(0): routing.AgentEndMemberRemoved, id(1): routing.AgentEndRoleChanged, id(6): routing.AgentEndMemberRemoved,
+	}
+	if err != nil || !maps.Equal(lost, want) {
+		t.Fatalf("lost = %v, %v; want %v", lost, err, want)
 	}
 }
 

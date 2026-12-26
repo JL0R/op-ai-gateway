@@ -375,6 +375,7 @@ type API interface {
 	AgentSessionsWithAreaKeys(context.Context) ([]string, error)
 	AgentSessionHasStateArea(context.Context, string, string) (bool, error)
 	ProjectMemberAgentSessions(context.Context, string, string) ([]string, error)
+	ProjectAccessLostAgentSessions(context.Context) (map[string]string, error)
 	MintRunToken(context.Context, routing.AgentSession, time.Duration) (string, error)
 	RunTokenPlain(context.Context, string) (string, error)
 	RevokeRunToken(context.Context, string) error

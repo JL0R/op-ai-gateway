@@ -570,3 +570,80 @@ func (s *Service) ProjectMemberAgentSessions(ctx context.Context, projectID, use
 	sort.Strings(out)
 	return out, nil
 }
+
+// ProjectAccessLostAgentSessions lists, by id with the end reason, the active
+// agent sessions bound to a project chat whose user lost the access the
+// session's area keys were minted with: routing.AgentEndMemberRemoved when the
+// user may not read the chat any more (no member of the live project, or the
+// project is gone), routing.AgentEndRoleChanged when the user may still read
+// but not write it while the session holds a writable key of one of the
+// project's areas. It is the acphub sweep's re-check of the member hook
+// (SetFileProjectMemberHook), which ends those sessions at the change but
+// does not retry a failed end. A chat that is gone is left to the other
+// sweeps; a lookup that fails is an error, so nothing ends on a guess.
+func (s *Service) ProjectAccessLostAgentSessions(ctx context.Context) (map[string]string, error) {
+	if s.routes == nil || s.chats == nil || s.fileProjects == nil {
+		return nil, nil
+	}
+	rows, err := s.routes.ActiveAgentSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, row := range rows {
+		if row.ChatID == "" {
+			continue
+		}
+		meta, err := s.chats.ChatMetaByID(ctx, row.ChatID)
+		if errors.Is(err, storeerr.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if meta.ProjectID == "" {
+			continue
+		}
+		read, write, err := s.chatAccess(ctx, row.UserID, meta)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case !read:
+			out[row.ID] = routing.AgentEndMemberRemoved
+		case !write:
+			rw, err := s.holdsProjectWriteKey(ctx, meta.ProjectID, agentSessionAreaPrincipal(row.ID))
+			if err != nil {
+				return nil, err
+			}
+			if rw {
+				out[row.ID] = routing.AgentEndRoleChanged
+			}
+		}
+	}
+	return out, nil
+}
+
+// holdsProjectWriteKey reports whether principal holds a writable secret of
+// one of project projectID's live areas.
+func (s *Service) holdsProjectWriteKey(ctx context.Context, projectID, principal string) (bool, error) {
+	if s.fileAreas == nil {
+		return false, nil
+	}
+	areas, err := s.fileAreas.FileAreasByOwner(ctx, AreaOwnerProject, projectID)
+	if err != nil {
+		return false, err
+	}
+	for _, a := range areas {
+		secrets, err := s.fileAreas.FileAreaSecrets(ctx, a.ID)
+		if err != nil {
+			return false, err
+		}
+		for _, sec := range secrets {
+			if sec.Principal == principal && sec.Access == AreaAccessRW {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}

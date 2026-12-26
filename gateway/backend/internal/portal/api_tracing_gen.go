@@ -3431,6 +3431,18 @@ func (_d *APIWithTracing) ProbeEdgeTLS(ctx context.Context) (e1 EdgeProbeDTO, er
 	return _d.API.ProbeEdgeTLS(ctx)
 }
 
+func (_d *APIWithTracing) ProjectAccessLostAgentSessions(ctx context.Context) (m1 map[string]string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ProjectAccessLostAgentSessions")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ProjectAccessLostAgentSessions(ctx)
+}
+
 func (_d *APIWithTracing) ProjectCandidates(ctx context.Context, t1 auth.Token, s1 string) (ua1 []UserRefDTO, ga1 []GroupRefDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ProjectCandidates")
 	defer span.End()

@@ -220,7 +220,15 @@ type Deps struct {
 	// AreaKeySessions lists the ids of the sessions that still hold area keys
 	// (portal.AgentSessionsWithAreaKeys), for the area-key sweep. nil: no sweep.
 	AreaKeySessions func(ctx context.Context) ([]string, error)
-	Now             func() time.Time
+	// ProjectAccessLost lists, by session id with the end reason, the active sessions
+	// bound to a project chat whose user lost the access the session's area keys were
+	// minted with (portal.ProjectAccessLostAgentSessions): member_removed for a user who
+	// is no member of the live project any more, role_changed for a reader whose session
+	// still holds a writable key. The sweep ends the live ones with that reason: it
+	// catches a member change whose hook (Portal.SetFileProjectMemberHook) did not end the
+	// session, for example a failed lookup or a gateway restart in between. nil: no sweep.
+	ProjectAccessLost func(ctx context.Context) (map[string]string, error)
+	Now               func() time.Time
 	// After is time.After; tests replace it to drive the timers.
 	After  func(d time.Duration) <-chan time.Time
 	Logger *slog.Logger
@@ -288,6 +296,8 @@ type Hub struct {
 	// area-key sweeps.
 	areaHolds    map[string]areaHold
 	areaSweeping atomic.Bool
+	// accessSweeping guards against overlapping project access sweeps.
+	accessSweeping atomic.Bool
 	// life ends when Run returns: the live sessions' recovery loops stop with it.
 	life    context.Context
 	endLife context.CancelFunc
@@ -331,6 +341,7 @@ func (h *Hub) Run(ctx context.Context) {
 		case <-h.d.After(sweepInterval):
 			h.sweep(ctx)
 			h.goSweepAreaKeys(ctx)
+			h.goSweepProjectAccess(ctx)
 		}
 	}
 }
