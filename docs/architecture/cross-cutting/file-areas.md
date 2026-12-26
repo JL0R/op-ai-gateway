@@ -1127,7 +1127,11 @@ entry whose local mode and owner are what a materialization would give anyway (`
 without a push; every other entry (a `0600` key, a `0700` directory, a file the entrypoint chowned) is pushed
 once, as a metadata-only put that reuses the entry's chunks and reads no content. A pulled entry without them (an
 older writer's) is materialized with those defaults and adopted the same way, so the image's user given after the
-pull is not pushed back. **The volume's root directory** (the mount point itself) keeps no mode or owner: the
+pull is not pushed back. The owner half waits for the image's user: a push before the start learns it (a start
+that fails between the pull and the container create still pushes when it closes the volume) neither adopts nor
+pushes the owner of an entry that records none, and settles only its mode. A directory the copy makes gets
+`0755` (or its own mode) whatever the agent's umask, as a file gets its mode, so a host's umask never reaches the
+area. **The volume's root directory** (the mount point itself) keeps no mode or owner: the
 area has no entry for `/`, the mirror skips it, `vol/` is made `0755` and the start chowns it to the image's
 numeric `User` like any entry without an owner. The ServerAgent must run as root or hold
 `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER`; without them it does not declare

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -424,5 +425,105 @@ func TestKeepOwnersBackfillsAnOlderIndex(t *testing.T) {
 	}
 	if res := mustPush(t, c); res.Pushed != 0 {
 		t.Fatalf("a second push pushed %d entries", res.Pushed)
+	}
+}
+
+// Until the fallback owner is known (SetFallbackOwner, which the volume
+// runtime calls only once the container exists), a scan neither adopts nor
+// backfills the owner of an entry that records none: a push on a failed
+// start would otherwise pin the agent's own owner, or push every entry the
+// image's user owns. The mode half follows its own rule meanwhile.
+func TestKeepOwnersLeavesOwnersAloneUntilTheFallbackIsKnown(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("chown needs root")
+	}
+	st := newStore(t)
+	dir := t.TempDir()
+	old := openCopyIn(t, st, dir, nil)
+	for p, mode := range map[string]fs.FileMode{"/image.txt": 0o644, "/secret.txt": 0o600, "/pg.txt": 0o644} {
+		writeLocal(t, dir, p, p)
+		chmodLocal(t, dir, p, mode)
+	}
+	for p, o := range map[string]Owner{"/image.txt": {4242, 4343}, "/secret.txt": {4242, 4343}, "/pg.txt": {999, 999}} {
+		if err := os.Lchown(workPath(dir, p), o.UID, o.GID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustPush(t, old)
+	if err := old.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st.put(t, "/new.txt", []byte("new")) // pulled without an owner
+	before := st.tree(t)
+
+	c := openCopyIn(t, st, dir, func(s *Spec) { s.KeepModes, s.KeepOwners = true, true })
+	mustPull(t, c)
+	// A failed start: the copy is pushed before the image's user is known.
+	if res := mustPush(t, c); res.Pushed != 1 {
+		t.Fatalf("a push before the fallback owner pushed %d entries, want only /secret.txt's mode", res.Pushed)
+	}
+	tr := st.tree(t)
+	if n := tr.Nodes["/secret.txt"]; !modeIs(n.Mode, 0o600) || n.UID != nil || n.GID != nil {
+		t.Fatalf("/secret.txt backfilled as %s %v:%v, want 0600 without an owner", modeStr(n.Mode), n.UID, n.GID)
+	}
+	for _, p := range []string{"/image.txt", "/pg.txt", "/new.txt"} {
+		if tr.Nodes[p].VersionID != before.Nodes[p].VersionID {
+			t.Fatalf("%s was pushed before the fallback owner was known", p)
+		}
+	}
+
+	// The next start: the image's user is known, and the runtime chowns
+	// what the area gives no owner to it.
+	c.SetFallbackOwner(&Owner{UID: 4242, GID: 4343})
+	if err := os.Lchown(workPath(dir, "/new.txt"), 4242, 4343); err != nil {
+		t.Fatal(err)
+	}
+	if res := mustPush(t, c); res.Pushed != 1 {
+		t.Fatalf("the push after the fallback owner pushed %d entries, want /pg.txt", res.Pushed)
+	}
+	tr = st.tree(t)
+	if n := tr.Nodes["/pg.txt"]; !sameID(n.UID, idPtr(999)) || !sameID(n.GID, idPtr(999)) {
+		t.Fatalf("/pg.txt backfilled with owner %v:%v, want 999:999", n.UID, n.GID)
+	}
+	for _, p := range []string{"/image.txt", "/new.txt"} {
+		if tr.Nodes[p].VersionID != before.Nodes[p].VersionID {
+			t.Fatalf("%s, owned by the image's user, was pushed", p)
+		}
+	}
+	if res := mustPush(t, c); res.Pushed != 0 {
+		t.Fatalf("a third push pushed %d entries", res.Pushed)
+	}
+}
+
+// A KeepModes copy gives every directory it makes its mode, 0755 where the
+// area holds none, whatever the agent's umask: otherwise a pull under umask
+// 077 would make them 0700 and push that host's umask into the area.
+func TestKeepModesDirectoriesIgnoreTheUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	t.Cleanup(func() { syscall.Umask(old) })
+	st := newStore(t)
+	st.put(t, "/d/f.txt", []byte("f"))
+	st.put(t, "/gone/old.txt", []byte("old"))
+	c, dir := openCopy(t, st, keepModes)
+	mustPull(t, c)
+	for p, want := range map[string]uint32{"/d": 0o755, "/d/f.txt": 0o644, "/gone": 0o755} {
+		if got := modeOf(t, dir, p); got != want {
+			t.Errorf("%s materialized as %o under umask 077, want %o", p, got, want)
+		}
+	}
+	if res := mustPush(t, c); res.Pushed != 0 {
+		t.Fatalf("a freshly pulled copy pushed %d entries under umask 077", res.Pushed)
+	}
+	// A directory remade for a push keeps 0755 too.
+	if err := os.RemoveAll(workPath(dir, "/gone")); err != nil {
+		t.Fatal(err)
+	}
+	st.put(t, "/gone/new.txt", []byte("new")) // not pulled yet
+	mustPush(t, c)
+	if got := modeOf(t, dir, "/gone"); got != 0o755 {
+		t.Fatalf("a remade directory has mode %o under umask 077, want 0755", got)
+	}
+	if n := st.tree(t).Nodes["/gone"]; n.Mode != nil {
+		t.Fatalf("the remade directory pushed mode %s", modeStr(n.Mode))
 	}
 }

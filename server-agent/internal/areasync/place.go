@@ -257,7 +257,7 @@ func (c *Copy) placeOnce(rel, tmp string) error {
 	if tmp != "" {
 		return c.placeNoReplace(tmp, rel)
 	}
-	err := c.work.Mkdir(rel, 0o755)
+	err := c.mkdir(rel)
 	if err == nil {
 		c.own(rel)
 		c.markDirty(filepath.Dir(rel))

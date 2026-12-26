@@ -155,7 +155,9 @@ const (
 // fallback owner) are recorded in b: an upgraded working copy does not push
 // every entry. Any other value is metaBackfill, a change pushed once so the
 // area learns it; b is left alone then. l must be unchanged against b
-// otherwise.
+// otherwise. The owner is settled only once the fallback owner is known
+// (SetFallbackOwner): before that, the agent's own owner of a freshly
+// pulled tree is no evidence of what the workload sees (ADR-191).
 func (c *Copy) adoptMeta(l *localNode, b *indexEntry) int {
 	if !c.keepModes() || l.Type == areaclient.TypeSymlink {
 		return metaKept
@@ -168,7 +170,7 @@ func (c *Copy) adoptMeta(l *localNode, b *indexEntry) int {
 		m := l.Mode
 		adopt.Mode = &m
 	}
-	if c.keepOwners() && l.HasOwner && (adopt.UID == nil || adopt.GID == nil) {
+	if c.keepOwners() && c.fallbackKnown && l.HasOwner && !ownerRecorded(&adopt) {
 		if l.Owner != c.fallbackOwner() {
 			return metaBackfill
 		}
@@ -194,16 +196,37 @@ func (c *Copy) defaultMode(l *localNode) uint32 {
 // SetFallbackOwner sets the owner an entry without one has in the working
 // tree: the volume runtime's image user, given after the pull (a GID of -1
 // keeps the group the agent created it with); nil is the agent's own. A scan
-// adopts an older entry owned by it instead of pushing its owner.
+// adopts an older entry owned by it instead of pushing its owner. Until it
+// is called, a scan or push leaves the owner of an entry that records none
+// alone (adoptMeta, pushesOwner).
 func (c *Copy) SetFallbackOwner(o *Owner) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.fallbackKnown = true
 	if o == nil {
 		c.fallback = nil
 		return
 	}
 	cp := *o
 	c.fallback = &cp
+}
+
+// ownerRecorded reports whether b records a whole owner.
+func ownerRecorded(b *indexEntry) bool { return b.UID != nil && b.GID != nil }
+
+// pushesOwner reports whether a put of the local l at p carries l's owner:
+// in a KeepOwners copy it does, except for an entry whose base records no
+// owner while the fallback owner is not known yet (adoptMeta leaves that
+// owner alone, and so does the push).
+func (c *Copy) pushesOwner(p string, l *localNode) bool {
+	if !c.keepOwners() || !l.HasOwner {
+		return false
+	}
+	if c.fallbackKnown {
+		return true
+	}
+	b, ok := c.index[p]
+	return !ok || ownerRecorded(&b)
 }
 
 // fallbackOwner is the owner of an entry without one (SetFallbackOwner),

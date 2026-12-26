@@ -140,7 +140,8 @@ type Spec struct {
 	KeepModes bool
 	// KeepOwners, with KeepModes, keeps the numeric owner (uid and gid) of
 	// every file and directory the same way; the default an older entry is
-	// adopted with is the fallback owner (SetFallbackOwner). Set it only
+	// adopted with is the fallback owner (SetFallbackOwner); until that is
+	// set, such an entry's owner is neither adopted nor pushed. Set it only
 	// where the agent may chown (root or CAP_CHOWN): a pulled owner is
 	// applied best effort.
 	KeepOwners bool
@@ -226,8 +227,10 @@ type Copy struct {
 	// once made writable; all are given mode 0555 again at its end.
 	unlocked map[string]bool
 	// fallback is the owner an entry without one has in the working tree
-	// (SetFallbackOwner; nil: the agent's own).
-	fallback *Owner
+	// (SetFallbackOwner; nil: the agent's own). fallbackKnown is whether it
+	// was set: until then a scan leaves the owner of such an entry alone.
+	fallback      *Owner
+	fallbackKnown bool
 	// dirMetas are the directories a pass materialized whose remote node
 	// carries a mode or owner, set at its end (setDirMetas).
 	dirMetas map[string]areaclient.Node
@@ -603,6 +606,21 @@ func (c *Copy) loadIgnorer() {
 		data = nil
 	}
 	c.ign.Store(newIgnorerWith(data, c.spec.Exclude, !c.spec.NoDefaultIgnores))
+}
+
+// mkdir makes the directory rel (an os.Root name) of the working tree. A
+// KeepModes copy gives it 0755 whatever the umask, as writeFile gives a file
+// its mode: under umask 077 it would be 0700, a mode the next scan pushes
+// into the area. The area's own mode, if it holds one, follows at the end
+// of the pass (setDirMetas) or right away (restoreDir).
+func (c *Copy) mkdir(rel string) error {
+	if err := c.work.Mkdir(rel, 0o755); err != nil {
+		return err
+	}
+	if c.keepModes() {
+		_ = chmodDir(c.work, rel, 0o755)
+	}
+	return nil
 }
 
 // own gives the working-tree entry rel the copy's Owner (best effort).

@@ -290,6 +290,9 @@ type pushOp struct {
 	ids        []string
 	sizes      []int64
 	entry      areaclient.Entry
+	// area is the area's node a metadata-only put reuses the content of
+	// (chunks, sizes and size; metaOnly).
+	area *areaclient.Node
 }
 
 // pushChanges pushes the changed paths: the chunks the server lacks, then
@@ -419,7 +422,7 @@ func (c *Copy) restoreDir(p string) error {
 		return err
 	}
 	rel, _ := hostRel(p)
-	if err := c.work.Mkdir(rel, 0o755); err != nil {
+	if err := c.mkdir(rel); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return nil
 		}
@@ -491,7 +494,7 @@ func (c *Copy) chunkOps(ops []*pushOp) (_ []*pushOp, all []string, skipped int) 
 		if n, ok := c.metaOnly(op); ok {
 			// Only the mode or owner changed: the area's chunks are the
 			// content, nothing is read or uploaded.
-			op.ids, op.sizes = slices.Clone(n.Chunks), slices.Clone(n.Sizes)
+			op.ids, op.sizes, op.area = slices.Clone(n.Chunks), slices.Clone(n.Sizes), &n
 			kept = append(kept, op)
 			continue
 		}
@@ -683,10 +686,13 @@ func (c *Copy) wireNode(op *pushOp) areaclient.Node {
 	if c.keepModes() && l.Type != areaclient.TypeSymlink {
 		m := l.Mode
 		n.Mode = &m
-		if c.keepOwners() && l.HasOwner {
+		if c.pushesOwner(op.path, l) {
 			uid, gid := l.Owner.UID, l.Owner.GID
 			n.UID, n.GID = &uid, &gid
 		}
+	}
+	if a := op.area; a != nil {
+		n.Size = a.Size // a metadata-only put: the area's content, whole
 	}
 	return n
 }
@@ -750,7 +756,11 @@ func (c *Copy) recordPushed(batch []*pushOp) {
 			Type: l.Type, FileID: op.entry.FileID, VersionID: op.entry.NewVersionID,
 			Size: l.Size, MTimeNS: l.MTimeNS, Exec: l.Exec, Target: l.Target, Chunks: op.ids,
 		}
+		owner := c.pushesOwner(op.path, l) // before b replaces the base
 		c.setMeta(&b, nil, l)
+		if !owner {
+			b.UID, b.GID = nil, nil
+		}
 		c.index[op.path] = b
 	}
 }

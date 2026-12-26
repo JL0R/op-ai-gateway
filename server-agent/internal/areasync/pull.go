@@ -703,7 +703,7 @@ func (c *Copy) mkdirParents(p string) error {
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			c.unlockDir(parentOf(d))
-			if err := c.work.Mkdir(rel, 0o755); err != nil {
+			if err := c.mkdir(rel); err != nil {
 				return err
 			}
 			c.own(rel)

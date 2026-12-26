@@ -19098,10 +19098,14 @@ another uid broke after its first restore or move (#556).
   entry without them) whose local values are the defaults a materialization gives (`0644`/`0755`, `0755` for a
   directory, the fallback owner) adopts them at the next scan without a push; any other entry is pushed once, as a
   metadata-only put that reuses the area's chunks and reads no content. A chmod or chown alone is pushed the same
-  way.
+  way. Directories the engine makes are given `0755` (or their own mode) explicitly, so the agent's umask is
+  never mistaken for a non-default mode.
 - **The image's user is the fallback.** At a start, entries whose area entry has an owner keep it, the others are
   chowned to the image's numeric `User` as before; the volume runtime hands that owner to the copy
-  (`SetFallbackOwner`, the agent's own user without one) after the pull.
+  (`SetFallbackOwner`, the agent's own user without one) after the pull. Until it is set the owner of an entry
+  that records none is neither adopted nor pushed (only its mode is settled): a start that fails before the
+  container exists still pushes when it closes the volume, and the agent's own owner of the freshly pulled tree
+  would otherwise be recorded, or every entry the image's user owns pushed.
 - **The root directory is out.** The area has no entry for `/`, so the volume's mount point keeps no mode or owner
   (`0755`, the image's user); a reserved record for it was left out.
 - **The gateway carries them.** An in-place restore and `CopyAt` (restore into a new volume) keep the fields, and a
