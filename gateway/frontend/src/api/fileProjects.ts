@@ -84,11 +84,13 @@ export function fileProjectsApi(fetcher: Fetcher) {
         `${projectPath(id)}/storage-servers`,
       ).then((r) => r.data),
     // Owner only: the users from shared groups and projects, by name; q filters by name.
-    fileProjectCandidates: (id: string, q = '') =>
-      request<{ data: FileProjectCandidate[] }>(
+    fileProjectCandidates: (id: string, q = '') => {
+      const query = q ? `?q=${encodeURIComponent(q)}` : '';
+      return request<{ data: FileProjectCandidate[] }>(
         fetcher,
-        `${projectPath(id)}/candidates${q ? `?q=${encodeURIComponent(q)}` : ''}`,
-      ).then((r) => r.data),
+        `${projectPath(id)}/candidates${query}`,
+      ).then((r) => r.data);
+    },
     fileProjectAreas: (id: string) =>
       request<{ data: FileProjectArea[] }>(fetcher, `${projectPath(id)}/areas`).then((r) => r.data),
     addFileProjectMember: (id: string, userId: string, role: FileProjectRole) =>

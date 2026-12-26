@@ -13,6 +13,11 @@ import type { FileNode, FileRoot } from '../../api';
 import type { Translation } from '../shared/types';
 import { baseName, parentPath } from './filePaths';
 
+// The open/closed marker of a directory row.
+function DirChevron({ open }: Readonly<{ open: boolean }>) {
+  return open ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />;
+}
+
 function dirNode(path: string): FileNode {
   return { path, type: 'dir', size: 0, mtime: '', exec: false, version: '' };
 }
@@ -85,15 +90,7 @@ export function FileTree({
             onClick={() => onSelect(node)}
             sx={{ display: 'flex', gap: 0.5, py: 0.25, textAlign: 'left', flex: 1, minWidth: 0 }}
           >
-            {isDir ? (
-              open ? (
-                <ChevronDown size={14} aria-hidden />
-              ) : (
-                <ChevronRight size={14} aria-hidden />
-              )
-            ) : (
-              <Box sx={{ width: 14 }} />
-            )}
+            {isDir ? <DirChevron open={open} /> : <Box sx={{ width: 14 }} />}
             {isDir ? <Folder size={14} aria-hidden /> : <FileIcon size={14} aria-hidden />}
             <Typography variant="body2" noWrap>
               {label}

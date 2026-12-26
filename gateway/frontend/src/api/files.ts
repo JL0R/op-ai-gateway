@@ -121,7 +121,7 @@ export interface FileRestoreResult {
 
 // chatId scopes the chat-bound roots (/chat, /project/<name>/chat); it is left
 // out for a path of an account-wide root.
-type ChatScope = { chatId?: string | undefined };
+type ChatScope = { chatId?: string };
 
 const FILES = '/api/portal/files';
 

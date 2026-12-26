@@ -764,6 +764,16 @@ function turnUserOf(content: unknown): string {
   return typeof id === 'string' ? id : '';
 }
 
+// A re-read chat list: data, plus the active chat of prev when the answer misses it.
+function withActiveChat(
+  data: ChatSummary[],
+  prev: ChatSummary[],
+  activeId: string | null,
+): ChatSummary[] {
+  const keep = prev.filter((chat) => chat.id === activeId && !data.some((d) => d.id === activeId));
+  return byNewest([...data, ...keep]);
+}
+
 export function ChatStoreProvider({
   api,
   models,
@@ -1602,13 +1612,10 @@ export function ChatStoreProvider({
   // of its next save. Kept apart from the chat list so a run's commit adopted by the engine
   // moves it too, and only for shared chats (a personal chat's save names no base).
   const sharedBaseRef = useRef(new Map<string, string>());
-  const rememberBase = useCallback(
-    (chat: { id: string; updated_at: string; shared?: boolean | undefined }) => {
-      if (chat.shared) sharedBaseRef.current.set(chat.id, chat.updated_at);
-      else sharedBaseRef.current.delete(chat.id);
-    },
-    [],
-  );
+  const rememberBase = useCallback((chat: { id: string; updated_at: string; shared?: boolean }) => {
+    if (chat.shared) sharedBaseRef.current.set(chat.id, chat.updated_at);
+    else sharedBaseRef.current.delete(chat.id);
+  }, []);
   // A 409 chat.stale is answered by reloading the chat; the handler needs activateChat, which
   // is defined further down, so it is wired through this ref.
   const staleHandlerRef = useRef<(chatId: string) => void>(() => {});
@@ -3325,13 +3332,7 @@ export function ChatStoreProvider({
       .then((list) => {
         const data = Array.isArray(list?.data) ? list.data : [];
         if (data.length === 0) return;
-        setChats((prev) => {
-          const activeId = activeChatIdRef.current;
-          const keep = prev.filter(
-            (chat) => chat.id === activeId && !data.some((d) => d.id === activeId),
-          );
-          return byNewest([...data, ...keep]);
-        });
+        setChats((prev) => withActiveChat(data, prev, activeChatIdRef.current));
       })
       .catch(() => {
         /* best-effort: the list stays as it is */

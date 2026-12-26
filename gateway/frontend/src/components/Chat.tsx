@@ -251,7 +251,7 @@ export function Chat({
   t: Translation;
   // The file panel's api; given only while the files module is on, which is what
   // shows the panel and its toggle.
-  filesApi?: FilePanelApi | undefined;
+  filesApi?: FilePanelApi;
 }>) {
   const c = useChatStore();
   // The live speech bubble's Mute and tail-Stop, for the active chat: stable references (the

@@ -69,6 +69,14 @@ function roleLabel(t: Translation, role: string): string {
   return t.fileProjectRoleReader;
 }
 
+// Who started a shared chat: the creator's name, a note for a creator who has left the
+// project, or nothing (a personal chat).
+function chatCreatorLabel(t: Translation, chat: ChatSummary): string {
+  if (chat.creator_name) return t.fileProjectChatBy(chat.creator_name);
+  if (chat.former_member) return t.fileProjectChatFormerMember;
+  return '';
+}
+
 function RoleSelect({
   t,
   id,
@@ -216,7 +224,7 @@ export function FileProjectDetail({
   const sharedChats = chats.filter((chat) => chat.shared);
   const assignable = chats.filter((chat) => chat.can_write !== false);
   const members = project.members;
-  const selfMember = members.find((m) => m.user_id === userId);
+  const isSelfMember = members.some((m) => m.user_id === userId);
 
   function submitAddMember(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -329,7 +337,7 @@ export function FileProjectDetail({
         title={project.name}
         subtitle={`${t.fileProjectRoleLabel}: ${roleLabel(t, project.role)}`}
         action={
-          selfMember ? (
+          isSelfMember ? (
             <Button type="button" variant="outlined" onClick={() => setConfirm('leave')}>
               {t.fileProjectLeave}
             </Button>
@@ -755,13 +763,7 @@ export function FileProjectDetail({
                 {sharedChats.map((chat) => (
                   <TableRow key={chat.id}>
                     <TableCell>{chat.title.trim() || t.fileProjectChatUntitled}</TableCell>
-                    <TableCell>
-                      {chat.creator_name
-                        ? t.fileProjectChatBy(chat.creator_name)
-                        : chat.former_member
-                          ? t.fileProjectChatFormerMember
-                          : ''}
-                    </TableCell>
+                    <TableCell>{chatCreatorLabel(t, chat)}</TableCell>
                     <TableCell align="right">
                       <Button
                         type="button"

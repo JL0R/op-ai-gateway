@@ -219,7 +219,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await act(async () => {
         vi.advanceTimersByTime(READ_ALONG_POLL_MS);
       });
-      expect(api.activeChatRuns.mock.calls.length).toBe(polled + 1);
+      expect(api.activeChatRuns.mock.calls).toHaveLength(polled + 1);
 
       // A writer's run starts: it is followed through its events.
       api.activeChatRuns.mockResolvedValue({
@@ -241,7 +241,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await act(async () => {
         vi.advanceTimersByTime(READ_ALONG_POLL_MS * 3);
       });
-      expect(api.activeChatRuns.mock.calls.length).toBe(stopped);
+      expect(api.activeChatRuns.mock.calls).toHaveLength(stopped);
     });
 
     it('follows another member’s run in a shared chat the caller can write', async () => {
@@ -270,7 +270,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await act(async () => {
         vi.advanceTimersByTime(READ_ALONG_POLL_MS * 2);
       });
-      expect(api.activeChatRuns.mock.calls.length).toBe(before);
+      expect(api.activeChatRuns.mock.calls).toHaveLength(before);
     });
 
     describe('who may answer tool approvals', () => {
@@ -362,7 +362,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await act(async () => {
         vi.advanceTimersByTime(READ_ALONG_POLL_MS * 3);
       });
-      expect(api.activeChatRuns.mock.calls.length).toBe(before);
+      expect(api.activeChatRuns.mock.calls).toHaveLength(before);
       visibility.mockRestore();
     });
 

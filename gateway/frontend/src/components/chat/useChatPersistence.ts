@@ -154,7 +154,7 @@ export function useChatPersistence(
   // (remember), and a 409 chat.stale hands the chat to onStale, which reloads it.
   shared: {
     baseOf: (chatId: string) => string | undefined;
-    remember: (chat: { id: string; updated_at: string; shared?: boolean | undefined }) => void;
+    remember: (chat: { id: string; updated_at: string; shared?: boolean }) => void;
     onStale: (chatId: string) => void;
   },
 ): ChatPersistenceApi {

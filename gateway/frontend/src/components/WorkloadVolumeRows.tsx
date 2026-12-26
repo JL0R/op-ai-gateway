@@ -118,6 +118,14 @@ export function duplicateVolumeNames(rows: readonly VolumeRow[]): string[] {
   return duplicateNames(rows.map((r) => r.name));
 }
 
+// The helper text of a row's mount path: an invalid path first, then one nested in
+// (or around) an earlier row's.
+function mountPathHelperText(t: Translation, issues: VolumeIssues): string | undefined {
+  if (issues.mountPath) return t.workloadVolumePathInvalid;
+  if (issues.nested) return t.workloadVolumePathNested;
+  return undefined;
+}
+
 // The volume list of a container definition: name, mount path, pause,
 // pre_snapshot (one Field per argument) and the snapshot interval.
 export function WorkloadVolumeRows({
@@ -164,13 +172,7 @@ export function WorkloadVolumeRows({
               value={row.mountPath}
               onChange={(e) => update(index, { mountPath: e.target.value })}
               error={issues[index].mountPath || issues[index].nested}
-              helperText={
-                issues[index].mountPath
-                  ? t.workloadVolumePathInvalid
-                  : issues[index].nested
-                    ? t.workloadVolumePathNested
-                    : undefined
-              }
+              helperText={mountPathHelperText(t, issues[index])}
               sx={{ flex: 1, minWidth: 220 }}
             />
             <Field
