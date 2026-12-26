@@ -261,6 +261,8 @@ func (c *Copy) applyRemote(ctx context.Context, paths []string) error {
 	defer c.relockDirs()
 	defer c.settleAsides()
 	defer c.self.begin(appliedNames(paths))()
+	defer func() { c.folded = nil }()
+	c.pruneTwins()
 	var dels, puts []string
 	for _, p := range paths {
 		if _, ok := c.tree.Nodes[p]; ok {
@@ -273,7 +275,7 @@ func (c *Copy) applyRemote(ctx context.Context, paths []string) error {
 	ign := c.ign.Load()
 	for _, p := range dels {
 		if ign.ignored(p, c.index[p].Type == areaclient.TypeDir) {
-			delete(c.index, p) // the local output stays; it is no longer synced
+			c.unindex(p) // the local output stays; it is no longer synced
 			continue
 		}
 		c.applyDelete(p)
@@ -296,7 +298,7 @@ func (c *Copy) applyRemote(ctx context.Context, paths []string) error {
 // it is local work or ignored output).
 func (c *Copy) applyDelete(p string) {
 	b := c.index[p]
-	delete(c.index, p)
+	c.unindex(p)
 	delete(c.skippedPaths, p)
 	rel, ok := hostRel(p)
 	if !ok {
@@ -332,6 +334,10 @@ func (c *Copy) applyPut(ctx context.Context, p string) error {
 	r := c.tree.Nodes[p]
 	if _, ok := hostRel(p); !ok {
 		c.skip(p)
+		return nil
+	}
+	if c.caseTwin(p) {
+		c.skipTwin(p)
 		return nil
 	}
 	l, blocked, err := c.localAt(p)
@@ -455,6 +461,7 @@ func (c *Copy) adopt(p string, r areaclient.Node, l *localNode) {
 		Type: r.Type, FileID: r.FileID, VersionID: r.VersionID, Size: l.Size, MTimeNS: l.MTimeNS,
 		Exec: l.Exec, Target: r.Target, Chunks: r.Chunks,
 	}
+	c.noteFolded(p)
 }
 
 // materialize writes the remote node r at p, replacing the local l (nil

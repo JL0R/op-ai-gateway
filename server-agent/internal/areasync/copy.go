@@ -224,7 +224,19 @@ type Copy struct {
 	watchCount  atomic.Pointer[func() int]
 	watchAbsent atomic.Bool
 	watchLogged atomic.Bool
+
+	// foldsCase: the working tree's file system folds case (probed at
+	// Open; see casefold.go). folded is the pass's case-folded view of the
+	// placed paths (folded spelling -> path), built on first use, nil
+	// outside a remote apply.
+	foldsCase bool
+	folded    map[string]string
+	twins     map[string]bool // the skipped paths that are case twins
 }
+
+// testForceFoldsCase, set by tests, makes every copy opened treat its
+// working tree as case-folding.
+var testForceFoldsCase bool
 
 // Open opens (or creates) the working copy in dir: dir/work is the working
 // tree, dir/index.json the synced base of every path, dir/tmp staging for
@@ -265,6 +277,7 @@ func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
 		_ = base.Close()
 		return nil, err
 	}
+	c.foldsCase = testForceFoldsCase || probeFoldsCase(c.work)
 	c.ign.Store(newIgnorerWith(nil, s.Exclude, !s.NoDefaultIgnores))
 	c.loadIgnorer()
 	c.sweepLeftovers()

@@ -975,6 +975,19 @@ against `testdata/vectors.json`):
 - **Ignore rules.** A gitignore-subset `.opignore` plus the defaults `node_modules/`, `.venv/`, `target/`, `dist/`,
   `__pycache__/`, `.cache/` and the engine's own `.opclone-*`: ignored paths are never pushed, never
   materialized and never deleted by a pull.
+- **Case-insensitive hosts** (APFS by default on darwin, and Docker Desktop bind mounts inherit it). The area
+  is case-sensitive, a working tree there is not: it can hold only one of `/A.txt` and `/a.txt`, and placing both
+  used to make the next push delete one of them from the area. The engine probes the working tree when a copy
+  opens (a `.opsync-<hex>.tmp` file looked up under its upper-case name; a failed probe counts as folding) and on
+  a folding host keeps a case-folded view of the placed remote paths (each segment lower-cased). A remote path
+  whose folded spelling, or that of a directory above it, belongs to a placed path spelled differently is a **case
+  twin**: it is skipped (`sync.entry_skipped`, counted in `Skipped`), never materialized and never indexed, so no
+  push deletes it and no conflict copy is made. The first spelling placed keeps its place (within one pass the
+  first in byte order of the full path, so `/A.txt` before `/a.txt` and `/Src/...` before `/src/...`); when it goes
+  remotely, the next pull places the other one. A local entry without a base is never taken as the base of a
+  remote path spelled differently: its real name is read from its directory, the remote path is skipped and the
+  local one is pushed under its own name (`TestCaseTwinSkippedOnFoldingHost`, `TestCaseTwinDirectories`,
+  `TestCaseTwinResolvedWhenOneGoes`, `TestCaseTwinOfLocalFileIsNotItsBase`).
 - **Read-only copies never push** (0555 directories; the grace delete changes the mode first when it is not root, by directory descriptor like the engine's own chmod, so a link swapped in cannot redirect it).
 - **Sync state codes** reported per copy: `sync.storage_unavailable`, `sync.read_only`, `sync.quota_exceeded`,
   `sync.too_large`, `sync.stale` (a push that kept losing races, or a mark whose seq fell below a checkpoint
@@ -1242,6 +1255,12 @@ its volumes). An agent keeps reporting a container removed from the document, wh
 - **Two hosts cloning the same repository** into one shared area before either has synced produce a mixed `.git`
   ([§16](#16-agent-working-copies)).
 - **Darwin ServerAgents have no change watcher** in live mode: a local edit reaches the area with the 60 s rescan.
+- **A case-insensitive working copy holds one of two case twins** ([§16](#16-agent-working-copies)): the other is
+  skipped (`sync.entry_skipped`) and is not visible to the workload until the placed one goes. The folded view
+  lower-cases each segment (`strings.ToLower`); it is not full Unicode case folding, and darwin's Unicode
+  normalization (NFC and NFD spellings name one file) is not folded at all. A pair the file system folds and
+  `strings.ToLower` does not is caught only by the real-name check, that is while the placed spelling is on disk
+  (`TestNormalizationTwinCaughtByRealName`).
 - **inotify limits are shared by every process of the agent's user** (`max_user_watches`, `max_user_instances`, 128 by
   default, one instance per live copy). When they run out, live copies report `sync.watch_limited` and fall back to
   the 60 s rescan for the unwatched directories; raise the sysctl to restore the 200 ms latency.
