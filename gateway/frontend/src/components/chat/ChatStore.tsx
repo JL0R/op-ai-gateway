@@ -1802,7 +1802,10 @@ export function ChatStoreProvider({
       // by the next save). A freshly loaded chat has had no toggle yet in this tab.
       setMcpServerIds(mcpServerIdsFrom(doc.settings.mcp_server_ids));
       setToolsAlwaysAllow(
-        alwaysAllowFor((chat.content as { settings?: unknown } | null)?.settings, userIdRef.current),
+        alwaysAllowFor(
+          (chat.content as { settings?: unknown } | null)?.settings,
+          userIdRef.current,
+        ),
       );
       toolsAlwaysAllowTouchedRef.current = false;
       // The thread's pinned kind, like every other setting: seeded from the
