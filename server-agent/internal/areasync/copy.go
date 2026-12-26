@@ -287,6 +287,20 @@ func (c *Copy) State() State {
 	return c.state
 }
 
+// PendingChanges counts the local changes of the working tree that are not
+// in the area (a scan against the copy's index), as the next push would
+// find them. An error means the tree could not be scanned; ErrClosed once
+// the copy is closed.
+func (c *Copy) PendingChanges() (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0, ErrClosed
+	}
+	_, changed, err := c.scanChanges()
+	return len(changed), err
+}
+
 // Close stops Run, makes the final push (a read-only copy pushes nothing)
 // and closes the copy. The working tree stays on disk. A push that fails
 // leaves the copy open (Run stays stopped): Close may be called again to

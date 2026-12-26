@@ -115,6 +115,12 @@ func (m *MemoryFileAreaStore) FileAreasByOwner(_ context.Context, ownerKind, own
 	return m.list(func(a FileArea) bool { return a.DeletedAt == nil && a.OwnerKind == ownerKind && a.OwnerID == ownerID }), nil
 }
 
+func (m *MemoryFileAreaStore) FileAreasByOwnerTree(_ context.Context, ownerKind, ownerID string) ([]FileArea, error) {
+	return m.list(func(a FileArea) bool {
+		return a.DeletedAt == nil && a.OwnerKind == ownerKind && (a.OwnerID == ownerID || strings.HasPrefix(a.OwnerID, ownerID+"/"))
+	}), nil
+}
+
 func (m *MemoryFileAreaStore) FileAreasOnServer(_ context.Context, serverID string) ([]FileArea, error) {
 	return m.list(func(a FileArea) bool { return a.StorageServerID == serverID }), nil
 }

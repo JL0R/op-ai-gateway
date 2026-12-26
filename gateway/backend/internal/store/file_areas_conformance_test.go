@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"op-ai-gateway/internal/routing"
 	"reflect"
 	"testing"
@@ -19,6 +20,7 @@ type fileAreaStore interface {
 	FileAreaByID(ctx context.Context, id string) (FileArea, error)
 	LiveFileAreaFor(ctx context.Context, ownerKind, ownerID, scope, scopeRef string) (FileArea, error)
 	FileAreasByOwner(ctx context.Context, ownerKind, ownerID string) ([]FileArea, error)
+	FileAreasByOwnerTree(ctx context.Context, ownerKind, ownerID string) ([]FileArea, error)
 	FileAreasOnServer(ctx context.Context, serverID string) ([]FileArea, error)
 	AllFileAreas(ctx context.Context) ([]FileArea, error)
 	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
@@ -201,6 +203,26 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 	}
 
 	runFileAreaSecretConformance(t, s, now)
+
+	// The owner tree is the owner and the owners below it ("<id>/..."),
+	// live only; an underscore is no wildcard and a longer id no child.
+	for i, owner := range []string{"c_1", "c_1/u_1", "c_1/u_2", "c_10", "cx1/u", "c_1x/u"} {
+		a, sec := testFileArea(fmt.Sprintf("far_t%d", i), owner, now)
+		a.OwnerKind, a.Scope, a.ScopeRef = "workload", "volume", "data"
+		if err := s.CreateFileArea(ctx, a, sec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SoftDeleteFileArea(ctx, "far_t2", now); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := s.FileAreasByOwnerTree(ctx, "workload", "c_1")
+	if err != nil || len(tree) != 2 || tree[0].ID != "far_t0" || tree[1].ID != "far_t1" {
+		t.Fatalf("FileAreasByOwnerTree = %+v, %v; want far_t0 and far_t1", tree, err)
+	}
+	if tree, err := s.FileAreasByOwnerTree(ctx, "user", "c_1"); err != nil || tree == nil || len(tree) != 0 {
+		t.Fatalf("FileAreasByOwnerTree of another kind = %#v, %v; want empty non-nil", tree, err)
+	}
 
 	// Delete drops the row and its secret.
 	if err := s.DeleteFileArea(ctx, "far_1"); err != nil {

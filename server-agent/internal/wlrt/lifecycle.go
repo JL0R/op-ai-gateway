@@ -935,7 +935,7 @@ func (r *Runtime) forget(c *ctr) {
 	if c.parent == "" && len(c.spec.Volumes) > 0 && c.removed {
 		// The definition left the document: the volumes its instances kept
 		// past the grace period go with it now.
-		r.scheduleRetainedDeletes(c.id)
+		r.sweepRetained()
 	}
 	for _, g := range c.goneWaiters {
 		close(g)

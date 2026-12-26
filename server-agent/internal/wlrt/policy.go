@@ -52,6 +52,12 @@ type ContainerSpec struct {
 	// Volumes are the container's persistent volumes (volumes.go). The
 	// gateway hashes their settings and area ids into SpecHash.
 	Volumes []VolumeSpec `json:"volumes,omitempty"`
+	// VolumeAreaIDs are the definition's live volume areas (its own and,
+	// per_user, its users'), as the gateway lists them: a retained volume
+	// directory whose area is not among them is deleted (retainPolicy). nil
+	// = not listed (an older gateway, or too many): retained directories
+	// then go by age only. Not part of SpecHash.
+	VolumeAreaIDs []string `json:"volume_area_ids"`
 }
 
 // normalizeAgent makes an agent definition what the runtime treats it as: a

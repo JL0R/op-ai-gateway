@@ -406,6 +406,46 @@ func budgetVolumes(c routing.WorkloadContainer, perUser bool) []AgentWorkloadVol
 	return out
 }
 
+// maxDocumentVolumeAreaIDs bounds a container entry's VolumeAreaIDs (about
+// 10 KiB): a container with more live volume areas (a per_user server with
+// many users) is sent without the list, and the agent keeps its retained
+// working copies by age only (volumeRetainMax there).
+const maxDocumentVolumeAreaIDs = 256
+
+// documentVolumeAreaIDs is the VolumeAreaIDs of container containerID: the
+// ids of its live volume areas (owner <container id> and
+// <container id>/<user id>), [] for none; nil when they are not listed (file
+// areas not usable, or more than maxDocumentVolumeAreaIDs).
+func (s *Service) documentVolumeAreaIDs(ctx context.Context, containerID string) (*[]string, error) {
+	if s.fileAreas == nil || s.areasReady(ctx) != nil {
+		return nil, nil
+	}
+	areas, err := s.fileAreas.FileAreasByOwnerTree(ctx, AreaOwnerWorkload, containerID)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(areas))
+	for _, a := range areas {
+		if a.Scope == AreaScopeVolume {
+			ids = append(ids, a.ID)
+		}
+	}
+	if len(ids) > maxDocumentVolumeAreaIDs {
+		return nil, nil
+	}
+	slices.Sort(ids)
+	return &ids, nil
+}
+
+// budgetVolumeAreaIDs is the longest VolumeAreaIDs, for the document budget.
+func budgetVolumeAreaIDs() []string {
+	ids := make([]string, maxDocumentVolumeAreaIDs)
+	for i := range ids {
+		ids[i] = "far_" + strings.Repeat("0", 32)
+	}
+	return ids
+}
+
 // volumeHashEntry is what a volume adds to the spec hash: its settings and
 // its area (a new area is another volume), never its keys, targets or
 // lease holder.
@@ -465,6 +505,14 @@ func (s *Service) WorkloadInstanceVolumes(ctx context.Context, containerID, user
 		}
 	}()
 	owner := workloadVolumeOwner(c.ID, userID)
+	// A new area is listed in the workload document (VolumeAreaIDs) at
+	// once, so the agent never takes its kept working copy for an orphan.
+	listed := false
+	defer func() {
+		if listed {
+			s.workloadDocumentChanged(c.ServerID)
+		}
+	}()
 	targets := map[string][]AreaTargetDTO{}
 	out := make([]InstanceAreaDTO, 0, len(c.Volumes))
 	for _, v := range c.Volumes {
@@ -478,6 +526,7 @@ func (s *Service) WorkloadInstanceVolumes(ctx context.Context, containerID, user
 		}
 		if didChange {
 			changed[va.area.StorageServerID] = true
+			listed = true
 		}
 		if _, ok := targets[va.area.StorageServerID]; !ok {
 			if targets[va.area.StorageServerID], err = s.agentAreaTargets(ctx, va.area.StorageServerID, workload); err != nil {

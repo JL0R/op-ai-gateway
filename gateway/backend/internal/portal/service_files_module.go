@@ -52,6 +52,9 @@ type FileAreaStore interface {
 	LiveFileAreaFor(ctx context.Context, ownerKind, ownerID, scope, scopeRef string) (store.FileArea, error)
 	// FileAreasByOwner lists an owner's live areas.
 	FileAreasByOwner(ctx context.Context, ownerKind, ownerID string) ([]store.FileArea, error)
+	// FileAreasByOwnerTree lists the live areas of an owner and of the
+	// owners below it ("<owner id>/...").
+	FileAreasByOwnerTree(ctx context.Context, ownerKind, ownerID string) ([]store.FileArea, error)
 	AllFileAreas(ctx context.Context) ([]store.FileArea, error)
 	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
 	// UpdateFileAreaSettings applies an admin change of an area's quota

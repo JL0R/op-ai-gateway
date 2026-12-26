@@ -8,6 +8,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
+	"strings"
 	"time"
 )
 
@@ -64,7 +65,22 @@ func (s *Service) softDeleteIfOrphaned(ctx context.Context, a *store.FileArea, n
 	if err := s.fileAreas.SoftDeleteFileArea(ctx, a.ID, now); err != nil && !errors.Is(err, storeerr.ErrNotFound) {
 		return err
 	}
+	s.workloadVolumeGone(ctx, a)
 	return nil
+}
+
+// workloadVolumeGone pushes the workload document of the server whose
+// container owned a swept volume area: its VolumeAreaIDs no longer list the
+// area, and the agent deletes the kept working copy. A container already
+// gone left the document anyway.
+func (s *Service) workloadVolumeGone(ctx context.Context, a *store.FileArea) {
+	if a.OwnerKind != AreaOwnerWorkload || s.routes == nil {
+		return
+	}
+	containerID, _, _ := strings.Cut(a.OwnerID, "/")
+	if c, err := s.routes.WorkloadContainer(ctx, containerID); err == nil {
+		s.workloadDocumentChanged(c.ServerID)
+	}
 }
 
 // purgeFileArea purges a soft-deleted area's data from its storage server,

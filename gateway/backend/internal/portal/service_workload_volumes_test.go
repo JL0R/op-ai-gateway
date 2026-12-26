@@ -13,6 +13,7 @@ import (
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -547,5 +548,83 @@ func TestBudgetCountsPerUserVolumesAsSettings(t *testing.T) {
 	want := []AgentWorkloadVolumeDTO{{Name: "data", MountPath: "/var/lib/postgresql/data", Pause: true, PreSnapshot: c.Volumes[0].PreSnapshot, SyncIntervalSeconds: 60}}
 	if fmt.Sprint(perUser.Volumes) != fmt.Sprint(want) {
 		t.Fatalf("per_user volumes at the budget: %+v, want the settings only", perUser.Volumes)
+	}
+}
+
+// The document lists a volume container's live volume areas -- its own and
+// its users', sorted, soft-deleted ones left out -- outside the spec hash;
+// a user's new volume area and a swept one push the workload document; a
+// container with more than maxDocumentVolumeAreaIDs areas is sent without
+// the list.
+func TestDocumentListsLiveVolumeAreas(t *testing.T) {
+	e, c := volumeEnv(t)
+	perUserVolumeServer(t, e, &c)
+	var docPushes []string
+	e.svc.SetWorkloadContainerDocumentChangedHook(func(id string) { docPushes = append(docPushes, id) })
+	for _, user := range []string{"usr_a", "usr_b"} {
+		if _, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, user, testVolumeKeyA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(docPushes) != 2 || docPushes[0] != "srv_wl" {
+		t.Fatalf("workload document pushes for new volume areas: %v", docPushes)
+	}
+	if _, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, "usr_a", testVolumeKeyB); err != nil || len(docPushes) != 2 {
+		t.Fatalf("an existing area pushed the document again: %v, %v", docPushes, err)
+	}
+	areaOf := func(owner string) string {
+		t.Helper()
+		a, err := e.areas.LiveFileAreaFor(e.ctx, AreaOwnerWorkload, owner, AreaScopeVolume, "data")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.ID
+	}
+	entry := func() AgentWorkloadContainerDTO {
+		t.Helper()
+		got, err := e.svc.agentWorkloadContainer(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	got := entry()
+	want := []string{areaOf(c.ID + "/usr_a"), areaOf(c.ID + "/usr_b")}
+	slices.Sort(want)
+	if got.VolumeAreaIDs == nil || !slices.Equal(*got.VolumeAreaIDs, want) {
+		t.Fatalf("listed %v, want %v", got.VolumeAreaIDs, want)
+	}
+	hash := got.SpecHash
+	if _, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, "usr_c", testVolumeKeyA); err != nil {
+		t.Fatal(err)
+	}
+	if again := entry(); again.SpecHash != hash || len(*again.VolumeAreaIDs) != 3 {
+		t.Fatalf("a new user's volume: hash moved %v, listed %v", again.SpecHash != hash, again.VolumeAreaIDs)
+	}
+	swept := areaOf(c.ID + "/usr_b")
+	e.dir.mu.Lock()
+	delete(e.dir.users, "usr_b")
+	e.dir.mu.Unlock()
+	docPushes = nil
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(docPushes) != 1 || docPushes[0] != "srv_wl" {
+		t.Fatalf("the swept area did not push the workload document: %v", docPushes)
+	}
+	if ids := *entry().VolumeAreaIDs; len(ids) != 2 || slices.Contains(ids, swept) {
+		t.Fatalf("a swept area is still listed: %v", ids)
+	}
+	raw, err := json.Marshal(workloadContainerEntry(c, map[string]string{}, ""))
+	if err != nil || bytes.Contains(raw, []byte("volume_area_ids")) {
+		t.Fatalf("an entry without a list carries the field: %s", raw)
+	}
+	for i := range maxDocumentVolumeAreaIDs {
+		if _, _, err := e.svc.ensureVolumeArea(e.ctx, fmt.Sprintf("%s/usr_x%d", c.ID, i), "data"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := entry(); got.VolumeAreaIDs != nil {
+		t.Fatalf("over the bound: listed %d ids", len(*got.VolumeAreaIDs))
 	}
 }

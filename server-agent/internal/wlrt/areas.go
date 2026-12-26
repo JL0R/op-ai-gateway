@@ -401,6 +401,27 @@ type areaRegistry struct {
 	// may be mounted at.
 	fixedTargets map[string]fixedTarget
 	open         map[*instanceAreas]bool
+	// dirLocks serialize the moves out of an instance directory
+	// (takeOverVolume) with its grace delete (deleteAreaDir), per instance
+	// id: a retained volume is either moved whole or deleted, never both.
+	dirLocks map[string]*sync.Mutex
+}
+
+// lockDir locks instance directory iid against moves and deletes; the
+// answer unlocks it.
+func (g *areaRegistry) lockDir(iid string) func() {
+	g.mu.Lock()
+	if g.dirLocks == nil {
+		g.dirLocks = map[string]*sync.Mutex{}
+	}
+	l := g.dirLocks[iid]
+	if l == nil {
+		l = &sync.Mutex{}
+		g.dirLocks[iid] = l
+	}
+	g.mu.Unlock()
+	l.Lock()
+	return l.Unlock
 }
 
 // fixedTarget is where a state area's or a volume's tree may be mounted.
@@ -1040,7 +1061,8 @@ func (ia *instanceAreas) stopLeases() {
 
 // abandon closes every copy not closed yet without a push: what it held
 // stays in the working tree only (a volume's is kept past the grace period,
-// retain). Their leases are not released.
+// retain, when it holds changes its area lacks). Their leases are not
+// released.
 func (ia *instanceAreas) abandon() { ia.giveUp(context.Background(), false) }
 
 // giveUp is abandon; with release set the leases still held are released
@@ -1051,9 +1073,11 @@ func (ia *instanceAreas) giveUp(ctx context.Context, release bool) {
 	defer ia.pushMu.Unlock()
 	for i, cp := range ia.copies {
 		if !ia.done[i] {
+			v := ia.vol(i)
+			unpushed := v != nil && v.unpushed(cp)
 			_ = cp.Abort()
-			if v := ia.vol(i); v != nil {
-				v.retain()
+			if v != nil {
+				v.keepIf(unpushed)
 			}
 			ia.done[i] = true
 		}
@@ -1295,7 +1319,7 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 	}
 	done := make(chan struct{})
 	d.deleting = done
-	root, keep := r.o.AreasDir, r.keepsRetained(iid)
+	root, keep := r.o.AreasDir, r.retainPolicy(iid)
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
@@ -1305,7 +1329,9 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 		// The trees leave the mount allowlist before they go, so no start
 		// can mount one that is being deleted.
 		r.areas.forgetBelow(filepath.Join(root, iid))
+		unlock := r.areas.lockDir(iid)
 		kept, err := removeInstanceDir(root, iid, keep)
+		unlock()
 		if err != nil {
 			slog.Warn("workload: an instance's area working copies could not be deleted", "instance", iid, "code", areasync.CodeLocalIO)
 		}
@@ -1330,7 +1356,7 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 // With keepRetained, an area directory holding retainedMarker (a volume
 // with unpushed changes) is left, and with it the instance directory; kept
 // reports that.
-func removeInstanceDir(root, iid string, keepRetained bool) (kept bool, err error) {
+func removeInstanceDir(root, iid string, keep retainKeep) (kept bool, err error) {
 	r, err := os.OpenRoot(root)
 	if err != nil {
 		return false, err
@@ -1345,7 +1371,7 @@ func removeInstanceDir(root, iid string, keepRetained bool) (kept bool, err erro
 		})
 		return r.RemoveAll(name)
 	}
-	if !keepRetained {
+	if keep == nil {
 		return false, remove(iid)
 	}
 	entries, err := fs.ReadDir(r.FS(), iid)
@@ -1355,7 +1381,7 @@ func removeInstanceDir(root, iid string, keepRetained bool) (kept bool, err erro
 	var errs []error
 	for _, e := range entries {
 		name := path.Join(iid, e.Name())
-		if _, err := r.Lstat(path.Join(name, retainedMarker)); e.IsDir() && err == nil {
+		if fi, err := r.Lstat(path.Join(name, retainedMarker)); e.IsDir() && err == nil && keep(e.Name(), fi.ModTime()) {
 			kept = true
 			continue
 		}
@@ -1376,38 +1402,69 @@ func definitionOf(iid string) string {
 	return iid
 }
 
-// keepsRetained reports whether the retained volumes below iid stay (on
-// the owner): while the definition they belong to is in the document, or
-// no document was applied yet (nothing tells that it is gone).
-func (r *Runtime) keepsRetained(iid string) bool {
+// retainKeep decides, at a grace delete, whether one retained volume
+// directory stays: by its area id and when it was marked.
+type retainKeep func(areaID string, marked time.Time) bool
+
+// retainPolicy is which retained volume directories below iid stay (on the
+// owner): none once the definition they belong to left the document; else
+// those marked less than volumeRetainMax ago whose area the document still
+// lists among the definition's live volume areas (VolumeAreaIDs -- every
+// area when the gateway sends no list). Before the first document only the
+// age counts.
+func (r *Runtime) retainPolicy(iid string) retainKeep {
+	now := r.clk.Now()
+	young := func(_ string, marked time.Time) bool { return now.Sub(marked) < volumeRetainMax }
 	if !r.applied {
-		return true
+		return young
 	}
 	c := r.ctrs[definitionOf(iid)]
-	return c != nil && !c.removed
+	if c == nil || c.removed {
+		return func(string, time.Time) bool { return false }
+	}
+	if c.spec.VolumeAreaIDs == nil {
+		return young
+	}
+	live := make(map[string]bool, len(c.spec.VolumeAreaIDs))
+	for _, id := range c.spec.VolumeAreaIDs {
+		live[id] = true
+	}
+	return func(areaID string, marked time.Time) bool { return live[areaID] && young(areaID, marked) }
 }
 
-// scheduleRetainedDeletes gives the retained volume directories of
-// definition id (its own and its instances') the grace period once the
-// definition left the document (on the owner).
-func (r *Runtime) scheduleRetainedDeletes(id string) {
+// sweepRetained gives the grace period to every directory a stopped
+// instance left whose retained volumes are not all wanted any more
+// (retainPolicy): at each document, when a definition is forgotten, and
+// every retainSweepInterval (the age cap). A directory with a delete
+// already pending is left to it (on the owner).
+func (r *Runtime) sweepRetained() {
 	for _, iid := range leftoverAreaDirs(r.o.AreasDir) {
-		if definitionOf(iid) == id && r.ctrs[iid] == nil {
+		if r.ctrs[iid] != nil {
+			continue
+		}
+		if d := r.areaDirs[iid]; d != nil && (d.timer != nil || d.deleting != nil) {
+			continue
+		}
+		if retainedUnwanted(filepath.Join(r.o.AreasDir, iid), r.retainPolicy(iid)) {
 			r.scheduleAreaDelete(iid)
 		}
 	}
 }
 
-// scheduleOrphanRetained gives the grace period again, at the first
-// document, to the directories a previous process left whose definition is
-// not in it: before a document the grace delete kept their retained
-// volumes (keepsRetained), now nothing wants them (on the owner).
-func (r *Runtime) scheduleOrphanRetained() {
-	for _, iid := range leftoverAreaDirs(r.o.AreasDir) {
-		if !r.keepsRetained(iid) && r.ctrs[iid] == nil {
-			r.scheduleAreaDelete(iid)
+// retainedUnwanted reports whether instance directory dir holds a retained
+// volume directory keep would not keep.
+func retainedUnwanted(dir string, keep retainKeep) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		fi, err := os.Lstat(filepath.Join(dir, e.Name(), retainedMarker))
+		if e.IsDir() && err == nil && !keep(e.Name(), fi.ModTime()) {
+			return true
 		}
 	}
+	return false
 }
 
 // leftoverAreaDirs lists the instance directories a previous agent process

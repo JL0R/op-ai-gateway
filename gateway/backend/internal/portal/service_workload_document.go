@@ -64,6 +64,14 @@ type AgentWorkloadContainerDTO struct {
 	// Volumes are the container's persistent volumes (documentVolumes);
 	// omitted when it has none. Part of SpecHash (settings and area id).
 	Volumes []AgentWorkloadVolumeDTO `json:"volumes,omitempty"`
+	// VolumeAreaIDs are the live volume areas of a container with volumes:
+	// its own and, for a per_user server, its users' (documentVolumeAreaIDs).
+	// The agent deletes a kept volume working copy whose area is not among
+	// them. Omitted when the gateway does not list them (no volumes, file
+	// areas unusable, or more than maxDocumentVolumeAreaIDs): the agent then
+	// keeps such a copy by age only; a listed empty set is []. Not part of
+	// SpecHash: a user's new volume restarts nothing.
+	VolumeAreaIDs *[]string `json:"volume_area_ids,omitempty"`
 	// credentialEnvs is a per_user server's credential declarations as sorted
 	// "name=env" pairs. It is not sent (the agent learns the values from the
 	// request that creates an instance) but is part of SpecHash: a field
@@ -422,6 +430,9 @@ func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.Workload
 			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: volumes: %w", c.ID, err)
 		}
 		entry.SpecHash = workloadSpecHash(entry)
+		if entry.VolumeAreaIDs, err = s.documentVolumeAreaIDs(ctx, c.ID); err != nil {
+			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: volume areas: %w", c.ID, err)
+		}
 	}
 	return entry, nil
 }
@@ -494,6 +505,10 @@ func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadCo
 		}
 	}
 	e.Volumes = budgetVolumes(c, perUser)
+	if len(c.Volumes) > 0 {
+		ids := budgetVolumeAreaIDs()
+		e.VolumeAreaIDs = &ids
+	}
 	return e, nil
 }
 

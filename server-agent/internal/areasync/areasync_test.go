@@ -625,3 +625,29 @@ func TestIgnoreRules(t *testing.T) {
 		t.Error("!dist/ did not re-include dist")
 	}
 }
+
+// PendingChanges counts what the next push would send: nothing after a
+// pull or a push, a local write until it is pushed.
+func TestPendingChangesCountsUnpushedWrites(t *testing.T) {
+	st := newStore(t)
+	st.put(t, "/a.txt", []byte("remote"))
+	c, dir := openCopy(t, st, nil)
+	mustPull(t, c)
+	if n, err := c.PendingChanges(); err != nil || n != 0 {
+		t.Fatalf("after the pull: %d, %v", n, err)
+	}
+	writeLocal(t, dir, "/b.txt", "local")
+	if n, err := c.PendingChanges(); err != nil || n != 1 {
+		t.Fatalf("after a local write: %d, %v", n, err)
+	}
+	mustPush(t, c)
+	if n, err := c.PendingChanges(); err != nil || n != 0 {
+		t.Fatalf("after the push: %d, %v", n, err)
+	}
+	if err := c.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PendingChanges(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed copy: %v", err)
+	}
+}

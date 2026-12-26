@@ -138,6 +138,13 @@ var (
 	// volumePreSnapshotTimeout bounds a volume's pre_snapshot command (and
 	// so does the volume's interval, whichever is shorter).
 	volumePreSnapshotTimeout = 10 * time.Minute
+	// volumeRetainMax is how long a retained volume directory stays at
+	// most (the gateway's purge window of a deleted area): kept longer, it
+	// may hold the plaintext of an area that no longer exists.
+	// retainSweepInterval is how often the agent looks for retained
+	// directories past it.
+	volumeRetainMax     = 7 * 24 * time.Hour
+	retainSweepInterval = time.Hour
 	// volumeUnpauseTries and volumeUnpauseWait: a failed unpause is retried
 	// before the container is left paused (and logged).
 	volumeUnpauseTries = 5
@@ -345,6 +352,35 @@ func (v *volumeCopy) retain() {
 // changes were pushed).
 func (v *volumeCopy) release() { _ = os.Remove(filepath.Join(v.dir(), retainedMarker)) }
 
+// keepIf retains the volume's directory when unpushed, and releases it
+// otherwise: only a copy that holds changes the area lacks outlives the
+// grace period.
+func (v *volumeCopy) keepIf(unpushed bool) {
+	if unpushed {
+		v.retain()
+	} else {
+		v.release()
+	}
+}
+
+// unpushed reports whether the volume holds changes its area lacks: what a
+// stage brings from vol/ into work/, or what work/ has that was never
+// pushed (cp's pending changes). A stage or scan that fails counts as
+// unpushed. A freshly restored volume has none.
+func (v *volumeCopy) unpushed(cp *areasync.Copy) bool {
+	if err := v.stage(); err != nil {
+		return true
+	}
+	return pendingIn(cp)
+}
+
+// pendingIn reports whether cp's working tree holds changes the area lacks
+// (or could not be scanned).
+func pendingIn(cp *areasync.Copy) bool {
+	n, err := cp.PendingChanges()
+	return err != nil || n > 0
+}
+
 // hasVolumes reports whether the set has a volume.
 func (ia *instanceAreas) hasVolumes() bool {
 	for _, v := range ia.vols {
@@ -546,8 +582,10 @@ func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) 
 func (r *Runtime) preSnapshot(ctx context.Context, ia *instanceAreas, v *volumeCopy, id string) string {
 	d := r.o.Docker
 	if v.preExec != "" {
+		// Not knowing counts as running: never a second command next to
+		// one that may still run.
 		running, err := d.ExecRunning(ctx, v.preExec)
-		if err == nil && running {
+		if err != nil || running {
 			slog.Warn("workload: a volume's previous pre_snapshot command still runs; the snapshot goes on without a new one", "instance", ia.iid, "volume", v.name, "code", codeVolumePreSnapshotRunning)
 			return codeVolumePreSnapshotRunning
 		}
@@ -603,33 +641,37 @@ func (r *Runtime) volumeUnpauseFailed(ia *instanceAreas, v *volumeCopy) {
 // container writes no more. A staging copy that fails is never pushed
 // (errVolumeStage: the set stays pending and the next try stages again). A
 // lease lost for good gives the copy up (gone true): what it held stays in
-// the working tree, kept past the grace period (retain), and the next start
-// of the instance continues from it. A failed mark is logged only.
+// the working tree -- kept past the grace period (retain) when it holds
+// changes the area lacks -- and the next start of the instance continues
+// from it. A failed mark is logged only.
 func (ia *instanceAreas) closeVolume(ctx context.Context, i int) (gone bool, err error) {
 	v, cp := ia.vol(i), ia.copies[i]
-	giveUp := func() (bool, error) {
+	giveUp := func(stageFailed bool) (bool, error) {
+		unpushed := stageFailed || pendingIn(cp)
 		_ = cp.Abort()
-		v.retain()
+		v.keepIf(unpushed)
 		v.setProblem(areasync.CodeLeaseLost)
-		slog.Warn("workload: a volume whose lease was lost keeps its last changes in the working copy, past the grace period", "instance", ia.iid, "volume", v.name, "code", areasync.CodeLeaseLost)
+		if unpushed {
+			slog.Warn("workload: a volume whose lease was lost keeps its last changes in the working copy, past the grace period", "instance", ia.iid, "volume", v.name, "code", areasync.CodeLeaseLost)
+		}
 		return true, nil
 	}
 	l := ia.lease(i)
 	lost := l != nil && closed(l.Lost())
 	if err := v.stage(); err != nil {
 		if lost {
-			return giveUp()
+			return giveUp(true)
 		}
 		v.setProblem(codeVolumeStageFailed)
 		slog.Warn("workload: a stopped volume's files could not all be staged; nothing is pushed until they can", "instance", ia.iid, "volume", v.name, "code", codeVolumeStageFailed, "cause", fsx.PathFree(err))
 		return false, fmt.Errorf("%w: %w", errVolumeStage, err)
 	}
 	if lost {
-		return giveUp()
+		return giveUp(false)
 	}
 	if _, err := cp.Push(ctx); err != nil {
 		if errors.Is(err, areasync.ErrLeaseLost) && l != nil && closed(l.Lost()) {
-			return giveUp()
+			return giveUp(false)
 		}
 		return false, err
 	}
@@ -920,6 +962,29 @@ func (r *Runtime) volumeStop(ia *instanceAreas, reason string) {
 	r.beginStop(c, stopWhy{reason: reason, failure: true, kind: StateCrashed})
 }
 
+// moveRetained moves the retained volume directory of area areaID from
+// instance directory other to instance iid's, under other's directory lock
+// (the marker is checked again there: a grace delete that ran first leaves
+// nothing to move). It reports whether the area's directory was handled
+// (moved, or a move that failed -- no other copy is tried then).
+func (r *Runtime) moveRetained(iid, other, areaID string) bool {
+	unlock := r.areas.lockDir(other)
+	defer unlock()
+	from := filepath.Join(r.o.AreasDir, other, areaID)
+	if _, err := os.Lstat(filepath.Join(from, retainedMarker)); err != nil || len(r.areas.setsOf(other)) > 0 {
+		return false
+	}
+	if err := os.MkdirAll(filepath.Join(r.o.AreasDir, iid), 0o700); err != nil {
+		return true
+	}
+	if err := os.Rename(from, filepath.Join(r.o.AreasDir, iid, areaID)); err != nil {
+		slog.Warn("workload: a kept volume of another instance could not be moved over", "instance", iid, "from", other, "code", areasync.CodeLocalIO)
+		return true
+	}
+	slog.Info("workload: a kept volume of another instance was moved over; its changes are pushed now", "instance", iid, "from", other, "code", codeVolumeRetained)
+	return true
+}
+
 // takeOverVolume prepares the start of instance iid (of definition parent)
 // with volume area areaID that another instance of the same definition had
 // (the same user under a new instance key: the gateway keys volumes by user,
@@ -953,18 +1018,8 @@ func (r *Runtime) takeOverVolume(ctx context.Context, iid, parent, areaID string
 		if other == iid || !e.IsDir() || definitionOf(other) != parent || other == parent {
 			continue
 		}
-		from := filepath.Join(r.o.AreasDir, other, areaID)
-		if _, err := os.Lstat(filepath.Join(from, retainedMarker)); err != nil || len(r.areas.setsOf(other)) > 0 {
-			continue
-		}
-		if err := os.MkdirAll(filepath.Join(r.o.AreasDir, iid), 0o700); err != nil {
+		if r.moveRetained(iid, other, areaID) {
 			return
 		}
-		if err := os.Rename(from, own); err != nil {
-			slog.Warn("workload: a kept volume of another instance could not be moved over", "instance", iid, "from", other, "code", areasync.CodeLocalIO)
-			return
-		}
-		slog.Info("workload: a kept volume of another instance was moved over; its changes are pushed now", "instance", iid, "from", other, "code", codeVolumeRetained)
-		return
 	}
 }

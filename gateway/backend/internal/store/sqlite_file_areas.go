@@ -122,6 +122,17 @@ func (s *SQLStore) FileAreasByOwner(ctx context.Context, ownerKind, ownerID stri
 		where owner_kind = ? and owner_id = ? and deleted_at is null order by created_at, id`, ownerKind, ownerID)
 }
 
+// FileAreasByOwnerTree lists the live areas of ownerID and of the owners
+// below it ("<ownerID>/<anything>"): a workload container's own volume
+// areas and its users'. The prefix is compared by length, never as a LIKE
+// pattern (ids hold underscores).
+func (s *SQLStore) FileAreasByOwnerTree(ctx context.Context, ownerKind, ownerID string) ([]FileArea, error) {
+	prefix := ownerID + "/"
+	return s.fileAreas(ctx, `select `+fileAreaColumns+` from file_areas
+		where owner_kind = ? and (owner_id = ? or substr(owner_id, 1, ?) = ?) and deleted_at is null order by created_at, id`,
+		ownerKind, ownerID, len(prefix), prefix)
+}
+
 // FileAreasOnServer lists every area on a storage server, soft-deleted ones included.
 func (s *SQLStore) FileAreasOnServer(ctx context.Context, serverID string) ([]FileArea, error) {
 	return s.fileAreas(ctx, `select `+fileAreaColumns+` from file_areas

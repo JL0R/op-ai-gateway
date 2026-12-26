@@ -154,6 +154,8 @@ type fakeDocker struct {
 	execHang   bool
 	execSeq    int
 	execLive   map[string]bool
+	// execRunningErr fails every ExecRunning.
+	execRunningErr error
 }
 
 func newFakeDocker() *fakeDocker {

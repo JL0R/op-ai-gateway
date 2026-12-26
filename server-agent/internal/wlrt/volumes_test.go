@@ -81,6 +81,9 @@ func (f *fakeDocker) Exec(ctx context.Context, id string, cmd []string) (string,
 func (f *fakeDocker) ExecRunning(_ context.Context, execID string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.execRunningErr != nil {
+		return false, f.execRunningErr
+	}
 	return f.execLive[execID], nil
 }
 
@@ -369,11 +372,12 @@ func TestLostLeaseStopsContainer(t *testing.T) {
 	areaLeaseTTL, areaLeaseRenew = time.Second, 100*time.Millisecond
 	t.Cleanup(func() { areaLeaseTTL, areaLeaseRenew = prevTTL, prevRenew })
 	fd := newFakeDocker()
-	h, _ := volumeHarness(t, fd)
+	h, dir := volumeHarness(t, fd)
 	vl := newVolumeListener(t, fd)
 	h.r.Apply(docOf(volumeSpec(vl.srv, true)))
 	h.waitState("vc", StateRunning)
 	id := fd.byName("op-wl-vc").id
+	set := volumeSet(t, h, "vc")
 	vl.failRenew.Store(true)
 	start := time.Now()
 	h.waitFor("the stop", func() bool { return slices.Contains(fd.allCalls(), "stop "+id) })
@@ -390,6 +394,12 @@ func TestLostLeaseStopsContainer(t *testing.T) {
 	lease, err := volumeClient(t, vl.srv).Lease(context.Background())
 	if err != nil || lease.Holder != "" {
 		t.Fatalf("lease %+v, %v: the lost lease was taken back", lease, err)
+	}
+	// Nothing was written: the given-up copy holds nothing the area lacks
+	// and is not kept past the grace period.
+	h.waitFor("the copy given up", set.isFinished)
+	if exists(filepath.Join(dir, "vc", testAreaB, retainedMarker)) {
+		t.Fatal("a volume without unpushed changes was marked retained")
 	}
 }
 
@@ -845,7 +855,18 @@ func TestHungPreSnapshotNeverPilesUp(t *testing.T) {
 	if n := len(fd.callsWith("exec ")); n != 1 {
 		t.Fatalf("%d pre_snapshot commands started while the first still runs", n)
 	}
+	// Docker cannot tell: the command counts as still running.
+	fd.mu.Lock()
+	fd.execRunningErr = &docker.Error{Reason: docker.ReasonDaemonError}
+	fd.mu.Unlock()
 	fd.execDone()
+	time.Sleep(10 * spec.Volumes[0].interval())
+	if n := len(fd.callsWith("exec ")); n != 1 {
+		t.Fatalf("%d pre_snapshot commands started while Docker could not tell whether the first runs", n)
+	}
+	fd.mu.Lock()
+	fd.execRunningErr = nil
+	fd.mu.Unlock()
 	h.waitFor("a new pre_snapshot", func() bool { return len(fd.callsWith("exec ")) > 1 })
 }
 
@@ -1039,5 +1060,159 @@ func TestMirrorFailKeepsAllButVanished(t *testing.T) {
 	m = &mirror{}
 	if m.fail(".", fs.ErrNotExist); m.err == nil || !m.isKept("anything") {
 		t.Fatal("a vanished root must keep the whole staging tree")
+	}
+}
+
+// markRetained makes <dir>/<iid>/<area> a retained volume directory marked
+// at marked.
+func markRetained(t *testing.T, dir, iid, area string, marked time.Time) string {
+	t.Helper()
+	p := filepath.Join(dir, iid, area)
+	if err := os.MkdirAll(filepath.Join(p, "vol"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(p, "vol", "f"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := filepath.Join(p, retainedMarker)
+	if err := os.WriteFile(m, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(m, marked, marked); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// perUserVolumeDef is a per_user definition with one volume whose document
+// lists ids as its live volume areas.
+func perUserVolumeDef(ids []string) ContainerSpec {
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 60}}
+	def.VolumeAreaIDs = ids
+	return def
+}
+
+// A retained volume directory stays while the document lists its area
+// among the definition's live volume areas, and goes with the grace period
+// once the list no longer does (the area was deleted: a deleted user's).
+func TestRetainedVolumeGoesWhenItsAreaIsNoLongerListed(t *testing.T) {
+	dir := t.TempDir()
+	fd := newFakeDocker()
+	h := newHarness(t, fd, func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
+	kept := markRetained(t, dir, InstanceID("mc", ikey(1)), testAreaB, h.clk.Now())
+	other := markRetained(t, dir, InstanceID("mc", ikey(2)), testAreaA, h.clk.Now())
+	h.r.Apply(docOf(perUserVolumeDef([]string{testAreaA, testAreaB})))
+	h.settled()
+	h.adv(61 * time.Minute)
+	h.settled()
+	if !exists(kept) || !exists(other) {
+		t.Fatal("a retained volume of a listed area was deleted")
+	}
+	h.r.Apply(docOf(perUserVolumeDef([]string{testAreaA})))
+	h.settled()
+	h.adv(59 * time.Minute)
+	h.settled()
+	if !exists(kept) {
+		t.Fatal("deleted before the grace period")
+	}
+	h.adv(2 * time.Minute)
+	h.waitFor("the unlisted volume deleted", func() bool { return !exists(filepath.Dir(kept)) })
+	if !exists(other) {
+		t.Fatal("the volume of a listed area went with it")
+	}
+	// Not listed at all (an older gateway): kept by age only.
+	h.r.Apply(docOf(perUserVolumeDef(nil)))
+	h.settled()
+	h.adv(61 * time.Minute)
+	h.settled()
+	if !exists(other) {
+		t.Fatal("a volume was deleted without a list")
+	}
+}
+
+// A retained volume directory goes after volumeRetainMax (the gateway's
+// purge window) even while its area is listed.
+func TestRetainedVolumeAgeCap(t *testing.T) {
+	dir := t.TempDir()
+	fd := newFakeDocker()
+	h := newHarness(t, fd, func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
+	old := markRetained(t, dir, InstanceID("mc", ikey(1)), testAreaB, h.clk.Now().Add(-volumeRetainMax-time.Hour))
+	young := markRetained(t, dir, InstanceID("mc", ikey(2)), testAreaA, h.clk.Now().Add(-volumeRetainMax+3*time.Hour))
+	h.r.Apply(docOf(perUserVolumeDef([]string{testAreaA, testAreaB})))
+	h.settled()
+	h.adv(61 * time.Minute)
+	h.waitFor("the old volume deleted", func() bool { return !exists(filepath.Dir(old)) })
+	if !exists(young) {
+		t.Fatal("a young retained volume was deleted")
+	}
+	// The hourly sweep finds it once it is past the cap too.
+	h.adv(3 * time.Hour)
+	h.adv(2 * time.Hour)
+	h.waitFor("the volume deleted once past the cap", func() bool { return !exists(filepath.Dir(young)) })
+}
+
+// A start that fails part-way gives up the volumes it had opened without
+// marking them: a freshly restored volume holds nothing the area lacks.
+func TestPartialOpenFailureRetainsNothing(t *testing.T) {
+	prev := areaPullWindow
+	areaPullWindow = 200 * time.Millisecond
+	t.Cleanup(func() { areaPullWindow = prev })
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	seedVolume(t, vl.srv, "restored.txt", "from the area")
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{
+		{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 60},
+		{Name: "logs", MountPath: "/var/log/app", Pause: true, SyncIntervalSeconds: 60},
+	}
+	h.r.Apply(docOf(def))
+	key := ikey(1)
+	good := perUserVolumeArea(vl.srv, "u1", key)
+	bad := perUserVolumeArea(dead, "u1", key)
+	bad.AreaID, bad.VolumeName, bad.MountPath, bad.Writer = testAreaA, "logs", "/var/log/app", "volume logs"
+	res := h.ensureWithAreas("mc", key, []InstanceArea{good, bad})
+	if res.err == nil {
+		res.release()
+		t.Fatal("the start with an unreachable volume succeeded")
+	}
+	iid := InstanceID("mc", key)
+	if !exists(filepath.Join(volDir(dir, iid, testAreaB), "restored.txt")) {
+		t.Fatal("the first volume was never opened: the test proves nothing")
+	}
+	h.settled()
+	if exists(filepath.Join(dir, iid, testAreaB, retainedMarker)) {
+		t.Fatal("a freshly restored volume was marked retained")
+	}
+}
+
+// A retained volume is moved to another instance only under its directory
+// lock, and only while still marked: a grace delete that won the lock
+// leaves nothing to move.
+func TestRetainedMoveWaitsForTheDirectoryLock(t *testing.T) {
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	from, to := InstanceID("mc", ikey(1)), InstanceID("mc", ikey(2))
+	src := markRetained(t, dir, from, testAreaB, h.clk.Now())
+	unlock := h.r.areas.lockDir(from)
+	moved := make(chan bool, 1)
+	go func() { moved <- h.r.moveRetained(to, from, testAreaB) }()
+	select {
+	case <-moved:
+		t.Fatal("moved while the directory was locked")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := os.RemoveAll(filepath.Join(dir, from)); err != nil { // the delete that held the lock
+		t.Fatal(err)
+	}
+	unlock()
+	if <-moved {
+		t.Fatal("moved a directory the delete had removed")
+	}
+	if exists(filepath.Join(dir, to, testAreaB)) || exists(src) {
+		t.Fatal("a partial directory was moved")
 	}
 }

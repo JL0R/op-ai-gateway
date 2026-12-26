@@ -246,6 +246,7 @@ type Runtime struct {
 	idleT     *tref
 	monitorT  *tref
 	statsT    *tref
+	retainT   *tref // the age cap of retained volumes (sweepRetained)
 	admitT    *tref
 	stopped   bool
 	// areaDirs are the instance directories below AreasDir in their grace
@@ -529,7 +530,7 @@ func (r *Runtime) handleClose() {
 		t := tr
 		r.cancel(&t)
 	}
-	r.adoptT, r.idleT, r.monitorT, r.statsT, r.admitT = nil, nil, nil, nil, nil
+	r.adoptT, r.idleT, r.monitorT, r.statsT, r.admitT, r.retainT = nil, nil, nil, nil, nil, nil
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
 		c.startupT, c.healthT, c.stableT, c.backoffT, c.sweepT = nil, nil, nil, nil, nil
@@ -589,8 +590,8 @@ func (r *Runtime) apply(doc Document) {
 	if !r.applied {
 		r.applied = true
 		r.armPeriodic()
-		r.scheduleOrphanRetained()
 	}
+	r.sweepRetained()
 	if r.adopt == adoptNone && r.dockerUsable() {
 		r.beginAdoption()
 	}
@@ -636,6 +637,14 @@ func (r *Runtime) armPeriodic() {
 	stats = func() {
 		r.statsT = r.after(statsInterval, stats)
 		r.pollStats()
+	}
+	var retain func()
+	retain = func() {
+		r.retainT = r.after(retainSweepInterval, retain)
+		r.sweepRetained()
+	}
+	if r.o.AreasDir != "" {
+		r.retainT = r.after(retainSweepInterval, retain)
 	}
 	r.statsT = r.after(statsInterval, stats)
 	r.idleT = r.after(idleScanInterval, idle)
