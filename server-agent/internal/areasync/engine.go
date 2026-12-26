@@ -157,7 +157,7 @@ func (c *Copy) appliedChanged(names []string) bool {
 			}
 			continue
 		}
-		if localChanged(l, &b) {
+		if c.localChanged(l, &b) {
 			return true
 		}
 	}

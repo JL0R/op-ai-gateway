@@ -22,24 +22,67 @@ type localNode struct {
 	Size, MTimeNS int64
 	Exec          bool
 	Target        string
+	// Mode is a file's or directory's mode in the area's numbering
+	// (unixMode); Owner its numeric owner where HasOwner (the host reports
+	// one). Only a KeepModes copy compares and pushes them. The struct stays
+	// comparable (sameLocal).
+	Mode     uint32
+	Owner    Owner
+	HasOwner bool
 }
 
 // nodeOf describes fi (from an Lstat); nil for a type the area cannot hold
 // (a device, a socket, a pipe).
 func nodeOf(fi os.FileInfo, target string) *localNode {
 	m := fi.Mode()
+	var n *localNode
 	switch {
 	case m.IsRegular():
-		return &localNode{
+		n = &localNode{
 			Type: areaclient.TypeFile, Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano(),
 			Exec: m.Perm()&0o111 != 0,
 		}
 	case m.IsDir():
-		return &localNode{Type: areaclient.TypeDir}
+		n = &localNode{Type: areaclient.TypeDir}
 	case m&fs.ModeSymlink != 0:
 		return &localNode{Type: areaclient.TypeSymlink, Target: target}
+	default:
+		return nil
 	}
-	return nil
+	n.Mode = unixMode(m)
+	n.Owner, n.HasOwner = FileOwner(fi)
+	return n
+}
+
+// unixMode is the mode of m as an area entry carries it: the permission
+// bits with setuid (04000), setgid (02000) and sticky (01000).
+func unixMode(m fs.FileMode) uint32 {
+	u := uint32(m.Perm())
+	if m&fs.ModeSetuid != 0 {
+		u |= 0o4000
+	}
+	if m&fs.ModeSetgid != 0 {
+		u |= 0o2000
+	}
+	if m&fs.ModeSticky != 0 {
+		u |= 0o1000
+	}
+	return u
+}
+
+// fsMode is the inverse of unixMode.
+func fsMode(u uint32) fs.FileMode {
+	m := fs.FileMode(u & 0o777)
+	if u&0o4000 != 0 {
+		m |= fs.ModeSetuid
+	}
+	if u&0o2000 != 0 {
+		m |= fs.ModeSetgid
+	}
+	if u&0o1000 != 0 {
+		m |= fs.ModeSticky
+	}
+	return m
 }
 
 // localAt returns the local node at p (nil when there is none). blocked is
@@ -77,7 +120,95 @@ func (c *Copy) localAt(p string) (n *localNode, blocked bool, err error) {
 }
 
 // localChanged reports whether the local l differs from its base b (either
-// may be nil). A directory's own metadata is not tracked.
+// may be nil): localChanged, and for a KeepModes copy a mode or owner that
+// differs from one the base records.
+func (c *Copy) localChanged(l *localNode, b *indexEntry) bool {
+	return localChanged(l, b) || c.metaChanged(l, b)
+}
+
+// metaChanged reports whether the mode or owner of the local file or
+// directory l differs from what its base b records (nothing is compared
+// for what b does not record).
+func (c *Copy) metaChanged(l *localNode, b *indexEntry) bool {
+	if !c.keepModes() || l == nil || b == nil || l.Type != b.Type || l.Type == areaclient.TypeSymlink {
+		return false
+	}
+	if b.Mode != nil && *b.Mode != l.Mode {
+		return true
+	}
+	if !c.keepOwners() || !l.HasOwner {
+		return false
+	}
+	return b.UID != nil && *b.UID != l.Owner.UID || b.GID != nil && *b.GID != l.Owner.GID
+}
+
+// adoptMeta records in b the local mode and owner of l that b does not
+// record yet (an entry an older agent wrote, or one pulled without them);
+// true when b changed. l must be unchanged against b otherwise.
+func (c *Copy) adoptMeta(l *localNode, b *indexEntry) bool {
+	if !c.keepModes() || l.Type == areaclient.TypeSymlink {
+		return false
+	}
+	changed := false
+	if b.Mode == nil {
+		m := l.Mode
+		b.Mode, changed = &m, true
+	}
+	if c.keepOwners() && l.HasOwner {
+		if b.UID == nil {
+			uid := l.Owner.UID
+			b.UID, changed = &uid, true
+		}
+		if b.GID == nil {
+			gid := l.Owner.GID
+			b.GID, changed = &gid, true
+		}
+	}
+	return changed
+}
+
+// setMeta records in b the mode and owner a KeepModes copy keeps: those of
+// the remote node r it took (adopt, a materialized entry), or of the local
+// l it pushed (r nil). What r does not carry stays unrecorded, so the next
+// scan adopts the local value (adoptMeta) instead of pushing it: the volume
+// runtime gives such an entry the image's user only after the pull, and an
+// owner recorded from the pulled tree would push every one of them.
+func (c *Copy) setMeta(b *indexEntry, r *areaclient.Node, l *localNode) {
+	b.Mode, b.UID, b.GID = nil, nil, nil
+	if !c.keepModes() || b.Type == areaclient.TypeSymlink {
+		return
+	}
+	switch {
+	case r != nil:
+		if r.Mode != 0 {
+			m := r.Mode
+			b.Mode = &m
+		}
+		if c.keepOwners() {
+			b.UID, b.GID = ownerID(r.UID), ownerID(r.GID)
+		}
+	case l != nil:
+		m := l.Mode
+		b.Mode = &m
+		if c.keepOwners() && l.HasOwner {
+			uid, gid := l.Owner.UID, l.Owner.GID
+			b.UID, b.GID = &uid, &gid
+		}
+	}
+}
+
+// ownerID is a copy of the optional owner id v.
+func ownerID(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	id := *v
+	return &id
+}
+
+// localChanged reports whether the local l differs from its base b (either
+// may be nil) in type, content or link target. A directory's own metadata
+// is compared only by a KeepModes copy (Copy.localChanged).
 func localChanged(l *localNode, b *indexEntry) bool {
 	switch {
 	case l == nil || b == nil:
@@ -216,6 +347,25 @@ func openDir(root *os.Root, rel string) (*os.File, error) {
 // the change.
 func ChmodDir(root *os.Root, rel string, mode os.FileMode) error {
 	return chmodDir(root, filepath.FromSlash(rel), mode)
+}
+
+// setDirMeta gives the directory rel the owner o (when hasOwner) and then
+// the mode (when hasMode) through one open descriptor of it, so a link
+// swapped in cannot redirect either change. The owner goes first: a chown
+// clears setuid and setgid.
+func setDirMeta(root *os.Root, rel string, mode os.FileMode, hasMode bool, o Owner, hasOwner bool) error {
+	d, err := openDir(root, rel)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if hasOwner {
+		_ = d.Chown(o.UID, o.GID)
+	}
+	if hasMode {
+		return d.Chmod(mode)
+	}
+	return nil
 }
 
 // chmodDir sets the mode of the directory rel through an open descriptor of

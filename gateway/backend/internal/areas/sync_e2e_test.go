@@ -373,3 +373,66 @@ func TestE2EFencedAfterBreak(t *testing.T) {
 		t.Fatalf("lease after the fenced append: %+v %v, want the broken epoch %d with no holder", l, err, broken)
 	}
 }
+
+// A volume's copy (-keep-modes) materializes the modes the gateway wrote,
+// pushes a chmod the gateway then reads, and an admin restore of the older
+// mode reaches a fresh copy: both sides read and write the same fields.
+func TestE2EVolumeModesCrossBothWays(t *testing.T) {
+	skipUnlessUnix(t)
+	bin, sbin := buildStoreServer(t), buildSyncBinary(t)
+	ctx := context.Background()
+	srv := newContractServer(t, bin)
+	gw := srv.client(t, contractRW)
+	if _, err := gw.mkdir(ctx, contractAreaID, "/pg", "gateway", Node{Mode: 0o700}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.Write(ctx, contractAreaID, "/pg/key", strings.NewReader("secret"), WriteOptions{Mode: 0o600, Writer: "gateway"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := gw.Stat(ctx, contractAreaID, "/pg/key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vs, err := gw.Versions(ctx, contractAreaID, "/pg/key")
+	if err != nil || len(vs) == 0 {
+		t.Fatalf("versions %+v, %v", vs, err)
+	}
+	seq := vs[0].Seq
+
+	modeAt := func(p *syncProc, rel string) os.FileMode {
+		t.Helper()
+		fi, err := os.Lstat(p.work(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Mode().Perm()
+	}
+	p := startSync(t, sbin, t.TempDir(), srv, "-mode", "start_end", "-keep-modes")
+	p.line(t, "ready")
+	if modeAt(p, "pg") != 0o700 || modeAt(p, "pg/key") != 0o600 {
+		t.Fatalf("materialized %v and %v, want 0700 and 0600", modeAt(p, "pg"), modeAt(p, "pg/key"))
+	}
+	if err := os.Chmod(p.work("pg/key"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if closed := p.line(t, "closed"); field(t, closed, "err") != "" {
+		t.Fatalf("the agent's close: %s", closed)
+	}
+	fresh := srv.client(t, contractRW)
+	n, err := fresh.Stat(ctx, contractAreaID, "/pg/key")
+	if err != nil || n.Mode != 0o640 || n.VersionID == before.VersionID {
+		t.Fatalf("the agent's chmod reads as %+v, %v", n, err)
+	}
+
+	if _, err := fresh.RestoreAt(ctx, contractAreaID, seq, "/pg/key", "", "restore"); err != nil {
+		t.Fatalf("RestoreAt: %v", err)
+	}
+	q := startSync(t, sbin, t.TempDir(), srv, "-mode", "start_end", "-keep-modes")
+	q.line(t, "ready")
+	if modeAt(q, "pg/key") != 0o600 {
+		t.Fatalf("the restored mode materialized as %v, want 0600", modeAt(q, "pg/key"))
+	}
+}

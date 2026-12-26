@@ -235,8 +235,13 @@ func (c *Copy) localChanges(sc *scanResult) []string {
 	ign := c.ign.Load()
 	var out []string
 	for p, l := range sc.nodes {
-		if b, ok := c.index[p]; !ok || localChanged(l, &b) {
+		b, ok := c.index[p]
+		if !ok || c.localChanged(l, &b) {
 			out = append(out, p)
+			continue
+		}
+		if c.adoptMeta(l, &b) {
+			c.index[p] = b // an older index entry takes the local mode, not a push
 		}
 	}
 	for p, b := range c.index {
@@ -411,6 +416,11 @@ func (c *Copy) restoreDir(p string) error {
 		return err
 	}
 	c.own(rel)
+	if n, ok := c.tree.Nodes[p]; ok && c.keepModes() && n.Mode != 0 {
+		// The area keeps it with its mode: so does the working tree.
+		o, hasOwner := c.ownerOf(n)
+		_ = setDirMeta(c.work, rel, fsMode(n.Mode), true, o, hasOwner)
+	}
 	return nil
 }
 
@@ -628,6 +638,13 @@ func (c *Copy) wireNode(op *pushOp) areaclient.Node {
 			n.Exec = b.Exec // the host has no exec bit to read
 		}
 	}
+	if c.keepModes() && l.Type != areaclient.TypeSymlink {
+		n.Mode = l.Mode
+		if c.keepOwners() && l.HasOwner {
+			uid, gid := l.Owner.UID, l.Owner.GID
+			n.UID, n.GID = &uid, &gid
+		}
+	}
 	return n
 }
 
@@ -686,9 +703,11 @@ func (c *Copy) recordPushed(batch []*pushOp) {
 			continue
 		}
 		l := op.node
-		c.index[op.path] = indexEntry{
+		b := indexEntry{
 			Type: l.Type, FileID: op.entry.FileID, VersionID: op.entry.NewVersionID,
 			Size: l.Size, MTimeNS: l.MTimeNS, Exec: l.Exec, Target: l.Target, Chunks: op.ids,
 		}
+		c.setMeta(&b, nil, l)
+		c.index[op.path] = b
 	}
 }

@@ -197,6 +197,12 @@ func (st *fakeStore) tree(t *testing.T) *areaclient.Tree {
 // the way: a hostile writer may put below a symlink).
 func (st *fakeStore) put(t *testing.T, p string, content []byte) {
 	t.Helper()
+	st.putWith(t, p, content, nil)
+}
+
+// putWith is put with the node edited by edit (a mode, an owner) first.
+func (st *fakeStore) putWith(t *testing.T, p string, content []byte, edit func(*areaclient.Node)) {
+	t.Helper()
 	ctx := context.Background()
 	var chunks []areaclient.Chunk
 	var ids []string
@@ -216,9 +222,13 @@ func (st *fakeStore) put(t *testing.T, p string, content []byte) {
 	if err := st.other.PutBatch(ctx, chunks); err != nil {
 		t.Fatal(err)
 	}
-	st.appendNode(t, p, areaclient.Node{
+	n := areaclient.Node{
 		Type: areaclient.TypeFile, Size: int64(len(content)), MTime: time.Now().UTC(), Chunks: ids, Sizes: sizes,
-	})
+	}
+	if edit != nil {
+		edit(&n)
+	}
+	st.appendNode(t, p, n)
 }
 
 func (st *fakeStore) putSymlink(t *testing.T, p, target string) {

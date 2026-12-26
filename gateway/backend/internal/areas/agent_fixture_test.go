@@ -98,7 +98,10 @@ func TestWriteAgentFixture(t *testing.T) {
 		fx.SHA256[p] = hex.EncodeToString(sum[:])
 	}
 	for _, n := range nodes {
-		fx.Expected = append(fx.Expected, fixtureNode(n))
+		fx.Expected = append(fx.Expected, fixtureNode{
+			Path: n.Path, Type: n.Type, Size: n.Size, Exec: n.Exec, MTime: n.MTime, Target: n.Target,
+			VersionID: n.VersionID, FileID: n.FileID, Chunks: n.Chunks, Sizes: n.Sizes,
+		})
 	}
 	b, err := json.MarshalIndent(fx, "", " ")
 	if err != nil {

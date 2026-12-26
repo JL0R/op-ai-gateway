@@ -6,7 +6,9 @@
 package areasync
 
 import (
+	"io/fs"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,3 +25,16 @@ const (
 // sameInode reports whether two infos describe the same file (device and
 // inode).
 func sameInode(a, b os.FileInfo) bool { return os.SameFile(a, b) }
+
+// ownersTracked is whether the host has numeric owners to read and set.
+const ownersTracked = true
+
+// FileOwner is the numeric owner of fi (an Lstat or Stat result); false
+// when the host does not report one.
+func FileOwner(fi fs.FileInfo) (Owner, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return Owner{}, false
+	}
+	return Owner{UID: int(st.Uid), GID: int(st.Gid)}, true
+}

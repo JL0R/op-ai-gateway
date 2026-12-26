@@ -27,7 +27,9 @@ const (
 // on when it was last synced and what the local file looked like then. A
 // local file whose size, mtime, exec bit or link target differs from its
 // entry has changed locally; a remote head other than VersionID has changed
-// remotely.
+// remotely. A KeepModes copy records the mode and owner of files and
+// directories too (Mode, UID, GID; nil in an entry written without them,
+// which adopts the local ones at the next scan) and compares them.
 type indexEntry struct {
 	Type      string   `json:"type"`
 	FileID    string   `json:"file_id"`
@@ -37,6 +39,9 @@ type indexEntry struct {
 	Exec      bool     `json:"exec,omitempty"`
 	Target    string   `json:"target,omitempty"`
 	Chunks    []string `json:"chunks,omitempty"`
+	Mode      *uint32  `json:"mode,omitempty"`
+	UID       *int     `json:"uid,omitempty"`
+	GID       *int     `json:"gid,omitempty"`
 }
 
 // indexDoc is index.json.

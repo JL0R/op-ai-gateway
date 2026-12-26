@@ -66,7 +66,7 @@ func (c *Client) CopyAt(ctx context.Context, srcID string, seq uint64, dstID, wr
 func (c *Client) copyNode(ctx context.Context, src, dst *areaState, dstID string, n Node, writer string, res *CopyResult) error {
 	switch n.Type {
 	case typeDir:
-		if _, err := c.Mkdir(ctx, dstID, n.Path, writer); err != nil {
+		if _, err := c.mkdir(ctx, dstID, n.Path, writer, n); err != nil {
 			return err
 		}
 		res.Dirs++
@@ -90,7 +90,9 @@ func (c *Client) copyNode(ctx context.Context, src, dst *areaState, dstID string
 func (c *Client) copyFile(ctx context.Context, src *areaState, dstID string, n Node, writer string) error {
 	rc := &fileReader{ctx: ctx, c: c, st: src, ids: n.Chunks, size: n.Size}
 	defer func() { _ = rc.Close() }()
-	res, err := c.Write(ctx, dstID, n.Path, rc, WriteOptions{Exec: n.Exec, MTime: n.MTime, Writer: writer})
+	res, err := c.Write(ctx, dstID, n.Path, rc, WriteOptions{
+		Exec: n.Exec, MTime: n.MTime, Writer: writer, Mode: n.Mode, UID: n.UID, GID: n.GID,
+	})
 	if err != nil {
 		return err
 	}

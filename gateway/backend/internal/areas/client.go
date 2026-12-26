@@ -175,11 +175,19 @@ type Node struct {
 	// Sizes is the plaintext size of each chunk, in order; nil for an
 	// entry written without them (a reader then sizes chunks with HEAD).
 	Sizes []int64
+	// Mode is a workload volume entry's file mode: the permission bits
+	// with setuid (04000), setgid (02000) and sticky (01000); 0 for an
+	// entry that carries none (every entry but a volume's, and those of
+	// older writers), which a working copy materializes with its defaults.
+	Mode uint32
+	// UID and GID are a volume entry's numeric owner; nil when it has none.
+	UID, GID *int
 }
 
 func exportNode(n Node) Node {
 	n.Chunks = slices.Clone(n.Chunks)
 	n.Sizes = slices.Clone(n.Sizes)
+	n.UID, n.GID = ownerID(n.UID), ownerID(n.GID)
 	return n
 }
 
@@ -478,6 +486,10 @@ type WriteOptions struct {
 	Exec        bool
 	MTime       time.Time // zero: now
 	Writer      string    // recorded in the entry and named in a conflict copy
+	// Mode, UID and GID are the file mode and owner of a volume entry
+	// (Node.Mode); CopyAt keeps them, every other writer leaves them unset.
+	Mode     uint32
+	UID, GID *int
 }
 
 // WriteResult is the written node. ConflictPath is set (and equals
@@ -511,7 +523,10 @@ func (c *Client) Write(ctx context.Context, areaID, path string, r io.Reader, o 
 	if mtime.IsZero() {
 		mtime = c.now()
 	}
-	n := Node{Path: path, Type: typeFile, Size: up.size, Exec: o.Exec, MTime: mtime.UTC(), Chunks: up.ids, Sizes: up.sizes}
+	n := Node{
+		Path: path, Type: typeFile, Size: up.size, Exec: o.Exec, MTime: mtime.UTC(), Chunks: up.ids, Sizes: up.sizes,
+		Mode: o.Mode, UID: o.UID, GID: o.GID,
+	}
 	return c.commitFile(ctx, st, up, n, o.BaseVersion, base, o.Writer)
 }
 
@@ -654,6 +669,12 @@ func hasConflict(conflicts []wireConflict, fileID string) bool {
 
 // Mkdir creates the directory path and any missing parents.
 func (c *Client) Mkdir(ctx context.Context, areaID, path, writer string) (Node, error) {
+	return c.mkdir(ctx, areaID, path, writer, Node{})
+}
+
+// mkdir creates the directory path, with the mode and owner of attrs, and
+// any missing parents (without either).
+func (c *Client) mkdir(ctx context.Context, areaID, path, writer string, attrs Node) (Node, error) {
 	path, err := cleanTarget(path)
 	if err != nil {
 		return Node{}, err
@@ -674,16 +695,23 @@ func (c *Client) Mkdir(ctx context.Context, areaID, path, writer string) (Node, 
 			return Node{}, err
 		}
 		now := c.now()
-		entries, err := dirPuts(st, append(parents, path), now, writer)
+		entries, err := dirPuts(st, parents, now, writer)
 		if err != nil {
 			return Node{}, err
 		}
-		own := entries[len(entries)-1]
-		conflicts, err := st.appendOnce(ctx, entries)
+		d := Node{
+			Path: path, Type: typeDir, MTime: now, FileID: st.keys.FileID(path), VersionID: areacrypt.NewVersionID(),
+			Mode: attrs.Mode, UID: attrs.UID, GID: attrs.GID,
+		}
+		own, _, err := newPut(st.keys, &d, "", writer)
+		if err != nil {
+			return Node{}, err
+		}
+		conflicts, err := st.appendOnce(ctx, append(entries, own))
 		switch {
 		case err == nil:
 			_ = st.refresh(ctx)
-			return Node{Path: path, Type: typeDir, MTime: now, FileID: own.FileID, VersionID: own.NewVersionID}, nil
+			return exportNode(d), nil
 		case !errors.Is(err, errConflict):
 			return Node{}, err
 		case hasConflict(conflicts, own.FileID):

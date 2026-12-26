@@ -353,6 +353,14 @@ reconnect. The check compares seqs only
 so reading the tail of a multi-GiB file costs no per-chunk HEAD; an entry written without sizes (an older writer)
 falls back to the HEAD path, and every fetched chunk is checked against its recorded size.
 
+**Modes and owners.** A put payload of a workload volume's file or directory also records its mode (`mode`: the
+permission bits with setuid `04000`, setgid `02000` and sticky `01000`) and, where the writing agent may chown,
+its numeric owner (`uid`, `gid`); all three are omitted otherwise, so every other entry is unchanged
+([ADR-191](../09-architecture-decisions.md#adr-191--area-entries-carry-an-optional-file-mode-and-owner-for-volumes)).
+A reader drops bits above `07777` and an owner id outside `0` to `2^32-2`. A mode of `0` cannot be recorded (it
+reads as "none"): a `0000` file comes back with the defaults. Older readers ignore the fields; checkpoints carry
+each entry's payload unchanged, so compaction keeps them.
+
 **Paths.** A path is absolute and `/`-separated, valid UTF-8 without control characters, with no `.`, `..` or
 empty segment and no trailing `/`; each segment is at most 255 bytes and the whole at most 4096. Names are
 case-sensitive and kept byte-exact, nothing is normalized. A violation is `files.invalid_path`. **Composed
@@ -403,7 +411,8 @@ lists the retained states (the checkpoint's, and every journal record), newest f
 `OpenAt` read a directory or a file as of a seq; `Versions` lists every retained put or delete of one path, newest
 first, each opened and its sealed path verified against the file id. `RestoreAt(seq, path, to)` brings a file
 or folder back: in place it re-puts every node that differs from the state at `seq` (with the old node's chunks,
-sizes and mode) and deletes what was added below the path since; to a new `to` path it copies the subtree there
+sizes, exec bit and a volume entry's file mode and owner; a node whose mode or owner alone differs counts as
+different) and deletes what was added below the path since; to a new `to` path it copies the subtree there
 (`to` must not exist). A chunk the state needs and the server no longer has fails the restore as
 `files.storage_unavailable` before anything is appended, and the appends run in records of at most 1000 entries.
 It skips nodes that are unchanged; a node a concurrent writer changed meanwhile is not overwritten: a refused file
@@ -971,7 +980,8 @@ against `testdata/vectors.json`):
 - **No lost writer.** A remote delete of a locally changed file keeps the file and pushes it back as a new version;
   a remote put over a local change becomes a conflict copy named like the gateway's, `<stem> (conflict agent <8 hex>
   <YYYY-MM-DD HHMMSS> UTC)<ext>`; a conflict **inside `.git/`** is dropped rather than copied (`sync.git_conflict_dropped`).
-  A change detected by size, mtime and exec bit (like rsync).
+  A change detected by size, mtime and exec bit (like rsync); a workload volume's copy also compares the mode and
+  owner of files and directories ([§18](#18-workload-volumes)).
 - **Ignore rules.** A gitignore-subset `.opignore` plus the defaults `node_modules/`, `.venv/`, `target/`, `dist/`,
   `__pycache__/`, `.cache/` and the engine's own `.opclone-*`: ignored paths are never pushed, never
   materialized and never deleted by a pull.
@@ -1100,9 +1110,23 @@ document volume without an area is `volume_unavailable`; an agent without `workl
 `volumes_unsupported` (`not_permitted`). It restores the area into
 `<workload_areas_dir>/<container or instance id>/<area id>/vol`, bind-mounted read-write at the volume's
 `mount_path`, with a staging copy beside it in `work/`: a **reflink copy via `FICLONE` on Linux** where the file
-system supports it, else a plain copy; never inside the mount. At **every start** the whole tree is chowned to the
-image's numeric `User` (`uid` or `uid:gid`), else left root-owned (a named user in the image resolves to root);
-directory modes are not preserved by areas, only the exec bit of files. The ServerAgent must run as root or hold
+system supports it, else a plain copy; never inside the mount.
+
+**Modes and owners** ([ADR-191](../09-architecture-decisions.md#adr-191--area-entries-carry-an-optional-file-mode-and-owner-for-volumes)).
+A volume's copy keeps the mode of every file and directory (permission bits with setuid, setgid and sticky) in
+its area entries, and its numeric owner when the agent may chown (root or `CAP_CHOWN`): a chmod or chown alone is a
+change that is pushed, and a restore, a move or a new working copy materializes them (a directory's mode is set at
+the end of the pull, so a `0500` directory is still filled). The staging copy carries both in each direction, and a
+file whose content is unchanged gets a new mode or owner in place. At **every start** each entry whose area entry
+has **no** owner is chowned to the image's numeric `User` (`uid` or `uid:gid`), else left as it is (a named user in
+the image resolves to root); an entry with an owner keeps it. An entry is written with an owner the first time
+the volume pushes it, so a change of the image's user later reaches only entries without one. **Upgrade:** a
+working copy whose index predates this has no modes or owners in it; its first scan adopts the local ones without
+a push, so the area gets an entry's mode and owner the next time that entry changes. Until then a restore, a move
+or a new working copy of it falls back to `0644` (`0755` with the exec bit), `0755` for directories and the
+image's user, as before. A pulled entry without them (an older writer's) is materialized with those defaults and
+its local values are adopted at the next scan in the same way, so the image's user given after the pull is not
+pushed back. The ServerAgent must run as root or hold
 `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER`; without them it does not declare
 `workload_volumes` (it still declares `area_sync`) and refuses a container with volumes.
 
@@ -1215,8 +1239,8 @@ once, while the restore's lease is still held, before `mark_failed` is answered.
 gateway creates an empty exclusive area for the same owner (a live duplicate is `409 files.conflict`; the UI notes
 that an earlier restore may have finished after the request was lost), leases it as `gateway-restore/<job id>` and
 streams the state at the seq into it (`CopyAt`: the tree is built once, then file by file, one file in flight,
-**nothing on the gateway's disk**, at most 100,000 entries else `files.too_large`, keeping the exec bit, mtime and
-symlinks); a failed copy releases the lease and soft-deletes the new area. The source needs no lease, and **the
+**nothing on the gateway's disk**, at most 100,000 entries else `files.too_large`, keeping the exec bit, mtime,
+symlinks and the modes and owners of files and directories); a failed copy releases the lease and soft-deletes the new area. The source needs no lease, and **the
 container's spec is not changed**: the admin adds the volume. (The 100,000 bound is checked after the tree is
 built: a checkpoint is a sealed document with no entry count in a header.)
 
@@ -1291,10 +1315,10 @@ its volumes). An agent keeps reporting a container removed from the document, wh
   the 60 s rescan for the unwatched directories; raise the sysctl to restore the 200 ms latency.
 - **A final push still pending when a ServerAgent restarts cannot be retried** for an agent session's copies (the
   area keys live in memory only); a volume keeps its retained marker and data and pushes them at the next start.
-- **Volumes keep only the exec bit.** An area entry stores no mode or owner: after a restore, a move to another
-  server or a new working copy, files come back `0644` (`0755` with the exec bit) and directories `0755`, owned by
-  the image's numeric `User`. An image that needs other modes or owners sets them in its entrypoint, as the
-  postgres image does for its data directory. Keeping modes would change the area entry format and is later work.
+- **A volume entry unchanged since the upgrade to modes and owners has none in its area entry**
+  ([§18](#18-workload-volumes)): a restore, a move or a new working copy gives it `0644` (`0755` with the exec bit),
+  `0755` for a directory and the image's numeric `User` until the entry next changes. An older gateway's restore
+  drops modes and owners (its restored entries fall back the same way), and a `0000` mode is not recorded.
 - **A storage-agent outage longer than the lease TTL (30 s) stops every volume container** of that storage server
   with `volume_lease_lost`: a lapsed lease ends the run (the backoff restarts the container once the storage
   server answers again).

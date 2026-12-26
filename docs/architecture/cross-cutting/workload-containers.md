@@ -1108,7 +1108,7 @@ single-instance volume** is part of the sealed document and the agent's cache
 
 **What the ServerAgent does** ([File Areas §18](file-areas.md#18-workload-volumes)): acquire the lease before the
 container is created, restore into `<workload_areas_dir>/<container or instance id>/<area id>/vol`, mount it at
-`mount_path`, chown the tree to the image's numeric `User`, snapshot every interval (pre-snapshot, pause, stage with a
+`mount_path`, chown the entries without a kept owner to the image's numeric `User`, snapshot every interval (pre-snapshot, pause, stage with a
 `FICLONE` reflink where the file system has one, unpause, push, mark), and on stop push, mark `clean` and release.
 A start is refused with the reasons `volume_leased`, `volume_unavailable` or `volumes_unsupported` (the last one is
 the container's `not_permitted` case); the stop reasons `volume_lease_lost` and `volume_unpause_failed` read as a crash and the
@@ -1138,8 +1138,13 @@ hands the lease over through the old server's release (or its TTL); the old serv
 **Not yet run on hardware:** the `FICLONE` staging copy and the real Docker pause, unpause and exec calls
 ([File Areas §20](file-areas.md#20-operator-notes-and-known-limits)).
 
-**Known limits.** A volume keeps only the exec bit of its files: after a restore, a move or a new working copy,
-files come back `0644` (`0755` with the exec bit) and directories `0755`, owned by the image's numeric `User`; an
-image that needs other modes or owners fixes them in its entrypoint, as the postgres image does. A storage-agent
+**Modes and owners.** A volume keeps the mode (setuid, setgid and sticky included) and, where the agent may chown,
+the numeric owner of every file and directory across a restore, a move and a new working copy
+([File Areas §18](file-areas.md#18-workload-volumes),
+[ADR-191](../09-architecture-decisions.md#adr-191--area-entries-carry-an-optional-file-mode-and-owner-for-volumes)).
+
+**Known limits.** An entry unchanged since the upgrade to modes and owners comes back `0644` (`0755` with the exec
+bit), `0755` for a directory and owned by the image's numeric `User` until it next changes; an image that needs
+other modes or owners for such data still fixes them in its entrypoint, as the postgres image does. A storage-agent
 outage longer than the lease TTL (30 s) stops every volume container of that storage server with
 `volume_lease_lost` (a lapsed lease ends the run; the backoff restarts it once the storage server answers).

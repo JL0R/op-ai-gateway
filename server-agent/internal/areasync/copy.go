@@ -25,6 +25,7 @@ import (
 	"op-ai-server-agent/internal/areacrypt"
 	"op-ai-server-agent/internal/fsx"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -127,7 +128,27 @@ type Spec struct {
 	// ...): a workload volume syncs every file its container writes, only
 	// an .opignore in it keeps something local.
 	NoDefaultIgnores bool
+	// KeepModes keeps the mode of every file and directory (the permission
+	// bits with setuid, setgid and sticky) in the area: a chmod is a change
+	// that is pushed, and a pulled entry that carries a mode is materialized
+	// with it (one without gets 0644, or 0755 with the exec bit, and a
+	// directory 0755). Only a workload volume's copy sets it (ADR-191); it
+	// has no effect on a read-only copy or on Windows. An index entry
+	// written without a mode (by an agent that predates it, or for a pulled
+	// entry without one) adopts the local mode at the next scan instead of
+	// pushing it.
+	KeepModes bool
+	// KeepOwners, with KeepModes, keeps the numeric owner (uid and gid) of
+	// every file and directory the same way. Set it only where the agent may
+	// chown (root or CAP_CHOWN): a pulled owner is applied best effort.
+	KeepOwners bool
 }
+
+// keepModes reports whether the copy reads, pushes and materializes modes.
+func (c *Copy) keepModes() bool { return c.spec.KeepModes && !c.spec.ReadOnly && execTracked }
+
+// keepOwners reports whether the copy reads, pushes and materializes owners.
+func (c *Copy) keepOwners() bool { return c.keepModes() && c.spec.KeepOwners && ownersTracked }
 
 // Owner is the numeric owner of the working tree's entries.
 type Owner struct{ UID, GID int }
@@ -202,6 +223,9 @@ type Copy struct {
 	// unlocked are the read-only copy's directories a pass touched: true
 	// once made writable; all are given mode 0555 again at its end.
 	unlocked map[string]bool
+	// dirMetas are the directories a pass materialized whose remote node
+	// carries a mode or owner, set at its end (setDirMetas).
+	dirMetas map[string]areaclient.Node
 
 	smu     sync.Mutex // guards state, stopping and runs
 	state   State
@@ -333,6 +357,28 @@ func (c *Copy) State() State {
 	c.smu.Lock()
 	defer c.smu.Unlock()
 	return c.state
+}
+
+// OwnedNames are the working-tree names (slash-separated, relative to the
+// tree) whose area entry carries an owner, for a KeepOwners copy: the
+// entries that keep their own owner rather than take a fallback such as
+// the image's user. nil for any other copy.
+func (c *Copy) OwnedNames() map[string]bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.keepOwners() || c.tree == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for p, n := range c.tree.Nodes {
+		if n.Type == areaclient.TypeSymlink || n.UID == nil && n.GID == nil {
+			continue
+		}
+		if rel, ok := hostRel(p); ok {
+			out[filepath.ToSlash(rel)] = true
+		}
+	}
+	return out
 }
 
 // PendingChanges counts the local changes of the working tree that are not

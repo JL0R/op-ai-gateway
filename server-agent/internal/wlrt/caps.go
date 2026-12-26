@@ -16,3 +16,9 @@ import "sync"
 // (volumes_unsupported, Options.NoVolumes): a volume it could not read
 // whole would never be pushed again, one it could not restore never start.
 var VolumeCapable = sync.OnceValue(volumeCapable)
+
+// canChown reports whether this process may give a file any owner (root or
+// CAP_CHOWN; probed once): only then does a volume keep its entries'
+// owners (areasync.Spec.KeepOwners), else they take the image's user as
+// before.
+var canChown = sync.OnceValue(chownCapable)

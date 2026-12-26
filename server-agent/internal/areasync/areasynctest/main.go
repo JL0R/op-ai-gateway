@@ -50,6 +50,7 @@ func run() error {
 	stale := flag.Uint64("stale-epoch", 0, "append under this fixed epoch instead of a lease (fencing test)")
 	once := flag.Bool("once", false, "pull, push once, print the outcome and exit")
 	pushPoll := flag.Duration("push-poll", 0, "push pending local changes at this period (a stand-in for a change watcher on platforms without one)")
+	keepModes := flag.Bool("keep-modes", false, "keep file and directory modes in the area, as a workload volume's copy does")
 	flag.Parse()
 
 	dek, err := hex.DecodeString(*dekHex)
@@ -61,7 +62,7 @@ func run() error {
 		return err
 	}
 	t := areaclient.Target{BaseURL: *target, Secret: *secret}
-	spec := areasync.Spec{AreaID: *area, Keys: keys, Mode: *mode, IntervalSeconds: *interval, Writer: *writer}
+	spec := areasync.Spec{AreaID: *area, Keys: keys, Mode: *mode, IntervalSeconds: *interval, Writer: *writer, KeepModes: *keepModes}
 	if *relay {
 		spec.Relay = []areaclient.Target{t}
 	} else {

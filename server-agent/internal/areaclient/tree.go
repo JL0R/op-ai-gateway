@@ -63,6 +63,29 @@ type Node struct {
 	// sizes, nil for an entry written without them.
 	Chunks []string
 	Sizes  []int64
+	// Mode is a workload volume entry's file mode: the permission bits with
+	// setuid (04000), setgid (02000) and sticky (01000); 0 for an entry that
+	// carries none, which a working copy materializes with its defaults.
+	Mode uint32
+	// UID and GID are a volume entry's numeric owner; nil when it has none.
+	UID, GID *int
+}
+
+// modeBits are the bits of an entry's mode: permissions, setuid, setgid
+// and sticky.
+const modeBits = 0o7777
+
+// maxOwnerID is the largest numeric owner id an entry keeps (the 32-bit id
+// space without -1, which chown reads as "unchanged").
+const maxOwnerID = 1<<32 - 2
+
+// ownerID is a payload's owner id when it is one, else nil.
+func ownerID(v *int) *int {
+	if v == nil || *v < 0 || *v > maxOwnerID {
+		return nil
+	}
+	id := *v
+	return &id
 }
 
 // Tree is an area's namespace at journal seq Seq: every live entry by clean
@@ -285,6 +308,11 @@ type putPayload struct {
 	// writers that predate it.
 	Sizes  []int64 `json:"sizes,omitempty"`
 	Writer string  `json:"writer"`
+	// Mode, UID and GID are a volume entry's file mode and numeric owner;
+	// absent in every other entry and in entries of older writers.
+	Mode uint32 `json:"mode,omitempty"`
+	UID  *int   `json:"uid,omitempty"`
+	GID  *int   `json:"gid,omitempty"`
 }
 
 type deletePayload struct {
@@ -312,6 +340,7 @@ func (c *Client) PutEntry(path string, n Node, base, writer string) (Entry, erro
 	plain, err := json.Marshal(putPayload{
 		Path: c.keys.SealPath(fid, path), Type: n.Type, Size: n.Size, Exec: n.Exec,
 		MTime: n.MTime.UTC(), Target: n.Target, Chunks: chunks, Sizes: n.Sizes, Writer: writer,
+		Mode: n.Mode & modeBits, UID: ownerID(n.UID), GID: ownerID(n.GID),
 	})
 	if err != nil {
 		return Entry{}, err
@@ -370,6 +399,7 @@ func (t *Tree) decodePut(fileID, versionID string, plain []byte) (string, Node, 
 	return path, Node{
 		Type: p.Type, Size: p.Size, Exec: p.Exec, MTime: p.MTime, Target: p.Target,
 		VersionID: versionID, FileID: fileID, Chunks: p.Chunks, Sizes: chunkSizes(&p),
+		Mode: p.Mode & modeBits, UID: ownerID(p.UID), GID: ownerID(p.GID),
 	}, nil
 }
 

@@ -673,7 +673,7 @@ func TestMirrorTreeCopiesChangesOnly(t *testing.T) {
 	must(os.WriteFile(filepath.Join(src, "a", "b", "f"), []byte("one"), 0o640))
 	must(os.WriteFile(filepath.Join(src, "gone"), []byte("x"), 0o600))
 	must(os.Symlink(outside, filepath.Join(src, "escape")))
-	must(mirrorTree(src, dst, nil))
+	must(mirrorTree(src, dst, false))
 	if got, err := os.ReadFile(filepath.Join(dst, "a", "b", "f")); err != nil || string(got) != "one" {
 		t.Fatalf("copied %q, %v", got, err)
 	}
@@ -685,7 +685,7 @@ func TestMirrorTreeCopiesChangesOnly(t *testing.T) {
 	// Unchanged: left alone (same inode). Changed or removed: followed.
 	must(os.Remove(filepath.Join(src, "gone")))
 	must(os.WriteFile(filepath.Join(src, "new"), []byte("n"), 0o600))
-	must(mirrorTree(src, dst, nil))
+	must(mirrorTree(src, dst, false))
 	fi2, _ := os.Stat(filepath.Join(dst, "a", "b", "f"))
 	if inode(t, fi2) != ino {
 		t.Fatal("an unchanged file was copied again")
@@ -694,7 +694,7 @@ func TestMirrorTreeCopiesChangesOnly(t *testing.T) {
 		t.Fatal("removal or addition not mirrored")
 	}
 	must(os.WriteFile(filepath.Join(src, "a", "b", "f"), []byte("two!"), 0o640))
-	must(mirrorTree(src, dst, nil))
+	must(mirrorTree(src, dst, false))
 	if got, _ := os.ReadFile(filepath.Join(dst, "a", "b", "f")); string(got) != "two!" {
 		t.Fatalf("changed file %q", got)
 	}
@@ -752,12 +752,12 @@ func TestMirrorTreeKeepsWhatItCannotRead(t *testing.T) {
 	must(os.MkdirAll(filepath.Join(src, "keep", "sub"), 0o750))
 	must(os.WriteFile(filepath.Join(src, "keep", "sub", "f"), []byte("deep"), 0o640))
 	must(os.WriteFile(filepath.Join(src, "top"), []byte("old"), 0o640))
-	must(mirrorTree(src, dst, nil))
+	must(mirrorTree(src, dst, false))
 	must(os.Chmod(filepath.Join(src, "keep"), 0))
 	t.Cleanup(func() { _ = os.Chmod(filepath.Join(src, "keep"), 0o750) })
 	must(os.WriteFile(filepath.Join(src, "top"), []byte("newer"), 0o640))
 	must(os.Chmod(filepath.Join(src, "top"), 0))
-	if err := mirrorTree(src, dst, nil); err == nil {
+	if err := mirrorTree(src, dst, false); err == nil {
 		t.Fatal("an unreadable directory and file mirrored without an error")
 	}
 	if got, err := os.ReadFile(filepath.Join(dst, "keep", "sub", "f")); err != nil || string(got) != "deep" {

@@ -878,7 +878,7 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 		return oc, err
 	}
 	if owner != nil {
-		chownTree(work, owner)
+		chownTree(work, owner, nil)
 	}
 	if err := r.mountArea(a, spec.ReadOnly, work, target, &oc); err != nil {
 		return oc, err
@@ -931,7 +931,11 @@ func (r *Runtime) areaCopySpec(a InstanceArea, all []InstanceArea, owner *areasy
 	}
 	if a.Kind == AreaKindVolume {
 		spec.Owner, spec.NoDefaultIgnores = nil, true
+		// A volume keeps its modes, and its owners where the agent may
+		// chown (ADR-191).
+		spec.KeepModes, spec.KeepOwners = true, canChown()
 		oc.vol = newVolumeCopy(dir, a)
+		oc.vol.keepOwners = spec.KeepOwners
 		// A volume's lapsed lease ends the run: never taken back.
 		oc.lease.NoRegain = true
 	}
@@ -1031,7 +1035,7 @@ func (r *Runtime) mountArea(a InstanceArea, readOnly bool, work, target string, 
 	switch a.Kind {
 	case AreaKindVolume:
 		// The restored state goes into the tree the container sees.
-		if err := mirrorTree(oc.vol.work, oc.vol.vol, nil); err != nil {
+		if err := mirrorTree(oc.vol.work, oc.vol.vol, oc.vol.keepOwners); err != nil {
 			return err
 		}
 		// Marked from the open on: should the agent or the host die while
@@ -1220,16 +1224,17 @@ func nestedRoots(root string, all []InstanceArea) []string {
 }
 
 // chownTree gives every entry of the tree at dir the owner (links
-// themselves, never their targets), through an os.Root so nothing outside
-// the tree is touched. Failures are ignored: the agent checked it may chown.
-func chownTree(dir string, o *areasync.Owner) {
+// themselves, never their targets) but the names in keep (slash-separated,
+// relative to dir), through an os.Root so nothing outside the tree is
+// touched. Failures are ignored: the agent checked it may chown.
+func chownTree(dir string, o *areasync.Owner, keep map[string]bool) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return
 	}
 	defer func() { _ = root.Close() }()
 	_ = fs.WalkDir(root.FS(), ".", func(name string, _ fs.DirEntry, err error) error {
-		if err == nil {
+		if err == nil && !keep[name] {
 			_ = root.Lchown(name, o.UID, o.GID)
 		}
 		return nil

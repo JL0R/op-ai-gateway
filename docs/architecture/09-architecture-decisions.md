@@ -19077,3 +19077,42 @@ across a restart (adoption force-removes agent instances today, and the stdio re
 one shared volume for all sessions of a template (cross-session leakage, which ADR-178 rules out).
 → [File Areas §17](cross-cutting/file-areas.md#17-the-agent-state-area-and-surviving-a-serveragent-restart),
 [Agent Workloads §10.2](cross-cutting/agent-workloads.md#102-the-state-area-and-surviving-a-serveragent-restart).
+
+## ADR-191 — Area entries carry an optional file mode and owner for volumes
+
+**Context:** a put entry's payload held only the exec bit, so a workload volume came back from a restore, a move to
+another server or a new working copy with files `0644` (`0755` with the exec bit), directories `0755` and every
+entry owned by the image's numeric `User`. An image that expects a `0600` key file or a `0700` directory owned by
+another uid broke after its first restore or move (#556).
+
+**Decision:**
+
+- **Three optional payload fields.** `mode` (the permission bits with setuid `04000`, setgid `02000` and sticky
+  `01000`, omitted when `0`) and `uid`, `gid` (omitted when unknown), in the sealed put payload of the gateway and
+  the agent alike, and on `Node` in both modules. A reader masks the mode to `07777` and drops an owner id outside
+  `0` to `2^32-2`. The fixed part of the gateway's payload bound grows from 256 to 320 bytes.
+- **Only a volume writes them.** The agent's sync engine reads, compares and materializes modes only for a copy
+  with `Spec.KeepModes` (set by the volume runtime), and owners only with `Spec.KeepOwners` (set where the agent
+  is root or holds `CAP_CHOWN`). Agent session roots, state areas, the portal and the file tools write none.
+- **No mass push.** An index entry without a mode or owner (an older agent's, or a pulled entry without them)
+  adopts the local values at the next scan instead of pushing them; a later change pushes them.
+- **The image's user is the fallback.** At a start, entries whose area entry has an owner keep it, the others are
+  chowned to the image's numeric `User` as before.
+- **The gateway carries them.** An in-place restore and `CopyAt` (restore into a new volume) keep the fields, and a
+  restore treats a node whose mode or owner alone differs as changed.
+
+**Compatibility:** the payload is decoded without `DisallowUnknownFields`, so an older agent or gateway ignores the
+fields (it materializes the defaults), and checkpoints carry raw payloads, so compaction keeps them. An older
+gateway's restore rebuilds payloads from its own `Node` and drops them. The crypto test vectors pin no payload JSON
+and are unchanged.
+
+**Consequence:** a volume's modes and owners survive a restore, a move and a fresh working copy once each entry has
+been pushed by an upgraded agent; an entry unchanged since the upgrade keeps the old defaults until it changes. A
+volume restored on another host can carry setuid files and arbitrary owners into the agent's areas directory, which
+must stay owned by the agent (as it already must for the plaintext working copies). A `0000` mode is not recorded.
+
+**Rejected:** pushing every entry once after the upgrade to backfill its mode (a full re-read and one journal entry
+per file of every volume), and storing modes in a side document (a second write path that compaction and restore
+would have to keep in step).
+→ [File Areas §5](cross-cutting/file-areas.md#5-the-wire-protocol), [§18](cross-cutting/file-areas.md#18-workload-volumes),
+[Workload Containers §13](cross-cutting/workload-containers.md#13-persistent-volumes).
