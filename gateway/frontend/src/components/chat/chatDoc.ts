@@ -1135,6 +1135,21 @@ export function toolSettings(
   return out;
 }
 
+// Whether a stored chat's "always allow" covers userId's own turns. A personal chat stores one
+// chat-wide `tools_always_allow`; a project chat stores, server-owned, the members who allowed it
+// (`tools_always_allow_users`), so one member's allow never runs another member's tool calls. A
+// save or run body still names only `tools_always_allow`: in a project chat the gateway reads it
+// as the saving member's own choice.
+export function alwaysAllowFor(settings: unknown, userId: string): boolean {
+  const s = (settings ?? {}) as { tools_always_allow?: unknown; tools_always_allow_users?: unknown };
+  if (s.tools_always_allow === true) return true;
+  return (
+    userId !== '' &&
+    Array.isArray(s.tools_always_allow_users) &&
+    s.tools_always_allow_users.includes(userId)
+  );
+}
+
 // The server ids of a stored `mcp_server_ids`: strings only, anything else dropped.
 export function mcpServerIdsFrom(raw: unknown): string[] {
   return Array.isArray(raw)

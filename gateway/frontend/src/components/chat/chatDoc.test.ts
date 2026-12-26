@@ -47,6 +47,7 @@ import {
   metricsOf,
   normalizeDoc,
   toolSettings,
+  alwaysAllowFor,
   historyBeforeAnswer,
   optionsOr,
   parseAudioPassthrough,
@@ -2282,6 +2283,18 @@ describe('tool calling in the document', () => {
       'assistant',
     ]);
     expect(messages.map(toStoredMessage)).toEqual(doc.messages);
+  });
+});
+
+describe('alwaysAllowFor', () => {
+  it("reads a project chat's always-allow per member, a personal chat's chat-wide", () => {
+    expect(alwaysAllowFor({ tools_always_allow: true }, 'usr_a')).toBe(true);
+    const project = { tools_always_allow_users: ['usr_a'] };
+    expect(alwaysAllowFor(project, 'usr_a')).toBe(true);
+    expect(alwaysAllowFor(project, 'usr_b')).toBe(false);
+    expect(alwaysAllowFor(project, '')).toBe(false);
+    expect(alwaysAllowFor({ tools_always_allow_users: 'usr_a' }, 'usr_a')).toBe(false);
+    expect(alwaysAllowFor(undefined, 'usr_a')).toBe(false);
   });
 });
 

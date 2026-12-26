@@ -68,6 +68,7 @@ import {
   historyHasImage,
   mcpServerIdsFrom,
   toolSettings,
+  alwaysAllowFor,
   toStoredMessage,
   holdsStoredAudio,
   imageSetting,
@@ -923,6 +924,9 @@ export function ChatStoreProvider({
   const [mcpServerIds, setMcpServerIds] = useState<string[]>([]);
   const [toolsAlwaysAllow, setToolsAlwaysAllow] = useState(false);
   const toolsAlwaysAllowTouchedRef = useRef(false);
+  // In a project chat the always-allow is each member's own (alwaysAllowFor): read for this user.
+  const userIdRef = useRef(userId);
+  userIdRef.current = userId;
   // The picker's list, tagged with the chat it was fetched for (null: before a chat is open), so a
   // newly opened chat is never judged by the previous chat's list while its own is in flight.
   const [mcpServerList, setMcpServerList] = useState<{
@@ -1715,7 +1719,7 @@ export function ChatStoreProvider({
     rememberBase(adopted);
     if (chatId === activeChatIdRef.current) setTurnUserId(turnUserOf(adopted.content));
     if (chatId !== activeChatIdRef.current || toolsAlwaysAllowTouchedRef.current) return;
-    setToolsAlwaysAllow((settings as { tools_always_allow?: boolean }).tools_always_allow === true);
+    setToolsAlwaysAllow(alwaysAllowFor(settings, userIdRef.current));
   });
   onAwaitingApproval((chatId) => {
     setChatApprovalPending(chatId, true);
@@ -1797,7 +1801,9 @@ export function ChatStoreProvider({
       // activateChat does not seed reverts to its default and is written over the stored value
       // by the next save). A freshly loaded chat has had no toggle yet in this tab.
       setMcpServerIds(mcpServerIdsFrom(doc.settings.mcp_server_ids));
-      setToolsAlwaysAllow(doc.settings.tools_always_allow === true);
+      setToolsAlwaysAllow(
+        alwaysAllowFor((chat.content as { settings?: unknown } | null)?.settings, userIdRef.current),
+      );
       toolsAlwaysAllowTouchedRef.current = false;
       // The thread's pinned kind, like every other setting: seeded from the
       // loaded document. A setting activateChat does NOT seed reverts to its

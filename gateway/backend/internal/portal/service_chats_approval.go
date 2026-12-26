@@ -328,7 +328,15 @@ func (s *Service) PrepareChatApprovalRun(ctx context.Context, owner auth.Token, 
 	if chatCreator(chatMetaOf(rd.row)) != owner.UserID {
 		settings.RunAsTokenID = ""
 	}
-	if req.AlwaysAllowChat != nil {
+	switch {
+	case req.AlwaysAllowChat == nil:
+	case rd.row.ProjectID != "":
+		// A project chat's always-allow is the answering member's own.
+		settings.ToolsAlwaysAllowUsers = memberAlwaysAllow(settings.ToolsAlwaysAllowUsers, owner.UserID, req.AlwaysAllowChat)
+		if doc.Settings, err = withSettingsValue(doc.Settings, "tools_always_allow_users", settings.ToolsAlwaysAllowUsers); err != nil {
+			return ChatApprovalRun{}, err
+		}
+	default:
 		settings.ToolsAlwaysAllow = storedToolsAlwaysAllow(req.AlwaysAllowChat, nil)
 		if doc.Settings, err = withSettingsKey(doc.Settings, "tools_always_allow", *req.AlwaysAllowChat); err != nil {
 			return ChatApprovalRun{}, err
@@ -357,6 +365,16 @@ func (s *Service) PrepareChatApprovalRun(ctx context.Context, owner auth.Token, 
 // withSettingsKey sets (true) or removes (false, the omitted default) a boolean
 // key of the stored settings object, keeping every other member as it was.
 func withSettingsKey(settings json.RawMessage, key string, on bool) (json.RawMessage, error) {
+	if !on {
+		return withSettingsValue(settings, key, nil)
+	}
+	return withSettingsValue(settings, key, true)
+}
+
+// withSettingsValue sets key of the stored settings object to v, or removes it
+// for nil and for an empty string list (the omitted default), keeping every
+// other member as it was.
+func withSettingsValue(settings json.RawMessage, key string, v any) (json.RawMessage, error) {
 	obj, ok := parseJSONObject(settings)
 	if !ok {
 		obj = jsonObject{}
@@ -367,8 +385,12 @@ func withSettingsKey(settings json.RawMessage, key string, on bool) (json.RawMes
 			out = append(out, f)
 		}
 	}
-	if on {
-		out = append(out, jsonField{key: key, val: json.RawMessage("true")})
+	if list, isList := v.([]string); v != nil && (!isList || len(list) > 0) {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, jsonField{key: key, val: raw})
 	}
 	return out.marshal()
 }

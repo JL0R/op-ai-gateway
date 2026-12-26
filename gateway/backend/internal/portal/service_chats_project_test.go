@@ -462,7 +462,7 @@ func TestPinServerSettingsKeepsCleanContent(t *testing.T) {
 		{`{"settings":{"turn_user_id":"usr_w2","run_as_token_id":"tok_other","agent_session_id":"ses_1","agent_template_id":"tpl"},"messages":[]}`, true},
 		{`["not","an","object"]`, false},
 	} {
-		if got := pinServerSettings(json.RawMessage(tc.content), stored, tc.creator); string(got) != tc.content {
+		if got := pinServerSettings(json.RawMessage(tc.content), stored, chatSaver{creator: tc.creator}); string(got) != tc.content {
 			t.Errorf("pinServerSettings(%s) = %s, want it unchanged", tc.content, got)
 		}
 	}
@@ -470,7 +470,7 @@ func TestPinServerSettingsKeepsCleanContent(t *testing.T) {
 	// session, never the client's.
 	forged := json.RawMessage(`{"settings":{"turn_user_id":"usr_w2","run_as_token_id":"tok_w1","agent_session_id":"ses_1","Agent_Session_ID":"ses_x","agent_template_id":"tpl"},"messages":[]}`)
 	var st ChatRunSettings
-	if err := json.Unmarshal(parseChatDoc(pinServerSettings(forged, stored, false)).Settings, &st); err != nil {
+	if err := json.Unmarshal(parseChatDoc(pinServerSettings(forged, stored, chatSaver{})).Settings, &st); err != nil {
 		t.Fatal(err)
 	}
 	if st.AgentSessionID != "ses_1" {
@@ -536,5 +536,102 @@ func TestDemotedCreatorCannotDeleteSharedChat(t *testing.T) {
 	}
 	if _, err := e.svc.GetChat(e.ctx, chatToken("usr_w2"), shared.ID); err != nil {
 		t.Fatalf("the chat is gone after a refused delete: %v", err)
+	}
+}
+
+// TestSharedChatAlwaysAllowIsPerMember: in a project chat "always allow" is
+// each member's own. One member's allow never runs another member's tool calls
+// unasked, and no member's send, save or approval answer adds or removes
+// anyone but themself.
+func TestSharedChatAlwaysAllowIsPerMember(t *testing.T) {
+	e := newSharedChatEnv(t)
+	shared := e.chat("usr_w1", true)
+	on, off := true, false
+	send := func(who string, allow *bool) ChatRunSettings {
+		t.Helper()
+		_, settings, err := e.svc.PrepareChatRun(e.ctx, chatToken(who), shared.ID, PrepareRunRequest{
+			UserMessage: json.RawMessage(`"turn"`), Settings: ChatRunSettings{Model: "m", ToolsAlwaysAllow: allow},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return settings
+	}
+	save := func(who, content string) {
+		t.Helper()
+		cur, err := e.svc.GetChat(e.ctx, chatToken(who), shared.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := cur.UpdatedAt.Format(time.RFC3339Nano)
+		raw := json.RawMessage(content)
+		if _, err := e.svc.SaveChat(e.ctx, chatToken(who), shared.ID, UpdateChatRequest{Content: &raw, BaseUpdatedAt: &base}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	users := func() string {
+		t.Helper()
+		got := storedChatSettings(t, e, shared.ID)
+		if got.ToolsAlwaysAllow != nil {
+			t.Fatalf("a project chat stored the chat-wide flag: %+v", got)
+		}
+		return strings.Join(got.ToolsAlwaysAllowUsers, ",")
+	}
+
+	if s := send("usr_w1", &on); !s.AlwaysAllowsTools() {
+		t.Fatalf("usr_w1 allowed tools, but its own turn asks: %+v", s)
+	}
+	if s := send("usr_w2", nil); s.AlwaysAllowsTools() {
+		t.Fatalf("usr_w1's allow runs usr_w2's turn unasked: %+v", s)
+	}
+	if got := users(); got != "usr_w1" {
+		t.Fatalf("allowed members %q, want usr_w1", got)
+	}
+	// usr_w2 cannot set usr_w1's flag, nor clear it, by a save.
+	save("usr_w2", `{"settings":{"model":"m","tools_always_allow_users":["usr_w2"]},"messages":[]}`)
+	if got := users(); got != "usr_w1" {
+		t.Fatalf("after usr_w2's forged save: %q, want usr_w1 only", got)
+	}
+	save("usr_w2", `{"settings":{"model":"m","Tools_Always_Allow_Users":[],"tools_always_allow":true},"messages":[]}`)
+	if got := users(); got != "usr_w1,usr_w2" {
+		t.Fatalf("after usr_w2 allowed for itself: %q, want usr_w1,usr_w2", got)
+	}
+	// usr_w1's save without the flag clears usr_w1 alone.
+	save("usr_w1", `{"settings":{"model":"m","tools_always_allow_users":["usr_w1","usr_w2"]},"messages":[]}`)
+	if got := users(); got != "usr_w2" {
+		t.Fatalf("after usr_w1's save without the flag: %q, want usr_w2", got)
+	}
+	if s := send("usr_w1", nil); s.AlwaysAllowsTools() {
+		t.Fatalf("usr_w2's allow runs usr_w1's turn unasked: %+v", s)
+	}
+	if s := send("usr_w2", &off); s.AlwaysAllowsTools() || users() != "" {
+		t.Fatalf("usr_w2 turned its allow off: %+v, members %q", s, users())
+	}
+
+	// An approval answer's always_allow_chat is the answering member's own.
+	stored := storedChatSettings(t, e, shared.ID) // usr_w2's turn
+	waiting := json.RawMessage(`{"settings":` + mustMarshal(t, stored) + `,"messages":[` +
+		`{"id":"u","role":"user","content":"turn"},` +
+		`{"id":"a","role":"assistant","content":"","status":"awaiting_approval","pending_approval":["c1"],` +
+		`"tool_calls":[{"id":"c1","name":"files_write","arguments":"{}"}]}]}`)
+	row, err := e.svc.chats.ChatByID(e.ctx, shared.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := e.svc.sealedChatUpdate(row, row.Title, waiting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.chats.UpdateChat(e.ctx, updated); err != nil {
+		t.Fatal(err)
+	}
+	run, err := e.svc.PrepareChatApprovalRun(e.ctx, chatToken("usr_w2"), shared.ID, ChatApprovalRequest{
+		Decisions: []ChatApprovalDecision{{CallID: "c1", Allow: true}}, AlwaysAllowChat: &on,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !run.Settings.AlwaysAllowsTools() || users() != "usr_w2" {
+		t.Fatalf("approval answer's allow: run %+v, members %q, want usr_w2", run.Settings, users())
 	}
 }

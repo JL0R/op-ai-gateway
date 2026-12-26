@@ -10,6 +10,7 @@ import (
 	"hash/fnv"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/store"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -189,13 +190,25 @@ func requireApprovalTurn(row store.ChatMeta, settings json.RawMessage, userID st
 	return ErrPrincipalForbidden
 }
 
+// chatSaver is who saves a chat's content: whether they created it, their
+// user id, and whether the chat is a project chat.
+type chatSaver struct {
+	creator bool
+	userID  string
+	project bool
+}
+
 // pinServerSettings keeps the settings keys a client save (POST and PUT
 // /chats) must not change at their stored values: turn_user_id always (it
 // names whose turn an approval belongs to); the agent binding -- only the
 // session start (BindAgentChat) sets agent_session_id, and once one is stored
 // agent_template_id stays with it; run_as_token_id too when the saver is not
 // the creator (the token is the creator's and applies to the creator's turns
-// only).
+// only). In a project chat the "always allow" is each member's own
+// (tools_always_allow_users, the members who allowed it): the saver's
+// tools_always_allow says only whether the saver is in that set, every other
+// member stays as stored, and tools_always_allow itself is never stored. A
+// personal chat has no such set.
 //
 // What it guarantees is what the readers see: they decode with encoding/json
 // struct tags (parseChatDoc, then the settings struct), which match keys
@@ -208,12 +221,13 @@ func requireApprovalTurn(row store.ChatMeta, settings json.RawMessage, userID st
 // already see correctly comes back unchanged, byte for byte; content that is
 // not a JSON object is left alone (the readers see no settings in it, so no
 // pinned value either).
-func pinServerSettings(content, stored json.RawMessage, creator bool) json.RawMessage {
+func pinServerSettings(content, stored json.RawMessage, saver chatSaver) json.RawMessage {
 	var storedVals struct {
-		TurnUserID      string `json:"turn_user_id"`
-		RunAsTokenID    string `json:"run_as_token_id"`
-		AgentSessionID  string `json:"agent_session_id"`
-		AgentTemplateID string `json:"agent_template_id"`
+		TurnUserID            string   `json:"turn_user_id"`
+		RunAsTokenID          string   `json:"run_as_token_id"`
+		AgentSessionID        string   `json:"agent_session_id"`
+		AgentTemplateID       string   `json:"agent_template_id"`
+		ToolsAlwaysAllowUsers []string `json:"tools_always_allow_users"`
 	}
 	if len(stored) > 0 {
 		if st := parseChatDoc(stored).Settings; len(st) > 0 {
@@ -221,14 +235,26 @@ func pinServerSettings(content, stored json.RawMessage, creator bool) json.RawMe
 		}
 	}
 	pins := []pinnedSetting{
-		{key: "turn_user_id", want: storedVals.TurnUserID},
-		{key: "agent_session_id", want: storedVals.AgentSessionID},
+		stringPin("turn_user_id", storedVals.TurnUserID),
+		stringPin("agent_session_id", storedVals.AgentSessionID),
 	}
 	if storedVals.AgentSessionID != "" {
-		pins = append(pins, pinnedSetting{key: "agent_template_id", want: storedVals.AgentTemplateID})
+		pins = append(pins, stringPin("agent_template_id", storedVals.AgentTemplateID))
 	}
-	if !creator {
-		pins = append(pins, pinnedSetting{key: "run_as_token_id", want: storedVals.RunAsTokenID})
+	if !saver.creator {
+		pins = append(pins, stringPin("run_as_token_id", storedVals.RunAsTokenID))
+	}
+	if saver.project {
+		var submitted struct {
+			ToolsAlwaysAllow bool `json:"tools_always_allow"`
+		}
+		if st := parseChatDoc(content).Settings; len(st) > 0 {
+			_ = json.Unmarshal(st, &submitted) // tolerant: unreadable settings say off
+		}
+		users := memberAlwaysAllow(storedVals.ToolsAlwaysAllowUsers, saver.userID, &submitted.ToolsAlwaysAllow)
+		pins = append(pins, pinnedSetting{key: "tools_always_allow"}, listPin("tools_always_allow_users", users))
+	} else {
+		pins = append(pins, pinnedSetting{key: "tools_always_allow_users"})
 	}
 	top, ok := parseJSONObject(content)
 	if !ok {
@@ -250,7 +276,7 @@ func pinServerSettings(content, stored json.RawMessage, creator bool) json.RawMe
 	rewrite := variants > 1 || !canonical
 	for _, p := range pins {
 		if !isObject {
-			rewrite = rewrite || p.want != ""
+			rewrite = rewrite || p.want != nil
 			continue
 		}
 		rewrite = rewrite || !p.holds(settings)
@@ -265,12 +291,8 @@ func pinServerSettings(content, stored json.RawMessage, creator bool) json.RawMe
 		}
 	}
 	for _, p := range pins {
-		if p.want != "" {
-			val, err := json.Marshal(p.want)
-			if err != nil {
-				return content
-			}
-			normalized = append(normalized, jsonField{key: p.key, val: val})
+		if p.want != nil {
+			normalized = append(normalized, jsonField{key: p.key, val: p.want})
 		}
 	}
 	settingsOut, err := normalized.marshal()
@@ -296,16 +318,34 @@ func pinServerSettings(content, stored json.RawMessage, creator bool) json.RawMe
 	return raw
 }
 
-// pinnedSetting is one server-owned settings key and the value it must carry
-// ("" for absent).
+// pinnedSetting is one server-owned settings key and the JSON value it must
+// carry (nil for absent).
 type pinnedSetting struct {
 	key  string
-	want string
+	want json.RawMessage
+}
+
+// stringPin pins key to the string v ("" for absent).
+func stringPin(key, v string) pinnedSetting {
+	if v == "" {
+		return pinnedSetting{key: key}
+	}
+	raw, _ := json.Marshal(v) // a string always marshals
+	return pinnedSetting{key: key, want: raw}
+}
+
+// listPin pins key to the string list v (empty for absent).
+func listPin(key string, v []string) pinnedSetting {
+	if len(v) == 0 {
+		return pinnedSetting{key: key}
+	}
+	raw, _ := json.Marshal(v) // a string list always marshals
+	return pinnedSetting{key: key, want: raw}
 }
 
 // holds reports whether settings already show exactly want for the key: one
-// member with the canonical key and that string value, or no member at all
-// (in any case variant) when want is "".
+// member with the canonical key and that value, or no member at all (in any
+// case variant) when want is nil.
 func (p pinnedSetting) holds(settings jsonObject) bool {
 	var found []jsonField
 	for _, f := range settings {
@@ -313,12 +353,33 @@ func (p pinnedSetting) holds(settings jsonObject) bool {
 			found = append(found, f)
 		}
 	}
-	if p.want == "" {
+	if p.want == nil {
 		return len(found) == 0
 	}
 	if len(found) != 1 || found[0].key != p.key {
 		return false
 	}
-	var got string
-	return json.Unmarshal(found[0].val, &got) == nil && got == p.want
+	var got, want any
+	return json.Unmarshal(found[0].val, &got) == nil && json.Unmarshal(p.want, &want) == nil && reflect.DeepEqual(got, want)
+}
+
+// memberAlwaysAllow is a project chat's always-allow set after member userID
+// asked for allow (nil: no change): userID joins or leaves, every other
+// member stays. Sorted, without duplicates; nil when empty.
+func memberAlwaysAllow(stored []string, userID string, allow *bool) []string {
+	out := make([]string, 0, len(stored)+1)
+	for _, id := range stored {
+		if id != "" && (allow == nil || id != userID) {
+			out = append(out, id)
+		}
+	}
+	if allow != nil && *allow && userID != "" {
+		out = append(out, userID)
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

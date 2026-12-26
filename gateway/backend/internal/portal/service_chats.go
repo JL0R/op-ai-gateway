@@ -312,7 +312,7 @@ func (s *Service) CreateChat(ctx context.Context, owner auth.Token, req CreateCh
 	if err != nil {
 		return ChatDTO{}, err
 	}
-	content := pinServerSettings(normalizeChatContent(req.Content), nil, true)
+	content := pinServerSettings(normalizeChatContent(req.Content), nil, chatSaver{creator: true, userID: owner.UserID, project: projectID != ""})
 	keyVersion, blob, err := s.sealChat(content)
 	if err != nil {
 		return ChatDTO{}, err
@@ -429,7 +429,7 @@ func (s *Service) SaveChat(ctx context.Context, owner auth.Token, id string, req
 		if err != nil {
 			return ChatDTO{}, err
 		}
-		content = pinServerSettings(normalizeChatContent(*req.Content), stored, chatCreator(meta) == owner.UserID)
+		content = pinServerSettings(normalizeChatContent(*req.Content), stored, chatSaver{creator: chatCreator(meta) == owner.UserID, userID: owner.UserID, project: meta.ProjectID != ""})
 	} else {
 		content, err = s.openChat(row)
 		if err != nil {
@@ -704,7 +704,9 @@ type ChatRunSettings struct {
 	// without asking, also on servers whose approval is required. Off by
 	// default. It is server-owned: a send whose settings omit it (nil) keeps the
 	// stored value, and only an explicit value in the settings or an approval
-	// answer's always_allow_chat changes it. Stored only when on.
+	// answer's always_allow_chat changes it. Stored only when on, and only in a
+	// personal chat: in a project chat it is the sender's own wish, kept in
+	// ToolsAlwaysAllowUsers.
 	ToolsAlwaysAllow *bool `json:"tools_always_allow,omitempty"`
 
 	// AgentTemplateID makes the chat an agent chat (spec §4): its runs prompt
@@ -723,11 +725,23 @@ type ChatRunSettings struct {
 	// PrepareChatRun sets it from the caller (and clears it in a personal
 	// chat, where it never appears), and a save keeps the stored value.
 	TurnUserID string `json:"turn_user_id,omitempty"`
+
+	// ToolsAlwaysAllowUsers is, in a project chat, the members who allowed
+	// every tool call of their own turns: one member's allow never runs
+	// another member's calls unasked. Server-owned like ToolsAlwaysAllow: a
+	// member's send or approval answer adds or removes that member only
+	// (memberAlwaysAllow), and a client save cannot touch anyone else
+	// (pinServerSettings). Absent in a personal chat.
+	ToolsAlwaysAllowUsers []string `json:"tools_always_allow_users,omitempty"`
 }
 
-// AlwaysAllowsTools reports whether the chat runs every tool call without
-// asking (ToolsAlwaysAllow set and true).
+// AlwaysAllowsTools reports whether the run's tool calls run without asking:
+// in a project chat when the member whose turn it is (TurnUserID) allowed it,
+// in a personal chat when ToolsAlwaysAllow is set and true.
 func (c ChatRunSettings) AlwaysAllowsTools() bool {
+	if c.TurnUserID != "" {
+		return slices.Contains(c.ToolsAlwaysAllowUsers, c.TurnUserID)
+	}
 	return c.ToolsAlwaysAllow != nil && *c.ToolsAlwaysAllow
 }
 
@@ -1107,10 +1121,11 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 	// same reason, and unconditionally: they are the stored document's (see
 	// ChatRunSettings.VoiceChat), never the run body's.
 	var stored struct {
-		Kind             string          `json:"kind"`
-		VoiceChat        json.RawMessage `json:"voice_chat"`
-		ToolsAlwaysAllow *bool           `json:"tools_always_allow"`
-		RunAsTokenID     string          `json:"run_as_token_id"`
+		Kind                  string          `json:"kind"`
+		VoiceChat             json.RawMessage `json:"voice_chat"`
+		ToolsAlwaysAllow      *bool           `json:"tools_always_allow"`
+		ToolsAlwaysAllowUsers []string        `json:"tools_always_allow_users"`
+		RunAsTokenID          string          `json:"run_as_token_id"`
 	}
 	if len(doc.Settings) > 0 {
 		_ = json.Unmarshal(doc.Settings, &stored) // best-effort: a malformed blob leaves the kind unpinned, which is the pre-feature behaviour
@@ -1120,7 +1135,15 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 	}
 	req.Settings.VoiceChat = liftedVoiceChat(stored.VoiceChat)
 	// The chat's always-allow is server-owned in the same way: omitted keeps it.
-	req.Settings.ToolsAlwaysAllow = storedToolsAlwaysAllow(req.Settings.ToolsAlwaysAllow, stored.ToolsAlwaysAllow)
+	// In a project chat it is each member's own: the sender's value adds or
+	// removes the sender only.
+	if row.ProjectID != "" {
+		req.Settings.ToolsAlwaysAllowUsers = memberAlwaysAllow(stored.ToolsAlwaysAllowUsers, owner.UserID, req.Settings.ToolsAlwaysAllow)
+		req.Settings.ToolsAlwaysAllow = nil
+	} else {
+		req.Settings.ToolsAlwaysAllow = storedToolsAlwaysAllow(req.Settings.ToolsAlwaysAllow, stored.ToolsAlwaysAllow)
+		req.Settings.ToolsAlwaysAllowUsers = nil
+	}
 	// Image settings belong to an image thread only. Clearing them for any other
 	// kind keeps a text thread's persisted settings byte-identical even against a
 	// raw API client that submits them (ChatRunSettings is the POST body

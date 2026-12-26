@@ -243,8 +243,12 @@ export type ChatSettings = {
   mcp_server_ids?: string[];
   // The chat's "always allow": every tool call runs without asking. SERVER-OWNED: the run
   // body omits it unless the user toggled it (the stored value is kept), and the approval
-  // answer's always_allow_chat sets it too. Stored only when on.
+  // answer's always_allow_chat sets it too. Stored only when on, and only in a personal chat: in a
+  // project chat the value a save or run body names is the saving member's own choice.
   tools_always_allow?: boolean;
+  // A project chat's always-allow: the members who allowed it for their own turns. SERVER-OWNED (a
+  // save cannot change it but for the saver, through tools_always_allow); see alwaysAllowFor.
+  tools_always_allow_users?: string[];
 };
 
 // The full opaque content document the frontend stores per chat. Messages are
