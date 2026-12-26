@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -57,13 +58,31 @@ func buildSyncBinary(t *testing.T) string {
 	return bin
 }
 
+// syncStderr is a stderr sink read while the process still writes to it.
+type syncStderr struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *syncStderr) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *syncStderr) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 // syncProc is one running areasynctest process and the lines it printed.
 type syncProc struct {
 	cmd   *exec.Cmd
 	dir   string
 	lines chan string
 	done  chan struct{}
-	err   *strings.Builder
+	err   *syncStderr
 }
 
 // startSync starts the binary on dir against srv and returns it once it has
@@ -83,10 +102,11 @@ func startSyncArgs(t *testing.T, bin, dir string, args []string) *syncProc {
 	// Live mode has no change watcher outside Linux (areasync/watch_other.go):
 	// there the binary stands in for it.
 	if runtime.GOOS != "linux" {
+		t.Log("no change watcher on " + runtime.GOOS + ": local edits are pushed by -push-poll, not by the engine's watcher")
 		args = append(args, "-push-poll", "100ms")
 	}
 	cmd := exec.Command(bin, args...)
-	p := &syncProc{cmd: cmd, dir: dir, lines: make(chan string, 64), done: make(chan struct{}), err: &strings.Builder{}}
+	p := &syncProc{cmd: cmd, dir: dir, lines: make(chan string, 64), done: make(chan struct{}), err: &syncStderr{}}
 	cmd.Stderr = p.err
 	out, err := cmd.StdoutPipe()
 	if err != nil {
@@ -241,7 +261,10 @@ func TestE2EConflictCopyAcrossProcesses(t *testing.T) {
 	}
 
 	// start_end pulls once and pushes when the process is told to stop, so
-	// the two edits are made in a known order from the same base.
+	// the two edits are made in a known order from the same base. Whether the
+	// conflict is settled by Run's start_end pull or by the Close push is
+	// not fixed (the signal races Run's first pull); both settle it the same
+	// way, which is what the assertions below pin.
 	p := startSync(t, sbin, t.TempDir(), srv, "-mode", "start_end")
 	p.line(t, "ready")
 	if got, err := os.ReadFile(p.work("doc.txt")); err != nil || string(got) != "base" {

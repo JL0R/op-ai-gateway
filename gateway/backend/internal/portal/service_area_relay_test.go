@@ -95,3 +95,28 @@ func TestAreaRelayTargetReportsAnUnreachableStorageServer(t *testing.T) {
 		t.Fatalf("server that does not listen: %v, want ErrStorageAgentUnreachable", err)
 	}
 }
+
+func TestMatchAreaRelaySecret(t *testing.T) {
+	rows := []store.FileAreaSecret{
+		secretRow("gateway", "gateway-secret"),
+		secretRow("agent_session:ses_1", "agent-bearer"),
+		secretRow("workload:wl_1", "workload-bearer"),
+		secretRow("user:usr_a", "user-bearer"),
+		{Principal: "agent_session:ses_bad", SecretSHA256: "not hex"},
+	}
+	for bearer, want := range map[string]bool{
+		"agent-bearer":    true,
+		"workload-bearer": true,
+		"gateway-secret":  false, // not an agent principal
+		"user-bearer":     false,
+		"nope":            false,
+		"":                false,
+	} {
+		if got := MatchAreaRelaySecret(rows, bearer); got != want {
+			t.Fatalf("bearer %q: %v, want %v", bearer, got, want)
+		}
+	}
+	if MatchAreaRelaySecret(nil, "agent-bearer") {
+		t.Fatal("no rows matched")
+	}
+}

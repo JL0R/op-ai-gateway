@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
 	"strings"
 )
@@ -25,6 +26,30 @@ const (
 // soft-deleted area, an unknown bearer, a bearer of the wrong principal kind.
 // The relay answers all of them alike.
 var ErrAreaRelayUnauthorized = errors.New("area relay unauthorized")
+
+// MatchAreaRelaySecret reports whether bearer is the secret of one of secrets
+// that an agent session or a workload holds: its SHA-256 is compared in
+// constant time against every such row, so no row's position or principal
+// shows in the timing. Rows of any other principal (the gateway's own
+// included) and rows whose stored hash does not decode never match. It is the
+// relay's whole secret decision, shared with tests that stand in for the
+// service.
+func MatchAreaRelaySecret(secrets []store.FileAreaSecret, bearer string) bool {
+	sum := sha256.Sum256([]byte(bearer))
+	match := 0
+	for _, sec := range secrets {
+		if !strings.HasPrefix(sec.Principal, AreaPrincipalAgentSessionPrefix) &&
+			!strings.HasPrefix(sec.Principal, AreaPrincipalWorkloadPrefix) {
+			continue
+		}
+		want, err := hex.DecodeString(sec.SecretSHA256)
+		if err != nil {
+			continue
+		}
+		match |= subtle.ConstantTimeCompare(sum[:], want)
+	}
+	return match == 1
+}
 
 // AreaRelayTarget authorizes a relayed request to an area's storage server
 // and returns where to send it. The bearer must be the secret of a grant of
@@ -43,20 +68,7 @@ func (s *Service) AreaRelayTarget(ctx context.Context, areaID, bearer string) (S
 	if err != nil {
 		return StorageListenerTarget{}, err
 	}
-	sum := sha256.Sum256([]byte(bearer))
-	match := 0
-	for _, sec := range secrets {
-		if !strings.HasPrefix(sec.Principal, AreaPrincipalAgentSessionPrefix) &&
-			!strings.HasPrefix(sec.Principal, AreaPrincipalWorkloadPrefix) {
-			continue
-		}
-		want, err := hex.DecodeString(sec.SecretSHA256)
-		if err != nil {
-			continue
-		}
-		match |= subtle.ConstantTimeCompare(sum[:], want)
-	}
-	if match != 1 {
+	if !MatchAreaRelaySecret(secrets, bearer) {
 		return StorageListenerTarget{}, ErrAreaRelayUnauthorized
 	}
 	area, err := s.fileAreas.FileAreaByID(ctx, areaID)

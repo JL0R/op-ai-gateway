@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"io"
 	"net"
@@ -25,6 +24,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -46,10 +46,12 @@ const (
 	relayE2EPollGap = 20 * time.Millisecond
 )
 
-// relayE2EPortal answers the relay's authorization from file_area_secrets rows
-// the way portal.Service.AreaRelayTarget does (SHA-256 of the bearer against
-// every agent-session or workload row, read afresh on each call), without the
-// storage-server routing the real service adds.
+// relayE2EPortal answers the relay's authorization from file_area_secrets
+// rows. The secret decision is the production code itself
+// (portal.MatchAreaRelaySecret, which Service.AreaRelayTarget calls too); only
+// the routing tail (area lookup, soft-delete refusal, storage-server
+// resolution) is replaced by a fixed listener, because portal.Service needs
+// storage-server routing this test does not have.
 type relayE2EPortal struct {
 	portal.API
 	rows    *store.MemoryFileAreaStore
@@ -61,17 +63,7 @@ func (p *relayE2EPortal) AreaRelayTarget(ctx context.Context, areaID, bearer str
 	if err != nil {
 		return portal.StorageListenerTarget{}, err
 	}
-	sum := sha256.Sum256([]byte(bearer))
-	match := 0
-	for _, sec := range secrets {
-		if !strings.HasPrefix(sec.Principal, portal.AreaPrincipalAgentSessionPrefix) &&
-			!strings.HasPrefix(sec.Principal, portal.AreaPrincipalWorkloadPrefix) {
-			continue
-		}
-		want, _ := hex.DecodeString(sec.SecretSHA256)
-		match |= subtle.ConstantTimeCompare(sum[:], want)
-	}
-	if match != 1 {
+	if !portal.MatchAreaRelaySecret(secrets, bearer) {
 		return portal.StorageListenerTarget{}, portal.ErrAreaRelayUnauthorized
 	}
 	return portal.StorageListenerTarget{BaseURL: p.baseURL}, nil
@@ -103,17 +95,35 @@ func relayE2EBuild(t *testing.T, pkg string) string {
 	return bin
 }
 
+// relayE2EStderr is a stderr sink read while the process still writes to it.
+type relayE2EStderr struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *relayE2EStderr) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *relayE2EStderr) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 // relayE2EProc is a started binary and the stdout lines it printed.
 type relayE2EProc struct {
 	cmd   *exec.Cmd
 	lines chan string
 	done  chan struct{}
-	err   *bytes.Buffer
+	err   *relayE2EStderr
 }
 
 func relayE2EStart(t *testing.T, bin string, args ...string) *relayE2EProc {
 	t.Helper()
-	p := &relayE2EProc{lines: make(chan string, 64), done: make(chan struct{}), err: &bytes.Buffer{}}
+	p := &relayE2EProc{lines: make(chan string, 64), done: make(chan struct{}), err: &relayE2EStderr{}}
 	p.cmd = exec.Command(bin, args...)
 	p.cmd.Stderr = p.err
 	out, err := p.cmd.StdoutPipe()
@@ -197,10 +207,18 @@ func TestE2ELiveSyncThroughTheRelay(t *testing.T) {
 	// The relay: the real handler on the agent route, authorizing from a
 	// file_area_secrets row of an agent-session principal.
 	rows := store.NewMemoryFileAreaStore()
-	sum := sha256.Sum256([]byte(relayE2EAgent))
+	secretRow := func(principal, secret string) store.FileAreaSecret {
+		sum := sha256.Sum256([]byte(secret))
+		return store.FileAreaSecret{AreaID: relayE2EArea, Principal: principal, Access: "rw", SecretSHA256: hex.EncodeToString(sum[:])}
+	}
+	// The area is created with the gateway's own secret (as in production);
+	// the agent session's grant is a second row.
 	err = rows.CreateFileArea(ctx, store.FileArea{ID: relayE2EArea, OwnerKind: "user", OwnerID: "usr_e2e", Scope: "all"},
-		store.FileAreaSecret{Principal: relayE2EPrinc, Access: "rw", SecretSHA256: hex.EncodeToString(sum[:])})
+		secretRow("gateway", relayE2EAdmin))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.PutFileAreaSecret(ctx, secretRow(relayE2EPrinc, relayE2EAgent)); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{Portal: &relayE2EPortal{rows: rows, baseURL: "http://" + addr}}
@@ -222,7 +240,7 @@ func TestE2ELiveSyncThroughTheRelay(t *testing.T) {
 	})
 	t.Cleanup(gw.Close)
 
-	relayRoot := gwSrv.URL + "/api/agent/v1/area-relay"
+	relayRoot := gwSrv.URL + portal.AgentAreaRelayPath
 	syncArgs := func(dir string, extra ...string) []string {
 		args := []string{
 			"-dir", dir, "-area", relayE2EArea, "-target", relayRoot, "-relay",
@@ -231,6 +249,7 @@ func TestE2ELiveSyncThroughTheRelay(t *testing.T) {
 		if runtime.GOOS != "linux" {
 			// No change watcher outside Linux (areasync/watch_other.go): the
 			// binary stands in for it.
+			t.Log("no change watcher on " + runtime.GOOS + ": local edits are pushed by -push-poll, not by the engine's watcher")
 			args = append(args, "-push-poll", "100ms")
 		}
 		return append(args, extra...)
@@ -274,12 +293,14 @@ func TestE2ELiveSyncThroughTheRelay(t *testing.T) {
 	}
 	_ = rc.Close()
 
+	// Revocation is per request: the relay reads the grants on every call, so
+	// the next request is refused; a journal stream already open is not cut.
 	// A revoked grant stops the relay within one request: the next call with
 	// the agent's bearer is refused as the storage listener would, while the
 	// listener itself still accepts the key.
-	probe := func() int {
+	probe := func(bearer string) int {
 		req, _ := http.NewRequest(http.MethodGet, relayRoot+"/"+relayE2EArea+"/journal?from=1", nil)
-		req.Header.Set("Authorization", "Bearer "+relayE2EAgent)
+		req.Header.Set("Authorization", "Bearer "+bearer)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -288,13 +309,18 @@ func TestE2ELiveSyncThroughTheRelay(t *testing.T) {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp.StatusCode
 	}
-	if code := probe(); code != http.StatusOK {
+	if code := probe(relayE2EAgent); code != http.StatusOK {
 		t.Fatalf("relayed journal read before the revocation: %d", code)
+	}
+	// The gateway's own secret is a valid key of the listener but not an
+	// agent principal's: the relay refuses it (the principal-kind filter).
+	if code := probe(relayE2EAdmin); code != http.StatusUnauthorized {
+		t.Fatalf("the gateway's own secret on the relay: %d, want 401", code)
 	}
 	if _, err := rows.DeleteFileAreaSecretsByPrincipal(ctx, relayE2EPrinc); err != nil {
 		t.Fatal(err)
 	}
-	if code := probe(); code != http.StatusUnauthorized {
+	if code := probe(relayE2EAgent); code != http.StatusUnauthorized {
 		t.Fatalf("relayed journal read after the revocation: %d, want 401", code)
 	}
 	// A working copy that opens now cannot reach the area through the relay.
