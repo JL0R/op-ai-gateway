@@ -347,10 +347,15 @@ func (s *Service) SetFileProjectStorageServer(ctx context.Context, userID, id, s
 	return s.fileProjectDTO(ctx, p, FileProjectRoleOwner)
 }
 
-// FileProjectStorageServers lists the servers a project may be placed on: the
-// ones that pass the placement checks, by name, with no further detail.
-func (s *Service) FileProjectStorageServers(ctx context.Context, _ string) ([]FileProjectServerDTO, error) {
+// FileProjectStorageServers lists the servers project id may be placed on: the
+// ones that pass the placement checks, by name, with no further detail. Only
+// the project's owner -- the one who may choose -- gets the list; a member is
+// ErrFileProjectForbidden, anyone else ErrFileProjectNotFound.
+func (s *Service) FileProjectStorageServers(ctx context.Context, userID, id string) ([]FileProjectServerDTO, error) {
 	if err := s.projectsReady(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := s.ownedProject(ctx, userID, id); err != nil {
 		return nil, err
 	}
 	out := []FileProjectServerDTO{}

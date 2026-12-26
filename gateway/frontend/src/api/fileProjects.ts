@@ -77,11 +77,12 @@ export function fileProjectsApi(fetcher: Fetcher) {
       }),
     deleteFileProject: (id: string) =>
       requestNoContent(fetcher, projectPath(id), { method: 'DELETE' }),
-    // The servers the owner may place a project on.
-    fileProjectStorageServers: () =>
-      request<{ data: FileProjectStorageServer[] }>(fetcher, `${BASE}/storage-servers`).then(
-        (r) => r.data,
-      ),
+    // Owner only: the servers the project may be placed on.
+    fileProjectStorageServers: (id: string) =>
+      request<{ data: FileProjectStorageServer[] }>(
+        fetcher,
+        `${projectPath(id)}/storage-servers`,
+      ).then((r) => r.data),
     // Owner only: the users from shared groups and projects, by name; q filters by name.
     fileProjectCandidates: (id: string, q = '') =>
       request<{ data: FileProjectCandidate[] }>(

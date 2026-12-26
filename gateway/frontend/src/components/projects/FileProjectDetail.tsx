@@ -168,7 +168,7 @@ export function FileProjectDetail({
       const [inviteList, serverList, candidateList, groupList, areaList, chatList] =
         await Promise.all([
           isOwner ? api.listFileProjectInvites(projectId) : Promise.resolve([]),
-          isOwner ? api.fileProjectStorageServers() : Promise.resolve([]),
+          isOwner ? api.fileProjectStorageServers(projectId) : Promise.resolve([]),
           isOwner ? api.fileProjectCandidates(projectId) : Promise.resolve([]),
           api.listChatGroups(projectId).then((r) => r.data),
           api.fileProjectAreas(projectId),

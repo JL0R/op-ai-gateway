@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
+	"slices"
 	"strings"
 )
 
@@ -103,12 +104,12 @@ func (s *Server) handlePortalFileProjectItem(w http.ResponseWriter, r *http.Requ
 	var allow string
 	var handle func(*fileProjectCall)
 	switch {
-	case len(parts) == 1 && parts[0] == "storage-servers":
-		allow, handle = http.MethodGet, (*fileProjectCall).storageServers
 	case len(parts) == 1:
 		allow, handle = http.MethodGet+", "+http.MethodPatch+", "+http.MethodDelete, (*fileProjectCall).project
 	case len(parts) == 2 && parts[1] == "areas":
 		allow, handle = http.MethodGet, (*fileProjectCall).areas
+	case len(parts) == 2 && parts[1] == "storage-servers":
+		allow, handle = http.MethodGet, (*fileProjectCall).storageServers
 	case len(parts) == 2 && parts[1] == "candidates":
 		allow, handle = http.MethodGet, (*fileProjectCall).candidates
 	case len(parts) == 2 && parts[1] == "members":
@@ -123,7 +124,7 @@ func (s *Server) handlePortalFileProjectItem(w http.ResponseWriter, r *http.Requ
 		fileProjectNotFound(w)
 		return
 	}
-	if !strings.Contains(allow, r.Method) {
+	if !slices.Contains(strings.Split(allow, ", "), r.Method) {
 		writeMethodNotAllowed(w, allow)
 		return
 	}
@@ -146,7 +147,7 @@ type fileProjectCall struct {
 func (c *fileProjectCall) fail(err error) { writeFileProjectsError(c.w, err) }
 
 func (c *fileProjectCall) storageServers() {
-	data, err := c.s.Portal.FileProjectStorageServers(c.r.Context(), c.token.UserID)
+	data, err := c.s.Portal.FileProjectStorageServers(c.r.Context(), c.token.UserID, c.parts[0])
 	if err != nil {
 		c.fail(err)
 		return

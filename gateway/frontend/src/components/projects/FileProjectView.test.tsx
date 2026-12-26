@@ -133,6 +133,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // The owner's own row shows the owner role as text, not as a control.
       const ownRow = screen.getByText('Olivia Owner').closest('tr')!;
       expect(within(ownRow).getByText(t.fileProjectRoleOwner)).toBeInTheDocument();
+      // The owner's server choices are asked for this project.
+      expect(api.fileProjectStorageServers).toHaveBeenCalledWith('fp_1');
     });
 
     it('shows the same confirmation after any email invite', async () => {

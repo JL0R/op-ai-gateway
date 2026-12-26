@@ -266,9 +266,14 @@ func TestFileProjectPlacementAndServerList(t *testing.T) {
 	var servers struct {
 		Data []map[string]string `json:"data"`
 	}
-	doGroupReq(t, e.srv, e.stranger, http.MethodGet, pathPortalFileProjects+"/storage-servers", nil, http.StatusOK, &servers)
+	serversPath := pathPortalFileProjects + "/" + p.ID + "/storage-servers"
+	doGroupReq(t, e.srv, e.owner, http.MethodGet, serversPath, nil, http.StatusOK, &servers)
 	if servers.Data == nil || len(servers.Data) != 0 {
 		t.Fatalf("servers = %+v, want an empty list", servers)
+	}
+	// Only the owner, who may choose, lists the servers.
+	if code := errCodeOf(t, e.srv, e.stranger, http.MethodGet, serversPath, nil, http.StatusNotFound); code != "file_projects.not_found" {
+		t.Fatalf("a stranger's server list: code %q", code)
 	}
 	if code := errCodeOf(t, e.srv, e.owner, http.MethodPatch, pathPortalFileProjects+"/"+p.ID, map[string]string{"storage_server_id": "srv_p"}, http.StatusBadRequest); code != "files.default_server_not_allowed" {
 		t.Fatalf("placement code = %q", code)
@@ -282,6 +287,12 @@ func TestFileProjectRoutesNeedFilesModuleAndMethod(t *testing.T) {
 	if rec := e.call(t, e.owner, http.MethodPut, pathPortalFileProjects+"/"+p.ID, nil); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("PUT = %d", rec.Code)
 	}
+	// The allowed methods are an exact set: a part of one is no method.
+	for _, m := range []string{"ATCH", "GE", "ELETE"} {
+		if rec := e.call(t, e.owner, m, pathPortalFileProjects+"/"+p.ID, nil); rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%q = %d, want 405", m, rec.Code)
+		}
+	}
 	if rec := e.call(t, e.owner, http.MethodGet, pathPortalFileProjects+"/"+p.ID+"/nowhere", nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown sub-route = %d", rec.Code)
 	}
@@ -290,7 +301,7 @@ func TestFileProjectRoutesNeedFilesModuleAndMethod(t *testing.T) {
 		{http.MethodGet, pathPortalFileProjects},
 		{http.MethodPost, pathPortalFileProjects},
 		{http.MethodGet, pathPortalFileProjects + "/fpr_x"},
-		{http.MethodGet, pathPortalFileProjects + "/storage-servers"},
+		{http.MethodGet, pathPortalFileProjects + "/fpr_x/storage-servers"},
 		{http.MethodPost, pathPortalFileProjectInvites},
 	} {
 		if code := errCodeOf(t, off.srv, off.owner, route.method, route.path, map[string]string{"name": "x"}, http.StatusConflict); code != "files.module_disabled" {

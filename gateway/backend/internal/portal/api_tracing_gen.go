@@ -1996,7 +1996,7 @@ func (_d *APIWithTracing) FileProjectCandidates(ctx context.Context, s1 string, 
 	return _d.API.FileProjectCandidates(ctx, s1, s2, s3)
 }
 
-func (_d *APIWithTracing) FileProjectStorageServers(ctx context.Context, s1 string) (fa1 []FileProjectServerDTO, err error) {
+func (_d *APIWithTracing) FileProjectStorageServers(ctx context.Context, s1 string, s2 string) (fa1 []FileProjectServerDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileProjectStorageServers")
 	defer span.End()
 	defer func() {
@@ -2005,7 +2005,7 @@ func (_d *APIWithTracing) FileProjectStorageServers(ctx context.Context, s1 stri
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.API.FileProjectStorageServers(ctx, s1)
+	return _d.API.FileProjectStorageServers(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) FileRoots(ctx context.Context, s1 string, s2 string) (aa1 []AreaRoot, err error) {

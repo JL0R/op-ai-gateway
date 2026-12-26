@@ -508,9 +508,16 @@ func TestStoragePlacement(t *testing.T) {
 	if member, _ := e.svc.GetFileProject(e.ctx, "usr_w1", p.ID); member.StorageServerID != "" {
 		t.Fatalf("a member sees the placement: %+v", member)
 	}
-	servers, err := e.svc.FileProjectStorageServers(e.ctx, "usr_w1")
+	servers, err := e.svc.FileProjectStorageServers(e.ctx, "usr_o", p.ID)
 	if err != nil || len(servers) != 1 || servers[0] != (FileProjectServerDTO{ID: "srv_ok", Name: "srv_ok"}) {
 		t.Fatalf("eligible servers = %+v, %v", servers, err)
+	}
+	// Only the owner, who may choose, sees which servers exist.
+	if _, err := e.svc.FileProjectStorageServers(e.ctx, "usr_w1", p.ID); !errors.Is(err, ErrFileProjectForbidden) {
+		t.Fatalf("a writer's server list = %v, want ErrFileProjectForbidden", err)
+	}
+	if _, err := e.svc.FileProjectStorageServers(e.ctx, "usr_x", p.ID); !errors.Is(err, ErrFileProjectNotFound) {
+		t.Fatalf("a stranger's server list = %v, want ErrFileProjectNotFound", err)
 	}
 	if got, err := e.svc.SetFileProjectStorageServer(e.ctx, "usr_o", p.ID, ""); err != nil || got.StorageServerID != "" {
 		t.Fatalf("clearing = %+v, %v", got, err)

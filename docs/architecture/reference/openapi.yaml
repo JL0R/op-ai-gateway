@@ -2677,6 +2677,24 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/file-projects/{id}/storage-servers:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Storage servers the project may be placed on (owner only)
+      description: >
+        Needs gateway:use and the files module. Only the project's owner, who
+        chooses the placement, gets the list: another member is 403
+        file_projects.forbidden; a non-member and an unknown id are both 404
+        file_projects.not_found. Answers {"data":[{id, name}]}, the servers
+        that pass the placement checks.
+      security: [{ sessionCookie: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The servers }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
   /api/portal/file-projects/{id}/areas:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -2895,17 +2913,6 @@ paths:
       responses:
         '201': { description: Created }
         '400': { $ref: '#/components/responses/BadRequest' }
-        '409': { $ref: '#/components/responses/FilesUnavailable' }
-  /api/portal/file-projects/storage-servers:
-    get:
-      tags: [portal]
-      summary: Storage servers a project may be placed on
-      description: >
-        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
-        Answers {"data":[{id, name}]}.
-      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
-      responses:
-        '200': { description: The servers }
         '409': { $ref: '#/components/responses/FilesUnavailable' }
   /api/portal/file-projects/{id}:
     parameters:

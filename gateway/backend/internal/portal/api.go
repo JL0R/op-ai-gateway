@@ -481,7 +481,7 @@ type API interface {
 	GetFileProject(context.Context, string, string) (FileProjectDTO, error)
 	RenameFileProject(context.Context, string, string, string) (FileProjectDTO, error)
 	SetFileProjectStorageServer(context.Context, string, string, string) (FileProjectDTO, error)
-	FileProjectStorageServers(context.Context, string) ([]FileProjectServerDTO, error)
+	FileProjectStorageServers(context.Context, string, string) ([]FileProjectServerDTO, error)
 	FileProjectAreas(context.Context, string, string) ([]FileProjectAreaDTO, error)
 	DeleteFileProject(context.Context, string, string) error
 	FileProjectCandidates(context.Context, string, string, string) ([]FileProjectUserRefDTO, error)
