@@ -107,6 +107,7 @@ type storeServer struct {
 	addr string
 	dir  string
 	keys *areacrypt.Keys
+	dek  []byte // the area's data key, for a second process that opens the area
 	cmd  *exec.Cmd
 	done chan struct{}
 }
@@ -159,7 +160,7 @@ func newContractServer(t *testing.T, bin string, extra ...string) *storeServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &storeServer{bin: bin, addr: freeAddr(t), dir: t.TempDir(), keys: keys}
+	s := &storeServer{bin: bin, addr: freeAddr(t), dir: t.TempDir(), keys: keys, dek: dek}
 	t.Cleanup(s.kill) // before start, so a failed start is cleaned up too
 	s.start(t, extra...)
 	return s

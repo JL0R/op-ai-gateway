@@ -101,6 +101,7 @@ var allowedDeps = map[string][]string{
 	"internal/areastore":               {"internal/diskspace", "internal/fsx", "internal/transfer"},
 	"internal/areastore/areastoretest": {"internal/areastore", "internal/transfer"},
 	"internal/areasync":                {"internal/areaclient", "internal/areacrypt", "internal/fsx"},
+	"internal/areasync/areasynctest":   {"internal/areaclient", "internal/areacrypt", "internal/areasync"},
 	"internal/cacheseal":               {},
 	"internal/certfiles":               {},
 	"internal/certinstall": {
