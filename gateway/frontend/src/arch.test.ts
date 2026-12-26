@@ -144,6 +144,15 @@ const CHAT_PUBLIC_ENTRIES = new Set([
   // picker's and the overlay's props from useChatSuggestions.
   'components/chat/suggest/GhostTextField.tsx',
   'components/chat/suggest/useChatSuggestions.ts',
+  // The Chat view is a thin shell over these: the thread pane (pickers, settings, transcript,
+  // composer), the agent-mode and settings-panel state hooks, the persisted open/closed flags
+  // and the pure thread-kind derivation. Their parts (ChatToolbar, ChatComposer, ...) stay
+  // internal, reached through ChatPane.
+  'components/chat/ChatPane.tsx',
+  'components/chat/useAgentMode.ts',
+  'components/chat/useSettingsPanel.ts',
+  'components/chat/usePersistedFlag.ts',
+  'components/chat/chatDerivations.ts',
 ]);
 
 function describeEdge(e: Edge): string {

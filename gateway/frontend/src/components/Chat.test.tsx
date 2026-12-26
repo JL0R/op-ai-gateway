@@ -576,6 +576,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await pickOption(t.chatRunAsTokenLabel, plainToken.name);
       await waitFor(() => expect(fetchModels).toHaveBeenCalled());
 
+      // The helper text names the wait while the token's scoped list loads.
+      expect(screen.getByText(t.chatModelsLoadingForToken)).toBeInTheDocument();
       expect(screen.queryByTestId('searchable-select-unavailable')).not.toBeInTheDocument();
       expect(screen.getByRole('button', { name: t.send })).toBeDisabled();
 
@@ -5922,6 +5924,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       // The force checkbox now renders (an override is set).
       expect(screen.getByLabelText(t.serverOverrideForceLabel)).toBeInTheDocument();
+
+      // The model field says its options are narrowed to the server.
+      expect(screen.getByText(t.serverOverrideFilteredHint)).toBeInTheDocument();
 
       // The main model dropdown now offers ONLY the override server's model, not
       // the full two-model catalog.
