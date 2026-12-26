@@ -959,9 +959,9 @@ func TestMirrorFeaturesDeclaredOnlyWhenConfigured(t *testing.T) {
 		cfg  config.Config
 		want []string
 	}{
-		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient, FeatureMirrorCacheList, FeatureMirrorOCIPorts, FeatureMirrorSync, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaSync, FeatureWorkloadVolumes)},
-		"serve only":  {serveOnly, without(FeatureMirrorClient, FeatureMirrorOCIPorts, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaSync, FeatureWorkloadVolumes)},
-		"client only": {clientOnly, without(FeatureMirrorServe, FeatureMirrorCacheList, FeatureMirrorSync, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaSync, FeatureWorkloadVolumes)},
+		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient, FeatureMirrorCacheList, FeatureMirrorOCIPorts, FeatureMirrorSync, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaExclusive, FeatureAreaSync, FeatureWorkloadVolumes)},
+		"serve only":  {serveOnly, without(FeatureMirrorClient, FeatureMirrorOCIPorts, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaExclusive, FeatureAreaSync, FeatureWorkloadVolumes)},
+		"client only": {clientOnly, without(FeatureMirrorServe, FeatureMirrorCacheList, FeatureMirrorSync, FeatureInstallDedupHardlinks, FeatureAreaStore, FeatureAreaExclusive, FeatureAreaSync, FeatureWorkloadVolumes)},
 		"both":        {mirrorBothConfig(), FeatureNames()},
 	} {
 		if got := declared(tc.cfg); !slices.Equal(got, tc.want) {
@@ -1364,6 +1364,26 @@ func TestAreaStoreFeatureOnlyWithAreasDir(t *testing.T) {
 	}
 	if Version != "0.41.0" {
 		t.Errorf("Version = %q", Version)
+	}
+}
+
+// TestAreaExclusiveFeatureRidesWithAreaStore pins area_exclusive: its wire
+// literal, its Since (0.41.0) and that it is declared exactly with
+// area_store, so the gateway places exclusive areas only on a store that
+// enforces leases.
+func TestAreaExclusiveFeatureRidesWithAreaStore(t *testing.T) {
+	if FeatureAreaExclusive != "area_exclusive" {
+		t.Fatalf("FeatureAreaExclusive = %q", FeatureAreaExclusive)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureAreaExclusive })
+	if i < 0 || Features[i].Since != "0.41.0" {
+		t.Fatalf("registry entry = %d", i)
+	}
+	if slices.Contains(declaredFeatureNames(true, true, true, false, true, true), FeatureAreaExclusive) {
+		t.Error("declared without storage_areas_dir")
+	}
+	if !slices.Contains(declaredFeatureNames(false, false, false, true, false, false), FeatureAreaExclusive) {
+		t.Error("not declared with storage_areas_dir")
 	}
 }
 

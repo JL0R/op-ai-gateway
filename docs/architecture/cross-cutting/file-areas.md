@@ -1149,7 +1149,11 @@ its volumes). An agent keeps reporting a container removed from the document, wh
   server cannot help, because it never had a key.
 - **Files refuse a volatile store.** Without a capture key, or on the memory driver, `409 files.key_required`.
 - **One areas directory per storage agent** (`storage_areas_dir`); a server without it declares no `area_store`
-  and receives no areas. A workload server needs `workload_areas_dir` for `area_sync` (agent sessions) and
+  and receives no areas. With it, a ServerAgent 0.41.0 or later also declares **`area_exclusive`** (its store
+  takes exclusive areas: leases, fencing epochs, snapshot marks, the lease break). Volumes and state areas are
+  placed only on a default storage server that declares it: without it a definition with volumes is refused
+  (`409 workload.volumes_unavailable`) and an agent session starts without its state area (logged), because an
+  older store ignores the exclusive flag and would not fence a second writer. A workload server needs `workload_areas_dir` for `area_sync` (agent sessions) and
   `workload_volumes` (volumes, which also need root or the four capabilities of [§18](#18-workload-volumes)).
 - **Plaintext working copies.** A working copy on a workload server's disk is **plaintext** (a session's roots, a
   volume's files, a retained copy of up to 7 days) and its DEK is in the agent's memory while an instance needs

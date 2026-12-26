@@ -39,7 +39,7 @@ func volumeEnv(t *testing.T) (*areaEnv, routing.WorkloadContainer) {
 		t.Fatal(err)
 	}
 	e.svc.agentFeatures = fakeAgentFeatures{
-		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore, AgentFeatureAreaExclusive},
 		"srv_wl":    {AgentFeatureWorkloadDocker, AgentFeatureWorkloadMcp, AgentFeatureAreaSync, AgentFeatureWorkloadVolumes},
 	}
 	c := routing.WorkloadContainer{
@@ -240,7 +240,7 @@ func TestDocumentVolumesWithoutTheirArea(t *testing.T) {
 	}
 	t.Run("agent without the feature", func(t *testing.T) {
 		e, c := volumeEnv(t)
-		e.svc.agentFeatures = fakeAgentFeatures{"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore}, "srv_wl": {AgentFeatureWorkloadDocker, AgentFeatureAreaSync}}
+		e.svc.agentFeatures = fakeAgentFeatures{"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore, AgentFeatureAreaExclusive}, "srv_wl": {AgentFeatureWorkloadDocker, AgentFeatureAreaSync}}
 		check(t, e, c, false)
 	})
 	t.Run("files off", func(t *testing.T) {
@@ -318,7 +318,7 @@ func TestPerUserInstancesGetOwnVolume(t *testing.T) {
 	if hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, "ctr_gone", "usr_a", testVolumeKeyA); err != nil || hdr != "" {
 		t.Errorf("gone container: %q, %v", hdr, err)
 	}
-	e.svc.agentFeatures = fakeAgentFeatures{"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore}, "srv_wl": {AgentFeatureAreaSync}}
+	e.svc.agentFeatures = fakeAgentFeatures{"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore, AgentFeatureAreaExclusive}, "srv_wl": {AgentFeatureAreaSync}}
 	if hdr, err := e.svc.WorkloadInstanceVolumes(e.ctx, c.ID, "usr_a", testVolumeKeyA); err != nil || hdr != "" {
 		t.Errorf("an agent without workload_volumes: %q, %v", hdr, err)
 	}
@@ -395,6 +395,26 @@ func TestVolumesUnavailableAtSave(t *testing.T) {
 	setFilesSetting(t, e.svc, filesEnabledKey, "false")
 	if err := e.svc.checkWorkloadVolumesAvailable(e.ctx, "srv_wl", c.Volumes); !errors.Is(err, ErrWorkloadVolumesUnavailable) {
 		t.Fatalf("files off: %v", err)
+	}
+}
+
+// A storage agent that does not take exclusive areas (no area_exclusive,
+// before 0.41.0) would not fence a second writer: volumes are refused at
+// save and no volume area is placed on it.
+func TestVolumesNeedAStorageAgentWithExclusiveAreas(t *testing.T) {
+	e, c := volumeEnv(t)
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_wl":    {AgentFeatureWorkloadDocker, AgentFeatureWorkloadMcp, AgentFeatureAreaSync, AgentFeatureWorkloadVolumes},
+	}
+	if err := e.svc.checkWorkloadVolumesAvailable(e.ctx, "srv_wl", c.Volumes); !errors.Is(err, ErrWorkloadVolumesUnavailable) {
+		t.Fatalf("an old storage agent at save: %v", err)
+	}
+	if _, _, err := e.svc.ensureVolumeArea(e.ctx, c.ID, "data"); !errors.Is(err, ErrExclusiveAreasUnsupported) {
+		t.Fatalf("a volume area on an old storage agent: %v", err)
+	}
+	if all, _ := e.areas.AllFileAreas(e.ctx); len(all) != 0 {
+		t.Fatalf("areas were placed: %+v", all)
 	}
 }
 

@@ -16,6 +16,13 @@ import (
 // delivered to, and the area report only meaningful from, such an agent.
 const AgentFeatureAreaStore = "area_store"
 
+// AgentFeatureAreaExclusive is the feature a storage ServerAgent declares
+// with area_store when its store takes exclusive areas: the grant's
+// exclusive flag, leases with fencing epochs, snapshot marks and the lease
+// break (ServerAgent 0.41.0). An area_store agent without it ignores the
+// flag, so volumes and state areas are placed only where it is declared.
+const AgentFeatureAreaExclusive = "area_exclusive"
+
 // AgentAreaGrantDTO is one area of a storage server in the transfer document. It
 // mirrors the agent's transfer.AreaGrant byte for byte. Exclusive is set for an
 // area of mode exclusive: the storage server then fences every append with the

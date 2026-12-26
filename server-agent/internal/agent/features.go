@@ -777,10 +777,22 @@ var Features = []Feature{
 	//
 	// Since is 0.41.0 (the file areas phases 2-5 bump).
 	{Name: FeatureWorkloadVolumes, Since: sinceAreaSync},
+	// area_exclusive: the area store takes exclusive areas -- a grant's
+	// exclusive flag, leases with fencing epochs, snapshot marks and the
+	// lease break -- so a volume or a state area placed here has one
+	// writer at a time. An area_store agent before it ignores the flag.
+	// Declared with area_store.
+	//
+	// Since is 0.41.0 (the file areas phases 2-5 bump).
+	{Name: FeatureAreaExclusive, Since: sinceAreaSync},
 }
 
 // FeatureAreaStore names the area_store feature (see its registry entry).
 const FeatureAreaStore = "area_store"
+
+// FeatureAreaExclusive names the area_exclusive feature (see its registry
+// entry).
+const FeatureAreaExclusive = "area_exclusive"
 
 // FeatureAreaSync names the area_sync feature (see its registry entry).
 const FeatureAreaSync = "area_sync"
@@ -935,8 +947,8 @@ func FeatureNames() []string {
 // declaredFeatureNames is FeatureNames without the features whose role is
 // not configured: mirror_serve, mirror_cache_list and mirror_sync without
 // the serve role, mirror_client and mirror_oci_ports without the client
-// role, install_dedup_hardlinks without the local opt-in, area_store without
-// storage_areas_dir, area_sync and workload_volumes without
+// role, install_dedup_hardlinks without the local opt-in, area_store and
+// area_exclusive without storage_areas_dir, area_sync and workload_volumes without
 // workload_areas_dir, workload_volumes also without the file capabilities
 // (volumes). Every other
 // registry entry is declared unconditionally.
@@ -945,7 +957,7 @@ func declaredFeatureNames(serve, client, dedup, areas, workloadAreas, volumes bo
 		serveOnly := name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync
 		clientOnly := name == FeatureMirrorClient || name == FeatureMirrorOCIPorts
 		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup) ||
-			(name == FeatureAreaStore && !areas) || ((name == FeatureAreaSync || name == FeatureWorkloadVolumes) && !workloadAreas) ||
+			((name == FeatureAreaStore || name == FeatureAreaExclusive) && !areas) || ((name == FeatureAreaSync || name == FeatureWorkloadVolumes) && !workloadAreas) ||
 			(name == FeatureWorkloadVolumes && !volumes)
 	})
 }
@@ -955,8 +967,8 @@ func declaredFeatureNames(serve, client, dedup, areas, workloadAreas, volumes bo
 // the only per-host part is which of the conditional mirror features
 // (mirror_serve, mirror_cache_list and mirror_sync with the serve role,
 // mirror_client and mirror_oci_ports with the client role,
-// install_dedup_hardlinks with the hardlink opt-in, area_store with the
-// areas directory, area_sync and workload_volumes with the workload areas
+// install_dedup_hardlinks with the hardlink opt-in, area_store and
+// area_exclusive with the areas directory, area_sync and workload_volumes with the workload areas
 // directory, workload_volumes also with the file capabilities) are
 // declared, so
 // there is one template per combination (index capabilitiesIndex), each

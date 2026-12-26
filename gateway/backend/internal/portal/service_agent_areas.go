@@ -244,6 +244,13 @@ func (s *Service) AgentSessionAreas(ctx context.Context, sess routing.AgentSessi
 	}
 	if tpl.StateDir != "" {
 		dto, serverID, didChange, err := s.agentSessionStateArea(ctx, sess, tpl, c.ServerID)
+		if errors.Is(err, ErrExclusiveAreasUnsupported) {
+			// The session runs without a state area: nothing would fence a
+			// second writer of it on that storage server.
+			slog.Warn("agent session: no state area; the storage server's agent does not take exclusive areas (area_exclusive, ServerAgent 0.41.0)",
+				"session", sess.ID)
+			return outOrNil(out), nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -263,6 +270,14 @@ func (s *Service) AgentSessionAreas(ctx context.Context, sess routing.AgentSessi
 		return nil, nil
 	}
 	return out, nil
+}
+
+// outOrNil is out, or nil when it is empty (no areas header).
+func outOrNil(out []InstanceAreaDTO) []InstanceAreaDTO {
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // agentSessionStateArea ensures the session's state area (created on its

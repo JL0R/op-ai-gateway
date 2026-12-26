@@ -241,7 +241,12 @@ var (
 	// (404, no existence leak).
 	ErrFilesKeyRequired     = errors.New("files.key_required")
 	ErrFilesNoStorageServer = errors.New("files.no_storage_server")
-	ErrFilesNotFound        = errors.New("files.not_found")
+	// ErrExclusiveAreasUnsupported: the storage server a volume or state
+	// area would be placed on has an agent without area_exclusive (before
+	// 0.41.0), whose store would not fence a second writer. A volume is then
+	// workload.volumes_unavailable; a session's state area is left out.
+	ErrExclusiveAreasUnsupported = errors.New("files.exclusive_unsupported")
+	ErrFilesNotFound             = errors.New("files.not_found")
 
 	// Chat groups (service_chat_groups.go).
 	ErrChatGroupNotFound     = errors.New("chat_groups.not_found")

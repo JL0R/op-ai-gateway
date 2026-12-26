@@ -208,13 +208,25 @@ func pathsNest(a, b string) bool {
 
 // checkWorkloadVolumesAvailable refuses volumes that could not run on
 // serverID (ErrWorkloadVolumesUnavailable): the files or storage module is
-// off, the area key is not usable, or the server's agent does not declare
-// workload_volumes. No volumes are always fine.
+// off, the area key is not usable, the server's agent does not declare
+// workload_volumes, or the default storage server's agent does not declare
+// area_exclusive. No volumes are always fine.
 func (s *Service) checkWorkloadVolumesAvailable(ctx context.Context, serverID string, vs []routing.WorkloadVolume) error {
 	if len(vs) == 0 {
 		return nil
 	}
 	if s.areasReady(ctx) != nil || !s.agentHas(serverID, AgentFeatureWorkloadVolumes) {
+		return ErrWorkloadVolumesUnavailable
+	}
+	// The default storage server places the volume areas: its agent must
+	// take exclusive areas (area_exclusive), or no lease would fence a
+	// second writer. A missing default is left to the placement, which
+	// reports it per volume.
+	settings, err := s.FilesSettings(ctx)
+	if err != nil {
+		return err
+	}
+	if srv, err := s.placementServer(ctx, settings); err == nil && !s.agentHas(srv.ID, AgentFeatureAreaExclusive) {
 		return ErrWorkloadVolumesUnavailable
 	}
 	return nil
@@ -288,6 +300,9 @@ func (s *Service) ensureExclusiveArea(ctx context.Context, ownerKind, ownerID, s
 	if err != nil {
 		return store.FileArea{}, false, err
 	}
+	if !s.agentHas(srv.ID, AgentFeatureAreaExclusive) {
+		return store.FileArea{}, false, ErrExclusiveAreasUnsupported
+	}
 	area, secret, err := s.newAreaRows(ownerKind, ownerID, scope, scopeRef, srv.ID, settings.UserAreaQuotaBytes)
 	if err != nil {
 		return store.FileArea{}, false, err
@@ -307,7 +322,7 @@ func (s *Service) ensureExclusiveArea(ctx context.Context, ownerKind, ownerID, s
 // an area now (no storage server for areas, the module or the key off) as
 // opposed to a failed read.
 func volumeAreaUnavailable(err error) bool {
-	return errors.Is(err, ErrFilesNoStorageServer) || errors.Is(err, ErrFilesModuleDisabled) ||
+	return errors.Is(err, ErrFilesNoStorageServer) || errors.Is(err, ErrExclusiveAreasUnsupported) || errors.Is(err, ErrFilesModuleDisabled) ||
 		errors.Is(err, ErrStorageModuleDisabled) || errors.Is(err, ErrFilesKeyRequired)
 }
 

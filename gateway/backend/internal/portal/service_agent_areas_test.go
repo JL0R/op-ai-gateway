@@ -37,7 +37,7 @@ func agentAreaEnv(t *testing.T) (*areaEnv, routing.AgentTemplate) {
 		t.Fatal(err)
 	}
 	e.svc.agentFeatures = fakeAgentFeatures{
-		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore, AgentFeatureAreaExclusive},
 		"srv_wl":    {AgentFeatureWorkloadAgent, AgentFeatureAreaSync},
 	}
 	if err := e.routes.CreateWorkloadContainer(e.ctx, routing.WorkloadContainer{
@@ -254,7 +254,7 @@ func TestNoHeaderWithoutAreaSyncFeature(t *testing.T) {
 	}
 	// The workload server's agent lacks area_sync.
 	e.svc.agentFeatures = fakeAgentFeatures{
-		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore, AgentFeatureAreaExclusive},
 		"srv_wl":    {AgentFeatureWorkloadAgent},
 	}
 	check("no area_sync")
@@ -262,7 +262,7 @@ func TestNoHeaderWithoutAreaSyncFeature(t *testing.T) {
 		t.Fatalf("areas were created: %+v", all)
 	}
 	e.svc.agentFeatures = fakeAgentFeatures{
-		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore, AgentFeatureAreaExclusive},
 		"srv_wl":    {AgentFeatureWorkloadAgent, AgentFeatureAreaSync},
 	}
 	// A session without a bound chat.
@@ -437,6 +437,38 @@ func TestAgentSessionsWithAreaKeys(t *testing.T) {
 // holder. It has no root: neither the chat's roots nor the user's own areas
 // list it, so no file view, tool or other member sees it. A second start
 // (a recovery) finds the same area and secret again.
+// TestStateAreaSkippedOnAStorageAgentWithoutExclusiveAreas: a storage agent
+// without area_exclusive (before 0.41.0) would not fence a second writer of
+// the state area, so the session starts with its roots and no state area.
+func TestStateAreaSkippedOnAStorageAgentWithoutExclusiveAreas(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_wl":    {AgentFeatureWorkloadAgent, AgentFeatureAreaSync},
+	}
+	tpl.StateDir = "/home/node/.codex"
+	if _, err := e.routes.UpdateAgentTemplate(e.ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	e.chat("chat_a", "usr_a")
+	sess := routing.AgentSession{ID: testAgentSessionID, ChatID: "chat_a", UserID: "usr_a", TemplateID: tpl.ID}
+	areas, err := e.svc.AgentSessionAreas(e.ctx, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(areas) == 0 {
+		t.Fatal("the roots were dropped with the state area")
+	}
+	for _, a := range areas {
+		if a.Kind == AgentAreaKindState {
+			t.Fatalf("a state area on an old storage agent: %+v", a)
+		}
+	}
+	if _, err := e.areas.LiveFileAreaFor(e.ctx, AreaOwnerSession, testAgentSessionID, AreaScopeState, ""); !errors.Is(err, storeerr.ErrNotFound) {
+		t.Fatalf("a state area was created: %v", err)
+	}
+}
+
 func TestStateAreaHiddenFromRoots(t *testing.T) {
 	e, tpl := agentAreaEnv(t)
 	tpl.StateDir = "/home/node/.codex"
@@ -518,7 +550,7 @@ func TestStateAreaHiddenFromRoots(t *testing.T) {
 		t.Fatalf("another state dir: %v, %v", has, err)
 	}
 	features := e.svc.agentFeatures
-	e.svc.agentFeatures = fakeAgentFeatures{"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore}, "srv_wl": {AgentFeatureWorkloadAgent}}
+	e.svc.agentFeatures = fakeAgentFeatures{"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore, AgentFeatureAreaExclusive}, "srv_wl": {AgentFeatureWorkloadAgent}}
 	if has, err := e.svc.AgentSessionHasStateArea(e.ctx, testAgentSessionID, "/home/node/.codex"); err != nil || has {
 		t.Fatalf("without area_sync: %v, %v", has, err)
 	}
