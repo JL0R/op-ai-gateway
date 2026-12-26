@@ -36,6 +36,36 @@ const compactDropBatch = 50_000
 type RecordTime struct {
 	Seq  uint64
 	Time time.Time
+	// rank orders the candidates of one hourly or daily band slot before
+	// their seq: a mark's consistency (markRank); 0 for journal records.
+	rank int
+}
+
+// markRank is how clean a mark's state is: clean > restored > paused >
+// torn. A band slot keeps its cleanest mark, the newest among equals.
+func markRank(state string) int {
+	switch state {
+	case MarkClean:
+		return 4
+	case MarkRestored:
+		return 3
+	case MarkPaused:
+		return 2
+	case MarkTorn:
+		return 1
+	}
+	return 0
+}
+
+// better reports whether a is the better representative of a band slot
+// than b: the higher rank, then the newer (higher) seq. It is a total order,
+// so the slot of a day keeps one of its hours' representatives and R stays
+// monotone.
+func better(a, b RecordTime) bool {
+	if a.rank != b.rank {
+		return a.rank > b.rank
+	}
+	return a.Seq > b.Seq
 }
 
 // CompactResult reports one compaction: the area's checkpoint afterwards,
@@ -81,7 +111,9 @@ func RetainedSeqs(records []RecordTime, head uint64, now time.Time, r Retention)
 // the head are the only candidates, instead of every record. It keeps head,
 // every named mark, and the auto marks RetainedSeqs would keep among the
 // auto marks by their mark times, without a base state: an auto mark older
-// than the daily band is outside the retention. Like RetainedSeqs it is
+// than the daily band is outside the retention. An hourly or daily slot keeps
+// its cleanest auto mark (clean > restored > paused > torn), the newest among
+// equals, where RetainedSeqs keeps a slot's newest record. Like RetainedSeqs it is
 // monotone for marks stamped at their put time, which the storage server
 // does.
 func RetainedMarks(marks []Mark, head uint64, now time.Time, r Retention) []uint64 {
@@ -92,7 +124,7 @@ func RetainedMarks(marks []Mark, head uint64, now time.Time, r Retention) []uint
 			named = append(named, m.Seq)
 			continue
 		}
-		auto = append(auto, RecordTime{Seq: m.Seq, Time: m.Time})
+		auto = append(auto, RecordTime{Seq: m.Seq, Time: m.Time, rank: markRank(m.State)})
 	}
 	return mergeSeqs(retained(auto, head, now, r, false), named)
 }
@@ -120,7 +152,12 @@ func retained(records []RecordTime, head uint64, now time.Time, r Retention, wit
 	hourFrom := now.Add(-r.Hourly).UTC().Truncate(time.Hour)
 	dayFrom := now.Add(-r.Daily).UTC().Truncate(24 * time.Hour)
 	keep := map[uint64]bool{head: true}
-	hours, days := map[time.Time]uint64{}, map[time.Time]uint64{}
+	hours, days := map[time.Time]RecordTime{}, map[time.Time]RecordTime{}
+	pick := func(slots map[time.Time]RecordTime, at time.Time, rec RecordTime) {
+		if cur, ok := slots[at]; !ok || better(rec, cur) {
+			slots[at] = rec
+		}
+	}
 	var base uint64
 	hasBase := false
 	for _, rec := range records {
@@ -131,11 +168,9 @@ func retained(records []RecordTime, head uint64, now time.Time, r Retention, wit
 		case !ts.Truncate(time.Hour).Before(hourFrom):
 			// Truncate counts from the zero time, a UTC midnight, so hours
 			// and days are UTC ones.
-			h := ts.Truncate(time.Hour)
-			hours[h] = max(hours[h], rec.Seq)
+			pick(hours, ts.Truncate(time.Hour), rec)
 		case !ts.Truncate(24 * time.Hour).Before(dayFrom):
-			d := ts.Truncate(24 * time.Hour)
-			days[d] = max(days[d], rec.Seq)
+			pick(days, ts.Truncate(24*time.Hour), rec)
 		default:
 			base, hasBase = max(base, rec.Seq), true
 		}
@@ -143,11 +178,11 @@ func retained(records []RecordTime, head uint64, now time.Time, r Retention, wit
 	if hasBase && withBase {
 		keep[base] = true
 	}
-	for _, s := range hours {
-		keep[s] = true
+	for _, rec := range hours {
+		keep[rec.Seq] = true
 	}
-	for _, s := range days {
-		keep[s] = true
+	for _, rec := range days {
+		keep[rec.Seq] = true
 	}
 	out := make([]uint64, 0, len(keep))
 	for s := range keep {

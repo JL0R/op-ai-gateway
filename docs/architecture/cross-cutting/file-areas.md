@@ -468,7 +468,9 @@ settings and stores them conditionally on what it read; one that loses twice to 
 **Areas with snapshot marks.** An exclusive area ([§15](#15-exclusive-areas-leases-fencing-epochs-and-snapshot-marks))
 can carry snapshot marks, and there R is computed over the marks instead of the record times: the head, every
 **named** mark, and the **auto** marks the bands keep by their mark times (a mark is stamped at its put, so
-the bands are monotone), without a base state. Marks outside the checkpoint-to-head range are not candidates. The
+the bands are monotone), without a base state. An hourly or daily slot keeps its **cleanest** auto mark (clean,
+then restored, then paused, then torn), the newest among equals: one total order, so a day keeps one of its
+hours' marks and R stays monotone. Marks outside the checkpoint-to-head range are not candidates. The
 plan reads the marks **after** the head, so a mark put meanwhile is at or above the planned head. The compaction
 request and the checkpoint upload then carry `{marks_generation, planned_head}`: the storage server refuses
 (`409 area.marks_changed`) only when a mark **below the planned head** was put, re-put or promoted since the

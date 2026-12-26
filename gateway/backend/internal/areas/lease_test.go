@@ -121,6 +121,29 @@ func TestRetainedMarks(t *testing.T) {
 	}
 }
 
+// TestRetainedMarksPreferTheCleanest: an hourly or daily slot keeps its
+// cleanest mark (clean > restored > paused > torn), the newest among equals,
+// not just its newest one.
+func TestRetainedMarksPreferTheCleanest(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 15, 0, 0, time.UTC)
+	hour := now.Add(-3 * 24 * time.Hour).Truncate(time.Hour)      // the hourly band
+	day := now.Add(-10 * 24 * time.Hour).Truncate(24 * time.Hour) // the daily band
+	marks := []Mark{
+		{Seq: 10, Time: hour.Add(10 * time.Minute), Kind: MarkAuto, State: MarkPaused},
+		{Seq: 11, Time: hour.Add(20 * time.Minute), Kind: MarkAuto, State: MarkClean},
+		{Seq: 12, Time: hour.Add(30 * time.Minute), Kind: MarkAuto, State: MarkClean}, // newest clean: kept
+		{Seq: 13, Time: hour.Add(40 * time.Minute), Kind: MarkAuto, State: MarkTorn},
+		{Seq: 14, Time: hour.Add(50 * time.Minute), Kind: MarkAuto, State: MarkPaused},
+		{Seq: 3, Time: day.Add(time.Hour), Kind: MarkAuto, State: MarkRestored}, // kept over paused and torn
+		{Seq: 4, Time: day.Add(2 * time.Hour), Kind: MarkAuto, State: MarkPaused},
+		{Seq: 5, Time: day.Add(3 * time.Hour), Kind: MarkAuto, State: MarkTorn},
+	}
+	slices.SortFunc(marks, func(a, b Mark) int { return int(a.Seq) - int(b.Seq) })
+	if got, want := RetainedMarks(marks, 20, now, DefaultRetention), []uint64{3, 12, 20}; !slices.Equal(got, want) {
+		t.Fatalf("RetainedMarks = %v, want %v", got, want)
+	}
+}
+
 // TestGatewayWriteToLeasedAreaIsLeased: a gateway write without the lease's
 // epoch to an exclusive area another holder leases is files.leased, and so
 // is one with a stale epoch; with its own lease the gateway writes.
