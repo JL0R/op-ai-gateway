@@ -438,9 +438,9 @@ func (s *Service) documentVolumeAreaIDs(ctx context.Context, containerID string)
 	return &ids, nil
 }
 
-// budgetVolumeAreaIDs is the longest VolumeAreaIDs, for the document budget.
-func budgetVolumeAreaIDs() []string {
-	ids := make([]string, maxDocumentVolumeAreaIDs)
+// budgetVolumeAreaIDs is a VolumeAreaIDs of n ids, for the document budget.
+func budgetVolumeAreaIDs(n int) []string {
+	ids := make([]string, n)
 	for i := range ids {
 		ids[i] = "far_" + strings.Repeat("0", 32)
 	}

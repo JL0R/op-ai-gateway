@@ -20,7 +20,7 @@ export type ChatSummary = {
   // is false for a project reader, who may only read (absent: a personal chat, always
   // writable). creator_name is the creator's display name ('' for a personal chat and for a
   // creator who has left the project, which former_member then flags). The summary of a
-  // save or create response carries only the first three.
+  // save or create response carries only the first three and is_creator.
   project_id?: string;
   shared?: boolean;
   can_write?: boolean;

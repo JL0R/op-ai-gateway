@@ -1141,7 +1141,10 @@ export function toolSettings(
 // save or run body still names only `tools_always_allow`: in a project chat the gateway reads it
 // as the saving member's own choice.
 export function alwaysAllowFor(settings: unknown, userId: string): boolean {
-  const s = (settings ?? {}) as { tools_always_allow?: unknown; tools_always_allow_users?: unknown };
+  const s = (settings ?? {}) as {
+    tools_always_allow?: unknown;
+    tools_always_allow_users?: unknown;
+  };
   if (s.tools_always_allow === true) return true;
   return (
     userId !== '' &&
@@ -1429,6 +1432,9 @@ export function summaryOf(chat: Chat): ChatSummary {
     ...(chat.project_id ? { project_id: chat.project_id } : {}),
     ...(chat.shared === undefined ? {} : { shared: chat.shared }),
     ...(chat.can_write === undefined ? {} : { can_write: chat.can_write }),
+    // Only the creator deletes a project chat: a summary without the flag would hide
+    // the delete from the creator until the next list load.
+    ...(chat.is_creator === undefined ? {} : { is_creator: chat.is_creator }),
   };
 }
 

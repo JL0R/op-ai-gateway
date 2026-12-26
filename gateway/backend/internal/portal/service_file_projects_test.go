@@ -602,3 +602,49 @@ func TestOwnerCheckHoldsTheProjectLock(t *testing.T) {
 		t.Fatalf("the role changed after its owner left: %v", racing.log)
 	}
 }
+
+// blockingUserList is a UserReader whose ListUsers -- the address lookup of an
+// invite -- waits until release is closed.
+type blockingUserList struct {
+	UserReader
+	called  chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingUserList) ListUsers(ctx context.Context) ([]store.User, error) {
+	b.called <- struct{}{}
+	<-b.release
+	return b.UserReader.ListUsers(ctx)
+}
+
+// TestInviteAnswersBeforeTheAddressLookup pins the non-enumeration guard: the
+// invite's answer goes out before anything looks the address up, so neither
+// its body nor its timing can tell an address with an account from one
+// without. The lookup (and the mail) run afterwards, in the background.
+func TestInviteAnswersBeforeTheAddressLookup(t *testing.T) {
+	e := newProjEnv(t)
+	p := e.project("usr_o", "Docs")
+	users := &blockingUserList{UserReader: e.svc.users, called: make(chan struct{}, 1), release: make(chan struct{})}
+	e.svc.users = users
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.svc.InviteToFileProject(e.ctx, "usr_o", p.ID, "usr_w1@example.test", FileProjectRoleWriter)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		close(users.release)
+		t.Fatal("the invite waited for the address lookup")
+	}
+	select {
+	case <-users.called:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the address was never looked up")
+	}
+	close(users.release)
+	e.svc.fileProjectInviteWG.Wait()
+}

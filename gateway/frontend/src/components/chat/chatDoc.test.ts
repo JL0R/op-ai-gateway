@@ -29,6 +29,7 @@ import {
   deriveTitleFromTranscript,
   lastUserText,
   pruneEmptyAssistantTail,
+  summaryOf,
   toStoredMessage,
   historyHasImage,
   holdsStoredAudio,
@@ -2322,5 +2323,31 @@ describe('tool settings and answer chains', () => {
     const list = [m('u', 'user'), m('a1', 'assistant'), m('t1', 'tool'), m('a2', 'assistant')];
     expect(historyBeforeAnswer(list, 3).map((x) => x.id)).toEqual(['u']);
     expect(historyBeforeAnswer(list, 1).map((x) => x.id)).toEqual(['u']);
+  });
+});
+
+describe('summaryOf', () => {
+  it('keeps the project fields of a create or save response, is_creator included', () => {
+    const chat = {
+      id: 'c1',
+      title: 't',
+      created_at: '2026-12-01T00:00:00Z',
+      updated_at: '2026-12-01T00:00:00Z',
+      content: {},
+      project_id: 'fpr_1',
+      shared: true,
+      can_write: true,
+      is_creator: true,
+    };
+    expect(summaryOf(chat)).toEqual({
+      id: 'c1',
+      title: 't',
+      created_at: '2026-12-01T00:00:00Z',
+      updated_at: '2026-12-01T00:00:00Z',
+      project_id: 'fpr_1',
+      shared: true,
+      can_write: true,
+      is_creator: true,
+    });
   });
 });

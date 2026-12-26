@@ -529,6 +529,14 @@ func TestWorkloadContainerVolumesCreateUpdate(t *testing.T) {
 	}
 }
 
+// lenOf is the length of an optional id list (-1 for none).
+func lenOf(ids *[]string) int {
+	if ids == nil {
+		return -1
+	}
+	return len(*ids)
+}
+
 // The document budget counts a volume's area fields only where the entry
 // carries them: a per_user server's definition holds the settings alone
 // (its instances get their areas in X-OP-Instance-Areas).
@@ -546,8 +554,15 @@ func TestBudgetCountsPerUserVolumesAsSettings(t *testing.T) {
 	if len(single.Volumes) != 1 || single.Volumes[0].AreaID == "" || single.Volumes[0].Secret == "" || single.Volumes[0].LeaseHolder == "" {
 		t.Fatalf("a single-instance volume without its area at the budget: %+v", single.Volumes)
 	}
+	// A single instance has an area per volume, not the per_user maximum.
+	if single.VolumeAreaIDs == nil || len(*single.VolumeAreaIDs) != len(c.Volumes) {
+		t.Fatalf("single-instance VolumeAreaIDs at the budget: %d ids, want %d", lenOf(single.VolumeAreaIDs), len(c.Volumes))
+	}
 	perUserVolumeServer(t, e, &c)
 	perUser := entry()
+	if perUser.VolumeAreaIDs == nil || len(*perUser.VolumeAreaIDs) != maxDocumentVolumeAreaIDs {
+		t.Fatalf("per_user VolumeAreaIDs at the budget: %d ids, want %d", lenOf(perUser.VolumeAreaIDs), maxDocumentVolumeAreaIDs)
+	}
 	want := []AgentWorkloadVolumeDTO{{Name: "data", MountPath: "/var/lib/postgresql/data", Pause: true, PreSnapshot: c.Volumes[0].PreSnapshot, SyncIntervalSeconds: 60}}
 	if fmt.Sprint(perUser.Volumes) != fmt.Sprint(want) {
 		t.Fatalf("per_user volumes at the budget: %+v, want the settings only", perUser.Volumes)

@@ -506,10 +506,32 @@ func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadCo
 	}
 	e.Volumes = budgetVolumes(c, perUser)
 	if len(c.Volumes) > 0 {
-		ids := budgetVolumeAreaIDs()
+		n, err := s.budgetVolumeAreaCount(ctx, c, perUser)
+		if err != nil {
+			return AgentWorkloadContainerDTO{}, err
+		}
+		ids := budgetVolumeAreaIDs(n)
 		e.VolumeAreaIDs = &ids
 	}
 	return e, nil
+}
+
+// budgetVolumeAreaCount is how many VolumeAreaIDs c's entry may carry: up to
+// maxDocumentVolumeAreaIDs for a per_user server (an area per user), else
+// one per declared volume -- or the live volume areas of the container, when
+// more are still live (a renamed volume's old area until the sweep).
+func (s *Service) budgetVolumeAreaCount(ctx context.Context, c routing.WorkloadContainer, perUser bool) (int, error) {
+	if perUser {
+		return maxDocumentVolumeAreaIDs, nil
+	}
+	live, err := s.documentVolumeAreaIDs(ctx, c.ID)
+	if err != nil {
+		return 0, err
+	}
+	if live == nil {
+		return len(c.Volumes), nil
+	}
+	return min(max(len(c.Volumes), len(*live)), maxDocumentVolumeAreaIDs), nil
 }
 
 // workloadPerUser reports whether c is the definition of a per-user MCP
