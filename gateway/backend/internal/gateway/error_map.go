@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"op-ai-gateway/internal/account"
 	"op-ai-gateway/internal/apierror"
@@ -98,7 +99,7 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrFilesModuleDisabled, status: http.StatusConflict, code: codeFilesModuleDisabled, msg: msgFilesModuleDisabled},
 	{err: portal.ErrFilesServerInUse, status: http.StatusConflict, code: codeFilesServerInUse, msg: msgFilesServerInUse},
 	{err: portal.ErrFilesKeyRequired, status: http.StatusConflict, code: "files.key_required", msg: "files need a capture encryption key and a persistent store"},
-	{err: portal.ErrFilesNoStorageServer, status: http.StatusConflict, code: "files.no_storage_server", msg: "no storage server is set up to hold file areas"},
+	{err: portal.ErrFilesNoStorageServer, status: http.StatusConflict, code: "files.no_storage_server", msg: "no storage server is set up to hold file areas", msgFn: noStorageServerMsg},
 	{err: portal.ErrFilesNotFound, status: http.StatusNotFound, code: "files.not_found", msg: "file area not found"},
 	{err: portal.ErrFilesQuotaInvalid, status: http.StatusBadRequest, code: "files.quota_invalid", msg: "the quota must be a whole number of bytes, 0 or more"},
 	{err: portal.ErrFilesConflict, status: http.StatusConflict, code: "files.conflict", msg: "the file area's settings changed concurrently; read them and try again"},
@@ -195,6 +196,17 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrPrincipalForbidden, status: http.StatusForbidden, code: portal.CodePrincipalForbidden, msg: notAllowedMsg},
 }
 
+// noStorageServerMsg names the project's storage server of a
+// portal.ProjectStorageServerError; any other no_storage_server keeps the
+// generic message.
+func noStorageServerMsg(err error) string {
+	var pe *portal.ProjectStorageServerError
+	if errors.As(err, &pe) {
+		return fmt.Sprintf("the project's storage server %q cannot hold file areas now; the project owner must choose another one", pe.Server)
+	}
+	return "no storage server is set up to hold file areas"
+}
+
 // writeMappedError matches err against extra (a mapper's own rows, checked
 // first and in order) and then sharedErrorMap, via errors.Is; the first
 // matching row's response is written and true is returned.
@@ -218,7 +230,11 @@ func writeMappedError(w http.ResponseWriter, err error, extra []errRow, fallback
 	}
 	for _, row := range sharedErrorMap {
 		if errors.Is(err, row.err) {
-			writeJSON(w, row.status, apierror.Response(row.code, row.msg, ""))
+			msg := row.msg
+			if row.msgFn != nil {
+				msg = row.msgFn(err)
+			}
+			writeJSON(w, row.status, apierror.Response(row.code, msg, ""))
 			return true
 		}
 	}

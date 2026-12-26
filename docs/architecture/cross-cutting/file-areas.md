@@ -742,7 +742,10 @@ runs as one replica). The owner may rename the project, choose the storage serve
 (`PATCH`, a server that passes the same checks as the default placement, else `400 files.default_server_not_allowed`;
 areas that exist keep theirs), add and remove members and change roles; a writer reads and writes; a reader reads.
 The project areas are created by the first write, on the project's server or the default one, with the project
-quota (`files_project_area_quota_bytes`).
+quota (`files_project_area_quota_bytes`). A project server that stopped passing the checks (an opt-out, a role
+removal, an agent without `area_store`, a deleted server) refuses the new area with `409 files.no_storage_server`
+naming that server in the message (its name, or its id once it is gone); there is no fallback to the default
+server, and the portal shows the message after its label.
 
 **Membership never reveals whether a user exists.** A non-member's answer is exactly an unknown id's
 (`404 file_projects.not_found`). The owner adds a member **at once** only from the **candidates**: the active

@@ -1015,6 +1015,10 @@ const clusterDetailCodes: ReadonlySet<string> = new Set([
   'mirror.profile_conflict',
   'mirror.profile_primary',
   'mirror.profile_target_invalid',
+  // A project whose own storage server cannot hold areas now: the message
+  // names that server (noStorageServerMsg); without a project it is the
+  // generic English text.
+  'files.no_storage_server',
 ]);
 
 export function formatPortalError(err: unknown, t: Translation): string {

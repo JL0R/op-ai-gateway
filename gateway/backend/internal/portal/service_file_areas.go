@@ -178,6 +178,26 @@ func canWriteProject(role string) bool {
 	return role == FileProjectRoleWriter || role == FileProjectRoleOwner
 }
 
+// ProjectStorageServerError is ErrFilesNoStorageServer for a project whose own
+// storage server (FileProject.StorageServerID) cannot take a new area now: an
+// opt-out, a role removal, an agent without area_store, a deleted server. It
+// names the server (its name, or its id once it is gone) so the members know
+// which choice to change; there is no fallback to the default server.
+type ProjectStorageServerError struct{ Server string }
+
+func (e *ProjectStorageServerError) Error() string { return ErrFilesNoStorageServer.Error() }
+
+func (e *ProjectStorageServerError) Unwrap() error { return ErrFilesNoStorageServer }
+
+// projectServerError builds the ProjectStorageServerError of server id.
+func (s *Service) projectServerError(ctx context.Context, id string) error {
+	name := id
+	if srv, err := s.routes.AIServerByID(ctx, id); err == nil && srv.Name != "" {
+		name = srv.Name
+	}
+	return &ProjectStorageServerError{Server: name}
+}
+
 // placementServer returns the default storage server when it is eligible now.
 // The setting can dangle after an opt-out, a role removal or a delete, so every
 // check is repeated on use.
@@ -222,7 +242,7 @@ func (s *Service) EnsureArea(ctx context.Context, caller AreaCaller, ownerKind, 
 		return store.FileArea{}, err
 	}
 	quota := settings.UserAreaQuotaBytes
-	canCreate := true
+	canCreate, projectServer := true, ""
 	switch ownerKind {
 	case AreaOwnerUser:
 		if ownerID != caller.UserID {
@@ -235,7 +255,9 @@ func (s *Service) EnsureArea(ctx context.Context, caller AreaCaller, ownerKind, 
 		}
 		canCreate, quota = canWriteProject(role), settings.ProjectAreaQuotaBytes
 		if p.StorageServerID != "" {
-			settings.DefaultServerID = p.StorageServerID
+			// The project's own server, without a fallback to the default:
+			// its members chose where their files live.
+			settings.DefaultServerID, projectServer = p.StorageServerID, p.StorageServerID
 		}
 	default:
 		return store.FileArea{}, ErrFilesNotFound
@@ -255,6 +277,9 @@ func (s *Service) EnsureArea(ctx context.Context, caller AreaCaller, ownerKind, 
 	}
 	srv, err := s.placementServer(ctx, settings)
 	if err != nil {
+		if projectServer != "" && errors.Is(err, ErrFilesNoStorageServer) {
+			return store.FileArea{}, s.projectServerError(ctx, projectServer)
+		}
 		return store.FileArea{}, err
 	}
 	area, secret, err := s.newAreaRows(ownerKind, ownerID, scope, scopeRef, srv.ID, quota)

@@ -372,6 +372,23 @@ func TestAreasClientErrorsMapToStatuses(t *testing.T) {
 	}
 }
 
+// TestNoStorageServerNamesTheProjectServer: a project whose own storage server
+// stopped being eligible gets files.no_storage_server with that server named;
+// any other no_storage_server keeps the generic message.
+func TestNoStorageServerNamesTheProjectServer(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeMappedError(rec, fmt.Errorf("ensure: %w", &portal.ProjectStorageServerError{Server: "Project box"}), nil, 0, "", "")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"files.no_storage_server"`) ||
+		!strings.Contains(rec.Body.String(), `\"Project box\"`) {
+		t.Fatalf("project server refusal = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	writeMappedError(rec, portal.ErrFilesNoStorageServer, nil, 0, "", "")
+	if !strings.Contains(rec.Body.String(), "no storage server is set up to hold file areas") {
+		t.Fatalf("generic refusal = %s", rec.Body.String())
+	}
+}
+
 // panelFake is the panel routes' file system in memory: one tree per area, a
 // version id per write, and a sink that counts a file named /big.bin instead of
 // keeping it.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
+	"op-ai-gateway/internal/storeerr"
 	"slices"
 	"strconv"
 	"testing"
@@ -367,8 +368,26 @@ func TestProjectAreaPlacementAndQuota(t *testing.T) {
 	if err != nil || mine.QuotaBytes != DefaultFilesUserAreaQuotaBytes {
 		t.Fatalf("user area = %+v, %v", mine, err)
 	}
-	// A project server that stopped being eligible is refused, not replaced.
+	// A project server that stopped being eligible is refused by name, not
+	// replaced by the default server, which is still eligible.
+	moved := e.project("usr_a", "Moved")
+	if _, err := e.svc.SetFileProjectStorageServer(e.ctx, "usr_a", moved, "srv_proj"); err != nil {
+		t.Fatal(err)
+	}
+	proj, _ := e.routes.AIServerByID(e.ctx, "srv_proj")
+	proj.Name = "Project box"
+	if err := e.routes.UpdateAIServer(e.ctx, proj); err != nil {
+		t.Fatal(err)
+	}
 	e.svc.agentFeatures = fakeAgentFeatures{"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore}}
+	_, err = e.svc.EnsureArea(e.ctx, AreaCaller{UserID: "usr_a"}, AreaOwnerProject, moved, AreaScopeAll, "")
+	var pe *ProjectStorageServerError
+	if !errors.Is(err, ErrFilesNoStorageServer) || !errors.As(err, &pe) || pe.Server != "Project box" {
+		t.Fatalf("ineligible project server = %v (%+v), want files.no_storage_server naming Project box", err, pe)
+	}
+	if _, err := e.areas.LiveFileAreaFor(e.ctx, AreaOwnerProject, moved, AreaScopeAll, ""); !errors.Is(err, storeerr.ErrNotFound) {
+		t.Fatalf("the area fell back to the default server: %v", err)
+	}
 	again := e.project("usr_a", "Again")
 	if _, err := e.svc.SetFileProjectStorageServer(e.ctx, "usr_a", again, "srv_files"); err != nil {
 		t.Fatal(err)

@@ -450,12 +450,19 @@ describe('formatPortalErrorWithDetail', () => {
 describe('file area refusals', () => {
   it('labels the placement and retention refusals in de and en', () => {
     for (const code of ['files.no_storage_server', 'files.retention_invalid']) {
-      const key = errorLabelByCode[code];
-      expect(key, code).toBeDefined();
-      const err = new PortalApiError(400, code, 'raw');
-      expect(formatPortalError(err, messages.de)).not.toContain('raw');
-      expect(formatPortalError(err, messages.en)).not.toContain('raw');
+      expect(errorLabelByCode[code], code).toBeDefined();
     }
+    const retention = new PortalApiError(400, 'files.retention_invalid', 'raw');
+    expect(formatPortalError(retention, messages.de)).not.toContain('raw');
+    expect(formatPortalError(retention, messages.en)).not.toContain('raw');
+  });
+
+  it("names a project's storage server that cannot hold areas", () => {
+    const msg = 'the project\'s storage server "Project box" cannot hold file areas now';
+    const err = new PortalApiError(409, 'files.no_storage_server', msg);
+    expect(formatPortalError(err, messages.de)).toBe(
+      `files.no_storage_server: ${messages.de.errorFilesNoStorageServer} (${msg})`,
+    );
   });
 });
 
