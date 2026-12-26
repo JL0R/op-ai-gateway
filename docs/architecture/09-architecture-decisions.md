@@ -18962,8 +18962,9 @@ no data lost where it does not.
   repository of the session inside the area as one clone with a worktree per session.
 - **Keys are per session and in memory:** one secret per area per session (`agent_session:<id>`), the DEK handed to
   the ServerAgent only for the life of the instance, revoked after a confirmed stop.
-- **Capability bit 16** (`area_sync`, `workload_volumes`), ServerAgent 0.41.0, declared only when
-  `workload_areas_dir` is set (and never on Windows).
+- **Features** `area_sync` and `workload_volumes`, ServerAgent 0.41.0. `area_sync` needs capabilities-template
+  value 16 (bit 4: `workload_areas_dir` is set; never on Windows). `workload_volumes` needs that and value 32
+  (bit 5: the process runs as root or has the four file capabilities).
 
 **Consequence:** a model's `write` and an agent's `git commit` land in the same area, within a fraction of a second
 on a LAN (the contract tests pin a 2 s bound) and within 30 s over a slow link. Darwin agents have no watcher, so their live mode is the 60 s

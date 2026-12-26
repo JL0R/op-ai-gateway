@@ -7376,7 +7376,7 @@ paths:
       tags: [portal]
       summary: Create an agent template
       description: >
-        Creates an agent container definition and its template (personal: true needs the own-agents right and a server with user_agents_allowed, else 403 agents.own_not_allowed). 400 agents.slug_invalid, agents.repo_url_invalid, agents.repo_hosts_invalid, agents.max_sessions_invalid, agents.timeout_invalid, agents.approval_invalid, agents.field_invalid, container.agent_mode_invalid and the container validation codes; 409 agents.slug_taken (the slug sessions is reserved). Answers 201 with the template DTO.
+        Creates an agent container definition and its template (personal: true needs the own-agents right and a server with user_agents_allowed, else 403 agents.own_not_allowed). 400 agents.slug_invalid, agents.repo_url_invalid, agents.repo_hosts_invalid, agents.max_sessions_invalid, agents.timeout_invalid, agents.approval_invalid, agents.field_invalid, agents.sync_invalid, container.agent_mode_invalid and the container validation codes; 409 agents.slug_taken (the slug sessions is reserved). The body also carries sync_mode (auto, live, interval or start_end; empty is auto), sync_interval_seconds (5 to 86400; 0 is 30), workspace_uid and workspace_gid (null is 1000) and state_dir (empty is none, else an absolute container path); a value outside these is 400 agents.sync_invalid. Answers 201 with the template DTO.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -7401,7 +7401,7 @@ paths:
       tags: [portal]
       summary: Update an agent template
       description: >
-        Only the keys sent change. Same validation as create.
+        Only the keys sent change. Same validation as create, including the sync_mode, sync_interval_seconds, workspace_uid, workspace_gid and state_dir fields (400 agents.sync_invalid).
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -9007,7 +9007,7 @@ paths:
       summary: Restore a workload volume (admin)
       description: >
         Scope admin; acts on workload volume areas only (any other area is 404 files.not_found).
-        Body {seq, into?, accept_torn?}; seq must be positive and the newest mark at or below it is used (none is 404 files.not_found). into empty restores in place, a name restores into a new volume. A torn or paused mark answers {restored:false, warning:"may_be_torn", suggested_seq} until accept_torn is true. Answer {restored, warning?, suggested_seq?, area_id?, into?, files, deleted, seq?, mark_failed?}. 409 files.leased while a live holder has the volume.
+        Body {seq, into?, accept_torn?}; seq must be positive and the newest mark at or below it is used (none is 404 files.not_found). into empty restores in place, a name restores into a new volume. A torn mark (a paused one needs no flag) answers {restored:false, warning:"may_be_torn", suggested_seq} until accept_torn is true. Answer {restored, warning?, suggested_seq?, area_id?, into?, files, deleted, seq?, mark_failed?}. 409 files.leased while a live holder has the volume.
       security: [{ bearerAuth: [], csrfHeader: [] }, { sessionCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -9448,6 +9448,62 @@ paths:
       - { name: area, in: path, required: true, schema: { type: string } }
       - { name: rest, in: path, required: true, schema: { type: string }, description: 'The remainder of the storage listener route (journal, chunks, checkpoint, lease, snapshots).' }
     get:
+      tags: [agent]
+      summary: Relay an area request to its storage server
+      description: >
+        Any method. Authenticated by the area bearer alone (the secret of an
+        agent-session or workload grant of the area), not the ServerAgent token.
+        Streams the request to the storage listener's /v1/areas/{area}/{rest}
+        without buffering or retrying, journal subscriptions included. Every
+        refusal before the upstream is 401 area.unauthorized; area.unavailable
+        when the storage server cannot be reached.
+      security: [{ areaBearer: [] }]
+      responses:
+        '200': { description: Streamed answer of the storage listener }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    put:
+      tags: [agent]
+      summary: Relay an area request to its storage server
+      description: >
+        Any method. Authenticated by the area bearer alone (the secret of an
+        agent-session or workload grant of the area), not the ServerAgent token.
+        Streams the request to the storage listener's /v1/areas/{area}/{rest}
+        without buffering or retrying, journal subscriptions included. Every
+        refusal before the upstream is 401 area.unauthorized; area.unavailable
+        when the storage server cannot be reached.
+      security: [{ areaBearer: [] }]
+      responses:
+        '200': { description: Streamed answer of the storage listener }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [agent]
+      summary: Relay an area request to its storage server
+      description: >
+        Any method. Authenticated by the area bearer alone (the secret of an
+        agent-session or workload grant of the area), not the ServerAgent token.
+        Streams the request to the storage listener's /v1/areas/{area}/{rest}
+        without buffering or retrying, journal subscriptions included. Every
+        refusal before the upstream is 401 area.unauthorized; area.unavailable
+        when the storage server cannot be reached.
+      security: [{ areaBearer: [] }]
+      responses:
+        '200': { description: Streamed answer of the storage listener }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      tags: [agent]
+      summary: Relay an area request to its storage server
+      description: >
+        Any method. Authenticated by the area bearer alone (the secret of an
+        agent-session or workload grant of the area), not the ServerAgent token.
+        Streams the request to the storage listener's /v1/areas/{area}/{rest}
+        without buffering or retrying, journal subscriptions included. Every
+        refusal before the upstream is 401 area.unauthorized; area.unavailable
+        when the storage server cannot be reached.
+      security: [{ areaBearer: [] }]
+      responses:
+        '200': { description: Streamed answer of the storage listener }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    delete:
       tags: [agent]
       summary: Relay an area request to its storage server
       description: >

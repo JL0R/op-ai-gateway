@@ -176,7 +176,7 @@ reached `ready`). **End reasons:** `user_stopped`, `idle`, `max_duration`, `inst
 removed from it, or the project was deleted) and `role_changed` (their role in the project changed, an heir of a
 leaving owner included: the session's area keys were minted with the old access). `instance_crashed` and `instance_lost` both mean the instance
 is gone: `instance_lost` when the gateway dropped it (a definition change) or its ServerAgent was lost (a
-restart), `instance_crashed` for anything else, see [§12](#12-failure-behaviour).
+restart, unless the session has a live state area, [§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)), `instance_crashed` for anything else, see [§12](#12-failure-behaviour).
 
 ### 4.1 Start
 
@@ -321,7 +321,7 @@ and `mask` probes return the id of the process that answered.
 |---|---|
 | Same boot id, `live: false` (the removed instance's retained tail), or a 404 | `instance_crashed`. The detail is the last non-empty line of the tail, trimmed and cut to 300 characters on a rune boundary; empty on a 404 |
 | Same boot id, `live: true` (the instance still runs, or the router has not finished removing it) | The hub probes once more after 250 ms. `live: false` or a 404 then is `instance_crashed` with that answer's detail; another boot id is `instance_lost`. `live: true` again (or no answer) means the relay was lost and not the process: a `ready` session **recovers**, and the recovery's probes decide (a live instance is redialed, a removed one ends `instance_crashed` with its retained tail's line). A session that never reached `ready` ends `instance_crashed` with the re-probe's line (no answer: the first one's) |
-| Another boot id | `instance_lost`: the ServerAgent restarted and its adoption removed the instance |
+| Another boot id | `instance_lost`: the ServerAgent restarted and its adoption removed the instance, unless the session has a live state area ([§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)), which is re-dialled and resumed |
 | No answer (connection refused, a timeout, `503 agent_offline` from the gateway's own route checks, no boot id, or a refusal other than 404 from the same boot id) | The session **recovers** |
 
 Any answer with another boot id, a refusal included, is a restart.
@@ -645,7 +645,7 @@ A ServerAgent without a flag degrades instead of being refused: the hub falls ba
 `503 vault.mask_failed`, on every ServerAgent ([§8.4](#84-release)).
 
 Agent version **0.41.0** adds two features, both declared only when `workload_areas_dir` is set and never on
-Windows: **`area_sync`** (bit 16: the router reads `X-OP-Instance-Areas`) and **`workload_volumes`** (same bit;
+Windows: **`area_sync`** (capabilities-template value 16, bit 4: the router reads `X-OP-Instance-Areas`) and **`workload_volumes`** (value 32, bit 5, which also needs the value-16 areas directory;
 [Workload Containers §13](workload-containers.md#13-persistent-volumes)). `workload_volumes` is also withheld
 when the agent runs without root or `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER`.
 
