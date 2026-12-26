@@ -352,15 +352,16 @@ func TestFoldsCaseProbeRetriesOnce(t *testing.T) {
 	}
 }
 
-// A case probe that fails twice takes the tree as case-sensitive for this
-// Open only: the next Open probes again.
+// A case probe that fails twice takes the tree as case-folding (the safe
+// side: twins are skipped, nothing is overwritten) for this Open only: the
+// next Open probes again.
 func TestFoldsCaseProbeFailureLastsOneOpen(t *testing.T) {
 	want := hostFoldsCase(t)
 	calls := failProbes(t, 2)
 	st := newStore(t)
 	c, dir := openCopy(t, st, nil)
-	if c.foldsCase || calls.Load() != 2 {
-		t.Fatalf("foldsCase = %v after %d probes, want false after 2", c.foldsCase, calls.Load())
+	if !c.foldsCase || calls.Load() != 2 {
+		t.Fatalf("foldsCase = %v after %d probes, want true after 2", c.foldsCase, calls.Load())
 	}
 	c = reopenCopy(t, c, st, dir)
 	if c.foldsCase != want || calls.Load() != 3 {

@@ -45,17 +45,19 @@ import (
 // if a crash leaves it) is looked up under its upper-case spelling. A probe
 // that fails (the file cannot be made, or the lookup fails otherwise than
 // with not-exist) is tried once more. When that fails too, the tree is
-// taken as case-sensitive for this Open only, and the next Open probes
-// again: a failure is no reason to skip twins for the copy's whole life.
+// taken as case-folding, the safe side (a twin skipped needlessly loses
+// nothing, a twin placed on a folding host overwrites the other spelling),
+// for this Open only: the next Open probes again, so a failure does not
+// skip twins for the copy's whole life.
 func probeFoldsCase(work *os.Root) bool {
 	for range 2 {
 		if folds, ok := probeOnce(work); ok {
 			return folds
 		}
 	}
-	slog.Warn("areasync: the case probe of a working copy failed twice; it is taken as case-sensitive until it opens again",
+	slog.Warn("areasync: the case probe of a working copy failed twice; it is taken as case-folding (case twins are skipped) until it opens again",
 		"code", CodeLocalIO)
-	return false
+	return true
 }
 
 // testProbeFail, set by tests, fails a case probe when it returns true.
