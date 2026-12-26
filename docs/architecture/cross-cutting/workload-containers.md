@@ -1104,8 +1104,9 @@ A start is refused with the reasons `volume_leased`, `volume_unavailable` or `vo
 the container's `not_permitted` case); the stop reasons `volume_lease_lost` and `volume_unpause_failed` read as a crash and the
 backoff restarts the container. A container that crashed while its copies' final push is still pending reads
 `stopping` until the copies are closed, so the gateway does not break the lease of that push. The copy of a
-volume whose push could not be made keeps the marker `.opvol-retained` (refreshed by the snapshot loop while
-changes are pending, so a crash leaves it too) and is pushed at the next start, unless an admin restore made a
+volume carries the marker `.opvol-retained` from its open until a clean final close (refreshed at every
+interval, so a crash keeps every change), and a copy whose push could not be made keeps it and is pushed at the
+next start, unless an admin restore made a
 newer `restored` mark, which the start reads after it acquired the lease and then drops the kept copy
 ([File Areas §18](file-areas.md#18-workload-volumes)). A server whose agent lacks `workload_areas_dir` cannot run volumes, and one without
 root or `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER` does not declare

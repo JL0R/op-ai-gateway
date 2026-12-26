@@ -1092,19 +1092,19 @@ hook does not break the lease of a push in flight.
 container stops with reason `volume_lease_lost` (counted as a crash, so the backoff may restart it) and the
 working copy is **kept** and continues from the working tree at the next start.
 
-**Retained copies.** A volume whose final push could not be made (lease lost, grace over, given up for a new
-instance key, a final push that failed at an agent shutdown) leaves a marker `.opvol-retained` **only when the copy
-really holds changes the area lacks** (a stage brought something new, `work/` has unpushed changes, or the stage
-failed). So that a **crash** of the agent or the host leaves it too, the snapshot loop writes or refreshes the
-marker whenever an interval push leaves local changes pending or a stage fails, and removes it after a clean push
-with nothing pending; the marker is written to a temporary file, synced, renamed and its directory synced. Changes
-made after the last interval push are not covered by that marker (they are unprotected against a crash of a
-per-user, moved or deleted instance, whose directory goes after the 1 h grace). The copy is then kept past the grace
+**Retained copies.** A volume's area directory carries a marker `.opvol-retained` **from the moment its copy
+opens**: the open writes it, every interval of the snapshot loop refreshes it (one synced write per interval), and
+**only a clean final close removes it** (a successful final push with nothing pending). So a **crash** of the agent
+or the host keeps everything written to the volume, changes after the last interval push included. A final close
+that cannot push (lease lost, grace over, given up for a new instance key, a final push that failed at an agent
+shutdown) keeps the marker when the copy holds changes the area lacks (a stage brought something new, `work/` has
+unpushed changes, or the stage failed) and removes it otherwise. The marker is written to a temporary file,
+synced, renamed and its directory synced. The copy is then kept past the grace
 period as long as the definition and its area stay in the workload document, and the next start (or another
 instance key of the same definition with the same area) moves it over and pushes it. Retention is **bounded**:
 the document's container entry lists `volume_area_ids` (omitted past 256 or without usable file areas, then the
 agent keeps by age only), and the agent deletes a retained directory whose area is no longer listed, whose
-definition left the document, or whose marker is older than **7 days**, checked at every document, when a
+definition left the document, or whose marker was last refreshed more than **7 days** ago, checked at every document, when a
 definition is forgotten and hourly. The marker holds the generation of the newest `restored` mark the copy saw;
 at start a kept copy is dropped (warning log and volume problem `volume.retained_dropped`) only when the area
 has a `restored` mark with a **higher** generation, so a copy never undoes an admin restore, while a copy opened

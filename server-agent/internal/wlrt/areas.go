@@ -937,6 +937,11 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 		if err := mirrorTree(oc.vol.work, oc.vol.vol, nil); err != nil {
 			return oc, err
 		}
+		// Marked from the open on: should the agent or the host die while
+		// the container runs, the next agent process keeps the directory
+		// past the grace period, whatever was written since the last push.
+		// Only a clean final close unmarks it (closeVolume).
+		oc.vol.retain()
 		r.areas.addFixed(oc.vol.vol, target, true)
 		oc.mount = docker.Mount{Type: docker.MountTypeBind, Source: oc.vol.vol, Target: target}
 		return oc, nil
@@ -1151,8 +1156,9 @@ func (ia *instanceAreas) close(ctx context.Context) bool {
 			}
 			if err != nil {
 				// Kept past the grace period, also across a restart of the
-				// agent: a later try, or the next start, pushes it.
-				ia.vol(i).keepIf(errors.Is(err, errVolumeStage) || pendingIn(cp))
+				// agent: a later try, or the next start, pushes it. The
+				// marker stays until a clean final close.
+				ia.vol(i).retain()
 				slog.Warn("workload: final push of a volume failed", "instance", ia.iid, "code", codeFinalPushFailed, "cause", areaErrorCode(err, cp))
 				all = false
 				continue

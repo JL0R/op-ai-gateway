@@ -935,9 +935,12 @@ func TestRetainedVolumeOutlivesTheGracePeriod(t *testing.T) {
 	if err := os.WriteFile(unpushed, []byte("only here"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	set := volumeSet(t, h, iid)
 	vl.failRenew.Store(true)
-	marker := filepath.Join(dir, iid, testAreaB, retainedMarker)
-	h.waitFor("the retained marker", func() bool { return exists(marker) })
+	h.waitFor("the copy given up with its lease", set.isFinished)
+	if !exists(filepath.Join(dir, iid, testAreaB, retainedMarker)) {
+		t.Fatal("a volume given up with unpushed changes is not marked retained")
+	}
 	vl.failRenew.Store(false)
 	if err := h.r.StopInstance(context.Background(), "mc", key); err != nil && !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
@@ -1333,9 +1336,12 @@ func startRetainedVolume(t *testing.T, h *harness, vl *volumeListener, dir strin
 	if err := os.WriteFile(unpushed, []byte("only here"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	set := volumeSet(t, h, iid)
 	vl.failRenew.Store(true)
-	marker := filepath.Join(dir, iid, testAreaB, retainedMarker)
-	h.waitFor("the retained marker", func() bool { return exists(marker) })
+	h.waitFor("the copy given up with its lease", set.isFinished)
+	if !exists(filepath.Join(dir, iid, testAreaB, retainedMarker)) {
+		t.Fatal("a volume given up with unpushed changes is not marked retained")
+	}
 	vl.failRenew.Store(false)
 	if err := h.r.StopInstance(context.Background(), "mc", key); err != nil && !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
@@ -1383,8 +1389,10 @@ func TestRetainedCopyBeforeARestoreIsDropped(t *testing.T) {
 	if exists(unpushed) || exists(filepath.Join(vol, "before.txt")) {
 		t.Fatalf("the kept copy was merged on top of the restored state: unpushed=%v before=%v", exists(unpushed), exists(filepath.Join(vol, "before.txt")))
 	}
-	if exists(marker) {
-		t.Fatal("the dropped copy is still marked as retained")
+	// The new copy is marked from its open on, with the restored mark's
+	// generation: the dropped copy's older generation is gone.
+	if raw, err := os.ReadFile(marker); err != nil || string(raw) == "0" {
+		t.Fatalf("the reopened copy's marker = %q, %v; want the restored generation", raw, err)
 	}
 }
 
@@ -1654,10 +1662,169 @@ func TestShutdownWithFailedFinalPushKeepsTheVolumeAcrossRestart(t *testing.T) {
 	})
 }
 
-// A volume whose interval push leaves changes the area lacks is marked
-// retained right away, so a crash of the agent keeps them past the grace
-// period; a clean push unmarks it again.
-func TestPendingIntervalPushMarksTheVolumeRetained(t *testing.T) {
+// crashCopy copies the tree at src to dst as it is on disk at this moment,
+// modification times included: what a crash of the agent or the host would
+// leave behind for the next agent process.
+func crashCopy(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, name)
+		if err != nil {
+			return err
+		}
+		to := filepath.Join(dst, rel)
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.MkdirAll(to, 0o700)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(to, raw, fi.Mode().Perm()); err != nil {
+			return err
+		}
+		return os.Chtimes(to, fi.ModTime(), fi.ModTime())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// crashedVolume runs a per-user volume instance, pushes file "pushed.txt"
+// with one interval snapshot, writes "late.txt" after it and returns the
+// disk as a crash right then leaves it (in a new directory), with the
+// instance's key. before runs just before the interval snapshot. The first
+// agent is then shut down with failing pushes, so the area never gets
+// late.txt from it.
+func crashedVolume(t *testing.T, vl *volumeListener, def ContainerSpec, area func(string) InstanceArea, before func(marker string)) (crashed, key string) {
+	t.Helper()
+	fd := newFakeDocker()
+	dir := t.TempDir()
+	key = ikey(1)
+	iid := InstanceID("mc", key)
+	h := newHarness(t, fd, func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
+	h.r.Apply(docOf(def))
+	res := h.ensureWithAreas("mc", key, []InstanceArea{area(key)})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	res.release()
+	vol := volDir(dir, iid, testAreaB)
+	if err := os.WriteFile(filepath.Join(vol, "pushed.txt"), []byte("in the area"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, iid, testAreaB, retainedMarker)
+	if before != nil {
+		before(marker)
+	}
+	set := volumeSet(t, h, iid)
+	h.r.volumeSnapshot(context.Background(), set, 0) // one interval
+	tree, err := volumeClient(t, vl.srv).LoadTree(context.Background())
+	if err != nil || tree.Nodes["/pushed.txt"].Size != int64(len("in the area")) {
+		t.Fatalf("the interval did not push: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vol, "late.txt"), []byte("after the interval"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	crashed = t.TempDir()
+	crashCopy(t, dir, crashed)
+	vl.failPush.Store(true)
+	h.r.Close()
+	vl.failPush.Store(false)
+	return crashed, key
+}
+
+// A crash of the agent or the host after a volume's last interval push
+// keeps what was written since: the copy is marked from its open on, so the
+// next agent process keeps the per-user instance's directory past the grace
+// period, and the user's next instance merges the late change and pushes it.
+func TestCrashAfterTheIntervalKeepsTheLateChanges(t *testing.T) {
+	fastLease(t)
+	fd := newFakeDocker()
+	vl := newVolumeListener(t, fd)
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 3600}}
+	area := func(key string) InstanceArea {
+		a := perUserVolumeArea(vl.srv, "u1", key)
+		a.IntervalSeconds = 3600
+		return a
+	}
+	dir, key := crashedVolume(t, vl, def, area, nil)
+	iid := InstanceID("mc", key)
+	if !exists(filepath.Join(dir, iid, testAreaB, retainedMarker)) {
+		t.Fatal("a running volume after a clean interval push is not marked: a crash would lose its later changes")
+	}
+
+	h2 := newHarness(t, newFakeDocker(), func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
+	h2.r.Apply(docOf(def))
+	h2.settled()
+	h2.adv(61 * time.Minute)
+	h2.settled()
+	h2.r.call(func() {})
+	if got, err := os.ReadFile(filepath.Join(volDir(dir, iid, testAreaB), "late.txt")); err != nil || string(got) != "after the interval" {
+		t.Fatalf("the late change after the restart and the grace period: %q, %v", got, err)
+	}
+	res := h2.ensureWithAreas("mc", key, []InstanceArea{area(key)})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	res.release()
+	if err := h2.r.StopInstance(context.Background(), "mc", key); err != nil {
+		t.Fatal(err)
+	}
+	h2.waitInstanceGone("mc", key)
+	h2.waitFor("the late change pushed", func() bool {
+		tree, err := volumeClient(t, vl.srv).LoadTree(context.Background())
+		return err == nil && tree.Nodes["/late.txt"].Size == int64(len("after the interval"))
+	})
+}
+
+// The age cap of a kept volume counts from the marker's last refresh: every
+// interval refreshes it, so a volume that ran for longer than the cap is
+// still kept after a crash.
+func TestRetainedAgeCountsFromTheLastRefresh(t *testing.T) {
+	fastLease(t)
+	fd := newFakeDocker()
+	vl := newVolumeListener(t, fd)
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 3600}}
+	area := func(key string) InstanceArea {
+		a := perUserVolumeArea(vl.srv, "u1", key)
+		a.IntervalSeconds = 3600
+		return a
+	}
+	// The open was long ago: older than the cap, then an interval ran.
+	old := newFakeClock().Now().Add(-volumeRetainMax - 24*time.Hour)
+	dir, key := crashedVolume(t, vl, def, area, func(marker string) {
+		if err := os.Chtimes(marker, old, old); err != nil {
+			t.Fatal(err)
+		}
+	})
+	iid := InstanceID("mc", key)
+	h2 := newHarness(t, newFakeDocker(), func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
+	h2.r.Apply(docOf(def))
+	h2.settled()
+	h2.adv(61 * time.Minute)
+	h2.settled()
+	h2.r.call(func() {})
+	if !exists(filepath.Join(volDir(dir, iid, testAreaB), "late.txt")) {
+		t.Fatal("a volume refreshed by its last interval went with the age cap of its open")
+	}
+}
+
+// A volume is marked while its copy is open and unmarked only by a clean
+// final close: a successful final push with nothing pending.
+func TestCleanCloseRemovesTheVolumeMarker(t *testing.T) {
 	fastVolumes(t)
 	fd := newFakeDocker()
 	h, dir := volumeHarness(t, fd)
@@ -1665,13 +1832,27 @@ func TestPendingIntervalPushMarksTheVolumeRetained(t *testing.T) {
 	h.r.Apply(docOf(volumeSpec(vl.srv, true)))
 	h.waitState("vc", StateRunning)
 	marker := filepath.Join(dir, "vc", testAreaB, retainedMarker)
-	vl.failPush.Store(true)
-	if err := os.WriteFile(filepath.Join(volDir(dir, "vc", testAreaB), "pending.txt"), []byte("x"), 0o600); err != nil {
+	if !exists(marker) {
+		t.Fatal("an open volume is not marked")
+	}
+	if err := os.WriteFile(filepath.Join(volDir(dir, "vc", testAreaB), "f.txt"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.waitFor("the retained marker after a failed interval push", func() bool { return exists(marker) })
-	vl.failPush.Store(false)
-	h.waitFor("the marker gone after a clean push", func() bool { return !exists(marker) })
+	cl := volumeClient(t, vl.srv)
+	h.waitFor("an interval push", func() bool {
+		tree, err := cl.LoadTree(context.Background())
+		return err == nil && tree.Nodes["/f.txt"].Size == 1
+	})
+	time.Sleep(50 * time.Millisecond) // a few more clean intervals
+	if !exists(marker) {
+		t.Fatal("a clean interval push removed the marker of a running volume")
+	}
+	set := volumeSet(t, h, "vc")
+	h.r.Apply(docOf())
+	h.waitFor("the clean close", set.isFinished)
+	if exists(marker) {
+		t.Fatal("a clean final close left the volume marked")
+	}
 }
 
 // A restore that runs while a start waits for the volume's lease (the
@@ -1715,7 +1896,9 @@ func TestRestoreWhileTheStartWaitsForTheLeaseDropsTheKeptCopy(t *testing.T) {
 	if exists(unpushed) {
 		t.Fatal("the kept copy was merged on top of a restore that ran while the start waited for the lease")
 	}
-	if exists(filepath.Join(dir, iid, testAreaB, retainedMarker)) {
-		t.Fatal("the dropped copy is still marked as retained")
+	// The new copy is marked from its open on, with the restored mark's
+	// generation: a crash now keeps it, and only a later restore drops it.
+	if got, err := os.ReadFile(filepath.Join(dir, iid, testAreaB, retainedMarker)); err != nil || string(got) == "0" {
+		t.Fatalf("the reopened copy's marker = %q, %v; want the restored generation", got, err)
 	}
 }

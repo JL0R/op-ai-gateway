@@ -120,8 +120,10 @@ const codeVolumeRetainedDropped = "volume.retained_dropped"
 var errVolumeStage = errors.New("wlrt: the volume could not be staged")
 
 // retainedMarker, in a volume's area directory, keeps the directory past
-// the grace period: its working copy holds changes that were never pushed
-// (the final push could not be made, or the lease was lost). The next start
+// the grace period: its working copy may hold changes that were never pushed
+// (it is written when the copy opens and refreshed at every interval, and
+// only a clean final close removes it; a final push that could not be made
+// or a lost lease keeps it when the copy holds changes). The next start
 // of the instance -- or another instance of the same definition that gets
 // the same volume area -- continues from it; it goes only once its
 // definition left the document.
@@ -609,10 +611,11 @@ func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) 
 	}
 	v.setProblem(problem)
 	res, err := cp.Push(ctx)
-	// Should the agent die now, a restart deletes an instance directory it
-	// does not know after the grace period unless it is marked: a push that
-	// leaves changes the area lacks marks it, a clean one unmarks it.
-	v.keepIf(err != nil || pendingIn(cp))
+	// The marker written at the open stays while the copy runs, so a crash
+	// of the agent or the host keeps what was written after this push too;
+	// each interval refreshes it (the age cap counts from the last refresh,
+	// volumeRetainMax) and only a clean final close removes it.
+	v.retain()
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Warn("workload: a volume's interval push failed", "instance", ia.iid, "volume", v.name, "code", areaErrorCode(err, cp))
@@ -739,7 +742,8 @@ func (ia *instanceAreas) closeVolume(ctx context.Context, i int) (gone bool, err
 		return false, err
 	}
 	v.setProblem("")
-	v.release()
+	// A clean final close: nothing is left that the area lacks.
+	v.keepIf(pendingIn(cp))
 	if _, err := cp.Mark(ctx, areaclient.SnapshotAuto, areaclient.SnapshotClean); err != nil {
 		slog.Warn("workload: a stopped volume's snapshot mark failed", "instance", ia.iid, "volume", v.name, "code", areaErrorCode(err, cp))
 	}
