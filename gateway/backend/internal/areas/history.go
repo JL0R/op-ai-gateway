@@ -404,7 +404,7 @@ func (u *upload) vouch(ctx context.Context, nodes []Node) error {
 // same type, mode and owner and, but for a directory, the same content and
 // attributes.
 func sameNode(now, then Node) bool {
-	if now.Type != then.Type || now.Mode != then.Mode || !sameID(now.UID, then.UID) || !sameID(now.GID, then.GID) {
+	if now.Type != then.Type || !sameMode(now.Mode, then.Mode) || !sameID(now.UID, then.UID) || !sameID(now.GID, then.GID) {
 		return false
 	}
 	if now.Type == typeDir {
@@ -413,6 +413,9 @@ func sameNode(now, then Node) bool {
 	return now.Size == then.Size && now.Exec == then.Exec && now.Target == then.Target &&
 		now.MTime.Equal(then.MTime) && slices.Equal(now.Chunks, then.Chunks)
 }
+
+// sameMode reports whether two optional modes are equal.
+func sameMode(a, b *uint32) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
 
 // sameID reports whether two optional owner ids are equal.
 func sameID(a, b *int) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }

@@ -7,10 +7,14 @@ package areasync
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"op-ai-server-agent/internal/areaclient"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -39,6 +43,17 @@ func chmodLocal(t *testing.T, dir, p string, mode fs.FileMode) {
 
 func idPtr(v int) *int { return &v }
 
+func modePtr(m uint32) *uint32 { return &m }
+
+func modeIs(m *uint32, want uint32) bool { return m != nil && *m == want }
+
+func modeStr(m *uint32) string {
+	if m == nil {
+		return "none"
+	}
+	return fmt.Sprintf("%04o", *m)
+}
+
 func sameID(a, b *int) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
 
 // A KeepModes copy (a workload volume's) pushes the modes of its files and
@@ -51,11 +66,11 @@ func TestKeepModesPushesAChmod(t *testing.T) {
 	chmodLocal(t, dir, "/pg", 0o755)
 	mustPush(t, c)
 	tr := st.tree(t)
-	if m := tr.Nodes["/pg/key"].Mode; m != 0o644 {
-		t.Fatalf("pushed file mode %o, want 0644", m)
+	if m := tr.Nodes["/pg/key"].Mode; !modeIs(m, 0o644) {
+		t.Fatalf("pushed file mode %s, want 0644", modeStr(m))
 	}
-	if m := tr.Nodes["/pg"].Mode; m != 0o755 {
-		t.Fatalf("pushed directory mode %o, want 0755", m)
+	if m := tr.Nodes["/pg"].Mode; !modeIs(m, 0o755) {
+		t.Fatalf("pushed directory mode %s, want 0755", modeStr(m))
 	}
 
 	chmodLocal(t, dir, "/pg/key", 0o600)
@@ -64,11 +79,11 @@ func TestKeepModesPushesAChmod(t *testing.T) {
 		t.Fatalf("a chmod of a file and a directory pushed %d entries, want 2", res.Pushed)
 	}
 	tr = st.tree(t)
-	if m := tr.Nodes["/pg/key"].Mode; m != 0o600 {
-		t.Fatalf("file mode after the chmod %o, want 0600", m)
+	if m := tr.Nodes["/pg/key"].Mode; !modeIs(m, 0o600) {
+		t.Fatalf("file mode after the chmod %s, want 0600", modeStr(m))
 	}
-	if m := tr.Nodes["/pg"].Mode; m != 0o700 {
-		t.Fatalf("directory mode after the chmod %o, want 0700", m)
+	if m := tr.Nodes["/pg"].Mode; !modeIs(m, 0o700) {
+		t.Fatalf("directory mode after the chmod %s, want 0700", modeStr(m))
 	}
 	if got, _ := st.read(t, "/pg/key"); got != "secret" {
 		t.Fatalf("content after the chmod %q", got)
@@ -82,10 +97,10 @@ func TestKeepModesPushesAChmod(t *testing.T) {
 // setgid and sticky included; an entry without a mode gets the defaults.
 func TestKeepModesMaterializesModes(t *testing.T) {
 	st := newStore(t)
-	st.appendNode(t, "/pg", areaclient.Node{Type: areaclient.TypeDir, MTime: time.Now().UTC(), Mode: 0o700})
-	st.putWith(t, "/pg/key", []byte("secret"), func(n *areaclient.Node) { n.Mode = 0o600 })
-	st.putWith(t, "/bin/tool", []byte("#!/bin/sh\n"), func(n *areaclient.Node) { n.Exec, n.Mode = true, 0o4750 })
-	st.appendNode(t, "/shared", areaclient.Node{Type: areaclient.TypeDir, MTime: time.Now().UTC(), Mode: 0o3770})
+	st.appendNode(t, "/pg", areaclient.Node{Type: areaclient.TypeDir, MTime: time.Now().UTC(), Mode: modePtr(0o700)})
+	st.putWith(t, "/pg/key", []byte("secret"), func(n *areaclient.Node) { n.Mode = modePtr(0o600) })
+	st.putWith(t, "/bin/tool", []byte("#!/bin/sh\n"), func(n *areaclient.Node) { n.Exec, n.Mode = true, modePtr(0o4750) })
+	st.appendNode(t, "/shared", areaclient.Node{Type: areaclient.TypeDir, MTime: time.Now().UTC(), Mode: modePtr(0o3770)})
 	st.put(t, "/plain.txt", []byte("plain"))
 	c, dir := openCopy(t, st, keepModes)
 	mustPull(t, c)
@@ -105,14 +120,14 @@ func TestKeepModesMaterializesModes(t *testing.T) {
 // file and directory.
 func TestKeepModesAppliesARemoteModeChange(t *testing.T) {
 	st := newStore(t)
-	st.appendNode(t, "/pg", areaclient.Node{Type: areaclient.TypeDir, MTime: time.Now().UTC(), Mode: 0o755})
-	st.putWith(t, "/pg/key", []byte("secret"), func(n *areaclient.Node) { n.Mode = 0o644 })
+	st.appendNode(t, "/pg", areaclient.Node{Type: areaclient.TypeDir, MTime: time.Now().UTC(), Mode: modePtr(0o755)})
+	st.putWith(t, "/pg/key", []byte("secret"), func(n *areaclient.Node) { n.Mode = modePtr(0o644) })
 	c, dir := openCopy(t, st, keepModes)
 	mustPull(t, c)
 	tr := st.tree(t)
 	d, f := tr.Nodes["/pg"], tr.Nodes["/pg/key"]
 	dBase, fBase := d.VersionID, f.VersionID
-	d.Mode, f.Mode, d.VersionID, f.VersionID = 0o700, 0o600, "", ""
+	d.Mode, f.Mode, d.VersionID, f.VersionID = modePtr(0o700), modePtr(0o600), "", ""
 	de, err := st.other.PutEntry("/pg", d, dBase, gwWriter)
 	if err != nil {
 		t.Fatal(err)
@@ -157,9 +172,11 @@ func openCopyIn(t *testing.T, st *fakeStore, dir string, edit func(*Spec)) *Copy
 }
 
 // A working copy whose index predates KeepModes (written by an older agent)
-// does not push its files again for their modes: it adopts the local
-// modes, and only a later chmod is a change.
-func TestKeepModesAdoptsAnOlderIndexWithoutPushing(t *testing.T) {
+// backfills only what a fresh copy would get wrong: an entry at the
+// defaults (0644 file, 0755 directory) is adopted without a push, an entry
+// with any other mode is pushed once, without reading or uploading its
+// content; a later chmod is a change as usual.
+func TestKeepModesBackfillsAnOlderIndex(t *testing.T) {
 	st := newStore(t)
 	dir := t.TempDir()
 	old := openCopyIn(t, st, dir, nil)
@@ -167,29 +184,97 @@ func TestKeepModesAdoptsAnOlderIndexWithoutPushing(t *testing.T) {
 	writeLocal(t, dir, "/plain.txt", "plain")
 	chmodLocal(t, dir, "/pg/key", 0o600)
 	chmodLocal(t, dir, "/pg", 0o700)
+	chmodLocal(t, dir, "/plain.txt", 0o644)
 	mustPush(t, old)
 	if err := old.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	head := st.tree(t).Seq
+	before := st.tree(t)
+	chunks := st.chunkPuts.Load()
 
 	c := openCopyIn(t, st, dir, keepModes)
 	mustPull(t, c)
+	reads := countChunkReads(t)
+	if res := mustPush(t, c); res.Pushed != 2 {
+		t.Fatalf("the first push after the upgrade pushed %d entries, want /pg and /pg/key", res.Pushed)
+	}
+	tr := st.tree(t)
+	if !modeIs(tr.Nodes["/pg"].Mode, 0o700) || !modeIs(tr.Nodes["/pg/key"].Mode, 0o600) {
+		t.Fatalf("backfilled modes %s and %s, want 0700 and 0600", modeStr(tr.Nodes["/pg"].Mode), modeStr(tr.Nodes["/pg/key"].Mode))
+	}
+	if n := tr.Nodes["/plain.txt"]; n.VersionID != before.Nodes["/plain.txt"].VersionID || n.Mode != nil {
+		t.Fatalf("a file at the defaults was pushed: %+v", n)
+	}
+	if got := reads(); got != 0 || st.chunkPuts.Load() != chunks {
+		t.Fatalf("the backfill read %d files and uploaded %d chunks, want none", got, st.chunkPuts.Load()-chunks)
+	}
+	if k := tr.Nodes["/pg/key"]; !slices.Equal(k.Chunks, before.Nodes["/pg/key"].Chunks) {
+		t.Fatalf("the backfill changed the content chunks: %v", k.Chunks)
+	}
 	if res := mustPush(t, c); res.Pushed != 0 {
-		t.Fatalf("the first push after the upgrade pushed %d entries, want none", res.Pushed)
+		t.Fatalf("a second push pushed %d entries", res.Pushed)
 	}
-	if seq := st.tree(t).Seq; seq != head {
-		t.Fatalf("the area moved from %d to %d", head, seq)
-	}
-	if m := st.tree(t).Nodes["/pg/key"].Mode; m != 0 {
-		t.Fatalf("an adopted file carries mode %o in the area", m)
-	}
-	chmodLocal(t, dir, "/pg/key", 0o640)
+	chmodLocal(t, dir, "/plain.txt", 0o640)
 	if res := mustPush(t, c); res.Pushed != 1 {
 		t.Fatalf("a chmod after the upgrade pushed %d entries, want 1", res.Pushed)
 	}
-	if m := st.tree(t).Nodes["/pg/key"].Mode; m != 0o640 {
-		t.Fatalf("mode after the chmod %o, want 0640", m)
+	if m := st.tree(t).Nodes["/plain.txt"].Mode; !modeIs(m, 0o640) {
+		t.Fatalf("mode after the chmod %s, want 0640", modeStr(m))
+	}
+}
+
+// countChunkReads counts the files chunkLocal reads from now on.
+func countChunkReads(t *testing.T) func() int64 {
+	t.Helper()
+	var n atomic.Int64
+	testHookChunkLocal = func(string) { n.Add(1) }
+	t.Cleanup(func() { testHookChunkLocal = nil })
+	return n.Load
+}
+
+// A chmod alone reads no content and uploads no chunk: the put reuses the
+// area's chunks.
+func TestKeepModesChmodReadsNoContent(t *testing.T) {
+	st := newStore(t)
+	c, dir := openCopy(t, st, keepModes)
+	writeLocal(t, dir, "/big.bin", strings.Repeat("content ", 64<<10))
+	mustPush(t, c)
+	before := st.tree(t).Nodes["/big.bin"]
+	chunks := st.chunkPuts.Load()
+	reads := countChunkReads(t)
+	chmodLocal(t, dir, "/big.bin", 0o600)
+	if res := mustPush(t, c); res.Pushed != 1 {
+		t.Fatalf("a chmod pushed %d entries, want 1", res.Pushed)
+	}
+	after := st.tree(t).Nodes["/big.bin"]
+	if got := reads(); got != 0 || st.chunkPuts.Load() != chunks {
+		t.Fatalf("a chmod read %d files and uploaded %d chunks", got, st.chunkPuts.Load()-chunks)
+	}
+	if !modeIs(after.Mode, 0o600) || after.Size != before.Size || !slices.Equal(after.Chunks, before.Chunks) || !slices.Equal(after.Sizes, before.Sizes) {
+		t.Fatalf("after the chmod %+v, before %+v", after, before)
+	}
+	if got, _ := st.read(t, "/big.bin"); got != strings.Repeat("content ", 64<<10) {
+		t.Fatal("the content changed")
+	}
+}
+
+// A mode of 0 is kept like any other.
+func TestKeepModesKeepsModeZero(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root reads a mode-0000 file back")
+	}
+	st := newStore(t)
+	c, dir := openCopy(t, st, keepModes)
+	writeLocal(t, dir, "/locked", "x")
+	chmodLocal(t, dir, "/locked", 0)
+	mustPush(t, c)
+	if m := st.tree(t).Nodes["/locked"].Mode; !modeIs(m, 0) {
+		t.Fatalf("pushed mode %s, want 0000", modeStr(m))
+	}
+	fresh, fdir := openCopy(t, st, keepModes)
+	mustPull(t, fresh)
+	if got := modeOf(t, fdir, "/locked"); got != 0 {
+		t.Fatalf("materialized %o, want 0000", got)
 	}
 }
 
@@ -197,7 +282,7 @@ func TestKeepModesAdoptsAnOlderIndexWithoutPushing(t *testing.T) {
 // a mode or an owner in the area, nor applies one it finds.
 func TestCopyWithoutKeepModesSendsNoModes(t *testing.T) {
 	st := newStore(t)
-	st.putWith(t, "/given.txt", []byte("given"), func(n *areaclient.Node) { n.Mode, n.UID, n.GID = 0o600, idPtr(999), idPtr(999) })
+	st.putWith(t, "/given.txt", []byte("given"), func(n *areaclient.Node) { n.Mode, n.UID, n.GID = modePtr(0o600), idPtr(999), idPtr(999) })
 	c, dir := openCopy(t, st, func(s *Spec) { s.KeepOwners = true })
 	mustPull(t, c)
 	if got := modeOf(t, dir, "/given.txt"); got != 0o644 {
@@ -208,8 +293,8 @@ func TestCopyWithoutKeepModesSendsNoModes(t *testing.T) {
 	chmodLocal(t, dir, "/d", 0o700)
 	mustPush(t, c)
 	for _, p := range []string{"/d", "/d/key"} {
-		if n := st.tree(t).Nodes[p]; n.Mode != 0 || n.UID != nil || n.GID != nil {
-			t.Fatalf("%s pushed with mode %o uid %v gid %v", p, n.Mode, n.UID, n.GID)
+		if n := st.tree(t).Nodes[p]; n.Mode != nil || n.UID != nil || n.GID != nil {
+			t.Fatalf("%s pushed with mode %s uid %v gid %v", p, modeStr(n.Mode), n.UID, n.GID)
 		}
 	}
 	chmodLocal(t, dir, "/d/key", 0o640)
@@ -272,8 +357,8 @@ func TestKeepOwnersPushesAndMaterializesOwners(t *testing.T) {
 // is made again with the mode the area holds, not pushed with a default.
 func TestKeepModesRemadeDirectoryKeepsItsMode(t *testing.T) {
 	st := newStore(t)
-	st.appendNode(t, "/pg", areaclient.Node{Type: areaclient.TypeDir, MTime: time.Now().UTC(), Mode: 0o700})
-	st.putWith(t, "/pg/key", []byte("secret"), func(n *areaclient.Node) { n.Mode = 0o600 })
+	st.appendNode(t, "/pg", areaclient.Node{Type: areaclient.TypeDir, MTime: time.Now().UTC(), Mode: modePtr(0o700)})
+	st.putWith(t, "/pg/key", []byte("secret"), func(n *areaclient.Node) { n.Mode = modePtr(0o600) })
 	c, dir := openCopy(t, st, keepModes)
 	mustPull(t, c)
 	if err := os.RemoveAll(workPath(dir, "/pg")); err != nil {
@@ -284,11 +369,60 @@ func TestKeepModesRemadeDirectoryKeepsItsMode(t *testing.T) {
 	if got := modeOf(t, dir, "/pg"); got != 0o700 {
 		t.Fatalf("remade directory mode %o, want 0700", got)
 	}
-	if m := st.tree(t).Nodes["/pg"].Mode; m != 0o700 {
-		t.Fatalf("the area's directory mode became %o", m)
+	if m := st.tree(t).Nodes["/pg"].Mode; !modeIs(m, 0o700) {
+		t.Fatalf("the area's directory mode became %s", modeStr(m))
 	}
 	mustPull(t, c)
 	if res := mustPush(t, c); res.Pushed != 0 {
 		t.Fatalf("the remade directory pushed %d entries", res.Pushed)
+	}
+}
+
+// With KeepOwners an older index entry owned by the fallback owner (the
+// image's user, or the agent's own) is adopted; one with another owner is
+// pushed once with it.
+func TestKeepOwnersBackfillsAnOlderIndex(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("chown needs root")
+	}
+	st := newStore(t)
+	dir := t.TempDir()
+	old := openCopyIn(t, st, dir, nil)
+	for _, p := range []string{"/mine.txt", "/image.txt", "/pg.txt"} {
+		writeLocal(t, dir, p, p)
+		chmodLocal(t, dir, p, 0o644)
+	}
+	if err := os.Lchown(workPath(dir, "/image.txt"), 4242, 4343); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(workPath(dir, "/pg.txt"), 999, 999); err != nil {
+		t.Fatal(err)
+	}
+	mustPush(t, old)
+	if err := old.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before := st.tree(t)
+
+	c := openCopyIn(t, st, dir, func(s *Spec) { s.KeepModes, s.KeepOwners = true, true })
+	mustPull(t, c)
+	c.SetFallbackOwner(&Owner{UID: 4242, GID: 4343})
+	// /mine.txt is the agent's (root's), which is no fallback once the
+	// image's user is set: it is backfilled too.
+	if res := mustPush(t, c); res.Pushed != 2 {
+		t.Fatalf("the first push after the upgrade pushed %d entries, want /pg.txt and /mine.txt", res.Pushed)
+	}
+	tr := st.tree(t)
+	if n := tr.Nodes["/pg.txt"]; !sameID(n.UID, idPtr(999)) || !sameID(n.GID, idPtr(999)) {
+		t.Fatalf("/pg.txt backfilled with owner %v:%v", n.UID, n.GID)
+	}
+	if n := tr.Nodes["/mine.txt"]; !sameID(n.UID, idPtr(0)) {
+		t.Fatalf("/mine.txt backfilled with owner %v, want 0", n.UID)
+	}
+	if tr.Nodes["/image.txt"].VersionID != before.Nodes["/image.txt"].VersionID {
+		t.Fatal("an entry owned by the image's user was pushed")
+	}
+	if res := mustPush(t, c); res.Pushed != 0 {
+		t.Fatalf("a second push pushed %d entries", res.Pushed)
 	}
 }

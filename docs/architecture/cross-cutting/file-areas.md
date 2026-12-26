@@ -357,8 +357,8 @@ falls back to the HEAD path, and every fetched chunk is checked against its reco
 permission bits with setuid `04000`, setgid `02000` and sticky `01000`) and, where the writing agent may chown,
 its numeric owner (`uid`, `gid`); all three are omitted otherwise, so every other entry is unchanged
 ([ADR-191](../09-architecture-decisions.md#adr-191--area-entries-carry-an-optional-file-mode-and-owner-for-volumes)).
-A reader drops bits above `07777` and an owner id outside `0` to `2^32-2`. A mode of `0` cannot be recorded (it
-reads as "none"): a `0000` file comes back with the defaults. Older readers ignore the fields; checkpoints carry
+A reader drops bits above `07777` and an owner id outside `0` to `2^32-2`. A present `mode` of `0` is a mode (a
+`0000` file comes back `0000`); an absent one means none. Older readers ignore the fields; checkpoints carry
 each entry's payload unchanged, so compaction keeps them.
 
 **Paths.** A path is absolute and `/`-separated, valid UTF-8 without control characters, with no `.`, `..` or
@@ -1120,13 +1120,16 @@ the end of the pull, so a `0500` directory is still filled). The staging copy ca
 file whose content is unchanged gets a new mode or owner in place. At **every start** each entry whose area entry
 has **no** owner is chowned to the image's numeric `User` (`uid` or `uid:gid`), else left as it is (a named user in
 the image resolves to root); an entry with an owner keeps it. An entry is written with an owner the first time
-the volume pushes it, so a change of the image's user later reaches only entries without one. **Upgrade:** a
-working copy whose index predates this has no modes or owners in it; its first scan adopts the local ones without
-a push, so the area gets an entry's mode and owner the next time that entry changes. Until then a restore, a move
-or a new working copy of it falls back to `0644` (`0755` with the exec bit), `0755` for directories and the
-image's user, as before. A pulled entry without them (an older writer's) is materialized with those defaults and
-its local values are adopted at the next scan in the same way, so the image's user given after the pull is not
-pushed back. The ServerAgent must run as root or hold
+the volume pushes it, so a change of the image's user later reaches only entries without one. **Upgrade (a
+bounded backfill):** a working copy whose index predates this records no modes or owners. Its first scan takes an
+entry whose local mode and owner are what a materialization would give anyway (`0644`, `0755` with the exec bit,
+`0755` for a directory, owned by the image's numeric `User` or, without one, the agent's own user) into the index
+without a push; every other entry (a `0600` key, a `0700` directory, a file the entrypoint chowned) is pushed
+once, as a metadata-only put that reuses the entry's chunks and reads no content. A pulled entry without them (an
+older writer's) is materialized with those defaults and adopted the same way, so the image's user given after the
+pull is not pushed back. **The volume's root directory** (the mount point itself) keeps no mode or owner: the
+area has no entry for `/`, the mirror skips it, `vol/` is made `0755` and the start chowns it to the image's
+numeric `User` like any entry without an owner. The ServerAgent must run as root or hold
 `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER`; without them it does not declare
 `workload_volumes` (it still declares `area_sync`) and refuses a container with volumes.
 
@@ -1315,10 +1318,11 @@ its volumes). An agent keeps reporting a container removed from the document, wh
   the 60 s rescan for the unwatched directories; raise the sysctl to restore the 200 ms latency.
 - **A final push still pending when a ServerAgent restarts cannot be retried** for an agent session's copies (the
   area keys live in memory only); a volume keeps its retained marker and data and pushes them at the next start.
-- **A volume entry unchanged since the upgrade to modes and owners has none in its area entry**
-  ([§18](#18-workload-volumes)): a restore, a move or a new working copy gives it `0644` (`0755` with the exec bit),
-  `0755` for a directory and the image's numeric `User` until the entry next changes. An older gateway's restore
-  drops modes and owners (its restored entries fall back the same way), and a `0000` mode is not recorded.
+- **A volume's root directory keeps no mode or owner** ([§18](#18-workload-volumes)): the mount point comes back
+  `0755`, owned by the image's numeric `User` (else the agent's user), whatever the container set on it. An image
+  that needs another mode or owner on the mount point itself sets it in its entrypoint. An **older gateway's
+  restore** drops the modes and owners of the entries it restores (they fall back to `0644`, `0755` and the
+  image's user).
 - **A storage-agent outage longer than the lease TTL (30 s) stops every volume container** of that storage server
   with `volume_lease_lost`: a lapsed lease ends the run (the backoff restarts the container once the storage
   server answers again).

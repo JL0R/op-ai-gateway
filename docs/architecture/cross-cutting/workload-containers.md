@@ -1139,12 +1139,13 @@ hands the lease over through the old server's release (or its TTL); the old serv
 ([File Areas §20](file-areas.md#20-operator-notes-and-known-limits)).
 
 **Modes and owners.** A volume keeps the mode (setuid, setgid and sticky included) and, where the agent may chown,
-the numeric owner of every file and directory across a restore, a move and a new working copy
+the numeric owner of every file and directory below its mount point across a restore, a move and a new working
+copy
 ([File Areas §18](file-areas.md#18-workload-volumes),
 [ADR-191](../09-architecture-decisions.md#adr-191--area-entries-carry-an-optional-file-mode-and-owner-for-volumes)).
 
-**Known limits.** An entry unchanged since the upgrade to modes and owners comes back `0644` (`0755` with the exec
-bit), `0755` for a directory and owned by the image's numeric `User` until it next changes; an image that needs
-other modes or owners for such data still fixes them in its entrypoint, as the postgres image does. A storage-agent
+**Known limits.** The volume's root directory (the mount point itself) keeps no mode or owner: it comes back
+`0755`, owned by the image's numeric `User`; an image that needs another mode or owner there still sets it in its
+entrypoint, as the postgres image does for its data directory. A storage-agent
 outage longer than the lease TTL (30 s) stops every volume container of that storage server with
 `volume_lease_lost` (a lapsed lease ends the run; the backoff restarts it once the storage server answers).

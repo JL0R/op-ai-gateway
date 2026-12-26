@@ -383,10 +383,10 @@ func TestE2EVolumeModesCrossBothWays(t *testing.T) {
 	ctx := context.Background()
 	srv := newContractServer(t, bin)
 	gw := srv.client(t, contractRW)
-	if _, err := gw.mkdir(ctx, contractAreaID, "/pg", "gateway", Node{Mode: 0o700}); err != nil {
+	if _, err := gw.mkdir(ctx, contractAreaID, "/pg", "gateway", Node{Mode: modePtr(0o700)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := gw.Write(ctx, contractAreaID, "/pg/key", strings.NewReader("secret"), WriteOptions{Mode: 0o600, Writer: "gateway"}); err != nil {
+	if _, err := gw.Write(ctx, contractAreaID, "/pg/key", strings.NewReader("secret"), WriteOptions{Mode: modePtr(0o600), Writer: "gateway"}); err != nil {
 		t.Fatal(err)
 	}
 	before, err := gw.Stat(ctx, contractAreaID, "/pg/key")
@@ -423,7 +423,7 @@ func TestE2EVolumeModesCrossBothWays(t *testing.T) {
 	}
 	fresh := srv.client(t, contractRW)
 	n, err := fresh.Stat(ctx, contractAreaID, "/pg/key")
-	if err != nil || n.Mode != 0o640 || n.VersionID == before.VersionID {
+	if err != nil || !modeIs(n.Mode, 0o640) || n.VersionID == before.VersionID {
 		t.Fatalf("the agent's chmod reads as %+v, %v", n, err)
 	}
 

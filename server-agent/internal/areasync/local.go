@@ -142,29 +142,83 @@ func (c *Copy) metaChanged(l *localNode, b *indexEntry) bool {
 	return b.UID != nil && *b.UID != l.Owner.UID || b.GID != nil && *b.GID != l.Owner.GID
 }
 
-// adoptMeta records in b the local mode and owner of l that b does not
-// record yet (an entry an older agent wrote, or one pulled without them);
-// true when b changed. l must be unchanged against b otherwise.
-func (c *Copy) adoptMeta(l *localNode, b *indexEntry) bool {
+// What adoptMeta did with an index entry that records no mode or owner.
+const (
+	metaKept     = iota // nothing to settle
+	metaAdopted         // the local defaults went into the entry
+	metaBackfill        // the local values differ from the defaults: push them
+)
+
+// adoptMeta settles the mode and owner of l that its base b does not record
+// yet (an entry an older agent wrote, or one pulled without them). Local
+// values that are the defaults a materialization gives (defaultMode, the
+// fallback owner) are recorded in b: an upgraded working copy does not push
+// every entry. Any other value is metaBackfill, a change pushed once so the
+// area learns it; b is left alone then. l must be unchanged against b
+// otherwise.
+func (c *Copy) adoptMeta(l *localNode, b *indexEntry) int {
 	if !c.keepModes() || l.Type == areaclient.TypeSymlink {
-		return false
+		return metaKept
 	}
-	changed := false
-	if b.Mode == nil {
+	adopt := *b
+	if adopt.Mode == nil {
+		if l.Mode != c.defaultMode(l) {
+			return metaBackfill
+		}
 		m := l.Mode
-		b.Mode, changed = &m, true
+		adopt.Mode = &m
 	}
-	if c.keepOwners() && l.HasOwner {
-		if b.UID == nil {
-			uid := l.Owner.UID
-			b.UID, changed = &uid, true
+	if c.keepOwners() && l.HasOwner && (adopt.UID == nil || adopt.GID == nil) {
+		if l.Owner != c.fallbackOwner() {
+			return metaBackfill
 		}
-		if b.GID == nil {
-			gid := l.Owner.GID
-			b.GID, changed = &gid, true
+		uid, gid := l.Owner.UID, l.Owner.GID
+		adopt.UID, adopt.GID = &uid, &gid
+	}
+	if adopt.Mode == b.Mode && adopt.UID == b.UID && adopt.GID == b.GID {
+		return metaKept
+	}
+	*b = adopt
+	return metaAdopted
+}
+
+// defaultMode is the mode an entry without one is materialized with
+// (fileMode; 0755 for a directory), in the area's numbering.
+func (c *Copy) defaultMode(l *localNode) uint32 {
+	if l.Type == areaclient.TypeDir {
+		return 0o755
+	}
+	return unixMode(c.fileMode(l.Exec))
+}
+
+// SetFallbackOwner sets the owner an entry without one has in the working
+// tree: the volume runtime's image user, given after the pull (a GID of -1
+// keeps the group the agent created it with); nil is the agent's own. A scan
+// adopts an older entry owned by it instead of pushing its owner.
+func (c *Copy) SetFallbackOwner(o *Owner) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if o == nil {
+		c.fallback = nil
+		return
+	}
+	cp := *o
+	c.fallback = &cp
+}
+
+// fallbackOwner is the owner of an entry without one (SetFallbackOwner),
+// with a -1 half (kept) read as the agent's own id.
+func (c *Copy) fallbackOwner() Owner {
+	o := Owner{UID: os.Geteuid(), GID: os.Getegid()}
+	if f := c.fallback; f != nil {
+		if f.UID >= 0 {
+			o.UID = f.UID
+		}
+		if f.GID >= 0 {
+			o.GID = f.GID
 		}
 	}
-	return changed
+	return o
 }
 
 // setMeta records in b the mode and owner a KeepModes copy keeps: those of
@@ -180,8 +234,8 @@ func (c *Copy) setMeta(b *indexEntry, r *areaclient.Node, l *localNode) {
 	}
 	switch {
 	case r != nil:
-		if r.Mode != 0 {
-			m := r.Mode
+		if r.Mode != nil {
+			m := *r.Mode
 			b.Mode = &m
 		}
 		if c.keepOwners() {

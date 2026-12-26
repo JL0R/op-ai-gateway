@@ -176,10 +176,10 @@ type Node struct {
 	// entry written without them (a reader then sizes chunks with HEAD).
 	Sizes []int64
 	// Mode is a workload volume entry's file mode: the permission bits
-	// with setuid (04000), setgid (02000) and sticky (01000); 0 for an
+	// with setuid (04000), setgid (02000) and sticky (01000); nil for an
 	// entry that carries none (every entry but a volume's, and those of
 	// older writers), which a working copy materializes with its defaults.
-	Mode uint32
+	Mode *uint32
 	// UID and GID are a volume entry's numeric owner; nil when it has none.
 	UID, GID *int
 }
@@ -187,7 +187,7 @@ type Node struct {
 func exportNode(n Node) Node {
 	n.Chunks = slices.Clone(n.Chunks)
 	n.Sizes = slices.Clone(n.Sizes)
-	n.UID, n.GID = ownerID(n.UID), ownerID(n.GID)
+	n.Mode, n.UID, n.GID = entryMode(n.Mode), ownerID(n.UID), ownerID(n.GID)
 	return n
 }
 
@@ -488,7 +488,7 @@ type WriteOptions struct {
 	Writer      string    // recorded in the entry and named in a conflict copy
 	// Mode, UID and GID are the file mode and owner of a volume entry
 	// (Node.Mode); CopyAt keeps them, every other writer leaves them unset.
-	Mode     uint32
+	Mode     *uint32
 	UID, GID *int
 }
 

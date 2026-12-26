@@ -167,12 +167,12 @@ type putPayload struct {
 	Sizes  []int64 `json:"sizes,omitempty"`
 	Writer string  `json:"writer"`
 	// Mode, UID and GID are a volume entry's file mode (the permission
-	// bits with setuid, setgid and sticky, 0 for none) and numeric owner;
-	// absent in every other entry and in entries of writers that predate
-	// them (ADR-191).
-	Mode uint32 `json:"mode,omitempty"`
-	UID  *int   `json:"uid,omitempty"`
-	GID  *int   `json:"gid,omitempty"`
+	// bits with setuid, setgid and sticky; a pointer, so a mode of 0 is
+	// recorded too) and numeric owner; absent in every other entry and in
+	// entries of writers that predate them (ADR-191).
+	Mode *uint32 `json:"mode,omitempty"`
+	UID  *int    `json:"uid,omitempty"`
+	GID  *int    `json:"gid,omitempty"`
 }
 
 // modeBits are the bits of an entry's mode: permissions, setuid, setgid
@@ -182,6 +182,15 @@ const modeBits = 0o7777
 // maxOwnerID is the largest numeric owner id an entry keeps (the 32-bit id
 // space without -1, which chown reads as "unchanged").
 const maxOwnerID = 1<<32 - 2
+
+// entryMode is a copy of the optional mode v with only the modeBits.
+func entryMode(v *uint32) *uint32 {
+	if v == nil {
+		return nil
+	}
+	m := *v & modeBits
+	return &m
+}
 
 // ownerID is a payload's owner id when it is one, else nil.
 func ownerID(v *int) *int {
@@ -248,7 +257,7 @@ func newPut(k *areacrypt.Keys, n *Node, base, writer string) (wireEntry, []byte,
 	plain, err := json.Marshal(putPayload{
 		Path: k.SealPath(n.FileID, n.Path), Type: n.Type, Size: n.Size, Exec: n.Exec,
 		MTime: n.MTime.UTC(), Target: n.Target, Chunks: chunks, Sizes: n.Sizes, Writer: writer,
-		Mode: n.Mode & modeBits, UID: ownerID(n.UID), GID: ownerID(n.GID),
+		Mode: entryMode(n.Mode), UID: ownerID(n.UID), GID: ownerID(n.GID),
 	})
 	if err != nil {
 		return wireEntry{}, nil, err
@@ -308,7 +317,7 @@ func decodePut(k *areacrypt.Keys, fileID, versionID string, plain []byte) (Node,
 	return Node{
 		Path: path, Type: p.Type, Size: p.Size, Exec: p.Exec, MTime: p.MTime, Target: p.Target,
 		VersionID: versionID, FileID: fileID, Chunks: p.Chunks, Sizes: chunkSizes(&p),
-		Mode: p.Mode & modeBits, UID: ownerID(p.UID), GID: ownerID(p.GID),
+		Mode: entryMode(p.Mode), UID: ownerID(p.UID), GID: ownerID(p.GID),
 	}, nil
 }
 

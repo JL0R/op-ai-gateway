@@ -482,19 +482,28 @@ func (ia *instanceAreas) volumeLeaseLost() bool { return ia.volumeLost.Load() }
 // the configured "uid" or "uid:gid"; a name or no user leaves the trees as
 // they are -- the agent's own, usually root -- for an entrypoint that starts
 // as root and chowns its data itself). An entry whose area entry carries an
-// owner keeps it (the mirror into the tree set it, ADR-191).
+// owner keeps it (the mirror into the tree set it, ADR-191). The copy learns
+// that owner as its fallback, so a scan adopts an older entry owned by it
+// instead of pushing its owner.
 func (ia *instanceAreas) ownVolumes(user string) {
 	o := numericOwner(user)
-	if o == nil {
-		return
-	}
 	for i, v := range ia.vols {
 		if v == nil {
 			continue
 		}
+		var cp *areasync.Copy
+		if i < len(ia.copies) {
+			cp = ia.copies[i]
+		}
+		if cp != nil {
+			cp.SetFallbackOwner(o)
+		}
+		if o == nil {
+			continue
+		}
 		var owned map[string]bool
-		if i < len(ia.copies) && ia.copies[i] != nil {
-			owned = ia.copies[i].OwnedNames()
+		if cp != nil {
+			owned = cp.OwnedNames()
 		}
 		chownTree(v.vol, o, owned)
 	}

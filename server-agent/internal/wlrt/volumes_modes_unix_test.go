@@ -128,10 +128,13 @@ func TestVolumeKeepsModesAndOwnersInAFreshWorkingCopy(t *testing.T) {
 	h.waitFor("removal", func() bool { return !fd.has(id) })
 	h.settled()
 	tr := volumeTree(t, vl.srv)
-	if tr.Nodes["/pg"].Mode != 0o700 || tr.Nodes["/pg/key"].Mode != 0o600 {
-		t.Fatalf("pushed modes %o and %o, want 0700 and 0600", tr.Nodes["/pg"].Mode, tr.Nodes["/pg/key"].Mode)
+	if m := tr.Nodes["/pg"].Mode; m == nil || *m != 0o700 {
+		t.Fatalf("pushed directory mode %v, want 0700", m)
 	}
-	if n := tr.Nodes["/seeded.txt"]; n.VersionID != seeded || n.Mode != 0 || n.UID != nil {
+	if m := tr.Nodes["/pg/key"].Mode; m == nil || *m != 0o600 {
+		t.Fatalf("pushed file mode %v, want 0600", m)
+	}
+	if n := tr.Nodes["/seeded.txt"]; n.VersionID != seeded || n.Mode != nil || n.UID != nil {
 		t.Fatalf("the unchanged older entry was pushed again: %+v", n)
 	}
 

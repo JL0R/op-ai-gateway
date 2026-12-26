@@ -19088,16 +19088,22 @@ another uid broke after its first restore or move (#556).
 **Decision:**
 
 - **Three optional payload fields.** `mode` (the permission bits with setuid `04000`, setgid `02000` and sticky
-  `01000`, omitted when `0`) and `uid`, `gid` (omitted when unknown), in the sealed put payload of the gateway and
+  `01000`; omitted when unknown, a present `0` is a mode) and `uid`, `gid` (omitted when unknown), in the sealed put payload of the gateway and
   the agent alike, and on `Node` in both modules. A reader masks the mode to `07777` and drops an owner id outside
   `0` to `2^32-2`. The fixed part of the gateway's payload bound grows from 256 to 320 bytes.
 - **Only a volume writes them.** The agent's sync engine reads, compares and materializes modes only for a copy
   with `Spec.KeepModes` (set by the volume runtime), and owners only with `Spec.KeepOwners` (set where the agent
   is root or holds `CAP_CHOWN`). Agent session roots, state areas, the portal and the file tools write none.
-- **No mass push.** An index entry without a mode or owner (an older agent's, or a pulled entry without them)
-  adopts the local values at the next scan instead of pushing them; a later change pushes them.
+- **A bounded backfill, no mass push.** An index entry without a mode or owner (an older agent's, or a pulled
+  entry without them) whose local values are the defaults a materialization gives (`0644`/`0755`, `0755` for a
+  directory, the fallback owner) adopts them at the next scan without a push; any other entry is pushed once, as a
+  metadata-only put that reuses the area's chunks and reads no content. A chmod or chown alone is pushed the same
+  way.
 - **The image's user is the fallback.** At a start, entries whose area entry has an owner keep it, the others are
-  chowned to the image's numeric `User` as before.
+  chowned to the image's numeric `User` as before; the volume runtime hands that owner to the copy
+  (`SetFallbackOwner`, the agent's own user without one) after the pull.
+- **The root directory is out.** The area has no entry for `/`, so the volume's mount point keeps no mode or owner
+  (`0755`, the image's user); a reserved record for it was left out.
 - **The gateway carries them.** An in-place restore and `CopyAt` (restore into a new volume) keep the fields, and a
   restore treats a node whose mode or owner alone differs as changed.
 
@@ -19106,13 +19112,14 @@ fields (it materializes the defaults), and checkpoints carry raw payloads, so co
 gateway's restore rebuilds payloads from its own `Node` and drops them. The crypto test vectors pin no payload JSON
 and are unchanged.
 
-**Consequence:** a volume's modes and owners survive a restore, a move and a fresh working copy once each entry has
-been pushed by an upgraded agent; an entry unchanged since the upgrade keeps the old defaults until it changes. A
-volume restored on another host can carry setuid files and arbitrary owners into the agent's areas directory, which
-must stay owned by the agent (as it already must for the plaintext working copies). A `0000` mode is not recorded.
+**Consequence:** a volume's modes and owners below its mount point survive a restore, a move and a fresh working
+copy; after the upgrade the first snapshot pushes one metadata-only entry per non-default entry (no content is
+read). A volume restored on another host can carry setuid files and arbitrary owners into the agent's areas
+directory, which must stay owned by the agent (as it already must for the plaintext working copies).
 
-**Rejected:** pushing every entry once after the upgrade to backfill its mode (a full re-read and one journal entry
-per file of every volume), and storing modes in a side document (a second write path that compaction and restore
-would have to keep in step).
+**Rejected:** pushing every entry once after the upgrade (one journal entry per file of every volume, most of them
+at the defaults anyway), adopting every older entry without a push (an untouched `0600` key would never be
+recorded), and storing modes in a side document (a second write path that compaction and restore would have to
+keep in step).
 → [File Areas §5](cross-cutting/file-areas.md#5-the-wire-protocol), [§18](cross-cutting/file-areas.md#18-workload-volumes),
 [Workload Containers §13](cross-cutting/workload-containers.md#13-persistent-volumes).

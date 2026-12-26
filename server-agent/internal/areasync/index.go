@@ -29,7 +29,7 @@ const (
 // entry has changed locally; a remote head other than VersionID has changed
 // remotely. A KeepModes copy records the mode and owner of files and
 // directories too (Mode, UID, GID; nil in an entry written without them,
-// which adopts the local ones at the next scan) and compares them.
+// settled at the next scan by adoptMeta) and compares them.
 type indexEntry struct {
 	Type      string   `json:"type"`
 	FileID    string   `json:"file_id"`

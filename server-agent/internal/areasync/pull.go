@@ -612,8 +612,8 @@ func (c *Copy) stageSymlink(rel, target string) (string, os.FileInfo, error) {
 // modeOf is the mode a materialized file r gets: its own in a KeepModes
 // copy where it carries one, else fileMode.
 func (c *Copy) modeOf(r areaclient.Node) os.FileMode {
-	if c.keepModes() && r.Mode != 0 {
-		return fsMode(r.Mode)
+	if c.keepModes() && r.Mode != nil {
+		return fsMode(*r.Mode)
 	}
 	return c.fileMode(r.Exec)
 }
@@ -642,7 +642,7 @@ func (c *Copy) ownerOf(r areaclient.Node) (Owner, bool) {
 // the remote node r at the end of the pass (setDirMetas): set now, a mode
 // without write or search permission would keep the pass from filling it.
 func (c *Copy) setDirMetaLater(p string, r areaclient.Node) {
-	if !c.keepModes() || r.Mode == 0 && r.UID == nil && r.GID == nil {
+	if !c.keepModes() || r.Mode == nil && r.UID == nil && r.GID == nil {
 		return
 	}
 	if c.dirMetas == nil {
@@ -669,10 +669,14 @@ func (c *Copy) setDirMetas() {
 			continue
 		}
 		o, hasOwner := c.ownerOf(r)
-		if r.Mode == 0 && !hasOwner {
+		if r.Mode == nil && !hasOwner {
 			continue
 		}
-		_ = setDirMeta(c.work, rel, fsMode(r.Mode), r.Mode != 0, o, hasOwner)
+		var mode os.FileMode
+		if r.Mode != nil {
+			mode = fsMode(*r.Mode)
+		}
+		_ = setDirMeta(c.work, rel, mode, r.Mode != nil, o, hasOwner)
 	}
 	c.dirMetas = nil
 }

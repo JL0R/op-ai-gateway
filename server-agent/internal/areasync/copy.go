@@ -135,12 +135,14 @@ type Spec struct {
 	// directory 0755). Only a workload volume's copy sets it (ADR-191); it
 	// has no effect on a read-only copy or on Windows. An index entry
 	// written without a mode (by an agent that predates it, or for a pulled
-	// entry without one) adopts the local mode at the next scan instead of
-	// pushing it.
+	// entry without one) adopts a local mode that is the default at the next
+	// scan, and pushes any other once, without reading the content.
 	KeepModes bool
 	// KeepOwners, with KeepModes, keeps the numeric owner (uid and gid) of
-	// every file and directory the same way. Set it only where the agent may
-	// chown (root or CAP_CHOWN): a pulled owner is applied best effort.
+	// every file and directory the same way; the default an older entry is
+	// adopted with is the fallback owner (SetFallbackOwner). Set it only
+	// where the agent may chown (root or CAP_CHOWN): a pulled owner is
+	// applied best effort.
 	KeepOwners bool
 }
 
@@ -223,6 +225,9 @@ type Copy struct {
 	// unlocked are the read-only copy's directories a pass touched: true
 	// once made writable; all are given mode 0555 again at its end.
 	unlocked map[string]bool
+	// fallback is the owner an entry without one has in the working tree
+	// (SetFallbackOwner; nil: the agent's own).
+	fallback *Owner
 	// dirMetas are the directories a pass materialized whose remote node
 	// carries a mode or owner, set at its end (setDirMetas).
 	dirMetas map[string]areaclient.Node
