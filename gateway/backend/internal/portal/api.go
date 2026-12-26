@@ -460,6 +460,11 @@ type API interface {
 	ListFileAreasAdmin(context.Context, auth.Token) ([]AdminFileAreaDTO, error)
 	SetFileAreaQuota(context.Context, auth.Token, string, int64) error
 	PatchFileArea(context.Context, auth.Token, string, FileAreaPatch) error
+	// AdminWorkloadVolumeArea resolves a live workload volume area for an admin; any other area is ErrFilesNotFound.
+	AdminWorkloadVolumeArea(context.Context, auth.Token, string) (AdminVolumeArea, error)
+	AdminNewVolumeArea(ctx context.Context, principal auth.Token, srcID, name string) (store.FileArea, error)
+	AdminDiscardVolumeArea(context.Context, auth.Token, string) error
+	WorkloadVolumeAreas(ctx context.Context, containerID string) ([]VolumeAreaRef, error)
 	SweepFileAreas(context.Context, time.Time, func(context.Context, AreaAccess) error) error
 	LiveFileAreas(context.Context) ([]store.FileArea, error)
 	MarkFileAreaCompacted(context.Context, string, time.Time) error

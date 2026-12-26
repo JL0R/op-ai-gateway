@@ -445,6 +445,11 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetAgentInstancesDroppedHook != nil {
 		deps.SetAgentInstancesDroppedHook(srv.EndAgentSessionsInstanceLost)
 	}
+	// A workload server that reports a container no longer running there has
+	// lost its instance: its volume leases are broken (spec §6.6).
+	if deps.SetWorkloadInstanceGoneHook != nil {
+		deps.SetWorkloadInstanceGoneHook(srv.VolumeInstanceLost)
+	}
 	if deps.SetFileProjectInviteSender != nil {
 		deps.SetFileProjectInviteSender(srv.SendFileProjectInviteEmail)
 	}
@@ -1258,6 +1263,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
 		SetAgentInstancesDroppedHook:    portalService.SetAgentInstancesDroppedHook,
+		SetWorkloadInstanceGoneHook:     portalService.SetWorkloadInstanceGoneHook,
 		SetFileProjectInviteSender:      portalService.SetFileProjectInviteSender,
 		SetFileProjectMemberHook:        portalService.SetFileProjectMemberHook,
 		SetInstanceMasker:               portalService.SetInstanceMasker,

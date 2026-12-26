@@ -52,6 +52,15 @@ const (
 	MarkNamed = "named"
 )
 
+// Mark states: a stop (and a final push) leaves a clean state, an interval
+// snapshot taken with the container paused a paused (crash-consistent) one,
+// and one taken while the container kept writing a torn one.
+const (
+	MarkClean  = "clean"
+	MarkPaused = "paused"
+	MarkTorn   = "torn"
+)
+
 type leaseEpochKey struct{}
 
 // WithLeaseEpoch returns ctx whose appends carry epoch, the epoch of a lease

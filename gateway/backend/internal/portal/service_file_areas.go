@@ -518,11 +518,14 @@ func (s *Service) ListMyAreas(ctx context.Context, userID string) ([]MyAreaDTO, 
 // AdminFileAreaDTO is one area in the admin list. It carries no group or chat
 // title and no file name: the admin sees owners, servers and sizes only.
 type AdminFileAreaDTO struct {
-	ID                string     `json:"id"`
-	OwnerKind         string     `json:"owner_kind"`
-	OwnerID           string     `json:"owner_id"`
-	OwnerName         string     `json:"owner_name"`
-	Scope             string     `json:"scope"`
+	ID        string `json:"id"`
+	OwnerKind string `json:"owner_kind"`
+	OwnerID   string `json:"owner_id"`
+	OwnerName string `json:"owner_name"`
+	Scope     string `json:"scope"`
+	// ScopeRef is the volume's name, set for a workload volume area only (the
+	// others' refs are opaque ids of chats and groups).
+	ScopeRef          string     `json:"scope_ref,omitempty"`
 	StorageServerID   string     `json:"storage_server_id"`
 	StorageServerName string     `json:"storage_server_name"`
 	UsedBytes         int64      `json:"used_bytes"`
@@ -547,6 +550,7 @@ func (s *Service) ListFileAreasAdmin(ctx context.Context, principal auth.Token) 
 	out := make([]AdminFileAreaDTO, 0, len(areas))
 	userNames := map[string]string{}
 	serverNames := map[string]string{}
+	containerNames := map[string]string{}
 	for _, a := range areas {
 		dto := AdminFileAreaDTO{
 			ID: a.ID, OwnerKind: a.OwnerKind, OwnerID: a.OwnerID, Scope: a.Scope, StorageServerID: a.StorageServerID,
@@ -555,6 +559,12 @@ func (s *Service) ListFileAreasAdmin(ctx context.Context, principal auth.Token) 
 		}
 		if a.OwnerKind == AreaOwnerUser && s.users != nil {
 			dto.OwnerName = s.adminUserName(ctx, userNames, a.OwnerID)
+		}
+		if a.OwnerKind == AreaOwnerWorkload && a.Scope == AreaScopeVolume {
+			dto.ScopeRef = a.ScopeRef
+			if s.routes != nil {
+				dto.OwnerName = s.adminContainerName(ctx, containerNames, a.OwnerID)
+			}
 		}
 		if s.routes != nil {
 			dto.StorageServerName = s.adminServerName(ctx, serverNames, a.StorageServerID)
@@ -573,6 +583,31 @@ func (s *Service) adminUserName(ctx context.Context, names map[string]string, id
 			name = u.DisplayName
 		}
 		names[id] = name
+	}
+	return name
+}
+
+// adminContainerName returns the name of the container of volume owner
+// ownerID ("<container id>" or "<container id>/<user id>") with the user id
+// kept, looked up once per list through names; a container that is gone or a
+// failed lookup shows the owner id.
+func (s *Service) adminContainerName(ctx context.Context, names map[string]string, ownerID string) string {
+	containerID, user, perUser := strings.Cut(ownerID, "/")
+	name, ok := names[containerID]
+	if !ok {
+		if c, err := s.routes.WorkloadContainer(ctx, containerID); err == nil {
+			name = c.Name
+			if name == "" {
+				name = c.Slug
+			}
+		}
+		names[containerID] = name
+	}
+	switch {
+	case name == "":
+		return ownerID
+	case perUser:
+		return name + "/" + user
 	}
 	return name
 }

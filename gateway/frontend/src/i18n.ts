@@ -1062,6 +1062,23 @@ const de = {
   workloadContainerCopyUrl: 'URL kopieren',
   workloadContainerPortHelp: 'Leer lassen, wenn der Container keinen HTTP-Port hat.',
   workloadContainerCpuHelp: 'Leer lassen für keine CPU-Begrenzung.',
+  workloadVolumesLabel: 'Persistente Volumes',
+  workloadVolumesHelp:
+    'Ein Volume ist ein exklusiver Dateibereich, der im Container eingehängt und regelmäßig gesichert wird. Es gehört einer Instanz; bei einem MCP-Server mit Nutzeridentität bekommt jeder Nutzer ein eigenes. Ändert sich der Server des Containers, startet er mit denselben Daten auf dem neuen Server.',
+  workloadVolumeAdd: 'Volume hinzufügen',
+  workloadVolumeRemove: 'Entfernen',
+  workloadVolumeNameLabel: 'Name',
+  workloadVolumeMountPathLabel: 'Mount-Pfad im Container',
+  workloadVolumeIntervalLabel: 'Sicherungsintervall (Sekunden)',
+  workloadVolumePauseLabel: 'Container für die Sicherung anhalten',
+  workloadVolumePauseHelp:
+    'Ohne Anhalten sind die Zwischenstände als möglicherweise inkonsistent markiert; die Wiederherstellung bevorzugt dann den letzten sauberen Stand.',
+  workloadVolumePreSnapshotLabel: 'Befehl vor der Sicherung',
+  workloadVolumePreSnapshotHelp:
+    'Läuft im Container vor dem Anhalten, zum Beispiel ein Datenbank-Dump. Der Befehl als Liste einzelner Argumente (das erste ist das Programm); ohne Argumente läuft nichts.',
+  workloadVolumeArgLabel: 'Argument',
+  workloadVolumeArgAdd: 'Argument hinzufügen',
+  workloadVolumeArgRemove: 'Argument entfernen',
   workloadContainerArgsHelp: 'Ein Argument pro Zeile.',
   workloadContainerEnvNameLabel: 'Name',
   workloadContainerEnvValueLabel: 'Wert',
@@ -5119,6 +5136,48 @@ const de = {
   filesAreaEditQuota: 'Kontingent ändern',
   filesAreaQuotaDialogTitle: 'Kontingent des Bereichs',
   filesAreaQuotaSaved: 'Kontingent gespeichert.',
+  filesAreaScopeVolume: 'Workload-Volume',
+  filesAreaSnapshots: 'Snapshots',
+  filesAreaBreakLease: 'Lease aufheben',
+  filesAreaSnapshotsTitle: 'Snapshots des Volumes',
+  filesAreaSnapshotsEmpty: 'Dieses Volume hat noch keine Snapshots.',
+  filesAreaSnapshotColTime: 'Zeitpunkt',
+  filesAreaSnapshotColKind: 'Art',
+  filesAreaSnapshotColState: 'Zustand',
+  filesAreaMarkKindAuto: 'Automatisch',
+  filesAreaMarkKindNamed: 'Benannt',
+  filesAreaMarkStateClean: 'Sauber (Container gestoppt)',
+  filesAreaMarkStatePaused: 'Konsistent (Container angehalten)',
+  filesAreaMarkStateTorn: 'Möglicherweise inkonsistent',
+  filesAreaRestore: 'Wiederherstellen',
+  filesAreaRestoreTitle: 'Snapshot wiederherstellen',
+  filesAreaRestoreInPlace: (time: string) =>
+    `Das Volume wird auf den Stand vom ${time} zurückgesetzt. Spätere Änderungen werden überschrieben. Der Container darf dabei nicht laufen und das Volume keinen Halter haben.`,
+  filesAreaRestoreIntoLabel: 'In ein neues Volume wiederherstellen (Name)',
+  filesAreaRestoreIntoHelp:
+    'Leer lassen, um das Volume selbst zurückzusetzen. Mit Namen entsteht ein neues Volume mit diesem Stand; es wird danach im Container ergänzt.',
+  filesAreaRestoreConfirm: 'Jetzt wiederherstellen',
+  filesAreaRestoreDone: 'Das Volume wurde wiederhergestellt.',
+  filesAreaRestoreDoneNew: (name: string) =>
+    `Das neue Volume „${name}“ wurde angelegt. Fügen Sie es im Container hinzu.`,
+  filesAreaTornWarning:
+    'Dieser Stand ist möglicherweise inkonsistent: der Container hat geschrieben, während er kopiert wurde.',
+  filesAreaTornUseSuggested: (time: string) => `Sauberen Stand vom ${time} nehmen`,
+  filesAreaTornNoSuggestion: 'Davor gibt es keinen sauberen oder angehaltenen Stand.',
+  filesAreaTornRestoreAnyway: 'Trotzdem wiederherstellen',
+  filesAreaBreakLeaseTitle: 'Lease aufheben',
+  filesAreaBreakLeaseText:
+    'Beendet die Lease des Volumes. Der bisherige Halter darf danach nicht mehr schreiben; sein Container muss neu starten. Nur nötig, wenn der Server nicht mehr antwortet.',
+  filesAreaBreakLeaseConfirm: 'Lease jetzt aufheben',
+  filesAreaBreakLeaseDone: 'Die Lease wurde aufgehoben.',
+  errorFilesLeased:
+    'Das Volume hat einen Halter oder sein Container läuft; stoppen Sie den Container oder heben Sie die Lease auf',
+  errorFilesConflict:
+    'Der Dateibereich oder ein Volume dieses Namens besteht schon bzw. wurde gleichzeitig geändert',
+  errorWorkloadVolumeInvalid:
+    'Ungültiges Volume: Name aus Kleinbuchstaben, Ziffern, _ und - (eindeutig), absoluter Mount-Pfad ohne Verschachtelung und ohne /proc, /sys, /dev, Intervall 10 bis 86400 Sekunden, höchstens 16 Volumes',
+  errorWorkloadVolumesUnavailable:
+    'Volumes brauchen die Module Dateien und Storage sowie einen Server, dessen Agent workload_volumes meldet',
   serverFilesAllowedLabel: 'Für Dateien erlaubt',
   serverFilesAllowedHelp:
     'Dieser Storage-Server darf verschlüsselte Dateibereiche halten. Abwählen geht nur, solange er keinen Bereich hält.',
@@ -7917,6 +7976,23 @@ const en: PortalMessages = {
   workloadContainerCopyUrl: 'Copy URL',
   workloadContainerPortHelp: 'Leave empty when the container has no HTTP port.',
   workloadContainerCpuHelp: 'Leave empty for no CPU limit.',
+  workloadVolumesLabel: 'Persistent volumes',
+  workloadVolumesHelp:
+    'A volume is an exclusive file area that is mounted into the container and backed up regularly. It belongs to one instance; an MCP server with a per-user identity gets one per user. When the container moves to another server it starts there with the same data.',
+  workloadVolumeAdd: 'Add volume',
+  workloadVolumeRemove: 'Remove',
+  workloadVolumeNameLabel: 'Name',
+  workloadVolumeMountPathLabel: 'Mount path in the container',
+  workloadVolumeIntervalLabel: 'Snapshot interval (seconds)',
+  workloadVolumePauseLabel: 'Pause the container for the snapshot',
+  workloadVolumePauseHelp:
+    'Without pausing, interval snapshots are marked as possibly inconsistent; a restore then prefers the last clean state.',
+  workloadVolumePreSnapshotLabel: 'Command before the snapshot',
+  workloadVolumePreSnapshotHelp:
+    'Runs in the container before it is paused, for example a database dump. The command as a list of single arguments (the first is the program); without arguments nothing runs.',
+  workloadVolumeArgLabel: 'Argument',
+  workloadVolumeArgAdd: 'Add argument',
+  workloadVolumeArgRemove: 'Remove argument',
   workloadContainerArgsHelp: 'One argument per line.',
   workloadContainerEnvNameLabel: 'Name',
   workloadContainerEnvValueLabel: 'Value',
@@ -11787,6 +11863,47 @@ const en: PortalMessages = {
   filesAreaEditQuota: 'Edit quota',
   filesAreaQuotaDialogTitle: 'Area quota',
   filesAreaQuotaSaved: 'Quota saved.',
+  filesAreaScopeVolume: 'Workload volume',
+  filesAreaSnapshots: 'Snapshots',
+  filesAreaBreakLease: 'Break lease',
+  filesAreaSnapshotsTitle: 'Volume snapshots',
+  filesAreaSnapshotsEmpty: 'This volume has no snapshots yet.',
+  filesAreaSnapshotColTime: 'Time',
+  filesAreaSnapshotColKind: 'Kind',
+  filesAreaSnapshotColState: 'State',
+  filesAreaMarkKindAuto: 'Automatic',
+  filesAreaMarkKindNamed: 'Named',
+  filesAreaMarkStateClean: 'Clean (container stopped)',
+  filesAreaMarkStatePaused: 'Consistent (container paused)',
+  filesAreaMarkStateTorn: 'May be inconsistent',
+  filesAreaRestore: 'Restore',
+  filesAreaRestoreTitle: 'Restore snapshot',
+  filesAreaRestoreInPlace: (time: string) =>
+    `The volume is reset to its state of ${time}. Later changes are overwritten. The container must not be running and nobody may hold the volume.`,
+  filesAreaRestoreIntoLabel: 'Restore into a new volume (name)',
+  filesAreaRestoreIntoHelp:
+    'Leave empty to reset the volume itself. With a name, a new volume with this state is created; add it to the container afterwards.',
+  filesAreaRestoreConfirm: 'Restore now',
+  filesAreaRestoreDone: 'The volume was restored.',
+  filesAreaRestoreDoneNew: (name: string) =>
+    `The new volume "${name}" was created. Add it to the container.`,
+  filesAreaTornWarning:
+    'This state may be inconsistent: the container kept writing while it was copied.',
+  filesAreaTornUseSuggested: (time: string) => `Use the clean state of ${time}`,
+  filesAreaTornNoSuggestion: 'There is no clean or paused state before it.',
+  filesAreaTornRestoreAnyway: 'Restore anyway',
+  filesAreaBreakLeaseTitle: 'Break lease',
+  filesAreaBreakLeaseText:
+    'Ends the volume lease. The previous holder may not write any more and its container has to restart. Only needed when the server no longer answers.',
+  filesAreaBreakLeaseConfirm: 'Break lease now',
+  filesAreaBreakLeaseDone: 'The lease was broken.',
+  errorFilesLeased:
+    'The volume has a holder or its container is running; stop the container or break the lease',
+  errorFilesConflict: 'A volume of this name already exists, or the area was changed concurrently',
+  errorWorkloadVolumeInvalid:
+    'Invalid volume: a unique name of lowercase letters, digits, _ and -, an absolute mount path that does not nest and is not below /proc, /sys or /dev, an interval of 10 to 86400 seconds, at most 16 volumes',
+  errorWorkloadVolumesUnavailable:
+    'Volumes need the files and storage modules and a server whose agent declares workload_volumes',
   serverFilesAllowedLabel: 'Allowed for files',
   serverFilesAllowedHelp:
     'This storage server may hold encrypted file areas. It can only be switched off while the server holds no area.',

@@ -248,6 +248,8 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 type workloadRuntime struct {
 	mu   sync.RWMutex
 	caps map[string]*WorkloadCaps
+	// goneHook is the instance-gone hook (SetWorkloadInstanceGoneHook).
+	goneHook func(serverID, containerID string)
 	// warnedDropped holds the servers whose rejected container entries were
 	// already logged, so a persistent fault is one line, not one per sample.
 	warnedDropped map[string]bool
@@ -264,6 +266,9 @@ type workloadRuntime struct {
 func (s *Service) NoteWorkloadCaps(serverID string, caps *WorkloadCaps) {
 	s.workload.mu.Lock()
 	defer s.workload.mu.Unlock()
+	// A container that ran and no longer does (this report against the last
+	// one) has lost its instance; the hook breaks the volume leases it held.
+	s.runGoneHook(s.workload.goneHook, serverID, goneContainers(s.workload.caps[serverID], caps))
 	if caps == nil || caps.DroppedContainers == 0 {
 		delete(s.workload.warnedDropped, serverID)
 	} else if !s.workload.warnedDropped[serverID] {

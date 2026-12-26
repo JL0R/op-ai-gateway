@@ -2,8 +2,17 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useEffect, useState } from 'react';
-import { Button, Dialog, DialogActions, DialogContent, DialogTitle } from '@mui/material';
+import {
+  Button,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle,
+} from '@mui/material';
 import EditIcon from '@mui/icons-material/Edit';
+import HistoryIcon from '@mui/icons-material/History';
+import LinkOffIcon from '@mui/icons-material/LinkOff';
 import type { AdminFileArea } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
 import { Field } from './shared/Field';
@@ -13,11 +22,13 @@ import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable'
 import { bytesToGibInput, gibToBytes } from './shared/quotaGiB';
 import { useResource } from './shared/useResource';
 import { useToast } from './shared/ToastProvider';
+import { AdminVolumeSnapshotsDialog } from './AdminVolumeSnapshotsDialog';
 
 const scopeKeys: Record<string, MessageKey> = {
   all: 'filesAreaScopeAll',
   group: 'filesAreaScopeGroup',
   chat: 'filesAreaScopeChat',
+  volume: 'filesAreaScopeVolume',
 };
 
 function scopeLabel(t: Translation, scope: string): string {
@@ -25,17 +36,34 @@ function scopeLabel(t: Translation, scope: string): string {
   return key ? t[key] : scope;
 }
 
+export type AdminFileAreasApi = Pick<
+  PortalApi,
+  | 'listAdminAreas'
+  | 'setAdminAreaQuota'
+  | 'listAdminAreaSnapshots'
+  | 'restoreAdminArea'
+  | 'breakAdminAreaLease'
+>;
+
+// The owner kind of a workload volume area, the only kind with snapshot,
+// restore and break-lease actions.
+const OWNER_WORKLOAD = 'workload';
+
 // Every file area with its owner, storage server and usage, and a quota editor.
 // The list carries no group or chat title and no file name, and shows none.
+// A workload volume area also has its snapshots (restore, behind a
+// confirmation) and a break-lease action (confirmed too).
 export function AdminFileAreasTable({
   t,
   api,
-}: Readonly<{ t: Translation; api: Pick<PortalApi, 'listAdminAreas' | 'setAdminAreaQuota'> }>) {
+}: Readonly<{ t: Translation; api: AdminFileAreasApi }>) {
   const { showError, showSuccess } = useToast();
   const { data, error, loading, reload } = useResource(() => api.listAdminAreas(), [api, t], t);
   const [editing, setEditing] = useState<AdminFileArea | null>(null);
   const [quotaInput, setQuotaInput] = useState('');
   const [busy, setBusy] = useState(false);
+  const [snapshotsOf, setSnapshotsOf] = useState<AdminFileArea | null>(null);
+  const [breaking, setBreaking] = useState<AdminFileArea | null>(null);
   useEffect(() => {
     if (error) showError(error);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -63,8 +91,27 @@ export function AdminFileAreasTable({
     }
   }
 
+  async function breakLease() {
+    if (!breaking) return;
+    setBusy(true);
+    try {
+      await api.breakAdminAreaLease(breaking.id);
+      showSuccess(t.filesAreaBreakLeaseDone);
+      setBreaking(null);
+    } catch (err) {
+      showError(formatPortalError(err, t));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const columns: ListColumn<AdminFileArea>[] = [
-    { id: 'owner', label: t.filesAreaColOwner, value: (r) => r.owner_name || r.owner_id },
+    {
+      id: 'owner',
+      label: t.filesAreaColOwner,
+      value: (r) =>
+        r.scope_ref ? `${r.owner_name || r.owner_id} · ${r.scope_ref}` : r.owner_name || r.owner_id,
+    },
     {
       id: 'scope',
       label: t.filesAreaColScope,
@@ -118,8 +165,52 @@ export function AdminFileAreasTable({
             icon: <EditIcon fontSize="small" />,
             onClick: () => open(row),
           },
+          ...(row.owner_kind === OWNER_WORKLOAD && !row.deleted_at
+            ? [
+                {
+                  key: 'snapshots',
+                  label: t.filesAreaSnapshots,
+                  icon: <HistoryIcon fontSize="small" />,
+                  onClick: () => setSnapshotsOf(row),
+                },
+                {
+                  key: 'break-lease',
+                  label: t.filesAreaBreakLease,
+                  icon: <LinkOffIcon fontSize="small" />,
+                  onClick: () => setBreaking(row),
+                },
+              ]
+            : []),
         ]}
       />
+      {snapshotsOf && (
+        <AdminVolumeSnapshotsDialog
+          t={t}
+          api={api}
+          area={snapshotsOf}
+          onClose={() => setSnapshotsOf(null)}
+          onRestored={reload}
+        />
+      )}
+      <Dialog open={breaking !== null} onClose={() => !busy && setBreaking(null)}>
+        <DialogTitle>{t.filesAreaBreakLeaseTitle}</DialogTitle>
+        <DialogContent>
+          <DialogContentText>{t.filesAreaBreakLeaseText}</DialogContentText>
+        </DialogContent>
+        <DialogActions>
+          <Button disabled={busy} onClick={() => setBreaking(null)}>
+            {t.cancel}
+          </Button>
+          <Button
+            variant="contained"
+            color="warning"
+            disabled={busy}
+            onClick={() => void breakLease()}
+          >
+            {t.filesAreaBreakLeaseConfirm}
+          </Button>
+        </DialogActions>
+      </Dialog>
       <Dialog open={editing !== null} onClose={() => setEditing(null)}>
         <DialogTitle>{t.filesAreaQuotaDialogTitle}</DialogTitle>
         <DialogContent sx={{ pt: 1 }}>

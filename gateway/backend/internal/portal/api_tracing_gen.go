@@ -161,6 +161,30 @@ func (_d *APIWithTracing) AddVendorAccountToResourceGroup(ctx context.Context, t
 	return _d.API.AddVendorAccountToResourceGroup(ctx, t1, s1, s2)
 }
 
+func (_d *APIWithTracing) AdminDiscardVolumeArea(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AdminDiscardVolumeArea")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AdminDiscardVolumeArea(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) AdminNewVolumeArea(ctx context.Context, principal auth.Token, srcID string, name string) (f1 store.FileArea, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AdminNewVolumeArea")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AdminNewVolumeArea(ctx, principal, srcID, name)
+}
+
 func (_d *APIWithTracing) AdminOwnerCandidates(ctx context.Context, t1 auth.Token) (aa1 []AdminOwnerCandidateDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AdminOwnerCandidates")
 	defer span.End()
@@ -171,6 +195,18 @@ func (_d *APIWithTracing) AdminOwnerCandidates(ctx context.Context, t1 auth.Toke
 		}
 	}()
 	return _d.API.AdminOwnerCandidates(ctx, t1)
+}
+
+func (_d *APIWithTracing) AdminWorkloadVolumeArea(ctx context.Context, t1 auth.Token, s1 string) (a1 AdminVolumeArea, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AdminWorkloadVolumeArea")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AdminWorkloadVolumeArea(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) AgentCertificate(ctx context.Context, s1 string) (a1 AgentCertificateDTO, err error) {
@@ -5977,4 +6013,16 @@ func (_d *APIWithTracing) WorkloadModuleEnabled(ctx context.Context) (b1 bool, e
 		}
 	}()
 	return _d.API.WorkloadModuleEnabled(ctx)
+}
+
+func (_d *APIWithTracing) WorkloadVolumeAreas(ctx context.Context, containerID string) (va1 []VolumeAreaRef, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadVolumeAreas")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadVolumeAreas(ctx, containerID)
 }

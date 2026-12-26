@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"time"
 )
@@ -93,4 +94,48 @@ func (r *AgentStreamRegistry) reconnectedSince(serverID string, since time.Time)
 		}
 	}
 	return false
+}
+
+// volumeLostBreakTimeout bounds the lease breaks of one lost instance.
+const volumeLostBreakTimeout = 30 * time.Second
+
+// VolumeInstanceLost is the portal's instance-gone hook for the workload
+// container containerID on server serverID (the server's report shows it no
+// longer running there). It breaks the lease of each volume area of the
+// container whose holder is that instance's holder on that server
+// ("<server id>/<owner id>[/<instance key>]"), so the container's next start,
+// on this or another server, takes the volume at once instead of waiting out
+// the TTL; the instance's late writes are fenced by the broken lease's epoch
+// (spec §6.6). A lease that is free or another holder's (a new run, another
+// server) is left alone, and a read that fails is skipped (the TTL still ends
+// the lease). It runs on the hook's own goroutine.
+func (s *Server) VolumeInstanceLost(serverID, containerID string) {
+	fs := s.volumeAreas()
+	if fs == nil || s.Portal == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), volumeLostBreakTimeout)
+	defer cancel()
+	ctx = withAreaCaller(ctx, portal.AreaCaller{System: true})
+	refs, err := s.Portal.WorkloadVolumeAreas(ctx, containerID)
+	if err != nil {
+		slog.Warn("workload volume: list the volume areas of a lost instance", "container", containerID, "error", err)
+		return
+	}
+	for _, ref := range refs {
+		l, err := fs.LeaseOf(ctx, ref.AreaID)
+		if err != nil {
+			slog.Warn("workload volume: read the lease of a lost instance", "area", ref.AreaID, "error", err)
+			continue
+		}
+		if l.Holder == "" || !portal.WorkloadVolumeHolder(serverID, ref.OwnerID, l.Holder) {
+			continue
+		}
+		epoch, err := fs.BreakLease(ctx, ref.AreaID)
+		if err != nil {
+			slog.Warn("workload volume: break the lease of a lost instance", "area", ref.AreaID, "error", err)
+			continue
+		}
+		slog.Info("workload volume: the lease of a lost instance is broken", "area", ref.AreaID, "container", containerID, "server", serverID, "epoch", epoch)
+	}
 }

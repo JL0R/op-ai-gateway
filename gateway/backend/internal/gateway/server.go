@@ -333,6 +333,12 @@ type ServerDeps struct {
 	// portal.Service.SetAgentInstancesDroppedHook, called once by cmd/gateway
 	// with the Server's EndAgentSessionsInstanceLost.
 	SetAgentInstancesDroppedHook func(func(containerID string, deleted bool))
+	// SetWorkloadInstanceGoneHook is the same conduit for a workload
+	// server's report that a container stopped running there:
+	// portal.Service.SetWorkloadInstanceGoneHook, called once by cmd/gateway
+	// with the Server's VolumeInstanceLost, which breaks the volume leases
+	// the instance held.
+	SetWorkloadInstanceGoneHook func(func(serverID, containerID string))
 	// SetFileProjectInviteSender is the same conduit for the file-project invite
 	// mail: portal.Service.SetFileProjectInviteSender, called once by cmd/gateway
 	// with the Server's project-invite sender.
@@ -530,6 +536,9 @@ type Server struct {
 	Areas *areas.Client
 	// filePanel replaces Areas for the panel's file routes; tests only.
 	filePanel panelFS
+	// volumeFS replaces Areas for the workload volume areas' admin routes and
+	// the instance-gone lease break; tests only.
+	volumeFS volumeAreaFS
 	// agentSyncStates replaces agentRelay.AreaStates for the chat sync route;
 	// tests only.
 	agentSyncStates   func(ctx context.Context, containerID, instanceKey string) ([]mcpgw.AreaSyncState, error)

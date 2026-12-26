@@ -51,16 +51,33 @@ func (s *Server) handleAdminFileAreas(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
-// handleAdminFileAreaItem backs PATCH /api/admin/files/areas/{id} ({"quota_bytes",
-// "retention_all_seconds", "retention_hourly_seconds", "retention_daily_seconds"}).
+// handleAdminFileAreaItem backs /api/admin/files/areas/{id}: PATCH ({"quota_bytes",
+// "retention_all_seconds", "retention_hourly_seconds", "retention_daily_seconds"}),
+// and the workload volume routes below it (admin_file_area_volumes.go):
+// GET {id}/snapshots, POST {id}/restore and POST {id}/break-lease.
 // Everything is checked before anything is stored, and it is stored at once.
 func (s *Server) handleAdminFileAreaItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, "admin")
 	if !ok {
 		return
 	}
-	id := strings.TrimPrefix(r.URL.Path, pathAdminFilesAreas+"/")
-	if id == "" || strings.Contains(id, "/") {
+	id, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, pathAdminFilesAreas+"/"), "/")
+	if id == "" || strings.Contains(action, "/") {
+		writeJSON(w, http.StatusNotFound, apierror.Response("files.not_found", "file area not found", ""))
+		return
+	}
+	switch action {
+	case "":
+	case "snapshots":
+		s.handleAdminVolumeSnapshots(w, r, token, id)
+		return
+	case "restore":
+		s.handleAdminVolumeRestore(w, r, token, id)
+		return
+	case "break-lease":
+		s.handleAdminVolumeBreakLease(w, r, token, id)
+		return
+	default:
 		writeJSON(w, http.StatusNotFound, apierror.Response("files.not_found", "file area not found", ""))
 		return
 	}

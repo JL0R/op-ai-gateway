@@ -28,6 +28,13 @@ import {
   envRowsFromMap,
   type EnvRow,
 } from './WorkloadEnvRows';
+import {
+  WorkloadVolumeRows,
+  duplicateVolumeNames,
+  volumeRowsFromList,
+  volumesFromRows,
+  type VolumeRow,
+} from './WorkloadVolumeRows';
 
 export type WorkloadContainerEditorApi = Pick<
   PortalApi,
@@ -97,6 +104,7 @@ export function WorkloadContainerEditor({
   const [secrets, setSecrets] = useState<SecretRow[]>(() =>
     initialSecretRows(container?.secret_names ?? []),
   );
+  const [volumes, setVolumes] = useState<VolumeRow[]>(() => volumeRowsFromList(container?.volumes));
   const [memory, setMemory] = useState(String(container?.memory_mb ?? DEFAULT_MEMORY_MB));
   const [cpu, setCpu] = useState(container?.cpu_millis == null ? '' : String(container.cpu_millis));
   const [workloadType, setWorkloadType] = useState<WorkloadContainerType>(
@@ -147,6 +155,7 @@ export function WorkloadContainerEditor({
     !registryCleared && (registryUser.trim() === '') !== (registryToken === '');
   const envDups = duplicateEnvNames(env);
   const secretDups = duplicateSecretNames(secrets);
+  const volumeDups = duplicateVolumeNames(volumes);
 
   function request(): WorkloadContainerRequest {
     const body: WorkloadContainerRequest = {
@@ -165,6 +174,11 @@ export function WorkloadContainerEditor({
       idle_timeout_seconds: Number(idle),
       startup_timeout_seconds: Number(startup),
     };
+    // volumes: omitted keeps the stored ones, so a container that never had
+    // any sends none; an emptied list ([]) removes them.
+    if (volumes.length > 0 || (container?.volumes?.length ?? 0) > 0) {
+      body.volumes = volumesFromRows(volumes);
+    }
     // registry_auth: omitted keeps the stored credential, "" clears it, else the
     // agent's pull credential {"username","password"} as one JSON string.
     if (registryCleared) {
@@ -302,6 +316,8 @@ export function WorkloadContainerEditor({
 
       <WorkloadContainerSecrets t={t} rows={secrets} onChange={setSecrets} />
 
+      <WorkloadVolumeRows t={t} rows={volumes} onChange={setVolumes} />
+
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
         <Field
           id="workload-container-memory"
@@ -419,7 +435,8 @@ export function WorkloadContainerEditor({
             serverId === '' ||
             registryPartial ||
             envDups.length > 0 ||
-            secretDups.length > 0
+            secretDups.length > 0 ||
+            volumeDups.length > 0
           }
           onClick={() => void save()}
         >

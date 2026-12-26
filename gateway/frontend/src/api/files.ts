@@ -39,6 +39,34 @@ export interface AdminFileArea {
   quota_bytes: number;
   usage_at?: string;
   deleted_at?: string;
+  // The volume's name, only on a workload volume area (owner_kind "workload").
+  scope_ref?: string;
+}
+
+// One snapshot mark of a workload volume area, newest first in the list. The
+// label is never part of it: only an area's owner reads one. state: "clean"
+// (a stop), "paused" (an interval snapshot with the container paused) or
+// "torn" (the container kept writing while it was copied).
+export interface AdminAreaMark {
+  seq: number;
+  time: string;
+  kind: string;
+  state: string;
+}
+
+// The answer of a volume restore. restored is false when nothing ran: the
+// state is marked torn and the request did not accept it (warning
+// "may_be_torn"; suggested_seq is the newest clean or paused mark before it).
+// A restore into a new volume answers the new area's id and name.
+export interface AdminAreaRestoreResult {
+  restored: boolean;
+  warning?: string;
+  suggested_seq?: number;
+  area_id?: string;
+  into?: string;
+  files: number;
+  deleted: number;
+  conflict_paths?: string[];
 }
 
 // One visible root of a chat's file panel (/me, /chat, ...). writable is false
@@ -112,6 +140,28 @@ export function filesApi(fetcher: Fetcher) {
         method: 'PATCH',
         body: { quota_bytes: quotaBytes },
       }),
+
+    // Workload volume areas only (admin scope); any other area is 404 files.not_found.
+    listAdminAreaSnapshots: (id: string) =>
+      request<{ data: AdminAreaMark[] }>(
+        fetcher,
+        `/api/admin/files/areas/${encodeURIComponent(id)}/snapshots`,
+      ),
+    // into "" restores the area itself (409 files.leased while a holder holds its
+    // lease or the container runs); a volume name restores into a new volume area.
+    restoreAdminArea: (id: string, body: { seq: number; into: string; accept_torn: boolean }) =>
+      request<AdminAreaRestoreResult>(
+        fetcher,
+        `/api/admin/files/areas/${encodeURIComponent(id)}/restore`,
+        { method: 'POST', body },
+      ),
+    // Ends the area's lease; the old holder's late writes are refused.
+    breakAdminAreaLease: (id: string) =>
+      request<{ epoch: number }>(
+        fetcher,
+        `/api/admin/files/areas/${encodeURIComponent(id)}/break-lease`,
+        { method: 'POST' },
+      ),
 
     // The panel routes below run as the caller; every path is root-prefixed.
     listRoots: (chatId?: string) =>

@@ -18,12 +18,10 @@ import { SelectField } from './shared/SelectField';
 import { formatPortalError } from './shared/format';
 import { bytesToGibInput, gibToBytes } from './shared/quotaGiB';
 import { useToast } from './shared/ToastProvider';
-import { AdminFileAreasTable } from './AdminFileAreasTable';
+import { AdminFileAreasTable, type AdminFileAreasApi } from './AdminFileAreasTable';
 
-type FilesSettingsApi = Pick<
-  PortalApi,
-  'updateSystemSettings' | 'listStorageServers' | 'listAdminAreas' | 'setAdminAreaQuota'
->;
+type FilesSettingsApi = Pick<PortalApi, 'updateSystemSettings' | 'listStorageServers'> &
+  AdminFileAreasApi;
 
 // The files module inside the Storage panel: the sub-switch (needs storage), the
 // storage server new areas are placed on, the quotas of a new user area and of a

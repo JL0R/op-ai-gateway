@@ -665,3 +665,97 @@ func TestAreaStoreContract(t *testing.T) {
 		}
 	})
 }
+
+// TestMovedContainerFencesOldServer runs two ServerAgents' area clients (each a
+// writer with the area's rw key and its own holder string) and the gateway's
+// system client against one exclusive area on one storage listener, the way a
+// container moved from one workload server to another meets it: the new
+// server's acquire waits for the old server's release or the gateway's break
+// (the instance-lost hook), and the old server's late appends and renewals are
+// fenced by the epoch either way.
+func TestMovedContainerFencesOldServer(t *testing.T) {
+	bin := buildStoreServer(t)
+	ctx := context.Background()
+	const (
+		holderA = "srv_old/ctr_moved"
+		holderB = "srv_new/ctr_moved"
+	)
+	write := func(c *Client, epoch uint64, path, body string) error {
+		_, err := c.Write(WithLeaseEpoch(ctx, epoch), contractAreaID, path, bytes.NewReader([]byte(body)), WriteOptions{BaseVersion: "*"})
+		return err
+	}
+	for _, tc := range []struct {
+		name string
+		// handOver ends the old server's lease the way the case's container
+		// left it: a clean stop releases, a lost instance is broken.
+		handOver func(t *testing.T, agentA, gateway *Client, a Lease)
+	}{
+		{"released_by_a_clean_stop", func(t *testing.T, agentA, _ *Client, a Lease) {
+			if err := agentA.ReleaseLease(ctx, contractAreaID, a.Epoch); err != nil {
+				t.Fatalf("release: %v", err)
+			}
+		}},
+		{"broken_after_the_instance_was_lost", func(t *testing.T, _, gateway *Client, a Lease) {
+			epoch, err := gateway.BreakLease(ctx, contractAreaID)
+			if err != nil || epoch <= a.Epoch {
+				t.Fatalf("break: %d %v", epoch, err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newContractServer(t, bin, "-exclusive")
+			agentA, agentB := srv.client(t, contractRW), srv.client(t, contractRW)
+			gateway := srv.systemClient(t, contractAdmin)
+
+			a, err := agentA.AcquireLease(ctx, contractAreaID, holderA, 30*time.Second)
+			if err != nil {
+				t.Fatalf("old server acquire: %v", err)
+			}
+			if err := write(agentA, a.Epoch, "/data/state.db", "written on the old server"); err != nil {
+				t.Fatalf("old server write: %v", err)
+			}
+			// The container is moved: the new server cannot take the volume
+			// while the old server still holds it.
+			if _, err := agentB.AcquireLease(ctx, contractAreaID, holderB, 30*time.Second); !errors.Is(err, ErrLeased) {
+				t.Fatalf("new server acquire while the old one holds: %v, want ErrLeased", err)
+			}
+			tc.handOver(t, agentA, gateway, a)
+			b, err := agentB.AcquireLease(ctx, contractAreaID, holderB, 30*time.Second)
+			if err != nil || b.Epoch <= a.Epoch {
+				t.Fatalf("new server acquire after the hand-over: %+v %v (old epoch %d)", b, err, a.Epoch)
+			}
+			if got, err := gateway.LeaseOf(ctx, contractAreaID); err != nil || got.Holder != holderB || got.Epoch != b.Epoch {
+				t.Fatalf("lease %+v %v, want the new server's", got, err)
+			}
+			if err := write(agentB, b.Epoch, "/data/state.db", "written on the new server"); err != nil {
+				t.Fatalf("new server write: %v", err)
+			}
+
+			// The old server, still running its loop, is fenced: a late append,
+			// a late renewal and a late write of a new file all fail, and
+			// nothing of them is in the area.
+			if err := write(agentA, a.Epoch, "/data/state.db", "late write of the old server"); !errors.Is(err, ErrLeased) {
+				t.Fatalf("late append of the old server: %v, want ErrLeased", err)
+			}
+			if err := write(agentA, a.Epoch, "/data/late.db", "late file of the old server"); !errors.Is(err, ErrLeased) {
+				t.Fatalf("late new file of the old server: %v, want ErrLeased", err)
+			}
+			if _, err := agentA.RenewLease(ctx, contractAreaID, a.Epoch); !errors.Is(err, ErrLeased) {
+				t.Fatalf("late renewal of the old server: %v, want ErrLeased", err)
+			}
+			if got := string(readFileC(t, gateway, "/data/state.db")); got != "written on the new server" {
+				t.Fatalf("state.db = %q", got)
+			}
+			if paths := listPathsC(t, gateway, "/data"); len(paths) != 1 {
+				t.Fatalf("paths %v: the old server's late file is in the area", paths)
+			}
+			// The old server releasing late does not end the new server's lease.
+			if err := agentA.ReleaseLease(ctx, contractAreaID, a.Epoch); err != nil {
+				t.Fatalf("late release: %v", err)
+			}
+			if got, err := gateway.LeaseOf(ctx, contractAreaID); err != nil || got.Epoch != b.Epoch || got.Holder != holderB {
+				t.Fatalf("lease after the old server's late release: %+v %v", got, err)
+			}
+		})
+	}
+}

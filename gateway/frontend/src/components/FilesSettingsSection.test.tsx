@@ -11,7 +11,13 @@ import type { PortalApi } from './shared/types';
 
 type Api = Pick<
   PortalApi,
-  'updateSystemSettings' | 'listStorageServers' | 'listAdminAreas' | 'setAdminAreaQuota'
+  | 'updateSystemSettings'
+  | 'listStorageServers'
+  | 'listAdminAreas'
+  | 'setAdminAreaQuota'
+  | 'listAdminAreaSnapshots'
+  | 'restoreAdminArea'
+  | 'breakAdminAreaLease'
 >;
 
 const GIB = 2 ** 30;
@@ -48,6 +54,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         })),
       listAdminAreas: vi.fn(async () => ({ data: [] })),
       setAdminAreaQuota: vi.fn(async () => undefined),
+      listAdminAreaSnapshots: vi.fn(async () => ({ data: [] })),
+      restoreAdminArea: vi.fn(async () => ({ restored: true, files: 0, deleted: 0 })),
+      breakAdminAreaLease: vi.fn(async () => ({ epoch: 1 })),
     };
     const onSaved = vi.fn();
     const view = (current: SystemSettings) => (

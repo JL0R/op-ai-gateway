@@ -35,6 +35,9 @@ type SystemSettingsApi = Pick<
   | 'listStorageServers'
   | 'listAdminAreas'
   | 'setAdminAreaQuota'
+  | 'listAdminAreaSnapshots'
+  | 'restoreAdminArea'
+  | 'breakAdminAreaLease'
 >;
 
 const builtinPriceList: PriceListStatus = {
@@ -149,6 +152,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       listStorageServers: vi.fn(async () => ({ data: [] })),
       listAdminAreas: vi.fn(async () => ({ data: [] })),
       setAdminAreaQuota: vi.fn(async () => undefined),
+      listAdminAreaSnapshots: vi.fn(async () => ({ data: [] })),
+      restoreAdminArea: vi.fn(async () => ({ restored: true, files: 0, deleted: 0 })),
+      breakAdminAreaLease: vi.fn(async () => ({ epoch: 1 })),
       ...overrides,
     };
     const onSaved = vi.fn();

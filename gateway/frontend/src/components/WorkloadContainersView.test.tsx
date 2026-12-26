@@ -240,6 +240,83 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     expect(await screen.findByText('web')).toBeInTheDocument();
   });
 
+  it('adds a volume to a container', async () => {
+    const api = renderView([]);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    await chooseServer('Docker host');
+    fireEvent.change(field(t.workloadContainerSlugLabel), { target: { value: 'db' } });
+    fireEvent.change(field(t.workloadContainerImageLabel), { target: { value: IMAGE } });
+
+    fireEvent.click(screen.getByRole('button', { name: t.workloadVolumeAdd }));
+    const volume = within(screen.getByTestId('workload-volume-0'));
+    // The defaults of a new volume: pause on, a 60 s interval.
+    expect(volume.getByLabelText(t.workloadVolumePauseLabel)).toBeChecked();
+    expect(volume.getByLabelText(t.workloadVolumeIntervalLabel)).toHaveValue(60);
+    fireEvent.change(volume.getByLabelText(t.workloadVolumeNameLabel), {
+      target: { value: 'data' },
+    });
+    fireEvent.change(volume.getByLabelText(t.workloadVolumeMountPathLabel), {
+      target: { value: '/var/lib/postgresql/data' },
+    });
+    fireEvent.change(volume.getByLabelText(t.workloadVolumeIntervalLabel), {
+      target: { value: '120' },
+    });
+    fireEvent.click(volume.getByLabelText(t.workloadVolumePauseLabel));
+    // pre_snapshot is a list of arguments, one field each.
+    for (const [i, arg] of ['pg_dump', '-f', '/tmp/dump.sql'].entries()) {
+      fireEvent.click(volume.getByRole('button', { name: t.workloadVolumeArgAdd }));
+      fireEvent.change(screen.getByTestId(`workload-volume-0-arg-${i}`).querySelector('input')!, {
+        target: { value: arg },
+      });
+    }
+    // An argument can be dropped again.
+    fireEvent.click(
+      within(screen.getByTestId('workload-volume-0-arg-1')).getByRole('button', {
+        name: t.workloadVolumeArgRemove,
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+
+    await waitFor(() => expect(api.createWorkloadContainer).toHaveBeenCalledTimes(1));
+    expect(api.createWorkloadContainer.mock.calls[0][0].volumes).toStrictEqual([
+      {
+        name: 'data',
+        mount_path: '/var/lib/postgresql/data',
+        pause: false,
+        pre_snapshot: ['pg_dump', '/tmp/dump.sql'],
+        sync_interval_seconds: 120,
+      },
+    ]);
+  });
+
+  it('keeps the volumes of a saved container and removes them with an empty list', async () => {
+    const volume = {
+      name: 'data',
+      mount_path: '/data',
+      pause: true,
+      pre_snapshot: [],
+      sync_interval_seconds: 60,
+    };
+    const api = renderView([makeContainer({ volumes: [volume] })]);
+    await clickRowAction(t.workloadContainerEdit);
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    expect(
+      within(screen.getByTestId('workload-volume-0')).getByLabelText(t.workloadVolumeNameLabel),
+    ).toHaveValue('data');
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateWorkloadContainer).toHaveBeenCalledTimes(1));
+    expect(api.updateWorkloadContainer.mock.calls[0][1].volumes).toStrictEqual([volume]);
+    await screen.findByRole('button', { name: t.workloadContainerCreate });
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(
+      await screen.findByRole('button', { name: rowActionLabel(t.workloadVolumeRemove, 'data') }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateWorkloadContainer).toHaveBeenCalledTimes(2));
+    expect(api.updateWorkloadContainer.mock.calls[1][1].volumes).toStrictEqual([]);
+  });
+
   it('sends the mcp workload type and keeps the port optional', async () => {
     const api = renderView([]);
     fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));

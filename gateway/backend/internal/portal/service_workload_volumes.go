@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
@@ -584,4 +585,222 @@ func sameWorkloadVolumes(a, b []routing.WorkloadVolume) bool {
 		return x.Name == y.Name && x.MountPath == y.MountPath && x.Pause == y.Pause &&
 			x.SyncIntervalSeconds == y.SyncIntervalSeconds && slices.Equal(x.PreSnapshot, y.PreSnapshot)
 	})
+}
+
+// AdminVolumeArea is a workload volume area as the admin routes act on it.
+// Running reports whether the container behind it is running on any
+// workload server according to the agents' last reports, even when the
+// area's lease looks free (a holder may have lost it and still write).
+type AdminVolumeArea struct {
+	Area        store.FileArea
+	ContainerID string
+	Running     bool
+}
+
+// AdminWorkloadVolumeArea resolves the live volume area id for an admin (admin
+// scope). Every area that is not a workload volume (a user's, a project's, an
+// agent's state area), a soft-deleted or unknown one is ErrFilesNotFound, so an
+// admin never learns that another kind of area exists under an id.
+func (s *Service) AdminWorkloadVolumeArea(ctx context.Context, principal auth.Token, id string) (AdminVolumeArea, error) {
+	if !isAdmin(principal) {
+		return AdminVolumeArea{}, ErrPrincipalForbidden
+	}
+	area, err := s.liveVolumeArea(ctx, id)
+	if err != nil {
+		return AdminVolumeArea{}, err
+	}
+	containerID, _, _ := strings.Cut(area.OwnerID, "/")
+	return AdminVolumeArea{Area: area, ContainerID: containerID, Running: s.containerActive(containerID)}, nil
+}
+
+// liveVolumeArea returns the live workload volume area id.
+func (s *Service) liveVolumeArea(ctx context.Context, id string) (store.FileArea, error) {
+	if s.fileAreas == nil {
+		return store.FileArea{}, ErrFilesNotFound
+	}
+	area, err := s.fileAreas.FileAreaByID(ctx, id)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return store.FileArea{}, ErrFilesNotFound
+	}
+	if err != nil {
+		return store.FileArea{}, err
+	}
+	if area.DeletedAt != nil || area.OwnerKind != AreaOwnerWorkload || area.Scope != AreaScopeVolume {
+		return store.FileArea{}, ErrFilesNotFound
+	}
+	return area, nil
+}
+
+// containerActive reports whether any workload server last reported the
+// container (or one of its per-user instances) as starting, running or
+// stopping. The server the container is defined on is not asked: a
+// container moved to another server may still run on the old one.
+func (s *Service) containerActive(containerID string) bool {
+	s.workload.mu.RLock()
+	defer s.workload.mu.RUnlock()
+	for _, caps := range s.workload.caps {
+		if caps == nil {
+			continue
+		}
+		for i := range caps.Containers {
+			if caps.Containers[i].ID == containerID && containerStatusActive(&caps.Containers[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// containerStatusActive reports whether the agent's report shows the
+// container, or one of its instances, in a state that can still write its
+// volumes.
+func containerStatusActive(st *WorkloadContainerStatus) bool {
+	if workloadStateActive(st.State) {
+		return true
+	}
+	for _, in := range st.Instances {
+		if workloadStateActive(in.State) {
+			return true
+		}
+	}
+	return false
+}
+
+func workloadStateActive(state string) bool {
+	switch state {
+	case "pulling", "starting", "running", "stopping":
+		return true
+	}
+	return false
+}
+
+// AdminNewVolumeArea creates the empty volume area name for the owner of the
+// volume area srcID (admin scope): exclusive, scope volume, on the default
+// storage server with the user quota. The container's spec does not get the
+// volume; the admin adds it there, and its next start finds the area by its
+// name. An invalid name is ErrWorkloadVolumeInvalid, one the owner already
+// has (live) ErrFilesConflict.
+func (s *Service) AdminNewVolumeArea(ctx context.Context, principal auth.Token, srcID, name string) (store.FileArea, error) {
+	src, err := s.AdminWorkloadVolumeArea(ctx, principal, srcID)
+	if err != nil {
+		return store.FileArea{}, err
+	}
+	if !volumeNamePattern.MatchString(name) {
+		return store.FileArea{}, ErrWorkloadVolumeInvalid
+	}
+	if err := s.areasReady(ctx); err != nil {
+		return store.FileArea{}, err
+	}
+	area, created, err := s.ensureExclusiveArea(ctx, AreaOwnerWorkload, src.Area.OwnerID, AreaScopeVolume, name)
+	if err != nil {
+		return store.FileArea{}, err
+	}
+	if !created {
+		return store.FileArea{}, ErrFilesConflict
+	}
+	s.transferDocumentChanged(area.StorageServerID)
+	// The new area is listed in the workload document (volume_area_ids) at
+	// once, so the agent never takes a kept working copy of it for an orphan.
+	if c, err := s.routes.WorkloadContainer(ctx, src.ContainerID); err == nil {
+		s.workloadDocumentChanged(c.ServerID)
+	}
+	return area, nil
+}
+
+// AdminDiscardVolumeArea soft-deletes the volume area id (admin scope): the
+// files loop's sweep purges it. It undoes AdminNewVolumeArea after a restore
+// into it failed.
+func (s *Service) AdminDiscardVolumeArea(ctx context.Context, principal auth.Token, id string) error {
+	a, err := s.AdminWorkloadVolumeArea(ctx, principal, id)
+	if err != nil {
+		return err
+	}
+	if err := s.fileAreas.SoftDeleteFileArea(ctx, id, s.clock().UTC()); err != nil && !errors.Is(err, storeerr.ErrNotFound) {
+		return err
+	}
+	if c, err := s.routes.WorkloadContainer(ctx, a.ContainerID); err == nil {
+		s.workloadDocumentChanged(c.ServerID)
+	}
+	return nil
+}
+
+// VolumeAreaRef is one volume area of a container.
+type VolumeAreaRef struct {
+	AreaID  string
+	OwnerID string
+}
+
+// WorkloadVolumeAreas lists the live volume areas of containerID: its own
+// and every per-user one ("<container id>/<user id>").
+func (s *Service) WorkloadVolumeAreas(ctx context.Context, containerID string) ([]VolumeAreaRef, error) {
+	if s.fileAreas == nil || containerID == "" {
+		return nil, nil
+	}
+	areas, err := s.fileAreas.FileAreasByOwnerTree(ctx, AreaOwnerWorkload, containerID)
+	if err != nil {
+		return nil, err
+	}
+	var out []VolumeAreaRef
+	for _, a := range areas {
+		if a.Scope == AreaScopeVolume && a.DeletedAt == nil {
+			out = append(out, VolumeAreaRef{AreaID: a.ID, OwnerID: a.OwnerID})
+		}
+	}
+	return out, nil
+}
+
+// WorkloadVolumeHolder reports whether holder is a lease holder string of
+// an instance of volume owner ownerID on workload server serverID: exactly
+// "<server id>/<container id>" for a single-instance container's owner, and
+// "<server id>/<container id>/<user id>/<instance key>" for a per_user one's
+// (owner "<container id>/<user id>"; the instance key is not known here).
+func WorkloadVolumeHolder(serverID, ownerID, holder string) bool {
+	base := serverID + "/" + ownerID
+	if !strings.Contains(ownerID, "/") {
+		return holder == base
+	}
+	return strings.HasPrefix(holder, base+"/")
+}
+
+// SetWorkloadInstanceGoneHook sets (or replaces) the callback run when a
+// workload server's report shows a container that was running there no
+// longer running (stopped, crashed, failed to start or no longer reported).
+// The hook runs on its own goroutine and must not assume the report's state
+// still holds. The gateway breaks the volume leases that instance held.
+func (s *Service) SetWorkloadInstanceGoneHook(fn func(serverID, containerID string)) {
+	s.workload.mu.Lock()
+	defer s.workload.mu.Unlock()
+	s.workload.goneHook = fn
+}
+
+// goneContainers lists the containers that old reports active and next no
+// longer does (absent, or in a state that cannot write).
+func goneContainers(old, next *WorkloadCaps) []string {
+	if old == nil || next == nil {
+		return nil
+	}
+	var gone []string
+	for i := range old.Containers {
+		o := &old.Containers[i]
+		if !containerStatusActive(o) {
+			continue
+		}
+		if n := reportedContainerStatus(next, o.ID); n == nil || !containerStatusActive(n) {
+			gone = append(gone, o.ID)
+		}
+	}
+	return gone
+}
+
+// runGoneHook calls the instance-gone hook for each container of gone, off
+// the caller's goroutine.
+func (s *Service) runGoneHook(hook func(serverID, containerID string), serverID string, gone []string) {
+	if hook == nil || len(gone) == 0 {
+		return
+	}
+	go func() {
+		for _, id := range gone {
+			hook(serverID, id)
+		}
+	}()
 }

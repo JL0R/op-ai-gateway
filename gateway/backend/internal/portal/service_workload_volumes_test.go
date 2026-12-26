@@ -10,12 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 const (
@@ -626,5 +629,201 @@ func TestDocumentListsLiveVolumeAreas(t *testing.T) {
 	}
 	if got := entry(); got.VolumeAreaIDs != nil {
 		t.Fatalf("over the bound: listed %d ids", len(*got.VolumeAreaIDs))
+	}
+}
+
+var volumeAdmin = auth.Token{ID: "tok_admin", UserID: "usr_admin", Active: true, Scopes: []string{"admin"}}
+
+func TestAdminWorkloadVolumeAreaOnlyServesVolumes(t *testing.T) {
+	e, c := volumeEnv(t)
+	vol, _, err := e.svc.ensureVolumeArea(e.ctx, c.ID, "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.svc.AdminWorkloadVolumeArea(e.ctx, volumeAdmin, vol.area.ID)
+	if err != nil || got.ContainerID != c.ID || got.Running {
+		t.Fatalf("volume area %+v, %v", got, err)
+	}
+	if _, err := e.svc.AdminWorkloadVolumeArea(e.ctx, auth.Token{Scopes: []string{"gateway:use"}}, vol.area.ID); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("a plain user: %v", err)
+	}
+	user, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{user.ID, "far_unknown"} {
+		if _, err := e.svc.AdminWorkloadVolumeArea(e.ctx, volumeAdmin, id); !errors.Is(err, ErrFilesNotFound) {
+			t.Fatalf("area %s: %v, want ErrFilesNotFound", id, err)
+		}
+	}
+	// Running comes from any server's report, the container's own or an old one.
+	e.svc.NoteWorkloadCaps("srv_old", &WorkloadCaps{Containers: []WorkloadContainerStatus{{ID: c.ID, State: "stopping"}}})
+	if got, _ := e.svc.AdminWorkloadVolumeArea(e.ctx, volumeAdmin, vol.area.ID); !got.Running {
+		t.Fatal("a stopping container on another server is not running")
+	}
+	e.svc.NoteWorkloadCaps("srv_old", &WorkloadCaps{Containers: []WorkloadContainerStatus{{ID: c.ID, State: "crashed"}}})
+	if got, _ := e.svc.AdminWorkloadVolumeArea(e.ctx, volumeAdmin, vol.area.ID); got.Running {
+		t.Fatal("a crashed container counts as running")
+	}
+	e.svc.NoteWorkloadCaps("srv_wl", &WorkloadCaps{Containers: []WorkloadContainerStatus{{ID: c.ID, State: "stopped", Instances: []WorkloadInstanceStatus{{Key: testVolumeKeyA, State: "running"}}}}})
+	if got, _ := e.svc.AdminWorkloadVolumeArea(e.ctx, volumeAdmin, vol.area.ID); !got.Running {
+		t.Fatal("a running per-user instance does not count")
+	}
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.routes.DeleteWorkloadContainer(e.ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.AdminWorkloadVolumeArea(e.ctx, volumeAdmin, vol.area.ID); !errors.Is(err, ErrFilesNotFound) {
+		t.Fatalf("the area of a deleted container: %v", err)
+	}
+}
+
+func TestAdminNewVolumeAreaSharesTheOwner(t *testing.T) {
+	e, c := volumeEnv(t)
+	perUser := c.ID + "/usr_a"
+	src, _, err := e.svc.ensureVolumeArea(e.ctx, perUser, "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pushed []string
+	e.svc.SetWorkloadContainerDocumentChangedHook(func(id string) { pushed = append(pushed, id) })
+	changed := len(e.changed)
+	area, err := e.svc.AdminNewVolumeArea(e.ctx, volumeAdmin, src.area.ID, "data-restored")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if area.OwnerKind != AreaOwnerWorkload || area.OwnerID != perUser || area.Scope != AreaScopeVolume || area.ScopeRef != "data-restored" ||
+		area.Mode != AreaModeExclusive || area.ID == src.area.ID || area.DeletedAt != nil {
+		t.Fatalf("new area %+v", area)
+	}
+	if len(e.changed) != changed+1 || e.changed[len(e.changed)-1] != area.StorageServerID || !slices.Equal(pushed, []string{"srv_wl"}) {
+		t.Fatalf("pushes: storage %v workload %v", e.changed[changed:], pushed)
+	}
+	// The name is the volume name rule's, and a live one is a conflict.
+	for _, bad := range []string{"", "Data", "a b", "-x", strings.Repeat("a", 64)} {
+		if _, err := e.svc.AdminNewVolumeArea(e.ctx, volumeAdmin, src.area.ID, bad); !errors.Is(err, ErrWorkloadVolumeInvalid) {
+			t.Errorf("name %q: %v, want ErrWorkloadVolumeInvalid", bad, err)
+		}
+	}
+	for _, taken := range []string{"data", "data-restored"} {
+		if _, err := e.svc.AdminNewVolumeArea(e.ctx, volumeAdmin, src.area.ID, taken); !errors.Is(err, ErrFilesConflict) {
+			t.Errorf("name %q: %v, want ErrFilesConflict", taken, err)
+		}
+	}
+	// The area is listed for the container, and discarding it takes it away.
+	refs, err := e.svc.WorkloadVolumeAreas(e.ctx, c.ID)
+	if err != nil || len(refs) != 2 {
+		t.Fatalf("volume areas %+v, %v", refs, err)
+	}
+	if err := e.svc.AdminDiscardVolumeArea(e.ctx, volumeAdmin, area.ID); err != nil {
+		t.Fatal(err)
+	}
+	if refs, _ := e.svc.WorkloadVolumeAreas(e.ctx, c.ID); len(refs) != 1 || refs[0].AreaID != src.area.ID {
+		t.Fatalf("after a discard %+v", refs)
+	}
+	if _, err := e.svc.AdminNewVolumeArea(e.ctx, volumeAdmin, area.ID, "again"); !errors.Is(err, ErrFilesNotFound) {
+		t.Fatalf("a discarded area as the source: %v", err)
+	}
+}
+
+func TestWorkloadVolumeHolder(t *testing.T) {
+	for _, c := range []struct {
+		holder string
+		want   bool
+	}{
+		{"srv_a/ctr_1", true},
+		{"srv_a/ctr_1/usr_1/0123456789abcdef01234567", false}, // another owner's
+		{"srv_b/ctr_1", false},
+		{"srv_a/ctr_10", false},
+		{"", false},
+	} {
+		if got := WorkloadVolumeHolder("srv_a", "ctr_1", c.holder); got != c.want {
+			t.Errorf("holder %q = %v, want %v", c.holder, got, c.want)
+		}
+	}
+	if !WorkloadVolumeHolder("srv_a", "ctr_1/usr_1", "srv_a/ctr_1/usr_1/0123456789abcdef01234567") || WorkloadVolumeHolder("srv_a", "ctr_1/usr_1", "srv_a/ctr_1") {
+		t.Fatal("a per_user owner's holder is server/container/user/key")
+	}
+}
+
+// A report that shows a container that ran no longer running runs the
+// instance-gone hook once; a container that is still running, was never
+// running, or a report that is only the first one does not.
+func TestInstanceGoneHookFiresOnTheTransition(t *testing.T) {
+	e := newAreaEnv(t)
+	var mu sync.Mutex
+	var got []string
+	fired := make(chan struct{}, 8)
+	e.svc.SetWorkloadInstanceGoneHook(func(server, container string) {
+		mu.Lock()
+		got = append(got, server+"/"+container)
+		mu.Unlock()
+		fired <- struct{}{}
+	})
+	report := func(states ...string) *WorkloadCaps {
+		caps := &WorkloadCaps{}
+		for i, st := range states {
+			if st != "" {
+				caps.Containers = append(caps.Containers, WorkloadContainerStatus{ID: fmt.Sprintf("ctr_%d", i), State: st})
+			}
+		}
+		return caps
+	}
+	e.svc.NoteWorkloadCaps("srv_1", report("running", "running", "stopped", "starting"))
+	e.svc.NoteWorkloadCaps("srv_1", report("running", "stopped", "stopped", "running")) // ctr_1 stopped
+	e.svc.NoteWorkloadCaps("srv_1", report("running", "stopped", "running", ""))        // ctr_3 not reported any more
+	for range 2 {
+		select {
+		case <-fired:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the hook did not run")
+		}
+	}
+	e.svc.NoteWorkloadCaps("srv_1", report("running", "stopped", "running", ""))
+	e.svc.NoteWorkloadCaps("srv_1", nil) // an agent that went offline reports nothing: not a loss
+	select {
+	case <-fired:
+		t.Fatal("the hook ran without a transition")
+	case <-time.After(100 * time.Millisecond):
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"srv_1/ctr_1", "srv_1/ctr_3"}) {
+		t.Fatalf("hook calls %v", got)
+	}
+}
+
+// The admin list names a volume area by its container and volume, never a
+// user's or chat's ref.
+func TestAdminAreaListNamesVolumeAreas(t *testing.T) {
+	e, c := volumeEnv(t)
+	if _, _, err := e.svc.ensureVolumeArea(e.ctx, c.ID+"/usr_a", "data"); err != nil {
+		t.Fatal(err)
+	}
+	user, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := e.svc.ListFileAreasAdmin(e.ctx, volumeAdmin)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list %+v, %v", list, err)
+	}
+	for _, a := range list {
+		switch a.OwnerKind {
+		case AreaOwnerWorkload:
+			if a.ScopeRef != "data" || a.OwnerName != "db/usr_a" || a.Scope != AreaScopeVolume {
+				t.Fatalf("volume area %+v", a)
+			}
+		case AreaOwnerUser:
+			if a.ID != user.ID || a.ScopeRef != "" {
+				t.Fatalf("user area %+v", a)
+			}
+		}
 	}
 }
