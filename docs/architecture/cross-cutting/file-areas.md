@@ -1000,14 +1000,17 @@ against `testdata/vectors.json`):
   the end of the pass that deletes it). A remote rename between spellings is applied, since the delete goes first.
   A path in the index is never a twin: an index an older agent (0.41.0) wrote can hold both spellings, and the copy
   keeps the one on disk when it opens and drops the other from the index without a delete push, so the next pull
-  skips it as a twin. A local entry without a base is never taken as the base of a remote path spelled differently:
-  its real name is read from its directory, the remote path is skipped and the local one is pushed under its own
-  name. Because the host folds case, a workload's write to the **skipped** spelling lands on the placed file and is
-  pushed as a change of it; and a local case-only rename (`a.txt` to `A.txt`) is pushed as a delete of the old
-  spelling plus a put of the new one (`TestCaseTwinSkippedOnFoldingHost`, `TestCaseTwinDirectories`,
-  `TestCaseTwinResolvedWhenOneGoes`, `TestCaseTwinDirectoryResolvedWhenOneGoes`,
-  `TestCaseRenameBetweenSpellingsRemotely`, `TestIndexedCaseTwinsFromAnOlderAgent`, `TestLocalCaseOnlyRename`,
-  `TestCaseTwinOfLocalFileIsNotItsBase`, `TestFoldsCaseProbeFailureLastsOneOpen`).
+  skips it as a twin (a spelling that is on disk as spelled is never dropped: two of them mean the host does not
+  fold, and all are kept). Children of a dropped directory spelling that are on disk under the kept spelling are
+  put once as new paths below it; nothing is deleted or overwritten. A local entry without a base is never taken as
+  the base of a remote path spelled differently: its real name is read from its directory, the remote path is
+  skipped and the local one is pushed under its own name. Because the host folds case, a workload's write to the
+  **skipped** spelling lands on the placed file and is pushed as a change of it; and a local case-only rename
+  (`a.txt` to `A.txt`) is pushed as a delete of the old spelling plus a put of the new one
+  (`TestCaseTwinSkippedOnFoldingHost`, `TestCaseTwinDirectories`, `TestCaseTwinResolvedWhenOneGoes`,
+  `TestCaseTwinDirectoryResolvedWhenOneGoes`, `TestCaseRenameBetweenSpellingsRemotely`,
+  `TestIndexedCaseTwinsFromAnOlderAgent`, `TestLocalCaseOnlyRename`, `TestCaseTwinOfLocalFileIsNotItsBase`,
+  `TestFoldsCaseProbeFailureLastsOneOpen`).
 - **Read-only copies never push** (0555 directories; the grace delete changes the mode first when it is not root, by directory descriptor like the engine's own chmod, so a link swapped in cannot redirect it).
 - **Sync state codes** reported per copy: `sync.storage_unavailable`, `sync.read_only`, `sync.quota_exceeded`,
   `sync.too_large`, `sync.stale` (a push that kept losing races, or a mark whose seq fell below a checkpoint

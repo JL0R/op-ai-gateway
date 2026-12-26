@@ -141,7 +141,9 @@ func (c *Copy) spelledAsIs(q string) (exists, asIs bool) {
 // spelling of a folded path that the index holds more than once except the
 // one on disk (the first in byte order when none is), and everything below
 // a dropped directory spelling. Nothing is pushed for them: the area keeps
-// them, and the next pull skips them as case twins.
+// them, and the next pull skips them as case twins. A spelling on disk as
+// spelled is never dropped: when two of a group are, the host does not fold
+// (a failed probe took it as folding) and the group is left as it is.
 func (c *Copy) dropIndexedTwins() {
 	if !c.foldsCase {
 		return
@@ -157,12 +159,21 @@ func (c *Copy) dropIndexedTwins() {
 			continue
 		}
 		slices.Sort(g)
-		keep := g[0]
+		var asIs []string
 		for _, q := range g {
 			if c.onDiskAsIs(q) {
-				keep = q
-				break
+				asIs = append(asIs, q)
 			}
+		}
+		if len(asIs) > 1 {
+			// Two spellings on disk as spelled: this host does not fold
+			// (a probe that failed took it as folding); drop nothing.
+			slog.Info("areasync: an indexed path is on disk in more than one spelling; the working tree does not fold case, all are kept")
+			continue
+		}
+		keep := g[0]
+		if len(asIs) == 1 {
+			keep = asIs[0]
 		}
 		for _, q := range g {
 			dropped[q] = q != keep

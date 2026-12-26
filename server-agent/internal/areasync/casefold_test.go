@@ -471,3 +471,44 @@ func TestLocalCaseOnlyRename(t *testing.T) {
 		t.Fatalf("indexed /A.txt, /a.txt = %v", got)
 	}
 }
+
+// On a case-sensitive host taken as folding (forced here; a probe that failed
+// twice does the same), an index that holds both spellings with both on disk
+// as spelled is left alone: the host does not fold, so nothing is dropped,
+// and a local edit of either spelling is pushed.
+func TestIndexedSpellingsBothOnDiskAreKept(t *testing.T) {
+	if hostFoldsCase(t) {
+		t.Skip("the host's file system folds case: it cannot hold both spellings")
+	}
+	st := newStore(t)
+	st.put(t, "/A.txt", []byte("upper"))
+	st.put(t, "/a.txt", []byte("lower"))
+	c, dir := openCopy(t, st, nil)
+	mustPull(t, c)
+	if got := indexed(c, "/A.txt", "/a.txt"); !slices.Equal(got, []bool{true, true}) {
+		t.Fatalf("indexed /A.txt, /a.txt = %v before the reopen", got)
+	}
+	testForceFoldsCase = true
+	t.Cleanup(func() { testForceFoldsCase = false })
+	c = reopenCopy(t, c, st, dir)
+	if !c.foldsCase {
+		t.Fatal("the reopened copy does not fold case")
+	}
+	if got := indexed(c, "/A.txt", "/a.txt"); !slices.Equal(got, []bool{true, true}) {
+		t.Fatalf("indexed /A.txt, /a.txt = %v, want both kept", got)
+	}
+	writeLocal(t, dir, "/a.txt", "lower edited")
+	writeLocal(t, dir, "/A.txt", "upper edited")
+	if res := mustPush(t, c); res.Pushed != 2 || res.Conflicts != 0 {
+		t.Fatalf("push = %+v, want both edits", res)
+	}
+	mustPull(t, c)
+	if s := c.State(); s.Skipped != 0 || s.PendingLocal != 0 {
+		t.Fatalf("state = %+v, want nothing skipped or pending", s)
+	}
+	for p, want := range map[string]string{"/A.txt": "upper edited", "/a.txt": "lower edited"} {
+		if got, ok := st.read(t, p); !ok || got != want {
+			t.Fatalf("area %s = %q, %v; want %q", p, got, ok, want)
+		}
+	}
+}
