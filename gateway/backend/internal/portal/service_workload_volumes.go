@@ -396,6 +396,7 @@ func (s *Service) documentVolumes(ctx context.Context, c routing.WorkloadContain
 			// keeps its working copy by it); the keys come back with the
 			// admin start, which pushes a new document anyway.
 			out[i].AreaID = va.area.ID
+			tc.noteChange(va.area.StorageServerID, didChange)
 			continue
 		}
 		targets, err := tc.targetsOf(ctx, va.area.StorageServerID, didChange)
@@ -448,35 +449,59 @@ func budgetVolumes(c routing.WorkloadContainer, perUser bool) []AgentWorkloadVol
 	return out
 }
 
+// volumeAreaIndex is the live volume areas of every workload container,
+// read once per document build: container id -> area ids.
+type volumeAreaIndex map[string][]string
+
+// readVolumeAreaIndex reads the volume areas of all workload owners (a
+// container's own and its users': owner "<container id>[/<user id>]"). It
+// returns nil when the areas are not usable (no file areas, the module or
+// the key off) or cannot be read: the document then lists no areas and the
+// agent keeps retained copies by age only. A read error is logged and does
+// not fail the document, so a server whose containers have no volume areas
+// never depends on the file-area store.
+func (s *Service) readVolumeAreaIndex(ctx context.Context) volumeAreaIndex {
+	if s.fileAreas == nil || s.areasReady(ctx) != nil {
+		return nil
+	}
+	areas, err := s.fileAreas.FileAreasByOwnerKind(ctx, AreaOwnerWorkload)
+	if err != nil {
+		slog.Warn("workload document: volume areas could not be read; no area list is sent", "error", err)
+		return nil
+	}
+	idx := volumeAreaIndex{}
+	for _, a := range areas {
+		if a.Scope != AreaScopeVolume {
+			continue
+		}
+		container, _, _ := strings.Cut(a.OwnerID, "/")
+		idx[container] = append(idx[container], a.ID)
+	}
+	for _, ids := range idx {
+		slices.Sort(ids)
+	}
+	return idx
+}
+
 // maxDocumentVolumeAreaIDs bounds a container entry's VolumeAreaIDs (about
 // 10 KiB): a container with more live volume areas (a per_user server with
 // many users) is sent without the list, and the agent keeps its retained
 // working copies by age only (volumeRetainMax there).
 const maxDocumentVolumeAreaIDs = 256
 
-// documentVolumeAreaIDs is the VolumeAreaIDs of container containerID: the
-// ids of its live volume areas (owner <container id> and
-// <container id>/<user id>), [] for none; nil when they are not listed (file
-// areas not usable, or more than maxDocumentVolumeAreaIDs).
-func (s *Service) documentVolumeAreaIDs(ctx context.Context, containerID string) (*[]string, error) {
-	if s.fileAreas == nil || s.areasReady(ctx) != nil {
-		return nil, nil
+// idsOf is the VolumeAreaIDs of container containerID: the ids of its live
+// volume areas, [] for none; nil when they are not listed (no index, or more
+// than maxDocumentVolumeAreaIDs).
+func (idx volumeAreaIndex) idsOf(containerID string) *[]string {
+	if idx == nil {
+		return nil
 	}
-	areas, err := s.fileAreas.FileAreasByOwnerTree(ctx, AreaOwnerWorkload, containerID)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, 0, len(areas))
-	for _, a := range areas {
-		if a.Scope == AreaScopeVolume {
-			ids = append(ids, a.ID)
-		}
-	}
+	ids := idx[containerID]
 	if len(ids) > maxDocumentVolumeAreaIDs {
-		return nil, nil
+		return nil
 	}
-	slices.Sort(ids)
-	return &ids, nil
+	out := append(make([]string, 0, len(ids)), ids...)
+	return &out
 }
 
 // budgetVolumeAreaIDs is a VolumeAreaIDs of n ids, for the document budget.

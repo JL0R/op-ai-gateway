@@ -1141,10 +1141,12 @@ unpushed changes, or the stage failed) and removes it otherwise. The marker is w
 synced, renamed and its directory synced. The copy is then kept past the grace
 period as long as the definition and its area stay in the workload document, and the next start (or another
 instance key of the same definition with the same area) moves it over and pushes it. Retention is **bounded**:
-the document's container entry lists `volume_area_ids` (also for a container whose volumes were all removed from
-the definition, while its areas live; omitted past 256 or without usable file areas, then the
-agent keeps by age only), and the agent deletes a retained directory whose area is no longer listed, whose
-definition left the document, or whose marker was last refreshed more than **7 days** ago, checked at every document, when a
+the document's container entry lists `volume_area_ids` for **every** container once file areas are usable (`[]`
+for none, also after all volumes were removed or the last area was discarded; omitted past 256, without usable
+file areas, or when the areas cannot be read, then the agent keeps by age only). The gateway reads all workload
+volume areas once per document and groups them by container, and a read error is logged and does not fail the
+document. The agent deletes a retained directory whose area is no longer listed, whose definition left the
+document, or whose marker was last refreshed more than **7 days** ago, checked at every document, when a
 definition is forgotten and hourly. The marker holds the generation of the newest `restored` mark the copy saw;
 at start a kept copy is dropped (warning log and volume problem `volume.retained_dropped`) only when the area
 has a `restored` mark with a **higher** generation, so a copy never undoes an admin restore, while a copy opened
@@ -1241,7 +1243,8 @@ its volumes). An agent keeps reporting a container removed from the document, wh
 - **Plaintext working copies.** A working copy on a workload server's disk is **plaintext** (a session's roots, a
   volume's files, a retained copy of up to 7 days) and its DEK is in the agent's memory while an instance needs
   it; a single-instance volume's DEK and bearer are also in the agent's on-disk document cache (sealed by an
-  agent-key subkey on the same host) unless the container is admin-stopped ([§18](#18-workload-volumes)). The areas directory should be owned by the agent and on an encrypted volume where that matters
+  agent-key subkey on the same host) unless the container is admin-stopped ([§18](#18-workload-volumes)). The
+  areas directory should be owned by the agent and on an encrypted volume where that matters
   ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
 - **A compaction holds the area lock** of the storage server for its segment rewrites, so appends and reads of
   that area wait; it runs at most hourly per area and rewrites only the segments that hold a truncation edge or

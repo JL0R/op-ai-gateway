@@ -133,6 +133,13 @@ func (s *SQLStore) FileAreasByOwnerTree(ctx context.Context, ownerKind, ownerID 
 		ownerKind, ownerID, len(prefix), prefix)
 }
 
+// FileAreasByOwnerKind lists the live areas of every owner of ownerKind (the
+// workload document reads all volume areas with one query).
+func (s *SQLStore) FileAreasByOwnerKind(ctx context.Context, ownerKind string) ([]FileArea, error) {
+	return s.fileAreas(ctx, `select `+fileAreaColumns+` from file_areas
+		where owner_kind = ? and deleted_at is null order by created_at, id`, ownerKind)
+}
+
 // FileAreasOnServer lists every area on a storage server, soft-deleted ones included.
 func (s *SQLStore) FileAreasOnServer(ctx context.Context, serverID string) ([]FileArea, error) {
 	return s.fileAreas(ctx, `select `+fileAreaColumns+` from file_areas

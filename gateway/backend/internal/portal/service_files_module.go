@@ -55,6 +55,8 @@ type FileAreaStore interface {
 	// FileAreasByOwnerTree lists the live areas of an owner and of the
 	// owners below it ("<owner id>/...").
 	FileAreasByOwnerTree(ctx context.Context, ownerKind, ownerID string) ([]store.FileArea, error)
+	// FileAreasByOwnerKind lists the live areas of every owner of a kind.
+	FileAreasByOwnerKind(ctx context.Context, ownerKind string) ([]store.FileArea, error)
 	AllFileAreas(ctx context.Context) ([]store.FileArea, error)
 	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
 	// UpdateFileAreaSettings applies an admin change of an area's quota

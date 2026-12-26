@@ -21,6 +21,7 @@ type fileAreaStore interface {
 	LiveFileAreaFor(ctx context.Context, ownerKind, ownerID, scope, scopeRef string) (FileArea, error)
 	FileAreasByOwner(ctx context.Context, ownerKind, ownerID string) ([]FileArea, error)
 	FileAreasByOwnerTree(ctx context.Context, ownerKind, ownerID string) ([]FileArea, error)
+	FileAreasByOwnerKind(ctx context.Context, ownerKind string) ([]FileArea, error)
 	FileAreasOnServer(ctx context.Context, serverID string) ([]FileArea, error)
 	AllFileAreas(ctx context.Context) ([]FileArea, error)
 	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
@@ -222,6 +223,15 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 	}
 	if tree, err := s.FileAreasByOwnerTree(ctx, "user", "c_1"); err != nil || tree == nil || len(tree) != 0 {
 		t.Fatalf("FileAreasByOwnerTree of another kind = %#v, %v; want empty non-nil", tree, err)
+	}
+
+	// The kind listing is every live area of the kind, whatever the owner.
+	kind, err := s.FileAreasByOwnerKind(ctx, "workload")
+	if err != nil || len(kind) != 5 || kind[0].ID != "far_t0" {
+		t.Fatalf("FileAreasByOwnerKind = %+v, %v; want the 5 live workload areas", kind, err)
+	}
+	if kind, err := s.FileAreasByOwnerKind(ctx, "nokind"); err != nil || kind == nil || len(kind) != 0 {
+		t.Fatalf("FileAreasByOwnerKind of an unused kind = %#v, %v; want empty non-nil", kind, err)
 	}
 
 	// Delete drops the row and its secret.

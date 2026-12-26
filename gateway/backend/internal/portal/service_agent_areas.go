@@ -300,6 +300,14 @@ func newAreaTargetCache(s *Service, workload routing.AIServer) *areaTargetCache 
 	return &areaTargetCache{s: s, workload: workload, changed: map[string]bool{}, targets: map[string][]AreaTargetDTO{}}
 }
 
+// noteChange records a change of serverID's grants without reading its targets
+// (a document entry that carries no keys still pushes the storage document).
+func (tc *areaTargetCache) noteChange(serverID string, didChange bool) {
+	if didChange {
+		tc.changed[serverID] = true
+	}
+}
+
 // targetsOf records a change of serverID's grants and returns the server's
 // targets.
 func (tc *areaTargetCache) targetsOf(ctx context.Context, serverID string, didChange bool) ([]AreaTargetDTO, error) {

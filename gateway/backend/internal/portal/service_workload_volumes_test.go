@@ -5,6 +5,7 @@ package portal
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -279,14 +280,28 @@ func TestDocumentVolumesNoKeysWhenForceStopped(t *testing.T) {
 	if v.AreaID != running.Volumes[0].AreaID || v.AreaID == "" || v.DEK != "" || v.Secret != "" || len(v.Targets) != 0 || v.LeaseHolder != "" {
 		t.Fatalf("a force-stopped volume entry: %+v", v)
 	}
-	// SpecHash covers the admin state, so compare the volume part only.
-	if volumesInHashJSON(t, got.Volumes) != volumesInHashJSON(t, running.Volumes) {
-		t.Fatal("stripping the keys changed the volume part of the spec hash")
-	}
-	stopped := running
-	stopped.Volumes = got.Volumes
-	if workloadSpecHash(stopped) != running.SpecHash {
+	if got.SpecHash != running.SpecHash || workloadSpecHash(got) != running.SpecHash {
 		t.Fatal("the spec hash moved when the keys were stripped")
+	}
+}
+
+// A keyless document for a container that gets its area now (a volume added
+// while it is admin-stopped) still notifies the storage server: the grant
+// was written, and the later admin start finds nothing changed to push.
+func TestKeylessDocumentNotifiesTheStorageServer(t *testing.T) {
+	e, c := volumeEnv(t)
+	c.AdminState = routing.WorkloadAdminForceStopped
+	before := len(e.changed)
+	got, err := e.svc.documentVolumes(e.ctx, c, false)
+	if err != nil || len(got) != 1 || got[0].AreaID == "" || got[0].DEK != "" {
+		t.Fatalf("keyless entry %+v, %v", got, err)
+	}
+	if len(e.changed) != before+1 || e.changed[len(e.changed)-1] != "srv_files" {
+		t.Fatalf("storage document pushes %v, want one more for srv_files", e.changed)
+	}
+	c.AdminState = routing.WorkloadAdminForceRunning
+	if _, err := e.svc.documentVolumes(e.ctx, c, false); err != nil || len(e.changed) != before+1 {
+		t.Fatalf("the start pushed again: %v, %v", e.changed, err)
 	}
 }
 
@@ -314,28 +329,21 @@ func TestDocumentVolumesKeysBackOnStart(t *testing.T) {
 		t.Fatalf("a force-running manual container: %+v, %v", got, err)
 	}
 	c.Mode, c.AdminState = routing.WorkloadModePinned, routing.WorkloadAdminForceStopped
-	if got, _ := e.svc.documentVolumes(e.ctx, c, false); got[0].DEK != "" {
-		t.Fatalf("force_stopped wins over a pinned mode: %+v", got)
+	got, err = e.svc.documentVolumes(e.ctx, c, false)
+	if err != nil || len(got) != 1 || got[0].DEK != "" {
+		t.Fatalf("force_stopped wins over a pinned mode: %+v, %v", got, err)
 	}
 	c.AdminState = ""
-	if got, _ := e.svc.documentVolumes(e.ctx, c, false); got[0].DEK == "" {
-		t.Fatalf("a reset admin state: %+v", got)
+	got, err = e.svc.documentVolumes(e.ctx, c, false)
+	if err != nil || len(got) != 1 || got[0].DEK == "" {
+		t.Fatalf("a reset admin state: %+v, %v", got, err)
 	}
-}
-
-func volumesInHashJSON(t *testing.T, vs []AgentWorkloadVolumeDTO) string {
-	t.Helper()
-	raw, err := json.Marshal(volumesInHash(vs))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(raw)
 }
 
 // A container whose volumes were all removed from its definition still
 // lists its live volume areas (a removed volume keeps its area), so the
-// agent drops a retained copy when the area goes; one that never had a
-// volume carries no list.
+// agent drops a retained copy when the area goes. The list is sent for every
+// container once the areas are usable: [] for one without a live volume area.
 func TestDocumentVolumeAreaIDsAfterAllVolumesRemoved(t *testing.T) {
 	e, c := volumeEnv(t)
 	with, err := e.svc.agentWorkloadContainer(e.ctx, c)
@@ -351,8 +359,33 @@ func TestDocumentVolumeAreaIDsAfterAllVolumesRemoved(t *testing.T) {
 		t.Fatal("the area list moved the spec hash")
 	}
 	c.ID = "ctr_fedcba9876543210fedcba9876543210"
-	if never, err := e.svc.agentWorkloadContainer(e.ctx, c); err != nil || never.VolumeAreaIDs != nil {
+	if never, err := e.svc.agentWorkloadContainer(e.ctx, c); err != nil || never.VolumeAreaIDs == nil || len(*never.VolumeAreaIDs) != 0 {
 		t.Fatalf("a container that never had a volume: %v, %v", never.VolumeAreaIDs, err)
+	}
+	// The budget counts the same list: an entry without volume areas
+	// carries [], one with a live area at least that one.
+	b, err := e.svc.budgetContainerEntry(e.ctx, c, nil, "", e.svc.readVolumeAreaIndex(e.ctx))
+	if err != nil || b.VolumeAreaIDs == nil || len(*b.VolumeAreaIDs) != 0 {
+		t.Fatalf("budget entry without areas: %v, %v", b.VolumeAreaIDs, err)
+	}
+}
+
+// failingAreaKindStore fails the one read the document makes of all volume
+// areas.
+type failingAreaKindStore struct{ FileAreaStore }
+
+func (failingAreaKindStore) FileAreasByOwnerKind(context.Context, string) ([]store.FileArea, error) {
+	return nil, errors.New("read failed")
+}
+
+// A file-areas read error never fails the workload document: no area list is
+// sent (the agent keeps retained copies by age only), the rest is intact.
+func TestDocumentSurvivesAVolumeAreaReadError(t *testing.T) {
+	e, c := volumeEnv(t)
+	e.svc.fileAreas = failingAreaKindStore{e.svc.fileAreas}
+	entry, err := e.svc.agentWorkloadContainer(e.ctx, c)
+	if err != nil || entry.VolumeAreaIDs != nil || len(entry.Volumes) != 1 {
+		t.Fatalf("entry %+v, %v", entry, err)
 	}
 }
 
@@ -661,7 +694,7 @@ func TestBudgetCountsPerUserVolumesAsSettings(t *testing.T) {
 	e, c := volumeEnv(t)
 	entry := func() AgentWorkloadContainerDTO {
 		t.Helper()
-		got, err := e.svc.budgetContainerEntry(e.ctx, c, nil, "")
+		got, err := e.svc.budgetContainerEntry(e.ctx, c, nil, "", e.svc.readVolumeAreaIndex(e.ctx))
 		if err != nil {
 			t.Fatal(err)
 		}

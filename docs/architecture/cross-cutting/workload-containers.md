@@ -228,7 +228,7 @@ whole document each time:
   what it was given.
 - **`volumes`** ([§13](#13-persistent-volumes)) are listed per container: the settings, and for a single-instance
   container whose volumes can run also the area id, its DEK and secret, the storage targets, the relay URL and the
-  lease holder, plus `volume_area_ids` (also once all volumes were removed, while areas live). An admin-stopped
+  lease holder, plus `volume_area_ids` (every container, also once all volumes were removed). An admin-stopped
   container (`force_stopped`, or `manual` without `force_running`) carries the area id only: no DEK, secret,
   targets or lease holder, so the keys are not in the agent's on-disk document cache for it; the start brings them
   back with the new document. The document is `Cache-Control: no-store` like the secrets it carries.
@@ -1085,7 +1085,7 @@ instance receives its area entries in `X-OP-Instance-Areas` (`kind: "volume"`, `
 `pre_snapshot`, `mount_path`, `lease_holder`, mode `interval`, writer `volume <name>`) when the router asks
 (`instance_env_required`), built by `WorkloadInstanceVolumes` for the user of the call. The same entry carries
 `volume_area_ids` (the sorted live volume area ids of the container, owners `<container id>` and
-`<container id>/<user id>`; omitted past 256 or when file areas are unusable). The **spec hash** covers the volume
+`<container id>/<user id>`; sent for every container once file areas are usable, `[]` for none; omitted past 256 or when file areas are unusable or unreadable). The **spec hash** covers the volume
 settings and each `area_id`, **not** the keys, targets or lease holder, so rotating a secret or moving a storage
 server does not recreate the container. The gateway pushes the document when it creates a user's volume area and
 when the sweep soft-deletes a workload volume area, and the document budget reserves 256 ids for a per-user definition
