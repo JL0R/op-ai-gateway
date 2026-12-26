@@ -76,6 +76,29 @@ func TestApprovalWaitSecondsRange(t *testing.T) {
 	}
 }
 
+// TestAgentTemplateSyncSettings: the area sync settings default to auto, 30 s,
+// 1000:1000 and no state directory, and an explicit value (root's 0 included)
+// is stored and survives an update that leaves the pointers unset as defaults.
+func TestAgentTemplateSyncSettings(t *testing.T) {
+	x := newAgentTemplateFixture(t)
+	dto := x.create(t, x.wlCM, x.input("sync-default"))
+	if dto.SyncMode != routing.AgentSyncAuto || dto.SyncIntervalSeconds != 30 || dto.WorkspaceUID != 1000 || dto.WorkspaceGID != 1000 || dto.StateDir != "" {
+		t.Fatalf("defaults = %q %d %d %d %q", dto.SyncMode, dto.SyncIntervalSeconds, dto.WorkspaceUID, dto.WorkspaceGID, dto.StateDir)
+	}
+	in := x.input("sync-set")
+	zero, gid := 0, 1002
+	in.SyncMode, in.SyncIntervalSeconds, in.WorkspaceUID, in.WorkspaceGID, in.StateDir = routing.AgentSyncStartEnd, 60, &zero, &gid, " /home/node/.codex "
+	dto = x.create(t, x.wlCM, in)
+	if dto.SyncMode != routing.AgentSyncStartEnd || dto.SyncIntervalSeconds != 60 || dto.WorkspaceUID != 0 || dto.WorkspaceGID != 1002 || dto.StateDir != "/home/node/.codex" {
+		t.Fatalf("stored = %q %d %d %d %q", dto.SyncMode, dto.SyncIntervalSeconds, dto.WorkspaceUID, dto.WorkspaceGID, dto.StateDir)
+	}
+	// The update body of the DTO keeps every value.
+	upd, err := x.s.UpdateAgentTemplate(x.ctx, x.wlCM, dto.ID, dto.Input())
+	if err != nil || upd.SyncMode != routing.AgentSyncStartEnd || upd.WorkspaceUID != 0 || upd.WorkspaceGID != 1002 || upd.StateDir != "/home/node/.codex" {
+		t.Fatalf("update = %+v, %v", upd, err)
+	}
+}
+
 func TestCreateAgentTemplateCreatesAgentContainer(t *testing.T) {
 	x := newAgentTemplateFixture(t)
 	in := x.input("codex")
@@ -138,6 +161,16 @@ func TestAgentTemplateValidation(t *testing.T) {
 		"max session short":   {func(in *AgentTemplateInput) { in.MaxSessionSeconds = 10 }, ErrAgentTimeoutInvalid},
 		"approval wait low":   {func(in *AgentTemplateInput) { in.ApprovalWaitSeconds = 59 }, ErrAgentTimeoutInvalid},
 		"approval unknown":    {func(in *AgentTemplateInput) { in.Approval = "always" }, ErrAgentApprovalInvalid},
+		"sync mode unknown":   {func(in *AgentTemplateInput) { in.SyncMode = "sometimes" }, ErrAgentSyncInvalid},
+		"sync interval low":   {func(in *AgentTemplateInput) { in.SyncIntervalSeconds = 4 }, ErrAgentSyncInvalid},
+		"sync interval high":  {func(in *AgentTemplateInput) { in.SyncIntervalSeconds = 86401 }, ErrAgentSyncInvalid},
+		"workspace uid < 0":   {func(in *AgentTemplateInput) { v := -1; in.WorkspaceUID = &v }, ErrAgentSyncInvalid},
+		"workspace gid < 0":   {func(in *AgentTemplateInput) { v := -1; in.WorkspaceGID = &v }, ErrAgentSyncInvalid},
+		"state dir relative":  {func(in *AgentTemplateInput) { in.StateDir = "home/node" }, ErrAgentSyncInvalid},
+		"state dir climbs":    {func(in *AgentTemplateInput) { in.StateDir = "/home/../etc" }, ErrAgentSyncInvalid},
+		"state dir root":      {func(in *AgentTemplateInput) { in.StateDir = "/" }, ErrAgentSyncInvalid},
+		"state dir workspace": {func(in *AgentTemplateInput) { in.StateDir = "/workspace/.codex" }, ErrAgentSyncInvalid},
+		"state dir proc":      {func(in *AgentTemplateInput) { in.StateDir = "/proc" }, ErrAgentSyncInvalid},
 		"image not pinned":    {func(in *AgentTemplateInput) { in.Image = "nginx:1" }, ErrContainerImageDigestRequired},
 		"reserved env":        {func(in *AgentTemplateInput) { in.Env = map[string]string{"OP_RUN_TOKEN": "x"} }, ErrContainerEnvInvalid},
 		"unknown server":      {func(in *AgentTemplateInput) { in.ServerID = "srv_ghost" }, ErrServerNotFound},

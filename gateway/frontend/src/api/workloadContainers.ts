@@ -12,7 +12,7 @@ import type { PortalServer } from './servers';
 
 export type WorkloadContainerMode = 'on_demand' | 'pinned' | 'manual';
 // generic (the default) or mcp: a container an MCP server runs in.
-export type WorkloadContainerType = 'generic' | 'mcp';
+export type WorkloadContainerType = 'generic' | 'mcp' | 'agent';
 export type WorkloadContainerAdminState = '' | 'force_running' | 'force_stopped';
 
 // The agent's runtime states.
@@ -58,6 +58,18 @@ export const WORKLOAD_CONTAINER_STATES: readonly WorkloadContainerState[] = [
 ];
 
 // Mirrors portal.WorkloadContainerDTO (internal/portal/service_workload_containers.go).
+// One persistent volume of a container (portal.WorkloadVolumeDTO): an exclusive
+// file area mounted at mount_path, snapshotted every sync_interval_seconds
+// (10 to 86400). pause stops the container for the copy so every snapshot is
+// consistent; pre_snapshot is an argv run in the container before it (a dump).
+export type WorkloadVolume = {
+  name: string;
+  mount_path: string;
+  pause: boolean;
+  pre_snapshot: string[];
+  sync_interval_seconds: number;
+};
+
 export type WorkloadContainer = {
   id: string;
   slug: string;
@@ -88,6 +100,7 @@ export type WorkloadContainer = {
   exit_code?: number;
   memory_bytes: number;
   resource_group_ids: string[];
+  volumes?: WorkloadVolume[];
   created_at: string;
   updated_at: string;
 };
@@ -111,6 +124,9 @@ export type WorkloadContainerRequest = {
   registry_auth?: string | null;
   // Omitted keeps the stored type on update (generic on create).
   workload_type?: WorkloadContainerType;
+  // Omitted keeps the stored volumes on update (none on create); [] removes
+  // them (their areas stay).
+  volumes?: WorkloadVolume[];
 };
 
 export type WorkloadContainerEnergyDay = {

@@ -34,7 +34,7 @@ type filesLoopDeps struct {
 	// areas lists the live areas, compact compacts one of them and mark
 	// records a finished compaction.
 	areas   func(ctx context.Context) ([]store.FileArea, error)
-	compact func(ctx context.Context, areaID string, now time.Time) (areas.CompactResult, error)
+	compact func(ctx context.Context, areaID string, now time.Time, r areas.Retention) (areas.CompactResult, error)
 	mark    func(ctx context.Context, areaID string, at time.Time) error
 	now     func() time.Time
 	log     *slog.Logger
@@ -57,7 +57,7 @@ func compactionDue(a *store.FileArea, now time.Time) bool {
 
 // filesLoopPass is one hourly pass: the orphan and soft-delete sweep (with
 // the purge of areas past their window), then the compaction of every due
-// area. It does nothing while the files module is off. Logs carry area ids
+// area with the area's own retention. It does nothing while the files module is off. Logs carry area ids
 // and counts only: never an area's name, a chat or group title, or a path.
 func filesLoopPass(ctx context.Context, d filesLoopDeps) {
 	if d.module(ctx) != nil {
@@ -80,7 +80,7 @@ func filesLoopPass(ctx context.Context, d filesLoopDeps) {
 		if !compactionDue(a, now) {
 			continue
 		}
-		res, err := d.compact(ctx, a.ID, now)
+		res, err := d.compact(ctx, a.ID, now, gateway.FileAreaRetention(*a))
 		if err != nil {
 			d.log.Warn("file area compaction failed", "component", filesLoopLogComponent, "area_id", a.ID, "error", err)
 			continue
@@ -109,12 +109,12 @@ func startFilesLoop(srv *gateway.Server) context.CancelFunc {
 		sweep:  srv.Portal.SweepFileAreas,
 		purge:  srv.PurgeFileArea,
 		areas:  srv.Portal.LiveFileAreas,
-		compact: func(ctx context.Context, areaID string, now time.Time) (areas.CompactResult, error) {
-			return srv.Areas.Compact(ctx, areaID, now, areas.DefaultRetention)
-		},
-		mark: srv.Portal.MarkFileAreaCompacted,
-		now:  func() time.Time { return time.Now().UTC() },
-		log:  slog.Default(),
+		// Compaction and purge run as the system (gateway.Server wraps
+		// the system caller); nothing else does.
+		compact: srv.CompactFileArea,
+		mark:    srv.Portal.MarkFileAreaCompacted,
+		now:     func() time.Time { return time.Now().UTC() },
+		log:     slog.Default(),
 	}
 	return startLoop(loopOpts{
 		Interval: func() time.Duration { return filesLoopInterval },

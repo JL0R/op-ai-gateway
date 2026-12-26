@@ -19,6 +19,7 @@ import (
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -527,9 +528,15 @@ func (r *ChatRun) buffered() (reasoning, content string) {
 	return r.reasoning.String(), r.content.String()
 }
 
+// chatRunRegistry holds the text, image, speech, transcription and voice runs.
+// It is keyed by chat id (chat ids are globally unique): one run per chat at a
+// time, whoever starts it, so in a shared project chat the members take turns
+// (a second start is ErrRunAlreadyActive for every member). The per-user cap
+// counts the runs a user started. A run's UserID is the member who started it.
 type chatRunRegistry struct {
 	mu         sync.Mutex
-	byUser     map[string]map[string]*ChatRun
+	byChat     map[string]*ChatRun
+	perUser    map[string]int
 	byID       map[string]*ChatRun
 	maxPerUser int
 }
@@ -538,7 +545,7 @@ func NewChatRunRegistry(maxPerUser int) *chatRunRegistry {
 	if maxPerUser <= 0 {
 		maxPerUser = 5
 	}
-	return &chatRunRegistry{byUser: map[string]map[string]*ChatRun{}, byID: map[string]*ChatRun{}, maxPerUser: maxPerUser}
+	return &chatRunRegistry{byChat: map[string]*ChatRun{}, perUser: map[string]int{}, byID: map[string]*ChatRun{}, maxPerUser: maxPerUser}
 }
 
 // start registers a running placeholder (used by tests); production uses
@@ -547,57 +554,56 @@ func (reg *chatRunRegistry) start(userID, chatID string) (*ChatRun, error) {
 	return reg.add(userID, chatID, func() { /* no-op: test-only placeholder, no real cancel to run */ })
 }
 
+// add registers userID's run in chatID: ErrRunAlreadyActive while the chat has
+// one (anyone's), ErrTooManyRuns once the user runs maxPerUser.
 func (reg *chatRunRegistry) add(userID, chatID string, cancel func()) (*ChatRun, error) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	chats := reg.byUser[userID]
-	if chats == nil {
-		chats = map[string]*ChatRun{}
-		reg.byUser[userID] = chats
-	}
-	if _, ok := chats[chatID]; ok {
+	if _, ok := reg.byChat[chatID]; ok {
 		return nil, ErrRunAlreadyActive
 	}
-	if len(chats) >= reg.maxPerUser {
+	if reg.perUser[userID] >= reg.maxPerUser {
 		return nil, ErrTooManyRuns
 	}
 	run := newChatRun("run_"+compactHex(16), chatID, userID, cancel)
-	chats[chatID] = run
+	reg.byChat[chatID] = run
+	reg.perUser[userID]++
 	reg.byID[run.ID] = run
 	return run, nil
 }
 
-func (reg *chatRunRegistry) Get(userID, chatID string) *ChatRun {
+// Get is the chat's live run (whoever started it), or nil. The caller decides
+// whether its principal may see it.
+func (reg *chatRunRegistry) Get(chatID string) *ChatRun {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	return reg.byUser[userID][chatID]
+	return reg.byChat[chatID]
 }
 
-func (reg *chatRunRegistry) GetByID(userID, runID string) *ChatRun {
+// GetByID is a run by id, live or terminal within its eviction grace, whoever
+// started it; nil when unknown. The caller decides whether its principal may
+// see it.
+func (reg *chatRunRegistry) GetByID(runID string) *ChatRun {
 	if reg == nil { // a Server without the text executor has no text runs
 		return nil
 	}
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	run := reg.byID[runID]
-	if run == nil || run.UserID != userID {
-		return nil
-	}
-	return run
+	return reg.byID[runID]
 }
 
-// ActiveForUser returns the user's runs that are CURRENTLY running. A terminal
-// run lingering in the registry for its eviction grace period (runEvictionDelay)
-// is NOT active and must be excluded — otherwise a reopened browser would
-// resubscribe to a finished run and fabricate a chat buffer from an empty base
-// (see ChatStore bootstrap). The candidates are snapshotted under the registry
-// lock, which is then released BEFORE reading each run's status via its own
-// mutex, so reg.mu and a run's mu are never held at the same time (no lock-order
-// inversion / deadlock).
-func (reg *chatRunRegistry) ActiveForUser(userID string) []*ChatRun {
+// Active returns every run that is CURRENTLY running, for the caller to filter
+// by what its principal may read. A terminal run lingering in the registry for
+// its eviction grace period (runEvictionDelay) is NOT active and must be
+// excluded — otherwise a reopened browser would resubscribe to a finished run
+// and fabricate a chat buffer from an empty base (see ChatStore bootstrap). The
+// candidates are snapshotted under the registry lock, which is then released
+// BEFORE reading each run's status via its own mutex, so reg.mu and a run's mu
+// are never held at the same time (no lock-order inversion / deadlock).
+func (reg *chatRunRegistry) Active() []*ChatRun {
 	reg.mu.Lock()
-	candidates := make([]*ChatRun, 0, len(reg.byUser[userID]))
-	for _, r := range reg.byUser[userID] {
+	candidates := make([]*ChatRun, 0, len(reg.byChat))
+	for _, r := range reg.byChat {
 		candidates = append(candidates, r)
 	}
 	reg.mu.Unlock()
@@ -611,56 +617,61 @@ func (reg *chatRunRegistry) ActiveForUser(userID string) []*ChatRun {
 	return out
 }
 
-// retire unlinks a run from byUser — freeing its per-chat slot AND the per-user
-// cap count — the instant it goes terminal, while KEEPING it in byID so
-// GetByID still serves a late subscriber the terminal snapshot until the
+// ActiveForUser is Active narrowed to the runs userID started.
+func (reg *chatRunRegistry) ActiveForUser(userID string) []*ChatRun {
+	return slices.DeleteFunc(reg.Active(), func(r *ChatRun) bool { return r.UserID != userID })
+}
+
+// retire unlinks a run from byChat — freeing its chat slot AND its starter's
+// per-user cap count — the instant it goes terminal, while KEEPING it in byID
+// so GetByID still serves a late subscriber the terminal snapshot until the
 // eviction-delay remove() drops it entirely. Without this, a finished run would
-// linger in byUser for runEvictionDelay (30s), wrongly rejecting the chat's next
-// turn as already-active (409) and counting against the per-user cap (429).
-// Called from Server.finishRun on every terminal path.
+// linger for runEvictionDelay (30s), wrongly rejecting the chat's next turn as
+// already-active (409) and counting against the per-user cap (429). Called
+// from Server.finishRun on every terminal path.
 //
 // Only reads the run's IMMUTABLE identity fields (UserID/ChatID) under reg.mu —
 // never a run.mu-guarded field — so reg.mu and a run's mu are never held at once
 // (no lock-order inversion). Idempotent, and guarded like remove so a NEWER run
-// that reused the same chat slot is not unlinked: unlink byUser only if it still
+// that reused the same chat slot is not unlinked: unlink only if the slot still
 // points to THIS run.
 func (reg *chatRunRegistry) retire(run *ChatRun) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	if chats := reg.byUser[run.UserID]; chats != nil {
-		if chats[run.ChatID] == run {
-			delete(chats, run.ChatID)
-		}
-		if len(chats) == 0 {
-			delete(reg.byUser, run.UserID)
-		}
+	reg.unlinkLocked(run)
+}
+
+// unlinkLocked frees run's chat slot and cap count when the slot is still
+// run's. reg.mu must be held.
+func (reg *chatRunRegistry) unlinkLocked(run *ChatRun) {
+	if reg.byChat[run.ChatID] != run {
+		return
+	}
+	delete(reg.byChat, run.ChatID)
+	if reg.perUser[run.UserID] <= 1 {
+		delete(reg.perUser, run.UserID)
+	} else {
+		reg.perUser[run.UserID]--
 	}
 }
 
 // remove drops a run from the active maps (called after eviction delay). It is
-// idempotent w.r.t. a run already retired from byUser (the guards below only act
-// when the maps still point to THIS run), so a newer run that reused the same
-// chat slot or run id is never disturbed.
+// idempotent w.r.t. a run already retired (the guards only act when the maps
+// still point to THIS run), so a newer run that reused the same chat slot or
+// run id is never disturbed.
 func (reg *chatRunRegistry) remove(run *ChatRun) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	if chats := reg.byUser[run.UserID]; chats != nil {
-		if chats[run.ChatID] == run {
-			delete(chats, run.ChatID)
-		}
-		if len(chats) == 0 {
-			delete(reg.byUser, run.UserID)
-		}
-	}
+	reg.unlinkLocked(run)
 	if reg.byID[run.ID] == run {
 		delete(reg.byID, run.ID)
 	}
 }
 
-// cancelChat cancels the active run (if any) for a chat and returns whether one
+// cancelChat cancels the chat's active run (if any) and returns whether one
 // was canceled.
-func (reg *chatRunRegistry) cancelChat(userID, chatID string) bool {
-	run := reg.Get(userID, chatID)
+func (reg *chatRunRegistry) cancelChat(chatID string) bool {
+	run := reg.Get(chatID)
 	if run == nil {
 		return false
 	}

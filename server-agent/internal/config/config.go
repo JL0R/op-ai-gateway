@@ -331,6 +331,16 @@ type Config struct {
 	// WorkloadDockerMemoryReserveMB is the host memory in MiB kept free when
 	// admitting a container (default 1024, minimum 0).
 	WorkloadDockerMemoryReserveMB int
+	// WorkloadAreasDir is the optional absolute directory of the agent
+	// instances' area working copies (<dir>/<instance id>/<area id>/work,
+	// bind-mounted into the instance under /workspace). Setting it makes this
+	// agent sync file areas for agent sessions (feature area_sync); without
+	// it agent sessions run without areas. File or environment only.
+	WorkloadAreasDir string
+	// WorkloadAreaGraceSeconds is how long a stopped instance's working
+	// copies stay on disk before they are deleted (default 3600, minimum 0):
+	// the same instance coming back within it reuses them.
+	WorkloadAreaGraceSeconds int
 	// InstallAllowScripts is the operator's opt-in for install scripts: a
 	// binary package whose op-package.json names one is installed only while
 	// it is on, and the script then runs at the package's final path (never
@@ -670,6 +680,8 @@ type fileConfig struct {
 	WorkloadDockerMaxContainers      *int     `json:"workload_docker_max_containers"`
 	WorkloadRouterBind               string   `json:"workload_router_bind"`
 	WorkloadDockerMemoryReserveMB    *int     `json:"workload_docker_memory_reserve_mb"`
+	WorkloadAreasDir                 string   `json:"workload_areas_dir"`
+	WorkloadAreaGraceSeconds         *int     `json:"workload_area_grace_seconds"`
 	// InstallAllowScripts: a pointer bool so env > file > default works.
 	InstallAllowScripts *bool `json:"install_allow_scripts"`
 	// InstallDedupHardlinks: a pointer bool for the same reason.
@@ -855,6 +867,8 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		WorkloadDockerMaxContainers:      resolveOptInt(getenv("OP_AGENT_WORKLOAD_DOCKER_MAX_CONTAINERS"), file.WorkloadDockerMaxContainers, DefaultWorkloadDockerMaxContainers),
 		WorkloadRouterBind:               resolveTrimmed(getenv("OP_AGENT_WORKLOAD_ROUTER_BIND"), file.WorkloadRouterBind),
 		WorkloadDockerMemoryReserveMB:    resolveOptInt(getenv("OP_AGENT_WORKLOAD_DOCKER_MEMORY_RESERVE_MB"), file.WorkloadDockerMemoryReserveMB, DefaultWorkloadDockerMemoryReserveMB),
+		WorkloadAreasDir:                 resolveTrimmed(getenv("OP_AGENT_WORKLOAD_AREAS_DIR"), file.WorkloadAreasDir),
+		WorkloadAreaGraceSeconds:         resolveOptInt(getenv("OP_AGENT_WORKLOAD_AREA_GRACE_SECONDS"), file.WorkloadAreaGraceSeconds, DefaultWorkloadAreaGraceSeconds),
 		StorageBinariesDir:               resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
 		StorageModelsDir:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
 		StorageAreasDir:                  resolveTrimmed(getenv("OP_AGENT_STORAGE_AREAS_DIR"), file.StorageAreasDir),
@@ -1520,6 +1534,7 @@ func stripJSONLineComments(data []byte) []byte {
 const (
 	DefaultWorkloadDockerMaxContainers   = 8
 	DefaultWorkloadDockerMemoryReserveMB = 1024
+	DefaultWorkloadAreaGraceSeconds      = 3600
 )
 
 // Defaults of the storage-server settings.
@@ -1763,12 +1778,15 @@ func (c Config) DiskDirs() []DiskDir {
 // even inside the outer's .staging, which the outer's sweep removes. The
 // mirror dir is a role of its own with one dir: the mirror store owns its
 // whole tree, so it must not equal or nest with any storage or install dir.
+// The workload areas dir is one too: agent instances write their working
+// copies there, so it must stay apart from every other managed tree.
 func (c Config) validateDirOverlap() error {
 	type dir struct{ key, value, role string }
 	dirs := []dir{
 		{"storage_binaries_dir", c.StorageBinariesDir, "storage"},
 		{"storage_models_dir", c.StorageModelsDir, "storage"},
 		{"storage_areas_dir", c.StorageAreasDir, "areas"},
+		{"workload_areas_dir", c.WorkloadAreasDir, "workload_areas"},
 		{"install_binaries_dir", c.InstallBinariesDir, "install"},
 		{"install_models_dir", c.InstallModelsDir, "install"},
 		{"mirror_dir", c.MirrorDir, "mirror"},
@@ -1809,6 +1827,7 @@ func (c Config) validateLedgerPath() error {
 		{"storage_binaries_dir", c.StorageBinariesDir},
 		{"storage_models_dir", c.StorageModelsDir},
 		{"storage_areas_dir", c.StorageAreasDir},
+		{"workload_areas_dir", c.WorkloadAreasDir},
 		{"mirror_dir", c.MirrorDir},
 	} {
 		if d.value != "" && dirWithin(ledger, normalizeDir(d.value)) {
@@ -1859,6 +1878,7 @@ func (c Config) Validate() error {
 		{"storage_binaries_dir", c.StorageBinariesDir},
 		{"storage_models_dir", c.StorageModelsDir},
 		{"storage_areas_dir", c.StorageAreasDir},
+		{"workload_areas_dir", c.WorkloadAreasDir},
 		{"install_binaries_dir", c.InstallBinariesDir},
 		{"install_models_dir", c.InstallModelsDir},
 		{"mirror_dir", c.MirrorDir},
@@ -1889,6 +1909,9 @@ func (c Config) Validate() error {
 	}
 	if c.WorkloadDockerMemoryReserveMB < 0 {
 		return fmt.Errorf("workload_docker_memory_reserve_mb must not be negative, got %d", c.WorkloadDockerMemoryReserveMB)
+	}
+	if c.WorkloadAreaGraceSeconds < 0 {
+		return fmt.Errorf("workload_area_grace_seconds must not be negative, got %d", c.WorkloadAreaGraceSeconds)
 	}
 	if c.MirrorConfigured() && c.StorageBinariesDir == "" && c.StorageModelsDir == "" {
 		return fmt.Errorf("mirror_dir needs storage_binaries_dir or storage_models_dir (storage_areas_dir alone does not serve a mirror): the mirror is served by the storage server")

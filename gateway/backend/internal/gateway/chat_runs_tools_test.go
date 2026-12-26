@@ -522,7 +522,7 @@ func TestChatApprovalEndsRun(t *testing.T) {
 		t.Fatalf("pending = %v, calls = %+v", ids, calls)
 	}
 	// The slot is free: the per-user count is back and the chat is not active.
-	if e.srv.ChatRuns.Get("usr_dev", e.chatID) != nil || len(e.srv.ChatRuns.ActiveForUser("usr_dev")) != 0 {
+	if e.srv.ChatRuns.Get(e.chatID) != nil || len(e.srv.ChatRuns.ActiveForUser("usr_dev")) != 0 {
 		t.Fatal("the run still holds its slot")
 	}
 	list, err := e.srv.Portal.ListChats(context.Background(), e.owner)
@@ -760,7 +760,7 @@ func TestChatToolCanceledCall(t *testing.T) {
 		return provider.Response{ToolCalls: toolCallsOf("ws_web_search", "ws_web_search")}
 	})
 	e.builtin.onCall = func(ctx context.Context, _, _ string) {
-		e.srv.ChatRuns.Get("usr_dev", e.chatID).cancelContext()
+		e.srv.ChatRuns.Get(e.chatID).cancelContext()
 		<-ctx.Done()
 	}
 	run, events := e.runCollecting(t, toolRunPrep(e.ws.ID))

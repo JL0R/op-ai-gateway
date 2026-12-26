@@ -128,12 +128,13 @@ func (e mcpInstanceEnv) McpInstanceEnv(ctx context.Context, user auth.Token, srv
 
 // mcpRemoteOptions turns on container MCP servers in the MCP core: the router
 // access above, the per-server JWT minter, the users' instance environments
-// and the server lookup for the list made when a server changes.
+// and volumes, and the server lookup for the list made when a server changes.
 func (s *Server) mcpRemoteOptions(routes routing.Store, minter *mcpMinter) *mcpgw.RemoteOptions {
 	return &mcpgw.RemoteOptions{
-		Router: mcpRouterAccess{s: s},
-		Minter: minter,
-		Env:    mcpInstanceEnv{p: s.Portal},
-		Lookup: routes.McpServer,
+		Router:  mcpRouterAccess{s: s},
+		Minter:  minter,
+		Env:     mcpInstanceEnv{p: s.Portal},
+		Volumes: s.Portal,
+		Lookup:  routes.McpServer,
 	}
 }

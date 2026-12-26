@@ -5,7 +5,10 @@ package routing
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"strconv"
 	"time"
 )
 
@@ -178,4 +181,23 @@ type McpServerStore interface {
 	// PruneExpiredMcpImages deletes the images whose expires_at is before now
 	// and returns how many.
 	PruneExpiredMcpImages(ctx context.Context, now time.Time) (int64, error)
+}
+
+// McpInstanceKeyLen is the length of a per-user instance key in hex digits.
+const McpInstanceKeyLen = 24
+
+// McpInstanceKey addresses a user's instance of a per-user container server:
+// hex(sha256(containerID "|" userID "|" credVersion "|" identityHash))[:24].
+// A credentials or identity change gives a new key. The MCP core addresses
+// instances by it (mcpgw.InstanceKey) and the portal keys a per-user
+// instance's volumes by it, so both must compute it alike.
+func McpInstanceKey(containerID, userID string, credVersion int, identityHash string) string {
+	return InstanceKeyOf(containerID, userID, strconv.Itoa(credVersion), identityHash)
+}
+
+// InstanceKeyOf is the instance key hash with version in the credentials
+// version position (an agent session puts "session:<id>" there).
+func InstanceKeyOf(containerID, userID, version, identityHash string) string {
+	sum := sha256.Sum256([]byte(containerID + "|" + userID + "|" + version + "|" + identityHash))
+	return hex.EncodeToString(sum[:])[:McpInstanceKeyLen]
 }

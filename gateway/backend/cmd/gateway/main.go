@@ -445,6 +445,21 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetAgentInstancesDroppedHook != nil {
 		deps.SetAgentInstancesDroppedHook(srv.EndAgentSessionsInstanceLost)
 	}
+	// A workload server that reports a container no longer running there has
+	// lost its instance: its volume leases are broken (spec §6.6).
+	if deps.SetWorkloadInstanceGoneHook != nil {
+		deps.SetWorkloadInstanceGoneHook(srv.VolumeInstanceLost)
+	}
+	if deps.SetFileProjectInviteSender != nil {
+		deps.SetFileProjectInviteSender(srv.SendFileProjectInviteEmail)
+	}
+	// A member who leaves a project (or every member of a deleted project),
+	// or gets another role in it, loses the agent sessions of the project's
+	// chats: they end member_removed or role_changed, which revokes their
+	// area keys (minted with the old access).
+	if deps.SetFileProjectMemberHook != nil {
+		deps.SetFileProjectMemberHook(srv.EndProjectMemberAgentSessions)
+	}
 	// The on-demand vault release masks its value on the agent instance
 	// through the Server's relay, wired the same way.
 	if deps.SetInstanceMasker != nil {
@@ -860,6 +875,7 @@ func memoryDeps(cfg config.Config) (gateway.ServerDeps, func() error, error) {
 		Chats:                 chats,
 		FileAreas:             store.NewMemoryFileAreaStore(),
 		ChatGroups:            store.NewMemoryChatGroupStore(chats),
+		FileProjects:          store.NewMemoryFileProjectStore(chats),
 		SettingsVolatile:      true,
 		Account:               account.NewAPIWithTracing(acct),
 		Cleanup: func() error {
@@ -932,6 +948,8 @@ type depsBackend struct {
 	FileAreas portal.FileAreaStore
 	// ChatGroups is the chat-group store the portal reads and writes.
 	ChatGroups portal.ChatGroupStore
+	// FileProjects is the file-project store the portal reads and writes.
+	FileProjects portal.FileProjectStore
 
 	// Cipher/CertCipher are nil for the memory driver (no encryption key
 	// concept there).
@@ -1100,7 +1118,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 	var portalService *portal.Service
 	portalService = portal.NewService(portal.ServiceDeps{
 		Users: b.Users, Tokens: b.Tokens, Usage: b.Usage, Routes: tracedRoutes, ModelLister: mux,
-		SystemSettings: b.SystemSettings, UIPrefs: b.UIPrefs, Captures: b.Captures, Chats: b.Chats, FileAreas: b.FileAreas, ChatGroups: b.ChatGroups,
+		SystemSettings: b.SystemSettings, UIPrefs: b.UIPrefs, Captures: b.Captures, Chats: b.Chats, FileAreas: b.FileAreas, ChatGroups: b.ChatGroups, FileProjects: b.FileProjects,
 		Cipher: b.Cipher, CertCipher: b.CertCipher,
 		OAuthAccessTTL: cfg.OAuthAccessTTL, OAuthRefreshTTL: cfg.OAuthRefreshTTL,
 		CertEdgeOutputDir: cfg.CertEdgeOutputDir, CertEdgeProbeTarget: cfg.CertEdgeProbeTarget,
@@ -1245,6 +1263,9 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
 		SetAgentInstancesDroppedHook:    portalService.SetAgentInstancesDroppedHook,
+		SetWorkloadInstanceGoneHook:     portalService.SetWorkloadInstanceGoneHook,
+		SetFileProjectInviteSender:      portalService.SetFileProjectInviteSender,
+		SetFileProjectMemberHook:        portalService.SetFileProjectMemberHook,
 		SetInstanceMasker:               portalService.SetInstanceMasker,
 		SetMcpChangedHook:               portalService.SetMcpChangedHook,
 		SetMcpProviderBlockedAt:         portalService.SetMcpProviderBlockedAt,
@@ -1439,6 +1460,7 @@ func sqlDeps(cfg config.Config, sqlStore *store.SQLStore, driverCleanup func() e
 		Chats:                 chats,
 		FileAreas:             sqlStore,
 		ChatGroups:            sqlStore,
+		FileProjects:          sqlStore,
 		Cipher:                captureCipher,
 		CertCipher:            certCipher,
 		CaptureMaxBytes:       cfg.CaptureMaxBytes,

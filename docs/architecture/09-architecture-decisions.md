@@ -659,7 +659,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -719,7 +719,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -888,7 +888,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1100,7 +1100,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1315,7 +1315,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-163-migrations),
+[§4](reference/data-model.md#4-migration-history-168-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1541,7 +1541,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-163-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-168-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1688,7 +1688,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-163-migrations),
+[§4](reference/data-model.md#4-migration-history-168-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3664,7 +3664,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-163-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-168-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3904,7 +3904,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-163-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-168-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4936,7 +4936,7 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
@@ -5064,7 +5064,7 @@ decisions with different authority.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
@@ -5217,7 +5217,7 @@ grant, the co-manager reach and the member view never apply to it.
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-163-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-168-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7731,7 +7731,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-163-migrations),
+[Data Model](reference/data-model.md#4-migration-history-168-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7954,7 +7954,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-163-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-168-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8095,7 +8095,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-163-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-168-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8359,7 +8359,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-163-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-168-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12240,7 +12240,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13721,7 +13721,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-163-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-168-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13770,7 +13770,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-163-migrations).
+  [Data model](reference/data-model.md#4-migration-history-168-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14497,7 +14497,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-163-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-168-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14584,7 +14584,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-163-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-168-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14683,7 +14683,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-163-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-168-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14816,7 +14816,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14886,7 +14886,7 @@ share above, a Copilot row without a stated cost included.
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations).
 
 ## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
 
@@ -15004,7 +15004,7 @@ value would refuse on a figure that may itself be off.
 [Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
 and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
 [HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations).
 
 ## ADR-128 — Comparison cost is priced at read time on the server, with the API cache split simulated per conversation chain
 
@@ -15113,7 +15113,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations).
 
 ## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
 
@@ -15145,7 +15145,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels),
-[Data Model](reference/data-model.md#4-migration-history-163-migrations),
+[Data Model](reference/data-model.md#4-migration-history-168-migrations),
 [Building Block View](05-building-block-view.md),
 [Risks & Technical Debt](11-risks-and-technical-debt.md).
 
@@ -15223,7 +15223,7 @@ flag for everything would let an AI-server co-manager reach storage hosts.
 **Decision:**
 
 - **A role list on the server.** `ai_servers.roles` (`text not null default 'ai'`,
-  [migration 126](reference/data-model.md#4-migration-history-163-migrations)) holds
+  [migration 126](reference/data-model.md#4-migration-history-168-migrations)) holds
   a comma-joined subset of `ai`, `storage` in canonical order, at least one. Existing
   rows read as `ai`. Only `CreateAIServer` and the narrow `UpdateServerRoles` write
   it; the full-row `UpdateAIServer` never does, so no other edit can change it.
@@ -15260,7 +15260,7 @@ the server but cannot reconfigure it. Code that needs the role set must read
 
 → [Storage Servers §1-2](cross-cutting/storage-servers.md#1-server-roles),
 [Security, Authentication & Authorization §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-163-migrations),
+[Data Model](reference/data-model.md#4-migration-history-168-migrations),
 [HTTP API Surface](reference/api-surface.md).
 
 ## ADR-132 — Storage-access provisions are a separate set and never grant routing
@@ -16661,7 +16661,7 @@ Enterprise Server and data-residency tenants are out of scope.
 [§5.8](cross-cutting/external-vendor-accounts.md#58-github-copilot-ai-credits-stated-cost-and-overage),
 [§8.1](cross-cutting/external-vendor-accounts.md#81-the-matrix),
 [§10](cross-cutting/external-vendor-accounts.md#10-tos-experimental-status-and-verify-live),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations) (migration 136),
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations) (migration 136),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Configuration](reference/config-env.md#vendor-accounts-system-settings-no-env-var-form).
 
@@ -16736,7 +16736,7 @@ switches (`mirror_client`, `mirror_allow_internet`) are unchanged and independen
 → [Storage Servers §25](cross-cutting/storage-servers.md#25-the-module-switch),
 [Storage Mirror §2](cross-cutting/storage-mirror.md#2-local-hard-switches),
 [Storage Mirror §13](cross-cutting/storage-mirror.md#13-netbird-and-the-trust-model),
-[Data Model §4](reference/data-model.md#4-migration-history-163-migrations) (migration 137),
+[Data Model §4](reference/data-model.md#4-migration-history-168-migrations) (migration 137),
 [API Surface](reference/api-surface.md#storage-catalog-uploads-and-hugging-face-import),
 [Configuration](reference/config-env.md#storage-module-system-settings-no-env-var-form).
 
@@ -17728,6 +17728,10 @@ being able to ask for a privilege, and the host's operator must decide which sof
 cannot escalate a container's privileges; secrets passed as environment are visible to `docker inspect`, which the
 operator notes state. **Rejected:** passing a gateway-built config through, mutable tags, and a gateway-side image
 policy alone (one key).
+**Amended by [ADR-186](#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself):**
+"no field for binds" now has one exception: the ServerAgent itself may add a bind mount whose source is a directory
+it created under `workload_areas_dir` (an area's working copy or a volume); the gateway still names no host path,
+and Binds, Volumes, Tmpfs, devices and privileges stay refused.
 → [Workload Containers §3.2 and §3.3](cross-cutting/workload-containers.md#33-hard-refusals-the-container-config-the-agent-builds),
 [Security](cross-cutting/security-auth-rbac.md#workload-containers-threats-and-defences).
 
@@ -18376,8 +18380,13 @@ one, and instances reported no CPU, so a session had no energy.
   `agent_unsupported`.
 
 **Consequence:** a session's drill-down shows requests, tokens, cost, MCP calls, vault accesses and energy.
-`energy_wh` counts priced buckets only. Until persistent volumes (#509) a ServerAgent restart or a change of the
-definition's spec hash drops the instances and ends their sessions.
+`energy_wh` counts priced buckets only. A ServerAgent restart or a change of the definition's spec hash drops the
+instances; a session without a state area ends `instance_lost`, one with a state area survives
+([ADR-190](#adr-190--agent-sessions-survive-a-serveragent-restart-through-a-state-area-and-session-load)).
+
+**Amended by [ADR-190](#adr-190--agent-sessions-survive-a-serveragent-restart-through-a-state-area-and-session-load):**
+with a template's `state_dir` the thread lives in a state area outside the instance, so a restart or a definition
+change no longer ends such a session: the hub re-dials it and runs `session/load`.
 
 **Amended by [ADR-179](#adr-179--the-workload-routers-boot-id-classifies-a-lost-agent-relay).** A relay EOF is no
 longer read from the stream registry alone: the router's boot id tells a crashed instance from a restarted
@@ -18560,8 +18569,9 @@ and only metadata is visible.
 **Decision:**
 
 - **`PortalChat` principal.** `capturingEnabled` returns false for it before it reads the global switch, the
-  token flag or the override. The caller is a portal session, or an agent run token of a session started from
-  the portal. The rule is the same for chat-run loopback turns, live transcription, voice chat and the MCP
+  token flag or the override. The caller is a portal session, an agent run token of a session started from
+  the portal, or the run token of an agent session bound to a chat on a workload server with `area_sync` (its
+  instance may carry working copies of file areas the admin was never given). The rule is the same for chat-run loopback turns, live transcription, voice chat and the MCP
   image relay. The marker grants nothing and is never stored on a token. Portal chat means the portal chat
   endpoints with a session caller: a cookie session calling `/v1/chat/completions` directly is not marked and
   is captured under `capture_override` (the portal UI never makes that call).
@@ -18575,7 +18585,8 @@ and only metadata is visible.
 **Consequence:** new portal chats are not captured, and no setting brings that back; captures stored before
 the upgrade stay readable until capture retention (`capture_retention_days`) expires them. Support
 cases that relied on capturing a portal chat must use an API token. An agent started by an API token (not the
-portal) is API traffic and stays capturable.
+portal) is API traffic and stays capturable, unless it is bound to a chat and its workload server syncs file
+areas: then its model reads files, and it is never captured either.
 
 **Rejected:** a per-user opt-in that defaults to off (an admin could ask a user to turn it on, and a file tool
 would then leak), exempting only the file tools' rounds (the model's answer repeats the content), and
@@ -18897,3 +18908,172 @@ beyond re-running setup after a token's image target changes.
 [MCP Gateway §19](cross-cutting/mcp-gateway.md#19-codex-standalone-web-search),
 [Security, Authentication & Authorization §4](cross-cutting/security-auth-rbac.md#codex-web-search-mode-per-token),
 [gateway-connect components §5.5](05-building-block-view.md#55-level-2--gateway-connect-components).
+
+## ADR-186 — The mount policy allows one bind mount: a directory the ServerAgent created itself
+
+**Context:** [ADR-161](#adr-161--the-agent-builds-every-container-config-itself-digests-a-local-image-policy-and-hard-refusals)
+gave the gateway no way to name a host path: no binds, volumes, tmpfs, devices or privileges. Agents and
+persistent volumes now need files on the host that outlive a container, and the content must come from a storage
+server, not from a path the gateway names.
+
+**Decision:**
+
+- **The only mount the ServerAgent ever adds is a bind mount whose source is a directory it created itself** under
+  `workload_areas_dir` (the working copy of an area, or the `vol` directory of a volume). The create body gets
+  `HostConfig.Mounts` entries of type `bind`; `Binds`, `Volumes`, `Tmpfs`, devices and privileges stay refused, and
+  the client refuses a create whose mounts do not pass `policyMounts`.
+- **The registry decides, not the document.** A source is accepted only if the area registry created it (a
+  directory under the configured areas directory, below the instance's or container's own subdirectory); a source
+  from anywhere else is `mount_refused`. A document names areas and mount points, never a host path.
+- **The mount point is policed too.** A visible root mounts at `/workspace<root>` (read-only for a read-only grant);
+  a state area mounts at exactly the template's `state_dir`, which the template validation keeps out of `/`,
+  `/workspace`, `/proc`, `/sys` and `/dev`; a volume mounts at its `mount_path` (absolute, clean, not `/`, not
+  below `/proc`, `/sys` or `/dev`, no nesting between volumes).
+- **The areas directory must not overlap** a storage, install or mirror directory.
+
+**Consequence:** a compromised gateway still cannot make a container see `/etc` or `/var/run/docker.sock`; what it
+can do is hand a container the working copy of an area whose keys it also holds, which it could already read. The
+price is plaintext working copies on the workload host ([Risks §11.1](11-risks-and-technical-debt.md#111-operational-risks)).
+
+**Rejected:** a `Binds` field in the document (a host path chosen remotely), Docker named volumes (a daemon-managed
+store the agent cannot sync or fence), and network file systems (agents never build over one).
+→ [File Areas §16](cross-cutting/file-areas.md#16-agent-working-copies),
+[Workload Containers §3.3](cross-cutting/workload-containers.md#33-hard-refusals-the-container-config-the-agent-builds),
+[Agent Workloads §10.1](cross-cutting/agent-workloads.md#101-area-working-copies).
+
+## ADR-187 — Agent working copies sync in four modes and auto picks the path by round-trip time
+
+**Context:** an agent needs the files of a chat live, a build needs a fast local disk, and the same area is read
+and written by a user, a browser and other agents. The user wants live editing where the network allows it and
+no data lost where it does not.
+
+**Decision:**
+
+- **Four modes per template:** `live` (journal subscription plus file watcher with a 200 ms debounce, a 60 s
+  rescan as safety net), `interval` (every `sync_interval_seconds`, 5 to 86400, default 30), `start_end` (pull at
+  start, push at stop) and `auto`.
+- **`auto` picks by round-trip time:** `live` when a **direct** path to the storage server has an RTT of 10 ms or
+  less (median of 3 TCP connects, remeasured every 5 minutes), otherwise `interval` at 30 s; no direct target is
+  `interval`. The engine switches in place; the index and pending work are untouched.
+- **The path is chosen by the agent:** direct targets in order (mesh before LAN), then the **gateway relay**
+  (`/api/agent/v1/area-relay/{area}/…`), a streaming reverse proxy authenticated by the area bearer alone,
+  buffering nothing and refusing like the storage listener. A copy with no usable target pauses and catches up.
+- **A working copy is a plain directory** the engine owns: change detection by size, mtime and exec bit, every
+  host-side operation through `os.Root`, content staged beside its destination and placed without replacing,
+  conflicts as conflict copies named `agent <session id prefix 8>`, a `.opignore` and sane defaults, and the
+  repository of the session inside the area as one clone with a worktree per session.
+- **Keys are per session and in memory:** one secret per area per session (`agent_session:<id>`), the DEK handed to
+  the ServerAgent only for the life of the instance, revoked after a confirmed stop.
+- **Features** `area_sync` and `workload_volumes`, ServerAgent 0.41.0. `area_sync` needs capabilities-template
+  value 16 (bit 4: `workload_areas_dir` is set; never on Windows). `workload_volumes` needs that and value 32
+  (bit 5: the process runs as root or has the four file capabilities). A storage agent of 0.41.0 declares `area_exclusive` with
+  `area_store`; the gateway places volumes and state areas only on a storage server that declares it.
+
+**Consequence:** a model's `write` and an agent's `git commit` land in the same area, within a fraction of a second
+on a LAN (the contract tests pin a 2 s bound) and within 30 s over a slow link. Darwin agents have no watcher, so their live mode is the 60 s
+rescan. The relay puts load on the gateway for agents without a direct path.
+
+**Rejected:** one fixed mode (live needs a LAN, interval is too slow for a build), choosing by a setting the admin
+must tune per server (RTT measures what matters), syncing through the portal's session, and a FUSE or network mount
+(builds over a network file system, and no conflict copies).
+→ [File Areas §16](cross-cutting/file-areas.md#16-agent-working-copies),
+[Agent Workloads §10.1](cross-cutting/agent-workloads.md#101-area-working-copies).
+
+## ADR-188 — An exclusive area has one writer: a lease with a fencing epoch and snapshot marks
+
+**Context:** a volume holds a database's files and an agent's state holds the thread it reads back. A conflict
+copy would corrupt both, and a container that is moved, or whose server is partitioned, can have two writers at
+once.
+
+**Decision:**
+
+- **An exclusive area has one writer at a time**, enforced by the storage server: a **lease** (holder, TTL 30 s,
+  renewed every 10 s) whose **epoch** is strictly increasing across storage-agent restarts (persisted before it is
+  answered, with a high-water mark that also counts the epoch of a torn write). Every append, every checkpoint
+  upload by a rw key and every mark put carries the epoch and is refused (`area.fenced`, `files.leased`) unless it
+  is the live lease's.
+- **A re-acquire by the same holder replaces its lease with a new epoch**, so a restarted ServerAgent regains its
+  area at once and fences its own earlier run; holder strings are therefore single-writer names
+  (`<server>/<owner>`, `gateway-restore/<job>`).
+- **Break is system-only** and may be a **compare-and-break** on an expected epoch, so a break decided on an old
+  read never ends a run that took the area since.
+- **Snapshot marks** (`auto`/`named`; `clean`, `paused`, `torn`, `restored`; a sealed label; a per-mark
+  generation) exist on exclusive areas only. Compaction keeps them: a plan carries `{marks_generation,
+  planned_head}` and is refused only by a mark **below** the planned head that changed since, with at most 3
+  plans per run. A put never lowers a named mark, and only the newest `restored` mark is kept.
+- **A lease lost is lost:** a volume's container stops (`volume_lease_lost`) and its copy is kept; a state area's
+  keeper regains only a lease that merely ran out.
+
+**Consequence:** a delayed write from a holder that lost the area is refused wherever and whenever it arrives,
+including after the storage agent restarted; no clocks are compared across hosts (the TTL runs on the storage
+server). The price is that a partitioned holder stops writing within a TTL, and a container whose server
+disappeared waits out the TTL (or an admin break) before it starts elsewhere.
+
+**Rejected:** advisory locks on the workload server (not fenced), conflict copies for volumes (corrupt a
+database), a lease the storage server does not enforce (the gateway is not on the write path), and a wall-clock
+timestamp as the fence (clock skew between hosts).
+→ [File Areas §15](cross-cutting/file-areas.md#15-exclusive-areas-leases-fencing-epochs-and-snapshot-marks),
+[Storage Servers §9](cross-cutting/storage-servers.md#9-the-storage-listener),
+[Workload Containers §13](cross-cutting/workload-containers.md#13-persistent-volumes).
+
+## ADR-189 — File projects are separate from usage projects
+
+**Context:** users want a shared workspace with files and chats. The existing `projects` are governance objects:
+they attribute usage to cost and are managed by group admins, with a membership that follows user groups.
+
+**Decision:**
+
+- **A file project is its own entity** (`file_projects`, `file_project_members`, `file_project_invites`), with the
+  roles `owner`, `writer` and `reader`; the usage `projects` tables and their rules are untouched.
+- **Membership is explicit and never reveals who exists.** Candidates are shown by name only for users who share an
+  active user group or a live project with the caller; everyone else is invited by e-mail with the **same answer**
+  for a known and an unknown address and a mail only when the address belongs to a user; an invite is accepted
+  only by the invited address, lasts 7 days and is limited to 20 per hour per inviter.
+- **Every operation is checked for its caller on every call** (`AreaAccessFor`, `ChatAccess`): a reader's write is
+  `files.read_only`, a removed member's next call is `files.not_found`, and **admins have no bypass** to a chat or
+  file that was not shared with them.
+- **Shared chats run as the member who writes the turn**, one turn at a time (a per-chat run lock), with a
+  server-owned `settings.turn_user_id`, the writer's own `/me` and tool approvals, and `base_updated_at` on every
+  save (`409 chat.stale`); the other members read along.
+- **Project group areas are project-wide**, independent of which chats the group holds.
+
+**Consequence:** a project can be shared outside the user groups, and a leaver loses access at once while shared
+chats stay. The price is two project concepts in the portal and a second member list to keep.
+
+**Rejected:** extending usage projects (their membership is governance, not sharing), a member search over all users
+(a user-existence oracle), an admin read for support (breaks the anti-goal that an admin reads only what was shared
+with them) and a cached grant per tree (a removed member would keep access).
+→ [File Areas §14](cross-cutting/file-areas.md#14-file-projects),
+[Security, Authentication & Authorization §18](cross-cutting/security-auth-rbac.md#18-file-areas-projects-and-agent-grants).
+
+## ADR-190 — Agent sessions survive a ServerAgent restart through a state area and session load
+
+**Context:** [ADR-178](#adr-178--every-session-gets-its-own-instance-instance-stop-is-a-router-operation-and-energy-is-kept-per-instance)
+accepted that a ServerAgent restart, or a change of a definition's spec hash, drops every instance and ends its
+sessions `instance_lost`, because an agent's thread lived in the instance's file system. With file areas the thread
+can live outside it.
+
+**Decision:**
+
+- **An opt-in state area per session.** A template with `state_dir` (default `''`, suggested `/home/node/.codex`)
+  gets a hidden, exclusive area (owner `session`, scope `state`, no root, no marks) mounted at exactly that
+  directory, synced every 30 s plus a final push, under a lease held as `<server id>/<session id>` with the keeper's
+  renew 10 s, TTL 30 s.
+- **The keeper regains only an expired lease.** It re-acquires under the same holder with a backoff when the epoch is
+  unchanged; when the epoch moved (a break, another holder, a later run of the same holder) it gives up and the
+  copy shows `lease_lost`.
+- **Survival:** a session with a live state area, whose template still has the same `state_dir` and whose server
+  has files and `area_sync`, is re-dialled with its environment and areas after a restart (a new boot id) or a
+  definition change, and the hub runs ACP `session/load`. A deleted definition and a session without a state area
+  still end `instance_lost`.
+- **The sweep owns the area:** it is soft-deleted when the session, its chat or the chat's row is gone.
+
+**Consequence:** a ServerAgent upgrade no longer ends the conversations of templates that opt in; the cost is one
+more area per session, counted against the user's quota, and a thread copy of up to 30 s of staleness at an abrupt
+loss. Survival has not yet been run end to end with a real ServerAgent restart and a real codex `session/load`.
+
+**Rejected:** a gateway-side copy of the thread (the gateway would hold agent state), keeping the instance alive
+across a restart (adoption force-removes agent instances today, and the stdio relay ends with the old process), and
+one shared volume for all sessions of a template (cross-session leakage, which ADR-178 rules out).
+→ [File Areas §17](cross-cutting/file-areas.md#17-the-agent-state-area-and-surviving-a-serveragent-restart),
+[Agent Workloads §10.2](cross-cutting/agent-workloads.md#102-the-state-area-and-surviving-a-serveragent-restart).

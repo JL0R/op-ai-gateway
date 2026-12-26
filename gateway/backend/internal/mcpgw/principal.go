@@ -62,6 +62,20 @@ func (p Principal) Format(f fmt.State, verb rune) {
 
 type principalKey struct{}
 
+type chatIDKey struct{}
+
+// WithChatID returns ctx carrying the id of the chat a tool call belongs to,
+// for the built-ins that act on the chat's own data (the file tools).
+func WithChatID(ctx context.Context, chatID string) context.Context {
+	return context.WithValue(ctx, chatIDKey{}, chatID)
+}
+
+// ChatIDFrom returns the chat id WithChatID stored in ctx, or "" when none is set.
+func ChatIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(chatIDKey{}).(string)
+	return id
+}
+
 // WithPrincipal returns ctx carrying p, for Handler and the built-ins.
 func WithPrincipal(ctx context.Context, p Principal) context.Context {
 	return context.WithValue(ctx, principalKey{}, p)

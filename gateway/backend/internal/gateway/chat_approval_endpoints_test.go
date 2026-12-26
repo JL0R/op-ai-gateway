@@ -52,7 +52,7 @@ func (e *chatToolEnv) awaitRunID(t *testing.T, rec *httptest.ResponseRecorder) *
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.RunID == "" {
 		t.Fatalf("body = %s", rec.Body.String())
 	}
-	run := e.srv.ChatRuns.GetByID("usr_dev", body.RunID)
+	run := e.srv.ChatRuns.GetByID(body.RunID)
 	if run == nil {
 		t.Fatalf("run %s not registered", body.RunID)
 	}
@@ -362,7 +362,7 @@ func TestChatApprovalCanceledContinuation(t *testing.T) {
 	_, msgs := e.doc(t, e.chatID)
 	ids := pendingIDs(t, msgs)
 	e.builtin.onCall = func(ctx context.Context, _, _ string) {
-		e.srv.ChatRuns.Get("usr_dev", e.chatID).cancelContext()
+		e.srv.ChatRuns.Get(e.chatID).cancelContext()
 		<-ctx.Done()
 	}
 	body := fmt.Sprintf(`{"decisions":[{"call_id":%q,"allow":true},{"call_id":%q,"allow":true}]}`, ids[0], ids[1])

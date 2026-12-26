@@ -224,6 +224,10 @@ func TestClientStopRemoveListNotFound(t *testing.T) {
 		case r.URL.Path == "/v1.41/containers/a/stop":
 			stopT = r.URL.Query().Get("t")
 			w.WriteHeader(304)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/containers/a/kill":
+			w.WriteHeader(204)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/containers/exited/kill":
+			w.WriteHeader(409)
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1.41/containers/a":
 			if r.URL.Query().Get("force") != "true" {
 				t.Error("remove must force")
@@ -242,6 +246,15 @@ func TestClientStopRemoveListNotFound(t *testing.T) {
 	ctx := t.Context()
 	if err := c.Stop(ctx, "a", 7*time.Second); err != nil || stopT != "7" {
 		t.Fatalf("stop %v t=%q", err, stopT)
+	}
+	if err := c.Kill(ctx, "a"); err != nil {
+		t.Fatalf("kill: %v", err)
+	}
+	if err := c.Kill(ctx, "exited"); err != nil {
+		t.Fatalf("kill of a stopped container: %v", err)
+	}
+	if err := c.Kill(ctx, "zzz"); ReasonOf(err) != ReasonNotFound {
+		t.Fatalf("kill of a missing container: %v", err)
 	}
 	if err := c.Remove(ctx, "a"); err != nil {
 		t.Fatal(err)
@@ -435,6 +448,51 @@ func TestClientCreateRefusesForeignNetworks(t *testing.T) {
 	}
 }
 
+func TestClientCreateRefusesNonBindMounts(t *testing.T) {
+	c, _ := fakeEngine(t, func(http.ResponseWriter, *http.Request) { t.Error("daemon must not be called") })
+	for name, m := range map[string]Mount{
+		"volume":          {Type: "volume", Source: "data", Target: "/data"},
+		"tmpfs":           {Type: "tmpfs", Target: "/tmp/x"},
+		"relative target": {Type: MountTypeBind, Source: "/srv/w", Target: "workspace"},
+		"relative source": {Type: MountTypeBind, Source: "w", Target: "/workspace"},
+	} {
+		cfg := CreateConfig{Image: "i", HostConfig: HostConfig{Memory: 1, MemorySwap: 1, PidsLimit: 1, NetworkMode: "op-wl-c1", Mounts: []Mount{m}}}
+		if _, err := c.Create(t.Context(), "n", cfg); reasonOf(t, err) != ReasonDaemonError {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestClientCreateSendsBindMounts(t *testing.T) {
+	var body map[string]any
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(201)
+		_, _ = io.WriteString(w, `{"Id":"m1","Warnings":[]}`)
+	})
+	cfg := CreateConfig{Image: "i", HostConfig: HostConfig{
+		Memory: 1, MemorySwap: 1, PidsLimit: 1, NetworkMode: "op-wl-c1",
+		Mounts: []Mount{{Type: MountTypeBind, Source: "/srv/w/i/far_1/work", Target: "/workspace/me", ReadOnly: true}},
+	}}
+	if _, err := c.Create(t.Context(), "n", cfg); err != nil {
+		t.Fatal(err)
+	}
+	hc, _ := body["HostConfig"].(map[string]any)
+	mounts, _ := hc["Mounts"].([]any)
+	if len(mounts) != 1 {
+		t.Fatalf("HostConfig = %v", hc)
+	}
+	m := mounts[0].(map[string]any)
+	if m["Type"] != "bind" || m["Source"] != "/srv/w/i/far_1/work" || m["Target"] != "/workspace/me" || m["ReadOnly"] != true {
+		t.Errorf("mount = %v", m)
+	}
+	for _, k := range []string{"Binds", "Volumes", "Tmpfs"} {
+		if _, ok := hc[k]; ok {
+			t.Errorf("HostConfig key %s present", k)
+		}
+	}
+}
+
 func TestClientCreateCleanupFailureSurfaced(t *testing.T) {
 	cfg := CreateConfig{Image: "i", HostConfig: HostConfig{Memory: 1, MemorySwap: 1, PidsLimit: 1, NetworkMode: "op-wl-c1"}}
 	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
@@ -463,4 +521,134 @@ func TestClientLogsOmitsZeroSince(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = rc.Close()
+}
+
+func TestClientPauseUnpause(t *testing.T) {
+	var calls []string
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		switch r.URL.Path {
+		case "/v1.41/containers/a/pause", "/v1.41/containers/a/unpause":
+			w.WriteHeader(204)
+		case "/v1.41/containers/running/unpause":
+			w.WriteHeader(409) // not paused
+			_, _ = io.WriteString(w, `{"message":"Container running is not paused"}`)
+		case "/v1.41/containers/stopped/pause":
+			w.WriteHeader(409)
+			_, _ = io.WriteString(w, `{"message":"Container stopped is not running"}`)
+		default:
+			w.WriteHeader(404)
+			_, _ = io.WriteString(w, `{"message":"No such container"}`)
+		}
+	})
+	ctx := t.Context()
+	if err := c.Pause(ctx, "a"); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	if err := c.Unpause(ctx, "a"); err != nil {
+		t.Fatalf("unpause: %v", err)
+	}
+	if err := c.Unpause(ctx, "running"); err != nil {
+		t.Fatalf("unpause of a running container: %v", err)
+	}
+	if err := c.Pause(ctx, "stopped"); ReasonOf(err) != ReasonDaemonError {
+		t.Fatalf("pause of a stopped container: %v", err)
+	}
+	if err := c.Pause(ctx, "zzz"); ReasonOf(err) != ReasonNotFound {
+		t.Fatalf("pause of a missing container: %v", err)
+	}
+	if calls[0] != "POST /v1.41/containers/a/pause" || calls[1] != "POST /v1.41/containers/a/unpause" {
+		t.Fatalf("calls %v", calls)
+	}
+}
+
+func TestClientExecRunsToItsExitCode(t *testing.T) {
+	var created map[string]any
+	var started map[string]any
+	polls := 0
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/containers/a/exec":
+			_ = json.NewDecoder(r.Body).Decode(&created)
+			w.WriteHeader(201)
+			_, _ = io.WriteString(w, `{"Id":"ex1"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/exec/ex1/start":
+			_ = json.NewDecoder(r.Body).Decode(&started)
+			w.WriteHeader(200)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.41/exec/ex1/json":
+			polls++
+			if polls < 3 {
+				_, _ = io.WriteString(w, `{"Running":true,"ExitCode":0}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"Running":false,"ExitCode":3}`)
+		default:
+			w.WriteHeader(404)
+			_, _ = io.WriteString(w, `{"message":"No such container"}`)
+		}
+	})
+	prev := execPollEvery
+	execPollEvery = time.Millisecond
+	t.Cleanup(func() { execPollEvery = prev })
+	execID, code, err := c.Exec(t.Context(), "a", []string{"pg_dump", "-f", "/var/lib/data/dump.sql"})
+	if err != nil || code != 3 || polls != 3 || execID != "ex1" {
+		t.Fatalf("exec = %q %d, %v after %d polls", execID, code, err, polls)
+	}
+	if running, err := c.ExecRunning(t.Context(), "ex1"); err != nil || running {
+		t.Fatalf("ended exec running = %v, %v", running, err)
+	}
+	if running, err := c.ExecRunning(t.Context(), "gone"); err != nil || running {
+		t.Fatalf("unknown exec running = %v, %v", running, err)
+	}
+	cmd, _ := created["Cmd"].([]any)
+	if len(cmd) != 3 || cmd[0] != "pg_dump" || created["AttachStdout"] != false || created["AttachStderr"] != false || created["Tty"] != false {
+		t.Fatalf("exec create body %v", created)
+	}
+	if started["Detach"] != true {
+		t.Fatalf("exec start body %v", started)
+	}
+	if _, _, err := c.Exec(t.Context(), "zzz", []string{"true"}); ReasonOf(err) != ReasonNotFound {
+		t.Fatalf("exec in a missing container: %v", err)
+	}
+	if _, _, err := c.Exec(t.Context(), "a", nil); err == nil {
+		t.Fatal("an empty command was sent")
+	}
+}
+
+// An exec that outlives its context is answered with its id, so the caller
+// can tell later whether it still runs.
+func TestClientExecTimeoutKeepsTheID(t *testing.T) {
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/containers/a/exec":
+			w.WriteHeader(201)
+			_, _ = io.WriteString(w, `{"Id":"ex2"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/exec/ex2/start":
+			w.WriteHeader(200)
+		default:
+			_, _ = io.WriteString(w, `{"Running":true,"ExitCode":0}`)
+		}
+	})
+	prev := execPollEvery
+	execPollEvery = time.Millisecond
+	t.Cleanup(func() { execPollEvery = prev })
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	execID, _, err := c.Exec(ctx, "a", []string{"sleep", "inf"})
+	if execID != "ex2" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("exec = %q, %v", execID, err)
+	}
+	if running, err := c.ExecRunning(t.Context(), "ex2"); err != nil || !running {
+		t.Fatalf("running = %v, %v", running, err)
+	}
+}
+
+func TestClientInspectReadsTheConfiguredUser(t *testing.T) {
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"Id":"a","Config":{"Image":"i@sha256:x","User":"999:998"},"State":{"Status":"created"}}`)
+	})
+	info, err := c.Inspect(t.Context(), "a")
+	if err != nil || info.User != "999:998" {
+		t.Fatalf("info %+v, %v", info, err)
+	}
 }

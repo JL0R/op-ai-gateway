@@ -20,6 +20,10 @@ func workloadContainerFixture(id, slug, serverID string, now time.Time) routing.
 		MemoryMB: 512, CPUMillis: &cpu, Mode: routing.WorkloadModeOnDemand, AdminState: routing.WorkloadAdminForceStopped,
 		IdleTimeoutSeconds: 600, StartupTimeoutSeconds: 90, RegistryAuth: "enc:registry",
 		CreatedBy: "usr_a", CreatedAt: now, UpdatedAt: now, WorkloadType: routing.WorkloadTypeMcp,
+		Volumes: []routing.WorkloadVolume{
+			{Name: "data", MountPath: "/var/lib/data", Pause: true, PreSnapshot: []string{"pg_dump", "-f", "/var/lib/data/dump.sql"}, SyncIntervalSeconds: 60},
+			{Name: "cache", MountPath: "/srv/cache", SyncIntervalSeconds: 300},
+		},
 	}
 }
 
@@ -71,8 +75,9 @@ func TestConformanceWorkloadContainerCRUD(t *testing.T) {
 		}
 		gotBare, err := s.WorkloadContainer(ctx, "wc_b")
 		if err != nil || gotBare.Port != nil || gotBare.CPUMillis != nil || gotBare.HealthPath != "" || gotBare.RegistryAuth != "" ||
-			gotBare.Args == nil || len(gotBare.Args) != 0 || gotBare.Env == nil || len(gotBare.Env) != 0 {
-			t.Fatalf("bare = %+v, %v; want nil port/cpu, empty strings, non-nil empty args/env", gotBare, err)
+			gotBare.Args == nil || len(gotBare.Args) != 0 || gotBare.Env == nil || len(gotBare.Env) != 0 ||
+			gotBare.Volumes == nil || len(gotBare.Volumes) != 0 {
+			t.Fatalf("bare = %+v, %v; want nil port/cpu, empty strings, non-nil empty args/env/volumes", gotBare, err)
 		}
 		if _, err := s.WorkloadContainer(ctx, "wc_nope"); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("unknown id = %v", err)
@@ -98,6 +103,7 @@ func TestConformanceWorkloadContainerCRUD(t *testing.T) {
 		upd.Name, upd.ServerID, upd.Slug, upd.CreatedBy, upd.CreatedAt = "Renamed", "srv_b", "changed-slug", "usr_other", later
 		upd.Port, upd.CPUMillis, upd.HealthPath, upd.RegistryAuth = nil, nil, "", ""
 		upd.Args, upd.Env, upd.AdminState, upd.UpdatedAt = []string{"x"}, map[string]string{"C": "3"}, "", later
+		upd.Volumes = []routing.WorkloadVolume{{Name: "other", MountPath: "/data", Pause: true, SyncIntervalSeconds: 30}}
 		if err := s.UpdateWorkloadContainer(ctx, upd); err != nil {
 			t.Fatalf("update: %v", err)
 		}

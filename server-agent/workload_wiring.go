@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"log/slog"
 	"net"
+	"net/http"
 	"op-ai-server-agent/internal/agent"
 	"op-ai-server-agent/internal/config"
 	"op-ai-server-agent/internal/proxy"
@@ -43,7 +44,7 @@ func (t availableMemoryTee) SetHostInfo(hi runtimectl.HostInfo) {
 // container not_permitted/unsupported_os. Elsewhere the client dials lazily,
 // so a daemon that comes up after the agent is picked up by the runtime's own
 // retries.
-func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string) *wlrt.Runtime {
+func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string, gatewayClient *http.Client) *wlrt.Runtime {
 	availMB := &atomic.Int64{}
 	tee := availableMemoryTee{mb: availMB}
 	if deps.HostInfo != nil {
@@ -57,6 +58,16 @@ func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string) *wlrt.
 		MemoryReserveMB:    cfg.WorkloadDockerMemoryReserveMB,
 		AvailableMemoryMB:  func() int { return int(availMB.Load()) },
 		GOOS:               goos,
+		// Agent instances' area working copies (workload_areas_dir; none
+		// without it). The gateway relay is reached under the agent's own
+		// gateway URL with its gateway client (the agent's trust store).
+		AreasDir:  cfg.WorkloadAreasDir,
+		AreaGrace: time.Duration(cfg.WorkloadAreaGraceSeconds) * time.Second,
+		// Volumes need root or the file capabilities (wlrt.VolumeCapable);
+		// without them workload_volumes is not declared either.
+		NoVolumes:     !wlrt.VolumeCapable(),
+		GatewayURL:    cfg.GatewayURL,
+		GatewayClient: gatewayClient,
 	}
 	if goos != "windows" {
 		socket := workload.ResolveDockerSocket(cfg.WorkloadDockerSocket, os.Getenv)

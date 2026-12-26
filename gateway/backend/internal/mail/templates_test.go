@@ -55,3 +55,28 @@ func TestTestMailContent(t *testing.T) {
 		t.Fatalf("en test mail = %+v", en)
 	}
 }
+
+func TestProjectInviteGermanIsDefault(t *testing.T) {
+	got := ProjectInvite("de", "Alice", "Q4", "https://gw/file-project-invite?token=abc")
+	for _, want := range []string{"Alice hat Sie zum gemeinsamen Dateiprojekt \"Q4\"", "https://gw/file-project-invite?token=abc", "sieben Tage"} {
+		if !strings.Contains(got.Body, want) {
+			t.Fatalf("body missing %q: %q", want, got.Body)
+		}
+	}
+	if !strings.Contains(got.Subject, "Q4") || !strings.Contains(got.Subject, "OP AI Gateway") {
+		t.Fatalf("subject = %q", got.Subject)
+	}
+}
+
+func TestProjectInviteEnglishAndNamelessInviter(t *testing.T) {
+	got := ProjectInvite("en-GB", "Bob", "Q4", "https://gw/x")
+	if !strings.Contains(got.Body, "Bob has invited you to the shared file project \"Q4\"") || !strings.Contains(got.Body, "seven days") {
+		t.Fatalf("en body = %q", got.Body)
+	}
+	if got := ProjectInvite("en", " ", "Q4", "u"); !strings.Contains(got.Body, "You have been invited to the shared file project") {
+		t.Fatalf("nameless en body = %q", got.Body)
+	}
+	if got := ProjectInvite("de", "", "Q4", "u"); !strings.Contains(got.Body, "Sie wurden zum gemeinsamen Dateiprojekt") {
+		t.Fatalf("nameless de body = %q", got.Body)
+	}
+}

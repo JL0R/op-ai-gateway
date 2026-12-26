@@ -29,6 +29,7 @@ import {
   deriveTitleFromTranscript,
   lastUserText,
   pruneEmptyAssistantTail,
+  summaryOf,
   toStoredMessage,
   historyHasImage,
   holdsStoredAudio,
@@ -47,6 +48,7 @@ import {
   metricsOf,
   normalizeDoc,
   toolSettings,
+  alwaysAllowFor,
   historyBeforeAnswer,
   optionsOr,
   parseAudioPassthrough,
@@ -2285,6 +2287,18 @@ describe('tool calling in the document', () => {
   });
 });
 
+describe('alwaysAllowFor', () => {
+  it("reads a project chat's always-allow per member, a personal chat's chat-wide", () => {
+    expect(alwaysAllowFor({ tools_always_allow: true }, 'usr_a')).toBe(true);
+    const project = { tools_always_allow_users: ['usr_a'] };
+    expect(alwaysAllowFor(project, 'usr_a')).toBe(true);
+    expect(alwaysAllowFor(project, 'usr_b')).toBe(false);
+    expect(alwaysAllowFor(project, '')).toBe(false);
+    expect(alwaysAllowFor({ tools_always_allow_users: 'usr_a' }, 'usr_a')).toBe(false);
+    expect(alwaysAllowFor(undefined, 'usr_a')).toBe(false);
+  });
+});
+
 describe('tool settings and answer chains', () => {
   it('writes the tool settings only when set and round-trips them through normalizeDoc', () => {
     expect(toolSettings([], false)).toEqual({});
@@ -2309,5 +2323,31 @@ describe('tool settings and answer chains', () => {
     const list = [m('u', 'user'), m('a1', 'assistant'), m('t1', 'tool'), m('a2', 'assistant')];
     expect(historyBeforeAnswer(list, 3).map((x) => x.id)).toEqual(['u']);
     expect(historyBeforeAnswer(list, 1).map((x) => x.id)).toEqual(['u']);
+  });
+});
+
+describe('summaryOf', () => {
+  it('keeps the project fields of a create or save response, is_creator included', () => {
+    const chat = {
+      id: 'c1',
+      title: 't',
+      created_at: '2026-12-01T00:00:00Z',
+      updated_at: '2026-12-01T00:00:00Z',
+      content: {},
+      project_id: 'fpr_1',
+      shared: true,
+      can_write: true,
+      is_creator: true,
+    };
+    expect(summaryOf(chat)).toEqual({
+      id: 'c1',
+      title: 't',
+      created_at: '2026-12-01T00:00:00Z',
+      updated_at: '2026-12-01T00:00:00Z',
+      project_id: 'fpr_1',
+      shared: true,
+      can_write: true,
+      is_creator: true,
+    });
   });
 });

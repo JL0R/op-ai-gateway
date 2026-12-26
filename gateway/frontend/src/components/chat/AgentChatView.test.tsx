@@ -191,6 +191,34 @@ describe('AgentChatView', () => {
     expect(await screen.findByRole('combobox', { name: 'Model' })).toHaveTextContent('Beta');
   });
 
+  it('polls the sync state of a live session and stops once it ended', async () => {
+    const chatSync = vi.fn().mockResolvedValue([
+      {
+        root: '/me',
+        mode: 'live',
+        path: 'relay',
+        rtt_ms: 12,
+        pending_local: 0,
+        last_push: null,
+        last_pull: null,
+        conflicts: 0,
+        paused: false,
+        error: '',
+      },
+    ]);
+    const api = makeApi(content(boundSettings), { chatSync });
+    renderView(api);
+    const es = await attached();
+    // Not before the stream told the session's state.
+    expect(chatSync).not.toHaveBeenCalled();
+    es.emit('snapshot', { state: 'ready', pending: [] });
+    const chip = await screen.findByTestId('agent-sync-chip');
+    expect(chatSync).toHaveBeenCalledWith('chat_1');
+    expect(chip).toHaveTextContent(t.agentSyncRelay);
+    es.emit('agent_state', { state: 'ended', end_reason: 'user_stopped' });
+    await waitFor(() => expect(screen.queryByTestId('agent-sync-chip')).toBeNull());
+  });
+
   it('ends the turn and reports when the reload at its end fails', async () => {
     const chat = vi
       .fn()

@@ -22,6 +22,10 @@ export type AgentTemplateContainer = {
   startup_timeout_seconds: number;
 };
 
+// How the area working copies of a template's sessions follow the storage server:
+// auto (live on a fast direct path, else interval), live, interval or start_end.
+export type AgentSyncMode = 'auto' | 'live' | 'interval' | 'start_end';
+
 // An agent template (portal.AgentTemplateDTO). state is the container's effective
 // state; agent_unsupported (reason agents.agent_unsupported) means the server's
 // agent lacks workload_agent. container and resource_group_ids are set for a manager.
@@ -46,6 +50,11 @@ export type AgentTemplate = {
   task_permission_wait_seconds: number;
   initial_mode: string;
   default_model: string;
+  sync_mode: AgentSyncMode;
+  sync_interval_seconds: number;
+  workspace_uid: number;
+  workspace_gid: number;
+  state_dir: string;
   state: WorkloadContainerState;
   reason?: string;
   container?: AgentTemplateContainer;
@@ -75,6 +84,11 @@ export type AgentTemplateRequest = {
   task_permission_wait_seconds: number;
   initial_mode: string;
   default_model: string;
+  sync_mode: AgentSyncMode;
+  sync_interval_seconds: number;
+  workspace_uid: number;
+  workspace_gid: number;
+  state_dir: string;
   server_id: string;
   image: string;
   args: string[];

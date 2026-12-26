@@ -42,7 +42,7 @@ var (
 	ErrReadOnly = &Error{"files.read_only"}
 	ErrQuota    = &Error{"files.quota_exceeded"}
 	// ErrTooLarge is a file whose entry would exceed the storage
-	// server's payload limit (about 15 GiB of content), refused before its
+	// server's payload limit (about 13 GiB of content), refused before its
 	// content is uploaded, or a request the server refused as too large.
 	ErrTooLarge = &Error{"files.too_large"}
 	// ErrInvalidRange is a negative offset or length.
@@ -50,6 +50,10 @@ var (
 	// ErrUnavailable is a storage server that cannot be reached, stalls,
 	// refuses the area's key or answers outside the contract.
 	ErrUnavailable = &Error{"files.storage_unavailable"}
+	// ErrLeased is a write to an exclusive area without the epoch of its
+	// live lease (another holder has it, or nobody does), and a lease
+	// acquire while another holder's lease is live.
+	ErrLeased = &Error{"files.leased"}
 )
 
 // Code returns the files.* code of err, or "" when err carries none.
@@ -68,12 +72,16 @@ type Target struct {
 }
 
 // Access is what the gateway resolved for one area: its keys and target,
-// and whether the caller may write.
+// whether the caller may write, whether the area is exclusive (one lease
+// holder writes it, and it alone carries snapshot marks) and whether the
+// caller is the gateway itself (its loops and jobs, not a user).
 type Access struct {
-	AreaID   string
-	Keys     *areacrypt.Keys
-	Target   Target
-	Writable bool
+	AreaID    string
+	Keys      *areacrypt.Keys
+	Target    Target
+	Writable  bool
+	Exclusive bool
+	System    bool
 }
 
 // Options configure a Client. Resolve and HTTP are required; zero values of
@@ -164,10 +172,14 @@ type Node struct {
 	Target            string // a symlink's target
 	VersionID, FileID string
 	Chunks            []string
+	// Sizes is the plaintext size of each chunk, in order; nil for an
+	// entry written without them (a reader then sizes chunks with HEAD).
+	Sizes []int64
 }
 
 func exportNode(n Node) Node {
 	n.Chunks = slices.Clone(n.Chunks)
+	n.Sizes = slices.Clone(n.Sizes)
 	return n
 }
 
@@ -184,7 +196,7 @@ func (c *Client) Stat(ctx context.Context, areaID, path string) (Node, error) {
 		return Node{}, err
 	}
 	var n Node
-	err = st.view(ctx, func(t *tree) error {
+	err = st.viewCurrent(ctx, func(t *tree) error {
 		var ok bool
 		if n, ok = t.lookup(path); !ok {
 			return ErrNotFound
@@ -207,7 +219,7 @@ func (c *Client) List(ctx context.Context, areaID, dir string, depth int) ([]Nod
 		return nil, err
 	}
 	var out []Node
-	err = st.view(ctx, func(t *tree) error {
+	err = st.viewCurrent(ctx, func(t *tree) error {
 		if n, ok := t.lookup(dir); !ok || n.Type != typeDir {
 			return ErrNotFound
 		}
@@ -231,7 +243,7 @@ func (c *Client) fileNode(ctx context.Context, areaID, path string) (*areaState,
 		return nil, Node{}, err
 	}
 	var n Node
-	err = st.view(ctx, func(t *tree) error {
+	err = st.viewCurrent(ctx, func(t *tree) error {
 		var ok bool
 		if n, ok = t.lookup(path); !ok || n.Type != typeFile {
 			return ErrNotFound
@@ -267,13 +279,20 @@ func (c *Client) ReadRange(ctx context.Context, areaID, path string, off, n int6
 	if n < end-off {
 		end = off + n
 	}
-	want, first, err := c.chunksInRange(ctx, st, node.Chunks, off, end)
+	lo, hi, first, err := c.chunksInRange(ctx, st, &node, off, end)
 	if err != nil {
 		return nil, Node{}, err
 	}
-	data, err := c.fetch(ctx, st, want)
+	data, err := c.fetch(ctx, st, node.Chunks[lo:hi])
 	if err != nil {
 		return nil, Node{}, err
+	}
+	if len(node.Sizes) == len(node.Chunks) {
+		for i, d := range data {
+			if int64(len(d)) != node.Sizes[lo+i] {
+				return nil, Node{}, fmt.Errorf("%w: a chunk does not match its recorded size", ErrUnavailable)
+			}
+		}
 	}
 	out := sliceRange(data, first, off, end)
 	if int64(len(out)) != end-off {
@@ -282,27 +301,36 @@ func (c *Client) ReadRange(ctx context.Context, areaID, path string, off, n int6
 	return out, node, nil
 }
 
-// chunksInRange returns the chunks of ids (a file's chunks, in order) that
-// overlap the bytes [off, end), and the file offset of the first of them.
-func (c *Client) chunksInRange(ctx context.Context, st *areaState, ids []string, off, end int64) (want []string, first int64, err error) {
+// chunksInRange returns the chunks n.Chunks[lo:hi] that overlap the bytes
+// [off, end) of the file n, and the file offset of the first of them. The
+// chunk sizes come from the entry when it records them, else from the
+// chunk cache or a HEAD per leading chunk.
+func (c *Client) chunksInRange(ctx context.Context, st *areaState, n *Node, off, end int64) (lo, hi int, first int64, err error) {
+	recorded := len(n.Sizes) == len(n.Chunks)
+	lo = -1
 	var pos int64
-	for _, id := range ids {
+	for i, id := range n.Chunks {
 		if pos >= end {
 			break
 		}
-		size, err := c.chunkSize(ctx, st, id)
-		if err != nil {
-			return nil, 0, err
+		var size int64
+		if recorded {
+			size = n.Sizes[i]
+		} else if size, err = c.chunkSize(ctx, st, id); err != nil {
+			return 0, 0, 0, err
 		}
 		if pos+size > off {
-			if len(want) == 0 {
-				first = pos
+			if lo < 0 {
+				lo, first = i, pos
 			}
-			want = append(want, id)
+			hi = i + 1
 		}
 		pos += size
 	}
-	return want, first, nil
+	if lo < 0 {
+		return 0, 0, 0, nil
+	}
+	return lo, hi, first, nil
 }
 
 // sliceRange cuts the bytes [off, end) of a file out of data, its
@@ -483,7 +511,7 @@ func (c *Client) Write(ctx context.Context, areaID, path string, r io.Reader, o 
 	if mtime.IsZero() {
 		mtime = c.now()
 	}
-	n := Node{Path: path, Type: typeFile, Size: up.size, Exec: o.Exec, MTime: mtime.UTC(), Chunks: up.ids}
+	n := Node{Path: path, Type: typeFile, Size: up.size, Exec: o.Exec, MTime: mtime.UTC(), Chunks: up.ids, Sizes: up.sizes}
 	return c.commitFile(ctx, st, up, n, o.BaseVersion, base, o.Writer)
 }
 

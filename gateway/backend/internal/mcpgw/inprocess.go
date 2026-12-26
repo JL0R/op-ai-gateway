@@ -6,6 +6,7 @@ package mcpgw
 import (
 	"context"
 	"encoding/json"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
 	"slices"
 )
@@ -31,9 +32,19 @@ func (g *Gateway) ListTools(ctx context.Context, p Principal, serverIDs []string
 	out := make([]NamedTool, 0, len(entries))
 	for _, e := range entries {
 		_, approval := g.settings(e.srv)
-		out = append(out, NamedTool{Name: e.name, ServerID: e.srv.ID, ServerSlug: e.srv.Slug, Approval: approval, Tool: e.tool})
+		out = append(out, NamedTool{Name: e.name, ServerID: e.srv.ID, ServerSlug: e.srv.Slug, Approval: ToolApproval(e.srv, e.tool, approval), Tool: e.tool})
 	}
 	return out, nil
+}
+
+// ToolApproval is the approval a tool of srv needs given the server's setting.
+// The file tools of a builtin_files server split by tool: the read-only ones
+// never ask whatever the setting, the write tools follow it.
+func ToolApproval(srv routing.McpServer, t Tool, setting string) string {
+	if srv.Kind == mcpconf.KindFiles && t.ReadOnly {
+		return mcpconf.ApprovalAuto
+	}
+	return setting
 }
 
 // CallTool calls the tool name ("<slug>_<tool>") in-process, against the

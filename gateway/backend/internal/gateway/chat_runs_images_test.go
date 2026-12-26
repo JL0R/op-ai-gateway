@@ -1196,7 +1196,7 @@ func TestImageRunUserCancelStaysACancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startChatRun: %v", err)
 	}
-	if !srv.ChatRuns.cancelChat(owner.UserID, chatID) {
+	if !srv.ChatRuns.cancelChat(chatID) {
 		t.Fatal("cancelChat found no active run to cancel")
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })

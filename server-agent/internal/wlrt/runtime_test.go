@@ -104,6 +104,7 @@ type fakeCtr struct {
 	exit                     int
 	port                     int
 	env                      []string
+	mounts                   []docker.Mount
 }
 
 type fakeDocker struct {
@@ -134,9 +135,27 @@ type fakeDocker struct {
 	pullGate     chan struct{} // when set, Pull waits for it (or ctx)
 	startGate    chan struct{} // when set, Start waits for it (or ctx)
 	stopGate     chan struct{} // when set, Stop records the call, then waits for it (or ctx)
+	stopErr      error         // when set, Stop records the call and fails with it
+	killErr      error         // when set, Kill records the call and fails with it
+	removeErr    error         // when set, Remove records the call and fails with it
 	// onCreateErr runs (under mu) when createErr is returned: it lets a test
 	// leave a half-created container behind, as a failed cleanup does.
 	onCreateErr func(name string, cfg docker.CreateConfig)
+	// Volumes (volumes_test.go): the exit code of every Exec, the user the
+	// image configures (Inspect), a Pause failure, and the hook run at every
+	// Pause and Unpause (under no lock). execHang makes every Exec block
+	// until its context ends (the exec stays running: ExecRunning reports
+	// it until execDone), unpauseErr fails every Unpause.
+	execCode   int
+	imageUser  string
+	pauseErr   error
+	unpauseErr error
+	onPause    func(id string, pausing bool)
+	execHang   bool
+	execSeq    int
+	execLive   map[string]bool
+	// execRunningErr fails every ExecRunning.
+	execRunningErr error
 }
 
 func newFakeDocker() *fakeDocker {
@@ -228,7 +247,7 @@ func (f *fakeDocker) Create(_ context.Context, name string, cfg docker.CreateCon
 	}
 	f.seq++
 	id := fmt.Sprintf("d%04d", f.seq)
-	f.ctrs[id] = &fakeCtr{id: id, name: name, image: cfg.Image, network: cfg.HostConfig.NetworkMode, labels: cfg.Labels, env: cfg.Env}
+	f.ctrs[id] = &fakeCtr{id: id, name: name, image: cfg.Image, network: cfg.HostConfig.NetworkMode, labels: cfg.Labels, env: cfg.Env, mounts: cfg.HostConfig.Mounts}
 	return id, nil
 }
 
@@ -262,8 +281,11 @@ func (f *fakeDocker) Start(ctx context.Context, id string) error {
 func (f *fakeDocker) Stop(ctx context.Context, id string, _ time.Duration) error {
 	f.mu.Lock()
 	f.record("stop " + id)
-	gate := f.stopGate
+	gate, stopErr := f.stopGate, f.stopErr
 	f.mu.Unlock()
+	if stopErr != nil {
+		return stopErr
+	}
 	if gate != nil {
 		select {
 		case <-gate:
@@ -281,10 +303,28 @@ func (f *fakeDocker) Stop(ctx context.Context, id string, _ time.Duration) error
 	return nil
 }
 
+func (f *fakeDocker) Kill(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("kill " + id)
+	if f.killErr != nil {
+		return f.killErr
+	}
+	c := f.ctrs[id]
+	if c == nil {
+		return &docker.Error{Reason: docker.ReasonNotFound}
+	}
+	c.running = false
+	return nil
+}
+
 func (f *fakeDocker) Remove(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("remove " + id)
+	if f.removeErr != nil {
+		return f.removeErr
+	}
 	if f.ctrs[id] == nil {
 		return &docker.Error{Reason: docker.ReasonNotFound}
 	}
@@ -326,7 +366,7 @@ func (f *fakeDocker) inspectLocked(id string) (docker.ContainerInfo, error) {
 	if !c.running {
 		port = 0 // Docker publishes no port for a stopped container
 	}
-	return docker.ContainerInfo{ID: c.id, State: st, Running: c.running, ExitCode: c.exit, HostPort: port, ImageDigest: digest, Labels: c.labels}, nil
+	return docker.ContainerInfo{ID: c.id, State: st, Running: c.running, ExitCode: c.exit, HostPort: port, ImageDigest: digest, Labels: c.labels, User: f.imageUser}, nil
 }
 
 func (f *fakeDocker) ListLabelled(ctx context.Context, label string) ([]docker.ContainerSummary, error) {

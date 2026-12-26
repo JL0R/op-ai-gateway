@@ -15,7 +15,14 @@ Decision records:
 [ADR-177](../09-architecture-decisions.md#adr-177--the-vault-is-brokered-by-default-and-releases-a-credential-only-where-its-owner-allows-it)
 (the vault: brokered by default, explicit release) and
 [ADR-178](../09-architecture-decisions.md#adr-178--every-session-gets-its-own-instance-instance-stop-is-a-router-operation-and-energy-is-kept-per-instance)
-(per-session instances, instance stop and per-instance energy). The container side is
+(per-session instances, instance stop and per-instance energy; amended by
+[ADR-190](../09-architecture-decisions.md#adr-190--agent-sessions-survive-a-serveragent-restart-through-a-state-area-and-session-load),
+sessions surviving a ServerAgent restart). The files an agent works on are
+[File Areas §16 and §17](file-areas.md#16-agent-working-copies), under
+[ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)
+(the one bind mount) and
+[ADR-187](../09-architecture-decisions.md#adr-187--agent-working-copies-sync-in-four-modes-and-auto-picks-the-path-by-round-trip-time)
+(sync modes). The container side is
 [Workload Containers](workload-containers.md), the tool side [MCP Gateway](mcp-gateway.md), the
 identities [Security, Authentication & Authorization](security-auth-rbac.md).
 
@@ -95,8 +102,14 @@ directly (`container.agent_not_linkable`, 400).
 | `task_permission_wait_seconds` | default **600**, 1 to 86400 |
 | `initial_mode` | default `agent`, passed as `INITIAL_AGENT_MODE` |
 | `default_model` | optional gateway model name applied as the session config option `model` |
+| `sync_mode` | how the session's file areas sync ([File Areas §16](file-areas.md#16-agent-working-copies)): `auto` (default), `live`, `interval` or `start_end` |
+| `sync_interval_seconds` | the `interval` mode's period, 5 to 86400, default **30** |
+| `workspace_uid`, `workspace_gid` | the owner of the working trees in the container, 0 to 2^31-1, default **1000** (0 is allowed) |
+| `state_dir` | the absolute container path of the agent's own state (Codex: `/home/node/.codex`), empty (the default) for none; it turns on the hidden state area and survival ([§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)); not `/`, not `/workspace`, `/proc`, `/sys` or `/dev` |
 
-A range violation of any timeout is `400 agents.timeout_invalid`; a personal template from a caller without
+A bad sync setting (a mode that is not `auto`, `live`, `interval` or `start_end`, an interval outside 5 to 86400, a
+negative uid or gid, a `state_dir` that is not an absolute clean path or lies in one of the refused places) is
+`400 agents.sync_invalid`. A range violation of any timeout is `400 agents.timeout_invalid`; a personal template from a caller without
 the right or on a server without the opt-in is `403 agents.own_not_allowed`; a personal template linked into a
 resource group is `400 agents.personal_not_linkable`.
 
@@ -159,9 +172,11 @@ own id), `instance_key`, `state`, `end_reason`, `created_at`, `started_at`, `end
 **States:** `starting`, `ready`, `prompting`, `awaiting_permission`, `ended`, `failed` (a start that never
 reached `ready`). **End reasons:** `user_stopped`, `idle`, `max_duration`, `instance_crashed`,
 `clone_failed`, `agent_error`, `module_disabled`, `parent_locked`, `gateway_restart_unrecoverable`,
-`instance_lost`, `document_full`, `task_done`. `instance_crashed` and `instance_lost` both mean the instance
+`instance_lost`, `document_full`, `task_done`, `member_removed` (the session's owner left a file project, was
+removed from it, or the project was deleted) and `role_changed` (their role in the project changed, an heir of a
+leaving owner included: the session's area keys were minted with the old access); the hub sweep re-checks both every 60 s. `instance_crashed` and `instance_lost` both mean the instance
 is gone: `instance_lost` when the gateway dropped it (a definition change) or its ServerAgent was lost (a
-restart), `instance_crashed` for anything else, see [§12](#12-failure-behaviour).
+restart, unless the session has a live state area, [§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)), `instance_crashed` for anything else, see [§12](#12-failure-behaviour).
 
 ### 4.1 Start
 
@@ -179,8 +194,10 @@ not the caller's, inactive, no `gateway:use`, or `agent_access` does not cover t
    (`OP_AI_GATEWAY_PUBLIC_URL`, which must be set: the container reaches the gateway by its public URL),
    `OP_RUN_TOKEN`, `OP_SESSION_ID`, `OP_GIT_URL` (the git broker URL `<public>/git/<host>/<path>` of the
    repository) and `OP_GIT_REF` when the session has a repository, `INITIAL_AGENT_MODE`, `CODEX_CONFIG`
-   (with MCP access, [§11](#11-codex-specifics)), and the released vault entries under their `release_env`
-   names. The gateway-owned names win over a released entry's.
+   (with MCP access, [§11](#11-codex-specifics)), `OP_WORKSPACE_DIR=/workspace` and, with a repository in a
+   writable owner root, `OP_REPO_DIR`, `OP_WORKTREE_DIR` and `OP_BRANCH`
+   ([§10.1](#101-area-working-copies)), and the released vault entries under their `release_env` names. The
+   gateway-owned names win over a released entry's.
 3. ACP `initialize` (protocol version 1; client capabilities: **no `fs`, no `terminal`**,
    `auth._meta.gateway: true`), then `authenticate` with method `gateway` and
    `_meta.gateway = {baseUrl: "<public>/v1", headers: {Authorization: "Bearer <run token>"}, providerName:
@@ -304,7 +321,7 @@ and `mask` probes return the id of the process that answered.
 |---|---|
 | Same boot id, `live: false` (the removed instance's retained tail), or a 404 | `instance_crashed`. The detail is the last non-empty line of the tail, trimmed and cut to 300 characters on a rune boundary; empty on a 404 |
 | Same boot id, `live: true` (the instance still runs, or the router has not finished removing it) | The hub probes once more after 250 ms. `live: false` or a 404 then is `instance_crashed` with that answer's detail; another boot id is `instance_lost`. `live: true` again (or no answer) means the relay was lost and not the process: a `ready` session **recovers**, and the recovery's probes decide (a live instance is redialed, a removed one ends `instance_crashed` with its retained tail's line). A session that never reached `ready` ends `instance_crashed` with the re-probe's line (no answer: the first one's) |
-| Another boot id | `instance_lost`: the ServerAgent restarted and its adoption removed the instance |
+| Another boot id | `instance_lost`: the ServerAgent restarted and its adoption removed the instance, unless the session has a live state area ([§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)), which is re-dialled and resumed |
 | No answer (connection refused, a timeout, `503 agent_offline` from the gateway's own route checks, no boot id, or a refusal other than 404 from the same boot id) | The session **recovers** |
 
 Any answer with another boot id, a refusal included, is a restart.
@@ -627,6 +644,76 @@ A ServerAgent without a flag degrades instead of being refused: the hub falls ba
 `ready`, `prompting` or `awaiting_permission` session. A release from any other state is refused with
 `503 vault.mask_failed`, on every ServerAgent ([§8.4](#84-release)).
 
+Agent version **0.41.0** adds two features, both declared only when `workload_areas_dir` is set and never on
+Windows: **`area_sync`** (capabilities-template value 16, bit 4: the router reads `X-OP-Instance-Areas`) and **`workload_volumes`** (value 32, bit 5, which also needs the value-16 areas directory;
+[Workload Containers §13](workload-containers.md#13-persistent-volumes)). `workload_volumes` is also withheld
+when the agent runs without root or `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER`.
+
+### 10.1 Area working copies
+
+A session started from a chat gets the **areas** of that chat's roots as working copies in its container
+([File Areas §16](file-areas.md#16-agent-working-copies) has the model; this section is the container side).
+
+- **The header.** The gateway sends the areas as `X-OP-Instance-Areas`, at most **256 KiB** (the listener allows
+  640 KiB), together with `X-OP-Instance-Env` and **only on the `instance_env_required` retry**, so an instance that
+  already exists never receives keys again. A malformed header is `400 router.bad_instance_areas`. The combined
+  size of env and areas over the cap fails the start.
+- **Where the copies live.** `<workload_areas_dir>/<instance id>/<area id>/work`, bind-mounted at
+  `/workspace<root>` (so `/me` is `/workspace/me`), read-only for a read-only grant, owned by the template's
+  `workspace_uid` and `workspace_gid` (the agent chowns the tree when it can; without root it logs
+  `sync.chown_failed` once). A root nested in another root is excluded from the parent copy. `OP_WORKSPACE_DIR` is
+  `/workspace`; the agent starts there when the session has no repository.
+- **Start.** The first pull runs **before** the container is created and retries for up to 30 s on an unavailable
+  storage server, because the gateway mints the session's key just before the start and the storage server learns
+  it with its next document; a pull that still fails fails the start (`area_sync_failed`); a mount that does not pass
+  the policy is `mount_refused` ([ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)).
+- **Stop.** The order is **stop the container (a failed stop is killed), then push, then remove**; the gateway
+  revokes the session's area keys only after a **confirmed** stop and a sweep of the hub (a stop answered `404`
+  without `instance_not_found` counts as unconfirmed, and keys are revoked at the latest 75 minutes after the end).
+  A failed final push is answered `503 final_push_failed`, the copy is kept and the push is retried with backoff
+  (5 s doubling to 5 min) within `workload_area_grace_seconds` (default 3600); the instance's status then carries
+  the sync code `sync.final_push_failed`. A final push still pending when the ServerAgent restarts **cannot be
+  retried** (the keys are in memory only); the shutdown try, made after the containers stopped, is the last chance.
+  The agent's own shutdown stops containers that hold copies before pushing.
+- **After a restart.** A recovery redial builds env and areas lazily, only when the router answers
+  `instance_env_required`. A stopped instance's copy stays for the grace period and a returning instance reuses
+  it; leftover instance directories below the areas directory are removed once they hold nothing but area
+  directories (the same sweep matches real `ctr_…` ids for volumes).
+- **Sharing.** In a shared project chat the session is the creator's: it mounts **the creator's `/me`**, and its
+  tool output reaches the shared transcript, so members read what the agent read from there; only the creator
+  prompts it.
+- **The repository.** With a repository and a writable owner root the entrypoint clones `OP_GIT_URL` once into
+  `OP_REPO_DIR` (`<owner root>/repos/<name>`) and works in `OP_WORKTREE_DIR` on branch `OP_BRANCH`
+  (`op/<session id>`); the broker bearer is exported to codex-acp through `GIT_CONFIG_*`, never written into the
+  shared `.git/config`, and `gc.auto` stays off (`sync.repo_gc_enabled` reports a dropped setting). Without it, or for
+  a reader, the old ephemeral clone at `/workspace/repo` is used.
+- **Reported state.** `GET /c/<id>/u/<key>/areas` answers the instance's copies as sync states (`404
+  container.not_found` for an unknown container, with reason `instance_not_found` for an unknown instance); the
+  gateway turns it into `GET /api/portal/chats/{id}/sync`.
+
+### 10.2 The state area and surviving a ServerAgent restart
+
+With `state_dir` set the session has a **hidden state area** ([File Areas §17](file-areas.md#17-the-agent-state-area-and-surviving-a-serveragent-restart),
+[ADR-190](../09-architecture-decisions.md#adr-190--agent-sessions-survive-a-serveragent-restart-through-a-state-area-and-session-load)).
+Its entry in `X-OP-Instance-Areas` has `kind: "state"`, `mount_path` (the `state_dir`), `lease_holder`
+(`<workload server id>/<agent session id>`), mode `interval` at 30 s; there is at most one. The router answers
+`503` with reason `area_leased` when the area's lease is held by another live holder.
+
+**Survival.** A session whose template has `state_dir` and which has a live state area (owner `session`, scope
+`state`, mode `exclusive`) is not ended when its instances are dropped:
+
+- after a **ServerAgent restart** (a new boot id) or a **change of the definition's spec hash** the hub re-dials the
+  instance with the same environment and areas (the portal's drop hook now passes `deleted`: a changed definition
+  *marks* its sessions for 5 minutes, a deleted one still ends them `instance_lost`) and the agent starts fresh,
+  reads its thread from the state directory and the hub runs ACP `session/load`;
+- it needs the current template's `state_dir` to equal the start's, file areas on and `area_sync` on the server's
+  agent, else `instance_lost`;
+- a session whose template has no `state_dir` (or whose state area is gone) ends `instance_lost` as before.
+
+The ServerAgent's lease keeper renews every 10 s with a TTL of 30 s, regains a lease that merely ran out and gives
+up when the epoch moved; the sync state then reads `lease_lost`. The portal shows an **"Agent state"** chip when the
+state area has an error or is paused ([File Areas §17](file-areas.md#17-the-agent-state-area-and-surviving-a-serveragent-restart)).
+
 ## 11. Codex specifics
 
 codex-acp 2.16.1 drops a `session/new` MCP server whose name `CODEX_CONFIG` already defines, and has no
@@ -653,9 +740,11 @@ name" notice. This configures Codex-based agents only; other agent software keep
 | Agent sends garbage | Unknown methods and responses to unknown ids are dropped or answered `-32601`; the session stays alive. A line over 16 MiB ends it `agent_error` |
 | Two frontends answer one permission request | Exactly one answer reaches the agent; the other frontend gets the resolved notice |
 | Gateway restart | [§4.6](#46-gateway-restart) |
-| ServerAgent restart, or a change of the container definition's spec hash | The instances are dropped. **Accepted until #509 (persistent volumes):** the sessions of that template end `instance_lost`, and the portal warns before saving such a change. A definition write that changes the spec hash or moves the definition to another server (through the template or the generic container routes, secrets included) queues the end of every session on it (`Hub.StopContainer`) after the store write and before the new workload document goes out, so the relay EOF that follows finds the session ending. A ServerAgent restart is not announced by the protocol: the relay EOF it causes reads as `instance_lost` because the probe answers with another boot id (on a ServerAgent before 0.39.0, by the stream rule) |
+| ServerAgent restart, or a change of the container definition's spec hash | The instances are dropped. A session of a template **with `state_dir`** and a live state area is re-dialled and resumed with `session/load` ([§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)); the sessions of a template without one end `instance_lost`, and the portal warns before saving such a change. A definition write that changes the spec hash or moves the definition to another server (through the template or the generic container routes, secrets included) queues the end of every session on it (`Hub.StopContainer`) after the store write and before the new workload document goes out, so the relay EOF that follows finds the session ending; a session that can survive ([§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)) is marked for re-dial instead, and a deleted definition still ends it. A ServerAgent restart is not announced by the protocol: the relay EOF it causes reads as `instance_lost` (because the probe answers with another boot id; on a ServerAgent before 0.39.0, by the stream rule) unless the session survives |
 | Chat document full | `document_full` |
 | Template deleted | The sessions end `instance_lost` (queued after the delete, before the document push); their rows and tokens cascade away with the template |
+| A member leaves, is removed from or changes role in a file project, or the project is deleted | The member's agent sessions in that project end `member_removed` or `role_changed` (every member's, for a deleted project), so the area keys minted with the old access are revoked by the normal stop; the hub re-checks every 60 s, so a session the change missed (a failed lookup, a gateway restart) ends at the next sweep ([File Areas §14](file-areas.md#14-file-projects)) |
+| The agent state area's lease is lost | The copy shows `lease_lost`; the keeper regains a lease that only ran out, gives up when the epoch moved; the final push then fails and the copy is kept for the grace period ([§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)) |
 | Module turned off | Run tokens stop within the 5 s cache; sessions end `module_disabled` at the next parent check, at most 60 s later |
 
 Egress from an agent container is **unrestricted** until the planned internet gateway (#528): a released
@@ -711,7 +800,7 @@ environment variable is `OP_AI_GATEWAY_BROKER_MAX_BYTES` ([Configuration](../ref
 Error codes introduced here: `agents.*` (`module_disabled` 409, `module_check_failed` 500, `not_found` 404,
 `session_not_found` 404, `own_not_allowed` 403, `personal_not_linkable` 400, `slug_invalid`/`slug_taken`,
 `repo_url_invalid`, `repo_hosts_invalid`, `repo_not_allowed`, `max_sessions_invalid`, `timeout_invalid`,
-`approval_invalid`, `field_invalid`, `access_none` 403, `template_not_usable` 400 (token setting),
+`approval_invalid`, `sync_invalid` 400, `field_invalid`, `access_none` 403, `template_not_usable` 400 (token setting),
 `service_not_supported` 400, `key_required` 409, `max_sessions` 409, `parent_unknown` 503, `prompt_invalid`
 400, `config_option_invalid` 400, `hub_unavailable` 503, `request_failed` 500, `token_sessions_failed` 500),
 `vault.*` (`vault.mask_failed` 503 is new: an on-demand release whose value could not be masked on the

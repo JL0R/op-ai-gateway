@@ -39,6 +39,7 @@ type fakeEnsurer struct {
 	instMu   sync.Mutex
 	instKeys []string
 	instEnvs []map[string]string // one per EnsureInstance call (nil = no header)
+	instArea [][]InstanceArea    // one per EnsureInstance call
 
 	transport string // Transport answer
 
@@ -46,8 +47,11 @@ type fakeEnsurer struct {
 	lastText string // InstanceLastStderr answer
 	lastErr  error
 	maskErr  error // AddInstanceMask error
-	stopMu   sync.Mutex
-	stopKeys []string
+	// areaStates and areaStatesErr answer InstanceAreaStates.
+	areaStates    []AreaSyncState
+	areaStatesErr error
+	stopMu        sync.Mutex
+	stopKeys      []string
 }
 
 func (f *fakeEnsurer) StopInstance(_ context.Context, id, key string) error {
@@ -63,6 +67,10 @@ func (f *fakeEnsurer) InstanceLastStderr(context.Context, string, string) (Stder
 
 func (f *fakeEnsurer) AddInstanceMask(context.Context, string, string, []MaskValue) (int, error) {
 	return 0, f.maskErr
+}
+
+func (f *fakeEnsurer) InstanceAreaStates(context.Context, string, string) ([]AreaSyncState, error) {
+	return f.areaStates, f.areaStatesErr
 }
 
 func (f *fakeEnsurer) OpenStdio(context.Context, string) (*stdioRelay, error) {
@@ -87,11 +95,12 @@ func (f *fakeEnsurer) Route(string) RouteInfo {
 	return RouteInfo{WorkloadType: f.wtype, Transport: f.transport, PerUser: f.wtype == "mcp" && !f.shared}
 }
 
-func (f *fakeEnsurer) EnsureInstance(_ context.Context, id, key string, env map[string]string) (string, func(), error) {
+func (f *fakeEnsurer) EnsureInstance(_ context.Context, id, key string, env map[string]string, areas []InstanceArea) (string, func(), error) {
 	f.gotID.Store(id)
 	f.instMu.Lock()
 	f.instKeys = append(f.instKeys, key)
 	f.instEnvs = append(f.instEnvs, env)
+	f.instArea = append(f.instArea, areas)
 	f.instMu.Unlock()
 	if f.instErr != nil {
 		return "", noop, f.instErr

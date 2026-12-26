@@ -32,6 +32,11 @@ function makeTemplate(over: Partial<AgentTemplate> = {}): AgentTemplate {
     task_permission_wait_seconds: 600,
     initial_mode: 'agent',
     default_model: '',
+    sync_mode: 'auto',
+    sync_interval_seconds: 30,
+    workspace_uid: 1000,
+    workspace_gid: 1000,
+    state_dir: '',
     state: 'stopped',
     container: {
       server_id: 'srv_1',
@@ -125,6 +130,11 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
       task_permission_wait_seconds: 600,
       initial_mode: 'agent',
       default_model: '',
+      sync_mode: 'auto',
+      sync_interval_seconds: 30,
+      workspace_uid: 1000,
+      workspace_gid: 1000,
+      state_dir: '',
       server_id: 'srv_1',
       image: 'ghcr.io/x/codex@sha256:abc',
       args: [],
@@ -134,6 +144,41 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
       startup_timeout_seconds: 120,
     });
     await waitFor(() => expect(onCreated).toHaveBeenCalled());
+  });
+
+  it('sends the area sync settings of the template', async () => {
+    const { api } = renderEditor(makeTemplate());
+    await screen.findByLabelText(new RegExp(`^${t.workloadContainerServerLabel}`));
+    await choose(t.agentTemplateSyncModeLabel, t.agentTemplateSyncModeStartEnd);
+    type(t.agentTemplateSyncIntervalLabel, '60');
+    type(t.agentTemplateWorkspaceUidLabel, '0');
+    type(t.agentTemplateWorkspaceGidLabel, '1002');
+    type(t.agentTemplateStateDirLabel, 'home/node');
+    expect(screen.getByText(t.agentTemplateStateDirInvalid)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+    for (const reserved of ['/workspace', '/workspace/state', '/proc/x', '/dev']) {
+      type(t.agentTemplateStateDirLabel, reserved);
+      expect(screen.getByText(t.agentTemplateStateDirInvalid)).toBeInTheDocument();
+    }
+    type(t.agentTemplateStateDirLabel, '/workspaces/state');
+    expect(screen.queryByText(t.agentTemplateStateDirInvalid)).toBeNull();
+    type(t.agentTemplateStateDirLabel, '/home/node/.codex');
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateAgentTemplate).toHaveBeenCalledTimes(1));
+    expect(api.updateAgentTemplate.mock.calls[0][1]).toMatchObject({
+      sync_mode: 'start_end',
+      sync_interval_seconds: 60,
+      workspace_uid: 0,
+      workspace_gid: 1002,
+      state_dir: '/home/node/.codex',
+    });
+  });
+
+  it('refuses an interval out of range on the client', async () => {
+    renderEditor(makeTemplate());
+    await screen.findByLabelText(new RegExp(`^${t.workloadContainerServerLabel}`));
+    type(t.agentTemplateSyncIntervalLabel, '4');
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
   });
 
   it('shows the translated message of the server error code', async () => {

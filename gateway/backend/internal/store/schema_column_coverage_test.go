@@ -211,7 +211,7 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 			seeded: []string{
 				"admin_state", "args", "cpu_millis", "created_at", "created_by", "env", "health_path", "id",
 				"idle_timeout_seconds", "image", "memory_mb", "mode", "name", "port", "registry_auth",
-				"server_id", "slug", "startup_timeout_seconds", "updated_at", "workload_type",
+				"server_id", "slug", "startup_timeout_seconds", "updated_at", "volumes", "workload_type",
 			},
 		},
 		"workload_container_secrets": {
@@ -305,11 +305,16 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		if !slices.Contains(tableColumns(context.Background(), t, s, "chats"), "pending_approval") {
 			t.Error("chats.pending_approval missing (round-tripped by TestMigration151)")
 		}
+		for _, col := range []string{"project_id", "shared", "creator_user_id"} {
+			if !slices.Contains(tableColumns(context.Background(), t, s, "chats"), col) {
+				t.Errorf("chats.%s missing (round-tripped by TestChatProjectColumnsRoundTrip)", col)
+			}
+		}
 	})
 }
 
 // TestAgentSchemaColumnsAllCovered is the #84 guard applied to the agent and
-// vault tables (migrations 154-156). agent_templates, agent_sessions,
+// vault tables (migrations 154-156, agent_templates' sync columns of 166). agent_templates, agent_sessions,
 // agent_run_tokens, vault_entries and vault_access_log round-trip every column
 // through TestAgentStoreConformance and TestVaultStoreConformance (distinct
 // non-zero values, DeepEqual on the read-back, on all three backends); the link
@@ -326,6 +331,8 @@ func TestAgentSchemaColumnsAllCovered(t *testing.T) {
 				"approval", "approval_wait_seconds", "container_id", "created_at", "default_model", "description", "id",
 				"idle_timeout_seconds", "initial_mode", "max_session_seconds", "max_sessions", "name", "owner_user_id",
 				"repo_hosts", "repo_ref", "repo_url", "slug", "task_permission_wait_seconds", "updated_at",
+				// migration 166
+				"state_dir", "sync_interval_seconds", "sync_mode", "workspace_gid", "workspace_uid",
 			},
 		},
 		"resource_group_agents": {
@@ -362,6 +369,31 @@ func TestAgentSchemaColumnsAllCovered(t *testing.T) {
 		},
 		"token_vault_entries": {
 			seeded: []string{"entry_id", "token_id"},
+		},
+	}
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		for table, cov := range tables {
+			assertColumnCoverage(context.Background(), t, s, table, cov)
+		}
+	})
+}
+
+// TestFileProjectSchemaColumnsAllCovered is the #84 guard applied to the file
+// project tables (migration 164): every column is round-tripped with a distinct
+// non-zero value by TestFileProjectConformance on the memory store and both SQL
+// dialects. chats.project_id, .shared and .creator_user_id (migration 165) are
+// pinned in TestMcpSchemaColumnsAllCovered and round-tripped by
+// TestChatProjectColumnsRoundTrip.
+func TestFileProjectSchemaColumnsAllCovered(t *testing.T) {
+	tables := map[string]columnCoverage{
+		"file_projects": {
+			seeded: []string{"created_at", "deleted_at", "id", "name", "owner_user_id", "storage_server_id", "updated_at"},
+		},
+		"file_project_members": {
+			seeded: []string{"joined_at", "project_id", "role", "user_id"},
+		},
+		"file_project_invites": {
+			seeded: []string{"created_at", "email_norm", "expires_at", "id", "invited_by", "project_id", "role", "token_sha256"},
 		},
 	}
 	forEachDialect(t, func(t *testing.T, s *SQLStore) {

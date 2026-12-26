@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"op-ai-server-agent/internal/wlrt/docker"
 	"strings"
 	"testing"
 )
@@ -64,7 +65,7 @@ func spec() ContainerSpec {
 }
 
 func TestBuildCreateConfigHardRefusals(t *testing.T) {
-	cfg := BuildCreateConfig(spec(), "op-wl-c1", 0)
+	cfg := BuildCreateConfig(spec(), "op-wl-c1", 0, nil)
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -107,10 +108,43 @@ func TestBuildCreateConfigHardRefusals(t *testing.T) {
 	if !strings.Contains(string(raw), `"HostIp":"127.0.0.1"`) {
 		t.Errorf("wire form lacks HostIp: %s", raw)
 	}
+
+	// The area working copies are the only host paths a container ever
+	// sees: bind mounts in HostConfig.Mounts, never Binds, Volumes or Tmpfs.
+	mounts := []docker.Mount{
+		{Type: docker.MountTypeBind, Source: "/srv/areas/i/far_1/work", Target: "/workspace/me"},
+		{Type: docker.MountTypeBind, Source: "/srv/areas/i/far_2/work", Target: "/workspace/me/groups/g", ReadOnly: true},
+	}
+	cfg = BuildCreateConfig(spec(), "op-wl-c1", 0, mounts)
+	raw, _ = json.Marshal(cfg)
+	m = map[string]any{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	hc = m["HostConfig"].(map[string]any)
+	for _, k := range []string{"Privileged", "CapAdd", "Devices", "DeviceRequests", "Binds", "PidMode", "IpcMode", "UTSMode", "Volumes", "Tmpfs"} {
+		if _, ok := m[k]; ok {
+			t.Errorf("with mounts: top-level key %s present", k)
+		}
+		if _, ok := hc[k]; ok {
+			t.Errorf("with mounts: HostConfig key %s present", k)
+		}
+	}
+	if len(cfg.HostConfig.Mounts) != 2 || cfg.HostConfig.Mounts[0] != mounts[0] || cfg.HostConfig.Mounts[1] != mounts[1] {
+		t.Errorf("Mounts = %+v", cfg.HostConfig.Mounts)
+	}
+	mounts[0].Source = "/etc" // the config holds its own copy
+	if cfg.HostConfig.Mounts[0].Source == "/etc" {
+		t.Error("the config aliases the caller's mounts")
+	}
+	if !strings.Contains(string(raw), `"Mounts":[{"Type":"bind","Source":"/srv/areas/i/far_1/work","Target":"/workspace/me"}`) ||
+		!strings.Contains(string(raw), `"ReadOnly":true`) {
+		t.Errorf("wire form of the mounts: %s", raw)
+	}
 }
 
 func TestBuildCreateConfigLabelsEnvAndOptionals(t *testing.T) {
-	cfg := BuildCreateConfig(spec(), "op-wl-c1", 64)
+	cfg := BuildCreateConfig(spec(), "op-wl-c1", 64, nil)
 	if cfg.HostConfig.PidsLimit != 64 {
 		t.Errorf("PidsLimit = %d", cfg.HostConfig.PidsLimit)
 	}
@@ -129,7 +163,7 @@ func TestBuildCreateConfigLabelsEnvAndOptionals(t *testing.T) {
 
 	s := spec()
 	s.Port, s.CPUMillis, s.Args = nil, nil, nil
-	cfg = BuildCreateConfig(s, "n", 0)
+	cfg = BuildCreateConfig(s, "n", 0, nil)
 	if cfg.HostConfig.NanoCPUs != 0 || len(cfg.HostConfig.PortBindings) != 0 || len(cfg.ExposedPorts) != 0 {
 		t.Errorf("optionals leaked: %+v", cfg)
 	}

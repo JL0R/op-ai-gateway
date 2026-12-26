@@ -16,12 +16,22 @@ import (
 // delivered to, and the area report only meaningful from, such an agent.
 const AgentFeatureAreaStore = "area_store"
 
+// AgentFeatureAreaExclusive is the feature a storage ServerAgent declares
+// with area_store when its store takes exclusive areas: the grant's
+// exclusive flag, leases with fencing epochs, snapshot marks and the lease
+// break (ServerAgent 0.41.0). An area_store agent without it ignores the
+// flag, so volumes and state areas are placed only where it is declared.
+const AgentFeatureAreaExclusive = "area_exclusive"
+
 // AgentAreaGrantDTO is one area of a storage server in the transfer document. It
-// mirrors the agent's transfer.AreaGrant byte for byte.
+// mirrors the agent's transfer.AreaGrant byte for byte. Exclusive is set for an
+// area of mode exclusive: the storage server then fences every append with the
+// epoch of the area's lease.
 type AgentAreaGrantDTO struct {
 	AreaID     string            `json:"area_id"`
 	QuotaBytes int64             `json:"quota_bytes"`
 	Keys       []AgentAreaKeyDTO `json:"keys"`
+	Exclusive  bool              `json:"exclusive,omitempty"`
 }
 
 // AgentAreaKeyDTO is one access key of an area: the SHA-256 of its secret and the
@@ -44,8 +54,11 @@ type AgentAreaReportDTO struct {
 }
 
 // areaGrants builds the areas section of serverID's storage section: every area on
-// the server, soft-deleted ones included so a purge can still authenticate. It is
-// empty while the files module is off or the agent does not declare area_store.
+// the server, soft-deleted ones included so a purge can still authenticate, with the
+// SHA-256 and access of every secret of the area -- the gateway's own and each agent
+// session's (agent_session:<id>, minted by AgentSessionAreas and removed by
+// RevokeAgentSessionAreas), never a secret itself. It is empty while the files module
+// is off or the agent does not declare area_store.
 func (s *Service) areaGrants(ctx context.Context, serverID string) ([]AgentAreaGrantDTO, error) {
 	if s.fileAreas == nil || !s.agentHas(serverID, AgentFeatureAreaStore) {
 		return nil, nil
@@ -71,7 +84,7 @@ func (s *Service) areaGrants(ctx context.Context, serverID string) ([]AgentAreaG
 			keys = append(keys, AgentAreaKeyDTO{SecretSHA256: sec.SecretSHA256, Access: sec.Access})
 		}
 		sort.Slice(keys, func(i, j int) bool { return keys[i].SecretSHA256 < keys[j].SecretSHA256 })
-		out = append(out, AgentAreaGrantDTO{AreaID: a.ID, QuotaBytes: a.QuotaBytes, Keys: keys})
+		out = append(out, AgentAreaGrantDTO{AreaID: a.ID, QuotaBytes: a.QuotaBytes, Keys: keys, Exclusive: a.Mode == AreaModeExclusive})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].AreaID < out[j].AreaID })
 	return out, nil

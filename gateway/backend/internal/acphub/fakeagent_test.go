@@ -13,6 +13,7 @@ import (
 	"net"
 	"op-ai-gateway/internal/acp"
 	"op-ai-gateway/internal/routing"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -333,6 +334,9 @@ type fakeRelay struct {
 	dialed    chan *fakeAgent
 	dialTries chan struct{}
 
+	// dialErr, when set, is every Dial's answer.
+	dialErr error
+
 	// boot is the boot id every Dial returns ("" as from a router before 0.39.0), unless
 	// bootFor names one for dial n (1-based).
 	boot    string
@@ -343,6 +347,11 @@ type fakeRelay struct {
 	tails      []tailAnswer
 	tailCalls  int
 	tailProbes chan struct{}
+
+	// stopErr, when set, is every StopInstance's answer (after recording it); stopHang
+	// makes StopInstance wait for its context instead and return its error.
+	stopErr  error
+	stopHang bool
 }
 
 // tailAnswer is one scripted LastStderr answer.
@@ -359,7 +368,7 @@ func newFakeRelay(t *testing.T) *fakeRelay {
 	}
 }
 
-func (r *fakeRelay) Dial(_ context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error) {
+func (r *fakeRelay) Dial(ctx context.Context, containerID, instanceKey string, spec InstanceSpec) (io.ReadWriteCloser, string, error) {
 	r.mu.Lock()
 	r.dialTries <- struct{}{}
 	if r.failDials > 0 {
@@ -367,9 +376,28 @@ func (r *fakeRelay) Dial(_ context.Context, containerID, instanceKey string, env
 		r.mu.Unlock()
 		return nil, "", errDialRefused
 	}
+	if r.dialErr != nil {
+		err := r.dialErr
+		r.mu.Unlock()
+		return nil, "", err
+	}
+	if spec.Build != nil {
+		// Like the router: a lazy spec is built only for an instance that is not
+		// there (never dialed, or stopped).
+		key := containerID + "/" + instanceKey
+		if len(r.byKey[key]) == 0 || slices.Contains(r.stops, key) {
+			r.mu.Unlock()
+			built, err := spec.Build(ctx)
+			if err != nil {
+				return nil, "", err
+			}
+			r.mu.Lock()
+			spec = built
+		}
+	}
 	r.dials++
 	n := r.dials
-	r.envs = append(r.envs, env)
+	r.envs = append(r.envs, spec.Env)
 	r.keys = append(r.keys, containerID+"/"+instanceKey)
 	script := r.script(n)
 	boot := r.boot
@@ -427,16 +455,28 @@ func (r *fakeRelay) probeCount() int {
 }
 
 // StopInstance records the stop and, like the router, closes the instance's open relay.
-func (r *fakeRelay) StopInstance(_ context.Context, containerID, instanceKey string) error {
+func (r *fakeRelay) StopInstance(ctx context.Context, containerID, instanceKey string) error {
 	key := containerID + "/" + instanceKey
 	r.mu.Lock()
 	r.stops = append(r.stops, key)
 	agents := append([]*fakeAgent(nil), r.byKey[key]...)
+	stopErr, hang := r.stopErr, r.stopHang
 	r.mu.Unlock()
 	for _, a := range agents {
 		a.kill()
 	}
-	return nil
+	if hang {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return stopErr
+}
+
+// setStop scripts the StopInstance answers from now on.
+func (r *fakeRelay) setStop(err error, hang bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopErr, r.stopHang = err, hang
 }
 
 func (r *fakeRelay) stopped() []string {
@@ -529,8 +569,8 @@ func (f *fakeTokens) isRevoked(id string) bool {
 
 type fakeEnv struct{}
 
-func (fakeEnv) InstanceEnv(_ context.Context, s routing.AgentSession, runToken string) (map[string]string, error) {
-	return map[string]string{"OP_RUN_TOKEN": runToken, "OP_SESSION_ID": s.ID}, nil
+func (fakeEnv) InstanceEnv(_ context.Context, s routing.AgentSession, runToken string) (InstanceSpec, error) {
+	return InstanceSpec{Env: map[string]string{"OP_RUN_TOKEN": runToken, "OP_SESSION_ID": s.ID}}, nil
 }
 
 type chatEntry struct {

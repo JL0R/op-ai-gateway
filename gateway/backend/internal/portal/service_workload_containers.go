@@ -75,6 +75,9 @@ type WorkloadContainerRequest struct {
 	// WorkloadType is generic (the default) or mcp; empty keeps the stored one
 	// on update.
 	WorkloadType string `json:"workload_type"`
+	// Volumes are the persistent volumes; nil (absent) keeps the stored ones
+	// on update, [] removes them (their areas are kept).
+	Volumes []WorkloadVolumeRequest `json:"volumes"`
 }
 
 // WorkloadContainerDTO is one container definition. Secret values and the
@@ -99,6 +102,8 @@ type WorkloadContainerDTO struct {
 	IdleTimeoutSeconds    int               `json:"idle_timeout_seconds"`
 	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
 	WorkloadType          string            `json:"workload_type"`
+	// Volumes are the persistent volumes (never null).
+	Volumes []WorkloadVolumeDTO `json:"volumes"`
 	// URLPath is "/containers/<slug>/", empty for a container without a port.
 	URLPath string `json:"url_path"`
 	// State is the gateway-side part of the effective state; Reason refines it.
@@ -369,6 +374,7 @@ func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadCo
 		Mode: c.Mode, AdminState: c.AdminState, IdleTimeoutSeconds: c.IdleTimeoutSeconds,
 		StartupTimeoutSeconds: c.StartupTimeoutSeconds, ResourceGroupIDs: groupIDs,
 		WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType), CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
+		Volumes: workloadVolumeDTOs(c.Volumes),
 	}
 	if dto.Env == nil {
 		dto.Env = map[string]string{}
@@ -481,6 +487,13 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 	if err := checkMcpReservedEnv(req.WorkloadType, req.Env); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	volumes, err := normalizeWorkloadVolumes(req.Volumes, req.WorkloadType)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	if err := s.checkWorkloadVolumesAvailable(ctx, server.ID, volumes); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
 	sealed, err := s.sealRegistryAuth("", req.RegistryAuth)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
@@ -491,7 +504,7 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		Port: req.Port, HealthPath: req.HealthPath, Args: req.Args, Env: req.Env, MemoryMB: req.MemoryMB,
 		CPUMillis: req.CPUMillis, Mode: req.Mode, IdleTimeoutSeconds: req.IdleTimeoutSeconds,
 		StartupTimeoutSeconds: req.StartupTimeoutSeconds, RegistryAuth: sealed, WorkloadType: req.WorkloadType,
-		CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
+		Volumes: volumes, CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
 	}
 	if c.WorkloadType == routing.WorkloadTypeMcp && !s.mcpAgentSupported(server.ID) {
 		return WorkloadContainerDTO{}, ErrMcpAgentUnsupported
@@ -558,6 +571,21 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 			return WorkloadContainerDTO{}, ErrContainerEnvInvalid
 		}
 	}
+	volumes := cur.Volumes
+	if req.Volumes != nil {
+		if volumes, err = normalizeWorkloadVolumes(req.Volumes, req.WorkloadType); err != nil {
+			return WorkloadContainerDTO{}, err
+		}
+	} else if len(volumes) > 0 && req.WorkloadType == routing.WorkloadTypeAgent {
+		return WorkloadContainerDTO{}, ErrWorkloadVolumeInvalid
+	}
+	// Only a change that needs volumes to run now is refused when they cannot:
+	// an edit of something else keeps working while an agent is away.
+	if !sameWorkloadVolumes(volumes, cur.Volumes) || server.ID != cur.ServerID {
+		if err := s.checkWorkloadVolumesAvailable(ctx, server.ID, volumes); err != nil {
+			return WorkloadContainerDTO{}, err
+		}
+	}
 	registry, err := s.sealRegistryAuth(cur.RegistryAuth, req.RegistryAuth)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
@@ -568,7 +596,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	cur.Args, cur.Env, cur.MemoryMB, cur.CPUMillis, cur.Mode = req.Args, req.Env, req.MemoryMB, req.CPUMillis, req.Mode
 	cur.IdleTimeoutSeconds, cur.StartupTimeoutSeconds, cur.RegistryAuth = req.IdleTimeoutSeconds, req.StartupTimeoutSeconds, registry
 	previousType := cur.WorkloadType
-	cur.WorkloadType = req.WorkloadType
+	cur.WorkloadType, cur.Volumes = req.WorkloadType, volumes
 	cur.UpdatedAt = s.clock().UTC()
 	if err := s.checkMcpContainerUpdate(ctx, previousType, previousServer, cur); err != nil {
 		return WorkloadContainerDTO{}, err

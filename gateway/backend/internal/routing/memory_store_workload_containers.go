@@ -29,6 +29,7 @@ func copyWorkloadContainer(c WorkloadContainer) WorkloadContainer {
 	if c.Env == nil {
 		c.Env = map[string]string{}
 	}
+	c.Volumes = CopyWorkloadVolumes(c.Volumes)
 	return c
 }
 

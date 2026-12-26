@@ -113,6 +113,7 @@ type dockerAPI interface {
 	Create(ctx context.Context, name string, cfg docker.CreateConfig) (string, error)
 	Start(ctx context.Context, id string) error
 	Stop(ctx context.Context, id string, grace time.Duration) error
+	Kill(ctx context.Context, id string) error
 	Remove(ctx context.Context, id string) error
 	Inspect(ctx context.Context, id string) (docker.ContainerInfo, error)
 	ListLabelled(ctx context.Context, label string) ([]docker.ContainerSummary, error)
@@ -122,6 +123,10 @@ type dockerAPI interface {
 	Restart(ctx context.Context, id string, grace time.Duration) error
 	Stats(ctx context.Context, id string) (docker.Stats, error)
 	RemoveImage(ctx context.Context, ref string) error
+	Pause(ctx context.Context, id string) error
+	Unpause(ctx context.Context, id string) error
+	Exec(ctx context.Context, id string, cmd []string) (string, int, error)
+	ExecRunning(ctx context.Context, execID string) (bool, error)
 }
 
 // timer and clock let a test drive every runtime timer.
@@ -160,8 +165,27 @@ type Options struct {
 	// (0 = no reading). nil = the gopsutil reading (cpu.go).
 	HostCPUBusy func(ctx context.Context) uint64
 
+	// AreasDir is workload_areas_dir, where agent instances' area working
+	// copies live (areas.go); "" = instances get no areas and the areas
+	// header is ignored. AreaGrace is how long a stopped instance's copies
+	// stay (workload_area_grace_seconds).
+	AreasDir  string
+	AreaGrace time.Duration
+	// NoVolumes refuses every definition with volumes (volumes_unsupported):
+	// the process may not read and own the containers' files
+	// (VolumeCapable is false).
+	NoVolumes bool
+	// GatewayURL and GatewayClient reach the gateway's area relay: an area's
+	// relay path is joined to GatewayURL and called with GatewayClient (the
+	// agent's own gateway transport). A nil client = no relay.
+	GatewayURL    string
+	GatewayClient *http.Client
+
 	clock       clock                                             // tests only; default: real timers on Now
 	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: defaultHealthCheck
+	// areaMounts (tests only) replaces the mounts of an instance's areas
+	// before the mount policy checks them.
+	areaMounts func(mounts []docker.Mount) []docker.Mount
 }
 
 // Runtime runs the workload document's containers. One owner goroutine holds
@@ -187,6 +211,11 @@ type Runtime struct {
 	// hostBusy is the last host busy-CPU reading (cpu.go).
 	logs     *logHub
 	hostBusy atomic.Uint64
+
+	// areas is what the runtime knows about area working copies off the
+	// owner (areas.go); chownWarned: sync.chown_failed was logged.
+	areas       areaRegistry
+	chownWarned atomic.Bool
 
 	// The router (listener.go): token is the applied document's bearer secret.
 	token        atomic.Pointer[string]
@@ -217,8 +246,14 @@ type Runtime struct {
 	idleT     *tref
 	monitorT  *tref
 	statsT    *tref
+	retainT   *tref // the age cap of retained volumes (sweepRetained)
 	admitT    *tref
 	stopped   bool
+	// areaDirs are the instance directories below AreasDir in their grace
+	// period or being deleted (areas.go).
+	areaDirs map[string]*areaDir
+	// closingSince is when a container left the document with areas still open.
+	closingSince map[string]time.Time
 }
 
 type adoptPhase int
@@ -237,6 +272,11 @@ func New(o Options) *Runtime {
 	}
 	if o.MaxContainers <= 0 {
 		o.MaxContainers = defaultMaxCtrs
+	}
+	if o.GOOS == "windows" {
+		// Docker bind mounts take a POSIX source path: no area working
+		// copies on Windows (the agent does not declare area_sync there).
+		o.AreasDir = ""
 	}
 	clk := o.clock
 	if clk == nil {
@@ -258,10 +298,22 @@ func New(o Options) *Runtime {
 		pulled: map[string]bool{},
 		logs:   newLogHub(o.Now),
 
+		areaDirs:     map[string]*areaDir{},
+		closingSince: map[string]time.Time{},
+
 		routerRetryMin: routerRetryMinDelay,
 		routerRetryMax: routerRetryMaxDelay,
 	}
 	go r.run()
+	if left := leftoverAreaDirs(o.AreasDir); len(left) > 0 {
+		// A previous agent process left these; their instances were removed
+		// with it, so they get the grace period like any stopped instance's.
+		r.post(func() {
+			for _, iid := range left {
+				r.scheduleAreaDelete(iid)
+			}
+		})
+	}
 	return r
 }
 
@@ -461,7 +513,10 @@ func (r *Runtime) Status() []sample.WorkloadContainerStatus {
 func (r *Runtime) Transitions() <-chan struct{} { return r.transitions }
 
 // Close stops the owner, cancels in-flight Docker calls and waits for every
-// side goroutine. Containers keep running: the next agent adopts them.
+// side goroutine. Containers keep running: the next agent adopts them --
+// except those of instances with area working copies, which are stopped so
+// the copies can make their final push (closeAllAreas); the next agent
+// removes every instance at adoption anyway.
 func (r *Runtime) Close() {
 	r.stopRouter()
 	r.closeOnce.Do(func() {
@@ -469,6 +524,7 @@ func (r *Runtime) Close() {
 	})
 	<-r.done
 	r.wg.Wait()
+	r.closeAllAreas()
 }
 
 func (r *Runtime) handleClose() {
@@ -477,11 +533,15 @@ func (r *Runtime) handleClose() {
 		t := tr
 		r.cancel(&t)
 	}
-	r.adoptT, r.idleT, r.monitorT, r.statsT, r.admitT = nil, nil, nil, nil, nil
+	r.adoptT, r.idleT, r.monitorT, r.statsT, r.admitT, r.retainT = nil, nil, nil, nil, nil, nil
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
 		c.startupT, c.healthT, c.stableT, c.backoffT, c.sweepT = nil, nil, nil, nil, nil
 		r.failWaiters(c, ErrUnavailable{Reason: ReasonAgentOffline})
+		if c.areaSet != nil {
+			// closeAllAreas stops this container before the copies push.
+			c.areaSet.setContainer(c.dockerID)
+		}
 	}
 	r.stopped = true
 }
@@ -515,6 +575,9 @@ func (r *Runtime) apply(doc Document) {
 		c.removed = false
 		c.spec = s
 		r.logs.configure(s.ID, s.Secrets, s.RegistryAuth)
+		if len(s.Volumes) > 0 && !s.PerUser {
+			r.keepAreaDir(s.ID) // its volumes' working copies are still wanted
+		}
 	}
 	for id, c := range r.ctrs {
 		if c.parent != "" {
@@ -531,6 +594,7 @@ func (r *Runtime) apply(doc Document) {
 		r.applied = true
 		r.armPeriodic()
 	}
+	r.sweepRetained()
 	if r.adopt == adoptNone && r.dockerUsable() {
 		r.beginAdoption()
 	}
@@ -576,6 +640,14 @@ func (r *Runtime) armPeriodic() {
 	stats = func() {
 		r.statsT = r.after(statsInterval, stats)
 		r.pollStats()
+	}
+	var retain func()
+	retain = func() {
+		r.retainT = r.after(retainSweepInterval, retain)
+		r.sweepRetained()
+	}
+	if r.o.AreasDir != "" {
+		r.retainT = r.after(retainSweepInterval, retain)
 	}
 	r.statsT = r.after(statsInterval, stats)
 	r.idleT = r.after(idleScanInterval, idle)
@@ -700,8 +772,12 @@ func isDockerUnusable(reason string) bool {
 
 // startErr is what a waiter gets when a start attempt fails with reason.
 func startErr(reason string) error {
-	if isDockerUnusable(reason) {
+	switch {
+	case isDockerUnusable(reason):
 		return ErrUnavailable{Reason: ReasonDockerNotUsable}
+	case reason == ReasonAreaLeased:
+		// Not a timeout: the gateway tells the session why it cannot start.
+		return ErrUnavailable{Reason: ReasonAreaLeased}
 	}
 	return ErrStartTimeout
 }

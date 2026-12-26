@@ -227,3 +227,27 @@ func TestPublicBaseURL(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSettingsFiles(t *testing.T) {
+	v, err := ParseSettings(KindFiles, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := v.(FilesSettings); s.Approval != ApprovalRequired || s.CallsPerMinute != DefaultCallsPerMinute {
+		t.Fatalf("defaults = %+v; want approval required and the default rate", s)
+	}
+	if v, _ := ParseSettings(KindFiles, json.RawMessage(`{"approval":"auto","calls_per_minute":5}`)); v.(FilesSettings).Approval != ApprovalAuto {
+		t.Fatal("an explicit approval must be kept")
+	}
+	for _, raw := range []string{`{"approval":"never"}`, `{"calls_per_minute":601}`, `[1]`} {
+		if _, err := ParseSettings(KindFiles, json.RawMessage(raw)); !errors.Is(err, ErrSettingsInvalid) {
+			t.Errorf("%s: err = %v, want ErrSettingsInvalid", raw, err)
+		}
+	}
+	if !BuiltinKind(KindFiles) {
+		t.Fatal("builtin_files must be a built-in kind")
+	}
+	if got := ApprovalOf(KindFiles, json.RawMessage(`not json`)); got != ApprovalRequired {
+		t.Fatalf("ApprovalOf fallback = %q; want required", got)
+	}
+}

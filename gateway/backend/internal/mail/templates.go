@@ -78,6 +78,54 @@ func Invite(lang, displayName, inviteURL string) Content {
 	}
 }
 
+// ProjectInvite renders the invitation to a shared file project for the
+// recipient's language. inviterName may be empty (the text then names nobody);
+// url is the portal link carrying the one-time invite token.
+func ProjectInvite(lang, inviterName, projectName, url string) Content {
+	inviter := strings.TrimSpace(inviterName)
+	project := strings.TrimSpace(projectName)
+	if normalizeLang(lang) == "en" {
+		who := "You have been invited"
+		if inviter != "" {
+			who = fmt.Sprintf("%s has invited you", inviter)
+		}
+		return Content{
+			Subject: fmt.Sprintf("Invitation to the project %q on %s", project, productName),
+			Body: strings.Join([]string{
+				"Hello,",
+				"",
+				fmt.Sprintf("%s to the shared file project %q on %s.", who, project, productName),
+				"Sign in with this e-mail address and open the link below to join:",
+				"",
+				url,
+				"",
+				"The link works for seven days. If you did not expect this email, you can ignore it.",
+				"",
+				fmt.Sprintf("-- %s", productName),
+			}, "\n"),
+		}
+	}
+	who := "Sie wurden"
+	if inviter != "" {
+		who = fmt.Sprintf("%s hat Sie", inviter)
+	}
+	return Content{
+		Subject: fmt.Sprintf("Einladung zum Projekt %q im %s", project, productName),
+		Body: strings.Join([]string{
+			"Hallo,",
+			"",
+			fmt.Sprintf("%s zum gemeinsamen Dateiprojekt %q im %s eingeladen.", who, project, productName),
+			"Melden Sie sich mit dieser E-Mail-Adresse an und öffnen Sie den folgenden Link, um beizutreten:",
+			"",
+			url,
+			"",
+			"Der Link ist sieben Tage gültig. Falls Sie diese E-Mail nicht erwartet haben, können Sie sie ignorieren.",
+			"",
+			fmt.Sprintf("-- %s", productName),
+		}, "\n"),
+	}
+}
+
 // Test renders the fixed test-email message for the recipient's language, sent
 // by the "Testmail senden" endpoint to verify a saved SMTP configuration.
 func Test(lang string) Content {

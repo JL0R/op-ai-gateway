@@ -74,7 +74,7 @@ func TestVoiceFailTurnFromThinkingCancelsRunGraceAndPending(t *testing.T) {
 	if m.curRun != nil || m.runCh != nil || m.runUnsub != nil {
 		t.Fatalf("run not detached: curRun=%v runCh=%v runUnsub set=%v", m.curRun, m.runCh, m.runUnsub != nil)
 	}
-	if reg.Get("usr_a", "chat_a") != nil {
+	if reg.Get("chat_a") != nil {
 		t.Fatal("failTurn must remove the cancelled run from the registry")
 	}
 	if run.claimCommit() {

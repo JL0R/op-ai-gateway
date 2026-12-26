@@ -6,7 +6,7 @@ search, under the gateway's own identities, rights and accounting. This chapter 
 core every MCP use goes through: the endpoint, the two protocol eras it speaks, the aggregation
 of several servers behind one endpoint, how rights decide what a caller sees, the call record,
 and the behaviour on failure; then the servers and callers built on it: the built-in web search and
-image servers, hosted web search, container servers, tool calling in the portal chat and the OAuth
+image servers, the built-in file server, hosted web search, container servers, tool calling in the portal chat and the OAuth
 browser login for MCP clients.
 
 Decision records:
@@ -191,7 +191,7 @@ the next request, and to open listen streams through a list change.
 These are deliberate design decisions; keep them when simplifying.
 
 - **Server entries** (`mcp_servers`, [Data Model](../reference/data-model.md#mcp-gateway)): `id`,
-  `slug`, `name`, `description`, `kind` (`builtin_web_search`, `builtin_images`, `container`),
+  `slug`, `name`, `description`, `kind` (`builtin_web_search`, `builtin_images`, `builtin_files`, `container`),
   `enabled`, `settings` (a JSON document per kind whose secret values are stored in the `enc:` scheme
   and shown only as `<key>_set`) and timestamps. The **slug** is 2 to 32 characters of `[a-z0-9-]`
   (`400 mcp.slug_invalid`), unique (`409 mcp.slug_taken`) and **immutable** after creation
@@ -448,7 +448,7 @@ the MCP SDK). It serves two tools, `generate_image` and `edit_image`. The packag
 |---|---|
 | `models` | the image models the instance may use; empty means every image model the caller may use |
 | `default_model` | used when a call names no model; must be in `models` when that is set |
-| `calls_per_minute`, `approval` | as for every instance: the rate limit in [§6](#6-rate-limit-and-call-record), the approval default (built-ins `auto`, containers `required`) in [§16.3](#163-approval) |
+| `calls_per_minute`, `approval` | as for every instance: the rate limit in [§6](#6-rate-limit-and-call-record), the approval default (web search and images `auto`; containers and files `required`) in [§16.3](#163-approval) |
 
 **Warnings.** Saving an image server checks `models` and `default_model` against the gateway's model
 listing (the admin view, `ManageModels`) and returns `warnings: [{code, model}]` in the create and
@@ -547,7 +547,7 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 
 ## 10. Hosted web search: the token setting
 
-Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-163-migrations)):
+Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-168-migrations)):
 the id of one built-in web search server, empty = off. It is stored without a foreign key and is independent of the
 token's `mcp_access`. Saving a changed value requires an enabled, granted server of kind `builtin_web_search`
 (`token.mcp_server_not_granted` / `token.hosted_web_search_kind_invalid`, both 400, on create and update of user and
@@ -889,7 +889,7 @@ The client's own credential (API token or OAuth token) never reaches the contain
   stays editable, and the workload document fails to derive rather than emit its container without
   the `OP_GATEWAY_*` environment.
 - **Keys.** ES256 (P-256) keys in `mcp_signing_keys` ([migration
-  150](../reference/data-model.md#4-migration-history-163-migrations)); the PKCS#8 PEM is sealed
+  150](../reference/data-model.md#4-migration-history-168-migrations)); the PKCS#8 PEM is sealed
   (`enc:`, [Security §13](security-auth-rbac.md#13-secrets-at-rest)), the public half is stored as JWK
   JSON, and the key id is the RFC 7638 thumbprint. `activate_at` is when a key starts signing; the first
   key is created when a `jwt` server first needs one. **Scheduled rotation** (a daily check,
@@ -1176,7 +1176,11 @@ model.
   the plain text run (`ListTools` is not even asked). `settings.tools_always_allow` is the chat's
   "always allow" (off by default). Both are omitted when unset, so a chat without tools keeps its bytes.
   The always-allow is **server-owned**: a send whose settings omit it keeps the stored value, and only
-  an explicit value in the settings or an approval answer's `always_allow_chat` changes it.
+  an explicit value in the settings or an approval answer's `always_allow_chat` changes it. In a **project
+  chat** it is each member's own: the chat keeps the members who allowed it in
+  `settings.tools_always_allow_users`, a member's value adds or removes that member only (a submitted set is
+  dropped, the chat-wide flag is never stored), and a turn auto-approves only for a member in the set
+  ([File Areas §14](file-areas.md#14-file-projects)).
 - **The token says which servers a caller may use.** The run's principal (`chatPrincipal`) depends on
   who started the run (or answered its approvals):
 
@@ -1237,7 +1241,8 @@ model.
 ### 16.3 Approval
 
 - A call needs approval when its server's `approval` is `required` and the chat's
-  `tools_always_allow` is off (`needsApproval`). Built-in servers default to `auto`, container servers
+  `tools_always_allow` is off, in a project chat when the turn's member is not in
+  `tools_always_allow_users` (`needsApproval`). Built-in servers default to `auto`, container servers
   to `required`.
 - **Waiting is not a run.** A round with such calls first runs its `auto` calls, then stores the round
   with `pending_approval: [ids]`, and the run ends with the terminal status `awaiting_approval` (also
@@ -1249,7 +1254,7 @@ model.
   otherwise, also when a named id does not wait), reserves a run with the normal limits (409
   `portal.chat_run_active`, 429 `portal.chat_run_limit`) and claims the ids in one document write
   (the round loses `pending_approval`, its status turns `pending`; `always_allow_chat` stores
-  `tools_always_allow`). A waiting call without a decision counts as denied. Of two racing answers one
+  `tools_always_allow`, in a project chat the answering member's entry). A waiting call without a decision counts as denied. Of two racing answers one
   gets `201 {run_id, chat_id, status}`, the other 409 `chat.no_pending_approval`.
 - The **continuation run** runs the allowed calls, answers the denied ones with the tool error
   `denied_by_user` (outcome `tool_error`), and continues the loop with the answer's earlier calls
@@ -1642,3 +1647,38 @@ apply. With none in force the answer is "Web search is not set up for this token
   version (the request carries no product header).
 - **Untrusted text.** Fetched page text reaches the model unescaped, the same exposure as the hosted search loop
   ([§11.3](#113-what-codex-sees)).
+
+## 20. The built-in files server
+
+Kind `builtin_files` gives a model the encrypted file areas of [File Areas](file-areas.md) as nine tools: `list`,
+`stat`, `read`, `search`, `write`, `edit`, `mkdir`, `move` and `delete`. It is in-process like the other built-in
+kinds (`mcpgw/files`, built in `gateway/mcp_builtins.go`; the kind is left out when no file backend is configured).
+The tool list is static: it needs no area and no root. The roots, the path rules and the root table are in
+[File Areas §12](file-areas.md#12-roots-and-the-chat-file-tools); this section is the MCP side.
+
+- **Runs as the caller.** Every call computes the caller's roots again and acts through the area client with the
+  caller put into each operation, so the per-call caller check of [File Areas §6](file-areas.md#6-compare-and-swap-and-conflict-copies)
+  applies; the model never sees an area id and a path outside every root is `files.not_found`. A root without an area
+  reads as empty and the first write creates the area (`EnsureArea` re-derives the scope from the caller, never from
+  the model). A principal without a user, such as the service key, has no roots.
+- **Which roots.** The portal chat loop passes the chat id (`mcpgw.WithChatID`), so the roots are the chat's own
+  (`/me`, `/me/groups/*`, `/chat`, and in a file project chat `/project/<P>`, `/project/<P>/chat` and
+  `/project/<P>/groups/<G>`). A call with no chat id, from an external `/mcp` client or an agent session under its run
+  token, sees `/me`, every `/me/groups/<name>` and for each project the user belongs to `/project/<name>` and its
+  group roots, but no `/chat`.
+- **Approval.** Settings are `calls_per_minute` (the usual range and default) and `approval`, which defaults to
+  `required` for this kind (as for containers; the other built-ins default to `auto`). The setting decides the write
+  tools only: `ToolApproval` returns `auto` for the read-only tools (`list`, `stat`, `read`, `search`) whatever the
+  setting. The approval flow is [§16.3](#163-approval) in the portal chat and [§18](#18-run-tokens-on-mcp-and-approval-for-agents)
+  for an agent.
+- **Limits.** `read` returns at most 256 KiB (default 2000 lines); a write or the file an edit works on is at most
+  1 MiB; `list` depth is at most 5 (default 1) and returns at most 1000 nodes; `search` returns 100 results by default
+  (at most 200), opens files up to 1 MiB and reads 32 MiB in total; a matching line is cut at 300 bytes. A binary file
+  (a NUL in the first 8 KiB) is `files.binary`.
+- **Writes never replace silently.** `write` of an existing file needs the version the model last saw
+  (`files.stale` otherwise); a lost race ends as a conflict copy the result names. `edit` replaces one exact string
+  (`files.edit_no_match`, `files.edit_ambiguous`); `move` across roots is `files.cross_root`.
+- **Errors** are tool errors carrying the `files.*` code and a hint, for example `files.read_only`, `files.leased`,
+  `files.quota_exceeded`, `files.too_large`, `files.module_disabled`, `files.no_storage_server`,
+  `files.storage_unavailable`. Anything else is an upstream failure.
+- **Record.** A call is an `mcp_tool_calls` row like any other; no path or content is stored.

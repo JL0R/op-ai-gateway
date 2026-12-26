@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -176,5 +177,61 @@ func TestPerUserTemplateInstanceList(t *testing.T) {
 	}
 	if n := len(e.router.requests()); n != len(reqs) {
 		t.Fatalf("a service started a template list (%d -> %d)", len(reqs), n)
+	}
+}
+
+// fakeInstanceVolumes answers "vol-<container>-<user>-<key>" and counts the
+// asks.
+type fakeInstanceVolumes struct {
+	mu   sync.Mutex
+	asks []string
+}
+
+func (f *fakeInstanceVolumes) WorkloadInstanceVolumes(_ context.Context, containerID, userID, key string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asks = append(f.asks, userID+"/"+key)
+	return base64.StdEncoding.EncodeToString([]byte("vol-" + containerID + "-" + userID + "-" + key)), nil
+}
+
+// TestPerUserInstanceVolumesSentWithTheEnvironment: a per-user instance's
+// volumes are made only when the router asks for the environment, for the
+// instance's own user and key, and travel in X-OP-Instance-Areas on that
+// request only.
+func TestPerUserInstanceVolumesSentWithTheEnvironment(t *testing.T) {
+	vols := &fakeInstanceVolumes{}
+	e := newRemoteEnv(t, perUserSettings, func(o *RemoteOptions) { o.Volumes = vols }, "echo")
+	cs := e.connect(t, "tokA", "/mcp", protoModern, nil, nil)
+	if res, text := callText(t, cs, "files_echo"); res.IsError || text != "echo:ok" {
+		t.Fatalf("call = %v %q", res.IsError, text)
+	}
+	key := InstanceKey(testContainerID, "u1", 1, "hash-u1")
+	want := base64.StdEncoding.EncodeToString([]byte("vol-" + testContainerID + "-u1-" + key))
+	withAreas := 0
+	for _, r := range e.router.requests() {
+		areas := r.header.Get(instanceAreasHeader)
+		if (areas != "") != (r.header.Get(instanceEnvHeader) != "") {
+			t.Errorf("%s: areas %q without the environment or the reverse", r.rpc, areas)
+		}
+		if areas != "" {
+			withAreas++
+			if areas != want {
+				t.Errorf("areas = %q, want %q", areas, want)
+			}
+		}
+	}
+	vols.mu.Lock()
+	asks := slices.Clone(vols.asks)
+	vols.mu.Unlock()
+	if withAreas != 1 || !slices.Equal(asks, []string{"u1/" + key}) {
+		t.Fatalf("requests with areas = %d, asks = %v", withAreas, asks)
+	}
+	if res, _ := callText(t, cs, "files_echo"); res.IsError {
+		t.Fatal("second call failed")
+	}
+	vols.mu.Lock()
+	defer vols.mu.Unlock()
+	if len(vols.asks) != 1 {
+		t.Fatalf("a call to a live instance made the volumes again: %v", vols.asks)
 	}
 }

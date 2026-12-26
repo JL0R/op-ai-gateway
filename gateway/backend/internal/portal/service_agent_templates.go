@@ -10,6 +10,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -37,6 +38,10 @@ const (
 	maxAgentNameBytes              = 120
 	maxAgentDescriptionBytes       = 2000
 	maxAgentShortFieldBytes        = 255
+	minAgentSyncIntervalSeconds    = 5
+	maxAgentSyncIntervalSeconds    = 86400
+	maxAgentWorkspaceID            = 1<<31 - 1
+	maxAgentStateDirBytes          = 1024
 
 	// agentTemplateUnsupportedReason is the Reason of a template whose server's
 	// agent does not declare workload_agent (State agent_unsupported).
@@ -66,6 +71,10 @@ var (
 	ErrAgentMaxSessionsInvalid  = errors.New("agents.max_sessions_invalid")
 	ErrAgentTimeoutInvalid      = errors.New("agents.timeout_invalid")
 	ErrAgentApprovalInvalid     = errors.New("agents.approval_invalid")
+	// ErrAgentSyncInvalid: an unknown sync_mode, a sync_interval_seconds out
+	// of 5..86400, a negative workspace_uid/gid or a state_dir that is not an
+	// absolute clean path.
+	ErrAgentSyncInvalid = errors.New("agents.sync_invalid")
 	// ErrAgentFieldInvalid covers the free-text fields: name, description, ref,
 	// initial mode and default model.
 	ErrAgentFieldInvalid = errors.New("agents.field_invalid")
@@ -95,6 +104,15 @@ type AgentTemplateInput struct {
 	TaskPermissionWaitSeconds int      `json:"task_permission_wait_seconds"`
 	InitialMode               string   `json:"initial_mode"`
 	DefaultModel              string   `json:"default_model"`
+	// The area working copies of the template's sessions: SyncMode ("" =
+	// auto), SyncIntervalSeconds (0 = 30), WorkspaceUID and WorkspaceGID
+	// (nil = 1000; 0 is root and allowed) and StateDir ("" = none, else an
+	// absolute container path).
+	SyncMode            string `json:"sync_mode"`
+	SyncIntervalSeconds int    `json:"sync_interval_seconds"`
+	WorkspaceUID        *int   `json:"workspace_uid"`
+	WorkspaceGID        *int   `json:"workspace_gid"`
+	StateDir            string `json:"state_dir"`
 
 	// The embedded container definition.
 	ServerID              string            `json:"server_id"`
@@ -151,6 +169,11 @@ type AgentTemplateDTO struct {
 	TaskPermissionWaitSeconds int                        `json:"task_permission_wait_seconds"`
 	InitialMode               string                     `json:"initial_mode"`
 	DefaultModel              string                     `json:"default_model"`
+	SyncMode                  string                     `json:"sync_mode"`
+	SyncIntervalSeconds       int                        `json:"sync_interval_seconds"`
+	WorkspaceUID              int                        `json:"workspace_uid"`
+	WorkspaceGID              int                        `json:"workspace_gid"`
+	StateDir                  string                     `json:"state_dir"`
 	State                     string                     `json:"state"`
 	Reason                    string                     `json:"reason,omitempty"`
 	Container                 *AgentTemplateContainerDTO `json:"container,omitempty"`
@@ -163,12 +186,13 @@ type AgentTemplateDTO struct {
 // container fields that are readable. Env, Args and RepoHosts stay nil (keep
 // the stored value), so a PATCH handler can decode a partial body over it.
 func (d AgentTemplateDTO) Input() AgentTemplateInput {
-	editable, bind := d.RepoUserEditable, d.BindRunTokenAddress
+	editable, bind, uid, gid := d.RepoUserEditable, d.BindRunTokenAddress, d.WorkspaceUID, d.WorkspaceGID
 	in := AgentTemplateInput{
 		Name: d.Name, Description: d.Description, RepoURL: d.RepoURL, RepoRef: d.RepoRef, RepoUserEditable: &editable,
 		MaxSessions: d.MaxSessions, IdleTimeoutSeconds: d.IdleTimeoutSeconds, MaxSessionSeconds: d.MaxSessionSeconds,
 		Approval: d.Approval, BindRunTokenAddress: &bind, ApprovalWaitSeconds: d.ApprovalWaitSeconds,
 		TaskPermissionWaitSeconds: d.TaskPermissionWaitSeconds, InitialMode: d.InitialMode, DefaultModel: d.DefaultModel,
+		SyncMode: d.SyncMode, SyncIntervalSeconds: d.SyncIntervalSeconds, WorkspaceUID: &uid, WorkspaceGID: &gid, StateDir: d.StateDir,
 	}
 	if c := d.Container; c != nil {
 		in.ServerID, in.Image, in.MemoryMB, in.CPUMillis, in.StartupTimeoutSeconds = c.ServerID, c.Image, c.MemoryMB, c.CPUMillis, c.StartupTimeoutSeconds
@@ -262,7 +286,57 @@ func agentTemplateFromInput(t *routing.AgentTemplate, in AgentTemplateInput) err
 	}
 	t.RepoUserEditable = in.RepoUserEditable == nil || *in.RepoUserEditable
 	t.BindRunTokenAddress = in.BindRunTokenAddress == nil || *in.BindRunTokenAddress
+	if err := agentTemplateSyncFromInput(t, in); err != nil {
+		return err
+	}
 	return agentTemplateLimitsFromInput(t, in)
+}
+
+// agentTemplateSyncFromInput validates the area sync settings of in and
+// applies them (defaults included) to t: a known sync mode, an interval
+// within bounds, a workspace owner that is a valid id, and a state directory
+// that is empty or an absolute, clean container path.
+func agentTemplateSyncFromInput(t *routing.AgentTemplate, in AgentTemplateInput) error {
+	switch mode := strings.TrimSpace(in.SyncMode); mode {
+	case "":
+		t.SyncMode = routing.AgentSyncAuto
+	case routing.AgentSyncAuto, routing.AgentSyncLive, routing.AgentSyncInterval, routing.AgentSyncStartEnd:
+		t.SyncMode = mode
+	default:
+		return ErrAgentSyncInvalid
+	}
+	t.SyncIntervalSeconds = orDefault(in.SyncIntervalSeconds, routing.DefaultAgentSyncIntervalSeconds)
+	if t.SyncIntervalSeconds < minAgentSyncIntervalSeconds || t.SyncIntervalSeconds > maxAgentSyncIntervalSeconds {
+		return ErrAgentSyncInvalid
+	}
+	t.WorkspaceUID, t.WorkspaceGID = routing.DefaultAgentWorkspaceID, routing.DefaultAgentWorkspaceID
+	if in.WorkspaceUID != nil {
+		t.WorkspaceUID = *in.WorkspaceUID
+	}
+	if in.WorkspaceGID != nil {
+		t.WorkspaceGID = *in.WorkspaceGID
+	}
+	if t.WorkspaceUID < 0 || t.WorkspaceUID > maxAgentWorkspaceID || t.WorkspaceGID < 0 || t.WorkspaceGID > maxAgentWorkspaceID {
+		return ErrAgentSyncInvalid
+	}
+	t.StateDir = strings.TrimSpace(in.StateDir)
+	if t.StateDir != "" && (!validAgentText(t.StateDir, maxAgentStateDirBytes, false) || !strings.HasPrefix(t.StateDir, "/") ||
+		t.StateDir == "/" || path.Clean(t.StateDir) != t.StateDir || strings.Contains(t.StateDir, "\\") || reservedStateDir(t.StateDir)) {
+		return ErrAgentSyncInvalid
+	}
+	return nil
+}
+
+// reservedStateDir: a state_dir the ServerAgent refuses to mount the state
+// area at (server-agent wlrt.validStateDir): in /workspace, where the roots
+// are mounted, or in the kernel's file systems.
+func reservedStateDir(dir string) bool {
+	for _, reserved := range []string{AgentWorkspaceDir, "/proc", "/sys", "/dev"} {
+		if dir == reserved || strings.HasPrefix(dir, reserved+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // agentTemplateLimitsFromInput validates the numeric limits and the approval
@@ -421,6 +495,7 @@ func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate,
 		IdleTimeoutSeconds: t.IdleTimeoutSeconds, MaxSessionSeconds: t.MaxSessionSeconds, Approval: t.Approval,
 		BindRunTokenAddress: t.BindRunTokenAddress, ApprovalWaitSeconds: t.ApprovalWaitSeconds,
 		TaskPermissionWaitSeconds: t.TaskPermissionWaitSeconds, InitialMode: t.InitialMode, DefaultModel: t.DefaultModel,
+		SyncMode: t.SyncMode, SyncIntervalSeconds: t.SyncIntervalSeconds, WorkspaceUID: t.WorkspaceUID, WorkspaceGID: t.WorkspaceGID, StateDir: t.StateDir,
 		State: state, Reason: reason, ResourceGroupIDs: []string{}, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 	}
 	if !detail {

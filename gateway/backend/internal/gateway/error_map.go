@@ -5,11 +5,13 @@ package gateway
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"op-ai-gateway/internal/account"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/mcpconf"
+	"op-ai-gateway/internal/mcpgw/files"
 	"op-ai-gateway/internal/portal"
 )
 
@@ -75,7 +77,7 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrMcpSlugInvalid, status: http.StatusBadRequest, code: "mcp.slug_invalid", msg: "the slug must be 2 to 32 lowercase letters, digits or hyphens"},
 	{err: portal.ErrMcpSlugTaken, status: http.StatusConflict, code: "mcp.slug_taken", msg: "an MCP server with this slug already exists"},
 	{err: portal.ErrMcpSlugImmutable, status: http.StatusBadRequest, code: "mcp.slug_immutable", msg: "the slug of an MCP server cannot be changed"},
-	{err: portal.ErrMcpKindInvalid, status: http.StatusBadRequest, code: "mcp.kind_invalid", msg: "kind must be builtin_web_search, builtin_images or container and cannot be changed"},
+	{err: portal.ErrMcpKindInvalid, status: http.StatusBadRequest, code: "mcp.kind_invalid", msg: "kind must be builtin_web_search, builtin_images, builtin_files or container and cannot be changed"},
 	{err: portal.ErrMcpNameInvalid, status: http.StatusBadRequest, code: "mcp.name_invalid", msg: "the name must be at most 120 bytes"},
 	{err: portal.ErrMcpDescriptionInvalid, status: http.StatusBadRequest, code: "mcp.description_invalid", msg: "the description must be at most 2000 bytes"},
 	{err: mcpconf.ErrDomainInvalid, status: http.StatusBadRequest, code: "mcp.domain_invalid", msg: "a domain must be a bare host with an optional path prefix (no scheme, port, wildcard or credentials)"},
@@ -97,13 +99,34 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrFilesModuleDisabled, status: http.StatusConflict, code: codeFilesModuleDisabled, msg: msgFilesModuleDisabled},
 	{err: portal.ErrFilesServerInUse, status: http.StatusConflict, code: codeFilesServerInUse, msg: msgFilesServerInUse},
 	{err: portal.ErrFilesKeyRequired, status: http.StatusConflict, code: "files.key_required", msg: "files need a capture encryption key and a persistent store"},
-	{err: portal.ErrFilesNoStorageServer, status: http.StatusConflict, code: "files.no_storage_server", msg: "no storage server is set up to hold file areas"},
+	{err: portal.ErrExclusiveAreasUnsupported, status: http.StatusConflict, code: "workload.volumes_unavailable", msg: "the default storage server's agent does not take exclusive areas (area_exclusive, ServerAgent 0.41.0 or later)"},
+	{err: portal.ErrFilesNoStorageServer, status: http.StatusConflict, code: "files.no_storage_server", msg: "no storage server is set up to hold file areas", msgFn: noStorageServerMsg},
 	{err: portal.ErrFilesNotFound, status: http.StatusNotFound, code: "files.not_found", msg: "file area not found"},
 	{err: portal.ErrFilesQuotaInvalid, status: http.StatusBadRequest, code: "files.quota_invalid", msg: "the quota must be a whole number of bytes, 0 or more"},
+	{err: portal.ErrFilesConflict, status: http.StatusConflict, code: "files.conflict", msg: "the file area's settings changed concurrently; read them and try again"},
+	{err: portal.ErrFilesRetentionInvalid, status: http.StatusBadRequest, code: "files.retention_invalid", msg: "each retention must be a whole number of seconds, 0 or more, with hourly at least all and daily at least hourly"},
 	{err: portal.ErrChatGroupNotFound, status: http.StatusNotFound, code: "chat_groups.not_found", msg: "chat group not found"},
 	{err: portal.ErrChatGroupNameTaken, status: http.StatusConflict, code: "chat_groups.name_taken", msg: "a chat group with this name already exists"},
 	{err: portal.ErrChatGroupNameInvalid, status: http.StatusBadRequest, code: "chat_groups.name_invalid", msg: "the name must be 1 to 80 characters without control characters"},
 	{err: portal.ErrChatGroupChatNotFound, status: http.StatusNotFound, code: "chat_groups.chat_not_found", msg: "a chat was not found"},
+	// File projects (service_file_projects.go). A non-member and an unknown id share
+	// one not_found; user_not_found is one answer for an unknown user id and for a
+	// user outside the caller's candidates; invite_not_found is one answer for every
+	// way an invite token can fail.
+	{err: portal.ErrFileProjectNotFound, status: http.StatusNotFound, code: "file_projects.not_found", msg: "file project not found"},
+	{err: portal.ErrFileProjectForbidden, status: http.StatusForbidden, code: "file_projects.forbidden", msg: "only the owner of the project can do this"},
+	{err: portal.ErrFileProjectNameInvalid, status: http.StatusBadRequest, code: "file_projects.name_invalid", msg: "the name must be 1 to 80 characters without control characters"},
+	{err: portal.ErrFileProjectNameTaken, status: http.StatusConflict, code: "file_projects.name_taken", msg: "you already own a project with this name"},
+	{err: portal.ErrFileProjectRoleInvalid, status: http.StatusBadRequest, code: "file_projects.role_invalid", msg: "the role must be writer or reader"},
+	{err: portal.ErrFileProjectUserNotFound, status: http.StatusNotFound, code: "file_projects.user_not_found", msg: "user not found"},
+	{err: portal.ErrFileProjectMemberNotFound, status: http.StatusNotFound, code: "file_projects.member_not_found", msg: "the user is not a member of the project"},
+	{err: portal.ErrFileProjectAlreadyMember, status: http.StatusConflict, code: "file_projects.already_member", msg: "the user is a member of the project already"},
+	{err: portal.ErrFileProjectLastOwner, status: http.StatusConflict, code: "file_projects.last_owner", msg: "the owner of a project cannot be demoted; hand the project over by leaving it"},
+	{err: portal.ErrFileProjectEmailInvalid, status: http.StatusBadRequest, code: "file_projects.email_invalid", msg: "the e-mail address is not valid"},
+	{err: portal.ErrFileProjectMailUnavailable, status: http.StatusConflict, code: "file_projects.mail_unavailable", msg: "invitations by e-mail need working SMTP settings"},
+	{err: portal.ErrFileProjectInviteRateLimited, status: http.StatusTooManyRequests, code: "file_projects.invite_rate_limited", msg: "too many invitations in the last hour; try again later"},
+	{err: portal.ErrFileProjectInviteNotFound, status: http.StatusNotFound, code: "file_projects.invite_not_found", msg: "invitation not found"},
+	{err: portal.ErrFilesDefaultServerNotAllowed, status: http.StatusBadRequest, code: "files.default_server_not_allowed", msg: "the storage server must be a storage server that allows files"},
 	// The area client's own errors (internal/areas). No phase-1 endpoint returns them
 	// yet; they are mapped here so the file tools answer with one status per code.
 	{err: areas.ErrInvalidPath, status: http.StatusBadRequest, code: "files.invalid_path", msg: "the path is not valid"},
@@ -114,6 +137,9 @@ var sharedErrorMap = []errRow{
 	{err: areas.ErrReadOnly, status: http.StatusForbidden, code: "files.read_only", msg: "this area is read-only for you"},
 	{err: areas.ErrQuota, status: http.StatusInsufficientStorage, code: "files.quota_exceeded", msg: "the file area's quota is used up"},
 	{err: areas.ErrTooLarge, status: http.StatusRequestEntityTooLarge, code: "files.too_large", msg: "the file is too large"},
+	{err: areas.ErrLeased, status: http.StatusConflict, code: "files.leased", msg: "the file area has one writer at a time and another one holds it"},
+	{err: files.ErrEditAmbiguous, status: http.StatusConflict, code: "files.edit_ambiguous", msg: "the text to replace occurs more than once"},
+	{err: files.ErrEditNoMatch, status: http.StatusConflict, code: "files.edit_no_match", msg: "the text to replace was not found"},
 	{err: areas.ErrUnavailable, status: http.StatusServiceUnavailable, code: "files.storage_unavailable", msg: "the storage server holding the file area is not available"},
 	{err: portal.ErrMirrorModuleDisabled, status: http.StatusConflict, code: codeMirrorModuleDisabled, msg: msgMirrorModuleDisabled},
 	{err: portal.ErrApplicationNotFound, status: http.StatusNotFound, code: portal.CodeApplicationNotFound, msg: msgApplicationNotFound},
@@ -149,6 +175,13 @@ var sharedErrorMap = []errRow{
 	// answer is not waiting for: none waits, a named call does not, or another
 	// answer claimed them first.
 	{err: portal.ErrChatNoPendingApproval, status: http.StatusConflict, code: "chat.no_pending_approval", msg: "the chat is not waiting for an approval of these tool calls"},
+	// Shared project chats: a save on an older base than the stored one (another
+	// member saved, or a run committed, since the caller loaded the chat), a base
+	// that is no RFC 3339 time (reusing the generic request validation code), and
+	// a prompt to a shared agent chat by a member who did not create it.
+	{err: portal.ErrChatStale, status: http.StatusConflict, code: "chat.stale", msg: "the chat changed since you loaded it; reload it and try again"},
+	{err: portal.ErrChatBaseInvalid, status: http.StatusBadRequest, code: "request.invalid", msg: "base_updated_at must be an RFC 3339 time"},
+	{err: portal.ErrChatAgentCreatorOnly, status: http.StatusForbidden, code: "chat.agent_creator_only", msg: "only the member who started this agent chat can prompt it"},
 	{err: account.ErrUserNotFound, status: http.StatusNotFound, code: "admin.user_not_found", msg: "user not found"},
 	{err: portal.ErrLimitValidation, status: http.StatusBadRequest, code: "limit.validation_failed", msg: "limit configuration is invalid"},
 	// A rejected vendor cost limit: the vendor budget of a user or service and the
@@ -162,6 +195,17 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrProjectNotFound, status: http.StatusNotFound, code: "project.not_found", msg: "project not found"},
 	{err: errAgentUnknownServer, status: http.StatusNotFound, code: "agent.unknown_server", msg: "unknown server"},
 	{err: portal.ErrPrincipalForbidden, status: http.StatusForbidden, code: portal.CodePrincipalForbidden, msg: notAllowedMsg},
+}
+
+// noStorageServerMsg names the project's storage server of a
+// portal.ProjectStorageServerError; any other no_storage_server keeps the
+// generic message.
+func noStorageServerMsg(err error) string {
+	var pe *portal.ProjectStorageServerError
+	if errors.As(err, &pe) {
+		return fmt.Sprintf("the project's storage server %q cannot hold file areas now; the project owner must choose another one", pe.Server)
+	}
+	return "no storage server is set up to hold file areas"
 }
 
 // writeMappedError matches err against extra (a mapper's own rows, checked
@@ -187,7 +231,11 @@ func writeMappedError(w http.ResponseWriter, err error, extra []errRow, fallback
 	}
 	for _, row := range sharedErrorMap {
 		if errors.Is(err, row.err) {
-			writeJSON(w, row.status, apierror.Response(row.code, row.msg, ""))
+			msg := row.msg
+			if row.msgFn != nil {
+				msg = row.msgFn(err)
+			}
+			writeJSON(w, row.status, apierror.Response(row.code, msg, ""))
 			return true
 		}
 	}

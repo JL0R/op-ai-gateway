@@ -26,6 +26,10 @@ import (
 // secret with admin access. The storage server only ever sees the secret's hash.
 const (
 	AreaOwnerUser = "user"
+	// AreaOwnerProject is the owner kind of a file project's areas (owner_id is
+	// the project id). Its scopes are the same three: the project-wide area
+	// (all), one project group's (group) and one project chat's (chat).
+	AreaOwnerProject = "project"
 
 	// AreaScopeAll is the user's whole area (/me), AreaScopeGroup the area of one
 	// chat group and AreaScopeChat the scratch area of one chat (/chat).
@@ -41,16 +45,23 @@ const (
 	AreaAccessRO    = "ro"
 
 	areaModeShared = "shared"
+	// AreaModeExclusive is an area with one writer at a time (agent state
+	// areas, workload volumes): its storage grant is exclusive, so every
+	// append needs the epoch of the area's current lease.
+	AreaModeExclusive = "exclusive"
 )
 
 // AreaRoot is one root a chat sees: its path in the file tree and the area behind
-// it. AreaID is "" until the area is ensured.
+// it. AreaID is "" until the area is ensured. OwnerKind and OwnerID name the
+// owner of a project root's area; both are "" for the caller's own user areas.
 type AreaRoot struct {
-	Path     string
-	Scope    string
-	ScopeRef string
-	AreaID   string
-	Writable bool
+	Path      string
+	Scope     string
+	ScopeRef  string
+	AreaID    string
+	Writable  bool
+	OwnerKind string
+	OwnerID   string
 }
 
 // AreaAccess is everything the area client needs: the row, the derived keys and
@@ -86,8 +97,11 @@ func (s *Service) areasReady(ctx context.Context) error {
 	return nil
 }
 
-// checkAreaScope proves that scope/scopeRef is a real thing the user owns.
-func (s *Service) checkAreaScope(ctx context.Context, userID, scope, scopeRef string) error {
+// checkAreaScope proves that scope/scopeRef is a real thing of the owner the
+// caller acts for: the caller's own for a user area, a thing of the project for
+// a project area (a group of the project, a chat of the project the caller may
+// see).
+func (s *Service) checkAreaScope(ctx context.Context, userID, ownerKind, ownerID, scope, scopeRef string) error {
 	switch scope {
 	case AreaScopeAll:
 		if scopeRef != "" {
@@ -99,26 +113,89 @@ func (s *Service) checkAreaScope(ctx context.Context, userID, scope, scopeRef st
 			return ErrFilesNotFound
 		}
 		g, err := s.chatGroups.ChatGroupByID(ctx, scopeRef)
-		if errors.Is(err, storeerr.ErrNotFound) || (err == nil && (g.OwnerKind != AreaOwnerUser || g.OwnerID != userID)) {
+		if errors.Is(err, storeerr.ErrNotFound) || (err == nil && (g.OwnerKind != ownerKind || g.OwnerID != ownerID)) {
 			return ErrFilesNotFound
 		}
 		return err
 	case AreaScopeChat:
+		if ownerKind == AreaOwnerProject {
+			return s.checkProjectChat(ctx, userID, ownerID, scopeRef, ErrFilesNotFound)
+		}
 		return s.checkChatOwned(ctx, userID, scopeRef, ErrFilesNotFound)
 	}
 	return ErrFilesNotFound
 }
 
-// checkChatOwned is notFound unless chatID is one of userID's chats.
+// checkChatOwned is notFound unless chatID is one of userID's own personal
+// chats. A project chat is never "owned": it belongs to its project and is
+// checked by checkProjectChat.
 func (s *Service) checkChatOwned(ctx context.Context, userID, chatID string, notFound error) error {
 	if s.chats == nil || chatID == "" {
 		return notFound
 	}
-	owner, err := s.chats.ChatOwner(ctx, chatID)
-	if errors.Is(err, storeerr.ErrNotFound) || (err == nil && owner != userID) {
+	row, err := s.chats.ChatMetaByID(ctx, chatID)
+	if errors.Is(err, storeerr.ErrNotFound) || (err == nil && (row.UserID != userID || row.ProjectID != "")) {
 		return notFound
 	}
 	return err
+}
+
+// checkProjectChat is notFound unless chatID is a chat of project projectID that
+// userID may see: a shared one, or one userID created.
+func (s *Service) checkProjectChat(ctx context.Context, userID, projectID, chatID string, notFound error) error {
+	if s.chats == nil || chatID == "" {
+		return notFound
+	}
+	row, err := s.chats.ChatMetaByID(ctx, chatID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return notFound
+	}
+	if err != nil {
+		return err
+	}
+	if row.ProjectID != projectID || !(row.Shared || row.CreatorUserID == userID || row.UserID == userID) {
+		return notFound
+	}
+	return nil
+}
+
+// projectRole loads the live project and userID's role in it. Every refusal --
+// no project store, an unknown or soft-deleted project, a non-member -- is
+// ErrFilesNotFound, so the answer does not tell whether the project exists.
+func (s *Service) projectRole(ctx context.Context, userID, projectID string) (store.FileProject, string, error) {
+	if s.fileProjects == nil || userID == "" {
+		return store.FileProject{}, "", ErrFilesNotFound
+	}
+	p, role, err := s.memberProject(ctx, userID, projectID)
+	if errors.Is(err, ErrFileProjectNotFound) {
+		return store.FileProject{}, "", ErrFilesNotFound
+	}
+	return p, role, err
+}
+
+// canWriteProject reports whether role may change a project's files.
+func canWriteProject(role string) bool {
+	return role == FileProjectRoleWriter || role == FileProjectRoleOwner
+}
+
+// ProjectStorageServerError is ErrFilesNoStorageServer for a project whose own
+// storage server (FileProject.StorageServerID) cannot take a new area now: an
+// opt-out, a role removal, an agent without area_store, a deleted server. It
+// names the server (its name, or its id once it is gone) so the members know
+// which choice to change; there is no fallback to the default server.
+type ProjectStorageServerError struct{ Server string }
+
+func (e *ProjectStorageServerError) Error() string { return ErrFilesNoStorageServer.Error() }
+
+func (e *ProjectStorageServerError) Unwrap() error { return ErrFilesNoStorageServer }
+
+// projectServerError builds the ProjectStorageServerError of server id.
+func (s *Service) projectServerError(ctx context.Context, id string) error {
+	name := id
+	if srv, err := s.routes.AIServerByID(ctx, id); err == nil && srv.Name != "" {
+		name = srv.Name
+	}
+	return &ProjectStorageServerError{Server: name}
 }
 
 // placementServer returns the default storage server when it is eligible now.
@@ -142,38 +219,67 @@ func (s *Service) placementServer(ctx context.Context, settings FilesSettings) (
 	return srv, nil
 }
 
-// EnsureUserArea returns the user's live area of scope/scopeRef, creating it on
-// the default storage server when there is none.
+// EnsureUserArea is EnsureArea for one of the user's own areas.
 func (s *Service) EnsureUserArea(ctx context.Context, userID, scope, scopeRef string) (store.FileArea, error) {
+	return s.EnsureArea(ctx, AreaCaller{UserID: userID}, AreaOwnerUser, userID, scope, scopeRef)
+}
+
+// EnsureArea returns the live area of owner/scope/scopeRef that caller may
+// reach, creating it on a storage server when there is none. A user area is
+// only ever the caller's own. A project area needs a member: a reader gets an
+// area that exists but never creates one (ErrFilesNotFound), a writer or the
+// owner creates it, on the project's own storage server when it has one and
+// otherwise on the default server. The caller is checked on every call.
+func (s *Service) EnsureArea(ctx context.Context, caller AreaCaller, ownerKind, ownerID, scope, scopeRef string) (store.FileArea, error) {
 	if err := s.areasReady(ctx); err != nil {
 		return store.FileArea{}, err
 	}
-	if err := s.checkAreaScope(ctx, userID, scope, scopeRef); err != nil {
+	if caller.UserID == "" {
+		return store.FileArea{}, ErrFilesNotFound
+	}
+	settings, err := s.FilesSettings(ctx)
+	if err != nil {
 		return store.FileArea{}, err
 	}
-	live, err := s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerUser, userID, scope, scopeRef)
+	plan, err := s.areaCreatePlan(ctx, caller, ownerKind, ownerID, settings)
+	if err != nil {
+		return store.FileArea{}, err
+	}
+	if err := s.checkAreaScope(ctx, caller.UserID, ownerKind, ownerID, scope, scopeRef); err != nil {
+		return store.FileArea{}, err
+	}
+	live, err := s.fileAreas.LiveFileAreaFor(ctx, ownerKind, ownerID, scope, scopeRef)
 	if err == nil {
 		return live, nil
 	}
 	if !errors.Is(err, storeerr.ErrNotFound) {
 		return store.FileArea{}, err
 	}
-	settings, err := s.FilesSettings(ctx)
+	if !plan.canCreate {
+		return store.FileArea{}, ErrFilesNotFound
+	}
+	return s.createPlannedArea(ctx, plan, ownerKind, ownerID, scope, scopeRef)
+}
+
+// createPlannedArea creates the area of ownerKind/ownerID/scope/scopeRef on
+// the server plan places it on. When a concurrent ensure wins the slot, its
+// row is the answer.
+func (s *Service) createPlannedArea(ctx context.Context, plan areaCreatePlan, ownerKind, ownerID, scope, scopeRef string) (store.FileArea, error) {
+	srv, err := s.placementServer(ctx, plan.settings)
 	if err != nil {
+		if plan.projectServer != "" && errors.Is(err, ErrFilesNoStorageServer) {
+			return store.FileArea{}, s.projectServerError(ctx, plan.projectServer)
+		}
 		return store.FileArea{}, err
 	}
-	srv, err := s.placementServer(ctx, settings)
-	if err != nil {
-		return store.FileArea{}, err
-	}
-	area, secret, err := s.newAreaRows(userID, scope, scopeRef, srv.ID, settings.UserAreaQuotaBytes)
+	area, secret, err := s.newAreaRows(ownerKind, ownerID, scope, scopeRef, srv.ID, plan.quota)
 	if err != nil {
 		return store.FileArea{}, err
 	}
 	if err := s.fileAreas.CreateFileArea(ctx, area, secret); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			// A concurrent ensure won the slot; its row is the answer.
-			return s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerUser, userID, scope, scopeRef)
+			return s.fileAreas.LiveFileAreaFor(ctx, ownerKind, ownerID, scope, scopeRef)
 		}
 		return store.FileArea{}, err
 	}
@@ -181,8 +287,45 @@ func (s *Service) EnsureUserArea(ctx context.Context, userID, scope, scopeRef st
 	return area, nil
 }
 
-// newAreaRows builds a new user area with its sealed data key and gateway secret.
-func (s *Service) newAreaRows(userID, scope, scopeRef, serverID string, quota int64) (store.FileArea, store.FileAreaSecret, error) {
+// areaCreatePlan is how EnsureArea creates a missing area: whether the
+// caller may, with which quota, and the placement settings (a project's own
+// storage server, when it has one, as projectServer and the default).
+type areaCreatePlan struct {
+	canCreate     bool
+	quota         int64
+	projectServer string
+	settings      FilesSettings
+}
+
+// areaCreatePlan checks that caller may reach an area of ownerKind/ownerID
+// and plans its creation from settings. A user area is only ever the
+// caller's own; a project area needs a member, and a writer to create it.
+func (s *Service) areaCreatePlan(ctx context.Context, caller AreaCaller, ownerKind, ownerID string, settings FilesSettings) (areaCreatePlan, error) {
+	plan := areaCreatePlan{canCreate: true, quota: settings.UserAreaQuotaBytes, settings: settings}
+	switch ownerKind {
+	case AreaOwnerUser:
+		if ownerID != caller.UserID {
+			return areaCreatePlan{}, ErrFilesNotFound
+		}
+	case AreaOwnerProject:
+		p, role, err := s.projectRole(ctx, caller.UserID, ownerID)
+		if err != nil {
+			return areaCreatePlan{}, err
+		}
+		plan.canCreate, plan.quota = canWriteProject(role), settings.ProjectAreaQuotaBytes
+		if p.StorageServerID != "" {
+			// The project's own server, without a fallback to the default:
+			// its members chose where their files live.
+			plan.settings.DefaultServerID, plan.projectServer = p.StorageServerID, p.StorageServerID
+		}
+	default:
+		return areaCreatePlan{}, ErrFilesNotFound
+	}
+	return plan, nil
+}
+
+// newAreaRows builds a new area with its sealed data key and gateway secret.
+func (s *Service) newAreaRows(ownerKind, ownerID, scope, scopeRef, serverID string, quota int64) (store.FileArea, store.FileAreaSecret, error) {
 	idHex, err := compactRandomHexWithError(16)
 	if err != nil {
 		return store.FileArea{}, store.FileAreaSecret{}, err
@@ -206,7 +349,7 @@ func (s *Service) newAreaRows(userID, scope, scopeRef, serverID string, quota in
 	now := s.clock().UTC()
 	sum := sha256.Sum256([]byte(secretHex))
 	area := store.FileArea{
-		ID: "far_" + idHex, Name: areaDisplayName(scope), OwnerKind: AreaOwnerUser, OwnerID: userID,
+		ID: "far_" + idHex, Name: areaDisplayName(scope), OwnerKind: ownerKind, OwnerID: ownerID,
 		Scope: scope, ScopeRef: scopeRef, StorageServerID: serverID, Mode: areaModeShared,
 		QuotaBytes: quota, DEKSealed: dekSealed, KeyVersion: capture.KeyVersion, CreatedAt: now, UpdatedAt: now,
 	}
@@ -224,6 +367,10 @@ func areaDisplayName(scope string) string {
 		return "Group files"
 	case AreaScopeChat:
 		return "Chat files"
+	case AreaScopeState:
+		return "Agent state"
+	case AreaScopeVolume:
+		return "Workload volume"
 	}
 	return "User files"
 }
@@ -250,14 +397,15 @@ func safeGroupPathName(name string) string {
 	return out
 }
 
-// groupRootNames maps each of the user's groups to its root segment under
-// /me/groups. It is derived from all of the user's groups, not from the groups of
+// groupRootNames maps each group of an owner (a user, or a project) to its
+// root segment under /me/groups or /project/<name>/groups. It is derived from
+// all of the owner's groups, not from the groups of
 // one chat, so a group has the same root in every chat and in ListMyAreas. Names
 // are unique per owner, but safeGroupPathName can map two of them to one segment
 // ("A/B" and "A_B"): the groups whose name is already safe claim theirs first,
 // the others then take the first free "<segment> (n)", n ≥ 2, in name order.
-func (s *Service) groupRootNames(ctx context.Context, userID string) (map[string]string, error) {
-	groups, err := s.chatGroups.ChatGroupsByOwner(ctx, AreaOwnerUser, userID)
+func (s *Service) groupRootNames(ctx context.Context, ownerKind, ownerID string) (map[string]string, error) {
+	groups, err := s.chatGroups.ChatGroupsByOwner(ctx, ownerKind, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -288,81 +436,34 @@ func (s *Service) groupRootNames(ctx context.Context, userID string) (map[string
 	return out, nil
 }
 
-// ChatAreaRoots lists the roots a chat sees: /me, /me/groups/<name> for each group
-// of the chat (named by groupRootNames, sorted by path), and /chat. AreaID is filled for the roots whose area already exists.
-func (s *Service) ChatAreaRoots(ctx context.Context, userID, chatID string) ([]AreaRoot, error) {
-	if err := s.RequireFilesModule(ctx); err != nil {
-		return nil, err
-	}
-	if s.fileAreas == nil {
-		return nil, ErrFilesModuleDisabled
-	}
-	if err := s.checkChatOwned(ctx, userID, chatID, ErrFilesNotFound); err != nil {
-		return nil, err
-	}
-	roots := []AreaRoot{{Path: "/me", Scope: AreaScopeAll, Writable: true}}
-	if s.chatGroups != nil {
-		groupRoots, err := s.chatGroupRoots(ctx, userID, chatID)
-		if err != nil {
-			return nil, err
-		}
-		roots = append(roots, groupRoots...)
-	}
-	roots = append(roots, AreaRoot{Path: "/chat", Scope: AreaScopeChat, ScopeRef: chatID, Writable: true})
-	if err := s.fillRootAreaIDs(ctx, userID, roots); err != nil {
-		return nil, err
-	}
-	return roots, nil
-}
-
-// chatGroupRoots lists the /me/groups/<name> roots of the chat's groups,
-// named by groupRootNames and sorted by path.
-func (s *Service) chatGroupRoots(ctx context.Context, userID, chatID string) ([]AreaRoot, error) {
-	ids, err := s.chatGroups.ChatGroupsOfChat(ctx, chatID)
-	if err != nil {
-		return nil, err
-	}
-	names, err := s.groupRootNames(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	var groupRoots []AreaRoot
-	for _, id := range ids {
-		if name, ok := names[id]; ok {
-			groupRoots = append(groupRoots, AreaRoot{Path: "/me/groups/" + name, Scope: AreaScopeGroup, ScopeRef: id, Writable: true})
-		}
-	}
-	sort.Slice(groupRoots, func(i, j int) bool { return groupRoots[i].Path < groupRoots[j].Path })
-	return groupRoots, nil
-}
-
-// fillRootAreaIDs sets the AreaID of every root whose live user area already
-// exists.
-func (s *Service) fillRootAreaIDs(ctx context.Context, userID string, roots []AreaRoot) error {
-	for i := range roots {
-		a, err := s.fileAreas.LiveFileAreaFor(ctx, AreaOwnerUser, userID, roots[i].Scope, roots[i].ScopeRef)
-		if err == nil {
-			roots[i].AreaID = a.ID
-		} else if !errors.Is(err, storeerr.ErrNotFound) {
-			return err
-		}
-	}
-	return nil
-}
-
 // AreaAccess unseals the area's data key and gateway secret and resolves where to
-// dial. A soft-deleted area resolves too, so it can be purged.
+// dial. It checks no caller: it is the system's resolution (AreaAccessFor with
+// AreaCaller{System: true}). A soft-deleted area resolves too, so it can be
+// purged.
 func (s *Service) AreaAccess(ctx context.Context, areaID string) (AreaAccess, error) {
-	if s.fileAreas == nil {
-		return AreaAccess{}, ErrFilesModuleDisabled
-	}
-	area, err := s.fileAreas.FileAreaByID(ctx, areaID)
-	if errors.Is(err, storeerr.ErrNotFound) {
-		return AreaAccess{}, ErrFilesNotFound
-	}
+	area, err := s.fileAreaRow(ctx, areaID)
 	if err != nil {
 		return AreaAccess{}, err
 	}
+	return s.areaAccessOf(ctx, area)
+}
+
+// fileAreaRow returns the area row, soft-deleted or not; an unknown id is
+// ErrFilesNotFound.
+func (s *Service) fileAreaRow(ctx context.Context, areaID string) (store.FileArea, error) {
+	if s.fileAreas == nil {
+		return store.FileArea{}, ErrFilesModuleDisabled
+	}
+	area, err := s.fileAreas.FileAreaByID(ctx, areaID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return store.FileArea{}, ErrFilesNotFound
+	}
+	return area, err
+}
+
+// areaAccessOf unseals the keys and the gateway secret of area and resolves
+// its storage listener.
+func (s *Service) areaAccessOf(ctx context.Context, area store.FileArea) (AreaAccess, error) {
 	keys, err := s.areaKeys(area.ID, area.DEKSealed)
 	if err != nil {
 		return AreaAccess{}, err
@@ -440,7 +541,7 @@ func (s *Service) ListMyAreas(ctx context.Context, userID string) ([]MyAreaDTO, 
 	}
 	var groupNames map[string]string
 	if s.chatGroups != nil {
-		if groupNames, err = s.groupRootNames(ctx, userID); err != nil {
+		if groupNames, err = s.groupRootNames(ctx, AreaOwnerUser, userID); err != nil {
 			return nil, err
 		}
 	}
@@ -469,17 +570,21 @@ func (s *Service) ListMyAreas(ctx context.Context, userID string) ([]MyAreaDTO, 
 // AdminFileAreaDTO is one area in the admin list. It carries no group or chat
 // title and no file name: the admin sees owners, servers and sizes only.
 type AdminFileAreaDTO struct {
-	ID                string     `json:"id"`
-	OwnerKind         string     `json:"owner_kind"`
-	OwnerID           string     `json:"owner_id"`
-	OwnerName         string     `json:"owner_name"`
-	Scope             string     `json:"scope"`
+	ID        string `json:"id"`
+	OwnerKind string `json:"owner_kind"`
+	OwnerID   string `json:"owner_id"`
+	OwnerName string `json:"owner_name"`
+	Scope     string `json:"scope"`
+	// ScopeRef is the volume's name, set for a workload volume area only (the
+	// others' refs are opaque ids of chats and groups).
+	ScopeRef          string     `json:"scope_ref,omitempty"`
 	StorageServerID   string     `json:"storage_server_id"`
 	StorageServerName string     `json:"storage_server_name"`
 	UsedBytes         int64      `json:"used_bytes"`
 	QuotaBytes        int64      `json:"quota_bytes"`
 	UsageAt           *time.Time `json:"usage_at,omitempty"`
 	DeletedAt         *time.Time `json:"deleted_at,omitempty"`
+	FileAreaRetention
 }
 
 // ListFileAreasAdmin lists every area, soft-deleted ones included (admin scope).
@@ -497,13 +602,21 @@ func (s *Service) ListFileAreasAdmin(ctx context.Context, principal auth.Token) 
 	out := make([]AdminFileAreaDTO, 0, len(areas))
 	userNames := map[string]string{}
 	serverNames := map[string]string{}
+	containerNames := map[string]string{}
 	for _, a := range areas {
 		dto := AdminFileAreaDTO{
 			ID: a.ID, OwnerKind: a.OwnerKind, OwnerID: a.OwnerID, Scope: a.Scope, StorageServerID: a.StorageServerID,
 			UsedBytes: a.UsedBytes, QuotaBytes: a.QuotaBytes, UsageAt: a.UsageAt, DeletedAt: a.DeletedAt,
+			FileAreaRetention: FileAreaRetentionOf(a),
 		}
 		if a.OwnerKind == AreaOwnerUser && s.users != nil {
 			dto.OwnerName = s.adminUserName(ctx, userNames, a.OwnerID)
+		}
+		if a.OwnerKind == AreaOwnerWorkload && a.Scope == AreaScopeVolume {
+			dto.ScopeRef = a.ScopeRef
+			if s.routes != nil {
+				dto.OwnerName = s.adminContainerName(ctx, containerNames, a.OwnerID)
+			}
 		}
 		if s.routes != nil {
 			dto.StorageServerName = s.adminServerName(ctx, serverNames, a.StorageServerID)
@@ -526,6 +639,31 @@ func (s *Service) adminUserName(ctx context.Context, names map[string]string, id
 	return name
 }
 
+// adminContainerName returns the name of the container of volume owner
+// ownerID ("<container id>" or "<container id>/<user id>") with the user id
+// kept, looked up once per list through names; a container that is gone or a
+// failed lookup shows the owner id.
+func (s *Service) adminContainerName(ctx context.Context, names map[string]string, ownerID string) string {
+	containerID, user, perUser := strings.Cut(ownerID, "/")
+	name, ok := names[containerID]
+	if !ok {
+		if c, err := s.routes.WorkloadContainer(ctx, containerID); err == nil {
+			name = c.Name
+			if name == "" {
+				name = c.Slug
+			}
+		}
+		names[containerID] = name
+	}
+	switch {
+	case name == "":
+		return ownerID
+	case perUser:
+		return name + "/" + user
+	}
+	return name
+}
+
 // adminServerName returns the name of server id, looked up once per list
 // through names; a failed lookup is "".
 func (s *Service) adminServerName(ctx context.Context, names map[string]string, id string) string {
@@ -540,30 +678,154 @@ func (s *Service) adminServerName(ctx context.Context, names map[string]string, 
 }
 
 // SetFileAreaQuota sets an area's quota (0 = unlimited; admin scope) and pushes the
-// new limit to its storage server.
+// owning storage server a new transfer document. It is PatchFileArea with the
+// quota alone.
 func (s *Service) SetFileAreaQuota(ctx context.Context, principal auth.Token, id string, quota int64) error {
+	return s.PatchFileArea(ctx, principal, id, FileAreaPatch{QuotaBytes: &quota})
+}
+
+// The default retention of an area, in seconds: every state for 24 h, then
+// one per UTC hour back to 7 days, then one per UTC day back to 30 days. It
+// equals the area client's areas.DefaultRetention.
+const (
+	DefaultAreaRetentionAllSeconds    int64 = 24 * 3600
+	DefaultAreaRetentionHourlySeconds int64 = 7 * 24 * 3600
+	DefaultAreaRetentionDailySeconds  int64 = 30 * 24 * 3600
+)
+
+// maxAreaRetentionSeconds bounds a retention band (100 years), so it always
+// fits a time.Duration.
+const maxAreaRetentionSeconds int64 = 100 * 365 * 24 * 3600
+
+// FileAreaRetention is an area's retention per band in seconds; nil (JSON
+// null) is the band's default.
+type FileAreaRetention struct {
+	AllSeconds    *int64 `json:"retention_all_seconds"`
+	HourlySeconds *int64 `json:"retention_hourly_seconds"`
+	DailySeconds  *int64 `json:"retention_daily_seconds"`
+}
+
+// FileAreaRetentionOf returns the retention stored on an area.
+func FileAreaRetentionOf(a store.FileArea) FileAreaRetention {
+	return FileAreaRetention{AllSeconds: a.RetentionAllSeconds, HourlySeconds: a.RetentionHourlySeconds, DailySeconds: a.RetentionDailySeconds}
+}
+
+// Effective returns the bands in seconds with the defaults filled in.
+func (r FileAreaRetention) Effective() (all, hourly, daily int64) {
+	pick := func(v *int64, def int64) int64 {
+		if v == nil {
+			return def
+		}
+		return *v
+	}
+	return pick(r.AllSeconds, DefaultAreaRetentionAllSeconds),
+		pick(r.HourlySeconds, DefaultAreaRetentionHourlySeconds),
+		pick(r.DailySeconds, DefaultAreaRetentionDailySeconds)
+}
+
+// valid reports whether every band is between 0 and 100 years and, with the
+// defaults filled in, hourly >= all and daily >= hourly.
+func (r FileAreaRetention) valid() bool {
+	for _, v := range []*int64{r.AllSeconds, r.HourlySeconds, r.DailySeconds} {
+		if v != nil && (*v < 0 || *v > maxAreaRetentionSeconds) {
+			return false
+		}
+	}
+	all, hourly, daily := r.Effective()
+	return hourly >= all && daily >= hourly
+}
+
+// RetentionBandPatch is one retention band of an area patch: Set false
+// leaves the band unchanged; Set true stores Seconds, nil resetting the band
+// to its default.
+type RetentionBandPatch struct {
+	Set     bool
+	Seconds *int64
+}
+
+// FileAreaPatch is an admin change of an area: its quota (nil: unchanged)
+// and its retention bands, each merged into the stored ones.
+type FileAreaPatch struct {
+	QuotaBytes                              *int64
+	AllSeconds, HourlySeconds, DailySeconds RetentionBandPatch
+}
+
+func (p FileAreaPatch) changesRetention() bool {
+	return p.AllSeconds.Set || p.HourlySeconds.Set || p.DailySeconds.Set
+}
+
+// PatchFileArea applies an admin change of an area's quota and/or retention
+// (admin scope). The retention bands are merged into the stored ones and the
+// merged triple is validated: a band that is negative or beyond 100 years, or
+// bands that would make the hourly band shorter than the all band or the
+// daily band shorter than the hourly one (defaults filled in), are
+// ErrFilesRetentionInvalid; a negative quota, or a patch that changes
+// nothing, is ErrFilesQuotaInvalid. Everything is checked before anything is
+// stored, and quota and retention are stored in one store call, so a refused
+// or failed patch changes nothing. The store call is conditional on the
+// settings the merge read; a patch that loses twice to concurrent ones is
+// ErrFilesConflict. A changed quota pushes the owning storage
+// server a new transfer document; the files loop's next compaction of the
+// area uses the retention.
+func (s *Service) PatchFileArea(ctx context.Context, principal auth.Token, id string, p FileAreaPatch) error {
 	if !isAdmin(principal) {
 		return ErrPrincipalForbidden
 	}
-	if quota < 0 {
+	if (p.QuotaBytes == nil && !p.changesRetention()) || (p.QuotaBytes != nil && *p.QuotaBytes < 0) {
 		return ErrFilesQuotaInvalid
 	}
 	if s.fileAreas == nil {
 		return ErrFilesNotFound
 	}
+	// The change is merged into the settings it read and stored only while
+	// they are unchanged: a concurrent patch in between is merged again
+	// once, then reported as ErrFilesConflict.
+	for range 2 {
+		area, err := s.patchFileAreaOnce(ctx, id, p)
+		if errors.Is(err, storeerr.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if p.QuotaBytes != nil {
+			s.transferDocumentChanged(area.StorageServerID)
+		}
+		return nil
+	}
+	return ErrFilesConflict
+}
+
+// patchFileAreaOnce reads the area, merges and validates p and stores it
+// unless the area's settings changed since the read (storeerr.ErrConflict).
+func (s *Service) patchFileAreaOnce(ctx context.Context, id string, p FileAreaPatch) (store.FileArea, error) {
 	area, err := s.fileAreas.FileAreaByID(ctx, id)
 	if errors.Is(err, storeerr.ErrNotFound) {
-		return ErrFilesNotFound
+		return area, ErrFilesNotFound
 	}
 	if err != nil {
-		return err
+		return area, err
 	}
-	if err := s.fileAreas.UpdateFileAreaQuota(ctx, id, quota); err != nil {
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return ErrFilesNotFound
+	read := store.FileAreaSettingsOf(area)
+	change := store.FileAreaSettings{QuotaBytes: p.QuotaBytes, Expect: &read}
+	if p.changesRetention() {
+		r := FileAreaRetentionOf(area)
+		for _, b := range []struct {
+			patch RetentionBandPatch
+			band  **int64
+		}{{p.AllSeconds, &r.AllSeconds}, {p.HourlySeconds, &r.HourlySeconds}, {p.DailySeconds, &r.DailySeconds}} {
+			if b.patch.Set {
+				*b.band = b.patch.Seconds
+			}
 		}
-		return err
+		if !r.valid() {
+			return area, ErrFilesRetentionInvalid
+		}
+		change.Retention = &store.FileAreaRetentionBands{AllSeconds: r.AllSeconds, HourlySeconds: r.HourlySeconds, DailySeconds: r.DailySeconds}
 	}
-	s.transferDocumentChanged(area.StorageServerID)
-	return nil
+	err = s.fileAreas.UpdateFileAreaSettings(ctx, id, change)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return area, ErrFilesNotFound
+	}
+	return area, err
 }

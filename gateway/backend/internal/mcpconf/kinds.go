@@ -14,6 +14,7 @@ import "errors"
 const (
 	KindWebSearch = "builtin_web_search"
 	KindImages    = "builtin_images"
+	KindFiles     = "builtin_files"
 	KindContainer = "container"
 )
 
@@ -39,5 +40,5 @@ var (
 
 // BuiltinKind reports whether kind is one of the built-in kinds.
 func BuiltinKind(kind string) bool {
-	return kind == KindWebSearch || kind == KindImages
+	return kind == KindWebSearch || kind == KindImages || kind == KindFiles
 }

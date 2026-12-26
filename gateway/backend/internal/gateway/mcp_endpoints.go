@@ -78,6 +78,8 @@ func mcpServerSettings(srv routing.McpServer) (int, string) {
 		return s.CallsPerMinute, s.Approval
 	case mcpconf.ImagesSettings:
 		return s.CallsPerMinute, s.Approval
+	case mcpconf.FilesSettings:
+		return s.CallsPerMinute, s.Approval
 	case mcpconf.ContainerSettings:
 		return s.CallsPerMinute, s.Approval
 	}

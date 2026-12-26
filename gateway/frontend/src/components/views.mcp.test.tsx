@@ -18,6 +18,7 @@ const base: ViewGateCtx = {
   agentsEnabled: false,
   canCreateOwnAgents: false,
   canManageAgentTemplates: false,
+  filesEnabled: false,
 };
 
 describe('MCP view gates', () => {

@@ -18,6 +18,7 @@ const codes = [
   'agents.max_sessions_invalid',
   'agents.timeout_invalid',
   'agents.approval_invalid',
+  'agents.sync_invalid',
   'agents.field_invalid',
   'agents.template_not_usable',
   'agents.agent_unsupported',

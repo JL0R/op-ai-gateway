@@ -1040,6 +1040,9 @@ type SystemSettingsDTO struct {
 	FilesEnabled              bool   `json:"files_enabled"`
 	FilesDefaultStorageServer string `json:"files_default_storage_server"`
 	FilesUserAreaQuotaBytes   int64  `json:"files_user_area_quota_bytes"`
+	// FilesProjectAreaQuotaBytes is the quota of a new project area (default 10 GiB,
+	// 0 = unlimited).
+	FilesProjectAreaQuotaBytes int64 `json:"files_project_area_quota_bytes"`
 	// WorkloadEnabled is the workload_enabled module switch (default false).
 	WorkloadEnabled bool `json:"workload_enabled"`
 	// McpEnabled is the mcp_enabled module switch (default false);
@@ -1263,6 +1266,8 @@ type UpdateSystemSettingsRequest struct {
 	FilesEnabled              *bool   `json:"files_enabled"`
 	FilesDefaultStorageServer *string `json:"files_default_storage_server"`
 	FilesUserAreaQuotaBytes   *int64  `json:"files_user_area_quota_bytes"`
+	// FilesProjectAreaQuotaBytes: nil = keep the stored value.
+	FilesProjectAreaQuotaBytes *int64 `json:"files_project_area_quota_bytes"`
 	// WorkloadEnabled: nil = keep the stored value (a plain boolean).
 	WorkloadEnabled *bool `json:"workload_enabled"`
 	// McpEnabled / McpCallRetentionDays: nil = keep the stored value.
@@ -1808,6 +1813,7 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 		WorkloadContainerIdleTimeoutSeconds: DefaultWorkloadContainerIdleTimeoutSeconds,
 		McpCallRetentionDays:                DefaultMcpCallRetentionDays,
 		FilesUserAreaQuotaBytes:             DefaultFilesUserAreaQuotaBytes,
+		FilesProjectAreaQuotaBytes:          DefaultFilesProjectAreaQuotaBytes,
 
 		TOTPMode: s.activeTOTPMode(ctx),
 
@@ -1837,6 +1843,7 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 			dto.FilesEnabled = ParseFilesModuleFlags(values).Files
 			filesSettings := parseFilesSettings(values)
 			dto.FilesDefaultStorageServer, dto.FilesUserAreaQuotaBytes = filesSettings.DefaultServerID, filesSettings.UserAreaQuotaBytes
+			dto.FilesProjectAreaQuotaBytes = filesSettings.ProjectAreaQuotaBytes
 			dto.WorkloadEnabled = parseModuleBool(values, workloadEnabledKey)
 			dto.McpEnabled = parseModuleBool(values, mcpEnabledKey)
 			dto.AgentsEnabled = parseModuleBool(values, agentsEnabledKey)

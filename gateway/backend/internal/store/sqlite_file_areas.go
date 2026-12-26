@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -33,6 +34,11 @@ type FileArea struct {
 	UpdatedAt              time.Time
 	DeletedAt              *time.Time
 	LastCompactedAt        *time.Time
+	// The area's retention in seconds (migration 167); nil means the
+	// default of each band.
+	RetentionAllSeconds    *int64
+	RetentionHourlySeconds *int64
+	RetentionDailySeconds  *int64
 }
 
 // FileAreaSecret is one principal's bearer secret for an area. The secret is
@@ -48,7 +54,8 @@ type FileAreaSecret struct {
 
 const fileAreaColumns = `id, name, owner_kind, owner_id, scope, scope_ref, storage_server_id, mode,
 	quota_bytes, used_bytes, head_seq, entries_since_checkpoint, usage_at, dek_sealed, key_version,
-	created_at, updated_at, deleted_at, last_compacted_at`
+	created_at, updated_at, deleted_at, last_compacted_at,
+	retention_all_seconds, retention_hourly_seconds, retention_daily_seconds`
 
 // CreateFileArea inserts an area and its first secret in one transaction. A
 // live area already held by the same owner/scope/ref (or a reused id) is
@@ -61,10 +68,11 @@ func (s *SQLStore) CreateFileArea(ctx context.Context, area FileArea, secret Fil
 	defer func() { _ = tx.Rollback() }()
 	_, err = s.execOn(ctx, tx, `
 		insert into file_areas (`+fileAreaColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		area.ID, area.Name, area.OwnerKind, area.OwnerID, area.Scope, area.ScopeRef, area.StorageServerID, area.Mode,
 		area.QuotaBytes, area.UsedBytes, int64(area.HeadSeq), area.EntriesSinceCheckpoint, area.UsageAt, area.DEKSealed, area.KeyVersion,
 		area.CreatedAt, area.UpdatedAt, area.DeletedAt, area.LastCompactedAt,
+		area.RetentionAllSeconds, area.RetentionHourlySeconds, area.RetentionDailySeconds,
 	)
 	if err != nil {
 		return s.mapFileAreaWriteError(err, "create file area")
@@ -114,6 +122,17 @@ func (s *SQLStore) FileAreasByOwner(ctx context.Context, ownerKind, ownerID stri
 		where owner_kind = ? and owner_id = ? and deleted_at is null order by created_at, id`, ownerKind, ownerID)
 }
 
+// FileAreasByOwnerTree lists the live areas of ownerID and of the owners
+// below it ("<ownerID>/<anything>"): a workload container's own volume
+// areas and its users'. The prefix is compared by length, never as a LIKE
+// pattern (ids hold underscores).
+func (s *SQLStore) FileAreasByOwnerTree(ctx context.Context, ownerKind, ownerID string) ([]FileArea, error) {
+	prefix := ownerID + "/"
+	return s.fileAreas(ctx, `select `+fileAreaColumns+` from file_areas
+		where owner_kind = ? and (owner_id = ? or substr(owner_id, 1, ?) = ?) and deleted_at is null order by created_at, id`,
+		ownerKind, ownerID, len(prefix), prefix)
+}
+
 // FileAreasOnServer lists every area on a storage server, soft-deleted ones included.
 func (s *SQLStore) FileAreasOnServer(ctx context.Context, serverID string) ([]FileArea, error) {
 	return s.fileAreas(ctx, `select `+fileAreaColumns+` from file_areas
@@ -149,9 +168,10 @@ func scanFileArea(row rowScanner) (FileArea, error) {
 	var a FileArea
 	var headSeq int64
 	var usageAt, deletedAt, compactedAt sql.NullTime
+	var keepAll, keepHourly, keepDaily sql.NullInt64
 	err := row.Scan(&a.ID, &a.Name, &a.OwnerKind, &a.OwnerID, &a.Scope, &a.ScopeRef, &a.StorageServerID, &a.Mode,
 		&a.QuotaBytes, &a.UsedBytes, &headSeq, &a.EntriesSinceCheckpoint, &usageAt, &a.DEKSealed, &a.KeyVersion,
-		&a.CreatedAt, &a.UpdatedAt, &deletedAt, &compactedAt)
+		&a.CreatedAt, &a.UpdatedAt, &deletedAt, &compactedAt, &keepAll, &keepHourly, &keepDaily)
 	if err == sql.ErrNoRows {
 		return FileArea{}, ErrNotFound
 	}
@@ -161,7 +181,16 @@ func scanFileArea(row rowScanner) (FileArea, error) {
 	a.HeadSeq = uint64(headSeq)
 	a.CreatedAt, a.UpdatedAt = a.CreatedAt.UTC(), a.UpdatedAt.UTC()
 	a.UsageAt, a.DeletedAt, a.LastCompactedAt = nullTimeUTC(usageAt), nullTimeUTC(deletedAt), nullTimeUTC(compactedAt)
+	a.RetentionAllSeconds, a.RetentionHourlySeconds, a.RetentionDailySeconds = nullInt64Ptr(keepAll), nullInt64Ptr(keepHourly), nullInt64Ptr(keepDaily)
 	return a, nil
+}
+
+func nullInt64Ptr(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	n := v.Int64
+	return &n
 }
 
 func nullTimeUTC(t sql.NullTime) *time.Time {
@@ -184,6 +213,79 @@ func (s *SQLStore) updateFileArea(ctx context.Context, what, q string, args ...a
 func (s *SQLStore) UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error {
 	return s.updateFileArea(ctx, "update file area quota",
 		`update file_areas set quota_bytes = ?, updated_at = ? where id = ?`, quota, time.Now().UTC(), id)
+}
+
+// FileAreaSettings is an admin change of an area's settings; a nil field is
+// left unchanged.
+type FileAreaSettings struct {
+	QuotaBytes *int64
+	// Retention, when set, replaces the three retention bands.
+	Retention *FileAreaRetentionBands
+	// Expect, when set, is the quota and bands the change was computed
+	// from: once they changed (a concurrent change), nothing is stored and
+	// the update is ErrConflict.
+	Expect *FileAreaSettingsState
+}
+
+// FileAreaSettingsState is an area's quota and retention bands.
+type FileAreaSettingsState struct {
+	QuotaBytes int64
+	Retention  FileAreaRetentionBands
+}
+
+// FileAreaSettingsOf returns the settings state of a.
+func FileAreaSettingsOf(a FileArea) FileAreaSettingsState {
+	return FileAreaSettingsState{QuotaBytes: a.QuotaBytes, Retention: FileAreaRetentionBands{
+		AllSeconds: a.RetentionAllSeconds, HourlySeconds: a.RetentionHourlySeconds, DailySeconds: a.RetentionDailySeconds,
+	}}
+}
+
+// noBand stands in for a NULL (default) retention band in a comparison:
+// bands are never negative.
+const noBand int64 = -1
+
+func bandOrNone(v *int64) int64 {
+	if v == nil {
+		return noBand
+	}
+	return *v
+}
+
+// FileAreaRetentionBands are an area's retention bands in seconds; a nil
+// band is its default.
+type FileAreaRetentionBands struct {
+	AllSeconds, HourlySeconds, DailySeconds *int64
+}
+
+// UpdateFileAreaSettings applies an admin change of an area's quota and/or
+// retention in one statement: either all of it is stored or none.
+func (s *SQLStore) UpdateFileAreaSettings(ctx context.Context, id string, c FileAreaSettings) error {
+	q, args := "update file_areas set ", []any{}
+	if c.QuotaBytes != nil {
+		q += "quota_bytes = ?, "
+		args = append(args, *c.QuotaBytes)
+	}
+	if r := c.Retention; r != nil {
+		q += "retention_all_seconds = ?, retention_hourly_seconds = ?, retention_daily_seconds = ?, "
+		args = append(args, r.AllSeconds, r.HourlySeconds, r.DailySeconds)
+	}
+	q += "updated_at = ? where id = ?"
+	args = append(args, time.Now().UTC(), id)
+	if e := c.Expect; e != nil {
+		q += ` and quota_bytes = ? and coalesce(retention_all_seconds, ?) = ?
+			and coalesce(retention_hourly_seconds, ?) = ? and coalesce(retention_daily_seconds, ?) = ?`
+		args = append(args, e.QuotaBytes,
+			noBand, bandOrNone(e.Retention.AllSeconds), noBand, bandOrNone(e.Retention.HourlySeconds),
+			noBand, bandOrNone(e.Retention.DailySeconds))
+	}
+	err := s.updateFileArea(ctx, "update file area settings", q, args...)
+	if errors.Is(err, ErrNotFound) && c.Expect != nil {
+		// No row matched: the area is gone, or its settings changed.
+		if _, ferr := s.FileAreaByID(ctx, id); ferr == nil {
+			return ErrConflict
+		}
+	}
+	return err
 }
 
 // RecordFileAreaUsage stores the usage a storage server last reported.
@@ -234,4 +336,83 @@ func (s *SQLStore) FileAreaSecrets(ctx context.Context, areaID string) ([]FileAr
 		return nil, fmt.Errorf("list file area secrets: %w", err)
 	}
 	return out, nil
+}
+
+// PutFileAreaSecret stores sec as its principal's secret of sec.AreaID,
+// replacing the principal's previous one (access, sealed secret, hash and
+// time). An unknown area is ErrNotFound.
+func (s *SQLStore) PutFileAreaSecret(ctx context.Context, sec FileAreaSecret) error {
+	_, err := s.exec(ctx, `
+		insert into file_area_secrets (area_id, principal, access, secret_sealed, secret_sha256, created_at)
+		values (?, ?, ?, ?, ?, ?)
+		on conflict (area_id, principal) do update set access = excluded.access,
+			secret_sealed = excluded.secret_sealed, secret_sha256 = excluded.secret_sha256, created_at = excluded.created_at`,
+		sec.AreaID, sec.Principal, sec.Access, sec.SecretSealed, sec.SecretSHA256, sec.CreatedAt,
+	)
+	if err != nil {
+		return s.mapFileAreaWriteError(err, "put file area secret")
+	}
+	return nil
+}
+
+// FileAreaSecretPrincipals returns the distinct principals that hold a secret
+// and start with prefix, sorted (empty, not nil, when none do).
+func (s *SQLStore) FileAreaSecretPrincipals(ctx context.Context, prefix string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, s.dl.rebind(`select distinct principal from file_area_secrets
+		where substr(principal, 1, ?) = ? order by principal`), len(prefix), prefix)
+	if err != nil {
+		return nil, fmt.Errorf("file area secret principals: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := []string{}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("file area secret principals: %w", err)
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("file area secret principals: %w", err)
+	}
+	return out, nil
+}
+
+// DeleteFileAreaSecretsByPrincipal removes every secret of principal and
+// returns the ids of the areas that held one, sorted (empty, not nil, when
+// none did).
+func (s *SQLStore) DeleteFileAreaSecretsByPrincipal(ctx context.Context, principal string) ([]string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("delete file area secrets: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, s.dl.rebind(`select area_id from file_area_secrets where principal = ? order by area_id`), principal)
+	if err != nil {
+		return nil, fmt.Errorf("delete file area secrets: %w", err)
+	}
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("delete file area secrets: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("delete file area secrets: %w", err)
+	}
+	_ = rows.Close()
+	if len(ids) == 0 {
+		return ids, nil
+	}
+	if _, err := s.execOn(ctx, tx, `delete from file_area_secrets where principal = ?`, principal); err != nil {
+		return nil, fmt.Errorf("delete file area secrets: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("delete file area secrets: %w", err)
+	}
+	return ids, nil
 }

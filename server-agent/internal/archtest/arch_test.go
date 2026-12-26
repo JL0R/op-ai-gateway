@@ -96,8 +96,12 @@ var allowedDeps = map[string][]string{
 		"internal/wslentry",
 	},
 	"internal/agentkey":                {},
+	"internal/areaclient":              {"internal/areacrypt"},
+	"internal/areacrypt":               {},
 	"internal/areastore":               {"internal/diskspace", "internal/fsx", "internal/transfer"},
 	"internal/areastore/areastoretest": {"internal/areastore", "internal/transfer"},
+	"internal/areasync":                {"internal/areaclient", "internal/areacrypt", "internal/fsx"},
+	"internal/areasync/areasynctest":   {"internal/areaclient", "internal/areacrypt", "internal/areasync"},
 	"internal/cacheseal":               {},
 	"internal/certfiles":               {},
 	"internal/certinstall": {
@@ -123,7 +127,7 @@ var allowedDeps = map[string][]string{
 	"internal/helper":      {"internal/collector", "internal/sample"},
 	"internal/hostpower":   {"internal/collector"},
 	"internal/workload":    {"internal/sample", "internal/wlrt/docker"},
-	"internal/wlrt":        {"internal/cacheseal", "internal/fsx", "internal/gwapi", "internal/sample", "internal/wlrt/docker"},
+	"internal/wlrt":        {"internal/areaclient", "internal/areacrypt", "internal/areasync", "internal/cacheseal", "internal/fsx", "internal/gwapi", "internal/sample", "internal/wlrt/docker"},
 	"internal/wlrt/docker": {},
 	"internal/proxy": {
 		"internal/certfiles",

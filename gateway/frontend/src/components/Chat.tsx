@@ -49,6 +49,7 @@ import {
   type ChatUiMessage,
 } from './chat/ChatStore';
 import { ChatSidebar } from './chat/ChatSidebar';
+import { FilePanel, type FilePanelApi } from './files/FilePanel';
 import { AgentChatView } from './chat/AgentChatView';
 import { AgentPicker } from './chat/AgentPicker';
 import { GhostTextField } from './chat/suggest/GhostTextField';
@@ -57,6 +58,7 @@ import { formatPortalError } from './shared/format';
 import { useToast } from './shared/ToastProvider';
 
 const SIDEBAR_COLLAPSED_KEY = 'op.chat.sidebarCollapsed';
+const FILES_PANEL_OPEN_KEY = 'op.chat.filesPanelOpen';
 
 // The speaking-rate hint of the speech settings: the neutral rate every OpenAI-style
 // speech endpoint documents. A placeholder only -- a blank speed is never written, so
@@ -159,6 +161,14 @@ function readSidebarCollapsed(): boolean {
   }
 }
 
+function readFilesPanelOpen(): boolean {
+  try {
+    return window.localStorage?.getItem(FILES_PANEL_OPEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 // A generated image's alt text is the prompt that produced it: the text of
 // the user turn immediately preceding the assistant turn that rendered it.
 // The tool messages that answer the calls of the assistant turn at `index`: the run of tool
@@ -234,7 +244,15 @@ function chatRowState(
 // user navigates away and back. This view is a thin presentation layer over
 // useChatStore(); the local "settings open" toggle and the sidebar-collapsed
 // flag stay here.
-export function Chat({ t }: Readonly<{ t: Translation }>) {
+export function Chat({
+  t,
+  filesApi,
+}: Readonly<{
+  t: Translation;
+  // The file panel's api; given only while the files module is on, which is what
+  // shows the panel and its toggle.
+  filesApi?: FilePanelApi;
+}>) {
   const c = useChatStore();
   // The live speech bubble's Mute and tail-Stop, for the active chat: stable references (the
   // store's muteAudio/abortAudio are) so they never defeat a row's memo. Mute is the reversible
@@ -318,6 +336,18 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
   // not open expanded because a speech thread's section was left open).
   const [showTranscriptionAdvanced, setShowTranscriptionAdvanced] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
+  const [filesPanelOpen, setFilesPanelOpen] = useState<boolean>(readFilesPanelOpen);
+  function toggleFilesPanel() {
+    setFilesPanelOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage?.setItem(FILES_PANEL_OPEN_KEY, next ? '1' : '0');
+      } catch {
+        /* best-effort */
+      }
+      return next;
+    });
+  }
 
   // A refine (the per-image action on a generated result) seeds the composer with that
   // image as the source of the next edit; the user's next move is to say what to
@@ -649,6 +679,16 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                     alwaysAllow={c.toolsAlwaysAllow}
                     onAlwaysAllow={c.setToolsAlwaysAllow}
                   />
+                )}
+                {filesApi && (
+                  <Button
+                    variant="outlined"
+                    size="small"
+                    aria-pressed={filesPanelOpen}
+                    onClick={toggleFilesPanel}
+                  >
+                    {t.filesPanelToggle}
+                  </Button>
                 )}
                 {c.streaming && (
                   <Button variant="outlined" size="small" onClick={c.stop}>
@@ -1463,14 +1503,16 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                       toolCalls={message.toolCalls}
                       toolResults={toolResults}
                       pendingApproval={approvalOpen ? message.pendingApproval : undefined}
-                      onApprove={approvalOpen ? c.answerApprovals : undefined}
+                      onApprove={
+                        approvalOpen && c.canAnswerApprovals ? c.answerApprovals : undefined
+                      }
                       canRun={c.modelAvailable}
                     />
                   );
                 })}
               </Box>
 
-              {showVoiceChat && (
+              {showVoiceChat && c.activeChatCanWrite && (
                 <VoiceChatControl
                   t={t}
                   voice={c.voiceChat}
@@ -1484,9 +1526,13 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
               {/* A transcription thread's turn is an audio clip, not text: its composer is a
             component of its own (the attach and record controls, the clip, Send). Every other
             thread keeps the text composer below, unchanged. */}
-              {isTranscriptionThread ? (
-                <TranscriptionComposer t={t} />
-              ) : (
+              {!c.activeChatCanWrite && (
+                <Typography role="note" sx={{ color: 'var(--muted)' }}>
+                  {t.chatReaderNote}
+                </Typography>
+              )}
+              {isTranscriptionThread && c.activeChatCanWrite && <TranscriptionComposer t={t} />}
+              {(!isTranscriptionThread || !c.activeChatCanWrite) && (
                 <Box
                   component="form"
                   sx={{
@@ -1526,10 +1572,16 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                         !event.nativeEvent.isComposing
                       ) {
                         event.preventDefault();
-                        if (!c.streaming && c.modelAvailable && !voiceChatOn) sendDraft();
+                        if (
+                          !c.streaming &&
+                          c.modelAvailable &&
+                          !voiceChatOn &&
+                          c.activeChatCanWrite
+                        )
+                          sendDraft();
                       }
                     }}
-                    disabled={c.streaming}
+                    disabled={c.streaming || !c.activeChatCanWrite}
                   />
                   {(c.images.length > 0 || c.mask !== null) && (
                     <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mb: 1 }}>
@@ -1604,7 +1656,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                         <IconButton
                           component="label"
                           size="small"
-                          disabled={c.streaming || c.attachMode === 'none'}
+                          disabled={c.streaming || c.attachMode === 'none' || !c.activeChatCanWrite}
                         >
                           <AddPhotoAlternateIcon fontSize="small" />
                           <Box
@@ -1696,7 +1748,9 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
                       <Button
                         type="submit"
                         variant="contained"
-                        disabled={c.streaming || !c.modelAvailable || voiceChatOn}
+                        disabled={
+                          c.streaming || !c.modelAvailable || voiceChatOn || !c.activeChatCanWrite
+                        }
                       >
                         {t.send}
                       </Button>
@@ -1707,6 +1761,32 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
             </>
           )}
         </Paper>
+        {filesApi && filesPanelOpen && !agentMode && (
+          <Box
+            sx={{
+              flexShrink: 0,
+              width: 360,
+              // Below 900px the panel does not fit beside the chat: it floats over it.
+              position: { xs: 'fixed', md: 'static' },
+              top: { xs: 72, md: 'auto' },
+              right: { xs: 0, md: 'auto' },
+              bottom: { xs: 0, md: 'auto' },
+              maxWidth: { xs: '100vw', md: 360 },
+              overflow: 'auto',
+              zIndex: { xs: 1200, md: 'auto' },
+            }}
+          >
+            <FilePanel
+              t={t}
+              api={filesApi}
+              chatId={activeChatId}
+              attachEnabled={isTextThread}
+              visionCapable={c.attachMode === 'vision'}
+              onAttachText={(text) => c.setInput((prev) => (prev ? `${text}\n\n${prev}` : text))}
+              onAttachImage={(file) => void c.attachImageFile(file)}
+            />
+          </Box>
+        )}
       </Box>
     </>
   );

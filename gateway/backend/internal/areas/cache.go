@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"op-ai-gateway/internal/areacrypt"
 	"sync"
 	"time"
@@ -69,9 +70,11 @@ func (c *chunkCache) add(key string, data []byte) {
 
 // --- tree cache ---
 
-// areaState is one cached area: its access, its tree and the subscription
-// that keeps the tree current. A tree that cannot be brought forward (the
-// journal was compacted past it, or a record does not apply) is dropped,
+// areaState is one cached area: its target and keys, its tree and the
+// subscription that keeps the tree current. It holds no permission: whether
+// a caller may write is decided per operation from that call's Access. A
+// tree that cannot be brought forward (the journal was compacted past it, a
+// record does not apply, or the server's head fell below it) is dropped,
 // and readers wait for the reload from the newest checkpoint rather than
 // see a stale or partial tree.
 type areaState struct {
@@ -79,13 +82,18 @@ type areaState struct {
 	target Target
 	keys   *areacrypt.Keys
 	tp     *transport
+	now    func() time.Time
 
 	// loadGate serializes loads (a one-slot semaphore, so a waiter can
 	// give up when its own ctx ends).
 	loadGate chan struct{}
 
-	mu     sync.Mutex // guards tree and used
-	tree   *tree      // nil until loaded and after it was dropped
+	mu   sync.Mutex // guards tree, heard and used
+	tree *tree      // nil until loaded and after it was dropped
+	// heard is when the tree was last known to be at the journal head: it
+	// was loaded or refreshed, or the subscription delivered a record or a
+	// heartbeat.
+	heard  time.Time
 	used   time.Time
 	cancel context.CancelFunc
 }
@@ -93,6 +101,11 @@ type areaState struct {
 // maxLoadAttempts bounds the reloads of one load that keep losing a race
 // with compaction.
 const maxLoadAttempts = 3
+
+// staleAfter is how long a tree is served after it was last known current
+// (the storage server's heartbeat comes every 15 s). Past it a read first
+// brings the tree to the head, and fails when it cannot.
+const staleAfter = 45 * time.Second
 
 // area resolves areaID and returns its cached state, creating it (and its
 // subscription) on first use. A write on a read-only access is refused
@@ -145,7 +158,7 @@ func (c *Client) resolve(ctx context.Context, areaID string) (Access, error) {
 func (c *Client) startArea(acc Access) *areaState {
 	ctx, cancel := context.WithCancel(context.Background())
 	st := &areaState{
-		id: acc.AreaID, target: acc.Target, keys: acc.Keys,
+		id: acc.AreaID, target: acc.Target, keys: acc.Keys, now: c.now,
 		tp:       newTransport(acc, c.o.HTTP(acc.Target)),
 		loadGate: make(chan struct{}, 1),
 		cancel:   cancel,
@@ -222,6 +235,35 @@ func (st *areaState) lastUsed() time.Time {
 	return st.used
 }
 
+// markHeard records that the tree is current now.
+func (st *areaState) markHeard() {
+	st.mu.Lock()
+	st.heard = st.now()
+	st.mu.Unlock()
+}
+
+// stale reports a tree that was not known current for staleAfter.
+func (st *areaState) stale() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.tree != nil && st.now().Sub(st.heard) > staleAfter
+}
+
+// viewCurrent is view for a read: a stale tree (the subscription has been
+// silent for staleAfter) is first brought to the head; when that fails the
+// read is refused as unavailable rather than answered from the stale tree.
+func (st *areaState) viewCurrent(ctx context.Context, fn func(t *tree) error) error {
+	if st.stale() {
+		if err := st.refresh(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%w: the area is out of date and its storage server does not answer", ErrUnavailable)
+		}
+	}
+	return st.view(ctx, fn)
+}
+
 // view runs fn on the area's current tree, loading it first if needed. fn
 // runs under the state lock and must not block.
 func (st *areaState) view(ctx context.Context, fn func(t *tree) error) error {
@@ -258,7 +300,7 @@ func (st *areaState) ensure(ctx context.Context) error {
 		return err
 	}
 	st.mu.Lock()
-	st.tree = t
+	st.tree, st.heard = t, st.now()
 	st.mu.Unlock()
 	return nil
 }
@@ -306,12 +348,17 @@ func (st *areaState) load(ctx context.Context) (*tree, error) {
 	return nil, fmt.Errorf("%w: journal keeps moving past the checkpoint", ErrUnavailable)
 }
 
-// readInto applies the journal after t.seq up to the head.
+// readInto applies the journal after t.seq up to the head. A head below
+// t.seq (a checkpoint ahead of the journal) is a server that cannot be
+// served.
 func (st *areaState) readInto(ctx context.Context, t *tree) error {
 	for {
 		page, err := st.tp.readJournal(ctx, t.seq+1)
 		if err != nil {
 			return err
+		}
+		if page.HeadSeq < t.seq {
+			return fmt.Errorf("%w: the area's checkpoint is ahead of its journal", ErrUnavailable)
 		}
 		for i := range page.Records {
 			if err := t.apply(st.keys, &page.Records[i]); err != nil {
@@ -348,7 +395,9 @@ func (st *areaState) applyLive(rec *wireRecord) error {
 }
 
 // refresh brings the tree to the journal head now, without waiting for the
-// subscription.
+// subscription. A tree the journal was compacted past, or one ahead of the
+// server's head (the area directory was restored from a backup or
+// replaced), is dropped and reloaded from the newest checkpoint.
 func (st *areaState) refresh(ctx context.Context) error {
 	for {
 		t := st.current()
@@ -366,10 +415,17 @@ func (st *areaState) refresh(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if page.HeadSeq < from-1 {
+			// Logged with the area id only: never a path.
+			slog.Warn("file area tree is ahead of its storage server; reloading", "component", "areas", "area_id", st.id)
+			st.drop(t)
+			continue
+		}
 		if err := st.applyPage(page.Records); err != nil {
 			return err
 		}
 		if len(page.Records) == 0 || st.reached(page.HeadSeq) {
+			st.markHeard()
 			return nil
 		}
 	}
@@ -399,12 +455,14 @@ func (st *areaState) reached(seq uint64) bool {
 }
 
 // run is the area's subscription: it keeps the tree loaded and applies
-// every new record as the journal stream delivers it, until ctx ends.
+// every new record as the journal stream delivers it, until ctx ends. Each
+// (re)connect first brings the tree to the head with a journal read, which
+// also checks the server's head against the tree.
 func (st *areaState) run(ctx context.Context) {
 	const minBackoff, maxBackoff = time.Second, 30 * time.Second
 	backoff := minBackoff
 	for ctx.Err() == nil {
-		if err := st.ensure(ctx); err != nil {
+		if err := st.refresh(ctx); err != nil {
 			if !sleepCtx(ctx, backoff) {
 				return
 			}
@@ -422,7 +480,7 @@ func (st *areaState) run(ctx context.Context) {
 		err := st.tp.stream(ctx, from, func(rec *wireRecord) error {
 			got = true
 			return st.applyLive(rec)
-		})
+		}, st.markHeard)
 		switch {
 		case ctx.Err() != nil:
 			return

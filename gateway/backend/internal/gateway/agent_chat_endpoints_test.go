@@ -17,9 +17,11 @@ import (
 	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -129,6 +131,7 @@ func (a *chatFakeAgent) askPermission(ctx context.Context) acp.PermissionOutcome
 type chatFakeRelay struct {
 	mu       sync.Mutex
 	envs     []map[string]string
+	areas    []string // the X-OP-Instance-Areas value of every Dial
 	agents   []*chatFakeAgent
 	prompt   func(ctx context.Context, a *chatFakeAgent, req acp.PromptRequest) (any, *acp.RPCError)
 	prompts  chan acp.PromptRequest
@@ -146,7 +149,8 @@ func newChatFakeRelay() *chatFakeRelay {
 	return &chatFakeRelay{prompts: make(chan acp.PromptRequest, 16), canceled: make(chan struct{}, 1)}
 }
 
-func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]string) (io.ReadWriteCloser, string, error) {
+func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, spec acphub.InstanceSpec) (io.ReadWriteCloser, string, error) {
+	env := spec.Env
 	r.mu.Lock()
 	hook := r.dialHook
 	r.mu.Unlock()
@@ -162,6 +166,7 @@ func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, env map[string]stri
 	r.mu.Lock()
 	a.prompt = r.prompt
 	r.envs = append(r.envs, env)
+	r.areas = append(r.areas, spec.Areas)
 	r.agents = append(r.agents, a)
 	r.mu.Unlock()
 	a.conn = acp.NewConn(agentSide, a, acp.Options{})
@@ -424,6 +429,14 @@ func TestAgentChatFirstRunStartsSession(t *testing.T) {
 		env[portal.EnvGitURL] != "http://localhost:8080/git/git.example.test/org/repo" || env[portal.EnvGitRef] != "main" ||
 		env[portal.EnvGatewayURL] != "http://localhost:8080" || env[portal.EnvInitialAgentMode] != "agent" {
 		t.Fatalf("instance env %v", env)
+	}
+	// Without area_sync on the workload server's agent the session runs as before: no
+	// areas header, no workspace.
+	x.relay.mu.Lock()
+	areas := x.relay.areas[0]
+	x.relay.mu.Unlock()
+	if _, ok := env[portal.EnvWorkspaceDir]; ok || areas != "" {
+		t.Fatalf("an instance without area_sync got a workspace (%q) or areas (%q)", env[portal.EnvWorkspaceDir], areas)
 	}
 	c := x.chatContent(t, chatID)
 	for _, want := range []string{`"content":"hello agent"`, `"stop_reason":"end_turn"`, `"status":"complete"`} {
@@ -936,5 +949,116 @@ func TestAgentSessionConfigRoute(t *testing.T) {
 	}
 	if rec := set(x.owner, `{"config_id":"model","value":"gw-model"}`); rec.Code != http.StatusConflict || errorCode(t, rec) != "portal.agent_session_ended" {
 		t.Fatalf("ended = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestChatSyncStateForReaders: GET /api/portal/chats/{id}/sync returns one
+// entry per file root of the chat's live agent instance -- the hidden state
+// area only while it has a problem -- to the chat's readers only; a chat
+// without a session has none. A reader who is not the session owner does not
+// see the owner's personal roots.
+func TestChatSyncStateForReaders(t *testing.T) {
+	x := newAgentChatEnv(t)
+	pushed := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	var asked []string
+	var mu sync.Mutex
+	stateErr := "lease_lost"
+	x.srv.agentSyncStates = func(_ context.Context, containerID, key string) ([]mcpgw.AreaSyncState, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, containerID+" "+key)
+		return []mcpgw.AreaSyncState{
+			{Root: "/me", Mode: "live", Path: "direct", RTTMillis: 3, LastPush: &pushed},
+			{Root: "/me/groups/ops", Mode: "live", Path: "direct"},
+			{Root: "/chat", Mode: "interval", Path: "relay", Paused: true, PendingLocal: 2, Conflicts: 1, Error: "sync.storage_unavailable"},
+			{Root: "/state-should-not-show", Kind: "state", Mode: "interval", Path: "direct", PendingLocal: 4, Error: stateErr},
+		}, nil
+	}
+	setStateErr := func(code string) {
+		mu.Lock()
+		stateErr = code
+		mu.Unlock()
+	}
+	readSync := func(cookie *http.Cookie, chatID string) (int, []chatSyncState) {
+		t.Helper()
+		rec := doJSON(t, x.srv, cookie, http.MethodGet, "/api/portal/chats/"+chatID+"/sync", "")
+		var body struct {
+			Data []chatSyncState `json:"data"`
+		}
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Data == nil {
+				t.Fatalf("data is null: %s", rec.Body.String())
+			}
+		}
+		return rec.Code, body.Data
+	}
+	roots := func(data []chatSyncState) []string {
+		var out []string
+		for _, d := range data {
+			out = append(out, d.Root+"|"+d.Kind)
+		}
+		return out
+	}
+
+	idle := x.newChat(t, x.owner)
+	if code, data := readSync(x.owner, idle); code != http.StatusOK || len(data) != 0 {
+		t.Fatalf("chat without a session = %d %+v", code, data)
+	}
+
+	chatID := x.newChat(t, x.owner)
+	x.startRun(t, chatID, "hi", x.firstSettings())
+	recvPrompt(t, x.relay.prompts)
+	x.waitTurnDone(t, chatID, "done: hi")
+	sess := x.session(t, x.chatSettings(t, chatID).AgentSessionID)
+
+	code, data := readSync(x.owner, chatID)
+	if code != http.StatusOK || !slices.Equal(roots(data), []string{"/me|", "/me/groups/ops|", "/chat|", "|state"}) {
+		t.Fatalf("sync = %d %v", code, roots(data))
+	}
+	if me := data[0]; me.Mode != "live" || me.Path != "direct" || me.RTTMillis != 3 ||
+		me.LastPush == nil || !me.LastPush.Equal(pushed) || me.LastPull != nil || me.Paused {
+		t.Fatalf("/me = %+v", me)
+	}
+	if ch := data[2]; ch.Path != "relay" || !ch.Paused || ch.PendingLocal != 2 || ch.Conflicts != 1 || ch.Error != "sync.storage_unavailable" {
+		t.Fatalf("/chat = %+v", ch)
+	}
+	if st := data[3]; st.Error != "lease_lost" || st.PendingLocal != 4 {
+		t.Fatalf("state area = %+v", st)
+	}
+	mu.Lock()
+	got := append([]string(nil), asked...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != x.template.ContainerID+" "+sess.InstanceKey {
+		t.Fatalf("asked the router for %v, want the session's instance %s/%s", got, x.template.ContainerID, sess.InstanceKey)
+	}
+
+	// A healthy state area stays hidden.
+	setStateErr("")
+	if _, data := readSync(x.owner, chatID); !slices.Equal(roots(data), []string{"/me|", "/me/groups/ops|", "/chat|"}) {
+		t.Fatalf("healthy state area listed: %v", roots(data))
+	}
+	// Another reader of the chat (a shared project chat's member) sees neither
+	// the owner's /me nor the areas under it.
+	other, err := x.srv.chatSyncStates(context.Background(), "usr_reader", chatID, sess.ID)
+	if err != nil || !slices.Equal(roots(other), []string{"/chat|"}) {
+		t.Fatalf("another reader sees %v (%v)", roots(other), err)
+	}
+
+	if code, _ := readSync(x.stranger, chatID); code != http.StatusNotFound {
+		t.Fatalf("a stranger reads the sync state: %d", code)
+	}
+	if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/chats/"+chatID+"/sync", ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST sync = %d", rec.Code)
+	}
+
+	// A router failure is no error for the chat: the sync state is just unknown.
+	x.srv.agentSyncStates = func(context.Context, string, string) ([]mcpgw.AreaSyncState, error) {
+		return nil, acphub.ErrRouterUnreachable
+	}
+	if code, data := readSync(x.owner, chatID); code != http.StatusOK || len(data) != 0 {
+		t.Fatalf("unreachable router = %d %+v", code, data)
 	}
 }

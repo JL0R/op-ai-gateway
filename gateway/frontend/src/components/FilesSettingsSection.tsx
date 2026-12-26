@@ -18,16 +18,14 @@ import { SelectField } from './shared/SelectField';
 import { formatPortalError } from './shared/format';
 import { bytesToGibInput, gibToBytes } from './shared/quotaGiB';
 import { useToast } from './shared/ToastProvider';
-import { AdminFileAreasTable } from './AdminFileAreasTable';
+import { AdminFileAreasTable, type AdminFileAreasApi } from './AdminFileAreasTable';
 
-type FilesSettingsApi = Pick<
-  PortalApi,
-  'updateSystemSettings' | 'listStorageServers' | 'listAdminAreas' | 'setAdminAreaQuota'
->;
+type FilesSettingsApi = Pick<PortalApi, 'updateSystemSettings' | 'listStorageServers'> &
+  AdminFileAreasApi;
 
 // The files module inside the Storage panel: the sub-switch (needs storage), the
-// storage server new areas are placed on, the quota of a new user area and the
-// admin list of every area. It saves its three settings itself.
+// storage server new areas are placed on, the quotas of a new user area and of a
+// new project area and the admin list of every area. It saves its settings itself.
 export function FilesSettingsSection({
   t,
   api,
@@ -47,6 +45,7 @@ export function FilesSettingsSection({
   const [pendingEnabled, setPendingEnabled] = useState<boolean | null>(null);
   const [pendingServer, setPendingServer] = useState<string | null>(null);
   const [pendingQuota, setPendingQuota] = useState<string | null>(null);
+  const [pendingProjectQuota, setPendingProjectQuota] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // The server list route sits behind the storage module and answers 409
@@ -84,11 +83,16 @@ export function FilesSettingsSection({
   // a whole GiB survives); an edited one must be a whole GiB count.
   const quotaBytes = pendingQuota === null ? storedBytes : gibToBytes(pendingQuota);
 
+  const storedProjectBytes = settings?.files_project_area_quota_bytes ?? 0;
+  const projectQuotaInput = pendingProjectQuota ?? bytesToGibInput(storedProjectBytes);
+  const projectQuotaBytes =
+    pendingProjectQuota === null ? storedProjectBytes : gibToBytes(pendingProjectQuota);
+
   const allowed = servers.filter((s) => s.files_allowed);
   const known = allowed.some((s) => s.id === defaultServer);
 
   async function save() {
-    if (quotaBytes === null) return;
+    if (quotaBytes === null || projectQuotaBytes === null) return;
     setBusy(true);
     try {
       // The default server is sent only when the admin picked one: the backend
@@ -99,10 +103,12 @@ export function FilesSettingsSection({
         files_enabled: enabled,
         ...(pendingServer === null ? {} : { files_default_storage_server: pendingServer }),
         files_user_area_quota_bytes: quotaBytes,
+        files_project_area_quota_bytes: projectQuotaBytes,
       });
       setPendingEnabled(null);
       setPendingServer(null);
       setPendingQuota(null);
+      setPendingProjectQuota(null);
       showSuccess(t.systemSaved);
       onSaved(updated);
     } catch (err) {
@@ -147,14 +153,26 @@ export function FilesSettingsSection({
       </SelectField>
       <Field
         id="system-files-quota"
-        label={t.filesQuotaLabel}
+        label={t.filesUserQuotaLabel}
         value={quotaInput}
         onChange={(e) => setPendingQuota(e.target.value)}
         error={quotaBytes === null}
         helperText={quotaBytes === null ? t.filesQuotaInvalid : t.filesQuotaNote}
       />
+      <Field
+        id="system-files-project-quota"
+        label={t.filesProjectQuotaLabel}
+        value={projectQuotaInput}
+        onChange={(e) => setPendingProjectQuota(e.target.value)}
+        error={projectQuotaBytes === null}
+        helperText={projectQuotaBytes === null ? t.filesQuotaInvalid : t.filesProjectQuotaNote}
+      />
       <Box>
-        <Button variant="contained" disabled={busy || quotaBytes === null} onClick={save}>
+        <Button
+          variant="contained"
+          disabled={busy || quotaBytes === null || projectQuotaBytes === null}
+          onClick={save}
+        >
           {t.filesSaveLabel}
         </Button>
       </Box>

@@ -127,6 +127,7 @@ type API interface {
 	CertificateCABundlePEM(context.Context) (string, error)
 	CertificateCAView(context.Context) (CertificateCADTO, error)
 	CertificatesView(context.Context) ([]CertificateDTO, error)
+	ChatAccess(context.Context, auth.Token, string) (ChatAccessDTO, error)
 	ChatBlobBytes(context.Context, auth.Token, string) ([]byte, string, error)
 	ChatMcpServers(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
 	ChatModelSupport(context.Context, auth.Token, ChatRunSettings) (bool, bool)
@@ -269,6 +270,7 @@ type API interface {
 	RPCMemberDisplayNames(context.Context, auth.Token, string, []string) (map[string]RPCMemberName, error)
 	RPCMemberSpecs(context.Context, auth.Token, string) ([]RPCMemberSpecDTO, error)
 	ReassignGroupsOwnedBy(context.Context, auth.Token, string) error
+	HandOverFileProjectsOf(context.Context, string) error
 	ReconcileCertificates(context.Context)
 	ReconcileGatewayPeer(context.Context) (string, bool, error)
 	RefreshVendorAccountModels(context.Context, auth.Token, string) (VendorAccountDTO, RefreshResult, error)
@@ -367,7 +369,13 @@ type API interface {
 	PrepareAgentStart(context.Context, auth.Token, AgentStartInput) (AgentStartPlan, error)
 	AgentParentUsable(context.Context, routing.AgentSession) (bool, error)
 	AgentSessionMCP(context.Context, routing.AgentSession) bool
-	AgentInstanceEnv(context.Context, routing.AgentSession, string, string) (map[string]string, error)
+	AgentInstanceEnv(context.Context, routing.AgentSession, string, string, []InstanceAreaDTO) (map[string]string, error)
+	AgentSessionAreas(context.Context, routing.AgentSession) ([]InstanceAreaDTO, error)
+	RevokeAgentSessionAreas(context.Context, string) error
+	AgentSessionsWithAreaKeys(context.Context) ([]string, error)
+	AgentSessionHasStateArea(context.Context, string, string) (bool, error)
+	ProjectMemberAgentSessions(context.Context, string, string) ([]string, error)
+	ProjectAccessLostAgentSessions(context.Context) (map[string]string, error)
 	MintRunToken(context.Context, routing.AgentSession, time.Duration) (string, error)
 	RunTokenPlain(context.Context, string) (string, error)
 	RevokeRunToken(context.Context, string) error
@@ -444,18 +452,46 @@ type API interface {
 	RequireFilesModule(context.Context) error
 	FilesSettings(context.Context) (FilesSettings, error)
 	EnsureUserArea(context.Context, string, string, string) (store.FileArea, error)
+	EnsureArea(context.Context, AreaCaller, string, string, string, string) (store.FileArea, error)
 	ChatAreaRoots(context.Context, string, string) ([]AreaRoot, error)
+	FileRoots(context.Context, string, string) ([]AreaRoot, error)
 	AreaAccess(context.Context, string) (AreaAccess, error)
+	AreaAccessFor(context.Context, AreaCaller, string) (AreaAccess, bool, error)
+	AreaRelayTarget(context.Context, string, string) (StorageListenerTarget, error)
 	ListMyAreas(context.Context, string) ([]MyAreaDTO, error)
 	ListFileAreasAdmin(context.Context, auth.Token) ([]AdminFileAreaDTO, error)
 	SetFileAreaQuota(context.Context, auth.Token, string, int64) error
+	PatchFileArea(context.Context, auth.Token, string, FileAreaPatch) error
+	// AdminWorkloadVolumeArea resolves a live workload volume area for an admin; any other area is ErrFilesNotFound.
+	AdminWorkloadVolumeArea(context.Context, auth.Token, string) (AdminVolumeArea, error)
+	AdminNewVolumeArea(ctx context.Context, principal auth.Token, srcID, name string) (store.FileArea, error)
+	AdminDiscardVolumeArea(context.Context, auth.Token, string) error
+	WorkloadVolumeAreas(ctx context.Context, containerID string) ([]VolumeAreaRef, error)
+	WorkloadInstanceLost(ctx context.Context, serverID, containerID string) bool
 	SweepFileAreas(context.Context, time.Time, func(context.Context, AreaAccess) error) error
 	LiveFileAreas(context.Context) ([]store.FileArea, error)
 	MarkFileAreaCompacted(context.Context, string, time.Time) error
-	CreateChatGroup(context.Context, string, string) (ChatGroupDTO, error)
+	CreateChatGroup(context.Context, string, string, string, string) (ChatGroupDTO, error)
+	ListProjectChatGroups(context.Context, string, string) ([]ChatGroupDTO, error)
 	RenameChatGroup(context.Context, string, string, string) (ChatGroupDTO, error)
 	DeleteChatGroup(context.Context, string, string) error
 	ListChatGroups(context.Context, string) ([]ChatGroupDTO, error)
+	CreateFileProject(context.Context, string, string) (FileProjectDTO, error)
+	ListFileProjects(context.Context, string) ([]FileProjectDTO, error)
+	GetFileProject(context.Context, string, string) (FileProjectDTO, error)
+	RenameFileProject(context.Context, string, string, string) (FileProjectDTO, error)
+	SetFileProjectStorageServer(context.Context, string, string, string) (FileProjectDTO, error)
+	FileProjectStorageServers(context.Context, string, string) ([]FileProjectServerDTO, error)
+	FileProjectAreas(context.Context, string, string) ([]FileProjectAreaDTO, error)
+	DeleteFileProject(context.Context, string, string) error
+	FileProjectCandidates(context.Context, string, string, string) ([]FileProjectUserRefDTO, error)
+	AddFileProjectMember(context.Context, string, string, string, string) (FileProjectDTO, error)
+	SetFileProjectMemberRole(context.Context, string, string, string, string) (FileProjectDTO, error)
+	RemoveFileProjectMember(context.Context, string, string, string) error
+	InviteToFileProject(context.Context, string, string, string, string) (FileProjectInviteDTO, error)
+	ListFileProjectInvites(context.Context, string, string) ([]FileProjectInviteDTO, error)
+	RevokeFileProjectInvite(context.Context, string, string, string) error
+	AcceptFileProjectInvite(context.Context, string, string) (FileProjectDTO, error)
 	SetChatGroupChats(context.Context, string, string, []string) error
 	WorkloadModuleEnabled(context.Context) (bool, error)
 	RequireWorkloadModule(context.Context) error
@@ -490,6 +526,9 @@ type API interface {
 	McpGrantedServers(context.Context, auth.Token) ([]routing.McpServer, error)
 	McpGrantedServer(context.Context, auth.Token, string) (routing.McpServer, error)
 	McpInstanceEnv(context.Context, auth.Token, routing.McpServer) (map[string]string, int, string, error)
+	// WorkloadInstanceVolumes is the X-OP-Instance-Areas value of a per-user
+	// instance's volumes ("" for none): the user's, whatever the key.
+	WorkloadInstanceVolumes(ctx context.Context, containerID, userID, instanceKey string) (string, error)
 	McpJWKS(context.Context) ([]byte, error)
 	McpModuleEnabled(context.Context) (bool, error)
 	McpServerCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)

@@ -50,6 +50,12 @@ const (
 	AgentEndInstanceLost                = "instance_lost"
 	AgentEndDocumentFull                = "document_full"
 	AgentEndTaskDone                    = "task_done"
+	// AgentEndMemberRemoved: the session's user left (or was removed from) the
+	// project its chat belongs to, or the project was deleted.
+	AgentEndMemberRemoved = "member_removed"
+	// AgentEndRoleChanged: the session's user got another role in the project
+	// its chat belongs to (its area keys carry the old access).
+	AgentEndRoleChanged = "role_changed"
 )
 
 // Template approval modes: agent passes the agent's permission requests and
@@ -57,6 +63,22 @@ const (
 const (
 	AgentApprovalAgent      = "agent"
 	AgentApprovalAutoReject = "auto_reject"
+)
+
+// Template sync_mode: how the area working copies of a session follow the
+// storage server (the ServerAgent's areasync modes). auto picks live where
+// the host can watch the tree, else interval.
+const (
+	AgentSyncAuto     = "auto"
+	AgentSyncLive     = "live"
+	AgentSyncInterval = "interval"
+	AgentSyncStartEnd = "start_end"
+)
+
+// Template defaults of the sync settings (the migration 166 column defaults).
+const (
+	DefaultAgentSyncIntervalSeconds = 30
+	DefaultAgentWorkspaceID         = 1000
 )
 
 // Token setting agent_access: which agent templates a token may start.
@@ -105,8 +127,19 @@ type AgentTemplate struct {
 	TaskPermissionWaitSeconds int
 	InitialMode               string
 	DefaultModel              string
-	CreatedAt                 time.Time
-	UpdatedAt                 time.Time
+	// SyncMode (auto, live, interval, start_end) and SyncIntervalSeconds
+	// (the interval mode's period) drive the area working copies of the
+	// template's sessions; WorkspaceUID and WorkspaceGID own the working
+	// trees in the container; StateDir is the absolute container path the
+	// agent keeps its own state in, e.g. /home/node/.codex ("" = none; the
+	// session state area that is mounted there comes with a later phase).
+	SyncMode            string
+	SyncIntervalSeconds int
+	WorkspaceUID        int
+	WorkspaceGID        int
+	StateDir            string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
 }
 
 // AgentSession is one agent session (agent_sessions); it is also a chat.

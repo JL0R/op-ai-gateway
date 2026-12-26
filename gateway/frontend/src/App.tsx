@@ -51,7 +51,20 @@ const toLocale = (value?: string): Locale => (value === 'en' ? 'en' : 'de');
 
 export default function App() {
   const [locale, setLocale] = useState<Locale>('de');
-  const [view, setView] = useState<View>('dashboard');
+  // The invite link of a file project (<base>file-project-invite?token=...) opens the Projects
+  // view with its token; the token is read once and dropped from the address once handled.
+  const [fileProjectInviteToken, setFileProjectInviteToken] = useState<string | null>(() =>
+    typeof window !== 'undefined' &&
+    window.location.pathname === `${import.meta.env.BASE_URL}file-project-invite`
+      ? new URLSearchParams(window.location.search).get('token')
+      : null,
+  );
+  const [view, setView] = useState<View>(() =>
+    typeof window !== 'undefined' &&
+    window.location.pathname === `${import.meta.env.BASE_URL}file-project-invite`
+      ? 'file-projects'
+      : 'dashboard',
+  );
   const theme = useTheme();
   const { brand, productName } = useThemeControls();
   const isNarrow = useMediaQuery(theme.breakpoints.down('md'));
@@ -104,6 +117,9 @@ export default function App() {
   // Agents module, the EFFECTIVE switch (agents_enabled AND workload_enabled): off
   // until the probe answers, a failing probe leaves it off.
   const [agentsEnabled, setAgentsEnabled] = useState(false);
+  // Files module, the EFFECTIVE switch (the files sub-switch AND storage): off until
+  // the probe answers, a failing probe leaves it off.
+  const [filesEnabled, setFilesEnabled] = useState(false);
   // The caller's own-agents right (can_create_own_agents), from the same probe.
   const [canCreateOwnAgents, setCanCreateOwnAgents] = useState(false);
   // Whether the caller manages agent templates (admin or workload-right holder), same probe.
@@ -250,6 +266,13 @@ export default function App() {
     (runAsTokenId: string) => api.models(runAsTokenId).then((res) => res.data),
     [api],
   );
+
+  // The invite token was used (or refused): forget it and leave the invite address, so a reload
+  // does not try the single-use token again.
+  const handleFileProjectInviteHandled = useCallback(() => {
+    setFileProjectInviteToken(null);
+    window.history.replaceState(null, '', import.meta.env.BASE_URL);
+  }, []);
 
   const handleActivityAuthError = useCallback(() => {
     setAuthState('login');
@@ -405,6 +428,17 @@ export default function App() {
     if (authState === 'authenticated') refreshAgentsModule();
   }, [authState, refreshAgentsModule]);
 
+  // Files module probe: same pattern; a failure leaves the file panel hidden.
+  const refreshFilesModule = useCallback(() => {
+    api
+      .getFilesEnabled()
+      .then((r) => setFilesEnabled(Boolean(r.files_enabled)))
+      .catch(() => setFilesEnabled(false));
+  }, [api]);
+  useEffect(() => {
+    if (authState === 'authenticated') refreshFilesModule();
+  }, [authState, refreshFilesModule]);
+
   // MCP module probe: same pattern as the workload probe (any authenticated user;
   // the helper reads a failure as off).
   const refreshMcpModule = useCallback(() => {
@@ -553,6 +587,7 @@ export default function App() {
     agentsEnabled,
     canCreateOwnAgents,
     canManageAgentTemplates,
+    filesEnabled,
   };
   const renderCtx: ViewRenderCtx = {
     ...gateCtx,
@@ -587,6 +622,9 @@ export default function App() {
       refreshAgentsModule();
     },
     onSelectLocale: selectLocale,
+    fileProjectInviteToken,
+    onFileProjectInviteHandled: handleFileProjectInviteHandled,
+    onNavigate: setView,
   };
   const requestedEntry = viewRegistry[view];
   // Deliberate fallback: if the requested view's gate no longer holds (e.g.
@@ -609,6 +647,7 @@ export default function App() {
           fetchModels={fetchTokenModels}
           t={t}
           locale={locale}
+          userId={userId}
         >
           <Box
             sx={{
@@ -701,6 +740,7 @@ export default function App() {
                 agentsEnabled={agentsEnabled}
                 canCreateOwnAgents={canCreateOwnAgents}
                 canManageAgentTemplates={canManageAgentTemplates}
+                filesEnabled={filesEnabled}
                 mirrorEnabled={mirrorEnabled}
                 systemAdminMode={systemAdminMode}
                 t={t}

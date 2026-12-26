@@ -90,10 +90,19 @@ func (a agentRelay) targetOf(ctx context.Context, containerID string) (mcpgw.Rou
 	return target, c, nil
 }
 
-// asAgentError turns the router client's 503 into ErrAgentUnavailable.
+// agentReasonAreaLeased is the router's 503 reason for an instance whose state
+// area another live run of the session holds (server-agent
+// wlrt.ReasonAreaLeased).
+const agentReasonAreaLeased = "area_leased"
+
+// asAgentError turns the router client's 503 into ErrAgentUnavailable; a
+// state area leased elsewhere also matches acphub.ErrStateAreaLeased.
 func asAgentError(err error) error {
 	var un *mcpgw.UnavailableError
 	if errors.As(err, &un) {
+		if un.Reason == agentReasonAreaLeased {
+			return fmt.Errorf("%w: %w", acphub.ErrStateAreaLeased, &ErrAgentUnavailable{Reason: un.Reason})
+		}
 		return &ErrAgentUnavailable{Reason: un.Reason}
 	}
 	return err
@@ -103,16 +112,27 @@ func asAgentError(err error) error {
 // and returns the raw connection after the 101, with the agent process's boot
 // id: newline-delimited traffic both ways. A new relay to an instance restarts
 // its process. The router's 409 instance_env_required is answered once with
-// env (X-OP-Instance-Env), so the instance is created with it. Errors:
+// the spec's environment (X-OP-Instance-Env) and areas (X-OP-Instance-Areas,
+// when there are any), so the instance is created with them; a lazy spec
+// (spec.Build, a recovery redial) builds them only then. Errors:
 // *ErrAgentUnavailable (a 503, its reason passed through, or a reason the
 // gateway could tell) and ErrAgentUnsupported (the agent lacks
 // workload_agent).
-func (a agentRelay) Dial(ctx context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error) {
+func (a agentRelay) Dial(ctx context.Context, containerID, instanceKey string, spec acphub.InstanceSpec) (io.ReadWriteCloser, string, error) {
 	target, err := a.target(ctx, containerID)
 	if err != nil {
 		return nil, "", err
 	}
-	conn, boot, err := mcpgw.DialInstanceRelay(ctx, target, instanceKey, env)
+	var conn io.ReadWriteCloser
+	var boot string
+	if spec.Build != nil {
+		conn, boot, err = mcpgw.DialInstanceRelayLazy(ctx, target, instanceKey, func(ctx context.Context) (map[string]string, string, error) {
+			built, err := spec.Build(ctx)
+			return built.Env, built.Areas, err
+		})
+	} else {
+		conn, boot, err = mcpgw.DialInstanceRelay(ctx, target, instanceKey, spec.Env, spec.Areas)
+	}
 	if err != nil {
 		return nil, "", asAgentError(err)
 	}
@@ -178,6 +198,28 @@ func (a agentRelay) LastStderr(ctx context.Context, containerID, instanceKey str
 	}
 	return acphub.Tail{Text: res.Text, BootID: res.BootID, Live: res.Live}, nil
 }
+
+// AreaStates reads GET <router>/c/<id>/u/<key>/areas: the sync state of the
+// instance's area working copies. A server whose agent lacks area_sync has
+// none (an empty list); acphub.ErrInstanceGone for a 404,
+// acphub.ErrRouterUnreachable for a 503 or no answer.
+func (a agentRelay) AreaStates(ctx context.Context, containerID, instanceKey string) ([]mcpgw.AreaSyncState, error) {
+	target, err := a.probeTarget(ctx, containerID, portal.AgentFeatureAreaSync, errAreaSyncUnsupported)
+	if errors.Is(err, errAreaSyncUnsupported) {
+		return []mcpgw.AreaSyncState{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	states, err := mcpgw.InstanceAreaStates(ctx, target, instanceKey)
+	if err != nil {
+		return nil, probeError(err)
+	}
+	return states, nil
+}
+
+// errAreaSyncUnsupported: the server's agent keeps no area working copies.
+var errAreaSyncUnsupported = errors.New("agent: the server's agent does not declare area_sync")
 
 // MaskInstance pushes vault values to the log masker of the live instance
 // (POST <router>/c/<id>/u/<key>/mask) and returns how many the masker holds

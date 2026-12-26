@@ -60,6 +60,9 @@ export function SystemSettings({
     | 'listStorageServers'
     | 'listAdminAreas'
     | 'setAdminAreaQuota'
+    | 'listAdminAreaSnapshots'
+    | 'restoreAdminArea'
+    | 'breakAdminAreaLease'
   >;
   onSaved?: () => void;
 }>) {

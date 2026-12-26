@@ -232,6 +232,8 @@ var (
 	ErrFilesServerInUse             = errors.New("files.server_in_use")
 	ErrFilesDefaultServerNotAllowed = errors.New("files.default_server_not_allowed")
 	ErrFilesQuotaInvalid            = errors.New("files.quota_invalid")
+	ErrFilesRetentionInvalid        = errors.New("files.retention_invalid")
+	ErrFilesConflict                = errors.New("files.conflict")
 
 	// File areas (service_file_areas.go): key_required is the 409 for a missing
 	// capture key or a volatile store, no_storage_server a missing or ineligible
@@ -239,7 +241,12 @@ var (
 	// (404, no existence leak).
 	ErrFilesKeyRequired     = errors.New("files.key_required")
 	ErrFilesNoStorageServer = errors.New("files.no_storage_server")
-	ErrFilesNotFound        = errors.New("files.not_found")
+	// ErrExclusiveAreasUnsupported: the storage server a volume or state
+	// area would be placed on has an agent without area_exclusive (before
+	// 0.41.0), whose store would not fence a second writer. A volume is then
+	// workload.volumes_unavailable; a session's state area is left out.
+	ErrExclusiveAreasUnsupported = errors.New("files.exclusive_unsupported")
+	ErrFilesNotFound             = errors.New("files.not_found")
 
 	// Chat groups (service_chat_groups.go).
 	ErrChatGroupNotFound     = errors.New("chat_groups.not_found")
@@ -321,6 +328,15 @@ var (
 	ErrContainerNotFound                = errors.New("container.not_found")
 	ErrContainerDaysInvalid             = errors.New("container.days_invalid")
 	ErrContainerDocumentTooLarge        = errors.New("container.document_too_large")
+	// ErrWorkloadVolumeInvalid is a volume declaration the agent would refuse
+	// (a bad name or mount path, a duplicate, a bad interval or pre_snapshot
+	// command, a volume on an agent definition); 400.
+	ErrWorkloadVolumeInvalid = errors.New("workload.volume_invalid")
+	// ErrWorkloadVolumesUnavailable is a definition with volumes saved while
+	// they cannot run: the files or storage module is off, or the server's
+	// agent does not declare workload_volumes (no workload areas directory,
+	// Windows, an older agent); 409.
+	ErrWorkloadVolumesUnavailable = errors.New("workload.volumes_unavailable")
 
 	// ErrVendorSubscriptionsDisabled refuses creating or connecting a
 	// SUBSCRIPTION vendor account while the vendor_subscriptions_enabled setting
@@ -588,6 +604,12 @@ type ChatStore interface {
 	// content (the chat-image serving path, once per image) use it instead of
 	// ChatByID.
 	ChatOwner(ctx context.Context, chatID string) (userID string, err error)
+	// ChatMetaByID returns a chat's row without the sealed document, or
+	// store.ErrNotFound: the read of every access check (chatAccess).
+	ChatMetaByID(ctx context.Context, id string) (store.ChatMeta, error)
+	// ChatsOfProject lists a file project's chats as summaries; sharedOnly
+	// keeps the shared ones.
+	ChatsOfProject(ctx context.Context, projectID string, sharedOnly bool) ([]store.ChatSummary, error)
 	ChatsByUser(ctx context.Context, userID string) ([]store.ChatSummary, error)
 	DeleteChat(ctx context.Context, id string) error
 
@@ -724,7 +746,10 @@ type ServiceDeps struct {
 	// FileAreas lists the file areas of a storage server; nil means no areas.
 	FileAreas FileAreaStore
 	// ChatGroups holds the user's chat groups; nil means no groups.
-	ChatGroups   ChatGroupStore
+	ChatGroups ChatGroupStore
+	// FileProjects holds the shared file projects; nil means none (the project
+	// routes answer as if the files module were off).
+	FileProjects FileProjectStore
 	Reachability AppHealthReader
 	LoadedModels LoadedModelReader
 	// AgentPresence lets serverDTO derive a live agent_status per server (see
@@ -1128,6 +1153,7 @@ type Service struct {
 	chats             ChatStore
 	fileAreas         FileAreaStore
 	chatGroups        ChatGroupStore
+	fileProjects      FileProjectStore
 	reachability      AppHealthReader
 	loadedModels      LoadedModelReader
 	agentPresence     AgentPresenceReader
@@ -1192,7 +1218,7 @@ type Service struct {
 	workloadChanged func(serverID string)
 	// agentInstancesDropped is the agent-instances-dropped hook (see
 	// SetAgentInstancesDroppedHook); nil-safe via dropAgentInstances.
-	agentInstancesDropped func(containerID string)
+	agentInstancesDropped func(containerID string, deleted bool)
 	// masker pushes a released vault value to the instance's log masker (see
 	// SetInstanceMasker); nil counts as unsupported.
 	masker InstanceMasker
@@ -1306,6 +1332,18 @@ type Service struct {
 	// cluster head's save allocates member ports and claims manual member
 	// specs, both check-then-act across specs, and reads the specs it claims.
 	clusterWriteMu sync.Mutex
+	// fileProjectMu serializes the project writes that check before they act
+	// (name uniqueness, membership changes, the invite limit and accepting);
+	// fileProjectMemberChanged and fileProjectInviteSender are the hooks set after
+	// construction, fileProjectInviteWG counts the mail sends in flight
+	// (service_file_projects.go, service_file_project_invites.go).
+	fileProjectMu            sync.Mutex
+	fileProjectMemberChanged func(ctx context.Context, projectID, userID, reason string)
+	fileProjectInviteSender  FileProjectInviteSender
+	fileProjectInviteWG      sync.WaitGroup
+	// fileProjectInviteAttempts is the sliding window of invite attempts per
+	// user (guarded by fileProjectMu; a restart resets it).
+	fileProjectInviteAttempts map[string][]time.Time
 }
 
 // waitPolicySideEffects blocks until any in-flight settings-triggered NetBird
@@ -1396,6 +1434,7 @@ func NewService(deps ServiceDeps) *Service {
 		chats:             deps.Chats,
 		fileAreas:         deps.FileAreas,
 		chatGroups:        deps.ChatGroups,
+		fileProjects:      deps.FileProjects,
 		reachability:      deps.Reachability,
 		loadedModels:      deps.LoadedModels,
 		agentPresence:     deps.AgentPresence,

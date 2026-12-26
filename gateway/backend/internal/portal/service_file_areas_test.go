@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,11 +20,13 @@ import (
 
 type areaEnv struct {
 	*groupTestEnv
-	areas   *store.MemoryFileAreaStore
-	chats   *store.MemoryChatStore
-	groups  *store.MemoryChatGroupStore
-	changed []string
-	now     time.Time
+	areas  *store.MemoryFileAreaStore
+	chats  *store.MemoryChatStore
+	groups *store.MemoryChatGroupStore
+	// projects is the file-project store the service is built with.
+	projects *store.MemoryFileProjectStore
+	changed  []string
+	now      time.Time
 }
 
 // newAreaEnv builds a service with every dependency the areas need: the files
@@ -35,9 +38,10 @@ func newAreaEnv(t *testing.T) *areaEnv {
 	e.areas = store.NewMemoryFileAreaStore()
 	e.chats = store.NewMemoryChatStore(1 << 20)
 	e.groups = store.NewMemoryChatGroupStore(e.chats)
+	e.projects = store.NewMemoryFileProjectStore(e.chats)
 	e.svc = NewService(ServiceDeps{
 		Users: e.dir, Groups: e.dir, Routes: e.routes, SystemSettings: NewMemorySystemSettings(),
-		Chats: e.chats, FileAreas: e.areas, ChatGroups: e.groups, Cipher: newTestCipher(t),
+		Chats: e.chats, FileAreas: e.areas, ChatGroups: e.groups, FileProjects: e.projects, Cipher: newTestCipher(t),
 		Clock: func() time.Time { return e.now },
 	})
 	e.svc.SetTransferDocumentChangedHook(func(id string) { e.changed = append(e.changed, id) })
@@ -48,6 +52,7 @@ func newAreaEnv(t *testing.T) *areaEnv {
 	setFilesSetting(t, e.svc, filesDefaultStorageServerKey, "srv_files")
 	e.createUser("usr_a", "user")
 	e.createUser("usr_b", "user")
+	e.createUser("usr_c", "user")
 	return e
 }
 
@@ -162,7 +167,7 @@ func TestEnsureRefusesWithoutKeyOrServer(t *testing.T) {
 func TestEnsureRefusesForeignChatOrGroup(t *testing.T) {
 	e := newAreaEnv(t)
 	e.chat("chat_b", "usr_b")
-	gb, err := e.svc.CreateChatGroup(e.ctx, "usr_b", "B group")
+	gb, err := e.svc.CreateChatGroup(e.ctx, "usr_b", AreaOwnerUser, "usr_b", "B group")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,9 +193,9 @@ func TestChatAreaRootsListsGroupsOfChat(t *testing.T) {
 	e := newAreaEnv(t)
 	e.chat("chat_a", "usr_a")
 	e.chat("chat_other", "usr_a")
-	g1, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "A/B")
-	g2, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Docs")
-	g3, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Elsewhere")
+	g1, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "A/B")
+	g2, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Docs")
+	g3, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Elsewhere")
 	for _, g := range []ChatGroupDTO{g1, g2} {
 		if err := e.svc.SetChatGroupChats(e.ctx, "usr_a", g.ID, []string{"chat_a"}); err != nil {
 			t.Fatal(err)
@@ -235,11 +240,11 @@ func TestGroupRootsAreStableAcrossChatsAndAreaList(t *testing.T) {
 	e.chat("chat_slash", "usr_a")
 	e.chat("chat_under", "usr_a")
 	e.chat("chat_both", "usr_a")
-	slash, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "A/B")
+	slash, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "A/B")
 	if err != nil {
 		t.Fatal(err)
 	}
-	under, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "A_B")
+	under, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "A_B")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,22 +284,22 @@ func TestGroupRootsAreStableAcrossChatsAndAreaList(t *testing.T) {
 
 func TestChatGroupsCRUDAndDeleteSoftDeletesArea(t *testing.T) {
 	e := newAreaEnv(t)
-	g, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "  Docs  ")
+	g, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "  Docs  ")
 	if err != nil || g.Name != "Docs" {
 		t.Fatalf("create = %+v, %v", g, err)
 	}
 	if !strings.HasPrefix(g.ID, "cgr_") || len(g.ID) != 36 {
 		t.Fatalf("id = %q", g.ID)
 	}
-	if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "Docs"); !errors.Is(err, ErrChatGroupNameTaken) {
+	if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Docs"); !errors.Is(err, ErrChatGroupNameTaken) {
 		t.Fatalf("duplicate = %v", err)
 	}
 	for _, bad := range []string{"", "   ", strings.Repeat("x", 81), "a\nb"} {
-		if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", bad); !errors.Is(err, ErrChatGroupNameInvalid) {
+		if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", bad); !errors.Is(err, ErrChatGroupNameInvalid) {
 			t.Errorf("name %q = %v, want invalid", bad, err)
 		}
 	}
-	if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", strings.Repeat("ä", 80)); err != nil {
+	if _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", strings.Repeat("ä", 80)); err != nil {
 		t.Fatalf("80 runes refused: %v", err)
 	}
 	if _, err := e.svc.RenameChatGroup(e.ctx, "usr_b", g.ID, "Mine"); !errors.Is(err, ErrChatGroupNotFound) {
@@ -341,7 +346,7 @@ func TestChatGroupsCRUDAndDeleteSoftDeletesArea(t *testing.T) {
 func TestAdminAreaListShowsNoTitles(t *testing.T) {
 	e := newAreaEnv(t)
 	e.chat("chat_a", "usr_a")
-	g, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", "Top secret group")
+	g, _ := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Top secret group")
 	for _, c := range [][2]string{{AreaScopeAll, ""}, {AreaScopeGroup, g.ID}, {AreaScopeChat, "chat_a"}} {
 		if _, err := e.svc.EnsureUserArea(e.ctx, "usr_a", c[0], c[1]); err != nil {
 			t.Fatal(err)
@@ -388,12 +393,15 @@ func TestAdminAreaListShowsNoTitles(t *testing.T) {
 // module that is off is files.module_disabled, before any group is touched.
 func TestChatGroupMethodsNeedFilesReadiness(t *testing.T) {
 	e := newAreaEnv(t)
-	g, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "Docs")
+	g, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Docs")
 	if err != nil {
 		t.Fatal(err)
 	}
 	calls := map[string]func() error{
-		"create": func() error { _, err := e.svc.CreateChatGroup(e.ctx, "usr_a", "Other"); return err },
+		"create": func() error {
+			_, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerUser, "usr_a", "Other")
+			return err
+		},
 		"rename": func() error { _, err := e.svc.RenameChatGroup(e.ctx, "usr_a", g.ID, "Renamed"); return err },
 		"delete": func() error { return e.svc.DeleteChatGroup(e.ctx, "usr_a", g.ID) },
 		"list":   func() error { _, err := e.svc.ListChatGroups(e.ctx, "usr_a"); return err },
@@ -422,5 +430,161 @@ func TestChatGroupMethodsNeedFilesReadiness(t *testing.T) {
 	setFilesSetting(t, e.svc, filesEnabledKey, "true")
 	if list, err := e.svc.ListChatGroups(e.ctx, "usr_a"); err != nil || len(list) != 1 || list[0].Name != "Docs" {
 		t.Fatalf("refused calls changed the groups: %+v, %v", list, err)
+	}
+}
+
+// An exclusive area's grant tells the storage server to fence its appends; a
+// shared area's grant carries no exclusive field at all (unchanged wire).
+func TestExclusiveAreaGrantIsExclusive(t *testing.T) {
+	e := newAreaEnv(t)
+	shared, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	excl := shared
+	excl.ID = "far_" + strings.Repeat("e", 32)
+	excl.OwnerKind, excl.OwnerID, excl.Scope, excl.Mode = "session", "ses_1", "state", AreaModeExclusive
+	sec := store.FileAreaSecret{
+		AreaID: excl.ID, Principal: AreaPrincipalGateway, Access: AreaAccessAdmin,
+		SecretSealed: "enc:x", SecretSHA256: strings.Repeat("ab", 32), CreatedAt: e.now,
+	}
+	if err := e.areas.CreateFileArea(e.ctx, excl, sec); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := e.svc.areaGrants(e.ctx, "srv_files")
+	if err != nil || len(grants) != 2 {
+		t.Fatalf("grants = %+v, %v", grants, err)
+	}
+	for _, g := range grants {
+		raw, _ := json.Marshal(g)
+		switch g.AreaID {
+		case excl.ID:
+			if !g.Exclusive || !strings.Contains(string(raw), `"exclusive":true`) {
+				t.Fatalf("exclusive grant %s", raw)
+			}
+		case shared.ID:
+			if g.Exclusive || strings.Contains(string(raw), "exclusive") {
+				t.Fatalf("shared grant %s", raw)
+			}
+		}
+	}
+}
+
+func TestPatchFileArea(t *testing.T) {
+	e := newAreaEnv(t)
+	a, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, plain := token("usr_s", "admin"), token("usr_a")
+	n := func(v int64) *int64 { return &v }
+	set := func(v *int64) RetentionBandPatch { return RetentionBandPatch{Set: true, Seconds: v} }
+	if err := e.svc.PatchFileArea(e.ctx, plain, a.ID, FileAreaPatch{AllSeconds: set(n(60))}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("non-admin = %v", err)
+	}
+	for name, p := range map[string]FileAreaPatch{
+		"negative":              {AllSeconds: set(n(-1))},
+		"hourly below all":      {AllSeconds: set(n(7200)), HourlySeconds: set(n(3600))},
+		"daily below hourly":    {HourlySeconds: set(n(7200)), DailySeconds: set(n(3600))},
+		"all past the default":  {AllSeconds: set(n(DefaultAreaRetentionHourlySeconds + 1))},
+		"daily under default h": {DailySeconds: set(n(DefaultAreaRetentionHourlySeconds - 1))},
+		"beyond 100 years":      {DailySeconds: set(n(maxAreaRetentionSeconds + 1))},
+		"with a valid quota":    {QuotaBytes: n(9), DailySeconds: set(n(60))},
+	} {
+		if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, p); !errors.Is(err, ErrFilesRetentionInvalid) {
+			t.Errorf("%s = %v, want ErrFilesRetentionInvalid", name, err)
+		}
+	}
+	for name, p := range map[string]FileAreaPatch{
+		"nothing":        {},
+		"negative quota": {QuotaBytes: n(-1), AllSeconds: set(n(60))},
+	} {
+		if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, p); !errors.Is(err, ErrFilesQuotaInvalid) {
+			t.Errorf("%s = %v, want ErrFilesQuotaInvalid", name, err)
+		}
+	}
+	if got, _ := e.areas.FileAreaByID(e.ctx, a.ID); got.QuotaBytes != a.QuotaBytes || FileAreaRetentionOf(got) != (FileAreaRetention{}) {
+		t.Fatalf("a refused patch changed the area: %+v", got)
+	}
+	if err := e.svc.PatchFileArea(e.ctx, admin, "far_nope", FileAreaPatch{AllSeconds: set(nil)}); !errors.Is(err, ErrFilesNotFound) {
+		t.Fatalf("missing area = %v", err)
+	}
+	// Zero bands are fine (keep nothing but the head and named marks).
+	if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, FileAreaPatch{AllSeconds: set(n(0)), HourlySeconds: set(n(0)), DailySeconds: set(n(0))}); err != nil {
+		t.Fatal(err)
+	}
+	// Bands merge into the stored ones: hourly back to its default, daily
+	// set, all set; then one band alone keeps the others.
+	if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, FileAreaPatch{
+		AllSeconds: set(n(60)), HourlySeconds: set(nil), DailySeconds: set(n(90 * 24 * 3600)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, FileAreaPatch{AllSeconds: set(n(3600))}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := e.areas.FileAreaByID(e.ctx, a.ID)
+	if r := FileAreaRetentionOf(got); r.AllSeconds == nil || *r.AllSeconds != 3600 || r.HourlySeconds != nil || r.DailySeconds == nil || *r.DailySeconds != 90*24*3600 {
+		t.Fatalf("stored retention = %+v", r)
+	}
+	if all, hourly, daily := FileAreaRetentionOf(got).Effective(); all != 3600 || hourly != DefaultAreaRetentionHourlySeconds || daily != 90*24*3600 {
+		t.Fatalf("effective = %d %d %d", all, hourly, daily)
+	}
+	list, _ := e.svc.ListFileAreasAdmin(e.ctx, admin)
+	raw, _ := json.Marshal(list[0])
+	if !strings.Contains(string(raw), `"retention_all_seconds":3600,"retention_hourly_seconds":null,"retention_daily_seconds":7776000`) {
+		t.Fatalf("admin list retention: %s", raw)
+	}
+}
+
+// racingAreas changes an area's daily retention band right after each of
+// the next races reads of it: a concurrent admin patch between a patch's
+// read and its write.
+type racingAreas struct {
+	FileAreaStore
+	races int
+	daily int64
+}
+
+func (r *racingAreas) FileAreaByID(ctx context.Context, id string) (store.FileArea, error) {
+	a, err := r.FileAreaStore.FileAreaByID(ctx, id)
+	if err == nil && r.races > 0 {
+		r.races--
+		r.daily += 24 * 3600
+		d := r.daily
+		_ = r.FileAreaStore.UpdateFileAreaSettings(ctx, id, store.FileAreaSettings{Retention: &store.FileAreaRetentionBands{DailySeconds: &d}})
+	}
+	return a, err
+}
+
+// TestPatchFileAreaConcurrentPatches: a patch overtaken by a concurrent one
+// merges again into the new settings (neither change is lost); one
+// overtaken twice is files.conflict and stores nothing.
+func TestPatchFileAreaConcurrentPatches(t *testing.T) {
+	e := newAreaEnv(t)
+	a, err := e.svc.EnsureUserArea(e.ctx, "usr_a", AreaScopeAll, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := token("usr_s", "admin")
+	all := int64(3600)
+	racing := &racingAreas{FileAreaStore: e.areas, races: 1, daily: 60 * 24 * 3600}
+	e.svc.fileAreas = racing
+	if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, FileAreaPatch{AllSeconds: RetentionBandPatch{Set: true, Seconds: &all}}); err != nil {
+		t.Fatalf("patch overtaken once: %v", err)
+	}
+	got, _ := e.areas.FileAreaByID(e.ctx, a.ID)
+	if r := FileAreaRetentionOf(got); r.AllSeconds == nil || *r.AllSeconds != 3600 || r.DailySeconds == nil || *r.DailySeconds != 61*24*3600 {
+		t.Fatalf("after a patch overtaken once: %+v, want both changes", r)
+	}
+
+	racing.races = 2
+	quota := int64(42)
+	if err := e.svc.PatchFileArea(e.ctx, admin, a.ID, FileAreaPatch{QuotaBytes: &quota}); !errors.Is(err, ErrFilesConflict) {
+		t.Fatalf("patch overtaken twice = %v, want ErrFilesConflict", err)
+	}
+	got, _ = e.areas.FileAreaByID(e.ctx, a.ID)
+	if got.QuotaBytes == 42 || got.RetentionDailySeconds == nil || *got.RetentionDailySeconds != 63*24*3600 {
+		t.Fatalf("after a patch overtaken twice: quota %d, daily %v; want only the concurrent changes", got.QuotaBytes, got.RetentionDailySeconds)
 	}
 }

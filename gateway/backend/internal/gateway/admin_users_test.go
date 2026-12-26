@@ -835,3 +835,65 @@ func TestAdminInviteSystemAdminAnyGroup(t *testing.T) {
 		t.Fatalf("new user should be a member of AG, members=%v", groupMemberIDs(t, dir, "ugrp_ag"))
 	}
 }
+
+// Disabling a user who owns file projects runs the projects' owner-leaves
+// succession (spec §6.7): the longest-standing writer takes a project over and
+// the disabled user is no member any more; a project without a writer is
+// soft-deleted. Enabling the user again restores no ownership.
+func TestAdminPatchDisableUserHandsOverFileProjects(t *testing.T) {
+	projects := store.NewMemoryFileProjectStore(nil)
+	srv, dir := newAuthTestServerWithDeps(t, nil, func(d *portal.ServiceDeps) { d.FileProjects = projects })
+	seedLoginUser(t, dir, "usr_admin", "admin@example.test", "password-1", "system_admin")
+	seedLoginUser(t, dir, "usr_owner", "owner@example.test", "password-1", "user")
+	seedLoginUser(t, dir, "usr_w1", "w1@example.test", "password-1", "user")
+	seedLoginUser(t, dir, "usr_w2", "w2@example.test", "password-1", "user")
+	ctx := context.Background()
+	now := time.Now().UTC()
+	mk := func(id string, members ...store.FileProjectMember) {
+		t.Helper()
+		if err := projects.CreateFileProject(ctx, store.FileProject{ID: id, Name: id, OwnerUserID: "usr_owner", CreatedAt: now, UpdatedAt: now},
+			store.FileProjectMember{UserID: "usr_owner", Role: "owner", JoinedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range members {
+			m.ProjectID = id
+			if err := projects.SetFileProjectMember(ctx, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mk("fpr_team",
+		store.FileProjectMember{UserID: "usr_w2", Role: "writer", JoinedAt: now.Add(2 * time.Minute)},
+		store.FileProjectMember{UserID: "usr_w1", Role: "writer", JoinedAt: now.Add(time.Minute)})
+	mk("fpr_alone", store.FileProjectMember{UserID: "usr_w1", Role: "reader", JoinedAt: now.Add(time.Minute)})
+
+	cookie := loginAs(t, srv, "admin@example.test", "password-1")
+	elevateSystemAdmin(t, srv, cookie, "password-1")
+	setStatus := func(status string) {
+		t.Helper()
+		patch := httptest.NewRequest(http.MethodPatch, "/api/admin/users/usr_owner", strings.NewReader(`{"status":"`+status+`"}`))
+		patch.Header.Set(csrfHeaderName, "1")
+		patch.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, patch)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("set status %s = %d body=%s", status, rec.Code, rec.Body.String())
+		}
+	}
+	setStatus(store.UserStatusDisabled)
+
+	team, err := projects.FileProjectByID(ctx, "fpr_team")
+	if err != nil || team.OwnerUserID != "usr_w1" || team.DeletedAt != nil {
+		t.Fatalf("team after disabling its owner = %+v, %v; want usr_w1, the longest-standing writer, as owner", team, err)
+	}
+	if role, _ := projects.FileProjectRole(ctx, "fpr_team", "usr_owner"); role != "" {
+		t.Fatalf("the disabled owner is still a member (%q)", role)
+	}
+	if alone, err := projects.FileProjectByID(ctx, "fpr_alone"); err != nil || alone.DeletedAt == nil {
+		t.Fatalf("a project without a writer = %+v, %v; want soft-deleted", alone, err)
+	}
+	setStatus(store.UserStatusActive)
+	if team, _ := projects.FileProjectByID(ctx, "fpr_team"); team.OwnerUserID != "usr_w1" {
+		t.Fatalf("enabling the user again restored ownership: %+v", team)
+	}
+}

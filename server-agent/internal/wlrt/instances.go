@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"sort"
 	"time"
 )
@@ -100,14 +101,19 @@ func (r *Runtime) Route(id string) RouteInfo {
 // EnsureInstance is Ensure for the per-user instance key of container id. env
 // (nil = the request carried none) is used only to create a missing instance:
 // an existing one ignores it, a missing one without it answers
-// ErrInstanceEnvRequired. The owner serializes the lookup and the creation,
-// so concurrent first requests for one key create one instance.
-func (r *Runtime) EnsureInstance(ctx context.Context, id, key string, env map[string]string) (string, func(), error) {
-	return r.await(ctx, InstanceID(id, key), func(w *waiter) { r.ensureInstance(id, key, env, w) })
+// ErrInstanceEnvRequired. areas (X-OP-Instance-Areas) are likewise only used
+// to create an instance, and only with AreasDir set: an agent instance's
+// working copies, or a per-user instance's volumes, are opened and mounted
+// before its container is created. A definition with volumes never starts an
+// instance whose request lacks one of them (volume_unavailable). The owner
+// serializes the lookup and the creation, so concurrent first requests for
+// one key create one instance.
+func (r *Runtime) EnsureInstance(ctx context.Context, id, key string, env map[string]string, areas []InstanceArea) (string, func(), error) {
+	return r.await(ctx, InstanceID(id, key), func(w *waiter) { r.ensureInstance(id, key, env, areas, w) })
 }
 
 // ensureInstance is EnsureInstance on the owner.
-func (r *Runtime) ensureInstance(id, key string, env map[string]string, w *waiter) {
+func (r *Runtime) ensureInstance(id, key string, env map[string]string, areas []InstanceArea, w *waiter) {
 	iid := InstanceID(id, key)
 	if c := r.ctrs[iid]; c != nil {
 		if c.instanceStopping() {
@@ -138,15 +144,87 @@ func (r *Runtime) ensureInstance(id, key string, env map[string]string, w *waite
 		w.reply <- ensureResult{release: noop, err: ErrInstanceEnvRequired}
 		return
 	}
+	areas = instanceAreasFor(p.spec, areas, r.o.AreasDir != "")
+	if !volumesCovered(p.spec.Volumes, areas) {
+		// A declared volume without its area: never start without it.
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonVolumeUnavailable}}
+		return
+	}
+	if r.volumeHeldBySibling(id, iid, areas) {
+		// Another instance of the definition (the same user under an older
+		// instance key) has one of these volumes: it stops first -- its
+		// final push, clean mark and lease release -- and the caller
+		// retries once it is down.
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonInstanceStopping}}
+		return
+	}
 	if err := r.makeRoom(p); err != nil {
 		w.reply <- ensureResult{release: noop, err: err}
 		return
 	}
 	spec := instanceSpec(p.spec, key, env)
 	c := &ctr{id: iid, parent: id, key: key, spec: spec, state: StateStopped, since: r.clk.Now(), lastUsed: r.clk.Now()}
+	if len(areas) > 0 {
+		c.areaSpecs = areas
+		c.areaWait = r.claimAreaDir(iid)
+	}
 	r.ctrs[iid] = c
 	r.logs.configure(iid, spec.Secrets, spec.RegistryAuth)
 	r.ensure(iid, w)
+}
+
+// volumeHeldBySibling reports whether another instance of definition id
+// than iid holds a volume area of areas, and begins its stop when it runs
+// (on the owner). The volume areas are the user's, so two instances of one
+// user never write one volume at a time.
+func (r *Runtime) volumeHeldBySibling(id, iid string, areas []InstanceArea) bool {
+	want := map[string]bool{}
+	for _, a := range areas {
+		if a.Kind == AreaKindVolume {
+			want[a.AreaID] = true
+		}
+	}
+	if len(want) == 0 {
+		return false
+	}
+	held := false
+	for _, o := range r.ctrs {
+		if o.parent != id || o.id == iid || !slices.ContainsFunc(o.areaSpecs, func(a InstanceArea) bool { return a.Kind == AreaKindVolume && want[a.AreaID] }) {
+			continue
+		}
+		held = true
+		if !o.removed {
+			o.removed = true
+			r.reconcile(o)
+		}
+	}
+	return held
+}
+
+// instanceAreasFor is what an instance of definition def is created with of
+// the areas its request carried: nothing without an areas directory; an
+// agent's instance every area; any other per-user instance (an MCP server)
+// its volumes only.
+func instanceAreasFor(def ContainerSpec, areas []InstanceArea, haveDir bool) []InstanceArea {
+	if !haveDir || len(areas) == 0 {
+		return nil
+	}
+	if def.WorkloadType == WorkloadTypeAgent {
+		return areas
+	}
+	return volumeEntries(areas)
+}
+
+// volumeEntries are the volume entries of areas (nil without one): all an
+// MCP server's instance takes from X-OP-Instance-Areas.
+func volumeEntries(areas []InstanceArea) []InstanceArea {
+	var out []InstanceArea
+	for _, a := range areas {
+		if a.Kind == AreaKindVolume {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // instanceStopping reports whether instance c is on its way out: removed, or
@@ -167,6 +245,9 @@ func instanceSpec(def ContainerSpec, key string, env map[string]string) Containe
 	s.ID = InstanceID(def.ID, key)
 	s.Name = def.Name + "-u-" + key
 	s.Mode, s.AdminState, s.PerUser = modeOnDemand, "", false
+	// The instance's volumes are its own areas (X-OP-Instance-Areas), never
+	// the definition's settings-only entries.
+	s.Volumes = nil
 	s.Env = make(map[string]string, len(def.Env))
 	for k, v := range def.Env {
 		s.Env[k] = v
@@ -282,14 +363,39 @@ func (r *Runtime) instanceStatuses() map[string][]instanceStatus {
 		}
 		out[c.parent] = append(out[c.parent], in)
 	}
+	// An instance whose copies still wait for their final push is reported
+	// with sync final_push_failed, as stopped once it is gone.
+	for _, ia := range r.areas.pendingSets() {
+		if ia.parent == "" {
+			continue
+		}
+		listed := false
+		for i := range out[ia.parent] {
+			if out[ia.parent][i].key == ia.key {
+				out[ia.parent][i].sync, listed = codeFinalPushFailed, true
+			}
+		}
+		if !listed {
+			out[ia.parent] = append(out[ia.parent], instanceStatus{key: ia.key, state: StateStopped, sync: codeFinalPushFailed})
+		}
+	}
 	for _, l := range out {
 		sort.Slice(l, func(i, j int) bool { return l[i].key < l[j].key })
 	}
 	return out
 }
 
+// finalPushOutcome is a stop's answer for instance iid: ok, unless its area
+// working copies still wait for their final push.
+func (r *Runtime) finalPushOutcome(iid string, ok error) error {
+	if r.areas.pendingFor(iid) {
+		return ErrUnavailable{Reason: ReasonFinalPushFailed}
+	}
+	return ok
+}
+
 type instanceStatus struct {
-	key, state         string
+	key, state, sync   string
 	lastUsed           time.Time
 	cpuNanos, memBytes uint64
 }
@@ -299,6 +405,9 @@ type instanceStatus struct {
 // container and network are removed, and the call returns once the instance is
 // gone from the table. ErrNotFound: there is no such instance (a second call
 // after the first finished). An instance already on its way out is waited for.
+// An instance whose area working copies could not make their final push yet
+// is ErrUnavailable final_push_failed instead, gone or not: the caller must
+// not take its stop as the end of the copies.
 func (r *Runtime) StopInstance(ctx context.Context, id, key string) error {
 	iid := InstanceID(id, key)
 	gone := make(chan struct{})
@@ -320,11 +429,11 @@ func (r *Runtime) StopInstance(ctx context.Context, id, key string) error {
 		return ErrUnavailable{Reason: ReasonAgentOffline}
 	}
 	if !found {
-		return ErrNotFound
+		return r.finalPushOutcome(iid, ErrNotFound)
 	}
 	select {
 	case <-gone:
-		return nil
+		return r.finalPushOutcome(iid, nil)
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-r.done:

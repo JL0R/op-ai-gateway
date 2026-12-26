@@ -89,11 +89,13 @@ type StorageSection struct {
 
 // AreaGrant is one file area of a storage server: its id, its quota and the
 // keys that authorise access to it. The gateway keeps the secrets; the
-// document carries only their SHA-256.
+// document carries only their SHA-256. An exclusive area allows one writer
+// at a time: every append must carry the fencing epoch of its current lease.
 type AreaGrant struct {
 	AreaID     string    `json:"area_id"`
 	QuotaBytes int64     `json:"quota_bytes"`
 	Keys       []AreaKey `json:"keys"`
+	Exclusive  bool      `json:"exclusive,omitempty"`
 }
 
 // AreaKey is one access key of an area: the SHA-256 of its secret (64

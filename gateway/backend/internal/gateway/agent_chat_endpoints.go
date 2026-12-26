@@ -13,6 +13,7 @@ import (
 	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
@@ -328,6 +329,142 @@ func (s *Server) answerAgentApprovals(w http.ResponseWriter, r *http.Request, to
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// chatSyncState is one entry of GET /api/portal/chats/{id}/sync: the sync
+// state of one of the agent session's working copies (mode, the path to the
+// area -- direct or relay --, round-trip time, local changes not pushed yet,
+// last push and pull, conflict copies, paused, and the last problem code). A
+// file root has its root path; the session's state area has kind "state" and
+// no root.
+type chatSyncState struct {
+	Root         string     `json:"root"`
+	Kind         string     `json:"kind,omitempty"`
+	Mode         string     `json:"mode"`
+	Path         string     `json:"path"`
+	RTTMillis    int        `json:"rtt_ms"`
+	PendingLocal int        `json:"pending_local"`
+	LastPush     *time.Time `json:"last_push"`
+	LastPull     *time.Time `json:"last_pull"`
+	Conflicts    int        `json:"conflicts"`
+	Paused       bool       `json:"paused"`
+	Error        string     `json:"error"`
+}
+
+// chatSyncTimeout bounds the router call of a sync state read.
+const chatSyncTimeout = 5 * time.Second
+
+// handleChatSync is GET /api/portal/chats/{id}/sync: the sync state per root of
+// the chat's live agent session, {"data":[...]}. Every reader of the chat may
+// call it (the members of a shared project chat included); anyone else gets the
+// chat routes' 404. A chat without a live agent session, a session whose
+// instance is gone or unreachable, and a server whose agent keeps no area
+// working copies answer an empty list. The session's state area is listed
+// (kind "state", no root) only while it has a problem or is paused; the
+// session owner's own roots (/me and below) only to the session owner.
+//
+// The access check reads the chat's settings like the sibling events route:
+// the session id lives only in the sealed chat document, so there is no
+// lighter lookup.
+func (s *Server) handleChatSync(w http.ResponseWriter, r *http.Request, chatID string) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok || !s.requireAgentsModule(w, r) || !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	stored, err := s.Portal.AgentChatSettings(r.Context(), token, chatID)
+	if err != nil {
+		writePortalChatError(w, err)
+		return
+	}
+	data, err := s.chatSyncStates(r.Context(), token.UserID, chatID, stored.AgentSessionID)
+	if err != nil {
+		writePortalChatError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]chatSyncState{"data": data})
+}
+
+// chatSyncStates reads the sync states of session sessionID's instance, when it
+// is the live session bound to chatID, as callerID may see them.
+func (s *Server) chatSyncStates(ctx context.Context, callerID, chatID, sessionID string) ([]chatSyncState, error) {
+	out := []chatSyncState{}
+	if sessionID == "" || s.Routes == nil {
+		return out, nil
+	}
+	sess, err := s.Routes.AgentSessionByID(ctx, sessionID)
+	if isStoreNotFound(err) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if sess.ChatID != chatID || !agentSessionLive(sess) || sess.InstanceKey == "" {
+		return out, nil
+	}
+	tpl, err := s.Routes.AgentTemplateByID(ctx, sess.TemplateID)
+	if isStoreNotFound(err) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, chatSyncTimeout)
+	defer cancel()
+	read := agentRelay{s: s}.AreaStates
+	if s.agentSyncStates != nil {
+		read = s.agentSyncStates
+	}
+	states, err := read(ctx, tpl.ContainerID, sess.InstanceKey)
+	if err != nil {
+		if !chatSyncReadExpected(err) {
+			slog.Warn("agents: read the sync state of a session", "session", sess.ID, "error", err)
+		}
+		return out, nil
+	}
+	return appendVisibleChatSyncStates(out, states, callerID == sess.UserID), nil
+}
+
+// chatSyncReadExpected reports whether a failed sync state read is an
+// expected one (the instance gone, the router unreachable, the read timed
+// out) that is not logged.
+func chatSyncReadExpected(err error) bool {
+	return errors.Is(err, acphub.ErrInstanceGone) || errors.Is(err, acphub.ErrRouterUnreachable) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// appendVisibleChatSyncStates appends to out the entries of states the
+// caller sees (owner: the caller is the session owner).
+func appendVisibleChatSyncStates(out []chatSyncState, states []mcpgw.AreaSyncState, owner bool) []chatSyncState {
+	for _, st := range states {
+		if !chatSyncVisible(st, owner) {
+			continue
+		}
+		e := chatSyncState{
+			Root: st.Root, Mode: st.Mode, Path: st.Path, RTTMillis: st.RTTMillis, PendingLocal: st.PendingLocal,
+			LastPush: st.LastPush, LastPull: st.LastPull, Conflicts: st.Conflicts, Paused: st.Paused, Error: st.Error,
+		}
+		if st.Kind != "" {
+			e.Root, e.Kind = "", st.Kind
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// chatSyncVisible reports whether a sync state entry is shown: the state area
+// only while it has a problem (a lost lease above all) or is paused, a file
+// root always -- except the session owner's personal roots (/me and below:
+// their groups' areas too) to anyone but the owner, as a shared project
+// chat's reader sees the chat, not the creator's files.
+func chatSyncVisible(st mcpgw.AreaSyncState, owner bool) bool {
+	switch {
+	case st.Kind == portal.AgentAreaKindState:
+		return st.Error != "" || st.Paused
+	case st.Kind != "", st.Root == "":
+		return false
+	case !owner && (st.Root == "/me" || strings.HasPrefix(st.Root, "/me/")):
+		return false
+	}
+	return true
 }
 
 // stopAgentChatSession stops the live session of an agent chat before the chat

@@ -50,7 +50,7 @@ func TestDialInstanceRelayReturnsBootID(t *testing.T) {
 				w.WriteHeader(http.StatusSwitchingProtocols)
 			}))
 			defer srv.Close()
-			conn, boot, err := DialInstanceRelay(context.Background(), relayTarget(srv), "k", map[string]string{"A": "b"})
+			conn, boot, err := DialInstanceRelay(context.Background(), relayTarget(srv), "k", map[string]string{"A": "b"}, "")
 			if err != nil {
 				t.Fatalf("Dial: %v", err)
 			}
@@ -59,6 +59,102 @@ func TestDialInstanceRelayReturnsBootID(t *testing.T) {
 				t.Fatalf("boot id = %q, want %q", boot, tc.want)
 			}
 		})
+	}
+}
+
+// TestDialInstanceRelaySendsAreasWithTheEnvironment: the areas go to the router only with
+// the environment, on the retry after its 409 instance_env_required, never on the first
+// attempt; without areas no X-OP-Instance-Areas is sent at all.
+func TestDialInstanceRelaySendsAreasWithTheEnvironment(t *testing.T) {
+	const areas = "W3sicm9vdCI6Ii9tZSJ9XQ=="
+	for name, sent := range map[string]string{"with areas": areas, "without areas": ""} {
+		t.Run(name, func(t *testing.T) {
+			var seen []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seen = append(seen, r.Header.Get(instanceEnvHeader)+"|"+r.Header.Get(instanceAreasHeader))
+				if r.Header.Get(instanceEnvHeader) == "" {
+					routerStubRefusal(w, http.StatusConflict, codeInstanceEnvRequired, "")
+					return
+				}
+				w.Header().Set("Connection", "Upgrade")
+				w.Header().Set("Upgrade", stdioUpgradeToken)
+				w.WriteHeader(http.StatusSwitchingProtocols)
+			}))
+			defer srv.Close()
+			conn, _, err := DialInstanceRelay(context.Background(), relayTarget(srv), "k", map[string]string{"A": "b"}, sent)
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			_ = conn.Close()
+			if len(seen) != 2 || seen[0] != "|" || !strings.HasSuffix(seen[1], "|"+sent) || strings.HasPrefix(seen[1], "|") {
+				t.Fatalf("requests (env|areas) = %q", seen)
+			}
+		})
+	}
+	// An areas document over the router's limit is refused before sending.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routerStubRefusal(w, http.StatusConflict, codeInstanceEnvRequired, "")
+	}))
+	defer srv.Close()
+	big := strings.Repeat("A", (maxInstanceAreasBytes+3)/3*4+8)
+	var rerr *routerError
+	if _, _, err := DialInstanceRelay(context.Background(), relayTarget(srv), "k", map[string]string{"A": "b"}, big); !errors.As(err, &rerr) || rerr.reason != reasonInstanceEnvTooLarge {
+		t.Fatalf("oversized areas: %v", err)
+	}
+}
+
+// TestDialInstanceRelayLazyBuildsOnlyForACreate: a lazy dial builds the environment
+// and areas only when the router answers instance_env_required; a live instance never
+// makes it build, and a build error fails the dial.
+func TestDialInstanceRelayLazyBuildsOnlyForACreate(t *testing.T) {
+	const areas = "W3sicm9vdCI6Ii9tZSJ9XQ=="
+	stub := func(exists bool, seen *[]string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*seen = append(*seen, r.Header.Get(instanceEnvHeader)+"|"+r.Header.Get(instanceAreasHeader))
+			if !exists && r.Header.Get(instanceEnvHeader) == "" {
+				routerStubRefusal(w, http.StatusConflict, codeInstanceEnvRequired, "")
+				return
+			}
+			w.Header().Set("Connection", "Upgrade")
+			w.Header().Set("Upgrade", stdioUpgradeToken)
+			w.WriteHeader(http.StatusSwitchingProtocols)
+		}))
+	}
+	builds := 0
+	build := func(context.Context) (map[string]string, string, error) {
+		builds++
+		return map[string]string{"A": "b"}, areas, nil
+	}
+
+	var seen []string
+	live := stub(true, &seen)
+	defer live.Close()
+	conn, _, err := DialInstanceRelayLazy(context.Background(), relayTarget(live), "k", build)
+	if err != nil {
+		t.Fatalf("Dial to a live instance: %v", err)
+	}
+	_ = conn.Close()
+	if builds != 0 || len(seen) != 1 || seen[0] != "|" {
+		t.Fatalf("live instance: %d builds, requests %q", builds, seen)
+	}
+
+	seen = nil
+	gone := stub(false, &seen)
+	defer gone.Close()
+	conn, _, err = DialInstanceRelayLazy(context.Background(), relayTarget(gone), "k", build)
+	if err != nil {
+		t.Fatalf("Dial creating the instance: %v", err)
+	}
+	_ = conn.Close()
+	if builds != 1 || len(seen) != 2 || !strings.HasSuffix(seen[1], "|"+areas) || strings.HasPrefix(seen[1], "|") {
+		t.Fatalf("create: %d builds, requests %q", builds, seen)
+	}
+
+	fail := func(context.Context) (map[string]string, string, error) {
+		return nil, "", errors.New("areas unreadable")
+	}
+	if _, _, err := DialInstanceRelayLazy(context.Background(), relayTarget(gone), "k", fail); err == nil || !strings.Contains(err.Error(), "areas unreadable") {
+		t.Fatalf("a failed build: %v", err)
 	}
 }
 
@@ -114,6 +210,54 @@ func TestInstanceLastStderr(t *testing.T) {
 	srv.Close()
 	if _, err = InstanceLastStderr(ctx, target, "k1"); !errors.As(err, &un) {
 		t.Fatalf("refused connection = %v, want *UnavailableError", err)
+	}
+}
+
+func TestInstanceAreaStates(t *testing.T) {
+	var status int
+	var gotPath, gotMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		w.Header().Set(headerBootID, testBootID)
+		switch status {
+		case http.StatusOK:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"root":"/me","mode":"live","path":"direct","rtt_ms":4,"pending_local":0,"last_push":"2026-12-24T09:00:00Z","last_pull":null,"conflicts":1,"paused":false,"error":""},`+
+				`{"root":"","kind":"state","mode":"interval","path":"relay","rtt_ms":0,"pending_local":2,"last_push":null,"last_pull":null,"conflicts":0,"paused":true,"error":"lease_lost"}]`)
+		case http.StatusNotFound:
+			routerStubRefusal(w, status, "container.not_found", "instance_not_found")
+		default:
+			routerStubRefusal(w, status, "container.unavailable", "")
+		}
+	}))
+	defer srv.Close()
+	target := relayTarget(srv)
+	ctx := context.Background()
+
+	status = http.StatusOK
+	got, err := InstanceAreaStates(ctx, target, "k1")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("200 = %+v, %v", got, err)
+	}
+	push := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	if g := got[0]; g.Root != "/me" || g.Mode != "live" || g.Path != "direct" || g.RTTMillis != 4 || g.Conflicts != 1 ||
+		g.LastPush == nil || !g.LastPush.Equal(push) || g.LastPull != nil {
+		t.Fatalf("first = %+v", g)
+	}
+	if g := got[1]; g.Kind != "state" || g.Path != "relay" || !g.Paused || g.PendingLocal != 2 || g.Error != "lease_lost" {
+		t.Fatalf("second = %+v", g)
+	}
+	if gotPath != "/c/ctr/u/k1/areas" || gotMethod != http.MethodGet {
+		t.Fatalf("request = %s %s", gotMethod, gotPath)
+	}
+	status = http.StatusNotFound
+	if _, err := InstanceAreaStates(ctx, target, "k1"); !errors.Is(err, ErrInstanceNotFound) {
+		t.Fatalf("404 = %v", err)
+	}
+	status = http.StatusServiceUnavailable
+	var un *UnavailableError
+	if _, err := InstanceAreaStates(ctx, target, "k1"); !errors.As(err, &un) {
+		t.Fatalf("503 = %v", err)
 	}
 }
 

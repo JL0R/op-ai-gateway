@@ -29,6 +29,13 @@ type Chat struct {
 	// for the user to approve tool calls. Plaintext metadata for the list
 	// badge; the service derives it from the document on every write.
 	PendingApproval bool
+	// ProjectID, Shared and CreatorUserID describe a project chat: the file
+	// project it belongs to, whether every project member sees it, and who
+	// started it (equal to UserID at creation). A personal chat leaves all
+	// three zero. They are set at creation only; UpdateChat never writes them.
+	ProjectID     string
+	Shared        bool
+	CreatorUserID string
 }
 
 // ChatBlob is one binary payload (an inline image today) that belongs to a chat
@@ -61,6 +68,25 @@ type ChatRow struct {
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 	PendingApproval bool
+	ProjectID       string
+	Shared          bool
+	CreatorUserID   string
+}
+
+// ChatMeta is a chat row without its sealed document (no Blob, no
+// KeyVersion): the owner, the project columns and the plaintext metadata.
+// Access checks read it instead of ChatByID, which would load the whole
+// transcript blob just to compare a few ids.
+type ChatMeta struct {
+	ID              string
+	UserID          string
+	Title           string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	PendingApproval bool
+	ProjectID       string
+	Shared          bool
+	CreatorUserID   string
 }
 
 // ChatSummary is the list DTO returned by ChatsByUser: plaintext metadata only,
@@ -71,13 +97,18 @@ type ChatSummary struct {
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 	PendingApproval bool
+	ProjectID       string
+	Shared          bool
+	CreatorUserID   string
 }
 
 func (s *SQLiteStore) CreateChat(ctx context.Context, chat Chat) error {
 	_, err := s.exec(ctx, `
-		insert into chats (id, user_id, title, key_version, blob, created_at, updated_at, pending_approval)
-		values (?, ?, ?, ?, ?, ?, ?, ?)`,
+		insert into chats (id, user_id, title, key_version, blob, created_at, updated_at, pending_approval,
+			project_id, shared, creator_user_id)
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		chat.ID, chat.UserID, chat.Title, chat.KeyVersion, chat.Blob, chat.CreatedAt, chat.UpdatedAt, boolInt(chat.PendingApproval),
+		nullableString(chat.ProjectID), boolInt(chat.Shared), nullableString(chat.CreatorUserID),
 	)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
@@ -185,11 +216,14 @@ func (s *SQLiteStore) SaveChatWithBlobs(ctx context.Context, chat Chat, blobs []
 
 func (s *SQLiteStore) ChatByID(ctx context.Context, id string) (ChatRow, error) {
 	row := s.queryRow(ctx, `
-		select id, user_id, title, key_version, blob, created_at, updated_at, pending_approval
+		select id, user_id, title, key_version, blob, created_at, updated_at, pending_approval,
+			project_id, shared, creator_user_id
 		from chats where id = ?`, id)
 	var chat ChatRow
-	var pending int
-	err := row.Scan(&chat.ID, &chat.UserID, &chat.Title, &chat.KeyVersion, &chat.Blob, &chat.CreatedAt, &chat.UpdatedAt, &pending)
+	var pending, shared int
+	var projectID, creator sql.NullString
+	err := row.Scan(&chat.ID, &chat.UserID, &chat.Title, &chat.KeyVersion, &chat.Blob, &chat.CreatedAt, &chat.UpdatedAt, &pending,
+		&projectID, &shared, &creator)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ChatRow{}, ErrNotFound
 	}
@@ -197,7 +231,29 @@ func (s *SQLiteStore) ChatByID(ctx context.Context, id string) (ChatRow, error) 
 		return ChatRow{}, fmt.Errorf("scan chat: %w", err)
 	}
 	chat.PendingApproval = pending != 0
+	chat.ProjectID, chat.Shared, chat.CreatorUserID = projectID.String, shared != 0, creator.String
 	return chat, nil
+}
+
+// ChatMetaByID returns chat id's row without the sealed document, or
+// ErrNotFound.
+func (s *SQLiteStore) ChatMetaByID(ctx context.Context, id string) (ChatMeta, error) {
+	row := s.queryRow(ctx, `
+		select id, user_id, title, created_at, updated_at, pending_approval, project_id, shared, creator_user_id
+		from chats where id = ?`, id)
+	var m ChatMeta
+	var pending, shared int
+	var projectID, creator sql.NullString
+	err := row.Scan(&m.ID, &m.UserID, &m.Title, &m.CreatedAt, &m.UpdatedAt, &pending, &projectID, &shared, &creator)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ChatMeta{}, ErrNotFound
+	}
+	if err != nil {
+		return ChatMeta{}, fmt.Errorf("scan chat meta: %w", err)
+	}
+	m.PendingApproval = pending != 0
+	m.ProjectID, m.Shared, m.CreatorUserID = projectID.String, shared != 0, creator.String
+	return m, nil
 }
 
 // ChatOwner returns the user_id of chat chatID, or ErrNotFound. It selects that
@@ -219,25 +275,39 @@ func (s *SQLiteStore) ChatOwner(ctx context.Context, chatID string) (string, err
 // ChatsByUser lists the owner's chats as summaries (no blob), most-recently
 // updated first.
 func (s *SQLiteStore) ChatsByUser(ctx context.Context, userID string) ([]ChatSummary, error) {
+	return s.chatSummaries(ctx, "chats by user", `where user_id = ?`, userID)
+}
+
+// ChatsOfProject lists a file project's chats as summaries (no blob), most
+// recently updated first. sharedOnly keeps just the chats every member sees.
+func (s *SQLiteStore) ChatsOfProject(ctx context.Context, projectID string, sharedOnly bool) ([]ChatSummary, error) {
+	if sharedOnly {
+		return s.chatSummaries(ctx, "chats of project", `where project_id = ? and shared = 1`, projectID)
+	}
+	return s.chatSummaries(ctx, "chats of project", `where project_id = ?`, projectID)
+}
+
+func (s *SQLiteStore) chatSummaries(ctx context.Context, what, where string, args ...any) ([]ChatSummary, error) {
 	rows, err := s.query(ctx, `
-		select id, title, created_at, updated_at, pending_approval
-		from chats where user_id = ? order by updated_at desc`, userID)
+		select id, title, created_at, updated_at, pending_approval, project_id, shared, creator_user_id
+		from chats `+where+` order by updated_at desc, id desc`, args...)
 	if err != nil {
-		return nil, fmt.Errorf("chats by user: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	defer rows.Close()
 	out := make([]ChatSummary, 0)
 	for rows.Next() {
 		var c ChatSummary
-		var pending int
-		if err := rows.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.UpdatedAt, &pending); err != nil {
+		var pending, shared int
+		var projectID, creator sql.NullString
+		if err := rows.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.UpdatedAt, &pending, &projectID, &shared, &creator); err != nil {
 			return nil, fmt.Errorf("scan chat summary: %w", err)
 		}
-		c.PendingApproval = pending != 0
+		c.PendingApproval, c.ProjectID, c.Shared, c.CreatorUserID = pending != 0, projectID.String, shared != 0, creator.String
 		out = append(out, c)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate chats by user: %w", err)
+		return nil, fmt.Errorf("iterate %s: %w", what, err)
 	}
 	return out, nil
 }

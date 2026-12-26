@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // The raw relay of an agent container (agent workloads): the same router
@@ -59,11 +60,24 @@ func bootIDFrom(h http.Header) string {
 // DialInstanceRelay opens GET <target>/u/<instanceKey>/stdio with the
 // op-mcp-stdio upgrade and returns the raw connection after the 101. The
 // router's 409 instance_env_required is answered once with env
-// (X-OP-Instance-Env). A router 503 is an *UnavailableError carrying the
+// (X-OP-Instance-Env) and, when areas is set, the areas (X-OP-Instance-Areas,
+// the encoded value). A router 503 is an *UnavailableError carrying the
 // router's reason; any other router refusal is a plain error. The string is
 // the boot id of the 101 ("" when it carried none).
-func DialInstanceRelay(ctx context.Context, target RouterTarget, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error) {
-	ctx = withRequestAuth(ctx, &requestAuth{env: env})
+func DialInstanceRelay(ctx context.Context, target RouterTarget, instanceKey string, env map[string]string, areas string) (io.ReadWriteCloser, string, error) {
+	return dialInstanceRelay(ctx, target, instanceKey, &requestAuth{env: env, areas: areas})
+}
+
+// DialInstanceRelayLazy is DialInstanceRelay with the environment and areas
+// made by build only when the router has to create the instance: a redial of
+// an instance that is still there never builds them. A build error fails the
+// dial.
+func DialInstanceRelayLazy(ctx context.Context, target RouterTarget, instanceKey string, build func(ctx context.Context) (map[string]string, string, error)) (io.ReadWriteCloser, string, error) {
+	return dialInstanceRelay(ctx, target, instanceKey, &requestAuth{build: build})
+}
+
+func dialInstanceRelay(ctx context.Context, target RouterTarget, instanceKey string, auth *requestAuth) (io.ReadWriteCloser, string, error) {
+	ctx = withRequestAuth(ctx, auth)
 	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey + stdioPath
 	conn, boot, err := dialStdio(ctx, endpoint, agentRouterTransport(target))
 	return conn, boot, routerFailure(err)
@@ -107,6 +121,55 @@ func InstanceLastStderr(ctx context.Context, target RouterTarget, instanceKey st
 		return LastStderr{BootID: boot}, fmt.Errorf("mcpgw: the last-stderr answer: %w", err)
 	}
 	return LastStderr{Text: body.Text, Truncated: body.Truncated, Live: body.Live, BootID: boot}, nil
+}
+
+// AreaSyncState is one area working copy of an agent instance as the router
+// reports it (server-agent wlrt.AreaSyncState): its root ("" with Kind
+// "state" for the session's state area), the effective sync mode, the path
+// it reaches the area by ("direct" or "relay"), the measured round-trip
+// time, the local changes not pushed yet, the last push and pull (nil before
+// the first), the conflict copies made, whether no target can be reached
+// and the problem code the last operation reported.
+type AreaSyncState struct {
+	Root         string     `json:"root"`
+	Kind         string     `json:"kind,omitempty"`
+	Mode         string     `json:"mode"`
+	Path         string     `json:"path"`
+	RTTMillis    int        `json:"rtt_ms"`
+	PendingLocal int        `json:"pending_local"`
+	LastPush     *time.Time `json:"last_push"`
+	LastPull     *time.Time `json:"last_pull"`
+	Conflicts    int        `json:"conflicts"`
+	Paused       bool       `json:"paused"`
+	Error        string     `json:"error"`
+}
+
+// InstanceAreaStates sends GET <target>/u/<instanceKey>/areas: the sync state
+// of the instance's area working copies (empty without areas). An instance
+// the router does not know is ErrInstanceNotFound; a 503 or no answer is an
+// *UnavailableError.
+func InstanceAreaStates(ctx context.Context, target RouterTarget, instanceKey string) ([]AreaSyncState, error) {
+	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey + "/areas"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, boot, err := doInstanceRequest(ctx, target, req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return nil, &routerError{status: res.StatusCode, bootID: boot}
+	}
+	var states []AreaSyncState
+	if err := json.NewDecoder(io.LimitReader(res.Body, maxInstanceAnswerBody)).Decode(&states); err != nil {
+		return nil, fmt.Errorf("mcpgw: the areas answer: %w", err)
+	}
+	if states == nil {
+		states = []AreaSyncState{}
+	}
+	return states, nil
 }
 
 // MaskValue is one vault value to mask and the name its placeholder carries.
@@ -191,9 +254,22 @@ func doInstanceRequest(ctx context.Context, target RouterTarget, req *http.Reque
 	return nil, "", &UnavailableError{Reason: "unreachable"}
 }
 
+// ErrContainerNotFound: the router does not know the container of a stop
+// (404 without instance_not_found, e.g. a container the workload document
+// dropped). Its instances may still run their stop there, so this is no
+// confirmed stop.
+var ErrContainerNotFound = errors.New("mcpgw: the router does not know the container")
+
+// reasonInstanceNotFound is the router's 404 reason for an instance it does
+// not have (any more).
+const reasonInstanceNotFound = "instance_not_found"
+
 // StopInstance sends DELETE <target>/u/<instanceKey>: the router closes any
-// open relay and stops the instance. An instance that is not there (404) is
-// stopped already and counts as success.
+// open relay, stops the instance and answers once it is gone. nil is a
+// confirmed stop: a 204, or the router's 404 instance_not_found (stopped
+// already). A 404 for an unknown container is ErrContainerNotFound; a 503
+// (final_push_failed included: the instance is gone but its area working
+// copies have not pushed yet) an *UnavailableError.
 func StopInstance(ctx context.Context, target RouterTarget, instanceKey string) error {
 	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
@@ -205,13 +281,16 @@ func StopInstance(ctx context.Context, target RouterTarget, instanceKey string) 
 	if err != nil {
 		var re *routerError
 		if errors.As(err, &re) && re.status == http.StatusNotFound {
-			return nil
+			if re.reason == reasonInstanceNotFound {
+				return nil
+			}
+			return ErrContainerNotFound
 		}
 		return routerFailure(err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	switch res.StatusCode {
-	case http.StatusNoContent, http.StatusOK, http.StatusNotFound:
+	case http.StatusNoContent, http.StatusOK:
 		return nil
 	}
 	return &routerError{status: res.StatusCode}

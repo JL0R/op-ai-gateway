@@ -26,6 +26,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -62,11 +63,26 @@ func (e *StartError) Error() string {
 	return "acphub: session start failed: " + e.EndReason + ": " + e.Detail
 }
 
+// InstanceSpec is what a session's agent instance is created with: its environment and
+// its areas, the X-OP-Instance-Areas value (base64 of the JSON array of
+// portal.InstanceAreaDTO; "" = none). Both carry secrets: they travel to the router only
+// and are never logged.
+//
+// A recovery redial sets Build instead: the relay calls it only if the router has to
+// create the instance (it is gone), so redialing a live instance neither builds the
+// environment nor touches the areas, and a transient failure to build them is just a
+// failed dial that the recovery retries.
+type InstanceSpec struct {
+	Env   map[string]string
+	Areas string
+	Build func(ctx context.Context) (InstanceSpec, error)
+}
+
 // Relay opens and stops the per-session agent instance (the gateway's agent relay).
 type Relay interface {
 	// Dial opens the relay and returns the agent process's boot id with it ("" when the
-	// router sent none).
-	Dial(ctx context.Context, containerID, instanceKey string, env map[string]string) (io.ReadWriteCloser, string, error)
+	// router sent none). spec is sent only when the router has to create the instance.
+	Dial(ctx context.Context, containerID, instanceKey string, spec InstanceSpec) (io.ReadWriteCloser, string, error)
 	StopInstance(ctx context.Context, containerID, instanceKey string) error
 	// LastStderr is the masked stderr tail of the instance and the boot id of the
 	// answering agent process. Errors: ErrInstanceGone (the router does not know the
@@ -93,6 +109,9 @@ var (
 	ErrRouterUnreachable = errors.New("acphub: the agent's router is unreachable")
 	// ErrRelayUnsupported: the server's agent lacks the feature the call needs.
 	ErrRelayUnsupported = errors.New("acphub: the server's agent does not support the call")
+	// ErrStateAreaLeased: the router refused to create the instance because its state
+	// area is leased by another live run of the session.
+	ErrStateAreaLeased = errors.New("acphub: the session's state area is leased by another run")
 )
 
 // Tokens manages the run token of a session. ParentUsable reports whether the session's
@@ -105,9 +124,9 @@ type Tokens interface {
 	ParentUsable(ctx context.Context, s routing.AgentSession) (bool, error)
 }
 
-// Env builds the instance environment of a session.
+// Env builds the instance environment (and areas) of a session.
 type Env interface {
-	InstanceEnv(ctx context.Context, s routing.AgentSession, runToken string) (map[string]string, error)
+	InstanceEnv(ctx context.Context, s routing.AgentSession, runToken string) (InstanceSpec, error)
 }
 
 // ChatMessage is the hub's view of one chat message. A user message carries the prompt and
@@ -182,7 +201,34 @@ type Deps struct {
 	// instead of instance_crashed. nil, or an undecidable lookup answered false:
 	// instance_crashed.
 	ServerAgentLost func(ctx context.Context, containerID string, since time.Time) bool
-	Now             func() time.Time
+	// StateArea reports whether the session, started with state directory stateDir,
+	// can be re-created from its state area (portal.AgentSessionHasStateArea: the
+	// template still has that state_dir, file areas are on, the workload server's agent
+	// has area_sync, and the session has a live state area). Such a session survives
+	// the loss of its instance (a ServerAgent restart, a dropped definition): the
+	// instance is created again with the same environment and areas and the agent
+	// session reloaded, instead of ending instance_lost. nil, or a lookup that fails:
+	// no state area.
+	StateArea func(ctx context.Context, sessionID, stateDir string) (bool, error)
+	// RevokeAreas is the end-of-session hook of the session's area working copies
+	// (portal.RevokeAgentSessionAreas): it runs once the router confirmed the session's
+	// instance stop, that is after the instance's copies made their final push. An
+	// unconfirmed stop (an error, a timeout, an unknown container, final_push_failed)
+	// keeps the keys: the area-key sweep retries the stop and revokes after a confirmed
+	// one, or at the latest areaRevokeDeadline after the end. nil: no areas.
+	RevokeAreas func(ctx context.Context, sessionID string) error
+	// AreaKeySessions lists the ids of the sessions that still hold area keys
+	// (portal.AgentSessionsWithAreaKeys), for the area-key sweep. nil: no sweep.
+	AreaKeySessions func(ctx context.Context) ([]string, error)
+	// ProjectAccessLost lists, by session id with the end reason, the active sessions
+	// bound to a project chat whose user lost the access the session's area keys were
+	// minted with (portal.ProjectAccessLostAgentSessions): member_removed for a user who
+	// is no member of the live project any more, role_changed for a reader whose session
+	// still holds a writable key. The sweep ends the live ones with that reason: it
+	// catches a member change whose hook (Portal.SetFileProjectMemberHook) did not end the
+	// session, for example a failed lookup or a gateway restart in between. nil: no sweep.
+	ProjectAccessLost func(ctx context.Context) (map[string]string, error)
+	Now               func() time.Time
 	// After is time.After; tests replace it to drive the timers.
 	After  func(d time.Duration) <-chan time.Time
 	Logger *slog.Logger
@@ -210,6 +256,22 @@ const (
 	recoverConcurrency  = 4
 )
 
+// instanceStopTimeout bounds the wait for an instance stop: the router answers once the
+// instance is gone. The ServerAgent's usual worst case before any network time is 120 s:
+// the Docker stop (10 s grace plus 10 s slack), a kill (10 s), the working copies' final
+// push (bounded at 60 s), the removal (10 s) and the leftover sweep (listing and network
+// removal, 10 s each). A sweep that finds a leftover container removes it too (10 s
+// more), so the rare worst case is 130 s; 150 s leaves at least 20 s for the network and
+// the router.
+// areaRevokeDeadline is how long after a session's end its area keys outlive an
+// unconfirmed stop: the ServerAgent's default grace period (workload_area_grace_seconds,
+// 3600), after which it deletes the working copies anyway, plus a margin. Variables so
+// tests can shorten them.
+var (
+	instanceStopTimeout = 150 * time.Second
+	areaRevokeDeadline  = 3600*time.Second + 15*time.Minute
+)
+
 // Template defaults (Global Constraints) for zero values.
 const (
 	defaultMaxSessions       = 10
@@ -230,6 +292,14 @@ type Hub struct {
 	promptCaps map[string]acp.PromptCapabilities
 
 	recoverSem chan struct{}
+
+	// areaHolds are the ended sessions whose area keys are kept because their instance
+	// stop was not confirmed (guarded by mu); areaSweeping guards against overlapping
+	// area-key sweeps.
+	areaHolds    map[string]areaHold
+	areaSweeping atomic.Bool
+	// accessSweeping guards against overlapping project access sweeps.
+	accessSweeping atomic.Bool
 	// life ends when Run returns: the live sessions' recovery loops stop with it.
 	life    context.Context
 	endLife context.CancelFunc
@@ -254,7 +324,7 @@ func New(d Deps) *Hub {
 	}
 	life, endLife := context.WithCancel(context.Background())
 	return &Hub{
-		d: d, log: d.Logger, sessions: map[string]*session{}, promptCaps: map[string]acp.PromptCapabilities{},
+		d: d, log: d.Logger, sessions: map[string]*session{}, promptCaps: map[string]acp.PromptCapabilities{}, areaHolds: map[string]areaHold{},
 		recoverSem: make(chan struct{}, recoverConcurrency), life: life, endLife: endLife,
 	}
 }
@@ -272,6 +342,8 @@ func (h *Hub) Run(ctx context.Context) {
 			return
 		case <-h.d.After(sweepInterval):
 			h.sweep(ctx)
+			h.goSweepAreaKeys(ctx)
+			h.goSweepProjectAccess(ctx)
 		}
 	}
 }
@@ -590,6 +662,8 @@ var stoppableReasons = map[string]bool{
 	routing.AgentEndInstanceLost:   true,
 	routing.AgentEndDocumentFull:   true,
 	routing.AgentEndTaskDone:       true,
+	routing.AgentEndMemberRemoved:  true,
+	routing.AgentEndRoleChanged:    true,
 }
 
 // Stop ends the session with reason: the turn is cancelled, the instance stopped, the run
@@ -636,6 +710,38 @@ func (h *Hub) StopContainer(containerID, reason string) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// DropContainerInstances is told that a definition change (a new spec hash, a move to
+// another server) is about to drop the instances of the container definition
+// containerID, and returns how many live sessions run on it. A session whose template
+// has a state_dir is marked for instanceDropWindow: when its relay ends with the
+// instance removed within it, it is recovered onto a new instance if it keeps its
+// state in a state area (and ends instance_lost if not); a removal after the window is
+// a crash again. Every other session ends instance_lost, queued before
+// DropContainerInstances returns, so the relay EOF that follows the workload document is
+// seen after the session began ending (see StopContainer). A deleted definition is
+// StopContainer's: there is nothing to recover onto.
+func (h *Hub) DropContainerInstances(containerID string) int {
+	n := 0
+	for _, s := range h.live() {
+		if containerID == "" || s.containerID != containerID {
+			continue
+		}
+		if s.tpl.StateDir != "" {
+			s.markDropped()
+			n++
+			continue
+		}
+		if s.post(func() {
+			if !s.ending {
+				s.end(routing.AgentEndInstanceLost, "")
+			}
+		}) {
+			n++
+		}
+	}
+	return n
 }
 
 // Attach adds a frontend to the session. The snapshot is taken at the point the frontend

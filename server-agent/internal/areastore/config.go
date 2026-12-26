@@ -64,6 +64,11 @@ const (
 	codeNotFound          = "area.not_found"
 	codeMethodNotAllowed  = "area.method_not_allowed"
 	codeTimeout           = "area.timeout"
+	codeLeased            = "area.leased"
+	codeFenced            = "area.fenced"
+	codeSnapshotLimit     = "area.snapshot_limit"
+	codeNotExclusive      = "area.not_exclusive"
+	codeMarksChanged      = "area.marks_changed"
 )
 
 var statusByCode = map[string]int{
@@ -86,6 +91,11 @@ var statusByCode = map[string]int{
 	codeNotFound:          http.StatusNotFound,
 	codeMethodNotAllowed:  http.StatusMethodNotAllowed,
 	codeTimeout:           http.StatusRequestTimeout,
+	codeLeased:            http.StatusConflict,
+	codeFenced:            http.StatusConflict,
+	codeSnapshotLimit:     http.StatusConflict,
+	codeNotExclusive:      http.StatusConflict,
+	codeMarksChanged:      http.StatusConflict,
 }
 
 // keyGrant is one key of an area: the SHA-256 of its secret and its access.
@@ -98,6 +108,8 @@ type keyGrant struct {
 type areaGrant struct {
 	quota int64
 	keys  []keyGrant
+	// exclusive areas fence every append with the lease's epoch.
+	exclusive bool
 }
 
 func accessLevel(s string) int {
@@ -121,7 +133,7 @@ func buildGrants(areas []transfer.AreaGrant) map[string]*areaGrant {
 		if !ValidAreaID(a.AreaID) {
 			continue
 		}
-		g := &areaGrant{quota: max(a.QuotaBytes, 0)}
+		g := &areaGrant{quota: max(a.QuotaBytes, 0), exclusive: a.Exclusive}
 		for _, k := range a.Keys {
 			level := accessLevel(k.Access)
 			var kg keyGrant

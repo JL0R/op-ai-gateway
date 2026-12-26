@@ -247,14 +247,15 @@ func trailingRounds(block []json.RawMessage) []ToolRound {
 	return rounds
 }
 
-// ownedChatDoc loads, ownership-checks and opens a chat.
-func (s *Service) ownedChatDoc(ctx context.Context, owner auth.Token, chatID string) (rowDoc, error) {
+// accessibleChatDoc loads, access-checks (chatAccess; write as given) and
+// opens a chat.
+func (s *Service) accessibleChatDoc(ctx context.Context, owner auth.Token, chatID string, write bool) (rowDoc, error) {
 	row, err := s.chats.ChatByID(ctx, chatID)
 	if err != nil {
 		return rowDoc{}, err
 	}
-	if row.UserID != owner.UserID {
-		return rowDoc{}, ErrChatNotFound
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), write); err != nil {
+		return rowDoc{}, err
 	}
 	content, err := s.openChat(row)
 	if err != nil {
@@ -263,10 +264,24 @@ func (s *Service) ownedChatDoc(ctx context.Context, owner auth.Token, chatID str
 	return rowDoc{row: row, doc: parseChatDoc(content)}, nil
 }
 
+// approvalChatDoc is accessibleChatDoc for an approval answer: the caller must
+// be able to write the chat, and in a project chat be the member whose turn
+// waits (requireApprovalTurn) -- the approvals of a turn are its writer's.
+func (s *Service) approvalChatDoc(ctx context.Context, owner auth.Token, chatID string) (rowDoc, error) {
+	rd, err := s.accessibleChatDoc(ctx, owner, chatID, true)
+	if err != nil {
+		return rowDoc{}, err
+	}
+	if err := requireApprovalTurn(chatMetaOf(rd.row), rd.doc.Settings, owner.UserID); err != nil {
+		return rowDoc{}, err
+	}
+	return rd, nil
+}
+
 // ChatPendingApproval is the call ids the chat's last answer waits for, empty
-// when none waits. Owner-scoped.
+// when none waits. Only the caller who may answer them asks (approvalChatDoc).
 func (s *Service) ChatPendingApproval(ctx context.Context, owner auth.Token, chatID string) ([]string, error) {
-	rd, err := s.ownedChatDoc(ctx, owner, chatID)
+	rd, err := s.approvalChatDoc(ctx, owner, chatID)
 	if err != nil {
 		return nil, err
 	}
@@ -280,9 +295,9 @@ func (s *Service) ChatPendingApproval(ctx context.Context, owner auth.Token, cha
 // AlwaysAllowChat set, settings.tools_always_allow is stored. A second answer
 // for the same calls then finds nothing waiting (ErrChatNoPendingApproval).
 // The caller holds the chat's run slot, so no run writes the document
-// meanwhile. Owner-scoped.
+// meanwhile. Only the member whose turn waits answers (approvalChatDoc).
 func (s *Service) PrepareChatApprovalRun(ctx context.Context, owner auth.Token, chatID string, req ChatApprovalRequest) (ChatApprovalRun, error) {
-	rd, err := s.ownedChatDoc(ctx, owner, chatID)
+	rd, err := s.approvalChatDoc(ctx, owner, chatID)
 	if err != nil {
 		return ChatApprovalRun{}, err
 	}
@@ -308,7 +323,20 @@ func (s *Service) PrepareChatApprovalRun(ctx context.Context, owner auth.Token, 
 	if len(doc.Settings) > 0 {
 		_ = json.Unmarshal(doc.Settings, &settings) // tolerant, like PrepareChatRun's stored kind
 	}
-	if req.AlwaysAllowChat != nil {
+	// The chat's run-as token is its creator's and applies to the creator's
+	// turns only; another member's continuation runs as that member.
+	if chatCreator(chatMetaOf(rd.row)) != owner.UserID {
+		settings.RunAsTokenID = ""
+	}
+	switch {
+	case req.AlwaysAllowChat == nil:
+	case rd.row.ProjectID != "":
+		// A project chat's always-allow is the answering member's own.
+		settings.ToolsAlwaysAllowUsers = memberAlwaysAllow(settings.ToolsAlwaysAllowUsers, owner.UserID, req.AlwaysAllowChat)
+		if doc.Settings, err = withSettingsValue(doc.Settings, "tools_always_allow_users", settings.ToolsAlwaysAllowUsers); err != nil {
+			return ChatApprovalRun{}, err
+		}
+	default:
 		settings.ToolsAlwaysAllow = storedToolsAlwaysAllow(req.AlwaysAllowChat, nil)
 		if doc.Settings, err = withSettingsKey(doc.Settings, "tools_always_allow", *req.AlwaysAllowChat); err != nil {
 			return ChatApprovalRun{}, err
@@ -337,6 +365,16 @@ func (s *Service) PrepareChatApprovalRun(ctx context.Context, owner auth.Token, 
 // withSettingsKey sets (true) or removes (false, the omitted default) a boolean
 // key of the stored settings object, keeping every other member as it was.
 func withSettingsKey(settings json.RawMessage, key string, on bool) (json.RawMessage, error) {
+	if !on {
+		return withSettingsValue(settings, key, nil)
+	}
+	return withSettingsValue(settings, key, true)
+}
+
+// withSettingsValue sets key of the stored settings object to v, or removes it
+// for nil and for an empty string list (the omitted default), keeping every
+// other member as it was.
+func withSettingsValue(settings json.RawMessage, key string, v any) (json.RawMessage, error) {
 	obj, ok := parseJSONObject(settings)
 	if !ok {
 		obj = jsonObject{}
@@ -347,8 +385,12 @@ func withSettingsKey(settings json.RawMessage, key string, on bool) (json.RawMes
 			out = append(out, f)
 		}
 	}
-	if on {
-		out = append(out, jsonField{key: key, val: json.RawMessage("true")})
+	if list, isList := v.([]string); v != nil && (!isList || len(list) > 0) {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, jsonField{key: key, val: raw})
 	}
 	return out.marshal()
 }
@@ -455,9 +497,10 @@ func (s *Service) ChatModelSupport(ctx context.Context, owner auth.Token, settin
 // /mcp), intersected with the run-as token's set when one is set; a token with
 // mcp_access none gets nothing. It is empty, not an error, while the MCP module
 // is off or the run-as token is no longer usable, since a run would then offer
-// no tools either. Owner-scoped.
+// no tools either. Every member who may read the chat asks; the run-as token
+// counts only for its creator.
 func (s *Service) ChatMcpServers(ctx context.Context, owner auth.Token, chatID string) ([]McpServerRefDTO, error) {
-	rd, err := s.ownedChatDoc(ctx, owner, chatID)
+	rd, err := s.accessibleChatDoc(ctx, owner, chatID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -473,6 +516,9 @@ func (s *Service) ChatMcpServers(ctx context.Context, owner auth.Token, chatID s
 		RunAsTokenID string `json:"run_as_token_id"`
 	}
 	_ = json.Unmarshal(rd.doc.Settings, &settings)
+	if chatCreator(chatMetaOf(rd.row)) != owner.UserID {
+		settings.RunAsTokenID = "" // the creator's token; another member's turns run as that member
+	}
 	session := owner.ID == ""
 	servers, err := s.McpEffectiveServers(ctx, owner, session)
 	if err != nil {

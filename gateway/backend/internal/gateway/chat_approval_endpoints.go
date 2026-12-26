@@ -61,6 +61,17 @@ func (s *Server) handleChatApprovals(w http.ResponseWriter, r *http.Request, cha
 			return
 		}
 		if stored.AgentTemplateID != "" {
+			// The agent session -- and so every turn of an agent chat -- is the
+			// creator's; another member answers none of its requests.
+			acc, err := s.Portal.ChatAccess(r.Context(), token, chatID)
+			if err != nil {
+				writePortalRunError(w, err)
+				return
+			}
+			if !acc.Creator || !acc.Write {
+				writePortalRunError(w, portal.ErrPrincipalForbidden)
+				return
+			}
 			s.answerAgentApprovals(w, r, token, chatID, stored, raw)
 			return
 		}

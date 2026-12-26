@@ -47,10 +47,34 @@ func NewAPIWithTracing(base API) API {
 // keeping the disabled (default) path cheap. Set at package-init, never reassigned.
 var _APIWithTracingTracer = otel.Tracer("op-ai-gateway")
 
+func (_d *APIWithTracing) AcceptFileProjectInvite(ctx context.Context, s1 string, s2 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AcceptFileProjectInvite")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AcceptFileProjectInvite(ctx, s1, s2)
+}
+
 func (_d *APIWithTracing) ActiveAgentPresenceTimeoutSeconds(ctx context.Context) (i1 int) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ActiveAgentPresenceTimeoutSeconds")
 	defer span.End()
 	return _d.API.ActiveAgentPresenceTimeoutSeconds(ctx)
+}
+
+func (_d *APIWithTracing) AddFileProjectMember(ctx context.Context, s1 string, s2 string, s3 string, s4 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AddFileProjectMember")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AddFileProjectMember(ctx, s1, s2, s3, s4)
 }
 
 func (_d *APIWithTracing) AddGroupMembers(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (err error) {
@@ -137,6 +161,30 @@ func (_d *APIWithTracing) AddVendorAccountToResourceGroup(ctx context.Context, t
 	return _d.API.AddVendorAccountToResourceGroup(ctx, t1, s1, s2)
 }
 
+func (_d *APIWithTracing) AdminDiscardVolumeArea(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AdminDiscardVolumeArea")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AdminDiscardVolumeArea(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) AdminNewVolumeArea(ctx context.Context, principal auth.Token, srcID string, name string) (f1 store.FileArea, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AdminNewVolumeArea")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AdminNewVolumeArea(ctx, principal, srcID, name)
+}
+
 func (_d *APIWithTracing) AdminOwnerCandidates(ctx context.Context, t1 auth.Token) (aa1 []AdminOwnerCandidateDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AdminOwnerCandidates")
 	defer span.End()
@@ -147,6 +195,18 @@ func (_d *APIWithTracing) AdminOwnerCandidates(ctx context.Context, t1 auth.Toke
 		}
 	}()
 	return _d.API.AdminOwnerCandidates(ctx, t1)
+}
+
+func (_d *APIWithTracing) AdminWorkloadVolumeArea(ctx context.Context, t1 auth.Token, s1 string) (a1 AdminVolumeArea, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AdminWorkloadVolumeArea")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AdminWorkloadVolumeArea(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) AgentCertificate(ctx context.Context, s1 string) (a1 AgentCertificateDTO, err error) {
@@ -233,7 +293,7 @@ func (_d *APIWithTracing) AgentChatSettings(ctx context.Context, t1 auth.Token, 
 	return _d.API.AgentChatSettings(ctx, t1, s1)
 }
 
-func (_d *APIWithTracing) AgentInstanceEnv(ctx context.Context, a1 routing.AgentSession, s1 string, s2 string) (m1 map[string]string, err error) {
+func (_d *APIWithTracing) AgentInstanceEnv(ctx context.Context, a1 routing.AgentSession, s1 string, s2 string, ia1 []InstanceAreaDTO) (m1 map[string]string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentInstanceEnv")
 	defer span.End()
 	defer func() {
@@ -242,7 +302,7 @@ func (_d *APIWithTracing) AgentInstanceEnv(ctx context.Context, a1 routing.Agent
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.API.AgentInstanceEnv(ctx, a1, s1, s2)
+	return _d.API.AgentInstanceEnv(ctx, a1, s1, s2, ia1)
 }
 
 func (_d *APIWithTracing) AgentParentUsable(ctx context.Context, a1 routing.AgentSession) (b1 bool, err error) {
@@ -281,10 +341,46 @@ func (_d *APIWithTracing) AgentRuntimeConfig(ctx context.Context, s1 string) (a1
 	return _d.API.AgentRuntimeConfig(ctx, s1)
 }
 
+func (_d *APIWithTracing) AgentSessionAreas(ctx context.Context, a1 routing.AgentSession) (ia1 []InstanceAreaDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentSessionAreas")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AgentSessionAreas(ctx, a1)
+}
+
+func (_d *APIWithTracing) AgentSessionHasStateArea(ctx context.Context, s1 string, s2 string) (b1 bool, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentSessionHasStateArea")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AgentSessionHasStateArea(ctx, s1, s2)
+}
+
 func (_d *APIWithTracing) AgentSessionMCP(ctx context.Context, a1 routing.AgentSession) (b1 bool) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentSessionMCP")
 	defer span.End()
 	return _d.API.AgentSessionMCP(ctx, a1)
+}
+
+func (_d *APIWithTracing) AgentSessionsWithAreaKeys(ctx context.Context) (sa1 []string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentSessionsWithAreaKeys")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AgentSessionsWithAreaKeys(ctx)
 }
 
 func (_d *APIWithTracing) AgentTemplateUsable(ctx context.Context, t1 auth.Token, s1 string) (a1 routing.AgentTemplate, err error) {
@@ -393,6 +489,30 @@ func (_d *APIWithTracing) AreaAccess(ctx context.Context, s1 string) (a1 AreaAcc
 		}
 	}()
 	return _d.API.AreaAccess(ctx, s1)
+}
+
+func (_d *APIWithTracing) AreaAccessFor(ctx context.Context, a1 AreaCaller, s1 string) (a2 AreaAccess, b1 bool, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AreaAccessFor")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AreaAccessFor(ctx, a1, s1)
+}
+
+func (_d *APIWithTracing) AreaRelayTarget(ctx context.Context, s1 string, s2 string) (s3 StorageListenerTarget, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AreaRelayTarget")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AreaRelayTarget(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) AuthorizeACPTemplate(ctx context.Context, t1 auth.Token, s1 string) (a1 routing.AgentTemplate, err error) {
@@ -698,6 +818,18 @@ func (_d *APIWithTracing) CertificatesView(ctx context.Context) (ca1 []Certifica
 	return _d.API.CertificatesView(ctx)
 }
 
+func (_d *APIWithTracing) ChatAccess(ctx context.Context, t1 auth.Token, s1 string) (c2 ChatAccessDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ChatAccess")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ChatAccess(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) ChatAreaRoots(ctx context.Context, s1 string, s2 string) (aa1 []AreaRoot, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ChatAreaRoots")
 	defer span.End()
@@ -962,7 +1094,7 @@ func (_d *APIWithTracing) CreateChat(ctx context.Context, t1 auth.Token, c2 Crea
 	return _d.API.CreateChat(ctx, t1, c2)
 }
 
-func (_d *APIWithTracing) CreateChatGroup(ctx context.Context, s1 string, s2 string) (c2 ChatGroupDTO, err error) {
+func (_d *APIWithTracing) CreateChatGroup(ctx context.Context, s1 string, s2 string, s3 string, s4 string) (c2 ChatGroupDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateChatGroup")
 	defer span.End()
 	defer func() {
@@ -971,7 +1103,7 @@ func (_d *APIWithTracing) CreateChatGroup(ctx context.Context, s1 string, s2 str
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.API.CreateChatGroup(ctx, s1, s2)
+	return _d.API.CreateChatGroup(ctx, s1, s2, s3, s4)
 }
 
 func (_d *APIWithTracing) CreateCopyJobs(ctx context.Context, t1 auth.Token, s1 string, s2 string, c2 CreateCopyJobsRequest) (ca1 []CopyJobResultDTO, err error) {
@@ -984,6 +1116,18 @@ func (_d *APIWithTracing) CreateCopyJobs(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.CreateCopyJobs(ctx, t1, s1, s2, c2)
+}
+
+func (_d *APIWithTracing) CreateFileProject(ctx context.Context, s1 string, s2 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateFileProject")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateFileProject(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) CreateGatewaySetupKey(ctx context.Context, t1 auth.Token) (s1 string, s2 string, err error) {
@@ -1348,6 +1492,18 @@ func (_d *APIWithTracing) DeleteChatGroup(ctx context.Context, s1 string, s2 str
 		}
 	}()
 	return _d.API.DeleteChatGroup(ctx, s1, s2)
+}
+
+func (_d *APIWithTracing) DeleteFileProject(ctx context.Context, s1 string, s2 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteFileProject")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteFileProject(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) DeleteGitHubSource(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {
@@ -1764,6 +1920,18 @@ func (_d *APIWithTracing) EnrollGatewaySidecar(ctx context.Context, t1 auth.Toke
 	return _d.API.EnrollGatewaySidecar(ctx, t1)
 }
 
+func (_d *APIWithTracing) EnsureArea(ctx context.Context, a1 AreaCaller, s1 string, s2 string, s3 string, s4 string) (f1 store.FileArea, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.EnsureArea")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.EnsureArea(ctx, a1, s1, s2, s3, s4)
+}
+
 func (_d *APIWithTracing) EnsureUserArea(ctx context.Context, s1 string, s2 string, s3 string) (f1 store.FileArea, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.EnsureUserArea")
 	defer span.End()
@@ -1802,6 +1970,54 @@ func (_d *APIWithTracing) ExtractToSharedPackage(ctx context.Context, t1 auth.To
 		}
 	}()
 	return _d.API.ExtractToSharedPackage(ctx, t1, s1, e1)
+}
+
+func (_d *APIWithTracing) FileProjectAreas(ctx context.Context, s1 string, s2 string) (fa1 []FileProjectAreaDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileProjectAreas")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.FileProjectAreas(ctx, s1, s2)
+}
+
+func (_d *APIWithTracing) FileProjectCandidates(ctx context.Context, s1 string, s2 string, s3 string) (fa1 []FileProjectUserRefDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileProjectCandidates")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.FileProjectCandidates(ctx, s1, s2, s3)
+}
+
+func (_d *APIWithTracing) FileProjectStorageServers(ctx context.Context, s1 string, s2 string) (fa1 []FileProjectServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileProjectStorageServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.FileProjectStorageServers(ctx, s1, s2)
+}
+
+func (_d *APIWithTracing) FileRoots(ctx context.Context, s1 string, s2 string) (aa1 []AreaRoot, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.FileRoots")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.FileRoots(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) FilesModuleFlags(ctx context.Context) (f1 FilesModuleFlags, err error) {
@@ -1916,6 +2132,18 @@ func (_d *APIWithTracing) GetCoResidency(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.GetCoResidency(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) GetFileProject(ctx context.Context, s1 string, s2 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.GetFileProject")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.GetFileProject(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) GetMcpServer(ctx context.Context, t1 auth.Token, s1 string) (m1 McpServerDTO, err error) {
@@ -2104,6 +2332,18 @@ func (_d *APIWithTracing) HTTPSSwitchUnreachableApps(ctx context.Context) (ha1 [
 	return _d.API.HTTPSSwitchUnreachableApps(ctx)
 }
 
+func (_d *APIWithTracing) HandOverFileProjectsOf(ctx context.Context, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.HandOverFileProjectsOf")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.HandOverFileProjectsOf(ctx, s1)
+}
+
 func (_d *APIWithTracing) HealthCheckIntervalSeconds(ctx context.Context) (i1 int) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.HealthCheckIntervalSeconds")
 	defer span.End()
@@ -2120,6 +2360,18 @@ func (_d *APIWithTracing) InstalledPackages(ctx context.Context, t1 auth.Token, 
 		}
 	}()
 	return _d.API.InstalledPackages(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) InviteToFileProject(ctx context.Context, s1 string, s2 string, s3 string, s4 string) (f1 FileProjectInviteDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.InviteToFileProject")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.InviteToFileProject(ctx, s1, s2, s3, s4)
 }
 
 func (_d *APIWithTracing) KeptUpClusterHeads(ctx context.Context) (sa1 []string, err error) {
@@ -2192,6 +2444,30 @@ func (_d *APIWithTracing) ListFileAreasAdmin(ctx context.Context, t1 auth.Token)
 		}
 	}()
 	return _d.API.ListFileAreasAdmin(ctx, t1)
+}
+
+func (_d *APIWithTracing) ListFileProjectInvites(ctx context.Context, s1 string, s2 string) (fa1 []FileProjectInviteDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListFileProjectInvites")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListFileProjectInvites(ctx, s1, s2)
+}
+
+func (_d *APIWithTracing) ListFileProjects(ctx context.Context, s1 string) (fa1 []FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListFileProjects")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListFileProjects(ctx, s1)
 }
 
 func (_d *APIWithTracing) ListGroups(ctx context.Context, t1 auth.Token) (g1 GroupLandscapeDTO, err error) {
@@ -2276,6 +2552,18 @@ func (_d *APIWithTracing) ListMyAreas(ctx context.Context, s1 string) (ma1 []MyA
 		}
 	}()
 	return _d.API.ListMyAreas(ctx, s1)
+}
+
+func (_d *APIWithTracing) ListProjectChatGroups(ctx context.Context, s1 string, s2 string) (ca1 []ChatGroupDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListProjectChatGroups")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListProjectChatGroups(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) ListProjects(ctx context.Context, t1 auth.Token) (pa1 []ProjectDTO, err error) {
@@ -3035,6 +3323,18 @@ func (_d *APIWithTracing) OpenMcpBlob(i1 int, ba1 []byte) (ba2 []byte, err error
 	return _d.API.OpenMcpBlob(i1, ba1)
 }
 
+func (_d *APIWithTracing) PatchFileArea(ctx context.Context, t1 auth.Token, s1 string, f1 FileAreaPatch) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PatchFileArea")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PatchFileArea(ctx, t1, s1, f1)
+}
+
 func (_d *APIWithTracing) PersistOAuthClient(ctx context.Context, o1 routing.OAuthClient) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PersistOAuthClient")
 	defer span.End()
@@ -3131,6 +3431,18 @@ func (_d *APIWithTracing) ProbeEdgeTLS(ctx context.Context) (e1 EdgeProbeDTO, er
 	return _d.API.ProbeEdgeTLS(ctx)
 }
 
+func (_d *APIWithTracing) ProjectAccessLostAgentSessions(ctx context.Context) (m1 map[string]string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ProjectAccessLostAgentSessions")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ProjectAccessLostAgentSessions(ctx)
+}
+
 func (_d *APIWithTracing) ProjectCandidates(ctx context.Context, t1 auth.Token, s1 string) (ua1 []UserRefDTO, ga1 []GroupRefDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ProjectCandidates")
 	defer span.End()
@@ -3141,6 +3453,18 @@ func (_d *APIWithTracing) ProjectCandidates(ctx context.Context, t1 auth.Token, 
 		}
 	}()
 	return _d.API.ProjectCandidates(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) ProjectMemberAgentSessions(ctx context.Context, s1 string, s2 string) (sa1 []string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ProjectMemberAgentSessions")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ProjectMemberAgentSessions(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) ProjectMembersView(ctx context.Context, t1 auth.Token, s1 string) (p1 ProjectMembersDTO, err error) {
@@ -3479,6 +3803,18 @@ func (_d *APIWithTracing) ReleaseOnDemand(ctx context.Context, r1 RunContext, s1
 	return _d.API.ReleaseOnDemand(ctx, r1, s1)
 }
 
+func (_d *APIWithTracing) RemoveFileProjectMember(ctx context.Context, s1 string, s2 string, s3 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RemoveFileProjectMember")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RemoveFileProjectMember(ctx, s1, s2, s3)
+}
+
 func (_d *APIWithTracing) RemoveGroupMember(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RemoveGroupMember")
 	defer span.End()
@@ -3561,6 +3897,18 @@ func (_d *APIWithTracing) RenameChatGroup(ctx context.Context, s1 string, s2 str
 		}
 	}()
 	return _d.API.RenameChatGroup(ctx, s1, s2, s3)
+}
+
+func (_d *APIWithTracing) RenameFileProject(ctx context.Context, s1 string, s2 string, s3 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RenameFileProject")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RenameFileProject(ctx, s1, s2, s3)
 }
 
 func (_d *APIWithTracing) RenameGroup(ctx context.Context, t1 auth.Token, s1 string, s2 string) (u1 UserGroupDTO, err error) {
@@ -3904,6 +4252,18 @@ func (_d *APIWithTracing) RespondInvitation(ctx context.Context, t1 auth.Token, 
 	return _d.API.RespondInvitation(ctx, t1, s1, b1)
 }
 
+func (_d *APIWithTracing) RevokeAgentSessionAreas(ctx context.Context, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RevokeAgentSessionAreas")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RevokeAgentSessionAreas(ctx, s1)
+}
+
 func (_d *APIWithTracing) RevokeAgentToken(ctx context.Context, t1 auth.Token, s1 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RevokeAgentToken")
 	defer span.End()
@@ -3914,6 +4274,18 @@ func (_d *APIWithTracing) RevokeAgentToken(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.RevokeAgentToken(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) RevokeFileProjectInvite(ctx context.Context, s1 string, s2 string, s3 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RevokeFileProjectInvite")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RevokeFileProjectInvite(ctx, s1, s2, s3)
 }
 
 func (_d *APIWithTracing) RevokeOAuthToken(ctx context.Context, s1 string, s2 string) (err error) {
@@ -4354,6 +4726,30 @@ func (_d *APIWithTracing) SetFileAreaQuota(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.SetFileAreaQuota(ctx, t1, s1, i1)
+}
+
+func (_d *APIWithTracing) SetFileProjectMemberRole(ctx context.Context, s1 string, s2 string, s3 string, s4 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetFileProjectMemberRole")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetFileProjectMemberRole(ctx, s1, s2, s3, s4)
+}
+
+func (_d *APIWithTracing) SetFileProjectStorageServer(ctx context.Context, s1 string, s2 string, s3 string) (f1 FileProjectDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetFileProjectStorageServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetFileProjectStorageServer(ctx, s1, s2, s3)
 }
 
 func (_d *APIWithTracing) SetManagerPermissions(ctx context.Context, t1 auth.Token, s1 string, s2 string, m1 ManagerPermissions) (err error) {
@@ -5619,6 +6015,24 @@ func (_d *APIWithTracing) WorkloadContainerEnergy(ctx context.Context, t1 auth.T
 	return _d.API.WorkloadContainerEnergy(ctx, t1, s1, i1)
 }
 
+func (_d *APIWithTracing) WorkloadInstanceLost(ctx context.Context, serverID string, containerID string) (b1 bool) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadInstanceLost")
+	defer span.End()
+	return _d.API.WorkloadInstanceLost(ctx, serverID, containerID)
+}
+
+func (_d *APIWithTracing) WorkloadInstanceVolumes(ctx context.Context, containerID string, userID string, instanceKey string) (s1 string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadInstanceVolumes")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadInstanceVolumes(ctx, containerID, userID, instanceKey)
+}
+
 func (_d *APIWithTracing) WorkloadModuleEnabled(ctx context.Context) (b1 bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadModuleEnabled")
 	defer span.End()
@@ -5629,4 +6043,16 @@ func (_d *APIWithTracing) WorkloadModuleEnabled(ctx context.Context) (b1 bool, e
 		}
 	}()
 	return _d.API.WorkloadModuleEnabled(ctx)
+}
+
+func (_d *APIWithTracing) WorkloadVolumeAreas(ctx context.Context, containerID string) (va1 []VolumeAreaRef, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadVolumeAreas")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadVolumeAreas(ctx, containerID)
 }

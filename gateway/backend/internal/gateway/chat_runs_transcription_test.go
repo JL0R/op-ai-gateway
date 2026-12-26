@@ -1003,7 +1003,7 @@ func TestTranscriptionRunUserCancelStaysACancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startChatRun: %v", err)
 	}
-	if !srv.ChatRuns.cancelChat(owner.UserID, chatID) {
+	if !srv.ChatRuns.cancelChat(chatID) {
 		t.Fatal("cancelChat found no active run to cancel")
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })
@@ -1547,7 +1547,7 @@ func TestTranscriptionRunUserCancelMidStreamStaysACancel(t *testing.T) {
 		t.Fatalf("startChatRun: %v", err)
 	}
 	waitFor(t, func() bool { _, content := run.buffered(); return content == "so far" })
-	if !srv.ChatRuns.cancelChat(owner.UserID, chatID) {
+	if !srv.ChatRuns.cancelChat(chatID) {
 		t.Fatal("cancelChat found no active run to cancel")
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })

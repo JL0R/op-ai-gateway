@@ -197,6 +197,11 @@ var migrations = []migration{
 	{version: 161, name: "server_files_allowed", up: migration161Up},
 	{version: 162, name: "token_codex_image_target", up: migration162Up},
 	{version: 163, name: "token_codex_search_mode", up: migration163Up},
+	{version: 164, name: "file_projects", up: migration164Up},
+	{version: 165, name: "chats_project", up: migration165Up},
+	{version: 166, name: "agent_templates_sync", up: migration166Up},
+	{version: 167, name: "file_area_retention", up: migration167Up},
+	{version: 168, name: "workload_container_volumes", up: migration168Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7058,4 +7063,121 @@ func migration162Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // addColumnIfMissing keeps the migration re-runnable.
 func migration163Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "api_tokens", "codex_search_mode text not null default 'auto'")
+}
+
+// migration164Up adds file projects: a named workspace owned by one user and
+// shared with members who each hold the role owner, writer or reader, plus the
+// e-mail invites that are still waiting for an answer. Members and invites
+// cascade with their project and members also with their user. The project
+// names its storage server only as text (the owner's placement choice): like
+// files_default_storage_server it is re-checked when the area is used, so a
+// removed server leaves the id in place instead of blocking the delete. An
+// invite row holds the lower-cased address and no user id, so the table does
+// not record whether the address belongs to a user. These tables are separate
+// from the usage-tracking projects tables.
+func migration164Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	stmts := []string{
+		`create table if not exists file_projects (
+			id text primary key,
+			name text not null,
+			owner_user_id text not null,
+			storage_server_id text null,
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null,
+			deleted_at ` + ts + ` null
+		)`,
+		`create table if not exists file_project_members (
+			project_id text not null references file_projects(id) on delete cascade,
+			user_id text not null references users(id) on delete cascade,
+			role text not null check (role in ('owner', 'writer', 'reader')),
+			joined_at ` + ts + ` not null,
+			primary key (project_id, user_id)
+		)`,
+		`create index if not exists idx_file_project_members_user on file_project_members(user_id)`,
+		`create table if not exists file_project_invites (
+			id text primary key,
+			project_id text not null references file_projects(id) on delete cascade,
+			email_norm text not null,
+			role text not null check (role in ('writer', 'reader')),
+			token_sha256 text not null unique,
+			invited_by text not null,
+			created_at ` + ts + ` not null,
+			expires_at ` + ts + ` not null,
+			unique (project_id, email_norm)
+		)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration165Up lets a chat belong to a file project: project_id (cascading
+// with the project), shared (1 = every project member sees the chat; integer
+// boolean like pending_approval) and creator_user_id (who started a project
+// chat; text without a foreign key so a removed user does not take the chat
+// along). Every existing chat stays personal: project_id and creator_user_id
+// NULL, shared 0. addColumnIfMissing keeps the migration re-runnable.
+func migration165Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"project_id text null references file_projects(id) on delete cascade",
+		"shared integer not null default 0",
+		"creator_user_id text null",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "chats", col); err != nil {
+			return err
+		}
+	}
+	return execTx(ctx, tx, dl, `create index if not exists idx_chats_project_updated on chats(project_id, updated_at)`)
+}
+
+// migration166Up gives an agent template the settings of its sessions' area
+// working copies (live-synced into the session's container): sync_mode
+// (auto, live, interval or start_end), sync_interval_seconds (the interval
+// mode's period), workspace_uid and workspace_gid (the owner of the working
+// trees in the container) and state_dir (the absolute container path the
+// agent keeps its own state in; empty = none). Existing templates get the
+// defaults. addColumnIfMissing keeps the migration re-runnable.
+func migration166Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"sync_mode text not null default 'auto'",
+		"sync_interval_seconds integer not null default 30",
+		"workspace_uid integer not null default 1000",
+		"workspace_gid integer not null default 1000",
+		"state_dir text not null default ''",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "agent_templates", col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration167Up gives a file area its own retention: retention_all_seconds
+// (keep every state this long), retention_hourly_seconds (then one state per
+// hour back this far) and retention_daily_seconds (then one per day back this
+// far). NULL means the default (24 h, 7 d, 30 d), so existing areas keep it.
+// addColumnIfMissing keeps the migration re-runnable.
+func migration167Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"retention_all_seconds bigint null",
+		"retention_hourly_seconds bigint null",
+		"retention_daily_seconds bigint null",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "file_areas", col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration168Up gives a workload container definition its persistent
+// volumes (spec §6.6): volumes, the JSON array of {name, mount_path, pause,
+// pre_snapshot, sync_interval_seconds}. Existing definitions get the empty
+// array. addColumnIfMissing keeps the migration re-runnable.
+func migration168Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "workload_containers", "volumes text not null default '[]'")
 }

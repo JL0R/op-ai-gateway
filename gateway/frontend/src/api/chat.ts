@@ -15,6 +15,19 @@ export type ChatSummary = {
   // True while the chat's last answer waits for the user to approve tool calls (the chat
   // list's badge). Omitted by a client-side summary built from a save or create response.
   pending_approval?: boolean;
+  // Project chats (phase 3). project_id names the file project of a project chat (absent for
+  // a personal chat); shared is true when every member of the project reads along; can_write
+  // is false for a project reader, who may only read (absent: a personal chat, always
+  // writable). creator_name is the creator's display name ('' for a personal chat and for a
+  // creator who has left the project, which former_member then flags). The summary of a
+  // save or create response carries only the first three and is_creator.
+  project_id?: string;
+  shared?: boolean;
+  can_write?: boolean;
+  // Whether the caller created the chat: only the creator deletes a project chat.
+  is_creator?: boolean;
+  creator_name?: string;
+  former_member?: boolean;
 };
 
 export type Chat = ChatSummary & { content: unknown };
@@ -230,8 +243,12 @@ export type ChatSettings = {
   mcp_server_ids?: string[];
   // The chat's "always allow": every tool call runs without asking. SERVER-OWNED: the run
   // body omits it unless the user toggled it (the stored value is kept), and the approval
-  // answer's always_allow_chat sets it too. Stored only when on.
+  // answer's always_allow_chat sets it too. Stored only when on, and only in a personal chat: in a
+  // project chat the value a save or run body names is the saving member's own choice.
   tools_always_allow?: boolean;
+  // A project chat's always-allow: the members who allowed it for their own turns. SERVER-OWNED (a
+  // save cannot change it but for the saver, through tools_always_allow); see alwaysAllowFor.
+  tools_always_allow_users?: string[];
 };
 
 // The full opaque content document the frontend stores per chat. Messages are
@@ -249,6 +266,26 @@ export type ChatContentDoc = {
 // approve; the answer to them (postApprovals) starts a continuation run.
 export type ChatRunStatus =
   'running' | 'completed' | 'error' | 'canceled' | 'interrupted' | 'awaiting_approval';
+// The sync state of one file root of an agent chat's live instance (GET
+// /api/portal/chats/{id}/sync, chatSyncState in agent_chat_endpoints.go): its sync mode, whether
+// the instance reaches the storage server directly or through the gateway's relay, the round
+// trip in ms, the local changes not pushed yet, the last push and pull, the conflict copies made,
+// whether sync is paused, and the last error code ("" when none). The session's state area has
+// kind "state" and no root; it is listed only while it has a problem or is paused.
+export type ChatSyncState = {
+  root: string;
+  kind?: string;
+  mode: string;
+  path: string;
+  rtt_ms: number;
+  pending_local: number;
+  last_push: string | null;
+  last_pull: string | null;
+  conflicts: number;
+  paused: boolean;
+  error: string;
+};
+
 export type ActiveChatRun = {
   chat_id: string;
   run_id: string;
@@ -360,14 +397,24 @@ export function chatApi(fetcher: Fetcher) {
     // list is ordered newest-updated first; content is decrypted only on the
     // single-chat GET. Mirrors the token/preferences method shapes.
     chats: () => request<ChatListResponse>(fetcher, '/api/portal/chats'),
-    createChat: (body: { title?: string; content?: unknown }) =>
-      request<Chat>(fetcher, '/api/portal/chats', { method: 'POST', body }),
+    // project_id makes it a chat of that file project (the caller must be a writer or the
+    // owner); shared lets every member of the project read along.
+    createChat: (body: {
+      title?: string;
+      content?: unknown;
+      project_id?: string;
+      shared?: boolean;
+    }) => request<Chat>(fetcher, '/api/portal/chats', { method: 'POST', body }),
     chat: (id: string) => request<Chat>(fetcher, `/api/portal/chats/${encodeURIComponent(id)}`),
     // `content` is OPTIONAL: the backend's PUT keeps the stored content when
     // the body carries no `content` key, so a title-only rename (renameChat,
     // ChatStore.tsx) writes just `{ title }`: it never uploads the local
     // transcript, and never overwrites the chat with it.
-    saveChat: (id: string, body: { title: string; content?: unknown }) =>
+    //
+    // base_updated_at (RFC 3339) is the updated_at the saver loaded. A save of a SHARED chat
+    // needs it to be the stored one, else 409 chat.stale (another member saved or a run
+    // committed since): the caller reloads the chat.
+    saveChat: (id: string, body: { title: string; content?: unknown; base_updated_at?: string }) =>
       request<Chat>(fetcher, `/api/portal/chats/${encodeURIComponent(id)}`, {
         method: 'PUT',
         body,
@@ -376,7 +423,10 @@ export function chatApi(fetcher: Fetcher) {
     // (ChatStoreProvider): keepalive lets the PUT survive page unload, which
     // request()'s await+parse-response would defeat. Errors are swallowed --
     // the debounce/stream-end save via saveChat remains the primary path.
-    saveChatKeepalive: (id: string, body: { title: string; content: unknown }): void => {
+    saveChatKeepalive: (
+      id: string,
+      body: { title: string; content: unknown; base_updated_at?: string },
+    ): void => {
       void fetcher(`/api/portal/chats/${encodeURIComponent(id)}`, {
         method: 'PUT',
         keepalive: true,
@@ -462,5 +512,12 @@ export function chatApi(fetcher: Fetcher) {
       ).then((r) => r.data),
     activeChatRuns: () =>
       request<{ data: ActiveChatRun[] }>(fetcher, '/api/portal/chats/runs/active'),
+    // The sync state per file root of the agent chat's live instance; empty when the chat has no
+    // live session or its instance cannot be asked. Any reader of the chat may call it.
+    chatSync: (chatId: string) =>
+      request<{ data: ChatSyncState[] }>(
+        fetcher,
+        `/api/portal/chats/${encodeURIComponent(chatId)}/sync`,
+      ).then((r) => r.data),
   };
 }

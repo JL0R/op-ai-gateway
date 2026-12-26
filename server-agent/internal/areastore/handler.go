@@ -231,6 +231,14 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET "+a+"/checkpoints/latest", s.route(accessRO, s.handleCheckpointGet))
 	mux.HandleFunc("POST "+a+"/compact", s.route(accessAdmin, s.handleCompact))
 	mux.HandleFunc("GET "+a+"/usage", s.route(accessRO, s.handleUsage))
+	mux.HandleFunc("POST "+a+"/lease/acquire", s.route(accessRW, s.handleLeaseAcquire))
+	mux.HandleFunc("POST "+a+"/lease/renew", s.route(accessRW, s.handleLeaseRenew))
+	mux.HandleFunc("POST "+a+"/lease/release", s.route(accessRW, s.handleLeaseRelease))
+	mux.HandleFunc("POST "+a+"/lease/break", s.route(accessAdmin, s.handleLeaseBreak))
+	mux.HandleFunc("GET "+a+"/lease", s.route(accessRO, s.handleLease))
+	mux.HandleFunc("POST "+a+"/snapshots", s.route(accessRW, s.handleSnapshotPut))
+	mux.HandleFunc("GET "+a+"/snapshots", s.route(accessRO, s.handleSnapshots))
+	mux.HandleFunc("DELETE "+a+"/snapshots/{seq}", s.route(accessAdmin, s.handleSnapshotDelete))
 	mux.HandleFunc("DELETE "+a, s.route(accessAdmin, s.handlePurge))
 	const catchAll = "/v1/areas/"
 	mux.HandleFunc(catchAll, func(w http.ResponseWriter, r *http.Request) {
@@ -373,6 +381,12 @@ func codeFor(err error) string {
 		return codeDropHead
 	case errors.Is(err, ErrConflict):
 		return codeConflict
+	case errors.Is(err, ErrFenced):
+		return codeFenced
+	case errors.Is(err, ErrSnapshotLimit):
+		return codeSnapshotLimit
+	case errors.Is(err, ErrMarksChanged):
+		return codeMarksChanged
 	case errors.Is(err, ErrCorrupt), errors.Is(err, ErrJournalFailed):
 		return codeCorrupt
 	case errors.Is(err, ErrClosed):
@@ -423,7 +437,20 @@ func body(w http.ResponseWriter, r *http.Request, limit int64) io.Reader {
 // decode reads a JSON body of at most limit bytes into v; on failure it has
 // answered (413 for an oversized body, else 400) and reports false.
 func (s *Service) decode(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
+	return s.decodeBody(w, r, limit, v, false)
+}
+
+// decodeOptional is decode for a body that may be absent: an empty one (of
+// any announced length, chunked included) leaves v as it is.
+func (s *Service) decodeOptional(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
+	return s.decodeBody(w, r, limit, v, true)
+}
+
+func (s *Service) decodeBody(w http.ResponseWriter, r *http.Request, limit int64, v any, optional bool) bool {
 	if err := json.NewDecoder(body(w, r, limit)).Decode(v); err != nil {
+		if optional && errors.Is(err, io.EOF) {
+			return true
+		}
 		var tooBig *http.MaxBytesError
 		switch {
 		case errors.As(err, &tooBig):
@@ -708,8 +735,11 @@ func (s *Service) handleChunkDelete(w http.ResponseWriter, r *http.Request, c *c
 
 // --- journal ---
 
+// appendRequest is an append's body. Epoch is the writer's fencing epoch;
+// only an exclusive area checks it (0 or absent elsewhere, as before).
 type appendRequest struct {
 	Entries []Entry `json:"entries"`
+	Epoch   uint64  `json:"epoch"`
 }
 
 func (s *Service) handleAppend(w http.ResponseWriter, r *http.Request, c *call) {
@@ -727,7 +757,16 @@ func (s *Service) handleAppend(w http.ResponseWriter, r *http.Request, c *call) 
 			return
 		}
 	}
-	rec, conflicts, err := c.st.Append(req.Entries)
+	var (
+		rec       Record
+		conflicts []Conflict
+		err       error
+	)
+	if c.grant.exclusive {
+		rec, conflicts, err = c.st.AppendFenced(req.Entries, req.Epoch)
+	} else {
+		rec, conflicts, err = c.st.Append(req.Entries)
+	}
 	if errors.Is(err, ErrConflict) {
 		writeJSON(w, http.StatusConflict, map[string]any{"code": codeConflict, "conflicts": conflicts})
 		return
@@ -875,7 +914,34 @@ func (s *Service) handleCheckpointPut(w http.ResponseWriter, r *http.Request, c 
 	if c.key.access >= accessAdmin {
 		quota = 0
 	}
-	if err := c.st.PutCheckpoint(seq, body(w, r, size), size, quota); err != nil {
+	// On an exclusive area a rw key needs the current lease's epoch
+	// (?epoch=), like an append: a fenced former holder must not replace
+	// the state readers load. The admin key (the gateway's compaction) is
+	// not fenced.
+	var cond checkpointCond
+	if c.grant.exclusive && c.key.access < accessAdmin {
+		epoch, ok := uintParam(r, "epoch")
+		if !ok {
+			writeError(w, codeInvalidRequest)
+			return
+		}
+		cond.epoch = &epoch
+	}
+	// The gateway's compaction of an exclusive area sends the marks
+	// generation and head it planned at (?marks_generation=&planned_head=):
+	// a mark below that head put or promoted since may need a state below
+	// the new checkpoint.
+	q := r.URL.Query()
+	if q.Has("marks_generation") || q.Has("planned_head") {
+		gen, gerr := strconv.ParseUint(q.Get("marks_generation"), 10, 64)
+		head, herr := strconv.ParseUint(q.Get("planned_head"), 10, 64)
+		if gerr != nil || herr != nil {
+			writeError(w, codeInvalidRequest)
+			return
+		}
+		cond.marks = &MarksPlan{Generation: gen, PlannedHead: head}
+	}
+	if err := c.st.putCheckpoint(seq, body(w, r, size), size, quota, cond); err != nil {
 		s.fail(w, c.areaID, err)
 		return
 	}
@@ -901,9 +967,15 @@ func (s *Service) handleCheckpointGet(w http.ResponseWriter, r *http.Request, c 
 	copyWithDeadline(w, f)
 }
 
+// compactRequest is a compaction. MarksGeneration and PlannedHead, set
+// together, are the marks generation and the head the compaction was
+// planned at (409 area.marks_changed once a mark below that head was put,
+// re-put or promoted since).
 type compactRequest struct {
 	TruncateThroughSeq uint64     `json:"truncate_through_seq"`
 	Drop               []EntryRef `json:"drop"`
+	MarksGeneration    *uint64    `json:"marks_generation,omitempty"`
+	PlannedHead        *uint64    `json:"planned_head,omitempty"`
 }
 
 func (s *Service) handleCompact(w http.ResponseWriter, r *http.Request, c *call) {
@@ -911,7 +983,17 @@ func (s *Service) handleCompact(w http.ResponseWriter, r *http.Request, c *call)
 	if !s.decode(w, r, maxCompactBody, &req) {
 		return
 	}
-	if err := c.st.Compact(req.TruncateThroughSeq, req.Drop); err != nil {
+	if (req.MarksGeneration == nil) != (req.PlannedHead == nil) {
+		writeError(w, codeInvalidRequest)
+		return
+	}
+	var err error
+	if req.MarksGeneration != nil {
+		err = c.st.CompactAtMarks(req.TruncateThroughSeq, req.Drop, MarksPlan{Generation: *req.MarksGeneration, PlannedHead: *req.PlannedHead})
+	} else {
+		err = c.st.Compact(req.TruncateThroughSeq, req.Drop)
+	}
+	if err != nil {
 		s.fail(w, c.areaID, err)
 		return
 	}

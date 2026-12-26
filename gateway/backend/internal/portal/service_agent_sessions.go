@@ -41,6 +41,9 @@ const (
 	EnvGitRef           = "OP_GIT_REF"
 	EnvSessionID        = "OP_SESSION_ID"
 	EnvInitialAgentMode = "INITIAL_AGENT_MODE"
+	// EnvWorkspaceDir is where the instance sees its live-synced areas
+	// (AgentWorkspaceDir), set only when it gets areas.
+	EnvWorkspaceDir = "OP_WORKSPACE_DIR"
 	// EnvCodexConfig is codex-acp's JSON config merged into the Codex session config.
 	EnvCodexConfig = "CODEX_CONFIG"
 )
@@ -301,12 +304,14 @@ func (s *Service) AgentSessionMCP(ctx context.Context, sess routing.AgentSession
 // 3): the released vault entries under their release_env names (each release
 // logged), then the gateway-owned values, which win: OP_GATEWAY_URL,
 // OP_RUN_TOKEN, OP_SESSION_ID, OP_GIT_URL (the git broker URL of the session's
-// repository) and OP_GIT_REF when the session has a repository, and
-// INITIAL_AGENT_MODE, and CODEX_CONFIG (only when the parent token has MCP access): the
+// repository) and OP_GIT_REF when the session has a repository,
+// OP_WORKSPACE_DIR=/workspace when the instance gets areas (see
+// AgentSessionAreas) and, with a repository and a writable owner all root,
+// OP_REPO_DIR, OP_WORKTREE_DIR and OP_BRANCH (agentRepoEnv), INITIAL_AGENT_MODE, and CODEX_CONFIG (only when the parent token has MCP access): the
 // gateway MCP server with its tool timeout, merged into a CODEX_CONFIG object a released
 // entry set (mergeGatewayMCPConfig). The values travel to the router only; nothing here is
 // logged or stored.
-func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSession, runToken, publicBase string) (map[string]string, error) {
+func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSession, runToken, publicBase string, areas []InstanceAreaDTO) (map[string]string, error) {
 	env, err := s.ReleaseEnv(ctx, sess)
 	if err != nil {
 		return nil, err
@@ -327,6 +332,12 @@ func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSessio
 		env[EnvGitURL] = base + "/git/" + u.Hostname() + "/" + strings.TrimPrefix(u.EscapedPath(), "/")
 		env[EnvGitRef] = sess.RepoRef
 	}
+	if len(areas) > 0 {
+		env[EnvWorkspaceDir] = AgentWorkspaceDir
+		for k, v := range agentRepoEnv(sess.ID, sess.RepoURL, areas) {
+			env[k] = v
+		}
+	}
 	mode := tpl.InitialMode
 	if mode == "" {
 		mode = defaultAgentInitialMode
@@ -336,6 +347,68 @@ func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSessio
 		env[EnvCodexConfig] = mergeGatewayMCPConfig(env[EnvCodexConfig], base+"/mcp")
 	}
 	return env, nil
+}
+
+// Variables that place the session's repository inside the owner's area (agentRepoEnv).
+const (
+	EnvRepoDir     = "OP_REPO_DIR"
+	EnvWorktreeDir = "OP_WORKTREE_DIR"
+	EnvBranch      = "OP_BRANCH"
+)
+
+// agentRepoEnv places the session's repository in the shared area: one clone under
+// /workspace<owner all root>/repos/<name> (owner all root: /project/<name> for a
+// project chat, /me otherwise) and one worktree and branch per session. It answers nil
+// (the old clone path) unless the session has a repository and the owner all root is
+// among the areas and writable for the session. A project chat is recognized by its
+// /project/<name>/chat root.
+func agentRepoEnv(sessionID, repoURL string, areas []InstanceAreaDTO) map[string]string {
+	if repoURL == "" || sessionID == "" {
+		return nil
+	}
+	ownerRoot := "/me"
+	for _, a := range areas {
+		if strings.HasPrefix(a.Root, "/project/") && strings.HasSuffix(a.Root, "/chat") && strings.Count(a.Root, "/") == 3 {
+			ownerRoot = strings.TrimSuffix(a.Root, "/chat")
+			break
+		}
+	}
+	writable := false
+	for _, a := range areas {
+		if a.Root == ownerRoot && a.Access == "rw" {
+			writable = true
+		}
+	}
+	if !writable {
+		return nil
+	}
+	repoDir := AgentWorkspaceDir + ownerRoot + "/repos/" + repoDirName(repoURL)
+	return map[string]string{
+		EnvRepoDir:     repoDir,
+		EnvWorktreeDir: repoDir + "/.worktrees/" + sessionID,
+		EnvBranch:      "op/" + sessionID,
+	}
+}
+
+// repoDirName is the directory name of a repository URL: its last path segment without
+// credentials, query and ".git", as one safe path segment. It is never empty, "." or "..".
+func repoDirName(repoURL string) string {
+	path := repoURL
+	if u, err := url.Parse(repoURL); err == nil {
+		path = u.Path
+	} else {
+		path, _, _ = strings.Cut(path, "?")
+		path, _, _ = strings.Cut(path, "#")
+	}
+	path = strings.TrimRight(path, "/")
+	if i := strings.LastIndex(path, "/"); i >= 0 {
+		path = path[i+1:]
+	}
+	path = strings.TrimSuffix(path, ".git")
+	if t := strings.Trim(path, "."); t == "" {
+		return "repo"
+	}
+	return safeGroupPathName(path)
 }
 
 // mergeGatewayMCPConfig puts the gateway MCP server into a CODEX_CONFIG document: its URL,

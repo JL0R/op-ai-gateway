@@ -98,7 +98,7 @@ func TestVoiceStopRunArbitratesWithCommit(t *testing.T) {
 		if run.claimCommit() {
 			t.Fatal("after stop cancelled the run it must NOT be able to claim its commit")
 		}
-		if reg.Get("usr_a", "chat_a") != nil {
+		if reg.Get("chat_a") != nil {
 			t.Fatal("stop must free the chat slot when it cancels the run")
 		}
 	})
@@ -115,7 +115,7 @@ func TestVoiceStopRunArbitratesWithCommit(t *testing.T) {
 		if m.stopRun() {
 			t.Fatal("stopRun must NOT report a cancel for a run that already won its commit")
 		}
-		if reg.Get("usr_b", "chat_b") != run {
+		if reg.Get("chat_b") != run {
 			t.Fatal("stop must not remove a committing run from the registry: it retires itself")
 		}
 	})
@@ -260,7 +260,7 @@ func TestVoiceStopLosingCommitRaceDoesNotStrandSlot(t *testing.T) {
 	// Release the commit; it completes and the run retires itself, freeing the slot (not stranded).
 	close(slow.release)
 	deadline := time.Now().Add(10 * time.Second)
-	for h.srv.ChatRuns.Get("usr_dev", h.chatID) != nil {
+	for h.srv.ChatRuns.Get(h.chatID) != nil {
 		if time.Now().After(deadline) {
 			t.Fatal("the committing run never retired: the chat slot is stranded")
 		}

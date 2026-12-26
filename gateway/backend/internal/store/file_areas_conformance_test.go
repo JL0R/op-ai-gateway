@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"op-ai-gateway/internal/routing"
 	"reflect"
 	"testing"
@@ -19,14 +20,19 @@ type fileAreaStore interface {
 	FileAreaByID(ctx context.Context, id string) (FileArea, error)
 	LiveFileAreaFor(ctx context.Context, ownerKind, ownerID, scope, scopeRef string) (FileArea, error)
 	FileAreasByOwner(ctx context.Context, ownerKind, ownerID string) ([]FileArea, error)
+	FileAreasByOwnerTree(ctx context.Context, ownerKind, ownerID string) ([]FileArea, error)
 	FileAreasOnServer(ctx context.Context, serverID string) ([]FileArea, error)
 	AllFileAreas(ctx context.Context) ([]FileArea, error)
 	UpdateFileAreaQuota(ctx context.Context, id string, quota int64) error
+	UpdateFileAreaSettings(ctx context.Context, id string, c FileAreaSettings) error
 	RecordFileAreaUsage(ctx context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error
 	MarkFileAreaCompacted(ctx context.Context, id string, at time.Time) error
 	SoftDeleteFileArea(ctx context.Context, id string, at time.Time) error
 	DeleteFileArea(ctx context.Context, id string) error
 	FileAreaSecrets(ctx context.Context, areaID string) ([]FileAreaSecret, error)
+	PutFileAreaSecret(ctx context.Context, sec FileAreaSecret) error
+	DeleteFileAreaSecretsByPrincipal(ctx context.Context, principal string) ([]string, error)
+	FileAreaSecretPrincipals(ctx context.Context, prefix string) ([]string, error)
 }
 
 var (
@@ -52,6 +58,7 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 
 	a1, sec1 := testFileArea("far_1", "u1", now)
+	a1.RetentionAllSeconds, a1.RetentionHourlySeconds, a1.RetentionDailySeconds = int64p(3600), int64p(7200), int64p(10800)
 	if err := s.CreateFileArea(ctx, a1, sec1); err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -101,7 +108,57 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 		got.UsageAt == nil || !got.UsageAt.Equal(at) || got.LastCompactedAt == nil || !got.LastCompactedAt.Equal(at) {
 		t.Fatalf("after updates = %+v", got)
 	}
+	// Settings: the retention alone leaves the quota; every band set, then
+	// back to the defaults (NULL); quota and retention in one change.
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{Retention: &FileAreaRetentionBands{
+		AllSeconds: int64p(60), HourlySeconds: int64p(0),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.FileAreaByID(ctx, "far_1")
+	if got.RetentionAllSeconds == nil || *got.RetentionAllSeconds != 60 || got.RetentionHourlySeconds == nil ||
+		*got.RetentionHourlySeconds != 0 || got.RetentionDailySeconds != nil || got.QuotaBytes != 5000 {
+		t.Fatalf("retention after update = %v %v %v, quota %d", got.RetentionAllSeconds, got.RetentionHourlySeconds, got.RetentionDailySeconds, got.QuotaBytes)
+	}
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{QuotaBytes: int64p(7000)}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = s.FileAreaByID(ctx, "far_1"); got.QuotaBytes != 7000 || got.RetentionAllSeconds == nil || *got.RetentionAllSeconds != 60 {
+		t.Fatalf("a quota change touched the retention: %+v", got)
+	}
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{QuotaBytes: int64p(5000), Retention: &FileAreaRetentionBands{}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = s.FileAreaByID(ctx, "far_1"); got.RetentionAllSeconds != nil || got.RetentionHourlySeconds != nil || got.RetentionDailySeconds != nil || got.QuotaBytes != 5000 {
+		t.Fatalf("retention after reset = %v %v %v, quota %d", got.RetentionAllSeconds, got.RetentionHourlySeconds, got.RetentionDailySeconds, got.QuotaBytes)
+	}
+	// A change computed from settings that changed since is refused and
+	// stores nothing; computed from the current ones it is stored.
+	cur, _ := s.FileAreaByID(ctx, "far_1")
+	stale := FileAreaSettingsOf(cur)
+	stale.Retention.DailySeconds = int64p(90 * 86400)
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{QuotaBytes: int64p(1), Expect: &stale}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("change from stale settings = %v, want ErrConflict", err)
+	}
+	if got, _ = s.FileAreaByID(ctx, "far_1"); got.QuotaBytes != 5000 {
+		t.Fatalf("a refused change stored the quota %d", got.QuotaBytes)
+	}
+	fresh := FileAreaSettingsOf(cur)
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{
+		Retention: &FileAreaRetentionBands{AllSeconds: int64p(0)}, Expect: &fresh,
+	}); err != nil {
+		t.Fatalf("change from the current settings: %v", err)
+	}
+	withZero := FileAreaSettingsOf(cur)
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{QuotaBytes: int64p(1), Expect: &withZero}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("a NULL band compared equal to 0: %v", err)
+	}
+	if err := s.UpdateFileAreaSettings(ctx, "far_1", FileAreaSettings{Retention: &FileAreaRetentionBands{}}); err != nil {
+		t.Fatal(err)
+	}
 	for name, err := range map[string]error{
+		"settings":  s.UpdateFileAreaSettings(ctx, "far_nope", FileAreaSettings{}),
+		"expecting": s.UpdateFileAreaSettings(ctx, "far_nope", FileAreaSettings{Expect: &fresh}),
 		"quota":     s.UpdateFileAreaQuota(ctx, "far_nope", 1),
 		"usage":     s.RecordFileAreaUsage(ctx, "far_nope", 1, 1, 1, at),
 		"compacted": s.MarkFileAreaCompacted(ctx, "far_nope", at),
@@ -145,6 +202,28 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 		t.Fatalf("AllFileAreas = %+v", all)
 	}
 
+	runFileAreaSecretConformance(t, s, now)
+
+	// The owner tree is the owner and the owners below it ("<id>/..."),
+	// live only; an underscore is no wildcard and a longer id no child.
+	for i, owner := range []string{"c_1", "c_1/u_1", "c_1/u_2", "c_10", "cx1/u", "c_1x/u"} {
+		a, sec := testFileArea(fmt.Sprintf("far_t%d", i), owner, now)
+		a.OwnerKind, a.Scope, a.ScopeRef = "workload", "volume", "data"
+		if err := s.CreateFileArea(ctx, a, sec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SoftDeleteFileArea(ctx, "far_t2", now); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := s.FileAreasByOwnerTree(ctx, "workload", "c_1")
+	if err != nil || len(tree) != 2 || tree[0].ID != "far_t0" || tree[1].ID != "far_t1" {
+		t.Fatalf("FileAreasByOwnerTree = %+v, %v; want far_t0 and far_t1", tree, err)
+	}
+	if tree, err := s.FileAreasByOwnerTree(ctx, "user", "c_1"); err != nil || tree == nil || len(tree) != 0 {
+		t.Fatalf("FileAreasByOwnerTree of another kind = %#v, %v; want empty non-nil", tree, err)
+	}
+
 	// Delete drops the row and its secret.
 	if err := s.DeleteFileArea(ctx, "far_1"); err != nil {
 		t.Fatal(err)
@@ -157,6 +236,78 @@ func runFileAreaConformance(t *testing.T, s fileAreaStore) {
 	}
 	if secs, _ := s.FileAreaSecrets(ctx, "far_2"); len(secs) != 1 {
 		t.Fatalf("far_2 lost its secret: %+v", secs)
+	}
+}
+
+// runFileAreaSecretConformance checks the per-principal secrets of far_1 and
+// far_2 (both present, far_1 soft-deleted): a put adds or replaces one principal's row, and deleting
+// by principal removes that principal's rows on every area, naming the areas,
+// and leaves them as they were before.
+func runFileAreaSecretConformance(t *testing.T, s fileAreaStore, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	const principal = "agent_session:ags_1"
+	put := func(area, access, sha string) {
+		t.Helper()
+		if err := s.PutFileAreaSecret(ctx, FileAreaSecret{
+			AreaID: area, Principal: principal, Access: access, SecretSealed: "enc:" + sha, SecretSHA256: sha, CreatedAt: now,
+		}); err != nil {
+			t.Fatalf("put %s: %v", area, err)
+		}
+	}
+	before1, _ := s.FileAreaSecrets(ctx, "far_1")
+	before2, _ := s.FileAreaSecrets(ctx, "far_2")
+	put("far_1", "rw", "sha-a")
+	put("far_2", "ro", "sha-b")
+	put("far_1", "ro", "sha-c") // replaces the first
+	secs, err := s.FileAreaSecrets(ctx, "far_1")
+	if err != nil || len(secs) != len(before1)+1 {
+		t.Fatalf("far_1 secrets after put = %+v, %v", secs, err)
+	}
+	var got FileAreaSecret
+	for _, sec := range secs {
+		if sec.Principal == principal {
+			got = sec
+		}
+	}
+	want := FileAreaSecret{AreaID: "far_1", Principal: principal, Access: "ro", SecretSealed: "enc:sha-c", SecretSHA256: "sha-c", CreatedAt: now}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("replaced secret = %+v, want %+v", got, want)
+	}
+	if err := s.PutFileAreaSecret(ctx, FileAreaSecret{AreaID: "far_missing", Principal: principal, Access: "rw", SecretSealed: "x", SecretSHA256: "x", CreatedAt: now}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("put on an unknown area = %v, want ErrNotFound", err)
+	}
+	other := FileAreaSecret{AreaID: "far_2", Principal: "agent_session:ags_0", Access: "rw", SecretSealed: "x", SecretSHA256: "sha-o", CreatedAt: now}
+	if err := s.PutFileAreaSecret(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	// "agentXsession:" would match a LIKE pattern built from the prefix ("_" is a wildcard).
+	lookalike := FileAreaSecret{AreaID: "far_2", Principal: "agentXsession:ags_9", Access: "rw", SecretSealed: "x", SecretSHA256: "sha-l", CreatedAt: now}
+	if err := s.PutFileAreaSecret(ctx, lookalike); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.FileAreaSecretPrincipals(ctx, "agent_session:"); err != nil || !reflect.DeepEqual(got, []string{"agent_session:ags_0", principal}) {
+		t.Fatalf("FileAreaSecretPrincipals = %v, %v", got, err)
+	}
+	for _, p := range []string{other.Principal, lookalike.Principal} {
+		if _, err := s.DeleteFileAreaSecretsByPrincipal(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := s.FileAreaSecretPrincipals(ctx, "nobody:"); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("FileAreaSecretPrincipals of an unused prefix = %#v, %v; want an empty list", got, err)
+	}
+	ids, err := s.DeleteFileAreaSecretsByPrincipal(ctx, principal)
+	if err != nil || !reflect.DeepEqual(ids, []string{"far_1", "far_2"}) {
+		t.Fatalf("DeleteFileAreaSecretsByPrincipal = %v, %v", ids, err)
+	}
+	after1, _ := s.FileAreaSecrets(ctx, "far_1")
+	after2, _ := s.FileAreaSecrets(ctx, "far_2")
+	if !reflect.DeepEqual(after1, before1) || !reflect.DeepEqual(after2, before2) {
+		t.Fatalf("secrets after the delete = %+v / %+v, want %+v / %+v", after1, after2, before1, before2)
+	}
+	if ids, err := s.DeleteFileAreaSecretsByPrincipal(ctx, principal); err != nil || ids == nil || len(ids) != 0 {
+		t.Fatalf("second delete = %#v, %v; want an empty list", ids, err)
 	}
 }
 
@@ -180,3 +331,5 @@ func TestFileAreaStoreConformance(t *testing.T) {
 		}
 	})
 }
+
+func int64p(v int64) *int64 { return &v }

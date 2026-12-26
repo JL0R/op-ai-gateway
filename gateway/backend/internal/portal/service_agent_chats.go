@@ -22,11 +22,11 @@ import (
 // maxAgentChatTitleRunes is how much of a task prompt names its chat.
 const maxAgentChatTitleRunes = 40
 
-// AgentChatSettings returns the stored settings of an owned chat; the agent
+// AgentChatSettings returns the stored settings of a chat the caller may read; the agent
 // fields tell an agent chat (AgentTemplateID) and its session. A chat without
 // settings answers the zero value.
 func (s *Service) AgentChatSettings(ctx context.Context, owner auth.Token, chatID string) (ChatRunSettings, error) {
-	_, doc, err := s.ownedAgentChatDoc(ctx, owner, chatID)
+	_, doc, err := s.readableAgentChatDoc(ctx, owner, chatID)
 	if err != nil {
 		return ChatRunSettings{}, err
 	}
@@ -46,13 +46,20 @@ func agentChatSettings(in ChatRunSettings) ChatRunSettings {
 	}
 }
 
-// BindAgentChat stores the settings of a session start in an owned chat. A
+// BindAgentChat stores the settings of a session start in a chat its creator
+// may write (another member is ErrChatAgentCreatorOnly). A
 // chat that already held another session and has messages gets a divider
 // message first: the new session does not know the old history.
 func (s *Service) BindAgentChat(ctx context.Context, owner auth.Token, chatID string, settings ChatRunSettings) error {
-	row, doc, err := s.ownedAgentChatDoc(ctx, owner, chatID)
+	row, doc, err := s.readableAgentChatDoc(ctx, owner, chatID)
 	if err != nil {
 		return err
+	}
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), true); err != nil {
+		return err
+	}
+	if chatCreator(chatMetaOf(row)) != owner.UserID {
+		return ErrChatAgentCreatorOnly
 	}
 	var prev struct {
 		AgentSessionID string `json:"agent_session_id"`
@@ -102,13 +109,15 @@ func agentChatTitle(prompt string) string {
 	return text
 }
 
-func (s *Service) ownedAgentChatDoc(ctx context.Context, owner auth.Token, chatID string) (store.ChatRow, acphub.ChatDoc, error) {
+// readableAgentChatDoc loads and opens a chat the caller may read
+// (chatAccess): every member of a shared project chat reads its settings.
+func (s *Service) readableAgentChatDoc(ctx context.Context, owner auth.Token, chatID string) (store.ChatRow, acphub.ChatDoc, error) {
 	row, err := s.chats.ChatByID(ctx, chatID)
 	if err != nil {
 		return store.ChatRow{}, acphub.ChatDoc{}, err
 	}
-	if row.UserID != owner.UserID {
-		return store.ChatRow{}, acphub.ChatDoc{}, ErrChatNotFound
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), false); err != nil {
+		return store.ChatRow{}, acphub.ChatDoc{}, err
 	}
 	doc, err := s.agentChatDoc(row)
 	return row, doc, err
@@ -150,12 +159,21 @@ func (s *Service) saveAgentChatDoc(ctx context.Context, row store.ChatRow, doc a
 }
 
 // updateAgentChat applies mutate to the session's chat document and stores it
-// when mutate reports a change. The hub writes the chat of its own session, so
-// there is no owner to check here.
+// when mutate reports a change. The hub writes the chat of its own session. A
+// personal chat needs no further check. A project chat is written only while
+// the session's user -- its creator, the only member who binds a session to it
+// (BindAgentChat) -- may still write it: a creator removed from the project, or
+// made a reader, whose session is still live appends nothing more
+// (ErrChatNotFound or ErrPrincipalForbidden).
 func (s *Service) updateAgentChat(ctx context.Context, chatID string, mutate func(*acphub.ChatDoc) bool) error {
 	row, err := s.chats.ChatByID(ctx, chatID)
 	if err != nil {
 		return err
+	}
+	if row.ProjectID != "" {
+		if err := s.requireChatAccess(ctx, row.UserID, chatMetaOf(row), true); err != nil {
+			return err
+		}
 	}
 	doc, err := s.agentChatDoc(row)
 	if err != nil {
@@ -261,53 +279,3 @@ func (k AgentChatSink) Commit(ctx context.Context, chatID string, final acphub.C
 }
 
 var _ acphub.ChatSink = AgentChatSink{}
-
-// pinAgentChatSettings applies the server-owned agent binding to a chat
-// document a client wrote (POST and PUT /chats): agent_session_id is never
-// taken from the client, and once stored names a session its
-// agent_session_id and agent_template_id are kept as they are. Only the
-// session start (BindAgentChat) sets them. Content that is no JSON object is
-// returned as is; so is content that needs no change.
-func pinAgentChatSettings(content, stored json.RawMessage) json.RawMessage {
-	var storedSettings struct {
-		Settings struct {
-			AgentTemplateID string `json:"agent_template_id"`
-			AgentSessionID  string `json:"agent_session_id"`
-		} `json:"settings"`
-	}
-	if len(stored) > 0 {
-		_ = json.Unmarshal(stored, &storedSettings) // tolerant: unreadable is unbound
-	}
-	bound := storedSettings.Settings.AgentSessionID
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(content, &doc); err != nil || doc == nil {
-		return content
-	}
-	settings := map[string]json.RawMessage{}
-	if raw, ok := doc["settings"]; ok {
-		if err := json.Unmarshal(raw, &settings); err != nil || settings == nil {
-			if bound == "" {
-				return content
-			}
-			settings = map[string]json.RawMessage{}
-		}
-	}
-	_, forged := settings["agent_session_id"]
-	if !forged && bound == "" {
-		return content
-	}
-	delete(settings, "agent_session_id")
-	if bound != "" {
-		settings["agent_session_id"], _ = json.Marshal(bound)
-		settings["agent_template_id"], _ = json.Marshal(storedSettings.Settings.AgentTemplateID)
-	}
-	var err error
-	if doc["settings"], err = json.Marshal(settings); err != nil {
-		return content
-	}
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return content
-	}
-	return out
-}

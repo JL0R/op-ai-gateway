@@ -23,18 +23,20 @@ import (
 type ensurer interface {
 	Ensure(ctx context.Context, id string) (string, func(), error)
 	Open(id string) func()
-	EnsureInstance(ctx context.Context, id, key string, env map[string]string) (string, func(), error)
+	EnsureInstance(ctx context.Context, id, key string, env map[string]string, areas []InstanceArea) (string, func(), error)
 	Route(id string) RouteInfo
 	OpenStdio(ctx context.Context, target string) (*stdioRelay, error)
 	StopInstance(ctx context.Context, id, key string) error
 	InstanceLastStderr(ctx context.Context, id, key string) (StderrTail, error)
 	AddInstanceMask(ctx context.Context, id, key string, values []MaskValue) (masked int, err error)
+	InstanceAreaStates(ctx context.Context, id, key string) ([]AreaSyncState, error)
 }
 
 // Request headers the router handles itself: the JWT the gateway sends for an
 // MCP container (moved into Authorization for it, deleted for every other
 // container) and the environment of a per-user instance to create (base64 of
 // a JSON object; used only to create, never forwarded, logged or cached).
+// HeaderInstanceAreas (areas.go) is handled like the environment.
 const (
 	HeaderMCPAuthorization = "X-OP-MCP-Authorization"
 	HeaderInstanceEnv      = "X-OP-Instance-Env"
@@ -180,6 +182,10 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		rt.serveMask(w, req, rq)
 		return
 	}
+	if rq.agent && rq.instance && rq.path == pathAreas {
+		rt.serveAreas(w, req, rq)
+		return
+	}
 	if rq.stdio {
 		// A stdio container serves no HTTP: only the relay request.
 		if code := stdioRefusal(req, rq.path); code != "" {
@@ -195,13 +201,17 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	var release func()
 	var err error
 	if rq.instance {
-		addr, release, err = rt.rt.EnsureInstance(req.Context(), rq.id, rq.key, rq.env)
+		addr, release, err = rt.rt.EnsureInstance(req.Context(), rq.id, rq.key, rq.env, rq.areas)
 	} else {
 		addr, release, err = rt.rt.Ensure(req.Context(), rq.id)
 	}
 	if err != nil {
 		if rq.badEnv && errors.Is(err, ErrInstanceEnvRequired) {
 			writeCode(w, http.StatusBadRequest, "router.bad_instance_env", "")
+			return
+		}
+		if rq.badAreas && errors.Is(err, ErrInstanceEnvRequired) {
+			writeCode(w, http.StatusBadRequest, "router.bad_instance_areas", "")
 			return
 		}
 		rt.ensureError(w, req, err)
@@ -266,6 +276,30 @@ func (rt *router) serveLastStderr(w http.ResponseWriter, req *http.Request, rq r
 	}
 }
 
+// pathAreas is the router's own route below an agent instance: the sync
+// state of its area working copies.
+const pathAreas = "/areas"
+
+// serveAreas answers GET /c/<id>/u/<key>/areas of an agent definition with
+// the JSON array of the instance's AreaSyncState. It never creates an
+// instance.
+func (rt *router) serveAreas(w http.ResponseWriter, req *http.Request, rq routed) {
+	if req.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeCode(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, "")
+		return
+	}
+	states, err := rt.rt.InstanceAreaStates(req.Context(), rq.id, rq.key)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, states)
+	case errors.Is(err, ErrNotFound):
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, ReasonInstanceNotFound)
+	default:
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, "")
+	}
+}
+
 // routed is what a request addresses: the container id, the runtime target
 // (the id, or the instance id for /u/<key>), the remaining path (escaped
 // and unescaped), and for an instance its key and the environment header.
@@ -279,6 +313,10 @@ type routed struct {
 	key        string
 	env        map[string]string
 	badEnv     bool
+	// areas (X-OP-Instance-Areas, agent instances only) and whether the
+	// header was malformed.
+	areas    []InstanceArea
+	badAreas bool
 }
 
 // resolve parses the request path into what it addresses; false when it
@@ -315,6 +353,17 @@ func (rt *router) resolve(w http.ResponseWriter, req *http.Request) (routed, boo
 			return routed{}, false
 		}
 		rq.instance, rq.key, rq.env, rq.badEnv = true, key, env, !envOK
+		// Like the environment, malformed areas matter only when the
+		// instance must be created: without an environment it is not. An
+		// MCP server's instance takes only its volumes from them.
+		areas, areasOK := parseInstanceAreas(req.Header.Get(HeaderInstanceAreas))
+		if !rq.agent {
+			areas = volumeEntries(areas)
+		}
+		rq.areas, rq.badAreas = areas, !areasOK
+		if !areasOK {
+			rq.env = nil
+		}
 		rq.bare = !strings.Contains(strings.TrimPrefix(rest, "/u/"), "/")
 		rq.rest, rq.target = instRest, InstanceID(id, key)
 	}
@@ -339,6 +388,7 @@ func (rt *router) proxy(w http.ResponseWriter, req *http.Request, rq routed, add
 			}
 			pr.Out.Header.Del(HeaderMCPAuthorization)
 			pr.Out.Header.Del(HeaderInstanceEnv)
+			pr.Out.Header.Del(HeaderInstanceAreas)
 			for _, h := range forwardedHeaders {
 				if v, ok := pr.In.Header[h]; ok {
 					pr.Out.Header[h] = append([]string(nil), v...)

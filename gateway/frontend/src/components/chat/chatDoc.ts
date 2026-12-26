@@ -1135,6 +1135,24 @@ export function toolSettings(
   return out;
 }
 
+// Whether a stored chat's "always allow" covers userId's own turns. A personal chat stores one
+// chat-wide `tools_always_allow`; a project chat stores, server-owned, the members who allowed it
+// (`tools_always_allow_users`), so one member's allow never runs another member's tool calls. A
+// save or run body still names only `tools_always_allow`: in a project chat the gateway reads it
+// as the saving member's own choice.
+export function alwaysAllowFor(settings: unknown, userId: string): boolean {
+  const s = (settings ?? {}) as {
+    tools_always_allow?: unknown;
+    tools_always_allow_users?: unknown;
+  };
+  if (s.tools_always_allow === true) return true;
+  return (
+    userId !== '' &&
+    Array.isArray(s.tools_always_allow_users) &&
+    s.tools_always_allow_users.includes(userId)
+  );
+}
+
 // The server ids of a stored `mcp_server_ids`: strings only, anything else dropped.
 export function mcpServerIdsFrom(raw: unknown): string[] {
   return Array.isArray(raw)
@@ -1409,6 +1427,14 @@ export function summaryOf(chat: Chat): ChatSummary {
     title: chat.title,
     created_at: chat.created_at,
     updated_at: chat.updated_at,
+    // The project fields ride along only when the response carries them, so a personal
+    // chat's summary stays what it was.
+    ...(chat.project_id ? { project_id: chat.project_id } : {}),
+    ...(chat.shared === undefined ? {} : { shared: chat.shared }),
+    ...(chat.can_write === undefined ? {} : { can_write: chat.can_write }),
+    // Only the creator deletes a project chat: a summary without the flag would hide
+    // the delete from the creator until the next list load.
+    ...(chat.is_creator === undefined ? {} : { is_creator: chat.is_creator }),
   };
 }
 

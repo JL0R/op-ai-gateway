@@ -9,6 +9,7 @@ import { agentEndReasonLabel } from '../AgentSessionsTable';
 import { AgentStartPanel } from './AgentStartPanel';
 import { AgentStatusBar } from './AgentStatusBar';
 import { AgentTranscript } from './AgentBlocks';
+import { useAgentSync } from './useAgentSync';
 import {
   agentSessionEnded,
   useAgentChat,
@@ -60,6 +61,7 @@ export function AgentChatView({
   const [starting, setStarting] = useState(false);
   const bound = chat.settings.sessionId !== '';
   const ended = agentSessionEnded(chat.session.state);
+  const sync = useAgentSync(api, chatId, bound && chat.session.state !== '' && !ended);
 
   if (!chatId || !chat.loaded) return null;
 
@@ -107,6 +109,7 @@ export function AgentChatView({
         repo={chat.settings.repo}
         turnActive={chat.turnActive}
         turnAnchor={chat.turnAnchor}
+        sync={sync}
         onStop={() => void chat.stop()}
         onCancelTurn={() => void chat.cancelTurn()}
         onConfig={(id, value) => void chat.setConfig(id, value)}

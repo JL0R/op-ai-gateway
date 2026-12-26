@@ -11,7 +11,13 @@ import type { PortalApi } from './shared/types';
 
 type Api = Pick<
   PortalApi,
-  'updateSystemSettings' | 'listStorageServers' | 'listAdminAreas' | 'setAdminAreaQuota'
+  | 'updateSystemSettings'
+  | 'listStorageServers'
+  | 'listAdminAreas'
+  | 'setAdminAreaQuota'
+  | 'listAdminAreaSnapshots'
+  | 'restoreAdminArea'
+  | 'breakAdminAreaLease'
 >;
 
 const GIB = 2 ** 30;
@@ -36,6 +42,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       files_enabled: false,
       files_default_storage_server: '',
       files_user_area_quota_bytes: 10 * GIB,
+      files_project_area_quota_bytes: 10 * GIB,
       ...opts.settings,
     } as SystemSettings;
     const api: Api = {
@@ -47,6 +54,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         })),
       listAdminAreas: vi.fn(async () => ({ data: [] })),
       setAdminAreaQuota: vi.fn(async () => undefined),
+      listAdminAreaSnapshots: vi.fn(async () => ({ data: [] })),
+      restoreAdminArea: vi.fn(async () => ({ restored: true, files: 0, deleted: 0 })),
+      breakAdminAreaLease: vi.fn(async () => ({ epoch: 1 })),
     };
     const onSaved = vi.fn();
     const view = (current: SystemSettings) => (
@@ -92,13 +102,14 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.click(await screen.findByLabelText(t.filesEnabledLabel));
       fireEvent.mouseDown(screen.getByLabelText(t.filesDefaultServerLabel));
       fireEvent.click(await screen.findByRole('option', { name: 'Alpha' }));
-      fireEvent.change(screen.getByLabelText(t.filesQuotaLabel), { target: { value: '25' } });
+      fireEvent.change(screen.getByLabelText(t.filesUserQuotaLabel), { target: { value: '25' } });
       fireEvent.click(screen.getByRole('button', { name: t.filesSaveLabel }));
       await waitFor(() => expect(api.updateSystemSettings).toHaveBeenCalled());
       expect(api.updateSystemSettings).toHaveBeenCalledWith({
         files_enabled: true,
         files_default_storage_server: 'srv_a',
         files_user_area_quota_bytes: 25 * GIB,
+        files_project_area_quota_bytes: 10 * GIB,
       });
       await waitFor(() => expect(onSaved).toHaveBeenCalled());
     });
@@ -115,7 +126,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
     it('treats 0 as unlimited and refuses an invalid quota', async () => {
       const { api } = setup();
-      const field = await screen.findByLabelText(t.filesQuotaLabel);
+      const field = await screen.findByLabelText(t.filesUserQuotaLabel);
       fireEvent.change(field, { target: { value: '-3' } });
       expect(screen.getByRole('button', { name: t.filesSaveLabel })).toBeDisabled();
       fireEvent.change(field, { target: { value: '0' } });
@@ -123,6 +134,23 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await waitFor(() => expect(api.updateSystemSettings).toHaveBeenCalled());
       expect(api.updateSystemSettings).toHaveBeenCalledWith(
         expect.objectContaining({ files_user_area_quota_bytes: 0 }),
+      );
+    });
+
+    it('saves the project quota separately, 0 as unlimited, and refuses an invalid one', async () => {
+      const { api } = setup({ settings: { files_project_area_quota_bytes: 2 * GIB } });
+      const field = await screen.findByLabelText(t.filesProjectQuotaLabel);
+      expect(field).toHaveValue('2');
+      fireEvent.change(field, { target: { value: 'x' } });
+      expect(screen.getByRole('button', { name: t.filesSaveLabel })).toBeDisabled();
+      fireEvent.change(field, { target: { value: '0' } });
+      fireEvent.click(screen.getByRole('button', { name: t.filesSaveLabel }));
+      await waitFor(() => expect(api.updateSystemSettings).toHaveBeenCalled());
+      expect(api.updateSystemSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          files_user_area_quota_bytes: 10 * GIB,
+          files_project_area_quota_bytes: 0,
+        }),
       );
     });
 
@@ -160,6 +188,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(api.updateSystemSettings).toHaveBeenCalledWith({
         files_enabled: false,
         files_user_area_quota_bytes: 10 * GIB,
+        files_project_area_quota_bytes: 10 * GIB,
       });
     });
 

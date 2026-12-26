@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,7 +30,18 @@ func copyFileArea(a FileArea) FileArea {
 	a.UsageAt = copyTimePtr(a.UsageAt)
 	a.DeletedAt = copyTimePtr(a.DeletedAt)
 	a.LastCompactedAt = copyTimePtr(a.LastCompactedAt)
+	a.RetentionAllSeconds = copyInt64Ptr(a.RetentionAllSeconds)
+	a.RetentionHourlySeconds = copyInt64Ptr(a.RetentionHourlySeconds)
+	a.RetentionDailySeconds = copyInt64Ptr(a.RetentionDailySeconds)
 	return a
+}
+
+func copyInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	n := *v
+	return &n
 }
 
 func copyTimePtr(t *time.Time) *time.Time {
@@ -103,6 +115,12 @@ func (m *MemoryFileAreaStore) FileAreasByOwner(_ context.Context, ownerKind, own
 	return m.list(func(a FileArea) bool { return a.DeletedAt == nil && a.OwnerKind == ownerKind && a.OwnerID == ownerID }), nil
 }
 
+func (m *MemoryFileAreaStore) FileAreasByOwnerTree(_ context.Context, ownerKind, ownerID string) ([]FileArea, error) {
+	return m.list(func(a FileArea) bool {
+		return a.DeletedAt == nil && a.OwnerKind == ownerKind && (a.OwnerID == ownerID || strings.HasPrefix(a.OwnerID, ownerID+"/"))
+	}), nil
+}
+
 func (m *MemoryFileAreaStore) FileAreasOnServer(_ context.Context, serverID string) ([]FileArea, error) {
 	return m.list(func(a FileArea) bool { return a.StorageServerID == serverID }), nil
 }
@@ -125,6 +143,33 @@ func (m *MemoryFileAreaStore) mutate(id string, fn func(*FileArea)) error {
 
 func (m *MemoryFileAreaStore) UpdateFileAreaQuota(_ context.Context, id string, quota int64) error {
 	return m.mutate(id, func(a *FileArea) { a.QuotaBytes, a.UpdatedAt = quota, time.Now().UTC() })
+}
+
+func (m *MemoryFileAreaStore) UpdateFileAreaSettings(_ context.Context, id string, c FileAreaSettings) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.areas[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if c.Expect != nil && !sameSettings(FileAreaSettingsOf(a), *c.Expect) {
+		return ErrConflict
+	}
+	if c.QuotaBytes != nil {
+		a.QuotaBytes = *c.QuotaBytes
+	}
+	if r := c.Retention; r != nil {
+		a.RetentionAllSeconds, a.RetentionHourlySeconds, a.RetentionDailySeconds = copyInt64Ptr(r.AllSeconds), copyInt64Ptr(r.HourlySeconds), copyInt64Ptr(r.DailySeconds)
+	}
+	a.UpdatedAt = time.Now().UTC()
+	m.areas[id] = a
+	return nil
+}
+
+func sameSettings(a, b FileAreaSettingsState) bool {
+	return a.QuotaBytes == b.QuotaBytes && bandOrNone(a.Retention.AllSeconds) == bandOrNone(b.Retention.AllSeconds) &&
+		bandOrNone(a.Retention.HourlySeconds) == bandOrNone(b.Retention.HourlySeconds) &&
+		bandOrNone(a.Retention.DailySeconds) == bandOrNone(b.Retention.DailySeconds)
 }
 
 func (m *MemoryFileAreaStore) RecordFileAreaUsage(_ context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error {
@@ -164,4 +209,58 @@ func (m *MemoryFileAreaStore) FileAreaSecrets(_ context.Context, areaID string) 
 	copy(out, m.secrets[areaID])
 	sort.Slice(out, func(i, j int) bool { return out[i].Principal < out[j].Principal })
 	return out, nil
+}
+
+func (m *MemoryFileAreaStore) PutFileAreaSecret(_ context.Context, sec FileAreaSecret) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.areas[sec.AreaID]; !ok {
+		return ErrNotFound
+	}
+	list := m.secrets[sec.AreaID]
+	for i := range list {
+		if list[i].Principal == sec.Principal {
+			list[i] = sec
+			return nil
+		}
+	}
+	m.secrets[sec.AreaID] = append(list, sec)
+	return nil
+}
+
+// FileAreaSecretPrincipals mirrors the SQL store.
+func (m *MemoryFileAreaStore) FileAreaSecretPrincipals(_ context.Context, prefix string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := map[string]bool{}
+	out := []string{}
+	for _, list := range m.secrets {
+		for _, sec := range list {
+			if strings.HasPrefix(sec.Principal, prefix) && !seen[sec.Principal] {
+				seen[sec.Principal] = true
+				out = append(out, sec.Principal)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (m *MemoryFileAreaStore) DeleteFileAreaSecretsByPrincipal(_ context.Context, principal string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := []string{}
+	for id, list := range m.secrets {
+		kept := list[:0]
+		for _, sec := range list {
+			if sec.Principal == principal {
+				ids = append(ids, id)
+				continue
+			}
+			kept = append(kept, sec)
+		}
+		m.secrets[id] = kept
+	}
+	sort.Strings(ids)
+	return ids, nil
 }

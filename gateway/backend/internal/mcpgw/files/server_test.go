@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package files
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"op-ai-gateway/internal/areas"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/routing"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// memFS is an in-memory FS with the area client's write semantics: a "" base
+// must not exist, "*" overwrites, an id must be the head or the write becomes a
+// conflict copy.
+type memFS struct {
+	mu      sync.Mutex
+	areas   map[string]map[string]*memFile
+	seq     int
+	writes  int
+	writers []string
+}
+
+type memFile struct {
+	dir     bool
+	content []byte
+	version string
+}
+
+func newMemFS() *memFS { return &memFS{areas: map[string]map[string]*memFile{}} }
+
+func (m *memFS) area(id string) map[string]*memFile {
+	if m.areas[id] == nil {
+		m.areas[id] = map[string]*memFile{}
+	}
+	return m.areas[id]
+}
+
+func (m *memFS) node(p string, f *memFile) areas.Node {
+	n := areas.Node{Path: p, Type: "file", Size: int64(len(f.content)), VersionID: f.version, MTime: time.Unix(1700000000, 0)}
+	if f.dir {
+		n.Type, n.Size = "dir", 0
+	}
+	return n
+}
+
+// put stores a file directly, as a fixture.
+func (m *memFS) put(areaID, p, content string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seq++
+	v := fmt.Sprintf("v%d", m.seq)
+	m.area(areaID)[p] = &memFile{content: []byte(content), version: v}
+	return v
+}
+
+func (m *memFS) get(areaID, p string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.areas[areaID][p]
+	if !ok {
+		return "", false
+	}
+	return string(f.content), true
+}
+
+func (m *memFS) Stat(_ context.Context, areaID, p string) (areas.Node, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p == "/" {
+		return areas.Node{Path: "/", Type: "dir"}, nil
+	}
+	f, ok := m.areas[areaID][p]
+	if !ok {
+		return areas.Node{}, areas.ErrNotFound
+	}
+	return m.node(p, f), nil
+}
+
+func (m *memFS) List(_ context.Context, areaID, dir string, depth int) ([]areas.Node, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix := dir + "/"
+	if dir == "/" {
+		prefix = "/"
+	}
+	var out []areas.Node
+	for p, f := range m.areas[areaID] {
+		if !strings.HasPrefix(p, prefix) || (depth > 0 && strings.Count(p[len(prefix):], "/") >= depth) {
+			continue
+		}
+		out = append(out, m.node(p, f))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+func (m *memFS) file(areaID, p string) (*memFile, error) {
+	f, ok := m.areas[areaID][p]
+	if !ok || f.dir {
+		return nil, areas.ErrNotFound
+	}
+	return f, nil
+}
+
+func (m *memFS) ReadRange(_ context.Context, areaID, p string, off, n int64) ([]byte, areas.Node, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, err := m.file(areaID, p)
+	if err != nil {
+		return nil, areas.Node{}, err
+	}
+	end := min(off+n, int64(len(f.content)))
+	if off >= end {
+		return []byte{}, m.node(p, f), nil
+	}
+	return bytes.Clone(f.content[off:end]), m.node(p, f), nil
+}
+
+func (m *memFS) Open(_ context.Context, areaID, p string) (io.ReadCloser, areas.Node, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, err := m.file(areaID, p)
+	if err != nil {
+		return nil, areas.Node{}, err
+	}
+	return io.NopCloser(bytes.NewReader(bytes.Clone(f.content))), m.node(p, f), nil
+}
+
+func (m *memFS) Write(_ context.Context, areaID, p string, r io.Reader, o areas.WriteOptions) (areas.WriteResult, error) {
+	data, _ := io.ReadAll(r)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.writes++
+	m.writers = append(m.writers, o.Writer)
+	a := m.area(areaID)
+	cur, exists := a[p]
+	target, conflict := p, ""
+	switch {
+	case o.BaseVersion == "" && exists:
+		return areas.WriteResult{}, areas.ErrExists
+	case o.BaseVersion != "" && o.BaseVersion != "*" && (!exists || cur.version != o.BaseVersion):
+		ext := path.Ext(p)
+		target = strings.TrimSuffix(p, ext) + " (conflict " + o.Writer + " 2026-01-01 000000 UTC)" + ext
+		conflict = target
+	}
+	m.seq++
+	f := &memFile{content: data, version: fmt.Sprintf("v%d", m.seq)}
+	a[target] = f
+	return areas.WriteResult{Node: m.node(target, f), ConflictPath: conflict}, nil
+}
+
+func (m *memFS) Mkdir(_ context.Context, areaID, p, _ string) (areas.Node, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.area(areaID)[p]; ok {
+		return areas.Node{}, areas.ErrExists
+	}
+	m.seq++
+	f := &memFile{dir: true, version: fmt.Sprintf("v%d", m.seq)}
+	m.area(areaID)[p] = f
+	return m.node(p, f), nil
+}
+
+func (m *memFS) Move(_ context.Context, areaID, from, to, _ string) (areas.Node, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.area(areaID)
+	f, ok := a[from]
+	if !ok {
+		return areas.Node{}, areas.ErrNotFound
+	}
+	if _, ok := a[to]; ok {
+		return areas.Node{}, areas.ErrExists
+	}
+	delete(a, from)
+	a[to] = f
+	return m.node(to, f), nil
+}
+
+func (m *memFS) Delete(_ context.Context, areaID, p, base, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.area(areaID)[p]
+	if !ok {
+		return areas.ErrNotFound
+	}
+	if base != "" && base != "*" && base != f.version {
+		return areas.ErrStale
+	}
+	delete(m.area(areaID), p)
+	return nil
+}
+
+// fakeBackend serves fixed roots over a memFS and counts EnsureArea calls.
+type fakeBackend struct {
+	roots   []Root
+	fs      *memFS
+	ensured []string
+	chatIDs []string
+}
+
+func (b *fakeBackend) Roots(_ context.Context, _ mcpgw.Principal, chatID string) ([]Root, error) {
+	b.chatIDs = append(b.chatIDs, chatID)
+	return append([]Root(nil), b.roots...), nil
+}
+
+func (b *fakeBackend) EnsureArea(_ context.Context, _ mcpgw.Principal, _ string, r Root) (string, error) {
+	b.ensured = append(b.ensured, r.Path)
+	for i := range b.roots {
+		if b.roots[i].Path == r.Path {
+			b.roots[i].AreaID = "area-" + strings.ReplaceAll(strings.Trim(r.Path, "/"), "/", "-")
+			return b.roots[i].AreaID, nil
+		}
+	}
+	return "", fmt.Errorf("no root %s", r.Path)
+}
+
+func (b *fakeBackend) FS(context.Context, mcpgw.Principal) FS { return b.fs }
+
+func newEnv(roots ...Root) (*Server, *fakeBackend) {
+	b := &fakeBackend{roots: roots, fs: newMemFS()}
+	return New(b), b
+}
+
+func principal() mcpgw.Principal {
+	return mcpgw.Principal{Token: auth.Token{ID: "t1", UserID: "u1"}}
+}
+
+type result struct {
+	res mcpgw.Result
+	m   map[string]any
+}
+
+func invoke(t *testing.T, s *Server, tool string, args any) result {
+	t.Helper()
+	raw, _ := json.Marshal(args)
+	res, err := s.Call(mcpgw.WithChatID(context.Background(), "chat1"), principal(), routing.McpServer{}, tool, raw)
+	if err != nil {
+		t.Fatalf("%s: %v", tool, err)
+	}
+	r := result{res: res}
+	if len(res.Content) == 1 && !res.IsError {
+		if err := json.Unmarshal([]byte(res.Content[0].Text), &r.m); err != nil {
+			t.Fatalf("%s: result is not JSON: %v", tool, err)
+		}
+	}
+	return r
+}
+
+func (r result) wantError(t *testing.T, code string) string {
+	t.Helper()
+	if !r.res.IsError || r.res.ErrorCode != code {
+		t.Fatalf("result = %+v; want tool error %s", r.res, code)
+	}
+	return r.res.Content[0].Text
+}
+
+func (r result) wantOK(t *testing.T) result {
+	t.Helper()
+	if r.res.IsError {
+		t.Fatalf("tool error %s: %s", r.res.ErrorCode, r.res.Content[0].Text)
+	}
+	return r
+}
+
+var meRoot = Root{Path: "/me", AreaID: "a-me", Writable: true}
+
+func TestWriteToolNeverOverwritesSilently(t *testing.T) {
+	s, b := newEnv(meRoot)
+	v1 := b.fs.put("a-me", "/notes.txt", "original")
+
+	text := invoke(t, s, "write", map[string]any{"path": "/me/notes.txt", "content": "mine"}).wantError(t, "files.exists")
+	if !strings.Contains(text, "read") || !strings.Contains(text, "expected_version") {
+		t.Fatalf("error text %q does not tell the model to read first", text)
+	}
+	if got, _ := b.fs.get("a-me", "/notes.txt"); got != "original" || b.fs.writes != 0 {
+		t.Fatalf("file = %q after %d writes; want the original untouched", got, b.fs.writes)
+	}
+
+	// Someone else wrote meanwhile: the version the model holds is stale.
+	b.fs.put("a-me", "/notes.txt", "theirs")
+	r := invoke(t, s, "write", map[string]any{"path": "/me/notes.txt", "content": "mine", "expected_version": v1}).wantOK(t)
+	conflict, _ := r.m["conflict_path"].(string)
+	if !strings.HasPrefix(conflict, "/me/notes (conflict u1 ") {
+		t.Fatalf("conflict_path = %q; want a conflict copy under the root path", conflict)
+	}
+	if msg, _ := r.m["message"].(string); !strings.Contains(msg, conflict) {
+		t.Fatalf("message %q does not say where the content went", msg)
+	}
+	if got, _ := b.fs.get("a-me", "/notes.txt"); got != "theirs" {
+		t.Fatalf("original = %q; want it unchanged", got)
+	}
+	if got, _ := b.fs.get("a-me", strings.TrimPrefix(conflict, "/me")); got != "mine" {
+		t.Fatalf("conflict copy = %q; want the model's content", got)
+	}
+
+	// The current version, "*" and a new path all write.
+	v3 := b.fs.put("a-me", "/notes.txt", "v3")
+	invoke(t, s, "write", map[string]any{"path": "/me/notes.txt", "content": "x", "expected_version": v3}).wantOK(t)
+	invoke(t, s, "write", map[string]any{"path": "/me/notes.txt", "content": "y", "expected_version": "*"}).wantOK(t)
+	r = invoke(t, s, "write", map[string]any{"path": "/me/new/dir.txt", "content": "z"}).wantOK(t)
+	if r.m["version"] == "" || r.m["path"] != "/me/new/dir.txt" {
+		t.Fatalf("new file result = %v", r.m)
+	}
+}
+
+func TestEditRequiresUniqueMatch(t *testing.T) {
+	s, b := newEnv(meRoot)
+	b.fs.put("a-me", "/f.txt", "one two one")
+
+	invoke(t, s, "edit", map[string]any{"path": "/me/f.txt", "old_string": "one", "new_string": "1"}).wantError(t, "files.edit_ambiguous")
+	invoke(t, s, "edit", map[string]any{"path": "/me/f.txt", "old_string": "three", "new_string": "3"}).wantError(t, "files.edit_no_match")
+	if got, _ := b.fs.get("a-me", "/f.txt"); got != "one two one" {
+		t.Fatalf("content = %q after refused edits", got)
+	}
+	r := invoke(t, s, "edit", map[string]any{"path": "/me/f.txt", "old_string": "two", "new_string": "2"}).wantOK(t)
+	if got, _ := b.fs.get("a-me", "/f.txt"); got != "one 2 one" || r.m["replacements"] != float64(1) {
+		t.Fatalf("content = %q, result %v; want the unique replacement", got, r.m)
+	}
+	invoke(t, s, "edit", map[string]any{"path": "/me/f.txt", "old_string": "one", "new_string": "1", "replace_all": true}).wantOK(t)
+	if got, _ := b.fs.get("a-me", "/f.txt"); got != "1 2 1" {
+		t.Fatalf("content = %q; want every occurrence replaced", got)
+	}
+	invoke(t, s, "edit", map[string]any{"path": "/me/f.txt", "old_string": "1", "new_string": "x", "replace_all": true, "expected_version": "old"}).wantError(t, "files.stale")
+}
+
+func TestReadCapsAndBinary(t *testing.T) {
+	s, b := newEnv(meRoot)
+	line := strings.Repeat("a", 10<<10-1) + "\n"
+	b.fs.put("a-me", "/big.txt", strings.Repeat(line, 30)) // 300 KiB
+	r := invoke(t, s, "read", map[string]any{"path": "/me/big.txt", "limit_lines": 100}).wantOK(t)
+	if got := len(r.m["content"].(string)); got != 256<<10 || r.m["truncated"] != true {
+		t.Fatalf("read returned %d bytes, truncated=%v; want 256 KiB and truncated", got, r.m["truncated"])
+	}
+
+	b.fs.put("a-me", "/lines.txt", "a\nb\nc\nd\n")
+	r = invoke(t, s, "read", map[string]any{"path": "/me/lines.txt", "offset_line": 2, "limit_lines": 2}).wantOK(t)
+	if r.m["content"] != "b\nc\n" || r.m["truncated"] != true || r.m["next_offset_line"] != float64(4) {
+		t.Fatalf("line window = %v", r.m)
+	}
+	r = invoke(t, s, "read", map[string]any{"path": "/me/lines.txt", "offset_line": 4}).wantOK(t)
+	if r.m["content"] != "d\n" || r.m["truncated"] != false {
+		t.Fatalf("last line = %v", r.m)
+	}
+	r = invoke(t, s, "read", map[string]any{"path": "/me/lines.txt", "offset_byte": 2, "limit_bytes": 3}).wantOK(t)
+	if r.m["content"] != "b\nc" || r.m["truncated"] != true {
+		t.Fatalf("byte window = %v", r.m)
+	}
+
+	b.fs.put("a-me", "/img.bin", "PNG\x00\x01\x02")
+	r = invoke(t, s, "read", map[string]any{"path": "/me/img.bin"}).wantOK(t)
+	if _, has := r.m["content"]; has || r.m["binary"] != true {
+		t.Fatalf("binary read = %v; want no content", r.m)
+	}
+	if d, _ := r.m["download"].(string); d != "/api/portal/files/content?path=%2Fme%2Fimg.bin" {
+		t.Fatalf("download = %q", d)
+	}
+	invoke(t, s, "read", map[string]any{"path": "/me/missing.txt"}).wantError(t, "files.not_found")
+}
+
+func TestSearchCaps(t *testing.T) {
+	s, b := newEnv(meRoot)
+	for i := range 250 {
+		b.fs.put("a-me", fmt.Sprintf("/d/f%03d.txt", i), "needle here\n")
+	}
+	b.fs.put("a-me", "/a-huge.txt", strings.Repeat("needle\n", 300<<10)) // over 1 MiB
+	r := invoke(t, s, "search", map[string]any{"path": "/me", "content": "need.e", "max_results": 500}).wantOK(t)
+	if n := len(r.m["results"].([]any)); n != 200 || r.m["truncated"] != true {
+		t.Fatalf("%d results, truncated=%v; want 200 and truncated", n, r.m["truncated"])
+	}
+	if r.m["skipped_large"] != float64(1) {
+		t.Fatalf("skipped_large = %v; want the 2 MiB file counted", r.m["skipped_large"])
+	}
+
+	r = invoke(t, s, "search", map[string]any{"name_glob": "f00?.txt"}).wantOK(t)
+	if n := len(r.m["results"].([]any)); n != 10 || r.m["truncated"] != false {
+		t.Fatalf("glob search = %d results truncated=%v; want 10", n, r.m["truncated"])
+	}
+	r = invoke(t, s, "search", map[string]any{"name_glob": "f001.txt", "content": "needle"}).wantOK(t)
+	first := r.m["results"].([]any)[0].(map[string]any)
+	if first["path"] != "/me/d/f001.txt" || first["line"] != float64(1) || first["text"] != "needle here" {
+		t.Fatalf("content hit = %v", first)
+	}
+	invoke(t, s, "search", map[string]any{"content": "("}).wantError(t, "files.invalid_pattern")
+	invoke(t, s, "search", map[string]any{"name_glob": "[a"}).wantError(t, "files.invalid_pattern")
+}
+
+func TestReadOnlyRootRefusesWrites(t *testing.T) {
+	s, b := newEnv(Root{Path: "/project/p", AreaID: "a-p", Writable: false}, Root{Path: "/chat", Writable: false})
+	b.fs.put("a-p", "/x.txt", "x")
+	for tool, args := range map[string]any{
+		"write":  map[string]any{"path": "/project/p/y.txt", "content": "y"},
+		"edit":   map[string]any{"path": "/project/p/x.txt", "old_string": "x", "new_string": "y"},
+		"mkdir":  map[string]any{"path": "/project/p/d"},
+		"move":   map[string]any{"from": "/project/p/x.txt", "to": "/project/p/z.txt"},
+		"delete": map[string]any{"path": "/project/p/x.txt"},
+		"write2": map[string]any{"path": "/chat/y.txt", "content": "y"},
+	} {
+		tool = strings.TrimSuffix(tool, "2")
+		invoke(t, s, tool, args).wantError(t, "files.read_only")
+	}
+	if b.fs.writes != 0 || len(b.ensured) != 0 {
+		t.Fatalf("%d writes and %d EnsureArea calls on read-only roots; want none", b.fs.writes, len(b.ensured))
+	}
+	if got, _ := b.fs.get("a-p", "/x.txt"); got != "x" {
+		t.Fatalf("file = %q; want it untouched", got)
+	}
+	invoke(t, s, "read", map[string]any{"path": "/project/p/x.txt"}).wantOK(t)
+}
+
+func TestRootWithoutAreaReadsEmptyAndWriteCreatesIt(t *testing.T) {
+	s, b := newEnv(Root{Path: "/chat", Writable: true})
+	if r := invoke(t, s, "list", map[string]any{"path": "/chat"}).wantOK(t); len(r.m["entries"].([]any)) != 0 {
+		t.Fatalf("list = %v; want empty", r.m)
+	}
+	if r := invoke(t, s, "stat", map[string]any{"path": "/chat"}).wantOK(t); r.m["type"] != "dir" {
+		t.Fatalf("stat of the root = %v; want a dir", r.m)
+	}
+	invoke(t, s, "stat", map[string]any{"path": "/chat/a.txt"}).wantError(t, "files.not_found")
+	invoke(t, s, "read", map[string]any{"path": "/chat/a.txt"}).wantError(t, "files.not_found")
+	invoke(t, s, "delete", map[string]any{"path": "/chat/a.txt"}).wantError(t, "files.not_found")
+	if r := invoke(t, s, "search", map[string]any{"content": "x"}).wantOK(t); len(r.m["results"].([]any)) != 0 {
+		t.Fatalf("search = %v; want empty", r.m)
+	}
+	if len(b.ensured) != 0 {
+		t.Fatalf("reads created an area: %v", b.ensured)
+	}
+	r := invoke(t, s, "write", map[string]any{"path": "/chat/a.txt", "content": "hi"}).wantOK(t)
+	if len(b.ensured) != 1 || r.m["path"] != "/chat/a.txt" {
+		t.Fatalf("ensured %v, result %v; want one EnsureArea and the model path", b.ensured, r.m)
+	}
+	if got, _ := b.fs.get("area-chat", "/a.txt"); got != "hi" {
+		t.Fatalf("stored %q in area-chat", got)
+	}
+	if b.chatIDs[0] != "chat1" {
+		t.Fatalf("Roots saw chat id %q; want chat1", b.chatIDs[0])
+	}
+}
+
+func TestListRootsAndNesting(t *testing.T) {
+	s, b := newEnv(meRoot, Root{Path: "/me/groups/a", AreaID: "a-g", Writable: false})
+	b.fs.put("a-me", "/x/y.txt", "1")
+	b.fs.put("a-g", "/z.txt", "2")
+	r := invoke(t, s, "list", map[string]any{"path": "/"}).wantOK(t)
+	entries := r.m["entries"].([]any)
+	if len(entries) != 2 || entries[0].(map[string]any)["path"] != "/me" || entries[1].(map[string]any)["writable"] != false {
+		t.Fatalf("root listing = %v", entries)
+	}
+	r = invoke(t, s, "list", map[string]any{"path": "/me", "depth": 9}).wantOK(t)
+	if n := len(r.m["entries"].([]any)); n != 1 || r.m["entries"].([]any)[0].(map[string]any)["path"] != "/me/x/y.txt" {
+		t.Fatalf("list /me = %v", r.m)
+	}
+	r = invoke(t, s, "list", map[string]any{"path": "/me/groups/a"}).wantOK(t)
+	if r.m["entries"].([]any)[0].(map[string]any)["path"] != "/me/groups/a/z.txt" {
+		t.Fatalf("group list = %v", r.m)
+	}
+}
+
+func TestMoveDeleteMkdir(t *testing.T) {
+	s, b := newEnv(meRoot, Root{Path: "/chat", AreaID: "a-c", Writable: true})
+	v := b.fs.put("a-me", "/a.txt", "a")
+	invoke(t, s, "mkdir", map[string]any{"path": "/me/dir"}).wantOK(t)
+	r := invoke(t, s, "move", map[string]any{"from": "/me/a.txt", "to": "/me/dir/b.txt"}).wantOK(t)
+	if r.m["path"] != "/me/dir/b.txt" {
+		t.Fatalf("move = %v", r.m)
+	}
+	invoke(t, s, "move", map[string]any{"from": "/me/dir/b.txt", "to": "/chat/b.txt"}).wantError(t, "files.cross_root")
+	invoke(t, s, "delete", map[string]any{"path": "/me/dir/b.txt", "expected_version": v + "x"}).wantError(t, "files.stale")
+	invoke(t, s, "delete", map[string]any{"path": "/me/dir/b.txt", "expected_version": v}).wantOK(t)
+	invoke(t, s, "delete", map[string]any{"path": "/me/dir/b.txt"}).wantError(t, "files.not_found")
+	if len(b.fs.writers) != 0 {
+		t.Fatalf("unexpected writes %v", b.fs.writers)
+	}
+}
+
+func TestSplitLongestRoot(t *testing.T) {
+	roots := []Root{{Path: "/me", AreaID: "me"}, {Path: "/me/groups/a", AreaID: "ga"}, {Path: "/mex", AreaID: "mex"}}
+	cases := []struct{ in, area, inner string }{
+		{"/me/groups/a/x", "ga", "/x"},
+		{"/me/groups/a", "ga", "/"},
+		{"/me/groups/b/x", "me", "/groups/b/x"},
+		{"/me", "me", "/"},
+		{"/mex/y", "mex", "/y"},
+	}
+	for _, c := range cases {
+		root, inner, err := Split(roots, c.in)
+		if err != nil || root.AreaID != c.area || inner != c.inner {
+			t.Errorf("Split(%q) = %s %q %v; want %s %q", c.in, root.AreaID, inner, err, c.area, c.inner)
+		}
+	}
+	for in, code := range map[string]string{"/other": "files.not_found", "/": "files.not_found", "/me2/x": "files.not_found", "me/x": "files.invalid_path", "/me/../x": "files.invalid_path", "/me//x": "files.invalid_path"} {
+		_, _, err := Split(roots, in)
+		if pe, ok := err.(*PathError); !ok || pe.Code != code {
+			t.Errorf("Split(%q) error = %v; want %s", in, err, code)
+		}
+	}
+}
+
+func TestToolsAreStaticAndReadOnlyFlagged(t *testing.T) {
+	s, _ := newEnv()
+	tools, err := s.Tools(context.Background(), principal(), routing.McpServer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readOnly := map[string]bool{"list": true, "stat": true, "read": true, "search": true}
+	if len(tools) != 9 {
+		t.Fatalf("%d tools; want 9", len(tools))
+	}
+	for _, tl := range tools {
+		if tl.ReadOnly != readOnly[tl.Name] {
+			t.Errorf("%s ReadOnly = %v", tl.Name, tl.ReadOnly)
+		}
+		var sch map[string]any
+		if err := json.Unmarshal(tl.InputSchema, &sch); err != nil || sch["type"] != "object" {
+			t.Errorf("%s schema = %s", tl.Name, tl.InputSchema)
+		}
+	}
+	if res, _ := s.Call(context.Background(), principal(), routing.McpServer{}, "nope", nil); res.ErrorCode != "unknown_tool" {
+		t.Errorf("unknown tool = %+v", res)
+	}
+}
+
+func TestWriterNamesThePersonForPortalPrincipals(t *testing.T) {
+	cases := []struct {
+		name string
+		tok  auth.Token
+		want string
+	}{
+		{"portal session", auth.Token{UserID: "u1", Name: "Ada Lovelace"}, "Ada Lovelace"},
+		{"portal chat run-as token", auth.Token{ID: "t1", UserID: "u1", Name: "Run token", PortalChat: true}, "u1"},
+		{"portal session without a name", auth.Token{UserID: "u1"}, "u1"},
+		{"bearer token keeps the user id", auth.Token{ID: "t1", UserID: "u1", Name: "CI token"}, "u1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &call{p: mcpgw.Principal{Token: tc.tok}}
+			if got := c.writer(); got != tc.want {
+				t.Fatalf("writer = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

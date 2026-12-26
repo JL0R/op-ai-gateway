@@ -253,6 +253,10 @@ type WorkloadInstanceStatus struct {
 	// Docker container (the same stats source as a container's), 0 = none.
 	CPUNanos    uint64 `json:"cpu_nanos,omitempty"`
 	MemoryBytes uint64 `json:"memory_bytes,omitempty"`
+	// Sync is a sync problem of the instance's area working copies
+	// (sync.final_push_failed: their final push has not succeeded yet; the
+	// instance may be gone, reported as stopped). Empty when none.
+	Sync string `json:"sync,omitempty"`
 }
 
 // WorkloadKindCaps is one kind's state: Allowed is the local opt-in, Available

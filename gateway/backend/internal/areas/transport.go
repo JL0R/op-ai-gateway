@@ -82,6 +82,10 @@ func kindFor(status int, code string) error {
 		return errTruncated
 	case status == http.StatusRequestEntityTooLarge:
 		return ErrTooLarge
+	case status == http.StatusConflict && (code == codeLeased || code == codeFenced):
+		return ErrLeased
+	case status == http.StatusConflict && code == codeMarksChanged:
+		return errMarksChanged
 	}
 	// 401, 404, 410 area.purged, 408, 429, 5xx, and 400 or 405 (a request
 	// outside the contract, e.g. a server of another version): the area
@@ -285,9 +289,11 @@ func (tp *transport) chunkSize(ctx context.Context, id string) (int64, error) {
 }
 
 // appendEntries appends one record. A CAS refusal is errConflict with the
-// conflicts.
+// conflicts. The record carries the lease epoch ctx holds (WithLeaseEpoch),
+// if any; an exclusive area refuses it without the current one, which is
+// ErrLeased.
 func (tp *transport) appendEntries(ctx context.Context, entries []wireEntry) (uint64, []wireConflict, error) {
-	body, err := json.Marshal(appendRequest{Entries: entries})
+	body, err := json.Marshal(appendRequest{Entries: entries, Epoch: leaseEpoch(ctx)})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -299,6 +305,9 @@ func (tp *transport) appendEntries(ctx context.Context, entries []wireEntry) (ui
 		var c conflictResponse
 		if err := decodeBody(resp, maxSmallResponse, &c); err != nil {
 			return 0, nil, err
+		}
+		if c.Code == codeFenced {
+			return 0, nil, &storageError{status: http.StatusConflict, code: c.Code, kind: ErrLeased}
 		}
 		return 0, c.Conflicts, errConflict
 	}
@@ -340,10 +349,11 @@ func (tp *transport) latestCheckpoint(ctx context.Context) (uint64, []byte, erro
 }
 
 // stream follows the journal from seq from on and calls fn for every
-// record. It returns when ctx ends, fn fails, the stream ends (errTruncated
-// when the journal was compacted past the reader) or the stream stays
-// silent past streamIdle.
-func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecord) error) error {
+// record and alive after every record fn applied and every heartbeat. It
+// returns when ctx ends, fn fails, the stream ends (errTruncated when the
+// journal was compacted past the reader) or the stream stays silent past
+// streamIdle.
+func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecord) error, alive func()) error {
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var idle atomic.Bool
@@ -368,11 +378,13 @@ func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecor
 		case line.Code != "":
 			return &storageError{status: http.StatusOK, code: line.Code, kind: ErrUnavailable}
 		case line.Heartbeat:
+			alive()
 			continue
 		}
 		if err := fn(&line.wireRecord); err != nil {
 			return err
 		}
+		alive()
 	}
 	switch {
 	case ctx.Err() != nil:
@@ -383,9 +395,15 @@ func (tp *transport) stream(ctx context.Context, from uint64, fn func(*wireRecor
 	return io.EOF // the server ended the stream (shutdown, grant change)
 }
 
-// putCheckpoint stores a sealed checkpoint of the tree at seq.
-func (tp *transport) putCheckpoint(ctx context.Context, seq uint64, sealed []byte) error {
-	resp, err := tp.do(ctx, http.MethodPut, "/checkpoints/"+strconv.FormatUint(seq, 10), sealed, ctypeBinary)
+// putCheckpoint stores a sealed checkpoint of the tree at seq; with a
+// non-nil plan only while no mark below plan.head is newer than plan.gen
+// (errMarksChanged otherwise).
+func (tp *transport) putCheckpoint(ctx context.Context, seq uint64, sealed []byte, plan *marksPlan) error {
+	path := "/checkpoints/" + strconv.FormatUint(seq, 10)
+	if plan != nil {
+		path += "?marks_generation=" + strconv.FormatUint(plan.gen, 10) + "&planned_head=" + strconv.FormatUint(plan.head, 10)
+	}
+	resp, err := tp.do(ctx, http.MethodPut, path, sealed, ctypeBinary)
 	if err != nil {
 		return err
 	}
@@ -394,12 +412,17 @@ func (tp *transport) putCheckpoint(ctx context.Context, seq uint64, sealed []byt
 }
 
 // compact truncates the journal through truncate (0: not at all) and drops
-// the entries in drop.
-func (tp *transport) compact(ctx context.Context, truncate uint64, drop []entryRef) error {
+// the entries in drop; with a non-nil plan only while no mark below
+// plan.head is newer than plan.gen (errMarksChanged otherwise).
+func (tp *transport) compact(ctx context.Context, truncate uint64, drop []entryRef, plan *marksPlan) error {
 	if drop == nil {
 		drop = []entryRef{}
 	}
-	body, err := json.Marshal(compactRequest{TruncateThroughSeq: truncate, Drop: drop})
+	req := compactRequest{TruncateThroughSeq: truncate, Drop: drop}
+	if plan != nil {
+		req.MarksGeneration, req.PlannedHead = &plan.gen, &plan.head
+	}
+	body, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}

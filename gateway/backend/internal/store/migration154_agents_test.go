@@ -52,6 +52,8 @@ func TestMigration154To157(t *testing.T) {
 				"description", "id", "idle_timeout_seconds", "initial_mode", "max_session_seconds", "max_sessions", "name",
 				"owner_user_id", "repo_hosts", "repo_ref", "repo_url", "repo_user_editable", "slug",
 				"task_permission_wait_seconds", "updated_at",
+				// Added by migration 166.
+				"state_dir", "sync_interval_seconds", "sync_mode", "workspace_gid", "workspace_uid",
 			},
 			"resource_group_agents": {"created_at", "resource_group_id", "template_id"},
 			"agent_sessions": {

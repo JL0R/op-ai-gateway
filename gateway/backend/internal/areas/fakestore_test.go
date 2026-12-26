@@ -5,6 +5,7 @@ package areas
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -47,6 +48,11 @@ type fakeStore struct {
 	purged      bool
 	notify      chan struct{}
 	holdStreams bool
+	// muteStreams holds the records like holdStreams and sends no
+	// heartbeat either (a subscription that went silent).
+	muteStreams bool
+	// failReads answers every journal read with 503.
+	failReads bool
 
 	requests     int
 	missingCalls int
@@ -54,11 +60,16 @@ type fakeStore struct {
 	appendSizes  []int
 	storedChunks int // chunks newly stored by batch-put
 	chunkReads   int // batch-get and single chunk GET/HEAD calls
+	chunkHeads   int // single chunk HEAD calls
+	streams      int // subscribe streams answered so far
 	maxBatchGet  int // most ids in one batch-get
 	ckptReads    int // checkpoint answers served
-	ckptPuts     int
-	compactReqs  []fCompactRequest
-	chunkDeletes []fDeleteRequest
+	journalReads int // journal page reads served
+	// lastMarkEpoch is the lease epoch of the newest mark put.
+	lastMarkEpoch uint64
+	ckptPuts      int
+	compactReqs   []fCompactRequest
+	chunkDeletes  []fDeleteRequest
 
 	// onChunkList runs (without the lock) before a chunk list is answered.
 	onChunkList func()
@@ -82,8 +93,38 @@ type fakeStore struct {
 	stallBatchPut       bool
 	stallCheckpointBody bool
 
+	// exclusive fences every append with the lease epoch, like an
+	// exclusive grant on the storage server.
+	exclusive    bool
+	leaseHolder  string
+	leaseEpoch   uint64
+	leaseExpires time.Time
+	leaseTTL     time.Duration
+	marks        []fMark // ascending by seq
+	marksGen     uint64  // the highest generation issued to a mark
+	marksLists   int     // marks listings answered
+	markDeletes  []uint64
+	// noMarks answers the marks routes like a storage server that
+	// predates them (404 area.not_found).
+	noMarks bool
+	// afterMarksListed runs once the marks answer is decided, before it
+	// is sent; afterCompact after each compact request that succeeded.
+	// Both run without f.mu, to change the marks in a race.
+	afterMarksListed func()
+	afterCompact     func()
+
 	srv  *httptest.Server
 	quit chan struct{} // closed at cleanup: releases every held handler
+}
+
+// fMark is a snapshot mark, with the server's JSON names.
+type fMark struct {
+	Seq         uint64    `json:"seq"`
+	Time        time.Time `json:"time"`
+	Kind        string    `json:"kind"`
+	State       string    `json:"state"`
+	LabelSealed string    `json:"label_sealed"`
+	Gen         uint64    `json:"gen,omitempty"`
 }
 
 type fEntry struct {
@@ -120,6 +161,8 @@ type fEntryRef struct {
 type fCompactRequest struct {
 	TruncateThroughSeq uint64      `json:"truncate_through_seq"`
 	Drop               []fEntryRef `json:"drop"`
+	MarksGeneration    *uint64     `json:"marks_generation"`
+	PlannedHead        *uint64     `json:"planned_head"`
 }
 
 type fDeleteRequest struct {
@@ -189,6 +232,14 @@ func (f *fakeStore) handler() http.Handler {
 	mux.HandleFunc("GET "+a+"/chunks", f.route(true, f.handleChunkList))
 	mux.HandleFunc("POST "+a+"/chunks/delete", f.route(true, f.handleChunkDelete))
 	mux.HandleFunc("DELETE "+a, f.route(true, f.handlePurge))
+	mux.HandleFunc("GET "+a+"/snapshots", f.route(false, f.handleMarks))
+	mux.HandleFunc("POST "+a+"/snapshots", f.route(true, f.handleMarkPut))
+	mux.HandleFunc("DELETE "+a+"/snapshots/{seq}", f.route(true, f.handleMarkDelete))
+	mux.HandleFunc("POST "+a+"/lease/acquire", f.route(true, f.handleLeaseAcquire))
+	mux.HandleFunc("POST "+a+"/lease/renew", f.route(true, f.handleLeaseRenew))
+	mux.HandleFunc("POST "+a+"/lease/release", f.route(true, f.handleLeaseRelease))
+	mux.HandleFunc("POST "+a+"/lease/break", f.route(true, f.handleLeaseBreak))
+	mux.HandleFunc("GET "+a+"/lease", f.route(false, f.handleLease))
 	return mux
 }
 
@@ -251,6 +302,9 @@ func (f *fakeStore) handleMissing(w http.ResponseWriter, r *http.Request) {
 func (f *fakeStore) handleChunkGet(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.chunkReads++
+	if r.Method == http.MethodHead {
+		f.chunkHeads++
+	}
 	b, ok := f.chunks[r.PathValue("id")]
 	f.mu.Unlock()
 	if !ok {
@@ -400,6 +454,7 @@ func (f *fakeStore) handleAppend(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Entries []fEntry `json:"entries"`
+		Epoch   uint64   `json:"epoch"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&req); err != nil {
 		var tooBig *http.MaxBytesError
@@ -434,6 +489,10 @@ func (f *fakeStore) handleAppend(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	f.appendCalls++
 	f.appendSizes = append(f.appendSizes, len(req.Entries))
+	if f.exclusive && !f.fenceLocked(req.Epoch) {
+		fError(w, http.StatusConflict, "area.fenced")
+		return
+	}
 	overlay := map[string]fHead{}
 	var conflicts []fConflict
 	for i := range req.Entries {
@@ -489,10 +548,15 @@ func (f *fakeStore) handleRead(w http.ResponseWriter, r *http.Request) {
 	from, _ := strconv.ParseUint(r.URL.Query().Get("from"), 10, 64)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	f.mu.Lock()
+	f.journalReads++
 	recs, ok := f.readLocked(from, limit)
 	head, oldest := f.head, f.truncated+1
-	hook := f.afterRead
+	hook, fail := f.afterRead, f.failReads
 	f.mu.Unlock()
+	if fail {
+		fError(w, http.StatusServiceUnavailable, "area.unavailable")
+		return
+	}
 	if hook != nil {
 		hook()
 	}
@@ -516,6 +580,9 @@ func (f *fakeStore) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	fl := w.(http.Flusher)
 	fl.Flush()
+	f.mu.Lock()
+	f.streams++
+	f.mu.Unlock()
 	enc := json.NewEncoder(w)
 	next := from
 	for {
@@ -524,7 +591,8 @@ func (f *fakeStore) handleStream(w http.ResponseWriter, r *http.Request) {
 			next = f.truncated + 1
 		}
 		var recs []fRecord
-		if !f.holdStreams {
+		mute := f.muteStreams
+		if !f.holdStreams && !mute {
 			if recs, ok = f.readLocked(next, 0); !ok {
 				f.mu.Unlock()
 				_ = enc.Encode(map[string]string{"code": "area.journal_truncated"})
@@ -549,6 +617,9 @@ func (f *fakeStore) handleStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-time.After(50 * time.Millisecond):
+			if mute {
+				continue
+			}
 			if enc.Encode(map[string]bool{"heartbeat": true}) != nil {
 				return
 			}
@@ -630,6 +701,55 @@ func (f *fakeStore) hold(on bool) {
 	f.mu.Unlock()
 }
 
+// mute silences every subscribe stream (no records, no heartbeats) while on.
+func (f *fakeStore) mute(on bool) {
+	f.mu.Lock()
+	f.muteStreams = on
+	f.wake()
+	f.mu.Unlock()
+}
+
+// failJournalReads makes every journal read answer 503 while on.
+func (f *fakeStore) failJournalReads(on bool) {
+	f.mu.Lock()
+	f.failReads = on
+	f.mu.Unlock()
+}
+
+func (f *fakeStore) streamCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.streams
+}
+
+func (f *fakeStore) chunkHeadCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.chunkHeads
+}
+
+// rollback restores the area to its state at seq n, as if its directory
+// were restored from a backup taken then: the later records and their heads
+// are gone and the next append gets seq n+1. It assumes no truncation and
+// no checkpoint above n.
+func (f *fakeStore) rollback(n uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var kept []fRecord
+	heads := map[string]fHead{}
+	for _, rec := range f.history {
+		if rec.Seq > n {
+			break
+		}
+		kept = append(kept, rec)
+		for _, e := range rec.Entries {
+			heads[e.FileID] = fHead{version: e.NewVersionID, deleted: e.Kind == "delete"}
+		}
+	}
+	f.history, f.records, f.heads, f.head = kept, slices.Clone(kept), heads, n
+	f.wake()
+}
+
 func (f *fakeStore) counters() (requests, missing, appends, stored int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -652,6 +772,12 @@ func (f *fakeStore) chunkReadCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.chunkReads
+}
+
+func (f *fakeStore) journalReadCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.journalReads
 }
 
 func (f *fakeStore) checkpointReads() int {
@@ -724,6 +850,18 @@ func (f *fakeStore) handleCheckpointPut(w http.ResponseWriter, r *http.Request) 
 		fError(w, http.StatusBadRequest, "area.invalid_request")
 		return
 	}
+	if q := r.URL.Query(); q.Has("marks_generation") {
+		gen, gerr := strconv.ParseUint(q.Get("marks_generation"), 10, 64)
+		head, herr := strconv.ParseUint(q.Get("planned_head"), 10, 64)
+		if gerr != nil || herr != nil {
+			fError(w, http.StatusBadRequest, "area.invalid_request")
+			return
+		}
+		if f.marksChangedLocked(gen, head) {
+			fError(w, http.StatusConflict, "area.marks_changed")
+			return
+		}
+	}
 	f.ckptPuts++
 	f.ckpts[seq] = body
 	if seq >= f.ckptSeq {
@@ -747,6 +885,14 @@ func (f *fakeStore) handleCompact(w http.ResponseWriter, r *http.Request) {
 	f.compactReqs = append(f.compactReqs, req)
 	if f.failCompact {
 		fError(w, http.StatusServiceUnavailable, "area.unavailable")
+		return
+	}
+	if (req.MarksGeneration == nil) != (req.PlannedHead == nil) {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	if req.MarksGeneration != nil && f.marksChangedLocked(*req.MarksGeneration, *req.PlannedHead) {
+		fError(w, http.StatusConflict, "area.marks_changed")
 		return
 	}
 	n := req.TruncateThroughSeq
@@ -799,6 +945,11 @@ func (f *fakeStore) handleCompact(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f.wake()
+	if hook := f.afterCompact; hook != nil {
+		f.mu.Unlock()
+		hook()
+		f.mu.Lock()
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -906,4 +1057,223 @@ func (f *fakeStore) setAfterRead(fn func()) {
 	f.mu.Lock()
 	f.afterRead = fn
 	f.mu.Unlock()
+}
+
+// --- snapshot marks and the exclusive lease ---
+
+// putMark stores a mark directly (as a workload agent would have) with the
+// next generation, like the storage server's new, re-put or promoted mark;
+// a mark at a marked seq replaces it.
+func (f *fakeStore) putMark(seq uint64, kind string, at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.marksGen++
+	f.marks = slices.DeleteFunc(f.marks, func(m fMark) bool { return m.Seq == seq })
+	f.marks = append(f.marks, fMark{Seq: seq, Time: at.UTC(), Kind: kind, State: "paused", Gen: f.marksGen})
+	slices.SortFunc(f.marks, func(a, b fMark) int { return cmp.Compare(a.Seq, b.Seq) })
+}
+
+// marksChangedLocked is the storage server's refusal rule: a mark below
+// head newer than gen.
+func (f *fakeStore) marksChangedLocked(gen, head uint64) bool {
+	for _, m := range f.marks {
+		if m.Seq < head && m.Gen > gen {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeStore) markList() []fMark {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.marks)
+}
+
+func (f *fakeStore) handleMarks(w http.ResponseWriter, _ *http.Request) {
+	f.mu.Lock()
+	marks, gen, none, hook := slices.Clone(f.marks), f.marksGen, f.noMarks, f.afterMarksListed
+	f.marksLists++
+	f.mu.Unlock()
+	if none {
+		fError(w, http.StatusNotFound, "area.not_found")
+		return
+	}
+	if marks == nil {
+		marks = []fMark{}
+	}
+	if hook != nil {
+		hook()
+	}
+	fWriteJSON(w, http.StatusOK, map[string]any{"snapshots": marks, "generation": gen})
+}
+
+// handleMarkPut stores a mark as the holder of a lease puts it; the fake
+// keeps the epoch of the last put in lastMarkEpoch.
+func (f *fakeStore) handleMarkPut(w http.ResponseWriter, r *http.Request) {
+	var m struct {
+		Seq   uint64 `json:"seq"`
+		Kind  string `json:"kind"`
+		State string `json:"state"`
+		Epoch uint64 `json:"epoch"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&m); err != nil || m.Seq == 0 {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	f.mu.Lock()
+	f.marksGen++
+	f.marks = slices.DeleteFunc(f.marks, func(x fMark) bool { return x.Seq == m.Seq })
+	f.marks = append(f.marks, fMark{Seq: m.Seq, Time: time.Now().UTC(), Kind: m.Kind, State: m.State, Gen: f.marksGen})
+	slices.SortFunc(f.marks, func(a, b fMark) int { return cmp.Compare(a.Seq, b.Seq) })
+	f.lastMarkEpoch = m.Epoch
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (f *fakeStore) handleMarkDelete(w http.ResponseWriter, r *http.Request) {
+	seq, err := strconv.ParseUint(r.PathValue("seq"), 10, 64)
+	if err != nil || seq == 0 {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	q := r.URL.Query()
+	if q.Has("kind") != q.Has("time") {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	var at time.Time
+	if q.Has("time") {
+		if at, err = time.Parse(time.RFC3339Nano, q.Get("time")); err != nil {
+			fError(w, http.StatusBadRequest, "area.invalid_request")
+			return
+		}
+	}
+	f.mu.Lock()
+	f.markDeletes = append(f.markDeletes, seq)
+	// A delete keeps the generation, like the storage server's.
+	f.marks = slices.DeleteFunc(f.marks, func(m fMark) bool {
+		return m.Seq == seq && (!q.Has("kind") || m.Kind == q.Get("kind") && m.Time.Equal(at))
+	})
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// setLease makes holder hold the lease with epoch until expires.
+func (f *fakeStore) setLease(holder string, epoch uint64, expires time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exclusive = true
+	f.leaseHolder, f.leaseEpoch, f.leaseExpires, f.leaseTTL = holder, epoch, expires, 30*time.Second
+}
+
+func (f *fakeStore) leaseLiveLocked() bool {
+	return f.leaseHolder != "" && f.clock().Before(f.leaseExpires)
+}
+
+func (f *fakeStore) fenceLocked(epoch uint64) bool {
+	return epoch != 0 && epoch == f.leaseEpoch && f.leaseLiveLocked()
+}
+
+func (f *fakeStore) handleLeaseAcquire(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Holder     string `json:"holder"`
+		TTLSeconds int64  `json:"ttl_seconds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Holder == "" || req.TTLSeconds < 1 || req.TTLSeconds > 3600 {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.leaseLiveLocked() && f.leaseHolder != req.Holder {
+		fWriteJSON(w, http.StatusConflict, map[string]any{"code": "area.leased", "holder": f.leaseHolder, "expires_in_seconds": 30})
+		return
+	}
+	f.leaseEpoch++
+	f.leaseHolder, f.leaseTTL = req.Holder, time.Duration(req.TTLSeconds)*time.Second
+	f.leaseExpires = f.clock().Add(f.leaseTTL).UTC()
+	fWriteJSON(w, http.StatusOK, map[string]any{"epoch": f.leaseEpoch, "expires_at": f.leaseExpires})
+}
+
+func (f *fakeStore) decodeEpoch(w http.ResponseWriter, r *http.Request) (uint64, bool) {
+	var req struct {
+		Epoch uint64 `json:"epoch"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		fError(w, http.StatusBadRequest, "area.invalid_request")
+		return 0, false
+	}
+	return req.Epoch, true
+}
+
+func (f *fakeStore) handleLeaseRenew(w http.ResponseWriter, r *http.Request) {
+	epoch, ok := f.decodeEpoch(w, r)
+	if !ok {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.fenceLocked(epoch) {
+		fError(w, http.StatusConflict, "area.fenced")
+		return
+	}
+	f.leaseExpires = f.clock().Add(f.leaseTTL).UTC()
+	fWriteJSON(w, http.StatusOK, map[string]any{"expires_at": f.leaseExpires})
+}
+
+func (f *fakeStore) handleLeaseRelease(w http.ResponseWriter, r *http.Request) {
+	epoch, ok := f.decodeEpoch(w, r)
+	if !ok {
+		return
+	}
+	f.mu.Lock()
+	if epoch == f.leaseEpoch {
+		f.leaseHolder, f.leaseExpires = "", time.Time{}
+	}
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (f *fakeStore) handleLeaseBreak(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Epoch uint64 `json:"epoch"`
+	}
+	if r.ContentLength != 0 {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	f.mu.Lock()
+	if req.Epoch != 0 && req.Epoch != f.leaseEpoch {
+		epoch := f.leaseEpoch
+		f.mu.Unlock()
+		fWriteJSON(w, http.StatusOK, map[string]any{"epoch": epoch, "broken": false})
+		return
+	}
+	f.leaseEpoch++
+	f.leaseHolder, f.leaseExpires = "", time.Time{}
+	epoch := f.leaseEpoch
+	f.mu.Unlock()
+	fWriteJSON(w, http.StatusOK, map[string]any{"epoch": epoch, "broken": true})
+}
+
+func (f *fakeStore) handleLease(w http.ResponseWriter, _ *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]any{"holder": "", "epoch": f.leaseEpoch}
+	if f.leaseLiveLocked() {
+		out["holder"], out["expires_at"] = f.leaseHolder, f.leaseExpires
+	}
+	fWriteJSON(w, http.StatusOK, out)
+}
+
+func (f *fakeStore) compactRequests() []fCompactRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.compactReqs)
+}
+
+func (f *fakeStore) markDeletesList() []uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.markDeletes)
 }

@@ -69,6 +69,13 @@ type ImagesSettings struct {
 	Approval       string   `json:"approval"`
 }
 
+// FilesSettings are the settings of a builtin_files instance. Approval is the
+// setting of its write tools; its read tools never ask (mcpgw.ToolApproval).
+type FilesSettings struct {
+	CallsPerMinute int    `json:"calls_per_minute"`
+	Approval       string `json:"approval"`
+}
+
 // Transports and identity modes of a container server.
 const (
 	TransportHTTP  = "http"
@@ -198,7 +205,7 @@ func normalizeCredentialFields(in []CredentialField) ([]CredentialField, error) 
 }
 
 // ParseSettings decodes raw for kind, applies the defaults and validates the
-// ranges. It returns a WebSearchSettings, ImagesSettings or ContainerSettings
+// ranges. It returns a WebSearchSettings, ImagesSettings, FilesSettings or ContainerSettings
 // value with normalised domains, so marshalling the result gives the canonical
 // stored form. Keys it does not know (such as the *_set flags of a masked
 // document) are ignored. An empty raw is an empty object. Any failure is
@@ -221,6 +228,12 @@ func ParseSettings(kind string, raw json.RawMessage) (any, error) {
 			return nil, ErrSettingsInvalid
 		}
 		return normalizeImages(s)
+	case KindFiles:
+		var s FilesSettings
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return nil, ErrSettingsInvalid
+		}
+		return normalizeFiles(s)
 	case KindContainer:
 		var s ContainerSettings
 		if err := json.Unmarshal(raw, &s); err != nil {
@@ -245,7 +258,7 @@ func ApprovalOf(kind string, stored json.RawMessage) string {
 }
 
 func defaultApproval(kind string) string {
-	if kind == KindContainer {
+	if kind == KindContainer || kind == KindFiles {
 		return ApprovalRequired
 	}
 	return ApprovalAuto
@@ -357,6 +370,17 @@ func normalizeImages(s ImagesSettings) (ImagesSettings, error) {
 	}
 	if s.Approval, err = approvalOrDefault(s.Approval, ApprovalAuto); err != nil {
 		return ImagesSettings{}, err
+	}
+	return s, nil
+}
+
+func normalizeFiles(s FilesSettings) (FilesSettings, error) {
+	var err error
+	if s.CallsPerMinute, err = rangeOrDefault(s.CallsPerMinute, DefaultCallsPerMinute, MinCallsPerMinute, MaxCallsPerMinute); err != nil {
+		return FilesSettings{}, err
+	}
+	if s.Approval, err = approvalOrDefault(s.Approval, ApprovalRequired); err != nil {
+		return FilesSettings{}, err
 	}
 	return s, nil
 }

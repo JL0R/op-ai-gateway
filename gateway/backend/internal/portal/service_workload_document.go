@@ -61,6 +61,17 @@ type AgentWorkloadContainerDTO struct {
 	Transport    string `json:"transport"`
 	PerUser      bool   `json:"per_user"`
 	MaxInstances int    `json:"max_instances"`
+	// Volumes are the container's persistent volumes (documentVolumes);
+	// omitted when it has none. Part of SpecHash (settings and area id).
+	Volumes []AgentWorkloadVolumeDTO `json:"volumes,omitempty"`
+	// VolumeAreaIDs are the live volume areas of a container with volumes:
+	// its own and, for a per_user server, its users' (documentVolumeAreaIDs).
+	// The agent deletes a kept volume working copy whose area is not among
+	// them. Omitted when the gateway does not list them (no volumes, file
+	// areas unusable, or more than maxDocumentVolumeAreaIDs): the agent then
+	// keeps such a copy by age only; a listed empty set is []. Not part of
+	// SpecHash: a user's new volume restarts nothing.
+	VolumeAreaIDs *[]string `json:"volume_area_ids,omitempty"`
 	// credentialEnvs is a per_user server's credential declarations as sorted
 	// "name=env" pairs. It is not sent (the agent learns the values from the
 	// request that creates an instance) but is part of SpecHash: a field
@@ -370,7 +381,10 @@ func workloadSpecHash(c AgentWorkloadContainerDTO) string {
 		PerUser        bool     `json:"per_user,omitempty"`
 		MaxInstances   int      `json:"max_instances,omitempty"`
 		CredentialEnvs []string `json:"credential_envs,omitempty"`
-	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, typeInHash(c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances), perUserCredentialEnvs(c)})
+		// Volumes count only when there are any, so a container without
+		// volumes keeps the hash it had before they existed.
+		Volumes []volumeHashEntry `json:"volumes,omitempty"`
+	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, typeInHash(c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances), perUserCredentialEnvs(c), volumesInHash(c.Volumes)})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
@@ -409,6 +423,15 @@ func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.Workload
 	if c.WorkloadType == routing.WorkloadTypeMcp {
 		if err := s.applyMcpFields(ctx, c, &entry); err != nil {
 			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: mcp settings: %w", c.ID, err)
+		}
+	}
+	if len(c.Volumes) > 0 {
+		if entry.Volumes, err = s.documentVolumes(ctx, c, entry.PerUser); err != nil {
+			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: volumes: %w", c.ID, err)
+		}
+		entry.SpecHash = workloadSpecHash(entry)
+		if entry.VolumeAreaIDs, err = s.documentVolumeAreaIDs(ctx, c.ID); err != nil {
+			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: volume areas: %w", c.ID, err)
 		}
 	}
 	return entry, nil
@@ -470,6 +493,62 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 	return dto
 }
 
+// budgetContainerEntry is c's document entry for the budget: the entry with
+// its volumes at their largest (budgetVolumes).
+func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadContainer, secrets map[string]string, registry string) (AgentWorkloadContainerDTO, error) {
+	e := workloadContainerEntry(c, secrets, registry)
+	perUser := false
+	if len(c.Volumes) > 0 {
+		var err error
+		if perUser, err = s.workloadPerUser(ctx, c); err != nil {
+			return AgentWorkloadContainerDTO{}, err
+		}
+	}
+	e.Volumes = budgetVolumes(c, perUser)
+	if len(c.Volumes) > 0 {
+		n, err := s.budgetVolumeAreaCount(ctx, c, perUser)
+		if err != nil {
+			return AgentWorkloadContainerDTO{}, err
+		}
+		ids := budgetVolumeAreaIDs(n)
+		e.VolumeAreaIDs = &ids
+	}
+	return e, nil
+}
+
+// budgetVolumeAreaCount is how many VolumeAreaIDs c's entry may carry: up to
+// maxDocumentVolumeAreaIDs for a per_user server (an area per user), else
+// one per declared volume -- or the live volume areas of the container, when
+// more are still live (a renamed volume's old area until the sweep).
+func (s *Service) budgetVolumeAreaCount(ctx context.Context, c routing.WorkloadContainer, perUser bool) (int, error) {
+	if perUser {
+		return maxDocumentVolumeAreaIDs, nil
+	}
+	live, err := s.documentVolumeAreaIDs(ctx, c.ID)
+	if err != nil {
+		return 0, err
+	}
+	if live == nil {
+		return len(c.Volumes), nil
+	}
+	return min(max(len(c.Volumes), len(*live)), maxDocumentVolumeAreaIDs), nil
+}
+
+// workloadPerUser reports whether c is the definition of a per-user MCP
+// server (its document entry is per_user). Settings that cannot be read
+// count as not per-user: the larger budget.
+func (s *Service) workloadPerUser(ctx context.Context, c routing.WorkloadContainer) (bool, error) {
+	if c.WorkloadType != routing.WorkloadTypeMcp {
+		return false, nil
+	}
+	srv, found, err := s.mcpServerForContainer(ctx, c.ID)
+	if err != nil || !found {
+		return false, err
+	}
+	cs, err := containerSettingsOf(srv)
+	return err == nil && cs.Identity == mcpconf.IdentityPerUser, nil
+}
+
 // openForBudget opens a sealed value for the document budget. A value that
 // cannot be opened counts in its sealed form: the derivation itself fails on
 // it, and a write that repairs it must not be refused because of it.
@@ -518,14 +597,22 @@ func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID stri
 		if err != nil {
 			return err
 		}
-		doc.Containers = append(doc.Containers, workloadContainerEntry(c, sec, s.openForBudget(c.RegistryAuth)))
+		e, err := s.budgetContainerEntry(ctx, c, sec, s.openForBudget(c.RegistryAuth))
+		if err != nil {
+			return err
+		}
+		doc.Containers = append(doc.Containers, e)
 	}
 	if secrets == nil {
 		if secrets, err = s.budgetSecrets(ctx, next.ID); err != nil {
 			return err
 		}
 	}
-	doc.Containers = append(doc.Containers, workloadContainerEntry(next, secrets, s.openForBudget(next.RegistryAuth)))
+	e, err := s.budgetContainerEntry(ctx, next, secrets, s.openForBudget(next.RegistryAuth))
+	if err != nil {
+		return err
+	}
+	doc.Containers = append(doc.Containers, e)
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return err

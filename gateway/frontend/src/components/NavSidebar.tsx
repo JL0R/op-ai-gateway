@@ -25,6 +25,7 @@ export function NavSidebar({
   agentsEnabled = false,
   canCreateOwnAgents = false,
   canManageAgentTemplates = false,
+  filesEnabled = false,
   mirrorEnabled = false,
   systemAdminMode = false,
   t,
@@ -58,6 +59,8 @@ export function NavSidebar({
   agentsEnabled?: boolean;
   canCreateOwnAgents?: boolean;
   canManageAgentTemplates?: boolean;
+  // Gates the "file-projects" item (the EFFECTIVE files switch).
+  filesEnabled?: boolean;
   mirrorEnabled?: boolean;
   // System-admin step-up mode: a system_admin session starts as a plain admin
   // (system scope withheld) until it elevates. The system/netbird/certificates/
@@ -86,6 +89,7 @@ export function NavSidebar({
     agentsEnabled,
     canCreateOwnAgents,
     canManageAgentTemplates,
+    filesEnabled,
     mirrorEnabled,
   };
   const visible = navItems.filter((item) => viewRegistry[item.id].gate(gateCtx));

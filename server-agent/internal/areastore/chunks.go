@@ -114,10 +114,11 @@ func (s *Store) PutChunk(id string, sealed io.Reader, size, quota int64) error {
 		_ = s.root.Remove(tmp)
 		return err
 	}
-	syncDir(s.root, dir)
+	// The chunk is in place either way; count it, then report a failed
+	// directory fsync (a retried put finds it and touches it).
 	s.chunkBytes += size
 	s.chunkCount++
-	return nil
+	return syncDir(s.root, dir)
 }
 
 // touchLocked refreshes the mtime of name; done is false when it does not

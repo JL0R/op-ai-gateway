@@ -88,6 +88,12 @@ function makeStore(overrides: Partial<ChatStore> = {}): ChatStore {
     ],
     activeChatId: 'c1',
     chatsLoading: false,
+    activeChatCanWrite: true,
+    canAnswerApprovals: true,
+    fileProjects: [],
+    refreshFileProjects: vi.fn(),
+    refreshChats: vi.fn(),
+    newProjectChat: vi.fn(),
     selectChat: vi.fn(),
     deleteChat: vi.fn(),
     renameChat: vi.fn(),
@@ -96,6 +102,7 @@ function makeStore(overrides: Partial<ChatStore> = {}): ChatStore {
     newChat: vi.fn(),
     setInput: vi.fn(),
     handleFiles: vi.fn(async () => {}),
+    attachImageFile: vi.fn(async () => {}),
     removeImage: vi.fn(),
     attachRecording: vi.fn(async () => {}),
     removeAudio: vi.fn(),
@@ -363,6 +370,130 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       const { onToggle } = renderSidebar(store, false);
       fireEvent.click(screen.getByRole('button', { name: t.chatCollapseList }));
       expect(onToggle).toHaveBeenCalledTimes(1);
+    });
+
+    describe('project chats', () => {
+      const projectStore = (overrides: Partial<ChatStore> = {}) =>
+        makeStore({
+          fileProjects: [
+            { id: 'fp_1', name: 'Apollo', role: 'writer' },
+            { id: 'fp_2', name: 'Borealis', role: 'reader' },
+          ],
+          chats: [
+            { id: 'c1', title: 'Mine', created_at: '', updated_at: '2026-07-17T13:00:00Z' },
+            {
+              id: 'p1',
+              title: 'Launch plan',
+              created_at: '',
+              updated_at: '2026-07-17T12:00:00Z',
+              project_id: 'fp_1',
+              shared: true,
+              can_write: true,
+              is_creator: false,
+              creator_name: 'Wanda Writer',
+            },
+            {
+              id: 'p2',
+              title: 'Read me',
+              created_at: '',
+              updated_at: '2026-07-17T11:00:00Z',
+              project_id: 'fp_2',
+              shared: true,
+              can_write: false,
+              creator_name: '',
+              former_member: true,
+            },
+          ],
+          ...overrides,
+        });
+
+      it('lists shared project chats under the project in the sidebar', () => {
+        renderSidebar(projectStore());
+        const apollo = screen.getByTestId('chat-project-fp_1');
+        expect(within(apollo).getByText('Apollo')).toBeInTheDocument();
+        expect(within(apollo).getByText('Launch plan')).toBeInTheDocument();
+        expect(
+          within(apollo).getByText(
+            `${t.chatSharedBadge} · ${t.chatProjectCreatorBy('Wanda Writer')}`,
+          ),
+        ).toBeInTheDocument();
+        // The personal chat stays in the personal list, outside every project section.
+        expect(within(apollo).queryByText('Mine')).toBeNull();
+        expect(screen.getByText('Mine')).toBeInTheDocument();
+      });
+
+      it('marks a chat the caller can only read and takes its rename and delete away', () => {
+        renderSidebar(projectStore());
+        const borealis = screen.getByTestId('chat-project-fp_2');
+        expect(
+          within(borealis).getByText(`${t.chatReadOnlyBadge} · ${t.fileProjectChatFormerMember}`),
+        ).toBeInTheDocument();
+        const row = within(borealis).getByText('Read me').closest('li')!;
+        expect(within(row).getByRole('button', { name: t.chatRename })).toHaveAttribute(
+          'aria-disabled',
+          'true',
+        );
+        expect(within(row).getByRole('button', { name: t.chatDelete })).toHaveAttribute(
+          'aria-disabled',
+          'true',
+        );
+        // A reader starts no chat in the project.
+        expect(
+          within(borealis).queryByRole('button', { name: new RegExp(t.chatProjectNewShared) }),
+        ).toBeNull();
+      });
+
+      it('offers delete only to the creator of a project chat', () => {
+        renderSidebar(projectStore());
+        const row = within(screen.getByTestId('chat-project-fp_1'))
+          .getByText('Launch plan')
+          .closest('li')!;
+        // A writer who did not create the chat cannot delete it.
+        expect(within(row).getByRole('button', { name: t.chatDelete })).toHaveAttribute(
+          'aria-disabled',
+          'true',
+        );
+        cleanup();
+        renderSidebar(
+          projectStore({
+            chats: [
+              {
+                id: 'p1',
+                title: 'Launch plan',
+                created_at: '',
+                updated_at: '2026-07-17T12:00:00Z',
+                project_id: 'fp_1',
+                shared: true,
+                can_write: true,
+                is_creator: true,
+              },
+            ],
+          }),
+        );
+        const own = screen.getByText('Launch plan').closest('li')!;
+        expect(within(own).getByRole('button', { name: t.chatDelete })).not.toHaveAttribute(
+          'aria-disabled',
+          'true',
+        );
+      });
+
+      it('starts a shared or a private chat in a project the caller writes in', () => {
+        const store = projectStore();
+        renderSidebar(store);
+        fireEvent.click(screen.getByRole('button', { name: `${t.chatProjectNewShared} (Apollo)` }));
+        expect(store.newProjectChat).toHaveBeenCalledWith('fp_1', true);
+        fireEvent.click(
+          screen.getByRole('button', { name: `${t.chatProjectNewPrivate} (Apollo)` }),
+        );
+        expect(store.newProjectChat).toHaveBeenCalledWith('fp_1', false);
+      });
+
+      it('re-reads the chat list and the projects when it opens', () => {
+        const store = projectStore();
+        renderSidebar(store);
+        expect(store.refreshChats).toHaveBeenCalled();
+        expect(store.refreshFileProjects).toHaveBeenCalled();
+      });
     });
   });
 }

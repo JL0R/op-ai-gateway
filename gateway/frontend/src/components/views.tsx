@@ -19,6 +19,7 @@ import {
   Container,
   Cpu,
   FolderKanban,
+  FolderOpen,
   HardDrive,
   KeyRound,
   Vault as VaultIcon,
@@ -63,6 +64,7 @@ import { VendorAccountsView } from './VendorAccountsView';
 import { UsersView } from './UsersView';
 import { GroupsView } from './GroupsView';
 import { ProjectsView } from './ProjectsView';
+import { FileProjectsPage } from './projects/FileProjectsPage';
 import { ManagementView } from './ManagementView';
 import { ToolsView } from './ToolsView';
 import { SystemSettings } from './SystemSettings';
@@ -104,6 +106,9 @@ export type ViewGateCtx = {
   canCreateOwnAgents: boolean;
   // The caller may manage agent templates (an admin or a workload-right holder); from the agents probe.
   canManageAgentTemplates: boolean;
+  // The EFFECTIVE files switch (the files sub-switch AND storage): gates the Projects view and
+  // shows the file panel beside the chat.
+  filesEnabled: boolean;
 };
 
 // Everything a `render` needs to produce a view's content. Extends
@@ -141,6 +146,11 @@ export type ViewRenderCtx = ViewGateCtx & {
   onActivityUnauthorized: () => void;
   onSystemSettingsSaved: () => void;
   onSelectLocale: (locale: Locale) => void;
+  // The token of the file-project invite link the portal was opened with (null: none or
+  // handled), the call that marks it handled, and the switch to another view.
+  fileProjectInviteToken: string | null;
+  onFileProjectInviteHandled: () => void;
+  onNavigate: (view: View) => void;
 };
 
 export type ViewEntry = {
@@ -184,7 +194,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
     href: '/chat',
     icon: MessageSquare,
     gate: alwaysVisible,
-    render: (ctx) => <Chat t={ctx.t} />,
+    render: (ctx) => <Chat t={ctx.t} filesApi={ctx.filesEnabled ? ctx.api : undefined} />,
   },
   tokens: {
     id: 'tokens',
@@ -219,6 +229,23 @@ export const viewRegistry: Record<View, ViewEntry> = {
     icon: FolderKanban,
     gate: alwaysVisible,
     render: (ctx) => <ProjectsView t={ctx.t} api={ctx.api} role={ctx.role} userId={ctx.userId} />,
+  },
+  'file-projects': {
+    id: 'file-projects',
+    labelKey: 'fileProjects',
+    href: '/file-projects',
+    icon: FolderOpen,
+    gate: (ctx) => ctx.filesEnabled,
+    render: (ctx) => (
+      <FileProjectsPage
+        t={ctx.t}
+        api={ctx.api}
+        userId={ctx.userId}
+        inviteToken={ctx.fileProjectInviteToken}
+        onInviteHandled={ctx.onFileProjectInviteHandled}
+        onOpenChatView={() => ctx.onNavigate('chat')}
+      />
+    ),
   },
   usage: {
     id: 'usage',

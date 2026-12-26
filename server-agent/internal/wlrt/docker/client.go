@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,6 +144,21 @@ type HostConfig struct {
 	// stdout must not be written to the host's disk); nil keeps the
 	// daemon's default driver.
 	LogConfig *LogConfig `json:"LogConfig,omitempty"`
+	// Mounts are the bind mounts of an agent instance's area working
+	// copies, each a directory the runtime created itself (wlrt
+	// policyMounts); Create refuses any other kind of mount.
+	Mounts []Mount `json:"Mounts,omitempty"`
+}
+
+// MountTypeBind is the only mount type the client sends.
+const MountTypeBind = "bind"
+
+// Mount is one entry of HostConfig.Mounts.
+type Mount struct {
+	Type     string `json:"Type"`
+	Source   string `json:"Source"`
+	Target   string `json:"Target"`
+	ReadOnly bool   `json:"ReadOnly,omitempty"`
 }
 
 // LogConfig selects a container's log driver.
@@ -168,6 +184,10 @@ type ContainerInfo struct {
 	HostPort    int // ephemeral 127.0.0.1 port of the published tcp port, 0 when none
 	ImageDigest string
 	Labels      map[string]string
+	// User is the configured user of the container's process (the image's
+	// USER unless the create config set one): "", a name, "uid" or
+	// "uid:gid".
+	User string
 }
 
 // ContainerSummary is one entry of the container list.
@@ -594,6 +614,13 @@ func (c *Client) Create(ctx context.Context, name string, cfg CreateConfig) (str
 		// network: only an agent-owned op-wl-<id> network is acceptable.
 		return "", fail(ReasonDaemonError)
 	}
+	for _, m := range cfg.HostConfig.Mounts {
+		// Only a bind mount between absolute paths: never a volume, a tmpfs
+		// or a named pipe, whatever a caller builds.
+		if m.Type != MountTypeBind || !path.IsAbs(m.Target) || !strings.HasPrefix(m.Source, "/") {
+			return "", fail(ReasonDaemonError)
+		}
+	}
 	var out struct {
 		ID       string   `json:"Id"`
 		Warnings []string `json:"Warnings"`
@@ -623,6 +650,109 @@ func (c *Client) Stop(ctx context.Context, id string, grace time.Duration) error
 	return c.call(ctx, grace+stopSlack, http.MethodPost, containerPath(id, "/stop"), q, false, http.StatusNoContent, http.StatusNotModified)
 }
 
+// Kill kills a container's process at once (SIGKILL). A container that is
+// not running (409) counts as killed.
+func (c *Client) Kill(ctx context.Context, id string) error {
+	return c.call(ctx, apiTimeout, http.MethodPost, containerPath(id, "/kill"), nil, false, http.StatusNoContent, http.StatusConflict)
+}
+
+// Pause freezes every process of a running container (the cgroup freezer):
+// nothing it holds open changes until Unpause. A container that is not
+// running cannot be paused (docker_error).
+func (c *Client) Pause(ctx context.Context, id string) error {
+	return c.call(ctx, apiTimeout, http.MethodPost, containerPath(id, "/pause"), nil, false, http.StatusNoContent)
+}
+
+// Unpause thaws a paused container. One that is not paused (409) counts as
+// unpaused.
+func (c *Client) Unpause(ctx context.Context, id string) error {
+	return c.call(ctx, apiTimeout, http.MethodPost, containerPath(id, "/unpause"), nil, false, http.StatusNoContent, http.StatusConflict)
+}
+
+// execPollEvery is how often Exec reads whether its process ended.
+var execPollEvery = 200 * time.Millisecond
+
+// Exec runs cmd in the running container id, detached (no stream: its
+// output goes nowhere), and waits for it to end: the answer is its exit
+// code. execID names the process once it was started, also when ctx ends
+// first -- the process then keeps running in the container (the Engine API
+// cannot stop an exec), and ExecRunning tells when it ended.
+func (c *Client) Exec(ctx context.Context, id string, cmd []string) (execID string, code int, err error) {
+	if len(cmd) == 0 {
+		return "", 0, fail(ReasonDaemonError)
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	body := map[string]any{"Cmd": cmd, "AttachStdin": false, "AttachStdout": false, "AttachStderr": false, "Tty": false}
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodPost, path: containerPath(id, "/exec"), body: body}, &created, http.StatusCreated); err != nil {
+		return "", 0, err
+	}
+	if created.ID == "" || strings.ContainsAny(created.ID, "/?#") {
+		return "", 0, fail(ReasonDaemonError)
+	}
+	if err := c.callJSON(ctx, "/exec/"+created.ID+"/start", map[string]any{"Detach": true, "Tty": false}, http.StatusOK, http.StatusNoContent); err != nil {
+		return "", 0, err
+	}
+	for {
+		running, code, err := c.execState(ctx, created.ID)
+		if err != nil {
+			return created.ID, 0, err
+		}
+		if !running {
+			return created.ID, code, nil
+		}
+		t := time.NewTimer(execPollEvery)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return created.ID, 0, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// ExecRunning reports whether the exec process execID (from Exec) still
+// runs. An exec the daemon no longer knows (its container is gone) has
+// ended.
+func (c *Client) ExecRunning(ctx context.Context, execID string) (bool, error) {
+	if execID == "" || strings.ContainsAny(execID, "/?#") {
+		return false, fail(ReasonDaemonError)
+	}
+	running, _, err := c.execState(ctx, execID)
+	if ReasonOf(err) == ReasonNotFound {
+		return false, nil
+	}
+	return running, err
+}
+
+func (c *Client) execState(ctx context.Context, execID string) (running bool, code int, err error) {
+	var st struct {
+		Running  bool `json:"Running"`
+		ExitCode int  `json:"ExitCode"`
+	}
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: "/exec/" + execID + "/json"}, &st, http.StatusOK); err != nil {
+		return false, 0, err
+	}
+	return st.Running, st.ExitCode, nil
+}
+
+// callJSON is a POST with a JSON body whose answer is of no interest.
+func (c *Client) callJSON(ctx context.Context, p string, body any, success ...int) error {
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
+	resp, err := c.do(ctx, http.MethodPost, p, nil, nil, body)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if !ok(resp, success...) {
+		return statusErr(resp, false)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxJSONBody))
+	return nil
+}
+
 // Restart restarts a container, waiting up to grace for its process to stop
 // before the daemon kills it.
 func (c *Client) Restart(ctx context.Context, id string, grace time.Duration) error {
@@ -645,6 +775,7 @@ func (c *Client) Inspect(ctx context.Context, id string) (ContainerInfo, error) 
 		Config struct {
 			Image  string            `json:"Image"`
 			Labels map[string]string `json:"Labels"`
+			User   string            `json:"User"`
 		} `json:"Config"`
 		State struct {
 			Status     string `json:"Status"`
@@ -665,7 +796,7 @@ func (c *Client) Inspect(ctx context.Context, id string) (ContainerInfo, error) 
 		ID: raw.ID, State: raw.State.Status, Running: raw.State.Running,
 		ExitCode: raw.State.ExitCode, OOMKilled: raw.State.OOMKilled,
 		StartedAt: parseTime(raw.State.StartedAt), FinishedAt: parseTime(raw.State.FinishedAt),
-		Labels: raw.Config.Labels, ImageDigest: raw.Image,
+		Labels: raw.Config.Labels, ImageDigest: raw.Image, User: raw.Config.User,
 	}
 	if i := strings.LastIndexByte(raw.Config.Image, '@'); i >= 0 {
 		info.ImageDigest = raw.Config.Image[i+1:]

@@ -2,10 +2,10 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 // The chat-group routes (a user's named sets of chats that share one file area).
-// No portal view uses them in phase 1; the client exists for the file panel of a
-// later phase. Every call answers 409 while the files module is off.
+// A user's own groups, and the groups of a file project (project_id), which share
+// that project's area. Every call answers 409 while the files module is off.
 
-import { type Fetcher, request, requestNoContent } from './transport';
+import { buildQueryString, type Fetcher, request, requestNoContent } from './transport';
 
 export interface ChatGroup {
   id: string;
@@ -15,10 +15,19 @@ export interface ChatGroup {
 
 export function chatGroupsApi(fetcher: Fetcher) {
   return {
-    listChatGroups: () => request<{ data: ChatGroup[] }>(fetcher, '/api/portal/chat-groups'),
-    // 400 chat_groups.name_invalid, 409 chat_groups.name_taken.
-    createChatGroup: (name: string) =>
-      request<ChatGroup>(fetcher, '/api/portal/chat-groups', { method: 'POST', body: { name } }),
+    // projectId lists a project's groups instead of the caller's own.
+    listChatGroups: (projectId?: string) =>
+      request<{ data: ChatGroup[] }>(
+        fetcher,
+        `/api/portal/chat-groups${buildQueryString({ project_id: projectId })}`,
+      ),
+    // 400 chat_groups.name_invalid, 409 chat_groups.name_taken. projectId makes it a
+    // group of that file project.
+    createChatGroup: (name: string, projectId?: string) =>
+      request<ChatGroup>(fetcher, '/api/portal/chat-groups', {
+        method: 'POST',
+        body: { name, ...(projectId ? { project_id: projectId } : {}) },
+      }),
     renameChatGroup: (id: string, name: string) =>
       request<ChatGroup>(fetcher, `/api/portal/chat-groups/${encodeURIComponent(id)}`, {
         method: 'PATCH',

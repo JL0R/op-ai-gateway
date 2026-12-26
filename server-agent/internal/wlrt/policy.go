@@ -49,6 +49,15 @@ type ContainerSpec struct {
 	Transport    string `json:"transport"`
 	PerUser      bool   `json:"per_user"`
 	MaxInstances int    `json:"max_instances"`
+	// Volumes are the container's persistent volumes (volumes.go). The
+	// gateway hashes their settings and area ids into SpecHash.
+	Volumes []VolumeSpec `json:"volumes,omitempty"`
+	// VolumeAreaIDs are the definition's live volume areas (its own and,
+	// per_user, its users'), as the gateway lists them: a retained volume
+	// directory whose area is not among them is deleted (retainPolicy). nil
+	// = not listed (an older gateway, or too many): retained directories
+	// then go by age only. Not part of SpecHash.
+	VolumeAreaIDs []string `json:"volume_area_ids"`
 }
 
 // normalizeAgent makes an agent definition what the runtime treats it as: a
@@ -106,12 +115,14 @@ func ImagePermitted(image string, allowed []string, allowGateway bool) (bool, st
 
 // BuildCreateConfig builds the Engine create config for spec. It only ever
 // fills the safe subset: no privileged mode, capabilities, devices, host
-// namespaces or bind mounts; always no-new-privileges, a memory limit with
-// swap equal to it, a PIDs limit (pidsLimit, default 512), NanoCPUs when
-// cpu_millis is set, and the port published on 127.0.0.1 on an ephemeral
-// host port; a stdio container instead gets an open stdin to attach to, no
-// port and the log driver "none".
-func BuildCreateConfig(spec ContainerSpec, network string, pidsLimit int64) docker.CreateConfig {
+// namespaces, Binds, Volumes or Tmpfs; always no-new-privileges, a memory
+// limit with swap equal to it, a PIDs limit (pidsLimit, default 512),
+// NanoCPUs when cpu_millis is set, and the port published on 127.0.0.1 on an
+// ephemeral host port; a stdio container instead gets an open stdin to
+// attach to, no port and the log driver "none". mounts are the bind mounts of
+// an agent instance's area working copies, already checked by the mount
+// policy (Runtime.policyMounts): the only mounts a container ever gets.
+func BuildCreateConfig(spec ContainerSpec, network string, pidsLimit int64, mounts []docker.Mount) docker.CreateConfig {
 	if pidsLimit <= 0 {
 		pidsLimit = DefaultPidsLimit
 	}
@@ -135,6 +146,9 @@ func BuildCreateConfig(spec ContainerSpec, network string, pidsLimit int64) dock
 	}
 	if spec.CPUMillis != nil && *spec.CPUMillis > 0 {
 		cfg.HostConfig.NanoCPUs = int64(*spec.CPUMillis) * 1_000_000
+	}
+	if len(mounts) > 0 {
+		cfg.HostConfig.Mounts = append([]docker.Mount(nil), mounts...)
 	}
 	if isStdio(spec) {
 		// A stdio MCP container is reached through Attach only: stdin kept
@@ -179,8 +193,8 @@ func buildEnv(spec ContainerSpec) []string {
 	return out
 }
 
-// redacted is a copy of the spec safe to print: secret values and the registry
-// credentials are replaced.
+// redacted is a copy of the spec safe to print: secret values, the registry
+// credentials and the volumes' data keys and bearers are replaced.
 func (s ContainerSpec) redacted() ContainerSpec {
 	if len(s.Secrets) > 0 {
 		m := make(map[string]string, len(s.Secrets))
@@ -191,6 +205,19 @@ func (s ContainerSpec) redacted() ContainerSpec {
 	}
 	if s.RegistryAuth != "" {
 		s.RegistryAuth = "[redacted]"
+	}
+	if len(s.Volumes) > 0 {
+		vols := make([]VolumeSpec, len(s.Volumes))
+		for i, v := range s.Volumes {
+			if v.DEK != "" {
+				v.DEK = "[redacted]"
+			}
+			if v.Secret != "" {
+				v.Secret = "[redacted]"
+			}
+			vols[i] = v
+		}
+		s.Volumes = vols
 	}
 	return s
 }

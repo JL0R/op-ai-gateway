@@ -753,7 +753,7 @@ func TestVoiceRunGapCancelStillEnds(t *testing.T) {
 	}
 
 	g.readUntilSilence(t, true)
-	if !g.srv.ChatRuns.cancelChat(g.owner.UserID, g.chatID) {
+	if !g.srv.ChatRuns.cancelChat(g.chatID) {
 		t.Fatal("cancelChat found no active run to cancel")
 	}
 	drainRunAudio(t, g.events)

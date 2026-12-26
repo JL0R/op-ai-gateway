@@ -332,7 +332,22 @@ type ServerDeps struct {
 	// that drops an agent container's live instances:
 	// portal.Service.SetAgentInstancesDroppedHook, called once by cmd/gateway
 	// with the Server's EndAgentSessionsInstanceLost.
-	SetAgentInstancesDroppedHook func(func(containerID string))
+	SetAgentInstancesDroppedHook func(func(containerID string, deleted bool))
+	// SetWorkloadInstanceGoneHook is the same conduit for a workload
+	// server's report that a container stopped running there:
+	// portal.Service.SetWorkloadInstanceGoneHook, called once by cmd/gateway
+	// with the Server's VolumeInstanceLost, which breaks the volume leases
+	// the instance held.
+	SetWorkloadInstanceGoneHook func(func(serverID, containerID string))
+	// SetFileProjectInviteSender is the same conduit for the file-project invite
+	// mail: portal.Service.SetFileProjectInviteSender, called once by cmd/gateway
+	// with the Server's project-invite sender.
+	SetFileProjectInviteSender func(portal.FileProjectInviteSender)
+	// SetFileProjectMemberHook is the same conduit for a member's changed
+	// access to a project (leaving it, its deletion, another role):
+	// portal.Service.SetFileProjectMemberHook, called once by cmd/gateway with
+	// the Server's EndProjectMemberAgentSessions.
+	SetFileProjectMemberHook func(func(ctx context.Context, projectID, userID, reason string))
 	// SetInstanceMasker is the same conduit for the vault release mask push:
 	// portal.Service.SetInstanceMasker, called once by cmd/gateway with the
 	// Server's InstanceMasker.
@@ -518,7 +533,15 @@ type Server struct {
 	// New builds it when a portal is set (nil otherwise); its resolver is
 	// Portal.AreaAccess and its transport areaHTTPClient. Close it at
 	// shutdown to stop its subscriptions.
-	Areas             *areas.Client
+	Areas *areas.Client
+	// filePanel replaces Areas for the panel's file routes; tests only.
+	filePanel panelFS
+	// volumeFS replaces Areas for the workload volume areas' admin routes and
+	// the instance-gone lease break; tests only.
+	volumeFS volumeAreaFS
+	// agentSyncStates replaces agentRelay.AreaStates for the chat sync route;
+	// tests only.
+	agentSyncStates   func(ctx context.Context, containerID, instanceKey string) ([]mcpgw.AreaSyncState, error)
 	agentBinaryDir    string
 	Account           account.API
 	CookieSecure      bool
@@ -1588,7 +1611,7 @@ func New(deps ServerDeps) *Server {
 		}
 		if deps.Routes != nil {
 			s.mcpMinter = newMcpMinter(deps.Portal, deps.PublicURL, nil)
-			s.mcp = newMCPGateway(deps.Portal, deps.Routes, newMCPBuiltins(deps.Cipher, client, deps.ListenAddrs, s.mcpImageOptions(deps.Routes, deps.Portal)),
+			s.mcp = newMCPGateway(deps.Portal, deps.Routes, newMCPBuiltins(deps.Cipher, client, deps.ListenAddrs, s.mcpImageOptions(deps.Routes, deps.Portal), &fileService{s: s}),
 				s.imageEditBodyLimit(), time.Now, s.mcpRemoteOptions(deps.Routes, s.mcpMinter), s.approveAgentToolCall)
 		}
 	}
@@ -2084,8 +2107,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/storage/enabled", s.handlePortalStorageModuleEnabled)
 	s.mux.HandleFunc("/api/portal/files/enabled", s.handlePortalFilesModuleEnabled)
 	s.mux.HandleFunc(pathPortalFilesAreas, s.handlePortalFilesAreas)
+	s.registerPortalFileRoutes()
 	s.mux.HandleFunc(pathPortalChatGroups, s.handlePortalChatGroups)
 	s.mux.HandleFunc(pathPortalChatGroups+"/", s.handlePortalChatGroupItem)
+	s.mux.HandleFunc(pathPortalFileProjects, s.handlePortalFileProjects)
+	s.mux.HandleFunc(pathPortalFileProjects+"/", s.handlePortalFileProjectItem)
+	s.mux.HandleFunc(pathPortalFileProjectInvites, s.handlePortalFileProjectInviteAccept)
 	s.mux.HandleFunc(pathAdminFilesAreas, s.handleAdminFileAreas)
 	s.mux.HandleFunc(pathAdminFilesAreas+"/", s.handleAdminFileAreaItem)
 	s.mux.HandleFunc("/api/portal/workload/enabled", s.handlePortalWorkloadModuleEnabled)
@@ -2267,6 +2294,9 @@ func (s *Server) routes() {
 		{"/api/agent/v1/transfers", s.handleAgentTransfers, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 		{"/api/agent/v1/transfer-report", s.handleAgentTransferReport, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 		{"/api/agent/v1/workload-config", s.handleAgentWorkloadConfig, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
+		// Authenticated by the area bearer alone (handleAreaRelay), not by a
+		// ServerAgent token.
+		{areaRelayRoot, s.handleAreaRelay, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 	}
 	for _, rt := range agentRoutes {
 		s.mux.HandleFunc(rt.path, s.gatedAgentRoute(rt.handler, rt.gate, rt.message))

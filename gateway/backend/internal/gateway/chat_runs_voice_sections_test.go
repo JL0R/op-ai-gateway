@@ -647,7 +647,7 @@ func TestVoiceRun_CancelWhileLegsQueuedLeavesNothingBehind(t *testing.T) {
 	if voicePoll(150*time.Millisecond, func() bool { return prov.speechInflight.Load() > 1 }) {
 		t.Fatalf("%d syntheses in flight with the cap at 1", prov.speechInflight.Load())
 	}
-	if !srv.ChatRuns.cancelChat(owner.UserID, chatID) {
+	if !srv.ChatRuns.cancelChat(chatID) {
 		t.Fatal("cancelChat found no active run to cancel")
 	}
 	waitFor(t, func() bool { return run.statusValue() != "running" })

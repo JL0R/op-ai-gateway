@@ -707,7 +707,13 @@ import (
 // agent.Features gains area_store -- the config gains storage_areas_dir and
 // the transfer document gains storage.areas (grants) and the report areas
 // (usage).
-const Version = "0.40.0"
+//
+// 0.40.0 -> 0.41.0 is the single bump for the file areas phases 2-5 branch.
+// MINOR: agent.Features gains area_sync -- the config gains
+// workload_areas_dir and workload_area_grace_seconds, and the workload router
+// reads X-OP-Instance-Areas to give agent instances synced area working
+// copies. The branch's later flag (workload_volumes) rides the same bump.
+const Version = "0.41.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

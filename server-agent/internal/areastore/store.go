@@ -10,6 +10,8 @@
 //	  chunks/<id[0:2]>/<id>        sealed chunks, addressed by id
 //	  journal/<20-digit seq>.jsonl gapless record log, one record per line
 //	  checkpoints/<20-digit seq>.ckpt sealed full-tree states
+//	  lease.json                   the exclusive lease and its epoch high-water mark
+//	  snapshots.json               snapshot marks (journal seqs kept for restore)
 //
 // The store never decrypts anything: chunks, entry payloads and checkpoints
 // are opaque bytes sealed by key holders. It only sees the plaintext
@@ -17,9 +19,9 @@
 // entry kind) and for garbage collection (chunk ids and mtimes).
 //
 // Every write is durable before it is acknowledged: chunk and checkpoint
-// files are written to a dot-temp file, fsynced and renamed into place;
-// journal appends are fsynced. Directory fsync is best effort (it is not
-// possible on Windows). A crash leaves at most a torn final journal line
+// files are written to a dot-temp file, fsynced and renamed into place, and
+// the directory is fsynced; journal appends are fsynced. A failed directory
+// fsync fails the write (Windows cannot fsync a directory and skips it). A crash leaves at most a torn final journal line
 // and stray temp files; Open truncates the one and removes the others.
 package areastore
 
@@ -36,9 +38,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -134,6 +138,10 @@ type Store struct {
 	ckptSeq          uint64           // the newest checkpoint's seq; 0 = none
 	entriesSinceCkpt int64
 	created          time.Time
+
+	lease    leaseDoc   // lease.json as of the last durable write
+	marks    []Snapshot // snapshots.json, ascending by seq
+	marksGen uint64     // its generation
 }
 
 type meta struct {
@@ -189,8 +197,12 @@ func Open(dir, areaID string, now func() time.Time) (*Store, error) {
 	}
 	if created {
 		// Make the new directories' names durable.
-		syncPath(dir)
-		syncPath(areaDir)
+		if err := syncPath(dir); err != nil {
+			return nil, err
+		}
+		if err := syncPath(areaDir); err != nil {
+			return nil, err
+		}
 	}
 	root, err := os.OpenRoot(areaDir)
 	if err != nil {
@@ -211,6 +223,14 @@ func Open(dir, areaID string, now func() time.Time) (*Store, error) {
 
 func (s *Store) load() error {
 	if err := s.loadMeta(); err != nil {
+		return err
+	}
+	// Before the sweep: a lease temp file a crash left can raise the
+	// epoch high-water mark.
+	if err := s.loadLease(); err != nil {
+		return err
+	}
+	if err := s.loadSnapshots(); err != nil {
 		return err
 	}
 	if err := s.sweepTemps("."); err != nil {
@@ -352,7 +372,9 @@ func (s *Store) writeTemp(dir, name string, r io.Reader, size int64) (string, er
 		if err := s.root.MkdirAll(dir, dirMode); err != nil {
 			return "", err
 		}
-		syncDir(s.root, path.Dir(dir)) // make the new directory's name durable
+		if err := syncDir(s.root, path.Dir(dir)); err != nil { // make the new directory's name durable
+			return "", err
+		}
 	}
 	tmp, err := tempName(dir, name)
 	if err != nil {
@@ -389,22 +411,30 @@ func tempName(dir, name string) (string, error) {
 
 // writeFileAtomic writes raw to dir/name inside root through a dot-temp file
 // in dir that is fsynced and renamed into place (replacing an existing file,
-// also on Windows), then fsyncs dir (best effort).
+// also on Windows), then fsyncs dir. An error after the rename means the new
+// file may or may not survive a crash.
 func writeFileAtomic(root *os.Root, dir, name string, raw []byte) error {
+	_, err := writeFileAtomicRenamed(root, dir, name, raw)
+	return err
+}
+
+// writeFileAtomicRenamed is writeFileAtomic that also reports whether the
+// new content was renamed into place: after a failed directory fsync it was
+// (a reader of the file sees it), though it may not survive a crash.
+func writeFileAtomicRenamed(root *os.Root, dir, name string, raw []byte) (renamed bool, err error) {
 	tmp, err := tempName(dir, name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := writeSynced(root, tmp, raw); err != nil {
 		_ = root.Remove(tmp)
-		return err
+		return false, err
 	}
 	if err := root.Rename(tmp, dir+"/"+name); err != nil {
 		_ = root.Remove(tmp)
-		return err
+		return false, err
 	}
-	syncDir(root, dir)
-	return nil
+	return true, syncDir(root, dir)
 }
 
 // writeSynced writes b to a new file name below root and fsyncs it.
@@ -423,25 +453,47 @@ func writeSynced(root *os.Root, name string, b []byte) error {
 	return err
 }
 
-// syncDir makes a rename in dir durable where the platform supports it
-// (directory fsync fails on Windows, which is ignored).
-func syncDir(root *os.Root, dir string) {
+// syncDir makes a rename (or a new name) in dir durable. A failed directory
+// fsync is an error: the write it follows is not durable. Windows cannot
+// fsync a directory (its renames are durable through the file system's
+// journal), and a file system that does not support it (EINVAL, ENOTSUP)
+// has nothing to fsync; both are ignored.
+func syncDir(root *os.Root, dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	d, err := root.Open(dir)
 	if err != nil {
-		return
+		return err
 	}
-	_ = d.Sync()
-	_ = d.Close()
+	return syncDirFile(d)
 }
 
 // syncPath is syncDir for a directory outside the area root.
-func syncPath(dir string) {
+func syncPath(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	d, err := os.Open(dir)
 	if err != nil {
-		return
+		return err
 	}
-	_ = d.Sync()
-	_ = d.Close()
+	return syncDirFile(d)
+}
+
+// dirSync fsyncs an open directory (a variable so tests can inject a
+// failure).
+var dirSync = func(d *os.File) error { return d.Sync() }
+
+func syncDirFile(d *os.File) error {
+	err := dirSync(d)
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	if errors.Is(err, syscall.EINVAL) || errors.Is(err, errors.ErrUnsupported) {
+		return nil
+	}
+	return err
 }
 
 func readDir(root *os.Root, name string) ([]os.DirEntry, error) {

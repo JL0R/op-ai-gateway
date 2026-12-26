@@ -181,6 +181,30 @@ func (s *Store) Append(entries []Entry) (Record, []Conflict, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.appendLocked(entries)
+}
+
+// AppendFenced is Append on an exclusive area: it is refused with ErrFenced
+// unless epoch is the current lease's epoch and that lease is live on the
+// storage clock. The check and the append happen under one lock, so a break
+// or an expiry cannot slip in between.
+func (s *Store) AppendFenced(entries []Entry, epoch uint64) (Record, []Conflict, error) {
+	if err := validEntries(entries); err != nil {
+		return Record{}, nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Record{}, nil, ErrClosed
+	}
+	if err := s.fenceLocked(epoch, s.now().UTC()); err != nil {
+		return Record{}, nil, err
+	}
+	return s.appendLocked(entries)
+}
+
+// appendLocked is Append's body. Called with s.mu held.
+func (s *Store) appendLocked(entries []Entry) (Record, []Conflict, error) {
 	if s.closed {
 		return Record{}, nil, ErrClosed
 	}
@@ -319,10 +343,19 @@ func (s *Store) openActiveLocked(seg *segment) error {
 		}
 		return err
 	}
-	s.active = f
 	if errors.Is(statErr, fs.ErrNotExist) {
-		syncDir(s.root, journalDir) // make the new segment's name durable
+		// Make the new segment's name durable before a record goes into
+		// it; if that fails, drop the empty segment again.
+		if err := syncDir(s.root, journalDir); err != nil {
+			_ = f.Close()
+			if seg.size == 0 {
+				_ = s.root.Remove(name)
+				s.segs = s.segs[:len(s.segs)-1]
+			}
+			return err
+		}
 	}
+	s.active = f
 	return nil
 }
 
@@ -405,10 +438,25 @@ func (s *Store) Wait(ctx context.Context, after uint64) error {
 // rewrites only the segments that straddle the truncation seq or hold a
 // dropped entry, each at most segmentRotateBytes long.
 func (s *Store) Compact(truncateThrough uint64, drop []EntryRef) error {
+	return s.compact(truncateThrough, drop, nil)
+}
+
+// CompactAtMarks is Compact for a compaction planned against the snapshot
+// marks in p: once a mark below p.PlannedHead was put, re-put or promoted
+// after the planning, it is refused with ErrMarksChanged and nothing
+// changes. The check runs under the same lock as the compaction.
+func (s *Store) CompactAtMarks(truncateThrough uint64, drop []EntryRef, p MarksPlan) error {
+	return s.compact(truncateThrough, drop, &p)
+}
+
+func (s *Store) compact(truncateThrough uint64, drop []EntryRef, plan *MarksPlan) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
+	}
+	if plan != nil && s.changedSinceLocked(*plan) {
+		return ErrMarksChanged
 	}
 	if s.failed {
 		return ErrJournalFailed
@@ -436,14 +484,16 @@ func (s *Store) Compact(truncateThrough uint64, drop []EntryRef) error {
 		}
 		s.truncated = newT
 	}
-	if err := s.rewriteSegments(newT, drops); err != nil {
-		return err
-	}
-	if truncateThrough > 0 {
+	// The truncation took effect once meta.json was written, and a rewrite
+	// that failed part-way left s.segs at the files in place: finish the
+	// bookkeeping either way, then report the rewrite's error (e.g. a failed
+	// directory fsync after every segment was replaced).
+	err = s.rewriteSegments(newT, drops)
+	if truncateThrough > 0 && s.truncated >= truncateThrough {
 		s.removeCheckpointsBefore(truncateThrough)
 	}
 	s.recountSinceCheckpoint()
-	return nil
+	return err
 }
 
 // checkDrops validates drop and returns the refs that name an entry still
@@ -553,8 +603,7 @@ func (s *Store) rewriteSegments(truncated uint64, drops dropSet) error {
 		kept = append(kept, nseg)
 	}
 	s.segs = kept
-	syncDir(s.root, journalDir)
-	return nil
+	return syncDir(s.root, journalDir)
 }
 
 // segmentLast is the seq of the last record of segment i: the one before the

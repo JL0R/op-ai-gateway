@@ -143,7 +143,7 @@ func TestAgentRelayDialSendsInstanceEnvAfter409(t *testing.T) {
 	env := map[string]string{"OP_SESSION_ID": "ags_1", "OP_GIT_URL": "https://example.com/r.git"}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, _, err := agentRelay{s: s}.Dial(ctx, "ctr_agent", key, env)
+	conn, _, err := agentRelay{s: s}.Dial(ctx, "ctr_agent", key, acphub.InstanceSpec{Env: env, Areas: "W10="})
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -154,6 +154,9 @@ func TestAgentRelayDialSendsInstanceEnvAfter409(t *testing.T) {
 	stub.mu.Unlock()
 	if len(hs) != 2 || hs[0].Get("X-OP-Instance-Env") != "" || hs[1].Get("X-OP-Instance-Env") == "" {
 		t.Fatalf("relay requests = %d, env on first %q", len(hs), hs[0].Get("X-OP-Instance-Env"))
+	}
+	if hs[0].Get("X-OP-Instance-Areas") != "" || hs[1].Get("X-OP-Instance-Areas") != "W10=" {
+		t.Fatalf("areas on first %q, on the retry %q", hs[0].Get("X-OP-Instance-Areas"), hs[1].Get("X-OP-Instance-Areas"))
 	}
 	raw, err := base64.StdEncoding.DecodeString(hs[1].Get("X-OP-Instance-Env"))
 	var got map[string]string
@@ -179,18 +182,18 @@ func TestAgentRelayDialUnsupportedAgent(t *testing.T) {
 	fake.edit(func(f *fakeContainerPortal) {
 		f.routeErr = &portal.ContainerUnavailableError{Reason: portal.ContainerUnavailableAgentUnsupported}
 	})
-	if _, _, err := (agentRelay{s: s}).Dial(context.Background(), "ctr_agent", "k", nil); !errors.Is(err, ErrAgentUnsupported) {
+	if _, _, err := (agentRelay{s: s}).Dial(context.Background(), "ctr_agent", "k", acphub.InstanceSpec{}); !errors.Is(err, ErrAgentUnsupported) {
 		t.Fatalf("Dial = %v, want ErrAgentUnsupported", err)
 	}
 	fake.edit(func(f *fakeContainerPortal) {
 		f.routeErr = &portal.ContainerUnavailableError{Reason: portal.ContainerUnavailableAgentOffline}
 	})
-	_, _, err := agentRelay{s: s}.Dial(context.Background(), "ctr_agent", "k", nil)
+	_, _, err := agentRelay{s: s}.Dial(context.Background(), "ctr_agent", "k", acphub.InstanceSpec{})
 	var un *ErrAgentUnavailable
 	if !errors.As(err, &un) || un.Reason != "agent_offline" {
 		t.Fatalf("Dial = %v, want unavailable agent_offline", err)
 	}
-	if _, _, err := (agentRelay{s: s}).Dial(context.Background(), "ctr_mcp", "k", nil); err == nil || errors.As(err, &un) {
+	if _, _, err := (agentRelay{s: s}).Dial(context.Background(), "ctr_mcp", "k", acphub.InstanceSpec{}); err == nil || errors.As(err, &un) {
 		t.Fatalf("a non-agent definition = %v, want a plain refusal", err)
 	}
 }
@@ -201,7 +204,7 @@ func TestAgentRelayDial503PassesTheReason(t *testing.T) {
 	stub.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		stubRouterRefusal(w, http.StatusServiceUnavailable, "container.unavailable", "start_timeout")
 	})
-	_, _, err := agentRelay{s: s}.Dial(context.Background(), "ctr_agent", "k", map[string]string{"A": "b"})
+	_, _, err := agentRelay{s: s}.Dial(context.Background(), "ctr_agent", "k", acphub.InstanceSpec{Env: map[string]string{"A": "b"}})
 	var un *ErrAgentUnavailable
 	if !errors.As(err, &un) || un.Reason != "start_timeout" {
 		t.Fatalf("Dial = %v, want unavailable start_timeout", err)
@@ -210,7 +213,8 @@ func TestAgentRelayDial503PassesTheReason(t *testing.T) {
 
 // TestAgentRelayStopInstance404IsSuccess: DELETE /c/<id>/u/<key> is 204 on
 // success; an instance the router no longer knows (404, instance_not_found)
-// is stopped already; a 503 is unavailable.
+// is stopped already; a 503 is unavailable; a 404 for an unknown container
+// is no confirmed stop.
 func TestAgentRelayStopInstance404IsSuccess(t *testing.T) {
 	s, _, stub := newAgentRelayEnv(t)
 	relay := agentRelay{s: s}
@@ -235,6 +239,18 @@ func TestAgentRelayStopInstance404IsSuccess(t *testing.T) {
 	if len(deletes) < 2 || deletes[0] != "/c/ctr_agent/u/abc123" {
 		t.Fatalf("deletes = %v", deletes)
 	}
+	stub.mu.Lock()
+	stub.deleteStatus, stub.deleteReason = http.StatusServiceUnavailable, "final_push_failed"
+	stub.mu.Unlock()
+	if err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.As(err, &un) || un.Reason != "final_push_failed" {
+		t.Fatalf("503 final_push_failed = %v", err)
+	}
+	stub.mu.Lock()
+	stub.deleteStatus, stub.deleteReason = http.StatusNotFound, ""
+	stub.mu.Unlock()
+	if err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.Is(err, mcpgw.ErrContainerNotFound) {
+		t.Fatalf("404 for an unknown container = %v, want ErrContainerNotFound", err)
+	}
 }
 
 func TestAgentInstanceKey(t *testing.T) {
@@ -256,7 +272,7 @@ func (f *agentRouterStub) callCount() int {
 // TestAgentRelayDialReturnsBootID: the boot id of the 101 comes back.
 func TestAgentRelayDialReturnsBootID(t *testing.T) {
 	s, _, _ := newAgentRelayEnv(t)
-	conn, boot, err := agentRelay{s: s}.Dial(context.Background(), "ctr_agent", "k", map[string]string{"A": "b"})
+	conn, boot, err := agentRelay{s: s}.Dial(context.Background(), "ctr_agent", "k", acphub.InstanceSpec{Env: map[string]string{"A": "b"}})
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -348,5 +364,20 @@ func TestAgentRelayMaskInstanceMapsErrors(t *testing.T) {
 	stub.srv.Close()
 	if _, err := relay.MaskInstance(ctx, "ctr_agent", "k", vals); !errors.Is(err, acphub.ErrRouterUnreachable) {
 		t.Fatalf("refused = %v, want ErrRouterUnreachable", err)
+	}
+}
+
+// TestAsAgentErrorAreaLeased: the router's 503 area_leased is the hub's
+// ErrStateAreaLeased and still an ErrAgentUnavailable with its reason; any
+// other 503 is only the latter.
+func TestAsAgentErrorAreaLeased(t *testing.T) {
+	err := asAgentError(&mcpgw.UnavailableError{Reason: "area_leased"})
+	var un *ErrAgentUnavailable
+	if !errors.Is(err, acphub.ErrStateAreaLeased) || !errors.As(err, &un) || un.Reason != "area_leased" {
+		t.Fatalf("area_leased = %v", err)
+	}
+	err = asAgentError(&mcpgw.UnavailableError{Reason: "sync_failed"})
+	if errors.Is(err, acphub.ErrStateAreaLeased) || !errors.As(err, &un) || un.Reason != "sync_failed" {
+		t.Fatalf("sync_failed = %v", err)
 	}
 }

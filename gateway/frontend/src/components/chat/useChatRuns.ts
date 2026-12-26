@@ -202,7 +202,7 @@ export type AwaitingApprovalHandler = (chatId: string) => void;
 
 // Invoked with the settings of the stored document each time the canonical transcript is adopted,
 // so state the gateway owns (the chat's always-allow) follows it.
-export type AdoptedSettingsHandler = (chatId: string, settings: unknown) => void;
+export type AdoptedSettingsHandler = (chatId: string, settings: unknown, adopted: Chat) => void;
 
 // Invoked around the post-terminal canonical refetch (adoptCanonicalTranscript)
 // with whether this chat's local transcript is KNOWN to match the server's
@@ -551,7 +551,7 @@ export function useChatRuns(
       if (!owns()) return;
       const adopted = normalizeDoc(full.content);
       const canonical = adopted.messages;
-      onAdoptedSettingsRef.current?.(chatId, adopted.settings);
+      onAdoptedSettingsRef.current?.(chatId, adopted.settings, full);
       if (canonical.length > 0) {
         chatBuffersRef.current.set(chatId, canonical);
         if (chatId === activeChatIdRef.current) {

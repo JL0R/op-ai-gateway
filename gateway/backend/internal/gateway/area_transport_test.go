@@ -10,9 +10,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-gateway/internal/areacrypt"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/store"
 	"testing"
+	"time"
 )
 
 // TestAreaHTTPClientUsesListenerTransports pins the area client's HTTP
@@ -68,5 +71,89 @@ func TestAreaHTTPClientUsesListenerTransports(t *testing.T) {
 	if resp, err := other.Get(ts.URL + "/v1/areas/far_x/checkpoints/latest"); err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("a certificate that does not match the server name was accepted")
+	}
+}
+
+// areaCallerPortal records the callers the area resolver asks the portal
+// about; every other portal.API method is left nil.
+type areaCallerPortal struct {
+	portal.API
+	callers  []portal.AreaCaller
+	writable bool
+	mode     string
+	err      error
+}
+
+func (p *areaCallerPortal) AreaAccessFor(_ context.Context, c portal.AreaCaller, areaID string) (portal.AreaAccess, bool, error) {
+	p.callers = append(p.callers, c)
+	if p.err != nil {
+		return portal.AreaAccess{}, false, p.err
+	}
+	keys, err := areacrypt.Derive(areaID, bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		return portal.AreaAccess{}, false, err
+	}
+	return portal.AreaAccess{
+		Area: store.FileArea{ID: areaID, Mode: p.mode}, Keys: keys,
+		Target: portal.StorageListenerTarget{BaseURL: "http://127.0.0.1:1", Secret: "k"},
+	}, p.writable, nil
+}
+
+// TestResolveAreaWithoutCallerFailsClosed pins the gateway's area resolver:
+// without a caller in ctx it refuses (files.not_found) before asking the
+// portal; with one it resolves as that caller, takes write permission from
+// that answer, and maps the portal's refusal to files.not_found.
+func TestResolveAreaWithoutCallerFailsClosed(t *testing.T) {
+	const areaID = "far_0123456789abcdef0123456789abcdef"
+	p := &areaCallerPortal{}
+	s := &Server{Portal: p}
+	ctx := context.Background()
+	if _, err := s.resolveArea(ctx, areaID); areas.Code(err) != "files.not_found" {
+		t.Fatalf("no caller = %v, want files.not_found", err)
+	}
+	if _, err := s.resolveArea(withAreaCaller(ctx, portal.AreaCaller{}), areaID); areas.Code(err) != "files.not_found" {
+		t.Fatalf("empty caller = %v, want files.not_found", err)
+	}
+	if len(p.callers) != 0 {
+		t.Fatalf("the portal was asked for %v", p.callers)
+	}
+
+	user := portal.AreaCaller{UserID: "usr_a"}
+	acc, err := s.resolveArea(withAreaCaller(ctx, user), areaID)
+	if err != nil || acc.Writable || acc.AreaID != areaID || acc.Target.Secret != "k" {
+		t.Fatalf("read-only user = %+v, %v", acc, err)
+	}
+	p.writable = true
+	if acc, err = s.resolveArea(withAreaCaller(ctx, user), areaID); err != nil || !acc.Writable || acc.System || acc.Exclusive {
+		t.Fatalf("writable user = %+v, %v", acc, err)
+	}
+	if len(p.callers) != 2 || p.callers[0] != user || p.callers[1] != user {
+		t.Fatalf("portal callers = %v", p.callers)
+	}
+	// The access carries the area's exclusivity and whether the caller is
+	// the gateway itself (the only one that may break a lease).
+	p.mode = portal.AreaModeExclusive
+	if acc, err = s.resolveArea(withAreaCaller(ctx, portal.AreaCaller{System: true}), areaID); err != nil || !acc.System || !acc.Exclusive {
+		t.Fatalf("system caller on an exclusive area = %+v, %v", acc, err)
+	}
+	p.callers = p.callers[:2]
+	p.err = portal.ErrFilesNotFound
+	if _, err := s.resolveArea(withAreaCaller(ctx, user), areaID); areas.Code(err) != "files.not_found" {
+		t.Fatalf("refused = %v, want files.not_found", err)
+	}
+}
+
+// TestFilesLoopRunsAsSystem pins that compaction resolves its area as the
+// system caller, the only caller that may reach every area.
+func TestFilesLoopRunsAsSystem(t *testing.T) {
+	p := &areaCallerPortal{err: portal.ErrFilesNotFound}
+	s := &Server{Portal: p}
+	s.Areas = areas.New(areas.Options{Resolve: s.resolveArea})
+	t.Cleanup(s.Areas.Close)
+	if _, err := s.CompactFileArea(context.Background(), "far_x", time.Now(), areas.DefaultRetention); areas.Code(err) != "files.not_found" {
+		t.Fatalf("compact = %v", err)
+	}
+	if len(p.callers) != 1 || p.callers[0] != (portal.AreaCaller{System: true}) {
+		t.Fatalf("compaction resolved as %v, want the system caller", p.callers)
 	}
 }

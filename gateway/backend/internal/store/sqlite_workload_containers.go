@@ -16,7 +16,7 @@ import (
 
 const workloadContainerColumns = `id, slug, name, server_id, image, port, health_path, args, env, memory_mb, cpu_millis,
 	mode, idle_timeout_seconds, startup_timeout_seconds, admin_state, registry_auth, created_by, created_at, updated_at,
-	workload_type`
+	workload_type, volumes`
 
 func nullInt(v *int) any {
 	if v == nil {
@@ -30,6 +30,16 @@ func nullString(v string) any {
 		return nil
 	}
 	return v
+}
+
+// encodeWorkloadVolumes renders the volumes as the stored JSON array (nil
+// is the empty array).
+func encodeWorkloadVolumes(vs []routing.WorkloadVolume) (string, error) {
+	b, err := json.Marshal(routing.CopyWorkloadVolumes(vs))
+	if err != nil {
+		return "", fmt.Errorf("encode container volumes: %w", err)
+	}
+	return string(b), nil
 }
 
 // encodeWorkloadContainerJSON renders args and env as the stored JSON; a nil
@@ -61,11 +71,15 @@ func (s *SQLStore) CreateWorkloadContainer(ctx context.Context, c routing.Worklo
 	if err != nil {
 		return err
 	}
+	volumes, err := encodeWorkloadVolumes(c.Volumes)
+	if err != nil {
+		return err
+	}
 	_, err = s.exec(ctx, `insert into workload_containers (`+workloadContainerColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.Slug, c.Name, c.ServerID, c.Image, nullInt(c.Port), nullString(c.HealthPath), args, env,
 		c.MemoryMB, nullInt(c.CPUMillis), c.Mode, c.IdleTimeoutSeconds, c.StartupTimeoutSeconds, c.AdminState,
-		nullString(c.RegistryAuth), c.CreatedBy, c.CreatedAt, c.UpdatedAt, routing.NormalizeWorkloadType(c.WorkloadType))
+		nullString(c.RegistryAuth), c.CreatedBy, c.CreatedAt, c.UpdatedAt, routing.NormalizeWorkloadType(c.WorkloadType), volumes)
 	if err != nil {
 		// Foreign key first: SQLite words an FK failure as "constraint failed".
 		if s.dl.isForeignKeyViolation(err) {
@@ -86,14 +100,18 @@ func (s *SQLStore) UpdateWorkloadContainer(ctx context.Context, c routing.Worklo
 	if err != nil {
 		return err
 	}
+	volumes, err := encodeWorkloadVolumes(c.Volumes)
+	if err != nil {
+		return err
+	}
 	res, err := s.exec(ctx, `update workload_containers set
 			name = ?, server_id = ?, image = ?, port = ?, health_path = ?, args = ?, env = ?, memory_mb = ?,
 			cpu_millis = ?, mode = ?, idle_timeout_seconds = ?, startup_timeout_seconds = ?, admin_state = ?,
-			registry_auth = ?, updated_at = ?, workload_type = ?
+			registry_auth = ?, updated_at = ?, workload_type = ?, volumes = ?
 		where id = ?`,
 		c.Name, c.ServerID, c.Image, nullInt(c.Port), nullString(c.HealthPath), args, env, c.MemoryMB,
 		nullInt(c.CPUMillis), c.Mode, c.IdleTimeoutSeconds, c.StartupTimeoutSeconds, c.AdminState,
-		nullString(c.RegistryAuth), c.UpdatedAt, routing.NormalizeWorkloadType(c.WorkloadType), c.ID)
+		nullString(c.RegistryAuth), c.UpdatedAt, routing.NormalizeWorkloadType(c.WorkloadType), volumes, c.ID)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
 			return ErrNotFound
@@ -157,10 +175,10 @@ func scanWorkloadContainer(row rowScanner) (routing.WorkloadContainer, error) {
 	var c routing.WorkloadContainer
 	var port, cpu sql.NullInt64
 	var health, registry sql.NullString
-	var args, env string
+	var args, env, volumes string
 	err := row.Scan(&c.ID, &c.Slug, &c.Name, &c.ServerID, &c.Image, &port, &health, &args, &env, &c.MemoryMB, &cpu,
 		&c.Mode, &c.IdleTimeoutSeconds, &c.StartupTimeoutSeconds, &c.AdminState, &registry, &c.CreatedBy,
-		&c.CreatedAt, &c.UpdatedAt, &c.WorkloadType)
+		&c.CreatedAt, &c.UpdatedAt, &c.WorkloadType, &volumes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.WorkloadContainer{}, ErrNotFound
 	}
@@ -182,6 +200,10 @@ func scanWorkloadContainer(row rowScanner) (routing.WorkloadContainer, error) {
 	if err := json.Unmarshal([]byte(env), &c.Env); err != nil {
 		return routing.WorkloadContainer{}, fmt.Errorf("decode container env: %w", err)
 	}
+	if err := json.Unmarshal([]byte(volumes), &c.Volumes); err != nil {
+		return routing.WorkloadContainer{}, fmt.Errorf("decode container volumes: %w", err)
+	}
+	c.Volumes = routing.CopyWorkloadVolumes(c.Volumes)
 	if c.Args == nil {
 		c.Args = []string{}
 	}

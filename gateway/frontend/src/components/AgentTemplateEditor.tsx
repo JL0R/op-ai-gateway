@@ -6,6 +6,7 @@ import { Alert, Box, Button, Checkbox, FormControlLabel, FormHelperText } from '
 import type {
   AgentApproval,
   AgentServerRef,
+  AgentSyncMode,
   AgentTemplate,
   AgentTemplateRequest,
   PortalServer,
@@ -115,8 +116,14 @@ function draftNumbersValid(n: {
   memory: string;
   startup: string;
   cpu: string;
+  syncInterval: string;
+  workspaceUid: string;
+  workspaceGid: string;
 }): boolean {
   return (
+    wholeInRange(n.syncInterval, 5, 86400) &&
+    wholeInRange(n.workspaceUid, 0, 2147483647) &&
+    wholeInRange(n.workspaceGid, 0, 2147483647) &&
     wholeInRange(n.maxSessions, 1, 200) &&
     wholeInRange(n.idle, 1, 7 * 24 * 3600) &&
     wholeInRange(n.maxSeconds, 60, 30 * 24 * 3600) &&
@@ -126,6 +133,30 @@ function draftNumbersValid(n: {
     wholeInRange(n.startup, 0, 3600) &&
     (n.cpu.trim() === '' || wholeInRange(n.cpu, 1, 1 << 30))
   );
+}
+
+// The container paths a state directory may not be or lie below: the workspace holds the file
+// roots, the rest belong to the kernel (mirrors reservedStateDir in service_agent_templates.go).
+const RESERVED_STATE_DIRS = ['/workspace', '/proc', '/sys', '/dev'];
+
+// A state directory is empty (none) or an absolute, clean container path outside the reserved
+// ones.
+function stateDirValid(dir: string): boolean {
+  const d = dir.trim();
+  if (d === '') return true;
+  if (!d.startsWith('/') || d === '/' || d.endsWith('/') || d.includes('\\')) return false;
+  if (RESERVED_STATE_DIRS.some((r) => d === r || d.startsWith(r + '/'))) return false;
+  return !d
+    .slice(1)
+    .split('/')
+    .some((seg) => seg === '' || seg === '.' || seg === '..');
+}
+
+const SYNC_MODES: AgentSyncMode[] = ['auto', 'live', 'interval', 'start_end'];
+
+function syncModeOf(v: string): AgentSyncMode {
+  const found = SYNC_MODES.find((m) => m === v);
+  return found ?? 'auto';
 }
 
 // The registry_auth field of a save: '' clears the stored credential, a complete
@@ -189,6 +220,11 @@ export function AgentTemplateEditor({
   const [taskWait, setTaskWait] = useState(String(template?.task_permission_wait_seconds ?? 600));
   const [initialMode, setInitialMode] = useState(template?.initial_mode ?? 'agent');
   const [defaultModel, setDefaultModel] = useState(template?.default_model ?? '');
+  const [syncMode, setSyncMode] = useState<AgentSyncMode>(template?.sync_mode ?? 'auto');
+  const [syncInterval, setSyncInterval] = useState(String(template?.sync_interval_seconds ?? 30));
+  const [workspaceUid, setWorkspaceUid] = useState(String(template?.workspace_uid ?? 1000));
+  const [workspaceGid, setWorkspaceGid] = useState(String(template?.workspace_gid ?? 1000));
+  const [stateDir, setStateDir] = useState(template?.state_dir ?? '');
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -233,7 +269,11 @@ export function AgentTemplateEditor({
     memory,
     startup,
     cpu,
+    syncInterval,
+    workspaceUid,
+    workspaceGid,
   });
+  const stateDirOk = stateDirValid(stateDir);
   const valid =
     !busy &&
     !noServers &&
@@ -241,6 +281,7 @@ export function AgentTemplateEditor({
     image.trim() !== '' &&
     slugOk &&
     numbersOk &&
+    stateDirOk &&
     !registryPartial &&
     envDups.length === 0;
 
@@ -262,6 +303,11 @@ export function AgentTemplateEditor({
       task_permission_wait_seconds: Number(taskWait),
       initial_mode: initialMode.trim(),
       default_model: defaultModel.trim(),
+      sync_mode: syncMode,
+      sync_interval_seconds: Number(syncInterval),
+      workspace_uid: Number(workspaceUid),
+      workspace_gid: Number(workspaceGid),
+      state_dir: stateDir.trim(),
       server_id: serverId,
       image: image.trim(),
       args: args.split(/\r?\n/).filter((line) => line !== ''),
@@ -586,6 +632,60 @@ export function AgentTemplateEditor({
           value={defaultModel}
           onChange={(e) => setDefaultModel(e.target.value)}
           helperText={t.agentTemplateDefaultModelHelp}
+        />
+      </Box>
+
+      <Box sx={{ fontWeight: 600 }}>{t.agentTemplateSyncHeading}</Box>
+      <FormHelperText sx={{ mt: -1.5 }}>{t.agentTemplateSyncHelp}</FormHelperText>
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
+        <SelectField
+          id="agent-sync-mode"
+          label={t.agentTemplateSyncModeLabel}
+          value={syncMode}
+          onChange={(e) => setSyncMode(syncModeOf(e.target.value))}
+          helperText={t.agentTemplateSyncModeHelp}
+          fullWidth
+        >
+          <option value="auto">{t.agentTemplateSyncModeAuto}</option>
+          <option value="live">{t.agentTemplateSyncModeLive}</option>
+          <option value="interval">{t.agentTemplateSyncModeInterval}</option>
+          <option value="start_end">{t.agentTemplateSyncModeStartEnd}</option>
+        </SelectField>
+        <Field
+          id="agent-sync-interval"
+          type="number"
+          label={t.agentTemplateSyncIntervalLabel}
+          value={syncInterval}
+          onChange={(e) => setSyncInterval(e.target.value)}
+          helperText={t.agentTemplateSyncIntervalHelp}
+          inputProps={{ min: 5, max: 86400, step: 1 }}
+        />
+      </Box>
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr 1fr' } }}>
+        <Field
+          id="agent-workspace-uid"
+          type="number"
+          label={t.agentTemplateWorkspaceUidLabel}
+          value={workspaceUid}
+          onChange={(e) => setWorkspaceUid(e.target.value)}
+          inputProps={{ min: 0, step: 1 }}
+        />
+        <Field
+          id="agent-workspace-gid"
+          type="number"
+          label={t.agentTemplateWorkspaceGidLabel}
+          value={workspaceGid}
+          onChange={(e) => setWorkspaceGid(e.target.value)}
+          inputProps={{ min: 0, step: 1 }}
+        />
+        <Field
+          id="agent-state-dir"
+          label={t.agentTemplateStateDirLabel}
+          placeholder="/home/node/.codex"
+          value={stateDir}
+          onChange={(e) => setStateDir(e.target.value)}
+          helperText={stateDirOk ? t.agentTemplateStateDirHelp : t.agentTemplateStateDirInvalid}
+          error={!stateDirOk}
         />
       </Box>
 

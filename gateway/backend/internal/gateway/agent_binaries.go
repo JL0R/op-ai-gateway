@@ -794,6 +794,21 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // flag. Default 1024; 0 reserves nothing.
   "workload_docker_memory_reserve_mb": 1024,
 
+  // Absolute directory of the agent instances' area working copies. File or
+  // environment only (OP_AGENT_WORKLOAD_AREAS_DIR), no flag. Empty (the
+  // default) means agent sessions run without file areas (feature area_sync
+  // not declared). When set, the agent mirrors the file areas an agent
+  // session's chat sees into <dir>/<instance>/<area>/work, mounts them into
+  // the instance under /workspace and pushes changes back. Must not be the
+  // same directory as, or nested with, a storage, install or mirror
+  // directory. Ignored on Windows.
+  "workload_areas_dir": "",
+
+  // Seconds a stopped instance's working copies stay on disk before they are
+  // deleted. File or environment only (OP_AGENT_WORKLOAD_AREA_GRACE_SECONDS),
+  // no flag. Default 3600; 0 deletes them as soon as the instance is gone.
+  "workload_area_grace_seconds": 3600,
+
   // Bind host of the storage-server listener. File or environment only
   // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent
   // derives it from its gateway-issued certificate, else all interfaces with

@@ -46,6 +46,7 @@ var nonReconcileFields = []string{
 	"FilesEnabled",
 	"FilesDefaultStorageServer",
 	"FilesUserAreaQuotaBytes",
+	"FilesProjectAreaQuotaBytes",
 	"WorkloadEnabled",
 	"McpEnabled",
 	"AgentsEnabled",

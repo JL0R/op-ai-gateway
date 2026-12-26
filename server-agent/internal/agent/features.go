@@ -6,6 +6,8 @@ package agent
 import (
 	"encoding/json"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/wlrt"
+	"runtime"
 	"slices"
 )
 
@@ -91,6 +93,10 @@ const sinceAgentFollowups = "0.39.0"
 // sinceAreaStore is the release that shipped the file-area store
 // (storage_areas_dir, the transfer document's areas section).
 const sinceAreaStore = "0.40.0"
+
+// sinceAreaSync is the release that shipped the workload side of file areas
+// (workload_areas_dir, agent instances with synced area working copies).
+const sinceAreaSync = "0.41.0"
 
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
@@ -745,10 +751,55 @@ var Features = []Feature{
 	//
 	// Since is 0.40.0 (the file areas bump).
 	{Name: FeatureAreaStore, Since: sinceAreaStore},
+	// area_sync: the workload router reads X-OP-Instance-Areas when it
+	// creates an agent instance (base64 JSON, at most 256 KiB decoded): the
+	// agent pulls each area into a working copy under workload_areas_dir,
+	// bind-mounts it at /workspace<root> (read-only for ro), keeps it in sync
+	// while the instance runs and pushes the last changes on stop, before the
+	// container is removed. Declared only when workload_areas_dir is
+	// configured; the gateway sends no areas header to an agent without it.
+	//
+	// Since is 0.41.0 (the file areas phases 2-5 bump).
+	{Name: FeatureAreaSync, Since: sinceAreaSync},
+	// workload_volumes: a workload container (or per-user instance) may
+	// carry volumes, each an exclusive file area: the agent takes the
+	// area's lease (holder from the document or the X-OP-Instance-Areas
+	// volume entry), restores the area into a working copy under
+	// workload_areas_dir, bind-mounts it read-write at the volume's
+	// mount_path, snapshots it every sync_interval_seconds (pre_snapshot
+	// command, docker pause around a staging copy unless pause is false,
+	// push from the staging copy, an auto mark paused or torn) and on stop
+	// pushes the last changes, marks them clean and releases the lease. A
+	// lease lost to its TTL stops the container (volume_lease_lost).
+	// Declared like area_sync, and only when the process may read and own
+	// the containers' files (root, or CAP_CHOWN, CAP_DAC_OVERRIDE,
+	// CAP_DAC_READ_SEARCH and CAP_FOWNER).
+	//
+	// Since is 0.41.0 (the file areas phases 2-5 bump).
+	{Name: FeatureWorkloadVolumes, Since: sinceAreaSync},
+	// area_exclusive: the area store takes exclusive areas -- a grant's
+	// exclusive flag, leases with fencing epochs, snapshot marks and the
+	// lease break -- so a volume or a state area placed here has one
+	// writer at a time. An area_store agent before it ignores the flag.
+	// Declared with area_store.
+	//
+	// Since is 0.41.0 (the file areas phases 2-5 bump).
+	{Name: FeatureAreaExclusive, Since: sinceAreaSync},
 }
 
 // FeatureAreaStore names the area_store feature (see its registry entry).
 const FeatureAreaStore = "area_store"
+
+// FeatureAreaExclusive names the area_exclusive feature (see its registry
+// entry).
+const FeatureAreaExclusive = "area_exclusive"
+
+// FeatureAreaSync names the area_sync feature (see its registry entry).
+const FeatureAreaSync = "area_sync"
+
+// FeatureWorkloadVolumes names the workload_volumes feature (see its
+// registry entry).
+const FeatureWorkloadVolumes = "workload_volumes"
 
 // FeatureStorageVersions names the storage_versions feature (see its
 // registry entry): versioned models, binary variants and platforms.
@@ -896,13 +947,18 @@ func FeatureNames() []string {
 // declaredFeatureNames is FeatureNames without the features whose role is
 // not configured: mirror_serve, mirror_cache_list and mirror_sync without
 // the serve role, mirror_client and mirror_oci_ports without the client
-// role, install_dedup_hardlinks without the local opt-in, area_store without
-// storage_areas_dir. Every other registry entry is declared unconditionally.
-func declaredFeatureNames(serve, client, dedup, areas bool) []string {
+// role, install_dedup_hardlinks without the local opt-in, area_store and
+// area_exclusive without storage_areas_dir, area_sync and workload_volumes without
+// workload_areas_dir, workload_volumes also without the file capabilities
+// (volumes). Every other
+// registry entry is declared unconditionally.
+func declaredFeatureNames(serve, client, dedup, areas, workloadAreas, volumes bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
 		serveOnly := name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync
 		clientOnly := name == FeatureMirrorClient || name == FeatureMirrorOCIPorts
-		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup) || (name == FeatureAreaStore && !areas)
+		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup) ||
+			((name == FeatureAreaStore || name == FeatureAreaExclusive) && !areas) || ((name == FeatureAreaSync || name == FeatureWorkloadVolumes) && !workloadAreas) ||
+			(name == FeatureWorkloadVolumes && !volumes)
 	})
 }
 
@@ -911,8 +967,10 @@ func declaredFeatureNames(serve, client, dedup, areas bool) []string {
 // the only per-host part is which of the conditional mirror features
 // (mirror_serve, mirror_cache_list and mirror_sync with the serve role,
 // mirror_client and mirror_oci_ports with the client role,
-// install_dedup_hardlinks with the hardlink opt-in, area_store with the
-// areas directory) are declared, so
+// install_dedup_hardlinks with the hardlink opt-in, area_store and
+// area_exclusive with the areas directory, area_sync and workload_volumes with the workload areas
+// directory, workload_volumes also with the file capabilities) are
+// declared, so
 // there is one template per combination (index capabilitiesIndex), each
 // identical for the whole process lifetime, and nothing per-sample about
 // them.
@@ -968,16 +1026,29 @@ func declaredFeatureNames(serve, client, dedup, areas bool) []string {
 // edit that ever makes this payload unmarshalable (a channel, a func, a
 // NaN float) fails immediately, loudly, and identically everywhere,
 // instead of rotting as a branch nothing can reach.
-var capabilitiesTemplates = func() (t [16]json.RawMessage) {
+var capabilitiesTemplates = func() (t [64]json.RawMessage) {
 	for i := range t {
-		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0))
+		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0, i&16 != 0, i&32 != 0))
 	}
 	return t
 }()
 
+// capabilitiesGOOS is the host OS for capabilitiesIndex (tests replace it).
+var capabilitiesGOOS = runtime.GOOS
+
+// capabilitiesVolumeCaps reports whether the process may read and own the
+// containers' files, which workload volumes need (tests replace it).
+var capabilitiesVolumeCaps = wlrt.VolumeCapable
+
 // capabilitiesIndex is the capabilitiesTemplates index of cfg: bit 0 the
 // mirror serve role, bit 1 the mirror client role, bit 2 the hardlink opt-in, bit 3 the areas
-// directory.
+// directory, bit 4 (value 16) the workload areas directory -- never on
+// Windows, where the workload runtime cannot bind-mount a working copy
+// (Docker mounts take a POSIX source path) and ignores the directory --
+// and bit 5 (value 32) that and the file capabilities volumes need (root,
+// or CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH and CAP_FOWNER;
+// wlrt.VolumeCapable): an agent that could not read a container's volume
+// whole never declares workload_volumes.
 func capabilitiesIndex(cfg config.Config) int {
 	i := 0
 	if cfg.MirrorConfigured() {
@@ -991,6 +1062,12 @@ func capabilitiesIndex(cfg config.Config) int {
 	}
 	if cfg.StorageAreasDir != "" {
 		i |= 8
+	}
+	if cfg.WorkloadAreasDir != "" && capabilitiesGOOS != "windows" {
+		i |= 16
+		if capabilitiesVolumeCaps() {
+			i |= 32
+		}
 	}
 	return i
 }

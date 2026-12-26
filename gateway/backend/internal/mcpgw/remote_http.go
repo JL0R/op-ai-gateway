@@ -133,7 +133,7 @@ func (st *attemptState) answer(req *http.Request, auth *requestAuth, res *http.R
 // instance_stopping up to stoppingRetries times after a doubling pause.
 // Anything else is rerr.
 func (st *attemptState) retry(req *http.Request, auth *requestAuth, rerr *routerError) (bool, error) {
-	if rerr.code == codeInstanceEnvRequired && !st.withEnv && auth != nil && auth.env != nil && req.Method != http.MethodDelete {
+	if rerr.code == codeInstanceEnvRequired && !st.withEnv && auth.hasEnv() && req.Method != http.MethodDelete {
 		// The instance does not exist (first use, an idle stop, an
 		// eviction or an agent restart): create it with the environment.
 		st.withEnv = true
@@ -192,7 +192,7 @@ func (b *cancelOnClose) Close() error {
 
 // prepare builds one attempt of req: a replay gets a fresh body, every X-OP-*
 // header, cookie and credential of the original is dropped, and the router
-// token, the JWT and (only when asked) the environment are set.
+// token, the JWT and (only when asked) the environment and the areas are set.
 func (t *routerTransport) prepare(req *http.Request, auth *requestAuth, withEnv, replay bool) (*http.Request, error) {
 	out := req.Clone(req.Context())
 	if replay {
@@ -208,11 +208,20 @@ func (t *routerTransport) prepare(req *http.Request, auth *requestAuth, withEnv,
 		out.Header.Set(mcpAuthHeader, "Bearer "+auth.jwt)
 	}
 	if withEnv {
+		if err := auth.resolve(req.Context()); err != nil {
+			return nil, fmt.Errorf("mcpgw: building the instance environment: %w", err)
+		}
 		env, err := encodeInstanceEnv(auth.env)
 		if err != nil {
 			return nil, err
 		}
 		out.Header.Set(instanceEnvHeader, env)
+		if auth.areas != "" {
+			if base64.StdEncoding.DecodedLen(len(auth.areas)) > maxInstanceAreasBytes+3 {
+				return nil, errInstanceEnvTooLarge()
+			}
+			out.Header.Set(instanceAreasHeader, auth.areas)
+		}
 	}
 	return out, nil
 }

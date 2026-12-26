@@ -4,10 +4,12 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/store"
 	"time"
@@ -105,16 +107,32 @@ func (s *Server) handleStartChatRun(w http.ResponseWriter, r *http.Request, chat
 	}
 	// The agent session binding is server-owned (set by a session start only).
 	req.Settings.AgentSessionID = ""
-	if s.Portal != nil && s.Routes != nil {
+	// A turn needs a caller who may write the chat: a reader of a shared
+	// project chat follows it but starts nothing (403), and an agent chat --
+	// whose session is its creator's -- takes prompts from its creator only.
+	acc, err := s.Portal.ChatAccess(r.Context(), token, chatID)
+	if err != nil {
+		writePortalRunError(w, err)
+		return
+	}
+	if s.Routes != nil {
 		_, isAgent, err := s.agentChatOf(r.Context(), token, chatID, req)
 		if err != nil {
 			writePortalRunError(w, err)
 			return
 		}
-		if isAgent {
+		if isAgent && !acc.Creator {
+			writeAgentSessionError(w, portal.ErrChatAgentCreatorOnly)
+			return
+		}
+		if isAgent && acc.Write {
 			s.startAgentChatRun(w, r, token, chatID, req)
 			return
 		}
+	}
+	if !acc.Write {
+		writePortalRunError(w, portal.ErrPrincipalForbidden)
+		return
 	}
 	// Reserve the single-active slot FIRST so a rejected start (already-active /
 	// over cap) mutates nothing: PrepareChatRun below appends the user turn, and
@@ -172,8 +190,8 @@ func (s *Server) handleChatRunEvents(w http.ResponseWriter, r *http.Request, cha
 		s.handleAgentRunEvents(w, r, ar)
 		return
 	}
-	run := s.ChatRuns.GetByID(token.UserID, runID)
-	if run == nil || run.ChatID != chatID {
+	run := s.ChatRuns.GetByID(runID)
+	if run == nil || run.ChatID != chatID || !s.mayFollowRun(r.Context(), token, run) {
 		writeJSON(w, http.StatusNotFound, apierror.Response(codeChatRunNotFound, msgChatRunNotFound, ""))
 		return
 	}
@@ -268,8 +286,9 @@ func (s *Server) handleCancelChatRun(w http.ResponseWriter, r *http.Request, cha
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
-	run := s.ChatRuns.GetByID(token.UserID, runID)
-	if run == nil || run.ChatID != chatID {
+	// Only the member who started a run stops it.
+	run := s.ChatRuns.GetByID(runID)
+	if run == nil || run.ChatID != chatID || run.UserID != token.UserID {
 		writeJSON(w, http.StatusNotFound, apierror.Response(codeChatRunNotFound, msgChatRunNotFound, ""))
 		return
 	}
@@ -277,8 +296,24 @@ func (s *Server) handleCancelChatRun(w http.ResponseWriter, r *http.Request, cha
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// handleActiveChatRuns lists the caller's currently active runs so a reopened
-// browser can resubscribe to background chats.
+// mayFollowRun reports whether the caller may follow run: their own, or one in
+// a chat they may read (a shared project chat of theirs). The chat is checked
+// on every attach, so a removed member stops seeing its runs at once.
+func (s *Server) mayFollowRun(ctx context.Context, token auth.Token, run *ChatRun) bool {
+	if run.UserID == token.UserID {
+		return true
+	}
+	if s.Portal == nil || token.UserID == "" {
+		return false
+	}
+	acc, err := s.Portal.ChatAccess(ctx, token, run.ChatID)
+	return err == nil && acc.Read
+}
+
+// handleActiveChatRuns lists the currently active runs of the chats the caller
+// may read -- their own runs and the runs other members started in shared
+// project chats of theirs -- so a reopened browser can resubscribe to
+// background chats.
 func (s *Server) handleActiveChatRuns(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -289,12 +324,15 @@ func (s *Server) handleActiveChatRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	var runs []*ChatRun
 	if s.ChatRuns != nil { // a Server without the text executor still lists agent runs
-		runs = s.ChatRuns.ActiveForUser(token.UserID)
+		runs = s.ChatRuns.Active()
 	}
 	out := make([]activeRunDTO, 0, len(runs))
 	for _, run := range runs {
+		if !s.mayFollowRun(r.Context(), token, run) {
+			continue
+		}
 		// One acquisition of the run's own mutex per row, taken here rather
-		// than inside ActiveForUser: reg.mu is already released by the time
+		// than inside Active: reg.mu is already released by the time
 		// this loop runs, and the documented lock order (never both at once)
 		// depends on it staying that way.
 		status, kind, elapsedMs := run.listView()

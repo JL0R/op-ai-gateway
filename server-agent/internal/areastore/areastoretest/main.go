@@ -36,6 +36,7 @@ func run() error {
 	quota := flag.Int64("quota", 0, "area quota in bytes (0 = unlimited)")
 	heartbeat := flag.Duration("heartbeat", areastore.DefaultHeartbeat, "subscribe stream heartbeat")
 	offset := flag.Duration("clock-offset", 0, "shift the server clock (negative: the past), so a test can age chunks without waiting")
+	exclusive := flag.Bool("exclusive", false, "serve the area as exclusive: every append needs the current lease epoch")
 	flag.Parse()
 
 	if *dir == "" || !areastore.ValidAreaID(*area) {
@@ -48,7 +49,7 @@ func run() error {
 	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
 		return fmt.Errorf("-addr must be a loopback address")
 	}
-	grant := transfer.AreaGrant{AreaID: *area, QuotaBytes: *quota}
+	grant := transfer.AreaGrant{AreaID: *area, QuotaBytes: *quota, Exclusive: *exclusive}
 	for _, k := range []struct{ secret, access string }{{*adminKey, "admin"}, {*rwKey, "rw"}, {*roKey, "ro"}} {
 		if k.secret == "" {
 			continue
