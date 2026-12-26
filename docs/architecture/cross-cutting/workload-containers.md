@@ -19,7 +19,11 @@ Decision records:
 [ADR-162](../09-architecture-decisions.md#adr-162--container-urls-bearer-only-resource-group-grant-no-token-passthrough-an-own-timer-model)
 (container URLs) and
 [ADR-163](../09-architecture-decisions.md#adr-163--container-energy-is-priced-per-minute-by-cpu-share-and-ai-energy-excludes-it)
-(container energy). The two keys of
+(container energy); persistent volumes add
+[ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)
+(the one bind mount a ServerAgent may add, amending ADR-161) and
+[ADR-188](../09-architecture-decisions.md#adr-188--an-exclusive-area-has-one-writer-a-lease-with-a-fencing-epoch-and-snapshot-marks)
+(leases and fencing, [§13](#13-persistent-volumes)). The two keys of
 [ADR-159](../09-architecture-decisions.md#adr-159--a-workload-kind-needs-both-keys-portal-enablement-and-an-agent-opt-in-probed-by-the-agent-process-itself)
 still hold: nothing runs on a host whose agent lacks `workload_allow_docker`.
 
@@ -87,6 +91,7 @@ definition is then stored and reads `docker_not_enabled` ([§1.6](#16-the-effect
 | `admin_state` | `""` (follow the mode), `force_running` or `force_stopped`; written only by the start, stop and reset actions ([§1.4](#14-the-admin-actions)) |
 | `registry_auth` | Write-only pull credential ([§1.3](#13-secrets-and-the-registry-credential)) |
 | `workload_type` | `generic` (the default; every earlier definition), `mcp` or `agent` (`container.workload_type_invalid`: "workload_type must be generic, mcp or agent"); an update that leaves it out keeps the stored one. An `mcp` definition runs an MCP server and is reached only through `/mcp` ([MCP Gateway §14](mcp-gateway.md#14-container-servers)); it needs no port for `on_demand` (a stdio server has none). It cannot be switched back to `generic` while an MCP server runs in it (`400 mcp.container_in_use`), cannot be switched to `mcp` while it is linked into a resource group (`400 container.mcp_not_linkable`), and a write that would break its MCP server's settings (a pinned `per_user` server, a port that does not fit the transport, an env or secret name that collides with a credential env) is refused with that server's code |
+| `volumes` | Persistent volumes ([§13](#13-persistent-volumes)): a JSON array of `{name, mount_path, pause, pre_snapshot, sync_interval_seconds}`, at most 16, none on an `agent` definition (`400 workload.volume_invalid`; `409 workload.volumes_unavailable`). Absent or `null` on an update keeps the stored list, `[]` removes the volumes and keeps their areas |
 
 Every validation refusal is a `400` with the code named above; an unknown id, and a definition the
 caller may not manage, are both `404 container.not_found`; any other failure is
@@ -221,6 +226,9 @@ whole document each time:
   sorted by id, so the ETag is stable. The workload module switch does not change the document:
   while the module is off the portal and the container URL refuse, but the agent keeps running
   what it was given.
+- **`volumes`** ([§13](#13-persistent-volumes)) are listed per container: the settings, and for a single-instance
+  container whose volumes can run also the area id, its DEK and secret, the storage targets, the relay URL and the
+  lease holder, plus `volume_area_ids`. The document is `Cache-Control: no-store` like the secrets it carries.
 - **`spec_hash`** covers what the Docker config is built from: id, image, port, args, env, secret
   values, memory and CPU. Changing any of them makes the agent recreate the container; the mode,
   the admin state, the timeouts, the health path, the names and the registry credential do not.
@@ -894,7 +902,13 @@ agent), `workload_log` (agent → gateway). The reference rows are in
   button) and the token rotation behind a confirmation.
 - A resource group's view has a **Containers** panel that edits the links from the group side; it is
   hidden while the module is off.
-- System settings has the container idle timeout.
+- The editor has a **volumes** list (name, mount path, pause, pre-snapshot command, interval) that mirrors the
+  backend rules (name, absolute clean path, no nesting, no duplicates, interval 10 to 86400, a non-empty first
+  pre-snapshot argument, at most 16) and is hidden for an agent definition; volumes are omitted from the request
+  when there were none and none are set, and an empty list removes them.
+- System settings has the container idle timeout. The file-areas table there has, for a workload volume area only,
+  the actions **snapshots**, **restore** (in place, or into a new volume, with a confirmation that says which) and
+  **break lease**, and shows the mark states, `restored` included.
 - The container log is the runtime log dialog fed by the SSE stream; secrets arrive already masked.
 - Every string exists in German and English together.
 
@@ -1023,3 +1037,72 @@ the template settings, and is otherwise managed like any definition on its serve
   buckets of [§7.1](#71-per-minute-cpu-buckets) gain an `instance_key` (empty for the container itself) and the
   container's energy totals include its instances. An agent or per-user parent runs no container of its own, so
   its instances are the series and are counted exactly once.
+
+## 13. Persistent volumes
+
+A definition can declare **volumes**: directories of the container that survive a stop, a restart, a recreate
+and a move to another workload server (#509). Each volume is an **exclusive file area** on a storage server
+([File Areas §18](file-areas.md#18-workload-volumes) has the model, the lease and the snapshot cycle; this
+section is the definition, its validation and the document). The ServerAgent keeps a plaintext working copy on its
+own disk, bind-mounts it into the container and snapshots it; it follows the mount policy of
+[ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)
+and the lease of [ADR-188](../09-architecture-decisions.md#adr-188--an-exclusive-area-has-one-writer-a-lease-with-a-fencing-epoch-and-snapshot-marks).
+
+**The definition.** `workload_containers.volumes` ([migration 168](../reference/data-model.md#4-migration-history-168-migrations),
+`text not null default '[]'`) holds a JSON array; the create and update bodies carry `volumes`
+(`routing.WorkloadVolume`):
+
+| Field | Rule |
+|---|---|
+| `name` | `^[a-z0-9][a-z0-9_-]{0,62}$`, unique in the container; it is the area's scope reference |
+| `mount_path` | absolute, clean (no `.`, `..`, trailing `/`), not `/`, not `/proc`, `/sys` or `/dev` or below them, at most 1024 bytes; no volume nests inside another |
+| `pause` | default **true**: the container is `docker pause`d around each snapshot; `false` takes `torn` marks |
+| `pre_snapshot` | an argv array run in the container before each snapshot (flush a database); at most 64 arguments and 16 KiB together, no control characters but tab and newline; none by default |
+| `sync_interval_seconds` | default **60**, 10 to 86400 |
+
+At most 16 volumes per definition, and none on an `agent` definition. An update body **without** `volumes` (or with
+`null`) keeps the stored list; `[]` removes the volumes **but keeps their areas** (re-adding a name finds the data
+again). The DTO always carries `volumes` (never `null`). Refusals: `400 workload.volume_invalid` for any rule
+above, and `409 workload.volumes_unavailable` when the files or storage module is off, the area key is unusable
+(no capture key or a volatile store) or the server's agent does not declare `workload_volumes`; the latter is
+checked only when the volume list changes, on create and on a server move, so an existing definition is not
+refused by an unrelated edit.
+
+**The document.** A container entry of the [workload document](#2-the-workload-document-and-its-delivery)
+gains `volumes: [{name, mount_path, pause, pre_snapshot, sync_interval_seconds, area_id, dek, secret, targets,
+relay_url, lease_holder}]`. The area fields are present **only for a single-instance container whose volumes can
+run** (the module on, a key, an eligible server); a `per_user` container carries the settings only, and each
+instance receives its area entries in `X-OP-Instance-Areas` (`kind: "volume"`, `volume_name`, `pause`,
+`pre_snapshot`, `mount_path`, `lease_holder`, mode `interval`, writer `volume <name>`) when the router asks
+(`instance_env_required`), built by `WorkloadInstanceVolumes` for the user of the call. The same entry carries
+`volume_area_ids` (the sorted live volume area ids of the container, owners `<container id>` and
+`<container id>/<user id>`; omitted past 256 or when file areas are unusable). The **spec hash** covers the volume
+settings and each `area_id`, **not** the keys, targets or lease holder, so rotating a secret or moving a storage
+server does not recreate the container. The gateway pushes the document when it creates a user's volume area and
+when the sweep soft-deletes a workload volume area, and the document budget reserves 256 ids per container with
+volumes and counts a per-user definition's volumes as settings only. A **DEK of a declared but stopped
+single-instance volume** is part of the sealed document and the agent's cache
+([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
+
+**Areas and holders.** `owner_kind` `workload`, owner id `<container id>` (single instance) or
+`<container id>/<user id>` (per user), scope `volume`, scope reference the volume name, secret principal
+`workload:<owner id>`, lease holder `<workload server id>/<owner id>` (single) or
+`<workload server id>/<container id>/<user id>/<instance key>` (per user).
+
+**What the ServerAgent does** ([File Areas §18](file-areas.md#18-workload-volumes)): acquire the lease before the
+container is created, restore into `<workload_areas_dir>/<container or instance id>/<area id>/vol`, mount it at
+`mount_path`, chown the tree to the image's numeric `User`, snapshot every interval (pre-snapshot, pause, stage with a
+`FICLONE` reflink where the file system has one, unpause, push, mark), and on stop push, mark `clean` and release.
+A start is refused with the reasons `volume_leased`, `volume_unavailable` or `volumes_unsupported` (the last one is
+the container's `not_permitted` case); the stop reasons `volume_lease_lost` and `volume_unpause_failed` read as a crash and the
+backoff restarts the container. A server whose agent lacks `workload_areas_dir` cannot run volumes, and one without
+root or `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER` does not declare
+`workload_volumes`.
+
+**Operating a volume.** The areas outlive the definition's changes; they are removed with the container (or the
+user of a per-user volume). An admin sees them in the system settings' area table (with the volume name and the
+container name), lists their snapshot marks, restores one in place or into a new volume, and breaks a stuck lease
+([File Areas §19](file-areas.md#19-restore-lease-break-and-moving-a-container)). Moving a definition to another server
+hands the lease over through the old server's release (or its TTL); the old server's late writes are refused.
+**Not yet run on hardware:** the `FICLONE` staging copy and the real Docker pause, unpause and exec calls
+([File Areas §20](file-areas.md#20-operator-notes-and-known-limits)).

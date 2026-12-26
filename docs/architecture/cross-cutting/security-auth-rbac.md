@@ -366,7 +366,7 @@ token format and `send_usage_limits`; Codex needs only the switch. Migration 112
 
 Codex's built-in image tool always asks for the bare model `gpt-image-2`, so a token cannot name a
 local image model through it. Every user and service token therefore carries `codex_image_target`
-(`api_tokens`, [migration 162](../reference/data-model.md#4-migration-history-163-migrations)):
+(`api_tokens`, [migration 162](../reference/data-model.md#4-migration-history-168-migrations)):
 `auto` (the default and the value every earlier token holds), `off`, or `mapping:<id>`
 ([ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough)). It is an ordinary, **non-gated** setting: it changes where the token's own
 image requests go and widens no access, so any editor may set it (it is not a
@@ -408,7 +408,7 @@ image requests go and widens no access, so any editor may set it (it is not a
 
 Codex's standalone web search (`POST /v1/alpha/search`, [MCP Gateway §19](mcp-gateway.md#19-codex-standalone-web-search)) is
 answered by the OpenAI subscription backend or by the gateway's own search, as the token's `codex_search_mode` says
-(`api_tokens`, [migration 163](../reference/data-model.md#4-migration-history-163-migrations); [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3):
+(`api_tokens`, [migration 163](../reference/data-model.md#4-migration-history-168-migrations); [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3):
 `auto` (the default and the value every earlier token holds; a stored empty value is read as `auto`), `gateway`, `vendor` or `off`. It is an
 ordinary, **non-gated** setting like `codex_image_target`: it widens no access, because the vendor path needs a
 subscription account the token may already use and the gateway path needs the token's own hosted web search instance,
@@ -1689,9 +1689,11 @@ callers of the same endpoints, and service tokens, keep their capture rules. The
 `log_communication` option is ignored (reset by migration 161). Usage metadata is still recorded
 ([File Areas §11](file-areas.md#11-captures)).
 
-**The admin sees file-area metadata only.** `GET /api/admin/files/areas` returns owners, storage servers, sizes,
-quotas and timestamps, never a chat or group title, a file name or content; an admin has no other access to an
-area ([File Areas §8](file-areas.md#8-placement-quotas-and-the-admin-view)).
+**The admin sees file-area metadata only.** `GET /api/admin/files/areas` returns owners (with a project's or user's
+name), scope, storage servers, sizes, retention, quotas and timestamps, never a chat or group title, a file name or
+content. The only other admin access is to the areas of **workload volumes**: snapshot marks, restore and lease
+break ([§18](#18-file-areas-projects-and-agent-grants),
+[File Areas §19](file-areas.md#19-restore-lease-break-and-moving-a-container)).
 
 | Header | Why it is redacted |
 |---|---|
@@ -2025,6 +2027,47 @@ identity-aware proxy. The session and scope model (cookie-carried opaque session
 server-side to an `auth.Token`) places no protocol-specific assumption in the request path, which
 keeps the door open for an OIDC login method as an additional way to reach `IssueSession`.
 
+## 18. File areas, projects and agent grants
+
+How [File Areas](file-areas.md) are protected, beyond the encryption itself
+([File Areas §3](file-areas.md#3-keys-and-what-storage-sees)).
+Decision: [ADR-189](../09-architecture-decisions.md#adr-189--file-projects-are-separate-from-usage-projects).
+
+- **Per-call caller checks.** The gateway's area client resolves an area for the caller of each call
+  (`AreaAccessFor`), never once per process or per chat: a user area for its owner, a project area for a member of
+  that project with a role that allows the operation, a group area for a member of the group. A role change or a
+  removal applies to the next call, and open chats of the removed member end with the reason `member_removed` or
+  `role_changed` ([Agent Workloads](agent-workloads.md#10-the-serveragent)).
+- **File project roles.** `owner`, `writer`, `reader`. A project has one owner, who manages members, invites,
+  storage placement and deletion; writers write and may start shared chats; readers read. The owner cannot demote
+  themself (`file_projects.last_owner`); when the owner leaves, the longest-standing writer becomes owner, and with
+  no writer the project is soft-deleted. There is no administrator bypass: an administrator who is not a member has
+  no access to the project's files, chats or member list through the portal; the admin routes show metadata only
+  (above).
+- **Invites do not reveal accounts.** An invite names an e-mail address. The answer is the same whether or not the
+  address has an account (202), the mail carries a single-use token valid 7 days, at most 20 invites an hour are sent
+  per project (`file_projects.invite_rate_limited`), and accepting needs the signed-in account to match the invited
+  address. A deployment without mail refuses with `file_projects.mail_unavailable`. The `candidates` route
+  is for owners only and lists at most 20 names (no e-mail addresses) of users who share an active user group or a
+  live project with the owner; an owner can add only such a user at once, and any other id is
+  `file_projects.user_not_found`.
+- **Who holds an area's secret.** An area has three kinds of secret holders: the gateway (principal `gateway`), an
+  agent session (`agent_session:<id>`, its working copy) and a workload container (`workload:<id>`, its volume).
+  Storage servers authorize an operation by the grant in the area's document and know nothing about users. A grant
+  carries the `exclusive` flag for an area with a lease ([File Areas §15](file-areas.md#15-exclusive-areas-leases-fencing-epochs-and-snapshot-marks)).
+- **The relay authenticates by the area bearer alone.** `/api/agent/v1/area-relay/{area}/...` accepts the area's own
+  bearer, not the ServerAgent token, so a ServerAgent token does not open any area and an area bearer does not open
+  any other route. An agent session's area bearers are revoked after the confirmed stop of the instance (or after 75 minutes
+  without one), so a session's copy cannot outlive it ([Agent Workloads §10.1](agent-workloads.md#101-area-working-copies)).
+- **Keys.** The data key of an area is sealed with the capture cipher and handed to a holder in the document the
+  holder needs: the agent working copy in the instance's `X-OP-Instance-Areas` header, a workload volume in the
+  workload document. A workload server therefore holds the plaintext of its working copies and volumes while they
+  are mounted; this is an accepted exposure ([§11 risks](../11-risks-and-technical-debt.md#111-operational-risks)).
+- **Mounts.** The ServerAgent mount policy allows one bind mount, a directory the ServerAgent created itself
+  ([ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)),
+  so a template or container cannot name a host path.
+- **Lease break is guarded.** Restore and break-lease are admin-only, apply to workload volume areas only, take the
+  lease under the holder `gateway-restore/<job>`, and a break compares the holder to the one the admin saw.
 
 ---
 

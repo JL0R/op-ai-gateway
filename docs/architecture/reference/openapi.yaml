@@ -2684,6 +2684,387 @@ paths:
         '200': { description: The areas }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/files/roots:
+    parameters:
+      - { name: chat_id, in: query, required: false, schema: { type: string }, description: 'Resolve the roots in this chat.' }
+    get:
+      tags: [portal]
+      summary: Roots the caller sees in a chat
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        Answers {"data":[{path, writable, scope}]}: the chat's roots, or /me, /me/groups/* and the project roots without chat_id.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The roots }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/files/list:
+    parameters:
+      - { name: path, in: query, required: false, schema: { type: string }, description: 'Outer path with its root prefix.' }
+      - { name: chat_id, in: query, required: false, schema: { type: string }, description: '' }
+      - { name: depth, in: query, required: false, schema: { type: string }, description: 'Default 1.' }
+      - { name: seq, in: query, required: false, schema: { type: string }, description: 'A history state (journal seq).' }
+    get:
+      tags: [portal]
+      summary: List a directory of a root
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        Answers {"data":[{path, type, size, mtime, exec, version}]}. A root without an area lists as empty at "/", deeper paths are 404 files.not_found. 400 files.invalid_request for a malformed depth or seq.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The nodes }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/files/stat:
+    parameters:
+      - { name: path, in: query, required: false, schema: { type: string }, description: '' }
+      - { name: chat_id, in: query, required: false, schema: { type: string }, description: '' }
+    get:
+      tags: [portal]
+      summary: Stat one path
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        Answers one node {path, type, size, mtime, exec, version}.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The node }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/files/content:
+    parameters:
+      - { name: path, in: query, required: false, schema: { type: string }, description: '' }
+      - { name: chat_id, in: query, required: false, schema: { type: string }, description: '' }
+      - { name: seq, in: query, required: false, schema: { type: string }, description: '' }
+      - { name: inline, in: query, required: false, schema: { type: string }, description: '1 serves text and non-SVG images inline.' }
+      - { name: base_version, in: query, required: false, schema: { type: string }, description: 'PUT only.' }
+    get:
+      tags: [portal]
+      summary: Stream a file
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        Sniffed content type, X-Content-Type-Options nosniff, Content-Security-Policy sandbox; attachment unless inline=1 and the type is text or a non-SVG image. seq reads a history state.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The file bytes }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+    put:
+      tags: [portal]
+      summary: Write a file
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        The body is the file content. base_version is the version the writer last saw; a lost race ends as a conflict copy named in conflict_path. Creates the area on the first write. A root the caller cannot change is refused with files.read_only.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: 'Answers {node, conflict_path} (conflict_path is empty without a conflict).' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/files/mkdir:
+    post:
+      tags: [portal]
+      summary: Create a directory
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        Body {path, chat_id?}. Answers the node.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Done }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/files/move:
+    post:
+      tags: [portal]
+      summary: Move or rename inside one root
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        Body {from, to, chat_id?}; 400 files.cross_root across roots. Answers the node.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Done }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/files/delete:
+    post:
+      tags: [portal]
+      summary: Delete a file or tree
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        Body {path, base_version?, chat_id?}. Answers 204.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '204': { description: Done }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/files/snapshots:
+    parameters:
+      - { name: root, in: query, required: false, schema: { type: string }, description: '' }
+      - { name: chat_id, in: query, required: false, schema: { type: string }, description: '' }
+    get:
+      tags: [portal]
+      summary: Journal states of a root
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        Answers {"data":[{seq, time}]}.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The states }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/files/versions:
+    parameters:
+      - { name: path, in: query, required: false, schema: { type: string }, description: '' }
+      - { name: chat_id, in: query, required: false, schema: { type: string }, description: '' }
+    get:
+      tags: [portal]
+      summary: Versions of one path
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        Answers {"data":[{version, seq, time, size, writer, deleted}]}.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The versions }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/files/restore:
+    post:
+      tags: [portal]
+      summary: Restore a file or tree at a journal seq
+      description: >
+        Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
+        Body {path, seq, to?, chat_id?}; seq is required (400 files.invalid_request). Answers {restored, deleted, conflict_paths}.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Restored }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/file-projects:
+    get:
+      tags: [portal]
+      summary: The caller's file projects
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: 'Answers {data: [FileProject]}.' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+    post:
+      tags: [portal]
+      summary: Create a file project
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+        Body {name}; 400 file_projects.name_invalid, 409 file_projects.name_taken.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatGroupNameRequest' }
+      responses:
+        '201': { description: Created }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/file-projects/storage-servers:
+    get:
+      tags: [portal]
+      summary: Storage servers a project may be placed on
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+        Answers {"data":[{id, name}]}.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The servers }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/file-projects/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Read a file project
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+        Answers {id, name, role, storage_server_id?, members:[{user_id, name, role, joined_at}]}.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The project }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [portal]
+      summary: Rename a project or set its storage server (owner)
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+        Body {name?, storage_server_id?}, at least one.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: The project }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [portal]
+      summary: Delete a file project (owner)
+      description: Soft-deletes the project and its areas.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/file-projects/{id}/candidates:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: q, in: query, required: false, schema: { type: string }, description: 'Part of a display name.' }
+    get:
+      tags: [portal]
+      summary: Users the owner can add at once
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+        Owner only. At most 20 {"data":[{id, name}]} of users who share an active user group or a live project with the owner.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The candidates }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/file-projects/{id}/members:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Add a member (owner)
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+        Body {user_id, role} with role writer or reader. 404 file_projects.user_not_found, 409 file_projects.already_member.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201': { description: The project }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+  /api/portal/file-projects/{id}/members/{userId}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: userId, in: path, required: true, schema: { type: string } }
+    patch:
+      tags: [portal]
+      summary: Change a member's role (owner)
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+        Body {role}; the owner cannot demote themself (409 file_projects.last_owner). Ends the member's live agent sessions with role_changed.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: The project }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [portal]
+      summary: Remove a member, or leave
+      description: >
+        The owner removes anyone; a member removes themself (403 file_projects.forbidden otherwise). When the owner leaves, the longest-standing writer becomes owner, with none the project is soft-deleted. Ends the member's live agent sessions with member_removed.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Removed }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/file-projects/{id}/invites:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Pending invites (owner)
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: 'Answers {data: [{id, email, role, expires_at}]}.' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [portal]
+      summary: Invite by e-mail (owner)
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+        Body {email, role} with role writer or reader. 202 with the invite, identical whether or not the address has an account; the mail carries a single-use token valid 7 days. 409 file_projects.mail_unavailable without SMTP, 429 file_projects.invite_rate_limited past 20 an hour, 400 file_projects.email_invalid.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '202': { description: Accepted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/FilesUnavailable' }
+        '429': { description: Too many invites }
+  /api/portal/file-projects/{id}/invites/{inviteId}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: inviteId, in: path, required: true, schema: { type: string } }
+    delete:
+      tags: [portal]
+      summary: Revoke an invite (owner)
+      description: 404 file_projects.invite_not_found for an unknown invite.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Revoked }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/file-project-invites/accept:
+    post:
+      tags: [portal]
+      summary: Accept an invite
+      description: >
+        Needs gateway:use and the files module. A non-member and an unknown id are both 404 file_projects.not_found; errors are file_projects.* codes.
+        Body {token} from the mail; the signed-in account's e-mail must match the invited address. 404 file_projects.invite_not_found for an unknown, expired or foreign token.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: The project }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/chats/{id}/sync:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Sync state of a chat's live agent session
+      description: >
+        Answers {"data":[{root, kind?, mode, path, rtt_ms, pending_local, last_push, last_pull, conflicts, paused, error}]}. Any reader of the chat; the owner's own roots only to the session owner; the state area (kind "state", no root) only while it has an error or is paused. Empty without a live session. Needs the agents module.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { description: The states }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/portal/chat-blobs/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string }, description: 'Blob id, "blob_" + 32 hex digits, as it appears in an image_url.url or audio_url.url of a stored chat transcript.' }
@@ -6802,7 +7183,9 @@ paths:
         registry_auth_set, memory_mb, cpu_millis, mode, admin_state,
         idle_timeout_seconds, startup_timeout_seconds, workload_type, url_path,
         state, reason, since, restarts, exit_code, memory_bytes, resource_group_ids,
-        created_at, updated_at}. state is computed: server_missing_role,
+        volumes, created_at, updated_at}. volumes is [{name, mount_path, pause,
+        pre_snapshot, sync_interval_seconds}] (400 workload.volume_invalid, 409
+        workload.volumes_unavailable on write). state is computed: server_missing_role,
         docker_not_enabled, agent_offline, agent_unsupported, docker_not_usable,
         the agent's state, or unknown. 409 workload.module_disabled on every
         container route while the module is off.
@@ -8575,12 +8958,16 @@ paths:
       - { name: id, in: path, required: true, schema: { type: string } }
     patch:
       tags: [portal]
-      summary: Set the quota of a file area (admin)
+      summary: Set the quota and retention of a file area (admin)
       description: >
-        Body {"quota_bytes"}: 0 is unlimited, a negative or missing value is 400
-        files.quota_invalid. The new limit is pushed to the area's storage server.
-        404 files.not_found for an unknown area. Scope admin; not gated on the
-        files module.
+        Body {quota_bytes?, retention_all_seconds?, retention_hourly_seconds?,
+        retention_daily_seconds?}: quota 0 is unlimited, a negative value or a
+        patch that changes nothing is 400 files.quota_invalid; a retention band
+        of null resets it to the default, a negative band, one beyond 100 years
+        or bands out of order is 400 files.retention_invalid. 409 files.conflict
+        when the patch lost twice to concurrent ones. The new quota is pushed to
+        the area's storage server. 404 files.not_found for an unknown area.
+        Scope admin; not gated on the files module.
       security: [{ bearerAuth: [], csrfHeader: [] }, { sessionCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -8588,13 +8975,62 @@ paths:
           application/json:
             schema:
               type: object
-              required: [quota_bytes]
               properties:
                 quota_bytes: { type: integer, format: int64, minimum: 0 }
+                retention_all_seconds: { type: integer, format: int64, nullable: true }
+                retention_hourly_seconds: { type: integer, format: int64, nullable: true }
+                retention_daily_seconds: { type: integer, format: int64, nullable: true }
       responses:
-        '204': { description: Quota set (empty body) }
+        '204': { description: Applied (empty body) }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: files.conflict }
+  /api/admin/files/areas/{id}/snapshots:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Snapshot marks of a workload volume (admin)
+      description: >
+        Scope admin; acts on workload volume areas only (any other area is 404 files.not_found).
+        Answers {"data":[{seq, time, kind, state}]} newest first; kind auto or named, state clean, paused, torn or restored.
+      security: [{ bearerAuth: [], csrfHeader: [] }, { sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: The marks }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/admin/files/areas/{id}/restore:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Restore a workload volume (admin)
+      description: >
+        Scope admin; acts on workload volume areas only (any other area is 404 files.not_found).
+        Body {seq, into?, accept_torn?}; seq must be positive and the newest mark at or below it is used (none is 404 files.not_found). into empty restores in place, a name restores into a new volume. A torn or paused mark answers {restored:false, warning:"may_be_torn", suggested_seq} until accept_torn is true. Answer {restored, warning?, suggested_seq?, area_id?, into?, files, deleted, seq?, mark_failed?}. 409 files.leased while a live holder has the volume.
+      security: [{ bearerAuth: [], csrfHeader: [] }, { sessionCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: The result }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: files.leased }
+  /api/admin/files/areas/{id}/break-lease:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Break the lease of a workload volume (admin)
+      description: >
+        Scope admin; acts on workload volume areas only (any other area is 404 files.not_found).
+        Ends any lease of the area; the old holder's late writes are refused. Answers {epoch}, the new fencing epoch.
+      security: [{ bearerAuth: [], csrfHeader: [] }, { sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: The new epoch }
         '404': { $ref: '#/components/responses/NotFound' }
   # ── 4. System (scope `system` unless marked public) ───────────────────────
   /api/system/theme:
@@ -9006,6 +9442,24 @@ paths:
       security: [{ agentToken: [] }]
       responses:
         '101': { description: Switching Protocols (WebSocket) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/agent/v1/area-relay/{area}/{rest}:
+    parameters:
+      - { name: area, in: path, required: true, schema: { type: string } }
+      - { name: rest, in: path, required: true, schema: { type: string }, description: 'The remainder of the storage listener route (journal, chunks, checkpoint, lease, snapshots).' }
+    get:
+      tags: [agent]
+      summary: Relay an area request to its storage server
+      description: >
+        Any method. Authenticated by the area bearer alone (the secret of an
+        agent-session or workload grant of the area), not the ServerAgent token.
+        Streams the request to the storage listener's /v1/areas/{area}/{rest}
+        without buffering or retrying, journal subscriptions included. Every
+        refusal before the upstream is 401 area.unauthorized; area.unavailable
+        when the storage server cannot be reached.
+      security: [{ areaBearer: [] }]
+      responses:
+        '200': { description: Streamed answer of the storage listener }
         '401': { $ref: '#/components/responses/Unauthorized' }
   /api/agent/v1/system-report:
     post:
@@ -9450,6 +9904,10 @@ components:
       description: >
         Browser session. Non-GET/HEAD/OPTIONS requests additionally require
         the X-OP-CSRF header (modeled as csrfHeader).
+    areaBearer:
+      type: http
+      scheme: bearer
+      description: 'The secret of one area grant (agent session or workload), accepted only on the area relay.'
     csrfHeader:
       type: apiKey
       in: header
@@ -11662,10 +12120,14 @@ components:
       required: [id, owner_kind, owner_id, owner_name, scope, storage_server_id, storage_server_name, used_bytes, quota_bytes]
       properties:
         id: { type: string }
-        owner_kind: { type: string, enum: [user] }
+        owner_kind: { type: string, enum: [user, project, session, workload] }
         owner_id: { type: string }
         owner_name: { type: string }
-        scope: { type: string, enum: [all, group, chat] }
+        scope: { type: string, enum: [all, group, chat, state, volume] }
+        scope_ref: { type: string, description: "The volume's name for a workload volume area only." }
+        retention_all_seconds: { type: integer, format: int64, nullable: true, description: 'null is the default (24 h).' }
+        retention_hourly_seconds: { type: integer, format: int64, nullable: true, description: 'null is the default (7 d).' }
+        retention_daily_seconds: { type: integer, format: int64, nullable: true, description: 'null is the default (30 d).' }
         storage_server_id: { type: string }
         storage_server_name: { type: string }
         used_bytes: { type: integer, format: int64 }
