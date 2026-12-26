@@ -267,7 +267,7 @@ id. A key's access is `ro`, `rw` or `admin`, and each includes the one before.
 | `POST /lease/release` `{"epoch"}` | rw | `204` (idempotent: another epoch changes nothing) |
 | `POST /lease/break` `{"epoch":N}`? | admin | `200 {"epoch","broken"}`: without a body it breaks unconditionally; with one only while the lease's epoch is still N, else `broken:false` and the current epoch |
 | `GET /lease` | ro | `{"holder","epoch","expires_at"}`: holder and expiry are empty while no lease is live; the epoch is the current one either way |
-| `POST /snapshots` `{"seq","kind","state","label_sealed","epoch"}` | rw | `204`; marks exist on exclusive areas only (`409 area.not_exclusive`), fenced like an append; `409 area.snapshot_limit` for a new named or restored mark past 10,000 marks (a new auto mark prunes the oldest auto mark that is no restore's instead, and is refused only when every mark is named or restored); `410 area.journal_truncated` for a seq below the newest checkpoint or the truncation |
+| `POST /snapshots` `{"seq","kind","state","label_sealed","epoch"}` | rw | `204`; marks exist on exclusive areas only (`409 area.not_exclusive`), fenced like an append; a new mark past 10,000 marks thins one auto mark instead ([§15](#15-exclusive-areas-leases-fencing-epochs-and-snapshot-marks)), and is `409 area.snapshot_limit` only when every mark is named, the newest restore's or the head mark; `410 area.journal_truncated` for a seq below the newest checkpoint or the truncation |
 | `GET /snapshots` | ro | `{"snapshots":[{"seq","time","kind","state","label_sealed","gen"}],"generation"}`, ascending by seq |
 | `DELETE /snapshots/{seq}[?kind=&time=]` | admin | `204`; with kind and time only while the mark still has them |
 
@@ -300,7 +300,7 @@ the store. A subscribe stream ends when its key or its area leaves the grant.
 | `area.conflict` | 409 | a compare-and-swap refusal (with the conflicts) |
 | `area.no_checkpoint`, `area.drop_head`, `area.marks_changed` | 409 | a refused compaction |
 | `area.leased`, `area.fenced` | 409 | another holder's live lease; an epoch that is not the live lease's |
-| `area.not_exclusive`, `area.snapshot_limit` | 409 | a snapshot mark on a shared area; a mark past 10,000 that nothing may be pruned for |
+| `area.not_exclusive`, `area.snapshot_limit` | 409 | a snapshot mark on a shared area; a mark past 10,000 that no mark may be thinned for |
 | `area.journal_truncated` | 410 | a read, or a snapshot mark, from before the oldest record or the newest checkpoint |
 | `area.purged` | 410 | the area was purged and stays refused until it leaves the grant |
 | `area.checkpoint_not_found`, `area.chunk_not_found`, `area.not_found` | 404 | the thing, or the route, does not exist |
@@ -881,14 +881,26 @@ storage server enforces:
   retention from every record to the marks and collapse history.
 - The put is fenced like an append, and the seq must be a state the area can still serve: not above the head, and
   not below the newest checkpoint or the truncation point (`410 area.journal_truncated`).
-- A put at an already marked seq replaces the mark, except that **a put never lowers a named mark**: an `auto`
-  mark at a named one's seq keeps its kind, label, time and generation and only updates the state. A newer
-  `restored` mark deletes the older restored marks (only the newest restored mark is kept), and a `restored` state
-  is never replaced by another state at its seq. A restore that appended nothing marks a head that may hold a
-  named mark already: that mark keeps its kind, label and time and takes the `restored` state with a new
-  generation, so a kept working copy still sees the restore.
-- At most 10,000 marks per area. At the limit a new **auto** mark prunes the oldest auto mark (named and restored
-  marks are never pruned); a new named or restored mark is refused (`409 area.snapshot_limit`).
+- A put at an already marked seq replaces the mark, except that **a put never lowers a mark**: an `auto` mark at
+  a named one's seq keeps its kind, label, time and generation and only updates the state; an `auto` mark at an
+  auto one's seq (the next start's tick at the stop's unchanged head) keeps the better state (`clean`, then
+  `paused`, then `torn`) and its label and takes the new time and a new generation; and a `restored` state is
+  never replaced by another state at its seq. A restore that appended nothing marks a head that may hold a mark
+  already: a named one keeps its kind, label and time and takes the `restored` state with a new generation, an
+  auto one (usually the stop's clean mark) becomes the named `restored` mark, so a kept working copy still sees
+  the restore.
+- **Only the newest restore stays named.** A newer `restored` mark demotes every older restored mark to an `auto`
+  mark that keeps its `restored` state, generation and time (its label is dropped). The older restore points stay
+  restorable while retention keeps them and are pruned like any auto mark, so they do not pile up as named marks;
+  a kept working copy compares the highest generation of a `restored` mark, which is the newest restore's.
+- At most 10,000 marks per area. At the limit a new mark of any kind **thins** the marks: of the auto marks,
+  except the newest restored mark (the highest generation in the `restored` state) and the mark with the highest
+  seq, the one whose neighbours (by seq) are closest in time goes, a mark at the low end measured by its one
+  neighbour, ties to the older. The store does not know the area's retention (the gateway does), so it thins
+  the densest recent run and keeps the sparse older marks, the hourly and daily representatives. Only when no
+  mark may go is the new one refused (`409 area.snapshot_limit`). The limit is reached with a lengthened
+  retention (an all band of 7 days at the default 60 s interval is 10,080 marks), a short interval or a
+  compaction that keeps failing; the default retention stays far below it.
 - Each mark carries a **generation** (`gen`): the marks generation at which the mark at that seq last needed a
   state it did not before, that is, when it was put new, re-put or promoted to named; a state-only update keeps
   it. A fresh area starts at generation 1, the generation is stored before the area serves after a restart, and
@@ -961,7 +973,8 @@ against `testdata/vectors.json`):
   materialized and never deleted by a pull.
 - **Read-only copies never push** (0555 directories; the grace delete changes the mode first when it is not root).
 - **Sync state codes** reported per copy: `sync.storage_unavailable`, `sync.read_only`, `sync.quota_exceeded`,
-  `sync.too_large`, `sync.stale`, `sync.entry_skipped`, `sync.local_io`, `sync.git_conflict_dropped`,
+  `sync.too_large`, `sync.stale` (a push that kept losing races, or a mark whose seq fell below a checkpoint
+  before the put, `410 area.journal_truncated`), `sync.entry_skipped`, `sync.local_io`, `sync.git_conflict_dropped`,
   `sync.repo_gc_enabled`, `sync.final_push_failed`, `sync.snapshot_limit` (a mark refused at the area's mark
   limit), `sync.marks_changed` (a request planned against marks that changed since), `sync.area_gone` (the area
   was purged on the storage server, `410 area.purged`), `lease_lost`. Only an unreachable server
@@ -1151,7 +1164,9 @@ reports show the container (or any per-user instance) starting, running or stopp
 free lease (a holder that lost its lease may still write). Otherwise the gateway acquires the lease itself as
 holder **`gateway-restore/<random job id>`**, renews it every 10 s (TTL 30 s), runs `RestoreAt` on `/` fenced by
 that epoch and releases; the epoch advances, so a container that starts later gets a newer one. The restored head
-is then marked with a **named `restored` mark**; only the newest restored mark is kept. A mark step that fails
+is then marked with a **named `restored` mark**; only the newest restore stays named, an older restored mark
+becomes an auto mark under retention ([§15](#15-exclusive-areas-leases-fencing-epochs-and-snapshot-marks)), and
+at the mark limit an auto mark is thinned to make room. A mark step that fails
 after the restore succeeded answers `200` with `mark_failed: true` (the portal shows a warning toast): the
 restore happened, but a working copy kept from an older run might still be merged over it. The mark is retried
 once, while the restore's lease is still held, before `mark_failed` is answered.

@@ -73,7 +73,9 @@ const (
 	CodeMarksChanged = "sync.marks_changed"
 	// CodeAreaGone: the area was purged on the storage server.
 	CodeAreaGone = "sync.area_gone"
-	// CodeStale is a push that kept losing races to other writers.
+	// CodeStale is a push that kept losing races to other writers, or a
+	// mark whose seq went below a checkpoint between the head read and the
+	// put (410 area.journal_truncated); the next interval marks again.
 	CodeStale = "sync.stale"
 	// CodeLocalIO prefixes a local file-system failure (path-free).
 	CodeLocalIO = "sync.local_io"
@@ -434,7 +436,9 @@ func codeFor(err error) string {
 	switch {
 	case errors.As(err, &le):
 		return CodeLocalIO + ": " + fsx.PathFree(le.err)
-	case errors.Is(err, errStale):
+	case errors.Is(err, errStale), errors.Is(err, areaclient.ErrTruncated):
+		// A journal read absorbs a truncation (it reloads from the
+		// checkpoint); only a mark put reaches here with it.
 		return CodeStale
 	case errors.Is(err, ErrLeaseLost), errors.Is(err, areaclient.ErrFenced):
 		return CodeLeaseLost

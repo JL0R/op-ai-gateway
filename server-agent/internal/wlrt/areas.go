@@ -1087,7 +1087,12 @@ func retryLeased(ctx context.Context, op func() error) error {
 }
 
 // restoredGen is the generation of the newest "restored" mark in marks (0
-// when there is none, or the storage server issues no generations).
+// when there is none, or the storage server issues no generations). Since
+// 0.41.1 the store keeps a superseded restore as an auto mark that is still
+// in the "restored" state with its old generation; the newest restore's
+// generation is higher, so the maximum over the state (not over named marks
+// only) still names the newest restore, and the store never thins that
+// mark at its limit.
 func restoredGen(marks []areaclient.Snapshot) uint64 {
 	var g uint64
 	for _, m := range marks {
