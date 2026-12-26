@@ -530,9 +530,17 @@ func numericOwner(user string) *areasync.Owner {
 // exists, and whatever an earlier run left in it is staged into work/ first,
 // so the pull keeps it as local changes (pushed later; a path the area
 // changed meanwhile keeps a conflict copy). No container runs on vol/ now:
-// the start pipeline swept the instance's containers before.
+// the start pipeline swept the instance's containers before. A new vol/ is
+// 0755 whatever the agent's umask (Mkdir applies it), so a non-root image
+// user can reach the mount point; an existing one keeps the mode the
+// container gave it.
 func openVolumeTree(v *volumeCopy) error {
-	if err := os.Mkdir(v.vol, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+	switch err := os.Mkdir(v.vol, 0o755); {
+	case err == nil:
+		if err := os.Chmod(v.vol, 0o755); err != nil {
+			return err
+		}
+	case !errors.Is(err, fs.ErrExist):
 		return err
 	}
 	if fi, err := os.Lstat(v.vol); err != nil || !fi.IsDir() {

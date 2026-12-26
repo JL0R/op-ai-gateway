@@ -310,6 +310,7 @@ func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
 		return nil, err
 	}
 	c.foldsCase = testForceFoldsCase || probeFoldsCase(c.work)
+	c.dropIndexedTwins()
 	c.ign.Store(newIgnorerWith(nil, s.Exclude, !s.NoDefaultIgnores))
 	c.loadIgnorer()
 	c.sweepLeftovers()

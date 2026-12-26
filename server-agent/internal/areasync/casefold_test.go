@@ -4,10 +4,14 @@
 package areasync
 
 import (
+	"context"
+	"op-ai-server-agent/internal/areaclient"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // hostFoldsCase reports whether the file system of the test's temporary
@@ -260,5 +264,209 @@ func TestNormalizationTwinCaughtByRealName(t *testing.T) {
 		if got, ok := st.read(t, p); !ok || got != want {
 			t.Fatalf("area %q = %q, %v; want %q", p, got, ok, want)
 		}
+	}
+}
+
+// reopenCopy closes c without a push and opens the working copy in dir again,
+// as the next start of the same instance does.
+func reopenCopy(t *testing.T, c *Copy, st *fakeStore, dir string) *Copy {
+	t.Helper()
+	if err := c.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	s := Spec{
+		AreaID: testArea, Root: "/me", Keys: testKeys(t), Targets: []areaclient.Target{st.target(testRW)},
+		Mode: ModeInterval, Writer: testWriter,
+	}
+	c2, err := Open(dir, s, func() time.Time { return testNow })
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = c2.Close(context.Background())
+		_ = c2.Abort()
+	})
+	return c2
+}
+
+// An index an older agent (0.41.0) wrote on a folding host can hold both
+// spellings of a case twin: both were placed, onto one file. The spelling on
+// disk keeps its place; the other leaves the index without a delete push and
+// is skipped as a twin from then on, so the area keeps both.
+func TestIndexedCaseTwinsFromAnOlderAgent(t *testing.T) {
+	st := newStore(t)
+	st.put(t, "/a.txt", []byte("lower"))
+	c, dir := openFoldingCopy(t, st)
+	mustPull(t, c)
+	st.put(t, "/A.txt", []byte("upper"))
+	mustPull(t, c) // skipped as a twin; the tree now holds its node
+	c.mu.Lock()
+	n := c.tree.Nodes["/A.txt"]
+	e := c.index["/a.txt"]
+	e.FileID, e.VersionID = n.FileID, n.VersionID
+	c.index["/A.txt"] = e // what 0.41.0 recorded: both spellings, one file
+	err := c.saveIndexLocked()
+	c.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c = reopenCopy(t, c, st, dir)
+	if got := indexed(c, "/A.txt", "/a.txt"); !slices.Equal(got, []bool{false, true}) {
+		t.Fatalf("indexed /A.txt, /a.txt = %v, want only the spelling on disk", got)
+	}
+	appends := st.appends.Load()
+	if res := mustPush(t, c); res.Pushed != 0 || res.Conflicts != 0 || st.appends.Load() != appends {
+		t.Fatalf("push = %+v, want nothing (no delete of the other spelling)", res)
+	}
+	mustPull(t, c)
+	if s := c.State(); s.Skipped != 1 || s.Error != CodeEntrySkipped || s.Conflicts != 0 {
+		t.Fatalf("state = %+v, want the other spelling skipped", s)
+	}
+	if got := workNames(t, dir, ""); !slices.Equal(got, []string{"a.txt"}) {
+		t.Fatalf("working tree = %v, want only a.txt", got)
+	}
+	for p, want := range map[string]string{"/A.txt": "upper", "/a.txt": "lower"} {
+		if got, ok := st.read(t, p); !ok || got != want {
+			t.Fatalf("area %s = %q, %v; want %q", p, got, ok, want)
+		}
+	}
+}
+
+// failProbes makes the next n case probes fail and counts every probe.
+func failProbes(t *testing.T, n int) *atomic.Int32 {
+	t.Helper()
+	var calls atomic.Int32
+	testProbeFail = func() bool { return calls.Add(1) <= int32(n) }
+	t.Cleanup(func() { testProbeFail = nil })
+	return &calls
+}
+
+// A case probe that fails is tried once more; the second answer counts.
+func TestFoldsCaseProbeRetriesOnce(t *testing.T) {
+	want := hostFoldsCase(t)
+	calls := failProbes(t, 1)
+	c, _ := openCopy(t, newStore(t), nil)
+	if c.foldsCase != want || calls.Load() != 2 {
+		t.Fatalf("foldsCase = %v after %d probes, want %v after 2", c.foldsCase, calls.Load(), want)
+	}
+}
+
+// A case probe that fails twice takes the tree as case-sensitive for this
+// Open only: the next Open probes again.
+func TestFoldsCaseProbeFailureLastsOneOpen(t *testing.T) {
+	want := hostFoldsCase(t)
+	calls := failProbes(t, 2)
+	st := newStore(t)
+	c, dir := openCopy(t, st, nil)
+	if c.foldsCase || calls.Load() != 2 {
+		t.Fatalf("foldsCase = %v after %d probes, want false after 2", c.foldsCase, calls.Load())
+	}
+	c = reopenCopy(t, c, st, dir)
+	if c.foldsCase != want || calls.Load() != 3 {
+		t.Fatalf("reopened: foldsCase = %v after %d probes, want %v after 3", c.foldsCase, calls.Load(), want)
+	}
+}
+
+// The probe removes its file, after a failed first try as well.
+func TestFoldsCaseProbeRemovesItsFile(t *testing.T) {
+	dir := t.TempDir()
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if got, want := probeFoldsCase(r), hostFoldsCase(t); got != want {
+		t.Fatalf("probe = %v, want %v", got, want)
+	}
+	failProbes(t, 1)
+	probeFoldsCase(r)
+	if ents, err := os.ReadDir(dir); err != nil || len(ents) != 0 {
+		t.Fatalf("the probe left %v (%v)", ents, err)
+	}
+}
+
+// A remote rename between spellings (/a.txt deleted, /A.txt put in one pass)
+// is applied: the delete goes first, so the new spelling is no twin.
+func TestCaseRenameBetweenSpellingsRemotely(t *testing.T) {
+	st := newStore(t)
+	st.put(t, "/a.txt", []byte("lower"))
+	c, dir := openFoldingCopy(t, st)
+	mustPull(t, c)
+	st.del(t, "/a.txt")
+	st.put(t, "/A.txt", []byte("renamed"))
+	mustPull(t, c)
+	if got := workNames(t, dir, ""); !slices.Equal(got, []string{"A.txt"}) {
+		t.Fatalf("working tree = %v, want only A.txt", got)
+	}
+	if got, _ := readLocal(t, dir, "/A.txt"); got != "renamed" {
+		t.Fatalf("A.txt = %q", got)
+	}
+	if got := indexed(c, "/A.txt", "/a.txt"); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("indexed /A.txt, /a.txt = %v", got)
+	}
+	if s := c.State(); s.Skipped != 0 || s.Conflicts != 0 || s.Error != "" {
+		t.Fatalf("state = %+v, want clean", s)
+	}
+	appends := st.appends.Load()
+	if res := mustPush(t, c); res.Pushed != 0 || st.appends.Load() != appends {
+		t.Fatalf("push = %+v, want nothing", res)
+	}
+}
+
+// When the placed directory twin goes remotely, the other one is placed
+// with its entries. On a host that really folds, the old directory is
+// removed only at the end of the pass that deletes it, so the other one is
+// placed by the pull after it.
+func TestCaseTwinDirectoryResolvedWhenOneGoes(t *testing.T) {
+	st := newStore(t)
+	st.put(t, "/Src/x", []byte("x"))
+	st.put(t, "/src/y", []byte("y"))
+	c, dir := openFoldingCopy(t, st)
+	mustPull(t, c)
+	st.del(t, "/Src")
+	mustPull(t, c)
+	mustPull(t, c)
+	if got := workNames(t, dir, ""); !slices.Equal(got, []string{"src"}) {
+		t.Fatalf("working tree = %v, want only src", got)
+	}
+	if got := workNames(t, dir, "src"); !slices.Equal(got, []string{"y"}) {
+		t.Fatalf("src holds %v, want only y", got)
+	}
+	got := indexed(c, "/Src", "/Src/x", "/src", "/src/y")
+	if !slices.Equal(got, []bool{false, false, true, true}) {
+		t.Fatalf("indexed /Src, /Src/x, /src, /src/y = %v", got)
+	}
+	if s := c.State(); s.Skipped != 0 || s.Conflicts != 0 || s.Error != "" {
+		t.Fatalf("state = %+v, want clean", s)
+	}
+	appends := st.appends.Load()
+	if res := mustPush(t, c); res.Pushed != 0 || st.appends.Load() != appends {
+		t.Fatalf("push = %+v, want nothing", res)
+	}
+}
+
+// A local case-only rename is pushed as a delete of the old spelling plus a
+// put of the new one.
+func TestLocalCaseOnlyRename(t *testing.T) {
+	st := newStore(t)
+	st.put(t, "/a.txt", []byte("content"))
+	c, dir := openFoldingCopy(t, st)
+	mustPull(t, c)
+	work := filepath.Join(dir, workDir)
+	if err := os.Rename(filepath.Join(work, "a.txt"), filepath.Join(work, "A.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if res := mustPush(t, c); res.Pushed != 2 || res.Conflicts != 0 {
+		t.Fatalf("push = %+v, want a delete and a put", res)
+	}
+	if _, ok := st.read(t, "/a.txt"); ok {
+		t.Fatal("the old spelling is still in the area")
+	}
+	if got, ok := st.read(t, "/A.txt"); !ok || got != "content" {
+		t.Fatalf("area /A.txt = %q, %v; want the content", got, ok)
+	}
+	if got := indexed(c, "/A.txt", "/a.txt"); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("indexed /A.txt, /a.txt = %v", got)
 	}
 }

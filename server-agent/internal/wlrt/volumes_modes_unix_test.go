@@ -11,6 +11,7 @@ import (
 	"op-ai-server-agent/internal/areaclient"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -166,4 +167,29 @@ func volumeTree(t *testing.T, srv *httptest.Server) *areaclient.Tree {
 		t.Fatal(err)
 	}
 	return tr
+}
+
+// TestVolumeMountPointIgnoresTheUmask: a new vol/ directory (the mount point)
+// is 0755 under a restrictive umask, so a non-root image user can reach it; an
+// existing one keeps the mode the container gave it.
+func TestVolumeMountPointIgnoresTheUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	t.Cleanup(func() { syscall.Umask(old) })
+	dir := t.TempDir()
+	v := &volumeCopy{vol: filepath.Join(dir, "vol"), work: filepath.Join(dir, "work")}
+	if err := openVolumeTree(v); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeBits(t, v.vol); got != 0o755 {
+		t.Fatalf("new vol/ has mode %o, want 755", got)
+	}
+	if err := os.Chmod(v.vol, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := openVolumeTree(v); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeBits(t, v.vol); got != 0o700 {
+		t.Fatalf("existing vol/ has mode %o, want the container's 700", got)
+	}
 }

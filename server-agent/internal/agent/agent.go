@@ -715,10 +715,15 @@ import (
 // copies. The branch's later flag (workload_volumes) rides the same bump.
 //
 // 0.41.0 -> 0.41.1 is the single bump for the file areas follow-ups branch.
-// PATCH: agent.Features gains no entry -- the area store thins its snapshot
-// marks at the limit instead of dropping the oldest, keeps a superseded
-// restore point as an auto mark, and the sync engine reports a truncated
-// mark put as sync.stale.
+// PATCH: agent.Features gains no entry; every wire change is additive, and an
+// absent field means an older agent. The changes: the area store thins its
+// snapshot marks at the limit instead of dropping the oldest and keeps a
+// superseded restore point as an auto mark, and the sync engine reports a
+// truncated mark put as sync.stale; a workload sample's container entry
+// gains sync (sync.final_push_failed) and lease_holder_server (with reason
+// volume_leased); a volume's put payloads carry mode, uid and gid; the sync
+// state gains the code sync.watch_limited; and on a case-folding host a
+// remote case twin is skipped (sync.entry_skipped) instead of placed.
 const Version = "0.41.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged

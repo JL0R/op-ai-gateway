@@ -100,7 +100,9 @@ func (r *Runtime) publish() {
 // closingContainers are the ids of the top-level containers (a definition, or
 // the parent of a per-user instance) that have an area set not yet finished;
 // own are those among them whose own run (not an instance's) has one, and
-// failing those among own whose set's final push failed (it is retried).
+// failing those among own whose set's final push was made and failed (it is
+// retried); a set never pushed because its container could not be stopped
+// is not failing.
 func (r *Runtime) closingContainers() (all, own, failing map[string]bool) {
 	all, own, failing = map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, ia := range r.areas.openSets() {
@@ -111,7 +113,7 @@ func (r *Runtime) closingContainers() (all, own, failing map[string]bool) {
 		if id == "" {
 			id = ia.iid
 			own[id] = true
-			if ia.pending() {
+			if ia.pushFailing() {
 				failing[id] = true
 			}
 		}

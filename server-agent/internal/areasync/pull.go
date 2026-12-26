@@ -309,6 +309,9 @@ func (c *Copy) applyDelete(p string) {
 	if err != nil || blocked || l == nil {
 		return
 	}
+	// A metadata-only local change (a chmod or chown) counts as a change
+	// too, so the file is kept and pushed back: a local chmod outlives a
+	// remote delete.
 	if !c.spec.ReadOnly && c.localChanged(l, &b) {
 		return // kept; the next push brings it back
 	}
@@ -373,6 +376,9 @@ func (c *Copy) putOverLocal(p string, r areaclient.Node, l *localNode) (*localNo
 		delete(c.skippedPaths, p)
 		return nil, true
 	}
+	// A metadata-only local change counts as a change here too: with a
+	// remote content change it makes a conflict copy, which holds the base
+	// content with the local mode or owner.
 	if !c.spec.ReadOnly && (!hasBase || c.localChanged(l, &b)) {
 		if c.sameContent(p, l, r) {
 			c.adopt(p, r, l)

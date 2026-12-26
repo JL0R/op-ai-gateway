@@ -6,6 +6,7 @@ package areasync
 import (
 	"errors"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,11 +19,18 @@ import (
 // on the first, and the next scan, seeing one real name, would push the
 // other as deleted. So on such a host each remote apply keeps a case-folded
 // view of the placed paths (Copy.folded, from the index): a remote path
-// whose folded spelling, or that of a directory above it, already belongs to
-// a placed path spelled differently is a case twin. It is skipped (CodeEntrySkipped): never materialized,
-// never indexed, so never pushed as a delete. The first spelling placed
-// keeps its place (within one pass the first in byte order); when it goes
-// remotely, the next pull places the other one.
+// whose folded spelling, or that of a directory above it, already belongs
+// to a placed path spelled differently is a case twin. It is skipped
+// (CodeEntrySkipped): never materialized, never indexed, so never pushed as
+// a delete. The first spelling placed keeps its place (within one pass the
+// first in byte order); when it goes remotely, the next pull places the
+// other one.
+//
+// A path in the index is never a twin of another indexed one: the index has
+// one spelling per folded path. An index an older agent (0.41.0) wrote can
+// hold two (both were placed, onto one file); Open keeps the spelling that
+// is on disk and drops the others from the index (dropIndexedTwins), so no
+// scan pushes them as deletes and the next pull skips them as twins.
 //
 // A local entry that has no base is never taken as the base of a remote
 // path spelled differently either: when one is found where a remote path
@@ -35,18 +43,43 @@ import (
 // probeFoldsCase reports whether the file system of the working tree folds
 // case: a probe file under a staging name (swept like any staging leftover
 // if a crash leaves it) is looked up under its upper-case spelling. A probe
-// that fails is taken as folding: a twin skipped needlessly loses nothing,
-// a twin placed on a folding host deletes one.
+// that fails (the file cannot be made, or the lookup fails otherwise than
+// with not-exist) is tried once more. When that fails too, the tree is
+// taken as case-sensitive for this Open only, and the next Open probes
+// again: a failure is no reason to skip twins for the copy's whole life.
 func probeFoldsCase(work *os.Root) bool {
+	for range 2 {
+		if folds, ok := probeOnce(work); ok {
+			return folds
+		}
+	}
+	slog.Warn("areasync: the case probe of a working copy failed twice; it is taken as case-sensitive until it opens again",
+		"code", CodeLocalIO)
+	return false
+}
+
+// testProbeFail, set by tests, fails a case probe when it returns true.
+var testProbeFail func() bool
+
+// probeOnce is one case probe; ok is false when it failed.
+func probeOnce(work *os.Root) (folds, ok bool) {
+	if testProbeFail != nil && testProbeFail() {
+		return false, false
+	}
 	name := stagingName(".")
 	f, err := work.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return true
+		return false, false
 	}
 	_ = f.Close()
 	defer func() { _ = work.Remove(name) }()
-	_, err = work.Lstat(strings.ToUpper(name))
-	return !errors.Is(err, fs.ErrNotExist)
+	switch _, err = work.Lstat(strings.ToUpper(name)); {
+	case err == nil:
+		return true, true
+	case errors.Is(err, fs.ErrNotExist):
+		return false, true
+	}
+	return false, false
 }
 
 // foldKey is the case-folded spelling of a clean path (each segment lower
@@ -102,8 +135,60 @@ func (c *Copy) spelledAsIs(q string) (exists, asIs bool) {
 	return true, err == nil && slices.Contains(names, filepath.Base(rel))
 }
 
+// dropIndexedTwins drops from the index, on a case-folding host, every
+// spelling of a folded path that the index holds more than once except the
+// one on disk (the first in byte order when none is), and everything below
+// a dropped directory spelling. Nothing is pushed for them: the area keeps
+// them, and the next pull skips them as case twins.
+func (c *Copy) dropIndexedTwins() {
+	if !c.foldsCase {
+		return
+	}
+	groups := map[string][]string{}
+	for p := range c.index {
+		k := foldKey(p)
+		groups[k] = append(groups[k], p)
+	}
+	dropped := map[string]bool{}
+	for _, g := range groups {
+		if len(g) < 2 {
+			continue
+		}
+		slices.Sort(g)
+		keep := g[0]
+		for _, q := range g {
+			if c.onDiskAsIs(q) {
+				keep = q
+				break
+			}
+		}
+		for _, q := range g {
+			dropped[q] = q != keep
+		}
+	}
+	for p := range c.index {
+		for _, q := range append(ancestors(p), p) {
+			if dropped[q] {
+				delete(c.index, p)
+				break
+			}
+		}
+	}
+}
+
+// onDiskAsIs reports whether the working tree holds q with every segment
+// spelled exactly so.
+func (c *Copy) onDiskAsIs(q string) bool {
+	for _, a := range append(ancestors(q), q) {
+		if exists, asIs := c.spelledAsIs(a); !exists || !asIs {
+			return false
+		}
+	}
+	return true
+}
+
 // noteFolded records the placed path p in the folded view of the pass (the
-// first spelling in byte order wins when the index holds two).
+// first spelling in byte order wins if two are noted).
 func (c *Copy) noteFolded(p string) {
 	if c.folded == nil {
 		return

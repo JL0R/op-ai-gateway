@@ -5,6 +5,7 @@ package wlrt
 
 import (
 	"context"
+	"op-ai-server-agent/internal/wlrt/docker"
 	"os"
 	"path/filepath"
 	"testing"
@@ -78,6 +79,41 @@ func TestRemovedContainerWithFailingFinalPushReportsSync(t *testing.T) {
 		return ok && st.State == StateStopping && st.Sync == codeFinalPushFailed
 	})
 	vl.failPush.Store(false)
+	h.waitFor("the report to drop the container", func() bool {
+		_, ok := h.status("vc")
+		return !ok
+	})
+}
+
+// A removed container whose final push was never tried (the container can be
+// neither stopped nor removed, so nothing may push past it) is reported as
+// stopping without sync final_push_failed: no push failed. Once the container
+// is gone, the push is made and the report drops the container.
+func TestUnstoppableContainerReportsNoFinalPushFailure(t *testing.T) {
+	fastAreaRetries(t)
+	fd := newFakeDocker()
+	h, _ := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	h.r.Apply(docOf(volumeSpec(vl.srv, true)))
+	h.waitState("vc", StateRunning)
+	stuck := &docker.Error{Reason: docker.ReasonDaemonError}
+	fd.mu.Lock()
+	fd.stopErr, fd.killErr, fd.removeErr = stuck, stuck, stuck
+	fd.mu.Unlock()
+	h.r.Apply(docOf())
+	h.waitFor("the stop to give up on the container", func() bool {
+		st, ok := h.status("vc")
+		return ok && st.State == StateStopping && len(fd.callsWith("remove ")) >= 2
+	})
+	for range 10 {
+		if st, ok := h.status("vc"); !ok || st.State != StateStopping || st.Sync != "" {
+			t.Fatalf("a container whose final push was never tried is reported %+v, want stopping without sync", st)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	fd.mu.Lock()
+	fd.stopErr, fd.killErr, fd.removeErr = nil, nil, nil
+	fd.mu.Unlock()
 	h.waitFor("the report to drop the container", func() bool {
 		_, ok := h.status("vc")
 		return !ok

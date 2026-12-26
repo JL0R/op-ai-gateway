@@ -575,7 +575,11 @@ type instanceAreas struct {
 	dockerID string // the instance's container, once known
 	stopped  bool   // the container writes no more (stopped, killed or removed)
 	failed   bool   // a final push failed or could not be made yet
-	finished bool   // every copy is closed (pushed or given up)
+	// pushFailed: a final push was made (close) and failed; unlike failed,
+	// not set for a set whose container is not known to be stopped, which
+	// was never pushed (markFailed).
+	pushFailed bool
+	finished   bool // every copy is closed (pushed or given up)
 }
 
 func (ia *instanceAreas) setContainer(id string) {
@@ -604,6 +608,9 @@ func (ia *instanceAreas) isStopped() bool {
 	return ia.stopped
 }
 
+// markFailed marks the set pending for a container not known to be
+// stopped: no final push was made (and none may be until it is gone), so
+// the set is not pushFailing.
 func (ia *instanceAreas) markFailed() {
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
@@ -616,6 +623,15 @@ func (ia *instanceAreas) pending() bool {
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
 	return ia.failed && !ia.finished
+}
+
+// pushFailing reports a set whose final push was made and failed, and is
+// not finished yet: the container-level sync.final_push_failed. A set that
+// is pending only because its container could not be stopped is not.
+func (ia *instanceAreas) pushFailing() bool {
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	return ia.pushFailed && !ia.finished
 }
 
 func (ia *instanceAreas) isFinished() bool {
@@ -1258,7 +1274,7 @@ func (ia *instanceAreas) close(ctx context.Context) bool {
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
 	ia.finished = all
-	ia.failed = !all
+	ia.failed, ia.pushFailed = !all, !all
 	return all
 }
 
@@ -1389,7 +1405,7 @@ func (ia *instanceAreas) giveUp(ctx context.Context, release bool) {
 	}
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
-	ia.finished, ia.failed = true, false
+	ia.finished, ia.failed, ia.pushFailed = true, false, false
 }
 
 // holdsVolume reports whether the set has a volume of area areaID.
@@ -1646,8 +1662,11 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 
 // removeInstanceDir deletes <root>/<iid> with everything below it. The
 // directories of a read-only copy are mode 0555, so every directory is made
-// writable first. Everything goes through an os.Root on root and links are
-// never followed, so nothing outside the directory is touched.
+// writable first. Everything goes through an os.Root on root, so nothing
+// outside AreasDir is touched: the descriptor chmod never follows a link,
+// and the r.Chmod fallback (for a directory it cannot open) follows a final
+// symlink only inside the os.Root, so a link swapped in can at most change
+// the mode of another directory below AreasDir.
 //
 // With keepRetained, an area directory holding retainedMarker (a volume
 // with unpushed changes) is left, and with it the instance directory; kept
@@ -1663,8 +1682,9 @@ func removeInstanceDir(root, iid string, keep retainKeep) (kept bool, err error)
 			if err == nil && d.IsDir() {
 				// By descriptor, so a swapped-in link is not followed. A
 				// directory that is not readable (mode 0300, 0000) cannot be
-				// opened that way: the os.Root chmod, which never leaves the
-				// root either, makes it writable.
+				// opened that way: the os.Root chmod makes it writable. It
+				// follows a final symlink, but only to a target inside the
+				// root (AreasDir), never out of it.
 				if err := areasync.ChmodDir(r, name, 0o700); errors.Is(err, fs.ErrPermission) {
 					_ = r.Chmod(name, 0o700)
 				}
