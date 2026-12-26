@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/areastore"
 	"op-ai-server-agent/internal/transfer"
@@ -161,5 +162,33 @@ func TestSnapshotOnSharedAreaIsNotExclusive(t *testing.T) {
 	}
 	if err := rw.PutSnapshot(ctx, Snapshot{Seq: seq, Kind: SnapshotNamed, State: SnapshotClean}, 1); !errors.Is(err, ErrNotExclusive) {
 		t.Fatalf("a mark on a shared area: %v", err)
+	}
+}
+
+// TestSnapshotRefusalsAreTheirOwnErrors: the mark limit, a stale marks
+// generation and a purged area each come back as their own error, never as
+// ErrUnavailable -- which a copy reads as an unreachable server and pauses on.
+func TestSnapshotRefusalsAreTheirOwnErrors(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+		want   error
+	}{
+		{http.StatusConflict, "area.snapshot_limit", ErrSnapshotLimit},
+		{http.StatusConflict, "area.marks_changed", ErrMarksChanged},
+		{http.StatusGone, "area.purged", ErrGone},
+		{http.StatusGone, "area.journal_truncated", ErrTruncated},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(`{"code":"` + tc.code + `"}`))
+		}))
+		cl := New(Target{BaseURL: srv.URL, Secret: testRW}, testKeys(t), nil)
+		err := cl.PutSnapshot(context.Background(), Snapshot{Seq: 1, Kind: SnapshotAuto, State: SnapshotClean}, 1)
+		srv.Close()
+		if !errors.Is(err, tc.want) || errors.Is(err, ErrUnavailable) {
+			t.Errorf("%d %s = %v, want %v and not ErrUnavailable", tc.status, tc.code, err, tc.want)
+		}
 	}
 }

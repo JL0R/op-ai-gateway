@@ -80,6 +80,24 @@ func TestMarkAtThePushedHead(t *testing.T) {
 	}
 }
 
+// A mark the store refuses for its limit is reported as that, not as an
+// unreachable server: the copy is not paused and its error is
+// sync.snapshot_limit.
+func TestMarkAtTheLimitIsNotAnOutage(t *testing.T) {
+	st := newStoreWith(t, true)
+	c, dir, _ := leasedCopy(t, st, "srv_wl/ctr_1", time.Hour)
+	writeLocal(t, dir, "/a.txt", "one")
+	mustPush(t, c)
+	code := "area.snapshot_limit"
+	st.markRefusal.Store(&code)
+	if _, err := c.Mark(context.Background(), areaclient.SnapshotNamed, areaclient.SnapshotClean); !errors.Is(err, areaclient.ErrSnapshotLimit) {
+		t.Fatalf("mark at the limit = %v, want ErrSnapshotLimit", err)
+	}
+	if s := c.State(); s.Paused || s.Error != CodeSnapshotLimit {
+		t.Fatalf("state after a refused mark = paused %v, error %q; want not paused, %s", s.Paused, s.Error, CodeSnapshotLimit)
+	}
+}
+
 // NoDefaultIgnores syncs what the default list keeps local (a volume's
 // dist/ or .cache/ is data like any other).
 func TestNoDefaultIgnoresPushesEverything(t *testing.T) {

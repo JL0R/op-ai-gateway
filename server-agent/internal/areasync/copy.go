@@ -65,6 +65,14 @@ const (
 	CodeReadOnly           = "sync.read_only"
 	CodeQuotaExceeded      = "sync.quota_exceeded"
 	CodeTooLarge           = "sync.too_large"
+	// CodeSnapshotLimit: a snapshot mark was refused because the area holds
+	// as many marks as it may (named marks are never pruned for a new one).
+	CodeSnapshotLimit = "sync.snapshot_limit"
+	// CodeMarksChanged: the area's marks changed under a request planned
+	// against them.
+	CodeMarksChanged = "sync.marks_changed"
+	// CodeAreaGone: the area was purged on the storage server.
+	CodeAreaGone = "sync.area_gone"
 	// CodeStale is a push that kept losing races to other writers.
 	CodeStale = "sync.stale"
 	// CodeLocalIO prefixes a local file-system failure (path-free).
@@ -436,6 +444,12 @@ func codeFor(err error) string {
 		return CodeQuotaExceeded
 	case errors.Is(err, areaclient.ErrTooLarge):
 		return CodeTooLarge
+	case errors.Is(err, areaclient.ErrSnapshotLimit):
+		return CodeSnapshotLimit
+	case errors.Is(err, areaclient.ErrMarksChanged):
+		return CodeMarksChanged
+	case errors.Is(err, areaclient.ErrGone):
+		return CodeAreaGone
 	}
 	return CodeStorageUnavailable
 }

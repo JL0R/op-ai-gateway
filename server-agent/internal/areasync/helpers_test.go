@@ -67,6 +67,10 @@ type fakeStore struct {
 	// break a lease).
 	admin *areaclient.Client
 
+	// markRefusal, when set, answers every snapshot mark put with 409 and
+	// that area code instead of the store.
+	markRefusal atomic.Pointer[string]
+
 	mu         sync.Mutex
 	appendBody []byte
 	onBatchGet func() // run (once) when a chunk batch-get arrives
@@ -119,6 +123,11 @@ func newStoreWith(t *testing.T, exclusive bool) *fakeStore {
 			body, _ := io.ReadAll(r.Body)
 			st.chunkPuts.Add(countFrames(body))
 			r.Body = io.NopCloser(bytes.NewReader(body))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/snapshots") && st.markRefusal.Load() != nil:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"code":"` + *st.markRefusal.Load() + `"}`))
+			return
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/chunks/"):
 			st.chunkPuts.Add(1)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/journal"):

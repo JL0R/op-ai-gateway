@@ -64,13 +64,24 @@ var (
 	ErrFenced = errors.New("areaclient: lease epoch is not current")
 	// ErrNotExclusive is a snapshot mark on a shared (not exclusive) area.
 	ErrNotExclusive = errors.New("areaclient: area is not exclusive")
+	// ErrSnapshotLimit is a snapshot mark refused because the area holds
+	// as many marks as it may and none of them may be pruned for it.
+	ErrSnapshotLimit = errors.New("areaclient: snapshot mark limit reached")
+	// ErrMarksChanged is a request planned against a marks generation that
+	// a mark put, re-put or promoted since has made stale.
+	ErrMarksChanged = errors.New("areaclient: snapshot marks changed")
+	// ErrGone is a 410 other than a truncated journal: the area was purged
+	// on the storage server. Retrying does not bring it back.
+	ErrGone = errors.New("areaclient: area is gone")
 )
 
 // Storage codes the client tells apart.
 const (
-	codeLeased       = "area.leased"
-	codeFenced       = "area.fenced"
-	codeNotExclusive = "area.not_exclusive"
+	codeLeased        = "area.leased"
+	codeFenced        = "area.fenced"
+	codeNotExclusive  = "area.not_exclusive"
+	codeSnapshotLimit = "area.snapshot_limit"
+	codeMarksChanged  = "area.marks_changed"
 )
 
 // StorageError is a refusal of the storage listener: its status, its {"code"}
@@ -202,6 +213,8 @@ func kindFor(status int, code string) error {
 		return ErrNoCheckpoint
 	case status == http.StatusGone && code == "area.journal_truncated":
 		return ErrTruncated
+	case status == http.StatusGone:
+		return ErrGone
 	case status == http.StatusRequestEntityTooLarge:
 		return ErrTooLarge
 	case status == http.StatusConflict && code == codeLeased:
@@ -210,6 +223,10 @@ func kindFor(status int, code string) error {
 		return ErrFenced
 	case status == http.StatusConflict && code == codeNotExclusive:
 		return ErrNotExclusive
+	case status == http.StatusConflict && code == codeSnapshotLimit:
+		return ErrSnapshotLimit
+	case status == http.StatusConflict && code == codeMarksChanged:
+		return ErrMarksChanged
 	}
 	return ErrUnavailable
 }

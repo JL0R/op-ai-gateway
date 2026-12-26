@@ -929,7 +929,11 @@ against `testdata/vectors.json`):
 - **Read-only copies never push** (0555 directories; the grace delete changes the mode first when it is not root).
 - **Sync state codes** reported per copy: `sync.storage_unavailable`, `sync.read_only`, `sync.quota_exceeded`,
   `sync.too_large`, `sync.stale`, `sync.entry_skipped`, `sync.local_io`, `sync.git_conflict_dropped`,
-  `sync.repo_gc_enabled`, `sync.final_push_failed`, `lease_lost`.
+  `sync.repo_gc_enabled`, `sync.final_push_failed`, `sync.snapshot_limit` (a mark refused at the area's mark
+  limit), `sync.marks_changed` (a request planned against marks that changed since), `sync.area_gone` (the area
+  was purged on the storage server, `410 area.purged`), `lease_lost`. Only an unreachable server
+  (`sync.storage_unavailable`) pauses a copy: the mark limit, changed marks and a purged area are answers, so
+  the copy is not paused for them.
 
 **The repository inside the area.** With a repository and a writable owner root (`/me`, or `/project/<name>` for
 a project chat), the session's `OP_GIT_URL` repository is cloned **once** to `<owner root>/repos/<name>` and every

@@ -331,7 +331,7 @@ func TestStorageErrorMapping(t *testing.T) {
 		{http.StatusForbidden, "area.read_only", ErrReadOnly},
 		{http.StatusInsufficientStorage, "area.quota", ErrQuota},
 		{http.StatusGone, "area.journal_truncated", ErrTruncated},
-		{http.StatusGone, "area.purged", ErrUnavailable},
+		{http.StatusGone, "area.purged", ErrGone},
 		{http.StatusRequestEntityTooLarge, "area.too_large", ErrTooLarge},
 		{http.StatusUnauthorized, "area.unauthorized", ErrUnavailable},
 		{http.StatusInternalServerError, "", ErrUnavailable},
