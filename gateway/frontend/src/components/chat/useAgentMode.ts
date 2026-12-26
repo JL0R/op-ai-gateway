@@ -13,13 +13,14 @@ function useUsableAgentTemplates(agentApi: ChatStore['agentApi']): AgentTemplate
   useEffect(() => {
     if (!agentApi) return;
     let cancelled = false;
-    const apply = (rows: unknown) => {
-      if (!cancelled) setTemplates(Array.isArray(rows) ? (rows as AgentTemplateRef[]) : []);
-    };
     agentApi
       .usableAgentTemplates()
-      .then(apply)
-      .catch(() => apply([]));
+      .then((rows: AgentTemplateRef[]) => {
+        if (!cancelled) setTemplates(Array.isArray(rows) ? rows : []);
+      })
+      .catch(() => {
+        if (!cancelled) setTemplates([]);
+      });
     return () => {
       cancelled = true;
     };

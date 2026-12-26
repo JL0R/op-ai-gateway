@@ -234,6 +234,9 @@ export function modelHelperTextOf(
 // written into the knobs: a blank knob must stay blank so the run omits it and
 // sd-server keeps its own default.
 export interface ImageHints {
+  // The picked model's reported defaults, and the label that stands for "the model's own".
+  imageDefaults: ImageModelOptions['defaults'];
+  defaultLabel: string;
   imageCountCeiling: number;
   hintOr: (value: number | undefined) => string;
   sizeDefaultHint: string | undefined;
@@ -243,6 +246,8 @@ export function imageHintsOf(options: ImageModelOptions | null, t: Translation):
   const defaults = options?.defaults;
   const defaultLabel = t.chatImageAdvancedDefault;
   return {
+    imageDefaults: defaults,
+    defaultLabel,
     imageCountCeiling: imageCountMax(options),
     hintOr: (value) => defaultHint(defaultLabel, value) ?? defaultLabel,
     sizeDefaultHint:

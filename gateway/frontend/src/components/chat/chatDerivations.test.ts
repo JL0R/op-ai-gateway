@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentTemplateRef, ImageModelOptions, ModelOption } from '../../api';
 import { messages } from '../../i18n';
-import type { ChatUiMessage } from './ChatStore';
+import { IMAGE_N_MAX, type ChatUiMessage } from './ChatStore';
 import {
   agentModeOf,
   attachTooltipOf,
@@ -34,10 +34,10 @@ describe('isReported / imageCountMax / defaultHint', () => {
   });
 
   it('narrows the image count to the model report and caps it', () => {
-    expect(imageCountMax(null)).toBe(8);
+    expect(imageCountMax(null)).toBe(IMAGE_N_MAX);
     expect(imageCountMax({ max_batch_count: 4.9 } as ImageModelOptions)).toBe(4);
-    expect(imageCountMax({ max_batch_count: 16 } as ImageModelOptions)).toBe(8);
-    expect(imageCountMax({ max_batch_count: 0 } as ImageModelOptions)).toBe(8);
+    expect(imageCountMax({ max_batch_count: 16 } as ImageModelOptions)).toBe(IMAGE_N_MAX);
+    expect(imageCountMax({ max_batch_count: 0 } as ImageModelOptions)).toBe(IMAGE_N_MAX);
   });
 
   it('hints a reported default only', () => {
@@ -233,7 +233,7 @@ describe('modelHelperTextOf', () => {
 describe('imageHintsOf', () => {
   it('falls back to the cap and the bare label without a report', () => {
     const r = imageHintsOf(null, t);
-    expect(r.imageCountCeiling).toBe(8);
+    expect(r.imageCountCeiling).toBe(IMAGE_N_MAX);
     expect(r.sizeDefaultHint).toBeUndefined();
     expect(r.hintOr(undefined)).toBe(t.chatImageAdvancedDefault);
   });
@@ -244,6 +244,8 @@ describe('imageHintsOf', () => {
       t,
     );
     expect(r.imageCountCeiling).toBe(2);
+    expect(r.imageDefaults).toEqual({ width: 512, height: 768 });
+    expect(r.defaultLabel).toBe(t.chatImageAdvancedDefault);
     expect(r.sizeDefaultHint).toBe(`${t.chatImageAdvancedDefault}: 512x768`);
     expect(r.hintOr(0)).toBe(`${t.chatImageAdvancedDefault}: 0`);
   });

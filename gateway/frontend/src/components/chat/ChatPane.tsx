@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
+import type { RefObject } from 'react';
 import { Box } from '@mui/material';
 import type { FilePanelApi } from '../files/FilePanel';
 import type { Translation } from '../shared/types';
@@ -31,7 +32,7 @@ export function ChatPane({
   c: ChatStore;
   settings: SettingsPanelState;
   suggestions: ReturnType<typeof useChatSuggestions>;
-  promptRef: React.RefObject<HTMLTextAreaElement | null>;
+  promptRef: RefObject<HTMLTextAreaElement | null>;
   voiceChatOn: boolean;
   filesApi?: FilePanelApi;
   filesPanelOpen: boolean;

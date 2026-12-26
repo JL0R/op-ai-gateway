@@ -24,7 +24,7 @@ function textOf(content: ChatContent): string | undefined {
 }
 
 // What one transcript row of Chat's message map derives from its place in the chat.
-export interface ChatRowState {
+interface ChatRowState {
   // The text of the user turn an assistant turn answers (a generated image's alt text).
   promptText: string | undefined;
   rowStreaming: boolean;
@@ -36,7 +36,7 @@ export interface ChatRowState {
 
 // A generated image's alt text is the prompt that produced it: the text of
 // the user turn immediately preceding the assistant turn that rendered it.
-export function chatRowState(
+function chatRowState(
   messages: ChatUiMessage[],
   index: number,
   live: {

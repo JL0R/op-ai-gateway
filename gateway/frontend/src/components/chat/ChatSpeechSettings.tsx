@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
+import { Box, Button, Checkbox, FormControlLabel, TextField, Typography } from '@mui/material';
 import { AudioRetentionControl } from '../AudioRetentionControl';
 import { SpeechVoiceField } from '../SpeechVoiceField';
 import type { Translation } from '../shared/types';
-import { audioPassthroughMessage, parseAudioPassthrough } from './ChatStore';
-import { Box, Button, Checkbox, FormControlLabel, TextField, Typography } from '@mui/material';
-import type { ChatStore } from './ChatStore';
+import { audioPassthroughMessage, parseAudioPassthrough, type ChatStore } from './ChatStore';
 
 // The speaking-rate hint of the speech settings: the neutral rate every OpenAI-style
 // speech endpoint documents. A placeholder only -- a blank speed is never written, so

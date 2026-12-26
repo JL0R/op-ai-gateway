@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
+import { Box, Button, TextField, Tooltip } from '@mui/material';
 import { SearchableSelect } from '../shared/SearchableSelect';
 import type { Translation } from '../shared/types';
-import { IMAGE_SAMPLERS, IMAGE_SCHEDULERS, optionsOr } from './ChatStore';
-import { defaultHint } from './chatDerivations';
-import { Box, Button, TextField, Tooltip } from '@mui/material';
-import type { ChatStore } from './ChatStore';
-import { imageHintsOf } from './chatDerivations';
+import { IMAGE_SAMPLERS, IMAGE_SCHEDULERS, optionsOr, type ChatStore } from './ChatStore';
+import { defaultHint, imageHintsOf } from './chatDerivations';
 import { imageChoices } from './imageKnobs';
 
 // Advanced (sd-server) knobs: the native sampler/steps/cfg/etc.,
@@ -29,9 +27,7 @@ export function ChatImageAdvancedSettings({
   onToggleAdvanced: () => void;
 }>) {
   const imageOptions = c.modelImageOptions;
-  const imageDefaults = imageOptions?.defaults;
-  const defaultLabel = t.chatImageAdvancedDefault;
-  const { hintOr } = imageHintsOf(imageOptions, t);
+  const { imageDefaults, defaultLabel, hintOr } = imageHintsOf(imageOptions, t);
   return (
     <>
       <Button

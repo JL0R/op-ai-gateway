@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import type { Translation } from '../shared/types';
-import { parseTranscriptionPassthrough, transcriptionPassthroughMessage } from './ChatStore';
 import { Box, Button, Checkbox, FormControlLabel, TextField, Typography } from '@mui/material';
-import type { ChatStore } from './ChatStore';
+import type { Translation } from '../shared/types';
+import {
+  parseTranscriptionPassthrough,
+  transcriptionPassthroughMessage,
+  type ChatStore,
+} from './ChatStore';
 
 // Speech-to-text knobs (/v1/audio/transcriptions). The language is FREE TEXT
 // (an ISO-639-1 code; blank = the model detects it), the prompt is free text, and

@@ -40,7 +40,7 @@ export function sizePresetFits(preset: string, limits: ImageModelOptions['size_l
 // entry always first, and the thread's PERSISTED value appended as a trailing
 // entry when the (narrowed) list omits it, so a saved pick the current model does
 // not offer stays visible and selectable instead of rendering blank -- the same
-// trick as the locked server-override option below.
+// trick as the locked server-override option (see ChatServerOverrideSettings).
 export function imageChoices(
   values: readonly string[],
   current: string,

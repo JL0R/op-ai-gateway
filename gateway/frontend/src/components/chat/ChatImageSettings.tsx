@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
+import { Box, Slider, TextField, Typography } from '@mui/material';
 import { SearchableSelect } from '../shared/SearchableSelect';
 import type { Translation } from '../shared/types';
 import {
@@ -8,11 +9,9 @@ import {
   IMAGE_OUTPUT_FORMATS,
   IMAGE_SIZE_OPTIONS,
   optionsOr,
+  type ChatStore,
 } from './ChatStore';
-import { defaultHint } from './chatDerivations';
-import { Box, Slider, TextField, Typography } from '@mui/material';
-import type { ChatStore } from './ChatStore';
-import { imageHintsOf } from './chatDerivations';
+import { defaultHint, imageHintsOf } from './chatDerivations';
 import { clampImageN, imageChoices, sizePresetFits } from './imageKnobs';
 
 // Image-generation knobs. The gateway passes these through to
@@ -27,9 +26,10 @@ export function ChatImageSettings({
   c: ChatStore;
 }>) {
   const imageOptions = c.modelImageOptions;
-  const imageDefaults = imageOptions?.defaults;
-  const defaultLabel = t.chatImageAdvancedDefault;
-  const { imageCountCeiling, sizeDefaultHint } = imageHintsOf(imageOptions, t);
+  const { imageDefaults, defaultLabel, imageCountCeiling, sizeDefaultHint } = imageHintsOf(
+    imageOptions,
+    t,
+  );
   return (
     <Box
       sx={{
