@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -858,6 +859,15 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 	if relay, ok := r.relayTarget(a); ok {
 		spec.Relay, spec.RelayClient = []areaclient.Target{relay}, noRedirectClient(r.o.GatewayClient)
 	}
+	if oc.vol != nil {
+		dropped, err := r.dropStaleRetained(ctx, iid, dir, spec)
+		if err != nil {
+			return oc, err
+		}
+		if dropped {
+			oc.vol.setProblem(codeVolumeRetainedDropped)
+		}
+	}
 	if oc.cp, err = areasync.Open(dir, spec, r.o.Now); err != nil {
 		return oc, err
 	}
@@ -870,7 +880,10 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 				r.post(func() { r.volumeStop(ia, ReasonVolumeLeaseLost) })
 			}
 		}
-		if err := retryUnavailable(ctx, func() error { return oc.lease.Start(ctx, oc.cp) }); err != nil {
+		// The volume's previous holder may still be making its final push (a
+		// container moved from another server): its lease is released or
+		// runs out within the window; a holder that stays is volume_leased.
+		if err := retryLeased(ctx, func() error { return oc.lease.Start(ctx, oc.cp) }); err != nil {
 			return oc, err
 		}
 		if err := openVolumeTree(oc.vol); err != nil {
@@ -938,6 +951,89 @@ func retryUnavailable(ctx context.Context, op func() error) error {
 		}
 		wait = min(wait*2, areaPullMaxWait)
 	}
+}
+
+// volumeLeasedWindow bounds how long a volume's start waits for another
+// holder's lease (areaclient.ErrLeased) to be released or to run out: the
+// previous run of a moved container, still making its final push. Longer
+// than the lease's TTL, so an instance that died without a release is
+// waited out too; a holder that is still there after it is volume_leased.
+var volumeLeasedWindow = 2 * areaLeaseTTL
+
+// retryLeased is retryUnavailable that also retries a lease another holder
+// has (areaclient.ErrLeased), within volumeLeasedWindow.
+func retryLeased(ctx context.Context, op func() error) error {
+	start := time.Now()
+	wait := areaPullFirstWait
+	for {
+		err := op()
+		var window time.Duration
+		switch {
+		case errors.Is(err, areaclient.ErrLeased):
+			window = volumeLeasedWindow
+		case errors.Is(err, areaclient.ErrUnavailable):
+			window = areaPullWindow
+		default:
+			return err
+		}
+		if time.Since(start)+wait > window {
+			return err
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return err
+		case <-t.C:
+		}
+		wait = min(wait*2, areaPullMaxWait)
+	}
+}
+
+// dropStaleRetained decides what a volume start does with a kept working
+// copy (retainedMarker in dir): the copy holds changes its run never pushed,
+// and the start would merge them into the area. When an admin restored the
+// area after the copy last caught up (a "restored" mark newer than the
+// base seq the marker records, 0 for a copy of an empty area), merging would push the pre-restore state on
+// top of the restore and defeat it: the copy is dropped, and the start pulls
+// the restored state afresh. A marker without a base (an older, empty one) cannot be judged
+// and keeps the copy. It reports whether the copy was dropped.
+func (r *Runtime) dropStaleRetained(ctx context.Context, iid, dir string, spec areasync.Spec) (bool, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, retainedMarker))
+	if err != nil {
+		return false, nil // no kept copy
+	}
+	base, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil { // an empty (older) marker: the base is unknown
+		return false, nil
+	}
+	var marks []areaclient.Snapshot
+	if err := retryUnavailable(ctx, func() (err error) {
+		marks, err = areasync.ReadSnapshots(ctx, spec)
+		return err
+	}); err != nil {
+		return false, err
+	}
+	var restored uint64
+	for _, m := range marks {
+		if m.State == areaclient.SnapshotRestored && m.Seq > base && m.Seq > restored {
+			restored = m.Seq
+		}
+	}
+	if restored == 0 {
+		return false, nil
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "work"), 0o700); err != nil {
+		return false, err
+	}
+	if err := os.Chmod(filepath.Join(dir, "work"), 0o755); err != nil {
+		return false, err
+	}
+	slog.Warn("workload: a kept volume copy predates an admin restore of its area and is dropped instead of merged", "instance", iid, "base_seq", base, "restored_seq", restored, "code", codeVolumeRetainedDropped)
+	return true, nil
 }
 
 // relayTarget is the gateway relay of a: its path below the agent's own
@@ -1077,7 +1173,7 @@ func (ia *instanceAreas) giveUp(ctx context.Context, release bool) {
 			unpushed := v != nil && v.unpushed(cp)
 			_ = cp.Abort()
 			if v != nil {
-				v.keepIf(unpushed)
+				v.keepIf(unpushed, cp.BaseSeq())
 			}
 			ia.done[i] = true
 		}

@@ -1076,6 +1076,14 @@ const de = {
   workloadVolumePreSnapshotLabel: 'Befehl vor der Sicherung',
   workloadVolumePreSnapshotHelp:
     'Läuft im Container vor dem Anhalten, zum Beispiel ein Datenbank-Dump. Der Befehl als Liste einzelner Argumente (das erste ist das Programm); ohne Argumente läuft nichts.',
+  workloadVolumeNameInvalid:
+    'Kleinbuchstaben, Ziffern, _ und -, beginnend mit Buchstabe oder Ziffer, höchstens 63 Zeichen',
+  workloadVolumePathInvalid:
+    'Absoluter, bereinigter Pfad; nicht /, nicht /proc, /sys oder /dev und nicht darunter',
+  workloadVolumePathNested: 'Der Pfad liegt in einem anderen Volume oder enthält eines',
+  workloadVolumeIntervalInvalid: 'Ganze Zahl von 10 bis 86400',
+  workloadVolumePreSnapshotInvalid: 'Das erste Argument (das Programm) darf nicht leer sein',
+  workloadVolumesTooMany: (max: number) => `Höchstens ${max} Volumes`,
   workloadVolumeArgLabel: 'Argument',
   workloadVolumeArgAdd: 'Argument hinzufügen',
   workloadVolumeArgRemove: 'Argument entfernen',
@@ -5149,10 +5157,15 @@ const de = {
   filesAreaMarkStateClean: 'Sauber (Container gestoppt)',
   filesAreaMarkStatePaused: 'Konsistent (Container angehalten)',
   filesAreaMarkStateTorn: 'Möglicherweise inkonsistent',
+  filesAreaMarkStateRestored: 'Wiederhergestellt (vom Administrator)',
   filesAreaRestore: 'Wiederherstellen',
   filesAreaRestoreTitle: 'Snapshot wiederherstellen',
   filesAreaRestoreInPlace: (time: string) =>
     `Das Volume wird auf den Stand vom ${time} zurückgesetzt. Spätere Änderungen werden überschrieben. Der Container darf dabei nicht laufen und das Volume keinen Halter haben.`,
+  filesAreaRestoreIntoNew: (time: string, name: string) =>
+    `Der Stand vom ${time} wird in ein neues Volume „${name}“ kopiert. Das bestehende Volume bleibt unverändert und kann weiterlaufen.`,
+  filesAreaRestoreNameTaken: (name: string) =>
+    `Ein Volume „${name}“ besteht schon, vielleicht von einer früheren Wiederherstellung, die doch noch fertig wurde. Prüfen Sie die Dateibereiche oder wählen Sie einen anderen Namen.`,
   filesAreaRestoreIntoLabel: 'In ein neues Volume wiederherstellen (Name)',
   filesAreaRestoreIntoHelp:
     'Leer lassen, um das Volume selbst zurückzusetzen. Mit Namen entsteht ein neues Volume mit diesem Stand; es wird danach im Container ergänzt.',
@@ -7990,6 +8003,14 @@ const en: PortalMessages = {
   workloadVolumePreSnapshotLabel: 'Command before the snapshot',
   workloadVolumePreSnapshotHelp:
     'Runs in the container before it is paused, for example a database dump. The command as a list of single arguments (the first is the program); without arguments nothing runs.',
+  workloadVolumeNameInvalid:
+    'Lowercase letters, digits, _ and -, starting with a letter or digit, at most 63 characters',
+  workloadVolumePathInvalid:
+    'An absolute, clean path; not /, and not /proc, /sys or /dev or below them',
+  workloadVolumePathNested: 'The path lies inside another volume or contains one',
+  workloadVolumeIntervalInvalid: 'A whole number from 10 to 86400',
+  workloadVolumePreSnapshotInvalid: 'The first argument (the program) must not be empty',
+  workloadVolumesTooMany: (max: number) => `At most ${max} volumes`,
   workloadVolumeArgLabel: 'Argument',
   workloadVolumeArgAdd: 'Add argument',
   workloadVolumeArgRemove: 'Remove argument',
@@ -11876,10 +11897,15 @@ const en: PortalMessages = {
   filesAreaMarkStateClean: 'Clean (container stopped)',
   filesAreaMarkStatePaused: 'Consistent (container paused)',
   filesAreaMarkStateTorn: 'May be inconsistent',
+  filesAreaMarkStateRestored: 'Restored (by an administrator)',
   filesAreaRestore: 'Restore',
   filesAreaRestoreTitle: 'Restore snapshot',
   filesAreaRestoreInPlace: (time: string) =>
     `The volume is reset to its state of ${time}. Later changes are overwritten. The container must not be running and nobody may hold the volume.`,
+  filesAreaRestoreIntoNew: (time: string, name: string) =>
+    `The state of ${time} is copied into a new volume "${name}". The existing volume stays unchanged and may keep running.`,
+  filesAreaRestoreNameTaken: (name: string) =>
+    `A volume "${name}" already exists, perhaps from an earlier restore that finished after all. Check the file areas or choose another name.`,
   filesAreaRestoreIntoLabel: 'Restore into a new volume (name)',
   filesAreaRestoreIntoHelp:
     'Leave empty to reset the volume itself. With a name, a new volume with this state is created; add it to the container afterwards.',

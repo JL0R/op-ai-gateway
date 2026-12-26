@@ -32,6 +32,11 @@ const (
 	SnapshotClean  = "clean"
 	SnapshotPaused = "paused"
 	SnapshotTorn   = "torn"
+	// SnapshotRestored marks the head an admin restore left: the area's state
+	// was reset to an earlier snapshot there. A holder reads it before it
+	// merges a kept working copy that predates it, which would undo the
+	// restore. It is never replaced by another state at its seq.
+	SnapshotRestored = "restored"
 )
 
 const snapshotsFile = "snapshots.json"
@@ -151,7 +156,7 @@ func (s *Store) writeSnapshots(marks []Snapshot, gen uint64) error {
 func validSnapshot(m *Snapshot) bool {
 	return m.Seq > 0 && len(m.LabelSealed) <= MaxSnapshotLabel &&
 		(m.Kind == SnapshotAuto || m.Kind == SnapshotNamed) &&
-		(m.State == SnapshotClean || m.State == SnapshotPaused || m.State == SnapshotTorn)
+		(m.State == SnapshotClean || m.State == SnapshotPaused || m.State == SnapshotTorn || m.State == SnapshotRestored)
 }
 
 func (s *Store) findMarkLocked(seq uint64) (int, bool) {
@@ -197,6 +202,8 @@ func (s *Store) PutSnapshot(m Snapshot, epoch uint64) error {
 	i, found := s.findMarkLocked(m.Seq)
 	next := slices.Clone(s.marks)
 	switch {
+	case found && next[i].State == SnapshotRestored && m.State != SnapshotRestored:
+		return nil // a restore's mark is never lowered by a holder's tick
 	case found && next[i].Kind == SnapshotNamed && m.Kind == SnapshotAuto:
 		// A state-only update needs no state the mark did not need before.
 		next[i].State = m.State

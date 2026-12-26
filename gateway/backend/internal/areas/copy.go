@@ -33,13 +33,19 @@ func (c *Client) CopyAt(ctx context.Context, srcID string, seq uint64, dstID, wr
 	if srcID == dstID {
 		return res, ErrInvalidPath
 	}
-	nodes, err := c.ListAt(ctx, srcID, seq, "/", 0)
+	src, err := c.area(ctx, srcID, false)
 	if err != nil {
 		return res, err
 	}
-	if len(nodes) > MaxCopyNodes {
-		return res, fmt.Errorf("%w: the state holds %d entries, at most %d are copied", ErrTooLarge, len(nodes), MaxCopyNodes)
+	// The state at seq is built once; every file streams from its chunk ids.
+	t, err := treeAtSeq(ctx, src, seq)
+	if err != nil {
+		return res, err
 	}
+	if len(t.nodes) > MaxCopyNodes { // checked before the entries are listed
+		return res, fmt.Errorf("%w: the state holds %d entries, at most %d are copied", ErrTooLarge, len(t.nodes), MaxCopyNodes)
+	}
+	nodes := t.below("/", 0)
 	dst, err := c.area(ctx, dstID, true)
 	if err != nil {
 		return res, err
@@ -60,7 +66,7 @@ func (c *Client) CopyAt(ctx context.Context, srcID string, seq uint64, dstID, wr
 			}
 			res.Symlinks++
 		default:
-			if err := c.copyFile(ctx, srcID, seq, dstID, n, writer); err != nil {
+			if err := c.copyFile(ctx, src, dstID, n, writer); err != nil {
 				return res, err
 			}
 			res.Files++
@@ -70,12 +76,10 @@ func (c *Client) CopyAt(ctx context.Context, srcID string, seq uint64, dstID, wr
 	return res, nil
 }
 
-// copyFile streams the file n of the source at seq into the destination.
-func (c *Client) copyFile(ctx context.Context, srcID string, seq uint64, dstID string, n Node, writer string) error {
-	rc, _, err := c.OpenAt(ctx, srcID, seq, n.Path)
-	if err != nil {
-		return err
-	}
+// copyFile streams the file n of the source tree into the destination from
+// its chunk ids.
+func (c *Client) copyFile(ctx context.Context, src *areaState, dstID string, n Node, writer string) error {
+	rc := &fileReader{ctx: ctx, c: c, st: src, ids: n.Chunks, size: n.Size}
 	defer func() { _ = rc.Close() }()
 	res, err := c.Write(ctx, dstID, n.Path, rc, WriteOptions{Exec: n.Exec, MTime: n.MTime, Writer: writer})
 	if err != nil {

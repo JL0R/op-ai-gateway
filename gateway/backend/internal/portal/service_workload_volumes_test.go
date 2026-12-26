@@ -751,9 +751,11 @@ func TestWorkloadVolumeHolder(t *testing.T) {
 	}
 }
 
-// A report that shows a container that ran no longer running runs the
-// instance-gone hook once; a container that is still running, was never
-// running, or a report that is only the first one does not.
+// The hook fires for a container that ran and was lost: it crashed, failed to
+// start, was refused, or vanished from a complete report. A clean stop does not
+// fire it (the run released its volumes itself, and a restart may already hold
+// them again), and neither does an entry missing from a report that dropped
+// entries.
 func TestInstanceGoneHookFiresOnTheTransition(t *testing.T) {
 	e := newAreaEnv(t)
 	var mu sync.Mutex
@@ -765,8 +767,8 @@ func TestInstanceGoneHookFiresOnTheTransition(t *testing.T) {
 		mu.Unlock()
 		fired <- struct{}{}
 	})
-	report := func(states ...string) *WorkloadCaps {
-		caps := &WorkloadCaps{}
+	report := func(dropped int, states ...string) *WorkloadCaps {
+		caps := &WorkloadCaps{DroppedContainers: dropped}
 		for i, st := range states {
 			if st != "" {
 				caps.Containers = append(caps.Containers, WorkloadContainerStatus{ID: fmt.Sprintf("ctr_%d", i), State: st})
@@ -774,9 +776,11 @@ func TestInstanceGoneHookFiresOnTheTransition(t *testing.T) {
 		}
 		return caps
 	}
-	e.svc.NoteWorkloadCaps("srv_1", report("running", "running", "stopped", "starting"))
-	e.svc.NoteWorkloadCaps("srv_1", report("running", "stopped", "stopped", "running")) // ctr_1 stopped
-	e.svc.NoteWorkloadCaps("srv_1", report("running", "stopped", "running", ""))        // ctr_3 not reported any more
+	e.svc.NoteWorkloadCaps("srv_1", report(0, "running", "running", "running", "starting", "running"))
+	// ctr_1 stopped cleanly: no loss. ctr_2 crashed: a loss.
+	e.svc.NoteWorkloadCaps("srv_1", report(0, "running", "stopped", "crashed", "running", "running"))
+	// ctr_3 is not reported any more by a complete report: a loss.
+	e.svc.NoteWorkloadCaps("srv_1", report(0, "running", "stopped", "crashed", "", "running"))
 	for range 2 {
 		select {
 		case <-fired:
@@ -784,18 +788,42 @@ func TestInstanceGoneHookFiresOnTheTransition(t *testing.T) {
 			t.Fatal("the hook did not run")
 		}
 	}
-	e.svc.NoteWorkloadCaps("srv_1", report("running", "stopped", "running", ""))
+	// ctr_4 is missing from a report that dropped entries: it may be one of
+	// them, so it is no loss.
+	e.svc.NoteWorkloadCaps("srv_1", report(3, "running", "stopped", "crashed", "", ""))
 	e.svc.NoteWorkloadCaps("srv_1", nil) // an agent that went offline reports nothing: not a loss
 	select {
 	case <-fired:
-		t.Fatal("the hook ran without a transition")
+		t.Fatal("the hook ran without a loss")
 	case <-time.After(100 * time.Millisecond):
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	slices.Sort(got)
-	if !slices.Equal(got, []string{"srv_1/ctr_1", "srv_1/ctr_3"}) {
+	if !slices.Equal(got, []string{"srv_1/ctr_2", "srv_1/ctr_3"}) {
 		t.Fatalf("hook calls %v", got)
+	}
+}
+
+// WorkloadInstanceLost re-reads the server's current report: a container that
+// already runs again there is not lost.
+func TestWorkloadInstanceLostRechecksTheReport(t *testing.T) {
+	e := newAreaEnv(t)
+	status := func(dropped int, st ...WorkloadContainerStatus) *WorkloadCaps {
+		return &WorkloadCaps{Containers: st, DroppedContainers: dropped}
+	}
+	e.svc.NoteWorkloadCaps("srv_1", status(0, WorkloadContainerStatus{ID: "ctr_a", State: "crashed"}, WorkloadContainerStatus{ID: "ctr_b", State: "running"}, WorkloadContainerStatus{ID: "ctr_c", State: "stopped"}))
+	for id, want := range map[string]bool{"ctr_a": true, "ctr_b": false, "ctr_c": false, "ctr_gone": true} {
+		if got := e.svc.WorkloadInstanceLost("srv_1", id); got != want {
+			t.Errorf("lost(%s) = %v, want %v", id, got, want)
+		}
+	}
+	if e.svc.WorkloadInstanceLost("srv_other", "ctr_a") {
+		t.Error("a server without a report cannot say a container is lost")
+	}
+	e.svc.NoteWorkloadCaps("srv_1", status(2))
+	if e.svc.WorkloadInstanceLost("srv_1", "ctr_gone") {
+		t.Error("an entry missing from a report that dropped entries is not lost")
 	}
 }
 

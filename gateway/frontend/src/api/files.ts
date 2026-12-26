@@ -66,7 +66,8 @@ export interface AdminAreaRestoreResult {
   into?: string;
   files: number;
   deleted: number;
-  conflict_paths?: string[];
+  // The journal seq the restore used: the newest mark at or before the request.
+  seq?: number;
 }
 
 // One visible root of a chat's file panel (/me, /chat, ...). writable is false

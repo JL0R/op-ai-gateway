@@ -30,7 +30,7 @@ import {
 } from './WorkloadEnvRows';
 import {
   WorkloadVolumeRows,
-  duplicateVolumeNames,
+  volumesInvalid,
   volumeRowsFromList,
   volumesFromRows,
   type VolumeRow,
@@ -155,7 +155,10 @@ export function WorkloadContainerEditor({
     !registryCleared && (registryUser.trim() === '') !== (registryToken === '');
   const envDups = duplicateEnvNames(env);
   const secretDups = duplicateSecretNames(secrets);
-  const volumeDups = duplicateVolumeNames(volumes);
+  // An agent definition has no volumes (the backend refuses them): the list is
+  // hidden and nothing of it is sent.
+  const volumesAllowed = container?.workload_type !== 'agent';
+  const volumesBad = volumesAllowed && volumesInvalid(volumes);
 
   function request(): WorkloadContainerRequest {
     const body: WorkloadContainerRequest = {
@@ -176,7 +179,7 @@ export function WorkloadContainerEditor({
     };
     // volumes: omitted keeps the stored ones, so a container that never had
     // any sends none; an emptied list ([]) removes them.
-    if (volumes.length > 0 || (container?.volumes?.length ?? 0) > 0) {
+    if (volumesAllowed && (volumes.length > 0 || (container?.volumes?.length ?? 0) > 0)) {
       body.volumes = volumesFromRows(volumes);
     }
     // registry_auth: omitted keeps the stored credential, "" clears it, else the
@@ -316,7 +319,7 @@ export function WorkloadContainerEditor({
 
       <WorkloadContainerSecrets t={t} rows={secrets} onChange={setSecrets} />
 
-      <WorkloadVolumeRows t={t} rows={volumes} onChange={setVolumes} />
+      {volumesAllowed && <WorkloadVolumeRows t={t} rows={volumes} onChange={setVolumes} />}
 
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
         <Field
@@ -436,7 +439,7 @@ export function WorkloadContainerEditor({
             registryPartial ||
             envDups.length > 0 ||
             secretDups.length > 0 ||
-            volumeDups.length > 0
+            volumesBad
           }
           onClick={() => void save()}
         >

@@ -215,16 +215,9 @@ func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
 	if now == nil {
 		now = time.Now
 	}
-	clients := make([]*areaclient.Client, 0, len(s.Targets)+len(s.Relay))
-	for _, t := range slices.Concat(s.Targets, relayTargets(s.Relay)) {
-		hc := s.RelayClient
-		if !t.Relay || hc == nil {
-			var err error
-			if hc, err = areaclient.NewHTTPClient(t); err != nil {
-				return nil, err
-			}
-		}
-		clients = append(clients, areaclient.New(t, s.Keys, hc))
+	clients, err := clientsOf(s)
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -253,6 +246,22 @@ func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
 	c.state.Conflicts = len(c.opConflicts)
 	c.opConflicts = nil
 	return c, nil
+}
+
+// clientsOf is the area clients of s's targets, direct ones first, then the relay.
+func clientsOf(s Spec) ([]*areaclient.Client, error) {
+	clients := make([]*areaclient.Client, 0, len(s.Targets)+len(s.Relay))
+	for _, t := range slices.Concat(s.Targets, relayTargets(s.Relay)) {
+		hc := s.RelayClient
+		if !t.Relay || hc == nil {
+			var err error
+			if hc, err = areaclient.NewHTTPClient(t); err != nil {
+				return nil, err
+			}
+		}
+		clients = append(clients, areaclient.New(t, s.Keys, hc))
+	}
+	return clients, nil
 }
 
 // openTree prepares work/ and tmp/ and loads the index.

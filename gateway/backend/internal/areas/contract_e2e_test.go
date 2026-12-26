@@ -759,3 +759,59 @@ func TestMovedContainerFencesOldServer(t *testing.T) {
 		})
 	}
 }
+
+// Against the real storage listener: a compare-and-break leaves a lease that a
+// new run took after the one observed, an unconditional break (an old caller)
+// ends any lease, and the gateway's restored mark is accepted at the head
+// under the restore's lease.
+func TestContractCompareAndBreakAndRestoredMark(t *testing.T) {
+	bin := buildStoreServer(t)
+	ctx := context.Background()
+	srv := newContractServer(t, bin, "-exclusive")
+	agent := srv.client(t, contractRW)
+	gateway := srv.systemClient(t, contractAdmin)
+
+	a, err := agent.AcquireLease(ctx, contractAreaID, "srv/ctr", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.ReleaseLease(ctx, contractAreaID, a.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	b, err := agent.AcquireLease(ctx, contractAreaID, "srv/ctr", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, broken, err := gateway.BreakLeaseIf(ctx, contractAreaID, a.Epoch)
+	if err != nil || broken || epoch != b.Epoch {
+		t.Fatalf("break of the old run's epoch = %d, %v, %v; want the live epoch %d and no break", epoch, broken, err, b.Epoch)
+	}
+	if got, err := gateway.LeaseOf(ctx, contractAreaID); err != nil || got.Holder != "srv/ctr" || got.Epoch != b.Epoch {
+		t.Fatalf("the live lease was touched: %+v %v", got, err)
+	}
+	if epoch, broken, err = gateway.BreakLeaseIf(ctx, contractAreaID, b.Epoch); err != nil || !broken || epoch <= b.Epoch {
+		t.Fatalf("break of the observed epoch = %d, %v, %v", epoch, broken, err)
+	}
+
+	// The restore's lease: write, then mark the head restored.
+	r, err := gateway.AcquireLease(ctx, contractAreaID, "gateway-restore/job", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := WithLeaseEpoch(ctx, r.Epoch)
+	if _, err := gateway.Write(held, contractAreaID, "/v/a.bin", bytes.NewReader([]byte("x")), WriteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	seq, err := gateway.MarkHead(held, contractAreaID, MarkRestored)
+	if err != nil || seq == 0 {
+		t.Fatalf("MarkHead = %d, %v", seq, err)
+	}
+	marks, err := gateway.Marks(ctx, contractAreaID)
+	if err != nil || len(marks) != 1 || marks[0].Seq != seq || marks[0].State != MarkRestored || marks[0].Kind != MarkNamed {
+		t.Fatalf("marks %+v %v", marks, err)
+	}
+	// A mark without the lease's epoch is fenced.
+	if _, err := gateway.MarkHead(ctx, contractAreaID, MarkRestored); err == nil {
+		t.Fatal("a mark without the lease's epoch was accepted")
+	}
+}

@@ -59,6 +59,10 @@ const (
 	MarkClean  = "clean"
 	MarkPaused = "paused"
 	MarkTorn   = "torn"
+	// MarkRestored is the state of the mark an admin restore puts at the
+	// restored head: the area was set back, so a working copy that predates the
+	// mark must not be merged on top of it.
+	MarkRestored = "restored"
 )
 
 type leaseEpochKey struct{}
@@ -156,6 +160,56 @@ func (c *Client) ReleaseLease(ctx context.Context, areaID string, epoch uint64) 
 // action routed through them) may break a lease; any other caller is
 // ErrReadOnly, whatever its write access.
 func (c *Client) BreakLease(ctx context.Context, areaID string) (uint64, error) {
+	epoch, _, err := c.breakLease(ctx, areaID, 0)
+	return epoch, err
+}
+
+// BreakLeaseIf is BreakLease as a compare-and-break: the lease ends only while
+// its epoch is still expected (the one a LeaseOf read showed). A lease that was
+// given up and taken anew meanwhile has a newer epoch; breaking it would end a
+// live run, so broken is false, nothing changes and epoch is the current one.
+// expected 0 is an unconditional break.
+func (c *Client) BreakLeaseIf(ctx context.Context, areaID string, expected uint64) (epoch uint64, broken bool, err error) {
+	return c.breakLease(ctx, areaID, expected)
+}
+
+func (c *Client) breakLease(ctx context.Context, areaID string, expected uint64) (uint64, bool, error) {
+	acc, err := c.resolve(ctx, areaID)
+	if err != nil {
+		return 0, false, err
+	}
+	if !acc.System || !acc.Writable {
+		return 0, false, ErrReadOnly
+	}
+	var body []byte
+	ctype := ""
+	if expected != 0 {
+		body, _ = json.Marshal(struct {
+			Epoch uint64 `json:"epoch"`
+		}{expected})
+		ctype = ctypeJSON
+	}
+	tp := newTransport(acc, c.o.HTTP(acc.Target))
+	resp, err := tp.do(ctx, http.MethodPost, "/lease/break", body, ctype)
+	if err != nil {
+		return 0, false, err
+	}
+	// A storage server before the compare answers {"epoch"} only: it broke.
+	out := struct {
+		Epoch  uint64 `json:"epoch"`
+		Broken *bool  `json:"broken"`
+	}{}
+	if err := decodeBody(resp, maxSmallResponse, &out); err != nil {
+		return 0, false, err
+	}
+	return out.Epoch, out.Broken == nil || *out.Broken, nil
+}
+
+// MarkHead puts a named mark of the given consistency state at the area's
+// current head, under the lease epoch of ctx (WithLeaseEpoch), and returns the
+// marked seq (0 for an empty area, which gets no mark). Only a system caller
+// may.
+func (c *Client) MarkHead(ctx context.Context, areaID, state string) (uint64, error) {
 	acc, err := c.resolve(ctx, areaID)
 	if err != nil {
 		return 0, err
@@ -163,15 +217,29 @@ func (c *Client) BreakLease(ctx context.Context, areaID string) (uint64, error) 
 	if !acc.System || !acc.Writable {
 		return 0, ErrReadOnly
 	}
-	tp := newTransport(acc, c.o.HTTP(acc.Target))
-	resp, err := tp.do(ctx, http.MethodPost, "/lease/break", nil, "")
+	st, err := c.area(ctx, areaID, true)
 	if err != nil {
 		return 0, err
 	}
-	var out struct {
-		Epoch uint64 `json:"epoch"`
+	if err := st.refresh(ctx); err != nil {
+		return 0, err
 	}
-	return out.Epoch, decodeBody(resp, maxSmallResponse, &out)
+	t := st.current()
+	if t == nil || t.seq == 0 {
+		return 0, nil
+	}
+	body, _ := json.Marshal(struct {
+		Seq   uint64 `json:"seq"`
+		Kind  string `json:"kind"`
+		State string `json:"state"`
+		Epoch uint64 `json:"epoch"`
+	}{t.seq, MarkNamed, state, leaseEpoch(ctx)})
+	resp, err := st.tp.do(ctx, http.MethodPost, "/snapshots", body, ctypeJSON)
+	if err != nil {
+		return 0, err
+	}
+	discard(resp)
+	return t.seq, nil
 }
 
 // LeaseOf returns the area's lease.

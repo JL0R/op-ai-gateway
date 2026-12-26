@@ -319,3 +319,48 @@ func TestCorruptLeaseFileRefusesOpen(t *testing.T) {
 		t.Fatalf("open with a corrupt lease.json: %v", err)
 	}
 }
+
+// TestBreakIfComparesTheEpoch: a break that names the epoch it observed
+// breaks only that lease; a lease that moved on (a new run of the same holder
+// included) is left alone and the answer says so. No epoch is today's break.
+func TestBreakIfComparesTheEpoch(t *testing.T) {
+	e := newEnv(t, 0)
+	e.exclusive()
+	first := e.acquire("srv/ctr", 3600).Epoch
+	wantStatus(t, e.json("POST", "/lease/release", rwKey, epochRequest{Epoch: first}), 204, "")
+	second := e.acquire("srv/ctr", 3600).Epoch // the same holder string, a new run
+	if second <= first {
+		t.Fatalf("epochs %d then %d", first, second)
+	}
+	var got struct {
+		Epoch  uint64 `json:"epoch"`
+		Broken bool   `json:"broken"`
+	}
+	body := wantStatus(t, e.json("POST", "/lease/break", adminKey, map[string]uint64{"epoch": first}), 200, "")
+	if err := json.Unmarshal(body, &got); err != nil || got.Broken || got.Epoch != second {
+		t.Fatalf("stale break %s (%v): want broken=false at epoch %d", body, err, second)
+	}
+	if l := e.lease(); l.Holder != "srv/ctr" || l.Epoch != second {
+		t.Fatalf("lease after a stale break: %+v", l)
+	}
+	body = wantStatus(t, e.json("POST", "/lease/break", adminKey, map[string]uint64{"epoch": second}), 200, "")
+	if err := json.Unmarshal(body, &got); err != nil || !got.Broken || got.Epoch <= second {
+		t.Fatalf("matching break %s (%v)", body, err)
+	}
+	if l := e.lease(); l.Holder != "" {
+		t.Fatalf("lease after the break: %+v", l)
+	}
+	body = wantStatus(t, e.do("POST", "/lease/break", adminKey, nil), 200, "")
+	if err := json.Unmarshal(body, &got); err != nil || !got.Broken {
+		t.Fatalf("unconditional break %s (%v)", body, err)
+	}
+}
+
+func (e *env) lease() LeaseInfo {
+	e.t.Helper()
+	var info LeaseInfo
+	if err := json.Unmarshal(wantStatus(e.t, e.do("GET", "/lease", roKey, nil), 200, ""), &info); err != nil {
+		e.t.Fatal(err)
+	}
+	return info
+}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
@@ -36,6 +37,14 @@ type fakeVolumeFS struct {
 	calls   []string
 	breaks  []string
 	failing error // the next RestoreAt / CopyAt fails with it
+	// seqs are the seqs RestoreAt and CopyAt were asked for, marked the states
+	// MarkHead put.
+	seqs   []uint64
+	marked []string
+	// afterLeaseOf runs after a LeaseOf read answered (a lease that changes
+	// hands right after it was read); beforeRestore runs inside RestoreAt.
+	afterLeaseOf  func(area string)
+	beforeRestore func()
 }
 
 func newFakeVolumeFS() *fakeVolumeFS {
@@ -63,8 +72,12 @@ func (f *fakeVolumeFS) Marks(_ context.Context, id string) ([]areas.Mark, error)
 
 func (f *fakeVolumeFS) LeaseOf(_ context.Context, id string) (areas.Lease, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.leases[id], nil
+	l, hook := f.leases[id], f.afterLeaseOf
+	f.mu.Unlock()
+	if hook != nil {
+		hook(id)
+	}
+	return l, nil
 }
 
 func (f *fakeVolumeFS) AcquireLease(_ context.Context, id, holder string, _ time.Duration) (areas.Lease, error) {
@@ -102,6 +115,28 @@ func (f *fakeVolumeFS) BreakLease(_ context.Context, id string) (uint64, error) 
 	return f.epoch[id], nil
 }
 
+func (f *fakeVolumeFS) BreakLeaseIf(_ context.Context, id string, expected uint64) (uint64, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if expected != 0 && f.epoch[id] != expected {
+		return f.epoch[id], false, nil
+	}
+	f.epoch[id]++
+	f.leases[id] = areas.Lease{}
+	f.breaks = append(f.breaks, id)
+	return f.epoch[id], true, nil
+}
+
+func (f *fakeVolumeFS) MarkHead(ctx context.Context, id, state string) (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.leases[id].Holder == "" {
+		return 0, areas.ErrLeased // a mark needs the restore's lease
+	}
+	f.marked = append(f.marked, id+" "+state)
+	return 99, nil
+}
+
 // heldBy reports the holder prefix of the lease of id while a call runs.
 func (f *fakeVolumeFS) heldBy(id string) string {
 	f.mu.Lock()
@@ -109,9 +144,19 @@ func (f *fakeVolumeFS) heldBy(id string) string {
 	return f.leases[id].Holder
 }
 
-func (f *fakeVolumeFS) RestoreAt(_ context.Context, id string, seq uint64, path, to, _ string) (areas.RestoreResult, error) {
+func (f *fakeVolumeFS) RestoreAt(ctx context.Context, id string, seq uint64, path, to, _ string) (areas.RestoreResult, error) {
 	holder := f.heldBy(id)
 	f.record("restore " + id + " " + path + " under " + strings.SplitN(holder, "/", 2)[0])
+	f.mu.Lock()
+	f.seqs = append(f.seqs, seq)
+	hook := f.beforeRestore
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if err := ctx.Err(); err != nil {
+		return areas.RestoreResult{}, err
+	}
 	if f.failing != nil {
 		return areas.RestoreResult{}, f.failing
 	}
@@ -120,6 +165,9 @@ func (f *fakeVolumeFS) RestoreAt(_ context.Context, id string, seq uint64, path,
 
 func (f *fakeVolumeFS) CopyAt(_ context.Context, src string, seq uint64, dst, _ string) (areas.CopyResult, error) {
 	holder := f.heldBy(dst)
+	f.mu.Lock()
+	f.seqs = append(f.seqs, seq)
+	f.mu.Unlock()
 	f.record("copy " + src + " -> " + dst + " under " + strings.SplitN(holder, "/", 2)[0])
 	if f.failing != nil {
 		return areas.CopyResult{}, f.failing
@@ -134,6 +182,15 @@ type newVolumePortal struct {
 	portal.API
 	areas *store.MemoryFileAreaStore
 	made  []string
+	// onDiscard runs when a new volume area is discarded.
+	onDiscard func(id string)
+}
+
+func (p *newVolumePortal) AdminDiscardVolumeArea(ctx context.Context, tok auth.Token, id string) error {
+	if p.onDiscard != nil {
+		p.onDiscard(id)
+	}
+	return p.API.AdminDiscardVolumeArea(ctx, tok, id)
 }
 
 func (p *newVolumePortal) AdminNewVolumeArea(ctx context.Context, tok auth.Token, srcID, name string) (store.FileArea, error) {
@@ -189,14 +246,14 @@ func volumeFilesEnv(t *testing.T) (filesEnv, *fakeVolumeFS, *newVolumePortal) {
 func areaPath(id, action string) string { return "/api/admin/files/areas/" + id + "/" + action }
 
 type restoreAnswer struct {
-	Restored     bool     `json:"restored"`
-	Warning      string   `json:"warning"`
-	SuggestedSeq *uint64  `json:"suggested_seq"`
-	AreaID       string   `json:"area_id"`
-	Into         string   `json:"into"`
-	Files        int      `json:"files"`
-	Deleted      int      `json:"deleted"`
-	Conflicts    []string `json:"conflict_paths"`
+	Restored     bool    `json:"restored"`
+	Warning      string  `json:"warning"`
+	SuggestedSeq *uint64 `json:"suggested_seq"`
+	AreaID       string  `json:"area_id"`
+	Into         string  `json:"into"`
+	Files        int     `json:"files"`
+	Deleted      int     `json:"deleted"`
+	Seq          uint64  `json:"seq"`
 }
 
 func TestRestoreInPlaceRefusedWhileLeased(t *testing.T) {
@@ -237,6 +294,11 @@ func TestRestoreInPlaceRefusedWhileLeased(t *testing.T) {
 	want := []string{"acquire " + testVolArea + " gateway-restore", "restore " + testVolArea + " / under gateway-restore", "release " + testVolArea}
 	if !slices.Equal(fs.calls, want) {
 		t.Fatalf("calls %v, want %v", fs.calls, want)
+	}
+	// The restored head is marked while the restore's lease is held, so a
+	// kept working copy of an older run is dropped by the agent, not merged.
+	if !slices.Equal(fs.marked, []string{testVolArea + " restored"}) {
+		t.Fatalf("marks put %v", fs.marked)
 	}
 	if fs.epoch[testVolArea] <= before || fs.leases[testVolArea].Holder != "" {
 		t.Fatalf("epoch %d (was %d), lease %+v: want a newer epoch and a released lease", fs.epoch[testVolArea], before, fs.leases[testVolArea])
@@ -287,6 +349,11 @@ func TestRestoreIntoNewVolume(t *testing.T) {
 
 	// A failed copy discards the half-filled new area.
 	fs.failing = areas.ErrQuota
+	pp.onDiscard = func(id string) {
+		if h := fs.heldBy(id); h != "" {
+			t.Errorf("the new area %s was discarded while %q still held its lease", id, h)
+		}
+	}
 	env.errCode(t, env.owner, http.MethodPost, areaPath(testVolArea, "restore"), map[string]any{"seq": 2, "into": "other"}, http.StatusInsufficientStorage)
 	if _, err := env.areas.LiveFileAreaFor(context.Background(), portal.AreaOwnerWorkload, testVolCtr, portal.AreaScopeVolume, "other"); err == nil {
 		t.Fatal("the area of a failed restore stayed live")
@@ -321,8 +388,13 @@ func TestTornRestoreWarns(t *testing.T) {
 	}
 	// A seq between marks takes the newest mark before it (5: paused).
 	got = post(map[string]any{"seq": 7})
-	if !got.Restored || got.Warning != "" {
+	if !got.Restored || got.Warning != "" || got.Seq != 5 {
 		t.Fatalf("answer %+v", got)
+	}
+	// The restore ran at the mark it judged (5), not at the requested 7: the
+	// state at 7 was never judged sound.
+	if len(fs.seqs) != 1 || fs.seqs[0] != 5 {
+		t.Fatalf("restored at seqs %v, want [5]", fs.seqs)
 	}
 	// Accepted: restored, and the warning still travels.
 	fs.calls = nil
@@ -423,6 +495,7 @@ func TestInstanceLostBreaksVolumeLease(t *testing.T) {
 	fs.hold(other, "srv_new/"+testVolCtr)                                        // already taken over on another server
 	fs.hold(otherContainer, "srv_old/ctr_other")                                 // another container's
 
+	reportContainer(env, "srv_old", testVolCtr, "crashed")
 	env.srv.VolumeInstanceLost("srv_old", testVolCtr)
 
 	got := slices.Clone(fs.breaks)
@@ -439,4 +512,84 @@ func TestInstanceLostBreaksVolumeLease(t *testing.T) {
 	if _, err := fs.AcquireLease(context.Background(), testVolArea, "srv_new/"+testVolCtr, time.Minute); err != nil {
 		t.Fatalf("acquire after the break: %v", err)
 	}
+}
+
+// A restore runs to its end when the client goes away: the job has its own
+// context, so an in-place restore is never cut in half.
+func TestRestoreSurvivesTheClientDisconnecting(t *testing.T) {
+	env, fs, _ := volumeFilesEnv(t)
+	fs.marks[testVolArea] = []areas.Mark{{Seq: 4, Kind: areas.MarkAuto, State: areas.MarkPaused}}
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fs.beforeRestore = cancel // the client disconnects while the restore runs
+	raw, _ := json.Marshal(map[string]any{"seq": 4})
+	req := httptest.NewRequest(http.MethodPost, areaPath(testVolArea, "restore"), strings.NewReader(string(raw))).WithContext(reqCtx)
+	req.AddCookie(env.owner)
+	req.Header.Set(csrfHeaderName, "1")
+	rec := httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	if !slices.Equal(fs.marked, []string{testVolArea + " restored"}) || fs.leases[testVolArea].Holder != "" {
+		t.Fatalf("the restore was cut short: marks %v, lease %+v", fs.marked, fs.leases[testVolArea])
+	}
+}
+
+// reportContainer sets server srv's report to one container in state.
+func reportContainer(env filesEnv, srv, container, state string) {
+	env.srv.Portal.NoteWorkloadCaps(srv, &portal.WorkloadCaps{Containers: []portal.WorkloadContainerStatus{{ID: container, State: state}}})
+}
+
+// An instance whose container stopped cleanly released its volumes itself; a
+// restart may already hold them again under the same holder. The break skips a
+// container the server's current report shows running or cleanly stopped, a
+// report that dropped entries, and a lease that changed hands (a new epoch)
+// after it was read.
+func TestInstanceLostLeavesALiveRunAlone(t *testing.T) {
+	holder := "srv_old/" + testVolCtr
+	t.Run("restarted_container", func(t *testing.T) {
+		env, fs, _ := volumeFilesEnv(t)
+		fs.hold(testVolArea, holder) // the new run's lease
+		reportContainer(env, "srv_old", testVolCtr, "running")
+		env.srv.VolumeInstanceLost("srv_old", testVolCtr)
+		if len(fs.breaks) != 0 || fs.leases[testVolArea].Holder != holder {
+			t.Fatalf("the live run's lease was broken: breaks %v lease %+v", fs.breaks, fs.leases[testVolArea])
+		}
+	})
+	t.Run("clean_stop", func(t *testing.T) {
+		env, fs, _ := volumeFilesEnv(t)
+		fs.hold(testVolArea, holder)
+		reportContainer(env, "srv_old", testVolCtr, "stopped")
+		env.srv.VolumeInstanceLost("srv_old", testVolCtr)
+		if len(fs.breaks) != 0 {
+			t.Fatalf("a clean stop broke %v", fs.breaks)
+		}
+	})
+	t.Run("dropped_entries", func(t *testing.T) {
+		env, fs, _ := volumeFilesEnv(t)
+		fs.hold(testVolArea, holder)
+		env.srv.Portal.NoteWorkloadCaps("srv_old", &portal.WorkloadCaps{DroppedContainers: 2})
+		env.srv.VolumeInstanceLost("srv_old", testVolCtr)
+		if len(fs.breaks) != 0 {
+			t.Fatalf("a report that dropped entries broke %v", fs.breaks)
+		}
+	})
+	t.Run("epoch_changed", func(t *testing.T) {
+		env, fs, _ := volumeFilesEnv(t)
+		fs.hold(testVolArea, holder)
+		reportContainer(env, "srv_old", testVolCtr, "crashed")
+		// The lost run's lease is released and a new run takes it right after
+		// the gateway read it.
+		fs.afterLeaseOf = func(area string) {
+			fs.mu.Lock()
+			fs.epoch[area]++
+			fs.leases[area] = areas.Lease{Holder: holder, Epoch: fs.epoch[area]}
+			fs.mu.Unlock()
+		}
+		env.srv.VolumeInstanceLost("srv_old", testVolCtr)
+		if len(fs.breaks) != 0 || fs.leases[testVolArea].Holder != holder {
+			t.Fatalf("a lease of another epoch was broken: breaks %v lease %+v", fs.breaks, fs.leases[testVolArea])
+		}
+	})
 }

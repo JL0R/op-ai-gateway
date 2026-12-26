@@ -131,9 +131,22 @@ func (s *Server) VolumeInstanceLost(serverID, containerID string) {
 		if l.Holder == "" || !portal.WorkloadVolumeHolder(serverID, ref.OwnerID, l.Holder) {
 			continue
 		}
-		epoch, err := fs.BreakLease(ctx, ref.AreaID)
+		// The report is read again right before the break: the container may
+		// have been started anew on this server since the hook was queued. The
+		// break is a compare-and-break on the epoch the read above showed, so a
+		// lease that was released and taken by a new run in between is left
+		// alone.
+		if !s.Portal.WorkloadInstanceLost(serverID, containerID) {
+			slog.Info("workload volume: the container runs again, its lease is left", "area", ref.AreaID, "container", containerID, "server", serverID)
+			continue
+		}
+		epoch, broken, err := fs.BreakLeaseIf(ctx, ref.AreaID, l.Epoch)
 		if err != nil {
 			slog.Warn("workload volume: break the lease of a lost instance", "area", ref.AreaID, "error", err)
+			continue
+		}
+		if !broken {
+			slog.Info("workload volume: the lease changed hands meanwhile, it is left", "area", ref.AreaID, "container", containerID, "server", serverID, "epoch", epoch)
 			continue
 		}
 		slog.Info("workload volume: the lease of a lost instance is broken", "area", ref.AreaID, "container", containerID, "server", serverID, "epoch", epoch)

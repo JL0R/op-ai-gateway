@@ -121,3 +121,22 @@ func TestCopyAtRefusesTheSameAreaAndUnknownSeq(t *testing.T) {
 		t.Fatalf("unknown seq: %v, want ErrNotFound", err)
 	}
 }
+
+// A CopyAt loads the source's history once, not once per file.
+func TestCopyAtLoadsTheHistoryOnce(t *testing.T) {
+	e := newCopyEnv(t)
+	ctx := context.Background()
+	for _, p := range []string{"/a.txt", "/b/c.txt", "/b/d.txt", "/e.txt", "/f.txt"} {
+		mustWrite(t, e.c, p, []byte("content of "+p), WriteOptions{})
+	}
+	seq := e.fake.headSeq()
+	before := e.fake.journalReadCount()
+	res, err := e.c.CopyAt(ctx, testAreaID, seq, copyDstAreaID, "restore")
+	if err != nil || res.Files != 5 {
+		t.Fatalf("CopyAt: %+v, %v", res, err)
+	}
+	loads := e.fake.journalReadCount() - before
+	if loads != 1 {
+		t.Fatalf("a copy of 5 files loaded the history %d times, want once", loads)
+	}
+}

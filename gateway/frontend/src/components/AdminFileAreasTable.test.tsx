@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdminFileAreasTable, type AdminFileAreasApi } from './AdminFileAreasTable';
 import { ToastProvider } from './shared/ToastProvider';
 import { messages, type Locale } from '../i18n';
-import type { AdminAreaMark, AdminFileArea } from '../api';
+import { PortalApiError, type AdminAreaMark, type AdminFileArea } from '../api';
+import { formatDate } from './shared/format';
 
 const GIB = 2 ** 30;
 
@@ -44,9 +45,9 @@ const marks: AdminAreaMark[] = [
 for (const locale of ['de', 'en'] as readonly Locale[]) {
   const t = messages[locale];
 
-  function setup() {
+  function setup(rows: AdminFileArea[] = [area, volume]) {
     const api: AdminFileAreasApi = {
-      listAdminAreas: vi.fn(async () => ({ data: [area, volume] })),
+      listAdminAreas: vi.fn(async () => ({ data: rows })),
       setAdminAreaQuota: vi.fn(async () => undefined),
       listAdminAreaSnapshots: vi.fn(async () => ({ data: marks })),
       restoreAdminArea: vi.fn(async () => ({ restored: true, files: 3, deleted: 0 })),
@@ -99,6 +100,56 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       const vol = await rowOf('Postgres · data');
       expect(vol.getByRole('button', { name: t.filesAreaSnapshots })).toBeVisible();
       expect(vol.getByRole('button', { name: t.filesAreaBreakLease })).toBeVisible();
+    });
+
+    it('offers snapshots only on volume areas, not on other workload areas', async () => {
+      setup([{ ...volume, scope: 'state', scope_ref: undefined, owner_name: 'Agent box' }]);
+      const row = await rowOf('Agent box');
+      expect(row.getByRole('button', { name: t.filesAreaEditQuota })).toBeVisible();
+      expect(row.queryByRole('button', { name: t.filesAreaSnapshots })).toBeNull();
+      expect(row.queryByRole('button', { name: t.filesAreaBreakLease })).toBeNull();
+    });
+
+    it('words the confirmation by mode and explains a taken volume name', async () => {
+      const api = setup();
+      (api.restoreAdminArea as ReturnType<typeof vi.fn>).mockRejectedValue(
+        new PortalApiError(409, 'files.conflict', 'exists'),
+      );
+      fireEvent.click(
+        (await rowOf('Postgres · data')).getByRole('button', { name: t.filesAreaSnapshots }),
+      );
+      fireEvent.click(
+        within(await screen.findByTestId('volume-mark-2')).getByRole('button', {
+          name: t.filesAreaRestore,
+        }),
+      );
+      const dialog = within(await screen.findByRole('dialog', { name: t.filesAreaRestoreTitle }));
+      // In place: the container must not run.
+      expect(
+        dialog.getByText(t.filesAreaRestoreInPlace(formatDate(marks[2].time, '2'))),
+      ).toBeVisible();
+      fireEvent.change(dialog.getByLabelText(t.filesAreaRestoreIntoLabel), {
+        target: { value: 'data-copy' },
+      });
+      // Into a new volume: the source keeps running.
+      expect(
+        dialog.getByText(t.filesAreaRestoreIntoNew(formatDate(marks[2].time, '2'), 'data-copy')),
+      ).toBeVisible();
+      fireEvent.click(dialog.getByRole('button', { name: t.filesAreaRestoreConfirm }));
+      expect(await screen.findByText(t.filesAreaRestoreNameTaken('data-copy'))).toBeVisible();
+    });
+
+    it('labels a restored mark', async () => {
+      const api = setup();
+      (api.listAdminAreaSnapshots as ReturnType<typeof vi.fn>).mockResolvedValue({
+        data: [{ seq: 12, time: '2026-12-21T09:00:00Z', kind: 'named', state: 'restored' }],
+      });
+      fireEvent.click(
+        (await rowOf('Postgres · data')).getByRole('button', { name: t.filesAreaSnapshots }),
+      );
+      expect(
+        within(await screen.findByTestId('volume-mark-12')).getByText(t.filesAreaMarkStateRestored),
+      ).toBeVisible();
     });
 
     it('restores a volume snapshot after confirmation', async () => {

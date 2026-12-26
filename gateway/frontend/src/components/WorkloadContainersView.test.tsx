@@ -290,6 +290,85 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     ]);
   });
 
+  it('refuses a volume the backend would refuse, with the reason on its field', async () => {
+    const api = renderView([]);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    await chooseServer('Docker host');
+    fireEvent.change(field(t.workloadContainerSlugLabel), { target: { value: 'db' } });
+    fireEvent.change(field(t.workloadContainerImageLabel), { target: { value: IMAGE } });
+    const save = screen.getByRole('button', { name: t.save });
+    expect(save).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('button', { name: t.workloadVolumeAdd }));
+    const volume = within(screen.getByTestId('workload-volume-0'));
+    const set = (label: string, value: string) =>
+      fireEvent.change(volume.getByLabelText(label), { target: { value } });
+    // An empty new volume has no name and no path yet.
+    expect(save).toBeDisabled();
+    set(t.workloadVolumeNameLabel, 'data');
+    set(t.workloadVolumeMountPathLabel, '/data');
+    expect(save).toBeEnabled();
+
+    for (const bad of ['Data', '-data', 'a b', 'x'.repeat(64)]) {
+      set(t.workloadVolumeNameLabel, bad);
+      expect(save).toBeDisabled();
+      expect(volume.getByText(t.workloadVolumeNameInvalid)).toBeVisible();
+    }
+    set(t.workloadVolumeNameLabel, 'data');
+    for (const bad of ['data', '/', '/proc', '/sys/x', '/dev', '/a/../b', '/a/', '//a', '/a/./b']) {
+      set(t.workloadVolumeMountPathLabel, bad);
+      expect(save).toBeDisabled();
+      expect(volume.getByText(t.workloadVolumePathInvalid)).toBeVisible();
+    }
+    set(t.workloadVolumeMountPathLabel, '/data');
+    for (const bad of ['9', '86401', '1.5', '']) {
+      set(t.workloadVolumeIntervalLabel, bad);
+      expect(save).toBeDisabled();
+    }
+    set(t.workloadVolumeIntervalLabel, '10');
+    expect(save).toBeEnabled();
+    // The first pre_snapshot argument is the program: not empty.
+    fireEvent.click(volume.getByRole('button', { name: t.workloadVolumeArgAdd }));
+    expect(save).toBeDisabled();
+    expect(volume.getByText(t.workloadVolumePreSnapshotInvalid)).toBeVisible();
+    fireEvent.change(screen.getByTestId('workload-volume-0-arg-0').querySelector('input')!, {
+      target: { value: 'dump' },
+    });
+    expect(save).toBeEnabled();
+
+    // A second volume: the same name, and a nested path, are refused.
+    fireEvent.click(screen.getByRole('button', { name: t.workloadVolumeAdd }));
+    const second = within(screen.getByTestId('workload-volume-1'));
+    fireEvent.change(second.getByLabelText(t.workloadVolumeNameLabel), {
+      target: { value: 'data' },
+    });
+    fireEvent.change(second.getByLabelText(t.workloadVolumeMountPathLabel), {
+      target: { value: '/other' },
+    });
+    expect(save).toBeDisabled();
+    fireEvent.change(second.getByLabelText(t.workloadVolumeNameLabel), {
+      target: { value: 'two' },
+    });
+    expect(save).toBeEnabled();
+    fireEvent.change(second.getByLabelText(t.workloadVolumeMountPathLabel), {
+      target: { value: '/data/sub' },
+    });
+    expect(save).toBeDisabled();
+    expect(second.getByText(t.workloadVolumePathNested)).toBeVisible();
+  });
+
+  it('shows no volumes for an agent definition and sends none', async () => {
+    const api = renderView([makeContainer({ workload_type: 'agent' })]);
+    await clickRowAction(t.workloadContainerEdit);
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    expect(screen.queryByText(t.workloadVolumesLabel)).toBeNull();
+    expect(screen.queryByRole('button', { name: t.workloadVolumeAdd })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateWorkloadContainer).toHaveBeenCalledTimes(1));
+    expect('volumes' in api.updateWorkloadContainer.mock.calls[0][1]).toBe(false);
+  });
+
   it('keeps the volumes of a saved container and removes them with an empty list', async () => {
     const volume = {
       name: 'data',

@@ -245,6 +245,7 @@ func seedVolume(t *testing.T, srv *httptest.Server, name, content string) {
 // Another holder's live lease refuses the start before Docker is asked:
 // the container is start_failed with reason volume_leased and never created.
 func TestVolumeStartRefusedWhileLeased(t *testing.T) {
+	shortLeasedWindow(t, 400*time.Millisecond)
 	fd := newFakeDocker()
 	h, _ := volumeHarness(t, fd)
 	vl := newVolumeListener(t, fd)
@@ -259,6 +260,38 @@ func TestVolumeStartRefusedWhileLeased(t *testing.T) {
 	if got := fd.callsWith("create "); len(got) != 0 {
 		t.Fatalf("Docker create despite the lease: %v", got)
 	}
+}
+
+func shortLeasedWindow(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := volumeLeasedWindow
+	volumeLeasedWindow = d
+	t.Cleanup(func() { volumeLeasedWindow = prev })
+}
+
+// A container moved from another server starts while the old server is still
+// making its final push: the lease is released a moment later, and the start
+// waits for it instead of failing volume_leased. A holder that stays is still
+// volume_leased (TestVolumeStartRefusedWhileLeased).
+func TestVolumeStartWaitsForTheOldServersFinalPush(t *testing.T) {
+	shortLeasedWindow(t, 10*time.Second)
+	fd := newFakeDocker()
+	h, _ := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	cl := volumeClient(t, vl.srv)
+	old, err := cl.Acquire(context.Background(), "srv_old/vc", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.r.Apply(docOf(volumeSpec(vl.srv, true)))
+	time.Sleep(600 * time.Millisecond) // past the first retries
+	if st, ok := h.status("vc"); ok && st.Reason == ReasonVolumeLeased {
+		t.Fatalf("the start gave up while the old holder was still pushing: %+v", st)
+	}
+	if err := cl.Release(context.Background(), old.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	h.waitState("vc", StateRunning)
 }
 
 // An interval snapshot pauses the container around the staging copy only:
@@ -1214,5 +1247,160 @@ func TestRetainedMoveWaitsForTheDirectoryLock(t *testing.T) {
 	}
 	if exists(filepath.Join(dir, to, testAreaB)) || exists(src) {
 		t.Fatal("a partial directory was moved")
+	}
+}
+
+// restoreVolumeArea does what an admin restore leaves behind: it takes the
+// area's lease as the gateway, replaces the area's content by one file and
+// puts the "restored" mark at the new head.
+func restoreVolumeArea(t *testing.T, srv *httptest.Server, name, content string) uint64 {
+	t.Helper()
+	ctx := context.Background()
+	cl := volumeClient(t, srv)
+	var lease areaclient.Lease
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var err error
+		if lease, err = cl.Acquire(ctx, "gateway-restore/test", time.Minute); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("acquire for the restore: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	dir := t.TempDir()
+	cp, err := areasync.Open(dir, areasync.Spec{
+		AreaID: testAreaB, Keys: cl.Keys(), Mode: areasync.ModeInterval, IntervalSeconds: 60, Writer: "admin restore",
+		Targets: []areaclient.Target{{BaseURL: srv.URL, Secret: testAreaRW}},
+		Epoch:   func() uint64 { return lease.Epoch },
+	}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.Pull(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The restored state: only this file.
+	entries, _ := os.ReadDir(filepath.Join(dir, "work"))
+	for _, e := range entries {
+		_ = os.RemoveAll(filepath.Join(dir, "work", e.Name()))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "work", name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cp.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	head, err := cp.Mark(ctx, areaclient.SnapshotNamed, areaclient.SnapshotRestored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Release(ctx, lease.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	return head
+}
+
+// startRetainedVolume runs a volume instance whose lease then fails, so it
+// keeps an unpushed file in its retained working copy; it returns the
+// unpushed file's path and leaves the instance stopped.
+func startRetainedVolume(t *testing.T, h *harness, vl *volumeListener, dir string) (key, unpushed string) {
+	t.Helper()
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 3600}}
+	h.r.Apply(docOf(def))
+	key = ikey(1)
+	iid := InstanceID("mc", key)
+	a := testVolume(vl.srv, true).area()
+	a.LeaseHolder, a.IntervalSeconds = "srv_wl/mc/u1/"+key, 3600
+	res := h.ensureWithAreas("mc", key, []InstanceArea{a})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	res.release()
+	unpushed = filepath.Join(volDir(dir, iid, testAreaB), "unpushed")
+	if err := os.WriteFile(unpushed, []byte("only here"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vl.failRenew.Store(true)
+	marker := filepath.Join(dir, iid, testAreaB, retainedMarker)
+	h.waitFor("the retained marker", func() bool { return exists(marker) })
+	vl.failRenew.Store(false)
+	if err := h.r.StopInstance(context.Background(), "mc", key); err != nil && !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	h.waitInstanceGone("mc", key)
+	return key, unpushed
+}
+
+func fastLease(t *testing.T) {
+	t.Helper()
+	prevTTL, prevRenew := areaLeaseTTL, areaLeaseRenew
+	areaLeaseTTL, areaLeaseRenew = time.Second, 100*time.Millisecond
+	t.Cleanup(func() { areaLeaseTTL, areaLeaseRenew = prevTTL, prevRenew })
+}
+
+// A kept working copy that predates an admin restore of its area is dropped
+// at the next start, not merged: merging would push its pre-restore changes
+// on top of the restored state. The start runs the restored state and
+// logs the drop (volume problem volume.retained_dropped).
+func TestRetainedCopyBeforeARestoreIsDropped(t *testing.T) {
+	fastLease(t)
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	seedVolume(t, vl.srv, "before.txt", "old state")
+	key, unpushed := startRetainedVolume(t, h, vl, dir)
+	iid := InstanceID("mc", key)
+	marker := filepath.Join(dir, iid, testAreaB, retainedMarker)
+	if raw, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(raw)) == "" {
+		t.Fatalf("the retained marker holds no base seq: %q, %v", raw, err)
+	}
+	restoreVolumeArea(t, vl.srv, "restored.txt", "restored state")
+
+	a := testVolume(vl.srv, true).area()
+	a.LeaseHolder, a.IntervalSeconds = "srv_wl/mc/u1/"+key, 3600
+	res := h.ensureWithAreas("mc", key, []InstanceArea{a})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	defer res.release()
+	vol := volDir(dir, iid, testAreaB)
+	if got, err := os.ReadFile(filepath.Join(vol, "restored.txt")); err != nil || string(got) != "restored state" {
+		t.Fatalf("restored file %q, %v", got, err)
+	}
+	if exists(unpushed) || exists(filepath.Join(vol, "before.txt")) {
+		t.Fatalf("the kept copy was merged on top of the restored state: unpushed=%v before=%v", exists(unpushed), exists(filepath.Join(vol, "before.txt")))
+	}
+	if exists(marker) {
+		t.Fatal("the dropped copy is still marked as retained")
+	}
+}
+
+// A restore the kept copy already knows about (the copy was made after it)
+// does not drop it: only a "restored" mark newer than its base does.
+func TestRetainedCopyAfterARestoreIsMerged(t *testing.T) {
+	fastLease(t)
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	seedVolume(t, vl.srv, "before.txt", "old state")
+	restoreVolumeArea(t, vl.srv, "restored.txt", "restored state")
+	key, unpushed := startRetainedVolume(t, h, vl, dir)
+	iid := InstanceID("mc", key)
+
+	a := testVolume(vl.srv, true).area()
+	a.LeaseHolder, a.IntervalSeconds = "srv_wl/mc/u1/"+key, 3600
+	res := h.ensureWithAreas("mc", key, []InstanceArea{a})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	defer res.release()
+	if !exists(filepath.Join(volDir(dir, iid, testAreaB), "unpushed")) {
+		t.Fatalf("a copy newer than the restore was dropped (%s)", unpushed)
 	}
 }

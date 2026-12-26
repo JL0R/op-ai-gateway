@@ -498,3 +498,27 @@ func TestCompactFinishesItsBookkeepingWhenTheRewriteFails(t *testing.T) {
 		t.Fatalf("after the failed fsync: checkpoints %v (newest %d), truncated %d, entries since %d", s.ckpts, s.ckptSeq, s.truncated, s.entriesSinceCkpt)
 	}
 }
+
+// TestRestoredMarkIsKept: the mark an admin restore leaves at the new head is
+// valid, and neither the holder's interval tick at an unchanged head nor a
+// later clean mark lowers its state; only another restored put replaces it.
+func TestRestoredMarkIsKept(t *testing.T) {
+	e := newEnv(t, 0)
+	ep := e.exclusiveWithHistory()
+	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 3, Kind: SnapshotNamed, State: SnapshotRestored, Epoch: ep}), 204, "")
+	before := e.marks()
+	for _, req := range []snapshotRequest{
+		{Seq: 3, Kind: SnapshotAuto, State: SnapshotPaused, Epoch: ep},
+		{Seq: 3, Kind: SnapshotNamed, State: SnapshotClean, Epoch: ep},
+	} {
+		wantStatus(t, e.json("POST", "/snapshots", rwKey, req), 204, "")
+		after := e.marks()
+		if len(after.Snapshots) != 1 || after.Snapshots[0].State != SnapshotRestored || after.Generation != before.Generation {
+			t.Fatalf("restored mark after %+v: %+v (generation %d, was %d)", req, after.Snapshots, after.Generation, before.Generation)
+		}
+	}
+	wantStatus(t, e.json("POST", "/snapshots", rwKey, snapshotRequest{Seq: 3, Kind: SnapshotNamed, State: SnapshotRestored, Epoch: ep}), 204, "")
+	if got := e.marks(); got.Generation == before.Generation {
+		t.Fatalf("a restored put did not replace its mark: %+v", got)
+	}
+}

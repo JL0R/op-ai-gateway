@@ -135,6 +135,8 @@ const (
 	SnapshotClean  = "clean"
 	SnapshotPaused = "paused"
 	SnapshotTorn   = "torn"
+	// SnapshotRestored is the head an admin restore left (see areastore).
+	SnapshotRestored = "restored"
 )
 
 // Snapshot is a snapshot mark: the journal seq of a state kept for restore,

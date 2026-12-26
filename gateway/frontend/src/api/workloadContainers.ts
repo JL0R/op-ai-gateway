@@ -12,7 +12,7 @@ import type { PortalServer } from './servers';
 
 export type WorkloadContainerMode = 'on_demand' | 'pinned' | 'manual';
 // generic (the default) or mcp: a container an MCP server runs in.
-export type WorkloadContainerType = 'generic' | 'mcp';
+export type WorkloadContainerType = 'generic' | 'mcp' | 'agent';
 export type WorkloadContainerAdminState = '' | 'force_running' | 'force_stopped';
 
 // The agent's runtime states.

@@ -773,8 +773,8 @@ func (s *Service) SetWorkloadInstanceGoneHook(fn func(serverID, containerID stri
 	s.workload.goneHook = fn
 }
 
-// goneContainers lists the containers that old reports active and next no
-// longer does (absent, or in a state that cannot write).
+// goneContainers lists the containers that old reports active and next shows
+// as lost: see containerLost.
 func goneContainers(old, next *WorkloadCaps) []string {
 	if old == nil || next == nil {
 		return nil
@@ -782,14 +782,42 @@ func goneContainers(old, next *WorkloadCaps) []string {
 	var gone []string
 	for i := range old.Containers {
 		o := &old.Containers[i]
-		if !containerStatusActive(o) {
-			continue
-		}
-		if n := reportedContainerStatus(next, o.ID); n == nil || !containerStatusActive(n) {
+		if containerStatusActive(o) && containerLost(next, o.ID) {
 			gone = append(gone, o.ID)
 		}
 	}
 	return gone
+}
+
+// containerLost reports whether the report caps shows container id's instance
+// as lost, not merely stopped. A clean stop is not a loss: the run released
+// its volumes itself, and an on-demand container may already have started a
+// new run that holds them. Lost is a crash, a start that failed or was not
+// permitted, or an entry the report no longer has, unless the report dropped
+// entries (DroppedContainers > 0): then the entry may be one of those.
+func containerLost(caps *WorkloadCaps, id string) bool {
+	if caps == nil {
+		return false
+	}
+	st := reportedContainerStatus(caps, id)
+	if st == nil {
+		return caps.DroppedContainers == 0
+	}
+	if containerStatusActive(st) {
+		return false
+	}
+	switch st.State {
+	case "crashed", "start_failed", "not_permitted":
+		return true
+	}
+	return false
+}
+
+// WorkloadInstanceLost re-checks, against server serverID's current report,
+// that container containerID is lost there (containerLost). A server that has
+// no report (offline) cannot say, and the answer is false.
+func (s *Service) WorkloadInstanceLost(serverID, containerID string) bool {
+	return containerLost(s.workloadCapsOf(serverID), containerID)
 }
 
 // runGoneHook calls the instance-gone hook for each container of gone, off

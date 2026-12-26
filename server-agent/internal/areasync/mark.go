@@ -5,6 +5,7 @@ package areasync
 
 import (
 	"context"
+	"errors"
 	"op-ai-server-agent/internal/areaclient"
 )
 
@@ -39,4 +40,26 @@ func (c *Copy) Mark(ctx context.Context, kind, state string) (uint64, error) {
 		return 0, err
 	}
 	return seq, nil
+}
+
+// BaseSeq is the journal seq the copy's view of the area is at: what its last
+// pull or push brought it to (0 before the first load). A kept working copy
+// records it, so a later start can tell whether the area was restored since.
+func (c *Copy) BaseSeq() uint64 { return c.treeSeq() }
+
+// ReadSnapshots returns the snapshot marks of the area s describes, ascending
+// by seq, from its first reachable target, without opening a working copy
+// (a start reads them before it decides what to do with a kept one).
+func ReadSnapshots(ctx context.Context, s Spec) ([]areaclient.Snapshot, error) {
+	clients, err := clientsOf(s)
+	if err != nil {
+		return nil, err
+	}
+	for _, cl := range clients {
+		marks, _, err := cl.Snapshots(ctx)
+		if !errors.Is(err, areaclient.ErrUnavailable) || ctx.Err() != nil {
+			return marks, err
+		}
+	}
+	return nil, areaclient.ErrUnavailable
 }

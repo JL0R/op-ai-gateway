@@ -48,6 +48,7 @@ export type AdminFileAreasApi = Pick<
 // The owner kind of a workload volume area, the only kind with snapshot,
 // restore and break-lease actions.
 const OWNER_WORKLOAD = 'workload';
+const SCOPE_VOLUME = 'volume';
 
 // Every file area with its owner, storage server and usage, and a quota editor.
 // The list carries no group or chat title and no file name, and shows none.
@@ -165,7 +166,7 @@ export function AdminFileAreasTable({
             icon: <EditIcon fontSize="small" />,
             onClick: () => open(row),
           },
-          ...(row.owner_kind === OWNER_WORKLOAD && !row.deleted_at
+          ...(row.owner_kind === OWNER_WORKLOAD && row.scope === SCOPE_VOLUME && !row.deleted_at
             ? [
                 {
                   key: 'snapshots',

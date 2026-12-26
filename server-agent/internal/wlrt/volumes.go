@@ -110,6 +110,11 @@ const (
 // codeVolumeRetained logs a volume directory kept past the grace period.
 const codeVolumeRetained = "volume.retained"
 
+// codeVolumeRetainedDropped is the volume's problem after a start dropped
+// its kept working copy because the area was restored since (the kept
+// changes are gone; the restored state is what runs).
+const codeVolumeRetainedDropped = "volume.retained_dropped"
+
 // errVolumeStage is a final push refused because the staging copy failed:
 // pushing a partial staging tree could delete what was not staged.
 var errVolumeStage = errors.New("wlrt: the volume could not be staged")
@@ -342,8 +347,10 @@ func (v *volumeCopy) Problem() string {
 func (v *volumeCopy) dir() string { return filepath.Dir(v.vol) }
 
 // retain keeps the volume's directory past the grace period (retainedMarker).
-func (v *volumeCopy) retain() {
-	if err := os.WriteFile(filepath.Join(v.dir(), retainedMarker), nil, 0o600); err != nil {
+// The marker holds base, the journal seq the copy had caught up to: an
+// admin restore marked after it makes the kept changes stale (dropStaleRetained).
+func (v *volumeCopy) retain(base uint64) {
+	if err := os.WriteFile(filepath.Join(v.dir(), retainedMarker), []byte(strconv.FormatUint(base, 10)), 0o600); err != nil {
 		slog.Warn("workload: a volume with unpushed changes could not be marked to be kept", "volume", v.name, "code", areasync.CodeLocalIO)
 	}
 }
@@ -355,9 +362,9 @@ func (v *volumeCopy) release() { _ = os.Remove(filepath.Join(v.dir(), retainedMa
 // keepIf retains the volume's directory when unpushed, and releases it
 // otherwise: only a copy that holds changes the area lacks outlives the
 // grace period.
-func (v *volumeCopy) keepIf(unpushed bool) {
+func (v *volumeCopy) keepIf(unpushed bool, base uint64) {
 	if unpushed {
-		v.retain()
+		v.retain(base)
 	} else {
 		v.release()
 	}
@@ -649,7 +656,7 @@ func (ia *instanceAreas) closeVolume(ctx context.Context, i int) (gone bool, err
 	giveUp := func(stageFailed bool) (bool, error) {
 		unpushed := stageFailed || pendingIn(cp)
 		_ = cp.Abort()
-		v.keepIf(unpushed)
+		v.keepIf(unpushed, cp.BaseSeq())
 		v.setProblem(areasync.CodeLeaseLost)
 		if unpushed {
 			slog.Warn("workload: a volume whose lease was lost keeps its last changes in the working copy, past the grace period", "instance", ia.iid, "volume", v.name, "code", areasync.CodeLeaseLost)

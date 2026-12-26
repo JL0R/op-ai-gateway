@@ -5991,6 +5991,10 @@ func (_d *APIWithTracing) WorkloadContainerEnergy(ctx context.Context, t1 auth.T
 	return _d.API.WorkloadContainerEnergy(ctx, t1, s1, i1)
 }
 
+func (_d *APIWithTracing) WorkloadInstanceLost(serverID string, containerID string) (b1 bool) {
+	return _d.API.WorkloadInstanceLost(serverID, containerID)
+}
+
 func (_d *APIWithTracing) WorkloadInstanceVolumes(ctx context.Context, containerID string, userID string, instanceKey string) (s1 string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadInstanceVolumes")
 	defer span.End()

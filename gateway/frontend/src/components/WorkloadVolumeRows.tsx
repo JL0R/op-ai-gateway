@@ -49,6 +49,71 @@ export function volumesFromRows(rows: readonly VolumeRow[]): WorkloadVolume[] {
   }));
 }
 
+// The backend's rules for a volume (normalizeWorkloadVolumes), mirrored so the
+// form says what is wrong before a save is refused.
+const VOLUME_NAME = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const RESERVED_MOUNTS = ['/proc', '/sys', '/dev'];
+export const MIN_VOLUME_INTERVAL = 10;
+export const MAX_VOLUME_INTERVAL = 86400;
+export const MAX_VOLUMES = 16;
+
+// True for an absolute, clean path that is not / and not below /proc, /sys or /dev.
+export function validMountPath(p: string): boolean {
+  if (p.length < 2 || !p.startsWith('/')) return false;
+  // eslint-disable-next-line no-control-regex
+  if (/[\\\u0000-\u001f\u007f]/.test(p)) return false;
+  const parts = p.slice(1).split('/');
+  if (parts.some((part) => part === '' || part === '.' || part === '..')) return false;
+  return !RESERVED_MOUNTS.some((r) => p === r || p.startsWith(`${r}/`));
+}
+
+function nests(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+export type VolumeIssues = {
+  name: boolean;
+  mountPath: boolean;
+  nested: boolean;
+  interval: boolean;
+  preSnapshot: boolean;
+};
+
+// The problems of each row, in row order: a name or path of an earlier row is
+// what a later duplicate or nested one collides with.
+export function volumeIssues(rows: readonly VolumeRow[]): VolumeIssues[] {
+  return rows.map((row, i) => {
+    const name = row.name.trim();
+    const path = row.mountPath.trim();
+    const interval = Number(row.interval);
+    return {
+      name: !VOLUME_NAME.test(name),
+      mountPath: !validMountPath(path),
+      nested:
+        validMountPath(path) &&
+        rows
+          .slice(0, i)
+          .some((o) => validMountPath(o.mountPath.trim()) && nests(o.mountPath.trim(), path)),
+      interval:
+        row.interval.trim() === '' ||
+        !Number.isInteger(interval) ||
+        interval < MIN_VOLUME_INTERVAL ||
+        interval > MAX_VOLUME_INTERVAL,
+      preSnapshot: row.preSnapshot.length > 0 && row.preSnapshot[0].value === '',
+    };
+  });
+}
+
+// True when the rows would be refused: a broken row, a duplicate name, or
+// more than MAX_VOLUMES.
+export function volumesInvalid(rows: readonly VolumeRow[]): boolean {
+  return (
+    rows.length > MAX_VOLUMES ||
+    duplicateVolumeNames(rows).length > 0 ||
+    volumeIssues(rows).some((v) => v.name || v.mountPath || v.nested || v.interval || v.preSnapshot)
+  );
+}
+
 export function duplicateVolumeNames(rows: readonly VolumeRow[]): string[] {
   return duplicateNames(rows.map((r) => r.name));
 }
@@ -63,6 +128,7 @@ export function WorkloadVolumeRows({
   const update = (index: number, patch: Partial<VolumeRow>) =>
     onChange(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
   const dups = duplicateVolumeNames(rows);
+  const issues = volumeIssues(rows);
   return (
     <Box sx={{ display: 'grid', gap: 1 }}>
       <Typography variant="subtitle2">{t.workloadVolumesLabel}</Typography>
@@ -87,6 +153,8 @@ export function WorkloadVolumeRows({
               label={t.workloadVolumeNameLabel}
               value={row.name}
               onChange={(e) => update(index, { name: e.target.value })}
+              error={issues[index].name}
+              helperText={issues[index].name ? t.workloadVolumeNameInvalid : undefined}
               sx={{ minWidth: 160 }}
             />
             <Field
@@ -95,6 +163,14 @@ export function WorkloadVolumeRows({
               label={t.workloadVolumeMountPathLabel}
               value={row.mountPath}
               onChange={(e) => update(index, { mountPath: e.target.value })}
+              error={issues[index].mountPath || issues[index].nested}
+              helperText={
+                issues[index].mountPath
+                  ? t.workloadVolumePathInvalid
+                  : issues[index].nested
+                    ? t.workloadVolumePathNested
+                    : undefined
+              }
               sx={{ flex: 1, minWidth: 220 }}
             />
             <Field
@@ -104,7 +180,9 @@ export function WorkloadVolumeRows({
               label={t.workloadVolumeIntervalLabel}
               value={row.interval}
               onChange={(e) => update(index, { interval: e.target.value })}
-              inputProps={{ min: 10, max: 86400, step: 1 }}
+              inputProps={{ min: MIN_VOLUME_INTERVAL, max: MAX_VOLUME_INTERVAL, step: 1 }}
+              error={issues[index].interval}
+              helperText={issues[index].interval ? t.workloadVolumeIntervalInvalid : undefined}
               sx={{ width: 190 }}
             />
             <Button
@@ -163,7 +241,11 @@ export function WorkloadVolumeRows({
                 </Button>
               </Box>
             ))}
-            <FormHelperText sx={{ mt: 0 }}>{t.workloadVolumePreSnapshotHelp}</FormHelperText>
+            <FormHelperText sx={{ mt: 0 }} error={issues[index].preSnapshot}>
+              {issues[index].preSnapshot
+                ? t.workloadVolumePreSnapshotInvalid
+                : t.workloadVolumePreSnapshotHelp}
+            </FormHelperText>
             <Box>
               <Button
                 type="button"
@@ -181,6 +263,9 @@ export function WorkloadVolumeRows({
           </Box>
         </Box>
       ))}
+      {rows.length > MAX_VOLUMES && (
+        <FormHelperText error>{t.workloadVolumesTooMany(MAX_VOLUMES)}</FormHelperText>
+      )}
       {dups.length > 0 && (
         <FormHelperText error>{t.workloadContainerDuplicateNames(dups.join(', '))}</FormHelperText>
       )}

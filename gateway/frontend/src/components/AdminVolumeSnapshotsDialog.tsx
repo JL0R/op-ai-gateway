@@ -17,7 +17,7 @@ import {
   TableRow,
   Typography,
 } from '@mui/material';
-import type { AdminAreaMark, AdminFileArea } from '../api';
+import { PortalApiError, type AdminAreaMark, type AdminFileArea } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
 import { Field } from './shared/Field';
 import { formatDate, formatPortalError } from './shared/format';
@@ -32,6 +32,7 @@ const stateKeys: Record<string, MessageKey> = {
   clean: 'filesAreaMarkStateClean',
   paused: 'filesAreaMarkStatePaused',
   torn: 'filesAreaMarkStateTorn',
+  restored: 'filesAreaMarkStateRestored',
 };
 const kindKeys: Record<string, MessageKey> = {
   auto: 'filesAreaMarkKindAuto',
@@ -118,7 +119,13 @@ export function AdminVolumeSnapshotsDialog({
       onRestored();
       onClose();
     } catch (err) {
-      showError(formatPortalError(err, t));
+      // A new volume of this name may exist from an earlier restore that
+      // finished after the request was lost.
+      if (into.trim() !== '' && err instanceof PortalApiError && err.code === 'files.conflict') {
+        showError(t.filesAreaRestoreNameTaken(into.trim()));
+      } else {
+        showError(formatPortalError(err, t));
+      }
     } finally {
       setBusy(false);
     }
@@ -168,7 +175,12 @@ export function AdminVolumeSnapshotsDialog({
         <DialogContent sx={{ display: 'grid', gap: 2, pt: 1 }}>
           {selected && (
             <DialogContentText>
-              {t.filesAreaRestoreInPlace(formatDate(selected.time, String(selected.seq)))}
+              {into.trim() === ''
+                ? t.filesAreaRestoreInPlace(formatDate(selected.time, String(selected.seq)))
+                : t.filesAreaRestoreIntoNew(
+                    formatDate(selected.time, String(selected.seq)),
+                    into.trim(),
+                  )}
             </DialogContentText>
           )}
           {torn && (

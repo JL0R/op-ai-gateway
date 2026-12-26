@@ -230,6 +230,27 @@ func (s *Store) Break() (uint64, error) {
 	return epoch, nil
 }
 
+// BreakIf is Break when expected is 0, and otherwise a compare-and-break: the
+// lease is broken only while its epoch is still expected (the epoch a caller
+// read with Lease and judged lost). broken false leaves the lease alone and
+// returns its current epoch, so a holder that took the area meanwhile (a new
+// run of the same holder string included) keeps it.
+func (s *Store) BreakIf(expected uint64) (epoch uint64, broken bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.leaseOpenLocked(); err != nil {
+		return 0, false, err
+	}
+	if expected != 0 && s.lease.Epoch != expected {
+		return s.lease.Epoch, false, nil
+	}
+	next := s.lease.HighWater + 1
+	if err := s.writeLease(leaseDoc{Epoch: next, HighWater: next}); err != nil {
+		return 0, false, err
+	}
+	return next, true, nil
+}
+
 // Lease reports the area's lease on the storage clock.
 func (s *Store) Lease() (LeaseInfo, error) {
 	s.mu.Lock()
@@ -318,14 +339,24 @@ func (s *Service) handleLeaseRelease(w http.ResponseWriter, r *http.Request, c *
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleLeaseBreak backs POST /lease/break (admin).
-func (s *Service) handleLeaseBreak(w http.ResponseWriter, _ *http.Request, c *call) {
-	epoch, err := c.st.Break()
+// handleLeaseBreak backs POST /lease/break (admin) with an optional body
+// {"epoch": N}: with it the lease is broken only while its epoch is still N
+// (compare-and-break). The answer is {"epoch", "broken"}: broken false is the
+// no-op of a lease that moved on, epoch then its current one. Without a body
+// the break is unconditional, as before.
+func (s *Service) handleLeaseBreak(w http.ResponseWriter, r *http.Request, c *call) {
+	var req struct {
+		Epoch uint64 `json:"epoch"`
+	}
+	if r.ContentLength != 0 && !s.decode(w, r, maxSmallBody, &req) {
+		return
+	}
+	epoch, broken, err := c.st.BreakIf(req.Epoch)
 	if err != nil {
 		s.fail(w, c.areaID, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"epoch": epoch})
+	writeJSON(w, http.StatusOK, map[string]any{"epoch": epoch, "broken": broken})
 }
 
 // handleLease backs GET /lease.

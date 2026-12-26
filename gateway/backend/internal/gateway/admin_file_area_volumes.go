@@ -15,6 +15,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -34,6 +35,8 @@ type volumeAreaFS interface {
 	RenewLease(ctx context.Context, areaID string, epoch uint64) (time.Time, error)
 	ReleaseLease(ctx context.Context, areaID string, epoch uint64) error
 	BreakLease(ctx context.Context, areaID string) (uint64, error)
+	BreakLeaseIf(ctx context.Context, areaID string, expected uint64) (epoch uint64, broken bool, err error)
+	MarkHead(ctx context.Context, areaID, state string) (uint64, error)
 	RestoreAt(ctx context.Context, areaID string, seq uint64, path, to, writer string) (areas.RestoreResult, error)
 	CopyAt(ctx context.Context, srcID string, seq uint64, dstID, writer string) (areas.CopyResult, error)
 }
@@ -56,6 +59,9 @@ func (s *Server) volumeAreas() volumeAreaFS {
 const (
 	restoreHolderPrefix = "gateway-restore/"
 	restoreWriter       = "admin restore"
+	// restoreJobTimeout bounds a restore: it runs on its own context, which a
+	// client that goes away does not cancel.
+	restoreJobTimeout = time.Hour
 	// warningMayBeTorn is the restore answer's warning for a state whose mark says
 	// the container kept writing while it was copied.
 	warningMayBeTorn = "may_be_torn"
@@ -89,14 +95,16 @@ type volumeRestoreRequest struct {
 // was restored: the state is marked torn and the request did not accept it,
 // SuggestedSeq then names the newest clean or paused mark at or before Seq.
 type volumeRestoreResponse struct {
-	Restored     bool     `json:"restored"`
-	Warning      string   `json:"warning,omitempty"`
-	SuggestedSeq *uint64  `json:"suggested_seq,omitempty"`
-	AreaID       string   `json:"area_id,omitempty"`
-	Into         string   `json:"into,omitempty"`
-	Files        int      `json:"files"`
-	Deleted      int      `json:"deleted"`
-	Conflicts    []string `json:"conflict_paths,omitempty"`
+	Restored     bool    `json:"restored"`
+	Warning      string  `json:"warning,omitempty"`
+	SuggestedSeq *uint64 `json:"suggested_seq,omitempty"`
+	AreaID       string  `json:"area_id,omitempty"`
+	Into         string  `json:"into,omitempty"`
+	Files        int     `json:"files"`
+	Deleted      int     `json:"deleted"`
+	// Seq is the journal seq the restore used: the newest mark at or before the
+	// requested seq.
+	Seq uint64 `json:"seq,omitempty"`
 }
 
 // volumeAreaCall is one admin call on a volume area.
@@ -206,10 +214,20 @@ func (s *Server) handleAdminVolumeRestore(w http.ResponseWriter, r *http.Request
 		writeFilesError(w, err)
 		return
 	}
+	// The job outlives the request: a client that disconnects (or a write
+	// deadline) must not cut an in-place restore in half. It keeps the area
+	// caller and ends with its own timeout.
+	jctx, stop := context.WithTimeout(context.WithoutCancel(c.ctx), restoreJobTimeout)
+	defer stop()
+	c.ctx = jctx
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
+		slog.Debug("workload volume: the restore keeps the server's write deadline", "error", err)
+	}
+	resp.Seq = chosen.Seq
 	if req.Into == "" {
-		c.restoreInPlace(req.Seq, job, &resp)
+		c.restoreInPlace(chosen.Seq, job, &resp)
 	} else {
-		c.restoreIntoNewVolume(req, job, &resp)
+		c.restoreIntoNewVolume(chosen.Seq, req.Into, job, &resp)
 	}
 }
 
@@ -269,8 +287,17 @@ func (c *volumeAreaCall) restoreInPlace(seq uint64, job string, resp *volumeRest
 		writeFilesError(c.w, err)
 		return
 	}
+	// The restored head is marked, so a working copy a ServerAgent kept from
+	// before the restore (a run that lost its lease with unpushed changes) is
+	// dropped, not merged on top of the restore. A restore without the mark
+	// would be undone by that merge: it is reported, and may be run again.
+	if _, err := c.fs.MarkHead(ctx, id, areas.MarkRestored); err != nil {
+		slog.Error("workload volume: mark the restored state of a volume", "area", id, "error", err)
+		writeFilesError(c.w, err)
+		return
+	}
 	slog.Info("workload volume: an admin restored the volume in place", "area", id, "container", c.area.ContainerID, "admin", c.token.UserID, "seq", seq)
-	resp.Restored, resp.Files, resp.Deleted, resp.Conflicts = true, res.Restored, res.Deleted, res.ConflictPaths
+	resp.Restored, resp.Files, resp.Deleted = true, res.Restored, res.Deleted
 	writeJSON(c.w, http.StatusOK, resp)
 }
 
@@ -278,8 +305,8 @@ func (c *volumeAreaCall) restoreInPlace(seq uint64, job string, resp *volumeRest
 // and copies the state at req.Seq into it, file by file and streamed (see
 // areas.Client.CopyAt). The area is not added to the container's spec; the
 // admin does that. A failed copy discards the new area.
-func (c *volumeAreaCall) restoreIntoNewVolume(req volumeRestoreRequest, job string, resp *volumeRestoreResponse) {
-	area, err := c.s.Portal.AdminNewVolumeArea(c.r.Context(), c.token, c.area.Area.ID, req.Into)
+func (c *volumeAreaCall) restoreIntoNewVolume(seq uint64, into, job string, resp *volumeRestoreResponse) {
+	area, err := c.s.Portal.AdminNewVolumeArea(context.WithoutCancel(c.r.Context()), c.token, c.area.Area.ID, into)
 	if err != nil {
 		writeVolumeAdminError(c.w, err)
 		return
@@ -297,14 +324,15 @@ func (c *volumeAreaCall) restoreIntoNewVolume(req volumeRestoreRequest, job stri
 		return
 	}
 	defer release()
-	res, err := c.fs.CopyAt(ctx, c.area.Area.ID, req.Seq, area.ID, restoreWriter)
+	res, err := c.fs.CopyAt(ctx, c.area.Area.ID, seq, area.ID, restoreWriter)
 	if err != nil {
+		release() // the lease first: the area is discarded without a holder
 		discard()
 		writeFilesError(c.w, err)
 		return
 	}
-	slog.Info("workload volume: an admin restored a snapshot into a new volume", "area", c.area.Area.ID, "new_area", area.ID, "container", c.area.ContainerID, "admin", c.token.UserID, "seq", req.Seq)
-	resp.Restored, resp.AreaID, resp.Into, resp.Files = true, area.ID, req.Into, res.Files
+	slog.Info("workload volume: an admin restored a snapshot into a new volume", "area", c.area.Area.ID, "new_area", area.ID, "container", c.area.ContainerID, "admin", c.token.UserID, "seq", seq)
+	resp.Restored, resp.AreaID, resp.Into, resp.Files = true, area.ID, into, res.Files
 	writeJSON(c.w, http.StatusOK, resp)
 }
 
@@ -343,14 +371,17 @@ func holdRestoreLease(ctx context.Context, fs volumeAreaFS, areaID, job string) 
 			}
 		}
 	}()
+	var once sync.Once // release runs twice: a failed copy releases first
 	release := func() {
-		cancel()
-		<-done
-		rctx, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer stop()
-		if err := fs.ReleaseLease(rctx, areaID, lease.Epoch); err != nil {
-			slog.Warn("workload volume: release the restore's lease", "area", areaID, "error", err)
-		}
+		once.Do(func() {
+			cancel()
+			<-done
+			rctx, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer stop()
+			if err := fs.ReleaseLease(rctx, areaID, lease.Epoch); err != nil {
+				slog.Warn("workload volume: release the restore's lease", "area", areaID, "error", err)
+			}
+		})
 	}
 	return runCtx, release, nil
 }

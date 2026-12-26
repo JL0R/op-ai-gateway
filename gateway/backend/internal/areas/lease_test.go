@@ -364,3 +364,64 @@ func TestCompactionKeepsAMarkPromotedAfterTheJournalCompaction(t *testing.T) {
 		t.Fatalf("delete requests %v, result %+v", env.fake.markDeletesList(), res)
 	}
 }
+
+// A compare-and-break ends the lease only while its epoch is the expected one;
+// an unconditional break and an old caller's (no epoch) keep ending it.
+func TestBreakLeaseIfComparesTheEpoch(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	c := env.exclusiveClient()
+	held, err := c.AcquireLease(ctx, testAreaID, "srv/ctr", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The run the caller saw ended and a new one took the lease.
+	if err := c.ReleaseLease(ctx, testAreaID, held.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	next, err := c.AcquireLease(ctx, testAreaID, "srv/ctr", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, broken, err := c.BreakLeaseIf(ctx, testAreaID, held.Epoch)
+	if err != nil || broken || epoch != next.Epoch {
+		t.Fatalf("break of a stale epoch = %d, %v, %v; want the live epoch %d and no break", epoch, broken, err, next.Epoch)
+	}
+	if l, err := c.LeaseOf(ctx, testAreaID); err != nil || l.Holder != "srv/ctr" || l.Epoch != next.Epoch {
+		t.Fatalf("the live lease was touched: %+v, %v", l, err)
+	}
+	epoch, broken, err = c.BreakLeaseIf(ctx, testAreaID, next.Epoch)
+	if err != nil || !broken || epoch != next.Epoch+1 {
+		t.Fatalf("break of the observed epoch = %d, %v, %v", epoch, broken, err)
+	}
+	if l, _ := c.LeaseOf(ctx, testAreaID); l.Holder != "" {
+		t.Fatalf("the lease survived the break: %+v", l)
+	}
+}
+
+// MarkHead puts a named mark of the given state at the head under the epoch.
+func TestMarkHeadPutsARestoredMark(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	c := env.exclusiveClient()
+	l, err := c.AcquireLease(ctx, testAreaID, "gateway-restore/x", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = WithLeaseEpoch(ctx, l.Epoch)
+	if seq, err := c.MarkHead(ctx, testAreaID, MarkRestored); err != nil || seq != 0 {
+		t.Fatalf("an empty area got a mark: %d, %v", seq, err)
+	}
+	mustWrite(t, c, "/a.txt", []byte("a"), WriteOptions{})
+	seq, err := c.MarkHead(ctx, testAreaID, MarkRestored)
+	if err != nil || seq == 0 || seq != env.fake.headSeq() {
+		t.Fatalf("MarkHead = %d, %v; want the head %d", seq, err, env.fake.headSeq())
+	}
+	marks, err := c.Marks(ctx, testAreaID)
+	if err != nil || len(marks) != 1 || marks[0].Seq != seq || marks[0].State != MarkRestored || marks[0].Kind != MarkNamed {
+		t.Fatalf("marks = %+v, %v", marks, err)
+	}
+	if env.fake.lastMarkEpoch != l.Epoch {
+		t.Fatalf("the mark carried epoch %d, want the lease's %d", env.fake.lastMarkEpoch, l.Epoch)
+	}
+}
