@@ -162,46 +162,77 @@ func (k *LeaseKeeper) keep(since time.Time) {
 			return
 		}
 		wait = k.every
+		var step keepStep
 		if k.held.Load() {
-			err := k.renew()
-			switch {
-			case k.ctx.Err() != nil:
-				return
-			case err == nil:
-				since = time.Now()
-				if k.regainDue.Load() {
-					k.regain()
-				}
-				continue
-			case !errors.Is(err, areaclient.ErrFenced) && time.Since(since) < k.ttl:
-				continue
-			}
-			k.held.Store(false)
-			if k.OnLost != nil {
-				k.OnLost()
-			}
-			if k.NoRegain {
-				k.lostOnce.Do(func() { close(k.lost) })
-				return
-			}
-			wait, backoff, checked = 0, k.every, false
-			continue
+			step = k.renewHeld(&since)
+		} else {
+			step = k.retakeLost(&since, &checked)
 		}
-		switch k.reacquire(&checked) {
-		case reacquired:
-			since = time.Now()
-			k.regainDue.Store(true)
-			k.regain()
-		case reacquireGone:
-			k.lostOnce.Do(func() { close(k.lost) })
+		switch step {
+		case keepStop:
 			return
-		default:
-			if k.ctx.Err() != nil {
-				return
-			}
+		case keepLostLease:
+			wait, backoff, checked = 0, k.every, false
+		case keepRetry:
 			wait, backoff = backoff, min(2*backoff, k.leaseBackoffMax())
 		}
 	}
+}
+
+// keepStep is what keep does after one round.
+type keepStep int
+
+const (
+	keepNext      keepStep = iota // wait k.every for the next round
+	keepStop                      // the keeper ends
+	keepLostLease                 // the lease was just lost: retake it at once
+	keepRetry                     // retaking failed: back off
+)
+
+// renewHeld renews the held lease once; since is the time of the last renew
+// that went through.
+func (k *LeaseKeeper) renewHeld(since *time.Time) keepStep {
+	err := k.renew()
+	switch {
+	case k.ctx.Err() != nil:
+		return keepStop
+	case err == nil:
+		*since = time.Now()
+		if k.regainDue.Load() {
+			k.regain()
+		}
+		return keepNext
+	case !errors.Is(err, areaclient.ErrFenced) && time.Since(*since) < k.ttl:
+		return keepNext
+	}
+	k.held.Store(false)
+	if k.OnLost != nil {
+		k.OnLost()
+	}
+	if k.NoRegain {
+		k.lostOnce.Do(func() { close(k.lost) })
+		return keepStop
+	}
+	return keepLostLease
+}
+
+// retakeLost tries once to take the lost lease again (reacquire).
+func (k *LeaseKeeper) retakeLost(since *time.Time, checked *bool) keepStep {
+	switch k.reacquire(checked) {
+	case reacquired:
+		*since = time.Now()
+		k.regainDue.Store(true)
+		k.regain()
+	case reacquireGone:
+		k.lostOnce.Do(func() { close(k.lost) })
+		return keepStop
+	default:
+		if k.ctx.Err() != nil {
+			return keepStop
+		}
+		return keepRetry
+	}
+	return keepNext
 }
 
 // sleep waits d (none for 0); false once the keeper is stopped.

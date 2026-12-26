@@ -58,28 +58,42 @@ func gcAutoDisabled(data []byte) bool {
 			continue
 		}
 		if line[0] == '[' {
-			end := strings.IndexByte(line, ']')
-			if end < 0 {
-				inGC = false
+			// The rest of a header line is an assignment of its section:
+			// [gc] auto = 0 on one line.
+			if inGC, line = configSectionHeader(line, "gc"); line == "" {
 				continue
 			}
-			inGC = strings.EqualFold(strings.TrimSpace(line[1:end]), "gc")
-			rest := strings.TrimSpace(line[end+1:])
-			if inGC && rest != "" { // [gc] auto = 0 on one line
-				if k, v, ok := splitConfigKV(rest); ok && strings.EqualFold(k, "auto") {
-					disabled = v == "0"
-				}
-			}
-			continue
 		}
 		if !inGC {
 			continue
 		}
-		if k, v, ok := splitConfigKV(line); ok && strings.EqualFold(k, "auto") {
+		if v, ok := configAssignment(line, "auto"); ok {
 			disabled = v == "0"
 		}
 	}
 	return disabled
+}
+
+// configSectionHeader reads the section header line: whether it opens
+// section and the rest of the line after the header ("" for none, and for
+// a header that does not close, which opens no section).
+func configSectionHeader(line, section string) (in bool, rest string) {
+	end := strings.IndexByte(line, ']')
+	if end < 0 {
+		return false, ""
+	}
+	return strings.EqualFold(strings.TrimSpace(line[1:end]), section), strings.TrimSpace(line[end+1:])
+}
+
+// configAssignment returns the value line assigns to key (matched
+// case-insensitively); ok is false for a line that assigns no key, or
+// another one.
+func configAssignment(line, key string) (string, bool) {
+	k, v, ok := splitConfigKV(line)
+	if !ok || !strings.EqualFold(k, key) {
+		return "", false
+	}
+	return v, true
 }
 
 func splitConfigKV(line string) (key, value string, ok bool) {

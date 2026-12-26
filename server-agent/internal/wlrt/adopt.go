@@ -9,6 +9,10 @@ import (
 	"sort"
 )
 
+// labelContainer is the label naming the definition (or per-user instance)
+// id of a container the runtime created.
+const labelContainer = "op.workload.container"
+
 // adopted is a labelled container that matches the document and runs.
 type adopted struct {
 	hash  string
@@ -71,33 +75,40 @@ func adoptPipeline(ctx context.Context, d dockerAPI, want map[string]string, gra
 		}
 	}
 	for _, s := range stale {
-		// A force remove, no graceful stop: a stale container belongs to no
-		// current spec, and a 10 s grace per container would hold every
-		// start behind a long sweep. One with volumes is the exception: its
-		// files must be complete when the next start stages them.
-		if graceful[definitionOf(s.Labels["op.workload.container"])] {
-			// It may have been frozen for a snapshot when the agent died:
-			// thawed first (an unpause of a running container is no error).
-			_ = d.Unpause(ctx, s.ID)
-			if !stopOrKill(ctx, d, s.ID) {
-				continue // the next start's sweep of that id retries
-			}
-		}
-		if err := d.Remove(ctx, s.ID); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
-			continue // the next start's sweep of that id retries
-		}
-		id := s.Labels["op.workload.container"]
-		if _, kept := res.adopted[id]; id != "" && !kept {
-			_ = d.RemoveNetwork(ctx, docker.NetworkPrefix+id) // gone or still in use: both fine
-		}
+		res.removeStale(ctx, d, graceful, s)
 	}
 	return res
+}
+
+// removeStale removes the stale container s and, unless a container of its
+// id was adopted, its network. A failure leaves both: the next start's
+// sweep of that id retries.
+func (res *adoptResult) removeStale(ctx context.Context, d dockerAPI, graceful map[string]bool, s docker.ContainerSummary) {
+	// A force remove, no graceful stop: a stale container belongs to no
+	// current spec, and a 10 s grace per container would hold every
+	// start behind a long sweep. One with volumes is the exception: its
+	// files must be complete when the next start stages them.
+	if graceful[definitionOf(s.Labels[labelContainer])] {
+		// It may have been frozen for a snapshot when the agent died:
+		// thawed first (an unpause of a running container is no error).
+		_ = d.Unpause(ctx, s.ID)
+		if !stopOrKill(ctx, d, s.ID) {
+			return // the next start's sweep of that id retries
+		}
+	}
+	if err := d.Remove(ctx, s.ID); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
+		return // the next start's sweep of that id retries
+	}
+	id := s.Labels[labelContainer]
+	if _, kept := res.adopted[id]; id != "" && !kept {
+		_ = d.RemoveNetwork(ctx, docker.NetworkPrefix+id) // gone or still in use: both fine
+	}
 }
 
 // tryAdopt adopts s when it is the first running container for a wanted id
 // with the wanted spec hash; false leaves it stale.
 func (res *adoptResult) tryAdopt(ctx context.Context, d dockerAPI, want map[string]string, s docker.ContainerSummary) bool {
-	id, hash := s.Labels["op.workload.container"], s.Labels["op.workload.spec"]
+	id, hash := s.Labels[labelContainer], s.Labels["op.workload.spec"]
 	if _, dup := res.adopted[id]; id == "" || hash == "" || want[id] != hash || dup {
 		return false
 	}

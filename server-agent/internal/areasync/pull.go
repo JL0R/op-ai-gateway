@@ -339,27 +339,40 @@ func (c *Copy) applyPut(ctx context.Context, p string) error {
 		return nil
 	}
 	if l != nil {
-		if l.Type == areaclient.TypeDir && r.Type == areaclient.TypeDir {
-			c.adopt(p, r, l)
-			c.lockDir(p)
-			delete(c.skippedPaths, p)
+		var done bool
+		if l, done = c.putOverLocal(p, r, l); done {
 			return nil
-		}
-		b, hasBase := c.index[p]
-		if !c.spec.ReadOnly && (!hasBase || localChanged(l, &b)) {
-			if c.sameContent(p, l, r) {
-				c.adopt(p, r, l)
-				delete(c.skippedPaths, p)
-				return nil
-			}
-			if err := c.moveAside(p, l); err != nil {
-				c.skip(p)
-				return nil
-			}
-			l = nil
 		}
 	}
 	return c.materialize(ctx, p, r, l)
+}
+
+// putOverLocal settles the local l at p before the remote node r is put
+// there: a directory where a directory goes, or a changed local path with
+// the remote content, is adopted (done); a changed local path that differs
+// is moved aside (nil is left in the way), and skipped when that fails
+// (done). Any other local path is returned as it is.
+func (c *Copy) putOverLocal(p string, r areaclient.Node, l *localNode) (*localNode, bool) {
+	if l.Type == areaclient.TypeDir && r.Type == areaclient.TypeDir {
+		c.adopt(p, r, l)
+		c.lockDir(p)
+		delete(c.skippedPaths, p)
+		return nil, true
+	}
+	b, hasBase := c.index[p]
+	if !c.spec.ReadOnly && (!hasBase || localChanged(l, &b)) {
+		if c.sameContent(p, l, r) {
+			c.adopt(p, r, l)
+			delete(c.skippedPaths, p)
+			return nil, true
+		}
+		if err := c.moveAside(p, l); err != nil {
+			c.skip(p)
+			return nil, true
+		}
+		return nil, false
+	}
+	return l, false
 }
 
 // moveAside moves the local p out of the way of the incoming version: it

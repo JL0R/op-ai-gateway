@@ -186,15 +186,8 @@ func sameLocal(n, snap *localNode) bool {
 // conflict copy.
 func (c *Copy) replace(p, rel string, l *localNode, tmp string) error {
 	if l != nil && l.Type == areaclient.TypeDir {
-		if err := c.work.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			if c.spec.ReadOnly {
-				err = c.removeAllRel(rel)
-			} else {
-				err = c.moveAside(p, l)
-			}
-			if err != nil {
-				return err
-			}
+		if err := c.clearLocalDir(p, rel, l); err != nil {
+			return err
 		}
 		l = nil
 	}
@@ -211,6 +204,20 @@ func (c *Copy) replace(p, rel string, l *localNode, tmp string) error {
 	return err
 }
 
+// clearLocalDir removes the local directory l at rel, the area path p, when
+// it is empty (or gone); otherwise a read-only copy removes it with its
+// entries and a writable one moves it aside.
+func (c *Copy) clearLocalDir(p, rel string, l *localNode) error {
+	err := c.work.Remove(rel)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if c.spec.ReadOnly {
+		return c.removeAllRel(rel)
+	}
+	return c.moveAside(p, l)
+}
+
 // testHookBeforePlace, set by tests, runs before a staged version (tmp, ""
 // for a directory) is placed at p.
 var testHookBeforePlace func(p, tmp string)
@@ -218,29 +225,38 @@ var testHookBeforePlace func(p, tmp string)
 func (c *Copy) placeAside(p, rel string, l *localNode, tmp string) error {
 	snap := l
 	for range maxPlaceAttempts {
-		if tmp == "" {
-			if fi, err := c.work.Lstat(rel); err == nil && fi.IsDir() {
-				return nil // a directory appeared: it is the one wanted
-			}
+		if tmp == "" && c.isDirRel(rel) {
+			return nil // a directory appeared: it is the one wanted
 		}
 		if err := c.setAside(p, rel, snap, false); err != nil {
 			return err
 		}
 		snap = nil // anything at rel from now on appeared during the apply
-		var err error
-		if tmp == "" {
-			if err = c.work.Mkdir(rel, 0o755); err == nil {
-				c.own(rel)
-				c.markDirty(filepath.Dir(rel))
-			}
-		} else {
-			err = c.placeNoReplace(tmp, rel)
-		}
-		if !errors.Is(err, fs.ErrExist) {
+		if err := c.placeOnce(rel, tmp); !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 	}
 	return errBusy
+}
+
+// isDirRel reports whether a directory is at rel.
+func (c *Copy) isDirRel(rel string) bool {
+	fi, err := c.work.Lstat(rel)
+	return err == nil && fi.IsDir()
+}
+
+// placeOnce puts the staged tmp (or, with tmp "", a new directory) at rel
+// without replacing anything there: that is fs.ErrExist.
+func (c *Copy) placeOnce(rel, tmp string) error {
+	if tmp != "" {
+		return c.placeNoReplace(tmp, rel)
+	}
+	err := c.work.Mkdir(rel, 0o755)
+	if err == nil {
+		c.own(rel)
+		c.markDirty(filepath.Dir(rel))
+	}
+	return err
 }
 
 // placeNoReplace renames from to to (os.Root names) without replacing an
@@ -321,19 +337,24 @@ func (c *Copy) sweepLeftovers() {
 	}, nil)
 	defer c.relockDirs()
 	for _, name := range leftovers {
-		rel, dir := filepath.FromSlash(name), parentOf("/"+name)
-		c.unlockDir(dir)
-		orig, isAside := asideOrigin(filepath.Base(rel))
-		if !isAside || c.spec.ReadOnly {
-			if n, err := c.localRel(rel); err == nil && (isAside || n == nil || n.Type != areaclient.TypeDir) {
-				_ = c.removeAllRel(rel)
-			}
-			continue
-		}
-		p := joinPath(dir, orig)
-		if _, ok := hostRel(p); orig == "" || !ok {
-			p = joinPath(dir, "recovered")
-		}
-		c.keepAsConflict(rel, p)
+		c.sweepLeftover(name)
 	}
+}
+
+// sweepLeftover clears one crash leftover, the tree name name.
+func (c *Copy) sweepLeftover(name string) {
+	rel, dir := filepath.FromSlash(name), parentOf("/"+name)
+	c.unlockDir(dir)
+	orig, isAside := asideOrigin(filepath.Base(rel))
+	if !isAside || c.spec.ReadOnly {
+		if n, err := c.localRel(rel); err == nil && (isAside || n == nil || n.Type != areaclient.TypeDir) {
+			_ = c.removeAllRel(rel)
+		}
+		return
+	}
+	p := joinPath(dir, orig)
+	if _, ok := hostRel(p); orig == "" || !ok {
+		p = joinPath(dir, "recovered")
+	}
+	c.keepAsConflict(rel, p)
 }

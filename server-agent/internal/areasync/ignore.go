@@ -140,16 +140,7 @@ func (ig *ignorer) ignored(p string, isDir bool) bool {
 func globSegs(pat, segs []string) bool {
 	for len(pat) > 0 {
 		if pat[0] == "**" {
-			rest := pat[1:]
-			if len(rest) == 0 {
-				return len(segs) > 0 // a trailing "**" matches everything below
-			}
-			for i := 0; i <= len(segs); i++ {
-				if globSegs(rest, segs[i:]) {
-					return true
-				}
-			}
-			return false
+			return globAnySegs(pat[1:], segs)
 		}
 		if len(segs) == 0 {
 			return false
@@ -160,4 +151,18 @@ func globSegs(pat, segs []string) bool {
 		pat, segs = pat[1:], segs[1:]
 	}
 	return len(segs) == 0
+}
+
+// globAnySegs matches segs against a "**" segment followed by rest: rest
+// matches segs with any number of leading segments dropped.
+func globAnySegs(rest, segs []string) bool {
+	if len(rest) == 0 {
+		return len(segs) > 0 // a trailing "**" matches everything below
+	}
+	for i := 0; i <= len(segs); i++ {
+		if globSegs(rest, segs[i:]) {
+			return true
+		}
+	}
+	return false
 }

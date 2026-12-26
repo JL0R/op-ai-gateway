@@ -585,14 +585,12 @@ func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) 
 	}
 	paused := false
 	if v.pause {
-		if err := d.Pause(ctx, id); err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			slog.Warn("workload: a volume's container could not be paused; its snapshot may be torn", "instance", ia.iid, "volume", v.name, "code", codeVolumePauseFailed)
+		var ok bool
+		if paused, ok = pauseForSnapshot(ctx, d, ia, v, id); !ok {
+			return
+		}
+		if !paused {
 			problem = codeVolumePauseFailed
-		} else {
-			paused = true
 		}
 	}
 	err := v.stage()
@@ -610,6 +608,26 @@ func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) 
 		return
 	}
 	v.setProblem(problem)
+	pushVolumeSnapshot(ctx, ia, v, cp, paused)
+}
+
+// pauseForSnapshot pauses container id for v's snapshot: paused reports
+// that it is paused; ok is false when ctx ended. A container that could not
+// be paused is logged, and the snapshot goes on torn.
+func pauseForSnapshot(ctx context.Context, d dockerAPI, ia *instanceAreas, v *volumeCopy, id string) (paused, ok bool) {
+	if err := d.Pause(ctx, id); err != nil {
+		if ctx.Err() != nil {
+			return false, false
+		}
+		slog.Warn("workload: a volume's container could not be paused; its snapshot may be torn", "instance", ia.iid, "volume", v.name, "code", codeVolumePauseFailed)
+		return false, true
+	}
+	return true, true
+}
+
+// pushVolumeSnapshot pushes v's staged copy cp and marks a snapshot (paused
+// or torn) when something was pushed or an earlier mark is due.
+func pushVolumeSnapshot(ctx context.Context, ia *instanceAreas, v *volumeCopy, cp *areasync.Copy, paused bool) {
 	res, err := cp.Push(ctx)
 	// The marker written at the open stays while the copy runs, so a crash
 	// of the agent or the host keeps what was written after this push too;
@@ -995,25 +1013,38 @@ func (m *mirror) prune() {
 		if err != nil || name == "." {
 			return nil
 		}
-		if m.isKept(name) {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !m.seen[name] {
+		remove, step := m.pruneVisit(name, d)
+		if remove {
 			gone = append(gone, name)
-			if d.IsDir() {
-				return fs.SkipDir
-			}
 		}
-		return nil
+		return step
 	})
 	for _, name := range gone {
 		if err := m.dst.RemoveAll(name); err != nil {
 			m.keep(fmt.Errorf("wlrt: remove a staged entry: %w", err))
 		}
 	}
+}
+
+// pruneVisit decides over the staged entry name: a kept one stays, with
+// everything below it; one the mirror did not see is removed (nothing below
+// it is visited). step is the walk's answer.
+func (m *mirror) pruneVisit(name string, d fs.DirEntry) (remove bool, step error) {
+	if m.isKept(name) {
+		return false, skipBelow(d)
+	}
+	if m.seen[name] {
+		return false, nil
+	}
+	return true, skipBelow(d)
+}
+
+// skipBelow is fs.SkipDir for a directory: its entries are not visited.
+func skipBelow(d fs.DirEntry) error {
+	if d.IsDir() {
+		return fs.SkipDir
+	}
+	return nil
 }
 
 // volumeStop stops, as a crash with reason, the container whose volume

@@ -91,27 +91,12 @@ func (c *Copy) pushLocked(ctx context.Context) (res PushResult, pending int, err
 			return res, pending, err
 		}
 		c.loadIgnorer()
-		loc, changed, err := c.scanChanges()
+		loc, changed, err := c.scanSettled(ctx)
 		if err != nil {
 			return res, pending, err
 		}
-		if both := c.bothChanged(changed); len(both) > 0 {
-			if err := c.applyRemote(ctx, both); err != nil {
-				return res, pending, err
-			}
-			if loc, changed, err = c.scanChanges(); err != nil {
-				return res, pending, err
-			}
-		}
 		var pushable []string
-		pending = 0
-		for _, p := range changed {
-			if c.isRemoteChanged(p) {
-				pending++ // could not be settled (skipped): it stays local
-				continue
-			}
-			pushable = append(pushable, p)
-		}
+		pushable, pending = c.splitPushable(changed)
 		n, skipped, raced, err := c.pushChanges(ctx, loc, pushable)
 		res.Pushed += n
 		pending += skipped
@@ -120,6 +105,36 @@ func (c *Copy) pushLocked(ctx context.Context) (res PushResult, pending int, err
 		}
 	}
 	return res, pending, errStale
+}
+
+// scanSettled scans the local changes; when the area changed some of them
+// too, it applies the area's side of those first and scans again.
+func (c *Copy) scanSettled(ctx context.Context) (map[string]*localNode, []string, error) {
+	loc, changed, err := c.scanChanges()
+	if err != nil {
+		return nil, nil, err
+	}
+	if both := c.bothChanged(changed); len(both) > 0 {
+		if err := c.applyRemote(ctx, both); err != nil {
+			return nil, nil, err
+		}
+		return c.scanChanges()
+	}
+	return loc, changed, nil
+}
+
+// splitPushable splits changed into the paths a push takes and the number
+// of those the area changed too, which could not be settled (skipped) and
+// stay local.
+func (c *Copy) splitPushable(changed []string) (pushable []string, pending int) {
+	for _, p := range changed {
+		if c.isRemoteChanged(p) {
+			pending++ // could not be settled (skipped): it stays local
+			continue
+		}
+		pushable = append(pushable, p)
+	}
+	return pushable, pending
 }
 
 // scanChanges scans the working tree and returns it with the paths changed
@@ -198,12 +213,18 @@ func (c *Copy) scan() (*scanResult, error) {
 		sc.unreadable["/"+name] = true
 		sc.unsyncable++
 	})
+	sc.dropIgnoredOnlyDirs(c.index, ignoredIn, kept)
+	return sc, err
+}
+
+// dropIgnoredOnlyDirs leaves out every new directory (not in index) that
+// holds an ignored entry (ignoredIn) and nothing synced below it (kept).
+func (sc *scanResult) dropIgnoredOnlyDirs(index map[string]indexEntry, ignoredIn, kept map[string]bool) {
 	for p, n := range sc.nodes {
-		if _, synced := c.index[p]; !synced && n.Type == areaclient.TypeDir && ignoredIn[p] && !kept[p] {
+		if _, synced := index[p]; !synced && n.Type == areaclient.TypeDir && ignoredIn[p] && !kept[p] {
 			delete(sc.nodes, p)
 		}
 	}
-	return sc, err
 }
 
 // localChanges returns the paths whose local state differs from their base,
@@ -285,6 +306,35 @@ func (c *Copy) pushChanges(ctx context.Context, loc map[string]*localNode, paths
 // back while the area keeps something below it that this push does not
 // delete; the directory is made again locally so the copy converges.
 func (c *Copy) planPush(loc map[string]*localNode, paths []string) (ops []*pushOp, skipped int) {
+	survivor := c.survivorDirs(loc, paths)
+	var puts, dels []*pushOp
+	planned, blocked := map[string]bool{}, map[string]bool{}
+	for _, p := range paths {
+		l := loc[p]
+		if l == nil {
+			b := c.index[p]
+			if b.Type == areaclient.TypeDir && survivor[p] {
+				_ = c.restoreDir(p)
+				continue
+			}
+			dels = append(dels, &pushOp{path: p, base: b.VersionID})
+			continue
+		}
+		more, ok := c.planPut(p, l, loc, planned, blocked)
+		if !ok {
+			skipped++
+			continue
+		}
+		puts = append(puts, more...)
+	}
+	slices.Reverse(dels)
+	return append(puts, dels...), skipped
+}
+
+// survivorDirs returns the directories with a remote node below them that
+// stays: one the push of paths (a nil loc entry is a delete) does not
+// delete.
+func (c *Copy) survivorDirs(loc map[string]*localNode, paths []string) map[string]bool {
 	deleting := map[string]bool{}
 	for _, p := range paths {
 		if loc[p] == nil {
@@ -299,38 +349,27 @@ func (c *Copy) planPush(loc map[string]*localNode, paths []string) (ops []*pushO
 			}
 		}
 	}
-	var puts, dels []*pushOp
-	planned, blocked := map[string]bool{}, map[string]bool{}
-	for _, p := range paths {
-		l := loc[p]
-		if l == nil {
-			b := c.index[p]
-			if b.Type == areaclient.TypeDir && survivor[p] {
-				_ = c.restoreDir(p)
-				continue
-			}
-			dels = append(dels, &pushOp{path: p, base: b.VersionID})
-			continue
-		}
-		parents, ok := c.missingParents(p, loc, planned, blocked)
-		if !ok {
-			blocked[p] = true
-			skipped++
-			continue
-		}
-		puts = append(puts, parents...)
-		for _, op := range parents {
-			planned[op.path] = true
-		}
-		base := ""
-		if n, ok := c.tree.Nodes[p]; ok {
-			base = n.VersionID
-		}
-		puts = append(puts, &pushOp{path: p, base: base, node: l})
-		planned[p] = true
+	return survivor
+}
+
+// planPut returns the put of the local l at p after the puts of its missing
+// parents, and marks them planned. ok is false when the put waits (p is
+// marked blocked).
+func (c *Copy) planPut(p string, l *localNode, loc map[string]*localNode, planned, blocked map[string]bool) ([]*pushOp, bool) {
+	parents, ok := c.missingParents(p, loc, planned, blocked)
+	if !ok {
+		blocked[p] = true
+		return nil, false
 	}
-	slices.Reverse(dels)
-	return append(puts, dels...), skipped
+	for _, op := range parents {
+		planned[op.path] = true
+	}
+	base := ""
+	if n, ok := c.tree.Nodes[p]; ok {
+		base = n.VersionID
+	}
+	planned[p] = true
+	return append(parents, &pushOp{path: p, base: base, node: l}), true
 }
 
 // missingParents returns the puts of the ancestors of p that neither the
@@ -381,7 +420,29 @@ func (c *Copy) restoreDir(p string) error {
 // storage server lacks. A file that changed while it was read is dropped
 // from ops (skipped counts it).
 func (c *Copy) uploadChunks(ctx context.Context, ops []*pushOp) (_ []*pushOp, skipped int, _ error) {
-	var all []string
+	ops, all, skipped := c.chunkOps(ops)
+	if len(all) == 0 {
+		return ops, skipped, nil
+	}
+	var missing []string
+	if err := c.do(ctx, func(cl *areaclient.Client) (err error) {
+		missing, err = cl.Missing(ctx, all)
+		return err
+	}); err != nil {
+		return nil, skipped, err
+	}
+	need := map[string]bool{}
+	for _, id := range missing {
+		need[id] = true
+	}
+	ops, n, err := c.uploadMissing(ctx, ops, need)
+	return ops, skipped + n, err
+}
+
+// chunkOps chunks the files among ops and returns the ops kept, every
+// chunk id once, and how many files were dropped (skipped) because they
+// could not be read.
+func (c *Copy) chunkOps(ops []*pushOp) (_ []*pushOp, all []string, skipped int) {
 	seen := map[string]bool{}
 	kept := ops[:0]
 	for _, op := range ops {
@@ -402,35 +463,18 @@ func (c *Copy) uploadChunks(ctx context.Context, ops []*pushOp) (_ []*pushOp, sk
 		}
 		kept = append(kept, op)
 	}
-	ops = kept
-	if len(all) == 0 {
-		return ops, skipped, nil
-	}
-	var missing []string
-	if err := c.do(ctx, func(cl *areaclient.Client) (err error) {
-		missing, err = cl.Missing(ctx, all)
-		return err
-	}); err != nil {
-		return nil, skipped, err
-	}
-	need := map[string]bool{}
-	for _, id := range missing {
-		need[id] = true
-	}
+	return kept, all, skipped
+}
+
+// uploadMissing reads the files among ops again and uploads the chunks of
+// need, which the storage server lacks. A file that changed or cannot be
+// read is dropped (skipped counts it); a storage failure fails the upload.
+func (c *Copy) uploadMissing(ctx context.Context, ops []*pushOp, need map[string]bool) (_ []*pushOp, skipped int, _ error) {
 	up := uploader{c: c, ctx: ctx}
-	kept = ops[:0]
+	kept := ops[:0]
 	for _, op := range ops {
 		if op.node != nil && op.node.Type == areaclient.TypeFile && hasAny(op.ids, need) {
-			ids, _, err := c.chunkLocal(op.path, op.node, func(id string, plain []byte) error {
-				if !need[id] {
-					return nil
-				}
-				delete(need, id)
-				return up.add(id, plain)
-			})
-			if err == nil && !slices.Equal(ids, op.ids) {
-				err = errChanged
-			}
+			err := c.uploadFile(op, need, &up)
 			if isStorage(err) && !errors.Is(err, errChanged) {
 				return nil, skipped, err
 			}
@@ -443,6 +487,23 @@ func (c *Copy) uploadChunks(ctx context.Context, ops []*pushOp) (_ []*pushOp, sk
 		kept = append(kept, op)
 	}
 	return kept, skipped, up.flush()
+}
+
+// uploadFile reads the file of op again and adds every chunk of need to up
+// (once: it leaves need). A file whose chunks differ from op's is
+// errChanged.
+func (c *Copy) uploadFile(op *pushOp, need map[string]bool, up *uploader) error {
+	ids, _, err := c.chunkLocal(op.path, op.node, func(id string, plain []byte) error {
+		if !need[id] {
+			return nil
+		}
+		delete(need, id)
+		return up.add(id, plain)
+	})
+	if err == nil && !slices.Equal(ids, op.ids) {
+		err = errChanged
+	}
+	return err
 }
 
 func hasAny(ids []string, set map[string]bool) bool {
