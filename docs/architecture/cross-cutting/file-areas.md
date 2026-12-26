@@ -116,7 +116,10 @@ group first and soft-deletes its area after it; a failure between the two leaves
 catches ([§10](#10-deletion-and-purge)). A **project group** (`owner_kind` `project`) is created by a writer or
 the owner of the project (`POST /api/portal/chat-groups` with `project_id`, listed with `?project_id=`); it
 holds chats of the project that the caller may see, and its area is **project-wide**: every member reaches it
-by role, whatever chats the group holds ([§14](#14-file-projects)).
+by role, whatever chats the group holds ([§14](#14-file-projects)). A reader's create, rename, membership change
+or delete of a project group is `403 portal.principal_forbidden`. A chat removed from a group keeps, in an agent
+session already running for it, the key and the working copy of that group area until the session ends: the keys
+are minted at the session start and revoked at its end, and the chat's next session no longer gets the group root.
 
 **Project chats** belong to a file project; their access rules, turn lock and read-along are in
 [§14](#14-file-projects).
@@ -599,7 +602,9 @@ Deletion is found by an **orphan sweep**, not by hooks in chat, group and user d
 it also catches cascades. Each pass of the files loop soft-deletes the live areas whose owner or scope no longer
 exists: a user's areas when the user or the chat or group is gone; a project's areas when the project is
 soft-deleted (or gone) or its chat or group is; a session's state area when the session row is gone, has no chat,
-or its chat is gone; a workload volume area when its container is deleted, or, for a per-user volume
+or its chat is gone, or the session ended (or failed) and its area-key hold settled, so it holds no area secrets
+any more (a live or recovering session, and an ended one whose keys are still held, keep it); a workload volume
+area when its container is deleted, or, for a per-user volume
 (`<container id>/<user id>`), when its user is (one container read and one user read per area; switching the
 container's type or identity mode orphans nothing). Deleting a chat group through the API soft-deletes its area at
 once. A failed read is an error,
@@ -615,6 +620,11 @@ deletes the row and pushes the document. A failing purge keeps the row, and the 
 area and returns the errors together. The purged area answers `410 area.purged` until it leaves the document,
 and its in-memory cache on the gateway is dropped.
 
+A **file project** soft-deleted for 7 days is hard-deleted by the same pass, with its project chat groups (they
+name no foreign key); the store's cascades drop its members, invites and chats, and with the chats their agent
+sessions, so the next pass finds those sessions' state areas orphaned. A failure on one project leaves it for the
+next pass. The project's own areas went the soft-delete way when the project was soft-deleted.
+
 ## 11. Captures
 
 Payload capture ([ADR-008](../09-architecture-decisions.md#adr-008--payload-capture-opt-in-encrypted-or-volatile-redacted),
@@ -626,7 +636,11 @@ admin-readable store, so portal chats must never be captured
 global switch, the token's flag or `capture_override`.
 
 **Who is `PortalChat`.** The caller is a **portal session**, or an **agent run token of a session started from the
-portal** (the run token resolves to its parent token with the mark set from the session's origin). The marker
+portal** (the run token resolves to its parent token with the mark set from the session's origin), or the run token
+of any agent session (ACP or task) whose instance may carry working copies of file areas: the session is bound to
+a chat, the gateway keeps file areas and its workload server declares `area_sync`. Its model reads those files, so
+a capture would copy them into the admin-readable store; the check errs on the side of "carries" (the files
+module may be switched off after the instance opened its copies). The marker
 is a privacy flag only: it grants nothing, no authorisation check reads it, and it is never stored on a token
 record. The same rule holds on every path where the gateway calls itself for a portal user:
 
@@ -771,7 +785,14 @@ then user id) becomes owner; with no writer the project is soft-deleted. The own
 ([§10](#10-deletion-and-purge)). A change of a member's access ends that member's agent sessions in the project
 (`member_removed` after a removal, a leave or the project's deletion, for every member; `role_changed` after any
 role change, an heir of a leaving owner included, [Agent Workloads §10.1](agent-workloads.md#101-area-working-copies)), so the
-keys minted with the old access are revoked by the normal stop.
+keys minted with the old access are revoked by the normal stop. Because a failed session lookup or a gateway
+restart can miss that hook, the agent hub also re-checks every 60 s which active sessions bound to a project chat
+lost their access: `member_removed` when the user may not read the chat any more (no member of the live project,
+or the project is gone), `role_changed` when the user is a reader while the session still holds a writable key of
+one of the project's areas; a failed check ends nothing. **Disabling a user** runs the owner-leaves succession for
+every live project the user owns, next to the group owner succession: the longest-standing writer takes it over,
+or a project without a writer is soft-deleted; enabling the user again restores no ownership. A deleted project
+is hard-deleted after the 7-day window ([§10](#10-deletion-and-purge)).
 
 **Project chats.** A chat belongs to a project through `chats.project_id`, with `shared` and `creator_user_id`
 ([migration 165](../reference/data-model.md#4-migration-history-168-migrations)); `user_id` stays the creator. A
@@ -788,6 +809,11 @@ writer or the owner starts one, private or shared (a reader is `403 portal.princ
   JSON key's case); the chat's run-as token is used only on the creator's turns. **Tool approvals** of a turn are
   its writer's; another writer or a reader answering is `403`, and another writer's new message denies a
   waiting approval rather than leaving the chat blocked.
+- **"Always allow" is each member's own.** A project chat keeps, server-owned, the members who allowed its tools
+  (`settings.tools_always_allow_users`); a turn auto-approves only when its member is in that set. A member's send,
+  save or approval answer that names `tools_always_allow` adds or removes that member only (a project save without
+  it removes the saver), any submitted set is dropped and the chat-wide flag is never stored; one member's allow
+  never runs another member's calls unasked. A personal chat keeps the chat-wide `tools_always_allow`.
 - **One turn at a time.** The run registry is keyed by chat id, so a second member's run in the same chat is
   refused (`409`) until the first ends.
 - **No lost saves.** Every `PUT` of a shared chat needs `base_updated_at`, the `updated_at` the caller loaded;
@@ -969,8 +995,8 @@ restart used to drop every instance and end its sessions `instance_lost`
 gets, per session, a **hidden, exclusive area**: `owner_kind` `session`, owner id the session id, scope `state`,
 display name "Agent state". It has **no root**: no tool, panel, listing or member ever sees it (the sync chip
 shows it only while it has a problem). It is mounted at exactly `state_dir`, synced `interval` every 30 s plus a
-final push, carries no snapshot marks, counts against the user's quota, and is soft-deleted with the session's
-chat by the sweep. The mount policy ([ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself))
+final push, carries no snapshot marks, counts against the user's quota, and is soft-deleted by the sweep with the
+session's chat, or once the session ended and its area keys were revoked ([§10](#10-deletion-and-purge)). The mount policy ([ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself))
 still refuses every mount that is not a directory the ServerAgent created under `workload_areas_dir`; the state
 area's source may mount at exactly its `state_dir`.
 

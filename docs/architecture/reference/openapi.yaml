@@ -2327,7 +2327,10 @@ paths:
       (below), including the retention keep_last_audio of the audio answer
       lifecycle (ADR-071); settings.mcp_server_ids (the chat's MCP server
       selection, empty means no tools) and settings.tools_always_allow
-      (server-owned: a run start that omits it keeps the stored value) drive
+      (server-owned: a run start that omits it keeps the stored value; in a
+      project chat it is each member's own, kept server-side as
+      settings.tools_always_allow_users, and a member's value adds or removes
+      only that member) drive
       the backend tool loop (ADR-172), and the listing reports pending_approval
       for a chat whose last tool round waits for an answer; PUT is refused with 409 portal.chat_run_active while
       a run is active for the chat. The audio of a stored answer is removed
@@ -2452,7 +2455,8 @@ paths:
         call_id must be one of the chat's waiting tool calls (the last round
         stored with pending_approval); a waiting call without a decision counts
         as denied, and a denied call is answered with the tool error
-        denied_by_user. always_allow_chat sets the chat's tools_always_allow.
+        denied_by_user. always_allow_chat sets the chat's tools_always_allow
+        (in a project chat the answering member's entry only).
         The continuation runs as the answering caller: a bearer token allows
         only calls on servers in its own MCP set (an allowed call outside it
         is refused unknown_tool).

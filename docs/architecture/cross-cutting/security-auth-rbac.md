@@ -1683,7 +1683,9 @@ canonicalizes header casing:
 
 **Portal chats are never captured** ([ADR-183](../09-architecture-decisions.md#adr-183--portal-chats-are-never-captured)).
 `capturingEnabled` refuses a `PortalChat` principal first, whatever the token flag, the override or the global
-switch say: a portal session, and the run token of an agent session started from the portal. Bearer and API-token
+switch say: a portal session, the run token of an agent session started from the portal, and the run token of an
+agent session bound to a chat whose workload server syncs file areas (`area_sync`), since its model reads files an
+admin was never given. Bearer and API-token
 callers of the same endpoints, and service tokens, keep their capture rules. The loopback header
 `X-OP-Portal-Chat` counts only with the internal secret and is blanked by nginx. The per-user chat
 `log_communication` option is ignored (reset by migration 161). Usage metadata is still recorded

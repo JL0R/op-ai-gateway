@@ -1176,7 +1176,11 @@ model.
   the plain text run (`ListTools` is not even asked). `settings.tools_always_allow` is the chat's
   "always allow" (off by default). Both are omitted when unset, so a chat without tools keeps its bytes.
   The always-allow is **server-owned**: a send whose settings omit it keeps the stored value, and only
-  an explicit value in the settings or an approval answer's `always_allow_chat` changes it.
+  an explicit value in the settings or an approval answer's `always_allow_chat` changes it. In a **project
+  chat** it is each member's own: the chat keeps the members who allowed it in
+  `settings.tools_always_allow_users`, a member's value adds or removes that member only (a submitted set is
+  dropped, the chat-wide flag is never stored), and a turn auto-approves only for a member in the set
+  ([File Areas §14](file-areas.md#14-file-projects)).
 - **The token says which servers a caller may use.** The run's principal (`chatPrincipal`) depends on
   who started the run (or answered its approvals):
 
@@ -1237,7 +1241,8 @@ model.
 ### 16.3 Approval
 
 - A call needs approval when its server's `approval` is `required` and the chat's
-  `tools_always_allow` is off (`needsApproval`). Built-in servers default to `auto`, container servers
+  `tools_always_allow` is off, in a project chat when the turn's member is not in
+  `tools_always_allow_users` (`needsApproval`). Built-in servers default to `auto`, container servers
   to `required`.
 - **Waiting is not a run.** A round with such calls first runs its `auto` calls, then stores the round
   with `pending_approval: [ids]`, and the run ends with the terminal status `awaiting_approval` (also
@@ -1249,7 +1254,7 @@ model.
   otherwise, also when a named id does not wait), reserves a run with the normal limits (409
   `portal.chat_run_active`, 429 `portal.chat_run_limit`) and claims the ids in one document write
   (the round loses `pending_approval`, its status turns `pending`; `always_allow_chat` stores
-  `tools_always_allow`). A waiting call without a decision counts as denied. Of two racing answers one
+  `tools_always_allow`, in a project chat the answering member's entry). A waiting call without a decision counts as denied. Of two racing answers one
   gets `201 {run_id, chat_id, status}`, the other 409 `chat.no_pending_approval`.
 - The **continuation run** runs the allowed calls, answers the denied ones with the tool error
   `denied_by_user` (outcome `tool_error`), and continues the loop with the answer's earlier calls

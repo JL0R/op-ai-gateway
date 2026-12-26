@@ -18569,8 +18569,9 @@ and only metadata is visible.
 **Decision:**
 
 - **`PortalChat` principal.** `capturingEnabled` returns false for it before it reads the global switch, the
-  token flag or the override. The caller is a portal session, or an agent run token of a session started from
-  the portal. The rule is the same for chat-run loopback turns, live transcription, voice chat and the MCP
+  token flag or the override. The caller is a portal session, an agent run token of a session started from
+  the portal, or the run token of an agent session bound to a chat on a workload server with `area_sync` (its
+  instance may carry working copies of file areas the admin was never given). The rule is the same for chat-run loopback turns, live transcription, voice chat and the MCP
   image relay. The marker grants nothing and is never stored on a token. Portal chat means the portal chat
   endpoints with a session caller: a cookie session calling `/v1/chat/completions` directly is not marked and
   is captured under `capture_override` (the portal UI never makes that call).
@@ -18584,7 +18585,8 @@ and only metadata is visible.
 **Consequence:** new portal chats are not captured, and no setting brings that back; captures stored before
 the upgrade stay readable until capture retention (`capture_retention_days`) expires them. Support
 cases that relied on capturing a portal chat must use an API token. An agent started by an API token (not the
-portal) is API traffic and stays capturable.
+portal) is API traffic and stays capturable, unless it is bound to a chat and its workload server syncs file
+areas: then its model reads files, and it is never captured either.
 
 **Rejected:** a per-user opt-in that defaults to off (an admin could ask a user to turn it on, and a file tool
 would then leak), exempting only the file tools' rounds (the model's answer repeats the content), and
