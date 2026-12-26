@@ -1056,13 +1056,24 @@ sync state shows `volume.stage_failed`. Other codes: `volume.pre_snapshot_failed
 
 **Stop.** The loops stop, `docker stop`, the final push, an auto mark `clean`, release, remove.
 
+**Never adopted.** After an agent restart a container with volumes is **not adopted**: the restarted agent holds
+no lease for it, so it unpauses it (a snapshot may have left it paused), stops it and removes it, and the next start
+acquires the lease and opens the working copy again. A container that crashed while its copies' final push is
+still pending is reported `stopping` (not `crashed`) until the copies are closed, so the gateway's instance-lost
+hook does not break the lease of a push in flight.
+
 **A lost lease is never taken back.** When the renewals fail for the whole TTL the run's epoch is gone: the
 container stops with reason `volume_lease_lost` (counted as a crash, so the backoff may restart it) and the
 working copy is **kept** and continues from the working tree at the next start.
 
 **Retained copies.** A volume whose final push could not be made (lease lost, grace over, given up for a new
-instance key) leaves a marker `.opvol-retained` **only when the copy really holds changes the area lacks** (a stage
-brought something new, `work/` has unpushed changes, or the stage failed). The copy is then kept past the grace
+instance key, a final push that failed at an agent shutdown) leaves a marker `.opvol-retained` **only when the copy
+really holds changes the area lacks** (a stage brought something new, `work/` has unpushed changes, or the stage
+failed). So that a **crash** of the agent or the host leaves it too, the snapshot loop writes or refreshes the
+marker whenever an interval push leaves local changes pending or a stage fails, and removes it after a clean push
+with nothing pending; the marker is written to a temporary file, synced, renamed and its directory synced. Changes
+made after the last interval push are not covered by that marker (they are unprotected against a crash of a
+per-user, moved or deleted instance, whose directory goes after the 1 h grace). The copy is then kept past the grace
 period as long as the definition and its area stay in the workload document, and the next start (or another
 instance key of the same definition with the same area) moves it over and pushes it. Retention is **bounded**:
 the document's container entry lists `volume_area_ids` (omitted past 256 or without usable file areas, then the
@@ -1071,8 +1082,9 @@ definition left the document, or whose marker is older than **7 days**, checked 
 definition is forgotten and hourly. The marker holds the generation of the newest `restored` mark the copy saw;
 at start a kept copy is dropped (warning log and volume problem `volume.retained_dropped`) only when the area
 has a `restored` mark with a **higher** generation, so a copy never undoes an admin restore, while a copy opened
-after a restore keeps its changes. A restore that finishes between the agent's two reads of the marks is not seen
-(a narrow race).
+after a restore keeps its changes. The marks are compared **after the lease is acquired** (a restore holds the
+lease while it runs), so a restore that finishes while the start waits for the lease is seen: the kept copy is
+then dropped and the working copy opened again from the restored area.
 
 **Per-user instances and the same volume.** An instance start whose volume area another local instance of the same
 definition still holds stops the old one first (stop, final push, clean mark, release) and answers
@@ -1084,8 +1096,9 @@ out the lease TTL while its siblings keep the container active.
 and then the new server acquires; the old server's late appends and renewals are `files.leased`
 (`TestMovedContainerFencesOldServer`). A remote takeover waits as `volume_leased` meanwhile.
 
-**Document budget.** The workload document counts a per-user definition's volumes as settings only and reserves
-256 ids per container with volumes.
+**Document budget.** The workload document counts a per-user definition's volumes as settings only. It reserves
+256 volume area ids for a per-user definition and, for a single-instance one, one per declared volume (or its live
+volume areas, when a renamed volume's old area is still live).
 
 ## 19. Restore, lease break and moving a container
 
@@ -1112,7 +1125,8 @@ holder **`gateway-restore/<random job id>`**, renews it every 10 s (TTL 30 s), r
 that epoch and releases; the epoch advances, so a container that starts later gets a newer one. The restored head
 is then marked with a **named `restored` mark**; only the newest restored mark is kept. A mark step that fails
 after the restore succeeded answers `200` with `mark_failed: true` (the portal shows a warning toast): the
-restore happened, but a working copy kept from an older run might still be merged over it.
+restore happened, but a working copy kept from an older run might still be merged over it. The mark is retried
+once, while the restore's lease is still held, before `mark_failed` is answered.
 
 **Into a new volume** (`into` a volume name, `^[a-z0-9][a-z0-9_-]{0,62}$`, else `400 workload.volume_invalid`). The
 gateway creates an empty exclusive area for the same owner (a live duplicate is `409 files.conflict`; the UI notes
@@ -1153,8 +1167,9 @@ its volumes). An agent keeps reporting a container removed from the document, wh
   takes exclusive areas: leases, fencing epochs, snapshot marks, the lease break). Volumes and state areas are
   placed only on a default storage server that declares it: without it a definition with volumes is refused
   (`409 workload.volumes_unavailable`) and an agent session starts without its state area (logged), because an
-  older store ignores the exclusive flag and would not fence a second writer. A workload server needs `workload_areas_dir` for `area_sync` (agent sessions) and
-  `workload_volumes` (volumes, which also need root or the four capabilities of [§18](#18-workload-volumes)).
+  older store ignores the exclusive flag and would not fence a second writer. A workload server needs
+  `workload_areas_dir` for `area_sync` (agent sessions) and `workload_volumes` (volumes, which also need root or
+  the four capabilities of [§18](#18-workload-volumes)).
 - **Plaintext working copies.** A working copy on a workload server's disk is **plaintext** (a session's roots, a
   volume's files, a retained copy of up to 7 days) and its DEK is in the agent's memory while an instance needs
   it. The areas directory should be owned by the agent and on an encrypted volume where that matters
@@ -1180,13 +1195,20 @@ its volumes). An agent keeps reporting a container removed from the document, wh
 - **Two hosts cloning the same repository** into one shared area before either has synced produce a mixed `.git`
   ([§16](#16-agent-working-copies)).
 - **Darwin ServerAgents have no change watcher** in live mode: a local edit reaches the area with the 60 s rescan.
-- **A final push still pending when a ServerAgent restarts cannot be retried** (the area keys live in memory only).
+- **A final push still pending when a ServerAgent restarts cannot be retried** for an agent session's copies (the
+  area keys live in memory only); a volume keeps its retained marker and data and pushes them at the next start.
+- **Volumes keep only the exec bit.** An area entry stores no mode or owner: after a restore, a move to another
+  server or a new working copy, files come back `0644` (`0755` with the exec bit) and directories `0755`, owned by
+  the image's numeric `User`. An image that needs other modes or owners sets them in its entrypoint, as the
+  postgres image does for its data directory. Keeping modes would change the area entry format and is later work.
+- **A storage-agent outage longer than the lease TTL (30 s) stops every volume container** of that storage server
+  with `volume_lease_lost`: a lapsed lease ends the run (the backoff restarts the container once the storage
+  server answers again).
 - **Not yet run on real hardware:** `FICLONE` on btrfs/XFS, the real Docker pause, unpause and exec of the snapshot
   cycle, and survival across a real ServerAgent restart with a real codex `session/load`. The tests drive a fake
   engine and the cross-process contract tests of build tag `e2e_area`.
 
 **Smaller notes from the reviews** (none changes a promise above): a refresh failure's cause is dropped when a
 stale tree is refused, a burst of reads of one stale tree each refreshes (no single flight), `PurgeFileArea`'s
-caller wrapper is redundant (the client takes the access directly), a restore finishing between a retained copy's
-two reads of the marks can merge a pre-restore copy (it needs a delayed report), and a failed final push keeps a
+caller wrapper is redundant (the client takes the access directly), and a failed final push keeps a
 forgotten container `stopping` for up to the area grace (1 h) with the new server meanwhile `volume_leased`.

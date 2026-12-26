@@ -411,6 +411,9 @@ The first applied document starts an adoption sweep over the containers labelled
 (and only those: unlabelled containers are never listed, so never touched). One whose id and spec
 hash match the document and that is running is **adopted** as it is — an agent restart or upgrade
 does not restart the containers. Every other labelled container is force-removed with its network.
+A container with **volumes** is never adopted, whatever its hash: the restarted agent holds no
+lease for it, so the sweep unpauses it (a snapshot may have paused it), stops it and removes it, and the next
+start acquires the lease and opens the working copy again ([§13](#13-persistent-volumes)).
 Nothing starts before the sweep finished; a failed sweep marks every container
 `stopped`/`docker_not_usable` and retries every 5 s. On shutdown the agent stops its router and its
 owner goroutine but **leaves the containers running** for the next agent to adopt.
@@ -966,7 +969,8 @@ agent), `workload_log` (agent → gateway). The reference rows are in
   minutes still pending retry (kept up to 24 h) if writes were failing; and the
   first reading of every counter starts a new series.
 - **Agent restart or upgrade:** the cached document is applied at once and the adoption sweep keeps the
-  matching running containers; nothing restarts.
+  matching running containers; nothing restarts but the containers with volumes, which are stopped and started
+  again under a new lease.
 - **Agent offline:** the containers keep running on the host; the container URL answers `503`
   `agent_offline`; the energy of the time it did not report is not attributed.
 - **Docker daemon down:** starts fail with `docker_unreachable` and the containers back off; a failed
@@ -1064,7 +1068,9 @@ At most 16 volumes per definition, and none on an `agent` definition. An update 
 `null`) keeps the stored list; `[]` removes the volumes **but keeps their areas** (re-adding a name finds the data
 again). The DTO always carries `volumes` (never `null`). Refusals: `400 workload.volume_invalid` for any rule
 above, and `409 workload.volumes_unavailable` when the files or storage module is off, the area key is unusable
-(no capture key or a volatile store) or the server's agent does not declare `workload_volumes`; the latter is
+(no capture key or a volatile store), the server's agent does not declare `workload_volumes` or the default
+storage server's agent does not declare `area_exclusive` (a store before ServerAgent 0.41.0 would not fence a
+second writer); the agent checks are
 checked only when the volume list changes, on create and on a server move, so an existing definition is not
 refused by an unrelated edit.
 
@@ -1079,8 +1085,9 @@ instance receives its area entries in `X-OP-Instance-Areas` (`kind: "volume"`, `
 `<container id>/<user id>`; omitted past 256 or when file areas are unusable). The **spec hash** covers the volume
 settings and each `area_id`, **not** the keys, targets or lease holder, so rotating a secret or moving a storage
 server does not recreate the container. The gateway pushes the document when it creates a user's volume area and
-when the sweep soft-deletes a workload volume area, and the document budget reserves 256 ids per container with
-volumes and counts a per-user definition's volumes as settings only. A **DEK of a declared but stopped
+when the sweep soft-deletes a workload volume area, and the document budget reserves 256 ids for a per-user definition
+and one per declared volume for a single-instance one (or its live volume areas, when more are still live), and
+counts a per-user definition's volumes as settings only. A **DEK of a declared but stopped
 single-instance volume** is part of the sealed document and the agent's cache
 ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
 
@@ -1095,7 +1102,12 @@ container is created, restore into `<workload_areas_dir>/<container or instance 
 `FICLONE` reflink where the file system has one, unpause, push, mark), and on stop push, mark `clean` and release.
 A start is refused with the reasons `volume_leased`, `volume_unavailable` or `volumes_unsupported` (the last one is
 the container's `not_permitted` case); the stop reasons `volume_lease_lost` and `volume_unpause_failed` read as a crash and the
-backoff restarts the container. A server whose agent lacks `workload_areas_dir` cannot run volumes, and one without
+backoff restarts the container. A container that crashed while its copies' final push is still pending reads
+`stopping` until the copies are closed, so the gateway does not break the lease of that push. The copy of a
+volume whose push could not be made keeps the marker `.opvol-retained` (refreshed by the snapshot loop while
+changes are pending, so a crash leaves it too) and is pushed at the next start, unless an admin restore made a
+newer `restored` mark, which the start reads after it acquired the lease and then drops the kept copy
+([File Areas §18](file-areas.md#18-workload-volumes)). A server whose agent lacks `workload_areas_dir` cannot run volumes, and one without
 root or `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER` does not declare
 `workload_volumes`.
 
@@ -1106,3 +1118,9 @@ container name), lists their snapshot marks, restores one in place or into a new
 hands the lease over through the old server's release (or its TTL); the old server's late writes are refused.
 **Not yet run on hardware:** the `FICLONE` staging copy and the real Docker pause, unpause and exec calls
 ([File Areas §20](file-areas.md#20-operator-notes-and-known-limits)).
+
+**Known limits.** A volume keeps only the exec bit of its files: after a restore, a move or a new working copy,
+files come back `0644` (`0755` with the exec bit) and directories `0755`, owned by the image's numeric `User`; an
+image that needs other modes or owners fixes them in its entrypoint, as the postgres image does. A storage-agent
+outage longer than the lease TTL (30 s) stops every volume container of that storage server with
+`volume_lease_lost` (a lapsed lease ends the run; the backoff restarts it once the storage server answers).
