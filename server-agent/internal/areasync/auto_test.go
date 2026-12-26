@@ -320,4 +320,14 @@ func TestCatchUpKicksAreThrottled(t *testing.T) {
 	if k.due(now.Add(time.Hour), false, 0) {
 		t.Error("kicked with nothing waiting")
 	}
+	// A queue that emptied and fills again with the same count is a new
+	// change: it kicks at once, not a maxBackoff after the last kick.
+	var fresh catchUpKicks
+	if !fresh.due(testNow, false, 1) {
+		t.Fatal("the first waiting change did not kick")
+	}
+	fresh.due(testNow.Add(time.Second), false, 0)
+	if !fresh.due(testNow.Add(2*time.Second), false, 1) {
+		t.Error("a new change after the queue emptied did not kick")
+	}
 }

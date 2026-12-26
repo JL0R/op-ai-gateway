@@ -42,6 +42,9 @@ func (k *catchUpKicks) due(now time.Time, wasPaused bool, pending int) bool {
 	switch {
 	case wasPaused:
 	case pending <= 0:
+		// The queue emptied: a change that comes later is a new one, not
+		// the same unpushable one, and kicks at once.
+		k.pending = 0
 		return false
 	case pending == k.pending && now.Sub(k.at) < maxBackoff:
 		return false
