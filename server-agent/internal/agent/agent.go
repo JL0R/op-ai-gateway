@@ -713,7 +713,13 @@ import (
 // workload_areas_dir and workload_area_grace_seconds, and the workload router
 // reads X-OP-Instance-Areas to give agent instances synced area working
 // copies. The branch's later flag (workload_volumes) rides the same bump.
-const Version = "0.41.0"
+//
+// 0.41.0 -> 0.41.1 is the single bump for the file areas follow-ups branch.
+// PATCH: agent.Features gains no entry -- the area store thins its snapshot
+// marks at the limit instead of dropping the oldest, keeps a superseded
+// restore point as an auto mark, and the sync engine reports a truncated
+// mark put as sync.stale.
+const Version = "0.41.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
