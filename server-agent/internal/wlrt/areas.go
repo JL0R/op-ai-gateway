@@ -859,22 +859,17 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 	if relay, ok := r.relayTarget(a); ok {
 		spec.Relay, spec.RelayClient = []areaclient.Target{relay}, noRedirectClient(r.o.GatewayClient)
 	}
-	if oc.vol != nil {
-		dropped, err := r.dropStaleRetained(ctx, iid, dir, spec)
-		if err != nil {
-			return oc, err
-		}
-		if dropped {
-			oc.vol.setProblem(codeVolumeRetainedDropped)
-		}
-	}
 	if oc.cp, err = areasync.Open(dir, spec, r.o.Now); err != nil {
 		return oc, err
 	}
 	switch {
 	case oc.vol != nil:
+		// The lease goes through whichever copy is current: a kept copy
+		// dropped below is replaced by a fresh one under the same lease.
+		leaser := &copyLeaser{}
+		leaser.set(oc.cp)
 		oc.lease.OnLost = func() {
-			oc.cp.LeaseLost()
+			leaser.get().LeaseLost()
 			slog.Warn("workload: the lease of a volume was lost: its container is stopped", "instance", iid, "volume", a.VolumeName, "code", ReasonVolumeLeaseLost)
 			if ia.markVolumeLeaseLost() {
 				r.post(func() { r.volumeStop(ia, ReasonVolumeLeaseLost) })
@@ -883,11 +878,13 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 		// The volume's previous holder may still be making its final push (a
 		// container moved from another server): its lease is released or
 		// runs out within the window; a holder that stays is volume_leased.
-		if err := retryLeased(ctx, func() error { return oc.lease.Start(ctx, oc.cp) }); err != nil {
+		if err := retryLeased(ctx, func() error { return oc.lease.Start(ctx, leaser) }); err != nil {
 			return oc, err
 		}
 		// With the lease held no restore can run: the newest restored mark is
 		// the one this copy starts from, and a kept copy later records it.
+		// Read only now, under the lease, it also sees a restore that ran
+		// while this start waited for the lease.
 		var marks []areaclient.Snapshot
 		if err := retryUnavailable(ctx, func() (err error) {
 			marks, err = areasync.ReadSnapshots(ctx, spec)
@@ -895,7 +892,20 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 		}); err != nil {
 			return oc, err
 		}
-		oc.vol.seenRestored = restoredGen(marks)
+		restored := restoredGen(marks)
+		if seen, ok := keptCopySeen(dir); ok && restored > seen {
+			_ = oc.cp.Abort()
+			if err := resetVolumeDir(dir); err != nil {
+				return oc, err
+			}
+			if oc.cp, err = areasync.Open(dir, spec, r.o.Now); err != nil {
+				return oc, err
+			}
+			leaser.set(oc.cp)
+			oc.vol.setProblem(codeVolumeRetainedDropped)
+			slog.Warn("workload: a kept volume copy predates an admin restore of its area and is dropped instead of merged", "instance", iid, "seen_generation", seen, "restored_generation", restored, "code", codeVolumeRetainedDropped)
+		}
+		oc.vol.seenRestored = restored
 		if err := openVolumeTree(oc.vol); err != nil {
 			return oc, err
 		}
@@ -1012,49 +1022,58 @@ func restoredGen(marks []areaclient.Snapshot) uint64 {
 	return g
 }
 
-// dropStaleRetained decides what a volume start does with a kept working
-// copy (retainedMarker in dir): the copy holds changes its run never pushed,
-// and the start would merge them into the area. The marker records the
-// generation of the newest "restored" mark the copy saw when it was opened;
-// when the area has a restored mark the copy did not see (a higher
-// generation: an admin restored the area since, even to the very state the
-// copy started from), merging would push the pre-restore state on top of the
-// restore and defeat it: the copy is dropped, and the start pulls the
-// restored state afresh. A copy opened after the restore saw its mark and
-// keeps its changes. A marker without a generation (an older, empty one)
-// cannot be judged and keeps the copy. It reports whether the copy was dropped.
-func (r *Runtime) dropStaleRetained(ctx context.Context, iid, dir string, spec areasync.Spec) (bool, error) {
+// keptCopySeen reads the marker of a kept volume working copy in dir
+// (retainedMarker): the copy holds changes its run never pushed, and the
+// start would merge them into the area. The marker records the generation of
+// the newest "restored" mark the copy saw when it was opened. When the area
+// has a restored mark the copy did not see (a higher generation: an admin
+// restored the area since, even to the very state the copy started from),
+// merging would push the pre-restore state on top of the restore and defeat
+// it: the start drops the copy and pulls the restored state afresh. A copy
+// opened after the restore saw its mark and keeps its changes. ok is false
+// without a kept copy, and for a marker without a generation (an older,
+// empty one), which cannot be judged and keeps the copy.
+func keptCopySeen(dir string) (seen uint64, ok bool) {
 	raw, err := os.ReadFile(filepath.Join(dir, retainedMarker))
 	if err != nil {
-		return false, nil // no kept copy
+		return 0, false
 	}
-	seen, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
-	if err != nil { // an empty (older) marker: unknown
-		return false, nil
-	}
-	var marks []areaclient.Snapshot
-	if err := retryUnavailable(ctx, func() (err error) {
-		marks, err = areasync.ReadSnapshots(ctx, spec)
-		return err
-	}); err != nil {
-		return false, err
-	}
-	restored := restoredGen(marks)
-	if restored <= seen {
-		return false, nil
-	}
+	seen, err = strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	return seen, err == nil
+}
+
+// resetVolumeDir drops the kept working copy in dir (its trees, its index
+// and its marker) and leaves an empty work/ tree for a fresh copy.
+func resetVolumeDir(dir string) error {
 	if err := os.RemoveAll(dir); err != nil {
-		return false, err
+		return err
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "work"), 0o700); err != nil {
-		return false, err
+		return err
 	}
-	if err := os.Chmod(filepath.Join(dir, "work"), 0o755); err != nil {
-		return false, err
-	}
-	slog.Warn("workload: a kept volume copy predates an admin restore of its area and is dropped instead of merged", "instance", iid, "seen_generation", seen, "restored_generation", restored, "code", codeVolumeRetainedDropped)
-	return true, nil
+	return os.Chmod(filepath.Join(dir, "work"), 0o755)
 }
+
+// copyLeaser is the areasync.Leaser of a volume's lease: the copy it goes
+// through can be replaced (a dropped kept copy) while the lease is held.
+type copyLeaser struct{ cp atomic.Pointer[areasync.Copy] }
+
+func (l *copyLeaser) set(cp *areasync.Copy) { l.cp.Store(cp) }
+func (l *copyLeaser) get() *areasync.Copy   { return l.cp.Load() }
+
+func (l *copyLeaser) Acquire(ctx context.Context, holder string, ttl time.Duration) (areaclient.Lease, error) {
+	return l.get().Acquire(ctx, holder, ttl)
+}
+
+func (l *copyLeaser) Renew(ctx context.Context, epoch uint64) (time.Time, error) {
+	return l.get().Renew(ctx, epoch)
+}
+
+func (l *copyLeaser) Release(ctx context.Context, epoch uint64) error {
+	return l.get().Release(ctx, epoch)
+}
+
+func (l *copyLeaser) Lease(ctx context.Context) (areaclient.Lease, error) { return l.get().Lease(ctx) }
 
 // relayTarget is the gateway relay of a: its path below the agent's own
 // gateway URL, with the agent's gateway client. false without a relay path
@@ -1131,12 +1150,23 @@ func (ia *instanceAreas) close(ctx context.Context) bool {
 				continue
 			}
 			if err != nil {
+				// Kept past the grace period, also across a restart of the
+				// agent: a later try, or the next start, pushes it.
+				ia.vol(i).keepIf(errors.Is(err, errVolumeStage) || pendingIn(cp))
 				slog.Warn("workload: final push of a volume failed", "instance", ia.iid, "code", codeFinalPushFailed, "cause", areaErrorCode(err, cp))
 				all = false
 				continue
 			}
 		}
+		if ia.stateLeaseGone(i) {
+			ia.giveUpState(i, cp)
+			continue
+		}
 		if err := cp.Close(ctx); err != nil {
+			if ia.stateLeaseGone(i) { // lost for good while it pushed
+				ia.giveUpState(i, cp)
+				continue
+			}
 			slog.Warn("workload: final push of an area working copy failed", "instance", ia.iid, "code", codeFinalPushFailed, "cause", areaErrorCode(err, cp))
 			all = false
 			continue
@@ -1154,6 +1184,25 @@ func (ia *instanceAreas) close(ctx context.Context) bool {
 	ia.finished = all
 	ia.failed = !all
 	return all
+}
+
+// stateLeaseGone reports whether copy i is a state area whose lease is lost
+// for good (someone else ended or took it): its pushes are fenced, so a
+// final push can never be made.
+func (ia *instanceAreas) stateLeaseGone(i int) bool {
+	l := ia.lease(i)
+	return l != nil && ia.vol(i) == nil && closed(l.Lost())
+}
+
+// giveUpState closes state copy i whose lease is lost for good without a
+// push, as closeVolume does with a volume's: what it held stays in the
+// working tree until the grace period, and the set is not left pending
+// (final_push_failed) for a push that cannot succeed.
+func (ia *instanceAreas) giveUpState(i int, cp *areasync.Copy) {
+	_ = cp.Abort()
+	ia.done[i] = true
+	ia.lease(i).Stop()
+	slog.Warn("workload: the lease of an instance's state area was lost for good: its final push is given up", "instance", ia.iid, "code", areasync.CodeLeaseLost)
 }
 
 // lease is copy i's lease keeper, nil for a shared area.

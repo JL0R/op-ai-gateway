@@ -354,11 +354,55 @@ func (v *volumeCopy) dir() string { return filepath.Dir(v.vol) }
 // The marker holds the generation of the newest "restored" mark the copy saw
 // when it was opened (0: none): an admin restore marked after that, with a
 // higher generation, makes the kept changes stale (dropStaleRetained). A
-// no-op restore is a new mark too, so it counts.
+// no-op restore is a new mark too, so it counts. The marker must outlive a
+// crash of the agent or the host (the data it keeps returns with the next
+// document): the file and its directory are synced to disk.
 func (v *volumeCopy) retain() {
-	if err := os.WriteFile(filepath.Join(v.dir(), retainedMarker), []byte(strconv.FormatUint(v.seenRestored, 10)), 0o600); err != nil {
+	if err := writeSynced(filepath.Join(v.dir(), retainedMarker), []byte(strconv.FormatUint(v.seenRestored, 10))); err != nil {
 		slog.Warn("workload: a volume with unpushed changes could not be marked to be kept", "volume", v.name, "code", areasync.CodeLocalIO)
 	}
+}
+
+// writeSynced writes data to name (mode 0600) through a temporary file that
+// is synced and renamed into place, and syncs the directory, so the file is
+// on disk, whole, when it returns.
+func writeSynced(name string, data []byte) error {
+	dir := filepath.Dir(name)
+	tmp, err := os.CreateTemp(dir, ".opvol-marker-")
+	if err != nil {
+		return err
+	}
+	_, werr := tmp.Write(data)
+	if werr == nil {
+		werr = tmp.Chmod(0o600)
+	}
+	if werr == nil {
+		werr = tmp.Sync()
+	}
+	if err := tmp.Close(); werr == nil {
+		werr = err
+	}
+	if werr == nil {
+		werr = os.Rename(tmp.Name(), name)
+	}
+	if werr != nil {
+		_ = os.Remove(tmp.Name())
+		return werr
+	}
+	syncDir(dir)
+	return nil
+}
+
+// syncDir makes a rename in dir durable, best effort: a file system or
+// platform that cannot sync a directory has its own way (Windows journals
+// renames), and the file itself was synced already.
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 // release lets the volume's directory go with the grace period again (its
@@ -556,13 +600,19 @@ func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) 
 	}
 	if err != nil {
 		// A partial staging tree is never pushed: it could carry the
-		// deletion of what could not be read.
+		// deletion of what could not be read. Its changes are kept past a
+		// crash of the agent (retain).
 		v.setProblem(codeVolumeStageFailed)
+		v.retain()
 		slog.Warn("workload: a volume's changed files could not be staged; nothing is pushed until they can", "instance", ia.iid, "volume", v.name, "code", codeVolumeStageFailed, "cause", fsx.PathFree(err))
 		return
 	}
 	v.setProblem(problem)
 	res, err := cp.Push(ctx)
+	// Should the agent die now, a restart deletes an instance directory it
+	// does not know after the grace period unless it is marked: a push that
+	// leaves changes the area lacks marks it, a clean one unmarks it.
+	v.keepIf(err != nil || pendingIn(cp))
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Warn("workload: a volume's interval push failed", "instance", ia.iid, "volume", v.name, "code", areaErrorCode(err, cp))

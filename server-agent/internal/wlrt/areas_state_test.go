@@ -262,3 +262,36 @@ func TestRouterServesInstanceAreaStates(t *testing.T) {
 		t.Fatalf("POST: %d", post.StatusCode)
 	}
 }
+
+// A state area whose lease is lost for good (taken over elsewhere) gives up its
+// final push at the stop, as a volume does: the push can never be made, so
+// the stop is not answered final_push_failed and the set is not left pending.
+func TestStateAreaWithALeaseLostForGoodGivesUpItsFinalPush(t *testing.T) {
+	fastLease(t)
+	fd := newFakeDocker()
+	h, dir := areaHarness(t, fd, nil)
+	srv := newStateAreaServer(t, fd)
+	key := ikey(1)
+	iid := InstanceID("ag", key)
+	res := h.ensureWithAreas("ag", key, []InstanceArea{stateArea(srv)})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	res.release()
+	if err := os.WriteFile(filepath.Join(workDir(dir, iid, testAreaB), "thread.jsonl"), []byte(`{"turn":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A later run of the same session took the lease over elsewhere.
+	if _, err := stateClient(t, srv).Acquire(context.Background(), testLeaseHolder, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	var set *instanceAreas
+	h.r.call(func() { set = h.r.ctrs[iid].areaSet })
+	h.waitFor("the lease lost for good", func() bool { return closed(set.leases[0].Lost()) })
+	if err := h.r.StopInstance(context.Background(), "ag", key); err != nil {
+		t.Fatalf("stop of an instance whose state lease is lost for good: %v", err)
+	}
+	if h.r.areas.pendingFor(iid) {
+		t.Fatal("the set waits for a final push that can never be made")
+	}
+}

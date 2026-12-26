@@ -16,11 +16,16 @@ import (
 // still open (the container is stopping, or its final push is pending): the
 // gateway reads a container that is gone from a report as a lost instance,
 // and the old run still holds its volumes, so it stays reported as stopping
-// until its areas are closed.
+// until its areas are closed. The same holds for a container of the
+// document whose own run ended (crashed, failed, backed off, stopped) while
+// its area set has not finished: the gateway reads a crash as a lost
+// instance and breaks its volume leases, which would cut the final push
+// short, so it is reported as stopping until the set finished (pushed, or
+// given up at the grace period) and only then in its real state.
 func (r *Runtime) publish() {
 	out := make([]sample.WorkloadContainerStatus, 0, len(r.ctrs))
 	instances := r.instanceStatuses()
-	closing := r.closingContainers()
+	closing, ownClosing := r.closingContainers()
 	// The time a forgotten container began to close stays the same across
 	// publishes, so an unchanged report does not ring the doorbell.
 	for id := range r.closingSince {
@@ -54,6 +59,9 @@ func (r *Runtime) publish() {
 			v := *c.exitCode
 			st.ExitCode = &v
 		}
+		if ownClosing[id] && !stateActive(c.state) {
+			st.State = StateStopping
+		}
 		if c.dockerID != "" && c.statsID == c.dockerID {
 			st.CPUNanos, st.MemoryBytes = c.cpuNanos, c.memBytes
 		}
@@ -83,9 +91,10 @@ func (r *Runtime) publish() {
 }
 
 // closingContainers are the ids of the top-level containers (a definition, or
-// the parent of a per-user instance) that have an area set not yet finished.
-func (r *Runtime) closingContainers() map[string]bool {
-	out := map[string]bool{}
+// the parent of a per-user instance) that have an area set not yet finished;
+// own are those among them whose own run (not an instance's) has one.
+func (r *Runtime) closingContainers() (all, own map[string]bool) {
+	all, own = map[string]bool{}, map[string]bool{}
 	for _, ia := range r.areas.openSets() {
 		if ia.isFinished() {
 			continue
@@ -93,10 +102,21 @@ func (r *Runtime) closingContainers() map[string]bool {
 		id := ia.parent
 		if id == "" {
 			id = ia.iid
+			own[id] = true
 		}
-		out[id] = true
+		all[id] = true
 	}
-	return out
+	return all, own
+}
+
+// stateActive reports whether a container in state runs or is on its way
+// up or down (the gateway's active states).
+func stateActive(state string) bool {
+	switch state {
+	case StatePulling, StateStarting, StateRunning, StateStopping:
+		return true
+	}
+	return false
 }
 
 // sameStatus compares two snapshots; withMetrics includes the CPU and memory

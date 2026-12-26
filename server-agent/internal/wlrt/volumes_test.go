@@ -1506,3 +1506,216 @@ func TestRetainedCopyOpenedAfterARestoreKeepsItsChangesAcrossRestarts(t *testing
 		t.Fatal("a copy that saw the restore lost its changes")
 	}
 }
+
+// A container of a definition with volumes that outlived the previous agent
+// process (a crash) is never adopted: adopted, it would run on its vol/ tree
+// with no lease, no snapshots and no final push. It is stopped with grace
+// and removed, and the next start stages what it wrote before the crash and
+// pushes it under the volume's lease.
+func TestVolumeContainerIsNeverAdopted(t *testing.T) {
+	fd := newFakeDocker()
+	dir := t.TempDir()
+	vl := newVolumeListener(t, fd)
+	spec := volumeSpec(vl.srv, true)
+	fd.seed(&fakeCtr{
+		id: "crashed-run", name: "op-wl-vc", image: testImage, network: "op-wl-vc", running: true, port: 41001,
+		labels: map[string]string{"op.workload": "1", "op.workload.container": "vc", "op.workload.spec": spec.SpecHash},
+	})
+	vol := volDir(dir, "vc", testAreaB)
+	if err := os.MkdirAll(vol, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vol, "before-crash.txt"), []byte("written by the old run"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, fd, func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
+	h.r.Apply(docOf(spec))
+	st := h.waitState("vc", StateRunning)
+	if st.DockerID == "crashed-run" {
+		t.Fatal("a container with volumes was adopted")
+	}
+	calls := fd.allCalls()
+	stop, remove := slices.Index(calls, "stop crashed-run"), slices.Index(calls, "remove crashed-run")
+	if stop < 0 || remove < stop {
+		t.Fatalf("the old run was not stopped with grace before its removal: %v", calls)
+	}
+	if got, err := os.ReadFile(filepath.Join(vol, "before-crash.txt")); err != nil || string(got) != "written by the old run" {
+		t.Fatalf("the new run's volume: %q, %v", got, err)
+	}
+	cl := volumeClient(t, vl.srv)
+	h.r.Apply(docOf())
+	h.waitFor("the pre-crash file pushed", func() bool {
+		tree, err := cl.LoadTree(context.Background())
+		return err == nil && tree.Nodes["/before-crash.txt"].Size == int64(len("written by the old run"))
+	})
+}
+
+// A container that crashes while its volume's final push cannot be made yet
+// is reported as stopping, never crashed, until the push lands: the gateway
+// reads a crash as a lost instance and breaks the volume's lease, which would
+// cut the final push short. Once the set finished, the real state shows.
+func TestCrashWithPendingFinalPushIsReportedStopping(t *testing.T) {
+	fastAreaRetries(t)
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	h.r.Apply(docOf(volumeSpec(vl.srv, true)))
+	st := h.waitState("vc", StateRunning)
+	if err := os.WriteFile(filepath.Join(volDir(dir, "vc", testAreaB), "late.txt"), []byte("before the crash"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vl.failPush.Store(true)
+	h.waitFor("no inspect in flight", func() bool {
+		var busy bool
+		h.r.call(func() { busy = h.r.ctrs["vc"].inspectBusy })
+		return !busy
+	})
+	fd.crash(st.DockerID, 3)
+	h.adv(monitorInterval)
+	h.waitFor("the crash seen", func() bool { return slices.Contains(fd.allCalls(), "stop "+st.DockerID) })
+	for range 10 {
+		got, ok := h.status("vc")
+		if !ok || got.State != StateStopping {
+			t.Fatalf("a crashed container with a pending final push is reported %+v, want stopping", got)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	cl := volumeClient(t, vl.srv)
+	if l, err := cl.Lease(context.Background()); err != nil || l.Holder != testVolumeHolder {
+		t.Fatalf("the lease during the pending push: %+v %v", l, err)
+	}
+	vl.failPush.Store(false)
+	h.waitFor("the final push", func() bool {
+		tree, err := cl.LoadTree(context.Background())
+		return err == nil && tree.Nodes["/late.txt"].Size == int64(len("before the crash"))
+	})
+	h.waitFor("the real state once the set finished", func() bool {
+		got, ok := h.status("vc")
+		return ok && got.State == StateBackoff
+	})
+}
+
+// An agent that stops while a per-user volume's final push cannot be made
+// marks the volume retained (synced to disk): the next agent process gives
+// the leftover instance directory the grace period, keeps the volume past
+// it, and the user's next instance merges the kept changes and pushes them.
+func TestShutdownWithFailedFinalPushKeepsTheVolumeAcrossRestart(t *testing.T) {
+	fd := newFakeDocker()
+	dir := t.TempDir()
+	vl := newVolumeListener(t, fd)
+	def := mcpSpec("mc", 3)
+	def.Volumes = []VolumeSpec{{Name: "data", MountPath: testVolumeMount, Pause: true, SyncIntervalSeconds: 3600}}
+	key := ikey(1)
+	iid := InstanceID("mc", key)
+	area := func() InstanceArea {
+		a := perUserVolumeArea(vl.srv, "u1", key)
+		a.IntervalSeconds = 3600
+		return a
+	}
+	h := newHarness(t, fd, func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
+	h.r.Apply(docOf(def))
+	res := h.ensureWithAreas("mc", key, []InstanceArea{area()})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	res.release()
+	if err := os.WriteFile(filepath.Join(volDir(dir, iid, testAreaB), "unpushed"), []byte("only here"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vl.failPush.Store(true)
+	h.r.Close()
+	if !exists(filepath.Join(dir, iid, testAreaB, retainedMarker)) {
+		t.Fatal("a volume whose final push failed at shutdown is not marked retained")
+	}
+	vl.failPush.Store(false)
+
+	// The next agent process.
+	h2 := newHarness(t, fd, func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
+	h2.r.Apply(docOf(def))
+	h2.settled()
+	h2.adv(61 * time.Minute)
+	h2.settled()
+	h2.r.call(func() {})
+	if got, err := os.ReadFile(filepath.Join(volDir(dir, iid, testAreaB), "unpushed")); err != nil || string(got) != "only here" {
+		t.Fatalf("the kept volume after the restart and the grace period: %q, %v", got, err)
+	}
+	res = h2.ensureWithAreas("mc", key, []InstanceArea{area()})
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	res.release()
+	if err := h2.r.StopInstance(context.Background(), "mc", key); err != nil {
+		t.Fatal(err)
+	}
+	h2.waitInstanceGone("mc", key)
+	h2.waitFor("the kept change pushed", func() bool {
+		tree, err := volumeClient(t, vl.srv).LoadTree(context.Background())
+		return err == nil && tree.Nodes["/unpushed"].Size == int64(len("only here"))
+	})
+}
+
+// A volume whose interval push leaves changes the area lacks is marked
+// retained right away, so a crash of the agent keeps them past the grace
+// period; a clean push unmarks it again.
+func TestPendingIntervalPushMarksTheVolumeRetained(t *testing.T) {
+	fastVolumes(t)
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	h.r.Apply(docOf(volumeSpec(vl.srv, true)))
+	h.waitState("vc", StateRunning)
+	marker := filepath.Join(dir, "vc", testAreaB, retainedMarker)
+	vl.failPush.Store(true)
+	if err := os.WriteFile(filepath.Join(volDir(dir, "vc", testAreaB), "pending.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.waitFor("the retained marker after a failed interval push", func() bool { return exists(marker) })
+	vl.failPush.Store(false)
+	h.waitFor("the marker gone after a clean push", func() bool { return !exists(marker) })
+}
+
+// A restore that runs while a start waits for the volume's lease (the
+// restore holds it) is seen under the lease: the kept copy that predates it
+// is dropped, not merged on top of the restored state.
+func TestRestoreWhileTheStartWaitsForTheLeaseDropsTheKeptCopy(t *testing.T) {
+	fastLease(t)
+	shortLeasedWindow(t, 10*time.Second)
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	seedVolume(t, vl.srv, "before.txt", "old state")
+	key, unpushed := startRetainedVolume(t, h, vl, dir)
+	iid := InstanceID("mc", key)
+	cl := volumeClient(t, vl.srv)
+	var restoreLease areaclient.Lease
+	h.waitFor("the restore's lease", func() bool {
+		l, err := cl.Acquire(context.Background(), "gateway-restore/test", time.Minute)
+		restoreLease = l
+		return err == nil
+	})
+
+	a := testVolume(vl.srv, true).area()
+	a.LeaseHolder, a.IntervalSeconds = "srv_wl/mc/u1/"+key, 3600
+	started := make(chan instRes, 1)
+	go func() { started <- h.ensureWithAreas("mc", key, []InstanceArea{a}) }()
+	time.Sleep(400 * time.Millisecond) // the start is past its first lease tries
+	if err := cl.Release(context.Background(), restoreLease.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	restoreVolumeArea(t, vl.srv, "restored.txt", "restored state")
+	res := <-started
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	defer res.release()
+	vol := volDir(dir, iid, testAreaB)
+	if got, err := os.ReadFile(filepath.Join(vol, "restored.txt")); err != nil || string(got) != "restored state" {
+		t.Fatalf("restored file %q, %v", got, err)
+	}
+	if exists(unpushed) {
+		t.Fatal("the kept copy was merged on top of a restore that ran while the start waited for the lease")
+	}
+	if exists(filepath.Join(dir, iid, testAreaB, retainedMarker)) {
+		t.Fatal("the dropped copy is still marked as retained")
+	}
+}
