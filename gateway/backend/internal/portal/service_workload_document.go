@@ -430,9 +430,15 @@ func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.Workload
 			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: volumes: %w", c.ID, err)
 		}
 		entry.SpecHash = workloadSpecHash(entry)
-		if entry.VolumeAreaIDs, err = s.documentVolumeAreaIDs(ctx, c.ID); err != nil {
-			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: volume areas: %w", c.ID, err)
-		}
+	}
+	// Also for a container that declares no volume any more: a removed
+	// volume keeps its area until the container is deleted, and the agent
+	// reads a missing list as "age only" for a retained copy.
+	if entry.VolumeAreaIDs, err = s.documentVolumeAreaIDs(ctx, c.ID); err != nil {
+		return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: volume areas: %w", c.ID, err)
+	}
+	if len(c.Volumes) == 0 && entry.VolumeAreaIDs != nil && len(*entry.VolumeAreaIDs) == 0 {
+		entry.VolumeAreaIDs = nil // never had a volume: nothing to list
 	}
 	return entry, nil
 }

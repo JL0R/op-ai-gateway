@@ -228,7 +228,10 @@ whole document each time:
   what it was given.
 - **`volumes`** ([§13](#13-persistent-volumes)) are listed per container: the settings, and for a single-instance
   container whose volumes can run also the area id, its DEK and secret, the storage targets, the relay URL and the
-  lease holder, plus `volume_area_ids`. The document is `Cache-Control: no-store` like the secrets it carries.
+  lease holder, plus `volume_area_ids` (also once all volumes were removed, while areas live). An admin-stopped
+  container (`force_stopped`, or `manual` without `force_running`) carries the area id only: no DEK, secret,
+  targets or lease holder, so the keys are not in the agent's on-disk document cache for it; the start brings them
+  back with the new document. The document is `Cache-Control: no-store` like the secrets it carries.
 - **`spec_hash`** covers what the Docker config is built from: id, image, port, args, env, secret
   values, memory and CPU. Changing any of them makes the agent recreate the container; the mode,
   the admin state, the timeouts, the health path, the names and the registry credential do not.

@@ -33,7 +33,7 @@ const (
 func volumeEnv(t *testing.T) (*areaEnv, routing.WorkloadContainer) {
 	t.Helper()
 	e := newAreaEnv(t)
-	wl := filesServer(t, e.groupTestEnv, "srv_wl", []string{routing.ServerRoleAI}, false)
+	wl := filesServer(t, e.groupTestEnv, "srv_wl", []string{routing.ServerRoleAI, routing.ServerRoleWorkload}, false)
 	wl.LANAddress, wl.LANSource = "127.0.0.1", routing.LANSourceManual
 	if err := e.routes.UpdateAIServer(e.ctx, wl); err != nil {
 		t.Fatal(err)
@@ -257,6 +257,103 @@ func TestDocumentVolumesWithoutTheirArea(t *testing.T) {
 		setFilesSetting(t, e.svc, filesDefaultStorageServerKey, "")
 		check(t, e, c, false)
 	})
+}
+
+// An admin-stopped container (admin state force_stopped, or mode manual
+// without force_running) is sent without its volumes' keys: the entry keeps
+// the area id, so the spec hash is the running container's, and the agent
+// refuses a start without keys (volume_unavailable). An admin start changes
+// the state and brings the keys back in the same document push.
+func TestDocumentVolumesNoKeysWhenForceStopped(t *testing.T) {
+	e, c := volumeEnv(t)
+	running, err := e.svc.agentWorkloadContainer(e.ctx, c)
+	if err != nil || running.Volumes[0].DEK == "" {
+		t.Fatalf("running entry %+v, %v", running.Volumes, err)
+	}
+	c.AdminState = routing.WorkloadAdminForceStopped
+	got, err := e.svc.agentWorkloadContainer(e.ctx, c)
+	if err != nil || len(got.Volumes) != 1 {
+		t.Fatalf("stopped entry %+v, %v", got.Volumes, err)
+	}
+	v := got.Volumes[0]
+	if v.AreaID != running.Volumes[0].AreaID || v.AreaID == "" || v.DEK != "" || v.Secret != "" || len(v.Targets) != 0 || v.LeaseHolder != "" {
+		t.Fatalf("a force-stopped volume entry: %+v", v)
+	}
+	// SpecHash covers the admin state, so compare the volume part only.
+	if volumesInHashJSON(t, got.Volumes) != volumesInHashJSON(t, running.Volumes) {
+		t.Fatal("stripping the keys changed the volume part of the spec hash")
+	}
+	stopped := running
+	stopped.Volumes = got.Volumes
+	if workloadSpecHash(stopped) != running.SpecHash {
+		t.Fatal("the spec hash moved when the keys were stripped")
+	}
+}
+
+func TestDocumentVolumesNoKeysWhenManualStopped(t *testing.T) {
+	e, c := volumeEnv(t)
+	c.Mode = routing.WorkloadModeManual
+	got, err := e.svc.documentVolumes(e.ctx, c, false)
+	if err != nil || len(got) != 1 || got[0].AreaID == "" || got[0].DEK != "" || got[0].Secret != "" {
+		t.Fatalf("a manual container at rest: %+v, %v", got, err)
+	}
+	// An on_demand or always container that is merely idle restarts on its
+	// own and keeps its keys.
+	c.Mode = routing.WorkloadModeOnDemand
+	if got, err := e.svc.documentVolumes(e.ctx, c, false); err != nil || got[0].DEK == "" {
+		t.Fatalf("an on_demand container: %+v, %v", got, err)
+	}
+}
+
+func TestDocumentVolumesKeysBackOnStart(t *testing.T) {
+	e, c := volumeEnv(t)
+	c.Mode = routing.WorkloadModeManual
+	c.AdminState = routing.WorkloadAdminForceRunning
+	got, err := e.svc.documentVolumes(e.ctx, c, false)
+	if err != nil || len(got) != 1 || got[0].DEK == "" || got[0].Secret == "" || got[0].LeaseHolder == "" || len(got[0].Targets) == 0 {
+		t.Fatalf("a force-running manual container: %+v, %v", got, err)
+	}
+	c.Mode, c.AdminState = routing.WorkloadModePinned, routing.WorkloadAdminForceStopped
+	if got, _ := e.svc.documentVolumes(e.ctx, c, false); got[0].DEK != "" {
+		t.Fatalf("force_stopped wins over a pinned mode: %+v", got)
+	}
+	c.AdminState = ""
+	if got, _ := e.svc.documentVolumes(e.ctx, c, false); got[0].DEK == "" {
+		t.Fatalf("a reset admin state: %+v", got)
+	}
+}
+
+func volumesInHashJSON(t *testing.T, vs []AgentWorkloadVolumeDTO) string {
+	t.Helper()
+	raw, err := json.Marshal(volumesInHash(vs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// A container whose volumes were all removed from its definition still
+// lists its live volume areas (a removed volume keeps its area), so the
+// agent drops a retained copy when the area goes; one that never had a
+// volume carries no list.
+func TestDocumentVolumeAreaIDsAfterAllVolumesRemoved(t *testing.T) {
+	e, c := volumeEnv(t)
+	with, err := e.svc.agentWorkloadContainer(e.ctx, c)
+	if err != nil || with.VolumeAreaIDs == nil || len(*with.VolumeAreaIDs) != 1 {
+		t.Fatalf("with the volume: %+v, %v", with.VolumeAreaIDs, err)
+	}
+	c.Volumes = nil
+	got, err := e.svc.agentWorkloadContainer(e.ctx, c)
+	if err != nil || got.VolumeAreaIDs == nil || !slices.Equal(*got.VolumeAreaIDs, *with.VolumeAreaIDs) {
+		t.Fatalf("after removing the volumes: %v, %v", got.VolumeAreaIDs, err)
+	}
+	if got.SpecHash != workloadContainerEntry(c, map[string]string{}, "").SpecHash {
+		t.Fatal("the area list moved the spec hash")
+	}
+	c.ID = "ctr_fedcba9876543210fedcba9876543210"
+	if never, err := e.svc.agentWorkloadContainer(e.ctx, c); err != nil || never.VolumeAreaIDs != nil {
+		t.Fatalf("a container that never had a volume: %v, %v", never.VolumeAreaIDs, err)
+	}
 }
 
 // decodeInstanceAreas decodes an X-OP-Instance-Areas value.
@@ -925,5 +1022,33 @@ func TestAdminAreaListNamesVolumeAreas(t *testing.T) {
 				t.Fatalf("user area %+v", a)
 			}
 		}
+	}
+}
+
+// Saving an existing definition whose volumes are unchanged is not refused
+// when the storage agent lacks area_exclusive (only a changed volume set or
+// a move is checked, as the volumes would be placed on a store that cannot
+// fence them); changing the volume set still is.
+func TestUpdateKeepsVolumesOnOldStorageAgent(t *testing.T) {
+	e, c := volumeEnv(t)
+	setWorkloadModule(t, e.svc, true)
+	e.createUser("usr_s", "system_admin")
+	sys := token("usr_s", "system", "admin")
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"srv_files": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_wl":    {AgentFeatureWorkloadDocker, AgentFeatureWorkloadMcp, AgentFeatureAreaSync, AgentFeatureWorkloadVolumes},
+	}
+	if err := e.svc.checkWorkloadVolumesAvailable(e.ctx, "srv_wl", c.Volumes); !errors.Is(err, ErrWorkloadVolumesUnavailable) {
+		t.Fatalf("precondition, the old storage agent refuses volumes: %v", err)
+	}
+	port := 8080
+	req := WorkloadContainerRequest{Name: "renamed", ServerID: "srv_wl", Image: testContainerImage, Port: &port, MemoryMB: 256, Mode: routing.WorkloadModePinned}
+	got, err := e.svc.UpdateWorkloadContainer(e.ctx, sys, c.ID, req)
+	if err != nil || got.Name != "renamed" || len(got.Volumes) != 1 {
+		t.Fatalf("an edit that keeps the volumes: %+v, %v", got.Volumes, err)
+	}
+	req.Volumes = []WorkloadVolumeRequest{{Name: "data", MountPath: "/var/lib/postgresql/data", SyncIntervalSeconds: 30}}
+	if _, err := e.svc.UpdateWorkloadContainer(e.ctx, sys, c.ID, req); !errors.Is(err, ErrWorkloadVolumesUnavailable) {
+		t.Fatalf("a changed volume set: %v", err)
 	}
 }

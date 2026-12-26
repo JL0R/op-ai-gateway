@@ -1902,3 +1902,41 @@ func TestRestoreWhileTheStartWaitsForTheLeaseDropsTheKeptCopy(t *testing.T) {
 		t.Fatalf("the reopened copy's marker = %q, %v; want the restored generation", got, err)
 	}
 }
+
+// The gateway sends no volume keys for an admin-stopped container. A
+// running container switched to force_stop with such a document still makes
+// its final push: the open set keeps the keys it opened with. The same
+// key-less entry refuses a start with volume_unavailable.
+func TestForceStopWithKeylessDocumentStillPushes(t *testing.T) {
+	fd := newFakeDocker()
+	h, dir := volumeHarness(t, fd)
+	vl := newVolumeListener(t, fd)
+	spec := volumeSpec(vl.srv, true)
+	h.r.Apply(docOf(spec))
+	h.waitState("vc", StateRunning)
+	id := fd.byName("op-wl-vc").id
+	if err := os.WriteFile(filepath.Join(volDir(dir, "vc", testAreaB), "last.txt"), []byte("bye"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stopped := spec
+	stopped.AdminState = adminForceStop
+	stopped.Volumes = []VolumeSpec{testVolume(vl.srv, true)}
+	stopped.Volumes[0].DEK, stopped.Volumes[0].Secret, stopped.Volumes[0].Targets, stopped.Volumes[0].LeaseHolder = "", "", nil, ""
+	h.r.Apply(docOf(stopped))
+	h.waitFor("stop", func() bool { return !fd.has(id) })
+	h.settled()
+	if o := order(fd.allCalls()); !strings.Contains(o, "stop,push") {
+		t.Fatalf("order %s, want stop,push", o)
+	}
+	if m := lastMark(t, volumeClient(t, vl.srv)); m.State != areaclient.SnapshotClean {
+		t.Fatalf("last mark %+v, want clean", m)
+	}
+	// A start without keys is refused with volume_unavailable.
+	started := stopped
+	started.AdminState = ""
+	h.r.Apply(docOf(started))
+	h.waitFor("volume_unavailable", func() bool {
+		st, ok := h.status("vc")
+		return ok && st.Reason == ReasonVolumeUnavailable
+	})
+}

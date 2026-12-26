@@ -339,9 +339,23 @@ func volumeAreaUnavailable(err error) bool {
 		errors.Is(err, ErrStorageModuleDisabled) || errors.Is(err, ErrFilesKeyRequired)
 }
 
+// adminStopped reports whether c cannot start without a gateway round trip:
+// force_stopped by an administrator, or mode manual without force_running
+// (the agent's block() reasons force_stopped and manual). An always, pinned
+// or on_demand container that is merely down restarts on its own and needs
+// its keys.
+func adminStopped(c routing.WorkloadContainer) bool {
+	if c.AdminState == routing.WorkloadAdminForceStopped {
+		return true
+	}
+	return c.Mode == routing.WorkloadModeManual && c.AdminState != routing.WorkloadAdminForceRunning
+}
+
 // documentVolumes is the document entries of c's volumes. A single-instance
 // container whose volumes can run gets each volume's area, secret, targets
-// and lease holder; a per_user one (each instance gets its own volumes) and
+// and lease holder (an admin-stopped one only the area id: the agent
+// refuses a start without keys, volume_unavailable, and a running set keeps
+// the keys it opened with); a per_user one (each instance gets its own volumes) and
 // one whose volumes cannot run get the settings only, which the agent
 // refuses to start with (volume_unavailable). A volume area that cannot be
 // placed (no storage server for areas) is left out like that and logged; a
@@ -367,6 +381,7 @@ func (s *Service) documentVolumes(ctx context.Context, c routing.WorkloadContain
 	tc := newAreaTargetCache(s, workload)
 	defer tc.pushChanged()
 	owner := workloadVolumeOwner(c.ID, "")
+	keyless := adminStopped(c)
 	for i := range out {
 		va, didChange, err := s.ensureVolumeArea(ctx, owner, out[i].Name)
 		if volumeAreaUnavailable(err) {
@@ -375,6 +390,13 @@ func (s *Service) documentVolumes(ctx context.Context, c routing.WorkloadContain
 		}
 		if err != nil {
 			return nil, err
+		}
+		if keyless {
+			// The area id stays (it is in the spec hash, and the agent
+			// keeps its working copy by it); the keys come back with the
+			// admin start, which pushes a new document anyway.
+			out[i].AreaID = va.area.ID
+			continue
 		}
 		targets, err := tc.targetsOf(ctx, va.area.StorageServerID, didChange)
 		if err != nil {

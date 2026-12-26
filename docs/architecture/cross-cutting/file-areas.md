@@ -1083,8 +1083,15 @@ it is stable across a ServerAgent restart. A single-instance container's volume 
 the secret, the targets, the relay URL and the lease holder) are in the **workload document**; a per-user
 container's definition carries settings only, and each instance gets `kind: "volume"` entries in
 `X-OP-Instance-Areas` (built lazily, only on the `instance_env_required` retry, writer `volume <name>`). A DEK of a
-declared but **stopped** single-instance volume is therefore in the sealed document and in the agent's memory
-while the container is stopped ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
+declared single-instance volume is therefore **on disk** in the agent's document cache (the DEK and the bearer
+sealed by an agent-key subkey, the key on the same host) and in its memory, not in memory only. An
+**admin-stopped** container (`admin_state` `force_stopped`, or mode `manual` without `force_running`, the cases
+the agent cannot start from by itself) is sent **without** the DEK, secret, targets and lease holder; its entries keep
+the area id, so the spec hash and the retained copy do not change. The agent refuses a start from such an entry as
+`volume_unavailable`; the admin start changes the admin state, which pushes a new document with the keys, and a
+set that is already open (a stop in progress) keeps the keys it opened with, so a final push is not cut. An
+`always`, `pinned` or `on_demand` container that is merely down restarts without a gateway round trip and keeps its
+keys ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
 
 **Start.** The ServerAgent acquires the lease **before** it creates the container. A lease held by another run
 refuses the start as `volume_leased` (retried with the usual backoff within twice the lease TTL, since a moved
@@ -1134,7 +1141,8 @@ unpushed changes, or the stage failed) and removes it otherwise. The marker is w
 synced, renamed and its directory synced. The copy is then kept past the grace
 period as long as the definition and its area stay in the workload document, and the next start (or another
 instance key of the same definition with the same area) moves it over and pushes it. Retention is **bounded**:
-the document's container entry lists `volume_area_ids` (omitted past 256 or without usable file areas, then the
+the document's container entry lists `volume_area_ids` (also for a container whose volumes were all removed from
+the definition, while its areas live; omitted past 256 or without usable file areas, then the
 agent keeps by age only), and the agent deletes a retained directory whose area is no longer listed, whose
 definition left the document, or whose marker was last refreshed more than **7 days** ago, checked at every document, when a
 definition is forgotten and hourly. The marker holds the generation of the newest `restored` mark the copy saw;
@@ -1232,7 +1240,8 @@ its volumes). An agent keeps reporting a container removed from the document, wh
   the four capabilities of [§18](#18-workload-volumes)).
 - **Plaintext working copies.** A working copy on a workload server's disk is **plaintext** (a session's roots, a
   volume's files, a retained copy of up to 7 days) and its DEK is in the agent's memory while an instance needs
-  it. The areas directory should be owned by the agent and on an encrypted volume where that matters
+  it; a single-instance volume's DEK and bearer are also in the agent's on-disk document cache (sealed by an
+  agent-key subkey on the same host) unless the container is admin-stopped ([§18](#18-workload-volumes)). The areas directory should be owned by the agent and on an encrypted volume where that matters
   ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
 - **A compaction holds the area lock** of the storage server for its segment rewrites, so appends and reads of
   that area wait; it runs at most hourly per area and rewrites only the segments that hold a truncation edge or
