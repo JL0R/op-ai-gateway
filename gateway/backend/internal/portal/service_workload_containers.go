@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"maps"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
@@ -109,6 +110,19 @@ type WorkloadContainerDTO struct {
 	// State is the gateway-side part of the effective state; Reason refines it.
 	State  string `json:"state"`
 	Reason string `json:"reason,omitempty"`
+	// Sync is the agent's sync code for the container's own volumes
+	// (sync.final_push_failed while a volume's final push is failing).
+	Sync string `json:"sync,omitempty"`
+	// LeaseHolderKind and LeaseHolderServerName say, with reason
+	// volume_leased, who holds the volume's lease. Kind server: a server the
+	// caller may see, named by LeaseHolderServerName (typically the old server
+	// of a moved container, whose final push is pending). Kind restore: an
+	// admin restore of the volume (no name). Kind other: a server the caller
+	// may not see, a holder the gateway does not know, or a holder whose
+	// lookup failed; the name is empty, except that a system admin sees the
+	// raw id of an unknown holder.
+	LeaseHolderKind       string `json:"lease_holder_kind,omitempty"`
+	LeaseHolderServerName string `json:"lease_holder_server_name,omitempty"`
 	// Since, Restarts, ExitCode and MemoryBytes are the agent's report; they
 	// are set only while the state itself comes from the agent.
 	Since            *time.Time `json:"since,omitempty"`
@@ -346,7 +360,7 @@ func applyContainerStatus(dto *WorkloadContainerDTO, st *WorkloadContainerStatus
 		dto.State, dto.Reason = containerStateUnknown, ""
 		return
 	}
-	dto.State, dto.Reason = st.State, st.Reason
+	dto.State, dto.Reason, dto.Sync = st.State, st.Reason, st.Sync
 	if !st.Since.IsZero() {
 		since := st.Since
 		dto.Since = &since
@@ -358,7 +372,9 @@ func applyContainerStatus(dto *WorkloadContainerDTO, st *WorkloadContainerStatus
 	}
 }
 
-func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadContainer, values map[string]string, settingsOK bool) (WorkloadContainerDTO, error) {
+// workloadContainerDTO builds the DTO of c for principal; the principal only
+// decides how much of a lease holder the DTO names (leaseHolder).
+func (s *Service) workloadContainerDTO(ctx context.Context, principal auth.Token, c routing.WorkloadContainer, values map[string]string, settingsOK bool) (WorkloadContainerDTO, error) {
 	names, err := s.containerSecretNames(ctx, c.ID)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
@@ -392,9 +408,58 @@ func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadCo
 		return WorkloadContainerDTO{}, err
 	}
 	if dto.State == containerStateUnknown {
-		applyContainerStatus(&dto, reportedContainerStatus(s.workloadCapsOf(server.ID), c.ID))
+		st := reportedContainerStatus(s.workloadCapsOf(server.ID), c.ID)
+		applyContainerStatus(&dto, st)
+		if st != nil && st.LeaseHolderServer != "" {
+			dto.LeaseHolderKind, dto.LeaseHolderServerName = s.leaseHolder(ctx, principal, st.LeaseHolderServer)
+		}
 	}
 	return dto, nil
+}
+
+// The kinds of a volume lease's holder in WorkloadContainerDTO.
+const (
+	leaseHolderKindServer  = "server"
+	leaseHolderKindRestore = "restore"
+	leaseHolderKindOther   = "other"
+)
+
+// RestoreLeaseHolderServer is the holder's server part of a gateway restore's
+// volume lease: the gateway holds it as "gateway-restore/<job>", and the
+// agent reports only the part before the slash. Server ids are
+// "srv_<hex>", so no server has this id.
+const RestoreLeaseHolderServer = "gateway-restore"
+
+// leaseHolder is the kind and the shown name of the holder id of a volume's
+// lease (WorkloadContainerDTO.LeaseHolderKind). A server is named only when
+// principal may see it (system, or authorizeServerView); an unknown id is
+// shown as itself to system admins only. The lookup is best effort: a store
+// error is logged and gives the neutral kind, so one bad lookup never fails a
+// container list.
+func (s *Service) leaseHolder(ctx context.Context, principal auth.Token, id string) (kind, name string) {
+	if id == RestoreLeaseHolderServer {
+		return leaseHolderKindRestore, ""
+	}
+	server, err := s.routes.AIServerByID(ctx, id)
+	switch {
+	case errors.Is(err, storeerr.ErrNotFound):
+		if isSystem(principal) {
+			return leaseHolderKindOther, id
+		}
+		return leaseHolderKindOther, ""
+	case err != nil:
+		slog.Warn("portal: lease holder lookup failed; the container shows a neutral holder", "server_id", id, "error", err)
+		return leaseHolderKindOther, ""
+	case isSystem(principal):
+		return leaseHolderKindServer, server.Name
+	}
+	if _, err := s.authorizeServerView(ctx, principal, id); err != nil {
+		if !errors.Is(err, ErrServerNotFound) {
+			slog.Warn("portal: lease holder access check failed; the container shows a neutral holder", "server_id", id, "error", err)
+		}
+		return leaseHolderKindOther, ""
+	}
+	return leaseHolderKindServer, server.Name
 }
 
 // containerResourceGroupIDs lists the ids of the resource groups linked to a
@@ -438,7 +503,7 @@ func (s *Service) ListWorkloadContainers(ctx context.Context, principal auth.Tok
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
 	out := make([]WorkloadContainerDTO, 0, len(containers))
 	for _, c := range containers {
-		dto, err := s.workloadContainerDTO(ctx, c, values, settingsOK)
+		dto, err := s.workloadContainerDTO(ctx, principal, c, values, settingsOK)
 		if err != nil {
 			return nil, err
 		}
@@ -522,16 +587,16 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		return WorkloadContainerDTO{}, err
 	}
 	s.workloadDocumentChanged(server.ID)
-	return s.reloadContainerDTO(ctx, c.ID)
+	return s.reloadContainerDTO(ctx, principal, c.ID)
 }
 
-func (s *Service) reloadContainerDTO(ctx context.Context, id string) (WorkloadContainerDTO, error) {
+func (s *Service) reloadContainerDTO(ctx context.Context, principal auth.Token, id string) (WorkloadContainerDTO, error) {
 	c, err := s.routes.WorkloadContainer(ctx, id)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
-	return s.workloadContainerDTO(ctx, c, values, settingsOK)
+	return s.workloadContainerDTO(ctx, principal, c, values, settingsOK)
 }
 
 // UpdateWorkloadContainer replaces a definition's editable fields. The slug,
@@ -615,7 +680,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if previousServer != server.ID {
 		s.workloadDocumentChanged(previousServer)
 	}
-	return s.reloadContainerDTO(ctx, id)
+	return s.reloadContainerDTO(ctx, principal, id)
 }
 
 // sealRegistryAuth is the stored registry credential after a request: cur
@@ -735,7 +800,7 @@ func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal aut
 	}
 	s.dropIfChanged(ctx, drop, c)
 	s.workloadDocumentChanged(c.ServerID)
-	return s.reloadContainerDTO(ctx, id)
+	return s.reloadContainerDTO(ctx, principal, id)
 }
 
 // validateContainerSecrets checks the secrets to set: a valid env name, a
@@ -814,7 +879,7 @@ func (s *Service) SetWorkloadContainerAdminState(ctx context.Context, principal 
 		return WorkloadContainerDTO{}, err
 	}
 	s.workloadDocumentChanged(c.ServerID)
-	return s.reloadContainerDTO(ctx, id)
+	return s.reloadContainerDTO(ctx, principal, id)
 }
 
 // Bounds of the container energy read's days parameter.

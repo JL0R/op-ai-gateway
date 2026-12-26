@@ -379,7 +379,7 @@ func TestWorkloadContainerEffectiveStatePrecedence(t *testing.T) {
 				ID: "ctr_1", Slug: "app", Name: "app", ServerID: id, Image: testContainerImage, MemoryMB: 64, Mode: routing.WorkloadModePinned,
 				IdleTimeoutSeconds: 1, StartupTimeoutSeconds: 1, CreatedAt: now, UpdatedAt: now,
 			}
-			dto, err := svc.workloadContainerDTO(ctx, c, nil, false)
+			dto, err := svc.workloadContainerDTO(ctx, token("usr_s", "system", "admin"), c, nil, false)
 			if err != nil || dto.State != tt.wantState || dto.Reason != tt.wantReason {
 				t.Fatalf("state = %q/%q err=%v, want %q/%q", dto.State, dto.Reason, err, tt.wantState, tt.wantReason)
 			}
@@ -417,14 +417,119 @@ func TestWorkloadContainerDTOMergesAgentStatus(t *testing.T) {
 		Docker:     &WorkloadKindCaps{Allowed: true, Available: true},
 		Containers: []WorkloadContainerStatus{{ID: "ctr_1", State: "running", Restarts: 2}},
 	})
-	dto, err := svc.workloadContainerDTO(ctx, c, nil, false)
+	dto, err := svc.workloadContainerDTO(ctx, token("usr_s", "system", "admin"), c, nil, false)
 	if err != nil || dto.State != "running" || dto.Restarts != 2 {
 		t.Fatalf("dto = %q restarts=%d err=%v", dto.State, dto.Restarts, err)
 	}
 	svc.NoteWorkloadCaps("srv", &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}})
-	if dto, err = svc.workloadContainerDTO(ctx, c, nil, false); err != nil || dto.State != "unknown" {
+	if dto, err = svc.workloadContainerDTO(ctx, token("usr_s", "system", "admin"), c, nil, false); err != nil || dto.State != "unknown" {
 		t.Fatalf("unreported = %q err=%v", dto.State, err)
 	}
+}
+
+// TestWorkloadContainerDTOSyncAndLeaseHolder: the DTO carries the agent's sync
+// code and, for a volume_leased start, who holds the volume's lease. A server
+// holder is named only for a caller who may see that server; everyone else
+// gets a neutral holder. A gateway restore is its own kind, and an id the
+// gateway does not know is shown (as itself) to system admins only.
+func TestWorkloadContainerDTOSyncAndLeaseHolder(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	reader := fakeAgentPresenceReader{reporting: map[string]bool{"srv": true}}
+	svc, routes := newAgentStatusTestService(t, now, reader)
+	ctx := context.Background()
+	for _, srv := range []routing.AIServer{
+		{ID: "srv", Name: "new host", Domain: "srv.example.test", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleWorkload}, CreatedAt: now, UpdatedAt: now},
+		{ID: "srv_old", Name: "old host", Domain: "old.example.test", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleWorkload}, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := routes.CreateAIServer(ctx, srv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// usr_owner manages the container's server only; usr_admin manages both.
+	if err := routes.SetServerOwners(ctx, "srv", []string{"usr_owner", "usr_admin"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := routes.SetServerOwners(ctx, "srv_old", []string{"usr_admin"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := routes.ReplaceWorkloadKinds(ctx, "srv", []routing.WorkloadKind{{Kind: "docker"}}); err != nil {
+		t.Fatal(err)
+	}
+	svc.agentFeatures = fakeAgentFeatures{"srv": {AgentFeatureWorkloadDocker}}
+	c := routing.WorkloadContainer{
+		ID: "ctr_1", Slug: "app", Name: "app", ServerID: "srv", Image: testContainerImage, MemoryMB: 64, Mode: routing.WorkloadModePinned,
+		IdleTimeoutSeconds: 1, StartupTimeoutSeconds: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := routes.CreateWorkloadContainer(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	system, coManager, bothOwner := token("usr_s", "system", "admin"), token("usr_owner", "admin"), token("usr_admin", "admin")
+	report := func(principal auth.Token, st WorkloadContainerStatus) WorkloadContainerDTO {
+		t.Helper()
+		svc.NoteWorkloadCaps("srv", &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}, Containers: []WorkloadContainerStatus{st}})
+		dto, err := svc.workloadContainerDTO(ctx, principal, c, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dto
+	}
+	leased := func(holder string) WorkloadContainerStatus {
+		return WorkloadContainerStatus{ID: "ctr_1", State: "backoff", Reason: "volume_leased", LeaseHolderServer: holder}
+	}
+	if dto := report(system, WorkloadContainerStatus{ID: "ctr_1", State: "stopping", Reason: "image_not_allowed", Sync: "sync.final_push_failed"}); dto.State != "stopping" ||
+		dto.Reason != "image_not_allowed" || dto.Sync != "sync.final_push_failed" || dto.LeaseHolderServerName != "" || dto.LeaseHolderKind != "" {
+		t.Fatalf("failing final push: %+v", dto)
+	}
+	for _, tc := range []struct {
+		name, holder string
+		principal    auth.Token
+		wantName     string
+		wantKind     string
+	}{
+		{"visible server, system", "srv_old", system, "old host", leaseHolderKindServer},
+		{"visible server, owner of both", "srv_old", bothOwner, "old host", leaseHolderKindServer},
+		{"invisible server", "srv_old", coManager, "", leaseHolderKindOther},
+		{"restore, system", RestoreLeaseHolderServer, system, "", leaseHolderKindRestore},
+		{"restore, co-manager", RestoreLeaseHolderServer, coManager, "", leaseHolderKindRestore},
+		{"unknown id, system", "srv_gone", system, "srv_gone", leaseHolderKindOther},
+		{"unknown id, co-manager", "srv_gone", coManager, "", leaseHolderKindOther},
+	} {
+		if dto := report(tc.principal, leased(tc.holder)); dto.Reason != "volume_leased" || dto.Sync != "" ||
+			dto.LeaseHolderServerName != tc.wantName || dto.LeaseHolderKind != tc.wantKind {
+			t.Errorf("%s: name=%q kind=%q, want %q %q", tc.name, dto.LeaseHolderServerName, dto.LeaseHolderKind, tc.wantName, tc.wantKind)
+		}
+	}
+	raw, err := json.Marshal(report(system, leased("srv_old")))
+	if err != nil || !strings.Contains(string(raw), `"lease_holder_server_name":"old host"`) ||
+		!strings.Contains(string(raw), `"lease_holder_kind":"server"`) || strings.Contains(string(raw), `"sync"`) {
+		t.Fatalf("wire form: %s %v", raw, err)
+	}
+
+	// A failed holder lookup is best effort: the list still comes back, with
+	// the neutral holder, even for a system admin.
+	setWorkloadModule(t, svc, true)
+	svc.routes = failServerLookupStore{MemoryStore: routes, failID: "srv_broken"}
+	svc.NoteWorkloadCaps("srv", &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}, Containers: []WorkloadContainerStatus{leased("srv_broken")}})
+	list, err := svc.ListWorkloadContainers(ctx, system)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list with a failing holder lookup: %+v %v", list, err)
+	}
+	if dto := list[0]; dto.LeaseHolderServerName != "" || dto.LeaseHolderKind != leaseHolderKindOther {
+		t.Fatalf("failing holder lookup: name=%q kind=%q", dto.LeaseHolderServerName, dto.LeaseHolderKind)
+	}
+}
+
+// failServerLookupStore fails AIServerByID for one server id.
+type failServerLookupStore struct {
+	*routing.MemoryStore
+	failID string
+}
+
+func (s failServerLookupStore) AIServerByID(ctx context.Context, id string) (routing.AIServer, error) {
+	if id == s.failID {
+		return routing.AIServer{}, errors.New("store unavailable")
+	}
+	return s.MemoryStore.AIServerByID(ctx, id)
 }
 
 func TestWorkloadContainerRegistryAuthValidation(t *testing.T) {

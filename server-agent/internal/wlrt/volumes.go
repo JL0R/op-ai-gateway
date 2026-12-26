@@ -270,6 +270,9 @@ type volumeCopy struct {
 	pause    bool
 	pre      []string
 	interval time.Duration
+	// keepOwners: the agent may chown, so the copy keeps each entry's
+	// owner (areasync.Spec.KeepOwners) and the mirrors carry it.
+	keepOwners bool
 	// seenRestored is the generation of the newest "restored" mark of the area
 	// when the copy was opened with the lease held (0: none), set before the
 	// loop and the final push run.
@@ -339,7 +342,7 @@ func (v *volumeCopy) stopLoop() {
 // removes from work/ what vol/ no longer has). An error means work/ is not
 // a full copy: it must not be pushed (what could not be read is kept in
 // work/ as it was, never removed).
-func (v *volumeCopy) stage() error { return mirrorTree(v.vol, v.work, nil) }
+func (v *volumeCopy) stage() error { return mirrorTree(v.vol, v.work, v.keepOwners) }
 
 func (v *volumeCopy) setProblem(code string) { v.problem.Store(code) }
 
@@ -478,16 +481,31 @@ func (ia *instanceAreas) volumeLeaseLost() bool { return ia.volumeLost.Load() }
 // ownVolumes gives every volume tree the container's numeric user (user is
 // the configured "uid" or "uid:gid"; a name or no user leaves the trees as
 // they are -- the agent's own, usually root -- for an entrypoint that starts
-// as root and chowns its data itself).
+// as root and chowns its data itself). An entry whose area entry carries an
+// owner keeps it (the mirror into the tree set it, ADR-191). The copy learns
+// that owner as its fallback, so a scan adopts an older entry owned by it
+// instead of pushing its owner.
 func (ia *instanceAreas) ownVolumes(user string) {
 	o := numericOwner(user)
-	if o == nil {
-		return
-	}
-	for _, v := range ia.vols {
-		if v != nil {
-			chownTree(v.vol, o)
+	for i, v := range ia.vols {
+		if v == nil {
+			continue
 		}
+		var cp *areasync.Copy
+		if i < len(ia.copies) {
+			cp = ia.copies[i]
+		}
+		if cp != nil {
+			cp.SetFallbackOwner(o)
+		}
+		if o == nil {
+			continue
+		}
+		var owned map[string]bool
+		if cp != nil {
+			owned = cp.OwnedNames()
+		}
+		chownTree(v.vol, o, owned)
 	}
 }
 
@@ -512,9 +530,17 @@ func numericOwner(user string) *areasync.Owner {
 // exists, and whatever an earlier run left in it is staged into work/ first,
 // so the pull keeps it as local changes (pushed later; a path the area
 // changed meanwhile keeps a conflict copy). No container runs on vol/ now:
-// the start pipeline swept the instance's containers before.
+// the start pipeline swept the instance's containers before. A new vol/ is
+// 0755 whatever the agent's umask (Mkdir applies it), so a non-root image
+// user can reach the mount point; an existing one keeps the mode the
+// container gave it.
 func openVolumeTree(v *volumeCopy) error {
-	if err := os.Mkdir(v.vol, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+	switch err := os.Mkdir(v.vol, 0o755); {
+	case err == nil:
+		if err := os.Chmod(v.vol, 0o755); err != nil {
+			return err
+		}
+	case !errors.Is(err, fs.ErrExist):
 		return err
 	}
 	if fi, err := os.Lstat(v.vol); err != nil || !fi.IsDir() {
@@ -785,18 +811,20 @@ const mirrorPrefix = ".opvol-tmp-"
 
 // mirrorTree makes the tree at dst a copy of the tree at src: directories,
 // regular files (content, permission bits and modification time) and
-// symbolic links (never followed). A file whose size, mode and modification
-// time already match is left alone, so a repeated mirror copies only what
-// changed since the last one; a changed file is copied to a temporary name
+// symbolic links (never followed). A file whose size and modification time
+// already match is left alone (its mode and owner set in place when they
+// differ), so a repeated mirror copies only what changed since the last one;
+// a changed file is copied to a temporary name
 // (a reflink where the file system can, else a byte copy) and renamed into
 // place. What dst has that src lacks is removed; devices, FIFOs and sockets
 // are not copied. Everything goes through os.Root on both trees, so no link
-// in either can make it read or write outside them. own, when set, owns every
-// entry the mirror creates in dst. An entry that vanished while a running
+// in either can make it read or write outside them. Every directory and file
+// gets its source's mode, setuid, setgid and sticky included, and with
+// keepOwners its numeric owner (ADR-191). An entry that vanished while a running
 // container rewrote the tree is skipped (and goes from dst); one that cannot
 // be read or copied otherwise is kept in dst as it was, never pruned, and the
 // first such failure returned after the whole tree was mirrored (fail).
-func mirrorTree(src, dst string, own *areasync.Owner) error {
+func mirrorTree(src, dst string, keepOwners bool) error {
 	sr, err := os.OpenRoot(src)
 	if err != nil {
 		return err
@@ -807,7 +835,7 @@ func mirrorTree(src, dst string, own *areasync.Owner) error {
 		return err
 	}
 	defer func() { _ = dr.Close() }()
-	m := &mirror{src: sr, dst: dr, own: own, seen: map[string]bool{".": true}}
+	m := &mirror{src: sr, dst: dr, keepOwners: keepOwners, seen: map[string]bool{".": true}}
 	_ = fs.WalkDir(sr.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			// What could not be read is kept in dst as it was: nothing
@@ -824,17 +852,28 @@ func mirrorTree(src, dst string, own *areasync.Owner) error {
 		return m.entry(name, d)
 	})
 	m.prune()
+	m.setDirMetas()
 	return m.err
 }
 
 type mirror struct {
-	src, dst *os.Root
-	own      *areasync.Owner
-	seen     map[string]bool
+	src, dst   *os.Root
+	keepOwners bool
+	seen       map[string]bool
 	// kept are the source entries that could not be read or mirrored:
 	// they and everything below them stay in dst untouched by prune.
 	kept []string
+	// dirs are the directories whose mode or owner is set once the walk is
+	// done (setDirMetas), in walk order.
+	dirs []dirMeta
 	err  error
+}
+
+// dirMeta is a directory of dst and the source info whose mode and owner
+// it gets.
+type dirMeta struct {
+	name string
+	info fs.FileInfo
 }
 
 // fail records that source entry name could not be mirrored. One that
@@ -868,10 +907,34 @@ func (m *mirror) keep(err error) {
 	}
 }
 
-func (m *mirror) chown(name string) {
-	if m.own != nil {
-		_ = m.dst.Lchown(name, m.own.UID, m.own.GID)
+// metaBits are the mode bits the mirror keeps: permissions, setuid, setgid
+// and sticky.
+const metaBits = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+
+// sameMeta reports whether the dst entry di already has the mode (and,
+// with keepOwners, the owner) of the source entry info.
+func (m *mirror) sameMeta(di, info fs.FileInfo) bool {
+	if di.Mode()&metaBits != info.Mode()&metaBits {
+		return false
 	}
+	if !m.keepOwners {
+		return true
+	}
+	a, aok := areasync.FileOwner(di)
+	b, bok := areasync.FileOwner(info)
+	return aok == bok && a == b
+}
+
+// meta gives dst's name the owner (with keepOwners) and then the mode of the
+// source entry info: a chown clears setuid and setgid. Failures are
+// ignored, as the agent checked it may chown and set modes.
+func (m *mirror) meta(name string, info fs.FileInfo) {
+	if m.keepOwners {
+		if o, ok := areasync.FileOwner(info); ok {
+			_ = m.dst.Lchown(name, o.UID, o.GID)
+		}
+	}
+	_ = m.dst.Chmod(name, info.Mode()&metaBits)
 }
 
 // entry mirrors one source entry; fs.SkipDir for a directory that could
@@ -906,29 +969,47 @@ func (m *mirror) entry(name string, d fs.DirEntry) error {
 	return nil
 }
 
-// dir makes name a directory in dst (with src's permission bits when it is
-// new); a non-directory in its place goes.
+// dir makes name a directory in dst; a non-directory in its place goes.
+// It gets src's mode (and owner) after the walk (setDirMetas): set now, a
+// mode without write permission would keep the mirror from filling it.
 func (m *mirror) dir(name string, info fs.FileInfo) error {
 	if di, err := m.dst.Lstat(name); err == nil {
 		if di.IsDir() {
+			if !m.sameMeta(di, info) {
+				m.dirs = append(m.dirs, dirMeta{name, info})
+			}
 			return nil
 		}
 		if err := m.dst.RemoveAll(name); err != nil {
 			return err
 		}
 	}
-	if err := m.dst.Mkdir(name, info.Mode().Perm()); err != nil {
+	if err := m.dst.Mkdir(name, 0o700); err != nil {
 		return err
 	}
-	_ = m.dst.Chmod(name, info.Mode().Perm())
-	m.chown(name)
+	m.dirs = append(m.dirs, dirMeta{name, info})
 	return nil
 }
 
-// file copies the regular file name unless dst holds it unchanged.
+// setDirMetas gives the directories the walk recorded their source's mode
+// and owner, children before parents. One whose source could not be read
+// (kept) stays as it was.
+func (m *mirror) setDirMetas() {
+	for i := len(m.dirs) - 1; i >= 0; i-- {
+		if d := m.dirs[i]; !m.isKept(d.name) {
+			m.meta(d.name, d.info)
+		}
+	}
+}
+
+// file copies the regular file name unless dst holds it unchanged; one
+// whose mode or owner alone differs gets them in place.
 func (m *mirror) file(name string, info fs.FileInfo) error {
 	if di, err := m.dst.Lstat(name); err == nil {
-		if di.Mode().IsRegular() && di.Size() == info.Size() && di.ModTime().Equal(info.ModTime()) && di.Mode().Perm() == info.Mode().Perm() {
+		if di.Mode().IsRegular() && di.Size() == info.Size() && di.ModTime().Equal(info.ModTime()) {
+			if !m.sameMeta(di, info) {
+				m.meta(name, info)
+			}
 			return nil
 		}
 		if di.IsDir() {
@@ -949,7 +1030,7 @@ func (m *mirror) file(name string, info fs.FileInfo) error {
 }
 
 // copyToTemp copies src's name to a temporary file next to dst's name with
-// its permission bits and modification time and returns the temporary name.
+// its mode (and owner) and modification time and returns the temporary name.
 func (m *mirror) copyToTemp(name string, info fs.FileInfo) (string, error) {
 	in, err := m.src.Open(name)
 	if err != nil {
@@ -974,8 +1055,7 @@ func (m *mirror) copyToTemp(name string, info fs.FileInfo) (string, error) {
 		_ = m.dst.Remove(tmp)
 		return "", err
 	}
-	_ = m.dst.Chmod(tmp, info.Mode().Perm())
-	m.chown(tmp)
+	m.meta(tmp, info)
 	if err := m.dst.Chtimes(tmp, info.ModTime(), info.ModTime()); err != nil {
 		_ = m.dst.Remove(tmp)
 		return "", err
@@ -999,11 +1079,7 @@ func (m *mirror) link(name string) error {
 			return err
 		}
 	}
-	if err := m.dst.Symlink(target, name); err != nil {
-		return err
-	}
-	m.chown(name)
-	return nil
+	return m.dst.Symlink(target, name)
 }
 
 // prune removes what dst has that the source walk did not mirror.

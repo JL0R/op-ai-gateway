@@ -231,11 +231,26 @@ func (sc *scanResult) dropIgnoredOnlyDirs(index map[string]indexEntry, ignoredIn
 // sorted. An ignored path is never a change, so ignoring a synced path keeps
 // it in the area; nor is a path the scan could not see because a directory
 // above it was unreadable.
+//
+// For a KeepModes copy it also settles the index entries that record no
+// mode or owner yet (an older agent's, a pulled entry without them): one
+// whose local mode and owner are the defaults a materialization gives takes
+// them into the index (a side effect of every scan, PendingChanges
+// included; harmless, the next Push saves the index), any other is a
+// change, pushed once without reading its content (chunkOps).
 func (c *Copy) localChanges(sc *scanResult) []string {
 	ign := c.ign.Load()
 	var out []string
 	for p, l := range sc.nodes {
-		if b, ok := c.index[p]; !ok || localChanged(l, &b) {
+		b, ok := c.index[p]
+		if !ok || c.localChanged(l, &b) {
+			out = append(out, p)
+			continue
+		}
+		switch c.adoptMeta(l, &b) {
+		case metaAdopted:
+			c.index[p] = b
+		case metaBackfill:
 			out = append(out, p)
 		}
 	}
@@ -275,6 +290,9 @@ type pushOp struct {
 	ids        []string
 	sizes      []int64
 	entry      areaclient.Entry
+	// area is the area's node a metadata-only put reuses the content of
+	// (chunks, sizes and size; metaOnly).
+	area *areaclient.Node
 }
 
 // pushChanges pushes the changed paths: the chunks the server lacks, then
@@ -404,13 +422,18 @@ func (c *Copy) restoreDir(p string) error {
 		return err
 	}
 	rel, _ := hostRel(p)
-	if err := c.work.Mkdir(rel, 0o755); err != nil {
+	if err := c.mkdir(rel); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return nil
 		}
 		return err
 	}
 	c.own(rel)
+	if n, ok := c.tree.Nodes[p]; ok && c.keepModes() && n.Mode != nil {
+		// The area keeps it with its mode: so does the working tree.
+		o, hasOwner := c.ownerOf(n)
+		_ = setDirMeta(c.work, rel, fsMode(*n.Mode), true, o, hasOwner)
+	}
 	return nil
 }
 
@@ -439,6 +462,28 @@ func (c *Copy) uploadChunks(ctx context.Context, ops []*pushOp) (_ []*pushOp, sk
 	return ops, skipped + n, err
 }
 
+// testHookChunkLocal, when set, runs before chunkLocal reads a file.
+var testHookChunkLocal func(p string)
+
+// metaOnly returns the area node of op when op puts a file whose content is
+// its base's (size, mtime and exec bit unchanged; only the mode or owner
+// differ) and the area still holds that base.
+func (c *Copy) metaOnly(op *pushOp) (areaclient.Node, bool) {
+	l := op.node
+	if !c.keepModes() || l == nil || l.Type != areaclient.TypeFile {
+		return areaclient.Node{}, false
+	}
+	b, ok := c.index[op.path]
+	if !ok || localChanged(l, &b) {
+		return areaclient.Node{}, false
+	}
+	n, ok := c.tree.Nodes[op.path]
+	if !ok || n.Type != areaclient.TypeFile || n.VersionID != b.VersionID {
+		return areaclient.Node{}, false
+	}
+	return n, true
+}
+
 // chunkOps chunks the files among ops and returns the ops kept, every
 // chunk id once, and how many files were dropped (skipped) because they
 // could not be read.
@@ -446,6 +491,13 @@ func (c *Copy) chunkOps(ops []*pushOp) (_ []*pushOp, all []string, skipped int) 
 	seen := map[string]bool{}
 	kept := ops[:0]
 	for _, op := range ops {
+		if n, ok := c.metaOnly(op); ok {
+			// Only the mode or owner changed: the area's chunks are the
+			// content, nothing is read or uploaded.
+			op.ids, op.sizes, op.area = slices.Clone(n.Chunks), slices.Clone(n.Sizes), &n
+			kept = append(kept, op)
+			continue
+		}
 		if op.node != nil && op.node.Type == areaclient.TypeFile {
 			ids, sizes, err := c.chunkLocal(op.path, op.node, nil)
 			if err != nil {
@@ -554,6 +606,9 @@ func (u *uploader) flush() error {
 // is no longer l before or after the read is errChanged. Local failures
 // come back wrapped as local errors; fn's error is returned as is.
 func (c *Copy) chunkLocal(p string, l *localNode, fn func(id string, plain []byte) error) (ids []string, sizes []int64, err error) {
+	if testHookChunkLocal != nil {
+		testHookChunkLocal(p)
+	}
 	rel, _ := hostRel(p)
 	f, err := openRegular(c.work, rel)
 	if err != nil {
@@ -628,6 +683,17 @@ func (c *Copy) wireNode(op *pushOp) areaclient.Node {
 			n.Exec = b.Exec // the host has no exec bit to read
 		}
 	}
+	if c.keepModes() && l.Type != areaclient.TypeSymlink {
+		m := l.Mode
+		n.Mode = &m
+		if c.pushesOwner(op.path, l) {
+			uid, gid := l.Owner.UID, l.Owner.GID
+			n.UID, n.GID = &uid, &gid
+		}
+	}
+	if a := op.area; a != nil {
+		n.Size = a.Size // a metadata-only put: the area's content, whole
+	}
 	return n
 }
 
@@ -686,9 +752,15 @@ func (c *Copy) recordPushed(batch []*pushOp) {
 			continue
 		}
 		l := op.node
-		c.index[op.path] = indexEntry{
+		b := indexEntry{
 			Type: l.Type, FileID: op.entry.FileID, VersionID: op.entry.NewVersionID,
 			Size: l.Size, MTimeNS: l.MTimeNS, Exec: l.Exec, Target: l.Target, Chunks: op.ids,
 		}
+		owner := c.pushesOwner(op.path, l) // before b replaces the base
+		c.setMeta(&b, nil, l)
+		if !owner {
+			b.UID, b.GID = nil, nil
+		}
+		c.index[op.path] = b
 	}
 }

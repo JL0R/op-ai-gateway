@@ -109,8 +109,8 @@ func startFilesLoop(srv *gateway.Server) context.CancelFunc {
 		sweep:  srv.Portal.SweepFileAreas,
 		purge:  srv.PurgeFileArea,
 		areas:  srv.Portal.LiveFileAreas,
-		// Compaction and purge run as the system (gateway.Server wraps
-		// the system caller); nothing else does.
+		// Compaction runs as the system (gateway.Server wraps the system
+		// caller for it); purge takes its access directly.
 		compact: srv.CompactFileArea,
 		mark:    srv.Portal.MarkFileAreaCompacted,
 		now:     func() time.Time { return time.Now().UTC() },

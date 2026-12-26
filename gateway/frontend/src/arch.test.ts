@@ -144,6 +144,8 @@ const CHAT_PUBLIC_ENTRIES = new Set([
   // picker's and the overlay's props from useChatSuggestions.
   'components/chat/suggest/GhostTextField.tsx',
   'components/chat/suggest/useChatSuggestions.ts',
+  // The Chat page renders ChatView, the thread view that wires the chat hooks and parts.
+  'components/chat/ChatView.tsx',
 ]);
 
 function describeEdge(e: Edge): string {
@@ -279,7 +281,7 @@ describe('frontend architecture: layer boundaries', () => {
   it('components/chat/** internals are only reachable through their public entries', () => {
     // Verified against today's real external importers of chat/*:
     //   App.tsx               -> components/chat/ChatStore
-    //   components/Chat.tsx   -> components/chat/ChatStore, components/chat/ChatSidebar
+    //   components/Chat.tsx   -> components/chat/ChatView
     //   components/NavSidebar.tsx -> components/chat/ChatStore
     // chatDoc.ts / useChatRuns.ts / useChatPersistence.ts are never imported
     // from outside components/chat/** — they are chat-internal wiring.

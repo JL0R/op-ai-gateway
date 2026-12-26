@@ -575,7 +575,11 @@ type instanceAreas struct {
 	dockerID string // the instance's container, once known
 	stopped  bool   // the container writes no more (stopped, killed or removed)
 	failed   bool   // a final push failed or could not be made yet
-	finished bool   // every copy is closed (pushed or given up)
+	// pushFailed: a final push was made (close) and failed; unlike failed,
+	// not set for a set whose container is not known to be stopped, which
+	// was never pushed (markFailed).
+	pushFailed bool
+	finished   bool // every copy is closed (pushed or given up)
 }
 
 func (ia *instanceAreas) setContainer(id string) {
@@ -604,6 +608,9 @@ func (ia *instanceAreas) isStopped() bool {
 	return ia.stopped
 }
 
+// markFailed marks the set pending for a container not known to be
+// stopped: no final push was made (and none may be until it is gone), so
+// the set is not pushFailing.
 func (ia *instanceAreas) markFailed() {
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
@@ -616,6 +623,15 @@ func (ia *instanceAreas) pending() bool {
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
 	return ia.failed && !ia.finished
+}
+
+// pushFailing reports a set whose final push was made and failed, and is
+// not finished yet: the container-level sync.final_push_failed. A set that
+// is pending only because its container could not be stopped is not.
+func (ia *instanceAreas) pushFailing() bool {
+	ia.mu.Lock()
+	defer ia.mu.Unlock()
+	return ia.pushFailed && !ia.finished
 }
 
 func (ia *instanceAreas) isFinished() bool {
@@ -638,7 +654,7 @@ func (r *Runtime) policyMounts(mounts []docker.Mount) error {
 	}
 	root := r.o.AreasDir
 	if root == "" || !filepath.IsAbs(root) {
-		return startRefusal{ReasonMountRefused}
+		return startRefusal{reason: ReasonMountRefused}
 	}
 	root = filepath.Clean(root)
 	for _, m := range mounts {
@@ -647,7 +663,7 @@ func (r *Runtime) policyMounts(mounts []docker.Mount) error {
 		if m.Type != docker.MountTypeBind || src != m.Source || err != nil || rel == "." || rel == ".." ||
 			strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) || !r.areas.isCreated(src) ||
 			!r.mountTargetAllowed(src, m.Target) {
-			return startRefusal{ReasonMountRefused}
+			return startRefusal{reason: ReasonMountRefused}
 		}
 	}
 	return nil
@@ -669,8 +685,29 @@ func (r *Runtime) mountTargetAllowed(src, target string) bool {
 }
 
 // startRefusal is a start the runtime refused itself; reason is reported
-// like a Docker reason.
-type startRefusal struct{ reason string }
+// like a Docker reason. holderServer is, for volume_leased, the server id of
+// the lease's holder (leaseHolderServer).
+type startRefusal struct{ reason, holderServer string }
+
+// leaseHolderServer is the server id of a volume lease's holder
+// (<server id>/<owner id>): the part before the first slash, "" when the
+// holder has no such part or it is not a short printable token. The rest
+// (a container id, for a per-user volume also the user) is never reported.
+func leaseHolderServer(holder string) string {
+	id, _, ok := strings.Cut(holder, "/")
+	if !ok || id == "" || len(id) > maxHolderServerID {
+		return ""
+	}
+	for _, r := range id {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '-' && r != '.' {
+			return ""
+		}
+	}
+	return id
+}
+
+// maxHolderServerID bounds the server id leaseHolderServer reports.
+const maxHolderServerID = 128
 
 func (e startRefusal) Error() string { return "workload start refused: " + e.reason }
 
@@ -685,7 +722,7 @@ func (r *Runtime) openAreas(ctx context.Context, iid, parent, key string, areas 
 	r.abandonAreas(iid)
 	ia := &instanceAreas{iid: iid, parent: parent, key: key}
 	if !areaDirName.MatchString(iid) {
-		return nil, startRefusal{ReasonAreaSyncFailed}
+		return nil, startRefusal{reason: ReasonAreaSyncFailed}
 	}
 	owner := r.areaOwner(iid, areas)
 	for _, a := range areas {
@@ -694,7 +731,7 @@ func (r *Runtime) openAreas(ctx context.Context, iid, parent, key string, areas 
 			// off, no storage server): never start without it.
 			ia.done = make([]bool, len(ia.copies))
 			ia.abandon()
-			return nil, startRefusal{ReasonVolumeUnavailable}
+			return nil, startRefusal{reason: ReasonVolumeUnavailable}
 		}
 		oc, err := r.openArea(ctx, iid, a, areas, owner, ia)
 		if err != nil {
@@ -736,19 +773,24 @@ func (r *Runtime) openAreas(ctx context.Context, iid, parent, key string, areas 
 }
 
 // openRefusal is the start refusal of area a that could not be opened:
-// another holder's lease is area_leased (volume_leased for a volume), any
-// other failure area_sync_failed (volume_unavailable).
+// another holder's lease is area_leased (volume_leased for a volume, with
+// the holder's server id), any other failure area_sync_failed
+// (volume_unavailable).
 func openRefusal(a InstanceArea, err error) startRefusal {
 	leased := errors.Is(err, areaclient.ErrLeased)
 	switch {
 	case a.Kind == AreaKindVolume && leased:
-		return startRefusal{ReasonVolumeLeased}
+		refused := startRefusal{reason: ReasonVolumeLeased}
+		if le, ok := errors.AsType[*areaclient.LeasedError](err); ok {
+			refused.holderServer = leaseHolderServer(le.Holder)
+		}
+		return refused
 	case a.Kind == AreaKindVolume:
-		return startRefusal{ReasonVolumeUnavailable}
+		return startRefusal{reason: ReasonVolumeUnavailable}
 	case leased:
-		return startRefusal{ReasonAreaLeased}
+		return startRefusal{reason: ReasonAreaLeased}
 	}
-	return startRefusal{ReasonAreaSyncFailed}
+	return startRefusal{reason: ReasonAreaSyncFailed}
 }
 
 // openedCopy is one area's working copy as openArea opened it: the copy, the
@@ -852,7 +894,7 @@ func (r *Runtime) openArea(ctx context.Context, iid string, a InstanceArea, all 
 		return oc, err
 	}
 	if owner != nil {
-		chownTree(work, owner)
+		chownTree(work, owner, nil)
 	}
 	if err := r.mountArea(a, spec.ReadOnly, work, target, &oc); err != nil {
 		return oc, err
@@ -905,7 +947,11 @@ func (r *Runtime) areaCopySpec(a InstanceArea, all []InstanceArea, owner *areasy
 	}
 	if a.Kind == AreaKindVolume {
 		spec.Owner, spec.NoDefaultIgnores = nil, true
+		// A volume keeps its modes, and its owners where the agent may
+		// chown (ADR-191).
+		spec.KeepModes, spec.KeepOwners = true, canChown()
 		oc.vol = newVolumeCopy(dir, a)
+		oc.vol.keepOwners = spec.KeepOwners
 		// A volume's lapsed lease ends the run: never taken back.
 		oc.lease.NoRegain = true
 	}
@@ -1005,7 +1051,7 @@ func (r *Runtime) mountArea(a InstanceArea, readOnly bool, work, target string, 
 	switch a.Kind {
 	case AreaKindVolume:
 		// The restored state goes into the tree the container sees.
-		if err := mirrorTree(oc.vol.work, oc.vol.vol, nil); err != nil {
+		if err := mirrorTree(oc.vol.work, oc.vol.vol, oc.vol.keepOwners); err != nil {
 			return err
 		}
 		// Marked from the open on: should the agent or the host die while
@@ -1087,7 +1133,12 @@ func retryLeased(ctx context.Context, op func() error) error {
 }
 
 // restoredGen is the generation of the newest "restored" mark in marks (0
-// when there is none, or the storage server issues no generations).
+// when there is none, or the storage server issues no generations). Since
+// 0.41.1 the store keeps a superseded restore as an auto mark that is still
+// in the "restored" state with its old generation; the newest restore's
+// generation is higher, so the maximum over the state (not over named marks
+// only) still names the newest restore, and the store never thins that
+// mark at its limit.
 func restoredGen(marks []areaclient.Snapshot) uint64 {
 	var g uint64
 	for _, m := range marks {
@@ -1189,16 +1240,17 @@ func nestedRoots(root string, all []InstanceArea) []string {
 }
 
 // chownTree gives every entry of the tree at dir the owner (links
-// themselves, never their targets), through an os.Root so nothing outside
-// the tree is touched. Failures are ignored: the agent checked it may chown.
-func chownTree(dir string, o *areasync.Owner) {
+// themselves, never their targets) but the names in keep (slash-separated,
+// relative to dir), through an os.Root so nothing outside the tree is
+// touched. Failures are ignored: the agent checked it may chown.
+func chownTree(dir string, o *areasync.Owner, keep map[string]bool) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return
 	}
 	defer func() { _ = root.Close() }()
 	_ = fs.WalkDir(root.FS(), ".", func(name string, _ fs.DirEntry, err error) error {
-		if err == nil {
+		if err == nil && !keep[name] {
 			_ = root.Lchown(name, o.UID, o.GID)
 		}
 		return nil
@@ -1222,7 +1274,7 @@ func (ia *instanceAreas) close(ctx context.Context) bool {
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
 	ia.finished = all
-	ia.failed = !all
+	ia.failed, ia.pushFailed = !all, !all
 	return all
 }
 
@@ -1353,7 +1405,7 @@ func (ia *instanceAreas) giveUp(ctx context.Context, release bool) {
 	}
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
-	ia.finished, ia.failed = true, false
+	ia.finished, ia.failed, ia.pushFailed = true, false, false
 }
 
 // holdsVolume reports whether the set has a volume of area areaID.
@@ -1610,8 +1662,11 @@ func (r *Runtime) deleteAreaDir(iid string, d *areaDir) {
 
 // removeInstanceDir deletes <root>/<iid> with everything below it. The
 // directories of a read-only copy are mode 0555, so every directory is made
-// writable first. Everything goes through an os.Root on root and links are
-// never followed, so nothing outside the directory is touched.
+// writable first. Everything goes through an os.Root on root, so nothing
+// outside AreasDir is touched: the descriptor chmod never follows a link,
+// and the r.Chmod fallback (for a directory it cannot open) follows a final
+// symlink only inside the os.Root, so a link swapped in can at most change
+// the mode of another directory below AreasDir.
 //
 // With keepRetained, an area directory holding retainedMarker (a volume
 // with unpushed changes) is left, and with it the instance directory; kept
@@ -1625,7 +1680,14 @@ func removeInstanceDir(root, iid string, keep retainKeep) (kept bool, err error)
 	remove := func(name string) error {
 		_ = fs.WalkDir(r.FS(), name, func(name string, d fs.DirEntry, err error) error {
 			if err == nil && d.IsDir() {
-				_ = r.Chmod(name, 0o700)
+				// By descriptor, so a swapped-in link is not followed. A
+				// directory that is not readable (mode 0300, 0000) cannot be
+				// opened that way: the os.Root chmod makes it writable. It
+				// follows a final symlink, but only to a target inside the
+				// root (AreasDir), never out of it.
+				if err := areasync.ChmodDir(r, name, 0o700); errors.Is(err, fs.ErrPermission) {
+					_ = r.Chmod(name, 0o700)
+				}
 			}
 			return nil
 		})

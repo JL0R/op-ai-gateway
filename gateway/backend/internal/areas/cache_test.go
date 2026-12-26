@@ -6,7 +6,11 @@ package areas
 import (
 	"context"
 	"io"
+	"net/http"
+	"runtime"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -51,19 +55,10 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 // does not answer, the read fails as unavailable instead of answering from
 // the stale tree.
 func TestStaleTreeRefusedWhileStreamDown(t *testing.T) {
-	env := newTestEnv(t)
-	a, b := env.client(false), env.client(true)
+	env, a, b := staleTreeEnv(t, false)
 	ctx := context.Background()
-	mustWrite(t, b, "/a.txt", []byte("a"), WriteOptions{})
-	env.fake.mute(true)
-	streams := env.fake.streamCount()
-	if _, err := a.Stat(ctx, testAreaID, "/a.txt"); err != nil {
-		t.Fatal(err)
-	}
-	// A's subscription is connected to a stream that stays silent.
-	waitUntil(t, "a's subscription", func() bool { return env.fake.streamCount() > streams })
 	mustWrite(t, b, "/b.txt", []byte("b"), WriteOptions{})
-	env.clock.Advance(46 * time.Second)
+	env.clock.Advance(time.Second)
 	env.fake.failJournalReads(true)
 	reads := map[string]func() error{
 		"stat": func() error { _, err := a.Stat(ctx, testAreaID, "/a.txt"); return err },
@@ -97,6 +92,230 @@ func TestStaleTreeRefusedWhileStreamDown(t *testing.T) {
 	_ = rc.Close()
 	if err != nil || string(got) != "b" {
 		t.Fatalf("read %q, %v", got, err)
+	}
+}
+
+// staleTreeEnv is a client a (writable or not) whose cached tree of /a.txt
+// is stale: its stream is muted and the clock is past staleAfter. b writes
+// to the same area.
+func staleTreeEnv(t *testing.T, writable bool) (*testEnv, *Client, *Client) {
+	t.Helper()
+	env := newTestEnv(t)
+	a, b := env.client(writable), env.client(true)
+	ctx := context.Background()
+	mustWrite(t, b, "/a.txt", []byte("a"), WriteOptions{})
+	env.fake.mute(true)
+	streams := env.fake.streamCount()
+	if _, err := a.Stat(ctx, testAreaID, "/a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "a's subscription", func() bool { return env.fake.streamCount() > streams })
+	env.clock.Advance(46 * time.Second)
+	return env, a, b
+}
+
+// holdJournalReads makes the next journal read wait for the returned
+// release; the channel it also returns closes when that read is held.
+func holdJournalReads(env *testEnv) (held <-chan struct{}, release func()) {
+	h, r := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	env.fake.setAfterRead(func() {
+		if first.CompareAndSwap(false, true) {
+			close(h)
+			<-r
+		}
+	})
+	return h, func() { close(r) }
+}
+
+// waitForRefreshWaiters waits until n goroutines are blocked in a select
+// under refreshGated: the one running the held refresh (waiting for its
+// HTTP answer) and the callers queued at the gate behind it. A test
+// releases the held refresh only once the callers behind it are waiting.
+func waitForRefreshWaiters(t *testing.T, n int) {
+	t.Helper()
+	waitUntil(t, "callers queued at the refresh gate", func() bool {
+		buf := make([]byte, 1<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+		queued := 0
+		for _, g := range strings.Split(string(buf), "\n\n") {
+			if strings.Contains(g, "[select") && strings.Contains(g, "areaState).refreshGated") &&
+				!strings.Contains(g, "(*areaState).run") {
+				queued++
+			}
+		}
+		return queued >= n
+	})
+}
+
+// statBurst fires n concurrent Stats of /a.txt and returns their errors.
+func statBurst(a *Client, n int) []error {
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			_, err := a.Stat(context.Background(), testAreaID, "/a.txt")
+			errs <- err
+		}()
+	}
+	out := make([]error, 0, n)
+	for range n {
+		out = append(out, <-errs)
+	}
+	return out
+}
+
+// TestStaleTreeRefreshSingleFlight pins that a burst of reads of one stale
+// tree refreshes it once: the readers behind the first wait for it and find
+// the tree current.
+func TestStaleTreeRefreshSingleFlight(t *testing.T) {
+	env, a, _ := staleTreeEnv(t, false)
+	held, release := holdJournalReads(env)
+	before := env.fake.journalReadCount()
+	const n = 8
+	res := make(chan []error)
+	go func() { res <- statBurst(a, n) }()
+	<-held
+	waitForRefreshWaiters(t, n)
+	release()
+	for _, err := range <-res {
+		if err != nil {
+			t.Errorf("stat: %v", err)
+		}
+	}
+	if got := env.fake.journalReadCount() - before; got != 1 {
+		t.Fatalf("%d journal reads for %d concurrent reads, want 1", got, n)
+	}
+}
+
+// TestStaleTreeRefreshFailureShared pins that when the refresh of a burst
+// fails, the readers queued behind it take its failure instead of each
+// running a refresh against the failing server in turn.
+func TestStaleTreeRefreshFailureShared(t *testing.T) {
+	env, a, _ := staleTreeEnv(t, false)
+	env.fake.failJournalReads(true)
+	held, release := holdJournalReads(env)
+	before := env.fake.journalReadCount()
+	const n = 8
+	res := make(chan []error)
+	go func() { res <- statBurst(a, n) }()
+	<-held
+	waitForRefreshWaiters(t, n)
+	release()
+	for _, err := range <-res {
+		if Code(err) != "files.storage_unavailable" {
+			t.Errorf("stat: %v, want files.storage_unavailable", err)
+		}
+	}
+	if got := env.fake.journalReadCount() - before; got != 1 {
+		t.Fatalf("%d journal reads for %d concurrent reads, want 1", got, n)
+	}
+}
+
+// TestRefreshAfterAppendNotShared pins that a refresh queued behind one that
+// started before another client's append runs its own: it must cover the
+// append, so the outcome of the earlier refresh is not taken.
+func TestRefreshAfterAppendNotShared(t *testing.T) {
+	env, a, b := staleTreeEnv(t, true)
+	ctx := context.Background()
+	st, err := a.area(ctx, testAreaID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, release := holdJournalReads(env)
+	first := make(chan error, 1)
+	go func() { first <- st.refresh(ctx) }()
+	<-held // its page was taken before the append below
+	mustWrite(t, b, "/b.txt", []byte("b"), WriteOptions{})
+	second := make(chan error, 1)
+	go func() { second <- st.refresh(ctx) }()
+	waitForRefreshWaiters(t, 2)
+	before := env.fake.journalReadCount()
+	release()
+	for _, c := range []chan error{first, second} {
+		if err := <-c; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := env.fake.journalReadCount() - before; got != 1 {
+		t.Fatalf("%d journal reads after the release, want the second refresh's 1", got)
+	}
+	if n, err := a.Stat(ctx, testAreaID, "/b.txt"); err != nil || n.Size != 1 {
+		t.Fatalf("stat of the appended file: %+v %v", n, err)
+	}
+}
+
+// TestStaleTreeFreshenedWhileQueuedSkipsSharedFailure pins that a reader
+// queued behind a failing refresh, whose tree a heartbeat freshened while it
+// waited, reads the fresh tree instead of taking the shared failure.
+func TestStaleTreeFreshenedWhileQueuedSkipsSharedFailure(t *testing.T) {
+	env, a, _ := staleTreeEnv(t, false)
+	ctx := context.Background()
+	st, err := a.area(ctx, testAreaID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.fake.failJournalReads(true)
+	held, release := holdJournalReads(env)
+	first := make(chan error, 1)
+	go func() { first <- st.refreshIfStale(ctx) }()
+	<-held
+	second := make(chan error, 1)
+	go func() { second <- st.refreshIfStale(ctx) }()
+	waitForRefreshWaiters(t, 2)
+	st.markHeard() // a heartbeat arrives while the second reader waits
+	release()
+	if err := <-first; Code(err) != "files.storage_unavailable" {
+		t.Fatalf("held refresh: %v, want files.storage_unavailable", err)
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("reader of the freshened tree: %v, want nil", err)
+	}
+}
+
+// TestRefreshEndedByCallerCtxNotShared pins that a refresh ended by its own
+// caller's context is not shared: it says nothing about the server, so the
+// caller queued behind it runs its own refresh.
+func TestRefreshEndedByCallerCtxNotShared(t *testing.T) {
+	env, a, _ := staleTreeEnv(t, false)
+	ctx := context.Background()
+	st, err := a.area(ctx, testAreaID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, release := holdJournalReads(env)
+	defer release()
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- st.refreshIfStale(cctx) }()
+	<-held
+	second := make(chan error, 1)
+	go func() { second <- st.refreshIfStale(ctx) }()
+	waitForRefreshWaiters(t, 2)
+	before := env.fake.journalReadCount()
+	cancel()
+	if err := <-first; err == nil {
+		t.Fatal("refresh with a cancelled context succeeded")
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("queued reader: %v, want its own successful refresh", err)
+	}
+	if got := env.fake.journalReadCount() - before; got != 1 {
+		t.Fatalf("%d journal reads after the cancel, want the queued reader's own 1", got)
+	}
+}
+
+// TestStaleTreeRefusalKeepsCause pins that refusing a stale tree keeps the
+// refresh failure in the error text while the code stays unavailable.
+func TestStaleTreeRefusalKeepsCause(t *testing.T) {
+	env, a, _ := staleTreeEnv(t, false)
+	env.fake.failJournalReadsWith(http.StatusUnauthorized)
+	_, err := a.Stat(context.Background(), testAreaID, "/a.txt")
+	if Code(err) != "files.storage_unavailable" {
+		t.Fatalf("code of %v, want files.storage_unavailable", err)
+	}
+	if !strings.Contains(err.Error(), "401") {
+		t.Fatalf("error %q does not carry the cause", err)
 	}
 }
 

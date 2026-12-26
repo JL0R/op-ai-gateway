@@ -79,4 +79,9 @@ export const workloadContainerReasonKeys: Record<string, MessageKey> = {
   docker_error: 'workloadContainerReasonDockerError',
   upstream_unreachable: 'workloadContainerReasonUpstreamUnreachable',
   not_allowed: 'workloadContainerReasonNotAllowed',
+  volume_leased: 'workloadContainerReasonVolumeLeased',
+  volume_unavailable: 'workloadContainerReasonVolumeUnavailable',
+  volume_lease_lost: 'workloadContainerReasonVolumeLeaseLost',
+  volumes_unsupported: 'workloadContainerReasonVolumesUnsupported',
+  volume_unpause_failed: 'workloadContainerReasonVolumeUnpauseFailed',
 };

@@ -100,6 +100,35 @@ function reasonText(t: Translation, reason: string): string {
   return key ? t[key] : t.workloadReasonUnknown(reason);
 }
 
+// A container-level sync code (the agent's, for its own volumes): a known one
+// has its caption, an unknown one shows the area sync label.
+function syncText(t: Translation, sync: string): string {
+  return sync === 'sync.final_push_failed'
+    ? t.workloadContainerSyncFinalPushFailed
+    : t.agentSyncErrorLabel(sync);
+}
+
+// The caption of a volume_leased start's lease holder: a visible server
+// (whose final push is pending), an admin restore, or a neutral holder (a
+// server the caller may not see, or an unknown one, shown by its raw id to a
+// system admin). Nothing when the agent named no holder.
+function leaseHolderText(t: Translation, row: WorkloadContainer): string {
+  switch (row.lease_holder_kind) {
+    case 'server':
+      return row.lease_holder_server_name
+        ? t.workloadContainerVolumeLeasedBy(row.lease_holder_server_name)
+        : t.workloadContainerVolumeLeasedByOther;
+    case 'restore':
+      return t.workloadContainerVolumeLeasedByRestore;
+    case 'other':
+      return row.lease_holder_server_name
+        ? t.workloadContainerVolumeLeasedByUnknown(row.lease_holder_server_name)
+        : t.workloadContainerVolumeLeasedByOther;
+    default:
+      return '';
+  }
+}
+
 // The container's public address: the gateway root (the configured public
 // gateway URL, else this page's origin) plus /containers/<slug>/.
 function containerUrl(base: string, row: WorkloadContainer): string {
@@ -234,6 +263,16 @@ export function WorkloadContainersView({
             {r.reason && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
                 {reasonText(t, r.reason)}
+              </Typography>
+            )}
+            {r.sync && (
+              <Typography variant="caption" color="warning.main" sx={{ display: 'block' }}>
+                {syncText(t, r.sync)}
+              </Typography>
+            )}
+            {r.reason === 'volume_leased' && leaseHolderText(t, r) && (
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                {leaseHolderText(t, r)}
               </Typography>
             )}
           </Box>

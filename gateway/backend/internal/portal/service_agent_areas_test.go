@@ -19,6 +19,7 @@ import (
 	"op-ai-gateway/internal/storeerr"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -755,5 +756,133 @@ func TestSweepHardDeletesProjectsPastThePurgeWindow(t *testing.T) {
 	}
 	if a, _ := e.areas.FileAreaByID(e.ctx, stateID); a.DeletedAt == nil {
 		t.Fatal("the state area of the hard-deleted project's chat was not orphaned")
+	}
+}
+
+// failingChatMeta fails ChatMetaByID for one chat id with a non-NotFound error.
+type failingChatMeta struct {
+	ChatStore
+	fail string
+}
+
+func (f failingChatMeta) ChatMetaByID(ctx context.Context, id string) (store.ChatMeta, error) {
+	if id == f.fail {
+		return store.ChatMeta{}, errors.New("meta read failed")
+	}
+	return f.ChatStore.ChatMetaByID(ctx, id)
+}
+
+// seedAgentSessions creates ready sessions ags_<i> for the given rows.
+func seedAgentSessions(t *testing.T, e *areaEnv, tplID string, rows []routing.AgentSession) {
+	t.Helper()
+	for i, s := range rows {
+		s.ID = fmt.Sprintf("ags_%032x", i)
+		s.TemplateID, s.Origin, s.CreatedAt, s.LastActivityAt = tplID, routing.AgentOriginACP, e.now, e.now
+		s.State = routing.AgentStateReady
+		if _, err := e.routes.CreateAgentSession(e.ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestProjectAccessLostSkipsFailedRow: one session whose chat cannot be read does
+// not hide the sessions that did lose their access; the decided rows come back
+// together with the error, so nothing ends on a guess and nothing is held back.
+func TestProjectAccessLostSkipsFailedRow(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	pid := e.project("usr_a", "Alpha", [2]string{"usr_b", FileProjectRoleWriter}, [2]string{"usr_c", FileProjectRoleWriter})
+	e.projectChat("chat_p", "usr_a", pid, true)
+	e.projectChat("chat_bad", "usr_a", pid, true)
+	seedAgentSessions(t, e, tpl.ID, []routing.AgentSession{
+		{ChatID: "chat_p", UserID: "usr_b"},
+		{ChatID: "chat_p", UserID: "usr_c"},
+		{ChatID: "chat_bad", UserID: "usr_b"},
+	})
+	for _, u := range []string{"usr_b", "usr_c"} {
+		if err := e.projects.RemoveFileProjectMember(e.ctx, pid, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.svc.chats = failingChatMeta{ChatStore: e.svc.chats, fail: "chat_bad"}
+	lost, err := e.svc.ProjectAccessLostAgentSessions(e.ctx)
+	want := map[string]string{
+		fmt.Sprintf("ags_%032x", 0): routing.AgentEndMemberRemoved,
+		fmt.Sprintf("ags_%032x", 1): routing.AgentEndMemberRemoved,
+	}
+	if err == nil || !maps.Equal(lost, want) {
+		t.Fatalf("lost = %v, err = %v; want %v and an error", lost, err, want)
+	}
+}
+
+// TestProjectMemberAgentSessionsSkipsFailedRow: the same for the member hook's
+// list: the sessions that were decided come back with the error.
+func TestProjectMemberAgentSessionsSkipsFailedRow(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	pid := e.project("usr_a", "Alpha", [2]string{"usr_b", FileProjectRoleWriter})
+	e.projectChat("chat_p", "usr_b", pid, true)
+	e.projectChat("chat_bad", "usr_b", pid, true)
+	seedAgentSessions(t, e, tpl.ID, []routing.AgentSession{
+		{ChatID: "chat_p", UserID: "usr_b"},
+		{ChatID: "chat_bad", UserID: "usr_b"},
+		{ChatID: "chat_p", UserID: "usr_b"},
+	})
+	e.svc.chats = failingChatMeta{ChatStore: e.svc.chats, fail: "chat_bad"}
+	ids, err := e.svc.ProjectMemberAgentSessions(e.ctx, pid, "usr_b")
+	want := []string{fmt.Sprintf("ags_%032x", 0), fmt.Sprintf("ags_%032x", 2)}
+	if err == nil || !slices.Equal(ids, want) {
+		t.Fatalf("ids = %v, err = %v; want %v and an error", ids, err, want)
+	}
+}
+
+// cancellingChatMeta cancels the sweep's context at the first chat read and
+// counts the reads that come after it.
+type cancellingChatMeta struct {
+	ChatStore
+	cancel context.CancelFunc
+	reads  *atomic.Int32
+}
+
+func (f cancellingChatMeta) ChatMetaByID(ctx context.Context, id string) (store.ChatMeta, error) {
+	if f.reads.Add(1) == 1 {
+		f.cancel()
+		return store.ChatMeta{}, ctx.Err()
+	}
+	return f.ChatStore.ChatMetaByID(ctx, id)
+}
+
+// TestAgentSessionSweepsStopOnCancel: a sweep whose context ends stops at
+// once instead of adding one error per remaining row; it returns what it
+// decided so far with the context's error.
+func TestAgentSessionSweepsStopOnCancel(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	pid := e.project("usr_a", "Alpha", [2]string{"usr_b", FileProjectRoleWriter})
+	e.projectChat("chat_p", "usr_b", pid, true)
+	seedAgentSessions(t, e, tpl.ID, []routing.AgentSession{
+		{ChatID: "chat_p", UserID: "usr_b"},
+		{ChatID: "chat_p", UserID: "usr_b"},
+		{ChatID: "chat_p", UserID: "usr_b"},
+	})
+	chats := e.svc.chats
+	for name, sweep := range map[string]func(ctx context.Context) error{
+		"member": func(ctx context.Context) error {
+			_, err := e.svc.ProjectMemberAgentSessions(ctx, pid, "usr_b")
+			return err
+		},
+		"access lost": func(ctx context.Context) error {
+			_, err := e.svc.ProjectAccessLostAgentSessions(ctx)
+			return err
+		},
+	} {
+		ctx, cancel := context.WithCancel(e.ctx)
+		var reads atomic.Int32
+		e.svc.chats = cancellingChatMeta{ChatStore: chats, cancel: cancel, reads: &reads}
+		err := sweep(ctx)
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: err = %v, want context.Canceled", name, err)
+		}
+		if n := reads.Load(); n != 1 {
+			t.Errorf("%s: %d chat reads, want only the one that was cancelled", name, n)
+		}
 	}
 }

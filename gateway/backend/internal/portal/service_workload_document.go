@@ -64,11 +64,12 @@ type AgentWorkloadContainerDTO struct {
 	// Volumes are the container's persistent volumes (documentVolumes);
 	// omitted when it has none. Part of SpecHash (settings and area id).
 	Volumes []AgentWorkloadVolumeDTO `json:"volumes,omitempty"`
-	// VolumeAreaIDs are the live volume areas of a container with volumes:
-	// its own and, for a per_user server, its users' (documentVolumeAreaIDs).
-	// The agent deletes a kept volume working copy whose area is not among
-	// them. Omitted when the gateway does not list them (no volumes, file
-	// areas unusable, or more than maxDocumentVolumeAreaIDs): the agent then
+	// VolumeAreaIDs are the live volume areas of a container: its own and,
+	// for a per_user server, its users' (volumeAreaIndex), also once its
+	// volumes were removed. The agent deletes a kept volume working copy
+	// whose area is not among them. Omitted when the gateway does not list
+	// them (file areas unusable or unreadable, or more than
+	// maxDocumentVolumeAreaIDs): the agent then
 	// keeps such a copy by age only; a listed empty set is []. Not part of
 	// SpecHash: a user's new volume restarts nothing.
 	VolumeAreaIDs *[]string `json:"volume_area_ids,omitempty"`
@@ -403,21 +404,15 @@ func perUserCredentialEnvs(c AgentWorkloadContainerDTO) []string {
 // its secrets and registry credential. A value that cannot be opened is an
 // error naming the container only, never the value.
 func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.WorkloadContainer) (AgentWorkloadContainerDTO, error) {
-	stored, err := s.routes.WorkloadContainerSecrets(ctx, c.ID)
+	return s.agentWorkloadContainerWith(ctx, c, s.readVolumeAreaIndex(ctx))
+}
+
+// agentWorkloadContainerWith is agentWorkloadContainer with the volume
+// areas of the whole document read once (nil: no area list is sent).
+func (s *Service) agentWorkloadContainerWith(ctx context.Context, c routing.WorkloadContainer, areas volumeAreaIndex) (AgentWorkloadContainerDTO, error) {
+	secrets, registry, err := s.openWorkloadSecrets(ctx, c)
 	if err != nil {
 		return AgentWorkloadContainerDTO{}, err
-	}
-	secrets := make(map[string]string, len(stored))
-	for _, sec := range stored {
-		v, err := capture.OpenSecret(s.cipher, sec.Value)
-		if err != nil {
-			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: open secret: %w", c.ID, err)
-		}
-		secrets[sec.Name] = v
-	}
-	registry, err := capture.OpenSecret(s.cipher, c.RegistryAuth)
-	if err != nil {
-		return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: open registry credential: %w", c.ID, err)
 	}
 	entry := workloadContainerEntry(c, secrets, registry)
 	if c.WorkloadType == routing.WorkloadTypeMcp {
@@ -430,11 +425,54 @@ func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.Workload
 			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: volumes: %w", c.ID, err)
 		}
 		entry.SpecHash = workloadSpecHash(entry)
-		if entry.VolumeAreaIDs, err = s.documentVolumeAreaIDs(ctx, c.ID); err != nil {
-			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: volume areas: %w", c.ID, err)
+	}
+	// For every container once the areas are usable, also one that
+	// declares no volume any more (a removed volume keeps its area until
+	// the container is deleted) or whose last area was discarded: the
+	// agent reads a missing list as "age only" for a retained copy.
+	entry.VolumeAreaIDs = withVolumeAreaIDs(areas.idsOf(c.ID), entry.Volumes)
+	return entry, nil
+}
+
+// openWorkloadSecrets decrypts c's secrets (name -> value) and its registry
+// credential. A value that cannot be opened is an error naming the container
+// only, never the value.
+func (s *Service) openWorkloadSecrets(ctx context.Context, c routing.WorkloadContainer) (map[string]string, string, error) {
+	stored, err := s.routes.WorkloadContainerSecrets(ctx, c.ID)
+	if err != nil {
+		return nil, "", err
+	}
+	secrets := make(map[string]string, len(stored))
+	for _, sec := range stored {
+		v, err := capture.OpenSecret(s.cipher, sec.Value)
+		if err != nil {
+			return nil, "", fmt.Errorf("workload container %s: open secret: %w", c.ID, err)
+		}
+		secrets[sec.Name] = v
+	}
+	registry, err := capture.OpenSecret(s.cipher, c.RegistryAuth)
+	if err != nil {
+		return nil, "", fmt.Errorf("workload container %s: open registry credential: %w", c.ID, err)
+	}
+	return secrets, registry, nil
+}
+
+// withVolumeAreaIDs is the index's area ids of a container (nil: no list is
+// sent) plus the area id of each of its document volumes that the index
+// lacks, sorted: an area made while the volumes were derived is not in the
+// index read before.
+func withVolumeAreaIDs(indexed *[]string, vols []AgentWorkloadVolumeDTO) *[]string {
+	if indexed == nil {
+		return nil
+	}
+	ids := *indexed
+	for _, v := range vols {
+		if v.AreaID != "" && !slices.Contains(ids, v.AreaID) {
+			ids = append(ids, v.AreaID)
 		}
 	}
-	return entry, nil
+	slices.Sort(ids)
+	return &ids
 }
 
 // applyMcpFields fills the MCP fields of an mcp container's entry from the MCP
@@ -495,7 +533,7 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 
 // budgetContainerEntry is c's document entry for the budget: the entry with
 // its volumes at their largest (budgetVolumes).
-func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadContainer, secrets map[string]string, registry string) (AgentWorkloadContainerDTO, error) {
+func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadContainer, secrets map[string]string, registry string, areas volumeAreaIndex) (AgentWorkloadContainerDTO, error) {
 	e := workloadContainerEntry(c, secrets, registry)
 	perUser := false
 	if len(c.Volumes) > 0 {
@@ -505,33 +543,30 @@ func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadCo
 		}
 	}
 	e.Volumes = budgetVolumes(c, perUser)
-	if len(c.Volumes) > 0 {
-		n, err := s.budgetVolumeAreaCount(ctx, c, perUser)
-		if err != nil {
-			return AgentWorkloadContainerDTO{}, err
-		}
+	// The area list under the rule of the real entry: sent for every
+	// container once the areas are usable, at least one id per declared
+	// volume (an area made later), up to the bound for a per_user server.
+	if n, listed := budgetVolumeAreaCount(c, perUser, areas); listed {
 		ids := budgetVolumeAreaIDs(n)
 		e.VolumeAreaIDs = &ids
 	}
 	return e, nil
 }
 
-// budgetVolumeAreaCount is how many VolumeAreaIDs c's entry may carry: up to
-// maxDocumentVolumeAreaIDs for a per_user server (an area per user), else
-// one per declared volume -- or the live volume areas of the container, when
-// more are still live (a renamed volume's old area until the sweep).
-func (s *Service) budgetVolumeAreaCount(ctx context.Context, c routing.WorkloadContainer, perUser bool) (int, error) {
-	if perUser {
-		return maxDocumentVolumeAreaIDs, nil
+// budgetVolumeAreaCount is how many VolumeAreaIDs c's entry may carry and
+// whether it carries the list at all: up to maxDocumentVolumeAreaIDs for a
+// per_user server (an area per user), else the live volume areas of the
+// container or one per declared volume, whichever is more (a renamed
+// volume's old area stays live until the sweep). Without a readable area
+// index only a container with volumes budgets a list, one id per volume.
+func budgetVolumeAreaCount(c routing.WorkloadContainer, perUser bool, areas volumeAreaIndex) (int, bool) {
+	if perUser && len(c.Volumes) > 0 {
+		return maxDocumentVolumeAreaIDs, true
 	}
-	live, err := s.documentVolumeAreaIDs(ctx, c.ID)
-	if err != nil {
-		return 0, err
+	if areas == nil {
+		return len(c.Volumes), len(c.Volumes) > 0
 	}
-	if live == nil {
-		return len(c.Volumes), nil
-	}
-	return min(max(len(c.Volumes), len(*live)), maxDocumentVolumeAreaIDs), nil
+	return min(max(len(c.Volumes), len(areas[c.ID])), maxDocumentVolumeAreaIDs), true
 }
 
 // workloadPerUser reports whether c is the definition of a per-user MCP
@@ -588,6 +623,7 @@ func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID stri
 		return err
 	}
 	full := strings.Repeat("0", 64)
+	areas := s.readVolumeAreaIndex(ctx)
 	doc := AgentWorkloadDocumentDTO{ETag: full, RouterPort: 65535, RouterToken: full, Containers: make([]AgentWorkloadContainerDTO, 0, len(defs)+1)}
 	for _, c := range defs {
 		if c.ID == next.ID {
@@ -597,7 +633,7 @@ func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID stri
 		if err != nil {
 			return err
 		}
-		e, err := s.budgetContainerEntry(ctx, c, sec, s.openForBudget(c.RegistryAuth))
+		e, err := s.budgetContainerEntry(ctx, c, sec, s.openForBudget(c.RegistryAuth), areas)
 		if err != nil {
 			return err
 		}
@@ -608,7 +644,7 @@ func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID stri
 			return err
 		}
 	}
-	e, err := s.budgetContainerEntry(ctx, next, secrets, s.openForBudget(next.RegistryAuth))
+	e, err := s.budgetContainerEntry(ctx, next, secrets, s.openForBudget(next.RegistryAuth), areas)
 	if err != nil {
 		return err
 	}
@@ -639,7 +675,11 @@ func agentWorkloadDocumentETag(doc AgentWorkloadDocumentDTO) string {
 // (AwaitsAgentFeatures) while the agent's declaration is unknown. Any store or
 // decrypt error is returned: the agent treats the first document it applies as
 // authoritative, so one derived from a failed read must never be served as an
-// empty one.
+// empty one. The one exception is the volume-area index (readVolumeAreaIndex):
+// a failed read is logged and the document goes out without area lists, which
+// only makes the agent keep retained copies by age. An index read that fails
+// and then works again changes the ETag both times: two extra pushes, no
+// restart, so a flapping read is harmless.
 func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (AgentWorkloadDocumentDTO, error) {
 	doc := AgentWorkloadDocumentDTO{Containers: []AgentWorkloadContainerDTO{}}
 	if known, _ := s.workloadFeatureState(serverID); !known {
@@ -672,8 +712,9 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 	}
 	// Deterministic order keeps the ETag stable whatever the store returns.
 	slices.SortFunc(defs, func(a, b routing.WorkloadContainer) int { return strings.Compare(a.ID, b.ID) })
+	areas := s.readVolumeAreaIndex(ctx)
 	for _, c := range defs {
-		entry, err := s.agentWorkloadContainer(ctx, c)
+		entry, err := s.agentWorkloadContainerWith(ctx, c, areas)
 		if err != nil {
 			return AgentWorkloadDocumentDTO{}, err
 		}

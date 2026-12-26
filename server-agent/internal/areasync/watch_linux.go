@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -36,20 +37,34 @@ type inotifyWatcher struct {
 	root   *os.Root
 	skip   func(rel string) bool
 	events chan struct{}
+	// addWatch is unix.InotifyAddWatch; tests swap it to inject failures.
+	addWatch func(fd int, pathname string, mask uint32) (int, error)
 
-	mu    sync.Mutex
-	dirs  map[int]string // watch descriptor -> directory ("." for the root)
-	close bool
+	mu   sync.Mutex
+	dirs map[int]string // watch descriptor -> directory ("." for the root)
+	// unwatched are the directories the kernel refused a watch for (the
+	// per-user limit), by name. They are left to the rescan.
+	unwatched map[string]struct{}
+	// changed are the names the events since the last Drain concern; other
+	// is set when some event named nothing (queue overflow, unknown watch).
+	changed map[string]struct{}
+	other   bool
+	close   bool
 }
 
 func newWatcher(root *os.Root, skip func(rel string) bool) (watcher, error) {
+	return newInotifyWatcher(root, skip, unix.InotifyAddWatch)
+}
+
+func newInotifyWatcher(root *os.Root, skip func(rel string) bool, addWatch func(int, string, uint32) (int, error)) (watcher, error) {
 	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
 	if err != nil {
 		return nil, err
 	}
 	w := &inotifyWatcher{
-		f: os.NewFile(uintptr(fd), "inotify"), fd: fd, root: root, skip: skip,
+		f: os.NewFile(uintptr(fd), "inotify"), fd: fd, root: root, skip: skip, addWatch: addWatch,
 		events: make(chan struct{}, 1), dirs: map[int]string{},
+		unwatched: map[string]struct{}{}, changed: map[string]struct{}{},
 	}
 	if err := w.addTree("."); err != nil {
 		_ = w.f.Close()
@@ -60,6 +75,27 @@ func newWatcher(root *os.Root, skip func(rel string) bool) (watcher, error) {
 }
 
 func (w *inotifyWatcher) Events() <-chan struct{} { return w.events }
+
+// Drain returns the names (slash-separated, relative to the working tree)
+// the events since the last call concerned, and whether some event named
+// nothing.
+func (w *inotifyWatcher) Drain() (names []string, other bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for n := range w.changed {
+		names = append(names, n)
+	}
+	clear(w.changed)
+	other, w.other = w.other, false
+	return names, other
+}
+
+// Limited is the number of directories the kernel refused a watch for.
+func (w *inotifyWatcher) Limited() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.unwatched)
+}
 
 func (w *inotifyWatcher) Close() error {
 	w.mu.Lock()
@@ -99,9 +135,24 @@ func (w *inotifyWatcher) add(dir string) {
 	if w.close {
 		return
 	}
-	wd, err := unix.InotifyAddWatch(w.fd, "/proc/self/fd/"+strconv.Itoa(int(d.Fd())), watchMask)
-	if err == nil {
-		w.dirs[wd] = dir
+	wd, err := w.addWatch(w.fd, "/proc/self/fd/"+strconv.Itoa(int(d.Fd())), watchMask)
+	if err != nil {
+		w.unwatched[dir] = struct{}{}
+		return
+	}
+	w.dirs[wd] = dir
+	delete(w.unwatched, dir)
+}
+
+// forget drops the unwatched marks of the directory rel and everything
+// below it: it is gone.
+func (w *inotifyWatcher) forget(rel string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for d := range w.unwatched {
+		if d == rel || strings.HasPrefix(d, rel+"/") {
+			delete(w.unwatched, d)
+		}
 	}
 }
 
@@ -131,6 +182,7 @@ func (w *inotifyWatcher) handle(buf []byte) bool {
 		mask := binary.NativeEndian.Uint32(buf[4:])
 		nameLen := int(binary.NativeEndian.Uint32(buf[12:]))
 		if inotifyEventSize+nameLen > len(buf) {
+			w.noteOther()
 			return true
 		}
 		name := string(trimNUL(buf[inotifyEventSize : inotifyEventSize+nameLen]))
@@ -138,6 +190,7 @@ func (w *inotifyWatcher) handle(buf []byte) bool {
 		switch {
 		case mask&unix.IN_Q_OVERFLOW != 0:
 			changed = true
+			w.noteOther()
 		case mask&unix.IN_IGNORED != 0:
 			w.mu.Lock()
 			delete(w.dirs, wd)
@@ -145,17 +198,34 @@ func (w *inotifyWatcher) handle(buf []byte) bool {
 		case isTempName(name):
 		default:
 			changed = true
-			if mask&unix.IN_ISDIR != 0 && mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0 {
-				w.mu.Lock()
-				dir, ok := w.dirs[wd]
-				w.mu.Unlock()
-				if rel := path.Join(dir, name); ok && !w.skip(rel) {
-					_ = w.addTree(rel)
+			w.mu.Lock()
+			dir, ok := w.dirs[wd]
+			if ok {
+				w.changed[path.Join(dir, name)] = struct{}{}
+			} else {
+				w.other = true
+			}
+			w.mu.Unlock()
+			if ok && mask&unix.IN_ISDIR != 0 {
+				rel := path.Join(dir, name)
+				switch {
+				case mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0:
+					if !w.skip(rel) {
+						_ = w.addTree(rel)
+					}
+				case mask&(unix.IN_DELETE|unix.IN_MOVED_FROM) != 0:
+					w.forget(rel)
 				}
 			}
 		}
 	}
 	return changed
+}
+
+func (w *inotifyWatcher) noteOther() {
+	w.mu.Lock()
+	w.other = true
+	w.mu.Unlock()
 }
 
 func trimNUL(b []byte) []byte {

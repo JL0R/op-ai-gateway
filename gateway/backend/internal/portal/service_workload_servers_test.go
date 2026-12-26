@@ -364,3 +364,27 @@ func TestParseWorkloadCapsInstances(t *testing.T) {
 		t.Fatal("the clone shares the instance slice")
 	}
 }
+
+// TestParseWorkloadCapsSyncAndLeaseHolder: a container's sync code and, with
+// reason volume_leased, its lease holder's server id are kept; a malformed
+// value loses that field only, and a holder with another reason is dropped.
+func TestParseWorkloadCapsSyncAndLeaseHolder(t *testing.T) {
+	raw := `{"containers":[
+		{"id":"c_sync","state":"stopping","reason":"image_not_allowed","sync":"sync.final_push_failed"},
+		{"id":"c_leased","state":"backoff","reason":"volume_leased","lease_holder_server":"srv_0123abcd"},
+		{"id":"c_badsync","state":"stopping","sync":"/var/lib/x"},
+		{"id":"c_badholder","state":"backoff","reason":"volume_leased","lease_holder_server":"srv/u1"},
+		{"id":"c_otherreason","state":"backoff","reason":"exited","lease_holder_server":"srv_0123abcd"}]}`
+	caps, ok := ParseWorkloadCaps(json.RawMessage(raw))
+	if !ok || len(caps.Containers) != 5 || caps.DroppedContainers != 0 {
+		t.Fatalf("caps = %+v, ok=%v", caps, ok)
+	}
+	want := []struct{ sync, holder string }{
+		{"sync.final_push_failed", ""}, {"", "srv_0123abcd"}, {"", ""}, {"", ""}, {"", ""},
+	}
+	for i, w := range want {
+		if st := caps.Containers[i]; st.Sync != w.sync || st.LeaseHolderServer != w.holder {
+			t.Errorf("%s: sync=%q holder=%q, want %q %q", st.ID, st.Sync, st.LeaseHolderServer, w.sync, w.holder)
+		}
+	}
+}

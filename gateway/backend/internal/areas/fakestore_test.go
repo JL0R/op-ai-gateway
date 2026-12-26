@@ -53,6 +53,8 @@ type fakeStore struct {
 	muteStreams bool
 	// failReads answers every journal read with 503.
 	failReads bool
+	// failReadStatus is the status failReads answers with (503 when 0).
+	failReadStatus int
 
 	requests     int
 	missingCalls int
@@ -76,7 +78,7 @@ type fakeStore struct {
 	// failCompact answers every compact request with 503.
 	failCompact bool
 	// afterRead runs (without the lock) after a journal page was taken and
-	// before it is sent.
+	// before it is sent, or refused by failReads.
 	afterRead func()
 
 	// onBatchPut runs (without the lock) after a batch-put stored its chunks.
@@ -551,14 +553,18 @@ func (f *fakeStore) handleRead(w http.ResponseWriter, r *http.Request) {
 	f.journalReads++
 	recs, ok := f.readLocked(from, limit)
 	head, oldest := f.head, f.truncated+1
-	hook, fail := f.afterRead, f.failReads
+	hook, fail, failStatus := f.afterRead, f.failReads, f.failReadStatus
 	f.mu.Unlock()
-	if fail {
-		fError(w, http.StatusServiceUnavailable, "area.unavailable")
-		return
-	}
 	if hook != nil {
 		hook()
+	}
+	if fail {
+		if failStatus != 0 {
+			fError(w, failStatus, "area.unknown_key")
+			return
+		}
+		fError(w, http.StatusServiceUnavailable, "area.unavailable")
+		return
 	}
 	if !ok {
 		fError(w, http.StatusGone, "area.journal_truncated")
@@ -712,7 +718,14 @@ func (f *fakeStore) mute(on bool) {
 // failJournalReads makes every journal read answer 503 while on.
 func (f *fakeStore) failJournalReads(on bool) {
 	f.mu.Lock()
-	f.failReads = on
+	f.failReads, f.failReadStatus = on, 0
+	f.mu.Unlock()
+}
+
+// failJournalReadsWith makes every journal read answer status.
+func (f *fakeStore) failJournalReadsWith(status int) {
+	f.mu.Lock()
+	f.failReads, f.failReadStatus = status != 0, status
 	f.mu.Unlock()
 }
 

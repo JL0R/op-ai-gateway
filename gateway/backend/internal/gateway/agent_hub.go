@@ -377,10 +377,11 @@ func (s *Server) EndProjectMemberAgentSessions(ctx context.Context, projectID, u
 func endProjectMemberAgentSessions(ctx context.Context, list func(ctx context.Context, projectID, userID string) ([]string, error),
 	stop func(sessionID, reason string), projectID, userID, reason string,
 ) {
+	// A row that could not be decided is skipped by the list and reported in err; the
+	// decided sessions still end.
 	ids, err := list(ctx, projectID, userID)
 	if err != nil {
 		slog.Error("agents: list a project member's sessions", "project", projectID, "reason", reason, "error", err)
-		return
 	}
 	for _, id := range ids {
 		stop(id, reason)

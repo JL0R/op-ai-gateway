@@ -6,6 +6,7 @@ package areasync
 import (
 	"context"
 	"errors"
+	"net/http"
 	"op-ai-server-agent/internal/areaclient"
 	"testing"
 	"time"
@@ -95,6 +96,26 @@ func TestMarkAtTheLimitIsNotAnOutage(t *testing.T) {
 	}
 	if s := c.State(); s.Paused || s.Error != CodeSnapshotLimit {
 		t.Fatalf("state after a refused mark = paused %v, error %q; want not paused, %s", s.Paused, s.Error, CodeSnapshotLimit)
+	}
+}
+
+// A mark put the store answers 410 area.journal_truncated (the seq went
+// below a checkpoint between the head read and the put) is a lost race, not
+// an unreachable server: the copy is not paused and its error is
+// sync.stale.
+func TestTruncatedMarkIsStale(t *testing.T) {
+	st := newStoreWith(t, true)
+	c, dir, _ := leasedCopy(t, st, "srv_wl/ctr_1", time.Hour)
+	writeLocal(t, dir, "/a.txt", "one")
+	mustPush(t, c)
+	code := "area.journal_truncated"
+	st.markRefusalStatus.Store(http.StatusGone)
+	st.markRefusal.Store(&code)
+	if _, err := c.Mark(context.Background(), areaclient.SnapshotAuto, areaclient.SnapshotClean); !errors.Is(err, areaclient.ErrTruncated) {
+		t.Fatalf("truncated mark = %v, want ErrTruncated", err)
+	}
+	if s := c.State(); s.Paused || s.Error != CodeStale {
+		t.Fatalf("state after a truncated mark = paused %v, error %q; want not paused, %s", s.Paused, s.Error, CodeStale)
 	}
 }
 

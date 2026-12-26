@@ -58,6 +58,9 @@ type fakeStore struct {
 	other     *areaclient.Client // another writer of the area (as the gateway)
 	chunkPuts atomic.Int64
 	appends   atomic.Int64
+	// journalReads counts the journal page reads (a push or pull catching up);
+	// the stream is not counted.
+	journalReads atomic.Int64
 
 	// down makes the store unreachable for the copies (503 to every
 	// request); side reaches it anyway, as another host would.
@@ -67,9 +70,11 @@ type fakeStore struct {
 	// break a lease).
 	admin *areaclient.Client
 
-	// markRefusal, when set, answers every snapshot mark put with 409 and
-	// that area code instead of the store.
-	markRefusal atomic.Pointer[string]
+	// markRefusal, when set, answers every snapshot mark put with
+	// markRefusalStatus (409 when zero) and that area code instead of the
+	// store.
+	markRefusal       atomic.Pointer[string]
+	markRefusalStatus atomic.Int32
 
 	mu         sync.Mutex
 	appendBody []byte
@@ -125,11 +130,17 @@ func newStoreWith(t *testing.T, exclusive bool) *fakeStore {
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/snapshots") && st.markRefusal.Load() != nil:
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusConflict)
+			status := int(st.markRefusalStatus.Load())
+			if status == 0 {
+				status = http.StatusConflict
+			}
+			w.WriteHeader(status)
 			_, _ = w.Write([]byte(`{"code":"` + *st.markRefusal.Load() + `"}`))
 			return
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/chunks/"):
 			st.chunkPuts.Add(1)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/journal"):
+			st.journalReads.Add(1)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/journal"):
 			body, _ := io.ReadAll(r.Body)
 			st.appends.Add(1)
@@ -186,6 +197,12 @@ func (st *fakeStore) tree(t *testing.T) *areaclient.Tree {
 // the way: a hostile writer may put below a symlink).
 func (st *fakeStore) put(t *testing.T, p string, content []byte) {
 	t.Helper()
+	st.putWith(t, p, content, nil)
+}
+
+// putWith is put with the node edited by edit (a mode, an owner) first.
+func (st *fakeStore) putWith(t *testing.T, p string, content []byte, edit func(*areaclient.Node)) {
+	t.Helper()
 	ctx := context.Background()
 	var chunks []areaclient.Chunk
 	var ids []string
@@ -205,9 +222,13 @@ func (st *fakeStore) put(t *testing.T, p string, content []byte) {
 	if err := st.other.PutBatch(ctx, chunks); err != nil {
 		t.Fatal(err)
 	}
-	st.appendNode(t, p, areaclient.Node{
+	n := areaclient.Node{
 		Type: areaclient.TypeFile, Size: int64(len(content)), MTime: time.Now().UTC(), Chunks: ids, Sizes: sizes,
-	})
+	}
+	if edit != nil {
+		edit(&n)
+	}
+	st.appendNode(t, p, n)
 }
 
 func (st *fakeStore) putSymlink(t *testing.T, p, target string) {

@@ -19,11 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"op-ai-server-agent/internal/areaclient"
 	"op-ai-server-agent/internal/areacrypt"
 	"op-ai-server-agent/internal/fsx"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -65,15 +67,22 @@ const (
 	CodeReadOnly           = "sync.read_only"
 	CodeQuotaExceeded      = "sync.quota_exceeded"
 	CodeTooLarge           = "sync.too_large"
-	// CodeSnapshotLimit: a snapshot mark was refused because the area holds
-	// as many marks as it may (named marks are never pruned for a new one).
+	// CodeWatchLimited: a live copy on Linux has no complete file watch (the
+	// kernel's inotify limits are used up): changes in the unwatched
+	// directories wait for the 60 s rescan. Nothing is lost.
+	CodeWatchLimited = "sync.watch_limited"
+	// CodeSnapshotLimit: a snapshot mark was refused because nothing is left
+	// to thin out: the area holds only named marks, the newest restore point
+	// and the head mark (see areastore.ErrSnapshotLimit).
 	CodeSnapshotLimit = "sync.snapshot_limit"
 	// CodeMarksChanged: the area's marks changed under a request planned
 	// against them.
 	CodeMarksChanged = "sync.marks_changed"
 	// CodeAreaGone: the area was purged on the storage server.
 	CodeAreaGone = "sync.area_gone"
-	// CodeStale is a push that kept losing races to other writers.
+	// CodeStale is a push that kept losing races to other writers, or a
+	// mark whose seq went below a checkpoint between the head read and the
+	// put (410 area.journal_truncated); the next interval marks again.
 	CodeStale = "sync.stale"
 	// CodeLocalIO prefixes a local file-system failure (path-free).
 	CodeLocalIO = "sync.local_io"
@@ -119,7 +128,30 @@ type Spec struct {
 	// ...): a workload volume syncs every file its container writes, only
 	// an .opignore in it keeps something local.
 	NoDefaultIgnores bool
+	// KeepModes keeps the mode of every file and directory (the permission
+	// bits with setuid, setgid and sticky) in the area: a chmod is a change
+	// that is pushed, and a pulled entry that carries a mode is materialized
+	// with it (one without gets 0644, or 0755 with the exec bit, and a
+	// directory 0755). Only a workload volume's copy sets it (ADR-191); it
+	// has no effect on a read-only copy or on Windows. An index entry
+	// written without a mode (by an agent that predates it, or for a pulled
+	// entry without one) adopts a local mode that is the default at the next
+	// scan, and pushes any other once, without reading the content.
+	KeepModes bool
+	// KeepOwners, with KeepModes, keeps the numeric owner (uid and gid) of
+	// every file and directory the same way; the default an older entry is
+	// adopted with is the fallback owner (SetFallbackOwner); until that is
+	// set, such an entry's owner is neither adopted nor pushed. Set it only
+	// where the agent may chown (root or CAP_CHOWN): a pulled owner is
+	// applied best effort.
+	KeepOwners bool
 }
+
+// keepModes reports whether the copy reads, pushes and materializes modes.
+func (c *Copy) keepModes() bool { return c.spec.KeepModes && !c.spec.ReadOnly && execTracked }
+
+// keepOwners reports whether the copy reads, pushes and materializes owners.
+func (c *Copy) keepOwners() bool { return c.keepModes() && c.spec.KeepOwners && ownersTracked }
 
 // Owner is the numeric owner of the working tree's entries.
 type Owner struct{ UID, GID int }
@@ -194,6 +226,14 @@ type Copy struct {
 	// unlocked are the read-only copy's directories a pass touched: true
 	// once made writable; all are given mode 0555 again at its end.
 	unlocked map[string]bool
+	// fallback is the owner an entry without one has in the working tree
+	// (SetFallbackOwner; nil: the agent's own). fallbackKnown is whether it
+	// was set: until then a scan leaves the owner of such an entry alone.
+	fallback      *Owner
+	fallbackKnown bool
+	// dirMetas are the directories a pass materialized whose remote node
+	// carries a mode or owner, set at its end (setDirMetas).
+	dirMetas map[string]areaclient.Node
 
 	smu     sync.Mutex // guards state, stopping and runs
 	state   State
@@ -206,7 +246,29 @@ type Copy struct {
 	// leaseLost: the exclusive area's lease was lost (LeaseLost, or an
 	// append refused as fenced); the copy pushes no more.
 	leaseLost atomic.Bool
+
+	// self are the names the running remote apply touches (the watcher's
+	// events for them do not arm a push).
+	self selfApplied
+	// watchCount reports the directories the live watcher could not watch;
+	// watchAbsent is set when a live copy on Linux has no watcher at all.
+	// watchLogged keeps the log to one line per copy.
+	watchCount  atomic.Pointer[func() int]
+	watchAbsent atomic.Bool
+	watchLogged atomic.Bool
+
+	// foldsCase: the working tree's file system folds case (probed at
+	// Open; see casefold.go). folded is the pass's case-folded view of the
+	// placed paths (folded spelling -> path), built on first use, nil
+	// outside a remote apply.
+	foldsCase bool
+	folded    map[string]string
+	twins     map[string]bool // the skipped paths that are case twins
 }
+
+// testForceFoldsCase, set by tests, makes every copy opened treat its
+// working tree as case-folding.
+var testForceFoldsCase bool
 
 // Open opens (or creates) the working copy in dir: dir/work is the working
 // tree, dir/index.json the synced base of every path, dir/tmp staging for
@@ -247,6 +309,8 @@ func Open(dir string, s Spec, now func() time.Time) (*Copy, error) {
 		_ = base.Close()
 		return nil, err
 	}
+	c.foldsCase = testForceFoldsCase || probeFoldsCase(c.work)
+	c.dropIndexedTwins()
 	c.ign.Store(newIgnorerWith(nil, s.Exclude, !s.NoDefaultIgnores))
 	c.loadIgnorer()
 	c.sweepLeftovers()
@@ -302,6 +366,28 @@ func (c *Copy) State() State {
 	c.smu.Lock()
 	defer c.smu.Unlock()
 	return c.state
+}
+
+// OwnedNames are the working-tree names (slash-separated, relative to the
+// tree) whose area entry carries an owner, for a KeepOwners copy: the
+// entries that keep their own owner rather than take a fallback such as
+// the image's user. nil for any other copy.
+func (c *Copy) OwnedNames() map[string]bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.keepOwners() || c.tree == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for p, n := range c.tree.Nodes {
+		if n.Type == areaclient.TypeSymlink || n.UID == nil && n.GID == nil {
+			continue
+		}
+		if rel, ok := hostRel(p); ok {
+			out[filepath.ToSlash(rel)] = true
+		}
+	}
+	return out
 }
 
 // PendingChanges counts the local changes of the working tree that are not
@@ -404,6 +490,9 @@ func (c *Copy) finish(err error, update func(*State)) {
 	if code == "" && c.gcEnabled && c.state.Error != CodeGitConflictDropped {
 		code = CodeRepoGCEnabled
 	}
+	if limited := c.watchLimited(); code == "" && limited && c.state.Error != CodeGitConflictDropped {
+		code = CodeWatchLimited
+	}
 	if code != "" || c.state.Error != CodeGitConflictDropped {
 		c.state.Error = code
 	}
@@ -413,6 +502,20 @@ func (c *Copy) finish(err error, update func(*State)) {
 	if update != nil {
 		update(&c.state)
 	}
+}
+
+// watchLimited reports whether the live copy lacks a complete file watch,
+// logging that once per copy.
+func (c *Copy) watchLimited() bool {
+	limited := c.watchAbsent.Load()
+	if f := c.watchCount.Load(); f != nil && (*f)() > 0 {
+		limited = true
+	}
+	if limited && c.watchLogged.CompareAndSwap(false, true) {
+		slog.Warn("areasync: file watches are not available for the whole working copy; live sync falls back to the periodic rescan",
+			"code", CodeWatchLimited)
+	}
+	return limited
 }
 
 // localError is a local file-system failure; its code names no path.
@@ -434,7 +537,9 @@ func codeFor(err error) string {
 	switch {
 	case errors.As(err, &le):
 		return CodeLocalIO + ": " + fsx.PathFree(le.err)
-	case errors.Is(err, errStale):
+	case errors.Is(err, errStale), errors.Is(err, areaclient.ErrTruncated):
+		// A journal read absorbs a truncation (it reloads from the
+		// checkpoint); only a mark put reaches here with it.
 		return CodeStale
 	case errors.Is(err, ErrLeaseLost), errors.Is(err, areaclient.ErrFenced):
 		return CodeLeaseLost
@@ -502,6 +607,21 @@ func (c *Copy) loadIgnorer() {
 		data = nil
 	}
 	c.ign.Store(newIgnorerWith(data, c.spec.Exclude, !c.spec.NoDefaultIgnores))
+}
+
+// mkdir makes the directory rel (an os.Root name) of the working tree. A
+// KeepModes copy gives it 0755 whatever the umask, as writeFile gives a file
+// its mode: under umask 077 it would be 0700, a mode the next scan pushes
+// into the area. The area's own mode, if it holds one, follows at the end
+// of the pass (setDirMetas) or right away (restoreDir).
+func (c *Copy) mkdir(rel string) error {
+	if err := c.work.Mkdir(rel, 0o755); err != nil {
+		return err
+	}
+	if c.keepModes() {
+		_ = chmodDir(c.work, rel, 0o755)
+	}
+	return nil
 }
 
 // own gives the working-tree entry rel the copy's Owner (best effort).

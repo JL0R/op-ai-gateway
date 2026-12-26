@@ -259,7 +259,11 @@ func (c *Copy) isRemoteChanged(p string) bool {
 // pass.
 func (c *Copy) applyRemote(ctx context.Context, paths []string) error {
 	defer c.relockDirs()
+	defer c.setDirMetas() // after settleAsides, which may still remove files
 	defer c.settleAsides()
+	defer c.self.begin(appliedNames(paths))()
+	defer func() { c.folded = nil }()
+	c.pruneTwins()
 	var dels, puts []string
 	for _, p := range paths {
 		if _, ok := c.tree.Nodes[p]; ok {
@@ -272,7 +276,7 @@ func (c *Copy) applyRemote(ctx context.Context, paths []string) error {
 	ign := c.ign.Load()
 	for _, p := range dels {
 		if ign.ignored(p, c.index[p].Type == areaclient.TypeDir) {
-			delete(c.index, p) // the local output stays; it is no longer synced
+			c.unindex(p) // the local output stays; it is no longer synced
 			continue
 		}
 		c.applyDelete(p)
@@ -295,7 +299,7 @@ func (c *Copy) applyRemote(ctx context.Context, paths []string) error {
 // it is local work or ignored output).
 func (c *Copy) applyDelete(p string) {
 	b := c.index[p]
-	delete(c.index, p)
+	c.unindex(p)
 	delete(c.skippedPaths, p)
 	rel, ok := hostRel(p)
 	if !ok {
@@ -305,7 +309,10 @@ func (c *Copy) applyDelete(p string) {
 	if err != nil || blocked || l == nil {
 		return
 	}
-	if !c.spec.ReadOnly && localChanged(l, &b) {
+	// A metadata-only local change (a chmod or chown) counts as a change
+	// too, so the file is kept and pushed back: a local chmod outlives a
+	// remote delete.
+	if !c.spec.ReadOnly && c.localChanged(l, &b) {
 		return // kept; the next push brings it back
 	}
 	c.unlockDir(parentOf(p))
@@ -333,6 +340,10 @@ func (c *Copy) applyPut(ctx context.Context, p string) error {
 		c.skip(p)
 		return nil
 	}
+	if c.caseTwin(p) {
+		c.skipTwin(p)
+		return nil
+	}
 	l, blocked, err := c.localAt(p)
 	if err != nil || blocked {
 		c.skip(p)
@@ -353,14 +364,22 @@ func (c *Copy) applyPut(ctx context.Context, p string) error {
 // is moved aside (nil is left in the way), and skipped when that fails
 // (done). Any other local path is returned as it is.
 func (c *Copy) putOverLocal(p string, r areaclient.Node, l *localNode) (*localNode, bool) {
+	b, hasBase := c.index[p]
 	if l.Type == areaclient.TypeDir && r.Type == areaclient.TypeDir {
+		// A local mode or owner that changed since the base stays (and is
+		// pushed over the remote one); otherwise the remote one is applied.
+		if !hasBase || !c.metaChanged(l, &b) {
+			c.setDirMetaLater(p, r)
+		}
 		c.adopt(p, r, l)
 		c.lockDir(p)
 		delete(c.skippedPaths, p)
 		return nil, true
 	}
-	b, hasBase := c.index[p]
-	if !c.spec.ReadOnly && (!hasBase || localChanged(l, &b)) {
+	// A metadata-only local change counts as a change here too: with a
+	// remote content change it makes a conflict copy, which holds the base
+	// content with the local mode or owner.
+	if !c.spec.ReadOnly && (!hasBase || c.localChanged(l, &b)) {
 		if c.sameContent(p, l, r) {
 			c.adopt(p, r, l)
 			delete(c.skippedPaths, p)
@@ -450,10 +469,13 @@ func (c *Copy) sameContent(p string, l *localNode, r areaclient.Node) bool {
 
 // adopt records r as the base of p, with the local node l that matches it.
 func (c *Copy) adopt(p string, r areaclient.Node, l *localNode) {
-	c.index[p] = indexEntry{
+	b := indexEntry{
 		Type: r.Type, FileID: r.FileID, VersionID: r.VersionID, Size: l.Size, MTimeNS: l.MTimeNS,
 		Exec: l.Exec, Target: r.Target, Chunks: r.Chunks,
 	}
+	c.setMeta(&b, &r, l)
+	c.index[p] = b
+	c.noteFolded(p)
 }
 
 // materialize writes the remote node r at p, replacing the local l (nil
@@ -486,6 +508,7 @@ func (c *Copy) materialize(ctx context.Context, p string, r areaclient.Node, l *
 	}
 	if err == nil && r.Type == areaclient.TypeDir {
 		c.lockDir(p)
+		c.setDirMetaLater(p, r)
 		fi, err = c.work.Lstat(rel)
 	}
 	if err != nil {
@@ -512,7 +535,7 @@ func (c *Copy) stageFile(ctx context.Context, rel string, r areaclient.Node) (st
 	if err != nil {
 		return "", nil, local(err)
 	}
-	if o := c.spec.Owner; o != nil {
+	if o, ok := c.ownerOf(r); ok {
 		_ = f.Chown(o.UID, o.GID)
 	}
 	fi, err := c.writeFile(ctx, f, tmp, r)
@@ -531,7 +554,7 @@ func (c *Copy) writeFile(ctx context.Context, f *os.File, tmp string, r areaclie
 		err = fmt.Errorf("%w: file size does not match its chunks", areaclient.ErrUnavailable)
 	}
 	if err == nil {
-		err = local(f.Chmod(c.fileMode(r.Exec)))
+		err = local(f.Chmod(c.modeOf(r)))
 	}
 	if err == nil {
 		err = local(f.Sync())
@@ -592,6 +615,78 @@ func (c *Copy) stageSymlink(rel, target string) (string, os.FileInfo, error) {
 	return tmp, fi, nil
 }
 
+// modeOf is the mode a materialized file r gets: its own in a KeepModes
+// copy where it carries one, else fileMode.
+func (c *Copy) modeOf(r areaclient.Node) os.FileMode {
+	if c.keepModes() && r.Mode != nil {
+		return fsMode(*r.Mode)
+	}
+	return c.fileMode(r.Exec)
+}
+
+// ownerOf is the owner a materialized entry r gets: its own in a
+// KeepOwners copy where it carries one (a missing half, -1, keeps that id),
+// else the copy's Owner; false for none.
+func (c *Copy) ownerOf(r areaclient.Node) (Owner, bool) {
+	if c.keepOwners() && (r.UID != nil || r.GID != nil) {
+		o := Owner{UID: -1, GID: -1}
+		if r.UID != nil {
+			o.UID = *r.UID
+		}
+		if r.GID != nil {
+			o.GID = *r.GID
+		}
+		return o, true
+	}
+	if o := c.spec.Owner; o != nil {
+		return *o, true
+	}
+	return Owner{}, false
+}
+
+// setDirMetaLater records that the directory p gets the mode and owner of
+// the remote node r at the end of the pass (setDirMetas): set now, a mode
+// without write or search permission would keep the pass from filling it.
+func (c *Copy) setDirMetaLater(p string, r areaclient.Node) {
+	if !c.keepModes() || r.Mode == nil && r.UID == nil && r.GID == nil {
+		return
+	}
+	if c.dirMetas == nil {
+		c.dirMetas = map[string]areaclient.Node{}
+	}
+	c.dirMetas[p] = r
+}
+
+// setDirMetas gives the directories a pass materialized their mode and
+// owner, deepest first, each through a descriptor of it (a link swapped in
+// cannot redirect the change). The owner goes first: a chown clears setuid
+// and setgid.
+func (c *Copy) setDirMetas() {
+	paths := make([]string, 0, len(c.dirMetas))
+	for p := range c.dirMetas {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+	slices.Reverse(paths)
+	for _, p := range paths {
+		r := c.dirMetas[p]
+		rel, ok := hostRel(p)
+		if !ok {
+			continue
+		}
+		o, hasOwner := c.ownerOf(r)
+		if r.Mode == nil && !hasOwner {
+			continue
+		}
+		var mode os.FileMode
+		if r.Mode != nil {
+			mode = fsMode(*r.Mode)
+		}
+		_ = setDirMeta(c.work, rel, mode, r.Mode != nil, o, hasOwner)
+	}
+	c.dirMetas = nil
+}
+
 func (c *Copy) fileMode(exec bool) os.FileMode {
 	switch {
 	case c.spec.ReadOnly && exec:
@@ -614,7 +709,7 @@ func (c *Copy) mkdirParents(p string) error {
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			c.unlockDir(parentOf(d))
-			if err := c.work.Mkdir(rel, 0o755); err != nil {
+			if err := c.mkdir(rel); err != nil {
 				return err
 			}
 			c.own(rel)

@@ -121,6 +121,10 @@ func (m *MemoryFileAreaStore) FileAreasByOwnerTree(_ context.Context, ownerKind,
 	}), nil
 }
 
+func (m *MemoryFileAreaStore) FileAreasByOwnerKind(_ context.Context, ownerKind string) ([]FileArea, error) {
+	return m.list(func(a FileArea) bool { return a.DeletedAt == nil && a.OwnerKind == ownerKind }), nil
+}
+
 func (m *MemoryFileAreaStore) FileAreasOnServer(_ context.Context, serverID string) ([]FileArea, error) {
 	return m.list(func(a FileArea) bool { return a.StorageServerID == serverID }), nil
 }

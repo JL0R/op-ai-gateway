@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"op-ai-server-agent/internal/areaclient"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -60,7 +62,122 @@ var rescanEvery = 60 * time.Second
 // nil where there is no watcher (the copy then relies on rescans).
 type watcher interface {
 	Events() <-chan struct{}
+	// Drain returns the names (slash-separated, relative to the working
+	// tree) the events since the last call concerned, and whether some
+	// event named nothing.
+	Drain() (names []string, other bool)
+	// Limited is the number of directories the kernel refused a watch for.
+	Limited() int
 	Close() error
+}
+
+// watcherFactory creates the live mode's watcher; tests swap it.
+var watcherFactory = newWatcher
+
+// appliedWindow is how long after a remote apply the events for the names
+// it placed or removed are checked against what the apply left (see
+// appliedChanged) instead of arming a push at once.
+const appliedWindow = 500 * time.Millisecond
+
+// selfApplied is the set of names a remote apply is placing or removing. The
+// watcher's events for exactly those names are probably the apply's own doing
+// and do not arm a push by themselves; they are verified, not assumed: the
+// engine compares the names with the index (appliedChanged), so a local
+// edit of an applied name still arms the push.
+type selfApplied struct {
+	mu     sync.Mutex
+	names  map[string]struct{}
+	active int
+	until  time.Time
+}
+
+// begin records names (before the apply touches them, so no event can
+// precede them); the returned func ends the apply.
+func (s *selfApplied) begin(names []string) (end func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == 0 && time.Now().After(s.until) {
+		clear(s.names) // the previous apply's window is over
+	}
+	if s.names == nil {
+		s.names = map[string]struct{}{}
+	}
+	s.active++
+	for _, n := range names {
+		s.names[n] = struct{}{}
+	}
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.active--
+		s.until = time.Now().Add(appliedWindow)
+	}
+}
+
+// only reports whether every one of names is the apply's own (none is
+// trivially so: nothing new happened).
+func (s *selfApplied) only(names []string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == 0 && time.Now().After(s.until) {
+		return len(names) == 0
+	}
+	for _, n := range names {
+		if _, ok := s.names[n]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// appliedChanged reports whether any of the suppressed names no longer is
+// what the apply left: a local edit within the window. The names are
+// compared with the index base like a scan does; a directory is fine
+// whatever its base (its content has its own names), and a name that is
+// gone is fine when the index has no entry for it.
+func (c *Copy) appliedChanged(names []string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	for _, name := range names {
+		if c.appliedNameChangedLocked(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// appliedNameChangedLocked is appliedChanged for one name, with c.mu held.
+func (c *Copy) appliedNameChangedLocked(name string) bool {
+	p := "/" + name
+	l, blocked, err := c.localAt(p)
+	if err != nil || blocked {
+		return true
+	}
+	b, hasBase := c.index[p]
+	switch {
+	case l != nil && l.Type == areaclient.TypeDir && (!hasBase || b.Type == areaclient.TypeDir):
+		return false
+	case !hasBase:
+		return l != nil
+	}
+	return c.localChanged(l, &b)
+}
+
+// appliedNames are the working-tree names (slash-separated) applying paths
+// touches: the paths and the directories above them it may create.
+func appliedNames(paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		for _, q := range append(ancestors(p), p) {
+			if rel, ok := hostRel(q); ok {
+				out = append(out, filepath.ToSlash(rel))
+			}
+		}
+	}
+	return out
 }
 
 // Run syncs the copy in its mode until ctx ends or Close is called:
@@ -152,10 +269,20 @@ func (c *Copy) syncOnce(ctx context.Context) {
 
 func (c *Copy) runLive(ctx context.Context) {
 	var events <-chan struct{}
-	if w, err := newWatcher(c.work, c.skipDir); err == nil {
+	var w watcher
+	if nw, err := watcherFactory(c.work, c.skipDir); err == nil {
+		w = nw
 		defer w.Close()
 		events = w.Events()
+		f := w.Limited
+		c.watchCount.Store(&f)
+	} else if runtime.GOOS == "linux" {
+		c.watchAbsent.Store(true) // the rescans are all there is
 	}
+	defer func() {
+		c.watchAbsent.Store(false)
+		c.watchCount.Store(nil)
+	}()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -173,6 +300,9 @@ func (c *Copy) runLive(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-events:
+			if names, other := w.Drain(); !other && c.self.only(names) && !c.appliedChanged(names) {
+				continue // the apply of a remote record, not a local change
+			}
 			debounce.Reset(debounceDelay)
 		case <-debounce.C:
 			_, _ = c.Push(ctx)

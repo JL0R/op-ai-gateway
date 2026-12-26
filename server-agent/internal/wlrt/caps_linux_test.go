@@ -31,3 +31,22 @@ func TestHasVolumeCaps(t *testing.T) {
 		}
 	}
 }
+
+// Applying a volume entry's owner needs CAP_CHOWN alone (or root without a
+// readable CapEff line).
+func TestHasChownCap(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		euid   int
+		want   bool
+	}{
+		{"CapEff:\t0000000000000001\n", 1000, true},
+		{"CapEff:\t000000000000000e\n", 0, false},
+		{"Name:\tagent\n", 0, true},
+		{"Name:\tagent\n", 1000, false},
+	} {
+		if got := hasCaps(bufio.NewScanner(strings.NewReader(tc.status)), tc.euid, []uint{capChown}); got != tc.want {
+			t.Errorf("%q as %d: %v, want %v", tc.status, tc.euid, got, tc.want)
+		}
+	}
+}

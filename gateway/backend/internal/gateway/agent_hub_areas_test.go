@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"slices"
@@ -97,6 +98,16 @@ func TestEndProjectMemberAgentSessionsStopsThem(t *testing.T) {
 	endProjectMemberAgentSessions(context.Background(), list, stop, "fpr_1", "usr_b", routing.AgentEndRoleChanged)
 	if !slices.Equal(stopped, []string{"ags_a member_removed", "ags_b member_removed", "ags_a role_changed", "ags_b role_changed"}) {
 		t.Fatalf("stopped %v", stopped)
+	}
+
+	// A partial list (a row failed) is still acted on.
+	stopped = nil
+	partial := func(context.Context, string, string) ([]string, error) {
+		return []string{"ags_a"}, errors.New("row lookup failed")
+	}
+	endProjectMemberAgentSessions(context.Background(), partial, stop, "fpr_1", "usr_b", routing.AgentEndMemberRemoved)
+	if !slices.Equal(stopped, []string{"ags_a member_removed"}) {
+		t.Fatalf("partial list stopped %v", stopped)
 	}
 
 	x := newAgentChatEnv(t)

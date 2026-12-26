@@ -15,3 +15,7 @@ import (
 func volumeCapable() bool {
 	return runtime.GOOS != "windows" && os.Geteuid() == 0
 }
+
+// chownCapable: without Linux capabilities only root may give a file any
+// owner.
+func chownCapable() bool { return volumeCapable() }

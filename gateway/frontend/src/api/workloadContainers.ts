@@ -70,6 +70,9 @@ export type WorkloadVolume = {
   sync_interval_seconds: number;
 };
 
+// The kind of a volume lease's holder (WorkloadContainer.lease_holder_kind).
+export type WorkloadLeaseHolderKind = 'server' | 'restore' | 'other';
+
 export type WorkloadContainer = {
   id: string;
   slug: string;
@@ -95,6 +98,16 @@ export type WorkloadContainer = {
   url_path: string;
   state: WorkloadContainerState;
   reason?: string;
+  // The agent's sync code for the container's own volumes
+  // (sync.final_push_failed while a volume's final push is failing).
+  sync?: string;
+  // With reason volume_leased: who holds the volume's lease. server: a server
+  // the caller may see, named by lease_holder_server_name (its final push is
+  // pending); restore: an admin restore; other: a server the caller may not
+  // see or a holder the gateway does not know (a system admin gets the raw id
+  // of an unknown holder in lease_holder_server_name).
+  lease_holder_kind?: WorkloadLeaseHolderKind;
+  lease_holder_server_name?: string;
   since?: string;
   restarts: number;
   exit_code?: number;

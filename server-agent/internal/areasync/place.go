@@ -104,7 +104,7 @@ func (c *Copy) settleAside(a aside) {
 	if a.putBack && c.placeNoReplace(a.old, rel) == nil {
 		return
 	}
-	if c.spec.ReadOnly || n != nil && a.snap != nil && sameLocal(n, a.snap) {
+	if c.spec.ReadOnly || n != nil && a.snap != nil && sameLocal(n, a.snap, c.keepModes()) {
 		c.unlockDir(parentOf(a.p))
 		if err := c.work.Remove(a.old); err != nil {
 			_ = c.removeAllRel(a.old)
@@ -166,12 +166,18 @@ func (c *Copy) localRel(rel string) (*localNode, error) {
 }
 
 // sameLocal reports whether n is still exactly snap. A directory never is:
-// what is below it may have changed.
-func sameLocal(n, snap *localNode) bool {
+// what is below it may have changed. The mode and owner count only for a
+// KeepModes copy (meta).
+func sameLocal(n, snap *localNode, meta bool) bool {
 	if n.Type != snap.Type || n.Type == areaclient.TypeDir {
 		return false
 	}
-	return *n == *snap
+	a, b := *n, *snap
+	if !meta {
+		a.Mode, a.Owner, a.HasOwner = 0, Owner{}, false
+		b.Mode, b.Owner, b.HasOwner = 0, Owner{}, false
+	}
+	return a == b
 }
 
 // replace puts the staged tmp (or, with tmp "", a new directory) at rel,
@@ -251,7 +257,7 @@ func (c *Copy) placeOnce(rel, tmp string) error {
 	if tmp != "" {
 		return c.placeNoReplace(tmp, rel)
 	}
-	err := c.work.Mkdir(rel, 0o755)
+	err := c.mkdir(rel)
 	if err == nil {
 		c.own(rel)
 		c.markDirty(filepath.Dir(rel))

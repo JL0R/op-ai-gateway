@@ -18,9 +18,13 @@ import (
 const (
 	// MaxSnapshotLabel bounds a mark's sealed label (opaque to the store).
 	MaxSnapshotLabel = 4 << 10
-	// MaxSnapshots bounds the marks of one area: a mark every 30 s for a
-	// day, the hourly and daily ones of the retention and the named ones fit
-	// with room to spare.
+	// MaxSnapshots bounds the marks of one area. The default retention (a
+	// day of every mark at the default 60 s interval, a week of hourly and a
+	// month of daily ones, about 1,640 marks, at most twice that between two
+	// daily compactions) fits with room to spare; a lengthened retention, a
+	// short interval or a compaction that keeps failing can reach it, and
+	// then the store thins the marks (thinMarks) instead of refusing new
+	// ones.
 	MaxSnapshots = 10_000
 )
 
@@ -35,7 +39,10 @@ const (
 	// SnapshotRestored marks the head an admin restore left: the area's state
 	// was reset to an earlier snapshot there. A holder reads it before it
 	// merges a kept working copy that predates it, which would undo the
-	// restore. It is never replaced by another state at its seq.
+	// restore. It is never replaced by another state at its seq. Only the
+	// newest restore's mark stays named: a newer restored mark demotes the
+	// older ones to auto marks (keeping their state, generation and time),
+	// which retention then prunes like any auto mark.
 	SnapshotRestored = "restored"
 )
 
@@ -46,9 +53,9 @@ var snapshotLimit = MaxSnapshots
 
 // Snapshot errors.
 var (
-	// ErrSnapshotLimit is a new named or restored mark on an area that holds
-	// MaxSnapshots (a new auto mark prunes the oldest auto one instead), or
-	// a new auto mark on one whose marks are all named or restored.
+	// ErrSnapshotLimit is a new mark on an area that holds MaxSnapshots
+	// with no mark thinMarks may drop for it: every mark is named, the
+	// newest restore's or the head mark.
 	ErrSnapshotLimit = errors.New("areastore: too many snapshot marks")
 	// ErrMarksChanged is a compaction step refused because a mark below the
 	// head it was planned for was put or promoted after the planning; plan
@@ -177,11 +184,24 @@ func (s *Store) findMarkLocked(seq uint64) (int, bool) {
 // A seq before them is ErrTruncated.
 //
 // A mark at a seq already marked replaces it, except that a put never lowers
-// a named mark: an auto mark at a named one's seq (the holder's interval tick
-// at an unchanged head) keeps the kind, label, time and generation of the
-// named mark and only updates its state, and a restored mark there (a
-// restore that appended nothing) keeps its label and time and takes the
-// restored state with a new generation.
+// a mark:
+//   - a restored mark is never replaced by another state at its seq (a
+//     holder's tick after a restore at an unchanged head);
+//   - an auto mark at a named one's seq (the holder's interval tick at an
+//     unchanged head) keeps the kind, label, time and generation of the
+//     named mark and only updates its state;
+//   - a restored mark at a named one's seq (a restore that appended
+//     nothing) keeps its label and time and takes the restored state with a
+//     new generation;
+//   - an auto mark at an auto one's seq (the next start's tick at the
+//     stop's unchanged head) keeps the better state (clean, then paused,
+//     then torn) and its label, and takes the new time and generation.
+//
+// A new restored mark demotes every other restored mark to an auto mark that
+// keeps its state, generation and time (its label is dropped): only the
+// newest restore stays named, and the older restore points stay under
+// retention instead of being deleted. A new mark on an area at the limit
+// makes room with thinMarks, whatever its kind.
 func (s *Store) PutSnapshot(m Snapshot, epoch uint64) error {
 	if !validSnapshot(&m) {
 		return fmt.Errorf("%w: snapshot mark", ErrInvalid)
@@ -204,12 +224,6 @@ func (s *Store) PutSnapshot(m Snapshot, epoch uint64) error {
 	gen := s.marksGen + 1
 	m.Gen = gen
 	next := slices.Clone(s.marks)
-	if m.State == SnapshotRestored {
-		// Only the newest restore stays marked: an older restored mark is
-		// bookkeeping (a kept working copy compares generations, and the new
-		// mark's is higher), and would otherwise pile up to the mark limit.
-		next = slices.DeleteFunc(next, func(x Snapshot) bool { return x.State == SnapshotRestored && x.Seq != m.Seq })
-	}
 	i, found := slices.BinarySearchFunc(next, m.Seq, func(x Snapshot, seq uint64) int { return compareSeq(x.Seq, seq) })
 	switch {
 	case found && next[i].State == SnapshotRestored && m.State != SnapshotRestored:
@@ -225,43 +239,106 @@ func (s *Store) PutSnapshot(m Snapshot, epoch uint64) error {
 		// A state-only update needs no state the mark did not need before.
 		next[i].State = m.State
 		gen = s.marksGen
+	case found && next[i].Kind == SnapshotAuto && m.Kind == SnapshotAuto && m.State != SnapshotRestored:
+		// The content at the seq is the same: a clean state captured at a
+		// stop stays clean though the next start's tick found it paused or
+		// torn. The new time keeps the mark in retention's newest band.
+		if autoRank(m.State) > autoRank(next[i].State) {
+			next[i].State = m.State
+		}
+		next[i].Time, next[i].Gen = m.Time, gen
 	case found:
 		next[i] = m
 	default:
 		if len(next) >= snapshotLimit {
 			var ok bool
-			if next, ok = pruneOldestAuto(next, m); !ok {
+			if next, ok = thinMarks(next); !ok {
 				return ErrSnapshotLimit
 			}
 			i, _ = slices.BinarySearchFunc(next, m.Seq, func(x Snapshot, seq uint64) int { return compareSeq(x.Seq, seq) })
 		}
 		next = slices.Insert(next, i, m)
 	}
+	if m.State == SnapshotRestored {
+		// Only the newest restore stays named. An older restored mark is
+		// kept as an auto mark: a kept working copy compares the highest
+		// generation of a restored mark, which is the new one's, and
+		// retention prunes the old ones, so they do not pile up as named
+		// marks; but a state an admin restored stays restorable while
+		// retention keeps it.
+		for j := range next {
+			if next[j].State == SnapshotRestored && next[j].Seq != m.Seq {
+				next[j].Kind, next[j].LabelSealed = SnapshotAuto, ""
+			}
+		}
+	}
 	return s.writeSnapshots(next, gen)
 }
 
-// pruneOldestAuto makes room for the new mark m in marks, which hold
-// snapshotLimit: for an auto mark (a holder's interval tick) it drops the
-// oldest auto mark that is no restore's, so a long-running holder keeps
-// marking. Named and restored marks are never pruned, and a new named or
-// restored mark is not made room for (ok false: ErrSnapshotLimit).
-func pruneOldestAuto(marks []Snapshot, m Snapshot) ([]Snapshot, bool) {
-	if m.Kind != SnapshotAuto || m.State == SnapshotRestored {
-		return marks, false
+// autoRank orders the states an auto re-put may keep: clean > paused >
+// torn.
+func autoRank(state string) int {
+	switch state {
+	case SnapshotClean:
+		return 3
+	case SnapshotPaused:
+		return 2
+	case SnapshotTorn:
+		return 1
 	}
-	oldest := -1
-	for j, x := range marks {
-		if x.Kind != SnapshotAuto || x.State == SnapshotRestored {
+	return 0
+}
+
+// thinMarks makes room for one new mark in marks (ascending by seq, holding
+// snapshotLimit) without knowing the area's retention (the gateway's): it
+// drops the auto mark whose removal leaves the smallest gap, that is the one
+// with the smallest time between its neighbours (a mark at the low end: its
+// one neighbour), ties to the older. A dense recent run is thinned and the
+// sparse older marks, the daily and hourly representatives, survive. Named
+// marks, the newest restored mark (the highest generation in the restored
+// state, which a kept working copy compares) and the mark with the highest
+// seq (the head's) are never dropped; ok is false when nothing else is
+// left (ErrSnapshotLimit).
+func thinMarks(marks []Snapshot) ([]Snapshot, bool) {
+	newestRestore := newestRestoredMark(marks)
+	drop := -1
+	var dropGap time.Duration
+	for j := 0; j < len(marks)-1; j++ { // the last mark is the head's
+		x := marks[j]
+		if x.Kind != SnapshotAuto || j == newestRestore {
 			continue
 		}
-		if oldest < 0 || x.Time.Before(marks[oldest].Time) {
-			oldest = j
+		gap := markGap(marks, j)
+		if drop < 0 || gap < dropGap || (gap == dropGap && x.Time.Before(marks[drop].Time)) {
+			drop, dropGap = j, gap
 		}
 	}
-	if oldest < 0 {
+	if drop < 0 {
 		return marks, false
 	}
-	return slices.Delete(marks, oldest, oldest+1), true
+	return slices.Delete(marks, drop, drop+1), true
+}
+
+// newestRestoredMark is the index of the restored mark with the highest
+// generation in marks (the later one on a tie), -1 when there is none.
+func newestRestoredMark(marks []Snapshot) int {
+	newest := -1
+	for j, x := range marks {
+		if x.State == SnapshotRestored && (newest < 0 || x.Gen >= marks[newest].Gen) {
+			newest = j
+		}
+	}
+	return newest
+}
+
+// markGap is the time between the neighbours of marks[j] (j below the last
+// index), measured from marks[j] itself for the first mark.
+func markGap(marks []Snapshot, j int) time.Duration {
+	prev := marks[j].Time
+	if j > 0 {
+		prev = marks[j-1].Time
+	}
+	return marks[j+1].Time.Sub(prev)
 }
 
 // Snapshots returns the area's marks, ascending by seq, and their

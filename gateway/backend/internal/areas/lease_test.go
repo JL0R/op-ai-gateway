@@ -121,6 +121,30 @@ func TestRetainedMarks(t *testing.T) {
 	}
 }
 
+// TestRetainedMarksKeepADemotedRestore: the storage server demotes a
+// superseded restore to an auto mark that stays in the restored state.
+// Retention treats it as any auto mark: kept while inside the all band (a
+// restore point the admin can still go back to), dropped once it is outside
+// every band; the newest restore, named, stays.
+func TestRetainedMarksKeepADemotedRestore(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 15, 0, 0, time.UTC)
+	marks := []Mark{
+		{Seq: 5, Time: now.Add(-2 * time.Hour), Kind: MarkAuto, State: MarkRestored}, // demoted
+		{Seq: 7, Time: now.Add(-time.Hour), Kind: MarkNamed, State: MarkRestored},    // the newest restore
+	}
+	if got, want := RetainedMarks(marks, 9, now, DefaultRetention), []uint64{5, 7, 9}; !slices.Equal(got, want) {
+		t.Fatalf("RetainedMarks inside the all band = %v, want %v", got, want)
+	}
+	later := now.Add(DefaultRetention.Daily + 48*time.Hour)
+	if got, want := RetainedMarks(marks, 9, later, DefaultRetention), []uint64{7, 9}; !slices.Equal(got, want) {
+		t.Fatalf("RetainedMarks outside every band = %v, want %v", got, want)
+	}
+	_, stale := markRetention(marks, 0, 9, later, DefaultRetention)
+	if len(stale) != 1 || stale[0].Seq != 5 {
+		t.Fatalf("stale marks = %+v, want the demoted restore at 5", stale)
+	}
+}
+
 // TestRetainedMarksPreferTheCleanest: an hourly or daily slot keeps its
 // cleanest mark (clean > restored > paused > torn), the newest among equals,
 // not just its newest one.

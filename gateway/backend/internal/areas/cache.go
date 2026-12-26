@@ -87,9 +87,19 @@ type areaState struct {
 	// loadGate serializes loads (a one-slot semaphore, so a waiter can
 	// give up when its own ctx ends).
 	loadGate chan struct{}
+	// refreshGate serializes refreshes the same way, so a burst of reads of
+	// a stale tree sends one journal read, not one each.
+	refreshGate chan struct{}
 
-	mu   sync.Mutex // guards tree, heard and used
-	tree *tree      // nil until loaded and after it was dropped
+	mu sync.Mutex // guards tree, heard, used and the refresh counters
+	// refreshStarts counts the refreshes started and refreshEnds those that
+	// ended on their own (not by their caller's ctx). doneStart and doneErr
+	// are the number and the outcome of the latest of those: a waiter takes
+	// its outcome instead of running another refresh against a server that
+	// just failed (see refreshGated).
+	refreshStarts, refreshEnds, doneStart uint64
+	doneErr                               error
+	tree                                  *tree // nil until loaded and after it was dropped
 	// heard is when the tree was last known to be at the journal head: it
 	// was loaded or refreshed, or the subscription delivered a record or a
 	// heartbeat.
@@ -160,8 +170,8 @@ func (c *Client) startArea(acc Access) *areaState {
 	st := &areaState{
 		id: acc.AreaID, target: acc.Target, keys: acc.Keys, now: c.now,
 		tp:       newTransport(acc, c.o.HTTP(acc.Target)),
-		loadGate: make(chan struct{}, 1),
-		cancel:   cancel,
+		loadGate: make(chan struct{}, 1), refreshGate: make(chan struct{}, 1),
+		cancel: cancel,
 	}
 	c.wg.Add(1)
 	go func() {
@@ -254,11 +264,11 @@ func (st *areaState) stale() bool {
 // read is refused as unavailable rather than answered from the stale tree.
 func (st *areaState) viewCurrent(ctx context.Context, fn func(t *tree) error) error {
 	if st.stale() {
-		if err := st.refresh(ctx); err != nil {
+		if err := st.refreshIfStale(ctx); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("%w: the area is out of date and its storage server does not answer", ErrUnavailable)
+			return fmt.Errorf("%w: the area is out of date and could not be brought to the head: %w", ErrUnavailable, err)
 		}
 	}
 	return st.view(ctx, fn)
@@ -394,11 +404,66 @@ func (st *areaState) applyLive(rec *wireRecord) error {
 	return nil
 }
 
+// refreshIfStale is refresh for a read that found the tree stale. A read
+// has no write to cover, so it takes the outcome of any refresh that ended
+// while it waited, the one already running included.
+func (st *areaState) refreshIfStale(ctx context.Context) error {
+	return st.refreshGated(ctx, true)
+}
+
 // refresh brings the tree to the journal head now, without waiting for the
 // subscription. A tree the journal was compacted past, or one ahead of the
 // server's head (the area directory was restored from a backup or
 // replaced), is dropped and reloaded from the newest checkpoint.
+//
+// Refreshes of one area run one at a time. A caller that queued before a
+// refresh started takes that refresh's outcome, failure included, instead
+// of running its own, so a stalled server costs it at most two refreshes.
+// The exception is a refresh ended by its own caller's context: its outcome
+// says nothing about the server and is not shared, so the next caller runs
+// its own. A refresh already running when the caller queued is not taken:
+// it may have read the journal before the caller's append, which a later
+// one covers.
 func (st *areaState) refresh(ctx context.Context) error {
+	return st.refreshGated(ctx, false)
+}
+
+func (st *areaState) refreshGated(ctx context.Context, read bool) error {
+	st.mu.Lock()
+	startTicket, endTicket := st.refreshStarts, st.refreshEnds
+	st.mu.Unlock()
+	select {
+	case st.refreshGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-st.refreshGate }()
+	if read && !st.stale() {
+		// Fresh again (a refresh or a heartbeat while it waited): a shared
+		// failure no longer applies to this read.
+		return nil
+	}
+	st.mu.Lock()
+	if (read && st.refreshEnds > endTicket) || (!read && st.doneStart > startTicket) {
+		err := st.doneErr
+		st.mu.Unlock()
+		return err
+	}
+	st.refreshStarts++
+	n := st.refreshStarts
+	st.mu.Unlock()
+	err := st.refreshLocked(ctx)
+	if err == nil || ctx.Err() == nil {
+		st.mu.Lock()
+		st.refreshEnds++
+		st.doneStart, st.doneErr = n, err
+		st.mu.Unlock()
+	}
+	return err
+}
+
+// refreshLocked is refresh with the refresh gate held.
+func (st *areaState) refreshLocked(ctx context.Context) error {
 	for {
 		t := st.current()
 		if t == nil {

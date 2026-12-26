@@ -35,7 +35,7 @@ func (s *Service) agentSpecHash(ctx context.Context, c routing.WorkloadContainer
 	if routing.NormalizeWorkloadType(c.WorkloadType) != routing.WorkloadTypeAgent {
 		return "", nil
 	}
-	entry, err := s.agentWorkloadContainer(ctx, c)
+	entry, err := s.agentWorkloadContainerWith(ctx, c, nil) // the hash does not cover the area list
 	if err != nil {
 		return "", err
 	}

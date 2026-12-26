@@ -25,15 +25,17 @@ func (h *Hub) goSweepProjectAccess(ctx context.Context) {
 // with. The member hook normally ends such a session at the change; this sweep is the
 // retry when it did not (a failed lookup, a gateway restart in between). Each end is
 // queued on the session's goroutine; a session that is ending already keeps its own
-// reason.
+// reason. A partial result (some rows could not be decided, the error says which) is
+// acted on all the same; the undecided rows are retried by the next sweep.
 func (h *Hub) sweepProjectAccess(ctx context.Context) {
 	if h.d.ProjectAccessLost == nil {
 		return
 	}
+	// A lookup that failed for some rows still returns the rows that were decided: end
+	// those, and report the error.
 	lost, err := h.d.ProjectAccessLost(ctx)
 	if err != nil {
 		h.log.Error("acphub: list the sessions that lost their project access", "err", err)
-		return
 	}
 	ids := make([]string, 0, len(lost))
 	for id := range lost {

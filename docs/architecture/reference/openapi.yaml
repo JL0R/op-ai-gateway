@@ -7204,8 +7204,15 @@ paths:
         server_name, image, port, health_path, args, env, secret_names,
         registry_auth_set, memory_mb, cpu_millis, mode, admin_state,
         idle_timeout_seconds, startup_timeout_seconds, workload_type, url_path,
-        state, reason, since, restarts, exit_code, memory_bytes, resource_group_ids,
-        volumes, created_at, updated_at}. volumes is [{name, mount_path, pause,
+        state, reason, sync, lease_holder_kind, lease_holder_server_name, since,
+        restarts, exit_code, memory_bytes, resource_group_ids, volumes,
+        created_at, updated_at}. sync is the agent's sync.final_push_failed
+        while a volume's final push fails. With reason volume_leased,
+        lease_holder_kind says who holds the volume's lease: server (a server
+        the caller may see, named by lease_holder_server_name), restore (an
+        admin restore, no name) or other (a server the caller may not see, or
+        a holder the gateway does not know; no name, except the raw id of an
+        unknown holder for a system admin). volumes is [{name, mount_path, pause,
         pre_snapshot, sync_interval_seconds}] (400 workload.volume_invalid, 409
         workload.volumes_unavailable on write). state is computed: server_missing_role,
         docker_not_enabled, agent_offline, agent_unsupported, docker_not_usable,

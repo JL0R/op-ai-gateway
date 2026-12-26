@@ -1176,6 +1176,20 @@ const de = {
   workloadContainerReasonUpstreamUnreachable: 'Der Container ist nicht erreichbar.',
   workloadContainerReasonNotAllowed:
     'Der Server erlaubt Docker-Workloads nicht: workload_docker in der Agent-Konfiguration aktivieren.',
+  workloadContainerReasonVolumeLeased:
+    'Ein anderer Halter hat die Lease eines Volumes (meist der alte Server eines verschobenen Containers oder eine Admin-Wiederherstellung).',
+  workloadContainerReasonVolumeUnavailable: 'Ein Volume konnte nicht bereitgestellt werden.',
+  workloadContainerReasonVolumeLeaseLost:
+    'Die Lease eines Volumes ging verloren; der Container wurde gestoppt.',
+  workloadContainerReasonVolumesUnsupported: 'Der Server kann keine Volumes bereitstellen.',
+  workloadContainerReasonVolumeUnpauseFailed:
+    'Der für einen Volume-Snapshot angehaltene Container ließ sich nicht fortsetzen; er wurde gestoppt.',
+  workloadContainerSyncFinalPushFailed: 'Abschließende Sicherung eines Volumes schlägt fehl',
+  workloadContainerVolumeLeasedBy: (server: string) =>
+    `Volume gehalten von ${server}, abschließende Sicherung ausstehend`,
+  workloadContainerVolumeLeasedByRestore: 'Volume gehalten von einer Admin-Wiederherstellung',
+  workloadContainerVolumeLeasedByOther: 'Volume gehalten von einem anderen Server',
+  workloadContainerVolumeLeasedByUnknown: (holder: string) => `Volume gehalten von ${holder}`,
   errorContainerImageDigestRequired:
     'Das Image muss mit einem sha256-Digest festgelegt sein (name@sha256:<64 Hex-Zeichen>).',
   errorContainerSlugInvalid:
@@ -7150,6 +7164,7 @@ const de = {
       'sync.stale': 'veraltet',
       'sync.local_io': 'lokaler Lese-/Schreibfehler',
       'sync.entry_skipped': 'Eintrag übersprungen',
+      'sync.watch_limited': 'Dateiüberwachung unvollständig (Limit erreicht)',
       'sync.git_conflict_dropped': '.git-Konflikt verworfen',
       'sync.repo_gc_enabled': 'Git-gc ist im Repository eingeschaltet',
       'sync.snapshot_limit': 'Höchstzahl an Snapshots erreicht',
@@ -8107,6 +8122,20 @@ const en: PortalMessages = {
   workloadContainerReasonUpstreamUnreachable: 'The container is not reachable.',
   workloadContainerReasonNotAllowed:
     'The server does not allow Docker workloads: enable workload_docker in the agent configuration.',
+  workloadContainerReasonVolumeLeased:
+    'Another holder has the lease of a volume (usually the old server of a moved container, or an admin restore).',
+  workloadContainerReasonVolumeUnavailable: 'A volume could not be provided.',
+  workloadContainerReasonVolumeLeaseLost:
+    'The lease of a volume was lost; the container was stopped.',
+  workloadContainerReasonVolumesUnsupported: 'The server cannot provide volumes.',
+  workloadContainerReasonVolumeUnpauseFailed:
+    'The container paused for a volume snapshot could not be resumed; it was stopped.',
+  workloadContainerSyncFinalPushFailed: 'final push of a volume is failing',
+  workloadContainerVolumeLeasedBy: (server: string) =>
+    `volume held by ${server}, final push pending`,
+  workloadContainerVolumeLeasedByRestore: 'volume held by an admin restore',
+  workloadContainerVolumeLeasedByOther: 'volume held by another server',
+  workloadContainerVolumeLeasedByUnknown: (holder: string) => `volume held by ${holder}`,
   errorContainerImageDigestRequired:
     'The image must be pinned by a sha256 digest (name@sha256:<64 hex digits>).',
   errorContainerSlugInvalid:
@@ -13842,6 +13871,7 @@ const en: PortalMessages = {
       'sync.stale': 'stale',
       'sync.local_io': 'local read/write error',
       'sync.entry_skipped': 'entry skipped',
+      'sync.watch_limited': 'file watching incomplete (limit reached)',
       'sync.git_conflict_dropped': '.git conflict dropped',
       'sync.repo_gc_enabled': 'git gc is enabled in the repository',
       'sync.snapshot_limit': 'snapshot limit reached',

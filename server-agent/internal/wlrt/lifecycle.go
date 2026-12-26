@@ -20,10 +20,13 @@ type ctr struct {
 	spec  ContainerSpec
 	state string
 	// reason is the stable code shown with state.
-	reason   string
-	since    time.Time
-	restarts int
-	exitCode *int
+	reason string
+	// leaseHolderServer is, while reason is volume_leased, the server id of
+	// the volume lease's holder that refused the start ("" = unknown).
+	leaseHolderServer string
+	since             time.Time
+	restarts          int
+	exitCode          *int
 
 	// The Docker container this runtime holds for the spec ("" = none), the
 	// spec hash and image it was created from, and its published port.
@@ -161,6 +164,9 @@ func (r *Runtime) setState(c *ctr, state, reason string) {
 		}
 	}
 	c.state, c.reason = state, reason
+	if reason != ReasonVolumeLeased {
+		c.leaseHolderServer = ""
+	}
 	if prev == StatePulling && state != StatePulling {
 		// The pull credit is final now: re-time every waiter's deadline.
 		for _, w := range c.waiters {
@@ -545,6 +551,15 @@ func reasonOf(err error) string {
 	return docker.ReasonDaemonError
 }
 
+// refusalHolderServer is the lease holder's server id of a volume_leased
+// start refusal, "" for any other error.
+func refusalHolderServer(err error) string {
+	if refused, ok := errors.AsType[startRefusal](err); ok {
+		return refused.holderServer
+	}
+	return ""
+}
+
 func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	if c.gen != gen {
 		res.closeStderr()
@@ -559,6 +574,7 @@ func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 		res.closeStderr()
 		reason := reasonOf(res.err)
 		c.dockerID, c.leftover = res.dockerID, true
+		c.leaseHolderServer = refusalHolderServer(res.err)
 		r.failWaiters(c, startErr(reason))
 		r.beginStop(c, stopWhy{reason: reason, failure: true, kind: StateStartFailed})
 		return

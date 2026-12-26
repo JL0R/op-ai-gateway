@@ -300,6 +300,14 @@ func newAreaTargetCache(s *Service, workload routing.AIServer) *areaTargetCache 
 	return &areaTargetCache{s: s, workload: workload, changed: map[string]bool{}, targets: map[string][]AreaTargetDTO{}}
 }
 
+// noteChange records a change of serverID's grants without reading its targets
+// (a document entry that carries no keys still pushes the storage document).
+func (tc *areaTargetCache) noteChange(serverID string, didChange bool) {
+	if didChange {
+		tc.changed[serverID] = true
+	}
+}
+
 // targetsOf records a change of serverID's grants and returns the server's
 // targets.
 func (tc *areaTargetCache) targetsOf(ctx context.Context, serverID string, didChange bool) ([]AreaTargetDTO, error) {
@@ -625,7 +633,12 @@ func (s *Service) AgentSessionsWithAreaKeys(ctx context.Context) ([]string, erro
 // ProjectMemberAgentSessions lists the running agent sessions of userID
 // whose chat belongs to project projectID, by id: the sessions a member
 // removal (or the project's deletion) ends with member_removed, so their area
-// keys are revoked by the normal stop.
+// keys are revoked by the normal stop. A session whose chat cannot be read is
+// skipped, not guessed at: the list holds every session that was decided, and
+// the error joins the row errors, so the caller acts on the list and reports
+// the error (a failure of the session list itself returns no list). A context
+// that ends stops the sweep: the rows decided so far come back joined with
+// ctx.Err().
 func (s *Service) ProjectMemberAgentSessions(ctx context.Context, projectID, userID string) ([]string, error) {
 	if s.routes == nil || s.chats == nil || projectID == "" || userID == "" {
 		return nil, nil
@@ -635,7 +648,12 @@ func (s *Service) ProjectMemberAgentSessions(ctx context.Context, projectID, use
 		return nil, err
 	}
 	var out []string
+	var errs []error
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err) // stop: every further row would fail the same way
+			break
+		}
 		if row.UserID != userID || row.ChatID == "" {
 			continue
 		}
@@ -644,14 +662,15 @@ func (s *Service) ProjectMemberAgentSessions(ctx context.Context, projectID, use
 			continue
 		}
 		if err != nil {
-			return nil, err
+			errs = append(errs, fmt.Errorf("session %s: %w", row.ID, err))
+			continue
 		}
 		if meta.ProjectID == projectID {
 			out = append(out, row.ID)
 		}
 	}
 	sort.Strings(out)
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // ProjectAccessLostAgentSessions lists, by id with the end reason, the active
@@ -663,7 +682,11 @@ func (s *Service) ProjectMemberAgentSessions(ctx context.Context, projectID, use
 // project's areas. It is the acphub sweep's re-check of the member hook
 // (SetFileProjectMemberHook), which ends those sessions at the change but
 // does not retry a failed end. A chat that is gone is left to the other
-// sweeps; a lookup that fails is an error, so nothing ends on a guess.
+// sweeps; a row whose lookup fails is skipped and reported, so nothing ends on
+// a guess: the map holds every row that was decided and the error joins the
+// row errors (a failure of the session list itself returns no map); a
+// context that ends stops the sweep, joining ctx.Err(). Callers act on the
+// map even when the error is non-nil, and log the error.
 func (s *Service) ProjectAccessLostAgentSessions(ctx context.Context) (map[string]string, error) {
 	if s.routes == nil || s.chats == nil || s.fileProjects == nil {
 		return nil, nil
@@ -673,19 +696,25 @@ func (s *Service) ProjectAccessLostAgentSessions(ctx context.Context) (map[strin
 		return nil, err
 	}
 	out := map[string]string{}
+	var errs []error
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err) // stop: every further row would fail the same way
+			break
+		}
 		if row.ChatID == "" {
 			continue
 		}
 		reason, err := s.agentSessionAccessLost(ctx, row)
 		if err != nil {
-			return nil, err
+			errs = append(errs, fmt.Errorf("session %s: %w", row.ID, err))
+			continue
 		}
 		if reason != "" {
 			out[row.ID] = reason
 		}
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // agentSessionAccessLost is the end reason of the active session row bound

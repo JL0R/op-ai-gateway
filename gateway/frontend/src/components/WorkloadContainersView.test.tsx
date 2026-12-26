@@ -699,6 +699,106 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     expect(await screen.findByText('logs of web')).toBeInTheDocument();
   });
 
+  it('shows a failing final push and the server holding a volume lease', async () => {
+    renderView([
+      makeContainer({
+        id: 'c1',
+        name: 'Pushing',
+        state: 'stopping',
+        reason: 'image_not_allowed',
+        sync: 'sync.final_push_failed',
+      }),
+      makeContainer({
+        id: 'c2',
+        slug: 'moved',
+        name: 'Moved',
+        state: 'backoff',
+        reason: 'volume_leased',
+        lease_holder_kind: 'server',
+        lease_holder_server_name: 'Old host',
+      }),
+    ]);
+    expect(await screen.findByText(t.workloadContainerSyncFinalPushFailed)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerReasonImageNotAllowed)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerVolumeLeasedBy('Old host'))).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerReasonVolumeLeased)).toBeInTheDocument();
+    if (locale === 'en') {
+      expect(screen.getByText('final push of a volume is failing')).toBeInTheDocument();
+      expect(screen.getByText('volume held by Old host, final push pending')).toBeInTheDocument();
+    }
+  });
+
+  it('shows an admin restore, a hidden and an unknown lease holder without a pending push', async () => {
+    renderView([
+      makeContainer({
+        id: 'c1',
+        slug: 'restoring',
+        name: 'Restoring',
+        state: 'backoff',
+        reason: 'volume_leased',
+        lease_holder_kind: 'restore',
+      }),
+      makeContainer({
+        id: 'c2',
+        slug: 'hidden',
+        name: 'Hidden',
+        state: 'backoff',
+        reason: 'volume_leased',
+        lease_holder_kind: 'other',
+      }),
+      makeContainer({
+        id: 'c3',
+        slug: 'unknown',
+        name: 'Unknown',
+        state: 'backoff',
+        reason: 'volume_leased',
+        lease_holder_kind: 'other',
+        lease_holder_server_name: 'srv_gone',
+      }),
+    ]);
+    expect(await screen.findByText(t.workloadContainerVolumeLeasedByRestore)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerVolumeLeasedByOther)).toBeInTheDocument();
+    expect(
+      screen.getByText(t.workloadContainerVolumeLeasedByUnknown('srv_gone')),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(t.workloadContainerVolumeLeasedBy('srv_gone'))).toBeNull();
+    if (locale === 'en') {
+      expect(screen.getByText('volume held by an admin restore')).toBeInTheDocument();
+      expect(screen.getByText('volume held by another server')).toBeInTheDocument();
+      expect(screen.getByText('volume held by srv_gone')).toBeInTheDocument();
+      expect(screen.queryByText(/final push pending/)).toBeNull();
+    }
+  });
+
+  it('names a failed unpause and falls back to the area label for an unknown sync code', async () => {
+    renderView([
+      makeContainer({
+        id: 'c1',
+        name: 'Frozen',
+        state: 'backoff',
+        reason: 'volume_unpause_failed',
+        sync: 'sync.stale',
+      }),
+      makeContainer({
+        id: 'c2',
+        slug: 'odd',
+        name: 'Odd',
+        state: 'running',
+        sync: 'sync.made_up',
+      }),
+    ]);
+    expect(
+      await screen.findByText(t.workloadContainerReasonVolumeUnpauseFailed),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(t.workloadReasonUnknown('volume_unpause_failed'))).toBeNull();
+    expect(screen.getByText(t.agentSyncErrorLabel('sync.stale'))).toBeInTheDocument();
+    expect(screen.getByText(t.agentSyncErrorLabel('sync.made_up'))).toBeInTheDocument();
+    if (locale === 'en') {
+      expect(screen.getByText('stale')).toBeInTheDocument();
+      expect(screen.getByText('Error: sync.made_up')).toBeInTheDocument();
+    }
+  });
+
   it('state badge shows the explanation for each state', async () => {
     for (const state of WORKLOAD_CONTAINER_STATES) {
       renderView([makeContainer({ state })]);
