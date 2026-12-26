@@ -337,17 +337,18 @@ a reader's write is `files.read_only`, without waiting for any cache.
 
 **A tree that cannot be shown to be current is not served.** Each tree remembers when it was last known to be at
 the head (a load, a successful refresh, any record or heartbeat of the subscription). A read (`Stat`, `List`,
-`Open`, `ReadRange`) of a tree older than 45 s first tries one synchronous refresh from the journal; if that
-fails the read is `files.storage_unavailable` rather than a stale answer, and the error text keeps the refresh's
-cause (e.g. the storage server's `401`). Refreshes of one area run one at a time (a one-slot gate, like loads) and a
+`Open`, `ReadRange`) of a tree older than 45 s first tries one synchronous refresh from the journal; if that fails
+the read is `files.storage_unavailable` rather than a stale answer, and the error text keeps the refresh's cause
+(e.g. the storage server's `401`). Refreshes of one area run one at a time (a one-slot gate, like loads) and a
 caller queued behind a refresh takes its outcome, failure included, instead of running its own: a burst of reads of
 a stale tree sends one journal read and all of them get its result, so a stalled storage server is not asked once
-per reader in turn. A write's best-effort refresh after an append takes only a refresh that *started after* it
-queued (one running already may have read the journal before the append). Each caller is therefore bounded by the
-refresh in flight plus one, except when an intervening refresh ends by the cancellation of its own caller's context:
-that outcome is not shared. A refresh also detects a storage server whose head is **below** the tree's seq (an area directory restored from a
-backup or replaced) and reloads from the newest checkpoint; the subscription runs the same refresh on every
-reconnect. The check compares seqs only (see [§20](#20-operator-notes-and-known-limits)).
+per reader in turn; a reader whose tree a heartbeat made current while it waited reads it instead of taking a
+failure. A write's best-effort refresh after an append takes only a refresh that *started after* it queued (one
+running already may have read the journal before the append). Each caller is therefore bounded by the refresh in
+flight plus one, except when an intervening refresh ends by the cancellation of its own caller's context: that
+outcome is not shared. A refresh also detects a storage server whose head is **below** the tree's seq (an area
+directory restored from a backup or replaced) and reloads from the newest checkpoint; the subscription runs the
+same refresh on every reconnect. The check compares seqs only (see [§20](#20-operator-notes-and-known-limits)).
 
 **Sizes.** A put payload records the size of each chunk (`sizes`). `ReadRange` takes its chunk offsets from them,
 so reading the tail of a multi-GiB file costs no per-chunk HEAD; an entry written without sizes (an older writer)
@@ -985,21 +986,28 @@ against `testdata/vectors.json`):
 - **Ignore rules.** A gitignore-subset `.opignore` plus the defaults `node_modules/`, `.venv/`, `target/`, `dist/`,
   `__pycache__/`, `.cache/` and the engine's own `.opclone-*`: ignored paths are never pushed, never
   materialized and never deleted by a pull.
-- **Case-insensitive hosts** (APFS by default on darwin, and Docker Desktop bind mounts inherit it). The area
-  is case-sensitive, a working tree there is not: it can hold only one of `/A.txt` and `/a.txt`, and placing both
-  used to make the next push delete one of them from the area. The engine probes the working tree when a copy
-  opens (a `.opsync-<hex>.tmp` file looked up under its upper-case name; a failed probe counts as folding) and on
-  a folding host keeps a case-folded view of the placed remote paths (each segment lower-cased). A remote path
-  whose folded spelling, or that of a directory above it, belongs to a placed path spelled differently is a **case
-  twin**: it is skipped (`sync.entry_skipped`, counted in `Skipped`), never materialized and never indexed, so no
-  push deletes it and no conflict copy is made. The first spelling placed keeps its place (within one pass the
-  first in byte order of the full path, so `/A.txt` before `/a.txt` and `/Src/...` before `/src/...`); when it goes
-  remotely, the next pull places the other one. A local entry without a base is never taken as the base of a
-  remote path spelled differently: its real name is read from its directory, the remote path is skipped and the
-  local one is pushed under its own name. Because the host folds case, a workload's write to the **skipped**
-  spelling lands on the placed file and is pushed as a change of it; and a local case-only rename (`a.txt` to
-  `A.txt`) is pushed as a delete of the old spelling plus a put of the new one (`TestCaseTwinSkippedOnFoldingHost`, `TestCaseTwinDirectories`,
-  `TestCaseTwinResolvedWhenOneGoes`, `TestCaseTwinOfLocalFileIsNotItsBase`).
+- **Case-insensitive hosts** (APFS by default on darwin, and Docker Desktop bind mounts inherit it). The area is
+  case-sensitive, a working tree there is not: it can hold only one of `/A.txt` and `/a.txt`, and placing both used
+  to make the next push delete one of them from the area. The engine probes the working tree when a copy opens (a
+  `.opsync-<hex>.tmp` file looked up under its upper-case name; a failed probe is tried once more, and when that
+  fails too the copy is taken as case-sensitive until it opens again) and on a folding host keeps a case-folded
+  view of the placed remote paths (each segment lower-cased). A remote path whose folded spelling, or that of a
+  directory above it, belongs to a placed path spelled differently is a **case twin**: it is skipped
+  (`sync.entry_skipped`, counted in `Skipped`), never materialized and never indexed, so no push deletes it and no
+  conflict copy is made. The first spelling placed keeps its place (within one pass the first in byte order of the
+  full path, so `/A.txt` before `/a.txt` and `/Src/...` before `/src/...`); when it goes remotely, the next pull
+  places the other one (a directory twin one pull later, since the old directory goes at the end of the pass that
+  deletes it). A remote rename between spellings is applied, since the delete goes first. A path in the index is
+  never a twin: an index an older agent (0.41.0) wrote can hold both spellings, and the copy keeps the one on disk
+  when it opens and drops the other from the index without a delete push, so the next pull skips it as a twin. A
+  local entry without a base is never taken as the base of a remote path spelled differently: its real name is read
+  from its directory, the remote path is skipped and the local one is pushed under its own name. Because the host
+  folds case, a workload's write to the **skipped** spelling lands on the placed file and is pushed as a change of
+  it; and a local case-only rename (`a.txt` to `A.txt`) is pushed as a delete of the old spelling plus a put of the
+  new one (`TestCaseTwinSkippedOnFoldingHost`, `TestCaseTwinDirectories`, `TestCaseTwinResolvedWhenOneGoes`,
+  `TestCaseTwinDirectoryResolvedWhenOneGoes`, `TestCaseRenameBetweenSpellingsRemotely`,
+  `TestIndexedCaseTwinsFromAnOlderAgent`, `TestLocalCaseOnlyRename`, `TestCaseTwinOfLocalFileIsNotItsBase`,
+  `TestFoldsCaseProbeFailureLastsOneOpen`).
 - **Read-only copies never push** (0555 directories; the grace delete changes the mode first when it is not root, by directory descriptor like the engine's own chmod, so a link swapped in cannot redirect it).
 - **Sync state codes** reported per copy: `sync.storage_unavailable`, `sync.read_only`, `sync.quota_exceeded`,
   `sync.too_large`, `sync.stale` (a push that kept losing races, or a mark whose seq fell below a checkpoint
@@ -1115,29 +1123,38 @@ document volume without an area is `volume_unavailable`; an agent without `workl
 system supports it, else a plain copy; never inside the mount.
 
 **Modes and owners** ([ADR-191](../09-architecture-decisions.md#adr-191--area-entries-carry-an-optional-file-mode-and-owner-for-volumes)).
-A volume's copy keeps the mode of every file and directory (permission bits with setuid, setgid and sticky) in
-its area entries, and its numeric owner when the agent may chown (root or `CAP_CHOWN`): a chmod or chown alone is a
+A volume's copy keeps the mode of every file and directory (permission bits with setuid, setgid and sticky) in its
+area entries, and its numeric owner when the agent may chown (root or `CAP_CHOWN`): a chmod or chown alone is a
 change that is pushed, and a restore, a move or a new working copy materializes them (a directory's mode is set at
 the end of the pull, so a `0500` directory is still filled). The staging copy carries both in each direction, and a
-file whose content is unchanged gets a new mode or owner in place. At **every start** each entry whose area entry
-has **no** owner is chowned to the image's numeric `User` (`uid` or `uid:gid`), else left as it is (a named user in
-the image resolves to root); an entry with an owner keeps it. An entry is written with an owner the first time
-the volume pushes it, so a change of the image's user later reaches only entries without one. **Upgrade (a
-bounded backfill):** a working copy whose index predates this records no modes or owners. Its first scan takes an
-entry whose local mode and owner are what a materialization would give anyway (`0644`, `0755` with the exec bit,
-`0755` for a directory, owned by the image's numeric `User` or, without one, the agent's own user) into the index
-without a push; every other entry (a `0600` key, a `0700` directory, a file the entrypoint chowned) is pushed
-once, as a metadata-only put that reuses the entry's chunks and reads no content. A pulled entry without them (an
-older writer's) is materialized with those defaults and adopted the same way, so the image's user given after the
-pull is not pushed back. The owner half waits for the image's user: a push before the start learns it (a start
-that fails between the pull and the container create still pushes when it closes the volume) neither adopts nor
-pushes the owner of an entry that records none, and settles only its mode. A directory the copy makes gets
-`0755` (or its own mode) whatever the agent's umask, as a file gets its mode, so a host's umask never reaches the
-area. **The volume's root directory** (the mount point itself) keeps no mode or owner: the
-area has no entry for `/`, the mirror skips it, `vol/` is made `0755` and the start chowns it to the image's
-numeric `User` like any entry without an owner. The ServerAgent must run as root or hold
-`CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER`; without them it does not declare
-`workload_volumes` (it still declares `area_sync`) and refuses a container with volumes.
+file whose content is unchanged gets a new mode or owner in place. A local change of the mode or owner alone counts
+as a local change: with a remote content change of the same file the pull makes a conflict copy (it holds the base
+content with the local mode or owner), and a remote delete keeps the file, which is pushed back. A pulled owner is
+applied best effort: where chown fails although the agent may chown (root-squashed NFS, some FUSE file systems),
+the next scan sees the local owner differ from the recorded one and pushes the agent's owner over it, once per
+entry (a degradation, not a loop). At **every start** each entry whose area entry has **no** owner is chowned to
+the image's numeric `User` (`uid` or `uid:gid`), else left as it is (a named user in the image resolves to root);
+an entry with an owner keeps it. An entry is written with an owner the first time the volume pushes it, so a change
+of the image's user later reaches only entries without one. A kept working copy whose index adopted the old user as
+the owner of such entries is the exception: the start chowns them to the new user, the next scan sees them differ
+from the index, and each is pushed once, metadata-only; from then on it carries an owner and no longer follows a
+later change of the user. **Upgrade (a bounded backfill):** a working copy whose index predates this records no
+modes or owners. Its first scan takes an entry whose local mode and owner are what a materialization would give
+anyway (`0644`, `0755` with the exec bit, `0755` for a directory, owned by the image's numeric `User` or, without
+one, the agent's own user) into the index without a push; every other entry (a `0600` key, a `0700` directory, a
+file the entrypoint chowned, every entry of a container that runs with umask `002` and so makes `0664` files and
+`0775` directories) is pushed once, as a metadata-only put that reuses the entry's chunks and reads no content. A
+pulled entry without them (an older writer's) is materialized with those defaults and adopted the same way, so the
+image's user given after the pull is not pushed back. The owner half waits for the image's user: a push before the
+start learns it (a start that fails between the pull and the container create still pushes when it closes the
+volume) neither adopts nor pushes the owner of an entry that records none, and settles only its mode. A directory
+the copy makes gets `0755` (or its own mode) whatever the agent's umask, as a file gets its mode, so a host's umask
+never reaches the area. **The volume's root directory** (the mount point itself) keeps no mode or owner: the area
+has no entry for `/`, the mirror skips it, a new `vol/` is made `0755` whatever the agent's umask (an existing one
+keeps the mode the container gave it) and the start chowns it to the image's numeric `User` like any entry without
+an owner. The ServerAgent must run as root or hold `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and
+`CAP_FOWNER`; without them it does not declare `workload_volumes` (it still declares `area_sync`) and refuses a
+container with volumes.
 
 **The snapshot cycle.** Every `sync_interval_seconds` (default **60**, 10 to 86400): run the volume's
 `pre_snapshot` command in the container (its non-zero exit is logged and the cycle goes on; it is bounded by the
@@ -1199,16 +1216,19 @@ and then the new server acquires; the old server's late appends and renewals are
 
 **A failing final push is shown.** While a container's own set has a failed final push, its report entry carries
 `sync: "sync.final_push_failed"` next to state `stopping` and the reason (for example `image_not_allowed` of a
-container blocked while it ran); a container removed from the document (moved or deleted) and still closing
-carries it too. A start refused `volume_leased` reports `lease_holder_server`: only the part of the holder before
-its first slash, the holding server's id, never the container, user or instance key behind it (the storage
-server's `409 area.leased` body names the holder; the agent cuts it). The portal maps the id to the server's name
-and shows it in the container row ([Workload Containers §13](workload-containers.md#13-persistent-volumes)).
-For a **moved** container a failed final push on the old server is retried until the area grace (1 h), and the
-new server stays `volume_leased` meanwhile; the old host's definition has left its document, so the grace delete
-keeps nothing and **the unpushed changes are deleted there**. `break-lease`
-([§19](#19-restore-lease-break-and-moving-a-container)) gives the same outcome at once: the old push is fenced and
-the new server starts from the area's last pushed state.
+container blocked while it ran); a container removed from the document (moved or deleted) and still closing carries
+it too. Only a final push that was made and failed counts: a set still pending because its container could be
+neither stopped nor removed (nothing may push past it) reads `stopping` without the code until the container is
+gone and its push is made. A start refused `volume_leased` reports `lease_holder_server`: only the part of the
+holder before its first slash, the holding server's id, never the container, user or instance key behind it (the
+storage server's `409 area.leased` body names the holder; the agent cuts it, so a gateway restore's
+`gateway-restore/<job>` reads `gateway-restore`). The portal shows the server's name in the container row to a
+caller who may see that server, a neutral holder to anyone else, and an admin restore as such
+([Workload Containers §13](workload-containers.md#13-persistent-volumes)). For a **moved** container a failed final
+push on the old server is retried until the area grace (1 h), and the new server stays `volume_leased` meanwhile;
+the old host's definition has left its document, so the grace delete keeps nothing and **the unpushed changes are
+deleted there**. `break-lease` ([§19](#19-restore-lease-break-and-moving-a-container)) gives the same outcome at
+once: the old push is fenced and the new server starts from the area's last pushed state.
 
 **Document budget.** The workload document counts a per-user definition's volumes as settings only. It reserves
 256 volume area ids for a per-user definition and, for a single-instance one, one per declared volume (or its live

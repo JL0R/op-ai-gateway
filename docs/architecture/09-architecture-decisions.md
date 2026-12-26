@@ -19105,7 +19105,10 @@ another uid broke after its first restore or move (#556).
   (`SetFallbackOwner`, the agent's own user without one) after the pull. Until it is set the owner of an entry
   that records none is neither adopted nor pushed (only its mode is settled): a start that fails before the
   container exists still pushes when it closes the volume, and the agent's own owner of the freshly pulled tree
-  would otherwise be recorded, or every entry the image's user owns pushed.
+  would otherwise be recorded, or every entry the image's user owns pushed. When the container's numeric `User`
+  changes under a kept working copy whose index adopted the old one, the start chowns those entries to the new
+  user, so each is pushed once, metadata-only, and from then on carries an owner: it no longer follows a later
+  change of the user.
 - **The root directory is out.** The area has no entry for `/`, so the volume's mount point keeps no mode or owner
   (`0755`, the image's user); a reserved record for it was left out.
 - **The gateway carries them.** An in-place restore and `CopyAt` (restore into a new volume) keep the fields, and a
@@ -19118,12 +19121,13 @@ and are unchanged.
 
 **Consequence:** a volume's modes and owners below its mount point survive a restore, a move and a fresh working
 copy; after the upgrade the first snapshot pushes one metadata-only entry per non-default entry (no content is
-read). A volume restored on another host can carry setuid files and arbitrary owners into the agent's areas
-directory, which must stay owned by the agent (as it already must for the plaintext working copies).
+read), which for a container that runs with umask `002` (`0664` files, `0775` directories) is every entry, once. A
+volume restored on another host can carry setuid files and arbitrary owners into the agent's areas directory, which
+must stay owned by the agent (as it already must for the plaintext working copies).
 
 **Rejected:** pushing every entry once after the upgrade (one journal entry per file of every volume, most of them
-at the defaults anyway), adopting every older entry without a push (an untouched `0600` key would never be
-recorded), and storing modes in a side document (a second write path that compaction and restore would have to
-keep in step).
+at the defaults anyway; a container with umask `002` still backfills all of its entries once, metadata-only),
+adopting every older entry without a push (an untouched `0600` key would never be recorded), and storing modes in a
+side document (a second write path that compaction and restore would have to keep in step).
 → [File Areas §5](cross-cutting/file-areas.md#5-the-wire-protocol), [§18](cross-cutting/file-areas.md#18-workload-volumes),
 [Workload Containers §13](cross-cutting/workload-containers.md#13-persistent-volumes).

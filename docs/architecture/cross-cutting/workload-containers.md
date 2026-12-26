@@ -176,9 +176,12 @@ The container DTO's `state` is computed when the DTO is built and never stored. 
 
 Only while the state comes from the agent does the DTO carry the agent's `since`, `restarts`,
 `exit_code` and `memory_bytes`, and the volume fields `sync` (`sync.final_push_failed` while a volume's final
-push is failing) and `lease_holder_server_name` (with reason `volume_leased`: the name of the server that holds
-the volume's lease, its id when the gateway does not know it; [§13](#13-persistent-volumes)). The DTO also carries `url_path` (`/containers/<slug>/`, empty
-without a port), `server_name`, `secret_names`, `registry_auth_set` and `resource_group_ids`.
+push is failing), `lease_holder_kind` and `lease_holder_server_name` (with reason `volume_leased`, who holds the
+volume's lease: `server` with the name of a server the caller may see, `restore` for an admin restore, `other` for
+a server the caller may not see or a holder the gateway does not know, with an empty name except the raw id of an
+unknown holder for a system admin; [§13](#13-persistent-volumes)). The DTO also carries `url_path`
+(`/containers/<slug>/`, empty without a port), `server_name`, `secret_names`, `registry_auth_set` and
+`resource_group_ids`.
 
 ### 1.7 Size limits
 
@@ -967,7 +970,9 @@ agent), `workload_log` (agent → gateway). The reference rows are in
 | `backoff` / `image_pull_failed` | The pull failed: the digest, the registry, or the registry credential |
 | `crashed` / `oom_killed` | The container exceeded `memory_mb` |
 | `stopping` with "final push of a volume is failing" | A volume's final push keeps failing (storage quota, a file too large or unreadable, local I/O); the agent log names the code. It is retried until the area grace (1 h) |
-| `backoff` / `volume_leased`, "volume held by <server>" | That server (usually the old server of a moved container) still holds the volume's lease for its pending final push; wait, or break the lease in the area table, which gives up that push |
+| `backoff` / `volume_leased`, "volume held by <server>, final push pending" | That server (usually the old server of a moved container) still holds the volume's lease for its pending final push; wait, or break the lease in the area table, which gives up that push |
+| `backoff` / `volume_leased`, "volume held by an admin restore" | An admin restore of the volume holds the lease ([File Areas §19](file-areas.md#19-restore-lease-break-and-moving-a-container)); wait until it ends. Do not break this lease: that fences the restore |
+| `backoff` / `volume_leased`, "volume held by another server" or "volume held by <id>" | A server the caller may not see, or a holder the gateway does not know (only a system admin sees its id); a system admin checks the volume's lease in the area table before breaking it |
 | URL answers `503` / `agent_offline` right after enrollment | The first-leaf window ([§4.3](#43-the-gateways-side)); it closes within a minute |
 
 ## 11. Failure and restart behaviour
@@ -1077,11 +1082,11 @@ and the lease of [ADR-188](../09-architecture-decisions.md#adr-188--an-exclusive
 At most 16 volumes per definition, and none on an `agent` definition. An update body **without** `volumes` (or with
 `null`) keeps the stored list; `[]` removes the volumes **but keeps their areas** (re-adding a name finds the data
 again). The DTO always carries `volumes` (never `null`). Refusals: `400 workload.volume_invalid` for any rule
-above, and `409 workload.volumes_unavailable` when the files or storage module is off, the area key is unusable
-(no capture key or a volatile store), the server's agent does not declare `workload_volumes` or the default
-storage server's agent does not declare `area_exclusive` (a store before ServerAgent 0.41.0 would not fence a
-second writer); the agent checks are checked only when the volume list changes, on create and on a server move, so an existing definition is not
-refused by an unrelated edit.
+above, and `409 workload.volumes_unavailable` when the files or storage module is off, the area key is unusable (no
+capture key or a volatile store), the server's agent does not declare `workload_volumes` or the default storage
+server's agent does not declare `area_exclusive` (a store before ServerAgent 0.41.0 would not fence a second
+writer); the agent checks are made only when the volume list changes, on create and on a server move, so an
+existing definition is not refused by an unrelated edit.
 
 **The document.** A container entry of the [workload document](#2-the-workload-document-and-its-delivery)
 gains `volumes: [{name, mount_path, pause, pre_snapshot, sync_interval_seconds, area_id, dek, secret, targets,
@@ -1091,14 +1096,14 @@ instance receives its area entries in `X-OP-Instance-Areas` (`kind: "volume"`, `
 `pre_snapshot`, `mount_path`, `lease_holder`, mode `interval`, writer `volume <name>`) when the router asks
 (`instance_env_required`), built by `WorkloadInstanceVolumes` for the user of the call. The same entry carries
 `volume_area_ids` (the sorted live volume area ids of the container, owners `<container id>` and
-`<container id>/<user id>`; sent for every container once file areas are usable, `[]` for none; omitted past 256 or when file areas are unusable or unreadable). The **spec hash** covers the volume
-settings and each `area_id`, **not** the keys, targets or lease holder, so rotating a secret or moving a storage
-server does not recreate the container. The gateway pushes the document when it creates a user's volume area and
-when the sweep soft-deletes a workload volume area, and the document budget reserves 256 ids for a per-user definition
-and one per declared volume for a single-instance one (or its live volume areas, when more are still live), and
-counts a per-user definition's volumes as settings only. A **DEK of a declared but stopped
-single-instance volume** is part of the sealed document and the agent's cache
-([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
+`<container id>/<user id>`; sent for every container once file areas are usable, `[]` for none; omitted past 256
+or when file areas are unusable or unreadable). The **spec hash** covers the volume settings and each `area_id`,
+**not** the keys, targets or lease holder, so rotating a secret or moving a storage server does not recreate the
+container. The gateway pushes the document when it creates a user's volume area and when the sweep soft-deletes a
+workload volume area, and the document budget reserves 256 ids for a per-user definition and one per declared
+volume for a single-instance one (or its live volume areas, when more are still live), and counts a per-user
+definition's volumes as settings only. A **DEK of a declared but stopped single-instance volume** is part of the
+sealed document and the agent's cache ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
 
 **Areas and holders.** `owner_kind` `workload`, owner id `<container id>` (single instance) or
 `<container id>/<user id>` (per user), scope `volume`, scope reference the volume name, secret principal
@@ -1107,27 +1112,33 @@ single-instance volume** is part of the sealed document and the agent's cache
 
 **What the ServerAgent does** ([File Areas §18](file-areas.md#18-workload-volumes)): acquire the lease before the
 container is created, restore into `<workload_areas_dir>/<container or instance id>/<area id>/vol`, mount it at
-`mount_path`, chown the entries without a kept owner to the image's numeric `User`, snapshot every interval (pre-snapshot, pause, stage with a
-`FICLONE` reflink where the file system has one, unpause, push, mark), and on stop push, mark `clean` and release.
-A start is refused with the reasons `volume_leased`, `volume_unavailable` or `volumes_unsupported` (the last one is
-the container's `not_permitted` case); the stop reasons `volume_lease_lost` and `volume_unpause_failed` read as a crash and the
-backoff restarts the container. A container that crashed (or became `not_permitted`) while its copies' final push
-is still pending reads `stopping` until the copies are closed, so the gateway does not break the lease of that
-push; while that push is failing the report carries `sync: "sync.final_push_failed"` (also the old server's
-entry of a container that left its document, a moved one; the gateway has no row for that container, so no portal
-screen shows it), and the portal row of a container whose own server reports it shows "final push of a volume is failing" under the reason.
-A start refused `volume_leased` reports `lease_holder_server`, the part of the lease holder before its first slash
-(the holding server's id, never the container, user or instance key behind it); the gateway maps it to the
-server's name and the row shows "volume held by <server>, final push pending". For a moved container that is the
-old server: its failed final push ends as a deletion of the unpushed copy there at the area grace, and an admin's
-**break lease** gives the same outcome at once ([File Areas §18](file-areas.md#18-workload-volumes)). The copy of a
-volume carries the marker `.opvol-retained` from its open until a clean final close (refreshed at every
-interval, so a crash keeps every change), and a copy whose push could not be made keeps it and is pushed at the
-next start, unless an admin restore made a
-newer `restored` mark, which the start reads after it acquired the lease and then drops the kept copy
-([File Areas §18](file-areas.md#18-workload-volumes)). A server whose agent lacks `workload_areas_dir` cannot run volumes, and one without
-root or `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER` does not declare
-`workload_volumes`.
+`mount_path`, chown the entries without a kept owner to the image's numeric `User`, snapshot every interval
+(pre-snapshot, pause, stage with a `FICLONE` reflink where the file system has one, unpause, push, mark), and on
+stop push, mark `clean` and release. A start is refused with the reasons `volume_leased`, `volume_unavailable` or
+`volumes_unsupported` (the last one is the container's `not_permitted` case); the stop reasons `volume_lease_lost`
+and `volume_unpause_failed` read as a crash and the backoff restarts the container. A container that crashed (or
+became `not_permitted`) while its copies' final push is still pending reads `stopping` until the copies are closed,
+so the gateway does not break the lease of that push; while that push is failing (made and failed: not while a
+container that can be neither stopped nor removed holds it back) the report carries
+`sync: "sync.final_push_failed"` (also the old server's entry of a container that left its document, a moved one;
+the gateway has no row for that container, so no portal screen shows it), and the portal row of a container whose
+own server reports it shows "final push of a volume is failing" under the reason. A start refused `volume_leased`
+reports `lease_holder_server`, the part of the lease holder before its first slash (the holding server's id, never
+the container, user or instance key behind it). The gateway maps it to the server's name only for a caller who may
+see that server (system, or a role right on it), and the row shows "volume held by <server>, final push pending";
+any other caller sees "volume held by another server". The holder `gateway-restore` (an admin restore holds the
+lease as `gateway-restore/<job>`) shows "volume held by an admin restore", with no pending push. An id the gateway
+does not know shows no pending push either: the neutral text, or "volume held by <id>" for a system admin. A failed
+lookup of the holder is logged and shows the neutral text; it never fails the container list. For a server holder
+of a moved container that is the old server: its failed final push ends as a deletion of the unpushed copy there at
+the area grace, and an admin's **break lease** gives the same outcome at once
+([File Areas §18](file-areas.md#18-workload-volumes)). The copy of a volume carries the marker `.opvol-retained`
+from its open until a clean final close (refreshed at every interval, so a crash keeps every change), and a copy
+whose push could not be made keeps it and is pushed at the next start, unless an admin restore made a newer
+`restored` mark, which the start reads after it acquired the lease and then drops the kept copy
+([File Areas §18](file-areas.md#18-workload-volumes)). A server whose agent lacks `workload_areas_dir` cannot run
+volumes, and one without root or `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER` does not
+declare `workload_volumes`.
 
 **Operating a volume.** The areas outlive the definition's changes; they are removed with the container (or the
 user of a per-user volume). An admin sees them in the system settings' area table (with the volume name and the
