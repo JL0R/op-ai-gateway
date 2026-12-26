@@ -339,10 +339,14 @@ a reader's write is `files.read_only`, without waiting for any cache.
 the head (a load, a successful refresh, any record or heartbeat of the subscription). A read (`Stat`, `List`,
 `Open`, `ReadRange`) of a tree older than 45 s first tries one synchronous refresh from the journal; if that
 fails the read is `files.storage_unavailable` rather than a stale answer, and the error text keeps the refresh's
-cause (e.g. the storage server's `401`). Refreshes of one area run one at a time (a one-slot gate, like loads):
-a burst of reads of a stale tree sends one journal read, and the readers behind it find the tree current. A refresh also detects a storage server
-whose head is **below** the tree's seq (an area directory restored from a backup or replaced) and reloads from
-the newest checkpoint; the subscription runs the same refresh on every reconnect. The check compares seqs only
+cause (e.g. the storage server's `401`). Refreshes of one area run one at a time (a one-slot gate, like loads) and a
+caller queued behind a refresh takes its outcome, failure included, instead of running its own: a burst of reads of
+a stale tree sends one journal read and all of them get its result, so a stalled storage server is not asked once
+per reader in turn. A write's best-effort refresh after an append takes only a refresh that *started after* it
+queued (one running already may have read the journal before the append), so it waits for at most two refreshes. A
+refresh also detects a storage server whose head is **below** the tree's seq (an area directory restored from a
+backup or replaced) and reloads from the newest checkpoint; the subscription runs the same refresh on every
+reconnect. The check compares seqs only
 (see [§20](#20-operator-notes-and-known-limits)).
 
 **Sizes.** A put payload records the size of each chunk (`sizes`). `ReadRange` takes its chunk offsets from them,

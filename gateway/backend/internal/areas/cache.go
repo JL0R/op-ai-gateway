@@ -91,8 +91,15 @@ type areaState struct {
 	// a stale tree sends one journal read, not one each.
 	refreshGate chan struct{}
 
-	mu   sync.Mutex // guards tree, heard and used
-	tree *tree      // nil until loaded and after it was dropped
+	mu sync.Mutex // guards tree, heard, used and the refresh counters
+	// refreshStarts counts the refreshes started and refreshEnds those that
+	// ended on their own (not by their caller's ctx). doneStart and doneErr
+	// are the number and the outcome of the latest of those: a waiter takes
+	// its outcome instead of running another refresh against a server that
+	// just failed (see refreshGated).
+	refreshStarts, refreshEnds, doneStart uint64
+	doneErr                               error
+	tree                                  *tree // nil until loaded and after it was dropped
 	// heard is when the tree was last known to be at the journal head: it
 	// was loaded or refreshed, or the subscription delivered a record or a
 	// heartbeat.
@@ -397,41 +404,59 @@ func (st *areaState) applyLive(rec *wireRecord) error {
 	return nil
 }
 
-// refreshIfStale is refresh for a read that found the tree stale: readers
-// queue on the gate, and those behind a refresh that worked find the tree
-// current again and skip theirs.
+// refreshIfStale is refresh for a read that found the tree stale. A read
+// has no write to cover, so it takes the outcome of any refresh that ended
+// while it waited, the one already running included.
 func (st *areaState) refreshIfStale(ctx context.Context) error {
-	if err := st.acquireRefresh(ctx); err != nil {
-		return err
-	}
-	defer st.releaseRefresh()
-	if !st.stale() {
-		return nil
-	}
-	return st.refreshLocked(ctx)
+	return st.refreshGated(ctx, true)
 }
 
-func (st *areaState) acquireRefresh(ctx context.Context) error {
+// refresh brings the tree to the journal head now, without waiting for the
+// subscription. A tree the journal was compacted past, or one ahead of the
+// server's head (the area directory was restored from a backup or
+// replaced), is dropped and reloaded from the newest checkpoint.
+//
+// Refreshes of one area run one at a time. A caller that queued before a
+// refresh started takes that refresh's outcome, failure included, instead
+// of running its own, so a stalled server costs it at most two refreshes. A
+// refresh already running when the caller queued is not taken: it may have
+// read the journal before the caller's append, which a later one covers.
+func (st *areaState) refresh(ctx context.Context) error {
+	return st.refreshGated(ctx, false)
+}
+
+func (st *areaState) refreshGated(ctx context.Context, read bool) error {
+	st.mu.Lock()
+	startTicket, endTicket := st.refreshStarts, st.refreshEnds
+	st.mu.Unlock()
 	select {
 	case st.refreshGate <- struct{}{}:
-		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-func (st *areaState) releaseRefresh() { <-st.refreshGate }
-
-// refresh brings the tree to the journal head now, without waiting for the
-// subscription; one refresh runs at a time. A tree the journal was compacted past, or one ahead of the
-// server's head (the area directory was restored from a backup or
-// replaced), is dropped and reloaded from the newest checkpoint.
-func (st *areaState) refresh(ctx context.Context) error {
-	if err := st.acquireRefresh(ctx); err != nil {
+	defer func() { <-st.refreshGate }()
+	st.mu.Lock()
+	if (read && st.refreshEnds > endTicket) || (!read && st.doneStart > startTicket) {
+		err := st.doneErr
+		st.mu.Unlock()
 		return err
 	}
-	defer st.releaseRefresh()
-	return st.refreshLocked(ctx)
+	st.mu.Unlock()
+	if read && !st.stale() {
+		return nil
+	}
+	st.mu.Lock()
+	st.refreshStarts++
+	n := st.refreshStarts
+	st.mu.Unlock()
+	err := st.refreshLocked(ctx)
+	if err == nil || ctx.Err() == nil {
+		st.mu.Lock()
+		st.refreshEnds++
+		st.doneStart, st.doneErr = n, err
+		st.mu.Unlock()
+	}
+	return err
 }
 
 // refreshLocked is refresh with the refresh gate held.
