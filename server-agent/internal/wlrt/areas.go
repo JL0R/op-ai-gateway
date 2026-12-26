@@ -1630,7 +1630,13 @@ func removeInstanceDir(root, iid string, keep retainKeep) (kept bool, err error)
 	remove := func(name string) error {
 		_ = fs.WalkDir(r.FS(), name, func(name string, d fs.DirEntry, err error) error {
 			if err == nil && d.IsDir() {
-				_ = areasync.ChmodDir(r, name, 0o700) // by descriptor: a swapped-in link is not followed
+				// By descriptor, so a swapped-in link is not followed. A
+				// directory that is not readable (mode 0300, 0000) cannot be
+				// opened that way: the os.Root chmod, which never leaves the
+				// root either, makes it writable.
+				if err := areasync.ChmodDir(r, name, 0o700); errors.Is(err, fs.ErrPermission) {
+					_ = r.Chmod(name, 0o700)
+				}
 			}
 			return nil
 		})

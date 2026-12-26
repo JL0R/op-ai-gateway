@@ -435,7 +435,7 @@ func (c *Copy) finish(err error, update func(*State)) {
 	if code == "" && c.gcEnabled && c.state.Error != CodeGitConflictDropped {
 		code = CodeRepoGCEnabled
 	}
-	if code == "" && c.watchLimited() {
+	if limited := c.watchLimited(); code == "" && limited && c.state.Error != CodeGitConflictDropped {
 		code = CodeWatchLimited
 	}
 	if code != "" || c.state.Error != CodeGitConflictDropped {

@@ -241,3 +241,62 @@ func TestRemoteApplyDoesNotArmPush(t *testing.T) {
 	writeLocal(t, dir, "/local.txt", "mine")
 	waitFor(t, 5*time.Second, "the local push", func() bool { got, _ := st.read(t, "/local.txt"); return got == "mine" })
 }
+
+// The suppression is per name and verified: within the window after a
+// remote apply, a local write to another name and a local edit of the
+// applied name itself are both pushed promptly (not left to the 60 s
+// rescan).
+func TestRemoteApplyWindowStillPushesLocalEdits(t *testing.T) {
+	st := newStore(t)
+	c, dir := openCopy(t, st, func(s *Spec) { s.Mode = ModeLive })
+	runLiveCopy(t, c)
+	waitFor(t, 5*time.Second, "the first sync", func() bool { return !c.State().LastPush.IsZero() })
+	time.Sleep(300 * time.Millisecond)
+
+	st.put(t, "/applied.txt", []byte("remote"))
+	waitFor(t, 5*time.Second, "the remote file", func() bool { got, ok := readLocal(t, dir, "/applied.txt"); return ok && got == "remote" })
+	// Inside the window: another name, then the applied name itself.
+	writeLocal(t, dir, "/other.txt", "other")
+	waitFor(t, 2*time.Second, "the other name's push", func() bool { got, _ := st.read(t, "/other.txt"); return got == "other" })
+
+	st.put(t, "/applied2.txt", []byte("remote2"))
+	waitFor(t, 5*time.Second, "the second remote file", func() bool { got, ok := readLocal(t, dir, "/applied2.txt"); return ok && got == "remote2" })
+	editLocal(dir, "/applied2.txt", "edited locally")
+	waitFor(t, 3*time.Second, "the edit of an applied name", func() bool { got, _ := st.read(t, "/applied2.txt"); return got == "edited locally" })
+}
+
+// The unwatched marks go when a re-add succeeds and when the directory is
+// forgotten.
+func TestWatcherUnwatchedMarksClear(t *testing.T) {
+	st := newStore(t)
+	c, dir := openCopy(t, st, nil)
+	if err := os.MkdirAll(filepath.Join(dir, workDir, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var fail atomic.Bool
+	fail.Store(true)
+	var first atomic.Bool
+	w, err := newInotifyWatcher(c.work, func(string) bool { return false }, func(fd int, p string, m uint32) (int, error) {
+		if first.CompareAndSwap(false, true) || !fail.Load() {
+			return unix.InotifyAddWatch(fd, p, m) // the root
+		}
+		return -1, syscall.ENOSPC
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	iw := w.(*inotifyWatcher)
+	if n := iw.Limited(); n != 2 {
+		t.Fatalf("Limited = %d, want 2 (a and a/b)", n)
+	}
+	fail.Store(false)
+	iw.add("a")
+	if n := iw.Limited(); n != 1 {
+		t.Fatalf("Limited = %d after a re-add, want 1", n)
+	}
+	iw.forget("a/b")
+	if n := iw.Limited(); n != 0 {
+		t.Fatalf("Limited = %d after forget, want 0", n)
+	}
+}
