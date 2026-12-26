@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -348,12 +349,24 @@ func TestSnapshotMarkBelowTruncationAndLimit(t *testing.T) {
 	}
 	defer func(n int) { snapshotLimit = n }(snapshotLimit)
 	snapshotLimit = 1
-	if err := s.PutSnapshot(Snapshot{Seq: 3, Kind: SnapshotAuto, State: SnapshotClean}, ep); !errors.Is(err, ErrSnapshotLimit) {
-		t.Fatalf("mark over the limit: %v", err)
+	// At the limit a named mark is refused: nothing is pruned for it.
+	if err := s.PutSnapshot(Snapshot{Seq: 3, Kind: SnapshotNamed, State: SnapshotClean}, ep); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("named mark over the limit: %v", err)
+	}
+	// An auto mark prunes the oldest auto one instead of being refused.
+	if err := s.PutSnapshot(Snapshot{Seq: 3, Kind: SnapshotAuto, State: SnapshotClean}, ep); err != nil {
+		t.Fatalf("auto mark at the limit: %v", err)
+	}
+	if marks, _, _ := s.Snapshots(); len(marks) != 1 || marks[0].Seq != 3 {
+		t.Fatalf("marks after the prune = %+v, want the new one only", marks)
 	}
 	// Replacing an existing mark is no new mark.
-	if err := s.PutSnapshot(Snapshot{Seq: 2, Kind: SnapshotNamed, State: SnapshotClean}, ep); err != nil {
+	if err := s.PutSnapshot(Snapshot{Seq: 3, Kind: SnapshotNamed, State: SnapshotClean}, ep); err != nil {
 		t.Fatalf("replace at the limit: %v", err)
+	}
+	// Named marks are never pruned: with no auto mark left, an auto one is refused.
+	if err := s.PutSnapshot(Snapshot{Seq: 2, Kind: SnapshotAuto, State: SnapshotClean}, ep); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("auto mark over named ones only: %v", err)
 	}
 	snapshotLimit = MaxSnapshots
 	// A newer checkpoint whose compaction never ran (refused, or not yet
@@ -370,6 +383,31 @@ func TestSnapshotMarkBelowTruncationAndLimit(t *testing.T) {
 	}
 	if code := codeFor(ErrSnapshotLimit); code != codeSnapshotLimit || statusByCode[code] != 409 {
 		t.Fatalf("limit maps to %s", code)
+	}
+}
+
+// TestPruneOldestAutoSparesNamedAndRestored: the room for a new auto mark
+// comes from the oldest plain auto mark; named and restored marks stay, and
+// a new named or restored mark gets no room.
+func TestPruneOldestAutoSparesNamedAndRestored(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	marks := []Snapshot{
+		{Seq: 1, Kind: SnapshotNamed, State: SnapshotClean, Time: t0},
+		{Seq: 2, Kind: SnapshotAuto, State: SnapshotRestored, Time: t0.Add(time.Minute)},
+		{Seq: 3, Kind: SnapshotAuto, State: SnapshotTorn, Time: t0.Add(2 * time.Minute)},
+		{Seq: 4, Kind: SnapshotAuto, State: SnapshotClean, Time: t0.Add(3 * time.Minute)},
+	}
+	got, ok := pruneOldestAuto(slices.Clone(marks), Snapshot{Seq: 5, Kind: SnapshotAuto, State: SnapshotClean})
+	if !ok || len(got) != 3 || got[0].Seq != 1 || got[1].Seq != 2 || got[2].Seq != 4 {
+		t.Fatalf("pruned to %+v, %v; want the auto mark at 3 gone", got, ok)
+	}
+	for _, m := range []Snapshot{{Seq: 5, Kind: SnapshotNamed, State: SnapshotClean}, {Seq: 5, Kind: SnapshotAuto, State: SnapshotRestored}} {
+		if _, ok := pruneOldestAuto(slices.Clone(marks), m); ok {
+			t.Fatalf("room made for %+v", m)
+		}
+	}
+	if _, ok := pruneOldestAuto(slices.Clone(marks[:2]), Snapshot{Seq: 5, Kind: SnapshotAuto, State: SnapshotClean}); ok {
+		t.Fatal("a named or restored mark was pruned")
 	}
 }
 
@@ -559,5 +597,30 @@ func TestOnlyTheNewestRestoredMarkStays(t *testing.T) {
 	again := e.marks()
 	if len(again.Snapshots) != 2 || again.Generation <= got.Generation {
 		t.Fatalf("a re-put restored mark kept its generation: %+v (was %d)", again, got.Generation)
+	}
+}
+
+// TestNoOpRestoreKeepsTheNamedMark: a restore that appended nothing marks
+// the head a named mark already holds; the named mark keeps its label and
+// time and takes the restored state with a new generation.
+func TestNoOpRestoreKeepsTheNamedMark(t *testing.T) {
+	s, _, _ := newStore(t)
+	ep, _, err := s.Acquire("holder", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustAppend(t, s, put("a", "", "a1"))
+	label := strings.Repeat("l", 64)
+	if err := s.PutSnapshot(Snapshot{Seq: 1, Kind: SnapshotNamed, State: SnapshotClean, LabelSealed: label}, ep); err != nil {
+		t.Fatal(err)
+	}
+	before, gen, _ := s.Snapshots()
+	if err := s.PutSnapshot(Snapshot{Seq: 1, Kind: SnapshotNamed, State: SnapshotRestored}, ep); err != nil {
+		t.Fatal(err)
+	}
+	after, genAfter, _ := s.Snapshots()
+	if len(after) != 1 || after[0].LabelSealed != label || !after[0].Time.Equal(before[0].Time) || after[0].Kind != SnapshotNamed ||
+		after[0].State != SnapshotRestored || after[0].Gen != genAfter || genAfter != gen+1 {
+		t.Fatalf("after a no-op restore: %+v gen %d (before %+v gen %d)", after, genAfter, before, gen)
 	}
 }

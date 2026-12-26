@@ -46,7 +46,9 @@ var snapshotLimit = MaxSnapshots
 
 // Snapshot errors.
 var (
-	// ErrSnapshotLimit is a new mark on an area that holds MaxSnapshots.
+	// ErrSnapshotLimit is a new named or restored mark on an area that holds
+	// MaxSnapshots (a new auto mark prunes the oldest auto one instead), or
+	// a new auto mark on one whose marks are all named or restored.
 	ErrSnapshotLimit = errors.New("areastore: too many snapshot marks")
 	// ErrMarksChanged is a compaction step refused because a mark below the
 	// head it was planned for was put or promoted after the planning; plan
@@ -177,7 +179,9 @@ func (s *Store) findMarkLocked(seq uint64) (int, bool) {
 // A mark at a seq already marked replaces it, except that a put never lowers
 // a named mark: an auto mark at a named one's seq (the holder's interval tick
 // at an unchanged head) keeps the kind, label, time and generation of the
-// named mark and only updates its state.
+// named mark and only updates its state, and a restored mark there (a
+// restore that appended nothing) keeps its label and time and takes the
+// restored state with a new generation.
 func (s *Store) PutSnapshot(m Snapshot, epoch uint64) error {
 	if !validSnapshot(&m) {
 		return fmt.Errorf("%w: snapshot mark", ErrInvalid)
@@ -210,6 +214,13 @@ func (s *Store) PutSnapshot(m Snapshot, epoch uint64) error {
 	switch {
 	case found && next[i].State == SnapshotRestored && m.State != SnapshotRestored:
 		return nil // a restore's mark is never lowered by a holder's tick
+	case found && next[i].Kind == SnapshotNamed && m.State == SnapshotRestored:
+		// A restore to a named mark's own state (nothing appended): the
+		// named mark keeps its label and time, and takes the restored state
+		// with a new generation, so a kept working copy still sees the
+		// restore.
+		next[i].State = SnapshotRestored
+		next[i].Gen = gen
 	case found && next[i].Kind == SnapshotNamed && m.Kind == SnapshotAuto:
 		// A state-only update needs no state the mark did not need before.
 		next[i].State = m.State
@@ -218,11 +229,39 @@ func (s *Store) PutSnapshot(m Snapshot, epoch uint64) error {
 		next[i] = m
 	default:
 		if len(next) >= snapshotLimit {
-			return ErrSnapshotLimit
+			var ok bool
+			if next, ok = pruneOldestAuto(next, m); !ok {
+				return ErrSnapshotLimit
+			}
+			i, _ = slices.BinarySearchFunc(next, m.Seq, func(x Snapshot, seq uint64) int { return compareSeq(x.Seq, seq) })
 		}
 		next = slices.Insert(next, i, m)
 	}
 	return s.writeSnapshots(next, gen)
+}
+
+// pruneOldestAuto makes room for the new mark m in marks, which hold
+// snapshotLimit: for an auto mark (a holder's interval tick) it drops the
+// oldest auto mark that is no restore's, so a long-running holder keeps
+// marking. Named and restored marks are never pruned, and a new named or
+// restored mark is not made room for (ok false: ErrSnapshotLimit).
+func pruneOldestAuto(marks []Snapshot, m Snapshot) ([]Snapshot, bool) {
+	if m.Kind != SnapshotAuto || m.State == SnapshotRestored {
+		return marks, false
+	}
+	oldest := -1
+	for j, x := range marks {
+		if x.Kind != SnapshotAuto || x.State == SnapshotRestored {
+			continue
+		}
+		if oldest < 0 || x.Time.Before(marks[oldest].Time) {
+			oldest = j
+		}
+	}
+	if oldest < 0 {
+		return marks, false
+	}
+	return slices.Delete(marks, oldest, oldest+1), true
 }
 
 // Snapshots returns the area's marks, ascending by seq, and their

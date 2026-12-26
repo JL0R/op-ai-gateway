@@ -264,7 +264,7 @@ id. A key's access is `ro`, `rw` or `admin`, and each includes the one before.
 | `POST /lease/release` `{"epoch"}` | rw | `204` (idempotent: another epoch changes nothing) |
 | `POST /lease/break` `{"epoch":N}`? | admin | `200 {"epoch","broken"}`: without a body it breaks unconditionally; with one only while the lease's epoch is still N, else `broken:false` and the current epoch |
 | `GET /lease` | ro | `{"holder","epoch","expires_at"}`: holder and expiry are empty while no lease is live; the epoch is the current one either way |
-| `POST /snapshots` `{"seq","kind","state","label_sealed","epoch"}` | rw | `204`; marks exist on exclusive areas only (`409 area.not_exclusive`), fenced like an append; `409 area.snapshot_limit` past 10,000 marks; `410 area.journal_truncated` for a seq below the newest checkpoint or the truncation |
+| `POST /snapshots` `{"seq","kind","state","label_sealed","epoch"}` | rw | `204`; marks exist on exclusive areas only (`409 area.not_exclusive`), fenced like an append; `409 area.snapshot_limit` for a new named or restored mark past 10,000 marks (a new auto mark prunes the oldest auto mark that is no restore's instead, and is refused only when every mark is named or restored); `410 area.journal_truncated` for a seq below the newest checkpoint or the truncation |
 | `GET /snapshots` | ro | `{"snapshots":[{"seq","time","kind","state","label_sealed","gen"}],"generation"}`, ascending by seq |
 | `DELETE /snapshots/{seq}[?kind=&time=]` | admin | `204`; with kind and time only while the mark still has them |
 
@@ -297,7 +297,7 @@ the store. A subscribe stream ends when its key or its area leaves the grant.
 | `area.conflict` | 409 | a compare-and-swap refusal (with the conflicts) |
 | `area.no_checkpoint`, `area.drop_head`, `area.marks_changed` | 409 | a refused compaction |
 | `area.leased`, `area.fenced` | 409 | another holder's live lease; an epoch that is not the live lease's |
-| `area.not_exclusive`, `area.snapshot_limit` | 409 | a snapshot mark on a shared area; more than 10,000 marks |
+| `area.not_exclusive`, `area.snapshot_limit` | 409 | a snapshot mark on a shared area; a mark past 10,000 that nothing may be pruned for |
 | `area.journal_truncated` | 410 | a read, or a snapshot mark, from before the oldest record or the newest checkpoint |
 | `area.purged` | 410 | the area was purged and stays refused until it leaves the grant |
 | `area.checkpoint_not_found`, `area.chunk_not_found`, `area.not_found` | 404 | the thing, or the route, does not exist |
@@ -854,8 +854,11 @@ storage server enforces:
 - A put at an already marked seq replaces the mark, except that **a put never lowers a named mark**: an `auto`
   mark at a named one's seq keeps its kind, label, time and generation and only updates the state. A newer
   `restored` mark deletes the older restored marks (only the newest restored mark is kept), and a `restored` state
-  is never replaced by another state at its seq.
-- At most 10,000 marks per area (`409 area.snapshot_limit`).
+  is never replaced by another state at its seq. A restore that appended nothing marks a head that may hold a
+  named mark already: that mark keeps its kind, label and time and takes the `restored` state with a new
+  generation, so a kept working copy still sees the restore.
+- At most 10,000 marks per area. At the limit a new **auto** mark prunes the oldest auto mark (named and restored
+  marks are never pruned); a new named or restored mark is refused (`409 area.snapshot_limit`).
 - Each mark carries a **generation** (`gen`): the marks generation at which the mark at that seq last needed a
   state it did not before, that is, when it was put new, re-put or promoted to named; a state-only update keeps
   it. A fresh area starts at generation 1, the generation is stored before the area serves after a restart, and
