@@ -2592,8 +2592,12 @@ paths:
       tags: [portal]
       summary: Create an empty chat group
       description: >
-        Body {"name"}: 1 to 80 characters without control characters, trimmed,
-        unique per user. 400 chat_groups.name_invalid, 409 chat_groups.name_taken.
+        Body {"name", "project_id"?}: 1 to 80 characters without control
+        characters, trimmed, unique per owner. 400 chat_groups.name_invalid, 409
+        chat_groups.name_taken. With project_id the group belongs to that file
+        project and the caller needs a writing role: 403
+        portal.principal_forbidden for a reader, 404 chat_groups.not_found for a
+        non-member.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody:
         required: true
@@ -2607,6 +2611,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ChatGroup' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/FilesUnavailable' }
   /api/portal/chat-groups/{id}:
     parameters:
@@ -2616,7 +2621,8 @@ paths:
       summary: Rename a chat group
       description: >
         Body {"name"}, same rules as create. A group of another user answers
-        exactly like an unknown id: 404 chat_groups.not_found.
+        exactly like an unknown id: 404 chat_groups.not_found. A reader of the
+        project that owns the group gets 403 portal.principal_forbidden.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody:
         required: true
@@ -2630,6 +2636,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ChatGroup' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/FilesUnavailable' }
     delete:
@@ -2638,10 +2645,12 @@ paths:
       description: >
         The group goes first; its file area is soft-deleted and purged after the
         retention window. 404 chat_groups.not_found for an unknown or foreign
-        group.
+        group; 403 portal.principal_forbidden for a reader of the project that
+        owns it.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '204': { description: Deleted (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/FilesUnavailable' }
   /api/portal/chat-groups/{id}/chats:
@@ -2655,7 +2664,8 @@ paths:
         the group. Every chat must be the caller's own: 404
         chat_groups.chat_not_found otherwise (a foreign chat is not told apart
         from an unknown one). 404 chat_groups.not_found for an unknown or foreign
-        group.
+        group; 403 portal.principal_forbidden for a reader of the project that
+        owns it.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody:
         required: true
@@ -2664,6 +2674,7 @@ paths:
             schema: { $ref: '#/components/schemas/ChatGroupChatsRequest' }
       responses:
         '204': { description: Replaced (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/FilesUnavailable' }
   /api/portal/file-projects/{id}/areas:

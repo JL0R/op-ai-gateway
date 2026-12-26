@@ -67,7 +67,8 @@ func (s *Service) manageableChatGroup(ctx context.Context, userID, groupID strin
 }
 
 // checkGroupOwner proves that userID may act on the groups of the owner: the
-// user themself, or a member of the project (a writer or the owner when write).
+// user themself, or a member of the project (a writer or the owner when write;
+// a reader then gets ErrPrincipalForbidden).
 func (s *Service) checkGroupOwner(ctx context.Context, userID, ownerKind, ownerID string, write bool) error {
 	switch ownerKind {
 	case AreaOwnerUser:
@@ -84,7 +85,10 @@ func (s *Service) checkGroupOwner(ctx context.Context, userID, ownerKind, ownerI
 			return err
 		}
 		if write && !canWriteProject(role) {
-			return ErrFileProjectForbidden
+			// A reader's refusal, the same as for a project chat write:
+			// writers may manage groups, so it is not the owner-only
+			// file_projects.forbidden.
+			return ErrPrincipalForbidden
 		}
 		return nil
 	}

@@ -209,11 +209,19 @@ func TestProjectGroupRefusesForeignChat(t *testing.T) {
 	if err := e.svc.SetChatGroupChats(e.ctx, "usr_a", mine.ID, []string{"chat_shared"}); !errors.Is(err, ErrChatGroupChatNotFound) {
 		t.Errorf("personal group with a project chat = %v", err)
 	}
-	// A reader does not manage groups; a stranger does not see them.
-	if _, err := e.svc.CreateChatGroup(e.ctx, "usr_c", AreaOwnerProject, pid, "Nope"); !errors.Is(err, ErrFileProjectForbidden) {
+	// A reader does not manage groups -- the refusal of a project write, not
+	// file_projects.forbidden ("only the owner"), since writers may do it --
+	// and a stranger does not see them.
+	if _, err := e.svc.CreateChatGroup(e.ctx, "usr_c", AreaOwnerProject, pid, "Nope"); !errors.Is(err, ErrPrincipalForbidden) {
 		t.Errorf("reader create = %v", err)
 	}
-	if err := e.svc.DeleteChatGroup(e.ctx, "usr_c", g.ID); !errors.Is(err, ErrFileProjectForbidden) {
+	if _, err := e.svc.RenameChatGroup(e.ctx, "usr_c", g.ID, "Renamed"); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Errorf("reader rename = %v", err)
+	}
+	if err := e.svc.SetChatGroupChats(e.ctx, "usr_c", g.ID, nil); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Errorf("reader set = %v", err)
+	}
+	if err := e.svc.DeleteChatGroup(e.ctx, "usr_c", g.ID); !errors.Is(err, ErrPrincipalForbidden) {
 		t.Errorf("reader delete = %v", err)
 	}
 	e.createUser("usr_x", "user")
