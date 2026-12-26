@@ -270,6 +270,7 @@ type API interface {
 	RPCMemberDisplayNames(context.Context, auth.Token, string, []string) (map[string]RPCMemberName, error)
 	RPCMemberSpecs(context.Context, auth.Token, string) ([]RPCMemberSpecDTO, error)
 	ReassignGroupsOwnedBy(context.Context, auth.Token, string) error
+	HandOverFileProjectsOf(context.Context, string) error
 	ReconcileCertificates(context.Context)
 	ReconcileGatewayPeer(context.Context) (string, bool, error)
 	RefreshVendorAccountModels(context.Context, auth.Token, string) (VendorAccountDTO, RefreshResult, error)

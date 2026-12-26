@@ -258,6 +258,11 @@ func (s *Server) handleAdminUserItem(w http.ResponseWriter, r *http.Request) {
 		if err := s.Portal.ReassignGroupsOwnedBy(r.Context(), token, user.ID); err != nil {
 			slog.Error("admin disable user: owner succession failed", "user_id", user.ID, "err", err)
 		}
+		// The same for the file projects the user owns (spec §6.7): the
+		// longest-standing writer takes each over, or it is soft-deleted.
+		if err := s.Portal.HandOverFileProjectsOf(r.Context(), user.ID); err != nil {
+			slog.Error("admin disable user: file project owner succession failed", "user_id", user.ID, "err", err)
+		}
 	}
 	writeJSON(w, http.StatusOK, adminUserFromStore(user))
 }

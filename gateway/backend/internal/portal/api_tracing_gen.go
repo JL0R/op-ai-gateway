@@ -2332,6 +2332,18 @@ func (_d *APIWithTracing) HTTPSSwitchUnreachableApps(ctx context.Context) (ha1 [
 	return _d.API.HTTPSSwitchUnreachableApps(ctx)
 }
 
+func (_d *APIWithTracing) HandOverFileProjectsOf(ctx context.Context, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.HandOverFileProjectsOf")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.HandOverFileProjectsOf(ctx, s1)
+}
+
 func (_d *APIWithTracing) HealthCheckIntervalSeconds(ctx context.Context) (i1 int) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.HealthCheckIntervalSeconds")
 	defer span.End()

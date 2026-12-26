@@ -53,6 +53,8 @@ type FileProjectStore interface {
 	RenameFileProject(ctx context.Context, id, name string, at time.Time) error
 	SetFileProjectStorageServer(ctx context.Context, id, serverID string, at time.Time) error
 	SoftDeleteFileProject(ctx context.Context, id string, at time.Time) error
+	DeleteFileProject(ctx context.Context, id string) error
+	FileProjectsDeletedBefore(ctx context.Context, before time.Time) ([]store.FileProject, error)
 	SetFileProjectMember(ctx context.Context, m store.FileProjectMember) error
 	RemoveFileProjectMember(ctx context.Context, projectID, userID string) error
 	FileProjectMembers(ctx context.Context, projectID string) ([]store.FileProjectMember, error)
@@ -62,7 +64,6 @@ type FileProjectStore interface {
 	FileProjectInvites(ctx context.Context, projectID string) ([]store.FileProjectInvite, error)
 	FileProjectInviteByTokenHash(ctx context.Context, tokenSHA256 string) (store.FileProjectInvite, error)
 	DeleteFileProjectInvite(ctx context.Context, id string) error
-	CountFileProjectInvitesBy(ctx context.Context, userID string, since time.Time) (int, error)
 }
 
 var _ FileProjectStore = (*store.SQLStore)(nil)
@@ -627,6 +628,40 @@ func (s *Service) RemoveFileProjectMember(ctx context.Context, userID, id, membe
 		s.memberChanged(ctx, p.ID, routing.AgentEndRoleChanged, heir)
 	}
 	return nil
+}
+
+// HandOverFileProjectsOf runs the owner-leaves succession of
+// RemoveFileProjectMember for every live project userID owns (spec §6.7): an
+// admin disabled the user, so the longest-standing writer takes each project
+// over, or a project without a writer is soft-deleted. The user leaves those
+// projects for good: enabling the user again restores no ownership. A failure
+// on one project does not stop the others; the errors come back joined.
+func (s *Service) HandOverFileProjectsOf(ctx context.Context, userID string) error {
+	if s.fileProjects == nil || userID == "" {
+		return nil
+	}
+	projects, err := s.fileProjects.FileProjectsOfUser(ctx, userID)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, p := range projects {
+		if p.OwnerUserID != userID {
+			continue
+		}
+		s.fileProjectMu.Lock()
+		removed, heir, err := s.removeMemberLocked(ctx, p, userID)
+		s.fileProjectMu.Unlock()
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		s.memberRemoved(ctx, p.ID, removed...)
+		if heir != "" {
+			s.memberChanged(ctx, p.ID, routing.AgentEndRoleChanged, heir)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // removeMemberLocked does the removal and returns the users whose access ended

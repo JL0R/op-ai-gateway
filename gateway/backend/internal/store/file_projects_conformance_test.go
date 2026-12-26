@@ -30,7 +30,7 @@ type fileProjectStore interface {
 	FileProjectInvites(ctx context.Context, projectID string) ([]FileProjectInvite, error)
 	FileProjectInviteByTokenHash(ctx context.Context, tokenSHA256 string) (FileProjectInvite, error)
 	DeleteFileProjectInvite(ctx context.Context, id string) error
-	CountFileProjectInvitesBy(ctx context.Context, userID string, since time.Time) (int, error)
+	FileProjectsDeletedBefore(ctx context.Context, before time.Time) ([]FileProject, error)
 }
 
 var (
@@ -163,6 +163,13 @@ func runFileProjectConformance(t *testing.T, s fileProjectStore, chats chatStore
 	if got, _ := s.FileProjectsOfUser(ctx, "usr_fp2"); len(got) != 1 || got[0].ID != "fpr_1" {
 		t.Fatalf("live projects after a soft delete = %+v", got)
 	}
+	// The files loop's list: soft-deleted strictly before the cutoff only.
+	if got, err := s.FileProjectsDeletedBefore(ctx, later); err != nil || len(got) != 0 {
+		t.Fatalf("deleted before the deletion = %+v, %v; want none", got, err)
+	}
+	if got, err := s.FileProjectsDeletedBefore(ctx, later.Add(time.Second)); err != nil || len(got) != 1 || got[0].ID != "fpr_2" || !got[0].DeletedAt.Equal(later) {
+		t.Fatalf("deleted before a later cutoff = %+v, %v; want fpr_2", got, err)
+	}
 
 	// Removing a member.
 	if err := s.RemoveFileProjectMember(ctx, "fpr_1", "usr_fp3"); err != nil {
@@ -260,15 +267,6 @@ func runFileProjectConformance(t *testing.T, s fileProjectStore, chats chatStore
 	}
 	if got, err := s.FileProjectInvites(ctx, "fpr_nope"); err != nil || got == nil || len(got) != 0 {
 		t.Fatalf("invites of a missing project = %#v, %v; want empty non-nil", got, err)
-	}
-	if n, err := s.CountFileProjectInvitesBy(ctx, "usr_fp3", now); err != nil || n != 1 {
-		t.Fatalf("count by usr_fp3 since now = %d, %v; want 1 (the replaced one is usr_fp2's)", n, err)
-	}
-	if n, err := s.CountFileProjectInvitesBy(ctx, "usr_fp2", later); err != nil || n != 1 {
-		t.Fatalf("count by usr_fp2 since later = %d, %v; want 1", n, err)
-	}
-	if n, err := s.CountFileProjectInvitesBy(ctx, "usr_fp2", later.Add(time.Second)); err != nil || n != 0 {
-		t.Fatalf("count by usr_fp2 after the send = %d, %v; want 0", n, err)
 	}
 	if err := s.DeleteFileProjectInvite(ctx, "fpi_2"); err != nil {
 		t.Fatal(err)

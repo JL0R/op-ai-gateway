@@ -116,6 +116,29 @@ func (s *SQLStore) FileProjectsOfUser(ctx context.Context, userID string) ([]Fil
 	return out, nil
 }
 
+// FileProjectsDeletedBefore lists the projects soft-deleted before before,
+// oldest deletion first: the files loop hard-deletes them.
+func (s *SQLStore) FileProjectsDeletedBefore(ctx context.Context, before time.Time) ([]FileProject, error) {
+	rows, err := s.query(ctx, `select `+fileProjectColumns+` from file_projects
+		where deleted_at is not null and deleted_at < ? order by deleted_at, id`, before)
+	if err != nil {
+		return nil, fmt.Errorf("list deleted file projects: %w", err)
+	}
+	defer rows.Close()
+	out := []FileProject{}
+	for rows.Next() {
+		p, err := scanFileProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list deleted file projects: %w", err)
+	}
+	return out, nil
+}
+
 func scanFileProject(row rowScanner) (FileProject, error) {
 	var p FileProject
 	var server sql.NullString
@@ -326,15 +349,4 @@ func scanFileProjectInvite(row rowScanner) (FileProjectInvite, error) {
 // DeleteFileProjectInvite removes one invite; a missing one is ErrNotFound.
 func (s *SQLStore) DeleteFileProjectInvite(ctx context.Context, id string) error {
 	return s.updateFileProject(ctx, "delete file project invite", `delete from file_project_invites where id = ?`, id)
-}
-
-// CountFileProjectInvitesBy counts the invites userID sent at or after since
-// (a replaced invite counts once, by its latest send time).
-func (s *SQLStore) CountFileProjectInvitesBy(ctx context.Context, userID string, since time.Time) (int, error) {
-	var n int
-	if err := s.queryRow(ctx, `select count(*) from file_project_invites where invited_by = ? and created_at >= ?`,
-		userID, since).Scan(&n); err != nil {
-		return 0, fmt.Errorf("count file project invites: %w", err)
-	}
-	return n, nil
 }

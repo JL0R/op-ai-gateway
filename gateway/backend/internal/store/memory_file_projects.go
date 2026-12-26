@@ -86,6 +86,24 @@ func (m *MemoryFileProjectStore) FileProjectsOfUser(_ context.Context, userID st
 	return out, nil
 }
 
+func (m *MemoryFileProjectStore) FileProjectsDeletedBefore(_ context.Context, before time.Time) ([]FileProject, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []FileProject{}
+	for _, p := range m.projects {
+		if p.DeletedAt != nil && p.DeletedAt.Before(before) {
+			out = append(out, copyFileProject(p))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].DeletedAt.Equal(*out[j].DeletedAt) {
+			return out[i].DeletedAt.Before(*out[j].DeletedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
 func (m *MemoryFileProjectStore) mutate(id string, fn func(*FileProject)) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -267,16 +285,4 @@ func (m *MemoryFileProjectStore) DeleteFileProjectInvite(_ context.Context, id s
 	}
 	delete(m.invites, id)
 	return nil
-}
-
-func (m *MemoryFileProjectStore) CountFileProjectInvitesBy(_ context.Context, userID string, since time.Time) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	n := 0
-	for _, inv := range m.invites {
-		if inv.InvitedBy == userID && !inv.CreatedAt.Before(since) {
-			n++
-		}
-	}
-	return n, nil
 }

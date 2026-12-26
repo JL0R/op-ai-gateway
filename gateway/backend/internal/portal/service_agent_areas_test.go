@@ -15,9 +15,11 @@ import (
 	"log/slog"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
+	"op-ai-gateway/internal/storeerr"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testAgentSessionID = "ags_0123456789abcdef0123456789abcdef"
@@ -495,7 +497,7 @@ func TestSweepOrphansStateAreaWithItsChat(t *testing.T) {
 	e.chat("chat_a", "usr_a")
 	if _, err := e.routes.CreateAgentSession(e.ctx, routing.AgentSession{
 		ID: testAgentSessionID, ChatID: "chat_a", UserID: "usr_a", TemplateID: tpl.ID,
-		State: routing.AgentStateEnded, CreatedAt: e.now, LastActivityAt: e.now,
+		State: routing.AgentStateReady, CreatedAt: e.now, LastActivityAt: e.now,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -524,5 +526,136 @@ func TestSweepOrphansStateAreaWithItsChat(t *testing.T) {
 	}
 	if a, _ := e.areas.FileAreaByID(e.ctx, area.ID); a.DeletedAt == nil {
 		t.Fatal("the state area outlived its chat")
+	}
+}
+
+// The state area of a session that ended is orphaned once its area-key hold
+// settled (the keys are revoked after a confirmed instance stop, or at the
+// deadline): no instance of it writes the area any more. A live or recovering
+// session keeps it, and so does an ended one whose keys are still held.
+func TestSweepOrphansStateAreaOfAnEndedSession(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	tpl.StateDir = "/home/node/.codex"
+	if _, err := e.routes.UpdateAgentTemplate(e.ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]string{
+		"ags_00000000000000000000000000000001": routing.AgentStateReady,
+		"ags_00000000000000000000000000000002": routing.AgentStateStarting, // recovering after a restart
+		"ags_00000000000000000000000000000003": routing.AgentStateEnded,    // keys still held
+		"ags_00000000000000000000000000000004": routing.AgentStateFailed,   // hold settled
+	}
+	stateArea := map[string]string{}
+	for id, st := range states {
+		chat := "chat_" + id[len(id)-1:]
+		e.chat(chat, "usr_a")
+		sess := routing.AgentSession{ID: id, ChatID: chat, UserID: "usr_a", TemplateID: tpl.ID, State: routing.AgentStateReady, CreatedAt: e.now, LastActivityAt: e.now}
+		if _, err := e.routes.CreateAgentSession(e.ctx, sess); err != nil {
+			t.Fatal(err)
+		}
+		areas, err := e.svc.AgentSessionAreas(e.ctx, sess) // mints the session's keys
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range areas {
+			if a.Kind == AgentAreaKindState {
+				stateArea[id] = a.AreaID
+			}
+		}
+		if stateArea[id] == "" {
+			t.Fatalf("no state area for %s", id)
+		}
+		sess.State = st
+		if err := e.routes.UpdateAgentSession(e.ctx, sess); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.svc.RevokeAgentSessionAreas(e.ctx, "ags_00000000000000000000000000000004"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	for id, wantGone := range map[string]bool{
+		"ags_00000000000000000000000000000001": false, "ags_00000000000000000000000000000002": false,
+		"ags_00000000000000000000000000000003": false, "ags_00000000000000000000000000000004": true,
+	} {
+		a, err := e.areas.FileAreaByID(e.ctx, stateArea[id])
+		if err != nil || (a.DeletedAt != nil) != wantGone {
+			t.Errorf("state area of %s (%s) orphaned = %v, want %v (%v)", id, states[id], a.DeletedAt != nil, wantGone, err)
+		}
+	}
+	// Once the ended session's hold settles too, its state area goes.
+	if err := e.svc.RevokeAgentSessionAreas(e.ctx, "ags_00000000000000000000000000000003"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := e.areas.FileAreaByID(e.ctx, stateArea["ags_00000000000000000000000000000003"]); a.DeletedAt == nil {
+		t.Fatal("the state area of an ended session whose hold settled was kept")
+	}
+}
+
+// A project soft-deleted longer than the purge window is hard-deleted by the
+// sweep: its chats go with it (and with them their agent sessions), and the
+// state areas of those sessions become orphans. Before the window it stays.
+func TestSweepHardDeletesProjectsPastThePurgeWindow(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	tpl.StateDir = "/home/node/.codex"
+	if _, err := e.routes.UpdateAgentTemplate(e.ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	pid := e.project("usr_a", "Old")
+	e.projectChat("chat_old", "usr_a", pid, true)
+	sess := routing.AgentSession{ID: testAgentSessionID, ChatID: "chat_old", UserID: "usr_a", TemplateID: tpl.ID, State: routing.AgentStateReady, CreatedAt: e.now, LastActivityAt: e.now}
+	if _, err := e.routes.CreateAgentSession(e.ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	areas, err := e.svc.AgentSessionAreas(e.ctx, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateID := ""
+	for _, a := range areas {
+		if a.Kind == AgentAreaKindState {
+			stateID = a.AreaID
+		}
+	}
+	if stateID == "" {
+		t.Fatal("no state area")
+	}
+	group, err := e.svc.CreateChatGroup(e.ctx, "usr_a", AreaOwnerProject, pid, "Docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.DeleteFileProject(e.ctx, "usr_a", pid); err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(time.Hour)
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.projects.FileProjectByID(e.ctx, pid); err != nil {
+		t.Fatalf("a project inside the purge window was hard-deleted: %v", err)
+	}
+	if a, _ := e.areas.FileAreaByID(e.ctx, stateID); a.DeletedAt != nil {
+		t.Fatal("the state area of a chat of a project inside the purge window was orphaned")
+	}
+	e.now = e.now.Add(fileAreaPurgeWindow)
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.projects.FileProjectByID(e.ctx, pid); !errors.Is(err, storeerr.ErrNotFound) {
+		t.Fatalf("a project past the purge window = %v, want hard-deleted", err)
+	}
+	if _, err := e.chats.ChatOwner(e.ctx, "chat_old"); !errors.Is(err, storeerr.ErrNotFound) {
+		t.Fatalf("the project's chat = %v, want gone", err)
+	}
+	if _, err := e.groups.ChatGroupByID(e.ctx, group.ID); !errors.Is(err, storeerr.ErrNotFound) {
+		t.Fatalf("the project's chat group = %v, want gone", err)
+	}
+	if a, _ := e.areas.FileAreaByID(e.ctx, stateID); a.DeletedAt == nil {
+		t.Fatal("the state area of the hard-deleted project's chat was not orphaned")
 	}
 }
