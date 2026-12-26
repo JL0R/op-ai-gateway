@@ -5215,6 +5215,9 @@ const de = {
   errorFilesInvalidPath: 'Der Pfad ist ungültig',
   errorFilesInvalidRequest: 'Die Anfrage ist ungültig',
   errorFilesCrossRoot: 'Das Ziel muss im selben Hauptordner liegen',
+  errorFilesNoStorageServer: 'Kein Speicherserver kann Dateibereiche aufnehmen',
+  errorFilesRetentionInvalid:
+    'Jede Aufbewahrung muss eine ganze Zahl von Sekunden ab 0 sein, stündlich mindestens so lang wie alle und täglich mindestens so lang wie stündlich',
   filesPanelTitle: 'Dateien',
   filesPanelToggle: 'Dateien',
   filesPanelRootsEmpty: 'Keine Ordner verfügbar.',
@@ -11955,6 +11958,9 @@ const en: PortalMessages = {
   errorFilesInvalidPath: 'The path is not valid',
   errorFilesInvalidRequest: 'The request is not valid',
   errorFilesCrossRoot: 'The destination must be in the same root',
+  errorFilesNoStorageServer: 'No storage server can hold file areas',
+  errorFilesRetentionInvalid:
+    'Each retention must be a whole number of seconds, 0 or more, with hourly at least all and daily at least hourly',
   filesPanelTitle: 'Files',
   filesPanelToggle: 'Files',
   filesPanelRootsEmpty: 'No folders available.',

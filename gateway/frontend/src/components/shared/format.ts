@@ -80,6 +80,8 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'files.invalid_path': 'errorFilesInvalidPath',
   'files.invalid_request': 'errorFilesInvalidRequest',
   'files.cross_root': 'errorFilesCrossRoot',
+  'files.no_storage_server': 'errorFilesNoStorageServer',
+  'files.retention_invalid': 'errorFilesRetentionInvalid',
   'file_projects.not_found': 'errorFileProjectsNotFound',
   'file_projects.forbidden': 'errorFileProjectsForbidden',
   'file_projects.name_invalid': 'errorFileProjectsNameInvalid',

@@ -447,6 +447,18 @@ describe('formatPortalErrorWithDetail', () => {
   });
 });
 
+describe('file area refusals', () => {
+  it('labels the placement and retention refusals in de and en', () => {
+    for (const code of ['files.no_storage_server', 'files.retention_invalid']) {
+      const key = errorLabelByCode[code];
+      expect(key, code).toBeDefined();
+      const err = new PortalApiError(400, code, 'raw');
+      expect(formatPortalError(err, messages.de)).not.toContain('raw');
+      expect(formatPortalError(err, messages.en)).not.toContain('raw');
+    }
+  });
+});
+
 describe('errorLabelByCode (whole-map invariants)', () => {
   const entries = Object.entries(errorLabelByCode) as [string, keyof typeof messages.de][];
 
