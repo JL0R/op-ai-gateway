@@ -272,3 +272,49 @@ func TestPortalOriginRunTokenIsPortalChat(t *testing.T) {
 		}
 	}
 }
+
+// An ACP or task session whose instance carries working copies of the user's
+// or a project's file areas is never captured either (spec anti-goal: an admin
+// reads no file through a capture): its run token resolves with the PortalChat
+// mark. Without area sync on its workload server, or without a chat, it keeps
+// its capture rules.
+func TestRunTokenOfASessionWithAreasIsNeverCaptured(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		origin   string
+		chat     string
+		areaSync bool
+		want     bool
+	}{
+		{"acp with areas", routing.AgentOriginACP, "chat_1", true, true},
+		{"task with areas", routing.AgentOriginTask, "chat_1", true, true},
+		{"acp without area sync", routing.AgentOriginACP, "chat_1", false, false},
+		{"task without a chat", routing.AgentOriginTask, "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newRunTokenFixture(t)
+			x.s.fileAreas = store.NewMemoryFileAreaStore()
+			features := fakeAgentFeatures{x.wl.ID: {AgentFeatureWorkloadAgent}}
+			if tc.areaSync {
+				features[x.wl.ID] = append(features[x.wl.ID], AgentFeatureAreaSync)
+			}
+			x.s.agentFeatures = features
+			x.sess.ID = "ags_" + strings.Repeat("c", 32)
+			x.sess.Origin, x.sess.ChatID = tc.origin, tc.chat
+			if _, err := x.s.routes.CreateAgentSession(x.ctx, x.sess); err != nil {
+				t.Fatal(err)
+			}
+			tok, err := x.s.MintRunToken(x.ctx, x.sess, time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _, err := x.s.ResolveRunToken(x.ctx, tok)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.PortalChat != tc.want {
+				t.Fatalf("PortalChat = %v, want %v", got.PortalChat, tc.want)
+			}
+		})
+	}
+}

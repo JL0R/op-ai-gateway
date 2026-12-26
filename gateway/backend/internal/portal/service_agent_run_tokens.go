@@ -171,11 +171,24 @@ func (s *Service) ResolveRunToken(ctx context.Context, raw string) (auth.Token, 
 	}
 	parent.AgentSessionID = sess.ID
 	// A run of a session started from the portal is portal chat traffic and is
-	// never captured (auth.Token.PortalChat).
-	parent.PortalChat = sess.Origin == routing.AgentOriginPortal
+	// never captured (auth.Token.PortalChat). Neither is a run of an ACP or
+	// task session whose instance carries working copies of the user's or a
+	// project's file areas: its model reads those files, and a capture would
+	// copy them into a store an admin reads.
+	parent.PortalChat = sess.Origin == routing.AgentOriginPortal || s.agentSessionCarriesAreas(sess, container.ServerID)
 	return parent, RunContext{
 		SessionID: sess.ID, TemplateID: tpl.ID, ServerID: container.ServerID, BindAddress: tpl.BindRunTokenAddress,
 	}, nil
+}
+
+// agentSessionCarriesAreas reports whether the instance of sess may carry
+// working copies of the user's or a project's file areas (AgentSessionAreas):
+// the session is bound to a chat, this gateway keeps file areas, and the
+// workload server syncs them (feature area_sync). It errs on the side of
+// "carries": the files module may be switched off after the instance opened
+// its copies.
+func (s *Service) agentSessionCarriesAreas(sess routing.AgentSession, workloadServerID string) bool {
+	return sess.ChatID != "" && s.fileAreas != nil && s.agentFeatures != nil && s.agentFeatures.Has(workloadServerID, AgentFeatureAreaSync)
 }
 
 // runTokenRefusal is the error ResolveRunToken returns for a failed read: one that found
