@@ -638,7 +638,7 @@ func (r *Runtime) policyMounts(mounts []docker.Mount) error {
 	}
 	root := r.o.AreasDir
 	if root == "" || !filepath.IsAbs(root) {
-		return startRefusal{ReasonMountRefused}
+		return startRefusal{reason: ReasonMountRefused}
 	}
 	root = filepath.Clean(root)
 	for _, m := range mounts {
@@ -647,7 +647,7 @@ func (r *Runtime) policyMounts(mounts []docker.Mount) error {
 		if m.Type != docker.MountTypeBind || src != m.Source || err != nil || rel == "." || rel == ".." ||
 			strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) || !r.areas.isCreated(src) ||
 			!r.mountTargetAllowed(src, m.Target) {
-			return startRefusal{ReasonMountRefused}
+			return startRefusal{reason: ReasonMountRefused}
 		}
 	}
 	return nil
@@ -669,8 +669,29 @@ func (r *Runtime) mountTargetAllowed(src, target string) bool {
 }
 
 // startRefusal is a start the runtime refused itself; reason is reported
-// like a Docker reason.
-type startRefusal struct{ reason string }
+// like a Docker reason. holderServer is, for volume_leased, the server id of
+// the lease's holder (leaseHolderServer).
+type startRefusal struct{ reason, holderServer string }
+
+// leaseHolderServer is the server id of a volume lease's holder
+// (<server id>/<owner id>): the part before the first slash, "" when the
+// holder has no such part or it is not a short printable token. The rest
+// (a container id, for a per-user volume also the user) is never reported.
+func leaseHolderServer(holder string) string {
+	id, _, ok := strings.Cut(holder, "/")
+	if !ok || id == "" || len(id) > maxHolderServerID {
+		return ""
+	}
+	for _, r := range id {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '-' && r != '.' {
+			return ""
+		}
+	}
+	return id
+}
+
+// maxHolderServerID bounds the server id leaseHolderServer reports.
+const maxHolderServerID = 128
 
 func (e startRefusal) Error() string { return "workload start refused: " + e.reason }
 
@@ -685,7 +706,7 @@ func (r *Runtime) openAreas(ctx context.Context, iid, parent, key string, areas 
 	r.abandonAreas(iid)
 	ia := &instanceAreas{iid: iid, parent: parent, key: key}
 	if !areaDirName.MatchString(iid) {
-		return nil, startRefusal{ReasonAreaSyncFailed}
+		return nil, startRefusal{reason: ReasonAreaSyncFailed}
 	}
 	owner := r.areaOwner(iid, areas)
 	for _, a := range areas {
@@ -694,7 +715,7 @@ func (r *Runtime) openAreas(ctx context.Context, iid, parent, key string, areas 
 			// off, no storage server): never start without it.
 			ia.done = make([]bool, len(ia.copies))
 			ia.abandon()
-			return nil, startRefusal{ReasonVolumeUnavailable}
+			return nil, startRefusal{reason: ReasonVolumeUnavailable}
 		}
 		oc, err := r.openArea(ctx, iid, a, areas, owner, ia)
 		if err != nil {
@@ -736,19 +757,24 @@ func (r *Runtime) openAreas(ctx context.Context, iid, parent, key string, areas 
 }
 
 // openRefusal is the start refusal of area a that could not be opened:
-// another holder's lease is area_leased (volume_leased for a volume), any
-// other failure area_sync_failed (volume_unavailable).
+// another holder's lease is area_leased (volume_leased for a volume, with
+// the holder's server id), any other failure area_sync_failed
+// (volume_unavailable).
 func openRefusal(a InstanceArea, err error) startRefusal {
 	leased := errors.Is(err, areaclient.ErrLeased)
 	switch {
 	case a.Kind == AreaKindVolume && leased:
-		return startRefusal{ReasonVolumeLeased}
+		refused := startRefusal{reason: ReasonVolumeLeased}
+		if le, ok := errors.AsType[*areaclient.LeasedError](err); ok {
+			refused.holderServer = leaseHolderServer(le.Holder)
+		}
+		return refused
 	case a.Kind == AreaKindVolume:
-		return startRefusal{ReasonVolumeUnavailable}
+		return startRefusal{reason: ReasonVolumeUnavailable}
 	case leased:
-		return startRefusal{ReasonAreaLeased}
+		return startRefusal{reason: ReasonAreaLeased}
 	}
-	return startRefusal{ReasonAreaSyncFailed}
+	return startRefusal{reason: ReasonAreaSyncFailed}
 }
 
 // openedCopy is one area's working copy as openArea opened it: the copy, the

@@ -1164,6 +1164,19 @@ out the lease TTL while its siblings keep the container active.
 and then the new server acquires; the old server's late appends and renewals are `files.leased`
 (`TestMovedContainerFencesOldServer`). A remote takeover waits as `volume_leased` meanwhile.
 
+**A failing final push is shown.** While a container's own set has a failed final push, its report entry carries
+`sync: "sync.final_push_failed"` next to state `stopping` and the reason (for example `image_not_allowed` of a
+container blocked while it ran); a container removed from the document (moved or deleted) and still closing
+carries it too. A start refused `volume_leased` reports `lease_holder_server`: only the part of the holder before
+its first slash, the holding server's id, never the container, user or instance key behind it (the storage
+server's `409 area.leased` body names the holder; the agent cuts it). The portal maps the id to the server's name
+and shows it in the container row ([Workload Containers §13](workload-containers.md#13-persistent-volumes)).
+For a **moved** container a failed final push on the old server is retried until the area grace (1 h), and the
+new server stays `volume_leased` meanwhile; the old host's definition has left its document, so the grace delete
+keeps nothing and **the unpushed changes are deleted there**. `break-lease`
+([§19](#19-restore-lease-break-and-moving-a-container)) gives the same outcome at once: the old push is fenced and
+the new server starts from the area's last pushed state.
+
 **Document budget.** The workload document counts a per-user definition's volumes as settings only. It reserves
 256 volume area ids for a per-user definition and, for a single-instance one, one per declared volume (or its live
 volume areas, when a renamed volume's old area is still live).
@@ -1288,6 +1301,8 @@ its volumes). An agent keeps reporting a container removed from the document, wh
 - **Not yet run on real hardware:** `FICLONE` on btrfs/XFS, the real Docker pause, unpause and exec of the snapshot
   cycle, and survival across a real ServerAgent restart with a real codex `session/load`. The tests drive a fake
   engine and the cross-process contract tests of build tag `e2e_area`.
-
-**Smaller notes from the reviews** (none changes a promise above): a failed final push keeps a
-forgotten container `stopping` for up to the area grace (1 h) with the new server meanwhile `volume_leased`.
+- **A moved container's failing final push costs up to an hour and then the data.** The old server keeps
+  retrying it until the area grace (1 h) while the new server is `volume_leased`; at the grace the old host deletes
+  the unpushed copy. The portal row names the holding server and the old server's report shows
+  `sync.final_push_failed` ([§18](#18-workload-volumes)); `break-lease` ends the wait at once with the same loss.
+  A push that cannot heal (an unreadable file, quota) is not given up earlier.

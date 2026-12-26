@@ -427,6 +427,59 @@ func TestWorkloadContainerDTOMergesAgentStatus(t *testing.T) {
 	}
 }
 
+// TestWorkloadContainerDTOSyncAndLeaseHolder: the DTO carries the agent's sync
+// code and, for a volume_leased start, the name of the server holding the
+// volume's lease (its id when the gateway does not know it).
+func TestWorkloadContainerDTOSyncAndLeaseHolder(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	reader := fakeAgentPresenceReader{reporting: map[string]bool{"srv": true}}
+	svc, routes := newAgentStatusTestService(t, now, reader)
+	ctx := context.Background()
+	for _, srv := range []routing.AIServer{
+		{ID: "srv", Name: "new host", Domain: "srv.example.test", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleWorkload}, CreatedAt: now, UpdatedAt: now},
+		{ID: "srv_old", Name: "old host", Domain: "old.example.test", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleWorkload}, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := routes.CreateAIServer(ctx, srv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := routes.ReplaceWorkloadKinds(ctx, "srv", []routing.WorkloadKind{{Kind: "docker"}}); err != nil {
+		t.Fatal(err)
+	}
+	svc.agentFeatures = fakeAgentFeatures{"srv": {AgentFeatureWorkloadDocker}}
+	c := routing.WorkloadContainer{
+		ID: "ctr_1", Slug: "app", Name: "app", ServerID: "srv", Image: testContainerImage, MemoryMB: 64, Mode: routing.WorkloadModePinned,
+		IdleTimeoutSeconds: 1, StartupTimeoutSeconds: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := routes.CreateWorkloadContainer(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	report := func(st WorkloadContainerStatus) WorkloadContainerDTO {
+		t.Helper()
+		svc.NoteWorkloadCaps("srv", &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}, Containers: []WorkloadContainerStatus{st}})
+		dto, err := svc.workloadContainerDTO(ctx, c, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dto
+	}
+	if dto := report(WorkloadContainerStatus{ID: "ctr_1", State: "stopping", Reason: "image_not_allowed", Sync: "sync.final_push_failed"}); dto.State != "stopping" ||
+		dto.Reason != "image_not_allowed" || dto.Sync != "sync.final_push_failed" || dto.LeaseHolderServerName != "" {
+		t.Fatalf("failing final push: %+v", dto)
+	}
+	if dto := report(WorkloadContainerStatus{ID: "ctr_1", State: "backoff", Reason: "volume_leased", LeaseHolderServer: "srv_old"}); dto.Reason != "volume_leased" ||
+		dto.LeaseHolderServerName != "old host" || dto.Sync != "" {
+		t.Fatalf("leased by a known server: %+v", dto)
+	}
+	if dto := report(WorkloadContainerStatus{ID: "ctr_1", State: "backoff", Reason: "volume_leased", LeaseHolderServer: "srv_gone"}); dto.LeaseHolderServerName != "srv_gone" {
+		t.Fatalf("leased by an unknown server: %+v", dto)
+	}
+	raw, err := json.Marshal(report(WorkloadContainerStatus{ID: "ctr_1", State: "backoff", Reason: "volume_leased", LeaseHolderServer: "srv_old"}))
+	if err != nil || !strings.Contains(string(raw), `"lease_holder_server_name":"old host"`) || strings.Contains(string(raw), `"sync"`) {
+		t.Fatalf("wire form: %s %v", raw, err)
+	}
+}
+
 func TestWorkloadContainerRegistryAuthValidation(t *testing.T) {
 	f := newAccessFixture(t)
 	_, _, _, wl, _ := addWorkloadFixture(t, f)

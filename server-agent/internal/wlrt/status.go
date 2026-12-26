@@ -21,11 +21,14 @@ import (
 // its area set has not finished: the gateway reads a crash as a lost
 // instance and breaks its volume leases, which would cut the final push
 // short, so it is reported as stopping until the set finished (pushed, or
-// given up at the grace period) and only then in its real state.
+// given up at the grace period) and only then in its real state. While its
+// own set's final push is failing, such a container (of the document,
+// removed or forgotten) carries sync final_push_failed: the reason a moved
+// container's new server waits for the volume's lease.
 func (r *Runtime) publish() {
 	out := make([]sample.WorkloadContainerStatus, 0, len(r.ctrs))
 	instances := r.instanceStatuses()
-	closing, ownClosing := r.closingContainers()
+	closing, ownClosing, ownFailing := r.closingContainers()
 	// The time a forgotten container began to close stays the same across
 	// publishes, so an unchanged report does not ring the doorbell.
 	for id := range r.closingSince {
@@ -45,7 +48,7 @@ func (r *Runtime) publish() {
 		}
 		if c.removed {
 			if closing[id] {
-				out = append(out, sample.WorkloadContainerStatus{ID: id, State: StateStopping, Since: c.since, ImageDigest: c.imageDigest})
+				out = append(out, sample.WorkloadContainerStatus{ID: id, State: StateStopping, Since: c.since, ImageDigest: c.imageDigest, Sync: failingSync(ownFailing[id])})
 				delete(closing, id)
 			}
 			continue
@@ -54,6 +57,10 @@ func (r *Runtime) publish() {
 		st := sample.WorkloadContainerStatus{
 			ID: c.id, State: c.state, Reason: c.reason, Since: c.since,
 			Restarts: c.restarts, ImageDigest: c.imageDigest, DockerID: c.dockerID,
+			Sync: failingSync(ownFailing[id]),
+		}
+		if c.reason == ReasonVolumeLeased {
+			st.LeaseHolderServer = c.leaseHolderServer
 		}
 		if c.exitCode != nil {
 			v := *c.exitCode
@@ -72,7 +79,7 @@ func (r *Runtime) publish() {
 	}
 	// A container already forgotten whose areas are still open.
 	for _, id := range slices.Sorted(maps.Keys(closing)) {
-		out = append(out, sample.WorkloadContainerStatus{ID: id, State: StateStopping, Since: r.closingSince[id]})
+		out = append(out, sample.WorkloadContainerStatus{ID: id, State: StateStopping, Since: r.closingSince[id], Sync: failingSync(ownFailing[id])})
 	}
 	r.statusMu.Lock()
 	changed := !sameStatus(r.status, out, false)
@@ -92,9 +99,10 @@ func (r *Runtime) publish() {
 
 // closingContainers are the ids of the top-level containers (a definition, or
 // the parent of a per-user instance) that have an area set not yet finished;
-// own are those among them whose own run (not an instance's) has one.
-func (r *Runtime) closingContainers() (all, own map[string]bool) {
-	all, own = map[string]bool{}, map[string]bool{}
+// own are those among them whose own run (not an instance's) has one, and
+// failing those among own whose set's final push failed (it is retried).
+func (r *Runtime) closingContainers() (all, own, failing map[string]bool) {
+	all, own, failing = map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, ia := range r.areas.openSets() {
 		if ia.isFinished() {
 			continue
@@ -103,10 +111,22 @@ func (r *Runtime) closingContainers() (all, own map[string]bool) {
 		if id == "" {
 			id = ia.iid
 			own[id] = true
+			if ia.pending() {
+				failing[id] = true
+			}
 		}
 		all[id] = true
 	}
-	return all, own
+	return all, own, failing
+}
+
+// failingSync is a container's sync code: final_push_failed while its own
+// set's final push is failing.
+func failingSync(failing bool) string {
+	if failing {
+		return codeFinalPushFailed
+	}
+	return ""
 }
 
 // stateActive reports whether a container in state runs or is on its way

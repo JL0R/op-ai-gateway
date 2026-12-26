@@ -109,6 +109,14 @@ type WorkloadContainerDTO struct {
 	// State is the gateway-side part of the effective state; Reason refines it.
 	State  string `json:"state"`
 	Reason string `json:"reason,omitempty"`
+	// Sync is the agent's sync code for the container's own volumes
+	// (sync.final_push_failed while a volume's final push is failing).
+	Sync string `json:"sync,omitempty"`
+	// LeaseHolderServerName is, with reason volume_leased, the name of the
+	// server holding the volume's lease (its id when the gateway does not
+	// know it): typically the old server of a moved container, whose final
+	// push is pending.
+	LeaseHolderServerName string `json:"lease_holder_server_name,omitempty"`
 	// Since, Restarts, ExitCode and MemoryBytes are the agent's report; they
 	// are set only while the state itself comes from the agent.
 	Since            *time.Time `json:"since,omitempty"`
@@ -346,7 +354,7 @@ func applyContainerStatus(dto *WorkloadContainerDTO, st *WorkloadContainerStatus
 		dto.State, dto.Reason = containerStateUnknown, ""
 		return
 	}
-	dto.State, dto.Reason = st.State, st.Reason
+	dto.State, dto.Reason, dto.Sync = st.State, st.Reason, st.Sync
 	if !st.Since.IsZero() {
 		since := st.Since
 		dto.Since = &since
@@ -392,9 +400,28 @@ func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadCo
 		return WorkloadContainerDTO{}, err
 	}
 	if dto.State == containerStateUnknown {
-		applyContainerStatus(&dto, reportedContainerStatus(s.workloadCapsOf(server.ID), c.ID))
+		st := reportedContainerStatus(s.workloadCapsOf(server.ID), c.ID)
+		applyContainerStatus(&dto, st)
+		if st != nil && st.LeaseHolderServer != "" {
+			if dto.LeaseHolderServerName, err = s.leaseHolderServerName(ctx, st.LeaseHolderServer); err != nil {
+				return WorkloadContainerDTO{}, err
+			}
+		}
 	}
 	return dto, nil
+}
+
+// leaseHolderServerName is the name of the server id holding a volume's
+// lease; an id the gateway does not know is shown as itself.
+func (s *Service) leaseHolderServerName(ctx context.Context, id string) (string, error) {
+	server, err := s.routes.AIServerByID(ctx, id)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return id, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return server.Name, nil
 }
 
 // containerResourceGroupIDs lists the ids of the resource groups linked to a

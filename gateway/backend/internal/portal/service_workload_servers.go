@@ -42,6 +42,14 @@ const maxWorkloadVersionLen = 64
 
 var workloadReasonPattern = regexp.MustCompile(`^[a-z_]{1,64}$`)
 
+// workloadSyncPattern is the shape of a container's sync code
+// (sync.final_push_failed).
+var workloadSyncPattern = regexp.MustCompile(`^sync\.[a-z_]{1,64}$`)
+
+// workloadHolderServerPattern is the shape of a lease holder's server id the
+// agent reports with volume_leased (the agent's own bound and alphabet).
+var workloadHolderServerPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+
 // WorkloadKindCaps is the agent's report for one workload kind: whether the
 // operator allowed it on the host and whether it can run right now.
 type WorkloadKindCaps struct {
@@ -68,6 +76,10 @@ type WorkloadCaps struct {
 	DroppedContainers int `json:"-"`
 }
 
+// workloadReasonVolumeLeased is the agent's reason of a start refused because
+// another holder has a volume's lease (wlrt.ReasonVolumeLeased).
+const workloadReasonVolumeLeased = "volume_leased"
+
 // Agent-reported container states, in the order of a container's life.
 var workloadAgentStates = []string{"stopped", "pulling", "starting", "running", "stopping", "backoff", "start_failed", "crashed", "not_permitted"}
 
@@ -90,6 +102,13 @@ type WorkloadContainerStatus struct {
 	DockerID    string
 	MemoryBytes uint64
 	CPUNanos    uint64
+	// Sync is a sync problem of the container's own area set
+	// (sync.final_push_failed: a volume's final push is failing, the state
+	// stays stopping), "" when none.
+	Sync string
+	// LeaseHolderServer is, with reason volume_leased, the id of the server
+	// holding the volume's lease that refused the start, "" when unknown.
+	LeaseHolderServer string
 	// Instances are the per-user or per-session instances of the container,
 	// with their own cumulative CPU and memory readings (0 = no reading).
 	Instances []WorkloadInstanceStatus
@@ -123,6 +142,9 @@ type workloadContainerWire struct {
 	DockerID    string `json:"docker_id"`
 	MemoryBytes uint64 `json:"memory_bytes"`
 	CPUNanos    uint64 `json:"cpu_nanos"`
+	// Sync and LeaseHolderServer lose only themselves when malformed.
+	Sync              string `json:"sync"`
+	LeaseHolderServer string `json:"lease_holder_server"`
 	// Instances is decoded entry by entry (parseWorkloadInstances): one bad
 	// instance is dropped, not the container.
 	Instances json.RawMessage `json:"instances"`
@@ -183,11 +205,18 @@ func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool)
 		}
 		since = t.UTC()
 	}
-	return WorkloadContainerStatus{
+	st := WorkloadContainerStatus{
 		ID: w.ID, State: w.State, Reason: w.Reason, Since: since, Restarts: w.Restarts,
 		ExitCode: w.ExitCode, ImageDigest: w.ImageDigest, DockerID: w.DockerID, MemoryBytes: w.MemoryBytes, CPUNanos: w.CPUNanos,
 		Instances: parseWorkloadInstances(w.Instances),
-	}, true
+	}
+	if workloadSyncPattern.MatchString(w.Sync) {
+		st.Sync = w.Sync
+	}
+	if w.Reason == workloadReasonVolumeLeased && workloadHolderServerPattern.MatchString(w.LeaseHolderServer) {
+		st.LeaseHolderServer = w.LeaseHolderServer
+	}
+	return st, true
 }
 
 // ParseWorkloadCaps parses and validates the block. A malformed block, a

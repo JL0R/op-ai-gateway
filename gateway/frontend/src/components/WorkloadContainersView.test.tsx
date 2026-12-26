@@ -699,6 +699,34 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     expect(await screen.findByText('logs of web')).toBeInTheDocument();
   });
 
+  it('shows a failing final push and the server holding a volume lease', async () => {
+    renderView([
+      makeContainer({
+        id: 'c1',
+        name: 'Pushing',
+        state: 'stopping',
+        reason: 'image_not_allowed',
+        sync: 'sync.final_push_failed',
+      }),
+      makeContainer({
+        id: 'c2',
+        slug: 'moved',
+        name: 'Moved',
+        state: 'backoff',
+        reason: 'volume_leased',
+        lease_holder_server_name: 'Old host',
+      }),
+    ]);
+    expect(await screen.findByText(t.workloadContainerSyncFinalPushFailed)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerReasonImageNotAllowed)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerVolumeLeasedBy('Old host'))).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerReasonVolumeLeased)).toBeInTheDocument();
+    if (locale === 'en') {
+      expect(screen.getByText('final push of a volume is failing')).toBeInTheDocument();
+      expect(screen.getByText('volume held by Old host, final push pending')).toBeInTheDocument();
+    }
+  });
+
   it('state badge shows the explanation for each state', async () => {
     for (const state of WORKLOAD_CONTAINER_STATES) {
       renderView([makeContainer({ state })]);

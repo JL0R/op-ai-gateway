@@ -1176,6 +1176,15 @@ const de = {
   workloadContainerReasonUpstreamUnreachable: 'Der Container ist nicht erreichbar.',
   workloadContainerReasonNotAllowed:
     'Der Server erlaubt Docker-Workloads nicht: workload_docker in der Agent-Konfiguration aktivieren.',
+  workloadContainerReasonVolumeLeased:
+    'Ein anderer Server hält die Sperre eines Volumes (meist der alte Server eines verschobenen Containers).',
+  workloadContainerReasonVolumeUnavailable: 'Ein Volume konnte nicht bereitgestellt werden.',
+  workloadContainerReasonVolumeLeaseLost:
+    'Die Sperre eines Volumes ging verloren; der Container wurde gestoppt.',
+  workloadContainerReasonVolumesUnsupported: 'Der Server kann keine Volumes bereitstellen.',
+  workloadContainerSyncFinalPushFailed: 'Abschließende Sicherung eines Volumes schlägt fehl',
+  workloadContainerVolumeLeasedBy: (server: string) =>
+    `Volume gehalten von ${server}, abschließende Sicherung ausstehend`,
   errorContainerImageDigestRequired:
     'Das Image muss mit einem sha256-Digest festgelegt sein (name@sha256:<64 Hex-Zeichen>).',
   errorContainerSlugInvalid:
@@ -8108,6 +8117,15 @@ const en: PortalMessages = {
   workloadContainerReasonUpstreamUnreachable: 'The container is not reachable.',
   workloadContainerReasonNotAllowed:
     'The server does not allow Docker workloads: enable workload_docker in the agent configuration.',
+  workloadContainerReasonVolumeLeased:
+    'Another server holds the lease of a volume (usually the old server of a moved container).',
+  workloadContainerReasonVolumeUnavailable: 'A volume could not be provided.',
+  workloadContainerReasonVolumeLeaseLost:
+    'The lease of a volume was lost; the container was stopped.',
+  workloadContainerReasonVolumesUnsupported: 'The server cannot provide volumes.',
+  workloadContainerSyncFinalPushFailed: 'final push of a volume is failing',
+  workloadContainerVolumeLeasedBy: (server: string) =>
+    `volume held by ${server}, final push pending`,
   errorContainerImageDigestRequired:
     'The image must be pinned by a sha256 digest (name@sha256:<64 hex digits>).',
   errorContainerSlugInvalid:

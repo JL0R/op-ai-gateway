@@ -237,6 +237,14 @@ type WorkloadContainerStatus struct {
 	DockerID    string    `json:"docker_id,omitempty"`
 	MemoryBytes uint64    `json:"memory_bytes,omitempty"`
 	CPUNanos    uint64    `json:"cpu_nanos,omitempty"`
+	// Sync is a sync problem of the container's own area set
+	// (sync.final_push_failed: a volume's final push has not succeeded yet;
+	// the state stays stopping meanwhile). Empty when none.
+	Sync string `json:"sync,omitempty"`
+	// LeaseHolderServer is, with reason volume_leased, the server id of the
+	// holder of the volume's lease that refused the start (only the part of
+	// the holder before its first slash, never the rest). Empty otherwise.
+	LeaseHolderServer string `json:"lease_holder_server,omitempty"`
 	// Instances are the per-user instances of a per_user MCP container or an
 	// agent definition, in
 	// key order. Absent for every other container.

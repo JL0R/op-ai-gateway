@@ -175,7 +175,9 @@ The container DTO's `state` is computed when the DTO is built and never stored. 
 | 6 | `unknown` | Everything above is clear but the agent has not reported this container |
 
 Only while the state comes from the agent does the DTO carry the agent's `since`, `restarts`,
-`exit_code` and `memory_bytes`. The DTO also carries `url_path` (`/containers/<slug>/`, empty
+`exit_code` and `memory_bytes`, and the volume fields `sync` (`sync.final_push_failed` while a volume's final
+push is failing) and `lease_holder_server_name` (with reason `volume_leased`: the name of the server that holds
+the volume's lease, its id when the gateway does not know it; [§13](#13-persistent-volumes)). The DTO also carries `url_path` (`/containers/<slug>/`, empty
 without a port), `server_name`, `secret_names`, `registry_auth_set` and `resource_group_ids`.
 
 ### 1.7 Size limits
@@ -367,11 +369,11 @@ WebSocket or a waiting request pins it). `pinned` is kept running. `manual` runs
 | `pulling` | — (the image is missing locally and is being pulled) |
 | `starting` | `""`, `admission_wait` ([§3.5](#35-admission)) |
 | `running` | — |
-| `stopping` | the reason of the stop (`idle`, `force_stopped`, …) |
+| `stopping` | the reason of the stop (`idle`, `force_stopped`, …); also the block reason of a `not_permitted` container whose volume's final push is still pending ([§13](#13-persistent-volumes)) |
 | `backoff` | the failure: `start_timeout`, `exited`, `oom_killed`, `no_port`, `image_pull_failed`, `limits_unsupported`, `docker_error`, … |
 | `start_failed` | a start that never became ready (also `admission_wait` when the admission wait ran out) |
 | `crashed` | a running container that exited (`exited`, `oom_killed`) |
-| `not_permitted` | `image_digest_required`, `image_not_allowed`, `unsupported_os` |
+| `not_permitted` | `image_digest_required`, `image_not_allowed`, `unsupported_os`, `volumes_unsupported` |
 
 **Start pipeline.** Sweep every leftover labelled with the id and its network; create the network
 `op-wl-<id>`; create the container (on "image not found" pull it — state `pulling` — with the
@@ -425,12 +427,15 @@ owner goroutine but **leaves the containers running** for the next agent to adop
 
 The sample's `workload` block ([Workload Servers §5.4](workload-servers.md#54-the-sample-block))
 gains `containers`, one entry per container of the applied document — `{id, state, reason, since,
-restarts, exit_code, image_digest, docker_id, memory_bytes, cpu_nanos, instances?}` — and
+restarts, exit_code, image_digest, docker_id, memory_bytes, cpu_nanos, sync?, lease_holder_server?,
+instances?}` — and
 `host_cpu_busy_nanos`, the host's cumulative busy CPU time (total minus idle and iowait). The CPU and
 memory of running containers and the host's busy time are read every 10 s. A state change rings an
 immediate sample. The gateway validates every entry on ingest and drops an invalid one alone (at most
 256 entries; an id or reference over its length limit, an unknown state, a reason that is not a short
-code, or non-printable text), logging the count once per server while it persists.
+code, or non-printable text), logging the count once per server while it persists. A malformed `sync` (not
+`sync.<code>`) or `lease_holder_server` (not a short id token, or sent with a reason other than `volume_leased`)
+loses only that field.
 
 ## 4. The workload router and its transport
 
@@ -961,6 +966,8 @@ agent), `workload_log` (agent → gateway). The reference rows are in
 | `backoff` / `limits_unsupported` | The daemon cannot enforce the limits (cgroup v2 delegation) |
 | `backoff` / `image_pull_failed` | The pull failed: the digest, the registry, or the registry credential |
 | `crashed` / `oom_killed` | The container exceeded `memory_mb` |
+| `stopping` with "final push of a volume is failing" | A volume's final push keeps failing (storage quota, a file too large or unreadable, local I/O); the agent log names the code. It is retried until the area grace (1 h) |
+| `backoff` / `volume_leased`, "volume held by <server>" | That server (usually the old server of a moved container) still holds the volume's lease for its pending final push; wait, or break the lease in the area table, which gives up that push |
 | URL answers `503` / `agent_offline` right after enrollment | The first-leaf window ([§4.3](#43-the-gateways-side)); it closes within a minute |
 
 ## 11. Failure and restart behaviour
@@ -1105,8 +1112,16 @@ container is created, restore into `<workload_areas_dir>/<container or instance 
 `FICLONE` reflink where the file system has one, unpause, push, mark), and on stop push, mark `clean` and release.
 A start is refused with the reasons `volume_leased`, `volume_unavailable` or `volumes_unsupported` (the last one is
 the container's `not_permitted` case); the stop reasons `volume_lease_lost` and `volume_unpause_failed` read as a crash and the
-backoff restarts the container. A container that crashed while its copies' final push is still pending reads
-`stopping` until the copies are closed, so the gateway does not break the lease of that push. The copy of a
+backoff restarts the container. A container that crashed (or became `not_permitted`) while its copies' final push
+is still pending reads `stopping` until the copies are closed, so the gateway does not break the lease of that
+push; while that push is failing the report carries `sync: "sync.final_push_failed"` (also the old server's
+entry of a container that left its document, a moved one), and the portal row of a container whose own server
+reports it shows "final push of a volume is failing" under the reason.
+A start refused `volume_leased` reports `lease_holder_server`, the part of the lease holder before its first slash
+(the holding server's id, never the container, user or instance key behind it); the gateway maps it to the
+server's name and the row shows "volume held by <server>, final push pending". For a moved container that is the
+old server: its failed final push ends as a deletion of the unpushed copy there at the area grace, and an admin's
+**break lease** gives the same outcome at once ([File Areas §18](file-areas.md#18-workload-volumes)). The copy of a
 volume carries the marker `.opvol-retained` from its open until a clean final close (refreshed at every
 interval, so a crash keeps every change), and a copy whose push could not be made keeps it and is pushed at the
 next start, unless an admin restore made a

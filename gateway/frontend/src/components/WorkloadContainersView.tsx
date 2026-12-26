@@ -100,6 +100,14 @@ function reasonText(t: Translation, reason: string): string {
   return key ? t[key] : t.workloadReasonUnknown(reason);
 }
 
+// A container-level sync code (the agent's, for its own volumes): a known one
+// has its caption, an unknown one shows the area sync label.
+function syncText(t: Translation, sync: string): string {
+  return sync === 'sync.final_push_failed'
+    ? t.workloadContainerSyncFinalPushFailed
+    : t.agentSyncErrorLabel(sync);
+}
+
 // The container's public address: the gateway root (the configured public
 // gateway URL, else this page's origin) plus /containers/<slug>/.
 function containerUrl(base: string, row: WorkloadContainer): string {
@@ -234,6 +242,16 @@ export function WorkloadContainersView({
             {r.reason && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
                 {reasonText(t, r.reason)}
+              </Typography>
+            )}
+            {r.sync && (
+              <Typography variant="caption" color="warning.main" sx={{ display: 'block' }}>
+                {syncText(t, r.sync)}
+              </Typography>
+            )}
+            {r.reason === 'volume_leased' && r.lease_holder_server_name && (
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                {t.workloadContainerVolumeLeasedBy(r.lease_holder_server_name)}
               </Typography>
             )}
           </Box>

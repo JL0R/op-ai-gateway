@@ -95,6 +95,12 @@ export type WorkloadContainer = {
   url_path: string;
   state: WorkloadContainerState;
   reason?: string;
+  // The agent's sync code for the container's own volumes
+  // (sync.final_push_failed while a volume's final push is failing).
+  sync?: string;
+  // With reason volume_leased: the server holding the volume's lease (its id
+  // when the gateway does not know it), whose final push is pending.
+  lease_holder_server_name?: string;
   since?: string;
   restarts: number;
   exit_code?: number;
