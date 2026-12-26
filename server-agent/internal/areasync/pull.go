@@ -260,6 +260,7 @@ func (c *Copy) isRemoteChanged(p string) bool {
 func (c *Copy) applyRemote(ctx context.Context, paths []string) error {
 	defer c.relockDirs()
 	defer c.settleAsides()
+	defer c.self.begin(appliedNames(paths))()
 	var dels, puts []string
 	for _, p := range paths {
 		if _, ok := c.tree.Nodes[p]; ok {

@@ -1630,7 +1630,7 @@ func removeInstanceDir(root, iid string, keep retainKeep) (kept bool, err error)
 	remove := func(name string) error {
 		_ = fs.WalkDir(r.FS(), name, func(name string, d fs.DirEntry, err error) error {
 			if err == nil && d.IsDir() {
-				_ = r.Chmod(name, 0o700)
+				_ = areasync.ChmodDir(r, name, 0o700) // by descriptor: a swapped-in link is not followed
 			}
 			return nil
 		})

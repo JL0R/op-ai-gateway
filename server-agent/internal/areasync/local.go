@@ -211,6 +211,13 @@ func openDir(root *os.Root, rel string) (*os.File, error) {
 	return f, nil
 }
 
+// ChmodDir sets the mode of the directory rel (slash-separated) of root
+// through an open descriptor of it, so a link swapped in cannot redirect
+// the change.
+func ChmodDir(root *os.Root, rel string, mode os.FileMode) error {
+	return chmodDir(root, filepath.FromSlash(rel), mode)
+}
+
 // chmodDir sets the mode of the directory rel through an open descriptor of
 // it, so a link swapped in cannot redirect the change.
 func chmodDir(root *os.Root, rel string, mode os.FileMode) error {

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"op-ai-server-agent/internal/areaclient"
 	"op-ai-server-agent/internal/areacrypt"
@@ -65,8 +66,13 @@ const (
 	CodeReadOnly           = "sync.read_only"
 	CodeQuotaExceeded      = "sync.quota_exceeded"
 	CodeTooLarge           = "sync.too_large"
-	// CodeSnapshotLimit: a snapshot mark was refused because the area holds
-	// as many marks as it may (named marks are never pruned for a new one).
+	// CodeWatchLimited: a live copy on Linux has no complete file watch (the
+	// kernel's inotify limits are used up): changes in the unwatched
+	// directories wait for the 60 s rescan. Nothing is lost.
+	CodeWatchLimited = "sync.watch_limited"
+	// CodeSnapshotLimit: a snapshot mark was refused because nothing is left
+	// to thin out: the area holds only named marks, the newest restore point
+	// and the head mark (see areastore.ErrSnapshotLimit).
 	CodeSnapshotLimit = "sync.snapshot_limit"
 	// CodeMarksChanged: the area's marks changed under a request planned
 	// against them.
@@ -208,6 +214,16 @@ type Copy struct {
 	// leaseLost: the exclusive area's lease was lost (LeaseLost, or an
 	// append refused as fenced); the copy pushes no more.
 	leaseLost atomic.Bool
+
+	// self are the names the running remote apply touches (the watcher's
+	// events for them do not arm a push).
+	self selfApplied
+	// watchCount reports the directories the live watcher could not watch;
+	// watchAbsent is set when a live copy on Linux has no watcher at all.
+	// watchLogged keeps the log to one line per copy.
+	watchCount  atomic.Pointer[func() int]
+	watchAbsent atomic.Bool
+	watchLogged atomic.Bool
 }
 
 // Open opens (or creates) the working copy in dir: dir/work is the working
@@ -406,6 +422,9 @@ func (c *Copy) finish(err error, update func(*State)) {
 	if code == "" && c.gcEnabled && c.state.Error != CodeGitConflictDropped {
 		code = CodeRepoGCEnabled
 	}
+	if code == "" && c.watchLimited() {
+		code = CodeWatchLimited
+	}
 	if code != "" || c.state.Error != CodeGitConflictDropped {
 		c.state.Error = code
 	}
@@ -415,6 +434,20 @@ func (c *Copy) finish(err error, update func(*State)) {
 	if update != nil {
 		update(&c.state)
 	}
+}
+
+// watchLimited reports whether the live copy lacks a complete file watch,
+// logging that once per copy.
+func (c *Copy) watchLimited() bool {
+	limited := c.watchAbsent.Load()
+	if f := c.watchCount.Load(); f != nil && (*f)() > 0 {
+		limited = true
+	}
+	if limited && c.watchLogged.CompareAndSwap(false, true) {
+		slog.Warn("areasync: file watches are not available for the whole working copy; live sync falls back to the periodic rescan",
+			"code", CodeWatchLimited)
+	}
+	return limited
 }
 
 // localError is a local file-system failure; its code names no path.

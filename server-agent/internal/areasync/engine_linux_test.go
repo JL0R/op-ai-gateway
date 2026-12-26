@@ -8,11 +8,17 @@ package areasync
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // A burst of 50 writes within 100 ms becomes one push: inotify reports every
@@ -99,4 +105,139 @@ func TestWatcherDoesNotBlockOnFIFO(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the watcher blocked on a FIFO")
 	}
+}
+
+// limitedFactory is a watcher factory whose directory watches fail with
+// ENOSPC after the first (the root) one.
+func limitedFactory(root *os.Root, skip func(string) bool) (watcher, error) {
+	var n atomic.Int32
+	return newInotifyWatcher(root, skip, func(fd int, path string, mask uint32) (int, error) {
+		if n.Add(1) > 1 {
+			return -1, syscall.ENOSPC
+		}
+		return unix.InotifyAddWatch(fd, path, mask)
+	})
+}
+
+// logCapture swaps the default logger for one writing to the returned
+// buffer and restores it with the test.
+func logCapture(t *testing.T) *syncBuffer {
+	t.Helper()
+	b := &syncBuffer{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(b, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return b
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func runLiveCopy(t *testing.T, c *Copy) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		c.Run(ctx)
+		close(done)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
+// A directory the kernel would not watch (inotify limit) is counted: the
+// copy reports sync.watch_limited and logs it once.
+func TestWatchAddFailureReportsWatchLimited(t *testing.T) {
+	logs := logCapture(t)
+	old := watcherFactory
+	watcherFactory = limitedFactory
+	t.Cleanup(func() { watcherFactory = old })
+	st := newStore(t)
+	c, dir := openCopy(t, st, func(s *Spec) { s.Mode = ModeLive })
+	if err := os.MkdirAll(filepath.Join(dir, workDir, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runLiveCopy(t, c)
+	waitFor(t, 5*time.Second, "the watch_limited state", func() bool { return c.State().Error == CodeWatchLimited })
+	for range 3 {
+		mustPush(t, c)
+	}
+	if got := c.State().Error; got != CodeWatchLimited {
+		t.Fatalf("state error %q after more pushes, want %q", got, CodeWatchLimited)
+	}
+	if n := strings.Count(logs.String(), "file watches"); n != 1 {
+		t.Fatalf("%d log lines about the watch limit, want 1:\n%s", n, logs.String())
+	}
+}
+
+// A watcher that cannot start (inotify instance limit) leaves the copy on
+// its rescans and says so.
+func TestWatchInitFailureReportsWatchLimited(t *testing.T) {
+	logs := logCapture(t)
+	old := watcherFactory
+	watcherFactory = func(*os.Root, func(string) bool) (watcher, error) { return nil, syscall.EMFILE }
+	t.Cleanup(func() { watcherFactory = old })
+	st := newStore(t)
+	c, _ := openCopy(t, st, func(s *Spec) { s.Mode = ModeLive })
+	runLiveCopy(t, c)
+	waitFor(t, 5*time.Second, "the watch_limited state", func() bool { return c.State().Error == CodeWatchLimited })
+	mustPush(t, c)
+	if n := strings.Count(logs.String(), "file watches"); n != 1 {
+		t.Fatalf("%d log lines about the watch limit, want 1:\n%s", n, logs.String())
+	}
+}
+
+// Without a problem the code is not set.
+func TestWatchHealthyReportsNoWatchLimited(t *testing.T) {
+	st := newStore(t)
+	c, _ := openCopy(t, st, func(s *Spec) { s.Mode = ModeLive })
+	runLiveCopy(t, c)
+	waitFor(t, 5*time.Second, "the first sync", func() bool { return !c.State().LastPush.IsZero() })
+	if got := c.State().Error; got != "" {
+		t.Fatalf("state error %q, want none", got)
+	}
+}
+
+// What the engine itself places or removes for a remote record is not a
+// local change: its inotify events do not arm a push. Any other event
+// still does.
+func TestRemoteApplyDoesNotArmPush(t *testing.T) {
+	st := newStore(t)
+	c, dir := openCopy(t, st, func(s *Spec) { s.Mode = ModeLive })
+	runLiveCopy(t, c)
+	waitFor(t, 5*time.Second, "the first sync", func() bool { return !c.State().LastPush.IsZero() })
+	time.Sleep(300 * time.Millisecond) // the follower has caught up and subscribed
+
+	st.put(t, "/dir/remote.txt", []byte("remote"))
+	reads := st.journalReads.Load() // after the helper's own reads
+	waitFor(t, 5*time.Second, "the remote file", func() bool { got, ok := readLocal(t, dir, "/dir/remote.txt"); return ok && got == "remote" })
+	time.Sleep(time.Second)
+	if n := st.journalReads.Load() - reads; n != 0 {
+		t.Fatalf("%d journal reads after a remote apply, want none (a push ran)", n)
+	}
+
+	st.del(t, "/dir/remote.txt")
+	reads = st.journalReads.Load()
+	waitFor(t, 5*time.Second, "the remote delete", func() bool { _, ok := readLocal(t, dir, "/dir/remote.txt"); return !ok })
+	time.Sleep(time.Second)
+	if n := st.journalReads.Load() - reads; n != 0 {
+		t.Fatalf("%d journal reads after a remote delete, want none", n)
+	}
+
+	// A local change still arms the push.
+	writeLocal(t, dir, "/local.txt", "mine")
+	waitFor(t, 5*time.Second, "the local push", func() bool { got, _ := st.read(t, "/local.txt"); return got == "mine" })
 }

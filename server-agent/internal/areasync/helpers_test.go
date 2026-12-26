@@ -58,6 +58,9 @@ type fakeStore struct {
 	other     *areaclient.Client // another writer of the area (as the gateway)
 	chunkPuts atomic.Int64
 	appends   atomic.Int64
+	// journalReads counts the journal page reads (a push or pull catching up);
+	// the stream is not counted.
+	journalReads atomic.Int64
 
 	// down makes the store unreachable for the copies (503 to every
 	// request); side reaches it anyway, as another host would.
@@ -136,6 +139,8 @@ func newStoreWith(t *testing.T, exclusive bool) *fakeStore {
 			return
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/chunks/"):
 			st.chunkPuts.Add(1)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/journal"):
+			st.journalReads.Add(1)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/journal"):
 			body, _ := io.ReadAll(r.Body)
 			st.appends.Add(1)

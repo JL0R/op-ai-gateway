@@ -942,7 +942,7 @@ migration 166, [Agent Workloads §3](agent-workloads.md#3-agent-templates)):
 
 | Mode | Behaviour |
 |---|---|
-| `live` | a journal subscription applies remote records as they arrive and a file watcher pushes local changes after a **200 ms debounce**; a rescan push every 60 s is the safety net (on Linux the watcher is inotify; **darwin has no watcher**, so a local edit reaches the area only with the 60 s rescan) |
+| `live` | a journal subscription applies remote records as they arrive and a file watcher pushes local changes after a **200 ms debounce**; a rescan push every 60 s is the safety net (on Linux the watcher is inotify; **darwin has no watcher**, so a local edit reaches the area only with the 60 s rescan). The watcher ignores the events for the names the engine itself placed or removed while applying a remote record (set before the apply touches them, kept for 500 ms after it), so a remote apply does not trigger a no-op push; any other event still arms the push |
 | `interval` | push and pull every `sync_interval_seconds` (5 to 86400, default 30) |
 | `start_end` | pull when the instance starts, push when it stops |
 | `auto` | **`live` when a direct path to the storage server has a round-trip time of 10 ms or less, otherwise `interval` at 30 s**; the RTT is the median of 3 TCP connects to the first direct target, remeasured every 5 minutes, and the engine switches in place without touching the index or pending work; no direct target or no majority of connects reads as `interval` |
@@ -975,10 +975,10 @@ against `testdata/vectors.json`):
 - **Ignore rules.** A gitignore-subset `.opignore` plus the defaults `node_modules/`, `.venv/`, `target/`, `dist/`,
   `__pycache__/`, `.cache/` and the engine's own `.opclone-*`: ignored paths are never pushed, never
   materialized and never deleted by a pull.
-- **Read-only copies never push** (0555 directories; the grace delete changes the mode first when it is not root).
+- **Read-only copies never push** (0555 directories; the grace delete changes the mode first when it is not root, by directory descriptor like the engine's own chmod, so a link swapped in cannot redirect it).
 - **Sync state codes** reported per copy: `sync.storage_unavailable`, `sync.read_only`, `sync.quota_exceeded`,
   `sync.too_large`, `sync.stale` (a push that kept losing races, or a mark whose seq fell below a checkpoint
-  before the put, `410 area.journal_truncated`), `sync.entry_skipped`, `sync.local_io`, `sync.git_conflict_dropped`,
+  before the put, `410 area.journal_truncated`), `sync.entry_skipped`, `sync.watch_limited` (a live copy on Linux whose inotify watches ran out, `max_user_watches`, or whose watcher could not start, `max_user_instances`; logged once per copy, changes in the unwatched directories wait for the 60 s rescan), `sync.local_io`, `sync.git_conflict_dropped`,
   `sync.repo_gc_enabled`, `sync.final_push_failed`, `sync.snapshot_limit` (a mark refused at the area's mark
   limit), `sync.marks_changed` (a request planned against marks that changed since), `sync.area_gone` (the area
   was purged on the storage server, `410 area.purged`), `lease_lost`. Only an unreachable server
@@ -1242,6 +1242,9 @@ its volumes). An agent keeps reporting a container removed from the document, wh
 - **Two hosts cloning the same repository** into one shared area before either has synced produce a mixed `.git`
   ([§16](#16-agent-working-copies)).
 - **Darwin ServerAgents have no change watcher** in live mode: a local edit reaches the area with the 60 s rescan.
+- **inotify limits are shared by every process of the agent's user** (`max_user_watches`, `max_user_instances`, 128 by
+  default, one instance per live copy). When they run out, live copies report `sync.watch_limited` and fall back to
+  the 60 s rescan for the unwatched directories; raise the sysctl to restore the 200 ms latency.
 - **A final push still pending when a ServerAgent restarts cannot be retried** for an agent session's copies (the
   area keys live in memory only); a volume keeps its retained marker and data and pushes them at the next start.
 - **Volumes keep only the exec bit.** An area entry stores no mode or owner: after a restore, a move to another
