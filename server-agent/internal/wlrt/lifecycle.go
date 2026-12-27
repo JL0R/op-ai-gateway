@@ -386,6 +386,9 @@ func (r *Runtime) adoptedFor(c *ctr) bool {
 	if !own || !r.hasVolumes(c) {
 		return own
 	}
+	if c.spec.isolation() == IsolationVM && len(r.stuckStale) > 0 {
+		return false // a stale container with volumes still runs (dockerFailed)
+	}
 	return r.dockerSettled() && r.vmSettled()
 }
 
@@ -456,7 +459,7 @@ func (r *Runtime) beginStart(c *ctr) {
 	}
 	job := startJob{
 		id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, spec: spec, stdio: isStdio(spec),
-		progress: progress, policy: r.policyMounts, leftoverOn: leftoverOn, leftoverStrict: r.hasVolumes(c),
+		progress: progress, policy: r.policyMounts, leftoverOn: leftoverOn, leftoverStrict: r.hasVolumes(c), volumes: r.hasVolumes(c),
 		imageRemoval: r.imageRemovals[image], foreignSweep: r.foreignSweeps[id],
 	}
 	areas, wait := c.areaSpecs, c.areaWait
@@ -535,6 +538,7 @@ type startJob struct {
 	mounts         func(mounts []docker.Mount) []docker.Mount
 	leftoverOn     backend
 	leftoverStrict bool
+	volumes        bool // the entry has volumes: its container is labelled labelVolumes
 	imageRemoval   <-chan struct{}
 	foreignSweep   <-chan struct{}
 }
@@ -592,6 +596,9 @@ func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 		}
 	}
 	cfg := BuildCreateConfig(job.spec, network, 0, mounts)
+	if job.volumes {
+		cfg.Labels[labelVolumes] = "1"
+	}
 	labels := map[string]string{"op.workload": "1", "op.workload.container": id}
 	if _, err := d.CreateNetwork(ctx, network, labels); err != nil {
 		res.err = err

@@ -292,6 +292,10 @@ type Runtime struct {
 	vmSwept       bool
 	vmSweepT      *tref
 	vmSweepWarned bool
+	// stuckStale are the stale containers with volumes the Docker adoption
+	// could neither stop nor kill; stuckT retries them (stuckDone).
+	stuckStale []docker.ContainerSummary
+	stuckT     *tref
 	// foreignSweeps are the sweeps in flight of a leftover on a backend its
 	// entry no longer runs on, by entry id (startJob.foreignSweep).
 	foreignSweeps map[string]chan struct{}
@@ -603,7 +607,7 @@ func (r *Runtime) handleClose() {
 		r.cancel(&t)
 	}
 	r.adoptT, r.idleT, r.monitorT, r.statsT, r.admitT, r.retainT = nil, nil, nil, nil, nil, nil
-	r.adoptAttemptT, r.vmSweepT = nil, nil
+	r.adoptAttemptT, r.vmSweepT, r.stuckT = nil, nil, nil
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
 		c.startupT, c.healthT, c.stableT, c.backoffT, c.sweepT = nil, nil, nil, nil, nil
@@ -688,10 +692,16 @@ func (r *Runtime) dockerUsable() bool { return r.o.Docker != nil && r.o.GOOS != 
 
 // dockerFailed: the Docker adoption attempt failed (or outlived
 // adoptAttemptTimeout) and c runs on Docker, or c has volumes, which a
-// stale container on Docker may still write (adoptedFor). A vm entry
-// without volumes never waits for Docker.
+// stale container on Docker may still write (adoptedFor). A stale
+// container with volumes that could not be stopped (stuckStale) holds only
+// the vm entries with volumes: a container entry's own start sweeps its
+// id. A vm entry without volumes never waits for Docker.
 func (r *Runtime) dockerFailed(c *ctr) bool {
-	return r.dockerErr != "" && (c.spec.isolation() != IsolationVM || r.hasVolumes(c))
+	vm := c.spec.isolation() == IsolationVM
+	if r.dockerErr != "" {
+		return !vm || r.hasVolumes(c)
+	}
+	return len(r.stuckStale) > 0 && vm && r.hasVolumes(c)
 }
 
 // vmFailed: a vm sweep of what an earlier agent left failed and no retry

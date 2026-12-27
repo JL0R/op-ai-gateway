@@ -168,12 +168,13 @@ func TestDockerAdoptionTimeoutCountsAsFailed(t *testing.T) {
 }
 
 // A stale container of a definition with volumes that can be neither
-// stopped nor killed may still write the volume: the Docker adoption
-// attempt has failed, so the vm entry of that definition stays blocked
-// (docker_not_usable) and the 5 s retry tries again. Once the container is
-// gone, the entry starts.
-func TestUnstoppableStaleVolumeContainerFailsAdoption(t *testing.T) {
+// stopped nor killed may still write the volume: Docker stays unsettled for
+// the vm entries with volumes, which stay blocked (docker_not_usable) while
+// the 5 s retry tries again. It is no failed adoption: container entries
+// start as usual. Once the container is gone, the vm entry starts.
+func TestUnstoppableStaleVolumeContainerHoldsVMVolumeEntry(t *testing.T) {
 	fd := newFakeDocker()
+	fd.images[testImage] = true
 	fd.seed(&fakeCtr{
 		id: "old-run", name: "op-wl-vc", image: testImage, network: "op-wl-vc", running: true,
 		labels: map[string]string{"op.workload": "1", "op.workload.container": "vc", "op.workload.spec": "old-hash"},
@@ -182,9 +183,15 @@ func TestUnstoppableStaleVolumeContainerFailsAdoption(t *testing.T) {
 	fd.killErr = &docker.Error{Reason: docker.ReasonDaemonError}
 	h, api, vl := vmVolumeHarness(t, fd, nil)
 	api.fd.images[testImage] = true
-	h.r.Apply(docOf(vmVolumeSpec(vl)))
+	h.r.Apply(docOf(vmVolumeSpec(vl), wspec("plain", modePinned)))
 	h.waitFor("the failed stop and kill", func() bool { return len(fd.callsWith("kill old-run")) == 1 })
 	h.waitReason("vc", StateStopped, ReasonDockerNotUsable)
+	h.waitState("plain", StateRunning)
+	var dockerErr string
+	h.r.call(func() { dockerErr = h.r.dockerErr })
+	if dockerErr != "" {
+		t.Fatalf("a stuck stale container failed the Docker adoption (%q)", dockerErr)
+	}
 	res := recvEnsure(t, h.ensureAsync("vc"))
 	if res.err != (ErrUnavailable{Reason: ReasonDockerNotUsable}) {
 		t.Fatalf("Ensure while the stale container may still write: %v, want docker_not_usable", res.err)
@@ -192,6 +199,10 @@ func TestUnstoppableStaleVolumeContainerFailsAdoption(t *testing.T) {
 	if got := api.fd.callsWith("create "); len(got) != 0 {
 		t.Fatalf("the VM was created while the stale container may still write: %v", got)
 	}
+	h.adv(adoptRetryInterval) // a retry that fails again keeps the hold
+	h.waitFor("the second kill", func() bool { return len(fd.callsWith("kill old-run")) == 2 })
+	h.settled()
+	h.waitReason("vc", StateStopped, ReasonDockerNotUsable)
 	fd.mu.Lock()
 	fd.stopErr, fd.killErr = nil, nil
 	fd.mu.Unlock()
@@ -199,6 +210,46 @@ func TestUnstoppableStaleVolumeContainerFailsAdoption(t *testing.T) {
 	h.waitState("vc", StateRunning)
 	if fd.has("old-run") {
 		t.Fatal("the stale container was not removed by the retry")
+	}
+}
+
+// On a Docker-only host a stuck stale container with volumes holds nothing
+// back: container entries with and without volumes start as before. A
+// container started for an entry with volumes is labelled so, and a stale
+// one with that label is stopped with grace even when no current entry
+// names its id.
+func TestUnstoppableStaleContainerSparesDockerEntries(t *testing.T) {
+	fd := newFakeDocker()
+	fd.images[testImage] = true
+	fd.seed(&fakeCtr{
+		id: "gone-run", name: "op-wl-gone", image: testImage, network: "op-wl-gone", running: true,
+		labels: map[string]string{"op.workload": "1", "op.workload.container": "gone-u-" + ikey(1), "op.workload.spec": "h", labelVolumes: "1"},
+	})
+	fd.stopErr = &docker.Error{Reason: docker.ReasonDaemonError}
+	fd.killErr = &docker.Error{Reason: docker.ReasonDaemonError}
+	dir := t.TempDir()
+	vl := newVolumeListener(t, fd)
+	h := newHarness(t, fd, func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
+	h.r.Apply(docOf(volumeSpec(vl.srv, false), wspec("plain", modePinned)))
+	h.waitFor("the graceful stop of the stale container", func() bool { return len(fd.callsWith("kill gone-run")) == 1 })
+	st := h.waitState("vc", StateRunning) // the stale container is still stuck
+	ps := h.waitState("plain", StateRunning)
+	if got := fd.callsWith("stop gone-run"); len(got) == 0 {
+		t.Fatalf("the labelled stale container was not stopped with grace: %v", fd.allCalls())
+	}
+	if res := recvEnsure(t, h.ensureAsync("plain")); res.err != nil {
+		t.Fatalf("Ensure of a container entry: %v", res.err)
+	} else {
+		res.release()
+	}
+	fd.mu.Lock()
+	vcLabels, plainLabels := fd.ctrs[st.DockerID].labels, fd.ctrs[ps.DockerID].labels
+	fd.mu.Unlock()
+	if vcLabels[labelVolumes] != "1" {
+		t.Fatalf("labels of a container with volumes: %v", vcLabels)
+	}
+	if plainLabels[labelVolumes] != "" {
+		t.Fatalf("a container without volumes is labelled as having volumes: %v", plainLabels)
 	}
 }
 

@@ -14,6 +14,11 @@ import (
 // id of a container the runtime created.
 const labelContainer = "op.workload.container"
 
+// labelVolumes ("1") marks a container started for an entry with volumes:
+// a stale one is stopped with grace even when no entry of this process
+// names its id (a per-user instance with volume areas of an earlier agent).
+const labelVolumes = "op.workload.volumes"
+
 // adopted is a labelled container that matches the document and runs.
 type adopted struct {
 	hash  string
@@ -23,7 +28,10 @@ type adopted struct {
 
 type adoptResult struct {
 	adopted map[string]adopted // by container id
-	err     error
+	// stuck are the stale containers with volumes that could be neither
+	// stopped nor killed (Runtime.stuckStale).
+	stuck []docker.ContainerSummary
+	err   error
 }
 
 // beginAdoption begins the startup phase of each backend that has not had
@@ -46,9 +54,11 @@ type adoptResult struct {
 // with grace first (killed when that fails), so what it wrote is complete
 // on disk, then removed -- and the next start stages its vol/ tree (the
 // directory is kept: keepAreaDir) and pushes it under the volume's lease.
-// One that can be neither stopped nor killed fails the attempt. The same
-// holds for a per-user instance of such a definition or with volume areas,
-// and for a leftover VM of any of them.
+// One that can be neither stopped nor killed holds the vm entries with
+// volumes back until a retry stops it (stuckStale); it fails no attempt.
+// The same holds for a per-user instance of such a definition or with
+// volume areas (also when this process does not know it: its container is
+// labelled labelVolumes), and for a leftover VM of any of them.
 func (r *Runtime) beginAdoption() {
 	dockerSweep := r.adopt == adoptNone && r.dockerUsable()
 	vmSweep := r.vmAdopt == adoptNone && r.vmBackend() != nil
@@ -148,10 +158,12 @@ func (r *Runtime) vmSweepDone(err error) {
 }
 
 // adoptPipeline adopts what want names and removes every other labelled
-// container; one of an entry in graceful (isGraceful) is stopped with grace
-// before its removal. One that can be neither stopped nor killed fails the
-// attempt (after the other removals): it may still write its volume, so
-// Docker is not settled (adoptedFor) until a retry has stopped it.
+// container; one with volumes (isGraceful, or labelled labelVolumes) is
+// stopped with grace before its removal. One that can be neither stopped
+// nor killed is stuck: it may still write its volume. That fails no
+// attempt -- container entries go on as usual (their own start sweeps
+// that id) -- but holds the vm entries with volumes back until a retry
+// has stopped it (Runtime.stuckStale).
 func adoptPipeline(ctx context.Context, d backend, want map[string]string, graceful map[string]bool) adoptResult {
 	list, err := d.ListLabelled(ctx, "op.workload=1")
 	if err != nil {
@@ -166,45 +178,89 @@ func adoptPipeline(ctx context.Context, d backend, want map[string]string, grace
 		}
 	}
 	for _, s := range stale {
-		if e := res.removeStale(ctx, d, graceful, s); e != nil {
-			err = e
+		grace := isGraceful(graceful, s.Labels[labelContainer]) || s.Labels[labelVolumes] == "1"
+		switch removeStale(ctx, d, grace, s) {
+		case staleStuck:
+			res.stuck = append(res.stuck, s)
+			continue
+		case staleLeft:
+			continue // the next start's sweep of that id retries
 		}
-	}
-	if err != nil {
-		return adoptResult{err: err}
+		id := s.Labels[labelContainer]
+		if _, kept := res.adopted[id]; id != "" && !kept {
+			_ = d.RemoveNetwork(ctx, docker.NetworkPrefix+id) // gone or still in use: both fine
+		}
 	}
 	return res
 }
 
-// errStaleNotStopped: a stale container with volumes could be neither
-// stopped nor killed.
-var errStaleNotStopped = &docker.Error{Reason: docker.ReasonDaemonError}
+// staleOutcome is what removeStale did with one stale container.
+type staleOutcome int
 
-// removeStale removes the stale container s and, unless a container of its
-// id was adopted, its network. A failure leaves both: the next start's
-// sweep of that id retries. The error is a container with volumes that is
-// still running (errStaleNotStopped).
-func (res *adoptResult) removeStale(ctx context.Context, d backend, graceful map[string]bool, s docker.ContainerSummary) error {
-	// A force remove, no graceful stop: a stale container belongs to no
-	// current spec, and a 10 s grace per container would hold every
-	// start behind a long sweep. One with volumes is the exception: its
-	// files must be complete when the next start stages them.
-	if isGraceful(graceful, s.Labels[labelContainer]) {
-		// It may have been frozen for a snapshot when the agent died:
-		// thawed first (an unpause of a running container is no error).
+const (
+	staleRemoved staleOutcome = iota
+	// staleLeft: the remove failed; the next start's sweep of that id
+	// retries. One with volumes is stopped by then; one without belongs to
+	// no entry with volumes, so it writes none.
+	staleLeft
+	// staleStuck: one with volumes could be neither stopped nor killed.
+	staleStuck
+)
+
+// removeStale removes the stale container s, stopped with grace first when
+// it has volumes (grace). One without is force-removed: it belongs to no
+// current spec, and a 10 s grace per container would hold every start
+// behind a long sweep.
+func removeStale(ctx context.Context, d backend, grace bool, s docker.ContainerSummary) staleOutcome {
+	if grace {
+		// Its files must be complete when the next start stages them. It
+		// may have been frozen for a snapshot when the agent died: thawed
+		// first (an unpause of a running container is no error).
 		_ = d.Unpause(ctx, s.ID)
 		if !stopOrKill(ctx, d, s.ID) {
-			return errStaleNotStopped // the adoption retry tries again
+			return staleStuck
 		}
 	}
 	if err := d.Remove(ctx, s.ID); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
-		return nil // stopped, so harmless: the next start's sweep of that id retries
+		return staleLeft
 	}
-	id := s.Labels[labelContainer]
-	if _, kept := res.adopted[id]; id != "" && !kept {
-		_ = d.RemoveNetwork(ctx, docker.NetworkPrefix+id) // gone or still in use: both fine
+	return staleRemoved
+}
+
+// stuckDone records the stale containers with volumes that are still
+// running after an attempt to stop them, logs each once per attempt, and
+// arms the retry while any is left. Only vm entries with volumes wait for
+// them (dockerFailed): a container entry's own start sweeps its id.
+func (r *Runtime) stuckDone(stuck []docker.ContainerSummary) {
+	r.stuckStale = stuck
+	if r.ctx.Err() == nil {
+		for _, s := range stuck {
+			slog.Warn("workload: a stale container with volumes could be neither stopped nor killed; vm entries with volumes wait until it is gone",
+				"container", s.ID, "entry", s.Labels[labelContainer], "definition", definitionOf(s.Labels[labelContainer]))
+		}
 	}
-	return nil
+	r.cancel(&r.stuckT)
+	if len(stuck) == 0 || r.ctx.Err() != nil {
+		return
+	}
+	r.stuckT = r.after(adoptRetryInterval, func() {
+		r.stuckT = nil
+		d, stuck := r.dockerBE, r.stuckStale
+		r.goDocker(func(ctx context.Context) func() {
+			var left []docker.ContainerSummary
+			for _, s := range stuck {
+				// The network stays: an entry of that id may use it by
+				// now, and its own start recreates it anyway.
+				if removeStale(ctx, d, true, s) == staleStuck {
+					left = append(left, s)
+				}
+			}
+			return func() {
+				r.stuckDone(left)
+				r.reconcileAll()
+			}
+		})
+	})
 }
 
 // tryAdopt adopts s when it is the first running container for a wanted id
@@ -229,7 +285,8 @@ func (r *Runtime) adoptDone(res adoptResult) {
 		r.dockerErr = reasonOf(res.err)
 		// Any failure: no Docker container can start until a retry
 		// succeeds, so no waiter is left hanging and every container says
-		// why. vm entries are not held back.
+		// why. vm entries are held back only when they have volumes
+		// (dockerFailed).
 		r.reconcileAll()
 		r.cancel(&r.adoptT)
 		r.adoptT = r.after(adoptRetryInterval, func() {
@@ -271,5 +328,6 @@ func (r *Runtime) adoptDone(res adoptResult) {
 		r.markRunning(c)
 	}
 	r.adopt = adoptDone
+	r.stuckDone(res.stuck)
 	r.reconcileAll()
 }
