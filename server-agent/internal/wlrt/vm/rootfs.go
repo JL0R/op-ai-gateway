@@ -96,6 +96,7 @@ type rootfsCache struct {
 	launch Launcher
 	dial   VsockDialer
 	cids   *cidAlloc
+	runs   *runDirs
 	tools  func(ctx context.Context) (Tools, string)
 	clk    clock
 
@@ -128,7 +129,7 @@ func newRootfsCache(dir string, maxMB int, puller *ocipull.Puller, l Launcher, d
 		clk = realClock{}
 	}
 	return &rootfsCache{
-		dir: dir, maxMB: maxMB, puller: puller, launch: l, dial: dial, cids: cids, tools: tools, clk: clk,
+		dir: dir, maxMB: maxMB, puller: puller, launch: l, dial: dial, cids: cids, runs: &runDirs{}, tools: tools, clk: clk,
 		flights: map[string]*prepFlight{},
 	}
 }
@@ -251,6 +252,7 @@ func (c *rootfsCache) prepare(ctx context.Context, img ocipull.Image, hex string
 	if err != nil {
 		return Rootfs{}, prepFailed()
 	}
+	defer c.runs.hold(id)() // released once cleanup has removed the run dir
 	tmp := c.imgPath(hex) + tmpSuffix
 	r := &prepRun{c: c, tools: tools, id: id, rd: runDir(c.dir, id)}
 	err = createSparse(tmp, c.maxMB)
@@ -414,7 +416,7 @@ func (r *prepRun) boot(ctx context.Context, tmp string) error {
 		Kind: KindPrep, RuntimeID: r.id, CID: cid, QMPSocket: qmpSocket(c.dir, cid),
 		Proto: vmproto.Version, StartedAt: c.clk.Now(),
 	}
-	if err := writeState(r.rd, r.st); err != nil {
+	if err := c.runs.create(r.rd, r.st); err != nil {
 		return err
 	}
 	sd := sockDir(c.dir, cid)

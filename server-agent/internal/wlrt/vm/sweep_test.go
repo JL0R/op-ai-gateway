@@ -215,3 +215,72 @@ func TestSweepRemovesUnreadableState(t *testing.T) {
 	}
 	assertGone(t, rd)
 }
+
+// TestSweepLeavesRunDirBeingCreated: a sweep (a retry runs while this
+// process creates VMs) never removes the run dir of a Create in progress,
+// not even before its state is written.
+func TestSweepLeavesRunDirBeingCreated(t *testing.T) {
+	h := newVMHarness(t)
+	var seen string
+	h.b.runs.onCreate = func(rd string) {
+		seen = rd
+		if err := h.b.Sweep(context.Background(), neverGraceful(t)); err != nil {
+			t.Error(err)
+		}
+		if !exists(rd) {
+			t.Error("Sweep removed the run dir of a Create in progress")
+		}
+	}
+	id := h.createStart(t, testSpec("ctr_a"))
+	if seen != runDir(h.dir, id) {
+		t.Fatalf("onCreate saw %q, want %q", seen, runDir(h.dir, id))
+	}
+	if _, err := readState(runDir(h.dir, id)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.b.Sweep(context.Background(), neverGraceful(t)); err != nil || !exists(runDir(h.dir, id)) {
+		t.Fatalf("Sweep after Create = %v, run dir kept %v", err, exists(runDir(h.dir, id)))
+	}
+}
+
+// TestSweepLeavesPrepRunDirBeingCreated: the same for a preparation's run
+// dir before its state is written.
+func TestSweepLeavesPrepRunDirBeingCreated(t *testing.T) {
+	h := newPrepHarness(t)
+	b := &Backend{dir: h.dir, cids: h.cids, cache: h.c, runs: h.c.runs, instances: map[string]*instance{}}
+	var seen string
+	h.c.runs.onCreate = func(rd string) {
+		seen = rd
+		if err := b.Sweep(context.Background(), nil); err != nil {
+			t.Error(err)
+		}
+		if !exists(rd) {
+			t.Error("Sweep removed the run dir of a preparation in progress")
+		}
+	}
+	if res := waitResult(t, h.ensureAsync(context.Background(), testImage(1))); res.err != nil {
+		t.Fatal(res.err)
+	}
+	if !strings.HasPrefix(filepath.Base(seen), "prep-") {
+		t.Fatalf("onCreate saw %q, want a prep run dir", seen)
+	}
+	if exists(seen) {
+		t.Fatalf("prep run dir %s left after the preparation", seen)
+	}
+}
+
+// TestSweepRemovesReleasedRunDir: a run dir is held only
+// while it is being created; what a failed creation leaves is swept.
+func TestSweepRemovesReleasedRunDir(t *testing.T) {
+	h := newVMHarness(t)
+	release := h.b.runs.hold("vm-00000000000000fe")
+	rd := runDir(h.dir, "vm-00000000000000fe")
+	if err := os.MkdirAll(rd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := h.b.Sweep(context.Background(), neverGraceful(t)); err != nil {
+		t.Fatal(err)
+	}
+	assertGone(t, rd)
+}

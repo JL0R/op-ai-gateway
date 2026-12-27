@@ -112,6 +112,10 @@ type Backend struct {
 	// RemoveImage's in-use check and removal.
 	imgMu sync.RWMutex
 
+	// runs are the run dirs being created (shared with cache): Sweep
+	// leaves them alone.
+	runs *runDirs
+
 	mu        sync.Mutex
 	instances map[string]*instance
 	// execs are the execs whose end is not known yet, by exec id (io.go).
@@ -152,6 +156,7 @@ func New(o Options) (*Backend, error) {
 		b.signalPid = signalPid
 	}
 	b.cache = newRootfsCache(o.Dir, o.RootfsMaxMB, o.Puller, b.launch, b.dial, b.cids, o.Host, b.clk)
+	b.runs = b.cache.runs
 	if b.src == nil {
 		b.src = newOCISource(o.Puller, b.cache)
 	}
@@ -189,6 +194,9 @@ func (b *Backend) Create(_ context.Context, s InstanceSpec) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Held until the instance is registered (lookup): Sweep never sees
+	// its run dir as neither.
+	defer b.runs.hold(id)()
 	cid, err := b.cids.Reserve(func() map[uint32]bool { return stateCIDs(b.dir) })
 	if err != nil {
 		return "", err
@@ -204,7 +212,7 @@ func (b *Backend) Create(_ context.Context, s InstanceSpec) (string, error) {
 	for _, m := range s.Mounts {
 		in.st.Shares = append(in.st.Shares, m.Source)
 	}
-	if err := writeState(in.rd, in.st); err != nil {
+	if err := b.runs.create(in.rd, in.st); err != nil {
 		_ = os.RemoveAll(in.rd)
 		b.cids.Release(cid)
 		return "", err

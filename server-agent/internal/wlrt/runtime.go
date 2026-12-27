@@ -52,6 +52,10 @@ const (
 	ReasonVMRequired = "vm_required"
 	// ReasonVMNotEnabled: a vm entry on a runtime without a vm backend.
 	ReasonVMNotEnabled = "vm_not_enabled"
+	// ReasonVMNotUsable: an entry with volumes while the vm backend's sweep
+	// of what an earlier agent left keeps failing (a leftover VM may still
+	// write the volume); it starts once a retry succeeds.
+	ReasonVMNotUsable = "vm_not_usable"
 	// ReasonRootfsPrepareFailed: a vm entry's image could not be prepared
 	// as a VM root filesystem (reported by the vm backend).
 	ReasonRootfsPrepareFailed = "rootfs_prepare_failed"
@@ -690,6 +694,13 @@ func (r *Runtime) dockerFailed(c *ctr) bool {
 	return r.dockerErr != "" && (c.spec.isolation() != IsolationVM || r.hasVolumes(c))
 }
 
+// vmFailed: a vm sweep of what an earlier agent left failed and no retry
+// has succeeded yet, and c has volumes, which a leftover VM may still write
+// (adoptedFor). Entries without volumes never wait for the vm sweep.
+func (r *Runtime) vmFailed(c *ctr) bool {
+	return r.vmBackend() != nil && r.vmAdopt == adoptDone && !r.vmSwept && r.hasVolumes(c)
+}
+
 // hasVolumes: c mounts volumes -- a definition's from the document, a
 // per-user instance's from its request -- or is an instance of a
 // definition with volumes.
@@ -765,6 +776,10 @@ func (r *Runtime) ensure(id string, w *waiter) {
 	}
 	if r.dockerFailed(c) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonDockerNotUsable}}
+		return
+	}
+	if r.vmFailed(c) {
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonVMNotUsable}}
 		return
 	}
 	if c.state == StateRunning && (c.hostPort > 0 || stdio) && !c.busy {

@@ -293,7 +293,13 @@ func (r *Runtime) reconcile(c *ctr) {
 		r.failWaiters(c, ErrUnavailable{Reason: ReasonDockerNotUsable})
 		return
 	}
-	if c.state == StateNotPermitted || (c.state == StateStopped && (c.reason == ReasonForceStopped || c.reason == ReasonManual || c.reason == ReasonDockerNotUsable || c.reason == docker.ReasonAPIVersionUnsupported)) {
+	if r.vmFailed(c) {
+		// The same for an entry with volumes while the vm sweep fails.
+		r.setState(c, StateStopped, ReasonVMNotUsable)
+		r.failWaiters(c, ErrUnavailable{Reason: ReasonVMNotUsable})
+		return
+	}
+	if c.state == StateNotPermitted || (c.state == StateStopped && (c.reason == ReasonForceStopped || c.reason == ReasonManual || c.reason == ReasonDockerNotUsable || c.reason == ReasonVMNotUsable || c.reason == docker.ReasonAPIVersionUnsupported)) {
 		r.setState(c, StateStopped, "")
 	}
 	if c.backoffT != nil {

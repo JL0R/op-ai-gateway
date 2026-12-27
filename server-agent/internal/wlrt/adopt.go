@@ -46,8 +46,9 @@ type adoptResult struct {
 // with grace first (killed when that fails), so what it wrote is complete
 // on disk, then removed -- and the next start stages its vol/ tree (the
 // directory is kept: keepAreaDir) and pushes it under the volume's lease.
-// The same holds for a per-user instance of such a definition, and for a
-// leftover VM of either.
+// One that can be neither stopped nor killed fails the attempt. The same
+// holds for a per-user instance of such a definition or with volume areas,
+// and for a leftover VM of any of them.
 func (r *Runtime) beginAdoption() {
 	dockerSweep := r.adopt == adoptNone && r.dockerUsable()
 	vmSweep := r.vmAdopt == adoptNone && r.vmBackend() != nil
@@ -81,12 +82,16 @@ func (r *Runtime) beginAdoption() {
 }
 
 // adoptionSets are what the Docker sweep adopts (want: id → spec hash) and
-// the definitions whose leftovers are stopped with grace (graceful).
+// the entries whose leftovers are stopped with grace (graceful, read with
+// isGraceful). One predicate, hasVolumes, decides both: an entry with
+// volumes -- a definition with volumes, an instance of one, or an instance
+// with volume areas -- is never adopted and its leftovers are stopped with
+// grace.
 func (r *Runtime) adoptionSets() (want map[string]string, graceful map[string]bool) {
 	want = make(map[string]string, len(r.ctrs))
 	graceful = map[string]bool{}
 	for id, c := range r.ctrs {
-		if c.parent == "" && len(c.spec.Volumes) > 0 {
+		if r.hasVolumes(c) {
 			graceful[id] = true
 			continue // never adopted: see beginAdoption
 		}
@@ -97,13 +102,19 @@ func (r *Runtime) adoptionSets() (want map[string]string, graceful map[string]bo
 	return want, graceful
 }
 
+// isGraceful: a leftover of runtime id rid (a definition's or a per-user
+// instance's) is stopped with grace.
+func isGraceful(graceful map[string]bool, rid string) bool {
+	return graceful[rid] || graceful[definitionOf(rid)]
+}
+
 // sweepVMs runs the vm backend's sweep of what an earlier agent left.
 func (r *Runtime) sweepVMs(graceful map[string]bool) {
 	sw, _ := r.vmBackend().(sweeper)
 	r.goDocker(func(ctx context.Context) func() {
 		var err error
 		if sw != nil {
-			err = sw.Sweep(ctx, func(rid string) bool { return graceful[definitionOf(rid)] })
+			err = sw.Sweep(ctx, func(rid string) bool { return isGraceful(graceful, rid) })
 		}
 		return func() { r.vmSweepDone(err) }
 	})
@@ -137,8 +148,10 @@ func (r *Runtime) vmSweepDone(err error) {
 }
 
 // adoptPipeline adopts what want names and removes every other labelled
-// container; one of a definition in graceful (by definitionOf its id) is
-// stopped with grace before its removal.
+// container; one of an entry in graceful (isGraceful) is stopped with grace
+// before its removal. One that can be neither stopped nor killed fails the
+// attempt (after the other removals): it may still write its volume, so
+// Docker is not settled (adoptedFor) until a retry has stopped it.
 func adoptPipeline(ctx context.Context, d backend, want map[string]string, graceful map[string]bool) adoptResult {
 	list, err := d.ListLabelled(ctx, "op.workload=1")
 	if err != nil {
@@ -153,34 +166,45 @@ func adoptPipeline(ctx context.Context, d backend, want map[string]string, grace
 		}
 	}
 	for _, s := range stale {
-		res.removeStale(ctx, d, graceful, s)
+		if e := res.removeStale(ctx, d, graceful, s); e != nil {
+			err = e
+		}
+	}
+	if err != nil {
+		return adoptResult{err: err}
 	}
 	return res
 }
 
+// errStaleNotStopped: a stale container with volumes could be neither
+// stopped nor killed.
+var errStaleNotStopped = &docker.Error{Reason: docker.ReasonDaemonError}
+
 // removeStale removes the stale container s and, unless a container of its
 // id was adopted, its network. A failure leaves both: the next start's
-// sweep of that id retries.
-func (res *adoptResult) removeStale(ctx context.Context, d backend, graceful map[string]bool, s docker.ContainerSummary) {
+// sweep of that id retries. The error is a container with volumes that is
+// still running (errStaleNotStopped).
+func (res *adoptResult) removeStale(ctx context.Context, d backend, graceful map[string]bool, s docker.ContainerSummary) error {
 	// A force remove, no graceful stop: a stale container belongs to no
 	// current spec, and a 10 s grace per container would hold every
 	// start behind a long sweep. One with volumes is the exception: its
 	// files must be complete when the next start stages them.
-	if graceful[definitionOf(s.Labels[labelContainer])] {
+	if isGraceful(graceful, s.Labels[labelContainer]) {
 		// It may have been frozen for a snapshot when the agent died:
 		// thawed first (an unpause of a running container is no error).
 		_ = d.Unpause(ctx, s.ID)
 		if !stopOrKill(ctx, d, s.ID) {
-			return // the next start's sweep of that id retries
+			return errStaleNotStopped // the adoption retry tries again
 		}
 	}
 	if err := d.Remove(ctx, s.ID); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
-		return // the next start's sweep of that id retries
+		return nil // stopped, so harmless: the next start's sweep of that id retries
 	}
 	id := s.Labels[labelContainer]
 	if _, kept := res.adopted[id]; id != "" && !kept {
 		_ = d.RemoveNetwork(ctx, docker.NetworkPrefix+id) // gone or still in use: both fine
 	}
+	return nil
 }
 
 // tryAdopt adopts s when it is the first running container for a wanted id

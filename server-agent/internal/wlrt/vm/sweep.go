@@ -15,9 +15,55 @@ import (
 	"sync"
 )
 
+// runDirs are the run dirs this process is creating: an instance's from
+// Create until it is registered (its state is on disk by then), a
+// preparation's for its whole run. Sweep leaves them alone: a retried sweep
+// runs while this process creates VMs, and a run dir whose state is not
+// written yet looks like what a crash left.
+type runDirs struct {
+	mu   sync.Mutex
+	held map[string]bool
+	// onCreate, when set (tests), is called once a run dir exists and
+	// before its first state is written.
+	onCreate func(rd string)
+}
+
+// hold marks the run dir name as being created; the func releases it.
+func (d *runDirs) hold(name string) func() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.held == nil {
+		d.held = map[string]bool{}
+	}
+	d.held[name] = true
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		delete(d.held, name)
+	}
+}
+
+func (d *runDirs) isHeld(name string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.held[name]
+}
+
+// create makes the run dir rd and writes its first state s.
+func (d *runDirs) create(rd string, s InstanceState) error {
+	if err := os.MkdirAll(rd, 0o700); err != nil {
+		return err
+	}
+	if d.onCreate != nil {
+		d.onCreate(rd)
+	}
+	return writeState(rd, s)
+}
+
 // Sweep handles, at startup, what an earlier agent left in <dir>/run: every
-// instance.json of a VM this backend does not run. A preparation VM is
-// SIGKILLed, never stopped gracefully. An instance for whose runtime id
+// instance.json of a VM this backend does not run (a run dir this process
+// is creating, runDirs, is left alone). A preparation VM is SIGKILLed,
+// never stopped gracefully. An instance for whose runtime id
 // graceful is true is reconnected (hello) and stopped like Stop; any other
 // is SIGKILLed. A pid is only signalled while /proc/<pid>/cmdline names
 // the VM's sock dir (the state records no boot id or start time, so this
@@ -42,7 +88,10 @@ func (b *Backend) Sweep(ctx context.Context, graceful func(runtimeID string) boo
 		}
 	}
 	for _, e := range entries {
-		if !e.IsDir() || b.lookup(e.Name()) != nil {
+		// held before lookup: Create registers the instance before it
+		// releases the hold, so one of the two always sees a run dir of
+		// this process.
+		if !e.IsDir() || b.runs.isHeld(e.Name()) || b.lookup(e.Name()) != nil {
 			continue
 		}
 		rd := filepath.Join(run, e.Name())

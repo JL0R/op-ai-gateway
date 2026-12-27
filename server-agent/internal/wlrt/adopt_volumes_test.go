@@ -166,3 +166,104 @@ func TestDockerAdoptionTimeoutCountsAsFailed(t *testing.T) {
 	h.waitState("vc", StateRunning)
 	h.waitState("box", StateRunning)
 }
+
+// A stale container of a definition with volumes that can be neither
+// stopped nor killed may still write the volume: the Docker adoption
+// attempt has failed, so the vm entry of that definition stays blocked
+// (docker_not_usable) and the 5 s retry tries again. Once the container is
+// gone, the entry starts.
+func TestUnstoppableStaleVolumeContainerFailsAdoption(t *testing.T) {
+	fd := newFakeDocker()
+	fd.seed(&fakeCtr{
+		id: "old-run", name: "op-wl-vc", image: testImage, network: "op-wl-vc", running: true,
+		labels: map[string]string{"op.workload": "1", "op.workload.container": "vc", "op.workload.spec": "old-hash"},
+	})
+	fd.stopErr = &docker.Error{Reason: docker.ReasonDaemonError}
+	fd.killErr = &docker.Error{Reason: docker.ReasonDaemonError}
+	h, api, vl := vmVolumeHarness(t, fd, nil)
+	api.fd.images[testImage] = true
+	h.r.Apply(docOf(vmVolumeSpec(vl)))
+	h.waitFor("the failed stop and kill", func() bool { return len(fd.callsWith("kill old-run")) == 1 })
+	h.waitReason("vc", StateStopped, ReasonDockerNotUsable)
+	res := recvEnsure(t, h.ensureAsync("vc"))
+	if res.err != (ErrUnavailable{Reason: ReasonDockerNotUsable}) {
+		t.Fatalf("Ensure while the stale container may still write: %v, want docker_not_usable", res.err)
+	}
+	if got := api.fd.callsWith("create "); len(got) != 0 {
+		t.Fatalf("the VM was created while the stale container may still write: %v", got)
+	}
+	fd.mu.Lock()
+	fd.stopErr, fd.killErr = nil, nil
+	fd.mu.Unlock()
+	h.adv(adoptRetryInterval)
+	h.waitState("vc", StateRunning)
+	if fd.has("old-run") {
+		t.Fatal("the stale container was not removed by the retry")
+	}
+}
+
+// A vm sweep that keeps failing blocks the entries with volumes on either
+// backend with a reason (vm_not_usable), and their waiters are answered;
+// entries without volumes run. A successful retry lifts it.
+func TestFailingVMSweepBlocksVolumeEntriesWithReason(t *testing.T) {
+	fd := newFakeDocker()
+	fd.images[testImage] = true
+	h, api, vl := vmVolumeHarness(t, fd, nil)
+	api.fd.images[testImage] = true
+	api.mu.Lock()
+	api.sweepErr = &docker.Error{Reason: docker.ReasonDaemonError}
+	api.mu.Unlock()
+	h.r.Apply(docOf(volumeSpec(vl.srv, false), wspec("plain", modePinned)))
+	h.waitState("plain", StateRunning)
+	h.waitReason("vc", StateStopped, ReasonVMNotUsable)
+	res := recvEnsure(t, h.ensureAsync("vc"))
+	if res.err != (ErrUnavailable{Reason: ReasonVMNotUsable}) {
+		t.Fatalf("Ensure while the vm sweep fails: %v, want vm_not_usable", res.err)
+	}
+	h.adv(adoptRetryInterval) // a retry that fails again keeps the reason
+	h.waitFor("the second vm sweep", func() bool { return len(api.fd.callsWith("sweep")) == 2 })
+	h.settled()
+	h.waitReason("vc", StateStopped, ReasonVMNotUsable)
+	api.mu.Lock()
+	api.sweepErr = nil
+	api.mu.Unlock()
+	h.adv(adoptRetryInterval)
+	h.waitState("vc", StateRunning)
+}
+
+// One predicate (hasVolumes) decides what is never adopted and what is
+// stopped with grace: a per-user instance with volume areas, of a
+// definition without volumes, is stopped with grace like a definition with
+// volumes, and never adopted.
+func TestAdoptionSetsUseTheVolumePredicate(t *testing.T) {
+	h := newHarness(t, newFakeDocker(), nil)
+	def := wspec("tpl", modeOnDemand)
+	h.r.Apply(docOf(def))
+	iid, other := InstanceID("tpl", ikey(1)), InstanceID("tpl", ikey(2))
+	var (
+		want     map[string]string
+		graceful map[string]bool
+	)
+	h.r.call(func() {
+		h.r.ctrs[iid] = &ctr{
+			id: iid, parent: "tpl", spec: def, state: StateStopped, since: h.r.clk.Now(),
+			areaSpecs: []InstanceArea{{AreaID: "a1", Kind: AreaKindVolume}},
+		}
+		h.r.ctrs[other] = &ctr{id: other, parent: "tpl", spec: def, state: StateStopped, since: h.r.clk.Now()}
+		want, graceful = h.r.adoptionSets()
+		delete(h.r.ctrs, iid)
+		delete(h.r.ctrs, other)
+	})
+	if !isGraceful(graceful, iid) {
+		t.Errorf("an instance with volume areas is not stopped with grace: %v", graceful)
+	}
+	if _, ok := want[iid]; ok {
+		t.Errorf("an instance with volume areas would be adopted: %v", want)
+	}
+	if isGraceful(graceful, "tpl") || isGraceful(graceful, other) {
+		t.Errorf("entries without volumes stopped with grace: %v", graceful)
+	}
+	if _, ok := want[other]; !ok {
+		t.Errorf("an instance without volumes is not adopted: %v", want)
+	}
+}
