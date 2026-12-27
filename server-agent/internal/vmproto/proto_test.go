@@ -176,3 +176,56 @@ func TestTargetReply(t *testing.T) {
 		t.Error("code with whitespace: want error")
 	}
 }
+
+func TestMsgValidate(t *testing.T) {
+	valid := []Msg{
+		{Type: "hello", Hello: &Hello{Proto: Version}},
+		{Type: "hello_ok", Hello: &Hello{Proto: Version}},
+		{Type: "start", Start: &StartConfig{}},
+		{Type: "started"},
+		{Type: "exited", Exited: &Exited{Code: 1}},
+		{Type: "stop", Stop: &Stop{GraceMS: 10}},
+		{Type: "stop"},
+		{Type: "restart"},
+		{Type: "restart", Stop: &Stop{}},
+		{Type: "signal", Signal: &Signal{Name: "TERM"}},
+		{Type: "exec", Exec: &Exec{ID: "e"}},
+		{Type: "exec_status", Exec: &Exec{ID: "e"}},
+		{Type: "exec_result", ExecResult: &ExecResult{ID: "e"}},
+		{Type: "log", Log: &Log{Stream: "stderr"}},
+		{Type: "prepare", Prepare: &PrepareConfig{}},
+		{Type: "prepared", Prepared: &Prepared{Bytes: 1}},
+		{Type: "error", Error: &Error{Code: "rootfs_prepare_failed"}},
+		{Type: "error", Error: &Error{Code: strings.Repeat("a", 64)}},
+	}
+	for _, m := range valid {
+		if err := m.Validate(); err != nil {
+			t.Errorf("%s: %v", m.Type, err)
+		}
+	}
+	invalid := map[string]Msg{
+		"empty type":         {},
+		"unknown type":       {Type: "reboot"},
+		"missing payload":    {Type: "prepared"},
+		"missing hello":      {Type: "hello_ok"},
+		"wrong payload":      {Type: "prepared", Error: &Error{Code: "x"}},
+		"extra payload":      {Type: "prepared", Prepared: &Prepared{}, Log: &Log{}},
+		"payload on started": {Type: "started", Exited: &Exited{}},
+		"stop wrong payload": {Type: "stop", Signal: &Signal{}},
+		"empty code":         {Type: "error", Error: &Error{}},
+		"code too long":      {Type: "error", Error: &Error{Code: strings.Repeat("a", 65)}},
+		"code with digit":    {Type: "error", Error: &Error{Code: "e1"}},
+		"code with path":     {Type: "error", Error: &Error{Code: "/etc/passwd"}},
+		"code upper":         {Type: "error", Error: &Error{Code: "ENOSPC"}},
+	}
+	for name, m := range invalid {
+		err := m.Validate()
+		if !errors.Is(err, ErrInvalidMsg) {
+			t.Errorf("%s: err = %v, want ErrInvalidMsg", name, err)
+			continue
+		}
+		if strings.Contains(err.Error(), "passwd") {
+			t.Errorf("%s: error echoes untrusted input: %v", name, err)
+		}
+	}
+}

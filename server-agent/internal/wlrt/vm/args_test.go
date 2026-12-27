@@ -56,6 +56,18 @@ func TestQEMUArgsAarch64(t *testing.T) {
 	}
 }
 
+func TestQEMUArgsWithoutNetSocketHasNoNIC(t *testing.T) {
+	m := goldenMachine()
+	m.NetSocket = ""
+	got := strings.Join(qemuArgs(Tools{Machine: "q35", Arch: "x86_64"}, m), " ")
+	if strings.Contains(got, "-netdev") || strings.Contains(got, "virtio-net-pci") {
+		t.Fatalf("argv has a NIC without a net socket: %s", got)
+	}
+	if !strings.Contains(got, "-device vhost-vsock-pci,guest-cid=100002 -qmp unix:/s/qmp.sock,server=on,wait=off") {
+		t.Fatalf("vsock or qmp missing: %s", got)
+	}
+}
+
 func TestPasstArgsForwardDNS(t *testing.T) {
 	got := passtArgs("/s/net.sock", "/s/passt.pid")
 	want := strings.Fields(`--foreground --one-off --ipv4-only --no-map-gw -t none -u none -a 10.0.2.15 -n 24 -g 10.0.2.2 --dns-forward 10.0.2.3 --socket /s/net.sock --pid /s/passt.pid --quiet`)

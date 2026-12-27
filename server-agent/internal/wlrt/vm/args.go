@@ -28,7 +28,7 @@ type MachineSpec struct {
 	Disks           []Disk
 	Shares          []Share
 	CID             uint32
-	NetSocket       string
+	NetSocket       string // "" → no network device (the preparation VM)
 	QMPSocket       string
 }
 
@@ -62,10 +62,13 @@ func qemuArgs(t Tools, m MachineSpec) []string {
 			"-chardev", fmt.Sprintf("socket,id=fs%d,path=%s", i, s.Socket),
 			"-device", fmt.Sprintf("vhost-user-fs-pci,chardev=fs%d,tag=%s", i, s.Tag))
 	}
+	a = append(a, "-device", fmt.Sprintf("vhost-vsock-pci,guest-cid=%d", m.CID))
+	if m.NetSocket != "" {
+		a = append(a,
+			"-netdev", "stream,id=n0,server=off,addr.type=unix,addr.path="+m.NetSocket,
+			"-device", "virtio-net-pci,netdev=n0")
+	}
 	return append(a,
-		"-device", fmt.Sprintf("vhost-vsock-pci,guest-cid=%d", m.CID),
-		"-netdev", "stream,id=n0,server=off,addr.type=unix,addr.path="+m.NetSocket,
-		"-device", "virtio-net-pci,netdev=n0",
 		"-qmp", "unix:"+m.QMPSocket+",server=on,wait=off",
 		"-chardev", "stdio,id=ser0,signal=off", "-serial", "chardev:ser0",
 	)

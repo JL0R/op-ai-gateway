@@ -46,6 +46,8 @@ var (
 	ErrBadTarget = errors.New("vmproto: bad target header")
 	// ErrBadReply reports a malformed data-channel reply.
 	ErrBadReply = errors.New("vmproto: bad target reply")
+	// ErrInvalidMsg reports a control message that fails Validate.
+	ErrInvalidMsg = errors.New("vmproto: invalid message")
 )
 
 // ReplyError is the refusal a guest sends in answer to a target header.
@@ -163,6 +165,96 @@ type Prepared struct {
 // Error is a stable, path-free failure code.
 type Error struct {
 	Code string `json:"code"`
+}
+
+// payloadRule names the payload field a message Type carries ("" = none)
+// and whether it may be absent.
+type payloadRule struct {
+	field    string
+	optional bool
+}
+
+// msgPayloads is the known set of Types. stop and restart may omit their
+// Stop payload (the guest then applies its default grace).
+var msgPayloads = map[string]payloadRule{
+	"hello":       {field: "hello"},
+	"hello_ok":    {field: "hello"},
+	"start":       {field: "start"},
+	"started":     {},
+	"exited":      {field: "exited"},
+	"stop":        {field: "stop", optional: true},
+	"restart":     {field: "stop", optional: true},
+	"signal":      {field: "signal"},
+	"exec":        {field: "exec"},
+	"exec_status": {field: "exec"},
+	"exec_result": {field: "exec_result"},
+	"log":         {field: "log"},
+	"prepare":     {field: "prepare"},
+	"prepared":    {field: "prepared"},
+	"error":       {field: "error"},
+}
+
+// setPayloads lists the payload fields of m that are set.
+func (m Msg) setPayloads() []string {
+	var s []string
+	for _, p := range []struct {
+		name string
+		set  bool
+	}{
+		{"hello", m.Hello != nil},
+		{"start", m.Start != nil},
+		{"exited", m.Exited != nil},
+		{"stop", m.Stop != nil},
+		{"signal", m.Signal != nil},
+		{"exec", m.Exec != nil},
+		{"exec_result", m.ExecResult != nil},
+		{"log", m.Log != nil},
+		{"prepare", m.Prepare != nil},
+		{"prepared", m.Prepared != nil},
+		{"error", m.Error != nil},
+	} {
+		if p.set {
+			s = append(s, p.name)
+		}
+	}
+	return s
+}
+
+// validErrorCode reports whether code matches ^[a-z_]{1,64}$.
+func validErrorCode(code string) bool {
+	if code == "" || len(code) > maxReplyCode {
+		return false
+	}
+	for _, c := range code {
+		if (c < 'a' || c > 'z') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate checks a message read from an untrusted peer: Type is known, the
+// payload that Type carries is present (unless optional) and no other is,
+// and an Error code matches ^[a-z_]{1,64}$. The error never quotes the
+// message, so it is safe to log or forward.
+func (m Msg) Validate() error {
+	rule, ok := msgPayloads[m.Type]
+	if !ok {
+		return fmt.Errorf("%w: unknown type", ErrInvalidMsg)
+	}
+	set := m.setPayloads()
+	switch {
+	case len(set) > 1:
+		return fmt.Errorf("%w: more than one payload", ErrInvalidMsg)
+	case len(set) == 1 && set[0] != rule.field:
+		return fmt.Errorf("%w: payload does not match the type", ErrInvalidMsg)
+	case len(set) == 0 && rule.field != "" && !rule.optional:
+		return fmt.Errorf("%w: payload missing", ErrInvalidMsg)
+	}
+	if m.Error != nil && !validErrorCode(m.Error.Code) {
+		return fmt.Errorf("%w: bad error code", ErrInvalidMsg)
+	}
+	return nil
 }
 
 // WriteMsg writes m as a 4-byte big-endian length followed by its JSON.

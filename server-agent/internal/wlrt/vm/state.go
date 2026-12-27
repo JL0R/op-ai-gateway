@@ -135,3 +135,20 @@ func readState(dir string) (InstanceState, error) {
 	}
 	return s, nil
 }
+
+// stateCIDs returns the CIDs recorded in <dir>/run/*/instance.json, the
+// inUse set of cidAlloc.Reserve. A state of another format still counts.
+func stateCIDs(dir string) map[uint32]bool {
+	out := map[uint32]bool{}
+	entries, _ := os.ReadDir(filepath.Join(dir, "run"))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		s, err := readState(filepath.Join(dir, "run", e.Name()))
+		if (err == nil || errors.Is(err, errStateFormat)) && s.CID != 0 {
+			out[s.CID] = true
+		}
+	}
+	return out
+}
