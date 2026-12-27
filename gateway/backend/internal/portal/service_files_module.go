@@ -21,7 +21,8 @@ import (
 //     only takes effect while storage_enabled is on (FilesModuleFlags.Effective); it
 //     stays writable while storage is off, like mirror_enabled.
 //   - files_default_storage_server is the id of the storage server new areas are
-//     placed on ("" = none chosen). It must be a storage server that allows files.
+//     placed on ("" = none chosen). It must be a storage server that allows files
+//     and whose agent currently declares area_store.
 //   - files_user_area_quota_bytes is the quota of a new user area (0 = unlimited).
 //   - files_project_area_quota_bytes is the same for a new project area.
 const (
@@ -216,7 +217,9 @@ func (s *Service) refuseServerInUse(ctx context.Context, serverID string) error 
 	return nil
 }
 
-// validateFilesDefaultServer accepts "" (none) or a storage server that allows files.
+// validateFilesDefaultServer accepts "" (none) or a storage server that allows
+// files and whose agent currently declares area_store (an unknown declaration
+// counts as missing, as in placementServer).
 func (s *Service) validateFilesDefaultServer(ctx context.Context, id string) error {
 	if id == "" {
 		return nil
@@ -231,7 +234,7 @@ func (s *Service) validateFilesDefaultServer(ctx context.Context, id string) err
 		}
 		return err
 	}
-	if !srv.HasRole(routing.ServerRoleStorage) || !srv.FilesAllowed {
+	if !srv.HasRole(routing.ServerRoleStorage) || !srv.FilesAllowed || !s.agentHas(srv.ID, AgentFeatureAreaStore) {
 		return ErrFilesDefaultServerNotAllowed
 	}
 	return nil

@@ -8,6 +8,7 @@ import type { MessageKey, Translation } from './types';
 const kindKeys: Record<string, MessageKey> = {
   builtin_web_search: 'mcpKindWebSearch',
   builtin_images: 'mcpKindImages',
+  builtin_files: 'mcpKindFiles',
   container: 'mcpKindContainer',
 };
 

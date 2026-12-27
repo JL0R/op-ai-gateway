@@ -226,10 +226,12 @@ var (
 	// Files module (system settings files_enabled, a sub-switch of storage, plus
 	// files_default_storage_server and files_user_area_quota_bytes). Disabled is the
 	// 409 guard; ServerInUse refuses opting a server out, removing its storage role or
-	// deleting it while it holds file areas (409); the other two are settings
-	// validation (400). See service_files_module.go.
+	// deleting it while it holds file areas (409); ServerLacksAreaStore refuses opting
+	// a server in while its agent does not declare area_store (409); the other two are
+	// settings validation (400). See service_files_module.go.
 	ErrFilesModuleDisabled          = errors.New("files.module_disabled")
 	ErrFilesServerInUse             = errors.New("files.server_in_use")
+	ErrFilesServerLacksAreaStore    = errors.New("files.server_lacks_area_store")
 	ErrFilesDefaultServerNotAllowed = errors.New("files.default_server_not_allowed")
 	ErrFilesQuotaInvalid            = errors.New("files.quota_invalid")
 	ErrFilesRetentionInvalid        = errors.New("files.retention_invalid")
@@ -2298,6 +2300,11 @@ type ServerDTO struct {
 	ManagedRuntimeOnly  bool `json:"managed_runtime_only"`
 	// FilesAllowed lets the server hold file areas (needs the storage role).
 	FilesAllowed bool `json:"files_allowed"`
+	// FilesAreaStore reports whether this is a storage server whose agent
+	// currently declares area_store (false for a server without the storage
+	// role and while the declaration is not known). Opting the server in to
+	// files and choosing it as the default storage server need it.
+	FilesAreaStore bool `json:"files_area_store"`
 	// Energy-attribution config (purely additive — no engine consumes these
 	// yet). All default 0 = "unset / use default".
 	EstimatedWatts float64 `json:"estimated_watts"`
@@ -2450,7 +2457,8 @@ type UpdateServerRequest struct {
 	RPCMemberEnabled     *bool     `json:"rpc_member_enabled,omitempty"`
 	RPCAllowedHeadGroups *[]string `json:"rpc_allowed_head_groups,omitempty"`
 	// FilesAllowed lets the server hold file areas. Switching it off while the
-	// server holds areas is ErrFilesServerInUse.
+	// server holds areas is ErrFilesServerInUse; switching it on while the
+	// server's agent does not declare area_store is ErrFilesServerLacksAreaStore.
 	FilesAllowed *bool `json:"files_allowed,omitempty"`
 }
 
@@ -5385,6 +5393,9 @@ func (s *Service) UpdateServer(ctx context.Context, principal auth.Token, id str
 				return ServerDTO{}, err
 			}
 		}
+		if !server.FilesAllowed && *req.FilesAllowed && !s.agentHas(server.ID, AgentFeatureAreaStore) {
+			return ServerDTO{}, ErrFilesServerLacksAreaStore
+		}
 		server.FilesAllowed = *req.FilesAllowed
 	}
 	if req.EstimatedWatts != nil {
@@ -6137,6 +6148,7 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 		RuntimeMaxProcesses:         server.RuntimeMaxProcesses,
 		ManagedRuntimeOnly:          server.ManagedRuntimeOnly,
 		FilesAllowed:                server.FilesAllowed,
+		FilesAreaStore:              server.HasRole(routing.ServerRoleStorage) && s.agentHas(server.ID, AgentFeatureAreaStore),
 		EstimatedWatts:              server.EstimatedWatts,
 		IdleWatts:                   server.IdleWatts,
 		PricePerKwh:                 server.PricePerKwh,

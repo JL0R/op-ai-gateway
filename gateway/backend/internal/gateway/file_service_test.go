@@ -6,6 +6,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
@@ -283,6 +284,22 @@ func TestFileToolsRefuseWhenModuleOffAndForServiceKeys(t *testing.T) {
 	res = fileCall(t, srv, service, context.Background(), "list", map[string]any{"path": "/"})
 	if !res.IsError || res.ErrorCode != "files.not_found" || len(fp.chats()) != asked {
 		t.Fatalf("service key = %+v (roots asked %v), want files.not_found without a lookup", res, fp.chats())
+	}
+}
+
+// The model reads the same accurate no_storage_server detail as the panel: the
+// default placement's sentence, or the project's server by name.
+func TestFileToolsNoStorageServerDetail(t *testing.T) {
+	for err, want := range map[error]string{
+		portal.ErrFilesNoStorageServer: noDefaultStorageServerMsg,
+		fmt.Errorf("ensure: %w", &portal.ProjectStorageServerError{Server: "Project box"}): `the project's storage server "Project box" cannot hold file areas now`,
+	} {
+		fp := &filePortal{off: err}
+		srv := files.New(&fileService{s: &Server{Portal: fp}, fs: &fakeAreaFS{}})
+		res := fileCall(t, srv, fileUser, context.Background(), "list", map[string]any{"path": "/"})
+		if !res.IsError || res.ErrorCode != "files.no_storage_server" || !strings.Contains(fmt.Sprint(res.Content), want) {
+			t.Fatalf("%v = %+v, want files.no_storage_server with %q", err, res, want)
+		}
 	}
 }
 

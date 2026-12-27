@@ -1656,6 +1656,12 @@ kinds (`mcpgw/files`, built in `gateway/mcp_builtins.go`; the kind is left out w
 The tool list is static: it needs no area and no root. The roots, the path rules and the root table are in
 [File Areas §12](file-areas.md#12-roots-and-the-chat-file-tools); this section is the MCP side.
 
+- **Setting it up.** Like the other built-ins, the file tools reach a chat only through an instance: an admin creates
+  a server of kind **Files** on the portal's MCP servers page (it has only the common settings; the approval starts
+  at `required`) and links it to the resource groups whose users get the tools ([§5](#5-rights-the-effective-set)).
+  The chat's tool menu then lists it like any other granted server. The files module and the file panel do not
+  create an instance on their own.
+
 - **Runs as the caller.** Every call computes the caller's roots again and acts through the area client with the
   caller put into each operation, so the per-call caller check of [File Areas §6](file-areas.md#6-compare-and-swap-and-conflict-copies)
   applies; the model never sees an area id and a path outside every root is `files.not_found`. A root without an area

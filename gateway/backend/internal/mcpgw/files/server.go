@@ -89,13 +89,13 @@ func fail(code, detail string) error { return &toolError{code: code, detail: det
 // code (a files.* code the gateway maps from the portal) and detail.
 func Refuse(code, detail string) error { return fail(code, detail) }
 
-// RefusedCode is the code of an error made by Refuse.
-func RefusedCode(err error) (string, bool) {
+// RefusedDetail is the code and the detail of an error made by Refuse.
+func RefusedDetail(err error) (code, detail string, ok bool) {
 	var te *toolError
 	if errors.As(err, &te) {
-		return te.code, true
+		return te.code, te.detail, true
 	}
-	return "", false
+	return "", "", false
 }
 
 // ErrEditAmbiguous and ErrEditNoMatch are the edit tool's refusals as errors

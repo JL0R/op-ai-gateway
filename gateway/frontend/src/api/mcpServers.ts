@@ -3,7 +3,7 @@
 
 import { type Fetcher, buildQueryString, request, requestNoContent } from './transport';
 
-export type McpServerKind = 'builtin_web_search' | 'builtin_images' | 'container';
+export type McpServerKind = 'builtin_web_search' | 'builtin_images' | 'builtin_files' | 'container';
 
 // One non-blocking finding about a saved builtin_images server
 // (portal.McpServerWarning): a model id the gateway does not know, one that

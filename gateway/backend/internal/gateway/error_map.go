@@ -98,9 +98,10 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrMcpCredentialsMissing, status: http.StatusBadRequest, code: "credentials_missing", msg: "a required credential is not set; enter it under My MCP connections"},
 	{err: portal.ErrFilesModuleDisabled, status: http.StatusConflict, code: codeFilesModuleDisabled, msg: msgFilesModuleDisabled},
 	{err: portal.ErrFilesServerInUse, status: http.StatusConflict, code: codeFilesServerInUse, msg: msgFilesServerInUse},
+	{err: portal.ErrFilesServerLacksAreaStore, status: http.StatusConflict, code: "files.server_lacks_area_store", msg: "the server's agent does not declare area_store: storage_areas_dir is not configured, the agent is older than 0.40.0, or it has sent no telemetry since the gateway started"},
 	{err: portal.ErrFilesKeyRequired, status: http.StatusConflict, code: "files.key_required", msg: "files need a capture encryption key and a persistent store"},
 	{err: portal.ErrExclusiveAreasUnsupported, status: http.StatusConflict, code: "workload.volumes_unavailable", msg: "the default storage server's agent does not take exclusive areas (area_exclusive, ServerAgent 0.41.0 or later)"},
-	{err: portal.ErrFilesNoStorageServer, status: http.StatusConflict, code: "files.no_storage_server", msg: "no storage server is set up to hold file areas", msgFn: noStorageServerMsg},
+	{err: portal.ErrFilesNoStorageServer, status: http.StatusConflict, code: "files.no_storage_server", msg: noDefaultStorageServerMsg, msgFn: noStorageServerMsg},
 	{err: portal.ErrFilesNotFound, status: http.StatusNotFound, code: "files.not_found", msg: "file area not found"},
 	{err: portal.ErrFilesQuotaInvalid, status: http.StatusBadRequest, code: "files.quota_invalid", msg: "the quota must be a whole number of bytes, 0 or more"},
 	{err: portal.ErrFilesConflict, status: http.StatusConflict, code: "files.conflict", msg: "the file area's settings changed concurrently; read them and try again"},
@@ -126,7 +127,7 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrFileProjectMailUnavailable, status: http.StatusConflict, code: "file_projects.mail_unavailable", msg: "invitations by e-mail need working SMTP settings"},
 	{err: portal.ErrFileProjectInviteRateLimited, status: http.StatusTooManyRequests, code: "file_projects.invite_rate_limited", msg: "too many invitations in the last hour; try again later"},
 	{err: portal.ErrFileProjectInviteNotFound, status: http.StatusNotFound, code: "file_projects.invite_not_found", msg: "invitation not found"},
-	{err: portal.ErrFilesDefaultServerNotAllowed, status: http.StatusBadRequest, code: "files.default_server_not_allowed", msg: "the storage server must be a storage server that allows files"},
+	{err: portal.ErrFilesDefaultServerNotAllowed, status: http.StatusBadRequest, code: "files.default_server_not_allowed", msg: "the storage server must be a storage server that allows files and whose agent declares area_store (storage_areas_dir configured)"},
 	// The area client's own errors (internal/areas). No phase-1 endpoint returns them
 	// yet; they are mapped here so the file tools answer with one status per code.
 	{err: areas.ErrInvalidPath, status: http.StatusBadRequest, code: "files.invalid_path", msg: "the path is not valid"},
@@ -197,15 +198,20 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrPrincipalForbidden, status: http.StatusForbidden, code: portal.CodePrincipalForbidden, msg: notAllowedMsg},
 }
 
+// noDefaultStorageServerMsg is the files.no_storage_server message for the
+// default placement: the setting is empty, or the server it names fails one of
+// placementServer's checks.
+const noDefaultStorageServerMsg = "the default storage server is not set or cannot hold file areas now (it needs the storage role, files allowed and an agent that declares area_store)"
+
 // noStorageServerMsg names the project's storage server of a
-// portal.ProjectStorageServerError; any other no_storage_server keeps the
-// generic message.
+// portal.ProjectStorageServerError; any other no_storage_server is the default
+// placement's message. The HTTP answer and the file tools' detail both use it.
 func noStorageServerMsg(err error) string {
 	var pe *portal.ProjectStorageServerError
 	if errors.As(err, &pe) {
 		return fmt.Sprintf("the project's storage server %q cannot hold file areas now; the project owner must choose another one", pe.Server)
 	}
-	return "no storage server is set up to hold file areas"
+	return noDefaultStorageServerMsg
 }
 
 // writeMappedError matches err against extra (a mapper's own rows, checked

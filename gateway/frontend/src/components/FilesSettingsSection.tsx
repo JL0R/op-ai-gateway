@@ -20,6 +20,12 @@ import { bytesToGibInput, gibToBytes } from './shared/quotaGiB';
 import { useToast } from './shared/ToastProvider';
 import { AdminFileAreasTable, type AdminFileAreasApi } from './AdminFileAreasTable';
 
+// Ids of the default-server select's note and of the ineligible-default warning,
+// so the warning joins the select's accessible description while it is shown.
+const DEFAULT_SERVER_ID = 'system-files-default-server';
+const DEFAULT_SERVER_NOTE_ID = `${DEFAULT_SERVER_ID}-helper-text`;
+const DEFAULT_SERVER_INELIGIBLE_ID = `${DEFAULT_SERVER_ID}-ineligible`;
+
 type FilesSettingsApi = Pick<PortalApi, 'updateSystemSettings' | 'listStorageServers'> &
   AdminFileAreasApi;
 
@@ -42,6 +48,9 @@ export function FilesSettingsSection({
 }>) {
   const { showError, showSuccess } = useToast();
   const [servers, setServers] = useState<PortalServer[]>([]);
+  // Whether the server list has been read, so the ineligible-default warning
+  // never shows for a list that is not there yet.
+  const [serversLoaded, setServersLoaded] = useState(false);
   const [pendingEnabled, setPendingEnabled] = useState<boolean | null>(null);
   const [pendingServer, setPendingServer] = useState<string | null>(null);
   const [pendingQuota, setPendingQuota] = useState<string | null>(null);
@@ -56,13 +65,17 @@ export function FilesSettingsSection({
   useEffect(() => {
     if (!storageStored) {
       setServers([]);
+      setServersLoaded(false);
       return;
     }
     let live = true;
     api
       .listStorageServers()
       .then((res) => {
-        if (live) setServers(res.data);
+        if (live) {
+          setServers(res.data);
+          setServersLoaded(true);
+        }
       })
       .catch((err: unknown) => {
         if (live) showError(formatPortalError(err, t));
@@ -88,8 +101,17 @@ export function FilesSettingsSection({
   const projectQuotaBytes =
     pendingProjectQuota === null ? storedProjectBytes : gibToBytes(pendingProjectQuota);
 
-  const allowed = servers.filter((s) => s.files_allowed);
+  // Eligible as the default storage server: opted in to files and its agent
+  // declares area_store (the backend refuses any other with
+  // files.default_server_not_allowed).
+  const allowed = servers.filter((s) => s.files_allowed && s.files_area_store);
   const known = allowed.some((s) => s.id === defaultServer);
+  const unknownLabel = servers.find((s) => s.id === defaultServer)?.name ?? defaultServer;
+  // The stored default can stop being eligible after it was chosen (opted out,
+  // agent without area_store, server gone); new areas fail until another is set.
+  const storedDefault = settings?.files_default_storage_server ?? '';
+  const storedIneligible =
+    serversLoaded && storedDefault !== '' && !allowed.some((s) => s.id === storedDefault);
 
   async function save() {
     if (quotaBytes === null || projectQuotaBytes === null) return;
@@ -137,20 +159,33 @@ export function FilesSettingsSection({
         <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.filesEnabledNote}</FormHelperText>
       </Box>
       <SelectField
-        id="system-files-default-server"
+        id={DEFAULT_SERVER_ID}
         label={t.filesDefaultServerLabel}
         value={defaultServer}
         onChange={(e) => setPendingServer(e.target.value)}
         helperText={t.filesDefaultServerNote}
+        inputProps={
+          storedIneligible
+            ? { 'aria-describedby': `${DEFAULT_SERVER_NOTE_ID} ${DEFAULT_SERVER_INELIGIBLE_ID}` }
+            : undefined
+        }
       >
         <option value="">{t.filesDefaultServerNone}</option>
-        {defaultServer !== '' && !known && <option value={defaultServer}>{defaultServer}</option>}
+        {defaultServer !== '' && !known && <option value={defaultServer}>{unknownLabel}</option>}
         {allowed.map((s) => (
           <option value={s.id} key={s.id}>
             {s.name}
           </option>
         ))}
       </SelectField>
+      {storedIneligible && (
+        <FormHelperText
+          id={DEFAULT_SERVER_INELIGIBLE_ID}
+          sx={{ ml: 0, mt: -1, color: 'warning.main' }}
+        >
+          {t.filesDefaultServerIneligible}
+        </FormHelperText>
+      )}
       <Field
         id="system-files-quota"
         label={t.filesUserQuotaLabel}

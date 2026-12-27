@@ -54,6 +54,7 @@ func TestFilesDefaultServerMustBeAllowed(t *testing.T) {
 	filesServer(t, e, "srv_ok", []string{routing.ServerRoleStorage}, true)
 	filesServer(t, e, "srv_off", []string{routing.ServerRoleStorage}, false)
 	filesServer(t, e, "srv_ai", []string{routing.ServerRoleAI}, true)
+	e.svc.agentFeatures = fakeAgentFeatures{"srv_ok": {AgentFeatureStorageRole, AgentFeatureAreaStore}}
 	set := func(id string) error {
 		_, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesDefaultStorageServer: &id})
 		return err
@@ -80,6 +81,7 @@ func TestFilesSettingsRoundTripInSystemSettings(t *testing.T) {
 	enableStorageModules(t, e.svc)
 	sys := token("usr_s", "system", "admin")
 	filesServer(t, e, "srv_ok", []string{routing.ServerRoleStorage}, true)
+	e.svc.agentFeatures = fakeAgentFeatures{"srv_ok": {AgentFeatureStorageRole, AgentFeatureAreaStore}}
 
 	dto := e.svc.SystemSettingsView(e.ctx)
 	if dto.FilesEnabled || dto.FilesDefaultStorageServer != "" || dto.FilesUserAreaQuotaBytes != 10737418240 {
@@ -152,6 +154,10 @@ func TestDanglingDefaultServerOnlyBlocksEnableOrChange(t *testing.T) {
 	sys := token("usr_s", "system", "admin")
 	srv := filesServer(t, e, "srv_ok", []string{routing.ServerRoleStorage}, true)
 	filesServer(t, e, "srv_other", []string{routing.ServerRoleStorage}, true)
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"srv_ok":    {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_other": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+	}
 	on, id := true, "srv_ok"
 	if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesEnabled: &on, FilesDefaultStorageServer: &id}); err != nil {
 		t.Fatal(err)
@@ -191,6 +197,7 @@ func TestFilesFlipRepublishesTransferDocuments(t *testing.T) {
 	sys := token("usr_s", "system", "admin")
 	filesServer(t, e, "srv_a", []string{routing.ServerRoleStorage}, true)
 	filesServer(t, e, "srv_b", []string{routing.ServerRoleStorage}, false)
+	e.svc.agentFeatures = fakeAgentFeatures{"srv_a": {AgentFeatureStorageRole, AgentFeatureAreaStore}}
 	var pushed []string
 	e.svc.SetTransferDocumentChangedHook(func(id string) { pushed = append(pushed, id) })
 	update := func(req UpdateSystemSettingsRequest) []string {
@@ -220,5 +227,120 @@ func TestFilesFlipRepublishesTransferDocuments(t *testing.T) {
 	e.svc.invalidateFilesModule()
 	if got := update(UpdateSystemSettingsRequest{FilesEnabled: &on}); len(got) != 0 {
 		t.Fatalf("flipping files while storage is off (no effective change) pushed %v", got)
+	}
+}
+
+// Ticking files allowed needs an agent that currently declares area_store; an
+// unknown declaration counts as missing. Unticking and re-sending true on an
+// already allowed server are not refused.
+func TestFilesAllowedNeedsAreaStore(t *testing.T) {
+	e := newGroupTestEnv(t)
+	enableStorageModules(t, e.svc)
+	e.svc.fileAreas = store.NewMemoryFileAreaStore()
+	e.createUser("usr_s", "system_admin")
+	sys := token("usr_s", "system", "admin")
+	filesServer(t, e, "srv_bare", []string{routing.ServerRoleStorage}, false)
+	filesServer(t, e, "srv_unknown", []string{routing.ServerRoleStorage}, false)
+	filesServer(t, e, "srv_store", []string{routing.ServerRoleStorage}, false)
+	filesServer(t, e, "srv_was", []string{routing.ServerRoleStorage}, true)
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"srv_bare":  {AgentFeatureStorageRole},
+		"srv_store": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_was":   {AgentFeatureStorageRole},
+	}
+	on, off := true, false
+	for _, id := range []string{"srv_bare", "srv_unknown"} {
+		if _, err := e.svc.UpdateServer(e.ctx, sys, id, UpdateServerRequest{FilesAllowed: &on}); !errors.Is(err, ErrFilesServerLacksAreaStore) {
+			t.Fatalf("ticking %s = %v, want ErrFilesServerLacksAreaStore", id, err)
+		}
+		if srv, err := e.routes.AIServerByID(e.ctx, id); err != nil || srv.FilesAllowed {
+			t.Fatalf("%s after the refusal = %+v, %v", id, srv, err)
+		}
+	}
+	dto, err := e.svc.UpdateServer(e.ctx, sys, "srv_store", UpdateServerRequest{FilesAllowed: &on})
+	if err != nil || !dto.FilesAllowed || !dto.FilesAreaStore {
+		t.Fatalf("ticking a server with area_store = %+v, %v", dto, err)
+	}
+	// Already allowed, the agent lost the feature: re-sending true is no change.
+	dto, err = e.svc.UpdateServer(e.ctx, sys, "srv_was", UpdateServerRequest{FilesAllowed: &on})
+	if err != nil || !dto.FilesAllowed || dto.FilesAreaStore {
+		t.Fatalf("re-sending true = %+v, %v", dto, err)
+	}
+	dto, err = e.svc.UpdateServer(e.ctx, sys, "srv_was", UpdateServerRequest{FilesAllowed: &off})
+	if err != nil || dto.FilesAllowed {
+		t.Fatalf("unticking without area_store = %+v, %v", dto, err)
+	}
+}
+
+// The default storage server must have an agent that declares area_store.
+func TestFilesDefaultServerNeedsAreaStore(t *testing.T) {
+	e := newGroupTestEnv(t)
+	enableStorageModules(t, e.svc)
+	sys := token("usr_s", "system", "admin")
+	filesServer(t, e, "srv_bare", []string{routing.ServerRoleStorage}, true)
+	filesServer(t, e, "srv_unknown", []string{routing.ServerRoleStorage}, true)
+	filesServer(t, e, "srv_store", []string{routing.ServerRoleStorage}, true)
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"srv_bare":  {AgentFeatureStorageRole},
+		"srv_store": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+	}
+	set := func(id string) error {
+		_, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesDefaultStorageServer: &id})
+		return err
+	}
+	for _, id := range []string{"srv_bare", "srv_unknown"} {
+		if err := set(id); !errors.Is(err, ErrFilesDefaultServerNotAllowed) {
+			t.Fatalf("default %s = %v, want ErrFilesDefaultServerNotAllowed", id, err)
+		}
+	}
+	if err := set("srv_store"); err != nil {
+		t.Fatalf("server with area_store refused: %v", err)
+	}
+}
+
+// A stored default whose agent lost area_store blocks only enabling files and
+// changing the default, never switching files off or a quota change.
+func TestDefaultServerLosingAreaStoreOnlyBlocksEnableOrChange(t *testing.T) {
+	e := newGroupTestEnv(t)
+	enableStorageModules(t, e.svc)
+	sys := token("usr_s", "system", "admin")
+	filesServer(t, e, "srv_ok", []string{routing.ServerRoleStorage}, true)
+	features := fakeAgentFeatures{"srv_ok": {AgentFeatureStorageRole, AgentFeatureAreaStore}}
+	e.svc.agentFeatures = features
+	on, id := true, "srv_ok"
+	if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesEnabled: &on, FilesDefaultStorageServer: &id}); err != nil {
+		t.Fatal(err)
+	}
+	features["srv_ok"] = []string{AgentFeatureStorageRole}
+	off, quota := false, int64(5)
+	if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesEnabled: &off, FilesDefaultStorageServer: &id, FilesUserAreaQuotaBytes: &quota}); err != nil {
+		t.Fatalf("switching off with a default without area_store = %v, want nil", err)
+	}
+	if _, err := e.svc.UpdateSystemSettings(e.ctx, sys, UpdateSystemSettingsRequest{FilesEnabled: &on}); !errors.Is(err, ErrFilesDefaultServerNotAllowed) {
+		t.Fatalf("enabling with a default without area_store = %v, want ErrFilesDefaultServerNotAllowed", err)
+	}
+}
+
+// ServerDTO.FilesAreaStore reflects the agent's current area_store declaration,
+// and is false for a server without the storage role.
+func TestServerDTOFilesAreaStore(t *testing.T) {
+	e := newGroupTestEnv(t)
+	e.createUser("usr_s", "system_admin")
+	sys := token("usr_s", "system", "admin")
+	filesServer(t, e, "srv_store", []string{routing.ServerRoleStorage}, true)
+	filesServer(t, e, "srv_bare", []string{routing.ServerRoleStorage}, true)
+	filesServer(t, e, "srv_unknown", []string{routing.ServerRoleStorage}, true)
+	filesServer(t, e, "srv_ai", []string{routing.ServerRoleAI}, false)
+	e.svc.agentFeatures = fakeAgentFeatures{
+		"srv_store": {AgentFeatureStorageRole, AgentFeatureAreaStore},
+		"srv_bare":  {AgentFeatureStorageRole},
+		// A non-storage server whose agent declares area_store anyway.
+		"srv_ai": {AgentFeatureAreaStore},
+	}
+	for id, want := range map[string]bool{"srv_store": true, "srv_bare": false, "srv_unknown": false, "srv_ai": false} {
+		dto, err := e.svc.GetServer(e.ctx, sys, id)
+		if err != nil || dto.FilesAreaStore != want {
+			t.Fatalf("%s FilesAreaStore = %v (%v), want %v", id, dto.FilesAreaStore, err, want)
+		}
 	}
 }
