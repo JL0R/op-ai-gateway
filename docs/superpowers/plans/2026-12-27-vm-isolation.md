@@ -4,7 +4,7 @@
 
 **Goal:** Add `isolation: container | vm` to every workload container definition and a server policy `container allowed | vm only`. With `vm`, the ServerAgent runs the definition's unchanged OCI image in its own QEMU/KVM microVM (direct kernel boot, `op-guest` init, vsock channel, passt networking, virtiofs shares). The agent pulls the image itself, so a VM-only host needs no Docker.
 
-**Architecture:** On the gateway, a new column on each of two tables (`workload_containers.isolation`, `ai_servers.workload_isolation`; migration 169) feeds an *effective isolation*. That value drives the effective state, the document (sent when `docker` OR `vm` is enabled) and the spec hash. In the agent, `wlrt` stays the one runtime. Its `dockerAPI` seam becomes a per-container `backend`, implemented by the existing Docker client and by a new `wlrt/vm` package, and the router dials through that backend. `wlrt/vm` builds a read-only ext4 rootfs per image digest inside a one-off preparation VM. It then boots one VM per instance and talks to `op-guest` over a small vsock protocol (`internal/vmproto`). A CI job builds the guest bundle (pinned Alpine `linux-virt` kernel, initramfs with `op-guest` + static `mke2fs`, `guest.json`), and the hashes are compiled into the agent.
+**Architecture:** On the gateway, a new column on each of two tables (`workload_containers.isolation`, `ai_servers.workload_isolation`; migration 169) feeds an *effective isolation*. That value drives the effective state, the document (sent when `docker` OR `vm` is enabled) and the spec hash. In the agent, `wlrt` stays the one runtime. Its `dockerAPI` seam becomes a per-container `backend`, implemented by the existing Docker client and by a new `wlrt/vm` package, and the router dials through that backend. `wlrt/vm` builds a read-only ext4 rootfs per image digest inside a one-off preparation VM. It then boots one VM per instance and talks to `op-guest` over a small vsock protocol (`internal/vmproto`). The operator's `agent-builder` step builds the guest bundle from pinned upstream sources (Alpine `linux-virt` kernel, initramfs with `op-guest` + static `mke2fs`, `guest.json`, `SOURCES`). The gateway serves it beside the agent binaries, and the same step compiles its hashes into the Linux agents. The repo ships no GPL binary.
 
 **Tech Stack:** Go 1.26 (gateway, server-agent, `golang.org/x/sys/unix` for vsock/netlink/mount, `klauspost/compress/zstd`, which is already a dependency), SQLite/PostgreSQL/memory stores, React + TypeScript portal (vitest), QEMU ≥ 7.2, virtiofsd, passt, GitHub Actions.
 
@@ -972,19 +972,39 @@ func (c *Checker) Check() (Bundle, string)  // "" | "guest_missing" (any file ab
 - [ ] **Step 4: Confirm they pass.** Run `go test ./internal/vmguest/ ./internal/workload/ . ./internal/archtest/`. Expected: PASS.
 - [ ] **Step 5: Commit.** Message: `feat(agent): verify the guest bundle against hashes compiled into the agent`.
 
-### Task 18: Bundle build tool, kernel pin, CI job
+### Task 18: Bundle the guest in the operator's agent-builder step, serve it, check it in CI
+
+The project distributes no GPL binaries: the repo holds only `op-guest` (AGPL), the bundle tool, lock files with pinned upstream URLs and hashes, and build instructions. The operator's own `agent-builder` image fetches the pinned Alpine `linux-virt` kernel and e2fsprogs at **image build time** and builds the static `mke2fs`. `build-agents.sh` assembles the bundle at **deploy time**, before it cross-compiles the agents. It then compiles the bundle hashes into the Linux agents (`-ldflags -X`), so an agent and the bundle served next to it always match. The gateway serves the bundle beside the agent binaries. CI only builds it to check the build, and uploads nothing.
 
 **Files:**
-- Create: `server-agent/internal/vmguest/{cpio.go,apk.go,modules.go,bundle.go}` plus `{cpio_test.go,apk_test.go,modules_test.go,bundle_test.go}`
-- Create: `server-agent/cmd/op-guest-bundle/main.go`
-- Create: `server-agent/guest/kernel.lock`, `server-agent/guest/e2fsprogs.lock`, `server-agent/guest/build.sh`
-- Modify: `Makefile` (targets `guest-bundle` and `agent-vm-build`), `.github/workflows/ci.yml` (new job `guest-bundle`)
+- Create:
+  - `server-agent/internal/vmguest/{cpio.go,apk.go,modules.go,bundle.go}` and `{cpio_test.go,apk_test.go,modules_test.go,bundle_test.go}`
+  - `server-agent/cmd/op-guest-bundle/main.go`
+  - `server-agent/guest/kernel.lock`, `server-agent/guest/e2fsprogs.lock`, `server-agent/guest/fetch.sh` (downloads and verifies the lock entries, builds static `mke2fs`; used by the Dockerfile stage and CI)
+- Modify:
+  - `gateway/deploy/Dockerfile.agent-builder`:
+    - a new stage `guest` (pinned Alpine image by digest) that runs `fetch.sh` for `x86_64` and `aarch64` into `/guest-inputs/<goarch>/` (`linux-virt.apk`, `mke2fs`, `SOURCES`);
+    - the final stage copies `/guest-inputs/`;
+    - `ENV GUEST_INPUTS_DIR=/guest-inputs`;
+    - the image stays offline at container start, exactly like the module cache.
+  - `gateway/deploy/build-agents.sh`, with a new `build_guest` step that runs **before** `build_set agent`. For each Linux arch in `$TARGETS` it:
+    1. builds `op-guest` (`CGO_ENABLED=0 GOOS=linux GOARCH=<arch> go build -trimpath -ldflags="-s -w" ./cmd/op-guest`);
+    2. runs `go run ./cmd/op-guest-bundle -arch <arch> -version <agent Version> -inputs $GUEST_INPUTS_DIR/<arch> -out $OUT/guest`;
+    3. records `hashes-<arch>.txt`;
+    4. writes `$OUT/guest/manifest.json` atomically and world-readable (the same pattern as `publish_vsix`), shaped `{"schema":1,"version":…,"built_at":…,"bundles":[{"arch","filename","size","sha256"}]}`.
+
+    `build_set` passes `-X op-ai-server-agent/internal/vmguest.expectedHashes=$(cat hashes-<arch>.txt)` for `linux/<arch>` targets only. A missing `$GUEST_INPUTS_DIR` logs a skip and builds the agents without hashes (they report `guest_mismatch`). That is not an error.
+  - `gateway/backend/internal/gateway/connect_binaries.go`, or a new `guest_bundles.go` beside it: `loadGuestManifest(agentBinaryDir string) (guestManifest, error)` and the download route `GET /api/portal/agent-binaries/guest/<filename>`. The same auth, headers and checksum behaviour as the agent binaries (agent_binaries.go:259), plus a `guest` block in the agent-binaries list response.
+  - `gateway/frontend`: the agent download list shows the guest bundles (de/en: "VM guest bundle (Linux, <arch>)"), with a link to the operator notes.
+  - `Makefile`: the target `guest-bundle ARCH=…` runs `fetch.sh` into `.guest-inputs/`, then the same bundle step locally (dev and e2e).
+  - `.github/workflows/ci.yml`: a new job `guest-bundle` (matrix `amd64`/`arm64`) that runs `fetch.sh` plus the bundle step. It asserts that the tarball holds `vmlinuz`, `initramfs`, `guest.json` (with the agent version) and `SOURCES`, and that `hashes-<arch>.txt` has three hex fields. **It uploads no artifact.**
+- Modify (docs, with Task 20): the deployment view §7.1/§7.5 (the guest bundle in agent-builder, offline start, the download), `docs/architecture/cross-cutting/licensing.md` (the bundle is built on the operator's side from pinned upstream sources; the repo ships no GPL binary; `SOURCES` names the upstream source packages; the GPL source duty falls on whoever passes the bundle outside their organisation), and operator notes (download the bundle from the gateway, install it into `workload_vm_guest_dir`).
 
 **Interfaces:**
-- Consumes (Tasks 11 and 17): `cmd/op-guest`, `Manifest`.
+- Consumes (Tasks 11 and 17): `cmd/op-guest`, `vmguest.Manifest`, `vmguest.expectedHashes`.
 - Produces:
   - Lock files:
-    - `kernel.lock`: one line per arch, `<arch> <apk url> <sha256> <kernel version>`, using Alpine `linux-virt` for `x86_64` and `aarch64`.
+    - `kernel.lock`: one line per arch, `<arch> <apk url> <sha256> <kernel version> <source apk url> <source sha256>`, using Alpine `linux-virt` for `x86_64` and `aarch64`.
     - `e2fsprogs.lock`: `<tarball url> <sha256>` plus `<alpine image>@sha256:<digest>` for the static build.
     - The implementer fills both with the current upstream releases and their verified hashes.
   - Go functions:
@@ -994,29 +1014,29 @@ var GuestModules = []string{"virtio_pci", "virtio_blk", "virtio_net", "vmw_vsock
 func WriteNewc(w io.Writer, entries []CPIOEntry) error         // sorted, mtime 0, uid/gid 0, deterministic
 func ExtractAPK(r io.Reader, want func(name string) bool) (map[string][]byte, error) // concatenated gzip tar segments
 func ResolveModules(dep []byte, top []string) ([]string, error) // modules.dep → load order, deps first; .ko.gz/.ko.zst decompressed to .ko
-func BuildBundle(o BundleOptions) (Hashes, error)               // writes vmlinuz, initramfs (newc+gzip: /init = op-guest, /sbin/mke2fs, /lib/modules/*, modules.order), guest.json, op-guest-linux-<goarch>.tar.gz
+func BuildBundle(o BundleOptions) (Hashes, error)               // writes vmlinuz, initramfs (newc+gzip: /init = op-guest, /sbin/mke2fs, /lib/modules/*, modules.order), guest.json, SOURCES, op-guest-linux-<goarch>.tar.gz
+type BundleOptions struct{ Arch, Version, InputsDir, OutDir, OpGuest string }
 type Hashes struct{ Kernel, Initramfs, Manifest string }
 func (h Hashes) LDFlag() string                                 // "<k>:<i>:<m>"
 ```
 
-  - `build.sh <goarch>` runs these steps:
-    1. Download and verify the apk and the e2fsprogs tarball by sha256, failing on a mismatch.
-    2. Build a static `mke2fs` in the pinned Alpine image (`./configure LDFLAGS=-static && make -C misc mke2fs`).
-    3. Run `CGO_ENABLED=0 GOOS=linux GOARCH=<goarch> go build -trimpath -o op-guest ./cmd/op-guest`.
-    4. Run `go run ./cmd/op-guest-bundle -arch … -version <agent Version read from internal/agent/agent.go>`.
-    5. Write `hashes.txt`.
-  - `make agent-vm-build ARCH=…` builds the agent with `-ldflags "-X op-ai-server-agent/internal/vmguest.expectedHashes=$(cat hashes.txt)"`.
-
 - [ ] **Step 1: Write the failing tests:**
   - `TestWriteNewcDeterministic` (two runs produce equal bytes; header fields `070701`, mode, name size, the `TRAILER!!!` entry);
-  - `TestExtractAPK` (synthetic multi-segment apk);
+  - `TestExtractAPK` (a synthetic multi-segment apk);
   - `TestResolveModulesOrder` (a fake `modules.dep` with `virtiofs: fuse.ko` → `fuse` before `virtiofs`; a missing top module is an error);
   - `TestBuildBundleHashesMatchFiles`;
-  - `TestBundleManifestVersion` (`guest.json` has the given version and `vmproto.Version`).
-- [ ] **Step 2: Confirm they fail.** Run `go test ./internal/vmguest/`. Expected: FAIL.
-- [ ] **Step 3: Implement** the tool, the script, the lock files, the Makefile targets and the CI job. The CI job runs on `ubuntu-latest` with a matrix of `amd64` and `arm64`. It runs `build.sh`, lists the tarball, asserts that `guest.json` holds the agent version, and uploads `op-guest-linux-<arch>.tar.gz` and `hashes.txt` as artifacts.
-- [ ] **Step 4: Confirm they pass.** Run `go test ./internal/vmguest/`. If Docker is available, run `server-agent/guest/build.sh amd64` locally and check that the tarball holds `vmlinuz`, `initramfs` and `guest.json`, and that `hashes.txt` has three hex fields. Expected: PASS.
-- [ ] **Step 5: Commit.** Message: `build(agent): build the VM guest bundle with a pinned kernel in CI`.
+  - `TestBundleManifestVersion` (`guest.json` has the given version and `vmproto.Version`);
+  - `TestBundleWritesSources` (`SOURCES` lists the kernel source apk and the e2fsprogs tarball with their hashes);
+  - gateway: `TestGuestManifestServed` (list block plus a download with a checksum); `TestGuestManifestAbsentIsEmpty` (no `guest/` dir → no block, no error).
+- [ ] **Step 2: Confirm they fail.** Run `go test ./internal/vmguest/` in server-agent and the gateway test. Expected: FAIL.
+- [ ] **Step 3: Implement:**
+  - the tool, `fetch.sh` and the lock files;
+  - the Dockerfile stage;
+  - `build_guest` with the `-X` wiring in `build-agents.sh`;
+  - the gateway manifest and route, and the portal list entry;
+  - the Makefile target and the CI job.
+- [ ] **Step 4: Confirm they pass.** Run `go test ./internal/vmguest/` and the gateway package. If Docker is available, `docker build -f gateway/deploy/Dockerfile.agent-builder .` succeeds. Then run the image with `BUILD_AGENTS=1 AGENT_TARGETS="linux/amd64"` into a temp dir. It must write `guest/manifest.json` and `guest/op-guest-linux-amd64.tar.gz`, and the built agent must report the same hashes (`go version -m` or a `-print-guest-hashes` flag test). Expected: PASS.
+- [ ] **Step 5: Commit.** Message: `build: bundle the VM guest in the operator's agent-builder step and serve it`.
 
 ## Phase 8: Portal
 
@@ -1113,7 +1133,7 @@ func TestKVMLeftoverSweepAfterKill(t *testing.T) // SIGKILL the test's backend o
 ```
 
 - [ ] **Step 2: Confirm they compile.** On darwin, run `go vet -tags kvm_e2e ./internal/wlrt/vm/` (cross-compile with `GOOS=linux`). Run `$LINUX go vet -tags kvm_e2e ./...`. Expected: clean. In CI the suite is compiled only.
-- [ ] **Step 3: Run on a KVM host.** Run `make guest-bundle ARCH=amd64 && make test-vm-e2e`. Expected: PASS. If no KVM host is available, record that in `docs/implementation-status.md`, and after the PR file the hardware-check issue: this test list, both arches, a Debian/Ubuntu host and a RHEL host.
+- [ ] **Step 3: Run on a KVM host.** Run `make guest-bundle ARCH=amd64 && make test-vm-e2e` (the e2e build passes the local `hashes-amd64.txt` through `-ldflags -X`). Expected: PASS. If no KVM host is available, record that in `docs/implementation-status.md`, and after the PR file the hardware-check issue: this test list, both arches, a Debian/Ubuntu host and a RHEL host.
 - [ ] **Step 4: Run the full verification.**
   1. Run `golangci-lint fmt --diff && golangci-lint run && go test ./...` in `server-agent` and in `gateway/backend` (the latter with the Postgres DSN), plus `$LINUX go test ./...` for `server-agent`.
   2. Run `npm test && npm run build && npm run lint && npm run format:check` in `gateway/frontend`.
