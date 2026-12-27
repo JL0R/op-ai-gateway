@@ -5270,8 +5270,11 @@ paths:
       effective state; only for a server with the workload role), gpu_legacy_vendor (the
       vendor an empty GPU vendor stands for on this server, omitted when none
       is stored), gpu_vendor_note (true while the legacy-vendor review note
-      is raised, omitted otherwise) and files_allowed (bool, default false:
-      the opt-in that lets new file areas be placed on a storage server).
+      is raised, omitted otherwise), files_allowed (bool, default false:
+      the opt-in that lets new file areas be placed on a storage server) and
+      files_area_store (bool, read-only: whether this is a storage server
+      whose agent currently declares area_store; false for a server without
+      the storage role and while the declaration is not known).
       Infrastructure sub-paths (energy,
       admin-groups, agent-token POST/DELETE, certificate,
       https-switch-override, resource-groups, roles) need the right of every
@@ -5293,7 +5296,12 @@ paths:
         The body is in api-surface.md. It takes files_allowed (an omitted or
         null value keeps the stored one). Clearing files_allowed while the
         server holds file areas (live or soft-deleted) is 409
-        files.server_in_use.
+        files.server_in_use. Setting files_allowed from false to true while
+        the server's agent does not currently declare area_store (no
+        storage_areas_dir, an agent older than 0.40.0, or no readable sample
+        since the gateway started) is 409
+        files.server_lacks_area_store; sending true for an already allowed
+        server is no change and is not refused.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -9175,7 +9183,8 @@ paths:
       files_default_storage_server (the storage server new areas are placed
       on, "" = none; when it changes, or when files_enabled goes from off to
       on, it must be "" or an existing server with the storage role and
-      files_allowed, else a 400 files.default_server_not_allowed) and the
+      files_allowed whose agent currently declares area_store, else a 400
+      files.default_server_not_allowed) and the
       integer files_user_area_quota_bytes (the quota of each new user area,
       default 10737418240, 0 = unlimited; a negative value is a 400
       files.quota_invalid) and integer files_project_area_quota_bytes (the

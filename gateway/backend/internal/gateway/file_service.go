@@ -66,7 +66,7 @@ func mapFileError(err error) error {
 	case errors.Is(err, portal.ErrFilesModuleDisabled), errors.Is(err, portal.ErrStorageModuleDisabled):
 		return files.Refuse("files.module_disabled", "the files module is switched off")
 	case errors.Is(err, portal.ErrFilesNoStorageServer):
-		return files.Refuse("files.no_storage_server", "no storage server is set up for files")
+		return files.Refuse("files.no_storage_server", noStorageServerMsg(err))
 	case errors.Is(err, portal.ErrFilesNotFound):
 		return areas.ErrNotFound
 	}

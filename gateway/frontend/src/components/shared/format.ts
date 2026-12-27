@@ -64,6 +64,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'files.module_disabled': 'errorFilesModuleDisabled',
   'files.key_required': 'errorFilesKeyRequired',
   'files.server_in_use': 'errorFilesServerInUse',
+  'files.server_lacks_area_store': 'errorFilesServerLacksAreaStore',
   'files.default_server_not_allowed': 'errorFilesDefaultServerNotAllowed',
   'files.quota_invalid': 'errorFilesQuotaInvalid',
   'files.not_found': 'errorFilesNotFound',

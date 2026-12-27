@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"op-ai-gateway/internal/areas"
@@ -550,5 +551,15 @@ func TestWriterNamesThePersonForPortalPrincipals(t *testing.T) {
 				t.Fatalf("writer = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRefusedDetail(t *testing.T) {
+	err := fmt.Errorf("wrapped: %w", Refuse("files.module_disabled", "the files module is switched off"))
+	if code, detail, ok := RefusedDetail(err); !ok || code != "files.module_disabled" || detail != "the files module is switched off" {
+		t.Fatalf("RefusedDetail = %q %q %v", code, detail, ok)
+	}
+	if _, _, ok := RefusedDetail(errors.New("other")); ok {
+		t.Fatal("a plain error is not a refusal")
 	}
 }

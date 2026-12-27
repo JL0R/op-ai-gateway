@@ -96,6 +96,9 @@ const SERVER_LIST_POLL_MS = 5000;
 
 // Id of the caption under the files_allowed checkbox (see MANAGED_RUNTIME_ONLY_HELP_ID).
 const FILES_ALLOWED_HELP_ID = 'server-files-allowed-help';
+// Id of the caption that says why the files_allowed checkbox is locked: the
+// server's agent does not declare area_store.
+const FILES_ALLOWED_AREA_STORE_HELP_ID = 'server-files-allowed-area-store-help';
 
 // Id of the caption that explains the managed_runtime_only checkbox, referenced
 // from the checkbox's own input via aria-describedby. A checkbox has no
@@ -1666,6 +1669,9 @@ export function ServerList({
     // The server being edited (null on create) — drives the system-admin linkage
     // editor's read-only group/key + connection state.
     const editServer = typeof mode === 'string' ? null : mode.server;
+    // The files_allowed checkbox cannot be ticked while the server is not yet
+    // allowed and its agent does not declare area_store.
+    const filesAllowedLocked = !filesAllowedSeed && !editServer?.files_area_store;
     // Peer ids already linked to ANOTHER server (exclude the one being edited) — so
     // the picker can disable/annotate them and the admin avoids the 409.
     const linkedElsewhere = new Set(
@@ -1894,8 +1900,18 @@ export function ServerList({
                   control={
                     <Checkbox
                       checked={filesAllowed}
+                      // Opting in needs an agent that declares area_store (409
+                      // files.server_lacks_area_store otherwise); a server that is
+                      // already allowed stays editable so it can be opted out.
+                      disabled={filesAllowedLocked}
                       onChange={(e) => setFilesAllowed(e.target.checked)}
-                      slotProps={{ input: { 'aria-describedby': FILES_ALLOWED_HELP_ID } }}
+                      slotProps={{
+                        input: {
+                          'aria-describedby': filesAllowedLocked
+                            ? `${FILES_ALLOWED_HELP_ID} ${FILES_ALLOWED_AREA_STORE_HELP_ID}`
+                            : FILES_ALLOWED_HELP_ID,
+                        },
+                      }}
                     />
                   }
                   label={t.serverFilesAllowedLabel}
@@ -1908,6 +1924,16 @@ export function ServerList({
                 >
                   {t.serverFilesAllowedHelp}
                 </Typography>
+                {filesAllowedLocked && (
+                  <Typography
+                    id={FILES_ALLOWED_AREA_STORE_HELP_ID}
+                    variant="caption"
+                    color="warning.main"
+                    sx={{ display: 'block' }}
+                  >
+                    {t.serverFilesAllowedNeedsAreaStore}
+                  </Typography>
+                )}
               </Box>
             )}
             {editServer && (

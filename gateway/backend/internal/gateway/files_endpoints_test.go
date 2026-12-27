@@ -384,7 +384,7 @@ func TestNoStorageServerNamesTheProjectServer(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	writeMappedError(rec, portal.ErrFilesNoStorageServer, nil, 0, "", "")
-	if !strings.Contains(rec.Body.String(), "no storage server is set up to hold file areas") {
+	if !strings.Contains(rec.Body.String(), noDefaultStorageServerMsg) {
 		t.Fatalf("generic refusal = %s", rec.Body.String())
 	}
 }
@@ -843,5 +843,49 @@ func TestFilesRoutesForeignChatPutCreatesNoArea(t *testing.T) {
 	env.srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound || errorCode(t, rec) != "files.not_found" || cp.ensured != 0 || len(fake.writers) != 0 {
 		t.Fatalf("foreign PUT = %d %s, ensured %d", rec.Code, rec.Body, cp.ensured)
+	}
+}
+
+// Opting a server in to files without area_store is a 409 with its own code;
+// the default-server refusal names the agent requirement.
+func TestFilesServerEligibilityErrorsMap(t *testing.T) {
+	rec := httptest.NewRecorder()
+	if !writeMappedError(rec, portal.ErrFilesServerLacksAreaStore, nil, 0, "", "") {
+		t.Fatal("ErrFilesServerLacksAreaStore is not in the shared map")
+	}
+	if rec.Code != http.StatusConflict || errorCode(t, rec) != "files.server_lacks_area_store" ||
+		!strings.Contains(rec.Body.String(), "storage_areas_dir") || !strings.Contains(rec.Body.String(), "0.40.0") {
+		t.Fatalf("lacks area_store = %d %s", rec.Code, rec.Body)
+	}
+	rec = httptest.NewRecorder()
+	writeMappedError(rec, portal.ErrFilesDefaultServerNotAllowed, nil, 0, "", "")
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "files.default_server_not_allowed" || !strings.Contains(rec.Body.String(), "area_store") {
+		t.Fatalf("default not allowed = %d %s", rec.Code, rec.Body)
+	}
+}
+
+// The panel answers a files refusal with the refusal's own detail, not a
+// generic "module not available": for the default placement the accurate
+// "not set or cannot hold areas" sentence, for a project its server's name.
+func TestFilesPanelRefusalCarriesItsDetail(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"default", portal.ErrFilesNoStorageServer, noDefaultStorageServerMsg},
+		{"project", fmt.Errorf("ensure: %w", &portal.ProjectStorageServerError{Server: "Project box"}), `the project's storage server \"Project box\" cannot hold file areas now`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env, _ := panelEnv(t)
+			env.srv.Portal.(*filePortal).off = c.err
+			rec := panelReq(env, http.MethodGet, "/api/portal/files/list?path=/me", nil)
+			if rec.Code != http.StatusConflict || errorCode(t, rec) != "files.no_storage_server" {
+				t.Fatalf("list = %d %s", rec.Code, rec.Body)
+			}
+			if body := rec.Body.String(); !strings.Contains(body, c.want) || strings.Contains(body, "the files module is not available") {
+				t.Fatalf("refusal message = %s, want %q", body, c.want)
+			}
+		})
 	}
 }

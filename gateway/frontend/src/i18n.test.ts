@@ -5184,10 +5184,13 @@ describe('file areas i18n keys', () => {
     'filesAreaQuotaSaved',
     'serverFilesAllowedLabel',
     'serverFilesAllowedHelp',
+    'serverFilesAllowedNeedsAreaStore',
+    'filesDefaultServerIneligible',
     'portalChatsNeverRecorded',
     'errorFilesModuleDisabled',
     'errorFilesKeyRequired',
     'errorFilesServerInUse',
+    'errorFilesServerLacksAreaStore',
     'errorFilesDefaultServerNotAllowed',
     'errorFilesQuotaInvalid',
     'errorFilesNotFound',
@@ -5204,6 +5207,7 @@ describe('file areas i18n keys', () => {
   it('maps the files error codes to localized messages', () => {
     const codes = [
       ['files.server_in_use', 'errorFilesServerInUse'],
+      ['files.server_lacks_area_store', 'errorFilesServerLacksAreaStore'],
       ['files.default_server_not_allowed', 'errorFilesDefaultServerNotAllowed'],
       ['files.quota_invalid', 'errorFilesQuotaInvalid'],
     ] as const;

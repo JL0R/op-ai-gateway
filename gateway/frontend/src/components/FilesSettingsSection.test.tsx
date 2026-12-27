@@ -22,8 +22,13 @@ type Api = Pick<
 
 const GIB = 2 ** 30;
 
-function server(id: string, name: string, filesAllowed: boolean): PortalServer {
-  return { id, name, files_allowed: filesAllowed } as unknown as PortalServer;
+function server(id: string, name: string, filesAllowed: boolean, areaStore = true): PortalServer {
+  return {
+    id,
+    name,
+    files_allowed: filesAllowed,
+    files_area_store: areaStore,
+  } as unknown as PortalServer;
 }
 
 for (const locale of ['de', 'en'] as readonly Locale[]) {
@@ -95,6 +100,71 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       const list = within(await screen.findByRole('listbox'));
       expect(list.getByRole('option', { name: 'Alpha' })).toBeInTheDocument();
       expect(list.queryByRole('option', { name: 'Beta' })).not.toBeInTheDocument();
+    });
+
+    it('lists only servers whose agent declares area_store', async () => {
+      setup({
+        listStorageServers: vi.fn(async () => ({
+          data: [server('srv_a', 'Alpha', true), server('srv_c', 'Gamma', true, false)],
+        })),
+      });
+      const select = await screen.findByLabelText(t.filesDefaultServerLabel);
+      await waitFor(() => expect(screen.queryByText(t.loading)).not.toBeInTheDocument());
+      fireEvent.mouseDown(select);
+      const list = within(await screen.findByRole('listbox'));
+      expect(list.getByRole('option', { name: 'Alpha' })).toBeInTheDocument();
+      expect(list.queryByRole('option', { name: 'Gamma' })).not.toBeInTheDocument();
+    });
+
+    // The stored default stops being eligible in three ways: its agent lacks
+    // area_store, it is opted out of files, or the id names no storage server.
+    for (const [why, id] of [
+      ['its agent lacks area_store', 'srv_c'],
+      ['it is opted out of files', 'srv_b'],
+      ['the id is unknown', 'srv_gone'],
+    ] as const) {
+      it(`warns when the stored default is not eligible because ${why}`, async () => {
+        const list = vi.fn(async () => ({
+          data: [
+            server('srv_a', 'Alpha', true),
+            server('srv_b', 'Beta', false),
+            server('srv_c', 'Gamma', true, false),
+          ],
+        }));
+        setup({ settings: { files_default_storage_server: id }, listStorageServers: list });
+        expect(await screen.findByText(t.filesDefaultServerIneligible)).toBeInTheDocument();
+      });
+    }
+
+    it('links the ineligible-default warning to the select only while it is shown', async () => {
+      const list = vi.fn(async () => ({
+        data: [server('srv_a', 'Alpha', true), server('srv_c', 'Gamma', true, false)],
+      }));
+      setup({ settings: { files_default_storage_server: 'srv_c' }, listStorageServers: list });
+      await screen.findByText(t.filesDefaultServerIneligible);
+      const select = screen.getByLabelText(t.filesDefaultServerLabel);
+      expect(select).toHaveAccessibleDescription(
+        `${t.filesDefaultServerNote} ${t.filesDefaultServerIneligible}`,
+      );
+      cleanup();
+      setup({ settings: { files_default_storage_server: 'srv_a' } });
+      const eligible = await screen.findByLabelText(t.filesDefaultServerLabel);
+      await waitFor(() => expect(screen.queryByText(t.loading)).not.toBeInTheDocument());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(eligible).toHaveAccessibleDescription(t.filesDefaultServerNote);
+    });
+
+    it('does not warn when the stored default is eligible or none', async () => {
+      setup({ settings: { files_default_storage_server: 'srv_a' } });
+      await screen.findByLabelText(t.filesDefaultServerLabel);
+      await waitFor(() => expect(screen.queryByText(t.loading)).not.toBeInTheDocument());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(screen.queryByText(t.filesDefaultServerIneligible)).not.toBeInTheDocument();
+      cleanup();
+      setup();
+      await screen.findByLabelText(t.filesDefaultServerLabel);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(screen.queryByText(t.filesDefaultServerIneligible)).not.toBeInTheDocument();
     });
 
     it('saves the three settings with the quota converted from GiB to bytes', async () => {
