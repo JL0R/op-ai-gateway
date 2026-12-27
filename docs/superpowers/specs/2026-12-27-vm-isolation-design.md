@@ -116,7 +116,9 @@ VM plus re-attach (decision 8, later) is preferred.
   - Validation: `vm` is accepted on any workload server. The effective state is computed like today's kind
     states:
     - the definition's server has no enabled `vm`/`qemu` kind → state `vm_not_enabled`;
-    - an agent without `workload_vm` → state `agent_unsupported`.
+    - an agent without `workload_vm` → state `agent_unsupported`;
+    - the kind is enabled, but the agent reports it not allowed or not available → state `vm_not_usable`
+      with the agent's reason, mirroring `docker_not_usable`.
   - Disabling a kind is never refused, matching `docker_not_enabled` today (service_workload_containers.go:326).
 - **Server isolation policy**:
   - Migration 169 adds the column `ai_servers.workload_isolation`, either `'container'` (the default,
@@ -213,17 +215,27 @@ The document entry's `isolation` chooses the backend.
 
 ### 5.4 The guest bundle
 
-- The **guest bundle** ships with the ServerAgent release: one archive per Linux arch
-  (`op-guest-linux-amd64.tar.gz`, `op-guest-linux-arm64.tar.gz`). It holds:
-  - `vmlinuz`: a pinned upstream "virt" kernel, for example Alpine `linux-virt`, verified by hash in CI,
-    with virtio (pci and mmio), vsock, virtiofs, overlayfs, ext4 and tmpfs;
+- The **guest bundle** is one archive per Linux arch (`op-guest-linux-amd64.tar.gz`,
+  `op-guest-linux-arm64.tar.gz`). It holds:
+  - `vmlinuz`: a pinned upstream "virt" kernel, for example Alpine `linux-virt`, verified against the hash
+    pinned in the repo's lock file, with virtio (pci and mmio), vsock, virtiofs, overlayfs, ext4 and tmpfs;
   - `initramfs`, containing `op-guest` and a static `mke2fs` if `op-guest` cannot format ext4 itself
     (the builder decides);
-  - `guest.json`, with the bundle version (equal to the agent version) and the vsock protocol version.
+  - `guest.json`, with the bundle version (equal to the agent version) and the vsock protocol version;
+  - `SOURCES`, naming the upstream source packages of the GPL parts.
+- **It is built on the operator's side**, in the operator's own `agent-builder` step, the same step that
+  builds the agent binaries:
+  - The repo holds only `op-guest`, the bundle tool, lock files with the pinned upstream URLs and hashes,
+    and the build instructions. **The repo ships no GPL binary.**
+  - The `agent-builder` image fetches the pinned upstream sources when it is built. The deploy step
+    assembles the bundle before it compiles the agents, and compiles the bundle hashes into the Linux
+    agents, so an agent and the bundle built with it always match.
+  - The gateway serves the bundle beside the agent binaries, in the agent download list.
+  - CI only builds the bundle to check the build. It publishes nothing.
 - `op-guest` is a static Go binary in the server-agent module (`cmd/op-guest`). It shares the vsock
   protocol package with the agent.
-- The operator installs the bundle **locally**, next to the agent, under `workload_vm_guest_dir` (default
-  `/usr/lib/op-ai-server-agent/guest`). This is the agent-local key for what runs inside the VM: no
+- The operator downloads the bundle from the gateway and installs it **locally**, next to the agent, under
+  `workload_vm_guest_dir` (default `/usr/lib/op-ai-server-agent/guest`). This is the agent-local key for what runs inside the VM: no
   gateway setting chooses it.
 - The agent checks at probe time that the bundle exists, that its version matches its own, and that its
   hash matches the list compiled into the agent. If not, the `vm` kind is unavailable with the reason
@@ -424,7 +436,8 @@ following:
 
 - The exact backend interface split and the package names.
 - The vsock message encoding details, the CID range and the state-dir layout beyond §5.12.
-- The QEMU command-line details per arch, the kernel version pin, and the bundle build tooling in CI.
+- The QEMU command-line details per arch, the kernel version pin, and the bundle build tooling in the
+  operator's `agent-builder` step (§5.4), including the CI job that only checks the build.
 - How layer blobs reach the preparation VM, and whether `op-guest` formats ext4 itself.
 - Whether the allowlist keys get kind-neutral names, with aliases.
 - The test split and the end-to-end harness.
