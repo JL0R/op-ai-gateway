@@ -4,3 +4,7 @@
 vscode-extension/node_modules
 vscode-extension/dist
 vscode-extension/*.vsix
+# The guest stage fetches its own inputs; keep `make guest-bundle` output out of the
+# context.
+.guest-inputs
+.guest-bundle

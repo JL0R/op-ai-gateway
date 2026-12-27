@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 OnPrem AI Gateway contributors
+#
+# The pinned e2fsprogs release (its static mke2fs goes into the guest
+# initramfs) and the Alpine image fetch.sh builds it in.
+#
+# <tarball url> <sha256>
+# <alpine image>@sha256:<digest>
+#
+# The sha256 is kernel.org's (sha256sums.asc next to the tarball). The
+# image digest is the multi-arch index of the Docker Hub official image.
+# gateway/deploy/Dockerfile.agent-builder's guest stage names the same
+# image; CI fails when the two differ.
+https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.gz da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96
+alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e

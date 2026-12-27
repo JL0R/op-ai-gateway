@@ -427,6 +427,7 @@ export function ServerList({
     | 'deleteMapping'
     | 'deleteServer'
     | 'downloadAgentBinary'
+    | 'downloadGuestBundle'
     | 'generateAgentToken'
     | 'getCurrency'
     | 'getSystemSettings'

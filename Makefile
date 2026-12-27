@@ -2,7 +2,7 @@
 # Copyright (C) 2026 OnPrem AI Gateway contributors
 
 .PHONY: test test-go test-ui test-e2e dev run-gateway fmt lint lint-go lint-docs lint-fix \
-	lint-install hooks update-model-prices op-acp test-agent-image-entrypoint \
+	lint-install hooks update-model-prices op-acp test-agent-image-entrypoint guest-bundle \
 	sonar-up sonar-coverage sonar-scan sonar-gate sonar-findings sonar-branch-findings sonar-down
 
 test: test-go test-ui
@@ -61,6 +61,27 @@ test-go:
 # The editor bridge for agent workloads (gateway/backend/cmd/op-acp) -> bin/op-acp.
 op-acp:
 	cd gateway/backend && go build -o ../../bin/op-acp ./cmd/op-acp
+
+# The VM guest bundle for one architecture (make guest-bundle ARCH=amd64|arm64),
+# as the agent-builder image builds it: fetch.sh fetches and verifies the pinned
+# upstream inputs and builds the static mke2fs inside the Alpine image
+# e2fsprogs.lock pins (needs Docker) into .guest-inputs/<arch>/; then op-guest is
+# built and bundled into .guest-bundle/ (op-guest-linux-<arch>.tar.gz, the
+# unpacked files under <arch>/, and hashes-<arch>.txt, the value the agent build
+# compiles in). For dev and e2e; CI runs it too.
+GUEST_ARCHES := amd64 arm64
+guest-bundle:
+	$(if $(filter $(GUEST_ARCHES),$(ARCH)),,$(error usage: make guest-bundle ARCH=amd64|arm64))
+	mkdir -p .guest-inputs .guest-bundle
+	image="$$(sed -e 's/#.*//' server-agent/guest/e2fsprogs.lock | awk 'NF == 1 && /@sha256:/ {print $$1}')" && \
+	  docker run --rm -v "$(CURDIR)/server-agent/guest:/guest:ro" -v "$(CURDIR)/.guest-inputs:/out" \
+	    "$$image" sh /guest/fetch.sh $(ARCH) /out/$(ARCH)
+	cd server-agent && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="-s -w" \
+	  -o ../.guest-bundle/op-guest-$(ARCH) ./cmd/op-guest
+	cd server-agent && version="$$(sed -n 's/.*Version = "\(.*\)".*/\1/p' internal/agent/agent.go | head -n1)" && \
+	  go run ./cmd/op-guest-bundle -arch $(ARCH) -version "$$version" -inputs ../.guest-inputs/$(ARCH) \
+	    -out ../.guest-bundle -opguest ../.guest-bundle/op-guest-$(ARCH) > ../.guest-bundle/hashes-$(ARCH).txt
+	@echo "guest-bundle: .guest-bundle/op-guest-linux-$(ARCH).tar.gz, hashes $$(cat .guest-bundle/hashes-$(ARCH).txt)"
 
 # Entrypoint test of the Codex reference agent image (stub git/codex-acp; no Docker).
 test-agent-image-entrypoint:

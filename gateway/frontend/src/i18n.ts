@@ -3633,6 +3633,10 @@ const de = {
   agentDownloadCopyCurl: 'curl-Befehl kopieren',
   agentDownloadMeshNote: 'URL nutzt den NetBird-DNS-Namen (nur über das Mesh erreichbar).',
   agentDownloadConfig: 'server-agent.json herunterladen',
+  guestBundleLabel: (arch: string) => `VM-Gast-Bundle (Linux, ${arch})`,
+  guestBundleNote:
+    'Für die VM-Isolation von Workloads: auf dem Linux-Server nach workload_vm_guest_dir entpacken. Es passt nur zu Agents aus demselben Build.',
+  guestBundleOperatorNotes: 'Betriebshinweise',
   macGatekeeperHint: (file: string) =>
     `macOS blockiert im Browser geladene, nicht signierte Programme (Gatekeeper). Daher den Terminal-Befehl oben verwenden – curl setzt kein Quarantäne-Attribut. Wurde die Datei doch im Browser geladen: Der Browser speichert sie nicht ausführbar, daher im Terminal im Download-Ordner \`chmod +x ${file}\` ausführen, dann \`xattr -d com.apple.quarantine ${file}\` ausführen oder nach dem ersten Startversuch in den Systemeinstellungen unter Datenschutz & Sicherheit „Dennoch öffnen“ wählen.`,
   connectHeading: 'Anwendungen anbinden',
@@ -10468,6 +10472,10 @@ const en: PortalMessages = {
   agentDownloadCopyCurl: 'Copy curl command',
   agentDownloadMeshNote: 'URL uses the NetBird DNS name (reachable only over the mesh).',
   agentDownloadConfig: 'Download server-agent.json',
+  guestBundleLabel: (arch: string) => `VM guest bundle (Linux, ${arch})`,
+  guestBundleNote:
+    'For VM isolation of workloads: unpack into workload_vm_guest_dir on the Linux server. It matches only agents from the same build.',
+  guestBundleOperatorNotes: 'Operator notes',
   macGatekeeperHint: (file: string) =>
     `macOS blocks unsigned programs downloaded in the browser (Gatekeeper). Use the terminal command above instead – curl sets no quarantine attribute. If you downloaded the file in the browser anyway: the browser does not save it as executable, so run \`chmod +x ${file}\` in a terminal in the download folder, then run \`xattr -d com.apple.quarantine ${file}\` or, after the first launch attempt, choose "Open Anyway" under System Settings → Privacy & Security.`,
   connectHeading: 'Connect applications',

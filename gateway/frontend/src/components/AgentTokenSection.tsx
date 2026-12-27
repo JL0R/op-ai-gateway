@@ -2,14 +2,14 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useEffect, useState } from 'react';
-import { Box, Button, IconButton, Paper, Typography } from '@mui/material';
+import { Box, Button, IconButton, Link, Paper, Typography } from '@mui/material';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
-import type { AgentBinaryEntry, AgentConfigMaterial, PortalServer } from '../api';
+import type { AgentBinaryEntry, AgentConfigMaterial, GuestBundleEntry, PortalServer } from '../api';
 import type { Translation, PortalApi } from './shared/types';
 import { formatPortalError, formatDate } from './shared/format';
 import { Panel } from './shared/Panel';
 import { CurlRow } from './shared/CurlRow';
-import { targetKey, targetLabel } from './shared/downloadTargets';
+import { ARCH_LABEL, targetKey, targetLabel } from './shared/downloadTargets';
 import { SecretReveal } from './shared/SecretReveal';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { Field } from './shared/Field';
@@ -22,6 +22,52 @@ import { useLatestFetch } from './shared/useLatestFetch';
 // the actual custom value replaces it once loaded. 0 is never a valid custom
 // value (0 means "follow the system setting").
 const defaultCustomAgentPresenceTimeoutSeconds = 30;
+
+// Where the operator notes on the VM guest bundle live (install location,
+// matching agent build).
+const guestBundleNotesUrl =
+  'https://github.com/JL0R/op-ai-gateway/blob/main/server-agent/README.md#vm-isolation-prerequisites';
+
+// saveBlob hands a downloaded blob to the browser as a file named filename.
+function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+// One downloadable file of the agent download list.
+function DownloadRow({
+  t,
+  label,
+  file,
+  onDownload,
+}: Readonly<{
+  t: Translation;
+  label: string;
+  file: { filename: string; size: number; sha256: string };
+  onDownload: () => void;
+}>) {
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
+      <Typography sx={{ minWidth: 160 }}>{label}</Typography>
+      <Typography variant="caption" color="text.secondary">
+        {file.filename}
+      </Typography>
+      <Typography variant="caption" color="text.secondary">
+        {Math.round(file.size / 1048576)} MB
+      </Typography>
+      <Button size="small" variant="outlined" onClick={onDownload}>
+        {t.agentDownloadButton}
+      </Button>
+      <Typography variant="caption" color="text.secondary" title={file.sha256}>
+        {t.agentDownloadChecksum}: {file.sha256.slice(0, 12)}…
+      </Typography>
+    </Box>
+  );
+}
 
 // curl command builder (pure).
 function curlCommand(base: string, token: string, b: { os: string; arch: string }) {
@@ -657,6 +703,7 @@ export function AgentTokenSection({
     | 'agentPresenceTimeout'
     | 'agentTokenStatus'
     | 'downloadAgentBinary'
+    | 'downloadGuestBundle'
     | 'generateAgentToken'
     | 'revokeAgentToken'
     | 'updateServer'
@@ -725,17 +772,19 @@ export function AgentTokenSection({
   );
   async function download(b: AgentBinaryEntry) {
     try {
-      const blob = await api.downloadAgentBinary(targetKey(b));
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = b.filename;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 0);
+      saveBlob(await api.downloadAgentBinary(targetKey(b)), b.filename);
     } catch (err) {
       showError(formatPortalError(err, t));
     }
   }
+  async function downloadGuest(b: GuestBundleEntry) {
+    try {
+      saveBlob(await api.downloadGuestBundle(b.filename), b.filename);
+    } catch (err) {
+      showError(formatPortalError(err, t));
+    }
+  }
+  const guestBundles = binaries?.guest?.bundles ?? [];
   // Download a ready-to-use server-agent.json (defaults pre-filled). In the reveal
   // dialog `token` is the real secret; in the persistent section it is the
   // <AGENT_TOKEN> placeholder.
@@ -744,12 +793,7 @@ export function AgentTokenSection({
     const blob = new Blob([buildServerAgentConfig(status.config, token, newAgentKey())], {
       type: 'application/json',
     });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'server-agent.json';
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    saveBlob(blob, 'server-agent.json');
   }
 
   // Reset the local mode/value when navigating to a different server (or when
@@ -965,27 +1009,35 @@ export function AgentTokenSection({
             {selectedBinary?.os === 'darwin' && curlBlock}
             <Box sx={{ display: 'grid', gap: 1, mt: 1 }}>
               {binaries.binaries.map((b) => (
-                <Box
+                <DownloadRow
                   key={targetKey(b)}
-                  sx={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}
-                >
-                  <Typography sx={{ minWidth: 160 }}>{targetLabel(b)}</Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    {b.filename}
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    {Math.round(b.size / 1048576)} MB
-                  </Typography>
-                  <Button size="small" variant="outlined" onClick={() => download(b)}>
-                    {t.agentDownloadButton}
-                  </Button>
-                  <Typography variant="caption" color="text.secondary" title={b.sha256}>
-                    {t.agentDownloadChecksum}: {b.sha256.slice(0, 12)}…
-                  </Typography>
-                </Box>
+                  t={t}
+                  label={targetLabel(b)}
+                  file={b}
+                  onDownload={() => download(b)}
+                />
               ))}
             </Box>
             {selectedBinary?.os !== 'darwin' && curlBlock}
+            {guestBundles.length > 0 && (
+              <Box sx={{ display: 'grid', gap: 1, mt: 2 }} data-testid="guest-bundles">
+                {guestBundles.map((b) => (
+                  <DownloadRow
+                    key={b.filename}
+                    t={t}
+                    label={t.guestBundleLabel(ARCH_LABEL[b.arch] ?? b.arch)}
+                    file={b}
+                    onDownload={() => downloadGuest(b)}
+                  />
+                ))}
+                <Typography variant="caption" color="text.secondary">
+                  {t.guestBundleNote}{' '}
+                  <Link href={guestBundleNotesUrl} target="_blank" rel="noreferrer">
+                    {t.guestBundleOperatorNotes}
+                  </Link>
+                </Typography>
+              </Box>
+            )}
           </>
         )}
         {status?.config && (

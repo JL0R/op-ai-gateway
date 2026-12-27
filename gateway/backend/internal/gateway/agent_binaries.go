@@ -92,14 +92,16 @@ func (m agentManifest) find(target string) (agentBinary, bool) {
 }
 
 // agentBinariesResponse is the portal list payload: the manifest + the mesh-restriction
-// state so the frontend can pick the curl base URL.
+// state so the frontend can pick the curl base URL. Guest is the VM guest bundle
+// manifest, absent when no bundle was built (portal list only).
 type agentBinariesResponse struct {
-	AgentVersion             string        `json:"agent_version"`
-	GoVersion                string        `json:"go_version"`
-	BuiltAt                  string        `json:"built_at"`
-	Binaries                 []agentBinary `json:"binaries"`
-	NetbirdAgentDownloadOnly bool          `json:"netbird_agent_download_only"`
-	AgentDownloadBase        string        `json:"agent_download_base"`
+	AgentVersion             string         `json:"agent_version"`
+	GoVersion                string         `json:"go_version"`
+	BuiltAt                  string         `json:"built_at"`
+	Binaries                 []agentBinary  `json:"binaries"`
+	NetbirdAgentDownloadOnly bool           `json:"netbird_agent_download_only"`
+	AgentDownloadBase        string         `json:"agent_download_base"`
+	Guest                    *guestManifest `json:"guest,omitempty"`
 }
 
 // buildMeshDownloadBase returns the mesh base URL (http://<dns-or-ip>:<port>) the
@@ -241,7 +243,11 @@ func (s *Server) handlePortalAgentBinaries(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	downloadOnly := s.Portal != nil && s.Portal.NetbirdAgentDownloadOnly(r.Context())
-	writeJSON(w, http.StatusOK, agentBinariesPayload(m, downloadOnly, s.agentDownloadBase(r.Context(), downloadOnly)))
+	resp := agentBinariesPayload(m, downloadOnly, s.agentDownloadBase(r.Context(), downloadOnly))
+	if g, err := loadGuestManifest(s.agentBinaryDir); err == nil {
+		resp.Guest = &g
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handlePortalAgentBinaryDownload(w http.ResponseWriter, r *http.Request) {
@@ -251,12 +257,18 @@ func (s *Server) handlePortalAgentBinaryDownload(w http.ResponseWriter, r *http.
 	if _, ok := s.requireWebScope(w, r, scopeGatewayUse); !ok {
 		return
 	}
+	target := strings.TrimPrefix(r.URL.Path, "/api/portal/agent-binaries/")
+	// A guest bundle is served from guest/ by its manifest, before (and independent
+	// of) the agent manifest, so it is never looked up as an agent target.
+	if filename, ok := strings.CutPrefix(target, guestBundlePrefix); ok {
+		s.serveGuestBundle(w, r, filename)
+		return
+	}
 	m, err := loadAgentManifest(s.agentBinaryDir)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, apierror.Response(codeAgentBinariesUnavailable, msgNoAgentBinariesAvailable, ""))
 		return
 	}
-	target := strings.TrimPrefix(r.URL.Path, "/api/portal/agent-binaries/")
 	s.serveAgentBinary(w, r, m, target)
 }
 

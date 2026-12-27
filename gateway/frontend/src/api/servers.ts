@@ -303,6 +303,14 @@ export type AgentBinaryEntry = {
   size: number;
   sha256: string;
 };
+// The VM guest bundle the agent-builder built in the same run as the agents; the
+// Linux agents accept only this bundle.
+export type GuestBundleEntry = {
+  arch: string;
+  filename: string;
+  size: number;
+  sha256: string;
+};
 export type AgentBinaries = {
   agent_version: string;
   go_version: string;
@@ -310,6 +318,8 @@ export type AgentBinaries = {
   binaries: AgentBinaryEntry[];
   netbird_agent_download_only: boolean;
   agent_download_base: string;
+  // Absent when no guest bundle was built.
+  guest?: { version: string; built_at: string; bundles: GuestBundleEntry[] };
 };
 
 export type ConnectBinaries = {
@@ -992,6 +1002,11 @@ export function serversApi(fetcher: Fetcher) {
     agentBinaries: () => request<AgentBinaries>(fetcher, '/api/portal/agent-binaries'),
     downloadAgentBinary: (target: string) =>
       downloadPortalBlob(fetcher, `/api/portal/agent-binaries/${encodeURIComponent(target)}`),
+    downloadGuestBundle: (filename: string) =>
+      downloadPortalBlob(
+        fetcher,
+        `/api/portal/agent-binaries/guest/${encodeURIComponent(filename)}`,
+      ),
     connectBinaries: () => request<ConnectBinaries>(fetcher, '/api/portal/connect-binaries'),
     downloadConnectBinary: (target: string) =>
       downloadPortalBlob(fetcher, `/api/portal/connect-binaries/${encodeURIComponent(target)}`),

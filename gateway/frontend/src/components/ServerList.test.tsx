@@ -350,6 +350,7 @@ function baseServerListApi(): ServerListApi {
     deleteServer: vi.fn(async () => ({ ok: true })),
     dismissGpuVendorNote: vi.fn(async () => undefined),
     downloadAgentBinary: vi.fn(async () => new Blob()),
+    downloadGuestBundle: vi.fn(async () => new Blob()),
     generateAgentToken: vi.fn(async () => ({
       secret: '',
       token: {

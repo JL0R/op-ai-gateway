@@ -28,6 +28,18 @@ RUN npm run package -- --out op-ai-gateway.vsix \
  && cp op-ai-gateway.vsix /vsix/op-ai-gateway.vsix \
  && node -p "require('./package.json').version" > /vsix/version
 
+# The VM guest bundle's upstream inputs, fetched at IMAGE build time from the pinned
+# sources in server-agent/guest/*.lock (the Alpine linux-virt kernel package and the
+# e2fsprogs tarball, each refused unless its sha256 matches) with a static mke2fs
+# cross-built from e2fsprogs for both architectures. build-agents.sh bundles them at
+# container start, which stays offline like the module cache. The repo ships none of
+# these GPL binaries; e2fsprogs.lock pins this same image (CI checks they agree).
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS guest
+RUN apk add --no-cache zig make binutils
+COPY server-agent/guest/ /guest-src/
+RUN sh /guest-src/fetch.sh amd64 /guest-inputs/amd64 \
+ && sh /guest-src/fetch.sh arm64 /guest-inputs/arm64
+
 FROM golang:1.26.5
 WORKDIR /src
 # Dependency layer cached separately from the source. NOTE: no BuildKit cache
@@ -45,7 +57,8 @@ COPY gateway-connect/go.mod gateway-connect/go.sum ./
 RUN go mod download
 COPY gateway-connect/ ./
 COPY --from=vsix /vsix/ /vsix/
+COPY --from=guest /guest-inputs/ /guest-inputs/
 COPY gateway/deploy/build-agents.sh /usr/local/bin/build-agents.sh
 RUN chmod +x /usr/local/bin/build-agents.sh
-ENV AGENT_SRC_DIR=/src CONNECT_SRC_DIR=/src-connect AGENT_OUT_DIR=/agents VSIX_DIR=/vsix
+ENV AGENT_SRC_DIR=/src CONNECT_SRC_DIR=/src-connect AGENT_OUT_DIR=/agents VSIX_DIR=/vsix GUEST_INPUTS_DIR=/guest-inputs
 ENTRYPOINT ["/usr/local/bin/build-agents.sh"]
