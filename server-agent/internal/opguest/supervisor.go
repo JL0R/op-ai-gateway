@@ -125,14 +125,35 @@ func (g *Guest) resolve(cfg vmproto.StartConfig) error {
 	if err != nil {
 		return &codeError{"user_unknown", err}
 	}
+	home, err := homeDir(root, cred.UID)
+	if err != nil {
+		return &codeError{"user_unknown", err}
+	}
 	dir := cfg.WorkingDir
 	if dir == "" {
 		dir = "/"
 	}
+	if err := makeWorkdir(root, dir); err != nil {
+		return &codeError{"start_failed", err}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.env, g.dir, g.cred, g.ready = MergeEnv(img, cfg.Env), dir, cred, true
+	g.env, g.dir, g.cred, g.ready = withHome(MergeEnv(img, cfg.Env), home), dir, cred, true
 	return nil
+}
+
+// makeWorkdir creates a missing working dir inside root, root-owned with
+// mode 0755, as Docker does when it creates a container. A root of "" (a
+// guest without a root filesystem, as in tests) has nothing to create.
+func makeWorkdir(root, dir string) error {
+	if root == "" {
+		return nil
+	}
+	p, err := scopedPath(root, dir)
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(p, 0o755)
 }
 
 // launchLocked starts a run of cfg and its output pumps. The caller holds

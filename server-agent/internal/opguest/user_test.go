@@ -76,3 +76,16 @@ func TestResolveUserStaysInRoot(t *testing.T) {
 		t.Fatal("followed /etc/passwd out of the root")
 	}
 }
+
+func TestHomeDir(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "etc/passwd", "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1001::/home/app:/bin/sh\nnohome:x:7:7::\nshort:x:8:8\n")
+	for uid, want := range map[uint32]string{0: "/root", 1000: "/home/app", 7: "/", 8: "/", 4242: "/"} {
+		if got, err := homeDir(root, uid); err != nil || got != want {
+			t.Errorf("homeDir(%d) = %q, %v, want %q", uid, got, err, want)
+		}
+	}
+	if got, err := homeDir("", 0); err != nil || got != "/" {
+		t.Errorf("homeDir without a root = %q, %v", got, err)
+	}
+}

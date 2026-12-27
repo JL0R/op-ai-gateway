@@ -1376,6 +1376,14 @@ needs with their dependencies: virtio PCI, block and net, the vsock transport, v
   each virtiofs share at its target resolved inside the root, writes `resolv.conf`, configures `eth0`, and
   runs the workload chrooted in its own process group as the image's user, with the image's entrypoint,
   command (or the definition's args), working directory and environment plus the definition's.
+- **Docker parity of the run environment.** As under Docker, `HOME` is set from the run user's
+  `/etc/passwd` entry (`/` without one) when neither the image nor the definition sets it, and a missing
+  working directory is created (root-owned, `0755`). The guest's hostname is the fixed `op-workload` (the
+  start config carries no instance id; Docker uses the container id), and an image without its own
+  `/etc/hosts` gets one with `localhost` and that hostname on `127.0.0.1`, written into the writable layer.
+  The hostname maps to loopback, not to `10.0.2.15`, because the agent reaches the workload through the
+  guest's loopback ([§14.5](#145-starting-an-instance)). The guest's control and data ports accept only the
+  host (vsock CID 2).
 
 ### 14.5 Starting an instance
 

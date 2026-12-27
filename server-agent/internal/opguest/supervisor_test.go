@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"op-ai-server-agent/internal/vmproto"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -36,8 +38,13 @@ func TestStartRunsWorkloadAndReportsExit(t *testing.T) {
 	if strings.Join(p.argv, " ") != "/bin/app serve" || p.dir != "/srv" || p.stdio {
 		t.Fatalf("proc argv %q dir %q stdio %v", p.argv, p.dir, p.stdio)
 	}
-	if got := strings.Join(p.env, ","); got != "PATH=/img/bin,IMG=2,A=1" {
+	// HOME comes from the run user's passwd entry, as runc sets it.
+	if got := strings.Join(p.env, ","); got != "PATH=/img/bin,IMG=2,A=1,HOME=/home/app" {
 		t.Fatalf("env = %s", got)
+	}
+	// A missing working dir is created, as Docker does at create time.
+	if fi, err := os.Stat(filepath.Join(root, "srv")); err != nil || !fi.IsDir() {
+		t.Fatalf("working dir /srv not created: %v", err)
 	}
 	if p.cred.UID != 1000 || p.cred.GID != 1000 || fmt.Sprint(p.cred.Groups) != "[44]" {
 		t.Fatalf("cred = %+v", p.cred)
@@ -216,4 +223,71 @@ func TestExecBeforeStartRefused(t *testing.T) {
 	c := tg.hello(t)
 	send(t, c, vmproto.Msg{Type: "exec", Exec: &vmproto.Exec{ID: "ex", Argv: []string{"/bin/true"}}})
 	wantError(t, c, "not_started")
+}
+
+// TestStartHomeAndWorkdir pins the Docker/runc parity of the run env and
+// dir: an image or start-config HOME wins, a uid without a passwd entry gets
+// HOME=/, and a working dir that cannot be created is refused before any
+// start.
+func TestStartHomeAndWorkdir(t *testing.T) {
+	cases := []struct {
+		name    string
+		image   string
+		cfg     vmproto.StartConfig
+		wantEnv string
+	}{
+		{"image sets HOME", `{"config":{"Env":["HOME=/data"]}}`,
+			vmproto.StartConfig{Argv: []string{"/bin/app"}, User: "app"}, "HOME=/data," + defaultPath},
+		{"start sets HOME", `{"config":{}}`,
+			vmproto.StartConfig{Argv: []string{"/bin/app"}, User: "app", Env: []string{"HOME=/x"}}, "HOME=/x," + defaultPath},
+		{"uid without passwd entry", `{"config":{}}`,
+			vmproto.StartConfig{Argv: []string{"/bin/app"}, User: "4242"}, defaultPath + ",HOME=/"},
+		{"root", `{"config":{}}`,
+			vmproto.StartConfig{Argv: []string{"/bin/app"}}, defaultPath + ",HOME=/root"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, root, "etc/passwd", "root:x:0:0::/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\n")
+			writeFile(t, root, ".op/config.json", tc.image)
+			tg := startGuest(t, func(o *GuestOptions) {
+				o.setup = func(vmproto.StartConfig) (string, error) { return root, nil }
+			})
+			c := tg.hello(t)
+			p := tg.start(t, c, tc.cfg)
+			if got := strings.Join(p.env, ","); got != tc.wantEnv {
+				t.Fatalf("env = %s, want %s", got, tc.wantEnv)
+			}
+		})
+	}
+
+	t.Run("working dir blocked by a file", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, "srv", "a file, not a dir")
+		tg := startGuest(t, func(o *GuestOptions) {
+			o.setup = func(vmproto.StartConfig) (string, error) { return root, nil }
+		})
+		c := tg.hello(t)
+		send(t, c, vmproto.Msg{Type: "start", Start: &vmproto.StartConfig{Argv: []string{"/bin/app"}, WorkingDir: "/srv/app"}})
+		wantError(t, c, "start_failed")
+		tg.starter.noneStarted(t)
+	})
+
+	t.Run("working dir through a symlink stays in root", func(t *testing.T) {
+		root, outside := t.TempDir(), t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(root, "srv")); err != nil {
+			t.Fatal(err)
+		}
+		tg := startGuest(t, func(o *GuestOptions) {
+			o.setup = func(vmproto.StartConfig) (string, error) { return root, nil }
+		})
+		c := tg.hello(t)
+		tg.start(t, c, vmproto.StartConfig{Argv: []string{"/bin/app"}, WorkingDir: "/srv/app"})
+		if _, err := os.Stat(filepath.Join(outside, "app")); err == nil {
+			t.Fatal("working dir created outside root")
+		}
+		if fi, err := os.Stat(filepath.Join(root, outside, "app")); err != nil || !fi.IsDir() {
+			t.Fatalf("working dir not created at the scoped path: %v", err)
+		}
+	})
 }

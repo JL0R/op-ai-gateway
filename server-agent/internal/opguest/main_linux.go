@@ -62,6 +62,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("listen data port: %w", err)
 	}
+	ctl, data = hostOnly(ctl), hostOnly(data)
 
 	o := GuestOptions{Starter: &execStarter{reaper: r, root: newRoot}}
 	switch mode {
@@ -96,7 +97,8 @@ func modeOf(cmdline string) (string, error) {
 }
 
 // setupRun prepares the run-mode root for the first start: the overlay,
-// the shares, the system mounts, resolv.conf and the network.
+// the shares, the system mounts, resolv.conf, the hostname, /etc/hosts when
+// the image has none, and the network.
 func setupRun(cfg vmproto.StartConfig) (string, error) {
 	if err := setupRoot(cfg); err != nil {
 		return "", err
@@ -105,6 +107,12 @@ func setupRun(cfg vmproto.StartConfig) (string, error) {
 		if err := writeResolvConf(newRoot, cfg.Net.DNS); err != nil {
 			return "", err
 		}
+	}
+	if err := unix.Sethostname([]byte(guestHostname)); err != nil {
+		return "", fmt.Errorf("sethostname: %w", err)
+	}
+	if err := writeHostsIfMissing(newRoot, guestHostname); err != nil {
+		return "", err
 	}
 	if err := configureNet(cfg.Net); err != nil {
 		return "", err

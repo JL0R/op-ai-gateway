@@ -43,6 +43,16 @@ func MergeEnv(image, start []string) []string {
 	return out
 }
 
+// withHome appends HOME=home when env has no HOME, as runc does.
+func withHome(env []string, home string) []string {
+	for _, e := range env {
+		if envKey(e) == "HOME" {
+			return env
+		}
+	}
+	return append(env, "HOME="+home)
+}
+
 func envKey(e string) string {
 	k, _, _ := strings.Cut(e, "=")
 	return k
@@ -52,6 +62,35 @@ func envKey(e string) string {
 // forwards to the host's (--dns-forward).
 func ResolvConf(dns string) []byte {
 	return []byte("nameserver " + dns + "\n")
+}
+
+// guestHostname is the hostname of every workload VM. The start config
+// carries no instance id, and a fixed name keeps the guest free of host
+// detail; Docker uses the container id instead.
+const guestHostname = "op-workload"
+
+// HostsFile is the /etc/hosts a guest gets when the image has none. The
+// hostname maps to loopback, not to the guest address: the agent reaches the
+// workload through 127.0.0.1 inside the guest, so a workload that binds to
+// its own hostname stays reachable.
+func HostsFile(hostname string) []byte {
+	return []byte("127.0.0.1\tlocalhost " + hostname + "\n::1\tlocalhost ip6-localhost ip6-loopback\n")
+}
+
+// writeHostsIfMissing writes HostsFile into the writable root, resolved
+// inside it, unless the image brings its own /etc/hosts.
+func writeHostsIfMissing(root, hostname string) error {
+	p, err := scopedPath(root, "etc/hosts")
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, HostsFile(hostname), 0o644)
 }
 
 // imageEnv reads the image's Env from <root>/.op/config.json, the OCI image

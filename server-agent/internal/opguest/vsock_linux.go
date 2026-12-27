@@ -20,6 +20,9 @@ type vsockAddr struct{ cid, port uint32 }
 
 func (vsockAddr) Network() string { return "vsock" }
 
+// CID is the peer's context id; hostOnly checks it.
+func (a vsockAddr) CID() uint32 { return a.cid }
+
 func (a vsockAddr) String() string {
 	return strconv.FormatUint(uint64(a.cid), 10) + ":" + strconv.FormatUint(uint64(a.port), 10)
 }

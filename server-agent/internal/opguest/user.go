@@ -23,6 +23,7 @@ type Cred struct {
 type passwdEntry struct {
 	name     string
 	uid, gid uint32
+	home     string
 }
 
 type groupEntry struct {
@@ -93,6 +94,24 @@ func ResolveUser(root, user string) (Cred, error) {
 	return cred, nil
 }
 
+// homeDir is the home of uid from <root>/etc/passwd, or "/" when it has no
+// entry or an empty home: the HOME runc gives a process whose env lacks one.
+func homeDir(root string, uid uint32) (string, error) {
+	passwd, err := readPasswd(root)
+	if err != nil {
+		return "", err
+	}
+	for _, p := range passwd {
+		if p.uid == uid {
+			if p.home != "" {
+				return p.home, nil
+			}
+			break
+		}
+	}
+	return "/", nil
+}
+
 func resolveGroup(root, arg string) (uint32, error) {
 	if gid, ok := parseID(arg); ok {
 		return gid, nil
@@ -128,7 +147,11 @@ func readPasswd(root string) ([]passwdEntry, error) {
 		uid, ok1 := parseID(f[2])
 		gid, ok2 := parseID(f[3])
 		if ok1 && ok2 {
-			out = append(out, passwdEntry{name: f[0], uid: uid, gid: gid})
+			e := passwdEntry{name: f[0], uid: uid, gid: gid}
+			if len(f) > 5 {
+				e.home = f[5]
+			}
+			out = append(out, e)
 		}
 	})
 	return out, err
