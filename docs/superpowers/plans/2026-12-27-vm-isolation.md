@@ -1101,7 +1101,7 @@ func (h Hashes) LDFlag() string                                 // "<k>:<i>:<m>"
   - `docs/architecture/reference/api-surface.md` and `docs/architecture/reference/openapi.yaml`: the new endpoint and the new DTO and document fields.
   - `docs/architecture/12-glossary.md`: VM isolation, isolation policy, guest bundle, op-guest, preparation VM.
   - `docs/architecture/11-risks-and-technical-debt.md`: no hardware run yet (an issue like #562), host LAN reachability parity and egress (#528) also for VMs, the guest kernel patch cadence (pinned, so it must be bumped), and fractional CPU not enforced.
-  - `docs/architecture/cross-cutting/licensing.md`: the GPL-2.0 kernel and mke2fs ship as separate programs in the guest archive (aggregation), with the source offer.
+  - `docs/architecture/cross-cutting/licensing.md`: the guest bundle is built on the operator's side from pinned upstream sources (Task 18); the repo ships no GPL binary, and `SOURCES` names the upstream source packages.
   - `docs/implementation-status.md`.
 
 - [ ] **Step 1: Write the docs.** Each statement must match the code merged in Tasks 1–19 (names, values, reason codes).
