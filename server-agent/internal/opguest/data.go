@@ -199,27 +199,33 @@ func (g *Guest) attachStdio(c net.Conn, br *bufio.Reader) {
 		_ = c.Close()
 		return
 	}
-	connDone := make(chan struct{})
+	connDone := make(chan struct{}) // the connection's read side ended
+	stop := make(chan struct{})     // the attachment is over
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		defer close(connDone)
-		s.feedStdin(br)
+		s.feedStdin(br, stop)
 	})
 	g.pumpStdout(s, c, connDone)
 	_ = c.Close()
+	close(stop)
 	wg.Wait()
 }
 
 // feedStdin passes what the connection sends on to stdin until the
 // connection ends (its EOF ends the attachment, as closing a Docker attach
-// does).
-func (s *stdioSession) feedStdin(r io.Reader) {
+// does) or the attachment stops. Input still waiting for a workload that
+// does not read stdin is then discarded, so a gone client never holds the
+// attachment.
+func (s *stdioSession) feedStdin(r io.Reader, stop <-chan struct{}) {
 	buf := make([]byte, stdioChunk)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
 			select {
 			case s.inCh <- bytes.Clone(buf[:n]):
+			case <-stop:
+				return
 			case <-s.retired:
 				return
 			}

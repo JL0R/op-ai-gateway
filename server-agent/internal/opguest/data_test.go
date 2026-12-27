@@ -11,6 +11,7 @@ import (
 	"net"
 	"op-ai-server-agent/internal/vmproto"
 	"testing"
+	"time"
 )
 
 func dataConn(t *testing.T, tg *testGuest, target vmproto.Target) (net.Conn, *bufio.Reader, error) {
@@ -37,7 +38,11 @@ func (tg *testGuest) waitStdioFree(t *testing.T) {
 	tg.g.mu.Lock()
 	free := tg.g.wl.stdio.free
 	tg.g.mu.Unlock()
-	<-free
+	select {
+	case <-free:
+	case <-time.After(ioDeadline):
+		t.Fatal("stdio attachment never released")
+	}
 }
 
 func TestDataStdioOneAtATime(t *testing.T) {
@@ -131,6 +136,60 @@ func TestStdoutKeptAcrossDataConns(t *testing.T) {
 	if b, err := br2.ReadByte(); err != nil || b != 'b' {
 		t.Fatalf("second conn read %q, %v", b, err)
 	}
+}
+
+// TestStdioReleasedWhileStdinBlocked: a client leaves while input it sent
+// is queued for a workload that is not reading stdin, but is writing
+// stdout. The attachment must still be released, and a new client must
+// get the stdio stream.
+func TestStdioReleasedWhileStdinBlocked(t *testing.T) {
+	tg := startGuest(t, nil)
+	c := tg.hello(t)
+	p := tg.start(t, c, vmproto.StartConfig{Argv: []string{"/bin/mcp"}, Stdio: true})
+	dc, _, err := dataConn(t, tg, vmproto.Target{Kind: "stdio"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAll(t, dc, "request-1\n")
+	// One byte read proves the first request is in the guest's stdin
+	// writer, which now blocks on the rest of it: the workload reads no
+	// more.
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(p.stdinR, one); err != nil {
+		t.Fatal(err)
+	}
+	// The second request can only wait for the stdin writer.
+	writeAll(t, dc, "request-2\n")
+	_ = dc.Close()
+
+	// The workload keeps answering; its stdout writes fail on the gone
+	// client sooner or later.
+	stopWriting := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			select {
+			case <-stopWriting:
+				return
+			default:
+			}
+			if _, err := io.WriteString(p.outW, "response\n"); err != nil {
+				return
+			}
+		}
+	}()
+	tg.waitStdioFree(t)
+	_, br, err := dataConn(t, tg, vmproto.Target{Kind: "stdio"})
+	if err != nil {
+		t.Fatalf("re-attach: %v", err)
+	}
+	close(stopWriting)
+	if _, err := br.ReadString('\n'); err != nil {
+		t.Fatalf("re-attached stdout: %v", err)
+	}
+	p.exit(0, "")
+	<-writerDone
 }
 
 func TestDataTCPDialsGuestLoopback(t *testing.T) {
