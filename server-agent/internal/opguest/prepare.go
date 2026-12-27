@@ -73,7 +73,7 @@ func writeConfig(root string, cfg json.RawMessage) error {
 // size, so only same-size files are compared for identity.
 func bytesUsed(root string) (int64, error) {
 	var total int64
-	seen := map[int64][]fs.FileInfo{}
+	seen := hardLinks{}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -86,16 +86,27 @@ func bytesUsed(root string) (int64, error) {
 			return err
 		}
 		size := fi.Size()
-		if d.Type().IsRegular() && size > 0 {
-			for _, other := range seen[size] {
-				if os.SameFile(fi, other) {
-					return nil
-				}
-			}
-			seen[size] = append(seen[size], fi)
+		if d.Type().IsRegular() && size > 0 && seen.counted(fi) {
+			return nil
 		}
 		total += size
 		return nil
 	})
 	return total, err
+}
+
+// hardLinks are the non-empty regular files counted so far, by size.
+type hardLinks map[int64][]fs.FileInfo
+
+// counted reports whether fi is a hard link of a file counted already;
+// otherwise fi is recorded as counted.
+func (h hardLinks) counted(fi fs.FileInfo) bool {
+	size := fi.Size()
+	for _, other := range h[size] {
+		if os.SameFile(fi, other) {
+			return true
+		}
+	}
+	h[size] = append(h[size], fi)
+	return false
 }

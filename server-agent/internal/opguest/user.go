@@ -50,28 +50,15 @@ func ResolveUser(root, user string) (Cred, error) {
 	if err != nil {
 		return Cred{}, err
 	}
-	var cred Cred
-	name := ""
-	if uid, ok := parseID(userArg); ok {
-		cred.UID = uid
-		for _, p := range passwd {
-			if p.uid == uid {
-				cred.GID, name = p.gid, p.name
-				break
-			}
-		}
-	} else {
-		i := slices.IndexFunc(passwd, func(p passwdEntry) bool { return p.name == userArg })
-		if i < 0 {
-			return Cred{}, fmt.Errorf("opguest: user %q not found", userArg)
-		}
-		cred.UID, cred.GID, name = passwd[i].uid, passwd[i].gid, passwd[i].name
+	cred, name, err := lookupUser(passwd, userArg)
+	if err != nil {
+		return Cred{}, err
 	}
 
-	if hasGroup && groupArg == "" {
-		return Cred{}, errors.New("opguest: empty group")
-	}
 	if hasGroup {
+		if groupArg == "" {
+			return Cred{}, errors.New("opguest: empty group")
+		}
 		gid, err := resolveGroup(root, groupArg)
 		if err != nil {
 			return Cred{}, err
@@ -82,16 +69,48 @@ func ResolveUser(root, user string) (Cred, error) {
 	if name == "" {
 		return cred, nil
 	}
-	groups, err := readGroup(root)
+	cred.Groups, err = memberGroups(root, name)
 	if err != nil {
 		return Cred{}, err
 	}
+	return cred, nil
+}
+
+// lookupUser maps userArg (a uid or a user name) to its uid and passwd gid,
+// and the passwd name ("" for a numeric uid not in passwd, which gets gid
+// 0). A user name not in passwd fails.
+func lookupUser(passwd []passwdEntry, userArg string) (Cred, string, error) {
+	if uid, ok := parseID(userArg); ok {
+		cred := Cred{UID: uid}
+		for _, p := range passwd {
+			if p.uid == uid {
+				cred.GID = p.gid
+				return cred, p.name, nil
+			}
+		}
+		return cred, "", nil
+	}
+	i := slices.IndexFunc(passwd, func(p passwdEntry) bool { return p.name == userArg })
+	if i < 0 {
+		return Cred{}, "", fmt.Errorf("opguest: user %q not found", userArg)
+	}
+	return Cred{UID: passwd[i].uid, GID: passwd[i].gid}, passwd[i].name, nil
+}
+
+// memberGroups is the gids of the groups in <root>/etc/group that list
+// name as a member, each once, in file order.
+func memberGroups(root, name string) ([]uint32, error) {
+	groups, err := readGroup(root)
+	if err != nil {
+		return nil, err
+	}
+	var gids []uint32
 	for _, g := range groups {
-		if slices.Contains(g.members, name) && !slices.Contains(cred.Groups, g.gid) {
-			cred.Groups = append(cred.Groups, g.gid)
+		if slices.Contains(g.members, name) && !slices.Contains(gids, g.gid) {
+			gids = append(gids, g.gid)
 		}
 	}
-	return cred, nil
+	return gids, nil
 }
 
 // homeDir is the home of uid from <root>/etc/passwd, or "/" when it has no

@@ -212,35 +212,11 @@ func (s *execStarter) Start(argv, env []string, dir string, cred Cred, stdio boo
 	if dir == "" {
 		dir = "/" // never leave the cwd outside the chroot
 	}
-	var files [3]*os.File
-	var mine []*os.File // the parent's ends
-	var theirs []*os.File
-	defer func() {
-		for _, f := range theirs {
-			_ = f.Close()
-		}
-	}()
-	if stdio {
-		r, w, err := os.Pipe()
-		if err != nil {
-			return nil, err
-		}
-		files[0], mine, theirs = r, append(mine, w), append(theirs, r)
-	} else {
-		null, err := os.Open(os.DevNull)
-		if err != nil {
-			return nil, err
-		}
-		files[0], theirs = null, append(theirs, null)
+	files, mine, theirs, err := openStdio(stdio)
+	if err != nil {
+		return nil, err
 	}
-	for i := 1; i <= 2; i++ {
-		r, w, err := os.Pipe()
-		if err != nil {
-			closeAll(mine)
-			return nil, err
-		}
-		files[i], mine, theirs = w, append(mine, r), append(theirs, w)
-	}
+	defer closeAll(theirs)
 	attr := &syscall.ProcAttr{
 		Dir:   dir,
 		Env:   env,
@@ -267,6 +243,41 @@ func (s *execStarter) Start(argv, env []string, dir string, cred Cred, stdio boo
 	}
 	p.stdout, p.stderr = mine[0], mine[1]
 	return p, nil
+}
+
+// openStdio opens the child's standard files: files are the child's ends
+// (stdin a pipe when stdio is set, else /dev/null; stdout and stderr
+// pipes), mine the parent's ends (stdin's writer when stdio is set, then
+// the stdout and stderr readers), theirs the child's ends to close once it
+// started. On an error every file opened so far is closed.
+func openStdio(stdio bool) (files [3]*os.File, mine, theirs []*os.File, err error) {
+	defer func() {
+		if err != nil {
+			closeAll(mine)
+			closeAll(theirs)
+		}
+	}()
+	if stdio {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return files, nil, nil, err
+		}
+		files[0], mine, theirs = r, append(mine, w), append(theirs, r)
+	} else {
+		null, err := os.Open(os.DevNull)
+		if err != nil {
+			return files, nil, nil, err
+		}
+		files[0], theirs = null, append(theirs, null)
+	}
+	for i := 1; i <= 2; i++ {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return files, mine, theirs, err
+		}
+		files[i], mine, theirs = w, append(mine, r), append(theirs, w)
+	}
+	return files, mine, theirs, nil
 }
 
 func closeAll(fs []*os.File) {

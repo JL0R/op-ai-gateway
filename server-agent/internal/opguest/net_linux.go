@@ -165,25 +165,41 @@ func (c *netlinkConn) request(typ, flags uint16, body []byte) error {
 		if err != nil {
 			return err
 		}
-		for b := buf[:n]; len(b) >= unix.SizeofNlMsghdr; {
-			l := int(ne.Uint32(b[0:]))
-			if l < unix.SizeofNlMsghdr || l > len(b) {
-				return errors.New("netlink: malformed reply")
-			}
-			if ne.Uint16(b[4:]) == unix.NLMSG_ERROR && ne.Uint32(b[8:]) == c.seq {
-				if l < unix.SizeofNlMsghdr+4 {
-					return errors.New("netlink: short error reply")
-				}
-				if errno := int32(ne.Uint32(b[unix.SizeofNlMsghdr:])); errno != 0 {
-					return unix.Errno(-errno)
-				}
-				return nil
-			}
-			adv := (l + 3) &^ 3
-			if adv >= len(b) {
-				break
-			}
-			b = b[adv:]
+		if done, err := scanAck(buf[:n], c.seq); done {
+			return err
 		}
 	}
+}
+
+// scanAck looks through one received buffer for the kernel's ack of
+// request seq. done is true once the ack is found (err is the request's
+// result then) or the buffer is malformed; false means keep reading.
+func scanAck(b []byte, seq uint32) (done bool, err error) {
+	for len(b) >= unix.SizeofNlMsghdr {
+		l := int(ne.Uint32(b[0:]))
+		if l < unix.SizeofNlMsghdr || l > len(b) {
+			return true, errors.New("netlink: malformed reply")
+		}
+		if ne.Uint16(b[4:]) == unix.NLMSG_ERROR && ne.Uint32(b[8:]) == seq {
+			return true, ackResult(b, l)
+		}
+		adv := (l + 3) &^ 3
+		if adv >= len(b) {
+			break
+		}
+		b = b[adv:]
+	}
+	return false, nil
+}
+
+// ackResult is the result an NLMSG_ERROR message of length l carries: nil
+// for an ack (errno 0), else the errno.
+func ackResult(b []byte, l int) error {
+	if l < unix.SizeofNlMsghdr+4 {
+		return errors.New("netlink: short error reply")
+	}
+	if errno := int32(ne.Uint32(b[unix.SizeofNlMsghdr:])); errno != 0 {
+		return unix.Errno(-errno)
+	}
+	return nil
 }

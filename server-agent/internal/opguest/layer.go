@@ -101,10 +101,16 @@ func ApplyLayer(root string, r io.Reader, mediaType string, ops FSOps) error {
 	return a.finishDirs()
 }
 
+// keepOpen is the release func of an uncompressed layer.
+func keepOpen() {
+	// Nothing to release: the layer is read straight from the caller's
+	// reader, which the caller closes.
+}
+
 func decompress(r io.Reader, mediaType string) (io.Reader, func(), error) {
 	switch mediaType {
 	case mediaTypeOCILayer:
-		return r, func() {}, nil
+		return r, keepOpen, nil
 	case mediaTypeOCILayerGzip, mediaTypeDockerLayerGzip:
 		zr, err := gzip.NewReader(r)
 		if err != nil {
