@@ -47,6 +47,7 @@ import (
 	// module (internal/agent/agent.go uses runtime.GOOS/runtime.GOARCH too).
 	runtimectl "op-ai-server-agent/internal/runtime"
 	"op-ai-server-agent/internal/trust"
+	"op-ai-server-agent/internal/vmguest"
 	"os"
 	"os/signal"
 	"strings"
@@ -129,7 +130,11 @@ func main() {
 	// deps.Workload stays a genuine nil interface otherwise (no block on the
 	// wire).
 	var workloadProber *workload.Prober
+	var guestChecker *vmguest.Checker
 	if cfg.WorkloadConfigured() {
+		// The guest bundle check: hashed once per file change, shared by the
+		// probe (the vm kind's reason) and the vm backend (the boot paths).
+		guestChecker = vmguest.NewChecker(cfg.WorkloadVMGuestDir, agent.Version, goruntime.GOARCH)
 		workloadProber = workload.New(workload.Options{
 			AllowNative:  cfg.WorkloadAllowNative,
 			AllowDocker:  cfg.WorkloadAllowDocker,
@@ -138,6 +143,7 @@ func main() {
 			DockerSocket: workload.ResolveDockerSocket(cfg.WorkloadDockerSocket, os.Getenv),
 			GOOS:         goruntime.GOOS,
 			GOARCH:       goruntime.GOARCH,
+			GuestCheck:   func(context.Context) string { _, r := guestChecker.Check(); return r },
 		})
 		deps.Workload = workloadProber
 	}
@@ -642,7 +648,7 @@ func main() {
 	// workloadProber, which exists whenever the QEMU opt-in is set.
 	if cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU {
 		deps.WorkloadDocs = wlrt.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.WorkloadCachePath(), agentKey.Subkey(agentkey.PurposeWorkloadCache))
-		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS, trustStore.HTTPClient(0), workloadProber)
+		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS, trustStore.HTTPClient(0), workloadProber, guestChecker)
 		defer workloadRuntime.Close()
 		deps.WorkloadRuntime = newWorkloadRouterApplier(cfg, workloadRuntime)
 	}
