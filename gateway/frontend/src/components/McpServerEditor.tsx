@@ -44,9 +44,20 @@ const MIN_FETCH_KIB = 64;
 const MAX_FETCH_KIB = 20 * 1024;
 const DEFAULT_CALLS_PER_MINUTE = 30;
 const MAX_DOMAINS = 200;
-const ALL_KINDS: readonly McpServerKind[] = ['builtin_web_search', 'builtin_images', 'container'];
+const ALL_KINDS: readonly McpServerKind[] = [
+  'builtin_web_search',
+  'builtin_images',
+  'builtin_files',
+  'container',
+];
 // A holder of the workload right (not an admin) creates container servers only.
 const CONTAINER_ONLY: readonly McpServerKind[] = ['container'];
+
+// The approval a kind starts with (mcpconf.defaultApproval): containers and the
+// file tools ask, the other built-ins run without asking.
+function defaultApproval(kind: McpServerKind): string {
+  return kind === 'container' || kind === 'builtin_files' ? 'required' : 'auto';
+}
 
 const str = (s: Settings, key: string, def = ''): string =>
   typeof s[key] === 'string' ? (s[key] as string) : def;
@@ -210,9 +221,9 @@ export function McpServerEditor({
   const [name, setName] = useState(server?.name ?? '');
   const [description, setDescription] = useState(server?.description ?? '');
   const [enabled, setEnabled] = useState(server?.enabled ?? true);
-  // Container servers default to approval (the built-ins to auto).
+  // Container and files servers default to approval (the other built-ins to auto).
   const [approval, setApproval] = useState(
-    str(stored, 'approval', server?.kind === 'container' ? 'required' : 'auto'),
+    str(stored, 'approval', server ? defaultApproval(server.kind) : 'auto'),
   );
   // Container kind.
   const [container, setContainer] = useState(() => initialContainerDraft(server));
@@ -293,7 +304,9 @@ export function McpServerEditor({
     let kindSettings: Settings;
     if (isWebSearch) kindSettings = webSearchSettings(webSearch, stored);
     else if (isContainer) kindSettings = containerDraftSettings(container);
-    else kindSettings = imagesSettings(images);
+    else if (kind === 'builtin_images') kindSettings = imagesSettings(images);
+    // The files kind has only the common settings.
+    else kindSettings = {};
     return buildSettings(stored, callsPerMinute, approval, kindSettings);
   }
 
@@ -355,8 +368,8 @@ export function McpServerEditor({
           kind={kind}
           onKind={(next) => {
             setKind(next);
-            // The approval default follows the kind (container: required).
-            setApproval(next === 'container' ? 'required' : 'auto');
+            // The approval default follows the kind (container, files: required).
+            setApproval(defaultApproval(next));
           }}
           slug={slug}
           onSlug={setSlug}
@@ -551,6 +564,13 @@ function McpKindFields({
         containers={containers}
         creating={creating}
       />
+    );
+  }
+  if (kind === 'builtin_files') {
+    return (
+      <Typography variant="body2" color="text.secondary" data-testid="mcp-files-help">
+        {t.mcpFilesHelp}
+      </Typography>
     );
   }
   return <McpImagesFields t={t} draft={images} onChange={onImages} listing={listing} />;

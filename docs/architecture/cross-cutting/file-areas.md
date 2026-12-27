@@ -709,7 +709,9 @@ gateway's file service puts the caller into the context of each area-client call
 is `files.not_found` and a reader's write is `files.read_only`. Read tools run without asking; the write tools
 need approval until the user allows tools for the chat ([ADR-172](../09-architecture-decisions.md#adr-172--chat-tool-approval-is-set-per-server-with-a-per-chat-override-waiting-is-not-a-run)).
 The chat run puts the chat's id into the call; an agent's run token resolves the chat of its session (a session
-of another user or one that is gone is `files.not_found`); an external client has none.
+of another user or one that is gone is `files.not_found`); an external client has none. A chat gets the tools only
+once an admin has created a **Files** server on the portal's MCP servers page and linked it to the user's resource
+groups; switching the files module on shows the panel but grants no tools.
 
 | Limit | Value |
 |---|---|

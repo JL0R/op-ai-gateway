@@ -6472,7 +6472,7 @@ const de = {
   mirrorCopyContainerEnv: 'Umgebung kopieren',
   mcpServers: 'MCP-Server',
   mcpServersIntro:
-    'Eingebaute Werkzeuge (Websuche, Bilder) als MCP-Server bereitstellen. Wer in einer verknüpften Ressourcengruppe berechtigt ist, kann sie über den MCP-Endpunkt des Gateways nutzen.',
+    'Eingebaute Werkzeuge (Websuche, Bilder, Dateien) als MCP-Server bereitstellen. Wer in einer verknüpften Ressourcengruppe berechtigt ist, kann sie über den MCP-Endpunkt des Gateways nutzen.',
   mcpServersListTitle: 'MCP-Server-Liste',
   mcpServersEmpty: 'Noch keine MCP-Server angelegt.',
   mcpServerCreate: 'MCP-Server anlegen',
@@ -6495,6 +6495,9 @@ const de = {
   mcpServerNotesLabel: 'Hinweise',
   mcpKindWebSearch: 'Websuche',
   mcpKindImages: 'Bilder',
+  mcpKindFiles: 'Dateien',
+  mcpFilesHelp:
+    'Gibt dem Modell die Dateibereiche des Aufrufers, dieselben Ordner wie im Dateibereich des Chats (/me, /chat, Gruppen und Projekte). Lesen, auflisten und suchen laufen ohne Rückfrage; die Freigabe gilt für Schreiben, Bearbeiten, Anlegen, Verschieben und Löschen.',
   mcpKindContainer: 'Container',
   mcpContainerLabel: 'Container-Definition',
   mcpContainerHelp:
@@ -13196,7 +13199,7 @@ const en: PortalMessages = {
   mirrorCopyContainerEnv: 'Copy the environment',
   mcpServers: 'MCP servers',
   mcpServersIntro:
-    'Provide built-in tools (web search, images) as MCP servers. Whoever is provisioned in a linked resource group can use them through the gateway MCP endpoint.',
+    'Provide built-in tools (web search, images, files) as MCP servers. Whoever is provisioned in a linked resource group can use them through the gateway MCP endpoint.',
   mcpServersListTitle: 'MCP server list',
   mcpServersEmpty: 'No MCP servers yet.',
   mcpServerCreate: 'Create MCP server',
@@ -13219,6 +13222,9 @@ const en: PortalMessages = {
   mcpServerNotesLabel: 'Notes',
   mcpKindWebSearch: 'Web search',
   mcpKindImages: 'Images',
+  mcpKindFiles: 'Files',
+  mcpFilesHelp:
+    "Gives the model the caller's file areas, the same folders as the chat's file panel (/me, /chat, groups and projects). Reading, listing and searching never ask; the approval applies to writing, editing, creating, moving and deleting.",
   mcpKindContainer: 'Container',
   mcpContainerLabel: 'Container definition',
   mcpContainerHelp:
