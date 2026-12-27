@@ -61,8 +61,8 @@ func waitConnected(ctx context.Context, f *os.File, fd int) error {
 	if dl, ok := ctx.Deadline(); ok {
 		_ = f.SetWriteDeadline(dl)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = f.SetWriteDeadline(time.Unix(1, 0)) })
-	defer stop()
+	disarm := armCancel(ctx, f.SetWriteDeadline)
+	defer disarm()
 	rc, err := f.SyscallConn()
 	if err != nil {
 		return err
@@ -83,10 +83,13 @@ func waitConnected(ctx context.Context, f *os.File, fd int) error {
 		}
 		return true
 	})
+	// A cancel that raced the finished connect counts as cancelled: the
+	// callback may have left a past write deadline on the socket, and
+	// disarm waits for it, so the file is never returned half-poisoned.
+	if disarm() {
+		return ctx.Err()
+	}
 	if werr != nil {
-		if ce := ctx.Err(); ce != nil {
-			return ce
-		}
 		return werr
 	}
 	_ = f.SetWriteDeadline(time.Time{})

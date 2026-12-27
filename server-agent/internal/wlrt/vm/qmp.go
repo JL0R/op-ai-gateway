@@ -39,8 +39,8 @@ func DialQMP(ctx context.Context, path string) (*QMP, error) {
 		return nil, err
 	}
 	q := &QMP{conn: conn, r: bufio.NewReader(conn)}
-	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(pastDeadline()) })
-	defer stop()
+	disarm := armCancel(ctx, conn.SetDeadline)
+	defer disarm()
 	var greeting qmpMessage
 	if err := q.readMsg(&greeting); err != nil {
 		_ = conn.Close()
@@ -88,8 +88,8 @@ func (q *QMP) roundTripLocked(ctx context.Context, cmd string, args any) (json.R
 	} else {
 		_ = q.conn.SetDeadline(zeroTime())
 	}
-	stop := context.AfterFunc(ctx, func() { _ = q.conn.SetDeadline(pastDeadline()) })
-	defer stop()
+	disarm := armCancel(ctx, q.conn.SetDeadline)
+	defer disarm()
 	if _, err := q.conn.Write(append(data, '\n')); err != nil {
 		return nil, ctxErr(ctx, err)
 	}
@@ -125,5 +125,3 @@ func ctxErr(ctx context.Context, err error) error {
 }
 
 func zeroTime() (t time.Time) { return }
-
-func pastDeadline() time.Time { return time.Unix(1, 0) }

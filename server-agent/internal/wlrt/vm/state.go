@@ -99,7 +99,20 @@ func writeState(dir string, s InstanceState) error {
 		_ = os.Remove(tmp.Name())
 		return err
 	}
-	return nil
+	return syncDir(dir)
+}
+
+// syncDir fsyncs a directory so a rename into it survives a power loss.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
 }
 
 // readState loads <dir>/instance.json. A Format other than 1 yields

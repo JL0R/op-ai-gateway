@@ -92,3 +92,12 @@ func TestInstanceStateRoundTrip(t *testing.T) {
 		t.Fatalf("err=%v pids=%+v", err, got.PIDs)
 	}
 }
+
+func TestSyncDir(t *testing.T) {
+	if err := syncDir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncDir(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("missing dir must error")
+	}
+}
