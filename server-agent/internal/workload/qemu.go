@@ -9,11 +9,11 @@ import (
 )
 
 const (
-	kvmDevice       = "/dev/kvm"
-	vhostVsockDev   = "/dev/vhost-vsock"
-	libexecQEMUKVM  = "/usr/libexec/qemu-kvm"
-	minQEMUMajor    = 7
-	minQEMUMinor    = 2 // -netdev stream needs QEMU 7.2
+	kvmDevice      = "/dev/kvm"
+	vhostVsockDev  = "/dev/vhost-vsock"
+	libexecQEMUKVM = "/usr/libexec/qemu-kvm"
+	minQEMUMajor   = 7
+	minQEMUMinor   = 2 // -netdev stream needs QEMU 7.2
 )
 
 var (

@@ -283,7 +283,7 @@ type Runtime struct {
 	// meanwhile (gcVMImages).
 	vmGC      chan struct{}
 	vmGCAgain bool
-	applied       bool
+	applied   bool
 	// adopt is the Docker backend's startup phase (adopt or remove what an
 	// earlier agent left), vmAdopt the vm backend's (sweep): each gates only
 	// the starts on its own backend.

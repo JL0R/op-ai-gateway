@@ -76,9 +76,9 @@ type vmBackend struct{ b vmAPI }
 func NewVMBackend(b *vm.Backend) backend { return &vmBackend{b: b} }
 
 var (
-	_ backend   = (*vmBackend)(nil)
-	_ preparing = (*vmBackend)(nil)
-	_ closer    = (*vmBackend)(nil)
+	_ backend        = (*vmBackend)(nil)
+	_ preparing      = (*vmBackend)(nil)
+	_ closer         = (*vmBackend)(nil)
 	_ sweeper        = (*vmBackend)(nil)
 	_ imageCollector = (*vmBackend)(nil)
 )

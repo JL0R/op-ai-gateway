@@ -545,8 +545,8 @@ type startJob struct {
 	volumes        bool // the entry has volumes: its container is labelled labelVolumes
 	imageRemoval   <-chan struct{}
 	// imageGC is the vm backend's image collection in flight (gcVMImages).
-	imageGC <-chan struct{}
-	foreignSweep   <-chan struct{}
+	imageGC      <-chan struct{}
+	foreignSweep <-chan struct{}
 }
 
 // startPipeline (off the owner): sweep leftovers of this id (first on the
