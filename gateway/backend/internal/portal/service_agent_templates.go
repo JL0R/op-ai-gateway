@@ -83,9 +83,9 @@ var (
 // AgentTemplateInput is the create/update body of an agent template: the
 // template settings (spec 2) plus the fields of the agent container definition
 // it creates. Slug and Personal are read on create only. On update the
-// container fields ServerID (empty), Args, Env and RepoHosts (nil) and
-// RegistryAuth (nil) keep the stored value; every other field replaces it,
-// with the same defaults for a zero number as on create.
+// container fields ServerID and Isolation (empty), Args, Env and RepoHosts
+// (nil) and RegistryAuth (nil) keep the stored value; every other field
+// replaces it, with the same defaults for a zero number as on create.
 type AgentTemplateInput struct {
 	Slug                      string   `json:"slug"`
 	Personal                  bool     `json:"personal"`
@@ -123,6 +123,8 @@ type AgentTemplateInput struct {
 	CPUMillis             *int              `json:"cpu_millis"`
 	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
 	RegistryAuth          *string           `json:"registry_auth"`
+	// Isolation is container or vm (empty: container on create).
+	Isolation string `json:"isolation"`
 }
 
 // AgentTemplateContainerDTO is the container definition behind a template,
@@ -139,6 +141,10 @@ type AgentTemplateContainerDTO struct {
 	MemoryMB              int               `json:"memory_mb"`
 	CPUMillis             *int              `json:"cpu_millis"`
 	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
+	// Isolation is the definition's own setting, EffectiveIsolation what it
+	// runs with (vm on a vm-only server, a personal template's included).
+	Isolation          string `json:"isolation"`
+	EffectiveIsolation string `json:"effective_isolation"`
 }
 
 // AgentTemplateDTO is one agent template. State is the gateway-side effective
@@ -196,6 +202,7 @@ func (d AgentTemplateDTO) Input() AgentTemplateInput {
 	}
 	if c := d.Container; c != nil {
 		in.ServerID, in.Image, in.MemoryMB, in.CPUMillis, in.StartupTimeoutSeconds = c.ServerID, c.Image, c.MemoryMB, c.CPUMillis, c.StartupTimeoutSeconds
+		in.Isolation = c.Isolation
 	}
 	return in
 }
@@ -468,7 +475,7 @@ func (s *Service) agentTemplateState(ctx context.Context, c routing.WorkloadCont
 	if err != nil {
 		return "", "", err
 	}
-	state, reason, err = s.workloadContainerGatewayState(ctx, server, values, settingsOK)
+	state, reason, err = s.workloadContainerGatewayState(ctx, server, routing.EffectiveWorkloadIsolation(c, server), values, settingsOK)
 	if err != nil {
 		return "", "", err
 	}
@@ -516,7 +523,8 @@ func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate,
 	dto.Container = &AgentTemplateContainerDTO{
 		ServerID: c.ServerID, ServerName: server.Name, Image: c.Image, Args: append([]string{}, c.Args...), Env: env,
 		SecretNames: names, RegistryAuthSet: c.RegistryAuth != "", MemoryMB: c.MemoryMB, CPUMillis: c.CPUMillis,
-		StartupTimeoutSeconds: c.StartupTimeoutSeconds,
+		StartupTimeoutSeconds: c.StartupTimeoutSeconds, Isolation: routing.NormalizeWorkloadIsolation(c.Isolation),
+		EffectiveIsolation: routing.EffectiveWorkloadIsolation(c, server),
 	}
 	if groupIDs != nil {
 		dto.ResourceGroupIDs = groupIDs
@@ -569,7 +577,7 @@ func agentContainerRequest(slug, name string, in AgentTemplateInput, idleSeconds
 		Slug: slug, Name: name, ServerID: in.ServerID, Image: in.Image, Args: in.Args, Env: in.Env,
 		MemoryMB: in.MemoryMB, CPUMillis: in.CPUMillis, Mode: routing.WorkloadModeOnDemand,
 		IdleTimeoutSeconds: idleSeconds, StartupTimeoutSeconds: in.StartupTimeoutSeconds, RegistryAuth: in.RegistryAuth,
-		WorkloadType: routing.WorkloadTypeAgent,
+		WorkloadType: routing.WorkloadTypeAgent, Isolation: in.Isolation,
 	}
 }
 
@@ -620,7 +628,7 @@ func (s *Service) CreateAgentTemplate(ctx context.Context, principal auth.Token,
 		ID: "ctr_" + compactRandomHex(16), Slug: req.Slug, Name: req.Name, ServerID: server.ID, Image: req.Image,
 		Args: req.Args, Env: req.Env, MemoryMB: req.MemoryMB, CPUMillis: req.CPUMillis, Mode: req.Mode,
 		IdleTimeoutSeconds: req.IdleTimeoutSeconds, StartupTimeoutSeconds: req.StartupTimeoutSeconds, RegistryAuth: sealed,
-		WorkloadType: routing.WorkloadTypeAgent, CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
+		WorkloadType: routing.WorkloadTypeAgent, Isolation: req.Isolation, CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
 	}
 	if err := s.checkWorkloadDocumentBudget(ctx, server.ID, c, map[string]string{}); err != nil {
 		return AgentTemplateDTO{}, err
@@ -807,6 +815,7 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 	c.Name, c.ServerID, c.Image, c.Args, c.Env = t.Name, server.ID, req.Image, req.Args, req.Env
 	c.MemoryMB, c.CPUMillis, c.IdleTimeoutSeconds = req.MemoryMB, req.CPUMillis, req.IdleTimeoutSeconds
 	c.StartupTimeoutSeconds, c.RegistryAuth, c.UpdatedAt = req.StartupTimeoutSeconds, registry, s.clock().UTC()
+	c.Isolation = req.Isolation
 	if err := s.checkWorkloadDocumentBudget(ctx, server.ID, c, nil); err != nil {
 		return AgentTemplateDTO{}, err
 	}
@@ -848,6 +857,9 @@ func keepAgentTemplateFields(in *AgentTemplateInput, t routing.AgentTemplate, c 
 	}
 	if in.RepoHosts == nil {
 		in.RepoHosts = t.RepoHosts
+	}
+	if in.Isolation == "" {
+		in.Isolation = routing.NormalizeWorkloadIsolation(c.Isolation)
 	}
 }
 

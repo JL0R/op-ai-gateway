@@ -314,7 +314,7 @@ func TestWorkloadContainerGatewayState(t *testing.T) {
 				svc.agentFeatures = fakeAgentFeatures{}
 			}
 			svc.NoteWorkloadCaps(id, tt.caps)
-			state, reason, err := svc.workloadContainerGatewayState(ctx, srv, nil, false)
+			state, reason, err := svc.workloadContainerGatewayState(ctx, srv, routing.WorkloadIsolationContainer, nil, false)
 			if err != nil || state != tt.wantState || reason != tt.wantReason {
 				t.Fatalf("state = %q/%q err=%v, want %q/%q", state, reason, err, tt.wantState, tt.wantReason)
 			}
@@ -668,5 +668,187 @@ func TestUpdateWorkloadContainerEmptyNameFallsBackToSlug(t *testing.T) {
 	}
 	if dto.Name != "app-one" {
 		t.Fatalf("name after an empty update = %q, want the slug like create", dto.Name)
+	}
+}
+
+func TestWorkloadContainerIsolationValidation(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.cipher = newTestCipher(t)
+
+	// No kind is enabled on wl: vm is accepted on any workload server.
+	for i, tc := range []struct{ in, want string }{{"", "container"}, {"container", "container"}, {"vm", "vm"}} {
+		req := validContainerRequest(wl.ID)
+		req.Slug, req.Isolation = fmt.Sprintf("iso-%d", i), tc.in
+		dto, err := s.CreateWorkloadContainer(ctx, f.system, req)
+		if err != nil || dto.Isolation != tc.want {
+			t.Fatalf("isolation %q: %q %v, want %q", tc.in, dto.Isolation, err, tc.want)
+		}
+		if stored, _ := f.e.routes.WorkloadContainer(ctx, dto.ID); stored.Isolation != tc.want {
+			t.Fatalf("isolation %q stored as %q, want %q", tc.in, stored.Isolation, tc.want)
+		}
+	}
+	for _, bad := range []string{"kata", "VM", "Container", " vm"} {
+		req := validContainerRequest(wl.ID)
+		req.Slug, req.Isolation = "iso-bad", bad
+		if _, err := s.CreateWorkloadContainer(ctx, f.system, req); !errors.Is(err, ErrContainerIsolationInvalid) {
+			t.Fatalf("create isolation %q = %v, want ErrContainerIsolationInvalid", bad, err)
+		}
+	}
+	dto, err := s.CreateWorkloadContainer(ctx, f.system, validContainerRequest(wl.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upd := validContainerRequest(wl.ID)
+	upd.Isolation = "kata"
+	if _, err := s.UpdateWorkloadContainer(ctx, f.system, dto.ID, upd); !errors.Is(err, ErrContainerIsolationInvalid) {
+		t.Fatalf("update isolation kata = %v, want ErrContainerIsolationInvalid", err)
+	}
+}
+
+func TestWorkloadContainerIsolationKeptOnUpdate(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.cipher = newTestCipher(t)
+	req := validContainerRequest(wl.ID)
+	req.Isolation = "vm"
+	dto, err := s.CreateWorkloadContainer(ctx, f.system, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.UpdateWorkloadContainer(ctx, f.system, dto.ID, validContainerRequest(wl.ID))
+	if err != nil || got.Isolation != "vm" {
+		t.Fatalf("update with an empty isolation: %q %v, want vm kept", got.Isolation, err)
+	}
+	upd := validContainerRequest(wl.ID)
+	upd.Isolation = "container"
+	if got, err = s.UpdateWorkloadContainer(ctx, f.system, dto.ID, upd); err != nil || got.Isolation != "container" {
+		t.Fatalf("update to container: %q %v", got.Isolation, err)
+	}
+}
+
+func TestWorkloadContainerGatewayStateVM(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	reader := fakeAgentPresenceReader{reporting: map[string]bool{}}
+	svc, routes := newAgentStatusTestService(t, now, reader)
+	ctx := context.Background()
+	wlRole := []string{routing.ServerRoleWorkload}
+	vm := []routing.WorkloadKind{{Kind: routing.WorkloadKindVM, Hypervisor: routing.HypervisorQEMU}}
+	docker := []routing.WorkloadKind{{Kind: routing.WorkloadKindDocker}}
+	vmFeat := []string{AgentFeatureWorkloadRole, AgentFeatureWorkloadDocker, AgentFeatureWorkloadVM}
+	qemu := func(k *WorkloadKindCaps) *WorkloadCaps { return &WorkloadCaps{QEMU: k} }
+	usable := qemu(&WorkloadKindCaps{Allowed: true, Available: true})
+	tests := []struct {
+		name       string
+		roles      []string
+		kinds      []routing.WorkloadKind
+		online     bool
+		features   []string
+		caps       *WorkloadCaps
+		wantState  string
+		wantReason string
+	}{
+		{"no role", []string{routing.ServerRoleAI}, nil, true, vmFeat, usable, "server_missing_role", ""},
+		{"no vm kind", wlRole, docker, true, vmFeat, usable, "vm_not_enabled", ""},
+		{"no kind at all", wlRole, nil, true, vmFeat, usable, "vm_not_enabled", ""},
+		{"agent offline", wlRole, vm, false, nil, usable, "agent_offline", ""},
+		{"no workload_vm", wlRole, vm, true, []string{AgentFeatureWorkloadRole, AgentFeatureWorkloadDocker}, usable, "agent_unsupported", ""},
+		{"qemu not allowed", wlRole, vm, true, vmFeat, qemu(&WorkloadKindCaps{Allowed: false}), "vm_not_usable", "not_allowed"},
+		{"no caps", wlRole, vm, true, vmFeat, nil, "vm_not_usable", "not_allowed"},
+		{"guest missing", wlRole, vm, true, vmFeat, qemu(&WorkloadKindCaps{Allowed: true, Reason: "guest_missing"}), "vm_not_usable", "guest_missing"},
+		{"unavailable without a reason", wlRole, vm, true, vmFeat, qemu(&WorkloadKindCaps{Allowed: true}), "vm_not_usable", "unavailable"},
+		// The docker kind, the docker caps and require_vm do not matter for a vm definition.
+		{"usable without docker", wlRole, vm, true, vmFeat, &WorkloadCaps{QEMU: usable.QEMU, Docker: &WorkloadKindCaps{Allowed: false}, RequireVM: true}, "unknown", ""},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id := fmt.Sprintf("srv_vm%d", i)
+			srv := routing.AIServer{ID: id, Name: id, Domain: id + ".example.test", Status: routing.ServerStatusActive, Roles: tt.roles, CreatedAt: now, UpdatedAt: now}
+			if err := routes.CreateAIServer(ctx, srv); err != nil {
+				t.Fatal(err)
+			}
+			if tt.kinds != nil {
+				if err := routes.ReplaceWorkloadKinds(ctx, id, tt.kinds); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reader.reporting[id] = tt.online
+			if tt.online {
+				svc.agentFeatures = fakeAgentFeatures{id: tt.features}
+			} else {
+				svc.agentFeatures = fakeAgentFeatures{}
+			}
+			svc.NoteWorkloadCaps(id, tt.caps)
+			state, reason, err := svc.workloadContainerGatewayState(ctx, srv, routing.WorkloadIsolationVM, nil, false)
+			if err != nil || state != tt.wantState || reason != tt.wantReason {
+				t.Fatalf("state = %q/%q err=%v, want %q/%q", state, reason, err, tt.wantState, tt.wantReason)
+			}
+		})
+	}
+}
+
+func TestWorkloadContainerGatewayStateVMRequired(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	reader := fakeAgentPresenceReader{reporting: map[string]bool{"srv": true}}
+	svc, routes := newAgentStatusTestService(t, now, reader)
+	ctx := context.Background()
+	srv := routing.AIServer{ID: "srv", Name: "srv", Domain: "srv.example.test", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleWorkload}, CreatedAt: now, UpdatedAt: now}
+	if err := routes.CreateAIServer(ctx, srv); err != nil {
+		t.Fatal(err)
+	}
+	if err := routes.ReplaceWorkloadKinds(ctx, "srv", []routing.WorkloadKind{{Kind: routing.WorkloadKindDocker}}); err != nil {
+		t.Fatal(err)
+	}
+	svc.agentFeatures = fakeAgentFeatures{"srv": {AgentFeatureWorkloadDocker}}
+	svc.NoteWorkloadCaps("srv", &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}, RequireVM: true})
+	state, reason, err := svc.workloadContainerGatewayState(ctx, srv, routing.WorkloadIsolationContainer, nil, false)
+	if err != nil || state != "vm_required" || reason != "" {
+		t.Fatalf("state = %q/%q err=%v, want vm_required", state, reason, err)
+	}
+	// Without require_vm the container branch is unchanged.
+	svc.NoteWorkloadCaps("srv", &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}})
+	if state, _, err := svc.workloadContainerGatewayState(ctx, srv, routing.WorkloadIsolationContainer, nil, false); err != nil || state != "unknown" {
+		t.Fatalf("state = %q err=%v, want unknown", state, err)
+	}
+}
+
+func TestDisablingVMKindIsNeverRefused(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.cipher = newTestCipher(t)
+	t.Cleanup(s.waitPolicySideEffects)
+	vm := routing.WorkloadKind{Kind: routing.WorkloadKindVM, Hypervisor: routing.HypervisorQEMU}
+	if _, err := s.SetWorkloadKinds(ctx, f.system, wl.ID, []routing.WorkloadKind{vm, {Kind: routing.WorkloadKindDocker}}); err != nil {
+		t.Fatal(err)
+	}
+	req := validContainerRequest(wl.ID)
+	req.Isolation = "vm"
+	dto, err := s.CreateWorkloadContainer(ctx, f.system, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.State == "vm_not_enabled" {
+		t.Fatalf("state with vm enabled = %q", dto.State)
+	}
+	if _, err := s.SetWorkloadKinds(ctx, f.system, wl.ID, []routing.WorkloadKind{{Kind: routing.WorkloadKindDocker}}); err != nil {
+		t.Fatalf("disabling vm while a vm definition exists = %v, want nil", err)
+	}
+	list, err := s.ListWorkloadContainers(ctx, f.system)
+	if err != nil || len(list) != 1 || list[0].State != "vm_not_enabled" {
+		t.Fatalf("list = %+v %v, want one vm_not_enabled definition", list, err)
+	}
+}
+
+func TestVMVCPUs(t *testing.T) {
+	if got := vmVCPUs(nil); got != 1 {
+		t.Fatalf("vmVCPUs(nil) = %d, want 1", got)
+	}
+	for millis, want := range map[int]int{1: 1, 500: 1, 1000: 1, 1001: 2, 2000: 2, 4000: 4} {
+		if got := vmVCPUs(&millis); got != want {
+			t.Fatalf("vmVCPUs(%d) = %d, want %d", millis, got, want)
+		}
 	}
 }

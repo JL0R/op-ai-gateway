@@ -28,6 +28,10 @@ const AgentFeatureWorkloadRole = "workload_role"
 // workload containers (the Docker runtime). It is declared unconditionally.
 const AgentFeatureWorkloadDocker = "workload_docker"
 
+// AgentFeatureWorkloadVM is the feature an agent declares when it can run
+// workload containers in a VM (the vm/qemu backend, agent 0.42.0).
+const AgentFeatureWorkloadVM = "workload_vm"
+
 // Effective states of one workload kind on one server.
 const (
 	WorkloadStateUsable           = "usable"
@@ -66,6 +70,10 @@ type WorkloadCaps struct {
 	Native *WorkloadKindCaps `json:"native"`
 	Docker *WorkloadKindCaps `json:"docker"`
 	QEMU   *WorkloadKindCaps `json:"qemu"`
+	// RequireVM is the agent's workload_require_vm: it refuses every container
+	// entry that is not vm. Wire key require_vm, read on its own
+	// (ParseWorkloadCaps), so a wrong-typed value loses only itself.
+	RequireVM bool `json:"-"`
 	// Containers is the agent's per-container status, already validated
 	// (ParseWorkloadCaps drops an invalid entry on its own).
 	Containers []WorkloadContainerStatus `json:"-"`
@@ -230,11 +238,16 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 	var extra struct {
 		Containers       json.RawMessage `json:"containers"`
 		HostCPUBusyNanos json.RawMessage `json:"host_cpu_busy_nanos"`
+		RequireVM        json.RawMessage `json:"require_vm"`
 	}
 	_ = json.Unmarshal(raw, &extra) // the object itself parsed above
 	if len(extra.HostCPUBusyNanos) > 0 {
 		// A wrong-typed counter loses that field only.
 		_ = json.Unmarshal(extra.HostCPUBusyNanos, &c.HostCPUBusyNanos)
+	}
+	if len(extra.RequireVM) > 0 {
+		// A wrong-typed flag reads as false; the rest of the block stands.
+		_ = json.Unmarshal(extra.RequireVM, &c.RequireVM)
 	}
 	var entries []json.RawMessage
 	if len(extra.Containers) > 0 && string(extra.Containers) != "null" {
@@ -337,7 +350,7 @@ func cloneWorkloadCaps(c *WorkloadCaps) *WorkloadCaps {
 		return &v
 	}
 	out := &WorkloadCaps{
-		Native: cp(c.Native), Docker: cp(c.Docker), QEMU: cp(c.QEMU),
+		Native: cp(c.Native), Docker: cp(c.Docker), QEMU: cp(c.QEMU), RequireVM: c.RequireVM,
 		HostCPUBusyNanos: c.HostCPUBusyNanos, DroppedContainers: c.DroppedContainers,
 	}
 	out.Containers = make([]WorkloadContainerStatus, len(c.Containers))
@@ -463,6 +476,16 @@ type ServerWorkloadDTO struct {
 	// UserAgentsAllowed lets users with the own-agents right create personal
 	// agent templates on this server (default false).
 	UserAgentsAllowed bool `json:"user_agents_allowed"`
+	// IsolationPolicy is the server's workload isolation policy: container
+	// (containers allowed, the default) or vm (vm only).
+	IsolationPolicy string `json:"isolation_policy"`
+	// RequireVM is the agent's own workload_require_vm, as its latest report
+	// says (false while the agent is offline or has not reported).
+	RequireVM bool `json:"require_vm"`
+	// IsolationMismatch is set when the agent's report is current and its
+	// require_vm disagrees with the policy (vm only versus containers allowed).
+	// The stricter side wins on the agent; this only flags the disagreement.
+	IsolationMismatch bool `json:"isolation_mismatch"`
 }
 
 // serverWorkloadDTO builds the workload block; nil for a server without the
@@ -476,12 +499,21 @@ func (s *Service) serverWorkloadDTO(ctx context.Context, server routing.AIServer
 		return nil, err
 	}
 	online, featuresKnown, hasFeature := s.workloadAgentState(ctx, server, values, settingsOK)
-	return &ServerWorkloadDTO{
-		Kinds:      workloadKindStates(enabled, s.workloadCapsOf(server.ID), online, featuresKnown, hasFeature),
+	caps := s.workloadCapsOf(server.ID)
+	dto := &ServerWorkloadDTO{
+		Kinds:      workloadKindStates(enabled, caps, online, featuresKnown, hasFeature),
 		RouterPort: server.EffectiveWorkloadRouterPort(),
 
 		UserAgentsAllowed: server.UserAgentsAllowed,
-	}, nil
+		IsolationPolicy:   routing.NormalizeWorkloadIsolation(server.WorkloadIsolation),
+	}
+	// The in-memory block is never aged out, so only an online agent with a
+	// known declaration reports a current require_vm (like workloadKindStates).
+	if caps != nil && online && featuresKnown {
+		dto.RequireVM = caps.RequireVM
+		dto.IsolationMismatch = caps.RequireVM != (dto.IsolationPolicy == routing.WorkloadIsolationVM)
+	}
+	return dto, nil
 }
 
 // ListWorkloadServers returns the workload-role servers the caller manages on
@@ -556,5 +588,34 @@ func (s *Service) SetServerUserAgentsAllowed(ctx context.Context, principal auth
 		return ServerDTO{}, err
 	}
 	server.UserAgentsAllowed = allowed
+	return s.serverDTO(ctx, principal, server)
+}
+
+// SetServerWorkloadIsolation sets the server's workload isolation policy
+// (container: containers allowed; vm: every definition there runs in a VM)
+// with the workload right on the server. The module guard answers first; an
+// unknown, role-less or unmanaged server is ErrServerNotFound; any value but
+// container or vm is ErrWorkloadIsolationInvalid. The policy changes the
+// effective isolation of every definition on the server, so the workload
+// document is pushed.
+func (s *Service) SetServerWorkloadIsolation(ctx context.Context, principal auth.Token, id, isolation string) (ServerDTO, error) {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return ServerDTO{}, err
+	}
+	server, err := s.authorizeWorkloadServer(ctx, principal, id)
+	if err != nil {
+		return ServerDTO{}, err
+	}
+	if !routing.ValidWorkloadIsolation(isolation) {
+		return ServerDTO{}, ErrWorkloadIsolationInvalid
+	}
+	if err := s.routes.SetServerWorkloadIsolation(ctx, server.ID, isolation); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return ServerDTO{}, ErrServerNotFound
+		}
+		return ServerDTO{}, err
+	}
+	server.WorkloadIsolation = isolation
+	s.workloadDocumentChanged(server.ID)
 	return s.serverDTO(ctx, principal, server)
 }

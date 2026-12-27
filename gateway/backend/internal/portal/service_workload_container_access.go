@@ -315,7 +315,7 @@ func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContaine
 		return ContainerRouterTarget{}, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
-	state, _, err := s.workloadContainerGatewayState(ctx, srv, values, settingsOK)
+	state, _, err := s.workloadContainerGatewayState(ctx, srv, routing.EffectiveWorkloadIsolation(c, srv), values, settingsOK)
 	if err != nil {
 		return ContainerRouterTarget{}, err
 	}
@@ -323,7 +323,7 @@ func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContaine
 	case containerStateUnknown:
 	case containerStateAgentOffline:
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentOffline)
-	default: // server_missing_role, docker_not_enabled, agent_unsupported, docker_not_usable
+	default: // server_missing_role, docker/vm_not_enabled, agent_unsupported, docker/vm_not_usable, vm_required
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableDockerNotUsable)
 	}
 	if routing.NormalizeWorkloadType(c.WorkloadType) == routing.WorkloadTypeMcp && !s.mcpAgentSupported(srv.ID) {

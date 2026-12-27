@@ -53,6 +53,13 @@ const (
 	containerStateAgentUnsupported  = "agent_unsupported"
 	containerStateDockerNotUsable   = "docker_not_usable"
 	containerStateUnknown           = "unknown"
+	// The vm counterparts, for an effective isolation of vm: the vm/qemu kind
+	// is not enabled, or it is but the agent reports it not allowed or not
+	// available (the reason is the agent's). vm_required is a container
+	// definition on an agent whose workload_require_vm refuses containers.
+	containerStateVMNotEnabled = "vm_not_enabled"
+	containerStateVMNotUsable  = "vm_not_usable"
+	containerStateVMRequired   = "vm_required"
 )
 
 // WorkloadContainerRequest is the create/update body of a container
@@ -79,6 +86,9 @@ type WorkloadContainerRequest struct {
 	// Volumes are the persistent volumes; nil (absent) keeps the stored ones
 	// on update, [] removes them (their areas are kept).
 	Volumes []WorkloadVolumeRequest `json:"volumes"`
+	// Isolation is container or vm; empty keeps the stored one on update and
+	// is container on create.
+	Isolation string `json:"isolation"`
 }
 
 // WorkloadContainerDTO is one container definition. Secret values and the
@@ -105,6 +115,12 @@ type WorkloadContainerDTO struct {
 	WorkloadType          string            `json:"workload_type"`
 	// Volumes are the persistent volumes (never null).
 	Volumes []WorkloadVolumeDTO `json:"volumes"`
+	// Isolation is the definition's own setting; EffectiveIsolation is what it
+	// runs with (vm on a vm-only server, whatever its own setting). VCPUs is
+	// the VM's vCPU count, set only for an effective vm.
+	Isolation          string `json:"isolation"`
+	EffectiveIsolation string `json:"effective_isolation"`
+	VCPUs              int    `json:"vcpus,omitempty"`
 	// URLPath is "/containers/<slug>/", empty for a container without a port.
 	URLPath string `json:"url_path"`
 	// State is the gateway-side part of the effective state; Reason refines it.
@@ -163,6 +179,12 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	case routing.WorkloadTypeGeneric, routing.WorkloadTypeMcp, routing.WorkloadTypeAgent:
 	default:
 		return ErrContainerWorkloadTypeInvalid
+	}
+	switch {
+	case req.Isolation == "":
+		req.Isolation = routing.WorkloadIsolationContainer
+	case !routing.ValidWorkloadIsolation(req.Isolation):
+		return ErrContainerIsolationInvalid
 	}
 	if err := validateContainerRun(req, checkSlug); err != nil {
 		return err
@@ -311,11 +333,15 @@ func (s *Service) containerSecretNames(ctx context.Context, id string) ([]string
 }
 
 // workloadContainerGatewayState is the gateway-side part of the effective
-// state precedence (spec 9): server_missing_role / docker_not_enabled,
-// agent_offline, agent_unsupported, docker_not_usable, else unknown (the
-// agent's own report refines it later). The reason is set for
-// docker_not_usable.
-func (s *Service) workloadContainerGatewayState(ctx context.Context, server routing.AIServer, values map[string]string, settingsOK bool) (state, reason string, err error) {
+// state precedence (spec 9) of a definition whose effective isolation is
+// isolation. For container: server_missing_role / docker_not_enabled,
+// agent_offline, agent_unsupported (no workload_docker), vm_required (the
+// agent's workload_require_vm), docker_not_usable. For vm: server_missing_role
+// / vm_not_enabled, agent_offline, agent_unsupported (no workload_vm),
+// vm_not_usable; the docker kind plays no part. Else unknown (the agent's own
+// report refines it later). The reason is set for docker_not_usable and
+// vm_not_usable.
+func (s *Service) workloadContainerGatewayState(ctx context.Context, server routing.AIServer, isolation string, values map[string]string, settingsOK bool) (state, reason string, err error) {
 	if !server.HasRole(routing.ServerRoleWorkload) {
 		return containerStateServerMissingRole, "", nil
 	}
@@ -323,13 +349,19 @@ func (s *Service) workloadContainerGatewayState(ctx context.Context, server rout
 	if err != nil {
 		return "", "", err
 	}
-	if !slices.Contains(kinds, routing.WorkloadKind{Kind: routing.WorkloadKindDocker}) {
-		return containerStateDockerNotEnabled, "", nil
+	kind := routing.WorkloadKind{Kind: routing.WorkloadKindDocker}
+	notEnabled, notUsable, feature := containerStateDockerNotEnabled, containerStateDockerNotUsable, AgentFeatureWorkloadDocker
+	if isolation == routing.WorkloadIsolationVM {
+		kind = routing.WorkloadKind{Kind: routing.WorkloadKindVM, Hypervisor: routing.HypervisorQEMU}
+		notEnabled, notUsable, feature = containerStateVMNotEnabled, containerStateVMNotUsable, AgentFeatureWorkloadVM
+	}
+	if !slices.Contains(kinds, kind) {
+		return notEnabled, "", nil
 	}
 	online := s.agentStatus(ctx, server, values, settingsOK) == "active"
 	known, has := true, false
 	if s.agentFeatures != nil {
-		known, has = s.agentFeatures.Known(server.ID), s.agentFeatures.Has(server.ID, AgentFeatureWorkloadDocker)
+		known, has = s.agentFeatures.Known(server.ID), s.agentFeatures.Has(server.ID, feature)
 	}
 	switch {
 	case !online || !known:
@@ -337,18 +369,37 @@ func (s *Service) workloadContainerGatewayState(ctx context.Context, server rout
 	case !has:
 		return containerStateAgentUnsupported, "", nil
 	}
-	caps := workloadKindCapsFor(s.workloadCapsOf(server.ID), routing.WorkloadKind{Kind: routing.WorkloadKindDocker})
+	all := s.workloadCapsOf(server.ID)
+	// An agent that refuses containers outright refuses this one whatever its
+	// Docker reports, so vm_required comes before docker_not_usable.
+	if isolation != routing.WorkloadIsolationVM && all != nil && all.RequireVM {
+		return containerStateVMRequired, "", nil
+	}
+	caps := workloadKindCapsFor(all, kind)
 	switch {
 	case caps == nil || !caps.Allowed:
-		return containerStateDockerNotUsable, "not_allowed", nil
+		return notUsable, "not_allowed", nil
 	case !caps.Available:
 		reason = caps.Reason
 		if reason == "" {
 			reason = "unavailable"
 		}
-		return containerStateDockerNotUsable, reason, nil
+		return notUsable, reason, nil
 	}
 	return containerStateUnknown, "", nil
+}
+
+// vmVCPUs is the vCPU count of a VM instance: cpu_millis rounded up to whole
+// CPUs, at least 1 (1 when unset). Fractional limits are not enforced.
+func vmVCPUs(cpuMillis *int) int {
+	if cpuMillis == nil || *cpuMillis <= 1000 {
+		return 1
+	}
+	n := *cpuMillis / 1000
+	if *cpuMillis%1000 != 0 {
+		n++
+	}
+	return n
 }
 
 // applyContainerStatus completes the last step of the effective-state
@@ -390,7 +441,7 @@ func (s *Service) workloadContainerDTO(ctx context.Context, principal auth.Token
 		Mode: c.Mode, AdminState: c.AdminState, IdleTimeoutSeconds: c.IdleTimeoutSeconds,
 		StartupTimeoutSeconds: c.StartupTimeoutSeconds, ResourceGroupIDs: groupIDs,
 		WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType), CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
-		Volumes: workloadVolumeDTOs(c.Volumes),
+		Volumes: workloadVolumeDTOs(c.Volumes), Isolation: routing.NormalizeWorkloadIsolation(c.Isolation),
 	}
 	if dto.Env == nil {
 		dto.Env = map[string]string{}
@@ -403,7 +454,11 @@ func (s *Service) workloadContainerDTO(ctx context.Context, principal auth.Token
 		return WorkloadContainerDTO{}, err
 	}
 	dto.ServerName = server.Name
-	dto.State, dto.Reason, err = s.workloadContainerGatewayState(ctx, server, values, settingsOK)
+	dto.EffectiveIsolation = routing.EffectiveWorkloadIsolation(c, server)
+	if dto.EffectiveIsolation == routing.WorkloadIsolationVM {
+		dto.VCPUs = vmVCPUs(c.CPUMillis)
+	}
+	dto.State, dto.Reason, err = s.workloadContainerGatewayState(ctx, server, dto.EffectiveIsolation, values, settingsOK)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
@@ -569,7 +624,7 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		Port: req.Port, HealthPath: req.HealthPath, Args: req.Args, Env: req.Env, MemoryMB: req.MemoryMB,
 		CPUMillis: req.CPUMillis, Mode: req.Mode, IdleTimeoutSeconds: req.IdleTimeoutSeconds,
 		StartupTimeoutSeconds: req.StartupTimeoutSeconds, RegistryAuth: sealed, WorkloadType: req.WorkloadType,
-		Volumes: volumes, CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
+		Volumes: volumes, Isolation: req.Isolation, CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
 	}
 	if c.WorkloadType == routing.WorkloadTypeMcp && !s.mcpAgentSupported(server.ID) {
 		return WorkloadContainerDTO{}, ErrMcpAgentUnsupported
@@ -601,7 +656,8 @@ func (s *Service) reloadContainerDTO(ctx context.Context, principal auth.Token, 
 
 // UpdateWorkloadContainer replaces a definition's editable fields. The slug,
 // the admin state, the secrets and (when RegistryAuth is nil) the registry
-// credential are kept. Moving to another server needs the right on both.
+// credential are kept, and so is the isolation when Isolation is empty.
+// Moving to another server needs the right on both.
 func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.Token, id string, req WorkloadContainerRequest) (WorkloadContainerDTO, error) {
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return WorkloadContainerDTO{}, err
@@ -617,6 +673,9 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	req.Slug = cur.Slug // the slug is kept; an empty name falls back to it as on create
 	if req.WorkloadType == "" {
 		req.WorkloadType = cur.WorkloadType
+	}
+	if req.Isolation == "" {
+		req.Isolation = routing.NormalizeWorkloadIsolation(cur.Isolation)
 	}
 	if err := validateContainerRequest(&req, false); err != nil {
 		return WorkloadContainerDTO{}, err
@@ -661,7 +720,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	cur.Args, cur.Env, cur.MemoryMB, cur.CPUMillis, cur.Mode = req.Args, req.Env, req.MemoryMB, req.CPUMillis, req.Mode
 	cur.IdleTimeoutSeconds, cur.StartupTimeoutSeconds, cur.RegistryAuth = req.IdleTimeoutSeconds, req.StartupTimeoutSeconds, registry
 	previousType := cur.WorkloadType
-	cur.WorkloadType, cur.Volumes = req.WorkloadType, volumes
+	cur.WorkloadType, cur.Volumes, cur.Isolation = req.WorkloadType, volumes, req.Isolation
 	cur.UpdatedAt = s.clock().UTC()
 	if err := s.checkMcpContainerUpdate(ctx, previousType, previousServer, cur); err != nil {
 		return WorkloadContainerDTO{}, err

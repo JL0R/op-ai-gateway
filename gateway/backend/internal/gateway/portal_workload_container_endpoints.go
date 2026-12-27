@@ -31,6 +31,7 @@ var workloadContainerErrRows = []errRow{
 	{err: portal.ErrContainerEnvInvalid, status: http.StatusBadRequest, code: "container.env_invalid", msg: "environment and secret names must match [A-Za-z_][A-Za-z0-9_]* and a secret name may not also be a plain environment key; names starting with OP_ are reserved on mcp definitions"},
 	{err: portal.ErrContainerPortInvalid, status: http.StatusBadRequest, code: "container.port_invalid", msg: "the port must be between 1 and 65535"},
 	{err: portal.ErrContainerCPUInvalid, status: http.StatusBadRequest, code: "container.cpu_invalid", msg: "cpu_millis must be at least 1"},
+	{err: portal.ErrContainerIsolationInvalid, status: http.StatusBadRequest, code: "container.isolation_invalid", msg: "isolation must be empty, container or vm"},
 	{err: portal.ErrContainerTimeoutInvalid, status: http.StatusBadRequest, code: "container.timeout_invalid", msg: "timeouts must not be negative and the startup timeout is at most 3600 seconds"},
 	{err: portal.ErrContainerHealthPathInvalid, status: http.StatusBadRequest, code: "container.health_path_invalid", msg: "the health path must start with a slash"},
 	{err: portal.ErrContainerRegistryAuthInvalid, status: http.StatusBadRequest, code: "container.registry_auth_invalid", msg: `registry_auth must be "" or a JSON object with a non-empty username and password`},
