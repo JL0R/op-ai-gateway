@@ -138,7 +138,13 @@ func hostFromProber(p *workload.Prober, c *vmguest.Checker) func(ctx context.Con
 	return hostFrom(p.VMHost, c)
 }
 
-func hostFrom(vmHost func(ctx context.Context) (workload.VMHost, string), c *vmguest.Checker) func(ctx context.Context) (vm.Tools, string) {
+// bundleCheck is the guest bundle check hostFrom asks (*vmguest.Checker; a
+// nil one reads guest_missing).
+type bundleCheck interface {
+	Check() (vmguest.Bundle, string)
+}
+
+func hostFrom(vmHost func(ctx context.Context) (workload.VMHost, string), c bundleCheck) func(ctx context.Context) (vm.Tools, string) {
 	return func(ctx context.Context) (vm.Tools, string) {
 		h, reason := vmHost(ctx)
 		t := vm.Tools{QEMU: h.QEMU, Virtiofsd: h.Virtiofsd, Passt: h.Passt, Machine: h.Machine, Arch: h.Arch}

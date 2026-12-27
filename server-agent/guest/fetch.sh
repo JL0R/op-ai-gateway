@@ -38,14 +38,20 @@ lock_lines() { sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$1"; }
 kline="$(lock_lines "$here/kernel.lock" | awk -v a="$arch" '$1 == a')"
 [ "$(printf '%s\n' "$kline" | awk 'NF == 7' | wc -l)" -eq 1 ] ||
   die "kernel.lock: want exactly one 7-field line for $arch"
-# shellcheck disable=SC2086 # split the lock line into its fields
+# Split the lock line into its fields, with globbing off so a field can never
+# expand to file names.
+set -f
+# shellcheck disable=SC2086
 set -- $kline
+set +f
 apk_url="$2" apk_sha="$3" kernel_pkgver="$4" src_url="$5" src_sha="$6" aports="$7"
 
 e2fs_line="$(lock_lines "$here/e2fsprogs.lock" | awk 'NF == 2')"
 [ "$(printf '%s\n' "$e2fs_line" | wc -l)" -eq 1 ] || die "e2fsprogs.lock: want exactly one <url> <sha256> line"
+set -f
 # shellcheck disable=SC2086
 set -- $e2fs_line
+set +f
 e2fs_url="$1" e2fs_sha="$2"
 image="$(lock_lines "$here/e2fsprogs.lock" | awk 'NF == 1 && /@sha256:[0-9a-f]+$/')"
 [ -n "$image" ] || die "e2fsprogs.lock: no <image>@sha256:<digest> line"
@@ -69,8 +75,13 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
 
 # fetch <url> <sha256> <dest>: download and verify; a mismatch is fatal and
-# leaves nothing behind.
+# leaves nothing behind. Only https URLs are fetched (curl also refuses a
+# redirect to anything else; the pinned sha256 covers the bytes either way).
 fetch() {
+  case "$1" in
+    https://*) ;;
+    *) die "$1: not an https URL — refusing it" ;;
+  esac
   echo "fetch.sh: [$goarch] downloading $1"
   if command -v curl >/dev/null; then
     curl -fsSL --proto '=https' -o "$3" "$1"

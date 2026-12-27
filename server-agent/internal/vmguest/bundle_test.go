@@ -175,10 +175,10 @@ func TestBuildBundleHashesMatchFiles(t *testing.T) {
 
 	// The agent's checker accepts the bundle against LDFlag: the format the
 	// build compiles in is the one Check parses.
-	if _, reason := NewCheckerWithHashes(dir, testVersion, "amd64", h.LDFlag()).Check(); reason != "" {
+	if _, reason := newCheckerWithHashes(dir, testVersion, "amd64", h.LDFlag()).Check(); reason != "" {
 		t.Fatalf("Check = %q, want a verified bundle", reason)
 	}
-	if _, reason := NewCheckerWithHashes(dir, testVersion, "amd64", h.Kernel+":"+h.Initramfs+":"+hexSum([]byte("x"))).Check(); reason != reasonMismatch {
+	if _, reason := newCheckerWithHashes(dir, testVersion, "amd64", h.Kernel+":"+h.Initramfs+":"+hexSum([]byte("x"))).Check(); reason != reasonMismatch {
 		t.Fatalf("Check with a wrong manifest hash = %q, want %q", reason, reasonMismatch)
 	}
 

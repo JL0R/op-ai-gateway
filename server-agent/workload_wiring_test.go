@@ -3,20 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net"
 	"op-ai-server-agent/internal/agent"
 	"op-ai-server-agent/internal/config"
 	"op-ai-server-agent/internal/vmguest"
-	"op-ai-server-agent/internal/vmproto"
 	"op-ai-server-agent/internal/wlrt"
 	"op-ai-server-agent/internal/workload"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -221,40 +216,29 @@ func TestNewWorkloadRuntimeBuildsVMBackendOnLinux(t *testing.T) {
 	}
 }
 
-func TestHostFromProberAddsBundlePaths(t *testing.T) {
-	dir := t.TempDir()
-	sum := func(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
-	manifest := []byte(fmt.Sprintf(`{"version":"0.42.0","proto":%d,"arch":"amd64"}`, vmproto.Version))
-	for name, b := range map[string][]byte{"vmlinuz": []byte("k"), "initramfs": []byte("i"), "guest.json": manifest} {
-		if err := os.WriteFile(filepath.Join(dir, name), b, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	hashes := sum([]byte("k")) + ":" + sum([]byte("i")) + ":" + sum(manifest)
-	prober := workload.New(workload.Options{AllowQEMU: true, GOOS: "darwin", GOARCH: "amd64"})
+// fakeBundle is a guest bundle check with a fixed answer.
+type fakeBundle struct {
+	b      vmguest.Bundle
+	reason string
+}
 
-	ok := vmguest.NewCheckerWithHashes(dir, "0.42.0", "amd64", hashes)
-	tools, _ := hostFromProber(prober, ok)(context.Background())
-	if tools.Kernel != filepath.Join(dir, "vmlinuz") || tools.Initramfs != filepath.Join(dir, "initramfs") {
+func (f fakeBundle) Check() (vmguest.Bundle, string) { return f.b, f.reason }
+
+func TestHostFromProberAddsBundlePaths(t *testing.T) {
+	prober := workload.New(workload.Options{AllowQEMU: true, GOOS: "darwin", GOARCH: "amd64"})
+	ok := fakeBundle{b: vmguest.Bundle{Kernel: "/g/vmlinuz", Initramfs: "/g/initramfs"}}
+	tools, _ := hostFrom(prober.VMHost, ok)(context.Background())
+	if tools.Kernel != "/g/vmlinuz" || tools.Initramfs != "/g/initramfs" {
 		t.Fatalf("tools %+v, want the bundle paths", tools)
 	}
 
-	// The probe's vm kind reason carries the bundle check: with the
-	// checker as GuestCheck, a missing bundle reads guest_missing.
+	// A missing bundle gives no paths; its reason on an otherwise usable
+	// host is TestHostFromBundleBrokenAfterProbe's, and the probe's own
+	// guest check order is pinned in the workload package.
 	missing := vmguest.NewChecker(t.TempDir(), "0.42.0", "amd64")
 	tools, _ = hostFromProber(prober, missing)(context.Background())
 	if tools.Kernel != "" || tools.Initramfs != "" {
 		t.Fatalf("missing bundle: tools %+v, want no paths", tools)
-	}
-	if _, r := missing.Check(); r != workload.ReasonGuestMissing {
-		t.Fatalf("missing bundle reason %q, want %q", r, workload.ReasonGuestMissing)
-	}
-	_, reason := hostFromProber(workload.New(workload.Options{
-		AllowQEMU: true, GOOS: "linux", GOARCH: "amd64",
-		GuestCheck: func(context.Context) string { _, r := missing.Check(); return r },
-	}), missing)(context.Background())
-	if reason == "" {
-		t.Fatal("a missing bundle left the vm kind usable")
 	}
 }
 
@@ -270,7 +254,7 @@ func TestHostFromBundleBrokenAfterProbe(t *testing.T) {
 	if reason != workload.ReasonGuestMissing || tools.Kernel != "" {
 		t.Fatalf("broken bundle: tools %+v, reason %q; want guest_missing", tools, reason)
 	}
-	tools, reason = hostFrom(usable, nil)(context.Background())
+	tools, reason = hostFrom(usable, (*vmguest.Checker)(nil))(context.Background())
 	if reason != workload.ReasonGuestMissing || tools.Kernel != "" {
 		t.Fatalf("nil checker: tools %+v, reason %q; want guest_missing", tools, reason)
 	}

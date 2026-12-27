@@ -72,6 +72,10 @@ op-acp:
 GUEST_ARCHES := amd64 arm64
 guest-bundle:
 	$(if $(filter $(GUEST_ARCHES),$(ARCH)),,$(error usage: make guest-bundle ARCH=amd64|arm64))
+	@for tool in docker go sed awk; do \
+	  command -v $$tool >/dev/null 2>&1 || { echo "guest-bundle: needs $$tool on PATH (fetch.sh installs zig, make and binutils inside the pinned Alpine image)" >&2; exit 1; }; \
+	done
+	@docker info >/dev/null 2>&1 || { echo "guest-bundle: needs a running Docker daemon (fetch.sh runs in the pinned Alpine image)" >&2; exit 1; }
 	mkdir -p .guest-inputs .guest-bundle
 	image="$$(sed -e 's/#.*//' server-agent/guest/e2fsprogs.lock | awk 'NF == 1 && /@sha256:/ {print $$1}')" && \
 	  docker run --rm -v "$(CURDIR)/server-agent/guest:/guest:ro" -v "$(CURDIR)/.guest-inputs:/out" \

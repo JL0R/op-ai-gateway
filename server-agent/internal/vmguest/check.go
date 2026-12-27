@@ -80,13 +80,12 @@ type Checker struct {
 // NewChecker returns a Checker for the bundle in dir, for an agent of
 // agentVersion running on goarch (runtime.GOARCH).
 func NewChecker(dir, agentVersion, goarch string) *Checker {
-	return NewCheckerWithHashes(dir, agentVersion, goarch, expectedHashes)
+	return newCheckerWithHashes(dir, agentVersion, goarch, expectedHashes)
 }
 
-// NewCheckerWithHashes is NewChecker against explicit
-// "<vmlinuz>:<initramfs>:<guest.json>" hashes instead of the compiled ones
-// (for tests of callers, which cannot set the linker-provided variable).
-func NewCheckerWithHashes(dir, agentVersion, goarch, hashes string) *Checker {
+// newCheckerWithHashes is NewChecker against explicit
+// "<vmlinuz>:<initramfs>:<guest.json>" hashes instead of the compiled ones.
+func newCheckerWithHashes(dir, agentVersion, goarch, hashes string) *Checker {
 	return &Checker{dir: dir, agentVersion: agentVersion, goarch: goarch, expected: hashes, hashFile: sha256File, cache: map[string]cached{}}
 }
 

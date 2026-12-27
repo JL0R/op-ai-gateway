@@ -101,6 +101,8 @@ build_guest() {
   cd "$SRC"
   version="$(sed -n 's/.*Version = "\(.*\)".*/\1/p' internal/agent/agent.go | head -n1)"
   work="$(mktemp -d)"
+  # A failed build (set -e) must not leave the work dir behind.
+  trap 'rm -rf "$work"' EXIT
   entries=""
   for t in $TARGETS; do
     os="${t%/*}"; arch="${t#*/}"
@@ -122,6 +124,7 @@ build_guest() {
     if [ -z "$entries" ]; then entries="$entry"; else entries="$entries,$entry"; fi
   done
   rm -rf "$work"
+  trap - EXIT
   if [ -z "$entries" ]; then
     echo "build-agents: [guest] no Linux target with guest inputs — no VM guest bundle"
     return 0

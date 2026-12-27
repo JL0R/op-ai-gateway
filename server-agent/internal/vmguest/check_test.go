@@ -174,3 +174,26 @@ func TestCheckReadFailureIsNotCached(t *testing.T) {
 		t.Fatalf("after recovery: reason %q (the failure was cached)", reason)
 	}
 }
+
+func TestCheckNonRegularFileIsMismatch(t *testing.T) {
+	dir := writeBundle(t, okManifest())
+	if err := os.Remove(filepath.Join(dir, initramfsName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, initramfsName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, reason := NewChecker(dir, testVersion, "amd64").Check(); reason != reasonMismatch {
+		t.Fatalf("a dir in place of the initramfs: reason %q, want %q", reason, reasonMismatch)
+	}
+}
+
+func TestCheckMalformedManifestIsMismatch(t *testing.T) {
+	dir := writeBundle(t, okManifest())
+	if err := os.WriteFile(filepath.Join(dir, manifestName), []byte(`{"version":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, reason := NewChecker(dir, testVersion, "amd64").Check(); reason != reasonMismatch {
+		t.Fatalf("a malformed guest.json: reason %q, want %q", reason, reasonMismatch)
+	}
+}
