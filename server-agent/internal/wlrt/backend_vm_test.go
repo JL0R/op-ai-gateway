@@ -34,7 +34,9 @@ type fakeVMAPI struct {
 	prepareErr  error          // Prepare fails with it
 	createErr   error          // the next Create fails with it
 	preparingMB int
-	leftovers   []string // runtime ids Sweep finds
+	leftovers   []string      // runtime ids Sweep finds
+	sweepGate   chan struct{} // when set, Sweep waits for it (or ctx)
+	sweepErr    error         // Sweep fails with it
 	graceful    map[string]bool
 	closeCtx    []time.Time // the deadline of every CloseAll's ctx
 	usable      string
@@ -205,7 +207,17 @@ func (f *fakeVMAPI) PreparingMB() int {
 	return f.preparingMB
 }
 
-func (f *fakeVMAPI) Sweep(_ context.Context, graceful func(runtimeID string) bool) error {
+func (f *fakeVMAPI) Sweep(ctx context.Context, graceful func(runtimeID string) bool) error {
+	f.mu.Lock()
+	gate := f.sweepGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.graceful = map[string]bool{}
@@ -213,7 +225,7 @@ func (f *fakeVMAPI) Sweep(_ context.Context, graceful func(runtimeID string) boo
 		f.graceful[rid] = graceful(rid)
 	}
 	f.record("sweep")
-	return nil
+	return f.sweepErr
 }
 
 func (f *fakeVMAPI) CloseAll(ctx context.Context) {

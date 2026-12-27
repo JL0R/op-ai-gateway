@@ -28,8 +28,10 @@ type adoptResult struct {
 
 // beginAdoption begins the startup phase of each backend that has not had
 // it yet: the Docker sweep (spec §8.4) and the vm backend's sweep. They run
-// independently: each gates only the starts on its own backend, so a vm
-// entry never waits for Docker (nor fails with it).
+// independently: each gates the starts on its own backend, so a vm entry
+// without volumes never waits for Docker (nor fails with it). An entry with
+// volumes waits until both phases are settled (adoptedFor): a stale run of
+// its definition on the other backend may still write the volume.
 //
 // The Docker sweep lists the containers labelled op.workload=1: one whose
 // id and spec hash match the applied document and that is running is
@@ -48,25 +50,25 @@ type adoptResult struct {
 // leftover VM of either.
 func (r *Runtime) beginAdoption() {
 	dockerSweep := r.adopt == adoptNone && r.dockerUsable()
-	vmb := r.vmBackend()
-	vmSweep := r.vmAdopt == adoptNone && vmb != nil
+	vmSweep := r.vmAdopt == adoptNone && r.vmBackend() != nil
 	if !dockerSweep && !vmSweep {
 		return
 	}
-	want := make(map[string]string, len(r.ctrs))
-	graceful := map[string]bool{}
-	for id, c := range r.ctrs {
-		if c.parent == "" && len(c.spec.Volumes) > 0 {
-			graceful[id] = true
-			continue // never adopted: see above
-		}
-		if !c.removed && r.block(c) == nil && c.spec.isolation() == IsolationContainer {
-			want[id] = c.spec.SpecHash // a vm entry's Docker container is stale
-		}
-	}
+	want, graceful := r.adoptionSets()
 	if dockerSweep {
 		r.adopt = adoptRunning
 		d := r.dockerBE
+		// A hung daemon must not hold the entries with volumes (adoptedFor)
+		// undecided: past adoptAttemptTimeout the attempt counts as failed
+		// until it ends.
+		r.cancel(&r.adoptAttemptT)
+		r.adoptAttemptT = r.after(adoptAttemptTimeout, func() {
+			r.adoptAttemptT = nil
+			if r.adopt == adoptRunning && r.dockerErr == "" {
+				r.dockerErr = docker.ReasonUnreachable
+				r.reconcileAll()
+			}
+		})
 		r.goDocker(func(ctx context.Context) func() {
 			res := adoptPipeline(ctx, d, want, graceful)
 			return func() { r.adoptDone(res) }
@@ -74,27 +76,64 @@ func (r *Runtime) beginAdoption() {
 	}
 	if vmSweep {
 		r.vmAdopt = adoptRunning
-		sw, _ := vmb.(sweeper)
-		r.goDocker(func(ctx context.Context) func() {
-			var err error
-			if sw != nil {
-				err = sw.Sweep(ctx, func(rid string) bool { return graceful[definitionOf(rid)] })
-			}
-			return func() { r.vmSweepDone(err) }
-		})
+		r.sweepVMs(graceful)
 	}
 }
 
-// vmSweepDone ends the vm backend's startup phase. A failed sweep (a
-// leftover it could not remove; it has killed what it could not stop) does
-// not hold the vm entries back: its CIDs stay reserved while its state is
-// on disk, and the next agent start sweeps it again.
-func (r *Runtime) vmSweepDone(err error) {
-	if err != nil && r.ctx.Err() == nil {
-		slog.Warn("workload: leftover VMs of an earlier agent could not all be swept", "code", reasonOf(err))
+// adoptionSets are what the Docker sweep adopts (want: id → spec hash) and
+// the definitions whose leftovers are stopped with grace (graceful).
+func (r *Runtime) adoptionSets() (want map[string]string, graceful map[string]bool) {
+	want = make(map[string]string, len(r.ctrs))
+	graceful = map[string]bool{}
+	for id, c := range r.ctrs {
+		if c.parent == "" && len(c.spec.Volumes) > 0 {
+			graceful[id] = true
+			continue // never adopted: see beginAdoption
+		}
+		if !c.removed && r.block(c) == nil && c.spec.isolation() == IsolationContainer {
+			want[id] = c.spec.SpecHash // a vm entry's Docker container is stale
+		}
 	}
+	return want, graceful
+}
+
+// sweepVMs runs the vm backend's sweep of what an earlier agent left.
+func (r *Runtime) sweepVMs(graceful map[string]bool) {
+	sw, _ := r.vmBackend().(sweeper)
+	r.goDocker(func(ctx context.Context) func() {
+		var err error
+		if sw != nil {
+			err = sw.Sweep(ctx, func(rid string) bool { return graceful[definitionOf(rid)] })
+		}
+		return func() { r.vmSweepDone(err) }
+	})
+}
+
+// vmSweepDone ends a vm sweep. The vm backend's startup phase is done
+// either way: a failed sweep (a leftover it could not remove; it has killed
+// what it could not stop gracefully) does not hold back vm entries without
+// volumes, and its CIDs stay reserved while its state is on disk. It is not
+// settled, though: entries with volumes wait (adoptedFor) until a retry,
+// every adoptRetryInterval, succeeds. A retry skips this backend's own
+// instances.
+func (r *Runtime) vmSweepDone(err error) {
 	r.vmAdopt = adoptDone
+	if err == nil {
+		r.vmSwept = true
+		r.reconcileAll()
+		return
+	}
+	if !r.vmSweepWarned && r.ctx.Err() == nil {
+		r.vmSweepWarned = true
+		slog.Warn("workload: leftover VMs of an earlier agent could not all be swept; entries with volumes wait until a retry succeeds", "code", reasonOf(err))
+	}
 	r.reconcileAll()
+	r.cancel(&r.vmSweepT)
+	r.vmSweepT = r.after(adoptRetryInterval, func() {
+		r.vmSweepT = nil
+		_, graceful := r.adoptionSets()
+		r.sweepVMs(graceful)
+	})
 }
 
 // adoptPipeline adopts what want names and removes every other labelled
@@ -160,6 +199,7 @@ func (res *adoptResult) tryAdopt(ctx context.Context, d backend, want map[string
 }
 
 func (r *Runtime) adoptDone(res adoptResult) {
+	r.cancel(&r.adoptAttemptT)
 	if res.err != nil {
 		r.adopt = adoptNone
 		r.dockerErr = reasonOf(res.err)

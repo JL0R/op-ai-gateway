@@ -11,6 +11,7 @@ import (
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wlrt/docker"
 	"op-ai-server-agent/internal/wlrt/vm"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,10 @@ var (
 	// adoptRetryInterval retries the startup adoption sweep after a Docker
 	// failure.
 	adoptRetryInterval = 5 * time.Second
+	// adoptAttemptTimeout bounds how long one Docker adoption attempt may
+	// hold the decision for entries with volumes: past it the attempt
+	// counts as failed (never as done) until it ends.
+	adoptAttemptTimeout = 2 * time.Minute
 	// statsInterval is how often running containers' CPU and memory and the
 	// host's busy CPU time are read (cpu.go).
 	statsInterval = 10 * time.Second
@@ -276,12 +281,22 @@ type Runtime struct {
 	vmAdopt   adoptPhase
 	dockerErr string // reason of the last failed Docker adoption sweep, "" when fine
 	adoptT    *tref
-	idleT     *tref
-	monitorT  *tref
-	statsT    *tref
-	retainT   *tref // the age cap of retained volumes (sweepRetained)
-	admitT    *tref
-	stopped   bool
+	// adoptAttemptT bounds the Docker adoption attempt in flight
+	// (adoptAttemptTimeout). vmSwept: a vm sweep succeeded; vmSweepT retries
+	// a failed one, vmSweepWarned: its failure was logged.
+	adoptAttemptT *tref
+	vmSwept       bool
+	vmSweepT      *tref
+	vmSweepWarned bool
+	// foreignSweeps are the sweeps in flight of a leftover on a backend its
+	// entry no longer runs on, by entry id (startJob.foreignSweep).
+	foreignSweeps map[string]chan struct{}
+	idleT         *tref
+	monitorT      *tref
+	statsT        *tref
+	retainT       *tref // the age cap of retained volumes (sweepRetained)
+	admitT        *tref
+	stopped       bool
 
 	// isolationPolicy is the applied document's IsolationPolicy.
 	isolationPolicy string
@@ -331,6 +346,7 @@ func New(o Options) *Runtime {
 		logs:   newLogHub(o.Now),
 
 		imageRemovals: map[pulledKey]chan struct{}{},
+		foreignSweeps: map[string]chan struct{}{},
 
 		areaDirs:     map[string]*areaDir{},
 		closingSince: map[string]time.Time{},
@@ -583,6 +599,7 @@ func (r *Runtime) handleClose() {
 		r.cancel(&t)
 	}
 	r.adoptT, r.idleT, r.monitorT, r.statsT, r.admitT, r.retainT = nil, nil, nil, nil, nil, nil
+	r.adoptAttemptT, r.vmSweepT = nil, nil
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
 		c.startupT, c.healthT, c.stableT, c.backoffT, c.sweepT = nil, nil, nil, nil, nil
@@ -665,11 +682,31 @@ func (r *Runtime) respec(c *ctr) {
 
 func (r *Runtime) dockerUsable() bool { return r.o.Docker != nil && r.o.GOOS != "windows" }
 
-// dockerFailed: the Docker adoption sweep failed and spec runs on Docker
-// (a vm entry never waits for Docker).
-func (r *Runtime) dockerFailed(spec ContainerSpec) bool {
-	return r.dockerErr != "" && spec.isolation() != IsolationVM
+// dockerFailed: the Docker adoption attempt failed (or outlived
+// adoptAttemptTimeout) and c runs on Docker, or c has volumes, which a
+// stale container on Docker may still write (adoptedFor). A vm entry
+// without volumes never waits for Docker.
+func (r *Runtime) dockerFailed(c *ctr) bool {
+	return r.dockerErr != "" && (c.spec.isolation() != IsolationVM || r.hasVolumes(c))
 }
+
+// hasVolumes: c mounts volumes -- a definition's from the document, a
+// per-user instance's from its request -- or is an instance of a
+// definition with volumes.
+func (r *Runtime) hasVolumes(c *ctr) bool {
+	if len(c.spec.Volumes) > 0 || slices.ContainsFunc(c.areaSpecs, func(a InstanceArea) bool { return a.Kind == AreaKindVolume }) {
+		return true
+	}
+	p := r.ctrs[c.parent]
+	return c.parent != "" && p != nil && len(p.spec.Volumes) > 0
+}
+
+// dockerSettled: the Docker adoption succeeded, or there is no usable
+// Docker at all. A failed or timed-out attempt is not settled.
+func (r *Runtime) dockerSettled() bool { return !r.dockerUsable() || r.adopt == adoptDone }
+
+// vmSettled: a vm sweep succeeded, or there is no vm backend.
+func (r *Runtime) vmSettled() bool { return r.vmBackend() == nil || r.vmSwept }
 
 func (r *Runtime) reconcileAll() {
 	for _, id := range r.sortedIDs() {
@@ -726,7 +763,7 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonNoPort}}
 		return
 	}
-	if r.dockerFailed(c.spec) {
+	if r.dockerFailed(c) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonDockerNotUsable}}
 		return
 	}

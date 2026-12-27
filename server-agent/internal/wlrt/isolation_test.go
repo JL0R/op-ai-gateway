@@ -264,9 +264,11 @@ func TestAdoptionNeverAdoptsDockerForVMEntry(t *testing.T) {
 }
 
 // A leftover of a failed cleanup is swept on the backend that made it, before
-// a start on another backend: an entry whose isolation switched from
-// container to vm first clears its Docker leftover, and a failing sweep there
-// holds the vm start back (and stays recorded on Docker) until it succeeds.
+// a start on another backend. An entry whose isolation switched from
+// container to vm first tries to clear its Docker leftover; without volumes a
+// failing sweep there does not hold the vm start back (a vm entry never fails
+// on Docker): the leftover stays recorded and is swept on Docker once it
+// removes again.
 func TestLeftoverSweptOnItsOwnBackend(t *testing.T) {
 	fd := newFakeDocker()
 	fd.images[testImage] = true
@@ -284,29 +286,66 @@ func TestLeftoverSweptOnItsOwnBackend(t *testing.T) {
 		t.Fatal("the half-created container is gone although every remove failed")
 	}
 
-	// The isolation switches while the Docker leftover cannot be removed.
+	// The isolation switches while the Docker leftover cannot be removed:
+	// the VM starts all the same.
 	spec := vmSpec("a", "pinned")
 	spec.SpecHash = "h2-a"
 	h.r.Apply(docOf(spec))
-	h.waitState("a", StateBackoff)
-	h.settled()
-	if got := vm.callsWith("create "); len(got) != 0 {
-		t.Fatalf("vm started while the Docker leftover remained: %v", got)
+	h.adv(backoffCap)
+	h.waitState("a", StateRunning)
+	if !fd.has("half") {
+		t.Fatal("the Docker leftover is gone although every remove failed")
 	}
-	if got := vm.callsWith("list "); len(got) != 0 {
-		t.Fatalf("the vm backend swept before the Docker leftover was gone: %v", got)
+	if got := vm.callsWith("start "); len(got) != 1 {
+		t.Fatalf("vm starts = %v, want one", got)
 	}
 
-	// Docker removes again: the next attempt sweeps it, then starts the VM.
+	// Docker removes again: the leftover's own retry sweeps it there.
+	fd.mu.Lock()
+	fd.removeErr = nil
+	fd.mu.Unlock()
+	h.adv(adoptRetryInterval)
+	h.waitFor("the Docker leftover swept", func() bool { return !fd.has("half") })
+	if st, _ := h.status("a"); st.State != StateRunning {
+		t.Fatalf("vm entry %+v after the leftover sweep", st)
+	}
+}
+
+// With volumes, the Docker leftover holds the vm start back until it is
+// swept: it might be a container still writing the same volume.
+func TestLeftoverWithVolumesHoldsVMStart(t *testing.T) {
+	fd := newFakeDocker()
+	fd.images[testImage] = true
+	fd.createErr = &docker.Error{Reason: docker.ReasonLimitsUnsupported, CleanupFailed: true}
+	fd.onCreateErr = func(name string, cfg docker.CreateConfig) {
+		fd.ctrs["half"] = &fakeCtr{id: "half", name: name + "-half", image: cfg.Image, network: cfg.HostConfig.NetworkMode, labels: cfg.Labels}
+	}
+	fd.removeErr = &docker.Error{Reason: docker.ReasonDaemonError}
+	h, api, vl := vmVolumeHarness(t, fd, nil)
+	api.fd.images[testImage] = true
+	h.r.Apply(docOf(volumeSpec(vl.srv, false)))
+	h.waitState("vc", StateBackoff)
+	h.settled()
+	if !fd.has("half") {
+		t.Fatal("the half-created container is gone although every remove failed")
+	}
+
+	spec := vmVolumeSpec(vl)
+	spec.SpecHash = "h2-vc"
+	h.r.Apply(docOf(spec))
+	h.adv(backoffCap)
+	h.waitState("vc", StateBackoff)
+	h.settled()
+	if got := api.fd.callsWith("create "); len(got) != 0 {
+		t.Fatalf("vm started while the Docker leftover remained: %v", got)
+	}
+
 	fd.mu.Lock()
 	fd.removeErr = nil
 	fd.mu.Unlock()
 	h.adv(backoffCap)
-	h.waitState("a", StateRunning)
+	h.waitState("vc", StateRunning)
 	if fd.has("half") {
 		t.Fatal("the Docker leftover was never swept")
-	}
-	if got := vm.callsWith("start "); len(got) != 1 {
-		t.Fatalf("vm starts = %v, want one", got)
 	}
 }
