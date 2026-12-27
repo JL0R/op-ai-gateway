@@ -16,7 +16,8 @@ type Document struct {
 	// IsolationPolicy is the server's isolation policy in the portal:
 	// IsolationVM = every container must run in a VM (with the local
 	// workload_require_vm the stricter side wins); "" or IsolationContainer
-	// = each container's own isolation.
+	// = each container's own isolation; any other value counts as
+	// IsolationVM (fail closed).
 	IsolationPolicy string `json:"isolation_policy,omitempty"`
 }
 

@@ -498,8 +498,8 @@ VM `docker_id` carries the VM instance id `vm-<random>`) — and
 memory of running containers and the host's busy time are read every 10 s. A state change rings an
 immediate sample. The gateway validates every entry on ingest and drops an invalid one alone (at most
 256 entries; an id or reference over its length limit, an unknown state, a reason that is not a short
-code, or non-printable text), logging the count once per server while it persists. An `isolation` other
-than `vm` loses only that field. A malformed `sync` (not
+code, or non-printable text), logging the count once per server while it persists. The gateway does not
+read `isolation` (it derives the effective isolation itself), so no value of it costs an entry. A malformed `sync` (not
 `sync.<code>`) or `lease_holder_server` (not a short id token, or sent with a reason other than `volume_leased`)
 loses only that field.
 
@@ -1290,7 +1290,8 @@ the install steps are in the ServerAgent README's section "VM isolation prerequi
   `isolation_policy: "vm"` does the same from the gateway's side. The stricter of the two wins
   ([ADR-194](../09-architecture-decisions.md#adr-194--a-server-can-be-vm-only-with-two-keys-the-portal-policy-and-workload_require_vm)).
   An `isolation` value the agent does not know is refused (`not_permitted`), never run with a weaker one; an
-  `isolation_policy` it does not know is ignored (only `vm` has a meaning).
+  `isolation_policy` it does not know counts as `vm` (fail closed: only `container` and an absent policy leave
+  each entry's own isolation).
 - **The image policy is the same.** A VM entry is checked against `workload_docker_allowed_images` and
   `workload_docker_allow_gateway_images` and needs a digest exactly as a container does
   ([§3.2](#32-the-local-image-policy)).

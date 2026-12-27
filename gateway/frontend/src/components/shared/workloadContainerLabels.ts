@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import type { WorkloadContainerState } from '../../api';
+import type { WorkloadContainerState, WorkloadIsolation } from '../../api';
 import type { MessageKey } from './types';
 
 // Badge text and one-line explanation per container state.
@@ -64,6 +64,19 @@ export const workloadContainerStateKeys: Record<
   },
   unknown: { label: 'workloadContainerStateUnknown', hint: 'workloadContainerStateHintUnknown' },
 };
+
+// The hint key of a definition's state: the container one, except that an
+// agent_unsupported definition that runs in a VM names the version that brought
+// workload_vm (0.42.0), not the one that brought workload_docker.
+export function workloadContainerStateHintKey(
+  state: WorkloadContainerState,
+  effectiveIsolation: WorkloadIsolation | undefined,
+): MessageKey {
+  if (state === 'agent_unsupported' && effectiveIsolation === 'vm') {
+    return 'workloadContainerStateHintAgentUnsupportedVm';
+  }
+  return (workloadContainerStateKeys[state] ?? workloadContainerStateKeys.unknown).hint;
+}
 
 // Reason code -> text, for the reasons the agent and the gateway report. An
 // unlisted code falls back to t.workloadReasonUnknown(code).

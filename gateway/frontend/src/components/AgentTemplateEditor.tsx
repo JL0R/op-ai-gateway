@@ -238,11 +238,13 @@ export function AgentTemplateEditor({
     let live = true;
     const load: Promise<AgentServerRef[]> = personal
       ? api.myAgentServers()
-      : api
-          .listWorkloadServers()
-          .then((r) =>
-            r.data.filter(dockerEnabled).map((s: PortalServer) => ({ id: s.id, name: s.name })),
-          );
+      : api.listWorkloadServers().then((r) =>
+          r.data.filter(dockerEnabled).map((s: PortalServer) => ({
+            id: s.id,
+            name: s.name,
+            isolation_policy: s.workload?.isolation_policy,
+          })),
+        );
     load.then(
       (list) => {
         if (live) setServers(list);
@@ -259,6 +261,9 @@ export function AgentTemplateEditor({
   }, [api, t, personal]);
 
   const serverOptions = serverOptionsWith(servers, c);
+  // A vm-only server runs every template in a VM: the select is fixed to VM.
+  const vmOnly = serverOptions.find((s) => s.id === serverId)?.isolation_policy === 'vm';
+  const shownIsolation: WorkloadIsolation = vmOnly ? 'vm' : isolation;
   const noServers = servers !== null && serverOptions.length === 0;
   const registryStored = Boolean(c?.registry_auth_set) && !registryCleared;
   const registryPartial =
@@ -474,20 +479,23 @@ export function AgentTemplateEditor({
         <SelectField
           id="agent-isolation"
           label={t.workloadContainerIsolationLabel}
-          value={isolation}
+          value={shownIsolation}
           onChange={(e) => setIsolation(e.target.value === 'vm' ? 'vm' : 'container')}
-          helperText={t.workloadContainerIsolationHelp}
+          disabled={vmOnly}
+          helperText={
+            vmOnly ? t.workloadContainerIsolationVmOnlyHint : t.workloadContainerIsolationHelp
+          }
           fullWidth
         >
           <option value="container">{t.workloadContainerIsolationContainer}</option>
           <option value="vm">{t.workloadContainerIsolationVm}</option>
         </SelectField>
-        {(isolation === 'vm' || c?.effective_isolation === 'vm') && (
+        {(shownIsolation === 'vm' || c?.effective_isolation === 'vm') && (
           <FormHelperText data-testid="agent-vcpus">
             {t.workloadContainerVcpus(vmVcpus(optionalNumber(cpu)))}
           </FormHelperText>
         )}
-        {c?.effective_isolation === 'vm' && isolation === 'container' && (
+        {!vmOnly && c?.effective_isolation === 'vm' && isolation === 'container' && (
           <FormHelperText>{t.workloadContainerIsolationVmOnlyHint}</FormHelperText>
         )}
       </Box>

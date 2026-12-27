@@ -144,7 +144,10 @@ function rowHint(t: Translation, kind: WorkloadKindName, row: WorkloadKind): str
     case 'agent_offline':
       return t.workloadStateHintAgentOffline;
     case 'agent_unsupported':
-      return t.workloadStateHintAgentUnsupported;
+      // The vm kind needs workload_vm (0.42.0), a later feature than workload_role.
+      return kind === 'vm'
+        ? t.workloadStateHintAgentUnsupportedVm
+        : t.workloadStateHintAgentUnsupported;
     default:
       return undefined;
   }

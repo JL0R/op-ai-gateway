@@ -4,10 +4,13 @@
 package portal
 
 import (
+	"context"
+	"errors"
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -205,4 +208,52 @@ func TestServerIsolationPolicyDropsAgentInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	dropsBeforePush(t, r.take(), c.ID)
+}
+
+// failingListStore fails the next fail lists of a server's definitions.
+type failingListStore struct {
+	routing.Store
+	fail *atomic.Int32
+}
+
+func (f failingListStore) WorkloadContainersByServer(ctx context.Context, id string) ([]routing.WorkloadContainer, error) {
+	if f.fail.Add(-1) >= 0 {
+		return nil, errors.New("list down")
+	}
+	return f.Store.WorkloadContainersByServer(ctx, id)
+}
+
+// A definition list that cannot be read before an isolation switch counts as
+// changed, like a hash that cannot be computed: every agent definition on the
+// server has its instances dropped before the push, a non-agent one does not.
+func TestServerIsolationPolicyListFailureDropsEveryAgent(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	noPort := func(r *WorkloadContainerRequest) { r.Port = nil }
+	a := x.container(t, routing.WorkloadTypeAgent, noPort)
+	b := x.container(t, routing.WorkloadTypeAgent, func(r *WorkloadContainerRequest) { r.Port, r.Isolation = nil, routing.WorkloadIsolationVM })
+	x.container(t, routing.WorkloadTypeGeneric, nil)
+	r := recordDrops(x)
+	fail := &atomic.Int32{}
+	fail.Store(1)
+	x.s.routes = failingListStore{Store: x.s.routes, fail: fail}
+
+	if _, err := x.s.SetServerWorkloadIsolation(x.ctx, x.wlCM, x.wl.ID, routing.WorkloadIsolationVM); err != nil {
+		t.Fatal(err)
+	}
+	events := r.take()
+	var drops []string
+	for _, e := range events {
+		if strings.HasPrefix(e, "drop:") {
+			drops = append(drops, strings.TrimPrefix(e, "drop:"))
+		}
+		if strings.HasPrefix(e, "doc:") && len(drops) < 2 {
+			t.Fatalf("events %v: the document was pushed before the drops", events)
+		}
+	}
+	slices.Sort(drops)
+	want := []string{a.ID, b.ID}
+	slices.Sort(want)
+	if !slices.Equal(drops, want) || !slices.ContainsFunc(events, func(e string) bool { return strings.HasPrefix(e, "doc:") }) {
+		t.Fatalf("events %v, want drops %v then a push", events, want)
+	}
 }

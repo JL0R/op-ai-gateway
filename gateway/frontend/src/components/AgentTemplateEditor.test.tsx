@@ -74,11 +74,15 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
       personal?: boolean;
       create?: (b: AgentTemplateRequest) => Promise<AgentTemplate>;
       update?: (id: string, b: Partial<AgentTemplateRequest>) => Promise<AgentTemplate>;
+      agentServers?: { id: string; name: string; isolation_policy?: string }[];
+      workloadServers?: unknown[];
     } = {},
   ) {
     const api = {
-      listWorkloadServers: vi.fn(async () => ({ data: [dockerServer] })),
-      myAgentServers: vi.fn(async () => [{ id: 'srv_own', name: 'Own server' }]),
+      listWorkloadServers: vi.fn(async () => ({ data: opts.workloadServers ?? [dockerServer] })),
+      myAgentServers: vi.fn(
+        async () => opts.agentServers ?? [{ id: 'srv_own', name: 'Own server' }],
+      ),
       createAgentTemplate: vi.fn(opts.create ?? (async () => makeTemplate())),
       updateAgentTemplate: vi.fn(opts.update ?? (async () => makeTemplate())),
     };
@@ -234,6 +238,37 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
     expect(api.listWorkloadServers).not.toHaveBeenCalled();
     fireEvent.mouseDown(screen.getByLabelText(new RegExp(`^${t.workloadContainerServerLabel}`)));
     expect(await screen.findByRole('option', { name: 'Own server' })).toBeInTheDocument();
+  });
+
+  it('fixes the isolation to VM on a vm-only server', async () => {
+    const { api } = renderEditor(null, {
+      personal: true,
+      agentServers: [{ id: 'srv_vm', name: 'VM server', isolation_policy: 'vm' }],
+    });
+    await waitFor(() => expect(api.myAgentServers).toHaveBeenCalled());
+    await choose(t.workloadContainerServerLabel, 'VM server');
+    const select = screen.getByLabelText(new RegExp(`^${t.workloadContainerIsolationLabel}`));
+    expect(select).toHaveAttribute('aria-disabled', 'true');
+    expect(select).toHaveTextContent(t.workloadContainerIsolationVm);
+    expect(screen.getByText(t.workloadContainerIsolationVmOnlyHint)).toBeInTheDocument();
+    expect(screen.getByTestId('agent-vcpus')).toBeInTheDocument();
+  });
+
+  it('fixes the isolation to VM on a vm-only workload server of an operator template', async () => {
+    const { api } = renderEditor(null, {
+      workloadServers: [
+        {
+          id: 'srv_vm',
+          name: 'VM host',
+          workload: { kinds: [{ kind: 'docker', enabled: true }], isolation_policy: 'vm' },
+        },
+      ],
+    });
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    await choose(t.workloadContainerServerLabel, 'VM host');
+    const select = screen.getByLabelText(new RegExp(`^${t.workloadContainerIsolationLabel}`));
+    expect(select).toHaveAttribute('aria-disabled', 'true');
+    expect(select).toHaveTextContent(t.workloadContainerIsolationVm);
   });
 
   it('warns that live sessions end before saving a container change', async () => {

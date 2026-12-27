@@ -19227,8 +19227,9 @@ every definition, and the host's owner needs a guarantee that holds even when th
 
 **Consequence:** a host owner can pin the host to VMs without trusting the gateway; an administrator can move a
 server's workloads into VMs with one change, which recreates every definition whose effective isolation changes
-and drops the affected agent sessions. An unknown `isolation_policy` from a newer gateway is ignored (only `vm`
-means anything), while an unknown entry isolation is refused.
+and drops the affected agent sessions. An unknown `isolation_policy` from a newer gateway counts as `vm` (fail
+closed: only `container` and an absent policy leave each entry's own isolation), and an unknown entry isolation is
+refused.
 
 **Rejected:** the agent key alone (every container definition would read refused until edited one by one), the
 portal policy alone (no guarantee that holds when the gateway is wrong), and the agent turning container entries

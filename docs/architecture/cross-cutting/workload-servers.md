@@ -298,7 +298,7 @@ precedence is:
 | Order | State | When |
 |---|---|---|
 | 1 | `agent_offline` | The agent is not online, or its feature declaration is not known yet |
-| 2 | `agent_unsupported` | The agent does not declare `workload_role` (an older agent) |
+| 2 | `agent_unsupported` | The agent does not declare `workload_role` (an older agent); for `vm` also when it does not declare `workload_vm` (older than 0.42.0, whose probe predates the VM runtime) |
 | 3 | `not_allowed` | The agent's block is absent, or its local opt-in for the kind is off |
 | 4 | `unavailable` | Allowed, but the host check failed; carries the agent's `reason` |
 | 5 | `usable` | Allowed and available; carries `version` and `rootless` |
@@ -373,7 +373,7 @@ The reference rows are in [API surface](../reference/api-surface.md) and
 | Portal state or reason | Meaning and remedy |
 |---|---|
 | `agent_offline` | No current sample; check the agent and its token |
-| `agent_unsupported` | The agent is older than 0.35.0; update it |
+| `agent_unsupported` | The agent is older than 0.35.0 (for `vm`, older than 0.42.0); update it |
 | `not_allowed` | The local opt-in is off, or the agent sends no workload block |
 | `docker_socket_missing` | No socket at the resolved path; start Docker or set `workload_docker_socket` |
 | `docker_no_access` | The agent user may not open the socket; `docker` group or a rootless socket |

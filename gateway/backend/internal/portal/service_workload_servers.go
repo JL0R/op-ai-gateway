@@ -120,9 +120,6 @@ type WorkloadContainerStatus struct {
 	// Instances are the per-user or per-session instances of the container,
 	// with their own cumulative CPU and memory readings (0 = no reading).
 	Instances []WorkloadInstanceStatus
-	// Isolation is the agent's echo of how it runs the container: container,
-	// vm or "" (an older agent, or an echo that was neither).
-	Isolation string
 }
 
 // WorkloadInstanceStatus is one instance of a per-user or agent container as
@@ -153,11 +150,12 @@ type workloadContainerWire struct {
 	DockerID    string `json:"docker_id"`
 	MemoryBytes uint64 `json:"memory_bytes"`
 	CPUNanos    uint64 `json:"cpu_nanos"`
-	// Sync, LeaseHolderServer and Isolation lose only themselves when
-	// malformed (Isolation also when wrong-typed).
-	Sync              string          `json:"sync"`
-	LeaseHolderServer string          `json:"lease_holder_server"`
-	Isolation         json.RawMessage `json:"isolation"`
+	// Sync and LeaseHolderServer lose only themselves when malformed. The
+	// agent's per-container "isolation" echo is not decoded: the gateway
+	// derives the effective isolation itself, so nothing would read it, and a
+	// wrong-typed echo cannot cost the entry.
+	Sync              string `json:"sync"`
+	LeaseHolderServer string `json:"lease_holder_server"`
 	// Instances is decoded entry by entry (parseWorkloadInstances): one bad
 	// instance is dropped, not the container.
 	Instances json.RawMessage `json:"instances"`
@@ -229,18 +227,7 @@ func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool)
 	if w.Reason == workloadReasonVolumeLeased && workloadHolderServerPattern.MatchString(w.LeaseHolderServer) {
 		st.LeaseHolderServer = w.LeaseHolderServer
 	}
-	st.Isolation = parseIsolationEcho(w.Isolation)
 	return st, true
-}
-
-// parseIsolationEcho is the agent's isolation echo of a container: container,
-// vm, or "" for none and for anything else.
-func parseIsolationEcho(raw json.RawMessage) string {
-	var v string
-	if len(raw) == 0 || json.Unmarshal(raw, &v) != nil || !routing.ValidWorkloadIsolation(v) {
-		return ""
-	}
-	return v
 }
 
 // ParseWorkloadCaps parses and validates the block. A malformed block, a
@@ -432,10 +419,11 @@ func workloadKindCapsFor(caps *WorkloadCaps, kind routing.WorkloadKind) *Workloa
 // canonical order.
 //
 // An enabled kind is, in precedence: agent_offline (agent not online or its
-// declaration unknown), agent_unsupported (no workload_role), not_allowed (no
-// block or the operator did not allow the kind), unavailable (allowed but
-// cannot run, with the reason), else usable.
-func workloadKindStates(enabled []routing.WorkloadKind, caps *WorkloadCaps, online, featuresKnown, hasFeature bool) []WorkloadKindDTO {
+// declaration unknown), agent_unsupported (no workload_role; for vm also no
+// workload_vm, so a pre-0.42 agent's old qemu probe does not read as usable),
+// not_allowed (no block or the operator did not allow the kind), unavailable
+// (allowed but cannot run, with the reason), else usable.
+func workloadKindStates(enabled []routing.WorkloadKind, caps *WorkloadCaps, online, featuresKnown, hasFeature, hasVM bool) []WorkloadKindDTO {
 	enabledSet := map[routing.WorkloadKind]bool{}
 	for _, k := range enabled {
 		enabledSet[k] = true
@@ -465,7 +453,7 @@ func workloadKindStates(enabled []routing.WorkloadKind, caps *WorkloadCaps, onli
 			}
 		case !online || !featuresKnown:
 			dto.State = WorkloadStateAgentOffline
-		case !hasFeature:
+		case !hasFeature, kind.Kind == routing.WorkloadKindVM && !hasVM:
 			dto.State = WorkloadStateAgentUnsupported
 		case kc == nil || !kc.Allowed:
 			dto.State = WorkloadStateNotAllowed
@@ -516,8 +504,9 @@ func (s *Service) serverWorkloadDTO(ctx context.Context, server routing.AIServer
 	}
 	online, featuresKnown, hasFeature := s.workloadAgentState(ctx, server, values, settingsOK)
 	caps := s.workloadCapsOf(server.ID)
+	hasVM := s.agentFeatures != nil && s.agentFeatures.Has(server.ID, AgentFeatureWorkloadVM)
 	dto := &ServerWorkloadDTO{
-		Kinds:      workloadKindStates(enabled, caps, online, featuresKnown, hasFeature),
+		Kinds:      workloadKindStates(enabled, caps, online, featuresKnown, hasFeature, hasVM),
 		RouterPort: server.EffectiveWorkloadRouterPort(),
 
 		UserAgentsAllowed: server.UserAgentsAllowed,
@@ -626,7 +615,7 @@ func (s *Service) SetServerWorkloadIsolation(ctx context.Context, principal auth
 	if !routing.ValidWorkloadIsolation(isolation) {
 		return ServerDTO{}, ErrWorkloadIsolationInvalid
 	}
-	drops := s.agentDropChecksOn(ctx, server.ID)
+	drops, listed := s.agentDropChecksOn(ctx, server.ID)
 	if err := s.routes.SetServerWorkloadIsolation(ctx, server.ID, isolation); err != nil {
 		if errors.Is(err, storeerr.ErrNotFound) {
 			return ServerDTO{}, ErrServerNotFound
@@ -634,7 +623,7 @@ func (s *Service) SetServerWorkloadIsolation(ctx context.Context, principal auth
 		return ServerDTO{}, err
 	}
 	server.WorkloadIsolation = isolation
-	s.dropIfChangedAll(ctx, drops)
+	s.dropIfChangedAll(ctx, server.ID, drops, listed)
 	s.workloadDocumentChanged(server.ID)
 	return s.serverDTO(ctx, principal, server)
 }

@@ -25,6 +25,7 @@ import { useToast } from './shared/ToastProvider';
 import { useResource } from './shared/useResource';
 import {
   workloadContainerReasonKeys,
+  workloadContainerStateHintKey,
   workloadContainerStateKeys,
 } from './shared/workloadContainerLabels';
 import {
@@ -255,7 +256,7 @@ export function WorkloadContainersView({
         const keys = workloadContainerStateKeys[r.state] ?? workloadContainerStateKeys.unknown;
         return (
           <Box>
-            <Tooltip title={t[keys.hint]}>
+            <Tooltip title={t[workloadContainerStateHintKey(r.state, r.effective_isolation)]}>
               <span>
                 <StatusChip status={stateBadge(r.state)} label={t[keys.label]} />
               </span>

@@ -231,12 +231,13 @@ func (r *Runtime) block(c *ctr) *blocked {
 
 // blockIsolation is why a spec of isolation iso may not run here: a
 // container entry where only VMs may run (the local workload_require_vm or
-// the document's isolation policy vm: the stricter side wins), a vm entry
+// the document's isolation policy vm: the stricter side wins; a policy the
+// agent does not know counts as vm, see policyRequiresVM), a vm entry
 // without a vm backend or on one that is not usable (its kind reason), a
 // container entry without a Docker client, and an isolation the agent does
 // not know (refused rather than run with a weaker one).
 func (r *Runtime) blockIsolation(iso string) *blocked {
-	if iso != IsolationVM && (r.o.RequireVM || r.isolationPolicy == IsolationVM) {
+	if iso != IsolationVM && (r.o.RequireVM || policyRequiresVM(r.isolationPolicy)) {
 		return &blocked{StateNotPermitted, ReasonVMRequired, ReasonNotPermitted}
 	}
 	switch iso {
@@ -1207,4 +1208,12 @@ func (r *Runtime) gcVMImages() {
 			}
 		}
 	})
+}
+
+// policyRequiresVM reports whether the document's isolation policy p allows
+// only VMs: vm, and fail-closed any value the agent does not know (a newer
+// gateway's stricter policy must never run a container). "" and container
+// leave each entry's own isolation.
+func policyRequiresVM(p string) bool {
+	return p != "" && p != IsolationContainer
 }

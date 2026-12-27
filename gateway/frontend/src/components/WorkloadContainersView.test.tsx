@@ -888,6 +888,13 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     }
   });
 
+  it('names the workload_vm version for an agent_unsupported vm definition', async () => {
+    renderView([makeContainer({ state: 'agent_unsupported', effective_isolation: 'vm' })]);
+    expect(
+      await screen.findByLabelText(t.workloadContainerStateHintAgentUnsupportedVm),
+    ).toBeInTheDocument();
+  });
+
   it('disables the server choice when no managed server has Docker enabled', async () => {
     renderView([], { servers: [makeServer('srv-n', 'Native host', false)] });
     fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));

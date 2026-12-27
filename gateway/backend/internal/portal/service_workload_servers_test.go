@@ -92,11 +92,27 @@ func TestWorkloadKindStates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := workloadKindStates(tt.enabled, tt.caps, tt.online, tt.known, tt.hasFeatr)
+			got := workloadKindStates(tt.enabled, tt.caps, tt.online, tt.known, tt.hasFeatr, true)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
 			}
 		})
+	}
+}
+
+// An agent without workload_vm (one older than 0.42.0, which ran the old qemu
+// probe) shows the vm kind as agent_unsupported, as every vm definition on it
+// reads; the docker kind is not affected.
+func TestWorkloadKindStatesVMNeedsWorkloadVM(t *testing.T) {
+	enabled := []routing.WorkloadKind{{Kind: "docker"}, {Kind: "vm", Hypervisor: "qemu"}}
+	caps := &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}, QEMU: &WorkloadKindCaps{Allowed: true, Available: true}}
+	got := workloadKindStates(enabled, caps, true, true, true, false)
+	want := []WorkloadKindDTO{
+		{Kind: "docker", Enabled: true, State: "usable"},
+		{Kind: "vm", Hypervisor: "qemu", Enabled: true, State: "agent_unsupported"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
 
@@ -504,7 +520,8 @@ func TestParseWorkloadCapsRequireVM(t *testing.T) {
 	}
 }
 
-func TestParseWorkloadContainerIsolationEcho(t *testing.T) {
+// The agent's isolation echo is not decoded, so no value of it costs an entry.
+func TestParseWorkloadContainerIgnoresIsolationEcho(t *testing.T) {
 	raw := `{"containers":[
 		{"id":"c_vm","state":"running","isolation":"vm"},
 		{"id":"c_ctr","state":"running","isolation":"container"},
@@ -514,10 +531,5 @@ func TestParseWorkloadContainerIsolationEcho(t *testing.T) {
 	caps, ok := ParseWorkloadCaps(json.RawMessage(raw))
 	if !ok || len(caps.Containers) != 5 || caps.DroppedContainers != 0 {
 		t.Fatalf("caps = %+v, ok=%v, want every entry kept", caps, ok)
-	}
-	for i, want := range []string{"vm", "container", "", "", ""} {
-		if st := caps.Containers[i]; st.Isolation != want {
-			t.Errorf("%s: isolation %q, want %q", st.ID, st.Isolation, want)
-		}
 	}
 }

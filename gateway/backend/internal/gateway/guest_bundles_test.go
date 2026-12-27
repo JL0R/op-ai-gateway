@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -77,7 +78,7 @@ func TestGuestManifestServed(t *testing.T) {
 	if got := rec.Header().Get("X-Checksum-SHA256"); got != "abc123" {
 		t.Errorf("checksum header = %q", got)
 	}
-	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="op-guest-linux-amd64.tar.gz"` {
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename=op-guest-linux-amd64.tar.gz` {
 		t.Errorf("content-disposition = %q", got)
 	}
 	if got := rec.Header().Get("Content-Type"); got != "application/octet-stream" {
@@ -208,5 +209,31 @@ func TestGuestManifestRejectsUnsafeFilename(t *testing.T) {
 	s.handlePortalAgentBinaryDownload(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d body=%q, want 404", rec.Code, rec.Body.String())
+	}
+}
+
+// A filename with a quote is escaped in Content-Disposition, so it cannot end the
+// parameter early.
+func TestGuestBundleContentDispositionEscapesFilename(t *testing.T) {
+	dir := t.TempDir()
+	guest := filepath.Join(dir, "guest")
+	if err := os.MkdirAll(guest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	name := `op"guest;x.tar.gz`
+	manifest := `{"schema":1,"version":"0.42.0","bundles":[{"arch":"amd64","filename":"op\"guest;x.tar.gz","size":5,"sha256":"abc123"}]}`
+	for file, body := range map[string]string{"manifest.json": manifest, name: "GUEST"} {
+		if err := os.WriteFile(filepath.Join(guest, file), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := newAgentBinTestServer(t, dir)
+	rec := getPortal(t, s, "/api/portal/agent-binaries/guest/op%22guest%3Bx.tar.gz")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	_, params, err := mime.ParseMediaType(rec.Header().Get("Content-Disposition"))
+	if err != nil || params["filename"] != name {
+		t.Fatalf("content-disposition %q parses to %v (%v), want filename %q", rec.Header().Get("Content-Disposition"), params, err, name)
 	}
 }

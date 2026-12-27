@@ -105,7 +105,9 @@ export type AgentTemplateRequest = {
 };
 
 // A workload server a personal template may be created on (id and name only).
-export type AgentServerRef = { id: string; name: string };
+// A server a template may run on; isolation_policy vm (a vm-only server) fixes
+// the template's isolation to VM in the editor.
+export type AgentServerRef = { id: string; name: string; isolation_policy?: WorkloadIsolation };
 
 const base = '/api/portal/agents';
 const item = (id: string) => `${base}/${encodeURIComponent(id)}`;

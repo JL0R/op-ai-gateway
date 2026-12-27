@@ -38,8 +38,16 @@ func TestPortalMyAgentServers(t *testing.T) {
 		t.Fatal(err)
 	}
 	doGroupReq(t, env.srv, holder, http.MethodGet, path, nil, http.StatusOK, &got)
-	if len(got.Data) != 1 || got.Data[0].ID != "srv_wl" || got.Data[0].Name != "srv_wl" {
+	if len(got.Data) != 1 || got.Data[0].ID != "srv_wl" || got.Data[0].Name != "srv_wl" || got.Data[0].IsolationPolicy != "container" {
 		t.Fatalf("holder: %+v", got.Data)
+	}
+	// The server's isolation policy rides along, so the editor can lock to VM.
+	if err := env.srv.Routes.SetServerWorkloadIsolation(context.Background(), "srv_wl", "vm"); err != nil {
+		t.Fatal(err)
+	}
+	doGroupReq(t, env.srv, holder, http.MethodGet, path, nil, http.StatusOK, &got)
+	if len(got.Data) != 1 || got.Data[0].IsolationPolicy != "vm" {
+		t.Fatalf("vm-only server: %+v", got.Data)
 	}
 	// The probe reports the right; a caller without it sees none.
 	var probe struct {

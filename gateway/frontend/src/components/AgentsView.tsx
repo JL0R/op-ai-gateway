@@ -19,6 +19,7 @@ import { useLatestFetch } from './shared/useLatestFetch';
 import { useToast } from './shared/ToastProvider';
 import {
   workloadContainerReasonKeys,
+  workloadContainerStateHintKey,
   workloadContainerStateKeys,
 } from './shared/workloadContainerLabels';
 import { AgentSessionsTable } from './AgentSessionsTable';
@@ -129,7 +130,9 @@ export function AgentsView({
         const reasonKey = r.reason ? workloadContainerReasonKeys[r.reason] : undefined;
         return (
           <Box data-testid={`agent-state-${r.id}`}>
-            <Tooltip title={t[keys.hint]}>
+            <Tooltip
+              title={t[workloadContainerStateHintKey(r.state, r.container?.effective_isolation)]}
+            >
               <span>
                 <StatusChip status={stateBadge(r.state)} label={t[keys.label]} />
               </span>

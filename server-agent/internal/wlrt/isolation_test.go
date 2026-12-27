@@ -143,6 +143,25 @@ func TestBlockVMRequiredByDocumentPolicy(t *testing.T) {
 	noCreates(t, "the vm backend", vm.fakeDocker)
 }
 
+// An isolation policy the agent does not know fails closed: it is read as vm, so
+// a container entry is refused (never run with a weaker isolation) and a vm entry
+// still runs.
+func TestUnknownDocumentPolicyCountsAsVM(t *testing.T) {
+	fd := newFakeDocker()
+	vm := newFakeVM()
+	h := newHarness(t, fd, func(o *Options) { o.VM = vm })
+	doc := docOf(wspec("a", "pinned"), vmSpec("b", "pinned"))
+	doc.IsolationPolicy = "microvm"
+	h.r.Apply(doc)
+	st := h.waitState("a", StateNotPermitted)
+	if st.Reason != ReasonVMRequired {
+		t.Fatalf("reason = %q, want %q", st.Reason, ReasonVMRequired)
+	}
+	h.waitState("b", StateRunning)
+	h.settled()
+	noCreates(t, "Docker", fd)
+}
+
 func TestRequireVMAllowsVMEntry(t *testing.T) {
 	fd := newFakeDocker()
 	vm := newFakeVM()

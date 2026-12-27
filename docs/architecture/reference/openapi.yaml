@@ -7649,7 +7649,7 @@ paths:
       tags: [portal]
       summary: Servers a personal agent template can be created on
       description: >
-        {data:[{id, name}]}: workload servers with user_agents_allowed; empty without the own-agents right. 409 agents.module_disabled while the agents module is off.
+        {data:[{id, name, isolation_policy}]}: workload servers with user_agents_allowed (isolation_policy container or vm, so the editor can fix a vm-only server to VM); empty without the own-agents right. 409 agents.module_disabled while the agents module is off.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

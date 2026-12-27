@@ -239,6 +239,18 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
     ).toBeInTheDocument();
   });
 
+  it('names the workload_vm version for an agent_unsupported vm row', () => {
+    renderEditor([
+      { kind: 'docker', enabled: true, state: 'usable' },
+      { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'agent_unsupported' },
+    ]);
+    expect(
+      within(screen.getByTestId('workload-kind-vm')).getByText(
+        t.workloadStateHintAgentUnsupportedVm,
+      ),
+    ).toBeInTheDocument();
+  });
+
   it('shows the reason hint of a not_enabled row that carries one', () => {
     renderEditor([
       { kind: 'native', enabled: false, state: 'not_enabled' },

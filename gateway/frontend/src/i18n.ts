@@ -959,6 +959,8 @@ const de = {
   workloadStateHintAgentOffline: 'Der Agent ist offline, der Zustand dieser Art ist unbekannt.',
   workloadStateHintAgentUnsupported:
     'Der Agent ist zu alt: auf Version 0.35.0 oder neuer aktualisieren.',
+  workloadStateHintAgentUnsupportedVm:
+    'Der Agent ist für VMs zu alt: auf Version 0.42.0 oder neuer aktualisieren.',
   workloadReasonUnknown: (code: string) => `Gemeldeter Grund: ${code}`,
   workloadContainers: 'Workload-Container',
   workloadContainersIntro:
@@ -1173,6 +1175,8 @@ const de = {
   workloadContainerStateHintAgentOffline: 'Der Agent ist offline, der Zustand ist unbekannt.',
   workloadContainerStateHintAgentUnsupported:
     'Der Agent ist zu alt: auf Version 0.36.0 oder neuer aktualisieren.',
+  workloadContainerStateHintAgentUnsupportedVm:
+    'Der Agent ist für VMs zu alt: auf Version 0.42.0 oder neuer aktualisieren.',
   workloadContainerStateHintDockerNotUsable: 'Docker ist auf dem Server nicht nutzbar.',
   workloadContainerStateVmNotEnabled: 'VM nicht aktiviert',
   workloadContainerStateVmRequired: 'Nur VM erlaubt',
@@ -1180,7 +1184,7 @@ const de = {
   workloadContainerStateHintVmNotEnabled:
     'Die VM-Art ist für diesen Server nicht aktiviert, der Container braucht sie aber.',
   workloadContainerStateHintVmRequired:
-    'Der Server oder Agent lässt nur VMs zu; dieser Container ist als Container definiert.',
+    'Der Agent lässt nur VMs zu (workload_require_vm); dieser Container ist als Container definiert.',
   workloadContainerStateHintVmNotUsable: 'Die VM-Art ist auf dem Server nicht nutzbar.',
   workloadContainerStateHintUnknown: 'Der Agent hat diesen Container noch nicht gemeldet.',
   workloadContainerReasonImageDigestRequired: 'Das Image muss mit einem Digest festgelegt sein.',
@@ -7966,6 +7970,8 @@ const en: PortalMessages = {
   workloadRootless: 'Rootless',
   workloadStateHintAgentOffline: 'The agent is offline, so the state of this kind is unknown.',
   workloadStateHintAgentUnsupported: 'The agent is too old: update it to version 0.35.0 or newer.',
+  workloadStateHintAgentUnsupportedVm:
+    'The agent is too old for VMs: update it to version 0.42.0 or newer.',
   workloadReasonUnknown: (code: string) => `Reported reason: ${code}`,
   workloadContainers: 'Workload containers',
   workloadContainersIntro:
@@ -8174,6 +8180,8 @@ const en: PortalMessages = {
   workloadContainerStateHintAgentOffline: 'The agent is offline, so the state is unknown.',
   workloadContainerStateHintAgentUnsupported:
     'The agent is too old: update it to version 0.36.0 or newer.',
+  workloadContainerStateHintAgentUnsupportedVm:
+    'The agent is too old for VMs: update it to version 0.42.0 or newer.',
   workloadContainerStateHintDockerNotUsable: 'Docker is not usable on the server.',
   workloadContainerStateVmNotEnabled: 'VM not enabled',
   workloadContainerStateVmRequired: 'VM only',
@@ -8181,7 +8189,7 @@ const en: PortalMessages = {
   workloadContainerStateHintVmNotEnabled:
     'The VM kind is not enabled for this server, but the container needs it.',
   workloadContainerStateHintVmRequired:
-    'The server or agent allows VMs only; this container is defined as a container.',
+    'The agent allows VMs only (workload_require_vm); this container is defined as a container.',
   workloadContainerStateHintVmNotUsable: 'The VM kind is not usable on the server.',
   workloadContainerStateHintUnknown: 'The agent has not reported this container yet.',
   workloadContainerReasonImageDigestRequired: 'The image must be pinned by digest.',

@@ -6,6 +6,7 @@ package gateway
 import (
 	"encoding/json"
 	"errors"
+	"mime"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"os"
@@ -96,7 +97,9 @@ func (s *Server) serveGuestBundle(w http.ResponseWriter, r *http.Request, filena
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", "attachment; filename=\""+b.Filename+"\"")
+	// FormatMediaType quotes and escapes the name (or RFC 2231-encodes it), so an
+	// odd manifest filename cannot break out of the parameter.
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": b.Filename}))
 	if b.SHA256 != "" {
 		w.Header().Set("X-Checksum-SHA256", b.SHA256)
 	}
