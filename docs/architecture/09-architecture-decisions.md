@@ -19189,12 +19189,13 @@ the agent's user on the host would hand a hostile image the host's file system.
   refused unless loopback to loopback, `Authorization` dropped on a cross-host redirect. Its error codes stay in
   the agent log; the runtime sees `image_pull_failed` or `image_digest_required`.
 - **The rootfs is built in a VM.** A preparation VM (the same guest, `op.mode=prepare`, 512 MiB, 1 vCPU, no
-  network, the blobs shared read-only) formats a sparse ext4 file of at most `workload_vm_rootfs_max_mb`, applies
+  network, only the image's own layer blobs shared read-only) formats a sparse ext4 file of at most `workload_vm_rootfs_max_mb`, applies
   the layers with their whiteouts and writes the image's run configuration into it. The host only ever opens the
   result as a disk. One preparation per digest at a time, at most 6 minutes; failures are
   `rootfs_prepare_failed`.
-- **Images are cached per digest** as read-only files and removed like Docker images: only what this agent process
-  pulled, once no spec and no held VM uses it; an image in use is never removed.
+- **Images are cached per digest** as read-only files and removed like Docker images once no spec and no held VM
+  uses it; an image in use is never removed. As the cache is the agent's own, it is also collected after the
+  startup sweep and when a VM definition leaves, so images an earlier agent process prepared do not stay.
 
 **Consequence:** a VM-only host needs no container runtime; a hostile layer is unpacked by a guest kernel with
 nothing to reach. Each image costs one preparation boot and its rootfs on disk (sparse, up to the cap). Docker

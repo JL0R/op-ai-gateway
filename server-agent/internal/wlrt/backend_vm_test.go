@@ -14,6 +14,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -40,6 +41,7 @@ type fakeVMAPI struct {
 	graceful    map[string]bool
 	closeCtx    []time.Time // the deadline of every CloseAll's ctx
 	usable      string
+	gcGate      chan struct{} // when set, GCImages waits for it (or ctx)
 }
 
 func newFakeVMAPI() *fakeVMAPI {
@@ -171,6 +173,24 @@ func (f *fakeVMAPI) Stats(ctx context.Context, id string) (vm.Stats, error) {
 
 func (f *fakeVMAPI) RemoveImage(ctx context.Context, ref string) error {
 	return asVMErr(f.fd.RemoveImage(ctx, ref))
+}
+
+// GCImages records "gc <kept refs, sorted>" and waits for gcGate when set.
+func (f *fakeVMAPI) GCImages(ctx context.Context, keep []string) error {
+	f.mu.Lock()
+	gate := f.gcGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	k := append([]string(nil), keep...)
+	sort.Strings(k)
+	f.record("gc " + strings.Join(k, ","))
+	return nil
 }
 
 func (f *fakeVMAPI) Pause(ctx context.Context, id string) error { return asVMErr(f.fd.Pause(ctx, id)) }

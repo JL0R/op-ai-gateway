@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"op-ai-server-agent/internal/ocipull"
 	"op-ai-server-agent/internal/vmproto"
 	"os"
@@ -498,8 +499,63 @@ func TestEnsureImageReadOnly(t *testing.T) {
 		t.Fatalf("prepare qemu has a network: %s", argv)
 	}
 	vfs := h.l.started("virtiofsd")[0].cmd.Args
-	if argValue(vfs, "--shared-dir=") != filepath.Join(h.dir, "blobs") || !slices.Contains(vfs, "--readonly") {
-		t.Fatalf("virtiofsd argv = %v, want the blobs dir read-only", vfs)
+	share := argValue(vfs, "--shared-dir=")
+	if filepath.Dir(filepath.Dir(share)) != filepath.Join(h.dir, "run") || filepath.Base(share) != "blobs" || !slices.Contains(vfs, "--readonly") {
+		t.Fatalf("virtiofsd argv = %v, want the preparation's own blobs dir read-only", vfs)
+	}
+}
+
+// TestPrepShareHoldsOnlyTheImagesBlobs pins that the preparation VM, which
+// parses untrusted layers, sees only the layer blobs of the image it
+// prepares, never the rest of the blob store; the share is gone afterwards.
+func TestPrepShareHoldsOnlyTheImagesBlobs(t *testing.T) {
+	h := newPrepHarness(t)
+	img := testImage(1)
+	foreign := testDigest(0xf00)
+	writeBlobs(t, h.puller, blobsOf(img)...)
+	writeBlobs(t, h.puller, foreign)
+	release := make(chan struct{})
+	h.g.setOnPrepare(answerAfter(release))
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.c.Ensure(context.Background(), img)
+		done <- err
+	}()
+	h.g.waitPrepare(t)
+	share := argValue(h.l.started("virtiofsd")[0].cmd.Args, "--shared-dir=")
+	entries, err := os.ReadDir(filepath.Join(share, "sha256"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, "sha256:"+e.Name())
+	}
+	var want []string
+	for _, l := range img.Layers {
+		want = append(want, l.Digest)
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("share holds %v, want only the layers %v", got, want)
+	}
+	for _, l := range img.Layers {
+		a, errA := os.ReadFile(filepath.Join(share, "sha256", strings.TrimPrefix(l.Digest, "sha256:")))
+		b, errB := os.ReadFile(h.puller.BlobPath(l.Digest))
+		if errA != nil || errB != nil || !bytes.Equal(a, b) {
+			t.Fatalf("shared layer %s differs from the blob (%v, %v)", l.Digest, errA, errB)
+		}
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(share); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the preparation's share outlived it: %v", err)
+	}
+	if !exists(h.puller.BlobPath(foreign)) {
+		t.Fatal("the foreign blob was touched")
 	}
 }
 
@@ -780,5 +836,37 @@ func TestStateCIDs(t *testing.T) {
 	got := stateCIDs(dir)
 	if len(got) != 2 || !got[cidBase] || !got[cidBase+1] {
 		t.Fatalf("stateCIDs = %v", got)
+	}
+}
+
+// TestGCImagesCollectsEarlierProcessesImages pins the backend's GC: an image
+// no kept reference names and no created instance uses goes, also when an
+// earlier agent process prepared it; kept and in-use images stay.
+func TestGCImagesCollectsEarlierProcessesImages(t *testing.T) {
+	h := newPrepHarness(t)
+	a, b, c := testImage(1), testImage(2), testImage(3)
+	for _, img := range []ocipull.Image{a, b, c} {
+		if _, err := h.c.Ensure(context.Background(), img); err != nil {
+			t.Fatal(err)
+		}
+		writeBlobs(t, h.puller, blobsOf(img)...)
+	}
+	// A new process: a fresh cache over the same dir, one instance on b.
+	cache := newRootfsCache(h.dir, 64, h.puller, h.l, h.g.dial, h.cids,
+		func(context.Context) (Tools, string) { return fakeTools(), "" }, h.clk)
+	be := &Backend{cache: cache, instances: map[string]*instance{
+		"vm-1": {id: "vm-1", rootfs: Rootfs{Digest: b.Digest}},
+	}}
+	keep := []string{"registry.example/app@" + a.Digest, "not a reference"}
+	if err := be.GCImages(context.Background(), keep); err != nil {
+		t.Fatal(err)
+	}
+	for _, img := range []ocipull.Image{a, b} {
+		if !exists(h.rootfsFile(img, ".img")) {
+			t.Errorf("GCImages removed the kept or in-use image %s", img.Digest)
+		}
+	}
+	if exists(h.rootfsFile(c, ".img")) || exists(h.puller.BlobPath(c.Layers[0].Digest)) {
+		t.Error("GCImages left an image no definition names")
 	}
 }

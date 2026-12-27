@@ -102,8 +102,9 @@ var (
 	// failure.
 	adoptRetryInterval = 5 * time.Second
 	// adoptAttemptTimeout bounds how long one Docker adoption attempt may
-	// hold the decision for entries with volumes: past it the attempt
-	// counts as failed (never as done) until it ends.
+	// hold the vm entries with volumes undecided: past it they read
+	// docker_not_usable (adoptTimedOut) until it ends. Container entries
+	// keep waiting for the adoption, whatever it takes.
 	adoptAttemptTimeout = 2 * time.Minute
 	// statsInterval is how often running containers' CPU and memory and the
 	// host's busy CPU time are read (cpu.go).
@@ -277,6 +278,11 @@ type Runtime struct {
 	// done (a start of that image on that backend waits for it).
 	pulled        map[pulledKey]bool
 	imageRemovals map[pulledKey]chan struct{}
+	// vmGC is the vm backend's image collection in flight (closed when it
+	// is done), nil while none runs; vmGCAgain: another one was asked for
+	// meanwhile (gcVMImages).
+	vmGC      chan struct{}
+	vmGCAgain bool
 	applied       bool
 	// adopt is the Docker backend's startup phase (adopt or remove what an
 	// earlier agent left), vmAdopt the vm backend's (sweep): each gates only
@@ -286,9 +292,11 @@ type Runtime struct {
 	dockerErr string // reason of the last failed Docker adoption sweep, "" when fine
 	adoptT    *tref
 	// adoptAttemptT bounds the Docker adoption attempt in flight
-	// (adoptAttemptTimeout). vmSwept: a vm sweep succeeded; vmSweepT retries
-	// a failed one, vmSweepWarned: its failure was logged.
+	// (adoptAttemptTimeout); adoptTimedOut: it outlived the bound and has
+	// not ended. vmSwept: a vm sweep succeeded; vmSweepT retries a failed
+	// one, vmSweepWarned: its failure was logged.
 	adoptAttemptT *tref
+	adoptTimedOut bool
 	vmSwept       bool
 	vmSweepT      *tref
 	vmSweepWarned bool
@@ -296,6 +304,9 @@ type Runtime struct {
 	// could neither stop nor kill; stuckT retries them (stuckDone).
 	stuckStale []docker.ContainerSummary
 	stuckT     *tref
+	// stuckWarned are the stuck containers already logged at warn level;
+	// later retries log them at debug level.
+	stuckWarned map[string]bool
 	// foreignSweeps are the sweeps in flight of a leftover on a backend its
 	// entry no longer runs on, by entry id (startJob.foreignSweep).
 	foreignSweeps map[string]chan struct{}
@@ -690,18 +701,19 @@ func (r *Runtime) respec(c *ctr) {
 
 func (r *Runtime) dockerUsable() bool { return r.o.Docker != nil && r.o.GOOS != "windows" }
 
-// dockerFailed: the Docker adoption attempt failed (or outlived
-// adoptAttemptTimeout) and c runs on Docker, or c has volumes, which a
-// stale container on Docker may still write (adoptedFor). A stale
-// container with volumes that could not be stopped (stuckStale) holds only
-// the vm entries with volumes: a container entry's own start sweeps its
-// id. A vm entry without volumes never waits for Docker.
+// dockerFailed: the Docker adoption attempt failed and c runs on Docker,
+// or c has volumes, which a stale container on Docker may still write
+// (adoptedFor). An attempt that outlived adoptAttemptTimeout
+// (adoptTimedOut) and a stale container with volumes that could not be
+// stopped (stuckStale) hold only the vm entries with volumes: a container
+// entry waits for its own adoption, and its own start sweeps its id. A vm
+// entry without volumes never waits for Docker.
 func (r *Runtime) dockerFailed(c *ctr) bool {
 	vm := c.spec.isolation() == IsolationVM
 	if r.dockerErr != "" {
 		return !vm || r.hasVolumes(c)
 	}
-	return len(r.stuckStale) > 0 && vm && r.hasVolumes(c)
+	return (len(r.stuckStale) > 0 || r.adoptTimedOut) && vm && r.hasVolumes(c)
 }
 
 // vmFailed: a vm sweep of what an earlier agent left failed and no retry

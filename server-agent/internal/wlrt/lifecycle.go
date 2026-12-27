@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"op-ai-server-agent/internal/wlrt/docker"
+	"slices"
 	"time"
 )
 
@@ -462,6 +463,9 @@ func (r *Runtime) beginStart(c *ctr) {
 		progress: progress, policy: r.policyMounts, leftoverOn: leftoverOn, leftoverStrict: r.hasVolumes(c), volumes: r.hasVolumes(c),
 		imageRemoval: r.imageRemovals[image], foreignSweep: r.foreignSweeps[id],
 	}
+	if be.Kind() == IsolationVM && r.vmGC != nil {
+		job.imageGC = r.vmGC
+	}
 	areas, wait := c.areaSpecs, c.areaWait
 	if c.parent == "" && len(spec.Volumes) > 0 && r.o.AreasDir != "" {
 		// A single-instance container's volumes, from the document.
@@ -540,6 +544,8 @@ type startJob struct {
 	leftoverStrict bool
 	volumes        bool // the entry has volumes: its container is labelled labelVolumes
 	imageRemoval   <-chan struct{}
+	// imageGC is the vm backend's image collection in flight (gcVMImages).
+	imageGC <-chan struct{}
 	foreignSweep   <-chan struct{}
 }
 
@@ -551,7 +557,7 @@ type startJob struct {
 // the image between this start's pull and its create.
 func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 	id, network := job.id, job.network
-	for _, wait := range []<-chan struct{}{job.imageRemoval, job.foreignSweep} {
+	for _, wait := range []<-chan struct{}{job.imageRemoval, job.imageGC, job.foreignSweep} {
 		if wait == nil {
 			continue
 		}
@@ -1155,4 +1161,50 @@ func (r *Runtime) forget(c *ctr) {
 	for _, be := range []backend{r.dockerBE, r.vmBackend()} {
 		r.maybeRemoveImage(be, c.spec.Image)
 	}
+	if c.parent == "" && c.removed && c.spec.isolation() == IsolationVM {
+		// Its image may have been prepared by an earlier agent process,
+		// which maybeRemoveImage never touches.
+		r.gcVMImages()
+	}
+}
+
+// gcVMImages collects the vm backend's images that no current vm entry and
+// no instance held on the vm backend names, including those an earlier agent
+// process prepared (vm.Backend.GCImages; it never removes an image a created
+// VM uses or one being prepared). A vm start that begins meanwhile waits for
+// it (startJob.imageGC). One runs at a time; asked again meanwhile, it runs
+// once more afterwards with the then current entries.
+func (r *Runtime) gcVMImages() {
+	gc, ok := r.vmBackend().(imageCollector)
+	if !ok || !r.vmSwept {
+		return
+	}
+	if r.vmGC != nil {
+		r.vmGCAgain = true
+		return
+	}
+	var keep []string
+	for _, c := range r.ctrs {
+		if !c.removed && c.spec.isolation() == IsolationVM && c.spec.Image != "" {
+			keep = append(keep, c.spec.Image)
+		}
+		if held := r.backendOf(c); held != nil && held.Kind() == IsolationVM && c.runningImage != "" {
+			keep = append(keep, c.runningImage)
+		}
+	}
+	slices.Sort(keep)
+	keep = slices.Compact(keep)
+	done := make(chan struct{})
+	r.vmGC = done
+	r.goDocker(func(ctx context.Context) func() {
+		_ = gc.GCImages(ctx, keep) // best effort: the next one retries
+		close(done)
+		return func() {
+			r.vmGC = nil
+			if r.vmGCAgain {
+				r.vmGCAgain = false
+				r.gcVMImages()
+			}
+		}
+	})
 }

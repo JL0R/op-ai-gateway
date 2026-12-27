@@ -69,17 +69,24 @@ func (r *Runtime) beginAdoption() {
 	if dockerSweep {
 		r.adopt = adoptRunning
 		d := r.dockerBE
-		// A hung daemon must not hold the entries with volumes (adoptedFor)
-		// undecided: past adoptAttemptTimeout the attempt counts as failed
-		// until it ends.
+		// A hung daemon must not hold the vm entries with volumes
+		// (adoptedFor) undecided: past adoptAttemptTimeout they read
+		// docker_not_usable until the attempt ends. It is no Docker failure
+		// (dockerErr): a long but healthy adoption -- every stale container
+		// with volumes is stopped with grace, one after the other -- must
+		// not fail container entries, which wait for it as they always did.
+		// Without a vm backend nothing reads it.
 		r.cancel(&r.adoptAttemptT)
-		r.adoptAttemptT = r.after(adoptAttemptTimeout, func() {
-			r.adoptAttemptT = nil
-			if r.adopt == adoptRunning && r.dockerErr == "" {
-				r.dockerErr = docker.ReasonUnreachable
-				r.reconcileAll()
-			}
-		})
+		r.adoptTimedOut = false
+		if r.vmBackend() != nil {
+			r.adoptAttemptT = r.after(adoptAttemptTimeout, func() {
+				r.adoptAttemptT = nil
+				if r.adopt == adoptRunning {
+					r.adoptTimedOut = true
+					r.reconcileAll()
+				}
+			})
+		}
 		r.goDocker(func(ctx context.Context) func() {
 			res := adoptPipeline(ctx, d, want, graceful)
 			return func() { r.adoptDone(res) }
@@ -141,6 +148,7 @@ func (r *Runtime) vmSweepDone(err error) {
 	r.vmAdopt = adoptDone
 	if err == nil {
 		r.vmSwept = true
+		r.gcVMImages()
 		r.reconcileAll()
 		return
 	}
@@ -228,14 +236,27 @@ func removeStale(ctx context.Context, d backend, grace bool, s docker.ContainerS
 }
 
 // stuckDone records the stale containers with volumes that are still
-// running after an attempt to stop them, logs each once per attempt, and
-// arms the retry while any is left. Only vm entries with volumes wait for
-// them (dockerFailed): a container entry's own start sweeps its id.
+// running after an attempt to stop them, logs each at warn level the first
+// time (debug on later retries), and arms the retry while any is left. Only
+// vm entries with volumes wait for them (dockerFailed): a container entry's
+// own start sweeps its id. Without a vm backend nothing waits, so nothing
+// is recorded, logged or retried.
 func (r *Runtime) stuckDone(stuck []docker.ContainerSummary) {
+	if r.vmBackend() == nil {
+		stuck = nil
+	}
 	r.stuckStale = stuck
 	if r.ctx.Err() == nil {
 		for _, s := range stuck {
-			slog.Warn("workload: a stale container with volumes could be neither stopped nor killed; vm entries with volumes wait until it is gone",
+			logf := slog.Debug
+			if !r.stuckWarned[s.ID] {
+				if r.stuckWarned == nil {
+					r.stuckWarned = map[string]bool{}
+				}
+				r.stuckWarned[s.ID] = true
+				logf = slog.Warn
+			}
+			logf("workload: a stale container with volumes could be neither stopped nor killed; vm entries with volumes wait until it is gone",
 				"container", s.ID, "entry", s.Labels[labelContainer], "definition", definitionOf(s.Labels[labelContainer]))
 		}
 	}
@@ -280,6 +301,7 @@ func (res *adoptResult) tryAdopt(ctx context.Context, d backend, want map[string
 
 func (r *Runtime) adoptDone(res adoptResult) {
 	r.cancel(&r.adoptAttemptT)
+	r.adoptTimedOut = false
 	if res.err != nil {
 		r.adopt = adoptNone
 		r.dockerErr = reasonOf(res.err)

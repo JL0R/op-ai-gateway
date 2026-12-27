@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"op-ai-server-agent/internal/wlrt/docker"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -348,4 +349,55 @@ func TestLeftoverWithVolumesHoldsVMStart(t *testing.T) {
 	if fd.has("half") {
 		t.Fatal("the Docker leftover was never swept")
 	}
+}
+
+// TestVMImagesCollectedAtStartupAndAfterRemoval pins that the vm backend's
+// images of no current definition are collected -- once the startup sweep
+// is done (images an earlier agent prepared included) and again when a
+// definition leaves the document -- and that a VM start waits for a
+// collection in flight.
+func TestVMImagesCollectedAtStartupAndAfterRemoval(t *testing.T) {
+	h, api := vmHarness(t, newFakeDocker(), nil)
+	api.fd.images[testImage] = true
+	other := "ghcr.io/acme/other" + testDigest
+	api.fd.images[other] = true
+	b := vmSpec("b", modePinned)
+	b.Image = other
+	h.r.Apply(docOf(vmSpec("a", modePinned), b, wspec("ctr", modeOnDemand)))
+	h.waitState("a", StateRunning)
+	h.waitFor("the startup collection", func() bool { return len(api.fd.callsWith("gc ")) == 1 })
+	want := "gc " + strings.Join(sortedStrings(testImage, other), ",")
+	if got := api.fd.callsWith("gc "); got[0] != want {
+		t.Fatalf("startup collection %q, want %q (the vm entries' images only)", got[0], want)
+	}
+
+	gate := make(chan struct{})
+	api.mu.Lock()
+	api.gcGate = gate
+	api.mu.Unlock()
+	h.r.Apply(docOf(vmSpec("a", modePinned), wspec("ctr", modeOnDemand)))
+	h.waitFor("the collection after b left", func() bool {
+		var running bool
+		h.r.call(func() { running = h.r.vmGC != nil })
+		return running
+	})
+	// A new vm entry waits for the collection in flight before it starts.
+	c := vmSpec("c", modePinned)
+	c.Image = other
+	h.r.Apply(docOf(vmSpec("a", modePinned), c, wspec("ctr", modeOnDemand)))
+	h.settled()
+	if got := api.fd.callsWith("create op-wl-c"); len(got) != 0 {
+		t.Fatalf("a VM was created during the image collection: %v", got)
+	}
+	close(gate)
+	h.waitState("c", StateRunning)
+	got := api.fd.callsWith("gc ")
+	if len(got) < 2 || got[1] != "gc "+testImage {
+		t.Fatalf("collections %v, want one keeping only a's image after b left", got)
+	}
+}
+
+func sortedStrings(s ...string) []string {
+	sort.Strings(s)
+	return s
 }

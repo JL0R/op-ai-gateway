@@ -29,6 +29,11 @@ type (
 	sweeper interface {
 		Sweep(ctx context.Context, graceful func(runtimeID string) bool) error
 	}
+	// imageCollector removes the images no reference in keep names and no
+	// created instance uses, also those an earlier agent left.
+	imageCollector interface {
+		GCImages(ctx context.Context, keep []string) error
+	}
 )
 
 // vmAPI is the vm.Backend surface the adapter uses (*vm.Backend).
@@ -47,6 +52,7 @@ type vmAPI interface {
 	Restart(ctx context.Context, id string, grace time.Duration) error
 	Stats(ctx context.Context, id string) (vm.Stats, error)
 	RemoveImage(ctx context.Context, ref string) error
+	GCImages(ctx context.Context, keep []string) error
 	Pause(ctx context.Context, id string) error
 	Unpause(ctx context.Context, id string) error
 	Exec(ctx context.Context, id string, cmd []string) (execID string, code int, err error)
@@ -73,7 +79,8 @@ var (
 	_ backend   = (*vmBackend)(nil)
 	_ preparing = (*vmBackend)(nil)
 	_ closer    = (*vmBackend)(nil)
-	_ sweeper   = (*vmBackend)(nil)
+	_ sweeper        = (*vmBackend)(nil)
+	_ imageCollector = (*vmBackend)(nil)
 )
 
 // reasonCodeRe is the shape of a reason the gateway accepts.
@@ -282,6 +289,10 @@ func (v *vmBackend) Stats(ctx context.Context, id string) (docker.Stats, error) 
 
 func (v *vmBackend) RemoveImage(ctx context.Context, ref string) error {
 	return vmErr(v.b.RemoveImage(ctx, ref), vm.ReasonImageRemoveFailed)
+}
+
+func (v *vmBackend) GCImages(ctx context.Context, keep []string) error {
+	return vmErr(v.b.GCImages(ctx, keep), vm.ReasonImageRemoveFailed)
 }
 
 func (v *vmBackend) Pause(ctx context.Context, id string) error {

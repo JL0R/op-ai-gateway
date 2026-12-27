@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -45,7 +46,6 @@ const (
 	imgSuffix          = ".img"
 	metaSuffix         = ".json"
 	tmpSuffix          = ".tmp"
-	zeroDigest         = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 var (
@@ -145,12 +145,6 @@ func (c *rootfsCache) imgPath(hex string) string {
 
 func (c *rootfsCache) metaPath(hex string) string {
 	return filepath.Join(c.rootfsDir(), hex+metaSuffix)
-}
-
-// blobRoot is the dir that holds sha256/: the virtiofs share of a
-// preparation.
-func (c *rootfsCache) blobRoot() string {
-	return filepath.Dir(filepath.Dir(c.puller.BlobPath(zeroDigest)))
 }
 
 // PreparingMB is the memory of the preparation VMs in flight.
@@ -392,7 +386,7 @@ type prepRun struct {
 // qemu reports its CID in use.
 func (r *prepRun) run(ctx context.Context, img ocipull.Image, tmp string) error {
 	for attempt := 1; ; attempt++ {
-		err := r.boot(ctx, tmp)
+		err := r.boot(ctx, img, tmp)
 		if err == nil {
 			err = r.converse(ctx, img)
 		}
@@ -406,9 +400,10 @@ func (r *prepRun) run(ctx context.Context, img ocipull.Image, tmp string) error 
 	}
 }
 
-// boot reserves a CID, records the state and starts virtiofsd on the blob
-// store, then qemu in prepare mode with tmp as its only disk.
-func (r *prepRun) boot(ctx context.Context, tmp string) error {
+// boot reserves a CID, records the state and starts virtiofsd on the
+// preparation's own blob share (shareBlobs), then qemu in prepare mode with
+// tmp as its only disk.
+func (r *prepRun) boot(ctx context.Context, img ocipull.Image, tmp string) error {
 	c := r.c
 	cid, err := c.cids.Reserve(func() map[uint32]bool { return stateCIDs(c.dir) })
 	if err != nil {
@@ -429,8 +424,12 @@ func (r *prepRun) boot(ctx context.Context, tmp string) error {
 	if err := os.MkdirAll(sd, 0o700); err != nil {
 		return err
 	}
+	share, err := r.shareBlobs(img)
+	if err != nil {
+		return err
+	}
 	sock := shareSocket(c.dir, cid, 0)
-	vfs, err := c.launch.Start(ctx, LaunchCmd{Path: r.tools.Virtiofsd, Args: virtiofsdArgs(sock, c.blobRoot(), true)})
+	vfs, err := c.launch.Start(ctx, LaunchCmd{Path: r.tools.Virtiofsd, Args: virtiofsdArgs(sock, share, true)})
 	if err != nil {
 		return err
 	}
@@ -459,6 +458,57 @@ func (r *prepRun) boot(ctx context.Context, tmp string) error {
 	r.qemu, r.qemuDone = q, watch(q)
 	r.st.PIDs.QEMU = q.Pid()
 	return writeState(r.rd, r.st)
+}
+
+// shareBlobs builds <run dir>/blobs/sha256/ with hard links (copies across
+// filesystems) of just img's layer blobs, the layout the guest reads, and
+// returns <run dir>/blobs. The preparation VM parses untrusted layers, so it
+// never sees the rest of the blob store (other images, pulled with other
+// definitions' credentials). A missing blob is left out: the guest then
+// fails that layer as before. The run dir's removal removes the share.
+func (r *prepRun) shareBlobs(img ocipull.Image) (string, error) {
+	share := filepath.Join(r.rd, "blobs")
+	dst := filepath.Join(share, "sha256")
+	if err := os.RemoveAll(share); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return "", err
+	}
+	for _, l := range img.Layers {
+		h, ok := digestHex(l.Digest)
+		if !ok {
+			return "", prepFailed()
+		}
+		err := linkOrCopy(r.c.puller.BlobPath(l.Digest), filepath.Join(dst, h))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+	}
+	return share, nil
+}
+
+// linkOrCopy hard-links src at dst, or copies it (read-only) when the link
+// fails, as across filesystems.
+func linkOrCopy(src, dst string) error {
+	err := os.Link(src, dst)
+	if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o400)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // converse sends hello and prepare over the control port, waits for

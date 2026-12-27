@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"op-ai-server-agent/internal/ocipull"
 	"op-ai-server-agent/internal/vmproto"
 	"strconv"
 	"strings"
@@ -571,6 +572,27 @@ func (b *Backend) InUseImages() map[string]bool {
 		out[in.rootfs.Digest] = true
 	}
 	return out
+}
+
+// GCImages removes every prepared image whose digest no reference in keep
+// pins and that no created instance uses, then the blobs no remaining image
+// needs: also the images an earlier agent process prepared, which no
+// RemoveImage of this process would ever name. A preparation in flight and
+// a resolve between its pull and its preparation are never collected
+// (rootfsCache.GC). Errors: Error{image_remove_failed}.
+func (b *Backend) GCImages(_ context.Context, keep []string) error {
+	digests := make(map[string]bool, len(keep))
+	for _, ref := range keep {
+		if r, err := ocipull.ParseRef(ref); err == nil {
+			digests[r.Digest] = true
+		}
+	}
+	b.imgMu.Lock()
+	defer b.imgMu.Unlock()
+	if err := b.cache.GC(digests, b.InUseImages()); err != nil {
+		return &Error{Reason: ReasonImageRemoveFailed}
+	}
+	return nil
 }
 
 // RemoveImage removes the prepared rootfs of ref and the blobs no other

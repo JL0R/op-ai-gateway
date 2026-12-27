@@ -4,10 +4,51 @@
 package wlrt
 
 import (
+	"bytes"
+	"log/slog"
 	"op-ai-server-agent/internal/wlrt/docker"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// syncLog is a slog destination a test reads while the runtime writes.
+type syncLog struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *syncLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *syncLog) count(level, msg string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, line := range strings.Split(l.b.String(), "\n") {
+		if strings.Contains(line, "level="+level) && strings.Contains(line, msg) {
+			n++
+		}
+	}
+	return n
+}
+
+// captureSlog sends the default logger to a syncLog at debug level for the
+// test.
+func captureSlog(t *testing.T) *syncLog {
+	t.Helper()
+	var l syncLog
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&l, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &l
+}
+
+const stuckMsg = "could be neither stopped nor killed"
 
 // vmVolumeHarness is vmHarness with an areas directory and a volume
 // listener whose pushes are recorded in the vm fake's call log.
@@ -144,27 +185,73 @@ func TestContainerVolumeEntryWaitsForVMSweep(t *testing.T) {
 	h.waitState("vc", StateRunning)
 }
 
-// A Docker adoption that hangs past adoptAttemptTimeout counts as failed,
-// never as done: entries on Docker and vm entries with volumes are
-// docker_not_usable until it ends with success.
-func TestDockerAdoptionTimeoutCountsAsFailed(t *testing.T) {
+// A Docker adoption that hangs past adoptAttemptTimeout holds the vm entries
+// with volumes as failed (docker_not_usable) until it ends with success; it
+// is no Docker failure, so a container entry keeps waiting for the adoption
+// and its Ensure is answered once the adoption is done.
+func TestDockerAdoptionTimeoutHoldsOnlyVMVolumeEntries(t *testing.T) {
 	fd := newFakeDocker()
 	gate := make(chan struct{})
 	fd.listGate = gate
 	fd.images[testImage] = true
 	h, api, vl := vmVolumeHarness(t, fd, nil)
 	api.fd.images[testImage] = true
-	h.r.Apply(docOf(vmVolumeSpec(vl), wspec("box", modePinned)))
+	h.r.Apply(docOf(vmVolumeSpec(vl), wspec("box", modeOnDemand)))
 	h.settled()
 	h.adv(adoptAttemptTimeout)
 	h.waitReason("vc", StateStopped, ReasonDockerNotUsable)
-	h.waitReason("box", StateStopped, ReasonDockerNotUsable)
 	if got := api.fd.callsWith("create op-wl-vc"); len(got) != 0 {
 		t.Fatalf("the VM with volumes was created after the timeout: %v", got)
 	}
+	var dockerErr string
+	h.r.call(func() { dockerErr = h.r.dockerErr })
+	if dockerErr != "" {
+		t.Fatalf("a slow adoption failed Docker (%q)", dockerErr)
+	}
+	if st, _ := h.status("box"); st.Reason == ReasonDockerNotUsable {
+		t.Fatalf("container entry %+v after a slow adoption, want it waiting", st)
+	}
+	box := h.ensureAsync("box")
+	h.settled()
 	close(gate)
+	if res := recvEnsure(t, box); res.err != nil {
+		t.Fatalf("Ensure of a container entry across a slow adoption: %v", res.err)
+	} else {
+		res.release()
+	}
 	h.waitState("vc", StateRunning)
-	h.waitState("box", StateRunning)
+}
+
+// On a Docker-only host a slow adoption never turns container entries into
+// docker_not_usable: they wait for it as before VM isolation existed.
+func TestSlowDockerAdoptionSparesDockerOnlyHost(t *testing.T) {
+	fd := newFakeDocker()
+	gate := make(chan struct{})
+	fd.listGate = gate
+	fd.images[testImage] = true
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("pin", modePinned), wspec("box", modeOnDemand)))
+	h.settled()
+	box := h.ensureAsync("box")
+	h.adv(adoptAttemptTimeout + time.Minute)
+	h.settled()
+	for _, id := range []string{"pin", "box"} {
+		if st, _ := h.status(id); st.Reason == ReasonDockerNotUsable {
+			t.Fatalf("%s = %+v after a slow adoption on a Docker-only host", id, st)
+		}
+	}
+	select {
+	case res := <-box:
+		t.Fatalf("Ensure answered during the adoption: %+v", res)
+	default:
+	}
+	close(gate)
+	if res := recvEnsure(t, box); res.err != nil {
+		t.Fatalf("Ensure after the slow adoption: %v", res.err)
+	} else {
+		res.release()
+	}
+	h.waitState("pin", StateRunning)
 }
 
 // A stale container of a definition with volumes that can be neither
@@ -181,6 +268,7 @@ func TestUnstoppableStaleVolumeContainerHoldsVMVolumeEntry(t *testing.T) {
 	})
 	fd.stopErr = &docker.Error{Reason: docker.ReasonDaemonError}
 	fd.killErr = &docker.Error{Reason: docker.ReasonDaemonError}
+	logs := captureSlog(t)
 	h, api, vl := vmVolumeHarness(t, fd, nil)
 	api.fd.images[testImage] = true
 	h.r.Apply(docOf(vmVolumeSpec(vl), wspec("plain", modePinned)))
@@ -203,6 +291,16 @@ func TestUnstoppableStaleVolumeContainerHoldsVMVolumeEntry(t *testing.T) {
 	h.waitFor("the second kill", func() bool { return len(fd.callsWith("kill old-run")) == 2 })
 	h.settled()
 	h.waitReason("vc", StateStopped, ReasonDockerNotUsable)
+	h.adv(adoptRetryInterval)
+	h.waitFor("the third kill", func() bool { return len(fd.callsWith("kill old-run")) == 3 })
+	h.settled()
+	// One warning names the container; the retries log at debug level.
+	if n := logs.count("WARN", stuckMsg); n != 1 {
+		t.Fatalf("%d warnings for one stuck container over three attempts, want 1", n)
+	}
+	if n := logs.count("DEBUG", stuckMsg); n != 2 {
+		t.Fatalf("%d debug lines for the two retries, want 2", n)
+	}
 	fd.mu.Lock()
 	fd.stopErr, fd.killErr = nil, nil
 	fd.mu.Unlock()
@@ -229,6 +327,7 @@ func TestUnstoppableStaleContainerSparesDockerEntries(t *testing.T) {
 	fd.killErr = &docker.Error{Reason: docker.ReasonDaemonError}
 	dir := t.TempDir()
 	vl := newVolumeListener(t, fd)
+	logs := captureSlog(t)
 	h := newHarness(t, fd, func(o *Options) { o.AreasDir, o.AreaGrace = dir, time.Hour })
 	h.r.Apply(docOf(volumeSpec(vl.srv, false), wspec("plain", modePinned)))
 	h.waitFor("the graceful stop of the stale container", func() bool { return len(fd.callsWith("kill gone-run")) == 1 })
@@ -250,6 +349,16 @@ func TestUnstoppableStaleContainerSparesDockerEntries(t *testing.T) {
 	}
 	if plainLabels[labelVolumes] != "" {
 		t.Fatalf("a container without volumes is labelled as having volumes: %v", plainLabels)
+	}
+	// Nothing waits for it here: no retry loop and no warning about vm
+	// entries.
+	h.adv(adoptRetryInterval)
+	h.settled()
+	if got := fd.callsWith("kill gone-run"); len(got) != 1 {
+		t.Fatalf("kill calls %v on a Docker-only host, want the one of the adoption", got)
+	}
+	if n := logs.count("WARN", stuckMsg) + logs.count("DEBUG", stuckMsg); n != 0 {
+		t.Fatalf("%d stuck-container log lines on a Docker-only host, want none", n)
 	}
 }
 

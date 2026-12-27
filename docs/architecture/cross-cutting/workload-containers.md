@@ -479,9 +479,13 @@ across an agent restart) may still write its volume. A failed Docker adoption ag
 `docker_unreachable` included, is not settled: Docker's live-restore can keep such a container running.
 Until it succeeds, VM entries with volumes read `stopped`/`docker_not_usable`; while the VM sweep fails
 they read `stopped`/`vm_not_usable`. A stale container with volumes that can be neither stopped nor killed
-fails no adoption: it holds only the VM entries with volumes back until a retry stops it (a container entry's
-own start sweeps its id). A host that runs only VMs and has Docker installed should therefore
-set `workload_allow_docker=false`. A Docker adoption attempt that hangs counts as failed after 2 minutes.
+fails no adoption: it holds only the VM entries with volumes back until a retry every 5 s stops it (a
+container entry's own start sweeps its id); the agent logs it once at warning level, and on a host without
+the VM backend nothing waits for it and nothing retries. A host that runs only VMs and has Docker installed
+should therefore set `workload_allow_docker=false`. A Docker adoption attempt that takes longer than 2 minutes
+holds the VM entries with volumes as `stopped`/`docker_not_usable` until it ends; it fails nothing else:
+container entries wait for the adoption however long it takes (each stale container with volumes is
+stopped with its grace, one after the other), as they did before VM isolation.
 
 ### 3.7 Status in the telemetry sample
 
@@ -1334,8 +1338,9 @@ reference to use the mirror, and the allowlist must then list that repository
 VM** so that no untrusted tar is unpacked by the host
 ([ADR-193](../09-architecture-decisions.md#adr-193--the-agent-pulls-oci-images-itself-and-builds-each-images-rootfs-in-a-preparation-vm)):
 the agent creates a sparse `<workload_vm_dir>/rootfs/<hex>.img.tmp` of `workload_vm_rootfs_max_mb` (default
-8192 MiB), boots the guest in prepare mode (512 MiB, 1 vCPU, no network, the blobs shared read-only over
-virtiofs), and the guest runs `mke2fs`, applies the layers in order (whiteouts and opaque directories
+8192 MiB), boots the guest in prepare mode (512 MiB, 1 vCPU, no network, and shared read-only over virtiofs only
+this image's layer blobs: hard links, or copies across filesystems, in the preparation's run directory, so
+the VM that parses untrusted layers never sees another image's blobs), and the guest runs `mke2fs`, applies the layers in order (whiteouts and opaque directories
 included) and writes the image's run configuration to `/.op/config.json`. At most **6 minutes** per
 preparation. The committed image `<hex>.img` and its metadata `<hex>.json` are read-only (`0444`). One
 preparation per digest runs at a time; a second start of the same image waits for it (and retries itself
@@ -1346,7 +1351,11 @@ version is `guest_mismatch`. An image larger than the rootfs cap fails its prepa
 image needs) once no current spec on the VM backend and no held VM uses it, as for Docker
 ([§3.4](#34-lifecycle)); an image a created VM uses is never removed (`image_in_use`), and a start of an
 image whose removal is in flight waits for it. The startup sweep removes temporary files and half-written
-entries of the rootfs cache. Images prepared by an earlier agent process are not removed by a later one.
+entries of the rootfs cache. Because the cache belongs to the agent alone (unlike Docker's image store), the
+agent also **collects** it: once the startup sweep has succeeded, and again whenever a VM definition leaves
+the document, every image that no current VM entry and no held VM names is removed with the blobs only it
+needs, also the images an earlier agent process prepared. A created VM's image and a preparation in flight
+are never collected, and a VM start waits for a collection in flight.
 
 ### 14.4 The guest bundle
 
