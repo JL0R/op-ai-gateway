@@ -83,7 +83,7 @@ func (b *Backend) sweepOne(ctx context.Context, rd string, st InstanceState, gra
 	}
 	if st.Kind != KindPrep && r.qemu.alive() && graceful != nil && graceful(st.RuntimeID) {
 		if conn := b.reconnect(ctx, st); conn != nil {
-			ctl := &control{conn: conn}
+			ctl := newControl(conn)
 			r.ctl = ctl
 			go b.readControl(r, ctl)
 		}

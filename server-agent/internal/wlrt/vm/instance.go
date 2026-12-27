@@ -40,6 +40,10 @@ type instance struct {
 	// it can give up on a ctx.
 	op chan struct{}
 
+	// logs keeps the instance's log lines across its boots and feeds the
+	// readers of Logs and AttachStderr.
+	logs *logHub
+
 	// Guarded by Backend.mu.
 	cid uint32
 	st  InstanceState
@@ -64,6 +68,8 @@ type vmRun struct {
 	// exitCh closes once the workload is known to have ended: the guest
 	// reported exited, or qemu is gone.
 	exitCh chan struct{}
+	// logs is the instance's log hub (nil for a leftover).
+	logs *logHub
 
 	// Guarded by Backend.mu.
 	qemu       *vmProc
@@ -74,6 +80,8 @@ type vmRun struct {
 	exitCode   int
 	startedAt  time.Time
 	finishedAt time.Time
+	// paused: QMP stop was sent and no cont since.
+	paused bool
 }
 
 func newRun() *vmRun { return &vmRun{exitCh: make(chan struct{})} }
@@ -168,32 +176,64 @@ func doneOf(p *vmProc) <-chan struct{} {
 	return p.done
 }
 
-// control is the agent's side of the guest's control connection.
+// control is the agent's side of the guest's control connection. Requests
+// that the guest answers (exec, exec_status, restart) run one at a time:
+// the guest's error frames carry no request id, so only the request in
+// flight can own one (io.go).
 type control struct {
 	conn net.Conn
 	wmu  sync.Mutex
 	once sync.Once
+	// closed is closed with the connection.
+	closed chan struct{}
+	// slot holds a token while a request is in flight; the reader frees it
+	// once the request's replies are in, close frees it otherwise.
+	slot chan struct{}
+
+	mu  sync.Mutex
+	cur *request
+}
+
+func newControl(conn net.Conn) *control {
+	return &control{conn: conn, closed: make(chan struct{}), slot: make(chan struct{}, 1)}
 }
 
 // send writes one frame; ctx ending aborts the write and closes the
-// connection (a frame may be half written).
+// connection (a frame may be half written). A write that completed before
+// the abort took hold keeps the connection: its expired deadline is
+// cleared.
 func (c *control) send(ctx context.Context, m vmproto.Msg) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	disarm := armCancel(ctx, c.conn.SetWriteDeadline)
 	err := vmproto.WriteMsg(c.conn, m)
 	if disarm() {
-		c.close()
-		return ctx.Err()
+		if err != nil {
+			c.close()
+			return ctx.Err()
+		}
+		_ = c.conn.SetWriteDeadline(time.Time{})
 	}
 	return err
 }
 
+// close closes the connection and fails the request in flight.
 func (c *control) close() {
 	if c == nil {
 		return
 	}
-	c.once.Do(func() { _ = c.conn.Close() })
+	c.once.Do(func() {
+		_ = c.conn.Close()
+		close(c.closed)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if rq := c.cur; rq != nil {
+			c.cur = nil
+			rq.err = errControlClosed
+			close(rq.done)
+			<-c.slot
+		}
+	})
 }
 
 // clockCtx is ctx, also cancelled once d has passed on the backend clock.
@@ -214,16 +254,21 @@ func (b *Backend) runOf(in *instance) *vmRun {
 	return in.run
 }
 
-// recordExit records how r ended (the first record wins) and closes its
-// exitCh.
+// recordExit records how r ended (the first record wins), closes its
+// exitCh, and then ends the log readers that follow r.
 func (b *Backend) recordExit(r *vmRun, code int) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if r.exited {
+		b.mu.Unlock()
 		return
 	}
 	r.exited, r.exitCode, r.finishedAt = true, code, b.clk.Now()
 	close(r.exitCh)
+	started := r.started
+	b.mu.Unlock()
+	if r.logs != nil {
+		r.logs.endRun(r, started)
+	}
 }
 
 // Start boots instance id: passt, one virtiofsd per mount, then qemu; then
@@ -241,6 +286,11 @@ func (b *Backend) Start(ctx context.Context, id string) error {
 		return err
 	}
 	defer in.unlock()
+	return b.startLocked(ctx, in)
+}
+
+// startLocked is Start with the instance's op lock held.
+func (b *Backend) startLocked(ctx context.Context, in *instance) error {
 	if r := b.runOf(in); r != nil && anyAlive(b.procsOf(r)) {
 		b.mu.Lock()
 		running := r.started && !r.exited
@@ -256,9 +306,11 @@ func (b *Backend) Start(ctx context.Context, id string) error {
 	}
 	for attempt := 1; ; attempt++ {
 		r := newRun()
+		r.logs = in.logs
 		b.mu.Lock()
 		in.run = r
 		b.mu.Unlock()
+		in.logs.beginRun(r)
 		err := b.boot(ctx, in, r, tools)
 		if err == nil {
 			return nil
@@ -447,7 +499,7 @@ func (b *Backend) handshake(ctx context.Context, cancel context.CancelCauseFunc,
 	if err != nil {
 		return err
 	}
-	ctl := &control{conn: conn}
+	ctl := newControl(conn)
 	ok := false
 	defer func() {
 		if !ok {
@@ -576,13 +628,24 @@ func (b *Backend) readControl(r *vmRun, ctl *control) {
 			return
 		}
 		b.onGuestMsg(r, m)
+		ctl.deliver(m)
 	}
 }
 
-// onGuestMsg handles one unsolicited guest frame.
+// onGuestMsg handles one guest frame for the run's state: the workload's
+// exit, a log line, an exec's result.
 func (b *Backend) onGuestMsg(r *vmRun, m vmproto.Msg) {
-	if m.Type == "exited" {
+	switch m.Type {
+	case "exited":
 		b.recordExit(r, m.Exited.Code)
+	case "log":
+		if r.logs != nil {
+			r.logs.add(r, m.Log, b.clk.Now())
+		}
+	case "exec_result":
+		if !m.ExecResult.Running {
+			b.execFinished(r, m.ExecResult.ID, m.ExecResult.Code)
+		}
 	}
 }
 
@@ -612,8 +675,16 @@ func (b *Backend) Stop(ctx context.Context, id string, grace time.Duration) erro
 
 func (b *Backend) stopRun(ctx context.Context, r *vmRun, qmp string, grace time.Duration) {
 	b.mu.Lock()
-	ctl, qemu, exited := r.ctl, r.qemu, r.exited
+	ctl, qemu, exited, paused := r.ctl, r.qemu, r.exited, r.paused
 	b.mu.Unlock()
+	if paused && qemu.alive() && ctx.Err() == nil {
+		// A paused guest cannot hear the stop: resume it first.
+		if b.qmpCommand(ctx, qmp, "cont") == nil {
+			b.mu.Lock()
+			r.paused = false
+			b.mu.Unlock()
+		}
+	}
 	if ctl != nil && !exited && qemu.alive() && ctx.Err() == nil {
 		sctx, cancel := b.clockCtx(ctx, grace+stopReplySlack)
 		msg := vmproto.Msg{Type: "stop", Stop: &vmproto.Stop{GraceMS: int(grace / time.Millisecond)}}

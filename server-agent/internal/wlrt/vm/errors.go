@@ -15,6 +15,25 @@ const (
 	ReasonRootfsPrepareFailed = "rootfs_prepare_failed"
 	ReasonImagePullFailed     = "image_pull_failed"
 	ReasonImageDigestRequired = "image_digest_required"
+	// ReasonNotRunning: the instance's workload does not run (exec, dial,
+	// attach, pause, stats).
+	ReasonNotRunning = "not_running"
+	// ReasonExecFailed: the guest refused an exec, or the VM went away
+	// before its result.
+	ReasonExecFailed = "exec_failed"
+	// ReasonDialFailed: a data connection could not be opened (a
+	// malformed address, a vsock failure, or the guest's refusal).
+	ReasonDialFailed = "dial_failed"
+	// ReasonAttachBusy: another stdio attachment is open.
+	ReasonAttachBusy = "attach_busy"
+	// ReasonQMPFailed: a QMP command (pause, unpause) failed.
+	ReasonQMPFailed = "qmp_failed"
+	// ReasonStatsUnavailable: qemu's usage could not be read.
+	ReasonStatsUnavailable = "stats_unavailable"
+	// ReasonImageInUse: a created instance runs on the image.
+	ReasonImageInUse = "image_in_use"
+	// ReasonImageRemoveFailed: the image or its blobs could not be removed.
+	ReasonImageRemoveFailed = "image_remove_failed"
 )
 
 // Error is a VM failure with a stable reason code.

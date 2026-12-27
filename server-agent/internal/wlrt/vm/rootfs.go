@@ -729,6 +729,20 @@ func (c *rootfsCache) Sweep() error {
 // Puller.Remove). While a resolve sits between its pull and its
 // preparation, every blob is kept.
 func (c *rootfsCache) GC(keep, inUse map[string]bool) error {
+	return c.gc(func(d string) bool { return keep[d] || inUse[d] })
+}
+
+// Remove removes the image of digest unless it is in inUse, then the blobs
+// no remaining image and no preparation in flight needs, as GC does. Every
+// other image is kept: the check and the removal are one step under the
+// cache's lock, so an image published meanwhile is never collected.
+func (c *rootfsCache) Remove(digest string, inUse map[string]bool) error {
+	return c.gc(func(d string) bool { return d != digest || inUse[d] })
+}
+
+// gc removes every image that keep rejects and that is not in flight, then
+// the blobs no remaining image and no preparation in flight needs.
+func (c *rootfsCache) gc(keep func(digest string) bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entries, err := c.rootfsEntries()
@@ -748,7 +762,7 @@ func (c *rootfsCache) GC(keep, inUse map[string]bool) error {
 			continue
 		}
 		h, _ := digestHex(d)
-		if keep[d] || inUse[d] || c.flights[d] != nil {
+		if keep(d) || c.flights[d] != nil {
 			if m, ok := c.readMeta(h); ok {
 				for _, b := range m.blobs() {
 					keepBlobs[b] = true

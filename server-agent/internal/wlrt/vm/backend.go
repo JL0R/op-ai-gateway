@@ -5,8 +5,6 @@ package vm
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"op-ai-server-agent/internal/ocipull"
 	"os"
@@ -110,8 +108,14 @@ type Backend struct {
 	scratchMB    int
 	agentVersion string
 
+	// imgMu orders Create's rootfs lookup and registration against
+	// RemoveImage's in-use check and removal.
+	imgMu sync.RWMutex
+
 	mu        sync.Mutex
 	instances map[string]*instance
+	// execs are the execs whose end is not known yet, by exec id (io.go).
+	execs map[string]*execEntry
 }
 
 // New returns a Backend. Puller and Source both nil is an error.
@@ -127,7 +131,7 @@ func New(o Options) (*Backend, error) {
 		launch: o.launcher, dial: o.dial, clk: o.clock, procStat: o.procStat,
 		cmdline: o.cmdline, signalPid: o.signal,
 		scratchMB: o.ScratchMB, agentVersion: o.AgentVersion,
-		instances: map[string]*instance{},
+		instances: map[string]*instance{}, execs: map[string]*execEntry{},
 	}
 	if b.launch == nil {
 		b.launch = NewLauncher()
@@ -169,18 +173,14 @@ func (b *Backend) Prepare(ctx context.Context, image, auth string) error {
 
 func notFound() error { return &Error{Reason: ReasonNotFound} }
 
-func newInstanceID() (string, error) {
-	var r [8]byte
-	if _, err := rand.Read(r[:]); err != nil {
-		return "", err
-	}
-	return "vm-" + hex.EncodeToString(r[:]), nil
-}
+func newInstanceID() (string, error) { return randomID("vm-") }
 
 // Create records a new instance of s: its rootfs must be prepared
 // (Error{not_found} otherwise). It reserves the instance's CID, held until
 // Remove, and writes its instance.json.
 func (b *Backend) Create(_ context.Context, s InstanceSpec) (string, error) {
+	b.imgMu.RLock()
+	defer b.imgMu.RUnlock()
 	rootfs, ok := b.src.Lookup(s.Image)
 	if !ok {
 		return "", notFound()
@@ -193,7 +193,10 @@ func (b *Backend) Create(_ context.Context, s InstanceSpec) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	in := &instance{id: id, spec: s, rootfs: rootfs, rd: runDir(b.dir, id), op: make(chan struct{}, 1), cid: cid}
+	in := &instance{
+		id: id, spec: s, rootfs: rootfs, rd: runDir(b.dir, id), op: make(chan struct{}, 1), cid: cid,
+		logs: newLogHub(),
+	}
 	in.st = InstanceState{
 		Kind: KindInstance, RuntimeID: s.RuntimeID, SpecHash: s.SpecHash, CID: cid,
 		QMPSocket: qmpSocket(b.dir, cid), AgentVersion: b.agentVersion,
@@ -314,7 +317,13 @@ func (b *Backend) Remove(ctx context.Context, id string) error {
 	}
 	b.mu.Lock()
 	delete(b.instances, id)
+	for eid, e := range b.execs {
+		if e.in == in {
+			delete(b.execs, eid)
+		}
+	}
 	b.mu.Unlock()
+	in.logs.closeAll()
 	b.cids.Release(cid)
 	return nil
 }

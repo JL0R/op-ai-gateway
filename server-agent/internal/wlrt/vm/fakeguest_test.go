@@ -356,6 +356,43 @@ type fakeGuest struct {
 	stops chan stopEvent
 	// hellos receives the CID of every hello.
 	hellos chan uint32
+
+	// onRestart answers a restart; nil → started.
+	onRestart func(s *guestSession, st *vmproto.Stop)
+	// restarts receives every restart request, after onRestart has run.
+	restarts chan restartEvent
+	// execHold keeps every exec running until finishExec; otherwise an
+	// exec ends at once with execCode. execRefuse, when set, refuses
+	// every exec with that error code.
+	execHold   bool
+	execCode   int
+	execRefuse string
+	// execs is the exec table: running or finished, until exec_status
+	// reports the result.
+	execs map[string]*fakeExec
+	// execReqs receives every exec request; statusReqs the ID of every
+	// exec_status.
+	execReqs   chan vmproto.Exec
+	statusReqs chan string
+	// dataHeaders receives the raw target header of every data connection.
+	dataHeaders chan string
+	// stdioBusy: a stdio attachment is open; stdioFree receives one value
+	// each time one ends.
+	stdioBusy bool
+	stdioFree chan struct{}
+}
+
+// restartEvent is a restart request the fake guest received.
+type restartEvent struct {
+	s       *guestSession
+	graceMS int
+}
+
+// fakeExec is one exec the fake guest runs.
+type fakeExec struct {
+	s       *guestSession
+	running bool
+	code    int
 }
 
 func newFakeGuest() *fakeGuest {
@@ -363,6 +400,9 @@ func newFakeGuest() *fakeGuest {
 		vms: map[uint32]*fakeProc{}, sessions: map[uint32]*guestSession{},
 		prepares: make(chan prepEvent, 16), starts: make(chan startEvent, 64),
 		stops: make(chan stopEvent, 64), hellos: make(chan uint32, 64),
+		restarts: make(chan restartEvent, 16), execs: map[string]*fakeExec{},
+		execReqs: make(chan vmproto.Exec, 64), statusReqs: make(chan string, 64),
+		dataHeaders: make(chan string, 64), stdioFree: make(chan struct{}, 16),
 	}
 }
 
@@ -387,12 +427,111 @@ func (g *fakeGuest) dial(ctx context.Context, cid, port uint32) (net.Conn, error
 	g.mu.Lock()
 	p := g.vms[cid]
 	g.mu.Unlock()
-	if p == nil || p.exited() || port != vmproto.ControlPort {
+	if p == nil || p.exited() || (port != vmproto.ControlPort && port != vmproto.DataPort) {
 		return nil, errors.New("fake vsock: connection reset")
 	}
 	a, b := net.Pipe()
+	if port == vmproto.DataPort {
+		go g.serveData(b)
+		return a, nil
+	}
 	go g.serve(&guestSession{c: b, vm: p, cid: cid})
 	return a, nil
+}
+
+// serveData is the guest's data port: it records the target header, then
+// echoes what it reads for "tcp <port>" and for the one "stdio" attachment
+// at a time (a second one is refused busy).
+func (g *fakeGuest) serveData(c net.Conn) {
+	defer func() { _ = c.Close() }()
+	var line []byte
+	one := make([]byte, 1)
+	for len(line) < 64 {
+		if _, err := io.ReadFull(c, one); err != nil {
+			return
+		}
+		if one[0] == '\n' {
+			break
+		}
+		line = append(line, one[0])
+	}
+	hdr := string(line)
+	g.dataHeaders <- hdr + "\n"
+	switch {
+	case strings.HasPrefix(hdr, "tcp "):
+		_ = vmproto.WriteTargetReply(c, "ok")
+		_, _ = io.Copy(c, c)
+	case hdr == "stdio":
+		g.mu.Lock()
+		busy := g.stdioBusy
+		g.stdioBusy = true
+		g.mu.Unlock()
+		if busy {
+			_ = vmproto.WriteTargetReply(c, "busy")
+			return
+		}
+		_ = vmproto.WriteTargetReply(c, "ok")
+		_, _ = io.Copy(c, c)
+		g.mu.Lock()
+		g.stdioBusy = false
+		g.mu.Unlock()
+		g.stdioFree <- struct{}{}
+	default:
+		_ = vmproto.WriteTargetReply(c, "bad_target")
+	}
+}
+
+// exec runs one fake exec: refused, held, or ended at once.
+func (g *fakeGuest) exec(s *guestSession, e vmproto.Exec) {
+	g.execReqs <- e
+	g.mu.Lock()
+	refuse, hold, code := g.execRefuse, g.execHold, g.execCode
+	if refuse == "" {
+		g.execs[e.ID] = &fakeExec{s: s, running: hold, code: code}
+	}
+	g.mu.Unlock()
+	switch {
+	case refuse != "":
+		s.send(vmproto.Msg{Type: "error", Error: &vmproto.Error{Code: refuse}})
+	case !hold:
+		s.send(vmproto.Msg{Type: "exec_result", ExecResult: &vmproto.ExecResult{ID: e.ID, Code: code}})
+	}
+}
+
+// execStatus answers exec_status as the real guest does: running, or the
+// result (then forgotten), or exec_unknown.
+func (g *fakeGuest) execStatus(s *guestSession, id string) {
+	g.statusReqs <- id
+	g.mu.Lock()
+	fe := g.execs[id]
+	if fe != nil && !fe.running {
+		delete(g.execs, id)
+	}
+	g.mu.Unlock()
+	switch {
+	case fe == nil:
+		s.send(vmproto.Msg{Type: "error", Error: &vmproto.Error{Code: "exec_unknown"}})
+	case fe.running:
+		s.send(vmproto.Msg{Type: "exec_result", ExecResult: &vmproto.ExecResult{ID: id, Running: true}})
+	default:
+		s.send(vmproto.Msg{Type: "exec_result", ExecResult: &vmproto.ExecResult{ID: id, Code: fe.code}})
+	}
+}
+
+// finishExec ends a held exec with code and sends its result to the
+// session that asked.
+func (g *fakeGuest) finishExec(t *testing.T, id string, code int) {
+	t.Helper()
+	g.mu.Lock()
+	fe := g.execs[id]
+	if fe != nil {
+		fe.running, fe.code = false, code
+	}
+	g.mu.Unlock()
+	if fe == nil {
+		t.Fatalf("no exec %s", id)
+	}
+	fe.s.send(vmproto.Msg{Type: "exec_result", ExecResult: &vmproto.ExecResult{ID: id, Code: code}})
 }
 
 // guestSession is one control connection on the guest side.
@@ -425,7 +564,7 @@ func (g *fakeGuest) serve(s *guestSession) {
 	default:
 	}
 	g.mu.Lock()
-	proto, reply, onPrepare, onStart, onStop := g.helloProto, g.helloReply, g.onPrepare, g.onStart, g.onStop
+	proto, reply, onPrepare, onStart, onStop, onRestart := g.helloProto, g.helloReply, g.onPrepare, g.onStart, g.onStop, g.onRestart
 	g.sessions[s.cid] = s
 	g.mu.Unlock()
 	if proto == 0 {
@@ -472,6 +611,21 @@ func (g *fakeGuest) serve(s *guestSession) {
 			// Recorded after onStop, so a timer it arms is armed then.
 			onStop(s, m.Stop)
 			g.stops <- ev
+		case m.Type == "restart":
+			ev := restartEvent{s: s}
+			if m.Stop != nil {
+				ev.graceMS = m.Stop.GraceMS
+			}
+			if onRestart == nil {
+				s.send(vmproto.Msg{Type: "started"})
+			} else {
+				onRestart(s, m.Stop)
+			}
+			g.restarts <- ev
+		case m.Type == "exec" && m.Exec != nil:
+			g.exec(s, *m.Exec)
+		case m.Type == "exec_status" && m.Exec != nil:
+			g.execStatus(s, m.Exec.ID)
 		default:
 			return
 		}
