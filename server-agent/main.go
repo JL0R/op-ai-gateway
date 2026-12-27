@@ -128,8 +128,9 @@ func main() {
 	// The workload prober exists only with at least one opt-in, so
 	// deps.Workload stays a genuine nil interface otherwise (no block on the
 	// wire).
+	var workloadProber *workload.Prober
 	if cfg.WorkloadConfigured() {
-		deps.Workload = workload.New(workload.Options{
+		workloadProber = workload.New(workload.Options{
 			AllowNative:  cfg.WorkloadAllowNative,
 			AllowDocker:  cfg.WorkloadAllowDocker,
 			AllowQEMU:    cfg.WorkloadAllowQEMU,
@@ -138,6 +139,7 @@ func main() {
 			GOOS:         goruntime.GOOS,
 			GOARCH:       goruntime.GOARCH,
 		})
+		deps.Workload = workloadProber
 	}
 
 	// cert_mode=proxy: stand up the agent-side TLS-terminating reverse proxy and
@@ -634,11 +636,11 @@ func main() {
 	}
 
 	// The workload document client and the container runtime it drives exist
-	// only with the Docker opt-in. Close leaves the containers running: the
-	// next agent adopts them.
-	if cfg.WorkloadAllowDocker {
+	// only with the Docker or the QEMU opt-in. Close leaves the Docker
+	// containers running: the next agent adopts them.
+	if cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU {
 		deps.WorkloadDocs = wlrt.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.WorkloadCachePath(), agentKey.Subkey(agentkey.PurposeWorkloadCache))
-		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS, trustStore.HTTPClient(0))
+		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS, trustStore.HTTPClient(0), workloadProber)
 		defer workloadRuntime.Close()
 		deps.WorkloadRuntime = newWorkloadRouterApplier(cfg, workloadRuntime)
 	}

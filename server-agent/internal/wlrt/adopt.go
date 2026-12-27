@@ -47,13 +47,22 @@ func (r *Runtime) beginAdoption() {
 			graceful[id] = true
 			continue // never adopted: see above
 		}
-		if !c.removed && r.block(c) == nil {
-			want[id] = c.spec.SpecHash
+		if !c.removed && r.block(c) == nil && c.spec.isolation() == IsolationContainer {
+			want[id] = c.spec.SpecHash // a vm entry's Docker container is stale
 		}
 	}
+	// The sweep is the Docker backend's (the vm backend's own sweep runs in
+	// this phase too once it has one); without a usable Docker the phase
+	// has nothing to sweep.
 	d := r.dockerBE
+	if !r.dockerUsable() {
+		d = nil
+	}
 	r.goDocker(func(ctx context.Context) func() {
-		res := adoptPipeline(ctx, d, want, graceful)
+		res := adoptResult{adopted: map[string]adopted{}}
+		if d != nil {
+			res = adoptPipeline(ctx, d, want, graceful)
+		}
 		return func() { r.adoptDone(res) }
 	})
 }

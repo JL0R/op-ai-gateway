@@ -64,9 +64,18 @@ var errNoVMBackend = errors.New("wlrt: no vm backend")
 // vsockHostSuffix marks the host part of a VM instance's address.
 const vsockHostSuffix = ".vsock"
 
-// backendFor is the backend spec's instances run on; nil when it is not
-// usable here (no Docker client).
-func (r *Runtime) backendFor(ContainerSpec) backend { return r.dockerBE }
+// backendFor is the backend spec's instances run on by its isolation; nil
+// when there is none here (no Docker client, no vm backend, an unknown
+// isolation). block refuses every spec without one.
+func (r *Runtime) backendFor(spec ContainerSpec) backend {
+	switch spec.isolation() {
+	case IsolationContainer:
+		return r.dockerBE
+	case IsolationVM:
+		return r.vmBackend()
+	}
+	return nil
+}
 
 // backendOf is the backend c's container runs on: the one recorded at its
 // start or adoption; a container without one is a Docker container (nil when
@@ -79,7 +88,7 @@ func (r *Runtime) backendOf(c *ctr) backend {
 }
 
 // vmBackend is the runtime's vm backend; nil = none.
-func (r *Runtime) vmBackend() backend { return nil }
+func (r *Runtime) vmBackend() backend { return r.o.VM }
 
 // dial connects to an instance address: a host ending in ".vsock" through
 // the vm backend, anything else over tcp.

@@ -248,6 +248,9 @@ type WorkloadContainerStatus struct {
 	// holder of the volume's lease that refused the start (only the part of
 	// the holder before its first slash, never the rest). Empty otherwise.
 	LeaseHolderServer string `json:"lease_holder_server,omitempty"`
+	// Isolation is "vm" for a container that runs in a VM; empty (absent)
+	// for a Docker container.
+	Isolation string `json:"isolation,omitempty"`
 	// Instances are the per-user instances of a per_user MCP container or an
 	// agent definition, in
 	// key order. Absent for every other container.

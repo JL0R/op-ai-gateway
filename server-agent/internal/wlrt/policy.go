@@ -58,6 +58,18 @@ type ContainerSpec struct {
 	// = not listed (an older gateway, or too many): retained directories
 	// then go by age only. Not part of SpecHash.
 	VolumeAreaIDs []string `json:"volume_area_ids"`
+	// Isolation is how the container runs: IsolationContainer (a Docker
+	// container; also when unset) or IsolationVM (a VM of the vm backend).
+	// The gateway hashes it into SpecHash.
+	Isolation string `json:"isolation,omitempty"`
+}
+
+// isolation is the spec's isolation kind; unset is IsolationContainer.
+func (s ContainerSpec) isolation() string {
+	if s.Isolation == "" {
+		return IsolationContainer
+	}
+	return s.Isolation
 }
 
 // normalizeAgent makes an agent definition what the runtime treats it as: a

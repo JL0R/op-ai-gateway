@@ -26,9 +26,11 @@ type ctr struct {
 	exitCode          *int
 
 	// be is the backend the current (or last) attempt runs on, set at its
-	// start or adoption. The Docker container (or VM instance) this runtime
-	// holds for the spec ("" = none), the spec hash and image it was created
-	// from, and its published port.
+	// start or adoption; after a failed start, the backend holding its
+	// leftover (swept there before a start on another backend). The Docker
+	// container (or VM instance) this runtime holds for the spec ("" =
+	// none), the spec hash and image it was created from, and its published
+	// port.
 	be           backend
 	dockerID     string
 	runningHash  string
@@ -127,7 +129,8 @@ type stopWhy struct {
 	kind    string // StateCrashed or StateStartFailed when failure
 }
 
-func (c *ctr) addr() string { return c.be.Addr(c.dockerID, c.hostPort) }
+// addrOf is where c's running container serves its port, on its backend.
+func (r *Runtime) addrOf(c *ctr) string { return r.backendOf(c).Addr(c.dockerID, c.hostPort) }
 
 func (c *ctr) protected() bool {
 	// A per_user definition runs no container of its own: only instances do.
@@ -209,8 +212,8 @@ func (r *Runtime) block(c *ctr) *blocked {
 	if ok, reason := ImagePermitted(c.spec.Image, r.o.AllowedImages, r.o.AllowGatewayImages); !ok {
 		return &blocked{StateNotPermitted, reason, ReasonNotPermitted}
 	}
-	if r.o.Docker == nil {
-		return &blocked{StateStopped, ReasonDockerNotUsable, ReasonDockerNotUsable}
+	if b := r.blockIsolation(c.spec.isolation()); b != nil {
+		return b
 	}
 	if c.spec.AdminState == adminForceStop {
 		return &blocked{StateStopped, ReasonForceStopped, ReasonForceStopped}
@@ -218,6 +221,35 @@ func (r *Runtime) block(c *ctr) *blocked {
 	if c.spec.Mode == modeManual && c.spec.AdminState != adminForceRun {
 		// manual runs only under force_running: administratively stopped.
 		return &blocked{StateStopped, ReasonManual, ReasonForceStopped}
+	}
+	return nil
+}
+
+// blockIsolation is why a spec of isolation iso may not run here: a
+// container entry where only VMs may run (the local workload_require_vm or
+// the document's isolation policy vm: the stricter side wins), a vm entry
+// without a vm backend or on one that is not usable (its kind reason), a
+// container entry without a Docker client, and an isolation the agent does
+// not know (refused rather than run with a weaker one).
+func (r *Runtime) blockIsolation(iso string) *blocked {
+	if iso != IsolationVM && (r.o.RequireVM || r.isolationPolicy == IsolationVM) {
+		return &blocked{StateNotPermitted, ReasonVMRequired, ReasonNotPermitted}
+	}
+	switch iso {
+	case IsolationVM:
+		vm := r.vmBackend()
+		if vm == nil {
+			return &blocked{StateNotPermitted, ReasonVMNotEnabled, ReasonNotPermitted}
+		}
+		if reason := vm.Usable(); reason != "" {
+			return &blocked{StateStopped, reason, ReasonNotPermitted}
+		}
+	case IsolationContainer:
+		if r.o.Docker == nil {
+			return &blocked{StateStopped, ReasonDockerNotUsable, ReasonDockerNotUsable}
+		}
+	default:
+		return &blocked{StateNotPermitted, ReasonNotPermitted, ReasonNotPermitted}
 	}
 	return nil
 }
@@ -346,6 +378,12 @@ func (r *Runtime) beginStart(c *ctr) {
 	network := docker.NetworkPrefix + c.id
 	c.runningHash, c.runningImage, c.runningStdio = spec.SpecHash, spec.Image, isStdio(spec)
 	be := r.backendFor(spec)
+	var leftoverOn backend
+	if old := r.backendOf(c); c.leftover && old != nil && old.Kind() != be.Kind() {
+		// The leftover of a failed cleanup is on the backend that made it:
+		// swept there before this attempt starts on another one.
+		leftoverOn = old
+	}
 	c.be = be
 	id := c.id
 	progress := func(pulling bool) {
@@ -377,7 +415,7 @@ func (r *Runtime) beginStart(c *ctr) {
 			}
 		})
 	}
-	job := startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, spec: spec, stdio: isStdio(spec), progress: progress, policy: r.policyMounts}
+	job := startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, spec: spec, stdio: isStdio(spec), progress: progress, policy: r.policyMounts, leftoverOn: leftoverOn}
 	areas, wait := c.areaSpecs, c.areaWait
 	if c.parent == "" && len(spec.Volumes) > 0 && r.o.AreasDir != "" {
 		// A single-instance container's volumes, from the document.
@@ -408,7 +446,8 @@ func (r *Runtime) beginStart(c *ctr) {
 }
 
 type startResult struct {
-	// be is the backend the attempt ran on.
+	// be is the backend the attempt ran on (the one holding the leftover
+	// when its sweep failed).
 	be       backend
 	dockerID string
 	info     docker.ContainerInfo
@@ -432,7 +471,8 @@ func (res *startResult) closeStderr() {
 // container id, its network, the image with its registry auth, the spec the
 // create config is built from, progress (posts the pulling state back to
 // the owner), the instance's areas to open (nil when none) with the mount
-// policy, and mounts (tests only) replacing the areas' mounts.
+// policy, mounts (tests only) replacing the areas' mounts, and leftoverOn,
+// the other backend holding a leftover of this id (nil when none).
 type startJob struct {
 	id, network string
 	image, auth string
@@ -442,14 +482,20 @@ type startJob struct {
 	areas       func(ctx context.Context) (*instanceAreas, error)
 	policy      func(mounts []docker.Mount) error
 	mounts      func(mounts []docker.Mount) []docker.Mount
+	leftoverOn  backend
 }
 
-// startPipeline (off the owner): sweep leftovers of this id, open and pull
-// the instance's area working copies, check their mounts against the mount
-// policy, recreate the network, create (pulling on a missing image), start
-// and inspect.
+// startPipeline (off the owner): sweep leftovers of this id (first on the
+// other backend holding one), open and pull the instance's area working
+// copies, check their mounts against the mount policy, recreate the network,
+// create (pulling on a missing image), start and inspect.
 func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 	id, network := job.id, job.network
+	if job.leftoverOn != nil {
+		if err := sweep(ctx, job.leftoverOn, id, network); err != nil {
+			return startResult{be: job.leftoverOn, err: err}
+		}
+	}
 	if err := sweep(ctx, d, id, network); err != nil {
 		return startResult{be: d, err: err}
 	}
@@ -577,7 +623,8 @@ func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	if res.err != nil {
 		res.closeStderr()
 		reason := reasonOf(res.err)
-		c.dockerID, c.leftover = res.dockerID, true
+		// The stop pipeline sweeps where the attempt left something.
+		c.be, c.dockerID, c.leftover = res.be, res.dockerID, true
 		c.leaseHolderServer = refusalHolderServer(res.err)
 		r.failWaiters(c, startErr(reason))
 		r.beginStop(c, stopWhy{reason: reason, failure: true, kind: StateStartFailed})
@@ -624,7 +671,7 @@ func (r *Runtime) probe(c *ctr) {
 		return
 	}
 	c.healthBusy = true
-	gen, addr, path := c.gen, c.addr(), c.spec.HealthPath
+	gen, addr, path := c.gen, r.addrOf(c), c.spec.HealthPath
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()

@@ -27,7 +27,7 @@ func (r *recordingHostInfo) SetHostInfo(hi runtimectl.HostInfo) {
 func TestNewWorkloadRuntimeTeesHostInfo(t *testing.T) {
 	next := &recordingHostInfo{}
 	deps := agent.Deps{HostInfo: next}
-	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &deps, "windows", nil)
+	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &deps, "windows", nil, nil)
 	defer rt.Close()
 	deps.HostInfo.SetHostInfo(runtimectl.HostInfo{MemAvailableMB: 4096})
 	if len(next.got) != 1 || next.got[0] != 4096 {
@@ -80,7 +80,7 @@ func TestWorkloadRouterApplierLeavesTheStoragePortToStorage(t *testing.T) {
 	storagePort := storageLn.Addr().(*net.TCPAddr).Port
 	logs := captureWarnLogs(t)
 
-	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil)
+	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil, nil)
 	defer rt.Close()
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	a := &workloadRouterApplier{Runtime: rt, host: "127.0.0.1", storagePort: storagePort, now: func() time.Time { return now }}
@@ -158,12 +158,29 @@ func TestWorkloadRouterApplierLeavesTheStoragePortToStorage(t *testing.T) {
 }
 
 func TestNewWorkloadRouterApplierKnowsTheStoragePort(t *testing.T) {
-	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil)
+	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil, nil)
 	defer rt.Close()
 	if a := newWorkloadRouterApplier(config.Config{StorageListenPort: 8700}, rt); a.storagePort != 0 {
 		t.Fatalf("storage not configured: storagePort = %d, want 0", a.storagePort)
 	}
 	if a := newWorkloadRouterApplier(config.Config{StorageModelsDir: "/srv/models", StorageListenPort: 8700}, rt); a.storagePort != 8700 {
 		t.Fatalf("storage configured: storagePort = %d, want 8700", a.storagePort)
+	}
+}
+
+func TestNewWorkloadRuntimeNoDockerClientWithoutOptIn(t *testing.T) {
+	qemuOnly := config.Config{WorkloadAllowQEMU: true, WorkloadRequireVM: true, WorkloadVMOverheadMB: 77}
+	o := workloadRuntimeOptions(qemuOnly, &agent.Deps{}, "linux", nil, nil)
+	if o.Docker != nil {
+		t.Fatal("allow_qemu only built a Docker client")
+	}
+	if !o.RequireVM || o.VMOverheadMB != 77 {
+		t.Fatalf("RequireVM/VMOverheadMB = %v/%d, want true/77", o.RequireVM, o.VMOverheadMB)
+	}
+	if o := workloadRuntimeOptions(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "linux", nil, nil); o.Docker == nil {
+		t.Fatal("allow_docker on linux built no Docker client")
+	}
+	if o := workloadRuntimeOptions(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil, nil); o.Docker != nil {
+		t.Fatal("allow_docker on windows built a Docker client")
 	}
 }

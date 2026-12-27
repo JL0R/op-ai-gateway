@@ -45,6 +45,14 @@ const (
 	ReasonNotPermitted    = "not_permitted"
 	ReasonDockerNotUsable = "docker_not_usable"
 	ReasonAgentOffline    = "agent_offline"
+	// ReasonVMRequired: a container entry where only VMs may run (the local
+	// workload_require_vm or the document's isolation policy vm).
+	ReasonVMRequired = "vm_required"
+	// ReasonVMNotEnabled: a vm entry on a runtime without a vm backend.
+	ReasonVMNotEnabled = "vm_not_enabled"
+	// ReasonRootfsPrepareFailed: a vm entry's image could not be prepared
+	// as a VM root filesystem (reported by the vm backend).
+	ReasonRootfsPrepareFailed = "rootfs_prepare_failed"
 )
 
 // Lifecycle values of the gateway's container definition.
@@ -181,6 +189,15 @@ type Options struct {
 	GatewayURL    string
 	GatewayClient *http.Client
 
+	// VM is the backend vm entries run on; nil = none (vm entries are
+	// not_permitted/vm_not_enabled). RequireVM is workload_require_vm: a
+	// container entry is not_permitted/vm_required. VMOverheadMB is
+	// workload_vm_overhead_mb, the host memory a VM needs beyond its
+	// entry's memory_mb.
+	VM           backend
+	RequireVM    bool
+	VMOverheadMB int
+
 	clock       clock                                             // tests only; default: real timers on Now
 	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: healthCheckVia over the runtime's dial
 	// areaMounts (tests only) replaces the mounts of an instance's areas
@@ -253,6 +270,9 @@ type Runtime struct {
 	retainT   *tref // the age cap of retained volumes (sweepRetained)
 	admitT    *tref
 	stopped   bool
+
+	// isolationPolicy is the applied document's IsolationPolicy.
+	isolationPolicy string
 	// areaDirs are the instance directories below AreasDir in their grace
 	// period or being deleted (areas.go).
 	areaDirs map[string]*areaDir
@@ -532,6 +552,7 @@ func (r *Runtime) Close() {
 	<-r.done
 	r.wg.Wait()
 	r.closeAllAreas()
+	r.transport.CloseIdleConnections()
 }
 
 func (r *Runtime) handleClose() {
@@ -565,6 +586,7 @@ func (r *Runtime) sortedIDs() []string {
 // apply merges doc into the container table.
 func (r *Runtime) apply(doc Document) {
 	now := r.clk.Now()
+	r.isolationPolicy = doc.IsolationPolicy
 	seen := make(map[string]bool, len(doc.Containers))
 	for _, s := range doc.Containers {
 		if s.ID == "" || seen[s.ID] || instanceNameRe.MatchString(s.ID) {
@@ -602,7 +624,7 @@ func (r *Runtime) apply(doc Document) {
 		r.armPeriodic()
 	}
 	r.sweepRetained()
-	if r.adopt == adoptNone && r.dockerUsable() {
+	if r.adopt == adoptNone && (r.dockerUsable() || r.vmBackend() != nil) {
 		r.beginAdoption()
 	}
 	r.reconcileAll()
@@ -684,7 +706,7 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		return
 	}
 	if c.state == StateRunning && (c.hostPort > 0 || stdio) && !c.busy {
-		w.reply <- ensureResult{addr: c.addr(), release: r.pin(c)}
+		w.reply <- ensureResult{addr: r.addrOf(c), release: r.pin(c)}
 		return
 	}
 	now := r.clk.Now()
@@ -768,7 +790,7 @@ func (r *Runtime) failWaiters(c *ctr, err error) {
 func (r *Runtime) serveWaiters(c *ctr) {
 	for _, w := range c.waiters {
 		r.cancel(&w.t)
-		w.reply <- ensureResult{addr: c.addr(), release: r.pin(c)}
+		w.reply <- ensureResult{addr: r.addrOf(c), release: r.pin(c)}
 	}
 	c.waiters = nil
 }

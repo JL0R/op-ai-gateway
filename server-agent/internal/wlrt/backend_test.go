@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -182,5 +183,53 @@ func TestStopOrKillUsesAreaBackend(t *testing.T) {
 	}
 	if len(r.areas.openSets()) != 0 {
 		t.Error("the set is still open after its final push")
+	}
+}
+
+func TestRuntimeTransportWithoutVMBackend(t *testing.T) {
+	r := New(Options{GOOS: "linux"})
+	t.Cleanup(r.Close)
+	req, err := http.NewRequest(http.MethodGet, "http://vm-1.vsock:80/", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := r.Transport().RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, errNoVMBackend) {
+		t.Fatalf("RoundTrip to a vsock address without a vm backend: %v, want errNoVMBackend", err)
+	}
+}
+
+func TestCloseClosesIdleInstanceConnections(t *testing.T) {
+	closed := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateClosed {
+			once.Do(func() { close(closed) })
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	r := New(Options{GOOS: "linux"})
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := r.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close() // the connection goes idle in the runtime's pool
+	r.Close()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close left the idle instance connection open")
 	}
 }

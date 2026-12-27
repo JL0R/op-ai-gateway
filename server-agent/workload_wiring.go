@@ -38,13 +38,14 @@ func (t availableMemoryTee) SetHostInfo(hi runtimectl.HostInfo) {
 	}
 }
 
-// newWorkloadRuntime builds the Docker workload runtime for an agent with the
-// workload_allow_docker opt-in and routes the available-RAM reading to it
-// through deps.HostInfo. On Windows it has no Docker client and reports every
-// container not_permitted/unsupported_os. Elsewhere the client dials lazily,
-// so a daemon that comes up after the agent is picked up by the runtime's own
-// retries.
-func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string, gatewayClient *http.Client) *wlrt.Runtime {
+// workloadRuntimeOptions are the workload runtime's options for an agent with
+// the workload_allow_docker or workload_allow_qemu opt-in; it routes the
+// available-RAM reading to the runtime through deps.HostInfo. The Docker
+// client exists only with workload_allow_docker and never on Windows, where
+// every container is not_permitted/unsupported_os. It dials lazily, so a
+// daemon that comes up after the agent is picked up by the runtime's own
+// retries. prober is the agent's workload prober (nil = none).
+func workloadRuntimeOptions(cfg config.Config, deps *agent.Deps, goos string, gatewayClient *http.Client, prober *workload.Prober) wlrt.Options {
 	availMB := &atomic.Int64{}
 	tee := availableMemoryTee{mb: availMB}
 	if deps.HostInfo != nil {
@@ -68,15 +69,24 @@ func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string, gatewa
 		NoVolumes:     !wlrt.VolumeCapable(),
 		GatewayURL:    cfg.GatewayURL,
 		GatewayClient: gatewayClient,
+		// The local "containers only in VMs" policy; the stricter of it and
+		// the document's isolation policy wins.
+		RequireVM:    cfg.WorkloadRequireVM,
+		VMOverheadMB: cfg.WorkloadVMOverheadMB,
 	}
-	if goos != "windows" {
+	if cfg.WorkloadAllowDocker && goos != "windows" {
 		socket := workload.ResolveDockerSocket(cfg.WorkloadDockerSocket, os.Getenv)
 		o.Docker = docker.New(socket, func(ctx context.Context, network, addr string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
 		})
 	}
-	return wlrt.New(o)
+	return o
+}
+
+// newWorkloadRuntime builds the workload runtime from workloadRuntimeOptions.
+func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string, gatewayClient *http.Client, prober *workload.Prober) *wlrt.Runtime {
+	return wlrt.New(workloadRuntimeOptions(cfg, deps, goos, gatewayClient, prober))
 }
 
 // workloadRouterLeafRecheck is how often the router's certificate lookup

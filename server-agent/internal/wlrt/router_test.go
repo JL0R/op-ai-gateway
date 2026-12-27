@@ -41,9 +41,9 @@ type fakeEnsurer struct {
 	instEnvs []map[string]string // one per EnsureInstance call (nil = no header)
 	instArea [][]InstanceArea    // one per EnsureInstance call
 
-	transport string // Transport answer
+	transport string // Route's RouteInfo.Transport (the container's transport: stdio, http)
 
-	roundTrip http.RoundTripper // Transport() answer; nil = http.DefaultTransport
+	roundTrip http.RoundTripper // what the Transport method returns (the round tripper to the instances); nil = http.DefaultTransport
 
 	stopErr  error  // StopInstance error
 	lastText string // InstanceLastStderr answer
