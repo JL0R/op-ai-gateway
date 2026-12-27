@@ -1350,7 +1350,7 @@ reference to use the mirror, and the allowlist must then list that repository
 **Only the system CA store.** The VM pull trusts the host's system certificate store and nothing else: it
 does not read Docker's per-registry `/etc/docker/certs.d/<host>/ca.crt`. A private registry whose CA was
 installed only for Docker fails under `vm` (`image_pull_failed`, `registry_unreachable` in the agent log)
-until the CA is in the system store. Both gaps are tracked together (see the follow-up issue).
+until the CA is in the system store. Both gaps are tracked together in [#571](https://github.com/JL0R/op-ai-gateway/issues/571).
 
 **The rootfs.** The layers become a read-only **ext4 image** per image digest, built inside a **preparation
 VM** so that no untrusted tar is unpacked by the host
@@ -1549,7 +1549,7 @@ the agent's stop does. Detaching is a value added there plus an adoption path in
 
 ### 14.13 Limits
 
-- **Not yet run on real hardware.** The VM path is covered by unit tests with fakes and by the KVM
+- **Not yet run on real hardware** ([#570](https://github.com/JL0R/op-ai-gateway/issues/570)). The VM path is covered by unit tests with fakes and by the KVM
   end-to-end suite (`make test-vm-e2e`, [Development §3](development-and-quality.md#3-make-targets-repo-root)),
   which needs a KVM host; no KVM host has run it yet ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
 - Linux on `amd64` and `arm64` only; QEMU 7.2 or later (`-netdev stream` needs it, and the `arm64` kernel is
