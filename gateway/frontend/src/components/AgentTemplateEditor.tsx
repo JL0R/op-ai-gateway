@@ -10,12 +10,14 @@ import type {
   AgentTemplate,
   AgentTemplateRequest,
   PortalServer,
+  WorkloadIsolation,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { Field } from './shared/Field';
 import { SelectField } from './shared/SelectField';
 import { formatPortalError } from './shared/format';
+import { vmVcpus } from './shared/workloadContainerLabels';
 import {
   WorkloadEnvRows,
   duplicateEnvNames,
@@ -75,6 +77,7 @@ export function containerSpecChanged(
     env: Record<string, string>;
     memoryMb: number;
     cpuMillis: number | null;
+    isolation?: WorkloadIsolation;
   },
 ): boolean {
   const c = template.container;
@@ -88,7 +91,8 @@ export function containerSpecChanged(
     JSON.stringify(draft.args) !== JSON.stringify(c.args) ||
     sorted(draft.env) !== sorted(c.env) ||
     draft.memoryMb !== c.memory_mb ||
-    draft.cpuMillis !== c.cpu_millis
+    draft.cpuMillis !== c.cpu_millis ||
+    (draft.isolation !== undefined && draft.isolation !== c.isolation)
   );
 }
 
@@ -201,6 +205,7 @@ export function AgentTemplateEditor({
   const [env, setEnv] = useState<EnvRow[]>(() => envRowsFromMap(c?.env));
   const [memory, setMemory] = useState(String(c?.memory_mb ?? DEFAULT_MEMORY_MB));
   const [cpu, setCpu] = useState(c?.cpu_millis == null ? '' : String(c.cpu_millis));
+  const [isolation, setIsolation] = useState<WorkloadIsolation>(c?.isolation ?? 'container');
   const [startup, setStartup] = useState(
     String(c?.startup_timeout_seconds ?? DEFAULT_STARTUP_SECONDS),
   );
@@ -315,6 +320,7 @@ export function AgentTemplateEditor({
       memory_mb: Number(memory),
       cpu_millis: optionalNumber(cpu),
       startup_timeout_seconds: Number(startup),
+      isolation,
     };
     const registryAuth = registryAuthField(registryCleared, registryUser, registryToken);
     if (registryAuth !== undefined) out.registry_auth = registryAuth;
@@ -353,6 +359,7 @@ export function AgentTemplateEditor({
         env: b.env,
         memoryMb: b.memory_mb,
         cpuMillis: b.cpu_millis,
+        isolation: b.isolation,
       })
     ) {
       setConfirming(true);
@@ -462,6 +469,27 @@ export function AgentTemplateEditor({
           onChange={(e) => setStartup(e.target.value)}
           inputProps={{ min: 0, max: 3600, step: 1 }}
         />
+      </Box>
+      <Box>
+        <SelectField
+          id="agent-isolation"
+          label={t.workloadContainerIsolationLabel}
+          value={isolation}
+          onChange={(e) => setIsolation(e.target.value === 'vm' ? 'vm' : 'container')}
+          helperText={t.workloadContainerIsolationHelp}
+          fullWidth
+        >
+          <option value="container">{t.workloadContainerIsolationContainer}</option>
+          <option value="vm">{t.workloadContainerIsolationVm}</option>
+        </SelectField>
+        {(isolation === 'vm' || c?.effective_isolation === 'vm') && (
+          <FormHelperText data-testid="agent-vcpus">
+            {t.workloadContainerVcpus(vmVcpus(optionalNumber(cpu)))}
+          </FormHelperText>
+        )}
+        {c?.effective_isolation === 'vm' && isolation === 'container' && (
+          <FormHelperText>{t.workloadContainerIsolationVmOnlyHint}</FormHelperText>
+        )}
       </Box>
       <Box sx={{ display: 'grid', gap: 1 }}>
         <Box sx={{ fontWeight: 600 }}>

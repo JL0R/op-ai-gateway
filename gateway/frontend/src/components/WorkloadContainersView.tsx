@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useEffect, useState, type ReactNode } from 'react';
-import { Box, Button, Tooltip, Typography } from '@mui/material';
+import { Box, Button, Chip, Tooltip, Typography } from '@mui/material';
 import AddIcon from '@mui/icons-material/Add';
 import ArticleIcon from '@mui/icons-material/Article';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
@@ -260,6 +260,17 @@ export function WorkloadContainersView({
                 <StatusChip status={stateBadge(r.state)} label={t[keys.label]} />
               </span>
             </Tooltip>
+            {r.effective_isolation === 'vm' && (
+              <Tooltip title={t.workloadContainerVmBadgeHint}>
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  label={t.workloadContainerVmBadge}
+                  data-testid="workload-container-vm-badge"
+                  sx={{ ml: 0.5 }}
+                />
+              </Tooltip>
+            )}
             {r.reason && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
                 {reasonText(t, r.reason)}

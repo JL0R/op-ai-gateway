@@ -9,11 +9,13 @@ import type {
   WorkloadContainerMode,
   WorkloadContainerRequest,
   WorkloadContainerType,
+  WorkloadIsolation,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { Field } from './shared/Field';
 import { SelectField } from './shared/SelectField';
 import { formatPortalError } from './shared/format';
+import { vmVcpus } from './shared/workloadContainerLabels';
 import {
   WorkloadContainerSecrets,
   duplicateSecretNames,
@@ -110,6 +112,9 @@ export function WorkloadContainerEditor({
   const [workloadType, setWorkloadType] = useState<WorkloadContainerType>(
     container?.workload_type ?? 'generic',
   );
+  const [isolation, setIsolation] = useState<WorkloadIsolation>(
+    container?.isolation ?? 'container',
+  );
   const [mode, setMode] = useState<WorkloadContainerMode>(container?.mode ?? 'on_demand');
   const [idle, setIdle] = useState(String(container?.idle_timeout_seconds ?? DEFAULT_IDLE_SECONDS));
   const [startup, setStartup] = useState(
@@ -148,6 +153,13 @@ export function WorkloadContainerEditor({
   if (container && !serverOptions.some((s) => s.id === container.server_id)) {
     serverOptions.push({ id: container.server_id, name: container.server_name });
   }
+  // A vm-only server runs every definition in a VM: the select is fixed to VM.
+  const selectedServer = (servers ?? []).find((s) => s.id === serverId);
+  const vmOnly = selectedServer?.workload?.isolation_policy === 'vm';
+  const shownIsolation: WorkloadIsolation = vmOnly ? 'vm' : isolation;
+  // The saved vcpus while the cpu field is untouched, else the live rule.
+  const cpuUntouched = cpu === (container?.cpu_millis == null ? '' : String(container.cpu_millis));
+  const vcpus = cpuUntouched && container?.vcpus ? container.vcpus : vmVcpus(optionalNumber(cpu));
   const noServers = servers !== null && serverOptions.length === 0;
   const registryStored = Boolean(container?.registry_auth_set) && !registryCleared;
   // The agent refuses a pull credential without both parts, so the form does too.
@@ -173,6 +185,7 @@ export function WorkloadContainerEditor({
       memory_mb: Number(memory),
       cpu_millis: optionalNumber(cpu),
       mode,
+      isolation,
       workload_type: workloadType,
       idle_timeout_seconds: Number(idle),
       startup_timeout_seconds: Number(startup),
@@ -339,6 +352,27 @@ export function WorkloadContainerEditor({
           helperText={t.workloadContainerCpuHelp}
           inputProps={{ min: 1, step: 1 }}
         />
+      </Box>
+      <Box>
+        <SelectField
+          id="workload-container-isolation"
+          label={t.workloadContainerIsolationLabel}
+          value={shownIsolation}
+          onChange={(e) => setIsolation(e.target.value === 'vm' ? 'vm' : 'container')}
+          disabled={vmOnly}
+          helperText={
+            vmOnly ? t.workloadContainerIsolationVmOnlyHint : t.workloadContainerIsolationHelp
+          }
+          fullWidth
+        >
+          <option value="container">{t.workloadContainerIsolationContainer}</option>
+          <option value="vm">{t.workloadContainerIsolationVm}</option>
+        </SelectField>
+        {shownIsolation === 'vm' && (
+          <FormHelperText data-testid="workload-container-vcpus">
+            {t.workloadContainerVcpus(vcpus)}
+          </FormHelperText>
+        )}
       </Box>
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
         <SelectField

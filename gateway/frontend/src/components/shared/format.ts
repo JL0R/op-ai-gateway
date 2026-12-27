@@ -177,6 +177,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'container.logs_too_many': 'errorContainerLogsTooMany',
   'container.request_failed': 'errorContainerRequestFailed',
   'server.workload_router_port_invalid': 'errorWorkloadRouterPortInvalid',
+  'workload.isolation_invalid': 'errorWorkloadIsolationInvalid',
   'system.workload_container_idle_timeout_invalid': 'errorWorkloadContainerIdleTimeoutInvalid',
   'system.mcp_call_retention_days_invalid': 'errorMcpCallRetentionDaysInvalid',
   'mcp.request_failed': 'errorMcpRequestFailed',

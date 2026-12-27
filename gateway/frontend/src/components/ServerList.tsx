@@ -520,6 +520,7 @@ export function ServerList({
     | 'setWorkloadKinds'
     | 'setServerWorkloadRouterPort'
     | 'setServerUserAgentsAllowed'
+    | 'setServerWorkloadIsolation'
     | 'rotateServerWorkloadRouterToken'
     | 'servers'
     | 'setServerAdminGroups'

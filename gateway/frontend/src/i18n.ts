@@ -946,6 +946,15 @@ const de = {
   workloadReasonKvmMissing: 'KVM ist auf dem Server nicht verfügbar.',
   workloadReasonKvmNoAccess: 'Kein Zugriff auf KVM: den Agent-Benutzer zur Gruppe kvm hinzufügen.',
   workloadReasonQemuBinaryMissing: 'Das QEMU-Programm wurde nicht gefunden.',
+  workloadReasonMachineUnsupported:
+    'Die Architektur des Servers hat keinen unterstützten QEMU-Maschinentyp.',
+  workloadReasonVhostVsockMissing: 'Das Kernel-Modul vhost_vsock ist nicht geladen.',
+  workloadReasonVhostVsockNoAccess:
+    'Kein Zugriff auf /dev/vhost-vsock: den Agent-Benutzer zur passenden Gruppe hinzufügen.',
+  workloadReasonVirtiofsdMissing: 'Das Programm virtiofsd wurde nicht gefunden.',
+  workloadReasonPasstMissing: 'Das Programm passt wurde nicht gefunden.',
+  workloadReasonGuestMissing: 'Das Gast-Abbild des Agents fehlt auf dem Server.',
+  workloadReasonGuestMismatch: 'Das Gast-Abbild passt nicht zur Version des Agents.',
   workloadRootless: 'Rootless',
   workloadStateHintAgentOffline: 'Der Agent ist offline, der Zustand dieser Art ist unbekannt.',
   workloadStateHintAgentUnsupported:
@@ -1062,6 +1071,24 @@ const de = {
   workloadContainerCopyUrl: 'URL kopieren',
   workloadContainerPortHelp: 'Leer lassen, wenn der Container keinen HTTP-Port hat.',
   workloadContainerCpuHelp: 'Leer lassen für keine CPU-Begrenzung.',
+  workloadContainerIsolationLabel: 'Isolation',
+  workloadContainerIsolationContainer: 'Container',
+  workloadContainerIsolationVm: 'VM',
+  workloadContainerIsolationHelp:
+    'Container laufen in Docker; VM-Container laufen in einer eigenen Micro-VM mit eigenem Kernel.',
+  workloadContainerIsolationVmOnlyHint:
+    'Dieser Server lässt nur VMs zu: die Isolation ist fest auf VM gesetzt.',
+  workloadContainerVcpus: (n: number) => `${n} vCPU${n === 1 ? '' : 's'} (CPU-Anteil aufgerundet)`,
+  workloadContainerVmBadge: 'VM',
+  workloadContainerVmBadgeHint: 'Läuft in einer Micro-VM.',
+  workloadIsolationPolicyLabel: 'Isolations-Richtlinie',
+  workloadIsolationPolicyContainer: 'Container erlaubt',
+  workloadIsolationPolicyVm: 'Nur VM',
+  workloadIsolationPolicyHelp:
+    'Bei „Nur VM“ laufen alle Container dieses Servers in Micro-VMs. Der Agent kann dies zusätzlich mit workload_require_vm erzwingen; die strengere Seite gilt.',
+  workloadIsolationPolicySaved: 'Isolations-Richtlinie gespeichert.',
+  workloadIsolationMismatch:
+    'Die Richtlinie dieses Servers und die Einstellung workload_require_vm des Agents widersprechen sich. Es gilt die strengere Seite (nur VM).',
   workloadVolumesLabel: 'Persistente Volumes',
   workloadVolumesHelp:
     'Ein Volume ist ein exklusiver Dateibereich, der im Container eingehängt und regelmäßig gesichert wird. Es gehört einer Instanz; bei einem MCP-Server mit Nutzeridentität bekommt jeder Nutzer ein eigenes. Ändert sich der Server des Containers, startet er mit denselben Daten auf dem neuen Server.',
@@ -1147,6 +1174,14 @@ const de = {
   workloadContainerStateHintAgentUnsupported:
     'Der Agent ist zu alt: auf Version 0.36.0 oder neuer aktualisieren.',
   workloadContainerStateHintDockerNotUsable: 'Docker ist auf dem Server nicht nutzbar.',
+  workloadContainerStateVmNotEnabled: 'VM nicht aktiviert',
+  workloadContainerStateVmRequired: 'Nur VM erlaubt',
+  workloadContainerStateVmNotUsable: 'VM nicht nutzbar',
+  workloadContainerStateHintVmNotEnabled:
+    'Die VM-Art ist für diesen Server nicht aktiviert, der Container braucht sie aber.',
+  workloadContainerStateHintVmRequired:
+    'Der Server oder Agent lässt nur VMs zu; dieser Container ist als Container definiert.',
+  workloadContainerStateHintVmNotUsable: 'Die VM-Art ist auf dem Server nicht nutzbar.',
   workloadContainerStateHintUnknown: 'Der Agent hat diesen Container noch nicht gemeldet.',
   workloadContainerReasonImageDigestRequired: 'Das Image muss mit einem Digest festgelegt sein.',
   workloadContainerReasonImageNotAllowed: 'Das Image-Repository ist auf dem Server nicht erlaubt.',
@@ -1184,6 +1219,13 @@ const de = {
   workloadContainerReasonVolumesUnsupported: 'Der Server kann keine Volumes bereitstellen.',
   workloadContainerReasonVolumeUnpauseFailed:
     'Der für einen Volume-Snapshot angehaltene Container ließ sich nicht fortsetzen; er wurde gestoppt.',
+  workloadContainerReasonVmRequired:
+    'Der Server lässt nur VM-Isolation zu; diese Definition ist als Container angelegt.',
+  workloadContainerReasonVmNotEnabled: 'Die VM-Art ist für diesen Server nicht aktiviert.',
+  workloadContainerReasonVmNotUsable: 'Die VM-Art ist auf dem Server nicht nutzbar.',
+  workloadContainerReasonRootfsPrepareFailed:
+    'Das Root-Dateisystem für die VM ließ sich nicht aufbauen.',
+  workloadContainerReasonGuestMismatch: 'Das Gast-Abbild passt nicht zur Version des Agents.',
   workloadContainerSyncFinalPushFailed: 'Abschließende Sicherung eines Volumes schlägt fehl',
   workloadContainerVolumeLeasedBy: (server: string) =>
     `Volume gehalten von ${server}, abschließende Sicherung ausstehend`,
@@ -1216,6 +1258,7 @@ const de = {
   errorContainerRequestFailed: 'Die Container-Anfrage ist fehlgeschlagen.',
   errorWorkloadRouterPortInvalid:
     'Der Router-Port muss 0 (Standard) oder 1024 bis 65535 sein und darf von keinem anderen Port des Servers belegt sein.',
+  errorWorkloadIsolationInvalid: 'Die Isolation muss „container“ oder „vm“ sein.',
   errorWorkloadContainerIdleTimeoutInvalid:
     'Die Leerlaufzeit muss zwischen 60 und 86400 Sekunden liegen.',
   serverRolesRequiredHint: 'Mindestens eine Rolle ist erforderlich.',
@@ -7899,6 +7942,14 @@ const en: PortalMessages = {
   workloadReasonKvmMissing: 'KVM is not available on the server.',
   workloadReasonKvmNoAccess: 'No access to KVM: add the agent user to the kvm group.',
   workloadReasonQemuBinaryMissing: 'The QEMU binary was not found.',
+  workloadReasonMachineUnsupported: "The server's architecture has no supported QEMU machine type.",
+  workloadReasonVhostVsockMissing: 'The vhost_vsock kernel module is not loaded.',
+  workloadReasonVhostVsockNoAccess:
+    'No access to /dev/vhost-vsock: add the agent user to the matching group.',
+  workloadReasonVirtiofsdMissing: 'The virtiofsd binary was not found.',
+  workloadReasonPasstMissing: 'The passt binary was not found.',
+  workloadReasonGuestMissing: "The agent's guest image is missing on the server.",
+  workloadReasonGuestMismatch: "The guest image does not match the agent's version.",
   workloadRootless: 'Rootless',
   workloadStateHintAgentOffline: 'The agent is offline, so the state of this kind is unknown.',
   workloadStateHintAgentUnsupported: 'The agent is too old: update it to version 0.35.0 or newer.',
@@ -8012,6 +8063,23 @@ const en: PortalMessages = {
   workloadContainerCopyUrl: 'Copy URL',
   workloadContainerPortHelp: 'Leave empty when the container has no HTTP port.',
   workloadContainerCpuHelp: 'Leave empty for no CPU limit.',
+  workloadContainerIsolationLabel: 'Isolation',
+  workloadContainerIsolationContainer: 'Container',
+  workloadContainerIsolationVm: 'VM',
+  workloadContainerIsolationHelp:
+    'Containers run in Docker; VM containers run in their own micro-VM with a separate kernel.',
+  workloadContainerIsolationVmOnlyHint: 'This server allows VMs only: isolation is fixed to VM.',
+  workloadContainerVcpus: (n: number) => `${n} vCPU${n === 1 ? '' : 's'} (CPU share rounded up)`,
+  workloadContainerVmBadge: 'VM',
+  workloadContainerVmBadgeHint: 'Runs in a micro-VM.',
+  workloadIsolationPolicyLabel: 'Isolation policy',
+  workloadIsolationPolicyContainer: 'Container allowed',
+  workloadIsolationPolicyVm: 'VM only',
+  workloadIsolationPolicyHelp:
+    'With "VM only" every container of this server runs in a micro-VM. The agent can also enforce this with workload_require_vm; the stricter side wins.',
+  workloadIsolationPolicySaved: 'Isolation policy saved.',
+  workloadIsolationMismatch:
+    "This server's policy and the agent's workload_require_vm setting disagree. The stricter side (VM only) applies.",
   workloadVolumesLabel: 'Persistent volumes',
   workloadVolumesHelp:
     'A volume is an exclusive file area that is mounted into the container and backed up regularly. It belongs to one instance; an MCP server with a per-user identity gets one per user. When the container moves to another server it starts there with the same data.',
@@ -8094,6 +8162,14 @@ const en: PortalMessages = {
   workloadContainerStateHintAgentUnsupported:
     'The agent is too old: update it to version 0.36.0 or newer.',
   workloadContainerStateHintDockerNotUsable: 'Docker is not usable on the server.',
+  workloadContainerStateVmNotEnabled: 'VM not enabled',
+  workloadContainerStateVmRequired: 'VM only',
+  workloadContainerStateVmNotUsable: 'VM not usable',
+  workloadContainerStateHintVmNotEnabled:
+    'The VM kind is not enabled for this server, but the container needs it.',
+  workloadContainerStateHintVmRequired:
+    'The server or agent allows VMs only; this container is defined as a container.',
+  workloadContainerStateHintVmNotUsable: 'The VM kind is not usable on the server.',
   workloadContainerStateHintUnknown: 'The agent has not reported this container yet.',
   workloadContainerReasonImageDigestRequired: 'The image must be pinned by digest.',
   workloadContainerReasonImageNotAllowed: 'The image repository is not allowed on the server.',
@@ -8130,6 +8206,12 @@ const en: PortalMessages = {
   workloadContainerReasonVolumesUnsupported: 'The server cannot provide volumes.',
   workloadContainerReasonVolumeUnpauseFailed:
     'The container paused for a volume snapshot could not be resumed; it was stopped.',
+  workloadContainerReasonVmRequired:
+    'The server allows VM isolation only; this definition is set to container.',
+  workloadContainerReasonVmNotEnabled: 'The VM kind is not enabled for this server.',
+  workloadContainerReasonVmNotUsable: 'The VM kind is not usable on the server.',
+  workloadContainerReasonRootfsPrepareFailed: 'The root filesystem for the VM could not be built.',
+  workloadContainerReasonGuestMismatch: "The guest image does not match the agent's version.",
   workloadContainerSyncFinalPushFailed: 'final push of a volume is failing',
   workloadContainerVolumeLeasedBy: (server: string) =>
     `volume held by ${server}, final push pending`,
@@ -8162,6 +8244,7 @@ const en: PortalMessages = {
   errorContainerRequestFailed: 'The container request failed.',
   errorWorkloadRouterPortInvalid:
     'The router port must be 0 (default) or 1024 to 65535 and must not be used by another port of the server.',
+  errorWorkloadIsolationInvalid: 'Isolation must be "container" or "vm".',
   errorWorkloadContainerIdleTimeoutInvalid:
     'The idle timeout must be between 60 and 86400 seconds.',
   serverRolesRequiredHint: 'At least one role is required.',

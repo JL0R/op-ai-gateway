@@ -3,7 +3,7 @@
 
 import { type Fetcher, request, requestNoContent } from './transport';
 import type { AgentSession } from './agentsModule';
-import type { WorkloadContainerState } from './workloadContainers';
+import type { WorkloadContainerState, WorkloadIsolation } from './workloadContainers';
 
 export type AgentApproval = 'agent' | 'auto_reject';
 
@@ -20,6 +20,9 @@ export type AgentTemplateContainer = {
   memory_mb: number;
   cpu_millis: number | null;
   startup_timeout_seconds: number;
+  // The definition's own setting and what it runs with (vm on a vm-only server).
+  isolation: WorkloadIsolation;
+  effective_isolation: WorkloadIsolation;
 };
 
 // How the area working copies of a template's sessions follow the storage server:
@@ -97,6 +100,8 @@ export type AgentTemplateRequest = {
   cpu_millis: number | null;
   startup_timeout_seconds: number;
   registry_auth?: string | null;
+  // Omitted keeps the stored isolation on update (container on create).
+  isolation?: WorkloadIsolation;
 };
 
 // A workload server a personal template may be created on (id and name only).
