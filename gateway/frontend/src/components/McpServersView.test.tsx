@@ -288,6 +288,41 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
     });
   });
 
+  it('creates a files server with approval required and no kind settings', async () => {
+    const api = renderView([]);
+    fireEvent.click(await screen.findByRole('button', { name: t.mcpServerCreate }));
+    await choose(t.mcpServerKindLabel, t.mcpKindFiles);
+    expect(screen.getByText(t.mcpFilesHelp)).toBeInTheDocument();
+    expect(screen.queryByLabelText(t.mcpImagesModelsLabel)).not.toBeInTheDocument();
+    expect(screen.getByLabelText(t.mcpApprovalLabel)).toHaveTextContent(t.mcpApprovalRequired);
+    fireEvent.change(field(t.mcpServerSlugLabel), { target: { value: 'files' } });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.createMcpServer).toHaveBeenCalledTimes(1));
+    const body = api.createMcpServer.mock.calls[0][0];
+    expect(body).toMatchObject({ slug: 'files', kind: 'builtin_files' });
+    expect(body.settings).toEqual({ calls_per_minute: 30, approval: 'required' });
+  });
+
+  it('edits a files server and keeps its stored approval', async () => {
+    const files = makeServer({
+      slug: 'files',
+      name: 'Shared docs',
+      kind: 'builtin_files',
+      settings: { calls_per_minute: 30, approval: 'auto' },
+    });
+    const api = renderView([files]);
+    expect(await screen.findByText(t.mcpKindFiles)).toBeInTheDocument();
+    await clickRowAction(t.mcpServerEdit);
+    expect(screen.getByLabelText(t.mcpApprovalLabel)).toHaveTextContent(t.mcpApprovalAuto);
+    fireEvent.change(field(t.mcpCallsPerMinuteLabel), { target: { value: '12' } });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateMcpServer).toHaveBeenCalledTimes(1));
+    expect(api.updateMcpServer.mock.calls[0][1].settings).toEqual({
+      calls_per_minute: 12,
+      approval: 'auto',
+    });
+  });
+
   describe('images server model notes', () => {
     const imagesServer = () =>
       makeServer({
