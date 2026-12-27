@@ -54,6 +54,7 @@ const (
 	codeManifestInvalid   = "manifest_invalid"
 	codeDigestUnsupported = "digest_unsupported"
 	codeConfigInvalid     = "config_invalid"
+	codeRedirectInsecure  = "redirect_insecure"
 )
 
 const (
@@ -103,6 +104,9 @@ func fail(code string, err error) *PullError {
 func transportError(ctx context.Context, err error) *PullError {
 	if ctx.Err() != nil {
 		return fail(codeCanceled, ctx.Err())
+	}
+	if errors.Is(err, errInsecureRedirect) {
+		return fail(codeRedirectInsecure, err)
 	}
 	return fail(codeRegistryUnreach, err)
 }
@@ -175,14 +179,15 @@ type Puller struct {
 }
 
 // New returns a Puller for o. The client is a copy of o.Client whose
-// redirects drop the Authorization header on a hop to another host.
+// redirects drop the Authorization header on a hop to another host and
+// refuse a hop to plain http (except loopback to loopback).
 func New(o Options) *Puller {
 	base := o.Client
 	if base == nil {
 		base = http.DefaultClient
 	}
 	c := *base
-	c.CheckRedirect = keepAuthOnSameHost(base.CheckRedirect)
+	c.CheckRedirect = redirectPolicy(base.CheckRedirect)
 	p := &Puller{
 		dir: o.Dir, client: &c,
 		os: o.OS, arch: o.Arch, variant: o.Variant, now: o.Now,
@@ -379,9 +384,14 @@ func (s *session) fetchManifest(ctx context.Context, digest string) (manifestDoc
 }
 
 // url is the registry URL of the ref's repository for kind ("manifests" or
-// "blobs") and digest.
+// "blobs") and digest: plain http for a loopback registry (Docker's
+// default, which the storage mirror's forwarders rely on), https otherwise.
 func (s *session) url(kind, digest string) string {
-	return "https://" + s.ref.Registry + "/v2/" + s.ref.Repository + "/" + kind + "/" + digest
+	scheme := "https"
+	if isLoopbackHost(s.ref.Registry) {
+		scheme = "http"
+	}
+	return scheme + "://" + s.ref.Registry + "/v2/" + s.ref.Repository + "/" + kind + "/" + digest
 }
 
 var layerTypes = []string{MediaTypeOCILayer, MediaTypeOCILayerGzip, MediaTypeOCILayerZstd, MediaTypeDockerLayerGzip}

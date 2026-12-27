@@ -9,6 +9,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -251,7 +253,7 @@ func TestOptionsDefaultPlatform(t *testing.T) {
 		indexEntry{img: host, os: "windows", arch: runtime.GOARCH},
 		indexEntry{img: host, os: "linux", arch: runtime.GOARCH, variant: variant},
 	)
-	p := New(Options{Dir: t.TempDir(), Client: r.srv.Client()})
+	p := New(Options{Dir: t.TempDir(), Client: r.client()})
 	got, err := p.Pull(context.Background(), r.ref(idx), "")
 	if err != nil {
 		t.Fatal(err)
@@ -413,6 +415,8 @@ func TestPullBlobRedirectDropsAuth(t *testing.T) {
 	}{
 		{"basic", regOpts{auth: "basic", user: "bob", pass: "pw", redirect: true}, `{"username":"bob","password":"pw"}`},
 		{"bearer", regOpts{auth: "bearer", user: "bob", pass: "pw", redirect: true}, `{"username":"bob","password":"pw"}`},
+		{"basic, CDN on another port of the registry host", regOpts{auth: "basic", user: "bob", pass: "pw", redirect: true, cdnSameHost: true}, `{"username":"bob","password":"pw"}`},
+		{"bearer realm redirect", regOpts{auth: "bearer", user: "bob", pass: "pw", redirect: true, realmRedirect: true}, `{"username":"bob","password":"pw"}`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newTestRegistry(t, c.opts)
@@ -426,8 +430,12 @@ func TestPullBlobRedirectDropsAuth(t *testing.T) {
 				checkBlobOnDisk(t, p, l)
 			}
 			_, _, cdnAuth := r.snapshot()
-			if len(cdnAuth) != 3 {
-				t.Fatalf("CDN saw %d requests; want 3 (config and two layers)", len(cdnAuth))
+			want := 3 // config and two layers
+			if c.opts.realmRedirect {
+				want++ // and the redirected token request
+			}
+			if len(cdnAuth) != want {
+				t.Fatalf("CDN saw %d requests; want %d", len(cdnAuth), want)
 			}
 			for _, a := range cdnAuth {
 				if a != "" {
@@ -646,5 +654,132 @@ func TestRemoveSparesBlobsOfRunningPull(t *testing.T) {
 	}
 	if names := blobDirNames(t, p); len(names) != 0 {
 		t.Errorf("blob dir after Remove(nil): %v", names)
+	}
+}
+
+func TestPullPlainHTTPLoopback(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		opts regOpts
+		auth string
+	}{
+		{"anonymous", regOpts{plain: true}, ""},
+		{"basic", regOpts{plain: true, auth: "basic", user: "bob", pass: "pw"}, `{"username":"bob","password":"pw"}`},
+		{"bearer with an http realm", regOpts{plain: true, auth: "bearer", user: "bob", pass: "pw"}, `{"username":"bob","password":"pw"}`},
+		{"redirect to a loopback http host", regOpts{plain: true, redirect: true}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newTestRegistry(t, c.opts)
+			img := r.addOCIImage(testConfig, []byte("layer one"), []byte("layer two"))
+			p := r.puller(Options{})
+			got, err := p.Pull(context.Background(), r.ref(img.digest), c.auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, l := range got.Layers {
+				checkBlobOnDisk(t, p, l)
+			}
+		})
+	}
+	t.Run("localhost", func(t *testing.T) {
+		r := newTestRegistry(t, regOpts{plain: true})
+		img := r.addOCIImage(testConfig, []byte("layer"))
+		_, port, _ := net.SplitHostPort(r.host())
+		ref := "localhost:" + port + "/" + testRepo + "@" + img.digest
+		if _, err := r.puller(Options{}).Pull(context.Background(), ref, ""); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestPullRefusesHTTPDowngradeRedirect(t *testing.T) {
+	// An https registry whose blobs redirect to a plain http host: the
+	// layer would travel in cleartext, so the hop is refused.
+	r := newTestRegistry(t, regOpts{redirect: true, plainCDN: true})
+	img := r.addOCIImage(testConfig, []byte("private layer"))
+	_, err := r.puller(Options{}).Pull(context.Background(), r.ref(img.digest), "")
+	if pe := pullErr(t, err); pe.Code != "redirect_insecure" {
+		t.Fatalf("Code = %q (%v); want redirect_insecure", pe.Code, err)
+	}
+	if _, _, cdnAuth := r.snapshot(); len(cdnAuth) != 0 {
+		t.Errorf("the http host was asked %d times", len(cdnAuth))
+	}
+}
+
+func TestPullRefusesHTTPRealmOffLoopback(t *testing.T) {
+	r := newTestRegistry(t, regOpts{auth: "bearer", user: "bob", pass: "pw", realm: "http://auth.example.invalid/token"})
+	img := r.addOCIImage(testConfig, []byte("layer"))
+	_, err := r.puller(Options{}).Pull(context.Background(), r.ref(img.digest), `{"username":"bob","password":"pw"}`)
+	if pe := pullErr(t, err); pe.Code != "auth_failed" {
+		t.Fatalf("Code = %q (%v); want auth_failed", pe.Code, err)
+	}
+}
+
+func TestRegistrySchemeIsHTTPSOffLoopback(t *testing.T) {
+	for host, want := range map[string]string{
+		"registry-1.docker.io":  "https",
+		"ghcr.io":               "https",
+		"10.0.0.5:5000":         "https",
+		"localhost.example.com": "https",
+		"127.0.0.1.nip.io:5000": "https",
+		"localhost":             "http",
+		"localhost:5000":        "http",
+		"127.0.0.1:5000":        "http",
+		"127.1.2.3":             "http",
+		"[::1]:5000":            "http",
+		"[::1]":                 "http",
+	} {
+		s := &session{ref: Ref{Registry: host, Repository: "a", Digest: digestOf(nil)}}
+		if got := s.url("blobs", digestOf(nil)); !strings.HasPrefix(got, want+"://"+host+"/v2/a/blobs/") {
+			t.Errorf("url for %s = %s; want scheme %s", host, got, want)
+		}
+	}
+	d := digestOf(nil)
+	if got, err := ParseRef("[::1]:5000/a@" + d); err != nil || got.Registry != "[::1]:5000" {
+		t.Errorf("ParseRef([::1]:5000/a) = %+v, %v", got, err)
+	}
+	for _, in := range []string{"[zz]:5000/a@" + d, "[::1/a@" + d} {
+		if _, err := ParseRef(in); err == nil {
+			t.Errorf("ParseRef(%q) accepted a malformed IPv6 host", in)
+		}
+	}
+}
+
+func TestRedirectPolicy(t *testing.T) {
+	policy := redirectPolicy(nil)
+	for _, c := range []struct {
+		from, to string
+		refused  bool
+		keepAuth bool
+	}{
+		{"https://registry.example.com/v2/", "https://registry.example.com/b", false, true},
+		{"https://registry.example.com/v2/", "https://cdn.example.net/b", false, false},
+		{"https://registry.example.com:443/v2/", "https://registry.example.com:8443/b", false, false},
+		{"http://127.0.0.1:5000/v2/", "http://127.0.0.1:5000/b", false, true},
+		{"http://127.0.0.1:5000/v2/", "http://localhost:6000/b", false, false},
+		{"http://[::1]:5000/v2/", "http://127.0.0.2:6000/b", false, false},
+		{"https://127.0.0.1:5000/v2/", "http://127.0.0.1:6000/b", true, false},
+		{"https://registry.example.com/v2/", "http://127.0.0.1:6000/b", true, false},
+		{"https://registry.example.com/v2/", "http://cdn.example.net/b", true, false},
+		{"http://127.0.0.1:5000/v2/", "http://cdn.example.net/b", true, false},
+		{"https://registry.example.com/v2/", "ftp://cdn.example.net/b", true, false},
+	} {
+		prev, err := http.NewRequest(http.MethodGet, c.from, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodGet, c.to, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Basic x")
+		err = policy(req, []*http.Request{prev})
+		if refused := errors.Is(err, errInsecureRedirect); refused != c.refused || (err != nil && !refused) {
+			t.Errorf("%s -> %s: err = %v; want refused %v", c.from, c.to, err, c.refused)
+			continue
+		}
+		if !c.refused && (req.Header.Get("Authorization") != "") != c.keepAuth {
+			t.Errorf("%s -> %s: Authorization kept = %v; want %v", c.from, c.to, !c.keepAuth, c.keepAuth)
+		}
 	}
 }

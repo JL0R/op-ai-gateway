@@ -11,6 +11,7 @@ package ocipull
 import (
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"strings"
 )
@@ -31,6 +32,8 @@ var (
 	digestRe = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 	// domainRe is a registry host with an optional port, lower-cased.
 	domainRe = regexp.MustCompile(`^(localhost|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*)(:[0-9]{1,5})?$`)
+	// ipv6HostRe is a bracketed IPv6 registry host with an optional port.
+	ipv6HostRe = regexp.MustCompile(`^\[([0-9a-f:.]+)\](:[0-9]{1,5})?$`)
 )
 
 // errRefInvalid: the reference is not in the docker reference grammar.
@@ -71,7 +74,7 @@ func ParseRef(s string) (Ref, error) {
 	registry := dockerHubRegistry
 	if first, after, ok := strings.Cut(rest, "/"); ok && isDomain(first) {
 		registry = strings.ToLower(first)
-		if !domainRe.MatchString(registry) {
+		if !validRegistryHost(registry) {
 			return Ref{}, errRefInvalid
 		}
 		rest = after
@@ -92,6 +95,31 @@ func ParseRef(s string) (Ref, error) {
 // registry (docker's rule).
 func isDomain(c string) bool {
 	return strings.ContainsAny(c, ".:") || c == "localhost" || strings.ToLower(c) != c
+}
+
+// validRegistryHost reports whether h (lower-cased) is a host name or a
+// bracketed IPv6 address, each with an optional port.
+func validRegistryHost(h string) bool {
+	if m := ipv6HostRe.FindStringSubmatch(h); m != nil {
+		return net.ParseIP(m[1]) != nil
+	}
+	return domainRe.MatchString(h)
+}
+
+// isLoopbackHost reports whether hostport (with or without a port) is
+// localhost, an address of 127.0.0.0/8 or ::1: the hosts Docker talks plain
+// http to by default.
+func isLoopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // validDigest reports whether d is a sha256 digest in lower-case hex.

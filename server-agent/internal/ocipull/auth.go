@@ -32,6 +32,10 @@ const (
 	maxRedirects    = 10
 )
 
+// errInsecureRedirect: a redirect hop to plain http that is not from one
+// loopback http host to another.
+var errInsecureRedirect = errors.New("ocipull: redirect to plain http refused")
+
 // credentials is the username and password of registry_auth ("" = anonymous).
 type credentials struct{ username, password string }
 
@@ -214,10 +218,10 @@ func (s *session) authenticate(ctx context.Context, values []string) error {
 
 // fetchToken asks the challenge's realm for a pull token of the ref's
 // repository and makes it the session's Authorization. The realm must be
-// https without userinfo.
+// https (plain http only on a loopback host) without userinfo.
 func (s *session) fetchToken(ctx context.Context, ch challenge) error {
 	realm, err := url.Parse(ch.realm)
-	if err != nil || realm.Scheme != "https" || realm.Host == "" || realm.User != nil || realm.Opaque != "" {
+	if err != nil || !secureOrLoopback(realm) || realm.Host == "" || realm.User != nil || realm.Opaque != "" {
 		return fail(codeAuthFailed, errors.New("registry named an unusable token realm"))
 	}
 	q := realm.Query()
@@ -300,12 +304,28 @@ func validToken(t string) bool {
 	return true
 }
 
-// keepAuthOnSameHost is the client's redirect rule: a hop to another scheme
-// or host:port than the original request's carries no Authorization (net/http
-// alone keeps it for another port of the same host). The caller's own rule,
-// if any, still applies; without one, 10 hops are the limit.
-func keepAuthOnSameHost(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+// secureOrLoopback reports whether u is https, or plain http to a loopback
+// host.
+func secureOrLoopback(u *url.URL) bool {
+	return u.Scheme == "https" || (u.Scheme == "http" && isLoopbackHost(u.Host))
+}
+
+// redirectPolicy is the client's redirect rule:
+//   - a hop to plain http is refused (errInsecureRedirect) unless it goes
+//     from a loopback http host to another one: an https answer must not
+//     continue in cleartext;
+//   - a hop to another scheme or host:port than the original request's
+//     carries no Authorization (net/http alone keeps it for another port of
+//     the same host).
+//
+// The caller's own rule, if any, still applies; without one, 10 hops are
+// the limit.
+func redirectPolicy(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
+		prev := via[len(via)-1].URL
+		if req.URL.Scheme != "https" && (req.URL.Scheme != "http" || prev.Scheme != "http" || !isLoopbackHost(prev.Host) || !isLoopbackHost(req.URL.Host)) {
+			return errInsecureRedirect
+		}
 		orig := via[0].URL
 		if req.URL.Scheme != orig.Scheme || !strings.EqualFold(req.URL.Host, orig.Host) {
 			req.Header.Del("Authorization")

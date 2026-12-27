@@ -4,10 +4,12 @@
 package ocipull
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +27,18 @@ type regOpts struct {
 	redirect bool
 	// tokenTTL is the realm's expires_in (0 = absent).
 	tokenTTL int
+	// plain serves the registry, the realm and the CDN over plain http;
+	// plainCDN only the CDN.
+	plain, plainCDN bool
+	// realmRedirect makes the token realm answer 307 to the CDN host,
+	// which hands out the token.
+	realmRedirect bool
+	// realm, when set, is the realm URL of the Bearer challenge.
+	realm string
+	// cdnSameHost addresses the CDN of a redirect by tlsHost (another
+	// port of the registry's host name), which net/http alone would hand
+	// the Authorization header.
+	cdnSameHost bool
 }
 
 const (
@@ -75,9 +89,15 @@ func newTestRegistry(t *testing.T, o regOpts) *testRegistry {
 		blobs:     map[string][]byte{},
 		blobGets:  map[string]int{},
 	}
-	r.tokenSrv = httptest.NewTLSServer(http.HandlerFunc(r.serveToken))
-	r.cdn = httptest.NewTLSServer(http.HandlerFunc(r.serveCDN))
-	r.srv = httptest.NewTLSServer(http.HandlerFunc(r.serveRegistry))
+	start := func(plain bool, h http.HandlerFunc) *httptest.Server {
+		if plain {
+			return httptest.NewServer(h)
+		}
+		return httptest.NewTLSServer(h)
+	}
+	r.tokenSrv = start(o.plain, r.serveToken)
+	r.cdn = start(o.plain || o.plainCDN, r.serveCDN)
+	r.srv = start(o.plain, r.serveRegistry)
 	t.Cleanup(func() {
 		r.mu.Lock()
 		if r.blobGate != nil {
@@ -95,20 +115,51 @@ func newTestRegistry(t *testing.T, o regOpts) *testRegistry {
 	return r
 }
 
-// host is the registry's host:port, the registry part of a reference.
-func (r *testRegistry) host() string { return r.srv.Listener.Addr().String() }
+// tlsHost is the name a TLS registry goes by: not a loopback name (so the
+// puller speaks https to it), covered by the httptest certificate
+// (*.example.com), and dialled to the loopback listener by client().
+const tlsHost = "registry.example.com"
+
+// host is the registry's host:port, the registry part of a reference: the
+// loopback address of a plain registry, tlsHost with the port otherwise.
+func (r *testRegistry) host() string {
+	addr := r.srv.Listener.Addr().String()
+	if r.opts.plain {
+		return addr
+	}
+	_, port, _ := net.SplitHostPort(addr)
+	return tlsHost + ":" + port
+}
+
+// client trusts the httptest certificate and dials tlsHost:<port> to the
+// loopback listener of that port; other hosts are dialled as they are.
+func (r *testRegistry) client() *http.Client {
+	c := r.srv.Client()
+	if r.opts.plain {
+		return c
+	}
+	tr := c.Transport.(*http.Transport).Clone()
+	var d net.Dialer
+	tr.DialContext = func(ctx context.Context, network, a string) (net.Conn, error) {
+		if h, port, err := net.SplitHostPort(a); err == nil && h == tlsHost {
+			a = net.JoinHostPort("127.0.0.1", port)
+		}
+		return d.DialContext(ctx, network, a)
+	}
+	return &http.Client{Transport: tr}
+}
 
 // ref is the digest-pinned reference of testRepo at d.
 func (r *testRegistry) ref(d string) string { return r.host() + "/" + testRepo + "@" + d }
 
-// puller builds a Puller that trusts the registry's TLS certificate (all
-// httptest TLS servers share one), on linux/amd64 unless o says otherwise.
+// puller builds a Puller with client() (all httptest TLS servers share one
+// certificate), on linux/amd64 unless o says otherwise.
 func (r *testRegistry) puller(o Options) *Puller {
 	if o.Dir == "" {
 		o.Dir = r.t.TempDir()
 	}
 	if o.Client == nil {
-		o.Client = r.srv.Client()
+		o.Client = r.client()
 	}
 	if o.OS == "" {
 		o.OS = "linux"
@@ -138,7 +189,11 @@ func (r *testRegistry) serveRegistry(w http.ResponseWriter, req *http.Request) {
 	if !r.authorized(req) {
 		switch r.opts.auth {
 		case "bearer":
-			w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm=%q,service=%q,scope="repository:%s:pull"`, r.tokenSrv.URL+"/token", testService, testRepo))
+			realm := r.tokenSrv.URL + "/token"
+			if r.opts.realm != "" {
+				realm = r.opts.realm
+			}
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm=%q,service=%q,scope="repository:%s:pull"`, realm, testService, testRepo))
 		case "basic":
 			w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
 		}
@@ -168,13 +223,22 @@ func (r *testRegistry) serveRegistry(w http.ResponseWriter, req *http.Request) {
 			<-gate
 		}
 		if r.opts.redirect {
-			http.Redirect(w, req, r.cdn.URL+"/b/"+d, http.StatusTemporaryRedirect)
+			http.Redirect(w, req, r.cdnURL()+"/b/"+d, http.StatusTemporaryRedirect)
 			return
 		}
 		r.writeBlob(w, req, d)
 		return
 	}
 	http.NotFound(w, req)
+}
+
+// cdnURL is the base URL blob redirects go to.
+func (r *testRegistry) cdnURL() string {
+	if !r.opts.cdnSameHost {
+		return r.cdn.URL
+	}
+	_, port, _ := net.SplitHostPort(r.cdn.Listener.Addr().String())
+	return "https://" + net.JoinHostPort(tlsHost, port)
 }
 
 func (r *testRegistry) writeBlob(w http.ResponseWriter, req *http.Request, d string) {
@@ -207,6 +271,16 @@ func (r *testRegistry) serveToken(w http.ResponseWriter, req *http.Request) {
 	r.tokenAuth = append(r.tokenAuth, req.Header.Get("Authorization"))
 	r.tokenScopes = append(r.tokenScopes, req.URL.Query().Get("scope"))
 	r.mu.Unlock()
+	if r.opts.realmRedirect {
+		http.Redirect(w, req, r.cdn.URL+"/token?"+req.URL.RawQuery, http.StatusTemporaryRedirect)
+		return
+	}
+	r.writeToken(w, req)
+}
+
+// writeToken answers a token request: the credential must match when the
+// registry has one.
+func (r *testRegistry) writeToken(w http.ResponseWriter, req *http.Request) {
 	if r.opts.user != "" {
 		u, p, ok := req.BasicAuth()
 		if !ok || u != r.opts.user || p != r.opts.pass {
@@ -226,6 +300,13 @@ func (r *testRegistry) serveCDN(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	r.cdnAuth = append(r.cdnAuth, req.Header.Get("Authorization"))
 	r.mu.Unlock()
+	if req.URL.Path == "/token" {
+		// The redirected realm: the credential never arrives here, so the
+		// token is handed out without one.
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"token": testToken})
+		return
+	}
 	r.writeBlob(w, req, strings.TrimPrefix(req.URL.Path, "/b/"))
 }
 
