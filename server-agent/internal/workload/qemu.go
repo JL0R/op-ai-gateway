@@ -13,7 +13,7 @@ const (
 	vhostVsockDev   = "/dev/vhost-vsock"
 	libexecQEMUKVM  = "/usr/libexec/qemu-kvm"
 	minQEMUMajor    = 7
-	minQEMUMinorFor = 2 // -netdev stream needs QEMU 7.2
+	minQEMUMinor    = 2 // -netdev stream needs QEMU 7.2
 )
 
 var (
@@ -67,16 +67,18 @@ func (p *Prober) findVirtiofsd() (string, bool) {
 	return "", false
 }
 
-// machineAndVersionOK reports whether bin has the VM machine type and, when
-// its version is readable, is at least QEMU 7.2. An unreadable version does not
-// fail the check; the machine list is the authority.
+// machineAndVersionOK reports whether bin is at least QEMU 7.2 and has the
+// VM machine type. A version line that cannot be read fails the check
+// (fail closed): nothing shows the binary has -netdev stream.
 func (p *Prober) machineAndVersionOK(ctx context.Context, bin, machine, version string) bool {
-	if m := qemuVersionRE.FindStringSubmatch(version); m != nil {
-		major, _ := strconv.Atoi(m[1])
-		minor, _ := strconv.Atoi(m[2])
-		if major < minQEMUMajor || (major == minQEMUMajor && minor < minQEMUMinorFor) {
-			return false
-		}
+	m := qemuVersionRE.FindStringSubmatch(version)
+	if m == nil {
+		return false
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	if major < minQEMUMajor || (major == minQEMUMajor && minor < minQEMUMinor) {
+		return false
 	}
 	out, err := p.o.Run(ctx, bin, "-machine", "help")
 	if err != nil {

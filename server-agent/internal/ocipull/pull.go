@@ -127,12 +127,15 @@ func statusError(what string, status int) *PullError {
 // Options configures a Puller. Dir is workload_vm_dir (blobs go to
 // <Dir>/blobs/sha256). Client nil is http.DefaultClient. OS "" is linux,
 // Arch "" is runtime.GOARCH; Variant "" takes "v8" or no variant on arm64
-// and no variant elsewhere. Now nil is time.Now.
+// and no variant elsewhere. Now nil is time.Now. MaxLayerBytes > 0 refuses
+// (too_large) an image with a layer larger than that, by its manifest size,
+// before any layer is fetched.
 type Options struct {
 	Dir               string
 	Client            *http.Client
 	OS, Arch, Variant string
 	Now               func() time.Time
+	MaxLayerBytes     int64
 }
 
 // Layer is one layer of an image, as its manifest lists it.
@@ -166,6 +169,7 @@ type Puller struct {
 	client            *http.Client
 	os, arch, variant string
 	now               func() time.Time
+	maxLayerBytes     int64
 
 	mu sync.Mutex
 	// flights are the blob fetches in progress, by flight key.
@@ -190,7 +194,7 @@ func New(o Options) *Puller {
 	c.CheckRedirect = redirectPolicy(base.CheckRedirect)
 	p := &Puller{
 		dir: o.Dir, client: &c,
-		os: o.OS, arch: o.Arch, variant: o.Variant, now: o.Now,
+		os: o.OS, arch: o.Arch, variant: o.Variant, now: o.Now, maxLayerBytes: o.MaxLayerBytes,
 		flights: map[string]*flight{},
 		pins:    map[string]int{},
 		tmps:    map[string]bool{},
@@ -256,6 +260,12 @@ func (p *Puller) Pull(ctx context.Context, ref, registryAuth string) (Image, err
 	layers, err := checkManifest(m)
 	if err != nil {
 		return Image{}, err
+	}
+	for _, l := range layers {
+		if p.maxLayerBytes > 0 && l.Size > p.maxLayerBytes {
+			// It cannot fit the rootfs: refused before anything is fetched.
+			return Image{}, fail(codeTooLarge, fmt.Errorf("layer %s is larger than the cap", l.Digest))
+		}
 	}
 	digests := []string{m.Config.Digest}
 	for _, l := range layers {

@@ -136,8 +136,15 @@ func runCommand(ctx context.Context, bin string, args ...string) (string, error)
 // call probes synchronously; later calls return the cached value and, once it
 // is older than five minutes, start one background refresh.
 func (p *Prober) Caps(ctx context.Context) *sample.WorkloadCaps {
+	caps, _ := p.cached(ctx)
+	return caps
+}
+
+// cached is Caps with the resolved tools of the same probe, read under one
+// lock so a refresh cannot pair one probe's caps with another's tools.
+func (p *Prober) cached(ctx context.Context) (*sample.WorkloadCaps, VMHost) {
 	if !p.o.AllowNative && !p.o.AllowDocker && !p.o.AllowQEMU {
-		return nil
+		return nil, VMHost{}
 	}
 	p.mu.Lock()
 	if !p.have {
@@ -148,14 +155,14 @@ func (p *Prober) Caps(ctx context.Context) *sample.WorkloadCaps {
 		if !p.have {
 			p.caps, p.host, p.at, p.have = caps, host, p.o.Now(), true
 		}
-		return p.caps
+		return p.caps, p.host
 	}
 	defer p.mu.Unlock()
 	if !p.busy && p.o.Now().Sub(p.at) >= cacheTTL {
 		p.busy = true
 		go p.refresh()
 	}
-	return p.caps
+	return p.caps, p.host
 }
 
 func (p *Prober) refresh() {
@@ -168,13 +175,10 @@ func (p *Prober) refresh() {
 // VMHost returns the cached probe's resolved tools and the QEMU kind reason:
 // "" when the vm kind is usable, not_allowed without the opt-in.
 func (p *Prober) VMHost(ctx context.Context) (VMHost, string) {
-	caps := p.Caps(ctx)
+	caps, host := p.cached(ctx)
 	if caps == nil || caps.QEMU == nil {
 		return VMHost{}, ReasonNotAllowed
 	}
-	p.mu.Lock()
-	host := p.host
-	p.mu.Unlock()
 	return host, caps.QEMU.Reason
 }
 

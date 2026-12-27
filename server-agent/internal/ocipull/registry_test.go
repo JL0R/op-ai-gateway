@@ -39,6 +39,9 @@ type regOpts struct {
 	// port of the registry's host name), which net/http alone would hand
 	// the Authorization header.
 	cdnSameHost bool
+	// gzipEncoded labels every blob answer Content-Encoding: gzip, as a
+	// CDN with mislabelled objects does (the bytes are sent unchanged).
+	gzipEncoded bool
 }
 
 const (
@@ -250,6 +253,9 @@ func (r *testRegistry) writeBlob(w http.ResponseWriter, req *http.Request, d str
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
+	if r.opts.gzipEncoded {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
 	r.mu.Lock()
 	hold := r.holdBody
 	if d != r.holdDigest {

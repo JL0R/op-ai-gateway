@@ -183,12 +183,23 @@ func TestQEMUVersionBelow72IsMachineUnsupported(t *testing.T) {
 		"QEMU emulator version 6.2.0": ReasonMachineUnsupported,
 		"QEMU emulator version 7.2.0": "",
 		"QEMU emulator version 8.0.1": "",
+		// An unreadable version fails closed: 7.2 cannot be shown.
+		"qemu-kvm (custom build)": ReasonMachineUnsupported,
+		"":                        ReasonMachineUnsupported,
 	} {
 		o := qemuOpts()
 		o.Version = func(context.Context, string) (string, error) { return v, nil }
 		if q := qemuCaps(o); q.Reason != want {
 			t.Errorf("%s: reason %q, want %q", v, q.Reason, want)
 		}
+	}
+}
+
+func TestQEMUVersionErrorIsMachineUnsupported(t *testing.T) {
+	o := qemuOpts()
+	o.Version = func(context.Context, string) (string, error) { return "", errors.New("exit status 1") }
+	if q := qemuCaps(o); q.Reason != ReasonMachineUnsupported {
+		t.Fatalf("unreadable version: %+v, want machine_unsupported", q)
 	}
 }
 

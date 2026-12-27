@@ -179,6 +179,10 @@ func (s *session) get(ctx context.Context, u string, accept []string) (*http.Res
 		for _, a := range accept {
 			req.Header.Add("Accept", a)
 		}
+		// Bytes are checked against their digest as sent: the transport
+		// must not ask for, and then transparently decode, a gzip answer
+		// (a CDN labelling a gzip layer Content-Encoding: gzip).
+		req.Header.Set("Accept-Encoding", "identity")
 		if s.header != "" {
 			req.Header.Set("Authorization", s.header)
 		}
@@ -221,7 +225,7 @@ func (s *session) authenticate(ctx context.Context, values []string) error {
 // https (plain http only on a loopback host) without userinfo.
 func (s *session) fetchToken(ctx context.Context, ch challenge) error {
 	realm, err := url.Parse(ch.realm)
-	if err != nil || !secureOrLoopback(realm) || realm.Host == "" || realm.User != nil || realm.Opaque != "" {
+	if err != nil || !s.realmAllowed(realm) || realm.Host == "" || realm.User != nil || realm.Opaque != "" {
 		return fail(codeAuthFailed, errors.New("registry named an unusable token realm"))
 	}
 	q := realm.Query()
@@ -286,7 +290,8 @@ func readToken(body io.Reader) (string, time.Duration, error) {
 	}
 	ttl := defaultTokenTTL
 	if doc.ExpiresIn > 0 {
-		ttl = min(time.Duration(doc.ExpiresIn*float64(time.Second)), maxTokenTTL)
+		// Clamped as seconds first: a huge value overflows the Duration.
+		ttl = time.Duration(min(doc.ExpiresIn, maxTokenTTL.Seconds()) * float64(time.Second))
 	}
 	return tok, max(ttl, defaultTokenTTL), nil
 }
@@ -304,10 +309,13 @@ func validToken(t string) bool {
 	return true
 }
 
-// secureOrLoopback reports whether u is https, or plain http to a loopback
-// host.
-func secureOrLoopback(u *url.URL) bool {
-	return u.Scheme == "https" || (u.Scheme == "http" && isLoopbackHost(u.Host))
+// realmAllowed reports whether the credential may go to realm: https, or
+// plain http when both the realm and the ref's registry are loopback (the
+// storage mirror's local forwarder). An https registry naming an http realm
+// on loopback would have the credential sent in cleartext to whatever local
+// process listens there.
+func (s *session) realmAllowed(realm *url.URL) bool {
+	return realm.Scheme == "https" || (realm.Scheme == "http" && isLoopbackHost(realm.Host) && isLoopbackHost(s.ref.Registry))
 }
 
 // redirectPolicy is the client's redirect rule:

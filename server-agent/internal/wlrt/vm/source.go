@@ -6,6 +6,7 @@ package vm
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"op-ai-server-agent/internal/ocipull"
 )
 
@@ -34,12 +35,14 @@ type ImageSource interface {
 type ociSource struct {
 	puller *ocipull.Puller
 	cache  *rootfsCache
+	// warn logs a warning (slog.Warn; tests record it).
+	warn func(msg string, args ...any)
 }
 
 var _ ImageSource = (*ociSource)(nil)
 
 func newOCISource(p *ocipull.Puller, c *rootfsCache) *ociSource {
-	return &ociSource{puller: p, cache: c}
+	return &ociSource{puller: p, cache: c, warn: slog.Warn}
 }
 
 // Resolve pulls ref and ensures its rootfs. A pull error travels on as its
@@ -55,6 +58,16 @@ func (s *ociSource) Resolve(ctx context.Context, ref, auth string) (Rootfs, erro
 		if errors.Is(err, ocipull.ErrUnpinned) {
 			return Rootfs{}, &Error{Reason: ReasonImageDigestRequired}
 		}
+		// The pull's own code goes to the agent log, with the digest
+		// only: the reference names the registry.
+		code, digest := "unknown", ""
+		if pe, ok := errors.AsType[*ocipull.PullError](err); ok {
+			code = pe.Code
+		}
+		if r, perr := ocipull.ParseRef(ref); perr == nil {
+			digest = r.Digest
+		}
+		s.warn("workload: an image pull for a VM failed", "image", digest, "code", code)
 		return Rootfs{}, &Error{Reason: ReasonImagePullFailed}
 	}
 	return s.cache.ensure(ctx, img, done)

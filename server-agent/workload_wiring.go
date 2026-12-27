@@ -106,7 +106,12 @@ func workloadRuntimeOptions(cfg config.Config, deps *agent.Deps, goos string, ga
 func newVMBackend(cfg config.Config, prober *workload.Prober, checker *vmguest.Checker) *vm.Backend {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = http.ProxyFromEnvironment
-	puller := ocipull.New(ocipull.Options{Dir: cfg.WorkloadVMDir, Client: &http.Client{Transport: transport}})
+	// A layer larger than the rootfs cap can never fit it: refused before
+	// its download.
+	puller := ocipull.New(ocipull.Options{
+		Dir: cfg.WorkloadVMDir, Client: &http.Client{Transport: transport},
+		MaxLayerBytes: int64(cfg.WorkloadVMRootfsMaxMB) << 20,
+	})
 	b, err := vm.New(vm.Options{
 		Dir: cfg.WorkloadVMDir, Host: hostFromProber(prober, checker), Puller: puller,
 		ScratchMB: cfg.WorkloadVMScratchMB, RootfsMaxMB: cfg.WorkloadVMRootfsMaxMB,

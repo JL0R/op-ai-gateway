@@ -4,6 +4,8 @@
 package ocipull
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -11,6 +13,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -780,6 +783,86 @@ func TestRedirectPolicy(t *testing.T) {
 		}
 		if !c.refused && (req.Header.Get("Authorization") != "") != c.keepAuth {
 			t.Errorf("%s -> %s: Authorization kept = %v; want %v", c.from, c.to, !c.keepAuth, c.keepAuth)
+		}
+	}
+}
+
+// TestPullRefusesHTTPRealmForNonLoopbackRegistry pins that a plain-http token
+// realm is accepted only when the registry is loopback too: an https
+// registry naming an http realm on loopback must not get the credential sent
+// in cleartext to whatever listens there.
+func TestPullRefusesHTTPRealmForNonLoopbackRegistry(t *testing.T) {
+	var asked int
+	var mu sync.Mutex
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		asked++
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"token":"local"}`))
+	}))
+	defer local.Close()
+	r := newTestRegistry(t, regOpts{auth: "bearer", user: "bob", pass: "pw", realm: local.URL + "/token"})
+	img := r.addOCIImage(testConfig, []byte("layer"))
+	_, err := r.puller(Options{}).Pull(context.Background(), r.ref(img.digest), `{"username":"bob","password":"pw"}`)
+	if pe := pullErr(t, err); pe.Code != "auth_failed" {
+		t.Fatalf("Code = %q (%v); want auth_failed", pe.Code, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if asked != 0 {
+		t.Fatalf("the loopback http realm was asked %d times", asked)
+	}
+}
+
+// TestPullIgnoresBlobContentEncoding pins that a blob answer labelled
+// Content-Encoding: gzip is stored as sent: the client asks for identity,
+// so the transport never decodes a gzip layer into a false digest mismatch.
+func TestPullIgnoresBlobContentEncoding(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write([]byte("layer contents"))
+	_ = zw.Close()
+	r := newTestRegistry(t, regOpts{gzipEncoded: true})
+	img := r.addOCIImage(testConfig, gz.Bytes())
+	p := r.puller(Options{})
+	got, err := p.Pull(context.Background(), r.ref(img.digest), "")
+	if err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	b, err := os.ReadFile(p.BlobPath(got.Layers[0].Digest))
+	if err != nil || !bytes.Equal(b, gz.Bytes()) {
+		t.Fatalf("stored layer differs from the sent bytes (%v)", err)
+	}
+}
+
+// TestPullRefusesOversizeLayerBeforeDownload pins that a layer whose manifest
+// size exceeds MaxLayerBytes is refused (too_large) before any blob is
+// fetched.
+func TestPullRefusesOversizeLayerBeforeDownload(t *testing.T) {
+	r := newTestRegistry(t, regOpts{})
+	img := r.addOCIImage(testConfig, []byte("ok"), []byte("too big"))
+	_, err := r.puller(Options{MaxLayerBytes: 4}).Pull(context.Background(), r.ref(img.digest), "")
+	if pe := pullErr(t, err); pe.Code != "too_large" {
+		t.Fatalf("Code = %q (%v); want too_large", pe.Code, err)
+	}
+	if n := r.totalBlobGets(); n != 0 {
+		t.Fatalf("%d blob GETs before the refusal, want none", n)
+	}
+	if _, err := r.puller(Options{MaxLayerBytes: 7}).Pull(context.Background(), r.ref(img.digest), ""); err != nil {
+		t.Fatalf("Pull within the cap: %v", err)
+	}
+}
+
+func TestReadTokenClampsExpiresIn(t *testing.T) {
+	for in, want := range map[string]time.Duration{
+		`{"token":"t","expires_in":1e300}`: maxTokenTTL,
+		`{"token":"t","expires_in":9.3e9}`: maxTokenTTL,
+		`{"token":"t","expires_in":300}`:   300 * time.Second,
+		`{"token":"t","expires_in":-5}`:    defaultTokenTTL,
+		`{"token":"t"}`:                    defaultTokenTTL,
+	} {
+		if _, ttl, err := readToken(strings.NewReader(in)); err != nil || ttl != want {
+			t.Errorf("readToken(%s) ttl = %v, %v; want %v", in, ttl, err, want)
 		}
 	}
 }

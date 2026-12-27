@@ -79,3 +79,23 @@ func TestEnsureLogsTheGuestCode(t *testing.T) {
 		t.Fatalf("warnings = %q, want the code and the image digest", got)
 	}
 }
+
+// TestResolveLogsThePullCode pins that a failed VM pull logs the pull's own
+// stable code with the image digest, while the caller sees only
+// image_pull_failed.
+func TestResolveLogsThePullCode(t *testing.T) {
+	h := newPrepHarness(t)
+	src := newOCISource(h.puller, h.c)
+	var w warnLog
+	src.warn = w.warn
+	digest := testDigest(0xabc)
+	_, err := src.Resolve(context.Background(), "127.0.0.1:1/app@"+digest, "")
+	assertReason(t, err, ReasonImagePullFailed)
+	got := w.all()
+	if !strings.Contains(got, "code registry_unreachable") || !strings.Contains(got, digest) {
+		t.Fatalf("warnings = %q, want the pull code and the digest", got)
+	}
+	if strings.Contains(got, "127.0.0.1:1") {
+		t.Fatalf("warnings = %q name the registry", got)
+	}
+}

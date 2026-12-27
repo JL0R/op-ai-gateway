@@ -1324,8 +1324,13 @@ platform, and the manifest, the config and every layer are checked against their
 `registry-1.docker.io`. A registry is reached over **https**; plain **http** only on loopback (`localhost`,
 `127.0.0.0/8`, `::1`), so the storage mirror's local OCI forwarder works with the rewritten image reference
 `127.0.0.1:<port>/<image>@sha256:…` ([Storage Mirror §6](storage-mirror.md#6-client-configuration)). A
-redirect to http is refused unless it goes from loopback to loopback, and a redirect to another host drops
-the `Authorization` header. The pull honours the agent's proxy environment. Every failure is
+redirect to http is refused unless it goes from loopback to loopback, a token realm over plain http is used
+only when the registry is loopback too, and a redirect to another host drops the `Authorization` header.
+Blobs are requested without content encoding (`Accept-Encoding: identity`), so a CDN that labels a layer
+`Content-Encoding: gzip` cannot make it fail its digest. A layer whose manifest size exceeds
+`workload_vm_rootfs_max_mb` is refused before anything is downloaded (`image_pull_failed`; the agent log
+names `too_large`). The pull honours the
+agent's proxy environment. Every failure is
 `image_pull_failed` (an unpinned reference `image_digest_required`); the pull's own code (`not_found`,
 `auth_failed`, `digest_mismatch`, …) is logged on the agent and never forwarded.
 
@@ -1333,6 +1338,11 @@ the `Authorization` header. The pull honours the agent's proxy environment. Ever
 daemon's `registry-mirrors`; the VM pull has no such redirect. A VM image must name the forwarder in its
 reference to use the mirror, and the allowlist must then list that repository
 ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
+
+**Only the system CA store.** The VM pull trusts the host's system certificate store and nothing else: it
+does not read Docker's per-registry `/etc/docker/certs.d/<host>/ca.crt`. A private registry whose CA was
+installed only for Docker fails under `vm` (`image_pull_failed`, `registry_unreachable` in the agent log)
+until the CA is in the system store. Both gaps are tracked together (see the follow-up issue).
 
 **The rootfs.** The layers become a read-only **ext4 image** per image digest, built inside a **preparation
 VM** so that no untrusted tar is unpacked by the host
@@ -1534,11 +1544,12 @@ the agent's stop does. Detaching is a value added there plus an adoption path in
   end-to-end suite (`make test-vm-e2e`, [Development §3](development-and-quality.md#3-make-targets-repo-root)),
   which needs a KVM host; no KVM host has run it yet ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
 - Linux on `amd64` and `arm64` only; QEMU 7.2 or later (`-netdev stream` needs it, and the `arm64` kernel is
-  an EFI zboot image). A QEMU whose version line cannot be read is not judged by version, only by its machine
-  list.
+  an EFI zboot image). A QEMU whose version line cannot be read is refused
+  (`machine_unsupported`).
 - One VM per instance and no VM templates of its own; no GPU, no IPv6, no inbound ports, no fractional CPU.
 - VMs restart on every agent stop and update ([§14.6](#146-stop-crash-agent-stop-and-the-startup-sweep)).
-- No `registry-mirrors` redirect for VM pulls ([§14.3](#143-images-and-the-rootfs)).
+- No `registry-mirrors` redirect and no `/etc/docker/certs.d` for VM pulls: only the system CA store is
+  trusted ([§14.3](#143-images-and-the-rootfs)).
 - The guest kernel is pinned in the build; its security updates need a lock bump and a new agent build.
 - Guest bundles are downloaded from the portal's agent download list
   (`/api/portal/agent-binaries/guest/<filename>`) and installed by hand; the agent does not fetch them itself.
