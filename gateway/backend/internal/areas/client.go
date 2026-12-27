@@ -214,6 +214,29 @@ func (c *Client) Stat(ctx context.Context, areaID, path string) (Node, error) {
 	return exportNode(n), err
 }
 
+// Seq reports the journal seq of the area's cached tree, which moves with
+// every change: this client's at once, another writer's once the
+// subscription delivers it. It is a peek that sends no request and neither
+// loads, refreshes nor keeps the tree (its last use stays the last real
+// read or write), so a watcher polling it costs the storage server nothing.
+// ok is false while no current tree is cached: never loaded, evicted,
+// dropped, or stale because the subscription went silent; a watcher that
+// sees that reads through the usual path, which loads or refreshes it.
+func (c *Client) Seq(areaID string) (seq uint64, ok bool) {
+	c.mu.Lock()
+	st := c.states[areaID]
+	c.mu.Unlock()
+	if st == nil {
+		return 0, false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.tree == nil || st.now().Sub(st.heard) > staleAfter {
+		return 0, false
+	}
+	return st.tree.seq, true
+}
+
 // List returns the nodes below the directory dir, at most depth levels
 // down (1: the direct children; 0 or less: all), sorted by path. A dir that
 // is missing or not a directory is ErrNotFound.

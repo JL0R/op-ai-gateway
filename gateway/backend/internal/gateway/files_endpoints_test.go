@@ -400,6 +400,7 @@ type panelFake struct {
 	seq      int
 	writers  []string
 	peakHeap uint64
+	noSeq    bool
 }
 
 func newPanelFake() *panelFake {
@@ -535,6 +536,15 @@ func (f *panelFake) Delete(_ context.Context, areaID, p, base, _ string) error {
 	}
 	delete(f.versions, f.key(areaID, p))
 	return nil
+}
+
+func (f *panelFake) Seq(string) (uint64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.noSeq {
+		return 0, false
+	}
+	return uint64(f.seq), true
 }
 
 func (f *panelFake) Snapshots(context.Context, string) ([]areas.Snapshot, error) {
@@ -887,5 +897,72 @@ func TestFilesPanelRefusalCarriesItsDetail(t *testing.T) {
 				t.Fatalf("refusal message = %s, want %q", body, c.want)
 			}
 		})
+	}
+}
+
+// TestRootsCarryTheirSeq pins that every root names its area's journal seq,
+// so the panel can tell from one roots call whether a root changed.
+func TestRootsCarryTheirSeq(t *testing.T) {
+	env, _ := panelEnv(t)
+	seqOf := func() float64 {
+		t.Helper()
+		rec := panelReq(env, http.MethodGet, "/api/portal/files/roots", nil)
+		var out struct {
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("roots = %d %s", rec.Code, rec.Body)
+		}
+		for _, r := range out.Data {
+			if r["path"] == "/me" {
+				seq, ok := r["seq"].(float64)
+				if !ok {
+					t.Fatalf("/me has no seq: %s", rec.Body)
+				}
+				return seq
+			}
+		}
+		t.Fatalf("no /me root: %s", rec.Body)
+		return 0
+	}
+	before := seqOf()
+	if rec := panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt", strings.NewReader("hello")); rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d %s", rec.Code, rec.Body)
+	}
+	if after := seqOf(); after <= before {
+		t.Fatalf("seq %v after a write, was %v", after, before)
+	}
+}
+
+// TestRootsWithoutReadableSeqStillListed pins that a root with no current
+// cached tree (never listed, evicted, or stale) is listed without a seq, and
+// a root without an area reads seq 0.
+func TestRootsWithoutReadableSeqStillListed(t *testing.T) {
+	env, fake := panelEnv(t)
+	if rec := panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt", strings.NewReader("x")); rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d %s", rec.Code, rec.Body)
+	}
+	fake.mu.Lock()
+	fake.noSeq = true
+	fake.mu.Unlock()
+	rec := panelReq(env, http.MethodGet, "/api/portal/files/roots", nil)
+	var out struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK || len(out.Data) != 2 {
+		t.Fatalf("roots = %d %s", rec.Code, rec.Body)
+	}
+	for _, r := range out.Data {
+		_, has := r["seq"]
+		switch r["path"] {
+		case "/me":
+			if has {
+				t.Fatalf("/me carries a seq it could not read: %s", rec.Body)
+			}
+		default:
+			if r["seq"] != float64(0) {
+				t.Fatalf("%v without an area: seq %v, want 0", r["path"], r["seq"])
+			}
+		}
 	}
 }
