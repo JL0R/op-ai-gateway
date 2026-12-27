@@ -108,11 +108,19 @@ echo "fetch.sh: [$goarch] building a static mke2fs $e2fs_ver for $arch"
 mkdir "$work/src" "$work/build"
 tar -xzf "$work/$e2fs_tar" -C "$work/src"
 target="$arch-linux-musl"
+# The build machine is named explicitly: without --build, configure decides
+# "not cross" whenever its test program runs (an arm64 kernel, or a binfmt
+# handler on an amd64 runner), sets BUILD_CC to the target compiler and then
+# runs target binaries (util/subst) during the build. Cross mode leaves
+# BUILD_CFLAGS empty, so the host tools get the flags configure would give them.
+build="$(uname -m)-linux-musl"
 export ZIG_GLOBAL_CACHE_DIR="$work/zig-cache" ZIG_LOCAL_CACHE_DIR="$work/zig-cache"
 (
   cd "$work/build"
-  "$work/src/$e2fs_dir/configure" --host="$target" \
-    CC="zig cc -target $target" AR="zig ar" RANLIB="zig ranlib" BUILD_CC="zig cc" \
+  "$work/src/$e2fs_dir/configure" --build="$build" --host="$target" \
+    CC="zig cc -target $target" AR="zig ar" RANLIB="zig ranlib" BUILD_CC="zig cc -target $build" \
+    BUILD_CFLAGS="-O2 -DHAVE_CONFIG_H -I$work/build/lib -I$work/build/util -I$work/src/$e2fs_dir/lib" \
+    BUILD_LDFLAGS="-static -s" \
     LDFLAGS="-static -s" \
     --disable-nls --disable-fuse2fs --disable-defrag --disable-imager --disable-resizer \
     --disable-debugfs --disable-e2initrd-helper --disable-uuidd --disable-tdb \
