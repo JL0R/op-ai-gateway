@@ -180,3 +180,29 @@ func TestAgentContainerGenericPathDropsInstances(t *testing.T) {
 		t.Fatalf("events %v: the delete was not reported as one", events)
 	}
 }
+
+// A switch of the server's isolation policy recreates every agent definition
+// whose effective isolation it changes, so their running sessions end before the
+// document goes out; one that is vm on its own, or a non-agent definition,
+// drops nothing.
+func TestServerIsolationPolicyDropsAgentInstances(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	noPort := func(r *WorkloadContainerRequest) { r.Port = nil }
+	c := x.container(t, routing.WorkloadTypeAgent, noPort)
+	x.container(t, routing.WorkloadTypeAgent, func(r *WorkloadContainerRequest) { r.Port, r.Isolation = nil, routing.WorkloadIsolationVM })
+	x.container(t, routing.WorkloadTypeGeneric, nil)
+	r := recordDrops(x)
+
+	if _, err := x.s.SetServerWorkloadIsolation(x.ctx, x.wlCM, x.wl.ID, routing.WorkloadIsolationVM); err != nil {
+		t.Fatal(err)
+	}
+	dropsBeforePush(t, r.take(), c.ID)
+	if _, err := x.s.SetServerWorkloadIsolation(x.ctx, x.wlCM, x.wl.ID, routing.WorkloadIsolationVM); err != nil {
+		t.Fatal(err)
+	}
+	noDrop(t, r.take())
+	if _, err := x.s.SetServerWorkloadIsolation(x.ctx, x.wlCM, x.wl.ID, routing.WorkloadIsolationContainer); err != nil {
+		t.Fatal(err)
+	}
+	dropsBeforePush(t, r.take(), c.ID)
+}

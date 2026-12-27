@@ -29,13 +29,17 @@ func (s *Service) SetAgentInstancesDroppedHook(fn func(containerID string, delet
 }
 
 // agentSpecHash is the spec hash of an agent definition's workload document entry
-// (secrets included), "" for any other container. A hash that cannot be computed is an
-// error.
+// (secrets included) under its server's stored isolation policy, "" for any other
+// container. A hash that cannot be computed is an error.
 func (s *Service) agentSpecHash(ctx context.Context, c routing.WorkloadContainer) (string, error) {
 	if routing.NormalizeWorkloadType(c.WorkloadType) != routing.WorkloadTypeAgent {
 		return "", nil
 	}
-	entry, err := s.agentWorkloadContainerWith(ctx, c, nil) // the hash does not cover the area list
+	srvIsolation, err := s.serverWorkloadIsolation(ctx, c.ServerID)
+	if err != nil {
+		return "", err
+	}
+	entry, err := s.agentWorkloadContainerWith(ctx, c, nil, srvIsolation) // the hash does not cover the area list
 	if err != nil {
 		return "", err
 	}
@@ -72,6 +76,31 @@ func (s *Service) dropIfChanged(ctx context.Context, chk agentDropCheck, after r
 		return
 	}
 	s.runAgentInstancesDropped(chk.before, false)
+}
+
+// agentDropChecksOn records every agent definition on serverID before a write that
+// may change their spec hashes without touching the definitions (the server's
+// isolation policy). A list that cannot be read is logged and checks nothing.
+func (s *Service) agentDropChecksOn(ctx context.Context, serverID string) []agentDropCheck {
+	defs, err := s.routes.WorkloadContainersByServer(ctx, serverID)
+	if err != nil {
+		slog.Warn("agents: list the definitions of a server", "server", serverID, "error", err)
+		return nil
+	}
+	var checks []agentDropCheck
+	for _, c := range defs {
+		if routing.NormalizeWorkloadType(c.WorkloadType) == routing.WorkloadTypeAgent {
+			checks = append(checks, s.agentDropCheckOf(ctx, c))
+		}
+	}
+	return checks
+}
+
+// dropIfChangedAll is dropIfChanged for each of checks with the definition unchanged.
+func (s *Service) dropIfChangedAll(ctx context.Context, checks []agentDropCheck) {
+	for _, chk := range checks {
+		s.dropIfChanged(ctx, chk, chk.before)
+	}
 }
 
 // dropAgentInstances runs the hook for c when it is an agent definition (a delete).

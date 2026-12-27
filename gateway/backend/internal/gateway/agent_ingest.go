@@ -2500,6 +2500,7 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	hadMirrorOCIPorts := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorOCIPorts)
 	hadMirrorSync := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorSync)
 	hadWorkloadDocker := s.AgentFeatures.Has(serverID, portal.AgentFeatureWorkloadDocker)
+	hadWorkloadVM := s.AgentFeatures.Has(serverID, portal.AgentFeatureWorkloadVM)
 	if capsReadable {
 		s.AgentFeatures.Set(serverID, caps)
 	} else {
@@ -2559,12 +2560,16 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	// pushed only to an agent that declares workload_docker; the router port in
 	// the access policy follows the same declaration. So a sample that makes the
 	// declaration known or flips workload_docker pushes the document and
-	// reconciles the policy.
+	// reconciles the policy. The vm entries go only to an agent that declares
+	// workload_vm (portal documentIncludes), so a flip of it pushes the
+	// document too; the router port does not depend on it.
 	if capsReadable && (!knewFeatures || slices.Contains(caps, portal.AgentFeatureWorkloadDocker) != hadWorkloadDocker) {
 		s.PushWorkloadDocument(serverID)
 		if s.Portal != nil {
 			s.Portal.ReconcileWorkloadRouterPolicy(serverID)
 		}
+	} else if capsReadable && slices.Contains(caps, portal.AgentFeatureWorkloadVM) != hadWorkloadVM {
+		s.PushWorkloadDocument(serverID)
 	}
 	// An unreadable sample forgets the declaration: a router port opened for an
 	// agent that declared workload_docker closes (it is closed while unknown;

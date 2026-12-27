@@ -132,7 +132,7 @@ func TestVolumeValidation(t *testing.T) {
 // without volumes keeps its hash.
 func TestVolumeChangesSpecHash(t *testing.T) {
 	c := routing.WorkloadContainer{ID: "ctr_a", Image: "img@sha256:aa", MemoryMB: 64, Mode: routing.WorkloadModePinned}
-	bare := workloadContainerEntry(c, map[string]string{}, "")
+	bare := workloadContainerEntry(c, map[string]string{}, "", routing.WorkloadIsolationContainer)
 	withVol := bare
 	withVol.Volumes = []AgentWorkloadVolumeDTO{{Name: "data", MountPath: "/data", Pause: true, SyncIntervalSeconds: 60}}
 	base := workloadSpecHash(withVol)
@@ -207,7 +207,7 @@ func TestDocumentVolumesCarryTheArea(t *testing.T) {
 	if len(e.changed) == 0 || e.changed[len(e.changed)-1] != "srv_files" {
 		t.Fatalf("storage document pushes %v", e.changed)
 	}
-	if got.SpecHash != workloadSpecHash(got) || got.SpecHash == workloadContainerEntry(c, map[string]string{}, "").SpecHash {
+	if got.SpecHash != workloadSpecHash(got) || got.SpecHash == workloadContainerEntry(c, map[string]string{}, "", routing.WorkloadIsolationContainer).SpecHash {
 		t.Fatal("the spec hash does not cover the volume")
 	}
 	pushes := len(e.changed)
@@ -355,7 +355,7 @@ func TestDocumentVolumeAreaIDsAfterAllVolumesRemoved(t *testing.T) {
 	if err != nil || got.VolumeAreaIDs == nil || !slices.Equal(*got.VolumeAreaIDs, *with.VolumeAreaIDs) {
 		t.Fatalf("after removing the volumes: %v, %v", got.VolumeAreaIDs, err)
 	}
-	if got.SpecHash != workloadContainerEntry(c, map[string]string{}, "").SpecHash {
+	if got.SpecHash != workloadContainerEntry(c, map[string]string{}, "", routing.WorkloadIsolationContainer).SpecHash {
 		t.Fatal("the area list moved the spec hash")
 	}
 	c.ID = "ctr_fedcba9876543210fedcba9876543210"
@@ -783,7 +783,7 @@ func TestDocumentListsLiveVolumeAreas(t *testing.T) {
 	if ids := *entry().VolumeAreaIDs; len(ids) != 2 || slices.Contains(ids, swept) {
 		t.Fatalf("a swept area is still listed: %v", ids)
 	}
-	raw, err := json.Marshal(workloadContainerEntry(c, map[string]string{}, ""))
+	raw, err := json.Marshal(workloadContainerEntry(c, map[string]string{}, "", routing.WorkloadIsolationContainer))
 	if err != nil || bytes.Contains(raw, []byte("volume_area_ids")) {
 		t.Fatalf("an entry without a list carries the field: %s", raw)
 	}

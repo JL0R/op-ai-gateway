@@ -52,3 +52,39 @@ func TestIngestNotesWorkloadCapsOnEverySample(t *testing.T) {
 		t.Fatalf("absent/invalid block must note nil: %+v %+v", spy.calls[1], spy.calls[2])
 	}
 }
+
+// TestAgentIngestRepushesOnWorkloadVMDeclaration: vm entries go only to an
+// agent that declares workload_vm, so a sample that adds or withdraws it pushes
+// the workload document; an unchanged declaration pushes nothing.
+func TestAgentIngestRepushesOnWorkloadVMDeclaration(t *testing.T) {
+	ctx := context.Background()
+	srv := NewTestServer()
+	conn := &agentStreamConn{out: make(chan []byte, agentStreamQueueCapacity)}
+	srv.AgentStreams.add(workloadServerID, conn)
+	ingest := func(features string) {
+		t.Helper()
+		req, raw := ingestReq(t, `{"host":{"cpu_util_pct":1},"capabilities":{"features":[`+features+`]}}`)
+		if err := srv.ingestTelemetrySample(ctx, workloadServerID, req, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const docker = `"workload_docker"`
+	const withVM = `"workload_docker","workload_vm"`
+
+	ingest(docker) // first known declaration
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("the first declaring sample pushed no workload_config frame")
+	}
+	ingest(withVM)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("declaring workload_vm pushed no workload_config frame")
+	}
+	ingest(withVM)
+	if raw, ok := confirmNoFrameArrives(conn); ok {
+		t.Fatalf("an unchanged declaration pushed: %s", raw)
+	}
+	ingest(docker)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("withdrawing workload_vm pushed no workload_config frame")
+	}
+}

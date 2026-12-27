@@ -120,6 +120,9 @@ type WorkloadContainerStatus struct {
 	// Instances are the per-user or per-session instances of the container,
 	// with their own cumulative CPU and memory readings (0 = no reading).
 	Instances []WorkloadInstanceStatus
+	// Isolation is the agent's echo of how it runs the container: container,
+	// vm or "" (an older agent, or an echo that was neither).
+	Isolation string
 }
 
 // WorkloadInstanceStatus is one instance of a per-user or agent container as
@@ -150,9 +153,11 @@ type workloadContainerWire struct {
 	DockerID    string `json:"docker_id"`
 	MemoryBytes uint64 `json:"memory_bytes"`
 	CPUNanos    uint64 `json:"cpu_nanos"`
-	// Sync and LeaseHolderServer lose only themselves when malformed.
-	Sync              string `json:"sync"`
-	LeaseHolderServer string `json:"lease_holder_server"`
+	// Sync, LeaseHolderServer and Isolation lose only themselves when
+	// malformed (Isolation also when wrong-typed).
+	Sync              string          `json:"sync"`
+	LeaseHolderServer string          `json:"lease_holder_server"`
+	Isolation         json.RawMessage `json:"isolation"`
 	// Instances is decoded entry by entry (parseWorkloadInstances): one bad
 	// instance is dropped, not the container.
 	Instances json.RawMessage `json:"instances"`
@@ -224,7 +229,18 @@ func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool)
 	if w.Reason == workloadReasonVolumeLeased && workloadHolderServerPattern.MatchString(w.LeaseHolderServer) {
 		st.LeaseHolderServer = w.LeaseHolderServer
 	}
+	st.Isolation = parseIsolationEcho(w.Isolation)
 	return st, true
+}
+
+// parseIsolationEcho is the agent's isolation echo of a container: container,
+// vm, or "" for none and for anything else.
+func parseIsolationEcho(raw json.RawMessage) string {
+	var v string
+	if len(raw) == 0 || json.Unmarshal(raw, &v) != nil || !routing.ValidWorkloadIsolation(v) {
+		return ""
+	}
+	return v
 }
 
 // ParseWorkloadCaps parses and validates the block. A malformed block, a
@@ -597,7 +613,8 @@ func (s *Service) SetServerUserAgentsAllowed(ctx context.Context, principal auth
 // unknown, role-less or unmanaged server is ErrServerNotFound; any value but
 // container or vm is ErrWorkloadIsolationInvalid. The policy changes the
 // effective isolation of every definition on the server, so the workload
-// document is pushed.
+// document is pushed, after the live instances of each agent definition whose
+// effective isolation (and so spec hash) it changes are dropped.
 func (s *Service) SetServerWorkloadIsolation(ctx context.Context, principal auth.Token, id, isolation string) (ServerDTO, error) {
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return ServerDTO{}, err
@@ -609,6 +626,7 @@ func (s *Service) SetServerWorkloadIsolation(ctx context.Context, principal auth
 	if !routing.ValidWorkloadIsolation(isolation) {
 		return ServerDTO{}, ErrWorkloadIsolationInvalid
 	}
+	drops := s.agentDropChecksOn(ctx, server.ID)
 	if err := s.routes.SetServerWorkloadIsolation(ctx, server.ID, isolation); err != nil {
 		if errors.Is(err, storeerr.ErrNotFound) {
 			return ServerDTO{}, ErrServerNotFound
@@ -616,6 +634,7 @@ func (s *Service) SetServerWorkloadIsolation(ctx context.Context, principal auth
 		return ServerDTO{}, err
 	}
 	server.WorkloadIsolation = isolation
+	s.dropIfChangedAll(ctx, drops)
 	s.workloadDocumentChanged(server.ID)
 	return s.serverDTO(ctx, principal, server)
 }

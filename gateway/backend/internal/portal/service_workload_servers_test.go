@@ -503,3 +503,21 @@ func TestParseWorkloadCapsRequireVM(t *testing.T) {
 		t.Fatalf("absent require_vm: ok=%v caps=%+v", ok, caps)
 	}
 }
+
+func TestParseWorkloadContainerIsolationEcho(t *testing.T) {
+	raw := `{"containers":[
+		{"id":"c_vm","state":"running","isolation":"vm"},
+		{"id":"c_ctr","state":"running","isolation":"container"},
+		{"id":"c_none","state":"running"},
+		{"id":"c_bad","state":"running","isolation":"x"},
+		{"id":"c_typed","state":"running","isolation":7}]}`
+	caps, ok := ParseWorkloadCaps(json.RawMessage(raw))
+	if !ok || len(caps.Containers) != 5 || caps.DroppedContainers != 0 {
+		t.Fatalf("caps = %+v, ok=%v, want every entry kept", caps, ok)
+	}
+	for i, want := range []string{"vm", "container", "", "", ""} {
+		if st := caps.Containers[i]; st.Isolation != want {
+			t.Errorf("%s: isolation %q, want %q", st.ID, st.Isolation, want)
+		}
+	}
+}
