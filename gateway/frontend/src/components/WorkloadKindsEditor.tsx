@@ -313,7 +313,8 @@ function UserAgentsSetting({
 // The server's isolation policy (containers allowed or VM only), saved by its
 // own call after a confirmation that states the effect (workloads recreated,
 // agent sessions end) and, for VM only, warns while the stored VM kind is off or
-// the agent lacks workload_vm (every workload would stop); plus the notice when
+// the agent lacks workload_vm or the kind is in any other state than usable
+// (every workload would stop); plus the notice when
 // the agent's own workload_require_vm disagrees with it.
 function IsolationPolicySetting({
   t,
@@ -337,6 +338,9 @@ function IsolationPolicySetting({
     vmWarning = t.workloadIsolationPolicyVmNotEnabled;
   } else if (vmRow.state === 'agent_unsupported') {
     vmWarning = t.workloadIsolationPolicyVmUnsupported;
+  } else if (vmRow.state !== 'usable') {
+    // unavailable, not_allowed, agent_offline: no VM can start either.
+    vmWarning = t.workloadIsolationPolicyVmNotUsable(stateLabel(t, vmRow.state));
   }
 
   function choose(isolation: WorkloadIsolation) {

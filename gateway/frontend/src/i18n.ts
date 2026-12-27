@@ -1098,6 +1098,8 @@ const de = {
     'Die VM-Art ist auf diesem Server nicht aktiviert: bei „Nur VM“ stoppen alle Workloads, bis sie aktiviert ist.',
   workloadIsolationPolicyVmUnsupported:
     'Der Agent dieses Servers unterstützt keine VMs (workload_vm fehlt, älter als 0.42.0): bei „Nur VM“ stoppen alle Workloads, bis er aktualisiert ist.',
+  workloadIsolationPolicyVmNotUsable: (state: string) =>
+    `Die VM-Art kann auf diesem Server derzeit nicht laufen (${state}): bei „Nur VM“ stoppen alle Workloads, bis sie nutzbar ist.`,
   workloadIsolationMismatch:
     'Die Richtlinie dieses Servers und die Einstellung workload_require_vm des Agents widersprechen sich. Es gilt die strengere Seite (nur VM).',
   workloadVolumesLabel: 'Persistente Volumes',
@@ -8117,6 +8119,8 @@ const en: PortalMessages = {
     'The VM kind is not enabled on this server: with "VM only" every workload stops until it is enabled.',
   workloadIsolationPolicyVmUnsupported:
     'This server\'s agent does not support VMs (no workload_vm, older than 0.42.0): with "VM only" every workload stops until it is updated.',
+  workloadIsolationPolicyVmNotUsable: (state: string) =>
+    `The VM kind cannot run on this server right now (${state}): with "VM only" every workload stops until it is usable.`,
   workloadIsolationMismatch:
     "This server's policy and the agent's workload_require_vm setting disagree. The stricter side (VM only) applies.",
   workloadVolumesLabel: 'Persistent volumes',

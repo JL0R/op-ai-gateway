@@ -521,6 +521,37 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
     expect(within(dialog).getByText(t.workloadIsolationPolicyVmUnsupported)).toBeInTheDocument();
   });
 
+  it('warns that vm only stops every workload while the VM kind cannot run', async () => {
+    const labels = {
+      unavailable: t.workloadStateUnavailable,
+      not_allowed: t.workloadStateNotAllowed,
+      agent_offline: t.workloadStateAgentOffline,
+    };
+    for (const state of ['unavailable', 'not_allowed', 'agent_offline'] as const) {
+      cleanup();
+      renderEditor(
+        [
+          { kind: 'native', enabled: false, state: 'not_enabled' },
+          { kind: 'docker', enabled: true, state: 'usable' },
+          { kind: 'vm', hypervisor: 'qemu', enabled: true, state },
+        ],
+        { workload: { isolation_policy: 'container' } },
+      );
+      await choosePolicy(t.workloadIsolationPolicyVm);
+      const dialog = await screen.findByRole('dialog');
+      expect(
+        within(dialog).getByText(t.workloadIsolationPolicyVmNotUsable(labels[state])),
+      ).toBeInTheDocument();
+    }
+  });
+
+  it('does not warn about vm only while the VM kind is usable', async () => {
+    renderEditor(dockerAndVm, { workload: { isolation_policy: 'container' } });
+    await choosePolicy(t.workloadIsolationPolicyVm);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it('shows the policy mismatch notice', () => {
     renderEditor(dockerAndVm, {
       workload: { isolation_policy: 'container', require_vm: true, isolation_mismatch: true },

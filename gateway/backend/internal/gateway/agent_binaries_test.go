@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"flag"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway/internal/auth"
@@ -404,6 +405,29 @@ func TestHandlePortalAgentBinariesRequiresAuth(t *testing.T) {
 	}
 }
 
+// A manifest filename with a quote or a semicolon is escaped in
+// Content-Disposition, so it cannot end the parameter early.
+func TestAgentBinaryContentDispositionEscapesFilename(t *testing.T) {
+	dir := t.TempDir()
+	name := `agent"x;y.exe`
+	writeManifest(t, dir, `{"schema":1,"agent_version":"0.1.0","binaries":[{"os":"windows","arch":"amd64","filename":"agent\"x;y.exe","size":3,"sha256":"deadbeef"}]}`)
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("MZ!"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := newAgentBinTestServer(t, dir)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/portal/agent-binaries/windows-amd64", nil)
+	authAsPortalUser(t, req)
+	s.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	cd := rec.Header().Get("Content-Disposition")
+	if _, params, err := mime.ParseMediaType(cd); err != nil || params["filename"] != name {
+		t.Fatalf("content-disposition %q parses to %v (%v), want filename %q", cd, params, err, name)
+	}
+}
+
 func TestHandlePortalAgentBinaryDownloadServesFile(t *testing.T) {
 	dir := t.TempDir()
 	writeManifest(t, dir, `{"schema":1,"agent_version":"0.1.0","binaries":[{"os":"windows","arch":"amd64","filename":"server-agent-windows-amd64.exe","size":3,"sha256":"deadbeef"}]}`)
@@ -418,7 +442,7 @@ func TestHandlePortalAgentBinaryDownloadServesFile(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}
-	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="server-agent-windows-amd64.exe"` {
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename=server-agent-windows-amd64.exe` {
 		t.Errorf("content-disposition = %q", got)
 	}
 	if got := rec.Header().Get("X-Checksum-SHA256"); got != "deadbeef" {

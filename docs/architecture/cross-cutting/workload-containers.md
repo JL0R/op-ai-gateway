@@ -991,7 +991,8 @@ agent), `workload_log` (agent → gateway). The reference rows are in
   `vm only`) with a warning when the policy and the agent's `workload_require_vm` disagree. A policy change
   asks first and states its effect (the workloads whose effective isolation changes are recreated, the
   sessions of the affected agent templates end); for `vm only` it also warns while the server's VM kind
-  is off or its agent lacks `workload_vm`, because every workload would stop.
+  is off or not `usable` (the agent lacks `workload_vm`, is offline, does not allow QEMU, or the host check
+  failed), because every workload would stop.
 - The editor has an **isolation** select (container or VM); on a server whose policy is `vm only` it is
   locked to VM with a hint. A definition that runs in a VM shows its vCPU count (from `cpu_millis`,
   [§14.8](#148-resources-admission-stats-and-energy)), and the list marks it with a **VM** badge.
