@@ -240,6 +240,24 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
     expect(await screen.findByRole('option', { name: 'Own server' })).toBeInTheDocument();
   });
 
+  it('offers a workload server with only the VM kind enabled', async () => {
+    const { api } = renderEditor(null, {
+      workloadServers: [
+        dockerServer,
+        { id: 'srv_v', name: 'VM host', workload: { kinds: [{ kind: 'vm', enabled: true }] } },
+        {
+          id: 'srv_n',
+          name: 'Native host',
+          workload: { kinds: [{ kind: 'native', enabled: true }] },
+        },
+      ],
+    });
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    fireEvent.mouseDown(screen.getByLabelText(new RegExp(`^${t.workloadContainerServerLabel}`)));
+    expect(await screen.findByRole('option', { name: 'VM host' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Native host' })).not.toBeInTheDocument();
+  });
+
   it('fixes the isolation to VM on a vm-only server', async () => {
     const { api } = renderEditor(null, {
       personal: true,

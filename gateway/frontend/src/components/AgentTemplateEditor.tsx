@@ -60,8 +60,11 @@ function lines(text: string): string[] {
     .filter((l) => l !== '');
 }
 
-function dockerEnabled(server: PortalServer): boolean {
-  return (server.workload?.kinds ?? []).some((k) => k.kind === 'docker' && k.enabled);
+// A workload server can run a template when its Docker or its VM kind is enabled.
+function runsDefinitions(server: PortalServer): boolean {
+  return (server.workload?.kinds ?? []).some(
+    (k) => (k.kind === 'docker' || k.kind === 'vm') && k.enabled,
+  );
 }
 
 // Whether the draft changes a field of the container's spec hash (the gateway's
@@ -239,7 +242,7 @@ export function AgentTemplateEditor({
     const load: Promise<AgentServerRef[]> = personal
       ? api.myAgentServers()
       : api.listWorkloadServers().then((r) =>
-          r.data.filter(dockerEnabled).map((s: PortalServer) => ({
+          r.data.filter(runsDefinitions).map((s: PortalServer) => ({
             id: s.id,
             name: s.name,
             isolation_policy: s.workload?.isolation_policy,

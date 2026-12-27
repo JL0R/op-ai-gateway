@@ -895,6 +895,26 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     ).toBeInTheDocument();
   });
 
+  it('offers a server with only the VM kind enabled', async () => {
+    const vmHost = {
+      id: 'srv-v',
+      name: 'VM host',
+      roles: ['workload'],
+      workload: {
+        kinds: [
+          { kind: 'docker', enabled: false, state: 'not_enabled' },
+          { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'usable' },
+        ],
+      },
+    } as PortalServer;
+    const api = renderView([], { servers: [vmHost, makeServer('srv-n', 'Native host', false)] });
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    fireEvent.mouseDown(screen.getByLabelText(t.workloadContainerServerLabel));
+    expect(await screen.findByRole('option', { name: 'VM host' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Native host' })).not.toBeInTheDocument();
+  });
+
   it('disables the server choice when no managed server has Docker enabled', async () => {
     renderView([], { servers: [makeServer('srv-n', 'Native host', false)] });
     fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));

@@ -51,9 +51,12 @@ const DEFAULT_MEMORY_MB = 512;
 const DEFAULT_IDLE_SECONDS = 600;
 const DEFAULT_STARTUP_SECONDS = 120;
 
-// A workload server can run containers when the operator enabled its Docker kind.
-function dockerEnabled(server: PortalServer): boolean {
-  return (server.workload?.kinds ?? []).some((k) => k.kind === 'docker' && k.enabled);
+// A workload server can run definitions when the operator enabled its Docker or
+// its VM kind (a Docker-free VM host runs vm definitions only).
+function runsDefinitions(server: PortalServer): boolean {
+  return (server.workload?.kinds ?? []).some(
+    (k) => (k.kind === 'docker' || k.kind === 'vm') && k.enabled,
+  );
 }
 
 // An optional whole-number field: empty is null.
@@ -143,10 +146,10 @@ export function WorkloadContainerEditor({
     };
   }, [api, t]);
 
-  const dockerServers = (servers ?? []).filter(dockerEnabled);
-  // Keep the edited container's server selectable even when its Docker kind was
-  // switched off since (the list shows why it does not run).
-  const serverOptions: { id: string; name: string }[] = dockerServers.map((s) => ({
+  const workloadServers = (servers ?? []).filter(runsDefinitions);
+  // Keep the edited container's server selectable even when its Docker and VM
+  // kinds were switched off since (the list shows why it does not run).
+  const serverOptions: { id: string; name: string }[] = workloadServers.map((s) => ({
     id: s.id,
     name: s.name,
   }));

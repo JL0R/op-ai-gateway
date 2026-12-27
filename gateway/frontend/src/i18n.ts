@@ -1089,6 +1089,15 @@ const de = {
   workloadIsolationPolicyHelp:
     'Bei „Nur VM“ laufen alle Container dieses Servers in Micro-VMs. Der Agent kann dies zusätzlich mit workload_require_vm erzwingen; die strengere Seite gilt.',
   workloadIsolationPolicySaved: 'Isolations-Richtlinie gespeichert.',
+  workloadIsolationPolicyConfirmTitle: 'Isolations-Richtlinie ändern?',
+  workloadIsolationPolicyConfirmVm:
+    'Jeder Workload dieses Servers, der noch nicht in einer VM läuft, wird gestoppt und in einer Micro-VM neu gestartet. Laufende Sitzungen der betroffenen Agent-Vorlagen enden.',
+  workloadIsolationPolicyConfirmContainer:
+    'Jeder Workload, der nur wegen dieser Richtlinie in einer VM läuft, wird gestoppt und als Container neu gestartet. Laufende Sitzungen der betroffenen Agent-Vorlagen enden.',
+  workloadIsolationPolicyVmNotEnabled:
+    'Die VM-Art ist auf diesem Server nicht aktiviert: bei „Nur VM“ stoppen alle Workloads, bis sie aktiviert ist.',
+  workloadIsolationPolicyVmUnsupported:
+    'Der Agent dieses Servers unterstützt keine VMs (workload_vm fehlt, älter als 0.42.0): bei „Nur VM“ stoppen alle Workloads, bis er aktualisiert ist.',
   workloadIsolationMismatch:
     'Die Richtlinie dieses Servers und die Einstellung workload_require_vm des Agents widersprechen sich. Es gilt die strengere Seite (nur VM).',
   workloadVolumesLabel: 'Persistente Volumes',
@@ -1133,7 +1142,7 @@ const de = {
   workloadContainerRegistryAuthClear: 'Zugang entfernen',
   workloadContainerRegistryAuthCleared: 'Der Registry-Zugang wird beim Speichern entfernt.',
   workloadContainerNoDockerServers:
-    'Du verwaltest keinen Workload-Server, auf dem die Art Docker aktiviert ist.',
+    'Du verwaltest keinen Workload-Server, auf dem die Art Docker oder VM aktiviert ist.',
   workloadContainerRegistryAuthPartial:
     'Benutzer und Token gemeinsam angeben oder beide leer lassen.',
   workloadContainerDuplicateNames: (names: string) => `Doppelte Namen: ${names}`,
@@ -8097,6 +8106,15 @@ const en: PortalMessages = {
   workloadIsolationPolicyHelp:
     'With "VM only" every container of this server runs in a micro-VM. The agent can also enforce this with workload_require_vm; the stricter side wins.',
   workloadIsolationPolicySaved: 'Isolation policy saved.',
+  workloadIsolationPolicyConfirmTitle: 'Change the isolation policy?',
+  workloadIsolationPolicyConfirmVm:
+    'Every workload on this server that does not run in a VM yet is stopped and restarted in a micro-VM. Running sessions of the affected agent templates end.',
+  workloadIsolationPolicyConfirmContainer:
+    'Every workload that runs in a VM only because of this policy is stopped and restarted as a container. Running sessions of the affected agent templates end.',
+  workloadIsolationPolicyVmNotEnabled:
+    'The VM kind is not enabled on this server: with "VM only" every workload stops until it is enabled.',
+  workloadIsolationPolicyVmUnsupported:
+    'This server\'s agent does not support VMs (no workload_vm, older than 0.42.0): with "VM only" every workload stops until it is updated.',
   workloadIsolationMismatch:
     "This server's policy and the agent's workload_require_vm setting disagree. The stricter side (VM only) applies.",
   workloadVolumesLabel: 'Persistent volumes',
@@ -8140,7 +8158,8 @@ const en: PortalMessages = {
     'Write-only: leave empty to keep the stored credentials. User and token are replaced together.',
   workloadContainerRegistryAuthClear: 'Remove credentials',
   workloadContainerRegistryAuthCleared: 'The registry credentials are removed on save.',
-  workloadContainerNoDockerServers: 'You manage no workload server with the Docker kind enabled.',
+  workloadContainerNoDockerServers:
+    'You manage no workload server with the Docker or VM kind enabled.',
   workloadContainerRegistryAuthPartial: 'Fill in both user and token, or leave both empty.',
   workloadContainerDuplicateNames: (names: string) => `Duplicate names: ${names}`,
   workloadContainerSecretsNotSaved: (detail: string) =>

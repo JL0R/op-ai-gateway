@@ -153,8 +153,9 @@ function rowHint(t: Translation, kind: WorkloadKindName, row: WorkloadKind): str
   }
 }
 
-// The container router of a server with Docker enabled: its port (own save
-// button) and the rotation of the gateway-to-agent router token.
+// The container router of a server with Docker or VM enabled (it fronts both):
+// its port (own save button) and the rotation of the gateway-to-agent router
+// token.
 function WorkloadRouterSettings({
   t,
   api,
@@ -309,9 +310,11 @@ function UserAgentsSetting({
   );
 }
 
-// The server's isolation policy (containers allowed or VM only), saved at once
-// by its own call, and the notice when the agent's own workload_require_vm
-// disagrees with it.
+// The server's isolation policy (containers allowed or VM only), saved by its
+// own call after a confirmation that states the effect (workloads recreated,
+// agent sessions end) and, for VM only, warns while the stored VM kind is off or
+// the agent lacks workload_vm (every workload would stop); plus the notice when
+// the agent's own workload_require_vm disagrees with it.
 function IsolationPolicySetting({
   t,
   api,
@@ -326,6 +329,19 @@ function IsolationPolicySetting({
   const { showSuccess } = useToast();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [pending, setPending] = useState<WorkloadIsolation | null>(null);
+  const current: WorkloadIsolation = server.workload?.isolation_policy ?? 'container';
+  const vmRow = server.workload?.kinds?.find((k) => k.kind === 'vm');
+  let vmWarning: string | undefined;
+  if (!vmRow?.enabled) {
+    vmWarning = t.workloadIsolationPolicyVmNotEnabled;
+  } else if (vmRow.state === 'agent_unsupported') {
+    vmWarning = t.workloadIsolationPolicyVmUnsupported;
+  }
+
+  function choose(isolation: WorkloadIsolation) {
+    if (isolation !== current) setPending(isolation);
+  }
 
   async function change(isolation: WorkloadIsolation) {
     setBusy(true);
@@ -345,15 +361,39 @@ function IsolationPolicySetting({
       <SelectField
         id="workload-isolation-policy"
         label={t.workloadIsolationPolicyLabel}
-        value={server.workload?.isolation_policy ?? 'container'}
+        value={current}
         size="small"
         disabled={busy}
         helperText={t.workloadIsolationPolicyHelp}
-        onChange={(e) => void change(e.target.value === 'vm' ? 'vm' : 'container')}
+        onChange={(e) => choose(e.target.value === 'vm' ? 'vm' : 'container')}
       >
         <option value="container">{t.workloadIsolationPolicyContainer}</option>
         <option value="vm">{t.workloadIsolationPolicyVm}</option>
       </SelectField>
+      <ConfirmDialog
+        open={pending !== null}
+        title={t.workloadIsolationPolicyConfirmTitle}
+        body={
+          pending === 'vm'
+            ? t.workloadIsolationPolicyConfirmVm
+            : t.workloadIsolationPolicyConfirmContainer
+        }
+        extra={
+          pending === 'vm' && vmWarning ? (
+            <Alert severity="warning" sx={{ mt: 1 }}>
+              {vmWarning}
+            </Alert>
+          ) : undefined
+        }
+        confirmLabel={t.save}
+        cancelLabel={t.cancel}
+        onConfirm={() => {
+          const next = pending;
+          setPending(null);
+          if (next) void change(next);
+        }}
+        onCancel={() => setPending(null)}
+      />
       {server.workload?.isolation_mismatch && (
         <Alert severity="warning">{t.workloadIsolationMismatch}</Alert>
       )}
@@ -365,7 +405,7 @@ function IsolationPolicySetting({
 // Edit-form panel of a workload-role server: which kinds (native, Docker, virtual
 // machine) the operator wants it to run, each with its effective state badge and,
 // when the agent's probe failed, the reason hint. Saved by its own button. A
-// server with Docker enabled also shows its container router settings.
+// server with Docker or VM enabled also shows its container router settings.
 export function WorkloadKindsEditor({
   t,
   api,
@@ -495,7 +535,7 @@ export function WorkloadKindsEditor({
           {t.workloadKindsSave}
         </Button>
       </Box>
-      {rowOf('docker')?.enabled && (
+      {(rowOf('docker')?.enabled || rowOf('vm')?.enabled) && (
         <>
           <Divider sx={{ my: 2 }} />
           <WorkloadRouterSettings t={t} api={api} server={server} onSaved={onSaved} />

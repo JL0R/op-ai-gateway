@@ -295,8 +295,10 @@ gateway start, until the first readable sample) the document is **held**:
 deleted; secrets; an admin action; the kinds; the role; the router port or token) calls the
 workload-document-changed hook, which coalesces pushes on one worker per server. A push goes only
 to an agent that declares `workload_docker` (every agent since 0.36.0 declares it, whatever its opt-ins).
-A telemetry sample that makes the declaration known or flips `workload_docker` or `workload_vm` pushes
-the document and reconciles the access policy.
+A telemetry sample that makes the declaration known or flips `workload_docker` pushes the document and
+reconciles the access policy (the router port follows that declaration). A sample that flips only
+`workload_vm` pushes the document (its vm entries go only to an agent that declares it) and leaves the
+access policy alone, since the router port does not depend on it.
 
 **The agent side** (`wlrt.GatewaySource`, created only with `workload_allow_docker` or
 `workload_allow_qemu`) fetches the
@@ -978,14 +980,18 @@ agent), `workload_log` (agent → gateway). The reference rows are in
   image (short digest), server and URL (the public gateway URL, else the page's origin, plus
   `/containers/<slug>/`, with a copy button), and the row actions start, stop, reset, logs, edit and
   delete.
+- The editor (and the agent template editor) offers the managed workload servers with the Docker or the
+  VM kind enabled, so a Docker-free VM host can carry definitions.
 - The editor has the definition's fields, write-only secret rows (a stored row shows only its name;
   typing a value replaces it, a toggle clears it; duplicate names are blocked), a registry username and
   password that must be given together, the container's resource groups, and its energy (last 24 h and
   30 days and per-day rows with their source).
-- The **Workload kinds** editor of a server with Docker enabled shows the router port (its own save
-  button) and the token rotation behind a confirmation. While Docker or VM is enabled it also shows the
-  **isolation policy** (`container` or `vm only`) and a warning when the policy and the agent's
-  `workload_require_vm` disagree.
+- The **Workload kinds** editor of a server with Docker or VM enabled shows the router port (its own save
+  button) and the token rotation behind a confirmation, and the **isolation policy** (`container` or
+  `vm only`) with a warning when the policy and the agent's `workload_require_vm` disagree. A policy change
+  asks first and states its effect (the workloads whose effective isolation changes are recreated, the
+  sessions of the affected agent templates end); for `vm only` it also warns while the server's VM kind
+  is off or its agent lacks `workload_vm`, because every workload would stop.
 - The editor has an **isolation** select (container or VM); on a server whose policy is `vm only` it is
   locked to VM with a hint. A definition that runs in a VM shows its vCPU count (from `cpu_millis`,
   [§14.8](#148-resources-admission-stats-and-energy)), and the list marks it with a **VM** badge.

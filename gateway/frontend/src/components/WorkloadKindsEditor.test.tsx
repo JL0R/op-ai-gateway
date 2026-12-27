@@ -405,7 +405,20 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
     expect(await screen.findByText(formatPortalError(err, t))).toBeInTheDocument();
   });
 
-  it('offers the router settings only while Docker is enabled', () => {
+  it('offers the router settings on a server with only the VM kind', () => {
+    renderEditor(
+      [
+        { kind: 'native', enabled: false, state: 'not_enabled' },
+        { kind: 'docker', enabled: false, state: 'not_enabled' },
+        { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'usable' },
+      ],
+      { routerPort: 8790 },
+    );
+    expect(screen.getByLabelText(t.workloadRouterPortLabel)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.workloadRouterTokenRotate })).toBeInTheDocument();
+  });
+
+  it('offers the router settings only while Docker or VM is enabled', () => {
     renderEditor(baseKinds, { routerPort: 8790 });
     expect(screen.queryByLabelText(t.workloadRouterPortLabel)).not.toBeInTheDocument();
     expect(
@@ -448,14 +461,64 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
     }
   });
 
-  it('PUTs the isolation policy to /workload-isolation', async () => {
+  async function choosePolicy(name: string) {
+    fireEvent.mouseDown(screen.getByLabelText(t.workloadIsolationPolicyLabel));
+    fireEvent.click(await screen.findByRole('option', { name }));
+  }
+
+  it('PUTs the isolation policy to /workload-isolation after the confirmation', async () => {
     const { setServerWorkloadIsolation, onSaved } = renderEditor(dockerAndVm, {
       workload: { isolation_policy: 'container' },
     });
-    fireEvent.mouseDown(screen.getByLabelText(t.workloadIsolationPolicyLabel));
-    fireEvent.click(await screen.findByRole('option', { name: t.workloadIsolationPolicyVm }));
+    await choosePolicy(t.workloadIsolationPolicyVm);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.workloadIsolationPolicyConfirmVm)).toBeInTheDocument();
+    expect(setServerWorkloadIsolation).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.save }));
     await waitFor(() => expect(setServerWorkloadIsolation).toHaveBeenCalledWith('srv1', 'vm'));
     await waitFor(() => expect(onSaved).toHaveBeenCalled());
+  });
+
+  it('states the effect of a switch back to containers and sends nothing on cancel', async () => {
+    const { setServerWorkloadIsolation } = renderEditor(dockerAndVm, {
+      workload: { isolation_policy: 'vm' },
+    });
+    await choosePolicy(t.workloadIsolationPolicyContainer);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.workloadIsolationPolicyConfirmContainer)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.cancel }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(setServerWorkloadIsolation).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing when the policy is chosen again unchanged', async () => {
+    const { setServerWorkloadIsolation } = renderEditor(dockerAndVm, {
+      workload: { isolation_policy: 'container' },
+    });
+    await choosePolicy(t.workloadIsolationPolicyContainer);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(setServerWorkloadIsolation).not.toHaveBeenCalled();
+  });
+
+  it('warns that vm only stops every workload while the VM kind is off', async () => {
+    renderEditor(dockerOn, { workload: { isolation_policy: 'container' } });
+    await choosePolicy(t.workloadIsolationPolicyVm);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.workloadIsolationPolicyVmNotEnabled)).toBeInTheDocument();
+  });
+
+  it('warns that vm only stops every workload while the agent lacks workload_vm', async () => {
+    renderEditor(
+      [
+        { kind: 'native', enabled: false, state: 'not_enabled' },
+        { kind: 'docker', enabled: true, state: 'usable' },
+        { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'agent_unsupported' },
+      ],
+      { workload: { isolation_policy: 'container' } },
+    );
+    await choosePolicy(t.workloadIsolationPolicyVm);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.workloadIsolationPolicyVmUnsupported)).toBeInTheDocument();
   });
 
   it('shows the policy mismatch notice', () => {
