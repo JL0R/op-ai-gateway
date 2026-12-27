@@ -5303,6 +5303,10 @@ const de = {
   errorFilesRetentionInvalid:
     'Jede Aufbewahrung muss eine ganze Zahl von Sekunden ab 0 sein, stündlich mindestens so lang wie alle und täglich mindestens so lang wie stündlich',
   filesPanelTitle: 'Dateien',
+  filesPanelRefresh: 'Aktualisieren',
+  filesPanelColName: 'Name',
+  filesPanelColSize: 'Größe',
+  filesPanelColModified: 'Geändert',
   filesPanelToggle: 'Dateien',
   filesPanelRootsEmpty: 'Keine Ordner verfügbar.',
   filesPanelFolderEmpty: 'Leer',
@@ -12135,6 +12139,10 @@ const en: PortalMessages = {
   errorFilesRetentionInvalid:
     'Each retention must be a whole number of seconds, 0 or more, with hourly at least all and daily at least hourly',
   filesPanelTitle: 'Files',
+  filesPanelRefresh: 'Refresh',
+  filesPanelColName: 'Name',
+  filesPanelColSize: 'Size',
+  filesPanelColModified: 'Modified',
   filesPanelToggle: 'Files',
   filesPanelRootsEmpty: 'No folders available.',
   filesPanelFolderEmpty: 'Empty',

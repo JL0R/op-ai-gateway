@@ -890,3 +890,41 @@ func TestReadRangeUsesPayloadSizes(t *testing.T) {
 		t.Fatal("an entry without sizes was read without HEADs")
 	}
 }
+
+// TestSeqFollowsEveryWriter pins that Seq is the journal head the client
+// sees: its own write moves it at once, another client's write once the
+// subscription delivers it.
+func TestSeqFollowsEveryWriter(t *testing.T) {
+	env := newTestEnv(t)
+	a, b := env.client(true), env.client(true)
+	mustWrite(t, a, "/a.txt", []byte("a"), WriteOptions{})
+	s1, ok := a.Seq(testAreaID)
+	if !ok || s1 == 0 {
+		t.Fatalf("seq after a's write = %d, %v", s1, ok)
+	}
+	mustWrite(t, b, "/b.txt", []byte("b"), WriteOptions{})
+	waitUntil(t, "b's write in a's seq", func() bool {
+		s, ok := a.Seq(testAreaID)
+		return ok && s > s1
+	})
+}
+
+// TestSeqIsAPeek pins that Seq loads nothing: an area this client never
+// read has no seq and stays uncached, and a stale tree (its subscription
+// silent past staleAfter) has none either, so a watcher reads through the
+// usual path instead of trusting a frozen seq.
+func TestSeqIsAPeek(t *testing.T) {
+	env := newTestEnv(t)
+	a := env.client(true)
+	if s, ok := a.Seq(testAreaID); ok {
+		t.Fatalf("seq of an unread area = %d, want none", s)
+	}
+	if n := a.cachedTrees(); n != 0 {
+		t.Fatalf("cached trees after Seq = %d, want 0", n)
+	}
+
+	_, stale, _ := staleTreeEnv(t, true)
+	if s, ok := stale.Seq(testAreaID); ok {
+		t.Fatalf("seq of a stale tree = %d, want none", s)
+	}
+}

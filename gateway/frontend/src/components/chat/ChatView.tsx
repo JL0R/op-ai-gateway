@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { Box, Paper } from '@mui/material';
 import type { Translation } from '../shared/types';
 import { PageTitle } from '../shared/PageTitle';
@@ -59,6 +59,13 @@ export function ChatView({
   }, [c.composerFocusRequest]);
 
   const { isTextThread } = threadKindFlags(c.chatKind);
+
+  // Every tool result may have changed the files (the file tools, a container
+  // server writing to a mounted area): the file panel polls when this count moves.
+  const toolResults = useMemo(
+    () => c.messages.reduce((n, m) => (m.role === 'tool' ? n + 1 : n), 0),
+    [c.messages],
+  );
 
   // Voice Chat: a spoken conversation with the thread's model (see ChatPane). While one is
   // on, the text composer's Send is closed: the gateway commits the thread's turns itself then.
@@ -153,6 +160,7 @@ export function ChatView({
               visionCapable={c.attachMode === 'vision'}
               onAttachText={(text) => c.setInput((prev) => (prev ? `${text}\n\n${prev}` : text))}
               onAttachImage={(file) => void c.attachImageFile(file)}
+              changeSignal={toolResults}
             />
           </Box>
         )}

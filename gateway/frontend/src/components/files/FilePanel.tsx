@@ -6,6 +6,13 @@
 // rename, move, delete, download, versions, attach) and the preview or editor.
 // Every call runs as the signed-in user on the server; this component keeps no
 // file content beyond the one file open in the editor.
+//
+// Other writers (the chat's file tools, an agent's working copy, another project
+// member, another tab) change the tree too. The panel polls the roots, whose seq
+// moves with every change of a root's area, and lists the open folders of a root
+// again when its seq moved: every pollIntervalMs while the page is visible, at
+// once when the page becomes visible or changeSignal changes (the chat bumps it
+// for every tool result), and on the refresh button.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -15,13 +22,16 @@ import {
   DialogActions,
   DialogContent,
   DialogTitle,
+  IconButton,
   Link,
   Paper,
   Stack,
   TextField,
+  Tooltip,
   Typography,
 } from '@mui/material';
-import type { FileNode, FileRoot, FileSaveResult } from '../../api';
+import { RefreshCw } from 'lucide-react';
+import { PortalApiError, type FileNode, type FileRoot, type FileSaveResult } from '../../api';
 import type { PortalApi, Translation } from '../shared/types';
 import { ConfirmDialog } from '../shared/ConfirmDialog';
 import { formatPortalError } from '../shared/format';
@@ -59,6 +69,40 @@ export type FilePanelApi = Pick<
 
 type Prompt = { mode: 'mkdir' | 'rename' | 'move'; node: FileNode } | null;
 
+// How a folder is listed: open (the user opened it, or changed something in it)
+// shows every error; refresh (a listing again of a folder on screen) also
+// forgets a folder another writer removed; quiet (a refresh nobody asked for)
+// forgets it too but shows no error.
+type LoadMode = 'open' | 'refresh' | 'quiet';
+
+// How often the roots are polled for changes by other writers.
+const POLL_INTERVAL_MS = 10_000;
+
+// The root a path belongs to: the longest root path it is in.
+function ownerRoot(roots: readonly FileRoot[], path: string): FileRoot | undefined {
+  let best: FileRoot | undefined;
+  for (const r of roots) {
+    if (
+      (path === r.path || path.startsWith(`${r.path}/`)) &&
+      (!best || r.path.length > best.path.length)
+    ) {
+      best = r;
+    }
+  }
+  return best;
+}
+
+const isUnder = (path: string, dir: string) => path === dir || path.startsWith(`${dir}/`);
+
+function sameRoots(a: readonly FileRoot[], b: readonly FileRoot[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every(
+      (r, i) => r.path === b[i].path && r.writable === b[i].writable && r.scope === b[i].scope,
+    )
+  );
+}
+
 function compareNodes(a: FileNode, b: FileNode): number {
   if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
   return baseName(a.path).localeCompare(baseName(b.path));
@@ -72,6 +116,8 @@ export function FilePanel({
   visionCapable,
   onAttachText,
   onAttachImage,
+  changeSignal = 0,
+  pollIntervalMs = POLL_INTERVAL_MS,
 }: Readonly<{
   t: Translation;
   api: FilePanelApi;
@@ -83,6 +129,10 @@ export function FilePanel({
   visionCapable: boolean;
   onAttachText: (text: string) => void;
   onAttachImage: (file: File) => void;
+  // Changes when something may have changed the files (the chat bumps it for
+  // every tool result): the roots are polled at once.
+  changeSignal?: number;
+  pollIntervalMs?: number;
 }>) {
   const { showError, showSuccess } = useToast();
   const [roots, setRoots] = useState<FileRoot[]>([]);
@@ -97,25 +147,84 @@ export function FilePanel({
   const uploadInput = useRef<HTMLInputElement | null>(null);
   const listingRef = useRef(listing);
   listingRef.current = listing;
+  const rootsRef = useRef(roots);
+  rootsRef.current = roots;
+  // The seq of every root at the last roots answer (undefined: not readable).
+  const seqsRef = useRef<Record<string, number | undefined>>({});
+  // Bumped when the chat changes, so an answer for the previous chat is dropped.
+  const generation = useRef(0);
+  // The generation a poll is running for (null: none), and the poll asked for
+  // while it ran (null: none; true: forced), run once it ends.
+  const polling = useRef<number | null>(null);
+  const queued = useRef<boolean | null>(null);
+  // The latest listing request per folder: an older answer that arrives after a
+  // newer one was asked for is dropped.
+  const requests = useRef<Record<string, number>>({});
+  const requestCount = useRef(0);
 
   const fail = useCallback((err: unknown) => showError(formatPortalError(err, t)), [showError, t]);
 
+  // Forgets a folder (and everything below it) another writer removed. A
+  // selected file stays selected: its editor may hold unsaved text, and saving
+  // it reports what happened to the file.
+  const forget = useCallback((dir: string) => {
+    setListing((prev) =>
+      Object.fromEntries(Object.entries(prev).filter(([path]) => !isUnder(path, dir))),
+    );
+    setExpanded((prev) => new Set([...prev].filter((path) => !isUnder(path, dir))));
+    setSelected((cur) => (cur?.type === 'dir' && isUnder(cur.path, dir) ? null : cur));
+  }, []);
+
+  // Lists one folder for generation gen (see LoadMode). It reports whether the
+  // folder is settled: listed, forgotten, or superseded by a newer request.
   const loadDir = useCallback(
-    async (dir: string) => {
+    async (dir: string, mode: LoadMode = 'open', gen = generation.current): Promise<boolean> => {
+      if (gen !== generation.current) return true;
+      const request = ++requestCount.current;
+      requests.current[dir] = request;
+      const current = () => gen === generation.current && requests.current[dir] === request;
       try {
         const nodes = await api.listFiles(dir, { depth: 1, ...chatScope(chatId) });
+        if (!current()) return true;
         const children = nodes.filter((n) => n.path !== dir).sort(compareNodes);
         setListing((prev) => ({ ...prev, [dir]: children }));
+        if (mode !== 'open') {
+          // A selected folder of this one that is gone is deselected.
+          setSelected((cur) =>
+            cur?.type === 'dir' &&
+            parentPath(cur.path) === dir &&
+            !children.some((n) => n.path === cur.path)
+              ? null
+              : cur,
+          );
+        }
+        return true;
       } catch (err) {
-        fail(err);
+        if (!current()) return true;
+        const isRoot = ownerRoot(rootsRef.current, dir)?.path === dir;
+        if (
+          mode !== 'open' &&
+          err instanceof PortalApiError &&
+          err.code === 'files.not_found' &&
+          !isRoot
+        ) {
+          forget(dir);
+          return true;
+        }
+        if (mode !== 'quiet') fail(err);
+        return false;
       }
     },
-    [api, chatId, fail],
+    [api, chatId, fail, forget],
   );
 
   // Another chat has other chat-bound roots: start again.
   useEffect(() => {
     let cancelled = false;
+    generation.current++;
+    seqsRef.current = {};
+    queued.current = null;
+    requests.current = {};
     setRoots([]);
     setRootsLoaded(false);
     setListing({});
@@ -124,7 +233,9 @@ export function FilePanel({
     api
       .listRoots(chatId ?? undefined)
       .then((r) => {
-        if (!cancelled) setRoots(r);
+        if (cancelled) return;
+        seqsRef.current = Object.fromEntries(r.map((root) => [root.path, root.seq]));
+        setRoots(r);
       })
       .catch((err) => {
         if (!cancelled) fail(err);
@@ -145,18 +256,103 @@ export function FilePanel({
     [roots],
   );
 
-  // Lists the folders again that were listed before (and still are on screen).
+  // Lists the folders again that were listed before (and still are on screen),
+  // and returns those that could not be listed.
   const refresh = useCallback(
-    async (dirs: string[]) => {
+    async (dirs: string[], mode: LoadMode = 'refresh', gen = generation.current) => {
       const seen = new Set<string>();
+      const failed: string[] = [];
       for (const dir of dirs) {
         if (seen.has(dir) || listingRef.current[dir] === undefined) continue;
         seen.add(dir);
-        await loadDir(dir);
+        if (!(await loadDir(dir, mode, gen))) failed.push(dir);
       }
+      return failed;
     },
     [loadDir],
   );
+
+  // Asks for the roots again and lists the open folders of every root whose seq
+  // moved (every open folder when force is set: the refresh button). A root that
+  // is gone (the chat left a group) takes its folders with it. A root's new seq
+  // is kept only once its folders were listed, so a failed listing is tried
+  // again by the next poll. A poll asked for while one runs follows it.
+  const pollRoots = useCallback(
+    async (force: boolean) => {
+      const gen = generation.current;
+      if (polling.current === gen) {
+        queued.current = (queued.current ?? false) || force;
+        return;
+      }
+      polling.current = gen;
+      try {
+        let next: FileRoot[];
+        try {
+          next = await api.listRoots(chatId ?? undefined);
+        } catch (err) {
+          if (force && gen === generation.current) fail(err);
+          return;
+        }
+        if (gen !== generation.current) return;
+        const before = seqsRef.current;
+        const seqs: Record<string, number | undefined> = Object.fromEntries(
+          next.map((r) => [r.path, r.seq]),
+        );
+        seqsRef.current = seqs;
+        for (const old of rootsRef.current) {
+          if (!next.some((r) => r.path === old.path)) forget(old.path);
+        }
+        setRoots((cur) => (sameRoots(cur, next) ? cur : next));
+        // A seq that went missing (the server holds no current tree) counts as
+        // moved: the listing loads or refreshes the tree.
+        const moved = new Set(
+          next.filter((r) => force || r.seq !== before[r.path]).map((r) => r.path),
+        );
+        if (moved.size === 0) return;
+        const dirs = Object.keys(listingRef.current).filter((dir) => {
+          const owner = ownerRoot(next, dir);
+          return owner !== undefined && moved.has(owner.path);
+        });
+        const failed = await refresh(dirs, force ? 'refresh' : 'quiet', gen);
+        if (gen !== generation.current) return;
+        for (const dir of failed) {
+          const owner = ownerRoot(next, dir);
+          if (owner) seqs[owner.path] = before[owner.path];
+        }
+      } finally {
+        if (polling.current === gen) polling.current = null;
+        if (gen === generation.current && queued.current !== null) {
+          const again = queued.current;
+          queued.current = null;
+          void pollRoots(again);
+        }
+      }
+    },
+    [api, chatId, fail, forget, refresh],
+  );
+
+  // The poll: on a timer while the page is visible, and at once when it becomes
+  // visible again.
+  useEffect(() => {
+    if (!rootsLoaded) return;
+    const poll = () => {
+      if (document.visibilityState === 'visible') void pollRoots(false);
+    };
+    const id = window.setInterval(poll, pollIntervalMs);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', poll);
+    };
+  }, [rootsLoaded, pollRoots, pollIntervalMs]);
+
+  // A tool result may have changed the files: poll now.
+  const lastSignal = useRef(changeSignal);
+  useEffect(() => {
+    if (changeSignal === lastSignal.current) return;
+    lastSignal.current = changeSignal;
+    if (rootsLoaded) void pollRoots(false);
+  }, [changeSignal, rootsLoaded, pollRoots]);
 
   const refreshAll = useCallback(() => refresh(Object.keys(listingRef.current)), [refresh]);
 
@@ -298,9 +494,22 @@ export function FilePanel({
       aria-label={t.filesPanelTitle}
       sx={{ p: 2, display: 'flex', flexDirection: 'column', gap: 1.5, minWidth: 0 }}
     >
-      <Typography variant="subtitle1" component="h2">
-        {t.filesPanelTitle}
-      </Typography>
+      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <Typography variant="subtitle1" component="h2">
+          {t.filesPanelTitle}
+        </Typography>
+        {roots.length > 0 && (
+          <Tooltip title={t.filesPanelRefresh}>
+            <IconButton
+              size="small"
+              aria-label={t.filesPanelRefresh}
+              onClick={() => void pollRoots(true)}
+            >
+              <RefreshCw size={16} aria-hidden />
+            </IconButton>
+          </Tooltip>
+        )}
+      </Box>
       {rootsLoaded && roots.length === 0 && (
         <Typography variant="body2">{t.filesPanelRootsEmpty}</Typography>
       )}

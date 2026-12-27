@@ -770,7 +770,7 @@ need the files module (`409 storage.module_disabled` or `files.module_disabled`)
 
 | Route | Purpose |
 |---|---|
-| `GET /api/portal/files/roots[?chat_id=]` | the roots above: `{"data":[{path, writable, scope}]}` |
+| `GET /api/portal/files/roots[?chat_id=]` | the roots above: `{"data":[{path, writable, scope, seq}]}`; `seq` is the journal seq of the root's area (0 without an area), absent while the gateway holds no current tree of it (never listed, evicted, or its subscription silent) |
 | `GET .../list?path=&depth=[&seq=]`, `.../stat?path=` | the nodes `{path, type, size, mtime, exec, version}`; `seq` reads an earlier state |
 | `GET .../content?path=[&seq=][&inline=1]` | the bytes, streamed |
 | `PUT .../content?path=[&base_version=]` | an upload: the raw request body is the file, streamed; `base_version` omitted means the path must not exist (`409 files.exists`); the answer carries the node and the `conflict_path` of a lost race |
@@ -786,6 +786,23 @@ remembers the version it opened and the one a save returned, so a later save or 
 lost race shows a toast naming both files), shows earlier versions of a file and the snapshots of a root, restores
 a file or a folder from one, attaches a text file to the composer, and attaches an image only to a model with
 vision. A restore says which files it brought back, which it deleted and which conflict copies it made.
+
+**Changes by other writers.** The chat's file tools, an agent's working copy, another project member and another
+tab change the tree too. The panel polls the roots every 10 s while the page is visible, at once when it becomes
+visible again, after every tool result in the chat and on its refresh button, and lists the open folders of a root
+again when that root's `seq` moved or went missing (the refresh button lists every open folder). `seq` is a peek
+at the gateway's cached tree (`areas.Client.Seq`), which its journal subscription keeps current: the poll sends no
+request to a storage server and neither loads a tree nor keeps one from eviction. A root with no current cached
+tree has no `seq`, and the panel's next listing loads or refreshes the tree. A root's new `seq` is taken in only
+once its open folders were listed, so a listing that failed is tried again by the next poll; background listings
+show no error. A poll asked for while one runs (the refresh button, a tool result) runs after it. A folder another
+writer removed is dropped from the tree without an error; a selected file stays selected, since its editor may
+hold unsaved text. A root the chat no longer sees (it left a group) takes its folders with it.
+
+**Look.** The tree is drawn like a file browser: a header row (name, size, modified), rows of one height with the
+names left-aligned and indented one step per level, folder and file-type icons, the size and the modification
+time (the time for today, else the date) in right-aligned columns, and a lock on a read-only root (every row of
+it is described as read-only to assistive technology).
 
 ## 14. File projects
 

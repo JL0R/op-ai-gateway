@@ -2725,7 +2725,8 @@ paths:
       summary: Roots the caller sees in a chat
       description: >
         Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
-        Answers {"data":[{path, writable, scope}]}: the chat's roots, or /me, /me/groups/* and the project roots without chat_id.
+        Answers {"data":[{path, writable, scope, seq}]}: the chat's roots, or /me, /me/groups/* and the project roots without chat_id.
+        seq is the journal seq of the root's area (0 without an area; absent while the gateway holds no current tree of it); the panel polls it to notice changes by other writers.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { description: The roots }
