@@ -115,6 +115,9 @@ type prepFlight struct {
 	res   Rootfs
 	err   error
 	blobs []string
+	// leaderGone: the preparation failed because its leader's ctx ended;
+	// a waiter with a live ctx retries instead of taking err.
+	leaderGone bool
 }
 
 // newRootfsCache returns the cache under <dir>/rootfs. Images are maxMB MiB
@@ -168,7 +171,9 @@ func (c *rootfsCache) beginResolve() func() {
 
 // Ensure returns the rootfs of img, preparing it first unless
 // <dir>/rootfs/<hex>.img exists. Concurrent callers for one digest share one
-// preparation; it runs on the first caller's ctx, bounded by PrepTimeout.
+// preparation; it runs on its leader's ctx (the caller that started it),
+// bounded by PrepTimeout. When the leader's ctx ends the preparation is
+// killed, and a waiter whose own ctx is still live leads a fresh one.
 // Every error is an *Error (rootfs_prepare_failed, or guest_mismatch when
 // the guest speaks another protocol version).
 func (c *rootfsCache) Ensure(ctx context.Context, img ocipull.Image) (Rootfs, error) {
@@ -189,36 +194,45 @@ func (c *rootfsCache) ensure(ctx context.Context, img ocipull.Image, registered 
 		return Rootfs{}, prepFailed()
 	}
 	path := c.imgPath(hex)
-	c.mu.Lock()
-	if f := c.flights[img.Digest]; f != nil {
-		onJoin := c.onJoin
+	for {
+		c.mu.Lock()
+		if f := c.flights[img.Digest]; f != nil {
+			onJoin := c.onJoin
+			c.mu.Unlock()
+			reg()
+			if onJoin != nil {
+				onJoin()
+			}
+			select {
+			case <-f.done:
+				if f.leaderGone && ctx.Err() == nil {
+					continue // lead the next attempt
+				}
+				return f.res, f.err
+			case <-ctx.Done():
+				return Rootfs{}, prepFailed()
+			}
+		}
+		if _, err := os.Stat(path); err == nil {
+			c.mu.Unlock()
+			return Rootfs{Path: path, Digest: img.Digest, Config: img.Config}, nil
+		}
+		f := &prepFlight{done: make(chan struct{}), blobs: metaOf(img).blobs()}
+		c.flights[img.Digest] = f
 		c.mu.Unlock()
 		reg()
-		if onJoin != nil {
-			onJoin()
-		}
-		select {
-		case <-f.done:
-			return f.res, f.err
-		case <-ctx.Done():
-			return Rootfs{}, prepFailed()
-		}
-	}
-	if _, err := os.Stat(path); err == nil {
-		c.mu.Unlock()
-		return Rootfs{Path: path, Digest: img.Digest, Config: img.Config}, nil
-	}
-	f := &prepFlight{done: make(chan struct{}), blobs: metaOf(img).blobs()}
-	c.flights[img.Digest] = f
-	c.mu.Unlock()
-	reg()
 
-	f.res, f.err = c.prepare(ctx, img, hex)
-	c.mu.Lock()
-	delete(c.flights, img.Digest)
-	c.mu.Unlock()
-	close(f.done)
-	return f.res, f.err
+		f.res, f.err = c.prepare(ctx, img, hex)
+		// A failure while the leader's ctx is done is the leader leaving,
+		// not the image failing (PrepTimeout cancels only prepare's own
+		// ctx, so a timeout is not retried).
+		f.leaderGone = f.err != nil && ctx.Err() != nil
+		c.mu.Lock()
+		delete(c.flights, img.Digest)
+		c.mu.Unlock()
+		close(f.done)
+		return f.res, f.err
+	}
 }
 
 // prepare runs one preparation VM onto <hex>.img.tmp and commits it as

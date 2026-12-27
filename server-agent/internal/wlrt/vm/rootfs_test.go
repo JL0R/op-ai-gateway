@@ -234,6 +234,60 @@ func TestEnsureTimeoutOnFakeClock(t *testing.T) {
 	assertNoPrepLeftovers(t, h, img)
 }
 
+// waitJoined waits for one onJoin call.
+func waitJoined(t *testing.T, joined <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-joined:
+	case <-time.After(testWait):
+		t.Fatal("the waiter never joined the preparation")
+	}
+}
+
+func TestEnsureLeaderCancelledWaiterRetries(t *testing.T) {
+	h := newPrepHarness(t)
+	h.g.setOnPrepare(answerNever)
+	joined := make(chan struct{}, 4)
+	h.c.onJoin = func() { joined <- struct{}{} }
+	img := testImage(1)
+	leaderCtx, cancel := context.WithCancel(context.Background())
+	leader := h.ensureAsync(leaderCtx, img)
+	h.g.waitPrepare(t)
+	waiter := h.ensureAsync(context.Background(), img)
+	waitJoined(t, joined)
+	h.g.setOnPrepare(nil) // the retry's guest answers prepared
+	cancel()
+	assertReason(t, waitResult(t, leader).err, ReasonRootfsPrepareFailed)
+	res := waitResult(t, waiter)
+	if res.err != nil || res.r.Path != h.rootfsFile(img, ".img") || !exists(res.r.Path) {
+		t.Fatalf("waiter Ensure = %+v, %v; want the rootfs (its ctx is live)", res.r, res.err)
+	}
+	qemus := h.l.started("qemu")
+	if len(qemus) != 2 {
+		t.Fatalf("%d prepare qemus, want 2 (the waiter leads a second attempt)", len(qemus))
+	}
+	assertKilled(t, qemus[0])
+}
+
+func TestEnsureTimeoutFailsWaitersWithoutRetry(t *testing.T) {
+	h := newPrepHarness(t)
+	h.g.setOnPrepare(answerNever)
+	joined := make(chan struct{}, 4)
+	h.c.onJoin = func() { joined <- struct{}{} }
+	img := testImage(1)
+	leader := h.ensureAsync(context.Background(), img)
+	h.g.waitPrepare(t)
+	waiter := h.ensureAsync(context.Background(), img)
+	waitJoined(t, joined)
+	h.clk.Advance(PrepTimeout)
+	assertReason(t, waitResult(t, leader).err, ReasonRootfsPrepareFailed)
+	assertReason(t, waitResult(t, waiter).err, ReasonRootfsPrepareFailed)
+	if n := len(h.l.started("qemu")); n != 1 {
+		t.Fatalf("%d prepare qemus, want 1 (a timeout is not retried)", n)
+	}
+	assertNoPrepLeftovers(t, h, img)
+}
+
 func TestEnsureWritesPrepState(t *testing.T) {
 	h := newPrepHarness(t)
 	release := make(chan struct{})
