@@ -43,6 +43,8 @@ type fakeEnsurer struct {
 
 	transport string // Transport answer
 
+	roundTrip http.RoundTripper // Transport() answer; nil = http.DefaultTransport
+
 	stopErr  error  // StopInstance error
 	lastText string // InstanceLastStderr answer
 	lastErr  error
@@ -106,6 +108,13 @@ func (f *fakeEnsurer) EnsureInstance(_ context.Context, id, key string, env map[
 		return "", noop, f.instErr
 	}
 	return f.addr, func() { f.released.Add(1) }, nil
+}
+
+func (f *fakeEnsurer) Transport() http.RoundTripper {
+	if f.roundTrip != nil {
+		return f.roundTrip
+	}
+	return http.DefaultTransport
 }
 
 func (f *fakeEnsurer) Open(id string) func() {

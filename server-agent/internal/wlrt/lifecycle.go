@@ -7,10 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
-	"net/http"
 	"op-ai-server-agent/internal/wlrt/docker"
-	"strconv"
 	"time"
 )
 
@@ -28,8 +25,11 @@ type ctr struct {
 	restarts          int
 	exitCode          *int
 
-	// The Docker container this runtime holds for the spec ("" = none), the
-	// spec hash and image it was created from, and its published port.
+	// be is the backend the current (or last) attempt runs on, set at its
+	// start or adoption. The Docker container (or VM instance) this runtime
+	// holds for the spec ("" = none), the spec hash and image it was created
+	// from, and its published port.
+	be           backend
 	dockerID     string
 	runningHash  string
 	runningImage string
@@ -127,7 +127,7 @@ type stopWhy struct {
 	kind    string // StateCrashed or StateStartFailed when failure
 }
 
-func (c *ctr) addr() string { return "127.0.0.1:" + strconv.Itoa(c.hostPort) }
+func (c *ctr) addr() string { return c.be.Addr(c.dockerID, c.hostPort) }
 
 func (c *ctr) protected() bool {
 	// A per_user definition runs no container of its own: only instances do.
@@ -345,7 +345,8 @@ func (r *Runtime) beginStart(c *ctr) {
 	// refuses any network mode that is not op-wl-<id>.
 	network := docker.NetworkPrefix + c.id
 	c.runningHash, c.runningImage, c.runningStdio = spec.SpecHash, spec.Image, isStdio(spec)
-	d := r.o.Docker
+	be := r.backendFor(spec)
+	c.be = be
 	id := c.id
 	progress := func(pulling bool) {
 		r.post(func() {
@@ -401,12 +402,14 @@ func (r *Runtime) beginStart(c *ctr) {
 		job.mounts = r.o.areaMounts
 	}
 	r.goDocker(func(ctx context.Context) func() {
-		res := startPipeline(ctx, d, job)
+		res := startPipeline(ctx, be, job)
 		return func() { r.startDone(c, gen, res) }
 	})
 }
 
 type startResult struct {
+	// be is the backend the attempt ran on.
+	be       backend
 	dockerID string
 	info     docker.ContainerInfo
 	err      error
@@ -445,17 +448,18 @@ type startJob struct {
 // the instance's area working copies, check their mounts against the mount
 // policy, recreate the network, create (pulling on a missing image), start
 // and inspect.
-func startPipeline(ctx context.Context, d dockerAPI, job startJob) startResult {
+func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 	id, network := job.id, job.network
 	if err := sweep(ctx, d, id, network); err != nil {
-		return startResult{err: err}
+		return startResult{be: d, err: err}
 	}
-	var res startResult
+	res := startResult{be: d}
 	var mounts []docker.Mount
 	if job.areas != nil {
 		ia, err := job.areas(ctx)
 		if err != nil {
-			return startResult{err: err}
+			res.err = err
+			return res
 		}
 		res.areas, mounts = ia, ia.mounts
 		if job.mounts != nil {
@@ -490,7 +494,7 @@ func startPipeline(ctx context.Context, d dockerAPI, job startJob) startResult {
 	}
 	res.dockerID = dockerID
 	if res.areas != nil {
-		res.areas.setContainer(dockerID)
+		res.areas.setContainer(d, dockerID)
 		if res.areas.hasVolumes() {
 			// The volumes take the image's numeric user before the start.
 			info, err := d.Inspect(ctx, dockerID)
@@ -563,7 +567,7 @@ func refusalHolderServer(err error) string {
 func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	if c.gen != gen {
 		res.closeStderr()
-		r.dropAreas(res.areas, res.dockerID)
+		r.dropAreas(res.areas, res.be, res.dockerID)
 		return
 	}
 	c.busy = false
@@ -678,11 +682,11 @@ func (r *Runtime) beginStop(c *ctr, why stopWhy) {
 	default:
 		r.setState(c, StateStopping, why.reason)
 	}
-	d, id, dockerID := r.o.Docker, c.id, c.dockerID
+	d, id, dockerID := r.backendOf(c), c.id, c.dockerID
 	network := docker.NetworkPrefix + c.id
 	areas := c.areaSet
 	if areas != nil {
-		areas.setContainer(dockerID)
+		areas.setContainer(d, dockerID)
 	}
 	closeAreas := func(ctx context.Context, stopped bool) { r.closeAreas(ctx, areas, stopped) }
 	quiesce := func() {
@@ -836,7 +840,7 @@ func (r *Runtime) inspect(c *ctr) {
 		return
 	}
 	c.inspectBusy = true
-	gen, epoch, d, dockerID := c.gen, c.relayEpoch, r.o.Docker, c.dockerID
+	gen, epoch, d, dockerID := c.gen, c.relayEpoch, r.backendOf(c), c.dockerID
 	r.goDocker(func(ctx context.Context) func() {
 		info, err := d.Inspect(ctx, dockerID)
 		return func() { r.inspected(c, gen, epoch, info, err) }
@@ -920,7 +924,10 @@ func (r *Runtime) maybeRemoveImage(image string) {
 		}
 	}
 	delete(r.pulled, image)
-	d := r.o.Docker
+	d := r.dockerBE
+	if d == nil {
+		return
+	}
 	r.goDocker(func(ctx context.Context) func() {
 		_ = d.RemoveImage(ctx, image) // best effort; in use or gone is fine
 		return func() { /* nothing to record */ }
@@ -958,59 +965,4 @@ func (r *Runtime) forget(c *ctr) {
 	}
 	c.goneWaiters = nil
 	r.maybeRemoveImage(c.spec.Image)
-}
-
-var healthClient = &http.Client{
-	Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
-
-// defaultHealthCheck: HTTP GET path answering 2xx when a health path is set,
-// else a TCP connect to addr that the peer keeps open (see tcpReady).
-func defaultHealthCheck(ctx context.Context, addr, path string) bool {
-	ctx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
-	defer cancel()
-	if path == "" {
-		return tcpReady(ctx, addr)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, http.NoBody)
-	if err != nil {
-		return false
-	}
-	resp, err := healthClient.Do(req)
-	if err != nil {
-		return false
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
-}
-
-// tcpReady dials addr and then reads for tcpSettle. Docker's port proxy
-// accepts on the published port before the app listens and then closes the
-// connection (EOF or reset): that is not ready. A connection that stays open
-// quietly (read deadline) or sends data is ready.
-func tcpReady(ctx context.Context, addr string) bool {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = conn.Close() }()
-	deadline := time.Now().Add(tcpSettle)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
-	}
-	if err := conn.SetReadDeadline(deadline); err != nil {
-		return false
-	}
-	var b [1]byte
-	_, err = conn.Read(b[:])
-	if err == nil {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
 }

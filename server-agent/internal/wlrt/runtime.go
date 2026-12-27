@@ -182,7 +182,7 @@ type Options struct {
 	GatewayClient *http.Client
 
 	clock       clock                                             // tests only; default: real timers on Now
-	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: defaultHealthCheck
+	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: healthCheckVia over the runtime's dial
 	// areaMounts (tests only) replaces the mounts of an instance's areas
 	// before the mount policy checks them.
 	areaMounts func(mounts []docker.Mount) []docker.Mount
@@ -195,6 +195,10 @@ type Runtime struct {
 	o      Options
 	clk    clock
 	health func(ctx context.Context, addr, path string) bool
+	// dockerBE is o.Docker as a backend (nil when o.Docker is nil);
+	// transport reaches the instances (Transport).
+	dockerBE  backend
+	transport *http.Transport
 
 	cmds        chan func()
 	done        chan struct{}
@@ -282,13 +286,9 @@ func New(o Options) *Runtime {
 	if clk == nil {
 		clk = realClock{now: o.Now}
 	}
-	health := o.healthCheck
-	if health == nil {
-		health = defaultHealthCheck
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Runtime{
-		o: o, clk: clk, health: health,
+		o: o, clk: clk, health: o.healthCheck,
 		cmds:        make(chan func()),
 		done:        make(chan struct{}),
 		transitions: make(chan struct{}, 1),
@@ -303,6 +303,13 @@ func New(o Options) *Runtime {
 
 		routerRetryMin: routerRetryMinDelay,
 		routerRetryMax: routerRetryMaxDelay,
+	}
+	if o.Docker != nil {
+		r.dockerBE = dockerBackend{o.Docker}
+	}
+	r.transport = newInstanceTransport(r.dial)
+	if r.health == nil {
+		r.health = func(ctx context.Context, addr, path string) bool { return healthCheckVia(ctx, r.dial, addr, path) }
 	}
 	go r.run()
 	if left := leftoverAreaDirs(o.AreasDir); len(left) > 0 {
@@ -540,7 +547,7 @@ func (r *Runtime) handleClose() {
 		r.failWaiters(c, ErrUnavailable{Reason: ReasonAgentOffline})
 		if c.areaSet != nil {
 			// closeAllAreas stops this container before the copies push.
-			c.areaSet.setContainer(c.dockerID)
+			c.areaSet.setContainer(r.backendOf(c), c.dockerID)
 		}
 	}
 	r.stopped = true

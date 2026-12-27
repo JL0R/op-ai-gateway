@@ -51,7 +51,7 @@ func (r *Runtime) beginAdoption() {
 			want[id] = c.spec.SpecHash
 		}
 	}
-	d := r.o.Docker
+	d := r.dockerBE
 	r.goDocker(func(ctx context.Context) func() {
 		res := adoptPipeline(ctx, d, want, graceful)
 		return func() { r.adoptDone(res) }
@@ -61,7 +61,7 @@ func (r *Runtime) beginAdoption() {
 // adoptPipeline adopts what want names and removes every other labelled
 // container; one of a definition in graceful (by definitionOf its id) is
 // stopped with grace before its removal.
-func adoptPipeline(ctx context.Context, d dockerAPI, want map[string]string, graceful map[string]bool) adoptResult {
+func adoptPipeline(ctx context.Context, d backend, want map[string]string, graceful map[string]bool) adoptResult {
 	list, err := d.ListLabelled(ctx, "op.workload=1")
 	if err != nil {
 		return adoptResult{err: err}
@@ -83,7 +83,7 @@ func adoptPipeline(ctx context.Context, d dockerAPI, want map[string]string, gra
 // removeStale removes the stale container s and, unless a container of its
 // id was adopted, its network. A failure leaves both: the next start's
 // sweep of that id retries.
-func (res *adoptResult) removeStale(ctx context.Context, d dockerAPI, graceful map[string]bool, s docker.ContainerSummary) {
+func (res *adoptResult) removeStale(ctx context.Context, d backend, graceful map[string]bool, s docker.ContainerSummary) {
 	// A force remove, no graceful stop: a stale container belongs to no
 	// current spec, and a 10 s grace per container would hold every
 	// start behind a long sweep. One with volumes is the exception: its
@@ -107,7 +107,7 @@ func (res *adoptResult) removeStale(ctx context.Context, d dockerAPI, graceful m
 
 // tryAdopt adopts s when it is the first running container for a wanted id
 // with the wanted spec hash; false leaves it stale.
-func (res *adoptResult) tryAdopt(ctx context.Context, d dockerAPI, want map[string]string, s docker.ContainerSummary) bool {
+func (res *adoptResult) tryAdopt(ctx context.Context, d backend, want map[string]string, s docker.ContainerSummary) bool {
 	id, hash := s.Labels[labelContainer], s.Labels["op.workload.spec"]
 	if _, dup := res.adopted[id]; id == "" || hash == "" || want[id] != hash || dup {
 		return false
@@ -154,7 +154,7 @@ func (r *Runtime) adoptDone(res adoptResult) {
 		if c.busy || c.dockerID != "" {
 			continue
 		}
-		c.dockerID, c.hostPort, c.imageDigest = a.info.ID, a.info.HostPort, a.info.ImageDigest
+		c.be, c.dockerID, c.hostPort, c.imageDigest = r.dockerBE, a.info.ID, a.info.HostPort, a.info.ImageDigest
 		c.runningHash, c.runningImage = a.hash, a.image
 		if c.runningHash == c.spec.SpecHash && !c.removed {
 			c.runningImage = c.spec.Image

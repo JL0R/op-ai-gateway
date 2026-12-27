@@ -795,7 +795,8 @@ func (r *Runtime) followLogs(c *ctr, first io.ReadCloser) {
 	r.stopFollow(c, nil)
 	prev := c.prevTail
 	c.prevTail = nil
-	if c.dockerID == "" || r.o.Docker == nil {
+	be := r.backendOf(c)
+	if c.dockerID == "" || be == nil {
 		if first != nil {
 			_ = first.Close()
 		}
@@ -807,7 +808,7 @@ func (r *Runtime) followLogs(c *ctr, first io.ReadCloser) {
 	f := &logFollower{cancel: cancel, done: make(chan struct{})}
 	c.follower = f
 	id := c.id
-	src := logSource{d: r.o.Docker, id: id, dockerID: c.dockerID, now: r.o.Now, stdout: !c.runningStdio, first: first}
+	src := logSource{d: be, id: id, dockerID: c.dockerID, now: r.o.Now, stdout: !c.runningStdio, first: first}
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
