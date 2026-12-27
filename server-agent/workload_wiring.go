@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"op-ai-server-agent/internal/agent"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/ocipull"
 	"op-ai-server-agent/internal/proxy"
 	"op-ai-server-agent/internal/wlrt"
 	"op-ai-server-agent/internal/wlrt/docker"
+	"op-ai-server-agent/internal/wlrt/vm"
 	"op-ai-server-agent/internal/workload"
 	"os"
 	"sync"
@@ -44,7 +46,14 @@ func (t availableMemoryTee) SetHostInfo(hi runtimectl.HostInfo) {
 // client exists only with workload_allow_docker and never on Windows, where
 // every container is not_permitted/unsupported_os. It dials lazily, so a
 // daemon that comes up after the agent is picked up by the runtime's own
-// retries. prober is the agent's workload prober (nil = none).
+// retries. The vm backend exists only with workload_allow_qemu on Linux;
+// whether it can run instances right now is the probe's answer.
+//
+// prober is the agent's workload prober (nil = none): the vm backend takes
+// its host tools (QEMU, virtiofsd, passt) and the vm kind's reason from the
+// probe's cached result, so the portal's capability report and the
+// backend's Usable answer agree. Without a prober the vm kind is
+// not_allowed.
 func workloadRuntimeOptions(cfg config.Config, deps *agent.Deps, goos string, gatewayClient *http.Client, prober *workload.Prober) wlrt.Options {
 	availMB := &atomic.Int64{}
 	tee := availableMemoryTee{mb: availMB}
@@ -81,7 +90,46 @@ func workloadRuntimeOptions(cfg config.Config, deps *agent.Deps, goos string, ga
 			return d.DialContext(ctx, network, addr)
 		})
 	}
+	if cfg.WorkloadAllowQEMU && goos == "linux" {
+		if b := newVMBackend(cfg, prober); b != nil {
+			o.VM = wlrt.NewVMBackend(b)
+		}
+	}
 	return o
+}
+
+// newVMBackend builds the VM backend for vm workload entries: images pulled
+// into workload_vm_dir by the agent's own registry client (the host's proxy
+// settings apply) and prepared there; nil when it cannot be built (logged;
+// vm entries are then not_permitted/vm_not_enabled).
+func newVMBackend(cfg config.Config, prober *workload.Prober) *vm.Backend {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = http.ProxyFromEnvironment
+	puller := ocipull.New(ocipull.Options{Dir: cfg.WorkloadVMDir, Client: &http.Client{Transport: transport}})
+	b, err := vm.New(vm.Options{
+		Dir: cfg.WorkloadVMDir, Host: hostFromProber(prober), Puller: puller,
+		ScratchMB: cfg.WorkloadVMScratchMB, RootfsMaxMB: cfg.WorkloadVMRootfsMaxMB,
+		AgentVersion: agent.Version,
+	})
+	if err != nil {
+		slog.Warn("workload: the VM backend could not be set up; vm entries do not run", "error", err.Error())
+		return nil
+	}
+	return b
+}
+
+// hostFromProber is the vm backend's host lookup: the tools the workload
+// probe resolved and the vm kind's reason ("" = usable). The guest kernel
+// and initramfs are not resolved yet, which the probe reports as
+// guest_missing.
+func hostFromProber(p *workload.Prober) func(ctx context.Context) (vm.Tools, string) {
+	return func(ctx context.Context) (vm.Tools, string) {
+		if p == nil {
+			return vm.Tools{}, workload.ReasonNotAllowed
+		}
+		h, reason := p.VMHost(ctx)
+		return vm.Tools{QEMU: h.QEMU, Virtiofsd: h.Virtiofsd, Passt: h.Passt, Machine: h.Machine, Arch: h.Arch}, reason
+	}
 }
 
 // newWorkloadRuntime builds the workload runtime from workloadRuntimeOptions.

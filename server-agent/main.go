@@ -637,7 +637,9 @@ func main() {
 
 	// The workload document client and the container runtime it drives exist
 	// only with the Docker or the QEMU opt-in. Close leaves the Docker
-	// containers running: the next agent adopts them.
+	// containers running (the next agent adopts them) and stops the VMs,
+	// which cannot be adopted. The vm backend takes its host tools from
+	// workloadProber, which exists whenever the QEMU opt-in is set.
 	if cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU {
 		deps.WorkloadDocs = wlrt.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.WorkloadCachePath(), agentKey.Subkey(agentkey.PurposeWorkloadCache))
 		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS, trustStore.HTTPClient(0), workloadProber)

@@ -5,6 +5,7 @@ package wlrt
 
 import (
 	"context"
+	"log/slog"
 	"op-ai-server-agent/internal/wlrt/docker"
 	"sort"
 )
@@ -25,10 +26,16 @@ type adoptResult struct {
 	err     error
 }
 
-// beginAdoption sweeps the containers labelled op.workload=1 against the
-// applied document (spec §8.4): one whose id and spec hash match and that is
-// running is adopted as is; every other one is force-removed with its
-// network. Unlabelled containers are never listed, so never touched.
+// beginAdoption begins the startup phase of each backend that has not had
+// it yet: the Docker sweep (spec §8.4) and the vm backend's sweep. They run
+// independently: each gates only the starts on its own backend, so a vm
+// entry never waits for Docker (nor fails with it).
+//
+// The Docker sweep lists the containers labelled op.workload=1: one whose
+// id and spec hash match the applied document and that is running is
+// adopted as is; every other one is force-removed with its network.
+// Unlabelled containers are never listed, so never touched. A VM is never
+// adopted: the vm backend stops every instance an earlier agent left.
 //
 // A definition with volumes is never adopted: a container of it that
 // outlived the previous agent process runs on its vol/ tree with no lease,
@@ -37,9 +44,15 @@ type adoptResult struct {
 // with grace first (killed when that fails), so what it wrote is complete
 // on disk, then removed -- and the next start stages its vol/ tree (the
 // directory is kept: keepAreaDir) and pushes it under the volume's lease.
-// The same holds for a per-user instance of such a definition.
+// The same holds for a per-user instance of such a definition, and for a
+// leftover VM of either.
 func (r *Runtime) beginAdoption() {
-	r.adopt = adoptRunning
+	dockerSweep := r.adopt == adoptNone && r.dockerUsable()
+	vmb := r.vmBackend()
+	vmSweep := r.vmAdopt == adoptNone && vmb != nil
+	if !dockerSweep && !vmSweep {
+		return
+	}
 	want := make(map[string]string, len(r.ctrs))
 	graceful := map[string]bool{}
 	for id, c := range r.ctrs {
@@ -51,20 +64,37 @@ func (r *Runtime) beginAdoption() {
 			want[id] = c.spec.SpecHash // a vm entry's Docker container is stale
 		}
 	}
-	// The sweep is the Docker backend's (the vm backend's own sweep runs in
-	// this phase too once it has one); without a usable Docker the phase
-	// has nothing to sweep.
-	d := r.dockerBE
-	if !r.dockerUsable() {
-		d = nil
+	if dockerSweep {
+		r.adopt = adoptRunning
+		d := r.dockerBE
+		r.goDocker(func(ctx context.Context) func() {
+			res := adoptPipeline(ctx, d, want, graceful)
+			return func() { r.adoptDone(res) }
+		})
 	}
-	r.goDocker(func(ctx context.Context) func() {
-		res := adoptResult{adopted: map[string]adopted{}}
-		if d != nil {
-			res = adoptPipeline(ctx, d, want, graceful)
-		}
-		return func() { r.adoptDone(res) }
-	})
+	if vmSweep {
+		r.vmAdopt = adoptRunning
+		sw, _ := vmb.(sweeper)
+		r.goDocker(func(ctx context.Context) func() {
+			var err error
+			if sw != nil {
+				err = sw.Sweep(ctx, func(rid string) bool { return graceful[definitionOf(rid)] })
+			}
+			return func() { r.vmSweepDone(err) }
+		})
+	}
+}
+
+// vmSweepDone ends the vm backend's startup phase. A failed sweep (a
+// leftover it could not remove; it has killed what it could not stop) does
+// not hold the vm entries back: its CIDs stay reserved while its state is
+// on disk, and the next agent start sweeps it again.
+func (r *Runtime) vmSweepDone(err error) {
+	if err != nil && r.ctx.Err() == nil {
+		slog.Warn("workload: leftover VMs of an earlier agent could not all be swept", "code", reasonOf(err))
+	}
+	r.vmAdopt = adoptDone
+	r.reconcileAll()
 }
 
 // adoptPipeline adopts what want names and removes every other labelled
@@ -133,15 +163,14 @@ func (r *Runtime) adoptDone(res adoptResult) {
 	if res.err != nil {
 		r.adopt = adoptNone
 		r.dockerErr = reasonOf(res.err)
-		// Any failure: nothing can start until a retry succeeds, so no
-		// waiter is left hanging and every container says why.
+		// Any failure: no Docker container can start until a retry
+		// succeeds, so no waiter is left hanging and every container says
+		// why. vm entries are not held back.
 		r.reconcileAll()
 		r.cancel(&r.adoptT)
 		r.adoptT = r.after(adoptRetryInterval, func() {
 			r.adoptT = nil
-			if r.adopt == adoptNone {
-				r.beginAdoption()
-			}
+			r.beginAdoption()
 		})
 		return
 	}

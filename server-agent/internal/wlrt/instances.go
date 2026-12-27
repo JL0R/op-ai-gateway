@@ -136,7 +136,7 @@ func (r *Runtime) ensureInstance(id, key string, env map[string]string, areas []
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonNoPort}}
 		return
 	}
-	if r.dockerErr != "" {
+	if r.dockerFailed(p.spec) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonDockerNotUsable}}
 		return
 	}

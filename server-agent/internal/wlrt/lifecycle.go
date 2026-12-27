@@ -277,8 +277,9 @@ func (r *Runtime) reconcile(c *ctr) {
 		r.holdBlocked(c, b)
 		return
 	}
-	if r.dockerErr != "" && c.dockerID == "" && !c.busy {
-		// The adoption sweep failed: nothing can start until it succeeds.
+	if r.dockerFailed(c.spec) && c.dockerID == "" && !c.busy {
+		// The adoption sweep failed: no Docker container can start until
+		// it succeeds.
 		// An engine whose API range the client cannot speak is named as
 		// such; every other failure reads docker_not_usable.
 		reason := ReasonDockerNotUsable
@@ -336,8 +337,8 @@ func (r *Runtime) holdBlocked(c *ctr, b *blocked) {
 }
 
 // admitIfWanted is the last step of reconcile: a c that is protected, has
-// waiters or a pending restart is admitted once the adoption is done; any
-// other c drops a pending admission.
+// waiters or a pending restart is admitted once the startup phase of its
+// backend is done; any other c drops a pending admission.
 func (r *Runtime) admitIfWanted(c *ctr) {
 	if !(c.protected() || len(c.waiters) > 0 || c.restart) {
 		if c.parent != "" {
@@ -354,10 +355,19 @@ func (r *Runtime) admitIfWanted(c *ctr) {
 		}
 		return
 	}
-	if r.adopt != adoptDone {
+	if !r.adoptedFor(c.spec) {
 		return // never start before the leftovers are adopted or removed
 	}
 	r.tryAdmit(c)
+}
+
+// adoptedFor: the startup phase of the backend spec runs on is done (the
+// Docker adoption for a container entry, the vm sweep for a vm entry).
+func (r *Runtime) adoptedFor(spec ContainerSpec) bool {
+	if spec.isolation() == IsolationVM {
+		return r.vmAdopt == adoptDone
+	}
+	return r.adopt == adoptDone
 }
 
 // beginStart runs the start pipeline for an admitted c.
@@ -386,10 +396,11 @@ func (r *Runtime) beginStart(c *ctr) {
 	}
 	c.be = be
 	id := c.id
+	image := pulledKey{be.Kind(), spec.Image}
 	progress := func(pulling bool) {
 		r.post(func() {
 			if !pulling {
-				r.pulled[spec.Image] = true
+				r.pulled[image] = true
 			}
 			if c.gen != gen || !c.busy {
 				return
@@ -415,7 +426,7 @@ func (r *Runtime) beginStart(c *ctr) {
 			}
 		})
 	}
-	job := startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, spec: spec, stdio: isStdio(spec), progress: progress, policy: r.policyMounts, leftoverOn: leftoverOn}
+	job := startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, spec: spec, stdio: isStdio(spec), progress: progress, policy: r.policyMounts, leftoverOn: leftoverOn, imageRemoval: r.imageRemovals[image]}
 	areas, wait := c.areaSpecs, c.areaWait
 	if c.parent == "" && len(spec.Volumes) > 0 && r.o.AreasDir != "" {
 		// A single-instance container's volumes, from the document.
@@ -471,26 +482,38 @@ func (res *startResult) closeStderr() {
 // container id, its network, the image with its registry auth, the spec the
 // create config is built from, progress (posts the pulling state back to
 // the owner), the instance's areas to open (nil when none) with the mount
-// policy, mounts (tests only) replacing the areas' mounts, and leftoverOn,
-// the other backend holding a leftover of this id (nil when none).
+// policy, mounts (tests only) replacing the areas' mounts, leftoverOn, the
+// other backend holding a leftover of this id (nil when none), and
+// imageRemoval, a removal of the image on this backend still in flight
+// (nil when none).
 type startJob struct {
-	id, network string
-	image, auth string
-	spec        ContainerSpec
-	stdio       bool
-	progress    func(pulling bool)
-	areas       func(ctx context.Context) (*instanceAreas, error)
-	policy      func(mounts []docker.Mount) error
-	mounts      func(mounts []docker.Mount) []docker.Mount
-	leftoverOn  backend
+	id, network  string
+	image, auth  string
+	spec         ContainerSpec
+	stdio        bool
+	progress     func(pulling bool)
+	areas        func(ctx context.Context) (*instanceAreas, error)
+	policy       func(mounts []docker.Mount) error
+	mounts       func(mounts []docker.Mount) []docker.Mount
+	leftoverOn   backend
+	imageRemoval <-chan struct{}
 }
 
 // startPipeline (off the owner): sweep leftovers of this id (first on the
 // other backend holding one), open and pull the instance's area working
 // copies, check their mounts against the mount policy, recreate the network,
-// create (pulling on a missing image), start and inspect.
+// create (pulling on a missing image), start and inspect. A removal of the
+// image decided before this start is waited for first, so it never takes
+// the image between this start's pull and its create.
 func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 	id, network := job.id, job.network
+	if job.imageRemoval != nil {
+		select {
+		case <-job.imageRemoval:
+		case <-ctx.Done():
+			return startResult{be: d, err: ctx.Err()}
+		}
+	}
 	if job.leftoverOn != nil {
 		if err := sweep(ctx, job.leftoverOn, id, network); err != nil {
 			return startResult{be: job.leftoverOn, err: err}
@@ -825,7 +848,7 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 	default:
 		r.setState(c, StateStopped, why.reason)
 	}
-	r.maybeRemoveImage(image)
+	r.maybeRemoveImage(r.backendOf(c), image)
 	if c.leftover {
 		// Docker refused part of the cleanup: a later sweep (this timer, or
 		// the next start's own) collects it, never a tight retry loop.
@@ -958,26 +981,44 @@ func (r *Runtime) scanIdle() {
 	}
 }
 
-// maybeRemoveImage removes an image this runtime pulled once no current spec
-// and no held container references it. Images it did not pull are never
-// touched.
-func (r *Runtime) maybeRemoveImage(image string) {
-	if image == "" || !r.pulled[image] {
+// pulledKey is an image pulled on the backend of one kind: Docker's image
+// store and the vm backend's prepared images are separate.
+type pulledKey struct{ kind, image string }
+
+// maybeRemoveImage removes image on be once this runtime pulled it there and
+// no current spec on be's kind and no container held on be references it.
+// Images it did not pull are never touched, and an image both backends
+// pulled is removed on each separately. A start of the image on be that
+// begins before the removal is done waits for it (startJob.imageRemoval).
+// On the vm backend, an image a created instance uses is refused there too
+// (image_in_use).
+func (r *Runtime) maybeRemoveImage(be backend, image string) {
+	if be == nil || image == "" {
+		return
+	}
+	key := pulledKey{be.Kind(), image}
+	if !r.pulled[key] {
 		return
 	}
 	for _, c := range r.ctrs {
-		if (!c.removed && c.spec.Image == image) || c.runningImage == image {
+		if !c.removed && c.spec.Image == image && c.spec.isolation() == key.kind {
+			return
+		}
+		if held := r.backendOf(c); c.runningImage == image && held != nil && held.Kind() == key.kind {
 			return
 		}
 	}
-	delete(r.pulled, image)
-	d := r.dockerBE
-	if d == nil {
-		return
-	}
+	delete(r.pulled, key)
+	done := make(chan struct{})
+	r.imageRemovals[key] = done
 	r.goDocker(func(ctx context.Context) func() {
-		_ = d.RemoveImage(ctx, image) // best effort; in use or gone is fine
-		return func() { /* nothing to record */ }
+		_ = be.RemoveImage(ctx, image) // best effort; in use or gone is fine
+		close(done)
+		return func() {
+			if r.imageRemovals[key] == done {
+				delete(r.imageRemovals, key)
+			}
+		}
 	})
 }
 
@@ -1011,5 +1052,7 @@ func (r *Runtime) forget(c *ctr) {
 		close(g)
 	}
 	c.goneWaiters = nil
-	r.maybeRemoveImage(c.spec.Image)
+	for _, be := range []backend{r.dockerBE, r.vmBackend()} {
+		r.maybeRemoveImage(be, c.spec.Image)
+	}
 }

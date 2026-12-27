@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wlrt/docker"
+	"op-ai-server-agent/internal/wlrt/vm"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -98,6 +99,9 @@ var (
 	// statsInterval is how often running containers' CPU and memory and the
 	// host's busy CPU time are read (cpu.go).
 	statsInterval = 10 * time.Second
+	// vmCloseTimeout bounds the vm backend's stop of every instance at
+	// Close: one stop with the grace (they run in parallel) plus slack.
+	vmCloseTimeout = vm.MaxStopDuration(stopGrace) + 5*time.Second
 )
 
 // ErrNotFound: the id is not a container of the applied document.
@@ -257,12 +261,20 @@ type Runtime struct {
 	routerRetryMax time.Duration
 
 	// Owner-only state below.
-	ctrs      map[string]*ctr
-	timers    map[*tref]struct{}
-	pulled    map[string]bool // images this runtime pulled
-	applied   bool
+	ctrs   map[string]*ctr
+	timers map[*tref]struct{}
+	// pulled are the images this runtime pulled, per backend kind;
+	// imageRemovals are the image removals in flight, each closed when
+	// done (a start of that image on that backend waits for it).
+	pulled        map[pulledKey]bool
+	imageRemovals map[pulledKey]chan struct{}
+	applied       bool
+	// adopt is the Docker backend's startup phase (adopt or remove what an
+	// earlier agent left), vmAdopt the vm backend's (sweep): each gates only
+	// the starts on its own backend.
 	adopt     adoptPhase
-	dockerErr string // reason of the last failed adoption sweep, "" when fine
+	vmAdopt   adoptPhase
+	dockerErr string // reason of the last failed Docker adoption sweep, "" when fine
 	adoptT    *tref
 	idleT     *tref
 	monitorT  *tref
@@ -315,8 +327,10 @@ func New(o Options) *Runtime {
 		ctx:         ctx, cancelCtx: cancel,
 		ctrs:   map[string]*ctr{},
 		timers: map[*tref]struct{}{},
-		pulled: map[string]bool{},
+		pulled: map[pulledKey]bool{},
 		logs:   newLogHub(o.Now),
+
+		imageRemovals: map[pulledKey]chan struct{}{},
 
 		areaDirs:     map[string]*areaDir{},
 		closingSince: map[string]time.Time{},
@@ -543,7 +557,9 @@ func (r *Runtime) Transitions() <-chan struct{} { return r.transitions }
 // side goroutine. Containers keep running: the next agent adopts them --
 // except those of instances with area working copies, which are stopped so
 // the copies can make their final push (closeAllAreas); the next agent
-// removes every instance at adoption anyway.
+// removes every instance at adoption anyway. VMs cannot be adopted: after
+// the final pushes the vm backend stops every instance (closer), bounded by
+// vmCloseTimeout.
 func (r *Runtime) Close() {
 	r.stopRouter()
 	r.closeOnce.Do(func() {
@@ -552,6 +568,11 @@ func (r *Runtime) Close() {
 	<-r.done
 	r.wg.Wait()
 	r.closeAllAreas()
+	if c, ok := r.vmBackend().(closer); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), vmCloseTimeout)
+		c.CloseAll(ctx)
+		cancel()
+	}
 	r.transport.CloseIdleConnections()
 }
 
@@ -624,9 +645,7 @@ func (r *Runtime) apply(doc Document) {
 		r.armPeriodic()
 	}
 	r.sweepRetained()
-	if r.adopt == adoptNone && (r.dockerUsable() || r.vmBackend() != nil) {
-		r.beginAdoption()
-	}
+	r.beginAdoption()
 	r.reconcileAll()
 }
 
@@ -645,6 +664,12 @@ func (r *Runtime) respec(c *ctr) {
 }
 
 func (r *Runtime) dockerUsable() bool { return r.o.Docker != nil && r.o.GOOS != "windows" }
+
+// dockerFailed: the Docker adoption sweep failed and spec runs on Docker
+// (a vm entry never waits for Docker).
+func (r *Runtime) dockerFailed(spec ContainerSpec) bool {
+	return r.dockerErr != "" && spec.isolation() != IsolationVM
+}
 
 func (r *Runtime) reconcileAll() {
 	for _, id := range r.sortedIDs() {
@@ -701,7 +726,7 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonNoPort}}
 		return
 	}
-	if r.dockerErr != "" {
+	if r.dockerFailed(c.spec) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonDockerNotUsable}}
 		return
 	}

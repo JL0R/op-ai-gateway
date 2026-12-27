@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"op-ai-server-agent/internal/agent"
 	"op-ai-server-agent/internal/config"
 	"op-ai-server-agent/internal/wlrt"
+	"op-ai-server-agent/internal/workload"
 	"strconv"
 	"strings"
 	"sync"
@@ -169,7 +171,7 @@ func TestNewWorkloadRouterApplierKnowsTheStoragePort(t *testing.T) {
 }
 
 func TestNewWorkloadRuntimeNoDockerClientWithoutOptIn(t *testing.T) {
-	qemuOnly := config.Config{WorkloadAllowQEMU: true, WorkloadRequireVM: true, WorkloadVMOverheadMB: 77}
+	qemuOnly := config.Config{WorkloadAllowQEMU: true, WorkloadRequireVM: true, WorkloadVMOverheadMB: 77, WorkloadVMDir: t.TempDir()}
 	o := workloadRuntimeOptions(qemuOnly, &agent.Deps{}, "linux", nil, nil)
 	if o.Docker != nil {
 		t.Fatal("allow_qemu only built a Docker client")
@@ -182,5 +184,33 @@ func TestNewWorkloadRuntimeNoDockerClientWithoutOptIn(t *testing.T) {
 	}
 	if o := workloadRuntimeOptions(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil, nil); o.Docker != nil {
 		t.Fatal("allow_docker on windows built a Docker client")
+	}
+}
+
+func TestNewWorkloadRuntimeBuildsVMBackendOnLinux(t *testing.T) {
+	cfg := config.Config{WorkloadAllowQEMU: true, WorkloadVMDir: t.TempDir(), WorkloadVMScratchMB: 512, WorkloadVMRootfsMaxMB: 8192}
+	prober := workload.New(workload.Options{AllowQEMU: true, GOOS: "darwin", GOARCH: "amd64"})
+	o := workloadRuntimeOptions(cfg, &agent.Deps{}, "linux", nil, prober)
+	if o.VM == nil {
+		t.Fatal("allow_qemu on linux built no vm backend")
+	}
+	if k := o.VM.Kind(); k != wlrt.IsolationVM {
+		t.Fatalf("vm backend kind %q, want vm", k)
+	}
+	// The backend's Usable is the probe's vm kind reason (this probe runs
+	// as on a non-Linux host).
+	if got := o.VM.Usable(); got != workload.ReasonUnsupportedOS {
+		t.Fatalf("Usable = %q, want the probe's %q", got, workload.ReasonUnsupportedOS)
+	}
+	if o := workloadRuntimeOptions(cfg, &agent.Deps{}, "darwin", nil, prober); o.VM != nil {
+		t.Fatal("allow_qemu on darwin built a vm backend")
+	}
+	if o := workloadRuntimeOptions(config.Config{WorkloadAllowDocker: true, WorkloadVMDir: t.TempDir()}, &agent.Deps{}, "linux", nil, prober); o.VM != nil {
+		t.Fatal("a vm backend without the allow_qemu opt-in")
+	}
+	// Without a prober the vm kind is not allowed.
+	tools, reason := hostFromProber(nil)(context.Background())
+	if reason != workload.ReasonNotAllowed || tools.QEMU != "" {
+		t.Fatalf("hostFromProber(nil) = %+v, %q", tools, reason)
 	}
 }

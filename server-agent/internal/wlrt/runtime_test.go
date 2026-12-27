@@ -141,6 +141,8 @@ type fakeDocker struct {
 	// onCreateErr runs (under mu) when createErr is returned: it lets a test
 	// leave a half-created container behind, as a failed cleanup does.
 	onCreateErr func(name string, cfg docker.CreateConfig)
+	// onRemoveImage runs (under no lock) at the start of every RemoveImage.
+	onRemoveImage func()
 	// Volumes (volumes_test.go): the exit code of every Exec, the user the
 	// image configures (Inspect), a Pause failure, and the hook run at every
 	// Pause and Unpause (under no lock). execHang makes every Exec block
@@ -454,6 +456,12 @@ func (f *fakeDocker) setStats(s docker.Stats) {
 }
 
 func (f *fakeDocker) RemoveImage(_ context.Context, ref string) error {
+	f.mu.Lock()
+	hook := f.onRemoveImage
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("rmi " + ref)
