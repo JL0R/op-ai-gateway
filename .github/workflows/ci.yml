@@ -102,9 +102,13 @@ jobs:
       # ~47s, so even a 4x-degraded runner stays an order of magnitude clear.
       - name: Format check + lint + test (server-agent)
         working-directory: server-agent
+        # The KVM end-to-end suite (internal/wlrt/vm) sits behind the kvm_e2e build
+        # tag and needs a KVM host, which the runner is not: vet and lint compile it
+        # (one tagged lint run also covers the untagged files); make test-vm-e2e runs it.
         run: |
           golangci-lint fmt --diff
-          golangci-lint run
+          go vet -tags kvm_e2e ./...
+          golangci-lint run --build-tags kvm_e2e
           go test ./...
       - name: Format check + lint + test (gateway-connect)
         working-directory: gateway-connect

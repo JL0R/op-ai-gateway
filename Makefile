@@ -2,7 +2,7 @@
 # Copyright (C) 2026 OnPrem AI Gateway contributors
 
 .PHONY: test test-go test-ui test-e2e dev run-gateway fmt lint lint-go lint-docs lint-fix \
-	lint-install hooks update-model-prices op-acp test-agent-image-entrypoint guest-bundle \
+	lint-install hooks update-model-prices op-acp test-agent-image-entrypoint guest-bundle test-vm-e2e \
 	sonar-up sonar-coverage sonar-scan sonar-gate sonar-findings sonar-branch-findings sonar-down
 
 test: test-go test-ui
@@ -82,6 +82,20 @@ guest-bundle:
 	  go run ./cmd/op-guest-bundle -arch $(ARCH) -version "$$version" -inputs ../.guest-inputs/$(ARCH) \
 	    -out ../.guest-bundle -opguest ../.guest-bundle/op-guest-$(ARCH) > ../.guest-bundle/hashes-$(ARCH).txt
 	@echo "guest-bundle: .guest-bundle/op-guest-linux-$(ARCH).tar.gz, hashes $$(cat .guest-bundle/hashes-$(ARCH).txt)"
+
+# The kvm_e2e suite (server-agent/internal/wlrt/vm/e2e_kvm_test.go) on a KVM
+# host: real qemu, virtiofsd and passt, and the guest bundle in
+# OP_VM_E2E_BUNDLE=<dir> (default .guest-bundle/<host GOARCH>, from make
+# guest-bundle). The test binary gets the bundle's hashes (hashes-<arch>.txt
+# next to the <arch> dir, as make guest-bundle lays them out) through -ldflags
+# -X, as the agent build does. The user needs read-write access to /dev/kvm and
+# /dev/vhost-vsock. Without /dev/kvm every test skips; CI only compiles it.
+OP_VM_E2E_BUNDLE ?= .guest-bundle/$(shell go env GOARCH)
+test-vm-e2e:
+	bundle="$(abspath $(OP_VM_E2E_BUNDLE))" && arch="$$(basename "$$bundle")" && \
+	  hashes="$$(cat "$$bundle/../hashes-$$arch.txt")" && \
+	  cd server-agent && OP_VM_E2E_BUNDLE="$$bundle" go test -tags kvm_e2e -count=1 -timeout=45m -v \
+	    -ldflags "-X op-ai-server-agent/internal/vmguest.expectedHashes=$$hashes" -run '^TestKVM' ./internal/wlrt/vm/
 
 # Entrypoint test of the Codex reference agent image (stub git/codex-acp; no Docker).
 test-agent-image-entrypoint:
