@@ -21,9 +21,9 @@ func TestMigration166(t *testing.T) {
 		if cols := tableColumns(ctx, t, s, "agent_templates"); slices.Contains(cols, "sync_mode") {
 			t.Fatalf("agent_templates already has sync_mode at v165: %v", cols)
 		}
-		seedWorkloadServer(ctx, t, s, "srv_a", now)
-		// A raw insert: the store's writer needs the columns of later
-		// migrations (volumes, 168).
+		// Raw inserts: the store's writers need the columns of later
+		// migrations (volumes 168, workload_isolation and isolation 169).
+		seedM137Server(ctx, t, s, "srv_a", "workload", now)
 		mustExec(ctx, t, s, `insert into workload_containers (id, slug, name, server_id, image, memory_mb, mode, workload_type, created_at, updated_at)
 			values ('wc_1', 'agent-one', 'agent-one', 'srv_a', 'agent@sha256:aa', 512, 'on_demand', 'agent', ?, ?)`, now, now)
 		mustExec(ctx, t, s, `insert into agent_templates (id, slug, name, description, container_id, repo_url, repo_ref,

@@ -82,6 +82,14 @@ var aiServerParityLegacyVendors = [aiServerParityRows]string{
 	routing.GPUVendorNVIDIA, routing.GPUVendorAMD, routing.GPUVendorApple, routing.GPUVendorAMD,
 }
 
+// aiServerParityWorkloadIsolations varies workload_isolation per row over its
+// whole vocabulary, "container" and "vm" both present, so a reader that drops
+// or swaps the column fails on at least one row. Unset ("") is excluded: the
+// store normalizes it to "container" on write.
+var aiServerParityWorkloadIsolations = [aiServerParityRows]string{
+	routing.WorkloadIsolationVM, routing.WorkloadIsolationContainer, routing.WorkloadIsolationVM, routing.WorkloadIsolationContainer,
+}
+
 // aiServerParityBoolNames names the aiServerParityBools rows in select-list
 // order -- the ONE list of the ai_servers integer-boolean columns, shared by
 // TestAIServerParityFixtureDistinguishesEverySameTypedPair and the schema-
@@ -181,7 +189,8 @@ func TestConformanceAIServerReadersAgreeOnEveryColumn(t *testing.T) {
 				RPCAllowedHeadGroups: `["ugrp_head_` + idx + `"]`,
 				GPULegacyVendor:      aiServerParityLegacyVendors[i], GPUVendorNote: aiServerParityBools[8][i],
 				UserAgentsAllowed: aiServerParityBools[9][i], FilesAllowed: aiServerParityBools[10][i],
-				LANSource: aiServerParityLANSources[i], LANInterfaceID: "lan-if-" + idx,
+				WorkloadIsolation: aiServerParityWorkloadIsolations[i],
+				LANSource:         aiServerParityLANSources[i], LANInterfaceID: "lan-if-" + idx,
 				LANInterfaces:      `[{"id":"lan-if-` + idx + `","name":"eth` + idx + `","ipv4":["192.0.2.` + strconv.Itoa(30+i) + `"]}]`,
 				Roles:              []string{routing.ServerRoleAI, routing.ServerRoleStorage},
 				WorkloadRouterPort: 8790 + i, WorkloadRouterToken: "enc:router-token-" + idx,
@@ -349,7 +358,7 @@ func TestAIServersSchemaColumnsAllCovered(t *testing.T) {
 				"idle_watts", "lan_address", "lan_interface_id", "lan_interfaces", "lan_source", "last_seen_at", "name", "netbird_group_id", "netbird_group_ids",
 				"netbird_ip", "netbird_peer_id", "netbird_policy_override", "netbird_setup_key_id", "price_per_kwh",
 				"price_unit", "provider", "pue", "roles", "rpc_allowed_head_groups", "runtime_max_processes", "server_path_suffix",
-				"status", "system_group_id", "updated_at", "workload_router_port", "workload_router_token",
+				"status", "system_group_id", "updated_at", "workload_isolation", "workload_router_port", "workload_router_token",
 			},
 		})
 	})
