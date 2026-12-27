@@ -94,12 +94,12 @@ lists have no flag form (env, comma-separated, or the file), and
 | `OP_AGENT_WORKLOAD_DOCKER_MEMORY_RESERVE_MB` | — (file/env only) | `workload_docker_memory_reserve_mb` | `1024` | Host memory in MiB kept free when a container is admitted; `0` reserves nothing, negative fails startup. No flag form. |
 | `OP_AGENT_WORKLOAD_AREAS_DIR` | — (file/env only) | `workload_areas_dir` | — (empty) | Absolute directory of the agent instances' area working copies (`<dir>/<instance id>/<area id>/work`). Must be an absolute path when set; a relative value fails startup. It must not be the same directory as, or nested with, a storage, install or mirror directory; startup fails otherwise. Setting it makes this agent sync file areas for agent sessions (feature `area_sync`): before an agent instance starts, the agent pulls every area the session's chat sees into a working copy, bind-mounts it at `/workspace<root>` (read-only for a read-only root), keeps it in sync while the instance runs and pushes the last changes when it stops (after the container stopped; a final push that fails keeps the copy and is retried within the grace period, and the instance status reports `sync.final_push_failed`). It also lets workload containers carry volumes (feature `workload_volumes`): each volume is an exclusive area whose working copy lives at `<dir>/<container or instance id>/<area id>/vol`, bind-mounted read-write at the volume's mount path, with a staging copy (`work`, reflinked where the file system supports it) the interval snapshots push from. Volumes need an agent that may read and own the containers' files: root, or the capabilities `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH` and `CAP_FOWNER`; without them the agent does not declare `workload_volumes` and refuses a container with volumes (`volumes_unsupported`), while `area_sync` stays. A per-user volume belongs to the user, not to one instance: when the user gets a new instance (a rotated credential, a group change), an older instance on this agent is stopped first (its last changes pushed); an older instance on another server keeps the volume's lease until it idles out, and the new start fails with `volume_leased` until then. A volume working copy whose last changes could not be pushed (its lease was lost, or the final push kept failing) is kept past the grace period, at most 7 days and only while the gateway still lists its area; the next start continues from it. Empty means agent sessions run without areas and workload containers with volumes do not start (`volumes_unsupported`). Ignored on Windows, which never declares `area_sync` or `workload_volumes`. No flag form. |
 | `OP_AGENT_WORKLOAD_AREA_GRACE_SECONDS` | — (file/env only) | `workload_area_grace_seconds` | `3600` | Seconds a stopped instance's working copies stay on disk before they are deleted; the same instance coming back within this time reuses them. Copies whose final push has not succeeded by then are given up. `0` deletes them once the instance is gone; negative fails startup. The gateway revokes an ended session's area keys at the latest 75 minutes after the end when it never got a confirmed stop, so a longer value does not give a failing final push more time. No flag form. |
-| `OP_AGENT_WORKLOAD_REQUIRE_VM` | — (file/env only) | `workload_require_vm` | `false` | Containers only run inside a VM: a Docker container is refused (`vm_required`) unless the VM isolation kind runs it. No flag form. |
-| `OP_AGENT_WORKLOAD_VM_DIR` | — (file/env only) | `workload_vm_dir` | a `vm` directory next to the runtime cache file | Directory of the VM isolation state. Absolute and at most 64 bytes; checked only with `workload_allow_qemu`. No flag form. |
-| `OP_AGENT_WORKLOAD_VM_GUEST_DIR` | — (file/env only) | `workload_vm_guest_dir` | `/usr/lib/op-ai-server-agent/guest` | Directory the VM guest bundle is installed into. No flag form. |
-| `OP_AGENT_WORKLOAD_VM_SCRATCH_MB` | — (file/env only) | `workload_vm_scratch_mb` | `512` | Size cap in MiB of each VM's writable overlay; minimum 16. No flag form. |
+| `OP_AGENT_WORKLOAD_REQUIRE_VM` | — (file/env only) | `workload_require_vm` | `false` | Only VMs run here: every workload entry whose isolation is `container` is refused (`not_permitted`, reason `vm_required`), whatever the gateway sends; entries the gateway sends as `vm` run in VMs (see [VM isolation prerequisites](#vm-isolation-prerequisites)). The portal's server isolation policy `vm only` is the gateway-side twin; the stricter of the two wins. No flag form. |
+| `OP_AGENT_WORKLOAD_VM_DIR` | — (file/env only) | `workload_vm_dir` | a `vm` directory next to the runtime cache file | Directory of the VM isolation state: pulled image blobs, the built rootfs images, and each VM's run and socket directories. Absolute and at most 64 bytes (the VMs' unix sockets live below it); checked only with `workload_allow_qemu`, which also makes startup refuse it when it is the same as, or nested with, a storage, area, install or mirror directory. The default follows `runtime_cache`, so leave that empty only when the binary's directory is writable (with the unit below and a relative `runtime_cache` it is `/var/lib/op-agent/vm`). Plan disk space for the images: each rootfs is a sparse file of up to `workload_vm_rootfs_max_mb`. No flag form. |
+| `OP_AGENT_WORKLOAD_VM_GUEST_DIR` | — (file/env only) | `workload_vm_guest_dir` | `/usr/lib/op-ai-server-agent/guest` | Directory the VM guest bundle (`vmlinuz`, `initramfs`, `guest.json`, `SOURCES`) is installed into; it must be the bundle of the same build as this agent binary, else the VM kind reads `guest_mismatch` ([VM isolation prerequisites](#vm-isolation-prerequisites)). No flag form. |
+| `OP_AGENT_WORKLOAD_VM_SCRATCH_MB` | — (file/env only) | `workload_vm_scratch_mb` | `512` | Size cap in MiB of each VM's writable overlay (a `tmpfs` over the read-only image root, taken from the VM's own memory, so it does not add to the host's use); minimum 16. No flag form. |
 | `OP_AGENT_WORKLOAD_VM_OVERHEAD_MB` | — (file/env only) | `workload_vm_overhead_mb` | `96` | Host memory in MiB admission counts per VM on top of `memory_mb`; minimum 0. No flag form. |
-| `OP_AGENT_WORKLOAD_VM_ROOTFS_MAX_MB` | — (file/env only) | `workload_vm_rootfs_max_mb` | `8192` | Size cap in MiB of one built rootfs image; minimum 64. No flag form. |
+| `OP_AGENT_WORKLOAD_VM_ROOTFS_MAX_MB` | — (file/env only) | `workload_vm_rootfs_max_mb` | `8192` | Size cap in MiB of one built rootfs image; an image whose files do not fit fails with `rootfs_prepare_failed`; minimum 64. No flag form. |
 | `OP_AGENT_STORAGE_LISTEN` | — (file/env only) | `storage_listen` | — (empty) | Bind host of the storage-server listener. Empty derives it from the gateway-issued certificate's SAN, else all interfaces (logged at Warn). The bind host is resolved once at start; a certificate that arrives later does not narrow it. Without a certificate the listener speaks plaintext and accepts a connection only when both ends are NetBird mesh (`100.64.0.0/10`) or both loopback; once a certificate is loaded every new connection is served TLS. Only used when a storage directory is set. File or environment only, no flag form. |
 | `OP_AGENT_STORAGE_LISTEN_PORT` | — (file/env only) | `storage_listen_port` | `8700` | TCP port of the storage-server listener, 1..65535; absent means `8700`, an explicit `0` is refused. File or environment only, no flag form. |
 | `OP_AGENT_STORAGE_HF_TOKEN_ENV` | — (file/env only) | `storage_hf_token_env` | — (empty) | The **name** of the environment variable holding the Hugging Face token (`[A-Za-z_][A-Za-z0-9_]*`), never the token itself; the token is read at each use and never logged, sampled or sent. Empty means public repositories only. File or environment only, no flag form. |
@@ -1563,6 +1563,70 @@ that failed or was killed part way) is always `outdated`: run the command again 
 fixed. See
 [Storage Mirror §8](../docs/architecture/cross-cutting/storage-mirror.md#8-system-setup-mirror-setup).
 
+## VM isolation prerequisites
+
+A workload container definition with isolation `vm` (or any definition on a
+server whose isolation policy is `vm only`) runs in its own microVM: QEMU with
+KVM, a guest kernel and init from this project, the image as a read-only disk,
+virtiofs for volumes and areas, and passt for the network. The host needs, in
+addition to `workload_allow_qemu: true` and the `vm` kind (hypervisor QEMU)
+enabled in the portal:
+
+- **Linux on amd64 or arm64** with KVM (`/dev/kvm`; nested virtualization
+  enabled when the host is itself a VM).
+- **QEMU 7.2 or later** offering the `q35` (amd64) or `virt` (arm64) machine,
+  **virtiofsd** with `--readonly` (the Rust virtiofsd), and **passt**. For
+  example on Debian 12 or Ubuntu 24.04 and later:
+  `apt install qemu-system-x86 virtiofsd passt` (`qemu-system-arm` on arm64);
+  on RHEL, Rocky or Alma 9: `dnf install qemu-kvm virtiofsd passt` (QEMU is
+  then `/usr/libexec/qemu-kvm`, which the agent finds by itself). Older
+  releases ship a QEMU before 7.2 or the C virtiofsd without `--readonly`,
+  which the probe reports as `machine_unsupported` or `virtiofsd_missing`.
+- **The vsock device.** Load the module and keep it loaded across reboots:
+
+  ```
+  sudo modprobe vhost_vsock
+  echo vhost_vsock | sudo tee /etc/modules-load.d/vhost_vsock.conf
+  ```
+
+- **Device access for `op-agent`.** Add the user to the `kvm` group
+  (`sudo usermod -aG kvm op-agent`, and `SupplementaryGroups=kvm` in the unit),
+  and give `/dev/vhost-vsock` to that group, which most distributions do not:
+
+  ```
+  echo 'KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660"' | sudo tee /etc/udev/rules.d/99-vhost-vsock.rules
+  sudo udevadm control --reload && sudo udevadm trigger
+  ```
+
+- **The guest bundle** of the same build as the agent binary. The portal's
+  agent download list (Agent token section) offers `op-guest-linux-amd64.tar.gz`
+  and `op-guest-linux-arm64.tar.gz` with their SHA-256 when the gateway's agent
+  builder produced them. Unpack the one for the host's architecture into
+  `workload_vm_guest_dir` (default `/usr/lib/op-ai-server-agent/guest`):
+
+  ```
+  sudo install -d -m 0755 /usr/lib/op-ai-server-agent/guest
+  sudo tar -xzf op-guest-linux-amd64.tar.gz -C /usr/lib/op-ai-server-agent/guest
+  ```
+
+  The agent checks the bundle's files against hashes compiled into it, so
+  install the bundle again with every agent update; a bundle of another build
+  reads `guest_mismatch`, and a development build of the agent (built without
+  the hashes) cannot run VMs at all. `SOURCES` in the bundle names the
+  upstream sources of the GPL parts (the Linux kernel and e2fsprogs).
+- **Disk space** in `workload_vm_dir` for the pulled images and their rootfs
+  images (each a sparse file of up to `workload_vm_rootfs_max_mb`).
+- **A host that runs only VMs** should set `workload_allow_docker: false` (or
+  leave it unset). With Docker allowed but not working, entries with volumes
+  wait until the Docker side has been checked, since a stale container could
+  still write the volume. `workload_require_vm: true` additionally refuses any
+  container entry the gateway might send.
+
+The portal's workload kinds editor shows the VM kind as `usable` once all of
+this is in place, otherwise the first missing piece (`kvm_no_access`,
+`vhost_vsock_missing`, `passt_missing`, `guest_mismatch`, …). The probe result
+is cached for five minutes, so restart the agent to see a fix at once.
+
 ## Privileged helper (Linux)
 
 On bare-metal Linux two measurements need root: the RAPL energy counters (CPU
@@ -1677,10 +1741,20 @@ Restart=on-failure
 RestartSec=5s
 StateDirectory=op-agent
 StateDirectoryMode=0700
+KillMode=mixed
+TimeoutStopSec=90
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+`KillMode=mixed` makes systemd send the stop signal to the agent alone, so the
+agent can stop what it runs in order: with VM isolation it stops each VM
+gracefully (the workload gets its grace, the volumes their final push).
+systemd kills whatever is left in the unit at the latest when
+`TimeoutStopSec` runs out. The 90 s cover the agent's
+area shutdown (up to 45 s, which includes stopping the VMs that hold areas),
+the stop of the remaining VMs (up to 24 s) and the rest of its shutdown.
 
 Create the directory and the config file before the first start
 (`install -d -m 0700 -o op-agent -g op-agent /var/lib/op-agent`, then copy
@@ -1698,6 +1772,10 @@ remedy and no code change:
 - **GPU devices.** AMD's `/dev/kfd` and `/dev/dri/renderD*` (and on some
   distributions NVIDIA's device nodes) belong to the `render`/`video` groups:
   add `SupplementaryGroups=video render`.
+- **VM isolation** (`workload_allow_qemu`): `/dev/kvm` and `/dev/vhost-vsock`
+  must be openable by `op-agent`: add `SupplementaryGroups=kvm` (combine it with
+  the GPU groups on one line) and see
+  [VM isolation prerequisites](#vm-isolation-prerequisites).
 - **Proxy mode on a port below 1024** (`cert_mode: proxy`): add
   `AmbientCapabilities=CAP_NET_BIND_SERVICE`. Ambient capabilities are passed
   on to the managed model processes too, so a listen port of 1024 or above is

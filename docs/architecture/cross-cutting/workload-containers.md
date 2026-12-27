@@ -9,7 +9,8 @@ in its own **workload runtime**, under a local image policy and a container conf
 itself; and a caller reaches a container's HTTP port through the gateway at
 **`/containers/<slug>/<path…>`**, which the gateway proxies to the agent's **workload router**.
 Each container's CPU time is priced per minute as energy, and the AI requests on the same host no
-longer carry that energy.
+longer carry that energy. Since agent **0.42.0** a definition can instead run in **its own microVM** on a
+server with the `vm` kind, with the same definition, URL and router ([§14](#14-vm-isolation)).
 
 Decision records:
 [ADR-160](../09-architecture-decisions.md#adr-160--containers-run-in-a-separate-workload-runtime-built-on-the-runtime-managers-pattern)
@@ -23,9 +24,19 @@ Decision records:
 [ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)
 (the one bind mount a ServerAgent may add, amending ADR-161) and
 [ADR-188](../09-architecture-decisions.md#adr-188--an-exclusive-area-has-one-writer-a-lease-with-a-fencing-epoch-and-snapshot-marks)
-(leases and fencing, [§13](#13-persistent-volumes)). The two keys of
+(leases and fencing, [§13](#13-persistent-volumes)). VM isolation
+([§14](#14-vm-isolation)) adds
+[ADR-192](../09-architecture-decisions.md#adr-192--a-workload-container-definition-chooses-container-or-vm-isolation-and-vm-runs-it-in-an-own-microvm)
+(the isolation switch and the own microVM),
+[ADR-193](../09-architecture-decisions.md#adr-193--the-agent-pulls-oci-images-itself-and-builds-each-images-rootfs-in-a-preparation-vm)
+(the agent's own image puller and the preparation VM),
+[ADR-194](../09-architecture-decisions.md#adr-194--a-server-can-be-vm-only-with-two-keys-the-portal-policy-and-workload_require_vm)
+(VM-only servers) and
+[ADR-195](../09-architecture-decisions.md#adr-195--agent-stop-stops-the-vms-gracefully-prepared-for-a-later-detach)
+(agent stop stops the VMs). The two keys of
 [ADR-159](../09-architecture-decisions.md#adr-159--a-workload-kind-needs-both-keys-portal-enablement-and-an-agent-opt-in-probed-by-the-agent-process-itself)
-still hold: nothing runs on a host whose agent lacks `workload_allow_docker`.
+still hold: nothing runs as a Docker container on a host whose agent lacks `workload_allow_docker`, and
+nothing runs in a VM on a host whose agent lacks `workload_allow_qemu`.
 
 The feature ships behind the agent feature flag `workload_docker` (agent **0.36.0**,
 [Agent runtime §7](agent-runtime-manager.md#7-feature-negotiation)), declared unconditionally. The
@@ -52,7 +63,11 @@ under the gateway's own origin. The design treats these as failures:
 **Not in scope:** volumes and bind mounts, images without a digest, private networks between
 containers, GPU devices, a container reachable without a published port, MCP and agent workloads,
 QEMU and native workloads, a usage event or a limit for container traffic, and refusing the
-removal of the `workload` role while containers are defined.
+removal of the `workload` role while containers are defined. Volumes ([§13](#13-persistent-volumes)),
+MCP and agent workloads ([§4.5](#45-mcp-containers-the-moved-jwt-and-per-user-instances),
+[§12](#12-workload-type-agent)) and running the same definitions in QEMU/KVM microVMs
+([§14](#14-vm-isolation)) came later; GPU devices, native workloads and own VM templates are still
+not built.
 
 | Question | Chosen | Rejected, and why |
 |---|---|---|
@@ -92,6 +107,7 @@ definition is then stored and reads `docker_not_enabled` ([§1.6](#16-the-effect
 | `registry_auth` | Write-only pull credential ([§1.3](#13-secrets-and-the-registry-credential)) |
 | `workload_type` | `generic` (the default; every earlier definition), `mcp` or `agent` (`container.workload_type_invalid`: "workload_type must be generic, mcp or agent"); an update that leaves it out keeps the stored one. An `mcp` definition runs an MCP server and is reached only through `/mcp` ([MCP Gateway §14](mcp-gateway.md#14-container-servers)); it needs no port for `on_demand` (a stdio server has none). It cannot be switched back to `generic` while an MCP server runs in it (`400 mcp.container_in_use`), cannot be switched to `mcp` while it is linked into a resource group (`400 container.mcp_not_linkable`), and a write that would break its MCP server's settings (a pinned `per_user` server, a port that does not fit the transport, an env or secret name that collides with a credential env) is refused with that server's code |
 | `volumes` | Persistent volumes ([§13](#13-persistent-volumes)): a JSON array of `{name, mount_path, pause, pre_snapshot, sync_interval_seconds}`, at most 16, none on an `agent` definition (`400 workload.volume_invalid`; `409 workload.volumes_unavailable`). Absent or `null` on an update keeps the stored list, `[]` removes the volumes and keeps their areas |
+| `isolation` | `container` (the default) or `vm` ([§14](#14-vm-isolation)): whether each instance runs as a Docker container or in its own QEMU/KVM microVM. Empty is `container` on create and keeps the stored value on update; any other value (case-sensitive) is `400 container.isolation_invalid` ("isolation must be empty, container or vm"). `vm` is accepted on any workload server, whatever its kinds; the effective state then says what is missing. On a server whose isolation policy is `vm` the definition runs in a VM whatever this field says ([Workload Servers §4.1](workload-servers.md#41-the-isolation-policy)) |
 
 Every validation refusal is a `400` with the code named above; an unknown id, and a definition the
 caller may not manage, are both `404 container.not_found`; any other failure is
@@ -162,7 +178,9 @@ carries `container_ids` (empty, and the store not read, while the module is off)
 
 ### 1.6 The effective state
 
-The container DTO's `state` is computed when the DTO is built and never stored. The precedence is:
+The container DTO's `state` is computed when the DTO is built and never stored. It follows the
+definition's **effective isolation** (`effective_isolation` in the DTO: `vm` when the definition or its
+server's isolation policy says `vm`, else `container`). For an effective `container` the precedence is:
 
 | Order | State | When |
 |---|---|---|
@@ -170,9 +188,18 @@ The container DTO's `state` is computed when the DTO is built and never stored. 
 | 1 | `docker_not_enabled` | The server has the role but not the `docker` kind |
 | 2 | `agent_offline` | The agent is not active, or its feature declaration is not known yet |
 | 3 | `agent_unsupported` | The agent does not declare `workload_docker` (older than 0.36.0) |
-| 4 | `docker_not_usable` | The agent's `docker` kind block is absent, not allowed (`reason` `not_allowed`) or not available (`reason` is the probe's code, else `unavailable`) |
-| 5 | the agent's state | `stopped`, `pulling`, `starting`, `running`, `stopping`, `backoff`, `start_failed`, `crashed` or `not_permitted`, with the agent's `reason` ([§3.4](#34-lifecycle)) |
-| 6 | `unknown` | Everything above is clear but the agent has not reported this container |
+| 4 | `vm_required` | The agent reports `require_vm` (its local `workload_require_vm`): it refuses every container that does not run in a VM, whatever its Docker reports |
+| 5 | `docker_not_usable` | The agent's `docker` kind block is absent, not allowed (`reason` `not_allowed`) or not available (`reason` is the probe's code, else `unavailable`) |
+| 6 | the agent's state | `stopped`, `pulling`, `starting`, `running`, `stopping`, `backoff`, `start_failed`, `crashed` or `not_permitted`, with the agent's `reason` ([§3.4](#34-lifecycle)) |
+| 7 | `unknown` | Everything above is clear but the agent has not reported this container |
+
+For an effective `vm` the `docker` kind plays no part: `server_missing_role`, then `vm_not_enabled`
+(the server has no enabled `vm` kind with the hypervisor `qemu`), `agent_offline`, `agent_unsupported`
+(the agent does not declare `workload_vm`, older than 0.42.0), `vm_not_usable` (the agent's `qemu` kind
+block is absent, not allowed or not available, with the agent's `reason` as for `docker_not_usable`),
+then the agent's state and `unknown` ([§14.1](#141-the-isolation-setting-and-the-effective-isolation)).
+For an effective `vm` the DTO also carries `vcpus`, the VM's vCPU count
+([§14.8](#148-resources-admission-stats-and-energy)).
 
 Only while the state comes from the agent does the DTO carry the agent's `since`, `restarts`,
 `exit_code` and `memory_bytes`, and the volume fields `sync` (`sync.final_push_failed` while a volume's final
@@ -194,7 +221,9 @@ is kept well below that, all as `400 container.document_too_large`:
   container together at most 32 KiB, the registry credential at most 16 KiB.
 - **Per server:** a create, an update (also a move, checked on the target server) or a secret set
   after which the server's document would exceed **768 KiB** is refused. The size is measured as if
-  `docker` were enabled with a full router token, whatever the server's state, so enabling docker later
+  `docker` were enabled with a full router token, and in the longer VM form (`isolation: "vm"` on every
+  entry and `isolation_policy: "vm"`, [§14.1](#141-the-isolation-setting-and-the-effective-isolation)),
+  whatever the server's state, so enabling a kind or switching the isolation policy later
   never crosses it; a value that cannot be decrypted counts in its sealed form, so a write that
   repairs it is not refused because of it. A pure secret clear only shrinks the document and is never
   refused for size. Concurrent writes are not serialized against each other; the distance to 1 MiB
@@ -225,9 +254,14 @@ whole document each time:
 ```
 
 - **Containers** are listed only while the server carries the `workload` role and has the
-  `docker` kind enabled; otherwise the list is empty, `router_token` is `""` and `router_port` is
-  `0`, which tells the agent not to listen at all (and to close a router it runs). The same holds
-  for a server the gateway does not know. The containers are
+  `docker` kind or the `vm` kind (hypervisor `qemu`) enabled; otherwise the list is empty, `router_token`
+  is `""` and `router_port` is `0`, which tells the agent not to listen at all (and to close a router it
+  runs). The same holds for a server the gateway does not know. Each definition is listed by its
+  effective isolation ([§14.1](#141-the-isolation-setting-and-the-effective-isolation)): a `container`
+  entry only while `docker` is enabled, a `vm` entry only while `vm` is enabled **and** the agent declares
+  `workload_vm`, so an older agent never runs a VM definition as a container. A `vm` entry carries
+  `"isolation": "vm"`, and the document carries `"isolation_policy": "vm"` while the server's policy is
+  VM-only; both keys are omitted otherwise, so the container wire form is unchanged. The containers are
   sorted by id, so the ETag is stable. The workload module switch does not change the document:
   while the module is off the portal and the container URL refuse, but the agent keeps running
   what it was given.
@@ -238,9 +272,11 @@ whole document each time:
   targets or lease holder, so the keys are not in the agent's on-disk document cache for it; the start brings them
   back with the new document. The document is `Cache-Control: no-store` like the secrets it carries.
 - **`spec_hash`** covers what the Docker config is built from: id, image, port, args, env, secret
-  values, memory and CPU. Changing any of them makes the agent recreate the container; the mode,
-  the admin state, the timeouts, the health path, the names and the registry credential do not.
-- **`router_port`** (while docker is enabled) is the server's `workload_router_port`, else
+  values, memory and CPU, and the isolation when it is `vm` (so a container entry hashes as before and a
+  switch between container and VM recreates the instance). Changing any of them makes the agent recreate
+  the container; the mode, the admin state, the timeouts, the health path, the names and the registry
+  credential do not.
+- **`router_port`** (while docker or vm is enabled) is the server's `workload_router_port`, else
   `routing.DefaultWorkloadRouterPort` (8790) — the single source the document, the proxy and the NetBird policy all read
   (`AIServer.EffectiveWorkloadRouterPort`).
 - **`router_token`** is generated on first need (32 random bytes, hex), stored sealed in
@@ -258,10 +294,12 @@ gateway start, until the first readable sample) the document is **held**:
 **Push.** Every write that changes a server's document (a definition created, updated, moved or
 deleted; secrets; an admin action; the kinds; the role; the router port or token) calls the
 workload-document-changed hook, which coalesces pushes on one worker per server. A push goes only
-to an agent that declares `workload_docker`. A telemetry sample that makes the declaration known
-or flips `workload_docker` pushes the document and reconciles the access policy.
+to an agent that declares `workload_docker` (every agent since 0.36.0 declares it, whatever its opt-ins).
+A telemetry sample that makes the declaration known or flips `workload_docker` or `workload_vm` pushes
+the document and reconciles the access policy.
 
-**The agent side** (`wlrt.GatewaySource`, created only with `workload_allow_docker`) fetches the
+**The agent side** (`wlrt.GatewaySource`, created only with `workload_allow_docker` or
+`workload_allow_qemu`) fetches the
 document on every (re)connect, on every push and at least every **60 s**, with the document's own
 `etag` as `If-None-Match`. Every non-200 answer, transport error or unparseable body keeps the last
 known-good document, and a `503` arms one retry after its `Retry-After` (capped at 60 s). The last
@@ -277,8 +315,11 @@ only when it changed or none was applied yet.
 
 ### 3.1 Wiring
 
-With `workload_allow_docker` on, the agent builds the runtime (`wlrt.Runtime`) and the document
-source; without it neither exists and nothing runs. The runtime reaches the daemon at the socket
+With `workload_allow_docker` or `workload_allow_qemu` on, the agent builds the runtime (`wlrt.Runtime`)
+and the document source; without both neither exists and nothing runs. The runtime has two backends: the
+Docker client (only with `workload_allow_docker`, never on Windows) and the VM backend (`wlrt/vm`, only
+with `workload_allow_qemu` on Linux, [§14.2](#142-one-runtime-two-backends)); an entry whose backend is
+missing is refused, not started on the other one. The runtime reaches the daemon at the socket
 resolved as for the probe ([Workload Servers §5.1](workload-servers.md#51-the-opt-ins)) through its
 own Docker client (`wlrt/docker`): **no Docker SDK**, plain `net/http` over a unix dialer, no proxy,
 no redirects, JSON bodies capped at 1 MiB, a pull bounded at 10 minutes, and the socket path never
@@ -368,15 +409,15 @@ WebSocket or a waiting request pins it). `pinned` is kept running. `manual` runs
 
 | State | Reason codes it may carry |
 |---|---|
-| `stopped` | `""`, `idle`, `manual`, `force_stopped`, `docker_not_usable`, `docker_api_unsupported` |
-| `pulling` | — (the image is missing locally and is being pulled) |
+| `stopped` | `""`, `idle`, `manual`, `force_stopped`, `docker_not_usable`, `docker_api_unsupported`; for a VM entry also the kind's probe reason (`kvm_missing`, `guest_mismatch`, … — [Workload Servers §5.3](workload-servers.md#53-detection)) and `vm_not_usable` ([§14.6](#146-stop-crash-agent-stop-and-the-startup-sweep)) |
+| `pulling` | — (the image is missing locally and is being pulled; for a VM entry also while its rootfs is prepared) |
 | `starting` | `""`, `admission_wait` ([§3.5](#35-admission)) |
 | `running` | — |
 | `stopping` | the reason of the stop (`idle`, `force_stopped`, …); also the block reason of a `not_permitted` container whose volume's final push is still pending ([§13](#13-persistent-volumes)) |
-| `backoff` | the failure: `start_timeout`, `exited`, `oom_killed`, `no_port`, `image_pull_failed`, `limits_unsupported`, `docker_error`, … |
+| `backoff` | the failure: `start_timeout`, `exited`, `oom_killed`, `no_port`, `image_pull_failed`, `limits_unsupported`, `docker_error`, `start_failed`, `rootfs_prepare_failed`, the VM backend's reasons ([§14.11](#1411-reason-codes)), … |
 | `start_failed` | a start that never became ready (also `admission_wait` when the admission wait ran out) |
 | `crashed` | a running container that exited (`exited`, `oom_killed`) |
-| `not_permitted` | `image_digest_required`, `image_not_allowed`, `unsupported_os`, `volumes_unsupported` |
+| `not_permitted` | `image_digest_required`, `image_not_allowed`, `unsupported_os`, `volumes_unsupported`, `vm_required`, `vm_not_enabled`, `not_permitted` (an isolation the agent does not know) |
 
 **Start pipeline.** Sweep every leftover labelled with the id and its network; create the network
 `op-wl-<id>`; create the container (on "image not found" pull it — state `pulling` — with the
@@ -411,7 +452,9 @@ containers being pulled or created (their memory is not in the live reading yet)
 reading only the count applies. There is no eviction: a container that does not fit waits in
 `starting` with reason `admission_wait`, re-checked every second, at most its startup timeout, then
 ends in `start_failed`/`admission_wait` (a `pinned` or `force_running` one retries after the
-backoff delay).
+backoff delay). Containers and VMs share the one count; a VM also needs `workload_vm_overhead_mb`
+beyond its limit, its own and one for every VM held or pending, and the rootfs preparations in flight
+count like a pending start ([§14.8](#148-resources-admission-stats-and-energy)).
 
 ### 3.6 Adoption
 
@@ -426,17 +469,33 @@ Nothing starts before the sweep finished; a failed sweep marks every container
 `stopped`/`docker_not_usable` and retries every 5 s. On shutdown the agent stops its router and its
 owner goroutine but **leaves the containers running** for the next agent to adopt.
 
+A labelled container of a definition that now runs as a VM is not adopted either: the sweep removes it.
+VMs are **never** adopted: the VM backend's own startup sweep stops every VM an earlier agent left
+([§14.6](#146-stop-crash-agent-stop-and-the-startup-sweep)). The two sweeps run independently, each
+gating only the starts on its own backend, so a VM entry without volumes never waits for Docker. An
+entry **with volumes** waits until both are settled — a sweep that succeeded, or a backend that is absent
+from the start — because a stale run of the same definition on the other backend (an isolation switched
+across an agent restart) may still write its volume. A failed Docker adoption against a present daemon,
+`docker_unreachable` included, is not settled: Docker's live-restore can keep such a container running.
+Until it succeeds, VM entries with volumes read `stopped`/`docker_not_usable`; while the VM sweep fails
+they read `stopped`/`vm_not_usable`. A stale container with volumes that can be neither stopped nor killed
+fails no adoption: it holds only the VM entries with volumes back until a retry stops it (a container entry's
+own start sweeps its id). A host that runs only VMs and has Docker installed should therefore
+set `workload_allow_docker=false`. A Docker adoption attempt that hangs counts as failed after 2 minutes.
+
 ### 3.7 Status in the telemetry sample
 
 The sample's `workload` block ([Workload Servers §5.4](workload-servers.md#54-the-sample-block))
 gains `containers`, one entry per container of the applied document — `{id, state, reason, since,
 restarts, exit_code, image_digest, docker_id, memory_bytes, cpu_nanos, sync?, lease_holder_server?,
-instances?}` — and
+isolation?, instances?}` (`isolation` is `"vm"` for an entry that runs in a VM and absent otherwise; for a
+VM `docker_id` carries the VM instance id `vm-<random>`) — and
 `host_cpu_busy_nanos`, the host's cumulative busy CPU time (total minus idle and iowait). The CPU and
 memory of running containers and the host's busy time are read every 10 s. A state change rings an
 immediate sample. The gateway validates every entry on ingest and drops an invalid one alone (at most
 256 entries; an id or reference over its length limit, an unknown state, a reason that is not a short
-code, or non-printable text), logging the count once per server while it persists. A malformed `sync` (not
+code, or non-printable text), logging the count once per server while it persists. An `isolation` other
+than `vm` loses only that field. A malformed `sync` (not
 `sync.<code>`) or `lease_holder_server` (not a short id token, or sent with a reason other than `volume_leased`)
 loses only that field.
 
@@ -447,7 +506,9 @@ loses only that field.
 The agent serves one HTTP listener, the **workload router**, on the document's `router_port`
 (rebinding when it changes, closing it when the port is `0`; it starts with the first applied
 document). It routes
-`/c/<container id>/<path…>` to the container's loopback address:
+`/c/<container id>/<path…>` to the container's loopback address, or for a VM to the workload's port in
+the guest over vsock (the backend's address `<vm id>.vsock:<port>`, dialled through the VM backend;
+[§14.7](#147-networking)):
 
 - Every request needs `Authorization: Bearer <router_token>`, compared in constant time; while the
   document carries no token every request is refused (`401`, code `router.unauthorized`).
@@ -462,8 +523,9 @@ document). It routes
   pins the container for its whole life and is closed when the router stops or the token rotates.
 - Its own answers carry the marker header **`X-OP-Router-Error: 1`** and a JSON body `{code,
   reason?}`: `404 container.not_found`, `503 container.unavailable` with `start_timeout`,
-  `force_stopped`, `not_permitted`, `no_port`, `docker_not_usable`, `agent_offline` or
-  `upstream_unreachable`, `400 router.bad_path`, and for per-user instances `409 instance_env_required`,
+  `force_stopped`, `not_permitted`, `no_port`, `docker_not_usable`, `vm_not_usable`, `agent_offline` or
+  `upstream_unreachable` (a VM entry refused for its isolation or a VM kind that is not usable answers
+  `not_permitted`), `400 router.bad_path`, and for per-user instances `409 instance_env_required`,
   `503 container.unavailable` with `instance_limit` or `instance_stopping`, `400 router.bad_instance_env`,
   and for a `stdio` MCP container `400 router.upgrade_required`, `400 router.stdio_only` and
   `505 router.http1_required` ([§4.6](#46-stdio-mcp-containers-the-relay)). It drops **every `X-OP-*` header** of a container
@@ -697,7 +759,10 @@ reconnects.
 | Status, code | Reason | Cause |
 |---|---|---|
 | `503 container.unavailable` | `no_port` | The definition has no port |
-| | `docker_not_usable` | The server lost the role or the `docker` kind, the agent does not declare `workload_docker`, or it reports Docker as not usable |
+| | `docker_not_usable` | The server lost the role or the `docker` kind, the agent does not declare `workload_docker`, or it reports Docker as not usable; for a definition whose effective isolation is `vm`, also the lost role and an agent that does not declare `workload_vm` |
+| | `vm_not_enabled` | The effective isolation is `vm` and the server has no enabled `vm` kind ([§14.1](#141-the-isolation-setting-and-the-effective-isolation)) |
+| | `vm_not_usable` | The effective isolation is `vm` and the agent reports QEMU as not usable |
+| | `vm_required` | A `container` definition on an agent that refuses containers (`workload_require_vm`) |
 | | `agent_offline` | The agent is not active or its declaration not known; no router token yet; no secure path to the router ([§4.3](#43-the-gateways-side)); the router is unreachable; or the router refused the gateway's token |
 | | `not_permitted` | The agent refused the container (its image policy) |
 | | `force_stopped` | An administrator stopped it (or the agent answers it for a `manual` container without `force_running`) |
@@ -894,6 +959,7 @@ servers is costed at one of the two. The container right gates it like every oth
 | `/api/portal/resource-groups/{id}/container-candidates` | GET | `gateway:use` + module + group right | `{data: [DTO]}` |
 | `/api/portal/servers/{id}/workload-router` | PUT | `gateway:use` + module + workload right | `{port}` ([§4.4](#44-the-router-port-and-the-access-policy)); answers the server DTO |
 | `/api/portal/servers/{id}/workload-router/rotate` | POST | as above | Rotates the router token; `204` |
+| `/api/portal/servers/{id}/workload-isolation` | PUT | as above | `{isolation: "container" \| "vm"}`, the server's isolation policy ([Workload Servers §4.1](workload-servers.md#41-the-isolation-policy)); anything else `400 workload.isolation_invalid`; answers the server DTO |
 | `/api/system/settings` | GET, PUT | `system` | `workload_container_idle_timeout_seconds` (60 to 86400, else `400 system.workload_container_idle_timeout_invalid`) |
 | `/api/agent/v1/workload-config` | GET | agent token | The workload document ([§2](#2-the-workload-document-and-its-delivery)) |
 | `/containers/<slug>/<path…>` | any | bearer `gateway:use` or `llm:invoke` + module + grant | The container proxy ([§5](#5-the-container-url)) |
@@ -913,7 +979,12 @@ agent), `workload_log` (agent → gateway). The reference rows are in
   password that must be given together, the container's resource groups, and its energy (last 24 h and
   30 days and per-day rows with their source).
 - The **Workload kinds** editor of a server with Docker enabled shows the router port (its own save
-  button) and the token rotation behind a confirmation.
+  button) and the token rotation behind a confirmation. While Docker or VM is enabled it also shows the
+  **isolation policy** (`container` or `vm only`) and a warning when the policy and the agent's
+  `workload_require_vm` disagree.
+- The editor has an **isolation** select (container or VM); on a server whose policy is `vm only` it is
+  locked to VM with a hint. A definition that runs in a VM shows its vCPU count (from `cpu_millis`,
+  [§14.8](#148-resources-admission-stats-and-energy)), and the list marks it with a **VM** badge.
 - A resource group's view has a **Containers** panel that edits the links from the group side; it is
   hidden while the module is off.
 - The editor has a **volumes** list (name, mount path, pause, pre-snapshot command, interval) that mirrors the
@@ -965,6 +1036,11 @@ agent), `workload_log` (agent → gateway). The reference rows are in
 | `not_permitted` / `image_not_allowed` | The repository is not in `workload_docker_allowed_images` |
 | `not_permitted` / `image_digest_required` | The image carries no digest |
 | `not_permitted` / `unsupported_os` | Windows hosts run no containers |
+| `vm_not_enabled` | The definition runs as a VM but the server has no enabled `vm` kind; enable it, or set the definition's isolation to container on a server that allows containers |
+| `vm_not_usable` | The host's VM kind is not allowed or not available: the reason names the missing prerequisite ([Workload Servers §9](workload-servers.md#9-operator-notes)); as the agent's state, the VM startup sweep failed and the entry has volumes |
+| `vm_required` | A container definition on a host whose agent sets `workload_require_vm`; set the definition's isolation to VM, or the server's policy to `vm only` (the portal warns while the policy and the agent's key disagree) |
+| `agent_unsupported` (VM definition) | The agent is older than 0.42.0, or does not declare `workload_vm`; update it |
+| `backoff` / `rootfs_prepare_failed`, `image_pull_failed`, `image_digest_required`, `guest_mismatch` and the other VM reasons | See [§14.11](#1411-reason-codes) |
 | `starting` / `admission_wait` | Over `workload_docker_max_containers`, or not enough free memory after the reserve |
 | `backoff` / `limits_unsupported` | The daemon cannot enforce the limits (cgroup v2 delegation) |
 | `backoff` / `image_pull_failed` | The pull failed: the digest, the registry, or the registry credential |
@@ -985,7 +1061,8 @@ agent), `workload_log` (agent → gateway). The reference rows are in
   first reading of every counter starts a new series.
 - **Agent restart or upgrade:** the cached document is applied at once and the adoption sweep keeps the
   matching running containers; nothing restarts but the containers with volumes, which are stopped and started
-  again under a new lease.
+  again under a new lease. **VMs do restart:** the agent stops them on its own stop, and the startup
+  sweep stops whatever an earlier agent left ([§14.6](#146-stop-crash-agent-stop-and-the-startup-sweep)).
 - **Agent offline:** the containers keep running on the host; the container URL answers `503`
   `agent_offline`; the energy of the time it did not report is not attributed.
 - **Docker daemon down:** starts fail with `docker_unreachable` and the containers back off; a failed
@@ -998,7 +1075,10 @@ agent), `workload_log` (agent → gateway). The reference rows are in
   open sessions end at the next re-check, and the containers keep running; nothing is deleted.
 - **Role or `docker` kind removed:** the document empties, the agent stops and removes the containers
   and the router refuses every request; the definitions stay (`server_missing_role` or
-  `docker_not_enabled`) and come back with the role or kind.
+  `docker_not_enabled`) and come back with the role or kind. Removing the `vm` kind drops the VM entries
+  the same way (`vm_not_enabled`); the container entries stay while `docker` is enabled.
+- **Isolation switched** (a definition's setting or the server's policy): the entry's spec hash changes,
+  so the agent stops the old run and starts the new one on the other backend.
 - **Definition or server deleted:** the agent stops and removes the container; its secrets and links are
   deleted with it and the energy history stays.
 
@@ -1051,6 +1131,11 @@ the template settings, and is otherwise managed like any definition on its serve
   `agent` is refused the same way. It has no container URL.
 - **Support.** The server's agent must declare `workload_agent` (0.38.0); otherwise the template's effective
   state is `agent_unsupported` with the reason `agents.agent_unsupported`.
+- **Isolation.** The template carries the definition's `isolation` (empty is `container` on create, kept on
+  update) and reports `effective_isolation`; on a server whose policy is `vm only` the sessions run in VMs
+  whatever the template says ([§14.1](#141-the-isolation-setting-and-the-effective-isolation)). A change of
+  a template's isolation or of its server's policy that changes the effective isolation changes the spec
+  hash, so the agent definition's running sessions are dropped like on any other spec change.
 - **Energy.** The sample's instance entries carry cumulative `cpu_nanos` and `memory_bytes`. The accumulator
   keeps a series per instance (a restart shows as a counter that went backwards and starts a new series), the
   buckets of [§7.1](#71-per-minute-cpu-buckets) gain an `instance_key` (empty for the container itself) and the
@@ -1067,7 +1152,7 @@ own disk, bind-mounts it into the container and snapshots it; it follows the mou
 [ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)
 and the lease of [ADR-188](../09-architecture-decisions.md#adr-188--an-exclusive-area-has-one-writer-a-lease-with-a-fencing-epoch-and-snapshot-marks).
 
-**The definition.** `workload_containers.volumes` ([migration 168](../reference/data-model.md#4-migration-history-168-migrations),
+**The definition.** `workload_containers.volumes` ([migration 168](../reference/data-model.md#4-migration-history-169-migrations),
 `text not null default '[]'`) holds a JSON array; the create and update bodies carry `volumes`
 (`routing.WorkloadVolume`):
 
@@ -1159,3 +1244,277 @@ copy
 entrypoint, as the postgres image does for its data directory. A storage-agent
 outage longer than the lease TTL (30 s) stops every volume container of that storage server with
 `volume_lease_lost` (a lapsed lease ends the run; the backoff restarts it once the storage server answers).
+
+## 14. VM isolation
+
+A definition can run in its **own microVM** instead of a Docker container (#510): one QEMU process with KVM, a
+kernel and an init of our own, the image's filesystem as a read-only disk, and nothing of the host shared but
+the directories the definition's volumes and areas need. The definition, its URL, its modes, admin actions,
+logs, energy and volumes stay the same; only where it runs changes. The decisions are
+[ADR-192](../09-architecture-decisions.md#adr-192--a-workload-container-definition-chooses-container-or-vm-isolation-and-vm-runs-it-in-an-own-microvm)
+(the isolation setting and the microVM),
+[ADR-193](../09-architecture-decisions.md#adr-193--the-agent-pulls-oci-images-itself-and-builds-each-images-rootfs-in-a-preparation-vm)
+(images and the rootfs),
+[ADR-194](../09-architecture-decisions.md#adr-194--a-server-can-be-vm-only-with-two-keys-the-portal-policy-and-workload_require_vm)
+(VM-only servers) and
+[ADR-195](../09-architecture-decisions.md#adr-195--agent-stop-stops-the-vms-gracefully-prepared-for-a-later-detach)
+(agent stop). The host's prerequisites (KVM, QEMU, virtiofsd, passt, the vsock device and the guest bundle)
+are the opt-in `workload_allow_qemu` and the probe of [Workload Servers §5](workload-servers.md#5-the-agent-opt-ins-and-host-detection);
+the install steps are in the ServerAgent README's section "VM isolation prerequisites".
+
+### 14.1 The isolation setting and the effective isolation
+
+- **The definition's setting.** `workload_containers.isolation` is `container` (the default, also for every
+  definition stored before) or `vm` ([migration 169](../reference/data-model.md#4-migration-history-169-migrations)).
+  The create body takes `isolation` (empty is `container`), the update body keeps the stored value when it is
+  empty; anything else is `400 container.isolation_invalid`. An agent template carries it too
+  ([§12](#12-workload-type-agent)).
+- **The server's policy.** `ai_servers.workload_isolation` is `container` (containers and VMs may run) or `vm`
+  (**vm only**), set with `PUT /api/portal/servers/{id}/workload-isolation`
+  ([Workload Servers §4.1](workload-servers.md#41-the-isolation-policy)).
+- **The effective isolation** is `vm` when the definition **or** the server's policy says `vm`, else
+  `container`. The DTO carries both `isolation` and `effective_isolation`, and for an effective `vm` also
+  `vcpus` ([§14.8](#148-resources-admission-stats-and-energy)). Every check and the document use the
+  effective isolation, so a `vm only` policy turns every definition on the server into a VM without editing
+  it, and switching the policy back restores each definition's own setting.
+- **What has to be enabled.** A VM entry needs the server's `vm` kind (hypervisor `qemu`) and an agent that
+  declares the feature **`workload_vm`** (ServerAgent 0.42.0; declared whatever the opt-ins, the probe says
+  whether it can run); the `docker` kind plays no part for it. The gateway's states are in
+  [§1.6](#16-the-effective-state).
+- **The agent's own key.** `workload_require_vm` (file and environment only) makes the agent refuse every
+  container entry with `not_permitted`/`vm_required`, whatever the document says; the document's
+  `isolation_policy: "vm"` does the same from the gateway's side. The stricter of the two wins
+  ([ADR-194](../09-architecture-decisions.md#adr-194--a-server-can-be-vm-only-with-two-keys-the-portal-policy-and-workload_require_vm)).
+  An `isolation` value the agent does not know is refused (`not_permitted`), never run with a weaker one; an
+  `isolation_policy` it does not know is ignored (only `vm` has a meaning).
+- **The image policy is the same.** A VM entry is checked against `workload_docker_allowed_images` and
+  `workload_docker_allow_gateway_images` and needs a digest exactly as a container does
+  ([§3.2](#32-the-local-image-policy)).
+
+### 14.2 One runtime, two backends
+
+The runtime (`wlrt.Runtime`) keeps one owner goroutine, one state machine, one router and one status list for
+both isolations; the start pipeline, the backoff, the idle stop, the admission, the volumes and the per-user
+instances are the same code. What differs sits behind a small backend interface with two implementations:
+the Docker client (`wlrt/docker`) and the VM backend (`wlrt/vm`, adapted by `wlrt/backend_vm.go`). Each entry
+runs on the backend of its isolation; the runtime never falls back to the other one.
+
+- The VM backend exists only with `workload_allow_qemu` on Linux (the configuration checks `workload_vm_dir`
+  at startup). Should it still fail to build, the agent logs a warning and VM entries read
+  `not_permitted`/`vm_not_enabled`.
+- Before every use it asks the backend whether it is usable; the answer is the kind probe's reason
+  ([Workload Servers §5.3](workload-servers.md#53-detection)), and a VM entry on an unusable host reads
+  `stopped` with that reason (`kvm_missing`, `guest_mismatch`, …).
+- The backend's failures are reduced to stable reason codes ([§14.11](#1411-reason-codes)); no path, registry
+  URL or guest text reaches the gateway.
+- `Create` answers `not_found` for an image whose rootfs is not prepared, and the runtime then pulls and
+  prepares it (state `pulling`) and creates again: the same flow as a missing Docker image.
+
+### 14.3 Images and the rootfs
+
+**Pull.** The agent pulls the image itself (`internal/ocipull`), without Docker and without a daemon: the
+digest-pinned reference is resolved over the OCI distribution API (anonymous, or with the definition's
+registry credential: as `Basic` to the token realm of a Bearer challenge, or directly for a Basic one), an index or manifest list is narrowed to the host's
+platform, and the manifest, the config and every layer are checked against their digests and stored in
+`<workload_vm_dir>/blobs/sha256/<hex>`. Docker Hub names (`docker.io/…`, `index.docker.io/…`) go to
+`registry-1.docker.io`. A registry is reached over **https**; plain **http** only on loopback (`localhost`,
+`127.0.0.0/8`, `::1`), so the storage mirror's local OCI forwarder works with the rewritten image reference
+`127.0.0.1:<port>/<image>@sha256:…` ([Storage Mirror §6](storage-mirror.md#6-client-configuration)). A
+redirect to http is refused unless it goes from loopback to loopback, and a redirect to another host drops
+the `Authorization` header. The pull honours the agent's proxy environment. Every failure is
+`image_pull_failed` (an unpinned reference `image_digest_required`); the pull's own code (`not_found`,
+`auth_failed`, `digest_mismatch`, …) is logged on the agent and never forwarded.
+
+**No `registry-mirrors` equivalent yet.** Docker pulls of Docker Hub images can go through the mirror by the
+daemon's `registry-mirrors`; the VM pull has no such redirect. A VM image must name the forwarder in its
+reference to use the mirror, and the allowlist must then list that repository
+([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
+
+**The rootfs.** The layers become a read-only **ext4 image** per image digest, built inside a **preparation
+VM** so that no untrusted tar is unpacked by the host
+([ADR-193](../09-architecture-decisions.md#adr-193--the-agent-pulls-oci-images-itself-and-builds-each-images-rootfs-in-a-preparation-vm)):
+the agent creates a sparse `<workload_vm_dir>/rootfs/<hex>.img.tmp` of `workload_vm_rootfs_max_mb` (default
+8192 MiB), boots the guest in prepare mode (512 MiB, 1 vCPU, no network, the blobs shared read-only over
+virtiofs), and the guest runs `mke2fs`, applies the layers in order (whiteouts and opaque directories
+included) and writes the image's run configuration to `/.op/config.json`. At most **6 minutes** per
+preparation. The committed image `<hex>.img` and its metadata `<hex>.json` are read-only (`0444`). One
+preparation per digest runs at a time; a second start of the same image waits for it (and retries itself
+when the first one's caller gave up). A failure is `rootfs_prepare_failed`; a guest of another protocol
+version is `guest_mismatch`. An image larger than the rootfs cap fails its preparation.
+
+**Removal.** An image this agent process pulled and prepared is removed (its rootfs and the blobs no other
+image needs) once no current spec on the VM backend and no held VM uses it, as for Docker
+([§3.4](#34-lifecycle)); an image a created VM uses is never removed (`image_in_use`), and a start of an
+image whose removal is in flight waits for it. The startup sweep removes temporary files and half-written
+entries of the rootfs cache. Images prepared by an earlier agent process are not removed by a later one.
+
+### 14.4 The guest bundle
+
+The VM boots a **guest bundle** installed on the host in `workload_vm_guest_dir` (default
+`/usr/lib/op-ai-server-agent/guest`): `vmlinuz` (Alpine's `linux-virt` kernel, pinned), `initramfs` (the
+guest init `op-guest` as `/init`, a static `mke2fs` from e2fsprogs, and the kernel modules the guest
+needs with their dependencies: virtio PCI, block and net, the vsock transport, virtiofs, overlay, ext4 and
+`crc32c` (`crc32c_cryptoapi` on newer kernels)),
+`guest.json` (`{"version", "proto", "arch"}`) and `SOURCES` (the upstream sources of the GPL parts).
+
+- **Verified against the agent.** A release agent is built with the SHA-256 of the bundle's `vmlinuz`,
+  `initramfs` and `guest.json` compiled in; the probe hashes the files (cached by size and modification time)
+  and checks `guest.json`'s version (the agent's), protocol (1) and architecture (the agent's). A missing file
+  is `guest_missing`, any difference `guest_mismatch`. A development build has no compiled hashes and so
+  reports `guest_mismatch`: it cannot run VMs. The bundle must therefore come from the same build as the
+  agent binary.
+- **Built operator-side.** The agent-builder image fetches the pinned inputs when it is built (the kernel
+  package, the kernel.org source tarball and Alpine's aports commit, e2fsprogs, each pinned in
+  `server-agent/guest/kernel.lock` or `e2fsprogs.lock`), and `build-agents.sh` builds a bundle per architecture (`amd64`,
+  `arm64`) before the agents, compiling its hashes into the Linux agents. The gateway serves the bundles
+  next to the agent binaries ([§14.13](#1413-limits) and [Deployment §7.1](../07-deployment-view.md#71-images));
+  `make guest-bundle ARCH=…` builds one locally, and the CI job `guest-bundle` checks that it builds. The
+  repository ships no kernel binary ([Licensing](licensing.md)).
+- **What runs in the guest.** `op-guest` is PID 1. It loads the modules, and in run mode mounts the rootfs
+  read-only under a `tmpfs` upper layer of `workload_vm_scratch_mb` (default 512 MiB, taken from the VM's
+  memory) as an overlay root, mounts `/proc`, `/sys` (read-only), `/dev`, `/dev/pts` and `/dev/shm`, mounts
+  each virtiofs share at its target resolved inside the root, writes `resolv.conf`, configures `eth0`, and
+  runs the workload chrooted in its own process group as the image's user, with the image's entrypoint,
+  command (or the definition's args), working directory and environment plus the definition's.
+
+### 14.5 Starting an instance
+
+An instance has the id `vm-<random>` and a run directory `<workload_vm_dir>/run/<vm id>` holding
+`instance.json` and QEMU's stderr (`qemu.stderr`, truncated per boot); its sockets live under
+`<workload_vm_dir>/sock/<cid>/` (`qmp.sock`, `net.sock`, `fs<i>.sock`, `passt.pid`). `workload_vm_dir` must
+be an absolute path of at most 64 bytes (a unix socket path is limited); by default it is `vm` next to the
+runtime cache.
+
+1. **Helpers.** `passt` (the network, [§14.7](#147-networking)) and one `virtiofsd` per mount
+   (`--sandbox=none`, `--readonly` for a read-only share), each waited for until its socket exists.
+2. **QEMU.** `qemu-system-<arch>` (or the RHEL `qemu-kvm`) without default devices, user configuration,
+   graphics or reboot (`-nodefaults`, `-nographic` and two siblings), machine `q35` (amd64) or `virt` (arm64) with `accel=kvm`, `-cpu host`, the memory as a shared
+   `memfd` backend (virtiofs needs it), the kernel and initramfs, the rootfs as a `virtio-blk-pci` drive with
+   `readonly=on`, a `vhost-user-fs-pci` device per share, `vhost-vsock-pci` with the instance's guest CID, a
+   `virtio-net-pci` NIC on passt's socket, QMP on a unix socket, and the serial console into an in-memory
+   ring (`-chardev ringbuf,size=65536`), so a guest cannot fill the host's disk with console output.
+3. **Handshake.** The agent dials the guest's control port (vsock 1024) until it listens, says `hello` with
+   protocol version 1 and the runtime id, and sends the start config (argv, environment, working directory,
+   user, port, stdio, mounts, scratch size, network). The guest answers `started` once the workload runs.
+   A guest of another protocol version is `guest_mismatch`; the whole boot is bounded at **30 s**
+   (`start_timeout`); a QEMU that exits early is `exited`.
+4. **Readiness** is then the runtime's usual probe ([§3.4](#34-lifecycle)), through a vsock data connection
+   (port 1025) that the guest splices to `127.0.0.1:<port>` inside the VM: the workload must listen on the
+   guest's loopback or on all addresses.
+
+**CIDs.** Guest CIDs are taken from 100000 to 165535 and never reused while a run directory records them. A
+QEMU that reports its CID in use (another program on the host holds it) marks that CID taboo for the process
+and boots again on a new one, at most 8 times.
+
+**State.** `instance.json` (format 1, written atomically with a directory fsync) records the kind
+(`instance` or `prep`), the runtime id, the spec hash, the CID, the pids of QEMU, virtiofsd and passt, the QMP
+socket, the guest protocol, the shares, the start time and the agent version. It is what the startup sweep
+reads ([§14.6](#146-stop-crash-agent-stop-and-the-startup-sweep)).
+
+### 14.6 Stop, crash, agent stop and the startup sweep
+
+- **Stop.** The agent sends `stop` with the grace (10 s by default); the guest sends `SIGTERM` to the
+  workload's process group and `SIGKILL` after the grace. Then QMP `quit` (at most 5 s), `SIGKILL` for a QEMU
+  still alive, and `SIGTERM` (2 s) then `SIGKILL` for the helpers. A paused VM is resumed first. One stop
+  takes at most grace + 9 s. **Restart** restarts the workload inside the running VM.
+- **Exit and crash.** The guest reports the workload's exit code; the runtime treats it as for a container
+  (`crashed`/`exited`, backoff, restart). The VM is torn down and booted afresh on the next start. A
+  workload that runs out of memory is killed by the guest kernel and reads `exited`; there is no
+  `oom_killed` for a VM.
+- **Agent stop.** The agent stops its router, its owner goroutine and the area copies (up to 45 s, which
+  stops the VMs that hold areas), then stops every remaining VM gracefully and in parallel, bounded at 24 s
+  (one stop at 10 s grace plus 5 s); what is still alive then is killed. Docker containers are left as
+  before ([§3.6](#36-adoption)). The unit therefore needs `KillMode=mixed` and `TimeoutStopSec=90`
+  ([Deployment §7.5](../07-deployment-view.md#75-server-agent-deployment)): systemd must signal only the
+  agent and give it the time
+  ([ADR-195](../09-architecture-decisions.md#adr-195--agent-stop-stops-the-vms-gracefully-prepared-for-a-later-detach)).
+- **Startup sweep.** VMs are never adopted. At startup the VM backend reads every run directory an earlier
+  agent left: a preparation VM is killed; an instance of an entry with volumes is reconnected (2 s) and
+  stopped like a stop, so what it wrote is complete; any other is killed. A pid is signalled only while
+  `/proc/<pid>/cmdline` names the VM's socket directory (the identity proof against a reused pid). Then the
+  directories are removed, the CIDs released and the rootfs cache swept. A sweep that fails is retried every
+  5 s; VM entries without volumes start anyway, entries with volumes wait (`stopped`/`vm_not_usable`), and
+  the Docker side's settle rule applies across both backends ([§3.6](#36-adoption)).
+
+### 14.7 Networking
+
+Each VM has one NIC served by its own **passt** process (`--one-off`, IPv4 only): the guest is `10.0.2.15/24`
+with gateway `10.0.2.2` and DNS `10.0.2.3`, which passt forwards to the host's resolver. Outbound connections
+leave as connections of the agent's user on the host; **no inbound port** is forwarded (`-t none -u none`), and
+`--no-map-gw` keeps the gateway address from reaching the host's own loopback services. The only way in is
+vsock from the agent: the router's data connections, stdio and exec. There is **no IPv6** in the guest.
+Egress is as open as a container's ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
+
+### 14.8 Resources, admission, stats and energy
+
+- **Memory.** `memory_mb` is the VM's memory (`-m`); the guest kernel, `op-guest` and the scratch `tmpfs`
+  live inside it. On top, QEMU, virtiofsd and passt take host memory of their own, which admission counts as
+  `workload_vm_overhead_mb` (default 96) per VM.
+- **CPU.** The vCPU count is `max(1, ceil(cpu_millis / 1000))`; without `cpu_millis` one vCPU. A fractional
+  limit is **not enforced**: 500 millicores is one full vCPU. The portal shows the count (`vcpus`).
+- **Admission** ([§3.5](#35-admission)): containers and VMs share `workload_docker_max_containers` and the
+  memory check; a VM needs its memory plus the overhead, every held or pending VM adds its overhead, and every
+  preparation VM in flight its 512 MiB.
+- **Stats and energy.** CPU time and resident memory are the sums over QEMU, virtiofsd and passt of the
+  instance, read from `/proc`; they feed `cpu_nanos` and `memory_bytes` and the energy attribution of [§7](#7-energy)
+  unchanged.
+
+### 14.9 Logs, stdio and exec
+
+- **Logs.** The guest sends the workload's stderr and stdout lines (stderr only for a `stdio` workload,
+  whose stdout is the data stream) over the control connection; the agent stamps them with its own clock and
+  keeps the latest 1 MiB per instance across boots for replay. A reader more than 2 MiB behind is cut and
+  re-attaches. The log pipeline of [§6](#6-logs) (masking, streaming) is unchanged. While the control
+  connection is down the guest queues up to 256 KiB and drops the oldest lines with a notice.
+- **stdio** ([§4.6](#46-stdio-mcp-containers-the-relay)): one data connection at a time is the workload's
+  stdin and stdout (`attach_busy` for a second), back-pressured, never logged.
+- **Exec** (the volumes' `pre_snapshot`) runs in the guest through the control connection; **pause** and
+  **unpause** around a snapshot are QMP `stop` and `cont` of the whole VM.
+
+### 14.10 Volumes, workspaces and areas
+
+The runtime prepares a volume's or area's working copy on the host as for a container
+([§13](#13-persistent-volumes)) and hands it to the VM as a virtiofs share instead of a bind mount; any other
+kind of mount is refused (`start_failed`). The guest mounts it at its target inside the root. The lease, the
+snapshots, the final push and the startup settle rule are unchanged. A switch of a definition with volumes
+between container and VM waits until both backends are settled ([§3.6](#36-adoption)), so the old run cannot
+write the volume while the new one starts.
+
+### 14.11 Reason codes
+
+| Code | Where | Meaning |
+|---|---|---|
+| `unsupported_os`, `kvm_missing`, `kvm_no_access`, `qemu_binary_missing`, `machine_unsupported`, `vhost_vsock_missing`, `vhost_vsock_no_access`, `virtiofsd_missing`, `passt_missing`, `guest_missing`, `guest_mismatch` | kind probe; a VM entry's `stopped` | The host cannot run VMs ([Workload Servers §5.3](workload-servers.md#53-detection)) |
+| `vm_required` | `not_permitted` | A container entry where only VMs may run |
+| `vm_not_enabled` | `not_permitted` | A VM entry on an agent without a VM backend (`workload_allow_qemu` off, not Linux, or the backend could not be built) |
+| `vm_not_usable` | `stopped` | The VM startup sweep failed and the entry has volumes |
+| `image_pull_failed`, `image_digest_required` | `backoff` | The OCI pull failed (the agent log has the pull's own code) |
+| `rootfs_prepare_failed` | `backoff` | The preparation VM failed or ran out of its 6 minutes (an image larger than `workload_vm_rootfs_max_mb`, a broken layer) |
+| `start_timeout` | `backoff` | The guest did not report `started` within 30 s, or readiness ran out |
+| `exited` | `backoff`, `crashed` | QEMU exited during the boot, or the workload exited |
+| `start_failed` | `backoff` | Any other failure of a VM operation (the guest refused the start config, a helper did not start, an invalid spec) |
+| `not_found`, `not_running`, `dial_failed`, `attach_busy`, `exec_failed`, `qmp_failed`, `stats_unavailable`, `image_in_use`, `image_remove_failed` | internal | Answers of single operations; they surface as a failed request or a skipped reading, not as a state |
+
+### 14.12 Prepared for surviving agent updates
+
+Today an agent stop stops every VM (unlike the Docker containers, which are adopted). The pieces a later
+"detach" needs are in place: `instance.json` records everything a new agent needs to reconnect (pids, QMP
+socket, CID, protocol, runtime id, spec hash), QEMU's stderr goes to a file and not a pipe, the helpers write
+to `/dev/null`, the guest accepts a new `hello` that replaces the old control connection without losing
+events and queues its log lines meanwhile, and one function (`agentStopAction`) decides per instance what
+the agent's stop does. Detaching is a value added there plus an adoption path in the sweep.
+
+### 14.13 Limits
+
+- **Not yet run on real hardware.** The VM path is covered by unit tests with fakes and by the KVM
+  end-to-end suite (`make test-vm-e2e`, [Development §3](development-and-quality.md#3-make-targets-repo-root)),
+  which needs a KVM host; no KVM host has run it yet ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
+- Linux on `amd64` and `arm64` only; QEMU 7.2 or later (`-netdev stream` needs it, and the `arm64` kernel is
+  an EFI zboot image). A QEMU whose version line cannot be read is not judged by version, only by its machine
+  list.
+- One VM per instance and no VM templates of its own; no GPU, no IPv6, no inbound ports, no fractional CPU.
+- VMs restart on every agent stop and update ([§14.6](#146-stop-crash-agent-stop-and-the-startup-sweep)).
+- No `registry-mirrors` redirect for VM pulls ([§14.3](#143-images-and-the-rootfs)).
+- The guest kernel is pinned in the build; its security updates need a lock bump and a new agent build.
+- Guest bundles are downloaded from the portal's agent download list
+  (`/api/portal/agent-binaries/guest/<filename>`) and installed by hand; the agent does not fetch them itself.

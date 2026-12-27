@@ -11,7 +11,7 @@ Built from the `gateway/` build context (`gateway/deploy/`):
 |---|---|---|
 | **backend** (`Dockerfile.backend`) | `gcr.io/distroless/static-debian13:nonroot` | The static, CGO-free `op-ai-gateway` binary; a `/data` volume; the baked `deploy/themes/` at `/themes`; a `-healthcheck` subcommand for the container HEALTHCHECK (no shell in distroless). |
 | **frontend** (`Dockerfile.frontend`) | nginx | The built SPA served under `/portal/`, reverse-proxying backend paths (path-split mirrors the Vite dev/preview proxy: `/portal/*` → SPA, backend paths → gateway, `/` → `/portal/`). |
-| **agent-builder** (`Dockerfile.agent-builder`) | golang, with a `node` stage | One-shot cross-compiler that produces the `server-agent` and `gateway-connect` binaries offered for download, and publishes the VS Code extension's VSIX packaged at image build time ([§7.7](#77-gateway-connect-distribution)). |
+| **agent-builder** (`Dockerfile.agent-builder`) | golang, with a `node` stage and an Alpine `guest` stage | One-shot cross-compiler that produces the `server-agent` and `gateway-connect` binaries offered for download, and publishes the VS Code extension's VSIX packaged at image build time ([§7.7](#77-gateway-connect-distribution)). The `guest` stage fetches the pinned inputs of the VM guest bundle (Alpine's `linux-virt` kernel package, the kernel.org source and the Alpine build commit it names, e2fsprogs, from which it builds a static `mke2fs`; all pinned in `server-agent/guest/kernel.lock` and `e2fsprogs.lock`) when the image is built, so the container itself needs no network: before the agents it builds one guest bundle per architecture into `guest/` beside the binaries (with a `manifest.json`) and compiles the bundles' hashes into the Linux agents ([Workload Containers §14.4](cross-cutting/workload-containers.md#144-the-guest-bundle)). Without the inputs it skips the bundles, and the Linux agents then carry no hashes (their VM kind reads `guest_mismatch`). |
 | **netbird sidecar** (`Dockerfile.netbird`) | NetBird client | The stock client plus a small entrypoint wrapper that accepts a setup key at runtime via a shared-volume file. |
 
 ## 7.2 Docker Compose
@@ -137,7 +137,9 @@ adds the agent user (`op-agent`) to the `docker` group (Docker) and the `kvm` gr
 `qemu-system-<arch>` binary). **Membership of the `docker` group is root-equivalent on that host.**
 **Rootless Docker or Podman** is the safer option: run the daemon as the agent user and set
 `workload_docker_socket` to its socket; the sample then carries the `rootless` marker. The privileged helper
-described next is **not involved**: it starts no process and has no network.
+described next is **not involved**: it starts no process and has no network. VM isolation needs more on the
+host (QEMU, virtiofsd, passt, `/dev/vhost-vsock`, the guest bundle) and a unit that lets the agent stop its
+VMs: see **VM isolation** below.
 
 **Workload containers.** With `workload_allow_docker` the agent also runs the gateway's workload
 containers on the host's Docker daemon, each on its own bridge network with its port published on
@@ -151,7 +153,32 @@ agent declares `workload_docker`; without NetBird the host firewall must let the
 Callers reach a container at `/containers/<slug>/` on the gateway's public listener; the bundled nginx
 has a dedicated location for it (upgrades, unbuffered both ways, no body cap, 24 h timeouts). Containers
 keep running across agent restarts and are adopted by the next agent
-([Workload Containers](cross-cutting/workload-containers.md)).
+([Workload Containers](cross-cutting/workload-containers.md)). The NetBird policy opens the router port also
+for a server with the `vm` kind; VMs are reached through the same router.
+
+**VM isolation.** With `workload_allow_qemu` on Linux the agent runs definitions whose effective isolation is
+`vm` in microVMs: QEMU with KVM, virtiofsd and passt as children of the agent, state under `workload_vm_dir`
+([Workload Containers §14](cross-cutting/workload-containers.md#14-vm-isolation)). The host needs the packages,
+the agent user in the `kvm` group, the `vhost_vsock` module with a udev rule that gives `/dev/vhost-vsock` to
+that group, and the **guest bundle** of the same build as the agent, downloaded from the gateway's agent
+download list (`/api/portal/agent-binaries/guest/<filename>`, listed under `guest` in
+`GET /api/portal/agent-binaries`) and unpacked into `workload_vm_guest_dir` (default
+`/usr/lib/op-ai-server-agent/guest`); the ServerAgent README's "VM isolation prerequisites" has the steps. VMs
+do **not** survive an agent stop: the agent stops them gracefully itself, so the unit lets systemd signal only
+the agent and gives it the time
+([ADR-195](09-architecture-decisions.md#adr-195--agent-stop-stops-the-vms-gracefully-prepared-for-a-later-detach)):
+
+```
+[Service]
+User=op-agent
+SupplementaryGroups=kvm
+KillMode=mixed
+TimeoutStopSec=90
+```
+
+`TimeoutStopSec=90` covers the area shutdown (45 s, which includes stopping the VMs that hold areas), the stop
+of the remaining VMs (24 s: one stop at the 10 s grace plus slack, all in parallel) and 21 s for the rest of the
+agent's shutdown.
 
 The MCP endpoint (`/mcp` and `/mcp/<slug>`, [MCP Gateway](cross-cutting/mcp-gateway.md)) has two nginx
 locations of its own in the compose and Kubernetes configurations: HTTP/1.1, unbuffered both ways,

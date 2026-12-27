@@ -110,6 +110,15 @@ kind probe and the runtime judge an engine's API range by the same rule
 ([Workload Containers §3.1](workload-containers.md#31-wiring)); the probe keeps its own
 HTTP client and never builds a `docker.Client`.
 
+VM isolation ([Workload Containers §14](workload-containers.md#14-vm-isolation)) adds five packages and
+two commands with narrow entries. `internal/wlrt/vm` (the VM backend) imports only `internal/ocipull` and
+`internal/vmproto`, and `internal/wlrt` gains the edge `wlrt → wlrt/vm`. `internal/ocipull` (the OCI pull)
+is a leaf with an empty entry, and `internal/vmproto` (the agent-guest protocol) is a stdlib-only leaf, checked
+with `gwapi` and the other stdlib-only leaves. The guest side imports nothing of the agent but the protocol:
+`internal/opguest → vmproto` and `internal/vmguest → vmproto`, with the commands `cmd/op-guest → opguest`
+and `cmd/op-guest-bundle → vmguest`. The agent's `main` wires them (`main → ocipull`, `main → vmguest`,
+`main → wlrt/vm`), so the guest init and the agent never share runtime code.
+
 `internal/rpcrelay` (the byte relay in front of a llama.cpp RPC cluster member,
 [Agent-Managed Model Runtime §3.6](agent-runtime-manager.md#the-relay)) is a
 leaf: its allowlist entry is empty, and its one importer is `internal/agent`
