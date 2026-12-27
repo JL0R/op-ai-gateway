@@ -39,6 +39,9 @@ func consoleFor(arch string) string {
 	return "ttyS0"
 }
 
+// deviceFlag is qemu's option adding a device.
+const deviceFlag = "-device"
+
 // qemuArgs builds the pinned qemu argv (the order is a golden test).
 func qemuArgs(t Tools, m MachineSpec) []string {
 	a := []string{
@@ -55,18 +58,18 @@ func qemuArgs(t Tools, m MachineSpec) []string {
 		if d.ReadOnly {
 			drive += ",readonly=on"
 		}
-		a = append(a, "-drive", drive, "-device", fmt.Sprintf("virtio-blk-pci,drive=d%d", i))
+		a = append(a, "-drive", drive, deviceFlag, fmt.Sprintf("virtio-blk-pci,drive=d%d", i))
 	}
 	for i, s := range m.Shares {
 		a = append(a,
 			"-chardev", fmt.Sprintf("socket,id=fs%d,path=%s", i, s.Socket),
-			"-device", fmt.Sprintf("vhost-user-fs-pci,chardev=fs%d,tag=%s", i, s.Tag))
+			deviceFlag, fmt.Sprintf("vhost-user-fs-pci,chardev=fs%d,tag=%s", i, s.Tag))
 	}
-	a = append(a, "-device", fmt.Sprintf("vhost-vsock-pci,guest-cid=%d", m.CID))
+	a = append(a, deviceFlag, fmt.Sprintf("vhost-vsock-pci,guest-cid=%d", m.CID))
 	if m.NetSocket != "" {
 		a = append(a,
 			"-netdev", "stream,id=n0,server=off,addr.type=unix,addr.path="+m.NetSocket,
-			"-device", "virtio-net-pci,netdev=n0")
+			deviceFlag, "virtio-net-pci,netdev=n0")
 	}
 	// The serial console is a 64 KiB ring inside qemu (QMP ringbuf-read),
 	// never a pipe or file of the agent's: the guest cannot fill a host

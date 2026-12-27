@@ -159,7 +159,9 @@ func New(o Options) (*Backend, error) {
 	if b.signalPid == nil {
 		b.signalPid = signalPid
 	}
-	b.cache = newRootfsCache(o.Dir, o.RootfsMaxMB, o.Puller, b.launch, b.dial, b.cids, o.Host, b.clk)
+	b.cache = newRootfsCache(o.Dir, o.RootfsMaxMB, rootfsDeps{
+		puller: o.Puller, launch: b.launch, dial: b.dial, cids: b.cids, tools: o.Host, clk: b.clk,
+	})
 	b.runs = b.cache.runs
 	if b.src == nil {
 		b.src = newOCISource(o.Puller, b.cache)

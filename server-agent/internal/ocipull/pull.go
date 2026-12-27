@@ -261,11 +261,8 @@ func (p *Puller) Pull(ctx context.Context, ref, registryAuth string) (Image, err
 	if err != nil {
 		return Image{}, err
 	}
-	for _, l := range layers {
-		if p.maxLayerBytes > 0 && l.Size > p.maxLayerBytes {
-			// It cannot fit the rootfs: refused before anything is fetched.
-			return Image{}, fail(codeTooLarge, fmt.Errorf("layer %s is larger than the cap", l.Digest))
-		}
+	if err := p.checkLayerSizes(layers); err != nil {
+		return Image{}, err
 	}
 	digests := []string{m.Config.Digest}
 	for _, l := range layers {
@@ -288,6 +285,17 @@ func (p *Puller) Pull(ctx context.Context, ref, registryAuth string) (Image, err
 		}
 	}
 	return Image{Digest: r.Digest, Layers: layers, Config: cfg, RawConfig: raw}, nil
+}
+
+// checkLayerSizes refuses an image with a layer above the layer cap, before
+// anything is fetched: it cannot fit the rootfs.
+func (p *Puller) checkLayerSizes(layers []Layer) error {
+	for _, l := range layers {
+		if p.maxLayerBytes > 0 && l.Size > p.maxLayerBytes {
+			return fail(codeTooLarge, fmt.Errorf("layer %s is larger than the cap", l.Digest))
+		}
+	}
+	return nil
 }
 
 // resolveManifest fetches the manifest at digest; an index is resolved to
@@ -462,5 +470,5 @@ func parseConfig(raw []byte) (Config, error) {
 
 func digestBytes(b []byte) string {
 	sum := sha256.Sum256(b)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return DigestPrefix + hex.EncodeToString(sum[:])
 }

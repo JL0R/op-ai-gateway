@@ -56,7 +56,7 @@ var (
 
 // digestHex returns the hex of a sha256:<64 hex> digest.
 func digestHex(d string) (string, bool) {
-	h, ok := strings.CutPrefix(d, "sha256:")
+	h, ok := strings.CutPrefix(d, ocipull.DigestPrefix)
 	return h, ok && hexDigestRe.MatchString(h)
 }
 
@@ -84,7 +84,7 @@ func metaOf(img ocipull.Image) rootfsMeta {
 	sum := sha256.Sum256(img.RawConfig)
 	return rootfsMeta{
 		Format: metaFormat, Digest: img.Digest, Config: img.Config,
-		ConfigDigest: "sha256:" + hex.EncodeToString(sum[:]), Layers: img.Layers,
+		ConfigDigest: ocipull.DigestPrefix + hex.EncodeToString(sum[:]), Layers: img.Layers,
 	}
 }
 
@@ -127,15 +127,29 @@ type prepFlight struct {
 	leaderGone bool
 }
 
+// rootfsDeps are what a rootfsCache prepares images with: the blobs come
+// from puller's blob store, the preparation VMs are launched through
+// launch, reached through dial and get their CID from cids; tools returns
+// the host binaries and guest artifacts, or a reason they are unusable; clk
+// (nil: the real clock) times the preparations.
+type rootfsDeps struct {
+	puller *ocipull.Puller
+	launch Launcher
+	dial   VsockDialer
+	cids   *cidAlloc
+	tools  func(ctx context.Context) (Tools, string)
+	clk    clock
+}
+
 // newRootfsCache returns the cache under <dir>/rootfs. Images are maxMB MiB
-// (sparse); the blobs come from puller's blob store; tools returns the host
-// binaries and guest artifacts, or a reason they are unusable.
-func newRootfsCache(dir string, maxMB int, puller *ocipull.Puller, l Launcher, dial VsockDialer, cids *cidAlloc, tools func(ctx context.Context) (Tools, string), clk clock) *rootfsCache {
+// (sparse).
+func newRootfsCache(dir string, maxMB int, deps rootfsDeps) *rootfsCache {
+	clk := deps.clk
 	if clk == nil {
 		clk = realClock{}
 	}
 	return &rootfsCache{
-		dir: dir, maxMB: maxMB, puller: puller, launch: l, dial: dial, cids: cids, runs: &runDirs{}, tools: tools, clk: clk,
+		dir: dir, maxMB: maxMB, puller: deps.puller, launch: deps.launch, dial: deps.dial, cids: deps.cids, runs: &runDirs{}, tools: deps.tools, clk: clk,
 		flights: map[string]*prepFlight{}, warn: slog.Warn, link: os.Link,
 	}
 }
@@ -198,21 +212,11 @@ func (c *rootfsCache) ensure(ctx context.Context, img ocipull.Image, registered 
 	for {
 		c.mu.Lock()
 		if f := c.flights[img.Digest]; f != nil {
-			onJoin := c.onJoin
-			c.mu.Unlock()
-			reg()
-			if onJoin != nil {
-				onJoin()
+			res, retry, err := c.join(ctx, f, reg)
+			if retry {
+				continue // lead the next attempt
 			}
-			select {
-			case <-f.done:
-				if f.leaderGone && ctx.Err() == nil {
-					continue // lead the next attempt
-				}
-				return f.res, f.err
-			case <-ctx.Done():
-				return Rootfs{}, prepFailed()
-			}
+			return res, err
 		}
 		if _, err := os.Stat(path); err == nil {
 			c.mu.Unlock()
@@ -233,6 +237,27 @@ func (c *rootfsCache) ensure(ctx context.Context, img ocipull.Image, registered 
 		c.mu.Unlock()
 		close(f.done)
 		return f.res, f.err
+	}
+}
+
+// join waits for the preparation f another caller leads; c.mu is held on
+// entry and released here, before reg runs. retry is true when the leader's
+// ctx ended while this caller's is still live: it leads the next attempt.
+func (c *rootfsCache) join(ctx context.Context, f *prepFlight, reg func()) (res Rootfs, retry bool, err error) {
+	onJoin := c.onJoin
+	c.mu.Unlock()
+	reg()
+	if onJoin != nil {
+		onJoin()
+	}
+	select {
+	case <-f.done:
+		if f.leaderGone && ctx.Err() == nil {
+			return Rootfs{}, true, nil
+		}
+		return f.res, false, f.err
+	case <-ctx.Done():
+		return Rootfs{}, false, prepFailed()
 	}
 }
 
@@ -743,7 +768,7 @@ func splitRootfsName(name string) (digest, suffix string, ok bool) {
 	if !found || !hexDigestRe.MatchString(h) {
 		return "", "", false
 	}
-	return "sha256:" + h, "." + rest, true
+	return ocipull.DigestPrefix + h, "." + rest, true
 }
 
 // Sweep removes what a dead process left in <dir>/rootfs: tmp files, an
@@ -810,12 +835,7 @@ func (c *rootfsCache) gc(keep func(digest string) bool) error {
 	if err != nil {
 		return err
 	}
-	keepBlobs := map[string]bool{}
-	for _, f := range c.flights {
-		for _, b := range f.blobs {
-			keepBlobs[b] = true
-		}
-	}
+	keepBlobs := c.flightBlobs()
 	var errs []error
 	for _, e := range entries {
 		d, suffix, ok := splitRootfsName(e.Name())
@@ -824,18 +844,10 @@ func (c *rootfsCache) gc(keep func(digest string) bool) error {
 		}
 		h, _ := digestHex(d)
 		if keep(d) || c.flights[d] != nil {
-			if m, ok := c.readMeta(h); ok {
-				for _, b := range m.blobs() {
-					keepBlobs[b] = true
-				}
-			}
+			c.keepImageBlobs(h, keepBlobs)
 			continue
 		}
-		for _, p := range []string{c.imgPath(h), c.metaPath(h)} {
-			if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				errs = append(errs, err)
-			}
-		}
+		errs = append(errs, c.removeImage(h)...)
 	}
 	if c.puller != nil && c.resolving == 0 {
 		if err := c.puller.Remove(keepBlobs); err != nil {
@@ -843,4 +855,39 @@ func (c *rootfsCache) gc(keep func(digest string) bool) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// flightBlobs is the set of blobs the preparations in flight need (c.mu
+// held).
+func (c *rootfsCache) flightBlobs() map[string]bool {
+	blobs := map[string]bool{}
+	for _, f := range c.flights {
+		for _, b := range f.blobs {
+			blobs[b] = true
+		}
+	}
+	return blobs
+}
+
+// keepImageBlobs adds the blobs of the image <hex> (from its <hex>.json) to
+// keep; an image whose meta cannot be read adds none.
+func (c *rootfsCache) keepImageBlobs(hex string, keep map[string]bool) {
+	m, ok := c.readMeta(hex)
+	if !ok {
+		return
+	}
+	for _, b := range m.blobs() {
+		keep[b] = true
+	}
+}
+
+// removeImage removes <hex>.img and <hex>.json; an absent one is no error.
+func (c *rootfsCache) removeImage(hex string) []error {
+	var errs []error
+	for _, p := range []string{c.imgPath(hex), c.metaPath(hex)} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errs
 }

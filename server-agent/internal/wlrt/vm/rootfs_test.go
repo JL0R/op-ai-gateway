@@ -41,8 +41,10 @@ func newPrepHarness(t *testing.T) *prepHarness {
 	g := newFakeGuest()
 	h := &prepHarness{dir: dir, g: g, l: &fakeLauncher{guest: g}, clk: newFakeClock(), cids: &cidAlloc{}}
 	h.puller = ocipull.New(ocipull.Options{Dir: dir})
-	h.c = newRootfsCache(dir, 64, h.puller, h.l, g.dial, h.cids,
-		func(context.Context) (Tools, string) { return fakeTools(), "" }, h.clk)
+	h.c = newRootfsCache(dir, 64, rootfsDeps{
+		puller: h.puller, launch: h.l, dial: g.dial, cids: h.cids,
+		tools: func(context.Context) (Tools, string) { return fakeTools(), "" }, clk: h.clk,
+	})
 	return h
 }
 
@@ -897,8 +899,10 @@ func TestGCImagesCollectsEarlierProcessesImages(t *testing.T) {
 		writeBlobs(t, h.puller, blobsOf(img)...)
 	}
 	// A new process: a fresh cache over the same dir, one instance on b.
-	cache := newRootfsCache(h.dir, 64, h.puller, h.l, h.g.dial, h.cids,
-		func(context.Context) (Tools, string) { return fakeTools(), "" }, h.clk)
+	cache := newRootfsCache(h.dir, 64, rootfsDeps{
+		puller: h.puller, launch: h.l, dial: h.g.dial, cids: h.cids,
+		tools: func(context.Context) (Tools, string) { return fakeTools(), "" }, clk: h.clk,
+	})
 	be := &Backend{cache: cache, instances: map[string]*instance{
 		"vm-1": {id: "vm-1", rootfs: Rootfs{Digest: b.Digest}},
 	}}

@@ -21,6 +21,9 @@ const (
 	dockerHubRegistry = "registry-1.docker.io"
 	// maxNameLen bounds a repository name (the distribution spec's limit).
 	maxNameLen = 255
+	// DigestPrefix is the algorithm prefix of the only digests taken
+	// ("sha256:<64 hex>").
+	DigestPrefix = "sha256:"
 )
 
 var (
@@ -59,7 +62,7 @@ func ParseRef(s string) (Ref, error) {
 		return Ref{}, errRefInvalid
 	}
 	rest, digest, pinned := strings.Cut(s, "@")
-	if !pinned || !strings.HasPrefix(digest, "sha256:") {
+	if !pinned || !strings.HasPrefix(digest, DigestPrefix) {
 		return Ref{}, fmt.Errorf("%w: %q has no sha256 digest", ErrUnpinned, s)
 	}
 	if !digestRe.MatchString(digest) {
@@ -71,11 +74,27 @@ func ParseRef(s string) (Ref, error) {
 		}
 		rest = rest[:i]
 	}
-	registry := dockerHubRegistry
-	if first, after, ok := strings.Cut(rest, "/"); ok && isDomain(first) {
+	registry, rest, ok := splitRegistry(rest)
+	if !ok {
+		return Ref{}, errRefInvalid
+	}
+	if len(rest) > maxNameLen || !nameRe.MatchString(rest) {
+		return Ref{}, errRefInvalid
+	}
+	return Ref{Registry: registry, Repository: rest, Digest: digest}, nil
+}
+
+// splitRegistry splits the registry off the name part of a reference (tag
+// and digest already cut): the first path component when it names one
+// (lower-cased), else Docker Hub. Docker Hub's aliases become
+// dockerHubRegistry, and a one-component Docker Hub name gets the
+// "library/" prefix. ok is false for an invalid registry host.
+func splitRegistry(rest string) (registry, name string, ok bool) {
+	registry = dockerHubRegistry
+	if first, after, found := strings.Cut(rest, "/"); found && isDomain(first) {
 		registry = strings.ToLower(first)
 		if !validRegistryHost(registry) {
-			return Ref{}, errRefInvalid
+			return "", "", false
 		}
 		rest = after
 	}
@@ -85,10 +104,7 @@ func ParseRef(s string) (Ref, error) {
 	if registry == dockerHubRegistry && !strings.Contains(rest, "/") {
 		rest = "library/" + rest
 	}
-	if len(rest) > maxNameLen || !nameRe.MatchString(rest) {
-		return Ref{}, errRefInvalid
-	}
-	return Ref{Registry: registry, Repository: rest, Digest: digest}, nil
+	return registry, rest, true
 }
 
 // isDomain reports whether the first component of a reference names a

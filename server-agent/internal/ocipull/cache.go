@@ -38,7 +38,7 @@ func (p *Puller) BlobPath(digest string) string {
 	if !validDigest(digest) {
 		return ""
 	}
-	return filepath.Join(p.blobDir(), strings.TrimPrefix(digest, "sha256:"))
+	return filepath.Join(p.blobDir(), strings.TrimPrefix(digest, DigestPrefix))
 }
 
 func (p *Puller) blobDir() string { return filepath.Join(p.dir, "blobs", "sha256") }
@@ -61,7 +61,7 @@ func (p *Puller) Remove(keep map[string]bool) error {
 	for _, e := range entries {
 		name := e.Name()
 		path := filepath.Join(dir, name)
-		switch d := "sha256:" + name; {
+		switch d := DigestPrefix + name; {
 		case e.IsDir():
 			continue
 		case strings.HasPrefix(name, tmpPrefix):
@@ -220,7 +220,7 @@ func (p *Puller) download(ctx context.Context, s *session, l Layer, path string)
 		return fail(codeStorage, w.err)
 	case err != nil:
 		return transportError(ctx, err)
-	case n != l.Size || "sha256:"+hex.EncodeToString(h.Sum(nil)) != l.Digest:
+	case n != l.Size || DigestPrefix+hex.EncodeToString(h.Sum(nil)) != l.Digest:
 		return mismatch
 	}
 	if err := tmp.Sync(); err != nil {

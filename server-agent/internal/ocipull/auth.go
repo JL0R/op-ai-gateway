@@ -167,24 +167,12 @@ type session struct {
 // Bearer token past its lifetime is renewed before the request.
 func (s *session) get(ctx context.Context, u string, accept []string) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {
-		if s.bearer != nil && !s.p.now().Before(s.expires) {
-			if err := s.fetchToken(ctx, *s.bearer); err != nil {
-				return nil, err
-			}
+		if err := s.renewExpiredToken(ctx); err != nil {
+			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+		req, err := s.newRequest(ctx, u, accept)
 		if err != nil {
-			return nil, fail(codeRegistryError, err)
-		}
-		for _, a := range accept {
-			req.Header.Add("Accept", a)
-		}
-		// Bytes are checked against their digest as sent: the transport
-		// must not ask for, and then transparently decode, a gzip answer
-		// (a CDN labelling a gzip layer Content-Encoding: gzip).
-		req.Header.Set("Accept-Encoding", "identity")
-		if s.header != "" {
-			req.Header.Set("Authorization", s.header)
+			return nil, err
 		}
 		resp, err := s.p.client.Do(req)
 		if err != nil {
@@ -199,6 +187,36 @@ func (s *session) get(ctx context.Context, u string, accept []string) (*http.Res
 			return nil, err
 		}
 	}
+}
+
+// renewExpiredToken fetches a new token from the Bearer challenge once the
+// session's token is past its lifetime; without a Bearer challenge it does
+// nothing.
+func (s *session) renewExpiredToken(ctx context.Context) error {
+	if s.bearer == nil || s.p.now().Before(s.expires) {
+		return nil
+	}
+	return s.fetchToken(ctx, *s.bearer)
+}
+
+// newRequest builds the GET for u with the accepted media types and the
+// session's Authorization.
+func (s *session) newRequest(ctx context.Context, u string, accept []string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+	if err != nil {
+		return nil, fail(codeRegistryError, err)
+	}
+	for _, a := range accept {
+		req.Header.Add("Accept", a)
+	}
+	// Bytes are checked against their digest as sent: the transport must
+	// not ask for, and then transparently decode, a gzip answer (a CDN
+	// labelling a gzip layer Content-Encoding: gzip).
+	req.Header.Set("Accept-Encoding", "identity")
+	if s.header != "" {
+		req.Header.Set("Authorization", s.header)
+	}
+	return req, nil
 }
 
 // authenticate follows the registry's challenge: a Bearer challenge fetches

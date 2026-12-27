@@ -50,7 +50,7 @@ func DialQMP(ctx context.Context, path string) (*QMP, error) {
 		_ = conn.Close()
 		return nil, errors.New("qmp: missing greeting")
 	}
-	if _, err := q.roundTrip(ctx, "qmp_capabilities", nil); err != nil {
+	if _, err := q.Execute(ctx, "qmp_capabilities", nil); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -67,12 +67,6 @@ func (q *QMP) Execute(ctx context.Context, cmd string, args any) (json.RawMessag
 
 // Close closes the connection.
 func (q *QMP) Close() error { return q.conn.Close() }
-
-func (q *QMP) roundTrip(ctx context.Context, cmd string, args any) (json.RawMessage, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.roundTripLocked(ctx, cmd, args)
-}
 
 func (q *QMP) roundTripLocked(ctx context.Context, cmd string, args any) (json.RawMessage, error) {
 	req := map[string]any{"execute": cmd}
