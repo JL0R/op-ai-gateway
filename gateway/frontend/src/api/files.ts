@@ -79,6 +79,9 @@ export interface FileRoot {
   path: string;
   writable: boolean;
   scope: string;
+  // The journal seq of the root's area (0 without an area yet); it moves with
+  // every change. Absent while the gateway holds no current tree of it.
+  seq?: number;
 }
 
 // One file or folder as the panel routes answer it. version is the content
