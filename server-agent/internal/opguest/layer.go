@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -65,6 +66,9 @@ func ApplyLayer(root string, r io.Reader, mediaType string, ops FSOps) error {
 		return err
 	}
 	defer release()
+	// A trailing slash would make the cleaned entry path differ from root and
+	// defeat the root guards below.
+	root = filepath.Clean(root)
 	a := &applier{root: root, ops: ops, written: map[string]bool{}, dirs: map[string]dirMeta{}}
 	tr := tar.NewReader(zr)
 	for {
@@ -105,6 +109,8 @@ func decompress(r io.Reader, mediaType string) (io.Reader, func(), error) {
 
 // dirMeta is what the post-pass applies to a dir once its children exist.
 type dirMeta struct {
+	// name is the entry name, re-resolved by the post-pass.
+	name         string
 	mode         fs.FileMode
 	atime, mtime time.Time
 	order        int
@@ -141,11 +147,7 @@ func (a *applier) entry(hdr *tar.Header, body io.Reader) error {
 		if name == "" || name == "." || name == ".." {
 			return fmt.Errorf("opguest: bad whiteout %q", base)
 		}
-		target := filepath.Join(filepath.Dir(p), name)
-		if a.written[target] {
-			return nil // a whiteout hides lower layers only
-		}
-		return os.RemoveAll(target)
+		return a.whiteout(filepath.Join(filepath.Dir(p), name))
 	}
 	if p == a.root && hdr.Typeflag != tar.TypeDir {
 		return errors.New("opguest: only a dir may stand for the root")
@@ -207,7 +209,7 @@ func (a *applier) dir(p string, hdr *tar.Header) error {
 	if old, ok := a.dirs[p]; ok {
 		order = old.order
 	}
-	a.dirs[p] = dirMeta{mode: hdr.FileInfo().Mode() & keptModeBits, atime: hdr.AccessTime, mtime: hdr.ModTime, order: order}
+	a.dirs[p] = dirMeta{name: hdr.Name, mode: hdr.FileInfo().Mode() & keptModeBits, atime: hdr.AccessTime, mtime: hdr.ModTime, order: order}
 	return nil
 }
 
@@ -296,21 +298,47 @@ func (a *applier) owner(p string, hdr *tar.Header) error {
 	return a.ops.Lchown(p, hdr.Uid, hdr.Gid)
 }
 
+// overlayXattrPrefix names the xattrs overlayfs interprets on its layers
+// (opaque, redirect, metacopy, origin). The rootfs is later an overlay lower,
+// so an image must not supply them.
+const overlayXattrPrefix = "trusted.overlay."
+
 func (a *applier) xattrs(p string, hdr *tar.Header) error {
 	const prefix = "SCHILY.xattr."
 	var names []string
 	for k := range hdr.PAXRecords {
-		if strings.HasPrefix(k, prefix) {
-			names = append(names, k)
+		name, ok := strings.CutPrefix(k, prefix)
+		if ok && !strings.HasPrefix(name, overlayXattrPrefix) {
+			names = append(names, name)
 		}
 	}
 	sort.Strings(names)
-	for _, k := range names {
-		if err := a.ops.Lsetxattr(p, strings.TrimPrefix(k, prefix), []byte(hdr.PAXRecords[k])); err != nil {
+	for _, name := range names {
+		err := a.ops.Lsetxattr(p, name, []byte(hdr.PAXRecords[prefix+name]))
+		if errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) {
+			// Docker skips an xattr namespace the filesystem refuses; the
+			// same image must not fail here.
+			continue
+		}
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// whiteout removes what lower layers left at target. Entries this layer wrote
+// there stay, wherever the whiteout stands among them: below a dir the layer
+// wrote into, only the unwritten paths go, as with an opaque marker.
+func (a *applier) whiteout(target string) error {
+	if !a.written[target] {
+		return os.RemoveAll(target)
+	}
+	fi, err := os.Lstat(target)
+	if err != nil || !fi.IsDir() {
+		return nil
+	}
+	return a.pruneUnwritten(target)
 }
 
 func (a *applier) markWritten(p string) {
@@ -365,6 +393,9 @@ func (a *applier) pruneUnwritten(dir string) error {
 // finishDirs is the post-pass: dir modes and times, after all children so
 // their creation does not bump the mtime, and in reverse layer order (a tar
 // lists parents first) so a restrictive parent mode cannot block a child.
+// Each dir is re-resolved first: a later entry may have replaced a parent
+// with a symlink, and chmod/chtimes on the stored path would then follow it,
+// possibly out of root.
 func (a *applier) finishDirs() error {
 	paths := make([]string, 0, len(a.dirs))
 	for p := range a.dirs {
@@ -372,11 +403,14 @@ func (a *applier) finishDirs() error {
 	}
 	sort.Slice(paths, func(i, j int) bool { return a.dirs[paths[i]].order > a.dirs[paths[j]].order })
 	for _, p := range paths {
+		m := a.dirs[p]
+		if q, err := ScopedJoin(a.root, m.name); err != nil || q != p {
+			continue // a parent was replaced later in the layer
+		}
 		fi, err := os.Lstat(p)
 		if err != nil || !fi.IsDir() {
 			continue // replaced or removed later in the layer
 		}
-		m := a.dirs[p]
 		if err := os.Chmod(p, m.mode); err != nil {
 			return err
 		}

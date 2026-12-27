@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -496,5 +497,132 @@ func TestApplyLayerDevicesViaMknod(t *testing.T) {
 	}
 	if len(ops.chowns) != 4 {
 		t.Errorf("Lchown calls = %v, want one per node", ops.chowns)
+	}
+}
+
+// TestApplyLayerPostPassStaysInRoot pins that the dir post-pass never follows
+// a parent that a later entry of the same layer replaced with a symlink: the
+// image-chosen mode and mtime of a/victim must not land on a dir outside root.
+func TestApplyLayerPostPassStaysInRoot(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim")
+	if err := os.Mkdir(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyPlain(t, root, &fakeFS{},
+		dirEnt("a/", 0o755),
+		dirEnt("a/victim/", 0o777),
+		symlinkEnt("a", outside),
+	)
+	assertMode(t, victim, fs.ModeDir|0o700)
+	after, err := os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Errorf("outside dir mtime changed: %v -> %v", before.ModTime(), after.ModTime())
+	}
+	if l, err := os.Readlink(filepath.Join(root, "a")); err != nil || l != outside {
+		t.Errorf("a -> %q (err %v), want the layer's symlink", l, err)
+	}
+}
+
+// TestApplyLayerWhiteoutAfterSameLayerChildren pins the OCI rule that a
+// whiteout hides only lower-layer content, wherever it stands in the layer:
+// .wh.x listed after x/new removes the lower x/old and keeps x/new.
+func TestApplyLayerWhiteoutAfterSameLayerChildren(t *testing.T) {
+	root := t.TempDir()
+	applyPlain(t, root, &fakeFS{},
+		fileEnt("x/old", "old", 0o644),
+		fileEnt("x/sub/old2", "old2", 0o644),
+		fileEnt("f", "lower", 0o644),
+	)
+	applyPlain(t, root, &fakeFS{},
+		fileEnt("x/new", "new", 0o644),
+		fileEnt(".wh.x", "", 0o644),
+		fileEnt("f", "upper", 0o644),
+		fileEnt(".wh.f", "", 0o644),
+	)
+	assertAbsent(t, filepath.Join(root, "x/old"))
+	assertAbsent(t, filepath.Join(root, "x/sub"))
+	assertAbsent(t, filepath.Join(root, ".wh.x"))
+	if got := readFile(t, filepath.Join(root, "x/new")); got != "new" {
+		t.Errorf("x/new = %q", got)
+	}
+	if got := readFile(t, filepath.Join(root, "f")); got != "upper" {
+		t.Errorf("f = %q, want this layer's file", got)
+	}
+}
+
+// TestApplyLayerTrailingSlashRoot pins that a root passed with a trailing
+// slash still refuses a non-dir entry standing for the root.
+func TestApplyLayerTrailingSlashRoot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "keep"), []byte("k"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := ApplyLayer(root+"/", bytes.NewReader(tarOf(t, fileEnt(".", "file", 0o644))), mediaTypeOCILayer, &fakeFS{})
+	if err == nil {
+		t.Fatal("ApplyLayer let a regular file stand for the root")
+	}
+	fi, err := os.Lstat(root)
+	if err != nil || !fi.IsDir() {
+		t.Fatalf("root is no longer a dir (err %v)", err)
+	}
+	assertPresent(t, filepath.Join(root, "keep"))
+}
+
+// xattrFS refuses the xattr names in refuse with err and records the rest.
+type xattrFS struct {
+	fakeFS
+	refuse map[string]error
+}
+
+func (f *xattrFS) Lsetxattr(path, name string, value []byte) error {
+	if err, ok := f.refuse[name]; ok {
+		return err
+	}
+	return f.fakeFS.Lsetxattr(path, name, value)
+}
+
+// TestApplyLayerXattrFiltering pins that image-supplied overlayfs xattrs are
+// dropped (the rootfs is later an overlay lower), that an xattr the guest
+// filesystem does not support is skipped like Docker does, and that any other
+// xattr error still fails the layer.
+func TestApplyLayerXattrFiltering(t *testing.T) {
+	root := t.TempDir()
+	f := fileEnt("etc/f", "f", 0o644)
+	f.hdr.PAXRecords = map[string]string{
+		"SCHILY.xattr.trusted.overlay.opaque":   "y",
+		"SCHILY.xattr.trusted.overlay.redirect": "/etc/shadow",
+		"SCHILY.xattr.trusted.other":            "t",
+		"SCHILY.xattr.user.unsupported":         "u",
+		"SCHILY.xattr.user.note":                "n",
+	}
+	d := dirEnt("d/", 0o755)
+	d.hdr.PAXRecords = map[string]string{"SCHILY.xattr.trusted.overlay.opaque": "y"}
+	ops := &xattrFS{refuse: map[string]error{
+		"user.unsupported": syscall.ENOTSUP,
+		"trusted.other":    syscall.EOPNOTSUPP,
+	}}
+	applyPlain(t, root, ops, f, d)
+	want := []xattrCall{{filepath.Join(root, "etc/f"), "user.note", []byte("n")}}
+	if !reflect.DeepEqual(ops.xattrs, want) {
+		t.Errorf("xattrs = %v, want %v", ops.xattrs, want)
+	}
+
+	bad := fileEnt("g", "g", 0o644)
+	bad.hdr.PAXRecords = map[string]string{"SCHILY.xattr.user.big": "b"}
+	failing := &xattrFS{refuse: map[string]error{"user.big": syscall.E2BIG}}
+	if err := ApplyLayer(t.TempDir(), bytes.NewReader(tarOf(t, bad)), mediaTypeOCILayer, failing); err == nil {
+		t.Error("an xattr error other than not-supported was ignored")
 	}
 }
