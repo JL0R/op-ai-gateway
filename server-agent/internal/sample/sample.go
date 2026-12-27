@@ -219,6 +219,9 @@ type WorkloadCaps struct {
 	// HostCPUBusyNanos is the host's cumulative busy CPU time, the
 	// denominator of the per-container energy share. 0 = no reading.
 	HostCPUBusyNanos uint64 `json:"host_cpu_busy_nanos,omitempty"`
+	// RequireVM is the local policy "containers only run in VMs"
+	// (workload_require_vm).
+	RequireVM bool `json:"require_vm,omitempty"`
 }
 
 // WorkloadContainerStatus is one workload container as the agent runs it.

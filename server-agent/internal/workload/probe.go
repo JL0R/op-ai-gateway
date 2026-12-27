@@ -31,6 +31,15 @@ const (
 	ReasonKVMMissing           = "kvm_missing"
 	ReasonKVMNoAccess          = "kvm_no_access"
 	ReasonQEMUBinaryMissing    = "qemu_binary_missing"
+
+	// Reasons of the vm kind (qemu with the VM isolation runtime).
+	ReasonMachineUnsupported = "machine_unsupported"
+	ReasonVhostVsockMissing  = "vhost_vsock_missing"
+	ReasonVhostVsockNoAccess = "vhost_vsock_no_access"
+	ReasonVirtiofsdMissing   = "virtiofsd_missing"
+	ReasonPasstMissing       = "passt_missing"
+	ReasonGuestMissing       = "guest_missing"
+	ReasonGuestMismatch      = "guest_mismatch"
 )
 
 // cacheTTL is how long a probe result stays fresh.
@@ -49,8 +58,20 @@ type Options struct {
 	LookPath     func(string) (string, error)
 	// Version runs `<bin> --version` with a timeout and returns its output.
 	Version func(ctx context.Context, bin string) (string, error)
-	Now     func() time.Time
+	// Run runs `<bin> <args...>` with a timeout and returns its stdout.
+	Run func(ctx context.Context, bin string, args ...string) (string, error)
+	// GuestCheck reports why the guest bundle is unusable: "" = usable, else
+	// a reason code. Nil means no bundle (guest_missing).
+	GuestCheck func(ctx context.Context) string
+	// RequireVM reports the local "containers only in VMs" policy in the caps.
+	RequireVM bool
+	Now       func() time.Time
 }
+
+// VMHost holds the tools the probe resolved for the vm kind. Arch is the
+// QEMU/kernel vocabulary (x86_64 or aarch64); it selects machine and console.
+// The guest bundle uses GOARCH (amd64/arm64) instead.
+type VMHost struct{ QEMU, Virtiofsd, Passt, Machine, Arch string }
 
 // Prober computes and caches the workload capabilities.
 type Prober struct {
@@ -58,6 +79,7 @@ type Prober struct {
 
 	mu   sync.Mutex
 	caps *sample.WorkloadCaps
+	host VMHost
 	at   time.Time
 	have bool
 	busy bool
@@ -86,6 +108,9 @@ func New(o Options) *Prober {
 	if o.Version == nil {
 		o.Version = runVersion
 	}
+	if o.Run == nil {
+		o.Run = runCommand
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
@@ -93,9 +118,13 @@ func New(o Options) *Prober {
 }
 
 func runVersion(ctx context.Context, bin string) (string, error) {
+	return runCommand(ctx, bin, "--version")
+}
+
+func runCommand(ctx context.Context, bin string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--version")
+	cmd := exec.CommandContext(ctx, bin, args...)
 	// A child that keeps stdout open past the kill must not outlive the
 	// timeout: Wait gives up on the pipe after WaitDelay.
 	cmd.WaitDelay = time.Second
@@ -113,11 +142,11 @@ func (p *Prober) Caps(ctx context.Context) *sample.WorkloadCaps {
 	p.mu.Lock()
 	if !p.have {
 		p.mu.Unlock()
-		caps := p.probe(ctx)
+		caps, host := p.probe(ctx)
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if !p.have {
-			p.caps, p.at, p.have = caps, p.o.Now(), true
+			p.caps, p.host, p.at, p.have = caps, host, p.o.Now(), true
 		}
 		return p.caps
 	}
@@ -130,13 +159,26 @@ func (p *Prober) Caps(ctx context.Context) *sample.WorkloadCaps {
 }
 
 func (p *Prober) refresh() {
-	caps := p.probe(context.Background())
+	caps, host := p.probe(context.Background())
 	p.mu.Lock()
-	p.caps, p.at, p.busy = caps, p.o.Now(), false
+	p.caps, p.host, p.at, p.busy = caps, host, p.o.Now(), false
 	p.mu.Unlock()
 }
 
-func (p *Prober) probe(ctx context.Context) *sample.WorkloadCaps {
+// VMHost returns the cached probe's resolved tools and the QEMU kind reason:
+// "" when the vm kind is usable, not_allowed without the opt-in.
+func (p *Prober) VMHost(ctx context.Context) (VMHost, string) {
+	caps := p.Caps(ctx)
+	if caps == nil || caps.QEMU == nil {
+		return VMHost{}, ReasonNotAllowed
+	}
+	p.mu.Lock()
+	host := p.host
+	p.mu.Unlock()
+	return host, caps.QEMU.Reason
+}
+
+func (p *Prober) probe(ctx context.Context) (*sample.WorkloadCaps, VMHost) {
 	notAllowed := func() *sample.WorkloadKindCaps {
 		return &sample.WorkloadKindCaps{Reason: ReasonNotAllowed}
 	}
@@ -147,10 +189,12 @@ func (p *Prober) probe(ctx context.Context) *sample.WorkloadCaps {
 	if p.o.AllowDocker {
 		c.Docker = p.probeDocker(ctx)
 	}
+	var host VMHost
 	if p.o.AllowQEMU {
-		c.QEMU = p.probeQEMU(ctx)
+		c.QEMU, host = p.probeQEMU(ctx)
 	}
-	return c
+	c.RequireVM = p.o.RequireVM
+	return c, host
 }
 
 // ResolveDockerSocket returns the socket path: the setting, else a unix://
