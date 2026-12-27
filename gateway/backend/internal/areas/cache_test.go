@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -103,20 +104,28 @@ func staleTreeEnv(t *testing.T, writable bool) (*testEnv, *Client, *Client) {
 	env := newTestEnv(t)
 	a, b := env.client(writable), env.client(true)
 	ctx := context.Background()
+	streams := env.fake.streamCount()
 	mustWrite(t, b, "/a.txt", []byte("a"), WriteOptions{})
 	env.fake.mute(true)
-	streams := env.fake.streamCount()
 	if _, err := a.Stat(ctx, testAreaID, "/a.txt"); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, "a's subscription", func() bool { return env.fake.streamCount() > streams })
+	// b subscribed with its write, a with its Stat. Wait for both streams:
+	// each subscription reads the journal before it streams, and a read that
+	// came after a test's holdJournalReads would take the hold meant for a's
+	// reads.
+	waitUntil(t, "both subscriptions", func() bool { return env.fake.streamCount() >= streams+2 })
 	env.clock.Advance(46 * time.Second)
 	return env, a, b
 }
 
 // holdJournalReads makes the next journal read wait for the returned
-// release; the channel it also returns closes when that read is held.
-func holdJournalReads(env *testEnv) (held <-chan struct{}, release func()) {
+// release; the channel it also returns closes when that read is held. The
+// release also runs at cleanup, before the fake store closes: a test that
+// fails while the read is held would otherwise leave the server's Close
+// waiting for that request until the package times out.
+func holdJournalReads(t *testing.T, env *testEnv) (held <-chan struct{}, release func()) {
+	t.Helper()
 	h, r := make(chan struct{}), make(chan struct{})
 	var first atomic.Bool
 	env.fake.setAfterRead(func() {
@@ -125,7 +134,10 @@ func holdJournalReads(env *testEnv) (held <-chan struct{}, release func()) {
 			<-r
 		}
 	})
-	return h, func() { close(r) }
+	var once sync.Once
+	release = func() { once.Do(func() { close(r) }) }
+	t.Cleanup(release)
+	return h, release
 }
 
 // waitForRefreshWaiters waits until n goroutines are blocked in a select
@@ -169,7 +181,7 @@ func statBurst(a *Client, n int) []error {
 // the tree current.
 func TestStaleTreeRefreshSingleFlight(t *testing.T) {
 	env, a, _ := staleTreeEnv(t, false)
-	held, release := holdJournalReads(env)
+	held, release := holdJournalReads(t, env)
 	before := env.fake.journalReadCount()
 	const n = 8
 	res := make(chan []error)
@@ -193,7 +205,7 @@ func TestStaleTreeRefreshSingleFlight(t *testing.T) {
 func TestStaleTreeRefreshFailureShared(t *testing.T) {
 	env, a, _ := staleTreeEnv(t, false)
 	env.fake.failJournalReads(true)
-	held, release := holdJournalReads(env)
+	held, release := holdJournalReads(t, env)
 	before := env.fake.journalReadCount()
 	const n = 8
 	res := make(chan []error)
@@ -221,7 +233,7 @@ func TestRefreshAfterAppendNotShared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	held, release := holdJournalReads(env)
+	held, release := holdJournalReads(t, env)
 	first := make(chan error, 1)
 	go func() { first <- st.refresh(ctx) }()
 	<-held // its page was taken before the append below
@@ -255,7 +267,7 @@ func TestStaleTreeFreshenedWhileQueuedSkipsSharedFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.fake.failJournalReads(true)
-	held, release := holdJournalReads(env)
+	held, release := holdJournalReads(t, env)
 	first := make(chan error, 1)
 	go func() { first <- st.refreshIfStale(ctx) }()
 	<-held
@@ -282,7 +294,7 @@ func TestRefreshEndedByCallerCtxNotShared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	held, release := holdJournalReads(env)
+	held, release := holdJournalReads(t, env)
 	defer release()
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
