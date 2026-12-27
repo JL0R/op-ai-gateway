@@ -5132,7 +5132,9 @@ const de = {
     'Verschlüsselte Dateibereiche für den Portal-Chat auf Storage-Servern. Nur wirksam, solange Storage aktiv ist; vorhandene Bereiche bleiben beim Ausschalten erhalten.',
   filesDefaultServerLabel: 'Standard-Storage-Server',
   filesDefaultServerNote:
-    'Hier werden neue Bereiche angelegt. Zur Auswahl stehen nur Storage-Server mit „Für Dateien erlaubt“.',
+    'Hier werden neue Bereiche angelegt. Zur Auswahl stehen nur Storage-Server mit „Für Dateien erlaubt“, deren Agent die Funktion area_store meldet (storage_areas_dir in der Agent-Konfiguration gesetzt).',
+  filesDefaultServerIneligible:
+    'Der gespeicherte Standard-Storage-Server kann keine Dateibereiche aufnehmen (unbekannt, nicht für Dateien erlaubt oder sein Agent meldet area_store nicht). Neue Bereiche lassen sich erst anlegen, wenn ein anderer Server gewählt ist.',
   filesDefaultServerNone: 'Keiner',
   filesSaveLabel: 'Dateieinstellungen speichern',
   filesQuotaLabel: 'Kontingent in GiB',
@@ -5210,14 +5212,18 @@ const de = {
   serverFilesAllowedLabel: 'Für Dateien erlaubt',
   serverFilesAllowedHelp:
     'Dieser Storage-Server darf verschlüsselte Dateibereiche halten. Abwählen geht nur, solange er keinen Bereich hält.',
+  serverFilesAllowedNeedsAreaStore:
+    'Der Agent dieses Servers meldet die Funktion area_store nicht: storage_areas_dir ist nicht konfiguriert, der Agent ist älter als 0.40.0 oder hat seit dem Gateway-Start keine Telemetrie gesendet.',
   portalChatsNeverRecorded: 'Portal-Chats werden nie aufgezeichnet.',
   errorFilesModuleDisabled: 'Dateibereiche sind ausgeschaltet',
   errorFilesKeyRequired:
     'Dateibereiche brauchen einen Capture-Schlüssel und einen dauerhaften Speicher',
   errorFilesServerInUse:
     'Der Storage-Server hält noch Dateibereiche und kann nicht für Dateien gesperrt werden',
+  errorFilesServerLacksAreaStore:
+    'Der Agent des Servers meldet area_store nicht (storage_areas_dir nicht konfiguriert, Agent älter als 0.40.0 oder seit dem Gateway-Start keine Telemetrie)',
   errorFilesDefaultServerNotAllowed:
-    'Der Standard-Storage-Server muss ein Storage-Server sein, der für Dateien erlaubt ist',
+    'Der Standard-Storage-Server muss ein Storage-Server sein, der für Dateien erlaubt ist und dessen Agent area_store meldet',
   errorFilesQuotaInvalid: 'Das Kontingent muss eine ganze Zahl ab 0 sein',
   errorFilesNotFound: 'Dateibereich nicht gefunden',
   errorFilesExists: 'Der Name ist schon vergeben',
@@ -11895,7 +11901,9 @@ const en: PortalMessages = {
     'Encrypted file areas for the portal chat on storage servers. Only takes effect while storage is enabled; existing areas are kept when it is switched off.',
   filesDefaultServerLabel: 'Default storage server',
   filesDefaultServerNote:
-    'New areas are created here. Only storage servers marked "Allowed for files" are offered.',
+    'New areas are created here. Only storage servers marked "Allowed for files" whose agent declares area_store (storage_areas_dir set in the agent config) are offered.',
+  filesDefaultServerIneligible:
+    'The stored default storage server cannot hold file areas (unknown, not allowed for files, or its agent does not declare area_store). New areas cannot be created until another server is chosen.',
   filesDefaultServerNone: 'None',
   filesSaveLabel: 'Save file settings',
   filesQuotaLabel: 'Quota in GiB',
@@ -11972,13 +11980,17 @@ const en: PortalMessages = {
   serverFilesAllowedLabel: 'Allowed for files',
   serverFilesAllowedHelp:
     'This storage server may hold encrypted file areas. It can only be switched off while the server holds no area.',
+  serverFilesAllowedNeedsAreaStore:
+    "This server's agent does not declare area_store: storage_areas_dir is not configured, the agent is older than 0.40.0, or it has sent no telemetry since the gateway started.",
   portalChatsNeverRecorded: 'Portal chats are never recorded.',
   errorFilesModuleDisabled: 'File areas are switched off',
   errorFilesKeyRequired: 'File areas need a capture key and a persistent store',
   errorFilesServerInUse:
     'The storage server still holds file areas and cannot be blocked for files',
+  errorFilesServerLacksAreaStore:
+    "The server's agent does not declare area_store (storage_areas_dir not configured, an agent older than 0.40.0, or no telemetry since the gateway started)",
   errorFilesDefaultServerNotAllowed:
-    'The default storage server must be a storage server that is allowed for files',
+    'The default storage server must be a storage server that is allowed for files and whose agent declares area_store',
   errorFilesQuotaInvalid: 'The quota must be a whole number from 0',
   errorFilesNotFound: 'File area not found',
   errorFilesExists: 'The name is already taken',

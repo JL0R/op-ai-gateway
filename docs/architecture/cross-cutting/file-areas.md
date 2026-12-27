@@ -437,7 +437,8 @@ nothing is ever lost.
 | `files.quota_exceeded` | 507 | the area's quota is used up; reads keep working |
 | `files.storage_unavailable` | 503 | the storage server cannot serve the area now |
 | `files.module_disabled`, `files.key_required`, `files.no_storage_server`, `files.server_in_use` | 409 | the module is off; no capture key or a volatile store; no eligible default server; the server still holds areas |
-| `files.default_server_not_allowed`, `files.quota_invalid` | 400 | a settings value that is refused ([§9](#9-the-module-switch)) |
+| `files.server_lacks_area_store` | 409 | ticking **files allowed** on a server whose agent does not declare `area_store` ([§8](#8-placement-quotas-and-the-admin-view)) |
+| `files.default_server_not_allowed`, `files.quota_invalid` | 400 | a settings value that is refused ([§8](#8-placement-quotas-and-the-admin-view), [§9](#9-the-module-switch)) |
 | `chat_groups.not_found`, `chat_groups.chat_not_found` | 404 | not the caller's, or unknown |
 | `chat_groups.name_taken` | 409 | the user already has a group of this name |
 | `chat_groups.name_invalid` | 400 | not 1 to 80 characters without control characters |
@@ -553,10 +554,31 @@ and counts only, never a name or a path, and the area stays due for the next pas
 **Placement.** New areas go to the **default storage server** (`files_default_storage_server`). The setting can
 dangle after an opt-out, a role removal or a delete, so every use re-checks it (`placementServer`): the server
 exists, has the storage role, has `files_allowed`, and its agent declares `area_store`; otherwise
-`409 files.no_storage_server`. Saving the settings checks the default (it exists, has the storage role and
-`files_allowed`; `400 files.default_server_not_allowed`) only when the default changes or files is being
-switched on, so a default that dangles never blocks switching files off or changing the quota. A server is
-eligible only after an admin ticks **files allowed** on it (`ai_servers.files_allowed`, storage servers only).
+`409 files.no_storage_server`. Saving the settings checks the default against the same four conditions
+(`400 files.default_server_not_allowed`) only when the default changes or files is being switched on, so a
+default that dangles never blocks switching files off or changing the quota. A server is eligible only after an
+admin ticks **files allowed** on it (`ai_servers.files_allowed`, storage servers only).
+
+**Eligibility needs `area_store` now.** Every `area_store` check is strict: it counts only an agent that
+*currently* declares the feature (it declares it only with `storage_areas_dir` configured,
+[§4](#4-the-on-disk-store), since ServerAgent 0.40.0). The gateway keeps an agent's last declared set until
+the gateway restarts (a disconnect does not clear it); the declaration is not known only after a gateway restart
+before the agent's first sample, or after a sample whose capabilities could not be read, and an unknown
+declaration counts as not declaring it. It is known again with the agent's next readable sample. Ticking **files allowed** (`files_allowed` false to true in
+`PATCH /api/portal/servers/{id}`) on a server whose agent does not declare `area_store` is refused with
+`409 files.server_lacks_area_store` (the message names the causes: `storage_areas_dir` not configured, an agent
+older than 0.40.0, or no telemetry since the gateway started), so the setting cannot promise a server that
+refuses every new area.
+Unticking is unchanged (`files.server_in_use` while it holds areas), and sending `true` for a server that is
+already allowed is no change and is not refused, so an agent that lost the feature later does not block
+unrelated edits of the server. Every server DTO carries `files_area_store` (whether it is a storage server whose
+agent currently declares `area_store`; false for a server without the storage role and for an unknown
+declaration) so the portal can show the state: the server form disables the
+unticked **files allowed** checkbox with a caption naming `storage_areas_dir` (an already ticked one stays usable
+so it can be unticked), and the files settings offer as the default only servers with `files_allowed` and
+`files_area_store`, with a warning when the stored default is not eligible (unknown, opted out, or its agent
+without `area_store`): new areas cannot be created until another server is chosen. The warning joins the
+select's accessible description while it is shown.
 
 **Moving an area to another storage server is not in phase 1.** Because of that, a server that holds areas
 (live or soft-deleted) refuses to be opted out of files, to lose its storage role, or to be deleted:
@@ -731,7 +753,10 @@ recorded on a change is the session's display name for a portal session or chat 
 **Tool errors.** The codes the tools add to [§6](#6-compare-and-swap-and-conflict-copies) are `files.invalid_pattern`
 (an unusable regular expression), `files.binary`, `files.too_large`, `files.cross_root` and `invalid_arguments`;
 the module-off and no-storage-server refusals (`files.module_disabled`, `files.no_storage_server`) are tool errors
-the model can read, not HTTP errors. A tool round is never captured (portal chats are not,
+the model can read, not HTTP errors. The file panel answers the same refusals as `409` with that code and the
+refusal's own message, which the model also reads as the tool error's detail: for the default placement "the
+default storage server is not set or cannot hold file areas now (it needs the storage role, files allowed and an
+agent that declares area_store)", for a project the project's storage server by name. A tool round is never captured (portal chats are not,
 [§11](#11-captures)).
 
 ## 13. The file panel

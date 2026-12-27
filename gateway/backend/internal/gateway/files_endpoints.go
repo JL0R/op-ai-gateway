@@ -210,7 +210,8 @@ func (c *filePanelCall) invalid(msg string) {
 }
 
 // fail answers err: the area client's and the file tools' refusals with their
-// mapped statuses, everything else as the generic files failure.
+// mapped statuses (a files.Refuse with its own code and detail), everything
+// else as the generic files failure.
 func (c *filePanelCall) fail(err error) {
 	var pe *files.PathError
 	if errors.As(err, &pe) && !errors.Is(err, files.ErrEditAmbiguous) && !errors.Is(err, files.ErrEditNoMatch) {
@@ -224,8 +225,8 @@ func (c *filePanelCall) fail(err error) {
 			return
 		}
 	}
-	if code, ok := files.RefusedCode(err); ok {
-		writeJSON(c.w, http.StatusConflict, apierror.Response(code, "the files module is not available", ""))
+	if code, detail, ok := files.RefusedDetail(err); ok {
+		writeJSON(c.w, http.StatusConflict, apierror.Response(code, detail, ""))
 		return
 	}
 	writeFilesError(c.w, err)

@@ -3855,11 +3855,12 @@ describe('ServerList managed_runtime_only control', () => {
   });
 
   describe('files_allowed checkbox', () => {
-    const storageServer = (allowed: boolean): PortalServer =>
+    const storageServer = (allowed: boolean, areaStore = true): PortalServer =>
       ({
         ...makeServer('srv-f', 'healthy'),
         roles: ['storage'],
         files_allowed: allowed,
+        files_area_store: areaStore,
       }) as PortalServer;
 
     it('is not shown for a server without the storage role', async () => {
@@ -3897,6 +3898,66 @@ describe('ServerList managed_runtime_only control', () => {
         (updateServer.mock.calls as unknown as [string, UpdateServerRequest][])[0][1].files_allowed,
       ).toBe(false);
       expect(await screen.findByText(new RegExp(t.errorFilesServerInUse))).toBeInTheDocument();
+    });
+
+    it('opting in a server whose agent declares area_store sends files_allowed: true', async () => {
+      const server = storageServer(false);
+      const updateServer = echoUpdate(server);
+      renderForm(managedApi({ updateServer }), [server]);
+      await openEditForm();
+      const box = screen.getByRole('checkbox', { name: t.serverFilesAllowedLabel });
+      expect(box).toBeEnabled();
+      expect(screen.queryByText(t.serverFilesAllowedNeedsAreaStore)).not.toBeInTheDocument();
+      fireEvent.click(box);
+      fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
+      await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
+      expect(
+        (updateServer.mock.calls as unknown as [string, UpdateServerRequest][])[0][1].files_allowed,
+      ).toBe(true);
+    });
+
+    it('is disabled with a caption while the agent does not declare area_store', async () => {
+      renderForm(managedApi(), [storageServer(false, false)]);
+      await openEditForm();
+      const box = screen.getByRole('checkbox', { name: t.serverFilesAllowedLabel });
+      expect(box).toBeDisabled();
+      expect(box).not.toBeChecked();
+      expect(screen.getByText(t.serverFilesAllowedNeedsAreaStore)).toBeInTheDocument();
+      expect(box).toHaveAccessibleDescription(
+        `${t.serverFilesAllowedHelp} ${t.serverFilesAllowedNeedsAreaStore}`,
+      );
+    });
+
+    it('stays usable when already allowed, so it can be unticked without area_store', async () => {
+      const server = storageServer(true, false);
+      const updateServer = echoUpdate(server);
+      renderForm(managedApi({ updateServer }), [server]);
+      await openEditForm();
+      const box = screen.getByRole('checkbox', { name: t.serverFilesAllowedLabel });
+      expect(box).toBeEnabled();
+      expect(box).toBeChecked();
+      fireEvent.click(box);
+      fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
+      await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
+      expect(
+        (updateServer.mock.calls as unknown as [string, UpdateServerRequest][])[0][1].files_allowed,
+      ).toBe(false);
+    });
+
+    it('shows the localized server_lacks_area_store refusal', async () => {
+      const server = storageServer(false);
+      const updateServer = vi.fn(async () => {
+        throw new PortalApiError(409, 'files.server_lacks_area_store', 'raw');
+      });
+      renderForm(managedApi({ updateServer }), [server]);
+      await openEditForm();
+      fireEvent.click(screen.getByRole('checkbox', { name: t.serverFilesAllowedLabel }));
+      fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
+      await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
+      // The message carries parentheses and dots, so match it as a substring.
+      expect(
+        await screen.findByText((content) => content.includes(t.errorFilesServerLacksAreaStore)),
+      ).toBeInTheDocument();
     });
   });
 });
