@@ -730,12 +730,23 @@ Operational notes (encoded in `sonar-project.properties` comments):
   26.8 with SonarScanner CLI 8.4).
   `sonar.scm.exclusions.disabled=true` keeps the analysis from silently reporting
   "0 non excluded files".
-- **JS/TS bridge memory**: `sonar.javascript.node.maxspace=2048` caps the
-  scanner's embedded Node analyzer. Do **not** raise it without raising
+- **JS/TS bridge memory**: `sonar.javascript.node.maxspace=4608` caps the
+  scanner's embedded Node analyzer (it peaks at about 3.4 GB on this repo,
+  measured 2026-12-27). Do **not** raise it without raising
   Docker's memory limit — an unbounded bridge balloons into the VM's OOM
   killer and the scan dies with `EXECUTION FAILURE` (which is otherwise safe
   to retry). A native scan is not bound by the VM, and can raise it for one
-  run: `SONAR_SCANNER_EXTRA_ARGS=-Dsonar.javascript.node.maxspace=4608`.
+  run: `SONAR_SCANNER_EXTRA_ARGS=-Dsonar.javascript.node.maxspace=6144`.
+- **The analyzed tsconfig is pinned**:
+  `sonar.typescript.tsconfigPaths=gateway/frontend/tsconfig.json`. Without
+  it SonarJS discovers every `tsconfig*.json` under the base directory,
+  ignoring `sonar.exclusions`, and builds a TypeScript program for each. From
+  the main checkout that includes the frontend copy in every nested worktree
+  (`.claude/worktrees/*`, `.worktrees/*`): 54 tsconfigs ran the bridge out of
+  heap even at 6336 MB. If the log shows `Found N tsconfig.json file(s)` with
+  N above 1, or the bridge reports it is out of memory, check the pin before
+  raising `maxspace`. A new TypeScript tree added to `sonar.sources` needs
+  its tsconfig added there.
 - **Go analysis memory**: the scanner's engine JVM needs about **4 GB of
   heap** for this repository's Go code. sonar-go converts and deserializes one
   package (directory) at a time, and `gateway/backend/internal/gateway` alone
