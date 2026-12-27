@@ -244,57 +244,69 @@ func removeStale(ctx context.Context, d backend, grace bool, s docker.ContainerS
 // may go on writing its volumes.
 func (r *Runtime) stuckDone(stuck []docker.ContainerSummary) {
 	if r.vmBackend() == nil {
-		if r.ctx.Err() == nil {
-			for _, s := range stuck {
-				if r.stuckWarned[s.ID] {
-					continue
-				}
-				if r.stuckWarned == nil {
-					r.stuckWarned = map[string]bool{}
-				}
-				r.stuckWarned[s.ID] = true
-				slog.Warn("workload: a stale container with volumes could be neither stopped nor killed; it may still write its volumes",
-					"container", s.ID, "entry", s.Labels[labelContainer], "definition", definitionOf(s.Labels[labelContainer]))
-			}
-		}
+		r.logStuck(stuck, false, "workload: a stale container with volumes could be neither stopped nor killed; it may still write its volumes")
 		stuck = nil
 	}
 	r.stuckStale = stuck
-	if r.ctx.Err() == nil {
-		for _, s := range stuck {
-			logf := slog.Debug
-			if !r.stuckWarned[s.ID] {
-				if r.stuckWarned == nil {
-					r.stuckWarned = map[string]bool{}
-				}
-				r.stuckWarned[s.ID] = true
-				logf = slog.Warn
-			}
-			logf("workload: a stale container with volumes could be neither stopped nor killed; vm entries with volumes wait until it is gone",
-				"container", s.ID, "entry", s.Labels[labelContainer], "definition", definitionOf(s.Labels[labelContainer]))
-		}
-	}
+	r.logStuck(stuck, true, "workload: a stale container with volumes could be neither stopped nor killed; vm entries with volumes wait until it is gone")
 	r.cancel(&r.stuckT)
 	if len(stuck) == 0 || r.ctx.Err() != nil {
 		return
 	}
-	r.stuckT = r.after(adoptRetryInterval, func() {
-		r.stuckT = nil
-		d, stuck := r.dockerBE, r.stuckStale
-		r.goDocker(func(ctx context.Context) func() {
-			var left []docker.ContainerSummary
-			for _, s := range stuck {
-				// The network stays: an entry of that id may use it by
-				// now, and its own start recreates it anyway.
-				if removeStale(ctx, d, true, s) == staleStuck {
-					left = append(left, s)
-				}
+	r.stuckT = r.after(adoptRetryInterval, r.retryStuck)
+}
+
+// logStuck logs msg for each stuck container: at warn level the first time
+// one is seen, and on a later sighting at debug level when debugAgain is
+// set (not at all otherwise). Nothing is logged, or recorded as warned,
+// once the runtime is closing.
+func (r *Runtime) logStuck(stuck []docker.ContainerSummary, debugAgain bool, msg string) {
+	if r.ctx.Err() != nil {
+		return
+	}
+	for _, s := range stuck {
+		logf := slog.Warn
+		if !r.markStuckWarned(s.ID) {
+			if !debugAgain {
+				continue
 			}
-			return func() {
-				r.stuckDone(left)
-				r.reconcileAll()
+			logf = slog.Debug
+		}
+		logf(msg, "container", s.ID, "entry", s.Labels[labelContainer], "definition", definitionOf(s.Labels[labelContainer]))
+	}
+}
+
+// markStuckWarned records the stuck container id as warned about and
+// reports whether it was not before.
+func (r *Runtime) markStuckWarned(id string) bool {
+	if r.stuckWarned[id] {
+		return false
+	}
+	if r.stuckWarned == nil {
+		r.stuckWarned = map[string]bool{}
+	}
+	r.stuckWarned[id] = true
+	return true
+}
+
+// retryStuck (the stuckT timer) tries once more to stop and remove the
+// stuck stale containers, then records the ones still left (stuckDone).
+func (r *Runtime) retryStuck() {
+	r.stuckT = nil
+	d, stuck := r.dockerBE, r.stuckStale
+	r.goDocker(func(ctx context.Context) func() {
+		var left []docker.ContainerSummary
+		for _, s := range stuck {
+			// The network stays: an entry of that id may use it by now,
+			// and its own start recreates it anyway.
+			if removeStale(ctx, d, true, s) == staleStuck {
+				left = append(left, s)
 			}
-		})
+		}
+		return func() {
+			r.stuckDone(left)
+			r.reconcileAll()
+		}
 	})
 }
 

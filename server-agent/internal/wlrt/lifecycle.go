@@ -558,49 +558,17 @@ type startJob struct {
 // the image between this start's pull and its create.
 func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 	id, network := job.id, job.network
-	for _, wait := range []<-chan struct{}{job.imageRemoval, job.imageGC, job.foreignSweep} {
-		if wait == nil {
-			continue
-		}
-		select {
-		case <-wait:
-		case <-ctx.Done():
-			return startResult{be: d, err: ctx.Err()}
-		}
+	if err := awaitBeforeStart(ctx, job); err != nil {
+		return startResult{be: d, err: err}
 	}
-	var foreign backend
-	if job.leftoverOn != nil {
-		if err := sweep(ctx, job.leftoverOn, id, network); err != nil {
-			if job.leftoverStrict {
-				return startResult{be: job.leftoverOn, err: err}
-			}
-			// Without volumes the leftover cannot share state with this
-			// run: the start goes on, and the leftover is swept later
-			// (sweepForeign). A vm entry never fails on Docker.
-			foreign = job.leftoverOn
-		}
-	}
-	if err := sweep(ctx, d, id, network); err != nil {
-		return startResult{be: d, err: err, foreign: foreign}
+	foreign, failedOn, err := sweepLeftovers(ctx, d, job)
+	if err != nil {
+		return startResult{be: failedOn, err: err, foreign: foreign}
 	}
 	res := startResult{be: d, foreign: foreign}
 	var mounts []docker.Mount
-	if job.areas != nil {
-		ia, err := job.areas(ctx)
-		if err != nil {
-			res.err = err
-			return res
-		}
-		res.areas, mounts = ia, ia.mounts
-		if job.mounts != nil {
-			mounts = job.mounts(mounts)
-		}
-	}
-	if job.policy != nil {
-		if err := job.policy(mounts); err != nil {
-			res.err = err
-			return res
-		}
+	if res.areas, mounts, res.err = openMounts(ctx, job); res.err != nil {
+		return res
 	}
 	cfg := BuildCreateConfig(job.spec, network, 0, mounts)
 	if job.volumes {
@@ -611,32 +579,15 @@ func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 		res.err = err
 		return res
 	}
-	dockerID, err := d.Create(ctx, network, cfg)
-	if docker.ReasonOf(err) == docker.ReasonNotFound {
-		job.progress(true)
-		if err := d.Pull(ctx, job.image, job.auth); err != nil {
-			res.err = err
-			return res
-		}
-		job.progress(false)
-		dockerID, err = d.Create(ctx, network, cfg)
-	}
+	dockerID, err := createOrPull(ctx, d, job, cfg)
 	if err != nil {
 		res.err = err
 		return res
 	}
 	res.dockerID = dockerID
-	if res.areas != nil {
-		res.areas.setContainer(d, dockerID)
-		if res.areas.hasVolumes() {
-			// The volumes take the image's numeric user before the start.
-			info, err := d.Inspect(ctx, dockerID)
-			if err != nil {
-				res.err = err
-				return res
-			}
-			res.areas.ownVolumes(info.User)
-		}
+	if err := bindAreas(ctx, d, res.areas, dockerID); err != nil {
+		res.err = err
+		return res
 	}
 	if job.stdio {
 		// Best effort: without it the follower attaches after the start.
@@ -657,6 +608,104 @@ func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 	}
 	res.info = info
 	return res
+}
+
+// awaitBeforeStart waits for the image removal, the vm image collection and
+// the foreign sweep in flight (each when set); err is ctx's once it ends
+// first.
+func awaitBeforeStart(ctx context.Context, job startJob) error {
+	for _, wait := range []<-chan struct{}{job.imageRemoval, job.imageGC, job.foreignSweep} {
+		if wait == nil {
+			continue
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// sweepLeftovers sweeps the leftovers of the job's id, first on the other
+// backend holding one (job.leftoverOn), then on d. A failed sweep on the
+// other backend fails the start only when leftoverStrict; otherwise that
+// backend is returned as foreign (swept later). On a failure, failedOn is
+// the backend the failing sweep ran on.
+func sweepLeftovers(ctx context.Context, d backend, job startJob) (foreign, failedOn backend, err error) {
+	if job.leftoverOn != nil {
+		if err := sweep(ctx, job.leftoverOn, job.id, job.network); err != nil {
+			if job.leftoverStrict {
+				return nil, job.leftoverOn, err
+			}
+			// Without volumes the leftover cannot share state with this
+			// run: the start goes on, and the leftover is swept later
+			// (sweepForeign). A vm entry never fails on Docker.
+			foreign = job.leftoverOn
+		}
+	}
+	if err := sweep(ctx, d, job.id, job.network); err != nil {
+		return foreign, d, err
+	}
+	return foreign, nil, nil
+}
+
+// openMounts opens the instance's areas (when any) and returns them with
+// their mounts (replaced by job.mounts when set), checked against the mount
+// policy (when set). The areas are returned even when the policy refuses
+// the mounts, so the caller still releases them.
+func openMounts(ctx context.Context, job startJob) (*instanceAreas, []docker.Mount, error) {
+	var ia *instanceAreas
+	var mounts []docker.Mount
+	if job.areas != nil {
+		var err error
+		if ia, err = job.areas(ctx); err != nil {
+			return nil, nil, err
+		}
+		mounts = ia.mounts
+		if job.mounts != nil {
+			mounts = job.mounts(mounts)
+		}
+	}
+	if job.policy != nil {
+		if err := job.policy(mounts); err != nil {
+			return ia, mounts, err
+		}
+	}
+	return ia, mounts, nil
+}
+
+// createOrPull creates the container; on a missing image it pulls the image
+// (reporting the pulling state through job.progress) and creates again.
+func createOrPull(ctx context.Context, d backend, job startJob, cfg docker.CreateConfig) (string, error) {
+	dockerID, err := d.Create(ctx, job.network, cfg)
+	if docker.ReasonOf(err) != docker.ReasonNotFound {
+		return dockerID, err
+	}
+	job.progress(true)
+	if err := d.Pull(ctx, job.image, job.auth); err != nil {
+		return "", err
+	}
+	job.progress(false)
+	return d.Create(ctx, job.network, cfg)
+}
+
+// bindAreas ties the areas (when any) to the created container; their
+// volumes then take the image's numeric user, before the start.
+func bindAreas(ctx context.Context, d backend, areas *instanceAreas, dockerID string) error {
+	if areas == nil {
+		return nil
+	}
+	areas.setContainer(d, dockerID)
+	if !areas.hasVolumes() {
+		return nil
+	}
+	info, err := d.Inspect(ctx, dockerID)
+	if err != nil {
+		return err
+	}
+	areas.ownVolumes(info.User)
+	return nil
 }
 
 // armForeignSweep retries the sweep of c's leftover on the backend c no
