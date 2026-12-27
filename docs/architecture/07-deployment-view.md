@@ -134,7 +134,7 @@ loopback peers; the gateway's access policy opens the port while the role is eff
 reports them with every sample ([Workload Servers §5](cross-cutting/workload-servers.md#5-the-agent-opt-ins-and-host-detection)).
 The **agent process itself** probes Docker and QEMU, so on Linux the operator
 adds the agent user (`op-agent`) to the `docker` group (Docker) and the `kvm` group (QEMU, plus a
-`qemu-system-<arch>` binary). **Membership of the `docker` group is root-equivalent on that host.**
+`qemu-system-<arch>` binary or, on RHEL-family hosts, `/usr/libexec/qemu-kvm`). **Membership of the `docker` group is root-equivalent on that host.**
 **Rootless Docker or Podman** is the safer option: run the daemon as the agent user and set
 `workload_docker_socket` to its socket; the sample then carries the `rootless` marker. The privileged helper
 described next is **not involved**: it starts no process and has no network. VM isolation needs more on the

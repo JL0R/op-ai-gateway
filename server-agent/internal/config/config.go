@@ -349,8 +349,13 @@ type Config struct {
 	// (rootfs images, blobs, per-instance run dirs). Default: "vm" next to
 	// the runtime cache file. Checked only with WorkloadAllowQEMU.
 	WorkloadVMDir string
+	// workloadVMDirDerived is set when Load derived WorkloadVMDir from the
+	// runtime cache path (the operator did not set workload_vm_dir), so its
+	// errors can say where the value came from.
+	workloadVMDirDerived bool
 	// WorkloadVMGuestDir is where the guest bundle (kernel, initramfs,
-	// op-guest) is installed.
+	// op-guest) is installed: an absolute path, checked only with
+	// WorkloadAllowQEMU.
 	WorkloadVMGuestDir string
 	// WorkloadVMScratchMB caps each instance's writable overlay (tmpfs), in
 	// MiB (default 512, minimum 16).
@@ -971,6 +976,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	cfg.ConfigFilesDir = resolvePathAgainstConfig(cfg.ConfigFilesDir, path)
 	if cfg.WorkloadVMDir == "" {
 		cfg.WorkloadVMDir = filepath.Join(filepath.Dir(cfg.RuntimeCachePath), DefaultWorkloadVMDirName)
+		cfg.workloadVMDirDerived = true
 	}
 	if cfg.WorkloadVMGuestDir == "" {
 		cfg.WorkloadVMGuestDir = DefaultWorkloadVMGuestDir
@@ -1974,11 +1980,18 @@ func (c Config) Validate() error {
 		return fmt.Errorf("workload_docker_memory_reserve_mb must not be negative, got %d", c.WorkloadDockerMemoryReserveMB)
 	}
 	if c.WorkloadAllowQEMU {
+		key, hint := "workload_vm_dir", ""
+		if c.workloadVMDirDerived {
+			key, hint = "workload_vm_dir (derived from runtime_cache)", ": set workload_vm_dir, or move runtime_cache"
+		}
 		if !filepath.IsAbs(c.WorkloadVMDir) {
-			return fmt.Errorf("workload_vm_dir must be an absolute path, got %q", c.WorkloadVMDir)
+			return fmt.Errorf("%s must be an absolute path, got %q%s", key, c.WorkloadVMDir, hint)
 		}
 		if len(c.WorkloadVMDir) > maxWorkloadVMDirBytes {
-			return fmt.Errorf("workload_vm_dir must be at most %d bytes, got %d", maxWorkloadVMDirBytes, len(c.WorkloadVMDir))
+			return fmt.Errorf("%s must be at most %d bytes, got %d%s", key, maxWorkloadVMDirBytes, len(c.WorkloadVMDir), hint)
+		}
+		if !filepath.IsAbs(c.WorkloadVMGuestDir) {
+			return fmt.Errorf("workload_vm_guest_dir must be an absolute path, got %q", c.WorkloadVMGuestDir)
 		}
 	}
 	// Zero is an unset Config literal (Load applies the defaults and refuses

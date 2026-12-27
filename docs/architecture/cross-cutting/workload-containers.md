@@ -1458,7 +1458,8 @@ reads ([§14.6](#146-stop-crash-agent-stop-and-the-startup-sweep)).
   `oom_killed` for a VM.
 - **Agent stop.** The agent stops its router, its owner goroutine and the area copies (up to 45 s, which
   stops the VMs that hold areas), then stops every remaining VM gracefully and in parallel, bounded at 24 s
-  (one stop at 10 s grace plus 5 s); what is still alive then is killed. Docker containers are left as
+  (the longest single stop at the agent's 10 s grace, 19 s, plus 5 s of margin); what is still alive then is
+  killed. Docker containers are left as
   before ([§3.6](#36-adoption)). The unit therefore needs `KillMode=mixed` and `TimeoutStopSec=90`
   ([Deployment §7.5](../07-deployment-view.md#75-server-agent-deployment)): systemd must signal only the
   agent and give it the time

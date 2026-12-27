@@ -113,6 +113,7 @@ export const workloadContainerReasonKeys: Record<string, MessageKey> = {
   vm_not_usable: 'workloadContainerReasonVmNotUsable',
   rootfs_prepare_failed: 'workloadContainerReasonRootfsPrepareFailed',
   guest_mismatch: 'workloadContainerReasonGuestMismatch',
+  start_failed: 'workloadContainerReasonStartFailed',
   volume_unpause_failed: 'workloadContainerReasonVolumeUnpauseFailed',
 };
 

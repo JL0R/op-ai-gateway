@@ -196,6 +196,17 @@ func (h *vmHarness) waitSig(t *testing.T, ev string) {
 	}
 }
 
+// noSig fails if any signal is sent within a short real-time window: the
+// "not yet" side of a timeout boundary on the fake clock.
+func (h *vmHarness) noSig(t *testing.T) {
+	t.Helper()
+	select {
+	case got := <-h.l.sigs:
+		t.Fatalf("signal %s sent before its timeout", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
 func goAsync(f func() error) <-chan error {
 	ch := make(chan error, 1)
 	go func() { ch <- f() }()
@@ -458,18 +469,24 @@ func TestStopOrderTermGraceQuitKill(t *testing.T) {
 	}
 	h.clk.Advance(time.Millisecond)
 	h.l.qmp.waitCmd(t, "quit")
+	// quitTimeout pinned: 1 ms short of it qemu is not killed, at it it is.
+	h.clk.Advance(quitTimeout - time.Millisecond)
+	h.noSig(t)
 	if qemu.killed() {
 		t.Fatal("qemu SIGKILLed before quitTimeout")
 	}
-	h.clk.Advance(quitTimeout)
+	h.clk.Advance(time.Millisecond)
 	h.waitSig(t, "qemu:killed")
 	h.waitSig(t, "passt:terminated")
 	h.waitSig(t, "virtiofsd:terminated")
+	// helperStopTimeout pinned the same way.
+	h.clk.Advance(helperStopTimeout - time.Millisecond)
+	h.noSig(t)
 	if passt.killed() || vfs.killed() {
 		t.Fatal("helpers SIGKILLed before helperStopTimeout")
 	}
 	assertNotReturned(t, ch)
-	h.clk.Advance(helperStopTimeout)
+	h.clk.Advance(time.Millisecond)
 	if err := waitErr(t, ch); err != nil {
 		t.Fatal(err)
 	}
@@ -668,6 +685,40 @@ func TestCloseAllKillsLeftoversOnCtxExpiry(t *testing.T) {
 		t.Fatal("CloseAll did not return after its ctx expired")
 	}
 	assertKilled(t, h.l.procs...)
+}
+
+// A Stop that never gets the instance (another operation holds it) gives up
+// on CloseAll's ctx; CloseAll then SIGKILLs what is still alive itself.
+func TestCloseAllKillsInstancesItCouldNotStop(t *testing.T) {
+	h := newVMHarness(t)
+	id := h.createStart(t, testSpec("ctr_a", Mount{Source: "/host/v", Target: "/data"}))
+	in := h.inst(t, id)
+	if err := in.lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer in.unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		h.b.CloseAll(ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("CloseAll returned while its Stop waited for the instance")
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(testWait):
+		t.Fatal("CloseAll did not return after its ctx expired")
+	}
+	for _, p := range h.l.procs {
+		if !p.killed() {
+			t.Errorf("%s (pid %d) not SIGKILLed", p.cmd.Path, p.pid)
+		}
+	}
 }
 
 func TestAgentStopActionIsStop(t *testing.T) {

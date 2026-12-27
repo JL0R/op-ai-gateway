@@ -132,3 +132,27 @@ func TestWorkloadVMSizesPositive(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkloadVMGuestDirMustBeAbsolute(t *testing.T) {
+	_, err := loadVM(t, `{`+vmBase+`,"workload_allow_qemu":true,"workload_vm_dir":"/srv/vm","workload_vm_guest_dir":"guest"}`, nil)
+	if err == nil || !strings.Contains(err.Error(), "workload_vm_guest_dir must be an absolute path") {
+		t.Fatalf("err = %v, want one naming workload_vm_guest_dir", err)
+	}
+	if _, err := loadVM(t, `{`+vmBase+`,"workload_vm_guest_dir":"guest"}`, nil); err != nil {
+		t.Fatalf("relative guest dir refused without allow_qemu: %v", err)
+	}
+}
+
+// A workload_vm_dir the agent derived from runtime_cache says so, since the
+// operator never set workload_vm_dir; an explicit one does not.
+func TestWorkloadVMDirDerivedErrorNamesRuntimeCache(t *testing.T) {
+	long := "/" + strings.Repeat("a", 79)
+	_, err := loadVM(t, `{`+vmBase+`,"workload_allow_qemu":true,"runtime_cache":"`+long+`/c.json"}`, nil)
+	if err == nil || !strings.Contains(err.Error(), "workload_vm_dir (derived from runtime_cache)") {
+		t.Fatalf("err = %v, want the derived note", err)
+	}
+	_, err = loadVM(t, `{`+vmBase+`,"workload_allow_qemu":true,"workload_vm_dir":"`+long+`"}`, nil)
+	if err == nil || strings.Contains(err.Error(), "derived") {
+		t.Fatalf("err = %v, want the plain error for an explicit dir", err)
+	}
+}

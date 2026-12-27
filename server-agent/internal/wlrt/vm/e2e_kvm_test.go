@@ -513,8 +513,11 @@ func TestKVMStdioWorkload(t *testing.T) {
 
 // TestKVMGuestCannotReachHostLoopback: a host listener on every address is
 // reached neither through the gateway address (passt --no-map-gw) nor
-// through 127.0.0.1 (the guest's own loopback); an outbound public address
-// is reachable when the host itself reaches it.
+// through the DNS forward address (passt forwards only DNS there). The
+// positive control, a dial to the workload's own port on the guest's
+// 127.0.0.1, must hold, so a failing dial means a refused path and not a
+// broken probe. An outbound public address is reachable when the host
+// itself reaches it.
 func TestKVMGuestCannotReachHostLoopback(t *testing.T) {
 	e := newE2E(t)
 	ln, err := net.Listen("tcp4", "0.0.0.0:0")
@@ -536,8 +539,9 @@ func TestKVMGuestCannotReachHostLoopback(t *testing.T) {
 	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
 
 	id := e.startHTTP("e2e-net", nil)
+	e.requireProbe(id, "dial", "127.0.0.1:"+strconv.Itoa(httpPort))
 	e.requireProbeFails(id, "dial", "10.0.2.2:"+port)
-	e.requireProbeFails(id, "dial", "127.0.0.1:"+port)
+	e.requireProbeFails(id, "dial", "10.0.2.3:"+port)
 	if n := accepted.Load(); n != 0 {
 		t.Fatalf("the host listener accepted %d connections from the guest", n)
 	}

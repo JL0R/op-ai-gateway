@@ -94,6 +94,11 @@ guest-bundle:
 # next to the <arch> dir, as make guest-bundle lays them out) through -ldflags
 # -X, as the agent build does. The user needs read-write access to /dev/kvm and
 # /dev/vhost-vsock. Without /dev/kvm every test skips; CI only compiles it.
+# Killing the test binary (Ctrl-C twice, a timeout kill, SIGKILL) skips its
+# cleanup: the qemu, virtiofsd and passt it started are not tied to its life
+# (no Pdeathsig) and keep running, and its temp dirs under $TMPDIR stay. Look
+# for them with `pgrep -af 'qemu-system|qemu-kvm|virtiofsd|passt'` and remove
+# them by hand.
 OP_VM_E2E_BUNDLE ?= .guest-bundle/$(shell go env GOARCH)
 test-vm-e2e:
 	bundle="$(abspath $(OP_VM_E2E_BUNDLE))" && arch="$$(basename "$$bundle")" && \

@@ -1239,6 +1239,8 @@ const de = {
   workloadContainerReasonRootfsPrepareFailed:
     'Das Root-Dateisystem für die VM ließ sich nicht aufbauen.',
   workloadContainerReasonGuestMismatch: 'Das Gast-Abbild passt nicht zur Version des Agents.',
+  workloadContainerReasonStartFailed:
+    'Ein VM-Vorgang ist fehlgeschlagen (der Gast lehnte den Start ab, ein Hilfsprozess startete nicht oder die Angaben sind ungültig); das Agent-Log nennt den Grund.',
   workloadContainerSyncFinalPushFailed: 'Abschließende Sicherung eines Volumes schlägt fehl',
   workloadContainerVolumeLeasedBy: (server: string) =>
     `Volume gehalten von ${server}, abschließende Sicherung ausstehend`,
@@ -8252,6 +8254,8 @@ const en: PortalMessages = {
   workloadContainerReasonVmNotUsable: 'The VM kind is not usable on the server.',
   workloadContainerReasonRootfsPrepareFailed: 'The root filesystem for the VM could not be built.',
   workloadContainerReasonGuestMismatch: "The guest image does not match the agent's version.",
+  workloadContainerReasonStartFailed:
+    'A VM operation failed (the guest refused the start, a helper did not start, or the spec is invalid); the agent log names the cause.',
   workloadContainerSyncFinalPushFailed: 'final push of a volume is failing',
   workloadContainerVolumeLeasedBy: (server: string) =>
     `volume held by ${server}, final push pending`,

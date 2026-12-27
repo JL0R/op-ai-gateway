@@ -552,6 +552,12 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     expect(screen.getByText(t.workloadContainerReasonRootfsPrepareFailed)).toBeInTheDocument();
   });
 
+  it('labels the start_failed reason of a VM operation', async () => {
+    renderView([makeContainer({ state: 'backoff', reason: 'start_failed' })]);
+    expect(await screen.findByText(t.workloadContainerReasonStartFailed)).toBeInTheDocument();
+    expect(screen.queryByText(t.workloadReasonUnknown('start_failed'))).not.toBeInTheDocument();
+  });
+
   it('shows the vCPU count for a VM definition with cpu_millis 1500 as 2', async () => {
     const api = renderView([]);
     fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
