@@ -257,3 +257,26 @@ func TestHostFromProberAddsBundlePaths(t *testing.T) {
 		t.Fatal("a missing bundle left the vm kind usable")
 	}
 }
+
+// TestHostFromBundleBrokenAfterProbe pins that a guest bundle that breaks
+// after the last (cached) probe reads the checker's reason, not a usable host
+// without a kernel.
+func TestHostFromBundleBrokenAfterProbe(t *testing.T) {
+	usable := func(context.Context) (workload.VMHost, string) {
+		return workload.VMHost{QEMU: "/usr/bin/qemu-system-x86_64"}, ""
+	}
+	missing := vmguest.NewChecker(t.TempDir(), "0.42.0", "amd64")
+	tools, reason := hostFrom(usable, missing)(context.Background())
+	if reason != workload.ReasonGuestMissing || tools.Kernel != "" {
+		t.Fatalf("broken bundle: tools %+v, reason %q; want guest_missing", tools, reason)
+	}
+	tools, reason = hostFrom(usable, nil)(context.Background())
+	if reason != workload.ReasonGuestMissing || tools.Kernel != "" {
+		t.Fatalf("nil checker: tools %+v, reason %q; want guest_missing", tools, reason)
+	}
+	// The probe's own reason wins when it has one.
+	unusable := func(context.Context) (workload.VMHost, string) { return workload.VMHost{}, workload.ReasonKVMMissing }
+	if _, reason := hostFrom(unusable, missing)(context.Background()); reason != workload.ReasonKVMMissing {
+		t.Fatalf("reason %q, want the probe's kvm_missing", reason)
+	}
+}

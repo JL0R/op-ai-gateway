@@ -61,6 +61,18 @@ type execState struct {
 	done    chan struct{}
 }
 
+// ErrExecNotFound marks a start whose executable is not in the image (or not
+// in its PATH): the guest's exec_not_found code.
+var ErrExecNotFound = errors.New("opguest: executable not found")
+
+// startCode is the stable code of a failed launch.
+func startCode(err error) string {
+	if errors.Is(err, ErrExecNotFound) {
+		return vmproto.CodeExecNotFound
+	}
+	return vmproto.CodeStartFailed
+}
+
 // codeError carries the stable code sent to the agent; err is the detail,
 // which goes to the guest console only.
 type codeError struct {
@@ -99,8 +111,9 @@ func (g *Guest) start(cc *ctrlConn, cfg vmproto.StartConfig) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if err := g.launchLocked(cfg); err != nil {
-		fmt.Fprintf(g.console, "op-guest: start_failed: %v\n", err)
-		g.replyLocked(cc, errMsg("start_failed"))
+		code := startCode(err)
+		fmt.Fprintf(g.console, "op-guest: %s: %v\n", code, err)
+		g.replyLocked(cc, errMsg(code))
 		return
 	}
 	g.replyLocked(cc, vmproto.Msg{Type: "started"})
@@ -113,28 +126,28 @@ func (g *Guest) resolve(cfg vmproto.StartConfig) error {
 	if g.setup != nil {
 		r, err := g.setup(cfg)
 		if err != nil {
-			return &codeError{"setup_failed", err}
+			return &codeError{vmproto.CodeSetupFailed, err}
 		}
 		root = r
 	}
 	img, err := imageEnv(root)
 	if err != nil {
-		return &codeError{"bad_image_config", err}
+		return &codeError{vmproto.CodeBadImageConfig, err}
 	}
 	cred, err := ResolveUser(root, cfg.User)
 	if err != nil {
-		return &codeError{"user_unknown", err}
+		return &codeError{vmproto.CodeUserUnknown, err}
 	}
 	home, err := homeDir(root, cred.UID)
 	if err != nil {
-		return &codeError{"user_unknown", err}
+		return &codeError{vmproto.CodeUserUnknown, err}
 	}
 	dir := cfg.WorkingDir
 	if dir == "" {
 		dir = "/"
 	}
 	if err := makeWorkdir(root, dir); err != nil {
-		return &codeError{"start_failed", err}
+		return &codeError{vmproto.CodeWorkdirMissing, err}
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -354,8 +367,9 @@ func (g *Guest) restart(cc *ctrlConn, grace time.Duration) {
 	defer g.mu.Unlock()
 	g.restarting = false
 	if err := g.launchLocked(cfg); err != nil {
-		fmt.Fprintf(g.console, "op-guest: start_failed: %v\n", err)
-		g.replyLocked(cc, errMsg("start_failed"))
+		code := startCode(err)
+		fmt.Fprintf(g.console, "op-guest: %s: %v\n", code, err)
+		g.replyLocked(cc, errMsg(code))
 		return
 	}
 	g.replyLocked(cc, vmproto.Msg{Type: "started"})

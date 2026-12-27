@@ -22,6 +22,17 @@ import (
 // A file and not a pipe: qemu must not die of EPIPE when the agent does.
 const qemuStderrFile = "qemu.stderr"
 
+// qemu.stderr is opened O_APPEND and checked every stderrCheckInterval while
+// qemu runs: guest behaviour can make qemu's device code report errors, so a
+// file over maxQEMUStderr is cut to its last keepQEMUStderr bytes behind
+// stderrTruncatedMarker.
+const (
+	maxQEMUStderr         = 1 << 20
+	keepQEMUStderr        = 64 << 10
+	stderrCheckInterval   = 10 * time.Second
+	stderrTruncatedMarker = "[agent: qemu.stderr truncated, older output dropped]\n"
+)
+
 var (
 	errStartTimedOut = errors.New("vm: start timed out")
 	errQEMUGone      = errors.New("vm: qemu exited")
@@ -460,7 +471,8 @@ func (b *Backend) launchAll(ctx context.Context, in *instance, r *vmRun, tools T
 		}
 		shares[i] = Share{Tag: fmt.Sprintf("m%d", i), Socket: sock}
 	}
-	stderr, err := os.OpenFile(filepath.Join(in.rd, qemuStderrFile), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	stderrPath := filepath.Join(in.rd, qemuStderrFile)
+	stderr, err := os.OpenFile(stderrPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -491,7 +503,49 @@ func (b *Backend) launchAll(ctx context.Context, in *instance, r *vmRun, tools T
 		b.mu.Unlock()
 		ctl.close()
 	}()
+	b.capStderr(stderrPath, qp.done)
 	return writeState(in.rd, st)
+}
+
+// capStderr keeps path below maxQEMUStderr until done closes.
+func (b *Backend) capStderr(path string, done <-chan struct{}) {
+	var check func()
+	check = func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		_ = capFile(path, maxQEMUStderr, keepQEMUStderr)
+		b.clk.AfterFunc(stderrCheckInterval, check)
+	}
+	b.clk.AfterFunc(stderrCheckInterval, check)
+}
+
+// capFile cuts the file at path to stderrTruncatedMarker plus its last keep
+// bytes once it is larger than limit. The writer must append (O_APPEND), so
+// its next write lands after the kept tail; a line it writes meanwhile may be
+// lost, which a diagnostics file can afford.
+func capFile(path string, limit, keep int64) error {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() <= limit {
+		return err
+	}
+	tail := make([]byte, min(keep, fi.Size()))
+	n, err := f.ReadAt(tail, fi.Size()-int64(len(tail)))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	_, err = f.Write(append([]byte(stderrTruncatedMarker), tail[:n]...))
+	return err
 }
 
 func (b *Backend) startHelper(ctx context.Context, in *instance, r *vmRun, c LaunchCmd, record func(*InstanceState, int)) (*vmProc, error) {
@@ -536,7 +590,7 @@ func (b *Backend) handshake(ctx context.Context, cancel context.CancelCauseFunc,
 		return err
 	}
 	disarm := armCancel(ctx, conn.SetReadDeadline)
-	err = b.awaitStarted(conn, r)
+	err = b.awaitStarted(conn, r, in)
 	if disarm() {
 		return ctx.Err()
 	}
@@ -559,9 +613,9 @@ func (b *Backend) handshake(ctx context.Context, cancel context.CancelCauseFunc,
 }
 
 // awaitStarted reads frames until the guest answers the start: started, or
-// an error (Error{start_failed}: the guest's code stays in the guest).
-// Other frames are handled as they would be after the start.
-func (b *Backend) awaitStarted(conn net.Conn, r *vmRun) error {
+// an error (Error{start_failed}; the guest's code goes to the agent log
+// only). Other frames are handled as they would be after the start.
+func (b *Backend) awaitStarted(conn net.Conn, r *vmRun, in *instance) error {
 	for {
 		m, err := readGuestMsg(conn)
 		switch {
@@ -571,6 +625,7 @@ func (b *Backend) awaitStarted(conn net.Conn, r *vmRun) error {
 		case m.Type == "started":
 			return nil
 		case m.Type == "error":
+			b.warn("workload: the VM guest refused the start", "instance", in.spec.RuntimeID, "vm", in.id, "code", guestCode(m))
 			return &Error{Reason: ReasonStartFailed}
 		default:
 			b.onGuestMsg(r, m)

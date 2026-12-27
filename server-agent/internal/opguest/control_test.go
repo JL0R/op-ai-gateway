@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"op-ai-server-agent/internal/vmproto"
 	"os"
@@ -443,7 +444,7 @@ func TestPrepareFailureSendsOnlyTheCode(t *testing.T) {
 	c := tg.hello(t)
 	send(t, c, vmproto.Msg{Type: "prepare", Prepare: &vmproto.PrepareConfig{}})
 	m := wantType(t, c, "error")
-	if *m.Error != (vmproto.Error{Code: "rootfs_prepare_failed"}) {
+	if *m.Error != (vmproto.Error{Code: "layer_invalid"}) {
 		t.Fatalf("error = %+v", m.Error)
 	}
 	if powered {
@@ -487,4 +488,25 @@ func writeFile(t *testing.T, root, name, body string) {
 func readReply(t *testing.T, br *bufio.Reader) error {
 	t.Helper()
 	return vmproto.ReadTargetReply(br)
+}
+
+// TestPrepareFailureCodes pins the finer prepare codes the agent logs: a full
+// rootfs, a malformed or escaping layer, and the fallback for the rest.
+func TestPrepareFailureCodes(t *testing.T) {
+	for want, err := range map[string]error{
+		"rootfs_no_space":       fmt.Errorf("opguest: layer 2: entry %q: %w", "x", &fs.PathError{Op: "write", Path: "/mnt/out/x", Err: syscall.ENOSPC}),
+		"layer_invalid":         fmt.Errorf("opguest: layer 0: %w", fmt.Errorf("%w: unsupported tar entry type", ErrLayerInvalid)),
+		"rootfs_prepare_failed": errors.New("mke2fs: exit status 1"),
+	} {
+		t.Run(want, func(t *testing.T) {
+			tg := startGuest(t, func(o *GuestOptions) {
+				o.prepare = func(vmproto.PrepareConfig) (int64, error) { return 0, err }
+			})
+			c := tg.hello(t)
+			send(t, c, vmproto.Msg{Type: "prepare", Prepare: &vmproto.PrepareConfig{}})
+			if m := wantType(t, c, "error"); m.Error.Code != want {
+				t.Fatalf("code = %q, want %q", m.Error.Code, want)
+			}
+		})
+	}
 }

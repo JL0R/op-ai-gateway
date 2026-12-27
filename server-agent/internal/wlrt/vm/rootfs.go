@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"net"
 	"op-ai-server-agent/internal/ocipull"
 	"op-ai-server-agent/internal/vmproto"
@@ -99,6 +100,8 @@ type rootfsCache struct {
 	runs   *runDirs
 	tools  func(ctx context.Context) (Tools, string)
 	clk    clock
+	// warn logs a warning (slog.Warn; tests record it).
+	warn func(msg string, args ...any)
 
 	mu sync.Mutex
 	// flights are the preparations in progress, by image digest.
@@ -130,7 +133,7 @@ func newRootfsCache(dir string, maxMB int, puller *ocipull.Puller, l Launcher, d
 	}
 	return &rootfsCache{
 		dir: dir, maxMB: maxMB, puller: puller, launch: l, dial: dial, cids: cids, runs: &runDirs{}, tools: tools, clk: clk,
-		flights: map[string]*prepFlight{},
+		flights: map[string]*prepFlight{}, warn: slog.Warn,
 	}
 }
 
@@ -509,8 +512,11 @@ func (r *prepRun) converse(ctx context.Context, img ocipull.Image) error {
 		return err
 	}
 	if m.Type != "prepared" {
-		// error{rootfs_prepare_failed}, enospc and the like, or a frame
-		// that does not belong here.
+		// The guest's error (rootfs_no_space, layer_invalid, …), or a
+		// frame that does not belong here.
+		if m.Type == "error" {
+			r.c.warn("workload: the VM guest could not prepare an image's rootfs", "image", img.Digest, "vm", r.id, "code", guestCode(m))
+		}
 		return prepFailed()
 	}
 	// The guest half-closed and powers off once this side is closed too.

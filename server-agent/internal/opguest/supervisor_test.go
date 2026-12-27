@@ -70,6 +70,13 @@ func TestStartFailures(t *testing.T) {
 		send(t, c, vmproto.Msg{Type: "start", Start: &vmproto.StartConfig{Argv: []string{"/bin/app"}}})
 		wantError(t, c, "start_failed")
 	})
+	t.Run("executable not found", func(t *testing.T) {
+		tg := startGuest(t, nil)
+		tg.starter.err = fmt.Errorf("%w: %q not found in PATH", ErrExecNotFound, "app")
+		c := tg.hello(t)
+		send(t, c, vmproto.Msg{Type: "start", Start: &vmproto.StartConfig{Argv: []string{"app"}}})
+		wantError(t, c, "exec_not_found")
+	})
 	t.Run("unknown user", func(t *testing.T) {
 		tg := startGuest(t, nil)
 		c := tg.hello(t)
@@ -269,7 +276,7 @@ func TestStartHomeAndWorkdir(t *testing.T) {
 		})
 		c := tg.hello(t)
 		send(t, c, vmproto.Msg{Type: "start", Start: &vmproto.StartConfig{Argv: []string{"/bin/app"}, WorkingDir: "/srv/app"}})
-		wantError(t, c, "start_failed")
+		wantError(t, c, "workdir_missing")
 		tg.starter.noneStarted(t)
 	})
 

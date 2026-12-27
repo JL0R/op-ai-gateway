@@ -1388,7 +1388,8 @@ needs with their dependencies: virtio PCI, block and net, the vsock transport, v
 ### 14.5 Starting an instance
 
 An instance has the id `vm-<random>` and a run directory `<workload_vm_dir>/run/<vm id>` holding
-`instance.json` and QEMU's stderr (`qemu.stderr`, truncated per boot); its sockets live under
+`instance.json` and QEMU's stderr (`qemu.stderr`, truncated per boot and, while QEMU runs, cut to its last
+64 KiB whenever it passes 1 MiB); its sockets live under
 `<workload_vm_dir>/sock/<cid>/` (`qmp.sock`, `net.sock`, `fs<i>.sock`, `passt.pid`). `workload_vm_dir` must
 be an absolute path of at most 64 bytes (a unix socket path is limited); by default it is `vm` next to the
 runtime cache.
@@ -1490,6 +1491,10 @@ write the volume while the new one starts.
 
 ### 14.11 Reason codes
 
+The guest's own codes stay on the agent: the agent logs them at warning level with the instance (a code it
+does not know reads `unrecognised`), and the gateway sees only `rootfs_prepare_failed` or `start_failed`, as it
+sees only `image_pull_failed` for a failed pull. No guest text reaches the agent log or the gateway.
+
 | Code | Where | Meaning |
 |---|---|---|
 | `unsupported_os`, `kvm_missing`, `kvm_no_access`, `qemu_binary_missing`, `machine_unsupported`, `vhost_vsock_missing`, `vhost_vsock_no_access`, `virtiofsd_missing`, `passt_missing`, `guest_missing`, `guest_mismatch` | kind probe; a VM entry's `stopped` | The host cannot run VMs ([Workload Servers §5.3](workload-servers.md#53-detection)) |
@@ -1497,10 +1502,12 @@ write the volume while the new one starts.
 | `vm_not_enabled` | `not_permitted` | A VM entry on an agent without a VM backend (`workload_allow_qemu` off, not Linux, or the backend could not be built) |
 | `vm_not_usable` | `stopped` | The VM startup sweep failed and the entry has volumes |
 | `image_pull_failed`, `image_digest_required` | `backoff` | The OCI pull failed (the agent log has the pull's own code) |
-| `rootfs_prepare_failed` | `backoff` | The preparation VM failed or ran out of its 6 minutes (an image larger than `workload_vm_rootfs_max_mb`, a broken layer) |
+| `rootfs_prepare_failed` | `backoff` | The preparation VM failed or ran out of its 6 minutes (an image larger than `workload_vm_rootfs_max_mb`, a broken layer); the agent log names the guest's own code |
 | `start_timeout` | `backoff` | The guest did not report `started` within 30 s, or readiness ran out |
 | `exited` | `backoff`, `crashed` | QEMU exited during the boot, or the workload exited |
-| `start_failed` | `backoff` | Any other failure of a VM operation (the guest refused the start config, a helper did not start, an invalid spec) |
+| `start_failed` | `backoff` | Any other failure of a VM operation (the guest refused the start config, a helper did not start, an invalid spec); for a guest refusal the agent log names the guest's own code |
+| `rootfs_no_space`, `layer_invalid` | agent log only | The guest's code for a failed preparation: the rootfs image is full (raise `workload_vm_rootfs_max_mb`), or a layer is malformed or names a path outside the root |
+| `user_unknown`, `workdir_missing`, `exec_not_found`, `bad_image_config`, `setup_failed` | agent log only | The guest's code for a refused start: the user or group is not in the image, the working directory cannot be created, the executable is not in the image or its `PATH`, the image config is unreadable, or the guest's mounts, network or hostname failed |
 | `not_found`, `not_running`, `dial_failed`, `attach_busy`, `exec_failed`, `qmp_failed`, `stats_unavailable`, `image_in_use`, `image_remove_failed` | internal | Answers of single operations; they surface as a failed request or a skipped reading, not as a state |
 
 ### 14.12 Prepared for surviving agent updates

@@ -7,6 +7,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -624,5 +625,37 @@ func TestApplyLayerXattrFiltering(t *testing.T) {
 	failing := &xattrFS{refuse: map[string]error{"user.big": syscall.E2BIG}}
 	if err := ApplyLayer(t.TempDir(), bytes.NewReader(tarOf(t, bad)), mediaTypeOCILayer, failing); err == nil {
 		t.Error("an xattr error other than not-supported was ignored")
+	}
+}
+
+// TestApplyLayerInvalidIsTyped pins that a malformed or escaping layer is
+// ErrLayerInvalid (the guest's layer_invalid code), so it is told apart from
+// a full rootfs or another I/O failure.
+func TestApplyLayerInvalidIsTyped(t *testing.T) {
+	raw := tarOf(t, fileEnt("a", "a", 0o644))
+	cases := map[string]struct {
+		data      []byte
+		mediaType string
+	}{
+		"media type":    {raw, "application/x-unknown"},
+		"bad gzip":      {raw, mediaTypeOCILayerGzip},
+		"truncated tar": {raw[:300], mediaTypeOCILayer},
+		"escape":        {tarOf(t, fileEnt("../x", "x", 0o644)), mediaTypeOCILayer},
+		"bad whiteout":  {tarOf(t, fileEnt(".wh.", "", 0o644)), mediaTypeOCILayer},
+		"entry type":    {tarOf(t, ent{hdr: tar.Header{Typeflag: 'Z', Name: "z"}}), mediaTypeOCILayer},
+		"root as file":  {tarOf(t, fileEnt(".", "x", 0o644)), mediaTypeOCILayer},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			outer := t.TempDir()
+			root := filepath.Join(outer, "root")
+			if err := os.Mkdir(root, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			err := ApplyLayer(root, bytes.NewReader(tc.data), tc.mediaType, &fakeFS{})
+			if !errors.Is(err, ErrLayerInvalid) {
+				t.Fatalf("err = %v, want ErrLayerInvalid", err)
+			}
+		})
 	}
 }

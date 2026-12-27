@@ -6,12 +6,14 @@ package opguest
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"op-ai-server-agent/internal/vmproto"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -312,7 +314,7 @@ func (g *Guest) runPrepare(cc *ctrlConn, cfg vmproto.PrepareConfig) {
 	n, err := g.prepare(cfg)
 	if err != nil {
 		fmt.Fprintf(g.console, "op-guest: prepare: %v\n", err)
-		g.reply(cc, errMsg("rootfs_prepare_failed"))
+		g.reply(cc, errMsg(prepareCode(err)))
 		return
 	}
 	g.mu.Lock()
@@ -321,6 +323,18 @@ func (g *Guest) runPrepare(cc *ctrlConn, cfg vmproto.PrepareConfig) {
 		g.q.push(outEntry{msg: vmproto.Msg{Type: "prepared", Prepared: &vmproto.Prepared{Bytes: n}}, to: cc, after: g.afterPrepared})
 		g.cond.Broadcast()
 	}
+}
+
+// prepareCode is the stable code of a failed preparation: a full rootfs
+// image, a malformed or escaping layer, or the fallback.
+func prepareCode(err error) string {
+	switch {
+	case errors.Is(err, syscall.ENOSPC):
+		return vmproto.CodeRootfsNoSpace
+	case errors.Is(err, ErrLayerInvalid), errors.Is(err, ErrEscape):
+		return vmproto.CodeLayerInvalid
+	}
+	return vmproto.CodeRootfsPrepareFailed
 }
 
 // outEntry is one queued frame: a reply for one connection (to set) or an

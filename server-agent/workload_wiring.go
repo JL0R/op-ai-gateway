@@ -121,18 +121,28 @@ func newVMBackend(cfg config.Config, prober *workload.Prober, checker *vmguest.C
 
 // hostFromProber is the vm backend's host lookup: the tools the workload
 // probe resolved, the verified guest bundle's kernel and initramfs paths, and
-// the vm kind's reason ("" = usable). The probe's reason already includes the
-// bundle check (its GuestCheck is the same checker's), so the paths are set
-// only when the bundle verifies; a nil checker yields no paths.
+// the vm kind's reason ("" = usable). The probe's reason includes the bundle
+// check (its GuestCheck is the same checker's), but it is cached for minutes:
+// a bundle that breaks after the last probe reads the checker's own reason
+// (guest_missing, guest_mismatch), never a boot without a kernel. A nil
+// checker yields no paths and guest_missing.
 func hostFromProber(p *workload.Prober, c *vmguest.Checker) func(ctx context.Context) (vm.Tools, string) {
+	if p == nil {
+		return func(context.Context) (vm.Tools, string) { return vm.Tools{}, workload.ReasonNotAllowed }
+	}
+	return hostFrom(p.VMHost, c)
+}
+
+func hostFrom(vmHost func(ctx context.Context) (workload.VMHost, string), c *vmguest.Checker) func(ctx context.Context) (vm.Tools, string) {
 	return func(ctx context.Context) (vm.Tools, string) {
-		if p == nil {
-			return vm.Tools{}, workload.ReasonNotAllowed
-		}
-		h, reason := p.VMHost(ctx)
+		h, reason := vmHost(ctx)
 		t := vm.Tools{QEMU: h.QEMU, Virtiofsd: h.Virtiofsd, Passt: h.Passt, Machine: h.Machine, Arch: h.Arch}
-		if b, r := c.Check(); r == "" {
+		b, r := c.Check()
+		switch {
+		case r == "":
 			t.Kernel, t.Initramfs = b.Kernel, b.Initramfs
+		case reason == "":
+			reason = r
 		}
 		return t, reason
 	}

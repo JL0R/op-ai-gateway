@@ -249,6 +249,11 @@ func (s *execStarter) Start(argv, env []string, dir string, cred Cred, stdio boo
 	pid, w, err := s.reaper.forkExec(path, argv, attr)
 	if err != nil {
 		closeAll(mine)
+		if errors.Is(err, syscall.ENOENT) {
+			// The working dir exists (resolve made it), so the program or
+			// its interpreter is what is missing.
+			err = fmt.Errorf("%w: %w", ErrExecNotFound, err)
+		}
 		return nil, err
 	}
 	p := &execProc{pid: pid, w: w}
@@ -290,7 +295,7 @@ func lookPathIn(root, file string, env []string) (string, error) {
 			return candidate, nil
 		}
 	}
-	return "", fmt.Errorf("%q not found in PATH", file)
+	return "", fmt.Errorf("%w: %q not in PATH", ErrExecNotFound, file)
 }
 
 type execProc struct {

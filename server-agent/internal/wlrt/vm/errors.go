@@ -3,7 +3,10 @@
 
 package vm
 
-import "errors"
+import (
+	"errors"
+	"op-ai-server-agent/internal/vmproto"
+)
 
 // Stable reason codes carried by *Error; never paths.
 const (
@@ -40,6 +43,16 @@ const (
 type Error struct{ Reason string }
 
 func (e *Error) Error() string { return "vm: " + e.Reason }
+
+// guestCode is the code of a guest's error frame for the agent log: one of
+// vmproto's guest failure codes, else "unrecognised", so no guest-chosen
+// text reaches the log.
+func guestCode(m vmproto.Msg) string {
+	if m.Error != nil && vmproto.IsGuestFailureCode(m.Error.Code) {
+		return m.Error.Code
+	}
+	return "unrecognised"
+}
 
 // reasonOf returns the reason of the first *Error in err's chain, or "".
 func reasonOf(err error) string {

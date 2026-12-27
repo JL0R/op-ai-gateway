@@ -167,6 +167,39 @@ type Error struct {
 	Code string `json:"code"`
 }
 
+// The guest's codes for a failed start or prepare. The agent logs them with
+// the instance; the gateway sees only start_failed or rootfs_prepare_failed.
+const (
+	CodeSetupFailed         = "setup_failed"     // mounts, network or hostname
+	CodeBadImageConfig      = "bad_image_config" // /.op/config.json unreadable
+	CodeUserUnknown         = "user_unknown"     // the user or group is not in the image
+	CodeWorkdirMissing      = "workdir_missing"  // the working dir cannot be created
+	CodeExecNotFound        = "exec_not_found"   // argv[0] is not in the image or PATH
+	CodeStartFailed         = "start_failed"     // any other start failure
+	CodeRootfsNoSpace       = "rootfs_no_space"  // the rootfs image is full
+	CodeLayerInvalid        = "layer_invalid"    // a layer is malformed or escapes the root
+	CodeRootfsPrepareFailed = "rootfs_prepare_failed"
+)
+
+var guestFailureCodes = []string{
+	CodeSetupFailed, CodeBadImageConfig, CodeUserUnknown, CodeWorkdirMissing, CodeExecNotFound,
+	CodeStartFailed, CodeRootfsNoSpace, CodeLayerInvalid, CodeRootfsPrepareFailed,
+}
+
+// GuestFailureCodes lists the guest's start and prepare failure codes.
+func GuestFailureCodes() []string { return append([]string(nil), guestFailureCodes...) }
+
+// IsGuestFailureCode reports whether code is one of GuestFailureCodes, so a
+// caller logs only codes it knows, never guest-chosen text.
+func IsGuestFailureCode(code string) bool {
+	for _, c := range guestFailureCodes {
+		if c == code {
+			return true
+		}
+	}
+	return false
+}
+
 // payloadRule names the payload field a message Type carries ("" = none)
 // and whether it may be absent.
 type payloadRule struct {
@@ -368,20 +401,12 @@ func ReadTarget(r *bufio.Reader) (Target, error) {
 	return Target{}, ErrBadTarget
 }
 
-func validReplyCode(code string) bool {
-	if code == "" || len(code) > maxReplyCode {
-		return false
-	}
-	for _, c := range code {
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
-			return false
-		}
-	}
-	return true
-}
+// validReplyCode is the error-code grammar ^[a-z_]{1,64}$, the gateway's
+// reason grammar too, so a reply code can be forwarded unchanged.
+func validReplyCode(code string) bool { return validErrorCode(code) }
 
 // WriteTargetReply answers a target header: code "ok" writes "ok\n", any
-// other code writes "err <code>\n". A code is [a-z0-9_]{1,64}.
+// other code writes "err <code>\n". A code is [a-z_]{1,64}.
 func WriteTargetReply(w io.Writer, code string) error {
 	if !validReplyCode(code) {
 		return ErrBadReply

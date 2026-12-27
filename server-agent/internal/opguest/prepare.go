@@ -38,10 +38,10 @@ func Prepare(root, blobDir string, layers []vmproto.PrepLayer, cfg json.RawMessa
 func applyBlob(root, blobDir string, l vmproto.PrepLayer, ops FSOps) error {
 	h, ok := strings.CutPrefix(l.Digest, "sha256:")
 	if !ok || len(h) != 64 || strings.ToLower(h) != h {
-		return fmt.Errorf("opguest: bad layer digest %q", l.Digest)
+		return invalid(fmt.Errorf("bad layer digest %q", l.Digest))
 	}
 	if _, err := hex.DecodeString(h); err != nil {
-		return fmt.Errorf("opguest: bad layer digest %q", l.Digest)
+		return invalid(fmt.Errorf("bad layer digest %q", l.Digest))
 	}
 	f, err := os.Open(filepath.Join(blobDir, "sha256", h))
 	if err != nil {

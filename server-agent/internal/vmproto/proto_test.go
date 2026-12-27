@@ -175,6 +175,26 @@ func TestTargetReply(t *testing.T) {
 	if err := WriteTargetReply(&bytes.Buffer{}, "bad code\n"); err == nil {
 		t.Error("code with whitespace: want error")
 	}
+	// Reply codes follow the gateway's reason grammar ^[a-z_]{1,64}$: no digits.
+	if err := WriteTargetReply(&bytes.Buffer{}, "e1"); err == nil {
+		t.Error("code with a digit: want error")
+	}
+	if err := ReadTargetReply(bufio.NewReader(strings.NewReader("err e1\n"))); !errors.Is(err, ErrBadReply) {
+		t.Errorf("reply code with a digit = %v, want ErrBadReply", err)
+	}
+}
+
+func TestGuestFailureCodes(t *testing.T) {
+	for _, code := range GuestFailureCodes() {
+		if !validErrorCode(code) || !IsGuestFailureCode(code) {
+			t.Errorf("guest failure code %q breaks the grammar or the set", code)
+		}
+	}
+	for _, code := range []string{"", "busy", "Start_failed", "rootfs_no_space2"} {
+		if IsGuestFailureCode(code) {
+			t.Errorf("IsGuestFailureCode(%q) = true", code)
+		}
+	}
 }
 
 func TestMsgValidate(t *testing.T) {

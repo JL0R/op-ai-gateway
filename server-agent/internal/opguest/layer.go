@@ -48,6 +48,21 @@ const (
 	keptModeBits = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
 )
 
+// ErrLayerInvalid marks a layer that is malformed (an unknown media type, a
+// broken stream, an unsupported entry) or names a path it may not: the
+// guest's layer_invalid code, told apart from a full rootfs.
+var ErrLayerInvalid = errors.New("opguest: invalid layer")
+
+func invalid(err error) error { return fmt.Errorf("%w: %w", ErrLayerInvalid, err) }
+
+// scopeErr marks a name that escapes the root as an invalid layer.
+func scopeErr(err error) error {
+	if errors.Is(err, ErrEscape) {
+		return invalid(err)
+	}
+	return err
+}
+
 // FSOps are the privileged file operations a layer needs beyond plain file
 // creation. OSFS is the real implementation; tests record the calls.
 type FSOps interface {
@@ -77,7 +92,7 @@ func ApplyLayer(root string, r io.Reader, mediaType string, ops FSOps) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("opguest: read layer: %w", err)
+			return invalid(fmt.Errorf("read layer: %w", err))
 		}
 		if err := a.entry(hdr, tr); err != nil {
 			return fmt.Errorf("opguest: entry %q: %w", hdr.Name, err)
@@ -93,17 +108,17 @@ func decompress(r io.Reader, mediaType string) (io.Reader, func(), error) {
 	case mediaTypeOCILayerGzip, mediaTypeDockerLayerGzip:
 		zr, err := gzip.NewReader(r)
 		if err != nil {
-			return nil, nil, fmt.Errorf("opguest: gzip layer: %w", err)
+			return nil, nil, invalid(fmt.Errorf("gzip layer: %w", err))
 		}
 		return zr, func() { _ = zr.Close() }, nil
 	case mediaTypeOCILayerZstd:
 		zr, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxZstdWindow))
 		if err != nil {
-			return nil, nil, fmt.Errorf("opguest: zstd layer: %w", err)
+			return nil, nil, invalid(fmt.Errorf("zstd layer: %w", err))
 		}
 		return zr, zr.Close, nil
 	default:
-		return nil, nil, fmt.Errorf("opguest: unsupported layer media type %q", mediaType)
+		return nil, nil, invalid(fmt.Errorf("unsupported layer media type %q", mediaType))
 	}
 }
 
@@ -131,7 +146,7 @@ func (a *applier) entry(hdr *tar.Header, body io.Reader) error {
 	}
 	p, err := ScopedJoin(a.root, hdr.Name)
 	if err != nil {
-		return err
+		return scopeErr(err)
 	}
 	base := ""
 	if p != a.root {
@@ -145,12 +160,12 @@ func (a *applier) entry(hdr *tar.Header, body io.Reader) error {
 	case strings.HasPrefix(base, whiteoutPrefix):
 		name := strings.TrimPrefix(base, whiteoutPrefix)
 		if name == "" || name == "." || name == ".." {
-			return fmt.Errorf("opguest: bad whiteout %q", base)
+			return invalid(fmt.Errorf("bad whiteout %q", base))
 		}
 		return a.whiteout(filepath.Join(filepath.Dir(p), name))
 	}
 	if p == a.root && hdr.Typeflag != tar.TypeDir {
-		return errors.New("opguest: only a dir may stand for the root")
+		return invalid(errors.New("only a dir may stand for the root"))
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
@@ -167,7 +182,7 @@ func (a *applier) entry(hdr *tar.Header, body io.Reader) error {
 	case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
 		err = a.node(p, hdr)
 	default:
-		return fmt.Errorf("opguest: unsupported tar entry type %q", hdr.Typeflag)
+		return invalid(fmt.Errorf("unsupported tar entry type %q", hdr.Typeflag))
 	}
 	if err != nil {
 		return err
@@ -223,6 +238,9 @@ func (a *applier) file(p string, hdr *tar.Header, body io.Reader) error {
 	}
 	if _, err := io.Copy(f, body); err != nil {
 		_ = f.Close()
+		if _, ok := errors.AsType[*fs.PathError](err); !ok {
+			err = invalid(err) // the layer stream broke, not the write
+		}
 		return err
 	}
 	if err := f.Close(); err != nil {
@@ -247,13 +265,13 @@ func (a *applier) symlink(p string, hdr *tar.Header) error {
 func (a *applier) hardlink(p string, hdr *tar.Header) error {
 	target, err := ScopedJoin(a.root, hdr.Linkname)
 	if err != nil {
-		return err
+		return scopeErr(err)
 	}
 	if target == p {
 		return nil
 	}
 	if _, err := os.Lstat(target); err != nil {
-		return err
+		return invalid(err) // a link to nothing the layers made
 	}
 	if err := a.clear(p, false); err != nil {
 		return err
@@ -364,7 +382,7 @@ func (a *applier) opaque(dir string) error {
 	case err != nil:
 		return err
 	case !fi.IsDir():
-		return errors.New("opguest: opaque marker in a non-dir")
+		return invalid(errors.New("opaque marker in a non-dir"))
 	}
 	return a.pruneUnwritten(dir)
 }

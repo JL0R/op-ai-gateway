@@ -6,6 +6,7 @@ package vm
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"op-ai-server-agent/internal/ocipull"
 	"os"
 	"path/filepath"
@@ -107,6 +108,8 @@ type Backend struct {
 	signalPid    func(pid int, sig os.Signal) error
 	scratchMB    int
 	agentVersion string
+	// warn logs a warning (slog.Warn; tests record it).
+	warn func(msg string, args ...any)
 
 	// imgMu orders Create's rootfs lookup and registration against
 	// RemoveImage's in-use check and removal.
@@ -136,6 +139,7 @@ func New(o Options) (*Backend, error) {
 		cmdline: o.cmdline, signalPid: o.signal,
 		scratchMB: o.ScratchMB, agentVersion: o.AgentVersion,
 		instances: map[string]*instance{}, execs: map[string]*execEntry{},
+		warn: slog.Warn,
 	}
 	if b.launch == nil {
 		b.launch = NewLauncher()
