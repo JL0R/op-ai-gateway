@@ -116,6 +116,16 @@ model, is not an `audio_url` part, and so is not touched by the audio retention;
 - A result over the cap gets a "too large" line like images have today (`[file omitted: too large]`), for
   every type. Both places that produce the binary-resource placeholder change.
 
+### Agent sessions in a chat get references too
+
+An agent session (Codex, Claude Code over ACP) runs inside a portal chat but calls `/mcp` with its run token
+and no chat id (`mcpgw.WithChatID` is set only by the portal tool loop, `chat_runs_tools.go`). *Decided by the
+user:* such a call is mapped from its run token through the agent session to that session's chat, and is then
+treated as inside that chat: binary results become chat blobs of that chat and the agent gets references;
+references of that chat resolve for it. Only a caller with no chat behind it (an API client) gets and sends the
+data itself. The mapping must not widen access: the run acts as the session's user, and the chat must be one
+that user may read.
+
 ### One shared source resolver
 
 A small package used by every built-in tool turns a file-source string into `(bytes, media type, name)` with a
@@ -132,6 +142,16 @@ size limit:
 - a `data:` URL of any media type.
 
 `edit_image` keeps its own `img_` and https handling on top and still checks that the source is an image.
+
+### Writing into the file area from other tools
+
+*Decided by the user:* `save_to` (and `files write` with `source`) follows the files server's rules by default:
+the caller needs a grant on a `builtin_files` server, and the write goes through the same approval as
+`files write` (approval `required` by default), so a `web_fetch` or `edit_image` call with `save_to` shows the
+approval card. An admin can switch this to "area rights suffice": then a tool with `save_to` writes as long as
+the user may write to the target area, without the files grant or approval. Overwriting stays refused either
+way. *(Builder's call, recorded: the switch is one admin setting in the MCP settings, default "files rules";
+the docs name what the other setting exposes.)*
 
 ### Built-in tools in this project
 
@@ -150,7 +170,7 @@ keep their inline display). Nothing else in the composer changes in this project
 
 ## Phases
 
-1. **Chat keeps any binary tool result:** generic blob type in `chat_blobs` and its serving rule, the
+1. **Chat keeps any binary tool result** (including agent sessions mapped to their chat): generic blob type in `chat_blobs` and its serving rule, the
    conversion in the tool loop, the text line for the model, the download chip in the portal.
 2. **Shared source resolver and the built-in tools:** resolver package, `edit_image` sources and `save_to`,
    files `read`/`write` for binary data, `web_fetch` for binary data and `save_to`.
@@ -163,7 +183,7 @@ keep their inline display). Nothing else in the composer changes in this project
 - Size: the chat blob cap (20 MiB, `DefaultMaxChatBlobBytes`) bounds a stored file and an inline source;
   `web_fetch` stays within `FetchMaxBytes`; `edit_image` within its edit budget
   (`OP_AI_GATEWAY_MAX_IMAGE_EDIT_BODY_BYTES`, default 32 MiB).
-- Security: references resolve only for the chat's owner in that chat; area paths use the user's own rights;
+- Security: references resolve only within their chat, for its readers; area paths use the user's own rights;
   `web_fetch`'s address guard is unchanged; nothing stored is served inline unless it is an allow-listed
   image or audio type.
 - Docs: `docs/architecture/cross-cutting/mcp-gateway.md` (tool contracts), `file-areas.md` (files tools),
