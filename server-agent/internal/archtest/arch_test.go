@@ -124,6 +124,7 @@ var allowedDeps = map[string][]string{
 	"internal/diskspace":   {},
 	"internal/fsx":         {},
 	"internal/gwapi":       {},
+	"internal/vmproto":     {},
 	"internal/helper":      {"internal/collector", "internal/sample"},
 	"internal/hostpower":   {"internal/collector"},
 	"internal/workload":    {"internal/sample", "internal/wlrt/docker"},
@@ -313,7 +314,7 @@ func TestForbiddenEdges(t *testing.T) {
 	pkgs := loadPackages(t)
 	graph := loadInternalGraph(t)
 
-	t.Run("gwapi, certfiles, wslentry and mirror/clientcfg are stdlib-only leaves", func(t *testing.T) {
+	t.Run("gwapi, vmproto, certfiles, wslentry and mirror/clientcfg are stdlib-only leaves", func(t *testing.T) {
 		// internal/gwapi is the agent<->gateway transport contract and
 		// internal/certfiles is the shared cert-path leaf, and
 		// internal/wslentry is the wsl:// allowlist-entry grammar (config must
@@ -322,7 +323,7 @@ func TestForbiddenEdges(t *testing.T) {
 		// the install helper and the runtime share; all must stay free of any dependency (module-internal or third-party) so every
 		// other package can depend on them without dragging anything else
 		// in.
-		for _, pkg := range []string{"internal/gwapi", "internal/certfiles", "internal/wslentry", "internal/mirror/clientcfg"} {
+		for _, pkg := range []string{"internal/gwapi", "internal/vmproto", "internal/certfiles", "internal/wslentry", "internal/mirror/clientcfg"} {
 			info, ok := pkgs[pkg]
 			if !ok {
 				t.Fatalf("package %q not found in loaded packages", pkg)
