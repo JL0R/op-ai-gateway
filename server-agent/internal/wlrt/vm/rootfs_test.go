@@ -19,6 +19,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -502,6 +504,49 @@ func TestEnsureImageReadOnly(t *testing.T) {
 	share := argValue(vfs, "--shared-dir=")
 	if filepath.Dir(filepath.Dir(share)) != filepath.Join(h.dir, "run") || filepath.Base(share) != "blobs" || !slices.Contains(vfs, "--readonly") {
 		t.Fatalf("virtiofsd argv = %v, want the preparation's own blobs dir read-only", vfs)
+	}
+}
+
+// TestPrepShareCopiesAcrossFilesystems pins the fallback for a blob store on
+// another filesystem than the run dir: when the hard link fails (EXDEV), each
+// layer blob is copied, read-only, with the same bytes.
+func TestPrepShareCopiesAcrossFilesystems(t *testing.T) {
+	h := newPrepHarness(t)
+	var links atomic.Int32
+	h.c.link = func(_, _ string) error {
+		links.Add(1)
+		return &os.LinkError{Op: "link", Err: syscall.EXDEV}
+	}
+	img := testImage(1)
+	writeBlobs(t, h.puller, blobsOf(img)...)
+	release := make(chan struct{})
+	h.g.setOnPrepare(answerAfter(release))
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.c.Ensure(context.Background(), img)
+		done <- err
+	}()
+	h.g.waitPrepare(t)
+	share := argValue(h.l.started("virtiofsd")[0].cmd.Args, "--shared-dir=")
+	for _, l := range img.Layers {
+		p := filepath.Join(share, "sha256", strings.TrimPrefix(l.Digest, "sha256:"))
+		a, errA := os.ReadFile(p)
+		b, errB := os.ReadFile(h.puller.BlobPath(l.Digest))
+		if errA != nil || errB != nil || !bytes.Equal(a, b) {
+			t.Fatalf("copied layer %s differs from the blob (%v, %v)", l.Digest, errA, errB)
+		}
+		fa, errA := os.Stat(p)
+		fb, errB := os.Stat(h.puller.BlobPath(l.Digest))
+		if errA != nil || errB != nil || os.SameFile(fa, fb) || fa.Mode().Perm() != 0o400 {
+			t.Fatalf("layer %s: mode %v, same file %v (%v, %v); want a read-only copy", l.Digest, fa.Mode(), os.SameFile(fa, fb), errA, errB)
+		}
+	}
+	if int(links.Load()) != len(img.Layers) {
+		t.Fatalf("%d link attempts, want one per layer (%d)", links.Load(), len(img.Layers))
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

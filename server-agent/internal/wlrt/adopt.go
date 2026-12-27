@@ -240,9 +240,23 @@ func removeStale(ctx context.Context, d backend, grace bool, s docker.ContainerS
 // time (debug on later retries), and arms the retry while any is left. Only
 // vm entries with volumes wait for them (dockerFailed): a container entry's
 // own start sweeps its id. Without a vm backend nothing waits, so nothing
-// is recorded, logged or retried.
+// is recorded or retried; each is still logged once at warn level, since it
+// may go on writing its volumes.
 func (r *Runtime) stuckDone(stuck []docker.ContainerSummary) {
 	if r.vmBackend() == nil {
+		if r.ctx.Err() == nil {
+			for _, s := range stuck {
+				if r.stuckWarned[s.ID] {
+					continue
+				}
+				if r.stuckWarned == nil {
+					r.stuckWarned = map[string]bool{}
+				}
+				r.stuckWarned[s.ID] = true
+				slog.Warn("workload: a stale container with volumes could be neither stopped nor killed; it may still write its volumes",
+					"container", s.ID, "entry", s.Labels[labelContainer], "definition", definitionOf(s.Labels[labelContainer]))
+			}
+		}
 		stuck = nil
 	}
 	r.stuckStale = stuck

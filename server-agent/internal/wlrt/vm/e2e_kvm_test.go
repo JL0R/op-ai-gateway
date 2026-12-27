@@ -511,39 +511,43 @@ func TestKVMStdioWorkload(t *testing.T) {
 	}
 }
 
-// TestKVMGuestCannotReachHostLoopback: a host listener on every address is
-// reached neither through the gateway address (passt --no-map-gw) nor
-// through the DNS forward address (passt forwards only DNS there). The
-// positive control, a dial to the workload's own port on the guest's
-// 127.0.0.1, must hold, so a failing dial means a refused path and not a
-// broken probe. An outbound public address is reachable when the host
-// itself reaches it.
+// TestKVMGuestCannotReachHostLoopback: neither a host listener on every
+// address nor one bound to 127.0.0.1 only is reached through the gateway
+// address (passt --no-map-gw: with it the gateway mapping, the only passt
+// path to the host's loopback, is off). The positive control, a dial to the
+// workload's own port on the guest's 127.0.0.1, must hold, so a failing dial
+// means a refused path and not a broken probe. An outbound public address is
+// reachable when the host itself reaches it.
 func TestKVMGuestCannotReachHostLoopback(t *testing.T) {
 	e := newE2E(t)
-	ln, err := net.Listen("tcp4", "0.0.0.0:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ln.Close() }()
 	var accepted atomic.Int32
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			accepted.Add(1)
-			_ = c.Close()
+	listen := func(addr string) string {
+		ln, err := net.Listen("tcp4", addr)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				accepted.Add(1)
+				_ = c.Close()
+			}
+		}()
+		return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	}
+	anyPort := listen("0.0.0.0:0")
+	loopbackPort := listen("127.0.0.1:0")
 
 	id := e.startHTTP("e2e-net", nil)
 	e.requireProbe(id, "dial", "127.0.0.1:"+strconv.Itoa(httpPort))
-	e.requireProbeFails(id, "dial", "10.0.2.2:"+port)
-	e.requireProbeFails(id, "dial", "10.0.2.3:"+port)
+	e.requireProbeFails(id, "dial", "10.0.2.2:"+anyPort)
+	e.requireProbeFails(id, "dial", "10.0.2.2:"+loopbackPort)
 	if n := accepted.Load(); n != 0 {
-		t.Fatalf("the host listener accepted %d connections from the guest", n)
+		t.Fatalf("the host listeners accepted %d connections from the guest", n)
 	}
 
 	const public = "1.1.1.1:443"

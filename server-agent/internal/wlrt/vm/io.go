@@ -426,6 +426,8 @@ func (b *Backend) Restart(ctx context.Context, id string, grace time.Duration) e
 			started = true
 			return true
 		case "error":
+			// As for a start: the guest's code goes to the agent log only.
+			b.warn("workload: the VM guest refused the restart", "instance", in.spec.RuntimeID, "vm", in.id, "code", guestCode(m))
 			return true
 		}
 		return false

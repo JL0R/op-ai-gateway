@@ -63,6 +63,33 @@ func TestStartLogsTheGuestCode(t *testing.T) {
 	}
 }
 
+// TestRestartLogsTheGuestCode pins the same for a restart the guest refuses
+// (its relaunch failed): the code with the instance, the reason start_failed.
+func TestRestartLogsTheGuestCode(t *testing.T) {
+	for code, want := range map[string]string{
+		vmproto.CodeExecNotFound: vmproto.CodeExecNotFound,
+		"made_up_by_the_guest":   "unrecognised",
+	} {
+		t.Run(code, func(t *testing.T) {
+			h := newVMHarness(t)
+			var w warnLog
+			h.b.warn = w.warn
+			h.g.onRestart = func(s *guestSession, _ *vmproto.Stop) {
+				s.send(vmproto.Msg{Type: "error", Error: &vmproto.Error{Code: code}})
+			}
+			id := h.createStart(t, testSpec("ctr_a"))
+			assertReason(t, h.b.Restart(context.Background(), id, 0), ReasonStartFailed)
+			got := w.all()
+			if !strings.Contains(got, "code "+want) || !strings.Contains(got, "instance ctr_a") {
+				t.Fatalf("warnings = %q, want code %s for instance ctr_a", got, want)
+			}
+			if want != code && strings.Contains(got, code) {
+				t.Fatalf("warnings = %q carry the guest's unknown code", got)
+			}
+		})
+	}
+}
+
 // TestEnsureLogsTheGuestCode pins the same for a preparation: the image
 // digest and the guest's code are logged, the reason stays
 // rootfs_prepare_failed.

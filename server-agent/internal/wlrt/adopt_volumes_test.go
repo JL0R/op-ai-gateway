@@ -350,15 +350,18 @@ func TestUnstoppableStaleContainerSparesDockerEntries(t *testing.T) {
 	if plainLabels[labelVolumes] != "" {
 		t.Fatalf("a container without volumes is labelled as having volumes: %v", plainLabels)
 	}
-	// Nothing waits for it here: no retry loop and no warning about vm
-	// entries.
+	// Nothing waits for it here: no retry loop. The operator still learns
+	// once that it may be writing its volumes, without the vm-entry note.
 	h.adv(adoptRetryInterval)
 	h.settled()
 	if got := fd.callsWith("kill gone-run"); len(got) != 1 {
 		t.Fatalf("kill calls %v on a Docker-only host, want the one of the adoption", got)
 	}
-	if n := logs.count("WARN", stuckMsg) + logs.count("DEBUG", stuckMsg); n != 0 {
-		t.Fatalf("%d stuck-container log lines on a Docker-only host, want none", n)
+	if n := logs.count("WARN", stuckMsg); n != 1 {
+		t.Fatalf("%d stuck-container warnings on a Docker-only host, want 1", n)
+	}
+	if n := logs.count("DEBUG", stuckMsg) + logs.count("WARN", "vm entries"); n != 0 {
+		t.Fatalf("%d retry or vm-entry log lines on a Docker-only host, want none", n)
 	}
 }
 

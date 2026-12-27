@@ -102,6 +102,9 @@ type rootfsCache struct {
 	clk    clock
 	// warn logs a warning (slog.Warn; tests record it).
 	warn func(msg string, args ...any)
+	// link hard-links a blob into a preparation's share (os.Link; tests
+	// fail it to reach the cross-filesystem copy).
+	link func(oldname, newname string) error
 
 	mu sync.Mutex
 	// flights are the preparations in progress, by image digest.
@@ -133,7 +136,7 @@ func newRootfsCache(dir string, maxMB int, puller *ocipull.Puller, l Launcher, d
 	}
 	return &rootfsCache{
 		dir: dir, maxMB: maxMB, puller: puller, launch: l, dial: dial, cids: cids, runs: &runDirs{}, tools: tools, clk: clk,
-		flights: map[string]*prepFlight{}, warn: slog.Warn,
+		flights: map[string]*prepFlight{}, warn: slog.Warn, link: os.Link,
 	}
 }
 
@@ -480,7 +483,7 @@ func (r *prepRun) shareBlobs(img ocipull.Image) (string, error) {
 		if !ok {
 			return "", prepFailed()
 		}
-		err := linkOrCopy(r.c.puller.BlobPath(l.Digest), filepath.Join(dst, h))
+		err := linkOrCopy(r.c.link, r.c.puller.BlobPath(l.Digest), filepath.Join(dst, h))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrExist) {
 			return "", err
 		}
@@ -488,10 +491,10 @@ func (r *prepRun) shareBlobs(img ocipull.Image) (string, error) {
 	return share, nil
 }
 
-// linkOrCopy hard-links src at dst, or copies it (read-only) when the link
-// fails, as across filesystems.
-func linkOrCopy(src, dst string) error {
-	err := os.Link(src, dst)
+// linkOrCopy hard-links src at dst with link, or copies it (read-only) when
+// the link fails, as across filesystems.
+func linkOrCopy(link func(oldname, newname string) error, src, dst string) error {
+	err := link(src, dst)
 	if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrExist) {
 		return err
 	}
