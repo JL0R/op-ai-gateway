@@ -243,14 +243,26 @@ func TestStartHomeAndWorkdir(t *testing.T) {
 		cfg     vmproto.StartConfig
 		wantEnv string
 	}{
-		{"image sets HOME", `{"config":{"Env":["HOME=/data"]}}`,
-			vmproto.StartConfig{Argv: []string{"/bin/app"}, User: "app"}, "HOME=/data," + defaultPath},
-		{"start sets HOME", `{"config":{}}`,
-			vmproto.StartConfig{Argv: []string{"/bin/app"}, User: "app", Env: []string{"HOME=/x"}}, "HOME=/x," + defaultPath},
-		{"uid without passwd entry", `{"config":{}}`,
-			vmproto.StartConfig{Argv: []string{"/bin/app"}, User: "4242"}, defaultPath + ",HOME=/"},
-		{"root", `{"config":{}}`,
-			vmproto.StartConfig{Argv: []string{"/bin/app"}}, defaultPath + ",HOME=/root"},
+		{
+			"image sets HOME", `{"config":{"Env":["HOME=/data"]}}`,
+			vmproto.StartConfig{Argv: []string{"/bin/app"}, User: "app"},
+			"HOME=/data," + defaultPath,
+		},
+		{
+			"start sets HOME", `{"config":{}}`,
+			vmproto.StartConfig{Argv: []string{"/bin/app"}, User: "app", Env: []string{"HOME=/x"}},
+			"HOME=/x," + defaultPath,
+		},
+		{
+			"uid without passwd entry", `{"config":{}}`,
+			vmproto.StartConfig{Argv: []string{"/bin/app"}, User: "4242"},
+			defaultPath + ",HOME=/",
+		},
+		{
+			"root", `{"config":{}}`,
+			vmproto.StartConfig{Argv: []string{"/bin/app"}},
+			defaultPath + ",HOME=/root",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

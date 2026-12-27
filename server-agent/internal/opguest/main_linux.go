@@ -96,6 +96,11 @@ func modeOf(cmdline string) (string, error) {
 	return "", errors.New("op.mode missing from the kernel command line")
 }
 
+// guestHostname is the hostname of every workload VM. The start config
+// carries no instance id, and a fixed name keeps the guest free of host
+// detail; Docker uses the container id instead.
+const guestHostname = "op-workload"
+
 // setupRun prepares the run-mode root for the first start: the overlay,
 // the shares, the system mounts, resolv.conf, the hostname, /etc/hosts when
 // the image has none, and the network.

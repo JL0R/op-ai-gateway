@@ -64,11 +64,6 @@ func ResolvConf(dns string) []byte {
 	return []byte("nameserver " + dns + "\n")
 }
 
-// guestHostname is the hostname of every workload VM. The start config
-// carries no instance id, and a fixed name keeps the guest free of host
-// detail; Docker uses the container id instead.
-const guestHostname = "op-workload"
-
 // HostsFile is the /etc/hosts a guest gets when the image has none. The
 // hostname maps to loopback, not to the guest address: the agent reaches the
 // workload through 127.0.0.1 inside the guest, so a workload that binds to
