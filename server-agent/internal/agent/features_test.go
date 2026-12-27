@@ -624,8 +624,8 @@ func TestFeaturesDeclareRuntimeStop(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_stop") {
 		t.Fatal("FeatureNames() does not carry runtime_stop, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.41.1" {
-		t.Fatalf("Version = %q, want 0.41.1; runtime_stop keeps Since 0.17.0", Version)
+	if Version != "0.42.0" {
+		t.Fatalf("Version = %q, want 0.42.0; runtime_stop keeps Since 0.17.0", Version)
 	}
 }
 
@@ -648,8 +648,8 @@ func TestFeaturesDeclareRPCCluster(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "rpc_cluster") {
 		t.Fatal("FeatureNames() does not carry rpc_cluster")
 	}
-	if Version != "0.41.1" {
-		t.Fatalf("Version = %q, want 0.41.1; rpc_cluster keeps Since 0.18.0", Version)
+	if Version != "0.42.0" {
+		t.Fatalf("Version = %q, want 0.42.0; rpc_cluster keeps Since 0.18.0", Version)
 	}
 }
 
@@ -705,8 +705,8 @@ func TestFeaturesDeclareRealtimeProxy(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "realtime_proxy") {
 		t.Fatal("FeatureNames() does not carry realtime_proxy, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.41.1" {
-		t.Fatalf("Version = %q, want 0.41.1; realtime_proxy keeps Since 0.20.0", Version)
+	if Version != "0.42.0" {
+		t.Fatalf("Version = %q, want 0.42.0; realtime_proxy keeps Since 0.20.0", Version)
 	}
 }
 
@@ -734,8 +734,8 @@ func TestFeaturesDeclareStrataFlags(t *testing.T) {
 			t.Fatalf("FeatureNames() does not carry %s", name)
 		}
 	}
-	if Version != "0.41.1" {
-		t.Fatalf("Version = %q, want 0.41.1", Version)
+	if Version != "0.42.0" {
+		t.Fatalf("Version = %q, want 0.42.0", Version)
 	}
 }
 
@@ -767,8 +767,8 @@ func TestAgentFeaturesDeclaresRuntimeLogFiles(t *testing.T) {
 	if !slices.Contains(FeatureNames(), "runtime_log_files") {
 		t.Fatal("FeatureNames() does not carry runtime_log_files, so it never reaches the gateway in capabilities.features")
 	}
-	if Version != "0.41.1" {
-		t.Fatalf("Version = %q, want 0.41.1", Version)
+	if Version != "0.42.0" {
+		t.Fatalf("Version = %q, want 0.42.0", Version)
 	}
 }
 
@@ -881,8 +881,8 @@ func TestFeaturesDeclareInstallScripts(t *testing.T) {
 			if !slices.Contains(FeatureNames(), FeatureInstallScripts) {
 				t.Fatal("FeatureNames() does not carry install_scripts")
 			}
-			if Version != "0.41.1" {
-				t.Fatalf("Version = %q, want 0.41.1", Version)
+			if Version != "0.42.0" {
+				t.Fatalf("Version = %q, want 0.42.0", Version)
 			}
 			return
 		}
@@ -917,8 +917,8 @@ func TestMirrorFeaturesRegistered(t *testing.T) {
 	if FeatureMirrorServe != "mirror_serve" || FeatureMirrorClient != "mirror_client" {
 		t.Fatalf("FeatureMirrorServe/FeatureMirrorClient = %q/%q, want the wire literals mirror_serve/mirror_client", FeatureMirrorServe, FeatureMirrorClient)
 	}
-	if sinceStorageMirror != "0.30.0" || Version != "0.41.1" {
-		t.Fatalf("sinceStorageMirror/Version = %q/%q, want 0.30.0/0.41.1", sinceStorageMirror, Version)
+	if sinceStorageMirror != "0.30.0" || Version != "0.42.0" {
+		t.Fatalf("sinceStorageMirror/Version = %q/%q, want 0.30.0/0.42.0", sinceStorageMirror, Version)
 	}
 	for _, name := range []string{FeatureMirrorServe, FeatureMirrorClient} {
 		i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == name })
@@ -1068,7 +1068,7 @@ func TestStorageVersionsFeature(t *testing.T) {
 	if !slices.Contains(declaredFeatureNames(false, false, false, false, false, false), FeatureStorageVersions) {
 		t.Error("not declared without a mirror role")
 	}
-	if Version != "0.41.1" {
+	if Version != "0.42.0" {
 		t.Errorf("Version = %q", Version)
 	}
 }
@@ -1254,8 +1254,8 @@ func TestFeatureRegistryHasWorkloadAgent(t *testing.T) {
 	if !found {
 		t.Fatal("Features does not declare workload_agent")
 	}
-	if Version != "0.41.1" {
-		t.Fatalf("Version = %q, want 0.41.1", Version)
+	if Version != "0.42.0" {
+		t.Fatalf("Version = %q, want 0.42.0", Version)
 	}
 }
 
@@ -1281,8 +1281,8 @@ func TestFeaturesDeclareRouterBootID(t *testing.T) {
 	if !slices.Contains(FeatureNames(), FeatureRouterBootID) {
 		t.Fatal("FeatureNames() lacks router_boot_id")
 	}
-	if Version != "0.41.1" {
-		t.Fatalf("Version = %q, want 0.41.1", Version)
+	if Version != "0.42.0" {
+		t.Fatalf("Version = %q, want 0.42.0", Version)
 	}
 }
 
@@ -1305,8 +1305,8 @@ func TestFeaturesDeclareInstanceLastStderr(t *testing.T) {
 	if !slices.Contains(FeatureNames(), FeatureInstanceLastStderr) {
 		t.Fatal("FeatureNames() lacks instance_last_stderr")
 	}
-	if Version != "0.41.1" {
-		t.Fatalf("Version = %q, want 0.41.1", Version)
+	if Version != "0.42.0" {
+		t.Fatalf("Version = %q, want 0.42.0", Version)
 	}
 }
 
@@ -1329,8 +1329,8 @@ func TestFeaturesDeclareInstanceMask(t *testing.T) {
 	if !slices.Contains(FeatureNames(), FeatureInstanceMask) {
 		t.Fatal("FeatureNames() lacks instance_mask")
 	}
-	if Version != "0.41.1" {
-		t.Fatalf("Version = %q, want 0.41.1", Version)
+	if Version != "0.42.0" {
+		t.Fatalf("Version = %q, want 0.42.0", Version)
 	}
 }
 
@@ -1362,7 +1362,7 @@ func TestAreaStoreFeatureOnlyWithAreasDir(t *testing.T) {
 	if !has(config.Config{StorageAreasDir: "/srv/areas"}) {
 		t.Error("capabilities lack area_store with an areas dir")
 	}
-	if Version != "0.41.1" {
+	if Version != "0.42.0" {
 		t.Errorf("Version = %q", Version)
 	}
 }
@@ -1426,7 +1426,7 @@ func TestAreaSyncFeatureNeedsAreasDir(t *testing.T) {
 	if has(config.Config{WorkloadAreasDir: `C:\op\work`}) {
 		t.Error("a Windows agent declares area_sync")
 	}
-	if Version != "0.41.1" {
+	if Version != "0.42.0" {
 		t.Errorf("Version = %q", Version)
 	}
 }
@@ -1475,5 +1475,31 @@ func TestWorkloadVolumesFeatureFollowsAreaSync(t *testing.T) {
 	t.Cleanup(func() { capabilitiesGOOS = prev })
 	if has(config.Config{WorkloadAreasDir: `C:\op\work`}) {
 		t.Error("a Windows agent declares workload_volumes")
+	}
+}
+
+func TestDeclaredFeaturesIncludeWorkloadVM(t *testing.T) {
+	if FeatureWorkloadVM != "workload_vm" {
+		t.Fatalf("FeatureWorkloadVM = %q, want the wire literal workload_vm", FeatureWorkloadVM)
+	}
+	found := false
+	for _, f := range Features {
+		if f.Name == FeatureWorkloadVM {
+			found = true
+			if f.Since != "0.42.0" {
+				t.Fatalf("workload_vm Since = %q, want 0.42.0", f.Since)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("Features does not declare workload_vm")
+	}
+	for i, raw := range capabilitiesTemplates {
+		if !bytes.Contains(raw, []byte(`"workload_vm"`)) {
+			t.Errorf("capabilities template %d lacks workload_vm", i)
+		}
+	}
+	if Version != "0.42.0" {
+		t.Errorf("Version = %q, want 0.42.0", Version)
 	}
 }

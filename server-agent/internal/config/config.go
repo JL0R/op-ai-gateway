@@ -341,6 +341,26 @@ type Config struct {
 	// copies stay on disk before they are deleted (default 3600, minimum 0):
 	// the same instance coming back within it reuses them.
 	WorkloadAreaGraceSeconds int
+	// WorkloadRequireVM is the local policy "containers only run in VMs":
+	// with it a Docker container is refused (vm_required) unless the VM
+	// isolation kind runs it. Operator-only: file or environment.
+	WorkloadRequireVM bool
+	// WorkloadVMDir is the absolute directory of the VM isolation state
+	// (rootfs images, blobs, per-instance run dirs). Default: "vm" next to
+	// the runtime cache file. Checked only with WorkloadAllowQEMU.
+	WorkloadVMDir string
+	// WorkloadVMGuestDir is where the guest bundle (kernel, initramfs,
+	// op-guest) is installed.
+	WorkloadVMGuestDir string
+	// WorkloadVMScratchMB caps each instance's writable overlay (tmpfs), in
+	// MiB (default 512, minimum 16).
+	WorkloadVMScratchMB int
+	// WorkloadVMOverheadMB is the host memory per VM beyond the container's
+	// memory_mb that admission counts, in MiB (default 96, minimum 0).
+	WorkloadVMOverheadMB int
+	// WorkloadVMRootfsMaxMB caps one built rootfs image, in MiB (default
+	// 8192, minimum 64).
+	WorkloadVMRootfsMaxMB int
 	// InstallAllowScripts is the operator's opt-in for install scripts: a
 	// binary package whose op-package.json names one is installed only while
 	// it is on, and the script then runs at the package's final path (never
@@ -682,6 +702,12 @@ type fileConfig struct {
 	WorkloadDockerMemoryReserveMB    *int     `json:"workload_docker_memory_reserve_mb"`
 	WorkloadAreasDir                 string   `json:"workload_areas_dir"`
 	WorkloadAreaGraceSeconds         *int     `json:"workload_area_grace_seconds"`
+	WorkloadRequireVM                *bool    `json:"workload_require_vm"`
+	WorkloadVMDir                    string   `json:"workload_vm_dir"`
+	WorkloadVMGuestDir               string   `json:"workload_vm_guest_dir"`
+	WorkloadVMScratchMB              *int     `json:"workload_vm_scratch_mb"`
+	WorkloadVMOverheadMB             *int     `json:"workload_vm_overhead_mb"`
+	WorkloadVMRootfsMaxMB            *int     `json:"workload_vm_rootfs_max_mb"`
 	// InstallAllowScripts: a pointer bool so env > file > default works.
 	InstallAllowScripts *bool `json:"install_allow_scripts"`
 	// InstallDedupHardlinks: a pointer bool for the same reason.
@@ -869,6 +895,12 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		WorkloadDockerMemoryReserveMB:    resolveOptInt(getenv("OP_AGENT_WORKLOAD_DOCKER_MEMORY_RESERVE_MB"), file.WorkloadDockerMemoryReserveMB, DefaultWorkloadDockerMemoryReserveMB),
 		WorkloadAreasDir:                 resolveTrimmed(getenv("OP_AGENT_WORKLOAD_AREAS_DIR"), file.WorkloadAreasDir),
 		WorkloadAreaGraceSeconds:         resolveOptInt(getenv("OP_AGENT_WORKLOAD_AREA_GRACE_SECONDS"), file.WorkloadAreaGraceSeconds, DefaultWorkloadAreaGraceSeconds),
+		WorkloadRequireVM:                resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_REQUIRE_VM"), file.WorkloadRequireVM),
+		WorkloadVMDir:                    resolveTrimmed(getenv("OP_AGENT_WORKLOAD_VM_DIR"), file.WorkloadVMDir),
+		WorkloadVMGuestDir:               resolveTrimmed(getenv("OP_AGENT_WORKLOAD_VM_GUEST_DIR"), file.WorkloadVMGuestDir),
+		WorkloadVMScratchMB:              resolveOptInt(getenv("OP_AGENT_WORKLOAD_VM_SCRATCH_MB"), file.WorkloadVMScratchMB, DefaultWorkloadVMScratchMB),
+		WorkloadVMOverheadMB:             resolveOptInt(getenv("OP_AGENT_WORKLOAD_VM_OVERHEAD_MB"), file.WorkloadVMOverheadMB, DefaultWorkloadVMOverheadMB),
+		WorkloadVMRootfsMaxMB:            resolveOptInt(getenv("OP_AGENT_WORKLOAD_VM_ROOTFS_MAX_MB"), file.WorkloadVMRootfsMaxMB, DefaultWorkloadVMRootfsMaxMB),
 		StorageBinariesDir:               resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
 		StorageModelsDir:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
 		StorageAreasDir:                  resolveTrimmed(getenv("OP_AGENT_STORAGE_AREAS_DIR"), file.StorageAreasDir),
@@ -937,6 +969,12 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	cfg.RuntimeConfigPath = resolvePathAgainstConfig(cfg.RuntimeConfigPath, path)
 	cfg.RuntimeCachePath = resolvePathAgainstConfig(cfg.RuntimeCachePath, path)
 	cfg.ConfigFilesDir = resolvePathAgainstConfig(cfg.ConfigFilesDir, path)
+	if cfg.WorkloadVMDir == "" {
+		cfg.WorkloadVMDir = filepath.Join(filepath.Dir(cfg.RuntimeCachePath), DefaultWorkloadVMDirName)
+	}
+	if cfg.WorkloadVMGuestDir == "" {
+		cfg.WorkloadVMGuestDir = DefaultWorkloadVMGuestDir
+	}
 	// Absent values were defaulted above, so a zero here was set explicitly
 	// (file or env) and is refused whatever the role state.
 	if cfg.StorageListenPort == 0 {
@@ -947,6 +985,12 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	}
 	if cfg.WorkloadDockerMaxContainers == 0 {
 		return Config{}, fmt.Errorf("workload_docker_max_containers must be at least 1, got 0")
+	}
+	if cfg.WorkloadVMScratchMB == 0 {
+		return Config{}, fmt.Errorf("workload_vm_scratch_mb must be at least 16, got 0")
+	}
+	if cfg.WorkloadVMRootfsMaxMB == 0 {
+		return Config{}, fmt.Errorf("workload_vm_rootfs_max_mb must be at least 64, got 0")
 	}
 	if cfg.MirrorClientPort == 0 {
 		return Config{}, fmt.Errorf("mirror_client_port must be 1024..65535, got 0")
@@ -1537,6 +1581,22 @@ const (
 	DefaultWorkloadAreaGraceSeconds      = 3600
 )
 
+// Defaults of the workload VM isolation settings.
+const (
+	// DefaultWorkloadVMDirName is the directory next to the runtime cache
+	// file that holds the VM state when workload_vm_dir is not set.
+	DefaultWorkloadVMDirName = "vm"
+	// DefaultWorkloadVMGuestDir is where the packaged guest bundle lives.
+	DefaultWorkloadVMGuestDir    = "/usr/lib/op-ai-server-agent/guest"
+	DefaultWorkloadVMScratchMB   = 512
+	DefaultWorkloadVMOverheadMB  = 96
+	DefaultWorkloadVMRootfsMaxMB = 8192
+	// maxWorkloadVMDirBytes bounds workload_vm_dir: the per-instance unix
+	// sockets (QMP, vsock, virtiofsd, passt) live below it and must fit
+	// sun_path.
+	maxWorkloadVMDirBytes = 64
+)
+
 // Defaults of the storage-server settings.
 const (
 	DefaultStorageListenPort             = 8700
@@ -1791,6 +1851,9 @@ func (c Config) validateDirOverlap() error {
 		{"install_models_dir", c.InstallModelsDir, "install"},
 		{"mirror_dir", c.MirrorDir, "mirror"},
 	}
+	if c.WorkloadAllowQEMU {
+		dirs = append(dirs, dir{"workload_vm_dir", c.WorkloadVMDir, "workload_vm"})
+	}
 	for i := 0; i < len(dirs); i++ {
 		for k := i + 1; k < len(dirs); k++ {
 			a, b := dirs[i], dirs[k]
@@ -1909,6 +1972,25 @@ func (c Config) Validate() error {
 	}
 	if c.WorkloadDockerMemoryReserveMB < 0 {
 		return fmt.Errorf("workload_docker_memory_reserve_mb must not be negative, got %d", c.WorkloadDockerMemoryReserveMB)
+	}
+	if c.WorkloadAllowQEMU {
+		if !filepath.IsAbs(c.WorkloadVMDir) {
+			return fmt.Errorf("workload_vm_dir must be an absolute path, got %q", c.WorkloadVMDir)
+		}
+		if len(c.WorkloadVMDir) > maxWorkloadVMDirBytes {
+			return fmt.Errorf("workload_vm_dir must be at most %d bytes, got %d", maxWorkloadVMDirBytes, len(c.WorkloadVMDir))
+		}
+	}
+	// Zero is an unset Config literal (Load applies the defaults and refuses
+	// an explicit 0 itself).
+	if c.WorkloadVMScratchMB != 0 && c.WorkloadVMScratchMB < 16 {
+		return fmt.Errorf("workload_vm_scratch_mb must be at least 16, got %d", c.WorkloadVMScratchMB)
+	}
+	if c.WorkloadVMOverheadMB < 0 {
+		return fmt.Errorf("workload_vm_overhead_mb must not be negative, got %d", c.WorkloadVMOverheadMB)
+	}
+	if c.WorkloadVMRootfsMaxMB != 0 && c.WorkloadVMRootfsMaxMB < 64 {
+		return fmt.Errorf("workload_vm_rootfs_max_mb must be at least 64, got %d", c.WorkloadVMRootfsMaxMB)
 	}
 	if c.WorkloadAreaGraceSeconds < 0 {
 		return fmt.Errorf("workload_area_grace_seconds must not be negative, got %d", c.WorkloadAreaGraceSeconds)

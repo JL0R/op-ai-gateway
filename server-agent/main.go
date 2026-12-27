@@ -133,6 +133,7 @@ func main() {
 			AllowNative:  cfg.WorkloadAllowNative,
 			AllowDocker:  cfg.WorkloadAllowDocker,
 			AllowQEMU:    cfg.WorkloadAllowQEMU,
+			RequireVM:    cfg.WorkloadRequireVM,
 			DockerSocket: workload.ResolveDockerSocket(cfg.WorkloadDockerSocket, os.Getenv),
 			GOOS:         goruntime.GOOS,
 			GOARCH:       goruntime.GOARCH,
