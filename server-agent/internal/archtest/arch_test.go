@@ -83,6 +83,7 @@ var allowedDeps = map[string][]string{
 		"internal/wlrt/docker",
 		"internal/workload",
 	},
+	"cmd/op-guest": {"internal/opguest"},
 	"internal/agent": {
 		"internal/certinstall",
 		"internal/collector",
