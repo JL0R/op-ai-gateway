@@ -4,6 +4,7 @@
 package vm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -198,23 +199,48 @@ func newControl(conn net.Conn) *control {
 	return &control{conn: conn, closed: make(chan struct{}), slot: make(chan struct{}, 1)}
 }
 
-// send writes one frame; ctx ending aborts the write and closes the
-// connection (a frame may be half written). A write that completed before
-// the abort took hold keeps the connection: its expired deadline is
-// cleared.
+// send writes one frame (sendFrames).
 func (c *control) send(ctx context.Context, m vmproto.Msg) error {
+	_, err := c.sendFrames(ctx, m)
+	return err
+}
+
+// sendFrames writes msgs in one write, so a request's frames go out
+// together or not at all. ctx ending aborts the write: when nothing was
+// written the connection stays usable (its expired deadline is cleared)
+// and written is false; a frame cut short closes the connection. A write
+// that completed before the abort took hold keeps the connection too.
+func (c *control) sendFrames(ctx context.Context, msgs ...vmproto.Msg) (written bool, err error) {
+	var buf bytes.Buffer
+	for _, m := range msgs {
+		if err := vmproto.WriteMsg(&buf, m); err != nil {
+			return false, err
+		}
+	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	disarm := armCancel(ctx, c.conn.SetWriteDeadline)
-	err := vmproto.WriteMsg(c.conn, m)
-	if disarm() {
-		if err != nil {
-			c.close()
-			return ctx.Err()
-		}
-		_ = c.conn.SetWriteDeadline(time.Time{})
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	return err
+	disarm := armCancel(ctx, c.conn.SetWriteDeadline)
+	n, err := c.conn.Write(buf.Bytes())
+	fired := disarm()
+	switch {
+	case err == nil:
+		if fired {
+			_ = c.conn.SetWriteDeadline(time.Time{})
+		}
+		return true, nil
+	case n == 0 && fired:
+		_ = c.conn.SetWriteDeadline(time.Time{})
+		return false, ctx.Err()
+	case fired:
+		c.close()
+		return true, ctx.Err()
+	default:
+		c.close()
+		return n > 0, err
+	}
 }
 
 // close closes the connection and fails the request in flight.

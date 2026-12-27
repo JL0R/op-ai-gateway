@@ -4,10 +4,12 @@
 package vm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"op-ai-server-agent/internal/vmproto"
 	"os"
 	"path/filepath"
@@ -467,5 +469,136 @@ func TestRemoveImageKeepsImagesInUse(t *testing.T) {
 	assertReason(t, h.b.RemoveImage(ctx, "registry.example/app:latest"), ReasonNotFound)
 	if n := h.b.PreparingMB(); n != 0 {
 		t.Fatalf("PreparingMB = %d, want 0", n)
+	}
+}
+
+// writeHookConn is the agent's end of a control connection whose writes
+// the test steers: after a write that carries an exec frame it runs
+// onExec; a write that carries only exec_status first waits until a past
+// write deadline is in force (the expired-ctx abort has taken hold).
+type writeHookConn struct {
+	net.Conn
+	mu     sync.Mutex
+	onExec func()
+	past   bool
+	pastCh chan struct{}
+}
+
+func newWriteHookConn(c net.Conn) *writeHookConn {
+	return &writeHookConn{Conn: c, pastCh: make(chan struct{})}
+}
+
+func (c *writeHookConn) setOnExec(f func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onExec = f
+}
+
+func (c *writeHookConn) SetWriteDeadline(t time.Time) error {
+	err := c.Conn.SetWriteDeadline(t)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	past := !t.IsZero() && t.Before(time.Now())
+	switch {
+	case past && !c.past:
+		close(c.pastCh)
+	case !past && c.past:
+		c.pastCh = make(chan struct{})
+	}
+	c.past = past
+	return err
+}
+
+func (c *writeHookConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	onExec := c.onExec
+	c.mu.Unlock()
+	switch {
+	case onExec != nil && bytes.Contains(p, []byte(`"type":"exec",`)):
+		n, err := c.Conn.Write(p)
+		onExec()
+		return n, err
+	case onExec != nil && bytes.Contains(p, []byte(`"type":"exec_status"`)):
+		for {
+			c.mu.Lock()
+			past, ch := c.past, c.pastCh
+			c.mu.Unlock()
+			if past {
+				break
+			}
+			select {
+			case <-ch:
+			case <-time.After(testWait):
+				return 0, errors.New("test: the write deadline never expired")
+			}
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func TestExecDeadlineAfterFirstFrameKeepsControl(t *testing.T) {
+	h := newVMHarness(t)
+	var hook *writeHookConn
+	h.b.dial = func(ctx context.Context, cid, port uint32) (net.Conn, error) {
+		c, err := h.g.dial(ctx, cid, port)
+		if err != nil || port != vmproto.ControlPort {
+			return c, err
+		}
+		hook = newWriteHookConn(c)
+		return hook, nil
+	}
+	id := h.createStart(t, testSpec("ctr_a"))
+	h.g.mu.Lock()
+	h.g.execHold = true
+	h.g.mu.Unlock()
+	dctx := newExpiringCtx()
+	hook.setOnExec(dctx.expire) // the deadline passes right after the exec frame went out
+
+	execID, _, err := h.b.Exec(dctx, id, []string{"/bin/slow"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Exec err = %v, want DeadlineExceeded", err)
+	}
+	hook.setOnExec(nil)
+	r := h.b.runOf(h.inst(t, id))
+	h.b.mu.Lock()
+	ctl := r.ctl
+	h.b.mu.Unlock()
+	if isClosed(ctl.closed) {
+		t.Fatal("an exec deadline closed the guest's control connection")
+	}
+	if req := <-h.g.execReqs; req.ID != execID {
+		t.Fatalf("guest exec %q, want %q", req.ID, execID)
+	}
+	<-h.g.statusReqs // the barrier
+	running, err := h.b.ExecRunning(context.Background(), execID)
+	if err != nil || !running {
+		t.Fatalf("ExecRunning = %v, %v; want true", running, err)
+	}
+	if got := recvString(t, h.g.statusReqs, "an exec_status"); got != execID {
+		t.Fatalf("exec_status for %q, want %q", got, execID)
+	}
+}
+
+func TestControlSendExpiredCtxKeepsConn(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	ctl := newControl(a)
+	defer ctl.close()
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := goAsync(func() error { return ctl.send(ctx, vmproto.Msg{Type: "started"}) })
+	cancel() // before or during the write: the peer reads nothing, so nothing is written
+	if err := waitErr(t, ch); !errors.Is(err, context.Canceled) {
+		t.Fatalf("send err = %v, want context.Canceled", err)
+	}
+	if isClosed(ctl.closed) {
+		t.Fatal("a send that wrote nothing closed the connection")
+	}
+	ch = goAsync(func() error { return ctl.send(context.Background(), vmproto.Msg{Type: "restart"}) })
+	m, err := vmproto.ReadMsg(b)
+	if err != nil || m.Type != "restart" {
+		t.Fatalf("next frame = %+v, %v; want restart", m, err)
+	}
+	if err := waitErr(t, ch); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -193,17 +193,30 @@ func (c *control) do(ctx context.Context, rq *request, msgs ...vmproto.Msg) (sen
 		<-c.slot
 		return false, err
 	}
-	for _, m := range msgs {
-		if err := c.send(ctx, m); err != nil {
-			c.close() // a frame may be half written
-			return true, err
+	// One write: the guest never gets the first frame of a request
+	// without the rest (an exec without its barrier).
+	if written, err := c.sendFrames(ctx, msgs...); err != nil {
+		if !written {
+			c.release(rq)
 		}
+		return written, err
 	}
 	select {
 	case <-rq.done:
 		return true, rq.err
 	case <-ctx.Done():
 		return true, ctx.Err()
+	}
+}
+
+// release frees the slot of rq, a request that never went out, unless
+// close already did.
+func (c *control) release(rq *request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cur == rq {
+		c.cur = nil
+		<-c.slot
 	}
 }
 

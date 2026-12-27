@@ -211,3 +211,20 @@ func TestRemoveEndsLogStreams(t *testing.T) {
 		t.Fatalf("frames = %+v", got)
 	}
 }
+
+func TestLogRingChargesPerLineOverhead(t *testing.T) {
+	h := newLogHub()
+	r := newRun()
+	for range 100_000 {
+		h.add(r, &vmproto.Log{Stream: "stderr", Line: []byte("x")}, time.Time{})
+	}
+	if h.bytes > logRingBytes {
+		t.Fatalf("accounted %d bytes, bound %d", h.bytes, logRingBytes)
+	}
+	if limit := logRingBytes / (1 + logFrameOverhead); len(h.ring) > limit {
+		t.Fatalf("%d one-byte lines kept, at most %d fit the bound", len(h.ring), limit)
+	}
+	if want := len(h.ring) * (1 + logFrameOverhead); h.bytes != want {
+		t.Fatalf("accounted %d bytes for %d lines, want %d", h.bytes, len(h.ring), want)
+	}
+}

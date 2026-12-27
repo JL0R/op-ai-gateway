@@ -14,12 +14,15 @@ import (
 	"time"
 )
 
-// The log bounds: logRingBytes of lines are kept per instance for Logs'
-// replay; a reader that falls logPendingMax behind the guest loses its
+// The log bounds: logRingBytes of lines, each charged logFrameOverhead on
+// top of its bytes, are kept per instance for Logs' replay; a reader that falls logPendingMax behind the guest loses its
 // stream (errLogOverrun) and re-attaches with since.
 const (
 	logRingBytes  = 1 << 20
 	logPendingMax = 2 << 20
+	// logFrameOverhead is what a kept line costs beyond its bytes: the
+	// logFrame and the line's own allocation, charged against logRingBytes.
+	logFrameOverhead = 64
 )
 
 // The stream bytes of the Docker stdcopy framing.
@@ -39,7 +42,8 @@ var (
 // runs, the lines as they arrive until it exits. stderr always, stdout
 // when stdout is set. ctx ending ends the stream with its error. Lines are
 // stamped with the agent's clock when they arrive (the guest's clock is
-// not trusted); the last logRingBytes of lines are kept across boots.
+// not trusted); the latest lines within logRingBytes (each charged
+// logFrameOverhead) are kept across boots.
 func (b *Backend) Logs(ctx context.Context, id string, since time.Time, stdout bool) (io.ReadCloser, error) {
 	in := b.lookup(id)
 	if in == nil {
@@ -142,9 +146,9 @@ func (h *logHub) add(r *vmRun, l *vmproto.Log, at time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.ring = append(h.ring, logFrame{stream: stream, line: l.Line, at: at})
-	h.bytes += len(l.Line)
+	h.bytes += len(l.Line) + logFrameOverhead
 	for h.bytes > logRingBytes && len(h.ring) > 1 {
-		h.bytes -= len(h.ring[0].line)
+		h.bytes -= len(h.ring[0].line) + logFrameOverhead
 		h.ring[0] = logFrame{}
 		h.ring = h.ring[1:]
 	}

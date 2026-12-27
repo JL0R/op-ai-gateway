@@ -32,6 +32,21 @@ type vsockConn struct {
 func (c *vsockConn) LocalAddr() net.Addr  { return c.local }
 func (c *vsockConn) RemoteAddr() net.Addr { return c.remote }
 
+// CloseWrite half-closes the stream: the guest's tcp bridge passes the EOF
+// on and keeps sending the response (httputil.ReverseProxy half-closes an
+// upgraded backend connection when the client's side ends).
+func (c *vsockConn) CloseWrite() error {
+	rc, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var serr error
+	if err := rc.Control(func(fd uintptr) { serr = unix.Shutdown(int(fd), unix.SHUT_WR) }); err != nil {
+		return err
+	}
+	return serr
+}
+
 // DialVsock connects to cid:port over AF_VSOCK, honouring ctx.
 func DialVsock(ctx context.Context, cid, port uint32) (net.Conn, error) {
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
