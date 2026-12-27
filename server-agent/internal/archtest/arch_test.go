@@ -226,6 +226,7 @@ var allowedDeps = map[string][]string{
 	"internal/mirror/store": {},
 	"internal/mirrorsetup":  {"internal/mirror/clientcfg"},
 	"internal/ocipull":      {},
+	"internal/opguest":      {"internal/vmproto"},
 	"internal/pkgfmt":       {},
 	"internal/resumable":    {},
 	"internal/rpcrelay":     {},
