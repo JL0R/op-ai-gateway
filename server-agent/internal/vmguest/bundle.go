@@ -87,13 +87,25 @@ func BuildBundle(o BundleOptions) (Hashes, error) {
 	}
 	manifest = append(manifest, '\n')
 
-	files := []struct {
-		name string
-		data []byte
-	}{{kernelName, kernel}, {initramfsName, initramfs}, {manifestName, manifest}, {sourcesName, sources}}
-	dir := filepath.Join(o.OutDir, o.Arch)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	files := []bundleFile{{kernelName, kernel}, {initramfsName, initramfs}, {manifestName, manifest}, {sourcesName, sources}}
+	if err := writeBundleFiles(o.OutDir, o.Arch, files); err != nil {
 		return Hashes{}, err
+	}
+	return Hashes{Kernel: sha256Hex(kernel), Initramfs: sha256Hex(initramfs), Manifest: sha256Hex(manifest)}, nil
+}
+
+// bundleFile is one file of the bundle.
+type bundleFile struct {
+	name string
+	data []byte
+}
+
+// writeBundleFiles writes files into <outDir>/<arch>/ and as the tarball
+// <outDir>/op-guest-linux-<arch>.tar.gz, each atomically.
+func writeBundleFiles(outDir, arch string, files []bundleFile) error {
+	dir := filepath.Join(outDir, arch)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
 	var tarball bytes.Buffer
 	zw, _ := gzip.NewWriterLevel(&tarball, gzip.BestCompression)
@@ -101,26 +113,23 @@ func BuildBundle(o BundleOptions) (Hashes, error) {
 	mtime := time.Now().UTC().Truncate(time.Second)
 	for _, f := range files {
 		if err := writeFileAtomic(filepath.Join(dir, f.name), f.data); err != nil {
-			return Hashes{}, err
+			return err
 		}
 		h := &tar.Header{Name: f.name, Mode: 0o644, Size: int64(len(f.data)), ModTime: mtime, Typeflag: tar.TypeReg, Format: tar.FormatPAX}
 		if err := tw.WriteHeader(h); err != nil {
-			return Hashes{}, err
+			return err
 		}
 		if _, err := tw.Write(f.data); err != nil {
-			return Hashes{}, err
+			return err
 		}
 	}
 	if err := tw.Close(); err != nil {
-		return Hashes{}, err
+		return err
 	}
 	if err := zw.Close(); err != nil {
-		return Hashes{}, err
+		return err
 	}
-	if err := writeFileAtomic(filepath.Join(o.OutDir, bundleFilename(o.Arch)), tarball.Bytes()); err != nil {
-		return Hashes{}, err
-	}
-	return Hashes{Kernel: sha256Hex(kernel), Initramfs: sha256Hex(initramfs), Manifest: sha256Hex(manifest)}, nil
+	return writeFileAtomic(filepath.Join(outDir, bundleFilename(arch)), tarball.Bytes())
 }
 
 func (o BundleOptions) validate() error {
@@ -149,19 +158,10 @@ func buildBoot(apkPath, arch string, opguest, mke2fs []byte) (kernel, initramfs 
 	if got := pkgInfoArch(meta[".PKGINFO"]); got != arch {
 		return nil, nil, fmt.Errorf("%s: package arch %q, want %q", apkPath, got, arch)
 	}
-	var kernelNames, modDirs []string
-	for name := range meta {
-		switch {
-		case strings.HasPrefix(name, "boot/vmlinuz"):
-			kernelNames = append(kernelNames, name)
-		case path.Base(name) == "modules.dep":
-			modDirs = append(modDirs, path.Dir(name))
-		}
+	kernelPath, modDir, err := kernelAndModDir(apkPath, meta)
+	if err != nil {
+		return nil, nil, err
 	}
-	if len(kernelNames) != 1 || len(modDirs) != 1 {
-		return nil, nil, fmt.Errorf("%s: want one kernel and one module dir, found %v and %v", apkPath, kernelNames, modDirs)
-	}
-	modDir := modDirs[0]
 	order, err := ResolveModules(meta[modDir+"/modules.dep"], meta[modDir+"/modules.builtin"], GuestModules)
 	if err != nil {
 		return nil, nil, err
@@ -179,20 +179,9 @@ func buildBoot(apkPath, arch string, opguest, mke2fs []byte) (kernel, initramfs 
 	img.add("init", modeRegular|0o755, opguest)
 	img.add("sbin/mke2fs", modeRegular|0o755, mke2fs)
 	img.addNode("dev/console", modeCharDev|0o600, 5, 1)
-	var loadOrder strings.Builder
-	for _, p := range order {
-		data, ok := mods[modDir+"/"+p]
-		if !ok {
-			return nil, nil, fmt.Errorf("%s: module %s listed in modules.dep is not in the package", apkPath, p)
-		}
-		ko, koData, err := DecompressModule(p, data)
-		if err != nil {
-			return nil, nil, err
-		}
-		img.add("lib/modules/"+ko, modeRegular|0o644, koData)
-		loadOrder.WriteString(ko + "\n")
+	if err := addModules(img, apkPath, modDir, order, mods); err != nil {
+		return nil, nil, err
 	}
-	img.add("lib/modules/modules.order", modeRegular|0o644, []byte(loadOrder.String()))
 
 	var cpio bytes.Buffer
 	zw, _ := gzip.NewWriterLevel(&cpio, gzip.BestCompression)
@@ -202,7 +191,46 @@ func buildBoot(apkPath, arch string, opguest, mke2fs []byte) (kernel, initramfs 
 	if err := zw.Close(); err != nil {
 		return nil, nil, err
 	}
-	return meta[kernelNames[0]], cpio.Bytes(), nil
+	return meta[kernelPath], cpio.Bytes(), nil
+}
+
+// kernelAndModDir finds the one kernel and the one module dir among the
+// apk files in meta.
+func kernelAndModDir(apkPath string, meta map[string][]byte) (kernel, modDir string, err error) {
+	var kernelNames, modDirs []string
+	for name := range meta {
+		switch {
+		case strings.HasPrefix(name, "boot/vmlinuz"):
+			kernelNames = append(kernelNames, name)
+		case path.Base(name) == "modules.dep":
+			modDirs = append(modDirs, path.Dir(name))
+		}
+	}
+	if len(kernelNames) != 1 || len(modDirs) != 1 {
+		return "", "", fmt.Errorf("%s: want one kernel and one module dir, found %v and %v", apkPath, kernelNames, modDirs)
+	}
+	return kernelNames[0], modDirs[0], nil
+}
+
+// addModules adds the modules of order (paths below modDir, from mods)
+// decompressed to .ko under lib/modules, and lib/modules/modules.order
+// listing them in load order.
+func addModules(img *initramfs, apkPath, modDir string, order []string, mods map[string][]byte) error {
+	var loadOrder strings.Builder
+	for _, p := range order {
+		data, ok := mods[modDir+"/"+p]
+		if !ok {
+			return fmt.Errorf("%s: module %s listed in modules.dep is not in the package", apkPath, p)
+		}
+		ko, koData, err := DecompressModule(p, data)
+		if err != nil {
+			return err
+		}
+		img.add("lib/modules/"+ko, modeRegular|0o644, koData)
+		loadOrder.WriteString(ko + "\n")
+	}
+	img.add("lib/modules/modules.order", modeRegular|0o644, []byte(loadOrder.String()))
+	return nil
 }
 
 func extractAPKFile(p string, want func(string) bool) (map[string][]byte, error) {

@@ -106,35 +106,54 @@ func (c *Checker) Check() (Bundle, string) {
 			return Bundle{}, readReason(err)
 		}
 	}
-	raw, err := os.ReadFile(manifest)
-	if err != nil {
-		return Bundle{}, readReason(err)
+	m, raw, reason := c.readManifest(manifest)
+	if reason != "" {
+		return Bundle{}, reason
 	}
-	var m Manifest
+	if reason := c.checkHashes(raw, kernel, initramfs); reason != "" {
+		return Bundle{}, reason
+	}
+	return Bundle{Dir: c.dir, Kernel: kernel, Initramfs: initramfs, Manifest: m}, ""
+}
+
+// readManifest reads and parses guest.json and checks its version,
+// protocol and architecture against the agent's; reason is "" when it
+// matches.
+func (c *Checker) readManifest(path string) (m Manifest, raw []byte, reason string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Manifest{}, nil, readReason(err)
+	}
 	if json.Unmarshal(raw, &m) != nil {
-		return Bundle{}, reasonMismatch
+		return Manifest{}, nil, reasonMismatch
 	}
 	if m.Version != c.agentVersion || m.Proto != vmproto.Version || m.Arch != c.goarch {
-		return Bundle{}, reasonMismatch
+		return Manifest{}, nil, reasonMismatch
 	}
+	return m, raw, ""
+}
+
+// checkHashes compares the sha256 of the manifest bytes raw, the kernel and
+// the initramfs with the compiled hashes; reason is "" when all match.
+func (c *Checker) checkHashes(raw []byte, kernel, initramfs string) string {
 	want := strings.Split(c.expected, ":")
 	if len(want) != 3 {
-		return Bundle{}, reasonMismatch
+		return reasonMismatch
 	}
 	sum := sha256.Sum256(raw)
 	if !strings.EqualFold(hex.EncodeToString(sum[:]), want[2]) {
-		return Bundle{}, reasonMismatch
+		return reasonMismatch
 	}
 	for i, p := range []string{kernel, initramfs} {
 		got, err := c.fileHash(p)
 		if err != nil {
-			return Bundle{}, readReason(err)
+			return readReason(err)
 		}
 		if !strings.EqualFold(got, want[i]) {
-			return Bundle{}, reasonMismatch
+			return reasonMismatch
 		}
 	}
-	return Bundle{Dir: c.dir, Kernel: kernel, Initramfs: initramfs, Manifest: m}, ""
+	return ""
 }
 
 // readReason maps a failed stat or read to a reason: absent is missing, any

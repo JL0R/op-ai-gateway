@@ -56,63 +56,83 @@ func ResolveModules(dep, builtin []byte, want [][]string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	r := &moduleResolver{deps: deps, byName: byName, builtins: parseModulesBuiltin(builtin), state: map[string]int{}}
+	for _, group := range want {
+		satisfied, err := r.satisfy(group)
+		if err != nil {
+			return nil, err
+		}
+		if !satisfied {
+			return nil, fmt.Errorf("kernel module %s is neither in modules.dep nor in modules.builtin", strings.Join(group, " | "))
+		}
+	}
+	return r.order, nil
+}
+
+// parseModulesBuiltin is the set of module names modules.builtin lists.
+func parseModulesBuiltin(builtin []byte) map[string]bool {
 	builtins := map[string]bool{}
 	for _, line := range strings.Split(string(builtin), "\n") {
 		if line = strings.TrimSpace(line); line != "" {
 			builtins[moduleName(line)] = true
 		}
 	}
+	return builtins
+}
 
-	var order []string
-	const (
-		visiting = 1
-		done     = 2
-	)
-	state := map[string]int{}
-	var visit func(p string) error
-	visit = func(p string) error {
-		switch state[p] {
-		case done:
-			return nil
-		case visiting:
-			return fmt.Errorf("modules.dep: dependency cycle at %s", p)
+// Visit states of a module path in moduleResolver.state.
+const (
+	moduleVisiting = 1
+	moduleDone     = 2
+)
+
+// moduleResolver collects the load order of ResolveModules.
+type moduleResolver struct {
+	deps     map[string][]string // modules.dep: path → dependency paths
+	byName   map[string]string   // module name → modules.dep path
+	builtins map[string]bool     // names in modules.builtin
+	state    map[string]int      // path → moduleVisiting | moduleDone
+	order    []string            // paths in load order
+}
+
+// satisfy resolves the first name of group that is built in (nothing to
+// load) or in modules.dep (loaded after its dependencies); false when no
+// name of group is either.
+func (r *moduleResolver) satisfy(group []string) (bool, error) {
+	for _, name := range group {
+		n := strings.ReplaceAll(name, "-", "_")
+		if r.builtins[n] {
+			return true, nil
 		}
-		ds, ok := deps[p]
-		if !ok {
-			return fmt.Errorf("modules.dep: %s is a dependency but has no line of its own", p)
+		if p, ok := r.byName[n]; ok {
+			return true, r.visit(p)
 		}
-		state[p] = visiting
-		for _, d := range ds {
-			if err := visit(d); err != nil {
-				return err
-			}
-		}
-		state[p] = done
-		order = append(order, p)
+	}
+	return false, nil
+}
+
+// visit appends p to the order after its dependencies, each once; a cycle
+// or a dependency without a line of its own is an error.
+func (r *moduleResolver) visit(p string) error {
+	switch r.state[p] {
+	case moduleDone:
 		return nil
+	case moduleVisiting:
+		return fmt.Errorf("modules.dep: dependency cycle at %s", p)
 	}
-
-	for _, group := range want {
-		satisfied := false
-		for _, name := range group {
-			n := strings.ReplaceAll(name, "-", "_")
-			if builtins[n] {
-				satisfied = true
-				break
-			}
-			if p, ok := byName[n]; ok {
-				if err := visit(p); err != nil {
-					return nil, err
-				}
-				satisfied = true
-				break
-			}
-		}
-		if !satisfied {
-			return nil, fmt.Errorf("kernel module %s is neither in modules.dep nor in modules.builtin", strings.Join(group, " | "))
+	ds, ok := r.deps[p]
+	if !ok {
+		return fmt.Errorf("modules.dep: %s is a dependency but has no line of its own", p)
+	}
+	r.state[p] = moduleVisiting
+	for _, d := range ds {
+		if err := r.visit(d); err != nil {
+			return err
 		}
 	}
-	return order, nil
+	r.state[p] = moduleDone
+	r.order = append(r.order, p)
+	return nil
 }
 
 // parseModulesDep parses "path: dep dep ..." lines into path → deps and
