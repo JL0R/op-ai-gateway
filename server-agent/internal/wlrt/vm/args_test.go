@@ -32,7 +32,7 @@ func TestQEMUArgsX86(t *testing.T) {
 -device vhost-vsock-pci,guest-cid=100002
 -netdev stream,id=n0,server=off,addr.type=unix,addr.path=/s/net.sock -device virtio-net-pci,netdev=n0
 -qmp unix:/s/qmp.sock,server=on,wait=off
--chardev stdio,id=ser0,signal=off -serial chardev:ser0`)...)
+-chardev ringbuf,id=ser0,size=65536 -serial chardev:ser0`)...)
 	if !slices.Equal(got, want) {
 		t.Fatalf("argv mismatch\n got: %q\nwant: %q", got, want)
 	}
@@ -50,7 +50,7 @@ func TestQEMUArgsAarch64(t *testing.T) {
 	want = append(want, strings.Fields(`-device vhost-vsock-pci,guest-cid=100002
 -netdev stream,id=n0,server=off,addr.type=unix,addr.path=/s/net.sock -device virtio-net-pci,netdev=n0
 -qmp unix:/s/qmp.sock,server=on,wait=off
--chardev stdio,id=ser0,signal=off -serial chardev:ser0`)...)
+-chardev ringbuf,id=ser0,size=65536 -serial chardev:ser0`)...)
 	if !slices.Equal(got, want) {
 		t.Fatalf("argv mismatch\n got: %q\nwant: %q", got, want)
 	}

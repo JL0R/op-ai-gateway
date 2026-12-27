@@ -11,6 +11,7 @@ const (
 	ReasonExited              = "exited"
 	ReasonStartTimeout        = "start_timeout"
 	ReasonGuestMismatch       = "guest_mismatch"
+	ReasonStartFailed         = "start_failed"
 	ReasonRootfsPrepareFailed = "rootfs_prepare_failed"
 	ReasonImagePullFailed     = "image_pull_failed"
 	ReasonImageDigestRequired = "image_digest_required"

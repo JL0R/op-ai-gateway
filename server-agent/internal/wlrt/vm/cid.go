@@ -63,3 +63,10 @@ func (a *cidAlloc) Taboo(cid uint32) {
 	a.taboo[cid] = true
 	delete(a.held, cid)
 }
+
+// isHeld reports whether cid is held by a VM of this process.
+func (a *cidAlloc) isHeld(cid uint32) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.held[cid]
+}

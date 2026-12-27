@@ -68,11 +68,17 @@ func qemuArgs(t Tools, m MachineSpec) []string {
 			"-netdev", "stream,id=n0,server=off,addr.type=unix,addr.path="+m.NetSocket,
 			"-device", "virtio-net-pci,netdev=n0")
 	}
+	// The serial console is a 64 KiB ring inside qemu (QMP ringbuf-read),
+	// never a pipe or file of the agent's: the guest cannot fill a host
+	// disk through it, and qemu holds no fd that dies with the agent.
 	return append(a,
 		"-qmp", "unix:"+m.QMPSocket+",server=on,wait=off",
-		"-chardev", "stdio,id=ser0,signal=off", "-serial", "chardev:ser0",
+		"-chardev", fmt.Sprintf("ringbuf,id=ser0,size=%d", serialRingBytes), "-serial", "chardev:ser0",
 	)
 }
+
+// serialRingBytes is the size of the serial console ring (a power of two).
+const serialRingBytes = 64 << 10
 
 // virtiofsdArgs builds the virtiofsd argv for one share.
 func virtiofsdArgs(socket, dir string, readOnly bool) []string {
