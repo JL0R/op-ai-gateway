@@ -150,7 +150,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		// (the principal's bearer is only forwarded for service tokens).
 		p.Bearer, p.OAuthClientID, p.OAuthGrantID = "", oauth.ClientID, oauth.GrantID
 	}
-	r = r.WithContext(mcpgw.WithPrincipal(ctx, p))
+	ctx = mcpgw.WithPrincipal(ctx, p)
+	// An agent session's run token is a call inside the session's chat. When the
+	// chat cannot be established (session gone, another user's, unreadable) the
+	// call proceeds without one, as an external client's does.
+	if chatID, err := s.agentSessionChat(ctx, token); err == nil && chatID != "" {
+		ctx = mcpgw.WithChatID(ctx, chatID)
+	}
+	r = r.WithContext(ctx)
 	s.mcp.Handler().ServeHTTP(newMCPDeadlineWriter(w, mcpStreamIdleTimeout), r)
 }
 

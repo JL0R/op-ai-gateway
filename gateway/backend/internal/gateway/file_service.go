@@ -26,23 +26,13 @@ var _ files.Backend = (*fileService)(nil)
 
 // chatFor is the chat the roots of a call belong to: the chat of a chat run
 // (carried in ctx), the chat of an agent session for its run token, "" for an
-// external /mcp client. An agent session of another user, or one that is gone,
-// is not found.
+// external /mcp client. An agent session of another user, one that is gone, or
+// one whose chat the user may not read is not found.
 func (f *fileService) chatFor(ctx context.Context, p mcpgw.Principal, chatID string) (string, error) {
 	if chatID != "" || p.Token.AgentSessionID == "" {
 		return chatID, nil
 	}
-	if f.s.Routes == nil {
-		return "", areas.ErrNotFound
-	}
-	sess, err := f.s.Routes.AgentSessionByID(ctx, p.Token.AgentSessionID)
-	if isStoreNotFound(err) || (err == nil && sess.UserID != p.Token.UserID) {
-		return "", areas.ErrNotFound
-	}
-	if err != nil {
-		return "", err
-	}
-	return sess.ChatID, nil
+	return f.s.agentSessionChat(ctx, p.Token)
 }
 
 // areaRoots is the portal's roots of the call. A principal without a user (a

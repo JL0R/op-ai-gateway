@@ -37,6 +37,11 @@ type filePortal struct {
 	off     error    // returned by FileRoots when set
 }
 
+// ChatAccess lets every chat be read; the access rules have their own tests.
+func (p *filePortal) ChatAccess(context.Context, auth.Token, string) (portal.ChatAccessDTO, error) {
+	return portal.ChatAccessDTO{Read: true}, nil
+}
+
 func (p *filePortal) FileRoots(_ context.Context, userID, chatID string) ([]portal.AreaRoot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

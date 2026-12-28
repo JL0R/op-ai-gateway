@@ -14,6 +14,7 @@ import (
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -104,7 +105,28 @@ func (f *approvalFrontend) next(t *testing.T, kind string) acphub.Event {
 }
 
 // countingMCPBuiltin counts the calls that reach a tool.
-type countingMCPBuiltin struct{ calls atomic.Int32 }
+type countingMCPBuiltin struct {
+	calls atomic.Int32
+	chats chatIDLog
+}
+
+// chatIDLog records the chat id each call ran in.
+type chatIDLog struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (l *chatIDLog) add(id string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ids = append(l.ids, id)
+}
+
+func (l *chatIDLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.ids)
+}
 
 func (b *countingMCPBuiltin) Tools(ctx context.Context, p mcpgw.Principal, srv routing.McpServer) ([]mcpgw.Tool, error) {
 	return fakeMCPBuiltin{}.Tools(ctx, p, srv)
@@ -112,6 +134,7 @@ func (b *countingMCPBuiltin) Tools(ctx context.Context, p mcpgw.Principal, srv r
 
 func (b *countingMCPBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, tool string, args json.RawMessage) (mcpgw.Result, error) {
 	b.calls.Add(1)
+	b.chats.add(mcpgw.ChatIDFrom(ctx))
 	return fakeMCPBuiltin{}.Call(ctx, p, srv, tool, args)
 }
 
