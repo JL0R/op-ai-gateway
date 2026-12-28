@@ -123,7 +123,13 @@ func (k blobPartKind) accepts(mediaType string) bool {
 		// A file holds any type, vetted only for syntax: whether it may be shown
 		// inline is decided when it is served (InlineChatBlobType).
 		parsed, params, err := mime.ParseMediaType(mediaType)
-		return err == nil && len(params) == 0 && parsed == mediaType
+		if err != nil || len(params) != 0 || parsed != mediaType {
+			return false
+		}
+		// ParseMediaType also takes a bare token ("foo") and a wildcard
+		// ("*/*"); a concrete type/subtype is required.
+		typ, sub, ok := strings.Cut(mediaType, "/")
+		return ok && typ != "" && sub != "" && !strings.ContainsAny(mediaType, "*") && !strings.Contains(sub, "/")
 	}
 	if _, listed := chatBlobMediaTypes[mediaType]; !listed {
 		return false
@@ -352,7 +358,8 @@ func isDataURL(url string) bool {
 // upload (or a resolved reference, see resolveImageRunSource) as an edit's source
 // image both parse through it, so the executor cannot accept a spelling the store
 // refused, and a url it cannot read is never sent anywhere. An audio part's url
-// goes through the same parse with its own family (DecodeAudioDataURL).
+// goes through the same parse with its own family (DecodeAudioDataURL), and a file
+// part's with its own rule (any well-formed type/subtype, no allow-list).
 func DecodeImageDataURL(url string) (string, []byte, error) {
 	return decodeDataURL(url, imagePartKind)
 }

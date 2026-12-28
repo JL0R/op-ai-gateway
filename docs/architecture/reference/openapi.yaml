@@ -3089,7 +3089,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
   /api/portal/chat-blobs/{id}:
     parameters:
-      - { name: id, in: path, required: true, schema: { type: string }, description: 'Blob id, "blob_" + 32 hex digits, as it appears in an image_url.url or audio_url.url of a stored chat transcript.' }
+      - { name: id, in: path, required: true, schema: { type: string }, description: 'Blob id, "blob_" + 32 hex digits, as it appears in an image_url.url, audio_url.url or file.url of a stored chat transcript.' }
     get:
       tags: [portal]
       summary: Raw bytes of one stored chat image, speech WAV or transcription clip (owner-scoped, hardened)
@@ -3104,14 +3104,16 @@ paths:
         window is not extended). Ownership applies whatever the credential.
         Authorization is on the blob's own chat: it must belong to
         the session's user, otherwise 404 portal.chat_blob_not_found, which is
-        also the answer for a missing, deleted, evicted or non-servable blob (no
-        existence leak). The response Content-Type is always one of the
+        also the answer for a missing, deleted, evicted or foreign blob (no
+        existence leak). Any stored type is served (a file part may hold any
+        type; an empty one goes out as application/octet-stream), but only the
         allow-listed image/png, image/jpeg, image/webp, image/gif, audio/wav
         (a speech reply) and the transcription clip input types audio/webm,
-        audio/mpeg, audio/mp4, audio/ogg,
-        and the response carries X-Content-Type-Options nosniff, a
-        Content-Security-Policy of default-src 'none', Content-Disposition
-        inline and Cache-Control private, no-store. The body is written whole
+        audio/mpeg, audio/mp4, audio/ogg, as an exact match, are served
+        Content-Disposition inline; every other type is served attachment.
+        The response carries X-Content-Type-Options nosniff, a
+        Content-Security-Policy of default-src 'none', the Content-Disposition
+        above and Cache-Control private, no-store. The body is written whole
         with a Content-Length and no Range request is answered. 500
         portal.chat_blob_failed when the store or the cipher fails.
       security: [{ sessionCookie: [] }, { bearerAuth: [] }]
@@ -3121,7 +3123,7 @@ paths:
           headers:
             X-Content-Type-Options: { schema: { type: string, enum: [nosniff] } }
             Content-Security-Policy: { schema: { type: string, enum: ["default-src 'none'"] } }
-            Content-Disposition: { schema: { type: string, enum: [inline] } }
+            Content-Disposition: { schema: { type: string, enum: [inline, attachment] } }
             Cache-Control: { schema: { type: string, enum: ['private, no-store'] } }
           content:
             image/png: { schema: { type: string, format: binary } }
@@ -3133,6 +3135,7 @@ paths:
             audio/mpeg: { schema: { type: string, format: binary } }
             audio/mp4: { schema: { type: string, format: binary } }
             audio/ogg: { schema: { type: string, format: binary } }
+            application/octet-stream: { schema: { type: string, format: binary } }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '405': { description: 'Any method other than GET (Allow: GET).' }

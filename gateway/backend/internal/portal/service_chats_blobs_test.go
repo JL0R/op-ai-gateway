@@ -933,10 +933,12 @@ func TestFilePartRefusesMalformedMediaType(t *testing.T) {
 	chatID := e.emptyChat(t)
 	before := string(e.stored(t, chatID))
 
-	_, err := e.send(chatID, json.RawMessage(fmt.Sprintf(
-		`[{"type":"file","file":{"url":%q,"name":"a.bin"}}]`, "data:not a type;base64,AAEC")))
-	if !errors.Is(err, ErrChatBlobTypeUnsupported) {
-		t.Fatalf("PrepareChatRun = %v, want ErrChatBlobTypeUnsupported", err)
+	for _, url := range []string{"data:not a type;base64,AAEC", "data:foo;base64,AAEC", "data:*/*;base64,AAEC"} {
+		_, err := e.send(chatID, json.RawMessage(fmt.Sprintf(
+			`[{"type":"file","file":{"url":%q,"name":"a.bin"}}]`, url)))
+		if !errors.Is(err, ErrChatBlobTypeUnsupported) {
+			t.Fatalf("%s: PrepareChatRun = %v, want ErrChatBlobTypeUnsupported", url, err)
+		}
 	}
 	if e.rec.storedBlobs() != 0 || len(e.rec.saves) != 0 {
 		t.Fatalf("a refused turn reached the store: %d saves, %d blobs", len(e.rec.saves), e.rec.storedBlobs())

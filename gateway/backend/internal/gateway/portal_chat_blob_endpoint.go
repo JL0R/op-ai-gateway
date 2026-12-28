@@ -18,7 +18,7 @@ import (
 const chatBlobRoutePrefix = "/api/portal/chat-blobs/"
 
 // handlePortalChatBlob serves GET /api/portal/chat-blobs/{id}: the raw bytes of
-// a chat image -- or a speech reply's WAV -- that the transcript references by
+// a chat image, a speech reply's WAV or any other file that the transcript references by
 // this url (the run commit moved them out of the sealed document into
 // chat_blobs). It feeds the browser's <img> (and the audio player's fetch), so it
 // takes the standard portal auth like every other /api/portal/chats*
@@ -31,14 +31,15 @@ const chatBlobRoutePrefix = "/api/portal/chat-blobs/"
 // (portal.Service.ChatBlobBytes), on the BLOB's own chat -- never on a chat
 // that merely mentions the id, because a transcript can carry a url to anyone's
 // blob (create and a bare autosave do not validate the urls they store). A blob
-// that is missing, evicted, someone else's or of a type that is not servable is
+// that is missing, evicted, or someone else's is
 // the same 404 with the blob-specific code (no existence leak).
 //
 // The body is user-influenced bytes on a same-origin, cookie-authenticated,
-// navigable url, so it is served locked down: the stored (allow-listed) type
-// and nothing else as Content-Type, nosniff, a CSP that forbids everything,
-// inline disposition (an <img> renders it; a navigation to it cannot execute
-// anything) and no caching of the decrypted bytes.
+// navigable url, so it is served locked down: the stored type and nothing else
+// as Content-Type, nosniff, a CSP that forbids everything, inline disposition
+// only for the allow-listed image and audio types (portal.InlineChatBlobType,
+// an exact match) and attachment for every other type, and no caching of the
+// decrypted bytes.
 //
 // A chat of N images opens N of these in parallel, so the session check is the
 // passive one (requireWebScopeNoTouch): the same validation, without the
@@ -64,12 +65,23 @@ func (s *Server) handlePortalChatBlob(w http.ResponseWriter, r *http.Request) {
 		writePortalChatBlobError(w, err)
 		return
 	}
+	// Any stored type is served, but only the allow-listed images and audio
+	// render inline; every other type (HTML, SVG, ...) is a download, so a file
+	// body can never run in the portal's origin. An empty stored type goes out
+	// as octet-stream rather than as no type at all.
+	disposition := "attachment"
+	if portal.InlineChatBlobType(contentType) {
+		disposition = "inline"
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
 	h := w.Header()
 	h.Set("Content-Type", contentType)
 	h.Set("Content-Length", strconv.Itoa(len(data)))
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Security-Policy", "default-src 'none'")
-	h.Set("Content-Disposition", "inline")
+	h.Set("Content-Disposition", disposition)
 	h.Set("Cache-Control", "private, no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
