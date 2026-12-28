@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"op-ai-gateway/internal/areacrypt"
 	"sync"
 	"time"
@@ -90,6 +91,9 @@ type areaState struct {
 	// refreshGate serializes refreshes the same way, so a burst of reads of
 	// a stale tree sends one journal read, not one each.
 	refreshGate chan struct{}
+	// wake (one slot) ends the subscription's backoff early: AwaitArea
+	// pokes it once the storage server serves an area it refused before.
+	wake chan struct{}
 
 	mu sync.Mutex // guards tree, heard, used and the refresh counters
 	// refreshStarts counts the refreshes started and refreshEnds those that
@@ -170,7 +174,7 @@ func (c *Client) startArea(acc Access) *areaState {
 	st := &areaState{
 		id: acc.AreaID, target: acc.Target, keys: acc.Keys, now: c.now,
 		tp:       newTransport(acc, c.o.HTTP(acc.Target)),
-		loadGate: make(chan struct{}, 1), refreshGate: make(chan struct{}, 1),
+		loadGate: make(chan struct{}, 1), refreshGate: make(chan struct{}, 1), wake: make(chan struct{}, 1),
 		cancel: cancel,
 	}
 	c.wg.Add(1)
@@ -526,12 +530,22 @@ func (st *areaState) reached(seq uint64) bool {
 func (st *areaState) run(ctx context.Context) {
 	const minBackoff, maxBackoff = time.Second, 30 * time.Second
 	backoff := minBackoff
+	// pause sleeps the backoff and doubles it; a wake ends the sleep at once
+	// and starts the backoff over.
+	pause := func() bool {
+		woken, ok := st.sleepOrWake(ctx, backoff)
+		if woken {
+			backoff = minBackoff
+		} else {
+			backoff = min(backoff*2, maxBackoff)
+		}
+		return ok
+	}
 	for ctx.Err() == nil {
 		if err := st.refresh(ctx); err != nil {
-			if !sleepCtx(ctx, backoff) {
+			if !pause() {
 				return
 			}
-			backoff = min(backoff*2, maxBackoff)
 			continue
 		}
 		t := st.current()
@@ -559,10 +573,33 @@ func (st *areaState) run(ctx context.Context) {
 		if got {
 			backoff = minBackoff
 		}
-		if !sleepCtx(ctx, backoff) {
+		if !pause() {
 			return
 		}
-		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
+// sleepOrWake sleeps d, or until a poke of the wake channel (woken) or the
+// end of ctx (not ok).
+func (st *areaState) sleepOrWake(ctx context.Context, d time.Duration) (woken, ok bool) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false, false
+	case <-st.wake:
+		return true, true
+	case <-t.C:
+		return false, true
+	}
+}
+
+// poke wakes the subscription out of its backoff; a poke while one is
+// pending is dropped.
+func (st *areaState) poke() {
+	select {
+	case st.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -575,4 +612,54 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// awaitMaxPause caps the pause between AwaitArea's attempts.
+const awaitMaxPause = time.Second
+
+// AwaitArea waits until the storage server serves areaID, for an area that
+// was just created: its storage agent learns the grant only once it fetched
+// the transfer document again, and until then answers 401. It loads the
+// tree (the load the first operation would do, so a success leaves it
+// cached) and retries only that 401, with pauses from AwaitPause doubling up
+// to a second; no retry starts once AwaitBudget has passed, and the last
+// error (files.storage_unavailable) is returned. AwaitBudget bounds the
+// retries, not the whole call: an attempt may still wait for the load gate
+// or a slow answer. Any other failure is returned at once, and the end of
+// ctx ends the wait. A load that succeeds after a refusal wakes the area's
+// subscription, which was refused too and would otherwise sit out its
+// backoff before it follows the journal.
+func (c *Client) AwaitArea(ctx context.Context, areaID string) error {
+	st, err := c.area(ctx, areaID, false)
+	if err != nil {
+		return err
+	}
+	start, pause, refused := time.Now(), c.o.AwaitPause, false
+	for {
+		err := st.ensure(ctx)
+		if err == nil && refused {
+			// The subscription was refused like this load and sits in its
+			// backoff: start it now.
+			st.poke()
+		}
+		if err == nil || !ungranted(err) {
+			return err
+		}
+		refused = true
+		left := c.o.AwaitBudget - time.Since(start)
+		if left <= 0 {
+			return err
+		}
+		if !sleepCtx(ctx, min(pause, left)) {
+			return ctx.Err()
+		}
+		pause = min(pause*2, awaitMaxPause)
+	}
+}
+
+// ungranted reports the storage server's 401: it does not (yet) hold a
+// grant of the area for the key.
+func ungranted(err error) bool {
+	var se *storageError
+	return errors.As(err, &se) && se.status == http.StatusUnauthorized
 }

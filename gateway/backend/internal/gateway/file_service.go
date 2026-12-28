@@ -92,7 +92,10 @@ func (f *fileService) Roots(ctx context.Context, p mcpgw.Principal, chatID strin
 
 // EnsureArea implements files.Backend. The roots are computed again for the
 // call, so the scope of root.Path is the caller's own, never taken from the
-// model.
+// model. Its callers ask only for a root that had no area: the area may have
+// just been created, and its storage server learns the grant only once its
+// agent fetched the transfer document again, so EnsureArea waits (bounded)
+// until the storage server serves the area.
 func (f *fileService) EnsureArea(ctx context.Context, p mcpgw.Principal, chatID string, root files.Root) (string, error) {
 	roots, err := f.areaRoots(ctx, p, chatID)
 	if err != nil {
@@ -109,9 +112,13 @@ func (f *fileService) EnsureArea(ctx context.Context, p mcpgw.Principal, chatID 
 		if r.OwnerKind != "" {
 			ownerKind, ownerID = r.OwnerKind, r.OwnerID
 		}
-		area, err := f.s.Portal.EnsureArea(ctx, portal.AreaCaller{UserID: p.Token.UserID}, ownerKind, ownerID, r.Scope, r.ScopeRef)
+		caller := portal.AreaCaller{UserID: p.Token.UserID}
+		area, err := f.s.Portal.EnsureArea(ctx, caller, ownerKind, ownerID, r.Scope, r.ScopeRef)
 		if err != nil {
 			return "", mapFileError(err)
+		}
+		if err := (callerFS{inner: f.inner(), caller: caller}).AwaitArea(ctx, area.ID); err != nil {
+			return "", err
 		}
 		return area.ID, nil
 	}
@@ -132,12 +139,29 @@ func (f *fileService) splitPath(ctx context.Context, userID, chatID, p string) (
 // FS implements files.Backend: the area client acting as the principal's user.
 // A principal without a user acts as a caller that resolves nothing.
 func (f *fileService) FS(_ context.Context, p mcpgw.Principal) files.FS {
-	inner := f.fs
-	if inner == nil {
-		inner = f.s.Areas
-	}
-	return callerFS{inner: inner, caller: portal.AreaCaller{UserID: p.Token.UserID}}
+	return callerFS{inner: f.inner(), caller: portal.AreaCaller{UserID: p.Token.UserID}}
 }
+
+// inner is the file system behind the service: the test replacement, else
+// the area client, else none (nil, never a nil *areas.Client).
+func (f *fileService) inner() files.FS {
+	switch {
+	case f.fs != nil:
+		return f.fs
+	case f.s.Areas != nil:
+		return f.s.Areas
+	}
+	return nil
+}
+
+// areaAwaiter is a file system that can wait until the storage server serves
+// a just-created area (the area client's AwaitArea). It stays outside
+// files.FS: a file system without it does not wait.
+type areaAwaiter interface {
+	AwaitArea(ctx context.Context, areaID string) error
+}
+
+var _ areaAwaiter = (*areas.Client)(nil)
 
 // callerFS puts its caller into the ctx of every call, so the area client
 // resolves each operation for that caller. It keeps no ctx of its own.
@@ -146,7 +170,10 @@ type callerFS struct {
 	caller portal.AreaCaller
 }
 
-var _ files.FS = callerFS{}
+var (
+	_ files.FS    = callerFS{}
+	_ areaAwaiter = callerFS{}
+)
 
 func (c callerFS) with(ctx context.Context) context.Context { return withAreaCaller(ctx, c.caller) }
 
@@ -180,4 +207,14 @@ func (c callerFS) Move(ctx context.Context, areaID, from, to, writer string) (ar
 
 func (c callerFS) Delete(ctx context.Context, areaID, path, baseVersion, writer string) error {
 	return c.inner.Delete(c.with(ctx), areaID, path, baseVersion, writer)
+}
+
+// AwaitArea waits, as the caller, until the storage server serves areaID; a
+// file system without the wait returns at once.
+func (c callerFS) AwaitArea(ctx context.Context, areaID string) error {
+	a, ok := c.inner.(areaAwaiter)
+	if !ok {
+		return nil
+	}
+	return a.AwaitArea(c.with(ctx), areaID)
 }

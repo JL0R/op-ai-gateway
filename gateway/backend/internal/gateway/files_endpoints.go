@@ -257,12 +257,13 @@ func (c *filePanelCall) resolveWritable(p string) (files.Root, string, bool) {
 	return root, inner, true
 }
 
-// ensure is the area of root, created by the first change.
+// ensure is the area of root, created by the first change (which waits until
+// the storage server serves the new area, see fileService.EnsureArea).
 func (c *filePanelCall) ensure(root files.Root) (string, bool) {
 	if root.AreaID != "" {
 		return root.AreaID, true
 	}
-	id, err := (&fileService{s: c.s}).EnsureArea(c.ctx, mcpgw.Principal{Token: c.token}, c.chatID, root)
+	id, err := (&fileService{s: c.s, fs: c.fs}).EnsureArea(c.ctx, mcpgw.Principal{Token: c.token}, c.chatID, root)
 	if err != nil {
 		c.fail(mapFileError(err))
 		return "", false

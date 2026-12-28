@@ -2787,7 +2787,7 @@ paths:
       summary: Write a file
       description: >
         Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
-        The body is the file content. base_version is the version the writer last saw; a lost race ends as a conflict copy named in conflict_path. Creates the area on the first write. A root the caller cannot change is refused with files.read_only.
+        The body is the file content. base_version is the version the writer last saw; a lost race ends as a conflict copy named in conflict_path. Creates the area on the first write, which waits briefly until the storage server serves the new area (it retries the storage server's 401 for up to 5 s, then answers 503 files.storage_unavailable). A root the caller cannot change is refused with files.read_only.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { description: 'Answers {node, conflict_path} (conflict_path is empty without a conflict).' }
@@ -2799,7 +2799,7 @@ paths:
       summary: Create a directory
       description: >
         Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
-        Body {path, chat_id?}. Answers the node.
+        Body {path, chat_id?}. Answers the node. Creates the area on the first change, which waits briefly until the storage server serves the new area (it retries the storage server's 401 for up to 5 s, then answers 503 files.storage_unavailable).
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody:
         required: true
