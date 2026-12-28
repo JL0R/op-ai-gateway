@@ -90,6 +90,10 @@ func (r *fileSources) areaFile(ctx context.Context, p mcpgw.Principal, ref strin
 		return filesrc.File{}, err
 	}
 	defer func() { _ = rc.Close() }()
+	// Only a file is a source; a directory answers as the read tool does.
+	if node.Type != "file" {
+		return filesrc.File{}, areas.ErrNotFound
+	}
 	if node.Size > limit {
 		return filesrc.File{}, filesrc.ErrTooLarge
 	}
@@ -134,9 +138,11 @@ var extensionTypes = map[string]string{
 
 // areaFileType is the media type of an area file: the sniffed type, normalised
 // (mcpgw.FileMediaType); when that is generic, the type the name's extension
-// gives, if any. An extension never makes a file an image: every image type a
-// tool takes is recognised by sniffing, so a .png that does not sniff as one
-// is not one.
+// gives, if any. An extension never makes a file an image or audio, nor any
+// type the chat serves inline (portal.InlineChatBlobType): those types are
+// trusted to be what they say, and every one a tool takes is recognised by
+// sniffing, so a .png or .mp3 that does not sniff as one stays what it sniffs
+// as.
 func areaFileType(name string, data []byte) string {
 	sniffed := "application/octet-stream"
 	if len(data) > 0 {
@@ -153,8 +159,14 @@ func areaFileType(name string, data []byte) string {
 	if byExt == "" {
 		return sniffed
 	}
-	if mt := mcpgw.FileMediaType(byExt); mt != "application/octet-stream" && !strings.HasPrefix(mt, "image/") {
+	if mt := mcpgw.FileMediaType(byExt); mt != "application/octet-stream" && !mediaLikeType(mt) {
 		return mt
 	}
 	return sniffed
+}
+
+// mediaLikeType reports a type an extension must not assign: an image or audio
+// type, or one the chat serves inline.
+func mediaLikeType(mt string) bool {
+	return strings.HasPrefix(mt, "image/") || strings.HasPrefix(mt, "audio/") || portal.InlineChatBlobType(mt)
 }

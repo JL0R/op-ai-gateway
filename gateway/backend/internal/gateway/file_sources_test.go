@@ -27,6 +27,7 @@ type openAreaFS struct {
 	files.FS
 	mu      sync.Mutex
 	content map[string][]byte // area+path -> bytes
+	dirs    map[string]bool   // area+path of directories
 	lieSize bool
 	served  int64
 	callers []portal.AreaCaller
@@ -50,6 +51,11 @@ func (f *openAreaFS) Open(ctx context.Context, areaID, p string) (io.ReadCloser,
 	defer f.mu.Unlock()
 	c, _ := ctx.Value(areaCallerKey{}).(portal.AreaCaller)
 	f.callers = append(f.callers, c)
+	if f.dirs[areaID+p] {
+		// An FS that opens a directory instead of refusing it, as the area
+		// client does: the resolver must not read it as a file.
+		return io.NopCloser(bytes.NewReader(nil)), areas.Node{Path: p, Type: "dir", VersionID: "v1"}, nil
+	}
 	data, ok := f.content[areaID+p]
 	if !ok {
 		return nil, areas.Node{}, areas.ErrNotFound
@@ -122,7 +128,9 @@ func TestResolveAreaPath(t *testing.T) {
 		"far_me/t.csv":     []byte("a,b\n1,2\n"),
 		"far_me/r.docx":    []byte("PK\x03\x04\x14\x00\x06\x00word/document.xml"),
 		"far_me/fake.png":  []byte("not an image at all"),
-	}}
+		"far_me/fake.mp3":  []byte("not audio either"),
+		"far_me/fake.wav":  bytes.Repeat([]byte{0x01}, 16),
+	}, dirs: map[string]bool{"far_me/docs": true}}
 	fsvc := &fileService{s: &Server{Portal: fp}, fs: fs}
 	r := &fileSources{files: fsvc}
 	ctx := context.Background()
@@ -138,11 +146,14 @@ func TestResolveAreaPath(t *testing.T) {
 		}
 	}
 	// A generic sniffed type (text, zip, octet-stream) gives way to the type of
-	// the extension, but an extension never makes a file an image.
+	// the extension, but an extension never makes a file an image or audio (a
+	// type the chat would serve inline).
 	for ref, want := range map[string]string{
 		"/me/t.csv":    "text/csv",
 		"/me/r.docx":   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 		"/me/fake.png": "text/plain",
+		"/me/fake.mp3": "text/plain",
+		"/me/fake.wav": "application/octet-stream",
 	} {
 		if f, err := r.Resolve(ctx, fileUser, ref, 1<<20); err != nil || f.MimeType != want {
 			t.Errorf("%s type = %q, %v; want %q", ref, f.MimeType, err, want)
