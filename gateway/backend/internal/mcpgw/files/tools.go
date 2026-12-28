@@ -134,12 +134,9 @@ func (c *call) read(args json.RawMessage) (mcpgw.Result, error) {
 	if err := decode(args, &a); err != nil {
 		return mcpgw.Result{}, err
 	}
-	root, inner, err := c.resolve(a.Path)
+	root, inner, err := ReadTarget(c.roots, a.Path)
 	if err != nil {
 		return mcpgw.Result{}, err
-	}
-	if root.AreaID == "" || inner == "/" {
-		return mcpgw.Result{}, fail(codeNotFound, "no such file; use list for a directory")
 	}
 	// The head decides text or binary and yields the node in one call.
 	head, node, err := c.fs.ReadRange(c.ctx, root.AreaID, inner, 0, binarySniffBytes)

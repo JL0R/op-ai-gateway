@@ -131,6 +131,7 @@ var allowedDeps = map[string][]string{
 		"internal/mcpconf",
 		"internal/mcpgw",
 		"internal/mcpgw/files",
+		"internal/mcpgw/filesrc",
 		"internal/mcpgw/images",
 		"internal/mcpgw/websearch",
 		"internal/mcpjwt",
@@ -173,6 +174,13 @@ var allowedDeps = map[string][]string{
 		"internal/areas",
 		"internal/mcpgw",
 		"internal/routing",
+	},
+	// filesrc is the file-source contract of the built-in tools (a chat
+	// reference, an area path or a data: URL); the gateway implements it, the
+	// tool servers consume it, so it sits below both and needs only mcpgw's
+	// media type and name rules.
+	"internal/mcpgw/filesrc": {
+		"internal/mcpgw",
 	},
 	// images is the built-in image server; it implements mcpgw.Builtin, runs its
 	// requests through a Relay the gateway provides, and never imports the MCP SDK.
@@ -490,7 +498,7 @@ func TestForbiddenEdges(t *testing.T) {
 		// interfaces (Directory, CallStore, Builtin); *portal.Service satisfies
 		// Directory without mcpgw naming it. An edge back would make the SDK
 		// package depend on the whole serving path.
-		forbid(t, []string{"internal/mcpgw", "internal/mcpgw/websearch", "internal/mcpgw/images", "internal/mcpgw/files"},
+		forbid(t, []string{"internal/mcpgw", "internal/mcpgw/websearch", "internal/mcpgw/images", "internal/mcpgw/files", "internal/mcpgw/filesrc"},
 			[]string{"internal/gateway", "internal/portal"},
 			"internal/mcpgw receives narrow interfaces from gateway and portal; it must not import them")
 	})

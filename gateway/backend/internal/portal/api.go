@@ -129,6 +129,7 @@ type API interface {
 	CertificatesView(context.Context) ([]CertificateDTO, error)
 	ChatAccess(context.Context, auth.Token, string) (ChatAccessDTO, error)
 	ChatBlobBytes(context.Context, auth.Token, string) ([]byte, string, error)
+	ChatBlobForChat(context.Context, auth.Token, string, string) ([]byte, string, error)
 	ChatMcpServers(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
 	ChatModelSupport(context.Context, auth.Token, ChatRunSettings) (bool, bool)
 	ChatPendingApproval(context.Context, auth.Token, string) ([]string, error)

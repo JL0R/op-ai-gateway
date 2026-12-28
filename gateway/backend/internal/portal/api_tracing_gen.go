@@ -854,6 +854,18 @@ func (_d *APIWithTracing) ChatBlobBytes(ctx context.Context, t1 auth.Token, s1 s
 	return _d.API.ChatBlobBytes(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) ChatBlobForChat(ctx context.Context, t1 auth.Token, s1 string, s2 string) (ba1 []byte, s3 string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ChatBlobForChat")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ChatBlobForChat(ctx, t1, s1, s2)
+}
+
 func (_d *APIWithTracing) ChatMcpServers(ctx context.Context, t1 auth.Token, s1 string) (ma1 []McpServerRefDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ChatMcpServers")
 	defer span.End()

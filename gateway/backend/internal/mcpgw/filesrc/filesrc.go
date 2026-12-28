@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// Package filesrc is what the built-in tools take a file from: a chat reference
+// (blob_…, a file kept in the caller's chat), a file-area path (/me/…, as the
+// files tools show it) or a base64 data: URL. The gateway implements Resolver
+// over the portal's chat blobs and the file areas; this package holds the
+// contract, the reference kinds and the data: URL decoding every caller shares.
+package filesrc
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"op-ai-gateway/internal/mcpgw"
+	"strings"
+)
+
+// File is the content of one source: its bytes, its normalised media type
+// (mcpgw.FileMediaType) and the name it goes by.
+type File struct {
+	Data     []byte
+	MimeType string
+	Name     string
+}
+
+// Resolver turns a source reference into its content as p reads it. limit
+// bounds the bytes read: a larger source is ErrTooLarge and is never loaded
+// beyond limit+1 bytes. A chat reference resolves only inside its own chat
+// (mcpgw.ChatIDFrom), outside any chat it is ErrNotInChat; a reference p may
+// not read, a blob of another chat included, is the files tools' not-found
+// (files.not_found), never a hint that it exists elsewhere. A reference of no
+// known kind is ErrInvalid.
+type Resolver interface {
+	Resolve(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (File, error)
+}
+
+// The refusals a caller maps to tool errors. ErrInvalid is wrapped with what is
+// wrong; match it with errors.Is.
+var (
+	ErrNotInChat = errors.New("a chat reference only works inside its chat")
+	ErrTooLarge  = errors.New("the file is larger than this tool accepts")
+	ErrInvalid   = errors.New("the file source is not valid")
+)
+
+// chatRefPrefix starts a chat blob id, the reference a stored tool file goes by.
+const chatRefPrefix = "blob_"
+
+// IsChatRef reports a chat reference: a blob id of the caller's chat.
+func IsChatRef(ref string) bool { return strings.HasPrefix(ref, chatRefPrefix) }
+
+// IsAreaPath reports a file-area path: an absolute path as the files tools show it.
+func IsAreaPath(ref string) bool { return strings.HasPrefix(ref, "/") }
+
+// IsDataURL reports a data: URL; its scheme is case-insensitive.
+func IsDataURL(ref string) bool {
+	return len(ref) >= len("data:") && strings.EqualFold(ref[:len("data:")], "data:")
+}
+
+// FromDataURL decodes a base64 data: URL of any media type. The type is
+// normalised (mcpgw.FileMediaType; none is application/octet-stream) and the
+// name is "file" plus the type's extension. A URL that is not base64 is
+// ErrInvalid; a payload above limit is ErrTooLarge, refused from its encoded
+// length before anything is decoded when it is clearly larger.
+func FromDataURL(ref string, limit int64) (File, error) {
+	if !IsDataURL(ref) {
+		return File{}, fmt.Errorf("%w: not a data: URL", ErrInvalid)
+	}
+	head, payload, ok := strings.Cut(ref[len("data:"):], ",")
+	if !ok {
+		return File{}, fmt.Errorf("%w: the data: URL is malformed", ErrInvalid)
+	}
+	label, ok := cutSuffixFold(strings.TrimSpace(head), ";base64")
+	if !ok {
+		return File{}, fmt.Errorf("%w: a data: URL must be base64", ErrInvalid)
+	}
+	// DecodedLen of unpadded input can exceed the real length by up to two bytes.
+	if int64(base64.StdEncoding.DecodedLen(len(payload))) > limit+2 {
+		return File{}, ErrTooLarge
+	}
+	data, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		if data, err = base64.RawStdEncoding.DecodeString(payload); err != nil {
+			return File{}, fmt.Errorf("%w: the data: URL is not valid base64", ErrInvalid)
+		}
+	}
+	if int64(len(data)) > limit {
+		return File{}, ErrTooLarge
+	}
+	mt := mcpgw.FileMediaType(label)
+	return File{Data: data, MimeType: mt, Name: mcpgw.FileName(mcpgw.Content{MimeType: mt})}, nil
+}
+
+// cutSuffixFold is strings.CutSuffix ignoring ASCII case.
+func cutSuffixFold(s, suffix string) (string, bool) {
+	if len(s) < len(suffix) || !strings.EqualFold(s[len(s)-len(suffix):], suffix) {
+		return s, false
+	}
+	return s[:len(s)-len(suffix)], true
+}

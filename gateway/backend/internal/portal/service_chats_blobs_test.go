@@ -1056,3 +1056,35 @@ func TestKeepToolFileNeedsWriteAccess(t *testing.T) {
 		t.Fatalf("writer = %v", err)
 	}
 }
+
+// ChatBlobForChat serves a blob only through the chat it belongs to: the same
+// owner naming it from another of their chats, another user naming it from
+// its own chat, no chat at all and an unknown id are all the same not-found,
+// so a tool call never learns that the blob exists elsewhere.
+func TestChatBlobForChat(t *testing.T) {
+	e := newBlobTestEnv(t, true, 0)
+	ctx := context.Background()
+	chatA, chatB := e.emptyChat(t), e.emptyChat(t)
+	id, err := e.svc.KeepToolFile(ctx, e.owner, chatA, "r.pdf", "application/pdf", []byte("%PDF-1"))
+	if err != nil {
+		t.Fatalf("KeepToolFile: %v", err)
+	}
+
+	raw, mediaType, err := e.svc.ChatBlobForChat(ctx, e.owner, chatA, id)
+	if err != nil || string(raw) != "%PDF-1" || mediaType != "application/pdf" {
+		t.Fatalf("own chat = %q %q %v, want the pdf", raw, mediaType, err)
+	}
+	for name, c := range map[string]struct {
+		owner      auth.Token
+		chatID, id string
+	}{
+		"another chat of the owner": {e.owner, chatB, id},
+		"no chat":                   {e.owner, "", id},
+		"another user":              {chatToken("usr_b"), chatA, id},
+		"unknown id":                {e.owner, chatA, "blob_00000000000000000000000000000000"},
+	} {
+		if _, _, err := e.svc.ChatBlobForChat(ctx, c.owner, c.chatID, c.id); !errors.Is(err, ErrChatBlobNotFound) {
+			t.Errorf("%s = %v, want ErrChatBlobNotFound", name, err)
+		}
+	}
+}

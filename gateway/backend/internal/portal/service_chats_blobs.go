@@ -490,9 +490,30 @@ func (s *Service) OpenMcpBlob(keyVersion int, sealed []byte) ([]byte, error) {
 // The returned slice may alias the store's own memory on the plain (RAM) path;
 // the caller must write it, not modify it.
 func (s *Service) ChatBlobBytes(ctx context.Context, owner auth.Token, id string) ([]byte, string, error) {
+	return s.chatBlob(ctx, owner, "", id)
+}
+
+// ChatBlobForChat is ChatBlobBytes for a reference named inside chatID, a tool
+// call's file source: the blob must also belong to chatID. A blob of any other
+// chat -- another chat of the same owner included -- and an empty chatID are
+// ErrChatBlobNotFound, the same answer as an unknown id, so the caller never
+// learns that the blob exists elsewhere; neither its chat's metadata nor its
+// payload is read.
+func (s *Service) ChatBlobForChat(ctx context.Context, owner auth.Token, chatID, id string) ([]byte, string, error) {
+	if chatID == "" {
+		return nil, "", ErrChatBlobNotFound
+	}
+	return s.chatBlob(ctx, owner, chatID, id)
+}
+
+// chatBlob is ChatBlobBytes restricted to the blobs of inChat when it is set.
+func (s *Service) chatBlob(ctx context.Context, owner auth.Token, inChat, id string) ([]byte, string, error) {
 	chatID, err := s.chats.ChatBlobOwner(ctx, id)
 	if err != nil {
 		return nil, "", notFoundAsBlob(err)
+	}
+	if inChat != "" && chatID != inChat {
+		return nil, "", ErrChatBlobNotFound
 	}
 	meta, err := s.chats.ChatMetaByID(ctx, chatID)
 	if err != nil {

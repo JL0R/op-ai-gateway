@@ -183,6 +183,22 @@ func (c *call) resolve(p string) (Root, string, error) {
 	return Split(c.roots, normPath(p))
 }
 
+// ReadTarget resolves p to the root and inner path of a file to read, as the
+// read tool does: a path outside the roots, a root itself and a root without an
+// area yet are files.not_found, a malformed path files.invalid_path. Other
+// readers of area files (the tools' file sources) use it so that a path the
+// caller cannot read answers exactly as the read tool would.
+func ReadTarget(roots []Root, p string) (Root, string, error) {
+	root, inner, err := Split(roots, normPath(p))
+	if err != nil {
+		return Root{}, "", err
+	}
+	if root.AreaID == "" || inner == "/" {
+		return Root{}, "", fail(codeNotFound, "no such file; use list for a directory")
+	}
+	return root, inner, nil
+}
+
 // writeTarget is resolve for a change: the root must be writable. A root without
 // an area gets one when create is set (a write or mkdir); otherwise there is
 // nothing to change and the path is not found.

@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"op-ai-gateway/internal/areas"
+	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/files"
+	"op-ai-gateway/internal/mcpgw/filesrc"
+	"op-ai-gateway/internal/portal"
+	"path"
+	"strings"
+)
+
+// fileSources is the built-in tools' filesrc.Resolver: a chat reference is a
+// blob of the call's chat (portal ChatBlobForChat), an area path is read
+// through the file service exactly as the files tools read it (the same roots,
+// the same refusals, the area client acting as the caller), and a data: URL is
+// decoded in place. Every refusal of the files tools reaches the caller as the
+// same error (a files.* code), so a tool that maps it answers as they do.
+type fileSources struct {
+	files *fileService
+}
+
+var _ filesrc.Resolver = (*fileSources)(nil)
+
+// Resolve implements filesrc.Resolver. The returned Data is read-only: a chat
+// blob of the plain (RAM) fallback aliases the store's memory.
+func (r *fileSources) Resolve(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (filesrc.File, error) {
+	ref = strings.TrimSpace(ref)
+	switch {
+	case filesrc.IsChatRef(ref):
+		return r.chatFile(ctx, p, ref, limit)
+	case filesrc.IsAreaPath(ref):
+		return r.areaFile(ctx, p, ref, limit)
+	case filesrc.IsDataURL(ref):
+		return filesrc.FromDataURL(ref, limit)
+	}
+	return filesrc.File{}, fmt.Errorf("%w: a file is a chat file reference (blob_...), a file-area path or a base64 data: URL", filesrc.ErrInvalid)
+}
+
+// chatFile reads blob id of the call's chat as p. Outside a chat it is
+// ErrNotInChat; a blob p may not read in this chat -- one of another chat of
+// the same user included -- is files.not_found, the answer for an unknown id.
+func (r *fileSources) chatFile(ctx context.Context, p mcpgw.Principal, id string, limit int64) (filesrc.File, error) {
+	chatID := mcpgw.ChatIDFrom(ctx)
+	if chatID == "" {
+		return filesrc.File{}, filesrc.ErrNotInChat
+	}
+	if r.files.s.Portal == nil {
+		return filesrc.File{}, areas.ErrNotFound
+	}
+	data, mediaType, err := r.files.s.Portal.ChatBlobForChat(ctx, p.Token, chatID, id)
+	if errors.Is(err, portal.ErrChatBlobNotFound) {
+		return filesrc.File{}, areas.ErrNotFound
+	}
+	if err != nil {
+		return filesrc.File{}, err
+	}
+	if int64(len(data)) > limit {
+		return filesrc.File{}, filesrc.ErrTooLarge
+	}
+	mt := mcpgw.FileMediaType(mediaType)
+	// A blob row keeps no name; the type's extension is all there is.
+	return filesrc.File{Data: data, MimeType: mt, Name: mcpgw.FileName(mcpgw.Content{MimeType: mt})}, nil
+}
+
+// areaFile reads the area file at ref as p, with the roots of the call's chat
+// ("" outside one), never further than limit+1 bytes. The media type is
+// sniffed from the content, as the bytes are all that is known about them.
+func (r *fileSources) areaFile(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (filesrc.File, error) {
+	roots, err := r.files.Roots(ctx, p, mcpgw.ChatIDFrom(ctx))
+	if err != nil {
+		return filesrc.File{}, err
+	}
+	root, inner, err := files.ReadTarget(roots, ref)
+	if err != nil {
+		return filesrc.File{}, err
+	}
+	rc, node, err := r.files.FS(ctx, p).Open(ctx, root.AreaID, inner)
+	if err != nil {
+		return filesrc.File{}, err
+	}
+	defer func() { _ = rc.Close() }()
+	if node.Size > limit {
+		return filesrc.File{}, filesrc.ErrTooLarge
+	}
+	// The node's size may be stale; the read itself stops one byte past the limit.
+	data, err := io.ReadAll(io.LimitReader(rc, max(limit, 0)+1))
+	if err != nil {
+		return filesrc.File{}, err
+	}
+	if int64(len(data)) > limit {
+		return filesrc.File{}, filesrc.ErrTooLarge
+	}
+	return filesrc.File{Data: data, MimeType: sniffFileType(data), Name: path.Base(inner)}, nil
+}
+
+// sniffFileType is the normalised sniffed media type of data,
+// application/octet-stream when nothing more specific is recognised.
+func sniffFileType(data []byte) string {
+	if len(data) == 0 {
+		return "application/octet-stream"
+	}
+	return mcpgw.FileMediaType(http.DetectContentType(data[:min(len(data), 512)]))
+}
