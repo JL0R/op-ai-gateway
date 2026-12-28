@@ -499,9 +499,11 @@ Fetches one page and returns its main content as text, or any other type as a fi
 
 Kind `builtin_images`, in `internal/mcpgw/images` (it implements `mcpgw.Builtin` and never imports
 the MCP SDK). It serves two tools, `generate_image` and `edit_image`. The package imports `auth`,
-`mcpgw`, `mcpconf`, `routing`, `storeerr`, `safefetch` and `imagewire`, and nothing of `gateway` or
-`portal`: the gateway hands it a `Relay`, a `Models` listing, a `Store` and a `Sealer`
-([ADR-167](../09-architecture-decisions.md#adr-167--built-in-image-tools-run-as-the-callers-image-request)).
+`mcpgw`, `mcpconf`, `routing`, `storeerr`, `safefetch`, `imagewire`, `mcpgw/filesrc` (the `Resolver`
+of a file source and the `Saver` of `save_to`) and `mcpgw/files` (`ToolErrorOf`, to answer a refusal as
+the files tools do), and nothing of `gateway` or `portal`: the gateway hands it a `Relay`, a `Models`
+listing, a `Store`, a `Sealer` and its `fileSources` as `Files` and `Saver`; without a file backend both
+stay nil ([ADR-167](../09-architecture-decisions.md#adr-167--built-in-image-tools-run-as-the-callers-image-request)).
 
 ### 9.1 Settings
 
@@ -556,12 +558,37 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 ### 9.3 `generate_image`
 
 - **Arguments:** `prompt` (1 to 4000 characters), `model`, `size` (passed through, at most 32
-  characters), `n` (1 to 4) and `output_format` (`png`, `jpeg` or `webp`). The request carries
-  `response_format: "b64_json"` and only the fields that were set. Unknown arguments are ignored, like
-  those of the other built-ins; a bad value is `invalid_arguments`.
-- **Result:** one text block `model: …`, `count: N`, `image ids: img_…, img_…`, then one `image`
-  block per image (`mimeType` from the upstream's reported `output_format`, as the chat relay does).
-  There is no `structuredContent`, because Codex drops `content` when it is present.
+  characters), `n` (1 to 4), `output_format` (`png`, `jpeg` or `webp`) and `save_to` (optional, a
+  file-area path). The request carries `response_format: "b64_json"` and only the fields that were
+  set (never `save_to`). Unknown arguments are ignored, like those of the other built-ins; a bad value
+  is `invalid_arguments`.
+- **Result:** one text block `model: …`, `count: N`, `image ids: img_…, img_…` (and the save lines
+  below), then one `image` block per image (`mimeType` from the upstream's reported `output_format`,
+  as the chat relay does). There is no `structuredContent`, because Codex drops `content` when it is
+  present.
+- **`save_to`** (both tools) saves every result image into the file area through `Options.Saver`
+  (`filesrc.Saver`, the gateway's `fileSources`), under the instance's `save_to` policy
+  (`mcpconf.SaveToOf`, [§5](#server-instances-and-who-manages-them)) and with the call's principal.
+  The argument is decoded under the tag `mcpgw.SavesFile` reads, so the approval
+  ([§16.3](#163-approval), [§18](#18-run-tokens-on-mcp-and-approval-for-agents)) and the tool agree
+  on whether a call saves. Image 1 goes to the path itself, image k (k ≥ 2) to the path with `-k`
+  before the last extension of its base name: `/me/a.png` gives `/me/a-2.png`, `/me/a` gives
+  `/me/a-2`, `/me/a.tar.gz` gives `/me/a.tar-2.gz` (a base name such as `.hidden` takes the suffix at
+  its end). Each file is saved with the generated image's type and the path's base name; an extension
+  that disagrees with the type is kept as given, the file is not renamed. A save never overwrites. The
+  text block gains the line `saved: <path>, <path>` with the paths actually written (a conflict copy's
+  when a file appeared at a path meanwhile), then one line per image that was not saved, `save_error:
+  <path>: <code>: <detail>`: a refusal is the files tools' answer (`files.ToolErrorOf`: for example
+  `files.exists`, `files.not_granted`, `files.read_only`), any other failure is logged and named only
+  `save_failed: the image could not be saved`. A failed save neither fails the call nor stops the
+  images after it; the images and their ids are returned either way. A failed image request saves
+  nothing. Refused before the image request (so nothing is generated or billed): a `save_to` that is
+  not a string, not an absolute area path or names no file (its base name must pass
+  `mcpgw.ValidFileName`, a trailing `/` names none) is `invalid_arguments`; on a gateway without a
+  saver every `save_to` is `files.module_disabled`. An empty `save_to` saves nothing. No in-gateway
+  loop calls the image tools outside the approval paths: the portal chat and agent sessions reach them
+  through the approval of [§16.3](#163-approval) and [§18](#18-run-tokens-on-mcp-and-approval-for-agents),
+  hosted web search reaches only web search instances.
 - **Failures** use the chat's wording: a non-2xx answer is a tool error whose text is the error code
   of the endpoint's envelope, else `upstream status <status line>` (`imagewire.UpstreamErrorCode`); a
   2xx without an image or with an unusable `output_format` carries the codes of `imagewire`. A relay
@@ -570,14 +597,27 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 ### 9.4 `edit_image`
 
 - **Arguments:** `prompt`, `image`, `mask` (optional), `model`, `size`, `output_format` (`png` or
-  `jpeg`; the edit endpoint has no `webp`). The request is built locally as **multipart** (`model`,
+  `jpeg`; the edit endpoint has no `webp`) and `save_to` (optional, as for `generate_image`). The request is built locally as **multipart** (`model`,
   `prompt`, `response_format=b64_json`, optional `size` and `output_format`, the `image` and `mask`
   file parts), the only form `/v1/images/edits` accepts.
-- **`image` and `mask`** are an **image id** of this principal, a `data:` URL (base64 png, jpeg or
-  webp) or an `https` URL. The bytes of every source are sniffed: the type must be png, jpeg or webp
-  and a `data:` URL must hold the type it names. The sources of one call (image and mask) share one
-  byte budget, the gateway's image upload limit (`imageEditBodyLimit`); beyond it is `invalid_arguments`. File paths, `file:` and plain `http` URLs are
-  `invalid_arguments`.
+- **`image` and `mask`** are, checked in this order, an **image id** of this principal (`img_…`), a
+  **chat file reference** (`blob_…`, a file of the call's chat as the model sees it in `[file blob_…
+  …]`) or a **file-area path** (`/me/…` or another root, as the files tools show it), a `data:` URL
+  (base64 png, jpeg or webp) or an `https` URL. A reference and a path are read through
+  `Options.Files` (`filesrc.Resolver`, the gateway's `fileSources`) as the calling principal: a chat
+  reference only inside its own chat (outside one `invalid_arguments: a chat reference only works
+  inside its chat`; a blob of another chat is `files.not_found`, like an unknown one), an area path
+  under the same roots, rights and refusals as the files tools' `read` (their code and detail are
+  kept, for example `files.not_found`, `files.not_granted`). A file whose type is not png, jpeg or
+  webp, or whose bytes do not sniff as its type, is `invalid_arguments: the file is not a png, jpeg or
+  webp image`; any other read failure is an upstream failure. Without a file backend a reference or a
+  path is `files.module_disabled`. The bytes of every source are sniffed: the type must be png, jpeg
+  or webp and a `data:` URL must hold the type it names. The sources of one call (image and mask, of
+  any form) share one byte budget, the gateway's image upload limit (`imageEditBodyLimit`): the mask
+  gets what the image left, passed to the resolver as its read limit; beyond it is
+  `invalid_arguments`. Anything else (`file:` and plain `http` URLs, a relative path) is
+  `invalid_arguments: an image is an image id, a chat file reference, a file-area path, a data: URL or
+  an https URL`.
 - **The `https` fetch** uses `internal/safefetch` under the public-address rule of
   [ADR-164](../09-architecture-decisions.md#adr-164--web-fetch-and-image-url-inputs-reach-only-public-addresses-pinned-against-rebinding):
   checked on every hop and pinned against rebinding, `https` on every hop (a redirect to plain `http` is `invalid_url`), never a private, loopback or mesh address or one
@@ -603,6 +643,9 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
   ids stored before the failure are all listed, so no stored row goes unreported; the text then says
   `(N of M images could not be kept)`, or `image ids: none (the images could not be kept)`; the cause
   is logged.
+- An id is not a file: a result saved with `save_to` ([§9.3](#93-generate_image)) is a file of the area,
+  kept under the area's rules after its id has expired, and an id never names an area file. To edit a
+  saved image again after its id has expired, pass its area path.
 - Linking out to a gateway-hosted image URL (`resource_link`) is not offered: it would need an
   authenticated blob URL for external clients. Inline images and ids serve both the harnesses and the
   portal chat.

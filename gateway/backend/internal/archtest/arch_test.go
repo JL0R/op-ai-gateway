@@ -184,11 +184,16 @@ var allowedDeps = map[string][]string{
 	},
 	// images is the built-in image server; it implements mcpgw.Builtin, runs its
 	// requests through a Relay the gateway provides, and never imports the MCP SDK.
+	// edit_image reads chat files and area files through a filesrc.Resolver and
+	// both tools save through a filesrc.Saver the gateway provides; a refusal is
+	// answered as the files tools answer it (files.ToolErrorOf).
 	"internal/mcpgw/images": {
 		"internal/auth",
 		"internal/imagewire",
 		"internal/mcpconf",
 		"internal/mcpgw",
+		"internal/mcpgw/files",
+		"internal/mcpgw/filesrc",
 		"internal/routing",
 		"internal/safefetch",
 		"internal/storeerr",

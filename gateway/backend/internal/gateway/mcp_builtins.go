@@ -20,16 +20,28 @@ import (
 // provider URL is operator-set and exempt from the public-address rule.
 func newMCPProviderClient() *http.Client { return &http.Client{Timeout: websearch.ProviderTimeout} }
 
+// mcpFileSources is what the built-ins read a file source from and save a
+// result through: the gateway's fileSources.
+type mcpFileSources interface {
+	filesrc.Resolver
+	filesrc.Saver
+}
+
 // newMCPBuiltins is the in-process server of every built-in kind, keyed by kind.
 // cipher opens the sealed secret settings; listenAddrs are the gateway's own
 // listen addresses, which web_fetch and the https source of edit_image refuse
 // even though they are public. img carries the image server's relay, model
-// listing, store and sealer; its address guard and upload limit are filled in
+// listing, store and sealer; its address guard and file sources are filled in
 // here. fileBackend serves the file tools (builtin_files); nil leaves that kind out.
-// saver writes the save_to of web_fetch into the file area; nil (no file
-// backend) makes web_fetch refuse every save_to.
-func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []string, img images.Options, fileBackend files.Backend, saver filesrc.Saver) map[string]mcpgw.Builtin {
+// sources reads the chat file references and file-area paths edit_image takes
+// as sources and writes the save_to of web_fetch, generate_image and
+// edit_image; nil (no file backend) makes those tools refuse both.
+func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []string, img images.Options, fileBackend files.Backend, sources mcpFileSources) map[string]mcpgw.Builtin {
 	img.Fetch.DenyAddrs = safefetch.OwnAddrs(listenAddrs)
+	var saver filesrc.Saver
+	if sources != nil {
+		img.Files, img.Saver, saver = sources, sources, sources
+	}
 	b := map[string]mcpgw.Builtin{
 		mcpconf.KindImages: images.New(img),
 		mcpconf.KindWebSearch: websearch.New(websearch.Options{

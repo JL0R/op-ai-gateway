@@ -14,7 +14,6 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
-	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/mcpgw/images"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -551,7 +550,7 @@ func TestMCPBuiltinsWireTheSaverIntoWebFetch(t *testing.T) {
 	args := json.RawMessage(`{"url":"http://8.8.8.8:8080/x.pdf","save_to":"/me/x.pdf"}`)
 	for _, c := range []struct {
 		name  string
-		saver filesrc.Saver
+		saver mcpFileSources
 		code  string
 	}{
 		{"no saver", nil, "files.module_disabled"},
@@ -563,6 +562,45 @@ func TestMCPBuiltinsWireTheSaverIntoWebFetch(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !res.IsError || res.ErrorCode != c.code {
+			t.Errorf("%s: result = %+v, want %s", c.name, res, c.code)
+		}
+	}
+}
+
+// imageModelsStub lets every caller use flux for images and edits.
+type imageModelsStub struct{}
+
+func (imageModelsStub) ImageModels(context.Context, auth.Token) (image, edit []string, err error) {
+	return []string{"flux"}, []string{"flux"}, nil
+}
+
+// The file sources reach edit_image as its Files and its Saver: without them a
+// chat reference and a save_to are refused as files.module_disabled; with them
+// a chat reference outside a chat is the resolver's own refusal, reached only
+// once the save_to passed. Both are refused before the relay (none here) would
+// be called.
+func TestMCPBuiltinsWireTheFileSourcesIntoTheImageTools(t *testing.T) {
+	srv := routing.McpServer{Slug: "img", Kind: mcpconf.KindImages, Settings: json.RawMessage(`{}`)}
+	for _, c := range []struct {
+		name    string
+		sources mcpFileSources
+		args    string
+		code    string
+		text    string
+	}{
+		{"no sources, a chat reference", nil, `{"prompt":"x","image":"blob_x"}`, "files.module_disabled", ""},
+		{"no sources, a save_to", nil, `{"prompt":"x","image":"blob_x","save_to":"/me/a.png"}`, "files.module_disabled", ""},
+		{
+			"the file sources", &fileSources{files: &fileService{s: &Server{}}}, `{"prompt":"x","image":"blob_x","save_to":"/me/a.png"}`,
+			"invalid_arguments", "invalid_arguments: a chat reference only works inside its chat",
+		},
+	} {
+		b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"8.8.8.8:8080"}, images.Options{Models: imageModelsStub{}}, nil, c.sources)
+		res, err := b[mcpconf.KindImages].Call(context.Background(), mcpgw.Principal{}, srv, "edit_image", json.RawMessage(c.args))
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if !res.IsError || res.ErrorCode != c.code || (c.text != "" && res.Content[0].Text != c.text) {
 			t.Errorf("%s: result = %+v, want %s", c.name, res, c.code)
 		}
 	}
