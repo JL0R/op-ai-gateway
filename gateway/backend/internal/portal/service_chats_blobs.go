@@ -9,7 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"log"
+	"mime"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/store"
@@ -79,6 +79,10 @@ const (
 	// audioPartKind is {"type":"audio_url","audio_url":{"url":...}}, image_url's
 	// twin (see speechAudioPart in gateway/chat_runs_audio.go).
 	audioPartKind
+	// filePartKind is {"type":"file","file":{"url":...,"name":...,"mime_type":...,
+	// "size":...}}: a chat-bound file of any media type (a PDF, a clip, ...). Its
+	// url is rewritten like the other kinds'; the sibling members are kept.
+	filePartKind
 )
 
 // blobPartKindOf is the kind of part a member name introduces. Names are matched
@@ -89,6 +93,8 @@ func blobPartKindOf(member string) (blobPartKind, bool) {
 		return imagePartKind, true
 	case strings.EqualFold(member, "audio_url"):
 		return audioPartKind, true
+	case strings.EqualFold(member, "file"):
+		return filePartKind, true
 	}
 	return 0, false
 }
@@ -102,6 +108,9 @@ func (k blobPartKind) String() string {
 	if k&audioPartKind != 0 {
 		names = append(names, "audio")
 	}
+	if k&filePartKind != 0 {
+		names = append(names, "file")
+	}
 	return strings.Join(names, "+")
 }
 
@@ -110,6 +119,12 @@ func (k blobPartKind) String() string {
 // filed under an image part (where a run's history would read it as a picture) nor
 // an image under an audio part.
 func (k blobPartKind) accepts(mediaType string) bool {
+	if k == filePartKind {
+		// A file holds any type, vetted only for syntax: whether it may be shown
+		// inline is decided when it is served (InlineChatBlobType).
+		parsed, params, err := mime.ParseMediaType(mediaType)
+		return err == nil && len(params) == 0 && parsed == mediaType
+	}
 	if _, listed := chatBlobMediaTypes[mediaType]; !listed {
 		return false
 	}
@@ -223,7 +238,7 @@ func (x *blobExtraction) message(raw json.RawMessage) (json.RawMessage, bool, er
 		if !strings.EqualFold(msg[i].key, "content") {
 			continue
 		}
-		val, c, err := rewriteBlobParts(msg[i].val, imagePartKind|audioPartKind, x.visit)
+		val, c, err := rewriteBlobParts(msg[i].val, imagePartKind|audioPartKind|filePartKind, x.visit)
 		if err != nil {
 			return nil, false, err
 		}
@@ -449,13 +464,10 @@ func (s *Service) OpenMcpBlob(keyVersion int, sealed []byte) ([]byte, error) {
 // ErrChatBlobNotFound; a store or cipher failure is returned as the failure it
 // is (never as not-found, which would turn a broken key into an empty image).
 //
-// The media type is checked against the allow-list again here, exactly (the
-// store keeps the canonical lower-case spelling, so a row that differs is not
-// something this code wrote), rather than trusted because the store-time check
-// should have kept anything else out: an unlisted type (text/html,
-// image/svg+xml, a type with parameters, ...) is never served, whatever the row
-// says, and the type returned is therefore always one of the allow-listed
-// strings.
+// The media type is returned as stored: it was vetted at insert (an allow-list
+// for image and audio parts, a syntax check for a file part), and a type that
+// is not on the allow-list must be served as a download, never inline -- the
+// serving endpoint asks InlineChatBlobType.
 //
 // The returned slice may alias the store's own memory on the plain (RAM) path;
 // the caller must write it, not modify it.
@@ -480,15 +492,19 @@ func (s *Service) ChatBlobBytes(ctx context.Context, owner auth.Token, id string
 	if row.ChatID != chatID {
 		return nil, "", ErrChatBlobNotFound
 	}
-	if _, listed := chatBlobMediaTypes[row.ContentType]; !listed {
-		log.Printf("portal: chat blob %s has a content type that is not servable; refusing to serve it", id)
-		return nil, "", ErrChatBlobNotFound
-	}
 	plain, err := s.openChatBlob(row)
 	if err != nil {
 		return nil, "", err
 	}
 	return plain, row.ContentType, nil
+}
+
+// InlineChatBlobType reports whether a blob of mediaType may be shown inline:
+// only the allow-listed image and audio types. Every other stored type (a file's
+// PDF, text/html, image/svg+xml, ...) must be served as a download.
+func InlineChatBlobType(mediaType string) bool {
+	_, listed := chatBlobMediaTypes[mediaType]
+	return listed
 }
 
 // notFoundAsBlob turns the store's not-found into the blob sentinel and leaves

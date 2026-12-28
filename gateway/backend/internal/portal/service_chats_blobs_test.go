@@ -868,3 +868,91 @@ func TestRunCommitOnADeletedChatReportsNotFoundAndStoresNoBlob(t *testing.T) {
 		}
 	})
 }
+
+// A file part carries any media type: the inline data url is stored in
+// chat_blobs like an image's, the part's url becomes the gateway path, and the
+// sibling members (name, mime_type, size) are kept.
+func TestPrepareChatRunExtractsInlineFileIntoChatBlobs(t *testing.T) {
+	e := newBlobTestEnv(t, true, 0)
+	chatID := e.emptyChat(t)
+	raw := []byte("%PDF")
+	url := dataURL("application/pdf", raw)
+
+	if _, err := e.send(chatID, json.RawMessage(fmt.Sprintf(
+		`[{"type":"file","file":{"url":%q,"name":"a.pdf","mime_type":"application/pdf","size":4}}]`, url))); err != nil {
+		t.Fatalf("PrepareChatRun: %v", err)
+	}
+
+	doc := string(e.stored(t, chatID))
+	if strings.Contains(doc, "data:") {
+		t.Fatalf("the stored document still carries inline bytes: %.200s", doc)
+	}
+	var stored struct {
+		Messages []struct {
+			Content []struct {
+				Type string `json:"type"`
+				File struct {
+					URL      string `json:"url"`
+					Name     string `json:"name"`
+					MimeType string `json:"mime_type"`
+					Size     int    `json:"size"`
+				} `json:"file"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(doc), &stored); err != nil {
+		t.Fatalf("stored document: %v", err)
+	}
+	if len(stored.Messages) != 1 || len(stored.Messages[0].Content) != 1 {
+		t.Fatalf("stored document shape: %.300s", doc)
+	}
+	part := stored.Messages[0].Content[0]
+	if part.Type != "file" || !strings.HasPrefix(part.File.URL, gatewayBlobPrefix+"blob_") ||
+		part.File.Name != "a.pdf" || part.File.MimeType != "application/pdf" || part.File.Size != 4 {
+		t.Fatalf("stored file part = %+v", part)
+	}
+	if e.rec.storedBlobs() != 1 {
+		t.Fatalf("blobs stored = %d, want 1", e.rec.storedBlobs())
+	}
+	row, err := e.mem.ChatBlobByID(context.Background(), strings.TrimPrefix(part.File.URL, gatewayBlobPrefix))
+	if err != nil {
+		t.Fatalf("ChatBlobByID: %v", err)
+	}
+	if row.ChatID != chatID || row.ContentType != "application/pdf" || row.ByteLen != 4 {
+		t.Fatalf("blob row = %+v", row)
+	}
+	if got := e.blobBytes(t, row); !bytes.Equal(got, raw) {
+		t.Fatalf("stored bytes = %q, want %q", got, raw)
+	}
+}
+
+// A file part's media type must at least be a syntactically valid one; a bad
+// one refuses the whole turn exactly as a bad image type does.
+func TestFilePartRefusesMalformedMediaType(t *testing.T) {
+	e := newBlobTestEnv(t, true, 0)
+	chatID := e.emptyChat(t)
+	before := string(e.stored(t, chatID))
+
+	_, err := e.send(chatID, json.RawMessage(fmt.Sprintf(
+		`[{"type":"file","file":{"url":%q,"name":"a.bin"}}]`, "data:not a type;base64,AAEC")))
+	if !errors.Is(err, ErrChatBlobTypeUnsupported) {
+		t.Fatalf("PrepareChatRun = %v, want ErrChatBlobTypeUnsupported", err)
+	}
+	if e.rec.storedBlobs() != 0 || len(e.rec.saves) != 0 {
+		t.Fatalf("a refused turn reached the store: %d saves, %d blobs", len(e.rec.saves), e.rec.storedBlobs())
+	}
+	if after := string(e.stored(t, chatID)); after != before {
+		t.Fatalf("a refused turn changed the document:\n before %s\n after  %s", before, after)
+	}
+}
+
+// Only the allow-listed types may be shown inline.
+func TestInlineChatBlobType(t *testing.T) {
+	for mediaType, want := range map[string]bool{
+		"image/png": true, "audio/wav": true, "text/html": false, "image/svg+xml": false, "application/pdf": false,
+	} {
+		if got := InlineChatBlobType(mediaType); got != want {
+			t.Errorf("InlineChatBlobType(%q) = %v, want %v", mediaType, got, want)
+		}
+	}
+}
