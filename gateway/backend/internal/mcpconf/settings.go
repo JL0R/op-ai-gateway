@@ -47,6 +47,7 @@ type WebSearchSettings struct {
 	FetchMaxBytes     int64    `json:"fetch_max_bytes"`
 	CallsPerMinute    int      `json:"calls_per_minute"`
 	Approval          string   `json:"approval"`
+	SaveTo            string   `json:"save_to"` // SaveToFilesRules or SaveToAreaRights
 }
 
 // Filter is the instance's domain filter. The domains are normalised by
@@ -67,6 +68,7 @@ type ImagesSettings struct {
 	DefaultModel   string   `json:"default_model"`
 	CallsPerMinute int      `json:"calls_per_minute"`
 	Approval       string   `json:"approval"`
+	SaveTo         string   `json:"save_to"` // SaveToFilesRules or SaveToAreaRights
 }
 
 // FilesSettings are the settings of a builtin_files instance. Approval is the
@@ -257,6 +259,33 @@ func ApprovalOf(kind string, stored json.RawMessage) string {
 	return defaultApproval(kind)
 }
 
+// SaveToOf is the save_to policy of a stored settings document of kind:
+// SaveToFilesRules when the document does not parse or does not set a known
+// policy, and "" for a kind whose tools save nothing (files, container).
+func SaveToOf(kind string, stored json.RawMessage) string {
+	if kind != KindWebSearch && kind != KindImages {
+		return ""
+	}
+	var probe struct {
+		SaveTo string `json:"save_to"`
+	}
+	if json.Unmarshal(stored, &probe) == nil && probe.SaveTo == SaveToAreaRights {
+		return SaveToAreaRights
+	}
+	return SaveToFilesRules
+}
+
+func saveToOrDefault(v string) (string, error) {
+	switch v {
+	case "":
+		return SaveToFilesRules, nil
+	case SaveToFilesRules, SaveToAreaRights:
+		return v, nil
+	default:
+		return "", ErrSettingsInvalid
+	}
+}
+
 func defaultApproval(kind string) string {
 	if kind == KindContainer || kind == KindFiles {
 		return ApprovalRequired
@@ -342,6 +371,9 @@ func normalizeWebSearch(s WebSearchSettings) (WebSearchSettings, error) {
 	if s.Approval, err = approvalOrDefault(s.Approval, ApprovalAuto); err != nil {
 		return WebSearchSettings{}, err
 	}
+	if s.SaveTo, err = saveToOrDefault(s.SaveTo); err != nil {
+		return WebSearchSettings{}, err
+	}
 	return s, nil
 }
 
@@ -369,6 +401,9 @@ func normalizeImages(s ImagesSettings) (ImagesSettings, error) {
 		return ImagesSettings{}, err
 	}
 	if s.Approval, err = approvalOrDefault(s.Approval, ApprovalAuto); err != nil {
+		return ImagesSettings{}, err
+	}
+	if s.SaveTo, err = saveToOrDefault(s.SaveTo); err != nil {
 		return ImagesSettings{}, err
 	}
 	return s, nil

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"op-ai-gateway/internal/acphub"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -230,9 +231,14 @@ type mcpCallResult struct {
 
 // call posts a tools/call for tool under bearer and delivers the outcome on the channel.
 func (x *approvalEnv) call(ctx context.Context, bearer, tool string) <-chan mcpCallResult {
+	return x.callWith(ctx, bearer, tool, `{"q":"hello"}`)
+}
+
+// callWith is call with the given arguments object.
+func (x *approvalEnv) callWith(ctx context.Context, bearer, tool, args string) <-chan mcpCallResult {
 	out := make(chan mcpCallResult, 1)
 	go func() {
-		body := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"` + tool + `","arguments":{"q":"hello"},` + mcpRawMeta + `}}`
+		body := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + args + `,` + mcpRawMeta + `}}`
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, x.ts.URL+"/mcp", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
@@ -309,6 +315,60 @@ func TestRunTokenToolCallWaitsForApproval(t *testing.T) {
 	}
 	if n := x.tool.calls.Load(); n != 1 {
 		t.Fatalf("tool ran %d times, want 1 (the allowed call only)", n)
+	}
+}
+
+func TestRunTokenSaveToWaitsForApproval(t *testing.T) {
+	x := newApprovalEnv(t, nil, nil)
+	// img is an images server (auto, files rules by default), area one whose
+	// saves need area rights only; files is a files server whose writes need
+	// approval (its default).
+	img := routing.McpServer{ID: "srv_img", Slug: "img", Name: "img", Kind: mcpconf.KindImages, Enabled: true, Settings: json.RawMessage(`{}`)}
+	area := routing.McpServer{ID: "srv_area", Slug: "area", Name: "area", Kind: mcpconf.KindImages, Enabled: true, Settings: json.RawMessage(`{"save_to":"area_rights"}`)}
+	filesSrv := routing.McpServer{ID: "srv_files", Slug: "files", Name: "files", Kind: mcpconf.KindFiles, Enabled: true, Settings: json.RawMessage(`{}`)}
+	dir := &fakeMCPDirectory{servers: map[string][]routing.McpServer{"tok_agent_owner": {img, area, filesSrv}}}
+	g, err := mcpgw.New(mcpgw.Options{
+		Directory: dir, Calls: x.srv.Routes, Builtins: map[string]mcpgw.Builtin{mcpconf.KindImages: x.tool},
+		MaxRequestBodyBytes: x.srv.imageEditBodyLimit(), Approval: x.srv.approveAgentToolCall,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+	x.srv.mcp, x.srv.mcpDirectory = g, dir
+	const saving = `{"q":"hello","save_to":"/me/pic.png"}`
+
+	res := x.callWith(context.Background(), x.runToken, "img_x", saving)
+	card := x.pendingCard(t)
+	if !strings.Contains(string(card.Raw), `"save_to":"/me/pic.png"`) {
+		t.Fatalf("card %s lacks the save_to argument", card.Raw)
+	}
+	if n := x.tool.calls.Load(); n != 0 {
+		t.Fatalf("tool ran %d times while waiting", n)
+	}
+	x.answer(t, card, "reject_once")
+	if r := waitCall(t, res); !strings.Contains(r.body, "denied_by_user") {
+		t.Fatalf("rejected save = %d %s", r.status, r.body)
+	}
+
+	// Without save_to, and with save_to on a server whose saves need area rights
+	// only, the auto server runs without asking.
+	for tool, args := range map[string]string{"img_x": `{"q":"hello"}`, "area_x": saving} {
+		if r := waitCall(t, x.callWith(context.Background(), x.runToken, tool, args)); strings.Contains(r.body, `"isError":true`) {
+			t.Fatalf("%s %s = %d %s; want it to run unasked", tool, args, r.status, r.body)
+		}
+	}
+	// No files server in the effective set: the save fails closed and asks.
+	dir.mu.Lock()
+	dir.servers["tok_agent_owner"] = []routing.McpServer{img}
+	dir.mu.Unlock()
+	res = x.callWith(context.Background(), x.runToken, "img_x", saving)
+	x.answer(t, x.pendingCard(t), "reject_once")
+	if r := waitCall(t, res); !strings.Contains(r.body, "denied_by_user") {
+		t.Fatalf("save without a files server = %d %s", r.status, r.body)
+	}
+	if n := x.tool.calls.Load(); n != 2 {
+		t.Fatalf("tool ran %d times, want 2 (the unasked calls only)", n)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/files"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
@@ -948,5 +949,76 @@ func TestStoredToolResultKeepsBinaryAsFile(t *testing.T) {
 	}
 	if got := toolResultText(res.Content); !strings.Contains(got, "[file r.pdf]") || !strings.Contains(got, "[file file.wav]") {
 		t.Fatalf("event text = %q", got)
+	}
+}
+
+// saveToChatEnv is a chat whose model calls ws_web_search once with args: ws
+// is a web search server with the stored settings wsSettings, files a files
+// server whose write tools need filesApproval.
+func saveToChatEnv(t *testing.T, args, wsSettings, filesApproval string) *chatToolEnv {
+	t.Helper()
+	e := newChatToolEnv(t, func(n int, _ inference.Request) provider.Response {
+		if n == 0 {
+			return provider.Response{ToolCalls: []inference.ToolCall{{Name: "ws_web_search", Arguments: args}}}
+		}
+		return provider.Response{Text: "done"}
+	})
+	e.ws = routing.McpServer{ID: "srv_ws", Slug: "ws", Name: "ws", Kind: mcpconf.KindWebSearch, Enabled: true, Settings: json.RawMessage(wsSettings)}
+	filesSrv := routing.McpServer{ID: "srv_files", Slug: "files", Name: "files", Kind: mcpconf.KindFiles, Enabled: true}
+	e.dir.granted["usr_dev"] = []routing.McpServer{e.ws, filesSrv}
+	g, err := mcpgw.New(mcpgw.Options{
+		Directory: e.dir,
+		Calls:     e.calls,
+		Builtins: map[string]mcpgw.Builtin{
+			mcpconf.KindWebSearch: e.builtin,
+			mcpconf.KindFiles:     files.New(&fileService{s: e.srv, fs: &fakeAreaFS{}}),
+		},
+		Settings: func(srv routing.McpServer) (int, string) {
+			if srv.Kind == mcpconf.KindFiles {
+				return 1000, filesApproval
+			}
+			return 1000, mcpconf.ApprovalAuto
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.mcp = g
+	return e
+}
+
+func TestChatToolWithSaveToWaitsForApproval(t *testing.T) {
+	const saving = `{"q":"go","save_to":"/me/page.html"}`
+	// Files rules (the default) and a files server whose writes need approval:
+	// the save asks, though web search itself is auto.
+	e := saveToChatEnv(t, saving, `{}`, mcpconf.ApprovalRequired)
+	run, _ := e.runCollecting(t, toolRunPrep("srv_ws", "srv_files"))
+	if got := run.statusValue(); got != runStatusAwaitingApproval {
+		t.Fatalf("status = %q (%q), want awaiting_approval", got, runError(t, run))
+	}
+	_, msgs := e.doc(t, e.chatID)
+	if ids := pendingIDs(t, msgs); len(ids) != 1 || e.builtin.callsTo("ws") != 0 {
+		t.Fatalf("pending = %v, ws calls %d; want the save waiting", ids, e.builtin.callsTo("ws"))
+	}
+
+	// The same files server not selected in the chat: still asks (the files
+	// rules are not known to be met, so the save fails closed).
+	e = saveToChatEnv(t, saving, `{}`, mcpconf.ApprovalAuto)
+	if run, _ := e.runCollecting(t, toolRunPrep("srv_ws")); run.statusValue() != runStatusAwaitingApproval {
+		t.Fatalf("files server outside the selection: status = %q, want awaiting_approval", run.statusValue())
+	}
+
+	for name, c := range map[string]struct{ args, settings, approval string }{
+		"without save_to":         {`{"q":"go"}`, `{}`, mcpconf.ApprovalRequired},
+		"save_to empty":           {`{"q":"go","save_to":""}`, `{}`, mcpconf.ApprovalRequired},
+		"files writes auto":       {saving, `{}`, mcpconf.ApprovalAuto},
+		"area rights suffice":     {saving, `{"save_to":"area_rights"}`, mcpconf.ApprovalRequired},
+		"explicit files rules ok": {saving, `{"save_to":"files_rules"}`, mcpconf.ApprovalAuto},
+	} {
+		e := saveToChatEnv(t, c.args, c.settings, c.approval)
+		run, _ := e.runCollecting(t, toolRunPrep("srv_ws", "srv_files"))
+		if got := run.statusValue(); got != "completed" || e.builtin.callsTo("ws") != 1 {
+			t.Errorf("%s: status = %q (%q), ws calls %d; want the call to run", name, got, runError(t, run), e.builtin.callsTo("ws"))
+		}
 	}
 }

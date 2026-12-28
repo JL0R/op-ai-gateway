@@ -9,6 +9,7 @@ import (
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
 	"slices"
+	"strings"
 )
 
 // ListTools is the in-process tool list for the portal chat and hosted web
@@ -32,7 +33,10 @@ func (g *Gateway) ListTools(ctx context.Context, p Principal, serverIDs []string
 	out := make([]NamedTool, 0, len(entries))
 	for _, e := range entries {
 		_, approval := g.settings(e.srv)
-		out = append(out, NamedTool{Name: e.name, ServerID: e.srv.ID, ServerSlug: e.srv.Slug, Approval: ToolApproval(e.srv, e.tool, approval), Tool: e.tool})
+		out = append(out, NamedTool{
+			Name: e.name, ServerID: e.srv.ID, ServerSlug: e.srv.Slug, ServerKind: e.srv.Kind,
+			Approval: ToolApproval(e.srv, e.tool, approval), SaveTo: mcpconf.SaveToOf(e.srv.Kind, e.srv.Settings), Tool: e.tool,
+		})
 	}
 	return out, nil
 }
@@ -45,6 +49,60 @@ func ToolApproval(srv routing.McpServer, t Tool, setting string) string {
 		return mcpconf.ApprovalAuto
 	}
 	return setting
+}
+
+// SaveToApproval is the approval a call with args needs for its save_to, given
+// policy, the save_to setting of the called tool's server (NamedTool.SaveTo),
+// and tools, the tools in view of the caller. It is "" when there is nothing
+// to approve for a save: policy is "" (a kind whose tools save nothing, where
+// a save_to argument is the tool's own business) or args carries no save_to
+// (absent, null or ""). Under mcpconf.SaveToAreaRights a save needs no
+// approval of its own (mcpconf.ApprovalAuto). Under the files rules (any other
+// policy) it needs what the write tool of a builtin_files server among tools
+// needs, required when one of several requires it; with no such tool in view
+// it is required, as the files server's default is: a save never runs
+// unasked because the files rules could not be checked. A save_to value that
+// is no string counts as present, the tool refuses it. The caller asks for an
+// approval when either this or the tool's own approval is required.
+func SaveToApproval(args json.RawMessage, policy string, tools []NamedTool) string {
+	if policy == "" || !hasSaveTo(args) {
+		return ""
+	}
+	if policy == mcpconf.SaveToAreaRights {
+		return mcpconf.ApprovalAuto
+	}
+	approval := mcpconf.ApprovalRequired
+	for _, t := range tools {
+		if t.ServerKind != mcpconf.KindFiles || t.Tool.Name != filesWriteTool {
+			continue
+		}
+		if t.Approval == mcpconf.ApprovalRequired {
+			return mcpconf.ApprovalRequired
+		}
+		approval = mcpconf.ApprovalAuto
+	}
+	return approval
+}
+
+// filesWriteTool is the tool of a builtin_files server whose approval a save
+// under the files rules follows.
+const filesWriteTool = "write"
+
+// hasSaveTo reports a save_to argument in args: present, not null and not "".
+func hasSaveTo(args json.RawMessage) bool {
+	var probe map[string]json.RawMessage
+	if json.Unmarshal(args, &probe) != nil {
+		return false
+	}
+	raw, ok := probe["save_to"]
+	if !ok {
+		return false
+	}
+	switch strings.TrimSpace(string(raw)) {
+	case "null", `""`:
+		return false
+	}
+	return true
 }
 
 // CallTool calls the tool name ("<slug>_<tool>") in-process, against the

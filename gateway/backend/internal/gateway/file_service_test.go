@@ -32,9 +32,10 @@ type filePortal struct {
 	portal.API
 	mu      sync.Mutex
 	chatIDs []string
-	ensured []string // scope/scopeRef of every EnsureArea
-	meArea  string   // the /me area once ensured
-	off     error    // returned by FileRoots when set
+	ensured []string          // scope/scopeRef of every EnsureArea
+	meArea  string            // the /me area once ensured
+	off     error             // returned by FileRoots when set
+	extra   []portal.AreaRoot // further roots, after the fixed ones
 }
 
 // ChatAccess lets every chat be read; the access rules have their own tests.
@@ -56,7 +57,7 @@ func (p *filePortal) FileRoots(_ context.Context, userID, chatID string) ([]port
 	if chatID != "" {
 		roots = append(roots, portal.AreaRoot{Path: "/chat", Scope: portal.AreaScopeChat, ScopeRef: chatID, AreaID: "far_chat_" + chatID, Writable: true})
 	}
-	return roots, nil
+	return append(roots, p.extra...), nil
 }
 
 func (p *filePortal) EnsureArea(_ context.Context, caller portal.AreaCaller, _, _, scope, scopeRef string) (store.FileArea, error) {

@@ -12,10 +12,12 @@ import (
 	"math"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/mcpgw/files"
 	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
 	"sync"
 	"testing"
 )
@@ -219,5 +221,163 @@ func TestResolveDataURLAndRefusals(t *testing.T) {
 		if _, err := r.Resolve(ctx, fileUser, ref, 10); !errors.Is(err, filesrc.ErrInvalid) {
 			t.Errorf("%q = %v, want ErrInvalid", ref, err)
 		}
+	}
+}
+
+// saveAreaFS is an area file system for saves: files live in memory, a write
+// with an empty base version refuses an existing path as the area client does,
+// and every write's options are recorded.
+type saveAreaFS struct {
+	files.FS
+	mu      sync.Mutex
+	content map[string][]byte // area+path -> bytes
+	opts    []areas.WriteOptions
+	callers []portal.AreaCaller
+}
+
+func (f *saveAreaFS) Stat(_ context.Context, areaID, p string) (areas.Node, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if data, ok := f.content[areaID+p]; ok {
+		return areas.Node{Path: p, Type: "file", Size: int64(len(data)), VersionID: "v1"}, nil
+	}
+	return areas.Node{}, areas.ErrNotFound
+}
+
+func (f *saveAreaFS) Write(ctx context.Context, areaID, p string, r io.Reader, o areas.WriteOptions) (areas.WriteResult, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return areas.WriteResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, _ := ctx.Value(areaCallerKey{}).(portal.AreaCaller)
+	f.callers = append(f.callers, c)
+	f.opts = append(f.opts, o)
+	if _, exists := f.content[areaID+p]; exists && o.BaseVersion != "*" {
+		return areas.WriteResult{}, areas.ErrExists
+	}
+	if f.content == nil {
+		f.content = map[string][]byte{}
+	}
+	f.content[areaID+p] = data
+	return areas.WriteResult{Node: areas.Node{Path: p, Type: "file", Size: int64(len(data)), VersionID: "v2"}}, nil
+}
+
+// saveEnv is a Saver over fp and fs whose caller (fileUser) is granted the
+// servers in dir.
+func saveEnv(servers ...routing.McpServer) (*fileSources, *filePortal, *saveAreaFS, *fakeMCPDirectory) {
+	fp := &filePortal{meArea: "far_me", extra: []portal.AreaRoot{{Path: "/shared", Scope: portal.AreaScopeGroup, ScopeRef: "grp_ro", AreaID: "far_ro", Writable: false}}}
+	fs := &saveAreaFS{content: map[string][]byte{"far_me/a.png": []byte("old")}}
+	dir := &fakeMCPDirectory{servers: map[string][]routing.McpServer{fileUser.Token.ID: servers}}
+	return &fileSources{files: &fileService{s: &Server{Portal: fp, mcpDirectory: dir}, fs: fs}}, fp, fs, dir
+}
+
+var (
+	saveFilesServer = routing.McpServer{ID: "srv_files", Slug: "files", Kind: mcpconf.KindFiles, Enabled: true}
+	saveFile        = filesrc.File{Data: []byte("\x89PNG new"), MimeType: "image/png", Name: "file.png"}
+)
+
+func TestSaveNeverOverwrites(t *testing.T) {
+	r, _, fs, _ := saveEnv(saveFilesServer)
+	ctx := context.Background()
+	for _, policy := range []string{mcpconf.SaveToFilesRules, mcpconf.SaveToAreaRights} {
+		if _, err := r.Save(ctx, fileUser, policy, "/me/a.png", saveFile); fileErrCode(err) != "files.exists" {
+			t.Fatalf("%s: existing path = %v, want files.exists", policy, err)
+		}
+	}
+	if got := string(fs.content["far_me/a.png"]); got != "old" {
+		t.Fatalf("the existing file became %q", got)
+	}
+	saved, err := r.Save(ctx, fileUser, mcpconf.SaveToFilesRules, "/me/new/b.png", saveFile)
+	if err != nil || saved != "/me/new/b.png" || !bytes.Equal(fs.content["far_me/new/b.png"], saveFile.Data) {
+		t.Fatalf("new path = %q, %v; content %q", saved, err, fs.content["far_me/new/b.png"])
+	}
+	// Every write asked for a new file, named the writer as the files tools do
+	// and ran as the caller.
+	for i, o := range fs.opts {
+		if o.BaseVersion != "" || o.Writer != fileUser.Token.UserID || fs.callers[i] != (portal.AreaCaller{UserID: fileUser.Token.UserID}) {
+			t.Fatalf("write %d = %+v as %+v; want a new file by %s", i, o, fs.callers[i], fileUser.Token.UserID)
+		}
+	}
+	// The file tools' own refusal for an existing file is the same code.
+	tools := files.New(r.files)
+	if res := fileCall(t, tools, fileUser, ctx, "write", map[string]any{"path": "/me/a.png", "content": "x"}); res.ErrorCode != "files.exists" {
+		t.Fatalf("the write tool answers %+v", res)
+	}
+}
+
+func TestSaveIntoReadOnlyRoot(t *testing.T) {
+	r, _, fs, _ := saveEnv(saveFilesServer)
+	ctx := context.Background()
+	tools := files.New(r.files)
+	for _, ref := range []string{"/shared/x.png", "/other/x.png", "/me", "me/x.png", "/me/../x.png"} {
+		_, err := r.Save(ctx, fileUser, mcpconf.SaveToAreaRights, ref, saveFile)
+		res := fileCall(t, tools, fileUser, ctx, "write", map[string]any{"path": ref, "content": "x"})
+		if code := fileErrCode(err); code == "" || code != res.ErrorCode {
+			t.Errorf("%s = %v (%q); the write tool answers %q", ref, err, code, res.ErrorCode)
+		}
+	}
+	if _, err := r.Save(ctx, fileUser, mcpconf.SaveToFilesRules, "/shared/x.png", saveFile); fileErrCode(err) != "files.read_only" {
+		t.Fatalf("read-only root = %v, want files.read_only", err)
+	}
+	if len(fs.opts) != 0 {
+		t.Fatalf("refused saves wrote %d times", len(fs.opts))
+	}
+	// Over the chat blob cap nothing is written either.
+	big := filesrc.File{Data: make([]byte, portal.DefaultMaxChatBlobBytes+1), MimeType: "application/octet-stream"}
+	if _, err := r.Save(ctx, fileUser, mcpconf.SaveToAreaRights, "/me/big.bin", big); fileErrCode(err) != "files.too_large" {
+		t.Fatalf("over the cap = %v, want files.too_large", err)
+	}
+	// A principal without a user reaches no area.
+	service := mcpgw.Principal{Token: auth.Token{ID: "tok_svc", ServiceID: "svc_x"}}
+	if _, err := r.Save(ctx, service, mcpconf.SaveToAreaRights, "/me/s.png", saveFile); fileErrCode(err) != "files.not_found" {
+		t.Fatalf("service key = %v, want files.not_found", err)
+	}
+	// The chat root of the call's chat takes saves.
+	if saved, err := r.Save(mcpgw.WithChatID(ctx, "chat_1"), fileUser, mcpconf.SaveToAreaRights, "/chat/c.png", saveFile); err != nil || saved != "/chat/c.png" || fs.content["far_chat_chat_1/c.png"] == nil {
+		t.Fatalf("chat root = %q, %v", saved, err)
+	}
+}
+
+func TestSaveUnderFilesRulesNeedsFilesGrant(t *testing.T) {
+	ws := routing.McpServer{ID: "srv_ws", Slug: "ws", Kind: mcpconf.KindWebSearch, Enabled: true}
+	disabled := saveFilesServer
+	disabled.Enabled = false
+	r, _, fs, dir := saveEnv(ws, disabled)
+	ctx := context.Background()
+	// No enabled files server: refused, and an unknown policy is the files rules.
+	for _, policy := range []string{mcpconf.SaveToFilesRules, "", "bogus"} {
+		_, err := r.Save(ctx, fileUser, policy, "/me/b.png", saveFile)
+		code, detail, _ := files.RefusedDetail(err)
+		if code != "files.not_granted" || detail != "saving needs access to a files server" {
+			t.Fatalf("policy %q without a files server = %v, want files.not_granted", policy, err)
+		}
+	}
+	if len(fs.opts) != 0 {
+		t.Fatalf("a refused save wrote %d times", len(fs.opts))
+	}
+	// The directory failing never allows.
+	dir.effErr = errors.New("directory down")
+	if _, err := r.Save(ctx, fileUser, mcpconf.SaveToFilesRules, "/me/b.png", saveFile); err == nil {
+		t.Fatal("a directory error allowed the save")
+	}
+	dir.effErr = nil
+	dir.servers[fileUser.Token.ID] = []routing.McpServer{ws, saveFilesServer}
+	if saved, err := r.Save(ctx, fileUser, mcpconf.SaveToFilesRules, "/me/b.png", saveFile); err != nil || saved != "/me/b.png" {
+		t.Fatalf("with a files server = %q, %v", saved, err)
+	}
+}
+
+func TestSaveUnderAreaRightsNeedsNoFilesGrant(t *testing.T) {
+	r, _, fs, _ := saveEnv()
+	r.files.s.mcpDirectory = nil // no MCP directory at all: area rights need none
+	saved, err := r.Save(context.Background(), fileUser, mcpconf.SaveToAreaRights, "/me/b.png", saveFile)
+	if err != nil || saved != "/me/b.png" || !bytes.Equal(fs.content["far_me/b.png"], saveFile.Data) {
+		t.Fatalf("area rights = %q, %v", saved, err)
+	}
+	// Without a directory the files rules cannot be met.
+	if _, err := r.Save(context.Background(), fileUser, mcpconf.SaveToFilesRules, "/me/c.png", saveFile); fileErrCode(err) != "files.not_granted" {
+		t.Fatalf("files rules without a directory = %v, want files.not_granted", err)
 	}
 }

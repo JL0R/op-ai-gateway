@@ -251,3 +251,57 @@ func TestParseSettingsFiles(t *testing.T) {
 		t.Fatalf("ApprovalOf fallback = %q; want required", got)
 	}
 }
+
+func TestSaveToSettingDefaultsToFilesRules(t *testing.T) {
+	v, err := ParseSettings(KindWebSearch, web(""))
+	if err != nil || v.(WebSearchSettings).SaveTo != SaveToFilesRules {
+		t.Fatalf("web search default = %+v, %v; want save_to files_rules", v, err)
+	}
+	v, err = ParseSettings(KindImages, nil)
+	if err != nil || v.(ImagesSettings).SaveTo != SaveToFilesRules {
+		t.Fatalf("images default = %+v, %v; want save_to files_rules", v, err)
+	}
+	for _, kind := range []string{KindWebSearch, KindImages} {
+		for _, stored := range []string{``, `{}`, `garbage`, `{"save_to":"anything"}`} {
+			if got := SaveToOf(kind, json.RawMessage(stored)); got != SaveToFilesRules {
+				t.Errorf("SaveToOf(%s, %q) = %q; want files_rules", kind, stored, got)
+			}
+		}
+	}
+	// A kind that saves nothing has no policy.
+	for _, kind := range []string{KindFiles, KindContainer, "nope"} {
+		if got := SaveToOf(kind, json.RawMessage(`{"save_to":"area_rights"}`)); got != "" {
+			t.Errorf("SaveToOf(%s) = %q; want none", kind, got)
+		}
+	}
+}
+
+func TestSaveToSettingAcceptsAreaRights(t *testing.T) {
+	v, err := ParseSettings(KindWebSearch, web(`"save_to":"area_rights"`))
+	if err != nil || v.(WebSearchSettings).SaveTo != SaveToAreaRights {
+		t.Fatalf("web search = %+v, %v; want area_rights kept", v, err)
+	}
+	v, err = ParseSettings(KindImages, json.RawMessage(`{"save_to":"area_rights"}`))
+	if err != nil || v.(ImagesSettings).SaveTo != SaveToAreaRights {
+		t.Fatalf("images = %+v, %v; want area_rights kept", v, err)
+	}
+	if v, _ := ParseSettings(KindImages, json.RawMessage(`{"save_to":"files_rules"}`)); v.(ImagesSettings).SaveTo != SaveToFilesRules {
+		t.Fatal("an explicit files_rules must be kept")
+	}
+	for _, kind := range []string{KindWebSearch, KindImages} {
+		if got := SaveToOf(kind, json.RawMessage(`{"save_to":"area_rights"}`)); got != SaveToAreaRights {
+			t.Errorf("SaveToOf(%s) = %q; want area_rights", kind, got)
+		}
+	}
+}
+
+func TestSaveToSettingRefusesUnknown(t *testing.T) {
+	for _, raw := range []json.RawMessage{web(`"save_to":"anyone"`), web(`"save_to":1`)} {
+		if _, err := ParseSettings(KindWebSearch, raw); !errors.Is(err, ErrSettingsInvalid) {
+			t.Errorf("web search %s: err = %v, want ErrSettingsInvalid", raw, err)
+		}
+	}
+	if _, err := ParseSettings(KindImages, json.RawMessage(`{"save_to":"Area_Rights"}`)); !errors.Is(err, ErrSettingsInvalid) {
+		t.Errorf("images: err = %v, want ErrSettingsInvalid", err)
+	}
+}

@@ -4,6 +4,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"op-ai-gateway/internal/areas"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/mcpgw/files"
 	"op-ai-gateway/internal/mcpgw/filesrc"
@@ -30,7 +32,10 @@ type fileSources struct {
 	files *fileService
 }
 
-var _ filesrc.Resolver = (*fileSources)(nil)
+var (
+	_ filesrc.Resolver = (*fileSources)(nil)
+	_ filesrc.Saver    = (*fileSources)(nil)
+)
 
 // Resolve implements filesrc.Resolver. The returned Data is read-only: a chat
 // blob of the plain (RAM) fallback aliases the store's memory.
@@ -112,6 +117,44 @@ func (r *fileSources) areaFile(ctx context.Context, p mcpgw.Principal, ref strin
 	}
 	name := path.Base(inner)
 	return filesrc.File{Data: data, MimeType: areaFileType(name, data), Name: name}, nil
+}
+
+// Save implements filesrc.Saver: f goes to path as a new file, written as the
+// files tools write one (files.Create: the same roots, the same refusals, the
+// writer named alike, never an overwrite). Under the files rules p first needs
+// an effective, enabled builtin_files server; a directory error never allows.
+// A file over the chat blob cap is files.too_large.
+func (r *fileSources) Save(ctx context.Context, p mcpgw.Principal, policy, path string, f filesrc.File) (string, error) {
+	if policy != mcpconf.SaveToAreaRights {
+		if err := r.filesGranted(ctx, p); err != nil {
+			return "", err
+		}
+	}
+	if int64(len(f.Data)) > portal.DefaultMaxChatBlobBytes {
+		return "", files.Refuse("files.too_large", fmt.Sprintf("the file is larger than %d bytes, the most a save writes", portal.DefaultMaxChatBlobBytes))
+	}
+	return files.Create(ctx, r.files, p, mcpgw.ChatIDFrom(ctx), strings.TrimSpace(path), bytes.NewReader(f.Data))
+}
+
+// filesGranted is nil when p has an effective, enabled builtin_files server,
+// else the files.not_granted refusal; without an MCP directory no files server
+// is known.
+func (r *fileSources) filesGranted(ctx context.Context, p mcpgw.Principal) error {
+	notGranted := files.Refuse("files.not_granted", "saving needs access to a files server")
+	dir := r.files.s.mcpDirectory
+	if dir == nil {
+		return notGranted
+	}
+	servers, err := dir.McpEffectiveServers(ctx, p.Token, p.FullGrant)
+	if err != nil {
+		return err
+	}
+	for _, srv := range servers {
+		if srv.Enabled && srv.Kind == mcpconf.KindFiles {
+			return nil
+		}
+	}
+	return notGranted
 }
 
 // genericSniffedTypes are the sniffed types that say little about a file: an

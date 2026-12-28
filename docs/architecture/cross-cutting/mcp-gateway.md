@@ -201,6 +201,26 @@ These are deliberate design decisions; keep them when simplifying.
   allowlist mode linked to one group and "Web search (open)" in blocklist mode linked to another. Each
   instance has its own settings, rate limit, approval default and resource-group links; nothing in the
   code assumes one instance per kind.
+- **`save_to` (web search and images).** The tools that produce a file (`web_fetch`, `generate_image`,
+  `edit_image`) can write their result into the caller's file area (`filesrc.Saver`, implemented by the
+  gateway's `fileSources.Save`). How such a save is checked is the instance setting `save_to`
+  (`mcpconf.SaveToOf`; `400 mcp.settings_invalid` for any other value):
+  - `files_rules` (the default) holds a save to the rules of the files server: the caller needs an
+    effective, enabled `builtin_files` server (`Directory.McpEffectiveServers`), else the save is refused
+    `files.not_granted` ("saving needs access to a files server"), and the call waits for an approval when
+    that server's `write` tool needs one ([§16.3](#163-approval); with the files default `required`, the
+    approval card appears).
+  - `area_rights` lets the area's write right alone decide: no files server grant and no approval of its
+    own (the tool's own `approval` still applies). An admin who picks it lets every caller of the instance
+    write into each root it can write to without a files server and without being asked; the roots, their
+    read-only state and the area's rights are unchanged.
+
+  Either way a save goes through `files.Create`, the write tool's own path for a new file: the same roots
+  (with the call's chat), the same refusals (`files.read_only`, `files.invalid_path`, `files.not_found`, a
+  root without an area gets one), the writer named as the files tools name it, and **never an overwrite**:
+  an existing path is `files.exists` (checked first and again by the area write's empty base version). A
+  save writes at most the chat blob cap (20 MiB, `files.too_large`). The portal editor shows the setting for
+  the web search and images kinds.
 - **Managing built-in instances** (create, edit, delete, enable or disable, link into resource
   groups) needs the **admin scope** (`requireMcpAdmin`; `403 portal.principal_forbidden`). Container
   servers are managed with the workload right on their workload server, as container definitions are
@@ -449,6 +469,7 @@ the MCP SDK). It serves two tools, `generate_image` and `edit_image`. The packag
 | `models` | the image models the instance may use; empty means every image model the caller may use |
 | `default_model` | used when a call names no model; must be in `models` when that is set |
 | `calls_per_minute`, `approval` | as for every instance: the rate limit in [§6](#6-rate-limit-and-call-record), the approval default (web search and images `auto`; containers and files `required`) in [§16.3](#163-approval) |
+| `save_to` | `files_rules` (default) or `area_rights`: how a tool's save into the file area is checked ([§5](#server-instances-and-who-manages-them)) |
 
 **Warnings.** Saving an image server checks `models` and `default_model` against the gateway's model
 listing (the admin view, `ManageModels`) and returns `warnings: [{code, model}]` in the create and
@@ -1255,6 +1276,12 @@ model.
   `tools_always_allow` is off, in a project chat when the turn's member is not in
   `tools_always_allow_users` (`needsApproval`). Built-in servers default to `auto`, container servers
   to `required`.
+- A call that **saves into the file area** (a `save_to` argument that is not empty, on a web search or
+  images server) also needs approval when its server's `save_to` is `files_rules` and the `write` tool of a
+  files server among the run's tools needs it (`mcpgw.SaveToApproval`; `required` if one of several
+  does). With no files server among the run's tools (none granted, or none selected in the chat) it is
+  `required`: a save never runs unasked because the files rules could not be judged; the save itself
+  checks the grant. `area_rights` adds no approval. The chat's always-allow covers it like any call.
 - **Waiting is not a run.** A round with such calls first runs its `auto` calls, then stores the round
   with `pending_approval: [ids]`, and the run ends with the terminal status `awaiting_approval` (also
   the message status). The run slot and the per-user count are released; the chat's
@@ -1575,8 +1602,10 @@ An agent reaches `/mcp` with its **run token** (`opagt_…`, [Agent Workloads §
   approval.
 - **Accounting.** The call record carries `agent_session_id` (`mcp_tool_calls.agent_session_id`); no arguments or
   results are stored, as for every call.
-- **Approval.** A `tools/call` under a run token to a server whose effective `approval` is `required` does not
-  run at once. `/mcp` asks the session hub, which raises a gateway permission request in the session (portal
+- **Approval.** A `tools/call` under a run token to a server whose effective `approval` is `required`, or a
+  call that saves into the file area under the files rules while a files server's `write` needs approval (as in
+  the chat, [§16.3](#163-approval); judged against the parent's effective files servers, `required` when there
+  is none or the set cannot be read), does not run at once. `/mcp` asks the session hub, which raises a gateway permission request in the session (portal
   card and `session/request_permission` to external frontends, first answer wins; options allow once, allow
   always for this server and tool for the rest of the session, reject once). The tool arguments shown are
   limited to 16 KiB. Outcomes: allowed runs the call; rejected, `approval: auto_reject` on the template, or a

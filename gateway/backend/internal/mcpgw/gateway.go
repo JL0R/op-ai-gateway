@@ -239,15 +239,24 @@ func (g *Gateway) admit(e entry, p Principal) (Result, bool) {
 }
 
 // approve asks Options.Approval about a call of an agent session (a run token) to a server
-// whose approval is required, and returns "" to let the call run or the tool error code.
-// Calls outside agent sessions, to auto servers, or without a configured Approval pass.
+// whose approval is required, or whose save_to needs one (SaveToApproval, judged against
+// the write tools of the principal's effective files servers), and returns "" to let the
+// call run or the tool error code. Calls outside agent sessions, auto calls, or calls
+// without a configured Approval pass. A directory error while judging a save asks.
 //
 // The wait also ends when request, the HTTP request, is done: the SDK's stateless handler
 // does not cancel the context of a tool call when the client drops the connection, and the
 // approval must be withdrawn then.
 func (g *Gateway) approve(ctx, request context.Context, p Principal, e entry, args json.RawMessage) string {
-	if g.o.Approval == nil || p.Token.AgentSessionID == "" ||
-		ToolApproval(e.srv, e.tool, mcpconf.ApprovalOf(e.srv.Kind, e.srv.Settings)) != mcpconf.ApprovalRequired {
+	if g.o.Approval == nil || p.Token.AgentSessionID == "" {
+		return ""
+	}
+	needed := ToolApproval(e.srv, e.tool, mcpconf.ApprovalOf(e.srv.Kind, e.srv.Settings)) == mcpconf.ApprovalRequired
+	if policy := mcpconf.SaveToOf(e.srv.Kind, e.srv.Settings); !needed && policy != "" && hasSaveTo(args) {
+		// Only a call that saves pays for reading the effective set.
+		needed = SaveToApproval(args, policy, g.filesWriteTools(ctx, p)) == mcpconf.ApprovalRequired
+	}
+	if !needed {
 		return ""
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -265,6 +274,30 @@ func (g *Gateway) approve(ctx, request context.Context, p Principal, e entry, ar
 		return ApprovalDenied
 	}
 	return code
+}
+
+// filesWriteTools are the write tools of p's effective builtin_files servers,
+// each with the approval its server's setting gives it: what a save under the
+// files rules is judged against (SaveToApproval). A directory error gives
+// none, so such a save asks.
+func (g *Gateway) filesWriteTools(ctx context.Context, p Principal) []NamedTool {
+	servers, err := g.effectiveServers(ctx, p)
+	if err != nil {
+		g.logger().WarnContext(ctx, "mcp: reading the effective servers for a save failed", "error", err)
+		return nil
+	}
+	var out []NamedTool
+	for _, srv := range servers {
+		if srv.Kind != mcpconf.KindFiles {
+			continue
+		}
+		write := Tool{Name: filesWriteTool}
+		out = append(out, NamedTool{
+			ServerID: srv.ID, ServerSlug: srv.Slug, ServerKind: srv.Kind, Tool: write,
+			Approval: ToolApproval(srv, write, mcpconf.ApprovalOf(srv.Kind, srv.Settings)),
+		})
+	}
+	return out
 }
 
 // unknownToolServer is the pseudo server id the rate limit counts refused

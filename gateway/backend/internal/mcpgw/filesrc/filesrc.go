@@ -5,7 +5,8 @@
 // (blob_…, a file kept in the caller's chat), a file-area path (/me/…, as the
 // files tools show it) or a base64 data: URL. The gateway implements Resolver
 // over the portal's chat blobs and the file areas; this package holds the
-// contract, the reference kinds and the data: URL decoding every caller shares.
+// contract, the reference kinds and the data: URL decoding every caller shares,
+// and the Saver contract that writes a tool's result back into a file area.
 package filesrc
 
 import (
@@ -36,6 +37,24 @@ type File struct {
 // known kind is ErrInvalid. The File's Data must not be modified (see File).
 type Resolver interface {
 	Resolve(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (File, error)
+}
+
+// Saver writes a tool result into the file area: the save_to of the tools that
+// produce a file (web_fetch, generate_image, edit_image). The gateway
+// implements it over the file areas.
+type Saver interface {
+	// Save writes f to path, never overwriting; policy is the calling
+	// server's SaveTo setting (mcpconf.SaveToOf). Under the files rules
+	// (mcpconf.SaveToFilesRules, and any policy that is not
+	// mcpconf.SaveToAreaRights) p needs an effective, enabled builtin_files
+	// server, else the save is refused as files.not_granted; under the area
+	// rights only the area's write right counts. path is a file-area path as
+	// the files tools show it, resolved with the roots of the call's chat
+	// (mcpgw.ChatIDFrom); the refusals are the write tool's own (files.exists,
+	// files.read_only, files.invalid_path, files.not_found, ...), and a file
+	// larger than the chat blob cap is files.too_large. saved is the path the
+	// file was written to.
+	Save(ctx context.Context, p mcpgw.Principal, policy, path string, f File) (saved string, err error)
 }
 
 // The refusals a caller maps to tool errors. ErrInvalid is wrapped with what is

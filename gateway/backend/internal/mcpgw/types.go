@@ -179,12 +179,16 @@ var approvalDetail = map[string]string{
 }
 
 // NamedTool is a tool as an in-process caller sees it: under its prefixed
-// name, with the server it belongs to and that server's approval setting.
+// name, with the server it belongs to (its id, slug and kind), the approval
+// the tool needs and the server's save_to policy (mcpconf.SaveToOf, "" for a
+// kind whose tools save nothing).
 type NamedTool struct {
 	Name       string
 	ServerID   string
 	ServerSlug string
+	ServerKind string
 	Approval   string
+	SaveTo     string
 	Tool       Tool
 }
 

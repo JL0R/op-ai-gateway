@@ -336,3 +336,34 @@ func TestFilesReadToolsNeedNoApproval(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveToApproval(t *testing.T) {
+	filesWrite := func(approval string) NamedTool {
+		return NamedTool{Name: "files_write", ServerKind: mcpconf.KindFiles, Approval: approval, Tool: Tool{Name: "write"}}
+	}
+	filesRead := NamedTool{Name: "files_read", ServerKind: mcpconf.KindFiles, Approval: mcpconf.ApprovalAuto, Tool: Tool{Name: "read", ReadOnly: true}}
+	other := NamedTool{Name: "box_write", ServerKind: "container", Approval: mcpconf.ApprovalAuto, Tool: Tool{Name: "write"}}
+	const saving = `{"url":"https://x.test","save_to":"/me/a.html"}`
+	for name, c := range map[string]struct {
+		args, policy string
+		tools        []NamedTool
+		want         string
+	}{
+		"no save_to":               {`{"url":"https://x.test"}`, mcpconf.SaveToFilesRules, []NamedTool{filesWrite(mcpconf.ApprovalRequired)}, ""},
+		"save_to null":             {`{"save_to":null}`, mcpconf.SaveToFilesRules, nil, ""},
+		"save_to empty":            {`{"save_to":""}`, mcpconf.SaveToFilesRules, nil, ""},
+		"not an object":            {`[1]`, mcpconf.SaveToFilesRules, nil, ""},
+		"a kind without save_to":   {saving, "", nil, ""},
+		"files write required":     {saving, mcpconf.SaveToFilesRules, []NamedTool{filesRead, filesWrite(mcpconf.ApprovalRequired)}, mcpconf.ApprovalRequired},
+		"files write auto":         {saving, mcpconf.SaveToFilesRules, []NamedTool{filesRead, filesWrite(mcpconf.ApprovalAuto)}, mcpconf.ApprovalAuto},
+		"one of two files servers": {saving, mcpconf.SaveToFilesRules, []NamedTool{filesWrite(mcpconf.ApprovalAuto), filesWrite(mcpconf.ApprovalRequired)}, mcpconf.ApprovalRequired},
+		"no files write in view":   {saving, mcpconf.SaveToFilesRules, []NamedTool{filesRead, other}, mcpconf.ApprovalRequired},
+		"unknown policy":           {saving, "bogus", []NamedTool{filesWrite(mcpconf.ApprovalAuto)}, mcpconf.ApprovalAuto},
+		"area rights":              {saving, mcpconf.SaveToAreaRights, []NamedTool{filesWrite(mcpconf.ApprovalRequired)}, mcpconf.ApprovalAuto},
+		"save_to not a string":     {`{"save_to":5}`, mcpconf.SaveToFilesRules, nil, mcpconf.ApprovalRequired},
+	} {
+		if got := SaveToApproval(json.RawMessage(c.args), c.policy, c.tools); got != c.want {
+			t.Errorf("%s: SaveToApproval = %q, want %q", name, got, c.want)
+		}
+	}
+}

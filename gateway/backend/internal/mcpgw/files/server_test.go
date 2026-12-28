@@ -15,6 +15,7 @@ import (
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/routing"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -561,5 +562,40 @@ func TestRefusedDetail(t *testing.T) {
 	}
 	if _, _, ok := RefusedDetail(errors.New("other")); ok {
 		t.Fatal("a plain error is not a refusal")
+	}
+}
+
+func TestCreateWritesOnlyNewFiles(t *testing.T) {
+	_, b := newEnv(meRoot, Root{Path: "/project/p", AreaID: "a-p", Writable: false}, Root{Path: "/chat", Writable: true})
+	b.fs.put("a-me", "/old.png", "original")
+	ctx := context.Background()
+	for p, want := range map[string]string{
+		"/me/old.png":        "files.exists",
+		"/project/p/new.png": "files.read_only",
+		"/me":                "files.invalid_path",
+		"/me/../x.png":       "files.invalid_path",
+		"/elsewhere/x.png":   "files.not_found",
+	} {
+		_, err := Create(ctx, b, principal(), "", p, strings.NewReader("new"))
+		res, ok := ToolErrorOf(err)
+		if !ok || res.ErrorCode != want {
+			t.Errorf("%s = %v (%+v); want %s", p, err, res, want)
+		}
+	}
+	if got, _ := b.fs.get("a-me", "/old.png"); got != "original" || b.fs.writes != 0 {
+		t.Fatalf("file = %q after %d writes; want nothing written", got, b.fs.writes)
+	}
+	saved, err := Create(ctx, b, principal(), "", "/chat/sub/new.png", strings.NewReader("new"))
+	if err != nil || saved != "/chat/sub/new.png" || len(b.ensured) != 1 {
+		t.Fatalf("new file = %q, %v (ensured %v); want it written into a new chat area", saved, err, b.ensured)
+	}
+	if got, _ := b.fs.get("area-chat", "/sub/new.png"); got != "new" || !slices.Equal(b.fs.writers, []string{"u1"}) {
+		t.Fatalf("content %q by %v; want the bytes by the caller", got, b.fs.writers)
+	}
+	if _, ok := ToolErrorOf(errors.New("network down")); ok {
+		t.Fatal("an upstream failure is no refusal")
+	}
+	if _, ok := ToolErrorOf(nil); ok {
+		t.Fatal("no error is no refusal")
 	}
 }

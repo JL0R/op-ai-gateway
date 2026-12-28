@@ -63,10 +63,15 @@ type runToolCall struct {
 	Arguments  json.RawMessage `json:"arguments"`
 }
 
-// needsApproval reports whether a call of t waits for the user: its server's
-// approval is required and the chat does not always allow.
-func needsApproval(t mcpgw.NamedTool, alwaysAllow bool) bool {
-	return t.Approval == mcpconf.ApprovalRequired && !alwaysAllow
+// needsApproval reports whether a call of t with args waits for the user: the
+// tool's approval is required, or its save_to needs one (mcpgw.SaveToApproval
+// against tools, the run's tools: under the files rules a save follows the
+// files server's write approval), and the chat does not always allow.
+func needsApproval(t mcpgw.NamedTool, args json.RawMessage, tools []mcpgw.NamedTool, alwaysAllow bool) bool {
+	if alwaysAllow {
+		return false
+	}
+	return t.Approval == mcpconf.ApprovalRequired || mcpgw.SaveToApproval(args, t.SaveTo, tools) == mcpconf.ApprovalRequired
 }
 
 // chatPrincipal is the MCP principal of a chat run, and a bound on the servers
@@ -172,6 +177,7 @@ type toolLoop struct {
 	prep        PrepareRunResult
 	principal   mcpgw.Principal
 	byName      map[string]mcpgw.NamedTool // the selection's tools the principal may call
+	listed      []mcpgw.NamedTool          // the same tools, in list order
 	offered     []mcpgw.NamedTool          // what the model is offered (none for a model without tool support)
 	vision      bool
 	alwaysAllow bool
@@ -199,6 +205,7 @@ func (s *Server) executeToolRun(ctx context.Context, owner auth.Token, run *Chat
 	l := &toolLoop{s: s, owner: owner, run: run, prep: prep, alwaysAllow: prep.Settings.AlwaysAllowsTools(), byName: map[string]mcpgw.NamedTool{}}
 	var tools []mcpgw.NamedTool
 	l.principal, tools = s.chatRunTools(ctx, owner, prep.Settings)
+	l.listed = tools
 	for _, t := range tools {
 		l.byName[t.Name] = t
 	}
@@ -493,7 +500,7 @@ func (l *toolLoop) executeRound(ctx context.Context, names []string) (pending []
 			res = toolErrorResult(call.ID, toolErrInvalidArguments, "the arguments must be a JSON object", mcpgw.OutcomeToolError)
 		case l.calls+len(pending) >= chatMaxToolCalls:
 			res = toolErrorResult(call.ID, toolErrCallLimit, "", mcpgw.OutcomeToolError)
-		case needsApproval(t, l.alwaysAllow):
+		case needsApproval(t, call.Arguments, l.listed, l.alwaysAllow):
 			pending = append(pending, call.ID)
 			continue
 		default:
