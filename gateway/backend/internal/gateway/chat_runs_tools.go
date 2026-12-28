@@ -633,51 +633,71 @@ var chatRunBinaryBudget int64 = 64 << 20
 // one that no longer fits is "[image omitted: too large]" or
 // "[file omitted: too large]" instead, never encoded.
 func storedToolResult(id string, res mcpgw.Result, budget *int64) portal.StoredToolResult {
-	fits := func(data []byte) bool {
-		if budget == nil {
-			return true
-		}
-		if int64(len(data)) > *budget {
-			return false
-		}
-		*budget -= int64(len(data))
-		return true
-	}
+	b := binaryBudget{left: budget}
 	parts := make([]map[string]any, 0, len(res.Content))
 	for _, c := range res.Content {
-		switch c.Type {
-		case "text":
-			parts = append(parts, textPart(c.Text))
-		case "image":
-			if !fits(c.Data) {
-				parts = append(parts, textPart(toolImageTooLargeNote))
-				continue
-			}
-			url := "data:" + c.MimeType + ";base64," + base64.StdEncoding.EncodeToString(c.Data)
-			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": url}})
-		case "resource":
-			switch {
-			case c.Text != "":
-				parts = append(parts, textPart(c.Text))
-			case len(c.Data) == 0 && strings.HasPrefix(mcpgw.FileMediaType(c.MimeType), "text/"):
-				// An empty text resource is an empty text, not a missing file.
-				parts = append(parts, textPart(""))
-			case !fits(c.Data):
-				parts = append(parts, textPart(portal.ToolFileTooLargeNote))
-			default:
-				parts = append(parts, binaryToolPart(c))
-			}
-		case "resource_link":
-			parts = append(parts, textPart(strings.TrimSpace("[resource link: "+c.Text+" "+c.URI)+"]"))
-		case "audio":
-			if !fits(c.Data) {
-				parts = append(parts, textPart(portal.ToolFileTooLargeNote))
-				continue
-			}
-			parts = append(parts, binaryToolPart(c))
+		if part, ok := storedToolPart(c, b); ok {
+			parts = append(parts, part)
 		}
 	}
 	return portal.StoredToolResult{ToolCallID: id, Content: toolPartsJSON(parts), Outcome: toolOutcome(res)}
+}
+
+// binaryBudget is what a run's chatRunBinaryBudget has left (nil: unbounded).
+type binaryBudget struct{ left *int64 }
+
+// fits counts data against the budget and reports whether it fit; data that
+// does not fit is not counted.
+func (b binaryBudget) fits(data []byte) bool {
+	if b.left == nil {
+		return true
+	}
+	if int64(len(data)) > *b.left {
+		return false
+	}
+	*b.left -= int64(len(data))
+	return true
+}
+
+// storedToolPart is the document part of one MCP content block (see
+// storedToolResult), and false for a block of a type the document keeps
+// nothing of.
+func storedToolPart(c mcpgw.Content, b binaryBudget) (map[string]any, bool) {
+	switch c.Type {
+	case "text":
+		return textPart(c.Text), true
+	case "image":
+		if !b.fits(c.Data) {
+			return textPart(toolImageTooLargeNote), true
+		}
+		url := "data:" + c.MimeType + ";base64," + base64.StdEncoding.EncodeToString(c.Data)
+		return map[string]any{"type": "image_url", "image_url": map[string]string{"url": url}}, true
+	case "resource":
+		return storedResourcePart(c, b), true
+	case "resource_link":
+		return textPart(strings.TrimSpace("[resource link: "+c.Text+" "+c.URI) + "]"), true
+	case "audio":
+		if !b.fits(c.Data) {
+			return textPart(portal.ToolFileTooLargeNote), true
+		}
+		return binaryToolPart(c), true
+	}
+	return nil, false
+}
+
+// storedResourcePart is the part of an embedded resource: its text, an empty
+// text for an empty text resource (not a missing file), the too-large note
+// past the budget, else the file part.
+func storedResourcePart(c mcpgw.Content, b binaryBudget) map[string]any {
+	switch {
+	case c.Text != "":
+		return textPart(c.Text)
+	case len(c.Data) == 0 && strings.HasPrefix(mcpgw.FileMediaType(c.MimeType), "text/"):
+		return textPart("")
+	case !b.fits(c.Data):
+		return textPart(portal.ToolFileTooLargeNote)
+	}
+	return binaryToolPart(c)
 }
 
 // toolImageTooLargeNote replaces a tool image past the run's binary budget,

@@ -38,29 +38,22 @@ const (
 	mcpPath = "/mcp"
 )
 
-// newMCPGateway builds the MCP core over the portal and the routing store,
-// with container servers when remote is set. It is nil without a portal, which
-// leaves /mcp answering 404. The server info (and the client info towards
+// newMCPGateway builds the MCP core from o over the portal (o.Directory) and
+// the routing store (o.Calls), with container servers when o.Remote is set. It
+// is nil without either, which leaves /mcp answering 404. The gateway fills in
+// what every instance shares: the server info (and the client info towards
 // container servers) carries websearch.DefaultVersion, the stand-in the
 // gateway uses wherever it names its own version, since it carries no build
-// version. keep, when set, keeps an agent session's binary tool results in its
+// version, and Settings reads the stored server settings (mcpServerSettings).
+// o.KeepFile, when set, keeps an agent session's binary tool results in its
 // chat (Server.keepAgentToolFile).
-func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[string]mcpgw.Builtin, bodyLimit int64, now func() time.Time, remote *mcpgw.RemoteOptions, approval mcpgw.ApprovalFunc, keep mcpgw.KeepFileFunc) *mcpgw.Gateway {
-	if dir == nil || calls == nil {
+func newMCPGateway(o mcpgw.Options) *mcpgw.Gateway {
+	if o.Directory == nil || o.Calls == nil {
 		return nil
 	}
-	g, err := mcpgw.New(mcpgw.Options{
-		Directory:           dir,
-		Calls:               calls,
-		Builtins:            builtins,
-		Version:             websearch.DefaultVersion,
-		MaxRequestBodyBytes: bodyLimit,
-		Now:                 now,
-		Settings:            mcpServerSettings,
-		Remote:              remote,
-		Approval:            approval,
-		KeepFile:            keep,
-	})
+	o.Version = websearch.DefaultVersion
+	o.Settings = mcpServerSettings
+	g, err := mcpgw.New(o)
 	if err != nil {
 		slog.Error("mcp: building the gateway failed", "error", err)
 		return nil

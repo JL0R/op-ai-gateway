@@ -123,12 +123,15 @@ func extensionType(name string) string {
 	return mime.TypeByExtension(ext)
 }
 
+// octetStream is the media type of bytes nothing more is known about.
+const octetStream = "application/octet-stream"
+
 // genericSniffedTypes are the sniffed types that say little about a file: an
 // office document sniffs as a zip, a CSV or Markdown file as plain text.
 var genericSniffedTypes = map[string]bool{
-	"application/octet-stream": true,
-	"application/zip":          true,
-	"text/plain":               true,
+	octetStream:       true,
+	"application/zip": true,
+	"text/plain":      true,
 }
 
 // AreaFileType is the media type of a file-area file: the type its content
@@ -140,7 +143,7 @@ var genericSniffedTypes = map[string]bool{
 // not sniff as one stays what it sniffs as. The files read tool and the file
 // sources of the other built-ins both type an area file by it.
 func AreaFileType(name string, data []byte) string {
-	sniffed := "application/octet-stream"
+	sniffed := octetStream
 	if len(data) > 0 {
 		sniffed = FileMediaType(http.DetectContentType(data[:min(len(data), 512)]))
 	}
@@ -151,7 +154,7 @@ func AreaFileType(name string, data []byte) string {
 	if byExt == "" {
 		return sniffed
 	}
-	if mt := FileMediaType(byExt); mt != "application/octet-stream" && !strings.HasPrefix(mt, "image/") && !strings.HasPrefix(mt, "audio/") {
+	if mt := FileMediaType(byExt); mt != octetStream && !strings.HasPrefix(mt, "image/") && !strings.HasPrefix(mt, "audio/") {
 		return mt
 	}
 	return sniffed
@@ -161,14 +164,13 @@ func AreaFileType(name string, data []byte) string {
 // lower-case type/subtype without parameters (a "text/csv; charset=utf-8" would
 // break a data url), or application/octet-stream when it is not a concrete type.
 func FileMediaType(raw string) string {
-	const fallback = "application/octet-stream"
 	mt, _, err := mime.ParseMediaType(raw)
 	if err != nil {
-		return fallback
+		return octetStream
 	}
 	typ, sub, ok := strings.Cut(mt, "/")
 	if !ok || typ == "" || sub == "" || strings.ContainsAny(mt, "*") || strings.Contains(sub, "/") {
-		return fallback
+		return octetStream
 	}
 	return mt
 }

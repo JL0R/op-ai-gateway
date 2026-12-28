@@ -37,7 +37,7 @@ function cleanName(name: string | undefined): string {
 // url, which may be a large data: url).
 function chipLabel(file: FilePart['file']): string {
   const size = typeof file.size === 'number' ? formatBytes(file.size) : '';
-  const label = [cleanName(file.name), file.mime_type, size].filter((part) => part).join(' · ');
+  const label = [cleanName(file.name), file.mime_type, size].filter(Boolean).join(' · ');
   return label === '' ? 'file' : label;
 }
 
@@ -61,23 +61,35 @@ function playable(file: FilePart['file']): boolean {
   );
 }
 
+// A stable React key per file: its url, with the occurrence number appended when the same url
+// appears more than once in the list.
+function fileKeys(files: FilePart[]): string[] {
+  const seen = new Map<string, number>();
+  return files.map(({ file }) => {
+    const n = seen.get(file.url) ?? 0;
+    seen.set(file.url, n + 1);
+    return n === 0 ? file.url : `${file.url}#${n}`;
+  });
+}
+
 // The files of a tool result as chips, each with a download button; an audio file of an
 // inline type also gets a player (AudioTurn, without its own download: the chip has it).
 // Every other type gets the chip only. A failed download is shown inline next to the chips (not a toast:
 // this block renders without that provider in its standalone tests, like ToolResultImages).
 export function ToolResultFiles({ t, files }: Readonly<{ t: Translation; files: FilePart[] }>) {
-  // The index of the file whose download failed most recently; cleared by the next success.
-  const [failedIndex, setFailedIndex] = useState<number | null>(null);
+  // The key of the file whose download failed most recently; cleared by the next success.
+  const [failedKey, setFailedKey] = useState<string | null>(null);
   if (files.length === 0) return null;
-  const save = (file: FilePart['file'], index: number) => {
+  const keys = fileKeys(files);
+  const save = (file: FilePart['file'], key: string) => {
     void downloadBinary(saveName(file), file.url)
-      .then((ok) => setFailedIndex(ok ? null : index))
-      .catch(() => setFailedIndex(index));
+      .then((ok) => setFailedKey(ok ? null : key))
+      .catch(() => setFailedKey(key));
   };
   return (
     <Box data-testid="tool-result-files" sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mt: 1 }}>
-      {files.map(({ file }, index) => (
-        <Box key={index} sx={{ display: 'inline-flex', flexDirection: 'column', gap: 0.5 }}>
+      {files.map(({ file }, i) => (
+        <Box key={keys[i]} sx={{ display: 'inline-flex', flexDirection: 'column', gap: 0.5 }}>
           <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
             <Chip
               icon={<FileIcon size={16} aria-hidden />}
@@ -89,7 +101,7 @@ export function ToolResultFiles({ t, files }: Readonly<{ t: Translation; files: 
               <IconButton
                 size="small"
                 aria-label={t.chatToolFileDownload}
-                onClick={() => save(file, index)}
+                onClick={() => save(file, keys[i])}
               >
                 <DownloadIcon fontSize="small" />
               </IconButton>
@@ -98,7 +110,7 @@ export function ToolResultFiles({ t, files }: Readonly<{ t: Translation; files: 
           {playable(file) && (
             <AudioTurn t={t} urls={[file.url]} turnId="" variant="tool" downloadable={false} />
           )}
-          {failedIndex === index && (
+          {failedKey === keys[i] && (
             <Typography role="alert" color="error" sx={{ fontSize: 12 }}>
               {t.chatToolFileDownloadError}
             </Typography>

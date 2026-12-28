@@ -648,7 +648,10 @@ func TestMCPBuiltinsWireTheFileSourcesIntoTheImageTools(t *testing.T) {
 // version because newMCPGateway never set one.
 func TestMCPServerInfoCarriesAVersion(t *testing.T) {
 	e := newMCPEnv(t, nil)
-	e.srv.mcp = newMCPGateway(e.dir, routing.NewMemoryStore(), map[string]mcpgw.Builtin{mcpTestKind: fakeMCPBuiltin{}}, e.srv.imageEditBodyLimit(), nil, nil, nil, nil)
+	e.srv.mcp = newMCPGateway(mcpgw.Options{
+		Directory: e.dir, Calls: routing.NewMemoryStore(), Builtins: map[string]mcpgw.Builtin{mcpTestKind: fakeMCPBuiltin{}},
+		MaxRequestBodyBytes: e.srv.imageEditBodyLimit(),
+	})
 	if e.srv.mcp == nil {
 		t.Fatal("newMCPGateway returned nil")
 	}
