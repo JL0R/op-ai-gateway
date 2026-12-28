@@ -6653,6 +6653,9 @@ const de = {
   mcpApprovalRequired: 'Freigabe erforderlich',
   mcpApprovalHelp:
     'Ob ein Client (der Portal-Chat) einen Werkzeugaufruf vor der Ausführung freigeben lässt.',
+  mcpSaveToLabel: 'Speichern in den Dateibereich (save_to)',
+  mcpSaveToFilesRules: 'wie Datei-Schreiben: Freigabe und Bestätigung',
+  mcpSaveToAreaRights: 'Schreibrecht im Bereich reicht',
   mcpProviderLabel: 'Suchanbieter',
   mcpProviderSearxng: 'SearXNG',
   mcpProviderBrave: 'Brave Search',
@@ -13383,6 +13386,9 @@ const en: PortalMessages = {
   mcpApprovalRequired: 'Approval required',
   mcpApprovalHelp:
     'Whether a client (the portal chat) asks for approval before running a tool call.',
+  mcpSaveToLabel: 'Saving into the file area (save_to)',
+  mcpSaveToFilesRules: 'like file writes: grant and approval',
+  mcpSaveToAreaRights: 'area write rights suffice',
   mcpProviderLabel: 'Search provider',
   mcpProviderSearxng: 'SearXNG',
   mcpProviderBrave: 'Brave Search',
