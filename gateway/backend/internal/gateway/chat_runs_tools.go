@@ -183,6 +183,9 @@ type toolLoop struct {
 	alwaysAllow bool
 	history     []portal.ChatAPIMessage
 	calls       int // calls answered in this answer (run or answered locally)
+	// binaryLeft is what chatRunBinaryBudget has left for this run's binary
+	// tool results (storedToolResult); calls run one at a time.
+	binaryLeft int64
 
 	mu     sync.Mutex // guards rounds against the checkpoint goroutine
 	rounds []portal.ToolRound
@@ -202,7 +205,10 @@ func (s *Server) executeToolRun(ctx context.Context, owner auth.Token, run *Chat
 		s.executeTextRun(ctx, owner, run, prep)
 		return
 	}
-	l := &toolLoop{s: s, owner: owner, run: run, prep: prep, alwaysAllow: prep.Settings.AlwaysAllowsTools(), byName: map[string]mcpgw.NamedTool{}}
+	l := &toolLoop{
+		s: s, owner: owner, run: run, prep: prep, alwaysAllow: prep.Settings.AlwaysAllowsTools(),
+		byName: map[string]mcpgw.NamedTool{}, binaryLeft: chatRunBinaryBudget,
+	}
 	var tools []mcpgw.NamedTool
 	l.principal, tools = s.chatRunTools(ctx, owner, prep.Settings)
 	l.listed = tools
@@ -576,7 +582,7 @@ func (l *toolLoop) callTool(ctx context.Context, id, name string, args json.RawM
 		slog.WarnContext(ctx, "chat run: a tool call failed", "tool", name, "error", err)
 		return toolErrorResult(id, toolErrUpstream, "", mcpgw.OutcomeUpstreamError)
 	}
-	return storedToolResult(id, res)
+	return storedToolResult(id, res, &l.binaryLeft)
 }
 
 // addResult appends a result to the last round, counts it against the call
@@ -609,34 +615,74 @@ func toolPartsJSON(parts []map[string]any) json.RawMessage {
 	return b
 }
 
+// chatRunBinaryBudget bounds the decoded binary bytes (images, audio, binary
+// resources) the tool results of one chat run may hold: each is kept in the
+// loop's rounds as a base64 data URL until the round's checkpoint stores it,
+// and a run may make chatMaxToolCalls calls, mostly in one round. Past it a
+// binary part becomes the too-large note before it is encoded, and the run
+// goes on. A variable so tests can lower it.
+var chatRunBinaryBudget int64 = 64 << 20
+
 // storedToolResult turns an MCP result into the document's parts: text as
 // text, an image as an image_url data url (the chat blob store takes it at
-// the checkpoint), a textual resource as text, and audio or a binary resource
-// as a file part (a data url, name and media type; the checkpoint stores the
-// bytes as a chat blob and the model sees a reference line).
-func storedToolResult(id string, res mcpgw.Result) portal.StoredToolResult {
+// the checkpoint), a textual resource as text (an empty one as empty text),
+// and audio or a binary resource as a file part (a data url, name and media
+// type; the checkpoint stores the bytes as a chat blob and the model sees a
+// reference line). budget, when not nil, is what the run's
+// chatRunBinaryBudget has left: each binary part is counted against it, and
+// one that no longer fits is "[image omitted: too large]" or
+// "[file omitted: too large]" instead, never encoded.
+func storedToolResult(id string, res mcpgw.Result, budget *int64) portal.StoredToolResult {
+	fits := func(data []byte) bool {
+		if budget == nil {
+			return true
+		}
+		if int64(len(data)) > *budget {
+			return false
+		}
+		*budget -= int64(len(data))
+		return true
+	}
 	parts := make([]map[string]any, 0, len(res.Content))
 	for _, c := range res.Content {
 		switch c.Type {
 		case "text":
 			parts = append(parts, textPart(c.Text))
 		case "image":
+			if !fits(c.Data) {
+				parts = append(parts, textPart(toolImageTooLargeNote))
+				continue
+			}
 			url := "data:" + c.MimeType + ";base64," + base64.StdEncoding.EncodeToString(c.Data)
 			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": url}})
 		case "resource":
-			if c.Text != "" {
+			switch {
+			case c.Text != "":
 				parts = append(parts, textPart(c.Text))
-			} else {
+			case len(c.Data) == 0 && strings.HasPrefix(mcpgw.FileMediaType(c.MimeType), "text/"):
+				// An empty text resource is an empty text, not a missing file.
+				parts = append(parts, textPart(""))
+			case !fits(c.Data):
+				parts = append(parts, textPart(portal.ToolFileTooLargeNote))
+			default:
 				parts = append(parts, binaryToolPart(c))
 			}
 		case "resource_link":
 			parts = append(parts, textPart(strings.TrimSpace("[resource link: "+c.Text+" "+c.URI)+"]"))
 		case "audio":
+			if !fits(c.Data) {
+				parts = append(parts, textPart(portal.ToolFileTooLargeNote))
+				continue
+			}
 			parts = append(parts, binaryToolPart(c))
 		}
 	}
 	return portal.StoredToolResult{ToolCallID: id, Content: toolPartsJSON(parts), Outcome: toolOutcome(res)}
 }
+
+// toolImageTooLargeNote replaces a tool image past the run's binary budget,
+// the note the chat blob store's vetting gives an image over its cap.
+const toolImageTooLargeNote = "[image omitted: too large]"
 
 // binaryToolPart is the part for binary MCP content: a file, or a short note
 // when it carries no bytes, so a result of such parts never reads as empty.
@@ -740,7 +786,14 @@ func (l *toolLoop) checkpoint() {
 		CharsPerSecond: m.CharsPerSecond, TokensPerSecond: m.TokensPerSecond,
 		Rounds: l.roundsSnapshot(),
 	})
-	if err == nil && len(urls) > 0 {
+	if err != nil {
+		// The round's files and images stay data URLs: the model is told they
+		// are unavailable, though a later write may still store them.
+		slog.WarnContext(ctx, "chat run: the round checkpoint failed; its tool files are unavailable to the model until a later write stores them",
+			"chat_id", l.run.ChatID, "error", err)
+		return
+	}
+	if len(urls) > 0 {
 		// Hold the stored references from now on: the next write (a tick, the
 		// next round, the commit) reuses each blob instead of storing it again.
 		l.mu.Lock()

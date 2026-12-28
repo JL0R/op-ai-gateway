@@ -461,8 +461,9 @@ func (s *Service) OpenMcpBlob(keyVersion int, sealed []byte) ([]byte, error) {
 	return s.openChatBlob(store.ChatBlob{KeyVersion: keyVersion, Blob: sealed})
 }
 
-// ChatBlobBytes returns the bytes and media type of the stored chat image id for
-// owner, or ErrChatBlobNotFound.
+// ChatBlobBytes returns the bytes and media type of the stored chat blob id (an
+// image, an audio clip or a tool's file, of any stored type) for owner, or
+// ErrChatBlobNotFound.
 //
 // This is the ONE place the serving endpoint's authorization is decided, and it
 // is decided on the blob, not on any transcript that mentions it: the owner of

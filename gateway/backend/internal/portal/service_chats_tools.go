@@ -160,6 +160,14 @@ func FileRefLine(id, name, mimeType string, size int64) string {
 	return fmt.Sprintf("[file %s \"%s\" %s %d bytes]", id, clean, mimeType, size)
 }
 
+// ImageRefLine is the line that stands for a stored tool image next to the
+// picture itself: its blob id, the form a later tool call can take it by
+// (edit_image's image, files write's source). An image part keeps no name,
+// type or size, so the line, unlike FileRefLine, carries none; the picture
+// shows the rest. A chat run adds it to the tool message of every stored
+// image, an agent session gets it after the image block it keeps.
+func ImageRefLine(id string) string { return "[image " + id + "]" }
+
 // rawToolPart is the decoded form of one result part, enough to normalize it.
 type rawToolPart struct {
 	Type     string `json:"type"`
@@ -328,15 +336,15 @@ func (s *Service) storedToolContent(ctx context.Context, chatID string, content 
 // ToolResultForModel is the text of a tool message for the model. A tool
 // message carries text only (Chat Completions accepts nothing else in that
 // role): text as text, capped at ToolResultLiveMaxChars, textual embedded
-// resources as text, and for a model without image input one
-// "[image omitted: model has no image input]" per image, and a stored file as
-// its FileRefLine whatever the model. A model with image
-// input gets the images in a synthetic user message after the round's tool
-// messages (ToolImageParts, ToolImagesMessage); a result with nothing but
-// images then reads "[image returned: see the next message]".
+// resources as text, a stored file as its FileRefLine whatever the model, and
+// a stored image as its ImageRefLine whatever the model, followed for a model
+// without image input by "[image omitted: model has no image input]". A model
+// with image input gets the images in a synthetic user message after the
+// round's tool messages (ToolImageParts, ToolImagesMessage); a result with
+// nothing but images then also reads "[image returned: see the next message]".
 func ToolResultForModel(res StoredToolResult, modelHasVision bool) json.RawMessage {
 	var texts []string
-	images := 0
+	images, other := 0, 0
 	for _, p := range normalizedToolParts(res.Content) {
 		switch {
 		case p.File != nil:
@@ -347,15 +355,25 @@ func ToolResultForModel(res StoredToolResult, modelHasVision bool) json.RawMessa
 			} else {
 				texts = append(texts, "[file omitted: unavailable]")
 			}
+			other++
 		case p.ImageURL == "":
 			texts = append(texts, p.Text)
-		case !modelHasVision:
-			texts = append(texts, toolImageOmittedNote)
+			other++
 		default:
-			images++
+			// A stored image gets the reference a tool can take it by; one not
+			// yet stored has no id to give.
+			if id, ok := strings.CutPrefix(p.ImageURL, chatBlobURLPrefix); ok {
+				texts = append(texts, ImageRefLine(id))
+			}
+			if modelHasVision {
+				images++
+			} else {
+				texts = append(texts, toolImageOmittedNote)
+				other++
+			}
 		}
 	}
-	if len(texts) == 0 && images > 0 {
+	if other == 0 && images > 0 {
 		texts = append(texts, toolImageSeeNextNote)
 	}
 	text, _ := cutTextParts([]toolContentPart{{Text: strings.Join(texts, "\n")}}, ToolResultLiveMaxChars)

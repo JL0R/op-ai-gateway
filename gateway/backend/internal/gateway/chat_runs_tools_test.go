@@ -85,6 +85,8 @@ type chatToolBuiltin struct {
 	image     []byte
 	imageMime string
 	files     []mcpgw.Content // extra content of the first call's answer
+	// filesEvery adds files to every call's answer, not just the first.
+	filesEvery bool
 }
 
 func (b *chatToolBuiltin) Tools(_ context.Context, _ mcpgw.Principal, srv routing.McpServer) ([]mcpgw.Tool, error) {
@@ -103,6 +105,9 @@ func (b *chatToolBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routi
 	mimeType := cmp.Or(b.imageMime, "image/png")
 	if len(b.calls) == 1 {
 		image, files = b.image, b.files
+	}
+	if b.filesEvery {
+		files = b.files
 	}
 	b.mu.Unlock()
 	if onCall != nil {
@@ -627,6 +632,44 @@ func TestChatToolImageResultStoredOnce(t *testing.T) {
 	}
 }
 
+// A stored tool image gets its reference line in the model's tool message, so
+// the model can hand it to edit_image or files write; a vision model also gets
+// the picture, a model without image input the omission note.
+func TestChatToolImageResultReferenced(t *testing.T) {
+	for _, vision := range []bool{false, true} {
+		chats := &blobCountingChats{ChatStore: store.NewMemoryChatStore(0), ids: map[string]bool{}}
+		e := newChatToolEnvWithChats(t, func(n int, _ inference.Request) provider.Response {
+			if n == 0 {
+				return provider.Response{ToolCalls: toolCallsOf("ws_web_search")}
+			}
+			return provider.Response{Text: "done"}
+		}, chats)
+		if vision {
+			markChatModelVision(t, e)
+		}
+		e.builtin.image = append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 64)...)
+		run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID))
+		if run.statusValue() != "completed" {
+			t.Fatalf("vision %v: status = %q (%q)", vision, run.statusValue(), runError(t, run))
+		}
+		ids := chats.blobIDs()
+		reqs := e.stub.requests()
+		if len(ids) != 1 || len(reqs) != 2 {
+			t.Fatalf("vision %v: blob rows %v, model requests %d", vision, ids, len(reqs))
+		}
+		live, err := json.Marshal(reqs[1].Messages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "[image " + ids[0] + "]"; !strings.Contains(string(live), want) {
+			t.Fatalf("vision %v: model messages = %s, want %s", vision, live, want)
+		}
+		if got := strings.Contains(string(live), "image_url"); got != vision {
+			t.Fatalf("vision %v: picture sent = %v: %s", vision, got, live)
+		}
+	}
+}
+
 // A binary resource a tool returned is stored once as a chat blob of its own
 // type, and the model reads a reference line for it, never the bytes.
 func TestChatToolFileResultStoredOnceAndReferenced(t *testing.T) {
@@ -663,6 +706,62 @@ func TestChatToolFileResultStoredOnceAndReferenced(t *testing.T) {
 	}
 	if strings.Contains(string(live), "base64") {
 		t.Fatalf("model messages carry bytes: %s", live)
+	}
+}
+
+// The binary bytes of one run are bounded: once chatRunBinaryBudget is used
+// up, a further binary result is the too-large note before it is ever
+// encoded, and the run goes on. Each file here fits; the two together do not.
+func TestChatToolBinaryBytesBoundedPerRun(t *testing.T) {
+	old := chatRunBinaryBudget
+	chatRunBinaryBudget = 8
+	t.Cleanup(func() { chatRunBinaryBudget = old })
+	chats := &blobCountingChats{ChatStore: store.NewMemoryChatStore(0), ids: map[string]bool{}}
+	e := newChatToolEnvWithChats(t, func(n int, _ inference.Request) provider.Response {
+		if n < 2 {
+			return provider.Response{ToolCalls: toolCallsOf("ws_web_search")}
+		}
+		return provider.Response{Text: "done"}
+	}, chats)
+	e.builtin.files = []mcpgw.Content{{Type: "resource", Data: []byte("%PDF-"), MimeType: "application/pdf", URI: "https://x/r.pdf"}}
+	e.builtin.filesEvery = true
+	run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID))
+	if run.statusValue() != "completed" {
+		t.Fatalf("status = %q (%q)", run.statusValue(), runError(t, run))
+	}
+	if ids := chats.blobIDs(); len(ids) != 1 {
+		t.Fatalf("blob rows = %v; want the first file only", ids)
+	}
+	reqs := e.stub.requests()
+	if len(reqs) != 3 {
+		t.Fatalf("model requests = %d, want 3", len(reqs))
+	}
+	live, err := json.Marshal(reqs[2].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(live), `\"r.pdf\" application/pdf 5 bytes]`) || !strings.Contains(string(live), "[file omitted: too large]") {
+		t.Fatalf("model messages = %s; want the first file's line and the second's note", live)
+	}
+}
+
+// The budget counts every binary part of a result, an image's too, and a
+// result past it keeps its text.
+func TestStoredToolResultBudget(t *testing.T) {
+	budget := int64(6)
+	res := storedToolResult("c1", mcpgw.Result{Content: []mcpgw.Content{
+		{Type: "text", Text: "t"},
+		{Type: "image", Data: []byte("1234"), MimeType: "image/png"},
+		{Type: "audio", Data: []byte("1234"), MimeType: "audio/wav"},
+		{Type: "resource", Data: []byte("12"), MimeType: "application/pdf"},
+		{Type: "image", Data: []byte("1"), MimeType: "image/png"},
+	}}, &budget)
+	got := toolResultText(res.Content)
+	if want := "t\n[image]\n[file omitted: too large]\n[file file.pdf]\n[image omitted: too large]"; got != want {
+		t.Fatalf("parts = %q; want %q", got, want)
+	}
+	if budget != 0 {
+		t.Fatalf("budget left = %d; want 0", budget)
 	}
 }
 
@@ -911,7 +1010,8 @@ func TestStoredToolResultKeepsBinaryAsFile(t *testing.T) {
 		{Type: "resource", Data: []byte("x"), MimeType: "bogus"},
 		{Type: "audio"},
 		{Type: "resource"},
-	}})
+		{Type: "resource", MimeType: "text/plain"},
+	}}, nil)
 	var parts []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
@@ -921,7 +1021,7 @@ func TestStoredToolResultKeepsBinaryAsFile(t *testing.T) {
 			Size      int
 		} `json:"file"`
 	}
-	if err := json.Unmarshal(res.Content, &parts); err != nil || len(parts) != 8 {
+	if err := json.Unmarshal(res.Content, &parts); err != nil || len(parts) != 9 {
 		t.Fatalf("parts = %s (%v)", res.Content, err)
 	}
 	if p := parts[0]; p.Type != "file" || p.File.Name != "r.pdf" || p.File.MimeType != "application/pdf" || p.File.Size != 5 ||
@@ -944,6 +1044,10 @@ func TestStoredToolResultKeepsBinaryAsFile(t *testing.T) {
 			t.Fatalf("empty part %d = %+v", i, parts[i])
 		}
 	}
+	// An empty text resource is an empty text, not a missing file.
+	if parts[8].Type != "text" || parts[8].Text != "" {
+		t.Fatalf("empty text resource = %+v", parts[8])
+	}
 	if s := string(res.Content); strings.Contains(s, "[binary resource omitted]") || strings.Contains(s, "[audio omitted]") {
 		t.Fatalf("content = %s", s)
 	}
@@ -959,7 +1063,7 @@ func TestStoredToolResultPrefersTheContentName(t *testing.T) {
 	res := storedToolResult("c1", mcpgw.Result{Content: []mcpgw.Content{
 		{Type: "resource", Data: []byte("%PDF-"), MimeType: "application/pdf", URI: "https://x/download?id=5", Name: "report.pdf"},
 		{Type: "resource", Data: []byte("%PDF-"), MimeType: "application/pdf", URI: "https://x/r.pdf", Name: "inv\u202efdp.exe"},
-	}})
+	}}, nil)
 	var parts []struct {
 		File struct{ Name string } `json:"file"`
 	}

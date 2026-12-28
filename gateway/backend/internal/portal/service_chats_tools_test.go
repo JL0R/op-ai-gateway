@@ -292,6 +292,25 @@ func TestToolResultForModel(t *testing.T) {
 	if got := string(ToolResultForModel(onlyImage, true)); got != `"[image returned: see the next message]"` {
 		t.Fatalf("image-only vision = %s", got)
 	}
+	// A stored image also gets its reference, so a tool can take it (edit_image,
+	// files write source); a vision model still gets the picture.
+	stored := StoredToolResult{Content: json.RawMessage(`[{"type":"text","text":"shot"},{"type":"image_url","image_url":{"url":"/api/portal/chat-blobs/blob_ab12"}}]`)}
+	if got := string(ToolResultForModel(stored, true)); got != `"shot\n[image blob_ab12]"` {
+		t.Fatalf("stored image, vision = %s", got)
+	}
+	if got := string(ToolResultForModel(stored, false)); got != `"shot\n[image blob_ab12]\n[image omitted: model has no image input]"` {
+		t.Fatalf("stored image, no vision = %s", got)
+	}
+	storedOnly := StoredToolResult{Content: json.RawMessage(`[{"type":"image_url","image_url":{"url":"/api/portal/chat-blobs/blob_ab12"}}]`)}
+	if got := string(ToolResultForModel(storedOnly, true)); got != `"[image blob_ab12]\n[image returned: see the next message]"` {
+		t.Fatalf("stored image only, vision = %s", got)
+	}
+	if len(ToolImageParts("x", storedOnly)) != 2 {
+		t.Fatal("a stored image no longer reaches a vision model")
+	}
+	if got := ImageRefLine("blob_ab12"); got != "[image blob_ab12]" {
+		t.Fatalf("ImageRefLine = %q", got)
+	}
 	parts := ToolImageParts("images_generate_image", onlyImage)
 	if len(parts) != 2 || !strings.Contains(string(parts[0]), "[images returned by images_generate_image]") || !strings.Contains(string(parts[1]), "image_url") {
 		t.Fatalf("image parts = %s", parts)
@@ -320,6 +339,34 @@ func replayedImageMessages(t *testing.T) []json.RawMessage {
 	return msgs
 }
 
+// A file part outside a tool message (a client may post one in a user turn)
+// is stored like any file, but never replayed to the provider: its url is a
+// gateway path no upstream can fetch. It reads as a note; a tool message's
+// file keeps its reference line.
+func TestBuildAPIHistoryKeepsFilePartsOutOfNonToolMessages(t *testing.T) {
+	var msgs []json.RawMessage
+	if err := json.Unmarshal([]byte(`[
+ {"id":"u","role":"user","content":[{"type":"text","text":"see"},{"type":"file","file":{"url":"/api/portal/chat-blobs/blob_u","name":"a.pdf","mime_type":"application/pdf","size":4}}]},
+ {"id":"a","role":"assistant","content":[{"type":"FILE","FILE":{"url":"/api/portal/chat-blobs/blob_a"}}],"tool_calls":[{"id":"c1","server_slug":"ws","tool":"fetch","arguments":{}}]},
+ {"id":"t1","role":"tool","tool_call_id":"c1","content":[{"type":"file","file":{"url":"/api/portal/chat-blobs/blob_t","name":"r.pdf","mime_type":"application/pdf","size":5}}]}]`), &msgs); err != nil {
+		t.Fatal(err)
+	}
+	h := buildAPIHistory("", msgs, true)
+	all, _ := json.Marshal(h)
+	if strings.Contains(string(all), "chat-blobs") || strings.Contains(strings.ToLower(string(all)), `"type":"file"`) {
+		t.Fatalf("history carries a file part: %s", all)
+	}
+	if len(h) != 3 || string(h[0].Content) != `[{"type":"text","text":"see"},{"text":"[file omitted]","type":"text"}]` {
+		t.Fatalf("user message = %s", h[0].Content)
+	}
+	if string(h[1].Content) != `[{"text":"[file omitted]","type":"text"}]` {
+		t.Fatalf("assistant message = %s", h[1].Content)
+	}
+	if want := `"[file blob_t \"r.pdf\" application/pdf 5 bytes]"`; string(h[2].Content) != want {
+		t.Fatalf("tool message = %s, want %s", h[2].Content, want)
+	}
+}
+
 func TestBuildAPIHistoryReplaysToolImagesPerModelVision(t *testing.T) {
 	noVision, _ := json.Marshal(buildAPIHistory("", replayedImageMessages(t), false))
 	if strings.Contains(string(noVision), "chat-blobs") || strings.Contains(string(noVision), "image_url") ||
@@ -335,7 +382,7 @@ func TestBuildAPIHistoryReplaysToolImagesPerModelVision(t *testing.T) {
 	if got := strings.Join(roles, ","); got != "user,assistant,tool,tool,user,assistant" {
 		t.Fatalf("roles = %s", got)
 	}
-	if strings.Contains(string(h[2].Content), "image_url") || string(h[2].Content) != `"[image returned: see the next message]"` {
+	if strings.Contains(string(h[2].Content), "image_url") || string(h[2].Content) != `"[image blob_x]\n[image returned: see the next message]"` {
 		t.Fatalf("tool content = %s", h[2].Content)
 	}
 	synthetic := string(h[4].Content)

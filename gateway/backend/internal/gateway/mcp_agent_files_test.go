@@ -59,7 +59,10 @@ func mcpResultContent(t *testing.T, r mcpCallResult) []mcpContentBlock {
 	return msg.Result.Content
 }
 
-var fileRefLinePattern = regexp.MustCompile(`^\[file (blob_[0-9a-f]{32}) "([^"]*)" (\S+) (\d+) bytes\]$`)
+var (
+	fileRefLinePattern  = regexp.MustCompile(`^\[file (blob_[0-9a-f]{32}) "([^"]*)" (\S+) (\d+) bytes\]$`)
+	imageRefLinePattern = regexp.MustCompile(`^\[image (blob_[0-9a-f]{32})\]$`)
+)
 
 // keptBlob fetches a kept blob as the chat's owner reads it in the portal.
 func (x *approvalEnv) keptBlob(t *testing.T, id string) (string, string) {
@@ -114,9 +117,11 @@ func TestAgentImageResultStaysInlineWithReference(t *testing.T) {
 	if len(content) != 2 || content[0].Type != "image" || content[0].MimeType != "image/png" || content[0].Data == "" {
 		t.Fatalf("content = %+v; want the image, then its line", content)
 	}
-	m := fileRefLinePattern.FindStringSubmatch(content[1].Text)
-	if content[1].Type != "text" || m == nil || m[2] != "file.png" || m[3] != "image/png" || m[4] != "6" {
-		t.Fatalf("line = %+v", content[1])
+	// The line is the chat run's for a stored image (portal.ImageRefLine): the
+	// picture shows the rest.
+	m := imageRefLinePattern.FindStringSubmatch(content[1].Text)
+	if content[1].Type != "text" || m == nil {
+		t.Fatalf("line = %+v; want the image's reference", content[1])
 	}
 	if body, _ := x.keptBlob(t, m[1]); body != string(png) {
 		t.Fatalf("kept blob = %q", body)
