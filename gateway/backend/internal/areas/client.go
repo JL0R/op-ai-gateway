@@ -103,6 +103,10 @@ type Options struct {
 	ChunkCacheBytes int64
 	// UploadParallel is the number of batch uploads in flight (default 4).
 	UploadParallel int
+	// AwaitBudget bounds how long AwaitArea waits for a storage server to
+	// serve a just-created area (default 5s); AwaitPause is its first pause
+	// between attempts, doubled after each up to a second (default 50ms).
+	AwaitBudget, AwaitPause time.Duration
 }
 
 // Client reads and writes file areas. It is safe for concurrent use.
@@ -137,6 +141,12 @@ func New(o Options) *Client {
 	}
 	if o.UploadParallel <= 0 {
 		o.UploadParallel = 4
+	}
+	if o.AwaitBudget <= 0 {
+		o.AwaitBudget = 5 * time.Second
+	}
+	if o.AwaitPause <= 0 {
+		o.AwaitPause = 50 * time.Millisecond
 	}
 	c := &Client{o: o, chunks: newChunkCache(o.ChunkCacheBytes), states: map[string]*areaState{}, stop: make(chan struct{})}
 	c.wg.Add(1)
@@ -212,6 +222,29 @@ func (c *Client) Stat(ctx context.Context, areaID, path string) (Node, error) {
 		return nil
 	})
 	return exportNode(n), err
+}
+
+// Seq reports the journal seq of the area's cached tree, which moves with
+// every change: this client's at once, another writer's once the
+// subscription delivers it. It is a peek that sends no request and neither
+// loads, refreshes nor keeps the tree (its last use stays the last real
+// read or write), so a watcher polling it costs the storage server nothing.
+// ok is false while no current tree is cached: never loaded, evicted,
+// dropped, or stale because the subscription went silent; a watcher that
+// sees that reads through the usual path, which loads or refreshes it.
+func (c *Client) Seq(areaID string) (seq uint64, ok bool) {
+	c.mu.Lock()
+	st := c.states[areaID]
+	c.mu.Unlock()
+	if st == nil {
+		return 0, false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.tree == nil || st.now().Sub(st.heard) > staleAfter {
+		return 0, false
+	}
+	return st.tree.seq, true
 }
 
 // List returns the nodes below the directory dir, at most depth levels

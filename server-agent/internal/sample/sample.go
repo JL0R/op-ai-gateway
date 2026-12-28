@@ -219,6 +219,9 @@ type WorkloadCaps struct {
 	// HostCPUBusyNanos is the host's cumulative busy CPU time, the
 	// denominator of the per-container energy share. 0 = no reading.
 	HostCPUBusyNanos uint64 `json:"host_cpu_busy_nanos,omitempty"`
+	// RequireVM is the local policy "containers only run in VMs"
+	// (workload_require_vm).
+	RequireVM bool `json:"require_vm,omitempty"`
 }
 
 // WorkloadContainerStatus is one workload container as the agent runs it.
@@ -245,6 +248,9 @@ type WorkloadContainerStatus struct {
 	// holder of the volume's lease that refused the start (only the part of
 	// the holder before its first slash, never the rest). Empty otherwise.
 	LeaseHolderServer string `json:"lease_holder_server,omitempty"`
+	// Isolation is "vm" for a container that runs in a VM; empty (absent)
+	// for a Docker container.
+	Isolation string `json:"isolation,omitempty"`
 	// Instances are the per-user instances of a per_user MCP container or an
 	// agent definition, in
 	// key order. Absent for every other container.

@@ -3351,7 +3351,7 @@ func TestLoadWorkloadSettings(t *testing.T) {
 		t.Fatalf("defaults = %+v, want all off and empty", cfg)
 	}
 
-	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","workload_allow_native":true,"workload_allow_docker":true,"workload_allow_qemu":true,"workload_docker_socket":"/run/user/1000/docker.sock"}`)
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","workload_allow_native":true,"workload_allow_docker":true,"workload_allow_qemu":true,"workload_vm_dir":"/srv/vm","workload_docker_socket":"/run/user/1000/docker.sock"}`)
 	cfg, err = Load([]string{"-config", path}, noenv)
 	if err != nil {
 		t.Fatalf("Load(file): %v", err)
@@ -3367,6 +3367,7 @@ func TestLoadWorkloadSettings(t *testing.T) {
 
 	cfg, err = Load(base, envOf(map[string]string{
 		"OP_AGENT_WORKLOAD_ALLOW_QEMU":    "true",
+		"OP_AGENT_WORKLOAD_VM_DIR":        "/srv/vm",
 		"OP_AGENT_WORKLOAD_DOCKER_SOCKET": " /var/run/docker.sock ",
 	}))
 	if err != nil || !cfg.WorkloadAllowQEMU || cfg.WorkloadDockerSocket != "/var/run/docker.sock" || !cfg.WorkloadConfigured() {

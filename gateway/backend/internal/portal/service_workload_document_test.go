@@ -581,3 +581,167 @@ func mustServer(t *testing.T, routes *routing.MemoryStore, id string) routing.AI
 	}
 	return srv
 }
+
+// goldenContainerSpecHash is workloadSpecHash of specHashFixture, pinned on the
+// code before the isolation field existed: a container entry must keep it.
+const goldenContainerSpecHash = "f0baf47b3136f46a37fd28c86f57bb3ddea9c2c18092c07bc464035fa13852c3"
+
+// specHashFixture is a generic container on port 8080 with one env value and
+// one secret.
+func specHashFixture() AgentWorkloadContainerDTO {
+	port := 8080
+	return AgentWorkloadContainerDTO{
+		ID: "wlc_golden", Image: "registry.example.test/app@sha256:" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Port: &port, Args: []string{}, Env: map[string]string{"PLAIN": "visible"},
+		Secrets: map[string]string{"API_KEY": "s3cr3t-one"}, MemoryMB: 256, WorkloadType: routing.WorkloadTypeGeneric,
+	}
+}
+
+func TestWorkloadSpecHashUnchangedForContainer(t *testing.T) {
+	if got := workloadSpecHash(specHashFixture()); got != goldenContainerSpecHash {
+		t.Fatalf("container spec hash = %s, want the pinned %s", got, goldenContainerSpecHash)
+	}
+}
+
+func TestWorkloadSpecHashMovesWithIsolation(t *testing.T) {
+	c := specHashFixture()
+	c.Isolation = routing.WorkloadIsolationVM
+	if got := workloadSpecHash(c); got == goldenContainerSpecHash {
+		t.Fatal("a vm entry kept the container's spec hash")
+	}
+}
+
+var (
+	vmKind     = routing.WorkloadKind{Kind: routing.WorkloadKindVM, Hypervisor: routing.HypervisorQEMU}
+	dockerKind = routing.WorkloadKind{Kind: routing.WorkloadKindDocker}
+)
+
+// vmDocFixture is newWorkloadDocFixture (one container definition) plus a vm
+// definition, with the given kinds enabled and features declared.
+func vmDocFixture(t *testing.T, kinds []routing.WorkloadKind, features []string) (x workloadDocFixture, vmID string) {
+	t.Helper()
+	x = newWorkloadDocFixture(t)
+	req := validContainerRequest(x.wl.ID)
+	req.Slug, req.Isolation = "app-vm", routing.WorkloadIsolationVM
+	dto, err := x.s.CreateWorkloadContainer(x.ctx, x.f.system, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := x.s.routes.ReplaceWorkloadKinds(x.ctx, x.wl.ID, kinds); err != nil {
+		t.Fatal(err)
+	}
+	x.s.agentFeatures = fakeAgentFeatures{x.wl.ID: features}
+	return x, dto.ID
+}
+
+// entryIDs is the ids of doc's entries mapped to their isolation.
+func entryIDs(doc AgentWorkloadDocumentDTO) map[string]string {
+	out := map[string]string{}
+	for _, c := range doc.Containers {
+		out[c.ID] = c.Isolation
+	}
+	return out
+}
+
+func TestWorkloadDocumentSentWhenOnlyVMEnabled(t *testing.T) {
+	x, vmID := vmDocFixture(t, []routing.WorkloadKind{vmKind}, []string{AgentFeatureWorkloadDocker, AgentFeatureWorkloadVM})
+	doc, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.RouterPort != routing.DefaultWorkloadRouterPort || len(doc.RouterToken) != 64 || doc.IsolationPolicy != "" {
+		t.Fatalf("doc header = port %d token %d policy %q", doc.RouterPort, len(doc.RouterToken), doc.IsolationPolicy)
+	}
+	if got := entryIDs(doc); !reflect.DeepEqual(got, map[string]string{vmID: "vm"}) {
+		t.Fatalf("entries = %v, want only the vm definition with isolation vm", got)
+	}
+}
+
+func TestWorkloadDocumentOmitsVMEntriesWithoutFeature(t *testing.T) {
+	x, _ := vmDocFixture(t, []routing.WorkloadKind{dockerKind, vmKind}, []string{AgentFeatureWorkloadDocker})
+	doc, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := entryIDs(doc); !reflect.DeepEqual(got, map[string]string{x.id: ""}) {
+		t.Fatalf("entries = %v, want only the container definition", got)
+	}
+}
+
+func TestWorkloadDocumentVMPolicyForcesVM(t *testing.T) {
+	x, vmID := vmDocFixture(t, []routing.WorkloadKind{dockerKind, vmKind}, []string{AgentFeatureWorkloadDocker, AgentFeatureWorkloadVM})
+	before, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := entryIDs(before); !reflect.DeepEqual(got, map[string]string{x.id: "", vmID: "vm"}) {
+		t.Fatalf("container policy: entries = %v", got)
+	}
+	var containerHash string
+	for _, c := range before.Containers {
+		if c.ID == x.id {
+			containerHash = c.SpecHash
+		}
+	}
+	if raw, _ := json.Marshal(before); strings.Contains(string(raw), `"isolation_policy"`) || strings.Count(string(raw), `"isolation":`) != 1 {
+		t.Fatalf("container policy: only the vm entry may carry an isolation key: %s", raw)
+	}
+
+	if _, err := x.s.SetServerWorkloadIsolation(x.ctx, x.f.system, x.wl.ID, routing.WorkloadIsolationVM); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.IsolationPolicy != "vm" || doc.ETag == before.ETag {
+		t.Fatalf("policy = %q etag moved %v, want vm and a new etag", doc.IsolationPolicy, doc.ETag != before.ETag)
+	}
+	if got := entryIDs(doc); !reflect.DeepEqual(got, map[string]string{x.id: "vm", vmID: "vm"}) {
+		t.Fatalf("vm policy: entries = %v, want every entry vm", got)
+	}
+	for _, c := range doc.Containers {
+		if c.ID == x.id && c.SpecHash == containerHash {
+			t.Fatal("the forced vm entry kept its container spec hash")
+		}
+	}
+	raw, _ := json.Marshal(doc)
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &wire); err != nil || string(wire["isolation_policy"]) != `"vm"` {
+		t.Fatalf("wire isolation_policy = %s (%v)", wire["isolation_policy"], err)
+	}
+}
+
+func TestWorkloadDocumentContainerNeedsDockerKind(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	if err := x.s.routes.ReplaceWorkloadKinds(x.ctx, x.wl.ID, []routing.WorkloadKind{vmKind}); err != nil {
+		t.Fatal(err)
+	}
+	x.s.agentFeatures = fakeAgentFeatures{x.wl.ID: {AgentFeatureWorkloadDocker, AgentFeatureWorkloadVM}}
+	doc, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Containers == nil || len(doc.Containers) != 0 || doc.RouterPort == 0 {
+		t.Fatalf("vm kind only: containers %+v port %d, want none and the router up", doc.Containers, doc.RouterPort)
+	}
+}
+
+// Enabling the vm/qemu kind alone turns the router on, so it is collision
+// checked like enabling docker.
+func TestEnablingVMKindChecksTheRouterPort(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	if err := x.s.routes.ReplaceWorkloadKinds(x.ctx, x.wl.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	seedApp(t, x.s.routes.(*routing.MemoryStore), "app-8790", x.wl.ID, routing.DefaultWorkloadRouterPort, routing.ServerStatusActive, time.Now().UTC())
+	if _, err := x.s.SetWorkloadKinds(x.ctx, x.f.system, x.wl.ID, []routing.WorkloadKind{vmKind}); !errors.Is(err, ErrWorkloadRouterPortInvalid) {
+		t.Fatalf("enable vm on a taken default port = %v, want %v", err, ErrWorkloadRouterPortInvalid)
+	}
+	if _, err := x.s.SetServerWorkloadRouterPort(x.ctx, x.f.system, x.wl.ID, 9001); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.s.SetWorkloadKinds(x.ctx, x.f.system, x.wl.ID, []routing.WorkloadKind{vmKind}); err != nil {
+		t.Fatalf("enable vm on a free port = %v", err)
+	}
+}

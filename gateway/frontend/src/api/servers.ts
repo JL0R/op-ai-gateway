@@ -11,6 +11,7 @@ import {
 } from './transport';
 import type { AdminGroupCandidate } from './groups';
 import type { GpuVendor } from './gpus';
+import type { WorkloadIsolation } from './workloadContainers';
 
 export type ServerOwner = {
   id: string;
@@ -49,7 +50,14 @@ export type WorkloadReason =
   | 'docker_api_unsupported'
   | 'kvm_missing'
   | 'kvm_no_access'
-  | 'qemu_binary_missing';
+  | 'qemu_binary_missing'
+  | 'machine_unsupported'
+  | 'vhost_vsock_missing'
+  | 'vhost_vsock_no_access'
+  | 'virtiofsd_missing'
+  | 'passt_missing'
+  | 'guest_missing'
+  | 'guest_mismatch';
 
 // One kind row of a workload-role server: the operator's choice (enabled), the
 // effective state and, when the agent reported one, the probe details.
@@ -77,7 +85,16 @@ export type PortalServer = {
   // The kind rows of a workload-role server and the effective port of its agent's
   // container router (the default 8790 while none is configured); absent for any
   // other server. router_port is optional so the suite's fixtures compile.
-  workload?: { kinds: WorkloadKind[]; router_port?: number; user_agents_allowed?: boolean };
+  workload?: {
+    kinds: WorkloadKind[];
+    router_port?: number;
+    user_agents_allowed?: boolean;
+    // The isolation policy (container: containers allowed, vm: VM only), the
+    // agent's own workload_require_vm and whether the two disagree.
+    isolation_policy?: WorkloadIsolation;
+    require_vm?: boolean;
+    isolation_mismatch?: boolean;
+  };
   name: string;
   domain: string;
   // Optional path suffix appended to the server URL (empty = none).
@@ -291,6 +308,14 @@ export type AgentBinaryEntry = {
   size: number;
   sha256: string;
 };
+// The VM guest bundle the agent-builder built in the same run as the agents; the
+// Linux agents accept only this bundle.
+export type GuestBundleEntry = {
+  arch: string;
+  filename: string;
+  size: number;
+  sha256: string;
+};
 export type AgentBinaries = {
   agent_version: string;
   go_version: string;
@@ -298,6 +323,8 @@ export type AgentBinaries = {
   binaries: AgentBinaryEntry[];
   netbird_agent_download_only: boolean;
   agent_download_base: string;
+  // Absent when no guest bundle was built.
+  guest?: { version: string; built_at: string; bundles: GuestBundleEntry[] };
 };
 
 export type ConnectBinaries = {
@@ -980,6 +1007,11 @@ export function serversApi(fetcher: Fetcher) {
     agentBinaries: () => request<AgentBinaries>(fetcher, '/api/portal/agent-binaries'),
     downloadAgentBinary: (target: string) =>
       downloadPortalBlob(fetcher, `/api/portal/agent-binaries/${encodeURIComponent(target)}`),
+    downloadGuestBundle: (filename: string) =>
+      downloadPortalBlob(
+        fetcher,
+        `/api/portal/agent-binaries/guest/${encodeURIComponent(filename)}`,
+      ),
     connectBinaries: () => request<ConnectBinaries>(fetcher, '/api/portal/connect-binaries'),
     downloadConnectBinary: (target: string) =>
       downloadPortalBlob(fetcher, `/api/portal/connect-binaries/${encodeURIComponent(target)}`),

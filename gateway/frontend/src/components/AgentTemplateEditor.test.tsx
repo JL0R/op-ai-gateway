@@ -49,6 +49,8 @@ function makeTemplate(over: Partial<AgentTemplate> = {}): AgentTemplate {
       memory_mb: 1024,
       cpu_millis: null,
       startup_timeout_seconds: 120,
+      isolation: 'container',
+      effective_isolation: 'container',
     },
     resource_group_ids: [],
     created_at: '2026-12-20T00:00:00Z',
@@ -72,11 +74,15 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
       personal?: boolean;
       create?: (b: AgentTemplateRequest) => Promise<AgentTemplate>;
       update?: (id: string, b: Partial<AgentTemplateRequest>) => Promise<AgentTemplate>;
+      agentServers?: { id: string; name: string; isolation_policy?: string }[];
+      workloadServers?: unknown[];
     } = {},
   ) {
     const api = {
-      listWorkloadServers: vi.fn(async () => ({ data: [dockerServer] })),
-      myAgentServers: vi.fn(async () => [{ id: 'srv_own', name: 'Own server' }]),
+      listWorkloadServers: vi.fn(async () => ({ data: opts.workloadServers ?? [dockerServer] })),
+      myAgentServers: vi.fn(
+        async () => opts.agentServers ?? [{ id: 'srv_own', name: 'Own server' }],
+      ),
       createAgentTemplate: vi.fn(opts.create ?? (async () => makeTemplate())),
       updateAgentTemplate: vi.fn(opts.update ?? (async () => makeTemplate())),
     };
@@ -142,8 +148,27 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
       memory_mb: 1024,
       cpu_millis: null,
       startup_timeout_seconds: 120,
+      isolation: 'container',
     });
     await waitFor(() => expect(onCreated).toHaveBeenCalled());
+  });
+
+  it('sends isolation with the agent template', async () => {
+    const { api } = renderEditor(null);
+    await screen.findByLabelText(new RegExp(`^${t.agentTemplateSlugLabel}`));
+    type(t.agentTemplateSlugLabel, 'codex');
+    type(t.agentTemplateNameLabel, 'Codex');
+    await choose(t.workloadContainerServerLabel, 'Docker host');
+    type(t.workloadContainerImageLabel, 'ghcr.io/x/codex@sha256:abc');
+    type(t.agentTemplateRepoUrlLabel, 'https://github.com/acme/app');
+    fireEvent.change(screen.getByLabelText(t.workloadContainerCpuLabel), {
+      target: { value: '1500' },
+    });
+    await choose(t.workloadContainerIsolationLabel, t.workloadContainerIsolationVm);
+    expect(screen.getByTestId('agent-vcpus')).toHaveTextContent(t.workloadContainerVcpus(2));
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.createAgentTemplate).toHaveBeenCalledTimes(1));
+    expect(api.createAgentTemplate.mock.calls[0][0].isolation).toBe('vm');
   });
 
   it('sends the area sync settings of the template', async () => {
@@ -215,6 +240,55 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
     expect(await screen.findByRole('option', { name: 'Own server' })).toBeInTheDocument();
   });
 
+  it('offers a workload server with only the VM kind enabled', async () => {
+    const { api } = renderEditor(null, {
+      workloadServers: [
+        dockerServer,
+        { id: 'srv_v', name: 'VM host', workload: { kinds: [{ kind: 'vm', enabled: true }] } },
+        {
+          id: 'srv_n',
+          name: 'Native host',
+          workload: { kinds: [{ kind: 'native', enabled: true }] },
+        },
+      ],
+    });
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    fireEvent.mouseDown(screen.getByLabelText(new RegExp(`^${t.workloadContainerServerLabel}`)));
+    expect(await screen.findByRole('option', { name: 'VM host' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Native host' })).not.toBeInTheDocument();
+  });
+
+  it('fixes the isolation to VM on a vm-only server', async () => {
+    const { api } = renderEditor(null, {
+      personal: true,
+      agentServers: [{ id: 'srv_vm', name: 'VM server', isolation_policy: 'vm' }],
+    });
+    await waitFor(() => expect(api.myAgentServers).toHaveBeenCalled());
+    await choose(t.workloadContainerServerLabel, 'VM server');
+    const select = screen.getByLabelText(new RegExp(`^${t.workloadContainerIsolationLabel}`));
+    expect(select).toHaveAttribute('aria-disabled', 'true');
+    expect(select).toHaveTextContent(t.workloadContainerIsolationVm);
+    expect(screen.getByText(t.workloadContainerIsolationVmOnlyHint)).toBeInTheDocument();
+    expect(screen.getByTestId('agent-vcpus')).toBeInTheDocument();
+  });
+
+  it('fixes the isolation to VM on a vm-only workload server of an operator template', async () => {
+    const { api } = renderEditor(null, {
+      workloadServers: [
+        {
+          id: 'srv_vm',
+          name: 'VM host',
+          workload: { kinds: [{ kind: 'docker', enabled: true }], isolation_policy: 'vm' },
+        },
+      ],
+    });
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    await choose(t.workloadContainerServerLabel, 'VM host');
+    const select = screen.getByLabelText(new RegExp(`^${t.workloadContainerIsolationLabel}`));
+    expect(select).toHaveAttribute('aria-disabled', 'true');
+    expect(select).toHaveTextContent(t.workloadContainerIsolationVm);
+  });
+
   it('warns that live sessions end before saving a container change', async () => {
     const { api, onDone } = renderEditor(makeTemplate());
     await screen.findByLabelText(new RegExp(`^${t.workloadContainerServerLabel}`));
@@ -279,5 +353,7 @@ describe('containerSpecChanged', () => {
     expect(containerSpecChanged(t0, { ...same, memoryMb: 2048 })).toBe(true);
     expect(containerSpecChanged(t0, { ...same, cpuMillis: 500 })).toBe(true);
     expect(containerSpecChanged(t0, { ...same, serverId: 'srv_2' })).toBe(true);
+    expect(containerSpecChanged(t0, { ...same, isolation: 'vm' })).toBe(true);
+    expect(containerSpecChanged(t0, { ...same, isolation: 'container' })).toBe(false);
   });
 });

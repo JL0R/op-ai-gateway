@@ -13,6 +13,12 @@ type Document struct {
 	RouterPort  int             `json:"router_port"`
 	RouterToken string          `json:"router_token"`
 	Containers  []ContainerSpec `json:"containers"`
+	// IsolationPolicy is the server's isolation policy in the portal:
+	// IsolationVM = every container must run in a VM (with the local
+	// workload_require_vm the stricter side wins); "" or IsolationContainer
+	// = each container's own isolation; any other value counts as
+	// IsolationVM (fail closed).
+	IsolationPolicy string `json:"isolation_policy,omitempty"`
 }
 
 // Applier is what the agent drives with the held document: Apply reconciles

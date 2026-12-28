@@ -42,6 +42,7 @@ type API interface {
 	SetServerWorkloadRouterPort(context.Context, auth.Token, string, int) (ServerDTO, error)
 	RotateServerWorkloadRouterToken(context.Context, auth.Token, string) error
 	SetServerUserAgentsAllowed(context.Context, auth.Token, string, bool) (ServerDTO, error)
+	SetServerWorkloadIsolation(context.Context, auth.Token, string, string) (ServerDTO, error)
 	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
 	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error

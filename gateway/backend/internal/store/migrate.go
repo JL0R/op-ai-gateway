@@ -202,6 +202,7 @@ var migrations = []migration{
 	{version: 166, name: "agent_templates_sync", up: migration166Up},
 	{version: 167, name: "file_area_retention", up: migration167Up},
 	{version: 168, name: "workload_container_volumes", up: migration168Up},
+	{version: 169, name: "workload_vm_isolation", up: migration169Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7180,4 +7181,15 @@ func migration167Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // array. addColumnIfMissing keeps the migration re-runnable.
 func migration168Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "workload_containers", "volumes text not null default '[]'")
+}
+
+// migration169Up adds the VM isolation columns (spec #510): the isolation a
+// container definition asks for and the isolation policy of a workload
+// server. Both default to "container", so existing rows keep running in
+// containers.
+func migration169Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := addColumnIfMissing(ctx, tx, dl, "workload_containers", "isolation text not null default 'container'"); err != nil {
+		return err
+	}
+	return addColumnIfMissing(ctx, tx, dl, "ai_servers", "workload_isolation text not null default 'container'")
 }

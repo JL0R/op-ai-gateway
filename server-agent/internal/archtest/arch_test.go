@@ -73,16 +73,21 @@ var allowedDeps = map[string][]string{
 		"internal/mirror/pypi",
 		"internal/mirror/serve",
 		"internal/mirrorsetup",
+		"internal/ocipull",
 		"internal/proxy",
 		"internal/runtime",
 		"internal/sample",
 		"internal/storage",
 		"internal/transfer",
 		"internal/trust",
+		"internal/vmguest",
 		"internal/wlrt",
 		"internal/wlrt/docker",
+		"internal/wlrt/vm",
 		"internal/workload",
 	},
+	"cmd/op-guest":        {"internal/opguest"},
+	"cmd/op-guest-bundle": {"internal/vmguest"},
 	"internal/agent": {
 		"internal/certinstall",
 		"internal/collector",
@@ -124,11 +129,13 @@ var allowedDeps = map[string][]string{
 	"internal/diskspace":   {},
 	"internal/fsx":         {},
 	"internal/gwapi":       {},
+	"internal/vmproto":     {},
 	"internal/helper":      {"internal/collector", "internal/sample"},
 	"internal/hostpower":   {"internal/collector"},
 	"internal/workload":    {"internal/sample", "internal/wlrt/docker"},
-	"internal/wlrt":        {"internal/areaclient", "internal/areacrypt", "internal/areasync", "internal/cacheseal", "internal/fsx", "internal/gwapi", "internal/sample", "internal/wlrt/docker"},
+	"internal/wlrt":        {"internal/areaclient", "internal/areacrypt", "internal/areasync", "internal/cacheseal", "internal/fsx", "internal/gwapi", "internal/sample", "internal/wlrt/docker", "internal/wlrt/vm"},
 	"internal/wlrt/docker": {},
+	"internal/wlrt/vm":     {"internal/ocipull", "internal/vmproto"},
 	"internal/proxy": {
 		"internal/certfiles",
 		"internal/gwapi",
@@ -224,6 +231,9 @@ var allowedDeps = map[string][]string{
 	},
 	"internal/mirror/store": {},
 	"internal/mirrorsetup":  {"internal/mirror/clientcfg"},
+	"internal/ocipull":      {},
+	"internal/opguest":      {"internal/vmproto"},
+	"internal/vmguest":      {"internal/vmproto"},
 	"internal/pkgfmt":       {},
 	"internal/resumable":    {},
 	"internal/rpcrelay":     {},
@@ -312,7 +322,7 @@ func TestForbiddenEdges(t *testing.T) {
 	pkgs := loadPackages(t)
 	graph := loadInternalGraph(t)
 
-	t.Run("gwapi, certfiles, wslentry and mirror/clientcfg are stdlib-only leaves", func(t *testing.T) {
+	t.Run("gwapi, vmproto, certfiles, wslentry and mirror/clientcfg are stdlib-only leaves", func(t *testing.T) {
 		// internal/gwapi is the agent<->gateway transport contract and
 		// internal/certfiles is the shared cert-path leaf, and
 		// internal/wslentry is the wsl:// allowlist-entry grammar (config must
@@ -321,7 +331,7 @@ func TestForbiddenEdges(t *testing.T) {
 		// the install helper and the runtime share; all must stay free of any dependency (module-internal or third-party) so every
 		// other package can depend on them without dragging anything else
 		// in.
-		for _, pkg := range []string{"internal/gwapi", "internal/certfiles", "internal/wslentry", "internal/mirror/clientcfg"} {
+		for _, pkg := range []string{"internal/gwapi", "internal/vmproto", "internal/certfiles", "internal/wslentry", "internal/mirror/clientcfg"} {
 			info, ok := pkgs[pkg]
 			if !ok {
 				t.Fatalf("package %q not found in loaded packages", pkg)

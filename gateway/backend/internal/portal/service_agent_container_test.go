@@ -59,12 +59,12 @@ func TestAgentContainerDocumentEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry := workloadContainerEntry(stored, map[string]string{}, "")
+	entry := workloadContainerEntry(stored, map[string]string{}, "", routing.WorkloadIsolationContainer)
 	if entry.WorkloadType != routing.WorkloadTypeAgent {
 		t.Fatalf("workload_type = %q", entry.WorkloadType)
 	}
 	stored.WorkloadType = routing.WorkloadTypeGeneric
-	if generic := workloadContainerEntry(stored, map[string]string{}, ""); generic.SpecHash == entry.SpecHash {
+	if generic := workloadContainerEntry(stored, map[string]string{}, "", routing.WorkloadIsolationContainer); generic.SpecHash == entry.SpecHash {
 		t.Fatal("the workload type is not part of the spec hash")
 	}
 }

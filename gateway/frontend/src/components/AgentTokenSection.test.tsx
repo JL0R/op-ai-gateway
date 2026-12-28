@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent, waitFor, within } from '@testing-library/react';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,6 +61,7 @@ function makeApi(overrides: Record<string, unknown> = {}) {
       agent_download_base: '',
     })),
     downloadAgentBinary: vi.fn(async () => new Blob()),
+    downloadGuestBundle: vi.fn(async () => new Blob()),
     ...overrides,
   };
 }
@@ -271,6 +272,57 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.click(await screen.findByRole('option', { name: 'Windows (x86-64)' }));
       expect(screen.getByTestId('agent-curl').textContent).toContain('-o server-agent.exe');
       expect(screen.getByTestId('agent-curl').textContent).not.toContain('chmod');
+    });
+
+    it('lists the VM guest bundles and downloads one by its file name', async () => {
+      const api = makeApi({
+        agentBinaries: vi.fn(async () => ({
+          ...binariesManifest,
+          guest: {
+            version: '0.42.0',
+            built_at: '2026-12-27T10:00:00Z',
+            bundles: [
+              {
+                arch: 'amd64',
+                filename: 'op-guest-linux-amd64.tar.gz',
+                size: 16000000,
+                sha256: 'cc'.repeat(32),
+              },
+              {
+                arch: 'arm64',
+                filename: 'op-guest-linux-arm64.tar.gz',
+                size: 14000000,
+                sha256: 'dd'.repeat(32),
+              },
+            ],
+          },
+        })),
+      });
+      vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:guest');
+      vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+      renderSection(api);
+
+      expect(await screen.findByText(t.guestBundleLabel('x86-64'))).toBeInTheDocument();
+      expect(screen.getByText(t.guestBundleLabel('ARM64'))).toBeInTheDocument();
+      expect(screen.getByText('op-guest-linux-arm64.tar.gz')).toBeInTheDocument();
+      const notes = screen.getByRole('link', { name: t.guestBundleOperatorNotes });
+      expect(notes.getAttribute('href')).toContain('server-agent/README.md');
+
+      const guest = screen.getByTestId('guest-bundles');
+      fireEvent.click(within(guest).getAllByRole('button', { name: t.agentDownloadButton })[1]);
+      await waitFor(() =>
+        expect(api.downloadGuestBundle).toHaveBeenCalledWith('op-guest-linux-arm64.tar.gz'),
+      );
+      expect(api.downloadAgentBinary).not.toHaveBeenCalled();
+    });
+
+    it('shows no guest bundle section without a guest block', async () => {
+      const api = makeApi({ agentBinaries: vi.fn(async () => binariesManifest) });
+      renderSection(api);
+      expect(await screen.findByText('server-agent-linux-amd64')).toBeInTheDocument();
+      expect(screen.queryByTestId('guest-bundles')).toBeNull();
+      expect(screen.queryByText(t.guestBundleOperatorNotes)).toBeNull();
     });
 
     it('offers a server-agent.json download when binaries exist', async () => {

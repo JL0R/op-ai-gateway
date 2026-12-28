@@ -99,6 +99,28 @@ Besides third-party code, the gateway binary embeds one third-party **data** ass
 - CC0 waives all rights and attaches no conditions, so shipping the clip inside the AGPL-3.0-only binary needs no category in §3's policy and creates no notice obligation; the attribution in `SOURCE.md` and here is a courtesy.
 - The asset files carry no SPDX header (§1): they are not the project's AGPL-licensed source, and a header would change the audio and the transcript the benchmark relies on. `scripts/add-license-headers.sh` leaves them alone (`.md` is excluded, and `.wav` and `.txt` have no comment leader).
 
+## 6. The VM guest bundle
+
+VM isolation boots a **guest bundle** ([Workload Containers §14.4](workload-containers.md#144-the-guest-bundle)):
+a Linux kernel (Alpine's `linux-virt` package, **GPL-2.0-only**), a static `mke2fs` from e2fsprogs (**GPL-2.0**),
+the needed kernel modules, and the project's own guest init `op-guest` (AGPL-3.0-only, like the rest of the
+code).
+
+- **Not a dependency.** The kernel and `mke2fs` are separate programs that run inside the VM; nothing of them
+  is linked into the gateway, the ServerAgent or `op-guest`. §3's policy governs code that is bundled into the
+  project's binaries and does not apply to them, and `THIRD-PARTY-NOTICES.md` (§4) does not list them.
+- **The repository ships no binary of either.** It holds only the pins (`server-agent/guest/kernel.lock`,
+  `e2fsprogs.lock`), the fetch script and the bundle builder. The operator's agent-builder image fetches the
+  pinned inputs when it is built and builds the bundles there ([Deployment §7.1](../07-deployment-view.md#71-images)).
+- **`SOURCES` names the corresponding source.** Every bundle carries a `SOURCES` file with one line per
+  component (`<component> <version> <url> <sha256:… | git:…>`): the kernel.org source tarball the kernel was
+  built from, the Alpine build commit (aports) with its configuration and patches, the `linux-virt` package
+  itself, the e2fsprogs tarball, and the Alpine build image. The bundle builder refuses a `SOURCES` without the
+  kernel and e2fsprogs lines.
+- **Whoever passes a bundle on carries the source duty.** An organisation that runs the bundles on its own
+  hosts distributes nothing. One that gives a bundle (or an agent-builder output that contains one) to someone
+  outside the organisation must offer the GPL sources under the GPL's terms; `SOURCES` names exactly which.
+
 ## See also
 
 - [Constraints](../02-constraints.md) — the organizational/legal constraint summary this chapter expands on.

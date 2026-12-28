@@ -43,6 +43,8 @@ function makeContainer(over: Partial<WorkloadContainer> = {}): WorkloadContainer
     registry_auth_set: false,
     memory_mb: 256,
     cpu_millis: null,
+    isolation: 'container',
+    effective_isolation: 'container',
     mode: 'on_demand',
     admin_state: '',
     workload_type: 'generic',
@@ -225,6 +227,7 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
       cpu_millis: 500,
       mode: 'on_demand',
       workload_type: 'generic',
+      isolation: 'container',
       idle_timeout_seconds: 600,
       startup_timeout_seconds: 120,
     });
@@ -519,6 +522,88 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     expect(screen.getAllByRole('button', { name: t.workloadContainerCopyUrl })).toHaveLength(1);
   });
 
+  it('shows a VM badge for an effectively VM-isolated container', async () => {
+    renderView([
+      makeContainer({ isolation: 'container', effective_isolation: 'vm', vcpus: 1 }),
+      makeContainer({ id: 'c2', slug: 'plain', name: 'Plain' }),
+    ]);
+    await screen.findByText('web');
+    // Only the container running in a VM carries the badge (a vm-only server
+    // makes a container definition effective vm).
+    expect(screen.getAllByTestId('workload-container-vm-badge')).toHaveLength(1);
+    expect(screen.getByTestId('workload-container-vm-badge')).toHaveTextContent(
+      t.workloadContainerVmBadge,
+    );
+  });
+
+  it('labels the vm_required state and the VM reasons', async () => {
+    renderView([
+      makeContainer({ state: 'vm_required', reason: 'vm_required' }),
+      makeContainer({
+        id: 'c2',
+        slug: 'b',
+        name: 'B',
+        state: 'start_failed',
+        reason: 'rootfs_prepare_failed',
+      }),
+    ]);
+    expect(await screen.findByText(t.workloadContainerStateVmRequired)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerReasonVmRequired)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerReasonRootfsPrepareFailed)).toBeInTheDocument();
+  });
+
+  it('labels the start_failed reason of a VM operation', async () => {
+    renderView([makeContainer({ state: 'backoff', reason: 'start_failed' })]);
+    expect(await screen.findByText(t.workloadContainerReasonStartFailed)).toBeInTheDocument();
+    expect(screen.queryByText(t.workloadReasonUnknown('start_failed'))).not.toBeInTheDocument();
+  });
+
+  it('shows the vCPU count for a VM definition with cpu_millis 1500 as 2', async () => {
+    const api = renderView([]);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    await chooseServer('Docker host');
+    // Container isolation shows no vCPU line.
+    expect(screen.queryByTestId('workload-container-vcpus')).not.toBeInTheDocument();
+    fireEvent.mouseDown(screen.getByLabelText(t.workloadContainerIsolationLabel));
+    fireEvent.click(await screen.findByRole('option', { name: t.workloadContainerIsolationVm }));
+    expect(screen.getByTestId('workload-container-vcpus')).toHaveTextContent(
+      t.workloadContainerVcpus(1),
+    );
+    fireEvent.change(field(t.workloadContainerCpuLabel), { target: { value: '1500' } });
+    expect(screen.getByTestId('workload-container-vcpus')).toHaveTextContent(
+      t.workloadContainerVcpus(2),
+    );
+    fireEvent.change(field(t.workloadContainerCpuLabel), { target: { value: '500' } });
+    expect(screen.getByTestId('workload-container-vcpus')).toHaveTextContent(
+      t.workloadContainerVcpus(1),
+    );
+    fireEvent.change(field(t.workloadContainerSlugLabel), { target: { value: 'vmc' } });
+    fireEvent.change(field(t.workloadContainerImageLabel), { target: { value: IMAGE } });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.createWorkloadContainer).toHaveBeenCalledTimes(1));
+    expect(api.createWorkloadContainer.mock.calls[0][0].isolation).toBe('vm');
+  });
+
+  it('disables the isolation select on a vm-only server', async () => {
+    const vmOnly = {
+      ...makeServer('srv-d', 'Docker host', true),
+      workload: {
+        kinds: [{ kind: 'docker', enabled: true, state: 'usable' }],
+        isolation_policy: 'vm',
+      },
+    } as PortalServer;
+    const api = renderView([], { servers: [vmOnly] });
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    await chooseServer('Docker host');
+    const select = screen.getByLabelText(t.workloadContainerIsolationLabel);
+    expect(select).toHaveAttribute('aria-disabled', 'true');
+    expect(select).toHaveTextContent(t.workloadContainerIsolationVm);
+    expect(screen.getByText(t.workloadContainerIsolationVmOnlyHint)).toBeInTheDocument();
+    expect(screen.getByTestId('workload-container-vcpus')).toBeInTheDocument();
+  });
+
   it('falls back to the page origin without a public gateway URL', async () => {
     renderView([makeContainer()]);
     expect(
@@ -807,6 +892,33 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
       expect(screen.getByLabelText(t[keys.hint])).toBeInTheDocument();
       cleanup();
     }
+  });
+
+  it('names the workload_vm version for an agent_unsupported vm definition', async () => {
+    renderView([makeContainer({ state: 'agent_unsupported', effective_isolation: 'vm' })]);
+    expect(
+      await screen.findByLabelText(t.workloadContainerStateHintAgentUnsupportedVm),
+    ).toBeInTheDocument();
+  });
+
+  it('offers a server with only the VM kind enabled', async () => {
+    const vmHost = {
+      id: 'srv-v',
+      name: 'VM host',
+      roles: ['workload'],
+      workload: {
+        kinds: [
+          { kind: 'docker', enabled: false, state: 'not_enabled' },
+          { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'usable' },
+        ],
+      },
+    } as PortalServer;
+    const api = renderView([], { servers: [vmHost, makeServer('srv-n', 'Native host', false)] });
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    fireEvent.mouseDown(screen.getByLabelText(t.workloadContainerServerLabel));
+    expect(await screen.findByRole('option', { name: 'VM host' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Native host' })).not.toBeInTheDocument();
   });
 
   it('disables the server choice when no managed server has Docker enabled', async () => {

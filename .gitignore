@@ -25,6 +25,11 @@ gateway/backend/coverage.out
 server-agent/coverage.out
 gateway-connect/coverage.out
 
+# VM guest bundle inputs and output of `make guest-bundle` (upstream binaries,
+# never committed)
+.guest-inputs/
+.guest-bundle/
+
 # Binary a plain `go build` writes into the gateway module root
 gateway/backend/gateway
 

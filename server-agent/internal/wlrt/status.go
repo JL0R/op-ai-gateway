@@ -62,6 +62,9 @@ func (r *Runtime) publish() {
 		if c.reason == ReasonVolumeLeased {
 			st.LeaseHolderServer = c.leaseHolderServer
 		}
+		if c.spec.isolation() == IsolationVM {
+			st.Isolation = IsolationVM
+		}
 		if c.exitCode != nil {
 			v := *c.exitCode
 			st.ExitCode = &v

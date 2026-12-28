@@ -357,7 +357,7 @@ func TestConnectDownloadServesChecksumHeader(t *testing.T) {
 	if rec.Body.String() != "ELF!!" {
 		t.Errorf("body = %q", rec.Body.String())
 	}
-	if cd := rec.Header().Get("Content-Disposition"); cd != `attachment; filename="gateway-connect-linux-amd64"` {
+	if cd := rec.Header().Get("Content-Disposition"); cd != `attachment; filename=gateway-connect-linux-amd64` {
 		t.Errorf("content-disposition = %q", cd)
 	}
 	// Portal route serves the same bytes.

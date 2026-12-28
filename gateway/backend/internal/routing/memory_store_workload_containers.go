@@ -23,6 +23,7 @@ func copyWorkloadContainer(c WorkloadContainer) WorkloadContainer {
 		c.CPUMillis = &v
 	}
 	c.WorkloadType = NormalizeWorkloadType(c.WorkloadType)
+	c.Isolation = NormalizeWorkloadIsolation(c.Isolation)
 	// Like the SQL reader, never nil.
 	c.Args = append([]string{}, c.Args...)
 	c.Env = maps.Clone(c.Env)
@@ -280,6 +281,19 @@ func (m *MemoryStore) SetServerUserAgentsAllowed(_ context.Context, serverID str
 		return storeerr.ErrNotFound
 	}
 	server.UserAgentsAllowed = allowed
+	m.servers[serverID] = server
+	return nil
+}
+
+// SetServerWorkloadIsolation writes only the workload_isolation policy.
+func (m *MemoryStore) SetServerWorkloadIsolation(_ context.Context, serverID, isolation string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	server, ok := m.servers[serverID]
+	if !ok {
+		return storeerr.ErrNotFound
+	}
+	server.WorkloadIsolation = NormalizeWorkloadIsolation(isolation)
 	m.servers[serverID] = server
 	return nil
 }

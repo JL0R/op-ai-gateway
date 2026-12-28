@@ -12,10 +12,18 @@ import { PortalApiError } from '../../api';
 for (const locale of ['de', 'en'] as readonly Locale[]) {
   const t = messages[locale];
 
-  function setup(api: FilePanelApi, opts: { vision?: boolean; chatId?: string | null } = {}) {
+  function setup(
+    api: FilePanelApi,
+    opts: {
+      vision?: boolean;
+      chatId?: string | null;
+      changeSignal?: number;
+      pollIntervalMs?: number;
+    } = {},
+  ) {
     const onAttachText = vi.fn();
     const onAttachImage = vi.fn();
-    render(
+    const panel = (changeSignal: number) => (
       <ToastProvider>
         <FilePanel
           t={t}
@@ -25,10 +33,17 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           visionCapable={opts.vision ?? false}
           onAttachText={onAttachText}
           onAttachImage={onAttachImage}
+          changeSignal={changeSignal}
+          pollIntervalMs={opts.pollIntervalMs ?? 60_000}
         />
-      </ToastProvider>,
+      </ToastProvider>
     );
-    return { onAttachText, onAttachImage };
+    const view = render(panel(opts.changeSignal ?? 0));
+    return {
+      onAttachText,
+      onAttachImage,
+      signal: (n: number) => view.rerender(panel(n)),
+    };
   }
 
   afterEach(cleanup);
@@ -208,6 +223,179 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await waitFor(() =>
         expect(api.uploadFile).toHaveBeenCalledWith('/me/docs/x.txt', file, { baseVersion: '' }),
       );
+    });
+
+    it('draws rows like a file browser: columns, sizes and a lock on a read-only root', async () => {
+      const api = makeFilesApi({
+        listRoots: vi.fn(async () => [
+          { path: '/me', writable: true, scope: 'user', seq: 1 },
+          { path: '/project/Web', writable: false, scope: 'project', seq: 2 },
+        ]),
+      });
+      setup(api);
+      expect(await screen.findByText(t.filesPanelColSize)).toBeInTheDocument();
+      expect(screen.getByText(t.filesPanelColModified)).toBeInTheDocument();
+      expect(screen.getByRole('img', { name: t.filesPanelReadOnly })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '/project/Web' })).toHaveAccessibleDescription(
+        t.filesPanelReadOnly,
+      );
+      expect(screen.getByRole('button', { name: '/me' })).not.toHaveAccessibleDescription(
+        t.filesPanelReadOnly,
+      );
+      fireEvent.click(screen.getByRole('button', { name: '/me' }));
+      const row = await screen.findByRole('button', { name: 'a.md' });
+      expect(row).toHaveTextContent('12 B');
+      // A folder row names no size.
+      expect(screen.getByRole('button', { name: 'docs' })).not.toHaveTextContent('B');
+    });
+
+    describe('changes from other writers', () => {
+      // listRoots answers with the seqs of the calls in turn, the last one after.
+      function rootsWithSeqs(...seqs: number[]) {
+        let call = 0;
+        return vi.fn(async () => {
+          const seq = seqs[Math.min(call++, seqs.length - 1)];
+          return [
+            { path: '/me', writable: true, scope: 'user', seq },
+            { path: '/chat', writable: true, scope: 'chat', seq: 0 },
+          ];
+        });
+      }
+
+      it('lists an open folder again when a tool round moved its root', async () => {
+        const api = makeFilesApi({ listRoots: rootsWithSeqs(1, 2) });
+        const { signal } = setup(api);
+        fireEvent.click(await screen.findByRole('button', { name: '/me' }));
+        await screen.findByRole('button', { name: 'docs' });
+        expect(api.listFiles).toHaveBeenCalledTimes(1);
+        signal(1);
+        await waitFor(() => expect(api.listFiles).toHaveBeenCalledTimes(2));
+        expect(api.listFiles).toHaveBeenLastCalledWith('/me', { depth: 1 });
+      });
+
+      it('lists nothing again while the seqs stay', async () => {
+        const api = makeFilesApi({ listRoots: rootsWithSeqs(4) });
+        const { signal } = setup(api);
+        fireEvent.click(await screen.findByRole('button', { name: '/me' }));
+        await screen.findByRole('button', { name: 'docs' });
+        signal(1);
+        await waitFor(() => expect(api.listRoots).toHaveBeenCalledTimes(2));
+        expect(api.listFiles).toHaveBeenCalledTimes(1);
+      });
+
+      it('polls the roots on its own while it is shown', async () => {
+        const api = makeFilesApi({ listRoots: rootsWithSeqs(1, 1, 5) });
+        setup(api, { pollIntervalMs: 20 });
+        fireEvent.click(await screen.findByRole('button', { name: '/me' }));
+        await screen.findByRole('button', { name: 'docs' });
+        await waitFor(() => expect(api.listFiles).toHaveBeenCalledTimes(2));
+      });
+
+      it('lists every open folder again on the refresh button', async () => {
+        const api = makeFilesApi({ listRoots: rootsWithSeqs(3) });
+        setup(api);
+        fireEvent.click(await screen.findByRole('button', { name: '/me' }));
+        await screen.findByRole('button', { name: 'docs' });
+        fireEvent.click(screen.getByRole('button', { name: t.filesPanelRefresh }));
+        await waitFor(() => expect(api.listFiles).toHaveBeenCalledTimes(2));
+      });
+
+      it('drops a folder another writer removed, without an error', async () => {
+        let gone = false;
+        const api = makeFilesApi({
+          listRoots: rootsWithSeqs(1, 2),
+          listFiles: vi.fn(async (path: string) => {
+            if (path === '/me') {
+              return gone
+                ? [node('/me/a.md', 'file')]
+                : [node('/me/docs', 'dir'), node('/me/a.md', 'file')];
+            }
+            if (path === '/me/docs') {
+              if (gone) throw new PortalApiError(404, 'files.not_found', 'not found');
+              return [node('/me/docs/b.txt', 'file')];
+            }
+            return [];
+          }),
+        });
+        const { signal } = setup(api);
+        fireEvent.click(await screen.findByRole('button', { name: '/me' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'docs' }));
+        await screen.findByRole('button', { name: 'b.txt' });
+        gone = true;
+        signal(1);
+        await waitFor(() =>
+          expect(screen.queryByRole('button', { name: 'docs' })).not.toBeInTheDocument(),
+        );
+        expect(screen.queryByRole('button', { name: 'b.txt' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      });
+
+      it('tries a listing that failed in the background again on the next poll', async () => {
+        let calls = 0;
+        const api = makeFilesApi({
+          listRoots: rootsWithSeqs(1, 2),
+          listFiles: vi.fn(async () => {
+            calls += 1;
+            if (calls === 2) throw new PortalApiError(503, 'files.unavailable', 'down');
+            return [node('/me/docs', 'dir'), node('/me/a.md', 'file')];
+          }),
+        });
+        const { signal } = setup(api);
+        fireEvent.click(await screen.findByRole('button', { name: '/me' }));
+        await screen.findByRole('button', { name: 'docs' });
+        signal(1);
+        await waitFor(() => expect(api.listFiles).toHaveBeenCalledTimes(2));
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        // The seq stays at 2, but the failed listing did not take it in.
+        signal(2);
+        await waitFor(() => expect(api.listFiles).toHaveBeenCalledTimes(3));
+      });
+
+      it('runs the refresh button after a poll that was running', async () => {
+        let release: () => void = () => {};
+        let call = 0;
+        const roots = [
+          { path: '/me', writable: true, scope: 'user', seq: 1 },
+          { path: '/chat', writable: true, scope: 'chat', seq: 0 },
+        ];
+        const api = makeFilesApi({
+          listRoots: vi.fn(async () => {
+            call += 1;
+            if (call === 2) await new Promise<void>((r) => (release = r));
+            return roots;
+          }),
+        });
+        const { signal } = setup(api);
+        fireEvent.click(await screen.findByRole('button', { name: '/me' }));
+        await screen.findByRole('button', { name: 'docs' });
+        signal(1);
+        await waitFor(() => expect(api.listRoots).toHaveBeenCalledTimes(2));
+        fireEvent.click(screen.getByRole('button', { name: t.filesPanelRefresh }));
+        release();
+        await waitFor(() => expect(api.listRoots).toHaveBeenCalledTimes(3));
+        await waitFor(() => expect(api.listFiles).toHaveBeenCalledTimes(2));
+      });
+
+      it('keeps a file open that another writer removed', async () => {
+        let gone = false;
+        const api = makeFilesApi({
+          listRoots: rootsWithSeqs(1, 2),
+          listFiles: vi.fn(async () =>
+            gone ? [node('/me/docs', 'dir')] : [node('/me/docs', 'dir'), node('/me/a.md', 'file')],
+          ),
+        });
+        const { signal } = setup(api);
+        fireEvent.click(await screen.findByRole('button', { name: '/me' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'a.md' }));
+        expect(await screen.findByText('/me/a.md')).toBeInTheDocument();
+        gone = true;
+        signal(1);
+        await waitFor(() =>
+          expect(screen.queryByRole('button', { name: 'a.md' })).not.toBeInTheDocument(),
+        );
+        // Its editor may hold unsaved text: the selection stays.
+        expect(screen.getByText('/me/a.md')).toBeInTheDocument();
+      });
     });
   });
 }

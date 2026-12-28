@@ -245,6 +245,13 @@ const (
 	ContainerUnavailableDockerNotUsable = "docker_not_usable"
 	ContainerUnavailableForceStopped    = "force_stopped"
 	ContainerUnavailableNotPermitted    = "not_permitted"
+	// The vm counterparts of docker_not_usable, named like the gateway
+	// state they come from: the vm/qemu kind is not enabled, the agent
+	// reports qemu not usable, or the agent refuses containers (its
+	// workload_require_vm) and the definition is not vm.
+	ContainerUnavailableVMNotEnabled = "vm_not_enabled"
+	ContainerUnavailableVMNotUsable  = "vm_not_usable"
+	ContainerUnavailableVMRequired   = "vm_required"
 	// ContainerUnavailableAgentUnsupported: an mcp definition on an agent
 	// that does not declare workload_mcp, or an agent definition on one that
 	// does not declare workload_agent (downgraded since the server was set
@@ -285,8 +292,13 @@ type ContainerRouterTarget struct {
 //     a stdio MCP server is reached over the router's relay, and the container
 //     URL refuses mcp definitions before this check);
 //   - docker_not_usable: the server lost the workload role, docker is not
-//     enabled on it, its agent does not declare workload_docker, or the
-//     agent reports docker as not usable;
+//     enabled on it, its agent does not declare workload_docker (workload_vm
+//     for a vm definition), or the agent reports docker as not usable;
+//   - vm_not_enabled, vm_not_usable: the same for a definition whose
+//     effective isolation is vm: the vm/qemu kind is not enabled, or the
+//     agent reports qemu as not usable;
+//   - vm_required: a container definition on an agent that refuses
+//     containers (workload_require_vm);
 //   - agent_offline: the agent is not reporting, has no router token yet, or
 //     the gateway has no secure path to the router (below);
 //   - agent_unsupported: an mcp definition whose agent does not declare
@@ -315,7 +327,7 @@ func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContaine
 		return ContainerRouterTarget{}, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
-	state, _, err := s.workloadContainerGatewayState(ctx, srv, values, settingsOK)
+	state, _, err := s.workloadContainerGatewayState(ctx, srv, routing.EffectiveWorkloadIsolation(c, srv), values, settingsOK)
 	if err != nil {
 		return ContainerRouterTarget{}, err
 	}
@@ -323,6 +335,12 @@ func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContaine
 	case containerStateUnknown:
 	case containerStateAgentOffline:
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentOffline)
+	case containerStateVMNotEnabled:
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableVMNotEnabled)
+	case containerStateVMNotUsable:
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableVMNotUsable)
+	case containerStateVMRequired:
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableVMRequired)
 	default: // server_missing_role, docker_not_enabled, agent_unsupported, docker_not_usable
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableDockerNotUsable)
 	}

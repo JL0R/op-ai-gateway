@@ -652,7 +652,7 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 
 ## 10. Hosted web search: the token setting
 
-Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-168-migrations)):
+Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-169-migrations)):
 the id of one built-in web search server, empty = off. It is stored without a foreign key and is independent of the
 token's `mcp_access`. Saving a changed value requires an enabled, granted server of kind `builtin_web_search`
 (`token.mcp_server_not_granted` / `token.hosted_web_search_kind_invalid`, both 400, on create and update of user and
@@ -996,7 +996,7 @@ The client's own credential (API token or OAuth token) never reaches the contain
   stays editable, and the workload document fails to derive rather than emit its container without
   the `OP_GATEWAY_*` environment.
 - **Keys.** ES256 (P-256) keys in `mcp_signing_keys` ([migration
-  150](../reference/data-model.md#4-migration-history-168-migrations)); the PKCS#8 PEM is sealed
+  150](../reference/data-model.md#4-migration-history-169-migrations)); the PKCS#8 PEM is sealed
   (`enc:`, [Security §13](security-auth-rbac.md#13-secrets-at-rest)), the public half is stored as JWK
   JSON, and the key id is the RFC 7638 thumbprint. `activate_at` is when a key starts signing; the first
   key is created when a `jwt` server first needs one. **Scheduled rotation** (a daily check,
@@ -1829,7 +1829,8 @@ The tool list is static: it needs no area and no root. The roots, the path rules
   caller put into each operation, so the per-call caller check of [File Areas §6](file-areas.md#6-compare-and-swap-and-conflict-copies)
   applies; the model never sees an area id and a path outside every root is `files.not_found`. A root without an area
   reads as empty and the first write creates the area (`EnsureArea` re-derives the scope from the caller, never from
-  the model). A principal without a user, such as the service key, has no roots.
+  the model, and retries the storage server's `401` for up to 5 s until it serves the new area,
+  [File Areas §5](file-areas.md#5-the-wire-protocol)). A principal without a user, such as the service key, has no roots.
 - **Which roots.** The portal chat loop passes the chat id (`mcpgw.WithChatID`), so the roots are the chat's own
   (`/me`, `/me/groups/*`, `/chat`, and in a file project chat `/project/<P>`, `/project/<P>/chat` and
   `/project/<P>/groups/<G>`). An agent session under its run token gets its session's chat the same way

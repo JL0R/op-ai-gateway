@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useEffect, useState, type ReactNode } from 'react';
-import { Box, Button, Tooltip, Typography } from '@mui/material';
+import { Box, Button, Chip, Tooltip, Typography } from '@mui/material';
 import AddIcon from '@mui/icons-material/Add';
 import ArticleIcon from '@mui/icons-material/Article';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
@@ -25,6 +25,7 @@ import { useToast } from './shared/ToastProvider';
 import { useResource } from './shared/useResource';
 import {
   workloadContainerReasonKeys,
+  workloadContainerStateHintKey,
   workloadContainerStateKeys,
 } from './shared/workloadContainerLabels';
 import {
@@ -255,11 +256,22 @@ export function WorkloadContainersView({
         const keys = workloadContainerStateKeys[r.state] ?? workloadContainerStateKeys.unknown;
         return (
           <Box>
-            <Tooltip title={t[keys.hint]}>
+            <Tooltip title={t[workloadContainerStateHintKey(r.state, r.effective_isolation)]}>
               <span>
                 <StatusChip status={stateBadge(r.state)} label={t[keys.label]} />
               </span>
             </Tooltip>
+            {r.effective_isolation === 'vm' && (
+              <Tooltip title={t.workloadContainerVmBadgeHint}>
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  label={t.workloadContainerVmBadge}
+                  data-testid="workload-container-vm-badge"
+                  sx={{ ml: 0.5 }}
+                />
+              </Tooltip>
+            )}
             {r.reason && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
                 {reasonText(t, r.reason)}

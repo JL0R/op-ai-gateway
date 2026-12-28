@@ -312,7 +312,16 @@ the store. A subscribe stream ends when its key or its area leaves the grant.
 `files.read_only`, `507` is `files.quota_exceeded`, `413` is `files.too_large`, and everything else that
 means "cannot serve this area right now" (a `401`, a purged area, a timeout, any `5xx`, an unreadable answer,
 a stalled or unreachable server) is `files.storage_unavailable`. A request that makes no progress for 60 s is
-cut. The client dials with the listener's transports and trust model (TLS verified against the system roots
+cut. The one `401` the client waits out is that of an area it just created: the portal only signals the storage
+agent to fetch the transfer document again, so until the agent holds the new grant the listener refuses the area.
+After `EnsureArea` created the area of a root that had none (the panel's first upload or mkdir, the file tools'
+first write), the gateway's file service calls `AwaitArea`, which loads the area's tree (so a success leaves it
+cached) and retries **only the listener's `401`**, with pauses from 50 ms doubling up to 1 s, for up to 5 s
+(both fields of the client options, not settings). The 5 s bound when retries stop, not the whole call: the last
+attempt still runs, and an attempt may wait for the area's load gate or a slow answer. A load that succeeds after a
+refusal also wakes the area's subscription, which was refused the same way, out of its 1 s+ backoff. When the
+retries run out the write fails with the load's own `files.storage_unavailable`. Any other failure (a `5xx`, a timeout) is returned at once, and a root that already
+has its area never waits. The client dials with the listener's transports and trust model (TLS verified against the system roots
 plus the gateway CA bundle for the server's certificate domain, plaintext only over the mesh or loopback), no
 proxy and no redirects.
 
@@ -479,7 +488,7 @@ own time like any record.
 
 **Per-area retention.** The three bands (24 hours of every state, hourly to 7 days, daily to 30 days) are the
 defaults. An admin can set each band per area (`retention_all_seconds`, `retention_hourly_seconds`,
-`retention_daily_seconds` on `file_areas`, [migration 167](../reference/data-model.md#4-migration-history-168-migrations);
+`retention_daily_seconds` on `file_areas`, [migration 167](../reference/data-model.md#4-migration-history-169-migrations);
 NULL is the default); the bands are whole seconds from 0 to 100 years, hourly at least all and daily at least
 hourly, checked on the merged triple (`400 files.retention_invalid`). A `PATCH` merges its fields into the stored
 settings and stores them conditionally on what it read; one that loses twice to a concurrent patch is
@@ -719,7 +728,8 @@ The paths are what a model, the panel and an agent's `/workspace` all share:
 A project's group areas are **project-wide**: every member reaches them by role, independent of which chats the
 group holds. A reader of a project sees its roots read-only. A root whose area does not exist yet is listed
 anyway (a writable one is created by the first write: `EnsureArea` recomputes the caller's roots for the call, so
-the scope is the caller's own, never taken from the model); a reader's root that has no area yet shows as an empty
+the scope is the caller's own, never taken from the model, and retries the storage server's `401` for up to 5 s
+until it serves the new area, [§5](#5-the-wire-protocol)); a reader's root that has no area yet shows as an empty
 read-only root. **Admins reach no chat or file that was not shared with them**, and a tool call or a panel route
 never resolves an area by an id the model supplies: every path is split against the roots computed for that
 call (`files.Split`, longest root first).
@@ -778,7 +788,7 @@ need the files module (`409 storage.module_disabled` or `files.module_disabled`)
 
 | Route | Purpose |
 |---|---|
-| `GET /api/portal/files/roots[?chat_id=]` | the roots above: `{"data":[{path, writable, scope}]}` |
+| `GET /api/portal/files/roots[?chat_id=]` | the roots above: `{"data":[{path, writable, scope, seq}]}`; `seq` is the journal seq of the root's area (0 without an area), absent while the gateway holds no current tree of it (never listed, evicted, or its subscription silent) |
 | `GET .../list?path=&depth=[&seq=]`, `.../stat?path=` | the nodes `{path, type, size, mtime, exec, version}`; `seq` reads an earlier state |
 | `GET .../content?path=[&seq=][&inline=1]` | the bytes, streamed |
 | `PUT .../content?path=[&base_version=]` | an upload: the raw request body is the file, streamed; `base_version` omitted means the path must not exist (`409 files.exists`); the answer carries the node and the `conflict_path` of a lost race |
@@ -786,7 +796,7 @@ need the files module (`409 storage.module_disabled` or `files.module_disabled`)
 | `GET .../snapshots?root=`, `GET .../versions?path=` | the retained states of a root and the retained versions of a file |
 
 A change in a root the caller may not write is `403 files.read_only` before anything else is read; the first write
-into a root without an area creates it. The content response is always `nosniff` with `Content-Security-Policy:
+into a root without an area creates it and waits until the storage server serves it. The content response is always `nosniff` with `Content-Security-Policy:
 sandbox`; it is shown **inline** only for sniffed `text/plain` and for images that are not SVG (and never for a
 name ending `.svg` or a head containing `<svg`, which the sniffer reports as text), and everything else, HTML and
 XML included, is an attachment. The panel lists the tree lazily, drags files in, edits a text file (the editor
@@ -794,6 +804,23 @@ remembers the version it opened and the one a save returned, so a later save or 
 lost race shows a toast naming both files), shows earlier versions of a file and the snapshots of a root, restores
 a file or a folder from one, attaches a text file to the composer, and attaches an image only to a model with
 vision. A restore says which files it brought back, which it deleted and which conflict copies it made.
+
+**Changes by other writers.** The chat's file tools, an agent's working copy, another project member and another
+tab change the tree too. The panel polls the roots every 10 s while the page is visible, at once when it becomes
+visible again, after every tool result in the chat and on its refresh button, and lists the open folders of a root
+again when that root's `seq` moved or went missing (the refresh button lists every open folder). `seq` is a peek
+at the gateway's cached tree (`areas.Client.Seq`), which its journal subscription keeps current: the poll sends no
+request to a storage server and neither loads a tree nor keeps one from eviction. A root with no current cached
+tree has no `seq`, and the panel's next listing loads or refreshes the tree. A root's new `seq` is taken in only
+once its open folders were listed, so a listing that failed is tried again by the next poll; background listings
+show no error. A poll asked for while one runs (the refresh button, a tool result) runs after it. A folder another
+writer removed is dropped from the tree without an error; a selected file stays selected, since its editor may
+hold unsaved text. A root the chat no longer sees (it left a group) takes its folders with it.
+
+**Look.** The tree is drawn like a file browser: a header row (name, size, modified), rows of one height with the
+names left-aligned and indented one step per level, folder and file-type icons, the size and the modification
+time (the time for today, else the date) in right-aligned columns, and a lock on a read-only root (every row of
+it is described as read-only to assistive technology).
 
 ## 14. File projects
 
@@ -846,7 +873,7 @@ or a project without a writer is soft-deleted; enabling the user again restores 
 is hard-deleted after the 7-day window ([§10](#10-deletion-and-purge)).
 
 **Project chats.** A chat belongs to a project through `chats.project_id`, with `shared` and `creator_user_id`
-([migration 165](../reference/data-model.md#4-migration-history-168-migrations)); `user_id` stays the creator. A
+([migration 165](../reference/data-model.md#4-migration-history-169-migrations)); `user_id` stays the creator. A
 writer or the owner starts one, private or shared (a reader is `403 portal.principal_forbidden`).
 
 - **One access check.** `Service.ChatAccess` is the one check every chat operation goes through, and it needs a

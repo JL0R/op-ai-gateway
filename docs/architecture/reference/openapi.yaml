@@ -2725,7 +2725,8 @@ paths:
       summary: Roots the caller sees in a chat
       description: >
         Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
-        Answers {"data":[{path, writable, scope}]}: the chat's roots, or /me, /me/groups/* and the project roots without chat_id.
+        Answers {"data":[{path, writable, scope, seq}]}: the chat's roots, or /me, /me/groups/* and the project roots without chat_id.
+        seq is the journal seq of the root's area (0 without an area; absent while the gateway holds no current tree of it); the panel polls it to notice changes by other writers.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { description: The roots }
@@ -2786,7 +2787,7 @@ paths:
       summary: Write a file
       description: >
         Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
-        The body is the file content. base_version is the version the writer last saw; a lost race ends as a conflict copy named in conflict_path. Creates the area on the first write. A root the caller cannot change is refused with files.read_only.
+        The body is the file content. base_version is the version the writer last saw; a lost race ends as a conflict copy named in conflict_path. Creates the area on the first write, which waits briefly until the storage server serves the new area (it retries the storage server's 401 for up to 5 s, then answers 503 files.storage_unavailable). A root the caller cannot change is refused with files.read_only.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { description: 'Answers {node, conflict_path} (conflict_path is empty without a conflict).' }
@@ -2798,7 +2799,7 @@ paths:
       summary: Create a directory
       description: >
         Needs gateway:use and the files module (409 files.module_disabled while off). Every area operation runs as the session user.
-        Body {path, chat_id?}. Answers the node.
+        Body {path, chat_id?}. Answers the node. Creates the area on the first change, which waits briefly until the storage server serves the new area (it retries the storage server's 401 for up to 5 s, then answers 503 files.storage_unavailable).
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody:
         required: true
@@ -6040,6 +6041,10 @@ paths:
     get:
       tags: [portal]
       summary: List ServerAgent release binaries for manual install
+      description: >
+        The agent binaries, plus guest {schema, version, built_at, bundles:
+        [{arch, filename, size, sha256}]} when the agent builder produced VM
+        guest bundles (absent otherwise).
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -6047,6 +6052,10 @@ paths:
     get:
       tags: [portal]
       summary: Download a ServerAgent release binary
+      description: >
+        guest/<filename> downloads a VM guest bundle listed in the guest block
+        (X-Checksum-SHA256); any other guest name is 404
+        agent.guest_bundle_not_found.
       parameters:
         - { name: path, in: path, required: true, schema: { type: string } }
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
@@ -6791,9 +6800,34 @@ paths:
         workload.module_disabled while the module is off; 400
         workload.kind_unknown, workload.hypervisor_unknown,
         workload.hypervisor_required or workload.hypervisor_unexpected; 400
-        server.workload_router_port_invalid when the change enables docker while
-        the server's effective router port (the default 8790 included) is
-        already opened by its access policy for something else.
+        server.workload_router_port_invalid when the change enables docker or
+        vm while the server's effective router port (the default 8790
+        included) is already opened by its access policy for something else.
+        The server DTO's workload block also carries router_port,
+        user_agents_allowed, isolation_policy, require_vm and
+        isolation_mismatch.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/servers/{id}/workload-isolation:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Set the isolation policy of a workload server
+      description: >
+        Body {"isolation": "container"} or {"isolation": "vm"} (vm only: every
+        definition on the server runs in a VM). Pushes the workload document,
+        drops the sessions of agent definitions whose effective isolation
+        changes, and answers the server DTO, whose workload block carries
+        isolation_policy, require_vm (the agent's workload_require_vm) and
+        isolation_mismatch. 400 workload.isolation_invalid for any other
+        value, 400 request.invalid_json; 404 as for the workload kinds; 409
+        workload.module_disabled while the module is off.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -7218,7 +7252,10 @@ paths:
         idle_timeout_seconds, startup_timeout_seconds, workload_type, url_path,
         state, reason, sync, lease_holder_kind, lease_holder_server_name, since,
         restarts, exit_code, memory_bytes, resource_group_ids, volumes,
-        created_at, updated_at}. sync is the agent's sync.final_push_failed
+        isolation, effective_isolation, vcpus, created_at, updated_at}.
+        isolation is container or vm, effective_isolation vm when the
+        definition or the server's isolation policy says vm, and vcpus (only
+        for an effective vm) max(1, ceil(cpu_millis / 1000)). sync is the agent's sync.final_push_failed
         while a volume's final push fails. With reason volume_leased,
         lease_holder_kind says who holds the volume's lease: server (a server
         the caller may see, named by lease_holder_server_name), restore (an
@@ -7227,8 +7264,10 @@ paths:
         unknown holder for a system admin). volumes is [{name, mount_path, pause,
         pre_snapshot, sync_interval_seconds}] (400 workload.volume_invalid, 409
         workload.volumes_unavailable on write). state is computed: server_missing_role,
-        docker_not_enabled, agent_offline, agent_unsupported, docker_not_usable,
-        the agent's state, or unknown. 409 workload.module_disabled on every
+        docker_not_enabled, agent_offline, agent_unsupported, vm_required,
+        docker_not_usable, the agent's state, or unknown; for an effective vm
+        server_missing_role, vm_not_enabled, agent_offline, agent_unsupported,
+        vm_not_usable, the agent's state, or unknown. 409 workload.module_disabled on every
         container route while the module is off.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
@@ -7240,7 +7279,9 @@ paths:
       description: >
         Body {slug, name, server_id, image, port, health_path, args, env,
         memory_mb, cpu_millis, mode, idle_timeout_seconds,
-        startup_timeout_seconds, registry_auth, workload_type}. workload_type is
+        startup_timeout_seconds, registry_auth, workload_type, isolation}.
+        isolation is container (also when empty) or vm (400
+        container.isolation_invalid otherwise; on update empty keeps it). workload_type is
         generic (default) or mcp (400 container.workload_type_invalid; an mcp
         container is reached only through /mcp, needs no port for on_demand).
         Needs the workload right on
@@ -7417,7 +7458,7 @@ paths:
       tags: [portal]
       summary: Create an agent template
       description: >
-        Creates an agent container definition and its template (personal: true needs the own-agents right and a server with user_agents_allowed, else 403 agents.own_not_allowed). 400 agents.slug_invalid, agents.repo_url_invalid, agents.repo_hosts_invalid, agents.max_sessions_invalid, agents.timeout_invalid, agents.approval_invalid, agents.field_invalid, agents.sync_invalid, container.agent_mode_invalid and the container validation codes; 409 agents.slug_taken (the slug sessions is reserved). The body also carries sync_mode (auto, live, interval or start_end; empty is auto), sync_interval_seconds (5 to 86400; 0 is 30), workspace_uid and workspace_gid (null is 1000) and state_dir (empty is none, else an absolute container path); a value outside these is 400 agents.sync_invalid. Answers 201 with the template DTO.
+        Creates an agent container definition and its template (personal: true needs the own-agents right and a server with user_agents_allowed, else 403 agents.own_not_allowed). 400 agents.slug_invalid, agents.repo_url_invalid, agents.repo_hosts_invalid, agents.max_sessions_invalid, agents.timeout_invalid, agents.approval_invalid, agents.field_invalid, agents.sync_invalid, container.agent_mode_invalid and the container validation codes; 409 agents.slug_taken (the slug sessions is reserved). The body also carries sync_mode (auto, live, interval or start_end; empty is auto), sync_interval_seconds (5 to 86400; 0 is 30), workspace_uid and workspace_gid (null is 1000) and state_dir (empty is none, else an absolute container path); a value outside these is 400 agents.sync_invalid. It may carry isolation (container or vm, as for a container definition; 400 container.isolation_invalid); the template DTO answers isolation and effective_isolation. Answers 201 with the template DTO.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -7613,7 +7654,7 @@ paths:
       tags: [portal]
       summary: Servers a personal agent template can be created on
       description: >
-        {data:[{id, name}]}: workload servers with user_agents_allowed; empty without the own-agents right. 409 agents.module_disabled while the agents module is off.
+        {data:[{id, name, isolation_policy}]}: workload servers with user_agents_allowed (isolation_policy container or vm, so the editor can fix a vm-only server to VM); empty without the own-agents right. 409 agents.module_disabled while the agents module is off.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -9662,10 +9703,13 @@ paths:
         router_token, containers: [{id, slug, name, image, port, health_path,
         args, env, secrets, registry_auth, memory_mb, cpu_millis, mode,
         admin_state, idle_timeout_seconds, startup_timeout_seconds,
-        spec_hash}]}, secrets and registry_auth decrypted. containers is empty,
-        router_token blank and router_port 0 (the agent does not listen)
-        unless the server carries the workload role with the docker kind
-        enabled. ETag-conditional; the validator appears in the
+        spec_hash, isolation?}], isolation_policy?}, secrets and registry_auth
+        decrypted. containers is empty, router_token blank and router_port 0
+        (the agent does not listen) unless the server carries the workload
+        role with the docker or the vm kind enabled. A container entry is
+        listed while docker is enabled, a vm entry (isolation "vm") while vm is
+        enabled and the agent declares workload_vm; isolation_policy is "vm"
+        on a vm-only server; both are omitted otherwise. ETag-conditional; the validator appears in the
         ETag header and as the in-body etag, because the same document is
         pushed as a workload_config WebSocket frame. Held as 503
         workload_config.agent_features_pending with Retry-After 1 while the

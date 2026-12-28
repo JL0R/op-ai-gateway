@@ -7,10 +7,8 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
-	"net/http"
 	"op-ai-server-agent/internal/wlrt/docker"
-	"strconv"
+	"slices"
 	"time"
 )
 
@@ -28,8 +26,13 @@ type ctr struct {
 	restarts          int
 	exitCode          *int
 
-	// The Docker container this runtime holds for the spec ("" = none), the
-	// spec hash and image it was created from, and its published port.
+	// be is the backend the current (or last) attempt runs on, set at its
+	// start or adoption; after a failed start, the backend holding its
+	// leftover (swept there before a start on another backend). The Docker
+	// container (or VM instance) this runtime holds for the spec ("" =
+	// none), the spec hash and image it was created from, and its published
+	// port.
+	be           backend
 	dockerID     string
 	runningHash  string
 	runningImage string
@@ -39,8 +42,11 @@ type ctr struct {
 	// (its stdout is the JSON-RPC stream, never log output).
 	runningStdio bool
 	// leftover: a container or network may remain from a failed cleanup;
-	// the next stop pipeline sweeps by label.
+	// the next stop pipeline sweeps by label. foreign: a leftover remains
+	// on a backend c no longer runs on (a start could not sweep it there);
+	// sweepForeign retries it in the background.
 	leftover bool
+	foreign  backend
 
 	// busy: a start or stop pipeline is in flight; gen invalidates the
 	// results of earlier attempts and probes.
@@ -127,7 +133,8 @@ type stopWhy struct {
 	kind    string // StateCrashed or StateStartFailed when failure
 }
 
-func (c *ctr) addr() string { return "127.0.0.1:" + strconv.Itoa(c.hostPort) }
+// addrOf is where c's running container serves its port, on its backend.
+func (r *Runtime) addrOf(c *ctr) string { return r.backendOf(c).Addr(c.dockerID, c.hostPort) }
 
 func (c *ctr) protected() bool {
 	// A per_user definition runs no container of its own: only instances do.
@@ -209,8 +216,8 @@ func (r *Runtime) block(c *ctr) *blocked {
 	if ok, reason := ImagePermitted(c.spec.Image, r.o.AllowedImages, r.o.AllowGatewayImages); !ok {
 		return &blocked{StateNotPermitted, reason, ReasonNotPermitted}
 	}
-	if r.o.Docker == nil {
-		return &blocked{StateStopped, ReasonDockerNotUsable, ReasonDockerNotUsable}
+	if b := r.blockIsolation(c.spec.isolation()); b != nil {
+		return b
 	}
 	if c.spec.AdminState == adminForceStop {
 		return &blocked{StateStopped, ReasonForceStopped, ReasonForceStopped}
@@ -218,6 +225,36 @@ func (r *Runtime) block(c *ctr) *blocked {
 	if c.spec.Mode == modeManual && c.spec.AdminState != adminForceRun {
 		// manual runs only under force_running: administratively stopped.
 		return &blocked{StateStopped, ReasonManual, ReasonForceStopped}
+	}
+	return nil
+}
+
+// blockIsolation is why a spec of isolation iso may not run here: a
+// container entry where only VMs may run (the local workload_require_vm or
+// the document's isolation policy vm: the stricter side wins; a policy the
+// agent does not know counts as vm, see policyRequiresVM), a vm entry
+// without a vm backend or on one that is not usable (its kind reason), a
+// container entry without a Docker client, and an isolation the agent does
+// not know (refused rather than run with a weaker one).
+func (r *Runtime) blockIsolation(iso string) *blocked {
+	if iso != IsolationVM && (r.o.RequireVM || policyRequiresVM(r.isolationPolicy)) {
+		return &blocked{StateNotPermitted, ReasonVMRequired, ReasonNotPermitted}
+	}
+	switch iso {
+	case IsolationVM:
+		vm := r.vmBackend()
+		if vm == nil {
+			return &blocked{StateNotPermitted, ReasonVMNotEnabled, ReasonNotPermitted}
+		}
+		if reason := vm.Usable(); reason != "" {
+			return &blocked{StateStopped, reason, ReasonNotPermitted}
+		}
+	case IsolationContainer:
+		if r.o.Docker == nil {
+			return &blocked{StateStopped, ReasonDockerNotUsable, ReasonDockerNotUsable}
+		}
+	default:
+		return &blocked{StateNotPermitted, ReasonNotPermitted, ReasonNotPermitted}
 	}
 	return nil
 }
@@ -245,8 +282,9 @@ func (r *Runtime) reconcile(c *ctr) {
 		r.holdBlocked(c, b)
 		return
 	}
-	if r.dockerErr != "" && c.dockerID == "" && !c.busy {
-		// The adoption sweep failed: nothing can start until it succeeds.
+	if r.dockerFailed(c) && c.dockerID == "" && !c.busy {
+		// The adoption sweep failed: no Docker container can start until
+		// it succeeds.
 		// An engine whose API range the client cannot speak is named as
 		// such; every other failure reads docker_not_usable.
 		reason := ReasonDockerNotUsable
@@ -257,7 +295,13 @@ func (r *Runtime) reconcile(c *ctr) {
 		r.failWaiters(c, ErrUnavailable{Reason: ReasonDockerNotUsable})
 		return
 	}
-	if c.state == StateNotPermitted || (c.state == StateStopped && (c.reason == ReasonForceStopped || c.reason == ReasonManual || c.reason == ReasonDockerNotUsable || c.reason == docker.ReasonAPIVersionUnsupported)) {
+	if r.vmFailed(c) {
+		// The same for an entry with volumes while the vm sweep fails.
+		r.setState(c, StateStopped, ReasonVMNotUsable)
+		r.failWaiters(c, ErrUnavailable{Reason: ReasonVMNotUsable})
+		return
+	}
+	if c.state == StateNotPermitted || (c.state == StateStopped && (c.reason == ReasonForceStopped || c.reason == ReasonManual || c.reason == ReasonDockerNotUsable || c.reason == ReasonVMNotUsable || c.reason == docker.ReasonAPIVersionUnsupported)) {
 		r.setState(c, StateStopped, "")
 	}
 	if c.backoffT != nil {
@@ -304,8 +348,8 @@ func (r *Runtime) holdBlocked(c *ctr, b *blocked) {
 }
 
 // admitIfWanted is the last step of reconcile: a c that is protected, has
-// waiters or a pending restart is admitted once the adoption is done; any
-// other c drops a pending admission.
+// waiters or a pending restart is admitted once the startup phase of its
+// backend is done; any other c drops a pending admission.
 func (r *Runtime) admitIfWanted(c *ctr) {
 	if !(c.protected() || len(c.waiters) > 0 || c.restart) {
 		if c.parent != "" {
@@ -322,10 +366,32 @@ func (r *Runtime) admitIfWanted(c *ctr) {
 		}
 		return
 	}
-	if r.adopt != adoptDone {
+	if !r.adoptedFor(c) {
 		return // never start before the leftovers are adopted or removed
 	}
 	r.tryAdmit(c)
+}
+
+// adoptedFor: the startup phase of the backend c runs on is done (the
+// Docker adoption for a container entry, the vm sweep for a vm entry), and,
+// when c has volumes, both backends' phases are settled. A stale run of
+// the same definition on the other backend (an isolation switched across
+// an agent restart) may still write its volume until that backend's phase
+// has stopped it: settled is a phase that succeeded, or a backend absent
+// from the start; a failed or timed-out attempt is not. An entry without
+// volumes never waits on the other backend.
+func (r *Runtime) adoptedFor(c *ctr) bool {
+	own := r.adopt == adoptDone
+	if c.spec.isolation() == IsolationVM {
+		own = r.vmAdopt == adoptDone
+	}
+	if !own || !r.hasVolumes(c) {
+		return own
+	}
+	if c.spec.isolation() == IsolationVM && len(r.stuckStale) > 0 {
+		return false // a stale container with volumes still runs (dockerFailed)
+	}
+	return r.dockerSettled() && r.vmSettled()
 }
 
 // beginStart runs the start pipeline for an admitted c.
@@ -345,12 +411,29 @@ func (r *Runtime) beginStart(c *ctr) {
 	// refuses any network mode that is not op-wl-<id>.
 	network := docker.NetworkPrefix + c.id
 	c.runningHash, c.runningImage, c.runningStdio = spec.SpecHash, spec.Image, isStdio(spec)
-	d := r.o.Docker
+	be := r.backendFor(spec)
+	var leftoverOn backend
+	if old := r.backendOf(c); c.leftover && old != nil && old.Kind() != be.Kind() {
+		// The leftover of a failed cleanup is on the backend that made it:
+		// swept there before this attempt starts on another one.
+		leftoverOn = old
+	}
+	if f := c.foreign; f != nil {
+		// A leftover an earlier start could not sweep on another backend:
+		// this start tries again (its own backend's sweep covers it when
+		// it is the same one).
+		c.foreign = nil
+		if f.Kind() != be.Kind() {
+			leftoverOn = f
+		}
+	}
+	c.be = be
 	id := c.id
+	image := pulledKey{be.Kind(), spec.Image}
 	progress := func(pulling bool) {
 		r.post(func() {
 			if !pulling {
-				r.pulled[spec.Image] = true
+				r.pulled[image] = true
 			}
 			if c.gen != gen || !c.busy {
 				return
@@ -376,7 +459,14 @@ func (r *Runtime) beginStart(c *ctr) {
 			}
 		})
 	}
-	job := startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, spec: spec, stdio: isStdio(spec), progress: progress, policy: r.policyMounts}
+	job := startJob{
+		id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, spec: spec, stdio: isStdio(spec),
+		progress: progress, policy: r.policyMounts, leftoverOn: leftoverOn, leftoverStrict: r.hasVolumes(c), volumes: r.hasVolumes(c),
+		imageRemoval: r.imageRemovals[image], foreignSweep: r.foreignSweeps[id],
+	}
+	if be.Kind() == IsolationVM && r.vmGC != nil {
+		job.imageGC = r.vmGC
+	}
 	areas, wait := c.areaSpecs, c.areaWait
 	if c.parent == "" && len(spec.Volumes) > 0 && r.o.AreasDir != "" {
 		// A single-instance container's volumes, from the document.
@@ -401,12 +491,15 @@ func (r *Runtime) beginStart(c *ctr) {
 		job.mounts = r.o.areaMounts
 	}
 	r.goDocker(func(ctx context.Context) func() {
-		res := startPipeline(ctx, d, job)
+		res := startPipeline(ctx, be, job)
 		return func() { r.startDone(c, gen, res) }
 	})
 }
 
 type startResult struct {
+	// be is the backend the attempt ran on (the one holding the leftover
+	// when its sweep failed).
+	be       backend
 	dockerID string
 	info     docker.ContainerInfo
 	err      error
@@ -415,6 +508,9 @@ type startResult struct {
 	stderr io.ReadCloser
 	// areas are the instance's open area working copies (nil when none).
 	areas *instanceAreas
+	// foreign is the other backend still holding a leftover of this id
+	// that the attempt could not sweep (nil when none).
+	foreign backend
 }
 
 // closeStderr releases an attach the result will not hand on.
@@ -429,77 +525,69 @@ func (res *startResult) closeStderr() {
 // container id, its network, the image with its registry auth, the spec the
 // create config is built from, progress (posts the pulling state back to
 // the owner), the instance's areas to open (nil when none) with the mount
-// policy, and mounts (tests only) replacing the areas' mounts.
+// policy, mounts (tests only) replacing the areas' mounts, leftoverOn, the
+// other backend holding a leftover of this id (nil when none) with
+// leftoverStrict (a failed sweep there fails the start: the entry has
+// volumes), and the waits before anything else: imageRemoval, a removal
+// of the image on this backend, and foreignSweep, a background sweep of
+// this id's leftover on another backend, each still in flight (nil when
+// none).
 type startJob struct {
-	id, network string
-	image, auth string
-	spec        ContainerSpec
-	stdio       bool
-	progress    func(pulling bool)
-	areas       func(ctx context.Context) (*instanceAreas, error)
-	policy      func(mounts []docker.Mount) error
-	mounts      func(mounts []docker.Mount) []docker.Mount
+	id, network    string
+	image, auth    string
+	spec           ContainerSpec
+	stdio          bool
+	progress       func(pulling bool)
+	areas          func(ctx context.Context) (*instanceAreas, error)
+	policy         func(mounts []docker.Mount) error
+	mounts         func(mounts []docker.Mount) []docker.Mount
+	leftoverOn     backend
+	leftoverStrict bool
+	volumes        bool // the entry has volumes: its container is labelled labelVolumes
+	imageRemoval   <-chan struct{}
+	// imageGC is the vm backend's image collection in flight (gcVMImages).
+	imageGC      <-chan struct{}
+	foreignSweep <-chan struct{}
 }
 
-// startPipeline (off the owner): sweep leftovers of this id, open and pull
-// the instance's area working copies, check their mounts against the mount
-// policy, recreate the network, create (pulling on a missing image), start
-// and inspect.
-func startPipeline(ctx context.Context, d dockerAPI, job startJob) startResult {
+// startPipeline (off the owner): sweep leftovers of this id (first on the
+// other backend holding one), open and pull the instance's area working
+// copies, check their mounts against the mount policy, recreate the network,
+// create (pulling on a missing image), start and inspect. A removal of the
+// image decided before this start is waited for first, so it never takes
+// the image between this start's pull and its create.
+func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 	id, network := job.id, job.network
-	if err := sweep(ctx, d, id, network); err != nil {
-		return startResult{err: err}
+	if err := awaitBeforeStart(ctx, job); err != nil {
+		return startResult{be: d, err: err}
 	}
-	var res startResult
+	foreign, failedOn, err := sweepLeftovers(ctx, d, job)
+	if err != nil {
+		return startResult{be: failedOn, err: err, foreign: foreign}
+	}
+	res := startResult{be: d, foreign: foreign}
 	var mounts []docker.Mount
-	if job.areas != nil {
-		ia, err := job.areas(ctx)
-		if err != nil {
-			return startResult{err: err}
-		}
-		res.areas, mounts = ia, ia.mounts
-		if job.mounts != nil {
-			mounts = job.mounts(mounts)
-		}
-	}
-	if job.policy != nil {
-		if err := job.policy(mounts); err != nil {
-			res.err = err
-			return res
-		}
+	if res.areas, mounts, res.err = openMounts(ctx, job); res.err != nil {
+		return res
 	}
 	cfg := BuildCreateConfig(job.spec, network, 0, mounts)
+	if job.volumes {
+		cfg.Labels[labelVolumes] = "1"
+	}
 	labels := map[string]string{"op.workload": "1", "op.workload.container": id}
 	if _, err := d.CreateNetwork(ctx, network, labels); err != nil {
 		res.err = err
 		return res
 	}
-	dockerID, err := d.Create(ctx, network, cfg)
-	if docker.ReasonOf(err) == docker.ReasonNotFound {
-		job.progress(true)
-		if err := d.Pull(ctx, job.image, job.auth); err != nil {
-			res.err = err
-			return res
-		}
-		job.progress(false)
-		dockerID, err = d.Create(ctx, network, cfg)
-	}
+	dockerID, err := createOrPull(ctx, d, job, cfg)
 	if err != nil {
 		res.err = err
 		return res
 	}
 	res.dockerID = dockerID
-	if res.areas != nil {
-		res.areas.setContainer(dockerID)
-		if res.areas.hasVolumes() {
-			// The volumes take the image's numeric user before the start.
-			info, err := d.Inspect(ctx, dockerID)
-			if err != nil {
-				res.err = err
-				return res
-			}
-			res.areas.ownVolumes(info.User)
-		}
+	if err := bindAreas(ctx, d, res.areas, dockerID); err != nil {
+		res.err = err
+		return res
 	}
 	if job.stdio {
 		// Best effort: without it the follower attaches after the start.
@@ -520,6 +608,143 @@ func startPipeline(ctx context.Context, d dockerAPI, job startJob) startResult {
 	}
 	res.info = info
 	return res
+}
+
+// awaitBeforeStart waits for the image removal, the vm image collection and
+// the foreign sweep in flight (each when set); err is ctx's once it ends
+// first.
+func awaitBeforeStart(ctx context.Context, job startJob) error {
+	for _, wait := range []<-chan struct{}{job.imageRemoval, job.imageGC, job.foreignSweep} {
+		if wait == nil {
+			continue
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// sweepLeftovers sweeps the leftovers of the job's id, first on the other
+// backend holding one (job.leftoverOn), then on d. A failed sweep on the
+// other backend fails the start only when leftoverStrict; otherwise that
+// backend is returned as foreign (swept later). On a failure, failedOn is
+// the backend the failing sweep ran on.
+func sweepLeftovers(ctx context.Context, d backend, job startJob) (foreign, failedOn backend, err error) {
+	if job.leftoverOn != nil {
+		if err := sweep(ctx, job.leftoverOn, job.id, job.network); err != nil {
+			if job.leftoverStrict {
+				return nil, job.leftoverOn, err
+			}
+			// Without volumes the leftover cannot share state with this
+			// run: the start goes on, and the leftover is swept later
+			// (sweepForeign). A vm entry never fails on Docker.
+			foreign = job.leftoverOn
+		}
+	}
+	if err := sweep(ctx, d, job.id, job.network); err != nil {
+		return foreign, d, err
+	}
+	return foreign, nil, nil
+}
+
+// openMounts opens the instance's areas (when any) and returns them with
+// their mounts (replaced by job.mounts when set), checked against the mount
+// policy (when set). The areas are returned even when the policy refuses
+// the mounts, so the caller still releases them.
+func openMounts(ctx context.Context, job startJob) (*instanceAreas, []docker.Mount, error) {
+	var ia *instanceAreas
+	var mounts []docker.Mount
+	if job.areas != nil {
+		var err error
+		if ia, err = job.areas(ctx); err != nil {
+			return nil, nil, err
+		}
+		mounts = ia.mounts
+		if job.mounts != nil {
+			mounts = job.mounts(mounts)
+		}
+	}
+	if job.policy != nil {
+		if err := job.policy(mounts); err != nil {
+			return ia, mounts, err
+		}
+	}
+	return ia, mounts, nil
+}
+
+// createOrPull creates the container; on a missing image it pulls the image
+// (reporting the pulling state through job.progress) and creates again.
+func createOrPull(ctx context.Context, d backend, job startJob, cfg docker.CreateConfig) (string, error) {
+	dockerID, err := d.Create(ctx, job.network, cfg)
+	if docker.ReasonOf(err) != docker.ReasonNotFound {
+		return dockerID, err
+	}
+	job.progress(true)
+	if err := d.Pull(ctx, job.image, job.auth); err != nil {
+		return "", err
+	}
+	job.progress(false)
+	return d.Create(ctx, job.network, cfg)
+}
+
+// bindAreas ties the areas (when any) to the created container; their
+// volumes then take the image's numeric user, before the start.
+func bindAreas(ctx context.Context, d backend, areas *instanceAreas, dockerID string) error {
+	if areas == nil {
+		return nil
+	}
+	areas.setContainer(d, dockerID)
+	if !areas.hasVolumes() {
+		return nil
+	}
+	info, err := d.Inspect(ctx, dockerID)
+	if err != nil {
+		return err
+	}
+	areas.ownVolumes(info.User)
+	return nil
+}
+
+// armForeignSweep retries the sweep of c's leftover on the backend c no
+// longer runs on (c.foreign) after adoptRetryInterval, until it succeeds.
+// It stops once c runs on that backend again (its own pipelines sweep
+// there) or another entry of the id replaced c; a start of the id waits
+// for a sweep in flight (startJob.foreignSweep), so it never removes what
+// that start creates.
+func (r *Runtime) armForeignSweep(c *ctr) {
+	r.after(adoptRetryInterval, func() { r.sweepForeign(c) })
+}
+
+func (r *Runtime) sweepForeign(c *ctr) {
+	f := c.foreign
+	if f == nil || r.foreignSweeps[c.id] != nil {
+		return
+	}
+	if cur := r.ctrs[c.id]; (cur != nil && cur != c) || (c.be != nil && c.be.Kind() == f.Kind()) {
+		c.foreign = nil
+		return
+	}
+	id := c.id
+	done := make(chan struct{})
+	r.foreignSweeps[id] = done
+	r.goDocker(func(ctx context.Context) func() {
+		err := sweep(ctx, f, id, docker.NetworkPrefix+id)
+		close(done)
+		return func() {
+			delete(r.foreignSweeps, id)
+			switch {
+			case c.foreign != f:
+				// A start took it over meanwhile.
+			case err == nil:
+				c.foreign = nil
+			default:
+				r.armForeignSweep(c)
+			}
+		}
+	})
 }
 
 // sweep removes every container labelled with this id and the id's network;
@@ -561,9 +786,13 @@ func refusalHolderServer(err error) string {
 }
 
 func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
+	if res.foreign != nil {
+		c.foreign = res.foreign
+		r.armForeignSweep(c)
+	}
 	if c.gen != gen {
 		res.closeStderr()
-		r.dropAreas(res.areas, res.dockerID)
+		r.dropAreas(res.areas, res.be, res.dockerID)
 		return
 	}
 	c.busy = false
@@ -573,7 +802,8 @@ func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	if res.err != nil {
 		res.closeStderr()
 		reason := reasonOf(res.err)
-		c.dockerID, c.leftover = res.dockerID, true
+		// The stop pipeline sweeps where the attempt left something.
+		c.be, c.dockerID, c.leftover = res.be, res.dockerID, true
 		c.leaseHolderServer = refusalHolderServer(res.err)
 		r.failWaiters(c, startErr(reason))
 		r.beginStop(c, stopWhy{reason: reason, failure: true, kind: StateStartFailed})
@@ -620,7 +850,7 @@ func (r *Runtime) probe(c *ctr) {
 		return
 	}
 	c.healthBusy = true
-	gen, addr, path := c.gen, c.addr(), c.spec.HealthPath
+	gen, addr, path := c.gen, r.addrOf(c), c.spec.HealthPath
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
@@ -678,11 +908,11 @@ func (r *Runtime) beginStop(c *ctr, why stopWhy) {
 	default:
 		r.setState(c, StateStopping, why.reason)
 	}
-	d, id, dockerID := r.o.Docker, c.id, c.dockerID
+	d, id, dockerID := r.backendOf(c), c.id, c.dockerID
 	network := docker.NetworkPrefix + c.id
 	areas := c.areaSet
 	if areas != nil {
-		areas.setContainer(dockerID)
+		areas.setContainer(d, dockerID)
 	}
 	closeAreas := func(ctx context.Context, stopped bool) { r.closeAreas(ctx, areas, stopped) }
 	quiesce := func() {
@@ -774,7 +1004,7 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 	default:
 		r.setState(c, StateStopped, why.reason)
 	}
-	r.maybeRemoveImage(image)
+	r.maybeRemoveImage(r.backendOf(c), image)
 	if c.leftover {
 		// Docker refused part of the cleanup: a later sweep (this timer, or
 		// the next start's own) collects it, never a tight retry loop.
@@ -836,7 +1066,7 @@ func (r *Runtime) inspect(c *ctr) {
 		return
 	}
 	c.inspectBusy = true
-	gen, epoch, d, dockerID := c.gen, c.relayEpoch, r.o.Docker, c.dockerID
+	gen, epoch, d, dockerID := c.gen, c.relayEpoch, r.backendOf(c), c.dockerID
 	r.goDocker(func(ctx context.Context) func() {
 		info, err := d.Inspect(ctx, dockerID)
 		return func() { r.inspected(c, gen, epoch, info, err) }
@@ -907,23 +1137,44 @@ func (r *Runtime) scanIdle() {
 	}
 }
 
-// maybeRemoveImage removes an image this runtime pulled once no current spec
-// and no held container references it. Images it did not pull are never
-// touched.
-func (r *Runtime) maybeRemoveImage(image string) {
-	if image == "" || !r.pulled[image] {
+// pulledKey is an image pulled on the backend of one kind: Docker's image
+// store and the vm backend's prepared images are separate.
+type pulledKey struct{ kind, image string }
+
+// maybeRemoveImage removes image on be once this runtime pulled it there and
+// no current spec on be's kind and no container held on be references it.
+// Images it did not pull are never touched, and an image both backends
+// pulled is removed on each separately. A start of the image on be that
+// begins before the removal is done waits for it (startJob.imageRemoval).
+// On the vm backend, an image a created instance uses is refused there too
+// (image_in_use).
+func (r *Runtime) maybeRemoveImage(be backend, image string) {
+	if be == nil || image == "" {
+		return
+	}
+	key := pulledKey{be.Kind(), image}
+	if !r.pulled[key] {
 		return
 	}
 	for _, c := range r.ctrs {
-		if (!c.removed && c.spec.Image == image) || c.runningImage == image {
+		if !c.removed && c.spec.Image == image && c.spec.isolation() == key.kind {
+			return
+		}
+		if held := r.backendOf(c); c.runningImage == image && held != nil && held.Kind() == key.kind {
 			return
 		}
 	}
-	delete(r.pulled, image)
-	d := r.o.Docker
+	delete(r.pulled, key)
+	done := make(chan struct{})
+	r.imageRemovals[key] = done
 	r.goDocker(func(ctx context.Context) func() {
-		_ = d.RemoveImage(ctx, image) // best effort; in use or gone is fine
-		return func() { /* nothing to record */ }
+		_ = be.RemoveImage(ctx, image) // best effort; in use or gone is fine
+		close(done)
+		return func() {
+			if r.imageRemovals[key] == done {
+				delete(r.imageRemovals, key)
+			}
+		}
 	})
 }
 
@@ -957,60 +1208,61 @@ func (r *Runtime) forget(c *ctr) {
 		close(g)
 	}
 	c.goneWaiters = nil
-	r.maybeRemoveImage(c.spec.Image)
+	for _, be := range []backend{r.dockerBE, r.vmBackend()} {
+		r.maybeRemoveImage(be, c.spec.Image)
+	}
+	if c.parent == "" && c.removed && c.spec.isolation() == IsolationVM {
+		// Its image may have been prepared by an earlier agent process,
+		// which maybeRemoveImage never touches.
+		r.gcVMImages()
+	}
 }
 
-var healthClient = &http.Client{
-	Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
+// gcVMImages collects the vm backend's images that no current vm entry and
+// no instance held on the vm backend names, including those an earlier agent
+// process prepared (vm.Backend.GCImages; it never removes an image a created
+// VM uses or one being prepared). A vm start that begins meanwhile waits for
+// it (startJob.imageGC). One runs at a time; asked again meanwhile, it runs
+// once more afterwards with the then current entries.
+func (r *Runtime) gcVMImages() {
+	gc, ok := r.vmBackend().(imageCollector)
+	if !ok || !r.vmSwept {
+		return
+	}
+	if r.vmGC != nil {
+		r.vmGCAgain = true
+		return
+	}
+	var keep []string
+	for _, c := range r.ctrs {
+		if !c.removed && c.spec.isolation() == IsolationVM && c.spec.Image != "" {
+			keep = append(keep, c.spec.Image)
+		}
+		if held := r.backendOf(c); held != nil && held.Kind() == IsolationVM && c.runningImage != "" {
+			keep = append(keep, c.runningImage)
+		}
+	}
+	slices.Sort(keep)
+	keep = slices.Compact(keep)
+	done := make(chan struct{})
+	r.vmGC = done
+	r.goDocker(func(ctx context.Context) func() {
+		_ = gc.GCImages(ctx, keep) // best effort: the next one retries
+		close(done)
+		return func() {
+			r.vmGC = nil
+			if r.vmGCAgain {
+				r.vmGCAgain = false
+				r.gcVMImages()
+			}
+		}
+	})
 }
 
-// defaultHealthCheck: HTTP GET path answering 2xx when a health path is set,
-// else a TCP connect to addr that the peer keeps open (see tcpReady).
-func defaultHealthCheck(ctx context.Context, addr, path string) bool {
-	ctx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
-	defer cancel()
-	if path == "" {
-		return tcpReady(ctx, addr)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, http.NoBody)
-	if err != nil {
-		return false
-	}
-	resp, err := healthClient.Do(req)
-	if err != nil {
-		return false
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
-}
-
-// tcpReady dials addr and then reads for tcpSettle. Docker's port proxy
-// accepts on the published port before the app listens and then closes the
-// connection (EOF or reset): that is not ready. A connection that stays open
-// quietly (read deadline) or sends data is ready.
-func tcpReady(ctx context.Context, addr string) bool {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = conn.Close() }()
-	deadline := time.Now().Add(tcpSettle)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
-	}
-	if err := conn.SetReadDeadline(deadline); err != nil {
-		return false
-	}
-	var b [1]byte
-	_, err = conn.Read(b[:])
-	if err == nil {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
+// policyRequiresVM reports whether the document's isolation policy p allows
+// only VMs: vm, and fail-closed any value the agent does not know (a newer
+// gateway's stricter policy must never run a container). "" and container
+// leave each entry's own isolation.
+func policyRequiresVM(p string) bool {
+	return p != "" && p != IsolationContainer
 }

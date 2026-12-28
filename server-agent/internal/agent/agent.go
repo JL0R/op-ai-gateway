@@ -724,7 +724,15 @@ import (
 // volume_leased); a volume's put payloads carry mode, uid and gid; the sync
 // state gains the code sync.watch_limited; and on a case-folding host a
 // remote case twin is skipped (sync.entry_skipped) instead of placed.
-const Version = "0.41.1"
+//
+// 0.41.1 -> 0.42.0 is the single bump for the VM isolation branch. MINOR:
+// agent.Features gains workload_vm, declared unconditionally -- the agent can
+// run a workload container in a QEMU/KVM microVM and reports the kind's
+// capability and reason codes in the workload block of the sample; the
+// config gains workload_require_vm, workload_vm_dir, workload_vm_guest_dir,
+// workload_vm_scratch_mb, workload_vm_overhead_mb and
+// workload_vm_rootfs_max_mb (file and environment only).
+const Version = "0.42.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

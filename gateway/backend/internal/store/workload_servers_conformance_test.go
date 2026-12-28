@@ -153,3 +153,47 @@ func TestConformanceRemovingWorkloadRoleClearsKinds(t *testing.T) {
 		}
 	})
 }
+
+// TestSetServerWorkloadIsolation pins the server's isolation policy: container
+// by default, written only by SetServerWorkloadIsolation (UpdateAIServer keeps
+// it), read back by every list reader, an unknown server is ErrNotFound.
+func TestSetServerWorkloadIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		srv := seedNarrowWriterServer(ctx, t, s, now)
+		if got, err := s.AIServerByID(ctx, srv.ID); err != nil || got.WorkloadIsolation != "container" {
+			t.Fatalf("default = %q, %v; want container", got.WorkloadIsolation, err)
+		}
+		if err := s.SetServerWorkloadIsolation(ctx, srv.ID, routing.WorkloadIsolationVM); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.AIServerByID(ctx, srv.ID)
+		if err != nil || got.WorkloadIsolation != "vm" {
+			t.Fatalf("isolation = %q, %v; want vm", got.WorkloadIsolation, err)
+		}
+		if got.Name != srv.Name || got.NetbirdIP != srv.NetbirdIP || got.WorkloadRouterPort != srv.WorkloadRouterPort {
+			t.Fatalf("the narrow writer touched other columns: %+v", got)
+		}
+		list, err := s.AIServers(ctx)
+		if err != nil || len(list) != 1 || list[0].WorkloadIsolation != "vm" {
+			t.Fatalf("list = %+v, %v; want vm", list, err)
+		}
+		got.Name, got.WorkloadIsolation = "renamed", routing.WorkloadIsolationContainer
+		if err := s.UpdateAIServer(ctx, got); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ = s.AIServerByID(ctx, srv.ID); got.Name != "renamed" || got.WorkloadIsolation != "vm" {
+			t.Fatalf("UpdateAIServer changed the isolation: %q", got.WorkloadIsolation)
+		}
+		if err := s.SetServerWorkloadIsolation(ctx, srv.ID, routing.WorkloadIsolationContainer); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ = s.AIServerByID(ctx, srv.ID); got.WorkloadIsolation != "container" {
+			t.Fatalf("isolation = %q; want container", got.WorkloadIsolation)
+		}
+		if err := s.SetServerWorkloadIsolation(ctx, "srv_nope", routing.WorkloadIsolationVM); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("unknown server = %v, want ErrNotFound", err)
+		}
+	})
+}

@@ -330,6 +330,12 @@ var (
 	ErrContainerNotFound                = errors.New("container.not_found")
 	ErrContainerDaysInvalid             = errors.New("container.days_invalid")
 	ErrContainerDocumentTooLarge        = errors.New("container.document_too_large")
+	// ErrContainerIsolationInvalid is a definition isolation other than ""
+	// (keep on update, container on create), container or vm; 400.
+	ErrContainerIsolationInvalid = errors.New("container.isolation_invalid")
+	// ErrWorkloadIsolationInvalid is a server isolation policy other than
+	// container or vm; 400.
+	ErrWorkloadIsolationInvalid = errors.New("workload.isolation_invalid")
 	// ErrWorkloadVolumeInvalid is a volume declaration the agent would refuse
 	// (a bad name or mount path, a duplicate, a bad interval or pre_snapshot
 	// command, a volume on an agent definition); 400.

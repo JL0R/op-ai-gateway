@@ -17,6 +17,7 @@ import (
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/store"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -400,6 +401,7 @@ type panelFake struct {
 	seq      int
 	writers  []string
 	peakHeap uint64
+	noSeq    bool
 }
 
 func newPanelFake() *panelFake {
@@ -535,6 +537,15 @@ func (f *panelFake) Delete(_ context.Context, areaID, p, base, _ string) error {
 	}
 	delete(f.versions, f.key(areaID, p))
 	return nil
+}
+
+func (f *panelFake) Seq(string) (uint64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.noSeq {
+		return 0, false
+	}
+	return uint64(f.seq), true
 }
 
 func (f *panelFake) Snapshots(context.Context, string) ([]areas.Snapshot, error) {
@@ -887,5 +898,161 @@ func TestFilesPanelRefusalCarriesItsDetail(t *testing.T) {
 				t.Fatalf("refusal message = %s, want %q", body, c.want)
 			}
 		})
+	}
+}
+
+// TestRootsCarryTheirSeq pins that every root names its area's journal seq,
+// so the panel can tell from one roots call whether a root changed.
+func TestRootsCarryTheirSeq(t *testing.T) {
+	env, _ := panelEnv(t)
+	seqOf := func() float64 {
+		t.Helper()
+		rec := panelReq(env, http.MethodGet, "/api/portal/files/roots", nil)
+		var out struct {
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("roots = %d %s", rec.Code, rec.Body)
+		}
+		for _, r := range out.Data {
+			if r["path"] == "/me" {
+				seq, ok := r["seq"].(float64)
+				if !ok {
+					t.Fatalf("/me has no seq: %s", rec.Body)
+				}
+				return seq
+			}
+		}
+		t.Fatalf("no /me root: %s", rec.Body)
+		return 0
+	}
+	before := seqOf()
+	if rec := panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt", strings.NewReader("hello")); rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d %s", rec.Code, rec.Body)
+	}
+	if after := seqOf(); after <= before {
+		t.Fatalf("seq %v after a write, was %v", after, before)
+	}
+}
+
+// TestRootsWithoutReadableSeqStillListed pins that a root with no current
+// cached tree (never listed, evicted, or stale) is listed without a seq, and
+// a root without an area reads seq 0.
+func TestRootsWithoutReadableSeqStillListed(t *testing.T) {
+	env, fake := panelEnv(t)
+	if rec := panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt", strings.NewReader("x")); rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d %s", rec.Code, rec.Body)
+	}
+	fake.mu.Lock()
+	fake.noSeq = true
+	fake.mu.Unlock()
+	rec := panelReq(env, http.MethodGet, "/api/portal/files/roots", nil)
+	var out struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK || len(out.Data) != 2 {
+		t.Fatalf("roots = %d %s", rec.Code, rec.Body)
+	}
+	for _, r := range out.Data {
+		_, has := r["seq"]
+		switch r["path"] {
+		case "/me":
+			if has {
+				t.Fatalf("/me carries a seq it could not read: %s", rec.Body)
+			}
+		default:
+			if r["seq"] != float64(0) {
+				t.Fatalf("%v without an area: seq %v, want 0", r["path"], r["seq"])
+			}
+		}
+	}
+}
+
+// grantingPanel is panelFake behind a storage server that serves an area only
+// once AwaitArea waited for its grant.
+type grantingPanel struct {
+	*panelFake
+	awaitErr error
+	awaited  []string
+	waiters  []portal.AreaCaller
+}
+
+func (g *grantingPanel) AwaitArea(ctx context.Context, areaID string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c, _ := ctx.Value(areaCallerKey{}).(portal.AreaCaller)
+	g.waiters = append(g.waiters, c)
+	if g.awaitErr != nil {
+		return g.awaitErr
+	}
+	g.awaited = append(g.awaited, areaID)
+	return nil
+}
+
+func (g *grantingPanel) served(areaID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Contains(g.awaited, areaID)
+}
+
+func (g *grantingPanel) Write(ctx context.Context, areaID, p string, r io.Reader, o areas.WriteOptions) (areas.WriteResult, error) {
+	if !g.served(areaID) {
+		return areas.WriteResult{}, areas.ErrUnavailable
+	}
+	return g.panelFake.Write(ctx, areaID, p, r, o)
+}
+
+func (g *grantingPanel) Mkdir(ctx context.Context, areaID, p, w string) (areas.Node, error) {
+	if !g.served(areaID) {
+		return areas.Node{}, areas.ErrUnavailable
+	}
+	return g.panelFake.Mkdir(ctx, areaID, p, w)
+}
+
+func grantingPanelEnv(t *testing.T) (filesEnv, *grantingPanel) {
+	t.Helper()
+	env, fake := panelEnv(t)
+	g := &grantingPanel{panelFake: fake}
+	env.srv.filePanel = g
+	return env, g
+}
+
+// The panel's first upload and first mkdir into a root without an area wait
+// until the storage server serves the new area; a root that has its area
+// does not wait again.
+func TestPanelFirstChangeWaitsForTheAreasGrant(t *testing.T) {
+	first := map[string]func(filesEnv) *httptest.ResponseRecorder{
+		"upload": func(env filesEnv) *httptest.ResponseRecorder {
+			return panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/a.txt", strings.NewReader("hello"))
+		},
+		"mkdir": func(env filesEnv) *httptest.ResponseRecorder {
+			return panelReq(env, http.MethodPost, "/api/portal/files/mkdir", strings.NewReader(`{"path":"/me/docs"}`))
+		},
+	}
+	for name, do := range first {
+		t.Run(name, func(t *testing.T) {
+			env, g := grantingPanelEnv(t)
+			if rec := do(env); rec.Code != http.StatusOK {
+				t.Fatalf("first %s = %d %s", name, rec.Code, rec.Body)
+			}
+			if rec := panelReq(env, http.MethodPut, "/api/portal/files/content?path=/me/b.txt", strings.NewReader("x")); rec.Code != http.StatusOK {
+				t.Fatalf("second change = %d %s", rec.Code, rec.Body)
+			}
+			if !slices.Equal(g.awaited, []string{"far_me"}) {
+				t.Fatalf("waited for %v, want once for far_me", g.awaited)
+			}
+			if len(g.waiters) != 1 || g.waiters[0].UserID == "" {
+				t.Fatalf("waited as %+v, want the session user", g.waiters)
+			}
+		})
+	}
+}
+
+func TestPanelFirstChangeFailsWhenTheAreaIsNeverServed(t *testing.T) {
+	env, g := grantingPanelEnv(t)
+	g.awaitErr = areas.ErrUnavailable
+	rec := panelReq(env, http.MethodPost, "/api/portal/files/mkdir", strings.NewReader(`{"path":"/me/docs"}`))
+	if rec.Code != http.StatusServiceUnavailable || errorCode(t, rec) != "files.storage_unavailable" {
+		t.Fatalf("mkdir = %d %s, want 503 files.storage_unavailable", rec.Code, rec.Body)
 	}
 }

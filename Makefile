@@ -2,7 +2,7 @@
 # Copyright (C) 2026 OnPrem AI Gateway contributors
 
 .PHONY: test test-go test-ui test-e2e dev run-gateway fmt lint lint-go lint-docs lint-fix \
-	lint-install hooks update-model-prices op-acp test-agent-image-entrypoint \
+	lint-install hooks update-model-prices op-acp test-agent-image-entrypoint guest-bundle test-vm-e2e \
 	sonar-up sonar-coverage sonar-scan sonar-gate sonar-findings sonar-branch-findings sonar-down
 
 test: test-go test-ui
@@ -61,6 +61,50 @@ test-go:
 # The editor bridge for agent workloads (gateway/backend/cmd/op-acp) -> bin/op-acp.
 op-acp:
 	cd gateway/backend && go build -o ../../bin/op-acp ./cmd/op-acp
+
+# The VM guest bundle for one architecture (make guest-bundle ARCH=amd64|arm64),
+# as the agent-builder image builds it: fetch.sh fetches and verifies the pinned
+# upstream inputs and builds the static mke2fs inside the Alpine image
+# e2fsprogs.lock pins (needs Docker) into .guest-inputs/<arch>/; then op-guest is
+# built and bundled into .guest-bundle/ (op-guest-linux-<arch>.tar.gz, the
+# unpacked files under <arch>/, and hashes-<arch>.txt, the value the agent build
+# compiles in). For dev and e2e; CI runs it too.
+GUEST_ARCHES := amd64 arm64
+guest-bundle:
+	$(if $(filter $(GUEST_ARCHES),$(ARCH)),,$(error usage: make guest-bundle ARCH=amd64|arm64))
+	@for tool in docker go sed awk; do \
+	  command -v $$tool >/dev/null 2>&1 || { echo "guest-bundle: needs $$tool on PATH (fetch.sh installs zig, make and binutils inside the pinned Alpine image)" >&2; exit 1; }; \
+	done
+	@docker info >/dev/null 2>&1 || { echo "guest-bundle: needs a running Docker daemon (fetch.sh runs in the pinned Alpine image)" >&2; exit 1; }
+	mkdir -p .guest-inputs .guest-bundle
+	image="$$(sed -e 's/#.*//' server-agent/guest/e2fsprogs.lock | awk 'NF == 1 && /@sha256:/ {print $$1}')" && \
+	  docker run --rm -v "$(CURDIR)/server-agent/guest:/guest:ro" -v "$(CURDIR)/.guest-inputs:/out" \
+	    "$$image" sh /guest/fetch.sh $(ARCH) /out/$(ARCH)
+	cd server-agent && CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="-s -w" \
+	  -o ../.guest-bundle/op-guest-$(ARCH) ./cmd/op-guest
+	cd server-agent && version="$$(sed -n 's/.*Version = "\(.*\)".*/\1/p' internal/agent/agent.go | head -n1)" && \
+	  go run ./cmd/op-guest-bundle -arch $(ARCH) -version "$$version" -inputs ../.guest-inputs/$(ARCH) \
+	    -out ../.guest-bundle -opguest ../.guest-bundle/op-guest-$(ARCH) > ../.guest-bundle/hashes-$(ARCH).txt
+	@echo "guest-bundle: .guest-bundle/op-guest-linux-$(ARCH).tar.gz, hashes $$(cat .guest-bundle/hashes-$(ARCH).txt)"
+
+# The kvm_e2e suite (server-agent/internal/wlrt/vm/e2e_kvm_test.go) on a KVM
+# host: real qemu, virtiofsd and passt, and the guest bundle in
+# OP_VM_E2E_BUNDLE=<dir> (default .guest-bundle/<host GOARCH>, from make
+# guest-bundle). The test binary gets the bundle's hashes (hashes-<arch>.txt
+# next to the <arch> dir, as make guest-bundle lays them out) through -ldflags
+# -X, as the agent build does. The user needs read-write access to /dev/kvm and
+# /dev/vhost-vsock. Without /dev/kvm every test skips; CI only compiles it.
+# Killing the test binary (Ctrl-C twice, a timeout kill, SIGKILL) skips its
+# cleanup: the qemu, virtiofsd and passt it started are not tied to its life
+# (no Pdeathsig) and keep running, and its temp dirs under $TMPDIR stay. Look
+# for them with `pgrep -af 'qemu-system|qemu-kvm|virtiofsd|passt'` and remove
+# them by hand.
+OP_VM_E2E_BUNDLE ?= .guest-bundle/$(shell go env GOARCH)
+test-vm-e2e:
+	bundle="$(abspath $(OP_VM_E2E_BUNDLE))" && arch="$$(basename "$$bundle")" && \
+	  hashes="$$(cat "$$bundle/../hashes-$$arch.txt")" && \
+	  cd server-agent && OP_VM_E2E_BUNDLE="$$bundle" go test -tags kvm_e2e -count=1 -timeout=45m -v \
+	    -ldflags "-X op-ai-server-agent/internal/vmguest.expectedHashes=$$hashes" -run '^TestKVM' ./internal/wlrt/vm/
 
 # Entrypoint test of the Codex reference agent image (stub git/codex-acp; no Docker).
 test-agent-image-entrypoint:

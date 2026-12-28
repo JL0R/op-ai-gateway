@@ -572,9 +572,10 @@ type instanceAreas struct {
 	done   []bool     // per copy: closed, guarded by pushMu
 
 	mu       sync.Mutex
-	dockerID string // the instance's container, once known
-	stopped  bool   // the container writes no more (stopped, killed or removed)
-	failed   bool   // a final push failed or could not be made yet
+	be       backend // the backend dockerID runs on
+	dockerID string  // the instance's container, once known
+	stopped  bool    // the container writes no more (stopped, killed or removed)
+	failed   bool    // a final push failed or could not be made yet
 	// pushFailed: a final push was made (close) and failed; unlike failed,
 	// not set for a set whose container is not known to be stopped, which
 	// was never pushed (markFailed).
@@ -582,18 +583,22 @@ type instanceAreas struct {
 	finished   bool // every copy is closed (pushed or given up)
 }
 
-func (ia *instanceAreas) setContainer(id string) {
+// setContainer records the instance's container id on backend be, once
+// known ("" leaves the set as it is).
+func (ia *instanceAreas) setContainer(be backend, id string) {
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
 	if id != "" {
-		ia.dockerID = id
+		ia.be, ia.dockerID = be, id
 	}
 }
 
-func (ia *instanceAreas) container() string {
+// containerOn is the instance's container and the backend it runs on
+// (nil, "" while none is known).
+func (ia *instanceAreas) containerOn() (backend, string) {
 	ia.mu.Lock()
 	defer ia.mu.Unlock()
-	return ia.dockerID
+	return ia.be, ia.dockerID
 }
 
 func (ia *instanceAreas) markStopped() {
@@ -1486,9 +1491,8 @@ func (r *Runtime) retryAreas(ia *instanceAreas) {
 // it is removed (force, which kills it). true when it is gone.
 func (r *Runtime) removeForPush(ctx context.Context, ia *instanceAreas) bool {
 	ia.stopVolumeLoops()
-	id := ia.container()
-	if id != "" {
-		if err := r.o.Docker.Remove(ctx, id); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
+	if be, id := ia.containerOn(); id != "" {
+		if err := be.Remove(ctx, id); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
 			return false
 		}
 	}
@@ -1508,11 +1512,11 @@ func (r *Runtime) abandonAreas(iid string) {
 // dropAreas closes the copies of a start whose result came too late (a newer
 // pipeline owns the instance now), off the owner. A container the start
 // made is removed first, so nothing writes while they push.
-func (r *Runtime) dropAreas(ia *instanceAreas, dockerID string) {
+func (r *Runtime) dropAreas(ia *instanceAreas, be backend, dockerID string) {
 	if ia == nil {
 		return
 	}
-	ia.setContainer(dockerID)
+	ia.setContainer(be, dockerID)
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
@@ -1537,7 +1541,7 @@ func (r *Runtime) closeAllAreas() {
 		wg.Go(func() {
 			ia.stopVolumeLoops()
 			if !ia.isStopped() {
-				if id := ia.container(); id != "" && !stopOrKill(ctx, r.o.Docker, id) {
+				if be, id := ia.containerOn(); id != "" && !stopOrKill(ctx, be, id) {
 					slog.Warn("workload: an instance's container could not be stopped: its working copies were not pushed", "instance", ia.iid, "code", codeFinalPushFailed)
 					return
 				}
@@ -1556,7 +1560,7 @@ func (r *Runtime) closeAllAreas() {
 
 // stopOrKill stops container id with grace, or kills it when the stop
 // fails; true when it writes no more.
-func stopOrKill(ctx context.Context, d dockerAPI, id string) bool {
+func stopOrKill(ctx context.Context, d backend, id string) bool {
 	err := d.Stop(ctx, id, stopGrace)
 	if err == nil || docker.ReasonOf(err) == docker.ReasonNotFound {
 		return true

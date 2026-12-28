@@ -69,6 +69,7 @@ const pathPortalFiles = "/api/portal/files/"
 // tools' operations plus the history of an area.
 type panelFS interface {
 	files.FS
+	Seq(areaID string) (uint64, bool)
 	Snapshots(ctx context.Context, areaID string) ([]areas.Snapshot, error)
 	ListAt(ctx context.Context, areaID string, seq uint64, dir string, depth int) ([]areas.Node, error)
 	OpenAt(ctx context.Context, areaID string, seq uint64, path string) (io.ReadCloser, areas.Node, error)
@@ -256,12 +257,13 @@ func (c *filePanelCall) resolveWritable(p string) (files.Root, string, bool) {
 	return root, inner, true
 }
 
-// ensure is the area of root, created by the first change.
+// ensure is the area of root, created by the first change (which waits until
+// the storage server serves the new area, see fileService.EnsureArea).
 func (c *filePanelCall) ensure(root files.Root) (string, bool) {
 	if root.AreaID != "" {
 		return root.AreaID, true
 	}
-	id, err := (&fileService{s: c.s}).EnsureArea(c.ctx, mcpgw.Principal{Token: c.token}, c.chatID, root)
+	id, err := (&fileService{s: c.s, fs: c.fs}).EnsureArea(c.ctx, mcpgw.Principal{Token: c.token}, c.chatID, root)
 	if err != nil {
 		c.fail(mapFileError(err))
 		return "", false
@@ -305,14 +307,29 @@ func (c *filePanelCall) roots() {
 		c.fail(mapFileError(err))
 		return
 	}
+	// Seq is the root's journal seq (0 for a root without an area yet): the
+	// panel polls the roots and lists a root's open folders again when its
+	// seq moved. It is read from the cached tree without a request, so the
+	// poll costs the storage servers nothing; a root with no current cached
+	// tree (never listed, evicted, or its subscription gone silent) has none,
+	// and the panel's next listing loads or refreshes it.
 	type rootDTO struct {
-		Path     string `json:"path"`
-		Writable bool   `json:"writable"`
-		Scope    string `json:"scope"`
+		Path     string  `json:"path"`
+		Writable bool    `json:"writable"`
+		Scope    string  `json:"scope"`
+		Seq      *uint64 `json:"seq,omitempty"`
 	}
 	out := make([]rootDTO, len(roots))
 	for i, r := range roots {
 		out[i] = rootDTO{Path: r.Path, Writable: r.Writable, Scope: r.Scope}
+		var seq uint64
+		if r.AreaID != "" {
+			var ok bool
+			if seq, ok = c.fs.Seq(r.AreaID); !ok {
+				continue
+			}
+		}
+		out[i].Seq = &seq
 	}
 	writeJSON(c.w, http.StatusOK, map[string]any{"data": out})
 }

@@ -298,6 +298,12 @@ type AIServer struct {
 	// by CreateAIServer and afterwards only by SetServerUserAgentsAllowed,
 	// never by UpdateAIServer. Routing never reads it.
 	UserAgentsAllowed bool
+	// WorkloadIsolation (migration 169) is the server's isolation policy for
+	// workload containers: container (default) or vm, which forces every
+	// container on the server into a micro-VM. Written by CreateAIServer and
+	// afterwards only by SetServerWorkloadIsolation, never by UpdateAIServer.
+	// Routing never reads it.
+	WorkloadIsolation string
 	// FilesAllowed (migration 161) lets the server hold file areas (it also
 	// needs the storage role). Default false. Written by CreateAIServer and
 	// UpdateAIServer like the other booleans. Routing never reads it.

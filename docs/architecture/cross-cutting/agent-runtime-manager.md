@@ -3740,7 +3740,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) were not counted. The measurer has read the working set since [ADR-151](../09-architecture-decisions.md#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted), which counts mapped model pages. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-168-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-169-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -6631,7 +6631,8 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 `installed_verify` ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)), all six `Since: "0.34.0"`, and `workload_role` ([Workload Servers §5](workload-servers.md#5-the-agent-opt-ins-and-host-detection)), `Since: "0.35.0"`, and `workload_docker` ([Workload Containers](workload-containers.md)), `Since: "0.36.0"`, and `workload_mcp`
 ([Workload Containers §4.5](workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances)), `Since: "0.37.0"`, and `workload_agent`
 ([Workload Containers §12](workload-containers.md#12-workload-type-agent)), `Since: "0.38.0"`, and `router_boot_id`, `instance_last_stderr` and `instance_mask`
-([Workload Containers §12](workload-containers.md#12-workload-type-agent)), all three `Since: "0.39.0"`
+([Workload Containers §12](workload-containers.md#12-workload-type-agent)), all three `Since: "0.39.0"`, and
+`workload_vm` ([Workload Containers §14](workload-containers.md#14-vm-isolation)), `Since: "0.42.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -7886,6 +7887,17 @@ container logs) and the settings `workload_docker_allowed_images`,
 `workload` block gained `containers` and `host_cpu_busy_nanos`. The gateway gained migration 146; an
 agent without the feature is pushed nothing and its containers read `agent_unsupported`, so no upgrade
 order is needed ([Workload Containers](workload-containers.md)).
+
+**`0.41.1` → `0.42.0` (VM isolation) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `workload_vm` (§7, declared unconditionally, constant `sinceWorkloadVM`); the workload
+runtime gained the VM backend (`internal/wlrt/vm`, with `internal/ocipull`, `internal/vmproto`, the guest init
+`op-guest` and the guest bundle checker `internal/vmguest`) and the settings `workload_require_vm`,
+`workload_vm_dir`, `workload_vm_guest_dir`, `workload_vm_scratch_mb`, `workload_vm_overhead_mb` and
+`workload_vm_rootfs_max_mb` (file and environment only, no flag form). The QEMU probe checks what the VM runtime
+needs (the machine type and QEMU 7.2, vhost-vsock, virtiofsd, passt, the guest bundle) and finds the RHEL
+`/usr/libexec/qemu-kvm`; the sample's `workload` block gained `require_vm` and a container entry `isolation`. The
+gateway gained migration 169; it sends a VM entry only to an agent that declares the feature, so no upgrade order
+is needed ([Workload Containers §14](workload-containers.md#14-vm-isolation)).
 
 **`0.38.0` → `0.39.0` (agent workloads follow-ups) is MINOR, and one bump for the whole branch.**
 `agent.Features` gained `router_boot_id`, `instance_last_stderr` and `instance_mask` (declared unconditionally,

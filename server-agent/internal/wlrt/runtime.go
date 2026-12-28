@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wlrt/docker"
+	"op-ai-server-agent/internal/wlrt/vm"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -45,6 +47,18 @@ const (
 	ReasonNotPermitted    = "not_permitted"
 	ReasonDockerNotUsable = "docker_not_usable"
 	ReasonAgentOffline    = "agent_offline"
+	// ReasonVMRequired: a container entry where only VMs may run (the local
+	// workload_require_vm or the document's isolation policy vm).
+	ReasonVMRequired = "vm_required"
+	// ReasonVMNotEnabled: a vm entry on a runtime without a vm backend.
+	ReasonVMNotEnabled = "vm_not_enabled"
+	// ReasonVMNotUsable: an entry with volumes while the vm backend's sweep
+	// of what an earlier agent left keeps failing (a leftover VM may still
+	// write the volume); it starts once a retry succeeds.
+	ReasonVMNotUsable = "vm_not_usable"
+	// ReasonRootfsPrepareFailed: a vm entry's image could not be prepared
+	// as a VM root filesystem (reported by the vm backend).
+	ReasonRootfsPrepareFailed = "rootfs_prepare_failed"
 )
 
 // Lifecycle values of the gateway's container definition.
@@ -87,9 +101,17 @@ var (
 	// adoptRetryInterval retries the startup adoption sweep after a Docker
 	// failure.
 	adoptRetryInterval = 5 * time.Second
+	// adoptAttemptTimeout bounds how long one Docker adoption attempt may
+	// hold the vm entries with volumes undecided: past it they read
+	// docker_not_usable (adoptTimedOut) until it ends. Container entries
+	// keep waiting for the adoption, whatever it takes.
+	adoptAttemptTimeout = 2 * time.Minute
 	// statsInterval is how often running containers' CPU and memory and the
 	// host's busy CPU time are read (cpu.go).
 	statsInterval = 10 * time.Second
+	// vmCloseTimeout bounds the vm backend's stop of every instance at
+	// Close: one stop with the grace (they run in parallel) plus slack.
+	vmCloseTimeout = vm.MaxStopDuration(stopGrace) + 5*time.Second
 )
 
 // ErrNotFound: the id is not a container of the applied document.
@@ -181,8 +203,17 @@ type Options struct {
 	GatewayURL    string
 	GatewayClient *http.Client
 
+	// VM is the backend vm entries run on; nil = none (vm entries are
+	// not_permitted/vm_not_enabled). RequireVM is workload_require_vm: a
+	// container entry is not_permitted/vm_required. VMOverheadMB is
+	// workload_vm_overhead_mb, the host memory a VM needs beyond its
+	// entry's memory_mb.
+	VM           backend
+	RequireVM    bool
+	VMOverheadMB int
+
 	clock       clock                                             // tests only; default: real timers on Now
-	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: defaultHealthCheck
+	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: healthCheckVia over the runtime's dial
 	// areaMounts (tests only) replaces the mounts of an instance's areas
 	// before the mount policy checks them.
 	areaMounts func(mounts []docker.Mount) []docker.Mount
@@ -195,6 +226,10 @@ type Runtime struct {
 	o      Options
 	clk    clock
 	health func(ctx context.Context, addr, path string) bool
+	// dockerBE is o.Docker as a backend (nil when o.Docker is nil);
+	// transport reaches the instances (Transport).
+	dockerBE  backend
+	transport *http.Transport
 
 	cmds        chan func()
 	done        chan struct{}
@@ -236,19 +271,54 @@ type Runtime struct {
 	routerRetryMax time.Duration
 
 	// Owner-only state below.
-	ctrs      map[string]*ctr
-	timers    map[*tref]struct{}
-	pulled    map[string]bool // images this runtime pulled
+	ctrs   map[string]*ctr
+	timers map[*tref]struct{}
+	// pulled are the images this runtime pulled, per backend kind;
+	// imageRemovals are the image removals in flight, each closed when
+	// done (a start of that image on that backend waits for it).
+	pulled        map[pulledKey]bool
+	imageRemovals map[pulledKey]chan struct{}
+	// vmGC is the vm backend's image collection in flight (closed when it
+	// is done), nil while none runs; vmGCAgain: another one was asked for
+	// meanwhile (gcVMImages).
+	vmGC      chan struct{}
+	vmGCAgain bool
 	applied   bool
+	// adopt is the Docker backend's startup phase (adopt or remove what an
+	// earlier agent left), vmAdopt the vm backend's (sweep): each gates only
+	// the starts on its own backend.
 	adopt     adoptPhase
-	dockerErr string // reason of the last failed adoption sweep, "" when fine
+	vmAdopt   adoptPhase
+	dockerErr string // reason of the last failed Docker adoption sweep, "" when fine
 	adoptT    *tref
-	idleT     *tref
-	monitorT  *tref
-	statsT    *tref
-	retainT   *tref // the age cap of retained volumes (sweepRetained)
-	admitT    *tref
-	stopped   bool
+	// adoptAttemptT bounds the Docker adoption attempt in flight
+	// (adoptAttemptTimeout); adoptTimedOut: it outlived the bound and has
+	// not ended. vmSwept: a vm sweep succeeded; vmSweepT retries a failed
+	// one, vmSweepWarned: its failure was logged.
+	adoptAttemptT *tref
+	adoptTimedOut bool
+	vmSwept       bool
+	vmSweepT      *tref
+	vmSweepWarned bool
+	// stuckStale are the stale containers with volumes the Docker adoption
+	// could neither stop nor kill; stuckT retries them (stuckDone).
+	stuckStale []docker.ContainerSummary
+	stuckT     *tref
+	// stuckWarned are the stuck containers already logged at warn level;
+	// later retries log them at debug level.
+	stuckWarned map[string]bool
+	// foreignSweeps are the sweeps in flight of a leftover on a backend its
+	// entry no longer runs on, by entry id (startJob.foreignSweep).
+	foreignSweeps map[string]chan struct{}
+	idleT         *tref
+	monitorT      *tref
+	statsT        *tref
+	retainT       *tref // the age cap of retained volumes (sweepRetained)
+	admitT        *tref
+	stopped       bool
+
+	// isolationPolicy is the applied document's IsolationPolicy.
+	isolationPolicy string
 	// areaDirs are the instance directories below AreasDir in their grace
 	// period or being deleted (areas.go).
 	areaDirs map[string]*areaDir
@@ -282,27 +352,33 @@ func New(o Options) *Runtime {
 	if clk == nil {
 		clk = realClock{now: o.Now}
 	}
-	health := o.healthCheck
-	if health == nil {
-		health = defaultHealthCheck
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Runtime{
-		o: o, clk: clk, health: health,
+		o: o, clk: clk, health: o.healthCheck,
 		cmds:        make(chan func()),
 		done:        make(chan struct{}),
 		transitions: make(chan struct{}, 1),
 		ctx:         ctx, cancelCtx: cancel,
 		ctrs:   map[string]*ctr{},
 		timers: map[*tref]struct{}{},
-		pulled: map[string]bool{},
+		pulled: map[pulledKey]bool{},
 		logs:   newLogHub(o.Now),
+
+		imageRemovals: map[pulledKey]chan struct{}{},
+		foreignSweeps: map[string]chan struct{}{},
 
 		areaDirs:     map[string]*areaDir{},
 		closingSince: map[string]time.Time{},
 
 		routerRetryMin: routerRetryMinDelay,
 		routerRetryMax: routerRetryMaxDelay,
+	}
+	if o.Docker != nil {
+		r.dockerBE = dockerBackend{o.Docker}
+	}
+	r.transport = newInstanceTransport(r.dial)
+	if r.health == nil {
+		r.health = func(ctx context.Context, addr, path string) bool { return healthCheckVia(ctx, r.dial, addr, path) }
 	}
 	go r.run()
 	if left := leftoverAreaDirs(o.AreasDir); len(left) > 0 {
@@ -516,7 +592,9 @@ func (r *Runtime) Transitions() <-chan struct{} { return r.transitions }
 // side goroutine. Containers keep running: the next agent adopts them --
 // except those of instances with area working copies, which are stopped so
 // the copies can make their final push (closeAllAreas); the next agent
-// removes every instance at adoption anyway.
+// removes every instance at adoption anyway. VMs cannot be adopted: after
+// the final pushes the vm backend stops every instance (closer), bounded by
+// vmCloseTimeout.
 func (r *Runtime) Close() {
 	r.stopRouter()
 	r.closeOnce.Do(func() {
@@ -525,6 +603,12 @@ func (r *Runtime) Close() {
 	<-r.done
 	r.wg.Wait()
 	r.closeAllAreas()
+	if c, ok := r.vmBackend().(closer); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), vmCloseTimeout)
+		c.CloseAll(ctx)
+		cancel()
+	}
+	r.transport.CloseIdleConnections()
 }
 
 func (r *Runtime) handleClose() {
@@ -534,13 +618,14 @@ func (r *Runtime) handleClose() {
 		r.cancel(&t)
 	}
 	r.adoptT, r.idleT, r.monitorT, r.statsT, r.admitT, r.retainT = nil, nil, nil, nil, nil, nil
+	r.adoptAttemptT, r.vmSweepT, r.stuckT = nil, nil, nil
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
 		c.startupT, c.healthT, c.stableT, c.backoffT, c.sweepT = nil, nil, nil, nil, nil
 		r.failWaiters(c, ErrUnavailable{Reason: ReasonAgentOffline})
 		if c.areaSet != nil {
 			// closeAllAreas stops this container before the copies push.
-			c.areaSet.setContainer(c.dockerID)
+			c.areaSet.setContainer(r.backendOf(c), c.dockerID)
 		}
 	}
 	r.stopped = true
@@ -558,6 +643,7 @@ func (r *Runtime) sortedIDs() []string {
 // apply merges doc into the container table.
 func (r *Runtime) apply(doc Document) {
 	now := r.clk.Now()
+	r.isolationPolicy = doc.IsolationPolicy
 	seen := make(map[string]bool, len(doc.Containers))
 	for _, s := range doc.Containers {
 		if s.ID == "" || seen[s.ID] || instanceNameRe.MatchString(s.ID) {
@@ -595,9 +681,7 @@ func (r *Runtime) apply(doc Document) {
 		r.armPeriodic()
 	}
 	r.sweepRetained()
-	if r.adopt == adoptNone && r.dockerUsable() {
-		r.beginAdoption()
-	}
+	r.beginAdoption()
 	r.reconcileAll()
 }
 
@@ -616,6 +700,46 @@ func (r *Runtime) respec(c *ctr) {
 }
 
 func (r *Runtime) dockerUsable() bool { return r.o.Docker != nil && r.o.GOOS != "windows" }
+
+// dockerFailed: the Docker adoption attempt failed and c runs on Docker,
+// or c has volumes, which a stale container on Docker may still write
+// (adoptedFor). An attempt that outlived adoptAttemptTimeout
+// (adoptTimedOut) and a stale container with volumes that could not be
+// stopped (stuckStale) hold only the vm entries with volumes: a container
+// entry waits for its own adoption, and its own start sweeps its id. A vm
+// entry without volumes never waits for Docker.
+func (r *Runtime) dockerFailed(c *ctr) bool {
+	vm := c.spec.isolation() == IsolationVM
+	if r.dockerErr != "" {
+		return !vm || r.hasVolumes(c)
+	}
+	return (len(r.stuckStale) > 0 || r.adoptTimedOut) && vm && r.hasVolumes(c)
+}
+
+// vmFailed: a vm sweep of what an earlier agent left failed and no retry
+// has succeeded yet, and c has volumes, which a leftover VM may still write
+// (adoptedFor). Entries without volumes never wait for the vm sweep.
+func (r *Runtime) vmFailed(c *ctr) bool {
+	return r.vmBackend() != nil && r.vmAdopt == adoptDone && !r.vmSwept && r.hasVolumes(c)
+}
+
+// hasVolumes: c mounts volumes -- a definition's from the document, a
+// per-user instance's from its request -- or is an instance of a
+// definition with volumes.
+func (r *Runtime) hasVolumes(c *ctr) bool {
+	if len(c.spec.Volumes) > 0 || slices.ContainsFunc(c.areaSpecs, func(a InstanceArea) bool { return a.Kind == AreaKindVolume }) {
+		return true
+	}
+	p := r.ctrs[c.parent]
+	return c.parent != "" && p != nil && len(p.spec.Volumes) > 0
+}
+
+// dockerSettled: the Docker adoption succeeded, or there is no usable
+// Docker at all. A failed or timed-out attempt is not settled.
+func (r *Runtime) dockerSettled() bool { return !r.dockerUsable() || r.adopt == adoptDone }
+
+// vmSettled: a vm sweep succeeded, or there is no vm backend.
+func (r *Runtime) vmSettled() bool { return r.vmBackend() == nil || r.vmSwept }
 
 func (r *Runtime) reconcileAll() {
 	for _, id := range r.sortedIDs() {
@@ -672,12 +796,16 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonNoPort}}
 		return
 	}
-	if r.dockerErr != "" {
+	if r.dockerFailed(c) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonDockerNotUsable}}
 		return
 	}
+	if r.vmFailed(c) {
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonVMNotUsable}}
+		return
+	}
 	if c.state == StateRunning && (c.hostPort > 0 || stdio) && !c.busy {
-		w.reply <- ensureResult{addr: c.addr(), release: r.pin(c)}
+		w.reply <- ensureResult{addr: r.addrOf(c), release: r.pin(c)}
 		return
 	}
 	now := r.clk.Now()
@@ -761,7 +889,7 @@ func (r *Runtime) failWaiters(c *ctr, err error) {
 func (r *Runtime) serveWaiters(c *ctr) {
 	for _, w := range c.waiters {
 		r.cancel(&w.t)
-		w.reply <- ensureResult{addr: c.addr(), release: r.pin(c)}
+		w.reply <- ensureResult{addr: r.addrOf(c), release: r.pin(c)}
 	}
 	c.waiters = nil
 }

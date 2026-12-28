@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"mime"
 	"net"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
@@ -92,14 +93,16 @@ func (m agentManifest) find(target string) (agentBinary, bool) {
 }
 
 // agentBinariesResponse is the portal list payload: the manifest + the mesh-restriction
-// state so the frontend can pick the curl base URL.
+// state so the frontend can pick the curl base URL. Guest is the VM guest bundle
+// manifest, absent when no bundle was built (portal list only).
 type agentBinariesResponse struct {
-	AgentVersion             string        `json:"agent_version"`
-	GoVersion                string        `json:"go_version"`
-	BuiltAt                  string        `json:"built_at"`
-	Binaries                 []agentBinary `json:"binaries"`
-	NetbirdAgentDownloadOnly bool          `json:"netbird_agent_download_only"`
-	AgentDownloadBase        string        `json:"agent_download_base"`
+	AgentVersion             string         `json:"agent_version"`
+	GoVersion                string         `json:"go_version"`
+	BuiltAt                  string         `json:"built_at"`
+	Binaries                 []agentBinary  `json:"binaries"`
+	NetbirdAgentDownloadOnly bool           `json:"netbird_agent_download_only"`
+	AgentDownloadBase        string         `json:"agent_download_base"`
+	Guest                    *guestManifest `json:"guest,omitempty"`
 }
 
 // buildMeshDownloadBase returns the mesh base URL (http://<dns-or-ip>:<port>) the
@@ -219,7 +222,9 @@ func serveManifestBinaryWithCode(w http.ResponseWriter, r *http.Request, dir str
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", "attachment; filename=\""+b.Filename+"\"")
+	// FormatMediaType quotes and escapes the name (or RFC 2231-encodes it), so an
+	// odd manifest filename cannot break out of the parameter.
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": b.Filename}))
 	if b.SHA256 != "" {
 		w.Header().Set("X-Checksum-SHA256", b.SHA256)
 	}
@@ -241,7 +246,11 @@ func (s *Server) handlePortalAgentBinaries(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	downloadOnly := s.Portal != nil && s.Portal.NetbirdAgentDownloadOnly(r.Context())
-	writeJSON(w, http.StatusOK, agentBinariesPayload(m, downloadOnly, s.agentDownloadBase(r.Context(), downloadOnly)))
+	resp := agentBinariesPayload(m, downloadOnly, s.agentDownloadBase(r.Context(), downloadOnly))
+	if g, err := loadGuestManifest(s.agentBinaryDir); err == nil {
+		resp.Guest = &g
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handlePortalAgentBinaryDownload(w http.ResponseWriter, r *http.Request) {
@@ -251,12 +260,18 @@ func (s *Server) handlePortalAgentBinaryDownload(w http.ResponseWriter, r *http.
 	if _, ok := s.requireWebScope(w, r, scopeGatewayUse); !ok {
 		return
 	}
+	target := strings.TrimPrefix(r.URL.Path, "/api/portal/agent-binaries/")
+	// A guest bundle is served from guest/ by its manifest, before (and independent
+	// of) the agent manifest, so it is never looked up as an agent target.
+	if filename, ok := strings.CutPrefix(target, guestBundlePrefix); ok {
+		s.serveGuestBundle(w, r, filename)
+		return
+	}
 	m, err := loadAgentManifest(s.agentBinaryDir)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, apierror.Response(codeAgentBinariesUnavailable, msgNoAgentBinariesAvailable, ""))
 		return
 	}
-	target := strings.TrimPrefix(r.URL.Path, "/api/portal/agent-binaries/")
 	s.serveAgentBinary(w, r, m, target)
 }
 
@@ -808,6 +823,37 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // deleted. File or environment only (OP_AGENT_WORKLOAD_AREA_GRACE_SECONDS),
   // no flag. Default 3600; 0 deletes them as soon as the instance is gone.
   "workload_area_grace_seconds": 3600,
+
+  // Containers only run inside a VM: with it a Docker container is refused
+  // (vm_required) unless the VM isolation kind runs it. File or environment
+  // only (OP_AGENT_WORKLOAD_REQUIRE_VM), no flag. Default false.
+  "workload_require_vm": false,
+
+  // Directory of the VM isolation state (rootfs images, blobs, per-instance
+  // run dirs). Absolute, at most 64 bytes, and checked only with
+  // workload_allow_qemu. File or environment only (OP_AGENT_WORKLOAD_VM_DIR),
+  // no flag. Empty (the default) means a "vm" directory next to the runtime
+  // cache file.
+  "workload_vm_dir": "",
+
+  // Directory the VM guest bundle (kernel, initramfs, op-guest) is installed
+  // into. File or environment only (OP_AGENT_WORKLOAD_VM_GUEST_DIR), no flag.
+  // Default /usr/lib/op-ai-server-agent/guest; empty means that default.
+  "workload_vm_guest_dir": "/usr/lib/op-ai-server-agent/guest",
+
+  // Size cap in MiB of each VM's writable overlay (a tmpfs inside the guest).
+  // File or environment only (OP_AGENT_WORKLOAD_VM_SCRATCH_MB), no flag.
+  // Default 512, minimum 16.
+  "workload_vm_scratch_mb": 512,
+
+  // Host memory in MiB that admission counts per VM on top of the container's
+  // memory_mb. File or environment only (OP_AGENT_WORKLOAD_VM_OVERHEAD_MB),
+  // no flag. Default 96; 0 counts nothing extra.
+  "workload_vm_overhead_mb": 96,
+
+  // Size cap in MiB of one built rootfs image. File or environment only
+  // (OP_AGENT_WORKLOAD_VM_ROOTFS_MAX_MB), no flag. Default 8192, minimum 64.
+  "workload_vm_rootfs_max_mb": 8192,
 
   // Bind host of the storage-server listener. File or environment only
   // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent

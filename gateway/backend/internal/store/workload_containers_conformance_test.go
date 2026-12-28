@@ -20,6 +20,7 @@ func workloadContainerFixture(id, slug, serverID string, now time.Time) routing.
 		MemoryMB: 512, CPUMillis: &cpu, Mode: routing.WorkloadModeOnDemand, AdminState: routing.WorkloadAdminForceStopped,
 		IdleTimeoutSeconds: 600, StartupTimeoutSeconds: 90, RegistryAuth: "enc:registry",
 		CreatedBy: "usr_a", CreatedAt: now, UpdatedAt: now, WorkloadType: routing.WorkloadTypeMcp,
+		Isolation: routing.WorkloadIsolationVM,
 		Volumes: []routing.WorkloadVolume{
 			{Name: "data", MountPath: "/var/lib/data", Pause: true, PreSnapshot: []string{"pg_dump", "-f", "/var/lib/data/dump.sql"}, SyncIntervalSeconds: 60},
 			{Name: "cache", MountPath: "/srv/cache", SyncIntervalSeconds: 300},
@@ -289,6 +290,40 @@ func TestConformanceSetServerWorkloadRouter(t *testing.T) {
 		}
 		if err := s.SetServerWorkloadRouter(ctx, "srv_nope", 8790, "enc:x"); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("unknown server = %v, want ErrNotFound", err)
+		}
+	})
+}
+
+// TestWorkloadContainerIsolationRoundTrip pins the definition's isolation
+// across create and update: "vm" reads back "vm", the update to "container"
+// reads back "container", and an unset one is stored as container.
+func TestWorkloadContainerIsolationRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		seedWorkloadServer(ctx, t, s, "srv_iso", now)
+		c := workloadContainerFixture("wc_iso", "iso", "srv_iso", now)
+		c.Isolation = routing.WorkloadIsolationVM
+		if err := s.CreateWorkloadContainer(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.WorkloadContainer(ctx, "wc_iso"); err != nil || got.Isolation != "vm" {
+			t.Fatalf("created isolation = %q, %v; want vm", got.Isolation, err)
+		}
+		c.Isolation = routing.WorkloadIsolationContainer
+		if err := s.UpdateWorkloadContainer(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.WorkloadContainer(ctx, "wc_iso"); err != nil || got.Isolation != "container" {
+			t.Fatalf("updated isolation = %q, %v; want container", got.Isolation, err)
+		}
+		unset := workloadContainerFixture("wc_unset", "unset", "srv_iso", now)
+		unset.Isolation = ""
+		if err := s.CreateWorkloadContainer(ctx, unset); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.WorkloadContainer(ctx, "wc_unset"); err != nil || got.Isolation != "container" {
+			t.Fatalf("unset isolation = %q, %v; want container", got.Isolation, err)
 		}
 	})
 }

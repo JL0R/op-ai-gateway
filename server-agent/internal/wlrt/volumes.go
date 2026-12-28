@@ -592,20 +592,20 @@ func (r *Runtime) runVolume(ia *instanceAreas, i int) {
 // that cannot be unpaused is stopped (volume_unpause_failed) instead of
 // being left frozen.
 func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) {
-	v, cp, id := ia.vol(i), ia.copies[i], ia.container()
+	d, id := ia.containerOn()
+	v, cp := ia.vol(i), ia.copies[i]
 	if id == "" || ia.isStopped() || ia.volumeLeaseLost() {
 		return
 	}
-	d := r.o.Docker
 	// A container an earlier cycle could not thaw is thawed first (an
 	// unpause of a running container is no error).
-	if v.pause && !r.unpauseVolume(id, ia.iid) {
+	if v.pause && !unpauseVolume(d, id, ia.iid) {
 		r.volumeUnpauseFailed(ia, v)
 		return
 	}
 	problem := ""
 	if len(v.pre) > 0 {
-		if problem = r.preSnapshot(ctx, ia, v, id); ctx.Err() != nil {
+		if problem = preSnapshot(ctx, d, ia, v, id); ctx.Err() != nil {
 			return
 		}
 	}
@@ -620,7 +620,7 @@ func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) 
 		}
 	}
 	err := v.stage()
-	if paused && !r.unpauseVolume(id, ia.iid) {
+	if paused && !unpauseVolume(d, id, ia.iid) {
 		r.volumeUnpauseFailed(ia, v)
 		return
 	}
@@ -640,7 +640,7 @@ func (r *Runtime) volumeSnapshot(ctx context.Context, ia *instanceAreas, i int) 
 // pauseForSnapshot pauses container id for v's snapshot: paused reports
 // that it is paused; ok is false when ctx ended. A container that could not
 // be paused is logged, and the snapshot goes on torn.
-func pauseForSnapshot(ctx context.Context, d dockerAPI, ia *instanceAreas, v *volumeCopy, id string) (paused, ok bool) {
+func pauseForSnapshot(ctx context.Context, d backend, ia *instanceAreas, v *volumeCopy, id string) (paused, ok bool) {
 	if err := d.Pause(ctx, id); err != nil {
 		if ctx.Err() != nil {
 			return false, false
@@ -683,14 +683,13 @@ func pushVolumeSnapshot(ctx context.Context, ia *instanceAreas, v *volumeCopy, c
 	v.markDue = false
 }
 
-// preSnapshot runs v's pre_snapshot command in container id, bounded by
+// preSnapshot runs v's pre_snapshot command in container id on d, bounded by
 // the shorter of volumePreSnapshotTimeout and the interval, and answers the
 // problem to report ("" when it ran and exited 0). A command that outlived
 // its bound keeps running in the container (an exec cannot be stopped): it
 // is remembered, and no new one starts while it still runs, so hung
 // commands never pile up.
-func (r *Runtime) preSnapshot(ctx context.Context, ia *instanceAreas, v *volumeCopy, id string) string {
-	d := r.o.Docker
+func preSnapshot(ctx context.Context, d backend, ia *instanceAreas, v *volumeCopy, id string) string {
 	if v.preExec != "" {
 		// Not knowing counts as running: never a second command next to
 		// one that may still run.
@@ -721,13 +720,13 @@ func (r *Runtime) preSnapshot(ctx context.Context, ia *instanceAreas, v *volumeC
 	return ""
 }
 
-// unpauseVolume thaws container id, retrying a failed unpause a few times;
+// unpauseVolume thaws container id on d, retrying a failed unpause a few times;
 // false when it stayed paused. An unpause of a container that is not paused
 // succeeds.
-func (r *Runtime) unpauseVolume(id, iid string) bool {
+func unpauseVolume(d backend, id, iid string) bool {
 	for try := range volumeUnpauseTries {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := r.o.Docker.Unpause(ctx, id)
+		err := d.Unpause(ctx, id)
 		cancel()
 		if err == nil || docker.ReasonOf(err) == docker.ReasonNotFound {
 			return true

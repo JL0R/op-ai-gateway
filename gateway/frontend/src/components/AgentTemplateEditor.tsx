@@ -10,12 +10,14 @@ import type {
   AgentTemplate,
   AgentTemplateRequest,
   PortalServer,
+  WorkloadIsolation,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { Field } from './shared/Field';
 import { SelectField } from './shared/SelectField';
 import { formatPortalError } from './shared/format';
+import { vmVcpus } from './shared/workloadContainerLabels';
 import {
   WorkloadEnvRows,
   duplicateEnvNames,
@@ -58,8 +60,11 @@ function lines(text: string): string[] {
     .filter((l) => l !== '');
 }
 
-function dockerEnabled(server: PortalServer): boolean {
-  return (server.workload?.kinds ?? []).some((k) => k.kind === 'docker' && k.enabled);
+// A workload server can run a template when its Docker or its VM kind is enabled.
+function runsDefinitions(server: PortalServer): boolean {
+  return (server.workload?.kinds ?? []).some(
+    (k) => (k.kind === 'docker' || k.kind === 'vm') && k.enabled,
+  );
 }
 
 // Whether the draft changes a field of the container's spec hash (the gateway's
@@ -75,6 +80,7 @@ export function containerSpecChanged(
     env: Record<string, string>;
     memoryMb: number;
     cpuMillis: number | null;
+    isolation?: WorkloadIsolation;
   },
 ): boolean {
   const c = template.container;
@@ -88,7 +94,8 @@ export function containerSpecChanged(
     JSON.stringify(draft.args) !== JSON.stringify(c.args) ||
     sorted(draft.env) !== sorted(c.env) ||
     draft.memoryMb !== c.memory_mb ||
-    draft.cpuMillis !== c.cpu_millis
+    draft.cpuMillis !== c.cpu_millis ||
+    (draft.isolation !== undefined && draft.isolation !== c.isolation)
   );
 }
 
@@ -201,6 +208,7 @@ export function AgentTemplateEditor({
   const [env, setEnv] = useState<EnvRow[]>(() => envRowsFromMap(c?.env));
   const [memory, setMemory] = useState(String(c?.memory_mb ?? DEFAULT_MEMORY_MB));
   const [cpu, setCpu] = useState(c?.cpu_millis == null ? '' : String(c.cpu_millis));
+  const [isolation, setIsolation] = useState<WorkloadIsolation>(c?.isolation ?? 'container');
   const [startup, setStartup] = useState(
     String(c?.startup_timeout_seconds ?? DEFAULT_STARTUP_SECONDS),
   );
@@ -233,11 +241,13 @@ export function AgentTemplateEditor({
     let live = true;
     const load: Promise<AgentServerRef[]> = personal
       ? api.myAgentServers()
-      : api
-          .listWorkloadServers()
-          .then((r) =>
-            r.data.filter(dockerEnabled).map((s: PortalServer) => ({ id: s.id, name: s.name })),
-          );
+      : api.listWorkloadServers().then((r) =>
+          r.data.filter(runsDefinitions).map((s: PortalServer) => ({
+            id: s.id,
+            name: s.name,
+            isolation_policy: s.workload?.isolation_policy,
+          })),
+        );
     load.then(
       (list) => {
         if (live) setServers(list);
@@ -254,6 +264,9 @@ export function AgentTemplateEditor({
   }, [api, t, personal]);
 
   const serverOptions = serverOptionsWith(servers, c);
+  // A vm-only server runs every template in a VM: the select is fixed to VM.
+  const vmOnly = serverOptions.find((s) => s.id === serverId)?.isolation_policy === 'vm';
+  const shownIsolation: WorkloadIsolation = vmOnly ? 'vm' : isolation;
   const noServers = servers !== null && serverOptions.length === 0;
   const registryStored = Boolean(c?.registry_auth_set) && !registryCleared;
   const registryPartial =
@@ -315,6 +328,7 @@ export function AgentTemplateEditor({
       memory_mb: Number(memory),
       cpu_millis: optionalNumber(cpu),
       startup_timeout_seconds: Number(startup),
+      isolation,
     };
     const registryAuth = registryAuthField(registryCleared, registryUser, registryToken);
     if (registryAuth !== undefined) out.registry_auth = registryAuth;
@@ -353,6 +367,7 @@ export function AgentTemplateEditor({
         env: b.env,
         memoryMb: b.memory_mb,
         cpuMillis: b.cpu_millis,
+        isolation: b.isolation,
       })
     ) {
       setConfirming(true);
@@ -462,6 +477,30 @@ export function AgentTemplateEditor({
           onChange={(e) => setStartup(e.target.value)}
           inputProps={{ min: 0, max: 3600, step: 1 }}
         />
+      </Box>
+      <Box>
+        <SelectField
+          id="agent-isolation"
+          label={t.workloadContainerIsolationLabel}
+          value={shownIsolation}
+          onChange={(e) => setIsolation(e.target.value === 'vm' ? 'vm' : 'container')}
+          disabled={vmOnly}
+          helperText={
+            vmOnly ? t.workloadContainerIsolationVmOnlyHint : t.workloadContainerIsolationHelp
+          }
+          fullWidth
+        >
+          <option value="container">{t.workloadContainerIsolationContainer}</option>
+          <option value="vm">{t.workloadContainerIsolationVm}</option>
+        </SelectField>
+        {(shownIsolation === 'vm' || c?.effective_isolation === 'vm') && (
+          <FormHelperText data-testid="agent-vcpus">
+            {t.workloadContainerVcpus(vmVcpus(optionalNumber(cpu)))}
+          </FormHelperText>
+        )}
+        {!vmOnly && c?.effective_isolation === 'vm' && isolation === 'container' && (
+          <FormHelperText>{t.workloadContainerIsolationVmOnlyHint}</FormHelperText>
+        )}
       </Box>
       <Box sx={{ display: 'grid', gap: 1 }}>
         <Box sx={{ fontWeight: 600 }}>

@@ -2,13 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
 	"op-ai-server-agent/internal/agent"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/vmguest"
 	"op-ai-server-agent/internal/wlrt"
+	"op-ai-server-agent/internal/workload"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,7 +30,7 @@ func (r *recordingHostInfo) SetHostInfo(hi runtimectl.HostInfo) {
 func TestNewWorkloadRuntimeTeesHostInfo(t *testing.T) {
 	next := &recordingHostInfo{}
 	deps := agent.Deps{HostInfo: next}
-	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &deps, "windows", nil)
+	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &deps, "windows", nil, nil, nil)
 	defer rt.Close()
 	deps.HostInfo.SetHostInfo(runtimectl.HostInfo{MemAvailableMB: 4096})
 	if len(next.got) != 1 || next.got[0] != 4096 {
@@ -80,7 +83,7 @@ func TestWorkloadRouterApplierLeavesTheStoragePortToStorage(t *testing.T) {
 	storagePort := storageLn.Addr().(*net.TCPAddr).Port
 	logs := captureWarnLogs(t)
 
-	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil)
+	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil, nil, nil)
 	defer rt.Close()
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	a := &workloadRouterApplier{Runtime: rt, host: "127.0.0.1", storagePort: storagePort, now: func() time.Time { return now }}
@@ -158,12 +161,106 @@ func TestWorkloadRouterApplierLeavesTheStoragePortToStorage(t *testing.T) {
 }
 
 func TestNewWorkloadRouterApplierKnowsTheStoragePort(t *testing.T) {
-	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil)
+	rt := newWorkloadRuntime(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil, nil, nil)
 	defer rt.Close()
 	if a := newWorkloadRouterApplier(config.Config{StorageListenPort: 8700}, rt); a.storagePort != 0 {
 		t.Fatalf("storage not configured: storagePort = %d, want 0", a.storagePort)
 	}
 	if a := newWorkloadRouterApplier(config.Config{StorageModelsDir: "/srv/models", StorageListenPort: 8700}, rt); a.storagePort != 8700 {
 		t.Fatalf("storage configured: storagePort = %d, want 8700", a.storagePort)
+	}
+}
+
+func TestNewWorkloadRuntimeNoDockerClientWithoutOptIn(t *testing.T) {
+	qemuOnly := config.Config{WorkloadAllowQEMU: true, WorkloadRequireVM: true, WorkloadVMOverheadMB: 77, WorkloadVMDir: t.TempDir()}
+	o := workloadRuntimeOptions(qemuOnly, &agent.Deps{}, "linux", nil, nil, nil)
+	if o.Docker != nil {
+		t.Fatal("allow_qemu only built a Docker client")
+	}
+	if !o.RequireVM || o.VMOverheadMB != 77 {
+		t.Fatalf("RequireVM/VMOverheadMB = %v/%d, want true/77", o.RequireVM, o.VMOverheadMB)
+	}
+	if o := workloadRuntimeOptions(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "linux", nil, nil, nil); o.Docker == nil {
+		t.Fatal("allow_docker on linux built no Docker client")
+	}
+	if o := workloadRuntimeOptions(config.Config{WorkloadAllowDocker: true}, &agent.Deps{}, "windows", nil, nil, nil); o.Docker != nil {
+		t.Fatal("allow_docker on windows built a Docker client")
+	}
+}
+
+func TestNewWorkloadRuntimeBuildsVMBackendOnLinux(t *testing.T) {
+	cfg := config.Config{WorkloadAllowQEMU: true, WorkloadVMDir: t.TempDir(), WorkloadVMScratchMB: 512, WorkloadVMRootfsMaxMB: 8192}
+	prober := workload.New(workload.Options{AllowQEMU: true, GOOS: "darwin", GOARCH: "amd64"})
+	o := workloadRuntimeOptions(cfg, &agent.Deps{}, "linux", nil, prober, nil)
+	if o.VM == nil {
+		t.Fatal("allow_qemu on linux built no vm backend")
+	}
+	if k := o.VM.Kind(); k != wlrt.IsolationVM {
+		t.Fatalf("vm backend kind %q, want vm", k)
+	}
+	// The backend's Usable is the probe's vm kind reason (this probe runs
+	// as on a non-Linux host).
+	if got := o.VM.Usable(); got != workload.ReasonUnsupportedOS {
+		t.Fatalf("Usable = %q, want the probe's %q", got, workload.ReasonUnsupportedOS)
+	}
+	if o := workloadRuntimeOptions(cfg, &agent.Deps{}, "darwin", nil, prober, nil); o.VM != nil {
+		t.Fatal("allow_qemu on darwin built a vm backend")
+	}
+	if o := workloadRuntimeOptions(config.Config{WorkloadAllowDocker: true, WorkloadVMDir: t.TempDir()}, &agent.Deps{}, "linux", nil, prober, nil); o.VM != nil {
+		t.Fatal("a vm backend without the allow_qemu opt-in")
+	}
+	// Without a prober the vm kind is not allowed.
+	tools, reason := hostFromProber(nil, nil)(context.Background())
+	if reason != workload.ReasonNotAllowed || tools.QEMU != "" {
+		t.Fatalf("hostFromProber(nil, nil) = %+v, %q", tools, reason)
+	}
+}
+
+// fakeBundle is a guest bundle check with a fixed answer.
+type fakeBundle struct {
+	b      vmguest.Bundle
+	reason string
+}
+
+func (f fakeBundle) Check() (vmguest.Bundle, string) { return f.b, f.reason }
+
+func TestHostFromProberAddsBundlePaths(t *testing.T) {
+	prober := workload.New(workload.Options{AllowQEMU: true, GOOS: "darwin", GOARCH: "amd64"})
+	ok := fakeBundle{b: vmguest.Bundle{Kernel: "/g/vmlinuz", Initramfs: "/g/initramfs"}}
+	tools, _ := hostFrom(prober.VMHost, ok)(context.Background())
+	if tools.Kernel != "/g/vmlinuz" || tools.Initramfs != "/g/initramfs" {
+		t.Fatalf("tools %+v, want the bundle paths", tools)
+	}
+
+	// A missing bundle gives no paths; its reason on an otherwise usable
+	// host is TestHostFromBundleBrokenAfterProbe's, and the probe's own
+	// guest check order is pinned in the workload package.
+	missing := vmguest.NewChecker(t.TempDir(), "0.42.0", "amd64")
+	tools, _ = hostFromProber(prober, missing)(context.Background())
+	if tools.Kernel != "" || tools.Initramfs != "" {
+		t.Fatalf("missing bundle: tools %+v, want no paths", tools)
+	}
+}
+
+// TestHostFromBundleBrokenAfterProbe pins that a guest bundle that breaks
+// after the last (cached) probe reads the checker's reason, not a usable host
+// without a kernel.
+func TestHostFromBundleBrokenAfterProbe(t *testing.T) {
+	usable := func(context.Context) (workload.VMHost, string) {
+		return workload.VMHost{QEMU: "/usr/bin/qemu-system-x86_64"}, ""
+	}
+	missing := vmguest.NewChecker(t.TempDir(), "0.42.0", "amd64")
+	tools, reason := hostFrom(usable, missing)(context.Background())
+	if reason != workload.ReasonGuestMissing || tools.Kernel != "" {
+		t.Fatalf("broken bundle: tools %+v, reason %q; want guest_missing", tools, reason)
+	}
+	tools, reason = hostFrom(usable, (*vmguest.Checker)(nil))(context.Background())
+	if reason != workload.ReasonGuestMissing || tools.Kernel != "" {
+		t.Fatalf("nil checker: tools %+v, reason %q; want guest_missing", tools, reason)
+	}
+	// The probe's own reason wins when it has one.
+	unusable := func(context.Context) (workload.VMHost, string) { return workload.VMHost{}, workload.ReasonKVMMissing }
+	if _, reason := hostFrom(unusable, missing)(context.Background()); reason != workload.ReasonKVMMissing {
+		t.Fatalf("reason %q, want the probe's kvm_missing", reason)
 	}
 }

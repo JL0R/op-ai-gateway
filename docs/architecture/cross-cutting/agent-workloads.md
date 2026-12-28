@@ -114,7 +114,12 @@ the right or on a server without the opt-in is `403 agents.own_not_allowed`; a p
 resource group is `400 agents.personal_not_linkable`.
 
 The template carries the container fields (server, image pinned by digest, args, env, memory, CPU, startup
-timeout, registry credential). `OP_*` env names are reserved for the gateway on an agent definition
+timeout, registry credential, and the `isolation`, `container` or `vm`, with the `effective_isolation` in the
+answer). On a server whose isolation policy is `vm only` every session runs in a VM, the personal templates'
+included, whatever the template says; the portal then locks the choice to VM with a hint
+([Workload Containers §14.1](workload-containers.md#141-the-isolation-setting-and-the-effective-isolation)).
+A change of the effective isolation, by the template or by the server's policy, drops the definition's live
+sessions like any other change that recreates its instances. `OP_*` env names are reserved for the gateway on an agent definition
 (`container.env_invalid`). The definition's own idle timeout follows the template's, so the instance idle
 clock that runs while no relay is open matches the session's.
 
@@ -444,6 +449,12 @@ directly can forge `X-Forwarded-For`. It **fails closed after a gateway restart*
 stream reconnects (the address set is in memory). The switch exists for setups whose containers leave through
 another address than their ServerAgent (NAT, separate egress); the portal warns when it is off.
 
+A session that runs **in a VM** leaves through the VM's passt, as a connection of the host, so its address is
+the host's as for a container. The guest has **IPv4 only**
+([Workload Containers §14.7](workload-containers.md#147-networking)): when the ServerAgent reaches the gateway
+over IPv6 but the VM's requests arrive over IPv4, their address is not in the set and the run token is refused;
+let the ServerAgent connect over IPv4 too, or turn the binding off for that template.
+
 ## 7. MCP approval under a run token
 
 The portal chat enforces a server's `approval: required` in its own tool loop; an agent calls `/mcp`
@@ -649,6 +660,12 @@ Agent version **0.41.0** adds two features, both declared only when `workload_ar
 Windows: **`area_sync`** (capabilities-template value 16, bit 4: the router reads `X-OP-Instance-Areas`) and **`workload_volumes`** (value 32, bit 5, which also needs the value-16 areas directory;
 [Workload Containers §13](workload-containers.md#13-persistent-volumes)). `workload_volumes` is also withheld
 when the agent runs without root or `CAP_CHOWN`, `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER`.
+
+Agent version **0.42.0** adds **`workload_vm`**, declared unconditionally: the runtime runs entries the
+document marks `isolation: "vm"` in microVMs ([Workload Containers §14](workload-containers.md#14-vm-isolation)).
+An agent definition runs there unchanged: the stdio relay, the instance stop, the stderr tail, the mask, the area
+working copies and the state area work over the VM's vsock and virtiofs shares instead of Docker's attach and
+bind mounts.
 
 ### 10.1 Area working copies
 

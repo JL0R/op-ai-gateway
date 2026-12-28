@@ -43,6 +43,36 @@ func NormalizeWorkloadType(t string) string {
 	return t
 }
 
+// Workload isolation: how a container definition is run on its server.
+// container is the default Docker container; vm runs the image inside a
+// micro-VM (spec #510). The same two values are the server's policy.
+const (
+	WorkloadIsolationContainer = "container"
+	WorkloadIsolationVM        = "vm"
+)
+
+// ValidWorkloadIsolation reports whether s is one of the two isolation values.
+func ValidWorkloadIsolation(s string) bool {
+	return s == WorkloadIsolationContainer || s == WorkloadIsolationVM
+}
+
+// NormalizeWorkloadIsolation is the stored isolation: an unset one is container.
+func NormalizeWorkloadIsolation(s string) string {
+	if s == "" {
+		return WorkloadIsolationContainer
+	}
+	return s
+}
+
+// EffectiveWorkloadIsolation is the isolation a container runs with: vm if
+// either the definition or the server's policy asks for it.
+func EffectiveWorkloadIsolation(c WorkloadContainer, srv AIServer) string {
+	if c.Isolation == WorkloadIsolationVM || srv.WorkloadIsolation == WorkloadIsolationVM {
+		return WorkloadIsolationVM
+	}
+	return WorkloadIsolationContainer
+}
+
 // WorkloadContainer is one Docker container definition on a workload server.
 // Image carries a sha256 digest. Port is nil for a container without a URL.
 // RegistryAuth is sealed (enc:); the plaintext never reaches the store.
@@ -64,6 +94,8 @@ type WorkloadContainer struct {
 	StartupTimeoutSeconds int
 	RegistryAuth          string
 	WorkloadType          string
+	// Isolation (migration 169) is container or vm; unset reads as container.
+	Isolation string
 	// Volumes are the container's persistent volumes (exclusive file
 	// areas, spec §6.6); never nil once read from a store.
 	Volumes   []WorkloadVolume
@@ -161,6 +193,10 @@ type WorkloadContainerStore interface {
 	// opt-in (the only writer besides CreateAIServer). An unknown server is
 	// ErrNotFound.
 	SetServerUserAgentsAllowed(ctx context.Context, serverID string, allowed bool) error
+	// SetServerWorkloadIsolation writes the server's workload_isolation
+	// policy (the only writer besides CreateAIServer). An unknown server is
+	// ErrNotFound.
+	SetServerWorkloadIsolation(ctx context.Context, serverID, isolation string) error
 }
 
 // DefaultWorkloadRouterPort is the port of the agent's container router when
