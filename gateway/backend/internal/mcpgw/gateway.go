@@ -252,7 +252,7 @@ func (g *Gateway) approve(ctx, request context.Context, p Principal, e entry, ar
 		return ""
 	}
 	needed := ToolApproval(e.srv, e.tool, mcpconf.ApprovalOf(e.srv.Kind, e.srv.Settings)) == mcpconf.ApprovalRequired
-	if policy := mcpconf.SaveToOf(e.srv.Kind, e.srv.Settings); !needed && policy != "" && hasSaveTo(args) {
+	if policy := mcpconf.SaveToOf(e.srv.Kind, e.srv.Settings); !needed && SavesFile(e.srv, args) {
 		// Only a call that saves pays for reading the effective set.
 		needed = SaveToApproval(args, policy, g.filesWriteTools(ctx, p)) == mcpconf.ApprovalRequired
 	}

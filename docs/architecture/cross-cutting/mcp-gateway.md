@@ -217,10 +217,13 @@ These are deliberate design decisions; keep them when simplifying.
 
   Either way a save goes through `files.Create`, the write tool's own path for a new file: the same roots
   (with the call's chat), the same refusals (`files.read_only`, `files.invalid_path`, `files.not_found`, a
-  root without an area gets one), the writer named as the files tools name it, and **never an overwrite**:
-  an existing path is `files.exists` (checked first and again by the area write's empty base version). A
-  save writes at most the chat blob cap (20 MiB, `files.too_large`). The portal editor shows the setting for
-  the web search and images kinds.
+  root without an area gets one), the path taken as given, the writer named as the files tools name it,
+  and **never an overwrite**: an existing path is `files.exists`, and the area write carries an empty base
+  version, so a file that appears at the path between that check and the commit stays as it is while the
+  save is stored as a conflict copy next to it (the save answers the copy's path). A save writes at most the
+  chat blob cap (20 MiB, `files.too_large`). The grant is checked for the call's principal (in a chat, the
+  run's principal, a run-as token when one is set), as the files server's own calls are. The portal editor
+  shows the setting for the web search and images kinds.
 - **Managing built-in instances** (create, edit, delete, enable or disable, link into resource
   groups) needs the **admin scope** (`requireMcpAdmin`; `403 portal.principal_forbidden`). Container
   servers are managed with the workload right on their workload server, as container definitions are
@@ -1281,7 +1284,11 @@ model.
   files server among the run's tools needs it (`mcpgw.SaveToApproval`; `required` if one of several
   does). With no files server among the run's tools (none granted, or none selected in the chat) it is
   `required`: a save never runs unasked because the files rules could not be judged; the save itself
-  checks the grant. `area_rights` adds no approval. The chat's always-allow covers it like any call.
+  checks the grant. `area_rights` adds no approval. Whether a call saves is decided as the tools decode
+  their arguments (a `save_to` key in any case, the last of several winning), so the check and the tool
+  never disagree. The chat's always-allow (`tools_always_allow`, per chat or per project member) is not
+  remembered per tool: it lets every call of the chat run unasked, a files `write` as much as a save, so a
+  save under it is what a files write under it is.
 - **Waiting is not a run.** A round with such calls first runs its `auto` calls, then stores the round
   with `pending_approval: [ids]`, and the run ends with the terminal status `awaiting_approval` (also
   the message status). The run slot and the per-user count are released; the chat's
@@ -1605,7 +1612,10 @@ An agent reaches `/mcp` with its **run token** (`opagt_…`, [Agent Workloads §
 - **Approval.** A `tools/call` under a run token to a server whose effective `approval` is `required`, or a
   call that saves into the file area under the files rules while a files server's `write` needs approval (as in
   the chat, [§16.3](#163-approval); judged against the parent's effective files servers, `required` when there
-  is none or the set cannot be read), does not run at once. `/mcp` asks the session hub, which raises a gateway permission request in the session (portal
+  is none or the set cannot be read), does not run at once. A call that saves (`mcpgw.SavesFile`) is asked as
+  its own kind of call: its card's title ends in `(save_to)` and its allow always is remembered apart from the
+  tool's plain calls, so allowing a tool's plain calls always never lets its saves run unasked, and allowing
+  its saves always covers that tool's later saves only. `/mcp` asks the session hub, which raises a gateway permission request in the session (portal
   card and `session/request_permission` to external frontends, first answer wins; options allow once, allow
   always for this server and tool for the rest of the session, reject once). The tool arguments shown are
   limited to 16 KiB. Outcomes: allowed runs the call; rejected, `approval: auto_reject` on the template, or a

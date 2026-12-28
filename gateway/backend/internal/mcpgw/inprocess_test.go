@@ -361,9 +361,32 @@ func TestSaveToApproval(t *testing.T) {
 		"unknown policy":           {saving, "bogus", []NamedTool{filesWrite(mcpconf.ApprovalAuto)}, mcpconf.ApprovalAuto},
 		"area rights":              {saving, mcpconf.SaveToAreaRights, []NamedTool{filesWrite(mcpconf.ApprovalRequired)}, mcpconf.ApprovalAuto},
 		"save_to not a string":     {`{"save_to":5}`, mcpconf.SaveToFilesRules, nil, mcpconf.ApprovalRequired},
+		// The tools decode their arguments into a struct: keys match without case, the last wins.
+		"upper-case key":        {`{"SAVE_TO":"/me/x"}`, mcpconf.SaveToFilesRules, nil, mcpconf.ApprovalRequired},
+		"empty then other case": {`{"save_to":"","Save_To":"/me/x"}`, mcpconf.SaveToFilesRules, nil, mcpconf.ApprovalRequired},
+		"other case then empty": {`{"Save_To":"/me/x","save_to":""}`, mcpconf.SaveToFilesRules, nil, ""},
 	} {
 		if got := SaveToApproval(json.RawMessage(c.args), c.policy, c.tools); got != c.want {
 			t.Errorf("%s: SaveToApproval = %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+func TestSavesFile(t *testing.T) {
+	img := routing.McpServer{Kind: mcpconf.KindImages}
+	box := routing.McpServer{Kind: mcpconf.KindContainer}
+	for _, c := range []struct {
+		srv  routing.McpServer
+		args string
+		want bool
+	}{
+		{img, `{"save_to":"/me/x"}`, true},
+		{img, `{"SAVE_TO":"/me/x"}`, true},
+		{img, `{"prompt":"x"}`, false},
+		{box, `{"save_to":"/me/x"}`, false}, // a container tool's own argument
+	} {
+		if got := SavesFile(c.srv, json.RawMessage(c.args)); got != c.want {
+			t.Errorf("SavesFile(%s, %s) = %v, want %v", c.srv.Kind, c.args, got, c.want)
 		}
 	}
 }

@@ -15,8 +15,11 @@ import (
 // chatID ("" outside a chat), the root must be writable (a root without an
 // area gets one), an existing path is files.exists and the entry names the
 // writer as the tools name it. It never overwrites: the area write carries an
-// empty base version, so a file that appears meanwhile is files.exists too.
-// It returns the path written, as the tools show it. The save_to of the tools
+// empty base version, so when a file appears at p between the check and the
+// commit, the area client stores the bytes as a conflict copy next to it
+// (areas.WriteResult.ConflictPath) and the other file stays as it is. It
+// returns the path written, as the tools show it: p, or the conflict copy's
+// path when the write lost such a race. The save_to of the tools
 // that produce a file goes through it, so a save is refused exactly as a
 // write is; ToolErrorOf turns a refusal into the tools' answer.
 func Create(ctx context.Context, b Backend, caller mcpgw.Principal, chatID, p string, r io.Reader) (string, error) {

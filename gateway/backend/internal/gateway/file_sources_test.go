@@ -311,7 +311,7 @@ func TestSaveIntoReadOnlyRoot(t *testing.T) {
 	r, _, fs, _ := saveEnv(saveFilesServer)
 	ctx := context.Background()
 	tools := files.New(r.files)
-	for _, ref := range []string{"/shared/x.png", "/other/x.png", "/me", "me/x.png", "/me/../x.png"} {
+	for _, ref := range []string{"/shared/x.png", "/other/x.png", "/me", "me/x.png", "/me/../x.png", " /me/x.png"} {
 		_, err := r.Save(ctx, fileUser, mcpconf.SaveToAreaRights, ref, saveFile)
 		res := fileCall(t, tools, fileUser, ctx, "write", map[string]any{"path": ref, "content": "x"})
 		if code := fileErrCode(err); code == "" || code != res.ErrorCode {

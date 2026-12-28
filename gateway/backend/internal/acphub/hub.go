@@ -165,6 +165,11 @@ type GatewayPermission struct {
 	ServerSlug string
 	Tool       string
 	Arguments  json.RawMessage
+	// Saves marks a call that saves into the file area (mcpgw.SavesFile). Its
+	// allow_always is remembered apart from the tool's plain calls: an allow
+	// of the plain calls never covers a save, nor the other way round. The
+	// card's title says so.
+	Saves bool
 }
 
 // Decision is the answer to a GatewayPermission. The zero value is no decision.

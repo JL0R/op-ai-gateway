@@ -216,3 +216,45 @@ func TestGatewayPermissionCallerGoneBeforeTheRaise(t *testing.T) {
 		t.Fatalf("prompt after the withdrawn raise: %v", err)
 	}
 }
+
+func TestGatewayAllowAlwaysKeepsSavesApart(t *testing.T) {
+	f := newFixture(t, nil)
+	s, _ := f.start()
+	fe := newFrontend("portal")
+	_, detach, err := f.hub.Attach(s.ID, fe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(detach)
+	saving := GatewayPermission{ServerSlug: "search", Tool: "web_search", Arguments: []byte(`{"save_to":"/me/x"}`), Saves: true}
+	answer := func(req GatewayPermission, option, title string) Decision {
+		t.Helper()
+		res := f.requestGateway(f.ctx, s.ID, req)
+		ev := fe.next(t, kind(EventPermission))
+		if !strings.Contains(string(ev.Raw), `"title":"`+title+`"`) {
+			t.Fatalf("card %s lacks the title %q", ev.Raw, title)
+		}
+		if err := f.hub.AnswerPermission(s.ID, ev.RequestID, option, fe.ID()); err != nil {
+			t.Fatal(err)
+		}
+		return recv(t, res, "decision").d
+	}
+	// Always allowing the plain calls leaves a save asking.
+	answer(gwReq, "allow_always", "search: web_search")
+	if d := answer(saving, "reject_once", "search: web_search (save_to)"); d != DecisionDeny {
+		t.Fatalf("save after a plain allow_always = %v, want it asked and denied", d)
+	}
+	// Always allowing a save covers later saves of the tool, and plain calls stay allowed.
+	answer(saving, "allow_always", "search: web_search (save_to)")
+	for _, req := range []GatewayPermission{saving, gwReq} {
+		if r := recv(t, f.requestGateway(f.ctx, s.ID, req), "remembered"); r.d != DecisionAllow {
+			t.Fatalf("remembered %+v = %+v", req, r)
+		}
+	}
+	// Another tool's saves still ask.
+	other := saving
+	other.Tool = "web_fetch"
+	if d := answer(other, "reject_once", "search: web_fetch (save_to)"); d != DecisionDeny {
+		t.Fatalf("another tool's save = %v", d)
+	}
+}

@@ -121,7 +121,8 @@ func (r *fileSources) areaFile(ctx context.Context, p mcpgw.Principal, ref strin
 
 // Save implements filesrc.Saver: f goes to path as a new file, written as the
 // files tools write one (files.Create: the same roots, the same refusals, the
-// writer named alike, never an overwrite). Under the files rules p first needs
+// writer named alike, never an overwrite; a lost race returns the conflict
+// copy's path). The path is taken as given, as the write tool takes it. Under the files rules p first needs
 // an effective, enabled builtin_files server; a directory error never allows.
 // A file over the chat blob cap is files.too_large.
 func (r *fileSources) Save(ctx context.Context, p mcpgw.Principal, policy, path string, f filesrc.File) (string, error) {
@@ -133,7 +134,7 @@ func (r *fileSources) Save(ctx context.Context, p mcpgw.Principal, policy, path 
 	if int64(len(f.Data)) > portal.DefaultMaxChatBlobBytes {
 		return "", files.Refuse("files.too_large", fmt.Sprintf("the file is larger than %d bytes, the most a save writes", portal.DefaultMaxChatBlobBytes))
 	}
-	return files.Create(ctx, r.files, p, mcpgw.ChatIDFrom(ctx), strings.TrimSpace(path), bytes.NewReader(f.Data))
+	return files.Create(ctx, r.files, p, mcpgw.ChatIDFrom(ctx), path, bytes.NewReader(f.Data))
 }
 
 // filesGranted is nil when p has an effective, enabled builtin_files server,

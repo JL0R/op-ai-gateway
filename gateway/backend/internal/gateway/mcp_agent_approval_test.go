@@ -372,6 +372,49 @@ func TestRunTokenSaveToWaitsForApproval(t *testing.T) {
 	}
 }
 
+func TestAllowAlwaysOnPlainCallStillAsksForSave(t *testing.T) {
+	x := newApprovalEnv(t, nil, nil)
+	// img is an images server whose approval is required; files a files server
+	// whose writes need approval.
+	img := routing.McpServer{ID: "srv_img", Slug: "img", Name: "img", Kind: mcpconf.KindImages, Enabled: true, Settings: json.RawMessage(`{"approval":"required"}`)}
+	filesSrv := routing.McpServer{ID: "srv_files", Slug: "files", Name: "files", Kind: mcpconf.KindFiles, Enabled: true, Settings: json.RawMessage(`{}`)}
+	dir := &fakeMCPDirectory{servers: map[string][]routing.McpServer{"tok_agent_owner": {img, filesSrv}}}
+	g, err := mcpgw.New(mcpgw.Options{
+		Directory: dir, Calls: x.srv.Routes, Builtins: map[string]mcpgw.Builtin{mcpconf.KindImages: x.tool},
+		MaxRequestBodyBytes: x.srv.imageEditBodyLimit(), Approval: x.srv.approveAgentToolCall,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+	x.srv.mcp, x.srv.mcpDirectory = g, dir
+
+	res := x.call(context.Background(), x.runToken, "img_x")
+	x.answer(t, x.pendingCard(t), "allow_always")
+	if r := waitCall(t, res); strings.Contains(r.body, `"isError":true`) {
+		t.Fatalf("plain call = %s", r.body)
+	}
+	// The remembered allow covers the plain calls only: a save asks, also under
+	// a key that differs in case.
+	for _, args := range []string{`{"q":"hello","save_to":"/me/pic.png"}`, `{"q":"hello","SAVE_TO":"/me/pic.png"}`} {
+		res = x.callWith(context.Background(), x.runToken, "img_x", args)
+		card := x.pendingCard(t)
+		if !strings.Contains(string(card.Raw), `"title":"img: x (save_to)"`) {
+			t.Fatalf("card %s is not marked as a save", card.Raw)
+		}
+		x.answer(t, card, "reject_once")
+		if r := waitCall(t, res); !strings.Contains(r.body, "denied_by_user") {
+			t.Fatalf("save %s after a plain allow_always = %s", args, r.body)
+		}
+	}
+	if r := waitCall(t, x.call(context.Background(), x.runToken, "img_x")); strings.Contains(r.body, `"isError":true`) {
+		t.Fatalf("plain call after the saves = %s", r.body)
+	}
+	if n := x.tool.calls.Load(); n != 2 {
+		t.Fatalf("tool ran %d times, want 2 (the plain calls only)", n)
+	}
+}
+
 func TestAllowAlwaysRemembersServerTool(t *testing.T) {
 	x := newApprovalEnv(t, nil, nil)
 	res := x.call(context.Background(), x.runToken, "req_x")

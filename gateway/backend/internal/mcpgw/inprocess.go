@@ -88,18 +88,27 @@ func SaveToApproval(args json.RawMessage, policy string, tools []NamedTool) stri
 // under the files rules follows.
 const filesWriteTool = "write"
 
+// SavesFile reports a call of a srv tool with args that saves into the file
+// area: srv's kind has a save_to setting (mcpconf.SaveToOf) and args carries a
+// save_to. An approval of such a call is its own: a remembered allow of the
+// tool's plain calls does not cover it.
+func SavesFile(srv routing.McpServer, args json.RawMessage) bool {
+	return mcpconf.SaveToOf(srv.Kind, srv.Settings) != "" && hasSaveTo(args)
+}
+
 // hasSaveTo reports a save_to argument in args: present, not null and not "".
+// It decodes args as the tools do (into a struct field tagged save_to), so a
+// key differing only in case counts and the last of several wins: the check
+// and the tool never disagree on whether a call saves.
 func hasSaveTo(args json.RawMessage) bool {
-	var probe map[string]json.RawMessage
+	var probe struct {
+		SaveTo json.RawMessage `json:"save_to"`
+	}
 	if json.Unmarshal(args, &probe) != nil {
 		return false
 	}
-	raw, ok := probe["save_to"]
-	if !ok {
-		return false
-	}
-	switch strings.TrimSpace(string(raw)) {
-	case "null", `""`:
+	switch strings.TrimSpace(string(probe.SaveTo)) {
+	case "", "null", `""`:
 		return false
 	}
 	return true
