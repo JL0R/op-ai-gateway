@@ -117,6 +117,24 @@ export function audioUrlsOf(content: ChatContent): string[] {
     .map((part) => part.audio_url.url);
 }
 
+// The audio types the chat blob endpoint serves inline (the audio half of the backend's
+// chatBlobMediaTypes). A tool's audio file gets a player only when it names one of these, and a
+// player plays a fetched blob only when it was served as one (AudioTurn): a part's type comes
+// from text a tool or an agent controls, the served type from the gateway.
+const inlineAudioTypes = new Set([
+  'audio/wav',
+  'audio/webm',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/ogg',
+]);
+
+// Whether a media type (parameters and case ignored) is one of the inline audio types.
+export function isInlineAudioType(type: string | null | undefined): boolean {
+  const bare = (type ?? '').split(';')[0].trim().toLowerCase();
+  return inlineAudioTypes.has(bare);
+}
+
 export type FilePart = Extract<ChatContentPart, { type: 'file' }>;
 
 // The file parts of a message in order: the binary results of a tool call, which the renderer

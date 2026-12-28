@@ -6,7 +6,7 @@ import { Box, Chip, IconButton, Tooltip, Typography } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
 import { File as FileIcon } from 'lucide-react';
 import { AudioTurn } from './AudioTurn';
-import type { FilePart } from './shared/chatContent';
+import { isInlineAudioType, type FilePart } from './shared/chatContent';
 import { downloadBinary } from './shared/downloadBinary';
 import { formatBytes } from './shared/formatBytes';
 import type { Translation } from './shared/types';
@@ -51,21 +51,12 @@ function saveName(file: FilePart['file']): string | ((extension: string) => stri
   return (extension) => `${base}.${extension}`;
 }
 
-// The audio types the chat blob endpoint serves inline (the audio half of the backend's
-// chatBlobMediaTypes): a tool's file of one of these is also played next to its chip.
-const inlineAudioTypes = new Set([
-  'audio/wav',
-  'audio/webm',
-  'audio/mpeg',
-  'audio/mp4',
-  'audio/ogg',
-]);
-
-// Whether a file is a clip the chat can play: an inline audio type, stored as a chat blob or
-// still inline.
+// Whether a file is a clip the chat can play: an inline audio type (isInlineAudioType), stored
+// as a chat blob or still inline. The part's type is only a hint: the player plays a stored blob
+// only when the gateway served it as audio (AudioTurn's loadPart).
 function playable(file: FilePart['file']): boolean {
   return (
-    inlineAudioTypes.has(file.mime_type ?? '') &&
+    isInlineAudioType(file.mime_type) &&
     (file.url.startsWith('/api/portal/chat-blobs/') || file.url.startsWith('data:audio/'))
   );
 }

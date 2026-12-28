@@ -11,6 +11,7 @@ import {
   isFetchableUrl,
   type DownloadName,
 } from './shared/downloadBinary';
+import { isInlineAudioType } from './shared/chatContent';
 import type { Translation } from './shared/types';
 import { concatWavBlobs } from './shared/wavConcat';
 
@@ -76,6 +77,13 @@ type AudioSource = { src: string | undefined; failed: boolean; blob: Blob | null
 // One part's bytes: a stored part is fetched (same-origin, with the session cookie), an
 // inline one -- what the run's own result carries until the chat is stored -- is decoded in
 // place. The caller has checked the shape (playableParts), so nothing else is fetched.
+//
+// A fetched part must have been SERVED as audio (an inline audio type, isInlineAudioType, by
+// its Content-Type header and the blob's type alike), else it is refused like a failed fetch.
+// The url may come from text a tool or an agent controls (a reference line naming the id of an
+// HTML or SVG blob as audio/mpeg), and an object URL keeps the served type: a same-origin
+// `blob:` URL of text/html opened from the player ("open audio in new tab") would render in the
+// portal's origin. The blob is never rebuilt with a forced type; it is not played at all.
 async function loadPart(url: string, signal: AbortSignal | undefined): Promise<Blob> {
   if (isInlineAudio(url)) {
     const blob = dataUrlToBlob(url);
@@ -84,7 +92,13 @@ async function loadPart(url: string, signal: AbortSignal | undefined): Promise<B
   }
   const response = await fetch(url, { credentials: 'same-origin', signal });
   if (!response.ok) throw new Error(`audio fetch failed: ${response.status}`);
-  return response.blob();
+  const header = response.headers?.get('content-type');
+  if (header != null && !isInlineAudioType(header)) {
+    throw new Error('audio part is not served as audio');
+  }
+  const blob = await response.blob();
+  if (!isInlineAudioType(blob.type)) throw new Error('audio part is not served as audio');
+  return blob;
 }
 
 // Whether every part is something the gateway produces (see above). A single inline url

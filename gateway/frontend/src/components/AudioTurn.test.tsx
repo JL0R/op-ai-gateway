@@ -156,6 +156,41 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         expect(screen.getAllByLabelText(t.chatGeneratedAudio)).toHaveLength(1);
       });
 
+      // A url may come from text a tool or an agent controls: a blob the gateway serves as
+      // anything but audio (an HTML or SVG file named as audio/mpeg) is never played, and no
+      // object URL of its type is made, by its header or by the blob's own type.
+      it('plays nothing and makes no object URL for a blob not served as audio', async () => {
+        for (const served of [
+          {
+            headers: new Headers({ 'content-type': 'text/html' }),
+            blob: new Blob(['<script>x</script>'], { type: 'text/html' }),
+          },
+          { headers: undefined, blob: new Blob(['<svg/>'], { type: 'image/svg+xml' }) },
+          {
+            headers: new Headers({ 'content-type': 'text/html' }),
+            blob: new Blob(['x'], { type: 'audio/wav' }),
+          },
+        ]) {
+          const { createObjectURL } = stubObjectUrls();
+          vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => ({
+              ok: true,
+              status: 200,
+              headers: served.headers,
+              blob: async () => served.blob,
+            })),
+          );
+
+          render(<AudioTurn t={t} urls={[BLOB_URL]} turnId="msg_a1b2" />);
+
+          expect(await screen.findByRole('alert')).toHaveTextContent(t.chatAudioLoadError);
+          expect(player()).not.toHaveAttribute('src');
+          expect(createObjectURL).not.toHaveBeenCalled();
+          cleanup();
+        }
+      });
+
       it('has no source while the bytes are on their way, and no error', () => {
         stubObjectUrls();
         vi.stubGlobal(
