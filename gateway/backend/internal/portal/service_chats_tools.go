@@ -147,16 +147,16 @@ func (p toolContentPart) isMedia() bool { return p.ImageURL != "" || p.File != n
 
 // FileRefLine is the line that stands for a stored file in a tool message: its
 // blob id, name, media type and size, the form a later tool call can name the
-// file by. A quote or control character in the name is replaced, so the name
+// file by. A quote, control character or invalid UTF-8 in the name is replaced, so the name
 // cannot break out of its quotes.
 func FileRefLine(id, name, mimeType string, size int64) string {
 	clean := strings.Map(func(r rune) rune {
-		if r == '"' || r < 0x20 || r == 0x7f {
+		if r == '"' || r < 0x20 || r == 0x7f || r == utf8.RuneError {
 			return '_'
 		}
 		return r
 	}, name)
-	return fmt.Sprintf("[file %s %q %s %d bytes]", id, clean, mimeType, size)
+	return fmt.Sprintf("[file %s \"%s\" %s %d bytes]", id, clean, mimeType, size)
 }
 
 // rawToolPart is the decoded form of one result part, enough to normalize it.
@@ -216,6 +216,8 @@ func normalizedToolParts(content json.RawMessage) []toolContentPart {
 		case part.Type == "resource" && part.Resource != nil:
 			if part.Resource.Text != nil {
 				out = append(out, toolContentPart{Text: *part.Resource.Text})
+			} else {
+				out = append(out, toolContentPart{Text: "[empty file omitted]"})
 			}
 		case part.Type == "file" && part.File != nil && part.File.URL != "":
 			f := *part.File

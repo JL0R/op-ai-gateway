@@ -905,6 +905,11 @@ func TestStoredToolResultKeepsBinaryAsFile(t *testing.T) {
 		{Type: "resource", Data: pdf, MimeType: "application/pdf", URI: "https://x/r.pdf"},
 		{Type: "audio", Data: wav, MimeType: "audio/wav"},
 		{Type: "resource", Text: "plain"},
+		{Type: "resource", Data: []byte("a,b"), MimeType: "text/csv; charset=utf-8", URI: "https://x/t.csv"},
+		{Type: "resource", Data: []byte("x"), MimeType: "Application/PDF"},
+		{Type: "resource", Data: []byte("x"), MimeType: "bogus"},
+		{Type: "audio"},
+		{Type: "resource"},
 	}})
 	var parts []struct {
 		Type string `json:"type"`
@@ -915,7 +920,7 @@ func TestStoredToolResultKeepsBinaryAsFile(t *testing.T) {
 			Size      int
 		} `json:"file"`
 	}
-	if err := json.Unmarshal(res.Content, &parts); err != nil || len(parts) != 3 {
+	if err := json.Unmarshal(res.Content, &parts); err != nil || len(parts) != 8 {
 		t.Fatalf("parts = %s (%v)", res.Content, err)
 	}
 	if p := parts[0]; p.Type != "file" || p.File.Name != "r.pdf" || p.File.MimeType != "application/pdf" || p.File.Size != 5 ||
@@ -928,7 +933,17 @@ func TestStoredToolResultKeepsBinaryAsFile(t *testing.T) {
 	if parts[2].Type != "text" || parts[2].Text != "plain" {
 		t.Fatalf("text resource = %+v", parts[2])
 	}
-	if s := string(res.Content); strings.Contains(s, "omitted") {
+	for i, want := range map[int]string{3: "data:text/csv;base64,", 4: "data:application/pdf;base64,", 5: "data:application/octet-stream;base64,"} {
+		if u := parts[i].File.URL; !strings.HasPrefix(u, want) || parts[i].File.MimeType != strings.TrimSuffix(strings.TrimPrefix(want, "data:"), ";base64,") {
+			t.Fatalf("part %d = %+v, want url prefix %s", i, parts[i], want)
+		}
+	}
+	for _, i := range []int{6, 7} {
+		if parts[i].Type != "text" || parts[i].Text != "[empty file omitted]" {
+			t.Fatalf("empty part %d = %+v", i, parts[i])
+		}
+	}
+	if s := string(res.Content); strings.Contains(s, "[binary resource omitted]") || strings.Contains(s, "[audio omitted]") {
 		t.Fatalf("content = %s", s)
 	}
 	if got := toolResultText(res.Content); !strings.Contains(got, "[file r.pdf]") || !strings.Contains(got, "[file file.wav]") {

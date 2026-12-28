@@ -546,6 +546,9 @@ func TestToolResultForModelFileLine(t *testing.T) {
 			t.Fatal("a file is never an image part")
 		}
 	}
+	if got := FileRefLine("blob_1", "a\\b\xffc", "text/plain", 3); got != "[file blob_1 \"a\\b_c\" text/plain 3 bytes]" {
+		t.Fatalf("backslash/invalid utf-8: %s", got)
+	}
 	if got := FileRefLine("blob_1", "a\"b\nc", "text/plain", 3); got != `[file blob_1 "a_b_c" text/plain 3 bytes]` {
 		t.Fatalf("name not cleaned: %s", got)
 	}
@@ -614,5 +617,12 @@ func TestOldBinaryPlaceholdersStillReplay(t *testing.T) {
 	res := StoredToolResult{Content: json.RawMessage(`[{"type":"text","text":"[binary resource omitted]"},{"type":"text","text":"[audio omitted]"}]`)}
 	if got := string(ToolResultForModel(res, true)); got != `"[binary resource omitted]\n[audio omitted]"` {
 		t.Fatalf("replay = %s", got)
+	}
+}
+
+func TestRawBinaryResourceWithoutTextIsNoted(t *testing.T) {
+	res := StoredToolResult{Content: json.RawMessage(`[{"type":"resource","resource":{"uri":"u"}}]`)}
+	if got := string(ToolResultForModel(res, false)); got != `"[empty file omitted]"` {
+		t.Fatalf("got %s", got)
 	}
 }
