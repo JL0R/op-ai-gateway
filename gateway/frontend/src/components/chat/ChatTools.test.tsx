@@ -337,6 +337,50 @@ describe('chat tools', () => {
       expect(downloadBinary).toHaveBeenCalledWith('report.pdf', '/api/portal/chat-blobs/blob_1');
     });
 
+    const fileResult = (file: Record<string, unknown>) => resultDoc([{ type: 'file', file }]);
+
+    it('names an unnamed blob file after its id and an unnamed data: file `file`', async () => {
+      setup([
+        {
+          id: 'c',
+          title: 'T',
+          content: fileResult({ url: '/api/portal/chat-blobs/blob_9' }),
+        },
+      ]);
+      fireEvent.click(await screen.findByRole('button', { name: t.chatToolFileDownload }));
+      const name = vi.mocked(downloadBinary).mock.calls[0][0];
+      expect(typeof name === 'function' && name('pdf')).toBe('blob_9.pdf');
+      cleanup();
+      vi.mocked(downloadBinary).mockClear();
+      setup([
+        {
+          id: 'c',
+          title: 'T',
+          content: fileResult({ url: 'data:application/pdf;base64,QUJDREVGRw==' }),
+        },
+      ]);
+      const chips = await screen.findByTestId('tool-result-files');
+      expect(chips).not.toHaveTextContent('base64');
+      fireEvent.click(screen.getByRole('button', { name: t.chatToolFileDownload }));
+      const dataName = vi.mocked(downloadBinary).mock.calls[0][0];
+      expect(typeof dataName === 'function' && dataName('pdf')).toBe('file.pdf');
+    });
+
+    it('shows a chip with only a name, and strips bidi controls from the name', async () => {
+      setup([
+        {
+          id: 'c',
+          title: 'T',
+          content: fileResult({ url: '/api/portal/chat-blobs/blob_1', name: 'a\u202Eexe.pdf' }),
+        },
+      ]);
+      const chips = await screen.findByTestId('tool-result-files');
+      expect(chips).toHaveTextContent('aexe.pdf');
+      expect(chips.textContent).not.toContain('\u202E');
+      fireEvent.click(screen.getByRole('button', { name: t.chatToolFileDownload }));
+      expect(downloadBinary).toHaveBeenCalledWith('aexe.pdf', '/api/portal/chat-blobs/blob_1');
+    });
+
     it('a failed file download shows an inline alert', async () => {
       vi.mocked(downloadBinary).mockResolvedValue(false);
       setup([{ id: 'c', title: 'T', content: resultDoc(withFile) }]);

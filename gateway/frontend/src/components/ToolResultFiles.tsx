@@ -10,20 +10,44 @@ import { downloadBinary } from './shared/downloadBinary';
 import { formatBytes } from './shared/formatBytes';
 import type { Translation } from './shared/types';
 
-// What the chip shows of a file: its name, media type and size, each only when the tool
-// reported it, joined with a middle dot.
-function chipLabel(file: FilePart['file']): string {
-  const size = typeof file.size === 'number' ? formatBytes(file.size) : '';
-  const label = [file.name, file.mime_type, size].filter((part) => part).join(' · ');
-  return label === '' ? file.url : label;
+// The tool supplies the name, so it is cleaned before it is shown or used as a download name:
+// control characters and bidi controls (which could disguise an extension) are dropped and the
+// length is capped at 255 characters.
+const MAX_NAME_LENGTH = 255;
+
+function isUnsafeNameChar(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    code === 0x200e ||
+    code === 0x200f ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069)
+  );
 }
 
-// The name a file is saved under: the one the tool gave, as it is; without one, the last
-// segment of its url (a blob id) with the extension left to the served media type.
+function cleanName(name: string | undefined): string {
+  const kept = [...(name ?? '')].filter((ch) => !isUnsafeNameChar(ch.codePointAt(0) ?? 0));
+  return kept.slice(0, MAX_NAME_LENGTH).join('');
+}
+
+// What the chip shows of a file: its name, media type and size, each only when the tool
+// reported it, joined with a middle dot; a short constant when none was reported (never the
+// url, which may be a large data: url).
+function chipLabel(file: FilePart['file']): string {
+  const size = typeof file.size === 'number' ? formatBytes(file.size) : '';
+  const label = [cleanName(file.name), file.mime_type, size].filter((part) => part).join(' · ');
+  return label === '' ? 'file' : label;
+}
+
+// The name a file is saved under: the one the tool gave (cleaned); without one, the blob id of a
+// chat-blobs url (a data: url has none: `file`) with the extension left to the served media type.
 function saveName(file: FilePart['file']): string | ((extension: string) => string) {
-  if (file.name) return file.name;
-  const id = file.url.split('/').pop() || 'file';
-  return (extension) => `${id}.${extension}`;
+  const name = cleanName(file.name);
+  if (name) return name;
+  const id = file.url.startsWith('/api/portal/chat-blobs/') ? file.url.split('/').pop() : '';
+  const base = id || 'file';
+  return (extension) => `${base}.${extension}`;
 }
 
 // The files of a tool result as chips, each with a download button. Audio and every other
@@ -41,7 +65,7 @@ export function ToolResultFiles({ t, files }: Readonly<{ t: Translation; files: 
   return (
     <Box data-testid="tool-result-files" sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mt: 1 }}>
       {files.map(({ file }, index) => (
-        <Box key={file.url} sx={{ display: 'inline-flex', flexDirection: 'column', gap: 0.5 }}>
+        <Box key={index} sx={{ display: 'inline-flex', flexDirection: 'column', gap: 0.5 }}>
           <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
             <Chip
               icon={<FileIcon size={16} aria-hidden />}
