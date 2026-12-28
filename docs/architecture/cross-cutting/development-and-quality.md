@@ -92,6 +92,8 @@ screenshots in the same branch.
 | `make dev` | Local full-stack dev run (gateway in memory mode + `vite dev`, health-gated) via `scripts/dev.sh` |
 | `make run-gateway` | Runs the gateway alone |
 | `make sonar-up` … `sonar-down` | The local SonarQube gate — see [§7](#7-sonarqube-quality-gate-local) |
+| `make guest-bundle ARCH=amd64\|arm64` | Builds the VM guest bundle for one architecture as the agent builder does: `server-agent/guest/fetch.sh` fetches and verifies the pinned inputs and builds the static `mke2fs` inside the Alpine image `e2fsprogs.lock` pins (needs Docker) into `.guest-inputs/<arch>/`, then `op-guest` is built and bundled into `.guest-bundle/` (the tarball, the unpacked files and `hashes-<arch>.txt`) ([Workload Containers §14.4](workload-containers.md#144-the-guest-bundle)) |
+| `make test-vm-e2e` | The KVM end-to-end suite of the VM backend (build tags `kvm_e2e` and `linux`, `internal/wlrt/vm`, `TestKVM*`) against a bundle from `make guest-bundle` (`OP_VM_E2E_BUNDLE`, default `.guest-bundle/<host arch>`), with the bundle's hashes compiled in. Needs read-write `/dev/kvm` and `/dev/vhost-vsock`, QEMU, virtiofsd and passt; without `/dev/kvm` every test skips |
 
 `server-agent` and `gateway-connect` are their own modules: build/test with
 `go build ./...` / `go test ./...` from `server-agent/` or `gateway-connect/`.
@@ -218,7 +220,14 @@ reports success on a broken corpus is worse than no checker.
   untagged files too) and `go test -v ./internal/gateway/ -run TestAgentEndToEnd -tags e2e_agent -count=1`. The
   test stands up the gateway with a stub ACP agent, `op-acp` and a stand-in workload router, and needs `git` with
   `git-http-backend`. It skips without them and a skip exits 0, so the step reads the verbose output and fails
-  unless `--- PASS: TestAgentEndToEnd` is there and `--- SKIP: TestAgentEndToEnd` is not.
+  unless `--- PASS: TestAgentEndToEnd` is there and `--- SKIP: TestAgentEndToEnd` is not. The server-agent step
+  also runs `go vet -tags kvm_e2e ./...` and `golangci-lint run --build-tags kvm_e2e`, so the KVM end-to-end suite
+  compiles and lints; the runner has no KVM, so it never runs there (`make test-vm-e2e` runs it).
+- **Guest bundle job** (`guest-bundle`, a matrix over `amd64` and `arm64`): checks that the agent-builder's
+  `guest` stage uses the Alpine image `e2fsprogs.lock` pins, runs `make guest-bundle`, and checks the result: the
+  tarball's members (`SOURCES`, `guest.json`, `initramfs`, `vmlinuz`), `guest.json`'s version (the agent's),
+  architecture and protocol, the `linux` and `e2fsprogs` lines of `SOURCES`, and that `hashes-<arch>.txt` are the
+  hashes of the shipped files. It publishes nothing.
 - **Agent image job** (`agent-image`, `images/agent-codex`): builds the reference agent image
   (`docker build -t op-agent-codex:ci`, no push), runs `entrypoint_test.sh` inside it under dash (the image's
   `/bin/sh`), runs the same test on the runner host with `REQUIRE_REAL_GIT=1` (the image has no `python3`, so the
@@ -422,7 +431,7 @@ reports success on a broken corpus is worse than no checker.
   such a change.
 
 > **Only `e2e:runtime` and `e2e:rpc-cluster` run in CI; the other 24 Playwright
-> suites do not.** `.github/workflows/ci.yml` has nine jobs — `go`, `agent-image`, `docs`,
+> suites do not.** `.github/workflows/ci.yml` has ten jobs — `go`, `agent-image`, `guest-bundle`, `docs`,
 > `sonar-scripts`, `opencode-config-script`, `frontend`, `vscode-extension`,
 > `e2e-runtime` and `e2e-rpc-cluster`. `e2e-runtime` runs `npm run e2e:runtime` alone (the
 > agent-managed runtime, whose three-commit regression no gate once noticed —

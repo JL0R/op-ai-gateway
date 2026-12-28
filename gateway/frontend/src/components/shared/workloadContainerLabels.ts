@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import type { WorkloadContainerState } from '../../api';
+import type { WorkloadContainerState, WorkloadIsolation } from '../../api';
 import type { MessageKey } from './types';
 
 // Badge text and one-line explanation per container state.
@@ -50,8 +50,33 @@ export const workloadContainerStateKeys: Record<
     label: 'workloadContainerStateDockerNotUsable',
     hint: 'workloadContainerStateHintDockerNotUsable',
   },
+  vm_not_enabled: {
+    label: 'workloadContainerStateVmNotEnabled',
+    hint: 'workloadContainerStateHintVmNotEnabled',
+  },
+  vm_required: {
+    label: 'workloadContainerStateVmRequired',
+    hint: 'workloadContainerStateHintVmRequired',
+  },
+  vm_not_usable: {
+    label: 'workloadContainerStateVmNotUsable',
+    hint: 'workloadContainerStateHintVmNotUsable',
+  },
   unknown: { label: 'workloadContainerStateUnknown', hint: 'workloadContainerStateHintUnknown' },
 };
+
+// The hint key of a definition's state: the container one, except that an
+// agent_unsupported definition that runs in a VM names the version that brought
+// workload_vm (0.42.0), not the one that brought workload_docker.
+export function workloadContainerStateHintKey(
+  state: WorkloadContainerState,
+  effectiveIsolation: WorkloadIsolation | undefined,
+): MessageKey {
+  if (state === 'agent_unsupported' && effectiveIsolation === 'vm') {
+    return 'workloadContainerStateHintAgentUnsupportedVm';
+  }
+  return (workloadContainerStateKeys[state] ?? workloadContainerStateKeys.unknown).hint;
+}
 
 // Reason code -> text, for the reasons the agent and the gateway report. An
 // unlisted code falls back to t.workloadReasonUnknown(code).
@@ -83,5 +108,19 @@ export const workloadContainerReasonKeys: Record<string, MessageKey> = {
   volume_unavailable: 'workloadContainerReasonVolumeUnavailable',
   volume_lease_lost: 'workloadContainerReasonVolumeLeaseLost',
   volumes_unsupported: 'workloadContainerReasonVolumesUnsupported',
+  vm_required: 'workloadContainerReasonVmRequired',
+  vm_not_enabled: 'workloadContainerReasonVmNotEnabled',
+  vm_not_usable: 'workloadContainerReasonVmNotUsable',
+  rootfs_prepare_failed: 'workloadContainerReasonRootfsPrepareFailed',
+  guest_mismatch: 'workloadContainerReasonGuestMismatch',
+  start_failed: 'workloadContainerReasonStartFailed',
   volume_unpause_failed: 'workloadContainerReasonVolumeUnpauseFailed',
 };
+
+// The vCPU count a VM definition gets: no CPU limit is 1, otherwise the limit
+// rounded up to whole CPUs, at least 1 (mirrors the backend's vmVCPUs). Fractional
+// CPU is not enforced in a VM.
+export function vmVcpus(cpuMillis: number | null): number {
+  if (cpuMillis === null || !Number.isFinite(cpuMillis)) return 1;
+  return Math.max(1, Math.ceil(cpuMillis / 1000));
+}

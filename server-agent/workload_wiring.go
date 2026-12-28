@@ -11,9 +11,12 @@ import (
 	"net/http"
 	"op-ai-server-agent/internal/agent"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/ocipull"
 	"op-ai-server-agent/internal/proxy"
+	"op-ai-server-agent/internal/vmguest"
 	"op-ai-server-agent/internal/wlrt"
 	"op-ai-server-agent/internal/wlrt/docker"
+	"op-ai-server-agent/internal/wlrt/vm"
 	"op-ai-server-agent/internal/workload"
 	"os"
 	"sync"
@@ -38,13 +41,21 @@ func (t availableMemoryTee) SetHostInfo(hi runtimectl.HostInfo) {
 	}
 }
 
-// newWorkloadRuntime builds the Docker workload runtime for an agent with the
-// workload_allow_docker opt-in and routes the available-RAM reading to it
-// through deps.HostInfo. On Windows it has no Docker client and reports every
-// container not_permitted/unsupported_os. Elsewhere the client dials lazily,
-// so a daemon that comes up after the agent is picked up by the runtime's own
-// retries.
-func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string, gatewayClient *http.Client) *wlrt.Runtime {
+// workloadRuntimeOptions are the workload runtime's options for an agent with
+// the workload_allow_docker or workload_allow_qemu opt-in; it routes the
+// available-RAM reading to the runtime through deps.HostInfo. The Docker
+// client exists only with workload_allow_docker and never on Windows, where
+// every container is not_permitted/unsupported_os. It dials lazily, so a
+// daemon that comes up after the agent is picked up by the runtime's own
+// retries. The vm backend exists only with workload_allow_qemu on Linux;
+// whether it can run instances right now is the probe's answer.
+//
+// prober is the agent's workload prober (nil = none): the vm backend takes
+// its host tools (QEMU, virtiofsd, passt) and the vm kind's reason from the
+// probe's cached result, so the portal's capability report and the
+// backend's Usable answer agree. Without a prober the vm kind is
+// not_allowed.
+func workloadRuntimeOptions(cfg config.Config, deps *agent.Deps, goos string, gatewayClient *http.Client, prober *workload.Prober, checker *vmguest.Checker) wlrt.Options {
 	availMB := &atomic.Int64{}
 	tee := availableMemoryTee{mb: availMB}
 	if deps.HostInfo != nil {
@@ -68,15 +79,89 @@ func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string, gatewa
 		NoVolumes:     !wlrt.VolumeCapable(),
 		GatewayURL:    cfg.GatewayURL,
 		GatewayClient: gatewayClient,
+		// The local "containers only in VMs" policy; the stricter of it and
+		// the document's isolation policy wins.
+		RequireVM:    cfg.WorkloadRequireVM,
+		VMOverheadMB: cfg.WorkloadVMOverheadMB,
 	}
-	if goos != "windows" {
+	if cfg.WorkloadAllowDocker && goos != "windows" {
 		socket := workload.ResolveDockerSocket(cfg.WorkloadDockerSocket, os.Getenv)
 		o.Docker = docker.New(socket, func(ctx context.Context, network, addr string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
 		})
 	}
-	return wlrt.New(o)
+	if cfg.WorkloadAllowQEMU && goos == "linux" {
+		if b := newVMBackend(cfg, prober, checker); b != nil {
+			o.VM = wlrt.NewVMBackend(b)
+		}
+	}
+	return o
+}
+
+// newVMBackend builds the VM backend for vm workload entries: images pulled
+// into workload_vm_dir by the agent's own registry client (the host's proxy
+// settings apply) and prepared there; nil when it cannot be built (logged;
+// vm entries are then not_permitted/vm_not_enabled).
+func newVMBackend(cfg config.Config, prober *workload.Prober, checker *vmguest.Checker) *vm.Backend {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = http.ProxyFromEnvironment
+	// A layer larger than the rootfs cap can never fit it: refused before
+	// its download.
+	puller := ocipull.New(ocipull.Options{
+		Dir: cfg.WorkloadVMDir, Client: &http.Client{Transport: transport},
+		MaxLayerBytes: int64(cfg.WorkloadVMRootfsMaxMB) << 20,
+	})
+	b, err := vm.New(vm.Options{
+		Dir: cfg.WorkloadVMDir, Host: hostFromProber(prober, checker), Puller: puller,
+		ScratchMB: cfg.WorkloadVMScratchMB, RootfsMaxMB: cfg.WorkloadVMRootfsMaxMB,
+		AgentVersion: agent.Version,
+	})
+	if err != nil {
+		slog.Warn("workload: the VM backend could not be set up; vm entries do not run", "error", err.Error())
+		return nil
+	}
+	return b
+}
+
+// hostFromProber is the vm backend's host lookup: the tools the workload
+// probe resolved, the verified guest bundle's kernel and initramfs paths, and
+// the vm kind's reason ("" = usable). The probe's reason includes the bundle
+// check (its GuestCheck is the same checker's), but it is cached for minutes:
+// a bundle that breaks after the last probe reads the checker's own reason
+// (guest_missing, guest_mismatch), never a boot without a kernel. A nil
+// checker yields no paths and guest_missing.
+func hostFromProber(p *workload.Prober, c *vmguest.Checker) func(ctx context.Context) (vm.Tools, string) {
+	if p == nil {
+		return func(context.Context) (vm.Tools, string) { return vm.Tools{}, workload.ReasonNotAllowed }
+	}
+	return hostFrom(p.VMHost, c)
+}
+
+// bundleCheck is the guest bundle check hostFrom asks (*vmguest.Checker; a
+// nil one reads guest_missing).
+type bundleCheck interface {
+	Check() (vmguest.Bundle, string)
+}
+
+func hostFrom(vmHost func(ctx context.Context) (workload.VMHost, string), c bundleCheck) func(ctx context.Context) (vm.Tools, string) {
+	return func(ctx context.Context) (vm.Tools, string) {
+		h, reason := vmHost(ctx)
+		t := vm.Tools{QEMU: h.QEMU, Virtiofsd: h.Virtiofsd, Passt: h.Passt, Machine: h.Machine, Arch: h.Arch}
+		b, r := c.Check()
+		switch {
+		case r == "":
+			t.Kernel, t.Initramfs = b.Kernel, b.Initramfs
+		case reason == "":
+			reason = r
+		}
+		return t, reason
+	}
+}
+
+// newWorkloadRuntime builds the workload runtime from workloadRuntimeOptions.
+func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string, gatewayClient *http.Client, prober *workload.Prober, checker *vmguest.Checker) *wlrt.Runtime {
+	return wlrt.New(workloadRuntimeOptions(cfg, deps, goos, gatewayClient, prober, checker))
 }
 
 // workloadRouterLeafRecheck is how often the router's certificate lookup

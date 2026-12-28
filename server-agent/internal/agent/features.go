@@ -85,6 +85,10 @@ const sinceWorkloadMCP = "0.37.0"
 // router's instance stop and the per-instance CPU and memory readings.
 const sinceWorkloadAgent = "0.38.0"
 
+// sinceWorkloadVM is the release that shipped the VM isolation kind for
+// workload containers: the branch's single MINOR bump.
+const sinceWorkloadVM = "0.42.0"
+
 // sinceAgentFollowups is the release that shipped the agent workloads
 // follow-ups (router_boot_id, instance_last_stderr, instance_mask): the
 // branch's single MINOR bump.
@@ -785,6 +789,14 @@ var Features = []Feature{
 	//
 	// Since is 0.41.0 (the file areas phases 2-5 bump).
 	{Name: FeatureAreaExclusive, Since: sinceAreaSync},
+	// workload_vm: this agent can run a workload container inside a QEMU/KVM
+	// microVM (the vm isolation kind) and honours the workload_require_vm
+	// policy. Declared unconditionally, like workload_docker: whether the
+	// host may run VMs (opt-in, detection, reason codes) travels in
+	// Sample.Workload and its caps.
+	//
+	// Since is 0.42.0 (the VM isolation bump).
+	{Name: FeatureWorkloadVM, Since: sinceWorkloadVM},
 }
 
 // FeatureAreaStore names the area_store feature (see its registry entry).
@@ -800,6 +812,9 @@ const FeatureAreaSync = "area_sync"
 // FeatureWorkloadVolumes names the workload_volumes feature (see its
 // registry entry).
 const FeatureWorkloadVolumes = "workload_volumes"
+
+// FeatureWorkloadVM names the workload_vm feature (see its registry entry).
+const FeatureWorkloadVM = "workload_vm"
 
 // FeatureStorageVersions names the storage_versions feature (see its
 // registry entry): versioned models, binary variants and platforms.

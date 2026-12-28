@@ -30,6 +30,8 @@ type ensurer interface {
 	InstanceLastStderr(ctx context.Context, id, key string) (StderrTail, error)
 	AddInstanceMask(ctx context.Context, id, key string, values []MaskValue) (masked int, err error)
 	InstanceAreaStates(ctx context.Context, id, key string) ([]AreaSyncState, error)
+	// Transport reaches the addresses Ensure and EnsureInstance answer.
+	Transport() http.RoundTripper
 }
 
 // Request headers the router handles itself: the JWT the gateway sends for an
@@ -79,12 +81,13 @@ const (
 var forwardedHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Prefix"}
 
 // NewRouter serves /c/<id>/<rest> by reverse-proxying to the container's
-// loopback address. Every request needs the bearer token (constant-time
-// compare). The router never writes a status before the container answers: no
-// heartbeats, no synthetic 200, no deadline of its own (Ensure bounds the
-// start wait); the response streams unbuffered and Upgrade requests are
-// passed through. The token is never logged. A stdio MCP container serves
-// no HTTP: its only path is the stdio relay (stdio_relay.go).
+// address (loopback tcp, or vsock for a VM instance). Every request needs
+// the bearer token (constant-time compare). The router never writes a status
+// before the container answers: no heartbeats, no synthetic 200, no deadline
+// of its own (Ensure bounds the start wait); the response streams unbuffered
+// and Upgrade requests are passed through. The token is never logged. A
+// stdio MCP container serves no HTTP: its only path is the stdio relay
+// (stdio_relay.go).
 func NewRouter(rt *Runtime, token func() string) http.Handler {
 	return newRouter(rt, token, rt.upgraded.track)
 }
@@ -370,9 +373,11 @@ func (rt *router) resolve(w http.ResponseWriter, req *http.Request) (routed, boo
 	return rq, true
 }
 
-// proxy reverse-proxies the request to the container at addr.
+// proxy reverse-proxies the request to the container at addr, through
+// the runtime's transport (tcp, or vsock for a VM instance).
 func (rt *router) proxy(w http.ResponseWriter, req *http.Request, rq routed, addr string) {
 	proxy := &httputil.ReverseProxy{
+		Transport: rt.rt.Transport(),
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = addr

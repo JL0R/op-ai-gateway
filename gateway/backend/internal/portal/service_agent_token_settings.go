@@ -290,10 +290,12 @@ func (s *Service) tokenAgentView(ctx context.Context, record store.TokenRecord) 
 }
 
 // AgentServerRefDTO is a workload server a personal agent template may use, as
-// a reference: the id and the name only.
+// a reference: the id, the name and the isolation policy (container or vm), so
+// the editor can fix the isolation to VM on a vm-only server.
 type AgentServerRefDTO struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	IsolationPolicy string `json:"isolation_policy"`
 }
 
 // MyAgentServers lists the workload servers whose owner opted in
@@ -312,7 +314,7 @@ func (s *Service) MyAgentServers(ctx context.Context, principal auth.Token) ([]A
 	}
 	for _, srv := range servers {
 		if srv.UserAgentsAllowed && srv.HasRole(routing.ServerRoleWorkload) {
-			out = append(out, AgentServerRefDTO{ID: srv.ID, Name: srv.Name})
+			out = append(out, AgentServerRefDTO{ID: srv.ID, Name: srv.Name, IsolationPolicy: routing.NormalizeWorkloadIsolation(srv.WorkloadIsolation)})
 		}
 	}
 	slices.SortFunc(out, func(a, b AgentServerRefDTO) int { return strings.Compare(a.Name, b.Name) })

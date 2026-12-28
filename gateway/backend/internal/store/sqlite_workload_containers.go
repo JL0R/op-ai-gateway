@@ -16,7 +16,7 @@ import (
 
 const workloadContainerColumns = `id, slug, name, server_id, image, port, health_path, args, env, memory_mb, cpu_millis,
 	mode, idle_timeout_seconds, startup_timeout_seconds, admin_state, registry_auth, created_by, created_at, updated_at,
-	workload_type, volumes`
+	workload_type, volumes, isolation`
 
 func nullInt(v *int) any {
 	if v == nil {
@@ -76,10 +76,11 @@ func (s *SQLStore) CreateWorkloadContainer(ctx context.Context, c routing.Worklo
 		return err
 	}
 	_, err = s.exec(ctx, `insert into workload_containers (`+workloadContainerColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.Slug, c.Name, c.ServerID, c.Image, nullInt(c.Port), nullString(c.HealthPath), args, env,
 		c.MemoryMB, nullInt(c.CPUMillis), c.Mode, c.IdleTimeoutSeconds, c.StartupTimeoutSeconds, c.AdminState,
-		nullString(c.RegistryAuth), c.CreatedBy, c.CreatedAt, c.UpdatedAt, routing.NormalizeWorkloadType(c.WorkloadType), volumes)
+		nullString(c.RegistryAuth), c.CreatedBy, c.CreatedAt, c.UpdatedAt, routing.NormalizeWorkloadType(c.WorkloadType), volumes,
+		routing.NormalizeWorkloadIsolation(c.Isolation))
 	if err != nil {
 		// Foreign key first: SQLite words an FK failure as "constraint failed".
 		if s.dl.isForeignKeyViolation(err) {
@@ -107,11 +108,12 @@ func (s *SQLStore) UpdateWorkloadContainer(ctx context.Context, c routing.Worklo
 	res, err := s.exec(ctx, `update workload_containers set
 			name = ?, server_id = ?, image = ?, port = ?, health_path = ?, args = ?, env = ?, memory_mb = ?,
 			cpu_millis = ?, mode = ?, idle_timeout_seconds = ?, startup_timeout_seconds = ?, admin_state = ?,
-			registry_auth = ?, updated_at = ?, workload_type = ?, volumes = ?
+			registry_auth = ?, updated_at = ?, workload_type = ?, volumes = ?, isolation = ?
 		where id = ?`,
 		c.Name, c.ServerID, c.Image, nullInt(c.Port), nullString(c.HealthPath), args, env, c.MemoryMB,
 		nullInt(c.CPUMillis), c.Mode, c.IdleTimeoutSeconds, c.StartupTimeoutSeconds, c.AdminState,
-		nullString(c.RegistryAuth), c.UpdatedAt, routing.NormalizeWorkloadType(c.WorkloadType), volumes, c.ID)
+		nullString(c.RegistryAuth), c.UpdatedAt, routing.NormalizeWorkloadType(c.WorkloadType), volumes,
+		routing.NormalizeWorkloadIsolation(c.Isolation), c.ID)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
 			return ErrNotFound
@@ -178,7 +180,7 @@ func scanWorkloadContainer(row rowScanner) (routing.WorkloadContainer, error) {
 	var args, env, volumes string
 	err := row.Scan(&c.ID, &c.Slug, &c.Name, &c.ServerID, &c.Image, &port, &health, &args, &env, &c.MemoryMB, &cpu,
 		&c.Mode, &c.IdleTimeoutSeconds, &c.StartupTimeoutSeconds, &c.AdminState, &registry, &c.CreatedBy,
-		&c.CreatedAt, &c.UpdatedAt, &c.WorkloadType, &volumes)
+		&c.CreatedAt, &c.UpdatedAt, &c.WorkloadType, &volumes, &c.Isolation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.WorkloadContainer{}, ErrNotFound
 	}
@@ -365,6 +367,17 @@ func (s *SQLStore) SetServerUserAgentsAllowed(ctx context.Context, serverID stri
 	res, err := s.exec(ctx, `update ai_servers set user_agents_allowed = ? where id = ?`, allowed, serverID)
 	if err != nil {
 		return fmt.Errorf("set server user agents allowed: %w", err)
+	}
+	return requireAffected(res)
+}
+
+// SetServerWorkloadIsolation writes only the workload_isolation policy. An
+// unknown server is ErrNotFound.
+func (s *SQLStore) SetServerWorkloadIsolation(ctx context.Context, serverID, isolation string) error {
+	res, err := s.exec(ctx, `update ai_servers set workload_isolation = ? where id = ?`,
+		routing.NormalizeWorkloadIsolation(isolation), serverID)
+	if err != nil {
+		return fmt.Errorf("set server workload isolation: %w", err)
 	}
 	return requireAffected(res)
 }

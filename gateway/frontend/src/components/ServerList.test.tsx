@@ -350,6 +350,7 @@ function baseServerListApi(): ServerListApi {
     deleteServer: vi.fn(async () => ({ ok: true })),
     dismissGpuVendorNote: vi.fn(async () => undefined),
     downloadAgentBinary: vi.fn(async () => new Blob()),
+    downloadGuestBundle: vi.fn(async () => new Blob()),
     generateAgentToken: vi.fn(async () => ({
       secret: '',
       token: {
@@ -457,6 +458,7 @@ function baseServerListApi(): ServerListApi {
     setWorkloadKinds: vi.fn(),
     setServerWorkloadRouterPort: vi.fn(),
     setServerUserAgentsAllowed: vi.fn(),
+    setServerWorkloadIsolation: vi.fn(),
     rotateServerWorkloadRouterToken: vi.fn(),
     setServerRoles: vi.fn(),
     setServerAdminGroups: vi.fn(async () => makeServer('srv_1', 'healthy')),

@@ -177,6 +177,7 @@ func (r *Runtime) OpenStdio(ctx context.Context, target string) (*stdioRelay, er
 	rel := &stdioRelay{}
 	var c *ctr
 	var old *stdioRelay
+	var d backend
 	var dockerID string
 	restart := false
 	r.call(func() {
@@ -184,7 +185,7 @@ func (r *Runtime) OpenStdio(ctx context.Context, target string) (*stdioRelay, er
 		if x == nil || x.removed || x.busy || x.dockerID == "" || x.state != StateRunning || !x.runningStdio {
 			return
 		}
-		c, old, dockerID, restart = x, x.relay, x.dockerID, x.stdioUsed
+		c, old, d, dockerID, restart = x, x.relay, r.backendOf(x), x.dockerID, x.stdioUsed
 		x.relay, x.stdioUsed = rel, true
 		if restart {
 			x.stdioRestarting++
@@ -198,7 +199,6 @@ func (r *Runtime) OpenStdio(ctx context.Context, target string) (*stdioRelay, er
 	if old != nil {
 		old.shut()
 	}
-	d := r.o.Docker
 	if restart {
 		// Not cut short by the caller leaving: a half-done restart would
 		// read as an exit.

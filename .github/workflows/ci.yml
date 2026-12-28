@@ -7,8 +7,8 @@
 # tooling; the offline test of the opencode config generator
 # (gen-opencode-config.sh); the e2e:runtime Playwright suite; the
 # e2e:rpc-cluster suite against a real llama.cpp build; the agent end-to-end
-# test; and the agent-codex image build. Ready to run as soon as a runner is
-# attached to the repository.
+# test; the agent-codex image build; and the VM guest bundle build (no
+# upload). Ready to run as soon as a runner is attached to the repository.
 name: CI
 
 on:
@@ -102,9 +102,13 @@ jobs:
       # ~47s, so even a 4x-degraded runner stays an order of magnitude clear.
       - name: Format check + lint + test (server-agent)
         working-directory: server-agent
+        # The KVM end-to-end suite (internal/wlrt/vm) sits behind the kvm_e2e build
+        # tag and needs a KVM host, which the runner is not: vet and lint compile it
+        # (one tagged lint run also covers the untagged files); make test-vm-e2e runs it.
         run: |
           golangci-lint fmt --diff
-          golangci-lint run
+          go vet -tags kvm_e2e ./...
+          golangci-lint run --build-tags kvm_e2e
           go test ./...
       - name: Format check + lint + test (gateway-connect)
         working-directory: gateway-connect
@@ -196,6 +200,54 @@ jobs:
           # The pinned version must be in the result line of the initialize request (id 1).
           grep -E '^\{"jsonrpc":"2\.0","id":1,"result":.*"agentInfo":\{[^}]*"version":"2\.16\.1"' acp-initialize.out > /dev/null ||
             { echo "no initialize result with agentInfo.version 2.16.1" >&2; exit 1; }
+
+  # The VM guest bundle: fetch the pinned upstream inputs (server-agent/guest/*.lock,
+  # every download checked against its sha256), cross-build the static mke2fs in the
+  # pinned Alpine image and bundle them with op-guest, as the agent-builder image does
+  # for operators. A build check only: no artifact is uploaded (the repo and CI
+  # distribute no GPL binaries).
+  guest-bundle:
+    name: Guest bundle (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          # The same pin as the Go job (#387).
+          go-version: "1.26.10"
+      - name: The agent-builder's guest stage uses the image e2fsprogs.lock pins
+        run: |
+          image="$(sed -e 's/#.*//' server-agent/guest/e2fsprogs.lock | awk 'NF == 1 && /@sha256:/ {print $1}')"
+          grep -Fqx "FROM $image AS guest" gateway/deploy/Dockerfile.agent-builder ||
+            { echo "Dockerfile.agent-builder's guest stage does not use $image" >&2; exit 1; }
+      - name: Fetch, build and bundle
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: make guest-bundle ARCH="$ARCH"
+      - name: Check the bundle
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          version="$(sed -n 's/.*Version = "\(.*\)".*/\1/p' server-agent/internal/agent/agent.go | head -n1)"
+          tarball=".guest-bundle/op-guest-linux-$ARCH.tar.gz"
+          members="$(tar -tzf "$tarball" | sort | tr '\n' ' ')"
+          [ "$members" = "SOURCES guest.json initramfs vmlinuz " ] ||
+            { echo "tarball members: $members" >&2; exit 1; }
+          x="$(mktemp -d)"
+          tar -xzf "$tarball" -C "$x"
+          jq -e --arg v "$version" --arg a "$ARCH" '.version == $v and .arch == $a and (.proto | type) == "number"' "$x/guest.json"
+          grep -Eq '^linux [^ ]+ https://[^ ]+ sha256:[0-9a-f]{64}$' "$x/SOURCES"
+          grep -Eq '^e2fsprogs [^ ]+ https://[^ ]+ sha256:[0-9a-f]{64}$' "$x/SOURCES"
+          hashes="$(cat ".guest-bundle/hashes-$ARCH.txt")"
+          printf '%s\n' "$hashes" | grep -Eqx '[0-9a-f]{64}:[0-9a-f]{64}:[0-9a-f]{64}' ||
+            { echo "hashes-$ARCH.txt: $hashes" >&2; exit 1; }
+          # The hashes the agent build compiles in are those of the files shipped.
+          want="$(cd "$x" && for f in vmlinuz initramfs guest.json; do sha256sum "$f" | awk '{print $1}'; done | paste -sd: -)"
+          [ "$hashes" = "$want" ] || { echo "hashes $hashes, files $want" >&2; exit 1; }
 
   docs:
     name: Docs (links, index, openapi)

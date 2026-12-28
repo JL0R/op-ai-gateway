@@ -570,3 +570,74 @@ func TestAgentTemplateWriteErrorMapping(t *testing.T) {
 		}
 	}
 }
+
+// TestEffectiveIsolationOnVMOnlyServer: on a server whose policy is vm, every
+// definition there runs as vm (a generic definition and a personal agent
+// template alike), while its own isolation field stays what it was set to.
+func TestEffectiveIsolationOnVMOnlyServer(t *testing.T) {
+	x := newAgentTemplateFixture(t)
+	if _, err := x.s.SetServerUserAgentsAllowed(x.ctx, x.wlCM, x.wl.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	ctr := x.container(t, routing.WorkloadTypeGeneric, func(r *WorkloadContainerRequest) { r.CPUMillis = intPtr(2500) })
+	if ctr.Isolation != "container" || ctr.EffectiveIsolation != "container" || ctr.VCPUs != 0 {
+		t.Fatalf("container policy: %q/%q vcpus %d, want container/container and no vcpus", ctr.Isolation, ctr.EffectiveIsolation, ctr.VCPUs)
+	}
+	in := x.input("mine")
+	in.Personal = true
+	mine := x.create(t, x.own, in)
+	if c := mine.Container; c == nil || c.Isolation != "container" || c.EffectiveIsolation != "container" {
+		t.Fatalf("personal template container = %+v", mine.Container)
+	}
+
+	if _, err := x.s.SetServerWorkloadIsolation(x.ctx, x.wlCM, x.wl.ID, "vm"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := x.s.ListWorkloadContainers(x.ctx, x.wlCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *WorkloadContainerDTO
+	for i := range list {
+		if list[i].ID == ctr.ID {
+			got = &list[i]
+		}
+	}
+	if got == nil || got.Isolation != "container" || got.EffectiveIsolation != "vm" || got.VCPUs != 3 {
+		t.Fatalf("vm policy: %+v, want own container, effective vm, 3 vcpus", got)
+	}
+	reloaded, err := x.s.GetAgentTemplate(x.ctx, x.own, mine.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := reloaded.Container; c == nil || c.Isolation != "container" || c.EffectiveIsolation != "vm" {
+		t.Fatalf("personal template on a vm server = %+v, want own container, effective vm", reloaded.Container)
+	}
+}
+
+func TestAgentTemplateIsolation(t *testing.T) {
+	x := newAgentTemplateFixture(t)
+	in := x.input("iso")
+	in.Isolation = "kata"
+	if _, err := x.s.CreateAgentTemplate(x.ctx, x.wlCM, in); !errors.Is(err, ErrContainerIsolationInvalid) {
+		t.Fatalf("create kata = %v, want ErrContainerIsolationInvalid", err)
+	}
+	in.Isolation = "vm"
+	dto := x.create(t, x.wlCM, in)
+	if c := dto.Container; c == nil || c.Isolation != "vm" || c.EffectiveIsolation != "vm" {
+		t.Fatalf("create vm: %+v", dto.Container)
+	}
+	// An update that leaves isolation empty keeps it; Input carries it along.
+	upd := x.input("iso")
+	got, err := x.s.UpdateAgentTemplate(x.ctx, x.wlCM, dto.ID, upd)
+	if err != nil || got.Container.Isolation != "vm" {
+		t.Fatalf("update with empty isolation: %+v %v, want vm kept", got.Container, err)
+	}
+	if in := got.Input(); in.Isolation != "vm" {
+		t.Fatalf("Input().Isolation = %q, want vm", in.Isolation)
+	}
+	upd.Isolation = "container"
+	if got, err = x.s.UpdateAgentTemplate(x.ctx, x.wlCM, dto.ID, upd); err != nil || got.Container.Isolation != "container" {
+		t.Fatalf("update to container: %+v %v", got.Container, err)
+	}
+}

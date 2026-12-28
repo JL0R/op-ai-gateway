@@ -4,10 +4,13 @@
 package wlrt
 
 // admit is the pure admission rule (spec §8.3): c may start when the
-// containers already holding or acquiring a Docker container stay under
-// MaxContainers, and its memory limit fits live available host memory minus
-// the reserve and minus the limits of containers admitted but not running
-// yet (their memory is not in the live reading). No eviction.
+// containers already holding or acquiring a Docker container (or a VM)
+// stay under MaxContainers, and its memory limit fits live available host
+// memory minus the reserve and minus the limits of containers admitted but
+// not running yet (their memory is not in the live reading). A VM needs
+// VMOverheadMB beyond its limit: c's own, and one for every VM held or
+// pending; the image preparations in flight (each a VM of its own) count
+// like a pending start. No eviction.
 func (r *Runtime) admit(c *ctr) bool {
 	held, pendingMB := 0, 0
 	for _, o := range r.ctrs {
@@ -23,6 +26,9 @@ func (r *Runtime) admit(c *ctr) bool {
 			// reading yet. One already running in Docker is.
 			pendingMB += o.spec.MemoryMB
 		}
+		if be := r.backendOf(o); be != nil && be.Kind() == IsolationVM {
+			pendingMB += r.o.VMOverheadMB
+		}
 	}
 	if held >= r.o.MaxContainers {
 		return false
@@ -36,7 +42,14 @@ func (r *Runtime) admit(c *ctr) bool {
 		// being best-effort): only the count limit applies.
 		return true
 	}
-	return c.spec.MemoryMB <= avail-r.o.MemoryReserveMB-pendingMB
+	if p, ok := r.vmBackend().(preparing); ok {
+		pendingMB += p.PreparingMB()
+	}
+	need := c.spec.MemoryMB
+	if c.spec.isolation() == IsolationVM {
+		need += r.o.VMOverheadMB
+	}
+	return need <= avail-r.o.MemoryReserveMB-pendingMB
 }
 
 // tryAdmit starts c when admitted; otherwise c waits in starting with reason

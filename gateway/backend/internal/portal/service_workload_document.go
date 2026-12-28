@@ -73,6 +73,10 @@ type AgentWorkloadContainerDTO struct {
 	// keeps such a copy by age only; a listed empty set is []. Not part of
 	// SpecHash: a user's new volume restarts nothing.
 	VolumeAreaIDs *[]string `json:"volume_area_ids,omitempty"`
+	// Isolation is "vm" for an entry the agent runs in a VM (its effective
+	// isolation: its own setting or the server's policy) and omitted for a
+	// container. Part of SpecHash only when set, so a container keeps its hash.
+	Isolation string `json:"isolation,omitempty"`
 	// credentialEnvs is a per_user server's credential declarations as sorted
 	// "name=env" pairs. It is not sent (the agent learns the values from the
 	// request that creates an instance) but is part of SpecHash: a field
@@ -91,6 +95,9 @@ type AgentWorkloadDocumentDTO struct {
 	RouterPort  int                         `json:"router_port"`
 	RouterToken string                      `json:"router_token"`
 	Containers  []AgentWorkloadContainerDTO `json:"containers"`
+	// IsolationPolicy is "vm" while the server's policy is vm only (the agent
+	// refuses any entry that is not vm), omitted for the default container.
+	IsolationPolicy string `json:"isolation_policy,omitempty"`
 	// AwaitsAgentFeatures marks a document derived while the agent's feature
 	// declaration is unknown (after a gateway start): it is held (503), never
 	// served, and never part of the wire form.
@@ -133,26 +140,53 @@ func (s *Service) ReconcileWorkloadRouterPolicy(serverID string) {
 	}
 }
 
-// workloadDockerEnabled reports whether the server carries the workload role
-// with the docker kind enabled.
-func (s *Service) workloadDockerEnabled(ctx context.Context, srv routing.AIServer) (bool, error) {
+// workloadRuntimeKinds reports which container runtimes are enabled on the
+// server: the docker kind and the vm/qemu kind, each only while the server
+// carries the workload role.
+func (s *Service) workloadRuntimeKinds(ctx context.Context, srv routing.AIServer) (docker, vm bool, err error) {
 	if !srv.HasRole(routing.ServerRoleWorkload) {
-		return false, nil
+		return false, false, nil
 	}
 	kinds, err := s.routes.WorkloadKinds(ctx, srv.ID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return slices.Contains(kinds, routing.WorkloadKind{Kind: routing.WorkloadKindDocker}), nil
+	docker, vm = runtimeKindsIn(kinds)
+	return docker, vm, nil
+}
+
+// runtimeKindsIn reports whether kinds holds the docker kind and the vm/qemu
+// kind.
+func runtimeKindsIn(kinds []routing.WorkloadKind) (docker, vm bool) {
+	return slices.Contains(kinds, routing.WorkloadKind{Kind: routing.WorkloadKindDocker}),
+		slices.Contains(kinds, routing.WorkloadKind{Kind: routing.WorkloadKindVM, Hypervisor: routing.HypervisorQEMU})
+}
+
+// workloadRouterEnabled reports whether the agent's container router runs on
+// the server: the workload role with the docker or the vm/qemu kind enabled.
+func (s *Service) workloadRouterEnabled(ctx context.Context, srv routing.AIServer) (bool, error) {
+	docker, vm, err := s.workloadRuntimeKinds(ctx, srv)
+	return docker || vm, err
+}
+
+// documentIncludes reports whether an entry whose effective isolation is
+// effective goes into the workload document: a container needs the docker
+// kind, a vm the vm/qemu kind and an agent that declares workload_vm (an older
+// one would run it as a container).
+func documentIncludes(effective string, docker, vm, vmDeclared bool) bool {
+	if effective == routing.WorkloadIsolationVM {
+		return vm && vmDeclared
+	}
+	return docker
 }
 
 // workloadRouterPortInUse returns the server's effective workload router port
 // (AIServer.EffectiveWorkloadRouterPort) and whether it is in use: the server
-// carries the workload role with the docker kind enabled, so the agent's
-// container router listens there. Application ports and auto-assigned proxy
-// ports must avoid it.
+// carries the workload role with the docker or the vm/qemu kind enabled, so
+// the agent's container router listens there. Application ports and
+// auto-assigned proxy ports must avoid it.
 func (s *Service) workloadRouterPortInUse(ctx context.Context, srv routing.AIServer) (int, bool, error) {
-	enabled, err := s.workloadDockerEnabled(ctx, srv)
+	enabled, err := s.workloadRouterEnabled(ctx, srv)
 	if err != nil || !enabled {
 		return 0, false, err
 	}
@@ -177,11 +211,13 @@ func (s *Service) workloadFeatureState(serverID string) (known, declared bool) {
 const workloadRouterPolicyStartupGrace = 10 * time.Minute
 
 // workloadRouterPolicyPort is the router port the server's access policy must
-// open: the effective port while the server has the workload role with docker
-// enabled and its agent declares workload_docker. While the declaration is not
-// known in this process (a gateway restart, an unreadable sample) the port is
-// closed: an agent that never declares must not keep it open. It reopens on
-// the first sample that declares workload_docker (ReconcileWorkloadRouterPolicy).
+// open: the effective port while the server has the workload role with the
+// docker or the vm/qemu kind enabled and its agent declares workload_docker
+// (the router's feature, declared by every agent that has one). While the
+// declaration is not known in this process (a gateway restart, an unreadable
+// sample) the port is closed: an agent that never declares must not keep it
+// open. It reopens on the first sample that declares workload_docker
+// (ReconcileWorkloadRouterPolicy).
 // 0 = closed. The one exception is the startup grace of workloadRouterHeldPort,
 // which keeps (never opens) the port across a gateway restart.
 func (s *Service) workloadRouterPolicyPort(ctx context.Context, srv routing.AIServer) (int, error) {
@@ -191,7 +227,7 @@ func (s *Service) workloadRouterPolicyPort(ctx context.Context, srv routing.AISe
 	if known, declared := s.workloadFeatureState(srv.ID); !known || !declared {
 		return 0, nil
 	}
-	enabled, err := s.workloadDockerEnabled(ctx, srv)
+	enabled, err := s.workloadRouterEnabled(ctx, srv)
 	if err != nil || !enabled {
 		return 0, err
 	}
@@ -201,12 +237,13 @@ func (s *Service) workloadRouterPolicyPort(ctx context.Context, srv routing.AISe
 // workloadRouterHeldPort is the effective router port a reconcile keeps open
 // although the agent's workload_docker declaration is unknown: within
 // workloadRouterPolicyStartupGrace of this process's start, for a server with
-// the workload role and docker enabled. After a gateway restart every
-// declaration is unknown until the agent's first sample, while the NetBird
-// reconcile loop runs at once; closing the port there only to reopen it on that
-// sample would churn the policy of every workload server. It only keeps: a
-// port the policy does not already open is not opened (activeAppPortsKeeping),
-// and past the grace an agent that never declared loses it. 0 = nothing held.
+// the workload role and the docker or vm/qemu kind enabled. After a gateway
+// restart every declaration is unknown until the agent's first sample, while
+// the NetBird reconcile loop runs at once; closing the port there only to
+// reopen it on that sample would churn the policy of every workload server.
+// It only keeps: a port the policy does not already open is not opened
+// (activeAppPortsKeeping), and past the grace an agent that never declared
+// loses it. 0 = nothing held.
 func (s *Service) workloadRouterHeldPort(ctx context.Context, srv routing.AIServer) (int, error) {
 	if !srv.HasRole(routing.ServerRoleWorkload) {
 		return 0, nil
@@ -217,7 +254,7 @@ func (s *Service) workloadRouterHeldPort(ctx context.Context, srv routing.AIServ
 	if s.workload.processStart.IsZero() || s.clock().Sub(s.workload.processStart) >= workloadRouterPolicyStartupGrace {
 		return 0, nil
 	}
-	enabled, err := s.workloadDockerEnabled(ctx, srv)
+	enabled, err := s.workloadRouterEnabled(ctx, srv)
 	if err != nil || !enabled {
 		return 0, err
 	}
@@ -282,15 +319,17 @@ func (s *Service) checkWorkloadRouterPort(ctx context.Context, srv routing.AISer
 }
 
 // checkEnabledWorkloadRouterPort checks the server's effective router port
-// (checkWorkloadRouterPort) when kindsAfter turns docker on for a server with
-// the workload role. Adding the role needs no check: dropping the role clears
-// the kinds, so docker is never enabled at the moment the role returns.
+// (checkWorkloadRouterPort) when kindsAfter turns the router on (the first of
+// the docker and vm/qemu kinds) for a server with the workload role. Adding
+// the role needs no check: dropping the role clears the kinds, so neither is
+// enabled at the moment the role returns.
 func (s *Service) checkEnabledWorkloadRouterPort(ctx context.Context, srv routing.AIServer, kindsAfter []routing.WorkloadKind) error {
-	enabledBefore, err := s.workloadDockerEnabled(ctx, srv)
+	enabledBefore, err := s.workloadRouterEnabled(ctx, srv)
 	if err != nil {
 		return err
 	}
-	if enabledBefore || !srv.HasRole(routing.ServerRoleWorkload) || !slices.Contains(kindsAfter, routing.WorkloadKind{Kind: routing.WorkloadKindDocker}) {
+	dockerAfter, vmAfter := runtimeKindsIn(kindsAfter)
+	if enabledBefore || !srv.HasRole(routing.ServerRoleWorkload) || (!dockerAfter && !vmAfter) {
 		return nil
 	}
 	return s.checkWorkloadRouterPort(ctx, srv, srv.WorkloadRouterPort)
@@ -385,9 +424,20 @@ func workloadSpecHash(c AgentWorkloadContainerDTO) string {
 		// Volumes count only when there are any, so a container without
 		// volumes keeps the hash it had before they existed.
 		Volumes []volumeHashEntry `json:"volumes,omitempty"`
-	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, typeInHash(c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances), perUserCredentialEnvs(c), volumesInHash(c.Volumes)})
+		// Isolation is set only for vm, so a container keeps the hash it had
+		// before isolation existed; a switch either way recreates the entry.
+		Isolation string `json:"isolation,omitempty"`
+	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, typeInHash(c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances), perUserCredentialEnvs(c), volumesInHash(c.Volumes), vmOnly(c.Isolation)})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// vmOnly is the isolation as the spec hash carries it: vm, else nothing.
+func vmOnly(isolation string) string {
+	if isolation == routing.WorkloadIsolationVM {
+		return isolation
+	}
+	return ""
 }
 
 // perUserCredentialEnvs is c's credential declarations for the spec hash:
@@ -400,21 +450,40 @@ func perUserCredentialEnvs(c AgentWorkloadContainerDTO) []string {
 	return c.credentialEnvs
 }
 
-// agentWorkloadContainer builds one container's document entry, decrypting
-// its secrets and registry credential. A value that cannot be opened is an
-// error naming the container only, never the value.
+// agentWorkloadContainer builds one container's document entry under the
+// isolation policy of its stored server, decrypting its secrets and registry
+// credential. A value that cannot be opened is an error naming the container
+// only, never the value.
 func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.WorkloadContainer) (AgentWorkloadContainerDTO, error) {
-	return s.agentWorkloadContainerWith(ctx, c, s.readVolumeAreaIndex(ctx))
+	srvIsolation, err := s.serverWorkloadIsolation(ctx, c.ServerID)
+	if err != nil {
+		return AgentWorkloadContainerDTO{}, err
+	}
+	return s.agentWorkloadContainerWith(ctx, c, s.readVolumeAreaIndex(ctx), srvIsolation)
+}
+
+// serverWorkloadIsolation is the stored isolation policy of serverID; an
+// unknown server has the default (container).
+func (s *Service) serverWorkloadIsolation(ctx context.Context, serverID string) (string, error) {
+	srv, err := s.routes.AIServerByID(ctx, serverID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return routing.WorkloadIsolationContainer, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return routing.NormalizeWorkloadIsolation(srv.WorkloadIsolation), nil
 }
 
 // agentWorkloadContainerWith is agentWorkloadContainer with the volume
-// areas of the whole document read once (nil: no area list is sent).
-func (s *Service) agentWorkloadContainerWith(ctx context.Context, c routing.WorkloadContainer, areas volumeAreaIndex) (AgentWorkloadContainerDTO, error) {
+// areas of the whole document read once (nil: no area list is sent) and the
+// server's isolation policy srvIsolation given.
+func (s *Service) agentWorkloadContainerWith(ctx context.Context, c routing.WorkloadContainer, areas volumeAreaIndex, srvIsolation string) (AgentWorkloadContainerDTO, error) {
 	secrets, registry, err := s.openWorkloadSecrets(ctx, c)
 	if err != nil {
 		return AgentWorkloadContainerDTO{}, err
 	}
-	entry := workloadContainerEntry(c, secrets, registry)
+	entry := workloadContainerEntry(c, secrets, registry, routing.EffectiveWorkloadIsolation(c, routing.AIServer{WorkloadIsolation: srvIsolation}))
 	if c.WorkloadType == routing.WorkloadTypeMcp {
 		if err := s.applyMcpFields(ctx, c, &entry); err != nil {
 			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: mcp settings: %w", c.ID, err)
@@ -517,14 +586,15 @@ func (s *Service) applyMcpFields(ctx context.Context, c routing.WorkloadContaine
 }
 
 // workloadContainerEntry is c's document entry with the given plaintext
-// secrets and registry credential.
-func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]string, registry string) AgentWorkloadContainerDTO {
+// secrets and registry credential, run with the effective isolation
+// (routing.EffectiveWorkloadIsolation).
+func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]string, registry, effective string) AgentWorkloadContainerDTO {
 	dto := AgentWorkloadContainerDTO{
 		ID: c.ID, Slug: c.Slug, Name: c.Name, Image: c.Image, Port: c.Port, HealthPath: c.HealthPath,
 		Args: append([]string{}, c.Args...), Env: map[string]string{}, Secrets: secrets, RegistryAuth: registry,
 		MemoryMB: c.MemoryMB, CPUMillis: c.CPUMillis, Mode: c.Mode, AdminState: c.AdminState,
 		IdleTimeoutSeconds: c.IdleTimeoutSeconds, StartupTimeoutSeconds: c.StartupTimeoutSeconds,
-		WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType),
+		WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType), Isolation: vmOnly(effective),
 	}
 	maps.Copy(dto.Env, c.Env)
 	dto.SpecHash = workloadSpecHash(dto)
@@ -532,9 +602,10 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 }
 
 // budgetContainerEntry is c's document entry for the budget: the entry with
-// its volumes at their largest (budgetVolumes).
+// its volumes at their largest (budgetVolumes), run as a vm (the longer form,
+// whatever the server's policy turns into).
 func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadContainer, secrets map[string]string, registry string, areas volumeAreaIndex) (AgentWorkloadContainerDTO, error) {
-	e := workloadContainerEntry(c, secrets, registry)
+	e := workloadContainerEntry(c, secrets, registry, routing.WorkloadIsolationVM)
 	perUser := false
 	if len(c.Volumes) > 0 {
 		var err error
@@ -612,9 +683,9 @@ func (s *Service) budgetSecrets(ctx context.Context, id string) (map[string]stri
 // serverID's workload document would exceed workloadDocumentBudgetBytes
 // (ErrContainerDocumentTooLarge). next is the container as it will be stored
 // (its registry credential sealed), secrets its plaintext secrets (nil = the
-// stored ones). The size is that of the document with docker enabled and a
-// full-length router token, whatever the server's state, so enabling docker
-// later never pushes it over. Concurrent writes are not serialized: the
+// stored ones). The size is that of the document with every entry included, a
+// full-length router token and the vm policy, whatever the server's state, so
+// enabling a kind or switching the policy later never pushes it over. Concurrent writes are not serialized: the
 // budget's distance to the 1 MiB frame limit and the push path's own check
 // (gateway pushWorkloadDocumentPass) absorb that.
 func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID string, next routing.WorkloadContainer, secrets map[string]string) error {
@@ -624,7 +695,10 @@ func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID stri
 	}
 	full := strings.Repeat("0", 64)
 	areas := s.readVolumeAreaIndex(ctx)
-	doc := AgentWorkloadDocumentDTO{ETag: full, RouterPort: 65535, RouterToken: full, Containers: make([]AgentWorkloadContainerDTO, 0, len(defs)+1)}
+	doc := AgentWorkloadDocumentDTO{
+		ETag: full, RouterPort: 65535, RouterToken: full, IsolationPolicy: routing.WorkloadIsolationVM,
+		Containers: make([]AgentWorkloadContainerDTO, 0, len(defs)+1),
+	}
 	for _, c := range defs {
 		if c.ID == next.ID {
 			continue
@@ -669,9 +743,12 @@ func agentWorkloadDocumentETag(doc AgentWorkloadDocumentDTO) string {
 }
 
 // AgentWorkloadDocument derives serverID's workload document: while the server
-// has the workload role and docker enabled, the router's effective port and
-// token and the container definitions with decrypted secrets; otherwise router
-// port 0 (the agent does not listen) and no containers. The document is held
+// has the workload role and the docker or the vm/qemu kind enabled, the
+// router's effective port and token, the isolation policy (vm only) and the
+// definitions with decrypted secrets that can run there (documentIncludes:
+// a container needs docker, a vm the vm/qemu kind and an agent declaring
+// workload_vm); otherwise router port 0 (the agent does not listen) and no
+// containers. The document is held
 // (AwaitsAgentFeatures) while the agent's declaration is unknown. Any store or
 // decrypt error is returned: the agent treats the first document it applies as
 // authoritative, so one derived from a failed read must never be served as an
@@ -694,14 +771,17 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 	if err != nil {
 		return AgentWorkloadDocumentDTO{}, err
 	}
-	enabled, err := s.workloadDockerEnabled(ctx, srv)
+	docker, vm, err := s.workloadRuntimeKinds(ctx, srv)
 	if err != nil {
 		return AgentWorkloadDocumentDTO{}, err
 	}
-	if !enabled {
+	if !docker && !vm {
 		doc.ETag = agentWorkloadDocumentETag(doc)
 		return doc, nil
 	}
+	vmDeclared := s.agentFeatures != nil && s.agentFeatures.Has(serverID, AgentFeatureWorkloadVM)
+	srvIsolation := routing.NormalizeWorkloadIsolation(srv.WorkloadIsolation)
+	doc.IsolationPolicy = vmOnly(srvIsolation)
 	doc.RouterPort = srv.EffectiveWorkloadRouterPort()
 	if doc.RouterToken, err = s.workloadRouterToken(ctx, serverID); err != nil {
 		return AgentWorkloadDocumentDTO{}, fmt.Errorf("workload router token: %w", err)
@@ -714,7 +794,10 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 	slices.SortFunc(defs, func(a, b routing.WorkloadContainer) int { return strings.Compare(a.ID, b.ID) })
 	areas := s.readVolumeAreaIndex(ctx)
 	for _, c := range defs {
-		entry, err := s.agentWorkloadContainerWith(ctx, c, areas)
+		if !documentIncludes(routing.EffectiveWorkloadIsolation(c, srv), docker, vm, vmDeclared) {
+			continue
+		}
+		entry, err := s.agentWorkloadContainerWith(ctx, c, areas, srvIsolation)
 		if err != nil {
 			return AgentWorkloadDocumentDTO{}, err
 		}

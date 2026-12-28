@@ -92,11 +92,27 @@ func TestWorkloadKindStates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := workloadKindStates(tt.enabled, tt.caps, tt.online, tt.known, tt.hasFeatr)
+			got := workloadKindStates(tt.enabled, tt.caps, tt.online, tt.known, tt.hasFeatr, true)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
 			}
 		})
+	}
+}
+
+// An agent without workload_vm (one older than 0.42.0, which ran the old qemu
+// probe) shows the vm kind as agent_unsupported, as every vm definition on it
+// reads; the docker kind is not affected.
+func TestWorkloadKindStatesVMNeedsWorkloadVM(t *testing.T) {
+	enabled := []routing.WorkloadKind{{Kind: "docker"}, {Kind: "vm", Hypervisor: "qemu"}}
+	caps := &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}, QEMU: &WorkloadKindCaps{Allowed: true, Available: true}}
+	got := workloadKindStates(enabled, caps, true, true, true, false)
+	want := []WorkloadKindDTO{
+		{Kind: "docker", Enabled: true, State: "usable"},
+		{Kind: "vm", Hypervisor: "qemu", Enabled: true, State: "agent_unsupported"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
 
@@ -386,5 +402,134 @@ func TestParseWorkloadCapsSyncAndLeaseHolder(t *testing.T) {
 		if st := caps.Containers[i]; st.Sync != w.sync || st.LeaseHolderServer != w.holder {
 			t.Errorf("%s: sync=%q holder=%q, want %q %q", st.ID, st.Sync, st.LeaseHolderServer, w.sync, w.holder)
 		}
+	}
+}
+
+func TestSetServerWorkloadIsolation(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, _, aiCM, wl, aiWl := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	var changed []string
+	s.SetWorkloadContainerDocumentChangedHook(func(id string) { changed = append(changed, id) })
+
+	dto, err := s.SetServerWorkloadIsolation(ctx, wlCM, wl.ID, "vm")
+	if err != nil || dto.Workload == nil || dto.Workload.IsolationPolicy != "vm" {
+		t.Fatalf("manager: %+v %v, want policy vm in the workload block", dto.Workload, err)
+	}
+	if srv, _ := f.e.routes.AIServerByID(ctx, wl.ID); srv.WorkloadIsolation != "vm" {
+		t.Fatalf("stored policy = %q, want vm", srv.WorkloadIsolation)
+	}
+	if !slices.Equal(changed, []string{wl.ID}) {
+		t.Fatalf("document hook = %v, want [%s]", changed, wl.ID)
+	}
+	changed = nil
+	for name, p := range map[string]auth.Token{"stranger": f.stranger, "stCM": f.stCM, "aiCM": aiCM} {
+		if _, err := s.SetServerWorkloadIsolation(ctx, p, wl.ID, "container"); !errors.Is(err, ErrServerNotFound) {
+			t.Fatalf("%s = %v, want ErrServerNotFound", name, err)
+		}
+	}
+	if _, err := s.SetServerWorkloadIsolation(ctx, aiCM, aiWl.ID, "vm"); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("AI-only caller on a dual server = %v, want ErrServerNotFound", err)
+	}
+	if _, err := s.SetServerWorkloadIsolation(ctx, f.system, f.ai.ID, "vm"); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("ai-only server = %v, want ErrServerNotFound", err)
+	}
+	for _, bad := range []string{"x", "", "VM", "vm_only"} {
+		if _, err := s.SetServerWorkloadIsolation(ctx, wlCM, wl.ID, bad); !errors.Is(err, ErrWorkloadIsolationInvalid) {
+			t.Fatalf("isolation %q = %v, want ErrWorkloadIsolationInvalid", bad, err)
+		}
+	}
+	if srv, _ := f.e.routes.AIServerByID(ctx, wl.ID); srv.WorkloadIsolation != "vm" || len(changed) != 0 {
+		t.Fatalf("a refused write changed something: policy %q, hook %v", srv.WorkloadIsolation, changed)
+	}
+	if dto, err = s.SetServerWorkloadIsolation(ctx, f.owner, wl.ID, "container"); err != nil || dto.Workload.IsolationPolicy != "container" {
+		t.Fatalf("owner back to container: %+v %v", dto.Workload, err)
+	}
+	setWorkloadModule(t, s, false)
+	if _, err := s.SetServerWorkloadIsolation(ctx, wlCM, wl.ID, "vm"); !errors.Is(err, ErrWorkloadModuleDisabled) {
+		t.Fatalf("module off = %v, want ErrWorkloadModuleDisabled", err)
+	}
+}
+
+func TestServerWorkloadIsolationMismatch(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	reader := fakeAgentPresenceReader{reporting: map[string]bool{}}
+	svc, routes := newAgentStatusTestService(t, now, reader)
+	ctx := context.Background()
+	tests := []struct {
+		name         string
+		policy       string
+		online       bool
+		caps         *WorkloadCaps
+		wantPolicy   string
+		wantRequire  bool
+		wantMismatch bool
+	}{
+		{"container policy, agent requires vm", "container", true, &WorkloadCaps{RequireVM: true}, "container", true, true},
+		{"vm policy, agent requires vm", "vm", true, &WorkloadCaps{RequireVM: true}, "vm", true, false},
+		{"vm policy, agent does not require vm", "vm", true, &WorkloadCaps{}, "vm", false, true},
+		{"container policy, agent does not require vm", "container", true, &WorkloadCaps{}, "container", false, false},
+		{"caps unknown", "vm", true, nil, "vm", false, false},
+		{"agent offline keeps its stale report out", "container", false, &WorkloadCaps{RequireVM: true}, "container", false, false},
+		{"unset policy reads as container", "", true, &WorkloadCaps{}, "container", false, false},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id := "srv_m" + strconv.Itoa(i)
+			srv := routing.AIServer{ID: id, Name: id, Domain: id + ".example.test", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleWorkload}, CreatedAt: now, UpdatedAt: now}
+			if err := routes.CreateAIServer(ctx, srv); err != nil {
+				t.Fatal(err)
+			}
+			if tt.policy != "" {
+				if err := routes.SetServerWorkloadIsolation(ctx, id, tt.policy); err != nil {
+					t.Fatal(err)
+				}
+			}
+			srv, err := routes.AIServerByID(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader.reporting[id] = tt.online
+			svc.agentFeatures = fakeAgentFeatures{id: {AgentFeatureWorkloadRole}}
+			svc.NoteWorkloadCaps(id, tt.caps)
+			dto, err := svc.serverWorkloadDTO(ctx, srv, nil, false)
+			if err != nil || dto == nil {
+				t.Fatalf("dto = %+v %v", dto, err)
+			}
+			if dto.IsolationPolicy != tt.wantPolicy || dto.RequireVM != tt.wantRequire || dto.IsolationMismatch != tt.wantMismatch {
+				t.Fatalf("policy %q require_vm %v mismatch %v, want %q %v %v", dto.IsolationPolicy, dto.RequireVM, dto.IsolationMismatch, tt.wantPolicy, tt.wantRequire, tt.wantMismatch)
+			}
+		})
+	}
+}
+
+func TestParseWorkloadCapsRequireVM(t *testing.T) {
+	caps, ok := ParseWorkloadCaps(json.RawMessage(`{"docker":{"allowed":true,"available":true},"require_vm":true}`))
+	if !ok || !caps.RequireVM || caps.Docker == nil {
+		t.Fatalf("require_vm true: ok=%v caps=%+v", ok, caps)
+	}
+	if cp := cloneWorkloadCaps(caps); !cp.RequireVM {
+		t.Fatal("cloneWorkloadCaps dropped RequireVM")
+	}
+	caps, ok = ParseWorkloadCaps(json.RawMessage(`{"docker":{"allowed":true,"available":true},"qemu":{"allowed":true},"require_vm":"yes","containers":[{"id":"ctr_1","state":"running"}]}`))
+	if !ok || caps.RequireVM || caps.Docker == nil || !caps.Docker.Available || caps.QEMU == nil || len(caps.Containers) != 1 {
+		t.Fatalf("wrong-typed require_vm: ok=%v caps=%+v, want the block parsed and RequireVM false", ok, caps)
+	}
+	if caps, ok = ParseWorkloadCaps(json.RawMessage(`{"docker":{"allowed":true}}`)); !ok || caps.RequireVM {
+		t.Fatalf("absent require_vm: ok=%v caps=%+v", ok, caps)
+	}
+}
+
+// The agent's isolation echo is not decoded, so no value of it costs an entry.
+func TestParseWorkloadContainerIgnoresIsolationEcho(t *testing.T) {
+	raw := `{"containers":[
+		{"id":"c_vm","state":"running","isolation":"vm"},
+		{"id":"c_ctr","state":"running","isolation":"container"},
+		{"id":"c_none","state":"running"},
+		{"id":"c_bad","state":"running","isolation":"x"},
+		{"id":"c_typed","state":"running","isolation":7}]}`
+	caps, ok := ParseWorkloadCaps(json.RawMessage(raw))
+	if !ok || len(caps.Containers) != 5 || caps.DroppedContainers != 0 {
+		t.Fatalf("caps = %+v, ok=%v, want every entry kept", caps, ok)
 	}
 }

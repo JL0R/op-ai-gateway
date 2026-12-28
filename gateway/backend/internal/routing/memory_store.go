@@ -402,7 +402,9 @@ func (m *MemoryStore) CreateAIServer(_ context.Context, host AIServer) error {
 	if _, ok := m.servers[host.ID]; ok {
 		return storeerr.ErrConflict
 	}
-	m.servers[host.ID] = copyAIServer(host)
+	created := copyAIServer(host)
+	created.WorkloadIsolation = NormalizeWorkloadIsolation(created.WorkloadIsolation)
+	m.servers[host.ID] = created
 	return nil
 }
 
@@ -422,6 +424,7 @@ func (m *MemoryStore) UpdateAIServer(_ context.Context, host AIServer) error {
 	updated.GPULegacyVendor, updated.GPUVendorNote = stored.GPULegacyVendor, stored.GPUVendorNote
 	updated.WorkloadRouterPort, updated.WorkloadRouterToken = stored.WorkloadRouterPort, stored.WorkloadRouterToken
 	updated.UserAgentsAllowed = stored.UserAgentsAllowed
+	updated.WorkloadIsolation = stored.WorkloadIsolation
 	m.servers[host.ID] = updated
 	return nil
 }

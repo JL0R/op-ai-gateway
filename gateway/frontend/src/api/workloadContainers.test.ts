@@ -124,6 +124,17 @@ describe('workloadContainersApi', () => {
   });
 });
 
+describe('setServerWorkloadIsolation', () => {
+  it('PUTs the isolation policy to /workload-isolation', async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(jsonResponse({ id: 'srv/1' }));
+    await createPortalApi(fetcher).setServerWorkloadIsolation('srv/1', 'vm');
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe('/api/portal/servers/srv%2F1/workload-isolation');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body)).toEqual({ isolation: 'vm' });
+  });
+});
+
 describe('subscribeWorkloadContainerLogs', () => {
   const sources: FakeSource[] = [];
   class FakeSource {

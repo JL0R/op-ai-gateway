@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 OnPrem AI Gateway contributors
+#
+# The pinned guest kernel: Alpine's linux-virt package, one line per arch.
+# fetch.sh downloads the apk and refuses it unless its sha256 matches.
+#
+# <arch> <apk url> <apk sha256> <kernel version> <source url> <source sha256> <aports commit>
+#
+# Alpine publishes no source packages. linux-virt is built from the
+# kernel.org source (<source url>, the full tarball of the same version)
+# plus the patches and configs in aports main/linux-lts at <aports commit>
+# (the "c:" field of the package's APKINDEX entry). Both go into the
+# bundle's SOURCES.
+#
+# To bump: take linux-virt from the current Alpine release's main/<arch>
+# APKINDEX, check its signature (apk verify with the keys of
+# /usr/share/apk/keys/<arch>), take the source sha256 from kernel.org's
+# sha256sums.asc, and update every field of both lines.
+x86_64 https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/linux-virt-7.3.11-r0.apk f74b08817b02fba8ec093c3c56f637b40bc6e059fc4543b404e67883f63654b6 7.3.11-r0 https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz 8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e c1bda537b33a8f4793b144f6ddb699f91b7ce373
+aarch64 https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/linux-virt-7.3.11-r0.apk 4562d3208109d16b778cc01842be2c3372d4b7a9d57c34b410e130fd27ac74ee 7.3.11-r0 https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz 8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e c1bda537b33a8f4793b144f6ddb699f91b7ce373

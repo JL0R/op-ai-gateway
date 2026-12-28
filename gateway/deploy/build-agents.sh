@@ -4,7 +4,9 @@
 
 # Cross-compile the server-agent for all supported targets into $AGENT_OUT_DIR and
 # write manifest.json; do the same for gateway-connect (the second Go module) into
-# $AGENT_OUT_DIR/connect. Gated by BUILD_AGENTS: unless true/1/yes this is a no-op
+# $AGENT_OUT_DIR/connect. Before the agents it builds the VM guest bundle into
+# $AGENT_OUT_DIR/guest and compiles its hashes into the Linux agents (build_guest).
+# Gated by BUILD_AGENTS: unless true/1/yes this is a no-op
 # (exit 0) so a deploy that does not need a rebuild stays fast and keeps the
 # existing volume contents.
 set -eu
@@ -15,6 +17,10 @@ CONNECT_SRC="${CONNECT_SRC_DIR:-/src-connect}"
 # The VS Code extension is built at IMAGE build time (node stage of the Dockerfile) and
 # baked in here as <VSIX_DIR>/op-ai-gateway.vsix + <VSIX_DIR>/version.
 VSIX_DIR="${VSIX_DIR:-/vsix}"
+# The VM guest bundle's upstream inputs (<GUEST_INPUTS_DIR>/<goarch>/{linux-virt.apk,
+# mke2fs,SOURCES}), fetched and verified at IMAGE build time by the Dockerfile's guest
+# stage (server-agent/guest/fetch.sh). Unset or absent: no bundle is built.
+GUEST_INPUTS_DIR="${GUEST_INPUTS_DIR:-}"
 TARGETS="${AGENT_TARGETS:-linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64}"
 
 case "${BUILD_AGENTS:-false}" in
@@ -44,8 +50,18 @@ build_set() {
     os="${t%/*}"; arch="${t#*/}"
     name="${prefix}-${os}-${arch}"
     [ "$os" = "windows" ] && name="${name}.exe"
+    ldflags="-s -w"
+    # A Linux agent carries the hashes of the guest bundle build_guest built for its
+    # arch in this run, so it accepts exactly the bundle served next to it.
+    hashes="$OUT/guest/hashes-$arch.txt"
+    if [ "$label" = "agent" ] && [ "$os" = "linux" ] && [ -s "$hashes" ]; then
+      h="$(cat "$hashes")"
+      printf '%s\n' "$h" | grep -Eqx '[0-9a-f]{64}:[0-9a-f]{64}:[0-9a-f]{64}' || {
+        echo "build-agents: [$label] malformed $hashes" >&2; exit 1; }
+      ldflags="$ldflags -X op-ai-server-agent/internal/vmguest.expectedHashes=$h"
+    fi
     echo "build-agents: [$label] building $name"
-    CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$out/$name" .
+    CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="$ldflags" -o "$out/$name" .
     size="$(wc -c < "$out/$name" | tr -d ' ')"
     sha="$(sha256sum "$out/$name" | awk '{print $1}')"
     entry="{\"os\":\"$os\",\"arch\":\"$arch\",\"filename\":\"$name\",\"size\":$size,\"sha256\":\"$sha\"}"
@@ -65,6 +81,64 @@ build_set() {
   echo "build-agents: [$label] wrote $out/manifest.json (version=$version)"
 }
 
+# build_guest builds the VM guest bundle (cmd/op-guest-bundle) for every Linux target
+# into $OUT/guest: op-guest-linux-<arch>.tar.gz, the unpacked files under <arch>/,
+# hashes-<arch>.txt (the value build_set compiles into that arch's agent) and
+# manifest.json. It runs before the agents are built, so an agent and the bundle served
+# next to it always come from the same run. Missing inputs are not an error: it logs a
+# skip, and the Linux agents are built without hashes (they report guest_mismatch).
+build_guest() {
+  out="$OUT/guest"
+  mkdir -p "$out"
+  chmod 0755 "$out"
+  # Hashes and bundles of an earlier run must not reach this run's agents or downloads:
+  # the manifest lists exactly what this run built (none → no manifest).
+  rm -f "$out"/hashes-*.txt "$out/manifest.json"
+  if [ -z "$GUEST_INPUTS_DIR" ] || [ ! -d "$GUEST_INPUTS_DIR" ]; then
+    echo "build-agents: [guest] no guest inputs (GUEST_INPUTS_DIR='$GUEST_INPUTS_DIR') — skipping the VM guest bundle; the Linux agents carry no bundle hashes"
+    return 0
+  fi
+  cd "$SRC"
+  version="$(sed -n 's/.*Version = "\(.*\)".*/\1/p' internal/agent/agent.go | head -n1)"
+  work="$(mktemp -d)"
+  # A failed build (set -e) must not leave the work dir behind.
+  trap 'rm -rf "$work"' EXIT
+  entries=""
+  for t in $TARGETS; do
+    os="${t%/*}"; arch="${t#*/}"
+    [ "$os" = "linux" ] || continue
+    if [ ! -d "$GUEST_INPUTS_DIR/$arch" ]; then
+      echo "build-agents: [guest] no guest inputs for $arch — skipping its bundle"
+      continue
+    fi
+    name="op-guest-linux-${arch}.tar.gz"
+    echo "build-agents: [guest] building $name"
+    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$work/op-guest-$arch" ./cmd/op-guest
+    go run ./cmd/op-guest-bundle -arch "$arch" -version "$version" -inputs "$GUEST_INPUTS_DIR/$arch" \
+      -out "$out" -opguest "$work/op-guest-$arch" > "$work/hashes-$arch.txt"
+    chmod 0644 "$work/hashes-$arch.txt"
+    mv -f "$work/hashes-$arch.txt" "$out/hashes-$arch.txt"
+    size="$(wc -c < "$out/$name" | tr -d ' ')"
+    sha="$(sha256sum "$out/$name" | awk '{print $1}')"
+    entry="{\"arch\":\"$arch\",\"filename\":\"$name\",\"size\":$size,\"sha256\":\"$sha\"}"
+    if [ -z "$entries" ]; then entries="$entry"; else entries="$entries,$entry"; fi
+  done
+  rm -rf "$work"
+  trap - EXIT
+  if [ -z "$entries" ]; then
+    echo "build-agents: [guest] no Linux target with guest inputs — no VM guest bundle"
+    return 0
+  fi
+  # Same atomic, world-readable write as build_set's manifest (mktemp creates 0600).
+  tmp="$(mktemp "$out/.manifest.XXXXXX")"
+  printf '{"schema":1,"version":"%s","built_at":"%s","bundles":[%s]}\n' \
+    "$version" "$BUILT_AT" "$entries" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$out/manifest.json"
+  echo "build-agents: [guest] wrote $out/manifest.json (version=$version)"
+}
+
+build_guest
 build_set agent "$SRC" "$OUT" server-agent internal/agent/agent.go agent_version
 build_set connect "$CONNECT_SRC" "$OUT/connect" gateway-connect internal/version/version.go version
 

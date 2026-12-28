@@ -188,6 +188,37 @@ func (s *Server) handlePortalServerUserAgents(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, dto)
 }
 
+// handlePortalServerWorkloadIsolation backs PUT
+// /api/portal/servers/{id}/workload-isolation with {"isolation":"container|vm"}:
+// it sets the server's workload isolation policy with the workload right on
+// the server (Portal.SetServerWorkloadIsolation). A caller without that right
+// gets the 404 of an unknown server.
+func (s *Server) handlePortalServerWorkloadIsolation(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !s.requireWorkloadModule(w, r) {
+		return
+	}
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Isolation string `json:"isolation"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+		return
+	}
+	dto, err := s.Portal.SetServerWorkloadIsolation(r.Context(), token, serverID, req.Isolation)
+	if err != nil {
+		writePortalServerError(w, err, codeServerUpdateFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
 // handlePortalServerWorkloadRouterRotate backs POST
 // /api/portal/servers/{id}/workload-router/rotate: it replaces the router's
 // bearer token (Portal.RotateServerWorkloadRouterToken).
@@ -251,6 +282,10 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 	}
 	if len(parts) == 2 && parts[1] == "user-agents" && parts[0] != "" {
 		s.handlePortalServerUserAgents(w, r, token, parts[0])
+		return
+	}
+	if len(parts) == 2 && parts[1] == "workload-isolation" && parts[0] != "" {
+		s.handlePortalServerWorkloadIsolation(w, r, token, parts[0])
 		return
 	}
 	if len(parts) == 2 && parts[1] == "workload-router" && parts[0] != "" {
@@ -693,6 +728,7 @@ var portalServerErrRows = []errRow{
 	{err: routing.ErrWorkloadHypervisorUnknown, status: http.StatusBadRequest, code: "workload.hypervisor_unknown", msg: "unknown hypervisor"},
 	{err: routing.ErrWorkloadHypervisorRequired, status: http.StatusBadRequest, code: "workload.hypervisor_required", msg: "a virtual machine needs a hypervisor"},
 	{err: routing.ErrWorkloadHypervisorUnexpected, status: http.StatusBadRequest, code: "workload.hypervisor_unexpected", msg: "only virtual machines have a hypervisor"},
+	{err: portal.ErrWorkloadIsolationInvalid, status: http.StatusBadRequest, code: "workload.isolation_invalid", msg: "isolation must be container or vm"},
 	{err: portal.ErrNetbirdModuleDisabled, status: http.StatusConflict, code: "netbird.module_disabled", msg: "netbird module is not enabled"},
 	{err: portal.ErrNetbirdPeerInUse, status: http.StatusConflict, code: "netbird.peer_in_use", msg: "netbird peer is already linked to another server"},
 	{err: portal.ErrNetbirdPeerNotManaged, status: http.StatusConflict, code: "netbird.peer_not_managed", msg: "netbird peer is not managed by the gateway"},

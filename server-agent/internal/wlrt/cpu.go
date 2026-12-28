@@ -54,13 +54,10 @@ func (r *Runtime) pollStats() {
 			}
 		}
 	})
-	d := r.o.Docker
-	if d == nil {
-		return
-	}
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
-		if c.dockerID == "" || c.state != StateRunning || c.busy || c.statsBusy {
+		d := r.backendOf(c)
+		if d == nil || c.dockerID == "" || c.state != StateRunning || c.busy || c.statsBusy {
 			continue
 		}
 		c.statsBusy = true

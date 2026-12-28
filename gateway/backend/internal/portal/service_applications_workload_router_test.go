@@ -91,3 +91,23 @@ func TestUpdateApplicationRefusesTheWorkloadRouterPort(t *testing.T) {
 		t.Fatalf("free ports = %v", err)
 	}
 }
+
+// TestWorkloadRouterPolicyPortVMOnly: the vm/qemu kind alone puts the router
+// to use, so the access policy opens its port and applications avoid it.
+func TestWorkloadRouterPolicyPortVMOnly(t *testing.T) {
+	s, ctx, f, srv := newWorkloadRouterAppFixture(t, false)
+	if err := s.routes.ReplaceWorkloadKinds(ctx, srv.ID, []routing.WorkloadKind{{Kind: routing.WorkloadKindVM, Hypervisor: routing.HypervisorQEMU}}); err != nil {
+		t.Fatal(err)
+	}
+	s.agentFeatures = fakeAgentFeatures{srv.ID: {AgentFeatureWorkloadDocker, AgentFeatureWorkloadVM}}
+	cur, err := s.routes.AIServerByID(ctx, srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port, err := s.workloadRouterPolicyPort(ctx, cur); err != nil || port != routing.DefaultWorkloadRouterPort {
+		t.Fatalf("policy port = %d %v, want %d", port, err, routing.DefaultWorkloadRouterPort)
+	}
+	if _, err := s.CreateApplication(ctx, f.system, srv.ID, CreateApplicationRequest{Type: routing.ProviderVLLM, Port: routing.DefaultWorkloadRouterPort, Scheme: "http"}); !errors.Is(err, ErrApplicationPortWorkloadRouter) {
+		t.Fatalf("application on the router port of a vm-only server = %v, want %v", err, ErrApplicationPortWorkloadRouter)
+	}
+}

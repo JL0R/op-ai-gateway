@@ -18,12 +18,18 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
     kinds: WorkloadKind[],
     routerPort?: number,
     userAgentsAllowed = false,
+    extra: Record<string, unknown> = {},
   ): PortalServer {
     return {
       id: 'srv1',
       name: 'S',
       roles: ['workload'],
-      workload: { kinds, router_port: routerPort, user_agents_allowed: userAgentsAllowed },
+      workload: {
+        kinds,
+        router_port: routerPort,
+        user_agents_allowed: userAgentsAllowed,
+        ...extra,
+      },
     } as PortalServer;
   }
 
@@ -41,26 +47,48 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
       router?: ReturnType<typeof routerApi>;
       agentsEnabled?: boolean;
       userAgentsAllowed?: boolean;
+      workload?: Record<string, unknown>;
     } = {},
   ) {
     const setWorkloadKinds = vi.fn(async (_id: string, _k: unknown) => serverWith(kinds));
     const setServerUserAgentsAllowed = vi.fn(async (_id: string, allowed: boolean) =>
       serverWith(kinds, opts.routerPort, allowed),
     );
+    const setServerWorkloadIsolation = vi.fn(async (_id: string, isolation: 'container' | 'vm') => {
+      const s = serverWith(kinds);
+      s.workload = { ...s.workload!, isolation_policy: isolation };
+      return s;
+    });
     const router = opts.router ?? routerApi();
     const onSaved = vi.fn();
     render(
       <ToastProvider>
         <WorkloadKindsEditor
           t={t}
-          api={{ setWorkloadKinds, setServerUserAgentsAllowed, ...router }}
-          server={serverWith(kinds, opts.routerPort, opts.userAgentsAllowed ?? false)}
+          api={{
+            setWorkloadKinds,
+            setServerUserAgentsAllowed,
+            setServerWorkloadIsolation,
+            ...router,
+          }}
+          server={serverWith(
+            kinds,
+            opts.routerPort,
+            opts.userAgentsAllowed ?? false,
+            opts.workload,
+          )}
           agentsEnabled={opts.agentsEnabled}
           onSaved={onSaved}
         />
       </ToastProvider>,
     );
-    return { setWorkloadKinds, setServerUserAgentsAllowed, onSaved, ...router };
+    return {
+      setWorkloadKinds,
+      setServerUserAgentsAllowed,
+      setServerWorkloadIsolation,
+      onSaved,
+      ...router,
+    };
   }
 
   const baseKinds: WorkloadKind[] = [
@@ -211,6 +239,18 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
     ).toBeInTheDocument();
   });
 
+  it('names the workload_vm version for an agent_unsupported vm row', () => {
+    renderEditor([
+      { kind: 'docker', enabled: true, state: 'usable' },
+      { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'agent_unsupported' },
+    ]);
+    expect(
+      within(screen.getByTestId('workload-kind-vm')).getByText(
+        t.workloadStateHintAgentUnsupportedVm,
+      ),
+    ).toBeInTheDocument();
+  });
+
   it('shows the reason hint of a not_enabled row that carries one', () => {
     renderEditor([
       { kind: 'native', enabled: false, state: 'not_enabled' },
@@ -285,7 +325,12 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
       <ToastProvider>
         <WorkloadKindsEditor
           t={t}
-          api={{ setWorkloadKinds: vi.fn(), setServerUserAgentsAllowed: vi.fn(), ...routerApi() }}
+          api={{
+            setWorkloadKinds: vi.fn(),
+            setServerUserAgentsAllowed: vi.fn(),
+            setServerWorkloadIsolation: vi.fn(),
+            ...routerApi(),
+          }}
           server={serverWith(kinds)}
           onSaved={vi.fn()}
         />
@@ -360,11 +405,168 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
     expect(await screen.findByText(formatPortalError(err, t))).toBeInTheDocument();
   });
 
-  it('offers the router settings only while Docker is enabled', () => {
+  it('offers the router settings on a server with only the VM kind', () => {
+    renderEditor(
+      [
+        { kind: 'native', enabled: false, state: 'not_enabled' },
+        { kind: 'docker', enabled: false, state: 'not_enabled' },
+        { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'usable' },
+      ],
+      { routerPort: 8790 },
+    );
+    expect(screen.getByLabelText(t.workloadRouterPortLabel)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.workloadRouterTokenRotate })).toBeInTheDocument();
+  });
+
+  it('offers the router settings only while Docker or VM is enabled', () => {
     renderEditor(baseKinds, { routerPort: 8790 });
     expect(screen.queryByLabelText(t.workloadRouterPortLabel)).not.toBeInTheDocument();
     expect(
       screen.queryByRole('button', { name: t.workloadRouterTokenRotate }),
     ).not.toBeInTheDocument();
+  });
+  const dockerAndVm: WorkloadKind[] = [
+    { kind: 'native', enabled: false, state: 'not_enabled' },
+    { kind: 'docker', enabled: true, state: 'usable' },
+    { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'usable' },
+  ];
+
+  it('labels every new VM detection reason in de and en', () => {
+    const codes = [
+      ['machine_unsupported', t.workloadReasonMachineUnsupported],
+      ['vhost_vsock_missing', t.workloadReasonVhostVsockMissing],
+      ['vhost_vsock_no_access', t.workloadReasonVhostVsockNoAccess],
+      ['virtiofsd_missing', t.workloadReasonVirtiofsdMissing],
+      ['passt_missing', t.workloadReasonPasstMissing],
+      ['guest_missing', t.workloadReasonGuestMissing],
+      ['guest_mismatch', t.workloadReasonGuestMismatch],
+    ] as const;
+    for (const other of ['de', 'en'] as const) {
+      for (const [code] of codes) {
+        const key = `workloadReason${code
+          .split('_')
+          .map((p) => p[0].toUpperCase() + p.slice(1))
+          .join('')}` as keyof typeof t;
+        expect(String(messages[other][key]).length, `${other}.${key}`).toBeGreaterThan(0);
+      }
+    }
+    for (const [code, text] of codes) {
+      cleanup();
+      renderEditor([
+        ...baseKinds.slice(0, 2),
+        { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'unavailable', reason: code },
+      ]);
+      expect(screen.getByText(text)).toBeInTheDocument();
+      expect(screen.queryByText(t.workloadReasonUnknown(code))).not.toBeInTheDocument();
+    }
+  });
+
+  async function choosePolicy(name: string) {
+    fireEvent.mouseDown(screen.getByLabelText(t.workloadIsolationPolicyLabel));
+    fireEvent.click(await screen.findByRole('option', { name }));
+  }
+
+  it('PUTs the isolation policy to /workload-isolation after the confirmation', async () => {
+    const { setServerWorkloadIsolation, onSaved } = renderEditor(dockerAndVm, {
+      workload: { isolation_policy: 'container' },
+    });
+    await choosePolicy(t.workloadIsolationPolicyVm);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.workloadIsolationPolicyConfirmVm)).toBeInTheDocument();
+    expect(setServerWorkloadIsolation).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.save }));
+    await waitFor(() => expect(setServerWorkloadIsolation).toHaveBeenCalledWith('srv1', 'vm'));
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+  });
+
+  it('states the effect of a switch back to containers and sends nothing on cancel', async () => {
+    const { setServerWorkloadIsolation } = renderEditor(dockerAndVm, {
+      workload: { isolation_policy: 'vm' },
+    });
+    await choosePolicy(t.workloadIsolationPolicyContainer);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.workloadIsolationPolicyConfirmContainer)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.cancel }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(setServerWorkloadIsolation).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing when the policy is chosen again unchanged', async () => {
+    const { setServerWorkloadIsolation } = renderEditor(dockerAndVm, {
+      workload: { isolation_policy: 'container' },
+    });
+    await choosePolicy(t.workloadIsolationPolicyContainer);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(setServerWorkloadIsolation).not.toHaveBeenCalled();
+  });
+
+  it('warns that vm only stops every workload while the VM kind is off', async () => {
+    renderEditor(dockerOn, { workload: { isolation_policy: 'container' } });
+    await choosePolicy(t.workloadIsolationPolicyVm);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.workloadIsolationPolicyVmNotEnabled)).toBeInTheDocument();
+  });
+
+  it('warns that vm only stops every workload while the agent lacks workload_vm', async () => {
+    renderEditor(
+      [
+        { kind: 'native', enabled: false, state: 'not_enabled' },
+        { kind: 'docker', enabled: true, state: 'usable' },
+        { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'agent_unsupported' },
+      ],
+      { workload: { isolation_policy: 'container' } },
+    );
+    await choosePolicy(t.workloadIsolationPolicyVm);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.workloadIsolationPolicyVmUnsupported)).toBeInTheDocument();
+  });
+
+  it('warns that vm only stops every workload while the VM kind cannot run', async () => {
+    const labels = {
+      unavailable: t.workloadStateUnavailable,
+      not_allowed: t.workloadStateNotAllowed,
+      agent_offline: t.workloadStateAgentOffline,
+    };
+    for (const state of ['unavailable', 'not_allowed', 'agent_offline'] as const) {
+      cleanup();
+      renderEditor(
+        [
+          { kind: 'native', enabled: false, state: 'not_enabled' },
+          { kind: 'docker', enabled: true, state: 'usable' },
+          { kind: 'vm', hypervisor: 'qemu', enabled: true, state },
+        ],
+        { workload: { isolation_policy: 'container' } },
+      );
+      await choosePolicy(t.workloadIsolationPolicyVm);
+      const dialog = await screen.findByRole('dialog');
+      expect(
+        within(dialog).getByText(t.workloadIsolationPolicyVmNotUsable(labels[state])),
+      ).toBeInTheDocument();
+    }
+  });
+
+  it('does not warn about vm only while the VM kind is usable', async () => {
+    renderEditor(dockerAndVm, { workload: { isolation_policy: 'container' } });
+    await choosePolicy(t.workloadIsolationPolicyVm);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('shows the policy mismatch notice', () => {
+    renderEditor(dockerAndVm, {
+      workload: { isolation_policy: 'container', require_vm: true, isolation_mismatch: true },
+    });
+    expect(screen.getByText(t.workloadIsolationMismatch)).toBeInTheDocument();
+  });
+
+  it('shows no mismatch notice while policy and agent agree', () => {
+    renderEditor(dockerAndVm, { workload: { isolation_policy: 'vm', require_vm: true } });
+    expect(screen.queryByText(t.workloadIsolationMismatch)).not.toBeInTheDocument();
+    expect(screen.getByTestId('workload-isolation-policy')).toBeInTheDocument();
+  });
+
+  it('offers no isolation policy while neither Docker nor VM is enabled', () => {
+    renderEditor(baseKinds);
+    expect(screen.queryByTestId('workload-isolation-policy')).not.toBeInTheDocument();
   });
 });

@@ -402,6 +402,37 @@
   // no flag. Default 3600; 0 deletes them as soon as the instance is gone.
   "workload_area_grace_seconds": 3600,
 
+  // Containers only run inside a VM: with it a Docker container is refused
+  // (vm_required) unless the VM isolation kind runs it. File or environment
+  // only (OP_AGENT_WORKLOAD_REQUIRE_VM), no flag. Default false.
+  "workload_require_vm": false,
+
+  // Directory of the VM isolation state (rootfs images, blobs, per-instance
+  // run dirs). Absolute, at most 64 bytes, and checked only with
+  // workload_allow_qemu. File or environment only (OP_AGENT_WORKLOAD_VM_DIR),
+  // no flag. Empty (the default) means a "vm" directory next to the runtime
+  // cache file.
+  "workload_vm_dir": "",
+
+  // Directory the VM guest bundle (kernel, initramfs, op-guest) is installed
+  // into. File or environment only (OP_AGENT_WORKLOAD_VM_GUEST_DIR), no flag.
+  // Default /usr/lib/op-ai-server-agent/guest; empty means that default.
+  "workload_vm_guest_dir": "/usr/lib/op-ai-server-agent/guest",
+
+  // Size cap in MiB of each VM's writable overlay (a tmpfs inside the guest).
+  // File or environment only (OP_AGENT_WORKLOAD_VM_SCRATCH_MB), no flag.
+  // Default 512, minimum 16.
+  "workload_vm_scratch_mb": 512,
+
+  // Host memory in MiB that admission counts per VM on top of the container's
+  // memory_mb. File or environment only (OP_AGENT_WORKLOAD_VM_OVERHEAD_MB),
+  // no flag. Default 96; 0 counts nothing extra.
+  "workload_vm_overhead_mb": 96,
+
+  // Size cap in MiB of one built rootfs image. File or environment only
+  // (OP_AGENT_WORKLOAD_VM_ROOTFS_MAX_MB), no flag. Default 8192, minimum 64.
+  "workload_vm_rootfs_max_mb": 8192,
+
   // Bind host of the storage-server listener. File or environment only
   // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent
   // derives it from its gateway-issued certificate, else all interfaces with

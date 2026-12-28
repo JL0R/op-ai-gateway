@@ -143,6 +143,12 @@ docker compose build agent-builder && BUILD_AGENTS=true docker compose up -d
 ```
 
 Leave `BUILD_AGENTS=false` for fast redeploys (the volume keeps the last build).
+The same run builds the VM guest bundles (`op-guest-linux-amd64.tar.gz`,
+`op-guest-linux-arm64.tar.gz`) into `guest/` of the volume from the pinned inputs
+the image fetched at build time, and compiles their hashes into the Linux agents;
+the portal lists them beside the agent binaries. A host that runs VM-isolated
+workloads needs the bundle of the same build as its agent (see "VM isolation
+prerequisites" in [`server-agent/README.md`](../../server-agent/README.md#vm-isolation-prerequisites)).
 Operators then download a binary and the annotated `server-agent.json` from the
 per-server area in the portal, or headless with the server's agent token
 (`GET /api/agent/v1/download/<os>-<arch>` and `…/download/config`). See

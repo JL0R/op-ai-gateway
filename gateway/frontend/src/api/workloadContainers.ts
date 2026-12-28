@@ -13,6 +13,8 @@ import type { PortalServer } from './servers';
 export type WorkloadContainerMode = 'on_demand' | 'pinned' | 'manual';
 // generic (the default) or mcp: a container an MCP server runs in.
 export type WorkloadContainerType = 'generic' | 'mcp' | 'agent';
+// How a definition runs: in a Docker container or in a microVM (the vm kind).
+export type WorkloadIsolation = 'container' | 'vm';
 export type WorkloadContainerAdminState = '' | 'force_running' | 'force_stopped';
 
 // The agent's runtime states.
@@ -35,6 +37,9 @@ export type WorkloadContainerGatewayState =
   | 'agent_offline'
   | 'agent_unsupported'
   | 'docker_not_usable'
+  | 'vm_not_enabled'
+  | 'vm_required'
+  | 'vm_not_usable'
   | 'unknown';
 
 export type WorkloadContainerState = WorkloadContainerAgentState | WorkloadContainerGatewayState;
@@ -54,6 +59,9 @@ export const WORKLOAD_CONTAINER_STATES: readonly WorkloadContainerState[] = [
   'agent_offline',
   'agent_unsupported',
   'docker_not_usable',
+  'vm_not_enabled',
+  'vm_required',
+  'vm_not_usable',
   'unknown',
 ];
 
@@ -89,6 +97,11 @@ export type WorkloadContainer = {
   registry_auth_set: boolean;
   memory_mb: number;
   cpu_millis: number | null;
+  // The definition's own setting and what it runs with (vm on a vm-only
+  // server); vcpus is the effective vCPU count of a vm container.
+  isolation: WorkloadIsolation;
+  effective_isolation: WorkloadIsolation;
+  vcpus?: number;
   mode: WorkloadContainerMode;
   admin_state: WorkloadContainerAdminState;
   workload_type: WorkloadContainerType;
@@ -135,6 +148,8 @@ export type WorkloadContainerRequest = {
   idle_timeout_seconds: number;
   startup_timeout_seconds: number;
   registry_auth?: string | null;
+  // Omitted keeps the stored isolation on update (container on create).
+  isolation?: WorkloadIsolation;
   // Omitted keeps the stored type on update (generic on create).
   workload_type?: WorkloadContainerType;
   // Omitted keeps the stored volumes on update (none on create); [] removes
@@ -247,6 +262,13 @@ export function workloadContainersApi(fetcher: Fetcher) {
         fetcher,
         `/api/portal/servers/${encodeURIComponent(id)}/workload-router`,
         { method: 'PUT', body: { port } },
+      ),
+    // The server's isolation policy: container (containers allowed) or vm (VM only).
+    setServerWorkloadIsolation: (id: string, isolation: WorkloadIsolation) =>
+      request<PortalServer>(
+        fetcher,
+        `/api/portal/servers/${encodeURIComponent(id)}/workload-isolation`,
+        { method: 'PUT', body: { isolation } },
       ),
     // The server opt-in for personal agent templates (user_agents_allowed).
     setServerUserAgentsAllowed: (id: string, allowed: boolean) =>

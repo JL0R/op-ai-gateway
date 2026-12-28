@@ -47,6 +47,7 @@ import (
 	// module (internal/agent/agent.go uses runtime.GOOS/runtime.GOARCH too).
 	runtimectl "op-ai-server-agent/internal/runtime"
 	"op-ai-server-agent/internal/trust"
+	"op-ai-server-agent/internal/vmguest"
 	"os"
 	"os/signal"
 	"strings"
@@ -128,15 +129,23 @@ func main() {
 	// The workload prober exists only with at least one opt-in, so
 	// deps.Workload stays a genuine nil interface otherwise (no block on the
 	// wire).
+	var workloadProber *workload.Prober
+	var guestChecker *vmguest.Checker
 	if cfg.WorkloadConfigured() {
-		deps.Workload = workload.New(workload.Options{
+		// The guest bundle check: hashed once per file change, shared by the
+		// probe (the vm kind's reason) and the vm backend (the boot paths).
+		guestChecker = vmguest.NewChecker(cfg.WorkloadVMGuestDir, agent.Version, goruntime.GOARCH)
+		workloadProber = workload.New(workload.Options{
 			AllowNative:  cfg.WorkloadAllowNative,
 			AllowDocker:  cfg.WorkloadAllowDocker,
 			AllowQEMU:    cfg.WorkloadAllowQEMU,
+			RequireVM:    cfg.WorkloadRequireVM,
 			DockerSocket: workload.ResolveDockerSocket(cfg.WorkloadDockerSocket, os.Getenv),
 			GOOS:         goruntime.GOOS,
 			GOARCH:       goruntime.GOARCH,
+			GuestCheck:   func(context.Context) string { _, r := guestChecker.Check(); return r },
 		})
+		deps.Workload = workloadProber
 	}
 
 	// cert_mode=proxy: stand up the agent-side TLS-terminating reverse proxy and
@@ -633,11 +642,13 @@ func main() {
 	}
 
 	// The workload document client and the container runtime it drives exist
-	// only with the Docker opt-in. Close leaves the containers running: the
-	// next agent adopts them.
-	if cfg.WorkloadAllowDocker {
+	// only with the Docker or the QEMU opt-in. Close leaves the Docker
+	// containers running (the next agent adopts them) and stops the VMs,
+	// which cannot be adopted. The vm backend takes its host tools from
+	// workloadProber, which exists whenever the QEMU opt-in is set.
+	if cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU {
 		deps.WorkloadDocs = wlrt.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.WorkloadCachePath(), agentKey.Subkey(agentkey.PurposeWorkloadCache))
-		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS, trustStore.HTTPClient(0))
+		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS, trustStore.HTTPClient(0), workloadProber, guestChecker)
 		defer workloadRuntime.Close()
 		deps.WorkloadRuntime = newWorkloadRouterApplier(cfg, workloadRuntime)
 	}

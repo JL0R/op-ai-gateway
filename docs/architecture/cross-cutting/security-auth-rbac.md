@@ -366,7 +366,7 @@ token format and `send_usage_limits`; Codex needs only the switch. Migration 112
 
 Codex's built-in image tool always asks for the bare model `gpt-image-2`, so a token cannot name a
 local image model through it. Every user and service token therefore carries `codex_image_target`
-(`api_tokens`, [migration 162](../reference/data-model.md#4-migration-history-168-migrations)):
+(`api_tokens`, [migration 162](../reference/data-model.md#4-migration-history-169-migrations)):
 `auto` (the default and the value every earlier token holds), `off`, or `mapping:<id>`
 ([ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough)). It is an ordinary, **non-gated** setting: it changes where the token's own
 image requests go and widens no access, so any editor may set it (it is not a
@@ -408,7 +408,7 @@ image requests go and widens no access, so any editor may set it (it is not a
 
 Codex's standalone web search (`POST /v1/alpha/search`, [MCP Gateway §19](mcp-gateway.md#19-codex-standalone-web-search)) is
 answered by the OpenAI subscription backend or by the gateway's own search, as the token's `codex_search_mode` says
-(`api_tokens`, [migration 163](../reference/data-model.md#4-migration-history-168-migrations); [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3):
+(`api_tokens`, [migration 163](../reference/data-model.md#4-migration-history-169-migrations); [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3):
 `auto` (the default and the value every earlier token holds; a stored empty value is read as `auto`), `gateway`, `vendor` or `off`. It is an
 ordinary, **non-gated** setting like `codex_image_target`: it widens no access, because the vendor path needs a
 subscription account the token may already use and the gateway path needs the token's own hosted web search instance,
@@ -1509,6 +1509,10 @@ The security summary of workload containers ([Workload Containers](workload-cont
 | Path tricks reach another container or the router's own routes | The container URL is dispatched before path cleaning, the slug is validated, and the outbound path is `/c/<container id>` plus the remainder; the router splits the id off before unescaping |
 | A secret leaks | Sealed in `workload_container_secrets` and for the registry credential in `workload_containers`, never in a DTO, a log line or an error; sealed `sealed:v1:` in the agent's cache (a cache with any unopenable value is discarded whole); masked in the container log before it leaves the agent. **Residual:** secrets reach the container as environment variables, so `docker inspect` shows them to anyone in the `docker` group |
 | Container traffic hides from the audit trail | One `container access` log line per request or session (principal, token id, container, method, status, bytes, duration), never the path remainder, query, headers, body or client address. The generic debug-level `http request` line still records the decoded path (with the remainder, never the query string) and the peer address |
+| The gateway alone makes a host run VMs, or turns a VM definition into a container | Impossible without the agent-local `workload_allow_qemu`; a VM entry is sent only to an agent that declares `workload_vm`, and an entry whose backend is missing is refused, never run on the other one; `workload_require_vm` and the `vm only` policy refuse container entries ([Workload Containers §14.1](workload-containers.md#141-the-isolation-setting-and-the-effective-isolation)) |
+| A VM workload escapes to the host | It runs under a guest kernel in a KVM VM with no device but its virtio disk, NIC, shares, vsock and a serial console; the rootfs is a read-only disk, the shares are only its volume and area directories (a preparation VM's only share is the layer blobs of the image it prepares), the network (passt) has no inbound ports and no route to the host's loopback, and the host side (QEMU, virtiofsd, passt) runs as the agent's unprivileged user. **Residual:** a QEMU, KVM or virtiofsd flaw; virtiofsd runs without its own sandbox ([Workload Containers §14](workload-containers.md#14-vm-isolation)) |
+| A hostile image attacks the host while it is unpacked | The layers are unpacked inside a preparation VM, never on the host; the agent pulls only digest-pinned images, checks every blob against its digest, and opens only the resulting ext4 file as a disk ([ADR-193](../09-architecture-decisions.md#adr-193--the-agent-pulls-oci-images-itself-and-builds-each-images-rootfs-in-a-preparation-vm)) |
+| A tampered guest kernel or init boots | The agent verifies the installed bundle against SHA-256 hashes compiled into its own binary on every probe and refuses to boot another (`guest_mismatch`); a development build carries no hashes and boots none ([Workload Containers §14.4](workload-containers.md#144-the-guest-bundle)) |
 | **Residual:** the `docker` group is root-equivalent | **Accepted by the operator with `workload_allow_docker`.** The agent's refusals bind only the agent; anyone with access to the daemon socket can start a privileged container. Rootless Docker or Podman with delegated cgroup v2 controllers is the safer option ([Workload Containers §10](workload-containers.md#10-operator-notes)) |
 
 ## 13. Secrets at rest

@@ -31,6 +31,7 @@ func TestContainerRouteRunnableChecks(t *testing.T) {
 	type setup struct {
 		roles      []string
 		docker     bool
+		vm         bool
 		online     bool
 		features   []string
 		caps       *WorkloadCaps
@@ -72,6 +73,16 @@ func TestContainerRouteRunnableChecks(t *testing.T) {
 		{name: "docker not usable", edit: func(s *setup) {
 			s.caps = &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Reason: "docker_no_access"}}
 		}, wantReason: "docker_not_usable"},
+		{name: "vm not enabled", container: func(c *routing.WorkloadContainer) { c.Isolation = routing.WorkloadIsolationVM }, wantReason: "vm_not_enabled"},
+		{name: "vm not usable", edit: func(s *setup) {
+			s.vm, s.features = true, []string{AgentFeatureWorkloadDocker, AgentFeatureWorkloadVM}
+			s.caps = &WorkloadCaps{Docker: usable, QEMU: &WorkloadKindCaps{Allowed: true, Reason: "guest_missing"}}
+		}, container: func(c *routing.WorkloadContainer) { c.Isolation = routing.WorkloadIsolationVM }, wantReason: "vm_not_usable"},
+		{name: "vm required", edit: func(s *setup) { s.caps = &WorkloadCaps{Docker: usable, RequireVM: true} }, wantReason: "vm_required"},
+		{name: "a usable vm passes", edit: func(s *setup) {
+			s.docker, s.vm, s.features = false, true, []string{AgentFeatureWorkloadDocker, AgentFeatureWorkloadVM}
+			s.caps = &WorkloadCaps{QEMU: usable}
+		}, container: func(c *routing.WorkloadContainer) { c.Isolation = routing.WorkloadIsolationVM }, wantURL: "http://100.64.1.2:8790"},
 		{name: "not permitted", edit: func(s *setup) {
 			s.caps = &WorkloadCaps{Docker: usable, Containers: []WorkloadContainerStatus{{ID: "ctr_route", State: "not_permitted", Reason: "image_not_allowed"}}}
 		}, wantReason: "not_permitted"},
@@ -106,8 +117,15 @@ func TestContainerRouteRunnableChecks(t *testing.T) {
 			if err := routes.CreateAIServer(ctx, srv); err != nil {
 				t.Fatal(err)
 			}
-			if st.docker && srv.HasRole(routing.ServerRoleWorkload) {
-				if err := routes.ReplaceWorkloadKinds(ctx, id, []routing.WorkloadKind{{Kind: routing.WorkloadKindDocker}}); err != nil {
+			var kinds []routing.WorkloadKind
+			if st.docker {
+				kinds = append(kinds, routing.WorkloadKind{Kind: routing.WorkloadKindDocker})
+			}
+			if st.vm {
+				kinds = append(kinds, routing.WorkloadKind{Kind: routing.WorkloadKindVM, Hypervisor: routing.HypervisorQEMU})
+			}
+			if len(kinds) > 0 && srv.HasRole(routing.ServerRoleWorkload) {
+				if err := routes.ReplaceWorkloadKinds(ctx, id, kinds); err != nil {
 					t.Fatal(err)
 				}
 			}

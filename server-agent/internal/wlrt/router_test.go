@@ -41,7 +41,9 @@ type fakeEnsurer struct {
 	instEnvs []map[string]string // one per EnsureInstance call (nil = no header)
 	instArea [][]InstanceArea    // one per EnsureInstance call
 
-	transport string // Transport answer
+	transport string // Route's RouteInfo.Transport (the container's transport: stdio, http)
+
+	roundTrip http.RoundTripper // what the Transport method returns (the round tripper to the instances); nil = http.DefaultTransport
 
 	stopErr  error  // StopInstance error
 	lastText string // InstanceLastStderr answer
@@ -106,6 +108,13 @@ func (f *fakeEnsurer) EnsureInstance(_ context.Context, id, key string, env map[
 		return "", noop, f.instErr
 	}
 	return f.addr, func() { f.released.Add(1) }, nil
+}
+
+func (f *fakeEnsurer) Transport() http.RoundTripper {
+	if f.roundTrip != nil {
+		return f.roundTrip
+	}
+	return http.DefaultTransport
 }
 
 func (f *fakeEnsurer) Open(id string) func() {

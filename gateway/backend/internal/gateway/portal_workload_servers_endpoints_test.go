@@ -192,3 +192,53 @@ func TestServerWorkloadRouterEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestPortalServerWorkloadIsolationEndpoint(t *testing.T) {
+	env := newModuleOffEnv(t, false, false)
+	seedWorkloadServer(t, env, "srv_wl", []string{routing.ServerRoleWorkload})
+	const path = "/api/portal/servers/srv_wl/workload-isolation"
+	call := func(c *http.Cookie, method, p, body string) (int, string) {
+		rec := doJSON(t, env.srv, c, method, p, body)
+		if rec.Code >= 400 {
+			return rec.Code, errorCode(t, rec)
+		}
+		return rec.Code, ""
+	}
+	if code, ec := call(env.owner, http.MethodPut, path, `{"isolation":"vm"}`); code != http.StatusConflict || ec != "workload.module_disabled" {
+		t.Fatalf("module off = %d %q", code, ec)
+	}
+	setWorkloadSwitch(t, env.settings, true)
+	rec := doJSON(t, env.srv, env.owner, http.MethodPut, path, `{"isolation":"vm"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d %s", rec.Code, rec.Body.String())
+	}
+	var dto portal.ServerDTO
+	decodeRolesBody(t, rec, &dto)
+	if dto.ID != "srv_wl" || dto.Workload == nil || dto.Workload.IsolationPolicy != "vm" {
+		t.Fatalf("workload = %+v", dto.Workload)
+	}
+	if code, ec := call(env.owner, http.MethodGet, path, ``); code != http.StatusMethodNotAllowed || ec != "request.method_not_allowed" {
+		t.Fatalf("GET = %d %q", code, ec)
+	}
+	if code, _ := call(env.owner, http.MethodPut, path, `{`); code != http.StatusBadRequest {
+		t.Fatalf("bad json = %d", code)
+	}
+	for _, body := range []string{`{"isolation":"kata"}`, `{"isolation":"VM"}`, `{}`} {
+		if code, ec := call(env.owner, http.MethodPut, path, body); code != http.StatusBadRequest || ec != "workload.isolation_invalid" {
+			t.Fatalf("%s = %d %q, want 400 workload.isolation_invalid", body, code, ec)
+		}
+	}
+	for name, c := range map[string]struct {
+		cookie *http.Cookie
+		id     string
+	}{
+		"unknown":  {env.owner, "srv_missing"},
+		"no role":  {env.owner, env.aiServer},
+		"ai-only":  {env.aiMgr, "srv_wl"},
+		"stranger": {env.stranger, "srv_wl"},
+	} {
+		if code, ec := call(c.cookie, http.MethodPut, "/api/portal/servers/"+c.id+"/workload-isolation", `{"isolation":"container"}`); code != http.StatusNotFound || ec != "server.not_found" {
+			t.Fatalf("%s PUT = %d %q, want 404 server.not_found", name, code, ec)
+		}
+	}
+}

@@ -19,6 +19,7 @@ import type {
   WorkloadKindName,
   WorkloadKindSelection,
   WorkloadKindState,
+  WorkloadIsolation,
   WorkloadReason,
 } from '../api';
 import type { BadgeStatus, PortalApi, Translation } from './shared/types';
@@ -110,6 +111,20 @@ function reasonHint(t: Translation, kind: WorkloadKindName, reason: WorkloadReas
       return t.workloadReasonKvmNoAccess;
     case 'qemu_binary_missing':
       return t.workloadReasonQemuBinaryMissing;
+    case 'machine_unsupported':
+      return t.workloadReasonMachineUnsupported;
+    case 'vhost_vsock_missing':
+      return t.workloadReasonVhostVsockMissing;
+    case 'vhost_vsock_no_access':
+      return t.workloadReasonVhostVsockNoAccess;
+    case 'virtiofsd_missing':
+      return t.workloadReasonVirtiofsdMissing;
+    case 'passt_missing':
+      return t.workloadReasonPasstMissing;
+    case 'guest_missing':
+      return t.workloadReasonGuestMissing;
+    case 'guest_mismatch':
+      return t.workloadReasonGuestMismatch;
     default:
       // The gateway forwards any short lowercase code an agent reports.
       return t.workloadReasonUnknown(String(reason));
@@ -129,14 +144,18 @@ function rowHint(t: Translation, kind: WorkloadKindName, row: WorkloadKind): str
     case 'agent_offline':
       return t.workloadStateHintAgentOffline;
     case 'agent_unsupported':
-      return t.workloadStateHintAgentUnsupported;
+      // The vm kind needs workload_vm (0.42.0), a later feature than workload_role.
+      return kind === 'vm'
+        ? t.workloadStateHintAgentUnsupportedVm
+        : t.workloadStateHintAgentUnsupported;
     default:
       return undefined;
   }
 }
 
-// The container router of a server with Docker enabled: its port (own save
-// button) and the rotation of the gateway-to-agent router token.
+// The container router of a server with Docker or VM enabled (it fronts both):
+// its port (own save button) and the rotation of the gateway-to-agent router
+// token.
 function WorkloadRouterSettings({
   t,
   api,
@@ -291,10 +310,106 @@ function UserAgentsSetting({
   );
 }
 
+// The server's isolation policy (containers allowed or VM only), saved by its
+// own call after a confirmation that states the effect (workloads recreated,
+// agent sessions end) and, for VM only, warns while the stored VM kind is off or
+// the agent lacks workload_vm or the kind is in any other state than usable
+// (every workload would stop); plus the notice when
+// the agent's own workload_require_vm disagrees with it.
+function IsolationPolicySetting({
+  t,
+  api,
+  server,
+  onSaved,
+}: Readonly<{
+  t: Translation;
+  api: Pick<PortalApi, 'setServerWorkloadIsolation'>;
+  server: PortalServer;
+  onSaved: (updated: PortalServer) => void;
+}>) {
+  const { showSuccess } = useToast();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState<WorkloadIsolation | null>(null);
+  const current: WorkloadIsolation = server.workload?.isolation_policy ?? 'container';
+  const vmRow = server.workload?.kinds?.find((k) => k.kind === 'vm');
+  let vmWarning: string | undefined;
+  if (!vmRow?.enabled) {
+    vmWarning = t.workloadIsolationPolicyVmNotEnabled;
+  } else if (vmRow.state === 'agent_unsupported') {
+    vmWarning = t.workloadIsolationPolicyVmUnsupported;
+  } else if (vmRow.state !== 'usable') {
+    // unavailable, not_allowed, agent_offline: no VM can start either.
+    vmWarning = t.workloadIsolationPolicyVmNotUsable(stateLabel(t, vmRow.state));
+  }
+
+  function choose(isolation: WorkloadIsolation) {
+    if (isolation !== current) setPending(isolation);
+  }
+
+  async function change(isolation: WorkloadIsolation) {
+    setBusy(true);
+    setError('');
+    try {
+      onSaved(await api.setServerWorkloadIsolation(server.id, isolation));
+      showSuccess(t.workloadIsolationPolicySaved);
+    } catch (err) {
+      setError(formatPortalError(err, t));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Box data-testid="workload-isolation-policy" sx={{ display: 'grid', gap: 1 }}>
+      <SelectField
+        id="workload-isolation-policy"
+        label={t.workloadIsolationPolicyLabel}
+        value={current}
+        size="small"
+        disabled={busy}
+        helperText={t.workloadIsolationPolicyHelp}
+        onChange={(e) => choose(e.target.value === 'vm' ? 'vm' : 'container')}
+      >
+        <option value="container">{t.workloadIsolationPolicyContainer}</option>
+        <option value="vm">{t.workloadIsolationPolicyVm}</option>
+      </SelectField>
+      <ConfirmDialog
+        open={pending !== null}
+        title={t.workloadIsolationPolicyConfirmTitle}
+        body={
+          pending === 'vm'
+            ? t.workloadIsolationPolicyConfirmVm
+            : t.workloadIsolationPolicyConfirmContainer
+        }
+        extra={
+          pending === 'vm' && vmWarning ? (
+            <Alert severity="warning" sx={{ mt: 1 }}>
+              {vmWarning}
+            </Alert>
+          ) : undefined
+        }
+        confirmLabel={t.save}
+        cancelLabel={t.cancel}
+        onConfirm={() => {
+          const next = pending;
+          setPending(null);
+          if (next) void change(next);
+        }}
+        onCancel={() => setPending(null)}
+      />
+      {server.workload?.isolation_mismatch && (
+        <Alert severity="warning">{t.workloadIsolationMismatch}</Alert>
+      )}
+      {error && <Alert severity="error">{error}</Alert>}
+    </Box>
+  );
+}
+
 // Edit-form panel of a workload-role server: which kinds (native, Docker, virtual
 // machine) the operator wants it to run, each with its effective state badge and,
 // when the agent's probe failed, the reason hint. Saved by its own button. A
-// server with Docker enabled also shows its container router settings.
+// server with Docker or VM enabled also shows its container router settings.
 export function WorkloadKindsEditor({
   t,
   api,
@@ -309,6 +424,7 @@ export function WorkloadKindsEditor({
     | 'setServerWorkloadRouterPort'
     | 'rotateServerWorkloadRouterToken'
     | 'setServerUserAgentsAllowed'
+    | 'setServerWorkloadIsolation'
   >;
   server: PortalServer;
   /** The effective agents switch: the user-agents opt-in shows only while it is on. */
@@ -423,10 +539,16 @@ export function WorkloadKindsEditor({
           {t.workloadKindsSave}
         </Button>
       </Box>
-      {rowOf('docker')?.enabled && (
+      {(rowOf('docker')?.enabled || rowOf('vm')?.enabled) && (
         <>
           <Divider sx={{ my: 2 }} />
           <WorkloadRouterSettings t={t} api={api} server={server} onSaved={onSaved} />
+        </>
+      )}
+      {(rowOf('docker')?.enabled || rowOf('vm')?.enabled) && (
+        <>
+          <Divider sx={{ my: 2 }} />
+          <IsolationPolicySetting t={t} api={api} server={server} onSaved={onSaved} />
         </>
       )}
       {agentsEnabled && (

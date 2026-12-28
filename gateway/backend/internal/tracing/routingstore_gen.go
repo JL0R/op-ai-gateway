@@ -3064,6 +3064,18 @@ func (_d *RoutingStoreWithTracing) SetServerUserAgentsAllowed(ctx context.Contex
 	return _d.Store.SetServerUserAgentsAllowed(ctx, serverID, allowed)
 }
 
+func (_d *RoutingStoreWithTracing) SetServerWorkloadIsolation(ctx context.Context, serverID string, isolation string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetServerWorkloadIsolation")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetServerWorkloadIsolation(ctx, serverID, isolation)
+}
+
 func (_d *RoutingStoreWithTracing) SetServerWorkloadRouter(ctx context.Context, serverID string, port int, sealedToken string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.SetServerWorkloadRouter")
 	defer span.End()

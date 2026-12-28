@@ -5002,6 +5002,18 @@ func (_d *APIWithTracing) SetServerUserAgentsAllowed(ctx context.Context, t1 aut
 	return _d.API.SetServerUserAgentsAllowed(ctx, t1, s1, b1)
 }
 
+func (_d *APIWithTracing) SetServerWorkloadIsolation(ctx context.Context, t1 auth.Token, s1 string, s2 string) (s3 ServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetServerWorkloadIsolation")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetServerWorkloadIsolation(ctx, t1, s1, s2)
+}
+
 func (_d *APIWithTracing) SetServerWorkloadRouterPort(ctx context.Context, t1 auth.Token, s1 string, i1 int) (s2 ServerDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetServerWorkloadRouterPort")
 	defer span.End()
