@@ -3092,7 +3092,7 @@ paths:
       - { name: id, in: path, required: true, schema: { type: string }, description: 'Blob id, "blob_" + 32 hex digits, as it appears in an image_url.url, audio_url.url or file.url of a stored chat transcript.' }
     get:
       tags: [portal]
-      summary: Raw bytes of one stored chat image, speech WAV or transcription clip (owner-scoped, hardened)
+      summary: Raw bytes of one stored chat blob: an image, speech WAV, transcription clip or tool file (owner-scoped, hardened)
       description: >
         Serves a chat binary payload (an image, a speech reply's WAV, or a
         transcription run's input audio clip)

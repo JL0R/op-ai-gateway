@@ -6,6 +6,7 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -604,8 +605,9 @@ func toolPartsJSON(parts []map[string]any) json.RawMessage {
 
 // storedToolResult turns an MCP result into the document's parts: text as
 // text, an image as an image_url data url (the chat blob store takes it at
-// the checkpoint), a textual resource as text, and a note for what a chat
-// cannot carry.
+// the checkpoint), a textual resource as text, and audio or a binary resource
+// as a file part (a data url, name and media type; the checkpoint stores the
+// bytes as a chat blob and the model sees a reference line).
 func storedToolResult(id string, res mcpgw.Result) portal.StoredToolResult {
 	parts := make([]map[string]any, 0, len(res.Content))
 	for _, c := range res.Content {
@@ -618,16 +620,29 @@ func storedToolResult(id string, res mcpgw.Result) portal.StoredToolResult {
 		case "resource":
 			if c.Text != "" {
 				parts = append(parts, textPart(c.Text))
-			} else {
-				parts = append(parts, textPart("[binary resource omitted]"))
+			} else if len(c.Data) > 0 {
+				parts = append(parts, fileToolPart(c))
 			}
 		case "resource_link":
 			parts = append(parts, textPart(strings.TrimSpace("[resource link: "+c.Text+" "+c.URI)+"]"))
 		case "audio":
-			parts = append(parts, textPart("[audio omitted]"))
+			if len(c.Data) > 0 {
+				parts = append(parts, fileToolPart(c))
+			}
 		}
 	}
 	return portal.StoredToolResult{ToolCallID: id, Content: toolPartsJSON(parts), Outcome: toolOutcome(res)}
+}
+
+// fileToolPart is the document's file part for binary MCP content.
+func fileToolPart(c mcpgw.Content) map[string]any {
+	mt := cmp.Or(c.MimeType, "application/octet-stream")
+	return map[string]any{"type": "file", "file": map[string]any{
+		"url":       "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(c.Data),
+		"name":      mcpgw.FileName(c),
+		"mime_type": mt,
+		"size":      len(c.Data),
+	}}
 }
 
 // toolOutcome is the outcome word of a result, as its call record has it.
@@ -647,18 +662,24 @@ func toolOutcome(res mcpgw.Result) string {
 }
 
 // toolResultText is the text of a result's parts for the tool_result event,
-// an image as "[image]".
+// an image as "[image]" and a file as "[file <name>]".
 func toolResultText(content json.RawMessage) string {
 	var parts []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
+		File struct {
+			Name string `json:"name"`
+		} `json:"file"`
 	}
 	_ = json.Unmarshal(content, &parts)
 	texts := make([]string, 0, len(parts))
 	for _, p := range parts {
-		if p.Type == "text" {
+		switch p.Type {
+		case "text":
 			texts = append(texts, p.Text)
-		} else {
+		case "file":
+			texts = append(texts, "[file "+p.File.Name+"]")
+		default:
 			texts = append(texts, "[image]")
 		}
 	}

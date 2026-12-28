@@ -534,3 +534,85 @@ func TestPrepareChatRunListsModelsOnlyForToolHistory(t *testing.T) {
 		t.Fatal("chat with a tool result: no model listing, want the vision flag read")
 	}
 }
+
+func TestToolResultForModelFileLine(t *testing.T) {
+	res := StoredToolResult{Content: json.RawMessage(`[{"type":"text","text":"made"},{"type":"file","file":{"url":"/api/portal/chat-blobs/blob_ab12","name":"r.pdf","mime_type":"application/pdf","size":5}}]`)}
+	want := `"made\n[file blob_ab12 \"r.pdf\" application/pdf 5 bytes]"`
+	for _, vision := range []bool{false, true} {
+		if got := string(ToolResultForModel(res, vision)); got != want {
+			t.Fatalf("vision=%v: %s, want %s", vision, got, want)
+		}
+		if ToolImageParts("x", res) != nil {
+			t.Fatal("a file is never an image part")
+		}
+	}
+	if got := FileRefLine("blob_1", "a\"b\nc", "text/plain", 3); got != `[file blob_1 "a_b_c" text/plain 3 bytes]` {
+		t.Fatalf("name not cleaned: %s", got)
+	}
+}
+
+func TestToolFilePartsStoredAsBlobs(t *testing.T) {
+	ctx := context.Background()
+	e := newBlobTestEnv(t, false, 1024)
+	chatID := e.emptyChat(t)
+	if _, err := e.send(chatID, json.RawMessage(`"go"`)); err != nil {
+		t.Fatal(err)
+	}
+	small := dataURL("application/pdf", blobTestBytes(100, 2))
+	big := dataURL("application/pdf", blobTestBytes(4096, 2))
+	content := fmt.Sprintf(`[{"type":"file","file":{"url":%q,"name":"a.pdf","mime_type":"application/pdf","size":100}},`+
+		`{"type":"file","file":{"url":%q,"name":"b.pdf","mime_type":"application/pdf","size":4096}}]`, small, big)
+	turn := AssistantTurn{Content: "answer", Rounds: []ToolRound{roundOf("", []StoredToolCall{{ID: "c1", ServerSlug: "s", Tool: "t"}},
+		[]StoredToolResult{{ToolCallID: "c1", Content: json.RawMessage(content), Outcome: "ok"}})}}
+	if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "complete"); err != nil {
+		t.Fatalf("an oversized tool file failed the commit: %v", err)
+	}
+	d := readToolsDoc(t, e.stored(t, chatID))
+	stored := string(d.Messages[2]["content"])
+	if !strings.Contains(stored, toolFileTooLargeNote) || strings.Contains(stored, "base64") ||
+		!strings.Contains(stored, `"name":"a.pdf"`) || !strings.Contains(stored, gatewayBlobPrefix+"blob_") {
+		t.Fatalf("stored = %s", stored)
+	}
+	if strings.Count(stored, `"type":"file"`) != 1 {
+		t.Fatalf("only the small file should remain: %s", stored)
+	}
+}
+
+func TestOversizedToolFileBecomesNote(t *testing.T) {
+	ctx := context.Background()
+	e := newBlobTestEnv(t, false, 1024)
+	chatID := e.emptyChat(t)
+	if _, err := e.send(chatID, json.RawMessage(`"go"`)); err != nil {
+		t.Fatal(err)
+	}
+	big := dataURL("application/pdf", blobTestBytes(4096, 2))
+	content := fmt.Sprintf(`[{"type":"file","file":{"url":%q,"name":"b.pdf","mime_type":"application/pdf","size":4096}}]`, big)
+	turn := AssistantTurn{Content: "answer", Rounds: []ToolRound{roundOf("", []StoredToolCall{{ID: "c1", ServerSlug: "s", Tool: "t"}},
+		[]StoredToolResult{{ToolCallID: "c1", Content: json.RawMessage(content), Outcome: "ok"}})}}
+	if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "complete"); err != nil {
+		t.Fatal(err)
+	}
+	d := readToolsDoc(t, e.stored(t, chatID))
+	if got := string(d.Messages[2]["content"]); !strings.Contains(got, `"[file omitted: too large]"`) && !strings.Contains(got, "[file omitted: too large]") {
+		t.Fatalf("stored = %s", got)
+	}
+	for _, saved := range e.rec.saves {
+		if len(saved) != 0 {
+			t.Fatalf("a blob row was written for an oversized file: %d", len(saved))
+		}
+	}
+	// the live rounds read the same way
+	hist, err := e.svc.ToolRoundsHistory(ctx, chatID, turn.Rounds, false)
+	if err != nil || !strings.Contains(string(hist[1].Content), "[file omitted: too large]") {
+		t.Fatalf("history = %+v (%v)", hist, err)
+	}
+}
+
+// A transcript written before binary results became files carries the old
+// notes as plain text; they replay unchanged.
+func TestOldBinaryPlaceholdersStillReplay(t *testing.T) {
+	res := StoredToolResult{Content: json.RawMessage(`[{"type":"text","text":"[binary resource omitted]"},{"type":"text","text":"[audio omitted]"}]`)}
+	if got := string(ToolResultForModel(res, true)); got != `"[binary resource omitted]\n[audio omitted]"` {
+		t.Fatalf("replay = %s", got)
+	}
+}

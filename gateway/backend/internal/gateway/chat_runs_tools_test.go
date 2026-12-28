@@ -6,6 +6,7 @@ package gateway
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/inference"
@@ -82,6 +83,7 @@ type chatToolBuiltin struct {
 	onCall    func(ctx context.Context, slug, tool string)
 	image     []byte
 	imageMime string
+	files     []mcpgw.Content // extra content of the first call's answer
 }
 
 func (b *chatToolBuiltin) Tools(_ context.Context, _ mcpgw.Principal, srv routing.McpServer) ([]mcpgw.Tool, error) {
@@ -96,9 +98,10 @@ func (b *chatToolBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routi
 	b.calls = append(b.calls, chatToolCallRec{slug: srv.Slug, tool: tool, args: string(args), principal: p})
 	onCall := b.onCall
 	var image []byte
+	var files []mcpgw.Content
 	mimeType := cmp.Or(b.imageMime, "image/png")
 	if len(b.calls) == 1 {
-		image = b.image
+		image, files = b.image, b.files
 	}
 	b.mu.Unlock()
 	if onCall != nil {
@@ -111,7 +114,7 @@ func (b *chatToolBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routi
 	if image != nil {
 		content = append(content, mcpgw.Content{Type: "image", MimeType: mimeType, Data: image})
 	}
-	return mcpgw.Result{Content: content}, nil
+	return mcpgw.Result{Content: append(content, files...)}, nil
 }
 
 func (b *chatToolBuiltin) recorded() []chatToolCallRec {
@@ -623,6 +626,45 @@ func TestChatToolImageResultStoredOnce(t *testing.T) {
 	}
 }
 
+// A binary resource a tool returned is stored once as a chat blob of its own
+// type, and the model reads a reference line for it, never the bytes.
+func TestChatToolFileResultStoredOnceAndReferenced(t *testing.T) {
+	chats := &blobCountingChats{ChatStore: store.NewMemoryChatStore(0), ids: map[string]bool{}}
+	e := newChatToolEnvWithChats(t, func(n int, _ inference.Request) provider.Response {
+		if n < 2 {
+			return provider.Response{ToolCalls: toolCallsOf("ws_web_search")}
+		}
+		return provider.Response{Text: "done"}
+	}, chats)
+	e.builtin.files = []mcpgw.Content{{Type: "resource", Data: []byte("%PDF-"), MimeType: "application/pdf", URI: "https://x/r.pdf"}}
+	run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID))
+	if run.statusValue() != "completed" {
+		t.Fatalf("status = %q (%q)", run.statusValue(), runError(t, run))
+	}
+	ids := chats.blobIDs()
+	if len(ids) != 1 {
+		t.Fatalf("blob rows = %d (%v), want 1", len(ids), ids)
+	}
+	row, err := chats.ChatStore.ChatBlobByID(context.Background(), ids[0])
+	if err != nil || row.ContentType != "application/pdf" {
+		t.Fatalf("blob row = %+v (%v)", row, err)
+	}
+	reqs := e.stub.requests()
+	if len(reqs) != 3 {
+		t.Fatalf("model requests = %d, want 3", len(reqs))
+	}
+	live, err := json.Marshal(reqs[2].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `[file ` + ids[0] + ` \"r.pdf\" application/pdf 5 bytes]`; !strings.Contains(string(live), want) {
+		t.Fatalf("model messages = %s, want %s", live, want)
+	}
+	if strings.Contains(string(live), "base64") {
+		t.Fatalf("model messages carry bytes: %s", live)
+	}
+}
+
 // markChatModelVision gives qwen-coder (the run tests' model) a vision "yes",
 // so ChatModelSupport reports image input for it.
 func markChatModelVision(t *testing.T, e *chatToolEnv) {
@@ -854,5 +896,42 @@ func TestChatAwaitingApprovalDoneEvent(t *testing.T) {
 	done := events[len(events)-1]
 	if done.Event != "done" || done.Status != runStatusAwaitingApproval || done.Err != "" {
 		t.Fatalf("last event = %+v", done)
+	}
+}
+
+func TestStoredToolResultKeepsBinaryAsFile(t *testing.T) {
+	pdf, wav := []byte("%PDF-"), []byte("RIFFxxxxWAVE")
+	res := storedToolResult("c1", mcpgw.Result{Content: []mcpgw.Content{
+		{Type: "resource", Data: pdf, MimeType: "application/pdf", URI: "https://x/r.pdf"},
+		{Type: "audio", Data: wav, MimeType: "audio/wav"},
+		{Type: "resource", Text: "plain"},
+	}})
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+		File struct {
+			URL, Name string
+			MimeType  string `json:"mime_type"`
+			Size      int
+		} `json:"file"`
+	}
+	if err := json.Unmarshal(res.Content, &parts); err != nil || len(parts) != 3 {
+		t.Fatalf("parts = %s (%v)", res.Content, err)
+	}
+	if p := parts[0]; p.Type != "file" || p.File.Name != "r.pdf" || p.File.MimeType != "application/pdf" || p.File.Size != 5 ||
+		p.File.URL != "data:application/pdf;base64,"+base64.StdEncoding.EncodeToString(pdf) {
+		t.Fatalf("pdf part = %+v", p)
+	}
+	if p := parts[1]; p.Type != "file" || p.File.Name != "file.wav" || p.File.MimeType != "audio/wav" || p.File.Size != len(wav) {
+		t.Fatalf("audio part = %+v", p)
+	}
+	if parts[2].Type != "text" || parts[2].Text != "plain" {
+		t.Fatalf("text resource = %+v", parts[2])
+	}
+	if s := string(res.Content); strings.Contains(s, "omitted") {
+		t.Fatalf("content = %s", s)
+	}
+	if got := toolResultText(res.Content); !strings.Contains(got, "[file r.pdf]") || !strings.Contains(got, "[file file.wav]") {
+		t.Fatalf("event text = %q", got)
 	}
 }

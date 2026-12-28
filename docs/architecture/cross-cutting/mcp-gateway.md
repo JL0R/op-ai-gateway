@@ -1107,7 +1107,7 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
 
 - **Messages.** An assistant message gains `tool_calls` (`id`, `server_slug`, `tool`, `arguments`) and,
   while approvals are open, `pending_approval` (call ids). A new role `tool` holds one result:
-  `tool_call_id`, `content` (an array of `text` and `image_url` parts; any other part is dropped when
+  `tool_call_id`, `content` (an array of `text`, `image_url` and `file` parts; any other part is dropped when
   storing), `outcome`. A document without tool calls carries none of these keys and is written exactly
   as before.
 - **Rounds keep their order.** Each tool round is stored as it happened: `assistant{content,
@@ -1132,7 +1132,15 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   allow-list such as SVG, an empty media type, bad base64, over the per-blob cap, a foreign blob
   reference, any other url) is replaced by a text note before storing, so a tool result can never fail
   a checkpoint or the final commit. The live round applies the same rule (`ToolRoundsHistory`), so such
-  an image never reaches the model either. A textual embedded resource becomes text, a binary one a note.
+  an image never reaches the model either. A textual embedded resource becomes text. Binary MCP
+  content (`audio`, and a `resource` with bytes) becomes a **`file` part**
+  `{"type":"file","file":{"url","name","mime_type","size"}}` (`url` a data url until the checkpoint,
+  `name` from `mcpgw.FileName`: the URI's last path segment, else `file` plus the media type's
+  extension), and the same checkpoint moves its bytes into `chat_blobs` under its own media type and
+  rewrites the `url` to the blob. A file over the per-blob cap (or of a malformed type, or a foreign
+  blob) becomes the note `[file omitted: too large]` (or an `unsupported`/`unavailable` variant), so a
+  result still never fails a commit. Transcripts written before this carry the old text notes
+  `[binary resource omitted]` and `[audio omitted]` literally and replay unchanged.
 - **Compaction.** When the stored messages exceed 80 % of `MaxChatContentBytes` (settings included),
   the oldest tool results are cut to 2 000 characters each, oldest first, until the document fits, in
   the commit that writes the answer. If that is not enough they are cut further, oldest first, to the
@@ -1144,10 +1152,12 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   `tool` message as `role: "tool"` with `tool_call_id`, in the stored order. A call with no stored
   result (an interrupted round, an approval still open) and a result without its call are left out,
   because an upstream refuses either; an assistant message left with neither text nor calls is left out.
-- **Images and the model.** A `role: "tool"` message always carries text only (Chat Completions accepts
-  nothing else there). `ToolResultForModel` gives text as text (capped at 100 000 characters in the live
-  round) and, for a model without image input, the note `[image omitted: model has no image input]`
-  for each image. For a model with image input the images of a round's results follow that round's
+- **Images, files and the model.** A `role: "tool"` message always carries text only (Chat Completions
+  accepts nothing else there). `ToolResultForModel` gives text as text (capped at 100 000 characters in
+  the live round) and, for a model without image input, the note `[image omitted: model has no image
+  input]` for each image. A stored file is never sent as media, to any model: it reads as the reference
+  line `[file blob_<id> "<name>" <mime> <n> bytes]` (`portal.FileRefLine`), which a later tool call can
+  name the file by. For a model with image input the images of a round's results follow that round's
   tool messages in **one synthetic `role: "user"` message** (`ToolImageParts`, `ToolImagesMessage`: the
   text `[images returned by <server_slug>_<tool>]` and the `image_url` parts), and a result that is
   only images reads `[image returned: see the next message]`. The same rule applies live and on replay.
@@ -1225,9 +1235,10 @@ model.
   are withdrawn for a final round.
 - **Persistence:** every round is checkpointed into the chat document right after its calls are
   answered, and the periodic checkpoint writes the rounds plus the text of the round in progress
-  (writes are serialized, so an older one never lands after a newer one). An image a tool returned is
+  (writes are serialized, so an older one never lands after a newer one). An image or file a tool returned is
   stored as a `chat_blobs` row by the first write that carries it; the loop then holds the reference
-  (`CheckpointToolAssistant` returns the stored urls, `portal.StoredBlobRounds` swaps them in), so later
+  (`CheckpointToolAssistant` returns the stored urls, `portal.StoredBlobRounds` swaps them in, for
+  `file` parts as for images), so later
   checkpoints and the commit reuse the row instead of storing the image again. Runs stay in memory and
   nothing resumes after a restart: a pending last turn with no active run shows as interrupted.
 - **Cancel and delete:** the tool calls run on the run's context. Stop or a chat delete cancels it and
