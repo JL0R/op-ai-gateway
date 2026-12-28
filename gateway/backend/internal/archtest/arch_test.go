@@ -194,10 +194,14 @@ var allowedDeps = map[string][]string{
 		"internal/storeerr",
 	},
 	// websearch is the built-in web search server; it implements mcpgw.Builtin
-	// and, like every package but mcpgw, never imports the MCP SDK.
+	// and, like every package but mcpgw, never imports the MCP SDK. web_fetch
+	// saves through a filesrc.Saver the gateway provides and answers a refused
+	// save as the files tools do (files.ToolErrorOf).
 	"internal/mcpgw/websearch": {
 		"internal/mcpconf",
 		"internal/mcpgw",
+		"internal/mcpgw/files",
+		"internal/mcpgw/filesrc",
 		"internal/routing",
 		"internal/safefetch",
 	},

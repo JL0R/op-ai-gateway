@@ -14,6 +14,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/mcpgw/images"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -516,7 +517,7 @@ func TestMCPAcceptsImageEditSizedBody(t *testing.T) {
 func portalMcpChangeAll() portal.McpChange { return portal.McpChange{All: true} }
 
 func TestMCPBuiltinsRegisterWebSearch(t *testing.T) {
-	b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"127.0.0.1:8080"}, images.Options{}, nil)
+	b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"127.0.0.1:8080"}, images.Options{}, nil, nil)
 	if _, ok := b[mcpconf.KindWebSearch]; !ok {
 		t.Fatalf("builtins = %v, want the web search kind registered", b)
 	}
@@ -530,7 +531,7 @@ func TestMCPBuiltinsRegisterWebSearch(t *testing.T) {
 // so only the deny list can make the fetch refuse it (without it the dial would
 // be attempted).
 func TestMCPBuiltinsDenyOwnListenAddrsInWebFetch(t *testing.T) {
-	b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"8.8.8.8:8080"}, images.Options{}, nil)
+	b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"8.8.8.8:8080"}, images.Options{}, nil, nil)
 	srv := routing.McpServer{Slug: "web", Kind: mcpconf.KindWebSearch, Settings: json.RawMessage(`{"provider":"searxng","searxng_url":"http://127.0.0.1:9","filter_mode":"blocklist"}`)}
 	res, err := b[mcpconf.KindWebSearch].Call(context.Background(), mcpgw.Principal{}, srv, "web_fetch", json.RawMessage(`{"url":"http://8.8.8.8:8080/x"}`))
 	if err != nil {
@@ -538,6 +539,32 @@ func TestMCPBuiltinsDenyOwnListenAddrsInWebFetch(t *testing.T) {
 	}
 	if !res.IsError || res.ErrorCode != "address_not_public" {
 		t.Errorf("result = %+v, want address_not_public", res)
+	}
+}
+
+// The file sources reach web_fetch as its saver: without one a save_to is
+// refused before anything is fetched; with one the call goes on to the fetch,
+// which the deny list refuses (8.8.8.8 is an own listen address), so no
+// network is touched either way.
+func TestMCPBuiltinsWireTheSaverIntoWebFetch(t *testing.T) {
+	srv := routing.McpServer{Slug: "web", Kind: mcpconf.KindWebSearch, Settings: json.RawMessage(`{"provider":"searxng","searxng_url":"http://127.0.0.1:9","filter_mode":"blocklist"}`)}
+	args := json.RawMessage(`{"url":"http://8.8.8.8:8080/x.pdf","save_to":"/me/x.pdf"}`)
+	for _, c := range []struct {
+		name  string
+		saver filesrc.Saver
+		code  string
+	}{
+		{"no saver", nil, "files.module_disabled"},
+		{"the file sources", &fileSources{files: &fileService{s: &Server{}}}, "address_not_public"},
+	} {
+		b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"8.8.8.8:8080"}, images.Options{}, nil, c.saver)
+		res, err := b[mcpconf.KindWebSearch].Call(context.Background(), mcpgw.Principal{}, srv, "web_fetch", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.IsError || res.ErrorCode != c.code {
+			t.Errorf("%s: result = %+v, want %s", c.name, res, c.code)
+		}
 	}
 }
 

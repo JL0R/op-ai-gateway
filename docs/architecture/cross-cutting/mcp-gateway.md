@@ -291,8 +291,9 @@ These are deliberate design decisions; keep them when simplifying.
 
 Kind `builtin_web_search`, in `internal/mcpgw/websearch` (it implements `mcpgw.Builtin` and never
 imports the MCP SDK). It serves two tools: `web_search` ([§8.2](#82-web_search-and-the-domain-filter)) and
-`web_fetch` ([§8.5](#85-web_fetch)). The package imports only `mcpgw`, `mcpconf`, `routing` and
-`safefetch`.
+`web_fetch` ([§8.5](#85-web_fetch)). The package imports only `mcpgw`, `mcpconf`, `routing`,
+`safefetch`, `mcpgw/filesrc` (the `Saver` of `save_to`) and `mcpgw/files` (`ToolErrorOf`, to name a
+refused save as the files tools do).
 
 ### 8.1 Providers
 
@@ -396,11 +397,15 @@ open-websearch project does (`duckduckgo.go`, `duckduckgo_script.go`):
 
 ### 8.5 `web_fetch`
 
-Fetches one page and returns its main content as text.
+Fetches one page and returns its main content as text, or any other type as a file.
 
 - **Arguments:** `url` (`http` or `https`, no userinfo, at most 2048 characters; anything else is
-  `invalid_url`), `max_length` (characters returned, 500 to 50000, default 10000) and `start_index`
-  (default 0, not negative); a value out of range is `invalid_arguments`.
+  `invalid_url`), `max_length` (characters returned, 500 to 50000, default 10000), `start_index`
+  (default 0, not negative) and `save_to` (optional, a file-area path); a value out of range is
+  `invalid_arguments`. A `save_to` that is not a string or not an absolute area path is
+  `invalid_arguments`, and on a gateway without a saver (no file backend) every `save_to` is
+  `files.module_disabled`; both are refused before anything is fetched. An empty `save_to` saves
+  nothing.
 - **Checks before every hop** (the first request and each of at most 5 redirects): the scheme, the
   instance's filter together with `mcpconf.ExtraFilters(ctx)`, and the public-address rule of
   ADR-164 (`internal/safefetch`: the dialer resolves once, refuses the hop if any answer is not
@@ -414,11 +419,14 @@ Fetches one page and returns its main content as text.
 - **Request:** `GET` with the User-Agent `op-ai-gateway-web-fetch/<version>`, a 20 s timeout for
   the whole call, no cookies, no `Authorization`, no proxy and no forwarded headers.
 - **Download cap.** The body is read through `io.LimitReader` at the instance's `fetch_max_bytes`
-  (64 KiB to 20 MiB, default 5 MiB). A larger body is cut there, not refused, and the text ends
-  with `[download truncated at the size limit]`. safefetch's own `MaxBytes` stays 0.
+  (64 KiB to 20 MiB, default 5 MiB). A larger text body is cut there, not refused, and the text ends
+  with `[download truncated at the size limit]`; a larger binary body is refused `fetch_failed: the
+  file is larger than fetch_max_bytes (N bytes)`, since a cut file is no file. safefetch's own
+  `MaxBytes` stays 0.
 - **Content.** `text/html` and `application/xhtml+xml` are converted to Markdown; `text/plain`,
   `text/markdown` and JSON (`application/json`, `+json`) pass through; a response without a
-  Content-Type is sniffed. Anything else (PDF, images, binaries) is `unsupported_content_type`. The
+  Content-Type is sniffed. Anything else (PDF, images, archives, `text/csv`, SVG, ...) is binary and
+  returned as a file (see Result). The
   charset comes from the `Content-Type` header, else a `<meta>` tag, else sniffing
   (`golang.org/x/net/html/charset`); invalid UTF-8 becomes U+FFFD, and control characters (C0 other than tab and line feed, DEL, and C1 such as the 8-bit CSI) are removed
   from every returned text.
@@ -446,8 +454,32 @@ Fetches one page and returns its main content as text.
   with `[content truncated: call web_fetch again with start_index=N to continue]`. A `start_index`
   beyond the end returns an empty page with the line `[no content at start_index=N; the text has M
   characters]` (and no continue trailer). Pages are not cached: each call fetches again.
-- **Result:** one text block `URL: <final url>`, `Title: <title>`, a blank line, then the page. The
-  title is the `<title>` of an HTML page and empty otherwise.
+- **Result:** for a text kind, one text block `URL: <final url>`, `Title: <title>`, a blank line,
+  then the page. The title is the `<title>` of an HTML page and empty otherwise. For a binary type,
+  one text block of lines `url: <final url>`, `content_type: <type>`, `bytes: <n>` (and `name:
+  <file name>` when a `Content-Disposition` header names one: `filename` or the decoded `filename*`,
+  cut to its base name and dropped when it is empty, `.`/`..`, over 255 bytes or carries a control
+  character or a quote), followed by an embedded `resource` block with the bytes, the type and the
+  final URL as its URI. The type is the response's media type without parameters, lower-case
+  (`mcpgw.FileMediaType`; sniffed when the header is missing). An empty body has no resource block.
+  The resource is what every caller receives: the portal chat keeps it as a file of the chat and
+  gives the model a reference ([§15](#15-tool-calling-in-the-portal-chat-the-document-format)), an
+  agent session in a chat gets the same ([§18](#18-run-tokens-on-mcp-and-approval-for-agents)), and
+  an `/mcp` caller without a chat receives the bytes inline. Hosted web search (`open_page`, Codex
+  standalone search) passes on the text blocks only, so its model sees the lines, never the bytes.
+- **`save_to`** saves the raw body as downloaded (for a text kind the body, not the extracted text,
+  which the result keeps) through `Options.Saver` (`filesrc.Saver`, the gateway's `fileSources`),
+  under the instance's `save_to` policy (`mcpconf.SaveToOf`, [§5](#server-instances-and-who-manages-them))
+  and with the call's principal; the saved file's name is the base name of the path and its type the
+  response's. The save never overwrites. The result gains the line `saved: <path>` with the path
+  actually written (a conflict copy's when a file appeared at the path meanwhile), or `save_error:
+  <code>: <detail>` when the save is refused (the files tools' answer, `files.ToolErrorOf`: for
+  example `files.exists`, `files.not_granted`, `files.read_only`); any other failure is logged and
+  named only `save_error: save_failed: the file could not be saved`. A refused save never fails the
+  fetch: the content is returned either way. A text download cut at the cap is not saved (`save_error:
+  files.too_large: ...`). For a text kind the line ends the text after a blank line; for a binary
+  type it is the last line of the text block. Each call saves again: paging a text with `save_to`
+  set saves once per call.
 - **No `robots.txt`.** The fetch is user-initiated, so `robots.txt` is not consulted (the designer's
   call, as with the reference fetch server's default for tool calls).
 - **Untrusted content.** The tool description says that fetched text is untrusted third-party
@@ -621,7 +653,9 @@ exactly as before.
      instance's `web_search`, `open_page` its `web_fetch`, with the same provider, filter, public-address rule, rate
      limit and call record as on `/mcp` (endpoint `hosted_responses`; client name and version from the product
      token of the request's User-Agent, or the detected session source without one). The model's arguments are passed on as they
-     are, so malformed ones come back as the instance's tool error. The call and its result are appended to the
+     are, so malformed ones come back as the instance's tool error. Only a `save_to` argument (as `mcpgw.SavesFile`
+     reads it) is refused here, `invalid_arguments: save_to is not available in hosted web search`, without reaching
+     the instance: nothing in the loop approves a save into the file area. The call and its result are appended to the
      conversation and the model is asked again;
    - a round with client calls too runs its injected calls first, then goes to the client with only the client calls;
    - a round without injected calls ends the loop.

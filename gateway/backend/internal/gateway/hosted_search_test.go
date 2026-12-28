@@ -619,6 +619,34 @@ func TestHostedSearchOpenPageCountsTowardCap(t *testing.T) {
 	}
 }
 
+// The loop runs no approval, so an open_page (or a web_search) with a save_to
+// is refused before it reaches the instance: a model cannot save into the file
+// area through hosted search.
+func TestHostedSearchRefusesSaveTo(t *testing.T) {
+	round := provider.Response{ToolCalls: []inference.ToolCall{
+		{ID: "o1", Name: hostedToolOpenPage, Arguments: `{"url":"https://example.test/a.pdf","save_to":"/me/a.pdf"}`},
+		{ID: "o2", Name: hostedToolOpenPage, Arguments: `{"url":"https://example.test/a.pdf","SAVE_TO":"/me/a.pdf"}`},
+		{ID: "s1", Name: hostedToolSearch, Arguments: `{"query":"a","save_to":"/me/a.txt"}`},
+	}, Usage: usageOf(1)}
+	e := newHostedEnv(t, &hostedStub{script: scripted(round)}, nil)
+	e.post(t, hostedSecret, simpleBody(false))
+	res := toolResults(e.stub.requests()[1].Messages)
+	if len(res) != 3 {
+		t.Fatalf("tool results %q; want three", res)
+	}
+	for i, r := range res {
+		if r != "invalid_arguments: save_to is not available in hosted web search" {
+			t.Errorf("result %d = %q; want the save_to refusal", i, r)
+		}
+	}
+	if rows := e.calls.all(); len(rows) != 0 {
+		t.Errorf("records %+v; want none (no call reached the instance)", rows)
+	}
+	if e.searx.count() != 0 {
+		t.Errorf("%d searches; want none", e.searx.count())
+	}
+}
+
 func TestHostedSearchInactiveWhenMcpModuleOff(t *testing.T) {
 	e := newHostedEnv(t, &hostedStub{script: goldenScript}, nil)
 	ctx := context.Background()

@@ -10,6 +10,7 @@ import (
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/mcpgw/files"
+	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/mcpgw/images"
 	"op-ai-gateway/internal/mcpgw/websearch"
 	"op-ai-gateway/internal/safefetch"
@@ -25,7 +26,9 @@ func newMCPProviderClient() *http.Client { return &http.Client{Timeout: websearc
 // even though they are public. img carries the image server's relay, model
 // listing, store and sealer; its address guard and upload limit are filled in
 // here. fileBackend serves the file tools (builtin_files); nil leaves that kind out.
-func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []string, img images.Options, fileBackend files.Backend) map[string]mcpgw.Builtin {
+// saver writes the save_to of web_fetch into the file area; nil (no file
+// backend) makes web_fetch refuse every save_to.
+func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []string, img images.Options, fileBackend files.Backend, saver filesrc.Saver) map[string]mcpgw.Builtin {
 	img.Fetch.DenyAddrs = safefetch.OwnAddrs(listenAddrs)
 	b := map[string]mcpgw.Builtin{
 		mcpconf.KindImages: images.New(img),
@@ -34,6 +37,7 @@ func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []s
 			Open:           func(v string) (string, error) { return capture.OpenSecret(cipher, v) },
 			Version:        websearch.DefaultVersion,
 			Fetch:          websearch.FetchOptions{DenyAddrs: safefetch.OwnAddrs(listenAddrs)},
+			Saver:          saver,
 		}),
 	}
 	if fileBackend != nil {
