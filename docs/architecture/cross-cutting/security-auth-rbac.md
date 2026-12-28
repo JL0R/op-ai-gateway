@@ -1579,13 +1579,16 @@ not emitted.
 ### 13.1 Chat binary payloads: a sealed store, ownership on read, a hardened serving URL
 
 A portal chat's binary payloads (generated and uploaded images, a speech reply's
-WAV, and a transcription run's **input** audio clip) are **not** inside the sealed
+WAV, a transcription run's **input** audio clip, and a tool's binary result of any
+type) are **not** inside the sealed
 transcript: each is a row of `chat_blobs`, and the
-transcript's `image_url.url` (`audio_url.url` for a speech WAV or a transcription clip)
+transcript's `image_url.url` (`audio_url.url` for a speech WAV or a transcription clip,
+`file.url` for a tool's file)
 is the gateway path `/api/portal/chat-blobs/{id}`
 ([ADR-063](../09-architecture-decisions.md#adr-063--speech-in-the-portal-chat-is-a-third-run-kind-the-model-is-the-affordance-the-run-reuses-the-speech-endpoint-over-loopback-and-the-wav-lives-in-chat_blobs),
 [ADR-064](../09-architecture-decisions.md#adr-064--transcription-in-the-portal-chat-is-the-fourth-run-kind-the-model-is-the-affordance-the-audio-input-lives-in-chat_blobs-and-is-relayed-multipart-over-loopback-and-the-reply-is-the-ordinary-text-turn),
 [ADR-056](../09-architecture-decisions.md#adr-056--chat-binary-payloads-live-in-an-owner-scoped-sealed-chat_blobs-store-and-the-transcript-references-them-by-gateway-url),
+[ADR-196](../09-architecture-decisions.md#adr-196--binary-tool-data-travels-as-chat-bound-file-references),
 [Data Model](../reference/data-model.md#portal-chat)).
 
 - **Sealed with the same key, no new secret.** The decoded bytes are sealed with
