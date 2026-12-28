@@ -203,17 +203,29 @@ These are deliberate design decisions; keep them when simplifying.
   code assumes one instance per kind.
 - **`save_to` (web search and images).** The tools that produce a file (`web_fetch`, `generate_image`,
   `edit_image`) can write their result into the caller's file area (`filesrc.Saver`, implemented by the
-  gateway's `fileSources.Save`). How such a save is checked is the instance setting `save_to`
-  (`mcpconf.SaveToOf`; `400 mcp.settings_invalid` for any other value):
-  - `files_rules` (the default) holds a save to the rules of the files server: the caller needs an
-    effective, enabled `builtin_files` server (`Directory.McpEffectiveServers`), else the save is refused
-    `files.not_granted` ("saving needs access to a files server"), and the call waits for an approval when
-    that server's `write` tool needs one ([§16.3](#163-approval); with the files default `required`, the
-    approval card appears).
-  - `area_rights` lets the area's write right alone decide: no files server grant and no approval of its
-    own (the tool's own `approval` still applies). An admin who picks it lets every caller of the instance
-    write into each root it can write to without a files server and without being asked; the roots, their
-    read-only state and the area's rights are unchanged.
+  gateway's `fileSources.Save`), and `edit_image` can read its sources from it (`filesrc.Resolver`,
+  `fileSources.Resolve`). The instance setting `save_to` (`mcpconf.SaveToOf`; `400 mcp.settings_invalid`
+  for any other value) governs the instance's file-area access in **both directions**, saves and area-path
+  sources alike:
+  - `files_rules` (the default) holds that access to the rules of the files server: the caller needs an
+    effective, enabled `builtin_files` server (`Directory.McpEffectiveServers`), else a save is refused
+    `files.not_granted` ("saving needs access to a files server") and an area-path source likewise
+    ("reading a file-area path needs access to a files server"); a directory error never allows. A save
+    also waits for an approval when that server's `write` tool needs one ([§16.3](#163-approval); with the
+    files default `required`, the approval card appears); a read asks nothing more than a files `read`
+    would. So a principal deliberately given no files server (an API token narrowed to the images server,
+    an agent template without the files server, a group with the files module on but no files server)
+    reaches no area file through these tools. The image tools check the grant of a `save_to` before the
+    image request ([§9.3](#93-generate_image)), so a save that cannot happen bills no generation.
+  - `area_rights` lets the area's rights alone decide: no files server grant and no approval of its own
+    (the tool's own `approval` still applies). An admin who picks it lets every caller of the instance
+    write into each root it can write to and read from each root it can read, without a files server and
+    without being asked; the roots, their read-only state and the area's rights are unchanged. The portal
+    editor says so under the select.
+
+  A chat reference (`blob_…`) and a `data:` URL are no area access and are never gated by the setting. The
+  files tools' own `write` with a `source` resolves it under the files rules: its caller holds the files
+  grant those rules ask for.
 
   Either way a save goes through `files.Create`, the write tool's own path for a new file: the same roots
   (with the call's chat), the same refusals (`files.read_only`, `files.invalid_path`, `files.not_found`, a
@@ -585,7 +597,9 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
   nothing. Refused before the image request (so nothing is generated or billed): a `save_to` that is
   not a string, not an absolute area path or names no file (its base name must pass
   `mcpgw.ValidFileName`, a trailing `/` names none) is `invalid_arguments`; on a gateway without a
-  saver every `save_to` is `files.module_disabled`. An empty `save_to` saves nothing. No in-gateway
+  saver every `save_to` is `files.module_disabled`; under the files rules a caller without the files grant
+  is `files.not_granted` (`filesrc.Saver.AreaAccess`, the check the save itself makes first). An empty
+  `save_to` saves nothing. No in-gateway
   loop calls the image tools outside the approval paths: the portal chat and agent sessions reach them
   through the approval of [§16.3](#163-approval) and [§18](#18-run-tokens-on-mcp-and-approval-for-agents),
   hosted web search reaches only web search instances.
@@ -607,8 +621,10 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
   `Options.Files` (`filesrc.Resolver`, the gateway's `fileSources`) as the calling principal: a chat
   reference only inside its own chat (outside one `invalid_arguments: a chat reference only works
   inside its chat`; a blob of another chat is `files.not_found`, like an unknown one), an area path
-  under the same roots, rights and refusals as the files tools' `read` (their code and detail are
-  kept, for example `files.not_found`, `files.not_granted`). A file whose type is not png, jpeg or
+  under the instance's `save_to` policy ([§5](#server-instances-and-who-manages-them): under the files
+  rules the caller needs the files grant, else `files.not_granted`) and the same roots, rights and
+  refusals as the files tools' `read` (their code and detail are kept, for example `files.not_found`,
+  `files.not_granted`). A file whose type is not png, jpeg or
   webp, or whose bytes do not sniff as its type, is `invalid_arguments: the file is not a png, jpeg or
   webp image`; any other read failure is an upstream failure. Without a file backend a reference or a
   path is `files.module_disabled`. The bytes of every source are sniffed: the type must be png, jpeg
@@ -702,9 +718,10 @@ exactly as before.
      instance's `web_search`, `open_page` its `web_fetch`, with the same provider, filter, public-address rule, rate
      limit and call record as on `/mcp` (endpoint `hosted_responses`; client name and version from the product
      token of the request's User-Agent, or the detected session source without one). The model's arguments are passed on as they
-     are, so malformed ones come back as the instance's tool error. Only a `save_to` argument (as `mcpgw.SavesFile`
-     reads it) is refused here, `invalid_arguments: save_to is not available in hosted web search`, without reaching
-     the instance: nothing in the loop approves a save into the file area. The call and its result are appended to the
+     are, so malformed ones come back as the instance's tool error. Only an `open_page` with a `save_to` argument (as
+     `mcpgw.SavesFile` reads it) is refused here, `invalid_arguments: save_to is not available in hosted web search`,
+     without reaching the instance: nothing in the loop approves a save into the file area. A refused call counts
+     toward the cap. `web_search` has no `save_to`; there the argument is ignored like any unknown one ([§8.2](#82-web_search-and-the-domain-filter)). The call and its result are appended to the
      conversation and the model is asked again;
    - a round with client calls too runs its injected calls first, then goes to the client with only the client calls;
    - a round without injected calls ends the loop.
@@ -1250,7 +1267,17 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   and the same checkpoint moves its bytes into `chat_blobs` under its own media type and
   rewrites the `url` to the blob. A file over the per-blob cap (or of a malformed type, or a foreign
   blob) becomes the note `[file omitted: too large]` (or an `unsupported`/`unavailable` variant), so a
-  result still never fails a commit. Transcripts written before this carry the old text notes
+  result still never fails a commit. A textual resource without text is an empty text, not a file; a
+  binary one without bytes is `[empty file omitted]`. A round's checkpoint that fails is logged
+  (warn, `chat run: the round checkpoint failed`): its files stay data URLs, the model is told
+  `[file omitted: unavailable]` for them, and a later write may still store them.
+- **Run budget for binary bytes.** Each binary part (image, audio, binary resource) waits in the loop's
+  rounds as a base64 data URL until the round's checkpoint stores it, and one answer may make 50 calls,
+  mostly in one round. So the decoded binary bytes of one run's tool results are bounded by
+  `chatRunBinaryBudget`, **64 MiB**: each part is counted against it before it is encoded, and one that
+  no longer fits becomes `[file omitted: too large]` (an image `[image omitted: too large]`) instead; the
+  run goes on, and the text of the result is kept. The per-blob cap (20 MiB) still bounds each file. A
+  continuation after an approval is a run of its own with its own budget. Transcripts written before this carry the old text notes
   `[binary resource omitted]` and `[audio omitted]` literally and replay unchanged.
 - **Compaction.** When the stored messages exceed 80 % of `MaxChatContentBytes` (settings included),
   the oldest tool results are cut to 2 000 characters each, oldest first, until the document fits, in
@@ -1263,15 +1290,24 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   `tool` message as `role: "tool"` with `tool_call_id`, in the stored order. A call with no stored
   result (an interrupted round, an approval still open) and a result without its call are left out,
   because an upstream refuses either; an assistant message left with neither text nor calls is left out.
+  A `file` part outside a tool message (a client may post one in a user turn; it is stored as a blob like
+  any file) is replaced by the text note `[file omitted]` (`withoutFileParts`): its url is a gateway path
+  no upstream can fetch, and files reach the model only from tool results, as their reference line.
 - **Images, files and the model.** A `role: "tool"` message always carries text only (Chat Completions
   accepts nothing else there). `ToolResultForModel` gives text as text (capped at 100 000 characters in
   the live round) and, for a model without image input, the note `[image omitted: model has no image
   input]` for each image. A stored file is never sent as media, to any model: it reads as the reference
   line `[file blob_<id> "<name>" <mime> <n> bytes]` (`portal.FileRefLine`), which a later tool call can
-  name the file by. For a model with image input the images of a round's results follow that round's
-  tool messages in **one synthetic `role: "user"` message** (`ToolImageParts`, `ToolImagesMessage`: the
-  text `[images returned by <server_slug>_<tool>]` and the `image_url` parts), and a result that is
-  only images reads `[image returned: see the next message]`. The same rule applies live and on replay.
+  name the file by. A stored image gets a reference line too, for every model: `[image blob_<id>]`
+  (`portal.ImageRefLine`; an image part keeps no name, type or size, so the line carries none, the
+  picture shows the rest), so the model can hand any tool image to `edit_image` or `files write`
+  `source`, not only the built-in image server's `img_` ids; for a model without image input the
+  omission note follows it. For a model with image input the images of a round's results follow that
+  round's tool messages in **one synthetic `role: "user"` message** (`ToolImageParts`,
+  `ToolImagesMessage`: the text `[images returned by <server_slug>_<tool>]` and the `image_url` parts),
+  and a result that is only images reads its reference lines and `[image returned: see the next
+  message]`. An agent session gets the same image line after the image block it keeps
+  ([§18](#18-run-tokens-on-mcp-and-approval-for-agents)). The same rule applies live and on replay.
   `PrepareChatRun` takes the flag from the model listing (`ModelDTO.Vision`, through the run-as token
   when one is set; a model not listed counts as without vision), read only when the history holds a
   tool result. Stored image references are inlined by
@@ -1365,7 +1401,10 @@ model.
 - A call needs approval when its server's `approval` is `required` and the chat's
   `tools_always_allow` is off, in a project chat when the turn's member is not in
   `tools_always_allow_users` (`needsApproval`). Built-in servers default to `auto`, container servers
-  to `required`.
+  to `required`. The setting is read the same way here and for an agent session
+  ([§18](#18-run-tokens-on-mcp-and-approval-for-agents)), for the tool and for the files `write` a save is
+  judged against (`Gateway.approval`): settings that do not parse fall back to the stored `approval` with
+  the kind's default (`mcpconf.ApprovalOf`), so a files server with unreadable settings asks.
 - A call that **saves into the file area** (a `save_to` argument that is not empty, on a web search or
   images server) also needs approval when its server's `save_to` is `files_rules` and the `write` tool of a
   files server among the run's tools needs it (`mcpgw.SaveToApproval`; `required` if one of several
@@ -1427,8 +1466,14 @@ inside its result block that saves the text as `.json` when it parses as a JSON 
 error under that image. A result's binary files (`file` parts: a PDF, a spreadsheet, a clip, any type)
 show below the images as chips reading `name · media type · size` (each part only when the tool
 reported it), with a download button that saves the file under the name the tool gave, as it is; a
-failed file download shows an inline error under that chip. Audio files get the chip only, with no
-inline player. A turn that waits shows Allow and Deny per call, "always allow in this chat",
+failed file download shows an inline error under that chip. An audio file of a type the blob endpoint
+serves inline (`audio/wav`, `audio/webm`, `audio/mpeg`, `audio/mp4`, `audio/ogg`) also gets a player
+beside its chip (`AudioTurn`, which fetches a stored clip once and plays an object URL; the chip keeps
+the one download); every other type gets the chip only. In an agent session's transcript, a tool call
+whose text carries a reference line of a file kept for it (`[file blob_… "…" … … bytes]`, or `[image
+blob_…]`, [§18](#18-run-tokens-on-mcp-and-approval-for-agents)) offers that file as the same chip below
+the call's text (`agentToolFiles`, `AgentToolBlock`); the text itself stays as the agent read it. The
+blob endpoint serves the file to whoever may read the chat. A turn that waits shows Allow and Deny per call, "always allow in this chat",
 and a submit that answers `POST /approvals`. The chat list shows a badge for `pending_approval`, and a
 run that ends `awaiting_approval` raises one notice per chat while the page is open; the notice goes
 when the chat no longer waits (answered, a new message, a new run, or the list's flag cleared).
@@ -1725,7 +1770,8 @@ An agent reaches `/mcp` with its **run token** (`opagt_…`, [Agent Workloads §
   `Content.Name`, which the wire result lacks, reaches it from the tool handler through the call state), seals the bytes
   and enforces the per-blob cap. `audio` and a `resource` with bytes are replaced by the reference line
   `[file blob_<id> "<name>" <mime> <n> bytes]`, the form a later tool call can name the file by; an `image`
-  stays inline (agent models view images) and gets the line after it. Over the cap, audio and a resource
+  stays inline (agent models view images) and gets the line a chat run gives a stored tool image after it,
+  `[image blob_<id>]` (`portal.ImageRefLine`, [§15](#15-tool-calling-in-the-portal-chat-the-document-format)). Over the cap, audio and a resource
   become `[file omitted: too large]` and an image keeps no line. Text, a textual resource, a resource link and
   an empty block are left alone, and a block that cannot be kept reaches the agent inline without failing
   the call: a store failure is logged as a warning, the expected refusal for a user who may only read the chat
@@ -1733,7 +1779,10 @@ An agent reaches `/mcp` with its **run token** (`opagt_…`, [Agent Workloads §
   inline as before.
 - **Kept files live with the chat.** A file kept for an agent session is a `chat_blobs` row of the chat that
   no transcript references (`PutChatBlob`, outside `SaveChatWithBlobs`). No run commit or audio prune deletes
-  it: both delete only the ids of the parts they rewrote. It is deleted with the chat.
+  it: both delete only the ids of the parts they rewrote. It is deleted with the chat. The user downloads it
+  from the agent session's transcript: a tool call whose text carries its reference line shows the file's
+  chip ([§16.5](#165-the-chat-ui)), served by the blob endpoint to whoever may read the chat. A kept file
+  whose line the agent does not report back in its tool update shows no chip.
 - **Unchanged:** servers with `approval: auto`, every call outside an agent session, and the portal chat's own
   loop ([§16.3](#163-approval)).
 
@@ -1849,25 +1898,33 @@ The tool list is static: it needs no area and no root. The roots, the path rules
 - **Binary files.** `read` decides text or binary as before, by a NUL in the first 8 KiB; a text file reads exactly
   as it did. A binary file of at most 20 MiB (`maxBinaryReadBytes`, the chat blob cap) answers with a text block of
   its metadata (`path`, `type`, `size`, `version`, `binary: true`) and the file as one embedded `resource` block:
-  the bytes, the sniffed media type (`http.DetectContentType`, normalised by `mcpgw.FileMediaType`), the URI
+  the bytes, the media type `mcpgw.AreaFileType` gives (the sniffed type, normalised by `mcpgw.FileMediaType`; a
+  generic one, plain text, a zip or octet-stream, gives way to the type of the name's extension, so a `.docx` reads
+  as a Word document, never to an image or audio type; the image tools' area sources are typed the same way), the URI
   `file://` plus the percent-encoded path (`url.URL{Scheme: "file"}`, so a space or `#` survives) and the base name
   as `Content.Name` when `mcpgw.ValidFileName` accepts it. The size and version are those of the bytes returned,
   read once more after the head. In a portal chat and an agent session the chat loop keeps that resource as a file
   of the chat, read by the model as `[file blob_<id> …]` ([§15](#15-tool-calling-in-the-portal-chat-the-document-format));
-  an external `/mcp` caller receives the bytes inline. A larger file, by the node's size or by what the read finds
-  (a stale size reads at most one byte past the cap), answers with the metadata, the portal's download path and a
-  message that it is too large to read, and no bytes.
+  the tool description tells the model to pass that reference as `write`'s `source` to copy the file. An external
+  `/mcp` caller receives the bytes inline. A larger file, by the node's size or by what the read finds (a stale size
+  reads at most one byte past the cap, and the answer then reports the size the read found), answers with the
+  metadata, the portal's download path and a message that it is too large to read, and no bytes.
 - **Writes from a source.** `write` takes exactly one of `content` (text, an empty string writes an empty file) and
   `source`; both or neither is `invalid_arguments`. A `source` is a chat file reference (`blob_…`), a file-area path
   or a base64 `data:` URL, resolved through `files.Options.Files` (`filesrc.Resolver`; the gateway passes in the same
-  `fileSources` the image tools use) as the caller, inside the call's chat, with a 20 MiB limit
-  (`maxSourceWriteBytes`). The resolved bytes are written as they are; the version rules below are those of
-  `content`. A source over the limit is `files.too_large`, a chat reference outside a chat is `invalid_arguments: a
+  `fileSources` the image tools use) as the caller, inside the call's chat, under the files rules (the caller of a
+  files tool holds the files grant they ask for, [§5](#server-instances-and-who-manages-them)), with a 20 MiB limit
+  (`maxSourceWriteBytes`). The target is checked first: a write into a read-only root (or any other bad path) is
+  refused before the source is read. The resolved bytes are written as they are; the version rules below are those
+  of `content`, and a lost race stores the copied file as the conflict copy. A source over the limit is `files.too_large`, a chat reference outside a chat is `invalid_arguments: a
   chat reference only works inside its chat`, a reference of no known kind `invalid_arguments`, and a path or blob
   the caller cannot read the files tools' own refusal (`files.not_found`, a blob of another chat included). Without
-  a resolver every `source` is `invalid_arguments`. Approval covers `write` whatever its arguments.
+  a resolver (a gateway that wires no file backend) every `source` is `files.module_disabled`
+  (`filesrc.CodeUnavailable`), the code `web_fetch` and the image tools answer for a `save_to` or a file source
+  there too. Approval covers `write` whatever its arguments.
 - **Writes never replace silently.** `write` of an existing file needs the version the model last saw
-  (`files.stale` otherwise); a lost race ends as a conflict copy the result names. `edit` replaces one exact string
+  (`files.exists` without one); a lost race ends as a conflict copy the result names. `edit` and `delete` with a
+  version that is no longer current are `files.stale`. `edit` replaces one exact string
   (`files.edit_no_match`, `files.edit_ambiguous`); `move` across roots is `files.cross_root`.
 - **Errors** are tool errors carrying the `files.*` code and a hint, for example `files.read_only`, `files.leased`,
   `files.quota_exceeded`, `files.too_large`, `files.module_disabled`, `files.no_storage_server`,

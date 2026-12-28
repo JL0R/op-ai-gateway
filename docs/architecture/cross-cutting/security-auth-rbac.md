@@ -1651,8 +1651,12 @@ is the gateway path `/api/portal/chat-blobs/{id}`
 - **The response is locked down.** `X-Content-Type-Options: nosniff`,
   `Content-Security-Policy: default-src 'none'`, `Content-Disposition: inline` for the
   allow-listed image and audio types and `attachment` for every other type (an `<img>`
-  renders an inline one; a navigation to a download cannot execute anything), and
-  `Cache-Control: private, no-store`: the id is immutable, but the bytes are
+  renders an inline one; a navigation to a download cannot execute anything). The
+  `attachment` carries **no `filename`**: a blob row has no name column (the name lives
+  in the transcript's `file` part, or only in an agent's reference line), so opening the
+  URL directly saves the file as its id. The portal's chip names the download itself
+  (`downloadBinary` with the part's name, else the id and the served type's extension).
+  Every answer carries `Cache-Control: private, no-store`: the id is immutable, but the bytes are
   decrypted and private, so they are not parked in a browser's disk cache. The body is
   written whole with a `Content-Length` and the handler answers **no `Range` request**
   (it does not go through `http.ServeContent`), which an `<img>` does not need and an

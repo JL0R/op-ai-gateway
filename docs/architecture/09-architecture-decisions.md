@@ -19286,22 +19286,30 @@ The user wanted one way to move data of **any** type between tools, not one per 
   the chat. It is served `inline` only for the nine allow-listed image and audio types and as an `attachment`
   for every other type, with `nosniff` and `default-src 'none'` for all.
 - **The model sees a reference, never the bytes.** A stored file reads as the line
-  `[file blob_<id> "<name>" <mime> <n> bytes]`, for every model; images still reach a model with image input.
+  `[file blob_<id> "<name>" <mime> <n> bytes]`, for every model. A stored tool image reads as `[image blob_<id>]`
+  for every model too (an image part keeps no name, type or size), so any tool image can be handed on; the
+  picture still reaches a model with image input. The decoded binary bytes of one run's tool results are bounded
+  by a per-run budget of 64 MiB: past it a binary result is `[file omitted: too large]` before it is encoded, and
+  the run goes on.
 - **One set of file sources.** Every built-in that takes a file (`edit_image`'s `image` and `mask`, the files
   `write` tool's `source`) accepts a chat reference (`blob_…`, only inside its own chat; a blob of another chat
-  is `files.not_found`), a file-area path (as the caller, under the files tools' roots and rights) or a `data:`
-  URL, resolved by one package (`filesrc.Resolver`). The files `read` tool returns a binary file of at most
+  is `files.not_found`), a file-area path (as the caller, under the files tools' roots and rights and the calling
+  instance's `save_to` policy) or a `data:` URL, resolved by one package (`filesrc.Resolver`). The files `read` tool returns a binary file of at most
   20 MiB as a resource, so it becomes a reference in turn.
 - **`save_to` writes a result into the file area.** `web_fetch`, `generate_image` and `edit_image` take an
   optional area path and save through `filesrc.Saver`, which never overwrites (an existing path is
   `files.exists`; a file that appears meanwhile leaves the save as a conflict copy). Each instance chooses the
-  check: `files_rules` (the default) needs an effective `builtin_files` grant and the approval of that server's
-  `write`, `area_rights` lets the area's write right alone decide. A saving call is approved as its own kind of
+  check, and it governs the instance's file-area access in both directions, saves and area-path sources:
+  `files_rules` (the default) needs an effective `builtin_files` grant (else `files.not_granted`, checked before
+  an image is generated) and, for a save, the approval of that server's `write`; `area_rights` lets the area's
+  rights alone decide. A chat reference and a `data:` URL are no area access. A principal given no files server
+  therefore reads no area file through the image tools either. A saving call is approved as its own kind of
   call, and its allow always is remembered apart from the tool's plain calls. `web_fetch` is no longer marked
   read-only.
 - **Agent sessions work inside their chat.** A run token's `/mcp` call runs inside its session's chat when the
   session is the token user's and that user may read the chat; its binary results are kept as files of that
-  chat and the agent gets the same reference lines (images stay inline with the line after them). An `/mcp`
+  chat and the agent gets the same reference lines (images stay inline with the image line after them). The
+  portal shows a kept file as a download chip on the agent's tool call whose text carries its line. An `/mcp`
   caller with no chat behind it sends and receives the bytes inline.
 
 **Consequence:** tools chain on any type: fetch a PDF and save it, read an area image and edit it, keep a
@@ -19309,17 +19317,22 @@ generated clip. Since any type is stored, the serving rule, not the store, is wh
 running in the portal's origin. A file is committed with its tool round's checkpoint rather than held by the run
 until the final commit, so the next round can resolve it at once and no unreferenced row is left; a stopped run
 keeps the files of its finished rounds, as it keeps their text. A file kept for an agent session is a row no
-transcript references; no commit or audio prune removes it, and it lives as long as the chat. Container and
+transcript references; no commit or audio prune removes it, and it lives as long as the chat. The user can
+download it only through its reference line in the agent's tool update: an agent that does not echo the tool's
+text in its update leaves the file without a chip, reachable only by asking the agent to copy it into the file
+area. The per-run budget bounds the bytes a run holds before a checkpoint stores them; a chat's kept agent files
+have no bound of their own beyond the per-blob cap and the server's rate limit. Container and
 external MCP servers receive no translated reference on their inputs yet, and composer attachments of other
 types are not references yet; both are later steps. `area_rights` lets every caller of an instance write into
-each root it can write to without a files grant and without being asked.
+each root it can write to and read from each root it can read, without a files grant and without being asked;
+the portal editor says so under the setting.
 
 **Rejected:** file-area paths as the only currency (nothing works without a file area or for an `/mcp` caller;
 kept as one source form), base64 through the model (about 1.3 tokens per byte, corrupted by models, workable
 only for tiny files), a per-user short-lived store next to `chat_blobs` (a second store for the same purpose,
 with a lifetime unrelated to the chat that shows the file), and staging a run's files in memory until its final
-commit (a later round of the same run could not read them through the store, and it would add a bounded buffer
-per run for no gain over the checkpoint that already stores tool images).
+commit (a later round of the same run could not read them through the store; the checkpoint already stores
+tool images, and the per-run budget bounds what waits for it).
 → [MCP Gateway §8.5](cross-cutting/mcp-gateway.md#85-web_fetch),
 [§9.3](cross-cutting/mcp-gateway.md#93-generate_image),
 [§15](cross-cutting/mcp-gateway.md#15-tool-calling-in-the-portal-chat-the-document-format),
