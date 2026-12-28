@@ -135,7 +135,21 @@ type Options struct {
 	// whose token carries an AgentSessionID) to a server whose approval setting is
 	// required runs. See ApprovalFunc.
 	Approval ApprovalFunc
+	// KeepFile, when set, keeps the binary results of an agent session's calls in
+	// the session's chat. See KeepFileFunc.
+	KeepFile KeepFileFunc
 }
+
+// KeepFileFunc keeps one binary content block (an image, audio, or a resource
+// with Data) of a tools/call answer in chatID as a chat file and returns the text
+// that stands for it: the reference line, or the too-large note. It is asked only
+// for a principal whose token carries an AgentSessionID and a call that runs in
+// a chat (ChatIDFrom), after the call returned. Audio and a binary resource are
+// replaced by the returned text; an image stays inline (agent models view images)
+// and gets the text after it. An empty Text leaves the block as it came, and so
+// does an error, which is logged: the bytes then reach the agent inline, as they
+// reach any caller outside a chat.
+type KeepFileFunc func(ctx context.Context, p Principal, chatID string, c Content) (Content, error)
 
 // ApprovalFunc decides a tools/call that needs a person's approval. It blocks until there
 // is a decision and returns "" to let the call run, or the tool error code to answer it

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 )
 
@@ -43,4 +44,30 @@ func (s *Server) agentSessionChat(ctx context.Context, tok auth.Token) (string, 
 		return "", err
 	}
 	return sess.ChatID, nil
+}
+
+// keepAgentToolFile is mcpgw.Options.KeepFile: it keeps one binary block of an
+// agent session's tool result in the session's chat (portal KeepToolFile, under
+// the token's user's write access to the chat) and returns the reference line
+// the agent gets instead of the bytes, the line a later tool call can name the
+// file by. The media type is normalised as a chat run's file part's
+// (mcpgw.FileMediaType) and the name is mcpgw.FileName's. Over the per-blob cap
+// an audio clip or a binary resource becomes the too-large note; an image,
+// which the agent still sees inline, gets no line.
+func (s *Server) keepAgentToolFile(ctx context.Context, p mcpgw.Principal, chatID string, c mcpgw.Content) (mcpgw.Content, error) {
+	if s.Portal == nil {
+		return mcpgw.Content{}, errors.New("no portal to keep the file in")
+	}
+	mt := mcpgw.FileMediaType(c.MimeType)
+	name := mcpgw.FileName(c)
+	id, err := s.Portal.KeepToolFile(ctx, p.Token, chatID, name, mt, c.Data)
+	switch {
+	case errors.Is(err, portal.ErrChatBlobTooLarge) && c.Type == "image":
+		return mcpgw.Content{}, nil
+	case errors.Is(err, portal.ErrChatBlobTooLarge):
+		return mcpgw.Content{Type: "text", Text: portal.ToolFileTooLargeNote}, nil
+	case err != nil:
+		return mcpgw.Content{}, err
+	}
+	return mcpgw.Content{Type: "text", Text: portal.FileRefLine(id, name, mt, int64(len(c.Data)))}, nil
 }

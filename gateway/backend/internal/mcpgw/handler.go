@@ -321,7 +321,11 @@ func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) m
 			// argument validation, and header mismatches are refused before
 			// dispatch), so the handler always classifies the call; finishCall
 			// still guards an unclassified one.
-			return next(context.WithValue(ctx, callStateKey{}, &callState{call: c}), method, req)
+			res, err := next(context.WithValue(ctx, callStateKey{}, &callState{call: c}), method, req)
+			if err == nil {
+				g.keepFiles(ctx, scope.principal, res)
+			}
+			return res, err
 		}
 	}
 }

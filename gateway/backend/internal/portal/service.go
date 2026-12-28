@@ -617,8 +617,12 @@ type ChatStore interface {
 
 	// Binary payloads (inline images) live in their own chat_blobs rows, owned
 	// by a chat and deleted with it, so the sealed document stays small.
-	// PutChatBlob is deliberately not part of this interface: it is store
-	// internal, used only inside SaveChatWithBlobs.
+	// A blob normally travels with the document that references it
+	// (SaveChatWithBlobs); PutChatBlob stores one on its own, for a file kept
+	// for an agent session (KeepToolFile), which no transcript references.
+	// The error mapping is the store's: a chat that does not exist is
+	// store.ErrNotFound, a taken id store.ErrConflict.
+	PutChatBlob(ctx context.Context, blob store.ChatBlob) error
 
 	// SaveChatWithBlobs writes the chat document, its new blobs and the
 	// deletion of deleteBlobIDs (blobs of this chat the document no longer

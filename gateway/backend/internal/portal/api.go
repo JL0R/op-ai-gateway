@@ -213,6 +213,7 @@ type API interface {
 	GroupMemberCandidates(context.Context, auth.Token, string) ([]UserRefDTO, error)
 	GroupMembers(context.Context, auth.Token, string) ([]UserGroupMemberDTO, error)
 	HealthCheckIntervalSeconds(context.Context) int
+	KeepToolFile(context.Context, auth.Token, string, string, string, []byte) (string, error)
 	ListApplications(context.Context, auth.Token, string) (ApplicationListResponse, error)
 	ListChats(context.Context, auth.Token) ([]ChatSummaryDTO, error)
 	ListGroups(context.Context, auth.Token) (GroupLandscapeDTO, error)

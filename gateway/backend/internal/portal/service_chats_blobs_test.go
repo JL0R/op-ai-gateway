@@ -958,3 +958,101 @@ func TestInlineChatBlobType(t *testing.T) {
 		}
 	}
 }
+
+// A file kept for an agent session is a blob of the chat that no transcript
+// references. Neither a later run commit (which prunes the older answers'
+// audio under the thread's retention) nor a retroactive audio prune deletes
+// it: both delete only the ids of the audio they rewrote. [Review Focus 4]
+func TestKeptToolFileSurvivesCommitAndAudioPrune(t *testing.T) {
+	forEachRetentionLeg(t, keptToolFileSurvivesCommitAndAudioPrune)
+}
+
+func TestKeptToolFileSurvivesCommitAndAudioPruneOnPostgres(t *testing.T) {
+	keptToolFileSurvivesCommitAndAudioPrune(t, newPostgresRetentionEnv(t))
+}
+
+func keptToolFileSurvivesCommitAndAudioPrune(t *testing.T, e *retentionEnv) {
+	t.Helper()
+	ctx := context.Background()
+	chatID := e.newChat(t, `{"settings":{},"messages":[]}`)
+	first := e.turn(t, chatID, keepLast(1), 1)
+
+	pdf := []byte("%PDF-")
+	id, err := e.svc.KeepToolFile(ctx, e.owner, chatID, "r.pdf", "application/pdf", pdf)
+	if err != nil {
+		t.Fatalf("KeepToolFile: %v", err)
+	}
+	if !blobIDPattern.MatchString(id) {
+		t.Fatalf("id = %q, want a blob id", id)
+	}
+
+	saves := len(e.rec.saves)
+	e.turn(t, chatID, keepLast(1), 2) // the commit prunes the first answer's audio
+	if got := e.rec.deletes[len(e.rec.deletes)-1]; !sameIDs(got, first) {
+		t.Fatalf("the run commit deleted %v, want only the pruned answer's %v", got, first)
+	}
+	if len(e.rec.saves) <= saves {
+		t.Fatal("the turn did not commit")
+	}
+	if err := e.svc.PruneChatAudio(ctx, e.owner, chatID, 0); err != nil {
+		t.Fatalf("PruneChatAudio(0): %v", err)
+	}
+
+	raw, mediaType, err := e.svc.ChatBlobBytes(ctx, e.owner, id)
+	if err != nil || mediaType != "application/pdf" || !bytes.Equal(raw, pdf) {
+		t.Fatalf("kept file after commit and prune = %q %q %v; want the pdf", raw, mediaType, err)
+	}
+	if strings.Contains(string(e.messagesRaw(t, chatID)), id) {
+		t.Fatal("the kept file is in the transcript")
+	}
+}
+
+// KeepToolFile needs the access posting a message needs, checks the type's
+// syntax and the per-blob cap, and seals the bytes like every chat blob.
+func TestKeepToolFileRules(t *testing.T) {
+	e := newBlobTestEnv(t, true, 8)
+	ctx := context.Background()
+	chatID := e.emptyChat(t)
+
+	id, err := e.svc.KeepToolFile(ctx, e.owner, chatID, "a.bin", "application/octet-stream", []byte("12345678"))
+	if err != nil {
+		t.Fatalf("a file at the cap: %v", err)
+	}
+	row, err := e.mem.ChatBlobByID(ctx, id)
+	if err != nil || row.ChatID != chatID || row.ByteLen != 8 || row.KeyVersion == 0 || bytes.Contains(row.Blob, []byte("12345678")) {
+		t.Fatalf("stored row = %+v, %v; want a sealed blob of the chat", row, err)
+	}
+	if got := e.blobBytes(t, row); string(got) != "12345678" {
+		t.Fatalf("opened = %q", got)
+	}
+	if _, err := e.svc.KeepToolFile(ctx, e.owner, chatID, "a.bin", "application/octet-stream", []byte("123456789")); !errors.Is(err, ErrChatBlobTooLarge) {
+		t.Fatalf("over the cap = %v, want ErrChatBlobTooLarge", err)
+	}
+	for _, mt := range []string{"", "pdf", "*/*", "text/plain; charset=utf-8", "Text/Plain"} {
+		if _, err := e.svc.KeepToolFile(ctx, e.owner, chatID, "a", mt, []byte("x")); !errors.Is(err, ErrChatBlobTypeUnsupported) {
+			t.Fatalf("type %q = %v, want ErrChatBlobTypeUnsupported", mt, err)
+		}
+	}
+	if _, err := e.svc.KeepToolFile(ctx, e.owner, chatID, "a", "text/plain", nil); !errors.Is(err, ErrChatBlobTypeUnsupported) {
+		t.Fatalf("empty = %v, want ErrChatBlobTypeUnsupported", err)
+	}
+	if _, err := e.svc.KeepToolFile(ctx, chatToken("usr_b"), chatID, "a", "text/plain", []byte("x")); !errors.Is(err, ErrChatNotFound) {
+		t.Fatalf("another user = %v, want ErrChatNotFound", err)
+	}
+	if _, err := e.svc.KeepToolFile(ctx, e.owner, "chat_missing", "a", "text/plain", []byte("x")); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing chat = %v, want store.ErrNotFound", err)
+	}
+}
+
+// A reader of a shared project chat may read it but not post to it, so it may
+// not keep files in it either; a writer may.
+func TestKeepToolFileNeedsWriteAccess(t *testing.T) {
+	e := newSharedChatEnv(t)
+	shared := e.chat("usr_w1", true)
+	if _, err := e.svc.KeepToolFile(e.ctx, chatToken("usr_r"), shared.ID, "a", "text/plain", []byte("x")); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("reader = %v, want ErrPrincipalForbidden", err)
+	}
+	if _, err := e.svc.KeepToolFile(e.ctx, chatToken("usr_w2"), shared.ID, "a", "text/plain", []byte("x")); err != nil {
+		t.Fatalf("writer = %v", err)
+	}
+}

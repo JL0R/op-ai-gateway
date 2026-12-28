@@ -572,7 +572,7 @@ func TestToolFilePartsStoredAsBlobs(t *testing.T) {
 	}
 	d := readToolsDoc(t, e.stored(t, chatID))
 	stored := string(d.Messages[2]["content"])
-	if !strings.Contains(stored, toolFileTooLargeNote) || strings.Contains(stored, "base64") ||
+	if !strings.Contains(stored, ToolFileTooLargeNote) || strings.Contains(stored, "base64") ||
 		!strings.Contains(stored, `"name":"a.pdf"`) || !strings.Contains(stored, gatewayBlobPrefix+"blob_") {
 		t.Fatalf("stored = %s", stored)
 	}

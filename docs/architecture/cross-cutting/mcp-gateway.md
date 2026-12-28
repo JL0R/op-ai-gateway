@@ -1586,6 +1586,26 @@ An agent reaches `/mcp` with its **run token** (`opagt_…`, [Agent Workloads §
   cannot outlive the agent's tool timeout, which the gateway raises to 3600 s for the Codex reference agent
   ([Agent Workloads §11](agent-workloads.md#11-codex-specifics)). The response is held open with no write
   deadline; if the agent drops the request, the card is withdrawn in every frontend.
+- **Chat.** A run token's call runs inside its session's portal chat: `handleMCP` looks the session up
+  (`Server.agentSessionChat`) and puts the chat id on the context (`mcpgw.WithChatID`), but only when the session
+  belongs to the token's user and that user may read the chat. A session that is gone, another user's, or one
+  whose chat is unreadable gives no chat id, and the call runs as an external client's (a failed lookup other
+  than not-found is logged at debug level); the mapping never widens access.
+- **Binary results.** In that chat, the binary blocks of a call's answer become chat files
+  (`mcpgw.Options.KeepFile`, applied in the `tools/call` middleware after the call returns, so a built-in's
+  answer and an aggregated container server's are treated alike). `KeepFile` (`Server.keepAgentToolFile`) stores
+  each block with `portal.KeepToolFile`, which needs the write access posting a message needs, vets the media
+  type like a `file` part's (normalised by `mcpgw.FileMediaType`, named by `mcpgw.FileName`), seals the bytes
+  and enforces the per-blob cap. `audio` and a `resource` with bytes are replaced by the reference line
+  `[file blob_<id> "<name>" <mime> <n> bytes]`, the form a later tool call can name the file by; an `image`
+  stays inline (agent models view images) and gets the line after it. Over the cap, audio and a resource
+  become `[file omitted: too large]` and an image keeps no line. Text, a textual resource, a resource link and
+  an empty block are left alone, and a block that cannot be kept (a store failure) reaches the agent inline,
+  logged, without failing the call. Every other caller, and an agent session without a chat, gets the bytes
+  inline as before.
+- **Kept files live with the chat.** A file kept for an agent session is a `chat_blobs` row of the chat that
+  no transcript references (`PutChatBlob`, outside `SaveChatWithBlobs`). No run commit or audio prune deletes
+  it: both delete only the ids of the parts they rewrote. It is deleted with the chat.
 - **Unchanged:** servers with `approval: auto`, every call outside an agent session, and the portal chat's own
   loop ([§16.3](#163-approval)).
 
@@ -1684,9 +1704,10 @@ The tool list is static: it needs no area and no root. The roots, the path rules
   the model). A principal without a user, such as the service key, has no roots.
 - **Which roots.** The portal chat loop passes the chat id (`mcpgw.WithChatID`), so the roots are the chat's own
   (`/me`, `/me/groups/*`, `/chat`, and in a file project chat `/project/<P>`, `/project/<P>/chat` and
-  `/project/<P>/groups/<G>`). A call with no chat id, from an external `/mcp` client or an agent session under its run
-  token, sees `/me`, every `/me/groups/<name>` and for each project the user belongs to `/project/<name>` and its
-  group roots, but no `/chat`.
+  `/project/<P>/groups/<G>`). An agent session under its run token gets its session's chat the same way
+  ([§18](#18-run-tokens-on-mcp-and-approval-for-agents)). A call with no chat id, from an external `/mcp` client or
+  an agent session whose chat could not be established, sees `/me`, every `/me/groups/<name>` and for each project
+  the user belongs to `/project/<name>` and its group roots, but no `/chat`.
 - **Approval.** Settings are `calls_per_minute` (the usual range and default) and `approval`, which defaults to
   `required` for this kind (as for containers; the other built-ins default to `auto`). The setting decides the write
   tools only: `ToolApproval` returns `auto` for the read-only tools (`list`, `stat`, `read`, `search`) whatever the

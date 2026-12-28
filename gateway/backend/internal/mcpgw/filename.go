@@ -32,6 +32,22 @@ func FileName(c Content) string {
 	return "file"
 }
 
+// FileMediaType is the media type a binary content part is kept under: the
+// lower-case type/subtype without parameters (a "text/csv; charset=utf-8" would
+// break a data url), or application/octet-stream when it is not a concrete type.
+func FileMediaType(raw string) string {
+	const fallback = "application/octet-stream"
+	mt, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return fallback
+	}
+	typ, sub, ok := strings.Cut(mt, "/")
+	if !ok || typ == "" || sub == "" || strings.ContainsAny(mt, "*") || strings.Contains(sub, "/") {
+		return fallback
+	}
+	return mt
+}
+
 func cleanBaseName(name string) bool {
 	if name == "" || name == "." || name == ".." || name == "/" || len(name) > 255 {
 		return false

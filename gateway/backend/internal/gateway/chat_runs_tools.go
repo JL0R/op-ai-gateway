@@ -12,7 +12,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/imagewire"
@@ -641,25 +640,9 @@ func binaryToolPart(c mcpgw.Content) map[string]any {
 	return fileToolPart(c)
 }
 
-// fileMediaType is the media type a file part is stored under: the lower-case
-// type/subtype without parameters (a "text/csv; charset=utf-8" would break the
-// data url), or application/octet-stream when it is not a concrete type.
-func fileMediaType(raw string) string {
-	const fallback = "application/octet-stream"
-	mt, _, err := mime.ParseMediaType(raw)
-	if err != nil {
-		return fallback
-	}
-	typ, sub, ok := strings.Cut(mt, "/")
-	if !ok || typ == "" || sub == "" || strings.ContainsAny(mt, "*") || strings.Contains(sub, "/") {
-		return fallback
-	}
-	return mt
-}
-
 // fileToolPart is the document's file part for binary MCP content.
 func fileToolPart(c mcpgw.Content) map[string]any {
-	mt := fileMediaType(c.MimeType)
+	mt := mcpgw.FileMediaType(c.MimeType)
 	return map[string]any{"type": "file", "file": map[string]any{
 		"url":       "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(c.Data),
 		"name":      mcpgw.FileName(c),

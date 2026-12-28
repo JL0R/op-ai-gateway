@@ -22,3 +22,18 @@ func TestFileNameOf(t *testing.T) {
 		}
 	}
 }
+
+func TestFileMediaType(t *testing.T) {
+	for raw, want := range map[string]string{
+		"application/pdf":         "application/pdf",
+		"Text/CSV; charset=utf-8": "text/csv",
+		"":                        "application/octet-stream",
+		"pdf":                     "application/octet-stream",
+		"*/*":                     "application/octet-stream",
+		"image/*":                 "application/octet-stream",
+	} {
+		if got := FileMediaType(raw); got != want {
+			t.Errorf("FileMediaType(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}

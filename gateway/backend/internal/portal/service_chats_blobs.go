@@ -506,6 +506,57 @@ func (s *Service) ChatBlobBytes(ctx context.Context, owner auth.Token, id string
 	return plain, row.ContentType, nil
 }
 
+// KeepToolFile stores raw as a file of chatID for a binary tool result of an
+// agent session (a Codex or Claude Code session calling /mcp with its run
+// token) and returns the blob id, the reference the agent can hand to a later
+// tool call. name is the file's name in the caller's reference line
+// (FileRefLine); a blob row carries no name, so it is not stored.
+//
+// The caller needs what posting a message to the chat needs (requireChatAccess
+// with write): a chat the caller may not read is ErrChatNotFound, a missing one
+// store.ErrNotFound, one they may only read ErrPrincipalForbidden. mimeType is
+// vetted like a file part's (a concrete type/subtype without parameters; the
+// caller normalises it first, mcpgw.FileMediaType), and an empty payload or a
+// malformed type is ErrChatBlobTypeUnsupported; over the per-blob cap is
+// ErrChatBlobTooLarge. The bytes are sealed like every chat blob.
+//
+// The blob is not in the transcript, so no commit or prune touches it: both
+// delete only the ids of the parts they rewrote. It lives until the chat is
+// deleted, with the chat's other blobs.
+func (s *Service) KeepToolFile(ctx context.Context, owner auth.Token, chatID, name, mimeType string, raw []byte) (string, error) {
+	meta, err := s.chats.ChatMetaByID(ctx, chatID)
+	if err != nil {
+		return "", err
+	}
+	if err := s.requireChatAccess(ctx, owner.UserID, meta, true); err != nil {
+		return "", err
+	}
+	if len(raw) == 0 || !filePartKind.accepts(mimeType) {
+		return "", ErrChatBlobTypeUnsupported
+	}
+	if len(raw) > s.maxChatBlobBytes {
+		return "", ErrChatBlobTooLarge
+	}
+	id, err := compactRandomHexWithError(16)
+	if err != nil {
+		return "", err
+	}
+	id = chatBlobIDPrefix + id
+	keyVersion, sealed := s.sealChatBlob(raw)
+	if err := s.chats.PutChatBlob(ctx, store.ChatBlob{
+		ID:          id,
+		ChatID:      chatID,
+		KeyVersion:  keyVersion,
+		Blob:        sealed,
+		ContentType: mimeType,
+		ByteLen:     int64(len(raw)),
+		CreatedAt:   s.clock().UTC(),
+	}); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
 // InlineChatBlobType reports whether a blob of mediaType may be shown inline:
 // only the allow-listed image and audio types. Every other stored type (a file's
 // PDF, text/html, image/svg+xml, ...) must be served as a download.

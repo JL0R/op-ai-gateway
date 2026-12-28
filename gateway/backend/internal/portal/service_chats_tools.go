@@ -44,8 +44,9 @@ const (
 
 	// toolImageOmittedNote replaces an image for a model without image input.
 	toolImageOmittedNote = "[image omitted: model has no image input]"
-	// toolFileTooLargeNote replaces a file over the per-blob cap.
-	toolFileTooLargeNote = "[file omitted: too large]"
+	// ToolFileTooLargeNote replaces a file over the per-blob cap, in a chat
+	// run's tool message and in an agent session's tool result.
+	ToolFileTooLargeNote = "[file omitted: too large]"
 	// toolImageSeeNextNote is the tool message text of a result that only has
 	// images, which follow in a synthetic user message (see ToolImageParts).
 	toolImageSeeNextNote = "[image returned: see the next message]"

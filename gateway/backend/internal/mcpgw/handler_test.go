@@ -158,7 +158,10 @@ type testEnv struct {
 	builtin    *fakeBuiltin
 	http       *httptest.Server
 	principals map[string]Principal
-	logs       *syncBuffer
+	// chats names the chat a token's requests run in (WithChatID), as handleMCP
+	// sets it for an agent session's run token.
+	chats map[string]string
+	logs  *syncBuffer
 }
 
 type syncBuffer struct {
@@ -212,6 +215,9 @@ func newTestEnv(t *testing.T, mutate func(*Options)) *testEnv {
 	e.http = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p, ok := e.principals[r.Header.Get(tokenHeader)]; ok {
 			r = r.WithContext(WithPrincipal(r.Context(), p))
+		}
+		if id, ok := e.chats[r.Header.Get(tokenHeader)]; ok {
+			r = r.WithContext(WithChatID(r.Context(), id))
 		}
 		h.ServeHTTP(w, r)
 	}))
@@ -890,5 +896,147 @@ func TestHandlerBuiltOnce(t *testing.T) {
 	b, ok2 := e.g.Handler().(*gatewayHandler)
 	if !ok1 || !ok2 || a != b {
 		t.Fatalf("Handler() returned %p and %p; want one shared handler", a, b)
+	}
+}
+
+// keptFiles is a KeepFile that records what it was given and answers with a
+// reference line, or with the replacement/error a test sets per content type.
+type keptFiles struct {
+	mu    sync.Mutex
+	kept  []string // "<chat>:<type>:<mime>:<bytes>"
+	reply map[string]func() (Content, error)
+}
+
+func (k *keptFiles) keep(_ context.Context, p Principal, chatID string, c Content) (Content, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.kept = append(k.kept, fmt.Sprintf("%s:%s:%s:%s:%d", p.Token.ID, chatID, c.Type, c.MimeType, len(c.Data)))
+	if f, ok := k.reply[c.Type]; ok {
+		return f()
+	}
+	return Content{Type: "text", Text: fmt.Sprintf("[file blob_%d %s]", len(k.kept), c.Type)}, nil
+}
+
+func (k *keptFiles) all() []string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return slices.Clone(k.kept)
+}
+
+// binaryResult is a result of every content kind KeepFile looks at.
+func binaryResult() (Result, error) {
+	return Result{Content: []Content{
+		{Type: "text", Text: "done"},
+		{Type: "image", Data: []byte{0x89, 'P', 'N', 'G'}, MimeType: "image/png"},
+		{Type: "audio", Data: []byte{1, 2, 3}, MimeType: "audio/wav"},
+		{Type: "resource", URI: "op://files/r.pdf", MimeType: "application/pdf", Data: []byte("%PDF-")},
+		{Type: "resource", URI: "op://notes/n_1", MimeType: "text/plain", Text: "a note"},
+		{Type: "audio", MimeType: "audio/wav"}, // empty: nothing to keep
+	}}, nil
+}
+
+func newKeepEnv(t *testing.T, k *keptFiles) *testEnv {
+	t.Helper()
+	e := newTestEnv(t, func(o *Options) { o.KeepFile = k.keep })
+	agent := userToken("tokRun", "u1")
+	agent.AgentSessionID = "ags_1"
+	e.principals["tokRun"] = Principal{Token: agent, Bearer: "secret-run"}
+	e.principals["tokNoChat"] = Principal{Token: agent, Bearer: "secret-run"}
+	e.chats = map[string]string{"tokRun": "chat_1", "tokA": "chat_1"}
+	for _, tok := range []string{"tokRun", "tokNoChat", "tokA"} {
+		e.dir.set(tok, server("srv_f", "f"))
+	}
+	e.builtin.results = map[string]func() (Result, error){"x": binaryResult}
+	return e
+}
+
+// An agent session's call inside its chat gets references for its binary
+// results: audio and a binary resource are replaced by the line, an image stays
+// and gets the line after it; text, a textual resource and empty binary content
+// are left alone.
+func TestAgentBinaryResultsBecomeReferences(t *testing.T) {
+	k := &keptFiles{}
+	e := newKeepEnv(t, k)
+	cs := e.connect(t, "tokRun", "/mcp", protoModern, nil, nil)
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "f_x", Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"tokRun:chat_1:image:image/png:4", "tokRun:chat_1:audio:audio/wav:3", "tokRun:chat_1:resource:application/pdf:5"}
+	if got := k.all(); !slices.Equal(got, want) {
+		t.Fatalf("kept %v, want %v", got, want)
+	}
+	if len(res.Content) != 7 {
+		t.Fatalf("content = %#v; want 7 blocks", res.Content)
+	}
+	if tc, ok := res.Content[0].(*mcp.TextContent); !ok || tc.Text != "done" {
+		t.Fatalf("block 0 = %#v", res.Content[0])
+	}
+	if ic, ok := res.Content[1].(*mcp.ImageContent); !ok || string(ic.Data) != "\x89PNG" {
+		t.Fatalf("block 1 = %#v; want the image inline", res.Content[1])
+	}
+	for i, line := range map[int]string{2: "[file blob_1 image]", 3: "[file blob_2 audio]", 4: "[file blob_3 resource]"} {
+		if tc, ok := res.Content[i].(*mcp.TextContent); !ok || tc.Text != line {
+			t.Fatalf("block %d = %#v; want %q", i, res.Content[i], line)
+		}
+	}
+	if er, ok := res.Content[5].(*mcp.EmbeddedResource); !ok || er.Resource.Text != "a note" {
+		t.Fatalf("block 5 = %#v; want the text resource", res.Content[5])
+	}
+	if ac, ok := res.Content[6].(*mcp.AudioContent); !ok || len(ac.Data) != 0 {
+		t.Fatalf("block 6 = %#v; want the empty audio as it came", res.Content[6])
+	}
+}
+
+// Outside an agent session's chat nothing is kept: a user token in a chat, and
+// an agent session whose chat was not established, get the bytes inline.
+func TestBinaryResultsStayInlineOutsideAnAgentChat(t *testing.T) {
+	k := &keptFiles{}
+	e := newKeepEnv(t, k)
+	for _, tok := range []string{"tokA", "tokNoChat"} {
+		cs := e.connect(t, tok, "/mcp", protoModern, nil, nil)
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "f_x", Arguments: map[string]any{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Content) != 6 {
+			t.Fatalf("%s: content = %#v; want the 6 blocks unchanged", tok, res.Content)
+		}
+		if er, ok := res.Content[3].(*mcp.EmbeddedResource); !ok || string(er.Resource.Blob) != "%PDF-" {
+			t.Fatalf("%s: block 3 = %#v; want the pdf inline", tok, res.Content[3])
+		}
+	}
+	if got := k.all(); len(got) != 0 {
+		t.Fatalf("kept %v outside an agent chat", got)
+	}
+}
+
+// A content KeepFile cannot keep stays inline (the call is not failed), and an
+// empty replacement for an image adds no line.
+func TestKeepFileFailureLeavesContentInline(t *testing.T) {
+	k := &keptFiles{reply: map[string]func() (Content, error){
+		"image":    func() (Content, error) { return Content{}, nil },
+		"resource": func() (Content, error) { return Content{}, errors.New("store down") },
+	}}
+	e := newKeepEnv(t, k)
+	cs := e.connect(t, "tokRun", "/mcp", protoModern, nil, nil)
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "f_x", Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError || len(res.Content) != 6 {
+		t.Fatalf("content = %#v; want 6 blocks, no error", res.Content)
+	}
+	if _, ok := res.Content[1].(*mcp.ImageContent); !ok {
+		t.Fatalf("block 1 = %#v; want the image", res.Content[1])
+	}
+	if tc, ok := res.Content[2].(*mcp.TextContent); !ok || tc.Text != "[file blob_2 audio]" {
+		t.Fatalf("block 2 = %#v; want the audio's line right after the image", res.Content[2])
+	}
+	if er, ok := res.Content[3].(*mcp.EmbeddedResource); !ok || string(er.Resource.Blob) != "%PDF-" {
+		t.Fatalf("block 3 = %#v; want the pdf inline after a failed keep", res.Content[3])
+	}
+	if !strings.Contains(e.logs.String(), "store down") {
+		t.Fatalf("the failed keep was not logged: %s", e.logs.String())
 	}
 }

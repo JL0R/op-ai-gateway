@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
@@ -42,8 +43,9 @@ const (
 // leaves /mcp answering 404. The server info (and the client info towards
 // container servers) carries websearch.DefaultVersion, the stand-in the
 // gateway uses wherever it names its own version, since it carries no build
-// version.
-func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[string]mcpgw.Builtin, bodyLimit int64, now func() time.Time, remote *mcpgw.RemoteOptions, approval mcpgw.ApprovalFunc) *mcpgw.Gateway {
+// version. keep, when set, keeps an agent session's binary tool results in its
+// chat (Server.keepAgentToolFile).
+func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[string]mcpgw.Builtin, bodyLimit int64, now func() time.Time, remote *mcpgw.RemoteOptions, approval mcpgw.ApprovalFunc, keep mcpgw.KeepFileFunc) *mcpgw.Gateway {
 	if dir == nil || calls == nil {
 		return nil
 	}
@@ -57,6 +59,7 @@ func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[stri
 		Settings:            mcpServerSettings,
 		Remote:              remote,
 		Approval:            approval,
+		KeepFile:            keep,
 	})
 	if err != nil {
 		slog.Error("mcp: building the gateway failed", "error", err)
@@ -153,9 +156,15 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	ctx = mcpgw.WithPrincipal(ctx, p)
 	// An agent session's run token is a call inside the session's chat. When the
 	// chat cannot be established (session gone, another user's, unreadable) the
-	// call proceeds without one, as an external client's does.
-	if chatID, err := s.agentSessionChat(ctx, token); err == nil && chatID != "" {
+	// call proceeds without one, as an external client's does: its binary
+	// results then reach it inline instead of as chat references.
+	chatID, err := s.agentSessionChat(ctx, token)
+	switch {
+	case err == nil && chatID != "":
 		ctx = mcpgw.WithChatID(ctx, chatID)
+	case err != nil && !errors.Is(err, areas.ErrNotFound):
+		slog.DebugContext(ctx, "mcp: the agent session's chat could not be looked up; the call runs outside it",
+			"agent_session_id", token.AgentSessionID, "error", err)
 	}
 	r = r.WithContext(ctx)
 	s.mcp.Handler().ServeHTTP(newMCPDeadlineWriter(w, mcpStreamIdleTimeout), r)

@@ -104,10 +104,12 @@ func (f *approvalFrontend) next(t *testing.T, kind string) acphub.Event {
 	}
 }
 
-// countingMCPBuiltin counts the calls that reach a tool.
+// countingMCPBuiltin counts the calls that reach a tool. A set result is what
+// every call answers instead of fakeMCPBuiltin's text.
 type countingMCPBuiltin struct {
-	calls atomic.Int32
-	chats chatIDLog
+	calls  atomic.Int32
+	chats  chatIDLog
+	result atomic.Pointer[mcpgw.Result]
 }
 
 // chatIDLog records the chat id each call ran in.
@@ -135,6 +137,9 @@ func (b *countingMCPBuiltin) Tools(ctx context.Context, p mcpgw.Principal, srv r
 func (b *countingMCPBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, tool string, args json.RawMessage) (mcpgw.Result, error) {
 	b.calls.Add(1)
 	b.chats.add(mcpgw.ChatIDFrom(ctx))
+	if r := b.result.Load(); r != nil {
+		return *r, nil
+	}
 	return fakeMCPBuiltin{}.Call(ctx, p, srv, tool, args)
 }
 
@@ -188,6 +193,7 @@ func newApprovalEnv(t *testing.T, templateEdit func(*routing.AgentTemplate), con
 	g, err := mcpgw.New(mcpgw.Options{
 		Directory: dir, Calls: x.srv.Routes, Builtins: map[string]mcpgw.Builtin{mcpTestKind: x.tool},
 		MaxRequestBodyBytes: x.srv.imageEditBodyLimit(), Approval: x.srv.approveAgentToolCall,
+		KeepFile: x.srv.keepAgentToolFile,
 	})
 	if err != nil {
 		t.Fatal(err)

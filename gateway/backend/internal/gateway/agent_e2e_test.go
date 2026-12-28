@@ -823,7 +823,7 @@ func TestAgentEndToEnd(t *testing.T) {
 	}
 	mcpDir := &fakeMCPDirectory{servers: map[string][]routing.McpServer{}}
 	mcpDir.set("tok_agent_owner", mcpTestServer("mcp_e2e", "e2e", true))
-	srv.mcp = newMCPGateway(mcpDir, srv.Routes, map[string]mcpgw.Builtin{mcpTestKind: fakeMCPBuiltin{}}, srv.imageEditBodyLimit(), time.Now, nil, srv.approveAgentToolCall)
+	srv.mcp = newMCPGateway(mcpDir, srv.Routes, map[string]mcpgw.Builtin{mcpTestKind: fakeMCPBuiltin{}}, srv.imageEditBodyLimit(), time.Now, nil, srv.approveAgentToolCall, srv.keepAgentToolFile)
 	srv.mcpDirectory = mcpDir
 	if srv.mcp == nil {
 		t.Fatal("the MCP core was not built")

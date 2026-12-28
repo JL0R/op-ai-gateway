@@ -2374,6 +2374,18 @@ func (_d *APIWithTracing) InviteToFileProject(ctx context.Context, s1 string, s2
 	return _d.API.InviteToFileProject(ctx, s1, s2, s3, s4)
 }
 
+func (_d *APIWithTracing) KeepToolFile(ctx context.Context, t1 auth.Token, s1 string, s2 string, s3 string, ba1 []byte) (s4 string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.KeepToolFile")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.KeepToolFile(ctx, t1, s1, s2, s3, ba1)
+}
+
 func (_d *APIWithTracing) KeptUpClusterHeads(ctx context.Context) (sa1 []string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.KeptUpClusterHeads")
 	defer span.End()
