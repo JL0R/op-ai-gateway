@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"mime"
-	"net/http"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
@@ -38,13 +36,18 @@ var (
 )
 
 // Resolve implements filesrc.Resolver. The returned Data is read-only: a chat
-// blob of the plain (RAM) fallback aliases the store's memory.
-func (r *fileSources) Resolve(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (filesrc.File, error) {
+// blob of the plain (RAM) fallback aliases the store's memory. An area path
+// under the files rules first needs p's files grant (AreaAccess), as a save
+// does; a chat reference and a data: URL are no area access.
+func (r *fileSources) Resolve(ctx context.Context, p mcpgw.Principal, policy, ref string, limit int64) (filesrc.File, error) {
 	ref = strings.TrimSpace(ref)
 	switch {
 	case filesrc.IsChatRef(ref):
 		return r.chatFile(ctx, p, ref, limit)
 	case filesrc.IsAreaPath(ref):
+		if err := r.areaAccess(ctx, p, policy, "reading a file-area path needs access to a files server"); err != nil {
+			return filesrc.File{}, err
+		}
 		return r.areaFile(ctx, p, ref, limit)
 	case filesrc.IsDataURL(ref):
 		return filesrc.FromDataURL(ref, limit)
@@ -116,7 +119,7 @@ func (r *fileSources) areaFile(ctx context.Context, p mcpgw.Principal, ref strin
 		return filesrc.File{}, filesrc.ErrTooLarge
 	}
 	name := path.Base(inner)
-	return filesrc.File{Data: data, MimeType: areaFileType(name, data), Name: name}, nil
+	return filesrc.File{Data: data, MimeType: mcpgw.AreaFileType(name, data), Name: name}, nil
 }
 
 // Save implements filesrc.Saver: f goes to path as a new file, written as the
@@ -126,10 +129,8 @@ func (r *fileSources) areaFile(ctx context.Context, p mcpgw.Principal, ref strin
 // an effective, enabled builtin_files server; a directory error never allows.
 // A file over the chat blob cap is files.too_large.
 func (r *fileSources) Save(ctx context.Context, p mcpgw.Principal, policy, path string, f filesrc.File) (string, error) {
-	if policy != mcpconf.SaveToAreaRights {
-		if err := r.filesGranted(ctx, p); err != nil {
-			return "", err
-		}
+	if err := r.AreaAccess(ctx, p, policy); err != nil {
+		return "", err
 	}
 	if int64(len(f.Data)) > portal.DefaultMaxChatBlobBytes {
 		return "", files.Refuse("files.too_large", fmt.Sprintf("the file is larger than %d bytes, the most a save writes", portal.DefaultMaxChatBlobBytes))
@@ -137,11 +138,20 @@ func (r *fileSources) Save(ctx context.Context, p mcpgw.Principal, policy, path 
 	return files.Create(ctx, r.files, p, mcpgw.ChatIDFrom(ctx), path, bytes.NewReader(f.Data))
 }
 
-// filesGranted is nil when p has an effective, enabled builtin_files server,
-// else the files.not_granted refusal; without an MCP directory no files server
-// is known.
-func (r *fileSources) filesGranted(ctx context.Context, p mcpgw.Principal) error {
-	notGranted := files.Refuse("files.not_granted", "saving needs access to a files server")
+// AreaAccess implements filesrc.Saver: the grant check of a save under policy.
+func (r *fileSources) AreaAccess(ctx context.Context, p mcpgw.Principal, policy string) error {
+	return r.areaAccess(ctx, p, policy, "saving needs access to a files server")
+}
+
+// areaAccess is nil under the area rights; under the files rules (any other
+// policy) it is nil when p has an effective, enabled builtin_files server,
+// else the files.not_granted refusal with detail. Without an MCP directory no
+// files server is known; a directory error never allows.
+func (r *fileSources) areaAccess(ctx context.Context, p mcpgw.Principal, policy, detail string) error {
+	if policy == mcpconf.SaveToAreaRights {
+		return nil
+	}
+	notGranted := files.Refuse("files.not_granted", detail)
 	dir := r.files.s.mcpDirectory
 	if dir == nil {
 		return notGranted
@@ -156,61 +166,4 @@ func (r *fileSources) filesGranted(ctx context.Context, p mcpgw.Principal) error
 		}
 	}
 	return notGranted
-}
-
-// genericSniffedTypes are the sniffed types that say little about a file: an
-// office document sniffs as a zip, a CSV or Markdown file as plain text.
-var genericSniffedTypes = map[string]bool{
-	"application/octet-stream": true,
-	"application/zip":          true,
-	"text/plain":               true,
-}
-
-// extensionTypes are the types of common document extensions the platform's
-// MIME tables may lack (Go's built-in table has none of them), so the answer
-// does not depend on the host.
-var extensionTypes = map[string]string{
-	".csv":  "text/csv",
-	".md":   "text/markdown",
-	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-	".odt":  "application/vnd.oasis.opendocument.text",
-	".ods":  "application/vnd.oasis.opendocument.spreadsheet",
-	".odp":  "application/vnd.oasis.opendocument.presentation",
-}
-
-// areaFileType is the media type of an area file: the sniffed type, normalised
-// (mcpgw.FileMediaType); when that is generic, the type the name's extension
-// gives, if any. An extension never makes a file an image or audio, nor any
-// type the chat serves inline (portal.InlineChatBlobType): those types are
-// trusted to be what they say, and every one a tool takes is recognised by
-// sniffing, so a .png or .mp3 that does not sniff as one stays what it sniffs
-// as.
-func areaFileType(name string, data []byte) string {
-	sniffed := "application/octet-stream"
-	if len(data) > 0 {
-		sniffed = mcpgw.FileMediaType(http.DetectContentType(data[:min(len(data), 512)]))
-	}
-	if !genericSniffedTypes[sniffed] {
-		return sniffed
-	}
-	ext := strings.ToLower(path.Ext(name))
-	byExt, ok := extensionTypes[ext]
-	if !ok {
-		byExt = mime.TypeByExtension(ext)
-	}
-	if byExt == "" {
-		return sniffed
-	}
-	if mt := mcpgw.FileMediaType(byExt); mt != "application/octet-stream" && !mediaLikeType(mt) {
-		return mt
-	}
-	return sniffed
-}
-
-// mediaLikeType reports a type an extension must not assign: an image or audio
-// type, or one the chat serves inline.
-func mediaLikeType(mt string) bool {
-	return strings.HasPrefix(mt, "image/") || strings.HasPrefix(mt, "audio/") || portal.InlineChatBlobType(mt)
 }

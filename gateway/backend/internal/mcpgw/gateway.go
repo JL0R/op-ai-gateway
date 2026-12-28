@@ -82,16 +82,30 @@ func (g *Gateway) logger() *slog.Logger {
 	return slog.Default()
 }
 
-// settings is the server's calls-per-minute limit and approval setting.
-func (g *Gateway) settings(srv routing.McpServer) (int, string) {
+// callsPerMinute is the server's calls-per-minute limit.
+func (g *Gateway) callsPerMinute(srv routing.McpServer) int {
 	if g.o.Settings == nil {
-		return defaultCallsPerMinute, ""
+		return defaultCallsPerMinute
 	}
-	limit, approval := g.o.Settings(srv)
-	if limit <= 0 {
-		limit = defaultCallsPerMinute
+	if limit, _ := g.o.Settings(srv); limit > 0 {
+		return limit
 	}
-	return limit, approval
+	return defaultCallsPerMinute
+}
+
+// approval is the server's approval setting, the one reading of it every
+// approval decision uses (the chat's tool list, an agent session's call, and
+// the save of either judged against a files server's write tool): Settings'
+// answer, or, when that is "" (no Settings, settings that do not parse), the
+// stored setting with the kind's default (mcpconf.ApprovalOf), so settings
+// that cannot be read never make a tool that asks by default run unasked.
+func (g *Gateway) approval(srv routing.McpServer) string {
+	if g.o.Settings != nil {
+		if _, approval := g.o.Settings(srv); approval != "" {
+			return approval
+		}
+	}
+	return mcpconf.ApprovalOf(srv.Kind, srv.Settings)
 }
 
 // effectiveServers is the principal's current effective set, enabled servers
@@ -234,8 +248,7 @@ func objectSchema(raw json.RawMessage) (json.RawMessage, bool) {
 // admit applies the rate limit of e's server to p, or returns the
 // rate_limited tool error with a retry hint.
 func (g *Gateway) admit(e entry, p Principal) (Result, bool) {
-	limit, _ := g.settings(e.srv)
-	return g.allow(e.srv.ID, p, limit)
+	return g.allow(e.srv.ID, p, g.callsPerMinute(e.srv))
 }
 
 // approve asks Options.Approval about a call of an agent session (a run token) to a server
@@ -251,7 +264,7 @@ func (g *Gateway) approve(ctx, request context.Context, p Principal, e entry, ar
 	if g.o.Approval == nil || p.Token.AgentSessionID == "" {
 		return ""
 	}
-	needed := ToolApproval(e.srv, e.tool, mcpconf.ApprovalOf(e.srv.Kind, e.srv.Settings)) == mcpconf.ApprovalRequired
+	needed := ToolApproval(e.srv, e.tool, g.approval(e.srv)) == mcpconf.ApprovalRequired
 	if policy := mcpconf.SaveToOf(e.srv.Kind, e.srv.Settings); !needed && SavesFile(e.srv, args) {
 		// Only a call that saves pays for reading the effective set.
 		needed = SaveToApproval(args, policy, g.filesWriteTools(ctx, p)) == mcpconf.ApprovalRequired
@@ -294,7 +307,7 @@ func (g *Gateway) filesWriteTools(ctx context.Context, p Principal) []NamedTool 
 		write := Tool{Name: filesWriteTool}
 		out = append(out, NamedTool{
 			ServerID: srv.ID, ServerSlug: srv.Slug, ServerKind: srv.Kind, Tool: write,
-			Approval: ToolApproval(srv, write, mcpconf.ApprovalOf(srv.Kind, srv.Settings)),
+			Approval: ToolApproval(srv, write, g.approval(srv)),
 		})
 	}
 	return out

@@ -49,8 +49,10 @@ func sniffSource(data []byte) (string, bool) {
 // resolveSource turns an image or mask argument into bytes: an image id of this
 // principal, a chat file reference or a file-area path read through Files, a
 // data: URL, or an https URL fetched under the public-address rule. Anything
-// else is invalid_arguments. limit is what the call's byte budget has left.
-func (s *Server) resolveSource(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (source, error) {
+// else is invalid_arguments. limit is what the call's byte budget has left;
+// policy is the instance's save_to policy, which governs an area path
+// (filesrc.Resolver).
+func (s *Server) resolveSource(ctx context.Context, p mcpgw.Principal, policy, ref string, limit int64) (source, error) {
 	ref = strings.TrimSpace(ref)
 	if limit <= 0 {
 		return source{}, invalid("the images are larger than the upload limit")
@@ -63,7 +65,7 @@ func (s *Server) resolveSource(ctx context.Context, p mcpgw.Principal, ref strin
 		}
 		return src, err
 	case filesrc.IsChatRef(ref), filesrc.IsAreaPath(ref):
-		return s.fileSource(ctx, p, ref, limit)
+		return s.fileSource(ctx, p, policy, ref, limit)
 	case strings.HasPrefix(strings.ToLower(ref), "data:"):
 		return s.dataSource(ref, limit)
 	case strings.HasPrefix(strings.ToLower(ref), "https://"):
@@ -78,11 +80,11 @@ func (s *Server) resolveSource(ctx context.Context, p mcpgw.Principal, ref strin
 // and detail (files.ToolErrorOf); a reference outside its chat and a file
 // beyond the budget are invalid_arguments; any other failure is returned as
 // an upstream failure.
-func (s *Server) fileSource(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (source, error) {
+func (s *Server) fileSource(ctx context.Context, p mcpgw.Principal, policy, ref string, limit int64) (source, error) {
 	if s.o.Files == nil {
 		return source{}, &failure{codeFilesUnavailable, "this gateway has no chat files or file areas"}
 	}
-	f, err := s.o.Files.Resolve(ctx, p, ref, limit)
+	f, err := s.o.Files.Resolve(ctx, p, policy, ref, limit)
 	if err != nil {
 		return source{}, fileFailure(err)
 	}

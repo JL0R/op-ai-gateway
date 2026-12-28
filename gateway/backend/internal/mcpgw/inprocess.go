@@ -32,10 +32,9 @@ func (g *Gateway) ListTools(ctx context.Context, p Principal, serverIDs []string
 	entries := g.catalog(ctx, p, servers, true, waitAll)
 	out := make([]NamedTool, 0, len(entries))
 	for _, e := range entries {
-		_, approval := g.settings(e.srv)
 		out = append(out, NamedTool{
 			Name: e.name, ServerID: e.srv.ID, ServerSlug: e.srv.Slug, ServerKind: e.srv.Kind,
-			Approval: ToolApproval(e.srv, e.tool, approval), SaveTo: mcpconf.SaveToOf(e.srv.Kind, e.srv.Settings), Tool: e.tool,
+			Approval: ToolApproval(e.srv, e.tool, g.approval(e.srv)), SaveTo: mcpconf.SaveToOf(e.srv.Kind, e.srv.Settings), Tool: e.tool,
 		})
 	}
 	return out, nil

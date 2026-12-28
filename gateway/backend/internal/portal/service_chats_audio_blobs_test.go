@@ -572,6 +572,13 @@ func TestChatBlobAllowListHoldsExactlyTheImageTypesAndTheAudioFormats(t *testing
 			t.Fatalf("%s is missing from chatBlobMediaTypes", mediaType)
 		}
 	}
+	// mcpgw.AreaFileType keeps an extension from assigning an image or audio
+	// type, which covers every inline type only while each is one of those.
+	for mediaType := range chatBlobMediaTypes {
+		if !strings.HasPrefix(mediaType, "image/") && !strings.HasPrefix(mediaType, "audio/") {
+			t.Fatalf("%s is served inline but is neither an image nor audio type", mediaType)
+		}
+	}
 }
 
 // The widened allow-list keeps the two families apart: every audio input format

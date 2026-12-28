@@ -137,7 +137,9 @@ type CallStore interface {
 
 // Options configure a Gateway. Directory and Calls are required. Settings maps
 // a server to its calls-per-minute limit and approval setting; nil, or a
-// non-positive limit, means the default of 30 calls per minute. Remote turns on
+// non-positive limit, means the default of 30 calls per minute, and nil or an
+// empty approval means the stored setting with the kind's default
+// (mcpconf.ApprovalOf). Remote turns on
 // container servers (kind container); without it they offer nothing.
 type Options struct {
 	Directory           Directory

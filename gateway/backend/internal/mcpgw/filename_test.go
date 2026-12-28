@@ -25,6 +25,16 @@ func TestFileNameOf(t *testing.T) {
 		{Content{URI: "https://x/a/inv%E2%80%AEfdp.exe", MimeType: "application/pdf"}, "file.pdf"},
 		{Content{URI: "https://x/a/%C2%85x.pdf", MimeType: "application/pdf"}, "file.pdf"},
 		{Content{URI: "https://x/a/%FFx.pdf", MimeType: "application/pdf"}, "file.pdf"},
+		// A URI that names only a host names no file.
+		{Content{URI: "https://example.com", MimeType: "text/html"}, "file.html"},
+		{Content{URI: "https://example.com/", MimeType: "text/html; charset=utf-8"}, "file.html"},
+		// The common types take their usual extension, not the first of the
+		// platform's list (.jfif, .ehtml, ...).
+		{Content{MimeType: "image/jpeg"}, "file.jpg"},
+		{Content{MimeType: "text/plain"}, "file.txt"},
+		{Content{MimeType: "audio/mpeg"}, "file.mp3"},
+		{Content{MimeType: "audio/mp4"}, "file.m4a"},
+		{Content{MimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}, "file.docx"},
 	} {
 		if got := FileName(tc.c); got != tc.want {
 			t.Errorf("FileName(%+v) = %q, want %q", tc.c, got, tc.want)
@@ -76,5 +86,38 @@ func TestFileMediaType(t *testing.T) {
 		if got := FileMediaType(raw); got != want {
 			t.Errorf("FileMediaType(%q) = %q, want %q", raw, got, want)
 		}
+	}
+}
+
+func TestAreaFileType(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	docx := []byte("PK\x03\x04\x14\x00\x06\x00word/document.xml")
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"pic.png", png, "image/png"},
+		{"a.bin", []byte{0x00, 0x01, 0x02, 0xfe}, "application/octet-stream"},
+		{"notes.txt", []byte("hello"), "text/plain"},
+		{"t.csv", []byte("a,b\n1,2\n"), "text/csv"},
+		{"README.MD", []byte("# x"), "text/markdown"},
+		{"r.docx", docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+		{"r.zip", docx, "application/zip"},
+		// An extension never makes a file an image or audio.
+		{"fake.png", []byte("not an image at all"), "text/plain"},
+		{"fake.mp3", []byte("not audio either"), "text/plain"},
+		{"fake.wav", []byte{0x01, 0x01, 0x01, 0x01}, "application/octet-stream"},
+		{"empty.csv", nil, "text/csv"},
+	} {
+		if got := AreaFileType(tc.name, tc.data); got != tc.want {
+			t.Errorf("AreaFileType(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestOneLine(t *testing.T) {
+	if got := OneLine("saved: /me/a\nb\tc\u0085d\x7f.png"); got != "saved: /me/abcd.png" {
+		t.Fatalf("OneLine = %q", got)
 	}
 }

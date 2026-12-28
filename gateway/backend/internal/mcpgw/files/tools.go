@@ -10,9 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"op-ai-gateway/internal/areas"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/mcpgw/filesrc"
 	"path"
@@ -175,6 +175,9 @@ func (c *call) readBinary(root Root, inner string, view nodeOut, node areas.Node
 		return mcpgw.Result{}, err
 	}
 	if len(data) > maxBinaryReadBytes {
+		// The node's size may be stale: report what the read found, at least
+		// one byte past the cap.
+		cur.Size = max(cur.Size, int64(len(data)))
 		return binaryTooLarge(view, cur)
 	}
 	// The metadata is that of the bytes returned: the file may have changed
@@ -186,7 +189,7 @@ func (c *call) readBinary(root Root, inner string, view nodeOut, node areas.Node
 	}
 	res := mcpgw.Content{
 		Type: "resource", Data: data,
-		MimeType: mcpgw.FileMediaType(http.DetectContentType(data[:min(len(data), 512)])),
+		MimeType: mcpgw.AreaFileType(path.Base(view.Path), data),
 		URI:      (&url.URL{Scheme: "file", Path: view.Path}).String(),
 	}
 	if name := path.Base(view.Path); mcpgw.ValidFileName(name) {
@@ -532,13 +535,14 @@ func snippet(line string) string {
 // --- write, edit ---
 
 // commit is the answer of a write: the new head, and where the content went
-// when the write lost a race.
-func commit(root Root, res areas.WriteResult, extra map[string]any) (mcpgw.Result, error) {
+// when the write lost a race; saved names that content in the message
+// ("Your content", or "The copied file" for a source write).
+func commit(root Root, res areas.WriteResult, saved string, extra map[string]any) (mcpgw.Result, error) {
 	out := map[string]any{"path": root.outer(res.Node.Path), "type": "file", "size": res.Node.Size, "version": res.Node.VersionID}
 	if res.ConflictPath != "" {
 		conflict := root.outer(res.ConflictPath)
 		out["conflict_path"] = conflict
-		out["message"] = "The file changed after the version you passed. Your content was saved as " + conflict +
+		out["message"] = "The file changed after the version you passed. " + saved + " was saved as " + conflict +
 			" next to it; the original file is unchanged. Read both and merge them."
 	}
 	for k, v := range extra {
@@ -557,16 +561,20 @@ func (c *call) write(args json.RawMessage) (mcpgw.Result, error) {
 	if err := decode(args, &a); err != nil {
 		return mcpgw.Result{}, err
 	}
-	data, err := c.writeData(a.Content, a.Source)
-	if err != nil {
-		return mcpgw.Result{}, err
+	if (a.Content == nil) == (a.Source == nil) {
+		return mcpgw.Result{}, fail(codeInvalidArgs, "pass exactly one of content (the text of the file) and source (a file to copy)")
 	}
+	// The target first: a write into a read-only root reads no source.
 	root, inner, area, err := c.writeTarget(a.Path, true)
 	if err != nil {
 		return mcpgw.Result{}, err
 	}
 	if inner == "/" {
 		return mcpgw.Result{}, &PathError{Code: codeInvalidPath}
+	}
+	data, err := c.writeData(a.Content, a.Source)
+	if err != nil {
+		return mcpgw.Result{}, err
 	}
 	base := a.ExpectedVersion
 	if base == "" {
@@ -580,16 +588,19 @@ func (c *call) write(args json.RawMessage) (mcpgw.Result, error) {
 	if err != nil {
 		return mcpgw.Result{}, err
 	}
-	return commit(root, res, nil)
+	saved := "Your content"
+	if a.Source != nil {
+		saved = "The copied file"
+	}
+	return commit(root, res, saved, nil)
 }
 
 // writeData is the bytes of a write: content as given (an empty one is an
-// empty file), or the file source resolves to, taken as it is. Exactly one of
-// the two must be given.
+// empty file), or the file source resolves to, taken as it is; the caller has
+// checked that exactly one of the two is given. The source is resolved under
+// the files rules: the caller of a files tool holds the files grant those
+// rules ask for.
 func (c *call) writeData(content, source *string) ([]byte, error) {
-	if (content == nil) == (source == nil) {
-		return nil, fail(codeInvalidArgs, "pass exactly one of content (the text of the file) and source (a file to copy)")
-	}
 	if content != nil {
 		if len(*content) > maxWriteBytes {
 			return nil, fail(codeTooLarge, fmt.Sprintf("content is larger than %d bytes; write a smaller file", maxWriteBytes))
@@ -597,9 +608,9 @@ func (c *call) writeData(content, source *string) ([]byte, error) {
 		return []byte(*content), nil
 	}
 	if c.s.o.Files == nil {
-		return nil, fail(codeInvalidArgs, "source is not available on this gateway; pass content instead")
+		return nil, fail(filesrc.CodeUnavailable, "this gateway has no chat files or file sources; pass content instead")
 	}
-	f, err := c.s.o.Files.Resolve(c.ctx, c.p, *source, maxSourceWriteBytes)
+	f, err := c.s.o.Files.Resolve(c.ctx, c.p, mcpconf.SaveToFilesRules, *source, maxSourceWriteBytes)
 	switch {
 	case errors.Is(err, filesrc.ErrTooLarge):
 		return nil, fail(codeTooLarge, fmt.Sprintf("the source is larger than %d bytes, the most a write copies", maxSourceWriteBytes))
@@ -668,7 +679,7 @@ func (c *call) edit(args json.RawMessage) (mcpgw.Result, error) {
 	if err != nil {
 		return mcpgw.Result{}, err
 	}
-	return commit(root, res, map[string]any{"replacements": n})
+	return commit(root, res, "Your content", map[string]any{"replacements": n})
 }
 
 // --- mkdir, move, delete ---
@@ -778,7 +789,8 @@ func toolList() []mcpgw.Tool {
 		},
 		{
 			Name: "read", Title: "Read a file", ReadOnly: true,
-			Description: "Read a text file by lines (offset_line, limit_lines) or bytes (offset_byte, limit_bytes). One call returns at most 256 KiB of text. A binary file of at most 20 MiB returns its metadata and the file itself as an embedded resource; a larger one returns its metadata and a download path.",
+			Description: "Read a text file by lines (offset_line, limit_lines) or bytes (offset_byte, limit_bytes). One call returns at most 256 KiB of text. A binary file of at most 20 MiB returns its metadata and the file itself as an embedded resource; a larger one returns its metadata and a download path. " +
+				"In a chat the file comes back as a chat file reference (blob_...); pass that reference as the source of write to copy the file.",
 			InputSchema: schema(map[string]any{
 				"path":        str("File."),
 				"offset_line": integer("First line to return, 1-based, default 1."),
@@ -800,7 +812,7 @@ func toolList() []mcpgw.Tool {
 		{
 			Name: "write", Title: "Write a file",
 			Description: "Write a file, creating missing directories: either content (text of at most 1 MiB) or source, a file of at most 20 MiB copied as it is. " +
-				"An existing file needs expected_version; without it the call fails so you read the file first. If the file changed meanwhile, your content is saved as a conflict copy and the result names it.",
+				"An existing file needs expected_version; without it the call fails so you read the file first. If the file changed meanwhile, what you wrote (the content or the copied file) is saved as a conflict copy and the result names it.",
 			InputSchema: schema(map[string]any{
 				"path": str("File."), "content": str("The whole new content as text. Pass content or source, not both."),
 				"source":           str("A file to copy instead of content: a chat file reference (blob_...), a file-area path (such as /me/a.png) or a base64 data: URL."),

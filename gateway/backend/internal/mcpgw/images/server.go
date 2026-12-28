@@ -81,8 +81,10 @@ type Options struct {
 	MaxSourceBytes int64
 	Now            func() time.Time
 	// Files reads an edit source given as a chat file reference (blob_...) or
-	// a file-area path, as the calling principal. nil, as on a gateway without
-	// file areas, refuses both as files.module_disabled.
+	// a file-area path, as the calling principal and under the instance's
+	// save_to policy (an area path under the files rules needs the files
+	// grant). nil, as on a gateway without file areas, refuses both as
+	// files.module_disabled (filesrc.CodeUnavailable).
 	Files filesrc.Resolver
 	// Saver writes the result images to the save_to path, under the
 	// instance's save_to policy (mcpconf.SaveToOf). nil refuses every save_to
@@ -129,7 +131,7 @@ const (
 	codeModelNotAllowed  = "model_not_allowed"
 	codeEditNotSupported = "edit_not_supported"
 	codeImageNotFound    = "image_not_found"
-	codeFilesUnavailable = "files.module_disabled"
+	codeFilesUnavailable = filesrc.CodeUnavailable
 	codeSaveFailed       = "save_failed"
 )
 
@@ -350,6 +352,20 @@ func (s *Server) checkSaveTo(saveTo string) *failure {
 	return nil
 }
 
+// checkSaveAccess refuses a save_to the instance's save_to policy cannot
+// write (under the files rules: no files grant) before anything is generated,
+// so a save that cannot happen bills no generation. Without save_to, or
+// without a Saver (checkSaveTo refused that already), it is nil.
+func (s *Server) checkSaveAccess(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, saveTo string) error {
+	if saveTo == "" || s.o.Saver == nil {
+		return nil
+	}
+	if err := s.o.Saver.AreaAccess(ctx, p, mcpconf.SaveToOf(srv.Kind, srv.Settings)); err != nil {
+		return fileFailure(err)
+	}
+	return nil
+}
+
 func (s *Server) generate(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, raw json.RawMessage) (mcpgw.Result, error) {
 	var a struct {
 		common
@@ -366,6 +382,9 @@ func (s *Server) generate(ctx context.Context, p mcpgw.Principal, srv routing.Mc
 	}
 	if f := s.checkSaveTo(a.SaveTo); f != nil {
 		return mcpgw.Result{}, f
+	}
+	if err := s.checkSaveAccess(ctx, p, srv, a.SaveTo); err != nil {
+		return mcpgw.Result{}, err
 	}
 	set, err := settingsOf(srv)
 	if err != nil {
@@ -415,6 +434,9 @@ func (s *Server) edit(ctx context.Context, p mcpgw.Principal, srv routing.McpSer
 	if f := s.checkSaveTo(a.SaveTo); f != nil {
 		return mcpgw.Result{}, f
 	}
+	if err := s.checkSaveAccess(ctx, p, srv, a.SaveTo); err != nil {
+		return mcpgw.Result{}, err
+	}
 	set, err := settingsOf(srv)
 	if err != nil {
 		return mcpgw.Result{}, err
@@ -425,13 +447,16 @@ func (s *Server) edit(ctx context.Context, p mcpgw.Principal, srv routing.McpSer
 	}
 	// The sources of one call share one byte budget: together they cannot exceed
 	// what the edit endpoint reads.
-	img, err := s.resolveSource(ctx, p, a.Image, s.o.MaxSourceBytes)
+	// An area path is read under the instance's save_to policy, as a save is
+	// written under it.
+	policy := mcpconf.SaveToOf(srv.Kind, srv.Settings)
+	img, err := s.resolveSource(ctx, p, policy, a.Image, s.o.MaxSourceBytes)
 	if err != nil {
 		return mcpgw.Result{}, err
 	}
 	var mask *source
 	if strings.TrimSpace(a.Mask) != "" {
-		m, err := s.resolveSource(ctx, p, a.Mask, s.o.MaxSourceBytes-int64(len(img.data)))
+		m, err := s.resolveSource(ctx, p, policy, a.Mask, s.o.MaxSourceBytes-int64(len(img.data)))
 		if err != nil {
 			return mcpgw.Result{}, err
 		}
@@ -546,12 +571,12 @@ func (s *Server) save(ctx context.Context, p mcpgw.Principal, srv routing.McpSer
 		written, err := s.o.Saver.Save(ctx, p, policy, target, f)
 		switch res, refused := files.ToolErrorOf(err); {
 		case err == nil:
-			saved = append(saved, stripLine(written))
+			saved = append(saved, mcpgw.OneLine(written))
 		case refused && len(res.Content) > 0:
-			failed = append(failed, stripLine("save_error: "+target+": "+res.Content[0].Text))
+			failed = append(failed, mcpgw.OneLine("save_error: "+target+": "+res.Content[0].Text))
 		default:
 			slog.WarnContext(ctx, "mcp images: saving an image failed", "server", srv.Slug, "error", err)
-			failed = append(failed, stripLine("save_error: "+target+": "+codeSaveFailed+": the image could not be saved"))
+			failed = append(failed, mcpgw.OneLine("save_error: "+target+": "+codeSaveFailed+": the image could not be saved"))
 		}
 	}
 	var sb strings.Builder
@@ -579,15 +604,4 @@ func numberedPath(p string, k int) string {
 		stem, ext = base, ""
 	}
 	return dir + stem + "-" + strconv.Itoa(k) + ext
-}
-
-// stripLine keeps a result line on one line: control characters, tab and
-// line feed included, are removed.
-func stripLine(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
-			return -1
-		}
-		return r
-	}, s)
 }

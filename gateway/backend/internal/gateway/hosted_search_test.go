@@ -619,31 +619,46 @@ func TestHostedSearchOpenPageCountsTowardCap(t *testing.T) {
 	}
 }
 
-// The loop runs no approval, so an open_page (or a web_search) with a save_to
-// is refused before it reaches the instance: a model cannot save into the file
-// area through hosted search.
+// The loop runs no approval, so an open_page with a save_to is refused before
+// it reaches the instance: a model cannot save into the file area through
+// hosted search. A refused call still counts toward the cap. web_search has no
+// save_to, so the argument is ignored there like any unknown one.
 func TestHostedSearchRefusesSaveTo(t *testing.T) {
+	save := func(id, key string) inference.ToolCall {
+		return inference.ToolCall{ID: id, Name: hostedToolOpenPage, Arguments: `{"url":"https://example.test/a.pdf","` + key + `":"/me/a.pdf"}`}
+	}
 	round := provider.Response{ToolCalls: []inference.ToolCall{
-		{ID: "o1", Name: hostedToolOpenPage, Arguments: `{"url":"https://example.test/a.pdf","save_to":"/me/a.pdf"}`},
-		{ID: "o2", Name: hostedToolOpenPage, Arguments: `{"url":"https://example.test/a.pdf","SAVE_TO":"/me/a.pdf"}`},
+		save("o1", "save_to"),
+		save("o2", "SAVE_TO"),
 		{ID: "s1", Name: hostedToolSearch, Arguments: `{"query":"a","save_to":"/me/a.txt"}`},
+		save("o3", "save_to"),
+		save("o4", "save_to"),
+		save("o5", "save_to"),
 	}, Usage: usageOf(1)}
 	e := newHostedEnv(t, &hostedStub{script: scripted(round)}, nil)
 	e.post(t, hostedSecret, simpleBody(false))
 	res := toolResults(e.stub.requests()[1].Messages)
-	if len(res) != 3 {
-		t.Fatalf("tool results %q; want three", res)
+	if len(res) != 6 {
+		t.Fatalf("tool results %q; want six", res)
 	}
-	for i, r := range res {
-		if r != "invalid_arguments: save_to is not available in hosted web search" {
-			t.Errorf("result %d = %q; want the save_to refusal", i, r)
+	const refusal = "invalid_arguments: save_to is not available in hosted web search"
+	for _, i := range []int{0, 1, 3, 4} {
+		if res[i] != refusal {
+			t.Errorf("result %d = %q; want the save_to refusal", i, res[i])
 		}
 	}
-	if rows := e.calls.all(); len(rows) != 0 {
-		t.Errorf("records %+v; want none (no call reached the instance)", rows)
+	if res[2] == refusal || strings.HasPrefix(res[2], "invalid_arguments") {
+		t.Errorf("web_search result = %q; want the search to run", res[2])
 	}
-	if e.searx.count() != 0 {
-		t.Errorf("%d searches; want none", e.searx.count())
+	// Five calls ran or were refused: the sixth is past the cap.
+	if res[5] != hostedLimitReachedCode {
+		t.Errorf("result 5 = %q; want %s (a refused call counts toward the cap)", res[5], hostedLimitReachedCode)
+	}
+	if rows := e.calls.all(); len(rows) != 1 || rows[0].Tool != "web_search" {
+		t.Errorf("records %+v; want the one web_search (no open_page reached the instance)", rows)
+	}
+	if e.searx.count() != 1 {
+		t.Errorf("%d searches; want one", e.searx.count())
 	}
 }
 

@@ -568,7 +568,8 @@ func TestMCPBuiltinsWireTheSaverIntoWebFetch(t *testing.T) {
 }
 
 // The file sources reach the files write tool as its resolver: without them a
-// source is refused, with them a data: URL source is decoded and written as
+// source is refused as files.module_disabled (every built-in's answer without
+// a file backend), with them a data: URL source is decoded and written as
 // the caller, and a chat reference outside a chat is the resolver's refusal.
 func TestMCPBuiltinsWireTheFileSourcesIntoTheFilesTools(t *testing.T) {
 	r, _, fs, _ := saveEnv()
@@ -582,8 +583,8 @@ func TestMCPBuiltinsWireTheFileSourcesIntoTheFilesTools(t *testing.T) {
 		return res
 	}
 	none := newMCPBuiltins(nil, newMCPProviderClient(), nil, images.Options{}, r.files, nil)
-	if res := write(none, `{"path":"/me/n.bin","source":"data:application/octet-stream;base64,AAE="}`); !res.IsError || res.ErrorCode != "invalid_arguments" {
-		t.Fatalf("no sources: result = %+v, want invalid_arguments", res)
+	if res := write(none, `{"path":"/me/n.bin","source":"data:application/octet-stream;base64,AAE="}`); !res.IsError || res.ErrorCode != "files.module_disabled" {
+		t.Fatalf("no sources: result = %+v, want files.module_disabled", res)
 	}
 	b := newMCPBuiltins(nil, newMCPProviderClient(), nil, images.Options{}, r.files, r)
 	if res := write(b, `{"path":"/me/n.bin","source":"data:application/octet-stream;base64,AAE="}`); res.IsError {
@@ -607,9 +608,9 @@ func (imageModelsStub) ImageModels(context.Context, auth.Token) (image, edit []s
 
 // The file sources reach edit_image as its Files and its Saver: without them a
 // chat reference and a save_to are refused as files.module_disabled; with them
-// a chat reference outside a chat is the resolver's own refusal, reached only
-// once the save_to passed. Both are refused before the relay (none here) would
-// be called.
+// a save_to under the files rules needs the files grant first (none here), and
+// a chat reference outside a chat is the resolver's own refusal. All are
+// refused before the relay (none here) would be called.
 func TestMCPBuiltinsWireTheFileSourcesIntoTheImageTools(t *testing.T) {
 	srv := routing.McpServer{Slug: "img", Kind: mcpconf.KindImages, Settings: json.RawMessage(`{}`)}
 	for _, c := range []struct {
@@ -622,7 +623,11 @@ func TestMCPBuiltinsWireTheFileSourcesIntoTheImageTools(t *testing.T) {
 		{"no sources, a chat reference", nil, `{"prompt":"x","image":"blob_x"}`, "files.module_disabled", ""},
 		{"no sources, a save_to", nil, `{"prompt":"x","image":"blob_x","save_to":"/me/a.png"}`, "files.module_disabled", ""},
 		{
-			"the file sources", &fileSources{files: &fileService{s: &Server{}}}, `{"prompt":"x","image":"blob_x","save_to":"/me/a.png"}`,
+			"the file sources, a save_to", &fileSources{files: &fileService{s: &Server{}}}, `{"prompt":"x","image":"blob_x","save_to":"/me/a.png"}`,
+			"files.not_granted", "files.not_granted: saving needs access to a files server",
+		},
+		{
+			"the file sources, a chat reference", &fileSources{files: &fileService{s: &Server{}}}, `{"prompt":"x","image":"blob_x"}`,
 			"invalid_arguments", "invalid_arguments: a chat reference only works inside its chat",
 		},
 	} {

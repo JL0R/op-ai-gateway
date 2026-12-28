@@ -390,3 +390,44 @@ func TestSavesFile(t *testing.T) {
 		}
 	}
 }
+
+// Both save-approval paths read a files server's approval the same way: the
+// chat's tool list and an agent session's save judged against the write tools
+// (filesWriteTools). Settings that do not parse (Settings answers "", as the
+// gateway's does) fall back to the stored setting with the kind's default, so
+// neither path lets a write run unasked.
+func TestApprovalReadSameOnBothPaths(t *testing.T) {
+	for name, c := range map[string]struct {
+		stored string
+		want   string
+	}{
+		"unparsable, approval set": {`{"approval":"auto","calls_per_minute":"x"}`, mcpconf.ApprovalAuto},
+		"garbage":                  {`not json`, mcpconf.ApprovalRequired},
+		"parsed auto":              {`{"approval":"auto"}`, mcpconf.ApprovalAuto},
+	} {
+		srv := routing.McpServer{ID: "srv_files", Slug: "files", Kind: mcpconf.KindFiles, Enabled: true, Settings: json.RawMessage(c.stored)}
+		e := newTestEnv(t, func(o *Options) {
+			o.Builtins[mcpconf.KindFiles] = o.Builtins[fakeKind]
+			// The gateway's Settings answers "" for settings that do not parse.
+			o.Settings = func(s routing.McpServer) (int, string) {
+				if json.Valid(s.Settings) && !strings.Contains(string(s.Settings), `"x"`) {
+					return 0, mcpconf.ApprovalOf(s.Kind, s.Settings)
+				}
+				return 0, ""
+			}
+		})
+		e.builtin.tools = map[string][]Tool{"": {{Name: "write", InputSchema: json.RawMessage(`{"type":"object"}`)}}}
+		e.dir.set("tokA", srv)
+		tools, err := e.g.ListTools(context.Background(), e.principals["tokA"], []string{AllServers})
+		if err != nil || len(tools) != 1 {
+			t.Fatalf("%s: tools %+v, %v", name, tools, err)
+		}
+		agent := e.g.filesWriteTools(context.Background(), e.principals["tokA"])
+		if len(agent) != 1 {
+			t.Fatalf("%s: files write tools %+v", name, agent)
+		}
+		if tools[0].Approval != c.want || agent[0].Approval != c.want {
+			t.Errorf("%s: chat %q, agent %q; want both %q", name, tools[0].Approval, agent[0].Approval, c.want)
+		}
+	}
+}

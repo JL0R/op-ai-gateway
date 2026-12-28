@@ -35,8 +35,17 @@ type File struct {
 // not read, a blob of another chat included, is the files tools' not-found
 // (files.not_found), never a hint that it exists elsewhere. A reference of no
 // known kind is ErrInvalid. The File's Data must not be modified (see File).
+//
+// policy is the calling server's save_to setting (mcpconf.SaveToOf), which
+// governs its file-area access in both directions: under the files rules
+// (mcpconf.SaveToFilesRules, and any policy that is not
+// mcpconf.SaveToAreaRights) a file-area path also needs p's effective,
+// enabled builtin_files server, else it is refused as files.not_granted, the
+// check Saver.Save makes; under the area rights the area's read right
+// suffices. A chat reference and a data: URL are no area access and are never
+// gated by it.
 type Resolver interface {
-	Resolve(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (File, error)
+	Resolve(ctx context.Context, p mcpgw.Principal, policy, ref string, limit int64) (File, error)
 }
 
 // Saver writes a tool result into the file area: the save_to of the tools that
@@ -55,7 +64,19 @@ type Saver interface {
 	// larger than the chat blob cap is files.too_large. saved is the path the
 	// file was written to.
 	Save(ctx context.Context, p mcpgw.Principal, policy, path string, f File) (saved string, err error)
+	// AreaAccess is the grant check Save makes first under policy: nil when
+	// policy lets p reach a file area at all (always under the area rights),
+	// else the files.not_granted refusal. A tool whose save follows billed
+	// work (generate_image, edit_image) asks it before that work, so a save
+	// that cannot happen bills nothing.
+	AreaAccess(ctx context.Context, p mcpgw.Principal, policy string) error
 }
+
+// CodeUnavailable is the error code of a built-in asked for a file source or a
+// save on a gateway that wires no file backend (no Resolver or Saver): the
+// code the files tools answer when the files module is off, as the file area
+// is just as unreachable.
+const CodeUnavailable = "files.module_disabled"
 
 // The refusals a caller maps to tool errors. ErrInvalid is wrapped with what is
 // wrong; match it with errors.Is.

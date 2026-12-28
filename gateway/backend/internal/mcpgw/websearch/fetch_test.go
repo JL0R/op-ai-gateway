@@ -605,6 +605,8 @@ func (f *fakeSaver) Save(_ context.Context, p mcpgw.Principal, policy, path stri
 	return path, nil
 }
 
+func (*fakeSaver) AreaAccess(context.Context, mcpgw.Principal, string) error { return nil }
+
 func (f *fakeSaver) last(t *testing.T) savedCall {
 	t.Helper()
 	f.mu.Lock()

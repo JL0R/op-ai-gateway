@@ -716,18 +716,20 @@ func TestHTTPSSourceRedirectToHTTPIsRefused(t *testing.T) {
 // above limit is ErrTooLarge, an unknown ref files.not_found. It records every
 // call's ref, limit and chat.
 type fakeFiles struct {
-	mu     sync.Mutex
-	files  map[string]filesrc.File
-	errs   map[string]error
-	refs   []string
-	limits []int64
-	chats  []string
+	mu       sync.Mutex
+	files    map[string]filesrc.File
+	errs     map[string]error
+	refs     []string
+	limits   []int64
+	chats    []string
+	policies []string
 }
 
-func (f *fakeFiles) Resolve(ctx context.Context, _ mcpgw.Principal, ref string, limit int64) (filesrc.File, error) {
+func (f *fakeFiles) Resolve(ctx context.Context, _ mcpgw.Principal, policy, ref string, limit int64) (filesrc.File, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.refs, f.limits, f.chats = append(f.refs, ref), append(f.limits, limit), append(f.chats, mcpgw.ChatIDFrom(ctx))
+	f.policies = append(f.policies, policy)
 	if err := f.errs[ref]; err != nil {
 		return filesrc.File{}, err
 	}
@@ -750,6 +752,16 @@ type fakeSaver struct {
 	policies []string
 	errs     map[string]error
 	renamed  map[string]string
+	// access answers AreaAccess; accessPolicies records its policies.
+	access         error
+	accessPolicies []string
+}
+
+func (s *fakeSaver) AreaAccess(_ context.Context, _ mcpgw.Principal, policy string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.accessPolicies = append(s.accessPolicies, policy)
+	return s.access
 }
 
 func (s *fakeSaver) Save(_ context.Context, _ mcpgw.Principal, policy, path string, f filesrc.File) (string, error) {
@@ -987,6 +999,51 @@ func TestSaveToIsRefusedBeforeTheRequest(t *testing.T) {
 			t.Fatalf("saved %v", sv.paths)
 		}
 	})
+}
+
+// A save the instance's save_to policy cannot write (under the files rules:
+// no files grant) is refused before the request, so it bills no generation.
+func TestSaveToWithoutFilesGrantIsRefusedBeforeTheRequest(t *testing.T) {
+	img := dataURL("image/png", pngBytes)
+	for _, tool := range []string{"generate_image", "edit_image"} {
+		t.Run(tool, func(t *testing.T) {
+			e := newEnv(t, `{}`, models)
+			sv := &fakeSaver{access: files.Refuse("files.not_granted", "saving needs access to a files server")}
+			e.s.o.Saver = sv
+			args := fmt.Sprintf(`{"prompt":"x","image":%q,"save_to":"/me/a.png"}`, img)
+			wantToolError(t, e.call(t, userPrincipal("a"), tool, args), "files.not_granted")
+			if e.relay.edit != nil || e.relay.generations != 0 || len(sv.paths) != 0 {
+				t.Fatal("the relay was called or a save ran")
+			}
+			if !slices.Equal(sv.accessPolicies, []string{"files_rules"}) {
+				t.Fatalf("access asked under %v; want the instance's files rules", sv.accessPolicies)
+			}
+		})
+	}
+	t.Run("no save_to asks nothing", func(t *testing.T) {
+		e := newEnv(t, `{}`, models)
+		sv := &fakeSaver{access: files.Refuse("files.not_granted", "x")}
+		e.s.o.Saver = sv
+		if res := e.call(t, userPrincipal("a"), "generate_image", `{"prompt":"x"}`); res.IsError || len(sv.accessPolicies) != 0 {
+			t.Fatalf("result = %+v, asked %v", res, sv.accessPolicies)
+		}
+	})
+}
+
+// edit_image reads an area path under the instance's save_to policy, which
+// governs its file-area access in both directions.
+func TestEditImageSourceFollowsSaveToPolicy(t *testing.T) {
+	for _, policy := range []string{"files_rules", "area_rights"} {
+		e := newEnv(t, `{"save_to":"`+policy+`"}`, models)
+		ff := &fakeFiles{files: map[string]filesrc.File{"/me/a.png": {Data: pngBytes, MimeType: "image/png", Name: "a.png"}}}
+		e.s.o.Files = ff
+		if res := e.call(t, userPrincipal("a"), "edit_image", `{"prompt":"x","image":"/me/a.png","mask":"/me/a.png"}`); res.IsError {
+			t.Fatalf("%s: result = %+v", policy, res)
+		}
+		if !slices.Equal(ff.policies, []string{policy, policy}) {
+			t.Fatalf("resolved under %v; want %s for the image and the mask", ff.policies, policy)
+		}
+	}
 }
 
 func TestNumberedPath(t *testing.T) {

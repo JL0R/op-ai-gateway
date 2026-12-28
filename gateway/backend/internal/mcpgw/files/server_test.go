@@ -13,6 +13,7 @@ import (
 	"io"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/routing"
@@ -254,21 +255,23 @@ func newEnv(roots ...Root) (*Server, *fakeBackend) {
 // dataURLs is a resolver of data: URLs only, as the gateway decodes them.
 type dataURLs struct{}
 
-func (dataURLs) Resolve(_ context.Context, _ mcpgw.Principal, ref string, limit int64) (filesrc.File, error) {
+func (dataURLs) Resolve(_ context.Context, _ mcpgw.Principal, _, ref string, limit int64) (filesrc.File, error) {
 	return filesrc.FromDataURL(ref, limit)
 }
 
 // fakeResolver answers fixed references and records every call.
 type fakeResolver struct {
-	files  map[string]filesrc.File
-	errs   map[string]error
-	calls  []string
-	limits []int64
-	chats  []string
+	files    map[string]filesrc.File
+	errs     map[string]error
+	calls    []string
+	limits   []int64
+	chats    []string
+	policies []string
 }
 
-func (r *fakeResolver) Resolve(ctx context.Context, _ mcpgw.Principal, ref string, limit int64) (filesrc.File, error) {
+func (r *fakeResolver) Resolve(ctx context.Context, _ mcpgw.Principal, policy, ref string, limit int64) (filesrc.File, error) {
 	r.calls, r.limits, r.chats = append(r.calls, ref), append(r.limits, limit), append(r.chats, mcpgw.ChatIDFrom(ctx))
+	r.policies = append(r.policies, policy)
 	if err, ok := r.errs[ref]; ok {
 		return filesrc.File{}, err
 	}
@@ -493,6 +496,19 @@ func TestReadBinary(t *testing.T) {
 	if len(r.res.Content) != 1 || r.m["download"] == nil {
 		t.Fatalf("grown binary read = %+v; want the download answer", r.res.Content)
 	}
+	// It reports the size the read found (at least the cap plus one byte), not
+	// the stale one.
+	if r.m["size"] != float64(20<<20+1) {
+		t.Fatalf("grown binary size = %v; want the %d bytes the read found", r.m["size"], 20<<20+1)
+	}
+
+	// An office document sniffs as a zip; its extension names the type, as
+	// the file sources of the other tools type it (mcpgw.AreaFileType).
+	b.fs.put("a-me", "/r.docx", "PK\x03\x04\x14\x00\x06\x00word/document.xml")
+	r = invoke(t, s, "read", map[string]any{"path": "/me/r.docx"}).wantOK(t)
+	if got := r.res.Content[1].MimeType; got != "application/vnd.openxmlformats-officedocument.wordprocessingml.document" {
+		t.Fatalf("docx type = %q; want the docx type", got)
+	}
 }
 
 // A write from a source stores the resolved bytes as they are: a data: URL, a
@@ -521,8 +537,8 @@ func TestWriteFromSource(t *testing.T) {
 		t.Fatalf("file = %q; want the chat file's bytes", got)
 	}
 	for i, limit := range fr.limits {
-		if limit != 20<<20 || fr.chats[i] != "chat1" {
-			t.Fatalf("resolve %d: limit %d in chat %q; want 20 MiB inside chat1", i, limit, fr.chats[i])
+		if limit != 20<<20 || fr.chats[i] != "chat1" || fr.policies[i] != mcpconf.SaveToFilesRules {
+			t.Fatalf("resolve %d: limit %d in chat %q under %q; want 20 MiB inside chat1 under the files rules", i, limit, fr.chats[i], fr.policies[i])
 		}
 	}
 
@@ -542,13 +558,27 @@ func TestWriteFromSource(t *testing.T) {
 		t.Fatalf("refused sources wrote %d times", b.fs.writes-writes)
 	}
 
-	// Without a resolver a source is refused clearly, and content still works.
+	// Without a resolver a source is refused with the code every built-in
+	// answers on a gateway without a file backend, and content still works.
 	s = New(b, Options{})
-	text := invoke(t, s, "write", map[string]any{"path": "/me/n.bin", "source": "blob_abc"}).wantError(t, "invalid_arguments")
-	if !strings.Contains(text, "source") {
-		t.Fatalf("error %q does not name source", text)
+	text := invoke(t, s, "write", map[string]any{"path": "/me/n.bin", "source": "blob_abc"}).wantError(t, filesrc.CodeUnavailable)
+	if !strings.Contains(text, "content") {
+		t.Fatalf("error %q does not point at content", text)
 	}
 	invoke(t, s, "write", map[string]any{"path": "/me/n.txt", "content": "hi"}).wantOK(t)
+}
+
+// A write from a source into a read-only root is refused before the source
+// is resolved: nothing is read for a write that cannot happen.
+func TestWriteFromSourceIntoReadOnlyRoot(t *testing.T) {
+	ro := Root{Path: "/project/p", AreaID: "a-p", Writable: false}
+	b := &fakeBackend{roots: []Root{meRoot, ro}, fs: newMemFS()}
+	fr := &fakeResolver{files: map[string]filesrc.File{"blob_abc": {Data: []byte("x"), MimeType: "text/plain"}}}
+	s := New(b, Options{Files: fr})
+	invoke(t, s, "write", map[string]any{"path": "/project/p/a.txt", "source": "blob_abc"}).wantError(t, "files.read_only")
+	if len(fr.calls) != 0 || b.fs.writes != 0 {
+		t.Fatalf("resolved %v and wrote %d times; want neither", fr.calls, b.fs.writes)
+	}
 }
 
 // write takes exactly one of content and source; an empty content counts.

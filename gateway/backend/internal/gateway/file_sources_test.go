@@ -100,21 +100,21 @@ func TestResolveChatRefOnlyInItsChat(t *testing.T) {
 	r := &fileSources{files: &fileService{s: srv}}
 	p := mcpgw.Principal{Token: owner}
 
-	f, err := r.Resolve(mcpgw.WithChatID(ctx, chatA), p, id, 1<<20)
+	f, err := r.Resolve(mcpgw.WithChatID(ctx, chatA), p, mcpconf.SaveToFilesRules, id, 1<<20)
 	if err != nil || string(f.Data) != "%PDF-1" || f.MimeType != "application/pdf" || f.Name != "file.pdf" {
 		t.Fatalf("in its chat = %+v, %v; want the pdf as file.pdf", f, err)
 	}
 	// Another chat of the same owner: not found, exactly as an unknown id.
-	if _, err := r.Resolve(mcpgw.WithChatID(ctx, chatB), p, id, 1<<20); fileErrCode(err) != "files.not_found" {
+	if _, err := r.Resolve(mcpgw.WithChatID(ctx, chatB), p, mcpconf.SaveToFilesRules, id, 1<<20); fileErrCode(err) != "files.not_found" {
 		t.Fatalf("in another chat = %v, want files.not_found", err)
 	}
-	if _, err := r.Resolve(mcpgw.WithChatID(ctx, chatA), p, "blob_00000000000000000000000000000000", 1<<20); fileErrCode(err) != "files.not_found" {
+	if _, err := r.Resolve(mcpgw.WithChatID(ctx, chatA), p, mcpconf.SaveToFilesRules, "blob_00000000000000000000000000000000", 1<<20); fileErrCode(err) != "files.not_found" {
 		t.Fatalf("unknown id = %v, want files.not_found", err)
 	}
-	if _, err := r.Resolve(ctx, p, id, 1<<20); !errors.Is(err, filesrc.ErrNotInChat) {
+	if _, err := r.Resolve(ctx, p, mcpconf.SaveToFilesRules, id, 1<<20); !errors.Is(err, filesrc.ErrNotInChat) {
 		t.Fatalf("outside a chat = %v, want ErrNotInChat", err)
 	}
-	if _, err := r.Resolve(mcpgw.WithChatID(ctx, chatA), p, id, 5); !errors.Is(err, filesrc.ErrTooLarge) {
+	if _, err := r.Resolve(mcpgw.WithChatID(ctx, chatA), p, mcpconf.SaveToFilesRules, id, 5); !errors.Is(err, filesrc.ErrTooLarge) {
 		t.Fatalf("over the limit = %v, want ErrTooLarge", err)
 	}
 }
@@ -142,7 +142,7 @@ func TestResolveAreaPath(t *testing.T) {
 		"/me/pic.png":   {Data: png, MimeType: "image/png", Name: "pic.png"},
 		"/me/notes.txt": {Data: []byte("hello"), MimeType: "text/plain", Name: "notes.txt"},
 	} {
-		f, err := r.Resolve(ctx, fileUser, ref, 1<<20)
+		f, err := r.Resolve(ctx, fileUser, mcpconf.SaveToAreaRights, ref, 1<<20)
 		if err != nil || !bytes.Equal(f.Data, want.Data) || f.MimeType != want.MimeType || f.Name != want.Name {
 			t.Errorf("%s = %+v, %v; want %+v", ref, f, err, want)
 		}
@@ -157,7 +157,7 @@ func TestResolveAreaPath(t *testing.T) {
 		"/me/fake.mp3": "text/plain",
 		"/me/fake.wav": "application/octet-stream",
 	} {
-		if f, err := r.Resolve(ctx, fileUser, ref, 1<<20); err != nil || f.MimeType != want {
+		if f, err := r.Resolve(ctx, fileUser, mcpconf.SaveToAreaRights, ref, 1<<20); err != nil || f.MimeType != want {
 			t.Errorf("%s type = %q, %v; want %q", ref, f.MimeType, err, want)
 		}
 	}
@@ -170,23 +170,23 @@ func TestResolveAreaPath(t *testing.T) {
 	// the chat root outside a chat, or is simply missing.
 	tools := files.New(fsvc, files.Options{})
 	for _, ref := range []string{"/other/a.bin", "/me/groups/Docs/a.bin", "/chat/a.bin", "/me/missing.bin", "/me", "/me/", "/me/docs"} {
-		_, err := r.Resolve(ctx, fileUser, ref, 1<<20)
+		_, err := r.Resolve(ctx, fileUser, mcpconf.SaveToAreaRights, ref, 1<<20)
 		res := fileCall(t, tools, fileUser, ctx, "read", map[string]any{"path": ref})
 		if code := fileErrCode(err); code != "files.not_found" || !res.IsError || res.ErrorCode != code {
 			t.Errorf("%s = %v (%q); the read tool answers %q", ref, err, code, res.ErrorCode)
 		}
 	}
 
-	if _, err := r.Resolve(ctx, fileUser, "/me/big.bin", 10); !errors.Is(err, filesrc.ErrTooLarge) {
+	if _, err := r.Resolve(ctx, fileUser, mcpconf.SaveToAreaRights, "/me/big.bin", 10); !errors.Is(err, filesrc.ErrTooLarge) {
 		t.Fatalf("over the limit = %v, want ErrTooLarge", err)
 	}
 	// The largest limit does not wrap the read bound to a negative one.
-	if f, err := r.Resolve(ctx, fileUser, "/me/big.bin", math.MaxInt64); err != nil || len(f.Data) != 100 {
+	if f, err := r.Resolve(ctx, fileUser, mcpconf.SaveToAreaRights, "/me/big.bin", math.MaxInt64); err != nil || len(f.Data) != 100 {
 		t.Fatalf("limit MaxInt64 = %d bytes, %v; want the whole file", len(f.Data), err)
 	}
 	// A node that understates its size is still read no further than limit+1.
 	fs.lieSize, fs.served = true, 0
-	if _, err := r.Resolve(ctx, fileUser, "/me/big.bin", 10); !errors.Is(err, filesrc.ErrTooLarge) || fs.served > 11 {
+	if _, err := r.Resolve(ctx, fileUser, mcpconf.SaveToAreaRights, "/me/big.bin", 10); !errors.Is(err, filesrc.ErrTooLarge) || fs.served > 11 {
 		t.Fatalf("understated size = %v after %d bytes, want ErrTooLarge within 11 bytes", err, fs.served)
 	}
 
@@ -197,7 +197,7 @@ func TestResolveAreaPath(t *testing.T) {
 		portal.ErrFilesNoStorageServer: "files.no_storage_server",
 	} {
 		fp.off = off
-		_, err := r.Resolve(ctx, fileUser, "/me/a.bin", 1<<20)
+		_, err := r.Resolve(ctx, fileUser, mcpconf.SaveToAreaRights, "/me/a.bin", 1<<20)
 		res := fileCall(t, tools, fileUser, ctx, "read", map[string]any{"path": "/me/a.bin"})
 		if code := fileErrCode(err); code != want || res.ErrorCode != want {
 			t.Errorf("%v = %v (%q); the read tool answers %q, want %q", off, err, code, res.ErrorCode, want)
@@ -205,20 +205,71 @@ func TestResolveAreaPath(t *testing.T) {
 	}
 	fp.off = nil
 	service := mcpgw.Principal{Token: auth.Token{ID: "tok_svc", ServiceID: "svc_x"}}
-	if _, err := r.Resolve(ctx, service, "/me/a.bin", 1<<20); fileErrCode(err) != "files.not_found" {
+	if _, err := r.Resolve(ctx, service, mcpconf.SaveToAreaRights, "/me/a.bin", 1<<20); fileErrCode(err) != "files.not_found" {
 		t.Fatalf("service key = %v, want files.not_found", err)
+	}
+}
+
+// The save_to policy governs a server's file-area access both ways: under the
+// files rules an area path as a source needs the caller's files grant, as a
+// save does, so a principal given only the images server reads no area file
+// through edit_image; under the area rights the area's read right suffices. A
+// chat reference and a data: URL are no area access.
+func TestResolveAreaPathFollowsSaveToPolicy(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	images := routing.McpServer{ID: "srv_img", Slug: "img", Kind: mcpconf.KindImages, Enabled: true}
+	fs := &openAreaFS{content: map[string][]byte{"far_me/a.png": png}}
+	dir := &fakeMCPDirectory{servers: map[string][]routing.McpServer{fileUser.Token.ID: {images}}}
+	r := &fileSources{files: &fileService{s: &Server{Portal: &filePortal{meArea: "far_me"}, mcpDirectory: dir}, fs: fs}}
+	ctx := context.Background()
+
+	for _, policy := range []string{mcpconf.SaveToFilesRules, "", "bogus"} {
+		_, err := r.Resolve(ctx, fileUser, policy, "/me/a.png", 1<<20)
+		code, detail, _ := files.RefusedDetail(err)
+		if code != "files.not_granted" || detail != "reading a file-area path needs access to a files server" {
+			t.Fatalf("policy %q, images only = %v; want files.not_granted", policy, err)
+		}
+	}
+	if len(fs.callers) != 0 {
+		t.Fatalf("a refused source was opened %d times", len(fs.callers))
+	}
+	if f, err := r.Resolve(ctx, fileUser, mcpconf.SaveToAreaRights, "/me/a.png", 1<<20); err != nil || !bytes.Equal(f.Data, png) {
+		t.Fatalf("area rights = %+v, %v; want the file", f, err)
+	}
+	// A data: URL is no area access: it resolves under the files rules too.
+	if _, err := r.Resolve(ctx, fileUser, mcpconf.SaveToFilesRules, "data:image/png;base64,"+base64.StdEncoding.EncodeToString(png), 1<<20); err != nil {
+		t.Fatalf("data url under the files rules = %v", err)
+	}
+	// The directory failing never allows.
+	dir.effErr = errors.New("directory down")
+	if _, err := r.Resolve(ctx, fileUser, mcpconf.SaveToFilesRules, "/me/a.png", 1<<20); err == nil {
+		t.Fatal("a directory error allowed the read")
+	}
+	dir.effErr = nil
+	// With a files server the files rules are met.
+	dir.servers[fileUser.Token.ID] = []routing.McpServer{images, saveFilesServer}
+	if f, err := r.Resolve(ctx, fileUser, mcpconf.SaveToFilesRules, "/me/a.png", 1<<20); err != nil || !bytes.Equal(f.Data, png) {
+		t.Fatalf("with a files server = %+v, %v; want the file", f, err)
+	}
+	// AreaAccess is the same check, worded for a save.
+	dir.servers[fileUser.Token.ID] = []routing.McpServer{images}
+	if code, detail, _ := files.RefusedDetail(r.AreaAccess(ctx, fileUser, mcpconf.SaveToFilesRules)); code != "files.not_granted" || detail != "saving needs access to a files server" {
+		t.Fatalf("AreaAccess = %q %q; want files.not_granted", code, detail)
+	}
+	if err := r.AreaAccess(ctx, fileUser, mcpconf.SaveToAreaRights); err != nil {
+		t.Fatalf("AreaAccess under the area rights = %v", err)
 	}
 }
 
 func TestResolveDataURLAndRefusals(t *testing.T) {
 	r := &fileSources{files: &fileService{s: &Server{}}}
 	ctx := context.Background()
-	f, err := r.Resolve(ctx, fileUser, " data:audio/mpeg;base64,"+base64.StdEncoding.EncodeToString([]byte("ID3")), 10)
+	f, err := r.Resolve(ctx, fileUser, mcpconf.SaveToFilesRules, " data:audio/mpeg;base64,"+base64.StdEncoding.EncodeToString([]byte("ID3")), 10)
 	if err != nil || string(f.Data) != "ID3" || f.MimeType != "audio/mpeg" {
 		t.Fatalf("data url = %+v, %v", f, err)
 	}
 	for _, ref := range []string{"img_0123", "https://example.test/a.pdf", "me/a.bin", ""} {
-		if _, err := r.Resolve(ctx, fileUser, ref, 10); !errors.Is(err, filesrc.ErrInvalid) {
+		if _, err := r.Resolve(ctx, fileUser, mcpconf.SaveToFilesRules, ref, 10); !errors.Is(err, filesrc.ErrInvalid) {
 			t.Errorf("%q = %v, want ErrInvalid", ref, err)
 		}
 	}

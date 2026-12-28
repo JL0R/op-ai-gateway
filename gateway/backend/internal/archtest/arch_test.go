@@ -171,9 +171,11 @@ var allowedDeps = map[string][]string{
 	// files is the built-in file server of the chat file areas (kind
 	// builtin_files); it works through the Backend and FS the gateway provides,
 	// and the write tool takes a source through a filesrc.Resolver the gateway
-	// passes in (the gateway's resolver uses files, never the other way).
+	// passes in (the gateway's resolver uses files, never the other way), under
+	// the files rules of mcpconf (its caller holds the files grant).
 	"internal/mcpgw/files": {
 		"internal/areas",
+		"internal/mcpconf",
 		"internal/mcpgw",
 		"internal/mcpgw/filesrc",
 		"internal/routing",

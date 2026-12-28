@@ -44,7 +44,7 @@ const (
 	codeBlockedByFilter  = "blocked_by_filter"
 	codeFetchFailed      = "fetch_failed"
 	codeInvalidURL       = "invalid_url"
-	codeSaveUnavailable  = "files.module_disabled"
+	codeSaveUnavailable  = filesrc.CodeUnavailable
 	codeSaveFailed       = "save_failed"
 	truncatedDownloadMsg = "[download truncated at the size limit]"
 )
@@ -210,24 +210,13 @@ func (s *Server) save(ctx context.Context, p mcpgw.Principal, srv routing.McpSer
 	f := filesrc.File{Data: doc.body, MimeType: doc.mediaType, Name: path.Base(saveTo)}
 	saved, err := s.opts.Saver.Save(ctx, p, mcpconf.SaveToOf(srv.Kind, srv.Settings), saveTo, f)
 	if err == nil {
-		return stripLine("saved: " + saved)
+		return mcpgw.OneLine("saved: " + saved)
 	}
 	if res, ok := files.ToolErrorOf(err); ok && len(res.Content) > 0 {
-		return stripLine("save_error: " + res.Content[0].Text)
+		return mcpgw.OneLine("save_error: " + res.Content[0].Text)
 	}
 	slog.WarnContext(ctx, "mcp web fetch save failed", "server", srv.Slug, "err", err)
 	return "save_error: " + codeSaveFailed + ": the file could not be saved"
-}
-
-// stripLine keeps a result line on one line: control characters, tab and
-// line feed included, are removed.
-func stripLine(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
-			return -1
-		}
-		return r
-	}, s)
 }
 
 func parseFetchURL(raw string) (*url.URL, bool) {
