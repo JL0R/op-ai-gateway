@@ -18,7 +18,9 @@ import (
 )
 
 // File is the content of one source: its bytes, its normalised media type
-// (mcpgw.FileMediaType) and the name it goes by.
+// (mcpgw.FileMediaType) and the name it goes by. Data is read-only: it may
+// alias the source's own memory (a chat blob of the plain RAM fallback), so a
+// caller that needs to change the bytes copies them first.
 type File struct {
 	Data     []byte
 	MimeType string
@@ -31,7 +33,7 @@ type File struct {
 // (mcpgw.ChatIDFrom), outside any chat it is ErrNotInChat; a reference p may
 // not read, a blob of another chat included, is the files tools' not-found
 // (files.not_found), never a hint that it exists elsewhere. A reference of no
-// known kind is ErrInvalid.
+// known kind is ErrInvalid. The File's Data must not be modified (see File).
 type Resolver interface {
 	Resolve(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (File, error)
 }
@@ -75,7 +77,10 @@ func FromDataURL(ref string, limit int64) (File, error) {
 	if !ok {
 		return File{}, fmt.Errorf("%w: a data: URL must be base64", ErrInvalid)
 	}
-	// DecodedLen of unpadded input can exceed the real length by up to two bytes.
+	// StdEncoding.DecodedLen counts every started quad as three bytes: it
+	// overestimates padded input by up to two bytes and never exceeds what
+	// unpadded input decodes to. The two bytes of slack keep a padded payload at
+	// the limit from being refused here; the exact check follows the decode.
 	if int64(base64.StdEncoding.DecodedLen(len(payload))) > limit+2 {
 		return File{}, ErrTooLarge
 	}

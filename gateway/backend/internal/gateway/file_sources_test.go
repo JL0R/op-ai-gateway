@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"math"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpgw"
@@ -118,6 +119,9 @@ func TestResolveAreaPath(t *testing.T) {
 		"far_me/pic.png":   png,
 		"far_me/notes.txt": []byte("hello"),
 		"far_me/big.bin":   bytes.Repeat([]byte{0}, 100),
+		"far_me/t.csv":     []byte("a,b\n1,2\n"),
+		"far_me/r.docx":    []byte("PK\x03\x04\x14\x00\x06\x00word/document.xml"),
+		"far_me/fake.png":  []byte("not an image at all"),
 	}}
 	fsvc := &fileService{s: &Server{Portal: fp}, fs: fs}
 	r := &fileSources{files: fsvc}
@@ -133,6 +137,17 @@ func TestResolveAreaPath(t *testing.T) {
 			t.Errorf("%s = %+v, %v; want %+v", ref, f, err, want)
 		}
 	}
+	// A generic sniffed type (text, zip, octet-stream) gives way to the type of
+	// the extension, but an extension never makes a file an image.
+	for ref, want := range map[string]string{
+		"/me/t.csv":    "text/csv",
+		"/me/r.docx":   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		"/me/fake.png": "text/plain",
+	} {
+		if f, err := r.Resolve(ctx, fileUser, ref, 1<<20); err != nil || f.MimeType != want {
+			t.Errorf("%s type = %q, %v; want %q", ref, f.MimeType, err, want)
+		}
+	}
 	if len(fs.callers) == 0 || fs.callers[0] != (portal.AreaCaller{UserID: fileUser.Token.UserID}) {
 		t.Fatalf("the area was read as %+v, want the caller's user", fs.callers)
 	}
@@ -141,7 +156,7 @@ func TestResolveAreaPath(t *testing.T) {
 	// found, whether it lies outside every root, in a root without an area, in
 	// the chat root outside a chat, or is simply missing.
 	tools := files.New(fsvc)
-	for _, ref := range []string{"/other/a.bin", "/me/groups/Docs/a.bin", "/chat/a.bin", "/me/missing.bin"} {
+	for _, ref := range []string{"/other/a.bin", "/me/groups/Docs/a.bin", "/chat/a.bin", "/me/missing.bin", "/me", "/me/", "/me/docs"} {
 		_, err := r.Resolve(ctx, fileUser, ref, 1<<20)
 		res := fileCall(t, tools, fileUser, ctx, "read", map[string]any{"path": ref})
 		if code := fileErrCode(err); code != "files.not_found" || !res.IsError || res.ErrorCode != code {
@@ -152,17 +167,28 @@ func TestResolveAreaPath(t *testing.T) {
 	if _, err := r.Resolve(ctx, fileUser, "/me/big.bin", 10); !errors.Is(err, filesrc.ErrTooLarge) {
 		t.Fatalf("over the limit = %v, want ErrTooLarge", err)
 	}
+	// The largest limit does not wrap the read bound to a negative one.
+	if f, err := r.Resolve(ctx, fileUser, "/me/big.bin", math.MaxInt64); err != nil || len(f.Data) != 100 {
+		t.Fatalf("limit MaxInt64 = %d bytes, %v; want the whole file", len(f.Data), err)
+	}
 	// A node that understates its size is still read no further than limit+1.
 	fs.lieSize, fs.served = true, 0
 	if _, err := r.Resolve(ctx, fileUser, "/me/big.bin", 10); !errors.Is(err, filesrc.ErrTooLarge) || fs.served > 11 {
 		t.Fatalf("understated size = %v after %d bytes, want ErrTooLarge within 11 bytes", err, fs.served)
 	}
 
-	// The module switched off and a principal without a user are refused as
-	// the files tools refuse them.
-	fp.off = portal.ErrFilesModuleDisabled
-	if _, err := r.Resolve(ctx, fileUser, "/me/a.bin", 1<<20); fileErrCode(err) != "files.module_disabled" {
-		t.Fatalf("module off = %v, want files.module_disabled", err)
+	// The module switched off, no storage server and a principal without a
+	// user are refused as the files tools refuse them.
+	for off, want := range map[error]string{
+		portal.ErrFilesModuleDisabled:  "files.module_disabled",
+		portal.ErrFilesNoStorageServer: "files.no_storage_server",
+	} {
+		fp.off = off
+		_, err := r.Resolve(ctx, fileUser, "/me/a.bin", 1<<20)
+		res := fileCall(t, tools, fileUser, ctx, "read", map[string]any{"path": "/me/a.bin"})
+		if code := fileErrCode(err); code != want || res.ErrorCode != want {
+			t.Errorf("%v = %v (%q); the read tool answers %q, want %q", off, err, code, res.ErrorCode, want)
+		}
 	}
 	fp.off = nil
 	service := mcpgw.Principal{Token: auth.Token{ID: "tok_svc", ServiceID: "svc_x"}}

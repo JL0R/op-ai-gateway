@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"mime"
 	"net/http"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/mcpgw"
@@ -91,22 +93,68 @@ func (r *fileSources) areaFile(ctx context.Context, p mcpgw.Principal, ref strin
 	if node.Size > limit {
 		return filesrc.File{}, filesrc.ErrTooLarge
 	}
-	// The node's size may be stale; the read itself stops one byte past the limit.
-	data, err := io.ReadAll(io.LimitReader(rc, max(limit, 0)+1))
+	// The node's size may be stale; the read itself stops one byte past the
+	// limit (clamped, so a limit of MaxInt64 does not wrap to a negative bound).
+	bound := max(limit, 0)
+	if bound < math.MaxInt64 {
+		bound++
+	}
+	data, err := io.ReadAll(io.LimitReader(rc, bound))
 	if err != nil {
 		return filesrc.File{}, err
 	}
 	if int64(len(data)) > limit {
 		return filesrc.File{}, filesrc.ErrTooLarge
 	}
-	return filesrc.File{Data: data, MimeType: sniffFileType(data), Name: path.Base(inner)}, nil
+	name := path.Base(inner)
+	return filesrc.File{Data: data, MimeType: areaFileType(name, data), Name: name}, nil
 }
 
-// sniffFileType is the normalised sniffed media type of data,
-// application/octet-stream when nothing more specific is recognised.
-func sniffFileType(data []byte) string {
-	if len(data) == 0 {
-		return "application/octet-stream"
+// genericSniffedTypes are the sniffed types that say little about a file: an
+// office document sniffs as a zip, a CSV or Markdown file as plain text.
+var genericSniffedTypes = map[string]bool{
+	"application/octet-stream": true,
+	"application/zip":          true,
+	"text/plain":               true,
+}
+
+// extensionTypes are the types of common document extensions the platform's
+// MIME tables may lack (Go's built-in table has none of them), so the answer
+// does not depend on the host.
+var extensionTypes = map[string]string{
+	".csv":  "text/csv",
+	".md":   "text/markdown",
+	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	".odt":  "application/vnd.oasis.opendocument.text",
+	".ods":  "application/vnd.oasis.opendocument.spreadsheet",
+	".odp":  "application/vnd.oasis.opendocument.presentation",
+}
+
+// areaFileType is the media type of an area file: the sniffed type, normalised
+// (mcpgw.FileMediaType); when that is generic, the type the name's extension
+// gives, if any. An extension never makes a file an image: every image type a
+// tool takes is recognised by sniffing, so a .png that does not sniff as one
+// is not one.
+func areaFileType(name string, data []byte) string {
+	sniffed := "application/octet-stream"
+	if len(data) > 0 {
+		sniffed = mcpgw.FileMediaType(http.DetectContentType(data[:min(len(data), 512)]))
 	}
-	return mcpgw.FileMediaType(http.DetectContentType(data[:min(len(data), 512)]))
+	if !genericSniffedTypes[sniffed] {
+		return sniffed
+	}
+	ext := strings.ToLower(path.Ext(name))
+	byExt, ok := extensionTypes[ext]
+	if !ok {
+		byExt = mime.TypeByExtension(ext)
+	}
+	if byExt == "" {
+		return sniffed
+	}
+	if mt := mcpgw.FileMediaType(byExt); mt != "application/octet-stream" && !strings.HasPrefix(mt, "image/") {
+		return mt
+	}
+	return sniffed
 }
