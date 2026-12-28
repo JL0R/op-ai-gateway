@@ -344,6 +344,8 @@ const de = {
   chatToolCallImageAlt: 'Bild aus dem Werkzeugergebnis',
   chatToolFileDownload: 'Herunterladen',
   chatToolFileDownloadError: 'Download fehlgeschlagen.',
+  // The accessible name of the player next to a tool's audio file chip.
+  chatToolAudio: 'Audio aus dem Werkzeugergebnis',
   chatToolOutcomeCanceled: 'Abgebrochen',
   chatToolOutcomeDenied: 'Von Ihnen abgelehnt',
   chatApprovalTitle: 'Freigabe erforderlich',
@@ -6724,6 +6726,10 @@ const de = {
   mcpSaveToLabel: 'Speichern in den Dateibereich (save_to)',
   mcpSaveToFilesRules: 'wie Datei-Schreiben: Freigabe und Bestätigung',
   mcpSaveToAreaRights: 'Schreibrecht im Bereich reicht',
+  // Under the save_to select while area_rights is chosen: what that setting exposes (the
+  // policy governs this instance's file-area access in both directions, saves and sources).
+  mcpSaveToAreaRightsHelp:
+    'Jeder Aufrufer dieser Instanz kann ohne Datei-Freigabe und ohne Rückfrage in Dateibereiche schreiben und aus ihnen lesen, auf die er Rechte hat.',
   mcpProviderLabel: 'Suchanbieter',
   mcpProviderSearxng: 'SearXNG',
   mcpProviderBrave: 'Brave Search',
@@ -7595,6 +7601,7 @@ const en: PortalMessages = {
   chatToolCallImageAlt: 'Image from the tool result',
   chatToolFileDownload: 'Download',
   chatToolFileDownloadError: 'Download failed.',
+  chatToolAudio: 'Audio from the tool result',
   chatToolOutcomeCanceled: 'Canceled',
   chatToolOutcomeDenied: 'Denied by you',
   chatApprovalTitle: 'Approval required',
@@ -13523,6 +13530,8 @@ const en: PortalMessages = {
   mcpSaveToLabel: 'Saving into the file area (save_to)',
   mcpSaveToFilesRules: 'like file writes: grant and approval',
   mcpSaveToAreaRights: 'area write rights suffice',
+  mcpSaveToAreaRightsHelp:
+    'Every caller of this instance can write to and read from the file areas they have rights on, without a files grant and without being asked.',
   mcpProviderLabel: 'Search provider',
   mcpProviderSearxng: 'SearXNG',
   mcpProviderBrave: 'Brave Search',

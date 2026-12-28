@@ -310,7 +310,10 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
     await clickRowAction(t.mcpServerEdit);
     // Not stored yet: the files rules are the default.
     expect(screen.getByLabelText(t.mcpSaveToLabel)).toHaveTextContent(t.mcpSaveToFilesRules);
+    expect(screen.queryByText(t.mcpSaveToAreaRightsHelp)).not.toBeInTheDocument();
     await choose(t.mcpSaveToLabel, t.mcpSaveToAreaRights);
+    // The area rights say what they expose.
+    expect(screen.getByText(t.mcpSaveToAreaRightsHelp)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: t.save }));
     await waitFor(() => expect(api.updateMcpServer).toHaveBeenCalledTimes(1));
     expect(api.updateMcpServer.mock.calls[0][1].settings).toMatchObject({

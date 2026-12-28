@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { Box, Chip, IconButton, Tooltip, Typography } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
 import { File as FileIcon } from 'lucide-react';
+import { AudioTurn } from './AudioTurn';
 import type { FilePart } from './shared/chatContent';
 import { downloadBinary } from './shared/downloadBinary';
 import { formatBytes } from './shared/formatBytes';
@@ -50,8 +51,28 @@ function saveName(file: FilePart['file']): string | ((extension: string) => stri
   return (extension) => `${base}.${extension}`;
 }
 
-// The files of a tool result as chips, each with a download button. Audio and every other
-// type get the chip only. A failed download is shown inline next to the chips (not a toast:
+// The audio types the chat blob endpoint serves inline (the audio half of the backend's
+// chatBlobMediaTypes): a tool's file of one of these is also played next to its chip.
+const inlineAudioTypes = new Set([
+  'audio/wav',
+  'audio/webm',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/ogg',
+]);
+
+// Whether a file is a clip the chat can play: an inline audio type, stored as a chat blob or
+// still inline.
+function playable(file: FilePart['file']): boolean {
+  return (
+    inlineAudioTypes.has(file.mime_type ?? '') &&
+    (file.url.startsWith('/api/portal/chat-blobs/') || file.url.startsWith('data:audio/'))
+  );
+}
+
+// The files of a tool result as chips, each with a download button; an audio file of an
+// inline type also gets a player (AudioTurn, without its own download: the chip has it).
+// Every other type gets the chip only. A failed download is shown inline next to the chips (not a toast:
 // this block renders without that provider in its standalone tests, like ToolResultImages).
 export function ToolResultFiles({ t, files }: Readonly<{ t: Translation; files: FilePart[] }>) {
   // The index of the file whose download failed most recently; cleared by the next success.
@@ -83,6 +104,9 @@ export function ToolResultFiles({ t, files }: Readonly<{ t: Translation; files: 
               </IconButton>
             </Tooltip>
           </Box>
+          {playable(file) && (
+            <AudioTurn t={t} urls={[file.url]} turnId="" variant="tool" downloadable={false} />
+          )}
           {failedIndex === index && (
             <Typography role="alert" color="error" sx={{ fontSize: 12 }}>
               {t.chatToolFileDownloadError}

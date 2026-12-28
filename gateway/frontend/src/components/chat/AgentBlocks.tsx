@@ -15,8 +15,10 @@ import {
 import type { MessageKey, Translation } from '../shared/types';
 import { toolDownloadName } from '../shared/toolResultFile';
 import { TextDownloadButton } from '../ToolCallBlocks';
+import { ToolResultFiles } from '../ToolResultFiles';
 import { AnswerBody } from '../AnswerBody';
 import {
+  agentToolFiles,
   elicitationOf,
   hasDiff,
   permissionOf,
@@ -86,9 +88,13 @@ export function permissionOptionLabel(
   return key ? t[key] : option.name;
 }
 
+// A tool call of the agent: its title, kind and status, and its text with a download. A file
+// the gateway kept in the chat for the call (its reference line is in the text) is offered as
+// the same download chip a chat run's tool file gets.
 export function AgentToolBlock({ t, call }: Readonly<{ t: Translation; call: AgentToolCall }>) {
   const text = toolContentText(call.content);
   const diff = hasDiff(call.content);
+  const files = agentToolFiles(text);
   const statusKey = call.status ? toolStatusKeys[call.status] : undefined;
   return (
     <Box component="details" data-testid="agent-tool" sx={blockSx}>
@@ -130,6 +136,11 @@ export function AgentToolBlock({ t, call }: Readonly<{ t: Translation; call: Age
           <Box component="pre" sx={preSx}>
             {text}
           </Box>
+          {files.length > 0 && (
+            <Box sx={{ px: '12px', pb: '8px' }}>
+              <ToolResultFiles t={t} files={files} />
+            </Box>
+          )}
         </>
       )}
     </Box>

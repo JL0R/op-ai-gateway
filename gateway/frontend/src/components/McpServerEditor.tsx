@@ -441,6 +441,7 @@ export function McpServerEditor({
           label={t.mcpSaveToLabel}
           value={saveTo}
           onChange={(e) => setSaveTo(e.target.value)}
+          helperText={saveTo === 'area_rights' ? t.mcpSaveToAreaRightsHelp : undefined}
           fullWidth
         >
           <option value="files_rules">{t.mcpSaveToFilesRules}</option>
