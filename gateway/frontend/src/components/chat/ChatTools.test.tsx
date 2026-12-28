@@ -12,6 +12,7 @@ import { messages } from '../../i18n';
 import type { McpServerRef, ModelOption } from '../../api';
 import { PortalApiError } from '../../api/transport';
 import { formatPortalError } from '../shared/format';
+import { formatBytes } from '../shared/formatBytes';
 import { downloadBinary } from '../shared/downloadBinary';
 import { downloadText } from '../shared/download';
 
@@ -311,6 +312,36 @@ describe('chat tools', () => {
       const [name, url] = vi.mocked(downloadBinary).mock.calls[0];
       expect(url).toBe('/api/portal/chat-blobs/cat');
       expect(typeof name === 'function' && name('png')).toBe('tool-images-generate_image-c2-1.png');
+    });
+
+    const withFile = [
+      { type: 'text', text: 'made one' },
+      {
+        type: 'file',
+        file: {
+          url: '/api/portal/chat-blobs/blob_1',
+          name: 'report.pdf',
+          mime_type: 'application/pdf',
+          size: 2048,
+        },
+      },
+    ];
+
+    it('shows the files of a tool result as chips with name, type and size', async () => {
+      setup([{ id: 'c', title: 'T', content: resultDoc(withFile) }]);
+      const chips = await screen.findByTestId('tool-result-files');
+      expect(chips).toHaveTextContent('report.pdf');
+      expect(chips).toHaveTextContent('application/pdf');
+      expect(chips).toHaveTextContent(formatBytes(2048));
+      fireEvent.click(screen.getByRole('button', { name: t.chatToolFileDownload }));
+      expect(downloadBinary).toHaveBeenCalledWith('report.pdf', '/api/portal/chat-blobs/blob_1');
+    });
+
+    it('a failed file download shows an inline alert', async () => {
+      vi.mocked(downloadBinary).mockResolvedValue(false);
+      setup([{ id: 'c', title: 'T', content: resultDoc(withFile) }]);
+      fireEvent.click(await screen.findByRole('button', { name: t.chatToolFileDownload }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(t.chatToolFileDownloadError);
     });
 
     it('saves a JSON result as a json file', async () => {

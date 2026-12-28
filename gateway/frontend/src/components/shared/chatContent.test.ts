@@ -2,7 +2,12 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { describe, expect, it } from 'vitest';
-import { speakerTranscriptOf, type ChatContent, type ChatContentPart } from './chatContent';
+import {
+  filePartsOf,
+  speakerTranscriptOf,
+  type ChatContent,
+  type ChatContentPart,
+} from './chatContent';
 
 const SPEAKER_PART: ChatContentPart = {
   type: 'speaker_transcript',
@@ -103,5 +108,19 @@ describe('speakerTranscriptOf', () => {
         { speaker: '1', start: 1, text: 'ok' },
       ]);
     });
+  });
+});
+
+describe('filePartsOf', () => {
+  it('returns the file parts in order', () => {
+    const file = { url: '/api/portal/chat-blobs/blob_1', name: 'report.pdf', size: 2048 };
+    expect(
+      filePartsOf([
+        { type: 'text', text: 'made one' },
+        { type: 'file', file },
+        { type: 'image_url', image_url: { url: '/api/portal/chat-blobs/img_1' } },
+      ]),
+    ).toEqual([{ type: 'file', file }]);
+    expect(filePartsOf('plain text')).toEqual([]);
   });
 });

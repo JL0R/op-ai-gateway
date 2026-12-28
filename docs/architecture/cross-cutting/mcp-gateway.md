@@ -1303,7 +1303,11 @@ collapsed block (server, tool, arguments, and the result collapsed inside it); a
 inline below the block. Each of those images has a download button, and a result with text has one
 inside its result block that saves the text as `.json` when it parses as a JSON object or array and as
 `.txt` otherwise, named `tool-<server>-<tool>-<call id>[-<n>]`; a failed image download shows an inline
-error under that image. A turn that waits shows Allow and Deny per call, "always allow in this chat",
+error under that image. A result's binary files (`file` parts: a PDF, a spreadsheet, a clip, any type)
+show below the images as chips reading `name · media type · size` (each part only when the tool
+reported it), with a download button that saves the file under the name the tool gave, as it is; a
+failed file download shows an inline error under that chip. Audio files get the chip only, with no
+inline player. A turn that waits shows Allow and Deny per call, "always allow in this chat",
 and a submit that answers `POST /approvals`. The chat list shows a badge for `pending_approval`, and a
 run that ends `awaiting_approval` raises one notice per chat while the page is open; the notice goes
 when the chat no longer waits (answered, a new message, a new run, or the list's flag cleared).
