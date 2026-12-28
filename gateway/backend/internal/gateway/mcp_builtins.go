@@ -33,14 +33,18 @@ type mcpFileSources interface {
 // even though they are public. img carries the image server's relay, model
 // listing, store and sealer; its address guard and file sources are filled in
 // here. fileBackend serves the file tools (builtin_files); nil leaves that kind out.
-// sources reads the chat file references and file-area paths edit_image takes
-// as sources and writes the save_to of web_fetch, generate_image and
-// edit_image; nil (no file backend) makes those tools refuse both.
+// sources reads the chat file references and file-area paths edit_image and
+// the files write tool take as sources and writes the save_to of web_fetch,
+// generate_image and edit_image; nil (no file backend) makes those tools
+// refuse both.
 func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []string, img images.Options, fileBackend files.Backend, sources mcpFileSources) map[string]mcpgw.Builtin {
 	img.Fetch.DenyAddrs = safefetch.OwnAddrs(listenAddrs)
-	var saver filesrc.Saver
+	var (
+		saver    filesrc.Saver
+		resolver filesrc.Resolver
+	)
 	if sources != nil {
-		img.Files, img.Saver, saver = sources, sources, sources
+		img.Files, img.Saver, saver, resolver = sources, sources, sources, sources
 	}
 	b := map[string]mcpgw.Builtin{
 		mcpconf.KindImages: images.New(img),
@@ -53,7 +57,7 @@ func newMCPBuiltins(cipher *capture.Cipher, client *http.Client, listenAddrs []s
 		}),
 	}
 	if fileBackend != nil {
-		b[mcpconf.KindFiles] = files.New(fileBackend)
+		b[mcpconf.KindFiles] = files.New(fileBackend, files.Options{Files: resolver})
 	}
 	return b
 }

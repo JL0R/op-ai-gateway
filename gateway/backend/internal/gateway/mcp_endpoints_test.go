@@ -567,6 +567,37 @@ func TestMCPBuiltinsWireTheSaverIntoWebFetch(t *testing.T) {
 	}
 }
 
+// The file sources reach the files write tool as its resolver: without them a
+// source is refused, with them a data: URL source is decoded and written as
+// the caller, and a chat reference outside a chat is the resolver's refusal.
+func TestMCPBuiltinsWireTheFileSourcesIntoTheFilesTools(t *testing.T) {
+	r, _, fs, _ := saveEnv()
+	ctx := context.Background()
+	write := func(b map[string]mcpgw.Builtin, args string) mcpgw.Result {
+		t.Helper()
+		res, err := b[mcpconf.KindFiles].Call(ctx, fileUser, routing.McpServer{Kind: mcpconf.KindFiles}, "write", json.RawMessage(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	none := newMCPBuiltins(nil, newMCPProviderClient(), nil, images.Options{}, r.files, nil)
+	if res := write(none, `{"path":"/me/n.bin","source":"data:application/octet-stream;base64,AAE="}`); !res.IsError || res.ErrorCode != "invalid_arguments" {
+		t.Fatalf("no sources: result = %+v, want invalid_arguments", res)
+	}
+	b := newMCPBuiltins(nil, newMCPProviderClient(), nil, images.Options{}, r.files, r)
+	if res := write(b, `{"path":"/me/n.bin","source":"data:application/octet-stream;base64,AAE="}`); res.IsError {
+		t.Fatalf("data: URL source: result = %+v", res)
+	}
+	if got := fs.content["far_me/n.bin"]; string(got) != "\x00\x01" {
+		t.Fatalf("written = %q, want the decoded bytes", got)
+	}
+	res := write(b, `{"path":"/me/m.bin","source":"blob_x"}`)
+	if !res.IsError || res.Content[0].Text != "invalid_arguments: a chat reference only works inside its chat" {
+		t.Fatalf("chat reference outside a chat: result = %+v", res)
+	}
+}
+
 // imageModelsStub lets every caller use flux for images and edits.
 type imageModelsStub struct{}
 

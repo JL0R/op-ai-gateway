@@ -164,7 +164,7 @@ func newSharedRunEnv(t *testing.T, script func(n int, req inference.Request) pro
 	dir := &chatToolDir{granted: map[string][]routing.McpServer{"usr_a": {e.files}, "usr_b": {e.files}}, selected: map[string][]string{}}
 	g, err := mcpgw.New(mcpgw.Options{
 		Directory: dir, Calls: &hostedCalls{},
-		Builtins: map[string]mcpgw.Builtin{mcpconf.KindFiles: files.New(&fileService{s: e.srv, fs: e.fs})},
+		Builtins: map[string]mcpgw.Builtin{mcpconf.KindFiles: files.New(&fileService{s: e.srv, fs: e.fs}, files.Options{})},
 		Settings: func(routing.McpServer) (int, string) { return 1000, mcpconf.ApprovalAuto },
 	})
 	if err != nil {

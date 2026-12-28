@@ -6,6 +6,7 @@ package files
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/routing"
 	"path"
 	"slices"
@@ -38,6 +40,8 @@ type memFile struct {
 	dir     bool
 	content []byte
 	version string
+	// size, when set, is the size the node reports instead of the content's.
+	size int64
 }
 
 func newMemFS() *memFS { return &memFS{areas: map[string]map[string]*memFile{}} }
@@ -51,6 +55,9 @@ func (m *memFS) area(id string) map[string]*memFile {
 
 func (m *memFS) node(p string, f *memFile) areas.Node {
 	n := areas.Node{Path: p, Type: "file", Size: int64(len(f.content)), VersionID: f.version, MTime: time.Unix(1700000000, 0)}
+	if f.size > 0 {
+		n.Size = f.size
+	}
 	if f.dir {
 		n.Type, n.Size = "dir", 0
 	}
@@ -65,6 +72,14 @@ func (m *memFS) put(areaID, p, content string) string {
 	v := fmt.Sprintf("v%d", m.seq)
 	m.area(areaID)[p] = &memFile{content: []byte(content), version: v}
 	return v
+}
+
+// putSized stores a file whose node reports size, whatever its content.
+func (m *memFS) putSized(areaID, p, content string, size int64) {
+	m.put(areaID, p, content)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.areas[areaID][p].size = size
 }
 
 func (m *memFS) get(areaID, p string) (string, bool) {
@@ -233,7 +248,39 @@ func (b *fakeBackend) FS(context.Context, mcpgw.Principal) FS { return b.fs }
 
 func newEnv(roots ...Root) (*Server, *fakeBackend) {
 	b := &fakeBackend{roots: roots, fs: newMemFS()}
-	return New(b), b
+	return New(b, Options{Files: dataURLs{}}), b
+}
+
+// dataURLs is a resolver of data: URLs only, as the gateway decodes them.
+type dataURLs struct{}
+
+func (dataURLs) Resolve(_ context.Context, _ mcpgw.Principal, ref string, limit int64) (filesrc.File, error) {
+	return filesrc.FromDataURL(ref, limit)
+}
+
+// fakeResolver answers fixed references and records every call.
+type fakeResolver struct {
+	files  map[string]filesrc.File
+	errs   map[string]error
+	calls  []string
+	limits []int64
+	chats  []string
+}
+
+func (r *fakeResolver) Resolve(ctx context.Context, _ mcpgw.Principal, ref string, limit int64) (filesrc.File, error) {
+	r.calls, r.limits, r.chats = append(r.calls, ref), append(r.limits, limit), append(r.chats, mcpgw.ChatIDFrom(ctx))
+	if err, ok := r.errs[ref]; ok {
+		return filesrc.File{}, err
+	}
+	if f, ok := r.files[ref]; ok {
+		return f, nil
+	}
+	return filesrc.FromDataURL(ref, limit)
+}
+
+// dataURL is s as a base64 data: URL.
+func dataURL(s string) string {
+	return "data:application/octet-stream;base64," + base64.StdEncoding.EncodeToString([]byte(s))
 }
 
 func principal() mcpgw.Principal {
@@ -279,11 +326,28 @@ func (r result) wantOK(t *testing.T) result {
 
 var meRoot = Root{Path: "/me", AreaID: "a-me", Writable: true}
 
+// The version rules hold for a write from a source as for one with content.
 func TestWriteToolNeverOverwritesSilently(t *testing.T) {
+	for _, mode := range []string{"content", "source"} {
+		t.Run(mode, func(t *testing.T) { testWriteNeverOverwrites(t, mode) })
+	}
+}
+
+func testWriteNeverOverwrites(t *testing.T, mode string) {
 	s, b := newEnv(meRoot)
+	// with is the arguments of a write of text in the test's mode.
+	with := func(args map[string]any, text string) map[string]any {
+		if mode == "source" {
+			args["source"] = dataURL(text)
+		} else {
+			args["content"] = text
+		}
+		return args
+	}
+
 	v1 := b.fs.put("a-me", "/notes.txt", "original")
 
-	text := invoke(t, s, "write", map[string]any{"path": "/me/notes.txt", "content": "mine"}).wantError(t, "files.exists")
+	text := invoke(t, s, "write", with(map[string]any{"path": "/me/notes.txt"}, "mine")).wantError(t, "files.exists")
 	if !strings.Contains(text, "read") || !strings.Contains(text, "expected_version") {
 		t.Fatalf("error text %q does not tell the model to read first", text)
 	}
@@ -293,7 +357,7 @@ func TestWriteToolNeverOverwritesSilently(t *testing.T) {
 
 	// Someone else wrote meanwhile: the version the model holds is stale.
 	b.fs.put("a-me", "/notes.txt", "theirs")
-	r := invoke(t, s, "write", map[string]any{"path": "/me/notes.txt", "content": "mine", "expected_version": v1}).wantOK(t)
+	r := invoke(t, s, "write", with(map[string]any{"path": "/me/notes.txt", "expected_version": v1}, "mine")).wantOK(t)
 	conflict, _ := r.m["conflict_path"].(string)
 	if !strings.HasPrefix(conflict, "/me/notes (conflict u1 ") {
 		t.Fatalf("conflict_path = %q; want a conflict copy under the root path", conflict)
@@ -310,9 +374,12 @@ func TestWriteToolNeverOverwritesSilently(t *testing.T) {
 
 	// The current version, "*" and a new path all write.
 	v3 := b.fs.put("a-me", "/notes.txt", "v3")
-	invoke(t, s, "write", map[string]any{"path": "/me/notes.txt", "content": "x", "expected_version": v3}).wantOK(t)
-	invoke(t, s, "write", map[string]any{"path": "/me/notes.txt", "content": "y", "expected_version": "*"}).wantOK(t)
-	r = invoke(t, s, "write", map[string]any{"path": "/me/new/dir.txt", "content": "z"}).wantOK(t)
+	invoke(t, s, "write", with(map[string]any{"path": "/me/notes.txt", "expected_version": v3}, "x")).wantOK(t)
+	invoke(t, s, "write", with(map[string]any{"path": "/me/notes.txt", "expected_version": "*"}, "y")).wantOK(t)
+	if got, _ := b.fs.get("a-me", "/notes.txt"); got != "y" {
+		t.Fatalf("file = %q; want the last write's bytes", got)
+	}
+	r = invoke(t, s, "write", with(map[string]any{"path": "/me/new/dir.txt"}, "z")).wantOK(t)
 	if r.m["version"] == "" || r.m["path"] != "/me/new/dir.txt" {
 		t.Fatalf("new file result = %v", r.m)
 	}
@@ -361,15 +428,150 @@ func TestReadCapsAndBinary(t *testing.T) {
 		t.Fatalf("byte window = %v", r.m)
 	}
 
-	b.fs.put("a-me", "/img.bin", "PNG\x00\x01\x02")
-	r = invoke(t, s, "read", map[string]any{"path": "/me/img.bin"}).wantOK(t)
-	if _, has := r.m["content"]; has || r.m["binary"] != true {
-		t.Fatalf("binary read = %v; want no content", r.m)
+	invoke(t, s, "read", map[string]any{"path": "/me/missing.txt"}).wantError(t, "files.not_found")
+}
+
+// A binary file up to 20 MiB comes back as its metadata and the bytes as an
+// embedded resource under its file:// path; a larger one as the metadata and
+// the download path, without the bytes.
+func TestReadBinary(t *testing.T) {
+	s, b := newEnv(meRoot)
+	png := "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+	v := b.fs.put("a-me", "/pics/a b#1.png", png)
+	r := invoke(t, s, "read", map[string]any{"path": "/me/pics/a b#1.png"}).wantOK(t)
+	if len(r.res.Content) != 2 || r.res.Content[0].Type != "text" {
+		t.Fatalf("binary read = %+v; want a text block and a resource", r.res.Content)
 	}
-	if d, _ := r.m["download"].(string); d != "/api/portal/files/content?path=%2Fme%2Fimg.bin" {
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(r.res.Content[0].Text), &meta); err != nil {
+		t.Fatalf("metadata %q is not JSON: %v", r.res.Content[0].Text, err)
+	}
+	want := map[string]any{"path": "/me/pics/a b#1.png", "type": "file", "size": float64(len(png)), "version": v, "binary": true}
+	for k, w := range want {
+		if meta[k] != w {
+			t.Errorf("metadata %s = %v; want %v", k, meta[k], w)
+		}
+	}
+	if _, has := meta["content"]; has {
+		t.Errorf("metadata carries content: %v", meta)
+	}
+	res := r.res.Content[1]
+	if res.Type != "resource" || string(res.Data) != png || res.MimeType != "image/png" ||
+		res.URI != "file:///me/pics/a%20b%231.png" || res.Name != "a b#1.png" {
+		t.Fatalf("resource = %+v; want the bytes as image/png under the escaped file:// path", res)
+	}
+	if mcpgw.FileName(res) != "a b#1.png" {
+		t.Fatalf("FileName = %q; want the base name", mcpgw.FileName(res))
+	}
+
+	// A name that is no clean file name is left out; the type names the file.
+	b.fs.put("a-me", "/x\u202e.bin", "\x00\x01")
+	r = invoke(t, s, "read", map[string]any{"path": "/me/x\u202e.bin"}).wantOK(t)
+	if got := r.res.Content[1]; got.Name != "" || got.MimeType != "application/octet-stream" {
+		t.Fatalf("resource = %+v; want no name and the sniffed type", got)
+	}
+
+	// Over 20 MiB by the node's size: the download answer, no bytes.
+	b.fs.putSized("a-me", "/huge.bin", "PNG\x00\x01\x02", 20<<20+1)
+	r = invoke(t, s, "read", map[string]any{"path": "/me/huge.bin"}).wantOK(t)
+	if len(r.res.Content) != 1 || r.m["binary"] != true || r.m["size"] != float64(20<<20+1) {
+		t.Fatalf("large binary read = %+v; want the metadata alone", r.res.Content)
+	}
+	if _, has := r.m["content"]; has {
+		t.Fatalf("large binary read = %v; want no content", r.m)
+	}
+	if d, _ := r.m["download"].(string); d != "/api/portal/files/content?path=%2Fme%2Fhuge.bin" {
 		t.Fatalf("download = %q", d)
 	}
-	invoke(t, s, "read", map[string]any{"path": "/me/missing.txt"}).wantError(t, "files.not_found")
+	if msg, _ := r.m["message"].(string); !strings.Contains(msg, "too large to read") {
+		t.Fatalf("message = %q; want it to say the file is too large to read", msg)
+	}
+
+	// A stale node size does not let more than 20 MiB through.
+	b.fs.putSized("a-me", "/grown.bin", "\x00"+strings.Repeat("x", 20<<20), 10)
+	r = invoke(t, s, "read", map[string]any{"path": "/me/grown.bin"}).wantOK(t)
+	if len(r.res.Content) != 1 || r.m["download"] == nil {
+		t.Fatalf("grown binary read = %+v; want the download answer", r.res.Content)
+	}
+}
+
+// A write from a source stores the resolved bytes as they are: a data: URL, a
+// chat reference and an area path all go through the resolver, inside the
+// call's chat and bounded by 20 MiB.
+func TestWriteFromSource(t *testing.T) {
+	b := &fakeBackend{roots: []Root{meRoot}, fs: newMemFS()}
+	img := "\x89PNG\r\n\x1a\n\x00binary"
+	fr := &fakeResolver{
+		files: map[string]filesrc.File{"blob_abc": {Data: []byte(img), MimeType: "image/png", Name: "file.png"}},
+		errs: map[string]error{
+			"blob_other": areas.ErrNotFound,
+			"blob_out":   filesrc.ErrNotInChat,
+			"blob_big":   filesrc.ErrTooLarge,
+			"ftp://x":    fmt.Errorf("%w: not a known kind", filesrc.ErrInvalid),
+		},
+	}
+	s := New(b, Options{Files: fr})
+
+	r := invoke(t, s, "write", map[string]any{"path": "/me/data.bin", "source": dataURL("a\x00b")}).wantOK(t)
+	if got, _ := b.fs.get("a-me", "/data.bin"); got != "a\x00b" || r.m["size"] != float64(3) {
+		t.Fatalf("file = %q, result %v; want the data: URL's bytes", got, r.m)
+	}
+	invoke(t, s, "write", map[string]any{"path": "/me/pic.png", "source": "blob_abc"}).wantOK(t)
+	if got, _ := b.fs.get("a-me", "/pic.png"); got != img {
+		t.Fatalf("file = %q; want the chat file's bytes", got)
+	}
+	for i, limit := range fr.limits {
+		if limit != 20<<20 || fr.chats[i] != "chat1" {
+			t.Fatalf("resolve %d: limit %d in chat %q; want 20 MiB inside chat1", i, limit, fr.chats[i])
+		}
+	}
+
+	writes := b.fs.writes
+	for ref, want := range map[string]struct{ code, text string }{
+		"blob_other": {"files.not_found", ""},
+		"blob_out":   {"invalid_arguments", "a chat reference only works inside its chat"},
+		"blob_big":   {"files.too_large", "20971520"},
+		"ftp://x":    {"invalid_arguments", "not a known kind"},
+	} {
+		text := invoke(t, s, "write", map[string]any{"path": "/me/new.bin", "source": ref}).wantError(t, want.code)
+		if !strings.Contains(text, want.text) {
+			t.Errorf("%s: error %q; want it to contain %q", ref, text, want.text)
+		}
+	}
+	if b.fs.writes != writes || len(b.ensured) != 0 {
+		t.Fatalf("refused sources wrote %d times", b.fs.writes-writes)
+	}
+
+	// Without a resolver a source is refused clearly, and content still works.
+	s = New(b, Options{})
+	text := invoke(t, s, "write", map[string]any{"path": "/me/n.bin", "source": "blob_abc"}).wantError(t, "invalid_arguments")
+	if !strings.Contains(text, "source") {
+		t.Fatalf("error %q does not name source", text)
+	}
+	invoke(t, s, "write", map[string]any{"path": "/me/n.txt", "content": "hi"}).wantOK(t)
+}
+
+// write takes exactly one of content and source; an empty content counts.
+func TestWriteNeedsContentOrSource(t *testing.T) {
+	s, b := newEnv(meRoot)
+	for name, args := range map[string]map[string]any{
+		"neither":       {"path": "/me/a.txt"},
+		"both":          {"path": "/me/a.txt", "content": "x", "source": dataURL("y")},
+		"empty content": {"path": "/me/a.txt", "content": "", "source": dataURL("y")},
+		"empty source":  {"path": "/me/a.txt", "content": "x", "source": ""},
+	} {
+		text := invoke(t, s, "write", args).wantError(t, "invalid_arguments")
+		if !strings.Contains(text, "content") || !strings.Contains(text, "source") {
+			t.Errorf("%s: error %q does not name content and source", name, text)
+		}
+	}
+	if b.fs.writes != 0 {
+		t.Fatalf("%d writes; want none", b.fs.writes)
+	}
+	invoke(t, s, "write", map[string]any{"path": "/me/empty.txt", "content": ""}).wantOK(t)
+	if got, ok := b.fs.get("a-me", "/empty.txt"); !ok || got != "" {
+		t.Fatalf("empty content = %q, %v; want an empty file", got, ok)
+	}
 }
 
 func TestSearchCaps(t *testing.T) {

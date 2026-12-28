@@ -168,7 +168,7 @@ func TestResolveAreaPath(t *testing.T) {
 	// A path the caller has no rights on is what the files tools answer: not
 	// found, whether it lies outside every root, in a root without an area, in
 	// the chat root outside a chat, or is simply missing.
-	tools := files.New(fsvc)
+	tools := files.New(fsvc, files.Options{})
 	for _, ref := range []string{"/other/a.bin", "/me/groups/Docs/a.bin", "/chat/a.bin", "/me/missing.bin", "/me", "/me/", "/me/docs"} {
 		_, err := r.Resolve(ctx, fileUser, ref, 1<<20)
 		res := fileCall(t, tools, fileUser, ctx, "read", map[string]any{"path": ref})
@@ -301,7 +301,7 @@ func TestSaveNeverOverwrites(t *testing.T) {
 		}
 	}
 	// The file tools' own refusal for an existing file is the same code.
-	tools := files.New(r.files)
+	tools := files.New(r.files, files.Options{})
 	if res := fileCall(t, tools, fileUser, ctx, "write", map[string]any{"path": "/me/a.png", "content": "x"}); res.ErrorCode != "files.exists" {
 		t.Fatalf("the write tool answers %+v", res)
 	}
@@ -310,7 +310,7 @@ func TestSaveNeverOverwrites(t *testing.T) {
 func TestSaveIntoReadOnlyRoot(t *testing.T) {
 	r, _, fs, _ := saveEnv(saveFilesServer)
 	ctx := context.Background()
-	tools := files.New(r.files)
+	tools := files.New(r.files, files.Options{})
 	for _, ref := range []string{"/shared/x.png", "/other/x.png", "/me", "me/x.png", "/me/../x.png", " /me/x.png"} {
 		_, err := r.Save(ctx, fileUser, mcpconf.SaveToAreaRights, ref, saveFile)
 		res := fileCall(t, tools, fileUser, ctx, "write", map[string]any{"path": ref, "content": "x"})

@@ -990,7 +990,7 @@ func saveToChatEnv(t *testing.T, args, wsSettings, filesApproval string) *chatTo
 		Calls:     e.calls,
 		Builtins: map[string]mcpgw.Builtin{
 			mcpconf.KindWebSearch: e.builtin,
-			mcpconf.KindFiles:     files.New(&fileService{s: e.srv, fs: &fakeAreaFS{}}),
+			mcpconf.KindFiles:     files.New(&fileService{s: e.srv, fs: &fakeAreaFS{}}, files.Options{}),
 		},
 		Settings: func(srv routing.McpServer) (int, string) {
 			if srv.Kind == mcpconf.KindFiles {

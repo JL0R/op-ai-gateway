@@ -1841,10 +1841,30 @@ The tool list is static: it needs no area and no root. The roots, the path rules
   tools only: `ToolApproval` returns `auto` for the read-only tools (`list`, `stat`, `read`, `search`) whatever the
   setting. The approval flow is [§16.3](#163-approval) in the portal chat and [§18](#18-run-tokens-on-mcp-and-approval-for-agents)
   for an agent.
-- **Limits.** `read` returns at most 256 KiB (default 2000 lines); a write or the file an edit works on is at most
-  1 MiB; `list` depth is at most 5 (default 1) and returns at most 1000 nodes; `search` returns 100 results by default
-  (at most 200), opens files up to 1 MiB and reads 32 MiB in total; a matching line is cut at 300 bytes. A binary file
-  (a NUL in the first 8 KiB) is `files.binary`.
+- **Limits.** `read` returns at most 256 KiB of text (default 2000 lines); a write's `content` or the file an edit
+  works on is at most 1 MiB, a write's `source` at most 20 MiB; `list` depth is at most 5 (default 1) and returns at
+  most 1000 nodes; `search` returns 100 results by default (at most 200), opens files up to 1 MiB and reads 32 MiB in
+  total; a matching line is cut at 300 bytes. `edit` of a binary file (a NUL in the first 8 KiB) is `files.binary`.
+- **Binary files.** `read` decides text or binary as before, by a NUL in the first 8 KiB; a text file reads exactly
+  as it did. A binary file of at most 20 MiB (`maxBinaryReadBytes`, the chat blob cap) answers with a text block of
+  its metadata (`path`, `type`, `size`, `version`, `binary: true`) and the file as one embedded `resource` block:
+  the bytes, the sniffed media type (`http.DetectContentType`, normalised by `mcpgw.FileMediaType`), the URI
+  `file://` plus the percent-encoded path (`url.URL{Scheme: "file"}`, so a space or `#` survives) and the base name
+  as `Content.Name` when `mcpgw.ValidFileName` accepts it. The size and version are those of the bytes returned,
+  read once more after the head. In a portal chat and an agent session the chat loop keeps that resource as a file
+  of the chat, read by the model as `[file blob_<id> …]` ([§15](#15-tool-calling-in-the-portal-chat-the-document-format));
+  an external `/mcp` caller receives the bytes inline. A larger file, by the node's size or by what the read finds
+  (a stale size reads at most one byte past the cap), answers with the metadata, the portal's download path and a
+  message that it is too large to read, and no bytes.
+- **Writes from a source.** `write` takes exactly one of `content` (text, an empty string writes an empty file) and
+  `source`; both or neither is `invalid_arguments`. A `source` is a chat file reference (`blob_…`), a file-area path
+  or a base64 `data:` URL, resolved through `files.Options.Files` (`filesrc.Resolver`; the gateway passes in the same
+  `fileSources` the image tools use) as the caller, inside the call's chat, with a 20 MiB limit
+  (`maxSourceWriteBytes`). The resolved bytes are written as they are; the version rules below are those of
+  `content`. A source over the limit is `files.too_large`, a chat reference outside a chat is `invalid_arguments: a
+  chat reference only works inside its chat`, a reference of no known kind `invalid_arguments`, and a path or blob
+  the caller cannot read the files tools' own refusal (`files.not_found`, a blob of another chat included). Without
+  a resolver every `source` is `invalid_arguments`. Approval covers `write` whatever its arguments.
 - **Writes never replace silently.** `write` of an existing file needs the version the model last saw
   (`files.stale` otherwise); a lost race ends as a conflict copy the result names. `edit` replaces one exact string
   (`files.edit_no_match`, `files.edit_ambiguous`); `move` across roots is `files.cross_root`.

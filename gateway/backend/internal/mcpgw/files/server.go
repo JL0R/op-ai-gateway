@@ -16,17 +16,28 @@ import (
 	"errors"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/routing"
 	"strings"
 )
 
 // Server is the built-in file server; it implements mcpgw.Builtin.
-type Server struct{ b Backend }
+type Server struct {
+	b Backend
+	o Options
+}
 
 var _ mcpgw.Builtin = (*Server)(nil)
 
-// New builds the server over b.
-func New(b Backend) *Server { return &Server{b: b} }
+// Options are what the server takes beyond its Backend.
+type Options struct {
+	// Files resolves the source of a write (a chat reference, an area path
+	// or a data: URL) as the caller reads it. Nil refuses every source.
+	Files filesrc.Resolver
+}
+
+// New builds the server over b with o.
+func New(b Backend, o Options) *Server { return &Server{b: b, o: o} }
 
 // Tools is the static tool list: it needs no area and no root.
 func (*Server) Tools(context.Context, mcpgw.Principal, routing.McpServer) ([]mcpgw.Tool, error) {

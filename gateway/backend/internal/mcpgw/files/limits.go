@@ -12,6 +12,13 @@ const (
 	maxWriteBytes = 1 << 20
 	// binarySniffBytes is how much of a file's start is checked for a NUL.
 	binarySniffBytes = 8 << 10
+	// maxBinaryReadBytes caps a binary file a read returns as a resource; a
+	// larger one is answered with its download path. It is the chat blob cap
+	// (portal.DefaultMaxChatBlobBytes), the most a chat keeps of a tool file.
+	maxBinaryReadBytes = 20 << 20
+	// maxSourceWriteBytes caps the file a write takes from a source, again
+	// the chat blob cap.
+	maxSourceWriteBytes = 20 << 20
 
 	defaultReadLines = 2000
 
