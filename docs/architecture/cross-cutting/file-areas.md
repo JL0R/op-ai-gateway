@@ -312,7 +312,16 @@ the store. A subscribe stream ends when its key or its area leaves the grant.
 `files.read_only`, `507` is `files.quota_exceeded`, `413` is `files.too_large`, and everything else that
 means "cannot serve this area right now" (a `401`, a purged area, a timeout, any `5xx`, an unreadable answer,
 a stalled or unreachable server) is `files.storage_unavailable`. A request that makes no progress for 60 s is
-cut. The client dials with the listener's transports and trust model (TLS verified against the system roots
+cut. The one `401` the client waits out is that of an area it just created: the portal only signals the storage
+agent to fetch the transfer document again, so until the agent holds the new grant the listener refuses the area.
+After `EnsureArea` created the area of a root that had none (the panel's first upload or mkdir, the file tools'
+first write), the gateway's file service calls `AwaitArea`, which loads the area's tree (so a success leaves it
+cached) and retries **only the listener's `401`**, with pauses from 50 ms doubling up to 1 s, for up to 5 s
+(both fields of the client options, not settings). The 5 s bound when retries stop, not the whole call: the last
+attempt still runs, and an attempt may wait for the area's load gate or a slow answer. A load that succeeds after a
+refusal also wakes the area's subscription, which was refused the same way, out of its 1 s+ backoff. When the
+retries run out the write fails with the load's own `files.storage_unavailable`. Any other failure (a `5xx`, a timeout) is returned at once, and a root that already
+has its area never waits. The client dials with the listener's transports and trust model (TLS verified against the system roots
 plus the gateway CA bundle for the server's certificate domain, plaintext only over the mesh or loopback), no
 proxy and no redirects.
 
@@ -719,7 +728,8 @@ The paths are what a model, the panel and an agent's `/workspace` all share:
 A project's group areas are **project-wide**: every member reaches them by role, independent of which chats the
 group holds. A reader of a project sees its roots read-only. A root whose area does not exist yet is listed
 anyway (a writable one is created by the first write: `EnsureArea` recomputes the caller's roots for the call, so
-the scope is the caller's own, never taken from the model); a reader's root that has no area yet shows as an empty
+the scope is the caller's own, never taken from the model, and retries the storage server's `401` for up to 5 s
+until it serves the new area, [§5](#5-the-wire-protocol)); a reader's root that has no area yet shows as an empty
 read-only root. **Admins reach no chat or file that was not shared with them**, and a tool call or a panel route
 never resolves an area by an id the model supplies: every path is split against the roots computed for that
 call (`files.Split`, longest root first).
@@ -778,7 +788,7 @@ need the files module (`409 storage.module_disabled` or `files.module_disabled`)
 | `GET .../snapshots?root=`, `GET .../versions?path=` | the retained states of a root and the retained versions of a file |
 
 A change in a root the caller may not write is `403 files.read_only` before anything else is read; the first write
-into a root without an area creates it. The content response is always `nosniff` with `Content-Security-Policy:
+into a root without an area creates it and waits until the storage server serves it. The content response is always `nosniff` with `Content-Security-Policy:
 sandbox`; it is shown **inline** only for sniffed `text/plain` and for images that are not SVG (and never for a
 name ending `.svg` or a head containing `<svg`, which the sniffer reports as text), and everything else, HTML and
 XML included, is an attachment. The panel lists the tree lazily, drags files in, edits a text file (the editor

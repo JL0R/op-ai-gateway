@@ -357,3 +357,78 @@ func TestSplitPathResolvesAgainstTheUsersRoots(t *testing.T) {
 		t.Fatalf("module off = %v, want files.module_disabled", err)
 	}
 }
+
+// grantingAreaFS is fakeAreaFS behind a storage server that serves an area
+// only once AwaitArea waited for its grant: a write into an area nobody
+// waited for is files.storage_unavailable, as on a real first write.
+type grantingAreaFS struct {
+	*fakeAreaFS
+	awaitErr error // what AwaitArea returns; nil grants the area
+	awaited  []string
+	waiters  []portal.AreaCaller
+}
+
+func (g *grantingAreaFS) AwaitArea(ctx context.Context, areaID string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c, _ := ctx.Value(areaCallerKey{}).(portal.AreaCaller)
+	g.waiters = append(g.waiters, c)
+	if g.awaitErr != nil {
+		return g.awaitErr
+	}
+	g.awaited = append(g.awaited, areaID)
+	return nil
+}
+
+func (g *grantingAreaFS) Write(ctx context.Context, areaID, p string, r io.Reader, o areas.WriteOptions) (areas.WriteResult, error) {
+	g.mu.Lock()
+	served := slices.Contains(g.awaited, areaID)
+	g.mu.Unlock()
+	if !served {
+		return areas.WriteResult{}, areas.ErrUnavailable
+	}
+	return g.fakeAreaFS.Write(ctx, areaID, p, r, o)
+}
+
+// The file tools' first write into a root without an area waits until the
+// storage server serves the new area, as the caller; a root that already has
+// its area does not wait.
+func TestFirstWriteWaitsForTheAreasGrant(t *testing.T) {
+	fp := &filePortal{}
+	fs := &grantingAreaFS{fakeAreaFS: &fakeAreaFS{}}
+	srv := files.New(&fileService{s: &Server{Portal: fp}, fs: fs})
+	for _, name := range []string{"a.txt", "b.txt"} {
+		res := fileCall(t, srv, fileUser, context.Background(), "write", map[string]any{"path": "/me/" + name, "content": "hello"})
+		if res.IsError {
+			t.Fatalf("write /me/%s: %+v", name, res)
+		}
+	}
+	if !slices.Equal(fs.awaited, []string{"far_me"}) {
+		t.Fatalf("waited for %v, want once for far_me", fs.awaited)
+	}
+	if len(fs.waiters) != 1 || fs.waiters[0] != (portal.AreaCaller{UserID: "usr_dev"}) {
+		t.Fatalf("waited as %+v, want the calling user", fs.waiters)
+	}
+}
+
+// A new area the storage server never serves within the wait is the
+// operation's own files.storage_unavailable, with nothing written.
+func TestFirstWriteFailsWhenTheAreaIsNeverServed(t *testing.T) {
+	fp := &filePortal{}
+	fs := &grantingAreaFS{fakeAreaFS: &fakeAreaFS{}, awaitErr: areas.ErrUnavailable}
+	srv := files.New(&fileService{s: &Server{Portal: fp}, fs: fs})
+	res := fileCall(t, srv, fileUser, context.Background(), "write", map[string]any{"path": "/me/a.txt", "content": "hello"})
+	if !res.IsError || res.ErrorCode != "files.storage_unavailable" || len(fs.written) != 0 {
+		t.Fatalf("write = %+v, stored %v; want files.storage_unavailable and nothing stored", res, fs.written)
+	}
+}
+
+// An FS without the wait (none of the test fakes above) is used as before.
+func TestEnsureAreaWithoutAwaiterDoesNotWait(t *testing.T) {
+	fp := &filePortal{}
+	f := &fileService{s: &Server{Portal: fp}}
+	id, err := f.EnsureArea(context.Background(), fileUser, "", files.Root{Path: "/me", Writable: true})
+	if err != nil || id != "far_me" {
+		t.Fatalf("EnsureArea = %q, %v", id, err)
+	}
+}

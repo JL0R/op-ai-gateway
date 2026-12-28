@@ -1666,7 +1666,8 @@ The tool list is static: it needs no area and no root. The roots, the path rules
   caller put into each operation, so the per-call caller check of [File Areas §6](file-areas.md#6-compare-and-swap-and-conflict-copies)
   applies; the model never sees an area id and a path outside every root is `files.not_found`. A root without an area
   reads as empty and the first write creates the area (`EnsureArea` re-derives the scope from the caller, never from
-  the model). A principal without a user, such as the service key, has no roots.
+  the model, and retries the storage server's `401` for up to 5 s until it serves the new area,
+  [File Areas §5](file-areas.md#5-the-wire-protocol)). A principal without a user, such as the service key, has no roots.
 - **Which roots.** The portal chat loop passes the chat id (`mcpgw.WithChatID`), so the roots are the chat's own
   (`/me`, `/me/groups/*`, `/chat`, and in a file project chat `/project/<P>`, `/project/<P>/chat` and
   `/project/<P>/groups/<G>`). A call with no chat id, from an external `/mcp` client or an agent session under its run

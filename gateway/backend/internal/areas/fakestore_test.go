@@ -55,6 +55,11 @@ type fakeStore struct {
 	failReads bool
 	// failReadStatus is the status failReads answers with (503 when 0).
 	failReadStatus int
+	// ungranted answers this many next requests 401 area.unauthorized,
+	// like a storage agent that has not fetched the area's grant yet (a
+	// negative count: every request); denied counts those answers.
+	ungranted int
+	denied    int
 
 	requests     int
 	missingCalls int
@@ -249,9 +254,16 @@ func (f *fakeStore) route(write bool, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.requests++
+		deny := f.ungranted != 0
+		if deny {
+			f.denied++
+			if f.ungranted > 0 {
+				f.ungranted--
+			}
+		}
 		f.mu.Unlock()
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if r.PathValue("area") != f.areaID || (tok != f.secret && tok != f.roSecret) {
+		if deny || r.PathValue("area") != f.areaID || (tok != f.secret && tok != f.roSecret) {
 			fError(w, http.StatusUnauthorized, "area.unauthorized")
 			return
 		}
@@ -727,6 +739,21 @@ func (f *fakeStore) failJournalReadsWith(status int) {
 	f.mu.Lock()
 	f.failReads, f.failReadStatus = status != 0, status
 	f.mu.Unlock()
+}
+
+// withholdGrant answers the next n requests 401 area.unauthorized (n < 0:
+// every request until called again).
+func (f *fakeStore) withholdGrant(n int) {
+	f.mu.Lock()
+	f.ungranted = n
+	f.mu.Unlock()
+}
+
+// deniedCount is the number of requests answered 401 by withholdGrant.
+func (f *fakeStore) deniedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.denied
 }
 
 func (f *fakeStore) streamCount() int {

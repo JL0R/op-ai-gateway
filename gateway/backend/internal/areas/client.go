@@ -103,6 +103,10 @@ type Options struct {
 	ChunkCacheBytes int64
 	// UploadParallel is the number of batch uploads in flight (default 4).
 	UploadParallel int
+	// AwaitBudget bounds how long AwaitArea waits for a storage server to
+	// serve a just-created area (default 5s); AwaitPause is its first pause
+	// between attempts, doubled after each up to a second (default 50ms).
+	AwaitBudget, AwaitPause time.Duration
 }
 
 // Client reads and writes file areas. It is safe for concurrent use.
@@ -137,6 +141,12 @@ func New(o Options) *Client {
 	}
 	if o.UploadParallel <= 0 {
 		o.UploadParallel = 4
+	}
+	if o.AwaitBudget <= 0 {
+		o.AwaitBudget = 5 * time.Second
+	}
+	if o.AwaitPause <= 0 {
+		o.AwaitPause = 50 * time.Millisecond
 	}
 	c := &Client{o: o, chunks: newChunkCache(o.ChunkCacheBytes), states: map[string]*areaState{}, stop: make(chan struct{})}
 	c.wg.Add(1)
