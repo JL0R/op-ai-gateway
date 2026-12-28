@@ -55,6 +55,18 @@ type Tool struct {
 	Description string
 	InputSchema json.RawMessage
 	ReadOnly    bool
+	// Hints, when set, adds the destructive and idempotent hints to the
+	// tool's MCP annotations. A tool without Hints keeps the annotations it
+	// had: readOnlyHint for a ReadOnly tool, none otherwise.
+	Hints *ToolHints
+}
+
+// ToolHints are the MCP annotations of a tool that may write: Destructive
+// (destructiveHint) tells whether a call may change or delete what exists,
+// Idempotent (idempotentHint) whether repeating a call has no further effect.
+type ToolHints struct {
+	Destructive bool
+	Idempotent  bool
 }
 
 // Content is one block of a tool result. Type is "text", "image", "audio",
@@ -69,6 +81,10 @@ type Content struct {
 	Data     []byte
 	MimeType string
 	URI      string
+	// Name is the file name a built-in knows for binary content (web_fetch:
+	// the Content-Disposition name). It never goes on the wire; FileName
+	// prefers it when it is a clean name (ValidFileName).
+	Name string
 }
 
 // Result is a tool's answer. ErrorCode names the failure of a tool error

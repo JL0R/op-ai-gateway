@@ -831,18 +831,35 @@ func TestReadOnlyAnnotationOnlyWhenSet(t *testing.T) {
 	e := newTestEnv(t, nil)
 	ro := tool("ro")
 	ro.ReadOnly = true
-	e.builtin.tools = map[string][]Tool{"": {ro, tool("rw")}}
+	saves := tool("saves")
+	saves.Hints = &ToolHints{Destructive: false, Idempotent: false}
+	idem := tool("idem")
+	idem.Hints = &ToolHints{Destructive: true, Idempotent: true}
+	e.builtin.tools = map[string][]Tool{"": {ro, tool("rw"), saves, idem}}
 	e.dir.set("tokA", server("srv_ws", "ws"))
 	cs := e.connect(t, "tokA", "/mcp", protoModern, nil, nil)
 	res, err := cs.ListTools(context.Background(), nil)
-	if err != nil || len(res.Tools) != 2 {
-		t.Fatalf("tools/list = %+v, %v; want 2 tools", res, err)
+	if err != nil || len(res.Tools) != 4 {
+		t.Fatalf("tools/list = %+v, %v; want 4 tools", res, err)
 	}
-	if a := res.Tools[0].Annotations; res.Tools[0].Name != "ws_ro" || a == nil || !a.ReadOnlyHint {
-		t.Fatalf("ws_ro annotations = %+v; want readOnlyHint", a)
+	wire := map[string]string{}
+	for _, tl := range res.Tools {
+		raw, err := json.Marshal(tl.Annotations)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire[tl.Name] = string(raw)
 	}
-	if a := res.Tools[1].Annotations; res.Tools[1].Name != "ws_rw" || a != nil {
-		t.Fatalf("ws_rw annotations = %+v; want none", a)
+	// A tool without Hints keeps exactly its former annotations.
+	for name, want := range map[string]string{
+		"ws_ro":    `{"idempotentHint":false,"readOnlyHint":true}`,
+		"ws_rw":    `null`,
+		"ws_saves": `{"destructiveHint":false,"idempotentHint":false,"readOnlyHint":false}`,
+		"ws_idem":  `{"destructiveHint":true,"idempotentHint":true,"readOnlyHint":false}`,
+	} {
+		if wire[name] != want {
+			t.Errorf("%s annotations = %s; want %s", name, wire[name], want)
+		}
 	}
 }
 
@@ -985,6 +1002,56 @@ func TestAgentBinaryResultsBecomeReferences(t *testing.T) {
 	}
 	if ac, ok := res.Content[6].(*mcp.AudioContent); !ok || len(ac.Data) != 0 {
 		t.Fatalf("block 6 = %#v; want the empty audio as it came", res.Content[6])
+	}
+}
+
+// A built-in's Content.Name has no wire form, yet the kept file is named by
+// it: the tool handler hands the names to keepFiles, which sees only the wire
+// result. The wire block itself carries nothing new.
+func TestKeptFileCarriesTheBuiltinsName(t *testing.T) {
+	var mu sync.Mutex
+	var names []string
+	e := newTestEnv(t, func(o *Options) {
+		o.KeepFile = func(_ context.Context, _ Principal, _ string, c Content) (Content, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			names = append(names, c.Name+"|"+FileName(c))
+			return Content{Type: "text", Text: "[kept]"}, nil
+		}
+	})
+	agent := userToken("tokRun", "u1")
+	agent.AgentSessionID = "ags_1"
+	e.principals["tokRun"] = Principal{Token: agent, Bearer: "secret-run"}
+	e.chats = map[string]string{"tokRun": "chat_1", "tokA": "chat_1"}
+	e.dir.set("tokRun", server("srv_f", "f"))
+	e.dir.set("tokA", server("srv_f", "f"))
+	e.builtin.results = map[string]func() (Result, error){"x": func() (Result, error) {
+		return Result{Content: []Content{
+			{Type: "resource", URI: "https://x.test/download?id=5", MimeType: "application/pdf", Data: []byte("%PDF-"), Name: "report.pdf"},
+			{Type: "resource", URI: "https://x.test/plain.pdf", MimeType: "application/pdf", Data: []byte("%PDF-")},
+		}}, nil
+	}}
+	cs := e.connect(t, "tokRun", "/mcp", protoModern, nil, nil)
+	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "f_x", Arguments: map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	got := slices.Clone(names)
+	mu.Unlock()
+	if want := []string{"report.pdf|report.pdf", "|plain.pdf"}; !slices.Equal(got, want) {
+		t.Fatalf("kept names %q, want %q", got, want)
+	}
+	// Outside the agent's chat the bytes go out as they are, without the name.
+	res, err := e.connect(t, "tokA", "/mcp", protoModern, nil, nil).CallTool(context.Background(), &mcp.CallToolParams{Name: "f_x", Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(res.Content[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "report.pdf") {
+		t.Errorf("the name reached the wire: %s", raw)
 	}
 }
 

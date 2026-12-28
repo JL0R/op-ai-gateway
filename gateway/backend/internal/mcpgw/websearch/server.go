@@ -78,7 +78,11 @@ func (s *Server) Tools(_ context.Context, _ mcpgw.Principal, _ routing.McpServer
 		Title:       "Web fetch",
 		Description: webFetchDescription,
 		InputSchema: json.RawMessage(webFetchSchema),
-		ReadOnly:    true,
+		// Not read-only: save_to writes into the file area, and a plain /mcp
+		// caller gets no approval from the gateway, so the hint is all its
+		// client goes by. A save never overwrites (not destructive), and a
+		// repeated one writes again or is refused (not idempotent).
+		Hints: &mcpgw.ToolHints{Destructive: false, Idempotent: false},
 	}}, nil
 }
 

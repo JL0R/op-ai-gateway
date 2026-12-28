@@ -177,8 +177,9 @@ func (s *Server) callFetch(ctx context.Context, p mcpgw.Principal, srv routing.M
 // binaryResult is the answer for a file that is not text: a text block of
 // "key: value" lines (url, content_type, bytes, the Content-Disposition name
 // when there is one, and saveLine) and the file itself as an embedded resource
-// under the final URL. The chat loop keeps such a resource as a file of the
-// chat; an /mcp caller receives the bytes. An empty body has no resource.
+// under the final URL, named (Content.Name) by the Content-Disposition name.
+// The chat loop keeps such a resource as a file of the chat under that name;
+// an /mcp caller receives the bytes. An empty body has no resource.
 func binaryResult(doc fetchedDoc, saveLine string) mcpgw.Result {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "url: %s\ncontent_type: %s\nbytes: %d", doc.finalURL, doc.mediaType, len(doc.body))
@@ -190,7 +191,7 @@ func binaryResult(doc fetchedDoc, saveLine string) mcpgw.Result {
 	}
 	content := []mcpgw.Content{{Type: "text", Text: sb.String()}}
 	if len(doc.body) > 0 {
-		content = append(content, mcpgw.Content{Type: "resource", Data: doc.body, MimeType: doc.mediaType, URI: doc.finalURL})
+		content = append(content, mcpgw.Content{Type: "resource", Data: doc.body, MimeType: doc.mediaType, URI: doc.finalURL, Name: doc.name})
 	}
 	return mcpgw.Result{Content: content}
 }
@@ -323,10 +324,10 @@ func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, targe
 	return doc, nil
 }
 
-// dispositionName is the file name a Content-Disposition header gives
-// (filename, or filename* decoded), cut to its base name; "" when there is
-// none or it is no clean name (empty, . or .., longer than 255 bytes, or
-// carrying a control character or a quote).
+// dispositionName is the file name a Content-Disposition header gives, cut to
+// its base name: filename* (decoded) when it is present and decodes, else
+// filename, as RFC 6266 has it (mime.ParseMediaType lets filename* win); ""
+// when there is none or it is no clean name (mcpgw.ValidFileName).
 func dispositionName(header string) string {
 	_, params, err := mime.ParseMediaType(header)
 	if err != nil {
@@ -334,13 +335,8 @@ func dispositionName(header string) string {
 	}
 	name := params["filename"]
 	name = name[strings.LastIndexAny(name, `/\`)+1:]
-	if name == "" || name == "." || name == ".." || len(name) > 255 || !utf8.ValidString(name) {
+	if !mcpgw.ValidFileName(name) {
 		return ""
-	}
-	for _, r := range name {
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == '"' {
-			return ""
-		}
 	}
 	return name
 }

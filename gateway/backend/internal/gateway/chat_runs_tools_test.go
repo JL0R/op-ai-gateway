@@ -952,6 +952,25 @@ func TestStoredToolResultKeepsBinaryAsFile(t *testing.T) {
 	}
 }
 
+// A chat keeps a built-in's file under the name it gives (web_fetch: the
+// Content-Disposition name) rather than the URI's last segment; an unclean
+// name falls back to the URI.
+func TestStoredToolResultPrefersTheContentName(t *testing.T) {
+	res := storedToolResult("c1", mcpgw.Result{Content: []mcpgw.Content{
+		{Type: "resource", Data: []byte("%PDF-"), MimeType: "application/pdf", URI: "https://x/download?id=5", Name: "report.pdf"},
+		{Type: "resource", Data: []byte("%PDF-"), MimeType: "application/pdf", URI: "https://x/r.pdf", Name: "inv\u202efdp.exe"},
+	}})
+	var parts []struct {
+		File struct{ Name string } `json:"file"`
+	}
+	if err := json.Unmarshal(res.Content, &parts); err != nil || len(parts) != 2 {
+		t.Fatalf("parts = %s (%v)", res.Content, err)
+	}
+	if parts[0].File.Name != "report.pdf" || parts[1].File.Name != "r.pdf" {
+		t.Fatalf("names = %q, %q; want report.pdf, r.pdf", parts[0].File.Name, parts[1].File.Name)
+	}
+}
+
 // saveToChatEnv is a chat whose model calls ws_web_search once with args: ws
 // is a web search server with the stored settings wsSettings, files a files
 // server whose write tools need filesApproval.

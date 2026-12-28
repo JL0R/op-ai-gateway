@@ -15,8 +15,9 @@ import (
 // Options.KeepFile and rewrites res in place (see KeepFileFunc). It runs on
 // the wire result, so a built-in's answer and an aggregated container server's
 // are treated alike. Outside an agent session's chat, or without KeepFile, res
-// is left alone.
-func (g *Gateway) keepFiles(ctx context.Context, p Principal, res mcp.Result) {
+// is left alone. names are the built-in's names of the blocks (callState):
+// a named block is kept under its Name, as FileName prefers it.
+func (g *Gateway) keepFiles(ctx context.Context, p Principal, res mcp.Result, names map[mcp.Content]string) {
 	out, ok := res.(*mcp.CallToolResult)
 	chatID := ChatIDFrom(ctx)
 	if !ok || out == nil || g.o.KeepFile == nil || p.Token.AgentSessionID == "" || chatID == "" {
@@ -29,6 +30,7 @@ func (g *Gateway) keepFiles(ctx context.Context, p Principal, res mcp.Result) {
 			kept = append(kept, block)
 			continue
 		}
+		c.Name = names[block]
 		line, err := g.o.KeepFile(ctx, p, chatID, c)
 		if err != nil {
 			level := slog.LevelWarn

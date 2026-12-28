@@ -361,7 +361,13 @@ func TestWebFetchContentTypes(t *testing.T) {
 				t.Errorf("%s: text = %q, want suffix %q", disp, text, want)
 			}
 			if len(res.Content) != 2 || res.Content[1].URI != ts.URL+"/download" {
-				t.Errorf("%s: the resource URI is not the final URL: %+v", disp, res.Content)
+				t.Fatalf("%s: the resource URI is not the final URL: %+v", disp, res.Content)
+			}
+			if wantName := strings.TrimPrefix(want, "\nname: "); res.Content[1].Name != wantName {
+				t.Errorf("%s: resource name = %q, want %q", disp, res.Content[1].Name, wantName)
+			}
+			if wantFile := strings.TrimPrefix(want, "\nname: "); want != "" && mcpgw.FileName(res.Content[1]) != wantFile {
+				t.Errorf("%s: chat file name = %q, want %q", disp, mcpgw.FileName(res.Content[1]), wantFile)
 			}
 		}
 	})
@@ -484,8 +490,16 @@ func TestWebFetchResultHead(t *testing.T) {
 
 func TestWebFetchListedAndDescribed(t *testing.T) {
 	tools, err := New(Options{}).Tools(context.Background(), mcpgw.Principal{}, routing.McpServer{})
-	if err != nil || len(tools) != 2 || tools[1].Name != "web_fetch" || !tools[1].ReadOnly {
+	if err != nil || len(tools) != 2 || tools[1].Name != "web_fetch" {
 		t.Fatalf("tools = %+v, %v", tools, err)
+	}
+	// save_to writes, so web_fetch is not read-only; a save never overwrites
+	// (not destructive) and a repeated one writes again (not idempotent).
+	if h := tools[1].Hints; tools[1].ReadOnly || h == nil || h.Destructive || h.Idempotent {
+		t.Errorf("web_fetch hints = read-only %v, %+v; want not read-only, not destructive, not idempotent", tools[1].ReadOnly, h)
+	}
+	if !tools[0].ReadOnly || tools[0].Hints != nil {
+		t.Errorf("web_search = read-only %v, hints %+v; want read-only, no hints", tools[0].ReadOnly, tools[0].Hints)
 	}
 	if !strings.Contains(tools[1].Description, "untrusted") {
 		t.Errorf("the description does not call the content untrusted: %q", tools[1].Description)
@@ -758,5 +772,27 @@ func TestWebFetchBinaryStaysWithinFetchMaxBytes(t *testing.T) {
 	}
 	if len(saver.calls) != 0 {
 		t.Errorf("an oversized file was saved")
+	}
+}
+
+func TestDispositionName(t *testing.T) {
+	long := strings.Repeat("a", 252) + ".pdf"
+	for header, want := range map[string]string{
+		`attachment; filename="report.pdf"`:                                       "report.pdf",
+		`attachment; filename="` + long + `"`:                                     "",
+		`attachment; filename="` + long[4:] + `"`:                                 long[4:],
+		"attachment; filename=\"\xff\xfe.pdf\"":                                   "",
+		`attachment; filename="plain.pdf"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf`: "résumé.pdf",
+		`attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf; filename="plain.pdf"`: "résumé.pdf",
+		`attachment; filename="plain.pdf"; filename*=UTF-8''%FF.pdf`:              "",
+		`attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe`:                    "",
+		`attachment; filename*=UTF-8''a%E2%80%8Bb.pdf`:                            "",
+		`attachment; filename*=UTF-8''a%E2%80%A8b.pdf`:                            "",
+		`attachment; filename*=UTF-8''a%C2%85b.pdf`:                               "",
+		`attachment; filename="dir\\sub\\x.pdf"`:                                  "x.pdf",
+	} {
+		if got := dispositionName(header); got != want {
+			t.Errorf("dispositionName(%q) = %q, want %q", header, got, want)
+		}
 	}
 }

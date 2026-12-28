@@ -457,16 +457,22 @@ Fetches one page and returns its main content as text, or any other type as a fi
 - **Result:** for a text kind, one text block `URL: <final url>`, `Title: <title>`, a blank line,
   then the page. The title is the `<title>` of an HTML page and empty otherwise. For a binary type,
   one text block of lines `url: <final url>`, `content_type: <type>`, `bytes: <n>` (and `name:
-  <file name>` when a `Content-Disposition` header names one: `filename` or the decoded `filename*`,
-  cut to its base name and dropped when it is empty, `.`/`..`, over 255 bytes or carries a control
-  character or a quote), followed by an embedded `resource` block with the bytes, the type and the
-  final URL as its URI. The type is the response's media type without parameters, lower-case
+  <file name>` when a `Content-Disposition` header names one: the decoded `filename*` when present
+  (RFC 6266), else `filename`, cut to its base name and dropped unless `mcpgw.ValidFileName` accepts it),
+  followed by an embedded `resource` block with the bytes, the type and the final URL as its URI. The
+  block's `Name` (no wire form) is that file name, so the chat and an agent session keep a
+  `/download?id=5` answered with `filename="report.pdf"` as `report.pdf`; without one the URI names it. The type is the response's media type without parameters, lower-case
   (`mcpgw.FileMediaType`; sniffed when the header is missing). An empty body has no resource block.
   The resource is what every caller receives: the portal chat keeps it as a file of the chat and
   gives the model a reference ([§15](#15-tool-calling-in-the-portal-chat-the-document-format)), an
   agent session in a chat gets the same ([§18](#18-run-tokens-on-mcp-and-approval-for-agents)), and
   an `/mcp` caller without a chat receives the bytes inline. Hosted web search (`open_page`, Codex
   standalone search) passes on the text blocks only, so its model sees the lines, never the bytes.
+- **Annotations.** `web_fetch` is not marked read-only, since `save_to` writes into the file area and a
+  plain `/mcp` caller gets no approval from the gateway, so the hint is all its client goes by. It
+  carries `destructiveHint: false` (a save never overwrites) and `idempotentHint: false` (a repeated
+  save writes again or is refused), through `mcpgw.Tool.Hints`; a tool without `Hints` keeps its
+  annotations as before (`readOnlyHint: true` for a read-only one such as `web_search`, none otherwise).
 - **`save_to`** saves the raw body as downloaded (for a text kind the body, not the extracted text,
   which the result keeps) through `Options.Saver` (`filesrc.Saver`, the gateway's `fileSources`),
   under the instance's `save_to` policy (`mcpconf.SaveToOf`, [§5](#server-instances-and-who-manages-them))
@@ -1193,8 +1199,12 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   an image never reaches the model either. A textual embedded resource becomes text. Binary MCP
   content (`audio`, and a `resource` with bytes) becomes a **`file` part**
   `{"type":"file","file":{"url","name","mime_type","size"}}` (`url` a data url until the checkpoint,
-  `name` from `mcpgw.FileName`: the URI's last path segment, else `file` plus the media type's
-  extension), and the same checkpoint moves its bytes into `chat_blobs` under its own media type and
+  `name` from `mcpgw.FileName`: the content's own `Name` (a built-in's name for the file, which has no
+  wire form; `web_fetch` sets the `Content-Disposition` name), else the URI's last path segment, else
+  `file` plus the media type's extension; a name counts only when `mcpgw.ValidFileName` accepts it:
+  valid UTF-8 of at most 255 bytes, not `.` or `..`, without `/`, `\`, `"`, C0/C1 controls, DEL,
+  format characters (Unicode Cf: bidi overrides and isolates, LRM/RLM, zero-width) or U+2028/U+2029),
+  and the same checkpoint moves its bytes into `chat_blobs` under its own media type and
   rewrites the `url` to the blob. A file over the per-blob cap (or of a malformed type, or a foreign
   blob) becomes the note `[file omitted: too large]` (or an `unsupported`/`unavailable` variant), so a
   result still never fails a commit. Transcripts written before this carry the old text notes
@@ -1668,7 +1678,8 @@ An agent reaches `/mcp` with its **run token** (`opagt_…`, [Agent Workloads §
   (`mcpgw.Options.KeepFile`, applied in the `tools/call` middleware after the call returns, so a built-in's
   answer and an aggregated container server's are treated alike). `KeepFile` (`Server.keepAgentToolFile`) stores
   each block with `portal.KeepToolFile`, which needs the write access posting a message needs, vets the media
-  type like a `file` part's (normalised by `mcpgw.FileMediaType`, named by `mcpgw.FileName`), seals the bytes
+  type like a `file` part's (normalised by `mcpgw.FileMediaType`, named by `mcpgw.FileName`; a built-in's
+  `Content.Name`, which the wire result lacks, reaches it from the tool handler through the call state), seals the bytes
   and enforces the per-blob cap. `audio` and a `resource` with bytes are replaced by the reference line
   `[file blob_<id> "<name>" <mime> <n> bytes]`, the form a later tool call can name the file by; an `image`
   stays inline (agent models view images) and gets the line after it. Over the cap, audio and a resource

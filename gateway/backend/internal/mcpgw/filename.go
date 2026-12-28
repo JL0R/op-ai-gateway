@@ -8,21 +8,29 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // FileName is the name a binary content part is kept under when a chat stores
-// it as a file: the last path segment of its URI when that is a clean base name,
-// else "file" plus the first extension the media type maps to, else "file".
-// MCP content carries no name of its own, so the URI is the only hint; anything
-// that could act as a path ("..", separators, control characters) is not used.
+// it as a file: its Name when that is a clean base name (ValidFileName), else
+// the last path segment of its URI when that is one, else "file" plus the
+// first extension the media type maps to, else "file". MCP content carries no
+// name of its own on the wire, so for any server but a built-in that sets Name
+// the URI is the only hint; anything that could act as a path ("..",
+// separators, control characters) or disguise one (bidi and other format
+// characters) is not used.
 func FileName(c Content) string {
+	if ValidFileName(c.Name) {
+		return c.Name
+	}
 	if c.URI != "" {
 		p := c.URI
 		if u, err := url.Parse(c.URI); err == nil && u.Path != "" {
 			p = u.Path
 		}
 		base := path.Base(strings.TrimRight(p, "/"))
-		if cleanBaseName(base) {
+		if ValidFileName(base) {
 			return base
 		}
 	}
@@ -48,12 +56,20 @@ func FileMediaType(raw string) string {
 	return mt
 }
 
-func cleanBaseName(name string) bool {
-	if name == "" || name == "." || name == ".." || name == "/" || len(name) > 255 {
+// ValidFileName reports a name that is safe to keep and show as a file's base
+// name: valid UTF-8 of 1 to 255 bytes, not "." or "..", and without a path
+// separator (/ or \), a double quote (the reference line quotes the name), a
+// C0 or C1 control character, DEL, a Unicode format character (category Cf:
+// bidi overrides and isolates, LRM/RLM, zero-width characters, ...) or a line
+// or paragraph separator (U+2028, U+2029).
+func ValidFileName(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > 255 || !utf8.ValidString(name) {
 		return false
 	}
 	for _, r := range name {
-		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' || r == '"' {
+		switch {
+		case r < 0x20, r >= 0x7f && r <= 0x9f, r == '/', r == '\\', r == '"',
+			r == '\u2028', r == '\u2029', unicode.Is(unicode.Cf, r):
 			return false
 		}
 	}

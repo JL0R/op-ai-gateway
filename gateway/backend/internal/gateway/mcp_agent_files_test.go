@@ -89,6 +89,23 @@ func TestAgentBinaryResultBecomesReference(t *testing.T) {
 	}
 }
 
+// A built-in's name for a file (web_fetch: the Content-Disposition name) names
+// the agent's kept file, though the URI says otherwise and the name has no
+// wire form.
+func TestAgentKeptFileTakesTheBuiltinsName(t *testing.T) {
+	x := newApprovalEnv(t, nil, nil)
+	x.tool.result.Store(&mcpgw.Result{Content: []mcpgw.Content{
+		{Type: "resource", URI: "https://x.test/download?id=5", MimeType: "application/pdf", Data: []byte("%PDF-"), Name: "report.pdf"},
+	}})
+	content := mcpResultContent(t, waitCall(t, x.call(context.Background(), x.runToken, "auto_x")))
+	if len(content) != 1 {
+		t.Fatalf("content = %+v; want one line", content)
+	}
+	if m := fileRefLinePattern.FindStringSubmatch(content[0].Text); m == nil || m[2] != "report.pdf" {
+		t.Fatalf("line = %q; want the file named report.pdf", content[0].Text)
+	}
+}
+
 func TestAgentImageResultStaysInlineWithReference(t *testing.T) {
 	x := newApprovalEnv(t, nil, nil)
 	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n'}
