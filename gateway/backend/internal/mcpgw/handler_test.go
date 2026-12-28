@@ -1040,3 +1040,29 @@ func TestKeepFileFailureLeavesContentInline(t *testing.T) {
 		t.Fatalf("the failed keep was not logged: %s", e.logs.String())
 	}
 }
+
+// A keep refused by the chat's access (a reader-only member's session) is
+// expected: logged at debug, not warn. Any other failure stays a warning.
+func TestRefusedKeepLogsAtDebug(t *testing.T) {
+	k := &keptFiles{reply: map[string]func() (Content, error){
+		"audio":    func() (Content, error) { return Content{}, fmt.Errorf("%w: reader", ErrKeepRefused) },
+		"resource": func() (Content, error) { return Content{}, errors.New("store down") },
+	}}
+	e := newKeepEnv(t, k)
+	cs := e.connect(t, "tokRun", "/mcp", protoModern, nil, nil)
+	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "f_x", Arguments: map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	var refused, failed string
+	for line := range strings.SplitSeq(e.logs.String(), "\n") {
+		switch {
+		case strings.Contains(line, "mcp.keep_file_failed") && strings.Contains(line, "type=audio"):
+			refused = line
+		case strings.Contains(line, "mcp.keep_file_failed") && strings.Contains(line, "type=resource"):
+			failed = line
+		}
+	}
+	if !strings.Contains(refused, "level=DEBUG") || !strings.Contains(failed, "level=WARN") {
+		t.Fatalf("refused = %q, failed = %q; want DEBUG and WARN", refused, failed)
+	}
+}

@@ -1600,8 +1600,9 @@ An agent reaches `/mcp` with its **run token** (`opagt_…`, [Agent Workloads §
   `[file blob_<id> "<name>" <mime> <n> bytes]`, the form a later tool call can name the file by; an `image`
   stays inline (agent models view images) and gets the line after it. Over the cap, audio and a resource
   become `[file omitted: too large]` and an image keeps no line. Text, a textual resource, a resource link and
-  an empty block are left alone, and a block that cannot be kept (a store failure) reaches the agent inline,
-  logged, without failing the call. Every other caller, and an agent session without a chat, gets the bytes
+  an empty block are left alone, and a block that cannot be kept reaches the agent inline without failing
+  the call: a store failure is logged as a warning, the expected refusal for a user who may only read the chat
+  (`mcpgw.ErrKeepRefused`) at debug level. Every other caller, and an agent session without a chat, gets the bytes
   inline as before.
 - **Kept files live with the chat.** A file kept for an agent session is a `chat_blobs` row of the chat that
   no transcript references (`PutChatBlob`, outside `SaveChatWithBlobs`). No run commit or audio prune deletes

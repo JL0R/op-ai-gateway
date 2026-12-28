@@ -293,23 +293,34 @@ func (x *blobExtraction) store(kind blobPartKind, url string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	id, err := compactRandomHexWithError(16)
+	// SaveChatWithBlobs refuses a blob for any other chat than x.chatID.
+	blob, err := x.s.newChatBlob(x.chatID, mediaType, raw, x.now)
 	if err != nil {
 		return "", err
 	}
-	id = chatBlobIDPrefix + id
-	keyVersion, sealed := x.s.sealChatBlob(raw)
-	x.blobs = append(x.blobs, store.ChatBlob{
-		ID:          id,
-		ChatID:      x.chatID, // SaveChatWithBlobs refuses a blob for any other chat
+	x.blobs = append(x.blobs, blob)
+	x.stored[url] = chatBlobURLPrefix + blob.ID
+	return chatBlobURLPrefix + blob.ID, nil
+}
+
+// newChatBlob is the chat_blobs row for raw bytes of mediaType in chatID: a
+// fresh id (chatBlobIDPrefix + 32 random hex digits) and the bytes sealed
+// (sealChatBlob). It stores nothing; the caller has vetted the type and size.
+func (s *Service) newChatBlob(chatID, mediaType string, raw []byte, now time.Time) (store.ChatBlob, error) {
+	id, err := compactRandomHexWithError(16)
+	if err != nil {
+		return store.ChatBlob{}, err
+	}
+	keyVersion, sealed := s.sealChatBlob(raw)
+	return store.ChatBlob{
+		ID:          chatBlobIDPrefix + id,
+		ChatID:      chatID,
 		KeyVersion:  keyVersion,
 		Blob:        sealed,
 		ContentType: mediaType,
 		ByteLen:     int64(len(raw)),
-		CreatedAt:   x.now,
-	})
-	x.stored[url] = chatBlobURLPrefix + id
-	return chatBlobURLPrefix + id, nil
+		CreatedAt:   now,
+	}, nil
 }
 
 // checkOwned requires the blob id to belong to this chat. A blob that does not
@@ -537,24 +548,14 @@ func (s *Service) KeepToolFile(ctx context.Context, owner auth.Token, chatID, na
 	if len(raw) > s.maxChatBlobBytes {
 		return "", ErrChatBlobTooLarge
 	}
-	id, err := compactRandomHexWithError(16)
+	blob, err := s.newChatBlob(chatID, mimeType, raw, s.clock().UTC())
 	if err != nil {
 		return "", err
 	}
-	id = chatBlobIDPrefix + id
-	keyVersion, sealed := s.sealChatBlob(raw)
-	if err := s.chats.PutChatBlob(ctx, store.ChatBlob{
-		ID:          id,
-		ChatID:      chatID,
-		KeyVersion:  keyVersion,
-		Blob:        sealed,
-		ContentType: mimeType,
-		ByteLen:     int64(len(raw)),
-		CreatedAt:   s.clock().UTC(),
-	}); err != nil {
+	if err := s.chats.PutChatBlob(ctx, blob); err != nil {
 		return "", err
 	}
-	return id, nil
+	return blob.ID, nil
 }
 
 // InlineChatBlobType reports whether a blob of mediaType may be shown inline:

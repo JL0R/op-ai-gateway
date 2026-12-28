@@ -6,6 +6,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpgw"
@@ -171,5 +172,22 @@ func TestAgentFileOverCapIsOmitted(t *testing.T) {
 	got, err := s.keepAgentToolFile(context.Background(), p, "chat_1", mcpgw.Content{Type: "image", MimeType: "image/png", Data: []byte{1}})
 	if err != nil || got.Text != "" {
 		t.Fatalf("image over the cap = %+v, %v; want no line", got, err)
+	}
+}
+
+// readerKeepPortal refuses every kept file as the chat's reader-only member.
+type readerKeepPortal struct{ portal.API }
+
+func (readerKeepPortal) KeepToolFile(context.Context, auth.Token, string, string, string, []byte) (string, error) {
+	return "", portal.ErrPrincipalForbidden
+}
+
+// A reader-only member's keep is the expected refusal the core logs at debug.
+func TestAgentFileOfReaderIsRefusedQuietly(t *testing.T) {
+	s := &Server{Portal: readerKeepPortal{}}
+	p := mcpgw.Principal{Token: auth.Token{ID: "tok_run", UserID: "usr_r", AgentSessionID: "ags_1"}}
+	_, err := s.keepAgentToolFile(context.Background(), p, "chat_1", mcpgw.Content{Type: "audio", MimeType: "audio/wav", Data: []byte{1}})
+	if !errors.Is(err, mcpgw.ErrKeepRefused) || !errors.Is(err, portal.ErrPrincipalForbidden) {
+		t.Fatalf("reader keep = %v; want ErrKeepRefused wrapping ErrPrincipalForbidden", err)
 	}
 }

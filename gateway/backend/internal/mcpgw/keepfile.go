@@ -5,6 +5,8 @@ package mcpgw
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -29,7 +31,11 @@ func (g *Gateway) keepFiles(ctx context.Context, p Principal, res mcp.Result) {
 		}
 		line, err := g.o.KeepFile(ctx, p, chatID, c)
 		if err != nil {
-			g.logger().WarnContext(ctx, "mcp: keeping a binary tool result in the chat failed; it stays inline",
+			level := slog.LevelWarn
+			if errors.Is(err, ErrKeepRefused) {
+				level = slog.LevelDebug
+			}
+			g.logger().Log(ctx, level, "mcp: keeping a binary tool result in the chat failed; it stays inline",
 				"code", "mcp.keep_file_failed", "principal", p, "chat_id", chatID, "type", c.Type, "error", err)
 		}
 		switch {

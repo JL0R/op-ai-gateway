@@ -988,11 +988,11 @@ func keptToolFileSurvivesCommitAndAudioPrune(t *testing.T, e *retentionEnv) {
 
 	saves := len(e.rec.saves)
 	e.turn(t, chatID, keepLast(1), 2) // the commit prunes the first answer's audio
-	if got := e.rec.deletes[len(e.rec.deletes)-1]; !sameIDs(got, first) {
-		t.Fatalf("the run commit deleted %v, want only the pruned answer's %v", got, first)
-	}
 	if len(e.rec.saves) <= saves {
 		t.Fatal("the turn did not commit")
+	}
+	if got := e.rec.deletes[len(e.rec.deletes)-1]; !sameIDs(got, first) {
+		t.Fatalf("the run commit deleted %v, want only the pruned answer's %v", got, first)
 	}
 	if err := e.svc.PruneChatAudio(ctx, e.owner, chatID, 0); err != nil {
 		t.Fatalf("PruneChatAudio(0): %v", err)

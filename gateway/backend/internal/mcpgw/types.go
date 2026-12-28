@@ -6,6 +6,7 @@ package mcpgw
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"time"
@@ -148,8 +149,14 @@ type Options struct {
 // replaced by the returned text; an image stays inline (agent models view images)
 // and gets the text after it. An empty Text leaves the block as it came, and so
 // does an error, which is logged: the bytes then reach the agent inline, as they
-// reach any caller outside a chat.
+// reach any caller outside a chat. An error that wraps ErrKeepRefused is
+// expected and logged at debug level; any other at warn.
 type KeepFileFunc func(ctx context.Context, p Principal, chatID string, c Content) (Content, error)
+
+// ErrKeepRefused is what a KeepFileFunc wraps when the principal may not keep
+// files in the chat (a reader-only member of a shared chat): every binary block
+// of such a session's calls is refused, so it is no failure worth a warning.
+var ErrKeepRefused = errors.New("mcpgw: keeping the file in the chat is not allowed")
 
 // ApprovalFunc decides a tools/call that needs a person's approval. It blocks until there
 // is a decision and returns "" to let the call run, or the tool error code to answer it

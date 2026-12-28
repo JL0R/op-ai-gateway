@@ -6,6 +6,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpgw"
@@ -53,7 +54,9 @@ func (s *Server) agentSessionChat(ctx context.Context, tok auth.Token) (string, 
 // file by. The media type is normalised as a chat run's file part's
 // (mcpgw.FileMediaType) and the name is mcpgw.FileName's. Over the per-blob cap
 // an audio clip or a binary resource becomes the too-large note; an image,
-// which the agent still sees inline, gets no line.
+// which the agent still sees inline, gets no line. A user who may only read the
+// chat (a reader of a shared project chat) is refused as mcpgw.ErrKeepRefused,
+// which the core logs at debug level only.
 func (s *Server) keepAgentToolFile(ctx context.Context, p mcpgw.Principal, chatID string, c mcpgw.Content) (mcpgw.Content, error) {
 	if s.Portal == nil {
 		return mcpgw.Content{}, errors.New("no portal to keep the file in")
@@ -66,6 +69,8 @@ func (s *Server) keepAgentToolFile(ctx context.Context, p mcpgw.Principal, chatI
 		return mcpgw.Content{}, nil
 	case errors.Is(err, portal.ErrChatBlobTooLarge):
 		return mcpgw.Content{Type: "text", Text: portal.ToolFileTooLargeNote}, nil
+	case errors.Is(err, portal.ErrPrincipalForbidden):
+		return mcpgw.Content{}, fmt.Errorf("%w: %w", mcpgw.ErrKeepRefused, err)
 	case err != nil:
 		return mcpgw.Content{}, err
 	}
