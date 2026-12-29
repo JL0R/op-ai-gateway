@@ -494,6 +494,111 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         expect(store.refreshChats).toHaveBeenCalled();
         expect(store.refreshFileProjects).toHaveBeenCalled();
       });
+
+      describe('order and collapsing', () => {
+        afterEach(() => window.localStorage.clear());
+
+        it('lists the projects before the chats without a project, below a divider', () => {
+          renderSidebar(projectStore());
+          const apollo = screen.getByTestId('chat-project-fp_1');
+          const mine = screen.getByText('Mine');
+          expect(
+            apollo.compareDocumentPosition(mine) & Node.DOCUMENT_POSITION_FOLLOWING,
+          ).toBeTruthy();
+          const divider = screen.getByRole('separator');
+          expect(
+            divider.compareDocumentPosition(mine) & Node.DOCUMENT_POSITION_FOLLOWING,
+          ).toBeTruthy();
+          // The chats without a project carry no heading of their own any more.
+          expect(screen.queryByText(/^(Meine Chats|My chats)$/)).toBeNull();
+        });
+
+        it('renders no divider without projects', () => {
+          renderSidebar(makeStore());
+          expect(screen.queryByRole('separator')).toBeNull();
+        });
+
+        it('renders no divider when every chat is in a project', () => {
+          renderSidebar(
+            projectStore({
+              chats: projectStore().chats.filter((chat) => chat.project_id),
+            }),
+          );
+          expect(screen.queryByRole('separator')).toBeNull();
+        });
+
+        it('collapses a project and remembers it across a reload', () => {
+          renderSidebar(projectStore());
+          const toggle = screen.getByRole('button', { name: 'Apollo' });
+          expect(toggle).toHaveAttribute('aria-expanded', 'true');
+          fireEvent.click(toggle);
+          expect(toggle).toHaveAttribute('aria-expanded', 'false');
+          expect(screen.queryByText('Launch plan')).toBeNull();
+          expect(window.localStorage.getItem('op.chat.projectCollapsed.fp_1')).toBe('1');
+          // The other project stays open.
+          expect(screen.getByText('Read me')).toBeInTheDocument();
+
+          cleanup();
+          renderSidebar(projectStore());
+          const again = screen.getByRole('button', { name: 'Apollo' });
+          expect(again).toHaveAttribute('aria-expanded', 'false');
+          expect(screen.queryByText('Launch plan')).toBeNull();
+          fireEvent.click(again);
+          expect(again).toHaveAttribute('aria-expanded', 'true');
+          expect(screen.getByText('Launch plan')).toBeInTheDocument();
+          expect(window.localStorage.getItem('op.chat.projectCollapsed.fp_1')).toBe('0');
+        });
+
+        it('still toggles when the browser refuses to store the state', () => {
+          const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+            throw new Error('quota');
+          });
+          try {
+            renderSidebar(projectStore());
+            const toggle = screen.getByRole('button', { name: 'Apollo' });
+            fireEvent.click(toggle);
+            expect(toggle).toHaveAttribute('aria-expanded', 'false');
+            expect(screen.queryByText('Launch plan')).toBeNull();
+          } finally {
+            setItem.mockRestore();
+          }
+        });
+
+        it("shows a collapsed project's approval and running state on its heading", () => {
+          window.localStorage.setItem('op.chat.projectCollapsed.fp_1', '1');
+          const base = projectStore();
+          renderSidebar(
+            projectStore({
+              chats: base.chats.map((chat) =>
+                chat.id === 'p1' ? { ...chat, pending_approval: true } : chat,
+              ),
+              isChatRunning: (id: string) => id === 'p1',
+            }),
+          );
+          const apollo = screen.getByTestId('chat-project-fp_1');
+          expect(within(apollo).getByTestId('chat-project-approval-fp_1')).toBeInTheDocument();
+          expect(within(apollo).getByTestId('chat-project-running-fp_1')).toBeInTheDocument();
+          // Expanded, the rows carry the state themselves and the heading stays plain.
+          fireEvent.click(within(apollo).getByRole('button', { name: 'Apollo' }));
+          expect(within(apollo).queryByTestId('chat-project-approval-fp_1')).toBeNull();
+          expect(within(apollo).queryByTestId('chat-project-running-fp_1')).toBeNull();
+          expect(within(apollo).getByTestId('chat-approval-p1')).toBeInTheDocument();
+        });
+
+        it('opens a collapsed project when a new chat is started in it', () => {
+          window.localStorage.setItem('op.chat.projectCollapsed.fp_1', '1');
+          const store = projectStore();
+          renderSidebar(store);
+          const toggle = screen.getByRole('button', { name: 'Apollo' });
+          expect(toggle).toHaveAttribute('aria-expanded', 'false');
+          fireEvent.click(
+            screen.getByRole('button', { name: `${t.chatProjectNewShared} (Apollo)` }),
+          );
+          expect(store.newProjectChat).toHaveBeenCalledWith('fp_1', true);
+          expect(toggle).toHaveAttribute('aria-expanded', 'true');
+          expect(window.localStorage.getItem('op.chat.projectCollapsed.fp_1')).toBe('0');
+        });
+      });
     });
   });
 }

@@ -5,6 +5,8 @@ import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
   Box,
   Button,
+  ButtonBase,
+  Divider,
   List,
   ListItem,
   ListItemButton,
@@ -19,6 +21,7 @@ import DeleteOutlineIcon from '@mui/icons-material/DeleteOutlined';
 import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
 import ChevronLeftIcon from '@mui/icons-material/ChevronLeft';
 import ChevronRightIcon from '@mui/icons-material/ChevronRight';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import GroupsOutlinedIcon from '@mui/icons-material/GroupsOutlined';
 import LockOutlinedIcon from '@mui/icons-material/LockOutlined';
 import type { ChatSummary } from '../../api';
@@ -26,6 +29,7 @@ import type { Translation } from '../shared/types';
 import { IconAction } from '../shared/IconAction';
 import { ConfirmDialog } from '../shared/ConfirmDialog';
 import { useChatStore } from './ChatStore';
+import { useCollapsedProjects } from './useCollapsedProjects';
 
 /**
  * Distance from the title's right edge to the first icon: the cluster covers
@@ -68,6 +72,27 @@ const sectionHeadingSx = {
   textTransform: 'uppercase',
   letterSpacing: 0.4,
   color: 'var(--muted)',
+} as const;
+/** The dot marking a chat (or a collapsed project holding one) that awaits an approval. */
+const approvalDotSx = {
+  flex: '0 0 auto',
+  width: 10,
+  height: 10,
+  borderRadius: '50%',
+  bgcolor: 'var(--warning, #ed6c02)',
+} as const;
+/** The pulse marking a running chat (or a collapsed project holding one). */
+const runningDotSx = {
+  flex: '0 0 auto',
+  width: 8,
+  height: 8,
+  borderRadius: '50%',
+  bgcolor: 'var(--brand-primary)',
+  animation: 'op-chat-pulse 1.4s ease-in-out infinite',
+  '@keyframes op-chat-pulse': {
+    '0%, 100%': { opacity: 1 },
+    '50%': { opacity: 0.35 },
+  },
 } as const;
 /** Class the row's hover/focus rules target. */
 const ROW_ACTIONS_CLASS = 'op-chat-row-actions';
@@ -112,6 +137,7 @@ export function ChatSidebar({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const collapsedProjects = useCollapsedProjects();
 
   function startRename(id: string, currentTitle: string) {
     setRenamingId(id);
@@ -309,13 +335,7 @@ export function ChatSidebar({
               role="img"
               aria-label={t.chatApprovalTitle}
               title={t.chatApprovalTitle}
-              sx={{
-                flex: '0 0 auto',
-                width: 10,
-                height: 10,
-                borderRadius: '50%',
-                bgcolor: 'var(--warning, #ed6c02)',
-              }}
+              sx={approvalDotSx}
             />
           )}
           {isRunning && (
@@ -323,18 +343,7 @@ export function ChatSidebar({
               component="span"
               data-testid={`chat-running-${chat.id}`}
               aria-hidden="true"
-              sx={{
-                flex: '0 0 auto',
-                width: 8,
-                height: 8,
-                borderRadius: '50%',
-                bgcolor: 'var(--brand-primary)',
-                animation: 'op-chat-pulse 1.4s ease-in-out infinite',
-                '@keyframes op-chat-pulse': {
-                  '0%, 100%': { opacity: 1 },
-                  '50%': { opacity: 0.35 },
-                },
-              }}
+              sx={runningDotSx}
             />
           )}
         </ListItemButton>
@@ -380,38 +389,107 @@ export function ChatSidebar({
   } else {
     chatListBody = (
       <>
+        {projectSections.map((section) => {
+          const sectionCollapsed = collapsedProjects.isCollapsed(section.id);
+          const listId = `chat-project-list-${section.id}`;
+          // Folded away, the heading speaks for the rows it hides: an approval waiting or a run
+          // going on in any of them stays visible.
+          const awaitsApproval =
+            sectionCollapsed && section.chats.some((chat) => chat.pending_approval === true);
+          const running =
+            sectionCollapsed && section.chats.some((chat) => c.isChatRunning(chat.id));
+          return (
+            <Box
+              key={section.id}
+              component="section"
+              aria-label={section.name}
+              data-testid={`chat-project-${section.id}`}
+              sx={{ mt: 1 }}
+            >
+              <Stack direction="row" sx={{ alignItems: 'center', gap: 0.5 }}>
+                <ButtonBase
+                  aria-expanded={!sectionCollapsed}
+                  aria-controls={listId}
+                  onClick={() => collapsedProjects.toggle(section.id)}
+                  sx={{
+                    flex: '1 1 auto',
+                    minWidth: 0,
+                    justifyContent: 'flex-start',
+                    gap: 0.5,
+                    pl: 0.5,
+                    borderRadius: '6px',
+                    '&:hover, &.Mui-focusVisible': { bgcolor: 'var(--sidebar-active)' },
+                  }}
+                >
+                  {sectionCollapsed ? (
+                    <ChevronRightIcon fontSize="small" sx={{ color: 'var(--muted)' }} />
+                  ) : (
+                    <ExpandMoreIcon fontSize="small" sx={{ color: 'var(--muted)' }} />
+                  )}
+                  <Typography
+                    component="span"
+                    sx={{
+                      ...sectionHeadingSx,
+                      px: 0,
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {section.name}
+                  </Typography>
+                </ButtonBase>
+                {awaitsApproval && (
+                  <Box
+                    component="span"
+                    data-testid={`chat-project-approval-${section.id}`}
+                    role="img"
+                    aria-label={t.chatApprovalTitle}
+                    title={t.chatApprovalTitle}
+                    sx={approvalDotSx}
+                  />
+                )}
+                {running && (
+                  <Box
+                    component="span"
+                    data-testid={`chat-project-running-${section.id}`}
+                    aria-hidden="true"
+                    sx={runningDotSx}
+                  />
+                )}
+                {section.canCreate && (
+                  <Stack direction="row" sx={{ flex: '0 0 auto' }}>
+                    <IconAction
+                      label={`${t.chatProjectNewShared} (${section.name})`}
+                      icon={<GroupsOutlinedIcon fontSize="small" />}
+                      onClick={() => {
+                        collapsedProjects.expand(section.id);
+                        c.newProjectChat(section.id, true);
+                      }}
+                    />
+                    <IconAction
+                      label={`${t.chatProjectNewPrivate} (${section.name})`}
+                      icon={<LockOutlinedIcon fontSize="small" />}
+                      onClick={() => {
+                        collapsedProjects.expand(section.id);
+                        c.newProjectChat(section.id, false);
+                      }}
+                    />
+                  </Stack>
+                )}
+              </Stack>
+              {!sectionCollapsed && (
+                <List id={listId} disablePadding>
+                  {section.chats.map(renderRow)}
+                </List>
+              )}
+            </Box>
+          );
+        })}
         {projectSections.length > 0 && personalChats.length > 0 && (
-          <Typography sx={sectionHeadingSx}>{t.chatPersonalSection}</Typography>
+          <Divider sx={{ mx: 1.5, my: 1, borderColor: 'var(--line)' }} />
         )}
         {personalChats.length > 0 && <List disablePadding>{personalChats.map(renderRow)}</List>}
-        {projectSections.map((section) => (
-          <Box
-            key={section.id}
-            component="section"
-            aria-label={section.name}
-            data-testid={`chat-project-${section.id}`}
-            sx={{ mt: 1 }}
-          >
-            <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
-              <Typography sx={sectionHeadingSx}>{section.name}</Typography>
-              {section.canCreate && (
-                <Stack direction="row">
-                  <IconAction
-                    label={`${t.chatProjectNewShared} (${section.name})`}
-                    icon={<GroupsOutlinedIcon fontSize="small" />}
-                    onClick={() => c.newProjectChat(section.id, true)}
-                  />
-                  <IconAction
-                    label={`${t.chatProjectNewPrivate} (${section.name})`}
-                    icon={<LockOutlinedIcon fontSize="small" />}
-                    onClick={() => c.newProjectChat(section.id, false)}
-                  />
-                </Stack>
-              )}
-            </Stack>
-            <List disablePadding>{section.chats.map(renderRow)}</List>
-          </Box>
-        ))}
       </>
     );
   }
