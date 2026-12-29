@@ -258,9 +258,7 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 			Description: e.tool.Description,
 			InputSchema: e.schema,
 		}
-		if e.tool.ReadOnly {
-			t.Annotations = &mcp.ToolAnnotations{ReadOnlyHint: true}
-		}
+		t.Annotations = toolAnnotations(e.tool)
 		srv.AddTool(t, g.toolHandler(scope, e))
 	}
 	srv.AddReceivingMiddleware(g.callMiddleware(scope, byName), g.listenMiddleware(scope), g.aggregateMiddleware(scope))
@@ -270,9 +268,26 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 type callStateKey struct{}
 
 // callState carries the call in flight from the middleware to the tool
-// handler, which fills in the outcome.
+// handler, which fills in the outcome and the names of the binary blocks it
+// answered with (Content.Name, which has no wire form), for keepFiles.
 type callState struct {
-	call *toolCall
+	call  *toolCall
+	names map[mcp.Content]string
+}
+
+// toolAnnotations are t's MCP annotations: none for a tool that is neither
+// ReadOnly nor sets Hints, readOnlyHint for a ReadOnly one, and with Hints the
+// destructive and idempotent hints as well.
+func toolAnnotations(t Tool) *mcp.ToolAnnotations {
+	if !t.ReadOnly && t.Hints == nil {
+		return nil
+	}
+	a := &mcp.ToolAnnotations{ReadOnlyHint: t.ReadOnly}
+	if h := t.Hints; h != nil {
+		destructive := h.Destructive
+		a.DestructiveHint, a.IdempotentHint = &destructive, h.Idempotent
+	}
+	return a
 }
 
 // toolHandler runs e's built-in for a tools/call the middleware admitted.
@@ -284,7 +299,11 @@ func (g *Gateway) toolHandler(scope *requestScope, e entry) mcp.ToolHandler {
 			c = state.call
 		}
 		res := g.run(ctx, scope.principal, e, req.Params.Arguments, c)
-		return toSDKResult(res), nil
+		out, names := sdkResult(res)
+		if state != nil {
+			state.names = names
+		}
+		return out, nil
 	}
 }
 
@@ -321,7 +340,12 @@ func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) m
 			// argument validation, and header mismatches are refused before
 			// dispatch), so the handler always classifies the call; finishCall
 			// still guards an unclassified one.
-			return next(context.WithValue(ctx, callStateKey{}, &callState{call: c}), method, req)
+			state := &callState{call: c}
+			res, err := next(context.WithValue(ctx, callStateKey{}, state), method, req)
+			if err == nil {
+				g.keepFiles(ctx, scope.principal, res, state.names)
+			}
+			return res, err
 		}
 	}
 }
@@ -373,13 +397,31 @@ func (g *Gateway) unknownCall(ctx context.Context, scope *requestScope, c *toolC
 
 // toSDKResult is the wire form of a Result. Structured is never serialised.
 func toSDKResult(r Result) *mcp.CallToolResult {
+	out, _ := sdkResult(r)
+	return out
+}
+
+// sdkResult is toSDKResult plus the Name of every binary block that has one,
+// keyed by the wire block it became: Name has no wire form, and keepFiles,
+// which sees only the wire result, names the kept file by it.
+func sdkResult(r Result) (*mcp.CallToolResult, map[mcp.Content]string) {
 	out := &mcp.CallToolResult{IsError: r.IsError, Content: make([]mcp.Content, 0, len(r.Content))}
+	var names map[mcp.Content]string
+	named := func(block mcp.Content, name string) mcp.Content {
+		if name != "" {
+			if names == nil {
+				names = map[mcp.Content]string{}
+			}
+			names[block] = name
+		}
+		return block
+	}
 	for _, c := range r.Content {
 		switch c.Type {
 		case "image":
-			out.Content = append(out.Content, &mcp.ImageContent{Data: c.Data, MIMEType: c.MimeType})
+			out.Content = append(out.Content, named(&mcp.ImageContent{Data: c.Data, MIMEType: c.MimeType}, c.Name))
 		case "audio":
-			out.Content = append(out.Content, &mcp.AudioContent{Data: c.Data, MIMEType: c.MimeType})
+			out.Content = append(out.Content, named(&mcp.AudioContent{Data: c.Data, MIMEType: c.MimeType}, c.Name))
 		case "resource_link":
 			out.Content = append(out.Content, &mcp.ResourceLink{URI: c.URI, Name: c.Text, MIMEType: c.MimeType})
 		case "resource":
@@ -392,9 +434,9 @@ func toSDKResult(r Result) *mcp.CallToolResult {
 				}})
 				continue
 			}
-			out.Content = append(out.Content, &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{
+			out.Content = append(out.Content, named(&mcp.EmbeddedResource{Resource: &mcp.ResourceContents{
 				URI: c.URI, MIMEType: c.MimeType, Blob: c.Data,
-			}})
+			}}, c.Name))
 			if c.Text != "" {
 				out.Content = append(out.Content, &mcp.TextContent{Text: c.Text})
 			}
@@ -402,5 +444,5 @@ func toSDKResult(r Result) *mcp.CallToolResult {
 			out.Content = append(out.Content, &mcp.TextContent{Text: c.Text})
 		}
 	}
-	return out
+	return out, names
 }

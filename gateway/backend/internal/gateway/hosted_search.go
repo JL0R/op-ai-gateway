@@ -413,7 +413,8 @@ func hostedEndpoint(flavor string) string {
 // and the client's narrowing on the context): web_search maps to the
 // instance's web_search, open_page to its web_fetch. The model's arguments are
 // passed on as they are, so malformed ones come back as the instance's tool
-// error. Hits come from Result.Structured. A returned error (a directory read)
+// error; only an open_page with a save_to is refused here, since nothing in
+// the loop approves a save (a refused call still counts toward the cap). Hits come from Result.Structured. A returned error (a directory read)
 // comes with an upstream_error outcome the loop feeds back like any result.
 func (h *hostedSearch) execute(ctx context.Context, s *Server, p mcpgw.Principal, call inference.ToolCall) (hostedOutcome, error) {
 	out := hostedCallTarget(call)
@@ -425,7 +426,15 @@ func (h *hostedSearch) execute(ctx context.Context, s *Server, p mcpgw.Principal
 		out.Text, out.IsError, out.ErrorCode = "upstream_error", true, "upstream_error"
 		return out, errors.New("hosted web search: no MCP gateway")
 	}
-	res, err := s.mcp.CallServerTool(mcpconf.WithExtraFilters(ctx, h.extra...), p, hostedEndpoint(h.flavor), h.server.ID, tool, json.RawMessage(strings.TrimSpace(call.Arguments)))
+	args := json.RawMessage(strings.TrimSpace(call.Arguments))
+	if tool == "web_fetch" && mcpgw.SavesFile(h.server, args) {
+		// No injected call saves: the loop runs no approval, and a save into
+		// the file area must not run unasked (MCP Gateway §11.2). web_search
+		// has no save_to; there the argument is ignored like any unknown one.
+		out.Text, out.IsError, out.ErrorCode = "invalid_arguments: save_to is not available in hosted web search", true, "invalid_arguments"
+		return out, nil
+	}
+	res, err := s.mcp.CallServerTool(mcpconf.WithExtraFilters(ctx, h.extra...), p, hostedEndpoint(h.flavor), h.server.ID, tool, args)
 	if err != nil {
 		out.Text, out.IsError, out.ErrorCode = "upstream_error", true, "upstream_error"
 		return out, err

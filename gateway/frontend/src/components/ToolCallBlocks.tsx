@@ -14,11 +14,12 @@ import {
 } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
 import type { ChatContent } from './shared/chatContent';
-import { imageUrlsOf } from './shared/chatContent';
+import { filePartsOf, imageUrlsOf } from './shared/chatContent';
 import { downloadText } from './shared/download';
 import { downloadBinary } from './shared/downloadBinary';
 import { mcpOutcomeLabel } from './shared/mcpLabels';
 import { toolDownloadName, toolResultFile } from './shared/toolResultFile';
+import { ToolResultFiles } from './ToolResultFiles';
 import type { Translation } from './shared/types';
 import type { ChatToolCall, ChatUiMessage } from './chat/ChatStore';
 
@@ -179,6 +180,7 @@ function ToolCallBlock({
 }>) {
   const resultText = result ? textOf(result.content) : '';
   const images = result ? imageUrlsOf(result.content) : [];
+  const files = result ? filePartsOf(result.content) : [];
   let status: string | null = null;
   if (result) status = toolOutcomeLabel(t, result.outcome ?? '', resultText);
   else if (waiting) status = t.chatToolCallWaiting;
@@ -215,7 +217,8 @@ function ToolCallBlock({
                 </Box>
               </>
             ) : (
-              images.length === 0 && (
+              images.length === 0 &&
+              files.length === 0 && (
                 <Typography sx={{ p: '4px 12px', color: 'var(--muted)', fontSize: 12 }}>
                   {t.chatToolCallNoResult}
                 </Typography>
@@ -225,6 +228,7 @@ function ToolCallBlock({
         )}
       </Box>
       <ToolResultImages t={t} call={call} images={images} />
+      <ToolResultFiles t={t} files={files} />
     </>
   );
 }

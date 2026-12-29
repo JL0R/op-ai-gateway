@@ -162,6 +162,7 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
         domains: ['example.com', 'docs.dev/x'],
         max_results: 8,
         fetch_max_bytes: 5 * 1024 * 1024,
+        save_to: 'files_rules',
       },
     });
     // The created server opens in its edit form, which carries the group links.
@@ -189,6 +190,7 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
       fetch_max_bytes: 5242880,
       calls_per_minute: 30,
       approval: 'auto',
+      save_to: 'files_rules',
     });
     expect(untouched.settings).not.toHaveProperty('brave_api_key');
     expect(untouched.settings).not.toHaveProperty('brave_api_key_set');
@@ -301,6 +303,43 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
     const body = api.createMcpServer.mock.calls[0][0];
     expect(body).toMatchObject({ slug: 'files', kind: 'builtin_files' });
     expect(body.settings).toEqual({ calls_per_minute: 30, approval: 'required' });
+  });
+
+  it('edits the save_to policy of a web search server', async () => {
+    const api = renderView([makeServer()]);
+    await clickRowAction(t.mcpServerEdit);
+    // Not stored yet: the files rules are the default.
+    expect(screen.getByLabelText(t.mcpSaveToLabel)).toHaveTextContent(t.mcpSaveToFilesRules);
+    expect(screen.queryByText(t.mcpSaveToAreaRightsHelp)).not.toBeInTheDocument();
+    await choose(t.mcpSaveToLabel, t.mcpSaveToAreaRights);
+    // The area rights say what they expose.
+    expect(screen.getByText(t.mcpSaveToAreaRightsHelp)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateMcpServer).toHaveBeenCalledTimes(1));
+    expect(api.updateMcpServer.mock.calls[0][1].settings).toMatchObject({
+      provider: 'brave',
+      approval: 'auto',
+      save_to: 'area_rights',
+    });
+  });
+
+  it('shows the stored save_to of an images server and none for a files server', async () => {
+    renderView([
+      makeServer({
+        id: 'm2',
+        slug: 'img',
+        name: 'Pictures',
+        kind: 'builtin_images',
+        settings: { models: [], calls_per_minute: 30, approval: 'auto', save_to: 'area_rights' },
+      }),
+    ]);
+    await clickRowAction(t.mcpServerEdit);
+    expect(screen.getByLabelText(t.mcpSaveToLabel)).toHaveTextContent(t.mcpSaveToAreaRights);
+    cleanup();
+    renderView([]);
+    fireEvent.click(await screen.findByRole('button', { name: t.mcpServerCreate }));
+    await choose(t.mcpServerKindLabel, t.mcpKindFiles);
+    expect(screen.queryByLabelText(t.mcpSaveToLabel)).not.toBeInTheDocument();
   });
 
   it('edits a files server and keeps its stored approval', async () => {

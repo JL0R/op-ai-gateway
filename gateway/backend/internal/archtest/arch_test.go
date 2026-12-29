@@ -131,6 +131,7 @@ var allowedDeps = map[string][]string{
 		"internal/mcpconf",
 		"internal/mcpgw",
 		"internal/mcpgw/files",
+		"internal/mcpgw/filesrc",
 		"internal/mcpgw/images",
 		"internal/mcpgw/websearch",
 		"internal/mcpjwt",
@@ -168,28 +169,49 @@ var allowedDeps = map[string][]string{
 		"internal/routing",
 	},
 	// files is the built-in file server of the chat file areas (kind
-	// builtin_files); it works through the Backend and FS the gateway provides.
+	// builtin_files); it works through the Backend and FS the gateway provides,
+	// and the write tool takes a source through a filesrc.Resolver the gateway
+	// passes in (the gateway's resolver uses files, never the other way), under
+	// the files rules of mcpconf (its caller holds the files grant).
 	"internal/mcpgw/files": {
 		"internal/areas",
+		"internal/mcpconf",
 		"internal/mcpgw",
+		"internal/mcpgw/filesrc",
 		"internal/routing",
+	},
+	// filesrc is the file-source contract of the built-in tools (a chat
+	// reference, an area path or a data: URL); the gateway implements it, the
+	// tool servers consume it, so it sits below both and needs only mcpgw's
+	// media type and name rules.
+	"internal/mcpgw/filesrc": {
+		"internal/mcpgw",
 	},
 	// images is the built-in image server; it implements mcpgw.Builtin, runs its
 	// requests through a Relay the gateway provides, and never imports the MCP SDK.
+	// edit_image reads chat files and area files through a filesrc.Resolver and
+	// both tools save through a filesrc.Saver the gateway provides; a refusal is
+	// answered as the files tools answer it (files.ToolErrorOf).
 	"internal/mcpgw/images": {
 		"internal/auth",
 		"internal/imagewire",
 		"internal/mcpconf",
 		"internal/mcpgw",
+		"internal/mcpgw/files",
+		"internal/mcpgw/filesrc",
 		"internal/routing",
 		"internal/safefetch",
 		"internal/storeerr",
 	},
 	// websearch is the built-in web search server; it implements mcpgw.Builtin
-	// and, like every package but mcpgw, never imports the MCP SDK.
+	// and, like every package but mcpgw, never imports the MCP SDK. web_fetch
+	// saves through a filesrc.Saver the gateway provides and answers a refused
+	// save as the files tools do (files.ToolErrorOf).
 	"internal/mcpgw/websearch": {
 		"internal/mcpconf",
 		"internal/mcpgw",
+		"internal/mcpgw/files",
+		"internal/mcpgw/filesrc",
 		"internal/routing",
 		"internal/safefetch",
 	},
@@ -490,7 +512,7 @@ func TestForbiddenEdges(t *testing.T) {
 		// interfaces (Directory, CallStore, Builtin); *portal.Service satisfies
 		// Directory without mcpgw naming it. An edge back would make the SDK
 		// package depend on the whole serving path.
-		forbid(t, []string{"internal/mcpgw", "internal/mcpgw/websearch", "internal/mcpgw/images", "internal/mcpgw/files"},
+		forbid(t, []string{"internal/mcpgw", "internal/mcpgw/websearch", "internal/mcpgw/images", "internal/mcpgw/files", "internal/mcpgw/filesrc"},
 			[]string{"internal/gateway", "internal/portal"},
 			"internal/mcpgw receives narrow interfaces from gateway and portal; it must not import them")
 	})

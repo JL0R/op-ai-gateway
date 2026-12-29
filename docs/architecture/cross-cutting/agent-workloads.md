@@ -462,7 +462,8 @@ directly, so the gateway enforces it there. A `tools/call` under a run token to 
 approval is `required` **waits**: `/mcp` asks the hub, which raises a *gateway permission request* in the
 session, shown and answered exactly like the agent's own (portal card, `session/request_permission` to every
 attached external frontend, first answer wins). Options: allow once, allow always (this server and tool, for
-the rest of the session, in memory), reject once. The card shows the tool arguments up to 16 KiB (over that
+the rest of the session, in memory; a call that saves into the file area is remembered apart from the tool's
+plain calls, [MCP Gateway](mcp-gateway.md#server-instances-and-who-manages-them)), reject once. The card shows the tool arguments up to 16 KiB (over that
 `{"arguments_omitted":true}`).
 
 | Outcome | MCP tool error |

@@ -868,3 +868,223 @@ func TestRunCommitOnADeletedChatReportsNotFoundAndStoresNoBlob(t *testing.T) {
 		}
 	})
 }
+
+// A file part carries any media type: the inline data url is stored in
+// chat_blobs like an image's, the part's url becomes the gateway path, and the
+// sibling members (name, mime_type, size) are kept.
+func TestPrepareChatRunExtractsInlineFileIntoChatBlobs(t *testing.T) {
+	e := newBlobTestEnv(t, true, 0)
+	chatID := e.emptyChat(t)
+	raw := []byte("%PDF")
+	url := dataURL("application/pdf", raw)
+
+	if _, err := e.send(chatID, json.RawMessage(fmt.Sprintf(
+		`[{"type":"file","file":{"url":%q,"name":"a.pdf","mime_type":"application/pdf","size":4}}]`, url))); err != nil {
+		t.Fatalf("PrepareChatRun: %v", err)
+	}
+
+	doc := string(e.stored(t, chatID))
+	if strings.Contains(doc, "data:") {
+		t.Fatalf("the stored document still carries inline bytes: %.200s", doc)
+	}
+	var stored struct {
+		Messages []struct {
+			Content []struct {
+				Type string `json:"type"`
+				File struct {
+					URL      string `json:"url"`
+					Name     string `json:"name"`
+					MimeType string `json:"mime_type"`
+					Size     int    `json:"size"`
+				} `json:"file"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(doc), &stored); err != nil {
+		t.Fatalf("stored document: %v", err)
+	}
+	if len(stored.Messages) != 1 || len(stored.Messages[0].Content) != 1 {
+		t.Fatalf("stored document shape: %.300s", doc)
+	}
+	part := stored.Messages[0].Content[0]
+	if part.Type != "file" || !strings.HasPrefix(part.File.URL, gatewayBlobPrefix+"blob_") ||
+		part.File.Name != "a.pdf" || part.File.MimeType != "application/pdf" || part.File.Size != 4 {
+		t.Fatalf("stored file part = %+v", part)
+	}
+	if e.rec.storedBlobs() != 1 {
+		t.Fatalf("blobs stored = %d, want 1", e.rec.storedBlobs())
+	}
+	row, err := e.mem.ChatBlobByID(context.Background(), strings.TrimPrefix(part.File.URL, gatewayBlobPrefix))
+	if err != nil {
+		t.Fatalf("ChatBlobByID: %v", err)
+	}
+	if row.ChatID != chatID || row.ContentType != "application/pdf" || row.ByteLen != 4 {
+		t.Fatalf("blob row = %+v", row)
+	}
+	if got := e.blobBytes(t, row); !bytes.Equal(got, raw) {
+		t.Fatalf("stored bytes = %q, want %q", got, raw)
+	}
+}
+
+// A file part's media type must at least be a syntactically valid one; a bad
+// one refuses the whole turn exactly as a bad image type does.
+func TestFilePartRefusesMalformedMediaType(t *testing.T) {
+	e := newBlobTestEnv(t, true, 0)
+	chatID := e.emptyChat(t)
+	before := string(e.stored(t, chatID))
+
+	for _, url := range []string{"data:not a type;base64,AAEC", "data:foo;base64,AAEC", "data:*/*;base64,AAEC"} {
+		_, err := e.send(chatID, json.RawMessage(fmt.Sprintf(
+			`[{"type":"file","file":{"url":%q,"name":"a.bin"}}]`, url)))
+		if !errors.Is(err, ErrChatBlobTypeUnsupported) {
+			t.Fatalf("%s: PrepareChatRun = %v, want ErrChatBlobTypeUnsupported", url, err)
+		}
+	}
+	if e.rec.storedBlobs() != 0 || len(e.rec.saves) != 0 {
+		t.Fatalf("a refused turn reached the store: %d saves, %d blobs", len(e.rec.saves), e.rec.storedBlobs())
+	}
+	if after := string(e.stored(t, chatID)); after != before {
+		t.Fatalf("a refused turn changed the document:\n before %s\n after  %s", before, after)
+	}
+}
+
+// Only the allow-listed types may be shown inline.
+func TestInlineChatBlobType(t *testing.T) {
+	for mediaType, want := range map[string]bool{
+		"image/png": true, "audio/wav": true, "text/html": false, "image/svg+xml": false, "application/pdf": false,
+	} {
+		if got := InlineChatBlobType(mediaType); got != want {
+			t.Errorf("InlineChatBlobType(%q) = %v, want %v", mediaType, got, want)
+		}
+	}
+}
+
+// A file kept for an agent session is a blob of the chat that no transcript
+// references. Neither a later run commit (which prunes the older answers'
+// audio under the thread's retention) nor a retroactive audio prune deletes
+// it: both delete only the ids of the audio they rewrote. [Review Focus 4]
+func TestKeptToolFileSurvivesCommitAndAudioPrune(t *testing.T) {
+	forEachRetentionLeg(t, keptToolFileSurvivesCommitAndAudioPrune)
+}
+
+func TestKeptToolFileSurvivesCommitAndAudioPruneOnPostgres(t *testing.T) {
+	keptToolFileSurvivesCommitAndAudioPrune(t, newPostgresRetentionEnv(t))
+}
+
+func keptToolFileSurvivesCommitAndAudioPrune(t *testing.T, e *retentionEnv) {
+	t.Helper()
+	ctx := context.Background()
+	chatID := e.newChat(t, `{"settings":{},"messages":[]}`)
+	first := e.turn(t, chatID, keepLast(1), 1)
+
+	pdf := []byte("%PDF-")
+	id, err := e.svc.KeepToolFile(ctx, e.owner, chatID, "r.pdf", "application/pdf", pdf)
+	if err != nil {
+		t.Fatalf("KeepToolFile: %v", err)
+	}
+	if !blobIDPattern.MatchString(id) {
+		t.Fatalf("id = %q, want a blob id", id)
+	}
+
+	saves := len(e.rec.saves)
+	e.turn(t, chatID, keepLast(1), 2) // the commit prunes the first answer's audio
+	if len(e.rec.saves) <= saves {
+		t.Fatal("the turn did not commit")
+	}
+	if got := e.rec.deletes[len(e.rec.deletes)-1]; !sameIDs(got, first) {
+		t.Fatalf("the run commit deleted %v, want only the pruned answer's %v", got, first)
+	}
+	if err := e.svc.PruneChatAudio(ctx, e.owner, chatID, 0); err != nil {
+		t.Fatalf("PruneChatAudio(0): %v", err)
+	}
+
+	raw, mediaType, err := e.svc.ChatBlobBytes(ctx, e.owner, id)
+	if err != nil || mediaType != "application/pdf" || !bytes.Equal(raw, pdf) {
+		t.Fatalf("kept file after commit and prune = %q %q %v; want the pdf", raw, mediaType, err)
+	}
+	if strings.Contains(string(e.messagesRaw(t, chatID)), id) {
+		t.Fatal("the kept file is in the transcript")
+	}
+}
+
+// KeepToolFile needs the access posting a message needs, checks the type's
+// syntax and the per-blob cap, and seals the bytes like every chat blob.
+func TestKeepToolFileRules(t *testing.T) {
+	e := newBlobTestEnv(t, true, 8)
+	ctx := context.Background()
+	chatID := e.emptyChat(t)
+
+	id, err := e.svc.KeepToolFile(ctx, e.owner, chatID, "a.bin", "application/octet-stream", []byte("12345678"))
+	if err != nil {
+		t.Fatalf("a file at the cap: %v", err)
+	}
+	row, err := e.mem.ChatBlobByID(ctx, id)
+	if err != nil || row.ChatID != chatID || row.ByteLen != 8 || row.KeyVersion == 0 || bytes.Contains(row.Blob, []byte("12345678")) {
+		t.Fatalf("stored row = %+v, %v; want a sealed blob of the chat", row, err)
+	}
+	if got := e.blobBytes(t, row); string(got) != "12345678" {
+		t.Fatalf("opened = %q", got)
+	}
+	if _, err := e.svc.KeepToolFile(ctx, e.owner, chatID, "a.bin", "application/octet-stream", []byte("123456789")); !errors.Is(err, ErrChatBlobTooLarge) {
+		t.Fatalf("over the cap = %v, want ErrChatBlobTooLarge", err)
+	}
+	for _, mt := range []string{"", "pdf", "*/*", "text/plain; charset=utf-8", "Text/Plain"} {
+		if _, err := e.svc.KeepToolFile(ctx, e.owner, chatID, "a", mt, []byte("x")); !errors.Is(err, ErrChatBlobTypeUnsupported) {
+			t.Fatalf("type %q = %v, want ErrChatBlobTypeUnsupported", mt, err)
+		}
+	}
+	if _, err := e.svc.KeepToolFile(ctx, e.owner, chatID, "a", "text/plain", nil); !errors.Is(err, ErrChatBlobTypeUnsupported) {
+		t.Fatalf("empty = %v, want ErrChatBlobTypeUnsupported", err)
+	}
+	if _, err := e.svc.KeepToolFile(ctx, chatToken("usr_b"), chatID, "a", "text/plain", []byte("x")); !errors.Is(err, ErrChatNotFound) {
+		t.Fatalf("another user = %v, want ErrChatNotFound", err)
+	}
+	if _, err := e.svc.KeepToolFile(ctx, e.owner, "chat_missing", "a", "text/plain", []byte("x")); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing chat = %v, want store.ErrNotFound", err)
+	}
+}
+
+// A reader of a shared project chat may read it but not post to it, so it may
+// not keep files in it either; a writer may.
+func TestKeepToolFileNeedsWriteAccess(t *testing.T) {
+	e := newSharedChatEnv(t)
+	shared := e.chat("usr_w1", true)
+	if _, err := e.svc.KeepToolFile(e.ctx, chatToken("usr_r"), shared.ID, "a", "text/plain", []byte("x")); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("reader = %v, want ErrPrincipalForbidden", err)
+	}
+	if _, err := e.svc.KeepToolFile(e.ctx, chatToken("usr_w2"), shared.ID, "a", "text/plain", []byte("x")); err != nil {
+		t.Fatalf("writer = %v", err)
+	}
+}
+
+// ChatBlobForChat serves a blob only through the chat it belongs to: the same
+// owner naming it from another of their chats, another user naming it from
+// its own chat, no chat at all and an unknown id are all the same not-found,
+// so a tool call never learns that the blob exists elsewhere.
+func TestChatBlobForChat(t *testing.T) {
+	e := newBlobTestEnv(t, true, 0)
+	ctx := context.Background()
+	chatA, chatB := e.emptyChat(t), e.emptyChat(t)
+	id, err := e.svc.KeepToolFile(ctx, e.owner, chatA, "r.pdf", "application/pdf", []byte("%PDF-1"))
+	if err != nil {
+		t.Fatalf("KeepToolFile: %v", err)
+	}
+
+	raw, mediaType, err := e.svc.ChatBlobForChat(ctx, e.owner, chatA, id)
+	if err != nil || string(raw) != "%PDF-1" || mediaType != "application/pdf" {
+		t.Fatalf("own chat = %q %q %v, want the pdf", raw, mediaType, err)
+	}
+	for name, c := range map[string]struct {
+		owner      auth.Token
+		chatID, id string
+	}{
+		"another chat of the owner": {e.owner, chatB, id},
+		"no chat":                   {e.owner, "", id},
+		"another user":              {chatToken("usr_b"), chatA, id},
+		"unknown id":                {e.owner, chatA, "blob_00000000000000000000000000000000"},
+	} {
+		if _, _, err := e.svc.ChatBlobForChat(ctx, c.owner, c.chatID, c.id); !errors.Is(err, ErrChatBlobNotFound) {
+			t.Errorf("%s = %v, want ErrChatBlobNotFound", name, err)
+		}
+	}
+}

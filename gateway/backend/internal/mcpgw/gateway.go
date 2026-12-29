@@ -82,16 +82,30 @@ func (g *Gateway) logger() *slog.Logger {
 	return slog.Default()
 }
 
-// settings is the server's calls-per-minute limit and approval setting.
-func (g *Gateway) settings(srv routing.McpServer) (int, string) {
+// callsPerMinute is the server's calls-per-minute limit.
+func (g *Gateway) callsPerMinute(srv routing.McpServer) int {
 	if g.o.Settings == nil {
-		return defaultCallsPerMinute, ""
+		return defaultCallsPerMinute
 	}
-	limit, approval := g.o.Settings(srv)
-	if limit <= 0 {
-		limit = defaultCallsPerMinute
+	if limit, _ := g.o.Settings(srv); limit > 0 {
+		return limit
 	}
-	return limit, approval
+	return defaultCallsPerMinute
+}
+
+// approval is the server's approval setting, the one reading of it every
+// approval decision uses (the chat's tool list, an agent session's call, and
+// the save of either judged against a files server's write tool): Settings'
+// answer, or, when that is "" (no Settings, settings that do not parse), the
+// stored setting with the kind's default (mcpconf.ApprovalOf), so settings
+// that cannot be read never make a tool that asks by default run unasked.
+func (g *Gateway) approval(srv routing.McpServer) string {
+	if g.o.Settings != nil {
+		if _, approval := g.o.Settings(srv); approval != "" {
+			return approval
+		}
+	}
+	return mcpconf.ApprovalOf(srv.Kind, srv.Settings)
 }
 
 // effectiveServers is the principal's current effective set, enabled servers
@@ -234,20 +248,28 @@ func objectSchema(raw json.RawMessage) (json.RawMessage, bool) {
 // admit applies the rate limit of e's server to p, or returns the
 // rate_limited tool error with a retry hint.
 func (g *Gateway) admit(e entry, p Principal) (Result, bool) {
-	limit, _ := g.settings(e.srv)
-	return g.allow(e.srv.ID, p, limit)
+	return g.allow(e.srv.ID, p, g.callsPerMinute(e.srv))
 }
 
 // approve asks Options.Approval about a call of an agent session (a run token) to a server
-// whose approval is required, and returns "" to let the call run or the tool error code.
-// Calls outside agent sessions, to auto servers, or without a configured Approval pass.
+// whose approval is required, or whose save_to needs one (SaveToApproval, judged against
+// the write tools of the principal's effective files servers), and returns "" to let the
+// call run or the tool error code. Calls outside agent sessions, auto calls, or calls
+// without a configured Approval pass. A directory error while judging a save asks.
 //
 // The wait also ends when request, the HTTP request, is done: the SDK's stateless handler
 // does not cancel the context of a tool call when the client drops the connection, and the
 // approval must be withdrawn then.
 func (g *Gateway) approve(ctx, request context.Context, p Principal, e entry, args json.RawMessage) string {
-	if g.o.Approval == nil || p.Token.AgentSessionID == "" ||
-		ToolApproval(e.srv, e.tool, mcpconf.ApprovalOf(e.srv.Kind, e.srv.Settings)) != mcpconf.ApprovalRequired {
+	if g.o.Approval == nil || p.Token.AgentSessionID == "" {
+		return ""
+	}
+	needed := ToolApproval(e.srv, e.tool, g.approval(e.srv)) == mcpconf.ApprovalRequired
+	if policy := mcpconf.SaveToOf(e.srv.Kind, e.srv.Settings); !needed && SavesFile(e.srv, args) {
+		// Only a call that saves pays for reading the effective set.
+		needed = SaveToApproval(args, policy, g.filesWriteTools(ctx, p)) == mcpconf.ApprovalRequired
+	}
+	if !needed {
 		return ""
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -265,6 +287,30 @@ func (g *Gateway) approve(ctx, request context.Context, p Principal, e entry, ar
 		return ApprovalDenied
 	}
 	return code
+}
+
+// filesWriteTools are the write tools of p's effective builtin_files servers,
+// each with the approval its server's setting gives it: what a save under the
+// files rules is judged against (SaveToApproval). A directory error gives
+// none, so such a save asks.
+func (g *Gateway) filesWriteTools(ctx context.Context, p Principal) []NamedTool {
+	servers, err := g.effectiveServers(ctx, p)
+	if err != nil {
+		g.logger().WarnContext(ctx, "mcp: reading the effective servers for a save failed", "error", err)
+		return nil
+	}
+	var out []NamedTool
+	for _, srv := range servers {
+		if srv.Kind != mcpconf.KindFiles {
+			continue
+		}
+		write := Tool{Name: filesWriteTool}
+		out = append(out, NamedTool{
+			ServerID: srv.ID, ServerSlug: srv.Slug, ServerKind: srv.Kind, Tool: write,
+			Approval: ToolApproval(srv, write, g.approval(srv)),
+		})
+	}
+	return out
 }
 
 // unknownToolServer is the pseudo server id the rate limit counts refused

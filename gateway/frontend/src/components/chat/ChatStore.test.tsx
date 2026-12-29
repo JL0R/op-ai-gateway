@@ -286,6 +286,7 @@ function Probe({ altModelId = '' }: { altModelId?: string } = {}) {
                 if (p.type === 'image_url') return `image_url:${p.image_url.url}`;
                 if (p.type === 'audio_url') return `audio_url:${p.audio_url.url}`;
                 if (p.type === 'audio_removed') return 'audio_removed';
+                if (p.type === 'file') return `file:${p.file.url}`;
                 return `text:${p.text}`;
               })
               .join('|')

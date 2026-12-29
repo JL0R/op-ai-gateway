@@ -747,11 +747,19 @@ groups; switching the files module on shows the panel but grants no tools.
 
 | Limit | Value |
 |---|---|
-| bytes one `read` returns | 256 KiB (a binary file, one with a NUL in its first 8 KiB, returns metadata and a download path instead) |
+| bytes one `read` returns | 256 KiB of text |
+| a binary file a `read` returns (one with a NUL in its first 8 KiB) | 20 MiB, as metadata and an embedded `resource` with the bytes; a larger one returns metadata and a download path instead |
 | lines of a `read` | 2000 by default; a line over the byte cap sets `truncated` and points to `offset_byte` |
-| content of a `write`, and the file an `edit` works on | 1 MiB |
+| `content` of a `write`, and the file an `edit` works on | 1 MiB |
+| `source` of a `write` | 20 MiB |
 | `list` | depth 1 by default, at most 5; at most 1000 entries (`truncated`) |
 | `search` | 100 results by default, at most 200; files over 1 MiB are skipped; 32 MiB scanned in total (`scan_limit_reached`) |
+
+**Binary files and sources.** A binary file a model reads comes back as a file, not as text: in a chat the chat
+loop keeps it as a file of the chat the model names as `blob_<id>`, and an external client gets the bytes ([MCP
+Gateway §20](mcp-gateway.md#20-the-built-in-files-server)). `write` takes either `content` (text) or a `source`
+(a chat file reference, another area path or a base64 `data:` URL), never both; a source is read as the caller,
+with the same rights and refusals as `read`, and its bytes are stored as they are.
 
 **Writes never overwrite silently.** `write` and `edit` name the version they replace (`expected_version`):
 omitted on an existing path it is a tool error that tells the model to read the file first; a stale version

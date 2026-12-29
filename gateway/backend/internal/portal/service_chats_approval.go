@@ -402,7 +402,7 @@ func withSettingsValue(settings json.RawMessage, key string, v any) (json.RawMes
 // round's images (otherwise each image is a text note). Calls without a result
 // are left out, and a round left with no call and no text is skipped. Every
 // image the chat blob store would refuse becomes its text note first
-// (vetToolImages, the rule the stored document follows), so the live rounds
+// (vetToolMedia, the rule the stored document follows), so the live rounds
 // read exactly as their replay will: an image the store refuses never reaches
 // the model. Stored image references are resolved to their bytes for chatID.
 func (s *Service) ToolRoundsHistory(ctx context.Context, chatID string, rounds []ToolRound, modelHasVision bool) ([]ChatAPIMessage, error) {
@@ -456,13 +456,13 @@ func (s *Service) vettedToolResults(ctx context.Context, chatID string, results 
 	out, copied := results, false
 	for i, res := range results {
 		parts := normalizedToolParts(res.Content)
-		if !slices.ContainsFunc(parts, func(p toolContentPart) bool { return p.ImageURL != "" }) {
+		if !slices.ContainsFunc(parts, func(p toolContentPart) bool { return p.isMedia() }) {
 			continue
 		}
 		if !copied {
 			out, copied = slices.Clone(results), true
 		}
-		out[i].Content = toolPartsJSON(s.vetToolImages(ctx, chatID, parts))
+		out[i].Content = toolPartsJSON(s.vetToolMedia(ctx, chatID, parts))
 	}
 	return out
 }

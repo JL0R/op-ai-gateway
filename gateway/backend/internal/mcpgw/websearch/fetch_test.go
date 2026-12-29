@@ -6,14 +6,18 @@ package websearch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/files"
+	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/safefetch/safefetchtest"
@@ -293,15 +297,80 @@ func TestWebFetchContentTypes(t *testing.T) {
 			}
 		})
 	}
-	for _, ct := range []string{"application/pdf", "image/png", "application/octet-stream"} {
-		t.Run(ct, func(t *testing.T) {
-			ts := serve(t, ct, "%PDF-1.7 binary")
-			res := callFetch(t, s, srv, fetchArgs(ts.URL))
-			if res.ErrorCode != "unsupported_content_type" {
-				t.Errorf("result = %+v", res)
+	for _, c := range []struct{ ct, want string }{
+		{"application/pdf", "application/pdf"},
+		{"image/PNG; name=x", "image/png"},
+		{"application/octet-stream", "application/octet-stream"},
+	} {
+		t.Run(c.ct, func(t *testing.T) {
+			body := "%PDF-1.7 binary\x00\x01"
+			ts := serve(t, c.ct, body)
+			res := callFetch(t, s, srv, fetchArgs(ts.URL+"/doc.bin?x=1"))
+			if res.IsError || len(res.Content) != 2 {
+				t.Fatalf("result = %+v", res)
+			}
+			wantText := fmt.Sprintf("url: %s/doc.bin?x=1\ncontent_type: %s\nbytes: %d", ts.URL, c.want, len(body))
+			if got := resText(res); got != wantText {
+				t.Errorf("text = %q, want %q", got, wantText)
+			}
+			r := res.Content[1]
+			if r.Type != "resource" || string(r.Data) != body || r.MimeType != c.want || r.URI != ts.URL+"/doc.bin?x=1" {
+				t.Errorf("resource = %+v", r)
 			}
 		})
 	}
+	t.Run("a binary body without a content type is sniffed", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header()["Content-Type"] = nil
+			_, _ = w.Write([]byte("%PDF-1.7\n%\xe2\xe3\xcf\xd3"))
+		}))
+		defer ts.Close()
+		res := callFetch(t, s, srv, fetchArgs(ts.URL))
+		if res.IsError || len(res.Content) != 2 || res.Content[1].MimeType != "application/pdf" ||
+			!strings.Contains(resText(res), "content_type: application/pdf\n") {
+			t.Errorf("result = %+v", res)
+		}
+	})
+	t.Run("an empty binary body has no resource", func(t *testing.T) {
+		ts := serve(t, "application/pdf", "")
+		res := callFetch(t, s, srv, fetchArgs(ts.URL))
+		if res.IsError || len(res.Content) != 1 || !strings.HasSuffix(resText(res), "\nbytes: 0") {
+			t.Errorf("result = %+v", res)
+		}
+	})
+	t.Run("the content-disposition name is named", func(t *testing.T) {
+		for disp, want := range map[string]string{
+			`attachment; filename="report.pdf"`:                "\nname: report.pdf",
+			`attachment; filename*=UTF-8''Gr%C3%B6%C3%9Fe.pdf`: "\nname: Größe.pdf",
+			`attachment; filename="..\\..\\etc\\x.pdf"`:        "\nname: x.pdf",
+			`attachment; filename="a/b/c.pdf"`:                 "\nname: c.pdf",
+			"attachment; filename=\"bad\tname.pdf\"":           "",
+			`attachment; filename=".."`:                        "",
+			`attachment`:                                       "",
+			`garbage;;`:                                        "",
+		} {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/pdf")
+				w.Header().Set("Content-Disposition", disp)
+				_, _ = w.Write([]byte("%PDF"))
+			}))
+			res := callFetch(t, s, srv, fetchArgs(ts.URL+"/download"))
+			ts.Close()
+			text := resText(res)
+			if want == "" && strings.Contains(text, "name:") || want != "" && !strings.HasSuffix(text, want) {
+				t.Errorf("%s: text = %q, want suffix %q", disp, text, want)
+			}
+			if len(res.Content) != 2 || res.Content[1].URI != ts.URL+"/download" {
+				t.Fatalf("%s: the resource URI is not the final URL: %+v", disp, res.Content)
+			}
+			if wantName := strings.TrimPrefix(want, "\nname: "); res.Content[1].Name != wantName {
+				t.Errorf("%s: resource name = %q, want %q", disp, res.Content[1].Name, wantName)
+			}
+			if wantFile := strings.TrimPrefix(want, "\nname: "); want != "" && mcpgw.FileName(res.Content[1]) != wantFile {
+				t.Errorf("%s: chat file name = %q, want %q", disp, mcpgw.FileName(res.Content[1]), wantFile)
+			}
+		}
+	})
 	t.Run("latin1 plain text", func(t *testing.T) {
 		ts := serve(t, "text/plain; charset=iso-8859-1", "Gr\xf6\xdfe")
 		if res := callFetch(t, s, srv, fetchArgs(ts.URL)); !strings.Contains(resText(res), "Größe") {
@@ -421,14 +490,30 @@ func TestWebFetchResultHead(t *testing.T) {
 
 func TestWebFetchListedAndDescribed(t *testing.T) {
 	tools, err := New(Options{}).Tools(context.Background(), mcpgw.Principal{}, routing.McpServer{})
-	if err != nil || len(tools) != 2 || tools[1].Name != "web_fetch" || !tools[1].ReadOnly {
+	if err != nil || len(tools) != 2 || tools[1].Name != "web_fetch" {
 		t.Fatalf("tools = %+v, %v", tools, err)
+	}
+	// save_to writes, so web_fetch is not read-only; a save never overwrites
+	// (not destructive) and a repeated one writes again (not idempotent).
+	if h := tools[1].Hints; tools[1].ReadOnly || h == nil || h.Destructive || h.Idempotent {
+		t.Errorf("web_fetch hints = read-only %v, %+v; want not read-only, not destructive, not idempotent", tools[1].ReadOnly, h)
+	}
+	if !tools[0].ReadOnly || tools[0].Hints != nil {
+		t.Errorf("web_search = read-only %v, hints %+v; want read-only, no hints", tools[0].ReadOnly, tools[0].Hints)
 	}
 	if !strings.Contains(tools[1].Description, "untrusted") {
 		t.Errorf("the description does not call the content untrusted: %q", tools[1].Description)
 	}
-	if !json.Valid(tools[1].InputSchema) {
-		t.Errorf("schema is not valid JSON")
+	var schema struct {
+		Properties map[string]struct {
+			Type string `json:"type"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(tools[1].InputSchema, &schema); err != nil {
+		t.Fatalf("schema is not valid JSON: %v", err)
+	}
+	if schema.Properties["save_to"].Type != "string" {
+		t.Errorf("the schema offers no save_to string: %s", tools[1].InputSchema)
 	}
 }
 
@@ -489,5 +574,227 @@ func TestConvertHTMLReleasesSlotOnPanic(t *testing.T) {
 			<-convertSlots
 		}
 		t.Fatalf("%d conversion slots leaked after panics", n)
+	}
+}
+
+// fakeSaver records the saves web_fetch asks for and answers with saved or err.
+type fakeSaver struct {
+	mu    sync.Mutex
+	calls []savedCall
+	saved string // "" answers the requested path
+	err   error
+}
+
+type savedCall struct {
+	p      mcpgw.Principal
+	policy string
+	path   string
+	file   filesrc.File
+}
+
+func (f *fakeSaver) Save(_ context.Context, p mcpgw.Principal, policy, path string, file filesrc.File) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, savedCall{p, policy, path, file})
+	if f.err != nil {
+		return "", f.err
+	}
+	if f.saved != "" {
+		return f.saved, nil
+	}
+	return path, nil
+}
+
+func (*fakeSaver) AreaAccess(context.Context, mcpgw.Principal, string) error { return nil }
+
+func (f *fakeSaver) last(t *testing.T) savedCall {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) != 1 {
+		t.Fatalf("saver called %d times, want once", len(f.calls))
+	}
+	return f.calls[0]
+}
+
+func savingFetch(t *testing.T, saver filesrc.Saver) *Server {
+	t.Helper()
+	s, _ := loopbackFetch(t)
+	s.opts.Saver = saver
+	return s
+}
+
+func callFetchAs(t *testing.T, s *Server, p mcpgw.Principal, srv routing.McpServer, args string) mcpgw.Result {
+	t.Helper()
+	res, err := s.Call(context.Background(), p, srv, "web_fetch", json.RawMessage(args))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func TestWebFetchSaveTo(t *testing.T) {
+	body := "%PDF-1.7 raw\x00bytes"
+	pdf := serve(t, "application/pdf; qs=1", body)
+	who := mcpgw.Principal{Token: auth.Token{ID: "tok_1", UserID: "usr_1"}}
+
+	t.Run("a binary file is saved and the path named", func(t *testing.T) {
+		saver := &fakeSaver{}
+		s := savingFetch(t, saver)
+		res := callFetchAs(t, s, who, fetchServer(t, nil), fetchArgs(pdf.URL+"/a.pdf", `"save_to":"/me/x.pdf"`))
+		if res.IsError || len(res.Content) != 2 || string(res.Content[1].Data) != body {
+			t.Fatalf("result = %+v", res)
+		}
+		if !strings.HasSuffix(resText(res), fmt.Sprintf("\nbytes: %d\nsaved: /me/x.pdf", len(body))) {
+			t.Errorf("text = %q", resText(res))
+		}
+		c := saver.last(t)
+		if c.p.Token.UserID != "usr_1" || c.policy != mcpconf.SaveToFilesRules || c.path != "/me/x.pdf" {
+			t.Errorf("save = %+v", c)
+		}
+		if string(c.file.Data) != body || c.file.MimeType != "application/pdf" || c.file.Name != "x.pdf" {
+			t.Errorf("saved file = %q %q %q", c.file.Data, c.file.MimeType, c.file.Name)
+		}
+	})
+	t.Run("the server's save_to policy goes to the saver", func(t *testing.T) {
+		saver := &fakeSaver{}
+		s := savingFetch(t, saver)
+		srv := fetchServer(t, map[string]any{"save_to": "area_rights"})
+		callFetchAs(t, s, who, srv, fetchArgs(pdf.URL, `"save_to":"/me/x.pdf"`))
+		if c := saver.last(t); c.policy != mcpconf.SaveToAreaRights {
+			t.Errorf("policy = %q", c.policy)
+		}
+	})
+	t.Run("a conflict copy is the path named", func(t *testing.T) {
+		saver := &fakeSaver{saved: "/me/x (conflict).pdf"}
+		res := callFetchAs(t, savingFetch(t, saver), who, fetchServer(t, nil), fetchArgs(pdf.URL, `"save_to":"/me/x.pdf"`))
+		if !strings.HasSuffix(resText(res), "\nsaved: /me/x (conflict).pdf") {
+			t.Errorf("text = %q", resText(res))
+		}
+	})
+	t.Run("a refused save keeps the content and names the refusal", func(t *testing.T) {
+		saver := &fakeSaver{err: files.Refuse("files.exists", "/me/x.pdf already exists; a save never overwrites, choose a new path")}
+		res := callFetchAs(t, savingFetch(t, saver), who, fetchServer(t, nil), fetchArgs(pdf.URL, `"save_to":"/me/x.pdf"`))
+		if res.IsError || len(res.Content) != 2 || string(res.Content[1].Data) != body {
+			t.Fatalf("result = %+v", res)
+		}
+		want := "\nsave_error: files.exists: /me/x.pdf already exists; a save never overwrites, choose a new path"
+		if !strings.HasSuffix(resText(res), want) || strings.Contains(resText(res), "saved:") {
+			t.Errorf("text = %q", resText(res))
+		}
+	})
+	t.Run("a failing save keeps the content and names no cause", func(t *testing.T) {
+		saver := &fakeSaver{err: errors.New("dial tcp 10.0.0.9:443: connection refused")}
+		res := callFetchAs(t, savingFetch(t, saver), who, fetchServer(t, nil), fetchArgs(pdf.URL, `"save_to":"/me/x.pdf"`))
+		if res.IsError || len(res.Content) != 2 {
+			t.Fatalf("result = %+v", res)
+		}
+		if !strings.HasSuffix(resText(res), "\nsave_error: save_failed: the file could not be saved") || strings.Contains(resText(res), "10.0.0.9") {
+			t.Errorf("text = %q", resText(res))
+		}
+	})
+	t.Run("a text page saves its raw body and keeps its text", func(t *testing.T) {
+		saver := &fakeSaver{}
+		page := serve(t, "text/html; charset=utf-8", "<html><title>T</title><body><h1>H</h1></body></html>")
+		res := callFetchAs(t, savingFetch(t, saver), who, fetchServer(t, nil), fetchArgs(page.URL, `"save_to":"/me/p.html"`))
+		want := "URL: " + page.URL + "\nTitle: T\n\n# H\n\nsaved: /me/p.html"
+		if res.IsError || len(res.Content) != 1 || resText(res) != want {
+			t.Errorf("text = %q, want %q", resText(res), want)
+		}
+		c := saver.last(t)
+		if string(c.file.Data) != "<html><title>T</title><body><h1>H</h1></body></html>" || c.file.MimeType != "text/html" || c.file.Name != "p.html" {
+			t.Errorf("saved file = %q %q %q", c.file.Data, c.file.MimeType, c.file.Name)
+		}
+	})
+	t.Run("a cut text download is not saved", func(t *testing.T) {
+		saver := &fakeSaver{}
+		big := serve(t, "text/plain", strings.Repeat("z", 70000))
+		srv := fetchServer(t, map[string]any{"fetch_max_bytes": 65536})
+		res := callFetchAs(t, savingFetch(t, saver), who, srv, fetchArgs(big.URL, `"save_to":"/me/z.txt"`, `"start_index":60000`))
+		want := truncatedDownloadMsg + "\n\nsave_error: files.too_large: the download was cut at fetch_max_bytes (65536 bytes); a cut file is not saved"
+		if res.IsError || !strings.HasSuffix(resText(res), want) {
+			t.Errorf("text ends %q, want %q", resText(res)[max(0, len(resText(res))-200):], want)
+		}
+		if len(saver.calls) != 0 {
+			t.Errorf("a cut download was saved")
+		}
+	})
+	t.Run("an empty save_to saves nothing", func(t *testing.T) {
+		saver := &fakeSaver{}
+		res := callFetchAs(t, savingFetch(t, saver), who, fetchServer(t, nil), fetchArgs(pdf.URL, `"save_to":""`))
+		if res.IsError || strings.Contains(resText(res), "save") || len(saver.calls) != 0 {
+			t.Errorf("result = %+v, %d saves", res, len(saver.calls))
+		}
+	})
+	t.Run("refusals before the fetch", func(t *testing.T) {
+		var hits int
+		var mu sync.Mutex
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			hits++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write([]byte("%PDF"))
+		}))
+		defer ts.Close()
+		for name, c := range map[string]struct {
+			saver      filesrc.Saver
+			args, code string
+		}{
+			"no saver":         {nil, fetchArgs(ts.URL, `"save_to":"/me/x.pdf"`), "files.module_disabled"},
+			"not an area path": {&fakeSaver{}, fetchArgs(ts.URL, `"save_to":"x.pdf"`), "invalid_arguments"},
+			"not a string":     {&fakeSaver{}, fetchArgs(ts.URL, `"save_to":5`), "invalid_arguments"},
+		} {
+			res := callFetchAs(t, savingFetch(t, c.saver), who, fetchServer(t, nil), c.args)
+			if !res.IsError || res.ErrorCode != c.code {
+				t.Errorf("%s: result = %+v, want error %s", name, res, c.code)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if hits != 0 {
+			t.Errorf("a refused save_to still fetched %d times", hits)
+		}
+	})
+}
+
+// A binary download over fetch_max_bytes is refused: a cut file is no file.
+func TestWebFetchBinaryStaysWithinFetchMaxBytes(t *testing.T) {
+	saver := &fakeSaver{}
+	s := savingFetch(t, saver)
+	srv := fetchServer(t, map[string]any{"fetch_max_bytes": 65536})
+	at := serve(t, "application/pdf", strings.Repeat("p", 65536))
+	if res := callFetch(t, s, srv, fetchArgs(at.URL)); res.IsError || len(res.Content) != 2 || len(res.Content[1].Data) != 65536 {
+		t.Fatalf("a file at the cap = %+v", res.IsError)
+	}
+	over := serve(t, "application/pdf", strings.Repeat("p", 65537))
+	res := callFetch(t, s, srv, fetchArgs(over.URL, `"save_to":"/me/big.pdf"`))
+	if !res.IsError || res.ErrorCode != "fetch_failed" || resText(res) != "fetch_failed: the file is larger than fetch_max_bytes (65536 bytes)" {
+		t.Errorf("result = %+v", res)
+	}
+	if len(saver.calls) != 0 {
+		t.Errorf("an oversized file was saved")
+	}
+}
+
+func TestDispositionName(t *testing.T) {
+	long := strings.Repeat("a", 252) + ".pdf"
+	for header, want := range map[string]string{
+		`attachment; filename="report.pdf"`:                                       "report.pdf",
+		`attachment; filename="` + long + `"`:                                     "",
+		`attachment; filename="` + long[4:] + `"`:                                 long[4:],
+		"attachment; filename=\"\xff\xfe.pdf\"":                                   "",
+		`attachment; filename="plain.pdf"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf`: "résumé.pdf",
+		`attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf; filename="plain.pdf"`: "résumé.pdf",
+		`attachment; filename="plain.pdf"; filename*=UTF-8''%FF.pdf`:              "",
+		`attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe`:                    "",
+		`attachment; filename*=UTF-8''a%E2%80%8Bb.pdf`:                            "",
+		`attachment; filename*=UTF-8''a%E2%80%A8b.pdf`:                            "",
+		`attachment; filename*=UTF-8''a%C2%85b.pdf`:                               "",
+		`attachment; filename="dir\\sub\\x.pdf"`:                                  "x.pdf",
+	} {
+		if got := dispositionName(header); got != want {
+			t.Errorf("dispositionName(%q) = %q, want %q", header, got, want)
+		}
 	}
 }

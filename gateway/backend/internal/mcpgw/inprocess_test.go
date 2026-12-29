@@ -336,3 +336,98 @@ func TestFilesReadToolsNeedNoApproval(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveToApproval(t *testing.T) {
+	filesWrite := func(approval string) NamedTool {
+		return NamedTool{Name: "files_write", ServerKind: mcpconf.KindFiles, Approval: approval, Tool: Tool{Name: "write"}}
+	}
+	filesRead := NamedTool{Name: "files_read", ServerKind: mcpconf.KindFiles, Approval: mcpconf.ApprovalAuto, Tool: Tool{Name: "read", ReadOnly: true}}
+	other := NamedTool{Name: "box_write", ServerKind: "container", Approval: mcpconf.ApprovalAuto, Tool: Tool{Name: "write"}}
+	const saving = `{"url":"https://x.test","save_to":"/me/a.html"}`
+	for name, c := range map[string]struct {
+		args, policy string
+		tools        []NamedTool
+		want         string
+	}{
+		"no save_to":               {`{"url":"https://x.test"}`, mcpconf.SaveToFilesRules, []NamedTool{filesWrite(mcpconf.ApprovalRequired)}, ""},
+		"save_to null":             {`{"save_to":null}`, mcpconf.SaveToFilesRules, nil, ""},
+		"save_to empty":            {`{"save_to":""}`, mcpconf.SaveToFilesRules, nil, ""},
+		"not an object":            {`[1]`, mcpconf.SaveToFilesRules, nil, ""},
+		"a kind without save_to":   {saving, "", nil, ""},
+		"files write required":     {saving, mcpconf.SaveToFilesRules, []NamedTool{filesRead, filesWrite(mcpconf.ApprovalRequired)}, mcpconf.ApprovalRequired},
+		"files write auto":         {saving, mcpconf.SaveToFilesRules, []NamedTool{filesRead, filesWrite(mcpconf.ApprovalAuto)}, mcpconf.ApprovalAuto},
+		"one of two files servers": {saving, mcpconf.SaveToFilesRules, []NamedTool{filesWrite(mcpconf.ApprovalAuto), filesWrite(mcpconf.ApprovalRequired)}, mcpconf.ApprovalRequired},
+		"no files write in view":   {saving, mcpconf.SaveToFilesRules, []NamedTool{filesRead, other}, mcpconf.ApprovalRequired},
+		"unknown policy":           {saving, "bogus", []NamedTool{filesWrite(mcpconf.ApprovalAuto)}, mcpconf.ApprovalAuto},
+		"area rights":              {saving, mcpconf.SaveToAreaRights, []NamedTool{filesWrite(mcpconf.ApprovalRequired)}, mcpconf.ApprovalAuto},
+		"save_to not a string":     {`{"save_to":5}`, mcpconf.SaveToFilesRules, nil, mcpconf.ApprovalRequired},
+		// The tools decode their arguments into a struct: keys match without case, the last wins.
+		"upper-case key":        {`{"SAVE_TO":"/me/x"}`, mcpconf.SaveToFilesRules, nil, mcpconf.ApprovalRequired},
+		"empty then other case": {`{"save_to":"","Save_To":"/me/x"}`, mcpconf.SaveToFilesRules, nil, mcpconf.ApprovalRequired},
+		"other case then empty": {`{"Save_To":"/me/x","save_to":""}`, mcpconf.SaveToFilesRules, nil, ""},
+	} {
+		if got := SaveToApproval(json.RawMessage(c.args), c.policy, c.tools); got != c.want {
+			t.Errorf("%s: SaveToApproval = %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+func TestSavesFile(t *testing.T) {
+	img := routing.McpServer{Kind: mcpconf.KindImages}
+	box := routing.McpServer{Kind: mcpconf.KindContainer}
+	for _, c := range []struct {
+		srv  routing.McpServer
+		args string
+		want bool
+	}{
+		{img, `{"save_to":"/me/x"}`, true},
+		{img, `{"SAVE_TO":"/me/x"}`, true},
+		{img, `{"prompt":"x"}`, false},
+		{box, `{"save_to":"/me/x"}`, false}, // a container tool's own argument
+	} {
+		if got := SavesFile(c.srv, json.RawMessage(c.args)); got != c.want {
+			t.Errorf("SavesFile(%s, %s) = %v, want %v", c.srv.Kind, c.args, got, c.want)
+		}
+	}
+}
+
+// Both save-approval paths read a files server's approval the same way: the
+// chat's tool list and an agent session's save judged against the write tools
+// (filesWriteTools). Settings that do not parse (Settings answers "", as the
+// gateway's does) fall back to the stored setting with the kind's default, so
+// neither path lets a write run unasked.
+func TestApprovalReadSameOnBothPaths(t *testing.T) {
+	for name, c := range map[string]struct {
+		stored string
+		want   string
+	}{
+		"unparsable, approval set": {`{"approval":"auto","calls_per_minute":"x"}`, mcpconf.ApprovalAuto},
+		"garbage":                  {`not json`, mcpconf.ApprovalRequired},
+		"parsed auto":              {`{"approval":"auto"}`, mcpconf.ApprovalAuto},
+	} {
+		srv := routing.McpServer{ID: "srv_files", Slug: "files", Kind: mcpconf.KindFiles, Enabled: true, Settings: json.RawMessage(c.stored)}
+		e := newTestEnv(t, func(o *Options) {
+			o.Builtins[mcpconf.KindFiles] = o.Builtins[fakeKind]
+			// The gateway's Settings answers "" for settings that do not parse.
+			o.Settings = func(s routing.McpServer) (int, string) {
+				if json.Valid(s.Settings) && !strings.Contains(string(s.Settings), `"x"`) {
+					return 0, mcpconf.ApprovalOf(s.Kind, s.Settings)
+				}
+				return 0, ""
+			}
+		})
+		e.builtin.tools = map[string][]Tool{"": {{Name: "write", InputSchema: json.RawMessage(`{"type":"object"}`)}}}
+		e.dir.set("tokA", srv)
+		tools, err := e.g.ListTools(context.Background(), e.principals["tokA"], []string{AllServers})
+		if err != nil || len(tools) != 1 {
+			t.Fatalf("%s: tools %+v, %v", name, tools, err)
+		}
+		agent := e.g.filesWriteTools(context.Background(), e.principals["tokA"])
+		if len(agent) != 1 {
+			t.Fatalf("%s: files write tools %+v", name, agent)
+		}
+		if tools[0].Approval != c.want || agent[0].Approval != c.want {
+			t.Errorf("%s: chat %q, agent %q; want both %q", name, tools[0].Approval, agent[0].Approval, c.want)
+		}
+	}
+}

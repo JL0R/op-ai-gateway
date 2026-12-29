@@ -236,22 +236,65 @@ func TestChatBlobEndpointServesASpeechReplyHardened(t *testing.T) {
 	}
 }
 
-// A row whose type is not an allow-listed type is never served, even to its
-// owner: the store-time allow-list is not the only line of defense. Only the
-// listed audio types are served (wav, and the transcription input formats), so an
-// unlisted subtype and the other spellings of a listed one are refused too.
-func TestChatBlobEndpointNeverServesAnUnlistedType(t *testing.T) {
+// A file of any type is served, but only as a download: the type is stored as
+// the model or the user named it, so a text/html or SVG body must never render
+// in the portal's origin. Hardening headers stay on every response.
+func TestChatBlobEndpointServesFilesAsAttachment(t *testing.T) {
 	e := newChatBlobEnv(t)
 	chatID := e.newChat(t, "usr_a", `{"settings":{},"messages":[]}`)
-	for i, contentType := range []string{"text/html", "image/svg+xml", "application/javascript", "image/png; charset=utf-8", "audio/flac", "audio/x-wav", "audio/wav; codecs=1", "audio/webm; codecs=opus"} {
-		id := fmt.Sprintf("blob_bad_%d", i)
-		e.putBlob(t, chatID, id, contentType, []byte(`<html><script>alert(document.cookie)</script></html>`))
+	for i, contentType := range []string{"text/html", "image/svg+xml", "application/pdf", "application/javascript"} {
+		id := fmt.Sprintf("blob_file_%d", i)
+		raw := []byte(`<html><script>alert(document.cookie)</script></html>`)
+		e.putBlob(t, chatID, id, contentType, raw)
 		rec := e.getBlob(e.cookieA, id)
-		if rec.Code != http.StatusNotFound || errorCodeOf(t, rec.Body.Bytes()) != codeChatBlobNotFound {
-			t.Errorf("%s: status %d, body %.200s; want 404 %s", contentType, rec.Code, rec.Body.String(), codeChatBlobNotFound)
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), raw) {
+			t.Fatalf("%s: status %d, body %.100s", contentType, rec.Code, rec.Body.String())
 		}
-		if strings.Contains(rec.Body.String(), "<script>") || rec.Header().Get("Content-Type") == contentType {
-			t.Errorf("%s: the unlisted payload or type was echoed: %s %.200s", contentType, rec.Header().Get("Content-Type"), rec.Body.String())
+		want := map[string]string{
+			"Content-Type":            contentType,
+			"Content-Disposition":     "attachment",
+			"X-Content-Type-Options":  "nosniff",
+			"Content-Security-Policy": "default-src 'none'",
+		}
+		for name, value := range want {
+			if got := rec.Header().Get(name); got != value {
+				t.Errorf("%s: %s = %q, want %q", contentType, name, got, value)
+			}
+		}
+	}
+}
+
+// Only an exact allow-list match is inline: another spelling of a listed type
+// (case, a parameter), an empty type and an unlisted one are all downloads,
+// with the same hardening. An empty stored type goes out as octet-stream.
+func TestChatBlobEndpointServesUnlistedTypesOnlyAsAttachment(t *testing.T) {
+	e := newChatBlobEnv(t)
+	chatID := e.newChat(t, "usr_a", `{"settings":{},"messages":[]}`)
+	for i, tc := range []struct{ stored, served string }{
+		{"IMAGE/PNG", "IMAGE/PNG"},
+		{"image/png; x=1", "image/png; x=1"},
+		{"", "application/octet-stream"},
+		{"text/html", "text/html"},
+		{"audio/flac", "audio/flac"},
+		{"audio/webm; codecs=opus", "audio/webm; codecs=opus"},
+	} {
+		id := fmt.Sprintf("blob_bad_%d", i)
+		e.putBlob(t, chatID, id, tc.stored, pngLike(64))
+		rec := e.getBlob(e.cookieA, id)
+		if rec.Code != http.StatusOK {
+			t.Errorf("%q: status %d, body %.200s", tc.stored, rec.Code, rec.Body.String())
+			continue
+		}
+		want := map[string]string{
+			"Content-Type":            tc.served,
+			"Content-Disposition":     "attachment",
+			"X-Content-Type-Options":  "nosniff",
+			"Content-Security-Policy": "default-src 'none'",
+		}
+		for name, value := range want {
+			if got := rec.Header().Get(name); got != value {
+				t.Errorf("%q: %s = %q, want %q", tc.stored, name, got, value)
+			}
 		}
 	}
 }

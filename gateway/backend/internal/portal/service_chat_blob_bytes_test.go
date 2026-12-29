@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/store"
+	"regexp"
 	"testing"
 	"time"
 )
@@ -239,31 +240,26 @@ func TestChatBlobBytesRowOfAnotherChatIsNotFound(t *testing.T) {
 	}
 }
 
-// Defense in depth for the XSS hardening: the allow-list is enforced at store
-// time, but the serving path does not rely on that alone. A row whose type is
-// not an allow-listed image type (tampered, or written by a future/other
-// writer) is never served and its type is never echoed.
-func TestChatBlobBytesNeverServesAnUnlistedType(t *testing.T) {
-	for _, contentType := range []string{"text/html", "image/svg+xml", "application/javascript", "IMAGE/PNG", "image/png; charset=utf-8", ""} {
-		t.Run(contentType, func(t *testing.T) {
-			e := newBlobTestEnv(t, true, 0)
-			chatID := e.emptyChat(t)
-			plain := []byte("<script>alert(1)</script>")
-			if err := e.mem.PutChatBlob(context.Background(), store.ChatBlob{
-				ID: "blob_tampered", ChatID: chatID, KeyVersion: capture.KeyVersion, Blob: e.cipher.Seal(plain),
-				ContentType: contentType, ByteLen: int64(len(plain)), CreatedAt: time.Now().UTC(),
-			}); err != nil {
-				t.Fatalf("PutChatBlob: %v", err)
-			}
-
-			got, served, err := e.svc.ChatBlobBytes(context.Background(), e.owner, "blob_tampered")
-			if !errors.Is(err, ErrChatBlobNotFound) {
-				t.Fatalf("type %q: err = %v, want ErrChatBlobNotFound", contentType, err)
-			}
-			if got != nil || served != "" {
-				t.Fatalf("type %q: got %d bytes / type %q, want nothing", contentType, len(got), served)
-			}
-		})
+// A stored file of any media type is served with its stored type; whether it may
+// be shown inline is the serving endpoint's decision (InlineChatBlobType).
+func TestChatBlobBytesServesAStoredFile(t *testing.T) {
+	e := newBlobTestEnv(t, true, 0)
+	chatID := e.emptyChat(t)
+	raw := []byte("%PDF-1.7 body")
+	if _, err := e.send(chatID, json.RawMessage(fmt.Sprintf(
+		`[{"type":"file","file":{"url":%q,"name":"a.pdf"}}]`, dataURL("application/pdf", raw)))); err != nil {
+		t.Fatalf("PrepareChatRun: %v", err)
+	}
+	id := regexp.MustCompile(`blob_[0-9a-f]{32}`).FindString(string(e.stored(t, chatID)))
+	if id == "" {
+		t.Fatal("the stored document carries no blob reference")
+	}
+	got, contentType, err := e.svc.ChatBlobBytes(context.Background(), e.owner, id)
+	if err != nil {
+		t.Fatalf("ChatBlobBytes: %v", err)
+	}
+	if !bytes.Equal(got, raw) || contentType != "application/pdf" {
+		t.Fatalf("served %q as %q, want %q as application/pdf", got, contentType, raw)
 	}
 }
 

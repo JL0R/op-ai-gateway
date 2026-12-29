@@ -32,9 +32,15 @@ type filePortal struct {
 	portal.API
 	mu      sync.Mutex
 	chatIDs []string
-	ensured []string // scope/scopeRef of every EnsureArea
-	meArea  string   // the /me area once ensured
-	off     error    // returned by FileRoots when set
+	ensured []string          // scope/scopeRef of every EnsureArea
+	meArea  string            // the /me area once ensured
+	off     error             // returned by FileRoots when set
+	extra   []portal.AreaRoot // further roots, after the fixed ones
+}
+
+// ChatAccess lets every chat be read; the access rules have their own tests.
+func (p *filePortal) ChatAccess(context.Context, auth.Token, string) (portal.ChatAccessDTO, error) {
+	return portal.ChatAccessDTO{Read: true}, nil
 }
 
 func (p *filePortal) FileRoots(_ context.Context, userID, chatID string) ([]portal.AreaRoot, error) {
@@ -51,7 +57,7 @@ func (p *filePortal) FileRoots(_ context.Context, userID, chatID string) ([]port
 	if chatID != "" {
 		roots = append(roots, portal.AreaRoot{Path: "/chat", Scope: portal.AreaScopeChat, ScopeRef: chatID, AreaID: "far_chat_" + chatID, Writable: true})
 	}
-	return roots, nil
+	return append(roots, p.extra...), nil
 }
 
 func (p *filePortal) EnsureArea(_ context.Context, caller portal.AreaCaller, _, _, scope, scopeRef string) (store.FileArea, error) {
@@ -150,7 +156,7 @@ func filesChatEnv(t *testing.T, script func(n int, req inference.Request) provid
 	g, err := mcpgw.New(mcpgw.Options{
 		Directory: e.dir,
 		Calls:     e.calls,
-		Builtins:  map[string]mcpgw.Builtin{mcpconf.KindFiles: files.New(&fileService{s: e.srv, fs: fs})},
+		Builtins:  map[string]mcpgw.Builtin{mcpconf.KindFiles: files.New(&fileService{s: e.srv, fs: fs}, files.Options{})},
 		Settings:  func(routing.McpServer) (int, string) { return 1000, mcpconf.ApprovalAuto },
 	})
 	if err != nil {
@@ -190,7 +196,7 @@ func TestChatRunPassesChatIDToFileTools(t *testing.T) {
 func TestExternalMCPCallerHasNoChatRoot(t *testing.T) {
 	fp := &filePortal{}
 	s := &Server{Portal: fp}
-	srv := files.New(&fileService{s: s, fs: &fakeAreaFS{}})
+	srv := files.New(&fileService{s: s, fs: &fakeAreaFS{}}, files.Options{})
 	res := fileCall(t, srv, fileUser, context.Background(), "list", map[string]any{"path": "/"})
 	if got := rootPaths(t, res); !slices.Equal(got, []string{"/me", "/me/groups/Docs"}) {
 		t.Fatalf("roots = %v, want /me and the group, no /chat", got)
@@ -224,7 +230,7 @@ func TestAgentRunTokenUsesItsSessionsChat(t *testing.T) {
 		"ags_b": {ID: "ags_b", ChatID: "chat_other", UserID: "usr_else"},
 	}}
 	fp := &filePortal{}
-	srv := files.New(&fileService{s: &Server{Portal: fp, Routes: routes}, fs: &fakeAreaFS{}})
+	srv := files.New(&fileService{s: &Server{Portal: fp, Routes: routes}, fs: &fakeAreaFS{}}, files.Options{})
 	run := func(session string) mcpgw.Result {
 		p := mcpgw.Principal{Token: auth.Token{ID: "tok_run", UserID: "usr_dev", AgentSessionID: session}}
 		return fileCall(t, srv, p, context.Background(), "list", map[string]any{"path": "/"})
@@ -243,7 +249,7 @@ func TestAgentRunTokenUsesItsSessionsChat(t *testing.T) {
 func TestFirstWriteCreatesArea(t *testing.T) {
 	fp := &filePortal{}
 	fs := &fakeAreaFS{}
-	srv := files.New(&fileService{s: &Server{Portal: fp}, fs: fs})
+	srv := files.New(&fileService{s: &Server{Portal: fp}, fs: fs}, files.Options{})
 	write := func(path string) {
 		t.Helper()
 		res := fileCall(t, srv, fileUser, context.Background(), "write", map[string]any{"path": path, "content": "hello"})
@@ -273,7 +279,7 @@ func TestFirstWriteCreatesArea(t *testing.T) {
 
 func TestFileToolsRefuseWhenModuleOffAndForServiceKeys(t *testing.T) {
 	fp := &filePortal{off: portal.ErrFilesModuleDisabled}
-	srv := files.New(&fileService{s: &Server{Portal: fp}, fs: &fakeAreaFS{}})
+	srv := files.New(&fileService{s: &Server{Portal: fp}, fs: &fakeAreaFS{}}, files.Options{})
 	res := fileCall(t, srv, fileUser, context.Background(), "list", map[string]any{"path": "/"})
 	if !res.IsError || res.ErrorCode != "files.module_disabled" {
 		t.Fatalf("module off = %+v, want files.module_disabled", res)
@@ -295,7 +301,7 @@ func TestFileToolsNoStorageServerDetail(t *testing.T) {
 		fmt.Errorf("ensure: %w", &portal.ProjectStorageServerError{Server: "Project box"}): `the project's storage server "Project box" cannot hold file areas now`,
 	} {
 		fp := &filePortal{off: err}
-		srv := files.New(&fileService{s: &Server{Portal: fp}, fs: &fakeAreaFS{}})
+		srv := files.New(&fileService{s: &Server{Portal: fp}, fs: &fakeAreaFS{}}, files.Options{})
 		res := fileCall(t, srv, fileUser, context.Background(), "list", map[string]any{"path": "/"})
 		if !res.IsError || res.ErrorCode != "files.no_storage_server" || !strings.Contains(fmt.Sprint(res.Content), want) {
 			t.Fatalf("%v = %+v, want files.no_storage_server with %q", err, res, want)
@@ -396,7 +402,7 @@ func (g *grantingAreaFS) Write(ctx context.Context, areaID, p string, r io.Reade
 func TestFirstWriteWaitsForTheAreasGrant(t *testing.T) {
 	fp := &filePortal{}
 	fs := &grantingAreaFS{fakeAreaFS: &fakeAreaFS{}}
-	srv := files.New(&fileService{s: &Server{Portal: fp}, fs: fs})
+	srv := files.New(&fileService{s: &Server{Portal: fp}, fs: fs}, files.Options{})
 	for _, name := range []string{"a.txt", "b.txt"} {
 		res := fileCall(t, srv, fileUser, context.Background(), "write", map[string]any{"path": "/me/" + name, "content": "hello"})
 		if res.IsError {
@@ -416,7 +422,7 @@ func TestFirstWriteWaitsForTheAreasGrant(t *testing.T) {
 func TestFirstWriteFailsWhenTheAreaIsNeverServed(t *testing.T) {
 	fp := &filePortal{}
 	fs := &grantingAreaFS{fakeAreaFS: &fakeAreaFS{}, awaitErr: areas.ErrUnavailable}
-	srv := files.New(&fileService{s: &Server{Portal: fp}, fs: fs})
+	srv := files.New(&fileService{s: &Server{Portal: fp}, fs: fs}, files.Options{})
 	res := fileCall(t, srv, fileUser, context.Background(), "write", map[string]any{"path": "/me/a.txt", "content": "hello"})
 	if !res.IsError || res.ErrorCode != "files.storage_unavailable" || len(fs.written) != 0 {
 		t.Fatalf("write = %+v, stored %v; want files.storage_unavailable and nothing stored", res, fs.written)

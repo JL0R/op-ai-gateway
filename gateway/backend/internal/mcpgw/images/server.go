@@ -23,8 +23,11 @@ import (
 	"op-ai-gateway/internal/imagewire"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/files"
+	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/safefetch"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,8 +70,8 @@ type FetchSource struct {
 	DenyAddrs []netip.Addr
 }
 
-// Options configure a Server. MaxSourceBytes caps one edit source (the gateway's
-// image upload limit); Now defaults to time.Now.
+// Options configure a Server. MaxSourceBytes caps the edit sources of one call
+// together (the gateway's image upload limit); Now defaults to time.Now.
 type Options struct {
 	Relay          Relay
 	Models         Models
@@ -77,6 +80,16 @@ type Options struct {
 	Fetch          FetchSource
 	MaxSourceBytes int64
 	Now            func() time.Time
+	// Files reads an edit source given as a chat file reference (blob_...) or
+	// a file-area path, as the calling principal and under the instance's
+	// save_to policy (an area path under the files rules needs the files
+	// grant). nil, as on a gateway without file areas, refuses both as
+	// files.module_disabled (filesrc.CodeUnavailable).
+	Files filesrc.Resolver
+	// Saver writes the result images to the save_to path, under the
+	// instance's save_to policy (mcpconf.SaveToOf). nil refuses every save_to
+	// as files.module_disabled.
+	Saver filesrc.Saver
 }
 
 // Server is the built-in image server; it implements mcpgw.Builtin.
@@ -118,11 +131,20 @@ const (
 	codeModelNotAllowed  = "model_not_allowed"
 	codeEditNotSupported = "edit_not_supported"
 	codeImageNotFound    = "image_not_found"
+	codeFilesUnavailable = filesrc.CodeUnavailable
+	codeSaveFailed       = "save_failed"
 )
 
-const generateDescription = "Generate one to four images from a text prompt. The result lists an image id per image; pass an id as the image of edit_image to change it."
+const generateDescription = "Generate one to four images from a text prompt. The result lists an image id per image; pass an id as the image of edit_image to change it. " +
+	"save_to saves the images into the file area as well."
 
-const editDescription = "Edit an image with a text prompt. The image is an image id from an earlier result, a data: URL (png, jpeg or webp) or an https URL of a public image; file paths are not accepted. The mask takes the same forms."
+const editDescription = "Edit an image with a text prompt. The image is an image id from an earlier result, a chat file reference (blob_...), " +
+	"a file-area path such as /me/photo.png, a data: URL (png, jpeg or webp) or an https URL of a public image. The mask takes the same forms. " +
+	"save_to saves the result into the file area as well."
+
+// saveToDescription is the save_to argument of both tools.
+const saveToDescription = "A file-area path such as /me/images/cat.png: the image is saved there as well; " +
+	"with several images the second goes to cat-2.png, the third to cat-3.png and so on. An existing file is never overwritten."
 
 // schemaOf renders the input schema of a tool; models, when set, is the enum of
 // the model argument.
@@ -132,13 +154,14 @@ func schemaOf(edit bool, models []string) json.RawMessage {
 		model["enum"] = models
 	}
 	props := map[string]any{
-		"prompt": map[string]any{"type": "string", "minLength": 1, "maxLength": maxPromptChars, "description": "What to draw."},
-		"model":  model,
-		"size":   map[string]any{"type": "string", "maxLength": maxSizeChars, "description": "The image size, for example 1024x1024, when the model allows it."},
+		"prompt":  map[string]any{"type": "string", "minLength": 1, "maxLength": maxPromptChars, "description": "What to draw."},
+		"model":   model,
+		"size":    map[string]any{"type": "string", "maxLength": maxSizeChars, "description": "The image size, for example 1024x1024, when the model allows it."},
+		"save_to": map[string]any{"type": "string", "description": saveToDescription},
 	}
 	required := []string{"prompt"}
 	if edit {
-		ref := "An image id (img_...), a data: URL (png, jpeg, webp) or an https URL."
+		ref := "An image id (img_...), a chat file reference (blob_...), a file-area path (/me/...), a data: URL (png, jpeg, webp) or an https URL."
 		props["image"] = map[string]any{"type": "string", "description": ref}
 		props["mask"] = map[string]any{"type": "string", "description": "Optional mask, in the same forms as image."}
 		props["output_format"] = map[string]any{"type": "string", "enum": []string{"png", "jpeg"}, "description": "The output format (default png)."}
@@ -294,6 +317,9 @@ type common struct {
 	Model        string `json:"model"`
 	Size         string `json:"size"`
 	OutputFormat string `json:"output_format"`
+	// SaveTo carries the tag mcpgw.SavesFile decodes, so the approval and the
+	// tool agree on whether a call saves.
+	SaveTo string `json:"save_to"`
 }
 
 // check validates the shared arguments against the output formats the tool offers.
@@ -306,6 +332,36 @@ func (c *common) check(formats ...string) *failure {
 	}
 	if c.OutputFormat != "" && !contains(formats, c.OutputFormat) {
 		return invalid("output_format must be " + strings.Join(formats, " or "))
+	}
+	return nil
+}
+
+// checkSaveTo refuses a save_to that cannot be saved to before anything is
+// generated: one that is not a file-area path or names no file, and any
+// save_to on a server without a Saver. An empty save_to saves nothing.
+func (s *Server) checkSaveTo(saveTo string) *failure {
+	if saveTo == "" {
+		return nil
+	}
+	if !filesrc.IsAreaPath(saveTo) || !mcpgw.ValidFileName(path.Base(saveTo)) || strings.HasSuffix(saveTo, "/") {
+		return invalid("save_to must be a file-area path that names a file, such as /me/image.png")
+	}
+	if s.o.Saver == nil {
+		return &failure{codeFilesUnavailable, "this gateway cannot save into a file area"}
+	}
+	return nil
+}
+
+// checkSaveAccess refuses a save_to the instance's save_to policy cannot
+// write (under the files rules: no files grant) before anything is generated,
+// so a save that cannot happen bills no generation. Without save_to, or
+// without a Saver (checkSaveTo refused that already), it is nil.
+func (s *Server) checkSaveAccess(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, saveTo string) error {
+	if saveTo == "" || s.o.Saver == nil {
+		return nil
+	}
+	if err := s.o.Saver.AreaAccess(ctx, p, mcpconf.SaveToOf(srv.Kind, srv.Settings)); err != nil {
+		return fileFailure(err)
 	}
 	return nil
 }
@@ -323,6 +379,12 @@ func (s *Server) generate(ctx context.Context, p mcpgw.Principal, srv routing.Mc
 	}
 	if a.N != nil && (*a.N < 1 || *a.N > maxImages) {
 		return mcpgw.Result{}, invalid("n must be 1 to 4")
+	}
+	if f := s.checkSaveTo(a.SaveTo); f != nil {
+		return mcpgw.Result{}, f
+	}
+	if err := s.checkSaveAccess(ctx, p, srv, a.SaveTo); err != nil {
+		return mcpgw.Result{}, err
 	}
 	set, err := settingsOf(srv)
 	if err != nil {
@@ -351,7 +413,7 @@ func (s *Server) generate(ctx context.Context, p mcpgw.Principal, srv routing.Mc
 	if err != nil {
 		return mcpgw.Result{}, err
 	}
-	return s.result(ctx, p, srv, model, status, resp)
+	return s.result(ctx, p, srv, model, a.SaveTo, status, resp)
 }
 
 func (s *Server) edit(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, raw json.RawMessage) (mcpgw.Result, error) {
@@ -369,6 +431,12 @@ func (s *Server) edit(ctx context.Context, p mcpgw.Principal, srv routing.McpSer
 	if strings.TrimSpace(a.Image) == "" {
 		return mcpgw.Result{}, invalid("image is required")
 	}
+	if f := s.checkSaveTo(a.SaveTo); f != nil {
+		return mcpgw.Result{}, f
+	}
+	if err := s.checkSaveAccess(ctx, p, srv, a.SaveTo); err != nil {
+		return mcpgw.Result{}, err
+	}
 	set, err := settingsOf(srv)
 	if err != nil {
 		return mcpgw.Result{}, err
@@ -379,13 +447,16 @@ func (s *Server) edit(ctx context.Context, p mcpgw.Principal, srv routing.McpSer
 	}
 	// The sources of one call share one byte budget: together they cannot exceed
 	// what the edit endpoint reads.
-	img, err := s.resolveSource(ctx, p, a.Image, s.o.MaxSourceBytes)
+	// An area path is read under the instance's save_to policy, as a save is
+	// written under it.
+	policy := mcpconf.SaveToOf(srv.Kind, srv.Settings)
+	img, err := s.resolveSource(ctx, p, policy, a.Image, s.o.MaxSourceBytes)
 	if err != nil {
 		return mcpgw.Result{}, err
 	}
 	var mask *source
 	if strings.TrimSpace(a.Mask) != "" {
-		m, err := s.resolveSource(ctx, p, a.Mask, s.o.MaxSourceBytes-int64(len(img.data)))
+		m, err := s.resolveSource(ctx, p, policy, a.Mask, s.o.MaxSourceBytes-int64(len(img.data)))
 		if err != nil {
 			return mcpgw.Result{}, err
 		}
@@ -401,14 +472,14 @@ func (s *Server) edit(ctx context.Context, p mcpgw.Principal, srv routing.McpSer
 	if err != nil {
 		return mcpgw.Result{}, err
 	}
-	return s.result(ctx, p, srv, model, status, resp)
+	return s.result(ctx, p, srv, model, a.SaveTo, status, resp)
 }
 
 // result turns the endpoint's answer into the tool result: a failure carries the
 // chat's wording for it (the error code of the envelope, else the status line);
-// a success is one text block (model, count, image ids) and one image block per
-// image, with no structured content.
-func (s *Server) result(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, model string, status int, body []byte) (mcpgw.Result, error) {
+// a success is one text block (model, count, image ids, and the save lines when
+// saveTo is set) and one image block per image, with no structured content.
+func (s *Server) result(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, model, saveTo string, status int, body []byte) (mcpgw.Result, error) {
 	if status < 200 || status > 299 {
 		line := strconv.Itoa(status) + " " + http.StatusText(status)
 		return mcpgw.ToolError(imagewire.UpstreamErrorCode(body, line), ""), nil
@@ -430,6 +501,9 @@ func (s *Server) result(ctx context.Context, p mcpgw.Principal, srv routing.McpS
 		return mcpgw.Result{}, err
 	}
 	text := fmt.Sprintf("model: %s\ncount: %d\nimage ids: %s", model, len(blocks), keptIDsText(ids, len(blocks)))
+	if saveTo != "" {
+		text += s.save(ctx, p, srv, saveTo, blocks)
+	}
 	return mcpgw.Result{Content: append([]mcpgw.Content{{Type: "text", Text: text}}, blocks...)}, nil
 }
 
@@ -477,4 +551,57 @@ func keptIDsText(ids []string, n int) string {
 		return strings.Join(ids, ", ") + fmt.Sprintf(" (%d of %d images could not be kept)", n-len(ids), n)
 	}
 	return strings.Join(ids, ", ")
+}
+
+// save writes each result image to the file area: image 1 at saveTo, image k
+// at numberedPath(saveTo, k), each through the Saver under the instance's
+// save_to policy, as its own file with the generated image's type. It returns
+// the lines the result text gains: "saved: <paths>" with the paths actually
+// written (a conflict copy's when a file appeared meanwhile), then one
+// "save_error: <path>: <code>: <detail>" per image that was not saved. A
+// refusal is the files tools' own answer (files.ToolErrorOf); any other
+// failure is logged and named only save_failed. A failed save neither fails
+// the call nor stops the images after it.
+func (s *Server) save(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, saveTo string, blocks []mcpgw.Content) string {
+	policy := mcpconf.SaveToOf(srv.Kind, srv.Settings)
+	var saved, failed []string
+	for i, b := range blocks {
+		target := numberedPath(saveTo, i+1)
+		f := filesrc.File{Data: b.Data, MimeType: b.MimeType, Name: path.Base(target)}
+		written, err := s.o.Saver.Save(ctx, p, policy, target, f)
+		switch res, refused := files.ToolErrorOf(err); {
+		case err == nil:
+			saved = append(saved, mcpgw.OneLine(written))
+		case refused && len(res.Content) > 0:
+			failed = append(failed, mcpgw.OneLine("save_error: "+target+": "+res.Content[0].Text))
+		default:
+			slog.WarnContext(ctx, "mcp images: saving an image failed", "server", srv.Slug, "error", err)
+			failed = append(failed, mcpgw.OneLine("save_error: "+target+": "+codeSaveFailed+": the image could not be saved"))
+		}
+	}
+	var sb strings.Builder
+	if len(saved) > 0 {
+		sb.WriteString("\nsaved: " + strings.Join(saved, ", "))
+	}
+	for _, line := range failed {
+		sb.WriteString("\n" + line)
+	}
+	return sb.String()
+}
+
+// numberedPath is the save path of image k of a result: p itself for the
+// first, else p with "-k" before the extension of its base name (/me/a.png
+// gives /me/a-2.png, /me/a.tar.gz /me/a.tar-2.gz, /me/a /me/a-2). A base name
+// that is all extension, such as .hidden, takes the suffix at its end.
+func numberedPath(p string, k int) string {
+	if k <= 1 {
+		return p
+	}
+	dir, base := path.Split(p)
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if stem == "" {
+		stem, ext = base, ""
+	}
+	return dir + stem + "-" + strconv.Itoa(k) + ext
 }

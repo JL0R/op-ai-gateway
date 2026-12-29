@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/files"
+	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/safefetch"
 	"strings"
 	"time"
@@ -45,9 +47,12 @@ func sniffSource(data []byte) (string, bool) {
 }
 
 // resolveSource turns an image or mask argument into bytes: an image id of this
-// principal, a data: URL, or an https URL fetched under the public-address rule.
-// Anything else (a file path included) is invalid_arguments.
-func (s *Server) resolveSource(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (source, error) {
+// principal, a chat file reference or a file-area path read through Files, a
+// data: URL, or an https URL fetched under the public-address rule. Anything
+// else is invalid_arguments. limit is what the call's byte budget has left;
+// policy is the instance's save_to policy, which governs an area path
+// (filesrc.Resolver).
+func (s *Server) resolveSource(ctx context.Context, p mcpgw.Principal, policy, ref string, limit int64) (source, error) {
 	ref = strings.TrimSpace(ref)
 	if limit <= 0 {
 		return source{}, invalid("the images are larger than the upload limit")
@@ -59,12 +64,61 @@ func (s *Server) resolveSource(ctx context.Context, p mcpgw.Principal, ref strin
 			return source{}, invalid("the images are larger than the upload limit")
 		}
 		return src, err
+	case filesrc.IsChatRef(ref), filesrc.IsAreaPath(ref):
+		return s.fileSource(ctx, p, policy, ref, limit)
 	case strings.HasPrefix(strings.ToLower(ref), "data:"):
 		return s.dataSource(ref, limit)
 	case strings.HasPrefix(strings.ToLower(ref), "https://"):
 		return s.fetchSource(ctx, ref, limit)
 	}
-	return source{}, invalid("an image is an image id, a data: URL or an https URL; file paths are not accepted")
+	return source{}, invalid("an image is an image id, a chat file reference, a file-area path, a data: URL or an https URL")
+}
+
+// fileSource reads a chat file reference or a file-area path through Files, as
+// p and within limit. The file must be a png, jpeg or webp image, by its type
+// and by its sniffed bytes alike. A refusal of the files tools keeps their code
+// and detail (files.ToolErrorOf); a reference outside its chat and a file
+// beyond the budget are invalid_arguments; any other failure is returned as
+// an upstream failure.
+func (s *Server) fileSource(ctx context.Context, p mcpgw.Principal, policy, ref string, limit int64) (source, error) {
+	if s.o.Files == nil {
+		return source{}, &failure{codeFilesUnavailable, "this gateway has no chat files or file areas"}
+	}
+	f, err := s.o.Files.Resolve(ctx, p, policy, ref, limit)
+	if err != nil {
+		return source{}, fileFailure(err)
+	}
+	sniffed, ok := sniffSource(f.Data)
+	if !ok || sniffed != f.MimeType {
+		return source{}, invalid("the file is not a png, jpeg or webp image")
+	}
+	return source{data: f.Data, mime: sniffed}, nil
+}
+
+// fileFailure maps a Resolve error to a tool error, or returns it as itself
+// when it is none.
+func fileFailure(err error) error {
+	switch {
+	case errors.Is(err, filesrc.ErrTooLarge):
+		return invalid("the images are larger than the upload limit")
+	case errors.Is(err, filesrc.ErrNotInChat):
+		return invalid(filesrc.ErrNotInChat.Error())
+	case errors.Is(err, filesrc.ErrInvalid):
+		return invalid(err.Error())
+	}
+	if res, ok := files.ToolErrorOf(err); ok {
+		detail := strings.TrimPrefix(strings.TrimPrefix(text0(res), res.ErrorCode), ": ")
+		return &failure{res.ErrorCode, detail}
+	}
+	return err
+}
+
+// text0 is the text of the first block of res.
+func text0(res mcpgw.Result) string {
+	if len(res.Content) == 0 {
+		return ""
+	}
+	return res.Content[0].Text
 }
 
 func (s *Server) dataSource(ref string, limit int64) (source, error) {

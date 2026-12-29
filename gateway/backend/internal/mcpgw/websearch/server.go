@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/routing"
 )
 
@@ -23,6 +24,10 @@ type Options struct {
 	Version        string
 	// Fetch configures the address guard of web_fetch.
 	Fetch FetchOptions
+	// Saver writes a fetched file to the save_to path of web_fetch, under the
+	// instance's save_to policy (mcpconf.SaveToOf). nil, as on a gateway
+	// without file areas, refuses every save_to as files.module_disabled.
+	Saver filesrc.Saver
 }
 
 // Server is the built-in web search server; it implements mcpgw.Builtin.
@@ -73,19 +78,23 @@ func (s *Server) Tools(_ context.Context, _ mcpgw.Principal, _ routing.McpServer
 		Title:       "Web fetch",
 		Description: webFetchDescription,
 		InputSchema: json.RawMessage(webFetchSchema),
-		ReadOnly:    true,
+		// Not read-only: save_to writes into the file area, and a plain /mcp
+		// caller gets no approval from the gateway, so the hint is all its
+		// client goes by. A save never overwrites (not destructive), and a
+		// repeated one writes again or is refused (not idempotent).
+		Hints: &mcpgw.ToolHints{Destructive: false, Idempotent: false},
 	}}, nil
 }
 
 // Call runs a tool. A provider failure is a tool error carrying only its code;
 // any other failure (a secret that cannot be opened, a cancelled call) is
 // returned as an upstream failure.
-func (s *Server) Call(ctx context.Context, _ mcpgw.Principal, srv routing.McpServer, tool string, args json.RawMessage) (mcpgw.Result, error) {
+func (s *Server) Call(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, tool string, args json.RawMessage) (mcpgw.Result, error) {
 	switch tool {
 	case toolWebSearch:
 		return s.callSearch(ctx, srv, args)
 	case toolWebFetch:
-		return s.callFetch(ctx, srv, args)
+		return s.callFetch(ctx, p, srv, args)
 	}
 	return mcpgw.ToolError("unknown_tool", ""), nil
 }

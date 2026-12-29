@@ -19,9 +19,12 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/files"
+	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/safefetch/safefetchtest"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -401,7 +404,7 @@ func TestEditImage(t *testing.T) {
 		"label mismatch":   {`{"prompt":"x","image":"` + dataURL("image/png", jpegBytes) + `"}`, "invalid_arguments"},
 		"not base64":       {`{"prompt":"x","image":"data:image/png;base64,@@@"}`, "invalid_arguments"},
 		"not base64 form":  {`{"prompt":"x","image":"data:image/png,abc"}`, "invalid_arguments"},
-		"file path":        {`{"prompt":"x","image":"/etc/passwd"}`, "invalid_arguments"},
+		"file path":        {`{"prompt":"x","image":"/etc/passwd"}`, "files.module_disabled"}, // no file backend here
 		"file url":         {`{"prompt":"x","image":"file:///etc/passwd"}`, "invalid_arguments"},
 		"http url":         {`{"prompt":"x","image":"http://example.com/a.png"}`, "invalid_arguments"},
 		"https credential": {`{"prompt":"x","image":"https://u:p@example.com/a.png"}`, "invalid_arguments"},
@@ -410,7 +413,7 @@ func TestEditImage(t *testing.T) {
 		"too large":        {`{"prompt":"x","image":"` + dataURL("image/png", append(slices.Clone(pngBytes), make([]byte, 1<<20)...)) + `"}`, "invalid_arguments"},
 		"model no edit":    {`{"prompt":"x","image":"%s","model":"sdxl"}`, "edit_not_supported"},
 		"model not usable": {`{"prompt":"x","image":"%s","model":"dall-e"}`, "model_not_allowed"},
-		"bad mask":         {`{"prompt":"x","image":"%s","mask":"/tmp/m.png"}`, "invalid_arguments"},
+		"bad mask":         {`{"prompt":"x","image":"%s","mask":"ftp://h/m.png"}`, "invalid_arguments"},
 	} {
 		t.Run("refuses "+name, func(t *testing.T) {
 			args := strings.Replace(tc.args, "%s", dataURL("image/png", pngBytes), 1)
@@ -671,6 +674,25 @@ func TestEditSourcesShareOneByteBudget(t *testing.T) {
 	if res := e.call(t, userPrincipal("a"), "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q}`, img)); res.IsError {
 		t.Fatalf("one source within the budget: %+v", res)
 	}
+	// A chat file reference and a file-area path draw on the same budget.
+	e.s.o.Files = &fakeFiles{files: map[string]filesrc.File{
+		"blob_half":    {Data: half, MimeType: "image/png", Name: "file.png"},
+		"/me/half.png": {Data: half, MimeType: "image/png", Name: "half.png"},
+	}}
+	for _, args := range []string{
+		`{"prompt":"x","image":"blob_half","mask":"/me/half.png"}`,
+		fmt.Sprintf(`{"prompt":"x","image":%q,"mask":"blob_half"}`, img),
+		fmt.Sprintf(`{"prompt":"x","image":"/me/half.png","mask":%q}`, img),
+	} {
+		e.relay.edit = nil
+		wantToolError(t, e.call(t, userPrincipal("a"), "edit_image", args), "invalid_arguments")
+		if e.relay.edit != nil {
+			t.Fatal("the relay was called")
+		}
+	}
+	if res := e.call(t, userPrincipal("a"), "edit_image", `{"prompt":"x","image":"blob_half"}`); res.IsError {
+		t.Fatalf("one file source within the budget: %+v", res)
+	}
 }
 
 func TestHTTPSSourceRedirectToHTTPIsRefused(t *testing.T) {
@@ -687,5 +709,380 @@ func TestHTTPSSourceRedirectToHTTPIsRefused(t *testing.T) {
 	wantToolError(t, res, "invalid_url")
 	if e.relay.edit != nil {
 		t.Fatal("the relay was called")
+	}
+}
+
+// fakeFiles resolves the refs it holds, as filesrc.Resolver does: a source
+// above limit is ErrTooLarge, an unknown ref files.not_found. It records every
+// call's ref, limit and chat.
+type fakeFiles struct {
+	mu       sync.Mutex
+	files    map[string]filesrc.File
+	errs     map[string]error
+	refs     []string
+	limits   []int64
+	chats    []string
+	policies []string
+}
+
+func (f *fakeFiles) Resolve(ctx context.Context, _ mcpgw.Principal, policy, ref string, limit int64) (filesrc.File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refs, f.limits, f.chats = append(f.refs, ref), append(f.limits, limit), append(f.chats, mcpgw.ChatIDFrom(ctx))
+	f.policies = append(f.policies, policy)
+	if err := f.errs[ref]; err != nil {
+		return filesrc.File{}, err
+	}
+	file, ok := f.files[ref]
+	if !ok {
+		return filesrc.File{}, files.Refuse("files.not_found", "no such file")
+	}
+	if int64(len(file.Data)) > limit {
+		return filesrc.File{}, filesrc.ErrTooLarge
+	}
+	return file, nil
+}
+
+// fakeSaver records every save and answers from errs by path; a path in
+// renamed is saved under its value (a conflict copy).
+type fakeSaver struct {
+	mu       sync.Mutex
+	paths    []string
+	files    []filesrc.File
+	policies []string
+	errs     map[string]error
+	renamed  map[string]string
+	// access answers AreaAccess; accessPolicies records its policies.
+	access         error
+	accessPolicies []string
+}
+
+func (s *fakeSaver) AreaAccess(_ context.Context, _ mcpgw.Principal, policy string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.accessPolicies = append(s.accessPolicies, policy)
+	return s.access
+}
+
+func (s *fakeSaver) Save(_ context.Context, _ mcpgw.Principal, policy, path string, f filesrc.File) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.paths, s.files, s.policies = append(s.paths, path), append(s.files, f), append(s.policies, policy)
+	if err := s.errs[path]; err != nil {
+		return "", err
+	}
+	if to, ok := s.renamed[path]; ok {
+		return to, nil
+	}
+	return path, nil
+}
+
+func TestEditImageFromChatRefAndAreaPath(t *testing.T) {
+	e := newEnv(t, `{}`, models)
+	ff := &fakeFiles{files: map[string]filesrc.File{
+		"blob_photo":      {Data: jpegBytes, MimeType: "image/jpeg", Name: "file.jpg"},
+		"/me/masks/m.png": {Data: pngBytes, MimeType: "image/png", Name: "m.png"},
+	}}
+	e.s.o.Files = ff
+	ctx := mcpgw.WithChatID(context.Background(), "chat_1")
+	res, err := e.s.Call(ctx, userPrincipal("a"), e.srv, "edit_image", json.RawMessage(`{"prompt":"x","image":" blob_photo ","mask":"/me/masks/m.png"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("result = %+v, %v", res, err)
+	}
+	_, parts, bodies := parseEdit(t, e)
+	if parts["image"] != "image.jpg|image/jpeg" || !bytes.Equal(bodies["image"], jpegBytes) {
+		t.Fatalf("image part = %q", parts["image"])
+	}
+	if parts["mask"] != "image.png|image/png" || !bytes.Equal(bodies["mask"], pngBytes) {
+		t.Fatalf("mask part = %q", parts["mask"])
+	}
+	if !slices.Equal(ff.refs, []string{"blob_photo", "/me/masks/m.png"}) || !slices.Equal(ff.chats, []string{"chat_1", "chat_1"}) {
+		t.Fatalf("resolved %v in chats %v", ff.refs, ff.chats)
+	}
+	// The mask gets what the image left of the one budget.
+	if want := []int64{1 << 20, 1<<20 - int64(len(jpegBytes))}; !slices.Equal(ff.limits, want) {
+		t.Fatalf("limits = %v, want %v", ff.limits, want)
+	}
+}
+
+func TestEditImageRefusesNonImageFile(t *testing.T) {
+	e := newEnv(t, `{}`, models)
+	e.s.o.Files = &fakeFiles{files: map[string]filesrc.File{
+		"blob_doc":    {Data: []byte("%PDF-1.7\n"), MimeType: "application/pdf", Name: "file.pdf"},
+		"/me/gif.png": {Data: gifBytes, MimeType: "image/gif", Name: "gif.png"},
+		// A label the bytes do not bear out is refused as well.
+		"blob_liar": {Data: []byte("%PDF-1.7\n"), MimeType: "image/png", Name: "file.png"},
+	}}
+	for _, ref := range []string{"blob_doc", "/me/gif.png", "blob_liar"} {
+		res := e.call(t, userPrincipal("a"), "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q}`, ref))
+		wantToolError(t, res, "invalid_arguments")
+		if text(res) != "invalid_arguments: the file is not a png, jpeg or webp image" {
+			t.Fatalf("%s: text = %q", ref, text(res))
+		}
+		if e.relay.edit != nil {
+			t.Fatal("the relay was called")
+		}
+	}
+}
+
+func TestEditImageFileSourceRefusals(t *testing.T) {
+	big := append(slices.Clone(pngBytes), make([]byte, 1<<20)...)
+	ff := &fakeFiles{
+		files: map[string]filesrc.File{"/me/big.png": {Data: big, MimeType: "image/png", Name: "big.png"}},
+		errs: map[string]error{
+			"blob_elsewhere": filesrc.ErrNotInChat,
+			"/me/locked.png": files.Refuse("files.read_only", "the area is read-only"),
+			"/me/broken.png": errors.New("disk on fire"),
+		},
+	}
+	for name, tc := range map[string]struct{ ref, code, text string }{
+		"outside its chat": {"blob_elsewhere", "invalid_arguments", "invalid_arguments: a chat reference only works inside its chat"},
+		"not found":        {"/etc/passwd", "files.not_found", "files.not_found: no such file"},
+		"files refusal":    {"/me/locked.png", "files.read_only", "files.read_only: the area is read-only"},
+		"too large":        {"/me/big.png", "invalid_arguments", "invalid_arguments: the images are larger than the upload limit"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, `{}`, models)
+			e.s.o.Files = ff
+			res := e.call(t, userPrincipal("a"), "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q}`, tc.ref))
+			wantToolError(t, res, tc.code)
+			if text(res) != tc.text {
+				t.Fatalf("text = %q, want %q", text(res), tc.text)
+			}
+		})
+	}
+	t.Run("another failure is an upstream failure", func(t *testing.T) {
+		e := newEnv(t, `{}`, models)
+		e.s.o.Files = ff
+		_, err := e.s.Call(context.Background(), userPrincipal("a"), e.srv, "edit_image", json.RawMessage(`{"prompt":"x","image":"/me/broken.png"}`))
+		if err == nil {
+			t.Fatal("want an upstream failure")
+		}
+	})
+	t.Run("without a file backend", func(t *testing.T) {
+		e := newEnv(t, `{}`, models)
+		for _, args := range []string{
+			`{"prompt":"x","image":"blob_photo"}`,
+			`{"prompt":"x","image":"/me/a.png"}`,
+			fmt.Sprintf(`{"prompt":"x","image":%q,"mask":"/me/m.png"}`, dataURL("image/png", pngBytes)),
+		} {
+			res := e.call(t, userPrincipal("a"), "edit_image", args)
+			wantToolError(t, res, "files.module_disabled")
+			if e.relay.edit != nil {
+				t.Fatal("the relay was called")
+			}
+		}
+	})
+	t.Run("anything else names every form", func(t *testing.T) {
+		e := newEnv(t, `{}`, models)
+		res := e.call(t, userPrincipal("a"), "edit_image", `{"prompt":"x","image":"file:///etc/passwd"}`)
+		if text(res) != "invalid_arguments: an image is an image id, a chat file reference, a file-area path, a data: URL or an https URL" {
+			t.Fatalf("text = %q", text(res))
+		}
+	})
+}
+
+func TestGenerateSaveToNamesEveryImage(t *testing.T) {
+	e := newEnv(t, `{"save_to":"area_rights"}`, models)
+	sv := &fakeSaver{}
+	e.s.o.Saver = sv
+	e.relay.body = okBody("png", pngBytes, jpegBytes)
+	res := e.call(t, userPrincipal("a"), "generate_image", `{"prompt":"x","n":2,"save_to":"/me/a.png"}`)
+	if res.IsError || len(res.Content) != 3 {
+		t.Fatalf("result = %+v", res)
+	}
+	if !slices.Equal(sv.paths, []string{"/me/a.png", "/me/a-2.png"}) {
+		t.Fatalf("saved at %v", sv.paths)
+	}
+	for i, raw := range [][]byte{pngBytes, jpegBytes} {
+		f := sv.files[i]
+		if !bytes.Equal(f.Data, raw) || f.MimeType != "image/png" || f.Name != path.Base(sv.paths[i]) || sv.policies[i] != "area_rights" {
+			t.Fatalf("save %d = %+v under %q", i, f, sv.policies[i])
+		}
+	}
+	if !strings.HasSuffix(text(res), "\nsaved: /me/a.png, /me/a-2.png") || !idsLine.MatchString(strings.Split(text(res), "\n")[2]) {
+		t.Fatalf("text = %q", text(res))
+	}
+}
+
+func TestSaveToReportsTheWrittenPathAndEachFailure(t *testing.T) {
+	e := newEnv(t, `{}`, models)
+	sv := &fakeSaver{
+		renamed: map[string]string{"/me/x/cat.webp": "/me/x/cat (conflict copy).webp"},
+		errs: map[string]error{
+			"/me/x/cat-2.webp": files.Refuse("files.exists", "a file exists at the path"),
+			"/me/x/cat-3.webp": errors.New("disk on fire"),
+		},
+	}
+	e.s.o.Saver = sv
+	e.relay.body = okBody("webp", webpBytes, webpBytes, webpBytes, webpBytes)
+	res := e.call(t, userPrincipal("a"), "generate_image", `{"prompt":"x","n":4,"save_to":"/me/x/cat.webp"}`)
+	if res.IsError || len(res.Content) != 5 {
+		t.Fatalf("result = %+v", res)
+	}
+	if !slices.Equal(sv.paths, []string{"/me/x/cat.webp", "/me/x/cat-2.webp", "/me/x/cat-3.webp", "/me/x/cat-4.webp"}) {
+		t.Fatalf("saved at %v", sv.paths)
+	}
+	lines := strings.Split(text(res), "\n")
+	want := []string{
+		"saved: /me/x/cat (conflict copy).webp, /me/x/cat-4.webp",
+		"save_error: /me/x/cat-2.webp: files.exists: a file exists at the path",
+		"save_error: /me/x/cat-3.webp: save_failed: the image could not be saved",
+	}
+	if len(lines) != 6 || !slices.Equal(lines[3:], want) {
+		t.Fatalf("lines = %q, want %q after the ids", lines, want)
+	}
+	if strings.Contains(text(res), "fire") {
+		t.Fatal("the result names the cause")
+	}
+}
+
+func TestEditSaveTo(t *testing.T) {
+	e := newEnv(t, `{}`, models)
+	sv := &fakeSaver{}
+	e.s.o.Saver = sv
+	e.relay.body = okBody("jpeg", jpegBytes)
+	// The key is decoded as mcpgw.SavesFile decodes it: case-insensitively.
+	res := e.call(t, userPrincipal("a"), "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q,"SAVE_TO":"/me/out.jpg"}`, dataURL("image/png", pngBytes)))
+	if res.IsError || !strings.HasSuffix(text(res), "\nsaved: /me/out.jpg") {
+		t.Fatalf("result = %+v", res)
+	}
+	if len(sv.files) != 1 || sv.files[0].MimeType != "image/jpeg" || !bytes.Equal(sv.files[0].Data, jpegBytes) || sv.policies[0] != "files_rules" {
+		t.Fatalf("saves = %+v %v", sv.files, sv.policies)
+	}
+	if !mcpgw.SavesFile(e.srv, json.RawMessage(`{"SAVE_TO":"/me/out.jpg"}`)) {
+		t.Fatal("the approval would not see the save")
+	}
+}
+
+func TestSaveToIsRefusedBeforeTheRequest(t *testing.T) {
+	img := dataURL("image/png", pngBytes)
+	for name, tc := range map[string]struct {
+		saveTo string
+		saver  bool
+		code   string
+	}{
+		"not an area path": {"images/a.png", true, "invalid_arguments"},
+		"a URL":            {"https://example.com/a.png", true, "invalid_arguments"},
+		"no file name":     {"/me/dir/", true, "invalid_arguments"},
+		"a dot name":       {"/me/..", true, "invalid_arguments"},
+		"no saver":         {"/me/a.png", false, "files.module_disabled"},
+	} {
+		for _, tool := range []string{"generate_image", "edit_image"} {
+			t.Run(name+" "+tool, func(t *testing.T) {
+				e := newEnv(t, `{}`, models)
+				if tc.saver {
+					e.s.o.Saver = &fakeSaver{}
+				}
+				args := fmt.Sprintf(`{"prompt":"x","image":%q,"save_to":%q}`, img, tc.saveTo)
+				wantToolError(t, e.call(t, userPrincipal("a"), tool, args), tc.code)
+				if e.relay.edit != nil || e.relay.generations != 0 {
+					t.Fatal("the relay was called")
+				}
+			})
+		}
+	}
+	t.Run("an empty save_to saves nothing", func(t *testing.T) {
+		e := newEnv(t, `{}`, models)
+		res := e.call(t, userPrincipal("a"), "generate_image", `{"prompt":"x","save_to":""}`)
+		if res.IsError || strings.Contains(text(res), "saved") {
+			t.Fatalf("result = %+v", res)
+		}
+	})
+	t.Run("a failed request saves nothing", func(t *testing.T) {
+		e := newEnv(t, `{}`, models)
+		sv := &fakeSaver{}
+		e.s.o.Saver = sv
+		e.relay.status, e.relay.body = 503, `<html>`
+		wantToolError(t, e.call(t, userPrincipal("a"), "generate_image", `{"prompt":"x","save_to":"/me/a.png"}`), "upstream status 503 Service Unavailable")
+		if len(sv.paths) != 0 {
+			t.Fatalf("saved %v", sv.paths)
+		}
+	})
+}
+
+// A save the instance's save_to policy cannot write (under the files rules:
+// no files grant) is refused before the request, so it bills no generation.
+func TestSaveToWithoutFilesGrantIsRefusedBeforeTheRequest(t *testing.T) {
+	img := dataURL("image/png", pngBytes)
+	for _, tool := range []string{"generate_image", "edit_image"} {
+		t.Run(tool, func(t *testing.T) {
+			e := newEnv(t, `{}`, models)
+			sv := &fakeSaver{access: files.Refuse("files.not_granted", "saving needs access to a files server")}
+			e.s.o.Saver = sv
+			args := fmt.Sprintf(`{"prompt":"x","image":%q,"save_to":"/me/a.png"}`, img)
+			wantToolError(t, e.call(t, userPrincipal("a"), tool, args), "files.not_granted")
+			if e.relay.edit != nil || e.relay.generations != 0 || len(sv.paths) != 0 {
+				t.Fatal("the relay was called or a save ran")
+			}
+			if !slices.Equal(sv.accessPolicies, []string{"files_rules"}) {
+				t.Fatalf("access asked under %v; want the instance's files rules", sv.accessPolicies)
+			}
+		})
+	}
+	t.Run("no save_to asks nothing", func(t *testing.T) {
+		e := newEnv(t, `{}`, models)
+		sv := &fakeSaver{access: files.Refuse("files.not_granted", "x")}
+		e.s.o.Saver = sv
+		if res := e.call(t, userPrincipal("a"), "generate_image", `{"prompt":"x"}`); res.IsError || len(sv.accessPolicies) != 0 {
+			t.Fatalf("result = %+v, asked %v", res, sv.accessPolicies)
+		}
+	})
+}
+
+// edit_image reads an area path under the instance's save_to policy, which
+// governs its file-area access in both directions.
+func TestEditImageSourceFollowsSaveToPolicy(t *testing.T) {
+	for _, policy := range []string{"files_rules", "area_rights"} {
+		e := newEnv(t, `{"save_to":"`+policy+`"}`, models)
+		ff := &fakeFiles{files: map[string]filesrc.File{"/me/a.png": {Data: pngBytes, MimeType: "image/png", Name: "a.png"}}}
+		e.s.o.Files = ff
+		if res := e.call(t, userPrincipal("a"), "edit_image", `{"prompt":"x","image":"/me/a.png","mask":"/me/a.png"}`); res.IsError {
+			t.Fatalf("%s: result = %+v", policy, res)
+		}
+		if !slices.Equal(ff.policies, []string{policy, policy}) {
+			t.Fatalf("resolved under %v; want %s for the image and the mask", ff.policies, policy)
+		}
+	}
+}
+
+func TestNumberedPath(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		k    int
+		want string
+	}{
+		{"/me/a.png", 1, "/me/a.png"},
+		{"/me/a.png", 2, "/me/a-2.png"},
+		{"/me/a", 3, "/me/a-3"},
+		{"/me/a.tar.gz", 2, "/me/a.tar-2.gz"},
+		{"/me/.hidden", 2, "/me/.hidden-2"},
+		{"/team/x/b.c/pic.jpeg", 4, "/team/x/b.c/pic-4.jpeg"},
+	} {
+		if got := numberedPath(tc.in, tc.k); got != tc.want {
+			t.Errorf("numberedPath(%q, %d) = %q, want %q", tc.in, tc.k, got, tc.want)
+		}
+	}
+}
+
+func TestSchemasOfferSaveToAndFileSources(t *testing.T) {
+	for _, edit := range []bool{false, true} {
+		var sch struct {
+			Properties map[string]struct {
+				Description string `json:"description"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal(schemaOf(edit, nil), &sch); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(sch.Properties["save_to"].Description, "never overwritten") {
+			t.Fatalf("edit=%v save_to = %+v", edit, sch.Properties["save_to"])
+		}
+		if edit && !strings.Contains(sch.Properties["image"].Description, "blob_") {
+			t.Fatalf("image = %+v", sch.Properties["image"])
+		}
+	}
+	if strings.Contains(editDescription, "file paths are not accepted") {
+		t.Fatalf("description = %q", editDescription)
 	}
 }

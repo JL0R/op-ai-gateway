@@ -11,6 +11,8 @@
 //   - permissionOf / elicitationOf read the agent's request params, sessionInfoOf the
 //     session-state updates (config options, mode, title, usage) that are no messages.
 
+import type { FilePart } from '../shared/chatContent';
+
 export type AgentToolCall = {
   id: string;
   title?: string;
@@ -383,6 +385,39 @@ function toolContentItemText(item: unknown): string {
 // an id.
 function terminalMarker(id: string): string {
   return id ? `[terminal: ${id}]` : '[terminal]';
+}
+
+// A file the gateway kept in the chat for a tool call of the agent: the reference line the
+// agent got instead of the bytes (portal FileRefLine, `[file blob_<id> "<name>" <mime> <n>
+// bytes]`), or for an image the line next to the picture (portal ImageRefLine,
+// `[image blob_<id>]`). Each line stands alone in the tool's text.
+const fileRefLine = /^\[file (blob_[0-9a-f]{32}) "([^"]*)" (\S+) (\d+) bytes\]$/;
+const imageRefLine = /^\[image (blob_[0-9a-f]{32})\]$/;
+
+// The files a tool call's text names by their reference lines, as file parts of the chat's
+// blob endpoint (which serves a blob to whoever may read its chat), in order and each once.
+// The text itself is left as it is: the lines are what the agent read.
+export function agentToolFiles(text: string): FilePart[] {
+  const out: FilePart[] = [];
+  const seen = new Set<string>();
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    const file = fileRefLine.exec(line);
+    const image = file ? null : imageRefLine.exec(line);
+    const id = file?.[1] ?? image?.[1];
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const url = `/api/portal/chat-blobs/${id}`;
+    out.push(
+      file
+        ? {
+            type: 'file',
+            file: { url, name: file[2], mime_type: file[3], size: Number(file[4]) },
+          }
+        : { type: 'file', file: { url } },
+    );
+  }
+  return out;
 }
 
 // Whether the content holds a diff (saved under a .diff name).

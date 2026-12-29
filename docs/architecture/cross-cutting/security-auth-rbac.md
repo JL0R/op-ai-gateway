@@ -1579,13 +1579,16 @@ not emitted.
 ### 13.1 Chat binary payloads: a sealed store, ownership on read, a hardened serving URL
 
 A portal chat's binary payloads (generated and uploaded images, a speech reply's
-WAV, and a transcription run's **input** audio clip) are **not** inside the sealed
+WAV, a transcription run's **input** audio clip, and a tool's binary result of any
+type) are **not** inside the sealed
 transcript: each is a row of `chat_blobs`, and the
-transcript's `image_url.url` (`audio_url.url` for a speech WAV or a transcription clip)
+transcript's `image_url.url` (`audio_url.url` for a speech WAV or a transcription clip,
+`file.url` for a tool's file)
 is the gateway path `/api/portal/chat-blobs/{id}`
 ([ADR-063](../09-architecture-decisions.md#adr-063--speech-in-the-portal-chat-is-a-third-run-kind-the-model-is-the-affordance-the-run-reuses-the-speech-endpoint-over-loopback-and-the-wav-lives-in-chat_blobs),
 [ADR-064](../09-architecture-decisions.md#adr-064--transcription-in-the-portal-chat-is-the-fourth-run-kind-the-model-is-the-affordance-the-audio-input-lives-in-chat_blobs-and-is-relayed-multipart-over-loopback-and-the-reply-is-the-ordinary-text-turn),
 [ADR-056](../09-architecture-decisions.md#adr-056--chat-binary-payloads-live-in-an-owner-scoped-sealed-chat_blobs-store-and-the-transcript-references-them-by-gateway-url),
+[ADR-196](../09-architecture-decisions.md#adr-196--binary-tool-data-travels-as-chat-bound-file-references),
 [Data Model](../reference/data-model.md#portal-chat)).
 
 - **Sealed with the same key, no new secret.** The decoded bytes are sealed with
@@ -1623,7 +1626,7 @@ is the gateway path `/api/portal/chat-blobs/{id}`
   owner's chat and an unknown message id are one `404 portal.chat_not_found` (no existence
   leak), the standard portal auth applies (a session cookie also needs the CSRF header), and a
   live run for the chat refuses them with `409 portal.chat_run_active`.
-- **The content type is attacker-influenced, so it is allow-listed twice.** It
+- **The content type is attacker-influenced, so what may render inline is allow-listed.** It
   originates in a client's `data:` URL and becomes the `Content-Type` of a
   same-origin, cookie-authenticated, navigable URL, which is the classic
   stored-XSS shape. Only `image/png`, `image/jpeg`, `image/webp` and `image/gif`
@@ -1633,15 +1636,27 @@ is the gateway path `/api/portal/chat-blobs/{id}`
   input family `audio/webm`, `audio/mpeg`, `audio/mp4` and `audio/ogg`, which stays
   allow-listed on purpose (the store is payload-type-agnostic, so it is harmless
   forward compatibility, [ADR-064 (e)](../09-architecture-decisions.md#adr-064--transcription-in-the-portal-chat-is-the-fourth-run-kind-the-model-is-the-affordance-the-audio-input-lives-in-chat_blobs-and-is-relayed-multipart-over-loopback-and-the-reply-is-the-ordinary-text-turn)); a part kind takes only its own media family, so
-  audio cannot be filed as a picture — are accepted at store time (anything else,
-  `text/html` and `image/svg+xml` included, is `400 images.blob_type_unsupported`, and
-  a non-standard base64 form is refused too), and the type is checked **again at read
-  time**, exactly as stored, so a row that somehow differs is never served. The type
-  returned is therefore always one of those nine strings.
+  audio cannot be filed as a picture — are the only types **shown inline**. A `file`
+  content part (`{"type":"file","file":{url,name,mime_type,size}}`) holds **any** type
+  (`text/html` and `image/svg+xml` included), vetted only for syntax at store time: a
+  single `type/subtype` with no parameter and no `*`, else
+  `400 images.blob_type_unsupported` (a non-standard base64 form is refused too). The
+  type is stored as given and served exactly as stored (an empty one as
+  `application/octet-stream`), and the **disposition is decided at serve time**:
+  `inline` only when the stored type is an exact match of the nine allow-listed
+  strings (`portal.InlineChatBlobType`), `attachment` for every other type, including
+  another spelling of a listed one (`IMAGE/PNG`, `image/png; x=1`), so an HTML or SVG
+  body fetched by a tool and opened from its chip is a download and never runs in the
+  portal's origin.
 - **The response is locked down.** `X-Content-Type-Options: nosniff`,
-  `Content-Security-Policy: default-src 'none'`, `Content-Disposition: inline`
-  (an `<img>` renders it; a navigation to it cannot execute anything) and
-  `Cache-Control: private, no-store`: the id is immutable, but the bytes are
+  `Content-Security-Policy: default-src 'none'`, `Content-Disposition: inline` for the
+  allow-listed image and audio types and `attachment` for every other type (an `<img>`
+  renders an inline one; a navigation to a download cannot execute anything). The
+  `attachment` carries **no `filename`**: a blob row has no name column (the name lives
+  in the transcript's `file` part, or only in an agent's reference line), so opening the
+  URL directly saves the file as its id. The portal's chip names the download itself
+  (`downloadBinary` with the part's name, else the id and the served type's extension).
+  Every answer carries `Cache-Control: private, no-store`: the id is immutable, but the bytes are
   decrypted and private, so they are not parked in a browser's disk cache. The body is
   written whole with a `Content-Length` and the handler answers **no `Range` request**
   (it does not go through `http.ServeContent`), which an `<img>` does not need and an

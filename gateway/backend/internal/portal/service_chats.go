@@ -1293,11 +1293,33 @@ func (b *apiHistoryBuilder) add(pm storedHistoryMessage) {
 		b.addToolResult(pm)
 	case "assistant":
 		b.flushImages()
+		pm.Content = withoutFileParts(pm.Content)
 		b.addAssistant(pm)
 	default:
 		b.flushImages()
-		b.out = append(b.out, ChatAPIMessage{Role: pm.Role, Content: pm.Content})
+		b.out = append(b.out, ChatAPIMessage{Role: pm.Role, Content: withoutFileParts(pm.Content)})
 	}
+}
+
+// fileOmittedNote replaces a file part outside a tool message in the history
+// sent to the model.
+const fileOmittedNote = "[file omitted]"
+
+// withoutFileParts is content with every file part replaced by
+// fileOmittedNote. Files reach the model only from tool results, as their
+// reference line; a file part elsewhere (a client may post one in a user
+// turn, and it is stored like any file) carries a gateway path no upstream
+// can fetch. Parts are matched as the blob extraction matches them, keys
+// without case; content without a file part is returned as it came.
+func withoutFileParts(content json.RawMessage) json.RawMessage {
+	note := textPartJSON(fileOmittedNote)
+	out, changed, err := rewriteBlobParts(content, filePartKind, func(blobPartKind, string) (string, json.RawMessage, error) {
+		return "", note, nil
+	})
+	if err != nil || !changed {
+		return content
+	}
+	return out
 }
 
 // addToolResult replays a tool message, unless it answers a call that was

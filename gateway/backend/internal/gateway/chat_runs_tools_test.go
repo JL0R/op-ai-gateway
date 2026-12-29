@@ -6,11 +6,13 @@ package gateway
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/files"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
@@ -82,6 +84,9 @@ type chatToolBuiltin struct {
 	onCall    func(ctx context.Context, slug, tool string)
 	image     []byte
 	imageMime string
+	files     []mcpgw.Content // extra content of the first call's answer
+	// filesEvery adds files to every call's answer, not just the first.
+	filesEvery bool
 }
 
 func (b *chatToolBuiltin) Tools(_ context.Context, _ mcpgw.Principal, srv routing.McpServer) ([]mcpgw.Tool, error) {
@@ -96,9 +101,13 @@ func (b *chatToolBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routi
 	b.calls = append(b.calls, chatToolCallRec{slug: srv.Slug, tool: tool, args: string(args), principal: p})
 	onCall := b.onCall
 	var image []byte
+	var files []mcpgw.Content
 	mimeType := cmp.Or(b.imageMime, "image/png")
 	if len(b.calls) == 1 {
-		image = b.image
+		image, files = b.image, b.files
+	}
+	if b.filesEvery {
+		files = b.files
 	}
 	b.mu.Unlock()
 	if onCall != nil {
@@ -111,7 +120,7 @@ func (b *chatToolBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routi
 	if image != nil {
 		content = append(content, mcpgw.Content{Type: "image", MimeType: mimeType, Data: image})
 	}
-	return mcpgw.Result{Content: content}, nil
+	return mcpgw.Result{Content: append(content, files...)}, nil
 }
 
 func (b *chatToolBuiltin) recorded() []chatToolCallRec {
@@ -623,6 +632,139 @@ func TestChatToolImageResultStoredOnce(t *testing.T) {
 	}
 }
 
+// A stored tool image gets its reference line in the model's tool message, so
+// the model can hand it to edit_image or files write; a vision model also gets
+// the picture, a model without image input the omission note.
+func TestChatToolImageResultReferenced(t *testing.T) {
+	for _, vision := range []bool{false, true} {
+		chats := &blobCountingChats{ChatStore: store.NewMemoryChatStore(0), ids: map[string]bool{}}
+		e := newChatToolEnvWithChats(t, func(n int, _ inference.Request) provider.Response {
+			if n == 0 {
+				return provider.Response{ToolCalls: toolCallsOf("ws_web_search")}
+			}
+			return provider.Response{Text: "done"}
+		}, chats)
+		if vision {
+			markChatModelVision(t, e)
+		}
+		e.builtin.image = append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 64)...)
+		run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID))
+		if run.statusValue() != "completed" {
+			t.Fatalf("vision %v: status = %q (%q)", vision, run.statusValue(), runError(t, run))
+		}
+		ids := chats.blobIDs()
+		reqs := e.stub.requests()
+		if len(ids) != 1 || len(reqs) != 2 {
+			t.Fatalf("vision %v: blob rows %v, model requests %d", vision, ids, len(reqs))
+		}
+		live, err := json.Marshal(reqs[1].Messages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "[image " + ids[0] + "]"; !strings.Contains(string(live), want) {
+			t.Fatalf("vision %v: model messages = %s, want %s", vision, live, want)
+		}
+		if got := strings.Contains(string(live), "image_url"); got != vision {
+			t.Fatalf("vision %v: picture sent = %v: %s", vision, got, live)
+		}
+	}
+}
+
+// A binary resource a tool returned is stored once as a chat blob of its own
+// type, and the model reads a reference line for it, never the bytes.
+func TestChatToolFileResultStoredOnceAndReferenced(t *testing.T) {
+	chats := &blobCountingChats{ChatStore: store.NewMemoryChatStore(0), ids: map[string]bool{}}
+	e := newChatToolEnvWithChats(t, func(n int, _ inference.Request) provider.Response {
+		if n < 2 {
+			return provider.Response{ToolCalls: toolCallsOf("ws_web_search")}
+		}
+		return provider.Response{Text: "done"}
+	}, chats)
+	e.builtin.files = []mcpgw.Content{{Type: "resource", Data: []byte("%PDF-"), MimeType: "application/pdf", URI: "https://x/r.pdf"}}
+	run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID))
+	if run.statusValue() != "completed" {
+		t.Fatalf("status = %q (%q)", run.statusValue(), runError(t, run))
+	}
+	ids := chats.blobIDs()
+	if len(ids) != 1 {
+		t.Fatalf("blob rows = %d (%v), want 1", len(ids), ids)
+	}
+	row, err := chats.ChatStore.ChatBlobByID(context.Background(), ids[0])
+	if err != nil || row.ContentType != "application/pdf" {
+		t.Fatalf("blob row = %+v (%v)", row, err)
+	}
+	reqs := e.stub.requests()
+	if len(reqs) != 3 {
+		t.Fatalf("model requests = %d, want 3", len(reqs))
+	}
+	live, err := json.Marshal(reqs[2].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `[file ` + ids[0] + ` \"r.pdf\" application/pdf 5 bytes]`; !strings.Contains(string(live), want) {
+		t.Fatalf("model messages = %s, want %s", live, want)
+	}
+	if strings.Contains(string(live), "base64") {
+		t.Fatalf("model messages carry bytes: %s", live)
+	}
+}
+
+// The binary bytes of one run are bounded: once chatRunBinaryBudget is used
+// up, a further binary result is the too-large note before it is ever
+// encoded, and the run goes on. Each file here fits; the two together do not.
+func TestChatToolBinaryBytesBoundedPerRun(t *testing.T) {
+	old := chatRunBinaryBudget
+	chatRunBinaryBudget = 8
+	t.Cleanup(func() { chatRunBinaryBudget = old })
+	chats := &blobCountingChats{ChatStore: store.NewMemoryChatStore(0), ids: map[string]bool{}}
+	e := newChatToolEnvWithChats(t, func(n int, _ inference.Request) provider.Response {
+		if n < 2 {
+			return provider.Response{ToolCalls: toolCallsOf("ws_web_search")}
+		}
+		return provider.Response{Text: "done"}
+	}, chats)
+	e.builtin.files = []mcpgw.Content{{Type: "resource", Data: []byte("%PDF-"), MimeType: "application/pdf", URI: "https://x/r.pdf"}}
+	e.builtin.filesEvery = true
+	run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID))
+	if run.statusValue() != "completed" {
+		t.Fatalf("status = %q (%q)", run.statusValue(), runError(t, run))
+	}
+	if ids := chats.blobIDs(); len(ids) != 1 {
+		t.Fatalf("blob rows = %v; want the first file only", ids)
+	}
+	reqs := e.stub.requests()
+	if len(reqs) != 3 {
+		t.Fatalf("model requests = %d, want 3", len(reqs))
+	}
+	live, err := json.Marshal(reqs[2].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(live), `\"r.pdf\" application/pdf 5 bytes]`) || !strings.Contains(string(live), "[file omitted: too large]") {
+		t.Fatalf("model messages = %s; want the first file's line and the second's note", live)
+	}
+}
+
+// The budget counts every binary part of a result, an image's too, and a
+// result past it keeps its text.
+func TestStoredToolResultBudget(t *testing.T) {
+	budget := int64(6)
+	res := storedToolResult("c1", mcpgw.Result{Content: []mcpgw.Content{
+		{Type: "text", Text: "t"},
+		{Type: "image", Data: []byte("1234"), MimeType: "image/png"},
+		{Type: "audio", Data: []byte("1234"), MimeType: "audio/wav"},
+		{Type: "resource", Data: []byte("12"), MimeType: "application/pdf"},
+		{Type: "image", Data: []byte("1"), MimeType: "image/png"},
+	}}, &budget)
+	got := toolResultText(res.Content)
+	if want := "t\n[image]\n[file omitted: too large]\n[file file.pdf]\n[image omitted: too large]"; got != want {
+		t.Fatalf("parts = %q; want %q", got, want)
+	}
+	if budget != 0 {
+		t.Fatalf("budget left = %d; want 0", budget)
+	}
+}
+
 // markChatModelVision gives qwen-coder (the run tests' model) a vision "yes",
 // so ChatModelSupport reports image input for it.
 func markChatModelVision(t *testing.T, e *chatToolEnv) {
@@ -854,5 +996,152 @@ func TestChatAwaitingApprovalDoneEvent(t *testing.T) {
 	done := events[len(events)-1]
 	if done.Event != "done" || done.Status != runStatusAwaitingApproval || done.Err != "" {
 		t.Fatalf("last event = %+v", done)
+	}
+}
+
+func TestStoredToolResultKeepsBinaryAsFile(t *testing.T) {
+	pdf, wav := []byte("%PDF-"), []byte("RIFFxxxxWAVE")
+	res := storedToolResult("c1", mcpgw.Result{Content: []mcpgw.Content{
+		{Type: "resource", Data: pdf, MimeType: "application/pdf", URI: "https://x/r.pdf"},
+		{Type: "audio", Data: wav, MimeType: "audio/wav"},
+		{Type: "resource", Text: "plain"},
+		{Type: "resource", Data: []byte("a,b"), MimeType: "text/csv; charset=utf-8", URI: "https://x/t.csv"},
+		{Type: "resource", Data: []byte("x"), MimeType: "Application/PDF"},
+		{Type: "resource", Data: []byte("x"), MimeType: "bogus"},
+		{Type: "audio"},
+		{Type: "resource"},
+		{Type: "resource", MimeType: "text/plain"},
+	}}, nil)
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+		File struct {
+			URL, Name string
+			MimeType  string `json:"mime_type"`
+			Size      int
+		} `json:"file"`
+	}
+	if err := json.Unmarshal(res.Content, &parts); err != nil || len(parts) != 9 {
+		t.Fatalf("parts = %s (%v)", res.Content, err)
+	}
+	if p := parts[0]; p.Type != "file" || p.File.Name != "r.pdf" || p.File.MimeType != "application/pdf" || p.File.Size != 5 ||
+		p.File.URL != "data:application/pdf;base64,"+base64.StdEncoding.EncodeToString(pdf) {
+		t.Fatalf("pdf part = %+v", p)
+	}
+	if p := parts[1]; p.Type != "file" || p.File.Name != "file.wav" || p.File.MimeType != "audio/wav" || p.File.Size != len(wav) {
+		t.Fatalf("audio part = %+v", p)
+	}
+	if parts[2].Type != "text" || parts[2].Text != "plain" {
+		t.Fatalf("text resource = %+v", parts[2])
+	}
+	for i, want := range map[int]string{3: "data:text/csv;base64,", 4: "data:application/pdf;base64,", 5: "data:application/octet-stream;base64,"} {
+		if u := parts[i].File.URL; !strings.HasPrefix(u, want) || parts[i].File.MimeType != strings.TrimSuffix(strings.TrimPrefix(want, "data:"), ";base64,") {
+			t.Fatalf("part %d = %+v, want url prefix %s", i, parts[i], want)
+		}
+	}
+	for _, i := range []int{6, 7} {
+		if parts[i].Type != "text" || parts[i].Text != "[empty file omitted]" {
+			t.Fatalf("empty part %d = %+v", i, parts[i])
+		}
+	}
+	// An empty text resource is an empty text, not a missing file.
+	if parts[8].Type != "text" || parts[8].Text != "" {
+		t.Fatalf("empty text resource = %+v", parts[8])
+	}
+	if s := string(res.Content); strings.Contains(s, "[binary resource omitted]") || strings.Contains(s, "[audio omitted]") {
+		t.Fatalf("content = %s", s)
+	}
+	if got := toolResultText(res.Content); !strings.Contains(got, "[file r.pdf]") || !strings.Contains(got, "[file file.wav]") {
+		t.Fatalf("event text = %q", got)
+	}
+}
+
+// A chat keeps a built-in's file under the name it gives (web_fetch: the
+// Content-Disposition name) rather than the URI's last segment; an unclean
+// name falls back to the URI.
+func TestStoredToolResultPrefersTheContentName(t *testing.T) {
+	res := storedToolResult("c1", mcpgw.Result{Content: []mcpgw.Content{
+		{Type: "resource", Data: []byte("%PDF-"), MimeType: "application/pdf", URI: "https://x/download?id=5", Name: "report.pdf"},
+		{Type: "resource", Data: []byte("%PDF-"), MimeType: "application/pdf", URI: "https://x/r.pdf", Name: "inv\u202efdp.exe"},
+	}}, nil)
+	var parts []struct {
+		File struct{ Name string } `json:"file"`
+	}
+	if err := json.Unmarshal(res.Content, &parts); err != nil || len(parts) != 2 {
+		t.Fatalf("parts = %s (%v)", res.Content, err)
+	}
+	if parts[0].File.Name != "report.pdf" || parts[1].File.Name != "r.pdf" {
+		t.Fatalf("names = %q, %q; want report.pdf, r.pdf", parts[0].File.Name, parts[1].File.Name)
+	}
+}
+
+// saveToChatEnv is a chat whose model calls ws_web_search once with args: ws
+// is a web search server with the stored settings wsSettings, files a files
+// server whose write tools need filesApproval.
+func saveToChatEnv(t *testing.T, args, wsSettings, filesApproval string) *chatToolEnv {
+	t.Helper()
+	e := newChatToolEnv(t, func(n int, _ inference.Request) provider.Response {
+		if n == 0 {
+			return provider.Response{ToolCalls: []inference.ToolCall{{Name: "ws_web_search", Arguments: args}}}
+		}
+		return provider.Response{Text: "done"}
+	})
+	e.ws = routing.McpServer{ID: "srv_ws", Slug: "ws", Name: "ws", Kind: mcpconf.KindWebSearch, Enabled: true, Settings: json.RawMessage(wsSettings)}
+	filesSrv := routing.McpServer{ID: "srv_files", Slug: "files", Name: "files", Kind: mcpconf.KindFiles, Enabled: true}
+	e.dir.granted["usr_dev"] = []routing.McpServer{e.ws, filesSrv}
+	g, err := mcpgw.New(mcpgw.Options{
+		Directory: e.dir,
+		Calls:     e.calls,
+		Builtins: map[string]mcpgw.Builtin{
+			mcpconf.KindWebSearch: e.builtin,
+			mcpconf.KindFiles:     files.New(&fileService{s: e.srv, fs: &fakeAreaFS{}}, files.Options{}),
+		},
+		Settings: func(srv routing.McpServer) (int, string) {
+			if srv.Kind == mcpconf.KindFiles {
+				return 1000, filesApproval
+			}
+			return 1000, mcpconf.ApprovalAuto
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.mcp = g
+	return e
+}
+
+func TestChatToolWithSaveToWaitsForApproval(t *testing.T) {
+	const saving = `{"q":"go","save_to":"/me/page.html"}`
+	// Files rules (the default) and a files server whose writes need approval:
+	// the save asks, though web search itself is auto.
+	e := saveToChatEnv(t, saving, `{}`, mcpconf.ApprovalRequired)
+	run, _ := e.runCollecting(t, toolRunPrep("srv_ws", "srv_files"))
+	if got := run.statusValue(); got != runStatusAwaitingApproval {
+		t.Fatalf("status = %q (%q), want awaiting_approval", got, runError(t, run))
+	}
+	_, msgs := e.doc(t, e.chatID)
+	if ids := pendingIDs(t, msgs); len(ids) != 1 || e.builtin.callsTo("ws") != 0 {
+		t.Fatalf("pending = %v, ws calls %d; want the save waiting", ids, e.builtin.callsTo("ws"))
+	}
+
+	// The same files server not selected in the chat: still asks (the files
+	// rules are not known to be met, so the save fails closed).
+	e = saveToChatEnv(t, saving, `{}`, mcpconf.ApprovalAuto)
+	if run, _ := e.runCollecting(t, toolRunPrep("srv_ws")); run.statusValue() != runStatusAwaitingApproval {
+		t.Fatalf("files server outside the selection: status = %q, want awaiting_approval", run.statusValue())
+	}
+
+	for name, c := range map[string]struct{ args, settings, approval string }{
+		"without save_to":         {`{"q":"go"}`, `{}`, mcpconf.ApprovalRequired},
+		"save_to empty":           {`{"q":"go","save_to":""}`, `{}`, mcpconf.ApprovalRequired},
+		"files writes auto":       {saving, `{}`, mcpconf.ApprovalAuto},
+		"area rights suffice":     {saving, `{"save_to":"area_rights"}`, mcpconf.ApprovalRequired},
+		"explicit files rules ok": {saving, `{"save_to":"files_rules"}`, mcpconf.ApprovalAuto},
+	} {
+		e := saveToChatEnv(t, c.args, c.settings, c.approval)
+		run, _ := e.runCollecting(t, toolRunPrep("srv_ws", "srv_files"))
+		if got := run.statusValue(); got != "completed" || e.builtin.callsTo("ws") != 1 {
+			t.Errorf("%s: status = %q (%q), ws calls %d; want the call to run", name, got, runError(t, run), e.builtin.callsTo("ws"))
+		}
 	}
 }

@@ -44,8 +44,9 @@ const (
 
 	// toolImageOmittedNote replaces an image for a model without image input.
 	toolImageOmittedNote = "[image omitted: model has no image input]"
-	// toolBinaryResourceNote stands in for an embedded resource that is not text.
-	toolBinaryResourceNote = "[binary resource omitted]"
+	// ToolFileTooLargeNote replaces a file over the per-blob cap, in a chat
+	// run's tool message and in an agent session's tool result.
+	ToolFileTooLargeNote = "[file omitted: too large]"
 	// toolImageSeeNextNote is the tool message text of a result that only has
 	// images, which follow in a synthetic user message (see ToolImageParts).
 	toolImageSeeNextNote = "[image returned: see the next message]"
@@ -125,11 +126,47 @@ type ToolRound struct {
 }
 
 // toolContentPart is one normalized part of a result: text, or (ImageURL set)
-// an image.
+// an image, or (File set) a file.
 type toolContentPart struct {
 	Text     string
 	ImageURL string
+	File     *toolFilePart
 }
+
+// toolFilePart is a file a tool returned: its url (a data url until the
+// checkpoint stores it, then a chat blob url), its name and media type, and its
+// size in bytes. It is the {"type":"file","file":{...}} part of the document.
+type toolFilePart struct {
+	URL      string `json:"url"`
+	Name     string `json:"name"`
+	MimeType string `json:"mime_type"`
+	Size     int64  `json:"size"`
+}
+
+// isMedia reports whether the part is an image or a file, not text.
+func (p toolContentPart) isMedia() bool { return p.ImageURL != "" || p.File != nil }
+
+// FileRefLine is the line that stands for a stored file in a tool message: its
+// blob id, name, media type and size, the form a later tool call can name the
+// file by. A quote, control character or invalid UTF-8 in the name is replaced, so the name
+// cannot break out of its quotes.
+func FileRefLine(id, name, mimeType string, size int64) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '"' || r < 0x20 || r == 0x7f || r == utf8.RuneError {
+			return '_'
+		}
+		return r
+	}, name)
+	return fmt.Sprintf("[file %s \"%s\" %s %d bytes]", id, clean, mimeType, size)
+}
+
+// ImageRefLine is the line that stands for a stored tool image next to the
+// picture itself: its blob id, the form a later tool call can take it by
+// (edit_image's image, files write's source). An image part keeps no name,
+// type or size, so the line, unlike FileRefLine, carries none; the picture
+// shows the rest. A chat run adds it to the tool message of every stored
+// image, an agent session gets it after the image block it keeps.
+func ImageRefLine(id string) string { return "[image " + id + "]" }
 
 // rawToolPart is the decoded form of one result part, enough to normalize it.
 type rawToolPart struct {
@@ -140,6 +177,7 @@ type rawToolPart struct {
 	ImageURL *struct {
 		URL string `json:"url"`
 	} `json:"image_url"`
+	File     *toolFilePart `json:"file"`
 	Resource *struct {
 		Text *string `json:"text"`
 	} `json:"resource"`
@@ -155,11 +193,13 @@ func imagePartJSON(url string) json.RawMessage {
 	return b
 }
 
-// normalizedToolParts reads a result's content into text and image parts: a
-// plain string is one text part, an MCP image part {data,mimeType} becomes an
-// image with a data url, a textual embedded resource becomes text and a binary
-// one a note. A part of any other shape is dropped, so nothing but text and
-// image_url ever reaches the document or the blob extraction.
+// normalizedToolParts reads a result's content into text, image and file parts:
+// a plain string is one text part, an MCP image part {data,mimeType} becomes an
+// image with a data url, a textual embedded resource becomes text, and a file
+// part {type:"file"} stays a file. A part of any other shape (a binary
+// embedded resource included: the gateway turns those into file parts before
+// they are stored) is dropped, so nothing but text, image_url and file ever
+// reaches the document or the blob extraction.
 func normalizedToolParts(content json.RawMessage) []toolContentPart {
 	var s string
 	if json.Unmarshal(content, &s) == nil {
@@ -186,8 +226,11 @@ func normalizedToolParts(content json.RawMessage) []toolContentPart {
 			if part.Resource.Text != nil {
 				out = append(out, toolContentPart{Text: *part.Resource.Text})
 			} else {
-				out = append(out, toolContentPart{Text: toolBinaryResourceNote})
+				out = append(out, toolContentPart{Text: "[empty file omitted]"})
 			}
+		case part.Type == "file" && part.File != nil && part.File.URL != "":
+			f := *part.File
+			out = append(out, toolContentPart{File: &f})
 		}
 	}
 	return out
@@ -196,9 +239,13 @@ func normalizedToolParts(content json.RawMessage) []toolContentPart {
 func toolPartsJSON(parts []toolContentPart) json.RawMessage {
 	raw := make([]json.RawMessage, 0, len(parts))
 	for _, p := range parts {
-		if p.ImageURL != "" {
+		switch {
+		case p.ImageURL != "":
 			raw = append(raw, imagePartJSON(p.ImageURL))
-		} else {
+		case p.File != nil:
+			b, _ := json.Marshal(map[string]any{"type": "file", "file": p.File})
+			raw = append(raw, b)
+		default:
 			raw = append(raw, textPartJSON(p.Text))
 		}
 	}
@@ -213,7 +260,7 @@ func cutTextParts(parts []toolContentPart, limit int) ([]toolContentPart, bool) 
 	remaining, changed, exhausted := limit, false, false
 	out := make([]toolContentPart, 0, len(parts))
 	for _, p := range parts {
-		if p.ImageURL != "" {
+		if p.isMedia() {
 			out = append(out, p)
 			continue
 		}
@@ -231,45 +278,49 @@ func cutTextParts(parts []toolContentPart, limit int) ([]toolContentPart, bool) 
 	return out, changed
 }
 
-// vetToolImages replaces every image the chat blob store would refuse with a
-// text note, so a result can never fail a checkpoint or the final commit: a
-// data url must be an allow-listed image type in standard padded base64 within
-// the per-blob cap; a stored blob reference must belong to this chat; any other
-// url is not kept.
-func (s *Service) vetToolImages(ctx context.Context, chatID string, parts []toolContentPart) []toolContentPart {
+// vetToolMedia replaces every image or file the chat blob store would refuse
+// with a text note, so a result can never fail a checkpoint or the final
+// commit: a data url must be an allow-listed image type (any well-formed type
+// for a file) in standard padded base64 within the per-blob cap; a stored blob
+// reference must belong to this chat; any other url is not kept.
+func (s *Service) vetToolMedia(ctx context.Context, chatID string, parts []toolContentPart) []toolContentPart {
 	for i, p := range parts {
-		if p.ImageURL == "" {
-			continue
-		}
-		if note := s.toolImageRefusal(ctx, chatID, p.ImageURL); note != "" {
-			parts[i] = toolContentPart{Text: note}
+		switch {
+		case p.ImageURL != "":
+			if note := s.toolMediaRefusal(ctx, chatID, p.ImageURL, imagePartKind, "image"); note != "" {
+				parts[i] = toolContentPart{Text: note}
+			}
+		case p.File != nil:
+			if note := s.toolMediaRefusal(ctx, chatID, p.File.URL, filePartKind, "file"); note != "" {
+				parts[i] = toolContentPart{Text: note}
+			}
 		}
 	}
 	return parts
 }
 
-// toolImageRefusal is the text note that replaces an image the store cannot
-// hold, or "" when it can.
-func (s *Service) toolImageRefusal(ctx context.Context, chatID, url string) string {
+// toolMediaRefusal is the text note that replaces an image or file the store
+// cannot hold, or "" when it can. noun is "image" or "file".
+func (s *Service) toolMediaRefusal(ctx context.Context, chatID, url string, kind blobPartKind, noun string) string {
 	switch {
 	case isDataURL(url):
-		_, _, err := s.decodeInlineBlob(url, imagePartKind)
+		_, _, err := s.decodeInlineBlob(url, kind)
 		switch {
 		case err == nil:
 			return ""
 		case errors.Is(err, ErrChatBlobTooLarge):
-			return "[image omitted: too large]"
+			return "[" + noun + " omitted: too large]"
 		default:
-			return "[image omitted: unsupported image type]"
+			return "[" + noun + " omitted: unsupported " + noun + " type]"
 		}
 	case strings.HasPrefix(url, chatBlobURLPrefix):
 		owner, err := s.chats.ChatBlobOwner(ctx, strings.TrimPrefix(url, chatBlobURLPrefix))
 		if err != nil || owner != chatID {
-			return "[image omitted: unavailable]"
+			return "[" + noun + " omitted: unavailable]"
 		}
 		return ""
 	}
-	return "[image omitted: unsupported image location]"
+	return "[" + noun + " omitted: unsupported " + noun + " location]"
 }
 
 // storedToolContent is a result's content as it is written to the chat
@@ -278,32 +329,51 @@ func (s *Service) toolImageRefusal(ctx context.Context, chatID, url string) stri
 // carry their data urls here; the blob extraction at commit moves them into
 // chat_blobs.
 func (s *Service) storedToolContent(ctx context.Context, chatID string, content json.RawMessage) json.RawMessage {
-	parts, _ := cutTextParts(s.vetToolImages(ctx, chatID, normalizedToolParts(content)), ToolResultStoredMaxChars)
+	parts, _ := cutTextParts(s.vetToolMedia(ctx, chatID, normalizedToolParts(content)), ToolResultStoredMaxChars)
 	return toolPartsJSON(parts)
 }
 
 // ToolResultForModel is the text of a tool message for the model. A tool
 // message carries text only (Chat Completions accepts nothing else in that
 // role): text as text, capped at ToolResultLiveMaxChars, textual embedded
-// resources as text, and for a model without image input one
-// "[image omitted: model has no image input]" per image. A model with image
-// input gets the images in a synthetic user message after the round's tool
-// messages (ToolImageParts, ToolImagesMessage); a result with nothing but
-// images then reads "[image returned: see the next message]".
+// resources as text, a stored file as its FileRefLine whatever the model, and
+// a stored image as its ImageRefLine whatever the model, followed for a model
+// without image input by "[image omitted: model has no image input]". A model
+// with image input gets the images in a synthetic user message after the
+// round's tool messages (ToolImageParts, ToolImagesMessage); a result with
+// nothing but images then also reads "[image returned: see the next message]".
 func ToolResultForModel(res StoredToolResult, modelHasVision bool) json.RawMessage {
 	var texts []string
-	images := 0
+	images, other := 0, 0
 	for _, p := range normalizedToolParts(res.Content) {
 		switch {
+		case p.File != nil:
+			// A file never goes to the model as media: it gets the reference a
+			// tool can take it by. A file not yet stored has no id to give.
+			if id, ok := strings.CutPrefix(p.File.URL, chatBlobURLPrefix); ok {
+				texts = append(texts, FileRefLine(id, p.File.Name, p.File.MimeType, p.File.Size))
+			} else {
+				texts = append(texts, "[file omitted: unavailable]")
+			}
+			other++
 		case p.ImageURL == "":
 			texts = append(texts, p.Text)
-		case !modelHasVision:
-			texts = append(texts, toolImageOmittedNote)
+			other++
 		default:
-			images++
+			// A stored image gets the reference a tool can take it by; one not
+			// yet stored has no id to give.
+			if id, ok := strings.CutPrefix(p.ImageURL, chatBlobURLPrefix); ok {
+				texts = append(texts, ImageRefLine(id))
+			}
+			if modelHasVision {
+				images++
+			} else {
+				texts = append(texts, toolImageOmittedNote)
+				other++
+			}
 		}
 	}
-	if len(texts) == 0 && images > 0 {
+	if other == 0 && images > 0 {
 		texts = append(texts, toolImageSeeNextNote)
 	}
 	text, _ := cutTextParts([]toolContentPart{{Text: strings.Join(texts, "\n")}}, ToolResultLiveMaxChars)
@@ -547,7 +617,7 @@ func canonicalCallKeys(raw json.RawMessage) json.RawMessage {
 	return out
 }
 
-// StoredBlobRounds swaps, in place, the inline image urls of the rounds' tool
+// StoredBlobRounds swaps, in place, the inline image and file urls of the rounds' tool
 // results for the gateway urls a write stored them under (urls, from
 // CheckpointToolAssistant). The loop keeps the reference from then on, so a
 // later write finds the blob already stored instead of storing the bytes again.
@@ -565,7 +635,7 @@ func StoredBlobRounds(rounds []ToolRound, urls map[string]string) {
 	for i := range rounds {
 		for j := range rounds[i].ToolResults {
 			res := &rounds[i].ToolResults[j]
-			if out, changed, err := rewriteBlobParts(res.Content, imagePartKind, swap); err == nil && changed {
+			if out, changed, err := rewriteBlobParts(res.Content, imagePartKind|filePartKind, swap); err == nil && changed {
 				res.Content = out
 			}
 		}

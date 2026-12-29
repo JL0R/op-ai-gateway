@@ -516,7 +516,7 @@ func TestMCPAcceptsImageEditSizedBody(t *testing.T) {
 func portalMcpChangeAll() portal.McpChange { return portal.McpChange{All: true} }
 
 func TestMCPBuiltinsRegisterWebSearch(t *testing.T) {
-	b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"127.0.0.1:8080"}, images.Options{}, nil)
+	b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"127.0.0.1:8080"}, images.Options{}, nil, nil)
 	if _, ok := b[mcpconf.KindWebSearch]; !ok {
 		t.Fatalf("builtins = %v, want the web search kind registered", b)
 	}
@@ -530,7 +530,7 @@ func TestMCPBuiltinsRegisterWebSearch(t *testing.T) {
 // so only the deny list can make the fetch refuse it (without it the dial would
 // be attempted).
 func TestMCPBuiltinsDenyOwnListenAddrsInWebFetch(t *testing.T) {
-	b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"8.8.8.8:8080"}, images.Options{}, nil)
+	b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"8.8.8.8:8080"}, images.Options{}, nil, nil)
 	srv := routing.McpServer{Slug: "web", Kind: mcpconf.KindWebSearch, Settings: json.RawMessage(`{"provider":"searxng","searxng_url":"http://127.0.0.1:9","filter_mode":"blocklist"}`)}
 	res, err := b[mcpconf.KindWebSearch].Call(context.Background(), mcpgw.Principal{}, srv, "web_fetch", json.RawMessage(`{"url":"http://8.8.8.8:8080/x"}`))
 	if err != nil {
@@ -541,13 +541,117 @@ func TestMCPBuiltinsDenyOwnListenAddrsInWebFetch(t *testing.T) {
 	}
 }
 
+// The file sources reach web_fetch as its saver: without one a save_to is
+// refused before anything is fetched; with one the call goes on to the fetch,
+// which the deny list refuses (8.8.8.8 is an own listen address), so no
+// network is touched either way.
+func TestMCPBuiltinsWireTheSaverIntoWebFetch(t *testing.T) {
+	srv := routing.McpServer{Slug: "web", Kind: mcpconf.KindWebSearch, Settings: json.RawMessage(`{"provider":"searxng","searxng_url":"http://127.0.0.1:9","filter_mode":"blocklist"}`)}
+	args := json.RawMessage(`{"url":"http://8.8.8.8:8080/x.pdf","save_to":"/me/x.pdf"}`)
+	for _, c := range []struct {
+		name  string
+		saver mcpFileSources
+		code  string
+	}{
+		{"no saver", nil, "files.module_disabled"},
+		{"the file sources", &fileSources{files: &fileService{s: &Server{}}}, "address_not_public"},
+	} {
+		b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"8.8.8.8:8080"}, images.Options{}, nil, c.saver)
+		res, err := b[mcpconf.KindWebSearch].Call(context.Background(), mcpgw.Principal{}, srv, "web_fetch", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.IsError || res.ErrorCode != c.code {
+			t.Errorf("%s: result = %+v, want %s", c.name, res, c.code)
+		}
+	}
+}
+
+// The file sources reach the files write tool as its resolver: without them a
+// source is refused as files.module_disabled (every built-in's answer without
+// a file backend), with them a data: URL source is decoded and written as
+// the caller, and a chat reference outside a chat is the resolver's refusal.
+func TestMCPBuiltinsWireTheFileSourcesIntoTheFilesTools(t *testing.T) {
+	r, _, fs, _ := saveEnv()
+	ctx := context.Background()
+	write := func(b map[string]mcpgw.Builtin, args string) mcpgw.Result {
+		t.Helper()
+		res, err := b[mcpconf.KindFiles].Call(ctx, fileUser, routing.McpServer{Kind: mcpconf.KindFiles}, "write", json.RawMessage(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	none := newMCPBuiltins(nil, newMCPProviderClient(), nil, images.Options{}, r.files, nil)
+	if res := write(none, `{"path":"/me/n.bin","source":"data:application/octet-stream;base64,AAE="}`); !res.IsError || res.ErrorCode != "files.module_disabled" {
+		t.Fatalf("no sources: result = %+v, want files.module_disabled", res)
+	}
+	b := newMCPBuiltins(nil, newMCPProviderClient(), nil, images.Options{}, r.files, r)
+	if res := write(b, `{"path":"/me/n.bin","source":"data:application/octet-stream;base64,AAE="}`); res.IsError {
+		t.Fatalf("data: URL source: result = %+v", res)
+	}
+	if got := fs.content["far_me/n.bin"]; string(got) != "\x00\x01" {
+		t.Fatalf("written = %q, want the decoded bytes", got)
+	}
+	res := write(b, `{"path":"/me/m.bin","source":"blob_x"}`)
+	if !res.IsError || res.Content[0].Text != "invalid_arguments: a chat reference only works inside its chat" {
+		t.Fatalf("chat reference outside a chat: result = %+v", res)
+	}
+}
+
+// imageModelsStub lets every caller use flux for images and edits.
+type imageModelsStub struct{}
+
+func (imageModelsStub) ImageModels(context.Context, auth.Token) (image, edit []string, err error) {
+	return []string{"flux"}, []string{"flux"}, nil
+}
+
+// The file sources reach edit_image as its Files and its Saver: without them a
+// chat reference and a save_to are refused as files.module_disabled; with them
+// a save_to under the files rules needs the files grant first (none here), and
+// a chat reference outside a chat is the resolver's own refusal. All are
+// refused before the relay (none here) would be called.
+func TestMCPBuiltinsWireTheFileSourcesIntoTheImageTools(t *testing.T) {
+	srv := routing.McpServer{Slug: "img", Kind: mcpconf.KindImages, Settings: json.RawMessage(`{}`)}
+	for _, c := range []struct {
+		name    string
+		sources mcpFileSources
+		args    string
+		code    string
+		text    string
+	}{
+		{"no sources, a chat reference", nil, `{"prompt":"x","image":"blob_x"}`, "files.module_disabled", ""},
+		{"no sources, a save_to", nil, `{"prompt":"x","image":"blob_x","save_to":"/me/a.png"}`, "files.module_disabled", ""},
+		{
+			"the file sources, a save_to", &fileSources{files: &fileService{s: &Server{}}}, `{"prompt":"x","image":"blob_x","save_to":"/me/a.png"}`,
+			"files.not_granted", "files.not_granted: saving needs access to a files server",
+		},
+		{
+			"the file sources, a chat reference", &fileSources{files: &fileService{s: &Server{}}}, `{"prompt":"x","image":"blob_x"}`,
+			"invalid_arguments", "invalid_arguments: a chat reference only works inside its chat",
+		},
+	} {
+		b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"8.8.8.8:8080"}, images.Options{Models: imageModelsStub{}}, nil, c.sources)
+		res, err := b[mcpconf.KindImages].Call(context.Background(), mcpgw.Principal{}, srv, "edit_image", json.RawMessage(c.args))
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if !res.IsError || res.ErrorCode != c.code || (c.text != "" && res.Content[0].Text != c.text) {
+			t.Errorf("%s: result = %+v, want %s", c.name, res, c.code)
+		}
+	}
+}
+
 // TestMCPServerInfoCarriesAVersion pins the production constructor: the server
 // info of initialize (and server/discover) names the gateway with a version, as
 // the spec and the MCP schema ask. A real client (the Go SDK) showed an empty
 // version because newMCPGateway never set one.
 func TestMCPServerInfoCarriesAVersion(t *testing.T) {
 	e := newMCPEnv(t, nil)
-	e.srv.mcp = newMCPGateway(e.dir, routing.NewMemoryStore(), map[string]mcpgw.Builtin{mcpTestKind: fakeMCPBuiltin{}}, e.srv.imageEditBodyLimit(), nil, nil, nil)
+	e.srv.mcp = newMCPGateway(mcpgw.Options{
+		Directory: e.dir, Calls: routing.NewMemoryStore(), Builtins: map[string]mcpgw.Builtin{mcpTestKind: fakeMCPBuiltin{}},
+		MaxRequestBodyBytes: e.srv.imageEditBodyLimit(),
+	})
 	if e.srv.mcp == nil {
 		t.Fatal("newMCPGateway returned nil")
 	}

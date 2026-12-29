@@ -24,6 +24,16 @@ const (
 	ApprovalRequired = "required"
 )
 
+// The save_to policies of the servers whose tools save a result into the file
+// area (web search and images): SaveToFilesRules, the default, holds such a
+// save to the rules of the files server (the caller needs an enabled
+// builtin_files server, and the call waits for an approval when that server's
+// writes need one); SaveToAreaRights lets the area's write right alone decide.
+const (
+	SaveToFilesRules = "files_rules"
+	SaveToAreaRights = "area_rights"
+)
+
 // The errors carry their API error code as their text.
 var (
 	// ErrDomainInvalid is a domain filter entry that is not a bare host with

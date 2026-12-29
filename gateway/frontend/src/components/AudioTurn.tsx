@@ -11,6 +11,7 @@ import {
   isFetchableUrl,
   type DownloadName,
 } from './shared/downloadBinary';
+import { isInlineAudioType } from './shared/chatContent';
 import type { Translation } from './shared/types';
 import { concatWavBlobs } from './shared/wavConcat';
 
@@ -18,7 +19,8 @@ import { concatWavBlobs } from './shared/wavConcat';
 // transcription turn's INPUT is the user's own clip (the user bubble). Playback, the
 // object-URL lifecycle and the download are one and the same for both -- only the words
 // differ, so the clip is neither announced nor saved as "generated" audio.
-export type AudioVariant = 'reply' | 'input';
+// A TOOL clip is an audio file a tool returned (ToolResultFiles plays it next to its chip).
+export type AudioVariant = 'reply' | 'input' | 'tool';
 
 // A download name is built from the TURN's own id, for the reason ImageTurn spells out
 // at length: without it every speech turn of a conversation would offer the same
@@ -31,7 +33,12 @@ export type AudioVariant = 'reply' | 'input';
 // generated.
 function downloadNameFor(variant: AudioVariant, turnId: string, extension: string): string {
   const safeId = turnId.replace(/[^A-Za-z0-9._-]/g, '-');
-  const stem = variant === 'input' ? 'input-audio' : 'generated-audio';
+  const stems: Record<AudioVariant, string> = {
+    reply: 'generated-audio',
+    input: 'input-audio',
+    tool: 'tool-audio',
+  };
+  const stem = stems[variant];
   const base = safeId ? `${stem}-${safeId}` : stem;
   return `${base}.${extension}`;
 }
@@ -70,6 +77,13 @@ type AudioSource = { src: string | undefined; failed: boolean; blob: Blob | null
 // One part's bytes: a stored part is fetched (same-origin, with the session cookie), an
 // inline one -- what the run's own result carries until the chat is stored -- is decoded in
 // place. The caller has checked the shape (playableParts), so nothing else is fetched.
+//
+// A fetched part must have been SERVED as audio (an inline audio type, isInlineAudioType, by
+// its Content-Type header and the blob's type alike), else it is refused like a failed fetch.
+// The url may come from text a tool or an agent controls (a reference line naming the id of an
+// HTML or SVG blob as audio/mpeg), and an object URL keeps the served type: a same-origin
+// `blob:` URL of text/html opened from the player ("open audio in new tab") would render in the
+// portal's origin. The blob is never rebuilt with a forced type; it is not played at all.
 async function loadPart(url: string, signal: AbortSignal | undefined): Promise<Blob> {
   if (isInlineAudio(url)) {
     const blob = dataUrlToBlob(url);
@@ -78,7 +92,13 @@ async function loadPart(url: string, signal: AbortSignal | undefined): Promise<B
   }
   const response = await fetch(url, { credentials: 'same-origin', signal });
   if (!response.ok) throw new Error(`audio fetch failed: ${response.status}`);
-  return response.blob();
+  const header = response.headers?.get('content-type');
+  if (header != null && !isInlineAudioType(header)) {
+    throw new Error('audio part is not served as audio');
+  }
+  const blob = await response.blob();
+  if (!isInlineAudioType(blob.type)) throw new Error('audio part is not served as audio');
+  return blob;
 }
 
 // Whether every part is something the gateway produces (see above). A single inline url
@@ -177,6 +197,13 @@ async function saveWholeClip(
   }
 }
 
+// The player's accessible name for each variant.
+function audioLabel(t: Translation, variant: AudioVariant): string {
+  if (variant === 'input') return t.chatAttachedAudio;
+  if (variant === 'tool') return t.chatToolAudio;
+  return t.chatGeneratedAudio;
+}
+
 // Renders the audio of one turn: an HTML5 `<audio controls>` player and a download button.
 // It serves the speech ASSISTANT turn (the reply, variant "reply", the default) and the
 // transcription USER turn (the attached or recorded clip, variant "input").
@@ -203,11 +230,14 @@ export function AudioTurn({
   urls,
   turnId,
   variant = 'reply',
+  downloadable = true,
 }: Readonly<{
   t: Translation;
   urls: readonly string[];
   turnId: string;
   variant?: AudioVariant;
+  // false leaves out the download button: a tool clip's chip carries the download already.
+  downloadable?: boolean;
 }>) {
   const { src, failed, blob } = useAudioSource(urls);
   // Whether the most recent download attempt failed -- a truncated persisted data: URL
@@ -238,28 +268,34 @@ export function AudioTurn({
           controls
           preload="metadata"
           src={src}
-          aria-label={variant === 'input' ? t.chatAttachedAudio : t.chatGeneratedAudio}
+          aria-label={audioLabel(t, variant)}
           sx={{ display: 'block', width: 320, maxWidth: '100%', minWidth: 0 }}
         />
-        <Tooltip title={t.chatDownloadAudio}>
-          <IconButton
-            size="small"
-            aria-label={t.chatDownloadAudio}
-            onClick={() => {
-              // The name is a function of the extension because a stored reply's media
-              // type is only known once its bytes have been fetched. downloadBinary
-              // resolves false for every failure it knows of; the catch is for the one
-              // it does not (a browser API throwing while the file is built), so that
-              // surfaces as the same inline error instead of an unhandled rejection.
-              const name = (extension: string) => downloadNameFor(variant, turnId, extension);
-              const saved =
-                urls.length === 1 ? downloadBinary(name, urls[0]) : saveWholeClip(name, urls, blob);
-              void saved.then((ok) => setDownloadFailed(!ok)).catch(() => setDownloadFailed(true));
-            }}
-          >
-            <DownloadIcon fontSize="small" />
-          </IconButton>
-        </Tooltip>
+        {downloadable && (
+          <Tooltip title={t.chatDownloadAudio}>
+            <IconButton
+              size="small"
+              aria-label={t.chatDownloadAudio}
+              onClick={() => {
+                // The name is a function of the extension because a stored reply's media
+                // type is only known once its bytes have been fetched. downloadBinary
+                // resolves false for every failure it knows of; the catch is for the one
+                // it does not (a browser API throwing while the file is built), so that
+                // surfaces as the same inline error instead of an unhandled rejection.
+                const name = (extension: string) => downloadNameFor(variant, turnId, extension);
+                const saved =
+                  urls.length === 1
+                    ? downloadBinary(name, urls[0])
+                    : saveWholeClip(name, urls, blob);
+                void saved
+                  .then((ok) => setDownloadFailed(!ok))
+                  .catch(() => setDownloadFailed(true));
+              }}
+            >
+              <DownloadIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+        )}
       </Box>
       {failed && (
         <Typography role="alert" color="error" sx={{ fontSize: 12 }}>

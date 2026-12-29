@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"op-ai-gateway/internal/store"
 	"slices"
 	"strings"
 	"testing"
@@ -573,6 +572,13 @@ func TestChatBlobAllowListHoldsExactlyTheImageTypesAndTheAudioFormats(t *testing
 			t.Fatalf("%s is missing from chatBlobMediaTypes", mediaType)
 		}
 	}
+	// mcpgw.AreaFileType keeps an extension from assigning an image or audio
+	// type, which covers every inline type only while each is one of those.
+	for mediaType := range chatBlobMediaTypes {
+		if !strings.HasPrefix(mediaType, "image/") && !strings.HasPrefix(mediaType, "audio/") {
+			t.Fatalf("%s is served inline but is neither an image nor audio type", mediaType)
+		}
+	}
 }
 
 // The widened allow-list keeps the two families apart: every audio input format
@@ -718,22 +724,6 @@ func TestPrepareChatRunStoresTheTranscriptionInputAudio(t *testing.T) {
 					t.Fatalf("served %d bytes as %q, err %v; want the %d stored bytes as %s", len(served), servedType, err, len(raw), mediaType)
 				}
 			})
-		}
-	}
-}
-
-// Unlisted audio rows are never served, whatever the row says.
-func TestChatBlobBytesNeverServesAnUnlistedAudioType(t *testing.T) {
-	ctx := context.Background()
-	e := newBlobTestEnv(t, false, 0)
-	chatID := e.emptyChat(t)
-	for i, mediaType := range []string{"audio/flac", "audio/x-wav", "audio/wav; codecs=1", "AUDIO/WAV", "audio/webm; codecs=opus", "AUDIO/WEBM"} {
-		id := fmt.Sprintf("blob_audio_%d", i)
-		if err := e.mem.PutChatBlob(ctx, store.ChatBlob{ID: id, ChatID: chatID, Blob: wavLike(32), ContentType: mediaType, ByteLen: 32}); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := e.svc.ChatBlobBytes(ctx, e.owner, id); !errors.Is(err, ErrChatBlobNotFound) {
-			t.Errorf("%s: ChatBlobBytes = %v, want ErrChatBlobNotFound", mediaType, err)
 		}
 	}
 }

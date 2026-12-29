@@ -225,6 +225,8 @@ export function McpServerEditor({
   const [approval, setApproval] = useState(
     str(stored, 'approval', server ? defaultApproval(server.kind) : 'auto'),
   );
+  // Web search and images: how a save_to into the file area is checked.
+  const [saveTo, setSaveTo] = useState(str(stored, 'save_to', 'files_rules'));
   // Container kind.
   const [container, setContainer] = useState(() => initialContainerDraft(server));
   const [containers, setContainers] = useState<WorkloadContainer[]>([]);
@@ -245,6 +247,8 @@ export function McpServerEditor({
 
   const isWebSearch = kind === 'builtin_web_search';
   const isContainer = kind === 'container';
+  // The kinds whose tools can save a result into the file area.
+  const savesFiles = isWebSearch || kind === 'builtin_images';
   const creating = server === null;
 
   // The picker needs the container definitions; an existing server shows its own.
@@ -307,6 +311,7 @@ export function McpServerEditor({
     else if (kind === 'builtin_images') kindSettings = imagesSettings(images);
     // The files kind has only the common settings.
     else kindSettings = {};
+    if (savesFiles) kindSettings.save_to = saveTo;
     return buildSettings(stored, callsPerMinute, approval, kindSettings);
   }
 
@@ -430,6 +435,19 @@ export function McpServerEditor({
           <option value="required">{t.mcpApprovalRequired}</option>
         </SelectField>
       </Box>
+      {savesFiles && (
+        <SelectField
+          id="mcp-save-to"
+          label={t.mcpSaveToLabel}
+          value={saveTo}
+          onChange={(e) => setSaveTo(e.target.value)}
+          helperText={saveTo === 'area_rights' ? t.mcpSaveToAreaRightsHelp : undefined}
+          fullWidth
+        >
+          <option value="files_rules">{t.mcpSaveToFilesRules}</option>
+          <option value="area_rights">{t.mcpSaveToAreaRights}</option>
+        </SelectField>
+      )}
       {isContainer &&
         (container.containerId !== '' || !creating) &&
         !containerDraftValid(container, creating) && (

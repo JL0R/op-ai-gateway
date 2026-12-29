@@ -29,6 +29,14 @@ export type ChatRole = 'system' | 'user' | 'assistant';
 // The backend writes it (portal removedAudioPartType, the contract for the string); the
 // renderer shows the not-stored bubble where the player would be.
 //
+// A `file` part is a binary result of a tool call (a PDF, a spreadsheet, a clip, ...) of any
+// type: `{ type: 'file', file: { url, name?, mime_type?, size? } }`. The url is an inline `data:`
+// url while the run streams and a /api/portal/chat-blobs/{id} reference (`blob_...`) once the
+// run's commit stored it; `name`, `mime_type` and `size` (bytes) are what the tool reported and
+// are each absent when unknown. It only ever sits in a TOOL message; the renderer shows it as a
+// download chip (ToolResultFiles). The backend writes it (portal file part, the contract for
+// the key and the `file` name).
+//
 // A `speaker_transcript` part is the answer of a DIARIZED transcription turn (#295) that named
 // at least two distinct speakers: `{ type: 'speaker_transcript', text, turns: [{ speaker,
 // start?, end?, text }] }`. `text` is the whole transcript, `turns` are who said what in the
@@ -44,11 +52,13 @@ export type SpeakerTranscriptPart = {
   text: string;
   turns: SpeakerTurn[];
 };
+export type FileInfo = { url: string; name?: string; mime_type?: string; size?: number };
 export type ChatContentPart =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string }; purpose?: 'mask' }
   | { type: 'audio_url'; audio_url: { url: string } }
   | { type: 'audio_removed' }
+  | { type: 'file'; file: FileInfo }
   | SpeakerTranscriptPart;
 export type ChatContent = string | ChatContentPart[];
 
@@ -105,6 +115,33 @@ export function audioUrlsOf(content: ChatContent): string[] {
   return content
     .filter((part): part is AudioPart => part.type === 'audio_url')
     .map((part) => part.audio_url.url);
+}
+
+// The audio types the chat blob endpoint serves inline (the audio half of the backend's
+// chatBlobMediaTypes). A tool's audio file gets a player only when it names one of these, and a
+// player plays a fetched blob only when it was served as one (AudioTurn): a part's type comes
+// from text a tool or an agent controls, the served type from the gateway.
+const inlineAudioTypes = new Set([
+  'audio/wav',
+  'audio/webm',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/ogg',
+]);
+
+// Whether a media type (parameters and case ignored) is one of the inline audio types.
+export function isInlineAudioType(type: string | null | undefined): boolean {
+  const bare = (type ?? '').split(';')[0].trim().toLowerCase();
+  return inlineAudioTypes.has(bare);
+}
+
+export type FilePart = Extract<ChatContentPart, { type: 'file' }>;
+
+// The file parts of a message in order: the binary results of a tool call, which the renderer
+// offers as download chips. The twin of imageUrlsOf and audioUrlsOf for every other type.
+export function filePartsOf(content: ChatContent): FilePart[] {
+  if (typeof content === 'string') return [];
+  return content.filter((part): part is FilePart => part.type === 'file');
 }
 
 // Whether an answer's audio is gone: the message carries the `audio_removed` marker. The

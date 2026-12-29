@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
@@ -37,27 +38,22 @@ const (
 	mcpPath = "/mcp"
 )
 
-// newMCPGateway builds the MCP core over the portal and the routing store,
-// with container servers when remote is set. It is nil without a portal, which
-// leaves /mcp answering 404. The server info (and the client info towards
+// newMCPGateway builds the MCP core from o over the portal (o.Directory) and
+// the routing store (o.Calls), with container servers when o.Remote is set. It
+// is nil without either, which leaves /mcp answering 404. The gateway fills in
+// what every instance shares: the server info (and the client info towards
 // container servers) carries websearch.DefaultVersion, the stand-in the
 // gateway uses wherever it names its own version, since it carries no build
-// version.
-func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[string]mcpgw.Builtin, bodyLimit int64, now func() time.Time, remote *mcpgw.RemoteOptions, approval mcpgw.ApprovalFunc) *mcpgw.Gateway {
-	if dir == nil || calls == nil {
+// version, and Settings reads the stored server settings (mcpServerSettings).
+// o.KeepFile, when set, keeps an agent session's binary tool results in its
+// chat (Server.keepAgentToolFile).
+func newMCPGateway(o mcpgw.Options) *mcpgw.Gateway {
+	if o.Directory == nil || o.Calls == nil {
 		return nil
 	}
-	g, err := mcpgw.New(mcpgw.Options{
-		Directory:           dir,
-		Calls:               calls,
-		Builtins:            builtins,
-		Version:             websearch.DefaultVersion,
-		MaxRequestBodyBytes: bodyLimit,
-		Now:                 now,
-		Settings:            mcpServerSettings,
-		Remote:              remote,
-		Approval:            approval,
-	})
+	o.Version = websearch.DefaultVersion
+	o.Settings = mcpServerSettings
+	g, err := mcpgw.New(o)
 	if err != nil {
 		slog.Error("mcp: building the gateway failed", "error", err)
 		return nil
@@ -150,7 +146,20 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		// (the principal's bearer is only forwarded for service tokens).
 		p.Bearer, p.OAuthClientID, p.OAuthGrantID = "", oauth.ClientID, oauth.GrantID
 	}
-	r = r.WithContext(mcpgw.WithPrincipal(ctx, p))
+	ctx = mcpgw.WithPrincipal(ctx, p)
+	// An agent session's run token is a call inside the session's chat. When the
+	// chat cannot be established (session gone, another user's, unreadable) the
+	// call proceeds without one, as an external client's does: its binary
+	// results then reach it inline instead of as chat references.
+	chatID, err := s.agentSessionChat(ctx, token)
+	switch {
+	case err == nil && chatID != "":
+		ctx = mcpgw.WithChatID(ctx, chatID)
+	case err != nil && !errors.Is(err, areas.ErrNotFound):
+		slog.DebugContext(ctx, "mcp: the agent session's chat could not be looked up; the call runs outside it",
+			"agent_session_id", token.AgentSessionID, "error", err)
+	}
+	r = r.WithContext(ctx)
 	s.mcp.Handler().ServeHTTP(newMCPDeadlineWriter(w, mcpStreamIdleTimeout), r)
 }
 

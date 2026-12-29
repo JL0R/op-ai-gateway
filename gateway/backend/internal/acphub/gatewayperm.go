@@ -111,8 +111,15 @@ func (s *session) withdrawGatewayPermission(id string) {
 	})
 }
 
-// gatewayPermissionKey identifies a (server, tool) pair for allow_always.
-func gatewayPermissionKey(req GatewayPermission) string { return req.ServerSlug + "\x00" + req.Tool }
+// gatewayPermissionKey identifies a (server, tool) pair for allow_always, a
+// saving call (Saves) under a key of its own.
+func gatewayPermissionKey(req GatewayPermission) string {
+	key := req.ServerSlug + "\x00" + req.Tool
+	if req.Saves {
+		key += "\x00save_to"
+	}
+	return key
+}
 
 // raiseGatewayPermission runs on the session goroutine. It either decides at once (the
 // decision is non-zero, no card) or raises the card and returns its request id; the final
@@ -170,10 +177,20 @@ func gatewayPermissionOptions() []acp.PermissionOption {
 // gatewayPermissionParams is the session/request_permission params a frontend sees for a
 // gateway permission: the tool call titled "<server>: <tool>", the three options, and
 // _meta["op-ai-gateway"].source = "mcp" (kept, unlike the _meta of the agent's requests).
+// gatewayPermissionTitle is the card's title: "<server>: <tool>", with
+// " (save_to)" for a call that saves into the file area.
+func gatewayPermissionTitle(req GatewayPermission) string {
+	title := req.ServerSlug + ": " + req.Tool
+	if req.Saves {
+		title += " (save_to)"
+	}
+	return title
+}
+
 func gatewayPermissionParams(acpSessionID string, n int, req GatewayPermission) json.RawMessage {
 	call := map[string]any{
 		"toolCallId": fmt.Sprintf("gw_mcp_%d", n),
-		"title":      req.ServerSlug + ": " + req.Tool,
+		"title":      gatewayPermissionTitle(req),
 		"kind":       "other",
 		"status":     "pending",
 	}

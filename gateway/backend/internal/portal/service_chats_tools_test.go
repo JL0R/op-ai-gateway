@@ -292,6 +292,25 @@ func TestToolResultForModel(t *testing.T) {
 	if got := string(ToolResultForModel(onlyImage, true)); got != `"[image returned: see the next message]"` {
 		t.Fatalf("image-only vision = %s", got)
 	}
+	// A stored image also gets its reference, so a tool can take it (edit_image,
+	// files write source); a vision model still gets the picture.
+	stored := StoredToolResult{Content: json.RawMessage(`[{"type":"text","text":"shot"},{"type":"image_url","image_url":{"url":"/api/portal/chat-blobs/blob_ab12"}}]`)}
+	if got := string(ToolResultForModel(stored, true)); got != `"shot\n[image blob_ab12]"` {
+		t.Fatalf("stored image, vision = %s", got)
+	}
+	if got := string(ToolResultForModel(stored, false)); got != `"shot\n[image blob_ab12]\n[image omitted: model has no image input]"` {
+		t.Fatalf("stored image, no vision = %s", got)
+	}
+	storedOnly := StoredToolResult{Content: json.RawMessage(`[{"type":"image_url","image_url":{"url":"/api/portal/chat-blobs/blob_ab12"}}]`)}
+	if got := string(ToolResultForModel(storedOnly, true)); got != `"[image blob_ab12]\n[image returned: see the next message]"` {
+		t.Fatalf("stored image only, vision = %s", got)
+	}
+	if len(ToolImageParts("x", storedOnly)) != 2 {
+		t.Fatal("a stored image no longer reaches a vision model")
+	}
+	if got := ImageRefLine("blob_ab12"); got != "[image blob_ab12]" {
+		t.Fatalf("ImageRefLine = %q", got)
+	}
 	parts := ToolImageParts("images_generate_image", onlyImage)
 	if len(parts) != 2 || !strings.Contains(string(parts[0]), "[images returned by images_generate_image]") || !strings.Contains(string(parts[1]), "image_url") {
 		t.Fatalf("image parts = %s", parts)
@@ -320,6 +339,34 @@ func replayedImageMessages(t *testing.T) []json.RawMessage {
 	return msgs
 }
 
+// A file part outside a tool message (a client may post one in a user turn)
+// is stored like any file, but never replayed to the provider: its url is a
+// gateway path no upstream can fetch. It reads as a note; a tool message's
+// file keeps its reference line.
+func TestBuildAPIHistoryKeepsFilePartsOutOfNonToolMessages(t *testing.T) {
+	var msgs []json.RawMessage
+	if err := json.Unmarshal([]byte(`[
+ {"id":"u","role":"user","content":[{"type":"text","text":"see"},{"type":"file","file":{"url":"/api/portal/chat-blobs/blob_u","name":"a.pdf","mime_type":"application/pdf","size":4}}]},
+ {"id":"a","role":"assistant","content":[{"type":"FILE","FILE":{"url":"/api/portal/chat-blobs/blob_a"}}],"tool_calls":[{"id":"c1","server_slug":"ws","tool":"fetch","arguments":{}}]},
+ {"id":"t1","role":"tool","tool_call_id":"c1","content":[{"type":"file","file":{"url":"/api/portal/chat-blobs/blob_t","name":"r.pdf","mime_type":"application/pdf","size":5}}]}]`), &msgs); err != nil {
+		t.Fatal(err)
+	}
+	h := buildAPIHistory("", msgs, true)
+	all, _ := json.Marshal(h)
+	if strings.Contains(string(all), "chat-blobs") || strings.Contains(strings.ToLower(string(all)), `"type":"file"`) {
+		t.Fatalf("history carries a file part: %s", all)
+	}
+	if len(h) != 3 || string(h[0].Content) != `[{"type":"text","text":"see"},{"text":"[file omitted]","type":"text"}]` {
+		t.Fatalf("user message = %s", h[0].Content)
+	}
+	if string(h[1].Content) != `[{"text":"[file omitted]","type":"text"}]` {
+		t.Fatalf("assistant message = %s", h[1].Content)
+	}
+	if want := `"[file blob_t \"r.pdf\" application/pdf 5 bytes]"`; string(h[2].Content) != want {
+		t.Fatalf("tool message = %s, want %s", h[2].Content, want)
+	}
+}
+
 func TestBuildAPIHistoryReplaysToolImagesPerModelVision(t *testing.T) {
 	noVision, _ := json.Marshal(buildAPIHistory("", replayedImageMessages(t), false))
 	if strings.Contains(string(noVision), "chat-blobs") || strings.Contains(string(noVision), "image_url") ||
@@ -335,7 +382,7 @@ func TestBuildAPIHistoryReplaysToolImagesPerModelVision(t *testing.T) {
 	if got := strings.Join(roles, ","); got != "user,assistant,tool,tool,user,assistant" {
 		t.Fatalf("roles = %s", got)
 	}
-	if strings.Contains(string(h[2].Content), "image_url") || string(h[2].Content) != `"[image returned: see the next message]"` {
+	if strings.Contains(string(h[2].Content), "image_url") || string(h[2].Content) != `"[image blob_x]\n[image returned: see the next message]"` {
 		t.Fatalf("tool content = %s", h[2].Content)
 	}
 	synthetic := string(h[4].Content)
@@ -532,5 +579,97 @@ func TestPrepareChatRunListsModelsOnlyForToolHistory(t *testing.T) {
 		`{"id":"a2","role":"assistant","content":"done"}]}`
 	if n := send(withTool); n == 0 {
 		t.Fatal("chat with a tool result: no model listing, want the vision flag read")
+	}
+}
+
+func TestToolResultForModelFileLine(t *testing.T) {
+	res := StoredToolResult{Content: json.RawMessage(`[{"type":"text","text":"made"},{"type":"file","file":{"url":"/api/portal/chat-blobs/blob_ab12","name":"r.pdf","mime_type":"application/pdf","size":5}}]`)}
+	want := `"made\n[file blob_ab12 \"r.pdf\" application/pdf 5 bytes]"`
+	for _, vision := range []bool{false, true} {
+		if got := string(ToolResultForModel(res, vision)); got != want {
+			t.Fatalf("vision=%v: %s, want %s", vision, got, want)
+		}
+		if ToolImageParts("x", res) != nil {
+			t.Fatal("a file is never an image part")
+		}
+	}
+	if got := FileRefLine("blob_1", "a\\b\xffc", "text/plain", 3); got != "[file blob_1 \"a\\b_c\" text/plain 3 bytes]" {
+		t.Fatalf("backslash/invalid utf-8: %s", got)
+	}
+	if got := FileRefLine("blob_1", "a\"b\nc", "text/plain", 3); got != `[file blob_1 "a_b_c" text/plain 3 bytes]` {
+		t.Fatalf("name not cleaned: %s", got)
+	}
+}
+
+func TestToolFilePartsStoredAsBlobs(t *testing.T) {
+	ctx := context.Background()
+	e := newBlobTestEnv(t, false, 1024)
+	chatID := e.emptyChat(t)
+	if _, err := e.send(chatID, json.RawMessage(`"go"`)); err != nil {
+		t.Fatal(err)
+	}
+	small := dataURL("application/pdf", blobTestBytes(100, 2))
+	big := dataURL("application/pdf", blobTestBytes(4096, 2))
+	content := fmt.Sprintf(`[{"type":"file","file":{"url":%q,"name":"a.pdf","mime_type":"application/pdf","size":100}},`+
+		`{"type":"file","file":{"url":%q,"name":"b.pdf","mime_type":"application/pdf","size":4096}}]`, small, big)
+	turn := AssistantTurn{Content: "answer", Rounds: []ToolRound{roundOf("", []StoredToolCall{{ID: "c1", ServerSlug: "s", Tool: "t"}},
+		[]StoredToolResult{{ToolCallID: "c1", Content: json.RawMessage(content), Outcome: "ok"}})}}
+	if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "complete"); err != nil {
+		t.Fatalf("an oversized tool file failed the commit: %v", err)
+	}
+	d := readToolsDoc(t, e.stored(t, chatID))
+	stored := string(d.Messages[2]["content"])
+	if !strings.Contains(stored, ToolFileTooLargeNote) || strings.Contains(stored, "base64") ||
+		!strings.Contains(stored, `"name":"a.pdf"`) || !strings.Contains(stored, gatewayBlobPrefix+"blob_") {
+		t.Fatalf("stored = %s", stored)
+	}
+	if strings.Count(stored, `"type":"file"`) != 1 {
+		t.Fatalf("only the small file should remain: %s", stored)
+	}
+}
+
+func TestOversizedToolFileBecomesNote(t *testing.T) {
+	ctx := context.Background()
+	e := newBlobTestEnv(t, false, 1024)
+	chatID := e.emptyChat(t)
+	if _, err := e.send(chatID, json.RawMessage(`"go"`)); err != nil {
+		t.Fatal(err)
+	}
+	big := dataURL("application/pdf", blobTestBytes(4096, 2))
+	content := fmt.Sprintf(`[{"type":"file","file":{"url":%q,"name":"b.pdf","mime_type":"application/pdf","size":4096}}]`, big)
+	turn := AssistantTurn{Content: "answer", Rounds: []ToolRound{roundOf("", []StoredToolCall{{ID: "c1", ServerSlug: "s", Tool: "t"}},
+		[]StoredToolResult{{ToolCallID: "c1", Content: json.RawMessage(content), Outcome: "ok"}})}}
+	if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "complete"); err != nil {
+		t.Fatal(err)
+	}
+	d := readToolsDoc(t, e.stored(t, chatID))
+	if got := string(d.Messages[2]["content"]); !strings.Contains(got, `"[file omitted: too large]"`) && !strings.Contains(got, "[file omitted: too large]") {
+		t.Fatalf("stored = %s", got)
+	}
+	for _, saved := range e.rec.saves {
+		if len(saved) != 0 {
+			t.Fatalf("a blob row was written for an oversized file: %d", len(saved))
+		}
+	}
+	// the live rounds read the same way
+	hist, err := e.svc.ToolRoundsHistory(ctx, chatID, turn.Rounds, false)
+	if err != nil || !strings.Contains(string(hist[1].Content), "[file omitted: too large]") {
+		t.Fatalf("history = %+v (%v)", hist, err)
+	}
+}
+
+// A transcript written before binary results became files carries the old
+// notes as plain text; they replay unchanged.
+func TestOldBinaryPlaceholdersStillReplay(t *testing.T) {
+	res := StoredToolResult{Content: json.RawMessage(`[{"type":"text","text":"[binary resource omitted]"},{"type":"text","text":"[audio omitted]"}]`)}
+	if got := string(ToolResultForModel(res, true)); got != `"[binary resource omitted]\n[audio omitted]"` {
+		t.Fatalf("replay = %s", got)
+	}
+}
+
+func TestRawBinaryResourceWithoutTextIsNoted(t *testing.T) {
+	res := StoredToolResult{Content: json.RawMessage(`[{"type":"resource","resource":{"uri":"u"}}]`)}
+	if got := string(ToolResultForModel(res, false)); got != `"[empty file omitted]"` {
+		t.Fatalf("got %s", got)
 	}
 }

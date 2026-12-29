@@ -11,9 +11,11 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"op-ai-gateway/internal/acphub"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,8 +105,31 @@ func (f *approvalFrontend) next(t *testing.T, kind string) acphub.Event {
 	}
 }
 
-// countingMCPBuiltin counts the calls that reach a tool.
-type countingMCPBuiltin struct{ calls atomic.Int32 }
+// countingMCPBuiltin counts the calls that reach a tool. A set result is what
+// every call answers instead of fakeMCPBuiltin's text.
+type countingMCPBuiltin struct {
+	calls  atomic.Int32
+	chats  chatIDLog
+	result atomic.Pointer[mcpgw.Result]
+}
+
+// chatIDLog records the chat id each call ran in.
+type chatIDLog struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (l *chatIDLog) add(id string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ids = append(l.ids, id)
+}
+
+func (l *chatIDLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.ids)
+}
 
 func (b *countingMCPBuiltin) Tools(ctx context.Context, p mcpgw.Principal, srv routing.McpServer) ([]mcpgw.Tool, error) {
 	return fakeMCPBuiltin{}.Tools(ctx, p, srv)
@@ -112,6 +137,10 @@ func (b *countingMCPBuiltin) Tools(ctx context.Context, p mcpgw.Principal, srv r
 
 func (b *countingMCPBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routing.McpServer, tool string, args json.RawMessage) (mcpgw.Result, error) {
 	b.calls.Add(1)
+	b.chats.add(mcpgw.ChatIDFrom(ctx))
+	if r := b.result.Load(); r != nil {
+		return *r, nil
+	}
 	return fakeMCPBuiltin{}.Call(ctx, p, srv, tool, args)
 }
 
@@ -165,6 +194,7 @@ func newApprovalEnv(t *testing.T, templateEdit func(*routing.AgentTemplate), con
 	g, err := mcpgw.New(mcpgw.Options{
 		Directory: dir, Calls: x.srv.Routes, Builtins: map[string]mcpgw.Builtin{mcpTestKind: x.tool},
 		MaxRequestBodyBytes: x.srv.imageEditBodyLimit(), Approval: x.srv.approveAgentToolCall,
+		KeepFile: x.srv.keepAgentToolFile,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -201,9 +231,14 @@ type mcpCallResult struct {
 
 // call posts a tools/call for tool under bearer and delivers the outcome on the channel.
 func (x *approvalEnv) call(ctx context.Context, bearer, tool string) <-chan mcpCallResult {
+	return x.callWith(ctx, bearer, tool, `{"q":"hello"}`)
+}
+
+// callWith is call with the given arguments object.
+func (x *approvalEnv) callWith(ctx context.Context, bearer, tool, args string) <-chan mcpCallResult {
 	out := make(chan mcpCallResult, 1)
 	go func() {
-		body := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"` + tool + `","arguments":{"q":"hello"},` + mcpRawMeta + `}}`
+		body := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + args + `,` + mcpRawMeta + `}}`
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, x.ts.URL+"/mcp", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
@@ -280,6 +315,103 @@ func TestRunTokenToolCallWaitsForApproval(t *testing.T) {
 	}
 	if n := x.tool.calls.Load(); n != 1 {
 		t.Fatalf("tool ran %d times, want 1 (the allowed call only)", n)
+	}
+}
+
+func TestRunTokenSaveToWaitsForApproval(t *testing.T) {
+	x := newApprovalEnv(t, nil, nil)
+	// img is an images server (auto, files rules by default), area one whose
+	// saves need area rights only; files is a files server whose writes need
+	// approval (its default).
+	img := routing.McpServer{ID: "srv_img", Slug: "img", Name: "img", Kind: mcpconf.KindImages, Enabled: true, Settings: json.RawMessage(`{}`)}
+	area := routing.McpServer{ID: "srv_area", Slug: "area", Name: "area", Kind: mcpconf.KindImages, Enabled: true, Settings: json.RawMessage(`{"save_to":"area_rights"}`)}
+	filesSrv := routing.McpServer{ID: "srv_files", Slug: "files", Name: "files", Kind: mcpconf.KindFiles, Enabled: true, Settings: json.RawMessage(`{}`)}
+	dir := &fakeMCPDirectory{servers: map[string][]routing.McpServer{"tok_agent_owner": {img, area, filesSrv}}}
+	g, err := mcpgw.New(mcpgw.Options{
+		Directory: dir, Calls: x.srv.Routes, Builtins: map[string]mcpgw.Builtin{mcpconf.KindImages: x.tool},
+		MaxRequestBodyBytes: x.srv.imageEditBodyLimit(), Approval: x.srv.approveAgentToolCall,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+	x.srv.mcp, x.srv.mcpDirectory = g, dir
+	const saving = `{"q":"hello","save_to":"/me/pic.png"}`
+
+	res := x.callWith(context.Background(), x.runToken, "img_x", saving)
+	card := x.pendingCard(t)
+	if !strings.Contains(string(card.Raw), `"save_to":"/me/pic.png"`) {
+		t.Fatalf("card %s lacks the save_to argument", card.Raw)
+	}
+	if n := x.tool.calls.Load(); n != 0 {
+		t.Fatalf("tool ran %d times while waiting", n)
+	}
+	x.answer(t, card, "reject_once")
+	if r := waitCall(t, res); !strings.Contains(r.body, "denied_by_user") {
+		t.Fatalf("rejected save = %d %s", r.status, r.body)
+	}
+
+	// Without save_to, and with save_to on a server whose saves need area rights
+	// only, the auto server runs without asking.
+	for tool, args := range map[string]string{"img_x": `{"q":"hello"}`, "area_x": saving} {
+		if r := waitCall(t, x.callWith(context.Background(), x.runToken, tool, args)); strings.Contains(r.body, `"isError":true`) {
+			t.Fatalf("%s %s = %d %s; want it to run unasked", tool, args, r.status, r.body)
+		}
+	}
+	// No files server in the effective set: the save fails closed and asks.
+	dir.mu.Lock()
+	dir.servers["tok_agent_owner"] = []routing.McpServer{img}
+	dir.mu.Unlock()
+	res = x.callWith(context.Background(), x.runToken, "img_x", saving)
+	x.answer(t, x.pendingCard(t), "reject_once")
+	if r := waitCall(t, res); !strings.Contains(r.body, "denied_by_user") {
+		t.Fatalf("save without a files server = %d %s", r.status, r.body)
+	}
+	if n := x.tool.calls.Load(); n != 2 {
+		t.Fatalf("tool ran %d times, want 2 (the unasked calls only)", n)
+	}
+}
+
+func TestAllowAlwaysOnPlainCallStillAsksForSave(t *testing.T) {
+	x := newApprovalEnv(t, nil, nil)
+	// img is an images server whose approval is required; files a files server
+	// whose writes need approval.
+	img := routing.McpServer{ID: "srv_img", Slug: "img", Name: "img", Kind: mcpconf.KindImages, Enabled: true, Settings: json.RawMessage(`{"approval":"required"}`)}
+	filesSrv := routing.McpServer{ID: "srv_files", Slug: "files", Name: "files", Kind: mcpconf.KindFiles, Enabled: true, Settings: json.RawMessage(`{}`)}
+	dir := &fakeMCPDirectory{servers: map[string][]routing.McpServer{"tok_agent_owner": {img, filesSrv}}}
+	g, err := mcpgw.New(mcpgw.Options{
+		Directory: dir, Calls: x.srv.Routes, Builtins: map[string]mcpgw.Builtin{mcpconf.KindImages: x.tool},
+		MaxRequestBodyBytes: x.srv.imageEditBodyLimit(), Approval: x.srv.approveAgentToolCall,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+	x.srv.mcp, x.srv.mcpDirectory = g, dir
+
+	res := x.call(context.Background(), x.runToken, "img_x")
+	x.answer(t, x.pendingCard(t), "allow_always")
+	if r := waitCall(t, res); strings.Contains(r.body, `"isError":true`) {
+		t.Fatalf("plain call = %s", r.body)
+	}
+	// The remembered allow covers the plain calls only: a save asks, also under
+	// a key that differs in case.
+	for _, args := range []string{`{"q":"hello","save_to":"/me/pic.png"}`, `{"q":"hello","SAVE_TO":"/me/pic.png"}`} {
+		res = x.callWith(context.Background(), x.runToken, "img_x", args)
+		card := x.pendingCard(t)
+		if !strings.Contains(string(card.Raw), `"title":"img: x (save_to)"`) {
+			t.Fatalf("card %s is not marked as a save", card.Raw)
+		}
+		x.answer(t, card, "reject_once")
+		if r := waitCall(t, res); !strings.Contains(r.body, "denied_by_user") {
+			t.Fatalf("save %s after a plain allow_always = %s", args, r.body)
+		}
+	}
+	if r := waitCall(t, x.call(context.Background(), x.runToken, "img_x")); strings.Contains(r.body, `"isError":true`) {
+		t.Fatalf("plain call after the saves = %s", r.body)
+	}
+	if n := x.tool.calls.Load(); n != 2 {
+		t.Fatalf("tool ran %d times, want 2 (the plain calls only)", n)
 	}
 }
 

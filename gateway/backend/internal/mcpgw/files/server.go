@@ -16,17 +16,28 @@ import (
 	"errors"
 	"op-ai-gateway/internal/areas"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/filesrc"
 	"op-ai-gateway/internal/routing"
 	"strings"
 )
 
 // Server is the built-in file server; it implements mcpgw.Builtin.
-type Server struct{ b Backend }
+type Server struct {
+	b Backend
+	o Options
+}
 
 var _ mcpgw.Builtin = (*Server)(nil)
 
-// New builds the server over b.
-func New(b Backend) *Server { return &Server{b: b} }
+// Options are what the server takes beyond its Backend.
+type Options struct {
+	// Files resolves the source of a write (a chat reference, an area path
+	// or a data: URL) as the caller reads it. Nil refuses every source.
+	Files filesrc.Resolver
+}
+
+// New builds the server over b with o.
+func New(b Backend, o Options) *Server { return &Server{b: b, o: o} }
 
 // Tools is the static tool list: it needs no area and no root.
 func (*Server) Tools(context.Context, mcpgw.Principal, routing.McpServer) ([]mcpgw.Tool, error) {
@@ -181,6 +192,22 @@ func normPath(p string) string {
 // resolve finds the root of p and the inner path.
 func (c *call) resolve(p string) (Root, string, error) {
 	return Split(c.roots, normPath(p))
+}
+
+// ReadTarget resolves p to the root and inner path of a file to read, as the
+// read tool does: a path outside the roots, a root itself and a root without an
+// area yet are files.not_found, a malformed path files.invalid_path. Other
+// readers of area files (the tools' file sources) use it so that a path the
+// caller cannot read answers exactly as the read tool would.
+func ReadTarget(roots []Root, p string) (Root, string, error) {
+	root, inner, err := Split(roots, normPath(p))
+	if err != nil {
+		return Root{}, "", err
+	}
+	if root.AreaID == "" || inner == "/" {
+		return Root{}, "", fail(codeNotFound, "no such file; use list for a directory")
+	}
+	return root, inner, nil
 }
 
 // writeTarget is resolve for a change: the root must be writable. A root without
