@@ -73,9 +73,10 @@ func TestDockerAPIVersionUnsupported(t *testing.T) {
 		available  bool
 		reason     string
 	}{
-		{"engine minimum above the client", `{"Version":"30.0.0","ApiVersion":"1.50","MinAPIVersion":"1.44"}`, false, "docker_api_unsupported"},
+		{"engine minimum above its own maximum", `{"Version":"30.0.0","ApiVersion":"1.44","MinAPIVersion":"1.50"}`, false, "docker_api_unsupported"},
 		{"engine older than the client", `{"Version":"19.03.0","ApiVersion":"1.40","MinAPIVersion":"1.12"}`, false, "docker_api_unsupported"},
-		{"engine in range", `{"Version":"29.1.0","ApiVersion":"1.52","MinAPIVersion":"1.24"}`, true, ""},
+		{"engine in range", `{"Version":"28.5.0","ApiVersion":"1.51","MinAPIVersion":"1.24"}`, true, ""},
+		{"engine minimum raised above 1.41", `{"Version":"29.1.0","ApiVersion":"1.52","MinAPIVersion":"1.44"}`, true, ""},
 		{"no API version reported", `{"Version":"27.3.1"}`, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

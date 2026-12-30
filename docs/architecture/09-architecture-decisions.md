@@ -17689,6 +17689,8 @@ none of its routing, VRAM admission, instances or RPC clusters.
   and the `workload_config` frame), its own sealed cache file and its own owner goroutine, copying the runtime
   manager's pattern rather than its code paths. It exists only with `workload_allow_docker`.
 - **Docker through a minimal own client**: plain `net/http` over the unix socket, Engine API `/v1.41`, no SDK.
+  (Since agent 0.36.1 the version is negotiated; since 0.42.1 it is 1.41 or newer,
+  [ADR-197](#adr-197--the-docker-client-speaks-the-lowest-engine-api-version-the-engine-accepts-at-least-141).)
 - **The document is the whole desired state**: every container of the server with its decrypted secrets, the
   router port and the router token, held (`503`, `Retry-After`) while the agent's features are unknown and never
   replaced by an empty one on a failed derivation, because an empty document stops every container.
@@ -19340,3 +19342,39 @@ tool images, and the per-run budget bounds what waits for it).
 [§18](cross-cutting/mcp-gateway.md#18-run-tokens-on-mcp-and-approval-for-agents),
 [§20](cross-cutting/mcp-gateway.md#20-the-built-in-files-server),
 [Security §13.1](cross-cutting/security-auth-rbac.md#131-chat-binary-payloads-a-sealed-store-ownership-on-read-a-hardened-serving-url).
+
+## ADR-197 — The Docker client speaks the lowest Engine API version the engine accepts, at least 1.41
+
+**Context:** the workload Docker client (`wlrt/docker`) negotiated within a range of exactly 1.41..1.41
+(agent 0.36.1): an engine that did not accept 1.41 was refused with `docker_api_unsupported`. Docker
+Engine 29 raised the daemon's default minimum API version to 1.44, so a current Docker host was
+refused outright although it speaks far newer versions. The floor 1.41 stays necessary: the stats
+reading's `one-shot` exists only from 1.41.
+
+**Decision:**
+
+- **The client speaks `max(engine minimum, 1.41)`**: the lowest version the engine accepts that is not
+  below the floor. An engine that accepts 1.41 keeps being spoken 1.41; one whose minimum is above it is
+  spoken that minimum (`/v1.44` on Docker 29). The `/_ping` fallback, which reports no minimum, speaks 1.41.
+- **No upper bound.** `ClientMaxAPIVersion` is gone; only `ClientMinAPIVersion` = 1.41 remains. An engine
+  is refused only when its maximum is below 1.41, its minimum is above its own maximum, or a version does
+  not parse.
+- **A version refusal re-negotiates and retries the call**, as before; a daemon whose minimum rose under a
+  live client is now answered at its new minimum instead of being refused.
+- The workload kind probe uses the same function, so the probe and the runtime still agree.
+
+**Consequence:** hosts that worked keep sending exactly what they sent; a host whose engine raised its
+minimum works without an agent release, now and on a later raise. The Engine API changelog v1.42..v1.57
+removes nothing the client sends or reads (only `KernelMemory`, `MacAddress` and the legacy top-level
+`NetworkSettings` IP fields, none of them used; pull progress checks both `error` and `errorDetail`).
+A version above the checked range is spoken unverified: should a later version change a field the client
+uses, that shows as an operational error of the affected call, not as a clean `docker_api_unsupported`.
+An agent older than 0.42.1 still refuses such engines; the portal's reason text says to update it.
+
+**Rejected:** raising the ceiling to the newest checked version and speaking `min(engine maximum,
+ceiling)` (moves every working host to a new version, and breaks again once Docker's minimum passes the
+ceiling); keeping a ceiling for the engine's minimum (the same refusal, one Docker release later, and an
+agent release for every raise); supporting engines below 1.41 (stats without `one-shot` block for a
+second sample on every reading; Docker 19.03 and older are long out of support).
+→ [Workload Containers §3.1](cross-cutting/workload-containers.md#31-wiring),
+[Workload Servers §5.3](cross-cutting/workload-servers.md#53-detection).

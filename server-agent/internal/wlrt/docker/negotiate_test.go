@@ -20,18 +20,22 @@ func TestNegotiateAPIVersion(t *testing.T) {
 		want                 string
 		ok                   bool
 	}{
-		{"1.47", "1.24", "1.41", true},  // a newer engine speaks the client max
-		{"1.41", "1.12", "1.41", true},  // exactly the client's range
-		{"1.57", "1.40", "1.41", true},  // a current engine
-		{"1.40", "1.12", "", false},     // older than the client min
-		{"1.50", "1.44", "", false},     // raised its minimum above the client max
-		{"1.47", "", "1.41", true},      // no minimum reported
-		{"2.0", "1.24", "1.41", true},   // a major ahead still caps at the client max
+		{"1.47", "1.24", "1.41", true},  // an engine that accepts the floor speaks it
+		{"1.41", "1.12", "1.41", true},  // exactly the floor
+		{"1.57", "1.40", "1.41", true},  // a current engine with a low minimum
+		{"1.52", "1.44", "1.44", true},  // a raised minimum (Docker 29) is spoken
+		{"1.60", "1.55", "1.55", true},  // a later raise needs no new client
+		{"1.44", "1.44", "1.44", true},  // a single-version engine above the floor
+		{"2.3", "2.1", "2.1", true},     // a major ahead with its own minimum
+		{"2.0", "1.24", "1.41", true},   // a major ahead still speaks the floor
+		{"1.47", "", "1.41", true},      // no minimum reported: the floor
+		{"1.410", "1.24", "1.41", true}, // 1.410 > 1.41
+		{"1.40", "1.12", "", false},     // ends below the floor
+		{"1.44", "1.50", "", false},     // minimum above its own maximum
 		{"1.9", "1.0", "", false},       // minors compare numerically, not as text
 		{"", "1.24", "", false},         // no maximum: nothing to negotiate
 		{"one.two", "1.24", "", false},  // unparseable
 		{"1.47", "x.y", "", false},      // unparseable minimum
-		{"1.410", "1.24", "1.41", true}, // 1.410 > 1.41
 	} {
 		got, err := NegotiateAPIVersion(tc.engineMax, tc.engineMin)
 		if (err == nil) != tc.ok || got != tc.want {
@@ -81,22 +85,53 @@ func (e *versionedEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, `{"message":"invalid reference format"}`)
 			return
 		}
+		if tooNew(r.URL.Path, e.apiVersion) {
+			// What dockerd answers a client above its maximum.
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `{"message":"client version %s is too new. Maximum supported API version is %s"}`, pathVersion(r.URL.Path), e.apiVersion)
+			return
+		}
 		if tooOld(r.URL.Path, e.minAPIVersion) {
 			// What dockerd answers a client below its minimum.
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = fmt.Fprintf(w, `{"message":"client version 1.41 is too old. Minimum supported API version is %s, please upgrade your client to a newer version"}`, e.minAPIVersion)
+			_, _ = fmt.Fprintf(w, `{"message":"client version %s is too old. Minimum supported API version is %s, please upgrade your client to a newer version"}`, pathVersion(r.URL.Path), e.minAPIVersion)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/start") {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		_, _ = io.WriteString(w, `{"Id":"a","State":{"Status":"running","Running":true}}`)
 	}
 }
 
+// pathVersion is the x.y of path's /v<x.y>/ prefix.
+func pathVersion(path string) string {
+	v, _, _ := strings.Cut(strings.TrimPrefix(path, "/v"), "/")
+	return v
+}
+
+// comparePathVersion orders path's /v<x.y>/ prefix against v; ok is false
+// when either does not parse.
+func comparePathVersion(path, v string) (cmp int, ok bool) {
+	pMajor, pMinor, ok1 := parseAPIVersion(pathVersion(path))
+	vMajor, vMinor, ok2 := parseAPIVersion(v)
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return compareAPIVersions(pMajor, pMinor, vMajor, vMinor), true
+}
+
 // tooOld reports whether the /v<x.y>/ prefix of path is below minimum.
 func tooOld(path, minimum string) bool {
-	v, _, _ := strings.Cut(strings.TrimPrefix(path, "/v"), "/")
-	pMajor, pMinor, ok1 := parseAPIVersion(v)
-	mMajor, mMinor, ok2 := parseAPIVersion(minimum)
-	return ok1 && ok2 && compareAPIVersions(pMajor, pMinor, mMajor, mMinor) < 0
+	c, ok := comparePathVersion(path, minimum)
+	return ok && c < 0
+}
+
+// tooNew reports whether the /v<x.y>/ prefix of path is above maximum.
+func tooNew(path, maximum string) bool {
+	c, ok := comparePathVersion(path, maximum)
+	return ok && c > 0
 }
 
 func (e *versionedEngine) set(apiVersion, minAPIVersion string) {
@@ -118,7 +153,7 @@ func newVersionedEngine(t *testing.T, apiVersion, minAPIVersion string) (*Client
 	return c, e
 }
 
-func TestClientUsesTheClientMaxOnANewerEngine(t *testing.T) {
+func TestClientSpeaksTheFloorOnAnEngineThatAcceptsIt(t *testing.T) {
 	c, e := newVersionedEngine(t, "1.47", "1.24")
 	for range 3 {
 		if _, err := c.Inspect(t.Context(), "a"); err != nil {
@@ -133,10 +168,31 @@ func TestClientUsesTheClientMaxOnANewerEngine(t *testing.T) {
 	}
 }
 
+// An engine whose minimum is above the floor (Docker 29: 1.44) is spoken
+// at that minimum: the lowest version it accepts.
+func TestClientSpeaksTheEngineMinimumAboveTheFloor(t *testing.T) {
+	c, e := newVersionedEngine(t, "1.52", "1.44")
+	for range 2 {
+		if _, err := c.Inspect(t.Context(), "a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Start(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	got := e.seen()
+	if len(got) != 3 || got[0] != "/v1.44/containers/a/json" || got[2] != "/v1.44/containers/a/start" {
+		t.Fatalf("paths = %v", got)
+	}
+	if n := e.versionCalls.Load(); n != 1 {
+		t.Fatalf("/version calls = %d, want 1", n)
+	}
+}
+
 func TestClientRefusesAnEngineOutsideItsRange(t *testing.T) {
 	for _, tc := range []struct{ name, max, min string }{
-		{"engine older than the client min", "1.40", "1.12"},
-		{"engine minimum above the client max", "1.50", "1.44"},
+		{"engine older than the floor", "1.40", "1.12"},
+		{"engine minimum above its own maximum", "1.44", "1.50"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, e := newVersionedEngine(t, tc.max, tc.min)
@@ -232,39 +288,63 @@ func TestClientRenegotiatesAfterAConnectionFailure(t *testing.T) {
 	if _, err := c.Inspect(t.Context(), "a"); ReasonOf(err) != ReasonUnreachable {
 		t.Fatalf("daemon down: err = %v", err)
 	}
-	e.set("1.50", "1.44") // the upgraded daemon refuses 1.41
+	e.set("1.52", "1.44") // the upgraded daemon refuses 1.41
 	srv = start()
 	t.Cleanup(func() { _ = srv.Close() })
-	if _, err := c.Inspect(t.Context(), "a"); ReasonOf(err) != ReasonAPIVersionUnsupported {
-		t.Fatalf("after the restart: err = %v, want %s", err, ReasonAPIVersionUnsupported)
+	if _, err := c.Inspect(t.Context(), "a"); err != nil {
+		t.Fatalf("after the restart: %v", err)
+	}
+	if got := e.seen(); got[len(got)-1] != "/v1.44/containers/a/json" {
+		t.Fatalf("paths = %v, want the last at /v1.44", got)
 	}
 	if n := e.versionCalls.Load(); n != 2 {
 		t.Fatalf("/version calls = %d, want 2", n)
+	}
+	e.set("1.40", "1.12") // a downgraded daemon ends below the floor
+	_ = srv.Close()
+	if _, err := c.Inspect(t.Context(), "a"); ReasonOf(err) != ReasonUnreachable {
+		t.Fatalf("daemon down again: err = %v", err)
+	}
+	srv = start()
+	if _, err := c.Inspect(t.Context(), "a"); ReasonOf(err) != ReasonAPIVersionUnsupported {
+		t.Fatalf("after the downgrade: err = %v, want %s", err, ReasonAPIVersionUnsupported)
 	}
 }
 
 // A daemon that raised its minimum without the client seeing a connection
 // failure (an in-place change, or a restart the transport redials quietly)
 // answers 400 "client version ... is too old": the client re-negotiates at
-// once and refuses that same call with docker_api_unsupported.
+// once and sends that same call again at the new minimum.
 func TestClientRenegotiatesOnAClientVersionRefusal(t *testing.T) {
 	c, e := newVersionedEngine(t, "1.47", "1.24")
 	if _, err := c.Inspect(t.Context(), "a"); err != nil {
 		t.Fatal(err)
 	}
-	e.set("1.50", "1.44")
+	e.set("1.52", "1.44")
 	for i := range 2 {
-		if _, err := c.Inspect(t.Context(), "a"); ReasonOf(err) != ReasonAPIVersionUnsupported {
-			t.Fatalf("call %d: err = %v, want %s", i, err, ReasonAPIVersionUnsupported)
+		if _, err := c.Inspect(t.Context(), "a"); err != nil {
+			t.Fatalf("call %d: %v", i, err)
 		}
 	}
-	if err := c.Start(t.Context(), "a"); ReasonOf(err) != ReasonAPIVersionUnsupported {
-		t.Fatalf("start: err = %v", err)
+	if err := c.Start(t.Context(), "a"); err != nil {
+		t.Fatalf("start: %v", err)
 	}
-	if n := e.versionCalls.Load(); n < 2 {
-		t.Fatalf("/version calls = %d, want re-negotiation", n)
+	want := []string{"/v1.41/containers/a/json", "/v1.41/containers/a/json", "/v1.44/containers/a/json", "/v1.44/containers/a/json", "/v1.44/containers/a/start"}
+	if got := e.seen(); strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("paths = %v, want %v", got, want)
 	}
-	// Accepting 1.41 again: the next call negotiates and succeeds.
+	if n := e.versionCalls.Load(); n != 2 {
+		t.Fatalf("/version calls = %d, want 2 (one re-negotiation)", n)
+	}
+	// A daemon downgraded below the floor answers "too new": that same call
+	// is refused with docker_api_unsupported.
+	e.set("1.40", "1.12")
+	for i := range 2 {
+		if _, err := c.Inspect(t.Context(), "a"); ReasonOf(err) != ReasonAPIVersionUnsupported {
+			t.Fatalf("downgraded call %d: err = %v, want %s", i, err, ReasonAPIVersionUnsupported)
+		}
+	}
+	// Accepting the floor again: the next call negotiates and succeeds.
 	e.set("1.47", "1.24")
 	if _, err := c.Inspect(t.Context(), "a"); err != nil {
 		t.Fatalf("after the engine accepted 1.41 again: %v", err)
@@ -300,16 +380,19 @@ func TestClientRenegotiatesAfterAQuietDaemonRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = srv.Close()
-	e.set("1.50", "1.44")
+	e.set("1.52", "1.44")
 	srv = start()
 	t.Cleanup(func() { _ = srv.Close() })
 	for i := range 3 {
-		if _, err := c.Inspect(t.Context(), "a"); ReasonOf(err) != ReasonAPIVersionUnsupported {
-			t.Fatalf("call %d after the restart: err = %v, want %s", i, err, ReasonAPIVersionUnsupported)
+		if _, err := c.Inspect(t.Context(), "a"); err != nil {
+			t.Fatalf("call %d after the restart: %v", i, err)
 		}
 	}
-	if n := e.versionCalls.Load(); n < 2 {
-		t.Fatalf("/version calls = %d, want re-negotiation", n)
+	if got := e.seen(); got[len(got)-1] != "/v1.44/containers/a/json" {
+		t.Fatalf("paths = %v, want the last at /v1.44", got)
+	}
+	if n := e.versionCalls.Load(); n != 2 {
+		t.Fatalf("/version calls = %d, want 2 (one re-negotiation)", n)
 	}
 }
 

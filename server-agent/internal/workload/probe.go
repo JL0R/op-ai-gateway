@@ -26,7 +26,8 @@ const (
 	ReasonDockerNoAccess      = "docker_no_access"
 	ReasonDockerUnreachable   = "docker_unreachable"
 	// ReasonDockerAPIUnsupported: Docker answers, but its Engine API range
-	// does not overlap the agent's Docker client's (docker.NegotiateAPIVersion).
+	// ends below 1.41, the agent's Docker client's floor
+	// (docker.NegotiateAPIVersion).
 	ReasonDockerAPIUnsupported = docker.ReasonAPIVersionUnsupported
 	ReasonKVMMissing           = "kvm_missing"
 	ReasonKVMNoAccess          = "kvm_no_access"

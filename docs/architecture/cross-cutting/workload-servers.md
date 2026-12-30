@@ -378,7 +378,7 @@ The reference rows are in [API surface](../reference/api-surface.md) and
 | `docker_socket_missing` | No socket at the resolved path; start Docker or set `workload_docker_socket` |
 | `docker_no_access` | The agent user may not open the socket; `docker` group or a rootless socket |
 | `docker_unreachable` | The socket exists but the daemon did not answer `GET /version`: a timeout, a refused connection, a non-2xx status, or a socket stat error |
-| `docker_api_unsupported` | Docker answers, but its Engine API range does not include 1.41, the version the agent speaks: an engine older than Docker 20.10, or one whose minimum API is above 1.41 |
+| `docker_api_unsupported` | Docker answers, but its Engine API ends below 1.41, the lowest version the agent speaks: an engine older than Docker 20.10 (or one reporting a minimum above its own maximum). An agent older than 0.42.1 also refuses an engine whose minimum API is above 1.41 (Docker 29 and later); update the agent |
 | `kvm_missing`, `kvm_no_access` | No `/dev/kvm`, or the agent user may not open it read-write |
 | `qemu_binary_missing` | No `qemu-system-<arch>` on `PATH`, no `/usr/libexec/qemu-kvm` and no `qemu-kvm` on `PATH`; install QEMU (Debian and Ubuntu `qemu-system-x86` or `qemu-system-arm`, RHEL-family `qemu-kvm`) |
 | `machine_unsupported` | QEMU is older than 7.2 or lacks the `q35` (amd64) or `virt` (arm64) machine; install a current QEMU |
