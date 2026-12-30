@@ -946,7 +946,7 @@ const de = {
     'Kein Zugriff auf den Docker-Socket: den Agent-Benutzer zur Gruppe docker hinzufügen oder workload_docker_socket auf einen Rootless-Docker- oder Podman-Socket setzen.',
   workloadReasonDockerUnreachable: 'Der Docker-Dienst antwortet nicht.',
   workloadReasonDockerApiUnsupported:
-    'Die Docker-Engine-API-Version dieses Servers wird vom Agent nicht unterstützt (er spricht API 1.41).',
+    'Die Docker-Engine-API dieses Servers wird vom Agent nicht unterstützt. Er braucht API 1.41 oder neuer; ein Agent vor Version 0.42.1 spricht nur 1.41 und muss aktualisiert werden.',
   workloadReasonKvmMissing: 'KVM ist auf dem Server nicht verfügbar.',
   workloadReasonKvmNoAccess: 'Kein Zugriff auf KVM: den Agent-Benutzer zur Gruppe kvm hinzufügen.',
   workloadReasonQemuBinaryMissing: 'Das QEMU-Programm wurde nicht gefunden.',
@@ -7985,7 +7985,7 @@ const en: PortalMessages = {
     'No access to the Docker socket: add the agent user to the docker group or point workload_docker_socket at a rootless Docker or Podman socket.',
   workloadReasonDockerUnreachable: 'The Docker service does not respond.',
   workloadReasonDockerApiUnsupported:
-    "This server's Docker Engine API version is not supported by the agent (it speaks API 1.41).",
+    "This server's Docker Engine API is not supported by the agent. It needs API 1.41 or newer; an agent older than 0.42.1 speaks only 1.41 and needs an update.",
   workloadReasonKvmMissing: 'KVM is not available on the server.',
   workloadReasonKvmNoAccess: 'No access to KVM: add the agent user to the kvm group.',
   workloadReasonQemuBinaryMissing: 'The QEMU binary was not found.',

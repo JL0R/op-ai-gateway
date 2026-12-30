@@ -732,7 +732,15 @@ import (
 // config gains workload_require_vm, workload_vm_dir, workload_vm_guest_dir,
 // workload_vm_scratch_mb, workload_vm_overhead_mb and
 // workload_vm_rootfs_max_mb (file and environment only).
-const Version = "0.42.0"
+//
+// 0.42.0 -> 0.42.1 is the single bump for the Docker API floor branch.
+// PATCH: what an operator and the gateway observe changes -- the Docker
+// client speaks the lowest Engine API version an engine accepts, at least
+// 1.41, with no upper bound (ADR-197), so an engine whose minimum is above
+// 1.41 (Docker 29: 1.44) is no longer refused with docker_api_unsupported
+// (container state reason and the docker kind probe). No agent.Features
+// entry is added.
+const Version = "0.42.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

@@ -329,24 +329,29 @@ logged. Daemon failures are reduced to stable reason codes (`docker_unreachable`
 `docker_api_unsupported`, `image_pull_failed`, `limits_unsupported`, `docker_error`), never daemon
 text.
 
-**API version.** The client (agent 0.36.1 and later) speaks Engine API **1.41**
-(`ClientMinAPIVersion` = `ClientMaxAPIVersion` = 1.41: the version its calls are written and tested
-against; 1.40 is excluded because the stats reading's `one-shot` is honoured only from 1.41). On
-first use it negotiates, lazily and once per client: the unversioned `GET /version` gives the
+**API version.** The client (agent 0.42.1 and later) speaks Engine API **1.41 or newer**
+(`ClientMinAPIVersion` = 1.41, the floor its calls are written against; 1.40 is excluded because the
+stats reading's `one-shot` is honoured only from 1.41; there is no upper bound,
+[ADR-197](../09-architecture-decisions.md#adr-197--the-docker-client-speaks-the-lowest-engine-api-version-the-engine-accepts-at-least-141)).
+On first use it negotiates, lazily and once per client: the unversioned `GET /version` gives the
 engine's `ApiVersion` and `MinAPIVersion` (the only answer that reports the minimum); when it
 answers no `ApiVersion`, the `API-Version` header of `GET /_ping` gives the maximum alone. Every
-call then goes to `/v<min(engine maximum, 1.41)>/…`. An engine whose maximum is below 1.41 or whose
-minimum is above 1.41 is refused with `docker_api_unsupported` before any versioned call; no version
+call then goes to `/v<max(engine minimum, 1.41)>/…`, the lowest version the engine accepts that is
+not below the floor: an engine that accepts 1.41 is spoken 1.41, one whose minimum is above it
+(Docker 29: 1.44) is spoken that minimum, and the `/_ping` fallback, which reports no minimum, speaks
+1.41. An engine whose maximum is below 1.41, or whose minimum is above its own maximum, is refused
+with `docker_api_unsupported` before any versioned call; no version
 from either answer keeps `docker_error`, a `401` or `403` from `/version` is `docker_no_access`, and
 a transport failure keeps `docker_unreachable` or `docker_no_access`. Only a success is cached, and
 exactly two things drop it so the next negotiation reads the engine afresh: a connection-level
 failure of a versioned call (`docker_unreachable` or `docker_no_access`), and a versioned call
 answered `400` whose body (its first 4 KiB) contains `client version` (case-insensitive), which is
-how dockerd refuses an API version outside its range (`client version 1.41 is too old …`). The
-second covers a daemon restarted or upgraded behind a kept-alive or quietly redialled connection:
-the client re-negotiates at once and that same call fails with `docker_api_unsupported` when the
-engine no longer overlaps (should it negotiate the very version it refused, the call reads
-`docker_error`); any other `400` (a bad create body) keeps the version and reads `docker_error`. A
+how dockerd refuses an API version outside its range (`client version 1.41 is too old …`, `… is too
+new …`). The second covers a daemon restarted or upgraded behind a kept-alive or quietly redialled
+connection: the client re-negotiates at once and sends that same call again at the new version (a
+daemon whose minimum rose to 1.44 answers it at `/v1.44`), or fails it with
+`docker_api_unsupported` when the engine now ends below 1.41 (should it negotiate the very version
+it refused, the call reads `docker_error`); any other `400` (a bad create body) keeps the version and reads `docker_error`. A
 refusal is never cached, so every later call negotiates again until the engine fits. While the
 adoption sweep fails with `docker_api_unsupported` every container reads `stopped` with that reason
 (a waiter still gets `docker_not_usable`); the kind probe reports the same engine as not available
@@ -1042,7 +1047,7 @@ agent), `workload_log` (agent → gateway). The reference rows are in
 | `docker_not_enabled` | Enable the `docker` kind of the server |
 | `agent_unsupported` | The agent is older than 0.36.0; update it |
 | `docker_not_usable` | The host's Docker kind is not allowed or not available ([Workload Servers §9](workload-servers.md#9-operator-notes)), or the adoption sweep failed |
-| `docker_not_usable` / `docker_api_unsupported` | The Docker Engine's API range does not include 1.41 (an engine older than Docker 20.10, or one whose minimum API is above 1.41). Once the kind probe agrees (within its 5-minute cadence) the portal shows `docker_not_usable` with this reason, as for every unavailable kind; in the window before, the agent's own state shows: `stopped` / `docker_api_unsupported` |
+| `docker_not_usable` / `docker_api_unsupported` | The Docker Engine's API ends below 1.41 (an engine older than Docker 20.10), or reports a minimum above its own maximum. An agent older than 0.42.1 also refuses an engine whose minimum API is above 1.41 (Docker 29 and later); update the agent. Once the kind probe agrees (within its 5-minute cadence) the portal shows `docker_not_usable` with this reason, as for every unavailable kind; in the window before, the agent's own state shows: `stopped` / `docker_api_unsupported` |
 | URL answers `503` / `agent_offline`, agent log warns that the router port is the storage listener's port | Change the server's workload router port in the portal |
 | `not_permitted` / `image_not_allowed` | The repository is not in `workload_docker_allowed_images` |
 | `not_permitted` / `image_digest_required` | The image carries no digest |

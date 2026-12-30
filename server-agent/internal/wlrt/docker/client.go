@@ -33,15 +33,14 @@ const (
 	errPeekBytes = 4096
 )
 
-// The Engine API versions the client speaks. The maximum is the version the
-// calls are written and tested against and is never exceeded, whatever the
-// engine offers. The minimum equals it: GET /containers/{id}/stats honours
-// one-shot only from 1.41, so an engine whose API ends at 1.40 would answer
-// every stats reading after a second collection cycle.
-const (
-	ClientMaxAPIVersion = "1.41"
-	ClientMinAPIVersion = "1.41"
-)
+// ClientMinAPIVersion is the lowest Engine API version the client speaks,
+// and the version its calls are written against. GET /containers/{id}/stats
+// honours one-shot only from 1.41, so an engine whose API ends at 1.40 would
+// answer every stats reading after a second collection cycle. There is no
+// upper bound: an engine whose own minimum is above the floor (Docker 29
+// raised it to 1.44) is spoken at that minimum, the closest version to the
+// floor it accepts (ADR-197).
+const ClientMinAPIVersion = "1.41"
 
 // NetworkPrefix is the mandatory prefix of the per-container networks the
 // agent creates; Create refuses any other network mode.
@@ -55,8 +54,9 @@ const (
 	ReasonLimitsUnsupported = "limits_unsupported"
 	ReasonNotFound          = "not_found"
 	ReasonDaemonError       = "docker_error"
-	// ReasonAPIVersionUnsupported: the engine's API range does not overlap
-	// the client's (ClientMinAPIVersion..ClientMaxAPIVersion).
+	// ReasonAPIVersionUnsupported: the engine's API range ends below
+	// ClientMinAPIVersion, or is not a range (its minimum is above its
+	// maximum, or a version does not parse).
 	ReasonAPIVersionUnsupported = "docker_api_unsupported"
 )
 
@@ -241,30 +241,33 @@ func cmpInt(a, b int) int {
 
 // NegotiateAPIVersion picks the API version to speak with an engine whose API
 // ends at engineMax (its ApiVersion) and starts at engineMin (its
-// MinAPIVersion, "" when not reported): the lower of engineMax and
-// ClientMaxAPIVersion. It fails with docker_api_unsupported when the ranges
-// do not overlap (engineMax below ClientMinAPIVersion, or engineMin above
-// ClientMaxAPIVersion) or a version cannot be parsed.
+// MinAPIVersion, "" when not reported): the lowest version the engine accepts
+// that is not below ClientMinAPIVersion, i.e. the higher of engineMin and
+// ClientMinAPIVersion. It fails with docker_api_unsupported when engineMax is
+// below ClientMinAPIVersion, engineMin is above engineMax, or a version
+// cannot be parsed. The result is normalised to "<major>.<minor>".
 func NegotiateAPIVersion(engineMax, engineMin string) (string, error) {
 	maxMajor, maxMinor, ok := parseAPIVersion(engineMax)
 	if !ok {
 		return "", fail(ReasonAPIVersionUnsupported)
 	}
-	cMaxMajor, cMaxMinor, _ := parseAPIVersion(ClientMaxAPIVersion)
-	cMinMajor, cMinMinor, _ := parseAPIVersion(ClientMinAPIVersion)
-	if compareAPIVersions(maxMajor, maxMinor, cMinMajor, cMinMinor) < 0 {
+	major, minor, _ := parseAPIVersion(ClientMinAPIVersion)
+	if compareAPIVersions(maxMajor, maxMinor, major, minor) < 0 {
 		return "", fail(ReasonAPIVersionUnsupported)
 	}
 	if engineMin != "" {
 		minMajor, minMinor, ok := parseAPIVersion(engineMin)
-		if !ok || compareAPIVersions(minMajor, minMinor, cMaxMajor, cMaxMinor) > 0 {
+		if !ok {
 			return "", fail(ReasonAPIVersionUnsupported)
 		}
+		if compareAPIVersions(minMajor, minMinor, major, minor) > 0 {
+			major, minor = minMajor, minMinor
+		}
 	}
-	if compareAPIVersions(maxMajor, maxMinor, cMaxMajor, cMaxMinor) >= 0 {
-		return ClientMaxAPIVersion, nil
+	if compareAPIVersions(major, minor, maxMajor, maxMinor) > 0 {
+		return "", fail(ReasonAPIVersionUnsupported)
 	}
-	return fmt.Sprintf("%d.%d", maxMajor, maxMinor), nil
+	return fmt.Sprintf("%d.%d", major, minor), nil
 }
 
 // apiVersion returns the negotiated version, negotiating on first use. Only

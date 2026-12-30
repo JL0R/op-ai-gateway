@@ -7888,6 +7888,14 @@ container logs) and the settings `workload_docker_allowed_images`,
 agent without the feature is pushed nothing and its containers read `agent_unsupported`, so no upgrade
 order is needed ([Workload Containers](workload-containers.md)).
 
+**`0.42.0` → `0.42.1` (Docker API floor) is PATCH.** No `agent.Features` entry changed and no wire
+shape changed; what an operator and the gateway observe did. The workload Docker client speaks the
+lowest Engine API version an engine accepts, at least 1.41, with no upper bound
+([ADR-197](../09-architecture-decisions.md#adr-197--the-docker-client-speaks-the-lowest-engine-api-version-the-engine-accepts-at-least-141)),
+so an engine whose minimum is above 1.41 (Docker 29: 1.44) is no longer refused with
+`docker_api_unsupported` by the containers' `stopped` reason or the `docker` kind probe
+([Workload Containers §3.1](workload-containers.md#31-wiring)).
+
 **`0.41.1` → `0.42.0` (VM isolation) is MINOR, and one bump for the whole branch.**
 `agent.Features` gained `workload_vm` (§7, declared unconditionally, constant `sinceWorkloadVM`); the workload
 runtime gained the VM backend (`internal/wlrt/vm`, with `internal/ocipull`, `internal/vmproto`, the guest init
