@@ -102,6 +102,11 @@ const sinceAreaStore = "0.40.0"
 // (workload_areas_dir, agent instances with synced area working copies).
 const sinceAreaSync = "0.41.0"
 
+// sinceStorageImages is the release that shipped workload images as storage
+// packages (the package kind image: an OCI archive upload installed as a
+// verified OCI image layout).
+const sinceStorageImages = "0.43.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -797,6 +802,18 @@ var Features = []Feature{
 	//
 	// Since is 0.42.0 (the VM isolation bump).
 	{Name: FeatureWorkloadVM, Since: sinceWorkloadVM},
+	// storage_images: this storage server accepts upload jobs of the package
+	// kind image -- one OCI archive (image.tar, archive format oci) that it
+	// validates and installs as a canonical OCI image layout below
+	// <binaries>/.images/<name>/<version>/, its blobs in the content store,
+	// and reports the image's index digest and platforms in the job result
+	// (transfer.JobResult.Image). Declared unconditionally like
+	// storage_github: whether a binaries directory is configured travels in
+	// Sample.Storage. The gateway sends image uploads only to an agent
+	// declaring this name.
+	//
+	// Since is 0.43.0 (the workload image deploy bump).
+	{Name: FeatureStorageImages, Since: sinceStorageImages},
 }
 
 // FeatureAreaStore names the area_store feature (see its registry entry).
@@ -815,6 +832,10 @@ const FeatureWorkloadVolumes = "workload_volumes"
 
 // FeatureWorkloadVM names the workload_vm feature (see its registry entry).
 const FeatureWorkloadVM = "workload_vm"
+
+// FeatureStorageImages names the storage_images feature (see its registry
+// entry): image packages installed as verified OCI image layouts.
+const FeatureStorageImages = "storage_images"
 
 // FeatureStorageVersions names the storage_versions feature (see its
 // registry entry): versioned models, binary variants and platforms.

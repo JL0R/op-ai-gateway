@@ -761,6 +761,11 @@ func deletePackage(root *os.Root, blobs *blobStore, rootName string, e catalogEn
 		}
 	}
 	removePackageDirs(root, pkgDir, rels)
+	if e.Kind == pkgfmt.KindImage {
+		// .images/<name> and .images, once empty (a non-empty one stays).
+		_ = root.Remove(path.Dir(pkgDir))
+		_ = root.Remove(imagesDirName)
+	}
 	p, err := catalogPath(e.ID)
 	if err != nil {
 		return err
@@ -772,8 +777,9 @@ func deletePackage(root *os.Root, blobs *blobStore, rootName string, e catalogEn
 }
 
 // deletableFiles checks that the manifest describes a package of this root
-// with a safe layout (a binary package: exactly its one archive file) and
-// returns its package directory and file paths; errUnsafePackage otherwise.
+// with a safe layout (a binary package: exactly its one archive file; an
+// image package: OCI layout files only) and returns its package directory
+// and file paths; errUnsafePackage otherwise.
 func deletableFiles(rootName string, e catalogEntry) (pkgDir string, rels []string, _ error) {
 	if name, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version, e.Variant); err != nil || name != rootName {
 		return "", nil, errUnsafePackage
@@ -782,10 +788,17 @@ func deletableFiles(rootName string, e catalogEntry) (pkgDir string, rels []stri
 	if !ok {
 		return "", nil, errUnsafePackage
 	}
-	if e.Kind == pkgfmt.KindBinary {
+	switch e.Kind {
+	case pkgfmt.KindBinary:
 		// A binary package is exactly one archive file.
 		if len(e.Files) != 1 || !validBinaryArchiveRel(e.Version, e.ArchiveFormat, e.Files[0].RelPath) {
 			return "", nil, errUnsafePackage
+		}
+	case pkgfmt.KindImage:
+		for _, f := range e.Files {
+			if !validImageLayoutRel(f.RelPath) {
+				return "", nil, errUnsafePackage
+			}
 		}
 	}
 	return pkgDir, rels, nil

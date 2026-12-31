@@ -46,6 +46,8 @@ type installIntent struct {
 	Entries       json.RawMessage    `json:"entries,omitempty"`
 	UnpackedBytes int64              `json:"unpacked_bytes,omitempty"`
 	Descriptor    *pkgfmt.Descriptor `json:"descriptor,omitempty"`
+	// Image is an image package's image; its Files are the layout's.
+	Image *transfer.ImageResult `json:"image,omitempty"`
 }
 
 type intentFile struct {
@@ -123,8 +125,9 @@ type installJob struct {
 	pkgDir  string // package directory inside root
 	staging string // .staging/<job>
 	files   []installFile
-	ioCode  string      // error code of an I/O failure (upload.io_failed, hf.io_failed)
-	gone    func() bool // the job left the document
+	ioCode  string                // error code of an I/O failure (upload.io_failed, hf.io_failed)
+	gone    func() bool           // the job left the document
+	image   *transfer.ImageResult // an image package's image (its files are the layout)
 }
 
 type installFile struct {
@@ -230,7 +233,18 @@ func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailu
 	conflict := &jobFailure{errPackagePathExists, "a different package with this id is installed"}
 	p := j.spec
 	if e.Kind != p.Kind || e.Category != p.Category || e.Name != p.Name || e.Version != p.Version || e.Variant != p.Variant ||
-		e.Platform != p.Platform || e.ArchiveFormat != p.ArchiveFormat || len(e.Files) != len(j.files) {
+		e.Platform != p.Platform || e.ArchiveFormat != p.ArchiveFormat {
+		return nil, conflict
+	}
+	if p.Kind == pkgfmt.KindImage {
+		// The manifest lists the layout read from the archive, not the
+		// job's upload file.
+		if res, ok := imageManifestResult(e); ok {
+			return res, nil
+		}
+		return nil, conflict
+	}
+	if len(e.Files) != len(j.files) {
 		return nil, conflict
 	}
 	res := &transfer.JobResult{Entries: e.Entries, UnpackedBytes: e.UnpackedBytes, Descriptor: e.Descriptor}
@@ -245,7 +259,7 @@ func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailu
 }
 
 // destinationFree checks that the package's place in the layout is free: a
-// model owns its whole final directory (an existing empty one is
+// model or an image owns its whole final directory (an existing empty one is
 // accepted); every destination file must be absent. Anything else, including
 // an unexpected lookup error, is refused as an occupied path.
 func (s *Server) destinationFree(j *installJob) *jobFailure {
@@ -253,7 +267,7 @@ func (s *Server) destinationFree(j *installJob) *jobFailure {
 		return &jobFailure{CodeTargetNested, "the package's directory lies inside or contains another package's directory"}
 	}
 	exists := &jobFailure{errPackagePathExists, "the package's place in the storage layout is taken"}
-	if j.spec.Kind == pkgfmt.KindModel {
+	if ownsPackageDir(j.spec.Kind) {
 		fi, err := j.root.Lstat(j.pkgDir)
 		switch {
 		case err == nil:
@@ -374,7 +388,7 @@ func (w *ownedWalk) owned(p string, e fs.DirEntry, depth int) bool {
 
 // newIntent describes the job's install for its staging directory.
 func newIntent(j *installJob, listing *pkgfmt.Listing) (*installIntent, error) {
-	in := &installIntent{PackageID: j.spec.ID, Kind: j.spec.Kind, Category: j.spec.Category, Name: j.spec.Name, Version: j.spec.Version, Variant: j.spec.Variant, Platform: j.spec.Platform}
+	in := &installIntent{PackageID: j.spec.ID, Kind: j.spec.Kind, Category: j.spec.Category, Name: j.spec.Name, Version: j.spec.Version, Variant: j.spec.Variant, Platform: j.spec.Platform, Image: j.image}
 	for _, f := range j.files {
 		in.Files = append(in.Files, intentFile{RelPath: f.rel, Size: f.size, SHA256: f.sum})
 	}
@@ -512,7 +526,18 @@ func (s *Server) loadIntent(j *installJob) (*installIntent, *jobFailure) {
 	var in installIntent
 	p := j.spec
 	if json.Unmarshal(raw, &in) != nil || in.PackageID != p.ID || in.Kind != p.Kind || in.Category != p.Category ||
-		in.Name != p.Name || in.Version != p.Version || in.Variant != p.Variant || in.Platform != p.Platform || len(in.Files) != len(j.files) {
+		in.Name != p.Name || in.Version != p.Version || in.Variant != p.Variant || in.Platform != p.Platform {
+		return nil, bad
+	}
+	if p.Kind == pkgfmt.KindImage {
+		// The intent lists the layout read from the archive, not the job's
+		// upload file.
+		if !validImageIntent(&in) {
+			return nil, bad
+		}
+		return &in, nil
+	}
+	if len(in.Files) != len(j.files) {
 		return nil, bad
 	}
 	for i, f := range j.files {
@@ -527,9 +552,9 @@ func (s *Server) loadIntent(j *installJob) (*installIntent, *jobFailure) {
 // recoverInstall completes an install interrupted after its intent was
 // written: every destination either already holds the intended bytes (size
 // and SHA-256) and is adopted, or is absent while its staged file is intact
-// and is moved now. A model's directory may hold nothing but the intent's
-// files. Anything else fails the job. Nothing moves until every file was
-// checked. Runs under installLocked.
+// and is moved now. A model's or an image's directory may hold nothing but
+// the intent's files. Anything else fails the job. Nothing moves until every
+// file was checked. Runs under installLocked.
 func (s *Server) recoverInstall(j *installJob, in *installIntent) (*transfer.JobResult, *jobFailure) {
 	if j.gone() {
 		return nil, j.ioFail("the job left the document")
@@ -540,7 +565,7 @@ func (s *Server) recoverInstall(j *installJob, in *installIntent) (*transfer.Job
 		return res, f // the manifest was written before the stop
 	}
 	root, dests := j.root, j.dests()
-	if j.spec.Kind == pkgfmt.KindModel && !ownedOnly(root, j.pkgDir, dests) {
+	if ownsPackageDir(j.spec.Kind) && !ownedOnly(root, j.pkgDir, dests) {
 		return nil, mismatch
 	}
 	move := make([]bool, len(dests))
@@ -658,8 +683,8 @@ func (s *Server) moveRecovered(j *installJob, dests []string, move []bool, in *i
 func (s *Server) writeInstalledManifest(j *installJob, dests []string, in *installIntent) (*transfer.JobResult, *jobFailure) {
 	ioFail := j.ioFail("the package manifest could not be written")
 	p := j.spec
-	e := catalogEntry{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, Variant: p.Variant, Platform: p.Platform, ArchiveFormat: p.ArchiveFormat, Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor}
-	res := &transfer.JobResult{Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor}
+	e := catalogEntry{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, Variant: p.Variant, Platform: p.Platform, ArchiveFormat: p.ArchiveFormat, Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor, Image: in.Image}
+	res := &transfer.JobResult{Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor, Image: in.Image}
 	for i, f := range in.Files {
 		fi, err := j.root.Lstat(dests[i])
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {

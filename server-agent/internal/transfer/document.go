@@ -719,6 +719,29 @@ type JobResult struct {
 	// Packages are the packages an extract job changed or created, with
 	// their files as they are now.
 	Packages []PackageResult `json:"packages,omitempty"`
+	// Image describes an installed image package (kind image): its
+	// canonical index and its platforms. Files then lists the OCI layout.
+	Image *ImageResult `json:"image,omitempty"`
+}
+
+// ImageResult is what a storage server read from an image package's OCI
+// archive: the digest and size of the canonical image index it wrote, and
+// each accepted platform, sorted by platform.
+type ImageResult struct {
+	IndexDigest string          `json:"index_digest"`
+	IndexSize   int64           `json:"index_size"`
+	Platforms   []ImagePlatform `json:"platforms"`
+}
+
+// ImagePlatform is one platform of an image package.
+type ImagePlatform struct {
+	Platform       string            `json:"platform"` // "linux/amd64"
+	ManifestDigest string            `json:"manifest_digest"`
+	ConfigDigest   string            `json:"config_digest"`
+	Bytes          int64             `json:"bytes"`
+	Layers         int               `json:"layers"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	Created        string            `json:"created,omitempty"`
 }
 
 // PackageResult is one package of an extract job's result: its files and,

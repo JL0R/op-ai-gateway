@@ -23,6 +23,10 @@ const (
 	// starts with a dot (pkgfmt.ValidSegment), so it cannot collide with a
 	// package path.
 	blobsDirName = ".blobs"
+	// imagesDirName holds the image packages of the binaries root
+	// (.images/<name>/<version>). A binary's name never starts with a dot,
+	// so no binary package path collides with it.
+	imagesDirName = ".images"
 )
 
 // ValidID reports whether id is a gateway-minted package or job id:
@@ -55,8 +59,10 @@ var errUnsafePackage = errors.New("storage: unsafe package coordinates")
 // <models>/<category>/<name>[/<version>[/<variant>]] (a variant needs a
 // version), so its directory is the part after the root and its files are the
 // manifest rel_paths below it. A binary's directory is "<name>" in
-// <binaries>; the archive's place below it is archiveRel. The returned rel is
-// slash-separated and relative to the root.
+// <binaries>; the archive's place below it is archiveRel. An image (no
+// category, no variant) is the OCI layout directory
+// <binaries>/.images/<name>/<version>. The returned rel is slash-separated
+// and relative to the root.
 func packageDir(kind, category, name, version, variant string) (root, rel string, err error) {
 	if !pkgfmt.ValidSegment(name) || (variant != "" && !pkgfmt.ValidVariant(variant)) {
 		return "", "", errUnsafePackage
@@ -72,6 +78,11 @@ func packageDir(kind, category, name, version, variant string) (root, rel string
 			return "", "", errUnsafePackage
 		}
 		return rootModels, path.Join(category, name, version, variant), nil
+	case pkgfmt.KindImage:
+		if category != "" || variant != "" || !pkgfmt.ValidSegment(version) {
+			return "", "", errUnsafePackage
+		}
+		return rootBinaries, path.Join(imagesDirName, name, version), nil
 	}
 	return "", "", errUnsafePackage
 }

@@ -249,6 +249,7 @@ var allowedDeps = map[string][]string{
 	"internal/storage": {
 		"internal/diskspace",
 		"internal/fsx",
+		"internal/ociimage",
 		"internal/pkgfmt",
 		"internal/resumable",
 		"internal/sample",

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"op-ai-server-agent/internal/pkgfmt"
+	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path"
 	"sort"
@@ -36,6 +37,9 @@ type catalogEntry struct {
 	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
 	// Descriptor is the archive's op-package.json, when it has one.
 	Descriptor *pkgfmt.Descriptor `json:"descriptor,omitempty"`
+	// Image is an image package's index digest and platforms (kind image);
+	// its Files are then the OCI layout's files.
+	Image *transfer.ImageResult `json:"image,omitempty"`
 }
 
 type catalogFile struct {

@@ -740,7 +740,15 @@ import (
 // 1.41 (Docker 29: 1.44) is no longer refused with docker_api_unsupported
 // (container state reason and the docker kind probe). No agent.Features
 // entry is added.
-const Version = "0.42.1"
+//
+// 0.42.1 -> 0.43.0 is the single bump for the workload image deploy branch.
+// MINOR: agent.Features gains storage_images, declared unconditionally -- a
+// storage server accepts upload jobs of the package kind image (one OCI
+// archive), installs it as a verified canonical OCI image layout below
+// <binaries>/.images/<name>/<version>/ with its blobs in the content store,
+// and reports the index digest and platforms in the job result. The
+// branch's later flags ride the same bump.
+const Version = "0.43.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
