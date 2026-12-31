@@ -3,7 +3,10 @@
 
 package portal
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
 // TestAgentInstanceEnvCatalogAllowHTTP: the template switch reaches the
 // container as OP_CATALOG_ALLOW_HTTP=1 and is absent while it is off.
@@ -48,7 +51,7 @@ func TestAgentTemplateCatalogAllowHTTP(t *testing.T) {
 	if !dto.CatalogAllowHTTP {
 		t.Fatal("create with catalog_allow_http=true stored false")
 	}
-	// The DTO as an update body keeps the switch; an omitted field keeps it too.
+	// The DTO as an update body keeps the switch.
 	upd := dto.Input()
 	upd.Name = "renamed"
 	got, err := x.s.UpdateAgentTemplate(x.ctx, x.wlCM, dto.ID, upd)
@@ -59,5 +62,22 @@ func TestAgentTemplateCatalogAllowHTTP(t *testing.T) {
 	upd.CatalogAllowHTTP = &off
 	if got, err = x.s.UpdateAgentTemplate(x.ctx, x.wlCM, dto.ID, upd); err != nil || got.CatalogAllowHTTP {
 		t.Fatalf("update to off = %v, %v", got.CatalogAllowHTTP, err)
+	}
+	// A PATCH decodes its body over the stored template's Input(): a body that omits the field
+	// keeps the stored value, in both states. (A nil pointer reaching the service means false.)
+	for _, stored := range []bool{false, true} {
+		set := x.input("set")
+		set.CatalogAllowHTTP = &stored
+		cur, err := x.s.UpdateAgentTemplate(x.ctx, x.wlCM, dto.ID, set)
+		if err != nil {
+			t.Fatal(err)
+		}
+		patch := cur.Input()
+		if err := json.Unmarshal([]byte(`{"name":"omit"}`), &patch); err != nil {
+			t.Fatal(err)
+		}
+		if got, err = x.s.UpdateAgentTemplate(x.ctx, x.wlCM, dto.ID, patch); err != nil || got.CatalogAllowHTTP != stored {
+			t.Fatalf("patch omitting the field with %v stored = %v, %v", stored, got.CatalogAllowHTTP, err)
+		}
 	}
 }
