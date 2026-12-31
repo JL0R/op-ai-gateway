@@ -134,11 +134,28 @@ const (
 // query parameters and headers. gatewayapi.ErrUnauthorized is returned
 // unchanged for HTTP 401/403.
 func FetchModels(ctx context.Context, provider map[string]any, timeout time.Duration) ([]gatewayapi.Row, error) {
-	endpoint, err := providerURL(provider, "/models")
+	return FetchModelsWith(ctx, provider, FetchOptions{Timeout: timeout})
+}
+
+// FetchOptions tunes how the gateway is reached. The zero value is what
+// FetchModels and FetchFeatures use.
+type FetchOptions struct {
+	Timeout time.Duration
+	// AllowPlainHTTP accepts an http base_url on any host, not only on a
+	// loopback one. An https URL is never downgraded.
+	AllowPlainHTTP bool
+	// Transport replaces the default HTTP transport (nil keeps it); tests
+	// use it for TLS trust and a custom dialer.
+	Transport http.RoundTripper
+}
+
+// FetchModelsWith is FetchModels with options.
+func FetchModelsWith(ctx context.Context, provider map[string]any, o FetchOptions) ([]gatewayapi.Row, error) {
+	endpoint, err := providerURL(provider, "/models", o.AllowPlainHTTP)
 	if err != nil {
 		return nil, err
 	}
-	client, err := providerClient(provider, timeout)
+	client, err := providerClient(provider, o)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +170,7 @@ func FetchModels(ctx context.Context, provider map[string]any, timeout time.Dura
 // providerClient builds the gateway client for provider: its token, its
 // http_headers and its env_http_headers, the way every request to the
 // gateway is made.
-func providerClient(provider map[string]any, timeout time.Duration) (*gatewayapi.Client, error) {
+func providerClient(provider map[string]any, o FetchOptions) (*gatewayapi.Client, error) {
 	header, err := providerHeaders(provider)
 	if err != nil {
 		return nil, err
@@ -166,7 +183,10 @@ func providerClient(provider map[string]any, timeout time.Duration) (*gatewayapi
 	if token != "" {
 		scheme = gatewayapi.Bearer
 	}
-	client := gatewayapi.New(token, scheme, timeout)
+	client := gatewayapi.New(token, scheme, o.Timeout)
+	if o.Transport != nil {
+		client.HTTP.Transport = o.Transport
+	}
 	client.Flavor = gatewayapi.FlavorOpenAI
 	client.Header = header
 	return client, nil
@@ -175,7 +195,7 @@ func providerClient(provider map[string]any, timeout time.Duration) (*gatewayapi
 // providerURL appends suffix (for example "/models") to base_url and merges
 // the provider's query_params after the URL's own query, like the
 // reference's urlencode.
-func providerURL(provider map[string]any, suffix string) (string, error) {
+func providerURL(provider map[string]any, suffix string, allowPlainHTTP bool) (string, error) {
 	base, _ := provider["base_url"].(string)
 	if base == "" {
 		return "", targetutil.Fail("Beim Provider fehlt base_url.")
@@ -184,7 +204,7 @@ func providerURL(provider map[string]any, suffix string) (string, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return "", targetutil.Fail("base_url muss eine HTTP(S)-Adresse ohne eingebettete Zugangsdaten sein.")
 	}
-	if u.Scheme == "http" && !gwurl.IsLoopback(u.Hostname()) {
+	if u.Scheme == "http" && !allowPlainHTTP && !gwurl.IsLoopback(u.Hostname()) {
 		return "", targetutil.Fail("HTTP ist nur für localhost oder eine Loopback-IP erlaubt.")
 	}
 	pairs := parseQuery(u.RawQuery)
