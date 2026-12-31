@@ -43,6 +43,11 @@ export function useAgentMode(c: ChatStore) {
     () => agentApi?.myVaultEntries() ?? Promise.resolve([]),
     [agentApi],
   );
+  const { fetchAgentModels: fetchAgentModelsProp } = c;
+  const fetchAgentModels = useCallback(
+    (tokenId: string) => fetchAgentModelsProp?.(tokenId) ?? Promise.resolve([]),
+    [fetchAgentModelsProp],
+  );
   const mode = agentModeOf({
     agentApiPresent: agentApi !== null,
     agentTemplateId,
@@ -77,6 +82,7 @@ export function useAgentMode(c: ChatStore) {
     setAgentsTab,
     selectDraftTemplate,
     loadVaultEntries,
+    fetchAgentModels,
     onAgentStarting,
     onAgentStartFailed,
   };

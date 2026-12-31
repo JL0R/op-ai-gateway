@@ -46,6 +46,7 @@ export type AgentChatSettings = {
   tokenId: string;
   repo: { url: string; ref: string } | null;
   vaultIds: string[];
+  model: string;
 };
 
 export type AgentStartParams = {
@@ -53,6 +54,8 @@ export type AgentStartParams = {
   tokenId: string;
   repo?: { url: string; ref: string };
   vaultIds?: string[];
+  // Omitted: the agent default (or the chat's stored model while it is still reachable).
+  model?: string;
 };
 
 export type AgentSessionView = { state: string; endReason: string; detail: string };
@@ -63,6 +66,7 @@ const NO_SETTINGS: AgentChatSettings = {
   tokenId: '',
   repo: null,
   vaultIds: [],
+  model: '',
 };
 
 function settingsOf(content: unknown): AgentChatSettings {
@@ -78,6 +82,7 @@ function settingsOf(content: unknown): AgentChatSettings {
     vaultIds: Array.isArray(raw.vault_entry_ids)
       ? (raw.vault_entry_ids as unknown[]).filter((v): v is string => typeof v === 'string')
       : [],
+    model: s('model'),
   };
 }
 
@@ -388,6 +393,7 @@ export function useAgentChat(
           settings: {
             agent_template_id: templateId,
             run_as_token_id: tokenId,
+            ...(start?.model ? { model: start.model } : {}),
             ...(start?.repo ? { repo: start.repo } : {}),
             ...(start?.vaultIds ? { vault_entry_ids: start.vaultIds } : {}),
           },

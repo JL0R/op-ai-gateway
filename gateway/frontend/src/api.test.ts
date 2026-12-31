@@ -354,6 +354,24 @@ describe('portal api', () => {
     ]);
   });
 
+  it('asks for the agent model listing with ?agent=1 and the run-as header', async () => {
+    const fetcher = vi.fn().mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    );
+    const api = createPortalApi(fetcher);
+
+    await api.models('tok_1', { agent: true });
+
+    expect(fetcher).toHaveBeenCalledWith(
+      '/api/portal/models?agent=1',
+      expect.objectContaining({ headers: { 'X-OP-Run-As-Token': 'tok_1' } }),
+    );
+  });
+
   it('asks for a token-scoped model listing through the run-as header, never a query param', async () => {
     const fetcher = vi
       .fn()

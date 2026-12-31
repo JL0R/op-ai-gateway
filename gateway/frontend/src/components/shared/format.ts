@@ -127,6 +127,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'agents.max_sessions': 'errorAgentsMaxSessions',
   'agents.parent_unknown': 'errorAgentsParentUnknown',
   'agents.prompt_invalid': 'errorAgentsPromptInvalid',
+  'agents.model_not_allowed': 'errorAgentsModelNotAllowed',
   'agents.hub_unavailable': 'errorAgentsHubUnavailable',
   'agents.request_failed': 'errorAgentsRequestFailed',
   'agents.module_check_failed': 'errorAgentsModuleCheckFailed',

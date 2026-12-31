@@ -918,10 +918,12 @@ export function modelsApi(fetcher: Fetcher) {
   return {
     // With a run-as token id the listing is that token's own (its names, aliases and
     // visibility), asked for through the X-OP-Run-As-Token header -- never a query param.
-    models: (runAsTokenId?: string) =>
+    // With agent: true the listing is the one an agent session of that token may pick from
+    // (the OpenAI-flavor rows without the image model); that form needs the run-as token.
+    models: (runAsTokenId?: string, opts?: { agent?: boolean }) =>
       request<{ data: ModelOption[] }>(
         fetcher,
-        '/api/portal/models',
+        opts?.agent ? '/api/portal/models?agent=1' : '/api/portal/models',
         runAsTokenId ? { headers: { 'X-OP-Run-As-Token': runAsTokenId } } : undefined,
       ),
     // manageModels returns the UNSUPPRESSED model listing (admin only): hidden/

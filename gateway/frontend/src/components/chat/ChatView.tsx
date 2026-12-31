@@ -116,6 +116,7 @@ export function ChatView({
               template={agent.agentTemplate}
               tokens={c.usableTokens}
               loadVaultEntries={agent.loadVaultEntries}
+              fetchModels={agent.fetchAgentModels}
               onStarting={agent.onAgentStarting}
               onStartFailed={agent.onAgentStartFailed}
               onError={(err) => showError(formatPortalError(err, t))}
