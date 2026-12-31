@@ -196,7 +196,9 @@ not the caller's, inactive, no `gateway:use`, or `agent_access` does not cover t
 
 1. The run token is minted ([§6](#6-run-tokens)), the session row and the chat settings are written.
 2. The stdio relay to the per-session instance opens with the instance environment: `OP_GATEWAY_URL`
-   (`OP_AI_GATEWAY_PUBLIC_URL`, which must be set: the container reaches the gateway by its public URL),
+   (the origin of `OP_AI_GATEWAY_PUBLIC_URL`, which must be set: the container reaches the gateway by its
+   public URL; a path such as the portal's `/portal` is dropped, since the agent routes are served at the
+   origin; this origin is `<public>` throughout this document),
    `OP_RUN_TOKEN`, `OP_SESSION_ID`, `OP_GIT_URL` (the git broker URL `<public>/git/<host>/<path>` of the
    repository) and `OP_GIT_REF` when the session has a repository, `INITIAL_AGENT_MODE`, `CODEX_CONFIG`
    (with MCP access, [§11](#11-codex-specifics)), `OP_WORKSPACE_DIR=/workspace` and, with a repository in a

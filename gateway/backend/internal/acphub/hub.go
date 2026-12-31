@@ -192,8 +192,8 @@ type Deps struct {
 	Tokens Tokens
 	Env    Env
 	Chat   ChatSink // nil: turns are not written anywhere
-	// PublicURL is the gateway's public base URL; the agent gets <PublicURL>/v1 and
-	// <PublicURL>/mcp.
+	// PublicURL is the gateway URL agents reach it by (the origin of the public URL, without
+	// the portal path); the agent gets <PublicURL>/v1 and <PublicURL>/mcp.
 	PublicURL string
 	// MCPForSession reports whether the session's parent token has MCP access.
 	MCPForSession func(ctx context.Context, s routing.AgentSession) bool
