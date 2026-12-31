@@ -35,13 +35,26 @@ errf = open(errfile, "w")
 p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, text=True, bufsize=1)
 
 pending = {}
+failures = []
+
+
+def fail(msg):
+    failures.append(msg)
+    print("FAIL:", msg)
 
 
 def reader():
+    # Every stdout line must be a JSON-RPC message: the entrypoint's stdout carries only protocol
+    # traffic (and the `_op/startup` failure line, itself a JSON-RPC message), so anything else is
+    # a leak into the protocol stream and fails the check instead of being skipped.
     for line in p.stdout:
         try:
             msg = json.loads(line)
         except ValueError:
+            fail("a non-JSON line on the container's stdout: %r" % line[:200])
+            continue
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            fail("a stdout line that is not a JSON-RPC message: %r" % line[:200])
             continue
         if "method" in msg and "id" in msg:  # a request from the agent: not supported here
             p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
@@ -53,12 +66,6 @@ def reader():
 
 threading.Thread(target=reader, daemon=True).start()
 nid = [0]
-failures = []
-
-
-def fail(msg):
-    failures.append(msg)
-    print("FAIL:", msg)
 
 
 def call(method, params, timeout=90):

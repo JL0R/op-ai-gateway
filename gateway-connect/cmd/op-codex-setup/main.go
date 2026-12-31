@@ -41,7 +41,7 @@ func run() int {
 	var configErr *agentsetup.ConfigError
 	switch {
 	case errors.As(err, &configErr):
-		fmt.Fprintf(os.Stderr, "op-codex-setup: warning: %v; the new model list is on disk but config.toml was not updated\n", err)
+		fmt.Fprintf(os.Stderr, "op-codex-setup: warning: %v; config.toml was not updated, so image generation and web search stay as before\n", err)
 	case errors.As(err, &featuresErr):
 		fmt.Fprintf(os.Stderr, "op-codex-setup: warning: %v; image generation and web search stay as before\n", err)
 	default:
