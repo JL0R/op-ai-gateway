@@ -127,7 +127,7 @@ jobs:
   # the pull request or the push's previous head (no third-party paths filter), and the
   # later steps run only when it found something relevant.
   agent-image:
-    name: Agent image (build, entrypoint, ACP smoke)
+    name: Agent image (build, entrypoint, ACP smoke, live check)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -202,6 +202,12 @@ jobs:
           # The pinned version must be in the result line of the initialize request (id 1).
           grep -E '^\{"jsonrpc":"2\.0","id":1,"result":.*"agentInfo":\{[^}]*"version":"2\.16\.1"' acp-initialize.out > /dev/null ||
             { echo "no initialize result with agentInfo.version 2.16.1" >&2; exit 1; }
+      # The image's own entrypoint runs op-codex-setup against a stub gateway; real codex-acp must then
+      # offer the stub's models and the gateway's image and search tools. The script cleans up its stub
+      # and container and fails after 180 s.
+      - name: Live check of the gateway catalog and features
+        if: steps.changed.outputs.run == 'true'
+        run: sh images/agent-codex/livecheck/run.sh op-agent-codex:ci
 
   # The VM guest bundle: fetch the pinned upstream inputs (server-agent/guest/*.lock,
   # every download checked against its sha256), cross-build the static mke2fs in the
