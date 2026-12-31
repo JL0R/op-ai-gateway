@@ -184,6 +184,31 @@ func TestRunInstallsCatalogAndFeatures(t *testing.T) {
 	}
 }
 
+func TestRunConfigWriteFailureIsTyped(t *testing.T) {
+	g := newGateway(t, `{"image_generation":true,"web_search":true}`)
+	c, _ := setup(t, g)
+	t.Setenv("FAKECODEX_WRITE_ERROR", "1")
+	writeFile(t, filepath.Join(c.CodexHome, "config.toml"), "{}")
+	_, err := Run(context.Background(), c)
+	var ce *ConfigError
+	if !errors.As(err, &ce) {
+		t.Fatalf("err %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(c.CodexHome, "op-gateway-models.json")); err != nil {
+		t.Errorf("catalog should be on disk: %v", err)
+	}
+}
+
+func TestRunCountsOnlyCatalogModels(t *testing.T) {
+	g := newGateway(t, `{}`)
+	g.models = `{"data":[{"id":"local-qwen"},{"id":"gpt-image-2"}]}`
+	c, _ := setup(t, g)
+	got, err := Run(context.Background(), c)
+	if err != nil || got.Models != 1 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
 func TestRunCreatesMissingConfig(t *testing.T) {
 	g := newGateway(t, `{"image_generation":false,"web_search":true}`)
 	c, _ := setup(t, g)
@@ -416,4 +441,44 @@ func TestConfigFromEnv(t *testing.T) {
 	if _, err := ConfigFromEnv(func(k string) string { return env[k] }); err == nil {
 		t.Error("missing OP_GATEWAY_URL must fail")
 	}
+}
+
+func TestConfigFromEnvRules(t *testing.T) {
+	get := func(env map[string]string) func(string) string { return func(k string) string { return env[k] } }
+	base := func() map[string]string {
+		return map[string]string{"OP_GATEWAY_URL": "https://gw", "CODEX_PATH": "/x/codex", "HOME": "/home/u"}
+	}
+	t.Run("CODEX_PATH wins", func(t *testing.T) {
+		c, err := ConfigFromEnv(get(base()))
+		if err != nil || c.CodexBinary != "/x/codex" {
+			t.Fatalf("%+v %v", c, err)
+		}
+	})
+	t.Run("gateway url required", func(t *testing.T) {
+		env := base()
+		delete(env, "OP_GATEWAY_URL")
+		if _, err := ConfigFromEnv(get(env)); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+	t.Run("CODEX_HOME default and override", func(t *testing.T) {
+		c, _ := ConfigFromEnv(get(base()))
+		if c.CodexHome != filepath.Join("/home/u", ".codex") {
+			t.Errorf("home %q", c.CodexHome)
+		}
+		env := base()
+		env["CODEX_HOME"] = "/custom"
+		if c, _ = ConfigFromEnv(get(env)); c.CodexHome != "/custom" {
+			t.Errorf("home %q", c.CodexHome)
+		}
+	})
+	t.Run("allow http only for 1", func(t *testing.T) {
+		for v, want := range map[string]bool{"1": true, "": false, "0": false, "true": false, "yes": false} {
+			env := base()
+			env["OP_CATALOG_ALLOW_HTTP"] = v
+			if c, _ := ConfigFromEnv(get(env)); c.AllowHTTP != want {
+				t.Errorf("%q -> %v", v, c.AllowHTTP)
+			}
+		}
+	})
 }

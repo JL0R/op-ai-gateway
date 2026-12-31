@@ -38,9 +38,13 @@ func run() int {
 		}
 	}
 	var featuresErr *agentsetup.FeaturesError
-	if errors.As(err, &featuresErr) {
+	var configErr *agentsetup.ConfigError
+	switch {
+	case errors.As(err, &configErr):
+		fmt.Fprintf(os.Stderr, "op-codex-setup: warning: %v; the new model list is on disk but config.toml was not updated\n", err)
+	case errors.As(err, &featuresErr):
 		fmt.Fprintf(os.Stderr, "op-codex-setup: warning: %v; image generation and web search stay as before\n", err)
-	} else {
+	default:
 		fmt.Fprintf(os.Stderr, "op-codex-setup: warning: %v; the agent starts with its previous model list\n", err)
 	}
 	return 1

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"op-ai-gateway-connect/internal/fsx"
+	"op-ai-gateway-connect/internal/gatewayapi"
 	"op-ai-gateway-connect/internal/gwurl"
 	"op-ai-gateway-connect/internal/jsonobj"
 	"op-ai-gateway-connect/internal/target/codex"
@@ -70,6 +71,26 @@ type FeaturesError struct{ Err error }
 
 func (e *FeaturesError) Error() string { return e.Err.Error() }
 func (e *FeaturesError) Unwrap() error { return e.Err }
+
+// ConfigError reports that the catalog file was installed but config.toml
+// could not be updated, so Codex does not use the new catalog yet.
+type ConfigError struct{ Err error }
+
+func (e *ConfigError) Error() string { return e.Err.Error() }
+func (e *ConfigError) Unwrap() error { return e.Err }
+
+// imageModel is never a catalog entry, so it does not count as a model.
+const imageModel = "gpt-image-2"
+
+func countModels(rows []gatewayapi.Row) int {
+	n := 0
+	for _, r := range rows {
+		if r["id"] != imageModel {
+			n++
+		}
+	}
+	return n
+}
 
 // ConfigFromEnv reads the run's input from the environment.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
@@ -175,17 +196,17 @@ func Run(ctx context.Context, c Config) (Summary, error) {
 	if err := fsx.WritePrivate(catalogPath, encoded); err != nil {
 		return Summary{}, fmt.Errorf("installing the catalog: %w", err)
 	}
-	summary := Summary{Models: len(rows)}
+	summary := Summary{Models: countModels(rows)}
 	edits := []map[string]any{{"keyPath": "model_catalog_json", "value": catalogPath}}
 	if featuresErr == nil {
 		summary.ImageGeneration, summary.WebSearch = features.ImageGeneration, features.WebSearch
 		edits = append(edits, map[string]any{"keyPath": providerKey, "value": providerTable(features)})
 	}
 	if err := writeConfig(ctx, c, bootstrap, edits); err != nil {
-		return Summary{}, err
+		return Summary{}, &ConfigError{Err: err}
 	}
 	if featuresErr != nil {
-		return Summary{Models: len(rows)}, &FeaturesError{Err: featuresErr}
+		return Summary{Models: countModels(rows)}, &FeaturesError{Err: featuresErr}
 	}
 	return summary, nil
 }
