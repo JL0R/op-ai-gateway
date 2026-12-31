@@ -158,37 +158,10 @@ func Run(ctx context.Context, c Config) (Summary, error) {
 	defer func() { _ = os.RemoveAll(tmp) }()
 	env := childEnv(tmp)
 
-	bundled, err := codex.BundledCatalog(ctx, c.CodexBinary, env)
-	if err != nil {
-		return Summary{}, err
-	}
 	catalogPath := filepath.Join(c.CodexHome, catalogFile)
-	previous := previousCatalog(catalogPath, c.Stderr)
-	catalog, warnings, err := codex.BuildCatalogWithTexts(rows, bundled, previous, providerName, codex.EnglishCatalogTexts)
+	encoded, bootstrap, err := stageCatalog(ctx, c, rows, catalogPath, tmp, env)
 	if err != nil {
 		return Summary{}, err
-	}
-	for _, w := range warnings {
-		logf(c.Stderr, "op-codex-setup: %s\n", w)
-	}
-	encoded, err := jsonobj.Encode(catalog)
-	if err != nil {
-		return Summary{}, errors.New("the catalog could not be encoded")
-	}
-	candidate := filepath.Join(tmp, catalogFile)
-	if err := fsx.WritePrivate(candidate, encoded); err != nil {
-		return Summary{}, fmt.Errorf("writing the catalog for validation: %w", err)
-	}
-	if err := codex.ValidateCatalog(ctx, c.CodexBinary, candidate, env); err != nil {
-		return Summary{}, err
-	}
-	bootstrap := filepath.Join(tmp, "bundled.json")
-	bundledBytes, err := jsonobj.Encode(bundled)
-	if err != nil {
-		return Summary{}, errors.New("the bundled catalog could not be encoded")
-	}
-	if err := fsx.WritePrivate(bootstrap, bundledBytes); err != nil {
-		return Summary{}, fmt.Errorf("writing the bundled catalog: %w", err)
 	}
 
 	if err := os.MkdirAll(c.CodexHome, 0o700); err != nil {
@@ -210,6 +183,45 @@ func Run(ctx context.Context, c Config) (Summary, error) {
 		return Summary{Models: countModels(rows)}, &FeaturesError{Err: featuresErr}
 	}
 	return summary, nil
+}
+
+// stageCatalog builds the catalog from the gateway rows, the bundled catalog
+// and the previously installed one, validates it with the Codex binary in tmp,
+// and writes the bundled catalog to tmp as the config bootstrap. It returns the
+// encoded catalog and the bootstrap path; nothing is installed yet.
+func stageCatalog(ctx context.Context, c Config, rows []gatewayapi.Row, catalogPath, tmp string, env []string) ([]byte, string, error) {
+	bundled, err := codex.BundledCatalog(ctx, c.CodexBinary, env)
+	if err != nil {
+		return nil, "", err
+	}
+	previous := previousCatalog(catalogPath, c.Stderr)
+	catalog, warnings, err := codex.BuildCatalogWithTexts(rows, bundled, previous, providerName, codex.EnglishCatalogTexts)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, w := range warnings {
+		logf(c.Stderr, "op-codex-setup: %s\n", w)
+	}
+	encoded, err := jsonobj.Encode(catalog)
+	if err != nil {
+		return nil, "", errors.New("the catalog could not be encoded")
+	}
+	candidate := filepath.Join(tmp, catalogFile)
+	if err := fsx.WritePrivate(candidate, encoded); err != nil {
+		return nil, "", fmt.Errorf("writing the catalog for validation: %w", err)
+	}
+	if err := codex.ValidateCatalog(ctx, c.CodexBinary, candidate, env); err != nil {
+		return nil, "", err
+	}
+	bootstrap := filepath.Join(tmp, "bundled.json")
+	bundledBytes, err := jsonobj.Encode(bundled)
+	if err != nil {
+		return nil, "", errors.New("the bundled catalog could not be encoded")
+	}
+	if err := fsx.WritePrivate(bootstrap, bundledBytes); err != nil {
+		return nil, "", fmt.Errorf("writing the bundled catalog: %w", err)
+	}
+	return encoded, bootstrap, nil
 }
 
 // gatewayBase checks the gateway URL and the http rule before any request.

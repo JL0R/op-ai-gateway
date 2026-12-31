@@ -90,6 +90,9 @@ type agent struct {
 	client *http.Client
 }
 
+// stubDefaultModel is the model the stub reports as current.
+const stubDefaultModel = "stub-default"
+
 func main() {
 	os.Exit(run())
 }
@@ -367,9 +370,9 @@ func (a *agent) request(m message) {
 func stubConfigOptions() []any {
 	model := os.Getenv("STUB_MODEL")
 	return []any{map[string]any{
-		"id": "model", "name": "Model", "type": "select", "currentValue": "stub-default",
+		"id": "model", "name": "Model", "type": "select", "currentValue": stubDefaultModel,
 		"options": []any{
-			map[string]any{"value": "stub-default", "name": "stub-default"},
+			map[string]any{"value": stubDefaultModel, "name": stubDefaultModel},
 			map[string]any{"value": model, "name": model},
 		},
 	}}
