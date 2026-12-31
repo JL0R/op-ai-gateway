@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"op-ai-server-agent/internal/ocipull"
 	"os"
 	"path/filepath"
@@ -29,6 +28,9 @@ func fail(code string) error { return &ImageError{Code: code} }
 
 // errLayoutWrite hides the path and the OS text of a failed layout write.
 var errLayoutWrite = errors.New("ociimage: layout write failed")
+
+// errDirNotEmpty is a caller error: ReadArchive needs an absent or empty dir.
+var errDirNotEmpty = errors.New("ociimage: layout dir not empty")
 
 // rawDescriptor is a descriptor as found in documents of an archive.
 type rawDescriptor struct {
@@ -192,10 +194,14 @@ func loadPlatform(d rawDescriptor, src blobSource, lim Limits) (pi PlatformImage
 	if err := json.Unmarshal(craw, &cfg); err != nil {
 		return PlatformImage{}, false, fail(CodeManifestInvalid)
 	}
+	cfgPlat, cfgOK := NormalizePlatform(cfg.Platform)
 	if d.Platform == nil {
-		if plat, ok = NormalizePlatform(cfg.Platform); !ok {
+		if !cfgOK {
 			return PlatformImage{}, false, nil
 		}
+		plat = cfgPlat
+	} else if !cfgOK || cfgPlat != plat {
+		return PlatformImage{}, false, fail(CodeManifestInvalid)
 	}
 	pi = PlatformImage{
 		Platform: plat,
@@ -271,8 +277,15 @@ func normalizeEntryName(name string, dir bool) string {
 // the canonical index blob and every blob of every accepted platform. Blobs of
 // skipped platforms are not kept. On any error nothing is left below dir.
 func ReadArchive(ctx context.Context, r io.Reader, dst *os.Root, dir string, lim Limits) (img Image, err error) {
-	_, serr := dst.Stat(dir)
-	created := errors.Is(serr, fs.ErrNotExist)
+	created := true
+	if f, oerr := dst.Open(dir); oerr == nil {
+		names, rerr := f.Readdirnames(1)
+		_ = f.Close()
+		if rerr != nil && !errors.Is(rerr, io.EOF) || len(names) > 0 {
+			return Image{}, errDirNotEmpty
+		}
+		created = false
+	}
 	blobDir := filepath.Join(dir, "blobs", "sha256")
 	defer func() {
 		if err != nil {
@@ -436,7 +449,13 @@ func readTar(ctx context.Context, r io.Reader, dst *os.Root, blobDir string, lim
 		if err != nil {
 			return nil, nil, fail(CodeArchiveCorrupt)
 		}
+		if hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
 		name := normalizeEntryName(hdr.Name, hdr.Typeflag == tar.TypeDir)
+		if hdr.Typeflag == tar.TypeDir && (name == "" || name == ".") {
+			continue
+		}
 		if seen[name] {
 			return nil, nil, fail(CodeUnexpectedEntry)
 		}
@@ -467,11 +486,11 @@ func readTar(ctx context.Context, r io.Reader, dst *os.Root, blobDir string, lim
 				if len(blobs)+1 > lim.MaxBlobs {
 					return nil, nil, fail(CodeTooManyBlobs)
 				}
-				if total+hdr.Size > lim.MaxTotalBytes {
+				if hdr.Size > lim.MaxTotalBytes-total {
 					return nil, nil, fail(CodeTooLarge)
 				}
 				total += hdr.Size
-				if err := writeBlob(tr, dst, blobDir, h); err != nil {
+				if err := writeBlob(tr, hdr.Size, dst, blobDir, h); err != nil {
 					return nil, nil, err
 				}
 				blobs[h] = hdr.Size
@@ -495,7 +514,7 @@ func readDoc(tr *tar.Reader, size int64, lim Limits) ([]byte, error) {
 
 // writeBlob streams the current entry to <hex>.tmp while hashing it and
 // renames it to <hex> when the hash is the name.
-func writeBlob(tr *tar.Reader, dst *os.Root, blobDir, h string) error {
+func writeBlob(tr io.Reader, size int64, dst *os.Root, blobDir, h string) error {
 	tmp := filepath.Join(blobDir, h+".tmp")
 	f, err := dst.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -503,7 +522,7 @@ func writeBlob(tr *tar.Reader, dst *os.Root, blobDir, h string) error {
 	}
 	sum := sha256.New()
 	ew := &errWriter{w: f}
-	_, cerr := io.Copy(io.MultiWriter(sum, ew), tr)
+	_, cerr := io.Copy(io.MultiWriter(sum, ew), io.LimitReader(tr, size))
 	if clerr := f.Close(); cerr == nil && clerr != nil {
 		cerr = clerr
 		ew.err = clerr
@@ -519,193 +538,6 @@ func writeBlob(tr *tar.Reader, dst *os.Root, blobDir, h string) error {
 	}
 	if err := dst.Rename(tmp, filepath.Join(blobDir, h)); err != nil {
 		return errLayoutWrite
-	}
-	return nil
-}
-
-// OpenLayout re-reads and fully verifies a canonical layout written by
-// ReadArchive: every blob is re-hashed and the structure is re-checked,
-// including that nothing else lies in the layout.
-func OpenLayout(ctx context.Context, src *os.Root, dir string, lim Limits) (Image, error) {
-	blobDir := filepath.Join(dir, "blobs", "sha256")
-	if err := checkLayoutFiles(src, dir); err != nil {
-		return Image{}, err
-	}
-	// index.json -> exactly one OCI index.
-	rawTop, err := readSmall(src, filepath.Join(dir, "index.json"), lim)
-	if err != nil {
-		return Image{}, err
-	}
-	top, err := parseDoc(rawTop)
-	if err != nil {
-		return Image{}, err
-	}
-	if len(top.Manifests) != 1 || top.Manifests[0].MediaType != ocipull.MediaTypeOCIIndex {
-		return Image{}, fail(CodeManifestInvalid)
-	}
-	id := top.Manifests[0]
-	ihex, ok := digestHex(id.Digest)
-	if !ok {
-		return Image{}, fail(CodeManifestInvalid)
-	}
-	sizes := map[string]int64{}
-	entries, err := fs.ReadDir(src.FS(), blobDir)
-	if err != nil {
-		return Image{}, fail(CodeManifestInvalid)
-	}
-	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil || !e.Type().IsRegular() || !isHex(e.Name()) {
-			return Image{}, fail(CodeUnexpectedEntry)
-		}
-		sizes[e.Name()] = info.Size()
-	}
-	verified := map[string]bool{}
-	bs := blobSource{
-		size:   func(h string) (int64, bool) { s, ok := sizes[h]; return s, ok },
-		strict: true,
-		doc: func(h string) ([]byte, error) {
-			if sizes[h] > lim.MaxDocBytes {
-				return nil, fail(CodeTooLarge)
-			}
-			b, err := readSmall(src, filepath.Join(blobDir, h), lim)
-			if err != nil {
-				return nil, err
-			}
-			if sha256Hex(b) != h {
-				return nil, fail(CodeDigestMismatch)
-			}
-			verified[h] = true
-			return b, nil
-		},
-	}
-	if size, found := sizes[ihex]; !found {
-		return Image{}, fail(CodeBlobMissing)
-	} else if size != id.Size {
-		return Image{}, fail(CodeManifestInvalid)
-	}
-	rawIdx, err := bs.doc(ihex)
-	if err != nil {
-		return Image{}, err
-	}
-	idx, err := parseDoc(rawIdx)
-	if err != nil {
-		return Image{}, err
-	}
-	var platforms []PlatformImage
-	for _, d := range idx.Manifests {
-		if d.Platform == nil {
-			return Image{}, fail(CodeManifestInvalid)
-		}
-		pi, ok, err := loadPlatform(d, bs, lim)
-		if err != nil {
-			return Image{}, err
-		}
-		if !ok {
-			return Image{}, fail(CodeManifestInvalid)
-		}
-		if slices.ContainsFunc(platforms, func(p PlatformImage) bool { return p.Platform == pi.Platform }) {
-			return Image{}, fail(CodePlatformDuplicate)
-		}
-		platforms = append(platforms, pi)
-	}
-	if len(platforms) == 0 {
-		return Image{}, fail(CodeNoPlatform)
-	}
-	if !slices.IsSortedFunc(platforms, func(a, b PlatformImage) int { return strings.Compare(a.Platform.String(), b.Platform.String()) }) {
-		return Image{}, fail(CodeManifestInvalid)
-	}
-	if raw, digest := CanonicalIndex(platforms); digest != id.Digest || string(raw) != string(rawIdx) {
-		return Image{}, fail(CodeManifestInvalid)
-	}
-	keep := map[string]bool{ihex: true}
-	for _, p := range platforms {
-		for _, h := range p.blobHexes() {
-			keep[h] = true
-		}
-	}
-	for h := range sizes {
-		if !keep[h] {
-			return Image{}, fail(CodeUnexpectedEntry)
-		}
-	}
-	for h := range keep {
-		if verified[h] {
-			continue
-		}
-		if err := verifyBlob(ctx, src, filepath.Join(blobDir, h), h); err != nil {
-			return Image{}, err
-		}
-	}
-	return Image{IndexDigest: id.Digest, IndexSize: id.Size, Platforms: platforms}, nil
-}
-
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-// checkLayoutFiles checks the top level of a layout: oci-layout with its
-// version, index.json and the blobs directory, nothing else.
-func checkLayoutFiles(src *os.Root, dir string) error {
-	entries, err := fs.ReadDir(src.FS(), dir)
-	if err != nil {
-		return fail(CodeManifestInvalid)
-	}
-	var names []string
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	if !slices.Equal(names, []string{"blobs", "index.json", "oci-layout"}) {
-		if slices.ContainsFunc(names, func(n string) bool { return n != "blobs" && n != "index.json" && n != "oci-layout" }) {
-			return fail(CodeUnexpectedEntry)
-		}
-		return fail(CodeManifestInvalid)
-	}
-	b, err := src.ReadFile(filepath.Join(dir, "oci-layout"))
-	if err != nil || string(b) != OCILayoutJSON {
-		return fail(CodeManifestInvalid)
-	}
-	return nil
-}
-
-func readSmall(src *os.Root, name string, lim Limits) ([]byte, error) {
-	f, err := src.Open(name)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fail(CodeBlobMissing)
-		}
-		return nil, errLayoutWrite
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, lim.MaxDocBytes+1))
-	if err != nil {
-		return nil, errLayoutWrite
-	}
-	if int64(len(b)) > lim.MaxDocBytes {
-		return nil, fail(CodeTooLarge)
-	}
-	return b, nil
-}
-
-func verifyBlob(ctx context.Context, src *os.Root, name, h string) error {
-	f, err := src.Open(name)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return fail(CodeBlobMissing)
-		}
-		return errLayoutWrite
-	}
-	defer f.Close()
-	sum := sha256.New()
-	if _, err := io.Copy(sum, ctxReader{ctx, f}); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errLayoutWrite
-	}
-	if hex.EncodeToString(sum.Sum(nil)) != h {
-		return fail(CodeDigestMismatch)
 	}
 	return nil
 }

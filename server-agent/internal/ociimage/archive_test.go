@@ -4,8 +4,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
+	"math"
 	"op-ai-server-agent/internal/ociimage/ocitest"
 	"os"
 	"reflect"
@@ -301,4 +305,233 @@ func TestOpenLayoutRefusals(t *testing.T) {
 		_, err := OpenLayout(context.Background(), newRoot(t), "layout", DefaultLimits)
 		wantCode(t, err, CodeManifestInvalid)
 	})
+}
+
+// withIndex returns the buildx entries of f with index.json replaced.
+func withIndex(t *testing.T, f ocitest.Fixture, index any) []ocitest.Entry {
+	t.Helper()
+	b, err := json.Marshal(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := f.BuildxEntries()
+	for i := range es {
+		if es[i].Name == "index.json" {
+			es[i].Body = b
+		}
+	}
+	return es
+}
+
+func idxDoc(manifests ...any) map[string]any {
+	return map[string]any{"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": manifests}
+}
+
+func descOf(mt string, b []byte, extra map[string]any) map[string]any {
+	d := map[string]any{"mediaType": mt, "digest": "sha256:" + ocitest.Hex(b), "size": len(b)}
+	for k, v := range extra {
+		d[k] = v
+	}
+	return d
+}
+
+const (
+	mtIdx = "application/vnd.oci.image.index.v1+json"
+	mtMan = "application/vnd.oci.image.manifest.v1+json"
+)
+
+func platformJSON(os, arch string) map[string]any {
+	return map[string]any{"platform": map[string]any{"os": os, "architecture": arch}}
+}
+
+// rawHeader hand-crafts a ustar header block.
+func rawHeader(name string, typ byte, size int64) []byte {
+	b := make([]byte, 512)
+	copy(b, name)
+	copy(b[100:], "0000644\x00")
+	copy(b[108:], "0000000\x00")
+	copy(b[116:], "0000000\x00")
+	copy(b[124:], fmt.Sprintf("%011o\x00", size))
+	copy(b[136:], "00000000000\x00")
+	copy(b[148:], "        ")
+	b[156] = typ
+	copy(b[257:], "ustar\x0000")
+	sum := 0
+	for _, c := range b {
+		sum += int(c)
+	}
+	copy(b[148:], fmt.Sprintf("%06o\x00 ", sum))
+	return b
+}
+
+func pad512(b []byte) []byte {
+	if r := len(b) % 512; r != 0 {
+		b = append(b, make([]byte, 512-r)...)
+	}
+	return b
+}
+
+func TestReadArchiveHugePAXSizeIsRefused(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	small := []byte("x")
+	if err := tw.WriteHeader(&tar.Header{Name: "blobs/sha256/" + ocitest.Hex(small), Typeflag: tar.TypeReg, Mode: 0o644, Size: 1}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = tw.Write(small)
+	if err := tw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	rec := fmt.Sprintf("28 size=%d\n", int64(math.MaxInt64))
+	buf.Write(rawHeader("pax", tar.TypeXHeader, int64(len(rec))))
+	buf.Write(pad512([]byte(rec)))
+	buf.Write(rawHeader("blobs/sha256/"+ocitest.Hex([]byte("y")), tar.TypeReg, 0))
+	buf.Write(bytes.Repeat([]byte("z"), 4096))
+	_, r, err := read(t, buf.Bytes(), DefaultLimits)
+	wantCode(t, err, CodeTooLarge)
+	if got := files(t, r, "."); len(got) != 0 {
+		t.Fatalf("left behind: %v", got)
+	}
+}
+
+func TestReadArchiveIgnoresGlobalHeaderAndRootDir(t *testing.T) {
+	f := ocitest.Image(t, "linux/amd64")
+	es := append([]ocitest.Entry{
+		{Name: "pax_global_header", Type: tar.TypeXGlobalHeader},
+		{Name: "./", Type: tar.TypeDir},
+		{Name: ".", Type: tar.TypeDir},
+	}, f.BuildxEntries()...)
+	img, _, err := read(t, ocitest.Tar(t, es...), DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := platformNames(img); !reflect.DeepEqual(got, []string{"linux/amd64"}) {
+		t.Fatalf("platforms = %v", got)
+	}
+}
+
+func TestReadArchiveIndexStructureRefusals(t *testing.T) {
+	f := ocitest.Image(t, "linux/amd64")
+	p := f.Platforms[0]
+	man := f.Blobs[p.ManifestHex]
+	t.Run("nested index in nested index", func(t *testing.T) {
+		inner := mustJSON(t, idxDoc(descOf(mtIdx, []byte("whatever"), nil)))
+		g := f
+		g.Blobs = map[string][]byte{}
+		for k, v := range f.Blobs {
+			g.Blobs[k] = v
+		}
+		g.Blobs[ocitest.Hex(inner)] = inner
+		es := withIndex(t, g, idxDoc(descOf(mtIdx, inner, nil)))
+		_, _, err := read(t, ocitest.Tar(t, es...), DefaultLimits)
+		wantCode(t, err, CodeManifestInvalid)
+	})
+	t.Run("nested index blob absent", func(t *testing.T) {
+		es := withIndex(t, f, idxDoc(descOf(mtIdx, []byte("not in the archive"), nil)))
+		_, _, err := read(t, ocitest.Tar(t, es...), DefaultLimits)
+		wantCode(t, err, CodeBlobMissing)
+	})
+	t.Run("index.json over MaxDocBytes", func(t *testing.T) {
+		lim := DefaultLimits
+		lim.MaxDocBytes = 20
+		_, _, err := read(t, f.BuildxTar(), lim)
+		wantCode(t, err, CodeTooLarge)
+	})
+	t.Run("unknown platform is skipped", func(t *testing.T) {
+		es := withIndex(t, f, idxDoc(
+			descOf(mtMan, man, platformJSON("linux", "amd64")),
+			descOf(mtMan, man, platformJSON("unknown", "unknown")),
+		))
+		img, _, err := read(t, ocitest.Tar(t, es...), DefaultLimits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := platformNames(img); !reflect.DeepEqual(got, []string{"linux/amd64"}) {
+			t.Fatalf("platforms = %v", got)
+		}
+	})
+	t.Run("descriptor platform differs from config", func(t *testing.T) {
+		es := withIndex(t, f, idxDoc(descOf(mtMan, man, platformJSON("linux", "arm64"))))
+		_, _, err := read(t, ocitest.Tar(t, es...), DefaultLimits)
+		wantCode(t, err, CodeManifestInvalid)
+	})
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// cancelAfter cancels once n bytes have been read.
+type cancelAfter struct {
+	r      io.Reader
+	n      int
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n -= n
+	if c.n <= 0 {
+		c.cancel()
+	}
+	return n, err
+}
+
+func TestReadArchiveCancelledMidStream(t *testing.T) {
+	data := ocitest.Image(t, "linux/amd64", "linux/arm64").BuildxTar()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := newRoot(t)
+	_, err := ReadArchive(ctx, &cancelAfter{r: bytes.NewReader(data), n: len(data) / 2, cancel: cancel}, r, "layout", DefaultLimits)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if got := files(t, r, "."); len(got) != 0 {
+		t.Fatalf("left behind: %v", got)
+	}
+}
+
+func TestReadArchiveRefusesANonEmptyDir(t *testing.T) {
+	r := newRoot(t)
+	if err := r.MkdirAll("layout", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WriteFile("layout/keep", []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ReadArchive(context.Background(), bytes.NewReader(ocitest.Image(t, "linux/amd64").BuildxTar()), r, "layout", DefaultLimits)
+	var ie *ImageError
+	if err == nil || errors.As(err, &ie) {
+		t.Fatalf("err = %v, want a plain error", err)
+	}
+	if b, err := r.ReadFile("layout/keep"); err != nil || string(b) != "mine" {
+		t.Fatalf("existing content touched: %q %v", b, err)
+	}
+}
+
+func TestOpenLayoutRefusesOtherBlobDirs(t *testing.T) {
+	f := ocitest.Image(t, "linux/amd64")
+	for _, name := range []string{"blobs/sha512", "blobs/junk"} {
+		t.Run(name, func(t *testing.T) {
+			_, r, err := read(t, f.BuildxTar(), DefaultLimits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "blobs/sha512" {
+				err = r.Mkdir("layout/"+name, 0o755)
+			} else {
+				err = r.WriteFile("layout/"+name, []byte("x"), 0o644)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = OpenLayout(context.Background(), r, "layout", DefaultLimits)
+			wantCode(t, err, CodeUnexpectedEntry)
+		})
+	}
 }

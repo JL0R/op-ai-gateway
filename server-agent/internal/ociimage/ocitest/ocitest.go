@@ -43,6 +43,9 @@ func Tar(t testing.TB, entries ...Entry) []byte {
 		if typ == tar.TypeReg {
 			h.Size = int64(len(e.Body))
 		}
+		if typ == tar.TypeXGlobalHeader { // the writer takes nothing but records
+			h = &tar.Header{Typeflag: typ, PAXRecords: map[string]string{"comment": "fixture"}}
+		}
 		if err := tw.WriteHeader(h); err != nil {
 			t.Fatal(err)
 		}
