@@ -3278,8 +3278,16 @@ paths:
         sending the header is refused 403 portal.token_forbidden before any
         lookup; a foreign, unknown or disabled token is the same 403 with an
         identical body (no existence leak); the header together with
-        manage=1 is 400 portal.models_run_as_conflict.
+        manage=1 is 400 portal.models_run_as_conflict. With agent=1 and the
+        header the listing is the token's agent models (the OpenAI-flavor rows
+        without gpt-image-2); agent=1 without the header is
+        400 portal.models_agent_requires_run_as.
       parameters:
+        - name: agent
+          in: query
+          required: false
+          description: 'Only the value 1 selects the agent model list (needs X-OP-Run-As-Token); any other value returns the normal list.'
+          schema: { type: string }
         - name: X-OP-Run-As-Token
           in: header
           required: false
@@ -7606,7 +7614,11 @@ paths:
         The full body is the Go DTO (see api-surface.md); the agent-chat fields
         are modeled here. On an agent chat the first run starts the session
         (settings.agent_template_id, settings.run_as_token_id, optional
-        settings.repo and settings.vault_entry_ids) and later runs prompt it.
+        settings.repo, settings.vault_entry_ids and settings.model) and later
+        runs prompt it. A settings.model the run-as token does not reach is
+        400 agents.model_not_allowed, checked before any container starts; an
+        omitted model reuses the chat's stored one while the token still
+        reaches it.
         After the session ended, a run needs new_session true, which starts a
         fresh session in the same chat (a divider marks it); without it the
         answer is 409 portal.agent_session_ended. Answers 201 {run_id, chat_id,

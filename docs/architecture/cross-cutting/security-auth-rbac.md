@@ -2002,6 +2002,7 @@ Agent workloads ([Agent Workloads](agent-workloads.md), [ADR-176](../09-architec
   refusal (revoked, expired, session ended, parent disabled or expired, `agent_access` no longer covering the
   template, module off, address mismatch). The path gate runs before any read. The stored form is the SHA-256
   hash plus a sealed copy (`enc:`); a disk store without the capture key refuses agent sessions.
+- **Catalog fetch over http.** The reference image's catalog step sends the run token to the gateway URL to read `/v1/models`. An `https` URL is never downgraded and `http` on loopback is allowed; any other `http` would carry the token in the clear and needs the template's `catalog_allow_http` (default off, `OP_CATALOG_ALLOW_HTTP=1`; the `OP_` prefix is reserved, so a vault release cannot set it) ([Agent Workloads §3.1](agent-workloads.md#31-the-reference-image)).
 - **Address binding** (template `bind_run_token_address`, default on) accepts a run token only from an address
   the workload server's ServerAgent connects from, resolved like the access log (trusted proxy hops). It is
   defense in depth: it assumes the backend is reachable only through the trusted proxy chain, because a private

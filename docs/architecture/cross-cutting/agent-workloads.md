@@ -101,7 +101,8 @@ directly (`container.agent_not_linkable`, 400).
 | `approval_wait_seconds` | default **3300**, 60 to 3500 ([§7](#7-mcp-approval-under-a-run-token)) |
 | `task_permission_wait_seconds` | default **600**, 1 to 86400 |
 | `initial_mode` | default `agent`, passed as `INITIAL_AGENT_MODE` |
-| `default_model` | optional gateway model name applied as the session config option `model` |
+| `default_model` | optional gateway model name applied as the session config option `model`, only if the agent's `model` option lists it ([§4.1](#41-start)); validated for length only |
+| `catalog_allow_http` | default **false**; with it the image's catalog step may fetch the model list over plain `http` from a non-loopback gateway URL ([§3.1](#31-the-reference-image)). Set at create or edit; an update that omits the key keeps the stored value, a create that omits it means false. It reaches the container as `OP_CATALOG_ALLOW_HTTP=1`, only when on |
 | `sync_mode` | how the session's file areas sync ([File Areas §16](file-areas.md#16-agent-working-copies)): `auto` (default), `live`, `interval` or `start_end` |
 | `sync_interval_seconds` | the `interval` mode's period, 5 to 86400, default **30** |
 | `workspace_uid`, `workspace_gid` | the owner of the working trees in the container, 0 to 2^31-1, default **1000** (0 is allowed) |
@@ -136,11 +137,15 @@ drop live instances ([§12](#12-failure-behaviour)).
 ### 3.1 The reference image
 
 `images/agent-codex/` ships the Codex reference agent: `node:24.24.0-slim` pinned by digest, git, and
-`@agentclientprotocol/codex-acp` **2.16.1**, running as the non-root `node` user, started by `entrypoint.sh`.
-The entrypoint clones `OP_GIT_URL` at `OP_GIT_REF` into `/workspace/repo` (shallow, depth 1 by default); an
+`@agentclientprotocol/codex-acp` **2.16.1** (which pulls Codex **0.178.0**), running as the non-root `node`
+user, started by `entrypoint.sh`. The build context is the repository root
+(`docker build -f images/agent-codex/Dockerfile -t <tag> .`); `Dockerfile.dockerignore` is an allowlist that
+admits only `gateway-connect/` and `images/agent-codex/`. A `golang:1.26` build stage, pinned by digest, builds
+`op-codex-setup` from `gateway-connect/`, and `CODEX_PATH` points at the vendored Codex binary through a
+symlink so codex-acp uses the same Codex the setup program talks to. The entrypoint clones `OP_GIT_URL` at `OP_GIT_REF` into `/workspace/repo` (shallow, depth 1 by default); an
 existing `/workspace/repo` checkout (with `.git`) from an earlier process of the same instance is kept. It sends
 `Authorization: Bearer $OP_RUN_TOKEN` only to the gateway's own URL (through git's environment config during the
-clone, never argv), then `exec`s codex-acp.
+clone, never argv), runs `op-codex-setup` ([the catalog step](#the-catalog-step)), then `exec`s codex-acp.
 
 - **The header stays for the agent.** After the clone the same broker-scoped `http.<gateway>/.extraHeader` is
   stored in the repository's local config (written with the shell's `printf` builtin, not argv; a kept
@@ -159,8 +164,41 @@ The relay carries stdout only. On a failed clone the entrypoint writes one JSON-
 `{"jsonrpc":"2.0","method":"_op/startup","params":{"phase":"clone","ok":false,"reason":"…"}}` (ACP reserves
 `_`-prefixed methods for extensions; the reasons are fixed strings, never a value from the environment) and
 exits non-zero; the hub ends the session `clone_failed` with that reason. On success it writes nothing to
-stdout. Operators build and push the image and pin its digest in the local allow list; **the image has not
-been built in CI**.
+stdout. Operators build and push the image and pin its digest in the local allow list. CI builds the image and
+runs a live check against it ([Development and Quality](development-and-quality.md)).
+
+#### The catalog step
+
+With `OP_GATEWAY_URL` and `OP_RUN_TOKEN` set, the entrypoint runs `op-codex-setup` before codex-acp. It reads
+the token's model list (`/v1/models`) and its features (image generation, web search) from the gateway, and
+makes the agent offer exactly those models:
+
+- It writes `$CODEX_HOME/op-gateway-models.json` (mode `0600`): the bundled Codex catalog narrowed to the
+  gateway's models, plus a plain tool-mode entry for each local `/v1/models` row (the entry gateway-connect
+  builds). Models Codex bundles and the gateway serves keep their code-mode entries.
+- Through Codex's app-server (`config/read`, then `config/batchWrite` with `expectedVersion`) it sets
+  `model_catalog_json`, a `[model_providers.custom-gateway]` table that always has `name = "op-ai-gateway"` (Codex
+  rejects a provider table without a name), `http_headers.x-openai-actor-authorization = "op-ai-gateway"` only
+  when image generation is granted, and `supports_standalone_web_search = true` only when web search is
+  granted. A key set before and no longer granted is removed. Codex answers the `model_catalog_json` write with
+  `okOverridden` because codex-acp passes the bootstrap `-c` flag; the program accepts that status only when
+  it names its own bootstrap path.
+- codex-acp supplies the rest of the `custom-gateway` definition (`base_url`, the bearer header) when it starts
+  the app-server, and the keys merge. On a codex-acp or Codex bump, re-check that the provider is still named
+  `custom-gateway` and that the keys still merge (the live check does).
+- Local rows send a `web_search` tool when search is granted but no `image_gen`, as gateway-connect does;
+  code-mode bundled models (for example `gpt-6.3-astra`) get `image_gen` and `web.run` when the keys are
+  written.
+
+The step never fails a start; its budget is 20 s. When nothing is installed (gateway down, a slow or empty
+`/v1/models`), the warning on stderr ends "the agent starts with its previous model list": the last good catalog
+in the state area, or Codex's bundled one. A failure to read the features alone installs the catalog and leaves
+the provider keys as before. A `config.toml` failure after the catalog is on disk gets its own warning. The
+token is read from the environment and never reaches argv, stdout or a file.
+
+**The HTTP rule.** An `https` gateway URL is never downgraded; `http` is allowed on a loopback host; any other
+`http` needs `OP_CATALOG_ALLOW_HTTP=1`, which comes from the template field `catalog_allow_http` (default
+false). The `OP_` prefix is reserved, so a vault release cannot set it.
 
 ## 4. Sessions and the hub
 
@@ -212,9 +250,19 @@ not the caller's, inactive, no `gateway:use`, or `agent_access` does not cover t
    `{type:"http", name:"gateway", url:"<public>/mcp", headers:[{name:"Authorization", value:"Bearer <run
    token>"}]}`, sent only if the agent advertises `mcpCapabilities.http` and the parent token's `mcp_access`
    is not `none`.
-4. The agent's `sessionId` is stored as `acp_session_id`, the state becomes `ready`, and `default_model` is
-   applied through `session/set_config_option` when the agent offers a `model` option. A `default_model` the
-   agent refuses fails the start (`agent_error` with the agent's message).
+4. The agent's `sessionId` is stored as `acp_session_id` and the state becomes `ready`. The model is applied
+   through `session/set_config_option` when the agent offers a `model` option. An explicit start model
+   (`settings.model`, below) is sent, and a refusal fails the start (`agent_error` with the agent's message).
+   With no explicit model, the template's `default_model` is applied only if the option lists it; otherwise it
+   is skipped with an Info log, so a default the catalog hides never fails a start. An explicit model is
+   ignored, with an Info log, when the agent has no `model` option.
+
+**The start model.** A portal first run and a `new_session` run accept `settings.model`. The check is in
+`PrepareAgentStart`, before any container starts: a model the parent token does not reach is
+`400 agents.model_not_allowed`. The agent's model list is the token's `/v1/models` rows of the OpenAI flavor
+without `gpt-image-2` ([§5](#5-the-portal-chat)). An omitted model reuses the chat's stored one while the token
+still reaches it; otherwise that start uses the agent default, with an Info log, and the stored value stays.
+Task and ACP starts take no model.
 
 A start that does not reach `ready` within 10 minutes fails; the end reason names why (`clone_failed`,
 `agent_error`, `instance_crashed`).
@@ -387,8 +435,11 @@ the spec-change `instance_lost`).
 
 An agent chat is a chat whose settings carry `agent_template_id`. The model selector gains an "Agents" tab
 listing the usable templates; the first run picks the repository (prefilled from the template, editable when
-`repo_user_editable`), the parent token (required) and the vault entries (preselected from the parent's
-`vault_entry_ids`). `agent_session_id` and a bound `agent_template_id` are **server-owned**: a chat `PUT` while
+`repo_user_editable`), the parent token (required), the model (a select after the token, "Agent default" sends
+no model; a `server_override` token offers only that) and the vault entries (preselected from the parent's
+`vault_entry_ids`). The select's list comes from `GET /api/portal/models?agent=1` with the `X-OP-Run-As-Token`
+header: the token's agent models ([§4.1](#41-start)). Only `agent=1` selects this list (`agent=true` returns
+the normal one), and without the header the answer is `400 portal.models_agent_requires_run_as`. `agent_session_id` and a bound `agent_template_id` are **server-owned**: a chat `PUT` while
 the session is `prompting` answers `409 portal.chat_run_active`.
 
 | Route | Purpose |
@@ -748,7 +799,8 @@ read from `OP_RUN_TOKEN` in the process environment, so no secret is written int
 codex-acp prints a harmless "not started, because the Codex config already defines an MCP server with this
 name" notice. This configures Codex-based agents only; other agent software keeps its own tool timeout.
 `CODEX_CONFIG` is a reserved env name a vault entry cannot release. The reference image is
-[§3.1](#31-the-reference-image).
+[§3.1](#31-the-reference-image); its `config.toml` keys, the `custom-gateway` provider and the re-check on a
+bump are in [The catalog step](#the-catalog-step).
 
 ## 12. Failure behaviour
 

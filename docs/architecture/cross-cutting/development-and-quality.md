@@ -229,13 +229,20 @@ reports success on a broken corpus is worse than no checker.
   architecture and protocol, the `linux` and `e2fsprogs` lines of `SOURCES`, and that `hashes-<arch>.txt` are the
   hashes of the shipped files. It publishes nothing.
 - **Agent image job** (`agent-image`, `images/agent-codex`): builds the reference agent image
-  (`docker build -t op-agent-codex:ci`, no push), runs `entrypoint_test.sh` inside it under dash (the image's
+  (`docker build -f images/agent-codex/Dockerfile -t op-agent-codex:ci .` from the repository root, no push; the
+  build context is the root and `Dockerfile.dockerignore` admits only `gateway-connect/` and `images/agent-codex/`),
+  runs `entrypoint_test.sh` inside it under dash (the image's
   `/bin/sh`), runs the same test on the runner host with `REQUIRE_REAL_GIT=1` (the image has no `python3`, so the
   real-git case runs only on the host, and a missing `git` or `python3` there fails instead of skipping), and
   smoke-checks that `codex-acp` answers an ACP `initialize` on stdin with `agentInfo.version` `2.16.1` (bounded by
-  `timeout 60`; a missing or different answer fails). The job runs on every push to `main`, and elsewhere only when
-  a diff against the pull request's base (or the push's previous head) touches `images/agent-codex/` or
-  `ci.yml`. The filter needs the history (`fetch-depth: 0`) and fails closed: an unknown or all-zero base, or a
+  `timeout 60`; a missing or different answer fails). It then runs the **live check**
+  (`images/agent-codex/livecheck/run.sh`, `make test-agent-image-live`): the real image against a loopback stub
+  gateway, in two cases (image generation and web search both on, and search only). It asserts that the agent's
+  `model` option lists exactly the stub's models, that a session on a local model reaches the stub, that a code-mode
+  bundled model's request carries `image_gen` and `web.run` as granted, and that the run token appears nowhere in
+  stderr or files. The job runs on every push to `main`, and elsewhere only when
+  a diff against the pull request's base (or the push's previous head) touches `images/agent-codex/`,
+  `gateway-connect/` or `ci.yml`. The filter needs the history (`fetch-depth: 0`) and fails closed: an unknown or all-zero base, or a
   diff that errors, runs everything.
 - **Docs job**: `sh scripts/check-docs.test.sh` then `./scripts/check-docs.sh`
   ([§4.1](#41-documentation-consistency-make-lint-docs)). No toolchain setup —
