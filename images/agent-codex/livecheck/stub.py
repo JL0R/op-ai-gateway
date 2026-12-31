@@ -4,7 +4,7 @@
 
 Serves /v1/models, /v1/codex/features and a minimal /v1/responses SSE stream. Every request is
 appended to a JSON-lines log; every /v1/responses body is saved as body-<n>.json next to it.
-Usage: stub.py <portfile> <logfile> <bodydir>. It binds 0.0.0.0 on a free port chosen by the
+Usage: stub.py <portfile> <logfile> <bodydir> [features-json]. It binds 0.0.0.0 on a free port chosen by the
 OS and writes the port to <portfile> once it listens."""
 import itertools
 import json
@@ -23,7 +23,7 @@ MODELS = {"object": "list", "data": [
     {"id": "gpt-6.3-astra", "object": "model"},
 ]}
 # The field names the gateway's /v1/codex/features answers with.
-FEATURES = {"image_generation": True, "web_search": True}
+FEATURES = json.loads(sys.argv[4]) if len(sys.argv) > 4 else {"image_generation": True, "web_search": True}
 
 
 def sse(events):

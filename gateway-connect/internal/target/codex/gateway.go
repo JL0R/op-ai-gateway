@@ -538,13 +538,22 @@ func (s *stage) writeConfig(ctx context.Context, binary, bootstrap string, state
 	}
 	overridden := object(field(result, "overriddenMetadata"))
 	layerName := object(field(object(field(overridden, "overridingLayer")), "name"))
-	bootstrapOverride := field(result, "status") == "okOverridden" &&
-		field(layerName, "type") == "sessionFlags" && field(overridden, "effectiveValue") == bootstrap
-	if field(result, "status") != "ok" && !bootstrapOverride {
+	if field(result, "status") != "ok" &&
+		!BootstrapOverride(field(result, "status"), field(layerName, "type"), field(overridden, "effectiveValue"), bootstrap) {
 		// Codex answered and refused: managed settings, not an old CLI.
 		return nil, targetutil.Fail(msgNotAccepted)
 	}
 	return s.readConfig(ctx, binary, bootstrap, true)
+}
+
+// BootstrapOverride reports whether a config/batchWrite answer is Codex's
+// "okOverridden" caused only by the bootstrap -c model_catalog_json flag of
+// the asking process: the file was written, and the flag merely wins for that
+// session. status is the answer's status, layerType the type of the layer that
+// overrides the edit, effectiveValue the value that wins. Any other override
+// (managed settings, another value) is a refusal.
+func BootstrapOverride(status, layerType, effectiveValue any, bootstrap string) bool {
+	return status == "okOverridden" && layerType == "sessionFlags" && effectiveValue == bootstrap
 }
 
 // stagedRead is what Codex reported in a staging home.

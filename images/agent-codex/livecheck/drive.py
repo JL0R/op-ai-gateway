@@ -10,7 +10,9 @@ gateway method, opens a session and sends one prompt on local-qwen, then one on 
   3. the gpt-6.3-astra request's additional_tools text contains image_gen and web.run (only
      code-mode models list their tools there; local-qwen is a plain tool-mode catalog entry);
   4. the run token appears nowhere in the container's stderr.
-Usage: drive.py <image> <container-name> <port> <bodydir> <stderr-file> <token>"""
+Case "search" (stub features: web search only) asserts instead that the gpt-6.3-astra request has
+web.run and no image_gen, which isolates supports_standalone_web_search.
+Usage: drive.py <image> <container-name> <port> <bodydir> <stderr-file> <token> [both|search]"""
 import glob
 import json
 import subprocess
@@ -19,6 +21,7 @@ import threading
 import time
 
 image, name, port, bodydir, errfile, token = sys.argv[1:7]
+case = sys.argv[7] if len(sys.argv) > 7 else "both"
 gateway = "http://host.docker.internal:%s" % port
 WANT_MODELS = {"local-qwen", "gpt-6.3-astra"}
 SESSION_MODEL = "local-qwen"
@@ -85,9 +88,16 @@ def finish():
     errf.close()
 
 
+def check_token_hygiene():
+    with open(errfile) as f:
+        if token in f.read():
+            fail("the run token appears in the container's stderr")
+
+
 def bail(msg):
     fail(msg)
     finish()
+    check_token_hygiene()
     sys.exit(1)
 
 
@@ -144,14 +154,15 @@ if not tools_bodies:
 else:
     tools_text = json.dumps([i for b in tools_bodies for i in b.get("input", [])
                              if isinstance(i, dict) and i.get("type") == "additional_tools"])
-    for want in ("image_gen", "web.run"):
-        if want not in tools_text:
-            fail("additional_tools text of the %s request lacks %s" % (TOOLS_MODEL, want))
+    if "web.run" not in tools_text:
+        fail("additional_tools text of the %s request lacks web.run" % TOOLS_MODEL)
+    if case == "both" and "image_gen" not in tools_text:
+        fail("additional_tools text of the %s request lacks image_gen" % TOOLS_MODEL)
+    if case == "search" and "image_gen" in tools_text:
+        fail("additional_tools text of the %s request has image_gen although image generation is off" % TOOLS_MODEL)
 
-with open(errfile) as f:
-    if token in f.read():
-        fail("the run token appears in the container's stderr")
+check_token_hygiene()
 
 if failures:
     sys.exit(1)
-print("OK: model options, session model request, additional_tools, token hygiene")
+print("OK (%s): model options, session model request, additional_tools, token hygiene" % case)

@@ -8,7 +8,9 @@
 // reports an empty selection (reject-catalog); FAKECODEX_FAIL_CATALOG makes
 // it exit 1 and FAKECODEX_FAIL_BUNDLED makes `debug models --bundled` exit 1,
 // as an old Codex does; FAKECODEX_SLEEP_CATALOG delays the catalog load and
-// FAKECODEX_WRITE_ERROR makes config/batchWrite answer a JSON-RPC error.
+// FAKECODEX_WRITE_ERROR makes config/batchWrite answer a JSON-RPC error;
+// FAKECODEX_OVERRIDE_LAYER and FAKECODEX_OVERRIDE_VALUE change the layer type and the
+// effective value of the okOverridden answer a catalog write gets.
 // `--version` prints "codex-cli $FAKECODEX_VERSION"
 // (nothing when unset). FAKECODEX_PIDFILE receives
 // the pid; FAKECODEX_RECORD, when set, gets one JSON line per invocation
@@ -294,8 +296,8 @@ func batchWrite(params map[string]any) (any, any) {
 	if bootstrap := bootstrapCatalog(); status == "ok" && bootstrap != "" && writesKey(edits, "model_catalog_json") {
 		return map[string]any{"status": "okOverridden", "overriddenMetadata": map[string]any{
 			"message":         "Overridden by session flags",
-			"overridingLayer": map[string]any{"name": map[string]any{"type": "sessionFlags"}},
-			"effectiveValue":  bootstrap,
+			"overridingLayer": map[string]any{"name": map[string]any{"type": envOr("FAKECODEX_OVERRIDE_LAYER", "sessionFlags")}},
+			"effectiveValue":  envOr("FAKECODEX_OVERRIDE_VALUE", bootstrap),
 		}}, nil
 	}
 	return map[string]any{"status": status}, nil
@@ -341,4 +343,11 @@ func writesKey(edits []any, key string) bool {
 		}
 	}
 	return false
+}
+
+func envOr(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
 }

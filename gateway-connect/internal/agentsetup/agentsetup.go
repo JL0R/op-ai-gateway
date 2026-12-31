@@ -32,7 +32,8 @@ const (
 	catalogFile = "op-gateway-models.json"
 	configFile  = "config.toml"
 	providerKey = "model_providers.custom-gateway"
-	// providerName is the display name given to the catalog's local models.
+	// providerName is the display name given to the catalog's local models and
+	// the name of the custom-gateway provider table (Codex requires one).
 	providerName = "op-ai-gateway"
 	tokenEnv     = "OP_RUN_TOKEN"
 	// rpcTimeout caps one app-server request; the run's budget bounds the
@@ -294,23 +295,18 @@ func writeConfig(ctx context.Context, c Config, bootstrap string, edits []map[st
 	if err != nil {
 		return err
 	}
-	if result["status"] != "ok" && !bootstrapOverride(result, bootstrap) {
+	if result["status"] != "ok" && !overriddenByBootstrap(result, bootstrap) {
 		return errors.New("the Codex app-server did not accept the configuration edit")
 	}
 	return nil
 }
 
-// bootstrapOverride reports whether result is Codex's "okOverridden" answer
-// caused only by the bootstrap -c model_catalog_json flag of this very
-// process: the file was written, and the flag merely wins for this session.
-func bootstrapOverride(result map[string]any, bootstrap string) bool {
-	if result["status"] != "okOverridden" {
-		return false
-	}
+// overriddenByBootstrap applies codex.BootstrapOverride to a decoded answer.
+func overriddenByBootstrap(result map[string]any, bootstrap string) bool {
 	meta, _ := result["overriddenMetadata"].(map[string]any)
 	layer, _ := meta["overridingLayer"].(map[string]any)
 	name, _ := layer["name"].(map[string]any)
-	return name["type"] == "sessionFlags" && meta["effectiveValue"] == bootstrap
+	return codex.BootstrapOverride(result["status"], name["type"], meta["effectiveValue"], bootstrap)
 }
 
 // userVersion is the version of the main config.toml layer (nil: none).

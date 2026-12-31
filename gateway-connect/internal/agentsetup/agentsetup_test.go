@@ -201,16 +201,30 @@ func TestRunConfigWriteFailureIsTyped(t *testing.T) {
 }
 
 // An okOverridden answer that is not the bootstrap flag winning (managed settings, say) is a
-// refusal; the bootstrap-only one is accepted by every other test here.
+// refusal; the bootstrap-only one is accepted by every other test here. Each condition is tested
+// on its own.
 func TestRunForeignOverrideIsRefused(t *testing.T) {
-	g := newGateway(t, `{"image_generation":true,"web_search":true}`)
-	c, _ := setup(t, g)
-	t.Setenv("FAKECODEX_WRITE_STATUS", "okOverridden")
-	writeFile(t, filepath.Join(c.CodexHome, "config.toml"), "{}")
-	_, err := Run(context.Background(), c)
-	var ce *ConfigError
-	if !errors.As(err, &ce) {
-		t.Fatalf("err %v", err)
+	cases := []struct{ name, status, layer, value string }{
+		{"no metadata", "okOverridden", "", ""},
+		{"session flags, other value", "", "sessionFlags", "/elsewhere/catalog.json"},
+		{"other layer, bootstrap value", "", "mdm", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGateway(t, `{"image_generation":true,"web_search":true}`)
+			c, _ := setup(t, g)
+			if tc.status != "" {
+				t.Setenv("FAKECODEX_WRITE_STATUS", tc.status)
+			}
+			t.Setenv("FAKECODEX_OVERRIDE_LAYER", tc.layer)
+			t.Setenv("FAKECODEX_OVERRIDE_VALUE", tc.value)
+			writeFile(t, filepath.Join(c.CodexHome, "config.toml"), "{}")
+			_, err := Run(context.Background(), c)
+			var ce *ConfigError
+			if !errors.As(err, &ce) {
+				t.Fatalf("err %v", err)
+			}
+		})
 	}
 }
 
