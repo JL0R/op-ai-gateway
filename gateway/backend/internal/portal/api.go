@@ -370,6 +370,7 @@ type API interface {
 	TokenCoversTemplate(context.Context, auth.Token, string) bool
 	AgentTemplateUsable(context.Context, auth.Token, string) (routing.AgentTemplate, error)
 	PrepareAgentStart(context.Context, auth.Token, AgentStartInput) (AgentStartPlan, error)
+	AgentModels(context.Context, auth.Token) []ModelDTO
 	AgentParentUsable(context.Context, routing.AgentSession) (bool, error)
 	AgentSessionMCP(context.Context, routing.AgentSession) bool
 	AgentInstanceEnv(context.Context, routing.AgentSession, string, string, []InstanceAreaDTO) (map[string]string, error)

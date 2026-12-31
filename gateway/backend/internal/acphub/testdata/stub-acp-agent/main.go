@@ -345,13 +345,34 @@ func (a *agent) request(m message) {
 			}
 		}
 		a.record("session_new", map[string]any{"cwd": p.CWD, "mcp_servers": names, "mcp_url": a.mcpURL})
-		a.reply(m.ID, map[string]any{"sessionId": stubSessionID})
+		a.reply(m.ID, map[string]any{"sessionId": stubSessionID, "configOptions": stubConfigOptions()})
+	case "session/set_config_option":
+		var p struct {
+			ConfigID string `json:"configId"`
+			Value    string `json:"value"`
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		a.record("set_config", map[string]any{"config_id": p.ConfigID, "value": p.Value})
+		a.reply(m.ID, map[string]any{"configOptions": stubConfigOptions()})
 	case "session/load":
 		a.record("session_load", map[string]any{"params": m.Params})
 		a.reply(m.ID, map[string]any{})
 	default:
 		a.replyError(m.ID, -32601, "method not found")
 	}
+}
+
+// stubConfigOptions is the one select option the stub offers, "model": the
+// model it calls the gateway with and a second one.
+func stubConfigOptions() []any {
+	model := os.Getenv("STUB_MODEL")
+	return []any{map[string]any{
+		"id": "model", "name": "Model", "type": "select", "currentValue": "stub-default",
+		"options": []any{
+			map[string]any{"value": "stub-default", "name": "stub-default"},
+			map[string]any{"value": model, "name": model},
+		},
+	}}
 }
 
 func (a *agent) chunk(text string) {

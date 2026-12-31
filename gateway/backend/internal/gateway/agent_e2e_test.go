@@ -960,6 +960,7 @@ func TestAgentEndToEnd(t *testing.T) {
 	}
 	startRun("hello stub", map[string]any{
 		"agent_template_id": tpl.ID, "run_as_token_id": "tok_agent_owner", "vault_entry_ids": []string{entry.ID, secretEntry.ID},
+		"model": e2eModel,
 	})
 	waitTurn("echo: hello stub")
 	settings, err := svc.AgentChatSettings(ctx, e2eOwner, chat.ID)
@@ -1033,6 +1034,10 @@ func TestAgentEndToEnd(t *testing.T) {
 		if strings.Contains(raw, secret) {
 			t.Fatal("the stub saw the vault credential")
 		}
+	}
+	// The start's model reached the agent as session/set_config_option.
+	if sets := stubEvents(recs, "set_config"); len(sets) != 1 || sets[0].str("config_id") != "model" || sets[0].str("value") != e2eModel {
+		t.Fatalf("set_config events = %+v, want one model=%s", sets, e2eModel)
 	}
 	if auths := stubEvents(recs, "authenticate"); len(auths) != 1 || auths[0].str("base_url") != ts.URL+"/v1" || auths[0].str("method_id") != "gateway" {
 		t.Fatalf("authenticate = %v", auths)

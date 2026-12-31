@@ -451,8 +451,11 @@ type StartRequest struct {
 	ChatID        string
 	Repo          RepoSpec
 	VaultEntryIDs []string
-	Template      routing.AgentTemplate
-	ContainerID   string
+	// Model is the model the user chose at start; empty takes the template's
+	// default_model (skipped when the agent does not offer it).
+	Model       string
+	Template    routing.AgentTemplate
+	ContainerID string
 }
 
 // Start creates the session row, mints the run token, opens the instance and runs the ACP
@@ -492,6 +495,7 @@ func (h *Hub) Launch(ctx context.Context, req StartRequest) (routing.AgentSessio
 	row.InstanceKey = h.d.InstanceKey(req.ContainerID, req.UserID, row.ID)
 
 	s := newSession(h, tpl, req.ContainerID, row)
+	s.startModelName = req.Model
 	if err := h.reserve(s); err != nil {
 		return routing.AgentSession{}, nil, err
 	}

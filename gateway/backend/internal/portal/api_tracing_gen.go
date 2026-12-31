@@ -305,6 +305,12 @@ func (_d *APIWithTracing) AgentInstanceEnv(ctx context.Context, a1 routing.Agent
 	return _d.API.AgentInstanceEnv(ctx, a1, s1, s2, ia1)
 }
 
+func (_d *APIWithTracing) AgentModels(ctx context.Context, t1 auth.Token) (ma1 []ModelDTO) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentModels")
+	defer span.End()
+	return _d.API.AgentModels(ctx, t1)
+}
+
 func (_d *APIWithTracing) AgentParentUsable(ctx context.Context, a1 routing.AgentSession) (b1 bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentParentUsable")
 	defer span.End()

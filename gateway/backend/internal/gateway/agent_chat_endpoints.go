@@ -41,6 +41,7 @@ const (
 var agentSessionErrRows = slices.Concat([]errRow{
 	{err: portal.ErrAgentParentRequired, status: http.StatusBadRequest, code: "portal.run_as_token_required", msg: "an agent session needs a parent token (run_as_token_id)"},
 	{err: portal.ErrAgentAccessNone, status: http.StatusForbidden, code: "agents.access_none", msg: "the parent token has no access to this agent template"},
+	{err: portal.ErrAgentModelNotAllowed, status: http.StatusBadRequest, code: "agents.model_not_allowed", msg: "the token does not reach this model"},
 	{err: portal.ErrAgentRepoNotAllowed, status: http.StatusBadRequest, code: "agents.repo_not_allowed", msg: "the template does not allow this repository"},
 	{err: portal.ErrAgentSessionNotFound, status: http.StatusNotFound, code: "agents.session_not_found", msg: "agent session not found"},
 	{err: portal.ErrAgentServiceNotSupported, status: http.StatusBadRequest, code: "agents.service_not_supported", msg: "agent sessions belong to a user"},
@@ -143,6 +144,9 @@ func (s *Server) startAgentChatRun(w http.ResponseWriter, r *http.Request, token
 	if req.Settings.RunAsTokenID == "" {
 		req.Settings.RunAsTokenID = stored.RunAsTokenID
 	}
+	if req.Settings.Model == "" {
+		req.Settings.Model = stored.Model
+	}
 	if req.Settings.Repo == nil {
 		req.Settings.Repo = stored.Repo
 	}
@@ -151,7 +155,7 @@ func (s *Server) startAgentChatRun(w http.ResponseWriter, r *http.Request, token
 	}
 	plan, err := s.Portal.PrepareAgentStart(ctx, token, portal.AgentStartInput{
 		TemplateID: req.Settings.AgentTemplateID, Repo: req.Settings.Repo, ParentTokenID: req.Settings.RunAsTokenID,
-		VaultEntryIDs: req.Settings.VaultEntryIDs,
+		VaultEntryIDs: req.Settings.VaultEntryIDs, Model: req.Settings.Model,
 	})
 	if err != nil {
 		writeAgentSessionError(w, err)
@@ -203,7 +207,7 @@ func isStoreNotFound(err error) bool {
 func (s *Server) launchAgentSession(ctx context.Context, token auth.Token, plan portal.AgentStartPlan, chatID, origin string) (routing.AgentSession, func(context.Context) (routing.AgentSession, error), error) {
 	row, wait, err := s.AgentHub.Launch(ctx, acphub.StartRequest{
 		UserID: plan.UserID, TemplateID: plan.Template.ID, ParentTokenID: plan.ParentTokenID, Origin: origin, ChatID: chatID,
-		Repo: acphub.RepoSpec{URL: plan.RepoURL, Ref: plan.RepoRef}, VaultEntryIDs: plan.VaultEntryIDs, Template: plan.Template,
+		Repo: acphub.RepoSpec{URL: plan.RepoURL, Ref: plan.RepoRef}, VaultEntryIDs: plan.VaultEntryIDs, Model: plan.Model, Template: plan.Template,
 	})
 	if err != nil {
 		return routing.AgentSession{}, nil, err
@@ -213,7 +217,7 @@ func (s *Server) launchAgentSession(ctx context.Context, token auth.Token, plan 
 		vault = []string{}
 	}
 	if err := s.Portal.BindAgentChat(ctx, token, chatID, portal.ChatRunSettings{
-		AgentTemplateID: plan.Template.ID, AgentSessionID: row.ID, RunAsTokenID: plan.ParentTokenID,
+		AgentTemplateID: plan.Template.ID, AgentSessionID: row.ID, RunAsTokenID: plan.ParentTokenID, Model: plan.Model,
 		Repo: &portal.AgentRepoInput{URL: plan.RepoURL, Ref: plan.RepoRef}, VaultEntryIDs: &vault,
 	}); err != nil {
 		s.stopAgentSessionAsync(row.ID, routing.AgentEndUserStopped)

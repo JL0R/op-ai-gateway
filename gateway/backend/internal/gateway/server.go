@@ -2675,7 +2675,7 @@ func addReasoningMetadata(item map[string]any, m portal.ModelDTO) {
 // override aliases as ModelsForFlavor, so the rows kept are exactly the names
 // /v1/models lists.
 func openAIModelDTOs(models []portal.ModelDTO) []portal.ModelDTO {
-	return modelDTOsOnFlavor(models, routing.APIFlavorOpenAI)
+	return portal.OpenAIFlavorModels(models)
 }
 
 // anthropicModelDTOs is openAIModelDTOs for the Anthropic Messages flavor: the
@@ -2696,13 +2696,7 @@ func modelDTOsOnFlavor(models []portal.ModelDTO, flavor string) []portal.ModelDT
 
 // filterModelDTOs keeps, in order, the rows keep accepts; the result is non-nil.
 func filterModelDTOs(models []portal.ModelDTO, keep func(portal.ModelDTO) bool) []portal.ModelDTO {
-	out := make([]portal.ModelDTO, 0, len(models))
-	for _, m := range models {
-		if keep(m) {
-			out = append(out, m)
-		}
-	}
-	return out
+	return portal.FilterModels(models, keep)
 }
 
 // handleLMStudioV1Models serves LM Studio's native v2 model listing

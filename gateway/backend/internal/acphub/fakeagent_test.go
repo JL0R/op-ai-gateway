@@ -130,18 +130,20 @@ type recorded struct {
 
 // agentScript configures one fake agent process.
 type agentScript struct {
-	noMCPHTTP     bool
-	noLoad        bool
-	resume        bool
-	refuseLoad    bool
-	refuseAuth    bool
-	badNewResult  bool // session/new answers a result that does not decode
-	badLoadResult bool // session/load answers a result that does not decode
-	replay        int  // session/update notifications sent before answering session/load
-	hangInit      bool // initialize is never answered
-	configOptions string
-	startupFail   string
-	prompt        func(ctx context.Context, a *fakeAgent, req acp.PromptRequest) (any, *acp.RPCError)
+	noMCPHTTP  bool
+	noLoad     bool
+	resume     bool
+	refuseLoad bool
+	// refuseSetConfig makes session/set_config_option fail.
+	refuseSetConfig bool
+	refuseAuth      bool
+	badNewResult    bool // session/new answers a result that does not decode
+	badLoadResult   bool // session/load answers a result that does not decode
+	replay          int  // session/update notifications sent before answering session/load
+	hangInit        bool // initialize is never answered
+	configOptions   string
+	startupFail     string
+	prompt          func(ctx context.Context, a *fakeAgent, req acp.PromptRequest) (any, *acp.RPCError)
 }
 
 // teeConn records every line the hub writes to the agent.
@@ -303,6 +305,9 @@ func (a *fakeAgent) HandleRequest(ctx context.Context, method string, params jso
 		}
 		return struct{}{}, nil
 	case acp.MethodSessionSetConfig:
+		if a.script.refuseSetConfig {
+			return nil, &acp.RPCError{Code: -32602, Message: "model not available"}
+		}
 		return map[string]any{"configOptions": []any{}}, nil
 	case acp.MethodSessionPrompt:
 		var req acp.PromptRequest

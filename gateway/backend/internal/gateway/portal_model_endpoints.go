@@ -33,7 +33,13 @@ func (s *Server) handlePortalModels(w http.ResponseWriter, r *http.Request) {
 	// endpoint refuses: a bearer is not the portal session the header is for.
 	// The refusals are the gate's own, identical for another user's, an unknown and
 	// a disabled token, so the header cannot probe which ids exist.
-	if runAsID := strings.TrimSpace(r.Header.Get(runAsHeaderName)); runAsID != "" {
+	runAsID := strings.TrimSpace(r.Header.Get(runAsHeaderName))
+	agentList := r.URL.Query().Get("agent") == "1"
+	if agentList && runAsID == "" {
+		writeJSON(w, http.StatusBadRequest, apierror.Response("portal.models_agent_requires_run_as", "agent=1 needs a run-as token", ""))
+		return
+	}
+	if runAsID != "" {
 		if manageModelsRequested(r) {
 			writeJSON(w, http.StatusBadRequest, apierror.Response("portal.models_run_as_conflict", "run-as token cannot be combined with manage", ""))
 			return
@@ -45,6 +51,14 @@ func (s *Server) handlePortalModels(w http.ResponseWriter, r *http.Request) {
 		runAs, err := s.Portal.AuthorizeRunAsToken(r.Context(), token, runAsID)
 		if err != nil {
 			writePortalTokenError(w, err)
+			return
+		}
+		if agentList {
+			// The models an agent session started under this token can choose
+			// from, in the same response shape as the full list.
+			resp := portal.ModelsResponse{Data: s.Portal.AgentModels(r.Context(), runAs)}
+			s.injectLoadingOnCounts(r.Context(), runAs, resp.Data, true)
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
 		resp := s.Portal.Models(r.Context(), runAs)

@@ -29,6 +29,9 @@ var (
 	// ErrAgentRepoNotAllowed: the start names a repository the template does
 	// not let the user choose (not editable, or a host outside repo_hosts). 400.
 	ErrAgentRepoNotAllowed = errors.New("agents.repo_not_allowed")
+	// ErrAgentModelNotAllowed: the start names a model the parent token does
+	// not reach (not in AgentModels), e.g. from a stale portal form. 400.
+	ErrAgentModelNotAllowed = errors.New("agents.model_not_allowed")
 	// ErrAgentSessionNotFound: no session the caller may see has this id. 404.
 	ErrAgentSessionNotFound = errors.New("agents.session_not_found")
 )
@@ -70,6 +73,8 @@ type AgentStartInput struct {
 	Repo          *AgentRepoInput
 	ParentTokenID string
 	VaultEntryIDs *[]string
+	// Model is the model to start the agent with; empty takes the template's.
+	Model string
 }
 
 // AgentStartPlan is a checked start: everything the hub needs to start it.
@@ -80,6 +85,7 @@ type AgentStartPlan struct {
 	RepoURL       string
 	RepoRef       string
 	VaultEntryIDs []string
+	Model         string
 }
 
 // PrepareAgentStart checks a session start for principal (spec §3, Start 1):
@@ -111,10 +117,14 @@ func (s *Service) PrepareAgentStart(ctx context.Context, principal auth.Token, i
 	if !ok {
 		return AgentStartPlan{}, ErrAgentNotFound
 	}
-	if err := s.requireParentCoversTemplate(ctx, parentID, principal.UserID, tpl.ID); err != nil {
+	parent, err := s.requireParentCoversTemplate(ctx, parentID, principal.UserID, tpl.ID)
+	if err != nil {
 		return AgentStartPlan{}, err
 	}
-	plan := AgentStartPlan{Template: tpl, UserID: principal.UserID, ParentTokenID: parentID, RepoURL: tpl.RepoURL, RepoRef: tpl.RepoRef}
+	if err := s.requireAgentModel(ctx, parent, in.Model); err != nil {
+		return AgentStartPlan{}, err
+	}
+	plan := AgentStartPlan{Model: in.Model, Template: tpl, UserID: principal.UserID, ParentTokenID: parentID, RepoURL: tpl.RepoURL, RepoRef: tpl.RepoRef}
 	if err := agentStartRepo(&plan, tpl, in.Repo); err != nil {
 		return AgentStartPlan{}, err
 	}
@@ -148,26 +158,26 @@ func agentStartParentID(principal auth.Token, named string) (string, error) {
 // requireParentCoversTemplate checks that the parent token exists, is live and
 // owned by userID, and may start the template; any refusal is
 // ErrAgentAccessNone.
-func (s *Service) requireParentCoversTemplate(ctx context.Context, parentID, userID, templateID string) error {
+func (s *Service) requireParentCoversTemplate(ctx context.Context, parentID, userID, templateID string) (auth.Token, error) {
 	record, err := s.tokens.TokenByID(ctx, parentID)
 	if errors.Is(err, storeerr.ErrNotFound) {
-		return ErrAgentAccessNone
+		return auth.Token{}, ErrAgentAccessNone
 	}
 	if err != nil {
-		return err
+		return auth.Token{}, err
 	}
 	parent, ok := s.liveParentToken(ctx, record, userID)
 	if !ok {
-		return ErrAgentAccessNone
+		return auth.Token{}, ErrAgentAccessNone
 	}
 	_, covers, err := s.usableTemplate(ctx, parent, templateID)
 	if err != nil {
-		return err
+		return auth.Token{}, err
 	}
 	if !covers {
-		return ErrAgentAccessNone
+		return auth.Token{}, ErrAgentAccessNone
 	}
-	return nil
+	return parent, nil
 }
 
 // agentStartVaultEntries is the start's vault selection: the one named at

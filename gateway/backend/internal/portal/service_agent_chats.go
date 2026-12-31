@@ -42,7 +42,7 @@ func (s *Service) AgentChatSettings(ctx context.Context, owner auth.Token, chatI
 func agentChatSettings(in ChatRunSettings) ChatRunSettings {
 	return ChatRunSettings{
 		AgentTemplateID: in.AgentTemplateID, AgentSessionID: in.AgentSessionID, Repo: in.Repo,
-		RunAsTokenID: in.RunAsTokenID, VaultEntryIDs: in.VaultEntryIDs,
+		RunAsTokenID: in.RunAsTokenID, VaultEntryIDs: in.VaultEntryIDs, Model: in.Model,
 	}
 }
 
