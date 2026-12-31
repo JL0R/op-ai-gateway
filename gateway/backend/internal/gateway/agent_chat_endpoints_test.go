@@ -1154,6 +1154,10 @@ func TestAgentChatStartModel(t *testing.T) {
 	x.relay.configs = make(chan acp.SetConfigOptionRequest, 4)
 	x.relay.modelOptions = chatModelOptions
 	chatID := x.newChat(t, x.owner)
+	gwLogs := &syncBuffer{}
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(gwLogs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevLog) })
 
 	// A stale form names a model the token does not reach: refused before any container starts.
 	stale := x.firstSettings()
@@ -1190,15 +1194,19 @@ func TestAgentChatStartModel(t *testing.T) {
 		t.Fatalf("stored model %q, want gw-chat", got)
 	}
 
-	// A new session without settings reuses it.
-	sessID := x.chatSettings(t, chatID).AgentSessionID
-	if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/agents/sessions/"+sessID+"/stop", ""); rec.Code != http.StatusOK {
-		t.Fatalf("stop = %d %s", rec.Code, rec.Body.String())
+	// A new session without settings reuses it while the token still reaches it.
+	newSession := func() {
+		t.Helper()
+		sessID := x.chatSettings(t, chatID).AgentSessionID
+		if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/agents/sessions/"+sessID+"/stop", ""); rec.Code != http.StatusOK {
+			t.Fatalf("stop = %d %s", rec.Code, rec.Body.String())
+		}
+		raw, _ := json.Marshal(map[string]any{"user_message": "again", "new_session": true, "settings": map[string]any{}})
+		if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/chats/"+chatID+"/runs", string(raw)); rec.Code != http.StatusCreated {
+			t.Fatalf("new_session = %d %s", rec.Code, rec.Body.String())
+		}
 	}
-	raw, _ := json.Marshal(map[string]any{"user_message": "again", "new_session": true, "settings": map[string]any{}})
-	if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/chats/"+chatID+"/runs", string(raw)); rec.Code != http.StatusCreated {
-		t.Fatalf("new_session = %d %s", rec.Code, rec.Body.String())
-	}
+	newSession()
 	select {
 	case got := <-x.relay.configs:
 		if string(got.Value) != `"gw-chat"` {
@@ -1206,5 +1214,31 @@ func TestAgentChatStartModel(t *testing.T) {
 		}
 	case <-time.After(agentTestWait):
 		t.Fatal("the new session did not reuse the stored model")
+	}
+	if strings.Contains(gwLogs.String(), "stored model no longer reachable") {
+		t.Fatalf("a reachable stored model was dropped: %s", gwLogs.String())
+	}
+	x.waitTurnDone(t, chatID, "done: again")
+
+	// The token loses the model: the stored one is dropped for the next start (no 400),
+	// logged, and kept in the chat settings.
+	if err := x.srv.Routes.DeleteMapping(context.Background(), "map_agmodela"); err != nil {
+		t.Fatal(err)
+	}
+	newSession()
+	recvPrompt(t, x.relay.prompts)
+	select {
+	case got := <-x.relay.configs:
+		t.Fatalf("an unreachable stored model was set: %+v", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+	logs := gwLogs.String()
+	for _, want := range []string{"agents: stored model no longer reachable; using the agent default", "template_id=" + x.template.ID, "session_id=ags_", "model=gw-chat"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("log lacks %q: %s", want, logs)
+		}
+	}
+	if got := x.chatSettings(t, chatID).Model; got != "gw-chat" {
+		t.Fatalf("stored model %q, want the dropped choice kept", got)
 	}
 }

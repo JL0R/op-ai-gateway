@@ -93,8 +93,9 @@ type AgentStartPlan struct {
 // ErrAgentNotFound), the parent token (a portal session must name one of its
 // own tokens, ErrAgentParentRequired when it names none; a bearer is its own
 // parent), the parent's agent access (ErrAgentAccessNone), the repository and
-// the vault selection, and that agent sessions can be sealed at all
-// (ErrAgentKeyRequired). It reads everything live and writes nothing.
+// the vault selection, the model (a non-empty one must be in AgentModels of
+// the parent, else ErrAgentModelNotAllowed), and that agent sessions can be
+// sealed at all (ErrAgentKeyRequired). It reads everything live and writes nothing.
 func (s *Service) PrepareAgentStart(ctx context.Context, principal auth.Token, in AgentStartInput) (AgentStartPlan, error) {
 	if err := s.RequireAgentsModule(ctx); err != nil {
 		return AgentStartPlan{}, err

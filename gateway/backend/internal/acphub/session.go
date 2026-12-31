@@ -652,7 +652,10 @@ func (s *session) setup(row routing.AgentSession) {
 		return
 	}
 	cfg := res.ConfigOptions
-	if want := s.startModel(cfg); want != "" && hasConfigOption(cfg, configOptModel) {
+	if want := s.startModel(cfg); want != "" && !hasConfigOption(cfg, configOptModel) {
+		s.h.log.Info("agents: model choice ignored; the agent has no model option",
+			"template_id", s.templateID, "session_id", s.id, "model", want)
+	} else if want != "" {
 		val, _ := json.Marshal(want)
 		var setRes struct {
 			ConfigOptions json.RawMessage `json:"configOptions"`

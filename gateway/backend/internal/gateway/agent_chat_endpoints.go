@@ -144,8 +144,17 @@ func (s *Server) startAgentChatRun(w http.ResponseWriter, r *http.Request, token
 	if req.Settings.RunAsTokenID == "" {
 		req.Settings.RunAsTokenID = stored.RunAsTokenID
 	}
-	if req.Settings.Model == "" {
-		req.Settings.Model = stored.Model
+	// A model the request carries is checked by PrepareAgentStart (unreachable:
+	// 400). Without one the chat's stored model is reused, but only while the
+	// parent token still reaches it; otherwise it is dropped for this start, so a
+	// stale choice cannot wedge the chat (the agent default applies).
+	droppedModel := ""
+	if req.Settings.Model == "" && stored.Model != "" {
+		if s.storedModelReachable(ctx, token, req.Settings.RunAsTokenID, stored.Model) {
+			req.Settings.Model = stored.Model
+		} else {
+			droppedModel = stored.Model
+		}
 	}
 	if req.Settings.Repo == nil {
 		req.Settings.Repo = stored.Repo
@@ -161,14 +170,39 @@ func (s *Server) startAgentChatRun(w http.ResponseWriter, r *http.Request, token
 		writeAgentSessionError(w, err)
 		return
 	}
-	row, wait, err := s.launchAgentSession(ctx, token, plan, chatID, routing.AgentOriginPortal)
+	// The dropped choice stays in the chat settings: nothing is lost if the
+	// token reaches the model again, and the next start re-checks it.
+	bindModel := plan.Model
+	if droppedModel != "" {
+		bindModel = droppedModel
+	}
+	row, wait, err := s.launchAgentSession(ctx, token, plan, chatID, routing.AgentOriginPortal, bindModel)
 	if err != nil {
 		writeAgentSessionError(w, err)
 		return
 	}
+	if droppedModel != "" {
+		slog.Info("agents: stored model no longer reachable; using the agent default",
+			"template_id", plan.Template.ID, "session_id", row.ID, "model", droppedModel)
+	}
 	run := s.agentRuns.add(token.UserID, chatID, row.ID)
 	go s.agentFirstTurn(run, wait, blocks)
 	writeJSON(w, http.StatusCreated, startRunResponse{RunID: run.ID, ChatID: chatID, Status: agentRunRunning, Kind: "agent"})
+}
+
+// storedModelReachable reports whether the parent token named by runAsID (a
+// bearer is its own parent) still lists model among its agent models. A parent
+// that cannot be resolved counts as not reaching it: PrepareAgentStart then
+// answers the real refusal.
+func (s *Server) storedModelReachable(ctx context.Context, token auth.Token, runAsID, model string) bool {
+	parent := token
+	if token.ID == "" {
+		var err error
+		if parent, err = s.Portal.AuthorizeRunAsToken(ctx, token, runAsID); err != nil {
+			return false
+		}
+	}
+	return slices.ContainsFunc(s.Portal.AgentModels(ctx, parent), func(m portal.ModelDTO) bool { return m.ID == model })
 }
 
 // boundAgentSession is the hub session an agent chat names, when it belongs to
@@ -204,7 +238,7 @@ func isStoreNotFound(err error) bool {
 
 // launchAgentSession launches the session of plan for chatID and stores its
 // settings in the chat. A chat that cannot take them stops the session again.
-func (s *Server) launchAgentSession(ctx context.Context, token auth.Token, plan portal.AgentStartPlan, chatID, origin string) (routing.AgentSession, func(context.Context) (routing.AgentSession, error), error) {
+func (s *Server) launchAgentSession(ctx context.Context, token auth.Token, plan portal.AgentStartPlan, chatID, origin, bindModel string) (routing.AgentSession, func(context.Context) (routing.AgentSession, error), error) {
 	row, wait, err := s.AgentHub.Launch(ctx, acphub.StartRequest{
 		UserID: plan.UserID, TemplateID: plan.Template.ID, ParentTokenID: plan.ParentTokenID, Origin: origin, ChatID: chatID,
 		Repo: acphub.RepoSpec{URL: plan.RepoURL, Ref: plan.RepoRef}, VaultEntryIDs: plan.VaultEntryIDs, Model: plan.Model, Template: plan.Template,
@@ -217,7 +251,7 @@ func (s *Server) launchAgentSession(ctx context.Context, token auth.Token, plan 
 		vault = []string{}
 	}
 	if err := s.Portal.BindAgentChat(ctx, token, chatID, portal.ChatRunSettings{
-		AgentTemplateID: plan.Template.ID, AgentSessionID: row.ID, RunAsTokenID: plan.ParentTokenID, Model: plan.Model,
+		AgentTemplateID: plan.Template.ID, AgentSessionID: row.ID, RunAsTokenID: plan.ParentTokenID, Model: bindModel,
 		Repo: &portal.AgentRepoInput{URL: plan.RepoURL, Ref: plan.RepoRef}, VaultEntryIDs: &vault,
 	}); err != nil {
 		s.stopAgentSessionAsync(row.ID, routing.AgentEndUserStopped)

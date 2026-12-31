@@ -45,7 +45,7 @@ func TestAgentModelsIsOpenAIFlavorWithoutImageModel(t *testing.T) {
 	}
 }
 
-func TestPrepareAgentStartRejectsUnreachableModel(t *testing.T) {
+func TestRequireAgentModelRejectsUnreachableModel(t *testing.T) {
 	svc := agentModelsWorld(t)
 	ctx := context.Background()
 	parent := auth.Token{UserID: "usr_1"}

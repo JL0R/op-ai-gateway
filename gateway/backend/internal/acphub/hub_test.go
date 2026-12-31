@@ -1338,8 +1338,25 @@ func TestStartModelSelection(t *testing.T) {
 		req.Model = "gpt-x"
 		_, err := f.hub.Start(f.ctx, req)
 		var se *StartError
-		if !errors.As(err, &se) {
-			t.Fatalf("err = %v, want a *StartError", err)
+		if !errors.As(err, &se) || se.EndReason != routing.AgentEndAgentError {
+			t.Fatalf("err = %v, want a *StartError ending agent_error", err)
+		}
+	})
+	t.Run("an explicit model missing from the options is still sent", func(t *testing.T) {
+		got, logs := run(t, "", "not-listed", modelOptions)
+		if got != "not-listed" || strings.Contains(logs, skipLine) {
+			t.Fatalf("set %q, logs %s", got, logs)
+		}
+	})
+	t.Run("an explicit model without a model option is logged as ignored", func(t *testing.T) {
+		got, logs := run(t, "", "gpt-x", `[{"id":"mode","name":"Mode","type":"select","options":[]}]`)
+		if got != "" {
+			t.Fatalf("set %q, want none", got)
+		}
+		for _, want := range []string{"agents: model choice ignored; the agent has no model option", "template_id=", "session_id=ags_", "model=gpt-x"} {
+			if !strings.Contains(logs, want) {
+				t.Fatalf("log lacks %q: %s", want, logs)
+			}
 		}
 	})
 }
