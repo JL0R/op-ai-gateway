@@ -934,3 +934,39 @@ func TestCatalogRejectsMalformedReasoning(t *testing.T) {
 		t.Fatalf("files changed: %v backups %v", got, r.backups())
 	}
 }
+
+func TestBuildCatalogWithEnglishTexts(t *testing.T) {
+	rows := rowsOf(t, `[
+		{"id": "with-ctx", "context_length": 32768, "capabilities": {"vision": true, "image": false},
+		 "reasoning": {"levels": ["medium"], "default": "medium"}},
+		{"id": "no-ctx"}]`)
+	data, warnings, err := BuildCatalogWithTexts(rows, testBundled(t), emptyCatalog(t), "op-ai-gateway", EnglishCatalogTexts)
+	if err != nil {
+		t.Fatalf("BuildCatalogWithTexts: %v", err)
+	}
+	models := bySlug(t, data)
+	withCtx := targetutil.Get(models["with-ctx"], "description").(string)
+	for _, want := range []string{
+		"Model ID: with-ctx",
+		"Local model via op-ai-gateway. Context: 32768 tokens (/v1/models).",
+		"Capabilities: Image input: yes; Image generation: no.",
+	} {
+		if !strings.Contains(withCtx, want) {
+			t.Errorf("description %q lacks %q", withCtx, want)
+		}
+	}
+	noCtx := targetutil.Get(models["no-ctx"], "description").(string)
+	if !strings.HasPrefix(noCtx, "Model ID: no-ctx") || !strings.Contains(noCtx, "Context not reported; provisional limit: 32768 tokens.") {
+		t.Errorf("description %q", noCtx)
+	}
+	if len(warnings) != 1 || warnings[0] != "no-ctx: context_length missing; using 32768 tokens." {
+		t.Errorf("warnings %v", warnings)
+	}
+	levels := targetutil.Get(models["with-ctx"], "supported_reasoning_levels").([]any)
+	if len(levels) != 1 {
+		t.Fatalf("levels %v", levels)
+	}
+	if got := targetutil.Get(levels[0].(*jsonobj.Object), "description"); got != "Medium reasoning effort" {
+		t.Errorf("level description %v", got)
+	}
+}
