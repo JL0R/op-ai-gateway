@@ -3,6 +3,7 @@ package ociimage
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"testing"
 )
 
@@ -16,6 +17,7 @@ func TestNormalizePlatform(t *testing.T) {
 		{Platform{"linux", "arm64", "v8"}, Platform{"linux", "arm64", ""}, true},
 		{Platform{"linux", "arm64", ""}, Platform{"linux", "arm64", ""}, true},
 		{Platform{"linux", "arm", "v7"}, Platform{}, false},
+		{Platform{"linux", "amd64", "v2"}, Platform{}, false},
 		{Platform{"windows", "amd64", ""}, Platform{}, false},
 		{Platform{"unknown", "unknown", ""}, Platform{}, false},
 	}
@@ -62,5 +64,27 @@ func TestBytesAndError(t *testing.T) {
 	}
 	if (&ImageError{Code: CodeNoPlatform}).Error() != "image.no_platform" {
 		t.Fatal("error text")
+	}
+}
+
+func TestCanonicalIndexEmptyIsAnArray(t *testing.T) {
+	raw, _ := CanonicalIndex(nil)
+	if !strings.Contains(string(raw), `"manifests":[]`) {
+		t.Fatalf("raw = %s", raw)
+	}
+	raw, _ = CanonicalIndex([]PlatformImage{})
+	if !strings.Contains(string(raw), `"manifests":[]`) {
+		t.Fatalf("raw = %s", raw)
+	}
+}
+
+func TestCanonicalIndexNormalisesArm64Variant(t *testing.T) {
+	mk := func(variant string) PlatformImage {
+		return PlatformImage{Platform: Platform{"linux", "arm64", variant}, Manifest: Descriptor{MediaType: "m", Digest: "sha256:bb", Size: 1}}
+	}
+	a, da := CanonicalIndex([]PlatformImage{mk("v8")})
+	b, db := CanonicalIndex([]PlatformImage{mk("")})
+	if string(a) != string(b) || da != db {
+		t.Fatalf("v8 and empty variant differ:\n%s\n%s", a, b)
 	}
 }

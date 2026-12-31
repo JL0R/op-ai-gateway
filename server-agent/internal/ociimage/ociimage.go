@@ -127,10 +127,17 @@ func marshal(v any) []byte {
 }
 
 // CanonicalIndex serialises the platforms as an OCI index, sorted by platform
-// string, and returns the bytes with their sha256 digest. It is byte-stable.
+// string, and returns the bytes with their sha256 digest. It normalises each
+// platform itself, so one image has one digest whatever the caller passed,
+// and it is byte-stable.
 func CanonicalIndex(ps []PlatformImage) ([]byte, string) {
 	sorted := slices.Clone(ps)
-	slices.SortFunc(sorted, func(a, b PlatformImage) int {
+	for i := range sorted {
+		if n, ok := NormalizePlatform(sorted[i].Platform); ok {
+			sorted[i].Platform = n
+		}
+	}
+	slices.SortStableFunc(sorted, func(a, b PlatformImage) int {
 		return strings.Compare(a.Platform.String(), b.Platform.String())
 	})
 	doc := indexDoc{SchemaVersion: 2, MediaType: ocipull.MediaTypeOCIIndex, Manifests: make([]Descriptor, 0, len(sorted))}
