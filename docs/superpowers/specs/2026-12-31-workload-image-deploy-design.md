@@ -586,6 +586,8 @@ The server names in the sketch are placeholders. Every string exists in German a
 
 ## 6. Phases
 
+All five phases ship in **one pull request** (user decision after approval); the phases order the work.
+
 Each phase is shippable, with docs, ADRs and tests, and gated by the feature flag where agents
 are involved. The phased plan details tasks per phase.
 

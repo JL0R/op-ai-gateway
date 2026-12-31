@@ -12,9 +12,10 @@ step visible.
   storage agent stores an `image` package as a canonical layout below its binaries root.
 - The gateway records the image metadata on `storage_packages`, serves a Workload images
   catalog, and later drives copies, switches and monitoring.
-- One PR per phase. This plan details Phase 1; Phases 2–5 are outlined with their interfaces
-  and get their own detailed task list at the start of each phase, against the code as it is
-  then.
+- **All five phases ship in one pull request** from this branch, `feat/591-workload-image-deploy`
+  (the user's decision). The phases are worked in order. This plan details Phase 1; Phases 2–5
+  are outlined with their interfaces, and each gets its detailed task list in this file right
+  before it starts, against the code as the earlier phases left it.
 
 **Tech Stack:** Go 1.26 (gateway backend module `op-ai-gateway`, ServerAgent module
 `op-ai-server-agent`), React/TypeScript/Vite portal (vitest), SQLite/Postgres via the shared
@@ -36,7 +37,9 @@ section numbers below refer to it.
   - It is gated by a named feature flag. An agent without the flag is sent nothing new, and
     the wire stays byte-identical.
   - One `const Version` bump per branch in `server-agent/internal/agent/agent.go`, MINOR when
-    `agent.Features` grows. Phase 1 makes it `0.43.0`.
+    `agent.Features` grows. This branch makes it `0.43.0` once (Task 3); every flag the
+    branch adds (`storage_images`, `workload_images`, `workload_image_apply_when_idle`) has
+    `Since: "0.43.0"`. There is no second bump.
 - **Platforms accepted** for images: `linux/amd64` and `linux/arm64`. An arm64 variant `""` or
   `v8` is normalised to `""`.
 - **Image name:** `^[a-z0-9][a-z0-9._-]{0,62}$`, and it must be a valid storage segment.
@@ -46,7 +49,7 @@ section numbers below refer to it.
   Repo text is English, with no LAN host names and no AI attribution in commits.
 - **Migration** `172` (171 is the highest; 170 is skipped). ADRs start at **ADR-198**. Re-check
   both against `origin/main` before the PR.
-- **Before each PR:**
+- **Before the PR** (and as a checkpoint at the end of each phase):
   - `make lint` (golangci-lint `fmt --diff` + `run` on every Go module);
   - `make test-go`;
   - `cd gateway/frontend && npm test && npm run build && npm run lint && npm run format:check`;
@@ -54,7 +57,7 @@ section numbers below refer to it.
   - the Postgres leg of store tests with a DSN as CI provisions it;
   - `make sonar-gate` + `make sonar-findings && make sonar-branch-findings` (advisory;
     branch-attributed findings are acted on).
-- **Last step before each PR:** fold everything durable into `docs/architecture/`, then remove
+- **Last step before the PR:** fold everything durable into `docs/architecture/`, then remove
   `docs/superpowers/` and `docs/implementation-status.md` from the branch, and verify with
   `git diff --name-only origin/main...HEAD`.
 
@@ -81,19 +84,18 @@ section numbers below refer to it.
 
 ---
 
-## Phases (one PR each)
+## Phases (all in one PR)
 
-| Phase | Branch | Content (spec §) | Agent flag / version |
-|---|---|---|---|
-| **1** | `feat/591-workload-image-deploy` (this one) | Storage kind `image`, OCI archive upload, canonical layout, catalog metadata, retention, the read-only Workload images catalog (§5.4, §5.5 without hints, §5.11 catalog rows) | `storage_images`, 0.43.0 |
-| 2 | `feat/591-image-rollout` | Copies to workload servers and the local import: the image copy target with pre-checks and the allowlist verdict, the `OnInstalled` hook, the `wlrt/images` store (Docker load in both image stores with the identity check and the persisted index; the VM disk source with the rootfs prepared ahead), reserved-host handling at start and in collection, `held_images`, the VM collector change, the image state in the sample, the rollout preview and the matrix (§5.6, §5.7, §5.10 predicted refusals) | `workload_images`, next MINOR |
-| 3 | `feat/591-image-switch` | Switch records, preview and apply, queued switch, rollback, `image_auto_update`, the agent-side `apply: when_idle`, the gateway-side idle switch for agent definitions, auto-rollback, the catalog picker, "move to the catalog image", the "new version" hints, the defaults for new agent templates (§5.5 moving onto the catalog, §5.8) | `workload_image_apply_when_idle`, next MINOR |
-| 4 | `feat/591-reference-image-build` | The `agent-builder` stage, the `op-image-pack` packer with the descriptor, `/agents/images/manifest.json`, the CI drift and reproducibility tests, the `agent-image` job on the packed image, the gateway manifest poller, the per-storage-server "workload images" toggle with its default, automatic import and pre-copy (§5.3, §5.4 servers, §5.9) | none on the agent (packer only) |
-| 5 | `feat/591-image-monitoring` | Drift with self-heal, stall detection, the problems endpoint and badge, the problems panel, and a review of logs and spans across all steps (§5.10) | none expected |
+| Phase | Content (spec §) | Agent flag / version |
+|---|---|---|
+| **1** | Storage kind `image`, OCI archive upload, canonical layout, catalog metadata, retention, the read-only Workload images catalog (§5.4, §5.5 without hints, §5.11 catalog rows) | `storage_images`, bump to 0.43.0 |
+| 2 | Copies to workload servers and the local import: the image copy target with pre-checks and the allowlist verdict, the `OnInstalled` hook, the `wlrt/images` store (Docker load in both image stores with the identity check and the persisted index; the VM disk source with the rootfs prepared ahead), reserved-host handling at start and in collection, `held_images`, the VM collector change, the image state in the sample, the rollout preview and the matrix (§5.6, §5.7, §5.10 predicted refusals) | `workload_images` (0.43.0) |
+| 3 | Switch records, preview and apply, queued switch, rollback, `image_auto_update`, the agent-side `apply: when_idle`, the gateway-side idle switch for agent definitions, auto-rollback, the catalog picker, "move to the catalog image", the "new version" hints, the defaults for new agent templates (§5.5 moving onto the catalog, §5.8) | `workload_image_apply_when_idle` (0.43.0) |
+| 4 | The `agent-builder` stage, the `op-image-pack` packer with the descriptor, `/agents/images/manifest.json`, the CI drift and reproducibility tests, the `agent-image` job on the packed image, the gateway manifest poller, the per-storage-server "workload images" toggle with its default, automatic import and pre-copy (§5.3, §5.4 servers, §5.9) | none on the agent (packer only) |
+| 5 | Drift with self-heal, stall detection, the problems endpoint and badge, the problems panel, and a review of logs and spans across all steps (§5.10) | none expected |
 
 The packer (Phase 4) reuses `internal/ociimage` from Phase 1, so its canonical index matches
-the storage's byte for byte. Phase 4 may start once Phase 1 is merged, in parallel with Phases
-2–3.
+the storage's byte for byte.
 
 ### Interfaces later phases rely on (produced in Phase 1)
 
@@ -735,37 +737,21 @@ the storage's byte for byte. Phase 4 may start once Phase 1 is merged, in parall
 - [ ] **Step 3: Commit.**
   `git commit -m "docs: workload images chapter, ADR-198 and references"`
 
-### Task 9: Phase 1 verification and PR
+### Task 9: Phase 1 checkpoint
 
-- [ ] **Step 1: Run the checks.** Run `make lint`, `make test-go`, the frontend suite
-  (`npm test && npm run build && npm run lint && npm run format:check`), the archtest, and the
-  Postgres store leg. Expected: all green. Record any known flake by name; see the memory index.
-- [ ] **Step 2: Run the Sonar gate** in the background: `make sonar-gate`, then `make
-  sonar-findings && make sonar-branch-findings`. Act on the branch-attributed findings.
-- [ ] **Step 3: Run a live check on the Mac with Docker Desktop.**
-  1. Build a tiny image (`docker buildx build --output type=oci,dest=/tmp/t.tar` from a
-     two-line Dockerfile).
-  2. Run a memory-mode dev gateway and a local storage agent.
-  3. Upload through the portal, then confirm the catalog entry, the duplicate refusal on a
-     second upload, and retention with retention 1.
-  4. Record the result in the PR body.
-- [ ] **Step 4: Merge `origin/main` and re-check the numbers.** Re-check the ADR and migration
-  numbers, and the agent version against `origin/main`.
-- [ ] **Step 5: Fold the durable content into `docs/architecture/`.** Then `git rm -r
-  docs/superpowers docs/implementation-status.md`, and confirm
-  `git diff --name-only origin/main...HEAD` lists neither.
-  - **Keep them first:** before deleting, copy the spec and this plan to the shared notes
-    folder of this session family, so Phases 2–5 can restore them on their branches.
-- [ ] **Step 6: Push and open the PR.** Push over SSH and open the PR. The squash-merge
-  description needs a substantive commit body. Turn on Auto-fix for the PR.
+- [ ] **Step 1: Run the checks.** Run `make lint`, `make test-go`, the frontend suite (`npm test
+  && npm run build && npm run lint && npm run format:check`), the archtest, and the Postgres
+  store leg. Expected: all green.
+- [ ] **Step 2: Update `docs/implementation-status.md`.** Phase 1 is done, and the next step is
+  the Phase 2 task list. Commit.
+- [ ] **Step 3: Write Phase 2's detailed tasks into this file** before Phase 2 starts.
 
 ---
 
-## Phases 2–5: outline (detailed at the start of each phase)
+## Phases 2–5: outline (detailed right before each phase starts)
 
-Each phase starts from `origin/main` with the previous phase merged. It restores the spec and
-this plan from the notes folder, writes its detailed task list into this file, and follows the
-same verification and PR steps as Task 9.
+Each phase ends with a checkpoint like Task 9, and its docs go into the same chapter and ADR
+series.
 
 **Phase 2: rollout (spec §5.6, §5.7)**
 
@@ -804,3 +790,26 @@ same verification and PR steps as Task 9.
 | Gateway | `GET /api/portal/workload-images/problems` (build error, import failure, no image storage server, copy or import failure, stall, drift beyond retries, auto-rollback, long waits, predicted refusals) |
 | Portal | The attention badge on the nav entry; the problems panel with remedy and actions; the docs table of codes and remedies |
 | All | A review that every state change logs one structured line with stable fields and that each rollout step has a span |
+
+## Final task: verification and the one pull request
+
+- [ ] **Step 1: Review the whole branch.** A whole-branch review runs on the most capable
+  reviewer.
+- [ ] **Step 2: Run the full checks** of the Global Constraints "Before the PR". Run the Sonar
+  gate in the background and act on the branch-attributed findings.
+- [ ] **Step 3: Run the live checks on the Mac with Docker Desktop and the local VM if
+  available.**
+  - A tiny `docker buildx --output type=oci` upload.
+  - The reference build from `agent-builder`.
+  - Automatic import, pre-copy, load into Docker Desktop, a one-click switch, rollback and
+    auto-switch when idle.
+  - Drift by `docker image rm`, then self-heal.
+  - Record what ran and what did not (real Linux Docker 20.10/29 hosts, KVM VM hosts) in the PR
+    body and as follow-up hardware checks.
+- [ ] **Step 4: Merge `origin/main` and re-check the numbers.** Re-check the ADR numbers, the
+  migration numbers and `Version` against it.
+- [ ] **Step 5: Fold the durable content into `docs/architecture/`.** Then `git rm -r
+  docs/superpowers docs/implementation-status.md`, and verify with `git diff --name-only
+  origin/main...HEAD`.
+- [ ] **Step 6: Push and open the PR.** Push over SSH and open the PR. The squash-merge
+  description needs a substantive commit body. Turn on Auto-fix.
