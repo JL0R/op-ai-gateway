@@ -13,7 +13,7 @@ import (
 )
 
 const storagePackageColumns = `id, server_id, kind, category, name, version, archive_format, source, hf_repo, hf_revision,
-	state, error, entries_json, created_by, size_bytes, unpacked_bytes, descriptor_json, platform, variant, shared, gh_repo, gh_tag, gh_published_at, exclude_from_cleanup, created_at, updated_at`
+	state, error, entries_json, created_by, size_bytes, unpacked_bytes, descriptor_json, platform, variant, shared, gh_repo, gh_tag, gh_published_at, exclude_from_cleanup, created_at, updated_at, image_json`
 
 func scanStoragePackage(row interface{ Scan(...any) error }) (routing.StoragePackage, error) {
 	var p routing.StoragePackage
@@ -21,7 +21,7 @@ func scanStoragePackage(row interface{ Scan(...any) error }) (routing.StoragePac
 	if err := row.Scan(&p.ID, &p.ServerID, &p.Kind, &p.Category, &p.Name, &p.Version, &p.ArchiveFormat, &p.Source,
 		&p.HFRepo, &p.HFRevision, &p.State, &p.Error, &p.EntriesJSON, &p.CreatedBy, &p.SizeBytes, &p.UnpackedBytes,
 		&p.DescriptorJSON, &p.Platform, &p.Variant, &p.Shared, &p.GHRepo, &p.GHTag, &published, &p.ExcludeFromCleanup,
-		&p.CreatedAt, &p.UpdatedAt); err != nil {
+		&p.CreatedAt, &p.UpdatedAt, &p.ImageJSON); err != nil {
 		return routing.StoragePackage{}, err
 	}
 	p.CreatedAt, p.UpdatedAt = p.CreatedAt.UTC(), p.UpdatedAt.UTC()
@@ -51,10 +51,10 @@ func (s *SQLStore) CreateStoragePackage(ctx context.Context, p routing.StoragePa
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := s.execOn(ctx, tx, `insert into storage_packages (`+storagePackageColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.ServerID, p.Kind, p.Category, p.Name, p.Version, p.ArchiveFormat, p.Source, p.HFRepo, p.HFRevision,
 		p.State, p.Error, p.EntriesJSON, p.CreatedBy, p.SizeBytes, p.UnpackedBytes, p.DescriptorJSON, p.Platform, p.Variant, boolInt(p.Shared),
-		p.GHRepo, p.GHTag, utcTimePtr(p.GHPublishedAt), boolInt(p.ExcludeFromCleanup), p.CreatedAt, p.UpdatedAt); err != nil {
+		p.GHRepo, p.GHTag, utcTimePtr(p.GHPublishedAt), boolInt(p.ExcludeFromCleanup), p.CreatedAt, p.UpdatedAt, p.ImageJSON); err != nil {
 		if s.dl.isUniqueViolation(err) {
 			return routing.ErrStoragePackageExists
 		}
@@ -176,8 +176,8 @@ func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, c rout
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := s.execOn(ctx, tx, `update storage_packages set state = ?, error = '', entries_json = ?, size_bytes = ?,
-		unpacked_bytes = ?, descriptor_json = ?, platform = ?, updated_at = ? where id = ?`,
-		routing.StoragePackageReady, c.EntriesJSON, c.SizeBytes, c.UnpackedBytes, c.DescriptorJSON, c.Platform, time.Now().UTC(), id)
+		unpacked_bytes = ?, descriptor_json = ?, platform = ?, image_json = ?, updated_at = ? where id = ?`,
+		routing.StoragePackageReady, c.EntriesJSON, c.SizeBytes, c.UnpackedBytes, c.DescriptorJSON, c.Platform, c.ImageJSON, time.Now().UTC(), id)
 	if err != nil {
 		if s.dl.isUniqueViolation(err) {
 			// The reported platform made the package's key equal to another's.

@@ -17,9 +17,14 @@ import (
 const (
 	StorageKindBinary = "binary"
 	StorageKindModel  = "model"
+	// StorageKindImage is a workload container image stored as a verified
+	// OCI layout (see StorageImageMeta).
+	StorageKindImage = "image"
 
 	StorageArchiveZip   = "zip"
 	StorageArchiveTarGz = "tar.gz"
+	// StorageArchiveOCI is the archive format of an image package.
+	StorageArchiveOCI = "oci"
 
 	StorageSourceUpload      = "upload"
 	StorageSourceHuggingFace = "huggingface"
@@ -175,6 +180,9 @@ type StoragePackage struct {
 	// its platform key. Both are empty for a legacy package.
 	DescriptorJSON, Platform string
 	Variant                  string
+	// ImageJSON is the StorageImageMeta of an image package as JSON; empty for
+	// every other kind.
+	ImageJSON string
 	// Shared marks an explicit shared package (a runtime library or a model's
 	// projector) other packages depend on. Deps are the ids of the shared
 	// packages this one depends on, sorted; only SetStoragePackageDeps writes them.
@@ -281,6 +289,8 @@ type StoragePackageContent struct {
 	Files                    []StoragePackageFile
 	EntriesJSON              string
 	DescriptorJSON, Platform string
+	// ImageJSON is the StorageImageMeta of an image package (empty otherwise).
+	ImageJSON                string
 	SizeBytes, UnpackedBytes int64
 }
 

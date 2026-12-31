@@ -8,6 +8,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/routing"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -791,6 +792,38 @@ func TestStoragePackageExcludedRoundTrip(t *testing.T) {
 		}
 		if err := s.SetStoragePackageExcluded(ctx, "pkg_nope", true); !errors.Is(err, routing.ErrStoragePackageNotFound) {
 			t.Fatalf("unknown package = %v", err)
+		}
+	})
+}
+
+func TestConformanceStorageImagePackage(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		pkg := storageTestPackage("pkg_img", "srv_a", now)
+		pkg.Kind, pkg.Category, pkg.Name, pkg.Version = routing.StorageKindImage, "", "agent-codex", "1.0.0"
+		pkg.ArchiveFormat = routing.StorageArchiveOCI
+		if err := s.CreateStoragePackage(ctx, pkg); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		meta := `{"index_digest":"sha256:` + strings.Repeat("ab", 32) + `","index_size":10,"platforms":[],"origin":"upload"}`
+		if err := s.SetStoragePackageReady(ctx, "pkg_img", routing.StoragePackageContent{
+			Files:     []routing.StoragePackageFile{{RelPath: "index.json", Size: 1, SHA256: "x"}},
+			SizeBytes: 1, UnpackedBytes: 1, ImageJSON: meta,
+		}); err != nil {
+			t.Fatalf("ready: %v", err)
+		}
+		got, err := s.StoragePackage(ctx, "pkg_img")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ImageJSON != meta || got.Kind != routing.StorageKindImage || got.ArchiveFormat != routing.StorageArchiveOCI {
+			t.Fatalf("package = kind %q format %q image %q", got.Kind, got.ArchiveFormat, got.ImageJSON)
+		}
+		list, err := s.StoragePackagesByServer(ctx, "srv_a")
+		if err != nil || len(list) != 1 || list[0].ImageJSON != meta {
+			t.Fatalf("by server = %+v, %v", list, err)
 		}
 	})
 }
