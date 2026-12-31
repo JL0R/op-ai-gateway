@@ -7012,6 +7012,9 @@ const de = {
   agentTemplateTaskWaitHelp: 'So lange wartet eine Aufgabe auf eine Freigabe.',
   agentTemplateBindAddressLabel: 'Laufzeit-Token an die Adresse der Instanz binden',
   agentTemplateBindAddressHelp: 'Das Token gilt nur von der Adresse der Instanz aus.',
+  agentTemplateCatalogAllowHttpLabel: 'Modellkatalog auch über HTTP abrufen',
+  agentTemplateCatalogAllowHttpHelp:
+    'Nur für Gateways ohne HTTPS. Eine HTTPS-Adresse wird immer per HTTPS abgefragt.',
   agentTemplateInitialModeLabel: 'Start-Modus',
   agentTemplateInitialModeHelp: 'Wird als INITIAL_AGENT_MODE übergeben (Standard: agent).',
   agentTemplateDefaultModelLabel: 'Standardmodell',
@@ -13808,6 +13811,9 @@ const en: PortalMessages = {
   agentTemplateTaskWaitHelp: 'How long a task waits for a permission.',
   agentTemplateBindAddressLabel: 'Bind the run token to the instance address',
   agentTemplateBindAddressHelp: "The token is valid only from the instance's address.",
+  agentTemplateCatalogAllowHttpLabel: 'Fetch the model catalog over plain HTTP too',
+  agentTemplateCatalogAllowHttpHelp:
+    'Only for gateways without HTTPS. An HTTPS address is always queried over HTTPS.',
   agentTemplateInitialModeLabel: 'Initial mode',
   agentTemplateInitialModeHelp: 'Passed as INITIAL_AGENT_MODE (default: agent).',
   agentTemplateDefaultModelLabel: 'Default model',

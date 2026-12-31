@@ -108,21 +108,25 @@ const (
 // (agent_templates). OwnerUserID is nil for an operator template and the
 // creator for a personal one. RepoHosts are exact host names.
 type AgentTemplate struct {
-	ID                        string
-	Slug                      string
-	Name                      string
-	Description               string
-	ContainerID               string
-	OwnerUserID               *string
-	RepoURL                   string
-	RepoRef                   string
-	RepoUserEditable          bool
-	RepoHosts                 []string
-	MaxSessions               int
-	IdleTimeoutSeconds        int
-	MaxSessionSeconds         int
-	Approval                  string
-	BindRunTokenAddress       bool
+	ID                  string
+	Slug                string
+	Name                string
+	Description         string
+	ContainerID         string
+	OwnerUserID         *string
+	RepoURL             string
+	RepoRef             string
+	RepoUserEditable    bool
+	RepoHosts           []string
+	MaxSessions         int
+	IdleTimeoutSeconds  int
+	MaxSessionSeconds   int
+	Approval            string
+	BindRunTokenAddress bool
+	// CatalogAllowHTTP lets the container fetch the gateway model catalog over
+	// plain http from a non-loopback host (OP_CATALOG_ALLOW_HTTP=1); an https
+	// gateway address is never downgraded.
+	CatalogAllowHTTP          bool
 	ApprovalWaitSeconds       int
 	TaskPermissionWaitSeconds int
 	InitialMode               string

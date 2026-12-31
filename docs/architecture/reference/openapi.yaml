@@ -7458,7 +7458,7 @@ paths:
       tags: [portal]
       summary: Create an agent template
       description: >
-        Creates an agent container definition and its template (personal: true needs the own-agents right and a server with user_agents_allowed, else 403 agents.own_not_allowed). 400 agents.slug_invalid, agents.repo_url_invalid, agents.repo_hosts_invalid, agents.max_sessions_invalid, agents.timeout_invalid, agents.approval_invalid, agents.field_invalid, agents.sync_invalid, container.agent_mode_invalid and the container validation codes; 409 agents.slug_taken (the slug sessions is reserved). The body also carries sync_mode (auto, live, interval or start_end; empty is auto), sync_interval_seconds (5 to 86400; 0 is 30), workspace_uid and workspace_gid (null is 1000) and state_dir (empty is none, else an absolute container path); a value outside these is 400 agents.sync_invalid. It may carry isolation (container or vm, as for a container definition; 400 container.isolation_invalid); the template DTO answers isolation and effective_isolation. Answers 201 with the template DTO.
+        Creates an agent container definition and its template (personal: true needs the own-agents right and a server with user_agents_allowed, else 403 agents.own_not_allowed). 400 agents.slug_invalid, agents.repo_url_invalid, agents.repo_hosts_invalid, agents.max_sessions_invalid, agents.timeout_invalid, agents.approval_invalid, agents.field_invalid, agents.sync_invalid, container.agent_mode_invalid and the container validation codes; 409 agents.slug_taken (the slug sessions is reserved). The body also carries sync_mode (auto, live, interval or start_end; empty is auto), sync_interval_seconds (5 to 86400; 0 is 30), workspace_uid and workspace_gid (null is 1000) and state_dir (empty is none, else an absolute container path); a value outside these is 400 agents.sync_invalid. It also carries catalog_allow_http (default false): when true the agent container gets OP_CATALOG_ALLOW_HTTP=1 and may fetch the model catalog over plain http from a non-loopback gateway; an https address is always queried over https. It may carry isolation (container or vm, as for a container definition; 400 container.isolation_invalid); the template DTO answers isolation and effective_isolation. Answers 201 with the template DTO.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -7483,7 +7483,7 @@ paths:
       tags: [portal]
       summary: Update an agent template
       description: >
-        Only the keys sent change. Same validation as create, including the sync_mode, sync_interval_seconds, workspace_uid, workspace_gid and state_dir fields (400 agents.sync_invalid).
+        Only the keys sent change. Same validation as create, including the sync_mode, sync_interval_seconds, workspace_uid, workspace_gid and state_dir fields (400 agents.sync_invalid) and catalog_allow_http.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:

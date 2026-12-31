@@ -41,6 +41,9 @@ const (
 	EnvGitRef           = "OP_GIT_REF"
 	EnvSessionID        = "OP_SESSION_ID"
 	EnvInitialAgentMode = "INITIAL_AGENT_MODE"
+	// EnvCatalogAllowHTTP is "1" when the template lets the container fetch
+	// the model catalog over plain http (catalog_allow_http); unset otherwise.
+	EnvCatalogAllowHTTP = "OP_CATALOG_ALLOW_HTTP"
 	// EnvWorkspaceDir is where the instance sees its live-synced areas
 	// (AgentWorkspaceDir), set only when it gets areas.
 	EnvWorkspaceDir = "OP_WORKSPACE_DIR"
@@ -307,7 +310,7 @@ func (s *Service) AgentSessionMCP(ctx context.Context, sess routing.AgentSession
 // repository) and OP_GIT_REF when the session has a repository,
 // OP_WORKSPACE_DIR=/workspace when the instance gets areas (see
 // AgentSessionAreas) and, with a repository and a writable owner all root,
-// OP_REPO_DIR, OP_WORKTREE_DIR and OP_BRANCH (agentRepoEnv), INITIAL_AGENT_MODE, and CODEX_CONFIG (only when the parent token has MCP access): the
+// OP_REPO_DIR, OP_WORKTREE_DIR and OP_BRANCH (agentRepoEnv), INITIAL_AGENT_MODE, OP_CATALOG_ALLOW_HTTP=1 (only when the template sets catalog_allow_http), and CODEX_CONFIG (only when the parent token has MCP access): the
 // gateway MCP server with its tool timeout, merged into a CODEX_CONFIG object a released
 // entry set (mergeGatewayMCPConfig). publicBase is the gateway URL agents reach it by (the
 // gateway hands the origin of its public URL, without the portal path). The values travel to
@@ -344,6 +347,11 @@ func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSessio
 		mode = defaultAgentInitialMode
 	}
 	env[EnvInitialAgentMode] = mode
+	if tpl.CatalogAllowHTTP {
+		env[EnvCatalogAllowHTTP] = "1"
+	} else {
+		delete(env, EnvCatalogAllowHTTP)
+	}
 	if s.AgentSessionMCP(ctx, sess) {
 		env[EnvCodexConfig] = mergeGatewayMCPConfig(env[EnvCodexConfig], base+"/mcp")
 	}

@@ -224,6 +224,7 @@ export function AgentTemplateEditor({
   const [maxSeconds, setMaxSeconds] = useState(String(template?.max_session_seconds ?? 86400));
   const [approval, setApproval] = useState<AgentApproval>(template?.approval ?? 'agent');
   const [bindAddress, setBindAddress] = useState(template?.bind_run_token_address ?? true);
+  const [catalogAllowHttp, setCatalogAllowHttp] = useState(template?.catalog_allow_http ?? false);
   const [approvalWait, setApprovalWait] = useState(String(template?.approval_wait_seconds ?? 3300));
   const [taskWait, setTaskWait] = useState(String(template?.task_permission_wait_seconds ?? 600));
   const [initialMode, setInitialMode] = useState(template?.initial_mode ?? 'agent');
@@ -312,6 +313,7 @@ export function AgentTemplateEditor({
       max_session_seconds: Number(maxSeconds),
       approval,
       bind_run_token_address: bindAddress,
+      catalog_allow_http: catalogAllowHttp,
       approval_wait_seconds: Number(approvalWait),
       task_permission_wait_seconds: Number(taskWait),
       initial_mode: initialMode.trim(),
@@ -657,6 +659,16 @@ export function AgentTemplateEditor({
         label={t.agentTemplateBindAddressLabel}
       />
       <FormHelperText sx={{ mt: -1.5 }}>{t.agentTemplateBindAddressHelp}</FormHelperText>
+      <FormControlLabel
+        control={
+          <Checkbox
+            checked={catalogAllowHttp}
+            onChange={(e) => setCatalogAllowHttp(e.target.checked)}
+          />
+        }
+        label={t.agentTemplateCatalogAllowHttpLabel}
+      />
+      <FormHelperText sx={{ mt: -1.5 }}>{t.agentTemplateCatalogAllowHttpHelp}</FormHelperText>
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
         <Field
           id="agent-initial-mode"

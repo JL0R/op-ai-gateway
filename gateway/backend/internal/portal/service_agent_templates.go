@@ -87,23 +87,26 @@ var (
 // (nil) and RegistryAuth (nil) keep the stored value; every other field
 // replaces it, with the same defaults for a zero number as on create.
 type AgentTemplateInput struct {
-	Slug                      string   `json:"slug"`
-	Personal                  bool     `json:"personal"`
-	Name                      string   `json:"name"`
-	Description               string   `json:"description"`
-	RepoURL                   string   `json:"repo_url"`
-	RepoRef                   string   `json:"repo_ref"`
-	RepoUserEditable          *bool    `json:"repo_user_editable"`
-	RepoHosts                 []string `json:"repo_hosts"`
-	MaxSessions               int      `json:"max_sessions"`
-	IdleTimeoutSeconds        int      `json:"idle_timeout_seconds"`
-	MaxSessionSeconds         int      `json:"max_session_seconds"`
-	Approval                  string   `json:"approval"`
-	BindRunTokenAddress       *bool    `json:"bind_run_token_address"`
-	ApprovalWaitSeconds       int      `json:"approval_wait_seconds"`
-	TaskPermissionWaitSeconds int      `json:"task_permission_wait_seconds"`
-	InitialMode               string   `json:"initial_mode"`
-	DefaultModel              string   `json:"default_model"`
+	Slug                string   `json:"slug"`
+	Personal            bool     `json:"personal"`
+	Name                string   `json:"name"`
+	Description         string   `json:"description"`
+	RepoURL             string   `json:"repo_url"`
+	RepoRef             string   `json:"repo_ref"`
+	RepoUserEditable    *bool    `json:"repo_user_editable"`
+	RepoHosts           []string `json:"repo_hosts"`
+	MaxSessions         int      `json:"max_sessions"`
+	IdleTimeoutSeconds  int      `json:"idle_timeout_seconds"`
+	MaxSessionSeconds   int      `json:"max_session_seconds"`
+	Approval            string   `json:"approval"`
+	BindRunTokenAddress *bool    `json:"bind_run_token_address"`
+	// CatalogAllowHTTP (nil = false) lets the container fetch the model
+	// catalog over plain http from a non-loopback gateway.
+	CatalogAllowHTTP          *bool  `json:"catalog_allow_http"`
+	ApprovalWaitSeconds       int    `json:"approval_wait_seconds"`
+	TaskPermissionWaitSeconds int    `json:"task_permission_wait_seconds"`
+	InitialMode               string `json:"initial_mode"`
+	DefaultModel              string `json:"default_model"`
 	// The area working copies of the template's sessions: SyncMode ("" =
 	// auto), SyncIntervalSeconds (0 = 30), WorkspaceUID and WorkspaceGID
 	// (nil = 1000; 0 is root and allowed) and StateDir ("" = none, else an
@@ -171,6 +174,7 @@ type AgentTemplateDTO struct {
 	MaxSessionSeconds         int                        `json:"max_session_seconds"`
 	Approval                  string                     `json:"approval"`
 	BindRunTokenAddress       bool                       `json:"bind_run_token_address"`
+	CatalogAllowHTTP          bool                       `json:"catalog_allow_http"`
 	ApprovalWaitSeconds       int                        `json:"approval_wait_seconds"`
 	TaskPermissionWaitSeconds int                        `json:"task_permission_wait_seconds"`
 	InitialMode               string                     `json:"initial_mode"`
@@ -192,11 +196,11 @@ type AgentTemplateDTO struct {
 // container fields that are readable. Env, Args and RepoHosts stay nil (keep
 // the stored value), so a PATCH handler can decode a partial body over it.
 func (d AgentTemplateDTO) Input() AgentTemplateInput {
-	editable, bind, uid, gid := d.RepoUserEditable, d.BindRunTokenAddress, d.WorkspaceUID, d.WorkspaceGID
+	editable, bind, catalog, uid, gid := d.RepoUserEditable, d.BindRunTokenAddress, d.CatalogAllowHTTP, d.WorkspaceUID, d.WorkspaceGID
 	in := AgentTemplateInput{
 		Name: d.Name, Description: d.Description, RepoURL: d.RepoURL, RepoRef: d.RepoRef, RepoUserEditable: &editable,
 		MaxSessions: d.MaxSessions, IdleTimeoutSeconds: d.IdleTimeoutSeconds, MaxSessionSeconds: d.MaxSessionSeconds,
-		Approval: d.Approval, BindRunTokenAddress: &bind, ApprovalWaitSeconds: d.ApprovalWaitSeconds,
+		Approval: d.Approval, BindRunTokenAddress: &bind, CatalogAllowHTTP: &catalog, ApprovalWaitSeconds: d.ApprovalWaitSeconds,
 		TaskPermissionWaitSeconds: d.TaskPermissionWaitSeconds, InitialMode: d.InitialMode, DefaultModel: d.DefaultModel,
 		SyncMode: d.SyncMode, SyncIntervalSeconds: d.SyncIntervalSeconds, WorkspaceUID: &uid, WorkspaceGID: &gid, StateDir: d.StateDir,
 	}
@@ -293,6 +297,7 @@ func agentTemplateFromInput(t *routing.AgentTemplate, in AgentTemplateInput) err
 	}
 	t.RepoUserEditable = in.RepoUserEditable == nil || *in.RepoUserEditable
 	t.BindRunTokenAddress = in.BindRunTokenAddress == nil || *in.BindRunTokenAddress
+	t.CatalogAllowHTTP = in.CatalogAllowHTTP != nil && *in.CatalogAllowHTTP
 	if err := agentTemplateSyncFromInput(t, in); err != nil {
 		return err
 	}
@@ -500,7 +505,7 @@ func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate,
 		OwnerUserID: t.OwnerUserID, Personal: t.OwnerUserID != nil, RepoURL: t.RepoURL, RepoRef: t.RepoRef,
 		RepoUserEditable: t.RepoUserEditable, RepoHosts: append([]string{}, t.RepoHosts...), MaxSessions: t.MaxSessions,
 		IdleTimeoutSeconds: t.IdleTimeoutSeconds, MaxSessionSeconds: t.MaxSessionSeconds, Approval: t.Approval,
-		BindRunTokenAddress: t.BindRunTokenAddress, ApprovalWaitSeconds: t.ApprovalWaitSeconds,
+		BindRunTokenAddress: t.BindRunTokenAddress, CatalogAllowHTTP: t.CatalogAllowHTTP, ApprovalWaitSeconds: t.ApprovalWaitSeconds,
 		TaskPermissionWaitSeconds: t.TaskPermissionWaitSeconds, InitialMode: t.InitialMode, DefaultModel: t.DefaultModel,
 		SyncMode: t.SyncMode, SyncIntervalSeconds: t.SyncIntervalSeconds, WorkspaceUID: t.WorkspaceUID, WorkspaceGID: t.WorkspaceGID, StateDir: t.StateDir,
 		State: state, Reason: reason, ResourceGroupIDs: []string{}, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,

@@ -28,6 +28,7 @@ function makeTemplate(over: Partial<AgentTemplate> = {}): AgentTemplate {
     max_session_seconds: 86400,
     approval: 'agent',
     bind_run_token_address: true,
+    catalog_allow_http: false,
     approval_wait_seconds: 3300,
     task_permission_wait_seconds: 600,
     initial_mode: 'agent',
@@ -132,6 +133,7 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
       max_session_seconds: 86400,
       approval: 'agent',
       bind_run_token_address: true,
+      catalog_allow_http: false,
       approval_wait_seconds: 3300,
       task_permission_wait_seconds: 600,
       initial_mode: 'agent',
@@ -151,6 +153,21 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
       isolation: 'container',
     });
     await waitFor(() => expect(onCreated).toHaveBeenCalled());
+  });
+
+  it('offers the catalog HTTP switch, off by default, and sends it when ticked', async () => {
+    const { api } = renderEditor(null);
+    await screen.findByLabelText(new RegExp(`^${t.agentTemplateSlugLabel}`));
+    const box = screen.getByLabelText(t.agentTemplateCatalogAllowHttpLabel) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    type(t.agentTemplateSlugLabel, 'codex');
+    type(t.agentTemplateNameLabel, 'Codex');
+    await choose(t.workloadContainerServerLabel, 'Docker host');
+    type(t.workloadContainerImageLabel, 'ghcr.io/x/codex@sha256:abc');
+    fireEvent.click(box);
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.createAgentTemplate).toHaveBeenCalledTimes(1));
+    expect(api.createAgentTemplate.mock.calls[0][0]).toMatchObject({ catalog_allow_http: true });
   });
 
   it('sends isolation with the agent template', async () => {

@@ -203,6 +203,7 @@ var migrations = []migration{
 	{version: 167, name: "file_area_retention", up: migration167Up},
 	{version: 168, name: "workload_container_volumes", up: migration168Up},
 	{version: 169, name: "workload_vm_isolation", up: migration169Up},
+	{version: 171, name: "agent_templates_catalog_allow_http", up: migration171Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7192,4 +7193,12 @@ func migration169Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		return err
 	}
 	return addColumnIfMissing(ctx, tx, dl, "ai_servers", "workload_isolation text not null default 'container'")
+}
+
+// migration171Up adds the agent template switch catalog_allow_http (default 0):
+// whether the agent container may fetch the gateway model catalog over plain
+// http from a non-loopback host. Existing templates keep the https-only
+// behaviour. addColumnIfMissing keeps the migration re-runnable.
+func migration171Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "agent_templates", "catalog_allow_http integer not null default 0")
 }

@@ -326,7 +326,7 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 func TestAgentSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
 		"agent_templates": {
-			bools: []string{"bind_run_token_address", "repo_user_editable"},
+			bools: []string{"bind_run_token_address", "catalog_allow_http", "repo_user_editable"},
 			seeded: []string{
 				"approval", "approval_wait_seconds", "container_id", "created_at", "default_model", "description", "id",
 				"idle_timeout_seconds", "initial_mode", "max_session_seconds", "max_sessions", "name", "owner_user_id",
