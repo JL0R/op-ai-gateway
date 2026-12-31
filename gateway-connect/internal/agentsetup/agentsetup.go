@@ -225,9 +225,11 @@ func gatewayBase(c Config) (string, error) {
 }
 
 // providerTable is the only content of the custom-gateway provider this
-// program owns.
+// program owns. Codex rejects a model_providers table without a non-empty name
+// (config/batchWrite fails with -32600 configValidationError), so the name is
+// always written.
 func providerTable(f codex.Features) map[string]any {
-	t := map[string]any{}
+	t := map[string]any{"name": providerName}
 	if f.ImageGeneration {
 		t["http_headers"] = map[string]any{"x-openai-actor-authorization": "op-ai-gateway"}
 	}
@@ -292,10 +294,23 @@ func writeConfig(ctx context.Context, c Config, bootstrap string, edits []map[st
 	if err != nil {
 		return err
 	}
-	if result["status"] != "ok" {
+	if result["status"] != "ok" && !bootstrapOverride(result, bootstrap) {
 		return errors.New("the Codex app-server did not accept the configuration edit")
 	}
 	return nil
+}
+
+// bootstrapOverride reports whether result is Codex's "okOverridden" answer
+// caused only by the bootstrap -c model_catalog_json flag of this very
+// process: the file was written, and the flag merely wins for this session.
+func bootstrapOverride(result map[string]any, bootstrap string) bool {
+	if result["status"] != "okOverridden" {
+		return false
+	}
+	meta, _ := result["overriddenMetadata"].(map[string]any)
+	layer, _ := meta["overridingLayer"].(map[string]any)
+	name, _ := layer["name"].(map[string]any)
+	return name["type"] == "sessionFlags" && meta["effectiveValue"] == bootstrap
 }
 
 // userVersion is the version of the main config.toml layer (nil: none).

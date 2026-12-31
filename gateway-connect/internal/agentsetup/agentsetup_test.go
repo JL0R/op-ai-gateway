@@ -144,7 +144,7 @@ func provider(t *testing.T, home string) map[string]any {
 	return p
 }
 
-const bothKeys = `{"model_providers":{"custom-gateway":{"http_headers":{"x-openai-actor-authorization":"op-ai-gateway"},` +
+const bothKeys = `{"model_providers":{"custom-gateway":{"name":"op-ai-gateway","http_headers":{"x-openai-actor-authorization":"op-ai-gateway"},` +
 	`"supports_standalone_web_search":true}}}`
 
 func TestRunInstallsCatalogAndFeatures(t *testing.T) {
@@ -176,6 +176,7 @@ func TestRunInstallsCatalogAndFeatures(t *testing.T) {
 		t.Errorf("model_catalog_json %v", cfg["model_catalog_json"])
 	}
 	want := map[string]any{
+		"name":                           "op-ai-gateway",
 		"http_headers":                   map[string]any{"x-openai-actor-authorization": "op-ai-gateway"},
 		"supports_standalone_web_search": true,
 	}
@@ -199,6 +200,20 @@ func TestRunConfigWriteFailureIsTyped(t *testing.T) {
 	}
 }
 
+// An okOverridden answer that is not the bootstrap flag winning (managed settings, say) is a
+// refusal; the bootstrap-only one is accepted by every other test here.
+func TestRunForeignOverrideIsRefused(t *testing.T) {
+	g := newGateway(t, `{"image_generation":true,"web_search":true}`)
+	c, _ := setup(t, g)
+	t.Setenv("FAKECODEX_WRITE_STATUS", "okOverridden")
+	writeFile(t, filepath.Join(c.CodexHome, "config.toml"), "{}")
+	_, err := Run(context.Background(), c)
+	var ce *ConfigError
+	if !errors.As(err, &ce) {
+		t.Fatalf("err %v", err)
+	}
+}
+
 func TestRunCountsOnlyCatalogModels(t *testing.T) {
 	g := newGateway(t, `{}`)
 	g.models = `{"data":[{"id":"local-qwen"},{"id":"gpt-image-2"}]}`
@@ -215,7 +230,7 @@ func TestRunCreatesMissingConfig(t *testing.T) {
 	if _, err := Run(context.Background(), c); err != nil {
 		t.Fatal(err)
 	}
-	if p := provider(t, c.CodexHome); !reflect.DeepEqual(p, map[string]any{"supports_standalone_web_search": true}) {
+	if p := provider(t, c.CodexHome); !reflect.DeepEqual(p, map[string]any{"name": "op-ai-gateway", "supports_standalone_web_search": true}) {
 		t.Errorf("provider %v", p)
 	}
 }
@@ -227,10 +242,10 @@ func TestRunFeatureCombinations(t *testing.T) {
 		image, search bool
 		want          map[string]any
 	}{
-		{"both", true, true, map[string]any{"http_headers": header, "supports_standalone_web_search": true}},
-		{"image only", true, false, map[string]any{"http_headers": header}},
-		{"search only", false, true, map[string]any{"supports_standalone_web_search": true}},
-		{"neither", false, false, map[string]any{}},
+		{"both", true, true, map[string]any{"name": "op-ai-gateway", "http_headers": header, "supports_standalone_web_search": true}},
+		{"image only", true, false, map[string]any{"name": "op-ai-gateway", "http_headers": header}},
+		{"search only", false, true, map[string]any{"name": "op-ai-gateway", "supports_standalone_web_search": true}},
+		{"neither", false, false, map[string]any{"name": "op-ai-gateway"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -266,7 +281,7 @@ func TestRunFeaturesUnansweredCountsAsOff(t *testing.T) {
 	if err != nil || got.ImageGeneration || got.WebSearch {
 		t.Fatalf("got %+v, %v", got, err)
 	}
-	if p := provider(t, c.CodexHome); len(p) != 0 {
+	if p := provider(t, c.CodexHome); !reflect.DeepEqual(p, map[string]any{"name": "op-ai-gateway"}) {
 		t.Errorf("provider %v", p)
 	}
 }

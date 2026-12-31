@@ -260,6 +260,10 @@ func batchWrite(params map[string]any) (any, any) {
 	edits, _ := params["edits"].([]any)
 	for _, e := range edits {
 		edit, _ := e.(map[string]any)
+		if msg := invalidProvider(edit); msg != "" {
+			return nil, map[string]any{"code": -32600, "message": "Invalid configuration: " + msg,
+				"data": map[string]any{"config_write_error_code": "configValidationError"}}
+		}
 		keyPath, _ := edit["keyPath"].(string)
 		parts := strings.Split(keyPath, ".")
 		table := current
@@ -285,5 +289,56 @@ func batchWrite(params map[string]any) (any, any) {
 	if status == "" {
 		status = "ok"
 	}
+	// Like Codex: a written key that the bootstrap -c flag also sets is reported as
+	// overridden by the session flags, though the file was written.
+	if bootstrap := bootstrapCatalog(); status == "ok" && bootstrap != "" && writesKey(edits, "model_catalog_json") {
+		return map[string]any{"status": "okOverridden", "overriddenMetadata": map[string]any{
+			"message":         "Overridden by session flags",
+			"overridingLayer": map[string]any{"name": map[string]any{"type": "sessionFlags"}},
+			"effectiveValue":  bootstrap,
+		}}, nil
+	}
 	return map[string]any{"status": status}, nil
+}
+
+// invalidProvider mirrors Codex's validation of a model_providers.<id> table
+// written as a whole: it needs a non-empty name. It returns the message, or ""
+// when the edit is fine.
+func invalidProvider(edit map[string]any) string {
+	keyPath, _ := edit["keyPath"].(string)
+	id, ok := strings.CutPrefix(keyPath, "model_providers.")
+	if !ok || strings.Contains(id, ".") {
+		return ""
+	}
+	table, isTable := edit["value"].(map[string]any)
+	if !isTable {
+		return ""
+	}
+	if name, _ := table["name"].(string); name == "" {
+		return "model_providers." + id + ": provider name must not be empty\nin `model_providers`\n"
+	}
+	return ""
+}
+
+// bootstrapCatalog is the value of the -c model_catalog_json="..." flag this process was
+// started with ("" when absent).
+func bootstrapCatalog() string {
+	args := os.Args[1:]
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-c" {
+			if v, ok := strings.CutPrefix(args[i+1], "model_catalog_json="); ok {
+				return strings.Trim(v, `"`)
+			}
+		}
+	}
+	return ""
+}
+
+func writesKey(edits []any, key string) bool {
+	for _, e := range edits {
+		if edit, _ := e.(map[string]any); edit["keyPath"] == key {
+			return true
+		}
+	}
+	return false
 }
