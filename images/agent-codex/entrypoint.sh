@@ -6,7 +6,8 @@
 #
 # The gateway's relay carries stdout only, so this script writes nothing to stdout except the
 # single _op/startup failure line; every diagnostic goes to stderr. On success it exec's
-# codex-acp, which then owns stdin/stdout.
+# codex-acp, which then owns stdin/stdout. Before that, agent_setup runs op-codex-setup (model
+# catalog and features); its output goes to stderr and a failure never stops the start.
 #
 # Environment (set by the gateway for every instance):
 #   OP_GATEWAY_URL  public gateway URL; the run token is sent to this host only
@@ -97,6 +98,20 @@ git_config_retry() {
 	return 1
 }
 
+# agent_setup: writes the Codex catalog and feature flags for this session (op-codex-setup).
+# It needs the gateway URL and the run token, which it reads from the environment (never
+# argv). Its stdout is folded into stderr, and a failure never stops the start: Codex then
+# runs with the previous catalog or its bundled one.
+agent_setup() {
+	[ -n "${OP_GATEWAY_URL:-}" ] && [ -n "${OP_RUN_TOKEN:-}" ] || return 0
+	op-codex-setup >&2
+	setup_status=$?
+	if [ "$setup_status" != 0 ]; then
+		echo "entrypoint: op-codex-setup failed (status $setup_status); starting anyway" >&2
+	fi
+	return 0
+}
+
 if [ -d "$repo_dir/.git" ]; then
 	echo "entrypoint: keeping the existing repository in $repo_dir" >&2
 	kept_repo=1
@@ -185,6 +200,7 @@ elif [ -n "${OP_GIT_URL:-}" ]; then
 elif [ -n "${OP_WORKSPACE_DIR:-}" ]; then
 	# Areas but no repository: the agent starts at the top of its areas (spec §6.5).
 	cd "$OP_WORKSPACE_DIR" || fail "cannot enter the workspace directory"
+	agent_setup
 	exec codex-acp
 else
 	mkdir -p "$repo_dir" || fail "cannot create the workspace directory"
@@ -231,8 +247,10 @@ if [ "$shared_repo" = 1 ]; then
 			|| fail "cannot create the session worktree"
 	fi
 	cd "$OP_WORKTREE_DIR" || fail "cannot enter the session worktree"
+	agent_setup
 	exec codex-acp
 fi
 
 cd "$repo_dir" || fail "cannot enter the workspace directory"
+agent_setup
 exec codex-acp

@@ -1,7 +1,7 @@
 # Codex reference agent image
 
-The reference image for gateway agent workloads: `codex-acp` (ACP over stdio) with `git`,
-started by `entrypoint.sh`. The gateway runs it as a workload instance and talks ACP to it
+The reference image for gateway agent workloads: `codex-acp` (ACP over stdio) with `git` and
+`op-codex-setup`, started by `entrypoint.sh`. The gateway runs it as a workload instance and talks ACP to it
 through the relay.
 
 ## Pins
@@ -11,12 +11,34 @@ through the relay.
   list digest, looked up on the Docker Hub registry API on 2026-12-21).
 - `@agentclientprotocol/codex-acp` **2.16.1**, exactly. Its `CODEX_CONFIG` behaviour is what
   the gateway relies on; bump it only together with a re-check of that behaviour.
+- Go build stage: `golang:1.26`, digest
+  `sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3` (the multi-arch
+  index digest, looked up on the Docker Hub registry API on 2026-12-31). The stage runs on the
+  build platform (`--platform=$BUILDPLATFORM`) and cross-compiles from `TARGETOS`/`TARGETARCH`,
+  so a build for another architecture needs no emulation.
+- Codex **0.178.0** comes with codex-acp (its `@openai/codex` dependency). `CODEX_PATH` names
+  the binary codex-acp vendors for the image's architecture (`x86_64-unknown-linux-musl` on
+  amd64, `aarch64-unknown-linux-musl` on arm64), through the symlink
+  `/usr/local/bin/codex-vendored` that the build creates and checks.
+- On a codex-acp or Codex bump re-check that the provider is still named `custom-gateway` and
+  that `config.toml` provider keys still merge.
 - Runs as the non-root `node` user; `/workspace` belongs to it.
 
-To refresh the base image, resolve the tag with a token from `auth.docker.io` and read the
+To refresh the base image (and likewise the `golang` image, repository `library/golang`), resolve the tag with a token from `auth.docker.io` and read the
 `Docker-Content-Digest` header of a request to
 `registry-1.docker.io/v2/library/node/manifests/<tag>`, then update the `FROM` line and this
 file.
+
+## Building
+
+The build context is the repository root, because the image compiles `op-codex-setup` from
+`gateway-connect/`. `Dockerfile.dockerignore` (BuildKit's per-Dockerfile ignore file) limits the
+context to `gateway-connect/` and `images/agent-codex/`:
+
+```sh
+docker build -f images/agent-codex/Dockerfile -t op-agent-codex:dev .
+# or: make build-agent-image
+```
 
 ## Entrypoint contract
 
@@ -57,15 +79,23 @@ Behaviour:
 5. On a clone failure the script writes exactly one line to stdout and exits 3:
    `{"jsonrpc":"2.0","method":"_op/startup","params":{"phase":"clone","ok":false,"reason":"..."}}`.
    The hub ends the session with `clone_failed`.
-6. On success it `exec`s `codex-acp` from `/workspace/repo`.
+6. Before every `exec codex-acp` the entrypoint runs `op-codex-setup` (`/usr/local/bin`),
+   but only when `OP_GATEWAY_URL` and `OP_RUN_TOKEN` are both set. The program reads the
+   gateway URL and run token from the environment (never argv), writes Codex's model catalog
+   and feature settings under `CODEX_HOME`, and writes only to stderr. Its output is folded
+   into the entrypoint's stderr; a non-zero exit logs
+   `entrypoint: op-codex-setup failed (status N); starting anyway` and the start goes on, so a
+   gateway that is down or slow never blocks the agent.
+7. On success it `exec`s `codex-acp` from `/workspace/repo` (or from the workspace directory
+   or session worktree, in the area cases).
 
 stdout carries ACP only: the entrypoint writes nothing else to it, and all diagnostics go to
 stderr.
 
 ## Tests
 
-`make test-agent-image-entrypoint` runs `entrypoint_test.sh` (POSIX sh, stub `git` and
-`codex-acp`). It does not build the image. One case runs the host's real `git` against a
+`make test-agent-image-entrypoint` runs `entrypoint_test.sh` (POSIX sh, stub `git`,
+`codex-acp` and `op-codex-setup`). It does not build the image. One case runs the host's real `git` against a
 loopback Python HTTP server and checks that a `git fetch` the agent runs after the start
 sends the scoped header; it is skipped when `git` or `python3` is missing, unless
 `REQUIRE_REAL_GIT=1` is set, which makes the skip a failure.

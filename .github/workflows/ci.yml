@@ -122,8 +122,8 @@ jobs:
           GOOS=darwin go vet ./...
 
   # The reference agent image (images/agent-codex) and its entrypoint are exercised
-  # nowhere else. The job runs on every push to main and, elsewhere, only when the image
-  # or this workflow changed: the first step diffs the changed paths against the base of
+  # nowhere else. The job runs on every push to main and, elsewhere, only when the image,
+  # gateway-connect or this workflow changed: the first step diffs the changed paths against the base of
   # the pull request or the push's previous head (no third-party paths filter), and the
   # later steps run only when it found something relevant.
   agent-image:
@@ -157,7 +157,7 @@ jobs:
                 if git cat-file -e "$base^{commit}" 2>/dev/null; then
                   # A failing diff must not read as "nothing changed": capture it first.
                   if files=$(git diff --name-only "$base" HEAD); then
-                    if ! printf '%s\n' "$files" | grep -E '^(images/agent-codex/|\.github/workflows/ci\.yml$)' >/dev/null; then
+                    if ! printf '%s\n' "$files" | grep -E '^(images/agent-codex/|gateway-connect/|\.github/workflows/ci\.yml$)' >/dev/null; then
                       run=false
                     fi
                   fi
@@ -169,7 +169,9 @@ jobs:
           echo "agent image checks run: $run"
       - name: Build the image
         if: steps.changed.outputs.run == 'true'
-        run: docker build -t op-agent-codex:ci images/agent-codex
+        # The context is the repository root (the image builds op-codex-setup from gateway-connect/);
+        # images/agent-codex/Dockerfile.dockerignore keeps it small.
+        run: docker build -f images/agent-codex/Dockerfile -t op-agent-codex:ci .
       # Under dash (the image's /bin/sh), the shell the entrypoint runs under in production.
       # The real-git case skips here: the image has no python3.
       - name: Entrypoint test inside the image

@@ -1,0 +1,5 @@
+# The build context is the repository root; only the Go sources of op-codex-setup and the
+# image's own files are sent to the daemon.
+*
+!gateway-connect
+!images/agent-codex
