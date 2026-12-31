@@ -6,6 +6,8 @@ package storage
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
+	"fmt"
 	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/ociimage"
 	"op-ai-server-agent/internal/ociimage/ocitest"
@@ -17,6 +19,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -94,7 +97,12 @@ func TestUploadImageInstallsCanonicalLayout(t *testing.T) {
 	if len(j.Result.Files) != len(want) {
 		t.Fatalf("result files: %+v, want %d", j.Result.Files, len(want))
 	}
+	seen := map[string]bool{}
 	for _, rf := range j.Result.Files {
+		if seen[rf.RelPath] {
+			t.Fatalf("result file %s listed twice", rf.RelPath)
+		}
+		seen[rf.RelPath] = true
 		data, ok := want[rf.RelPath]
 		if !ok || rf.Size != int64(len(data)) || rf.SHA256 != sha(data) {
 			t.Fatalf("result file %+v", rf)
@@ -169,6 +177,10 @@ func TestUploadImageSessionValidation(t *testing.T) {
 		"unsafe name":       func(u *transfer.UploadSession) { u.Package.Name = ".images" },
 		"oci for a binary":  func(u *transfer.UploadSession) { u.Package.Kind = pkgfmt.KindBinary },
 		"zero size archive": func(u *transfer.UploadSession) { u.Package.Files[0].Size = 0 },
+		"archive over the image limit": func(u *transfer.UploadSession) {
+			u.Package.Files[0].Size = ociimage.DefaultLimits.MaxTotalBytes + 1
+			u.ExpectedSHA256 = nil
+		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -508,4 +520,49 @@ func TestUploadImageLeftAfterInterruptedInstallIsUndone(t *testing.T) {
 		t.Fatal("the partial layout survived")
 	}
 	waitFor(t, func() bool { return len(listBlobSums(t, bin)) == 0 })
+	if exists(filepath.Join(bin, imagesDirName)) {
+		t.Fatal("an empty images directory survived the undo")
+	}
+}
+
+// TestImageReadFailureClassifies: a refused archive keeps its code, a full
+// volume during the layout write is upload.no_space, anything else
+// upload.io_failed; no message quotes the error.
+func TestImageReadFailureClassifies(t *testing.T) {
+	for name, c := range map[string]struct {
+		err  error
+		code string
+	}{
+		"refused":   {&ociimage.ImageError{Code: ociimage.CodeDigestMismatch}, ociimage.CodeDigestMismatch},
+		"full":      {fmt.Errorf("ociimage: layout write failed: %w", syscall.ENOSPC), errUploadNoSpace},
+		"path full": {&os.PathError{Op: "write", Path: "/secret/x", Err: syscall.ENOSPC}, errUploadNoSpace},
+		"other":     {errors.New("boom /secret/x"), errUploadIOFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := imageReadFailure(c.err)
+			if f.code != c.code || strings.Contains(f.msg, "secret") || strings.Contains(f.msg, "boom") {
+				t.Fatalf("failure %+v, want code %s", f, c.code)
+			}
+		})
+	}
+}
+
+func TestValidImageIntentRefusesDuplicates(t *testing.T) {
+	h := strings.Repeat("ab", 32)
+	in := installIntent{Image: &transfer.ImageResult{IndexDigest: "sha256:" + h}, Files: []intentFile{
+		{RelPath: "oci-layout", Size: 1, SHA256: h},
+		{RelPath: "blobs/sha256/" + h, Size: 1, SHA256: h},
+	}}
+	if !validImageIntent(&in) {
+		t.Fatal("a valid intent was refused")
+	}
+	in.Files = append(in.Files, intentFile{RelPath: "blobs/sha256/" + h, Size: 1, SHA256: h})
+	if validImageIntent(&in) {
+		t.Fatal("an intent listing a file twice was accepted")
+	}
+	in.Files = in.Files[:2]
+	in.Files[1].SHA256 = strings.Repeat("cd", 32)
+	if validImageIntent(&in) {
+		t.Fatal("a blob whose SHA-256 is not its name was accepted")
+	}
 }

@@ -14,6 +14,7 @@ import (
 	"math"
 	"net/http"
 	"op-ai-server-agent/internal/diskspace"
+	"op-ai-server-agent/internal/ociimage"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/resumable"
 	"op-ai-server-agent/internal/transfer"
@@ -347,6 +348,9 @@ func (u *uploadSession) checkUploadArchive(p transfer.PackageSpec) *jobFailure {
 		}
 		if p.Category != "" || p.Variant != "" || p.Platform != "" {
 			return uploadInvalid("an image package has no category, variant or platform")
+		}
+		if p.Files[0].Size > ociimage.DefaultLimits.MaxTotalBytes {
+			return uploadInvalid("the image archive is larger than an image may be")
 		}
 		u.layoutBytes = p.Files[0].Size
 		return nil

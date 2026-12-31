@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -533,5 +534,22 @@ func TestOpenLayoutRefusesOtherBlobDirs(t *testing.T) {
 			_, err = OpenLayout(context.Background(), r, "layout", DefaultLimits)
 			wantCode(t, err, CodeUnexpectedEntry)
 		})
+	}
+}
+
+// TestLayoutWriteErrorKeepsErrnoNotPath: a failed layout write unwraps to
+// the OS error number (a full volume is told apart) but its text and its
+// chain carry no path.
+func TestLayoutWriteErrorKeepsErrnoNotPath(t *testing.T) {
+	err := layoutWrite(&os.PathError{Op: "write", Path: "/secret/dir/blob", Err: syscall.ENOSPC})
+	if !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, errLayoutWrite) {
+		t.Fatalf("err = %v: not ENOSPC and a layout write", err)
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) || strings.Contains(err.Error(), "secret") || err.Error() != errLayoutWrite.Error() {
+		t.Fatalf("err = %q carries the path", err)
+	}
+	if plain := layoutWrite(errors.New("other /secret")); errors.Is(plain, syscall.ENOSPC) || plain.Error() != errLayoutWrite.Error() {
+		t.Fatalf("plain = %v", plain)
 	}
 }

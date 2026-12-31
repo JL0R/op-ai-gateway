@@ -761,11 +761,7 @@ func deletePackage(root *os.Root, blobs *blobStore, rootName string, e catalogEn
 		}
 	}
 	removePackageDirs(root, pkgDir, rels)
-	if e.Kind == pkgfmt.KindImage {
-		// .images/<name> and .images, once empty (a non-empty one stays).
-		_ = root.Remove(path.Dir(pkgDir))
-		_ = root.Remove(imagesDirName)
-	}
+	removeEmptyImageParents(root, e.Kind, pkgDir)
 	p, err := catalogPath(e.ID)
 	if err != nil {
 		return err

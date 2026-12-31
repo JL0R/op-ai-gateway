@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -26,8 +27,31 @@ var layerTypes = []string{
 
 func fail(code string) error { return &ImageError{Code: code} }
 
-// errLayoutWrite hides the path and the OS text of a failed layout write.
+// errLayoutWrite is the text of a failed layout write: it names neither the
+// path nor the OS text.
 var errLayoutWrite = errors.New("ociimage: layout write failed")
+
+// layoutWriteError is a failed layout write. Its text is errLayoutWrite's;
+// it unwraps to errLayoutWrite and to the OS error number of the failure
+// (when there is one), never to the path, so a caller can tell a full volume
+// apart (errors.Is(err, syscall.ENOSPC)).
+type layoutWriteError struct{ errno syscall.Errno }
+
+func (e *layoutWriteError) Error() string { return errLayoutWrite.Error() }
+
+func (e *layoutWriteError) Unwrap() []error {
+	if e.errno == 0 {
+		return []error{errLayoutWrite}
+	}
+	return []error{errLayoutWrite, e.errno}
+}
+
+// layoutWrite is the error of a layout write that failed with err.
+func layoutWrite(err error) error {
+	var errno syscall.Errno
+	errors.As(err, &errno)
+	return &layoutWriteError{errno: errno}
+}
 
 // errDirNotEmpty is a caller error: ReadArchive needs an absent or empty dir.
 var errDirNotEmpty = errors.New("ociimage: layout dir not empty")
@@ -293,7 +317,7 @@ func ReadArchive(ctx context.Context, r io.Reader, dst *os.Root, dir string, lim
 		}
 	}()
 	if err := dst.MkdirAll(blobDir, 0o755); err != nil {
-		return Image{}, errLayoutWrite
+		return Image{}, layoutWrite(err)
 	}
 	blobs, indexRaw, err := readTar(ctx, r, dst, blobDir, lim)
 	if err != nil {
@@ -317,7 +341,7 @@ func ReadArchive(ctx context.Context, r io.Reader, dst *os.Root, dir string, lim
 			}
 			b, err := dst.ReadFile(filepath.Join(blobDir, h))
 			if err != nil {
-				return nil, errLayoutWrite
+				return nil, layoutWrite(err)
 			}
 			return b, nil
 		},
@@ -385,7 +409,7 @@ func ReadArchive(ctx context.Context, r io.Reader, dst *os.Root, dir string, lim
 	for h := range blobs {
 		if !keep[h] {
 			if err := dst.Remove(filepath.Join(blobDir, h)); err != nil {
-				return Image{}, errLayoutWrite
+				return Image{}, layoutWrite(err)
 			}
 		}
 	}
@@ -408,7 +432,7 @@ func writeLayout(ctx context.Context, dst *os.Root, dir string, platforms []Plat
 	}
 	for _, f := range files {
 		if err := dst.WriteFile(f.name, f.data, 0o644); err != nil {
-			return Image{}, errLayoutWrite
+			return Image{}, layoutWrite(err)
 		}
 	}
 	return Image{IndexDigest: digest, IndexSize: int64(len(raw)), Platforms: platforms}, nil
@@ -518,7 +542,7 @@ func writeBlob(tr io.Reader, size int64, dst *os.Root, blobDir, h string) error 
 	tmp := filepath.Join(blobDir, h+".tmp")
 	f, err := dst.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
-		return errLayoutWrite
+		return layoutWrite(err)
 	}
 	sum := sha256.New()
 	ew := &errWriter{w: f}
@@ -529,7 +553,7 @@ func writeBlob(tr io.Reader, size int64, dst *os.Root, blobDir, h string) error 
 	}
 	if cerr != nil {
 		if ew.err != nil {
-			return errLayoutWrite
+			return layoutWrite(ew.err)
 		}
 		return fail(CodeArchiveCorrupt)
 	}
@@ -537,7 +561,7 @@ func writeBlob(tr io.Reader, size int64, dst *os.Root, blobDir, h string) error 
 		return fail(CodeDigestMismatch)
 	}
 	if err := dst.Rename(tmp, filepath.Join(blobDir, h)); err != nil {
-		return errLayoutWrite
+		return layoutWrite(err)
 	}
 	return nil
 }

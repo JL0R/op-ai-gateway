@@ -10,6 +10,8 @@ import (
 	"op-ai-server-agent/internal/ociimage"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
+	"os"
+	"path"
 	"slices"
 	"strings"
 )
@@ -66,8 +68,9 @@ func (s *Server) stageImage(u *uploadSession) bool {
 // ociimage.ReadArchive into .staging/<job>/layout of the binaries root and
 // returns the layout's files for the shared install path (rel_path relative
 // to the package directory, size and SHA-256) and the image's index and
-// platforms. A refused archive is its *ociimage.ImageError's code; anything
-// else is upload.io_failed. A layout an earlier run left (it stopped before
+// platforms. A refused archive is its *ociimage.ImageError's code, a full
+// volume upload.no_space, anything else upload.io_failed (imageReadFailure).
+// A layout an earlier run left (it stopped before
 // the install's intent) is removed first and read again. The staged archive
 // stays until the staging goes: a stop before the intent finalizes again
 // from it, without asking for the bytes again.
@@ -80,14 +83,11 @@ func finalizeImage(u *uploadSession) ([]installFile, *transfer.ImageResult, *job
 	}
 	img, err := readStagedImage(u, dir)
 	if err != nil {
-		var ie *ociimage.ImageError
-		if errors.As(err, &ie) {
-			return nil, nil, &jobFailure{ie.Code, "image refused: " + ie.Code}
-		}
-		if !u.srv.isClosing() && !u.isGone() {
+		f := imageReadFailure(err)
+		if f.code == errUploadIOFailed && !u.srv.isClosing() && !u.isGone() {
 			slog.Warn("storage: image archive read failed", "job", u.jobID, "error", logErr(err))
 		}
-		return nil, nil, ioFail
+		return nil, nil, f
 	}
 	files, err := layoutFiles(u, dir, img)
 	if err != nil {
@@ -95,6 +95,20 @@ func finalizeImage(u *uploadSession) ([]installFile, *transfer.ImageResult, *job
 		return nil, nil, ioFail
 	}
 	return files, imageResult(img), nil
+}
+
+// imageReadFailure is the job failure of a failed archive read: a refused
+// archive is its *ociimage.ImageError's code, a full volume (the layout
+// write's OS error) upload.no_space, anything else upload.io_failed.
+func imageReadFailure(err error) *jobFailure {
+	var ie *ociimage.ImageError
+	switch {
+	case errors.As(err, &ie):
+		return &jobFailure{ie.Code, "image refused: " + ie.Code}
+	case isNoSpace(err):
+		return &jobFailure{errUploadNoSpace, "not enough free space for the image layout"}
+	}
+	return &jobFailure{errUploadIOFailed, "image could not be read"}
 }
 
 // readStagedImage opens the staged archive as the session's running
@@ -185,17 +199,19 @@ func intentLayout(staging string, in *installIntent) []installFile {
 }
 
 // validImageIntent reports whether an image install's intent describes a
-// layout: an image, and every file a layout file with a valid SHA-256 (a
-// blob's being its name).
+// layout: an image, and every file a distinct layout file with a valid
+// SHA-256 (a blob's being its name).
 func validImageIntent(in *installIntent) bool {
 	if in.Image == nil || len(in.Files) == 0 {
 		return false
 	}
+	seen := make(map[string]struct{}, len(in.Files))
 	for _, f := range in.Files {
 		h, isBlob := strings.CutPrefix(f.RelPath, imageBlobsDir)
-		if !validImageLayoutRel(f.RelPath) || !pkgfmt.ValidSHA256(f.SHA256) || f.Size < 0 || (isBlob && h != f.SHA256) {
+		if _, dup := seen[f.RelPath]; dup || !validImageLayoutRel(f.RelPath) || !pkgfmt.ValidSHA256(f.SHA256) || f.Size < 0 || (isBlob && h != f.SHA256) {
 			return false
 		}
+		seen[f.RelPath] = struct{}{}
 	}
 	return true
 }
@@ -222,4 +238,16 @@ func imageManifestResult(e catalogEntry) (*transfer.JobResult, bool) {
 // per-name directory).
 func ownsPackageDir(kind string) bool {
 	return kind == pkgfmt.KindModel || kind == pkgfmt.KindImage
+}
+
+// removeEmptyImageParents removes an image package's .images/<name> and
+// .images once its package directory is gone and they are empty (a
+// non-empty one stays). Other kinds have nothing above their package
+// directory to remove.
+func removeEmptyImageParents(root *os.Root, kind, pkgDir string) {
+	if kind != pkgfmt.KindImage {
+		return
+	}
+	_ = root.Remove(path.Dir(pkgDir))
+	_ = root.Remove(imagesDirName)
 }

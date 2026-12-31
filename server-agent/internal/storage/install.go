@@ -898,6 +898,7 @@ func (s *Server) undoIntent(root *os.Root, jobID string) bool {
 		}
 	}
 	removeEmptyDirs(root, plan.pkgDir, plan.dests)
+	removeEmptyImageParents(root, plan.in.Kind, plan.pkgDir)
 	return true
 }
 
