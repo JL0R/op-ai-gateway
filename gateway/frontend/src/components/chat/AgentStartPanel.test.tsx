@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentTemplateRef, ModelOption, PortalToken } from '../../api';
 import { messages } from '../../i18n';
 import { AgentStartPanel } from './AgentStartPanel';
+
+// Under full-suite load the default 1 s wait is too tight for a fetch plus a menu transition.
+configure({ asyncUtilTimeout: 5000 });
 
 const t = messages.en;
 
@@ -45,16 +48,20 @@ function renderPanel(
   return onStart;
 }
 
-async function pickToken(name: string) {
-  fireEvent.mouseDown(screen.getByLabelText(new RegExp(t.agentStartParentToken)));
-  fireEvent.click(await screen.findByRole('option', { name }));
+// Query a select by role and name: getByLabelText also matches the open MUI listbox, whose
+// aria-labelledby points at the same label, and then finds two elements.
+const select = (label: string) => screen.getByRole('combobox', { name: new RegExp(label) });
+
+// Pick an option and wait until the menu has closed, so the next query sees one element.
+async function pickFrom(label: string, name: string) {
+  fireEvent.mouseDown(select(label));
+  const listbox = await screen.findByRole('listbox');
+  fireEvent.click(await within(listbox).findByRole('option', { name }));
   await waitFor(() => expect(screen.queryByRole('listbox')).not.toBeInTheDocument());
 }
 
-async function pickModel(name: string) {
-  fireEvent.mouseDown(screen.getByLabelText(new RegExp(t.agentStartModel)));
-  fireEvent.click(await screen.findByRole('option', { name }));
-}
+const pickToken = (name: string) => pickFrom(t.agentStartParentToken, name);
+const pickModel = (name: string) => pickFrom(t.agentStartModel, name);
 
 function submit() {
   fireEvent.change(screen.getByLabelText(t.agentStartPromptLabel), { target: { value: 'go' } });
@@ -72,8 +79,8 @@ describe('agent start panel model select', () => {
   it('comes after the token select and lists the chosen token models', async () => {
     const fetchModels = vi.fn().mockResolvedValue([model('gpt-a'), model('gpt-b')]);
     renderPanel(fetchModels);
-    const tokenField = screen.getByLabelText(new RegExp(t.agentStartParentToken));
-    const modelField = screen.getByLabelText(new RegExp(t.agentStartModel));
+    const tokenField = select(t.agentStartParentToken);
+    const modelField = select(t.agentStartModel);
     expect(
       tokenField.compareDocumentPosition(modelField) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
@@ -97,9 +104,7 @@ describe('agent start panel model select', () => {
     await pickToken('Beta');
     await waitFor(() => expect(fetchModels).toHaveBeenCalledWith('tok_2'));
     await waitFor(() =>
-      expect(screen.getByLabelText(new RegExp(t.agentStartModel))).toHaveTextContent(
-        t.agentStartModelAgentDefault,
-      ),
+      expect(select(t.agentStartModel)).toHaveTextContent(t.agentStartModelAgentDefault),
     );
     submit();
     expect(onStart).toHaveBeenCalledTimes(1);
@@ -120,18 +125,26 @@ describe('agent start panel model select', () => {
     await pickToken('Beta');
     await waitFor(() => expect(fetchModels).toHaveBeenCalledWith('tok_2'));
     resolveFirst([model('stale-model')]);
-    fireEvent.mouseDown(screen.getByLabelText(new RegExp(t.agentStartModel)));
+    fireEvent.mouseDown(select(t.agentStartModel));
     expect(await screen.findByRole('option', { name: 'gpt-b' })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: 'stale-model' })).not.toBeInTheDocument();
+  });
+
+  it('labels an alias row with its offered and original name, as the chat picker does', async () => {
+    const alias = { ...model('fast'), display_name: 'Same name', original_model_id: 'gpt-a' };
+    const plain = { ...model('gpt-b'), display_name: 'Same name' };
+    renderPanel(vi.fn().mockResolvedValue([alias, plain]));
+    await pickToken('Alpha');
+    fireEvent.mouseDown(select(t.agentStartModel));
+    expect(await screen.findByRole('option', { name: 'fast (gpt-a)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Same name' })).toBeInTheDocument();
   });
 
   it('preselects the template default model when listed, else the agent default', async () => {
     const fetchModels = vi.fn().mockResolvedValue([model('gpt-a'), model('gpt-b')]);
     const onStart = renderPanel(fetchModels, { template: { ...template, default_model: 'gpt-b' } });
     await pickToken('Alpha');
-    await waitFor(() =>
-      expect(screen.getByLabelText(new RegExp(t.agentStartModel))).toHaveTextContent('gpt-b'),
-    );
+    await waitFor(() => expect(select(t.agentStartModel)).toHaveTextContent('gpt-b'));
     submit();
     expect(onStart.mock.calls[0][1]).toMatchObject({ model: 'gpt-b' });
   });
@@ -142,9 +155,7 @@ describe('agent start panel model select', () => {
     await pickToken('Alpha');
     await waitFor(() => expect(fetchModels).toHaveBeenCalled());
     await waitFor(() =>
-      expect(screen.getByLabelText(new RegExp(t.agentStartModel))).toHaveTextContent(
-        t.agentStartModelAgentDefault,
-      ),
+      expect(select(t.agentStartModel)).toHaveTextContent(t.agentStartModelAgentDefault),
     );
     submit();
     expect(onStart.mock.calls[0][1]).not.toHaveProperty('model');
@@ -174,7 +185,7 @@ describe('agent start panel model select', () => {
     const fetchModels = vi.fn().mockResolvedValue([model('gpt-a')]);
     renderPanel(fetchModels, { tokens: [token({ server_override: 'srv_1' })] });
     await pickToken('Alpha');
-    fireEvent.mouseDown(screen.getByLabelText(new RegExp(t.agentStartModel)));
+    fireEvent.mouseDown(select(t.agentStartModel));
     const options = await screen.findAllByRole('option');
     expect(options.map((o) => o.textContent)).toEqual([t.agentStartModelAgentDefault]);
     expect(fetchModels).not.toHaveBeenCalled();

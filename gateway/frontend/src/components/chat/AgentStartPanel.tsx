@@ -14,6 +14,7 @@ import {
 } from '@mui/material';
 import type { AgentTemplateRef, ModelOption, PortalToken, VaultEntryRef } from '../../api';
 import type { Translation } from '../shared/types';
+import { modelOptionLabel } from './chatDerivations';
 import type { AgentStartParams } from './useAgentChat';
 
 // The tokens that may be the parent of a session of the template: usable ones with agent
@@ -206,7 +207,7 @@ export function AgentStartPanel({
         <MenuItem value="">{t.agentStartModelAgentDefault}</MenuItem>
         {models.map((m) => (
           <MenuItem key={m.id} value={m.id}>
-            {m.display_name || m.id}
+            {modelOptionLabel(m)}
           </MenuItem>
         ))}
       </TextField>

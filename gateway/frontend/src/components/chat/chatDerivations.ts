@@ -92,6 +92,20 @@ interface ModelPickerInput {
   modelOptions: Parameters<typeof loadedTitleOf>[0][];
 }
 
+// The label of a model row. A generated alias row (the name a token offers for
+// another model) reads "offered name (original name)". Not display_name: on an
+// alias row that is the TARGET's label, which would hide the name the user picks.
+// The chat's model picker and the agent start panel share this rule.
+export function modelOptionLabel(option: {
+  id: string;
+  display_name: string;
+  original_model_id?: string;
+}): string {
+  return option.original_model_id && option.original_model_id !== option.id
+    ? `${option.id} (${option.original_model_id})`
+    : option.display_name;
+}
+
 // Once a server override is IN EFFECT (the chat's own picked server, or the
 // run-as token's server when it locks the chat -- see effectiveServerOverride),
 // narrow the model dropdown to what that server actually offers (api.serverModels,
@@ -108,13 +122,7 @@ export function modelPickerOptionsOf(c: ModelPickerInput, t: Translation): Searc
   }
   return c.modelOptions.map((option) => ({
     value: option.id,
-    // A generated alias row (the name a token offers for another model) reads
-    // "offered name (original name)". Not display_name: on an alias row that is the
-    // TARGET's label, which would hide the name the user picks.
-    label:
-      option.original_model_id && option.original_model_id !== option.id
-        ? `${option.id} (${option.original_model_id})`
-        : option.display_name,
+    label: modelOptionLabel(option),
     loaded: option.loaded,
     loadedTitle: loadedTitleOf(option, t),
   }));
