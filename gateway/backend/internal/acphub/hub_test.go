@@ -1342,10 +1342,29 @@ func TestStartModelSelection(t *testing.T) {
 			t.Fatalf("err = %v, want a *StartError ending agent_error", err)
 		}
 	})
-	t.Run("an explicit model missing from the options is still sent", func(t *testing.T) {
+	t.Run("an explicit model missing from the options is skipped and logged", func(t *testing.T) {
 		got, logs := run(t, "", "not-listed", modelOptions)
-		if got != "not-listed" || strings.Contains(logs, skipLine) {
-			t.Fatalf("set %q, logs %s", got, logs)
+		if got != "" {
+			t.Fatalf("set %q, want none", got)
+		}
+		for _, want := range []string{"agents: start model not offered by the agent; skipped", "level=WARN", "template_id=", "session_id=ags_", "model=not-listed"} {
+			if !strings.Contains(logs, want) {
+				t.Fatalf("log lacks %q: %s", want, logs)
+			}
+		}
+	})
+	t.Run("a skipped start model does not fall back to the default", func(t *testing.T) {
+		got, _ := run(t, "gw-model", "not-listed", modelOptions)
+		if got != "" {
+			t.Fatalf("set %q, want none (the agent's own default)", got)
+		}
+	})
+	t.Run("a grouped start model is read", func(t *testing.T) {
+		if got, _ := run(t, "", "gw-model", groupedModelOptions); got != "gw-model" {
+			t.Fatalf("set %q", got)
+		}
+		if got, _ := run(t, "", "missing", groupedModelOptions); got != "" {
+			t.Fatalf("set %q, want none", got)
 		}
 	})
 	t.Run("an explicit model without a model option is logged as ignored", func(t *testing.T) {

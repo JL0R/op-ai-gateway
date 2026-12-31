@@ -783,13 +783,23 @@ func (s *session) becomeReady(acpID string, cfg json.RawMessage) {
 	s.finishStart(nil)
 }
 
-// startModel is the model to set on a fresh session: the one the start named,
-// else the template's default_model when the agent offers it. A default the
-// agent does not offer (the Codex image lists only what the gateway serves, so
-// a bundled name can be missing) is skipped, not a failed start; a model the
-// start named explicitly is applied as is, and its refusal fails the start.
+// startModel is the model to set on a fresh session: the one the start named
+// (explicit or the stored one), else the template's default_model. A model the
+// agent does not offer is skipped, not a failed start: the Codex image lists
+// only what the gateway serves, so a bundled name can be missing, and codex-acp
+// answers invalidParams for a name outside its availableModels (which would
+// otherwise wedge a chat that reuses its stored model on every start). A skipped
+// start model does not fall back to default_model: when the user picked
+// something the agent cannot serve, the agent's own default is the honest
+// outcome. A listed model the agent then refuses still fails the start. An
+// agent with no model option at all is left to the caller, which ignores it.
 func (s *session) startModel(cfg json.RawMessage) string {
 	if s.startModelName != "" {
+		if hasConfigOption(cfg, configOptModel) && !configOptionHasValue(cfg, configOptModel, s.startModelName) {
+			s.h.log.Warn("agents: start model not offered by the agent; skipped",
+				"template_id", s.templateID, "session_id", s.id, "model", s.startModelName)
+			return ""
+		}
 		return s.startModelName
 	}
 	def := s.tpl.DefaultModel

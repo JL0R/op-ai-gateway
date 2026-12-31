@@ -251,11 +251,16 @@ not the caller's, inactive, no `gateway:use`, or `agent_access` does not cover t
    token>"}]}`, sent only if the agent advertises `mcpCapabilities.http` and the parent token's `mcp_access`
    is not `none`.
 4. The agent's `sessionId` is stored as `acp_session_id` and the state becomes `ready`. The model is applied
-   through `session/set_config_option` when the agent offers a `model` option. An explicit start model
-   (`settings.model`, below) is sent, and a refusal fails the start (`agent_error` with the agent's message).
-   With no explicit model, the template's `default_model` is applied only if the option lists it; otherwise it
-   is skipped with an Info log, so a default the catalog hides never fails a start. An explicit model is
-   ignored, with an Info log, when the agent has no `model` option.
+   through `session/set_config_option` when the agent offers a `model` option. The start model (`settings.model`,
+   below, or the chat's stored one) is sent only if the option lists it, flat or grouped; otherwise it is skipped
+   with a Warn log `agents: start model not offered by the agent; skipped` (`template_id`, `session_id`,
+   `model`) and the session starts on the agent's own default. A skipped start model does not fall back to the
+   template's `default_model`: the agent's own default is the honest outcome when the user picked something the
+   agent cannot serve, and a stored model the agent stopped offering no longer wedges the chat. A listed model
+   the agent then refuses fails the start (`agent_error` with the agent's message). With no start model, the
+   template's `default_model` is applied only if the option lists it; otherwise it is skipped with an Info log, so
+   a default the catalog hides never fails a start. A start model is ignored, with an Info log, when the agent
+   has no `model` option.
 
 **The start model.** A portal first run and a `new_session` run accept `settings.model`. The check is in
 `PrepareAgentStart`, before any container starts: a model the parent token does not reach is
