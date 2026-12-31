@@ -24,7 +24,7 @@ file.
 
 | Variable | Meaning |
 | --- | --- |
-| `OP_GATEWAY_URL` | Public gateway URL. The run token is sent to this URL only. |
+| `OP_GATEWAY_URL` | Gateway URL: the origin of the public URL, without the portal path. The run token is sent to this URL only. |
 | `OP_RUN_TOKEN` | The session's run token. |
 | `OP_GIT_URL` | Repository URL, normally a gateway git-broker URL (`<gateway>/git/<host>/<path>`). Optional. |
 | `OP_GIT_REF` | Branch, tag or commit. Optional. |

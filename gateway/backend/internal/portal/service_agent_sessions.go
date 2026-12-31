@@ -309,8 +309,9 @@ func (s *Service) AgentSessionMCP(ctx context.Context, sess routing.AgentSession
 // AgentSessionAreas) and, with a repository and a writable owner all root,
 // OP_REPO_DIR, OP_WORKTREE_DIR and OP_BRANCH (agentRepoEnv), INITIAL_AGENT_MODE, and CODEX_CONFIG (only when the parent token has MCP access): the
 // gateway MCP server with its tool timeout, merged into a CODEX_CONFIG object a released
-// entry set (mergeGatewayMCPConfig). The values travel to the router only; nothing here is
-// logged or stored.
+// entry set (mergeGatewayMCPConfig). publicBase is the gateway URL agents reach it by (the
+// gateway hands the origin of its public URL, without the portal path). The values travel to
+// the router only; nothing here is logged or stored.
 func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSession, runToken, publicBase string, areas []InstanceAreaDTO) (map[string]string, error) {
 	env, err := s.ReleaseEnv(ctx, sess)
 	if err != nil {

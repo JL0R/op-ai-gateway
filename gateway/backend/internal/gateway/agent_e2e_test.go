@@ -844,7 +844,9 @@ func TestAgentEndToEnd(t *testing.T) {
 	// The public listener, and the hub with the production relay.
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
-	srv.PublicURL = ts.URL
+	// The public URL carries the portal's base path, as a deployment sets it for the mail
+	// links; the agent must still get the gateway's routes at the origin (#585).
+	srv.PublicURL = ts.URL + "/portal/"
 	hubLogs := &syncBuffer{}
 	deps := srv.newAgentHubDeps()
 	deps.Logger = slog.New(slog.NewTextHandler(hubLogs, &slog.HandlerOptions{Level: slog.LevelDebug}))

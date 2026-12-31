@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/url"
 	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -42,7 +43,7 @@ func (s *Server) newAgentHubDeps() acphub.Deps {
 		MCPForSession: func(ctx context.Context, sess routing.AgentSession) bool {
 			return s.Portal.AgentSessionMCP(ctx, sess)
 		},
-		PublicURL:       s.PublicURL,
+		PublicURL:       agentGatewayURL(s.PublicURL),
 		InstanceKey:     AgentInstanceKey,
 		ServerAgentLost: s.agentServerLost,
 		RevokeAreas: func(ctx context.Context, sessionID string) error {
@@ -59,6 +60,20 @@ func (s *Server) newAgentHubDeps() acphub.Deps {
 		},
 		Logger: slog.Default(),
 	}
+}
+
+// agentGatewayURL is the URL agent workloads reach the gateway by: the origin (scheme and
+// host) of the public URL. OP_AI_GATEWAY_PUBLIC_URL carries the portal's base path for the
+// mail links, but /v1, /mcp, /git, /vault/v1 and /broker are served at the origin, so a
+// path is dropped (#585). Plain HTTP and the unconfigured default stay as they are; a value
+// without a scheme and host is handed on trimmed.
+func agentGatewayURL(publicURL string) string {
+	raw := strings.TrimSpace(publicURL)
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.TrimRight(raw, "/")
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // RunAgentHub closes the chat turns a previous process left live (a turn that
@@ -146,7 +161,7 @@ func (e agentHubEnv) InstanceEnv(ctx context.Context, sess routing.AgentSession,
 	if err != nil {
 		return acphub.InstanceSpec{}, err
 	}
-	env, err := e.s.Portal.AgentInstanceEnv(ctx, sess, runToken, e.s.PublicURL, areas)
+	env, err := e.s.Portal.AgentInstanceEnv(ctx, sess, runToken, agentGatewayURL(e.s.PublicURL), areas)
 	if err != nil {
 		return acphub.InstanceSpec{}, err
 	}
