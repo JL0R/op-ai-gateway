@@ -54,6 +54,8 @@ func TestMigration154To157(t *testing.T) {
 				"task_permission_wait_seconds", "updated_at",
 				// Added by migration 166.
 				"state_dir", "sync_interval_seconds", "sync_mode", "workspace_gid", "workspace_uid",
+				// Added by migration 171.
+				"catalog_allow_http",
 			},
 			"resource_group_agents": {"created_at", "resource_group_id", "template_id"},
 			"agent_sessions": {

@@ -129,7 +129,11 @@ describe('Chat agent mode', () => {
     fireEvent.click(await screen.findByRole('option', { name: 'Codex' }));
     expect(await screen.findByTestId('agent-start-panel')).toBeInTheDocument();
     // The model controls are gone in agent mode.
-    expect(screen.queryByRole('combobox', { name: t.chatModel })).toBeNull();
+    // (the start panel's own model select carries the same label, so it is left out)
+    const panel = screen.getByTestId('agent-start-panel');
+    expect(
+      screen.queryAllByRole('combobox', { name: t.chatModel }).filter((el) => !panel.contains(el)),
+    ).toEqual([]);
   });
 
   it('opens an agent chat in agent mode, attached to its event stream, and never saves it', async () => {

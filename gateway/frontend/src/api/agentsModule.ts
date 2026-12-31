@@ -51,6 +51,8 @@ export type AgentTemplateRef = {
   repo_url?: string;
   repo_ref?: string;
   repo_user_editable?: boolean;
+  // The gateway model the template's sessions start with (empty: the agent's own default).
+  default_model?: string;
 };
 
 // A vault entry the caller may select for a token (never a value).

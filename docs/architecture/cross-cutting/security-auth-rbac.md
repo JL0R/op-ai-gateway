@@ -366,7 +366,7 @@ token format and `send_usage_limits`; Codex needs only the switch. Migration 112
 
 Codex's built-in image tool always asks for the bare model `gpt-image-2`, so a token cannot name a
 local image model through it. Every user and service token therefore carries `codex_image_target`
-(`api_tokens`, [migration 162](../reference/data-model.md#4-migration-history-169-migrations)):
+(`api_tokens`, [migration 162](../reference/data-model.md#4-migration-history-170-migrations)):
 `auto` (the default and the value every earlier token holds), `off`, or `mapping:<id>`
 ([ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough)). It is an ordinary, **non-gated** setting: it changes where the token's own
 image requests go and widens no access, so any editor may set it (it is not a
@@ -408,7 +408,7 @@ image requests go and widens no access, so any editor may set it (it is not a
 
 Codex's standalone web search (`POST /v1/alpha/search`, [MCP Gateway §19](mcp-gateway.md#19-codex-standalone-web-search)) is
 answered by the OpenAI subscription backend or by the gateway's own search, as the token's `codex_search_mode` says
-(`api_tokens`, [migration 163](../reference/data-model.md#4-migration-history-169-migrations); [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3):
+(`api_tokens`, [migration 163](../reference/data-model.md#4-migration-history-170-migrations); [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3):
 `auto` (the default and the value every earlier token holds; a stored empty value is read as `auto`), `gateway`, `vendor` or `off`. It is an
 ordinary, **non-gated** setting like `codex_image_target`: it widens no access, because the vendor path needs a
 subscription account the token may already use and the gateway path needs the token's own hosted web search instance,
@@ -2002,6 +2002,7 @@ Agent workloads ([Agent Workloads](agent-workloads.md), [ADR-176](../09-architec
   refusal (revoked, expired, session ended, parent disabled or expired, `agent_access` no longer covering the
   template, module off, address mismatch). The path gate runs before any read. The stored form is the SHA-256
   hash plus a sealed copy (`enc:`); a disk store without the capture key refuses agent sessions.
+- **Catalog fetch over http.** The reference image's catalog step sends the run token to the gateway URL to read `/v1/models`. An `https` URL is never downgraded and `http` on loopback is allowed; any other `http` would carry the token in the clear and needs the template's `catalog_allow_http` (default off, `OP_CATALOG_ALLOW_HTTP=1`; the `OP_` prefix is reserved, so a vault release cannot set it) ([Agent Workloads §3.1](agent-workloads.md#31-the-reference-image)).
 - **Address binding** (template `bind_run_token_address`, default on) accepts a run token only from an address
   the workload server's ServerAgent connects from, resolved like the access log (trusted proxy hops). It is
   defense in depth: it assumes the backend is reachable only through the trusted proxy chain, because a private

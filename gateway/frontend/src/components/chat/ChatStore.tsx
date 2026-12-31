@@ -280,6 +280,7 @@ export type ChatStore = {
   // Marks a chat as an agent chat of the template (before its session start is sent); an empty
   // template id takes the mark off again (the start failed).
   markAgentChat: (chatId: string, templateId: string) => void;
+  fetchAgentModels?: (runAsTokenId: string) => Promise<ModelOption[]>;
   // The agent endpoints the agent mode uses; absent in a render that never touches them.
   agentApi:
     | (Pick<
@@ -782,6 +783,7 @@ export function ChatStoreProvider({
   onRefresh,
   refreshModels,
   fetchModels,
+  fetchAgentModels,
   t,
   locale,
   userId = '',
@@ -849,6 +851,8 @@ export function ChatStoreProvider({
   // visibility). While a token without a server override is selected the picker lists
   // this instead of `models`. Optional so renders that never select a token keep working.
   fetchModels?: (runAsTokenId: string) => Promise<ModelOption[]>;
+  // The models an agent session of a run-as token may pick (the start panel's model select).
+  fetchAgentModels?: (runAsTokenId: string) => Promise<ModelOption[]>;
   t: Translation;
   // The portal's current UI language (the one `t` is in). The speech composer pre-fills its
   // language control with it (see the pre-fill effect), so a spoken answer follows the
@@ -3762,6 +3766,7 @@ export function ChatStoreProvider({
   const value: ChatStore = {
     agentTemplateId: activeChatId ? (agentChats[activeChatId] ?? '') : '',
     markAgentChat,
+    fetchAgentModels,
     agentApi:
       api.startAgentChatRun &&
       api.postAgentDecisions &&

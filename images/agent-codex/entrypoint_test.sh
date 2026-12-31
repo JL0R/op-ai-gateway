@@ -363,6 +363,111 @@ run_entry OP_GIT_URL= OP_WORKSPACE_DIR="$case/workspace"
 grep -q "^git " "$log" && fail "git called without OP_GIT_URL"
 pass "areas without a repository start in the workspace directory"
 
+# 15. op-codex-setup runs exactly once before codex-acp on every start path; a failing or
+# chatty setup never stops the start or reaches stdout; without a token it is not called.
+# with_setup <status> [stdout text]: stubs op-codex-setup and a codex-acp that share one
+# sequence log ($case/seq), so the order is visible.
+with_setup() {
+	cat >"$bin/op-codex-setup" <<STUB
+#!/bin/sh
+echo setup >>"$case/seq"
+echo "args: \$*" >>"$case/setup.args"
+echo "token \${OP_RUN_TOKEN:-}" >>"$case/setup.env"
+[ -n "$2" ] && echo "$2"
+echo "setup note on stderr" >&2
+exit $1
+STUB
+	cat >"$bin/codex-acp" <<STUB
+#!/bin/sh
+echo acp >>"$case/seq"
+echo "codex-acp started"
+STUB
+	chmod +x "$bin/op-codex-setup" "$bin/codex-acp"
+}
+# want_once: exactly "setup" then "acp", stdout holds only codex-acp's line.
+want_once() { # <label>
+	[ "$code" = 0 ] || fail "$1: exit code = $code: $(cat "$err")"
+	[ "$(cat "$case/seq" 2>/dev/null)" = "setup
+acp" ] || fail "$1: want setup once, then codex-acp; got: $(cat "$case/seq" 2>/dev/null)"
+	[ "$(cat "$out")" = "codex-acp started" ] || fail "$1: stdout = $(cat "$out")"
+	grep -q "setup note on stderr" "$err" || fail "$1: setup's stderr not forwarded"
+	grep -q opagt_secret "$case/setup.args" && fail "$1: run token in the setup's argv"
+}
+
+new_case setupfresh
+with_setup 0
+run_entry
+want_once "fresh clone"
+grep -q "token opagt_secret" "$case/setup.env" || fail "setup did not see OP_RUN_TOKEN in its environment"
+pass "setup runs once before codex-acp after a fresh clone"
+
+new_case setupkept
+with_setup 0
+mkdir -p "$repo/.git"
+run_entry
+want_once "kept repo"
+pass "setup runs once before codex-acp on a kept repository"
+
+new_case setupareas
+with_setup 0
+run_entry OP_GIT_URL= OP_WORKSPACE_DIR="$case/workspace"
+want_once "workspace dir"
+pass "setup runs once before codex-acp in the workspace directory"
+
+new_case setupnorepo
+with_setup 0
+run_entry OP_GIT_URL=
+want_once "no repository"
+pass "setup runs once before codex-acp without a repository"
+
+if [ -n "$realgit" ]; then
+	new_case setupshared
+	src=$case/src
+	bare=$case/origin.git
+	"$realgit" init -q -b main "$src" && "$realgit" -C "$src" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init \
+		&& "$realgit" clone -q --bare "$src" "$bare" || fail "cannot prepare the local repository"
+	rm -f "$bin/git" && ln -s "$realgit" "$bin/git"
+	with_setup 0
+	area=$case/area
+	out=$case/stdout
+	err=$case/stderr
+	env -i PATH="$bin:/usr/bin:/bin" HOME="$case" GIT_CONFIG_NOSYSTEM=1 \
+		OP_GATEWAY_URL="https://gw.example/" OP_RUN_TOKEN="opagt_secret" \
+		OP_GIT_URL="$bare" OP_GIT_REF=main OP_WORKSPACE_DIR="$area" \
+		OP_REPO_DIR="$area/me/repos/app" OP_WORKTREE_DIR="$area/me/repos/app/.worktrees/s1" OP_BRANCH="op/s1" \
+		sh "$entry" >"$out" 2>"$err"
+	code=$?
+	want_once "shared worktree"
+	pass "setup runs once before codex-acp in a shared worktree"
+fi
+
+new_case setupfails
+with_setup 1
+run_entry
+want_once "failing setup"
+grep -q "entrypoint: op-codex-setup failed (status 1); starting anyway" "$err" || fail "no failure line on stderr: $(cat "$err")"
+pass "a failing setup still starts codex-acp and says why on stderr"
+
+new_case setupstdout
+with_setup 0 "stray stdout from setup"
+run_entry
+want_once "setup writing to stdout"
+grep -q "stray stdout from setup" "$err" || fail "setup's stdout not folded into stderr"
+pass "setup's stdout never reaches the entrypoint's stdout"
+
+new_case setupnotoken
+with_setup 0
+run_entry OP_RUN_TOKEN= OP_GIT_URL=
+[ "$code" = 0 ] || fail "no token exit code = $code"
+[ -f "$case/seq" ] && [ "$(cat "$case/seq")" = acp ] || fail "no token: want only codex-acp, got: $(cat "$case/seq" 2>/dev/null)"
+pass "without OP_RUN_TOKEN setup is not called"
+
+new_case setupnourl
+with_setup 0
+run_entry OP_GATEWAY_URL= OP_GIT_URL=
+[ "$(cat "$case/seq" 2>/dev/null)" = acp ] || fail "no gateway url: want only codex-acp, got: $(cat "$case/seq" 2>/dev/null)"
+pass "without OP_GATEWAY_URL setup is not called"
+
 if [ "$failures" -ne 0 ]; then
 	echo "$failures check(s) failed" >&2
 	exit 1

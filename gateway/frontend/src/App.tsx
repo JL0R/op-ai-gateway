@@ -267,6 +267,12 @@ export default function App() {
     [api],
   );
 
+  // The models an agent session of the chosen token may pick (the agent start panel's select).
+  const fetchAgentModels = useCallback(
+    (runAsTokenId: string) => api.models(runAsTokenId, { agent: true }).then((res) => res.data),
+    [api],
+  );
+
   // The invite token was used (or refused): forget it and leave the invite address, so a reload
   // does not try the single-use token again.
   const handleFileProjectInviteHandled = useCallback(() => {
@@ -645,6 +651,7 @@ export default function App() {
           onRefresh={refreshPortalDataSilently}
           refreshModels={refreshModels}
           fetchModels={fetchTokenModels}
+          fetchAgentModels={fetchAgentModels}
           t={t}
           locale={locale}
           userId={userId}

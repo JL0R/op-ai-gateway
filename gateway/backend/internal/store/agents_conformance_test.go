@@ -50,7 +50,7 @@ func agentTemplateFixture(id, slug, containerID string) routing.AgentTemplate {
 		Approval: routing.AgentApprovalAutoReject, BindRunTokenAddress: false,
 		ApprovalWaitSeconds: 1800, TaskPermissionWaitSeconds: 300,
 		InitialMode: "plan", DefaultModel: "gw-model",
-		SyncMode: routing.AgentSyncInterval, SyncIntervalSeconds: 45, WorkspaceUID: 1001, WorkspaceGID: 1002, StateDir: "/home/node/.codex",
+		SyncMode: routing.AgentSyncInterval, SyncIntervalSeconds: 45, WorkspaceUID: 1001, WorkspaceGID: 1002, StateDir: "/home/node/.codex", CatalogAllowHTTP: true,
 		CreatedAt: agentTestNow, UpdatedAt: agentTestNow,
 	}
 }
@@ -126,11 +126,12 @@ func TestAgentStoreConformance(t *testing.T) {
 		upd.Slug, upd.ContainerID, upd.CreatedAt = "changed", "wc_3", now.Add(time.Hour)
 		upd.Name, upd.MaxSessions, upd.BindRunTokenAddress, upd.RepoHosts = "Renamed", 9, true, []string{"x.example.test"}
 		upd.SyncMode, upd.SyncIntervalSeconds, upd.WorkspaceUID, upd.WorkspaceGID, upd.StateDir = routing.AgentSyncStartEnd, 60, 0, 0, ""
+		upd.CatalogAllowHTTP = false
 		upd.UpdatedAt = now.Add(time.Minute)
 		got, err := s.UpdateAgentTemplate(ctx, upd)
 		if err != nil || got.Slug != "alpha" || got.ContainerID != "wc_1" || !got.CreatedAt.Equal(now) ||
 			got.Name != "Renamed" || got.MaxSessions != 9 || !got.BindRunTokenAddress || !reflect.DeepEqual(got.RepoHosts, []string{"x.example.test"}) ||
-			got.SyncMode != routing.AgentSyncStartEnd || got.SyncIntervalSeconds != 60 || got.WorkspaceUID != 0 || got.WorkspaceGID != 0 || got.StateDir != "" {
+			got.SyncMode != routing.AgentSyncStartEnd || got.SyncIntervalSeconds != 60 || got.WorkspaceUID != 0 || got.WorkspaceGID != 0 || got.StateDir != "" || got.CatalogAllowHTTP {
 			t.Fatalf("update = %+v, %v; want slug, container and created_at kept", got, err)
 		}
 		if _, err := s.UpdateAgentTemplate(ctx, agentTemplateFixture("agt_none", "n", "wc_3")); !errors.Is(err, ErrNotFound) {

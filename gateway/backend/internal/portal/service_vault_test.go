@@ -182,6 +182,7 @@ func TestVaultValidation(t *testing.T) {
 		}(), x.owner, ErrVaultFieldInvalid},
 		"env lower":            {func() VaultEntryInput { i := secretInput("e"); i.ReleaseEnv = "tok"; return i }(), x.owner, ErrVaultReleaseEnvInvalid},
 		"env OP_":              {func() VaultEntryInput { i := secretInput("e"); i.ReleaseEnv = "OP_TOKEN"; return i }(), x.owner, ErrVaultReleaseEnvInvalid},
+		"env OP_CATALOG":       {func() VaultEntryInput { i := secretInput("e"); i.ReleaseEnv = "OP_CATALOG_ALLOW_HTTP"; return i }(), x.owner, ErrVaultReleaseEnvInvalid},
 		"env reserved":         {func() VaultEntryInput { i := secretInput("e"); i.ReleaseEnv = "LD_PRELOAD"; return i }(), x.owner, ErrVaultReleaseEnvInvalid},
 		"env without release":  {func() VaultEntryInput { i := gitIn("github.com"); i.ReleaseEnv = "TOK"; return i }(), x.owner, ErrVaultReleaseRequired},
 		"secret no release":    {func() VaultEntryInput { i := secretInput("e"); i.ReleaseAllowed = false; return i }(), x.owner, ErrVaultReleaseRequired},

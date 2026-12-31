@@ -122,12 +122,12 @@ jobs:
           GOOS=darwin go vet ./...
 
   # The reference agent image (images/agent-codex) and its entrypoint are exercised
-  # nowhere else. The job runs on every push to main and, elsewhere, only when the image
-  # or this workflow changed: the first step diffs the changed paths against the base of
+  # nowhere else. The job runs on every push to main and, elsewhere, only when the image,
+  # gateway-connect or this workflow changed: the first step diffs the changed paths against the base of
   # the pull request or the push's previous head (no third-party paths filter), and the
   # later steps run only when it found something relevant.
   agent-image:
-    name: Agent image (build, entrypoint, ACP smoke)
+    name: Agent image (build, entrypoint, ACP smoke, live check)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -157,7 +157,7 @@ jobs:
                 if git cat-file -e "$base^{commit}" 2>/dev/null; then
                   # A failing diff must not read as "nothing changed": capture it first.
                   if files=$(git diff --name-only "$base" HEAD); then
-                    if ! printf '%s\n' "$files" | grep -E '^(images/agent-codex/|\.github/workflows/ci\.yml$)' >/dev/null; then
+                    if ! printf '%s\n' "$files" | grep -E '^(images/agent-codex/|gateway-connect/|\.github/workflows/ci\.yml$)' >/dev/null; then
                       run=false
                     fi
                   fi
@@ -169,7 +169,9 @@ jobs:
           echo "agent image checks run: $run"
       - name: Build the image
         if: steps.changed.outputs.run == 'true'
-        run: docker build -t op-agent-codex:ci images/agent-codex
+        # The context is the repository root (the image builds op-codex-setup from gateway-connect/);
+        # images/agent-codex/Dockerfile.dockerignore keeps it small.
+        run: docker build -f images/agent-codex/Dockerfile -t op-agent-codex:ci .
       # Under dash (the image's /bin/sh), the shell the entrypoint runs under in production.
       # The real-git case skips here: the image has no python3.
       - name: Entrypoint test inside the image
@@ -200,6 +202,12 @@ jobs:
           # The pinned version must be in the result line of the initialize request (id 1).
           grep -E '^\{"jsonrpc":"2\.0","id":1,"result":.*"agentInfo":\{[^}]*"version":"2\.16\.1"' acp-initialize.out > /dev/null ||
             { echo "no initialize result with agentInfo.version 2.16.1" >&2; exit 1; }
+      # The image's own entrypoint runs op-codex-setup against a stub gateway; real codex-acp must then
+      # offer the stub's models and the gateway's image and search tools. The script cleans up its stub
+      # and container and fails after 180 s.
+      - name: Live check of the gateway catalog and features
+        if: steps.changed.outputs.run == 'true'
+        run: sh images/agent-codex/livecheck/run.sh op-agent-codex:ci
 
   # The VM guest bundle: fetch the pinned upstream inputs (server-agent/guest/*.lock,
   # every download checked against its sha256), cross-build the static mke2fs in the

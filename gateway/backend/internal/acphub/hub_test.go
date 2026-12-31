@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"op-ai-gateway/internal/acp"
 	"op-ai-gateway/internal/routing"
 	"slices"
@@ -1260,4 +1261,138 @@ func TestTurnEndNamesItsTurnAndPrompter(t *testing.T) {
 		f.waitState(s.ID, routing.AgentStateReady)
 		last = turn
 	}
+}
+
+const groupedModelOptions = `[{"id":"model","name":"Model","type":"select","currentValue":"gpt-x","options":[{"group":"g","name":"G","options":[{"value":"gpt-x","name":"X"},{"value":"gw-model","name":"GW"}]}]}]`
+
+// setModel starts a session with the template default and the model of the start
+// request, and returns the value session/set_config_option got ("" when none).
+func setModel(t *testing.T, f *fixture, req StartRequest) string {
+	t.Helper()
+	if _, err := f.hub.Start(f.ctx, req); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	a := recv(t, f.relay.dialed, "dial")
+	if a.count(acp.MethodSessionSetConfig) == 0 {
+		return ""
+	}
+	var set struct {
+		ConfigID string `json:"configId"`
+		Value    string `json:"value"`
+	}
+	if err := json.Unmarshal(a.call(t, acp.MethodSessionSetConfig), &set); err != nil {
+		t.Fatal(err)
+	}
+	if set.ConfigID != "model" {
+		t.Fatalf("config id %q", set.ConfigID)
+	}
+	return set.Value
+}
+
+func TestStartModelSelection(t *testing.T) {
+	const skipLine = "agents: default_model not offered by the agent; skipped"
+	run := func(t *testing.T, def, model, options string) (string, string) {
+		t.Helper()
+		f := newFixture(t, func(tpl *routing.AgentTemplate) { tpl.DefaultModel = def })
+		var logs syncLog
+		f.hub.log = slog.New(slog.NewTextHandler(&logs, nil))
+		f.relay.script = func(int) agentScript { return agentScript{configOptions: options} }
+		req := f.startReq()
+		req.Model = model
+		return setModel(t, f, req), logs.String()
+	}
+	t.Run("an explicit model is set", func(t *testing.T) {
+		got, logs := run(t, "gw-model", "gpt-x", modelOptions)
+		if got != "gpt-x" || strings.Contains(logs, skipLine) {
+			t.Fatalf("set %q, logs %s", got, logs)
+		}
+	})
+	t.Run("the default is set when the agent offers it", func(t *testing.T) {
+		if got, _ := run(t, "gw-model", "", modelOptions); got != "gw-model" {
+			t.Fatalf("set %q", got)
+		}
+	})
+	t.Run("a default the agent does not offer is skipped and logged", func(t *testing.T) {
+		got, logs := run(t, "hidden-model", "", modelOptions)
+		if got != "" {
+			t.Fatalf("set %q, want none", got)
+		}
+		for _, want := range []string{skipLine, "template_id=", "session_id=ags_", "default_model=hidden-model"} {
+			if !strings.Contains(logs, want) {
+				t.Fatalf("log lacks %q: %s", want, logs)
+			}
+		}
+	})
+	t.Run("grouped options are read", func(t *testing.T) {
+		if got, _ := run(t, "gw-model", "", groupedModelOptions); got != "gw-model" {
+			t.Fatalf("grouped default: set %q", got)
+		}
+		if got, logs := run(t, "missing", "", groupedModelOptions); got != "" || !strings.Contains(logs, skipLine) {
+			t.Fatalf("grouped missing default: set %q, logs %s", got, logs)
+		}
+	})
+	t.Run("a refused explicit model fails the start", func(t *testing.T) {
+		f := newFixture(t, nil)
+		f.relay.script = func(int) agentScript { return agentScript{configOptions: modelOptions, refuseSetConfig: true} }
+		req := f.startReq()
+		req.Model = "gpt-x"
+		_, err := f.hub.Start(f.ctx, req)
+		var se *StartError
+		if !errors.As(err, &se) || se.EndReason != routing.AgentEndAgentError {
+			t.Fatalf("err = %v, want a *StartError ending agent_error", err)
+		}
+	})
+	t.Run("an explicit model missing from the options is skipped and logged", func(t *testing.T) {
+		got, logs := run(t, "", "not-listed", modelOptions)
+		if got != "" {
+			t.Fatalf("set %q, want none", got)
+		}
+		for _, want := range []string{"agents: start model not offered by the agent; skipped", "level=WARN", "template_id=", "session_id=ags_", "model=not-listed"} {
+			if !strings.Contains(logs, want) {
+				t.Fatalf("log lacks %q: %s", want, logs)
+			}
+		}
+	})
+	t.Run("a skipped start model does not fall back to the default", func(t *testing.T) {
+		got, _ := run(t, "gw-model", "not-listed", modelOptions)
+		if got != "" {
+			t.Fatalf("set %q, want none (the agent's own default)", got)
+		}
+	})
+	t.Run("a grouped start model is read", func(t *testing.T) {
+		if got, _ := run(t, "", "gw-model", groupedModelOptions); got != "gw-model" {
+			t.Fatalf("set %q", got)
+		}
+		if got, _ := run(t, "", "missing", groupedModelOptions); got != "" {
+			t.Fatalf("set %q, want none", got)
+		}
+	})
+	t.Run("an explicit model without a model option is logged as ignored", func(t *testing.T) {
+		got, logs := run(t, "", "gpt-x", `[{"id":"mode","name":"Mode","type":"select","options":[]}]`)
+		if got != "" {
+			t.Fatalf("set %q, want none", got)
+		}
+		for _, want := range []string{"agents: model choice ignored; the agent has no model option", "template_id=", "session_id=ags_", "model=gpt-x"} {
+			if !strings.Contains(logs, want) {
+				t.Fatalf("log lacks %q: %s", want, logs)
+			}
+		}
+	})
+}
+
+type syncLog struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (l *syncLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *syncLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }

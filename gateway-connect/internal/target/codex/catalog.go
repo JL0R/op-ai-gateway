@@ -32,23 +32,93 @@ import (
 // result with Codex itself and install it with a backup.
 
 // reasoningLevels are the gateway's canonical reasoning levels in rank
-// order, each with its Codex effort name and generic description.
-var reasoningLevels = []struct{ name, effort, description string }{
-	{"off", "none", "Kein Reasoning; direkte Antwort"},
-	{"minimal", "minimal", "Minimaler Reasoning-Aufwand"},
-	{"low", "low", "Weniger Reasoning-Aufwand"},
-	{"medium", "medium", "Mittlerer Reasoning-Aufwand"},
-	{"high", "high", "Hoher Reasoning-Aufwand"},
-	{"xhigh", "xhigh", "Sehr hoher Reasoning-Aufwand"},
-	{"max", "max", "Maximaler Reasoning-Aufwand"},
+// order, each with its Codex effort name. The descriptions are part of
+// CatalogTexts.
+var reasoningLevels = []struct{ name, effort string }{
+	{"off", "none"},
+	{"minimal", "minimal"},
+	{"low", "low"},
+	{"medium", "medium"},
+	{"high", "high"},
+	{"xhigh", "xhigh"},
+	{"max", "max"},
 }
 
-// capabilityLabels lists the reported capabilities in tooltip order.
-var capabilityLabels = [][2]string{
-	{"vision", "Bildeingabe"},
-	{"image", "Bildgenerierung"},
-	{"image_edit", "Bildbearbeitung"},
-	{"trained_for_tool_use", "Tool-Nutzung"},
+// capabilityNames lists the reported capabilities in tooltip order; the
+// labels are part of CatalogTexts.
+var capabilityNames = []string{"vision", "image", "image_edit", "trained_for_tool_use"}
+
+// CatalogTexts holds every user-facing string BuildCatalogWithTexts writes
+// into the catalog.
+type CatalogTexts struct {
+	// ModelIDPrefix starts every description, followed by the model id.
+	ModelIDPrefix string
+	// LocalWithContext is a format taking the provider name and the context
+	// (%s, %d); LocalWithoutContext takes the provider name and the
+	// provisional limit (%s, %s).
+	LocalWithContext, LocalWithoutContext string
+	// MissingContext is a format taking the slug and the fallback context
+	// (%s, %s).
+	MissingContext string
+	// CapabilitiesPrefix starts the capabilities line; Yes and No answer
+	// each flag.
+	CapabilitiesPrefix, Yes, No string
+	// CapabilityLabels maps a capability name to its label.
+	CapabilityLabels map[string]string
+	// ReasoningDescriptions maps a gateway reasoning level to its text.
+	ReasoningDescriptions map[string]string
+}
+
+// GermanCatalogTexts are the texts of the gateway-connect CLI.
+var GermanCatalogTexts = CatalogTexts{
+	ModelIDPrefix:       "Modell-ID: ",
+	LocalWithContext:    "Lokales Modell über %s. Kontext: %d Token (/v1/models).",
+	LocalWithoutContext: "Lokales Modell über %s. Kontext nicht gemeldet; vorläufiges Limit: %s Token.",
+	MissingContext:      "%s: context_length fehlt; verwende %s Token.",
+	CapabilitiesPrefix:  "Fähigkeiten: ",
+	Yes:                 "ja",
+	No:                  "nein",
+	CapabilityLabels: map[string]string{
+		"vision":               "Bildeingabe",
+		"image":                "Bildgenerierung",
+		"image_edit":           "Bildbearbeitung",
+		"trained_for_tool_use": "Tool-Nutzung",
+	},
+	ReasoningDescriptions: map[string]string{
+		"off":     "Kein Reasoning; direkte Antwort",
+		"minimal": "Minimaler Reasoning-Aufwand",
+		"low":     "Weniger Reasoning-Aufwand",
+		"medium":  "Mittlerer Reasoning-Aufwand",
+		"high":    "Hoher Reasoning-Aufwand",
+		"xhigh":   "Sehr hoher Reasoning-Aufwand",
+		"max":     "Maximaler Reasoning-Aufwand",
+	},
+}
+
+// EnglishCatalogTexts are the texts of the Codex agent image.
+var EnglishCatalogTexts = CatalogTexts{
+	ModelIDPrefix:       "Model ID: ",
+	LocalWithContext:    "Local model via %s. Context: %d tokens (/v1/models).",
+	LocalWithoutContext: "Local model via %s. Context not reported; provisional limit: %s tokens.",
+	MissingContext:      "%s: context_length missing; using %s tokens.",
+	CapabilitiesPrefix:  "Capabilities: ",
+	Yes:                 "yes",
+	No:                  "no",
+	CapabilityLabels: map[string]string{
+		"vision":               "Image input",
+		"image":                "Image generation",
+		"image_edit":           "Image editing",
+		"trained_for_tool_use": "Tool use",
+	},
+	ReasoningDescriptions: map[string]string{
+		"off":     "No reasoning; direct answer",
+		"minimal": "Minimal reasoning effort",
+		"low":     "Low reasoning effort",
+		"medium":  "Medium reasoning effort",
+		"high":    "High reasoning effort",
+		"xhigh":   "Very high reasoning effort",
+		"max":     "Maximum reasoning effort",
+	},
 }
 
 const (
@@ -64,11 +134,28 @@ const (
 // query parameters and headers. gatewayapi.ErrUnauthorized is returned
 // unchanged for HTTP 401/403.
 func FetchModels(ctx context.Context, provider map[string]any, timeout time.Duration) ([]gatewayapi.Row, error) {
-	endpoint, err := providerURL(provider, "/models")
+	return FetchModelsWith(ctx, provider, FetchOptions{Timeout: timeout})
+}
+
+// FetchOptions tunes how the gateway is reached. The zero value is what
+// FetchModels and FetchFeatures use.
+type FetchOptions struct {
+	Timeout time.Duration
+	// AllowPlainHTTP accepts an http base_url on any host, not only on a
+	// loopback one. An https URL is never downgraded.
+	AllowPlainHTTP bool
+	// Transport replaces the default HTTP transport (nil keeps it); tests
+	// use it for TLS trust and a custom dialer.
+	Transport http.RoundTripper
+}
+
+// FetchModelsWith is FetchModels with options.
+func FetchModelsWith(ctx context.Context, provider map[string]any, o FetchOptions) ([]gatewayapi.Row, error) {
+	endpoint, err := providerURL(provider, "/models", o.AllowPlainHTTP)
 	if err != nil {
 		return nil, err
 	}
-	client, err := providerClient(provider, timeout)
+	client, err := providerClient(provider, o)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +170,7 @@ func FetchModels(ctx context.Context, provider map[string]any, timeout time.Dura
 // providerClient builds the gateway client for provider: its token, its
 // http_headers and its env_http_headers, the way every request to the
 // gateway is made.
-func providerClient(provider map[string]any, timeout time.Duration) (*gatewayapi.Client, error) {
+func providerClient(provider map[string]any, o FetchOptions) (*gatewayapi.Client, error) {
 	header, err := providerHeaders(provider)
 	if err != nil {
 		return nil, err
@@ -96,7 +183,10 @@ func providerClient(provider map[string]any, timeout time.Duration) (*gatewayapi
 	if token != "" {
 		scheme = gatewayapi.Bearer
 	}
-	client := gatewayapi.New(token, scheme, timeout)
+	client := gatewayapi.New(token, scheme, o.Timeout)
+	if o.Transport != nil {
+		client.HTTP.Transport = o.Transport
+	}
 	client.Flavor = gatewayapi.FlavorOpenAI
 	client.Header = header
 	return client, nil
@@ -105,7 +195,7 @@ func providerClient(provider map[string]any, timeout time.Duration) (*gatewayapi
 // providerURL appends suffix (for example "/models") to base_url and merges
 // the provider's query_params after the URL's own query, like the
 // reference's urlencode.
-func providerURL(provider map[string]any, suffix string) (string, error) {
+func providerURL(provider map[string]any, suffix string, allowPlainHTTP bool) (string, error) {
 	base, _ := provider["base_url"].(string)
 	if base == "" {
 		return "", targetutil.Fail("Beim Provider fehlt base_url.")
@@ -114,7 +204,7 @@ func providerURL(provider map[string]any, suffix string) (string, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return "", targetutil.Fail("base_url muss eine HTTP(S)-Adresse ohne eingebettete Zugangsdaten sein.")
 	}
-	if u.Scheme == "http" && !gwurl.IsLoopback(u.Hostname()) {
+	if u.Scheme == "http" && !allowPlainHTTP && !gwurl.IsLoopback(u.Hostname()) {
 		return "", targetutil.Fail("HTTP ist nur für localhost oder eine Loopback-IP erlaubt.")
 	}
 	pairs := parseQuery(u.RawQuery)
@@ -469,10 +559,10 @@ func validCapabilities(v any, slug string) (map[string]any, error) {
 	if !ok {
 		return nil, targetutil.Fail("capabilities muss ein Objekt sein: " + slug)
 	}
-	for _, c := range capabilityLabels {
-		if raw, present := caps[c[0]]; present {
+	for _, name := range capabilityNames {
+		if raw, present := caps[name]; present {
 			if _, isBool := raw.(bool); !isBool {
-				return nil, targetutil.Fail(fmt.Sprintf("capabilities.%s muss true oder false sein: %s", c[0], slug))
+				return nil, targetutil.Fail(fmt.Sprintf("capabilities.%s muss true oder false sein: %s", name, slug))
 			}
 		}
 	}
@@ -595,6 +685,11 @@ func contains(list []any, s string) bool {
 // local customisations survive, vanished models stay hidden, and visible
 // models are ordered Codex routes first, then by display name.
 func BuildCatalog(rows []gatewayapi.Row, bundled, existing *jsonobj.Object, providerName string) (*jsonobj.Object, []string, error) {
+	return BuildCatalogWithTexts(rows, bundled, existing, providerName, GermanCatalogTexts)
+}
+
+// BuildCatalogWithTexts is BuildCatalog with the user-facing texts given.
+func BuildCatalogWithTexts(rows []gatewayapi.Row, bundled, existing *jsonobj.Object, providerName string, texts CatalogTexts) (*jsonobj.Object, []string, error) {
 	if providerName == "" {
 		providerName = "Gateway"
 	}
@@ -612,7 +707,7 @@ func BuildCatalog(rows []gatewayapi.Row, bundled, existing *jsonobj.Object, prov
 	}
 	c := &catalogMerge{
 		builtins: builtins, merged: hiddenBase(builtins, previous), previous: previous,
-		generic: localTemplate(bundledList), providerName: providerName,
+		generic: localTemplate(bundledList), providerName: providerName, texts: texts,
 	}
 
 	sortedRemote := slices.Clone(remote)
@@ -707,6 +802,7 @@ type catalogMerge struct {
 	// generic is the template of new local models.
 	generic      *jsonobj.Object
 	providerName string
+	texts        CatalogTexts
 	warnings     []string
 }
 
@@ -732,9 +828,9 @@ func (c *catalogMerge) mergeModel(row remoteModel, index int) (*jsonobj.Object, 
 	restoreLoadedSuffix(model, slug)
 	capabilities := mergedCapabilities(row, builtin, isBuiltin)
 	applyVision(model, capabilities)
-	applyReasoning(model, row.reasoning)
-	detail += capabilityDetails(capabilities)
-	model.Set("description", "Modell-ID: "+slug+"\n"+detail)
+	applyReasoning(model, row.reasoning, c.texts)
+	detail += capabilityDetails(capabilities, c.texts)
+	model.Set("description", c.texts.ModelIDPrefix+slug+"\n"+detail)
 	model.Set("visibility", "list")
 	model.Set("supported_in_api", true)
 	if context != nil {
@@ -776,7 +872,7 @@ func (c *catalogMerge) localModel(row remoteModel, index int) (*jsonobj.Object, 
 // a provisional limit (with a warning), and the description detail.
 func (c *catalogMerge) localContext(model *jsonobj.Object, row remoteModel) (any, string, error) {
 	if row.context > 0 {
-		return row.context, fmt.Sprintf("Lokales Modell über %s. Kontext: %d Token (/v1/models).", c.providerName, row.context), nil
+		return row.context, fmt.Sprintf(c.texts.LocalWithContext, c.providerName, row.context), nil
 	}
 	context := any(int64(fallbackContext))
 	if cw := targetutil.Get(model, "context_window"); targetutil.Truthy(cw) {
@@ -786,8 +882,8 @@ func (c *catalogMerge) localContext(model *jsonobj.Object, row remoteModel) (any
 	if err != nil {
 		return nil, "", err
 	}
-	c.warnings = append(c.warnings, fmt.Sprintf("%s: context_length fehlt; verwende %s Token.", row.slug, n))
-	return context, fmt.Sprintf("Lokales Modell über %s. Kontext nicht gemeldet; vorläufiges Limit: %s Token.", c.providerName, n), nil
+	c.warnings = append(c.warnings, fmt.Sprintf(c.texts.MissingContext, row.slug, n))
+	return context, fmt.Sprintf(c.texts.LocalWithoutContext, c.providerName, n), nil
 }
 
 // applyReasoning writes the gateway's reasoning levels and default into
@@ -795,7 +891,7 @@ func (c *catalogMerge) localContext(model *jsonobj.Object, row remoteModel) (any
 // entry's default_reasoning_level is null, so Codex sends no effort unless
 // the user picks one. Without reported levels the entry keeps its levels
 // and default.
-func applyReasoning(model *jsonobj.Object, reasoning *remoteReasoning) {
+func applyReasoning(model *jsonobj.Object, reasoning *remoteReasoning, texts CatalogTexts) {
 	if reasoning == nil {
 		return
 	}
@@ -807,7 +903,7 @@ func applyReasoning(model *jsonobj.Object, reasoning *remoteReasoning) {
 		}
 		o := &jsonobj.Object{}
 		o.Set("effort", level.effort)
-		o.Set("description", level.description)
+		o.Set("description", texts.ReasoningDescriptions[level.name])
 		levels = append(levels, o)
 		if level.name == reasoning.def {
 			def = level.effort
@@ -875,23 +971,23 @@ func applyVision(model *jsonobj.Object, capabilities map[string]any) {
 	model.Set("input_modalities", modalities)
 }
 
-// capabilityDetails is the "Fähigkeiten" line of the description, "" when
+// capabilityDetails is the capabilities line of the description, "" when
 // no known flag is reported.
-func capabilityDetails(capabilities map[string]any) string {
+func capabilityDetails(capabilities map[string]any, texts CatalogTexts) string {
 	var details []string
-	for _, c := range capabilityLabels {
-		if v, present := capabilities[c[0]]; present {
-			answer := "nein"
+	for _, name := range capabilityNames {
+		if v, present := capabilities[name]; present {
+			answer := texts.No
 			if v == true {
-				answer = "ja"
+				answer = texts.Yes
 			}
-			details = append(details, c[1]+": "+answer)
+			details = append(details, texts.CapabilityLabels[name]+": "+answer)
 		}
 	}
 	if len(details) == 0 {
 		return ""
 	}
-	return "\nFähigkeiten: " + strings.Join(details, "; ") + "."
+	return "\n" + texts.CapabilitiesPrefix + strings.Join(details, "; ") + "."
 }
 
 // pyIntPriority returns priority when it is a JSON integer, like the

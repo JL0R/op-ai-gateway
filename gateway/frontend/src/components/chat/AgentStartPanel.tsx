@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
   Button,
@@ -12,8 +12,9 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import type { AgentTemplateRef, PortalToken, VaultEntryRef } from '../../api';
+import type { AgentTemplateRef, ModelOption, PortalToken, VaultEntryRef } from '../../api';
 import type { Translation } from '../shared/types';
+import { modelOptionLabel } from './chatDerivations';
 import type { AgentStartParams } from './useAgentChat';
 
 // The tokens that may be the parent of a session of the template: usable ones with agent
@@ -40,6 +41,7 @@ export function AgentStartPanel({
   template,
   tokens,
   loadVaultEntries,
+  fetchModels,
   initialTokenId,
   busy,
   onStart,
@@ -48,6 +50,8 @@ export function AgentStartPanel({
   template: AgentTemplateRef;
   tokens: PortalToken[];
   loadVaultEntries: () => Promise<VaultEntryRef[]>;
+  // The agent models a token reaches (GET /api/portal/models?agent=1 as that token).
+  fetchModels: (tokenId: string) => Promise<ModelOption[]>;
   initialTokenId?: string;
   busy?: boolean;
   onStart: (prompt: string, params: AgentStartParams) => void;
@@ -62,6 +66,9 @@ export function AgentStartPanel({
   const [picked, setPicked] = useState<string[]>([]);
   const [prompt, setPrompt] = useState('');
   const [refused, setRefused] = useState(false);
+  // The models of the chosen token; '' stands for the agent default.
+  const [models, setModels] = useState<ModelOption[]>([]);
+  const [model, setModel] = useState('');
   const locked = template.repo_user_editable === false;
 
   useEffect(() => {
@@ -77,6 +84,40 @@ export function AgentStartPanel({
       cancelled = true;
     };
   }, [loadVaultEntries]);
+
+  // A token with a server override keeps its server-locked listing, so it offers only the
+  // agent default (the same rule as the chat picker).
+  const modelToken = parents.find((p) => p.id === tokenId);
+  const modelTokenId = modelToken && (modelToken.server_override ?? '') === '' ? tokenId : '';
+  const fetchModelsRef = useRef(fetchModels);
+  fetchModelsRef.current = fetchModels;
+  const defaultModel = template.default_model ?? '';
+
+  // Reloads the list when the token changes. A pick of the previous token's list never
+  // survives: it is reset to the template default when listed, else to the agent default.
+  // The cleanup drops a slow earlier fetch that lands after a newer one.
+  useEffect(() => {
+    setModels([]);
+    setModel('');
+    if (modelTokenId === '') return;
+    let cancelled = false;
+    fetchModelsRef
+      .current(modelTokenId)
+      .then((rows) => {
+        if (cancelled) return;
+        const list = Array.isArray(rows) ? rows : [];
+        setModels(list);
+        setModel(
+          defaultModel !== '' && list.some((m) => m.id === defaultModel) ? defaultModel : '',
+        );
+      })
+      .catch(() => {
+        // A failed fetch leaves the agent default as the only (usable) choice.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [modelTokenId, defaultModel]);
 
   const chooseToken = (id: string) => {
     setTokenId(id);
@@ -102,6 +143,7 @@ export function AgentStartPanel({
       tokenId,
       repo: { url: repoUrl.trim(), ref: repoRef.trim() },
       vaultIds: picked,
+      ...(model === '' ? {} : { model }),
     });
   };
 
@@ -151,6 +193,21 @@ export function AgentStartPanel({
         {parents.map((p) => (
           <MenuItem key={p.id} value={p.id}>
             {p.name}
+          </MenuItem>
+        ))}
+      </TextField>
+      <TextField
+        size="small"
+        select
+        label={t.agentStartModel}
+        value={model}
+        onChange={(e) => setModel(e.target.value)}
+        slotProps={{ select: { displayEmpty: true } }}
+      >
+        <MenuItem value="">{t.agentStartModelAgentDefault}</MenuItem>
+        {models.map((m) => (
+          <MenuItem key={m.id} value={m.id}>
+            {modelOptionLabel(m)}
           </MenuItem>
         ))}
       </TextField>

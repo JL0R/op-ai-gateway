@@ -73,6 +73,7 @@ function renderView(api: AgentChatApi, props: Partial<Parameters<typeof AgentCha
       template={null}
       tokens={[]}
       loadVaultEntries={() => Promise.resolve([])}
+      fetchModels={() => Promise.resolve([])}
       onStarting={onStarting}
       onStartFailed={onStartFailed}
       onError={onError}
@@ -695,6 +696,32 @@ describe('agent start panel', () => {
       }),
     );
     expect(onStarting).toHaveBeenCalledWith('chat_1', 'agt_1', 'fix it');
+  });
+
+  it('starts with the picked model in the run settings', async () => {
+    const api = makeApi(content({ agent_template_id: 'agt_1' }));
+    renderView(api, {
+      template,
+      tokens: [token({})],
+      fetchModels: () =>
+        Promise.resolve([{ id: 'gpt-a', display_name: 'gpt-a', flavors: ['openai'] } as never]),
+    });
+    await screen.findByTestId('agent-start-panel');
+    fireEvent.change(screen.getByLabelText(t.agentStartPromptLabel), { target: { value: 'go' } });
+    fireEvent.mouseDown(screen.getByLabelText(new RegExp(t.agentStartParentToken)));
+    fireEvent.click(await screen.findByRole('option', { name: 'Parent' }));
+    await waitFor(() => expect(screen.getByLabelText(new RegExp(t.agentStartModel))).toBeEnabled());
+    fireEvent.mouseDown(screen.getByLabelText(new RegExp(t.agentStartModel)));
+    fireEvent.click(await screen.findByRole('option', { name: 'gpt-a' }));
+    fireEvent.click(screen.getByRole('button', { name: t.agentStartButton }));
+    await waitFor(() =>
+      expect(api.startAgentChatRun).toHaveBeenCalledWith(
+        'chat_1',
+        expect.objectContaining({
+          settings: expect.objectContaining({ model: 'gpt-a', run_as_token_id: 'tok_1' }),
+        }),
+      ),
+    );
   });
 
   it('reports a failed start so the chat is no agent chat after all', async () => {

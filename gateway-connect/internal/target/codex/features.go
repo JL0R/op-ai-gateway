@@ -51,11 +51,16 @@ type Features struct {
 // older gateway answers 404, which is no error but "nothing offered".
 // gatewayapi.ErrUnauthorized is returned unchanged for HTTP 401/403.
 func FetchFeatures(ctx context.Context, provider map[string]any, timeout time.Duration) (Features, error) {
-	endpoint, err := providerURL(provider, "/codex/features")
+	return FetchFeaturesWith(ctx, provider, FetchOptions{Timeout: timeout})
+}
+
+// FetchFeaturesWith is FetchFeatures with options.
+func FetchFeaturesWith(ctx context.Context, provider map[string]any, o FetchOptions) (Features, error) {
+	endpoint, err := providerURL(provider, "/codex/features", o.AllowPlainHTTP)
 	if err != nil {
 		return Features{}, err
 	}
-	client, err := providerClient(provider, timeout)
+	client, err := providerClient(provider, o)
 	if err != nil {
 		return Features{}, err
 	}

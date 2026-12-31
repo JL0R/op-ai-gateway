@@ -80,7 +80,10 @@ type session struct {
 	startedOnce   bool
 	endDetail     string
 	configOptions json.RawMessage
-	lastActivity  time.Time
+	// startModelName is the model the start named (StartRequest.Model); only a
+	// fresh start applies it, recovery re-applies no model.
+	startModelName string
+	lastActivity   time.Time
 
 	// relayGone: the relay ended on its own and the end reason is being decided
 	// (instanceLossSettle); no new turn starts meanwhile (ErrNotReady).
@@ -649,8 +652,11 @@ func (s *session) setup(row routing.AgentSession) {
 		return
 	}
 	cfg := res.ConfigOptions
-	if s.tpl.DefaultModel != "" && hasConfigOption(cfg, configOptModel) {
-		val, _ := json.Marshal(s.tpl.DefaultModel)
+	if want := s.startModel(cfg); want != "" && !hasConfigOption(cfg, configOptModel) {
+		s.h.log.Info("agents: model choice ignored; the agent has no model option",
+			"template_id", s.templateID, "session_id", s.id, "model", want)
+	} else if want != "" {
+		val, _ := json.Marshal(want)
 		var setRes struct {
 			ConfigOptions json.RawMessage `json:"configOptions"`
 		}
@@ -775,6 +781,69 @@ func (s *session) becomeReady(acpID string, cfg json.RawMessage) {
 	s.save()
 	s.notifyState()
 	s.finishStart(nil)
+}
+
+// startModel is the model to set on a fresh session: the one the start named
+// (explicit or the stored one), else the template's default_model. A model the
+// agent does not offer is skipped, not a failed start: the Codex image lists
+// only what the gateway serves, so a bundled name can be missing, and codex-acp
+// answers invalidParams for a name outside its availableModels (which would
+// otherwise wedge a chat that reuses its stored model on every start). A skipped
+// start model does not fall back to default_model: when the user picked
+// something the agent cannot serve, the agent's own default is the honest
+// outcome. A listed model the agent then refuses still fails the start. An
+// agent with no model option at all is left to the caller, which ignores it.
+func (s *session) startModel(cfg json.RawMessage) string {
+	if s.startModelName != "" {
+		if hasConfigOption(cfg, configOptModel) && !configOptionHasValue(cfg, configOptModel, s.startModelName) {
+			s.h.log.Warn("agents: start model not offered by the agent; skipped",
+				"template_id", s.templateID, "session_id", s.id, "model", s.startModelName)
+			return ""
+		}
+		return s.startModelName
+	}
+	def := s.tpl.DefaultModel
+	if def == "" || !hasConfigOption(cfg, configOptModel) {
+		return ""
+	}
+	if !configOptionHasValue(cfg, configOptModel, def) {
+		s.h.log.Info("agents: default_model not offered by the agent; skipped",
+			"template_id", s.templateID, "session_id", s.id, "default_model", def)
+		return ""
+	}
+	return def
+}
+
+// configOptionHasValue reports whether the select option id of the ACP config
+// options offers value, in a flat list (options[].value) or in groups
+// (options[].options[].value).
+func configOptionHasValue(cfg json.RawMessage, id, value string) bool {
+	type choice struct {
+		Value   string   `json:"value"`
+		Options []choice `json:"options"`
+	}
+	var opts []struct {
+		ID      string   `json:"id"`
+		Options []choice `json:"options"`
+	}
+	if json.Unmarshal(cfg, &opts) != nil {
+		return false
+	}
+	var has func(cs []choice) bool
+	has = func(cs []choice) bool {
+		for _, c := range cs {
+			if c.Value == value || has(c.Options) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, o := range opts {
+		if o.ID == id && has(o.Options) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasConfigOption(cfg json.RawMessage, id string) bool {

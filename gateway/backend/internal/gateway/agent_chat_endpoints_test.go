@@ -47,6 +47,8 @@ type chatFakeAgent struct {
 	promptCaps acp.PromptCapabilities
 	// configs receives every session/set_config_option; only the option "model" exists.
 	configs chan acp.SetConfigOptionRequest
+	// modelOptions, when set, is the config-options document session/new returns.
+	modelOptions string
 }
 
 func (a *chatFakeAgent) HandleNotification(_ context.Context, method string, _ json.RawMessage) {
@@ -90,7 +92,11 @@ func (a *chatFakeAgent) HandleRequest(ctx context.Context, method string, params
 			_ = json.Unmarshal(params, &req)
 			a.newReqs <- req
 		}
-		return acp.NewSessionResponse{SessionID: "acp-1"}, nil
+		res := acp.NewSessionResponse{SessionID: "acp-1"}
+		if a.modelOptions != "" {
+			res.ConfigOptions = json.RawMessage(a.modelOptions)
+		}
+		return res, nil
 	case acp.MethodSessionPrompt:
 		var req acp.PromptRequest
 		_ = json.Unmarshal(params, &req)
@@ -143,6 +149,8 @@ type chatFakeRelay struct {
 	modes    chan string
 	configs  chan acp.SetConfigOptionRequest
 	caps     acp.PromptCapabilities
+	// modelOptions is handed to every agent as its session/new config options.
+	modelOptions string
 }
 
 func newChatFakeRelay() *chatFakeRelay {
@@ -161,7 +169,7 @@ func (r *chatFakeRelay) Dial(_ context.Context, _, _ string, spec acphub.Instanc
 	}
 	hubSide, agentSide := net.Pipe()
 	r.mu.Lock()
-	a := &chatFakeAgent{prompts: r.prompts, canceled: r.canceled, mcpHTTP: r.mcpHTTP, newReqs: r.newReqs, modes: r.modes, promptCaps: r.caps, configs: r.configs}
+	a := &chatFakeAgent{prompts: r.prompts, canceled: r.canceled, mcpHTTP: r.mcpHTTP, newReqs: r.newReqs, modes: r.modes, promptCaps: r.caps, configs: r.configs, modelOptions: r.modelOptions}
 	r.mu.Unlock()
 	r.mu.Lock()
 	a.prompt = r.prompt
@@ -1060,5 +1068,177 @@ func TestChatSyncStateForReaders(t *testing.T) {
 	}
 	if code, data := readSync(x.owner, chatID); code != http.StatusOK || len(data) != 0 {
 		t.Fatalf("unreachable router = %d %+v", code, data)
+	}
+}
+
+// ---- the start model ----
+
+const chatModelOptions = `[{"id":"model","name":"Model","type":"select","currentValue":"gpt-x","options":[{"value":"gpt-x","name":"X"},{"value":"gw-chat","name":"GW"}]}]`
+
+// seedAgentModels offers an openai model (gw-chat) and an anthropic-only model
+// (claude-only) to every token of the environment.
+func (x *agentChatEnv) seedAgentModels(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	rs := x.srv.Routes
+	for i, m := range []struct {
+		name, flavor string
+	}{{"gw-chat", routing.APIFlavorOpenAI}, {"claude-only", routing.APIFlavorAnthropic}} {
+		id := "agmodel" + string(rune('a'+i))
+		if err := rs.CreateAIServer(ctx, routing.AIServer{ID: "srv_" + id, Name: id, Domain: id + ".example.test", Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rs.CreateApplication(ctx, routing.Application{ID: "app_" + id, ServerID: "srv_" + id, Type: routing.ProviderVLLM, Port: 8000, Scheme: "http", APIFlavors: []string{m.flavor}, MessagesMode: routing.EndpointModeTranslate, Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rs.CreateMapping(ctx, routing.ModelMapping{ID: "map_" + id, ApplicationID: "app_" + id, GatewayModelName: m.name, AppModelName: m.name, Status: routing.ServerStatusActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (x *agentChatEnv) agentModelList(t *testing.T, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/portal/models"+query, nil)
+	req.AddCookie(x.owner)
+	req.Header.Set(runAsHeaderName, "tok_agent_owner")
+	rec := httptest.NewRecorder()
+	x.srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestPortalModelsAgentList(t *testing.T) {
+	x := newAgentChatEnv(t)
+	x.seedAgentModels(t)
+	ids := func(rec *httptest.ResponseRecorder) []string {
+		t.Helper()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Data []portal.ModelDTO `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, m := range out.Data {
+			got = append(got, m.ID)
+		}
+		return got
+	}
+	if got := ids(x.agentModelList(t, "")); !slices.Contains(got, "claude-only") || !slices.Contains(got, "gw-chat") {
+		t.Fatalf("the full list = %v, want both models", got)
+	}
+	if got := ids(x.agentModelList(t, "?agent=1")); !slices.Contains(got, "gw-chat") || slices.Contains(got, "claude-only") {
+		t.Fatalf("agent list = %v, want gw-chat and no anthropic-only model", got)
+	}
+	// Without the run-as header there is no token to narrow by.
+	req := httptest.NewRequest(http.MethodGet, "/api/portal/models?agent=1", nil)
+	req.AddCookie(x.owner)
+	rec := httptest.NewRecorder()
+	x.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "portal.models_agent_requires_run_as" {
+		t.Fatalf("agent=1 without run-as = %d %s", rec.Code, rec.Body.String())
+	}
+	// With manage it is the existing conflict.
+	if rec := x.agentModelList(t, "?agent=1&manage=1"); rec.Code != http.StatusBadRequest || errorCode(t, rec) != "portal.models_run_as_conflict" {
+		t.Fatalf("agent=1 with manage = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAgentChatStartModel(t *testing.T) {
+	x := newAgentChatEnv(t)
+	x.seedAgentModels(t)
+	x.relay.configs = make(chan acp.SetConfigOptionRequest, 4)
+	x.relay.modelOptions = chatModelOptions
+	chatID := x.newChat(t, x.owner)
+	gwLogs := &syncBuffer{}
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(gwLogs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevLog) })
+
+	// A stale form names a model the token does not reach: refused before any container starts.
+	stale := x.firstSettings()
+	stale["model"] = "claude-only"
+	rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/chats/"+chatID+"/runs", x.runBody("hi", stale))
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "agents.model_not_allowed" {
+		t.Fatalf("unreachable model = %d %s", rec.Code, rec.Body.String())
+	}
+	if rows, _ := x.srv.Routes.AgentSessionsByUser(context.Background(), "usr_owner"); len(rows) != 0 {
+		t.Fatalf("a refused start created sessions: %+v", rows)
+	}
+	x.relay.mu.Lock()
+	dialed := len(x.relay.envs)
+	x.relay.mu.Unlock()
+	if dialed != 0 {
+		t.Fatalf("a refused start dialed %d instances", dialed)
+	}
+
+	ok := x.firstSettings()
+	ok["model"] = "gw-chat"
+	x.startRun(t, chatID, "hi", ok)
+	recvPrompt(t, x.relay.prompts)
+	select {
+	case got := <-x.relay.configs:
+		if got.ConfigID != "model" || string(got.Value) != `"gw-chat"` {
+			t.Fatalf("set_config_option %+v", got)
+		}
+	case <-time.After(agentTestWait):
+		t.Fatal("the chosen model was not set on the session")
+	}
+	x.waitTurnDone(t, chatID, `"end_turn"`)
+	// The model survives BindAgentChat.
+	if got := x.chatSettings(t, chatID).Model; got != "gw-chat" {
+		t.Fatalf("stored model %q, want gw-chat", got)
+	}
+
+	// A new session without settings reuses it while the token still reaches it.
+	newSession := func() {
+		t.Helper()
+		sessID := x.chatSettings(t, chatID).AgentSessionID
+		if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/agents/sessions/"+sessID+"/stop", ""); rec.Code != http.StatusOK {
+			t.Fatalf("stop = %d %s", rec.Code, rec.Body.String())
+		}
+		raw, _ := json.Marshal(map[string]any{"user_message": "again", "new_session": true, "settings": map[string]any{}})
+		if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/chats/"+chatID+"/runs", string(raw)); rec.Code != http.StatusCreated {
+			t.Fatalf("new_session = %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	newSession()
+	select {
+	case got := <-x.relay.configs:
+		if string(got.Value) != `"gw-chat"` {
+			t.Fatalf("new session set %+v, want the stored model", got)
+		}
+	case <-time.After(agentTestWait):
+		t.Fatal("the new session did not reuse the stored model")
+	}
+	if strings.Contains(gwLogs.String(), "stored model no longer reachable") {
+		t.Fatalf("a reachable stored model was dropped: %s", gwLogs.String())
+	}
+	x.waitTurnDone(t, chatID, "done: again")
+
+	// The token loses the model: the stored one is dropped for the next start (no 400),
+	// logged, and kept in the chat settings.
+	if err := x.srv.Routes.DeleteMapping(context.Background(), "map_agmodela"); err != nil {
+		t.Fatal(err)
+	}
+	newSession()
+	recvPrompt(t, x.relay.prompts)
+	select {
+	case got := <-x.relay.configs:
+		t.Fatalf("an unreachable stored model was set: %+v", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+	logs := gwLogs.String()
+	for _, want := range []string{"agents: stored model no longer reachable; using the agent default", "template_id=" + x.template.ID, "session_id=ags_", "model=gw-chat"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("log lacks %q: %s", want, logs)
+		}
+	}
+	if got := x.chatSettings(t, chatID).Model; got != "gw-chat" {
+		t.Fatalf("stored model %q, want the dropped choice kept", got)
 	}
 }

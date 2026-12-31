@@ -2,7 +2,7 @@
 # Copyright (C) 2026 OnPrem AI Gateway contributors
 
 .PHONY: test test-go test-ui test-e2e dev run-gateway fmt lint lint-go lint-docs lint-fix \
-	lint-install hooks update-model-prices op-acp test-agent-image-entrypoint guest-bundle test-vm-e2e \
+	lint-install hooks update-model-prices op-acp test-agent-image-entrypoint test-agent-image-live build-agent-image guest-bundle test-vm-e2e \
 	sonar-up sonar-coverage sonar-scan sonar-gate sonar-findings sonar-branch-findings sonar-down
 
 test: test-go test-ui
@@ -109,6 +109,16 @@ test-vm-e2e:
 # Entrypoint test of the Codex reference agent image (stub git/codex-acp; no Docker).
 test-agent-image-entrypoint:
 	sh images/agent-codex/entrypoint_test.sh
+
+# Live check of a built agent image against a stub gateway (needs Docker; IMAGE defaults to the
+# dev build): the catalog and features op-codex-setup writes must reach real codex-acp.
+test-agent-image-live:
+	sh images/agent-codex/livecheck/run.sh $(or $(IMAGE),op-agent-codex:dev)
+
+# Builds the Codex reference agent image. The context is the repository root (the image builds
+# op-codex-setup from gateway-connect/); Dockerfile.dockerignore keeps it small.
+build-agent-image:
+	docker build -f images/agent-codex/Dockerfile -t op-agent-codex:dev .
 
 test-ui:
 	cd gateway/frontend && npm test

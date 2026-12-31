@@ -357,6 +357,9 @@ export type AgentRunBody = {
   settings: {
     agent_template_id: string;
     run_as_token_id: string;
+    // The model the session starts with; omitted for the agent default (the backend then keeps
+    // a still-reachable stored model).
+    model?: string;
     repo?: { url: string; ref: string };
     vault_entry_ids?: string[];
   };

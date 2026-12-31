@@ -49,6 +49,7 @@ export type AgentTemplate = {
   max_session_seconds: number;
   approval: AgentApproval;
   bind_run_token_address: boolean;
+  catalog_allow_http: boolean;
   approval_wait_seconds: number;
   task_permission_wait_seconds: number;
   initial_mode: string;
@@ -83,6 +84,7 @@ export type AgentTemplateRequest = {
   max_session_seconds: number;
   approval: AgentApproval;
   bind_run_token_address: boolean;
+  catalog_allow_http: boolean;
   approval_wait_seconds: number;
   task_permission_wait_seconds: number;
   initial_mode: string;

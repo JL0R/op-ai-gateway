@@ -29,6 +29,9 @@ var (
 	// ErrAgentRepoNotAllowed: the start names a repository the template does
 	// not let the user choose (not editable, or a host outside repo_hosts). 400.
 	ErrAgentRepoNotAllowed = errors.New("agents.repo_not_allowed")
+	// ErrAgentModelNotAllowed: the start names a model the parent token does
+	// not reach (not in AgentModels), e.g. from a stale portal form. 400.
+	ErrAgentModelNotAllowed = errors.New("agents.model_not_allowed")
 	// ErrAgentSessionNotFound: no session the caller may see has this id. 404.
 	ErrAgentSessionNotFound = errors.New("agents.session_not_found")
 )
@@ -41,6 +44,9 @@ const (
 	EnvGitRef           = "OP_GIT_REF"
 	EnvSessionID        = "OP_SESSION_ID"
 	EnvInitialAgentMode = "INITIAL_AGENT_MODE"
+	// EnvCatalogAllowHTTP is "1" when the template lets the container fetch
+	// the model catalog over plain http (catalog_allow_http); unset otherwise.
+	EnvCatalogAllowHTTP = "OP_CATALOG_ALLOW_HTTP"
 	// EnvWorkspaceDir is where the instance sees its live-synced areas
 	// (AgentWorkspaceDir), set only when it gets areas.
 	EnvWorkspaceDir = "OP_WORKSPACE_DIR"
@@ -67,6 +73,8 @@ type AgentStartInput struct {
 	Repo          *AgentRepoInput
 	ParentTokenID string
 	VaultEntryIDs *[]string
+	// Model is the model to start the agent with; empty takes the template's.
+	Model string
 }
 
 // AgentStartPlan is a checked start: everything the hub needs to start it.
@@ -77,6 +85,7 @@ type AgentStartPlan struct {
 	RepoURL       string
 	RepoRef       string
 	VaultEntryIDs []string
+	Model         string
 }
 
 // PrepareAgentStart checks a session start for principal (spec §3, Start 1):
@@ -84,8 +93,9 @@ type AgentStartPlan struct {
 // ErrAgentNotFound), the parent token (a portal session must name one of its
 // own tokens, ErrAgentParentRequired when it names none; a bearer is its own
 // parent), the parent's agent access (ErrAgentAccessNone), the repository and
-// the vault selection, and that agent sessions can be sealed at all
-// (ErrAgentKeyRequired). It reads everything live and writes nothing.
+// the vault selection, the model (a non-empty one must be in AgentModels of
+// the parent, else ErrAgentModelNotAllowed), and that agent sessions can be
+// sealed at all (ErrAgentKeyRequired). It reads everything live and writes nothing.
 func (s *Service) PrepareAgentStart(ctx context.Context, principal auth.Token, in AgentStartInput) (AgentStartPlan, error) {
 	if err := s.RequireAgentsModule(ctx); err != nil {
 		return AgentStartPlan{}, err
@@ -108,10 +118,14 @@ func (s *Service) PrepareAgentStart(ctx context.Context, principal auth.Token, i
 	if !ok {
 		return AgentStartPlan{}, ErrAgentNotFound
 	}
-	if err := s.requireParentCoversTemplate(ctx, parentID, principal.UserID, tpl.ID); err != nil {
+	parent, err := s.requireParentCoversTemplate(ctx, parentID, principal.UserID, tpl.ID)
+	if err != nil {
 		return AgentStartPlan{}, err
 	}
-	plan := AgentStartPlan{Template: tpl, UserID: principal.UserID, ParentTokenID: parentID, RepoURL: tpl.RepoURL, RepoRef: tpl.RepoRef}
+	if err := s.requireAgentModel(ctx, parent, in.Model); err != nil {
+		return AgentStartPlan{}, err
+	}
+	plan := AgentStartPlan{Model: in.Model, Template: tpl, UserID: principal.UserID, ParentTokenID: parentID, RepoURL: tpl.RepoURL, RepoRef: tpl.RepoRef}
 	if err := agentStartRepo(&plan, tpl, in.Repo); err != nil {
 		return AgentStartPlan{}, err
 	}
@@ -145,26 +159,26 @@ func agentStartParentID(principal auth.Token, named string) (string, error) {
 // requireParentCoversTemplate checks that the parent token exists, is live and
 // owned by userID, and may start the template; any refusal is
 // ErrAgentAccessNone.
-func (s *Service) requireParentCoversTemplate(ctx context.Context, parentID, userID, templateID string) error {
+func (s *Service) requireParentCoversTemplate(ctx context.Context, parentID, userID, templateID string) (auth.Token, error) {
 	record, err := s.tokens.TokenByID(ctx, parentID)
 	if errors.Is(err, storeerr.ErrNotFound) {
-		return ErrAgentAccessNone
+		return auth.Token{}, ErrAgentAccessNone
 	}
 	if err != nil {
-		return err
+		return auth.Token{}, err
 	}
 	parent, ok := s.liveParentToken(ctx, record, userID)
 	if !ok {
-		return ErrAgentAccessNone
+		return auth.Token{}, ErrAgentAccessNone
 	}
 	_, covers, err := s.usableTemplate(ctx, parent, templateID)
 	if err != nil {
-		return err
+		return auth.Token{}, err
 	}
 	if !covers {
-		return ErrAgentAccessNone
+		return auth.Token{}, ErrAgentAccessNone
 	}
-	return nil
+	return parent, nil
 }
 
 // agentStartVaultEntries is the start's vault selection: the one named at
@@ -307,7 +321,7 @@ func (s *Service) AgentSessionMCP(ctx context.Context, sess routing.AgentSession
 // repository) and OP_GIT_REF when the session has a repository,
 // OP_WORKSPACE_DIR=/workspace when the instance gets areas (see
 // AgentSessionAreas) and, with a repository and a writable owner all root,
-// OP_REPO_DIR, OP_WORKTREE_DIR and OP_BRANCH (agentRepoEnv), INITIAL_AGENT_MODE, and CODEX_CONFIG (only when the parent token has MCP access): the
+// OP_REPO_DIR, OP_WORKTREE_DIR and OP_BRANCH (agentRepoEnv), INITIAL_AGENT_MODE, OP_CATALOG_ALLOW_HTTP=1 (only when the template sets catalog_allow_http), and CODEX_CONFIG (only when the parent token has MCP access): the
 // gateway MCP server with its tool timeout, merged into a CODEX_CONFIG object a released
 // entry set (mergeGatewayMCPConfig). publicBase is the gateway URL agents reach it by (the
 // gateway hands the origin of its public URL, without the portal path). The values travel to
@@ -344,6 +358,11 @@ func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSessio
 		mode = defaultAgentInitialMode
 	}
 	env[EnvInitialAgentMode] = mode
+	if tpl.CatalogAllowHTTP {
+		env[EnvCatalogAllowHTTP] = "1"
+	} else {
+		delete(env, EnvCatalogAllowHTTP)
+	}
 	if s.AgentSessionMCP(ctx, sess) {
 		env[EnvCodexConfig] = mergeGatewayMCPConfig(env[EnvCodexConfig], base+"/mcp")
 	}

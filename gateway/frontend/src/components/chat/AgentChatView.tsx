@@ -3,7 +3,7 @@
 
 import { useCallback, useState } from 'react';
 import { Alert, Box, Button, Stack, TextField, Typography } from '@mui/material';
-import type { AgentTemplateRef, PortalToken, VaultEntryRef } from '../../api';
+import type { AgentTemplateRef, ModelOption, PortalToken, VaultEntryRef } from '../../api';
 import type { Translation } from '../shared/types';
 import { agentEndReasonLabel } from '../AgentSessionsTable';
 import { AgentStartPanel } from './AgentStartPanel';
@@ -28,6 +28,7 @@ export function AgentChatView({
   template,
   tokens,
   loadVaultEntries,
+  fetchModels,
   onStarting,
   onStartFailed,
   onError,
@@ -40,6 +41,7 @@ export function AgentChatView({
   template: AgentTemplateRef | null;
   tokens: PortalToken[];
   loadVaultEntries: () => Promise<VaultEntryRef[]>;
+  fetchModels: (tokenId: string) => Promise<ModelOption[]>;
   // Called before a session start's request: the chat is an agent chat from here on, whose
   // document the server owns.
   onStarting: (chatId: string, templateId: string, firstPrompt: string) => void | Promise<void>;
@@ -83,6 +85,7 @@ export function AgentChatView({
         template={template}
         tokens={tokens}
         loadVaultEntries={loadVaultEntries}
+        fetchModels={fetchModels}
         busy={starting}
         onStart={(prompt, params) => void start(prompt, params)}
       />
