@@ -121,11 +121,15 @@ func (s *Service) SetAgentIdleSwitchGate(fn func(containerID string, apply func(
 
 // --- auto-switch --------------------------------------------------------------
 
-// AutoSwitchWorkloadImages is one pass of the auto-update at now. Each
-// definition with image_auto_update on a catalog image gets an auto switch
-// when the latest version of its image is newer by build time (never a
-// downgrade), it has no open switch, and that version has not failed on its
-// server (imageFailedOnServer). A generic or MCP definition on an agent
+// AutoSwitchWorkloadImages is one pass of the auto-update at now. An auto
+// switch still queued (its image not written) whose target is no longer the
+// latest version of its image is superseded first
+// (supersedeOutdatedAutoSwitch), so a version that cannot reach a server
+// (a failed copy, a missing platform) does not hold the definition back from
+// a newer one. Each definition with image_auto_update on a catalog image
+// gets an auto switch when the latest version of its image is newer by
+// build time (never a downgrade), it has no open switch, and that version
+// has not failed on its server (imageFailedOnServer). A generic or MCP definition on an agent
 // known not to declare AgentFeatureWorkloadImageApplyWhenIdle gets the
 // switch failed with copy.agent_too_old instead, once per version until the
 // agent declares it. Then every open auto switch advances
@@ -152,10 +156,19 @@ func (s *Service) AutoSwitchWorkloadImages(ctx context.Context, now time.Time) e
 		return err
 	}
 	hasOpen := map[string]bool{}
+	var errs []error
 	for _, sw := range open {
+		if autoSwitchOutdated(sw, versions) {
+			superseded, err := s.supersedeOutdatedAutoSwitch(ctx, sw.ID, versions, now)
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if superseded {
+				continue
+			}
+		}
 		hasOpen[sw.ContainerID] = true
 	}
-	var errs []error
 	switchesOn := map[string][]routing.WorkloadImageSwitch{}
 	for _, c := range defs {
 		if !c.ImageAutoUpdate || hasOpen[c.ID] {
@@ -177,6 +190,43 @@ func (s *Service) AutoSwitchWorkloadImages(ctx context.Context, now time.Time) e
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// autoSwitchOutdated reports whether sw is a queued auto switch whose
+// target is no longer the latest version of its image in versions: a newer
+// one is ready, or the target left the catalog while another version is
+// ready.
+func autoSwitchOutdated(sw routing.WorkloadImageSwitch, versions map[string][]*workloadImageVersion) bool {
+	if sw.Mode != routing.WorkloadImageSwitchAuto || sw.State != routing.WorkloadImageSwitchQueued {
+		return false
+	}
+	name, digest, ok := routing.ParseImageReference(sw.ToImage)
+	if !ok {
+		return false
+	}
+	latest := latestImageVersion(versions[name])
+	if latest == nil || !latest.hasMeta || latest.meta.IndexDigest == digest {
+		return false
+	}
+	at := imageVersionRank(versions[name], digest)
+	return at < 0 || slices.Index(versions[name], latest) < at
+}
+
+// supersedeOutdatedAutoSwitch supersedes the auto switch id at now, under
+// imageSwitchMu, when it is read again still queued and outdated
+// (autoSwitchOutdated): it never wrote its image, so nothing is undone, and
+// the pass records the switch to the latest version instead.
+func (s *Service) supersedeOutdatedAutoSwitch(ctx context.Context, id string, versions map[string][]*workloadImageVersion, now time.Time) (bool, error) {
+	s.imageSwitchMu.Lock()
+	defer s.imageSwitchMu.Unlock()
+	sw, err := s.routes.WorkloadImageSwitch(ctx, id)
+	if err != nil || !autoSwitchOutdated(sw, versions) {
+		return false, err
+	}
+	if _, _, err := s.endImageSwitch(ctx, sw, routing.WorkloadImageSwitchSuperseded, now); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // autoSwitchCandidate records the auto switch of the definition c to the

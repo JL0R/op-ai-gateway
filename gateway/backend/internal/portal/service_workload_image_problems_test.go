@@ -757,3 +757,48 @@ func TestProblemsInvalidManifestKeyIsStable(t *testing.T) {
 		t.Fatalf("a changed manifest kept the key %q", changed)
 	}
 }
+
+// TestProblemsListBlockedSwitches: a queued switch whose target cannot reach
+// its server is a problem naming the definition: its copy failed there, or
+// the copy was refused and nothing of the version is on the server. One
+// whose copy runs, or whose stale refusal was overtaken by a queued copy, is
+// none (final review A-I3).
+func TestProblemsListBlockedSwitches(t *testing.T) {
+	x := newSwitchFixture(t)
+	wl1, wl2 := x.wl1.ID, x.wl2.ID
+	x.definition(t, "wlc_failed", wl1, testImageRef("1"))
+	x.queuedSwitch(t, "wis_failed", "wlc_failed", wl1, testImageRef("1"), "9")
+	x.imageCopyJob(t, "sjb_fail", wl1, imageDigest("9"), routing.StorageJobFailed, "image.load_failed", x.e.now)
+	x.definition(t, "wlc_refused", wl2, testImageRef("1"))
+	x.queuedSwitch(t, "wis_refused", "wlc_refused", wl2, testImageRef("1"), "9")
+	sw := x.switchRecord(t, "wis_refused")
+	sw.ErrorCode = ImageReasonNoPlatform
+	if err := x.e.routes.UpdateWorkloadImageSwitch(x.e.ctx, sw); err != nil {
+		t.Fatal(err)
+	}
+	wl3 := x.addWorkloadServer(t, "srv_wl3", "linux-x86_64").ID
+	x.definition(t, "wlc_copying", wl3, testImageRef("1"))
+	x.queuedSwitch(t, "wis_copying", "wlc_copying", wl3, testImageRef("1"), "9")
+	sw = x.switchRecord(t, "wis_copying")
+	sw.ErrorCode = ImageReasonServerOffline
+	if err := x.e.routes.UpdateWorkloadImageSwitch(x.e.ctx, sw); err != nil {
+		t.Fatal(err)
+	}
+	x.imageCopyJob(t, "sjb_run", wl3, imageDigest("9"), routing.StorageJobRunning, "", x.e.now)
+
+	list := x.problems(t, x.system)
+	failed := problemOf(t, list, ProblemKindSwitchBlocked, "image.load_failed")
+	if failed.ServerID != wl1 || failed.DefinitionID != "wlc_failed" || failed.SwitchID != "wis_failed" || failed.Version != "2.17.0" ||
+		!slices.Equal(failed.Actions, []string{ProblemActionDismiss}) || failed.Remedy == "" {
+		t.Fatalf("failed copy row = %+v", failed)
+	}
+	refused := problemOf(t, list, ProblemKindSwitchBlocked, ImageReasonNoPlatform)
+	if refused.ServerID != wl2 || refused.DefinitionID != "wlc_refused" || refused.Remedy != imageProblemRemedies[ImageReasonNoPlatform] {
+		t.Fatalf("refused row = %+v", refused)
+	}
+	for _, p := range list {
+		if p.Kind == ProblemKindSwitchBlocked && p.ServerID == wl3 {
+			t.Fatalf("a switch whose copy runs is listed: %+v", p)
+		}
+	}
+}

@@ -34,6 +34,7 @@ const (
 	ProblemKindDriftExhausted   = "drift_exhausted"
 	ProblemKindAutoRollback     = "auto_rollback"
 	ProblemKindWaitingIdle      = "waiting_idle"
+	ProblemKindSwitchBlocked    = "switch_blocked"
 	ProblemKindPredictedRefusal = "predicted_refusal"
 	ProblemKindOldVersion       = "old_version"
 )
@@ -41,7 +42,8 @@ const (
 // problemKindOrder is the position of each kind in the list.
 var problemKindOrder = []string{
 	ProblemKindBuildError, ProblemKindImportFailed, ProblemKindNoImageStorage, ProblemKindCopyFailed, ProblemKindStalled,
-	ProblemKindDriftExhausted, ProblemKindAutoRollback, ProblemKindWaitingIdle, ProblemKindPredictedRefusal, ProblemKindOldVersion,
+	ProblemKindDriftExhausted, ProblemKindAutoRollback, ProblemKindWaitingIdle, ProblemKindSwitchBlocked, ProblemKindPredictedRefusal,
+	ProblemKindOldVersion,
 }
 
 // Severities of a workload image problem: an info row is listed but not
@@ -150,6 +152,7 @@ var imageProblemKindRemedies = map[string]string{
 	ProblemKindCopyFailed:       "check the copy job on the storage server and the server's image store, then retry",
 	ProblemKindAutoRollback:     "the definition runs the earlier version again; find out why the new one failed to start before switching to it by hand",
 	ProblemKindPredictedRefusal: "fix the cause on the server; the next pre-copy pass copies the version",
+	ProblemKindSwitchBlocked:    "the switch waits for a version that does not reach the server: fix the cause, or switch the definition to another version",
 }
 
 // imageProblemRemedy is the fixed remedy of code in a problem of kind.
@@ -411,6 +414,10 @@ func (s *Service) openImageProblems(ctx context.Context, principal auth.Token) (
 //     failing state as its code; dismiss;
 //   - waiting_idle: a switch waiting for idle for more than 24 hours;
 //     switch_now;
+//   - switch_blocked: a queued switch whose target cannot reach its server:
+//     its copy failed there (the failure's code), or it could not be queued
+//     and nothing of it is on the server (the refusal kept on the switch);
+//     dismiss;
 //   - predicted_refusal: the verdict the pre-copy meets (planAutoImageCopy)
 //     refusing the latest version on a server whose definitions run an
 //     older one; dismiss;
@@ -695,6 +702,12 @@ func (l *imageProblemList) addSwitchProblems(ctx context.Context) error {
 		return err
 	}
 	for _, sw := range open {
+		if code := blockedSwitchCode(sw, l.states); code != "" {
+			if err := l.addSwitchProblem(ctx, sw, ProblemKindSwitchBlocked, code, []string{ProblemActionDismiss}); err != nil {
+				return err
+			}
+			continue
+		}
 		if sw.State != routing.WorkloadImageSwitchWaitingIdle || l.now.Sub(sw.UpdatedAt) <= imageSwitchWaitWarnAfter {
 			continue
 		}
@@ -731,6 +744,28 @@ func (l *imageProblemList) addSwitchProblems(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// blockedSwitchCode is the code of a queued switch sw whose catalog target
+// cannot reach its server, as states show it: the code of its failed state
+// there (CopyResultFailed when it has none), or, while the server has no
+// state of it, the refusal its copy met (the switch's error code). "" when
+// the switch is not blocked: its copy is on its way, done, or was queued.
+func blockedSwitchCode(sw routing.WorkloadImageSwitch, states map[imageServerKey]WorkloadImageServerState) string {
+	_, digest, ok := routing.ParseImageReference(sw.ToImage)
+	if !ok || sw.State != routing.WorkloadImageSwitchQueued {
+		return ""
+	}
+	st, known := states[imageServerKey{IndexDigest: digest, ServerID: sw.ServerID}]
+	switch {
+	case !known:
+		return sw.ErrorCode
+	case st.State != WorkloadImageStateFailed:
+		return ""
+	case st.Code != "":
+		return st.Code
+	}
+	return CopyResultFailed
 }
 
 // addSwitchProblem adds the problem of kind with code and actions of the

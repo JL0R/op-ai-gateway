@@ -1143,3 +1143,36 @@ func TestAutoRollbackOfAnAgentWaitsForIdle(t *testing.T) {
 		t.Fatalf("image %s, dropped %v once idle", c.Image, x.dropped)
 	}
 }
+
+// TestAutoSwitchSupersedesAnOutdatedTarget: a queued auto switch whose copy
+// failed does not hold the definition back once a newer version is the
+// latest: it is superseded and the definition switches to the newer one
+// (final review A-I3). An outdated switch that wrote its image already is
+// left to its own pass.
+func TestAutoSwitchSupersedesAnOutdatedTarget(t *testing.T) {
+	x, _ := newAutoSwitchFixture(t)
+	x.agentDefinition(t, "wlc_agent", x.wl1.ID, testImageRef("1"), nil)
+	x.autoUpdate(t, "wlc_agent")
+	x.autoSwitchPass(t, x.e.now)
+	stale := x.onlySwitch(t, "wlc_agent")
+	for _, j := range x.switchJobs(t, x.wl1.ID) {
+		if err := x.e.routes.FinishStorageJob(x.e.ctx, j.ID, routing.StorageJobFailed, x.e.now, "image.load_failed", "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The copy failed for good: the switch stays queued.
+	x.autoSwitchPass(t, x.e.now.Add(time.Minute))
+	x.wantSwitchState(t, stale.ID, routing.WorkloadImageSwitchQueued)
+	// 2.18.0 becomes the latest and is ready on the server.
+	x.version(t, "spk_img5", "2.18.0", "5", x.e.now.Add(2*time.Hour))
+	x.readyOn(t, x.wl1.ID, "5")
+	x.autoSwitchPass(t, x.e.now.Add(2*time.Minute))
+	x.wantSwitchState(t, stale.ID, routing.WorkloadImageSwitchSuperseded)
+	list := x.switchesOf(t, "wlc_agent")
+	if len(list) != 2 || list[0].ToImage != testImageRef("5") || list[0].State != routing.WorkloadImageSwitchApplied {
+		t.Fatalf("switches = %+v", list)
+	}
+	if c := x.container(t, "wlc_agent"); c.Image != testImageRef("5") {
+		t.Fatalf("image = %s", c.Image)
+	}
+}
