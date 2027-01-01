@@ -763,6 +763,28 @@ func TestImageResumedHandOverReservesImportSpace(t *testing.T) {
 			t.Fatal("a refused resume left the image behind")
 		}
 	})
+	// The restart came after the import: the store holds the image, the
+	// hand-over only adopts it, and a full disk must not destroy it.
+	t.Run("a held image needs no space and stays", func(t *testing.T) {
+		e, job := stopMidHandOver(t)
+		led := e.ledger(t)
+		var called atomic.Bool
+		in := e.installer(t, led, func(context.Context, Record, transfer.ImageCopy, func(string)) error {
+			called.Store(true)
+			return nil
+		}, func(o *Options) {
+			withFree(1 << 10)(o)
+			o.ImageHeld = func(jobID string) bool { return jobID == "job-img" }
+		})
+		in.Apply(docOf(job))
+		waitPhase(t, in, "job-img", transfer.PhaseDone)
+		if !called.Load() {
+			t.Fatal("the hand-over did not run")
+		}
+		if _, ok := led.Committed("job-img"); !ok || !exists(e.final()) {
+			t.Fatal("a held image was removed")
+		}
+	})
 }
 
 // TestValidateImageFields: the ledger keeps only well-formed image records:

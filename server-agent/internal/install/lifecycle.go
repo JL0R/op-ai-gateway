@@ -437,10 +437,15 @@ func (in *Installer) admitImage(st *jobState, j *copyJob, spec transfer.CopyJob)
 		j.progress.BytesTotal = recordBytes(rec)
 		// The import still needs Docker's unpacked estimate, which the first
 		// run holds through its hand-over (runJob). A refusal removes the
-		// image: no later run would hand it over.
-		if err := in.reserveImport(st, dir, 2*spec.Image.Bytes); err != nil {
-			in.removeImageLogged(spec.JobID)
-			return fail(err)
+		// image: no later run would hand it over. Not when the store already
+		// holds the image (the restart came after the import): the hand-over
+		// only adopts it, Docker's unpacked layers already occupy the space,
+		// and a reservation that now fails would destroy a delivered image.
+		if held := in.opts.ImageHeld; held == nil || !held(spec.JobID) {
+			if err := in.reserveImport(st, dir, 2*spec.Image.Bytes); err != nil {
+				in.removeImageLogged(spec.JobID)
+				return fail(err)
+			}
 		}
 	} else {
 		if err := in.replaceGoneImage(spec.JobID, abs); err != nil {
