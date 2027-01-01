@@ -23,6 +23,11 @@ const (
 	// (op-images.invalid/...) the image store does not hold in Docker. It
 	// is never pulled; the entry backs off until a copy delivers it.
 	ReasonImageNotDelivered = "image_not_delivered"
+	// ReasonImageRefInvalid: an image on the reserved host that is not a
+	// canonical storage-delivered reference (op-images.invalid/<name>@
+	// sha256:<hex>): another spelling of the host (case, a port), or a
+	// malformed name or digest. It never runs and is never pulled.
+	ReasonImageRefInvalid = "image_ref_invalid"
 )
 
 // ContainerSpec is one container of the gateway's workload document

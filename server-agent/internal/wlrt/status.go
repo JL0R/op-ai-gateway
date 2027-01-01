@@ -85,6 +85,7 @@ func (r *Runtime) publish() {
 		out = append(out, sample.WorkloadContainerStatus{ID: id, State: StateStopping, Since: r.closingSince[id], Sync: failingSync(ownFailing[id])})
 	}
 	r.statusMu.Lock()
+	r.publishImages()
 	changed := !sameStatus(r.status, out, false)
 	// A new CPU or memory reading alone updates the snapshot but does not
 	// ring the doorbell: the next sample carries it anyway.

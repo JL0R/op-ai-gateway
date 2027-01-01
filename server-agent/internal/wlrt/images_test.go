@@ -2,6 +2,7 @@ package wlrt
 
 import (
 	"context"
+	"errors"
 	"op-ai-server-agent/internal/sample"
 	"slices"
 	"strings"
@@ -336,10 +337,12 @@ func TestImageStatusListsUsedAndHeld(t *testing.T) {
 }
 
 // TestImageStoreCollectsAfterApplyAndForget: the store collects after each
-// apply and once a removed container is forgotten, with what is still used
-// or held, one collection at a time.
+// apply, after each stop and once a removed container is forgotten, with
+// what is still used or held, one collection at a time. The stop and the
+// removal are each followed by no Apply: only their own collection can
+// drop the image they released.
 func TestImageStoreCollectsAfterApplyAndForget(t *testing.T) {
-	ref, other := deliveredRef("agent-codex", "a"), deliveredRef("tool", "b")
+	ref := deliveredRef("agent-codex", "a")
 	fd := newFakeDocker()
 	fd.images["sha256:cfg"] = true
 	st := newFakeImageStore()
@@ -351,28 +354,193 @@ func TestImageStoreCollectsAfterApplyAndForget(t *testing.T) {
 	if got := st.collected()[0]; !slices.Equal(got, []string{ref}) {
 		t.Fatalf("keep %v, want [%s]", got, ref)
 	}
+	collectedSince := func(n int, want []string) func() bool {
+		return func() bool {
+			c := st.collected()
+			for _, keep := range c[min(n, len(c)):] {
+				if slices.Equal(keep, want) {
+					return true
+				}
+			}
+			return false
+		}
+	}
 
+	// a moves to a registry image: the apply's collection keeps ref (a
+	// still runs it), the one after the stop (stopDone) no longer does.
+	n := len(st.collected())
+	moved := wspec("a", modePinned)
+	moved.SpecHash = "h2-a"
+	h.r.Apply(docOf(moved))
+	h.waitFor("the collection after the stop", collectedSince(n, []string{testImage}))
+	if got := st.collected()[n]; !slices.Contains(got, ref) {
+		t.Fatalf("the apply's collection %v does not keep the image a still runs", got)
+	}
+	h.waitState("a", StateRunning)
+
+	// a leaves: the apply's collection keeps what a runs, the one after its
+	// stop and forget keeps nothing.
+	n = len(st.collected())
+	h.r.Apply(docOf())
+	h.waitFor("the collection after the forget", collectedSince(n, nil))
+	if got := st.collected()[n]; !slices.Equal(got, []string{testImage}) {
+		t.Fatalf("the apply's collection %v, want the image a still runs", got)
+	}
+
+	// One collection at a time: those asked for meanwhile run afterwards.
 	gate := make(chan struct{})
 	st.mu.Lock()
 	st.collectGate = gate
 	st.mu.Unlock()
-	n := len(st.collected())
-	// a leaves; b comes with another image and is held back (on_demand).
+	other := deliveredRef("tool", "b")
 	b := deliveredSpec("b", other)
 	b.Mode = modeOnDemand
 	h.r.Apply(docOf(b))
-	h.waitFor("a forgotten", func() bool { _, ok := h.status("a"); return !ok && !fd.has("d0001") })
 	h.r.Apply(docOf(b, wspec("reg", modeOnDemand)))
 	h.settled()
 	close(gate)
-	h.waitFor("the collection after the forget", func() bool {
-		c := st.collected()
-		return len(c) > n && slices.Equal(c[len(c)-1], sortedStrings(other, testImage))
-	})
+	h.waitFor("the collection with the last document", collectedSince(0, sortedStrings(other, testImage)))
 	st.mu.Lock()
 	maxInFlight := st.maxInFlight
 	st.mu.Unlock()
 	if maxInFlight != 1 {
 		t.Fatalf("%d collections ran at once, want one at a time", maxInFlight)
+	}
+}
+
+// TestReservedHostOtherSpellingsRefused (finding 1): the reserved host in
+// any other spelling -- upper case, with a port -- or with a malformed name
+// is refused as image_ref_invalid: never pulled, never created, the store
+// never asked.
+func TestReservedHostOtherSpellingsRefused(t *testing.T) {
+	hex := strings.Repeat("a", 64)
+	for _, image := range []string{
+		"OP-IMAGES.INVALID/agent-codex@sha256:" + hex,
+		"Op-Images.Invalid/agent-codex@sha256:" + hex,
+		"op-images.invalid:443/agent-codex@sha256:" + hex,
+		"OP-IMAGES.INVALID:5000/agent-codex@sha256:" + hex,
+		"op-images.invalid/Agent-Codex@sha256:" + hex,
+	} {
+		t.Run(image, func(t *testing.T) {
+			if !onReservedHost(image) {
+				t.Fatalf("%s is not on the reserved host", image)
+			}
+			fd := newFakeDocker()
+			st := newFakeImageStore()
+			st.set(image, "sha256:cfg")
+			fd.images["sha256:cfg"], fd.images[image] = true, true
+			h := newHarness(t, fd, func(o *Options) { o.Images = st })
+			h.r.Apply(docOf(deliveredSpec("a", image)))
+			if got := h.waitState("a", StateNotPermitted); got.Reason != ReasonImageRefInvalid {
+				t.Fatalf("reason %q, want %q", got.Reason, ReasonImageRefInvalid)
+			}
+			h.settled()
+			if calls := callsOf(fd.allCalls(), "pull ", "create "); len(calls) != 0 {
+				t.Fatalf("calls %v", calls)
+			}
+			if n := st.lookupCount(); n != 0 {
+				t.Fatalf("%d store lookups", n)
+			}
+			if _, _, err := h.r.Ensure(context.Background(), "a"); !errors.Is(err, ErrUnavailable{Reason: ReasonNotPermitted}) {
+				t.Fatalf("Ensure = %v, want not_permitted", err)
+			}
+		})
+	}
+	for _, image := range []string{"ghcr.io/op-images.invalid/x" + testDigest, "op-images.invalid.example/x" + testDigest, "x" + testDigest} {
+		if onReservedHost(image) {
+			t.Errorf("%s counted as the reserved host", image)
+		}
+	}
+}
+
+// TestImageNotDeliveredFailsSessionsFast (finding 2): a session start on an
+// image that is not delivered fails with image_not_delivered, at once also
+// for a caller that arrives during the backoff; once the store holds the
+// image, the next caller starts it without waiting out the backoff.
+func TestImageNotDeliveredFailsSessionsFast(t *testing.T) {
+	ref := deliveredRef("agent-codex", "a")
+	fd := newFakeDocker()
+	st := newFakeImageStore()
+	h := newHarness(t, fd, func(o *Options) { o.Images = st })
+	spec := deliveredSpec("a", ref)
+	spec.Mode = modeOnDemand
+	h.r.Apply(docOf(spec))
+	want := ErrUnavailable{Reason: ReasonImageNotDelivered}
+	if res := recvEnsure(t, h.ensureAsync("a")); !errors.Is(res.err, want) {
+		t.Fatalf("first caller: %v, want %v", res.err, want)
+	}
+	h.waitState("a", StateBackoff)
+	lookups := st.lookupCount()
+	// No clock advance: the backoff and the startup timeout are both still
+	// running, so only a fast answer arrives here.
+	if res := recvEnsure(t, h.ensureAsync("a")); !errors.Is(res.err, want) {
+		t.Fatalf("caller during the backoff: %v, want %v", res.err, want)
+	}
+	if got := callsOf(fd.allCalls(), "pull "); len(got) != 0 {
+		t.Fatalf("pulled %v", got)
+	}
+
+	st.set(ref, "sha256:cfg")
+	fd.mu.Lock()
+	fd.images["sha256:cfg"] = true
+	fd.mu.Unlock()
+	res := recvEnsure(t, h.ensureAsync("a"))
+	if res.err != nil {
+		t.Fatalf("caller after the delivery: %v", res.err)
+	}
+	res.release()
+	if st.lookupCount() <= lookups {
+		t.Fatal("the store was not asked again")
+	}
+}
+
+// TestImageStatusNilAfterClose (finding 6): a closed runtime reports no
+// image status rather than every image missing.
+func TestImageStatusNilAfterClose(t *testing.T) {
+	st := newFakeImageStore()
+	h := newHarness(t, newFakeDocker(), func(o *Options) { o.Images = st })
+	doc := docOf()
+	doc.HeldImages = []HeldImage{{Image: deliveredRef("agent-codex", "b"), Reason: "next"}}
+	h.r.Apply(doc)
+	if got := h.r.ImageStatus(); got == nil || len(got.Entries) != 1 {
+		t.Fatalf("image status %+v, want the held image", got)
+	}
+	h.r.Close()
+	if got := h.r.ImageStatus(); got != nil {
+		t.Fatalf("image status after Close %+v, want nil", got)
+	}
+}
+
+// TestReservedHostVMStartNeverPulling: a vm entry on a delivered image
+// resolves it through the vm backend's disk source in state starting, never
+// pulling, and the runtime does not count it as pulled (no removal of it
+// when the entry leaves: the image store owns it).
+func TestReservedHostVMStartNeverPulling(t *testing.T) {
+	ref := deliveredRef("agent-codex", "a")
+	fd := newFakeDocker()
+	h, api := vmHarness(t, fd, nil)
+	gate := make(chan struct{})
+	api.fd.mu.Lock()
+	api.fd.pullGate = gate // the disk source's resolve (Prepare) waits here
+	api.fd.mu.Unlock()
+	spec := vmSpec("a", modePinned)
+	spec.Image = ref
+	h.r.Apply(docOf(spec))
+	h.waitFor("the resolve in flight", func() bool {
+		api.fd.mu.Lock()
+		defer api.fd.mu.Unlock()
+		return slices.Contains(api.fd.calls, "prepare "+ref)
+	})
+	h.settled()
+	if st, _ := h.status("a"); st.State != StateStarting {
+		t.Fatalf("state %q while the delivered image resolves, want %q", st.State, StateStarting)
+	}
+	close(gate)
+	h.waitState("a", StateRunning)
+	h.r.Apply(docOf())
+	h.waitFor("a gone", func() bool { _, ok := h.status("a"); return !ok && len(api.fd.running()) == 0 })
+	h.settled()
+	if got := callsOf(api.fd.allCalls(), "rmi "); len(got) != 0 {
+		t.Fatalf("the runtime removed the delivered image: %v", got)
 	}
 }

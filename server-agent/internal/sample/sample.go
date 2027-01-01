@@ -284,9 +284,10 @@ type WorkloadContainerStatus struct {
 	// agent definition, in
 	// key order. Absent for every other container.
 	Instances []WorkloadInstanceStatus `json:"instances,omitempty"`
-	// RunningImage is the image reference the container currently runs, when
-	// it differs from the applied document's; SwitchPending marks a switch to
-	// the document's image waiting for an idle moment.
+	// RunningImage is the image reference the container currently runs (set
+	// whenever it holds a container, whether or not the reference equals
+	// the applied document's); SwitchPending marks a switch to the
+	// document's image waiting for an idle moment.
 	RunningImage  string `json:"running_image,omitempty"`
 	SwitchPending bool   `json:"switch_pending,omitempty"`
 }

@@ -34,24 +34,50 @@ type ImageStore interface {
 // verdict: the allowlist matches repositories, never digests.
 var verdictDigest = "sha256:" + strings.Repeat("0", 64)
 
-// isDelivered reports whether image is on the reserved registry host of
-// storage-delivered images: it is never pulled, whatever follows the host.
-func isDelivered(image string) bool {
-	return strings.HasPrefix(image, ociimage.RegistryHost+"/")
+// onReservedHost reports whether image names the reserved registry host of
+// storage-delivered images in any spelling: the host compared without case
+// and without a port (op-images.invalid, OP-Images.Invalid:443, ...). Such
+// an image is never pulled. Only the canonical form
+// (op-images.invalid/<name>@sha256:<hex>, ociimage.ParseImageRef) can be
+// delivered; block refuses every other one.
+func onReservedHost(image string) bool {
+	host, _, found := strings.Cut(image, "/")
+	if !found {
+		return false
+	}
+	if i := strings.LastIndexByte(host, ':'); i >= 0 {
+		host = host[:i]
+	}
+	return strings.EqualFold(host, ociimage.RegistryHost)
+}
+
+// canonicalDelivered reports whether image is a canonical storage-delivered
+// reference.
+func canonicalDelivered(image string) bool {
+	_, _, ok := ociimage.ParseImageRef(image)
+	return ok
 }
 
 // ImageStatus is the image part of the workload sample: one entry per
 // storage-delivered reference the host keeps (imageKeep), the allowlist
 // verdict per image name (the document's ImageNames and the names of those
 // references; the allowlist itself is never reported), and the Docker image
-// store. nil without an image store.
+// store. nil without an image store and once the runtime has stopped. It
+// reads the snapshot the owner published last (publishImages), never
+// waiting for the owner.
 func (r *Runtime) ImageStatus() *sample.WorkloadImages {
 	st := r.o.Images
 	if st == nil {
 		return nil
 	}
-	var keep, names []string
-	r.call(func() { keep, names = r.imageKeep(), slices.Clone(r.imageNames) })
+	select {
+	case <-r.done:
+		return nil
+	default:
+	}
+	r.statusMu.Lock()
+	keep, names := r.imgKeep, slices.Clone(r.imgNames)
+	r.statusMu.Unlock()
 	var refs []string
 	for _, ref := range keep {
 		if name, _, ok := ociimage.ParseImageRef(ref); ok {
@@ -94,36 +120,51 @@ func (r *Runtime) imageKeep() []string {
 	return slices.Compact(keep)
 }
 
+// publishImages snapshots imageKeep and the document's image names for
+// ImageStatus (owner, under statusMu: publish).
+func (r *Runtime) publishImages() {
+	if r.o.Images == nil {
+		return
+	}
+	r.imgKeep, r.imgNames = r.imageKeep(), r.imageNames
+}
+
 // collectImages runs the image store's collection with imageKeep, off the
 // owner: it may wait for the installer's lock and the model runtime, never
-// for this runtime. A start of a delivered image that begins meanwhile
-// waits for it (startJob.storeGC). One runs at a time; asked again
-// meanwhile, it runs once more afterwards with the then current keep set.
-// Nothing runs before the first Apply: until then the runtime knows no
-// held images.
+// for this runtime. One runs at a time; asked again meanwhile, it runs once
+// more afterwards with the then current keep set. Nothing runs before the
+// first Apply: until then the runtime knows no held images.
 func (r *Runtime) collectImages() {
 	st := r.o.Images
 	if st == nil || !r.applied {
 		return
 	}
-	if r.storeGC != nil {
+	if r.storeGC {
 		r.storeGCAgain = true
 		return
 	}
 	keep := r.imageKeep()
-	done := make(chan struct{})
-	r.storeGC = done
+	r.storeGC = true
 	r.goDocker(func(ctx context.Context) func() {
 		st.Collect(ctx, keep)
-		close(done)
 		return func() {
-			r.storeGC = nil
+			r.storeGC = false
 			if r.storeGCAgain {
 				r.storeGCAgain = false
 				r.collectImages()
 			}
 		}
 	})
+}
+
+// imageDelivered reports whether the image store now holds c's Docker
+// image (a vm entry's image is not asked for here: false).
+func (r *Runtime) imageDelivered(c *ctr) bool {
+	if r.o.Images == nil || c.spec.isolation() != IsolationContainer || !canonicalDelivered(c.spec.Image) {
+		return false
+	}
+	_, ok := r.o.Images.DockerImage(c.spec.Image)
+	return ok
 }
 
 // createDelivered creates the container of a storage-delivered image by
@@ -133,7 +174,7 @@ func (r *Runtime) collectImages() {
 func createDelivered(ctx context.Context, d backend, job startJob, cfg docker.CreateConfig) (string, error) {
 	var id string
 	ok := false
-	if job.images != nil {
+	if job.images != nil && canonicalDelivered(job.image) {
 		id, ok = job.images.DockerImage(job.image)
 	}
 	if !ok {

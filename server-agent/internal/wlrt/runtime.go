@@ -245,6 +245,9 @@ type Runtime struct {
 
 	statusMu sync.Mutex
 	status   []sample.WorkloadContainerStatus
+	// imgKeep and imgNames are the snapshot ImageStatus reads
+	// (publishImages), under statusMu.
+	imgKeep, imgNames []string
 
 	// logs holds every container's retained and live output (logs.go);
 	// hostBusy is the last host busy-CPU reading (cpu.go).
@@ -287,10 +290,9 @@ type Runtime struct {
 	// meanwhile (gcVMImages).
 	vmGC      chan struct{}
 	vmGCAgain bool
-	// storeGC is the image store's collection in flight (closed when it is
-	// done), nil while none runs; storeGCAgain: another one was asked for
-	// meanwhile (collectImages).
-	storeGC      chan struct{}
+	// storeGC: the image store's collection is in flight; storeGCAgain:
+	// another one was asked for meanwhile (collectImages).
+	storeGC      bool
 	storeGCAgain bool
 	applied      bool
 	// adopt is the Docker backend's startup phase (adopt or remove what an
@@ -819,6 +821,15 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonVMNotUsable}}
 		return
 	}
+	if c.state == StateBackoff && c.reason == ReasonImageNotDelivered {
+		if !r.imageDelivered(c) {
+			// Known to fail until a copy delivers the image: answer now
+			// rather than after the backoff or the startup timeout.
+			w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonImageNotDelivered}}
+			return
+		}
+		r.cancel(&c.backoffT) // delivered meanwhile: start now
+	}
 	if c.state == StateRunning && (c.hostPort > 0 || stdio) && !c.busy {
 		w.reply <- ensureResult{addr: r.addrOf(c), release: r.pin(c)}
 		return
@@ -921,6 +932,9 @@ func startErr(reason string) error {
 	case reason == ReasonAreaLeased:
 		// Not a timeout: the gateway tells the session why it cannot start.
 		return ErrUnavailable{Reason: ReasonAreaLeased}
+	case reason == ReasonImageNotDelivered:
+		// Neither: the image has to be copied here first.
+		return ErrUnavailable{Reason: ReasonImageNotDelivered}
 	}
 	return ErrStartTimeout
 }

@@ -216,6 +216,12 @@ func (r *Runtime) block(c *ctr) *blocked {
 	if ok, reason := ImagePermitted(c.spec.Image, r.o.AllowedImages, r.o.AllowGatewayImages); !ok {
 		return &blocked{StateNotPermitted, reason, ReasonNotPermitted}
 	}
+	if onReservedHost(c.spec.Image) && !canonicalDelivered(c.spec.Image) {
+		// The reserved host in another spelling (case, a port) or without
+		// a valid name and digest: no copy can ever deliver it, and it is
+		// never pulled.
+		return &blocked{StateNotPermitted, ReasonImageRefInvalid, ReasonNotPermitted}
+	}
 	if b := r.blockIsolation(c.spec.isolation()); b != nil {
 		return b
 	}
@@ -467,8 +473,8 @@ func (r *Runtime) beginStart(c *ctr) {
 	if be.Kind() == IsolationVM && r.vmGC != nil {
 		job.imageGC = r.vmGC
 	}
-	if isDelivered(spec.Image) {
-		job.images, job.storeGC = r.o.Images, r.storeGC
+	if onReservedHost(spec.Image) {
+		job.images = r.o.Images
 	}
 	areas, wait := c.areaSpecs, c.areaWait
 	if c.parent == "" && len(spec.Volumes) > 0 && r.o.AreasDir != "" {
@@ -533,10 +539,9 @@ func (res *startResult) closeStderr() {
 // leftoverStrict (a failed sweep there fails the start: the entry has
 // volumes), images, the image store a storage-delivered image is created
 // from (set only for one), and the waits before anything else:
-// imageRemoval, a removal of the image on this backend, storeGC, the image
-// store's collection (a delivered image only), and foreignSweep, a
-// background sweep of this id's leftover on another backend, each still in
-// flight (nil when none).
+// imageRemoval, a removal of the image on this backend, and foreignSweep,
+// a background sweep of this id's leftover on another backend, each still
+// in flight (nil when none).
 type startJob struct {
 	id, network    string
 	image, auth    string
@@ -554,8 +559,6 @@ type startJob struct {
 	imageGC      <-chan struct{}
 	foreignSweep <-chan struct{}
 	images       ImageStore
-	// storeGC is the image store's collection in flight (collectImages).
-	storeGC <-chan struct{}
 }
 
 // startPipeline (off the owner): sweep leftovers of this id (first on the
@@ -618,11 +621,11 @@ func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 	return res
 }
 
-// awaitBeforeStart waits for the image removal, the vm image collection,
-// the image store's collection and the foreign sweep in flight (each when
-// set); err is ctx's once it ends first.
+// awaitBeforeStart waits for the image removal, the vm image collection and
+// the foreign sweep in flight (each when set); err is ctx's once it ends
+// first.
 func awaitBeforeStart(ctx context.Context, job startJob) error {
-	for _, wait := range []<-chan struct{}{job.imageRemoval, job.imageGC, job.storeGC, job.foreignSweep} {
+	for _, wait := range []<-chan struct{}{job.imageRemoval, job.imageGC, job.foreignSweep} {
 		if wait == nil {
 			continue
 		}
@@ -687,20 +690,28 @@ func openMounts(ctx context.Context, job startJob) (*instanceAreas, []docker.Mou
 // (reporting the pulling state through job.progress) and creates again. A
 // Docker container of a storage-delivered image is created from the image
 // store instead and never pulled (createDelivered); the vm backend resolves
-// such an image from its local disk source.
+// such an image from its local disk source (its Pull), in state starting.
 func createOrPull(ctx context.Context, d backend, job startJob, cfg docker.CreateConfig) (string, error) {
-	if d.Kind() == IsolationContainer && isDelivered(job.image) {
+	if d.Kind() == IsolationContainer && onReservedHost(job.image) {
 		return createDelivered(ctx, d, job, cfg)
 	}
 	dockerID, err := d.Create(ctx, job.network, cfg)
 	if docker.ReasonOf(err) != docker.ReasonNotFound {
 		return dockerID, err
 	}
-	job.progress(true)
+	// A delivered image on the vm backend resolves from its local disk
+	// source: no pulling state, and it is not recorded as pulled, so
+	// maybeRemoveImage leaves it to the image store.
+	pulling := !onReservedHost(job.image)
+	if pulling {
+		job.progress(true)
+	}
 	if err := d.Pull(ctx, job.image, job.auth); err != nil {
 		return "", err
 	}
-	job.progress(false)
+	if pulling {
+		job.progress(false)
+	}
 	return d.Create(ctx, job.network, cfg)
 }
 
