@@ -280,6 +280,11 @@ whole document each time:
   and the catalogued image names it reports its allowlist verdict for. Both are omitted otherwise,
   so the document of any other agent is byte for byte unchanged; neither enters a `spec_hash`, both
   enter the ETag. A server without an enabled kind still carries them (and no containers).
+- **`apply`** (`"when_idle"`) is set on a generic or MCP entry while an automatic image switch of
+  its definition waits for the container to be idle, and only for an agent that declares
+  `workload_image_apply_when_idle` ([§3.4](#34-lifecycle),
+  [Workload Images §17.3](workload-images.md#173-who-waits-the-idle-rules-per-kind)); it is omitted
+  otherwise, so no other document changes. It never enters a `spec_hash`; it enters the ETag.
 - **`spec_hash`** covers what the Docker config is built from: id, image, port, args, env, secret
   values, memory and CPU, and the isolation when it is `vm` (so a container entry hashes as before and a
   switch between container and VM recreates the instance). Changing any of them makes the agent recreate
@@ -472,7 +477,39 @@ current spec, no held container and no held image names them
 its arrival, extended by the time the container then spends pulling, at most by 540 s. The gateway's
 header budget is `startup_timeout_seconds` + 600 s ([§5.4](#54-timers)), so the agent always answers
 first. A changed spec restarts a running container under the new one and starts a fresh failure
-streak.
+streak, unless the entry says `apply: "when_idle"` (below).
+
+**`apply: "when_idle"`** (feature `workload_image_apply_when_idle`, since 0.43.0; the gateway sets
+it for an automatic image switch of a generic or MCP definition,
+[Workload Images §17.3](workload-images.md#173-who-waits-the-idle-rules-per-kind)). A new spec hash
+under it does not restart a container that is **up or coming up** (`running`, `pulling`, or
+`starting` with its container under way; a start still waiting for admission has none yet) and
+**not quiet**: a pin (a request in flight, an open WebSocket or stream) or a waiter uses it, or a
+start or stop pipeline is in flight. Meanwhile:
+
+- the container keeps the spec it was built from: the hashed fields, the secrets and the registry
+  credential (its log masking), and the health path its image answers. The new document's
+  settings that never recreate a container act **at once**: the mode, the admin state (a
+  `force_stopped` stops it now), the idle and startup timeouts, the slug and name,
+  `volume_area_ids` and `apply`;
+- the new spec waits as the container's **pending** spec, and a newer document replaces it; a
+  document back at the running spec hash drops it, and so does the container leaving the document;
+- the container's status reports `switch_pending: true` ([§3.7](#37-status-in-the-telemetry-sample));
+- the pending spec's image is **kept from collection**: by the image store
+  ([Workload Images §12](workload-images.md#12-held-images-and-collection)), by the removal of
+  pulled images and by the VM image collector.
+
+The pending spec applies **once** (a restart under it, with a fresh failure streak) in the
+container's first quiet moment: when its last pin is released, its last waiter leaves, a pipeline
+ends, it comes up with nobody to serve, or at the next idle scan (every 15 s) as a backstop; a
+quiet container switches rather than idle-stopping. A container that is **down** (stopped,
+stopping, `crashed`, `backoff`, `start_failed`) holds nothing: it takes a new spec at once, when the
+document arrives or the moment it goes down, and its waiters are served by the new spec. For a
+**per-user** definition the new spec is the definition's at once, so a new instance starts on it;
+an instance still on the old spec hash keeps serving its user while it holds the old spec (up and
+not quiet), and is removed in its first quiet moment or once it is down, its waiters retrying on
+a new instance of the new spec (`instance_stopping`). Without `apply` every changed spec acts as
+before.
 
 ### 3.5 Admission
 
@@ -523,9 +560,11 @@ stopped with its grace, one after the other), as they did before VM isolation.
 The sample's `workload` block ([Workload Servers §5.4](workload-servers.md#54-the-sample-block))
 gains `containers`, one entry per container of the applied document — `{id, state, reason, since,
 restarts, exit_code, image_digest, docker_id, memory_bytes, cpu_nanos, sync?, lease_holder_server?,
-isolation?, instances?, running_image?}` (`isolation` is `"vm"` for an entry that runs in a VM and absent otherwise; for a
+isolation?, instances?, running_image?, switch_pending?}` (`isolation` is `"vm"` for an entry that runs in a VM and absent otherwise; for a
 VM `docker_id` carries the VM instance id `vm-<random>`; `running_image` is the reference the running
-instance was started from) — and
+instance was started from; `switch_pending` is `true` while a new spec waits under
+`apply: "when_idle"`, or a per-user instance still runs the definition's old spec, and absent
+otherwise, [§3.4](#34-lifecycle)) — and
 `host_cpu_busy_nanos`, the host's cumulative busy CPU time (total minus idle and iowait). The CPU and
 memory of running containers and the host's busy time are read every 10 s. A state change rings an
 immediate sample. The gateway validates every entry on ingest and drops an invalid one alone (at most
@@ -533,7 +572,7 @@ immediate sample. The gateway validates every entry on ingest and drops an inval
 code, or non-printable text), logging the count once per server while it persists. The gateway does not
 read `isolation` (it derives the effective isolation itself), so no value of it costs an entry. A malformed `sync` (not
 `sync.<code>`) or `lease_holder_server` (not a short id token, or sent with a reason other than `volume_leased`)
-loses only that field.
+loses only that field, and a `switch_pending` that is not a boolean reads as false.
 
 ## 4. The workload router and its transport
 
@@ -1195,7 +1234,7 @@ own disk, bind-mounts it into the container and snapshots it; it follows the mou
 [ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)
 and the lease of [ADR-188](../09-architecture-decisions.md#adr-188--an-exclusive-area-has-one-writer-a-lease-with-a-fencing-epoch-and-snapshot-marks).
 
-**The definition.** `workload_containers.volumes` ([migration 168](../reference/data-model.md#4-migration-history-171-migrations),
+**The definition.** `workload_containers.volumes` ([migration 168](../reference/data-model.md#4-migration-history-173-migrations),
 `text not null default '[]'`) holds a JSON array; the create and update bodies carry `volumes`
 (`routing.WorkloadVolume`):
 
@@ -1308,7 +1347,7 @@ the install steps are in the ServerAgent README's section "VM isolation prerequi
 ### 14.1 The isolation setting and the effective isolation
 
 - **The definition's setting.** `workload_containers.isolation` is `container` (the default, also for every
-  definition stored before) or `vm` ([migration 169](../reference/data-model.md#4-migration-history-171-migrations)).
+  definition stored before) or `vm` ([migration 169](../reference/data-model.md#4-migration-history-173-migrations)).
   The create body takes `isolation` (empty is `container`), the update body keeps the stored value when it is
   empty; anything else is `400 container.isolation_invalid`. An agent template carries it too
   ([§12](#12-workload-type-agent)).

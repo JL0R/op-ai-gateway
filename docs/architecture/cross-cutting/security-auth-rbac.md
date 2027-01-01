@@ -366,7 +366,7 @@ token format and `send_usage_limits`; Codex needs only the switch. Migration 112
 
 Codex's built-in image tool always asks for the bare model `gpt-image-2`, so a token cannot name a
 local image model through it. Every user and service token therefore carries `codex_image_target`
-(`api_tokens`, [migration 162](../reference/data-model.md#4-migration-history-171-migrations)):
+(`api_tokens`, [migration 162](../reference/data-model.md#4-migration-history-173-migrations)):
 `auto` (the default and the value every earlier token holds), `off`, or `mapping:<id>`
 ([ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough)). It is an ordinary, **non-gated** setting: it changes where the token's own
 image requests go and widens no access, so any editor may set it (it is not a
@@ -408,7 +408,7 @@ image requests go and widens no access, so any editor may set it (it is not a
 
 Codex's standalone web search (`POST /v1/alpha/search`, [MCP Gateway §19](mcp-gateway.md#19-codex-standalone-web-search)) is
 answered by the OpenAI subscription backend or by the gateway's own search, as the token's `codex_search_mode` says
-(`api_tokens`, [migration 163](../reference/data-model.md#4-migration-history-171-migrations); [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3):
+(`api_tokens`, [migration 163](../reference/data-model.md#4-migration-history-173-migrations); [ADR-185](../09-architecture-decisions.md#adr-185--codex-image-generation-and-web-search-through-the-gateway-images-on-the-openai-subscription-by-passthrough) Part 3):
 `auto` (the default and the value every earlier token holds; a stored empty value is read as `auto`), `gateway`, `vendor` or `off`. It is an
 ordinary, **non-gated** setting like `codex_image_target`: it widens no access, because the vendor path needs a
 subscription account the token may already use and the gateway path needs the token's own hosted web search instance,

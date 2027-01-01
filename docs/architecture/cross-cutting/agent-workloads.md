@@ -124,6 +124,21 @@ sessions like any other change that recreates its instances. `OP_*` env names ar
 (`container.env_invalid`). The definition's own idle timeout follows the template's, so the instance idle
 clock that runs while no relay is open matches the session's.
 
+**The image and its switches.** A template's image can be a catalog image
+(`op-images.invalid/<name>@sha256:…`, [Workload Images](workload-images.md)); a new template created without
+an image gets the latest `agent-codex` of the catalog, and `image_auto_update` (on by default for a template
+on a catalog image, kept on update when omitted) moves it to newer versions automatically. The template's
+`container` in the DTO carries `image_auto_update`, `image_update` (the "new version" hint), `image_move`
+(the "move to the catalog image" offer) and `latest_applied_switch` (the switch a rollback reverses). A
+switch confirmed by a person whose target is ready on the server applies at once and ends the live
+sessions like any definition change (the preview counts them). Every switch the rollout loop applies
+later (an automatic one, one that waited for its copy, a queued rollback) goes through the hub's **idle
+gate** (`SwitchWhenIdle`): it applies only while no session is live on the definition, and otherwise waits
+as `waiting_idle` and is tried again every minute, or applied by "switch now". The auto-rollback of a
+failing auto switch applies at once when its image is on the server
+([Workload Images §17.3](workload-images.md#173-who-waits-the-idle-rules-per-kind),
+[§17.6](workload-images.md#176-auto-rollback)).
+
 **Effective state.** A template shows the container's effective state; a server whose ServerAgent does not
 declare `workload_agent` shows `agent_unsupported` with the reason `agents.agent_unsupported`. This is a
 state, not an HTTP error: creating the template is not refused for it, starting a session is not possible.
@@ -231,7 +246,9 @@ template is usable by the user (`404 agents.not_found`); the parent covers it (`
 not the caller's, inactive, no `gateway:use`, or `agent_access` does not cover the template); the repository
 (`400 agents.repo_not_allowed`); the vault selection (`400 vault.entry_not_usable`,
 `400 vault.name_ambiguous`); that sessions can be sealed at all (`409 agents.key_required`); and, in the hub,
-`max_sessions` (`409 agents.max_sessions`). Then:
+`max_sessions` (`409 agents.max_sessions`). Before that count the hub **waits while an image switch of the
+template's container is being applied** through the idle gate, so the session starts on the new instance; the
+start's context ending meanwhile is its error. Then:
 
 1. The run token is minted ([§6](#6-run-tokens)), the session row and the chat settings are written.
 2. The stdio relay to the per-session instance opens with the instance environment: `OP_GATEWAY_URL`

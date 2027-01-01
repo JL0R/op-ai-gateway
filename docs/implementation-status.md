@@ -2,7 +2,7 @@
 
 Branch `feat/591-workload-image-deploy`. Branch-local handoff state; removed before the pull
 request. Durable content lives in `docs/architecture/cross-cutting/workload-images.md`,
-ADR-198 and ADR-199.
+ADR-198, ADR-199 and ADR-200.
 
 ## Phase 1: the storage kind `image` and upload (Tasks 1 to 8): done
 
@@ -74,6 +74,48 @@ the point out):
 - A live rollout through the portal onto a workload server.
 
 
+## Phase 3: switching (Tasks 21 to 26): done
+
+- Agent (0.43.0, no second bump): feature `workload_image_apply_when_idle`; the entry's
+  `apply: "when_idle"` keeps the running spec until the container is quiet (no call, pin
+  or waiter), then applies the new spec; `switch_pending` in the report while it waits; the
+  pending image stays in the keep set.
+- Gateway: migration 173 (`workload_image_switches`, modes manual, auto, rollback, move; states
+  queued, waiting_idle, applied, failed, rolled_back, superseded, cancelled) and migration 174
+  (`workload_containers.image_auto_update`, integer 0/1); the switch, rollback, force and
+  choices routes; one lock for every switch step and the editors' image writers, copies queued
+  outside it as `system:image-rollout` with reason `switch`; the rollout loop (apply queued,
+  auto switch, confirm idle, auto-rollback) every minute; the agent hub's idle gate before the
+  max_sessions check; auto-update (default on for agent templates on a catalog image, never a
+  downgrade, a failed version skipped); auto-rollback within the startup timeout plus 5 minutes;
+  held images `next` and `rollback`, retention skips held digests; `used_by` carries
+  `image_auto_update` and the latest applied switch.
+- Portal: the image picker with hints, the switch dialog with preview, rollback and "switch
+  now".
+- Docs (Task 26): Workload Images §17 (switching) and the stage-three parts of §1, §4 to §8,
+  §12, §14 to §16, ADR-200, Workload Containers §2/§3.4/§3.7, Agent Workloads §3/§4.1, the
+  agent feature list (fifty-two agent-only) and the 0.43.0 version entry, the data model
+  (migrations 173 and 174, the count anchor `4-migration-history-173-migrations` in every
+  link), API surface and OpenAPI (the four routes, the DTOs, the error codes), the index.
+
+Open findings from the Task 26 code read (not fixed):
+
+- The portal says agent definitions switch only once no session runs (the switch intro) and, on
+  agent rows, "Waits for N live session(s) to end". The backend applies a manual switch to a
+  ready target at once, for every kind, and ends live agent sessions (only switches the rollout
+  loop applies wait for the idle gate). The docs describe the backend.
+- A queued switch whose copy failed on the server stays queued (retried each minute); only a
+  copy-queue error fails it. Left to Phase 5.
+- Auto-rollback skips any gateway-side state other than `unknown`, not only the three named in
+  the plan; an instance's `backoff` does not count.
+- `imageFailedOnServer` misses deleted or moved definitions; switch reads run per definition;
+  the rollback window depends on the gateway and agent clocks agreeing.
+
+### Phase 3 checks still pending (live)
+
+- A real 0.43.0 agent holding a generic or MCP definition on `when_idle` until it is quiet.
+- A live auto switch and an auto-rollback after a failed start, through the portal.
+
 ### Task 10 spike: Docker load identity in both image stores (2027-01-01): proceed
 
 Live tests `server-agent/internal/wlrt/images/spike_live_test.go`, since Task 13 `live_test.go` (skip unless
@@ -138,8 +180,7 @@ the image. New facts:
 
 ## Next
 
-- The Phase 2 code checkpoint (the controller runs it), then Phase 3 (switching, Task 21 on),
-  then Phases 4 and 5, ADR-200 onwards.
+- Phase 4 (Tasks 27 and 28 in progress), then Phase 5; ADRs from ADR-201 on.
 
 ## Phase 1 checks still pending (live or hardware)
 
