@@ -294,3 +294,66 @@ func TestHoldsJob(t *testing.T) {
 		t.Fatal("holds a job after the import was cancelled and the image is still missing")
 	}
 }
+
+// TestReverifyVMLayoutLossReadsMissing: an entry the VM prepared needs its staged
+// layout. A lost layer file (or index.json) reads missing, with and without Docker,
+// and the entry reads present again once the file is back; an entry no VM
+// prepared does not care about the layout.
+func TestReverifyVMLayoutLossReadsMissing(t *testing.T) {
+	for _, withDocker := range []bool{false, true} {
+		t.Run("docker="+strconv.FormatBool(withDocker), func(t *testing.T) {
+			c := &calls{}
+			var d Docker
+			if withDocker {
+				d = newFakeDocker(c, false)
+			}
+			ts := newTestStore(t, d, &fakeVM{calls: c}, c)
+			r := ts.stage(t, ocitest.LoadableImage(t, "linux/amd64"), "job-1", "agent-codex", "1.2.0", "linux/amd64")
+			ts.mustImport(t, r)
+			ts.Reverify(t.Context())
+			state := func() string { return ts.Status([]string{refOf(r)})[0].State }
+			if got := state(); got != StatePresent {
+				t.Fatalf("intact layout: state = %s", got)
+			}
+			layout := filepath.Join(ts.opts.Dir, "agent-codex", "1.2.0")
+			for _, victim := range []string{
+				filepath.Join("blobs", "sha256", strings.TrimPrefix(r.Image.ConfigDigest, "sha256:")),
+				"index.json",
+			} {
+				path := filepath.Join(layout, victim)
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				ts.Reverify(t.Context())
+				if got := state(); got != StateMissing {
+					t.Errorf("%s lost: state = %s, want missing", victim, got)
+				}
+				if err := os.WriteFile(path, raw, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				ts.Reverify(t.Context())
+				if got := state(); got != StatePresent {
+					t.Errorf("%s back: state = %s, want present", victim, got)
+				}
+			}
+		})
+	}
+
+	t.Run("docker only ignores the layout", func(t *testing.T) {
+		c := &calls{}
+		ts := newTestStore(t, newFakeDocker(c, false), nil, c)
+		r := ts.stage(t, ocitest.LoadableImage(t, "linux/amd64"), "job-1", "agent-codex", "1.2.0", "linux/amd64")
+		ts.mustImport(t, r)
+		if err := os.Remove(filepath.Join(ts.opts.Dir, "agent-codex", "1.2.0", "index.json")); err != nil {
+			t.Fatal(err)
+		}
+		ts.Reverify(t.Context())
+		if got := ts.Status([]string{refOf(r)})[0].State; got != StatePresent {
+			t.Errorf("state = %s, want present", got)
+		}
+	})
+}

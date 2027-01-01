@@ -2,8 +2,12 @@ package images
 
 import (
 	"context"
+	"op-ai-server-agent/internal/ociimage"
+	"op-ai-server-agent/internal/ocipull"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wlrt/docker"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -48,45 +52,65 @@ func (s *Store) Jobs() []string {
 // Reverify reads the daemon's image store and inspects the image of every
 // Docker entry: one whose image ID is gone (a prune), or that lives in
 // another image store than the daemon's, reads missing; one found again
-// reads present. An unreachable daemon changes nothing. New runs it; the
-// caller runs it before each Status.
+// reads present. An entry the VM prepared also needs its staged layout: one
+// whose layout files are gone reads missing (the VM's rootfs is prepared
+// from them at each start), and reads present again once they are back. An
+// unreachable daemon changes nothing. New runs it; the caller runs it before
+// each Status.
 func (s *Store) Reverify(ctx context.Context) {
-	if s.opts.Docker == nil {
-		return
-	}
-	if info, err := s.opts.Docker.Info(ctx); err == nil {
-		kind := storeClassic
-		if info.ContainerdStore {
-			kind = storeContainerd
+	kind := ""
+	if s.opts.Docker != nil {
+		if info, err := s.opts.Docker.Info(ctx); err == nil {
+			kind = storeClassic
+			if info.ContainerdStore {
+				kind = storeContainerd
+			}
+			s.setInfo(kind, info.DockerRootDir)
 		}
-		s.setInfo(kind, info.DockerRootDir)
+		kind = s.StoreKind()
 	}
-	kind := s.StoreKind()
-	type check struct{ ref, id, store string }
+	type check struct {
+		ref, id, store string
+		docker, vm     bool
+		name, version  string
+		manifest       string
+	}
 	var checks []check
 	s.mu.Lock()
 	for ref, e := range s.entries {
-		if e.Docker != nil && (e.State == StatePresent || e.State == StateMissing) {
-			checks = append(checks, check{ref, e.Docker.ImageID, e.Docker.Store})
+		dockerEntry := s.opts.Docker != nil && e.Docker != nil
+		vmEntry := s.opts.VM != nil && e.VMPrepared
+		if (dockerEntry || vmEntry) && (e.State == StatePresent || e.State == StateMissing) {
+			c := check{ref: ref, docker: dockerEntry, vm: vmEntry, name: e.Name, version: e.Version, manifest: e.ManifestDigest}
+			if e.Docker != nil {
+				c.id, c.store = e.Docker.ImageID, e.Docker.Store
+			}
+			checks = append(checks, c)
 		}
 	}
 	s.mu.Unlock()
 	slices.SortFunc(checks, func(a, b check) int { return strings.Compare(a.ref, b.ref) })
 	for _, c := range checks {
-		state := StateMissing
-		if kind == "" || c.store == kind {
-			got, err := s.opts.Docker.InspectImage(ctx, c.id)
-			switch {
-			case err == nil && got.ID == c.id:
-				state = StatePresent
-			case err != nil && docker.ReasonOf(err) != docker.ReasonNotFound:
-				continue // unreachable or unknown: no verdict
+		state := StatePresent
+		if c.docker {
+			state = StateMissing
+			if kind == "" || c.store == kind {
+				got, err := s.opts.Docker.InspectImage(ctx, c.id)
+				switch {
+				case err == nil && got.ID == c.id:
+					state = StatePresent
+				case err != nil && docker.ReasonOf(err) != docker.ReasonNotFound:
+					continue // unreachable or unknown: no verdict
+				}
 			}
+		}
+		if c.vm && state == StatePresent && !s.layoutPresent(c.name, c.version, c.manifest) {
+			state = StateMissing
 		}
 		s.mu.Lock()
 		e := s.entries[c.ref]
 		var changed *Entry
-		if e != nil && e.Docker != nil && e.Docker.ImageID == c.id && e.State != state &&
+		if e != nil && (e.Docker == nil || e.Docker.ImageID == c.id) && e.State != state &&
 			(e.State == StatePresent || e.State == StateMissing) {
 			e.State = state
 			changed = cloneEntry(e)
@@ -96,6 +120,44 @@ func (s *Store) Reverify(ctx context.Context) {
 			s.logEntry(changed, state, "")
 		}
 	}
+}
+
+// layoutPresent reports whether the staged layout of name and version still
+// holds the files the VM prepares its rootfs from: index.json, the platform
+// manifest blob (manifestDigest) and the config and layer blobs it names,
+// all regular files. It reads only the small manifest, never a layer; the
+// hashes are checked when the VM opens the image (LocalImage).
+func (s *Store) layoutPresent(name, version, manifestDigest string) bool {
+	root, err := os.OpenRoot(s.opts.Dir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	dir := filepath.Join(name, version)
+	regular := func(rel string) bool {
+		fi, err := root.Lstat(rel)
+		return err == nil && fi.Mode().IsRegular()
+	}
+	blob := func(digest string) string {
+		return filepath.Join(dir, "blobs", "sha256", strings.TrimPrefix(digest, ocipull.DigestPrefix))
+	}
+	if !regular(filepath.Join(dir, "index.json")) || !regular(blob(manifestDigest)) {
+		return false
+	}
+	raw, err := root.ReadFile(blob(manifestDigest))
+	if err != nil {
+		return false
+	}
+	cfg, layers, err := ociimage.ParseManifestBlobs(raw, ociimage.DefaultLimits)
+	if err != nil || !regular(blob(cfg.Digest)) {
+		return false
+	}
+	for _, l := range layers {
+		if !regular(blob(l.Digest)) {
+			return false
+		}
+	}
+	return true
 }
 
 // Status returns one entry per distinct reference of refs, sorted: an
