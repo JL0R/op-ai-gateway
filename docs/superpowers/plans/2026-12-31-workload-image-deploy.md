@@ -1498,7 +1498,7 @@ the storage's byte for byte.
     - every result file is a snapshot file with an equal size and sha256;
     - `oci-layout`, `index.json`, the index blob and the platform's manifest and config blobs are
       present;
-    - the count of the other blobs equals the platform's `Layers`;
+    - the count of the other blobs is at least 1 and at most the platform's `Layers` (a repeated layer is pulled once), and no reported blob is another platform's manifest or config;
     - otherwise the existing copy mismatch code.
   - **The states:**
     - the newest copy job per `(digest, target)` maps as follows: queued → `queued`; the agent
