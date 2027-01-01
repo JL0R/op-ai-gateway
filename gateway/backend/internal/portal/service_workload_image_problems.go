@@ -102,26 +102,26 @@ var (
 // definition row is about ("" when it is gone); LatestVersion is, on an
 // old_version row, the version the switch action goes to.
 type WorkloadImageProblemDTO struct {
-	Key          string     `json:"key"`
-	Kind         string     `json:"kind"`
-	Severity     string     `json:"severity"`
-	Code         string     `json:"code"`
-	ServerID     string     `json:"server_id,omitempty"`
-	ServerName   string     `json:"server_name,omitempty"`
-	Image        string     `json:"image,omitempty"`
-	Version      string     `json:"version,omitempty"`
-	DefinitionID string     `json:"definition_id,omitempty"`
+	Key          string `json:"key"`
+	Kind         string `json:"kind"`
+	Severity     string `json:"severity"`
+	Code         string `json:"code"`
+	ServerID     string `json:"server_id,omitempty"`
+	ServerName   string `json:"server_name,omitempty"`
+	Image        string `json:"image,omitempty"`
+	Version      string `json:"version,omitempty"`
+	DefinitionID string `json:"definition_id,omitempty"`
 	// DefinitionName is the definition's name on a switch or definition row.
 	DefinitionName string `json:"definition_name,omitempty"`
 	// LatestVersion is, on an old_version row, the latest version of the
 	// image, which the switch action goes to.
-	LatestVersion string `json:"latest_version,omitempty"`
-	JobID        string     `json:"job_id,omitempty"`
-	SwitchID     string     `json:"switch_id,omitempty"`
-	Remedy       string     `json:"remedy"`
-	Since        time.Time  `json:"since"`
-	Actions      []string   `json:"actions"`
-	RetryAt      *time.Time `json:"retry_at,omitempty"`
+	LatestVersion string     `json:"latest_version,omitempty"`
+	JobID         string     `json:"job_id,omitempty"`
+	SwitchID      string     `json:"switch_id,omitempty"`
+	Remedy        string     `json:"remedy"`
+	Since         time.Time  `json:"since"`
+	Actions       []string   `json:"actions"`
+	RetryAt       *time.Time `json:"retry_at,omitempty"`
 }
 
 // imageProblem is a problem with the index digest its actions work on.
