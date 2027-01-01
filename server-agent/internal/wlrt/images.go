@@ -102,8 +102,9 @@ func (r *Runtime) ImageStatus() *sample.WorkloadImages {
 }
 
 // imageKeep is every image the host must keep: each current spec's, each
-// image a container is held with (running, or being stopped), and each of
-// the document's held images; sorted and unique.
+// pending one's (ApplyWhenIdle), each image a container is held with
+// (running, or being stopped), and each of the document's held images;
+// sorted and unique.
 func (r *Runtime) imageKeep() []string {
 	keep := make([]string, 0, len(r.ctrs)+len(r.heldImages))
 	for _, c := range r.ctrs {
@@ -112,6 +113,9 @@ func (r *Runtime) imageKeep() []string {
 		}
 		if c.runningImage != "" {
 			keep = append(keep, c.runningImage)
+		}
+		if c.pending != nil && c.pending.Image != "" {
+			keep = append(keep, c.pending.Image) // the image it switches to
 		}
 	}
 	for _, h := range r.heldImages {

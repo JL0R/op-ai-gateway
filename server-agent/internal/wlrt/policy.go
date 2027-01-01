@@ -71,7 +71,17 @@ type ContainerSpec struct {
 	// container; also when unset) or IsolationVM (a VM of the vm backend).
 	// The gateway hashes it into SpecHash.
 	Isolation string `json:"isolation,omitempty"`
+	// Apply is when a new spec hash takes effect: "" at once (a container
+	// up or coming up under the old spec restarts), ApplyWhenIdle only in
+	// the container's first quiet moment (no call, pin or waiter). Not part
+	// of SpecHash.
+	Apply string `json:"apply,omitempty"`
 }
+
+// ApplyWhenIdle is the Apply value that holds a new spec back until the
+// container is quiet: meanwhile it keeps running the old one and its status
+// reports switch_pending.
+const ApplyWhenIdle = "when_idle"
 
 // isolation is the spec's isolation kind; unset is IsolationContainer.
 func (s ContainerSpec) isolation() string {

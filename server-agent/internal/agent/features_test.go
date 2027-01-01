@@ -1153,6 +1153,22 @@ func TestWorkloadImagesFeature(t *testing.T) {
 	}
 }
 
+// TestWorkloadImageApplyWhenIdleFeature pins workload_image_apply_when_idle:
+// its wire literal, its Since (0.43.0, the branch's one bump, Version
+// unchanged) and that it is declared unconditionally.
+func TestWorkloadImageApplyWhenIdleFeature(t *testing.T) {
+	if FeatureWorkloadImageApplyWhenIdle != "workload_image_apply_when_idle" {
+		t.Fatalf("FeatureWorkloadImageApplyWhenIdle = %q", FeatureWorkloadImageApplyWhenIdle)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureWorkloadImageApplyWhenIdle })
+	if i < 0 || Features[i].Since != "0.43.0" || Version != "0.43.0" {
+		t.Fatalf("registry entry = %d, Version %s", i, Version)
+	}
+	if !slices.Contains(declaredFeatureNames(false, false, false, false, false, false), FeatureWorkloadImageApplyWhenIdle) {
+		t.Error("not declared without any role")
+	}
+}
+
 // TestInstalledVerifyFeature pins installed_verify: its wire literal, its
 // Since (0.34.0) and that it is declared unconditionally.
 func TestInstalledVerifyFeature(t *testing.T) {

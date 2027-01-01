@@ -59,6 +59,10 @@ type ctr struct {
 	admitDue  time.Time // when that wait times out
 	restart   bool      // start again after the current stop (spec hash change)
 	removed   bool      // no longer in the document: stop, clean up, forget
+	// pending is the document's spec under a new spec hash, applied
+	// when_idle: it waits for c's first quiet moment (switchWhenQuiet)
+	// while c keeps the spec its container runs. nil when none.
+	pending *ContainerSpec
 
 	// attemptStarted: the latest attempt got as far as a started Docker
 	// container (a retry after it counts as a restart; a container that
@@ -271,6 +275,7 @@ func (r *Runtime) reconcile(c *ctr) {
 	if c.busy {
 		return // re-run when the pipeline reports back
 	}
+	r.switchWhenQuiet(c)
 	b := r.block(c)
 	if c.dockerID != "" {
 		r.reconcileRunning(c, b)
@@ -905,6 +910,7 @@ func (r *Runtime) markRunning(c *ctr) {
 	r.cancel(&c.stableT)
 	c.stableT = r.after(stableRunThreshold, func() { c.stableT = nil; c.failures = 0 })
 	r.serveWaiters(c)
+	r.settleWhenQuiet(c) // up with nobody to serve: a pending spec takes over
 }
 
 func (r *Runtime) readinessTimedOut(c *ctr, gen uint64) {
@@ -1147,12 +1153,16 @@ func (c *ctr) exitCodeIf(code int) *int {
 	return &code
 }
 
-// scanIdle stops on_demand containers idle for their idle timeout with no
-// pin (in-flight request or open connection) and no waiter.
+// scanIdle applies what waits for a quiet container (switchWhenQuiet) and
+// stops on_demand containers idle for their idle timeout with no pin
+// (in-flight request or open connection) and no waiter.
 func (r *Runtime) scanIdle() {
 	now := r.clk.Now()
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
+		if c == nil || r.settleWhenQuiet(c) {
+			continue // (forgotten meanwhile, or switched)
+		}
 		if c.state != StateRunning || c.busy || c.protected() || c.spec.Mode != modeOnDemand {
 			continue
 		}
@@ -1185,6 +1195,9 @@ func (r *Runtime) maybeRemoveImage(be backend, image string) {
 	for _, c := range r.ctrs {
 		if !c.removed && c.spec.Image == image && c.spec.isolation() == key.kind {
 			return
+		}
+		if n := c.pending; n != nil && n.Image == image && n.isolation() == key.kind {
+			return // the image a pending switch starts
 		}
 		if held := r.backendOf(c); c.runningImage == image && held != nil && held.Kind() == key.kind {
 			return
@@ -1266,6 +1279,9 @@ func (r *Runtime) gcVMImages() {
 	for _, c := range r.ctrs {
 		if !c.removed && c.spec.isolation() == IsolationVM && c.spec.Image != "" {
 			keep = append(keep, c.spec.Image)
+		}
+		if n := c.pending; n != nil && n.isolation() == IsolationVM && n.Image != "" {
+			keep = append(keep, n.Image)
 		}
 		if held := r.backendOf(c); held != nil && held.Kind() == IsolationVM && c.runningImage != "" {
 			keep = append(keep, c.runningImage)

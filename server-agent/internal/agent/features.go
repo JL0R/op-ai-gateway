@@ -830,6 +830,18 @@ var Features = []Feature{
 	//
 	// Since is 0.43.0 (the workload image deploy bump).
 	{Name: FeatureWorkloadImages, Since: sinceStorageImages},
+	// workload_image_apply_when_idle: this workload server honours a
+	// container entry's apply "when_idle" -- a new spec hash takes effect
+	// at once only on a container that is not running, starting or
+	// pulling; otherwise the container keeps its old spec until its first
+	// quiet moment (no call, pin or waiter), and its status reports
+	// switch_pending meanwhile (for a per_user definition: while an
+	// instance still runs the old spec). Declared unconditionally, like
+	// workload_images. The gateway sends apply only to an agent declaring
+	// this name.
+	//
+	// Since is 0.43.0 (the workload image deploy bump).
+	{Name: FeatureWorkloadImageApplyWhenIdle, Since: sinceStorageImages},
 }
 
 // FeatureAreaStore names the area_store feature (see its registry entry).
@@ -857,6 +869,11 @@ const FeatureStorageImages = "storage_images"
 // registry entry): image copies, delivered-image starts and the image
 // status.
 const FeatureWorkloadImages = "workload_images"
+
+// FeatureWorkloadImageApplyWhenIdle names the workload_image_apply_when_idle
+// feature (see its registry entry): a new spec applied only when the
+// container is idle, and switch_pending in its status.
+const FeatureWorkloadImageApplyWhenIdle = "workload_image_apply_when_idle"
 
 // FeatureStorageVersions names the storage_versions feature (see its
 // registry entry): versioned models, binary variants and platforms.

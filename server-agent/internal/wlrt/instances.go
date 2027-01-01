@@ -322,7 +322,29 @@ func (r *Runtime) instanceCensus(p *ctr) (total int, stopping bool, idle *ctr) {
 
 // idleInstance reports a running instance with no call, pin or waiter.
 func (c *ctr) idleInstance() bool {
-	return c.state == StateRunning && !c.busy && c.pins == 0 && len(c.waiters) == 0
+	return c.state == StateRunning && c.quiet()
+}
+
+// staleInstance: c is an instance still on an older spec hash than its
+// definition's (kept while busy under ApplyWhenIdle, dropStaleInstances).
+func (r *Runtime) staleInstance(c *ctr) bool {
+	if c.parent == "" {
+		return false
+	}
+	p := r.ctrs[c.parent]
+	return p != nil && !p.removed && p.spec.SpecHash != c.spec.SpecHash
+}
+
+// staleInstanceParents are the definitions with an instance (not on its way
+// out) still on an older spec hash: a switch is pending for them.
+func (r *Runtime) staleInstanceParents() map[string]bool {
+	out := map[string]bool{}
+	for _, c := range r.ctrs {
+		if !c.removed && r.staleInstance(c) {
+			out[c.parent] = true
+		}
+	}
+	return out
 }
 
 // usedBefore orders instances by last use, then by id.
@@ -333,6 +355,9 @@ func (c *ctr) usedBefore(o *ctr) bool {
 // dropStaleInstances removes the instances whose definition is gone, changed
 // (a new spec hash) or no longer per_user: they cannot keep a spec the
 // gateway no longer holds, and their environment is not kept to restart them.
+// Under ApplyWhenIdle an instance of a changed definition goes only once it
+// is quiet: until then it serves its user on the old spec, and
+// switchWhenQuiet removes it in its first quiet moment.
 func (r *Runtime) dropStaleInstances() {
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
@@ -341,6 +366,9 @@ func (r *Runtime) dropStaleInstances() {
 		}
 		p := r.ctrs[c.parent]
 		gone := p == nil || p.removed || !p.spec.PerUser
+		if !gone && p.spec.SpecHash != c.spec.SpecHash && p.spec.Apply == ApplyWhenIdle && !c.quiet() {
+			continue
+		}
 		if gone || p.spec.SpecHash != c.spec.SpecHash {
 			c.removed = true
 			// A changed definition still serves: its waiters retry and get
