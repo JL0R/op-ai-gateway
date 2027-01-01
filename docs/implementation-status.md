@@ -51,14 +51,15 @@ ADR-198 and ADR-199.
 Open findings from the Task 20 code read (not fixed; docs describe the code as it is or leave
 the point out):
 
-- The storage job sweeper (`sweepServersVerdict`) fails a copy whose target lacks the `ai` role
-  with `server.not_found`. The rollout admits workload-only servers (no `ai` role), so an image
-  copy onto such a server is failed by the next sweep. The canonical docs do not describe this.
-- A Docker image removed by hand reads `missing`; while it stays kept (pinned or held) its
-  layout and record stay at `<name>/<version>`, so a new rollout of the same version fails
-  `install.target_exists` on the agent. Documented as a known gap in Workload Images §14/§15.
-- The doc comment of `planImageCopy` says steps 4 to 6 are skipped without metadata; step 5
-  (the allowlist verdict) is not. No effect on the rollout, which requires metadata.
+- Fixed: the storage job sweeper required the `ai` role of every copy target, so an image copy
+  onto a workload-only server failed at the next sweep. It now requires `workload` for an image
+  copy and `ai` for every other copy (Workload Images §6, Storage Servers §16.3, ADR-199).
+- Fixed: after Docker pruned a delivered image, a new copy of the same version failed
+  `install.target_exists`. An image copy now replaces a recorded layout whose image the store no
+  longer holds (Workload Images §9, §14, §15). A layout directory holding a file the record does
+  not list still refuses the copy.
+- Fixed: the doc comment of `planImageCopy` now says only steps 4 and 6 are skipped without
+  metadata.
 
 ### Phase 2 checks still pending (live or hardware)
 

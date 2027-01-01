@@ -1942,7 +1942,11 @@ without it deletes the copy's staging. A permanent condition (a server deleted, 
 unreadable snapshot, no expiry) fails the job at once. A derivation that heals pushes both
 agents' documents. A sweeper also fails an active copy whose source or target no longer
 exists (`job.server_deleted`) and a queued or running copy whose source lost the `storage`
-role or whose target lost the `ai` role (`server.not_found`).
+role or whose target lost the role the copy needs (`server.not_found`): the `workload` role for
+a copy of an image package (its snapshot's kind is `image`,
+[Workload Images §8](workload-images.md#8-rollout-to-workload-servers)), the `ai` role for
+every other copy. A copy whose snapshot cannot be read is judged by `ai` and fails on its
+snapshot anyway.
 
 **A copy past its pull no longer needs its source.** Once the target has reported `installing`,
 `scripting`, `importing` or `preparing` (the phase is remembered in memory per running copy), a failure that concerns only the

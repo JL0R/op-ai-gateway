@@ -318,7 +318,10 @@ right on the target server. A rollout needs:
 
 - the **workload right** on each target (`authorizeWorkloadServer`, never the AI right: a
   workload-only server has no `ai` role). A target without it is the row `server.not_found`,
-  without a name, and its refusal does not stop the others;
+  without a name, and its refusal does not stop the others. The storage job sweeper judges a
+  queued or running image copy by the same role: its target needs the `workload` role (the `ai`
+  role does not stand in for it), and one that lost it fails `server.not_found`; every other copy
+  needs `ai` ([Storage Servers §16.3](storage-servers.md#163-network-path-and-transport));
 - the storage catalog read right on the **source**: the source of a copy is the first ready
   package of the version on a storage server the caller may read, by server id.
 
@@ -479,8 +482,16 @@ blobs. Otherwise it is `copy.invalid_job`; `image` on a copy of another kind is 
      `copy.kind_not_configured`;
 2. the final path `<image root>/<name>/<version>` (`copy.kind_not_configured` without an image
    root or an image store, `install.ledger_unavailable` without the ledger);
-3. the final path must be free. A layout of another job already there is
-   `install.target_exists`;
+3. the final path must be free. A committed layout of **another** job already there is
+   **replaced** when the image store no longer holds that job's image: no entry names the job,
+   its entry reads `missing` (Docker lost the image), or its reference's last import failed. The
+   installer then removes the old record and its layout, as a collection would (the record is
+   re-read under the install lock), logs both job ids, and installs afresh; a failed removal
+   fails the copy with its code. The old layout stays, and the copy fails
+   `install.target_exists`, when the store still holds the image (`present`, or an import in
+   flight, `importing` or `preparing`), when the current transfer document still names the old
+   job (its own copy hands it over again), or when the old layout directory keeps a file the
+   record does not list (a removal deletes only recorded files, so the directory stays);
 4. the space: the bytes it pulls plus Docker's unpacked estimate of twice the platform's bytes,
    reserved on the image root's volume, else `install.no_space`. On a host that is also a
    storage server the storage transfers, the installs and the image copies reserve from one
@@ -723,7 +734,7 @@ right on ([§6](#6-api)).
 |---|---|
 | Agent stopped between the commit and the end of the import | The record stays; the job, still in the document, hands it over again at start ([§9](#9-the-copy-on-the-workload-server)). A job the gateway dropped meanwhile loses its record at the startup reconcile or after the first live document |
 | Agent restart | The persisted index re-attaches the Docker images by ID and the prepared VM images; every entry is re-verified at start (bounded to about 5 s) and before every sample |
-| Docker image pruned by hand | The entry reads `missing` in the next sample; a start of it is `image_not_delivered`. The gateway shows no state for the version and admits a new rollout, but while the image is still kept (pinned or held) its earlier layout occupies `<name>/<version>` on the image root, so the new copy fails `install.target_exists`. No automatic re-copy in this stage |
+| Docker image pruned by hand | The entry reads `missing` in the next sample; a start of it is `image_not_delivered`. The gateway shows no state for the version and admits a new rollout. The new copy replaces the earlier record and layout at `<name>/<version>` ([§9](#9-the-copy-on-the-workload-server)), installs afresh and its import makes the image `present` again. No automatic re-copy in this stage |
 | Docker image store switched (classic to containerd) | The entries of the old store read `missing` |
 | Image in use at collection | Docker refuses the removal; the entry is kept and retried at the next collection |
 | Index unreadable | Moved aside to `<index>.corrupt-<time>`; the well-formed entries are kept. Images of lost entries stay in Docker untracked |
@@ -760,9 +771,11 @@ for the archive: the catalog's digest is of the canonical index the storage agen
 **A workload server** needs `workload_allow_docker` or `workload_allow_qemu`, which also set the
 image root's default. It needs free space on the image root for about three times the platform's
 bytes per version in flight. In Docker the image appears as `op-images.invalid/<name>:<version>`.
-Do not remove it by hand: it then reads `missing`, and while a definition pins it or the gateway
-holds it, a new rollout of the same version fails `install.target_exists` (its earlier layout is
-still on the image root, [§14](#14-failure-and-restart-behaviour)).
+Do not remove it by hand: it then reads `missing`, and a start of it is `image_not_delivered`
+until a new rollout of the same version delivers it again. That copy replaces the earlier layout
+on the image root ([§9](#9-the-copy-on-the-workload-server), [§14](#14-failure-and-restart-behaviour)).
+Do not put files into a layout directory either: a file the record does not list keeps the
+directory, and the new copy then fails `install.target_exists`.
 
 **Known limitation: `docker_root` on Docker Desktop for Linux.** The agent reports Docker's data
 root as the daemon names it (`DockerRootDir`) when a directory of that path exists on the host.
@@ -818,7 +831,7 @@ verdict codes; the same codes, and the agent's own, are a copy job's error code:
 | rollout row | `storage.package_not_ready`, `storage.package_busy`, `storage.copy_failed` | The source package changed or became busy since the verdict, or the store failed for this row |
 | job error | `copy.result_invalid` | The done report is not the platform's subset of the layout ([§8](#8-rollout-to-workload-servers)) |
 | job error | `copy.invalid_job` | The copy entry's image fields or files are not a valid image copy |
-| job error | `install.target_exists` | Another job's layout holds `<name>/<version>` on the image root |
+| job error | `install.target_exists` | Another job's layout holds `<name>/<version>` on the image root and is kept: its image is still held, its job is still in the document, or its directory keeps a file the record does not list ([§9](#9-the-copy-on-the-workload-server)) |
 | job error | `image.manifest_invalid`, `image.blob_missing`, `image.digest_mismatch` | The index names another manifest for the platform, the manifest's config or a size differs, a layer is not in the package, or a blob fails its digest |
 | job error | `image.import_mismatch` | The imported image's ID is not the digest the copy names (classic: the config digest; containerd: the platform manifest digest), or the layout is not the image the copy names; the image was removed again |
 | job error | `image.import_timeout` | The Docker load and its check took longer than 15 minutes |

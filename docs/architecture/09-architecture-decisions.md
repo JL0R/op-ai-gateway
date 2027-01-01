@@ -19497,7 +19497,10 @@ on arrival). A done copy is held boundedly, so the image root does not fill with
 version, and a fresh rollout of a version nothing pins yet survives until something runs it.
 Docker removals never force, so an image a container still uses waits for the next collection. A
 version lost on the server (a manual prune) reads `missing` and needs a new rollout until the
-monitoring stage heals it. The containerd store accepts incomplete content at load, so its
+monitoring stage heals it. That copy replaces the earlier record and layout whose image the store
+no longer holds, the one case where an existing final path is not left in place (ADR-135 refuses
+it with `install.target_exists`). An image copy's target needs the `workload` role, not `ai`,
+also for the storage job sweeper. The containerd store accepts incomplete content at load, so its
 identity check proves which manifest was loaded, not that every blob arrived; the agent streams
 only blobs it verified. Each server needs the allowlist entry once per image name, and the
 gateway can only point at it.
