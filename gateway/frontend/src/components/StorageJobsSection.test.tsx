@@ -352,6 +352,18 @@ describe('StorageJobsSection', () => {
       await waitFor(() => expect(screen.getByTestId('storage-history-job-c7')).toBeInTheDocument());
       expect(screen.getByTestId('storage-history-job-c7')).toHaveAttribute('aria-current', 'true');
       expect(screen.getByTestId('storage-history-job-c6')).not.toHaveAttribute('aria-current');
+      // The address bar changes without a remount: the highlight follows.
+      window.history.replaceState(null, '', '/storage-servers?server=ai1&job=c6');
+      act(() => {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId('storage-history-job-c6')).toHaveAttribute(
+          'aria-current',
+          'true',
+        ),
+      );
+      expect(screen.getByTestId('storage-history-job-c7')).not.toHaveAttribute('aria-current');
     } finally {
       window.history.replaceState(null, '', '/');
     }

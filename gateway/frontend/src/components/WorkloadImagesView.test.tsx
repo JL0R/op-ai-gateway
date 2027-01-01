@@ -214,7 +214,9 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
     renderView();
     fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
     const matrix = await screen.findByRole('table', { name: t.workloadImageMatrixTitle });
-    const link = within(matrix).getByRole('link', { name: t.workloadImageStateCopying });
+    const link = within(matrix).getByRole('link', {
+      name: `20261230-1000, Docker host: ${t.workloadImageStateCopying}`,
+    });
     expect(link).toHaveAttribute('href', '/storage-servers?server=s1&job=job_7');
     expect(within(matrix).getAllByRole('link')).toHaveLength(1);
   });

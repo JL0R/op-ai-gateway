@@ -82,7 +82,11 @@ function cellBytes(c: WorkloadImageServer): string {
   return `${formatBytes(c.bytes_done)} / ${formatBytes(c.bytes_total)}`;
 }
 
-function MatrixCell({ t, cell }: Readonly<{ t: Translation; cell?: WorkloadImageServer }>) {
+function MatrixCell({
+  t,
+  version,
+  cell,
+}: Readonly<{ t: Translation; version: string; cell?: WorkloadImageServer }>) {
   if (!cell) return <TableCell>–</TableCell>;
   const state = serverStateLabel(t, cell.state);
   // The job is listed on its source storage server: no link when the caller
@@ -95,7 +99,11 @@ function MatrixCell({ t, cell }: Readonly<{ t: Translation; cell?: WorkloadImage
   return (
     <TableCell>
       {href ? (
-        <Link href={href} underline="none">
+        <Link
+          href={href}
+          underline="none"
+          aria-label={`${version}, ${cell.server_name || cell.server_id}: ${state}`}
+        >
           <StatusChip status={stateBadge(cell.state)} label={state} />
         </Link>
       ) : (
@@ -150,7 +158,12 @@ function VersionMatrix({
             <TableRow key={v.version}>
               <TableCell>{v.version}</TableCell>
               {[...columns.keys()].map((id) => (
-                <MatrixCell key={id} t={t} cell={v.servers.find((c) => c.server_id === id)} />
+                <MatrixCell
+                  key={id}
+                  t={t}
+                  version={v.version}
+                  cell={v.servers.find((c) => c.server_id === id)}
+                />
               ))}
             </TableRow>
           ))}

@@ -21,7 +21,7 @@ import {
   Typography,
 } from '@mui/material';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
-import type { ImageRolloutTarget, PortalServer } from '../api';
+import { IMAGE_REGISTRY_HOST, type ImageRolloutTarget, type PortalServer } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatPortalError } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
@@ -30,9 +30,6 @@ import { useToast } from './shared/ToastProvider';
 
 // The most servers one rollout takes (the gateway's bound).
 export const MAX_ROLLOUT_SERVERS = 32;
-// The host of a storage-delivered image reference; the allowlist entry of an
-// image name is "<host>/<name>" (Workload Containers §3.2).
-const IMAGE_REGISTRY_HOST = 'op-images.invalid';
 // The refusal an operator fixes on the server's agent.
 const NOT_ALLOWED = 'image.not_allowed';
 
@@ -64,7 +61,7 @@ export function WorkloadImageRolloutDialog({
   name,
   version,
 }: WorkloadImageRolloutDialogProps) {
-  const { showSuccess } = useToast();
+  const { showSuccess, showError } = useToast();
   const [servers, setServers] = useState<PortalServer[] | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [step, setStep] = useState<Step>('pick');
@@ -127,7 +124,8 @@ export function WorkloadImageRolloutDialog({
       await navigator.clipboard.writeText(allowEntry);
       showSuccess(t.copied);
     } catch {
-      // No clipboard access (insecure context): the entry stays visible to copy by hand.
+      // No clipboard access (insecure context): say so; the entry stays visible to copy by hand.
+      showError(t.copyFailed);
     }
   }
 

@@ -248,6 +248,7 @@ const de = {
   tokenCreatedName: 'Codex Portal Token',
   oneTimeSecret: 'Einmaliger Token',
   copied: 'Kopiert!',
+  copyFailed: 'Kopieren nicht möglich. Kopiere den Text von Hand.',
   tokenListTitle: 'Token-Liste',
   usageIntro: 'Letzte Gateway-Anfragen mit Token-, Server- und Latenz-Metadaten.',
   usageTableTitle: 'Usage Metadaten',
@@ -1067,6 +1068,8 @@ const de = {
     'Der Agent dieses Storage-Servers kann keine Container-Images speichern. Aktualisiere den Agent.',
   errorImageDuplicate:
     'Dieses Image ist bereits vorhanden und wurde nicht erneut gespeichert. Verwende die vorhandene Version.',
+  errorWorkloadImageRolloutInvalid:
+    'Die Auswahl der Workload-Server ist ungültig. Wähle einen bis 32 Server aus und versuche es erneut.',
   errorWorkloadImageNotFound:
     'Dieses Image gibt es nicht oder du darfst keine Version davon sehen.',
   errorWorkloadImageRequestFailed:
@@ -7663,6 +7666,7 @@ const en: PortalMessages = {
   tokenCreatedName: 'Codex Portal Token',
   oneTimeSecret: 'One-time token',
   copied: 'Copied!',
+  copyFailed: 'Copying is not possible. Copy the text by hand.',
   tokenListTitle: 'Token list',
   usageIntro: 'Recent gateway requests with token, server, and latency metadata.',
   usageTableTitle: 'Usage metadata',
@@ -8260,6 +8264,8 @@ const en: PortalMessages = {
     'The agent of this storage server cannot store container images. Update the agent.',
   errorImageDuplicate:
     'This image already exists and was not stored again. Use the existing version.',
+  errorWorkloadImageRolloutInvalid:
+    'The selection of workload servers is not valid. Choose one to 32 servers and try again.',
   errorWorkloadImageNotFound: 'This image does not exist, or you may not see any version of it.',
   errorWorkloadImageRequestFailed: 'The workload images could not be loaded. Try again.',
   errorContainerImageReferenceInvalid:

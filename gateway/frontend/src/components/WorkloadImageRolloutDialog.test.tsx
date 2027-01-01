@@ -104,6 +104,17 @@ describe.each(['de', 'en'] as const)('WorkloadImageRolloutDialog [%s]', (locale)
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('op-images.invalid/web-app'));
   });
 
+  it('says so when the clipboard refuses the copy', async () => {
+    const writeText = vi.fn(async () => {
+      throw new Error('denied');
+    });
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    renderDialog();
+    const table = await preview();
+    fireEvent.click(within(table).getByRole('button', { name: t.workloadImageRolloutCopyEntry }));
+    expect(await screen.findByText(t.copyFailed)).toBeInTheDocument();
+  });
+
   it('confirms and lists the queued jobs', async () => {
     const queued: ImageRolloutTarget[] = [
       { ...PREVIEW[0], job_id: 'job_1' },

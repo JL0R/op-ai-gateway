@@ -184,6 +184,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'image.too_many_blobs': 'errorImageTooManyBlobs',
   'image.unexpected_entry': 'errorImageUnexpectedEntry',
   'workload_image.not_found': 'errorWorkloadImageNotFound',
+  'workload_image.rollout_invalid': 'errorWorkloadImageRolloutInvalid',
   'workload_image.request_failed': 'errorWorkloadImageRequestFailed',
   'system.workload_images_retention_invalid': 'errorWorkloadImagesRetentionInvalid',
   'container.image_reference_invalid': 'errorContainerImageReferenceInvalid',

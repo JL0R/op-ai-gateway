@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Box,
@@ -305,7 +305,13 @@ export function StorageJobsSection({
   sleep,
   canManage: canManageProp,
 }: StorageJobsSectionProps) {
-  const highlighted = useMemo(highlightedJobId, []);
+  // Follows the address bar: the link may change ?job= without a remount.
+  const [highlighted, setHighlighted] = useState(highlightedJobId);
+  useEffect(() => {
+    const sync = () => setHighlighted(highlightedJobId());
+    window.addEventListener('popstate', sync);
+    return () => window.removeEventListener('popstate', sync);
+  }, []);
   const [active, setActive] = useState<StorageJob[]>([]);
   const [history, setHistory] = useState<StorageJob[]>([]);
   const [limit, setLimit] = useState(PAGE);

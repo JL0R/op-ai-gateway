@@ -9,6 +9,10 @@
 import { type Fetcher, request } from './transport';
 import type { StorageImage } from './storage';
 
+// The host of a storage-delivered image reference (op-images.invalid/<name>@<digest>).
+// Mirrors routing.ImageRegistryHost of the gateway; the agent never pulls it.
+export const IMAGE_REGISTRY_HOST = 'op-images.invalid';
+
 // One image of the list: its latest ready version ('' while none is ready),
 // the platforms of that version and how many of the caller's container
 // definitions run one of its versions.
