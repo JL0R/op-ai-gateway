@@ -368,6 +368,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'install.dependency_pending': 'errorInstallDependencyPending',
   'install.dependencies_unsupported': 'errorInstallDependenciesUnsupported',
   'install.ledger_unavailable': 'errorInstallLedgerUnavailable',
+  'install.image_not_deletable': 'errorInstallImageNotDeletable',
   'storage.installed_packages_unsupported': 'errorStorageInstalledPackagesUnsupported',
   'storage.installed_verify_unsupported': 'errorStorageInstalledVerifyUnsupported',
   'install.verify_mismatch': 'errorInstallVerifyMismatch',

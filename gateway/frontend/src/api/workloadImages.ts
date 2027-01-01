@@ -161,6 +161,9 @@ export interface ImageSwitchRequest {
   definition_ids: string[];
   name: string;
   to_version: string;
+  // Set: the switch also turns the definitions' auto-update on or off; left
+  // out, it stays as it is. A move sends true.
+  image_auto_update?: boolean;
 }
 
 // One definition of a switch preview. wait_reason (image.not_ready_on_server)
@@ -253,7 +256,9 @@ export interface WorkloadImageImports {
 }
 
 // The actions a problem offers (portal.ProblemAction*).
-export type WorkloadImageProblemAction = 'retry' | 'switch_now' | 'dismiss';
+// switch opens the switch dialog for definition_id and latest_version (an
+// old_version row); switch_now forces a switch waiting for idle.
+export type WorkloadImageProblemAction = 'retry' | 'switch_now' | 'switch' | 'dismiss';
 
 // One open problem of the workload images (portal.WorkloadImageProblemDTO).
 // key names the problem and its occurrence (kind|server|subject|code|id, with
@@ -269,6 +274,10 @@ export interface WorkloadImageProblem {
   image?: string;
   version?: string;
   definition_id?: string;
+  // The definition the row is about (switch and old_version rows).
+  definition_name?: string;
+  // The catalog's latest version (an old_version row), the target of its switch action.
+  latest_version?: string;
   job_id?: string;
   switch_id?: string;
   remedy: string;

@@ -241,7 +241,7 @@ export function WorkloadImageImportPanel({
                   {shortDigest(img.index_digest)}
                 </TableCell>
                 {img.error ? (
-                  <TableCell colSpan={servers.length}>
+                  <TableCell colSpan={Math.max(1, servers.length)}>
                     <Typography variant="caption" color="error">
                       {t.workloadImageImportBuildFailed(formatChatRunErrorCode(img.error, t))}
                     </Typography>

@@ -10,6 +10,10 @@ import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/
 import { IconAction } from './shared/IconAction';
 import { Panel } from './shared/Panel';
 import { problemRemedy } from './workloadImageProblemRemedy';
+import {
+  WorkloadImageSwitchDialog,
+  type WorkloadImageSwitchApi,
+} from './WorkloadImageSwitchDialog';
 import { useResource } from './shared/useResource';
 import { useToast } from './shared/ToastProvider';
 
@@ -19,7 +23,8 @@ export type WorkloadImageProblemsApi = Pick<
   | 'retryWorkloadImageProblem'
   | 'dismissWorkloadImageProblem'
   | 'forceWorkloadImageSwitch'
->;
+> &
+  WorkloadImageSwitchApi;
 
 const NOT_ALLOWED = 'image.not_allowed';
 
@@ -33,13 +38,18 @@ function ProblemRow({
   problem,
   busy,
   onAction,
+  onSwitch,
 }: Readonly<{
   t: Translation;
   problem: WorkloadImageProblem;
   busy: boolean;
   onAction: (problem: WorkloadImageProblem, action: 'retry' | 'switch_now' | 'dismiss') => void;
+  // Opens the switch dialog for the row's definition (the switch action).
+  onSwitch: (problem: WorkloadImageProblem) => void;
 }>) {
   const { showSuccess, showError } = useToast();
+  // "Switch now" ends live work: it asks once more, as the switch dialog does.
+  const [confirmingNow, setConfirmingNow] = useState(false);
   const allowEntry = problem.image ? `${IMAGE_REGISTRY_HOST}/${problem.image}` : '';
   async function copyEntry() {
     try {
@@ -49,7 +59,12 @@ function ProblemRow({
       showError(t.copyFailed);
     }
   }
-  const where = [problem.server_name || problem.server_id, problem.image, problem.version]
+  const where = [
+    problem.definition_name,
+    problem.server_name || problem.server_id,
+    problem.image,
+    problem.version,
+  ]
     .filter(Boolean)
     .join(' · ');
   const actions = problem.actions ?? [];
@@ -100,17 +115,53 @@ function ProblemRow({
             {t.workloadImageProblemRetry}
           </Button>
         )}
-        {actions.includes('switch_now') && problem.switch_id && (
-          <Button
-            size="small"
-            type="button"
-            disabled={busy}
-            aria-label={`${t.workloadImageProblemSwitchNow}: ${where}`}
-            onClick={() => onAction(problem, 'switch_now')}
-          >
-            {t.workloadImageProblemSwitchNow}
-          </Button>
-        )}
+        {actions.includes('switch') &&
+          problem.definition_id &&
+          problem.image &&
+          problem.latest_version && (
+            <Button
+              size="small"
+              type="button"
+              disabled={busy}
+              aria-label={`${t.workloadImageSwitchAction}: ${where}`}
+              onClick={() => onSwitch(problem)}
+            >
+              {t.workloadImageSwitchAction}
+            </Button>
+          )}
+        {actions.includes('switch_now') &&
+          problem.switch_id &&
+          (confirmingNow ? (
+            <>
+              <Button
+                size="small"
+                color="warning"
+                variant="contained"
+                type="button"
+                disabled={busy}
+                aria-label={`${t.workloadImageSwitchForceConfirm}: ${where}`}
+                onClick={() => {
+                  setConfirmingNow(false);
+                  onAction(problem, 'switch_now');
+                }}
+              >
+                {t.workloadImageSwitchForceConfirm}
+              </Button>
+              <Button size="small" type="button" onClick={() => setConfirmingNow(false)}>
+                {t.cancel}
+              </Button>
+            </>
+          ) : (
+            <Button
+              size="small"
+              type="button"
+              disabled={busy}
+              aria-label={`${t.workloadImageProblemSwitchNow}: ${where}`}
+              onClick={() => setConfirmingNow(true)}
+            >
+              {t.workloadImageProblemSwitchNow}
+            </Button>
+          ))}
         {actions.includes('dismiss') && (
           <Button
             size="small"
@@ -134,9 +185,22 @@ export function WorkloadImageProblemsPanel({
   t,
   api,
   onChanged,
-}: Readonly<{ t: Translation; api: WorkloadImageProblemsApi; onChanged?: () => void }>) {
+  refreshToken = 0,
+}: Readonly<{
+  t: Translation;
+  api: WorkloadImageProblemsApi;
+  onChanged?: () => void;
+  // A change re-reads the list: the view bumps it after an action elsewhere
+  // (a switch, a rollout, a storage toggle) that can open or close problems.
+  refreshToken?: number;
+}>) {
   const { showError } = useToast();
-  const { data, error, reload } = useResource(() => api.listWorkloadImageProblems(), [api, t], t);
+  const { data, error, reload } = useResource(
+    () => api.listWorkloadImageProblems(),
+    [api, t, refreshToken],
+    t,
+  );
+  const [switching, setSwitching] = useState<WorkloadImageProblem | null>(null);
   const [busy, setBusy] = useState(false);
   const [showInfo, setShowInfo] = useState(false);
   useEffect(() => {
@@ -184,6 +248,7 @@ export function WorkloadImageProblemsPanel({
               problem={p}
               busy={busy}
               onAction={(x, a) => void act(x, a)}
+              onSwitch={setSwitching}
             />
           ))}
         </Box>
@@ -207,11 +272,29 @@ export function WorkloadImageProblemsPanel({
                   problem={p}
                   busy={busy}
                   onAction={(x, a) => void act(x, a)}
+                  onSwitch={setSwitching}
                 />
               ))}
             </Box>
           )}
         </Box>
+      )}
+      {switching?.definition_id && (
+        <WorkloadImageSwitchDialog
+          open
+          onClose={() => setSwitching(null)}
+          onDone={() => {
+            void reload();
+            onChanged?.();
+          }}
+          t={t}
+          api={api}
+          name={switching.image ?? ''}
+          toVersion={switching.latest_version ?? ''}
+          definitionIds={[switching.definition_id]}
+          definitionName={switching.definition_name}
+          offerAutoUpdate
+        />
       )}
     </Panel>
   );

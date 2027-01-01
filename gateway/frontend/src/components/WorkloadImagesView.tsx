@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Box,
   Button,
@@ -26,7 +26,7 @@ import type {
   WorkloadImageVersion,
 } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
-import { formatChatRunErrorCode, formatDate } from './shared/format';
+import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
 import { IconAction } from './shared/IconAction';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
@@ -71,13 +71,32 @@ export type WorkloadImagesApi = Pick<PortalApi, 'listWorkloadImages' | 'getWorkl
 
 // What the switch dialog of the detail panel is open for.
 type SwitchTarget =
-  | { kind: 'switch'; definitionId: string; definitionName: string; toVersion: string }
+  | { kind: 'switch'; definitionIds: string[]; definitionName: string; toVersion: string }
   | {
       kind: 'rollback';
-      definitionId: string;
+      definitionIds: string[];
       definitionName: string;
       ref: WorkloadImageSwitchRef;
     };
+
+// How often the open image's matrix is read while a copy is still running, and
+// how often the list is read while the view is shown.
+export const IMAGE_DETAIL_POLL_MS = 5000;
+export const IMAGE_LIST_POLL_MS = 30_000;
+// The most definitions one switch request takes (the gateway's bound).
+const SWITCH_BULK_LIMIT = 64;
+// The states of a matrix cell that still change by themselves.
+const RUNNING_STATES: ReadonlySet<string> = new Set([
+  'queued',
+  'copying',
+  'verifying',
+  'importing',
+  'preparing',
+]);
+
+function hasRunningCell(detail: WorkloadImageDetail | null): boolean {
+  return Boolean(detail?.versions.some((v) => v.servers.some((c) => RUNNING_STATES.has(c.state))));
+}
 
 // The first 12 hex digits of an index digest (sha256:<hex>); '' when none.
 export function shortIndexDigest(digest: string): string {
@@ -213,22 +232,53 @@ function originLabel(t: Translation, origin: string): string {
   return origin;
 }
 
+// A digest in its short form with a button that copies the whole.
+function DigestLine({
+  t,
+  label,
+  digest,
+  onCopy,
+}: Readonly<{ t: Translation; label: string; digest: string; onCopy: (text: string) => void }>) {
+  if (!digest) return null;
+  return (
+    <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
+      <Typography variant="caption" color="text.secondary">
+        {label}
+      </Typography>
+      <Box component="code" sx={{ fontFamily: 'monospace', fontSize: '0.8rem' }} title={digest}>
+        {shortIndexDigest(digest)}
+      </Box>
+      <IconAction
+        label={`${t.workloadImageCopyReference}: ${label}`}
+        icon={<ContentCopyIcon fontSize="small" />}
+        onClick={() => onCopy(digest)}
+      />
+    </Stack>
+  );
+}
+
 function VersionCard({
   t,
+  imageName,
   version,
   latestVersion,
+  busy,
   onCopy,
   onRollout,
   onSwitch,
   onRollback,
+  onToggleAutoUpdate,
 }: Readonly<{
   t: Translation;
+  imageName: string;
   version: WorkloadImageVersion;
   latestVersion: string;
+  busy: boolean;
   onCopy: (reference: string) => void;
   onRollout: (version: string) => void;
-  onSwitch: (definitionId: string, definitionName: string) => void;
+  onSwitch: (definitionIds: string[], definitionName: string) => void;
   onRollback: (definitionId: string, definitionName: string, ref: WorkloadImageSwitchRef) => void;
+  onToggleAutoUpdate: (definitionId: string, version: string, on: boolean) => void;
 }>) {
   const { image } = version;
   const hasMeta = version.reference !== '';
@@ -256,6 +306,16 @@ function VersionCard({
         <Typography variant="caption" color="text.secondary">
           {formatDate(version.created_at, '')}
         </Typography>
+        {hasMeta && image.built_at && (
+          <Typography variant="caption" color="text.secondary">
+            {`${t.workloadImageBuiltAt}: ${formatDate(image.built_at, '')}`}
+          </Typography>
+        )}
+        {hasMeta && image.git_revision && (
+          <Typography variant="caption" color="text.secondary">
+            {`${t.workloadImageGitRevision}: ${image.git_revision.slice(0, 12)}`}
+          </Typography>
+        )}
         {hasMeta && (
           <Button
             size="small"
@@ -289,9 +349,25 @@ function VersionCard({
             {t.workloadImagePlatformsLabel}
           </Typography>
           {image.platforms.map((p) => (
-            <Typography key={p.manifest_digest} variant="body2">
-              {`${p.platform}: ${formatBytes(p.bytes)}, ${t.workloadImageLayers(p.layers)}`}
-            </Typography>
+            <Box key={p.manifest_digest}>
+              <Typography variant="body2">
+                {`${p.platform}: ${formatBytes(p.bytes)}, ${t.workloadImageLayers(p.layers)}`}
+              </Typography>
+              <Stack direction="row" spacing={2} sx={{ flexWrap: 'wrap' }}>
+                <DigestLine
+                  t={t}
+                  label={t.workloadImageManifestDigest}
+                  digest={p.manifest_digest}
+                  onCopy={onCopy}
+                />
+                <DigestLine
+                  t={t}
+                  label={t.workloadImageConfigDigest}
+                  digest={p.config_digest}
+                  onCopy={onCopy}
+                />
+              </Stack>
+            </Box>
           ))}
         </Box>
       )}
@@ -309,9 +385,26 @@ function VersionCard({
         </Stack>
       </Box>
       <Box sx={{ mt: 1 }}>
-        <Typography variant="caption" color="text.secondary">
-          {t.workloadImageUsedByLabel}
-        </Typography>
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+          <Typography variant="caption" color="text.secondary">
+            {t.workloadImageUsedByLabel}
+          </Typography>
+          {version.version !== latestVersion && version.used_by.length > 1 && (
+            <Button
+              size="small"
+              type="button"
+              aria-label={t.workloadImageSwitchAllLabel(imageName, version.version)}
+              onClick={() =>
+                onSwitch(
+                  version.used_by.slice(0, SWITCH_BULK_LIMIT).map((u) => u.container_id),
+                  '',
+                )
+              }
+            >
+              {t.workloadImageSwitchAll(latestVersion)}
+            </Button>
+          )}
+        </Stack>
         {version.used_by.length === 0 ? (
           <Typography variant="body2">{t.workloadImageNotUsed}</Typography>
         ) : (
@@ -328,6 +421,15 @@ function VersionCard({
                 <Chip
                   size="small"
                   variant="outlined"
+                  color={u.image_auto_update ? 'primary' : 'default'}
+                  clickable
+                  disabled={busy}
+                  aria-label={`${t.workloadImageAutoUpdateToggle(u.name)}: ${
+                    u.image_auto_update ? t.workloadImageAutoUpdateOn : t.workloadImageAutoUpdateOff
+                  }`}
+                  onClick={() =>
+                    onToggleAutoUpdate(u.container_id, version.version, !u.image_auto_update)
+                  }
                   label={
                     u.image_auto_update ? t.workloadImageAutoUpdateOn : t.workloadImageAutoUpdateOff
                   }
@@ -337,7 +439,7 @@ function VersionCard({
                     size="small"
                     type="button"
                     aria-label={`${t.workloadImageSwitchAction}: ${u.name}`}
-                    onClick={() => onSwitch(u.container_id, u.name)}
+                    onClick={() => onSwitch([u.container_id], u.name)}
                   >
                     {t.workloadImageSwitchAction}
                   </Button>
@@ -366,10 +468,22 @@ function ImageDetail({
   api,
   name,
   onBack,
-}: Readonly<{ t: Translation; api: WorkloadImagesApi; name: string; onBack: () => void }>) {
+  onChanged,
+  onSettled,
+}: Readonly<{
+  t: Translation;
+  api: WorkloadImagesApi;
+  name: string;
+  onBack: () => void;
+  // A switch, rollout or auto-update change was made: problems and the list may differ.
+  onChanged: () => void;
+  // The copies of this image stopped running: the list's latest and in-use figures may differ.
+  onSettled: () => void;
+}>) {
   const { showSuccess, showError } = useToast();
   const [rolloutVersion, setRolloutVersion] = useState<string | null>(null);
   const [switchTarget, setSwitchTarget] = useState<SwitchTarget | null>(null);
+  const [busy, setBusy] = useState(false);
   const { data, error, reload } = useResource<WorkloadImageDetail>(
     () => api.getWorkloadImage(name),
     [api, name, t],
@@ -380,12 +494,49 @@ function ImageDetail({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [error]);
 
+  // While a copy runs the matrix re-reads by itself; when the last one ends
+  // the list behind it is told.
+  const running = hasRunningCell(data);
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
+  const settledRef = useRef(onSettled);
+  settledRef.current = onSettled;
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    if (wasRunning.current && !running) settledRef.current();
+    wasRunning.current = running;
+    if (!running) return;
+    const id = setInterval(() => void reloadRef.current(), IMAGE_DETAIL_POLL_MS);
+    return () => clearInterval(id);
+  }, [running]);
+
   async function copy(reference: string) {
     try {
       await navigator.clipboard.writeText(reference);
       showSuccess(t.copied);
     } catch {
-      // No clipboard access (insecure context): the reference stays visible to copy by hand.
+      showError(t.copyFailed);
+    }
+  }
+
+  // Turns a definition's auto-update on or off through the switch route, whose
+  // request carries image_auto_update; the definition stays on its own version.
+  async function toggleAutoUpdate(definitionId: string, version: string, on: boolean) {
+    setBusy(true);
+    try {
+      await api.applyWorkloadImageSwitch({
+        definition_ids: [definitionId],
+        name,
+        to_version: version,
+        image_auto_update: on,
+      });
+      showSuccess(on ? t.workloadImageAutoUpdateOn : t.workloadImageAutoUpdateOff);
+      await reload();
+      onChanged();
+    } catch (err) {
+      showError(formatPortalError(err, t));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -407,21 +558,29 @@ function ImageDetail({
         <VersionCard
           key={v.version}
           t={t}
+          imageName={name}
           version={v}
           latestVersion={data.latest_version}
+          busy={busy}
           onCopy={(r) => void copy(r)}
           onRollout={setRolloutVersion}
-          onSwitch={(definitionId, definitionName) =>
+          onSwitch={(definitionIds, definitionName) =>
             setSwitchTarget({
               kind: 'switch',
-              definitionId,
+              definitionIds,
               definitionName,
               toVersion: data.latest_version,
             })
           }
           onRollback={(definitionId, definitionName, ref) =>
-            setSwitchTarget({ kind: 'rollback', definitionId, definitionName, ref })
+            setSwitchTarget({
+              kind: 'rollback',
+              definitionIds: [definitionId],
+              definitionName,
+              ref,
+            })
           }
+          onToggleAutoUpdate={(id, version, on) => void toggleAutoUpdate(id, version, on)}
         />
       ))}
       {switchTarget && (
@@ -430,12 +589,13 @@ function ImageDetail({
           onClose={() => setSwitchTarget(null)}
           onDone={() => {
             void reload();
+            onChanged();
           }}
           t={t}
           api={api}
           name={name}
           toVersion={switchTarget.kind === 'switch' ? switchTarget.toVersion : ''}
-          definitionIds={[switchTarget.definitionId]}
+          definitionIds={switchTarget.definitionIds}
           definitionName={switchTarget.definitionName}
           rollback={switchTarget.kind === 'rollback' ? switchTarget.ref : undefined}
         />
@@ -444,7 +604,10 @@ function ImageDetail({
         <WorkloadImageRolloutDialog
           open
           onClose={() => setRolloutVersion(null)}
-          onDone={() => void reload()}
+          onDone={() => {
+            void reload();
+            onChanged();
+          }}
           t={t}
           api={api}
           name={name}
@@ -485,6 +648,42 @@ export function WorkloadImagesView({
   // The import state feeds both the storage panel (default servers, the
   // choose-a-server notice) and the import section.
   const imports = useReferenceImports(t, api);
+  // Bumped after an action that can open or close problems (a switch, a
+  // rollout, an upload, a storage toggle): the problems panel re-reads and the
+  // nav badge follows.
+  const [problemsToken, setProblemsToken] = useState(0);
+  const problemsChanged = () => {
+    setProblemsToken((n) => n + 1);
+    onProblemsChanged?.();
+  };
+
+  // The list re-reads on its own: a freshly imported or uploaded image shows
+  // without a page reload.
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
+  useEffect(() => {
+    const id = setInterval(() => void reloadRef.current(), IMAGE_LIST_POLL_MS);
+    return () => clearInterval(id);
+  }, []);
+  // An import row that turned imported (the import panel polls) brings its
+  // image into the list.
+  const importedCount = (imports.data?.images ?? []).reduce(
+    (n, img) => n + img.servers.filter((sv) => sv.state === 'imported').length,
+    0,
+  );
+  const seenImported = useRef<number | null>(null);
+  useEffect(() => {
+    if (imports.data === null) return;
+    if (seenImported.current !== null && seenImported.current !== importedCount) {
+      void reloadRef.current();
+    }
+    seenImported.current = importedCount;
+  }, [imports.data, importedCount]);
+  // The detail panel opens below the panels above it: bring it into view.
+  const detailRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (selected) detailRef.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+  }, [selected]);
 
   const columns: ListColumn<WorkloadImage>[] = [
     {
@@ -554,6 +753,7 @@ export function WorkloadImagesView({
         <WorkloadImageProblemsPanel
           t={t}
           api={api}
+          refreshToken={problemsToken}
           onChanged={() => {
             void reload();
             onProblemsChanged?.();
@@ -597,27 +797,38 @@ export function WorkloadImagesView({
           t={t}
           api={api}
           imports={imports.data}
-          onChanged={() => void imports.reload()}
+          onChanged={() => {
+            void imports.reload();
+            problemsChanged();
+          }}
         />
       </Box>
       <Box sx={{ mt: 3 }}>
         <WorkloadImageImportPanel t={t} api={api} data={imports.data} reload={imports.reload} />
       </Box>
       {selected && (
-        <Box sx={{ mt: 3 }}>
+        <Box sx={{ mt: 3 }} ref={detailRef}>
           <ImageDetail
             key={selected}
             t={t}
             api={api}
             name={selected}
             onBack={() => setSelected(null)}
+            onChanged={problemsChanged}
+            onSettled={() => {
+              void reload();
+              problemsChanged();
+            }}
           />
         </Box>
       )}
       <WorkloadImageUploadDialog
         open={uploadOpen}
         onClose={() => setUploadOpen(false)}
-        onDone={() => void reload()}
+        onDone={() => {
+          void reload();
+          problemsChanged();
+        }}
         t={t}
         api={api}
         fetcher={uploadFetcher}

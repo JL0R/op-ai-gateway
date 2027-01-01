@@ -114,6 +114,9 @@ export function WorkloadContainerEditor({
   const [autoUpdate, setAutoUpdate] = useState(container?.image_auto_update ?? false);
   // An update sends the toggle only once touched: an untouched one keeps the stored value.
   const [autoTouched, setAutoTouched] = useState(false);
+  // Any field was edited (change events bubble to the form's root): the image
+  // actions on the saved definition wait until the form is saved.
+  const [edited, setEdited] = useState(false);
   const choices = useWorkloadImageChoices(api);
   const [port, setPort] = useState(container?.port == null ? '' : String(container.port));
   const [healthPath, setHealthPath] = useState(container?.health_path ?? '');
@@ -262,7 +265,13 @@ export function WorkloadContainerEditor({
   }
 
   return (
-    <Box sx={{ display: 'grid', gap: 2 }}>
+    <Box
+      sx={{ display: 'grid', gap: 2 }}
+      onChange={(e) => {
+        // A portal child (the switch dialog) bubbles through the React tree too.
+        if (e.currentTarget.contains(e.target as Node)) setEdited(true);
+      }}
+    >
       {!savedId && (
         <Field
           id="workload-container-slug"
@@ -320,6 +329,11 @@ export function WorkloadContainerEditor({
         definitionId={container?.id ?? ''}
         savedImage={container?.image ?? ''}
         definitionName={container?.name ?? name}
+        dirty={
+          edited ||
+          image !== (container?.image ?? '') ||
+          autoUpdate !== (container?.image_auto_update ?? false)
+        }
         onSwitched={() => onSwitched?.()}
       />
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>

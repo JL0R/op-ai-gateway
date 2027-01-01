@@ -14,7 +14,7 @@ import { useToast } from './shared/ToastProvider';
 
 export type WorkloadImageStorageApi = Pick<
   PortalApi,
-  'listStorageServers' | 'setStorageServerWorkloadImages'
+  'listStorageServers' | 'getStorageCatalog' | 'setStorageServerWorkloadImages'
 >;
 
 // The image storage servers of the Workload images view: each storage server
@@ -35,8 +35,18 @@ export function WorkloadImageStoragePanel({
   imports: WorkloadImageImports | null;
 }>) {
   const { showError } = useToast();
+  // The servers and the ones the caller may manage (the catalog's can_manage;
+  // a catalog that cannot be read leaves the server read-only here).
   const { data, error, reload } = useResource(
-    async () => (await api.listStorageServers()).data,
+    async () => {
+      const list = (await api.listStorageServers()).data;
+      const catalogs = await Promise.allSettled(list.map((s) => api.getStorageCatalog(s.id)));
+      const manageable = new Set<string>();
+      catalogs.forEach((c, i) => {
+        if (c.status === 'fulfilled' && c.value.can_manage) manageable.add(list[i].id);
+      });
+      return { list, manageable };
+    },
     [api, t],
     t,
   );
@@ -45,7 +55,7 @@ export function WorkloadImageStoragePanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [error]);
   const [busy, setBusy] = useState<string | null>(null);
-  const servers = data ?? [];
+  const servers = data?.list ?? [];
   const defaults = new Set((imports?.servers ?? []).map((s) => s.server_id));
 
   async function toggle(server: PortalServer, enabled: boolean) {
@@ -91,7 +101,7 @@ export function WorkloadImageStoragePanel({
                 <Checkbox
                   size="small"
                   checked={Boolean(s.storage_workload_images)}
-                  disabled={busy !== null}
+                  disabled={busy !== null || !data?.manageable.has(s.id)}
                   onChange={(event) => void toggle(s, event.target.checked)}
                   slotProps={{ input: { 'aria-label': t.workloadImageStorageToggleLabel(s.name) } }}
                 />

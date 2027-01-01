@@ -8,7 +8,12 @@ import { messages } from '../i18n';
 import { formatChatRunErrorCode } from './shared/format';
 import { ToastProvider } from './shared/ToastProvider';
 import { viewRegistry, type ViewGateCtx } from './views';
-import { WorkloadImagesView, shortIndexDigest, type WorkloadImagesApi } from './WorkloadImagesView';
+import {
+  IMAGE_DETAIL_POLL_MS,
+  WorkloadImagesView,
+  shortIndexDigest,
+  type WorkloadImagesApi,
+} from './WorkloadImagesView';
 
 afterEach(cleanup);
 
@@ -445,6 +450,94 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
     );
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageRollbackConfirm }));
     await waitFor(() => expect(api.rollbackWorkloadImageSwitch).toHaveBeenCalledWith('sw9'));
+  });
+
+  it('switches every definition of an older version with one bulk button', async () => {
+    const api = renderView() as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
+    const older = await screen.findByRole('article', { name: '20261201-0900' });
+    fireEvent.click(
+      within(older).getByRole('button', {
+        name: t.workloadImageSwitchAllLabel('web-app', '20261201-0900'),
+      }),
+    );
+    await waitFor(() =>
+      expect(api.previewWorkloadImageSwitch).toHaveBeenCalledWith({
+        definition_ids: ['c2', 'c3'],
+        name: 'web-app',
+        to_version: '20261230-1000',
+      }),
+    );
+  });
+
+  it('turns a definition auto-update on from the used-by list', async () => {
+    const api = renderView() as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
+    const older = await screen.findByRole('article', { name: '20261201-0900' });
+    fireEvent.click(
+      within(older).getByRole('button', {
+        name: `${t.workloadImageAutoUpdateToggle('Backend')}: ${t.workloadImageAutoUpdateOff}`,
+      }),
+    );
+    await waitFor(() =>
+      expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({
+        definition_ids: ['c2'],
+        name: 'web-app',
+        to_version: '20261201-0900',
+        image_auto_update: true,
+      }),
+    );
+  });
+
+  it('shows the build data and the platform digests of a version', async () => {
+    const api = renderView();
+    const first = DETAIL.versions[0];
+    (api.getWorkloadImage as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ...DETAIL,
+      versions: [
+        {
+          ...first,
+          image: {
+            ...first.image,
+            built_at: '2026-12-30T08:00:00Z',
+            git_revision: 'abcdef0123456789',
+          },
+        },
+      ],
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
+    const card = await screen.findByRole('article', { name: '20261230-1000' });
+    expect(within(card).getByText(/abcdef012345$/)).toBeInTheDocument();
+    expect(within(card).getByText(new RegExp(`^${t.workloadImageBuiltAt}: `))).toBeInTheDocument();
+    expect(within(card).getByText('1'.repeat(12))).toBeInTheDocument();
+    expect(within(card).getByText('2'.repeat(12))).toBeInTheDocument();
+  });
+
+  it('re-reads the open image while a copy runs and stops when none does', async () => {
+    const intervals: { fn: () => void; ms: number }[] = [];
+    const real = globalThis.setInterval;
+    const spy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      // Only the image poll is held back; the test library's own polling stays real.
+      if (ms !== IMAGE_DETAIL_POLL_MS) return real(fn, ms);
+      intervals.push({ fn, ms });
+      return intervals.length as unknown as ReturnType<typeof setInterval>;
+    }) as unknown as typeof setInterval);
+    try {
+      const api = renderView();
+      fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
+      await screen.findByRole('article', { name: '20261230-1000' });
+      // The import panel polls at the same pace: fire every held interval.
+      await waitFor(() => expect(intervals.length).toBeGreaterThan(0));
+      const get = api.getWorkloadImage as unknown as ReturnType<typeof vi.fn>;
+      const before = get.mock.calls.length;
+      intervals.forEach((i) => i.fn());
+      await waitFor(() => expect(get.mock.calls.length).toBeGreaterThan(before));
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('shows the matrix with a state per version and server', async () => {

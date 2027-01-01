@@ -46,12 +46,34 @@ export function useWorkloadImageChoices(
 }
 
 // What the switch dialog is open for.
-type Open = { kind: 'move'; name: string; version: string } | { kind: 'rollback' } | null;
+type Open =
+  { kind: 'move' | 'update'; name: string; version: string } | { kind: 'rollback' } | null;
+
+// What a definition's image fields offer as a switch: a newer catalog version
+// (auto-update off) or the move from a registry image to the catalog image.
+// move is set for the move, whose switch also turns auto-update on.
+export type WorkloadImageOffer = { name: string; version: string; move: boolean };
+
+export function workloadImageOffer(
+  fields: WorkloadImageFields | undefined,
+): WorkloadImageOffer | null {
+  if (!fields) return null;
+  const hint = fields.image_update;
+  if (hint && !fields.image_auto_update) {
+    return { name: hint.name, version: hint.latest_version, move: false };
+  }
+  const move = fields.image_move;
+  if (move) return { name: move.name, version: move.latest_version, move: true };
+  return null;
+}
 
 // The image controls of a definition editor beside the reference field: the
 // catalog picker, the auto-update toggle, "move to the catalog image" and
-// "roll back" for a saved definition. onSwitched runs once the dialog closes
-// after a switch was recorded: the saved definition changed under the form.
+// "roll back" for a saved definition, and the "new version" hint with its
+// switch button. They act on the saved definition, so they stay disabled
+// while the form has unsaved changes (dirty): the form closes after a switch
+// and would drop them. onSwitched runs once the dialog closes after a switch
+// was recorded: the saved definition changed under the form.
 export function WorkloadImageEditorSection({
   t,
   api,
@@ -65,6 +87,7 @@ export function WorkloadImageEditorSection({
   definitionId,
   savedImage,
   definitionName,
+  dirty,
   onSwitched,
 }: Readonly<{
   t: Translation;
@@ -83,13 +106,18 @@ export function WorkloadImageEditorSection({
   savedImage: string;
   // The saved definition's name, for the rollback result and the buttons' labels.
   definitionName: string;
+  // The form differs from the saved definition.
+  dirty: boolean;
   onSwitched: () => void;
 }>) {
   const [open, setOpen] = useState<Open>(null);
   const [changed, setChanged] = useState(false);
   const move = fields?.image_move;
   const last = fields?.latest_applied_switch;
+  const hint = fields?.image_update;
   const showMove = Boolean(definitionId && move && image.trim() === savedImage);
+  const showUpdate = Boolean(definitionId && hint && !fields?.image_auto_update);
+  const hasActions = showMove || showUpdate || Boolean(definitionId && last);
 
   function close() {
     setOpen(null);
@@ -117,13 +145,25 @@ export function WorkloadImageEditorSection({
         />
         <FormHelperText sx={{ mt: -0.5, ml: 4 }}>{t.workloadImageAutoUpdateHelp}</FormHelperText>
       </Box>
-      {(showMove || (definitionId && last)) && (
-        <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap' }}>
+      {(showMove || showUpdate || (definitionId && last)) && (
+        <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+          {showUpdate && hint && fields && (
+            <WorkloadImageHintBadge
+              t={t}
+              fields={fields}
+              definitionName={definitionName}
+              disabled={dirty}
+              onSwitch={() =>
+                setOpen({ kind: 'update', name: hint.name, version: hint.latest_version })
+              }
+            />
+          )}
           {showMove && move && (
             <Button
               size="small"
               variant="outlined"
               type="button"
+              disabled={dirty}
               aria-label={`${t.workloadImageMoveAction(move.name)}: ${definitionName}`}
               onClick={() =>
                 setOpen({ kind: 'move', name: move.name, version: move.latest_version })
@@ -137,6 +177,7 @@ export function WorkloadImageEditorSection({
               size="small"
               variant="outlined"
               type="button"
+              disabled={dirty}
               aria-label={`${t.workloadImageRollbackAction}: ${definitionName}`}
               onClick={() => setOpen({ kind: 'rollback' })}
             >
@@ -150,6 +191,9 @@ export function WorkloadImageEditorSection({
           {t.workloadImageMoveHelp(move.latest_version)}
         </FormHelperText>
       )}
+      {hasActions && dirty && (
+        <FormHelperText sx={{ mt: -0.5 }}>{t.workloadImageSaveFirst}</FormHelperText>
+      )}
       {open && (
         <WorkloadImageSwitchDialog
           open
@@ -157,8 +201,9 @@ export function WorkloadImageEditorSection({
           onDone={() => setChanged(true)}
           t={t}
           api={api}
-          name={open.kind === 'move' ? open.name : ''}
-          toVersion={open.kind === 'move' ? open.version : ''}
+          name={open.kind === 'rollback' ? '' : open.name}
+          toVersion={open.kind === 'rollback' ? '' : open.version}
+          offerAutoUpdate={open.kind === 'move'}
           definitionIds={[definitionId]}
           rollback={open.kind === 'rollback' ? last : undefined}
           definitionName={definitionName}
@@ -168,22 +213,49 @@ export function WorkloadImageEditorSection({
   );
 }
 
-// The "new version" badge of a definition list row, with its switch button.
-// Only a definition with auto-update off and a newer catalog version has one:
-// with auto-update on, the gateway switches by itself.
+// The "new version" or "move to the catalog" badge of a definition, with its
+// switch button. Only a definition with auto-update off and a newer catalog
+// version has the first: with auto-update on, the gateway switches by itself.
+// The move is offered to a registry image the catalog holds.
 export function WorkloadImageHintBadge({
   t,
   fields,
   definitionName,
   onSwitch,
+  disabled = false,
 }: Readonly<{
   t: Translation;
   fields: WorkloadImageFields;
   definitionName: string;
   onSwitch: () => void;
+  disabled?: boolean;
 }>) {
+  const offer = workloadImageOffer(fields);
+  if (!offer) return null;
+  if (offer.move) {
+    return (
+      <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', mt: 0.5 }}>
+        <Chip
+          size="small"
+          color="info"
+          variant="outlined"
+          label={t.workloadImageMoveBadge(offer.name)}
+          title={t.workloadImageMoveHelp(offer.version)}
+        />
+        <Button
+          size="small"
+          type="button"
+          disabled={disabled}
+          aria-label={`${t.workloadImageMoveButton}: ${definitionName}`}
+          onClick={onSwitch}
+        >
+          {t.workloadImageMoveButton}
+        </Button>
+      </Stack>
+    );
+  }
   const hint = fields.image_update;
-  if (!hint || fields.image_auto_update) return null;
+  if (!hint) return null;
   return (
     <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', mt: 0.5 }}>
       <Chip
@@ -198,6 +270,7 @@ export function WorkloadImageHintBadge({
       <Button
         size="small"
         type="button"
+        disabled={disabled}
         aria-label={`${t.workloadImageSwitchAction}: ${definitionName}`}
         onClick={onSwitch}
       >

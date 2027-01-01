@@ -29,6 +29,8 @@ const REMEDY_BY_KIND: Record<string, MessageKey> = {
   copy_failed: 'workloadImageRemedyKindCopyFailed',
   auto_rollback: 'workloadImageRemedyKindAutoRollback',
   predicted_refusal: 'workloadImageRemedyKindPredictedRefusal',
+  switch_blocked: 'workloadImageRemedyKindSwitchBlocked',
+  no_image_storage: 'workloadImageRemedyKindNoImageStorage',
 };
 
 export function problemRemedy(t: Translation, p: WorkloadImageProblem): string {

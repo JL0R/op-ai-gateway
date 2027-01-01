@@ -416,6 +416,50 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
         definition_ids: ['ctr_1'],
         name: 'agent-codex',
         to_version: '2.0',
+        image_auto_update: true,
+      }),
+    );
+  });
+
+  it('disables the image actions while the form has unsaved changes', async () => {
+    const template = makeTemplate();
+    template.container = {
+      ...template.container!,
+      image_move: { name: 'agent-codex', latest_version: '2.0', latest_reference: CODEX_NEW },
+    };
+    renderEditor(template);
+    const move = await screen.findByRole('button', {
+      name: `${t.workloadImageMoveAction('agent-codex')}: Codex`,
+    });
+    expect(move).toBeEnabled();
+    type(t.agentTemplateNameLabel, 'Codex 2');
+    expect(move).toBeDisabled();
+    expect(screen.getByText(t.workloadImageSaveFirst)).toBeInTheDocument();
+  });
+
+  it('shows the new-version hint with a switch button when auto-update is off', async () => {
+    const template = makeTemplate();
+    template.container = {
+      ...template.container!,
+      image_auto_update: false,
+      image_update: {
+        name: 'agent-codex',
+        current_version: '1.0',
+        latest_version: '2.0',
+        latest_reference: CODEX_NEW,
+        ready_on_server: true,
+      },
+    };
+    const { api } = renderEditor(template);
+    fireEvent.click(
+      await screen.findByRole('button', { name: `${t.workloadImageSwitchAction}: Codex` }),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
+    await waitFor(() =>
+      expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({
+        definition_ids: ['ctr_1'],
+        name: 'agent-codex',
+        to_version: '2.0',
       }),
     );
   });

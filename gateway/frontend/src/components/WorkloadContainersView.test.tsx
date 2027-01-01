@@ -1052,6 +1052,29 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
         definition_ids: ['c1'],
         name: 'web-app',
         to_version: '2.0',
+        image_auto_update: true,
+      }),
+    );
+  });
+
+  it('offers the move as a badge in the list and switches from there', async () => {
+    const api = renderView([
+      makeContainer({
+        image_move: { name: 'web-app', latest_version: '2.0', latest_reference: NEW_REF },
+      }),
+    ]);
+    fireEvent.click(
+      await screen.findByRole('button', { name: `${t.workloadImageMoveButton}: Web` }),
+    );
+    const box = await screen.findByRole('checkbox', { name: t.workloadImageSwitchAutoUpdate });
+    expect(box).toBeChecked();
+    fireEvent.click(box);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
+    await waitFor(() =>
+      expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({
+        definition_ids: ['c1'],
+        name: 'web-app',
+        to_version: '2.0',
       }),
     );
   });

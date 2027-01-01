@@ -1073,11 +1073,13 @@ const de = {
   workloadImageNewVersionNotReady: 'Wird zuerst auf den Server kopiert.',
   workloadImageSwitchAction: 'Wechseln',
   workloadImageMoveAction: (name: string) => `Auf das Katalog-Image ${name} umstellen`,
+  workloadImageMoveBadge: (name: string) => `Im Katalog: ${name}`,
+  workloadImageMoveButton: 'Umstellen',
   workloadImageMoveHelp: (latest: string) =>
     `Dieses Registry-Image gibt es im Katalog; die Definition wechselt auf Version ${latest}.`,
   workloadImageSwitchTitle: (name: string) => `${name}: Version wechseln`,
   workloadImageSwitchIntro:
-    'Ein bestätigter Wechsel gilt sofort und beendet die laufenden Sitzungen oder Instanzen der Definition. Nur Definitionen mit Auto-Update warten, bis sie im Leerlauf sind. Eine Version, die noch nicht auf dem Server liegt, wird zuerst kopiert; der Wechsel wartet auf die Kopie.',
+    'Ein bestätigter Wechsel gilt sofort und beendet die laufenden Sitzungen oder Instanzen der Definition. Nur Definitionen mit Auto-Update warten, bis sie im Leerlauf sind. Eine Version, die noch nicht auf dem Server liegt, wird zuerst kopiert; der Wechsel wartet auf die Kopie, und bei einer Agent-Definition wartet er danach auch, bis ihre Sitzungen beendet sind.',
   workloadImageSwitchColDefinition: 'Definition',
   workloadImageSwitchColServer: 'Server',
   workloadImageSwitchColChange: 'Wechsel',
@@ -1107,6 +1109,18 @@ const de = {
   workloadImageSwitchDone: (n: number) =>
     n === 1 ? 'Ein Wechsel ist erfasst.' : `${n} Wechsel sind erfasst.`,
   workloadImageSwitchNoneRecorded: 'Es wurde kein Wechsel erfasst.',
+  workloadImageSwitchAutoUpdate:
+    'Auto-Update einschalten (Definitionen folgen künftig neuen Versionen)',
+  workloadImageSwitchAll: (version: string) => `Alle auf ${version} wechseln`,
+  workloadImageSwitchAllLabel: (name: string, version: string) =>
+    `${name}: alle Definitionen von ${version} auf die neueste Version wechseln`,
+  workloadImageSaveFirst:
+    'Speichere zuerst die Änderungen am Formular, bevor du das Image wechselst.',
+  workloadImageAutoUpdateToggle: (name: string) => `Auto-Update für ${name}`,
+  workloadImageBuiltAt: 'Gebaut',
+  workloadImageGitRevision: 'Git-Revision',
+  workloadImageManifestDigest: 'Manifest',
+  workloadImageConfigDigest: 'Config',
   workloadImageRollbackAction: 'Zurückrollen',
   workloadImageRollbackTitle: 'Wechsel zurückrollen',
   workloadImageRollbackIntro: (from: string, to: string) =>
@@ -1210,6 +1224,10 @@ const de = {
     'Die Definition läuft wieder auf der früheren Version. Finde heraus, warum die neue nicht startete, bevor du von Hand auf sie wechselst.',
   workloadImageRemedyKindPredictedRefusal:
     'Behebe die Ursache auf dem Server; der nächste Vorab-Kopierlauf kopiert die Version.',
+  workloadImageRemedyKindSwitchBlocked:
+    'Der Wechsel wartet auf eine Version, die den Server nicht erreicht: behebe die Ursache oder wechsle die Definition auf eine andere Version.',
+  workloadImageRemedyKindNoImageStorage:
+    'Lege einen Storage-Server an (mit nur einem gehen die Referenz-Images dorthin) oder markiere einen Storage-Server als Image-Storage-Server.',
   workloadImageProblemsBadge: (n: number) =>
     n === 1 ? '1 offenes Problem' : `${n} offene Probleme`,
   workloadImageProblemNextAttempt: (when: string) => `Nächster Versuch: ${when}`,
@@ -6421,6 +6439,8 @@ const de = {
     'Wartet darauf, dass das gemeinsame Paket, von dem es abhängt, installiert wird',
   errorInstallLedgerUnavailable:
     'Das Installationsverzeichnis des KI-Servers ist nicht lesbar; es wurde nichts gelöscht',
+  errorInstallImageNotDeletable:
+    'Ein Image lässt sich nicht als Dokument löschen; der Image-Speicher entfernt es, wenn keine Definition es mehr nutzt',
   errorStorageInstalledPackagesUnsupported:
     'Der Agent dieses KI-Servers meldet keine installierten Pakete',
   errorStorageInstalledVerifyUnsupported:
@@ -8439,11 +8459,13 @@ const en: PortalMessages = {
   workloadImageNewVersionNotReady: 'Copied to the server first.',
   workloadImageSwitchAction: 'Switch',
   workloadImageMoveAction: (name: string) => `Move to the catalog image ${name}`,
+  workloadImageMoveBadge: (name: string) => `In the catalog: ${name}`,
+  workloadImageMoveButton: 'Move',
   workloadImageMoveHelp: (latest: string) =>
     `The catalog has this registry image; the definition moves to version ${latest}.`,
   workloadImageSwitchTitle: (name: string) => `${name}: switch version`,
   workloadImageSwitchIntro:
-    "A confirmed switch applies at once and ends the definition's live sessions or instances. Only definitions with auto-update wait until they are idle. A version not yet on the server is copied first, and the switch waits for the copy.",
+    "A confirmed switch applies at once and ends the definition's live sessions or instances. Only definitions with auto-update wait until they are idle. A version not yet on the server is copied first, and the switch waits for the copy; for an agent definition it then also waits for its sessions to end.",
   workloadImageSwitchColDefinition: 'Definition',
   workloadImageSwitchColServer: 'Server',
   workloadImageSwitchColChange: 'Switch',
@@ -8470,6 +8492,17 @@ const en: PortalMessages = {
   workloadImageSwitchDone: (n: number) =>
     n === 1 ? 'One switch is recorded.' : `${n} switches are recorded.`,
   workloadImageSwitchNoneRecorded: 'No switch was recorded.',
+  workloadImageSwitchAutoUpdate:
+    'Turn on auto-update (the definitions follow new versions from now on)',
+  workloadImageSwitchAll: (version: string) => `Switch all to ${version}`,
+  workloadImageSwitchAllLabel: (name: string, version: string) =>
+    `${name}: switch every definition on ${version} to the latest version`,
+  workloadImageSaveFirst: 'Save the form changes first, then switch the image.',
+  workloadImageAutoUpdateToggle: (name: string) => `Auto-update for ${name}`,
+  workloadImageBuiltAt: 'Built',
+  workloadImageGitRevision: 'Git revision',
+  workloadImageManifestDigest: 'Manifest',
+  workloadImageConfigDigest: 'Config',
   workloadImageRollbackAction: 'Roll back',
   workloadImageRollbackTitle: 'Roll back the switch',
   workloadImageRollbackIntro: (from: string, to: string) =>
@@ -8571,6 +8604,10 @@ const en: PortalMessages = {
     'The definition runs the earlier version again; find out why the new one failed to start before switching to it by hand.',
   workloadImageRemedyKindPredictedRefusal:
     'Fix the cause on the server; the next pre-copy pass copies the version.',
+  workloadImageRemedyKindSwitchBlocked:
+    'The switch waits for a version that does not reach the server: fix the cause, or switch the definition to another version.',
+  workloadImageRemedyKindNoImageStorage:
+    'Add a storage server (with a single one the reference images go there), or mark one storage server as the image storage server.',
   workloadImageProblemsBadge: (n: number) => (n === 1 ? '1 open problem' : `${n} open problems`),
   workloadImageProblemNextAttempt: (when: string) => `Next attempt: ${when}`,
   errorSystemSmtpKeyRequired: 'The key that encrypts the mail credentials is missing.',
@@ -13556,6 +13593,8 @@ const en: PortalMessages = {
   errorInstallDependencyPending: 'Waiting for the shared package it depends on to be installed',
   errorInstallLedgerUnavailable:
     "The AI server's install ledger is not readable; nothing was deleted",
+  errorInstallImageNotDeletable:
+    'An image cannot be deleted as a document; the image store removes it when no definition uses it',
   errorStorageInstalledPackagesUnsupported:
     "This AI server's agent does not report installed packages",
   errorStorageInstalledVerifyUnsupported:

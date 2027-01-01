@@ -29,8 +29,8 @@ function json(body: unknown, status = 200) {
   });
 }
 
-function server(id: string, name: string): PortalServer {
-  return { id, name, roles: ['storage'] } as PortalServer;
+function server(id: string, name: string, marked = false): PortalServer {
+  return { id, name, roles: ['storage'], storage_workload_images: marked } as PortalServer;
 }
 
 function catalog(images: boolean, canManage = true) {
@@ -57,6 +57,8 @@ type SetupOpts = {
   pollSleep?: () => Promise<void>;
   // A chunk PUT that never finishes until the upload is aborted.
   hangPut?: boolean;
+  // The id of the server marked as image storage.
+  marked?: string;
 };
 
 function setup(opts: SetupOpts = {}) {
@@ -95,7 +97,12 @@ function setup(opts: SetupOpts = {}) {
   };
   const api = {
     listStorageServers: vi.fn(async () => ({
-      data: [server('a', 'Alpha'), server('b', 'Beta'), server('c', 'Gamma'), server('d', 'Delta')],
+      data: [
+        server('a', 'Alpha'),
+        server('b', 'Beta'),
+        server('c', 'Gamma'),
+        server('d', 'Delta', opts.marked === 'd'),
+      ],
     })),
     getStorageCatalog: vi.fn(async (id: string) => catalogs[id]),
     createStorageUpload,
@@ -144,6 +151,16 @@ describe('WorkloadImageUploadDialog', () => {
     fireEvent.mouseDown(screen.getByLabelText(t.workloadImageUploadServer));
     const options = screen.getAllByRole('option').map((o) => o.textContent);
     expect(options).toEqual(['Alpha', 'Delta']);
+  });
+
+  it('preselects the server marked as image storage, else the first', async () => {
+    setup({ marked: 'd' });
+    await waitFor(() => expect(screen.getByLabelText(t.workloadImageUploadServer)).toBeEnabled());
+    expect(screen.getByLabelText(t.workloadImageUploadServer)).toHaveTextContent('Delta');
+    cleanup();
+    setup();
+    await waitFor(() => expect(screen.getByLabelText(t.workloadImageUploadServer)).toBeEnabled());
+    expect(screen.getByLabelText(t.workloadImageUploadServer)).toHaveTextContent('Alpha');
   });
 
   it('sends kind image with oci format and image.tar, and uploads the bytes', async () => {

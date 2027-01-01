@@ -219,7 +219,7 @@ export interface StorageJob {
 export interface UploadFileRequest {
   rel_path: string;
   size: number;
-  // Optional: 64 lowercase hex digits; the agent fails the upload on a mismatch.
+  // 64 lowercase hex digits; the agent fails the upload on a mismatch.
   expected_sha256: string;
 }
 

@@ -174,7 +174,8 @@ export function WorkloadImageUploadDialog({
       (list) => {
         if (!live) return;
         setServers(list);
-        setServerId(list[0]?.id ?? '');
+        // A server marked as image storage first: that is where the images are used.
+        setServerId((list.find((s) => s.storage_workload_images) ?? list[0])?.id ?? '');
       },
       (err: unknown) => {
         if (!live) return;

@@ -35,7 +35,7 @@ import {
 } from './WorkloadContainerEditor';
 import { WorkloadContainerEnergy } from './WorkloadContainerEnergy';
 import { WorkloadContainerResourceGroupsSection } from './WorkloadContainerResourceGroupsSection';
-import { WorkloadImageHintBadge } from './WorkloadImageEditorSection';
+import { WorkloadImageHintBadge, workloadImageOffer } from './WorkloadImageEditorSection';
 import { WorkloadImageSwitchDialog } from './WorkloadImageSwitchDialog';
 
 export type WorkloadContainersApi = WorkloadContainerEditorApi &
@@ -196,6 +196,7 @@ export function WorkloadContainersView({
   const [confirmingDelete, setConfirmingDelete] = useState<WorkloadContainer | null>(null);
   const [logsFor, setLogsFor] = useState<WorkloadContainer | null>(null);
   const [switching, setSwitching] = useState<WorkloadContainer | null>(null);
+  const switchOffer = workloadImageOffer(switching ?? undefined);
 
   useEffect(() => {
     if (mode !== 'list' || pollIntervalMs <= 0) return;
@@ -485,16 +486,18 @@ export function WorkloadContainersView({
           onCancel={() => setConfirmingDelete(null)}
         />
       </Panel>
-      {switching?.image_update && (
+      {switching && switchOffer && (
         <WorkloadImageSwitchDialog
           open
           onClose={() => setSwitching(null)}
           onDone={() => void reload()}
           t={t}
           api={api}
-          name={switching.image_update.name}
-          toVersion={switching.image_update.latest_version}
+          name={switchOffer.name}
+          toVersion={switchOffer.version}
           definitionIds={[switching.id]}
+          definitionName={switching.name}
+          offerAutoUpdate={switchOffer.move}
         />
       )}
       {logsFor && renderLogs && (

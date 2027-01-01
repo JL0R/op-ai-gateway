@@ -20,9 +20,14 @@ function server(id: string, name: string, marked = false): PortalServer {
 describe.each(['de', 'en'] as const)('WorkloadImageStoragePanel [%s]', (locale) => {
   const t = messages[locale];
 
-  function renderPanel(servers: PortalServer[], imports: WorkloadImageImports | null) {
+  function renderPanel(
+    servers: PortalServer[],
+    imports: WorkloadImageImports | null,
+    canManage = true,
+  ) {
     const api = {
       listStorageServers: vi.fn(async () => ({ data: servers })),
+      getStorageCatalog: vi.fn(async () => ({ can_manage: canManage })),
       setStorageServerWorkloadImages: vi.fn(async () => undefined),
     } as unknown as WorkloadImageStorageApi;
     const onChanged = vi.fn();
@@ -50,6 +55,14 @@ describe.each(['de', 'en'] as const)('WorkloadImageStoragePanel [%s]', (locale) 
       expect(api.setStorageServerWorkloadImages).toHaveBeenCalledWith('s1', true),
     );
     await waitFor(() => expect(onChanged).toHaveBeenCalled());
+  });
+
+  it('disables the toggle for a caller who may only read the server', async () => {
+    renderPanel([server('s1', 'Store One')], NONE, false);
+    const box = await screen.findByRole('checkbox', {
+      name: t.workloadImageStorageToggleLabel('Store One'),
+    });
+    expect(box).toBeDisabled();
   });
 
   it('marks the servers the import state names as default', async () => {

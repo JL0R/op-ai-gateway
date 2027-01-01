@@ -222,6 +222,9 @@ export function AgentTemplateEditor({
   // A new template's auto-update follows its image (on for a catalog image)
   // until the toggle is touched.
   const [autoTouched, setAutoTouched] = useState(false);
+  // Any field was edited (change events bubble to the form's root): the image
+  // actions on the saved definition wait until the form is saved.
+  const [edited, setEdited] = useState(false);
   const choices = useWorkloadImageChoices(api);
   const [args, setArgs] = useState((c?.args ?? []).join('\n'));
   const [env, setEnv] = useState<EnvRow[]>(() => envRowsFromMap(c?.env));
@@ -417,7 +420,13 @@ export function AgentTemplateEditor({
   }
 
   return (
-    <Box sx={{ display: 'grid', gap: 2 }}>
+    <Box
+      sx={{ display: 'grid', gap: 2 }}
+      onChange={(e) => {
+        // A portal child (the switch dialog) bubbles through the React tree too.
+        if (e.currentTarget.contains(e.target as Node)) setEdited(true);
+      }}
+    >
       {template?.state === 'agent_unsupported' && (
         <Alert severity="warning" data-testid="agent-unsupported">
           {t.agentTemplateUnsupported}
@@ -496,6 +505,9 @@ export function AgentTemplateEditor({
         definitionId={template?.container_id ?? ''}
         savedImage={c?.image ?? ''}
         definitionName={template?.name ?? name}
+        dirty={
+          edited || image !== (c?.image ?? '') || autoUpdate !== (c?.image_auto_update ?? false)
+        }
         onSwitched={() => onSwitched?.()}
       />
       <Field

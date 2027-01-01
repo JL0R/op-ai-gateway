@@ -5,10 +5,12 @@ import { useEffect, useState } from 'react';
 import {
   Alert,
   Button,
+  Checkbox,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  FormControlLabel,
   Stack,
   Table,
   TableBody,
@@ -57,6 +59,10 @@ export type WorkloadImageSwitchDialogProps = Readonly<{
   rollback?: WorkloadImageSwitchRef;
   // The name of the rolled-back definition (rollback mode has no preview rows).
   definitionName?: string;
+  // Set: the dialog offers to turn auto-update on with the switch (ticked by
+  // default) and sends image_auto_update true when it stays ticked. A move
+  // to the catalog image sets it: the definition then follows new versions.
+  offerAutoUpdate?: boolean;
 }>;
 
 const STATE_LABEL: Record<string, MessageKey> = {
@@ -107,6 +113,7 @@ export function WorkloadImageSwitchDialog({
   definitionIds,
   rollback,
   definitionName: givenName = '',
+  offerAutoUpdate = false,
 }: WorkloadImageSwitchDialogProps) {
   const { showSuccess, showError } = useToast();
   const [rows, setRows] = useState<ImageSwitchPreview[] | null>(null);
@@ -115,6 +122,7 @@ export function WorkloadImageSwitchDialog({
   // The switch whose "switch now" awaits its confirmation.
   const [forcing, setForcing] = useState('');
   const [error, setError] = useState('');
+  const [autoUpdate, setAutoUpdate] = useState(true);
   const idsKey = definitionIds.join('\n');
 
   useEffect(() => {
@@ -122,6 +130,7 @@ export function WorkloadImageSwitchDialog({
     setRows(null);
     setResults(null);
     setError('');
+    setAutoUpdate(true);
     if (rollback) return;
     let live = true;
     api
@@ -156,6 +165,7 @@ export function WorkloadImageSwitchDialog({
             definition_ids: switchable.map((r) => r.definition_id),
             name,
             to_version: toVersion,
+            ...(offerAutoUpdate && autoUpdate ? { image_auto_update: true } : {}),
           }),
         );
       }
@@ -254,6 +264,19 @@ export function WorkloadImageSwitchDialog({
             <Typography variant="body2" sx={{ mb: 1 }}>
               {t.workloadImageSwitchIntro}
             </Typography>
+            {offerAutoUpdate && switchable.length > 0 && (
+              <FormControlLabel
+                sx={{ display: 'block', mb: 1 }}
+                label={t.workloadImageSwitchAutoUpdate}
+                control={
+                  <Checkbox
+                    checked={autoUpdate}
+                    disabled={busy}
+                    onChange={(e) => setAutoUpdate(e.target.checked)}
+                  />
+                }
+              />
+            )}
             {switchable.length === 0 && !error && (
               <Alert severity="warning" sx={{ mb: 2 }}>
                 {t.workloadImageSwitchNothing}

@@ -77,6 +77,9 @@ describe.each(['de', 'en'] as const)('WorkloadImageProblemsPanel [%s]', (locale)
         current = current.filter((p) => p.key !== key);
       }),
       forceWorkloadImageSwitch: vi.fn(async () => ({})),
+      previewWorkloadImageSwitch: vi.fn(async () => []),
+      applyWorkloadImageSwitch: vi.fn(async () => []),
+      rollbackWorkloadImageSwitch: vi.fn(async () => ({})),
     } as unknown as WorkloadImageProblemsApi;
     render(
       <ToastProvider>
@@ -126,8 +129,91 @@ describe.each(['de', 'en'] as const)('WorkloadImageProblemsPanel [%s]', (locale)
         name: new RegExp(`^${t.workloadImageProblemSwitchNow}`),
       }),
     );
+    // One click only asks; the second confirms (the switch ends live work).
+    expect(api.forceWorkloadImageSwitch).not.toHaveBeenCalled();
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: new RegExp(`^${t.workloadImageSwitchForceConfirm}`),
+      }),
+    );
     await waitFor(() => expect(api.forceWorkloadImageSwitch).toHaveBeenCalledWith('sw_1'));
     await waitFor(() => expect(api.listWorkloadImageProblems).toHaveBeenCalledTimes(2));
+  });
+
+  it('switch now can be cancelled at the confirmation', async () => {
+    const api = setup([WAITING]);
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: new RegExp(`^${t.workloadImageProblemSwitchNow}`),
+      }),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: t.cancel }));
+    expect(api.forceWorkloadImageSwitch).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole('button', { name: new RegExp(`^${t.workloadImageProblemSwitchNow}`) }),
+    ).toBeInTheDocument();
+  });
+
+  it('names the definition and offers a switch on an old-version row', async () => {
+    const OLD: WorkloadImageProblem = {
+      key: 'old_version|w1||image.newer_version_available|c1',
+      kind: 'old_version',
+      severity: 'problem',
+      code: 'image.newer_version_available',
+      server_id: 'w1',
+      server_name: 'Docker host',
+      image: 'web-app',
+      version: '1.0',
+      definition_id: 'c1',
+      definition_name: 'Web',
+      latest_version: '2.0',
+      remedy: 'switch',
+      since: '2026-12-29T10:00:00Z',
+      actions: ['switch', 'dismiss'],
+    };
+    const api = setup([OLD]);
+    const button = await screen.findByRole('button', {
+      name: `${t.workloadImageSwitchAction}: Web · Docker host · web-app · 1.0`,
+    });
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(api.previewWorkloadImageSwitch).toHaveBeenCalledWith({
+        definition_ids: ['c1'],
+        name: 'web-app',
+        to_version: '2.0',
+      }),
+    );
+  });
+
+  it('translates the remedy of the no-image-storage and blocked-switch kinds', async () => {
+    setup([
+      {
+        key: 'no_image_storage|||image.no_storage_server|',
+        kind: 'no_image_storage',
+        severity: 'problem',
+        code: 'image.no_storage_server',
+        remedy: 'mark one storage server as the image storage server',
+        since: '0001-01-01T00:00:00Z',
+        actions: [],
+      },
+      {
+        key: 'switch_blocked|w1|x|image.no_source|sw_2',
+        kind: 'switch_blocked',
+        severity: 'problem',
+        code: 'image.no_source',
+        remedy: 'english text',
+        since: '2026-12-29T10:00:00Z',
+        actions: ['dismiss'],
+      },
+    ]);
+    expect(
+      await screen.findByText(
+        `${t.workloadImageProblemRemedy}: ${t.workloadImageRemedyKindNoImageStorage}`,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(`${t.workloadImageProblemRemedy}: ${t.workloadImageRemedyNoSource}`),
+    ).toBeInTheDocument();
   });
 
   it('dismiss removes the row', async () => {
