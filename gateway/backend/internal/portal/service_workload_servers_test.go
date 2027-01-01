@@ -559,6 +559,32 @@ func TestWorkloadInstancesRunning(t *testing.T) {
 	}
 }
 
+func TestLiveContainerInstances(t *testing.T) {
+	inst := func(states ...string) *WorkloadContainerStatus {
+		st := &WorkloadContainerStatus{State: "running"}
+		for _, s := range states {
+			st.Instances = append(st.Instances, WorkloadInstanceStatus{State: s})
+		}
+		return st
+	}
+	for _, tc := range []struct {
+		name string
+		st   *WorkloadContainerStatus
+		want int
+	}{
+		{"nil", nil, 0},
+		{"instanced mixed states", inst("running", "starting", "pulling", "stopped", "crashed"), 3},
+		{"non-instanced running", &WorkloadContainerStatus{State: "running"}, 1},
+		{"non-instanced stopped", &WorkloadContainerStatus{State: "stopped"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := liveContainerInstances(tc.st); got != tc.want {
+				t.Fatalf("liveContainerInstances = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestParseWorkloadCapsImages: the image status keeps the valid entries and
 // verdicts; an invalid reference, an unknown state, a repeated image and a
 // bad verdict name are each dropped alone, and the running image of a

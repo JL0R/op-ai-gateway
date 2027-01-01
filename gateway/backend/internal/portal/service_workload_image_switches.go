@@ -383,23 +383,18 @@ func (s *Service) liveSessionsByTemplate(ctx context.Context, rows []imageSwitch
 }
 
 // liveContainerInstances counts what a new spec ends now in the agent's
-// report st: the instances that are pulling, starting or running, else the
-// container itself when it is.
+// report st. For an instanced definition it shares WorkloadInstancesRunning's
+// definition (pulling, starting or running instances). It deliberately
+// differs by counting a non-instanced container as 1 while its own state is
+// live: a switch ends that container now.
 func liveContainerInstances(st *WorkloadContainerStatus) int {
 	if st == nil {
 		return 0
 	}
-	live := func(state string) bool { return state == "pulling" || state == "starting" || state == "running" }
 	if len(st.Instances) > 0 {
-		n := 0
-		for _, in := range st.Instances {
-			if live(in.State) {
-				n++
-			}
-		}
-		return n
+		return WorkloadInstancesRunning(st)
 	}
-	if live(st.State) {
+	if workloadStateRunning(st.State) {
 		return 1
 	}
 	return 0

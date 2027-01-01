@@ -317,12 +317,21 @@ func WorkloadInstancesRunning(st *WorkloadContainerStatus) int {
 	}
 	n := 0
 	for _, in := range st.Instances {
-		switch in.State {
-		case "pulling", "starting", "running":
+		if workloadStateRunning(in.State) {
 			n++
 		}
 	}
 	return n
+}
+
+// workloadStateRunning is the one definition of a live workload state:
+// pulling, starting or running.
+func workloadStateRunning(state string) bool {
+	switch state {
+	case "pulling", "starting", "running":
+		return true
+	}
+	return false
 }
 
 // parseWorkloadContainer validates one entry; false drops it.
