@@ -336,6 +336,7 @@ type costView struct {
 	totals usage.StatTotals
 	groups map[string]UsageGroupDTO
 	spend  map[string]float64
+	days   map[string]VendorCostFigures
 }
 
 func viewCosts(t *testing.T, svc *Service) costView {
@@ -353,6 +354,14 @@ func viewCosts(t *testing.T, svc *Service) costView {
 		for _, g := range groups {
 			v.groups[dim+"/"+g.Key] = g
 		}
+	}
+	totals, err := svc.vendorCostTotals(svc.newVendorPricer(context.Background()), usage.Query{ScopeAll: true}, usage.VendorGroupDay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.days = map[string]VendorCostFigures{}
+	for day, tot := range totals {
+		v.days[day] = tot.figures()
 	}
 	for _, cur := range []string{vendorCostUnitEUR, vendorCostUnitUSD} {
 		sp, _ := svc.loadVendorSpend(context.Background(), usage.Query{UserID: "u1"}, cur)
@@ -397,6 +406,16 @@ func wantSameCosts(t *testing.T, before, after costView) {
 		if !ok || !near(a.APIEquivUSD, b.APIEquivUSD) || !near(a.VendorCostEUR, b.VendorCostEUR) || !near(a.VendorCostUSD, b.VendorCostUSD) ||
 			a.VendorUnpricedRequests != b.VendorUnpricedRequests || a.VendorCostEstimated != b.VendorCostEstimated {
 			t.Fatalf("group %s: before %+v, after %+v", k, b, a)
+		}
+	}
+	if len(before.days) == 0 || len(before.days) != len(after.days) {
+		t.Fatalf("days %v -> %v", before.days, after.days)
+	}
+	for day, b := range before.days {
+		a := after.days[day]
+		if a.Requests != b.Requests || !near(a.APIEquivUSD, b.APIEquivUSD) || !near(a.Cost, b.Cost) || a.CostUnit != b.CostUnit ||
+			!near(a.CostUSDExtra, b.CostUSDExtra) || a.Estimated != b.Estimated || a.UnpricedRequests != b.UnpricedRequests {
+			t.Fatalf("day %s: before %+v, after %+v", day, b, a)
 		}
 	}
 	for cur, b := range before.spend {
@@ -545,5 +564,40 @@ func TestAccountDeletedBeforeFeatureKeepsFallback(t *testing.T) {
 	}
 	if !near(v.totals.TotalAPIEquivUSD, 0.010) || v.totals.TotalVendorCostEUR != 0 || v.totals.TotalVendorCostUSD != 0 {
 		t.Fatalf("totals = %+v", v.totals)
+	}
+}
+
+// TestSplitIgnoresSnapshotOfLiveAccount: rows of a live account that carry a
+// snapshot (a delete that failed after writing it) come back in buckets of
+// their own (here x and y, which straddle the price change, and z and w); the price-change split must still price them like the rest.
+func TestSplitIgnoresSnapshotOfLiveAccount(t *testing.T) {
+	prices := []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, floatPtr(1.5)), eurPrice("p2", at(5, 0, 0), 200, floatPtr(1.5))}
+	events := []usage.Event{subRow("x", at(3, 10, 0), 0.80, -1, nil, 0), subRow("y", at(7, 10, 0), 1.60, -1, nil, 0), subRow("z", at(8, 10, 0), 0.40, -1, nil, 0), subRow("w", at(4, 10, 0), 0.20, -1, nil, 0)}
+	plain := subscriptionService(t, 1.10, prices, events...)
+	want, err := plain.UsageStats(vendorStatsPrincipal, usage.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := subscriptionService(t, 1.10, prices, events...)
+	bogus, bogusCost := 99.0, 77.0
+	snap := usage.AccountSnapshot{
+		Name: "old", OwnerUserID: "u1", DeletedAt: fixedDeleteClock, APIEquivUSD: &bogus,
+		VendorCost: &bogusCost, VendorCostUnit: vendorCostUnitEUR, VendorCostMethod: string(vendorCostManual),
+	}
+	err = svc.usage.(*usage.Recorder).WriteAccountSnapshots(context.Background(), []usage.RowSnapshot{{EventID: "x", Snapshot: snap}, {EventID: "y", Snapshot: snap}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.UsageStats(vendorStatsPrincipal, usage.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w, g := want.Totals, got.Totals
+	if !near(g.TotalAPIEquivUSD, w.TotalAPIEquivUSD) || !near(g.TotalVendorCostEUR, w.TotalVendorCostEUR) ||
+		!near(g.TotalVendorCostUSD, w.TotalVendorCostUSD) || g.VendorUnpricedRequests != w.VendorUnpricedRequests ||
+		g.TotalVendorCostEstimated != w.TotalVendorCostEstimated {
+		t.Fatalf("totals with snapshot %+v, without %+v", g, w)
 	}
 }

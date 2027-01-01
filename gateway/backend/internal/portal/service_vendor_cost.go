@@ -494,13 +494,15 @@ func bucketTokens(b usage.VendorTokenBucket) pricing.Tokens {
 	return pricing.Tokens{Input: b.InputTokens, Output: b.OutputTokens, CacheRead: b.CachedTokens, CacheWrite: b.CacheWriteTokens}
 }
 
-// bucketIdentity is what VendorTokenSums groups a bucket by.
+// bucketIdentity is what VendorTokenSums groups a bucket by, the delete
+// snapshot parts included: one logical bucket of a live account whose rows
+// partly carry a snapshot (a failed, retried delete) comes back as several.
 func bucketIdentity(b usage.VendorTokenBucket) string {
 	reset := int64(-1)
 	if b.WindowResetAt != nil {
 		reset = b.WindowResetAt.UnixNano()
 	}
-	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%d\x00%d\x00%t", b.Key, b.AccountID, b.ProviderModel, b.LongContext, reset, b.WindowMinutes, b.StatedCostRows > 0)
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%d\x00%d\x00%t\x00%t\x00%s\x00%t", b.Key, b.AccountID, b.ProviderModel, b.LongContext, reset, b.WindowMinutes, b.StatedCostRows > 0, b.Snapshotted, b.SnapCostUnit, b.SnapEstimated)
 }
 
 // splitSubscriptionBuckets prices buckets of one subscription account whose
