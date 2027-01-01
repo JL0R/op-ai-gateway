@@ -72,6 +72,17 @@ check "$([ -f "$out4/server-agent-linux-amd64" ] && echo yes || echo no)" "yes" 
 # A second run over the same output replaces the layout instead of failing on it.
 run_images "$out4" "$rootfs4" "$meta4"
 check "$(grep -Ec '"index_digest":"sha256:[0-9a-f]{64}"' "$out4/images/manifest.json")" "1" "images: a rebuild over an existing layout succeeds"
+check "$(ls -A "$out4/images" | sort | tr '\n' ' ')" "agent-codex manifest.json " "images: a rebuild leaves no staging or old layout behind"
+# The gateway reads the layout as nonroot: every blob and index file must be world-readable
+# (other-read bit, char 8), like the manifest.
+unreadable="$(find "$out4/images/agent-codex" -type f ! -perm -004 | wc -l | tr -d ' ')"
+check "$unreadable" "0" "images: every file of the layout is world-readable"
+check "$(find "$out4/images/agent-codex" -type d ! -perm -005 | wc -l | tr -d ' ')" "0" "images: every directory of the layout is world-traversable"
+check "$(ls -l "$out4/images/manifest.json" | awk '{print $1}' | cut -c8)" "r" "images: the images manifest is world-readable"
+# A stale staging dir left by a crashed run is cleared by the next build.
+mkdir -p "$out4/images/.staging/leftover"
+run_images "$out4" "$rootfs4" "$meta4"
+check "$(ls -A "$out4/images" | sort | tr '\n' ' ')" "agent-codex manifest.json " "images: a stale staging dir of a crashed run is cleared"
 
 # An unreadable rootfs gives an error entry; the script goes on and builds the agents.
 out5="$(mktemp -d)"; rootfs5="$(mktemp -d)"

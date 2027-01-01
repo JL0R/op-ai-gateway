@@ -152,9 +152,11 @@ build_guest() {
 # them in $OUT/images/manifest.json (op-image-pack). A pack that fails leaves an error entry
 # in the manifest and the script goes on, so the agent binaries are still built. Without
 # any rootfs no manifest is written (and an earlier one is removed).
+# The volume may be read by a running gateway, so an update never rewrites a layout in
+# place: each image is packed into $out/.staging/<name> and swapped in by renames, and the
+# manifest is replaced last (atomically, by op-image-pack).
 build_images() {
   out="$OUT/images"
-  rm -f "$out/manifest.json"
   found=""
   for imgdir in "$IMAGE_ROOTFS_DIR"/*/; do
     [ -d "$imgdir" ] || continue
@@ -180,19 +182,32 @@ build_images() {
       mkdir -p "$out"
       chmod 0755 "$out"
       entries="$(mktemp -d)"
-      # A failed build (set -e) must not leave the entries dir behind.
-      trap 'rm -rf "$entries"' EXIT
+      # A failed build (set -e) must not leave the entries dir or the staging area behind.
+      trap 'rm -rf "$entries" "$out/.staging"' EXIT
+      rm -rf "$out/.staging"
       found=1
     fi
     echo "build-agents: [images] packing $name"
-    # The layout dir must be absent or empty: replace an earlier run's.
-    rm -rf "$out/$name"
+    # The staging layout keeps the final directory name (the manifest entry records it).
+    mkdir -p "$out/.staging"
     cd "$SRC"
     # shellcheck disable=SC2086 # rootfs_args is a word list on purpose
     go run ./cmd/op-image-pack pack -descriptor "$IMAGE_DESCRIPTOR_DIR/$name/image.json" \
-      $rootfs_args -out "$out/$name" -entry "$entries/$name.json"
+      $rootfs_args -out "$out/.staging/$name" -entry "$entries/$name.json"
+    # Swap the new layout in: two renames on the same filesystem, so the layout is absent
+    # only between them. A failed pack (an error entry, nothing staged) drops the earlier
+    # layout, because the manifest then reports the error.
+    rm -rf "$out/.staging/.old"
+    if [ -e "$out/$name" ]; then
+      mv "$out/$name" "$out/.staging/.old"
+    fi
+    if [ -d "$out/.staging/$name" ]; then
+      mv "$out/.staging/$name" "$out/$name"
+    fi
+    rm -rf "$out/.staging/.old"
   done
   if [ -z "$found" ]; then
+    rm -f "$out/manifest.json"
     echo "build-agents: [images] no image root filesystem in $IMAGE_ROOTFS_DIR — no images manifest"
     return 0
   fi
@@ -203,7 +218,7 @@ build_images() {
   cd "$SRC"
   go run ./cmd/op-image-pack manifest -entries "$entries" -built-at "$BUILT_AT" \
     -git-revision "$revision" -out "$out/manifest.json"
-  rm -rf "$entries"
+  rm -rf "$entries" "$out/.staging"
   trap - EXIT
   echo "build-agents: [images] wrote $out/manifest.json"
 }
