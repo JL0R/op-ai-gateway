@@ -463,9 +463,12 @@ export function WorkloadImagesView({
   uploadFetcher,
   uploadSleep,
   pollSleep,
+  onProblemsChanged,
 }: Readonly<{
   t: Translation;
   api: WorkloadImagesApi;
+  // Called after an action in the problems panel (the nav badge re-reads).
+  onProblemsChanged?: () => void;
   uploadFetcher?: WorkloadImageUploadDialogProps['fetcher'];
   uploadSleep?: WorkloadImageUploadDialogProps['sleep'];
   pollSleep?: WorkloadImageUploadDialogProps['pollSleep'];
@@ -548,7 +551,14 @@ export function WorkloadImagesView({
     <>
       <PageTitle title={t.workloadImages} subtitle={t.workloadImagesIntro} />
       <Box sx={{ mb: 3 }}>
-        <WorkloadImageProblemsPanel t={t} api={api} onChanged={() => void reload()} />
+        <WorkloadImageProblemsPanel
+          t={t}
+          api={api}
+          onChanged={() => {
+            void reload();
+            onProblemsChanged?.();
+          }}
+        />
       </Box>
       <Panel
         titleId="workload-images-heading"

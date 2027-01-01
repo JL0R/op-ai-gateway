@@ -1177,7 +1177,42 @@ const de = {
   workloadImageProblemLoadFailed: 'Die Probleme konnten nicht geladen werden.',
   workloadImagesColStatus: 'Status',
   workloadImageNoProblems: 'In Ordnung',
-  workloadImageProblemsBadge: (n: number) => `${n} offene Probleme`,
+  workloadImageRemedyServerOffline: 'Bringe den ServerAgent des Servers online.',
+  workloadImageRemedyAgentTooOld: 'Aktualisiere den ServerAgent des Servers auf 0.43.0 oder neuer.',
+  workloadImageRemedyKindNotConfigured:
+    'Gib dem ServerAgent des Servers ein Image-Verzeichnis, für das Docker oder die VM-Art nutzbar ist.',
+  workloadImageRemedyNoPlatform: 'Lade einen Build des Images für die Plattform des Servers hoch.',
+  workloadImageRemedyNoSpace: 'Schaffe Platz auf dem Volume des Image-Verzeichnisses des Servers.',
+  workloadImageRemedyNoSource:
+    'Richte einen Storage-Server ein, der die Version hält und vom Server erreichbar ist.',
+  workloadImageRemedyCopyStalled:
+    'Prüfe den Netzwerkweg zwischen Storage-Server und Server und versuche es dann erneut.',
+  workloadImageRemedyDriftExhausted:
+    'Finde heraus, warum der Server das Image verliert (von Hand gelöscht, Image-Speicher geleert), und versuche es dann erneut.',
+  workloadImageRemedySwitchWaitingIdle:
+    'Wechsle jetzt (das beendet die laufende Arbeit der Definition) oder warte, bis sie frei ist.',
+  workloadImageRemedyNewerVersionAvailable:
+    'Stelle die Definition auf die neueste Version um oder schalte ihr Auto-Update ein.',
+  workloadImageRemedyReferenceBuildInvalid:
+    'Baue die Referenz-Images neu oder repariere das Build-Manifest.',
+  workloadImageRemedyImportEntryInvalid: 'Baue die Referenz-Images neu.',
+  workloadImageRemedyStorageImagesUnsupported:
+    'Aktualisiere den ServerAgent des Image-Storage-Servers auf 0.43.0 oder neuer.',
+  workloadImageRemedyNotAllowed: (entry: string) =>
+    `Trage ${entry} in workload_docker_allowed_images des Servers ein.`,
+  workloadImageRemedyKindBuildError:
+    'Prüfe das Build-Log des Gateway-Updates und baue die Referenz-Images neu.',
+  workloadImageRemedyKindImportFailed:
+    'Behebe die Ursache auf dem Image-Storage-Server und importiere dann jetzt.',
+  workloadImageRemedyKindCopyFailed:
+    'Prüfe den Kopier-Job auf dem Storage-Server und den Image-Speicher des Servers und versuche es dann erneut.',
+  workloadImageRemedyKindAutoRollback:
+    'Die Definition läuft wieder auf der früheren Version. Finde heraus, warum die neue nicht startete, bevor du von Hand auf sie wechselst.',
+  workloadImageRemedyKindPredictedRefusal:
+    'Behebe die Ursache auf dem Server; der nächste Vorab-Kopierlauf kopiert die Version.',
+  workloadImageProblemsBadge: (n: number) =>
+    n === 1 ? '1 offenes Problem' : `${n} offene Probleme`,
+  workloadImageProblemNextAttempt: (when: string) => `Nächster Versuch: ${when}`,
   errorSystemSmtpKeyRequired:
     'Für den E-Mail-Versand fehlt der Schlüssel zur Verschlüsselung der Zugangsdaten.',
   errorImportStreamFailed: 'Das Image ließ sich nicht an den Storage-Server übertragen.',
@@ -8503,7 +8538,41 @@ const en: PortalMessages = {
   workloadImageProblemLoadFailed: 'The problems could not be loaded.',
   workloadImagesColStatus: 'Status',
   workloadImageNoProblems: 'OK',
-  workloadImageProblemsBadge: (n: number) => `${n} open problems`,
+  workloadImageRemedyServerOffline: "Bring the server's ServerAgent online.",
+  workloadImageRemedyAgentTooOld: "Update the server's ServerAgent to 0.43.0 or later.",
+  workloadImageRemedyKindNotConfigured:
+    "Give the server's ServerAgent an image root with Docker or the VM kind usable.",
+  workloadImageRemedyNoPlatform: "Upload a build of the image for the server's platform.",
+  workloadImageRemedyNoSpace: "Free space on the volume of the server's image root.",
+  workloadImageRemedyNoSource:
+    'Make a storage server that holds the version reachable from the server.',
+  workloadImageRemedyCopyStalled:
+    'Check the network path between the storage server and the server, then retry.',
+  workloadImageRemedyDriftExhausted:
+    'Find out why the server loses the image (pruned by hand, a wiped image store), then retry.',
+  workloadImageRemedySwitchWaitingIdle:
+    'Switch now, which ends the live work of the definition, or wait until it is idle.',
+  workloadImageRemedyNewerVersionAvailable:
+    'Switch the definition to the latest version, or turn its auto-update on.',
+  workloadImageRemedyReferenceBuildInvalid:
+    'Rebuild the reference images or repair the build manifest.',
+  workloadImageRemedyImportEntryInvalid: 'Rebuild the reference images.',
+  workloadImageRemedyStorageImagesUnsupported:
+    "Update the image storage server's ServerAgent to 0.43.0 or later.",
+  workloadImageRemedyNotAllowed: (entry: string) =>
+    `Add ${entry} to the server's workload_docker_allowed_images.`,
+  workloadImageRemedyKindBuildError:
+    'Check the build log of the gateway update and rebuild the reference images.',
+  workloadImageRemedyKindImportFailed:
+    'Fix the cause on the image storage server, then import now.',
+  workloadImageRemedyKindCopyFailed:
+    "Check the copy job on the storage server and the server's image store, then retry.",
+  workloadImageRemedyKindAutoRollback:
+    'The definition runs the earlier version again; find out why the new one failed to start before switching to it by hand.',
+  workloadImageRemedyKindPredictedRefusal:
+    'Fix the cause on the server; the next pre-copy pass copies the version.',
+  workloadImageProblemsBadge: (n: number) => (n === 1 ? '1 open problem' : `${n} open problems`),
+  workloadImageProblemNextAttempt: (when: string) => `Next attempt: ${when}`,
   errorSystemSmtpKeyRequired: 'The key that encrypts the mail credentials is missing.',
   errorImportStreamFailed: 'The image could not be transferred to the storage server.',
   errorImportEntryInvalid: 'The reference build entry is invalid or unreadable.',

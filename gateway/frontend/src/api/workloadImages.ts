@@ -274,6 +274,8 @@ export interface WorkloadImageProblem {
   remedy: string;
   since: string;
   actions: WorkloadImageProblemAction[];
+  // When the backoff lets the next automatic attempt run (an import failure).
+  retry_at?: string;
 }
 
 const switchesPath = '/api/portal/workload-images/switches';

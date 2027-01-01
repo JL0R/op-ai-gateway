@@ -114,6 +114,30 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(link).toHaveTextContent('3');
     });
 
+    it('keeps the streaming and the attention part in one label', () => {
+      render(
+        <ChatStreamingContext.Provider value={true}>
+          <NavSidebar
+            navItems={[
+              ...navItems,
+              { id: 'chat', labelKey: 'chat', href: '/chat2', icon: MessageSquare },
+            ]}
+            view="dashboard"
+            onSelect={vi.fn()}
+            currentUser={asUser('admin')}
+            expanded
+            attentionCounts={{ chat: 1 }}
+            t={t}
+          />
+        </ChatStreamingContext.Provider>,
+      );
+      expect(
+        screen.getAllByRole('link', {
+          name: `${t.chat} · ${t.chatStreamingIndicator} · ${t.workloadImageProblemsBadge(1)}`,
+        }).length,
+      ).toBeGreaterThan(0);
+    });
+
     it('hides the badge at zero', () => {
       render(
         <NavSidebar

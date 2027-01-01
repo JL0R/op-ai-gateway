@@ -167,9 +167,13 @@ export function NavSidebar({
         const isActive = item.id === view;
         const isStreaming = item.id === 'chat' && chatStreaming;
         const attention = attentionCounts?.[item.id] ?? 0;
-        let ariaLabel = label;
-        if (isStreaming) ariaLabel = `${label} · ${t.chatStreamingIndicator}`;
-        else if (attention > 0) ariaLabel = `${label} · ${t.workloadImageProblemsBadge(attention)}`;
+        const ariaLabel = [
+          label,
+          isStreaming ? t.chatStreamingIndicator : '',
+          attention > 0 ? t.workloadImageProblemsBadge(attention) : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
         const button = (
           <ListItemButton
             component="a"

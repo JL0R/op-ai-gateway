@@ -90,7 +90,7 @@ describe.each(['de', 'en'] as const)('WorkloadImageProblemsPanel [%s]', (locale)
     setup([COPY_FAILED, WAITING]);
     expect(await screen.findByText(t.errorImageCopyStalled)).toBeInTheDocument();
     expect(
-      screen.getByText(`${t.workloadImageProblemRemedy}: check the network path, then retry`),
+      screen.getByText(`${t.workloadImageProblemRemedy}: ${t.workloadImageRemedyCopyStalled}`),
     ).toBeInTheDocument();
     expect(screen.getAllByText(/Docker host/).length).toBeGreaterThan(0);
     expect(screen.getByText(t.workloadImageProblemsCount(2))).toBeInTheDocument();
@@ -163,6 +163,51 @@ describe.each(['de', 'en'] as const)('WorkloadImageProblemsPanel [%s]', (locale)
     setup([NOT_ALLOWED]);
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageRolloutCopyEntry }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('op-images.invalid/worker'));
+  });
+
+  it('falls back to the server remedy for an unknown code and kind', async () => {
+    setup([{ ...INFO, code: 'image.future_code', kind: 'future_kind', remedy: 'server text' }]);
+    fireEvent.click(
+      await screen.findByRole('button', { name: t.workloadImageProblemsInfoTitle(1) }),
+    );
+    expect(screen.getByText(`${t.workloadImageProblemRemedy}: server text`)).toBeInTheDocument();
+  });
+
+  it('interpolates the allowlist entry and the kind remedy, and shows the next attempt', async () => {
+    setup([
+      NOT_ALLOWED,
+      {
+        ...COPY_FAILED,
+        key: 'k2',
+        code: 'image.unknown',
+        kind: 'import_failed',
+        retry_at: '2026-12-31T09:00:00Z',
+      },
+    ]);
+    expect(
+      await screen.findByText(
+        `${t.workloadImageProblemRemedy}: ${t.workloadImageRemedyNotAllowed('op-images.invalid/worker')}`,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(`${t.workloadImageProblemRemedy}: ${t.workloadImageRemedyKindImportFailed}`),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        t.workloadImageProblemNextAttempt(new Date('2026-12-31T09:00:00Z').toLocaleString()),
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('re-reads the list after a failed action so a stale row goes', async () => {
+    const api = setup([COPY_FAILED]);
+    (api.retryWorkloadImageProblem as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new Error('gone'),
+    );
+    fireEvent.click(
+      await screen.findByRole('button', { name: new RegExp(`^${t.workloadImageProblemRetry}`) }),
+    );
+    await waitFor(() => expect(api.listWorkloadImageProblems).toHaveBeenCalledTimes(2));
   });
 
   it('says so when there are no problems', async () => {

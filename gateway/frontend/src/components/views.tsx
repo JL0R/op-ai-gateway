@@ -153,6 +153,8 @@ export type ViewRenderCtx = ViewGateCtx & {
   fileProjectInviteToken: string | null;
   onFileProjectInviteHandled: () => void;
   onNavigate: (view: View) => void;
+  // The workload image problems changed (an action in the panel): re-read the nav badge.
+  onWorkloadImageProblemsChanged: () => void;
 };
 
 export type ViewEntry = {
@@ -396,7 +398,13 @@ export const viewRegistry: Record<View, ViewEntry> = {
     href: '/workload-images',
     icon: Layers,
     gate: (ctx) => ctx.workloadEnabled && ctx.storageEnabled,
-    render: (ctx) => <WorkloadImagesView t={ctx.t} api={ctx.api} />,
+    render: (ctx) => (
+      <WorkloadImagesView
+        t={ctx.t}
+        api={ctx.api}
+        onProblemsChanged={ctx.onWorkloadImageProblemsChanged}
+      />
+    ),
   },
   // MCP servers (built-in web search and image tools served through the MCP
   // endpoint): managing instances needs the admin scope, and the whole area the

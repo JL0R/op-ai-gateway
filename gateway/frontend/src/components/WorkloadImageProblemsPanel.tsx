@@ -9,6 +9,7 @@ import type { PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import { IconAction } from './shared/IconAction';
 import { Panel } from './shared/Panel';
+import { problemRemedy } from './workloadImageProblemRemedy';
 import { useResource } from './shared/useResource';
 import { useToast } from './shared/ToastProvider';
 
@@ -52,6 +53,7 @@ function ProblemRow({
     .filter(Boolean)
     .join(' · ');
   const actions = problem.actions ?? [];
+  const remedy = problemRemedy(t, problem);
   return (
     <Box component="li" sx={{ listStyle: 'none', py: 1, borderBottom: 1, borderColor: 'divider' }}>
       <Stack direction="row" spacing={1} sx={{ alignItems: 'flex-start', flexWrap: 'wrap' }}>
@@ -64,9 +66,14 @@ function ProblemRow({
           <Typography variant="body2" color={isCountedProblem(problem) ? 'error' : 'text.primary'}>
             {formatChatRunErrorCode(problem.code, t)}
           </Typography>
-          {problem.remedy && (
+          {remedy && (
             <Typography variant="caption" color="text.secondary" component="div">
-              {`${t.workloadImageProblemRemedy}: ${problem.remedy}`}
+              {`${t.workloadImageProblemRemedy}: ${remedy}`}
+            </Typography>
+          )}
+          {problem.retry_at && (
+            <Typography variant="caption" color="text.secondary" component="div">
+              {t.workloadImageProblemNextAttempt(formatDate(problem.retry_at, ''))}
             </Typography>
           )}
           {problem.since && !problem.since.startsWith('0001-') && (
@@ -147,6 +154,9 @@ export function WorkloadImageProblemsPanel({
       onChanged?.();
     } catch (err) {
       showError(formatPortalError(err, t));
+      // A stale row (404 problem_not_found, 409 problem_action_unavailable) goes with a re-read.
+      await reload();
+      onChanged?.();
     } finally {
       setBusy(false);
     }

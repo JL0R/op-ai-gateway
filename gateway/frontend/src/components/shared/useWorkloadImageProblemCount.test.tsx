@@ -26,17 +26,20 @@ describe('useWorkloadImageProblemCount', () => {
     const list = vi.fn(async () => [row('problem'), row('problem'), row('info')]);
     const { result, unmount } = renderHook(() => useWorkloadImageProblemCount(list, true, 1000));
     await act(async () => {});
-    expect(result.current).toBe(2);
+    expect(result.current.count).toBe(2);
     expect(list).toHaveBeenCalledTimes(1);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
     expect(list).toHaveBeenCalledTimes(2);
+    act(() => result.current.refresh());
+    await act(async () => {});
+    expect(list).toHaveBeenCalledTimes(3);
     unmount();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5000);
     });
-    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledTimes(3);
   });
 
   it('does not poll while disabled and keeps the last count on a failed poll', async () => {
@@ -54,10 +57,10 @@ describe('useWorkloadImageProblemCount', () => {
       .mockRejectedValue(new Error('x'));
     const { result } = renderHook(() => useWorkloadImageProblemCount(list, true, 1000));
     await act(async () => {});
-    expect(result.current).toBe(1);
+    expect(result.current.count).toBe(1);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
-    expect(result.current).toBe(1);
+    expect(result.current.count).toBe(1);
   });
 });

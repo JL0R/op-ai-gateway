@@ -227,10 +227,11 @@ export default function App() {
 
   // Attention badge of the Workload images entry: the open problems, read every
   // 60 s while the workload and storage modules are on.
-  const workloadImageProblemCount = useWorkloadImageProblemCount(
-    api.listWorkloadImageProblems,
-    authState === 'authenticated' && workloadEnabled && storageEnabled,
-  );
+  const { count: workloadImageProblemCount, refresh: refreshWorkloadImageProblems } =
+    useWorkloadImageProblemCount(
+      api.listWorkloadImageProblems,
+      authState === 'authenticated' && workloadEnabled && storageEnabled,
+    );
 
   // Live Models view: poll models (+ manageModels for admins) every ~5s while the
   // Models view is shown, so Angeboten / Geladen / availability stay current. Silent
@@ -639,6 +640,7 @@ export default function App() {
     fileProjectInviteToken,
     onFileProjectInviteHandled: handleFileProjectInviteHandled,
     onNavigate: setView,
+    onWorkloadImageProblemsChanged: refreshWorkloadImageProblems,
   };
   const requestedEntry = viewRegistry[view];
   // Deliberate fallback: if the requested view's gate no longer holds (e.g.
