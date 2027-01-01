@@ -153,6 +153,25 @@ func checkManifest(m rawDoc, lim Limits) error {
 	return nil
 }
 
+// ParseManifestBlobs parses a platform manifest and applies the checks of
+// ReadArchive: schema version, config and layer media types, sha256 digests,
+// sizes within lim and no external URLs. It returns the config and the layers
+// in order; it does not look at any blob.
+func ParseManifestBlobs(raw []byte, lim Limits) (config Descriptor, layers []Descriptor, err error) {
+	m, err := parseDoc(raw)
+	if err != nil {
+		return Descriptor{}, nil, err
+	}
+	if err := checkManifest(m, lim); err != nil {
+		return Descriptor{}, nil, err
+	}
+	config = Descriptor{MediaType: m.Config.MediaType, Digest: m.Config.Digest, Size: m.Config.Size}
+	for _, l := range m.Layers {
+		layers = append(layers, Descriptor{MediaType: l.MediaType, Digest: l.Digest, Size: l.Size})
+	}
+	return config, layers, nil
+}
+
 // blobSource gives access to the blobs of an archive or a layout.
 type blobSource struct {
 	// size reports the size of a blob and whether it exists.
@@ -194,14 +213,11 @@ func loadPlatform(d rawDescriptor, src blobSource, lim Limits) (pi PlatformImage
 	if err != nil {
 		return PlatformImage{}, false, err
 	}
-	m, err := parseDoc(raw)
+	cfgDesc, layers, err := ParseManifestBlobs(raw, lim)
 	if err != nil {
 		return PlatformImage{}, false, err
 	}
-	if err := checkManifest(m, lim); err != nil {
-		return PlatformImage{}, false, err
-	}
-	for _, b := range append([]rawDescriptor{m.Config}, m.Layers...) {
+	for _, b := range append([]Descriptor{cfgDesc}, layers...) {
 		h, _ := digestHex(b.Digest)
 		if size, found := src.size(h); !found {
 			return PlatformImage{}, false, missing(src)
@@ -209,7 +225,7 @@ func loadPlatform(d rawDescriptor, src blobSource, lim Limits) (pi PlatformImage
 			return PlatformImage{}, false, fail(CodeManifestInvalid)
 		}
 	}
-	chex, _ := digestHex(m.Config.Digest)
+	chex, _ := digestHex(cfgDesc.Digest)
 	craw, err := src.doc(chex)
 	if err != nil {
 		return PlatformImage{}, false, err
@@ -230,15 +246,13 @@ func loadPlatform(d rawDescriptor, src blobSource, lim Limits) (pi PlatformImage
 	pi = PlatformImage{
 		Platform: plat,
 		Manifest: Descriptor{MediaType: d.MediaType, Digest: d.Digest, Size: d.Size},
-		Config:   Descriptor{MediaType: m.Config.MediaType, Digest: m.Config.Digest, Size: m.Config.Size},
+		Config:   cfgDesc,
 		Created:  cfg.Created,
 	}
 	if len(cfg.Config.Labels) > 0 {
 		pi.Labels = cfg.Config.Labels
 	}
-	for _, l := range m.Layers {
-		pi.Layers = append(pi.Layers, Descriptor{MediaType: l.MediaType, Digest: l.Digest, Size: l.Size})
-	}
+	pi.Layers = layers
 	return pi, true, nil
 }
 

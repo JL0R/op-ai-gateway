@@ -19,6 +19,19 @@ type Document struct {
 	// = each container's own isolation; any other value counts as
 	// IsolationVM (fail closed).
 	IsolationPolicy string `json:"isolation_policy,omitempty"`
+	// HeldImages are the image references the gateway wants kept on this
+	// host beyond the containers' own: Reason "next" (the image a pending
+	// change will run) or "rollback" (the previous one).
+	HeldImages []HeldImage `json:"held_images,omitempty"`
+	// ImageNames are the storage image names of the containers' images, for
+	// the allowlist verdicts in the image status.
+	ImageNames []string `json:"image_names,omitempty"`
+}
+
+// HeldImage is one image reference kept on the host and why.
+type HeldImage struct {
+	Image  string `json:"image"`
+	Reason string `json:"reason"` // "next" | "rollback"
 }
 
 // Applier is what the agent drives with the held document: Apply reconciles
